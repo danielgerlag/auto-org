@@ -1,0 +1,9 @@
+brainstorm
+bin/
+obj/
+.venv/
+__pycache__/
+.pytest_cache/
+*.egg-info/
+.DS_Store
+examples/*/data/

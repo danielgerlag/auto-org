@@ -1,0 +1,45 @@
+// ============================================================================
+// Level 01: Hello Actor & Pure Decision Table (Zero LLMs)
+// Concepts: msg, enum, decision by table(unique), actor, verify invariant
+// ============================================================================
+
+org Level01ExpenseCheck version "0.1.0" {
+  enum Verdict { AutoApprove, Deny }
+
+  msg ExpenseClaim(claim_id: Id, amount_usd: Int)
+  msg ClaimDecided(claim_id: Id, verdict: Verdict)
+
+  // Exhaustive, mutually-exclusive decision table (verified for gaps & overlaps!)
+  decision CheckLimit(amount_usd: Int) -> Verdict by table(unique) {
+    when amount_usd > 0 && amount_usd <= 50 => AutoApprove
+    when amount_usd <= 0 || amount_usd > 50 => Deny
+  }
+
+  actor ExpenseActor keyed_by(claim_id: Id) {
+    state {
+      decided: Bool = false
+      approved: Bool = false
+      amount: Int = 0
+    }
+
+    on c: ExpenseClaim from Employee {
+      require !decided
+      decided = true
+      amount = c.amount_usd
+      let v = decide CheckLimit(c.amount_usd)
+      if v == AutoApprove {
+        approved = true
+      }
+      emit ClaimDecided(claim_id, v) -> External
+    }
+  }
+
+  verify LimitProof {
+    bounds { Id: {"C1"} amount_usd: {0, 25, 100} MaxMailboxes: {3} MaxAgentSteps: {0} }
+    world_emit Employee : ExpenseClaim -> ExpenseActor
+
+    invariant NeverAutoApproveOver50:
+      always forall e in ExpenseActor:
+        e.approved implies (e.amount > 0 && e.amount <= 50)
+  }
+}

@@ -1,0 +1,18 @@
+# Environment Binding Overlay for SimpleSupportDesk (shared by .NET Foundry and Python LangGraph!)
+
+[foundry]
+endpoint = "https://daniel-foundry-1.cognitiveservices.azure.com"
+
+[models.tiers."support-llm"]
+provider = "foundry"
+deployment = "gpt-5.4-mini"
+protocol = "chat_completions"
+
+[judges.decision_tiers."fast-judge"]
+provider = "foundry"
+deployment = "gpt-4.1-nano"
+mode = "calibrated_logprobs"
+
+[tunables]
+# Validated against desk.aorg proven bounds [0.50..0.85] at boot!
+"ScreenRoute#0" = 0.65

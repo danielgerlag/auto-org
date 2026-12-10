@@ -1,0 +1,22 @@
+<Solution>
+  <Folder Name="/examples/">
+    <Project Path="examples/MemoryCompartments/maf/MemoryCompartments.csproj" />
+    <Project Path="examples/MiniSoftwareFactory/maf/MiniSoftwareFactory.csproj" />
+    <Project Path="examples/RememberingChatBot/maf/RememberingChatBot.csproj" />
+    <Project Path="examples/SimpleSupportDesk/maf/SimpleSupportDesk.csproj" />
+  </Folder>
+  <Folder Name="/src/core/">
+    <Project Path="src/core/AutoOrg.Cli/AutoOrg.Cli.csproj" />
+    <Project Path="src/core/AutoOrg.Core/AutoOrg.Core.csproj" />
+    <Project Path="src/core/AutoOrg.Verify/AutoOrg.Verify.csproj" />
+    <Project Path="src/core/AutoOrg.Visualizer/AutoOrg.Visualizer.csproj" />
+  </Folder>
+  <Folder Name="/src/maf/">
+    <Project Path="src/maf/AutoOrg.Contracts.Generator/AutoOrg.Contracts.Generator.csproj" />
+    <Project Path="src/maf/AutoOrg.Runtime.Foundry/AutoOrg.Runtime.Foundry.csproj" />
+    <Project Path="src/maf/AutoOrg.Runtime.Orleans/AutoOrg.Runtime.Orleans.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/AutoOrg.Tests/AutoOrg.Tests.csproj" />
+  </Folder>
+</Solution>

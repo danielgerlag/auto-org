@@ -1,0 +1,209 @@
+namespace AutoOrg.Core;
+
+public static class ExprEvaluator
+{
+    public static object? Evaluate(
+        Expr expr,
+        IReadOnlyDictionary<string, object?> env,
+        IReadOnlyDictionary<string, double>? tunableOverrides = null,
+        string? tunableKeyPrefix = null,
+        Func<int>? nextTunableIndex = null)
+    {
+        switch (expr)
+        {
+            case LiteralExpr lit:
+                return lit.Value;
+
+            case TunableExpr tun:
+                if (tunableOverrides is not null && nextTunableIndex is not null)
+                {
+                    var key = $"{tunableKeyPrefix}#{nextTunableIndex()}";
+                    if (tunableOverrides.TryGetValue(key, out var v))
+                        return v;
+                }
+                return tun.DefaultVal;
+
+            case IdentExpr id:
+                if (env.TryGetValue(id.Name, out var bound))
+                    return bound;
+                // Bare enum/role symbol resolves to its symbolic identifier string
+                return id.Name;
+
+            case MemberExpr mem:
+                var target = Evaluate(mem.Target, env, tunableOverrides, tunableKeyPrefix, nextTunableIndex);
+                if (target is IReadOnlyDictionary<string, object?> roDict && roDict.TryGetValue(mem.Member, out var rv))
+                    return rv;
+                if (target is IDictionary<string, object?> dict && dict.TryGetValue(mem.Member, out var dv))
+                    return dv;
+                return null;
+
+            case SetLiteralExpr setLit:
+                var hs = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var el in setLit.Elements)
+                {
+                    var ev = Evaluate(el, env, tunableOverrides, tunableKeyPrefix, nextTunableIndex)?.ToString();
+                    if (ev is not null) hs.Add(ev);
+                }
+                return hs;
+
+            case UnaryExpr un when un.Op == "!":
+                return !ToBool(Evaluate(un.Operand, env, tunableOverrides, tunableKeyPrefix, nextTunableIndex));
+
+            case BinaryExpr bin:
+                return EvaluateBinary(bin, env, tunableOverrides, tunableKeyPrefix, nextTunableIndex);
+
+            case CallExpr call:
+                var args = call.Args.Select(a => Evaluate(a, env, tunableOverrides, tunableKeyPrefix, nextTunableIndex)).ToList();
+                return call.FuncName switch
+                {
+                    "is_empty" => args[0] is IEnumerable<string> s ? !s.Any() : args[0] is null or "",
+                    "non_empty" => args[0] is IEnumerable<string> s2 ? s2.Any() : args[0] is not (null or ""),
+                    _ => string.Join(":", args.Select(a => a?.ToString() ?? ""))
+                };
+
+            default:
+                throw new InvalidOperationException($"Unsupported expression: {expr}");
+        }
+    }
+
+    private static object? EvaluateBinary(
+        BinaryExpr bin,
+        IReadOnlyDictionary<string, object?> env,
+        IReadOnlyDictionary<string, double>? tunableOverrides,
+        string? tunableKeyPrefix,
+        Func<int>? nextTunableIndex)
+    {
+        if (bin.Op == "&&")
+            return ToBool(Evaluate(bin.Left, env, tunableOverrides, tunableKeyPrefix, nextTunableIndex))
+                && ToBool(Evaluate(bin.Right, env, tunableOverrides, tunableKeyPrefix, nextTunableIndex));
+        if (bin.Op == "||")
+            return ToBool(Evaluate(bin.Left, env, tunableOverrides, tunableKeyPrefix, nextTunableIndex))
+                || ToBool(Evaluate(bin.Right, env, tunableOverrides, tunableKeyPrefix, nextTunableIndex));
+        if (bin.Op == "implies")
+            return !ToBool(Evaluate(bin.Left, env, tunableOverrides, tunableKeyPrefix, nextTunableIndex))
+                || ToBool(Evaluate(bin.Right, env, tunableOverrides, tunableKeyPrefix, nextTunableIndex));
+
+        var l = Evaluate(bin.Left, env, tunableOverrides, tunableKeyPrefix, nextTunableIndex);
+        var r = Evaluate(bin.Right, env, tunableOverrides, tunableKeyPrefix, nextTunableIndex);
+
+        return bin.Op switch
+        {
+            "==" => ValuesEqual(l, r),
+            "!=" => !ValuesEqual(l, r),
+            "<" => ToDouble(l) < ToDouble(r),
+            "<=" => ToDouble(l) <= ToDouble(r),
+            ">" => ToDouble(l) > ToDouble(r),
+            ">=" => ToDouble(l) >= ToDouble(r),
+            "+" => l is int li && r is int ri ? li + ri : (object)(ToDouble(l) + ToDouble(r)),
+            "-" => l is int li2 && r is int ri2 ? li2 - ri2 : (object)(ToDouble(l) - ToDouble(r)),
+            "in" => r is IEnumerable<string> set && set.Contains(l?.ToString() ?? ""),
+            "subset_of" => l is IEnumerable<string> sub && r is IEnumerable<string> sup && sub.All(sup.Contains),
+            _ => throw new InvalidOperationException($"Unknown binary operator '{bin.Op}'")
+        };
+    }
+
+    public static bool ValuesEqual(object? a, object? b)
+    {
+        if (a is null && b is null) return true;
+        if (a is null || b is null) return false;
+        if (IsNumeric(a) && IsNumeric(b)) return Math.Abs(ToDouble(a) - ToDouble(b)) < 1e-9;
+        if (a is ISet<string> sa && b is ISet<string> sb) return sa.SetEquals(sb);
+        return string.Equals(a.ToString(), b.ToString(), StringComparison.Ordinal);
+    }
+
+    public static bool IsNumeric(object? v) => v is int or long or float or double or decimal;
+    public static double ToDouble(object? v) => v switch
+    {
+        null => 0.0,
+        int i => i,
+        long l => l,
+        double d => d,
+        float f => f,
+        decimal m => (double)m,
+        _ => double.TryParse(v.ToString(), out var p) ? p : 0.0
+    };
+
+    public static bool ToBool(object? v) => v switch
+    {
+        bool b => b,
+        string s => bool.TryParse(s, out var pb) && pb,
+        _ => v is not null
+    };
+
+    public static object? EvaluateDecision(
+        DecisionDecl decision,
+        IReadOnlyDictionary<string, object?> argsEnv,
+        IReadOnlyDictionary<string, double>? tunableOverrides = null,
+        IReadOnlyDictionary<string, DecisionDecl>? allDecisions = null)
+    {
+        int tunableIdx = 0;
+        Func<int> nextIdx = () => tunableIdx++;
+
+        if (decision.HitPolicy == "utility" && decision.Utility is not null)
+        {
+            foreach (var req in decision.Utility.HardConstraints)
+            {
+                if (!ToBool(Evaluate(req, argsEnv, tunableOverrides, decision.Name, nextIdx)))
+                    return -1.0; // Infeasible / vetoed by hard constraint
+            }
+
+            double score = 0.0;
+            foreach (var term in decision.Utility.Terms)
+            {
+                double raw = ToDouble(Evaluate(term.ValueExpr, argsEnv, tunableOverrides, decision.Name, nextIdx));
+                double span = term.MaxVal - term.MinVal;
+                double norm = span <= 0 ? 0.0 : Math.Clamp((raw - term.MinVal) / span, 0.0, 1.0);
+                score += term.Weight * norm;
+            }
+            return Math.Round(score, 6);
+        }
+
+        if (decision.HitPolicy == "protocol" && decision.Protocol is not null)
+        {
+            if (decision.Protocol.ApproversDecisionName is not null
+                && allDecisions is not null
+                && allDecisions.TryGetValue(decision.Protocol.ApproversDecisionName, out var inner))
+            {
+                return EvaluateDecision(inner, argsEnv, tunableOverrides, allDecisions);
+            }
+            return new HashSet<string>(decision.Protocol.StaticApprovers, StringComparer.Ordinal);
+        }
+
+        if (decision.HitPolicy == "collect")
+        {
+            var collected = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var row in decision.Rows)
+            {
+                if (ToBool(Evaluate(row.Condition, argsEnv, tunableOverrides, decision.Name, nextIdx)))
+                {
+                    var val = Evaluate(row.Result, argsEnv, tunableOverrides, decision.Name, nextIdx);
+                    if (val is IEnumerable<string> items)
+                        foreach (var it in items) collected.Add(it);
+                    else if (val is not null)
+                        collected.Add(val.ToString()!);
+                }
+            }
+            return collected;
+        }
+
+        var matches = new List<object?>();
+        foreach (var row in decision.Rows)
+        {
+            if (ToBool(Evaluate(row.Condition, argsEnv, tunableOverrides, decision.Name, nextIdx)))
+            {
+                var res = Evaluate(row.Result, argsEnv, tunableOverrides, decision.Name, nextIdx);
+                if (decision.HitPolicy == "first") return res;
+                matches.Add(res);
+            }
+        }
+
+        if (decision.HitPolicy == "unique")
+        {
+            if (matches.Count != 1)
+                throw new InvalidOperationException($"Decision '{decision.Name}' unique policy violated: matched {matches.Count} rows.");
+            return matches[0];
+        }
+
+        return matches.FirstOrDefault();
+    }
+}

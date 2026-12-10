@@ -1,0 +1,25 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\..\src\core\AutoOrg.Core\AutoOrg.Core.csproj" />
+    <ProjectReference Include="..\..\..\src\core\AutoOrg.Verify\AutoOrg.Verify.csproj" />
+    <ProjectReference Include="..\..\..\src\maf\AutoOrg.Runtime.Foundry\AutoOrg.Runtime.Foundry.csproj" />
+    <ProjectReference Include="..\..\..\src\core\AutoOrg.Visualizer\AutoOrg.Visualizer.csproj" />
+    <!-- Plane 2: Roslyn Incremental Source Generator emitting pure zero-logic DTOs & I*Tool interfaces -->
+    <ProjectReference Include="..\..\..\src\maf\AutoOrg.Contracts.Generator\AutoOrg.Contracts.Generator.csproj"
+                      OutputItemType="Analyzer"
+                      ReferenceOutputAssembly="false" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <AdditionalFiles Include="..\factory.aorg" />
+  </ItemGroup>
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+
+</Project>

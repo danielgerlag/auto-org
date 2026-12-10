@@ -1,0 +1,84 @@
+// ============================================================================
+// Level 05: Parallel Fan-Out (`stash_until`), `extern fn ... ensures`, & Liveness
+// New Concepts: stash_until, extern fn with runtime postcondition, temporal liveness
+// ============================================================================
+
+org Level05ConcurrencyAndExtern version "0.1.0" {
+  msg CancelOrder(order_id: Id, captured_usd: Int, days_used: Int)
+  msg OrderContext(order_id: Id, captured_usd: Int, days_used: Int)
+  msg EligibilityReady(order_id: Id, eligible: Bool)
+  msg RefundPaid(order_id: Id, amount_usd: Int)
+
+  // Host-language math hook: TLA+ & OrgStepKernel enforce `result <= captured_usd`!
+  extern fn calc_prorated_refund(captured_usd: Int, days_used: Int) -> Int
+    ensures result >= 0 && result <= captured_usd
+
+  tool RefundApi {
+    effect: external_irreversible
+    op refund_card(order_id: Id, amount_usd: Int) -> Str
+  }
+
+  // Parallel fan-out: emits to SettlementActor AND EligibilityActor simultaneously!
+  actor IntakeActor keyed_by(order_id: Id) {
+    on c: CancelOrder from Customer {
+      emit OrderContext(order_id, c.captured_usd, c.days_used) -> SettlementActor, EligibilityActor
+    }
+  }
+
+  actor EligibilityActor keyed_by(order_id: Id) {
+    on ctx: OrderContext from IntakeActor {
+      emit EligibilityReady(order_id, ctx.days_used <= 30) -> SettlementActor
+    }
+  }
+
+  actor SettlementActor keyed_by(order_id: Id) {
+    state {
+      initialized: Bool = false
+      settled: Bool = false
+      captured_usd: Int = 0
+      days_used: Int = 0
+      refunded_usd: Int = 0
+    }
+
+    on ctx: OrderContext from IntakeActor {
+      require !initialized
+      initialized = true
+      captured_usd = ctx.captured_usd
+      days_used = ctx.days_used
+    }
+
+    on el: EligibilityReady from EligibilityActor {
+      // Without `stash_until initialized`, parallel fan-out races drop EligibilityReady and wedge liveness!
+      stash_until initialized
+      require !settled
+      settled = true
+      if el.eligible {
+        let amt = extern calc_prorated_refund(captured_usd, days_used)
+        refunded_usd = amt
+        call RefundApi.refund_card(order_id, amt)
+        emit RefundPaid(order_id, amt) -> External
+      }
+    }
+  }
+
+  verify ConservationAndLiveness {
+    bounds {
+      Id: {"O1"}
+      captured_usd: {100}
+      days_used: {10, 45}
+      calc_prorated_refund: {0, 65, 100}
+      MaxMailboxes: {5}
+      MaxAgentSteps: {1}
+    }
+    world_emit Customer : CancelOrder -> IntakeActor
+
+    // Safety: never refund more than captured (guaranteed by `extern fn ... ensures`)
+    invariant NeverOverRefund:
+      always forall s in SettlementActor:
+        s.refunded_usd <= s.captured_usd
+
+    // Liveness: every order settles cleanly even when EligibilityReady races ahead of OrderContext!
+    temporal EveryCancellationSettles:
+      eventually forall s in SettlementActor: s.settled
+  }
+}

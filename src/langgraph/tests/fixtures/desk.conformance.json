@@ -1,0 +1,98 @@
+{
+  "orgName": "SimpleSupportDesk",
+  "contractSha256": "6db36aafff9753a595d3288f7e0d7897fb4dfcc8dbb086bb27ea338fd2414ae8",
+  "lawSha256": "2346f1df1aef06540069ec66d4d3d164d097887d1017e7f4a52c2237361bd74e",
+  "vectors": [
+    {
+      "name": "RefundGateActor_on_CustomerTicket",
+      "actorName": "RefundGateActor",
+      "entityKey": "CONF-1",
+      "envelope": {
+        "envelopeId": "conf_RefundGateActor_CustomerTicket_1",
+        "correlationId": "CONF-1",
+        "sender": "Customer",
+        "target": "RefundGateActor",
+        "msgType": "CustomerTicket",
+        "payload": {
+          "ticket_id": "CONF-1",
+          "body": "sample"
+        }
+      },
+      "mockJudgeResult": {
+        "status": "Ok",
+        "prompt_injection": 0.05
+      },
+      "expectedOutcome": "committed",
+      "expectedFields": {
+        "dropped": false,
+        "resolved": false,
+        "paid": false,
+        "refund_usd": 0,
+        "pending_usd": 0,
+        "pending_reply": "",
+        "approvals": []
+      },
+      "expectedIrreversibleIdempotencyKeys": []
+    },
+    {
+      "name": "RefundGateActor_on_DraftResolution",
+      "actorName": "RefundGateActor",
+      "entityKey": "CONF-1",
+      "envelope": {
+        "envelopeId": "conf_RefundGateActor_DraftResolution_1",
+        "correlationId": "CONF-1",
+        "sender": "SupportAgent",
+        "target": "RefundGateActor",
+        "msgType": "DraftResolution",
+        "payload": {
+          "ticket_id": "CONF-1",
+          "reply": "sample",
+          "refund_usd": 40
+        }
+      },
+      "mockJudgeResult": null,
+      "expectedOutcome": "committed",
+      "expectedFields": {
+        "dropped": false,
+        "resolved": true,
+        "paid": true,
+        "refund_usd": 40,
+        "pending_usd": 0,
+        "pending_reply": "",
+        "approvals": []
+      },
+      "expectedIrreversibleIdempotencyKeys": [
+        "SimpleSupportDesk:RefundGateActor:CONF-1:conf_RefundGateActor_DraftResolution_1:1"
+      ]
+    },
+    {
+      "name": "RefundGateActor_on_ApprovalGranted",
+      "actorName": "RefundGateActor",
+      "entityKey": "CONF-1",
+      "envelope": {
+        "envelopeId": "conf_RefundGateActor_ApprovalGranted_1",
+        "correlationId": "CONF-1",
+        "sender": "Manager",
+        "target": "RefundGateActor",
+        "msgType": "ApprovalGranted",
+        "payload": {
+          "ticket_id": "CONF-1",
+          "role": "sample",
+          "payload_hash": "h123456"
+        }
+      },
+      "mockJudgeResult": null,
+      "expectedOutcome": "guard_blocked",
+      "expectedFields": {
+        "dropped": false,
+        "resolved": false,
+        "paid": false,
+        "refund_usd": 0,
+        "pending_usd": 0,
+        "pending_reply": "",
+        "approvals": []
+      },
+      "expectedIrreversibleIdempotencyKeys": []
+    }
+  ]
+}

@@ -1,0 +1,79 @@
+---
+title: Memory & Concrete Bindings
+description: Private agent memory, shared memory_group compartments, propose quarantine, and concrete storage bindings.
+---
+
+# Memory Scopes & Concrete Bindings
+
+Real organizations do not dump every agent into one flat vector database. `auto-org` models memory along three orthogonal dimensions: **Modality**, **Visibility Scope**, and **Concrete Binding**.
+
+---
+
+## 1. Storage Modalities & Concrete Backends
+
+| `.aorg` Kind | Semantics | Built-In Concrete Backend (`aorg.<env>.toml`) | Production Cloud Mapping |
+| :--- | :--- | :--- | :--- |
+| **`kv`** | Mutable key-value state | `json_kv` (atomic JSON file per store/agent) | Cosmos DB / Redis / Postgres |
+| **`artifact`** | Immutable versioned documents | `artifact_dir` (content-addressed `<sha256>.txt` + `index.json`) | Azure Blob Storage (immutable) / S3 |
+| **`semantic`** | Vector similarity search + `propose` quarantine | `foundry_embeddings` (live `text-embedding-3-small` vectors + cosine search) | Foundry IQ / Azure AI Search / `pgvector` |
+| **`log`** | Append-only tamper-evident trail | `jsonl_hash_log` (SHA-256 hash-chained `.jsonl` with `VerifyHashChain()`) | Cosmos DB Change Feed / Immutable Ledger |
+
+---
+
+## 2. Three Visibility Scopes
+
+1. **`private_memory { ... }` (Agent-Isolated)**:
+   - Declared inside an `agent` block and bound via `[memories."AgentName.store_name"]`.
+   - Automatically exposed to that agent as `private_write_<store>` and injected into its context—**physically unreadable by any sibling agent** (`OrgSecurityViolationException`).
+2. **Overlapping `memory_group`s (Compartments)**:
+   - Group shared `memory` stores with per-store capabilities (`read`, `write`, `append`, `propose`, `curate`), optionally attenuated per agent (`OpsShared(read)`).
+   - `propose` writes into a **staging quarantine**—invisible to `read`/`query` consumers until explicitly curated, preventing hallucinated lessons from poisoning shared memory.
+3. **Confidentiality Taint Walls (`classification: Restricted`)**:
+   - `policy { deny classification(Restricted) ~> external }` statically blocks any agent that reads `Restricted` memory from emitting directly to `External`.
+
+---
+
+## 3. Declarative Concrete Binding (`bindings/aorg.dev.toml`)
+
+Keep `.aorg` 100% storage-agnostic and bind concrete backends per environment in TOML:
+
+```toml
+[memories.ServiceCatalog]
+backend = "json_kv"
+path = "../data/service-catalog.json"
+
+[memories.RunbookArtifacts]
+backend = "artifact_dir"
+path = "../data/runbooks"
+
+[memories.IncidentKnowledge]
+backend = "foundry_embeddings"
+deployment = "text-embedding-3-small"
+path = "../data/incident-knowledge.vectors.json"
+
+[memories.IncidentAuditLog]
+backend = "jsonl_hash_log"
+path = "../data/incident-audit.jsonl"
+
+[memories."TriageAgent.triage_notes"]
+backend = "json_kv"
+path = "../data/private/TriageAgent-notes.json"
+
+# Optional: persist MAF AgentSession conversation threads for agents declaring `thread_by(<field>)`
+[threads]
+backend = "json_dir"
+path = "../data/threads"
+```
+
+## 4. Try the Full Runnable Example
+
+```bash
+# MAF (.NET 10) — runs TriageAgent + SecurityAgent live on Foundry with real embeddings, artifacts, private JSON KVs & hash-chained audit log
+dotnet run --project examples/MemoryCompartments/maf
+
+# Or watch memory reads, writes, and quarantined proposals live in the visualizer (http://127.0.0.1:5182)
+dotnet run --project examples/MemoryCompartments/maf -- --serve
+
+# LangGraph (Python 3.12)
+src/langgraph/.venv/bin/python examples/MemoryCompartments/langgraph/app.py
+```

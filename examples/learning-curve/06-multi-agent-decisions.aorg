@@ -1,0 +1,127 @@
+// ============================================================================
+// Level 06: Multi-Department Org — Utility Scoring, DACI Protocol & Taint Walls
+// New Concepts: by utility, by protocol(daci), table(collect), Restricted Chinese wall
+// ============================================================================
+
+org Level06DealDesk version "0.1.0" {
+  msg LeadInquiry(deal_id: Id, annual_usd: Int, discount_pct: Int, custom_legal: Bool)
+  msg DealProposal(deal_id: Id, annual_usd: Int, discount_pct: Int, custom_legal: Bool)
+  msg ApprovalGranted(deal_id: Id, role: Str, payload_hash: Hash)
+  msg DealClosed(deal_id: Id, annual_usd: Int)
+
+  tool ESignApi {
+    effect: external_irreversible
+    op send_contract(deal_id: Id, annual_usd: Int) -> Str
+  }
+
+  memory PublicPricing  : artifact { classification: Public }
+  memory LegalPlaybook  : semantic { classification: Restricted }
+
+  memory_group SalesContext { PublicPricing: read }
+  memory_group LegalVault   { LegalPlaybook: read | write }
+
+  role CFO            { sla: 24h on_timeout -> default_reject }
+  role GeneralCounsel { sla: 24h on_timeout -> default_reject }
+
+  // 1. Multi-objective utility model aligning Sales trade-offs explicitly
+  decision ScoreDeal(annual_usd: Int, discount_pct: Int) -> Float by utility {
+    require discount_pct <= 40
+    maximize + 0.70 * linear(annual_usd, 0..500000) - 0.30 * linear(discount_pct, 0..40)
+  }
+
+  // 2. Composable approval matrix (`table(collect)` avoids else-if shadowing!)
+  decision RequiredRoles(annual_usd: Int, discount_pct: Int, custom_legal: Bool) -> Set<Role> by table(collect) {
+    when custom_legal                               => {GeneralCounsel}
+    when annual_usd > 100000 || discount_pct > 20   => {CFO}
+  }
+
+  // 3. Reusable DACI governance protocol composing RequiredRoles
+  decision GovernDeal(annual_usd: Int, discount_pct: Int, custom_legal: Bool) -> Set<Role> by protocol(daci) {
+    approvers: decide RequiredRoles(annual_usd, discount_pct, custom_legal)
+    vetoers: {GeneralCounsel, CFO}
+  }
+
+  agent SalesAgent {
+    harness { model: tier("sales-llm"), max_turns: 6 }
+    memory_groups: [SalesContext]
+    tools: []
+    decisions: [ScoreDeal, RequiredRoles]
+    receives: [LeadInquiry]
+    emits: [DealProposal -> DealDeskActor]
+    escalates_to: CFO
+    directive: "Use ScoreDeal and RequiredRoles to structure an optimal DealProposal and emit it to DealDeskActor."
+  }
+
+  // Legal analyst reads Restricted LegalPlaybook, emits ONLY internal messages (never External!)
+  agent LegalAnalystAgent {
+    harness { model: tier("legal-llm"), max_turns: 4 }
+    memory_groups: [LegalVault]
+    tools: []
+    decisions: []
+    receives: [DealProposal]
+    emits: []
+    escalates_to: GeneralCounsel
+    directive: "Advise GeneralCounsel privately on non-standard indemnity clauses."
+  }
+
+  actor DealDeskActor keyed_by(deal_id: Id) {
+    state {
+      closed: Bool = false
+      annual_usd: Int = 0
+      discount_pct: Int = 0
+      custom_legal: Bool = false
+      required_roles: Set<Role> = {}
+      approvals: Set<Role> = {}
+    }
+
+    on p: DealProposal from SalesAgent {
+      require !closed && p.annual_usd > 0
+      annual_usd = p.annual_usd
+      discount_pct = p.discount_pct
+      custom_legal = p.custom_legal
+      let req = decide GovernDeal(p.annual_usd, p.discount_pct, p.custom_legal)
+      required_roles = req
+      if is_empty(req) {
+        closed = true
+        call ESignApi.send_contract(deal_id, p.annual_usd)
+        emit DealClosed(deal_id, p.annual_usd) -> External
+      } else {
+        request_approval req on_hash deal_id
+      }
+    }
+
+    on sig: ApprovalGranted from CFO | GeneralCounsel {
+      require !closed && non_empty(required_roles)
+      approvals += sig.role
+      if required_roles subset_of approvals {
+        closed = true
+        call ESignApi.send_contract(deal_id, annual_usd)
+        emit DealClosed(deal_id, annual_usd) -> External
+      }
+    }
+  }
+
+  policy CorporateControls {
+    deny agent(*) -> tool(ESignApi)
+    deny classification(Restricted) ~> external
+  }
+
+  verify DealGovernanceProofs {
+    bounds {
+      Id: {"D1"}
+      annual_usd: {50000, 200000}
+      discount_pct: {10, 30}
+      MaxMailboxes: {5}
+      MaxAgentSteps: {2}
+    }
+    world_emit Prospect : LeadInquiry -> SalesAgent
+
+    invariant CustomLegalAlwaysHasGC:
+      always forall d in DealDeskActor:
+        (d.closed && d.custom_legal) implies (GeneralCounsel in d.approvals)
+
+    invariant LargeOrHighDiscountHasCFO:
+      always forall d in DealDeskActor:
+        (d.closed && (d.annual_usd > 100000 || d.discount_pct > 20)) implies (CFO in d.approvals)
+  }
+}

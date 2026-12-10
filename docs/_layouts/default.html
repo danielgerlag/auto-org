@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>{% if page.title %}{{ page.title }} · {{ site.title }}{% else %}{{ site.title }}{% endif %}</title>
+  <meta name="description" content="{{ page.description | default: site.description }}" />
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><circle cx='16' cy='16' r='14' fill='%234f46e5'/><circle cx='16' cy='16' r='6' fill='%2322d3ee'/></svg>" />
+  <link rel="stylesheet" href="{{ '/assets/style.css' | relative_url }}" />
+</head>
+<body>
+  <div class="shell">
+    <aside class="sidebar">
+      <a class="brand" href="{{ '/' | relative_url }}">
+        <span class="brand-dot"></span>
+        <span>
+          <strong>auto-org</strong>
+          <small>v1.0 · .aorg DSL</small>
+        </span>
+      </a>
+
+      <nav class="nav">
+        <div class="nav-group">Start</div>
+        <a href="{{ '/' | relative_url }}" class="{% if page.url == '/' or page.url == '/index.html' %}active{% endif %}">Overview</a>
+        <a href="{{ '/getting-started.html' | relative_url }}" class="{% if page.url contains 'getting-started' %}active{% endif %}">Getting Started</a>
+        <a href="{{ '/examples.html' | relative_url }}" class="{% if page.url contains 'examples' %}active{% endif %}">Progressive Examples</a>
+
+        <div class="nav-group">Core Concepts</div>
+        <a href="{{ '/language.html' | relative_url }}" class="{% if page.url contains 'language' %}active{% endif %}">Language Reference</a>
+        <a href="{{ '/architecture.html' | relative_url }}" class="{% if page.url contains 'architecture' %}active{% endif %}">Three-Plane Architecture</a>
+        <a href="{{ '/memory.html' | relative_url }}" class="{% if page.url contains 'memory' %}active{% endif %}">Memory &amp; Bindings</a>
+        <a href="{{ '/verification.html' | relative_url }}" class="{% if page.url contains 'verification' %}active{% endif %}">Formal Verification</a>
+
+        <div class="nav-group">Execution &amp; Tooling</div>
+        <a href="{{ '/runtimes.html' | relative_url }}" class="{% if page.url contains 'runtimes' %}active{% endif %}">Foundry, Orleans &amp; LangGraph</a>
+        <a href="{{ '/cli.html' | relative_url }}" class="{% if page.url contains 'cli' %}active{% endif %}">CLI &amp; Authoring Skills</a>
+      </nav>
+    </aside>
+
+    <main class="content">
+      <article class="prose">
+        {{ content }}
+      </article>
+      <footer class="doc-footer">
+        <span>auto-org v1 · <em>Prompting is Advice; Topology is Law.</em></span>
+      </footer>
+    </main>
+  </div>
+</body>
+</html>

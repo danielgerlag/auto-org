@@ -1,0 +1,44 @@
+# Concrete Cross-Session Storage & Foundry Bindings for RememberingChatBot
+# Files under ../data/ persist across restarts so the bot remembers you in future sessions!
+
+[foundry]
+endpoint = "https://daniel-foundry-1.cognitiveservices.azure.com"
+
+[models.tiers."chat-llm"]
+provider = "foundry"
+deployment = "gpt-5.4-mini"
+protocol = "chat_completions"
+
+[judges.decision_tiers."fast-judge"]
+provider = "foundry"
+deployment = "gpt-4.1-nano"
+mode = "calibrated_logprobs"
+
+[tunables]
+"MessagePolicy#0" = 0.65
+"MessagePolicy#1" = 0.65
+
+# --- Concrete Persistent Memory Stores ---
+
+[memories.UserFacts]
+backend = "json_kv"
+path = "../data/user-facts.json"
+
+[memories.EpisodicMemory]
+backend = "foundry_embeddings"
+deployment = "text-embedding-3-small"
+path = "../data/episodic-memory.vectors.json"
+
+[memories.ChatTranscriptLog]
+backend = "jsonl_hash_log"
+path = "../data/chat-transcript.jsonl"
+
+[memories."ChatAgent.session_notes"]
+backend = "json_kv"
+path = "../data/private/chat-agent-notes.json"
+
+# --- Persistent Conversation Threads (`agent ChatAgent thread_by(session_id)`) ---
+
+[threads]
+backend = "json_dir"
+path = "../data/threads"

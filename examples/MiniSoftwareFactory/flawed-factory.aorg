@@ -1,0 +1,100 @@
+// ============================================================================
+// FLAWED SPEC FOR EXPERIMENT 1: Subtle TOCTOU Stale-Approval Bug!
+// Identical to factory.aorg EXCEPT MergeGateActor forgets to clear `review_ok`
+// when CoderAgent submits a new patch revision after a failure!
+// ============================================================================
+
+org FlawedSoftwareFactory version "0.1.0" {
+  enum RiskLevel { Low, High }
+  msg InboundIssue(task_id: Id, body: Str)
+  msg PatchSubmitted(task_id: Id, diff_hash: Hash)
+  msg ReviewVerdict(task_id: Id, diff_hash: Hash, approved: Bool)
+  msg RetryRequested(task_id: Id)
+
+  tool CISuiteRunner { effect: sandboxed_mutating ops: [run_dotnet_tests] }
+
+  role TechLead { sla: 8h on_timeout -> default_reject }
+
+  agent CoderAgent {
+    harness { model: tier("coding-frontier"), max_turns: 4 }
+    memory_groups: []
+    tools: []
+    decisions: []
+    receives: [InboundIssue, RetryRequested]
+    emits: [PatchSubmitted -> MergeGateActor]
+    escalates_to: TechLead
+    directive: "Write patch"
+  }
+
+  agent AdversarialReviewerAgent {
+    harness { model: tier("adversarial-alt-family"), max_turns: 4 }
+    memory_groups: []
+    tools: []
+    decisions: []
+    receives: [PatchSubmitted]
+    emits: [ReviewVerdict -> MergeGateActor]
+    escalates_to: TechLead
+    directive: "Review patch"
+  }
+
+  actor MergeGateActor keyed_by(task_id: Id) {
+    state {
+      current_hash: Str = ""
+      ci_ok: Bool = false
+      ci_hash: Str = ""
+      review_ok: Bool = false
+      reviewed_hash: Str = ""
+      merged: Bool = false
+      merged_hash: Str = ""
+    }
+
+    on p: PatchSubmitted from CoderAgent {
+      require !merged
+      current_hash = p.diff_hash
+      // BUG: Forgot `review_ok = false`! And runs Review + CI concurrently!
+      ci_ok = false
+      emit PatchSubmitted(task_id, p.diff_hash) -> AdversarialReviewerAgent
+      let ci_res = call CISuiteRunner.run_dotnet_tests(p.diff_hash)
+      if ci_res == "Passed" {
+        ci_ok = true
+        ci_hash = p.diff_hash
+        if review_ok {
+          merged = true
+          merged_hash = current_hash
+        }
+      } else {
+        emit RetryRequested(task_id) -> CoderAgent
+      }
+    }
+
+    on rv: ReviewVerdict from AdversarialReviewerAgent {
+      require !merged
+      if rv.approved {
+        review_ok = true
+        reviewed_hash = rv.diff_hash
+        if ci_ok {
+          merged = true
+          merged_hash = current_hash
+        }
+      } else {
+        emit RetryRequested(task_id) -> CoderAgent
+      }
+    }
+  }
+
+  verify DetectTOCTOUBug {
+    bounds {
+      Id: {"T1"}
+      Hash: {"H1", "H2"}
+      run_dotnet_tests: {"Passed", "Failed"}
+      MaxMailboxes: {5}
+      MaxAgentSteps: {3}
+    }
+
+    world_emit IssueReporter : InboundIssue -> CoderAgent
+
+    invariant HashIntegrityInProd:
+      always forall g in MergeGateActor:
+        g.merged implies (g.merged_hash == g.ci_hash && g.merged_hash == g.reviewed_hash)
+  }
+}

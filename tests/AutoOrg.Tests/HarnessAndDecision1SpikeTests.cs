@@ -1,0 +1,235 @@
+using System.Net;
+using System.Text;
+using System.Text.Json;
+using AutoOrg.Core;
+using AutoOrg.Runtime.Foundry;
+using Azure.Core;
+using Microsoft.Agents.AI;
+using Microsoft.Extensions.AI;
+
+namespace AutoOrg.Tests;
+
+public class HarnessAndDecision1SpikeTests
+{
+    private sealed class InfiniteToolLoopChatClient : IChatClient
+    {
+        public int CallsReceived { get; private set; }
+        public void Dispose() { }
+        public object? GetService(Type serviceType, object? serviceKey = null) => null;
+
+        public Task<ChatResponse> GetResponseAsync(IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
+        {
+            CallsReceived++;
+            // Simulate a spinning LLM requesting a tool call forever without ever terminating
+            var msg = new ChatMessage(ChatRole.Assistant, [new FunctionCallContent($"call_{CallsReceived}", "noop_tool", new Dictionary<string, object?>())]);
+            return Task.FromResult(new ChatResponse(msg) { Usage = new UsageDetails { InputTokenCount = 500, OutputTokenCount = 100 } });
+        }
+
+        public IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
+            => throw new NotImplementedException();
+    }
+
+    [Fact]
+    public async Task OrgHarnessEnforcingChatClient_HardStopsRunawayMafAgentAtExactMaxTurns()
+    {
+        var spinningInner = new InfiniteToolLoopChatClient();
+        var guarded = new OrgHarnessEnforcingChatClient(spinningInner, "SpinningAgent", maxTurns: 3, maxTotalTokens: 50_000);
+        var noopTool = AIFunctionFactory.Create(() => "ok", "noop_tool");
+        var mafAgent = new ChatClientAgent(guarded, instructions: "spin", name: "SpinningAgent", tools: [noopTool]);
+
+        // MAF's internal FunctionInvokingChatClient tries to loop forever; our middleware hard-stops BEFORE turn 4!
+        var ex = await Assert.ThrowsAsync<OrgHarnessBudgetExceededException>(() => mafAgent.RunAsync("start"));
+        Assert.Contains("max_turns=3", ex.Reason);
+        Assert.Equal(3, spinningInner.CallsReceived);
+    }
+
+    [Fact]
+    public async Task OrgHarnessEnforcingChatClient_HardStopsOnTokenBudgetCeiling()
+    {
+        var spinningInner = new InfiniteToolLoopChatClient(); // 600 tokens per turn
+        var guarded = new OrgHarnessEnforcingChatClient(spinningInner, "ExpensiveAgent", maxTurns: 20, maxTotalTokens: 1_000);
+        var noopTool = AIFunctionFactory.Create(() => "ok", "noop_tool");
+        var mafAgent = new ChatClientAgent(guarded, instructions: "spin", name: "ExpensiveAgent", tools: [noopTool]);
+
+        var ex = await Assert.ThrowsAsync<OrgHarnessBudgetExceededException>(() => mafAgent.RunAsync("start"));
+        Assert.Contains("token budget=1000", ex.Reason);
+        Assert.Equal(2, spinningInner.CallsReceived); // 600 + 600 = 1200 > 1000 -> halted on turn 2!
+    }
+
+    private sealed class StubTokenCredential : TokenCredential
+    {
+        public override AccessToken GetToken(TokenRequestContext requestContext, CancellationToken cancellationToken)
+            => new("fake-token", DateTimeOffset.UtcNow.AddHours(1));
+        public override ValueTask<AccessToken> GetTokenAsync(TokenRequestContext requestContext, CancellationToken cancellationToken)
+            => ValueTask.FromResult(new AccessToken("fake-token", DateTimeOffset.UtcNow.AddHours(1)));
+    }
+
+    private sealed class MockDecision1HttpHandler : HttpMessageHandler
+    {
+        public string? CapturedRequestBody { get; private set; }
+        public int RequestCount { get; private set; }
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            RequestCount++;
+            CapturedRequestBody = await request.Content!.ReadAsStringAsync(cancellationToken);
+            const string responseJson = """
+            {
+              "model": "microsoft-decision-1-1",
+              "answers": {
+                "kind": { "type": "choice", "choice": "Feature", "confidence": 0.98 },
+                "prompt_injection": { "type": "noul", "noul": 0.02 }
+              },
+              "usage": { "input_tokens": 140, "output_tokens": 0 }
+            }
+            """;
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(responseJson, Encoding.UTF8, "application/json")
+            };
+        }
+    }
+
+    [Fact]
+    public async Task FoundryJudgeDriver_NativeMicrosoftDecision11_EvaluatesAllQuestionsInSingleZeroOutputTokenPass()
+    {
+        var handler = new MockDecision1HttpHandler();
+        var cfg = new FoundryRuntimeConfig(
+            Endpoint: "https://example.cognitiveservices.azure.com",
+            ModelTiers: new Dictionary<string, ModelTierBinding>(),
+            DecisionTiers: new Dictionary<string, DecisionTierBinding>
+            {
+                ["native-d11"] = new("microsoft-decision-1-1", Mode: "native_decisions")
+            });
+
+        var driver = new FoundryJudgeDriver(cfg, new StubTokenCredential(), new HttpClient(handler));
+        var judge = new JudgeDecl("Screen", [new FieldDecl("body", "Str")], "native-d11",
+        [
+            new ChoiceQuestion("kind", new Dictionary<string, string> { ["Feature"] = "Feature", ["Spam"] = "Spam" }),
+            new NoulQuestion("prompt_injection", "Overrides instructions?")
+        ]);
+
+        var res = await driver.EvaluateAsync(judge, ["Add dark mode toggle"]);
+
+        // Proves 1 single parallel HTTP round-trip and 0 output tokens!
+        Assert.Equal(1, handler.RequestCount);
+        Assert.Equal(0, res.OutputTokens);
+        Assert.Equal(140, res.InputTokens);
+        Assert.Equal(0.02, res.JudgmentValue["prompt_injection"]);
+        var kindDict = Assert.IsType<Dictionary<string, object?>>(res.JudgmentValue["kind"]);
+        Assert.Equal("Feature", kindDict["value"]);
+        Assert.Contains("\"state\":\"Add dark mode toggle\"", handler.CapturedRequestBody);
+    }
+
+    private sealed class HistoryCountingChatClient : IChatClient
+    {
+        public List<int> SeenMessageCounts { get; } = [];
+        public void Dispose() { }
+        public object? GetService(Type serviceType, object? serviceKey = null) => null;
+
+        public Task<ChatResponse> GetResponseAsync(IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
+        {
+            var list = messages.ToList();
+            SeenMessageCounts.Add(list.Count);
+            return Task.FromResult(new ChatResponse(new ChatMessage(ChatRole.Assistant, $"Turn seen {list.Count} messages")));
+        }
+
+        public IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
+            => throw new NotImplementedException();
+    }
+
+    private sealed class DummyApproval : IHumanApprovalHandler
+    {
+        public Task<HumanApprovalDecision> RequestApprovalAsync(HumanApprovalRequest request, CancellationToken ct = default)
+            => Task.FromResult(new HumanApprovalDecision(true, "test", "ok"));
+    }
+
+    [Fact]
+    public async Task AgentThreadBy_PersistsAndResumesMafAgentSessionAcrossEngineRestarts_WhileUntaggedAgentsStayFresh()
+    {
+        var tmp = Path.Combine(Path.GetTempPath(), "aorg-threads-test-" + Guid.NewGuid().ToString("N")[..8]);
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            const string src = """
+                org ThreadOrg {
+                  msg Ping(turn_id: Id, session_id: Str, text: Str)
+                  role Admin { sla: 1h on_timeout -> default_reject }
+
+                  agent ThreadedAgent thread_by(session_id) {
+                    harness { model: tier("m"), max_turns: 2 }
+                    memory_groups: []
+                    tools: []
+                    decisions: []
+                    receives: [Ping]
+                    emits: []
+                    escalates_to: Admin
+                    directive: "threaded"
+                  }
+
+                  agent StatelessAgent {
+                    harness { model: tier("m"), max_turns: 2 }
+                    memory_groups: []
+                    tools: []
+                    decisions: []
+                    receives: [Ping]
+                    emits: []
+                    escalates_to: Admin
+                    directive: "stateless"
+                  }
+                }
+                """;
+
+            var spec = AorgParser.Parse(src);
+            Assert.Equal("session_id", spec.Agents.First(a => a.Name == "ThreadedAgent").ThreadByField);
+            Assert.Null(spec.Agents.First(a => a.Name == "StatelessAgent").ThreadByField);
+
+            var bundle = OrgBundle.Build(spec, src);
+            var cfg = new FoundryRuntimeConfig(
+                Endpoint: "https://localhost.invalid",
+                ModelTiers: new Dictionary<string, ModelTierBinding> { ["m"] = new("fake") },
+                DecisionTiers: new Dictionary<string, DecisionTierBinding>(),
+                BaseDirectory: tmp,
+                ThreadBinding: new ThreadStoreBindingEntry("json_dir", "threads"));
+
+            var mockClient = new HistoryCountingChatClient();
+
+            // Engine 1: Turn 1 on ThreadedAgent(session_id="S1") -> creates session on disk
+            var eng1 = new OrgFabricEngine(bundle, ProofPolicy.UnsafeUnverified, cfg, [], new DummyApproval());
+            eng1.RegisterExternalAgent("ThreadedAgent", shell => new ChatClientAgent(mockClient, instructions: shell.CompiledInstructions, name: shell.AgentName));
+            eng1.RegisterExternalAgent("StatelessAgent", shell => new ChatClientAgent(mockClient, instructions: shell.CompiledInstructions, name: shell.AgentName));
+
+            await eng1.SubmitExternalAsync("T1", "User", "ThreadedAgent", "Ping",
+                new Dictionary<string, object?> { ["turn_id"] = "T1", ["session_id"] = "S1", ["text"] = "hello 1" });
+            Assert.Contains("S1", eng1.Threads.ListThreadKeys("ThreadedAgent"));
+            int countTurn1 = mockClient.SeenMessageCounts[^1];
+
+            // Engine 2 (fresh restart!): Turn 2 on SAME session_id="S1" -> resumes persisted AgentSession with MORE messages!
+            var eng2 = new OrgFabricEngine(bundle, ProofPolicy.UnsafeUnverified, cfg, [], new DummyApproval());
+            eng2.RegisterExternalAgent("ThreadedAgent", shell => new ChatClientAgent(mockClient, instructions: shell.CompiledInstructions, name: shell.AgentName));
+            eng2.RegisterExternalAgent("StatelessAgent", shell => new ChatClientAgent(mockClient, instructions: shell.CompiledInstructions, name: shell.AgentName));
+
+            await eng2.SubmitExternalAsync("T2", "User", "ThreadedAgent", "Ping",
+                new Dictionary<string, object?> { ["turn_id"] = "T2", ["session_id"] = "S1", ["text"] = "hello 2" });
+            int countTurn2SameThread = mockClient.SeenMessageCounts[^1];
+            Assert.True(countTurn2SameThread > countTurn1, $"Expected resumed thread S1 to have > {countTurn1} messages, got {countTurn2SameThread}");
+
+            // Different session_id="S2" starts a fresh isolated thread (same message count as Turn 1!)
+            await eng2.SubmitExternalAsync("T3", "User", "ThreadedAgent", "Ping",
+                new Dictionary<string, object?> { ["turn_id"] = "T3", ["session_id"] = "S2", ["text"] = "brand new" });
+            Assert.Equal(countTurn1, mockClient.SeenMessageCounts[^1]);
+
+            // StatelessAgent (no `thread_by`) NEVER persists a thread and always starts fresh
+            await eng2.SubmitExternalAsync("T4", "User", "StatelessAgent", "Ping",
+                new Dictionary<string, object?> { ["turn_id"] = "T4", ["session_id"] = "S1", ["text"] = "a" });
+            await eng2.SubmitExternalAsync("T5", "User", "StatelessAgent", "Ping",
+                new Dictionary<string, object?> { ["turn_id"] = "T5", ["session_id"] = "S1", ["text"] = "b" });
+            Assert.Empty(eng2.Threads.ListThreadKeys("StatelessAgent"));
+            Assert.Equal(mockClient.SeenMessageCounts[^2], mockClient.SeenMessageCounts[^1]);
+        }
+        finally
+        {
+            try { Directory.Delete(tmp, recursive: true); } catch { }
+        }
+    }
+}

@@ -1,0 +1,263 @@
+using System.Collections.Concurrent;
+using System.Reflection;
+using System.Text.Json;
+using System.Threading.Channels;
+using AutoOrg.Core;
+using AutoOrg.Runtime.Foundry;
+using AutoOrg.Verify;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
+
+namespace AutoOrg.Visualizer;
+
+public sealed record VisualizerOptions(
+    OrgSpec Spec,
+    string RawAorgSource,
+    string EmittedTlaSource,
+    VerificationReport? VerifyReport,
+    VerificationReport? CounterexampleDemoReport,
+    OrgFabricEngine Engine,
+    FoundryRuntimeConfig FoundryConfig,
+    InteractiveApprovalBroker ApprovalBroker,
+    IReadOnlyList<VisualizerScenario> PresetScenarios,
+    int Port = 5179);
+
+public static class AutoOrgVisualizerHost
+{
+    public static WebApplication BuildApp(VisualizerOptions options)
+    {
+        var builder = WebApplication.CreateBuilder();
+        builder.Logging.ClearProviders();
+        builder.Services.Configure<HostOptions>(o => o.ShutdownTimeout = TimeSpan.FromSeconds(2));
+        builder.WebHost.UseUrls($"http://127.0.0.1:{options.Port}");
+
+        var app = builder.Build();
+        var jsonOpts = new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
+
+        var sseSubscribers = new ConcurrentDictionary<Guid, Channel<string>>();
+        var stoppingToken = app.Lifetime.ApplicationStopping;
+        stoppingToken.Register(() =>
+        {
+            foreach (var (_, ch) in sseSubscribers)
+                ch.Writer.TryComplete();
+        });
+
+        void BroadcastSse(string eventType, object payload)
+        {
+            var json = JsonSerializer.Serialize(new { eventType, payload }, jsonOpts);
+            foreach (var (_, ch) in sseSubscribers)
+                ch.Writer.TryWrite(json);
+        }
+
+        options.Engine.OnSignal += sig => BroadcastSse(sig.Type, new { correlationId = sig.CorrelationId, data = sig.Data });
+        options.ApprovalBroker.OnApprovalPending += pending => BroadcastSse("approval_pending", pending);
+        options.ApprovalBroker.OnApprovalResolved += (reqId, dec) => BroadcastSse("approval_resolved", new { requestId = reqId, decision = dec });
+
+        var uiHtml = LoadEmbeddedUiHtml();
+        var topology = OrgTopologyBuilder.BuildTopology(options.Spec, options.FoundryConfig, options.VerifyReport);
+        var defaultEntry = ResolveDefaultEntry(options.Spec, options.PresetScenarios);
+
+        app.MapGet("/", () => Results.Content(uiHtml, "text/html; charset=utf-8"));
+
+        app.MapGet("/api/bootstrap", () =>
+        {
+            var memories = options.Spec.Memories.ToDictionary(
+                m => m.Name,
+                m => new
+                {
+                    kind = m.Kind.ToString(),
+                    classification = m.Classification,
+                    canonical = options.Engine.Memory.PeekCanonical(m.Name),
+                    staged = options.Engine.Memory.PeekStaged(m.Name).Select(s => new { proposedBy = s.ProposedBy, entry = s.Entry }).ToList()
+                },
+                StringComparer.Ordinal);
+
+            return Results.Json(new
+            {
+                topology,
+                defaultEntry,
+                bundle = new
+                {
+                    contractSha256 = options.Engine.ActiveBundle.ContractSha256,
+                    lawSha256 = options.Engine.ActiveBundle.LawSha256,
+                    attestation = options.Engine.ActiveBundle.Attestation
+                },
+                aorgSource = options.RawAorgSource,
+                tlaSource = options.EmittedTlaSource,
+                counterexampleDemo = options.CounterexampleDemoReport,
+                scenarios = options.PresetScenarios,
+                interactiveApprovals = options.ApprovalBroker.InteractiveMode,
+                pendingApprovals = options.ApprovalBroker.GetPending(),
+                actorStates = options.Engine.GetAllActorStates(),
+                memories,
+                flights = options.Engine.FlightLog
+            }, jsonOpts);
+        });
+
+        app.MapGet("/api/stream", async (HttpContext ctx) =>
+        {
+            ctx.Response.Headers.ContentType = "text/event-stream";
+            ctx.Response.Headers.CacheControl = "no-cache";
+            ctx.Response.Headers.Connection = "keep-alive";
+
+            var id = Guid.NewGuid();
+            var ch = Channel.CreateUnbounded<string>();
+            sseSubscribers[id] = ch;
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ctx.RequestAborted, stoppingToken);
+            var ct = linkedCts.Token;
+
+            try
+            {
+                await ctx.Response.WriteAsync($"data: {{\"eventType\":\"connected\",\"payload\":{{\"subscriberId\":\"{id}\"}}}}\n\n", ct);
+                await ctx.Response.Body.FlushAsync(ct);
+
+                await foreach (var msg in ch.Reader.ReadAllAsync(ct))
+                {
+                    await ctx.Response.WriteAsync($"data: {msg}\n\n", ct);
+                    await ctx.Response.Body.FlushAsync(ct);
+                }
+            }
+            catch (OperationCanceledException) { }
+            finally
+            {
+                sseSubscribers.TryRemove(id, out _);
+            }
+        });
+
+        app.MapPost("/api/dispatch", async (HttpContext ctx) =>
+        {
+            using var doc = await JsonDocument.ParseAsync(ctx.Request.Body);
+            var root = doc.RootElement;
+
+            var corrId = root.TryGetProperty("correlationId", out var cid) && cid.GetString() is { Length: > 0 } sCid
+                ? sCid
+                : $"RUN-{DateTimeOffset.UtcNow.ToUnixTimeSeconds() % 10000:D4}";
+            var extSender = root.TryGetProperty("externalSender", out var es) && es.GetString() is { Length: > 0 } sEs ? sEs : defaultEntry.ExternalSender;
+            var target = root.TryGetProperty("targetActor", out var ta) && ta.GetString() is { Length: > 0 } sTa ? sTa : defaultEntry.TargetActor;
+            var msgType = root.TryGetProperty("msgType", out var mt) && mt.GetString() is { Length: > 0 } sMt ? sMt : defaultEntry.MsgType;
+
+            var payload = new Dictionary<string, object?>(StringComparer.Ordinal);
+            if (root.TryGetProperty("payload", out var pEl) && pEl.ValueKind == JsonValueKind.Object)
+            {
+                foreach (var prop in pEl.EnumerateObject())
+                {
+                    payload[prop.Name] = prop.Value.ValueKind switch
+                    {
+                        JsonValueKind.Number => prop.Value.TryGetInt32(out var iv) ? iv : prop.Value.GetDouble(),
+                        JsonValueKind.True => true,
+                        JsonValueKind.False => false,
+                        _ => prop.Value.GetString() ?? prop.Value.GetRawText()
+                    };
+                }
+            }
+            var mdecl = options.Spec.Messages.FirstOrDefault(m => m.Name == msgType);
+            var idField = mdecl?.Fields.FirstOrDefault(f => f.TypeName == "Id")?.Name;
+            if (idField is not null && (!payload.ContainsKey(idField) || string.IsNullOrWhiteSpace(payload[idField]?.ToString())))
+                payload[idField] = corrId;
+
+            BroadcastSse("run_started", new { correlationId = corrId, msgType, target });
+
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await options.Engine.SubmitExternalAsync(corrId, extSender, target, msgType, payload, ct: stoppingToken);
+                    BroadcastSse("run_completed", new { correlationId = corrId, ok = true });
+                }
+                catch (OperationCanceledException) { }
+                catch (Exception ex)
+                {
+                    BroadcastSse("run_completed", new { correlationId = corrId, ok = false, error = ex.Message });
+                }
+            }, stoppingToken);
+
+            return Results.Accepted(value: new { correlationId = corrId });
+        });
+
+        app.MapPost("/api/approvals/{requestId}/resolve", async (string requestId, HttpContext ctx) =>
+        {
+            using var doc = await JsonDocument.ParseAsync(ctx.Request.Body);
+            var root = doc.RootElement;
+            bool approved = !root.TryGetProperty("approved", out var ap) || ap.GetBoolean();
+            string principal = root.TryGetProperty("principal", out var pr) && pr.GetString() is { Length: > 0 } p ? p : "human.operator@local";
+            string reason = root.TryGetProperty("reason", out var rs) && rs.GetString() is { Length: > 0 } r ? r : (approved ? "Approved in Live Visualizer" : "Rejected in Live Visualizer");
+
+            bool resolved = options.ApprovalBroker.TryResolve(requestId, approved, principal, reason);
+            return resolved ? Results.Ok(new { resolved = true }) : Results.NotFound(new { resolved = false });
+        });
+
+        app.MapPost("/api/approvals/mode", async (HttpContext ctx) =>
+        {
+            using var doc = await JsonDocument.ParseAsync(ctx.Request.Body);
+            bool interactive = doc.RootElement.GetProperty("interactive").GetBoolean();
+            options.ApprovalBroker.InteractiveMode = interactive;
+            BroadcastSse("approval_mode", new { interactive });
+            return Results.Ok(new { interactive });
+        });
+
+        app.MapPost("/api/memory/{storeName}/curate", async (string storeName, HttpContext ctx) =>
+        {
+            using var doc = await JsonDocument.ParseAsync(ctx.Request.Body);
+            var action = doc.RootElement.TryGetProperty("action", out var act) ? act.GetString() : "promote";
+            int count = 0;
+            if (action == "discard")
+                options.Engine.Memory.ClearStaged(storeName);
+            else
+                count = options.Engine.Memory.CurateStagedProposals("HumanCurator", storeName);
+
+            options.Engine.BroadcastMemorySnapshot(storeName, "curator");
+            return Results.Ok(new { action, promoted = count });
+        });
+
+        return app;
+    }
+
+    private sealed record DefaultEntryInfo(
+        string ExternalSender,
+        string TargetActor,
+        string MsgType,
+        string? IdField,
+        IReadOnlyList<FieldDecl> Fields);
+
+    private static DefaultEntryInfo ResolveDefaultEntry(OrgSpec spec, IReadOnlyList<VisualizerScenario> presets)
+    {
+        string sender, target, msgType;
+        if (presets.Count > 0)
+        {
+            sender = presets[0].ExternalSender;
+            target = presets[0].TargetActor;
+            msgType = presets[0].MsgType;
+        }
+        else if (spec.Verifications.FirstOrDefault()?.ExternalEmits.FirstOrDefault() is { } ext)
+        {
+            sender = ext.ExternalName;
+            target = ext.TargetActor;
+            msgType = ext.MsgType;
+        }
+        else
+        {
+            var firstActor = spec.Actors.FirstOrDefault();
+            var firstHandler = firstActor?.Handlers.FirstOrDefault();
+            sender = firstHandler?.AllowedSources.FirstOrDefault() ?? "World";
+            target = firstActor?.Name ?? spec.Agents.FirstOrDefault()?.Name ?? "";
+            msgType = firstHandler?.MsgType ?? spec.Messages.FirstOrDefault()?.Name ?? "";
+        }
+
+        var fields = spec.Messages.FirstOrDefault(m => m.Name == msgType)?.Fields ?? [];
+        var idField = fields.FirstOrDefault(f => f.TypeName == "Id")?.Name;
+        return new DefaultEntryInfo(sender, target, msgType, idField, fields);
+    }
+
+    private static string LoadEmbeddedUiHtml()
+    {
+        var asm = Assembly.GetExecutingAssembly();
+        var resName = asm.GetManifestResourceNames().First(n => n.EndsWith("ui.html", StringComparison.Ordinal));
+        using var stream = asm.GetManifestResourceStream(resName)!;
+        using var reader = new StreamReader(stream);
+        return reader.ReadToEnd();
+    }
+}

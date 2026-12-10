@@ -1,0 +1,221 @@
+namespace AutoOrg.Core;
+
+public sealed record StaticDiagnostic(string Severity, string Code, string Message);
+
+public static class StaticAnalyzer
+{
+    public static IReadOnlyList<StaticDiagnostic> Analyze(OrgSpec spec)
+    {
+        var diags = new List<StaticDiagnostic>();
+        var tools = spec.Tools.ToDictionary(t => t.Name, StringComparer.Ordinal);
+        var memories = spec.Memories.ToDictionary(m => m.Name, StringComparer.Ordinal);
+        var groups = spec.MemoryGroups.ToDictionary(g => g.Name, StringComparer.Ordinal);
+
+        // 1. Policy checks: deny agent(*) -> tool(T) and warn on direct irreversible tools on agents
+        var deniedAgentTools = spec.Policies
+            .SelectMany(p => p.Rules.OfType<DenyAgentToolRule>())
+            .Select(r => r.ToolName)
+            .ToHashSet(StringComparer.Ordinal);
+
+        foreach (var agent in spec.Agents)
+        {
+            foreach (var tb in agent.Tools)
+            {
+                if (deniedAgentTools.Contains(tb.ToolName))
+                {
+                    diags.Add(new StaticDiagnostic("ERROR", "AORG001",
+                        $"Agent '{agent.Name}' binds tool '{tb.ToolName}', violating organizational policy 'deny agent(*) -> tool({tb.ToolName})'."));
+                }
+                else if (tools.TryGetValue(tb.ToolName, out var tdecl) && tdecl.Effect == EffectKind.ExternalIrreversible)
+                {
+                    diags.Add(new StaticDiagnostic("WARNING", "AORG002",
+                        $"Agent '{agent.Name}' binds external_irreversible tool '{tb.ToolName}' directly; interpose a deterministic actor gate."));
+                }
+            }
+        }
+
+        // 2. Information-Flow Taint Check: Restricted memory -> Generative Agent -> External target
+        var forbiddenClassifications = spec.Policies
+            .SelectMany(p => p.Rules.OfType<DenyClassificationExternalRule>())
+            .Select(r => r.Classification)
+            .ToHashSet(StringComparer.Ordinal);
+
+        foreach (var agent in spec.Agents)
+        {
+            var readableClasses = agent.MemoryGroups
+                .Where(mg => groups.ContainsKey(mg.GroupName))
+                .SelectMany(mg => groups[mg.GroupName].Grants)
+                .Where(kv => kv.Value.Contains("read") && memories.ContainsKey(kv.Key))
+                .Select(kv => memories[kv.Key].Classification)
+                .ToHashSet(StringComparer.Ordinal);
+
+            bool emitsToExternal = agent.Emits.Any(e => e.Targets.Any(t => t == "External"));
+            foreach (var fc in forbiddenClassifications)
+            {
+                if (readableClasses.Contains(fc) && emitsToExternal)
+                {
+                    diags.Add(new StaticDiagnostic("ERROR", "AORG003",
+                        $"Information-flow violation: Agent '{agent.Name}' reads '{fc}' memory and emits directly to External without declassification."));
+                }
+            }
+        }
+
+        // 3. Two-Phase Effect Split check: external_irreversible tool calls must be fire-and-forget post-commit outbox calls
+        foreach (var actor in spec.Actors)
+        {
+            foreach (var h in actor.Handlers)
+            {
+                foreach (var lc in FlattenStmts(h.Body).OfType<LetCallStmt>())
+                {
+                    if (tools.TryGetValue(lc.ToolName, out var tdecl))
+                    {
+                        if (tdecl.Effect == EffectKind.ExternalIrreversible && lc.VarName is not null)
+                        {
+                            diags.Add(new StaticDiagnostic("ERROR", "AORG012",
+                                $"Actor '{actor.Name}' binds return value '{lc.VarName}' from external_irreversible tool '{lc.ToolName}.{lc.OpName}'. " +
+                                "Irreversible calls must run in the post-commit durable Outbox without pre-commit return reads."));
+                        }
+
+                        var opDecl = tdecl.OpDecls.FirstOrDefault(o => o.Name == lc.OpName);
+                        if (opDecl is null)
+                        {
+                            diags.Add(new StaticDiagnostic("ERROR", "AORG013",
+                                $"Actor '{actor.Name}' calls undeclared op '{lc.OpName}' on tool '{lc.ToolName}'."));
+                        }
+                        else if (opDecl.Params.Count > 0 && lc.Args.Count != opDecl.Params.Count)
+                        {
+                            diags.Add(new StaticDiagnostic("ERROR", "AORG014",
+                                $"Actor '{actor.Name}' calls '{lc.ToolName}.{lc.OpName}' with {lc.Args.Count} arg(s), expected {opDecl.Params.Count}."));
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Decision Table Completeness & Unique Overlap Verification (including `tunable` bounds!)
+        var enums = spec.Enums.ToDictionary(e => e.Name, e => e.Values, StringComparer.Ordinal);
+        foreach (var dec in spec.Decisions)
+        {
+            if (dec.HitPolicy is "unique" or "first" or "collect")
+                VerifyDecisionTable(dec, enums, diags);
+        }
+
+        return diags;
+    }
+
+    private static IEnumerable<ActorStmt> FlattenStmts(IEnumerable<ActorStmt> stmts)
+    {
+        foreach (var s in stmts)
+        {
+            yield return s;
+            if (s is IfStmt ifs)
+            {
+                foreach (var t in FlattenStmts(ifs.ThenBranch)) yield return t;
+                foreach (var f in FlattenStmts(ifs.ElseBranch)) yield return f;
+            }
+        }
+    }
+
+    private static void VerifyDecisionTable(
+        DecisionDecl dec,
+        Dictionary<string, IReadOnlyList<string>> enums,
+        List<StaticDiagnostic> diags)
+    {
+        // Enumerate finite domain points if parameters are Bool or Enum
+        var paramDomains = new List<(string Name, List<object?> Values)>();
+        foreach (var p in dec.Params)
+        {
+            if (p.TypeName == "Bool")
+                paramDomains.Add((p.Name, [false, true]));
+            else if (enums.TryGetValue(p.TypeName, out var evals))
+                paramDomains.Add((p.Name, evals.Cast<object?>().ToList()));
+            else
+                return; // Structured Judgment<J> tables are verified via threshold-interval partitioning in AutoOrg.Verify
+        }
+
+        var tunableCornerMaps = BuildTunableCornerMaps(dec);
+        foreach (var tunMap in tunableCornerMaps)
+        {
+            foreach (var env in CartesianEnvs(paramDomains))
+            {
+                int matchCount = 0;
+                int tunableIdx = 0;
+                foreach (var row in dec.Rows)
+                {
+                    if (ExprEvaluator.ToBool(ExprEvaluator.Evaluate(row.Condition, env, tunMap, dec.Name, () => tunableIdx++)))
+                        matchCount++;
+                }
+
+                if (dec.HitPolicy is "unique" or "first" && matchCount == 0)
+                {
+                    var inputs = string.Join(", ", env.Select(kv => $"{kv.Key}={kv.Value}"));
+                    diags.Add(new StaticDiagnostic("ERROR", "AORG010",
+                        $"Decision '{dec.Name}' ({dec.HitPolicy}) is incomplete: 0 rows match input ({inputs})."));
+                    return;
+                }
+                if (dec.HitPolicy == "unique" && matchCount > 1)
+                {
+                    var inputs = string.Join(", ", env.Select(kv => $"{kv.Key}={kv.Value}"));
+                    diags.Add(new StaticDiagnostic("ERROR", "AORG011",
+                        $"Decision '{dec.Name}' (unique) has overlapping rules: {matchCount} rows match input ({inputs})."));
+                    return;
+                }
+            }
+        }
+    }
+
+    private static List<Dictionary<string, double>> BuildTunableCornerMaps(DecisionDecl dec)
+    {
+        var tunables = new List<(string Key, TunableExpr Expr)>();
+        int idx = 0;
+        void Scan(Expr e)
+        {
+            switch (e)
+            {
+                case TunableExpr t:
+                    tunables.Add(($"{dec.Name}#{idx++}", t));
+                    break;
+                case UnaryExpr u: Scan(u.Operand); break;
+                case BinaryExpr b: Scan(b.Left); Scan(b.Right); break;
+            }
+        }
+        foreach (var r in dec.Rows) { Scan(r.Condition); Scan(r.Result); }
+
+        if (tunables.Count == 0) return [new Dictionary<string, double>()];
+
+        var results = new List<Dictionary<string, double>> { new() };
+        foreach (var (key, t) in tunables)
+        {
+            var next = new List<Dictionary<string, double>>();
+            foreach (var partial in results)
+            {
+                foreach (var v in new[] { t.MinVal, t.DefaultVal, t.MaxVal }.Distinct())
+                {
+                    var copy = new Dictionary<string, double>(partial) { [key] = v };
+                    next.Add(copy);
+                }
+            }
+            results = next;
+        }
+        return results;
+    }
+
+    private static IEnumerable<Dictionary<string, object?>> CartesianEnvs(List<(string Name, List<object?> Values)> domains)
+    {
+        var current = new List<Dictionary<string, object?>> { new(StringComparer.Ordinal) };
+        foreach (var (name, vals) in domains)
+        {
+            var next = new List<Dictionary<string, object?>>();
+            foreach (var env in current)
+            {
+                foreach (var v in vals)
+                {
+                    var copy = new Dictionary<string, object?>(env, StringComparer.Ordinal) { [name] = v };
+                    next.Add(copy);
+                }
+            }
+            current = next;
+        }
+        return current;
+    }
+}

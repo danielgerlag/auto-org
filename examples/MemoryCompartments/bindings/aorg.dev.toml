@@ -1,0 +1,44 @@
+# Concrete Memory Backend Bindings for MemoryCompartments!
+# Change backends here (e.g. local JSON/JSONL/vectors -> Cosmos/Foundry IQ/Postgres) with ZERO .aorg changes.
+
+[foundry]
+endpoint = "https://daniel-foundry-1.cognitiveservices.azure.com"
+
+[models.tiers."ops-llm"]
+provider = "foundry"
+deployment = "gpt-5.4-mini"
+protocol = "chat_completions"
+
+# --- Shared Memory Store Bindings ---
+
+[memories.ServiceCatalog]
+backend = "json_kv"
+path = "../data/service-catalog.json"
+
+[memories.RunbookArtifacts]
+backend = "artifact_dir"
+path = "../data/runbooks"
+
+[memories.IncidentKnowledge]
+backend = "foundry_embeddings"
+deployment = "text-embedding-3-small"
+path = "../data/incident-knowledge.vectors.json"
+
+[memories.ThreatIntelVault]
+backend = "foundry_embeddings"
+deployment = "text-embedding-3-small"
+path = "../data/threat-intel-restricted.vectors.json"
+
+[memories.IncidentAuditLog]
+backend = "jsonl_hash_log"
+path = "../data/incident-audit.jsonl"
+
+# --- Per-Agent Private Memory Bindings (Strictly Isolated Files!) ---
+
+[memories."TriageAgent.triage_notes"]
+backend = "json_kv"
+path = "../data/private/TriageAgent-notes.json"
+
+[memories."SecurityAgent.threat_scratch"]
+backend = "json_kv"
+path = "../data/private/SecurityAgent-scratch.json"

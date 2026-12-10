@@ -1,0 +1,60 @@
+---
+title: Overview
+description: Autonomous Organization Language (.aorg) — formally verifiable multi-agent and actor organizations.
+---
+
+# Autonomous Organization Language (`auto-org`)
+
+> **Prompting is Advice; Topology is Law.**
+> Define an entire autonomous organization—AI agents, System-1 neural judges, deterministic actors, compartmentalized memories, and human authority roles—in a single dense `.aorg` specification, formally verify its safety before deployment, and run it natively on **Microsoft Agent Framework / Foundry (+ Orleans)** or **LangGraph (Python)**.
+
+---
+
+## Why `auto-org`?
+
+Building real autonomous businesses or software factories purely out of prompt chains breaks down at organizational scale:
+
+1. **System prompts are not security boundaries.** Telling an LLM *"never issue refunds over $100 without Manager approval"* fails under prompt injection, context drift, or model upgrades.
+2. **Not everything should be an LLM agent.** Ledgers, merge queues, payout gates, and approval quorums belong in deterministic **Actors** cooperating seamlessly with generative **Agents** and fast non-generative **Judges**.
+3. **Flat shared memory poisons itself.** Real organizations separate private agent scratchpads from compartmentalized **`memory_group`** scopes, using **`propose`** quarantine so an agent cannot pollute canonical shared memory with unverified lessons.
+4. **Happy-path evals miss distributed race conditions.** `auto-org` verifies your organization exhaustively—modeling LLMs as *demonic non-deterministic processes* bounded strictly by their declared capabilities—so safety invariants hold regardless of what the LLM outputs.
+
+---
+
+## The Organizational Quartet
+
+`auto-org` contains zero domain-specific keywords. Every organization emerges from composing four active roles plus memory and governance:
+
+| Primitive | Role | Execution Model |
+| :--- | :--- | :--- |
+| **`judge`** | **Assesses** unstructured/multimodal inputs (~120 ms) | Non-generative decision model (`Microsoft Decision 1.1`, OpenAI Decisions, TypeSafe Jev, or calibrated `logprobs`) returning `noul`/`choice`/`score` probabilities—**zero text output**. |
+| **`agent`** | **Synthesizes**, plans, negotiates, authors code/prose | Generative LLM (`Microsoft.Agents.AI` / `LangGraph`) wrapped in hard `max_turns` & token-budget middleware and attenuated capability tools. |
+| **`decision`** | **Governs** rules, trade-offs, and quorums | Pure `table(unique \| first \| collect)`, `utility` scoring, or `protocol(daci)` verified across continuous `tunable(min..max)` bounds. |
+| **`actor`** | **Executes** stateful transitions & irreversible effects | Deterministic keyed actor (`OrgStepKernel`) with `envelope_id` dedup, `stash_until`, copy-on-write `ensures`/invariant checks, and a post-commit idempotent **Outbox**. |
+
+---
+
+## Three-Plane Execution Model
+
+Instead of brittle full-code transpilation, `auto-org` separates law, contracts, and leaf code cleanly:
+
+```text
+  *.aorg Spec ──► aorg verify + build ──► Plane 1: Proof-Carrying OrgBundle (*.orgir.json)
+                                                   Executed natively by AutoOrg.Foundry / Orleans
+                                                   or autoorg-langgraph (ZERO logic codegen!)
+                                      ──► Plane 2: Optional Zero-Logic Contracts
+                                                   Roslyn I*Tool / Python Protocol & DTOs
+                                      ──► Plane 3: Developer & Coding-Agent Leaves
+                                                   Tool adapters, extern fns, aorg.<env>.toml
+```
+
+## Explore the Documentation
+
+- **[Getting Started](./getting-started.md)** — Verify, build, and run `SimpleSupportDesk` in 5 minutes (with the live interactive SVG visualizer).
+- **[Progressive Examples](./examples.md)** — 8-level learning curve from a 40-line zero-LLM actor to a multi-model software factory.
+- **[Language Reference](./language.md)** — Complete `.aorg` syntax for judges, decisions, agents, actors, roles, memories, policies, and verification.
+- **[Three-Plane Architecture](./architecture.md)** — How `OrgBundle`, `OrgStepKernel`, two-phase Outbox, and optional zero-logic contracts fit together.
+- **[Memory & Concrete Bindings](./memory.md)** — Private agent memory, compartmentalized `memory_group`s, `propose` quarantine, and concrete disk/vector/hash-log bindings.
+- **[Formal Verification](./verification.md)** — Continuous `tunable` interval/Z3 proofs, demonic-agent BFS model checking, TLA+ export, and cross-language conformance.
+- **[Foundry, Orleans & LangGraph Runtimes](./runtimes.md)** — Running the exact same `OrgBundle` across `.NET 10` and `Python 3.12`.
+- **[CLI & Authoring Skills](./cli.md)** — `aorg` CLI commands plus `auto-org-author` and `auto-org-implement` skills.

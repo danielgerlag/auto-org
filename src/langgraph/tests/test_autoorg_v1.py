@@ -1,0 +1,212 @@
+"""
+v1 Python/LangGraph Test Suite:
+  1. Replays golden conformance vectors exported by the .NET `aorg conformance` CLI bit-for-bit!
+  2. Validates `aorg.dev.toml` tunable bounds enforcement.
+  3. Runs native LangGraph StateGraph + BaseStore quarantine + interrupt() human gate.
+  4. Runs Z3 SMT universal completeness & unbounded safety proofs on the .NET-compiled OrgBundle.
+"""
+import json
+from pathlib import Path
+import pytest
+from langgraph.types import Command
+
+from autoorg import (
+    OrgEnvelope,
+    PythonOrgStepKernel,
+    load_bindings,
+    materialize_langgraph_org,
+    validate_tunables,
+    verify_decision_table_z3,
+)
+from autoorg.bindings import OrgBindingsValidationError
+from autoorg.z3_verifier import verify_refund_monotonicity_and_unbounded_safety_z3
+
+
+FIXTURES = Path(__file__).parent / "fixtures"
+BUNDLE_PATH = FIXTURES / "desk.orgir.json"
+CONFORMANCE_PATH = FIXTURES / "desk.conformance.json"
+BINDINGS_PATH = Path(__file__).parents[3] / "examples" / "SimpleSupportDesk" / "bindings" / "aorg.dev.toml"
+
+
+def load_bundle():
+    assert BUNDLE_PATH.exists(), f"Run `aorg build` to generate {BUNDLE_PATH}"
+    return json.loads(BUNDLE_PATH.read_text())
+
+
+def test_shared_dotnet_golden_conformance_vectors_match_bit_for_bit():
+    bundle = load_bundle()
+    suite = json.loads(CONFORMANCE_PATH.read_text())
+    assert suite["contractSha256"] == bundle["contractSha256"]
+    assert suite["lawSha256"] == bundle["lawSha256"]
+
+    kernel = PythonOrgStepKernel(bundle)
+    assert len(suite["vectors"]) >= 2
+
+    for vec in suite["vectors"]:
+        actor_name = vec["actorName"]
+        initial = kernel.create_initial_state(actor_name)
+        env_d = vec["envelope"]
+        env = OrgEnvelope(
+            envelope_id=env_d["envelopeId"],
+            correlation_id=env_d["correlationId"],
+            sender=env_d["sender"],
+            target=env_d["target"],
+            msg_type=env_d["msgType"],
+            payload=env_d["payload"],
+        )
+
+        sess = kernel.begin_turn(actor_name, vec["entityKey"], initial, env)
+        step = sess.advance()
+        while step["outcome"] == "need_effect":
+            eff = step["effect"]
+            val = vec["mockJudgeResult"] if eff["kind"] == "judge" else "Passed"
+            step = sess.resume(step["continuation_id"], val)
+
+        assert step["outcome"] == vec["expectedOutcome"], f"Mismatch on {vec['name']}"
+        if step["outcome"] == "committed":
+            for fk, fv in vec["expectedFields"].items():
+                actual = step["state"].fields[fk]
+                if isinstance(actual, set):
+                    assert sorted(actual) == sorted(fv)
+                else:
+                    assert actual == fv, f"{vec['name']}.{fk}: {actual} != {fv}"
+            actual_idem = [o["idempotency_key"] for o in step["outbox"] if o["kind"] == "irreversible_tool"]
+            assert actual_idem == vec["expectedIrreversibleIdempotencyKeys"]
+
+
+def test_toml_bindings_and_tunable_bounds_enforcement():
+    bundle = load_bundle()
+    bindings = load_bindings(BINDINGS_PATH)
+    validated = validate_tunables(bindings, bundle)
+    assert validated["ScreenRoute#0"] == 0.65
+
+    bad = {"tunables": {"ScreenRoute#0": 0.99}}
+    with pytest.raises(OrgBindingsValidationError):
+        validate_tunables(bad, bundle)
+
+
+def test_langgraph_interrupt_and_quarantined_memory_end_to_end():
+    bundle = load_bundle()
+    payouts = []
+
+    def judge_fn(_name, evidence):
+        return {"status": "Ok", "prompt_injection": 0.01}
+
+    def agent_fn(agent_name, raw_env, mem_proxy):
+        mem_proxy.propose(agent_name, ["SupportContext"], "FaqLessons", "Staged lesson from LangGraph")
+        return [{
+            "envelope_id": "ag_1",
+            "sender": agent_name,
+            "target": "RefundGateActor",
+            "msg_type": "DraftResolution",
+            "payload": {"ticket_id": raw_env["payload"]["ticket_id"], "reply": "Escalating $250", "refund_usd": 250},
+        }]
+
+    def tool_fn(tool, op, args, idem_key):
+        payouts.append((tool, op, args, idem_key))
+        return "OK"
+
+    graph, mem_proxy, store = materialize_langgraph_org(
+        bundle, judge_fn=judge_fn, agent_fn=agent_fn, tool_fn=tool_fn
+    )
+    cfg = {"configurable": {"thread_id": "T-LG-250"}}
+
+    paused = graph.invoke({
+        "correlation_id": "T-LG-250",
+        "queue": [{
+            "envelope_id": "ext_lg_1",
+            "sender": "Customer",
+            "target": "RefundGateActor",
+            "msg_type": "CustomerTicket",
+            "payload": {"ticket_id": "T-LG-250", "body": "3-day outage, refund $250"},
+        }],
+        "actor_states": {},
+        "processed_ids": {},
+        "external_outputs": [],
+        "pending_approval": None,
+    }, config=cfg)
+
+    assert "__interrupt__" in paused
+    assert len(payouts) == 0
+    assert mem_proxy.read_canonical("SupportAgent", ["SupportContext"], "FaqLessons") == []
+
+    resumed = graph.invoke(Command(resume={"approved": True, "principal": "manager@example.com"}), config=cfg)
+    assert len(payouts) == 1
+    assert payouts[0][2] == {"ticket_id": "T-LG-250", "amount_usd": 250}
+    assert resumed["external_outputs"][0]["msg_type"] == "TicketResolved"
+
+
+def test_z3_formal_proofs_on_v1_bundle():
+    bundle = load_bundle()
+    enums = {e["name"]: e["values"] for e in bundle["ir"]["enums"]}
+    for dec in bundle["ir"]["decisions"]:
+        for r in verify_decision_table_z3(dec, enums):
+            assert r.proved
+    for r in verify_refund_monotonicity_and_unbounded_safety_z3(bundle):
+        assert r.proved
+
+
+def test_concrete_memory_backends_isolation_hash_chain_and_thread_store(tmp_path):
+    from autoorg.memory_backends import (
+        ContentAddressedArtifactBackend,
+        HashChainedJsonlLogBackend,
+        JsonFileKvMemoryBackend,
+        ScopedMemoryBroker,
+    )
+    from autoorg.foundry_drivers import JsonDirThreadStore
+
+    # 1. JSON KV persists across fresh backend instances
+    kv_path = tmp_path / "facts.json"
+    kv1 = JsonFileKvMemoryBackend("UserFacts", kv_path)
+    kv1.write_or_append("name", "Maya", "test")
+    kv2 = JsonFileKvMemoryBackend("UserFacts", kv_path)
+    assert any("Maya" in e for e in kv2.read_all())
+
+    # 2. Tamper-evident SHA-256 hash-chained JSONL detects tampering
+    log_path = tmp_path / "audit.jsonl"
+    log = HashChainedJsonlLogBackend("AuditLog", log_path)
+    log.write_or_append(None, "entry-1", "test")
+    log.write_or_append(None, "entry-2", "test")
+    assert log.verify_hash_chain() is True
+    log_path.write_text(log_path.read_text().replace("entry-1", "tampered-1"))
+    assert log.verify_hash_chain() is False
+
+    # 3. Content-addressed SHA-256 artifact directory
+    art = ContentAddressedArtifactBackend("Runbooks", tmp_path / "artifacts")
+    art.write_or_append("runbook", "rotate keys immediately", "test")
+    assert any("rotate keys immediately" in e for e in art.read_all())
+
+    # 4. ScopedMemoryBroker enforces private isolation + propose quarantine
+    comp_bundle = json.loads(
+        (Path(__file__).parents[3] / "examples" / "MemoryCompartments" / "langgraph" / "memory-demo.orgir.json").read_text()
+    )
+    broker = ScopedMemoryBroker(comp_bundle)
+    broker.write_private("SecurityAgent", "SecurityAgent", "threat_scratch", "ioc-1", "secret-sig")
+    with pytest.raises(PermissionError):
+        broker.read_private("TriageAgent", "SecurityAgent", "threat_scratch")
+    broker.propose("TriageAgent", [{"groupName": "OpsShared", "readOnlyOverride": False}], "IncidentKnowledge", "staged tip")
+    assert len(broker.peek_staged("IncidentKnowledge")) == 1
+
+    # 5. JsonDirThreadStore persists conversation threads across restarts
+    tdir = tmp_path / "threads"
+    ts1 = JsonDirThreadStore(tdir)
+    ts1.save("ChatAgent", "S1", [{"role": "user", "content": "codename blue-otter-42"}])
+    ts2 = JsonDirThreadStore(tdir)
+    assert ts2.load("ChatAgent", "S1") == [{"role": "user", "content": "codename blue-otter-42"}]
+    assert ts2.list_keys("ChatAgent") == ["S1"]
+
+
+@pytest.mark.parametrize("rel_bundle", [
+    "examples/SimpleSupportDesk/langgraph/desk.orgir.json",
+    "examples/RememberingChatBot/langgraph/chatbot.orgir.json",
+    "examples/MemoryCompartments/langgraph/memory-demo.orgir.json",
+    "examples/MiniSoftwareFactory/langgraph/factory.orgir.json",
+])
+def test_all_example_langgraph_bundles_load_in_python_kernel(rel_bundle):
+    bpath = Path(__file__).parents[3] / rel_bundle
+    assert bpath.exists(), f"Missing bundle: {bpath}"
+    bundle = json.loads(bpath.read_text())
+    kernel = PythonOrgStepKernel(bundle)
+    assert len(kernel.actors) >= 1
+    assert bundle["contractSha256"]
+    assert bundle["lawSha256"]

@@ -1,0 +1,187 @@
+using System.Text.Json.Serialization;
+
+namespace AutoOrg.Core;
+
+[JsonConverter(typeof(JsonStringEnumConverter))]
+public enum EffectKind { Pure, ReadOnly, SandboxedMutating, ExternalIrreversible }
+[JsonConverter(typeof(JsonStringEnumConverter))]
+public enum MemoryKind { Kv, Log, Semantic, Graph, Artifact }
+
+public sealed record FieldDecl(string Name, string TypeName);
+public sealed record EnumDecl(string Name, IReadOnlyList<string> Values);
+public sealed record MsgDecl(string Name, IReadOnlyList<FieldDecl> Fields);
+public sealed record ToolOpDecl(string Name, IReadOnlyList<FieldDecl> Params, string ReturnType);
+public sealed record ToolDecl(string Name, EffectKind Effect, IReadOnlyList<ToolOpDecl> OpDecls)
+{
+    [JsonIgnore]
+    public IReadOnlyList<string> Ops => OpDecls.Select(o => o.Name).ToList();
+}
+public sealed record ExternFnDecl(string Name, IReadOnlyList<FieldDecl> Params, string ReturnType, Expr? Ensures);
+public sealed record MemoryDecl(string Name, MemoryKind Kind, string Classification);
+
+public sealed record MemoryGroupDecl(
+    string Name,
+    IReadOnlyDictionary<string, HashSet<string>> Grants); // StoreName -> {"read", "propose", ...}
+
+[JsonPolymorphic(TypeDiscriminatorPropertyName = "$type")]
+[JsonDerivedType(typeof(NoulQuestion), "noul")]
+[JsonDerivedType(typeof(ChoiceQuestion), "choice")]
+[JsonDerivedType(typeof(ScoreQuestion), "score")]
+public abstract record JudgeQuestion(string Name);
+public sealed record NoulQuestion(string Name, string Prompt) : JudgeQuestion(Name);
+public sealed record ChoiceQuestion(string Name, IReadOnlyDictionary<string, string> Options) : JudgeQuestion(Name);
+public sealed record ScoreQuestion(string Name, IReadOnlyList<string> Levels) : JudgeQuestion(Name);
+
+public sealed record JudgeDecl(
+    string Name,
+    IReadOnlyList<FieldDecl> Params,
+    string DecisionTier,
+    IReadOnlyList<JudgeQuestion> Questions);
+
+public sealed record DecisionRow(Expr Condition, Expr Result);
+public sealed record UtilityTerm(double Weight, Expr ValueExpr, double MinVal, double MaxVal);
+public sealed record UtilitySpec(IReadOnlyList<Expr> HardConstraints, IReadOnlyList<UtilityTerm> Terms);
+public sealed record ProtocolSpec(
+    string ProtocolKind, // "daci" | "signoff" | "consent" | "quorum_vote"
+    string? ApproversDecisionName,
+    IReadOnlyList<string> StaticApprovers,
+    IReadOnlyList<string> Vetoers,
+    IReadOnlyList<string> Consults);
+
+public sealed record DecisionDecl(
+    string Name,
+    IReadOnlyList<FieldDecl> Params,
+    string ReturnType,
+    string HitPolicy, // "unique" | "first" | "collect" | "utility" | "protocol"
+    IReadOnlyList<DecisionRow> Rows,
+    UtilitySpec? Utility = null,
+    ProtocolSpec? Protocol = null);
+
+public sealed record RoleDecl(
+    string Name,
+    string TimeoutAction, // "default_reject" | "escalate"
+    string? EscalateTarget);
+
+public sealed record StateFieldDecl(string Name, string TypeName, Expr DefaultValue);
+
+[JsonPolymorphic(TypeDiscriminatorPropertyName = "$type")]
+[JsonDerivedType(typeof(RequireStmt), "require")]
+[JsonDerivedType(typeof(StashUntilStmt), "stash_until")]
+[JsonDerivedType(typeof(AssignStmt), "assign")]
+[JsonDerivedType(typeof(LetJudgeStmt), "let_judge")]
+[JsonDerivedType(typeof(LetDecideStmt), "let_decide")]
+[JsonDerivedType(typeof(LetExternStmt), "let_extern")]
+[JsonDerivedType(typeof(LetCallStmt), "let_call")]
+[JsonDerivedType(typeof(AppendMemoryStmt), "append_memory")]
+[JsonDerivedType(typeof(EmitStmt), "emit")]
+[JsonDerivedType(typeof(RequestApprovalStmt), "request_approval")]
+[JsonDerivedType(typeof(EscalateStmt), "escalate")]
+[JsonDerivedType(typeof(IfStmt), "if")]
+public abstract record ActorStmt;
+public sealed record RequireStmt(Expr Condition) : ActorStmt;
+public sealed record StashUntilStmt(Expr Condition) : ActorStmt;
+public sealed record AssignStmt(string TargetField, Expr Value, bool SetAdd = false) : ActorStmt;
+public sealed record LetJudgeStmt(string VarName, string JudgeName, IReadOnlyList<Expr> Args) : ActorStmt;
+public sealed record LetDecideStmt(string VarName, string DecisionName, IReadOnlyList<Expr> Args) : ActorStmt;
+public sealed record LetExternStmt(string VarName, string ExternName, IReadOnlyList<Expr> Args) : ActorStmt;
+public sealed record LetCallStmt(string? VarName, string ToolName, string OpName, IReadOnlyList<Expr> Args) : ActorStmt;
+public sealed record AppendMemoryStmt(string MemoryName, Expr EntryExpr) : ActorStmt;
+public sealed record EmitStmt(string MsgType, IReadOnlyList<Expr> Args, IReadOnlyList<string> Targets) : ActorStmt;
+public sealed record RequestApprovalStmt(Expr RolesExpr, Expr PayloadHashExpr) : ActorStmt;
+public sealed record EscalateStmt(string RoleName, string Reason) : ActorStmt;
+public sealed record IfStmt(Expr Condition, IReadOnlyList<ActorStmt> ThenBranch, IReadOnlyList<ActorStmt> ElseBranch) : ActorStmt;
+
+public sealed record ActorHandler(
+    string ParamName,
+    string MsgType,
+    IReadOnlyList<string> AllowedSources,
+    IReadOnlyList<ActorStmt> Body);
+
+public sealed record ActorDecl(
+    string Name,
+    FieldDecl? KeyBy,
+    IReadOnlyList<StateFieldDecl> StateFields,
+    IReadOnlyList<string> MemoryGroups,
+    IReadOnlyList<ActorHandler> Handlers);
+
+public sealed record ToolBinding(string ToolName, IReadOnlyList<string>? AllowedOps);
+public sealed record MemoryGroupBinding(string GroupName, IReadOnlyList<string>? AttenuatedPerms);
+public sealed record AgentEmitRoute(string MsgType, IReadOnlyList<string> Targets);
+
+public sealed record AgentDecl(
+    string Name,
+    string ModelTier,
+    int MaxTurns,
+    IReadOnlyList<MemoryGroupBinding> MemoryGroups,
+    IReadOnlyList<ToolBinding> Tools,
+    IReadOnlyList<string> Decisions,
+    IReadOnlyList<string> Receives,
+    IReadOnlyList<AgentEmitRoute> Emits,
+    string EscalatesToRole,
+    string Directive,
+    IReadOnlyList<MemoryDecl>? PrivateMemories = null,
+    string? ThreadByField = null)
+{
+    [JsonIgnore]
+    public IReadOnlyList<MemoryDecl> PrivateMemoryDecls => PrivateMemories ?? [];
+}
+
+[JsonPolymorphic(TypeDiscriminatorPropertyName = "$type")]
+[JsonDerivedType(typeof(DenyAgentToolRule), "deny_agent_tool")]
+[JsonDerivedType(typeof(DenyClassificationExternalRule), "deny_classification_external")]
+public abstract record PolicyRule;
+public sealed record DenyAgentToolRule(string ToolName) : PolicyRule;
+public sealed record DenyClassificationExternalRule(string Classification) : PolicyRule;
+
+public sealed record PolicyDecl(string Name, IReadOnlyList<PolicyRule> Rules);
+
+public sealed record ExternalEmitSpec(string ExternalName, string MsgType, string TargetActor);
+public sealed record NamedAssertion(string Name, string QuantifierVar, string TargetCollection, Expr Predicate);
+
+public sealed record VerifyDecl(
+    string Name,
+    IReadOnlyDictionary<string, IReadOnlyList<object>> Bounds,
+    IReadOnlyList<ExternalEmitSpec> ExternalEmits,
+    IReadOnlyList<NamedAssertion> Invariants,
+    IReadOnlyList<NamedAssertion> Temporals);
+
+public sealed record OrgSpec(
+    string Name,
+    string Version,
+    IReadOnlyList<EnumDecl> Enums,
+    IReadOnlyList<MsgDecl> Messages,
+    IReadOnlyList<ToolDecl> Tools,
+    IReadOnlyList<MemoryDecl> Memories,
+    IReadOnlyList<MemoryGroupDecl> MemoryGroups,
+    IReadOnlyList<JudgeDecl> Judges,
+    IReadOnlyList<DecisionDecl> Decisions,
+    IReadOnlyList<RoleDecl> Roles,
+    IReadOnlyList<ActorDecl> Actors,
+    IReadOnlyList<AgentDecl> Agents,
+    IReadOnlyList<PolicyDecl> Policies,
+    IReadOnlyList<VerifyDecl> Verifications,
+    IReadOnlyList<ExternFnDecl>? ExternFns = null)
+{
+    [JsonIgnore]
+    public IReadOnlyList<ExternFnDecl> ExternFunctions => ExternFns ?? [];
+}
+
+// --- Expressions ---
+[JsonPolymorphic(TypeDiscriminatorPropertyName = "$type")]
+[JsonDerivedType(typeof(LiteralExpr), "lit")]
+[JsonDerivedType(typeof(TunableExpr), "tunable")]
+[JsonDerivedType(typeof(IdentExpr), "ident")]
+[JsonDerivedType(typeof(MemberExpr), "member")]
+[JsonDerivedType(typeof(SetLiteralExpr), "set")]
+[JsonDerivedType(typeof(UnaryExpr), "unary")]
+[JsonDerivedType(typeof(BinaryExpr), "binary")]
+[JsonDerivedType(typeof(CallExpr), "call")]
+public abstract record Expr;
+public sealed record LiteralExpr(object? Value) : Expr;
+public sealed record TunableExpr(double DefaultVal, double MinVal, double MaxVal) : Expr;
+public sealed record IdentExpr(string Name) : Expr;
+public sealed record MemberExpr(Expr Target, string Member) : Expr;
+public sealed record SetLiteralExpr(IReadOnlyList<Expr> Elements) : Expr;
+public sealed record UnaryExpr(string Op, Expr Operand) : Expr;
+public sealed record BinaryExpr(string Op, Expr Left, Expr Right) : Expr;
+public sealed record CallExpr(string FuncName, IReadOnlyList<Expr> Args) : Expr;

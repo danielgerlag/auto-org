@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "autoorg-langgraph"
+version = "1.0.0"
+description = "Plane 1 Python Sans-I/O OrgStepKernel, LangGraph Materializer, and Z3 Verifier for auto-org (.aorg) OrgBundles"
+requires-python = ">=3.11"
+dependencies = [
+    "langgraph>=0.2",
+    "z3-solver>=4.12",
+    "openai>=1.60",
+    "azure-identity>=1.19",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]

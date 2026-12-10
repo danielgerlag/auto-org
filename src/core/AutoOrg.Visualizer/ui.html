@@ -1,0 +1,798 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><circle cx='16' cy='16' r='14' fill='%234f46e5'/><circle cx='16' cy='16' r='6' fill='%2322d3ee'/></svg>" />
+  <title>auto-org · Live Organization Network & Telemetry</title>
+  <style>
+    :root {
+      --bg: #090d16;
+      --panel: #101726;
+      --panel-alt: #151f33;
+      --border: #233252;
+      --text: #e6edf7;
+      --muted: #8ea0c0;
+      --cyan: #22d3ee;
+      --amber: #f59e0b;
+      --indigo: #818cf8;
+      --emerald: #10b981;
+      --violet: #c084fc;
+      --teal: #2dd4bf;
+      --gold: #fbbf24;
+      --rose: #fb7185;
+      --slate: #94a3b8;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      height: 100vh;
+      display: grid;
+      grid-template-rows: 58px 1fr 78px;
+      overflow: hidden;
+    }
+    header {
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+      padding: 0 20px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+    }
+    .brand { display: flex; align-items: center; gap: 12px; }
+    .brand h1 { font-size: 16px; font-weight: 700; letter-spacing: -0.01em; }
+    .pill {
+      font-size: 11px; font-weight: 600; padding: 3px 9px; border-radius: 999px;
+      border: 1px solid var(--border); background: var(--panel-alt); color: var(--muted);
+    }
+    .pill.ok { border-color: rgba(16,185,129,0.45); color: #34d399; background: rgba(16,185,129,0.1); }
+    .pill.live { border-color: rgba(34,211,238,0.45); color: var(--cyan); background: rgba(34,211,238,0.1); }
+    .header-controls { display: flex; align-items: center; gap: 12px; font-size: 12px; }
+    .toggle-label { display: flex; align-items: center; gap: 6px; cursor: pointer; color: var(--muted); user-select: none; }
+    .btn {
+      background: var(--panel-alt); color: var(--text); border: 1px solid var(--border);
+      padding: 6px 12px; border-radius: 7px; font-size: 12px; font-weight: 600; cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    .btn:hover { border-color: var(--cyan); color: #fff; }
+    .btn.primary { background: linear-gradient(135deg, #0284c7, #4f46e5); border-color: #6366f1; color: #fff; }
+    .btn.approve { background: rgba(16,185,129,0.2); border-color: var(--emerald); color: #34d399; }
+    .btn.reject { background: rgba(251,113,133,0.18); border-color: var(--rose); color: #fda4af; }
+
+    main {
+      display: grid;
+      grid-template-columns: 1fr 410px;
+      overflow: hidden;
+      position: relative;
+    }
+    #canvas-wrap {
+      position: relative;
+      background:
+        radial-gradient(circle at 20% 20%, rgba(79,70,229,0.08), transparent 45%),
+        radial-gradient(circle at 80% 75%, rgba(16,185,129,0.07), transparent 45%),
+        linear-gradient(rgba(255,255,255,0.025) 1px, transparent 1px),
+        linear-gradient(90deg, rgba(255,255,255,0.025) 1px, transparent 1px);
+      background-size: 100% 100%, 100% 100%, 28px 28px, 28px 28px;
+      overflow: hidden;
+    }
+    #network-svg { width: 100%; height: 100%; cursor: grab; display: block; }
+    #network-svg:active { cursor: grabbing; }
+
+    .lane-header { font-size: 10px; font-weight: 700; letter-spacing: 0.1em; text-transform: uppercase; fill: #516385; }
+    .edge-path { fill: none; stroke-width: 1.7; opacity: 0.42; transition: opacity 0.2s, stroke-width 0.2s; }
+    .edge-path.hot { opacity: 1; stroke-width: 3.1; filter: drop-shadow(0 0 6px currentColor); }
+    .edge-label { font-size: 9.5px; fill: #7c8fb2; pointer-events: none; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+
+    .node-group { cursor: pointer; user-select: none; }
+    .node-card { rx: 10; ry: 10; fill: #11192b; stroke-width: 1.8; transition: stroke-width 0.2s, filter 0.2s; }
+    .node-group:hover .node-card { stroke-width: 2.6; }
+    .node-group.selected .node-card { stroke-width: 3; filter: drop-shadow(0 0 10px rgba(255,255,255,0.22)); }
+    .node-group.status-active .node-card { stroke-width: 3; filter: drop-shadow(0 0 14px currentColor); }
+    .node-group.status-waiting_human .node-card { stroke: var(--gold) !important; stroke-width: 3.2; filter: drop-shadow(0 0 16px rgba(251,191,36,0.65)); }
+    .node-group.status-error .node-card { stroke: var(--rose) !important; filter: drop-shadow(0 0 12px rgba(251,113,133,0.5)); }
+
+    .node-kind-tag { font-size: 9px; font-weight: 800; letter-spacing: 0.08em; text-transform: uppercase; }
+    .node-title { font-size: 12.5px; font-weight: 700; fill: #f1f5f9; }
+    .node-sub { font-size: 10px; fill: #8ea0c0; }
+    .node-badge { font-size: 9.5px; font-family: ui-monospace, SFMono-Regular, monospace; fill: #e2e8f0; }
+
+    .legend-overlay {
+      position: absolute; bottom: 14px; left: 16px;
+      background: rgba(16,23,38,0.88); backdrop-filter: blur(8px);
+      border: 1px solid var(--border); border-radius: 9px;
+      padding: 8px 12px; display: flex; gap: 12px; font-size: 11px; color: var(--muted);
+    }
+    .legend-item { display: flex; align-items: center; gap: 5px; }
+    .dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; }
+
+    #approval-banner {
+      position: absolute; top: 14px; left: 50%; transform: translateX(-50%);
+      background: rgba(24, 20, 10, 0.96); border: 1.5px solid var(--gold);
+      box-shadow: 0 10px 32px rgba(0,0,0,0.65), 0 0 24px rgba(251,191,36,0.28);
+      border-radius: 11px; padding: 12px 16px; min-width: 440px; max-width: 620px;
+      display: none; z-index: 25;
+    }
+    #approval-banner.visible { display: block; }
+    #approval-banner h3 { font-size: 13px; color: var(--gold); margin-bottom: 4px; }
+    #approval-banner p { font-size: 12px; color: var(--text); margin-bottom: 10px; font-family: ui-monospace, monospace; }
+
+    aside {
+      background: var(--panel);
+      border-left: 1px solid var(--border);
+      display: grid;
+      grid-template-rows: 38px 1fr;
+      overflow: hidden;
+    }
+    .tabs { display: flex; border-bottom: 1px solid var(--border); background: #0c1220; }
+    .tab {
+      flex: 1; text-align: center; padding: 10px 4px; font-size: 11.5px; font-weight: 600;
+      color: var(--muted); cursor: pointer; border-bottom: 2px solid transparent;
+    }
+    .tab.active { color: var(--cyan); border-bottom-color: var(--cyan); background: var(--panel); }
+    .tab-pane { display: none; overflow-y: auto; padding: 12px; font-size: 12px; }
+    .tab-pane.active { display: block; }
+
+    .flight-row {
+      padding: 8px 10px; border-radius: 7px; background: var(--panel-alt);
+      border: 1px solid rgba(255,255,255,0.05); margin-bottom: 7px;
+    }
+    .flight-head { display: flex; justify-content: space-between; font-size: 10.5px; margin-bottom: 3px; }
+    .flight-kind { font-weight: 700; font-family: ui-monospace, monospace; color: var(--cyan); }
+    .flight-corr { color: var(--muted); font-family: ui-monospace, monospace; }
+    .flight-detail { font-size: 11.5px; color: #cbd5e1; word-break: break-word; line-height: 1.38; }
+
+    .card-box {
+      background: var(--panel-alt); border: 1px solid var(--border); border-radius: 8px;
+      padding: 10px; margin-bottom: 10px;
+    }
+    .card-box h4 { font-size: 12px; margin-bottom: 6px; color: #f8fafc; display: flex; justify-content: space-between; }
+    pre.code-view {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px;
+      color: #cbd5e1; white-space: pre-wrap; word-break: break-word; line-height: 1.42;
+      background: #090d16; padding: 9px; border-radius: 6px; border: 1px solid var(--border);
+    }
+
+    footer {
+      background: var(--panel);
+      border-top: 1px solid var(--border);
+      padding: 10px 20px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .scenario-strip { display: flex; gap: 7px; flex-wrap: nowrap; overflow-x: auto; }
+    #custom-input {
+      flex: 1; background: #090d16; border: 1px solid var(--border); color: var(--text);
+      border-radius: 7px; padding: 8px 12px; font-size: 12.5px; outline: none;
+    }
+    #custom-input:focus { border-color: var(--cyan); }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <h1 id="org-title">auto-org Network Visualizer</h1>
+      <span id="verify-pill" class="pill ok">TLA+ Verified</span>
+      <span id="sse-pill" class="pill live">SSE Connecting...</span>
+      <span id="metrics-pill" class="pill">0 events · 0 tok</span>
+    </div>
+    <div class="header-controls">
+      <label class="toggle-label" title="When checked, High-risk tasks pause live on TechLead until you click Approve/Reject!">
+        <input type="checkbox" id="interactive-toggle" checked />
+        Interactive Human Role Gate
+      </label>
+      <button class="btn" id="reset-view-btn">Reset Camera</button>
+    </div>
+  </header>
+
+  <main>
+    <div id="canvas-wrap">
+      <div id="approval-banner">
+        <h3 id="apr-title">Human Governance Sign-Off Required</h3>
+        <p id="apr-desc"></p>
+        <div style="display:flex; gap:8px; justify-content:flex-end;">
+          <button class="btn reject" id="apr-reject-btn">Reject Patch</button>
+          <button class="btn approve" id="apr-approve-btn">Verify Hash &amp; Approve</button>
+        </div>
+      </div>
+
+      <svg id="network-svg" viewBox="0 0 1320 780">
+        <defs>
+          <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#64748b" />
+          </marker>
+        </defs>
+        <g id="viewport">
+          <g id="lane-labels">
+            <text x="105" y="34" text-anchor="middle" class="lane-header">World</text>
+            <text x="335" y="34" text-anchor="middle" class="lane-header">Judges &amp; Decisions</text>
+            <text x="610" y="34" text-anchor="middle" class="lane-header">Deterministic Actors</text>
+            <text x="900" y="34" text-anchor="middle" class="lane-header">AI Agents (Foundry)</text>
+            <text x="1190" y="34" text-anchor="middle" class="lane-header">Roles · Tools · Memory</text>
+          </g>
+          <g id="edges-layer"></g>
+          <g id="particles-layer"></g>
+          <g id="nodes-layer"></g>
+        </g>
+      </svg>
+
+      <div class="legend-overlay">
+        <span class="legend-item"><span class="dot" style="background:var(--amber)"></span>Judge (System-1)</span>
+        <span class="legend-item"><span class="dot" style="background:var(--indigo)"></span>Decision</span>
+        <span class="legend-item"><span class="dot" style="background:var(--emerald)"></span>Actor</span>
+        <span class="legend-item"><span class="dot" style="background:var(--violet)"></span>Agent (LLM)</span>
+        <span class="legend-item"><span class="dot" style="background:var(--gold)"></span>Human Role</span>
+        <span class="legend-item"><span class="dot" style="background:var(--teal)"></span>Tool / Memory</span>
+      </div>
+    </div>
+
+    <aside>
+      <div class="tabs">
+        <div class="tab active" data-tab="flights">Live Stream</div>
+        <div class="tab" data-tab="inspector">Inspector</div>
+        <div class="tab" data-tab="states">Actors &amp; Mem</div>
+        <div class="tab" data-tab="spec">.aorg / Proof</div>
+      </div>
+      <div class="tab-pane active" id="pane-flights"></div>
+      <div class="tab-pane" id="pane-inspector">
+        <div class="card-box"><p style="color:var(--muted)">Click any node in the organization network to inspect its capabilities, model bindings, permissions, and live state.</p></div>
+      </div>
+      <div class="tab-pane" id="pane-states"></div>
+      <div class="tab-pane" id="pane-spec"></div>
+    </aside>
+  </main>
+
+  <footer>
+    <div class="scenario-strip" id="scenario-buttons"></div>
+    <input id="custom-input" type="text" placeholder="Or type any custom software issue / security spec / prompt injection to dispatch live..." />
+    <button class="btn primary" id="send-custom-btn">Dispatch Issue</button>
+  </footer>
+
+  <script>
+    const KIND_COLORS = {
+      external: '#22d3ee',
+      judge: '#f59e0b',
+      decision: '#818cf8',
+      actor: '#10b981',
+      agent: '#c084fc',
+      role: '#fbbf24',
+      tool: '#2dd4bf',
+      memory: '#94a3b8'
+    };
+    const EDGE_COLORS = {
+      external: '#22d3ee',
+      judge: '#f59e0b',
+      decide: '#818cf8',
+      message: '#38bdf8',
+      tool: '#2dd4bf',
+      memory: '#94a3b8',
+      governance: '#fbbf24'
+    };
+
+    const NODE_W = 196, NODE_H = 74;
+    let state = {
+      nodes: new Map(),
+      edges: [],
+      actorStates: {},
+      memories: {},
+      flights: [],
+      pendingApprovals: [],
+      selectedNodeId: null,
+      activeTimers: new Map()
+    };
+
+    const svg = document.getElementById('network-svg');
+    const viewport = document.getElementById('viewport');
+    const edgesLayer = document.getElementById('edges-layer');
+    const nodesLayer = document.getElementById('nodes-layer');
+    const particlesLayer = document.getElementById('particles-layer');
+
+    let cam = { x: 0, y: 0, k: 1 };
+    function applyTransform() {
+      viewport.setAttribute('transform', `translate(${cam.x},${cam.y}) scale(${cam.k})`);
+    }
+    document.getElementById('reset-view-btn').onclick = () => { cam = { x: 0, y: 0, k: 1 }; applyTransform(); };
+
+    // Pan & Zoom
+    let panning = false, panStart = { x: 0, y: 0 };
+    svg.addEventListener('mousedown', e => {
+      if (e.target === svg || e.target.tagName === 'rect' && e.target.id === 'bg') {
+        panning = true; panStart = { x: e.clientX - cam.x, y: e.clientY - cam.y };
+      }
+    });
+    window.addEventListener('mousemove', e => {
+      if (panning) { cam.x = e.clientX - panStart.x; cam.y = e.clientY - panStart.y; applyTransform(); }
+    });
+    window.addEventListener('mouseup', () => panning = false);
+    svg.addEventListener('wheel', e => {
+      e.preventDefault();
+      const factor = e.deltaY < 0 ? 1.08 : 0.92;
+      cam.k = Math.min(2.4, Math.max(0.45, cam.k * factor));
+      applyTransform();
+    }, { passive: false });
+
+    // Tabs
+    document.querySelectorAll('.tab').forEach(t => {
+      t.onclick = () => {
+        document.querySelectorAll('.tab,.tab-pane').forEach(el => el.classList.remove('active'));
+        t.classList.add('active');
+        document.getElementById('pane-' + t.dataset.tab).classList.add('active');
+      };
+    });
+
+    function edgePathD(s, t) {
+      const dx = t.x - s.x, dy = t.y - s.y;
+      const sx = dx >= 0 ? s.x + NODE_W / 2 : s.x - NODE_W / 2;
+      const tx = dx >= 0 ? t.x - NODE_W / 2 : t.x + NODE_W / 2;
+      const sy = s.y, ty = t.y;
+      const cx = Math.max(55, Math.abs(tx - sx) * 0.48);
+      const c1x = dx >= 0 ? sx + cx : sx - cx;
+      const c2x = dx >= 0 ? tx - cx : tx + cx;
+      return { d: `M ${sx} ${sy} C ${c1x} ${sy}, ${c2x} ${ty}, ${tx} ${ty}`, mx: (sx + tx) / 2, my: (sy + ty) / 2 - 6 };
+    }
+
+    function renderGraph() {
+      edgesLayer.innerHTML = '';
+      nodesLayer.innerHTML = '';
+
+      for (const e of state.edges) {
+        const s = state.nodes.get(e.source), t = state.nodes.get(e.target);
+        if (!s || !t) continue;
+        const { d, mx, my } = edgePathD(s, t);
+        const g = document.createElementNS('http://www.w3.org/2000/svg', 'g');
+        const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+        path.setAttribute('id', `path-${e.id}`);
+        path.setAttribute('class', 'edge-path');
+        path.setAttribute('d', d);
+        path.setAttribute('stroke', EDGE_COLORS[e.category] || '#64748b');
+        path.setAttribute('marker-end', 'url(#arrow)');
+
+        const lbl = document.createElementNS('http://www.w3.org/2000/svg', 'text');
+        lbl.setAttribute('id', `lbl-${e.id}`);
+        lbl.setAttribute('class', 'edge-label');
+        lbl.setAttribute('x', mx);
+        lbl.setAttribute('y', my);
+        lbl.setAttribute('text-anchor', 'middle');
+        lbl.textContent = e.label;
+
+        g.appendChild(path);
+        g.appendChild(lbl);
+        edgesLayer.appendChild(g);
+      }
+
+      for (const n of state.nodes.values()) {
+        const color = KIND_COLORS[n.kind] || '#94a3b8';
+        const g = document.createElementNS('http://www.w3.org/2000/svg', 'g');
+        g.setAttribute('id', `node-${n.id}`);
+        g.setAttribute('class', 'node-group');
+        g.style.color = color;
+        g.setAttribute('transform', `translate(${n.x - NODE_W / 2}, ${n.y - NODE_H / 2})`);
+
+        const rect = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
+        rect.setAttribute('class', 'node-card');
+        rect.setAttribute('width', NODE_W);
+        rect.setAttribute('height', NODE_H);
+        rect.setAttribute('stroke', color);
+
+        const kindTxt = document.createElementNS('http://www.w3.org/2000/svg', 'text');
+        kindTxt.setAttribute('class', 'node-kind-tag');
+        kindTxt.setAttribute('x', 12); kindTxt.setAttribute('y', 18);
+        kindTxt.setAttribute('fill', color);
+        kindTxt.textContent = n.kind;
+
+        const title = document.createElementNS('http://www.w3.org/2000/svg', 'text');
+        title.setAttribute('class', 'node-title');
+        title.setAttribute('x', 12); title.setAttribute('y', 36);
+        title.textContent = n.label.length > 23 ? n.label.slice(0, 22) + '…' : n.label;
+
+        const sub = document.createElementNS('http://www.w3.org/2000/svg', 'text');
+        sub.setAttribute('class', 'node-sub');
+        sub.setAttribute('x', 12); sub.setAttribute('y', 51);
+        sub.textContent = n.subtitle.length > 30 ? n.subtitle.slice(0, 29) + '…' : n.subtitle;
+
+        const badge = document.createElementNS('http://www.w3.org/2000/svg', 'text');
+        badge.setAttribute('id', `badge-${n.id}`);
+        badge.setAttribute('class', 'node-badge');
+        badge.setAttribute('x', 12); badge.setAttribute('y', 66);
+        badge.textContent = 'idle';
+
+        g.append(rect, kindTxt, title, sub, badge);
+        enableNodeDragAndSelect(g, n);
+        nodesLayer.appendChild(g);
+      }
+    }
+
+    function updateEdgesGeometry() {
+      for (const e of state.edges) {
+        const s = state.nodes.get(e.source), t = state.nodes.get(e.target);
+        if (!s || !t) continue;
+        const { d, mx, my } = edgePathD(s, t);
+        const p = document.getElementById(`path-${e.id}`);
+        const l = document.getElementById(`lbl-${e.id}`);
+        if (p) p.setAttribute('d', d);
+        if (l) { l.setAttribute('x', mx); l.setAttribute('y', my); }
+      }
+    }
+
+    function enableNodeDragAndSelect(el, node) {
+      let dragging = false, moved = false, start = { x: 0, y: 0 };
+      el.addEventListener('mousedown', e => {
+        e.stopPropagation();
+        dragging = true; moved = false;
+        start = { x: e.clientX / cam.k - node.x, y: e.clientY / cam.k - node.y };
+      });
+      window.addEventListener('mousemove', e => {
+        if (!dragging) return;
+        moved = true;
+        node.x = e.clientX / cam.k - start.x;
+        node.y = e.clientY / cam.k - start.y;
+        el.setAttribute('transform', `translate(${node.x - NODE_W / 2}, ${node.y - NODE_H / 2})`);
+        updateEdgesGeometry();
+      });
+      window.addEventListener('mouseup', () => {
+        if (dragging && !moved) selectNode(node.id);
+        dragging = false;
+      });
+    }
+
+    function selectNode(nodeId) {
+      state.selectedNodeId = nodeId;
+      document.querySelectorAll('.node-group').forEach(g => g.classList.remove('selected'));
+      const g = document.getElementById(`node-${nodeId}`);
+      if (g) g.classList.add('selected');
+      renderInspector();
+      document.querySelector('[data-tab="inspector"]').click();
+    }
+
+    function renderInspector() {
+      const pane = document.getElementById('pane-inspector');
+      const n = state.nodes.get(state.selectedNodeId);
+      if (!n) return;
+      let extra = '';
+      if (n.kind === 'actor' && state.actorStates[n.id]) {
+        extra = `<div class="card-box"><h4>Live Keyed Actor Instances</h4><pre class="code-view">${escapeHtml(JSON.stringify(state.actorStates[n.id], null, 2))}</pre></div>`;
+      } else if (n.kind === 'memory' && state.memories[n.id]) {
+        extra = `<div class="card-box"><h4>Memory Contents</h4><pre class="code-view">${escapeHtml(JSON.stringify(state.memories[n.id], null, 2))}</pre></div>`;
+      }
+      const inEdges = state.edges.filter(e => e.target === n.id).map(e => `${e.source} ──[${e.label}]──►`).join('\n') || '(none)';
+      const outEdges = state.edges.filter(e => e.source === n.id).map(e => `──[${e.label}]──► ${e.target}`).join('\n') || '(none)';
+      pane.innerHTML = `
+        <div class="card-box">
+          <h4><span>${escapeHtml(n.label)}</span><span class="pill">${escapeHtml(n.kind)}</span></h4>
+          <p style="color:var(--muted); margin-bottom:8px;">${escapeHtml(n.subtitle)}</p>
+          <pre class="code-view">${escapeHtml(JSON.stringify(n.metadata, null, 2))}</pre>
+        </div>
+        <div class="card-box">
+          <h4>Inbound / Outbound Capability Edges</h4>
+          <pre class="code-view">INBOUND:\n${escapeHtml(inEdges)}\n\nOUTBOUND:\n${escapeHtml(outEdges)}</pre>
+        </div>
+        ${extra}
+      `;
+    }
+
+    function animatePacket(fromId, toId, label, category) {
+      const s = state.nodes.get(fromId), t = state.nodes.get(toId);
+      if (!s || !t) return;
+
+      const edge = state.edges.find(e => e.source === fromId && e.target === toId);
+      let pathEl = edge ? document.getElementById(`path-${edge.id}`) : null;
+      let tempPath = null;
+      if (!pathEl) {
+        tempPath = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+        tempPath.setAttribute('d', edgePathD(s, t).d);
+        pathEl = tempPath;
+      } else {
+        pathEl.classList.add('hot');
+        setTimeout(() => pathEl.classList.remove('hot'), 950);
+      }
+
+      const color = EDGE_COLORS[category] || '#38bdf8';
+      const totalLen = pathEl.getTotalLength ? pathEl.getTotalLength() : 200;
+      const orbGroup = document.createElementNS('http://www.w3.org/2000/svg', 'g');
+
+      const circle = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+      circle.setAttribute('r', 6);
+      circle.setAttribute('fill', color);
+      circle.style.filter = `drop-shadow(0 0 8px ${color})`;
+
+      const txt = document.createElementNS('http://www.w3.org/2000/svg', 'text');
+      txt.setAttribute('y', -10);
+      txt.setAttribute('text-anchor', 'middle');
+      txt.setAttribute('fill', '#fff');
+      txt.setAttribute('font-size', '10px');
+      txt.setAttribute('font-weight', '700');
+      txt.textContent = label.length > 22 ? label.slice(0, 21) + '…' : label;
+
+      orbGroup.append(circle, txt);
+      particlesLayer.appendChild(orbGroup);
+
+      const dur = 680;
+      const t0 = performance.now();
+      function tick(now) {
+        const u = Math.min(1, (now - t0) / dur);
+        const ease = u < 0.5 ? 2 * u * u : 1 - Math.pow(-2 * u + 2, 2) / 2;
+        const pt = pathEl.getPointAtLength(ease * totalLen);
+        orbGroup.setAttribute('transform', `translate(${pt.x}, ${pt.y})`);
+        if (u < 1) requestAnimationFrame(tick);
+        else orbGroup.remove();
+      }
+      requestAnimationFrame(tick);
+    }
+
+    function setNodeStatus(nodeId, status, badgeText) {
+      const g = document.getElementById(`node-${nodeId}`);
+      const b = document.getElementById(`badge-${nodeId}`);
+      if (!g || !b) return;
+
+      g.classList.remove('status-active', 'status-waiting_human', 'status-error');
+      if (state.activeTimers.has(nodeId)) {
+        clearInterval(state.activeTimers.get(nodeId));
+        state.activeTimers.delete(nodeId);
+      }
+
+      if (status === 'active') {
+        g.classList.add('status-active');
+        const started = performance.now();
+        const base = badgeText || 'running';
+        b.textContent = `● ${base} (0.0s)`;
+        const iv = setInterval(() => {
+          const sec = ((performance.now() - started) / 1000).toFixed(1);
+          b.textContent = `● ${base} (${sec}s)`;
+        }, 100);
+        state.activeTimers.set(nodeId, iv);
+      } else if (status === 'waiting_human') {
+        g.classList.add('status-waiting_human');
+        b.textContent = `⏸ ${badgeText || 'awaiting role'}`;
+      } else if (status === 'error' || status === 'blocked') {
+        g.classList.add('status-error');
+        b.textContent = `✕ ${badgeText || status}`;
+      } else if (status === 'success') {
+        b.textContent = `✓ ${badgeText || 'ok'}`;
+      } else {
+        b.textContent = badgeText || 'idle';
+      }
+    }
+
+    function appendFlight(ev) {
+      state.flights.unshift(ev);
+      const pane = document.getElementById('pane-flights');
+      const div = document.createElement('div');
+      div.className = 'flight-row';
+      const meta = (ev.latencyMs > 0 || ev.inputTokens > 0)
+        ? ` · ${ev.latencyMs}ms · ${(ev.inputTokens + ev.outputTokens).toLocaleString()} tok`
+        : '';
+      div.innerHTML = `
+        <div class="flight-head">
+          <span class="flight-kind">${escapeHtml(ev.eventKind)}</span>
+          <span class="flight-corr">${escapeHtml(ev.correlationId)}${meta}</span>
+        </div>
+        <div class="flight-detail"><strong>${escapeHtml(ev.principal)}</strong> — ${escapeHtml(ev.detail)}</div>
+      `;
+      pane.prepend(div);
+      updateHeaderMetrics();
+    }
+
+    function updateHeaderMetrics() {
+      const toks = state.flights.reduce((s, f) => s + (f.inputTokens || 0) + (f.outputTokens || 0), 0);
+      document.getElementById('metrics-pill').textContent = `${state.flights.length} events · ${toks.toLocaleString()} tok`;
+    }
+
+    function renderStatesAndMemories() {
+      const pane = document.getElementById('pane-states');
+      let html = '';
+      for (const [storeName, mem] of Object.entries(state.memories)) {
+        const stagedHtml = (mem.staged || []).length > 0
+          ? `<div style="margin-top:7px; padding:7px; border:1px dashed var(--gold); border-radius:6px;">
+               <div style="color:var(--gold); font-weight:700; margin-bottom:5px;">Quarantined Proposals (${mem.staged.length})</div>
+               <pre class="code-view">${escapeHtml(JSON.stringify(mem.staged, null, 2))}</pre>
+               <div style="display:flex; gap:6px; margin-top:6px;">
+                 <button class="btn approve" onclick="curateMemory('${storeName}','promote')">Curate &amp; Promote</button>
+                 <button class="btn reject" onclick="curateMemory('${storeName}','discard')">Discard Poison/Noise</button>
+               </div>
+             </div>`
+          : '';
+        html += `
+          <div class="card-box">
+            <h4><span>Memory: ${escapeHtml(storeName)}</span><span class="pill">${escapeHtml(mem.classification)}</span></h4>
+            <pre class="code-view">${escapeHtml((mem.canonical || []).join('\n') || '(empty canonical store)')}</pre>
+            ${stagedHtml}
+          </div>`;
+      }
+      for (const [actorName, instances] of Object.entries(state.actorStates)) {
+        if (Object.keys(instances).length === 0) continue;
+        html += `
+          <div class="card-box">
+            <h4><span>Actor: ${escapeHtml(actorName)}</span><span class="pill">${Object.keys(instances).length} keys</span></h4>
+            <pre class="code-view">${escapeHtml(JSON.stringify(instances, null, 2))}</pre>
+          </div>`;
+      }
+      pane.innerHTML = html || '<div class="card-box"><p style="color:var(--muted)">No active actor instances yet. Dispatch a scenario below!</p></div>';
+      if (state.selectedNodeId) renderInspector();
+    }
+
+    window.curateMemory = async (storeName, action) => {
+      await fetch(`/api/memory/${encodeURIComponent(storeName)}/curate`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action })
+      });
+    };
+
+    function renderApprovalBanner() {
+      const banner = document.getElementById('approval-banner');
+      const cur = state.pendingApprovals[0];
+      if (!cur) { banner.classList.remove('visible'); return; }
+      banner.classList.add('visible');
+      document.getElementById('apr-title').textContent = `Role Sign-Off Required: ${cur.roleName} on ${cur.actorName}[${cur.correlationId}]`;
+      document.getElementById('apr-desc').textContent = `Pinned Artifact SHA-256: ${cur.boundHash}  (${state.pendingApprovals.length} pending)`;
+      document.getElementById('apr-approve-btn').onclick = () => resolveApproval(cur.requestId, true);
+      document.getElementById('apr-reject-btn').onclick = () => resolveApproval(cur.requestId, false);
+    }
+
+    async function resolveApproval(requestId, approved) {
+      await fetch(`/api/approvals/${requestId}/resolve`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ approved, principal: 'human.operator@local', reason: approved ? 'Approved in Live Visualizer' : 'Rejected in Live Visualizer' })
+      });
+    }
+
+    document.getElementById('interactive-toggle').onchange = async e => {
+      await fetch('/api/approvals/mode', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ interactive: e.target.checked })
+      });
+    };
+
+    async function dispatchScenario(sc) {
+      const runSuffix = Math.floor(100 + Math.random() * 900);
+      const corrId = `${sc.id}-${runSuffix}`;
+      const payload = { ...sc.payload };
+      if (state.defaultEntry && state.defaultEntry.idField) {
+        payload[state.defaultEntry.idField] = corrId;
+      }
+      await fetch('/api/dispatch', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ correlationId: corrId, externalSender: sc.externalSender, targetActor: sc.targetActor, msgType: sc.msgType, payload })
+      });
+    }
+
+    document.getElementById('send-custom-btn').onclick = async () => {
+      const input = document.getElementById('custom-input');
+      const text = input.value.trim();
+      if (!text || !state.defaultEntry) return;
+      input.value = '';
+      const entry = state.defaultEntry;
+      const corrId = `CUSTOM-${Math.floor(1000 + Math.random() * 9000)}`;
+      let payload = {};
+      if (text.startsWith('{')) {
+        try { payload = JSON.parse(text); } catch { payload = {}; }
+      } else {
+        const nonIdFields = (entry.fields || []).filter(f => f.typeName !== 'Id');
+        const strField = nonIdFields.find(f => f.typeName === 'Str');
+        const intField = nonIdFields.find(f => f.typeName === 'Int');
+        if (strField) payload[strField.name] = text;
+        else if (intField && !Number.isNaN(Number(text))) payload[intField.name] = Number(text);
+        else if (nonIdFields.length > 0) payload[nonIdFields[0].name] = text;
+      }
+      if (entry.idField && !payload[entry.idField]) payload[entry.idField] = corrId;
+
+      await fetch('/api/dispatch', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          correlationId: corrId,
+          externalSender: entry.externalSender,
+          targetActor: entry.targetActor,
+          msgType: entry.msgType,
+          payload
+        })
+      });
+    };
+    document.getElementById('custom-input').addEventListener('keydown', e => {
+      if (e.key === 'Enter') document.getElementById('send-custom-btn').click();
+    });
+
+    function escapeHtml(s) {
+      return String(s ?? '').replace(/[&<>"']/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
+    }
+
+    async function init() {
+      const res = await fetch('/api/bootstrap');
+      const data = await res.json();
+
+      document.getElementById('org-title').textContent = `${data.topology.orgName} v${data.topology.version}`;
+      if (data.topology.verification) {
+        const v = data.topology.verification;
+        document.getElementById('verify-pill').textContent =
+          `Verified: ${v.exploredStates} states · ${v.transitionsExplored} edges · ${v.elapsedMs}ms`;
+      }
+      document.getElementById('interactive-toggle').checked = data.interactiveApprovals;
+
+      for (const n of data.topology.nodes) state.nodes.set(n.id, { ...n });
+      state.edges = data.topology.edges;
+      state.defaultEntry = data.defaultEntry || null;
+      if (state.defaultEntry) {
+        const fieldsHint = (state.defaultEntry.fields || [])
+          .filter(f => f.typeName !== 'Id')
+          .map(f => `${f.name}: ${f.typeName}`).join(', ');
+        document.getElementById('custom-input').placeholder =
+          `Dispatch ${state.defaultEntry.msgType}(${fieldsHint}) — enter text or JSON {...}`;
+      }
+      state.actorStates = data.actorStates || {};
+      state.memories = data.memories || {};
+      state.pendingApprovals = data.pendingApprovals || [];
+
+      renderGraph();
+      renderStatesAndMemories();
+      renderApprovalBanner();
+
+      (data.flights || []).forEach(appendFlight);
+
+      // Spec & Counterexample Tab
+      const ce = data.counterexampleDemo;
+      const ceHtml = ce && !ce.passed
+        ? `<div class="card-box">
+             <h4><span>Caught Flawed Spec Bug (${escapeHtml(ce.violatedProperty)})</span><span class="pill" style="color:var(--rose)">5-Step Trace</span></h4>
+             <pre class="code-view">${escapeHtml((ce.counterexampleTrace || []).map((s, i) => `${i+1}. [${s.principal}] ${s.action}\n   => ${s.stateSummary}`).join('\n'))}</pre>
+           </div>` : '';
+      document.getElementById('pane-spec').innerHTML = `
+        ${ceHtml}
+        <div class="card-box"><h4>Active .aorg Specification</h4><pre class="code-view">${escapeHtml(data.aorgSource)}</pre></div>
+        <div class="card-box"><h4>Emitted TLA+ Module</h4><pre class="code-view">${escapeHtml(data.tlaSource)}</pre></div>
+      `;
+
+      // Scenario Preset Buttons
+      const strip = document.getElementById('scenario-buttons');
+      for (const sc of (data.scenarios || [])) {
+        const b = document.createElement('button');
+        b.className = 'btn';
+        b.title = sc.description;
+        b.textContent = `▶ ${sc.title}`;
+        b.onclick = () => dispatchScenario(sc);
+        strip.appendChild(b);
+      }
+
+      // Connect SSE Stream
+      const es = new EventSource('/api/stream');
+      const ssePill = document.getElementById('sse-pill');
+      es.onopen = () => { ssePill.textContent = '● Live Stream'; };
+      es.onerror = () => { ssePill.textContent = 'Reconnecting...'; };
+      es.onmessage = msg => {
+        const { eventType, payload } = JSON.parse(msg.data);
+        if (eventType === 'packet') {
+          const p = payload.data;
+          animatePacket(p.from, p.to, p.label, p.category);
+        } else if (eventType === 'node_status') {
+          const ns = payload.data;
+          setNodeStatus(ns.nodeId, ns.status, ns.badge);
+        } else if (eventType === 'actor_state') {
+          const as = payload.data;
+          state.actorStates[as.actorName] = state.actorStates[as.actorName] || {};
+          state.actorStates[as.actorName][as.key] = as.state;
+          renderStatesAndMemories();
+        } else if (eventType === 'memory_state') {
+          const ms = payload.data;
+          if (state.memories[ms.storeName]) {
+            state.memories[ms.storeName].canonical = ms.canonical;
+            state.memories[ms.storeName].staged = ms.staged;
+            renderStatesAndMemories();
+          }
+        } else if (eventType === 'flight') {
+          appendFlight(payload.data);
+        } else if (eventType === 'approval_pending') {
+          state.pendingApprovals.push(payload);
+          renderApprovalBanner();
+        } else if (eventType === 'approval_resolved') {
+          state.pendingApprovals = state.pendingApprovals.filter(x => x.requestId !== payload.requestId);
+          renderApprovalBanner();
+        } else if (eventType === 'approval_mode') {
+          document.getElementById('interactive-toggle').checked = payload.interactive;
+        }
+      };
+    }
+
+    init();
+  </script>
+</body>
+</html>

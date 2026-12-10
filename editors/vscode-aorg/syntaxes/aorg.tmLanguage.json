@@ -1,0 +1,154 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Auto-Org",
+  "scopeName": "source.aorg",
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#strings" },
+    { "include": "#declarations" },
+    { "include": "#keywords" },
+    { "include": "#builtins" },
+    { "include": "#types" },
+    { "include": "#constants" },
+    { "include": "#numbers" },
+    { "include": "#operators" },
+    { "include": "#calls" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.line.double-slash.aorg",
+          "match": "//.*$"
+        }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        {
+          "name": "string.quoted.triple.aorg",
+          "begin": "\"\"\"",
+          "end": "\"\"\""
+        },
+        {
+          "name": "string.quoted.double.aorg",
+          "begin": "\"",
+          "end": "\"",
+          "patterns": [
+            {
+              "name": "constant.character.escape.aorg",
+              "match": "\\\\."
+            }
+          ]
+        }
+      ]
+    },
+    "declarations": {
+      "patterns": [
+        {
+          "match": "\\b(org|unit|enum|msg|tool|memory|memory_group|judge|decision|role|actor|agent|policy|verify|world|learn)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "storage.type.aorg" },
+            "2": { "name": "entity.name.type.aorg" }
+          }
+        },
+        {
+          "match": "\\b(extern)\\s+(fn)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "storage.modifier.aorg" },
+            "2": { "name": "storage.type.function.aorg" },
+            "3": { "name": "entity.name.function.aorg" }
+          }
+        },
+        {
+          "match": "\\b(op|fn)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "storage.type.function.aorg" },
+            "2": { "name": "entity.name.function.aorg" }
+          }
+        },
+        {
+          "match": "\\b(invariant|temporal)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "keyword.control.verification.aorg" },
+            "2": { "name": "entity.name.function.assertion.aorg" }
+          }
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "keyword.control.aorg",
+          "match": "\\b(if|else|when|on|from|require|stash_until|emit|call|append|request_approval|escalate|decide|by|ensures|always|eventually|forall|implies|in|subset_of|on_timeout|on_hash|reason|keyed_by|thread_by|version|world_emit|deny|let|pub)\\b"
+        },
+        {
+          "name": "keyword.other.section.aorg",
+          "match": "\\b(state|harness|questions|bounds|model|max_turns|memory_groups|tools|decisions|receives|emits|escalates_to|directive|effect|ops|classification|sla|approvers|vetoers|consult|maximize|table|utility|protocol)\\b"
+        },
+        {
+          "name": "support.constant.mode.aorg",
+          "match": "\\b(unique|first|collect|daci|signoff|consent|quorum_vote|pure|read_only|sandboxed_mutating|external_irreversible|kv|log|semantic|graph|artifact|read|write|propose|curate|default_reject|Public|Internal|Confidential|Restricted|External)\\b"
+        }
+      ]
+    },
+    "builtins": {
+      "patterns": [
+        {
+          "name": "support.function.builtin.aorg",
+          "match": "\\b(tunable|tier|decision_tier|noul|predicate|choice|score|box|linear|is_empty|non_empty|hash|classification)\\b"
+        }
+      ]
+    },
+    "types": {
+      "patterns": [
+        {
+          "name": "support.type.primitive.aorg",
+          "match": "\\b(Id|Hash|Str|Int|Float|Bool|Judgment|Set|Role|Option|List)\\b"
+        }
+      ]
+    },
+    "constants": {
+      "patterns": [
+        {
+          "name": "constant.language.boolean.aorg",
+          "match": "\\b(true|false)\\b"
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "name": "constant.numeric.duration.aorg",
+          "match": "\\b\\d+(?:s|m|h|d)\\b"
+        },
+        {
+          "name": "constant.numeric.aorg",
+          "match": "\\b\\d[\\d_]*(?:\\.\\d+)?\\b"
+        }
+      ]
+    },
+    "operators": {
+      "patterns": [
+        {
+          "name": "keyword.operator.arrow.aorg",
+          "match": "(->|=>|~>|\\.\\.)"
+        },
+        {
+          "name": "keyword.operator.comparison.aorg",
+          "match": "(==|!=|<=|>=|<|>|&&|\\|\\||\\+=|!|=|\\+|\\-|\\*)"
+        }
+      ]
+    },
+    "calls": {
+      "patterns": [
+        {
+          "match": "\\b([A-Za-z_][A-Za-z0-9_]*)\\s*(?=\\()",
+          "captures": {
+            "1": { "name": "entity.name.function.call.aorg" }
+          }
+        }
+      ]
+    }
+  }
+}

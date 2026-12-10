@@ -1,0 +1,90 @@
+// ============================================================================
+// Level 03: Adding a Capability-Jailed AI Agent & Quarantined Memory
+// New Concepts: agent harness, memory, memory_group (read | propose), policy firewall
+// ============================================================================
+
+org Level03AddAgent version "0.1.0" {
+  msg ReceiptSubmitted(claim_id: Id, raw_receipt: Str)
+  msg ReceiptParsed(claim_id: Id, amount_usd: Int, category: Str)
+  msg ApprovalGranted(claim_id: Id, role: Str, payload_hash: Hash)
+  msg ExpensePaid(claim_id: Id, amount_usd: Int)
+
+  tool PayoutApi {
+    effect: external_irreversible
+    op transfer(claim_id: Id, amount_usd: Int) -> Str
+  }
+
+  memory ExpensePolicy  : artifact { classification: Internal }
+  memory VendorPatterns : semantic { classification: Internal }
+
+  // Agent can read policy and PROPOSE vendor patterns into staging quarantine (cannot overwrite truth!)
+  memory_group AnalystMemory {
+    ExpensePolicy: read
+    VendorPatterns: read | propose
+  }
+
+  role FinanceLead {
+    sla: 8h on_timeout -> default_reject
+  }
+
+  // LLM Agent handles unstructured receipt extraction — ZERO direct access to PayoutApi!
+  agent ReceiptAnalystAgent {
+    harness { model: tier("fast-llm"), max_turns: 4 }
+    memory_groups: [AnalystMemory]
+    tools: []
+    decisions: []
+    receives: [ReceiptSubmitted]
+    emits: [ReceiptParsed -> ExpenseGateActor]
+    escalates_to: FinanceLead
+    directive: """
+      Extract the integer amount_usd and category from raw_receipt using ExpensePolicy,
+      optionally propose a new vendor pattern to VendorPatterns, and emit ReceiptParsed.
+    """
+  }
+
+  actor ExpenseGateActor keyed_by(claim_id: Id) {
+    state {
+      paid: Bool = false
+      paid_usd: Int = 0
+      pending_usd: Int = 0
+      approvals: Set<Role> = {}
+    }
+
+    on p: ReceiptParsed from ReceiptAnalystAgent {
+      require !paid && p.amount_usd > 0
+      if p.amount_usd <= 50 {
+        paid = true
+        paid_usd = p.amount_usd
+        call PayoutApi.transfer(claim_id, p.amount_usd)
+        emit ExpensePaid(claim_id, p.amount_usd) -> External
+      } else {
+        pending_usd = p.amount_usd
+        request_approval {FinanceLead} on_hash claim_id
+      }
+    }
+
+    on sig: ApprovalGranted from FinanceLead {
+      require !paid && pending_usd > 0
+      approvals += sig.role
+      paid = true
+      paid_usd = pending_usd
+      call PayoutApi.transfer(claim_id, pending_usd)
+      emit ExpensePaid(claim_id, pending_usd) -> External
+    }
+  }
+
+  // Static firewall: compiler rejects any spec binding PayoutApi directly to an agent
+  policy PayoutControls {
+    deny agent(*) -> tool(PayoutApi)
+  }
+
+  verify DemonicAgentSafety {
+    bounds { Id: {"C1"} amount_usd: {25, 500} MaxMailboxes: {4} MaxAgentSteps: {2} }
+    world_emit Employee : ReceiptSubmitted -> ReceiptAnalystAgent
+
+    // Holds even if ReceiptAnalystAgent hallucinates or is prompt-injected!
+    invariant Over50StillRequiresFinanceLead:
+      always forall e in ExpenseGateActor:
+        (e.paid && e.paid_usd > 50) implies (FinanceLead in e.approvals)
+  }
+}

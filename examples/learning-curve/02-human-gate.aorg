@@ -1,0 +1,66 @@
+// ============================================================================
+// Level 02: Human Governance Role & Post-Commit Irreversible Tool Outbox
+// New Concepts: role + sla, request_approval, ApprovalGranted, tool(external_irreversible)
+// ============================================================================
+
+org Level02HumanGate version "0.1.0" {
+  msg ExpenseClaim(claim_id: Id, amount_usd: Int)
+  msg ApprovalGranted(claim_id: Id, role: Str, payload_hash: Hash)
+  msg ExpensePaid(claim_id: Id, amount_usd: Int)
+
+  // Irreversible tool: runs ONLY in the post-commit durable Outbox with deterministic IdempotencyKey
+  tool PayoutApi {
+    effect: external_irreversible
+    op transfer(claim_id: Id, amount_usd: Int) -> Str
+  }
+
+  role FinanceLead {
+    sla: 8h on_timeout -> default_reject
+  }
+
+  decision ApprovalTier(amount_usd: Int) -> Str by table(first) {
+    when amount_usd <= 50 => "Auto"
+    when true             => "NeedsFinanceLead"
+  }
+
+  actor ExpenseGateActor keyed_by(claim_id: Id) {
+    state {
+      paid: Bool = false
+      paid_usd: Int = 0
+      pending_usd: Int = 0
+      approvals: Set<Role> = {}
+    }
+
+    on c: ExpenseClaim from Employee {
+      require !paid && c.amount_usd > 0
+      let tier = decide ApprovalTier(c.amount_usd)
+      if tier == "Auto" {
+        paid = true
+        paid_usd = c.amount_usd
+        call PayoutApi.transfer(claim_id, c.amount_usd)
+        emit ExpensePaid(claim_id, c.amount_usd) -> External
+      } else {
+        pending_usd = c.amount_usd
+        request_approval {FinanceLead} on_hash claim_id
+      }
+    }
+
+    on sig: ApprovalGranted from FinanceLead {
+      require !paid && pending_usd > 0
+      approvals += sig.role
+      paid = true
+      paid_usd = pending_usd
+      call PayoutApi.transfer(claim_id, pending_usd)
+      emit ExpensePaid(claim_id, pending_usd) -> External
+    }
+  }
+
+  verify HumanGateProof {
+    bounds { Id: {"C1"} amount_usd: {25, 300} MaxMailboxes: {4} MaxAgentSteps: {0} }
+    world_emit Employee : ExpenseClaim -> ExpenseGateActor
+
+    invariant Over50RequiresFinanceLead:
+      always forall e in ExpenseGateActor:
+        (e.paid && e.paid_usd > 50) implies (FinanceLead in e.approvals)
+  }
+}

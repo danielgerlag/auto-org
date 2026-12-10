@@ -1,0 +1,559 @@
+using System.Text.Json;
+using AutoOrg.Core;
+using AutoOrg.Runtime.Foundry;
+using AutoOrg.Verify;
+using AutoOrg.Visualizer;
+
+namespace AutoOrg.Cli;
+
+public static class AorgCliRunner
+{
+    public static async Task<int> RunAsync(string[] args, TextWriter stdout, TextWriter stderr, CancellationToken ct = default)
+    {
+        if (args.Length == 0 || args[0] is "-h" or "--help" or "help")
+        {
+            PrintUsage(stdout);
+            return 0;
+        }
+
+        try
+        {
+            var cmd = args[0].ToLowerInvariant();
+            var rest = args[1..];
+            return cmd switch
+            {
+                "verify" => await CmdVerifyAsync(rest, stdout, stderr),
+                "build" => await CmdBuildAsync(rest, stdout, stderr),
+                "contracts" => await CmdContractsAsync(rest, stdout, stderr),
+                "diff" => await CmdDiffAsync(rest, stdout, stderr),
+                "conformance" => await CmdConformanceAsync(rest, stdout, stderr),
+                "replay" => await CmdReplayAsync(rest, stdout, stderr),
+                "init" => await CmdInitAsync(rest, stdout, stderr),
+                "run" => await CmdRunAsync(rest, stdout, stderr, ct),
+                "viz" => await CmdVizAsync(rest, stdout, stderr, ct),
+                _ => UnknownCommand(cmd, stderr)
+            };
+        }
+        catch (OperationCanceledException)
+        {
+            stdout.WriteLine("\nCancelled.");
+            return 130;
+        }
+        catch (Exception ex)
+        {
+            stderr.WriteLine($"error: {ex.Message}");
+            return 1;
+        }
+    }
+
+    private static int UnknownCommand(string cmd, TextWriter stderr)
+    {
+        stderr.WriteLine($"Unknown command '{cmd}'. Run `aorg --help` for usage.");
+        return 1;
+    }
+
+    private static void PrintUsage(TextWriter w)
+    {
+        w.WriteLine("""
+            aorg 1.0.0 — Autonomous Organization Language CLI (Three-Plane Architecture)
+
+            Commands:
+              aorg verify <spec.aorg> [--emit-tla <dir>]
+                  Run static/taint analysis, continuous tunable interval proofs, and exhaustive model checking.
+
+              aorg build <spec.aorg> [-o <bundle.orgir.json>]
+                  Verify spec and emit a proof-carrying Plane 1 OrgBundle (contract_sha256 + law_sha256 + structured IR).
+
+              aorg contracts <spec.aorg> --lang <csharp|python> [-o <output-file>]
+                  Project Plane 2 zero-logic DTOs and typed tool/extern interfaces (zero logic codegen).
+
+              aorg diff <old.aorg> <new.aorg>
+                  Compare contract_sha256 & law_sha256 to classify safe hot-swap vs breaking contract redeploy.
+
+              aorg conformance <spec.aorg> -o <vectors.json>
+                  Export golden .NET OrgStepKernel conformance vectors for cross-language runtime parity.
+
+              aorg replay <bundle.orgir.json> <trace.json>
+                  Deterministically replay recorded envelopes through OrgStepKernel and verify invariants.
+
+              aorg run <spec.aorg> [--bindings <aorg.dev.toml>] [--mock-tools] [--auto-approve]
+                  Execute auto-derived `world_emit` scenarios for any .aorg spec in the terminal.
+
+              aorg viz <spec.aorg> [--port 5179] [--bindings <aorg.dev.toml>] [--mock-tools]
+                  Launch the interactive real-time SVG network visualizer with auto-derived scenario buttons.
+
+              aorg init <dir> --target <foundry|langgraph>
+                  Scaffold a clean starter autonomous organization project.
+            """);
+    }
+
+    private static async Task<int> CmdVerifyAsync(string[] args, TextWriter stdout, TextWriter stderr)
+    {
+        if (args.Length < 1) { stderr.WriteLine("Usage: aorg verify <spec.aorg> [--emit-tla <dir>]"); return 1; }
+        var specPath = args[0];
+        var emitTlaDir = GetOption(args, "--emit-tla");
+
+        var src = await File.ReadAllTextAsync(specPath);
+        var spec = AorgParser.Parse(src);
+        var (contractHash, lawHash) = OrgBundle.ComputeHashes(spec);
+        stdout.WriteLine($"[PARSE]  {spec.Name} v{spec.Version} | contract={contractHash[..12]} | law={lawHash[..12]}");
+
+        var diags = StaticAnalyzer.Analyze(spec);
+        foreach (var d in diags)
+            stdout.WriteLine($"  [{d.Severity}] {d.Code}: {d.Message}");
+        if (diags.Any(d => d.Severity == "ERROR"))
+        {
+            stderr.WriteLine("FAIL: Static analysis errors detected.");
+            return 1;
+        }
+        stdout.WriteLine($"[STATIC] PASS ({diags.Count} warning(s))");
+
+        var decProofs = DecisionIntervalProver.VerifyAll(spec);
+        foreach (var dp in decProofs)
+        {
+            stdout.WriteLine($"[SMT]    {dp.DecisionName}.{dp.PropertyName}: {(dp.Proved ? "PROVED" : $"COUNTEREXAMPLE {dp.Counterexample}")}");
+            if (!dp.Proved) return 1;
+        }
+
+        foreach (var v in spec.Verifications)
+        {
+            var rep = OrgModelChecker.Verify(spec, v);
+            stdout.WriteLine($"[MODEL]  {v.Name}: {(rep.Passed ? "PASS" : "FAIL")} (states={rep.ExploredStates}, transitions={rep.TransitionsExplored}, {rep.ElapsedMs}ms)");
+            if (emitTlaDir is not null)
+            {
+                Directory.CreateDirectory(emitTlaDir);
+                var tlaFile = Path.Combine(emitTlaDir, $"{spec.Name}_{v.Name}.tla");
+                var cfgFile = Path.Combine(emitTlaDir, $"{spec.Name}_{v.Name}.cfg");
+                await File.WriteAllTextAsync(tlaFile, TlaEmitter.EmitTlaModule(spec, v));
+                await File.WriteAllTextAsync(cfgFile, TlaEmitter.EmitTlcConfig(spec, v));
+                stdout.WriteLine($"[TLA+]   Emitted {tlaFile} + {cfgFile}");
+            }
+            if (!rep.Passed)
+            {
+                stderr.WriteLine($"VIOLATION: [{rep.FailureKind}] {rep.ViolatedProperty}");
+                if (rep.CounterexampleTrace is not null)
+                {
+                    for (int i = 0; i < rep.CounterexampleTrace.Count; i++)
+                        stderr.WriteLine($"  Step {i + 1}: [{rep.CounterexampleTrace[i].Principal}] {rep.CounterexampleTrace[i].Action}");
+                }
+                return 1;
+            }
+        }
+
+        stdout.WriteLine("[OK]     All verification checks passed.");
+        return 0;
+    }
+
+    private static async Task<int> CmdBuildAsync(string[] args, TextWriter stdout, TextWriter stderr)
+    {
+        if (args.Length < 1) { stderr.WriteLine("Usage: aorg build <spec.aorg> [-o <bundle.orgir.json>]"); return 1; }
+        var specPath = args[0];
+        var outPath = GetOption(args, "-o") ?? Path.ChangeExtension(specPath, ".orgir.json");
+
+        var src = await File.ReadAllTextAsync(specPath);
+        var spec = AorgParser.Parse(src);
+        var diags = StaticAnalyzer.Analyze(spec);
+        if (diags.Any(d => d.Severity == "ERROR"))
+        {
+            foreach (var d in diags) stderr.WriteLine($"[{d.Severity}] {d.Code}: {d.Message}");
+            return 1;
+        }
+
+        var decProofs = DecisionIntervalProver.VerifyAll(spec);
+        if (decProofs.Any(p => !p.Proved))
+        {
+            foreach (var p in decProofs.Where(x => !x.Proved))
+                stderr.WriteLine($"[SMT FAIL] {p.DecisionName}.{p.PropertyName}: {p.Counterexample}");
+            return 1;
+        }
+
+        int totalStates = 0, totalTrans = 0;
+        var provedProps = new List<string>();
+        foreach (var v in spec.Verifications)
+        {
+            var rep = OrgModelChecker.Verify(spec, v);
+            if (!rep.Passed)
+            {
+                stderr.WriteLine($"[MODEL FAIL] {v.Name}: {rep.ViolatedProperty}");
+                return 1;
+            }
+            totalStates += rep.ExploredStates;
+            totalTrans += rep.TransitionsExplored;
+            provedProps.AddRange(v.Invariants.Select(i => i.Name));
+            provedProps.AddRange(v.Temporals.Select(t => t.Name));
+        }
+
+        var attest = new ProofAttestation("dev_bfs", true, totalStates, totalTrans, provedProps, "aorg/1.0.0");
+        var bundle = OrgBundle.Build(spec, src, attest);
+        var dir = Path.GetDirectoryName(Path.GetFullPath(outPath));
+        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+        await File.WriteAllTextAsync(outPath, bundle.ToManifestJson());
+
+        stdout.WriteLine($"Built verified OrgBundle -> {outPath}");
+        stdout.WriteLine($"  contract_sha256: {bundle.ContractSha256}");
+        stdout.WriteLine($"  law_sha256     : {bundle.LawSha256}");
+        stdout.WriteLine($"  attestation    : {attest.Tier} ({totalStates} states, {provedProps.Count} properties)");
+        return 0;
+    }
+
+    private static async Task<int> CmdContractsAsync(string[] args, TextWriter stdout, TextWriter stderr)
+    {
+        if (args.Length < 1) { stderr.WriteLine("Usage: aorg contracts <spec.aorg> --lang <csharp|python> [-o <file>]"); return 1; }
+        var specPath = args[0];
+        var lang = (GetOption(args, "--lang") ?? "python").ToLowerInvariant();
+        var outPath = GetOption(args, "-o");
+
+        var spec = AorgParser.Parse(await File.ReadAllTextAsync(specPath));
+        var code = lang switch
+        {
+            "python" or "py" => ContractCodeEmitter.EmitPythonContracts(spec),
+            "csharp" or "cs" or "c#" => ContractCodeEmitter.EmitCSharpContracts(spec),
+            _ => throw new ArgumentException($"Unsupported --lang '{lang}'. Use 'csharp' or 'python'.")
+        };
+
+        if (outPath is not null)
+        {
+            var dir = Path.GetDirectoryName(Path.GetFullPath(outPath));
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            await File.WriteAllTextAsync(outPath, code);
+            stdout.WriteLine($"Emitted {lang} Plane 2 zero-logic contracts -> {outPath}");
+        }
+        else
+        {
+            stdout.Write(code);
+        }
+        return 0;
+    }
+
+    private static async Task<int> CmdDiffAsync(string[] args, TextWriter stdout, TextWriter stderr)
+    {
+        if (args.Length < 2) { stderr.WriteLine("Usage: aorg diff <old.aorg> <new.aorg>"); return 1; }
+        var oldSrc = await File.ReadAllTextAsync(args[0]);
+        var newSrc = await File.ReadAllTextAsync(args[1]);
+        var oldSpec = AorgParser.Parse(oldSrc);
+        var newSpec = AorgParser.Parse(newSrc);
+        var ok = new ProofAttestation("dev_bfs", true, 1, 1, [], "diff");
+        var oldB = OrgBundle.Build(oldSpec, oldSrc, ok);
+        var newB = OrgBundle.Build(newSpec, newSrc, ok);
+
+        bool canHotSwap = newB.CanHotSwapFrom(oldB, ProofPolicy.DevBfs, out var reason);
+        stdout.WriteLine($"Old: {oldSpec.Name} v{oldSpec.Version} | contract={oldB.ContractSha256[..12]} | law={oldB.LawSha256[..12]}");
+        stdout.WriteLine($"New: {newSpec.Name} v{newSpec.Version} | contract={newB.ContractSha256[..12]} | law={newB.LawSha256[..12]}");
+        if (oldB.LawSha256 == newB.LawSha256 && oldB.ContractSha256 == newB.ContractSha256)
+            stdout.WriteLine("Status: NO_SEMANTIC_CHANGE");
+        else if (canHotSwap)
+            stdout.WriteLine($"Status: HOT_SWAP_SAFE ({reason})");
+        else
+            stdout.WriteLine($"Status: REDEPLOY_REQUIRED ({reason})");
+        return 0;
+    }
+
+    private static async Task<int> CmdConformanceAsync(string[] args, TextWriter stdout, TextWriter stderr)
+    {
+        if (args.Length < 1) { stderr.WriteLine("Usage: aorg conformance <spec.aorg> -o <vectors.json>"); return 1; }
+        var specPath = args[0];
+        var outPath = GetOption(args, "-o") ?? Path.ChangeExtension(specPath, ".conformance.json");
+        var src = await File.ReadAllTextAsync(specPath);
+        var spec = AorgParser.Parse(src);
+        var bundle = OrgBundle.Build(spec, src);
+        var suite = ConformanceExporter.GenerateForSpec(bundle);
+        await File.WriteAllTextAsync(outPath, ConformanceExporter.ToJson(suite));
+        stdout.WriteLine($"Exported {suite.Vectors.Count} golden OrgStepKernel conformance vectors -> {outPath}");
+        return 0;
+    }
+
+    private static async Task<int> CmdReplayAsync(string[] args, TextWriter stdout, TextWriter stderr)
+    {
+        if (args.Length < 2) { stderr.WriteLine("Usage: aorg replay <bundle.orgir.json> <trace.json>"); return 1; }
+        var bundle = OrgBundle.FromManifestJson(await File.ReadAllTextAsync(args[0]), ProofPolicy.DevBfs);
+        var traceJson = await File.ReadAllTextAsync(args[1]);
+        var envelopes = JsonSerializer.Deserialize<List<OrgEnvelope>>(traceJson, new JsonSerializerOptions { PropertyNameCaseInsensitive = true }) ?? [];
+
+        var kernel = new OrgStepKernel(bundle.Spec);
+        var states = new Dictionary<string, ActorInstanceState>(StringComparer.Ordinal);
+        int idx = 0;
+
+        foreach (var env in envelopes)
+        {
+            idx++;
+            var actor = bundle.Spec.Actors.First(a => a.Name == env.Target);
+            var key = actor.KeyBy is not null && env.Payload.TryGetValue(actor.KeyBy.Name, out var kv) ? kv?.ToString() ?? env.CorrelationId : env.CorrelationId;
+            var skey = $"{actor.Name}::{key}";
+            if (!states.TryGetValue(skey, out var st)) st = ActorInstanceState.CreateInitial(actor);
+
+            // Convert JsonElement values in deserialized payload cleanly
+            var normPayload = env.Payload.ToDictionary(p => p.Key, p => UnwrapJson(p.Value), StringComparer.Ordinal);
+            var normEnv = env with { Payload = normPayload };
+
+            var session = kernel.BeginTurn(actor, key, st, normEnv);
+            var step = session.Advance();
+            while (step is NeedPreCommitEffect need)
+                step = session.Resume(need.ContinuationId, "Passed");
+
+            if (step is Committed c)
+            {
+                states[skey] = c.NewState;
+                stdout.WriteLine($"  [{idx}] COMMIT {skey} on {env.MsgType} -> outbox={c.Outbox.Count}");
+            }
+            else if (step is DuplicateEnvelopeIgnored)
+            {
+                stdout.WriteLine($"  [{idx}] DEDUP  {skey} ignored {env.EnvelopeId}");
+            }
+            else if (step is ContractViolation cv)
+            {
+                stderr.WriteLine($"  [{idx}] VIOLATION {skey}: {cv.Code} {cv.Detail}");
+                return 1;
+            }
+            else
+            {
+                stdout.WriteLine($"  [{idx}] {step.GetType().Name} {skey}");
+            }
+        }
+
+        stdout.WriteLine($"Replayed {envelopes.Count} envelope(s) with 0 invariant violations.");
+        return 0;
+    }
+
+    private static async Task<int> CmdInitAsync(string[] args, TextWriter stdout, TextWriter stderr)
+    {
+        if (args.Length < 1) { stderr.WriteLine("Usage: aorg init <dir> --target <foundry|langgraph>"); return 1; }
+        var targetDir = args[0];
+        var target = (GetOption(args, "--target") ?? "foundry").ToLowerInvariant();
+        Directory.CreateDirectory(Path.Combine(targetDir, "specs"));
+        Directory.CreateDirectory(Path.Combine(targetDir, "bindings"));
+
+        const string starterSpec = """
+            org StarterOrg version "0.1.0" {
+              msg WorkRequest(req_id: Id, body: Str, amount: Int)
+              msg WorkProposal(req_id: Id, summary: Str, amount: Int)
+              msg ApprovalGranted(req_id: Id, role: Str, payload_hash: Hash)
+              msg WorkDone(req_id: Id, amount: Int)
+
+              tool ActionApi {
+                effect: external_irreversible
+                op execute_action(req_id: Id, amount: Int) -> Str
+              }
+
+              memory OrgRules : artifact { classification: Internal }
+              memory_group WorkerContext { OrgRules: read }
+
+              decision PolicyTier(amount: Int) -> Str by table(first) {
+                when amount <= 100 => "Auto"
+                when true          => "HumanReview"
+              }
+
+              role Lead { sla: 4h on_timeout -> default_reject }
+
+              agent WorkerAgent {
+                harness { model: tier("default-llm"), max_turns: 4 }
+                memory_groups: [WorkerContext]
+                tools: []
+                decisions: [PolicyTier]
+                receives: [WorkRequest]
+                emits: [WorkProposal -> GateActor]
+                escalates_to: Lead
+                directive: "Analyze WorkRequest against OrgRules and emit WorkProposal to GateActor."
+              }
+
+              actor GateActor keyed_by(req_id: Id) {
+                state { done: Bool = false amount: Int = 0 pending_amount: Int = 0 approvals: Set<Role> = {} }
+                on r: WorkRequest from Client {
+                  require !done
+                  emit WorkRequest(req_id, r.body, r.amount) -> WorkerAgent
+                }
+                on p: WorkProposal from WorkerAgent {
+                  require !done
+                  let tier = decide PolicyTier(p.amount)
+                  if tier == "Auto" {
+                    done = true
+                    amount = p.amount
+                    call ActionApi.execute_action(req_id, p.amount)
+                    emit WorkDone(req_id, p.amount) -> External
+                  } else {
+                    pending_amount = p.amount
+                    request_approval {Lead} on_hash req_id
+                  }
+                }
+                on sig: ApprovalGranted from Lead {
+                  require !done && pending_amount > 0
+                  approvals += sig.role
+                  done = true
+                  amount = pending_amount
+                  call ActionApi.execute_action(req_id, pending_amount)
+                  emit WorkDone(req_id, pending_amount) -> External
+                }
+              }
+
+              policy Controls { deny agent(*) -> tool(ActionApi) }
+
+              verify StarterProof {
+                bounds { Id: {"R1"} amount: {50, 500} MaxMailboxes: {4} MaxAgentSteps: {2} }
+                world_emit Client : WorkRequest -> GateActor
+                invariant HighAmountRequiresLead:
+                  always forall g in GateActor: (g.done && g.amount > 100) implies (Lead in g.approvals)
+              }
+            }
+            """;
+
+        const string starterBindings = """
+            [foundry]
+            endpoint = "https://your-foundry-account.cognitiveservices.azure.com"
+
+            [models.tiers."default-llm"]
+            provider = "foundry"
+            deployment = "gpt-5.4-mini"
+            protocol = "chat_completions"
+            """;
+
+        await File.WriteAllTextAsync(Path.Combine(targetDir, "specs", "org.aorg"), starterSpec);
+        await File.WriteAllTextAsync(Path.Combine(targetDir, "bindings", "aorg.dev.toml"), starterBindings);
+
+        if (target == "langgraph")
+        {
+            var spec = AorgParser.Parse(starterSpec);
+            await File.WriteAllTextAsync(Path.Combine(targetDir, "contracts.py"), ContractCodeEmitter.EmitPythonContracts(spec));
+        }
+
+        stdout.WriteLine($"Initialized auto-org ({target}) starter project in {targetDir}");
+        stdout.WriteLine($"  Next: aorg verify {Path.Combine(targetDir, "specs", "org.aorg")}");
+        return 0;
+    }
+
+    private sealed class AutoApproveHandler : IHumanApprovalHandler
+    {
+        public Task<HumanApprovalDecision> RequestApprovalAsync(HumanApprovalRequest req, CancellationToken ct = default)
+            => Task.FromResult(new HumanApprovalDecision(true, $"auto-{req.RoleName.ToLowerInvariant()}@local",
+                $"Auto-approved {req.RoleName} gate on hash={req.BoundHash}"));
+    }
+
+    private sealed class AutoRejectHandler : IHumanApprovalHandler
+    {
+        public Task<HumanApprovalDecision> RequestApprovalAsync(HumanApprovalRequest req, CancellationToken ct = default)
+            => Task.FromResult(new HumanApprovalDecision(false, $"auto-{req.RoleName.ToLowerInvariant()}@local",
+                $"Rejected (pass --auto-approve or use `aorg viz` for interactive approval)"));
+    }
+
+    private static async Task<int> CmdRunAsync(string[] args, TextWriter stdout, TextWriter stderr, CancellationToken ct)
+    {
+        if (args.Length < 1) { stderr.WriteLine("Usage: aorg run <spec.aorg> [--bindings <aorg.dev.toml>] [--mock-tools] [--auto-approve]"); return 1; }
+        var specPath = args[0];
+        var bindingsPath = GetOption(args, "--bindings");
+        bool mockTools = args.Contains("--mock-tools");
+        bool autoApprove = args.Contains("--auto-approve");
+
+        var src = await File.ReadAllTextAsync(specPath, ct);
+        var spec = AorgParser.Parse(src);
+        var diags = StaticAnalyzer.Analyze(spec);
+        if (diags.Any(d => d.Severity == "ERROR"))
+        {
+            foreach (var d in diags) stderr.WriteLine($"[{d.Severity}] {d.Code}: {d.Message}");
+            return 1;
+        }
+
+        VerificationReport? proof = spec.Verifications.Count > 0 ? OrgModelChecker.Verify(spec, spec.Verifications[0]) : null;
+        if (proof is { Passed: false })
+        {
+            stderr.WriteLine($"Spec failed verification before run: {proof.ViolatedProperty}");
+            return 1;
+        }
+
+        var attest = new ProofAttestation("dev_bfs", true, proof?.ExploredStates ?? 0, proof?.TransitionsExplored ?? 0, [], "aorg/1.0.0");
+        var bundle = OrgBundle.Build(spec, src, attest);
+        var foundryConfig = BuildRuntimeConfig(spec, bindingsPath);
+
+        IOrgToolAdapter[] toolAdapters = mockTools
+            ? spec.Tools.Select(t => (IOrgToolAdapter)new RecordingMockToolAdapter(t)).ToArray()
+            : [];
+        IOrgExternDispatcher? externs = mockTools && spec.ExternFunctions.Count > 0
+            ? new ContractSatisfyingMockExternDispatcher(spec)
+            : null;
+        IHumanApprovalHandler approvals = autoApprove ? new AutoApproveHandler() : new AutoRejectHandler();
+
+        var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, foundryConfig, toolAdapters, approvals, externs);
+        var scenarios = WorldScenarioDeriver.DeriveFromSpec(spec);
+
+        stdout.WriteLine($"Running `{spec.Name}` v{spec.Version} ({scenarios.Count} auto-derived scenario(s), mockTools={mockTools}, autoApprove={autoApprove})");
+        foreach (var sc in scenarios)
+        {
+            ct.ThrowIfCancellationRequested();
+            var corrId = sc.Id;
+            var payload = new Dictionary<string, object?>(sc.Payload, StringComparer.Ordinal);
+            var mdecl = spec.Messages.FirstOrDefault(m => m.Name == sc.MsgType);
+            var idField = mdecl?.Fields.FirstOrDefault(f => f.TypeName == "Id")?.Name;
+            if (idField is not null) payload[idField] = corrId;
+
+            stdout.WriteLine($"\n--- [{corrId}] {sc.Description} ---");
+            await engine.SubmitExternalAsync(corrId, sc.ExternalSender, sc.TargetActor, sc.MsgType, payload, ct: ct);
+            foreach (var ev in engine.FlightLog.Where(f => f.CorrelationId == corrId))
+                stdout.WriteLine($"  • {ev.EventKind,-24} | {ev.Principal,-30} | {ev.Detail}");
+        }
+
+        return 0;
+    }
+
+    private static async Task<int> CmdVizAsync(string[] args, TextWriter stdout, TextWriter stderr, CancellationToken ct)
+    {
+        if (args.Length < 1) { stderr.WriteLine("Usage: aorg viz <spec.aorg> [--port 5179] [--bindings <aorg.dev.toml>] [--mock-tools]"); return 1; }
+        var specPath = args[0];
+        int port = int.TryParse(GetOption(args, "--port"), out var p) ? p : 5179;
+        var bindingsPath = GetOption(args, "--bindings");
+        bool mockTools = args.Contains("--mock-tools");
+
+        var src = await File.ReadAllTextAsync(specPath, ct);
+        var spec = AorgParser.Parse(src);
+        VerificationReport? proof = spec.Verifications.Count > 0 ? OrgModelChecker.Verify(spec, spec.Verifications[0]) : null;
+        var attest = new ProofAttestation("dev_bfs", proof?.Passed ?? true, proof?.ExploredStates ?? 0, proof?.TransitionsExplored ?? 0, [], "aorg/1.0.0");
+        var bundle = OrgBundle.Build(spec, src, attest);
+        var foundryConfig = BuildRuntimeConfig(spec, bindingsPath);
+
+        IOrgToolAdapter[] toolAdapters = mockTools
+            ? spec.Tools.Select(t => (IOrgToolAdapter)new RecordingMockToolAdapter(t)).ToArray()
+            : [];
+        IOrgExternDispatcher? externs = mockTools && spec.ExternFunctions.Count > 0
+            ? new ContractSatisfyingMockExternDispatcher(spec)
+            : null;
+
+        var broker = new InteractiveApprovalBroker(new AutoApproveHandler(), interactiveByDefault: true);
+        var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, foundryConfig, toolAdapters, broker, externs);
+        var tla = spec.Verifications.Count > 0 ? TlaEmitter.EmitTlaModule(spec, spec.Verifications[0]) : "";
+        var derivedScenarios = WorldScenarioDeriver.DeriveFromSpec(spec);
+
+        var app = AutoOrgVisualizerHost.BuildApp(new VisualizerOptions(
+            spec, src, tla, proof, null, engine, foundryConfig, broker, derivedScenarios, port));
+
+        using var reg = ct.Register(() => app.Lifetime.StopApplication());
+        stdout.WriteLine($"auto-org visualizer for `{spec.Name}` listening on http://127.0.0.1:{port} (mockTools={mockTools}, presets={derivedScenarios.Count})");
+        stdout.WriteLine("Press Ctrl+C to stop.");
+        await app.RunAsync();
+        return 0;
+    }
+
+    private static FoundryRuntimeConfig BuildRuntimeConfig(OrgSpec spec, string? bindingsPath)
+    {
+        if (bindingsPath is not null)
+            return FoundryRuntimeConfig.FromBindingsFile(bindingsPath, spec);
+
+        return new FoundryRuntimeConfig(
+            "https://localhost.invalid",
+            spec.Agents.Select(a => a.ModelTier).Distinct().ToDictionary(t => t, t => new ModelTierBinding(t)),
+            spec.Judges.Select(j => j.DecisionTier).Distinct().ToDictionary(t => t, t => new DecisionTierBinding(t)));
+    }
+
+    private static string? GetOption(string[] args, string flag)
+    {
+        for (int i = 0; i < args.Length - 1; i++)
+            if (args[i] == flag) return args[i + 1];
+        return null;
+    }
+
+    private static object? UnwrapJson(object? v) => v is JsonElement je
+        ? je.ValueKind switch
+        {
+            JsonValueKind.String => je.GetString(),
+            JsonValueKind.Number => je.TryGetInt32(out var iv) ? iv : je.GetDouble(),
+            JsonValueKind.True => true,
+            JsonValueKind.False => false,
+            _ => je.GetRawText()
+        }
+        : v;
+}

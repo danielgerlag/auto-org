@@ -1,0 +1,20 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+  <ItemGroup>
+    <ProjectReference Include="..\AutoOrg.Core\AutoOrg.Core.csproj" />
+    <ProjectReference Include="..\AutoOrg.Verify\AutoOrg.Verify.csproj" />
+    <ProjectReference Include="..\..\maf\AutoOrg.Runtime.Foundry\AutoOrg.Runtime.Foundry.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <EmbeddedResource Include="ui.html" />
+  </ItemGroup>
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+
+</Project>

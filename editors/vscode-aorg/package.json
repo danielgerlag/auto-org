@@ -1,0 +1,35 @@
+{
+  "name": "aorg",
+  "displayName": "Autonomous Organization Language (.aorg)",
+  "description": "Syntax highlighting and language configuration for auto-org (.aorg) specifications.",
+  "version": "1.0.0",
+  "publisher": "auto-org",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "contributes": {
+    "languages": [
+      {
+        "id": "aorg",
+        "aliases": [
+          "Auto-Org",
+          "aorg"
+        ],
+        "extensions": [
+          ".aorg"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "aorg",
+        "scopeName": "source.aorg",
+        "path": "./syntaxes/aorg.tmLanguage.json"
+      }
+    ]
+  }
+}
