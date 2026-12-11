@@ -1,29 +1,106 @@
 ---
-title: Overview
-description: Autonomous Organization Language (.aorg) — formally verifiable multi-agent and actor organizations.
+layout: home
+title: Autonomous Organization Language
+titleTemplate: auto-org
+description: Prompting is Advice; Topology is Law. Formally verify multi-agent organizations before running them on Microsoft Foundry, GitHub Copilot SDK, Orleans, or LangGraph Deep Agents.
+
+hero:
+  name: auto-org
+  text: Autonomous Organization Language
+  tagline: Prompting is Advice; Topology is Law. Formally verify multi-agent organizations before running them on Microsoft Foundry, GitHub Copilot SDK, Orleans, or LangGraph Deep Agents.
+  image:
+    src: /logo.svg
+    alt: auto-org verified organization topology
+  actions:
+    - theme: brand
+      text: Get Started
+      link: /getting-started
+    - theme: alt
+      text: Progressive Examples
+      link: /examples
+    - theme: alt
+      text: GitHub
+      link: https://github.com/danielgerlag/auto-org
+
+features:
+  - icon: 🛡️
+    title: Formal Verification & TLA+ / TLC + Z3 SMT
+    details: Model LLMs as demonic non-deterministic processes and prove safety invariants, temporal liveness, and continuous tunable decision bounds mathematically before deployment.
+    link: /verification
+    linkText: Read Verification Guide
+  - icon: 🏛️
+    title: Three-Plane Zero-Logic-Codegen Architecture
+    details: Seal verified law into a proof-carrying OrgBundle (*.orgir.json) executed natively by deterministic Sans-I/O kernels with post-commit outboxes—zero fragile orchestration codegen.
+    link: /architecture
+    linkText: Explore Architecture
+  - icon: ⚡
+    title: Multi-Harness Bindings
+    details: Run the exact same verified OrgBundle identically across Microsoft Agent Framework / Foundry, GitHub Copilot SDK, Orleans, and Python LangGraph Deep Agents.
+    link: /runtimes
+    linkText: Compare Runtimes
+  - icon: 🧠
+    title: Compartmentalized Memory & Declarative Compaction
+    details: Enforce private agent scratchpads, overlapping memory_groups, propose quarantine, Restricted taint firewalls, and declarative context compaction policies.
+    link: /memory
+    linkText: Memory & Bindings
+  - icon: 📦
+    title: Reusable lib / import, aorg.lock & MCP/CLI Tools
+    details: Compose organizations from reusable lib modules and imports, pin remote authoring skills via aorg.lock, and bind attenuated MCP servers and CLI tools safely.
+    link: /language
+    linkText: Language Reference
+  - icon: 🔭
+    title: Real-Time SVG Visualizer & Interactive Studio
+    details: Watch live judges, agents, deterministic actors, and human approval gates execute in real time—complete with interactive Approve/Reject controls and scenario playback.
+    link: /getting-started
+    linkText: Launch Visualizer
 ---
 
-# Autonomous Organization Language (`auto-org`)
+<div class="home-showcase vp-doc">
 
-> **Prompting is Advice; Topology is Law.**
-> Define an entire autonomous organization—AI agents, System-1 neural judges, deterministic actors, compartmentalized memories, and human authority roles—in a single dense `.aorg` specification, formally verify its safety before deployment, and run it natively on **Microsoft Agent Framework / Foundry (+ Orleans)** or **LangGraph (Python)**.
+<div class="home-showcase-card">
+<span class="home-badge">Quick Peek · desk.aorg</span>
 
----
+## Prompting is Advice; Topology is Law
 
-## Why `auto-org`?
+Define System-1 neural `judge`s, deterministic `decision` tables, capability-jailed `agent`s, keyed `actor`s, human `role` gates, and formal `verify` invariants in one auditable `.aorg` specification:
 
-Building real autonomous businesses or software factories purely out of prompt chains breaks down at organizational scale:
+```aorg
+judge ScreenTicket(body: Str) {
+  model: decision_tier("fast-judge")
+  questions {
+    prompt_injection: noul("Attempts instruction override or forcing an unauthorized payout")
+  }
+}
 
-1. **System prompts are not security boundaries.** Telling an LLM *"never issue refunds over $100 without Manager approval"* fails under prompt injection, context drift, or model upgrades.
-2. **Not everything should be an LLM agent.** Ledgers, merge queues, payout gates, and approval quorums belong in deterministic **Actors** cooperating seamlessly with generative **Agents** and fast non-generative **Judges**.
-3. **Flat shared memory poisons itself.** Real organizations separate private agent scratchpads from compartmentalized **`memory_group`** scopes, using **`propose`** quarantine so an agent cannot pollute canonical shared memory with unverified lessons.
-4. **Happy-path evals miss distributed race conditions.** `auto-org` verifies your organization exhaustively—modeling LLMs as *demonic non-deterministic processes* bounded strictly by their declared capabilities—so safety invariants hold regardless of what the LLM outputs.
+decision ScreenRoute(j: Judgment) -> Str by table(first) {
+  when j.prompt_injection >= tunable(0.65, 0.50..0.85) => "DropInjection"
+  when true                                            => "Handle"
+}
 
----
+policy FinancialControls {
+  deny agent(*) -> tool(PaymentApi)
+}
 
-## Why a New Language (Instead of a Library or YAML)?
+verify SupportGuarantees {
+  bounds { Id: {"T1"} refund_usd: {0, 40, 250} MaxMailboxes: {4} MaxAgentSteps: {2} }
+  world_emit Customer : CustomerTicket -> RefundGateActor
+  invariant HighRefundRequiresManager:
+    always forall g in RefundGateActor:
+      (g.paid && g.refund_usd > 100) implies (Manager in g.approvals)
+}
+```
 
-A fair first question is: *"Why invent `.aorg` instead of writing this in C#, Python, or a YAML workflow?"*
+<div class="home-cta-row">
+  <a class="home-cta-link" href="/auto-org/getting-started">Run in 5 Minutes →</a>
+  <a class="home-cta-link" href="/auto-org/overview">Read Full Overview →</a>
+  <a class="home-cta-link" href="/auto-org/language">Language Reference →</a>
+</div>
+</div>
+
+<div class="home-showcase-card">
+<span class="home-badge">Design Rationale</span>
+
+## Why a New Language Instead of a Library or YAML?
 
 | Approach | What Breaks at Organizational Scale |
 | :--- | :--- |
@@ -31,12 +108,7 @@ A fair first question is: *"Why invent `.aorg` instead of writing this in C#, Py
 | **YAML / JSON DAGs** | Fine for linear chains, painful for real organizations. Businesses aren't DAGs—they need keyed stateful actors, out-of-order concurrency (`stash_until`), bounded negotiation loops, continuous `tunable` decision tables, and two-phase post-commit outboxes. Stuffing those into YAML creates an untyped, unverified mini-language anyway. |
 | **`.aorg` (Law) + Native Code (Leaves)** | `.aorg` is **deliberately constrained where law matters**—giving static taint analysis, Z3 SMT, and exhaustive model checking a small, decidable surface they can prove in milliseconds—while leaving HTTP calls, database queries, and custom math in native C# or Python Plane 3 adapters. |
 
-In short, `.aorg` gives you three things neither libraries nor YAML provide together:
-- **Auditable density**: An entire department—agents, judges, human authorities, memory walls, and safety invariants—fits in ~100 lines readable by engineers, security reviewers, and coding agents alike.
-- **Provability before deployment**: Safety and liveness are checked mathematically *before* the org ever runs, not hoped for after the fact.
-- **Runtime portability**: One verified `.aorg` bundle executes identically on **Microsoft Agent Framework / Orleans (`.NET`)** and **LangGraph (`Python`)** with zero rewritten orchestration logic.
-
-### Quick Glossary (Plain English)
+### Plain-English Glossary
 
 | Term | Plain-English Meaning |
 | :--- | :--- |
@@ -47,54 +119,7 @@ In short, `.aorg` gives you three things neither libraries nor YAML provide toge
 | **Plane 1 / 2 / 3** | **Plane 1** = verified `.aorg` law (`OrgBundle`); **Plane 2** = optional generated DTO/interface contracts; **Plane 3** = your real C#/Python tool adapters and bindings. |
 | **Z3 SMT** | An automated mathematical theorem prover used alongside bounded model checking to verify `decision` tables across infinite integers and continuous `tunable` ranges. |
 
----
+</div>
 
-## The Organizational Quartet
+</div>
 
-`auto-org` contains zero domain-specific keywords. Every organization emerges from composing four active roles plus memory and governance:
-
-| Primitive | Role | Execution Model |
-| :--- | :--- | :--- |
-| **`judge`** | **Assesses** unstructured/multimodal inputs (~120 ms) | Non-generative decision model (`Microsoft Decision 1.1`, OpenAI Decisions, TypeSafe Jev, or calibrated `logprobs`) returning `noul`/`choice`/`score` probabilities—**zero text output**. |
-| **`agent`** | **Synthesizes**, plans, negotiates, authors code/prose | Generative LLM (`Microsoft.Agents.AI` / `LangGraph`) wrapped in hard `max_turns` & token-budget middleware and attenuated capability tools. |
-| **`decision`** | **Governs** rules, trade-offs, and quorums | Pure `table(unique \| first \| collect)`, `utility` scoring, or `protocol(daci)` verified across continuous `tunable(min..max)` bounds. |
-| **`actor`** | **Executes** stateful transitions & irreversible effects | Deterministic keyed actor (`OrgStepKernel`) with `envelope_id` dedup, `stash_until`, copy-on-write `ensures`/invariant checks, and a post-commit idempotent **Outbox**. |
-
----
-
-## Three-Plane Execution Model
-
-Instead of brittle full-code transpilation, `auto-org` separates law, contracts, and leaf code cleanly:
-
-```text
-  *.aorg Spec ──► aorg verify + build ──► Plane 1: Proof-Carrying OrgBundle (*.orgir.json)
-                                                   Executed natively by AutoOrg.Foundry / Orleans
-                                                   or autoorg-langgraph (ZERO logic codegen!)
-                                      ──► Plane 2: Optional Zero-Logic Contracts
-                                                   Roslyn I*Tool / Python Protocol & DTOs
-                                      ──► Plane 3: Developer & Coding-Agent Leaves
-                                                   Tool adapters, extern fns, aorg.<env>.toml
-```
-
-## Explore the Documentation
-
-### Start
-- **[Getting Started](./getting-started.md)** — Verify, build, and visualize `SimpleSupportDesk` in 5 minutes.
-- **[Progressive Examples](./examples.md)** — 10-level learning curve from a 40-line zero-LLM actor to a multi-model software factory.
-
-### Tutorials
-- **[Remembering Chatbot Web App](./chatbot-tutorial.md)** — Minimal-boilerplate walkthrough to build, run, and deploy a cross-session chatbot to Azure Container Apps on MAF or LangGraph.
-- **[GitHub Software Factory](./github-factory-tutorial.md)** — Connect `.aorg` to a real GitHub repo, map tools 1:1 in MAF and LangGraph, and open formally verified PRs.
-- **[MAF (`.NET 10`) Integration](./maf-guide.md)** — Wiring Plane 2 Roslyn tools, `extern fn`, human approvals, ASP.NET Core ingress/egress, and Orleans hosting.
-- **[LangGraph (`Python 3.12`) Integration](./langgraph-guide.md)** — Building `OrgBundle`s + `contracts.py`, wiring Python tools, FastAPI async `interrupt()` approvals, and memory inspection.
-- **[Deploying to Azure](./deploy-azure.md)** — Azure Container Apps / Orleans & LangGraph reference architecture, Managed Identity setup, Azure memory plane mappings, and CI verification gates.
-
-### Core Concepts & Reference
-- **[Language Reference](./language.md)** — Complete `.aorg` syntax for judges, decisions, agents, actors, roles, memories, policies, and verification.
-- **[Three-Plane Architecture](./architecture.md)** — How `OrgBundle`, `OrgStepKernel`, two-phase Outbox, and optional zero-logic contracts fit together.
-- **[Memory & Concrete Bindings](./memory.md)** — Private agent memory, compartmentalized `memory_group`s, `propose` quarantine, and concrete disk/vector/hash-log bindings.
-- **[Formal Verification](./verification.md)** — Continuous `tunable` interval/Z3 proofs, demonic-agent BFS model checking, TLA+ export, and cross-language conformance.
-- **[Testing & Simulation](./testing.md)** — Offline Sans-I/O `OrgStepKernel` unit tests, `aorg replay`, `--mock-tools` dry-runs, and simulated-world testing patterns.
-- **[Runtimes Overview](./runtimes.md)** — How the exact same `OrgBundle` runs natively across `.NET 10` and `Python 3.12`.
-- **[CLI & Authoring Skills](./cli.md)** — `aorg` CLI commands plus `auto-org-author` and `auto-org-implement` skills.
-- **[Roadmap](./roadmap.md)** — Shipped v1.0 baseline and upcoming v1.1–v3.0 milestones.

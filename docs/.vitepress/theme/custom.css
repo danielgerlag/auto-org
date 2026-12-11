@@ -1,0 +1,238 @@
+:root {
+  --vp-c-brand-1: #0284c7;
+  --vp-c-brand-2: #0369a1;
+  --vp-c-brand-3: #0ea5e9;
+  --vp-c-brand-soft: rgba(14, 165, 233, 0.14);
+
+  --vp-c-accent-indigo: #6366f1;
+  --vp-c-accent-purple: #8b5cf6;
+  --vp-c-accent-emerald: #10b981;
+
+  --vp-home-hero-name-color: transparent;
+  --vp-home-hero-name-background: linear-gradient(125deg, #0284c7 0%, #6366f1 55%, #8b5cf6 100%);
+  --vp-home-hero-image-background-image: radial-gradient(circle, rgba(56, 189, 248, 0.24) 0%, rgba(129, 140, 248, 0.16) 45%, transparent 72%);
+  --vp-home-hero-image-filter: blur(44px);
+
+  --vp-button-brand-border: transparent;
+  --vp-button-brand-text: #ffffff;
+  --vp-button-brand-bg: linear-gradient(135deg, #0284c7, #6366f1);
+  --vp-button-brand-hover-border: transparent;
+  --vp-button-brand-hover-text: #ffffff;
+  --vp-button-brand-hover-bg: linear-gradient(135deg, #0369a1, #4f46e5);
+  --vp-button-brand-active-border: transparent;
+  --vp-button-brand-active-text: #ffffff;
+  --vp-button-brand-active-bg: #4338ca;
+
+  --vp-font-family-mono: ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, monospace;
+}
+
+.dark {
+  --vp-c-bg: #080d18;
+  --vp-c-bg-alt: #0b1222;
+  --vp-c-bg-elv: #0f172a;
+  --vp-c-bg-soft: #0f172a;
+
+  --vp-c-border: #1e293b;
+  --vp-c-divider: #1a2438;
+  --vp-c-gutter: #141d30;
+
+  --vp-c-text-1: #eef4ff;
+  --vp-c-text-2: #a5b4cf;
+  --vp-c-text-3: #6c7f9e;
+
+  --vp-c-brand-1: #38bdf8;
+  --vp-c-brand-2: #7dd3fc;
+  --vp-c-brand-3: #0ea5e9;
+  --vp-c-brand-soft: rgba(56, 189, 248, 0.14);
+
+  --vp-c-accent-indigo: #818cf8;
+  --vp-c-accent-purple: #a78bfa;
+  --vp-c-accent-emerald: #34d399;
+
+  --vp-code-block-bg: #0b1120;
+  --vp-code-tab-bg: #0b1120;
+  --vp-code-copy-code-bg: #131c31;
+  --vp-code-copy-code-hover-bg: #1c2845;
+  --vp-code-bg: rgba(56, 189, 248, 0.12);
+  --vp-code-color: #7dd3fc;
+
+  --vp-home-hero-name-background: linear-gradient(125deg, #38bdf8 0%, #818cf8 50%, #a78bfa 85%, #34d399 100%);
+  --vp-home-hero-image-background-image: radial-gradient(circle, rgba(56, 189, 248, 0.34) 0%, rgba(129, 140, 248, 0.24) 44%, rgba(52, 211, 153, 0.1) 66%, transparent 78%);
+  --vp-home-hero-image-filter: blur(52px);
+
+  --vp-button-brand-text: #06101f;
+  --vp-button-brand-bg: linear-gradient(135deg, #38bdf8 0%, #818cf8 100%);
+  --vp-button-brand-hover-text: #06101f;
+  --vp-button-brand-hover-bg: linear-gradient(135deg, #7dd3fc 0%, #a5b4fc 100%);
+  --vp-button-brand-active-text: #06101f;
+  --vp-button-brand-active-bg: #38bdf8;
+}
+
+/* Subtle top ambient glow on dark home page */
+.dark .VPHome {
+  background-image: radial-gradient(ellipse 75% 420px at 50% -110px, rgba(56, 189, 248, 0.13), rgba(129, 140, 248, 0.06) 45%, transparent 75%);
+}
+
+/* Hero typography polish */
+.VPHero .name {
+  letter-spacing: -0.03em;
+}
+
+.VPHero .text {
+  letter-spacing: -0.025em;
+}
+
+.VPHero .tagline {
+  max-width: 640px;
+  line-height: 1.55;
+}
+
+.VPHero .VPButton.brand {
+  font-weight: 600;
+  box-shadow: 0 8px 24px -6px rgba(56, 189, 248, 0.38);
+  transition: transform 0.18s ease, box-shadow 0.18s ease, filter 0.18s ease;
+}
+
+.VPHero .VPButton.brand:hover {
+  transform: translateY(-1px);
+  box-shadow: 0 12px 28px -6px rgba(129, 140, 248, 0.45);
+}
+
+/* Feature cards with border glow and smooth elevation */
+.VPFeature {
+  border: 1px solid var(--vp-c-border) !important;
+  background: var(--vp-c-bg-soft) !important;
+  transition: border-color 0.22s ease, transform 0.22s ease, box-shadow 0.22s ease !important;
+}
+
+.VPFeature:hover {
+  border-color: var(--vp-c-brand-1) !important;
+  transform: translateY(-3px);
+  box-shadow: 0 14px 32px -12px rgba(56, 189, 248, 0.26);
+}
+
+.dark .VPFeature {
+  background: linear-gradient(180deg, rgba(15, 23, 42, 0.92) 0%, rgba(11, 18, 34, 0.96) 100%) !important;
+}
+
+.dark .VPFeature:hover {
+  border-color: rgba(56, 189, 248, 0.65) !important;
+  box-shadow: 0 16px 36px -14px rgba(56, 189, 248, 0.28), 0 0 0 1px rgba(129, 140, 248, 0.2);
+}
+
+.VPFeature .icon {
+  background: var(--vp-c-brand-soft);
+  border: 1px solid rgba(56, 189, 248, 0.2);
+}
+
+/* Code blocks polish */
+.vp-doc div[class*='language-'] {
+  border: 1px solid var(--vp-c-border);
+  box-shadow: 0 10px 26px -18px rgba(0, 0, 0, 0.55);
+}
+
+.vp-doc div[class*='language-'] > span.lang {
+  font-family: var(--vp-font-family-mono);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+}
+
+/* Blockquotes & tables */
+.vp-doc blockquote {
+  border-left: 3px solid var(--vp-c-accent-indigo);
+  background: rgba(129, 140, 248, 0.08);
+  border-radius: 0 8px 8px 0;
+  padding: 12px 16px;
+}
+
+.vp-doc table {
+  border-radius: 8px;
+}
+
+.dark .vp-doc th {
+  background-color: #111c33;
+}
+
+/* Home prose container below feature cards */
+.home-showcase {
+  max-width: 1152px;
+  margin: 48px auto 0;
+  padding: 0 24px 40px;
+}
+
+@media (min-width: 640px) {
+  .home-showcase {
+    padding: 0 48px 48px;
+  }
+}
+
+@media (min-width: 960px) {
+  .home-showcase {
+    padding: 0 64px 56px;
+  }
+}
+
+.home-showcase-card {
+  border: 1px solid var(--vp-c-border);
+  border-radius: 14px;
+  padding: 28px 32px;
+  margin-bottom: 32px;
+  background: var(--vp-c-bg-soft);
+}
+
+.dark .home-showcase-card {
+  background: linear-gradient(180deg, rgba(15, 23, 42, 0.85) 0%, rgba(11, 17, 32, 0.92) 100%);
+}
+
+.home-showcase-card h2 {
+  margin-top: 0 !important;
+  border-top: none !important;
+  padding-top: 0 !important;
+}
+
+.home-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--vp-font-family-mono);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  padding: 4px 10px;
+  border-radius: 999px;
+  margin-bottom: 12px;
+  color: var(--vp-c-brand-1);
+  background: var(--vp-c-brand-soft);
+  border: 1px solid rgba(56, 189, 248, 0.25);
+}
+
+.home-cta-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-top: 20px;
+}
+
+.home-cta-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 9px 16px;
+  border-radius: 8px;
+  font-size: 14px;
+  font-weight: 600;
+  text-decoration: none !important;
+  border: 1px solid var(--vp-c-border);
+  background: var(--vp-c-bg);
+  color: var(--vp-c-text-1) !important;
+  transition: border-color 0.18s ease, color 0.18s ease, transform 0.18s ease;
+}
+
+.home-cta-link:hover {
+  border-color: var(--vp-c-brand-1);
+  color: var(--vp-c-brand-1) !important;
+  transform: translateY(-1px);
+}

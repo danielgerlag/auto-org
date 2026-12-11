@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" fill="none">
+  <defs>
+    <linearGradient id="ringGrad" x1="24" y1="24" x2="232" y2="232" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38bdf8" />
+      <stop offset="52%" stop-color="#818cf8" />
+      <stop offset="100%" stop-color="#a78bfa" />
+    </linearGradient>
+    <linearGradient id="coreGrad" x1="92" y1="92" x2="164" y2="164" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38bdf8" />
+      <stop offset="100%" stop-color="#34d399" />
+    </linearGradient>
+    <radialGradient id="bgGlow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.24" />
+      <stop offset="65%" stop-color="#818cf8" stop-opacity="0.08" />
+      <stop offset="100%" stop-color="#080d18" stop-opacity="0" />
+    </radialGradient>
+  </defs>
+
+  <circle cx="128" cy="128" r="120" fill="url(#bgGlow)" />
+
+  <!-- Outer formal topology ring -->
+  <circle cx="128" cy="128" r="96" stroke="url(#ringGrad)" stroke-width="5" stroke-dasharray="10 7" stroke-opacity="0.72" />
+  <circle cx="128" cy="128" r="80" stroke="url(#ringGrad)" stroke-width="2.5" stroke-opacity="0.32" />
+
+  <!-- Directed topology edges -->
+  <g stroke="url(#ringGrad)" stroke-width="5" stroke-linecap="round">
+    <line x1="128" y1="48" x2="128" y2="100" />
+    <line x1="208" y1="128" x2="156" y2="128" />
+    <line x1="128" y1="208" x2="128" y2="156" />
+    <line x1="48" y1="128" x2="100" y2="128" />
+    <path d="M 73 73 L 106 106" stroke-opacity="0.65" />
+    <path d="M 183 73 L 150 106" stroke-opacity="0.65" />
+    <path d="M 73 183 L 106 150" stroke-opacity="0.65" />
+    <path d="M 183 183 L 150 150" stroke-opacity="0.65" />
+  </g>
+
+  <!-- Central verified kernel core -->
+  <polygon points="128,90 161,109 161,147 128,166 95,147 95,109" fill="#0f172a" stroke="url(#coreGrad)" stroke-width="6" />
+  <path d="M 113 128 L 124 139 L 145 116" stroke="#34d399" stroke-width="6.5" stroke-linecap="round" stroke-linejoin="round" />
+
+  <!-- Four Quartet Nodes: Judge, Agent, Decision, Actor -->
+  <circle cx="128" cy="40" r="16" fill="#0f172a" stroke="#38bdf8" stroke-width="5.5" />
+  <circle cx="128" cy="40" r="5.5" fill="#38bdf8" />
+
+  <circle cx="216" cy="128" r="16" fill="#0f172a" stroke="#818cf8" stroke-width="5.5" />
+  <circle cx="216" cy="128" r="5.5" fill="#818cf8" />
+
+  <circle cx="128" cy="216" r="16" fill="#0f172a" stroke="#a78bfa" stroke-width="5.5" />
+  <circle cx="128" cy="216" r="5.5" fill="#a78bfa" />
+
+  <circle cx="40" cy="128" r="16" fill="#0f172a" stroke="#34d399" stroke-width="5.5" />
+  <circle cx="40" cy="128" r="5.5" fill="#34d399" />
+
+  <!-- Satellite boundary dots -->
+  <circle cx="67" cy="67" r="6" fill="#38bdf8" />
+  <circle cx="189" cy="67" r="6" fill="#818cf8" />
+  <circle cx="67" cy="189" r="6" fill="#34d399" />
+  <circle cx="189" cy="189" r="6" fill="#a78bfa" />
+</svg>

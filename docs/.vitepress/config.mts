@@ -1,0 +1,141 @@
+import { readFileSync } from 'node:fs'
+import { dirname, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { defineConfig } from 'vitepress'
+
+const __dirname = dirname(fileURLToPath(import.meta.url))
+const aorgGrammarPath = resolve(__dirname, '../../editors/vscode-aorg/syntaxes/aorg.tmLanguage.json')
+const rawAorgGrammar = JSON.parse(readFileSync(aorgGrammarPath, 'utf-8'))
+
+const aorgLanguage = {
+  ...rawAorgGrammar,
+  name: 'aorg',
+  aliases: ['.aorg']
+}
+
+export default defineConfig({
+  title: 'auto-org',
+  description: 'Autonomous Organization Language (.aorg) — Prompting is Advice; Topology is Law.',
+  base: '/auto-org/',
+  appearance: 'dark',
+  lastUpdated: true,
+  cleanUrls: true,
+
+  head: [
+    ['link', { rel: 'icon', type: 'image/svg+xml', href: '/auto-org/logo.svg' }],
+    ['meta', { name: 'theme-color', content: '#080d18' }]
+  ],
+
+  markdown: {
+    theme: {
+      light: 'github-light',
+      dark: 'tokyo-night'
+    },
+    languages: [aorgLanguage]
+  },
+
+  themeConfig: {
+    logo: '/logo.svg',
+    siteTitle: 'auto-org',
+
+    search: {
+      provider: 'local'
+    },
+
+    outline: {
+      level: [2, 3],
+      label: 'On this page'
+    },
+
+    editLink: {
+      pattern: 'https://github.com/danielgerlag/auto-org/edit/main/docs/:path',
+      text: 'Edit this page on GitHub'
+    },
+
+    socialLinks: [
+      { icon: 'github', link: 'https://github.com/danielgerlag/auto-org' }
+    ],
+
+    footer: {
+      message: 'Prompting is Advice; Topology is Law.',
+      copyright: 'auto-org · Autonomous Organization Language'
+    },
+
+    nav: [
+      {
+        text: 'Guide',
+        items: [
+          { text: 'Overview', link: '/overview' },
+          { text: 'Getting Started', link: '/getting-started' },
+          { text: 'Three-Plane Architecture', link: '/architecture' }
+        ]
+      },
+      {
+        text: 'Tutorials',
+        items: [
+          { text: 'Remembering Chatbot App', link: '/chatbot-tutorial' },
+          { text: 'GitHub Software Factory', link: '/github-factory-tutorial' },
+          { text: 'MAF (.NET) Integration', link: '/maf-guide' },
+          { text: 'LangGraph (Python) Integration', link: '/langgraph-guide' },
+          { text: 'Deploying to Azure', link: '/deploy-azure' }
+        ]
+      },
+      {
+        text: 'Reference',
+        items: [
+          { text: 'Language Reference', link: '/language' },
+          { text: 'Memory & Bindings', link: '/memory' },
+          { text: 'Formal Verification', link: '/verification' },
+          { text: 'Testing & Simulation', link: '/testing' },
+          { text: 'Runtimes Overview', link: '/runtimes' },
+          { text: 'CLI & Authoring Skills', link: '/cli' }
+        ]
+      },
+      { text: 'Examples', link: '/examples' },
+      { text: 'Roadmap', link: '/roadmap' }
+    ],
+
+    sidebar: [
+      {
+        text: 'Start',
+        collapsed: false,
+        items: [
+          { text: 'Overview', link: '/overview' },
+          { text: 'Getting Started', link: '/getting-started' },
+          { text: 'Progressive Examples', link: '/examples' }
+        ]
+      },
+      {
+        text: 'Tutorials',
+        collapsed: false,
+        items: [
+          { text: 'Remembering Chatbot App', link: '/chatbot-tutorial' },
+          { text: 'GitHub Software Factory', link: '/github-factory-tutorial' },
+          { text: 'MAF (.NET) Integration', link: '/maf-guide' },
+          { text: 'LangGraph (Python) Integration', link: '/langgraph-guide' },
+          { text: 'Deploying to Azure', link: '/deploy-azure' }
+        ]
+      },
+      {
+        text: 'Core Concepts',
+        collapsed: false,
+        items: [
+          { text: 'Language Reference', link: '/language' },
+          { text: 'Three-Plane Architecture', link: '/architecture' },
+          { text: 'Memory & Bindings', link: '/memory' },
+          { text: 'Formal Verification', link: '/verification' },
+          { text: 'Testing & Simulation', link: '/testing' }
+        ]
+      },
+      {
+        text: 'Reference',
+        collapsed: false,
+        items: [
+          { text: 'Runtimes Overview', link: '/runtimes' },
+          { text: 'CLI & Authoring Skills', link: '/cli' },
+          { text: 'Roadmap', link: '/roadmap' }
+        ]
+      }
+    ]
+  }
+})

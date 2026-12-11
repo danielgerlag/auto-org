@@ -10,4 +10,8 @@ examples/*/data/
 examples/TutorialVideoStudio/output/
 .aorg/
 .playwright-cli/
+docs/node_modules/
+docs/.vitepress/dist/
+docs/.vitepress/cache/
+
 
