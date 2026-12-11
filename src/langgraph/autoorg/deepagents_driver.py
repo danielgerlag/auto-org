@@ -126,6 +126,8 @@ def build_capability_jailed_deep_agent(
     max_turns: int,
     max_tokens: int,
     allow_builtin_tools: list[str] | None = None,
+    compaction_policy: dict[str, Any] | None = None,
+    summarizer_model: Any = None,
 ) -> tuple[Any, dict[str, Any]]:
     """
     Constructs a compiled LangGraph Deep Agent strictly jailed to `.aorg` capabilities:
@@ -230,13 +232,27 @@ def build_capability_jailed_deep_agent(
     permissions = None if (builtin_allow & fs_tools) else [
         FilesystemPermission(operations=["read", "write"], paths=["/**"], mode="deny")
     ]
+    backend = StateBackend()
+    middlewares: list[Any] = [_AutoOrgDeepAgentGuard()]
+    if compaction_policy and compaction_policy.get("strategy") == "summarize":
+        from deepagents.middleware.summarization import SummarizationMiddleware
+
+        middlewares.insert(
+            0,
+            SummarizationMiddleware(
+                model=summarizer_model if summarizer_model is not None else model,
+                backend=backend,
+                trigger=("tokens", int(compaction_policy["trigger_tokens"])),
+                keep=("messages", max(2, int(compaction_policy["keep_last_turns"]) * 2)),
+            ),
+        )
 
     graph = create_deep_agent(
         model=model,
         tools=lc_tools,
         system_prompt=instructions,
-        middleware=[_AutoOrgDeepAgentGuard()],
-        backend=StateBackend(),
+        middleware=middlewares,
+        backend=backend,
         permissions=permissions,
         name=agent_name,
     )
@@ -256,12 +272,19 @@ def run_deep_agent(
     max_turns: int,
     max_tokens: int,
     model_override: Any = None,
+    compaction_policy: dict[str, Any] | None = None,
+    summarizer_tier_cfg: dict[str, Any] | None = None,
 ) -> tuple[bool, str, int, str]:
     """
     Runs a capability-jailed LangGraph Deep Agent for one `.aorg` activation.
     Returns `(escalated, escalation_reason, turns_used, last_assistant_text)`.
     """
     model = model_override if model_override is not None else build_deepagents_model(tier_cfg, foundry_endpoint)
+    sum_model = (
+        build_deepagents_model(summarizer_tier_cfg, foundry_endpoint)
+        if (summarizer_tier_cfg is not None and model_override is None)
+        else None
+    )
     allow_builtin = tier_cfg.get("allow_builtin_tools")
     graph, counters = build_capability_jailed_deep_agent(
         agent_name=agent_name,
@@ -272,6 +295,8 @@ def run_deep_agent(
         max_turns=max_turns,
         max_tokens=max_tokens,
         allow_builtin_tools=list(allow_builtin) if allow_builtin is not None else None,
+        compaction_policy=compaction_policy,
+        summarizer_model=sum_model,
     )
 
     msgs = [

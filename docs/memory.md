@@ -59,11 +59,28 @@ path = "../data/incident-audit.jsonl"
 backend = "json_kv"
 path = "../data/private/TriageAgent-notes.json"
 
-# Optional: persist MAF AgentSession conversation threads for agents declaring `thread_by(<field>)`
+# Optional: persist conversation threads for agents declaring `thread_by(<field>)`
 [threads]
 backend = "json_dir"
 path = "../data/threads"
+
+# Optional: declarative conversation compaction (applies to threads only; immutable `log` memories are never compacted)
+[threads.compaction]
+strategy = "summarize"         # "none" (default) | "sliding_window" | "summarize"
+trigger_tokens = 60000         # approximate token threshold for Foundry & LangGraph
+trigger_ratio = 0.80           # background compaction ratio for Copilot SDK InfiniteSessions
+keep_last_turns = 6            # recent user/assistant turns preserved verbatim
+summarizer_tier = "fast-llm"   # optional cheaper model tier for generating summaries
+
+# Optional per-agent override (e.g., disable lossy summarization for compliance agents)
+[agents.ComplianceAgent.compaction]
+strategy = "none"
 ```
+
+Every runtime maps `[threads.compaction]` (and per-agent `[agents.<Name>.compaction]`) to its native mechanism:
+- **Foundry (MAF)**: `CompactingChatClient` wraps both Chat Completions and Responses clients with SHA-256 prefix summary caching and tool-pair boundary safety (optional `engine.ThreadCompactor = ...` escape hatch).
+- **GitHub Copilot SDK (MAF)**: Maps directly to `SessionConfig.InfiniteSessions` (`Enabled`, `BackgroundCompactionThreshold`, `BufferExhaustionThreshold`).
+- **LangGraph (Python)**: Compacts `thread_by(...)` history before/after turns (optional `compactor=...` escape hatch) and, for `provider = "deepagents"` with `strategy = "summarize"`, attaches Deep Agents' native `SummarizationMiddleware`.
 
 ## 4. Try the Full Runnable Example
 

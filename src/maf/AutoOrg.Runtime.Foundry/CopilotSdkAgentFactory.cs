@@ -75,11 +75,12 @@ public sealed class CopilotSdkAgentHost : IAsyncDisposable
         IList<AITool> boundTools,
         int maxTotalTokens,
         CancellationTokenSource? cancelOnExceed = null,
+        CompactionBindingEntry? compaction = null,
         CancellationToken ct = default)
     {
         var client = await EnsureClientAsync(ct).ConfigureAwait(false);
         var budget = new CopilotSessionBudgetTracker(agent.MaxTurns, maxTotalTokens, cancelOnExceed);
-        var sessionConfig = BuildSessionConfig(agent, tierBinding, _binding, _baseDirectory, instructions, boundTools, budget);
+        var sessionConfig = BuildSessionConfig(agent, tierBinding, _binding, _baseDirectory, instructions, boundTools, budget, compaction);
         var aiAgent = client.AsAIAgent(
             sessionConfig: sessionConfig,
             ownsClient: false,
@@ -190,7 +191,8 @@ public sealed class CopilotSdkAgentHost : IAsyncDisposable
         string? baseDirectory,
         string instructions,
         IList<AITool> boundTools,
-        CopilotSessionBudgetTracker? budget = null)
+        CopilotSessionBudgetTracker? budget = null,
+        CompactionBindingEntry? compaction = null)
     {
         var tracker = budget ?? new CopilotSessionBudgetTracker(agent.MaxTurns, agent.MaxTokens ?? 250_000);
         var aiFunctions = boundTools.OfType<AIFunctionDeclaration>().ToList();
@@ -205,6 +207,19 @@ public sealed class CopilotSdkAgentHost : IAsyncDisposable
             ? SystemMessageMode.Append
             : SystemMessageMode.Replace;
 
+        InfiniteSessionConfig? infiniteSessions = null;
+        if (compaction is not null)
+        {
+            infiniteSessions = string.Equals(compaction.Strategy, "none", StringComparison.OrdinalIgnoreCase)
+                ? new InfiniteSessionConfig { Enabled = false }
+                : new InfiniteSessionConfig
+                {
+                    Enabled = true,
+                    BackgroundCompactionThreshold = compaction.TriggerRatio,
+                    BufferExhaustionThreshold = Math.Min(0.98, Math.Max(compaction.TriggerRatio + 0.12, 0.92))
+                };
+        }
+
         var cfg = new SessionConfig
         {
             Model = string.IsNullOrWhiteSpace(tierBinding.Deployment) ? null : tierBinding.Deployment,
@@ -213,6 +228,7 @@ public sealed class CopilotSdkAgentHost : IAsyncDisposable
             Tools = aiFunctions,
             AvailableTools = availableTools,
             SystemMessage = new SystemMessageConfig { Mode = sysMode, Content = instructions },
+            InfiniteSessions = infiniteSessions,
             // Disable unmanaged ambient discovery so `.aorg`'s verified skills/tools remain the single source of truth
             EnableSkills = false,
             EnableConfigDiscovery = false,

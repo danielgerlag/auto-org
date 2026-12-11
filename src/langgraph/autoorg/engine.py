@@ -50,6 +50,7 @@ class AutoOrgLangGraphEngine:
         externs: dict[str, Callable[[dict[str, Any]], Any]] | None = None,
         on_external_output: Callable[[dict[str, Any]], None] | None = None,
         checkpointer: Any = None,
+        compactor: Callable[[str, list[dict[str, Any]], dict[str, Any]], list[dict[str, Any]]] | None = None,
     ):
         self.bundle = bundle
         self.ir = bundle["ir"]
@@ -116,6 +117,8 @@ class AutoOrgLangGraphEngine:
             skill_overrides=self.bindings.get("skills") or {},
             base_dir=base_dir,
             foundry_endpoint=endpoint,
+            bindings=self.bindings,
+            custom_compactor=compactor,
         )
 
         self._checkpointer = checkpointer if checkpointer is not None else MemorySaver()
@@ -131,6 +134,7 @@ class AutoOrgLangGraphEngine:
         externs: dict[str, Callable[[dict[str, Any]], Any]] | None = None,
         on_external_output: Callable[[dict[str, Any]], None] | None = None,
         checkpointer: Any = None,
+        compactor: Callable[[str, list[dict[str, Any]], dict[str, Any]], list[dict[str, Any]]] | None = None,
     ) -> AutoOrgLangGraphEngine:
         bundle = json.loads(Path(bundle_path).read_text(encoding="utf-8"))
         return cls(
@@ -141,6 +145,7 @@ class AutoOrgLangGraphEngine:
             externs=externs,
             on_external_output=on_external_output,
             checkpointer=checkpointer,
+            compactor=compactor,
         )
 
     def _record_flight(self, corr_id: str, principal: str, kind: str, detail: str) -> None:

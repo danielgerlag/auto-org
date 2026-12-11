@@ -494,3 +494,67 @@ def test_engine_boots_without_foundry_endpoint_for_non_foundry_deepagents(tmp_pa
     assert eng.openai_client is None
 
 
+def test_declarative_thread_compaction_sliding_window_summarize_and_per_agent_override():
+    from autoorg.compaction import compact_messages, resolve_compaction
+
+    bindings = {
+        "threads": {
+            "backend": "in_memory",
+            "compaction": {
+                "strategy": "summarize",
+                "trigger_tokens": 40,
+                "trigger_ratio": 0.75,
+                "keep_last_turns": 1,
+                "summarizer_tier": "fast-llm",
+            },
+        },
+        "agents": {
+            "ComplianceAgent": {"compaction": {"strategy": "none"}},
+        },
+    }
+    p_default = resolve_compaction(bindings, "ChatAgent")
+    p_comp = resolve_compaction(bindings, "ComplianceAgent")
+    assert p_default is not None and p_default["strategy"] == "summarize" and p_default["keep_last_turns"] == 1
+    assert p_comp is not None and p_comp["strategy"] == "none"
+
+    long_msgs = [
+        {"role": "user", "content": "A" * 160},
+        {"role": "assistant", "content": "B" * 160},
+        {"role": "user", "content": "C" * 160},
+        {"role": "assistant", "content": "D" * 160},
+        {"role": "user", "content": "LATEST_Q"},
+        {"role": "assistant", "content": "LATEST_A"},
+    ]
+
+    # 1. "none" never touches messages
+    out_none, detail_none = compact_messages("ComplianceAgent", long_msgs, p_comp)
+    assert detail_none is None and len(out_none) == 6
+
+    # 2. "sliding_window" trims older turns while keeping the last turn verbatim
+    out_win, detail_win = compact_messages("ChatAgent", long_msgs, {**p_default, "strategy": "sliding_window"})
+    assert detail_win and "sliding_window" in detail_win
+    assert len(out_win) == 3
+    assert out_win[1]["content"] == "LATEST_Q"
+    assert out_win[2]["content"] == "LATEST_A"
+
+    # 3. "summarize" calls summarizer ONCE and caches repeated prefix
+    sum_calls: list[int] = []
+    out_s1, detail_s1 = compact_messages(
+        "ChatAgent", long_msgs, p_default, summarize_fn=lambda tr, cnt: (sum_calls.append(cnt), "DISTILLED_ABCD")[1]
+    )
+    out_s2, _ = compact_messages(
+        "ChatAgent", long_msgs, p_default, summarize_fn=lambda tr, cnt: (sum_calls.append(cnt), "SHOULD_USE_CACHE")[1]
+    )
+    assert detail_s1 and "summarize" in detail_s1
+    assert len(sum_calls) == 1
+    assert "DISTILLED_ABCD" in out_s1[0]["content"]
+    assert "DISTILLED_ABCD" in out_s2[0]["content"]
+
+    # 4. Custom compactor escape hatch
+    out_c, detail_c = compact_messages(
+        "ChatAgent", long_msgs, p_default, custom_compactor=lambda ag, ms, pol: [{"role": "user", "content": f"CUSTOM:{ag}:{len(ms)}"}]
+    )
+    assert detail_c and "custom" in detail_c
+    assert out_c == [{"role": "user", "content": "CUSTOM:ChatAgent:6"}]
+
+

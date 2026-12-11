@@ -12,6 +12,12 @@ public sealed record ModelTierEntry(
 public sealed record DecisionTierEntry(string Deployment, string Mode = "calibrated_logprobs", string Provider = "foundry");
 public sealed record MemoryBindingEntry(string Backend, string? Path = null, string? Deployment = null);
 public sealed record ThreadStoreBindingEntry(string Backend, string? Path = null);
+public sealed record CompactionBindingEntry(
+    string Strategy = "none",          // "none" | "sliding_window" | "summarize"
+    int TriggerTokens = 60_000,
+    double TriggerRatio = 0.80,
+    int KeepLastTurns = 6,
+    string? SummarizerTier = null);
 public sealed record CopilotBindingEntry(
     string? WorkingDirectory = null,
     string? GitHubToken = null,
@@ -39,7 +45,9 @@ public sealed record OrgBindingsConfig(
     ThreadStoreBindingEntry? Threads = null,
     IReadOnlyDictionary<string, ToolBindingEntry>? Tools = null,
     IReadOnlyDictionary<string, SkillBindingEntry>? Skills = null,
-    CopilotBindingEntry? Copilot = null)
+    CopilotBindingEntry? Copilot = null,
+    CompactionBindingEntry? ThreadCompaction = null,
+    IReadOnlyDictionary<string, CompactionBindingEntry>? AgentCompactions = null)
 {
     public IReadOnlyDictionary<string, MemoryBindingEntry> MemoryBindings =>
         Memories ?? new Dictionary<string, MemoryBindingEntry>(StringComparer.Ordinal);
@@ -47,6 +55,8 @@ public sealed record OrgBindingsConfig(
         Tools ?? new Dictionary<string, ToolBindingEntry>(StringComparer.Ordinal);
     public IReadOnlyDictionary<string, SkillBindingEntry> SkillBindings =>
         Skills ?? new Dictionary<string, SkillBindingEntry>(StringComparer.Ordinal);
+    public IReadOnlyDictionary<string, CompactionBindingEntry> AgentCompactionBindings =>
+        AgentCompactions ?? new Dictionary<string, CompactionBindingEntry>(StringComparer.Ordinal);
 }
 
 public sealed class OrgBindingsValidationException(string message) : Exception(message);
@@ -67,7 +77,9 @@ public static class OrgBindingsLoader
         var memoryBindings = new Dictionary<string, MemoryBindingEntry>(StringComparer.Ordinal);
         var toolBindings = new Dictionary<string, ToolBindingEntry>(StringComparer.Ordinal);
         var skillBindings = new Dictionary<string, SkillBindingEntry>(StringComparer.Ordinal);
+        var agentCompactions = new Dictionary<string, CompactionBindingEntry>(StringComparer.Ordinal);
         ThreadStoreBindingEntry? threadBinding = null;
+        CompactionBindingEntry? threadCompaction = null;
         CopilotBindingEntry? copilotBinding = null;
         var tunables = new Dictionary<string, double>(StringComparer.Ordinal);
 
@@ -148,6 +160,15 @@ public static class OrgBindingsLoader
                     Backend: currentProps.GetValueOrDefault("backend", "in_memory"),
                     Path: currentProps.GetValueOrDefault("path"));
             }
+            else if (section == "threads.compaction")
+            {
+                threadCompaction = ParseCompactionProps(currentProps, section);
+            }
+            else if (section.StartsWith("agents.", StringComparison.Ordinal) && section.EndsWith(".compaction", StringComparison.Ordinal))
+            {
+                var agentKey = Unquote(section["agents.".Length..^".compaction".Length]);
+                agentCompactions[agentKey] = ParseCompactionProps(currentProps, section);
+            }
             else if (section == "copilot")
             {
                 bool useLoggedIn = !currentProps.TryGetValue("use_logged_in_user", out var uli)
@@ -191,7 +212,43 @@ public static class OrgBindingsLoader
         }
         FlushSection();
 
-        return new OrgBindingsConfig(endpoint, modelTiers, decisionTiers, tunables, memoryBindings, threadBinding, toolBindings, skillBindings, copilotBinding);
+        return new OrgBindingsConfig(
+            endpoint, modelTiers, decisionTiers, tunables, memoryBindings, threadBinding,
+            toolBindings, skillBindings, copilotBinding, threadCompaction,
+            agentCompactions.Count > 0 ? agentCompactions : null);
+    }
+
+    private static CompactionBindingEntry ParseCompactionProps(Dictionary<string, string> props, string section)
+    {
+        var strategy = props.GetValueOrDefault("strategy", "none").Trim().ToLowerInvariant();
+        if (strategy is not ("none" or "sliding_window" or "summarize"))
+            throw new OrgBindingsValidationException(
+                $"Invalid compaction strategy '{strategy}' in [{section}]. Expected 'none', 'sliding_window', or 'summarize'.");
+
+        int triggerTokens = props.TryGetValue("trigger_tokens", out var tt)
+            ? int.Parse(tt, NumberStyles.Integer, CultureInfo.InvariantCulture)
+            : 60_000;
+        if (triggerTokens <= 0)
+            throw new OrgBindingsValidationException($"[{section}].trigger_tokens must be > 0 (got {triggerTokens}).");
+
+        double triggerRatio = props.TryGetValue("trigger_ratio", out var tr)
+            ? double.Parse(tr, CultureInfo.InvariantCulture)
+            : 0.80;
+        if (double.IsNaN(triggerRatio) || triggerRatio <= 0.0 || triggerRatio > 1.0)
+            throw new OrgBindingsValidationException($"[{section}].trigger_ratio must be in (0.0, 1.0] (got {triggerRatio}).");
+
+        int keepLastTurns = props.TryGetValue("keep_last_turns", out var kt)
+            ? int.Parse(kt, NumberStyles.Integer, CultureInfo.InvariantCulture)
+            : 6;
+        if (keepLastTurns < 1)
+            throw new OrgBindingsValidationException($"[{section}].keep_last_turns must be >= 1 (got {keepLastTurns}).");
+
+        return new CompactionBindingEntry(
+            Strategy: strategy,
+            TriggerTokens: triggerTokens,
+            TriggerRatio: triggerRatio,
+            KeepLastTurns: keepLastTurns,
+            SummarizerTier: props.GetValueOrDefault("summarizer_tier"));
     }
 
     /// <summary>

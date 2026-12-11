@@ -20,8 +20,17 @@ public sealed record FoundryRuntimeConfig(
     ThreadStoreBindingEntry? ThreadBinding = null,
     IReadOnlyDictionary<string, ToolBindingEntry>? ToolBindings = null,
     IReadOnlyDictionary<string, SkillBindingEntry>? SkillBindings = null,
-    CopilotBindingEntry? CopilotBinding = null)
+    CopilotBindingEntry? CopilotBinding = null,
+    CompactionBindingEntry? ThreadCompaction = null,
+    IReadOnlyDictionary<string, CompactionBindingEntry>? AgentCompactions = null)
 {
+    public CompactionBindingEntry? ResolveCompaction(string agentName)
+    {
+        if (AgentCompactions is not null && AgentCompactions.TryGetValue(agentName, out var perAgent))
+            return perAgent;
+        return ThreadCompaction;
+    }
+
     public static FoundryRuntimeConfig FromBindingsFile(string tomlPath, OrgSpec spec)
     {
         var parsed = OrgBindingsLoader.LoadFile(tomlPath);
@@ -45,7 +54,9 @@ public sealed record FoundryRuntimeConfig(
             ThreadBinding: parsed.Threads,
             ToolBindings: parsed.ToolBindings.Count > 0 ? parsed.ToolBindings : null,
             SkillBindings: parsed.SkillBindings.Count > 0 ? parsed.SkillBindings : null,
-            CopilotBinding: parsed.Copilot);
+            CopilotBinding: parsed.Copilot,
+            ThreadCompaction: parsed.ThreadCompaction,
+            AgentCompactions: parsed.AgentCompactionBindings.Count > 0 ? parsed.AgentCompactionBindings : null);
     }
 }
 

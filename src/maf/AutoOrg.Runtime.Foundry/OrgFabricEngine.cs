@@ -182,6 +182,7 @@ public sealed class OrgFabricEngine : IAsyncDisposable
     public OrgBundle ActiveBundle => _bundle;
     public ScopedMemoryBroker Memory { get; }
     public IAgentThreadStore Threads { get; }
+    public IThreadCompactor? ThreadCompactor { get; set; }
     public event Action<RealtimeOrgSignal>? OnSignal;
     public event Action<ExternalOutputEvent>? OnExternalOutput;
 
@@ -711,13 +712,37 @@ public sealed class OrgFabricEngine : IAsyncDisposable
             (memoryContextLines.Count > 0 ? "\nSHARED ORGANIZATIONAL MEMORY:\n" + string.Join("\n\n", memoryContextLines) : "");
 
         var maxTotalTokens = agent.MaxTokens ?? 250_000;
+        var compactionPolicy = _config.ResolveCompaction(agent.Name);
         using var copilotBudgetCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         CopilotSessionBudgetTracker? copilotBudget = null;
+
+        IChatClient WrapWithCompaction(IChatClient client)
+        {
+            if (compactionPolicy is null || string.Equals(compactionPolicy.Strategy, "none", StringComparison.OrdinalIgnoreCase))
+                return client;
+
+            IChatClient? summarizerClient = null;
+            if (!string.IsNullOrWhiteSpace(compactionPolicy.SummarizerTier)
+                && _openAiClient is not null
+                && _config.ModelTiers.TryGetValue(compactionPolicy.SummarizerTier, out var sumTier))
+            {
+                summarizerClient = _openAiClient.GetChatClient(sumTier.Deployment).AsIChatClient();
+            }
+
+            return new CompactingChatClient(
+                client,
+                agent.Name,
+                compactionPolicy,
+                summarizerClient,
+                ThreadCompactor,
+                detail => RecordFlight(corrId, $"Compactor:{agent.Name}", "THREAD_COMPACTED", detail));
+        }
+
         AIAgent mafAgent;
         if (_externalAgents.TryGetValue(agent.Name, out var customFactory))
         {
             IChatClient guardedClient = _openAiClient is not null
-                ? new OrgHarnessEnforcingChatClient(_openAiClient.GetChatClient(deployment).AsIChatClient(), agent.Name, agent.MaxTurns, maxTotalTokens)
+                ? WrapWithCompaction(new OrgHarnessEnforcingChatClient(_openAiClient.GetChatClient(deployment).AsIChatClient(), agent.Name, agent.MaxTurns, maxTotalTokens))
                 : throw new InvalidOperationException($"Agent '{agent.Name}' custom factory requires a Foundry endpoint or a non-Foundry client.");
             var shell = new AgentCapabilityShell(
                 agent.Name, corrId, agent.MaxTurns, agent.EscalatesToRole, instructions,
@@ -727,7 +752,7 @@ public sealed class OrgFabricEngine : IAsyncDisposable
         else if (string.Equals(tierBinding.Provider, "copilot_sdk", StringComparison.OrdinalIgnoreCase))
         {
             (mafAgent, copilotBudget) = await _copilotHost.CreateAgentAsync(
-                agent, tierBinding, instructions, aiTools, maxTotalTokens, copilotBudgetCts, ct).ConfigureAwait(false);
+                agent, tierBinding, instructions, aiTools, maxTotalTokens, copilotBudgetCts, compactionPolicy, ct).ConfigureAwait(false);
         }
         else if (string.Equals(tierBinding.Protocol, "responses", StringComparison.OrdinalIgnoreCase))
         {
@@ -739,14 +764,14 @@ public sealed class OrgFabricEngine : IAsyncDisposable
                 description: $"AutoOrg agent {agent.Name}",
                 model: deployment,
                 tools: aiTools,
-                clientFactory: inner => new OrgHarnessEnforcingChatClient(inner, agent.Name, agent.MaxTurns, maxTotalTokens));
+                clientFactory: inner => WrapWithCompaction(new OrgHarnessEnforcingChatClient(inner, agent.Name, agent.MaxTurns, maxTotalTokens)));
 #pragma warning restore OPENAI001
         }
         else
         {
             var client = _openAiClient ?? throw new InvalidOperationException($"Model tier '{agent.ModelTier}' uses Foundry chat_completions protocol but [foundry].endpoint is empty.");
-            IChatClient guardedChatClient = new OrgHarnessEnforcingChatClient(
-                client.GetChatClient(deployment).AsIChatClient(), agent.Name, agent.MaxTurns, maxTotalTokens);
+            IChatClient guardedChatClient = WrapWithCompaction(new OrgHarnessEnforcingChatClient(
+                client.GetChatClient(deployment).AsIChatClient(), agent.Name, agent.MaxTurns, maxTotalTokens));
             mafAgent = new ChatClientAgent(
                 chatClient: guardedChatClient,
                 instructions: instructions,

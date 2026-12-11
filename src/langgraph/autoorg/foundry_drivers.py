@@ -22,6 +22,7 @@ from langgraph.graph import END, START, StateGraph
 from openai import OpenAI
 
 from .kernel import eval_decision
+from .compaction import compact_messages, resolve_compaction
 from .memory_backends import ScopedMemoryBroker
 
 
@@ -272,6 +273,8 @@ class LangGraphFoundryAgentRunner:
         skill_overrides: dict[str, Any] | None = None,
         base_dir: Path | None = None,
         foundry_endpoint: str = "",
+        bindings: dict[str, Any] | None = None,
+        custom_compactor: Callable[[str, list[dict[str, Any]], dict[str, Any]], list[dict[str, Any]]] | None = None,
     ):
         self._bundle = bundle
         self._ir = bundle["ir"]
@@ -285,6 +288,8 @@ class LangGraphFoundryAgentRunner:
         self._skill_overrides = skill_overrides or {}
         self._base_dir = base_dir
         self._foundry_endpoint = foundry_endpoint
+        self._bindings = bindings or {}
+        self._custom_compactor = custom_compactor
         self._messages = {m["name"]: m for m in self._ir["messages"]}
         self._decisions = {d["name"]: d for d in self._ir["decisions"]}
         self._tools_ir = {t["name"]: t for t in self._ir["tools"]}
@@ -665,13 +670,54 @@ class LangGraphFoundryAgentRunner:
         compiled_agent_graph = gb.compile()
 
         provider_kind = str(tier_cfg.get("provider", "foundry")).lower()
+        compaction_policy = resolve_compaction(self._bindings, agent_name)
+
+        def _make_summarizer() -> Callable[[str, int], str] | None:
+            if self._client is None:
+                return None
+            sum_tier_name = (compaction_policy or {}).get("summarizer_tier")
+            sum_cfg = self._model_tiers.get(sum_tier_name) if sum_tier_name else tier_cfg
+            sum_dep = (sum_cfg or tier_cfg).get("deployment", deployment)
+
+            def _summarize(transcript: str, msg_count: int) -> str:
+                r = self._client.chat.completions.create(
+                    model=sum_dep,
+                    messages=[
+                        {
+                            "role": "system",
+                            "content": "You are a precise conversation compactor. Summarize earlier messages concisely, preserving goals, decisions, verified hashes/IDs, tool outcomes, and open tasks.",
+                        },
+                        {"role": "user", "content": f"Summarize these {msg_count} earlier messages:\n\n{transcript}"},
+                    ],
+                )
+                return r.choices[0].message.content or ""
+
+            return _summarize
+
+        def _apply_compaction(msgs_in: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            if not compaction_policy or compaction_policy.get("strategy") == "none":
+                return msgs_in
+            compacted, detail = compact_messages(
+                agent_name,
+                msgs_in,
+                compaction_policy,
+                summarize_fn=_make_summarizer() if compaction_policy.get("strategy") == "summarize" else None,
+                custom_compactor=self._custom_compactor,
+            )
+            if detail:
+                self._record_flight(corr_id, f"Compactor:{agent_name}", "THREAD_COMPACTED", detail)
+            return compacted
 
         def _invoke_and_persist() -> tuple[dict[str, Any], int]:
             t0 = time.monotonic()
             loaded_prior = self._threads.load(agent_name, thread_key) if thread_key is not None else None
+            if loaded_prior is not None:
+                loaded_prior = _apply_compaction(list(loaded_prior))
             if provider_kind == "deepagents":
                 from .deepagents_driver import run_deep_agent
 
+                sum_tier_name = (compaction_policy or {}).get("summarizer_tier")
+                sum_tier_cfg = self._model_tiers.get(sum_tier_name) if sum_tier_name else None
                 esc, esc_reason, turns_used, last_asst = run_deep_agent(
                     agent_name=agent_name,
                     tier_cfg=tier_cfg,
@@ -683,6 +729,8 @@ class LangGraphFoundryAgentRunner:
                     tool_handlers=tool_handlers,
                     max_turns=max_turns,
                     max_tokens=max_tokens,
+                    compaction_policy=compaction_policy,
+                    summarizer_tier_cfg=sum_tier_cfg,
                 )
                 if not esc and not emitted_out and agent_ir["emits"]:
                     esc = True
@@ -701,13 +749,14 @@ class LangGraphFoundryAgentRunner:
                     compact_history.append({"role": "user", "content": user_prompt})
                     emitted_summary = "; ".join(f"{e['msg_type']}({json.dumps(e['payload'])})" for e in emitted_out)
                     compact_history.append({"role": "assistant", "content": last_asst or emitted_summary})
+                    compact_history = _apply_compaction(compact_history)
                     self._threads.save(agent_name, thread_key, compact_history)
                 return res_st, elapsed
 
             if loaded_prior is not None:
-                run_msgs = list(loaded_prior) + [{"role": "user", "content": user_prompt}]
+                run_msgs = _apply_compaction(list(loaded_prior) + [{"role": "user", "content": user_prompt}])
             else:
-                run_msgs = list(initial_msgs)
+                run_msgs = _apply_compaction(list(initial_msgs))
             init_len = len(run_msgs)
             res_st = compiled_agent_graph.invoke({
                 "messages": run_msgs,
@@ -727,6 +776,7 @@ class LangGraphFoundryAgentRunner:
                 current_turn_msgs = res_st["messages"][init_len:]
                 last_asst = next((m.get("content", "") for m in reversed(current_turn_msgs) if m.get("role") == "assistant" and m.get("content")), "")
                 compact_history.append({"role": "assistant", "content": last_asst or emitted_summary})
+                compact_history = _apply_compaction(compact_history)
                 self._threads.save(agent_name, thread_key, compact_history)
             return res_st, elapsed
 
