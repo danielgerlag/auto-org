@@ -296,3 +296,120 @@ def test_declarative_cli_and_mcp_tool_drivers(tmp_path: Path):
     finally:
         mcp.close()
 
+
+def test_deepagents_driver_enforces_capability_jail_and_budgets():
+    from langchain_core.language_models.chat_models import BaseChatModel
+    from langchain_core.messages import AIMessage
+    from langchain_core.outputs import ChatGeneration, ChatResult
+    from autoorg.deepagents_driver import run_deep_agent
+
+    seen_tool_names: list[list[str]] = []
+    emitted: list[dict] = []
+
+    class _BoundFakeModel(BaseChatModel):
+        mode: str = "happy"
+        bound_names: list[str] = []
+        counter: list[int] = []
+
+        @property
+        def _llm_type(self) -> str:
+            return "fake-deep"
+
+        def bind_tools(self, tools, **kwargs):
+            names = [t.get("name") if isinstance(t, dict) else getattr(t, "name", "") for t in tools]
+            seen_tool_names.append(names)
+            return self.model_copy(update={"bound_names": names})
+
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            self.counter.append(1)
+            n = len(self.counter)
+            if self.mode == "spin":
+                msg = AIMessage(
+                    content="",
+                    tool_calls=[{"id": f"tc-{n}", "name": "emit_Done_to_External", "args": {"id": "1"}}],
+                    usage_metadata={"input_tokens": 50, "output_tokens": 20, "total_tokens": 70},
+                )
+            elif self.mode == "expensive":
+                msg = AIMessage(
+                    content="done",
+                    usage_metadata={"input_tokens": 500, "output_tokens": 200, "total_tokens": 700},
+                )
+            elif n == 1:
+                msg = AIMessage(
+                    content="",
+                    tool_calls=[{"id": "tc-1", "name": "emit_Done_to_External", "args": {"id": "OK-1"}}],
+                    usage_metadata={"input_tokens": 20, "output_tokens": 10, "total_tokens": 30},
+                )
+            else:
+                msg = AIMessage(
+                    content="Finished cleanly.",
+                    usage_metadata={"input_tokens": 20, "output_tokens": 10, "total_tokens": 30},
+                )
+            return ChatResult(generations=[ChatGeneration(message=msg)])
+
+    schemas = [{
+        "name": "emit_Done_to_External",
+        "description": "Emit Done",
+        "parameters": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]},
+    }]
+    handlers = {"emit_Done_to_External": lambda a: (emitted.append(a), "Emitted")[1]}
+
+    # 1. Happy path: ambient read_file/write_file/ls/task are stripped; only .aorg tool (+ write_todos) exposed!
+    esc, reason, turns, last_txt = run_deep_agent(
+        agent_name="Worker",
+        tier_cfg={"provider": "deepagents", "deployment": "fake"},
+        foundry_endpoint="",
+        instructions="Do work.",
+        prior_history=[],
+        user_prompt="Go",
+        tool_schemas=schemas,
+        tool_handlers=handlers,
+        max_turns=4,
+        max_tokens=10_000,
+        model_override=_BoundFakeModel(mode="happy", counter=[]),
+    )
+    assert not esc and reason == ""
+    assert turns == 2
+    assert emitted == [{"id": "OK-1"}]
+    assert "Finished cleanly." in last_txt
+    assert seen_tool_names, "Expected bind_tools to be invoked"
+    for batch in seen_tool_names:
+        assert "emit_Done_to_External" in batch
+        assert "read_file" not in batch
+        assert "write_file" not in batch
+        assert "task" not in batch
+
+    # 2. Hard max_turns=2 stops runaway tool loop deterministically
+    esc2, reason2, turns2, _ = run_deep_agent(
+        agent_name="Spinner",
+        tier_cfg={"provider": "deepagents", "deployment": "fake"},
+        foundry_endpoint="",
+        instructions="Spin",
+        prior_history=[],
+        user_prompt="Go",
+        tool_schemas=schemas,
+        tool_handlers=handlers,
+        max_turns=2,
+        max_tokens=10_000,
+        model_override=_BoundFakeModel(mode="spin", counter=[]),
+    )
+    assert esc2 and "max_turns=2" in reason2
+    assert turns2 == 2
+
+    # 3. Hard max_tokens=500 stops expensive turn (700 tokens)
+    esc3, reason3, _, _ = run_deep_agent(
+        agent_name="Expensive",
+        tier_cfg={"provider": "deepagents", "deployment": "fake"},
+        foundry_endpoint="",
+        instructions="Expensive",
+        prior_history=[],
+        user_prompt="Go",
+        tool_schemas=schemas,
+        tool_handlers=handlers,
+        max_turns=5,
+        max_tokens=500,
+        model_override=_BoundFakeModel(mode="expensive", counter=[]),
+    )
+    assert esc3 and "token budget=500" in reason3
+
+

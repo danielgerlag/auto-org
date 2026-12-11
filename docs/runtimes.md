@@ -50,6 +50,7 @@ done = graph.invoke(Command(resume={"approved": True, "principal": "manager@exam
 ```
 
 - **`CapabilityStoreProxy`**: Wraps LangGraph's native `BaseStore`, routing `propose` writes into `("staging", store_name)` until curated.
+- **Declarative Deep Agents (`provider = "deepagents"`)**: Install `autoorg-langgraph[deepagents]` and set `provider = "deepagents"` on any model tier in `bindings/aorg.<env>.toml` to run that agent on `create_deep_agent(...)` with strict `.aorg` tool filtering (`AgentMiddleware`), ephemeral `StateBackend`, and hard `max_turns`/`max_tokens` ceilings—zero `.aorg` changes required.
 - **Cross-Correlation Guard**: `assert_embedded_graph_safe(bundle)` statically rejects naive single-thread LangGraph embedding if an org contains singleton actors (requiring Ray/Dapr actor backends).
 
 ---

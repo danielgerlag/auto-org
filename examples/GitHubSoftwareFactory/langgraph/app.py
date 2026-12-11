@@ -37,17 +37,21 @@ def fetch_github_issues(repo: str, issue_nums: list[int]) -> list[tuple[int, str
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--repo", default="danielgerlag/auto-org-factory-demo")
+    parser.add_argument("--bindings", default=str(HERE.parent / "bindings" / "aorg.deepagents.toml"))
     parser.add_argument("--issue", type=int, action="append", default=[])
     args = parser.parse_args()
 
     pool = RepoClonePool(args.repo, runtime_tag="langgraph")
     try:
         tools_map, opened_prs = build_github_factory_tools(pool)
+        bindings_path = Path(args.bindings).resolve()
         engine = AutoOrgLangGraphEngine.from_files(
             bundle_path=HERE / "github-factory.orgir.json",
-            bindings_path=HERE.parent / "bindings" / "aorg.dev.toml",
+            bindings_path=bindings_path,
             tools=tools_map,
         )
+        builder_tier = engine.bindings.get("models", {}).get("tiers", {}).get("builder-llm", {})
+        print(f"Bindings: {bindings_path.name} (builder-llm={builder_tier.get('provider')}/{builder_tier.get('deployment')})")
 
         issues = fetch_github_issues(args.repo, args.issue)
         print(f"Processing {len(issues)} GitHub issue(s) on `{args.repo}` via LangGraph...\n")

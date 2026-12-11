@@ -271,6 +271,7 @@ class LangGraphFoundryAgentRunner:
         record_flight: Callable[[str, str, str, str], None],
         skill_overrides: dict[str, Any] | None = None,
         base_dir: Path | None = None,
+        foundry_endpoint: str = "",
     ):
         self._bundle = bundle
         self._ir = bundle["ir"]
@@ -283,6 +284,7 @@ class LangGraphFoundryAgentRunner:
         self._record_flight = record_flight
         self._skill_overrides = skill_overrides or {}
         self._base_dir = base_dir
+        self._foundry_endpoint = foundry_endpoint
         self._messages = {m["name"]: m for m in self._ir["messages"]}
         self._decisions = {d["name"]: d for d in self._ir["decisions"]}
         self._tools_ir = {t["name"]: t for t in self._ir["tools"]}
@@ -662,9 +664,46 @@ class LangGraphFoundryAgentRunner:
         gb.add_edge("escalate", END)
         compiled_agent_graph = gb.compile()
 
+        provider_kind = str(tier_cfg.get("provider", "foundry")).lower()
+
         def _invoke_and_persist() -> tuple[dict[str, Any], int]:
             t0 = time.monotonic()
             loaded_prior = self._threads.load(agent_name, thread_key) if thread_key is not None else None
+            if provider_kind == "deepagents":
+                from .deepagents_driver import run_deep_agent
+
+                esc, esc_reason, turns_used, last_asst = run_deep_agent(
+                    agent_name=agent_name,
+                    tier_cfg=tier_cfg,
+                    foundry_endpoint=self._foundry_endpoint,
+                    instructions=instructions,
+                    prior_history=list(loaded_prior or []),
+                    user_prompt=user_prompt,
+                    tool_schemas=tool_schemas,
+                    tool_handlers=tool_handlers,
+                    max_turns=max_turns,
+                    max_tokens=max_tokens,
+                )
+                if not esc and not emitted_out and agent_ir["emits"]:
+                    esc = True
+                    esc_reason = "AgentDidNotEmit"
+                if esc:
+                    self._record_flight(
+                        corr_id,
+                        f"Harness:{agent_name}",
+                        "MAX_TURNS_ESCALATE",
+                        f"{esc_reason or 'DeepAgent escalated'} -> {agent_ir['escalatesToRole']}",
+                    )
+                res_st = {"turns_used": turns_used, "escalated": esc, "messages": []}
+                elapsed = int((time.monotonic() - t0) * 1000)
+                if thread_key is not None:
+                    compact_history = list(loaded_prior or [])
+                    compact_history.append({"role": "user", "content": user_prompt})
+                    emitted_summary = "; ".join(f"{e['msg_type']}({json.dumps(e['payload'])})" for e in emitted_out)
+                    compact_history.append({"role": "assistant", "content": last_asst or emitted_summary})
+                    self._threads.save(agent_name, thread_key, compact_history)
+                return res_st, elapsed
+
             if loaded_prior is not None:
                 run_msgs = list(loaded_prior) + [{"role": "user", "content": user_prompt}]
             else:

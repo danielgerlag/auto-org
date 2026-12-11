@@ -1,0 +1,278 @@
+"""
+Declarative LangChain Deep Agents harness driver (`provider = "deepagents"` in `[models.tiers.*]`).
+Mirrors MAF's `CopilotSdkAgentHost`: zero `.aorg` changes required, strict `.aorg` capability jailing,
+isolated in-memory `StateBackend`, pinned `.aorg` `SKILL.md` injection, and hard `max_turns`/`max_tokens` ceilings.
+"""
+from __future__ import annotations
+
+import json
+import os
+from typing import Any, Callable
+
+
+class DeepAgentBudgetExceeded(Exception):
+    """Raised by `_AutoOrgDeepAgentGuard` when an agent exceeds `.aorg` `max_turns` or `max_tokens`."""
+
+
+def _import_deepagents() -> tuple[Any, ...]:
+    try:
+        from deepagents import FilesystemPermission, create_deep_agent
+        from deepagents.backends import StateBackend
+        from langchain.agents.middleware import AgentMiddleware
+        from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+        from langchain_core.tools import StructuredTool
+        from pydantic import Field, create_model
+    except ImportError as exc:
+        raise ImportError(
+            "Model tier uses provider='deepagents', which requires optional dependencies. "
+            "Install with: pip install -e 'src/langgraph[deepagents]'"
+        ) from exc
+    return (
+        create_deep_agent,
+        FilesystemPermission,
+        StateBackend,
+        AgentMiddleware,
+        AIMessage,
+        HumanMessage,
+        ToolMessage,
+        StructuredTool,
+        Field,
+        create_model,
+    )
+
+
+def build_deepagents_model(tier_cfg: dict[str, Any], foundry_endpoint: str) -> Any:
+    """
+    Creates the underlying LangChain `BaseChatModel` (or model string) for `create_deep_agent`.
+    Defaults to reusing the org's Entra ID `[foundry]` endpoint via `ChatOpenAI` (supporting both
+    `chat_completions` and `responses` protocols). Other LangChain providers (e.g. `anthropic`,
+    `google_genai`, `openai`) can be selected via `backend_provider`.
+    """
+    deployment = str(tier_cfg.get("deployment") or "")
+    backend_provider = str(tier_cfg.get("backend_provider") or "foundry").lower()
+
+    if backend_provider != "foundry":
+        return f"{backend_provider}:{deployment}" if ":" not in deployment else deployment
+
+    from azure.identity import DefaultAzureCredential
+    from langchain_openai import ChatOpenAI
+
+    endpoint = (os.environ.get("FOUNDRY_ENDPOINT") or foundry_endpoint or "").rstrip("/")
+    if not endpoint:
+        raise ValueError("Deep Agents tier uses backend_provider='foundry' but [foundry].endpoint is empty.")
+
+    cred = DefaultAzureCredential()
+    tok = cred.get_token("https://cognitiveservices.azure.com/.default").token
+    protocol = str(tier_cfg.get("protocol") or "chat_completions").lower()
+    kwargs: dict[str, Any] = {
+        "model": deployment,
+        "base_url": f"{endpoint}/openai/v1",
+        "api_key": tok,
+        "use_responses_api": protocol == "responses",
+    }
+    if tier_cfg.get("reasoning_effort"):
+        kwargs["reasoning_effort"] = str(tier_cfg["reasoning_effort"])
+    return ChatOpenAI(**kwargs)
+
+
+def _json_type_to_py(jtype: str) -> type:
+    return {"integer": int, "boolean": bool, "number": float}.get(jtype, str)
+
+
+def _extract_tokens_from_response(resp: Any) -> int:
+    total = 0
+    msgs = getattr(resp, "result", None)
+    if not isinstance(msgs, list):
+        msgs = [resp]
+    for m in msgs:
+        um = getattr(m, "usage_metadata", None)
+        if isinstance(um, dict):
+            total += int(um.get("total_tokens") or (int(um.get("input_tokens") or 0) + int(um.get("output_tokens") or 0)))
+    return total
+
+
+def build_capability_jailed_deep_agent(
+    *,
+    agent_name: str,
+    model: Any,
+    instructions: str,
+    tool_schemas: list[dict[str, Any]],
+    tool_handlers: dict[str, Callable[[dict[str, Any]], str]],
+    max_turns: int,
+    max_tokens: int,
+    allow_builtin_tools: list[str] | None = None,
+) -> tuple[Any, dict[str, Any]]:
+    """
+    Constructs a compiled LangGraph Deep Agent strictly jailed to `.aorg` capabilities:
+      - Only `.aorg`-bound `StructuredTool`s (+ explicit `allow_builtin_tools`, default `["write_todos"]`)
+        are exposed to the model and permitted by `wrap_tool_call`.
+      - Ambient filesystem tools are denied via `FilesystemPermission(..., mode="deny")` unless explicitly opted in.
+      - Uses an ephemeral in-memory `StateBackend` (zero host disk/shell access).
+      - Hard-enforces `max_turns` and `max_tokens` inside `wrap_model_call`.
+    """
+    (
+        create_deep_agent,
+        FilesystemPermission,
+        StateBackend,
+        AgentMiddleware,
+        _AIMessage,
+        _HumanMessage,
+        ToolMessage,
+        StructuredTool,
+        Field,
+        create_model,
+    ) = _import_deepagents()
+
+    # 1. Wrap each .aorg tool schema/handler as a strongly-typed LangChain StructuredTool
+    lc_tools = []
+    allowed_names: set[str] = set()
+    for schema in tool_schemas:
+        tname = schema["name"]
+        allowed_names.add(tname)
+        props = schema.get("parameters", {}).get("properties", {})
+        fields: dict[str, Any] = {}
+        for pname, pspec in props.items():
+            py_t = _json_type_to_py(str(pspec.get("type", "string")))
+            fields[pname] = (py_t, Field(description=str(pspec.get("description", pname))))
+        args_model = create_model(f"{tname}_Args", **fields)
+        handler = tool_handlers[tname]
+
+        def _make_fn(_h=handler):
+            def _call(**kwargs: Any) -> str:
+                return str(_h(kwargs))
+            return _call
+
+        lc_tools.append(
+            StructuredTool.from_function(
+                func=_make_fn(),
+                name=tname,
+                description=schema.get("description", tname),
+                args_schema=args_model,
+            )
+        )
+
+    builtin_allow = set(allow_builtin_tools) if allow_builtin_tools is not None else {"write_todos"}
+    allowed_names.update(builtin_allow)
+
+    counters: dict[str, Any] = {"turns_used": 0, "tokens_used": 0, "allowed_tools": sorted(allowed_names)}
+
+    class _AutoOrgDeepAgentGuard(AgentMiddleware):
+        def wrap_model_call(self, request: Any, handler: Callable[[Any], Any]) -> Any:
+            if counters["turns_used"] >= max_turns:
+                raise DeepAgentBudgetExceeded(f"exceeded hard max_turns={max_turns}")
+            if counters["tokens_used"] >= max_tokens:
+                raise DeepAgentBudgetExceeded(
+                    f"exceeded hard token budget={max_tokens} (used={counters['tokens_used']})"
+                )
+
+            # Filter tools presented to the model to strictly `.aorg`-allowed capabilities!
+            filtered = []
+            for t in request.tools:
+                name = t.get("name") if isinstance(t, dict) else getattr(t, "name", None)
+                if name in allowed_names:
+                    filtered.append(t)
+
+            counters["turns_used"] += 1
+            resp = handler(request.override(tools=filtered))
+            counters["tokens_used"] += _extract_tokens_from_response(resp)
+            if counters["tokens_used"] > max_tokens:
+                raise DeepAgentBudgetExceeded(
+                    f"exceeded hard token budget={max_tokens} (used={counters['tokens_used']})"
+                )
+            return resp
+
+        def wrap_tool_call(self, request: Any, handler: Callable[[Any], Any]) -> Any:
+            tc = request.tool_call
+            tname = tc.get("name") if isinstance(tc, dict) else getattr(tc, "name", "")
+            if tname not in allowed_names:
+                tc_id = tc.get("id", "") if isinstance(tc, dict) else getattr(tc, "id", "")
+                return ToolMessage(
+                    content=f"Denied by AutoOrg capability jail: tool '{tname}' is not permitted for agent '{agent_name}'.",
+                    tool_call_id=tc_id,
+                    name=tname,
+                )
+            return handler(request)
+
+    fs_tools = {"ls", "read_file", "write_file", "edit_file", "glob", "grep"}
+    permissions = None if (builtin_allow & fs_tools) else [
+        FilesystemPermission(operations=["read", "write"], paths=["/**"], mode="deny")
+    ]
+
+    graph = create_deep_agent(
+        model=model,
+        tools=lc_tools,
+        system_prompt=instructions,
+        middleware=[_AutoOrgDeepAgentGuard()],
+        backend=StateBackend(),
+        permissions=permissions,
+        name=agent_name,
+    )
+    return graph, counters
+
+
+def run_deep_agent(
+    *,
+    agent_name: str,
+    tier_cfg: dict[str, Any],
+    foundry_endpoint: str,
+    instructions: str,
+    prior_history: list[dict[str, Any]],
+    user_prompt: str,
+    tool_schemas: list[dict[str, Any]],
+    tool_handlers: dict[str, Callable[[dict[str, Any]], str]],
+    max_turns: int,
+    max_tokens: int,
+    model_override: Any = None,
+) -> tuple[bool, str, int, str]:
+    """
+    Runs a capability-jailed LangGraph Deep Agent for one `.aorg` activation.
+    Returns `(escalated, escalation_reason, turns_used, last_assistant_text)`.
+    """
+    model = model_override if model_override is not None else build_deepagents_model(tier_cfg, foundry_endpoint)
+    allow_builtin = tier_cfg.get("allow_builtin_tools")
+    graph, counters = build_capability_jailed_deep_agent(
+        agent_name=agent_name,
+        model=model,
+        instructions=instructions,
+        tool_schemas=tool_schemas,
+        tool_handlers=tool_handlers,
+        max_turns=max_turns,
+        max_tokens=max_tokens,
+        allow_builtin_tools=list(allow_builtin) if allow_builtin is not None else None,
+    )
+
+    msgs = [
+        {"role": m["role"], "content": str(m.get("content", ""))}
+        for m in prior_history
+        if m.get("role") in ("user", "assistant")
+    ]
+    msgs.append({"role": "user", "content": user_prompt})
+
+    try:
+        out = graph.invoke(
+            {"messages": msgs},
+            config={"recursion_limit": max(12, max_turns * 4 + 4)},
+        )
+    except DeepAgentBudgetExceeded as exc:
+        return True, str(exc), counters["turns_used"], ""
+
+    last_text = ""
+    out_msgs = out.get("messages", []) if isinstance(out, dict) else []
+    for m in reversed(out_msgs):
+        mtype = getattr(m, "type", None) or (m.get("role") if isinstance(m, dict) else None)
+        if mtype in ("ai", "assistant"):
+            content = getattr(m, "content", None) if not isinstance(m, dict) else m.get("content")
+            if isinstance(content, str) and content.strip():
+                last_text = content
+                break
+            if isinstance(content, list):
+                parts = [
+                    p.get("text", "")
+                    for p in content
+                    if isinstance(p, dict) and p.get("type") == "text" and p.get("text")
+                ]
+                if parts:
+                    last_text = "\n".join(parts)
+                    break
+
+    return False, "", counters["turns_used"], last_text

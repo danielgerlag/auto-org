@@ -113,6 +113,7 @@ class AutoOrgLangGraphEngine:
             record_flight=self._record_flight,
             skill_overrides=self.bindings.get("skills") or {},
             base_dir=base_dir,
+            foundry_endpoint=endpoint,
         )
 
         self._checkpointer = checkpointer if checkpointer is not None else MemorySaver()

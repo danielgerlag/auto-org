@@ -181,6 +181,37 @@ for ev in engine.flight_log:
 
 ---
 
-## 7. Multi-Replica & Singleton Actor Safety
+## 7. Using LangChain Deep Agents (`provider = "deepagents"`)
+
+Install the optional extra once:
+
+```bash
+pip install -e "src/langgraph[deepagents]"
+```
+
+Then switch any `.aorg` model tier to `provider = "deepagents"` in `bindings/aorg.<env>.toml` (**zero `.aorg` or Python code changes required**):
+
+```toml
+[foundry]
+endpoint = "https://my-foundry-resource.cognitiveservices.azure.com"
+
+[models.tiers."builder-llm"]
+provider = "deepagents"          # executes via LangGraph `create_deep_agent(...)`
+backend_provider = "foundry"     # reuses Entra ID [foundry] endpoint (or set "anthropic" / "google_genai")
+deployment = "gpt-6.2-sol"
+protocol = "responses"
+# reasoning_effort = "medium"
+# allow_builtin_tools = ["write_todos"]  # default: planning scratchpad only; host FS/shell/subagent tools are denied!
+```
+
+> **Capability Jailing & Formal Guarantees:** `deepagents_driver.py` locks down `create_deep_agent(...)` so `.aorg`'s verified invariants hold:
+> - Uses an ephemeral in-memory `StateBackend()` and denies host filesystem reads/writes (`FilesystemPermission(..., mode="deny")`) unless explicitly opted in via `allow_builtin_tools`.
+> - Filters the model's visible tool list in `AgentMiddleware.wrap_model_call` and double-checks every call in `wrap_tool_call`, exposing **only** the agent's `.aorg`-bound tools (and typed `emit_*` routes) plus `allow_builtin_tools`.
+> - Hard-enforces `.aorg` `max_turns` and `max_tokens` inside `wrap_model_call`, deterministically escalating to `escalates_to` on exhaustion.
+> - Injects `.aorg`'s `aorg.lock`-pinned `SKILL.md` skills and scoped memories directly into `system_prompt`.
+
+---
+
+## 8. Multi-Replica & Singleton Actor Safety
 
 LangGraph's `thread_id` isolates execution per correlation ID (`ticket_id`, `task_id`, `session_id`). If your `.aorg` spec contains a **singleton actor** shared across *different* correlation IDs (for example a global budget ledger), `assert_embedded_graph_safe(bundle)` flags it at startup so you route that actor to a serialized actor backend (Orleans, Dapr Actors, or Postgres-locked worker) instead of running unserialized copies inside concurrent LangGraph threads.

@@ -100,7 +100,8 @@ On **both** runtimes:
 dotnet run --project examples/GitHubSoftwareFactory/maf -- \
   --repo danielgerlag/auto-org-factory-demo --issue 6
 
-# LangGraph (Python 3.12) — block Issue #3 (Injection) & implement Issue #2 (Feature) and open a real PR
+# LangGraph (Python 3.12) — uses LangChain Deep Agents (`bindings/aorg.deepagents.toml`) for coding agents
+# + Foundry for System-1 triage & cross-vendor review! (Pass `--bindings bindings/aorg.dev.toml` for standard LangGraph loop.)
 src/langgraph/.venv/bin/python examples/GitHubSoftwareFactory/langgraph/app.py \
   --repo danielgerlag/auto-org-factory-demo --issue 2 --issue 3
 ```
