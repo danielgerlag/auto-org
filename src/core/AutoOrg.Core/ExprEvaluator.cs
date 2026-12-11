@@ -66,6 +66,20 @@ public static class ExprEvaluator
         }
     }
 
+    private static void SkipTunables(Expr expr, Func<int>? nextTunableIndex)
+    {
+        if (nextTunableIndex is null) return;
+        switch (expr)
+        {
+            case TunableExpr: nextTunableIndex(); break;
+            case UnaryExpr u: SkipTunables(u.Operand, nextTunableIndex); break;
+            case BinaryExpr b: SkipTunables(b.Left, nextTunableIndex); SkipTunables(b.Right, nextTunableIndex); break;
+            case CallExpr c: foreach (var a in c.Args) SkipTunables(a, nextTunableIndex); break;
+            case MemberExpr m: SkipTunables(m.Target, nextTunableIndex); break;
+            case SetLiteralExpr s: foreach (var el in s.Elements) SkipTunables(el, nextTunableIndex); break;
+        }
+    }
+
     private static object? EvaluateBinary(
         BinaryExpr bin,
         IReadOnlyDictionary<string, object?> env,
@@ -74,14 +88,23 @@ public static class ExprEvaluator
         Func<int>? nextTunableIndex)
     {
         if (bin.Op == "&&")
-            return ToBool(Evaluate(bin.Left, env, tunableOverrides, tunableKeyPrefix, nextTunableIndex))
-                && ToBool(Evaluate(bin.Right, env, tunableOverrides, tunableKeyPrefix, nextTunableIndex));
+        {
+            var lv = ToBool(Evaluate(bin.Left, env, tunableOverrides, tunableKeyPrefix, nextTunableIndex));
+            if (!lv) { SkipTunables(bin.Right, nextTunableIndex); return false; }
+            return ToBool(Evaluate(bin.Right, env, tunableOverrides, tunableKeyPrefix, nextTunableIndex));
+        }
         if (bin.Op == "||")
-            return ToBool(Evaluate(bin.Left, env, tunableOverrides, tunableKeyPrefix, nextTunableIndex))
-                || ToBool(Evaluate(bin.Right, env, tunableOverrides, tunableKeyPrefix, nextTunableIndex));
+        {
+            var lv = ToBool(Evaluate(bin.Left, env, tunableOverrides, tunableKeyPrefix, nextTunableIndex));
+            if (lv) { SkipTunables(bin.Right, nextTunableIndex); return true; }
+            return ToBool(Evaluate(bin.Right, env, tunableOverrides, tunableKeyPrefix, nextTunableIndex));
+        }
         if (bin.Op == "implies")
-            return !ToBool(Evaluate(bin.Left, env, tunableOverrides, tunableKeyPrefix, nextTunableIndex))
-                || ToBool(Evaluate(bin.Right, env, tunableOverrides, tunableKeyPrefix, nextTunableIndex));
+        {
+            var lv = ToBool(Evaluate(bin.Left, env, tunableOverrides, tunableKeyPrefix, nextTunableIndex));
+            if (!lv) { SkipTunables(bin.Right, nextTunableIndex); return true; }
+            return ToBool(Evaluate(bin.Right, env, tunableOverrides, tunableKeyPrefix, nextTunableIndex));
+        }
 
         var l = Evaluate(bin.Left, env, tunableOverrides, tunableKeyPrefix, nextTunableIndex);
         var r = Evaluate(bin.Right, env, tunableOverrides, tunableKeyPrefix, nextTunableIndex);
@@ -94,8 +117,8 @@ public static class ExprEvaluator
             "<=" => ToDouble(l) <= ToDouble(r),
             ">" => ToDouble(l) > ToDouble(r),
             ">=" => ToDouble(l) >= ToDouble(r),
-            "+" => l is int li && r is int ri ? li + ri : (object)(ToDouble(l) + ToDouble(r)),
-            "-" => l is int li2 && r is int ri2 ? li2 - ri2 : (object)(ToDouble(l) - ToDouble(r)),
+            "+" => l is int li && r is int ri ? checked(li + ri) : (object)(ToDouble(l) + ToDouble(r)),
+            "-" => l is int li2 && r is int ri2 ? checked(li2 - ri2) : (object)(ToDouble(l) - ToDouble(r)),
             "in" => r is IEnumerable<string> set && set.Contains(l?.ToString() ?? ""),
             "subset_of" => l is IEnumerable<string> sub && r is IEnumerable<string> sup && sub.All(sup.Contains),
             _ => throw new InvalidOperationException($"Unknown binary operator '{bin.Op}'")
@@ -114,13 +137,14 @@ public static class ExprEvaluator
     public static bool IsNumeric(object? v) => v is int or long or float or double or decimal;
     public static double ToDouble(object? v) => v switch
     {
-        null => 0.0,
         int i => i,
         long l => l,
-        double d => d,
-        float f => f,
+        double d when !double.IsNaN(d) && !double.IsInfinity(d) => d,
+        float f when !float.IsNaN(f) && !float.IsInfinity(f) => f,
         decimal m => (double)m,
-        _ => double.TryParse(v.ToString(), out var p) ? p : 0.0
+        string s when double.TryParse(s, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var p)
+                      && !double.IsNaN(p) && !double.IsInfinity(p) => p,
+        _ => throw new InvalidOperationException($"Invalid numeric operand: '{v ?? "null"}'.")
     };
 
     public static bool ToBool(object? v) => v switch
@@ -182,6 +206,10 @@ public static class ExprEvaluator
                     else if (val is not null)
                         collected.Add(val.ToString()!);
                 }
+                else
+                {
+                    SkipTunables(row.Result, nextIdx);
+                }
             }
             return collected;
         }
@@ -194,6 +222,10 @@ public static class ExprEvaluator
                 var res = Evaluate(row.Result, argsEnv, tunableOverrides, decision.Name, nextIdx);
                 if (decision.HitPolicy == "first") return res;
                 matches.Add(res);
+            }
+            else
+            {
+                SkipTunables(row.Result, nextIdx);
             }
         }
 

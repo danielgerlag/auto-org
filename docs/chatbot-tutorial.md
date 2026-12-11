@@ -112,7 +112,7 @@ path = "../data/threads"
 
 ## Step 3 — Minimal Web App Wiring
 
-The entire web backend is just **one ingress call** (`POST /api/chat`) and **one memory state endpoint** (`GET /api/state`) serving the shared `web/index.html` UI.
+The entire web backend is just **one ingress call** (`POST /api/chat`) and **one memory state endpoint** (`GET /api/state`) serving the shared `web/index.html` UI. Below are the core wiring snippets—see the complete runnable web servers in `examples/RememberingChatBot/maf/Program.cs` (ASP.NET Core Minimal API) and `examples/RememberingChatBot/langgraph/app.py` (Python stdlib `ThreadingHTTPServer`).
 
 ### Option A: MAF (`.NET 10` Minimal API — `maf/Program.cs`)
 
@@ -120,7 +120,7 @@ The entire web backend is just **one ingress call** (`POST /api/chat`) and **one
 var spec = AorgParser.Parse(await File.ReadAllTextAsync(aorgPath));
 var proof = OrgModelChecker.Verify(spec, spec.Verifications[0]);
 var bundle = OrgBundle.Build(spec, aorgSource, new ProofAttestation("dev_bfs", proof.Passed, ...));
-var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, foundry, [], approvalBroker);
+var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, foundry, [], new AutoApproveHumanHandler());
 
 app.MapGet("/healthz", () => Results.Ok(new { status = "ok" }));
 app.MapGet("/", async () => Results.Content(await File.ReadAllTextAsync(webUiPath), "text/html"));
@@ -135,7 +135,7 @@ app.MapPost("/api/chat", async (ChatRequest req, CancellationToken ct) =>
     try
     {
         await engine.SubmitExternalAsync(turnId, "User", RememberingChatBotNames.Actors.ChatGateActor,
-            nameof(UserMessage), new UserMessage(turnId, req.SessionId, req.Text).ToPayload(), ct);
+            nameof(UserMessage), new UserMessage(turnId, req.SessionId, req.Text).ToPayload(), ct: ct);
     }
     finally { engine.OnExternalOutput -= OnOut; }
 
@@ -183,6 +183,8 @@ Try the 4 quick-action pills in the browser UI:
 ## Step 5 — Deploy to Azure Container Apps (Zero API Keys!)
 
 Both `maf/Dockerfile` and `langgraph/Dockerfile` are ready to deploy straight from the repo root.
+
+**Prerequisites**: Sign in to Azure (`az login`) with the Container Apps extension (`az extension add --name containerapp --upgrade`) and have a resource group + Microsoft Foundry account ready (`az group create -n my-rg -l westus`).
 
 ### 1. Build & Deploy Container App
 

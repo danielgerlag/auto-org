@@ -471,4 +471,84 @@ public class AutoOrgTests
         var stored = Assert.Single(engine.GetExternalOutputs("C-25"));
         Assert.Equal("C-25", stored.Payload["claim_id"]);
     }
+
+    [Fact]
+    public void ReviewRegression_StateLimitFailsClosed_StrictNumericEval_IdemEscaping_AndShortCircuitTunables()
+    {
+        // 1. StateLimitExceeded fails closed instead of returning Passed=true
+        var repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));
+        var specPath = Path.Combine(repoRoot, "examples", "SimpleSupportDesk", "desk.aorg");
+        var deskSpec = AorgParser.Parse(File.ReadAllText(specPath));
+        var truncated = OrgModelChecker.Verify(deskSpec, deskSpec.Verifications[0], maxStates: 2);
+        Assert.False(truncated.Passed);
+        Assert.Equal("StateLimitExceeded", truncated.FailureKind);
+
+        // 2. Missing / non-numeric field fails closed as EVAL_ERROR instead of coercing to 0!
+        var kernel = new OrgStepKernel(deskSpec);
+        var gate = deskSpec.Actors.First(a => a.Name == "RefundGateActor");
+        var st0 = ActorInstanceState.CreateInitial(gate);
+        var badEnv = new OrgEnvelope("e-bad", "T1", "SupportAgent", "RefundGateActor", "DraftResolution",
+            new Dictionary<string, object?> { ["ticket_id"] = "T1", ["reply"] = "hi", ["refund_usd"] = "not-a-number" });
+        var outcome = kernel.BeginTurn(gate, "T1", st0, badEnv).Advance();
+        var cv = Assert.IsType<ContractViolation>(outcome);
+        Assert.Equal("EVAL_ERROR", cv.Code);
+
+        // 3. IdempotencyKey escapes ':' so ("a:b", "c") != ("a", "b:c")
+        var e1 = new OrgEnvelope("c", "a:b", "SupportAgent", "RefundGateActor", "DraftResolution",
+            new Dictionary<string, object?> { ["ticket_id"] = "a:b", ["reply"] = "ok", ["refund_usd"] = 40 });
+        var e2 = new OrgEnvelope("b:c", "a", "SupportAgent", "RefundGateActor", "DraftResolution",
+            new Dictionary<string, object?> { ["ticket_id"] = "a", ["reply"] = "ok", ["refund_usd"] = 40 });
+        var c1 = Assert.IsType<Committed>(kernel.BeginTurn(gate, "a:b", st0, e1).Advance());
+        var c2 = Assert.IsType<Committed>(kernel.BeginTurn(gate, "a", st0, e2).Advance());
+        var k1 = Assert.IsType<InvokeIrreversibleToolOutbox>(c1.Outbox.First(o => o is InvokeIrreversibleToolOutbox)).IdempotencyKey;
+        var k2 = Assert.IsType<InvokeIrreversibleToolOutbox>(c2.Outbox.First(o => o is InvokeIrreversibleToolOutbox)).IdempotencyKey;
+        Assert.NotEqual(k1, k2);
+
+        // 4. Short-circuiting `&&` advances tunable index structurally so override #1 hits the 2nd tunable!
+        const string scSrc = """
+            org ShortCircuitOrg {
+              decision Check(a: Bool, x: Float) -> Str by table(first) {
+                when a && (x >= tunable(0.50, 0.10..0.90)) => "First"
+                when x >= tunable(0.50, 0.10..0.90)       => "Second"
+                when true                                 => "Fallback"
+              }
+            }
+            """;
+        var scSpec = AorgParser.Parse(scSrc);
+        var dec = scSpec.Decisions[0];
+        var overrides = new Dictionary<string, double> { ["Check#0"] = 0.20, ["Check#1"] = 0.80 };
+        // a=false short-circuits row 1; row 2 MUST use Check#1=0.80 (so x=0.60 -> Fallback, NOT Second!)
+        var res = ExprEvaluator.EvaluateDecision(dec, new Dictionary<string, object?> { ["a"] = false, ["x"] = 0.60 }, overrides);
+        Assert.Equal("Fallback", res);
+    }
+
+    [Fact]
+    public async Task ReviewRegression_DotNetAuditLogDetectsDiskTamper_AndThreadKeysDoNotCollide()
+    {
+        var tmp = Path.Combine(Path.GetTempPath(), $"aorg-reg-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            var logPath = Path.Combine(tmp, "audit.jsonl");
+            var log = new HashChainedJsonlLogBackend("Audit", logPath);
+            log.WriteOrAppend(null, "entry-1", "test");
+            log.WriteOrAppend(null, "entry-2", "test");
+            Assert.True(log.VerifyHashChain());
+            File.WriteAllText(logPath, File.ReadAllText(logPath).Replace("entry-1", "tampered-1"));
+            Assert.False(log.VerifyHashChain());
+
+            var ts = new JsonDirAgentThreadStore(Path.Combine(tmp, "threads"));
+            await ts.SaveAsync("ChatAgent", "alice@example.com", System.Text.Json.JsonSerializer.SerializeToElement(new { v = 1 }));
+            await ts.SaveAsync("ChatAgent", "alice_example_com", System.Text.Json.JsonSerializer.SerializeToElement(new { v = 2 }));
+            var v1 = await ts.LoadAsync("ChatAgent", "alice@example.com");
+            var v2 = await ts.LoadAsync("ChatAgent", "alice_example_com");
+            Assert.Equal(1, v1!.Value.GetProperty("v").GetInt32());
+            Assert.Equal(2, v2!.Value.GetProperty("v").GetInt32());
+            Assert.Equal(["alice@example.com", "alice_example_com"], ts.ListThreadKeys("ChatAgent"));
+        }
+        finally
+        {
+            Directory.Delete(tmp, recursive: true);
+        }
+    }
 }

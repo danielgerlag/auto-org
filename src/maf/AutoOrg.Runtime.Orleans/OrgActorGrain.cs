@@ -25,6 +25,7 @@ public sealed class PendingOutboxItemDto
     [Id(2)] public string TargetOrTool { get; set; } = "";
     [Id(3)] public string OpOrMsgType { get; set; } = "";
     [Id(4)] public Dictionary<string, string> ArgsJson { get; set; } = new(StringComparer.Ordinal);
+    [Id(5)] public string CorrelationId { get; set; } = "";
 }
 
 [GenerateSerializer]
@@ -35,6 +36,7 @@ public sealed class OrleansActorRecord
     [Id(2)] public HashSet<string> ProcessedEnvelopeIds { get; set; } = new(StringComparer.Ordinal);
     [Id(3)] public List<PendingOutboxItemDto> PendingOutbox { get; set; } = [];
     [Id(4)] public List<string> Escalations { get; set; } = [];
+    [Id(5)] public List<OrleansEnvelopeDto> StashedEnvelopes { get; set; } = [];
 }
 
 public interface IOrgActorGrain : IGrainWithStringKey
@@ -110,26 +112,52 @@ public sealed class OrgActorGrain(
             case ContractViolation cv:
                 throw new OrgSecurityViolationException($"{cv.Code}: {cv.Detail}");
 
+            case Stashed stashed:
+                storage.State.Initialized = true;
+                storage.State.FieldsJson = SerializeFields(stashed.UpdatedState.Fields);
+                storage.State.ProcessedEnvelopeIds = stashed.UpdatedState.ProcessedEnvelopeIds;
+                storage.State.StashedEnvelopes = stashed.UpdatedState.StashedEnvelopes.Select(ToEnvelopeDto).ToList();
+                await storage.WriteStateAsync();
+                return "Stashed";
+
             case Committed committed:
                 // Phase 2A: Persist NewState + ProcessedEnvelopeId + PendingOutbox ATOMICALLY BEFORE external side effects!
                 storage.State.Initialized = true;
                 storage.State.FieldsJson = SerializeFields(committed.NewState.Fields);
                 storage.State.ProcessedEnvelopeIds = committed.NewState.ProcessedEnvelopeIds;
-                storage.State.PendingOutbox.AddRange(committed.Outbox.Select(ToOutboxDto));
+                storage.State.StashedEnvelopes = committed.NewState.StashedEnvelopes.Select(ToEnvelopeDto).ToList();
+                storage.State.PendingOutbox.AddRange(committed.Outbox.Select(o => ToOutboxDto(o, dto.CorrelationId)));
                 await storage.WriteStateAsync();
+
+                // Cancel matching SLA reminder when an ApprovalGranted commits!
+                if (dto.MsgType == "ApprovalGranted"
+                    && env.Payload.TryGetValue("role", out var apprRole) && apprRole is not null
+                    && env.Payload.TryGetValue("payload_hash", out var apprHash) && apprHash is not null)
+                {
+                    var rem = await reminderRegistry.GetReminder(this.GetGrainId(), $"sla:{apprRole}:{dto.CorrelationId}:{apprHash}");
+                    if (rem is not null)
+                        await reminderRegistry.UnregisterReminder(this.GetGrainId(), rem);
+                }
 
                 // Register real Orleans SLA Reminders for any human `request_approval` outbox items!
                 foreach (var req in committed.Outbox.OfType<RequestApprovalOutbox>())
                 {
+                    var roleDecl = bundle.Spec.Roles.FirstOrDefault(r => r.Name == req.RoleName);
+                    var slaDue = ParseSlaDuration(roleDecl?.SlaDuration);
                     await reminderRegistry.RegisterOrUpdateReminder(
                         this.GetGrainId(),
                         reminderName: $"sla:{req.RoleName}:{dto.CorrelationId}:{req.BoundHash}",
-                        dueTime: TimeSpan.FromMinutes(1),
-                        period: TimeSpan.FromMinutes(1));
+                        dueTime: slaDue,
+                        period: slaDue);
                 }
 
                 // Phase 2B: Flush persisted Outbox (if this crashes, WriteStateAsync already committed safely for replay!)
                 await FlushPendingOutboxAsync();
+
+                // Phase 2C: Replay any unstashed envelopes whose condition may now be satisfied!
+                foreach (var unstashed in committed.UnstashedToReplay)
+                    await ReceiveEnvelopeAsync(ToEnvelopeDto(unstashed));
+
                 return "Committed";
 
             default:
@@ -144,7 +172,8 @@ public sealed class OrgActorGrain(
         while (storage.State.PendingOutbox.Count > 0)
         {
             var next = storage.State.PendingOutbox[0];
-            await effectHost.DispatchOutboxItemAsync(entityKey, actorName, entityKey, next);
+            var corr = string.IsNullOrEmpty(next.CorrelationId) ? entityKey : next.CorrelationId;
+            await effectHost.DispatchOutboxItemAsync(corr, actorName, entityKey, next);
             storage.State.PendingOutbox.RemoveAt(0);
             await storage.WriteStateAsync();
             flushed++;
@@ -186,7 +215,37 @@ public sealed class OrgActorGrain(
         if (!storage.State.Initialized)
             return ActorInstanceState.CreateInitial(decl);
         var fields = storage.State.FieldsJson.ToDictionary(kv => kv.Key, kv => DeserializeScalar(kv.Value), StringComparer.Ordinal);
-        return new ActorInstanceState(fields, new HashSet<string>(storage.State.ProcessedEnvelopeIds, StringComparer.Ordinal));
+        var stashed = storage.State.StashedEnvelopes.Select(d => new OrgEnvelope(
+            d.EnvelopeId, d.CorrelationId, d.Sender, d.Target, d.MsgType,
+            d.PayloadJson.ToDictionary(kv => kv.Key, kv => DeserializeScalar(kv.Value), StringComparer.Ordinal))).ToList();
+        return new ActorInstanceState(fields, new HashSet<string>(storage.State.ProcessedEnvelopeIds, StringComparer.Ordinal), stashed);
+    }
+
+    private static OrleansEnvelopeDto ToEnvelopeDto(OrgEnvelope env) => new()
+    {
+        EnvelopeId = env.EnvelopeId,
+        CorrelationId = env.CorrelationId,
+        Sender = env.Sender,
+        Target = env.Target,
+        MsgType = env.MsgType,
+        PayloadJson = SerializeFields(env.Payload.ToDictionary(k => k.Key, k => k.Value, StringComparer.Ordinal))
+    };
+
+    private static TimeSpan ParseSlaDuration(string? sla)
+    {
+        if (string.IsNullOrWhiteSpace(sla) || sla.Length < 2) return TimeSpan.FromMinutes(1);
+        var unit = sla[^1];
+        if (!int.TryParse(sla[..^1], out var n) || n <= 0) return TimeSpan.FromMinutes(1);
+        var ts = unit switch
+        {
+            's' => TimeSpan.FromSeconds(n),
+            'm' => TimeSpan.FromMinutes(n),
+            'h' => TimeSpan.FromHours(n),
+            'd' => TimeSpan.FromDays(n),
+            _ => TimeSpan.FromMinutes(1)
+        };
+        // Orleans Reminders require >= 1 minute dueTime/period
+        return ts < TimeSpan.FromMinutes(1) ? TimeSpan.FromMinutes(1) : ts;
     }
 
     private static Dictionary<string, string> SerializeFields(Dictionary<string, object?> fields)
@@ -209,7 +268,7 @@ public sealed class OrgActorGrain(
         };
     }
 
-    private static PendingOutboxItemDto ToOutboxDto(OutboxEffect eff) => eff switch
+    private static PendingOutboxItemDto ToOutboxDto(OutboxEffect eff, string correlationId) => eff switch
     {
         InvokeIrreversibleToolOutbox irr => new PendingOutboxItemDto
         {
@@ -217,26 +276,30 @@ public sealed class OrgActorGrain(
             IdempotencyKey = irr.IdempotencyKey,
             TargetOrTool = irr.ToolName,
             OpOrMsgType = irr.OpName,
-            ArgsJson = SerializeFields(irr.NamedArgs.ToDictionary(k => k.Key, k => k.Value, StringComparer.Ordinal))
+            ArgsJson = SerializeFields(irr.NamedArgs.ToDictionary(k => k.Key, k => k.Value, StringComparer.Ordinal)),
+            CorrelationId = correlationId
         },
         EmitMessageOutbox em => new PendingOutboxItemDto
         {
             Kind = "emit",
             TargetOrTool = em.Target,
             OpOrMsgType = em.MsgType,
-            ArgsJson = SerializeFields(em.Payload)
+            ArgsJson = SerializeFields(em.Payload),
+            CorrelationId = correlationId
         },
         RequestApprovalOutbox ra => new PendingOutboxItemDto
         {
             Kind = "request_approval",
             TargetOrTool = ra.RoleName,
-            OpOrMsgType = ra.BoundHash
+            OpOrMsgType = ra.BoundHash,
+            CorrelationId = correlationId
         },
         AppendMemoryOutbox am => new PendingOutboxItemDto
         {
             Kind = "append_memory",
             TargetOrTool = am.MemoryName,
-            OpOrMsgType = am.Entry
+            OpOrMsgType = am.Entry,
+            CorrelationId = correlationId
         },
         EscalateOutbox esc => new PendingOutboxItemDto
         {

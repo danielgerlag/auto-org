@@ -4,7 +4,7 @@
 // ============================================================================
 
 org Level06DealDesk version "0.1.0" {
-  msg LeadInquiry(deal_id: Id, annual_usd: Int, discount_pct: Int, custom_legal: Bool)
+  msg LeadInquiry(deal_id: Id, summary: Str)
   msg DealProposal(deal_id: Id, annual_usd: Int, discount_pct: Int, custom_legal: Bool)
   msg ApprovalGranted(deal_id: Id, role: Str, payload_hash: Hash)
   msg DealClosed(deal_id: Id, annual_usd: Int)
@@ -111,8 +111,8 @@ org Level06DealDesk version "0.1.0" {
       Id: {"D1"}
       annual_usd: {50000, 200000}
       discount_pct: {10, 30}
-      MaxMailboxes: {5}
-      MaxAgentSteps: {2}
+      MaxMailboxes: {2}
+      MaxAgentSteps: {1}
     }
     world_emit Prospect : LeadInquiry -> SalesAgent
 

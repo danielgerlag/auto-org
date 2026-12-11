@@ -439,14 +439,16 @@ public sealed class AorgParser
         Expect("{");
         var timeoutAction = "default_reject";
         string? escalateTarget = null;
+        string? slaDuration = null;
         while (Peek().Text != "}")
         {
             var k = ExpectIdent();
             if (k == "sla")
             {
                 Expect(":");
-                Next(); // e.g. 8
-                if (Peek().Kind == "IDENT" && Peek().Text is "s" or "m" or "h" or "d") Next(); // unit suffix
+                var numTok = Next().Text;
+                var unitTok = (Peek().Kind == "IDENT" && Peek().Text is "s" or "m" or "h" or "d") ? Next().Text : "m";
+                slaDuration = numTok + unitTok;
                 Expect("on_timeout");
                 Expect("->");
                 var act = ExpectIdent();
@@ -468,7 +470,7 @@ public sealed class AorgParser
             }
         }
         Expect("}");
-        return new RoleDecl(name, timeoutAction, escalateTarget);
+        return new RoleDecl(name, timeoutAction, escalateTarget, slaDuration);
     }
 
     private void SkipBalancedBlock()

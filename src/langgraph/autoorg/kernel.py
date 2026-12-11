@@ -69,6 +69,31 @@ def _values_equal(a: Any, b: Any) -> bool:
     return str(a) == str(b)
 
 
+def _escape_idem(s: str) -> str:
+    return str(s).replace("%", "%25").replace(":", "%3A")
+
+
+def _skip_tunables(expr: dict[str, Any], tunable_counter: list[int] | None) -> None:
+    if tunable_counter is None or not isinstance(expr, dict):
+        return
+    kind = expr.get("$type")
+    if kind == "tunable":
+        tunable_counter[0] += 1
+    elif kind == "unary":
+        _skip_tunables(expr["operand"], tunable_counter)
+    elif kind == "binary":
+        _skip_tunables(expr["left"], tunable_counter)
+        _skip_tunables(expr["right"], tunable_counter)
+    elif kind == "call":
+        for a in expr.get("args", []):
+            _skip_tunables(a, tunable_counter)
+    elif kind == "member":
+        _skip_tunables(expr["target"], tunable_counter)
+    elif kind == "set":
+        for el in expr.get("elements", []):
+            _skip_tunables(el, tunable_counter)
+
+
 def eval_expr(
     expr: dict[str, Any],
     env: dict[str, Any],
@@ -103,17 +128,23 @@ def eval_expr(
     if kind == "binary":
         op = expr["op"]
         if op == "&&":
-            return _to_bool(eval_expr(expr["left"], env, tunable_overrides, tunable_prefix, tunable_counter)) and _to_bool(
-                eval_expr(expr["right"], env, tunable_overrides, tunable_prefix, tunable_counter)
-            )
+            lv = _to_bool(eval_expr(expr["left"], env, tunable_overrides, tunable_prefix, tunable_counter))
+            if not lv:
+                _skip_tunables(expr["right"], tunable_counter)
+                return False
+            return _to_bool(eval_expr(expr["right"], env, tunable_overrides, tunable_prefix, tunable_counter))
         if op == "||":
-            return _to_bool(eval_expr(expr["left"], env, tunable_overrides, tunable_prefix, tunable_counter)) or _to_bool(
-                eval_expr(expr["right"], env, tunable_overrides, tunable_prefix, tunable_counter)
-            )
+            lv = _to_bool(eval_expr(expr["left"], env, tunable_overrides, tunable_prefix, tunable_counter))
+            if lv:
+                _skip_tunables(expr["right"], tunable_counter)
+                return True
+            return _to_bool(eval_expr(expr["right"], env, tunable_overrides, tunable_prefix, tunable_counter))
         if op == "implies":
-            return (not _to_bool(eval_expr(expr["left"], env, tunable_overrides, tunable_prefix, tunable_counter))) or _to_bool(
-                eval_expr(expr["right"], env, tunable_overrides, tunable_prefix, tunable_counter)
-            )
+            lv = _to_bool(eval_expr(expr["left"], env, tunable_overrides, tunable_prefix, tunable_counter))
+            if not lv:
+                _skip_tunables(expr["right"], tunable_counter)
+                return True
+            return _to_bool(eval_expr(expr["right"], env, tunable_overrides, tunable_prefix, tunable_counter))
         l = eval_expr(expr["left"], env, tunable_overrides, tunable_prefix, tunable_counter)
         r = eval_expr(expr["right"], env, tunable_overrides, tunable_prefix, tunable_counter)
         if op == "==":
@@ -185,6 +216,8 @@ def eval_decision(
                     out.update(str(x) for x in v)
                 elif v is not None:
                     out.add(str(v))
+            else:
+                _skip_tunables(row["result"], counter)
         return out
 
     matches = []
@@ -194,6 +227,8 @@ def eval_decision(
             if hp == "first":
                 return res
             matches.append(res)
+        else:
+            _skip_tunables(row["result"], counter)
     if hp == "unique":
         if len(matches) != 1:
             raise OrgContractViolationError(f"Unique decision '{dec['name']}' matched {len(matches)} rows")
@@ -255,6 +290,7 @@ class TurnSession:
         self.outbox: list[dict[str, Any]] = []
         self.frames: list[tuple[list[dict[str, Any]], int]] = [] if self.is_duplicate else [(handler["body"], 0)]
         self.cont_seq = 0
+        self.pending_cont_id: int | None = None
         self.pending_var: str | None = None
         self.pending_extern: tuple[dict[str, Any], dict[str, Any]] | None = None
         self.outbox_seq = 0
@@ -274,85 +310,94 @@ class TurnSession:
         if self.is_duplicate:
             self.terminal = {"outcome": "duplicate", "envelope_id": self.env.envelope_id}
             return self.terminal
+        if self.pending_cont_id is not None:
+            raise RuntimeError("Cannot call advance() before resume() satisfies the pending pre-commit effect.")
 
-        while self.frames:
-            stmts, idx = self.frames.pop()
-            if idx >= len(stmts):
-                continue
-            if idx + 1 < len(stmts):
-                self.frames.append((stmts, idx + 1))
+        try:
+            while self.frames:
+                stmts, idx = self.frames.pop()
+                if idx >= len(stmts):
+                    continue
+                if idx + 1 < len(stmts):
+                    self.frames.append((stmts, idx + 1))
 
-            stmt = stmts[idx]
-            kind = stmt["$type"]
-            ev = self._eval_env()
+                stmt = stmts[idx]
+                kind = stmt["$type"]
+                ev = self._eval_env()
 
-            if kind == "require":
-                if not _to_bool(eval_expr(stmt["condition"], ev, self.kernel.tunable_overrides)):
-                    self.terminal = {"outcome": "guard_blocked"}
-                    return self.terminal
-            elif kind == "stash_until":
-                if not _to_bool(eval_expr(stmt["condition"], ev, self.kernel.tunable_overrides)):
-                    stashed = self.committed.clone()
-                    stashed.stashed_envelopes.append(self.env)
-                    self.terminal = {"outcome": "stashed", "state": stashed}
-                    return self.terminal
-            elif kind == "assign":
-                val = eval_expr(stmt["value"], ev, self.kernel.tunable_overrides)
-                tgt = stmt["targetField"]
-                if tgt in self.draft.fields:
-                    if stmt.get("setAdd") and isinstance(self.draft.fields[tgt], set):
-                        self.draft.fields[tgt].add(str(val))
+                if kind == "require":
+                    if not _to_bool(eval_expr(stmt["condition"], ev, self.kernel.tunable_overrides)):
+                        self.terminal = {"outcome": "guard_blocked"}
+                        return self.terminal
+                elif kind == "stash_until":
+                    if not _to_bool(eval_expr(stmt["condition"], ev, self.kernel.tunable_overrides)):
+                        stashed = self.committed.clone()
+                        stashed.stashed_envelopes.append(self.env)
+                        self.terminal = {"outcome": "stashed", "state": stashed}
+                        return self.terminal
+                elif kind == "assign":
+                    val = eval_expr(stmt["value"], ev, self.kernel.tunable_overrides)
+                    tgt = stmt["targetField"]
+                    if tgt in self.draft.fields:
+                        if stmt.get("setAdd") and isinstance(self.draft.fields[tgt], set):
+                            self.draft.fields[tgt].add(str(val))
+                        else:
+                            self.draft.fields[tgt] = copy.deepcopy(val)
                     else:
-                        self.draft.fields[tgt] = copy.deepcopy(val)
-                else:
-                    self.locals[tgt] = val
-            elif kind == "let_judge":
-                evidence = [eval_expr(a, ev, self.kernel.tunable_overrides) for a in stmt["args"]]
-                self.cont_seq += 1
-                self.pending_var = stmt["varName"]
-                return {"outcome": "need_effect", "continuation_id": self.cont_seq, "effect": {"kind": "judge", "judgeName": stmt["judgeName"], "evidence": evidence}}
-            elif kind == "let_decide":
-                dec = self.kernel.decisions[stmt["decisionName"]]
-                d_env = {dec["params"][i]["name"]: eval_expr(stmt["args"][i], ev, self.kernel.tunable_overrides) for i in range(min(len(dec["params"]), len(stmt["args"])))}
-                self.locals[stmt["varName"]] = eval_decision(dec, d_env, self.kernel.decisions, self.kernel.tunable_overrides)
-            elif kind == "let_extern":
-                ext = self.kernel.externs[stmt["externName"]]
-                named = {ext["params"][i]["name"]: eval_expr(stmt["args"][i], ev, self.kernel.tunable_overrides) for i in range(min(len(ext["params"]), len(stmt["args"])))}
-                self.cont_seq += 1
-                self.pending_var = stmt["varName"]
-                self.pending_extern = (ext, named)
-                return {"outcome": "need_effect", "continuation_id": self.cont_seq, "effect": {"kind": "extern", "externName": ext["name"], "args": named}}
-            elif kind == "let_call":
-                tool = self.kernel.tools[stmt["toolName"]]
-                op = next(o for o in tool["opDecls"] if o["name"] == stmt["opName"])
-                named = {op["params"][i]["name"]: eval_expr(stmt["args"][i], ev, self.kernel.tunable_overrides) for i in range(min(len(op["params"]), len(stmt["args"])))}
-                if tool["effect"] == "ExternalIrreversible":
-                    self.outbox_seq += 1
-                    idem = f"{self.kernel.ir['name']}:{self.actor['name']}:{self.entity_key}:{self.env.envelope_id}:{self.outbox_seq}"
-                    self.outbox.append({"kind": "irreversible_tool", "idempotency_key": idem, "tool": tool["name"], "op": op["name"], "args": named})
-                else:
+                        self.locals[tgt] = val
+                elif kind == "let_judge":
+                    evidence = [eval_expr(a, ev, self.kernel.tunable_overrides) for a in stmt["args"]]
                     self.cont_seq += 1
-                    self.pending_var = stmt.get("varName")
-                    return {"outcome": "need_effect", "continuation_id": self.cont_seq, "effect": {"kind": "tool", "tool": tool["name"], "op": op["name"], "args": named}}
-            elif kind == "append_memory":
-                entry = str(eval_expr(stmt["entryExpr"], ev, self.kernel.tunable_overrides))
-                self.outbox.append({"kind": "append_memory", "memory": stmt["memoryName"], "entry": entry})
-            elif kind == "emit":
-                mdecl = self.kernel.messages[stmt["msgType"]]
-                payload = {mdecl["fields"][i]["name"]: eval_expr(stmt["args"][i], ev, self.kernel.tunable_overrides) for i in range(min(len(mdecl["fields"]), len(stmt["args"])))}
-                for tgt in stmt["targets"]:
-                    self.outbox.append({"kind": "emit", "target": tgt, "msg_type": stmt["msgType"], "payload": copy.deepcopy(payload)})
-            elif kind == "request_approval":
-                roles = eval_expr(stmt["rolesExpr"], ev, self.kernel.tunable_overrides)
-                bhash = str(eval_expr(stmt["payloadHashExpr"], ev, self.kernel.tunable_overrides))
-                for r in (roles if isinstance(roles, (set, list)) else [roles]):
-                    self.outbox.append({"kind": "request_approval", "role": str(r), "bound_hash": bhash})
-            elif kind == "escalate":
-                self.outbox.append({"kind": "escalate", "role": stmt["roleName"], "reason": stmt["reason"]})
-            elif kind == "if":
-                branch = stmt["thenBranch"] if _to_bool(eval_expr(stmt["condition"], ev, self.kernel.tunable_overrides)) else stmt["elseBranch"]
-                if branch:
-                    self.frames.append((branch, 0))
+                    self.pending_cont_id = self.cont_seq
+                    self.pending_var = stmt["varName"]
+                    return {"outcome": "need_effect", "continuation_id": self.cont_seq, "effect": {"kind": "judge", "judgeName": stmt["judgeName"], "evidence": evidence}}
+                elif kind == "let_decide":
+                    dec = self.kernel.decisions[stmt["decisionName"]]
+                    d_env = {dec["params"][i]["name"]: eval_expr(stmt["args"][i], ev, self.kernel.tunable_overrides) for i in range(min(len(dec["params"]), len(stmt["args"])))}
+                    self.locals[stmt["varName"]] = eval_decision(dec, d_env, self.kernel.decisions, self.kernel.tunable_overrides)
+                elif kind == "let_extern":
+                    ext = self.kernel.externs[stmt["externName"]]
+                    named = {ext["params"][i]["name"]: eval_expr(stmt["args"][i], ev, self.kernel.tunable_overrides) for i in range(min(len(ext["params"]), len(stmt["args"])))}
+                    self.cont_seq += 1
+                    self.pending_cont_id = self.cont_seq
+                    self.pending_var = stmt["varName"]
+                    self.pending_extern = (ext, named)
+                    return {"outcome": "need_effect", "continuation_id": self.cont_seq, "effect": {"kind": "extern", "externName": ext["name"], "args": named}}
+                elif kind == "let_call":
+                    tool = self.kernel.tools[stmt["toolName"]]
+                    op = next(o for o in tool["opDecls"] if o["name"] == stmt["opName"])
+                    named = {op["params"][i]["name"]: eval_expr(stmt["args"][i], ev, self.kernel.tunable_overrides) for i in range(min(len(op["params"]), len(stmt["args"])))}
+                    if tool["effect"] == "ExternalIrreversible":
+                        self.outbox_seq += 1
+                        idem = f"{_escape_idem(self.kernel.ir['name'])}:{_escape_idem(self.actor['name'])}:{_escape_idem(self.entity_key)}:{_escape_idem(self.env.envelope_id)}:{self.outbox_seq}"
+                        self.outbox.append({"kind": "irreversible_tool", "idempotency_key": idem, "tool": tool["name"], "op": op["name"], "args": named})
+                    else:
+                        self.cont_seq += 1
+                        self.pending_cont_id = self.cont_seq
+                        self.pending_var = stmt.get("varName")
+                        return {"outcome": "need_effect", "continuation_id": self.cont_seq, "effect": {"kind": "tool", "tool": tool["name"], "op": op["name"], "args": named}}
+                elif kind == "append_memory":
+                    entry = str(eval_expr(stmt["entryExpr"], ev, self.kernel.tunable_overrides))
+                    self.outbox.append({"kind": "append_memory", "memory": stmt["memoryName"], "entry": entry})
+                elif kind == "emit":
+                    mdecl = self.kernel.messages[stmt["msgType"]]
+                    payload = {mdecl["fields"][i]["name"]: eval_expr(stmt["args"][i], ev, self.kernel.tunable_overrides) for i in range(min(len(mdecl["fields"]), len(stmt["args"])))}
+                    for tgt in stmt["targets"]:
+                        self.outbox.append({"kind": "emit", "target": tgt, "msg_type": stmt["msgType"], "payload": copy.deepcopy(payload)})
+                elif kind == "request_approval":
+                    roles = eval_expr(stmt["rolesExpr"], ev, self.kernel.tunable_overrides)
+                    bhash = str(eval_expr(stmt["payloadHashExpr"], ev, self.kernel.tunable_overrides))
+                    for r in (roles if isinstance(roles, (set, list)) else [roles]):
+                        self.outbox.append({"kind": "request_approval", "role": str(r), "bound_hash": bhash})
+                elif kind == "escalate":
+                    self.outbox.append({"kind": "escalate", "role": stmt["roleName"], "reason": stmt["reason"]})
+                elif kind == "if":
+                    branch = stmt["thenBranch"] if _to_bool(eval_expr(stmt["condition"], ev, self.kernel.tunable_overrides)) else stmt["elseBranch"]
+                    if branch:
+                        self.frames.append((branch, 0))
+        except (ValueError, TypeError) as exc:
+            self.terminal = {"outcome": "contract_violation", "code": "EVAL_ERROR", "detail": str(exc)}
+            return self.terminal
 
         violated = self.kernel.check_local_invariants(self.actor["name"], self.draft)
         if violated is not None:
@@ -366,8 +411,9 @@ class TurnSession:
         return self.terminal
 
     def resume(self, continuation_id: int, value: Any) -> dict[str, Any]:
-        if continuation_id != self.cont_seq:
-            raise ValueError("Continuation mismatch")
+        if self.pending_cont_id != continuation_id:
+            raise ValueError(f"Continuation mismatch: expected {self.pending_cont_id}, got {continuation_id}")
+        self.pending_cont_id = None
         if self.pending_extern is not None:
             ext, args = self.pending_extern
             self.pending_extern = None

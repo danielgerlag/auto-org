@@ -148,24 +148,30 @@ def run_web_app() -> None:
             self._json(404, {"error": "not found"})
 
         def do_POST(self) -> None:
-            length = int(self.headers.get("Content-Length", "0"))
-            body = json.loads(self.rfile.read(length) or b"{}")
-            if self.path == "/api/talk":
-                with talk_lock:
-                    state["seq"] += 1
-                    eid = f"E-{state['seq']}"
-                    target = (body.get("target_agent") or "Random").strip()
-                    msg: UserPrompt = {"event_id": eid, "target_agent": target, "text": body.get("text", "")}
-                    state["engine"].submit_external(eid, "User", SocialGraphNames.Actors.SocialRouterActor, "UserPrompt", dict(msg))
-                    turns = [e["payload"] for e in state["engine"].get_external_outputs(eid)]
-                return self._json(200, {"event_id": eid, "runtime": "LangGraph (Python 3.12)", "turns": turns})
-            if self.path == "/api/reset":
-                with talk_lock:
-                    if DATA_DIR.exists():
-                        shutil.rmtree(DATA_DIR)
-                    state["engine"] = create_engine(on_out=broadcast)
-                return self._json(200, {"reset": True})
-            self._json(404, {"error": "not found"})
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length) or b"{}")
+            except (ValueError, json.JSONDecodeError) as exc:
+                return self._json(400, {"error": f"Invalid JSON payload: {exc}"})
+            try:
+                if self.path == "/api/talk":
+                    with talk_lock:
+                        state["seq"] += 1
+                        eid = f"E-{state['seq']}"
+                        target = (body.get("target_agent") or "Random").strip()
+                        msg: UserPrompt = {"event_id": eid, "target_agent": target, "text": body.get("text", "")}
+                        state["engine"].submit_external(eid, "User", SocialGraphNames.Actors.SocialRouterActor, "UserPrompt", dict(msg))
+                        turns = [e["payload"] for e in state["engine"].get_external_outputs(eid)]
+                    return self._json(200, {"event_id": eid, "runtime": "LangGraph (Python 3.12)", "turns": turns})
+                if self.path == "/api/reset":
+                    with talk_lock:
+                        if DATA_DIR.exists():
+                            shutil.rmtree(DATA_DIR)
+                        state["engine"] = create_engine(on_out=broadcast)
+                    return self._json(200, {"reset": True})
+                self._json(404, {"error": "not found"})
+            except Exception as exc:
+                self._json(500, {"error": str(exc)})
 
     server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
     print(f"SocialGraph Web App (LangGraph Python 3.12) running at http://localhost:{port} (Ctrl+C to stop)", flush=True)

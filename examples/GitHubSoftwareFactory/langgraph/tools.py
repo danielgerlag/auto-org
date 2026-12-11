@@ -104,9 +104,11 @@ def build_github_factory_tools(pool: RepoClonePool) -> tuple[dict[str, Any], lis
             if idem in executed:
                 return executed[idem]
             body = f"{args['comment']}\n\n_(Runtime: `{pool.runtime_tag}` | IdempotencyKey: `{idem}`)_"
-            _run(["gh", "issue", "edit", str(num), "--repo", pool.repo_slug, "--add-label", label], Path.cwd())
-            _, url, err = _run(["gh", "issue", "comment", str(num), "--repo", pool.repo_slug, "--body", body], Path.cwd())
-            res = f"Labeled #{num} [{label}] -> {url}" if url else f"Labeled #{num} [{label}] ({err})"
+            edit_rc, _, edit_err = _run(["gh", "issue", "edit", str(num), "--repo", pool.repo_slug, "--add-label", label], Path.cwd())
+            cmt_rc, url, cmt_err = _run(["gh", "issue", "comment", str(num), "--repo", pool.repo_slug, "--body", body], Path.cwd())
+            if edit_rc != 0 or cmt_rc != 0:
+                raise RuntimeError(f"GitHub label/comment failed for #{num}: edit=({edit_rc}:{edit_err}) comment=({cmt_rc}:{cmt_err})")
+            res = f"Labeled #{num} [{label}] -> {url}"
             executed[idem] = res
             return res
 

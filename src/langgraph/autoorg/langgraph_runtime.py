@@ -31,25 +31,28 @@ class CapabilityStoreProxy:
 
     def read_canonical(self, caller: str, group_names: list[str], store_name: str) -> list[str]:
         self._assert_perm(caller, group_names, store_name, "read")
-        items = self._store.search(("shared", store_name))
+        items = self._store.search(("shared", store_name), limit=1000)
         return [it.value["entry"] for it in items]
 
     def propose(self, caller: str, group_names: list[str], store_name: str, entry: str) -> None:
         self._assert_perm(caller, group_names, store_name, "propose")
-        key = f"prop_{len(self._store.search(('staging', store_name))) + 1}"
+        import uuid
+        key = f"prop_{uuid.uuid4().hex}"
         self._store.put(("staging", store_name), key, {"proposed_by": caller, "entry": entry})
 
     def append_direct(self, caller: str, group_names: list[str], store_name: str, entry: str) -> None:
         self._assert_perm(caller, group_names, store_name, "append")
-        key = f"log_{len(self._store.search(('shared', store_name))) + 1}"
+        import uuid
+        key = f"log_{uuid.uuid4().hex}"
         self._store.put(("shared", store_name), key, {"by": caller, "entry": entry})
 
 
-class OrgGraphState(TypedDict):
+class OrgGraphState(TypedDict, total=False):
     correlation_id: str
     queue: list[dict[str, Any]]
     actor_states: dict[str, dict[str, Any]]
     processed_ids: dict[str, list[str]]
+    stashed_envelopes: dict[str, list[dict[str, Any]]]
     external_outputs: list[dict[str, Any]]
     pending_approval: dict[str, Any] | None
 
@@ -81,6 +84,7 @@ def materialize_langgraph_org(
         queue = list(state["queue"])
         actor_states = {k: dict(v) for k, v in state["actor_states"].items()}
         processed_ids = {k: list(v) for k, v in state["processed_ids"].items()}
+        stashed_map = {k: list(v) for k, v in state.get("stashed_envelopes", {}).items()}
         ext_out = list(state["external_outputs"])
         pending_approval = None
 
@@ -109,12 +113,33 @@ def materialize_langgraph_org(
                 state_key = f"{target}:{ekey}"
 
                 if state_key in actor_states:
+                    restored_stash = [
+                        OrgEnvelope(
+                            envelope_id=u["envelope_id"],
+                            correlation_id=state["correlation_id"],
+                            sender=u["sender"],
+                            target=u["target"],
+                            msg_type=u["msg_type"],
+                            payload=u["payload"],
+                        )
+                        for u in stashed_map.get(state_key, [])
+                    ]
                     inst = ActorInstanceState(
                         fields=dict(actor_states[state_key]),
                         processed_envelope_ids=set(processed_ids.get(state_key, [])),
+                        stashed_envelopes=restored_stash,
                     )
                 else:
                     inst = kernel.create_initial_state(target)
+                    for u in stashed_map.get(state_key, []):
+                        inst.stashed_envelopes.append(OrgEnvelope(
+                            envelope_id=u["envelope_id"],
+                            correlation_id=state["correlation_id"],
+                            sender=u["sender"],
+                            target=u["target"],
+                            msg_type=u["msg_type"],
+                            payload=u["payload"],
+                        ))
 
                 env = OrgEnvelope(
                     envelope_id=raw_env["envelope_id"],
@@ -139,6 +164,16 @@ def materialize_langgraph_org(
                 if step["outcome"] == "committed":
                     actor_states[state_key] = step["state"].fields
                     processed_ids[state_key] = list(step["state"].processed_envelope_ids)
+                    stashed_map[state_key] = [
+                        {
+                            "envelope_id": u.envelope_id,
+                            "sender": u.sender,
+                            "target": u.target,
+                            "msg_type": u.msg_type,
+                            "payload": u.payload,
+                        }
+                        for u in step["state"].stashed_envelopes
+                    ]
                     for ob in step["outbox"]:
                         if ob["kind"] == "irreversible_tool":
                             tool_fn(ob["tool"], ob["op"], ob["args"], ob["idempotency_key"])
@@ -160,13 +195,33 @@ def materialize_langgraph_org(
                                 "role": ob["role"],
                                 "bound_hash": ob["bound_hash"],
                             }
+                    for unstashed in step.get("unstashed", []):
+                        queue.append({
+                            "envelope_id": unstashed.envelope_id,
+                            "sender": unstashed.sender,
+                            "target": unstashed.target,
+                            "msg_type": unstashed.msg_type,
+                            "payload": unstashed.payload,
+                        })
                     if pending_approval is not None:
                         break
+                elif step["outcome"] == "stashed":
+                    stashed_map[state_key] = [
+                        {
+                            "envelope_id": u.envelope_id,
+                            "sender": u.sender,
+                            "target": u.target,
+                            "msg_type": u.msg_type,
+                            "payload": u.payload,
+                        }
+                        for u in step["state"].stashed_envelopes
+                    ]
 
         return {
             "queue": queue,
             "actor_states": actor_states,
             "processed_ids": processed_ids,
+            "stashed_envelopes": stashed_map,
             "external_outputs": ext_out,
             "pending_approval": pending_approval,
         }

@@ -104,25 +104,31 @@ def run_web_app() -> None:
             self._json(404, {"error": "not found"})
 
         def do_POST(self) -> None:
-            length = int(self.headers.get("Content-Length", "0"))
-            body = json.loads(self.rfile.read(length) or b"{}")
-            if self.path == "/api/chat":
-                with lock:
-                    state["turn"] += 1
-                    sid = (body.get("session_id") or "S1").strip()
-                    tid = f"{sid}-T{state['turn']}"
-                    reply, blocked = dispatch_turn(state["engine"], sid, tid, body.get("text", ""))
-                return self._json(200, {
-                    "turn_id": tid, "session_id": sid, "reply": reply,
-                    "blocked": blocked, "runtime": "LangGraph (Python 3.12)",
-                })
-            if self.path == "/api/reset":
-                with lock:
-                    if DATA_DIR.exists():
-                        shutil.rmtree(DATA_DIR)
-                    state["engine"] = create_engine()
-                return self._json(200, {"reset": True})
-            self._json(404, {"error": "not found"})
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length) or b"{}")
+            except (ValueError, json.JSONDecodeError) as exc:
+                return self._json(400, {"error": f"Invalid JSON payload: {exc}"})
+            try:
+                if self.path == "/api/chat":
+                    with lock:
+                        state["turn"] += 1
+                        sid = (body.get("session_id") or "S1").strip()
+                        tid = f"{sid}-T{state['turn']}"
+                        reply, blocked = dispatch_turn(state["engine"], sid, tid, body.get("text", ""))
+                    return self._json(200, {
+                        "turn_id": tid, "session_id": sid, "reply": reply,
+                        "blocked": blocked, "runtime": "LangGraph (Python 3.12)",
+                    })
+                if self.path == "/api/reset":
+                    with lock:
+                        if DATA_DIR.exists():
+                            shutil.rmtree(DATA_DIR)
+                        state["engine"] = create_engine()
+                    return self._json(200, {"reset": True})
+                self._json(404, {"error": "not found"})
+            except Exception as exc:
+                self._json(500, {"error": str(exc)})
 
     server = ThreadingHTTPServer(("0.0.0.0", port), ChatHandler)
     print(f"RememberingChatBot Web App (LangGraph Python 3.12) running at http://localhost:{port} (Ctrl+C to stop)", flush=True)

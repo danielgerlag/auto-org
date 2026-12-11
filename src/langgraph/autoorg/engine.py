@@ -12,6 +12,8 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import threading
+import uuid
 from typing import Any, Callable, TypedDict
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, StateGraph
@@ -33,7 +35,8 @@ from .memory_backends import ScopedMemoryBroker
 class _OuterOrgState(TypedDict):
     correlation_id: str
     queue: list[dict[str, Any]]
-    pending_approval: dict[str, Any] | None
+    pending_approvals: list[dict[str, Any]]
+    actor_snapshots: dict[str, dict[str, Any]]
 
 
 class AutoOrgLangGraphEngine:
@@ -45,6 +48,7 @@ class AutoOrgLangGraphEngine:
         approval_handler: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
         externs: dict[str, Callable[[dict[str, Any]], Any]] | None = None,
         on_external_output: Callable[[dict[str, Any]], None] | None = None,
+        checkpointer: Any = None,
     ):
         self.bundle = bundle
         self.ir = bundle["ir"]
@@ -89,6 +93,8 @@ class AutoOrgLangGraphEngine:
         self.external_outputs: list[dict[str, Any]] = []
         self.escalations: list[str] = []
         self.actor_states: dict[str, dict[str, ActorInstanceState]] = {a["name"]: {} for a in self.ir["actors"]}
+        self._actor_locks: dict[str, threading.Lock] = {}
+        self._actor_locks_guard = threading.Lock()
 
         model_tiers = self.bindings.get("models", {}).get("tiers", {})
         decision_tiers = self.bindings.get("judges", {}).get("decision_tiers", {})
@@ -104,7 +110,7 @@ class AutoOrgLangGraphEngine:
             record_flight=self._record_flight,
         )
 
-        self._checkpointer = MemorySaver()
+        self._checkpointer = checkpointer if checkpointer is not None else MemorySaver()
         self._outer_graph = self._build_outer_langgraph()
 
     @classmethod
@@ -116,6 +122,7 @@ class AutoOrgLangGraphEngine:
         approval_handler: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
         externs: dict[str, Callable[[dict[str, Any]], Any]] | None = None,
         on_external_output: Callable[[dict[str, Any]], None] | None = None,
+        checkpointer: Any = None,
     ) -> AutoOrgLangGraphEngine:
         bundle = json.loads(Path(bundle_path).read_text(encoding="utf-8"))
         return cls(
@@ -125,6 +132,7 @@ class AutoOrgLangGraphEngine:
             approval_handler=approval_handler,
             externs=externs,
             on_external_output=on_external_output,
+            checkpointer=checkpointer,
         )
 
     def _record_flight(self, corr_id: str, principal: str, kind: str, detail: str) -> None:
@@ -144,11 +152,60 @@ class AutoOrgLangGraphEngine:
         st = self.actor_states.get(actor_name, {}).get(key)
         return dict(st.fields) if st is not None else None
 
+    def _lock_for_actor(self, actor_name: str, key: str) -> threading.Lock:
+        lk_key = f"{actor_name}::{key}"
+        with self._actor_locks_guard:
+            return self._actor_locks.setdefault(lk_key, threading.Lock())
+
+    @staticmethod
+    def _serialize_actor_state(st: ActorInstanceState) -> dict[str, Any]:
+        fields = {k: ({"__set__": sorted(v)} if isinstance(v, set) else v) for k, v in st.fields.items()}
+        stashed = [
+            {
+                "envelope_id": e.envelope_id,
+                "correlation_id": e.correlation_id,
+                "sender": e.sender,
+                "target": e.target,
+                "msg_type": e.msg_type,
+                "payload": e.payload,
+            }
+            for e in st.stashed_envelopes
+        ]
+        return {
+            "fields": fields,
+            "processed_ids": sorted(st.processed_envelope_ids),
+            "stashed": stashed,
+        }
+
+    @staticmethod
+    def _deserialize_actor_state(snap: dict[str, Any]) -> ActorInstanceState:
+        fields = {
+            k: (set(v["__set__"]) if isinstance(v, dict) and "__set__" in v else v)
+            for k, v in snap.get("fields", {}).items()
+        }
+        stashed = [
+            OrgEnvelope(
+                envelope_id=e["envelope_id"],
+                correlation_id=e["correlation_id"],
+                sender=e["sender"],
+                target=e["target"],
+                msg_type=e["msg_type"],
+                payload=e["payload"],
+            )
+            for e in snap.get("stashed", [])
+        ]
+        return ActorInstanceState(
+            fields=fields,
+            processed_envelope_ids=set(snap.get("processed_ids", [])),
+            stashed_envelopes=stashed,
+        )
+
     def _build_outer_langgraph(self):
         def dispatch_node(state: dict[str, Any]) -> dict[str, Any]:
             corr_id = state["correlation_id"]
             queue = list(state["queue"])
-            pending_approval = None
+            pending_approvals = list(state.get("pending_approvals") or [])
+            actor_snapshots = dict(state.get("actor_snapshots") or {})
 
             while queue:
                 raw = queue.pop(0)
@@ -179,96 +236,110 @@ class AutoOrgLangGraphEngine:
                 if target in self.kernel.actors:
                     actor = self.kernel.actors[target]
                     key_field = actor["keyBy"]["name"] if actor.get("keyBy") else None
-                    ekey = str(raw["payload"].get(key_field, corr_id)) if key_field else corr_id
-                    st = self.actor_states[target].get(ekey) or self.kernel.create_initial_state(target)
+                    ekey = str(raw["payload"].get(key_field, corr_id)) if key_field else "__singleton__"
+                    snap_key = f"{target}::{ekey}"
 
-                    env = OrgEnvelope(
-                        envelope_id=raw["envelope_id"],
-                        correlation_id=corr_id,
-                        sender=raw["sender"],
-                        target=target,
-                        msg_type=raw["msg_type"],
-                        payload=raw["payload"],
-                    )
-                    sess = self.kernel.begin_turn(target, ekey, st, env)
-                    step = sess.advance()
-                    while step["outcome"] == "need_effect":
-                        eff = step["effect"]
-                        if eff["kind"] == "judge":
-                            jdecl = self.kernel.judges[eff["judgeName"]]
-                            jval, jsumm, jms = self.judge_driver.evaluate(jdecl, eff["evidence"])
-                            self._record_flight(corr_id, f"Judge:{jdecl['name']}", "JUDGE_EVAL", f"{jsumm} [{jms}ms]")
-                            val = jval
-                        elif eff["kind"] == "tool":
-                            ctx = {"correlation_id": corr_id, "caller_principal": target, "idempotency_key": None}
-                            val = self.tools[eff["tool"]](eff["op"], ctx, eff["args"])
-                            self._record_flight(corr_id, f"Tool:{eff['tool']}.{eff['op']}", "ACTOR_TOOL_CALL", f"caller={target} => {val}")
-                        elif eff["kind"] == "extern":
-                            val = self.externs[eff["externName"]](eff["args"])
-                            self._record_flight(corr_id, f"Extern:{eff['externName']}", "ACTOR_EXTERN_CALL", f"caller={target} => {val}")
-                        else:
-                            raise ValueError(f"Unsupported pre-commit effect {eff}")
-                        step = sess.resume(step["continuation_id"], val)
+                    with self._lock_for_actor(target, ekey):
+                        st = self.actor_states[target].get(ekey)
+                        if st is None and snap_key in actor_snapshots:
+                            st = self._deserialize_actor_state(actor_snapshots[snap_key])
+                        if st is None:
+                            st = self.kernel.create_initial_state(target)
 
-                    if step["outcome"] == "committed":
-                        self.actor_states[target][ekey] = step["state"]
-                        self._record_flight(corr_id, f"{target}[{ekey}]", "ACTOR_TURN", f"on {raw['msg_type']} from {raw['sender']}")
-                        for ob in step["outbox"]:
-                            if ob["kind"] == "irreversible_tool":
-                                ctx = {"correlation_id": corr_id, "caller_principal": target, "idempotency_key": ob["idempotency_key"]}
-                                res = self.tools[ob["tool"]](ob["op"], ctx, ob["args"])
-                                self._record_flight(corr_id, f"Tool:{ob['tool']}.{ob['op']}", "OUTBOX_IRREVERSIBLE_CALL", f"idem={ob['idempotency_key']} => {res}")
-                            elif ob["kind"] == "append_memory":
-                                self.memory.append_direct(target, actor["memoryGroups"], ob["memory"], ob["entry"])
-                                self._record_flight(corr_id, f"Memory:{ob['memory']}", "MEMORY_APPEND", ob["entry"])
-                            elif ob["kind"] == "emit":
+                        env = OrgEnvelope(
+                            envelope_id=raw["envelope_id"],
+                            correlation_id=corr_id,
+                            sender=raw["sender"],
+                            target=target,
+                            msg_type=raw["msg_type"],
+                            payload=raw["payload"],
+                        )
+                        sess = self.kernel.begin_turn(target, ekey, st, env)
+                        step = sess.advance()
+                        while step["outcome"] == "need_effect":
+                            eff = step["effect"]
+                            if eff["kind"] == "judge":
+                                jdecl = self.kernel.judges[eff["judgeName"]]
+                                jval, jsumm, jms = self.judge_driver.evaluate(jdecl, eff["evidence"])
+                                self._record_flight(corr_id, f"Judge:{jdecl['name']}", "JUDGE_EVAL", f"{jsumm} [{jms}ms]")
+                                val = jval
+                            elif eff["kind"] == "tool":
+                                ctx = {"correlation_id": corr_id, "caller_principal": target, "idempotency_key": None}
+                                val = self.tools[eff["tool"]](eff["op"], ctx, eff["args"])
+                                self._record_flight(corr_id, f"Tool:{eff['tool']}.{eff['op']}", "ACTOR_TOOL_CALL", f"caller={target} => {val}")
+                            elif eff["kind"] == "extern":
+                                val = self.externs[eff["externName"]](eff["args"])
+                                self._record_flight(corr_id, f"Extern:{eff['externName']}", "ACTOR_EXTERN_CALL", f"caller={target} => {val}")
+                            else:
+                                raise ValueError(f"Unsupported pre-commit effect {eff}")
+                            step = sess.resume(step["continuation_id"], val)
+
+                        if step["outcome"] == "committed":
+                            self.actor_states[target][ekey] = step["state"]
+                            actor_snapshots[snap_key] = self._serialize_actor_state(step["state"])
+                            self._record_flight(corr_id, f"{target}[{ekey}]", "ACTOR_TURN", f"on {raw['msg_type']} from {raw['sender']}")
+                            for ob in step["outbox"]:
+                                if ob["kind"] == "irreversible_tool":
+                                    ctx = {"correlation_id": corr_id, "caller_principal": target, "idempotency_key": ob["idempotency_key"]}
+                                    res = self.tools[ob["tool"]](ob["op"], ctx, ob["args"])
+                                    self._record_flight(corr_id, f"Tool:{ob['tool']}.{ob['op']}", "OUTBOX_IRREVERSIBLE_CALL", f"idem={ob['idempotency_key']} => {res}")
+                                elif ob["kind"] == "append_memory":
+                                    self.memory.append_direct(target, actor["memoryGroups"], ob["memory"], ob["entry"])
+                                    self._record_flight(corr_id, f"Memory:{ob['memory']}", "MEMORY_APPEND", ob["entry"])
+                                elif ob["kind"] == "emit":
+                                    queue.append({
+                                        "envelope_id": f"lg_act_{corr_id}_{uuid.uuid4().hex[:8]}",
+                                        "sender": target,
+                                        "target": ob["target"],
+                                        "msg_type": ob["msg_type"],
+                                        "payload": ob["payload"],
+                                    })
+                                elif ob["kind"] == "escalate":
+                                    self.escalations.append(f"{ob['role']}:{ekey}:{ob['reason']}")
+                                    self._record_flight(corr_id, f"Escalate:{ob['role']}", "ESCALATED", ob["reason"])
+                                elif ob["kind"] == "request_approval":
+                                    self._record_flight(corr_id, f"HumanGate:{ob['role']}", "APPROVAL_REQUESTED", f"actor={target}[{ekey}] hash={ob['bound_hash']}")
+                                    pending_approvals.append({
+                                        "correlation_id": corr_id,
+                                        "actor": target,
+                                        "key": ekey,
+                                        "key_field": key_field or "task_id",
+                                        "role": ob["role"],
+                                        "bound_hash": ob["bound_hash"],
+                                    })
+                            for unstashed in step.get("unstashed", []):
                                 queue.append({
-                                    "envelope_id": f"lg_act_{corr_id}_{len(self.flight_log)}_{len(queue)}",
-                                    "sender": target,
-                                    "target": ob["target"],
-                                    "msg_type": ob["msg_type"],
-                                    "payload": ob["payload"],
+                                    "envelope_id": unstashed.envelope_id,
+                                    "sender": unstashed.sender,
+                                    "target": unstashed.target,
+                                    "msg_type": unstashed.msg_type,
+                                    "payload": unstashed.payload,
                                 })
-                            elif ob["kind"] == "escalate":
-                                self.escalations.append(f"{ob['role']}:{ekey}:{ob['reason']}")
-                                self._record_flight(corr_id, f"Escalate:{ob['role']}", "ESCALATED", ob["reason"])
-                            elif ob["kind"] == "request_approval":
-                                self._record_flight(corr_id, f"HumanGate:{ob['role']}", "APPROVAL_REQUESTED", f"actor={target}[{ekey}] hash={ob['bound_hash']}")
-                                pending_approval = {
-                                    "correlation_id": corr_id,
-                                    "actor": target,
-                                    "key": ekey,
-                                    "key_field": key_field or "task_id",
-                                    "role": ob["role"],
-                                    "bound_hash": ob["bound_hash"],
-                                }
-                        for unstashed in step.get("unstashed", []):
-                            queue.append({
-                                "envelope_id": unstashed.envelope_id,
-                                "sender": unstashed.sender,
-                                "target": unstashed.target,
-                                "msg_type": unstashed.msg_type,
-                                "payload": unstashed.payload,
-                            })
-                        if pending_approval is not None:
-                            break
-                    elif step["outcome"] == "stashed":
-                        self.actor_states[target][ekey] = step["state"]
-                    elif step["outcome"] == "guard_blocked":
-                        self._record_flight(corr_id, f"{target}[{ekey}]", "ACTOR_GUARD_BLOCK", f"on {raw['msg_type']}")
-                    elif step["outcome"] == "duplicate":
-                        self._record_flight(corr_id, f"{target}[{ekey}]", "DUPLICATE_IGNORED", f"env={raw['envelope_id']}")
+                            if pending_approvals:
+                                break
+                        elif step["outcome"] == "stashed":
+                            self.actor_states[target][ekey] = step["state"]
+                            actor_snapshots[snap_key] = self._serialize_actor_state(step["state"])
+                        elif step["outcome"] == "guard_blocked":
+                            self._record_flight(corr_id, f"{target}[{ekey}]", "ACTOR_GUARD_BLOCK", f"on {raw['msg_type']}")
+                        elif step["outcome"] == "duplicate":
+                            self._record_flight(corr_id, f"{target}[{ekey}]", "DUPLICATE_IGNORED", f"env={raw['envelope_id']}")
+                        elif step["outcome"] == "contract_violation":
+                            detail = f"{step.get('code')}: {step.get('detail') or step.get('invariant') or step.get('extern')}"
+                            self._record_flight(corr_id, f"{target}[{ekey}]", "CONTRACT_VIOLATION", detail)
+                            raise RuntimeError(f"Org contract violation on {target}[{ekey}]: {detail}")
 
-            return {"queue": queue, "pending_approval": pending_approval}
+            return {"queue": queue, "pending_approvals": pending_approvals, "actor_snapshots": actor_snapshots}
 
         def human_gate_node(state: dict[str, Any]) -> dict[str, Any]:
-            req = state["pending_approval"]
+            pending = list(state.get("pending_approvals") or [])
+            req = pending.pop(0)
             decision = interrupt(req)
             queue = list(state["queue"])
             if decision.get("approved"):
                 self._record_flight(req["correlation_id"], f"Role:{req['role']}", "APPROVAL_GRANTED", f"by={decision.get('principal', 'human')} reason={decision.get('reason', '')}")
                 queue.append({
-                    "envelope_id": f"lg_apr_{req['role']}_{req['bound_hash']}",
+                    "envelope_id": f"lg_apr_{req['role']}_{req['bound_hash']}_{uuid.uuid4().hex[:6]}",
                     "sender": req["role"],
                     "target": req["actor"],
                     "msg_type": "ApprovalGranted",
@@ -280,10 +351,10 @@ class AutoOrgLangGraphEngine:
                 })
             else:
                 self._record_flight(req["correlation_id"], f"Role:{req['role']}", "APPROVAL_REJECTED", decision.get("reason", "rejected"))
-            return {"queue": queue, "pending_approval": None}
+            return {"queue": queue, "pending_approvals": pending}
 
         def route(state: dict[str, Any]) -> str:
-            if state.get("pending_approval") is not None:
+            if state.get("pending_approvals"):
                 return "human_gate"
             if state.get("queue"):
                 return "dispatch"
@@ -297,6 +368,11 @@ class AutoOrgLangGraphEngine:
         gb.add_edge("human_gate", "dispatch")
         return gb.compile(checkpointer=self._checkpointer)
 
+    def resume_approval(self, correlation_id: str, decision: dict[str, Any]) -> dict[str, Any]:
+        """Resume a parked native LangGraph `interrupt()` human gate for `correlation_id`."""
+        cfg = {"configurable": {"thread_id": correlation_id}}
+        return self._outer_graph.invoke(Command(resume=decision), config=cfg)
+
     def submit_external(
         self,
         correlation_id: str,
@@ -304,19 +380,22 @@ class AutoOrgLangGraphEngine:
         target: str,
         msg_type: str,
         payload: dict[str, Any],
+        envelope_id: str | None = None,
     ) -> dict[str, Any]:
         self._record_flight(correlation_id, f"World:{external_sender}", "EXTERNAL_IN", f"{msg_type} -> {target}")
         cfg = {"configurable": {"thread_id": correlation_id}}
+        env_id = envelope_id or f"ext_{correlation_id}_{uuid.uuid4().hex[:8]}"
         result = self._outer_graph.invoke({
             "correlation_id": correlation_id,
             "queue": [{
-                "envelope_id": f"ext_{correlation_id}",
+                "envelope_id": env_id,
                 "sender": external_sender,
                 "target": target,
                 "msg_type": msg_type,
                 "payload": payload,
             }],
-            "pending_approval": None,
+            "pending_approvals": [],
+            "actor_snapshots": {},
         }, config=cfg)
 
         # If paused on a native LangGraph interrupt() and an approval_handler is provided, resolve & resume!

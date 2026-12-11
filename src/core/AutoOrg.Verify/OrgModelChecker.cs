@@ -113,7 +113,7 @@ public static class OrgModelChecker
         }
     }
 
-    public static VerificationReport Verify(OrgSpec spec, VerifyDecl verify, int maxStates = 15_000)
+    public static VerificationReport Verify(OrgSpec spec, VerifyDecl verify, int maxStates = 50_000)
     {
         var sw = System.Diagnostics.Stopwatch.StartNew();
         var actors = spec.Actors.ToDictionary(a => a.Name, StringComparer.Ordinal);
@@ -128,7 +128,13 @@ public static class OrgModelChecker
         int maxAgentSteps = verify.Bounds.TryGetValue("MaxAgentSteps", out var mas) ? Convert.ToInt32(mas[0]) : 4;
 
         var initial = BuildInitialState(spec, verify);
-        var visited = new HashSet<string>(StringComparer.Ordinal) { initial.Fingerprint() };
+        var initFp = initial.Fingerprint();
+        var visited = new HashSet<string>(StringComparer.Ordinal) { initFp };
+        var stateByFp = new Dictionary<string, (WorldState State, List<VerificationStep> Trace)>(StringComparer.Ordinal)
+        {
+            [initFp] = (initial, [])
+        };
+        var reverseAdj = new Dictionary<string, List<string>>(StringComparer.Ordinal);
         var queue = new Queue<(WorldState State, List<VerificationStep> Trace)>();
         queue.Enqueue((initial, []));
 
@@ -137,6 +143,7 @@ public static class OrgModelChecker
         while (queue.Count > 0 && visited.Count < maxStates)
         {
             var (curr, trace) = queue.Dequeue();
+            var currFp = curr.Fingerprint();
 
             // 1. Check all safety invariants (`always`) on current state
             var violatedInv = CheckAssertions(curr, verify.Invariants);
@@ -193,9 +200,10 @@ public static class OrgModelChecker
 
                     string instanceKey = ResolveActorKey(actor, env.Payload);
                     EnsureActorInstance(baseNext, actor, instanceKey);
+                    var rollbackSnapshot = baseNext.Clone();
 
                     foreach (var (afterActor, desc) in ExecuteActorStatements(
-                        baseNext, actor, instanceKey, handler.ParamName, env.Payload,
+                        baseNext, rollbackSnapshot, actor, instanceKey, handler.ParamName, env.Payload,
                         handler.Body, 0, new Dictionary<string, object?>(StringComparer.Ordinal),
                         spec, verify, decisions, judges, enums))
                     {
@@ -331,10 +339,62 @@ public static class OrgModelChecker
             {
                 transitions++;
                 var fp = ns.Fingerprint();
+                if (!reverseAdj.TryGetValue(fp, out var preds))
+                {
+                    preds = [];
+                    reverseAdj[fp] = preds;
+                }
+                preds.Add(currFp);
                 if (visited.Add(fp))
                 {
                     var nextTrace = new List<VerificationStep>(trace) { step };
+                    stateByFp[fp] = (ns, nextTrace);
                     queue.Enqueue((ns, nextTrace));
+                }
+            }
+        }
+
+        // Fail closed if state-space budget was exhausted before queue drained!
+        if (queue.Count > 0)
+        {
+            sw.Stop();
+            return new VerificationReport(verify.Name, false, visited.Count, transitions, sw.ElapsedMilliseconds,
+                $"StateLimitExceeded (maxStates={maxStates}, remaining={queue.Count})", "StateLimitExceeded", null);
+        }
+
+        // Exact temporal liveness reachability check: catches livelocks & non-quiescent cycles too!
+        if (verify.Temporals.Count > 0)
+        {
+            foreach (var temp in verify.Temporals)
+            {
+                var canReachGood = new HashSet<string>(StringComparer.Ordinal);
+                var revQ = new Queue<string>();
+                foreach (var (fp, entry) in stateByFp)
+                {
+                    if (CheckAssertions(entry.State, [temp]) is null)
+                    {
+                        canReachGood.Add(fp);
+                        revQ.Enqueue(fp);
+                    }
+                }
+                while (revQ.Count > 0)
+                {
+                    var goodFp = revQ.Dequeue();
+                    if (!reverseAdj.TryGetValue(goodFp, out var preds)) continue;
+                    foreach (var p in preds)
+                    {
+                        if (canReachGood.Add(p))
+                            revQ.Enqueue(p);
+                    }
+                }
+                foreach (var (fp, entry) in stateByFp)
+                {
+                    if (entry.State.FiredWorldInputs.Count > 0 && !canReachGood.Contains(fp))
+                    {
+                        sw.Stop();
+                        return new VerificationReport(verify.Name, false, visited.Count, transitions, sw.ElapsedMilliseconds,
+                            temp.Name, "TemporalLiveness", entry.Trace);
+                    }
                 }
             }
         }
@@ -345,6 +405,7 @@ public static class OrgModelChecker
 
     private static IEnumerable<(WorldState State, string Note)> ExecuteActorStatements(
         WorldState state,
+        WorldState rollbackState,
         ActorDecl actor,
         string key,
         string msgParamName,
@@ -373,23 +434,24 @@ public static class OrgModelChecker
             case RequireStmt req:
                 if (!ExprEvaluator.ToBool(ExprEvaluator.Evaluate(req.Condition, evalEnv)))
                 {
-                    yield return (state, " [guard-blocked]");
+                    // Transactional rollback: discard any draft mutations made before failed `require`!
+                    yield return (rollbackState.Clone(), " [guard-blocked]");
                     yield break;
                 }
-                foreach (var r in ExecuteActorStatements(state, actor, key, msgParamName, msgPayload, stmts, idx + 1, locals, spec, verify, decisions, judges, enums))
+                foreach (var r in ExecuteActorStatements(state, rollbackState, actor, key, msgParamName, msgPayload, stmts, idx + 1, locals, spec, verify, decisions, judges, enums))
                     yield return r;
                 break;
 
             case StashUntilStmt su:
                 if (!ExprEvaluator.ToBool(ExprEvaluator.Evaluate(su.Condition, evalEnv)))
                 {
-                    // Re-enqueue at back of mailbox (models Akka/Orleans stash replay once state advances!)
-                    var reQueued = state.Clone();
+                    // Transactional rollback + re-enqueue original envelope at back of mailbox
+                    var reQueued = rollbackState.Clone();
                     reQueued.Mailbox.Add(new MsgEnvelope("*", actor.Name, actor.Handlers.First(h => h.ParamName == msgParamName).MsgType, new Dictionary<string, object?>(msgPayload, StringComparer.Ordinal)));
                     yield return (reQueued, " [stashed]");
                     yield break;
                 }
-                foreach (var r in ExecuteActorStatements(state, actor, key, msgParamName, msgPayload, stmts, idx + 1, locals, spec, verify, decisions, judges, enums))
+                foreach (var r in ExecuteActorStatements(state, rollbackState, actor, key, msgParamName, msgPayload, stmts, idx + 1, locals, spec, verify, decisions, judges, enums))
                     yield return r;
                 break;
 
@@ -406,7 +468,7 @@ public static class OrgModelChecker
                 {
                     locals[assign.TargetField] = val;
                 }
-                foreach (var r in ExecuteActorStatements(state, actor, key, msgParamName, msgPayload, stmts, idx + 1, locals, spec, verify, decisions, judges, enums))
+                foreach (var r in ExecuteActorStatements(state, rollbackState, actor, key, msgParamName, msgPayload, stmts, idx + 1, locals, spec, verify, decisions, judges, enums))
                     yield return r;
                 break;
 
@@ -417,7 +479,7 @@ public static class OrgModelChecker
                 {
                     var branchState = state.Clone();
                     var branchLocals = new Dictionary<string, object?>(locals, StringComparer.Ordinal) { [lj.VarName] = jOut };
-                    foreach (var (resState, note) in ExecuteActorStatements(branchState, actor, key, msgParamName, msgPayload, stmts, idx + 1, branchLocals, spec, verify, decisions, judges, enums))
+                    foreach (var (resState, note) in ExecuteActorStatements(branchState, rollbackState, actor, key, msgParamName, msgPayload, stmts, idx + 1, branchLocals, spec, verify, decisions, judges, enums))
                         yield return (resState, $" [judge:{FormatPayload(jOut)}]{note}");
                 }
                 break;
@@ -428,7 +490,7 @@ public static class OrgModelChecker
                 for (int i = 0; i < dec.Params.Count && i < ld.Args.Count; i++)
                     dEnv[dec.Params[i].Name] = ExprEvaluator.Evaluate(ld.Args[i], evalEnv);
                 locals[ld.VarName] = ExprEvaluator.EvaluateDecision(dec, dEnv, allDecisions: decisions);
-                foreach (var r in ExecuteActorStatements(state, actor, key, msgParamName, msgPayload, stmts, idx + 1, locals, spec, verify, decisions, judges, enums))
+                foreach (var r in ExecuteActorStatements(state, rollbackState, actor, key, msgParamName, msgPayload, stmts, idx + 1, locals, spec, verify, decisions, judges, enums))
                     yield return r;
                 break;
 
@@ -449,7 +511,7 @@ public static class OrgModelChecker
                     }
                     var branchState = state.Clone();
                     var branchLocals = new Dictionary<string, object?>(locals, StringComparer.Ordinal) { [le.VarName] = candidateVal };
-                    foreach (var (resState, note) in ExecuteActorStatements(branchState, actor, key, msgParamName, msgPayload, stmts, idx + 1, branchLocals, spec, verify, decisions, judges, enums))
+                    foreach (var (resState, note) in ExecuteActorStatements(branchState, rollbackState, actor, key, msgParamName, msgPayload, stmts, idx + 1, branchLocals, spec, verify, decisions, judges, enums))
                         yield return (resState, $" [extern:{le.ExternName}=>{candidateVal}]{note}");
                 }
                 break;
@@ -457,7 +519,7 @@ public static class OrgModelChecker
             case LetCallStmt lc:
                 if (lc.VarName is null)
                 {
-                    foreach (var r in ExecuteActorStatements(state, actor, key, msgParamName, msgPayload, stmts, idx + 1, locals, spec, verify, decisions, judges, enums))
+                    foreach (var r in ExecuteActorStatements(state, rollbackState, actor, key, msgParamName, msgPayload, stmts, idx + 1, locals, spec, verify, decisions, judges, enums))
                         yield return r;
                 }
                 else
@@ -470,14 +532,14 @@ public static class OrgModelChecker
                     {
                         var branchState = state.Clone();
                         var branchLocals = new Dictionary<string, object?>(locals, StringComparer.Ordinal) { [lc.VarName] = outcome };
-                        foreach (var (resState, note) in ExecuteActorStatements(branchState, actor, key, msgParamName, msgPayload, stmts, idx + 1, branchLocals, spec, verify, decisions, judges, enums))
+                        foreach (var (resState, note) in ExecuteActorStatements(branchState, rollbackState, actor, key, msgParamName, msgPayload, stmts, idx + 1, branchLocals, spec, verify, decisions, judges, enums))
                             yield return (resState, $" [{lc.OpName}=>{outcome}]{note}");
                     }
                 }
                 break;
 
             case AppendMemoryStmt:
-                foreach (var r in ExecuteActorStatements(state, actor, key, msgParamName, msgPayload, stmts, idx + 1, locals, spec, verify, decisions, judges, enums))
+                foreach (var r in ExecuteActorStatements(state, rollbackState, actor, key, msgParamName, msgPayload, stmts, idx + 1, locals, spec, verify, decisions, judges, enums))
                     yield return r;
                 break;
 
@@ -491,7 +553,7 @@ public static class OrgModelChecker
                     if (tgt != "External")
                         state.Mailbox.Add(new MsgEnvelope(actor.Name, tgt, em.MsgType, new Dictionary<string, object?>(payload, StringComparer.Ordinal)));
                 }
-                foreach (var r in ExecuteActorStatements(state, actor, key, msgParamName, msgPayload, stmts, idx + 1, locals, spec, verify, decisions, judges, enums))
+                foreach (var r in ExecuteActorStatements(state, rollbackState, actor, key, msgParamName, msgPayload, stmts, idx + 1, locals, spec, verify, decisions, judges, enums))
                     yield return r;
                 break;
 
@@ -504,13 +566,13 @@ public static class OrgModelChecker
                     var pa = new PendingApproval(actor.Name, key, rname, hashVal);
                     if (!state.Approvals.Contains(pa)) state.Approvals.Add(pa);
                 }
-                foreach (var r in ExecuteActorStatements(state, actor, key, msgParamName, msgPayload, stmts, idx + 1, locals, spec, verify, decisions, judges, enums))
+                foreach (var r in ExecuteActorStatements(state, rollbackState, actor, key, msgParamName, msgPayload, stmts, idx + 1, locals, spec, verify, decisions, judges, enums))
                     yield return r;
                 break;
 
             case EscalateStmt esc:
                 state.EscalatedKeys.Add($"{esc.RoleName}:{key}");
-                foreach (var r in ExecuteActorStatements(state, actor, key, msgParamName, msgPayload, stmts, idx + 1, locals, spec, verify, decisions, judges, enums))
+                foreach (var r in ExecuteActorStatements(state, rollbackState, actor, key, msgParamName, msgPayload, stmts, idx + 1, locals, spec, verify, decisions, judges, enums))
                     yield return r;
                 break;
 
@@ -518,22 +580,66 @@ public static class OrgModelChecker
                 var branch = ExprEvaluator.ToBool(ExprEvaluator.Evaluate(ifs.Condition, evalEnv)) ? ifs.ThenBranch : ifs.ElseBranch;
                 var combined = new List<ActorStmt>(branch);
                 combined.AddRange(stmts.Skip(idx + 1));
-                foreach (var r in ExecuteActorStatements(state, actor, key, msgParamName, msgPayload, combined, 0, locals, spec, verify, decisions, judges, enums))
+                foreach (var r in ExecuteActorStatements(state, rollbackState, actor, key, msgParamName, msgPayload, combined, 0, locals, spec, verify, decisions, judges, enums))
                     yield return r;
                 break;
         }
     }
 
+    private static List<object?> PartitionProbabilityThresholds(string questionName, IReadOnlyList<DecisionDecl> decisions)
+    {
+        var cuts = new SortedSet<double> { 0.0, 1.0 };
+        void Scan(Expr e)
+        {
+            switch (e)
+            {
+                case BinaryExpr b:
+                    if (MentionsMember(b.Left, questionName) || MentionsMember(b.Right, questionName))
+                    {
+                        AddThreshold(b.Left);
+                        AddThreshold(b.Right);
+                    }
+                    Scan(b.Left);
+                    Scan(b.Right);
+                    break;
+                case UnaryExpr u: Scan(u.Operand); break;
+                case CallExpr c: foreach (var a in c.Args) Scan(a); break;
+            }
+        }
+        void AddThreshold(Expr e)
+        {
+            if (e is LiteralExpr { Value: double d } && d is >= 0.0 and <= 1.0) cuts.Add(d);
+            else if (e is TunableExpr t) { cuts.Add(Math.Clamp(t.MinVal, 0, 1)); cuts.Add(Math.Clamp(t.DefaultVal, 0, 1)); cuts.Add(Math.Clamp(t.MaxVal, 0, 1)); }
+        }
+        static bool MentionsMember(Expr e, string name) => e switch
+        {
+            MemberExpr m => m.Member == name || MentionsMember(m.Target, name),
+            _ => false
+        };
+        foreach (var dec in decisions)
+            foreach (var r in dec.Rows)
+                Scan(r.Condition);
+
+        var sorted = cuts.ToList();
+        var samples = new List<object?>();
+        for (int i = 0; i + 1 < sorted.Count; i++)
+        {
+            var mid = Math.Round((sorted[i] + sorted[i + 1]) / 2.0, 4);
+            if (mid > sorted[i] && mid < sorted[i + 1]) samples.Add(mid);
+        }
+        return samples.Count >= 2 ? samples : [0.05, 0.50, 0.95];
+    }
+
     private static List<Dictionary<string, object?>> EnumerateJudgeEquivalenceCells(JudgeDecl judge, IReadOnlyList<DecisionDecl> decisions)
     {
-        // Collect static + tunable thresholds per question name -> partitions [0, 1] into Low (< min_t) and High (>= max_t)
+        // Collect static + tunable thresholds per question name -> partitions [0, 1] across ALL actual predicate bands!
         var dims = new List<(string Name, List<object?> Values)>();
         foreach (var q in judge.Questions)
         {
             switch (q)
             {
                 case NoulQuestion nq:
-                    dims.Add((nq.Name, [0.05, 0.95]));
+                    dims.Add((nq.Name, PartitionProbabilityThresholds(nq.Name, decisions)));
                     break;
                 case ChoiceQuestion cq:
                     var choiceCells = new List<object?>();

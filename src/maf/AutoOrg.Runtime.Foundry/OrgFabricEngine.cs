@@ -172,7 +172,8 @@ public sealed class OrgFabricEngine
     private readonly ConcurrentDictionary<string, ConcurrentDictionary<string, ActorInstanceState>> _actorStates = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _actorLocks = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _threadLocks = new(StringComparer.Ordinal);
-    private readonly ConcurrentQueue<OrgEnvelope> _workQueue = new();
+    private readonly ConcurrentDictionary<string, ConcurrentQueue<OrgEnvelope>> _correlationQueues = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, SemaphoreSlim> _correlationDrainLocks = new(StringComparer.Ordinal);
     private readonly List<FlightEvent> _flightLog = [];
     private readonly List<ExternalOutputEvent> _externalOutputs = [];
     private readonly HashSet<string> _escalations = new(StringComparer.Ordinal);
@@ -315,6 +316,9 @@ public sealed class OrgFabricEngine
         EmitSignal("flight", corrId, ev);
     }
 
+    private void EnqueueForCorrelation(OrgEnvelope env)
+        => _correlationQueues.GetOrAdd(env.CorrelationId, _ => new ConcurrentQueue<OrgEnvelope>()).Enqueue(env);
+
     public async Task SubmitExternalAsync(
         string correlationId,
         string externalSender,
@@ -335,40 +339,50 @@ public sealed class OrgFabricEngine
         EmitNodeStatus(correlationId, externalSender, "active", msgType);
         EmitPacket(correlationId, externalSender, target, msgType, "external");
         RecordFlight(correlationId, $"World:{externalSender}", "EXTERNAL_IN", $"{msgType} -> {target}");
-        _workQueue.Enqueue(env);
+        EnqueueForCorrelation(env);
         EmitNodeStatus(correlationId, externalSender, "idle");
-        await DrainUntilQuiescentAsync(ct);
+        await DrainUntilQuiescentAsync(correlationId, ct);
     }
 
-    private async Task DrainUntilQuiescentAsync(CancellationToken ct)
+    private async Task DrainUntilQuiescentAsync(string correlationId, CancellationToken ct)
     {
-        while (_workQueue.TryDequeue(out var env))
+        var drainLock = _correlationDrainLocks.GetOrAdd(correlationId, _ => new SemaphoreSlim(1, 1));
+        var queue = _correlationQueues.GetOrAdd(correlationId, _ => new ConcurrentQueue<OrgEnvelope>());
+        await drainLock.WaitAsync(ct);
+        try
         {
-            ct.ThrowIfCancellationRequested();
-            if (_actors.TryGetValue(env.Target, out var actor))
+            while (queue.TryDequeue(out var env))
             {
-                await DispatchToActorViaKernelAsync(actor, env, ct);
-            }
-            else if (_agents.TryGetValue(env.Target, out var agent))
-            {
-                await DispatchToAgentAsync(env.CorrelationId, env.Sender, agent, env.MsgType, env.Payload, ct);
-            }
-            else if (env.Target == "External")
-            {
-                var extOut = new ExternalOutputEvent(
-                    DateTimeOffset.UtcNow,
-                    env.EnvelopeId,
-                    env.CorrelationId,
-                    env.Sender,
-                    env.MsgType,
-                    new Dictionary<string, object?>(env.Payload, StringComparer.Ordinal));
-                lock (_externalOutputs)
-                    _externalOutputs.Add(extOut);
-                try { OnExternalOutput?.Invoke(extOut); } catch { /* observer exceptions never disrupt runtime */ }
+                ct.ThrowIfCancellationRequested();
+                if (_actors.TryGetValue(env.Target, out var actor))
+                {
+                    await DispatchToActorViaKernelAsync(actor, env, ct);
+                }
+                else if (_agents.TryGetValue(env.Target, out var agent))
+                {
+                    await DispatchToAgentAsync(env.CorrelationId, env.Sender, agent, env.MsgType, env.Payload, ct);
+                }
+                else if (env.Target == "External")
+                {
+                    var extOut = new ExternalOutputEvent(
+                        DateTimeOffset.UtcNow,
+                        env.EnvelopeId,
+                        env.CorrelationId,
+                        env.Sender,
+                        env.MsgType,
+                        new Dictionary<string, object?>(env.Payload, StringComparer.Ordinal));
+                    lock (_externalOutputs)
+                        _externalOutputs.Add(extOut);
+                    try { OnExternalOutput?.Invoke(extOut); } catch { /* observer exceptions never disrupt runtime */ }
 
-                EmitNodeStatus(env.CorrelationId, "External", "success", env.MsgType);
-                RecordFlight(env.CorrelationId, env.Sender, "EXTERNAL_OUT", $"{env.MsgType}({FormatMap(env.Payload)})");
+                    EmitNodeStatus(env.CorrelationId, "External", "success", env.MsgType);
+                    RecordFlight(env.CorrelationId, env.Sender, "EXTERNAL_OUT", $"{env.MsgType}({FormatMap(env.Payload)})");
+                }
             }
+        }
+        finally
+        {
+            drainLock.Release();
         }
     }
 
@@ -451,7 +465,7 @@ public sealed class OrgFabricEngine
 
                     foreach (var replayEnv in committed.UnstashedToReplay)
                     {
-                        _workQueue.Enqueue(replayEnv);
+                        EnqueueForCorrelation(replayEnv);
                         RecordFlight(corrId, $"{actor.Name}[{key}]", "ACTOR_UNSTASH_REPLAY", $"re-queued {replayEnv.MsgType}");
                     }
 
@@ -549,7 +563,7 @@ public sealed class OrgFabricEngine
 
                 case EmitMessageOutbox em:
                     EmitPacket(corrId, actor.Name, em.Target, em.MsgType, "message");
-                    _workQueue.Enqueue(new OrgEnvelope(
+                    EnqueueForCorrelation(new OrgEnvelope(
                         EnvelopeId: $"env_{Guid.NewGuid():N}"[..16],
                         CorrelationId: corrId,
                         Sender: actor.Name,
@@ -575,7 +589,7 @@ public sealed class OrgFabricEngine
                     if (decision.Approved)
                     {
                         EmitPacket(corrId, ra.RoleName, actor.Name, "ApprovalGranted", "governance");
-                        _workQueue.Enqueue(new OrgEnvelope(
+                        EnqueueForCorrelation(new OrgEnvelope(
                             EnvelopeId: $"env_{Guid.NewGuid():N}"[..16],
                             CorrelationId: corrId,
                             Sender: ra.RoleName,
@@ -813,7 +827,7 @@ public sealed class OrgFabricEngine
                         var outMap = new Dictionary<string, object?>(StringComparer.Ordinal);
                         foreach (var f in mdecl.Fields)
                             outMap[f.Name] = ExtractArg(args, f.Name, f.TypeName);
-                        _workQueue.Enqueue(new OrgEnvelope(
+                        EnqueueForCorrelation(new OrgEnvelope(
                             EnvelopeId: $"env_{Guid.NewGuid():N}"[..16],
                             CorrelationId: corrId,
                             Sender: agent.Name,

@@ -76,11 +76,11 @@ public static class AorgCliRunner
               aorg replay <bundle.orgir.json> <trace.json>
                   Deterministically replay recorded envelopes through OrgStepKernel and verify invariants.
 
-              aorg run <spec.aorg> [--bindings <aorg.dev.toml>] [--mock-tools] [--auto-approve]
-                  Execute auto-derived `world_emit` scenarios for any .aorg spec in the terminal.
+              aorg run <spec.aorg> [--bindings <aorg.dev.toml>] [--tools-assembly <path.dll>] [--opt k=v] [--mock-tools] [--auto-approve]
+                  Execute scenarios for any .aorg spec in the terminal (via real Plane 3 tool plugin or --mock-tools).
 
-              aorg viz <spec.aorg> [--port 5179] [--bindings <aorg.dev.toml>] [--mock-tools]
-                  Launch the interactive real-time SVG network visualizer with auto-derived scenario buttons.
+              aorg viz <spec.aorg> [--port 5179] [--bindings <aorg.dev.toml>] [--tools-assembly <path.dll>] [--opt k=v] [--mock-tools]
+                  Launch the interactive real-time SVG network visualizer (via real Plane 3 tool plugin or --mock-tools).
 
               aorg init <dir> --target <foundry|langgraph>
                   Scaffold a clean starter autonomous organization project.
@@ -262,42 +262,67 @@ public static class AorgCliRunner
         return 0;
     }
 
+    private sealed record ReplayTraceEntry(
+        string EnvelopeId,
+        string CorrelationId,
+        string Sender,
+        string Target,
+        string MsgType,
+        Dictionary<string, object?> Payload,
+        List<object?>? EffectResults = null);
+
     private static async Task<int> CmdReplayAsync(string[] args, TextWriter stdout, TextWriter stderr)
     {
         if (args.Length < 2) { stderr.WriteLine("Usage: aorg replay <bundle.orgir.json> <trace.json>"); return 1; }
         var bundle = OrgBundle.FromManifestJson(await File.ReadAllTextAsync(args[0]), ProofPolicy.DevBfs);
         var traceJson = await File.ReadAllTextAsync(args[1]);
-        var envelopes = JsonSerializer.Deserialize<List<OrgEnvelope>>(traceJson, new JsonSerializerOptions { PropertyNameCaseInsensitive = true }) ?? [];
+        var entries = JsonSerializer.Deserialize<List<ReplayTraceEntry>>(traceJson, new JsonSerializerOptions { PropertyNameCaseInsensitive = true }) ?? [];
 
         var kernel = new OrgStepKernel(bundle.Spec);
         var states = new Dictionary<string, ActorInstanceState>(StringComparer.Ordinal);
+        var queue = new Queue<ReplayTraceEntry>(entries);
         int idx = 0;
 
-        foreach (var env in envelopes)
+        while (queue.Count > 0)
         {
+            var entry = queue.Dequeue();
             idx++;
-            var actor = bundle.Spec.Actors.First(a => a.Name == env.Target);
-            var key = actor.KeyBy is not null && env.Payload.TryGetValue(actor.KeyBy.Name, out var kv) ? kv?.ToString() ?? env.CorrelationId : env.CorrelationId;
+            var actor = bundle.Spec.Actors.First(a => a.Name == entry.Target);
+            var normPayload = entry.Payload.ToDictionary(p => p.Key, p => UnwrapJson(p.Value), StringComparer.Ordinal);
+            var key = actor.KeyBy is not null && normPayload.TryGetValue(actor.KeyBy.Name, out var kv) ? kv?.ToString() ?? entry.CorrelationId : entry.CorrelationId;
             var skey = $"{actor.Name}::{key}";
             if (!states.TryGetValue(skey, out var st)) st = ActorInstanceState.CreateInitial(actor);
 
-            // Convert JsonElement values in deserialized payload cleanly
-            var normPayload = env.Payload.ToDictionary(p => p.Key, p => UnwrapJson(p.Value), StringComparer.Ordinal);
-            var normEnv = env with { Payload = normPayload };
-
+            var normEnv = new OrgEnvelope(entry.EnvelopeId, entry.CorrelationId, entry.Sender, entry.Target, entry.MsgType, normPayload);
             var session = kernel.BeginTurn(actor, key, st, normEnv);
             var step = session.Advance();
+            int effIdx = 0;
             while (step is NeedPreCommitEffect need)
-                step = session.Resume(need.ContinuationId, "Passed");
+            {
+                if (entry.EffectResults is null || effIdx >= entry.EffectResults.Count)
+                {
+                    stderr.WriteLine($"  [{idx}] MISSING_EFFECT {skey}: recorded EffectResults required for {need.Effect.GetType().Name} (envelope={entry.EnvelopeId})");
+                    return 1;
+                }
+                step = session.Resume(need.ContinuationId, UnwrapJson(entry.EffectResults[effIdx++]));
+            }
 
             if (step is Committed c)
             {
                 states[skey] = c.NewState;
-                stdout.WriteLine($"  [{idx}] COMMIT {skey} on {env.MsgType} -> outbox={c.Outbox.Count}");
+                stdout.WriteLine($"  [{idx}] COMMIT {skey} on {entry.MsgType} -> outbox={c.Outbox.Count}");
+                foreach (var unstashed in c.UnstashedToReplay)
+                    queue.Enqueue(new ReplayTraceEntry(unstashed.EnvelopeId, unstashed.CorrelationId, unstashed.Sender, unstashed.Target, unstashed.MsgType,
+                        new Dictionary<string, object?>(unstashed.Payload, StringComparer.Ordinal)));
+            }
+            else if (step is Stashed s)
+            {
+                states[skey] = s.UpdatedState;
+                stdout.WriteLine($"  [{idx}] STASH  {skey} deferred {entry.EnvelopeId}");
             }
             else if (step is DuplicateEnvelopeIgnored)
             {
-                stdout.WriteLine($"  [{idx}] DEDUP  {skey} ignored {env.EnvelopeId}");
+                stdout.WriteLine($"  [{idx}] DEDUP  {skey} ignored {entry.EnvelopeId}");
             }
             else if (step is ContractViolation cv)
             {
@@ -310,7 +335,7 @@ public static class AorgCliRunner
             }
         }
 
-        stdout.WriteLine($"Replayed {envelopes.Count} envelope(s) with 0 invariant violations.");
+        stdout.WriteLine($"Replayed {idx} envelope(s) with 0 invariant violations.");
         return 0;
     }
 
@@ -451,12 +476,24 @@ public static class AorgCliRunner
             foreach (var d in diags) stderr.WriteLine($"[{d.Severity}] {d.Code}: {d.Message}");
             return 1;
         }
-
-        VerificationReport? proof = spec.Verifications.Count > 0 ? OrgModelChecker.Verify(spec, spec.Verifications[0]) : null;
-        if (proof is { Passed: false })
+        var intervalRes = DecisionIntervalProver.VerifyAll(spec);
+        if (intervalRes.Any(r => !r.Proved))
         {
-            stderr.WriteLine($"Spec failed verification before run: {proof.ViolatedProperty}");
+            foreach (var r in intervalRes.Where(r => !r.Proved))
+                stderr.WriteLine($"[SMT] {r.DecisionName}.{r.PropertyName}: FAIL ({r.Counterexample})");
             return 1;
+        }
+
+        VerificationReport? proof = null;
+        foreach (var v in spec.Verifications)
+        {
+            var r = OrgModelChecker.Verify(spec, v);
+            proof ??= r;
+            if (!r.Passed)
+            {
+                stderr.WriteLine($"Spec failed verification before run: {r.ViolatedProperty}");
+                return 1;
+            }
         }
 
         var attest = new ProofAttestation("dev_bfs", true, proof?.ExploredStates ?? 0, proof?.TransitionsExplored ?? 0, [], "aorg/1.0.0");
@@ -503,7 +540,26 @@ public static class AorgCliRunner
 
         var src = await File.ReadAllTextAsync(specPath, ct);
         var spec = AorgParser.Parse(src);
-        VerificationReport? proof = spec.Verifications.Count > 0 ? OrgModelChecker.Verify(spec, spec.Verifications[0]) : null;
+        var diags = StaticAnalyzer.Analyze(spec);
+        if (diags.Any(d => d.Severity == "ERROR"))
+        {
+            foreach (var d in diags) stderr.WriteLine($"[{d.Severity}] {d.Code}: {d.Message}");
+            return 1;
+        }
+        var intervalRes = DecisionIntervalProver.VerifyAll(spec);
+        if (intervalRes.Any(r => !r.Proved))
+        {
+            foreach (var r in intervalRes.Where(r => !r.Proved))
+                stderr.WriteLine($"[SMT] {r.DecisionName}.{r.PropertyName}: FAIL ({r.Counterexample})");
+            return 1;
+        }
+        VerificationReport? proof = null;
+        foreach (var v in spec.Verifications)
+        {
+            var r = OrgModelChecker.Verify(spec, v);
+            proof ??= r;
+            if (!r.Passed) { proof = r; break; }
+        }
         var attest = new ProofAttestation("dev_bfs", proof?.Passed ?? true, proof?.ExploredStates ?? 0, proof?.TransitionsExplored ?? 0, [], "aorg/1.0.0");
         var bundle = OrgBundle.Build(spec, src, attest);
         var foundryConfig = BuildRuntimeConfig(spec, bindingsPath);

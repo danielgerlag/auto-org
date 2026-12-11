@@ -106,7 +106,11 @@ public static class AutoOrgVisualizerHost
             ctx.Response.Headers.Connection = "keep-alive";
 
             var id = Guid.NewGuid();
-            var ch = Channel.CreateUnbounded<string>();
+            var ch = Channel.CreateBounded<string>(new BoundedChannelOptions(256)
+            {
+                FullMode = BoundedChannelFullMode.DropOldest,
+                SingleReader = true
+            });
             sseSubscribers[id] = ch;
             using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ctx.RequestAborted, stoppingToken);
             var ct = linkedCts.Token;

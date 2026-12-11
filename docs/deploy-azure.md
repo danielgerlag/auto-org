@@ -125,6 +125,8 @@ ENTRYPOINT ["dotnet", "SimpleSupportDesk.dll"]
 
 ### Deploy to Azure Container Apps
 
+> **Prerequisites**: Run `az login`, ensure the Container Apps extension is installed (`az extension add --name containerapp --upgrade`), and create or pick a resource group (`az group create -n my-rg -l westus`).
+
 ```bash
 az containerapp up \
   --name support-desk-maf \

@@ -8,10 +8,14 @@ Live Microsoft Foundry drivers & native LangGraph StateGraph agent runner for `a
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 import math
+import os
 from pathlib import Path
+import threading
 import time
+import uuid
 from typing import Any, Callable, TypedDict
 from azure.identity import DefaultAzureCredential, get_bearer_token_provider
 from langgraph.graph import END, START, StateGraph
@@ -55,30 +59,59 @@ class JsonDirThreadStore(ThreadStore):
     def __init__(self, root_dir: Path) -> None:
         self.root_dir = root_dir
         self.backend_description = f"json_dir ({root_dir})"
+        self._locks: dict[str, threading.Lock] = {}
+        self._locks_guard = threading.Lock()
         root_dir.mkdir(parents=True, exist_ok=True)
+
+    def _lock_for(self, key: str) -> threading.Lock:
+        with self._locks_guard:
+            lk = self._locks.get(key)
+            if lk is None:
+                lk = threading.Lock()
+                self._locks[key] = lk
+            return lk
 
     def _path(self, agent_name: str, thread_key: str) -> Path:
         sa = "".join(c if (c.isalnum() or c in "-_") else "_" for c in agent_name)
-        sk = "".join(c if (c.isalnum() or c in "-_") else "_" for c in thread_key)
-        return self.root_dir / sa / f"{sk}.thread.json"
+        sk = "".join(c if (c.isalnum() or c in "-_") else "_" for c in thread_key)[:32]
+        kh = hashlib.sha256(thread_key.encode("utf-8")).hexdigest()[:10]
+        return self.root_dir / sa / f"{sk}_{kh}.thread.json"
 
     def load(self, agent_name: str, thread_key: str) -> list[dict[str, Any]] | None:
         p = self._path(agent_name, thread_key)
-        if not p.exists():
-            return None
-        return json.loads(p.read_text(encoding="utf-8"))
+        with self._lock_for(str(p)):
+            if not p.exists():
+                return None
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(raw, dict) and "history" in raw:
+                return raw["history"]
+            return raw
 
     def save(self, agent_name: str, thread_key: str, history: list[dict[str, Any]]) -> None:
         p = self._path(agent_name, thread_key)
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(json.dumps(history, indent=2), encoding="utf-8")
+        with self._lock_for(str(p)):
+            p.parent.mkdir(parents=True, exist_ok=True)
+            tmp = p.parent / f".{p.name}.{uuid.uuid4().hex}.tmp"
+            payload = {"thread_key": thread_key, "history": history}
+            tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            os.replace(tmp, p)
 
     def list_keys(self, agent_name: str) -> list[str]:
         sa = "".join(c if (c.isalnum() or c in "-_") else "_" for c in agent_name)
         d = self.root_dir / sa
         if not d.exists():
             return []
-        return sorted(f.name[: -len(".thread.json")] for f in d.glob("*.thread.json"))
+        keys: list[str] = []
+        for f in d.glob("*.thread.json"):
+            try:
+                raw = json.loads(f.read_text(encoding="utf-8"))
+                if isinstance(raw, dict) and isinstance(raw.get("thread_key"), str):
+                    keys.append(raw["thread_key"])
+                    continue
+            except Exception:
+                pass
+            keys.append(f.name[: -len(".thread.json")])
+        return sorted(keys)
 
 
 def create_foundry_openai_client(endpoint: str) -> OpenAI:
@@ -250,6 +283,8 @@ class LangGraphFoundryAgentRunner:
         self._mem_by_name = {m["name"]: m for m in self._ir["memories"]}
         self._groups_by_name = {g["name"]: g for g in self._ir["memoryGroups"]}
         self._emit_seq = 0
+        self._thread_locks: dict[str, threading.Lock] = {}
+        self._thread_locks_guard = threading.Lock()
         self._denied_agent_tools = {
             r["toolName"]
             for p in self._ir.get("policies", [])
@@ -560,12 +595,15 @@ class LangGraphFoundryAgentRunner:
             if st["escalated"]:
                 return "escalate"
             if st["pending_tool_calls"]:
-                if st["turns_used"] >= max_turns:
-                    return "escalate"
                 return "tools"
             if not emitted_out and agent_ir["emits"]:
                 return "escalate"
             return "done"
+
+        def route_after_tools(st: _AgentTurnState) -> str:
+            if st["turns_used"] >= max_turns:
+                return "done" if (emitted_out or not agent_ir["emits"]) else "escalate"
+            return "agent"
 
         gb = StateGraph(_AgentTurnState)
         gb.add_node("agent", agent_node)
@@ -573,28 +611,45 @@ class LangGraphFoundryAgentRunner:
         gb.add_node("escalate", escalate_node)
         gb.add_edge(START, "agent")
         gb.add_conditional_edges("agent", route_next, {"tools": "tools", "escalate": "escalate", "done": END})
-        gb.add_edge("tools", "agent")
+        gb.add_conditional_edges("tools", route_after_tools, {"agent": "agent", "escalate": "escalate", "done": END})
         gb.add_edge("escalate", END)
         compiled_agent_graph = gb.compile()
 
-        t0 = time.monotonic()
-        final_st = compiled_agent_graph.invoke({
-            "messages": initial_msgs,
-            "turns_used": 0,
-            "emitted": [],
-            "pending_tool_calls": [],
-            "escalated": False,
-        })
-        ms = int((time.monotonic() - t0) * 1000)
+        def _invoke_and_persist() -> tuple[dict[str, Any], int]:
+            t0 = time.monotonic()
+            loaded_prior = self._threads.load(agent_name, thread_key) if thread_key is not None else None
+            if loaded_prior is not None:
+                run_msgs = list(loaded_prior) + [{"role": "user", "content": user_prompt}]
+            else:
+                run_msgs = list(initial_msgs)
+            init_len = len(run_msgs)
+            res_st = compiled_agent_graph.invoke({
+                "messages": run_msgs,
+                "turns_used": 0,
+                "emitted": [],
+                "pending_tool_calls": [],
+                "escalated": False,
+            })
+            elapsed = int((time.monotonic() - t0) * 1000)
+            if thread_key is not None:
+                compact_history = list(loaded_prior or [])
+                compact_history.append({"role": "user", "content": user_prompt})
+                emitted_summary = "; ".join(f"{e['msg_type']}({json.dumps(e['payload'])})" for e in emitted_out)
+                # Search ONLY current-turn messages so old replies are never duplicated!
+                current_turn_msgs = res_st["messages"][init_len:]
+                last_asst = next((m.get("content", "") for m in reversed(current_turn_msgs) if m.get("role") == "assistant" and m.get("content")), "")
+                compact_history.append({"role": "assistant", "content": last_asst or emitted_summary})
+                self._threads.save(agent_name, thread_key, compact_history)
+            return res_st, elapsed
 
-        # Persist clean conversational turns (user + final assistant text) if `thread_by` is enabled!
         if thread_key is not None:
-            compact_history = list(prior_history)
-            compact_history.append({"role": "user", "content": user_prompt})
-            emitted_summary = "; ".join(f"{e['msg_type']}({json.dumps(e['payload'])})" for e in emitted_out)
-            last_asst = next((m.get("content", "") for m in reversed(final_st["messages"]) if m.get("role") == "assistant" and m.get("content")), "")
-            compact_history.append({"role": "assistant", "content": last_asst or emitted_summary})
-            self._threads.save(agent_name, thread_key, compact_history)
+            lk_key = f"{agent_name}::{thread_key}"
+            with self._thread_locks_guard:
+                tlk = self._thread_locks.setdefault(lk_key, threading.Lock())
+            with tlk:
+                final_st, ms = _invoke_and_persist()
+        else:
+            final_st, ms = _invoke_and_persist()
 
         self._record_flight(
             corr_id,

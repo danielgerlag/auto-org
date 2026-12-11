@@ -18,15 +18,26 @@ public sealed class RepoClonePool(string repoSlug, string runtimeTag) : IDisposa
     public string RepoSlug => repoSlug;
     public string RuntimeTag => runtimeTag;
 
-    public string EnsureClone(string correlationId) => _clones.GetOrAdd(correlationId, cid =>
+    public string EnsureClone(string correlationId)
     {
-        var safe = new string(cid.Select(c => char.IsLetterOrDigit(c) || c == '-' ? c : '_').ToArray());
-        var dir = Path.Combine(Path.GetTempPath(), $"aorg-gh-{runtimeTag}-{safe}-{Guid.NewGuid():N}"[..40]);
+        if (_clones.TryGetValue(correlationId, out var existing)) return existing;
+        var safe = new string(correlationId.Select(c => char.IsLetterOrDigit(c) || c == '-' ? c : '_').ToArray());
+        if (safe.Length > 16) safe = safe[..16];
+        var dir = Path.Combine(Path.GetTempPath(), $"aorg-gh-{runtimeTag}-{safe}-{Guid.NewGuid():N}"[..56]);
         Directory.CreateDirectory(dir);
         var (rc, _, err) = Shell("gh", ["repo", "clone", repoSlug, dir, "--", "--depth=1"], Path.GetTempPath());
-        if (rc != 0) throw new InvalidOperationException($"gh repo clone {repoSlug} failed: {err}");
+        if (rc != 0)
+        {
+            try { Directory.Delete(dir, recursive: true); } catch { }
+            throw new InvalidOperationException($"gh repo clone {repoSlug} failed: {err}");
+        }
+        if (!_clones.TryAdd(correlationId, dir))
+        {
+            try { Directory.Delete(dir, recursive: true); } catch { }
+            return _clones[correlationId];
+        }
         return dir;
-    });
+    }
 
     public static (int ExitCode, string StdOut, string StdErr) Shell(string file, IEnumerable<string> args, string cwd)
     {
@@ -39,10 +50,15 @@ public sealed class RepoClonePool(string repoSlug, string runtimeTag) : IDisposa
         };
         foreach (var a in args) psi.ArgumentList.Add(a);
         using var proc = Process.Start(psi)!;
-        var stdout = proc.StandardOutput.ReadToEnd();
-        var stderr = proc.StandardError.ReadToEnd();
-        proc.WaitForExit(90_000);
-        return (proc.ExitCode, stdout.Trim(), stderr.Trim());
+        var outTask = proc.StandardOutput.ReadToEndAsync();
+        var errTask = proc.StandardError.ReadToEndAsync();
+        if (!proc.WaitForExit(90_000))
+        {
+            try { proc.Kill(entireProcessTree: true); } catch { }
+            return (-1, "", $"Process '{file}' timed out after 90s");
+        }
+        Task.WaitAll(outTask, errTask);
+        return (proc.ExitCode, outTask.Result.Trim(), errTask.Result.Trim());
     }
 
     public void Dispose()
@@ -134,9 +150,11 @@ public sealed class GitHubApiToolAdapter(RepoClonePool pool) : IGitHubApiTool
         if (_executed.TryGetValue(idem, out var cached)) return Task.FromResult(cached);
 
         var body = $"{comment}\n\n_(Runtime: `{pool.RuntimeTag}` | IdempotencyKey: `{idem}`)_";
-        RepoClonePool.Shell("gh", ["issue", "edit", issueNumber.ToString(), "--repo", pool.RepoSlug, "--add-label", label], Path.GetTempPath());
-        var (_, url, err) = RepoClonePool.Shell("gh", ["issue", "comment", issueNumber.ToString(), "--repo", pool.RepoSlug, "--body", body], Path.GetTempPath());
-        var res = string.IsNullOrEmpty(url) ? $"Labeled #{issueNumber} [{label}] ({err})" : $"Labeled #{issueNumber} [{label}] -> {url}";
+        var (editRc, _, editErr) = RepoClonePool.Shell("gh", ["issue", "edit", issueNumber.ToString(), "--repo", pool.RepoSlug, "--add-label", label], Path.GetTempPath());
+        var (cmtRc, url, cmtErr) = RepoClonePool.Shell("gh", ["issue", "comment", issueNumber.ToString(), "--repo", pool.RepoSlug, "--body", body], Path.GetTempPath());
+        if (editRc != 0 || cmtRc != 0)
+            throw new InvalidOperationException($"GitHub label/comment failed for #{issueNumber}: edit=({editRc}:{editErr}) comment=({cmtRc}:{cmtErr})");
+        var res = $"Labeled #{issueNumber} [{label}] -> {url}";
         _executed[idem] = res;
         return Task.FromResult(res);
     }
@@ -181,6 +199,7 @@ public sealed class GitHubFactoryToolModule : IOrgToolModule
     {
         var repo = options.TryGetValue("repo", out var r) && !string.IsNullOrWhiteSpace(r) ? r : "danielgerlag/auto-org-factory-demo";
         var pool = new RepoClonePool(repo, "maf-viz");
+        AppDomain.CurrentDomain.ProcessExit += (_, _) => pool.Dispose();
         return
         [
             AutoOrg.Runtime.Foundry.TypedContractBridge.AdaptTool<IGitWorkspaceTool>(new GitWorkspaceToolAdapter(pool)),

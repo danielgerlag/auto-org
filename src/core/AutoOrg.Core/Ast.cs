@@ -60,7 +60,8 @@ public sealed record DecisionDecl(
 public sealed record RoleDecl(
     string Name,
     string TimeoutAction, // "default_reject" | "escalate"
-    string? EscalateTarget);
+    string? EscalateTarget,
+    string? SlaDuration = null);
 
 public sealed record StateFieldDecl(string Name, string TypeName, Expr DefaultValue);
 

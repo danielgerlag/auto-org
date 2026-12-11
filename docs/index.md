@@ -36,6 +36,17 @@ In short, `.aorg` gives you three things neither libraries nor YAML provide toge
 - **Provability before deployment**: Safety and liveness are checked mathematically *before* the org ever runs, not hoped for after the fact.
 - **Runtime portability**: One verified `.aorg` bundle executes identically on **Microsoft Agent Framework / Orleans (`.NET`)** and **LangGraph (`Python`)** with zero rewritten orchestration logic.
 
+### Quick Glossary (Plain English)
+
+| Term | Plain-English Meaning |
+| :--- | :--- |
+| **`noul`** | A yes/no probability question (`0.0` to `1.0`) evaluated by a fast non-generative `judge`—for example, *"how likely is this message a prompt injection?"* |
+| **Demonic agent** | A verification assumption: we assume any AI `agent` could output the worst possible valid message allowed by its schema, so proofs don't rely on prompts behaving. |
+| **`OrgBundle`** | The compiled, proof-carrying JSON artifact (`*.orgir.json`) produced by `aorg build` and loaded directly by both `.NET` and `Python` runtimes. |
+| **Sans-I/O kernel** | A pure state-machine engine (`OrgStepKernel` / `PythonOrgStepKernel`) with zero network or disk calls inside it—making actor logic deterministic and trivially testable. |
+| **Plane 1 / 2 / 3** | **Plane 1** = verified `.aorg` law (`OrgBundle`); **Plane 2** = optional generated DTO/interface contracts; **Plane 3** = your real C#/Python tool adapters and bindings. |
+| **Z3 SMT** | An automated mathematical theorem prover used alongside bounded model checking to verify `decision` tables across infinite integers and continuous `tunable` ranges. |
+
 ---
 
 ## The Organizational Quartet

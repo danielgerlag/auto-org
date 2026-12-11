@@ -1,6 +1,7 @@
 """Declarative `aorg.<env>.toml` bindings loader + tunable interval validator (Python 3.11+ stdlib `tomllib`)."""
 from __future__ import annotations
 
+import math
 from pathlib import Path
 import tomllib
 from typing import Any
@@ -49,7 +50,7 @@ def validate_tunables(bindings: dict[str, Any], bundle: dict[str, Any]) -> dict[
             raise OrgBindingsValidationError(f"Unknown tunable override '{k}'")
         lo, hi = bounds[k]
         fval = float(val)
-        if fval < lo or fval > hi:
-            raise OrgBindingsValidationError(f"Tunable '{k}={fval}' outside proven range [{lo}..{hi}]")
+        if not math.isfinite(fval) or fval < lo or fval > hi:
+            raise OrgBindingsValidationError(f"Tunable '{k}={fval}' outside proven finite range [{lo}..{hi}]")
         validated[k] = fval
     return validated

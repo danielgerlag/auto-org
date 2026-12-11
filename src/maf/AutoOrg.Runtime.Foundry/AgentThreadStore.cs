@@ -1,4 +1,6 @@
 using System.Collections.Concurrent;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using AutoOrg.Core;
 
@@ -55,7 +57,10 @@ public sealed class InMemoryAgentThreadStore : IAgentThreadStore
 public sealed class JsonDirAgentThreadStore : IAgentThreadStore
 {
     private readonly string _rootDir;
+    private readonly ConcurrentDictionary<string, SemaphoreSlim> _fileLocks = new(StringComparer.Ordinal);
     public string BackendDescription => $"json_dir ({_rootDir})";
+
+    private sealed record PersistedThread(string ThreadKey, JsonElement Session);
 
     public JsonDirAgentThreadStore(string rootDir)
     {
@@ -66,39 +71,75 @@ public sealed class JsonDirAgentThreadStore : IAgentThreadStore
     public async Task<JsonElement?> LoadAsync(string agentName, string threadKey, CancellationToken ct = default)
     {
         var path = ResolveFilePath(agentName, threadKey);
-        if (!File.Exists(path)) return null;
-        var json = await File.ReadAllTextAsync(path, ct).ConfigureAwait(false);
-        using var doc = JsonDocument.Parse(json);
-        return doc.RootElement.Clone();
+        var sem = _fileLocks.GetOrAdd(path, _ => new SemaphoreSlim(1, 1));
+        await sem.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            if (!File.Exists(path)) return null;
+            var json = await File.ReadAllTextAsync(path, ct).ConfigureAwait(false);
+            using var doc = JsonDocument.Parse(json);
+            if (doc.RootElement.ValueKind == JsonValueKind.Object
+                && doc.RootElement.TryGetProperty("Session", out var wrapped))
+                return wrapped.Clone();
+            return doc.RootElement.Clone();
+        }
+        finally { sem.Release(); }
     }
 
     public async Task SaveAsync(string agentName, string threadKey, JsonElement serializedSession, CancellationToken ct = default)
     {
         var path = ResolveFilePath(agentName, threadKey);
-        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        var formatted = JsonSerializer.Serialize(serializedSession, new JsonSerializerOptions { WriteIndented = true });
-        await File.WriteAllTextAsync(path, formatted, ct).ConfigureAwait(false);
+        var sem = _fileLocks.GetOrAdd(path, _ => new SemaphoreSlim(1, 1));
+        await sem.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            var formatted = JsonSerializer.Serialize(new PersistedThread(threadKey, serializedSession), new JsonSerializerOptions { WriteIndented = true });
+            AtomicFileIO.WriteAllTextAtomic(path, formatted);
+        }
+        finally { sem.Release(); }
     }
 
     public IReadOnlyList<string> ListThreadKeys(string agentName)
     {
         var agentDir = Path.Combine(_rootDir, Sanitize(agentName));
         if (!Directory.Exists(agentDir)) return [];
-        return Directory.GetFiles(agentDir, "*.session.json")
-            .Select(f => Path.GetFileName(f)[..^".session.json".Length])
-            .OrderBy(k => k, StringComparer.Ordinal)
-            .ToList();
+        var keys = new List<string>();
+        foreach (var file in Directory.GetFiles(agentDir, "*.session.json"))
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(File.ReadAllText(file));
+                if (doc.RootElement.ValueKind == JsonValueKind.Object && doc.RootElement.TryGetProperty("ThreadKey", out var tk) && tk.GetString() is { Length: > 0 } k)
+                {
+                    keys.Add(k);
+                    continue;
+                }
+            }
+            catch { }
+            keys.Add(Path.GetFileName(file)[..^".session.json".Length]);
+        }
+        return keys.OrderBy(k => k, StringComparer.Ordinal).ToList();
     }
 
-    public Task DeleteAsync(string agentName, string threadKey, CancellationToken ct = default)
+    public async Task DeleteAsync(string agentName, string threadKey, CancellationToken ct = default)
     {
         var path = ResolveFilePath(agentName, threadKey);
-        if (File.Exists(path)) File.Delete(path);
-        return Task.CompletedTask;
+        var sem = _fileLocks.GetOrAdd(path, _ => new SemaphoreSlim(1, 1));
+        await sem.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            if (File.Exists(path)) File.Delete(path);
+        }
+        finally { sem.Release(); }
     }
 
     private string ResolveFilePath(string agentName, string threadKey)
-        => Path.Combine(_rootDir, Sanitize(agentName), $"{Sanitize(threadKey)}.session.json");
+    {
+        var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(threadKey)))[..10].ToLowerInvariant();
+        var prefix = Sanitize(threadKey);
+        if (prefix.Length > 32) prefix = prefix[..32];
+        return Path.Combine(_rootDir, Sanitize(agentName), $"{prefix}_{hash}.session.json");
+    }
 
     private static string Sanitize(string s)
         => new(s.Select(c => char.IsLetterOrDigit(c) || c is '-' or '_' ? c : '_').ToArray());

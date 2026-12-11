@@ -203,8 +203,10 @@ public sealed class OrgStepKernel
             if (_pendingContinuationId is not null)
                 throw new InvalidOperationException("Cannot call Advance() before Resume() satisfies the pending PreCommitEffect.");
 
-            while (_frames.Count > 0)
+            try
             {
+                while (_frames.Count > 0)
+                {
                 var (stmts, idx) = _frames.Pop();
                 if (idx >= stmts.Count) continue;
 
@@ -291,7 +293,8 @@ public sealed class OrgStepKernel
                                 return _terminalOutcome = new ContractViolation("AORG012",
                                     $"ExternalIrreversible call '{lc.ToolName}.{lc.OpName}' cannot bind pre-commit return variable '{lc.VarName}'.");
 
-                            var idemKey = $"{_kernel._spec.Name}:{_actor.Name}:{_entityKey}:{_env.EnvelopeId}:{++_outboxOpSeq}";
+                            static string EscapeIdem(string s) => s.Replace("%", "%25").Replace(":", "%3A");
+                            var idemKey = $"{EscapeIdem(_kernel._spec.Name)}:{EscapeIdem(_actor.Name)}:{EscapeIdem(_entityKey)}:{EscapeIdem(_env.EnvelopeId)}:{++_outboxOpSeq}";
                             _outbox.Add(new InvokeIrreversibleToolOutbox(idemKey, lc.ToolName, lc.OpName, namedArgs));
                             break;
                         }
@@ -335,6 +338,12 @@ public sealed class OrgStepKernel
                             _frames.Push((branch, 0));
                         break;
                 }
+            }
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or OverflowException)
+            {
+                return _terminalOutcome = new ContractViolation("EVAL_ERROR",
+                    $"Expression evaluation failed on {_actor.Name}[{_entityKey}] (envelope={_env.EnvelopeId}): {ex.Message}");
             }
 
             // Pre-commit local invariant check on candidate NewState before committing state or flushing Outbox!

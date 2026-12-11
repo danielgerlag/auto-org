@@ -19,7 +19,7 @@ A single verified **`OrgBundle`** (`*.orgir.json`) and declarative **`bindings/a
 
 ### 2. Generic Microsoft Orleans Virtual Grain (`AutoOrg.Runtime.Orleans`)
 Instead of generating a grain class per `.aorg` actor, **one domain-agnostic grain** (`OrgActorGrain : Grain, IOrgActorGrain, IRemindable`) hosts every actor keyed by `"{ActorName}::{EntityKey}"`:
-- Persists `FieldsJson`, `ProcessedEnvelopeIds`, and `PendingOutbox` atomically via `WriteStateAsync()`.
+- Persists `FieldsJson`, `ProcessedEnvelopeIds`, and `PendingOutbox` together in a single `WriteStateAsync()` grain-storage commit *before* flushing external Outbox effects separately.
 - Survives crashes between state commit and outbox flush (replaying pending irreversible tool calls with their deterministic `IdempotencyKey`).
 - Registers real **Orleans Reminders** for human `role` SLAs (`on_timeout -> default_reject | escalate`).
 

@@ -151,7 +151,20 @@ public sealed class JsonFileKvMemoryBackend : IMemoryStoreBackend
     }
 
     private void PersistLocked()
-        => File.WriteAllText(_filePath, JsonSerializer.Serialize(_data, new JsonSerializerOptions { WriteIndented = true }));
+        => AtomicFileIO.WriteAllTextAtomic(_filePath, JsonSerializer.Serialize(_data, new JsonSerializerOptions { WriteIndented = true }));
+}
+
+internal static class AtomicFileIO
+{
+    public static void WriteAllTextAtomic(string path, string content)
+    {
+        var full = Path.GetFullPath(path);
+        var dir = Path.GetDirectoryName(full)!;
+        Directory.CreateDirectory(dir);
+        var tmp = Path.Combine(dir, $".{Path.GetFileName(full)}.{Guid.NewGuid():N}.tmp");
+        File.WriteAllText(tmp, content, Encoding.UTF8);
+        File.Move(tmp, full, overwrite: true);
+    }
 }
 
 /// <summary>Concrete `log` backend: append-only SHA-256 hash-chained JSONL audit log.</summary>
@@ -205,9 +218,13 @@ public sealed class HashChainedJsonlLogBackend : IMemoryStoreBackend
     {
         lock (_lock)
         {
+            if (!File.Exists(_filePath)) return _rows.Count == 0;
             string prev = "GENESIS";
-            foreach (var r in _rows)
+            foreach (var line in File.ReadAllLines(_filePath))
             {
+                if (string.IsNullOrWhiteSpace(line)) continue;
+                var r = JsonSerializer.Deserialize<LogRow>(line);
+                if (r is null) return false;
                 if (r.PrevSha256 != prev) return false;
                 if (r.EntrySha256 != ComputeRowHash(r.Seq, r.Author, r.Entry, prev)) return false;
                 prev = r.EntrySha256;
@@ -281,7 +298,7 @@ public sealed class ContentAddressedArtifactBackend : IMemoryStoreBackend
             if (!_index.Any(m => m.Sha256 == sha && m.Name == name))
             {
                 _index.Add(new ArtifactMeta(name, sha, author, DateTimeOffset.UtcNow));
-                File.WriteAllText(_indexPath, JsonSerializer.Serialize(_index, new JsonSerializerOptions { WriteIndented = true }));
+                AtomicFileIO.WriteAllTextAtomic(_indexPath, JsonSerializer.Serialize(_index, new JsonSerializerOptions { WriteIndented = true }));
             }
         }
     }
@@ -445,7 +462,7 @@ public sealed class FoundrySemanticMemoryBackend : IMemoryStoreBackend
     }
 
     private void PersistLocked()
-        => File.WriteAllText(_filePath, JsonSerializer.Serialize(new PersistedStore(_canonical, _staged), new JsonSerializerOptions { WriteIndented = true }));
+        => AtomicFileIO.WriteAllTextAtomic(_filePath, JsonSerializer.Serialize(new PersistedStore(_canonical, _staged), new JsonSerializerOptions { WriteIndented = true }));
 }
 
 public static class MemoryBackendFactory

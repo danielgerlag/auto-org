@@ -37,6 +37,13 @@ public static class DecisionIntervalProver
         var criticalNumbers = CollectCriticalNumericPoints(dec, tunables);
 
         // Build representative domain values for every parameter (exact symbolic partition cells!)
+        if (HasCompoundArithmetic(dec))
+        {
+            results.Add(new DecisionProofResult(dec.Name, "UniversalCompleteness", false,
+                "Compound arithmetic (+ / -) in condition requires symbolic SMT verification (run Python Z3 verifier)"));
+            return results;
+        }
+
         var paramDomains = new List<(string Name, List<object?> Values)>();
         foreach (var p in dec.Params)
         {
@@ -81,6 +88,19 @@ public static class DecisionIntervalProver
             results.Add(new DecisionProofResult(dec.Name, "UniversalMutualExclusion", overlapWitness is null, overlapWitness));
 
         return results;
+    }
+
+    private static bool HasCompoundArithmetic(DecisionDecl dec)
+    {
+        bool Check(Expr e) => e switch
+        {
+            BinaryExpr { Op: "+" or "-" } => true,
+            BinaryExpr b => Check(b.Left) || Check(b.Right),
+            UnaryExpr u => Check(u.Operand),
+            CallExpr c => c.Args.Any(Check),
+            _ => false
+        };
+        return dec.Rows.Any(r => Check(r.Condition));
     }
 
     private static List<TunableExpr> CollectTunables(DecisionDecl dec)

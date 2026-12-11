@@ -13,5 +13,4 @@ COPY examples/RememberingChatBot/bindings /app/bindings
 COPY examples/RememberingChatBot/web /app/web
 ENV PORT=8080
 EXPOSE 8080
-HEALTHCHECK --interval=30s --timeout=5s CMD curl -fsS http://127.0.0.1:8080/healthz || exit 1
 ENTRYPOINT ["dotnet", "RememberingChatBot.dll"]

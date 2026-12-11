@@ -13,7 +13,7 @@ Instead of trying to model billions of floating-point neural weights, `auto-org`
 - A `judge` may return *any* symbolic threshold-interval cell (`Low`/`High` probability, any `choice` option, low `confidence`, or `Uncertain`).
 - A human `role` may `approve`, `reject`, or hit `sla` `on_timeout`.
 
-If a safety `invariant` holds under demonic exploration, **no prompt injection, jailbreak, hallucination, or model upgrade can ever violate it**—because enforcement lives in deterministic actor topology and `OrgFabric` gates.
+If a safety `invariant` holds under demonic exploration, **no prompt injection, jailbreak, hallucination, or model upgrade within the agent's declared capabilities can violate it**—because enforcement lives in deterministic actor topology and `OrgFabric` gates.
 
 ---
 

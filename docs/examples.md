@@ -3,11 +3,13 @@ title: Progressive Examples
 description: Learn auto-org step by step from a 40-line deterministic actor to a multi-model autonomous software factory.
 ---
 
-# Progressive Learning Curve
+# Progressive Examples & Live Apps
 
-Each example adds **1–2 new `.aorg` concepts** on top of the previous level. Every spec under `examples/learning-curve/` is runnable with `aorg verify` and `aorg viz` right out of the box.
+## Part 1: 6-Level Learning Curve (`examples/learning-curve/`)
 
-| Level | Spec / App | New Concepts Introduced | Try It |
+Each spec adds **1–2 new `.aorg` concepts** on top of the previous level and is runnable immediately with `aorg verify`, `aorg run`, and `aorg viz`.
+
+| Level | Spec | New Concepts Introduced | Try It |
 | :---: | :--- | :--- | :--- |
 | **01** | `examples/learning-curve/01-hello-actor.aorg` | `enum`, `msg`, `decision by table(unique)`, deterministic `actor`, safety `invariant` (**zero LLMs**) | `aorg verify examples/learning-curve/01-hello-actor.aorg` |
 | **02** | `examples/learning-curve/02-human-gate.aorg` | Human `role` + `sla on_timeout`, `request_approval`, `ApprovalGranted`, `tool(external_irreversible)` post-commit Outbox | `aorg verify examples/learning-curve/02-human-gate.aorg` |
@@ -15,10 +17,6 @@ Each example adds **1–2 new `.aorg` concepts** on top of the previous level. E
 | **04** | `examples/learning-curve/04-system1-judge.aorg` | System-1 `judge` (`noul` + `choice`), `tunable(default, min..max)` continuous interval proofs, zero-LLM prompt-injection drop | `aorg verify examples/learning-curve/04-system1-judge.aorg` |
 | **05** | `examples/learning-curve/05-concurrency-and-extern.aorg` | Parallel actor fan-out, `stash_until`, `extern fn ... ensures` postcondition rollback, `temporal` liveness proof | `aorg verify examples/learning-curve/05-concurrency-and-extern.aorg` |
 | **06** | `examples/learning-curve/06-multi-agent-decisions.aorg` | `by utility` scoring, `table(collect)`, `by protocol(daci)` multi-role quorum, `Restricted` memory taint wall | `aorg verify examples/learning-curve/06-multi-agent-decisions.aorg` |
-| **07** | `examples/RememberingChatBot` | Usable interactive cross-session chatbot app: `UserFacts` (`json_kv`) + `EpisodicMemory` (Foundry `text-embedding-3-small` vectors) + secret/injection `judge` + `OnExternalOutput` egress | `dotnet run --project examples/RememberingChatBot/maf` |
-| **08** | `examples/SimpleSupportDesk` | Full runnable app (`.NET 10` + Foundry + Roslyn Plane 2 contracts + `bindings/aorg.dev.toml` + Python/LangGraph) | `dotnet run --project examples/SimpleSupportDesk/maf` |
-| **09** | `examples/MemoryCompartments` | Multi-agent memory isolation (`private_memory`, overlapping `memory_group`s, `Restricted` Chinese wall, SHA-256 artifacts & hash-chained JSONL) | `dotnet run --project examples/MemoryCompartments/maf` |
-| **10** | `examples/MiniSoftwareFactory` | Multi-vendor adversarial agents (`gpt-6.2-sol` + `DeepSeek-V4-Flash`), real `.NET 10` sandbox CI, hash-pinned `TechLead` gate, seeded TOCTOU bug demo | `dotnet run --project examples/MiniSoftwareFactory/maf` |
 
 ---
 
@@ -71,18 +69,18 @@ Combines all three `decision` paradigms (`ScoreDeal` `by utility`, `RequiredRole
 
 ---
 
-### Levels 07–10 — Complete Live Apps on BOTH MAF (`.NET 10`) & LangGraph (`Python 3.12`)
+## Part 2: 7 Complete Dual-Runtime Live Apps (MAF `.NET 10` & LangGraph `Python 3.12`)
 Every runnable example ships side-by-side **Microsoft Agent Framework (`.NET 10`)** and **LangGraph (`Python 3.12`)** implementations sharing the exact same `.aorg` spec, verified Plane 1 `OrgBundle`, and `bindings/aorg.dev.toml`:
 
-| Example | MAF (`.NET 10`) | LangGraph (`Python 3.12`) |
-| :--- | :--- | :--- |
-| **SimpleSupportDesk** | `dotnet run --project examples/SimpleSupportDesk/maf` | `src/langgraph/.venv/bin/python examples/SimpleSupportDesk/langgraph/app.py` |
-| **RememberingChatBot** | `dotnet run --project examples/RememberingChatBot/maf` (Web UI on `:8080`, or `-- --demo`) | `src/langgraph/.venv/bin/python examples/RememberingChatBot/langgraph/app.py` (or `--demo`) |
-| **SocialGraph** | `dotnet run --project examples/SocialGraph/maf` (Live SVG Web UI on `:8082`, or `-- --demo`) | `src/langgraph/.venv/bin/python examples/SocialGraph/langgraph/app.py` (or `--demo`) |
-| **MemoryCompartments** | `dotnet run --project examples/MemoryCompartments/maf` | `src/langgraph/.venv/bin/python examples/MemoryCompartments/langgraph/app.py` |
-| **MiniSoftwareFactory** | `dotnet run --project examples/MiniSoftwareFactory/maf` | `src/langgraph/.venv/bin/python examples/MiniSoftwareFactory/langgraph/app.py` |
-| **GitHubSoftwareFactory** | `dotnet run --project examples/GitHubSoftwareFactory/maf -- --repo owner/repo --issue 1` | `src/langgraph/.venv/bin/python examples/GitHubSoftwareFactory/langgraph/app.py --repo owner/repo --issue 2` |
-| **SalesOrg** | `dotnet run --project examples/SalesOrg/maf` | `src/langgraph/.venv/bin/python examples/SalesOrg/langgraph/app.py` |
+| # | Example | Showcases | MAF (`.NET 10`) | LangGraph (`Python 3.12`) |
+| :---: | :--- | :--- | :--- | :--- |
+| **1** | **SimpleSupportDesk** | Starter org: 1 judge, 2 decisions, 1 agent, 1 actor, Manager gate, Outbox payout | `dotnet run --project examples/SimpleSupportDesk/maf` | `src/langgraph/.venv/bin/python examples/SimpleSupportDesk/langgraph/app.py` |
+| **2** | **RememberingChatBot** | Azure-deployable web chat app, cross-session KV + Foundry vectors, `thread_by`, secret guard | `dotnet run --project examples/RememberingChatBot/maf` (`:8080`) | `src/langgraph/.venv/bin/python examples/RememberingChatBot/langgraph/app.py` (`:8080`) |
+| **3** | **MemoryCompartments** | `private_memory`, overlapping groups, `Restricted` wall, SHA-256 artifacts & hash-chained log | `dotnet run --project examples/MemoryCompartments/maf` | `src/langgraph/.venv/bin/python examples/MemoryCompartments/langgraph/app.py` |
+| **4** | **SocialGraph** | Live SVG web app of 4 persona agents chatting randomly with proven `hops <= 4` termination | `dotnet run --project examples/SocialGraph/maf` (`:8082`) | `src/langgraph/.venv/bin/python examples/SocialGraph/langgraph/app.py` (`:8082`) |
+| **5** | **MiniSoftwareFactory** | Multi-vendor (`gpt-6.2-sol` + `DeepSeek-V4-Flash`), real `.NET 10` CI, hash-pinned `TechLead` gate | `dotnet run --project examples/MiniSoftwareFactory/maf` | `src/langgraph/.venv/bin/python examples/MiniSoftwareFactory/langgraph/app.py` |
+| **6** | **GitHubSoftwareFactory** | Connected to a real GitHub repo: issue triage → bug/feature agents → `unittest` → review → PR | `dotnet run --project examples/GitHubSoftwareFactory/maf -- --repo owner/repo --issue 1` | `src/langgraph/.venv/bin/python examples/GitHubSoftwareFactory/langgraph/app.py --repo owner/repo --issue 2` |
+| **7** | **SalesOrg** | Marketing → Simulated Customer → Sales negotiation (`SalesVP` gate) → Finance ledger & stock | `dotnet run --project examples/SalesOrg/maf` | `src/langgraph/.venv/bin/python examples/SalesOrg/langgraph/app.py` |
 
 ### Run or Visualize Any Level Instantly (Zero C# Boilerplate!)
 

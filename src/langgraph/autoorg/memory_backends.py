@@ -9,9 +9,19 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import re
+import threading
+import uuid
 from typing import Any, Callable
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
 
 
 class OrgSecurityViolationError(PermissionError):
@@ -103,6 +113,7 @@ class JsonFileKvMemoryBackend(MemoryBackendBase):
         self.kind = "Kv"
         self.file_path = file_path
         self.backend_description = f"json_kv ({file_path})"
+        self._lock = threading.RLock()
         self._data: dict[str, dict[str, Any]] = {}
         self._staged: list[tuple[str, str]] = []
         file_path.parent.mkdir(parents=True, exist_ok=True)
@@ -110,44 +121,51 @@ class JsonFileKvMemoryBackend(MemoryBackendBase):
             self._data = json.loads(file_path.read_text(encoding="utf-8"))
 
     def read_all(self) -> list[str]:
-        return [f"{k} = {v.get('Value', v.get('value', ''))}" for k, v in self._data.items()]
+        with self._lock:
+            return [f"{k} = {v.get('Value', v.get('value', ''))}" for k, v in self._data.items()]
 
     def query(self, query_text: str, top_k: int = 5) -> list[str]:
-        q = query_text.strip()
-        if q in self._data:
-            v = self._data[q]
-            return [f"{q} = {v.get('Value', v.get('value', ''))}"]
+        with self._lock:
+            q = query_text.strip()
+            if q in self._data:
+                v = self._data[q]
+                return [f"{q} = {v.get('Value', v.get('value', ''))}"]
         return super().query(query_text, top_k)
 
     def write_or_append(self, key: str | None, content: str, author: str) -> None:
-        k = key if key else f"entry_{len(self._data) + 1}"
-        self._data[k] = {
-            "Value": content,
-            "UpdatedBy": author,
-            "UpdatedAt": datetime.now(timezone.utc).isoformat(),
-        }
-        self._persist()
+        with self._lock:
+            k = key if key else f"entry_{len(self._data) + 1}"
+            self._data[k] = {
+                "Value": content,
+                "UpdatedBy": author,
+                "UpdatedAt": datetime.now(timezone.utc).isoformat(),
+            }
+            self._persist()
 
     def propose(self, content: str, author: str) -> None:
-        self._staged.append((author, content))
+        with self._lock:
+            self._staged.append((author, content))
 
     def peek_staged(self) -> list[tuple[str, str]]:
-        return list(self._staged)
+        with self._lock:
+            return list(self._staged)
 
     def curate_staged(self, pred: Callable[[str], bool] | None = None) -> int:
-        n = 0
-        for by, entry in self._staged:
-            if pred is None or pred(entry):
-                self.write_or_append(f"curated_{len(self._data) + 1}", entry, by)
-                n += 1
-        self._staged.clear()
-        return n
+        with self._lock:
+            n = 0
+            for by, entry in self._staged:
+                if pred is None or pred(entry):
+                    self.write_or_append(f"curated_{len(self._data) + 1}", entry, by)
+                    n += 1
+            self._staged.clear()
+            return n
 
     def clear_staged(self) -> None:
-        self._staged.clear()
+        with self._lock:
+            self._staged.clear()
 
     def _persist(self) -> None:
-        self.file_path.write_text(json.dumps(self._data, indent=2), encoding="utf-8")
+        _atomic_write_text(self.file_path, json.dumps(self._data, indent=2))
 
 
 class HashChainedJsonlLogBackend(MemoryBackendBase):
@@ -156,6 +174,7 @@ class HashChainedJsonlLogBackend(MemoryBackendBase):
         self.kind = "Log"
         self.file_path = file_path
         self.backend_description = f"jsonl_hash_log ({file_path})"
+        self._lock = threading.RLock()
         self._rows: list[dict[str, Any]] = []
         self._last_hash = "GENESIS"
         file_path.parent.mkdir(parents=True, exist_ok=True)
@@ -171,38 +190,41 @@ class HashChainedJsonlLogBackend(MemoryBackendBase):
         return hashlib.sha256(f"{seq}|{author}|{entry}|{prev_hash}".encode("utf-8")).hexdigest()
 
     def read_all(self) -> list[str]:
-        return [f"[#{r['Seq']} sha={r['EntrySha256'][:8]}] {r['Entry']}" for r in self._rows]
+        with self._lock:
+            return [f"[#{r['Seq']} sha={r['EntrySha256'][:8]}] {r['Entry']}" for r in self._rows]
 
     def write_or_append(self, key: str | None, content: str, author: str) -> None:
-        seq = len(self._rows) + 1
-        h = self._row_hash(seq, author, content, self._last_hash)
-        row = {
-            "Seq": seq,
-            "Timestamp": datetime.now(timezone.utc).isoformat(),
-            "Author": author,
-            "Entry": content,
-            "PrevSha256": self._last_hash,
-            "EntrySha256": h,
-        }
-        self._rows.append(row)
-        self._last_hash = h
-        with open(self.file_path, "a", encoding="utf-8") as f:
-            f.write(json.dumps(row) + "\n")
+        with self._lock:
+            seq = len(self._rows) + 1
+            h = self._row_hash(seq, author, content, self._last_hash)
+            row = {
+                "Seq": seq,
+                "Timestamp": datetime.now(timezone.utc).isoformat(),
+                "Author": author,
+                "Entry": content,
+                "PrevSha256": self._last_hash,
+                "EntrySha256": h,
+            }
+            self._rows.append(row)
+            self._last_hash = h
+            with open(self.file_path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(row) + "\n")
 
     def verify_hash_chain(self) -> bool:
-        if not self.file_path.exists():
+        with self._lock:
+            if not self.file_path.exists():
+                return True
+            prev = "GENESIS"
+            for line in self.file_path.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                r = json.loads(line)
+                if r["PrevSha256"] != prev:
+                    return False
+                if r["EntrySha256"] != self._row_hash(r["Seq"], r["Author"], r["Entry"], prev):
+                    return False
+                prev = r["EntrySha256"]
             return True
-        prev = "GENESIS"
-        for line in self.file_path.read_text(encoding="utf-8").splitlines():
-            if not line.strip():
-                continue
-            r = json.loads(line)
-            if r["PrevSha256"] != prev:
-                return False
-            if r["EntrySha256"] != self._row_hash(r["Seq"], r["Author"], r["Entry"], prev):
-                return False
-            prev = r["EntrySha256"]
-        return True
 
     def propose(self, content: str, author: str) -> None:
         raise ValueError("Append-only log does not support staging proposals")

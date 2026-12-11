@@ -31,8 +31,8 @@ Rather than transpiling `.aorg` into thousands of lines of brittle, SDK-coupled 
 
 Zero-rebuild hot-swapping (`engine.HotSwapBundle(nextBundle)`) is allowed **if and only if `contract_sha256` is unchanged** and the new bundle passes `ProofPolicy`. Changing a tool op or message schema changes `contract_sha256`, causing `aorg diff` to report `REDEPLOY_REQUIRED`.
 
-### 2. Sans-I/O Two-Phase `OrgStepKernel`
-Every deterministic actor turn runs through the same pure, zero-I/O state machine in both `.NET` (`AutoOrg.Core`) and `Python` (`autoorg.kernel`):
+### 2. Sans-I/O Two-Phase `OrgStepKernel` / `PythonOrgStepKernel`
+Every deterministic actor turn runs through the same pure, zero-I/O state machine in both `.NET` (`AutoOrg.Core.OrgStepKernel`) and `Python` (`autoorg.kernel.PythonOrgStepKernel`):
 
 1. **At-Least-Once Deduplication**: Checks `ProcessedEnvelopeIds` before executing so duplicate deliveries over Orleans Streams, Service Bus, NATS, or Dapr cannot double-increment counters.
 2. **Causal Ordering (`stash_until`)**: If a `stash_until <cond>` guard is false, returns `Stashed` and defers the envelope cleanly until a later commit replays it.

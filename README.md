@@ -92,7 +92,7 @@ cd src/langgraph && .venv/bin/pytest -v
 - `src/langgraph/` — LangGraph (`Python 3.12`) target:
   - `autoorg` — `PythonOrgStepKernel`, `AutoOrgLangGraphEngine` (`StateGraph` + `interrupt()`), Foundry drivers, concrete memory backends, Z3 SMT verifier.
   - `tests` — Cross-runtime golden conformance, concrete memory/thread, and Z3 proof pytest suite.
-- `examples/` — Progressive `learning-curve/` specs plus isolated live apps (`SimpleSupportDesk`, `RememberingChatBot`, `MemoryCompartments`, `MiniSoftwareFactory`), each with shared `*.aorg` + `bindings/` and symmetric `maf/` & `langgraph/` folders.
+- `examples/` — Progressive `learning-curve/` specs (`01`–`06`) plus 7 isolated dual-runtime live apps (`SimpleSupportDesk`, `RememberingChatBot`, `MemoryCompartments`, `MiniSoftwareFactory`, `SocialGraph`, `GitHubSoftwareFactory`, `SalesOrg`), each with shared `*.aorg` + `bindings/` and symmetric `maf/` & `langgraph/` folders.
 - `tests/AutoOrg.Tests` — `.NET 10` xUnit verification suite.
 - `skills/` — `auto-org-author` and `auto-org-implement` agent skills.
 - `editors/vscode-aorg` — VS Code TextMate syntax highlighting extension for `.aorg`.

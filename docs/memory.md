@@ -24,7 +24,7 @@ Real organizations do not dump every agent into one flat vector database. `auto-
 
 1. **`private_memory { ... }` (Agent-Isolated)**:
    - Declared inside an `agent` block and bound via `[memories."AgentName.store_name"]`.
-   - Automatically exposed to that agent as `private_write_<store>` and injected into its context—**physically unreadable by any sibling agent** (`OrgSecurityViolationException`).
+   - Automatically exposed to that agent as `private_write_<store>` and injected into its context—**isolated by `ScopedMemoryBroker` so any cross-agent read/write raises `OrgSecurityViolationException` (`.NET`) / `OrgSecurityViolationError` (`Python`)**.
 2. **Overlapping `memory_group`s (Compartments)**:
    - Group shared `memory` stores with per-store capabilities (`read`, `write`, `append`, `propose`, `curate`), optionally attenuated per agent (`OpsShared(read)`).
    - `propose` writes into a **staging quarantine**—invisible to `read`/`query` consumers until explicitly curated, preventing hallucinated lessons from poisoning shared memory.

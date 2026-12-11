@@ -139,10 +139,9 @@ engine = AutoOrgLangGraphEngine.from_files(
     bundle_path="desk.orgir.json",
     bindings_path="../bindings/aorg.prod.toml",
     tools={"PaymentApi": payment_api_tool},
-    approval_handler=None,  # Return __interrupt__ to caller instead of blocking!
+    approval_handler=None,        # Return __interrupt__ to caller instead of blocking!
+    checkpointer=checkpointer,    # Durable Postgres checkpointer for parked human gates!
 )
-engine._checkpointer = checkpointer
-engine._outer_graph = engine._build_outer_langgraph()
 
 @app.post("/api/tickets")
 def submit_ticket(ticket_id: str, body: str):
@@ -156,11 +155,7 @@ def submit_ticket(ticket_id: str, body: str):
 
 @app.post("/api/approvals/{ticket_id}")
 def approve_ticket(ticket_id: str, approved: bool, principal: str, reason: str = ""):
-    cfg = {"configurable": {"thread_id": ticket_id}}
-    engine._outer_graph.invoke(
-        Command(resume={"approved": approved, "principal": principal, "reason": reason}),
-        config=cfg,
-    )
+    engine.resume_approval(ticket_id, {"approved": approved, "principal": principal, "reason": reason})
     return {"status": "resumed", "outputs": engine.get_external_outputs(ticket_id)}
 ```
 

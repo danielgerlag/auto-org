@@ -213,3 +213,41 @@ def test_all_example_langgraph_bundles_load_in_python_kernel(rel_bundle):
     assert len(kernel.actors) >= 1
     assert bundle["contractSha256"]
     assert bundle["lawSha256"]
+
+
+def test_review_regressions_pending_effect_nan_tunables_idem_escape_and_thread_keys(tmp_path):
+    from autoorg.foundry_drivers import JsonDirThreadStore
+
+    # 1. NaN / Inf tunables are rejected by validate_tunables
+    bundle = load_bundle()
+    with pytest.raises(OrgBindingsValidationError):
+        validate_tunables({"tunables": {"ScreenRoute#0": float("nan")}}, bundle)
+    with pytest.raises(OrgBindingsValidationError):
+        validate_tunables({"tunables": {"ScreenRoute#0": float("inf")}}, bundle)
+
+    # 2. advance() raises if pending pre-commit effect has not been resumed
+    kernel = PythonOrgStepKernel(bundle)
+    st0 = kernel.create_initial_state("RefundGateActor")
+    env = OrgEnvelope("e1", "T1", "Customer", "RefundGateActor", "CustomerTicket", {"ticket_id": "T1", "body": "hi"})
+    sess = kernel.begin_turn("RefundGateActor", "T1", st0, env)
+    step = sess.advance()
+    assert step["outcome"] == "need_effect"
+    with pytest.raises(RuntimeError):
+        sess.advance()
+
+    # 3. IdempotencyKey escapes ':' so ("a:b", "c") != ("a", "b:c")
+    e1 = OrgEnvelope("c", "a:b", "SupportAgent", "RefundGateActor", "DraftResolution", {"ticket_id": "a:b", "reply": "ok", "refund_usd": 40})
+    e2 = OrgEnvelope("b:c", "a", "SupportAgent", "RefundGateActor", "DraftResolution", {"ticket_id": "a", "reply": "ok", "refund_usd": 40})
+    r1 = kernel.begin_turn("RefundGateActor", "a:b", st0, e1).advance()
+    r2 = kernel.begin_turn("RefundGateActor", "a", st0, e2).advance()
+    k1 = next(o["idempotency_key"] for o in r1["outbox"] if o["kind"] == "irreversible_tool")
+    k2 = next(o["idempotency_key"] for o in r2["outbox"] if o["kind"] == "irreversible_tool")
+    assert k1 != k2
+
+    # 4. JsonDirThreadStore does not collide keys with different punctuation
+    ts = JsonDirThreadStore(tmp_path / "threads")
+    ts.save("ChatAgent", "alice@example.com", [{"role": "user", "content": "one"}])
+    ts.save("ChatAgent", "alice_example_com", [{"role": "user", "content": "two"}])
+    assert ts.load("ChatAgent", "alice@example.com")[0]["content"] == "one"
+    assert ts.load("ChatAgent", "alice_example_com")[0]["content"] == "two"
+    assert ts.list_keys("ChatAgent") == ["alice@example.com", "alice_example_com"]
