@@ -60,11 +60,11 @@ public static class AorgCliRunner
             aorg 1.0.0 — Autonomous Organization Language CLI (Three-Plane Architecture)
 
             Commands:
-              aorg verify <spec.aorg> [--emit-tla <dir>]
-                  Run static/taint analysis, continuous tunable interval proofs, and exhaustive model checking.
+              aorg verify <spec.aorg> [--emit-tla <dir>] [--backend bfs|tlc]
+                  Run static/taint analysis, continuous tunable interval proofs, and exhaustive model checking (built-in BFS or external TLA+ TLC).
 
-              aorg build <spec.aorg> [-o <bundle.orgir.json>]
-                  Verify spec and emit a proof-carrying Plane 1 OrgBundle (contract_sha256 + law_sha256 + structured IR).
+              aorg build <spec.aorg> [-o <bundle.orgir.json>] [--backend bfs|tlc]
+                  Verify spec and emit a proof-carrying Plane 1 OrgBundle (`dev_bfs` or `strict_formal` with `--backend tlc`).
 
               aorg fetch <spec.aorg> [--update]
                   Resolve remote `github:` / `https:` imports and skills, pin commit SHAs + SHA-256 digests in `aorg.lock`, and populate `.aorg/cache/`.
@@ -162,9 +162,10 @@ public static class AorgCliRunner
 
     private static async Task<int> CmdVerifyAsync(string[] args, TextWriter stdout, TextWriter stderr)
     {
-        if (args.Length < 1) { stderr.WriteLine("Usage: aorg verify <spec.aorg> [--emit-tla <dir>]"); return 1; }
+        if (args.Length < 1) { stderr.WriteLine("Usage: aorg verify <spec.aorg> [--emit-tla <dir>] [--backend bfs|tlc]"); return 1; }
         var specPath = args[0];
         var emitTlaDir = GetOption(args, "--emit-tla");
+        var backend = (GetOption(args, "--backend") ?? "bfs").ToLowerInvariant();
 
         var spec = AorgParser.ParseFile(specPath);
         var (contractHash, lawHash) = OrgBundle.ComputeHashes(spec);
@@ -210,6 +211,16 @@ public static class AorgCliRunner
                 }
                 return 1;
             }
+            if (backend == "tlc")
+            {
+                var tlc = TlcRunner.VerifyOrgSpec(spec, v, emitTlaDir);
+                stdout.WriteLine($"[TLC]    {v.Name}: {(tlc.Passed ? "PASS" : "FAIL")} (generated={tlc.StatesGenerated}, distinct={tlc.DistinctStates}, {tlc.ElapsedMs}ms)");
+                if (!tlc.Passed)
+                {
+                    stderr.WriteLine($"TLC VIOLATION: {tlc.ViolatedProperty}\n{tlc.RawOutput}");
+                    return 1;
+                }
+            }
         }
 
         stdout.WriteLine("[OK]     All verification checks passed.");
@@ -218,9 +229,10 @@ public static class AorgCliRunner
 
     private static async Task<int> CmdBuildAsync(string[] args, TextWriter stdout, TextWriter stderr)
     {
-        if (args.Length < 1) { stderr.WriteLine("Usage: aorg build <spec.aorg> [-o <bundle.orgir.json>]"); return 1; }
+        if (args.Length < 1) { stderr.WriteLine("Usage: aorg build <spec.aorg> [-o <bundle.orgir.json>] [--backend bfs|tlc]"); return 1; }
         var specPath = args[0];
         var outPath = GetOption(args, "-o") ?? Path.ChangeExtension(specPath, ".orgir.json");
+        var backend = (GetOption(args, "--backend") ?? "bfs").ToLowerInvariant();
 
         var src = await File.ReadAllTextAsync(specPath);
         var spec = AorgParser.ParseFile(specPath);
@@ -249,13 +261,29 @@ public static class AorgCliRunner
                 stderr.WriteLine($"[MODEL FAIL] {v.Name}: {rep.ViolatedProperty}");
                 return 1;
             }
-            totalStates += rep.ExploredStates;
-            totalTrans += rep.TransitionsExplored;
+            if (backend == "tlc")
+            {
+                var tlc = TlcRunner.VerifyOrgSpec(spec, v);
+                if (!tlc.Passed)
+                {
+                    stderr.WriteLine($"[TLC FAIL] {v.Name}: {tlc.ViolatedProperty}");
+                    return 1;
+                }
+                totalStates += tlc.DistinctStates;
+                totalTrans += tlc.StatesGenerated;
+            }
+            else
+            {
+                totalStates += rep.ExploredStates;
+                totalTrans += rep.TransitionsExplored;
+            }
             provedProps.AddRange(v.Invariants.Select(i => i.Name));
             provedProps.AddRange(v.Temporals.Select(t => t.Name));
         }
 
-        var attest = new ProofAttestation("dev_bfs", true, totalStates, totalTrans, provedProps, "aorg/1.0.0");
+        var tier = backend == "tlc" ? "strict_formal" : "dev_bfs";
+        var prover = backend == "tlc" ? "aorg/1.0.0+TLC" : "aorg/1.0.0";
+        var attest = new ProofAttestation(tier, true, totalStates, totalTrans, provedProps, prover);
         var bundle = OrgBundle.Build(spec, src, attest);
         var dir = Path.GetDirectoryName(Path.GetFullPath(outPath));
         if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);

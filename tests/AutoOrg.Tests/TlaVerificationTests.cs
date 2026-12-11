@@ -1,0 +1,92 @@
+using AutoOrg.Core;
+using AutoOrg.Verify;
+using Xunit;
+
+namespace AutoOrg.Tests;
+
+public sealed class TlaVerificationTests
+{
+    private static string FindRepoRoot()
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (dir is not null && !File.Exists(Path.Combine(dir.FullName, "AutoOrg.slnx")))
+            dir = dir.Parent;
+        return dir?.FullName ?? Directory.GetCurrentDirectory();
+    }
+
+    [Fact]
+    public void RuntimeProtocolSpecs_PassRealTlcModelChecking()
+    {
+        if (!TlcRunner.IsAvailable()) return;
+
+        var root = FindRepoRoot();
+        var outbox = TlcRunner.VerifyFile(
+            Path.Combine(root, "specs", "tla", "TwoPhaseOutbox.tla"),
+            Path.Combine(root, "specs", "tla", "TwoPhaseOutbox.cfg"),
+            "TwoPhaseOutbox");
+        Assert.True(outbox.Passed, outbox.RawOutput);
+        Assert.True(outbox.DistinctStates > 100);
+
+        var stash = TlcRunner.VerifyFile(
+            Path.Combine(root, "specs", "tla", "StashAndApprovalGate.tla"),
+            Path.Combine(root, "specs", "tla", "StashAndApprovalGate.cfg"),
+            "StashAndApprovalGate");
+        Assert.True(stash.Passed, stash.RawOutput);
+        Assert.True(stash.DistinctStates > 10);
+    }
+
+    [Fact]
+    public void TlaEmitterAndTlcRunner_ProveValidSpecCatchViolatedSpecAndUnlockStrictFormal()
+    {
+        if (!TlcRunner.IsAvailable()) return;
+
+        var root = FindRepoRoot();
+        var deskPath = Path.Combine(root, "examples", "SimpleSupportDesk", "desk.aorg");
+        var deskSrc = File.ReadAllText(deskPath);
+        var deskSpec = AorgParser.ParseFile(deskPath);
+
+        // 1. Valid spec passes TLC and produces a valid StrictFormal OrgBundle!
+        var tlcPass = TlcRunner.VerifyOrgSpec(deskSpec, deskSpec.Verifications[0]);
+        Assert.True(tlcPass.Passed, tlcPass.RawOutput);
+        Assert.True(tlcPass.DistinctStates > 5);
+
+        var attest = new ProofAttestation("strict_formal", true, tlcPass.DistinctStates, tlcPass.StatesGenerated, ["HighRefundRequiresManager"], "aorg/1.0.0+TLC");
+        var bundle = OrgBundle.Build(deskSpec, deskSrc, attest);
+        bundle.VerifyIntegrity(ProofPolicy.StrictFormal);
+
+        // 2. Broken spec (removes Manager approval gate on >$100 refund) MUST fail TLC!
+        const string brokenSrc = """
+            org BrokenDesk version "0.1.0" {
+              msg Pay(id: Id, amount: Int)
+              role Manager { sla: 1h on_timeout -> default_reject }
+              actor PayActor keyed_by(id: Id) {
+                state {
+                  paid: Bool = false
+                  amount: Int = 0
+                  approvals: Set<Str> = {}
+                }
+                on ev: Pay from Customer {
+                  amount = ev.amount
+                  paid = true
+                }
+              }
+              verify BrokenProof {
+                bounds {
+                  Id: {"T1"}
+                  amount: {50, 250}
+                  MaxMailboxes: {3}
+                  MaxAgentSteps: {1}
+                }
+                world_emit Customer : Pay -> PayActor
+                invariant MustHaveManagerOver100:
+                  always forall p in PayActor:
+                    (p.paid && p.amount > 100) implies (Manager in p.approvals)
+              }
+            }
+            """;
+        var brokenSpec = AorgParser.Parse(brokenSrc);
+        var tlcFail = TlcRunner.VerifyOrgSpec(brokenSpec, brokenSpec.Verifications[0]);
+        Assert.False(tlcFail.Passed);
+        Assert.Contains("MustHaveManagerOver100", tlcFail.ViolatedProperty ?? tlcFail.RawOutput);
+    }
+}

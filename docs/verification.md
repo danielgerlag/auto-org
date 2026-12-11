@@ -53,3 +53,27 @@ dotnet run --project src/core/AutoOrg.Cli -- conformance examples/SimpleSupportD
 # Replay and assert identical state fields, outcomes, and idempotency keys in Python
 cd src/langgraph && .venv/bin/pytest -v
 ```
+
+---
+
+## External TLA+ / TLC Verification (`--backend tlc`)
+
+The repository pins **Temurin 21** via `mise.toml` so anyone can run the official TLA+ **TLC** model checker locally or in CI:
+
+```bash
+# 1. Install the pinned JDK (one-time) and download tla2tools.jar
+mise install
+mkdir -p ~/.aorg/tools
+curl -fsSL https://github.com/tlaplus/tlaplus/releases/latest/download/tla2tools.jar -o ~/.aorg/tools/tla2tools.jar
+
+# 2. Verify any .aorg spec with real TLC (or seal a ProofPolicy.StrictFormal OrgBundle!)
+dotnet run --project src/core/AutoOrg.Cli -- verify examples/GitHubSoftwareFactory/github-factory.aorg --backend tlc
+dotnet run --project src/core/AutoOrg.Cli -- build  examples/GitHubSoftwareFactory/github-factory.aorg --backend tlc
+
+# 3. Verify auto-org's own core runtime protocol specs (`specs/tla/`)
+mise exec -- java -cp ~/.aorg/tools/tla2tools.jar tlc2.TLC -workers auto -cleanup -deadlock -config specs/tla/TwoPhaseOutbox.cfg specs/tla/TwoPhaseOutbox.tla
+mise exec -- java -cp ~/.aorg/tools/tla2tools.jar tlc2.TLC -workers auto -cleanup -deadlock -config specs/tla/StashAndApprovalGate.cfg specs/tla/StashAndApprovalGate.tla
+```
+
+- `specs/tla/TwoPhaseOutbox.tla` proves **exactly-once external effects** and **eventual outbox drain** under arbitrary actor crashes and at-least-once network redeliveries.
+- `specs/tla/StashAndApprovalGate.tla` proves **no stale-hash approvals**, **causal `stash_until` replay**, and **eventual publish** under out-of-order message arrival.
