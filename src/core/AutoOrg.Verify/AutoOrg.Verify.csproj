@@ -8,6 +8,7 @@
     <TargetFramework>net10.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
+    <Description>Formal model checker, continuous tunable interval prover, TLA+ emitter, and TLC runner for auto-org (.aorg).</Description>
   </PropertyGroup>
 
 </Project>

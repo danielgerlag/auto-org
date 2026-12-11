@@ -1,11 +1,14 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "autoorg-langgraph"
-version = "1.0.0"
-description = "Plane 1 Python Sans-I/O OrgStepKernel, LangGraph Materializer, and Z3 Verifier for auto-org (.aorg) OrgBundles"
+version = "0.1.0a1"
+description = "Plane 1 Python Sans-I/O OrgStepKernel, LangGraph Materializer, Deep Agents harness, and Z3 Verifier for auto-org (.aorg) OrgBundles"
+readme = "README.md"
+license = "MIT"
+authors = [{ name = "Daniel Gerlag" }]
 requires-python = ">=3.11"
 dependencies = [
     "langgraph>=0.2",
@@ -14,6 +17,15 @@ dependencies = [
     "azure-identity>=1.19",
 ]
 
+[project.urls]
+Homepage = "https://danielgerlag.github.io/auto-org/"
+Documentation = "https://danielgerlag.github.io/auto-org/langgraph-guide"
+Repository = "https://github.com/danielgerlag/auto-org"
+
 [project.optional-dependencies]
-dev = ["pytest>=8.0"]
+dev = ["pytest>=8.0", "build>=1.2", "twine>=5.0"]
 deepagents = ["deepagents>=0.7", "langchain-openai>=0.3"]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["autoorg*"]

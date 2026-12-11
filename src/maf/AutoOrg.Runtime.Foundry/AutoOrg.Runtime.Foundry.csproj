@@ -18,6 +18,7 @@
     <TargetFramework>net10.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
+    <Description>Microsoft Agent Framework, Microsoft Foundry, and GitHub Copilot SDK runtime for auto-org (.aorg) OrgBundles.</Description>
   </PropertyGroup>
 
 </Project>

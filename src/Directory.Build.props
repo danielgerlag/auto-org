@@ -1,0 +1,21 @@
+<Project>
+  <PropertyGroup>
+    <Version Condition="'$(Version)' == ''">0.1.0-preview.1</Version>
+    <Authors>Daniel Gerlag</Authors>
+    <Company>auto-org</Company>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageProjectUrl>https://danielgerlag.github.io/auto-org/</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/danielgerlag/auto-org</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PackageTags>auto-org;aorg;ai-agents;actors;formal-verification;tlaplus;maf;orleans;langgraph</PackageTags>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <IncludeSymbols>true</IncludeSymbols>
+    <SymbolPackageFormat>snupkg</SymbolPackageFormat>
+    <ContinuousIntegrationBuild Condition="'$(GITHUB_ACTIONS)' == 'true'">true</ContinuousIntegrationBuild>
+    <CopilotSkipCliDownload Condition="'$(Configuration)' == 'Release'">true</CopilotSkipCliDownload>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="$(MSBuildThisFileDirectory)..\README.md" Pack="true" PackagePath="\" Visible="false" />
+  </ItemGroup>
+</Project>

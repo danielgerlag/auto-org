@@ -1,0 +1,141 @@
+name: Release Packages (NuGet & PyPI)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version without leading 'v' (e.g. 0.1.0-preview.1 or 0.1.0)"
+        required: true
+        type: string
+      dry_run:
+        description: "Build & validate packages without publishing"
+        required: false
+        default: true
+        type: boolean
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Download TLA+ TLC
+        run: |
+          mkdir -p ~/.aorg/tools
+          curl -fsSL https://github.com/tlaplus/tlaplus/releases/latest/download/tla2tools.jar -o ~/.aorg/tools/tla2tools.jar
+      - name: Verify .NET + TLC + Python
+        run: |
+          dotnet test AutoOrg.slnx -c Release
+          pip install -e "src/langgraph[dev,deepagents]"
+          (cd src/langgraph && pytest -v)
+
+  publish-nuget:
+    needs: verify
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Resolve package version
+        id: ver
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "version=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Pack .NET NuGet packages
+        run: |
+          mkdir -p dist-nuget
+          for proj in \
+            src/core/AutoOrg.Core/AutoOrg.Core.csproj \
+            src/core/AutoOrg.Verify/AutoOrg.Verify.csproj \
+            src/core/AutoOrg.Visualizer/AutoOrg.Visualizer.csproj \
+            src/maf/AutoOrg.Contracts.Generator/AutoOrg.Contracts.Generator.csproj \
+            src/maf/AutoOrg.Runtime.Foundry/AutoOrg.Runtime.Foundry.csproj \
+            src/maf/AutoOrg.Runtime.Orleans/AutoOrg.Runtime.Orleans.csproj \
+            src/core/AutoOrg.Cli/AutoOrg.Cli.csproj; do
+            dotnet pack "$proj" -c Release -p:Version="${{ steps.ver.outputs.version }}" -o dist-nuget
+          done
+          ls -la dist-nuget
+
+      - name: NuGet Trusted Publishing Login (OIDC)
+        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.dry_run }}
+        uses: NuGet/login@v1
+        id: nuget-login
+        with:
+          user: ${{ vars.NUGET_USER }}
+
+      - name: Push packages to NuGet.org
+        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.dry_run }}
+        run: |
+          dotnet nuget push "dist-nuget/*.nupkg" \
+            --api-key "${{ steps.nuget-login.outputs.NUGET_API_KEY }}" \
+            --source https://api.nuget.org/v3/index.json \
+            --skip-duplicate
+
+  publish-pypi:
+    needs: verify
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set PEP 440 version & build Python wheel/sdist
+        shell: bash
+        run: |
+          RAW_VER="${{ github.event_name == 'workflow_dispatch' && inputs.version || '' }}"
+          if [ -z "$RAW_VER" ]; then RAW_VER="${GITHUB_REF_NAME#v}"; fi
+          python3 - "$RAW_VER" <<'PY'
+          import re, sys
+          from pathlib import Path
+
+          raw = sys.argv[1]
+          # Convert SemVer prereleases (e.g. 0.1.0-preview.1 / 0.1.0-rc.1) to PEP 440 (0.1.0a1 / 0.1.0rc1)
+          pep = re.sub(r"-preview\.?(\d+)$", r"a\1", raw)
+          pep = re.sub(r"-alpha\.?(\d+)$", r"a\1", pep)
+          pep = re.sub(r"-beta\.?(\d+)$", r"b\1", pep)
+          pep = re.sub(r"-rc\.?(\d+)$", r"rc\1", pep)
+          p = Path("src/langgraph/pyproject.toml")
+          txt = p.read_text(encoding="utf-8")
+          new_txt, n = re.subn(r'(?m)^version\s*=\s*"[^"]+"', f'version = "{pep}"', txt, count=1)
+          assert n == 1, "Failed to update version in pyproject.toml"
+          p.write_text(new_txt, encoding="utf-8")
+          print(f"Prepared autoorg-langgraph version: {raw} -> {pep}")
+          PY
+          python -m pip install --upgrade pip build twine
+          python -m build --outdir dist-py src/langgraph
+          twine check dist-py/*
+
+      - name: Publish to PyPI via OIDC Trusted Publishing
+        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.dry_run }}
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist-py/
+          skip-existing: true

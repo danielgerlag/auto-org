@@ -4,6 +4,7 @@
     <TargetFramework>net10.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
+    <Description>Core parser, AST, Sans-I/O OrgStepKernel, proof-carrying OrgBundle, and bindings loader for auto-org (.aorg).</Description>
   </PropertyGroup>
 
 </Project>

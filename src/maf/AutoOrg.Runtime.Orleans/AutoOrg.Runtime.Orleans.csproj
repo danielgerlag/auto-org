@@ -15,6 +15,8 @@
     <TargetFramework>net10.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
+    <Description>Generic Microsoft Orleans Virtual Grain runtime with durable two-phase outbox and SLA reminders for auto-org (.aorg).</Description>
+    <CopilotSkipCliDownload>true</CopilotSkipCliDownload>
   </PropertyGroup>
 
 </Project>
