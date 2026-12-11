@@ -1,0 +1,49 @@
+# SalesOrg concrete bindings (shared by both MAF .NET and LangGraph Python)
+[foundry]
+endpoint = "https://daniel-foundry-1.cognitiveservices.azure.com"
+
+[models.tiers."org-llm"]
+provider = "foundry"
+deployment = "gpt-5.4-mini"
+protocol = "chat_completions"
+
+[judges.decision_tiers."fast-judge"]
+provider = "foundry"
+deployment = "gpt-4.1-nano"
+mode = "calibrated_logprobs"
+
+[tunables]
+"CampaignCompliance#0" = 0.65
+
+[memories.ProductCatalog]
+backend = "json_kv"
+path = "../data/product-catalog.json"
+
+[memories.PricingRules]
+backend = "json_kv"
+path = "../data/pricing-rules.json"
+
+[memories.BrandPlaybook]
+backend = "foundry_embeddings"
+deployment = "text-embedding-3-small"
+path = "../data/brand-playbook.vectors.json"
+
+[memories.RevenueAuditLog]
+backend = "jsonl_hash_log"
+path = "../data/revenue-audit.jsonl"
+
+[memories."MarketingAgent.campaign_notes"]
+backend = "json_kv"
+path = "../data/private/marketing-notes.json"
+
+[memories."SalesAgent.deal_notes"]
+backend = "json_kv"
+path = "../data/private/sales-notes.json"
+
+[memories."FinanceAgent.reconciliation_notes"]
+backend = "json_kv"
+path = "../data/private/finance-notes.json"
+
+[threads]
+backend = "json_dir"
+path = "../data/threads"

@@ -21,6 +21,23 @@ Building real autonomous businesses or software factories purely out of prompt c
 
 ---
 
+## Why a New Language (Instead of a Library or YAML)?
+
+A fair first question is: *"Why invent `.aorg` instead of writing this in C#, Python, or a YAML workflow?"*
+
+| Approach | What Breaks at Organizational Scale |
+| :--- | :--- |
+| **Plain C# / Python SDKs** | General-purpose code is Turing-complete. Once routing, permissions, retry loops, and approval gates are scattered across classes, callbacks, and DI containers, **you can no longer statically prove** that no agent can reach `LedgerApi`, that `Restricted` memory never leaks to `External`, or that a stale approval can't slip past a new patch. |
+| **YAML / JSON DAGs** | Fine for linear chains, painful for real organizations. Businesses aren't DAGs—they need keyed stateful actors, out-of-order concurrency (`stash_until`), bounded negotiation loops, continuous `tunable` decision tables, and two-phase post-commit outboxes. Stuffing those into YAML creates an untyped, unverified mini-language anyway. |
+| **`.aorg` (Law) + Native Code (Leaves)** | `.aorg` is **deliberately constrained where law matters**—giving static taint analysis, Z3 SMT, and exhaustive model checking a small, decidable surface they can prove in milliseconds—while leaving HTTP calls, database queries, and custom math in native C# or Python Plane 3 adapters. |
+
+In short, `.aorg` gives you three things neither libraries nor YAML provide together:
+- **Auditable density**: An entire department—agents, judges, human authorities, memory walls, and safety invariants—fits in ~100 lines readable by engineers, security reviewers, and coding agents alike.
+- **Provability before deployment**: Safety and liveness are checked mathematically *before* the org ever runs, not hoped for after the fact.
+- **Runtime portability**: One verified `.aorg` bundle executes identically on **Microsoft Agent Framework / Orleans (`.NET`)** and **LangGraph (`Python`)** with zero rewritten orchestration logic.
+
+---
+
 ## The Organizational Quartet
 
 `auto-org` contains zero domain-specific keywords. Every organization emerges from composing four active roles plus memory and governance:
@@ -66,6 +83,7 @@ Instead of brittle full-code transpilation, `auto-org` separates law, contracts,
 - **[Three-Plane Architecture](./architecture.md)** — How `OrgBundle`, `OrgStepKernel`, two-phase Outbox, and optional zero-logic contracts fit together.
 - **[Memory & Concrete Bindings](./memory.md)** — Private agent memory, compartmentalized `memory_group`s, `propose` quarantine, and concrete disk/vector/hash-log bindings.
 - **[Formal Verification](./verification.md)** — Continuous `tunable` interval/Z3 proofs, demonic-agent BFS model checking, TLA+ export, and cross-language conformance.
+- **[Testing & Simulation](./testing.md)** — Offline Sans-I/O `OrgStepKernel` unit tests, `aorg replay`, `--mock-tools` dry-runs, and simulated-world testing patterns.
 - **[Runtimes Overview](./runtimes.md)** — How the exact same `OrgBundle` runs natively across `.NET 10` and `Python 3.12`.
 - **[CLI & Authoring Skills](./cli.md)** — `aorg` CLI commands plus `auto-org-author` and `auto-org-implement` skills.
 - **[Roadmap](./roadmap.md)** — Shipped v1.0 baseline and upcoming v1.1–v3.0 milestones.

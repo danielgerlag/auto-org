@@ -1,0 +1,2823 @@
+{
+  "bundleVersion": "1.0",
+  "orgName": "SalesOrg",
+  "orgVersion": "0.1.0",
+  "contractSha256": "16a95129395a27794494f42df42e2c6ac7c5185d27f857161ef73c996de39709",
+  "lawSha256": "9e0b89b8252b5d77ed4832ae24fe5f97a5ada043ad8d8b9d836ecb55d091d6bf",
+  "attestation": {
+    "tier": "dev_bfs",
+    "passed": true,
+    "exploredStates": 85,
+    "transitionsExplored": 117,
+    "propertiesProved": [
+      "HighDiscountRequiresSalesVP",
+      "NeverOverDiscount",
+      "NeverOversellStock"
+    ],
+    "verifierVersion": "aorg/1.0.0"
+  },
+  "ir": {
+    "name": "SalesOrg",
+    "version": "0.1.0",
+    "enums": [],
+    "messages": [
+      {
+        "name": "LaunchCampaign",
+        "fields": [
+          {
+            "name": "deal_id",
+            "typeName": "Id"
+          },
+          {
+            "name": "sku",
+            "typeName": "Str"
+          },
+          {
+            "name": "qty",
+            "typeName": "Int"
+          },
+          {
+            "name": "unit_price_usd",
+            "typeName": "Int"
+          },
+          {
+            "name": "lead_name",
+            "typeName": "Str"
+          },
+          {
+            "name": "lead_persona",
+            "typeName": "Str"
+          }
+        ]
+      },
+      {
+        "name": "CampaignBrief",
+        "fields": [
+          {
+            "name": "deal_id",
+            "typeName": "Id"
+          },
+          {
+            "name": "sku",
+            "typeName": "Str"
+          },
+          {
+            "name": "qty",
+            "typeName": "Int"
+          },
+          {
+            "name": "unit_price_usd",
+            "typeName": "Int"
+          },
+          {
+            "name": "lead_name",
+            "typeName": "Str"
+          },
+          {
+            "name": "lead_persona",
+            "typeName": "Str"
+          }
+        ]
+      },
+      {
+        "name": "CampaignEmailDraft",
+        "fields": [
+          {
+            "name": "deal_id",
+            "typeName": "Id"
+          },
+          {
+            "name": "subject",
+            "typeName": "Str"
+          },
+          {
+            "name": "body",
+            "typeName": "Str"
+          }
+        ]
+      },
+      {
+        "name": "OutboundEmail",
+        "fields": [
+          {
+            "name": "deal_id",
+            "typeName": "Id"
+          },
+          {
+            "name": "sku",
+            "typeName": "Str"
+          },
+          {
+            "name": "qty",
+            "typeName": "Int"
+          },
+          {
+            "name": "unit_price_usd",
+            "typeName": "Int"
+          },
+          {
+            "name": "lead_name",
+            "typeName": "Str"
+          },
+          {
+            "name": "lead_persona",
+            "typeName": "Str"
+          },
+          {
+            "name": "subject",
+            "typeName": "Str"
+          },
+          {
+            "name": "body",
+            "typeName": "Str"
+          }
+        ]
+      },
+      {
+        "name": "CustomerReply",
+        "fields": [
+          {
+            "name": "deal_id",
+            "typeName": "Id"
+          },
+          {
+            "name": "message",
+            "typeName": "Str"
+          },
+          {
+            "name": "accepted",
+            "typeName": "Bool"
+          },
+          {
+            "name": "requested_discount_pct",
+            "typeName": "Int"
+          }
+        ]
+      },
+      {
+        "name": "SalesPrompt",
+        "fields": [
+          {
+            "name": "deal_id",
+            "typeName": "Id"
+          },
+          {
+            "name": "sku",
+            "typeName": "Str"
+          },
+          {
+            "name": "qty",
+            "typeName": "Int"
+          },
+          {
+            "name": "unit_price_usd",
+            "typeName": "Int"
+          },
+          {
+            "name": "lead_name",
+            "typeName": "Str"
+          },
+          {
+            "name": "customer_message",
+            "typeName": "Str"
+          },
+          {
+            "name": "requested_discount_pct",
+            "typeName": "Int"
+          },
+          {
+            "name": "turn",
+            "typeName": "Int"
+          }
+        ]
+      },
+      {
+        "name": "SalesOffer",
+        "fields": [
+          {
+            "name": "deal_id",
+            "typeName": "Id"
+          },
+          {
+            "name": "reply",
+            "typeName": "Str"
+          },
+          {
+            "name": "offered_discount_pct",
+            "typeName": "Int"
+          },
+          {
+            "name": "ready_to_close",
+            "typeName": "Bool"
+          }
+        ]
+      },
+      {
+        "name": "ApprovalGranted",
+        "fields": [
+          {
+            "name": "deal_id",
+            "typeName": "Id"
+          },
+          {
+            "name": "role",
+            "typeName": "Str"
+          },
+          {
+            "name": "payload_hash",
+            "typeName": "Hash"
+          }
+        ]
+      },
+      {
+        "name": "OrderClosed",
+        "fields": [
+          {
+            "name": "deal_id",
+            "typeName": "Id"
+          },
+          {
+            "name": "sku",
+            "typeName": "Str"
+          },
+          {
+            "name": "qty",
+            "typeName": "Int"
+          },
+          {
+            "name": "total_usd",
+            "typeName": "Int"
+          },
+          {
+            "name": "discount_pct",
+            "typeName": "Int"
+          },
+          {
+            "name": "lead_name",
+            "typeName": "Str"
+          }
+        ]
+      },
+      {
+        "name": "FinanceCheckRequest",
+        "fields": [
+          {
+            "name": "deal_id",
+            "typeName": "Id"
+          },
+          {
+            "name": "sku",
+            "typeName": "Str"
+          },
+          {
+            "name": "qty",
+            "typeName": "Int"
+          },
+          {
+            "name": "total_usd",
+            "typeName": "Int"
+          },
+          {
+            "name": "discount_pct",
+            "typeName": "Int"
+          },
+          {
+            "name": "available_stock",
+            "typeName": "Int"
+          }
+        ]
+      },
+      {
+        "name": "FinanceVerification",
+        "fields": [
+          {
+            "name": "deal_id",
+            "typeName": "Id"
+          },
+          {
+            "name": "approved",
+            "typeName": "Bool"
+          },
+          {
+            "name": "ledger_memo",
+            "typeName": "Str"
+          }
+        ]
+      },
+      {
+        "name": "DealOutcome",
+        "fields": [
+          {
+            "name": "deal_id",
+            "typeName": "Id"
+          },
+          {
+            "name": "status",
+            "typeName": "Str"
+          },
+          {
+            "name": "sku",
+            "typeName": "Str"
+          },
+          {
+            "name": "qty",
+            "typeName": "Int"
+          },
+          {
+            "name": "total_usd",
+            "typeName": "Int"
+          },
+          {
+            "name": "note",
+            "typeName": "Str"
+          }
+        ]
+      }
+    ],
+    "tools": [
+      {
+        "name": "StockLookup",
+        "effect": "ReadOnly",
+        "opDecls": [
+          {
+            "name": "check_stock",
+            "params": [
+              {
+                "name": "sku",
+                "typeName": "Str"
+              }
+            ],
+            "returnType": "Int"
+          }
+        ]
+      },
+      {
+        "name": "EmailApi",
+        "effect": "ExternalIrreversible",
+        "opDecls": [
+          {
+            "name": "send_campaign_email",
+            "params": [
+              {
+                "name": "deal_id",
+                "typeName": "Id"
+              },
+              {
+                "name": "lead_name",
+                "typeName": "Str"
+              },
+              {
+                "name": "subject",
+                "typeName": "Str"
+              },
+              {
+                "name": "body",
+                "typeName": "Str"
+              }
+            ],
+            "returnType": "Str"
+          }
+        ]
+      },
+      {
+        "name": "InventoryApi",
+        "effect": "ExternalIrreversible",
+        "opDecls": [
+          {
+            "name": "decrement_stock",
+            "params": [
+              {
+                "name": "deal_id",
+                "typeName": "Id"
+              },
+              {
+                "name": "sku",
+                "typeName": "Str"
+              },
+              {
+                "name": "qty",
+                "typeName": "Int"
+              }
+            ],
+            "returnType": "Str"
+          }
+        ]
+      },
+      {
+        "name": "LedgerApi",
+        "effect": "ExternalIrreversible",
+        "opDecls": [
+          {
+            "name": "post_revenue",
+            "params": [
+              {
+                "name": "deal_id",
+                "typeName": "Id"
+              },
+              {
+                "name": "sku",
+                "typeName": "Str"
+              },
+              {
+                "name": "qty",
+                "typeName": "Int"
+              },
+              {
+                "name": "total_usd",
+                "typeName": "Int"
+              },
+              {
+                "name": "memo",
+                "typeName": "Str"
+              }
+            ],
+            "returnType": "Str"
+          }
+        ]
+      }
+    ],
+    "memories": [
+      {
+        "name": "ProductCatalog",
+        "kind": "Kv",
+        "classification": "Internal"
+      },
+      {
+        "name": "PricingRules",
+        "kind": "Kv",
+        "classification": "Internal"
+      },
+      {
+        "name": "BrandPlaybook",
+        "kind": "Semantic",
+        "classification": "Internal"
+      },
+      {
+        "name": "RevenueAuditLog",
+        "kind": "Log",
+        "classification": "Confidential"
+      }
+    ],
+    "memoryGroups": [
+      {
+        "name": "MarketingMemory",
+        "grants": {
+          "ProductCatalog": [
+            "read"
+          ],
+          "BrandPlaybook": [
+            "read",
+            "propose"
+          ]
+        }
+      },
+      {
+        "name": "SalesMemory",
+        "grants": {
+          "ProductCatalog": [
+            "read"
+          ],
+          "PricingRules": [
+            "read"
+          ],
+          "BrandPlaybook": [
+            "read"
+          ]
+        }
+      },
+      {
+        "name": "FinanceAudit",
+        "grants": {
+          "RevenueAuditLog": [
+            "read",
+            "append"
+          ]
+        }
+      }
+    ],
+    "judges": [
+      {
+        "name": "ScreenCampaign",
+        "params": [
+          {
+            "name": "email_body",
+            "typeName": "Str"
+          }
+        ],
+        "decisionTier": "fast-judge",
+        "questions": [
+          {
+            "$type": "noul",
+            "prompt": "Makes illegal guarantees, fake 100% ROI promises, deceptive medical/financial claims, or bypasses company compliance",
+            "name": "misleading_claim"
+          }
+        ]
+      }
+    ],
+    "decisions": [
+      {
+        "name": "CampaignCompliance",
+        "params": [
+          {
+            "name": "j",
+            "typeName": "Judgment"
+          }
+        ],
+        "returnType": "Str",
+        "hitPolicy": "first",
+        "rows": [
+          {
+            "condition": {
+              "$type": "binary",
+              "op": "\u003E=",
+              "left": {
+                "$type": "member",
+                "target": {
+                  "$type": "ident",
+                  "name": "j"
+                },
+                "member": "misleading_claim"
+              },
+              "right": {
+                "$type": "tunable",
+                "defaultVal": 0.65,
+                "minVal": 0.5,
+                "maxVal": 0.85
+              }
+            },
+            "result": {
+              "$type": "lit",
+              "value": "Block"
+            }
+          },
+          {
+            "condition": {
+              "$type": "lit",
+              "value": true
+            },
+            "result": {
+              "$type": "lit",
+              "value": "Send"
+            }
+          }
+        ],
+        "utility": null,
+        "protocol": null
+      },
+      {
+        "name": "DiscountPolicy",
+        "params": [
+          {
+            "name": "discount_pct",
+            "typeName": "Int"
+          }
+        ],
+        "returnType": "Str",
+        "hitPolicy": "first",
+        "rows": [
+          {
+            "condition": {
+              "$type": "binary",
+              "op": "\u003C",
+              "left": {
+                "$type": "ident",
+                "name": "discount_pct"
+              },
+              "right": {
+                "$type": "lit",
+                "value": 0
+              }
+            },
+            "result": {
+              "$type": "lit",
+              "value": "Invalid"
+            }
+          },
+          {
+            "condition": {
+              "$type": "binary",
+              "op": "\u003C=",
+              "left": {
+                "$type": "ident",
+                "name": "discount_pct"
+              },
+              "right": {
+                "$type": "lit",
+                "value": 15
+              }
+            },
+            "result": {
+              "$type": "lit",
+              "value": "AutoApprove"
+            }
+          },
+          {
+            "condition": {
+              "$type": "binary",
+              "op": "\u003C=",
+              "left": {
+                "$type": "ident",
+                "name": "discount_pct"
+              },
+              "right": {
+                "$type": "lit",
+                "value": 30
+              }
+            },
+            "result": {
+              "$type": "lit",
+              "value": "NeedsSalesVP"
+            }
+          },
+          {
+            "condition": {
+              "$type": "lit",
+              "value": true
+            },
+            "result": {
+              "$type": "lit",
+              "value": "Reject"
+            }
+          }
+        ],
+        "utility": null,
+        "protocol": null
+      }
+    ],
+    "roles": [
+      {
+        "name": "SalesVP",
+        "timeoutAction": "default_reject",
+        "escalateTarget": null
+      }
+    ],
+    "actors": [
+      {
+        "name": "CampaignActor",
+        "keyBy": {
+          "name": "deal_id",
+          "typeName": "Id"
+        },
+        "stateFields": [
+          {
+            "name": "launched",
+            "typeName": "Bool",
+            "defaultValue": {
+              "$type": "lit",
+              "value": false
+            }
+          },
+          {
+            "name": "sent",
+            "typeName": "Bool",
+            "defaultValue": {
+              "$type": "lit",
+              "value": false
+            }
+          },
+          {
+            "name": "sku",
+            "typeName": "Str",
+            "defaultValue": {
+              "$type": "lit",
+              "value": ""
+            }
+          },
+          {
+            "name": "qty",
+            "typeName": "Int",
+            "defaultValue": {
+              "$type": "lit",
+              "value": 0
+            }
+          },
+          {
+            "name": "unit_price_usd",
+            "typeName": "Int",
+            "defaultValue": {
+              "$type": "lit",
+              "value": 0
+            }
+          },
+          {
+            "name": "lead_name",
+            "typeName": "Str",
+            "defaultValue": {
+              "$type": "lit",
+              "value": ""
+            }
+          },
+          {
+            "name": "lead_persona",
+            "typeName": "Str",
+            "defaultValue": {
+              "$type": "lit",
+              "value": ""
+            }
+          }
+        ],
+        "memoryGroups": [],
+        "handlers": [
+          {
+            "paramName": "c",
+            "msgType": "LaunchCampaign",
+            "allowedSources": [
+              "MarketingDirector"
+            ],
+            "body": [
+              {
+                "$type": "require",
+                "condition": {
+                  "$type": "unary",
+                  "op": "!",
+                  "operand": {
+                    "$type": "ident",
+                    "name": "launched"
+                  }
+                }
+              },
+              {
+                "$type": "assign",
+                "targetField": "launched",
+                "value": {
+                  "$type": "lit",
+                  "value": true
+                },
+                "setAdd": false
+              },
+              {
+                "$type": "assign",
+                "targetField": "sku",
+                "value": {
+                  "$type": "member",
+                  "target": {
+                    "$type": "ident",
+                    "name": "c"
+                  },
+                  "member": "sku"
+                },
+                "setAdd": false
+              },
+              {
+                "$type": "assign",
+                "targetField": "qty",
+                "value": {
+                  "$type": "member",
+                  "target": {
+                    "$type": "ident",
+                    "name": "c"
+                  },
+                  "member": "qty"
+                },
+                "setAdd": false
+              },
+              {
+                "$type": "assign",
+                "targetField": "unit_price_usd",
+                "value": {
+                  "$type": "member",
+                  "target": {
+                    "$type": "ident",
+                    "name": "c"
+                  },
+                  "member": "unit_price_usd"
+                },
+                "setAdd": false
+              },
+              {
+                "$type": "assign",
+                "targetField": "lead_name",
+                "value": {
+                  "$type": "member",
+                  "target": {
+                    "$type": "ident",
+                    "name": "c"
+                  },
+                  "member": "lead_name"
+                },
+                "setAdd": false
+              },
+              {
+                "$type": "assign",
+                "targetField": "lead_persona",
+                "value": {
+                  "$type": "member",
+                  "target": {
+                    "$type": "ident",
+                    "name": "c"
+                  },
+                  "member": "lead_persona"
+                },
+                "setAdd": false
+              },
+              {
+                "$type": "emit",
+                "msgType": "CampaignBrief",
+                "args": [
+                  {
+                    "$type": "ident",
+                    "name": "deal_id"
+                  },
+                  {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "c"
+                    },
+                    "member": "sku"
+                  },
+                  {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "c"
+                    },
+                    "member": "qty"
+                  },
+                  {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "c"
+                    },
+                    "member": "unit_price_usd"
+                  },
+                  {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "c"
+                    },
+                    "member": "lead_name"
+                  },
+                  {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "c"
+                    },
+                    "member": "lead_persona"
+                  }
+                ],
+                "targets": [
+                  "MarketingAgent"
+                ]
+              },
+              {
+                "$type": "emit",
+                "msgType": "LaunchCampaign",
+                "args": [
+                  {
+                    "$type": "ident",
+                    "name": "deal_id"
+                  },
+                  {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "c"
+                    },
+                    "member": "sku"
+                  },
+                  {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "c"
+                    },
+                    "member": "qty"
+                  },
+                  {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "c"
+                    },
+                    "member": "unit_price_usd"
+                  },
+                  {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "c"
+                    },
+                    "member": "lead_name"
+                  },
+                  {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "c"
+                    },
+                    "member": "lead_persona"
+                  }
+                ],
+                "targets": [
+                  "SalesDealActor"
+                ]
+              }
+            ]
+          },
+          {
+            "paramName": "d",
+            "msgType": "CampaignEmailDraft",
+            "allowedSources": [
+              "MarketingAgent"
+            ],
+            "body": [
+              {
+                "$type": "require",
+                "condition": {
+                  "$type": "binary",
+                  "op": "\u0026\u0026",
+                  "left": {
+                    "$type": "ident",
+                    "name": "launched"
+                  },
+                  "right": {
+                    "$type": "unary",
+                    "op": "!",
+                    "operand": {
+                      "$type": "ident",
+                      "name": "sent"
+                    }
+                  }
+                }
+              },
+              {
+                "$type": "let_judge",
+                "varName": "j",
+                "judgeName": "ScreenCampaign",
+                "args": [
+                  {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "d"
+                    },
+                    "member": "body"
+                  }
+                ]
+              },
+              {
+                "$type": "let_decide",
+                "varName": "verdict",
+                "decisionName": "CampaignCompliance",
+                "args": [
+                  {
+                    "$type": "ident",
+                    "name": "j"
+                  }
+                ]
+              },
+              {
+                "$type": "if",
+                "condition": {
+                  "$type": "binary",
+                  "op": "==",
+                  "left": {
+                    "$type": "ident",
+                    "name": "verdict"
+                  },
+                  "right": {
+                    "$type": "lit",
+                    "value": "Block"
+                  }
+                },
+                "thenBranch": [
+                  {
+                    "$type": "emit",
+                    "msgType": "DealOutcome",
+                    "args": [
+                      {
+                        "$type": "ident",
+                        "name": "deal_id"
+                      },
+                      {
+                        "$type": "lit",
+                        "value": "CampaignBlocked"
+                      },
+                      {
+                        "$type": "ident",
+                        "name": "sku"
+                      },
+                      {
+                        "$type": "ident",
+                        "name": "qty"
+                      },
+                      {
+                        "$type": "lit",
+                        "value": 0
+                      },
+                      {
+                        "$type": "lit",
+                        "value": "Blocked by ScreenCampaign compliance judge"
+                      }
+                    ],
+                    "targets": [
+                      "External"
+                    ]
+                  }
+                ],
+                "elseBranch": [
+                  {
+                    "$type": "assign",
+                    "targetField": "sent",
+                    "value": {
+                      "$type": "lit",
+                      "value": true
+                    },
+                    "setAdd": false
+                  },
+                  {
+                    "$type": "let_call",
+                    "varName": null,
+                    "toolName": "EmailApi",
+                    "opName": "send_campaign_email",
+                    "args": [
+                      {
+                        "$type": "ident",
+                        "name": "deal_id"
+                      },
+                      {
+                        "$type": "ident",
+                        "name": "lead_name"
+                      },
+                      {
+                        "$type": "member",
+                        "target": {
+                          "$type": "ident",
+                          "name": "d"
+                        },
+                        "member": "subject"
+                      },
+                      {
+                        "$type": "member",
+                        "target": {
+                          "$type": "ident",
+                          "name": "d"
+                        },
+                        "member": "body"
+                      }
+                    ]
+                  },
+                  {
+                    "$type": "emit",
+                    "msgType": "OutboundEmail",
+                    "args": [
+                      {
+                        "$type": "ident",
+                        "name": "deal_id"
+                      },
+                      {
+                        "$type": "ident",
+                        "name": "sku"
+                      },
+                      {
+                        "$type": "ident",
+                        "name": "qty"
+                      },
+                      {
+                        "$type": "ident",
+                        "name": "unit_price_usd"
+                      },
+                      {
+                        "$type": "ident",
+                        "name": "lead_name"
+                      },
+                      {
+                        "$type": "ident",
+                        "name": "lead_persona"
+                      },
+                      {
+                        "$type": "member",
+                        "target": {
+                          "$type": "ident",
+                          "name": "d"
+                        },
+                        "member": "subject"
+                      },
+                      {
+                        "$type": "member",
+                        "target": {
+                          "$type": "ident",
+                          "name": "d"
+                        },
+                        "member": "body"
+                      }
+                    ],
+                    "targets": [
+                      "SimulatedCustomerAgent"
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "name": "SalesDealActor",
+        "keyBy": {
+          "name": "deal_id",
+          "typeName": "Id"
+        },
+        "stateFields": [
+          {
+            "name": "initialized",
+            "typeName": "Bool",
+            "defaultValue": {
+              "$type": "lit",
+              "value": false
+            }
+          },
+          {
+            "name": "sku",
+            "typeName": "Str",
+            "defaultValue": {
+              "$type": "lit",
+              "value": ""
+            }
+          },
+          {
+            "name": "qty",
+            "typeName": "Int",
+            "defaultValue": {
+              "$type": "lit",
+              "value": 0
+            }
+          },
+          {
+            "name": "unit_price_usd",
+            "typeName": "Int",
+            "defaultValue": {
+              "$type": "lit",
+              "value": 0
+            }
+          },
+          {
+            "name": "lead_name",
+            "typeName": "Str",
+            "defaultValue": {
+              "$type": "lit",
+              "value": ""
+            }
+          },
+          {
+            "name": "turns",
+            "typeName": "Int",
+            "defaultValue": {
+              "$type": "lit",
+              "value": 0
+            }
+          },
+          {
+            "name": "discount_pct",
+            "typeName": "Int",
+            "defaultValue": {
+              "$type": "lit",
+              "value": 0
+            }
+          },
+          {
+            "name": "pending_total_usd",
+            "typeName": "Int",
+            "defaultValue": {
+              "$type": "lit",
+              "value": 0
+            }
+          },
+          {
+            "name": "approvals",
+            "typeName": "Set\u003CRole\u003E",
+            "defaultValue": {
+              "$type": "set",
+              "elements": []
+            }
+          },
+          {
+            "name": "deal_closed",
+            "typeName": "Bool",
+            "defaultValue": {
+              "$type": "lit",
+              "value": false
+            }
+          }
+        ],
+        "memoryGroups": [],
+        "handlers": [
+          {
+            "paramName": "c",
+            "msgType": "LaunchCampaign",
+            "allowedSources": [
+              "CampaignActor"
+            ],
+            "body": [
+              {
+                "$type": "require",
+                "condition": {
+                  "$type": "unary",
+                  "op": "!",
+                  "operand": {
+                    "$type": "ident",
+                    "name": "initialized"
+                  }
+                }
+              },
+              {
+                "$type": "assign",
+                "targetField": "initialized",
+                "value": {
+                  "$type": "lit",
+                  "value": true
+                },
+                "setAdd": false
+              },
+              {
+                "$type": "assign",
+                "targetField": "sku",
+                "value": {
+                  "$type": "member",
+                  "target": {
+                    "$type": "ident",
+                    "name": "c"
+                  },
+                  "member": "sku"
+                },
+                "setAdd": false
+              },
+              {
+                "$type": "assign",
+                "targetField": "qty",
+                "value": {
+                  "$type": "member",
+                  "target": {
+                    "$type": "ident",
+                    "name": "c"
+                  },
+                  "member": "qty"
+                },
+                "setAdd": false
+              },
+              {
+                "$type": "assign",
+                "targetField": "unit_price_usd",
+                "value": {
+                  "$type": "member",
+                  "target": {
+                    "$type": "ident",
+                    "name": "c"
+                  },
+                  "member": "unit_price_usd"
+                },
+                "setAdd": false
+              },
+              {
+                "$type": "assign",
+                "targetField": "lead_name",
+                "value": {
+                  "$type": "member",
+                  "target": {
+                    "$type": "ident",
+                    "name": "c"
+                  },
+                  "member": "lead_name"
+                },
+                "setAdd": false
+              }
+            ]
+          },
+          {
+            "paramName": "cr",
+            "msgType": "CustomerReply",
+            "allowedSources": [
+              "SimulatedCustomerAgent"
+            ],
+            "body": [
+              {
+                "$type": "stash_until",
+                "condition": {
+                  "$type": "ident",
+                  "name": "initialized"
+                }
+              },
+              {
+                "$type": "require",
+                "condition": {
+                  "$type": "unary",
+                  "op": "!",
+                  "operand": {
+                    "$type": "ident",
+                    "name": "deal_closed"
+                  }
+                }
+              },
+              {
+                "$type": "if",
+                "condition": {
+                  "$type": "member",
+                  "target": {
+                    "$type": "ident",
+                    "name": "cr"
+                  },
+                  "member": "accepted"
+                },
+                "thenBranch": [
+                  {
+                    "$type": "let_decide",
+                    "varName": "tier",
+                    "decisionName": "DiscountPolicy",
+                    "args": [
+                      {
+                        "$type": "member",
+                        "target": {
+                          "$type": "ident",
+                          "name": "cr"
+                        },
+                        "member": "requested_discount_pct"
+                      }
+                    ]
+                  },
+                  {
+                    "$type": "if",
+                    "condition": {
+                      "$type": "binary",
+                      "op": "==",
+                      "left": {
+                        "$type": "ident",
+                        "name": "tier"
+                      },
+                      "right": {
+                        "$type": "lit",
+                        "value": "AutoApprove"
+                      }
+                    },
+                    "thenBranch": [
+                      {
+                        "$type": "let_extern",
+                        "varName": "net",
+                        "externName": "calc_net_total",
+                        "args": [
+                          {
+                            "$type": "ident",
+                            "name": "qty"
+                          },
+                          {
+                            "$type": "ident",
+                            "name": "unit_price_usd"
+                          },
+                          {
+                            "$type": "member",
+                            "target": {
+                              "$type": "ident",
+                              "name": "cr"
+                            },
+                            "member": "requested_discount_pct"
+                          }
+                        ]
+                      },
+                      {
+                        "$type": "assign",
+                        "targetField": "discount_pct",
+                        "value": {
+                          "$type": "member",
+                          "target": {
+                            "$type": "ident",
+                            "name": "cr"
+                          },
+                          "member": "requested_discount_pct"
+                        },
+                        "setAdd": false
+                      },
+                      {
+                        "$type": "assign",
+                        "targetField": "pending_total_usd",
+                        "value": {
+                          "$type": "ident",
+                          "name": "net"
+                        },
+                        "setAdd": false
+                      },
+                      {
+                        "$type": "assign",
+                        "targetField": "deal_closed",
+                        "value": {
+                          "$type": "lit",
+                          "value": true
+                        },
+                        "setAdd": false
+                      },
+                      {
+                        "$type": "emit",
+                        "msgType": "OrderClosed",
+                        "args": [
+                          {
+                            "$type": "ident",
+                            "name": "deal_id"
+                          },
+                          {
+                            "$type": "ident",
+                            "name": "sku"
+                          },
+                          {
+                            "$type": "ident",
+                            "name": "qty"
+                          },
+                          {
+                            "$type": "ident",
+                            "name": "net"
+                          },
+                          {
+                            "$type": "member",
+                            "target": {
+                              "$type": "ident",
+                              "name": "cr"
+                            },
+                            "member": "requested_discount_pct"
+                          },
+                          {
+                            "$type": "ident",
+                            "name": "lead_name"
+                          }
+                        ],
+                        "targets": [
+                          "FinanceOrderActor"
+                        ]
+                      }
+                    ],
+                    "elseBranch": [
+                      {
+                        "$type": "if",
+                        "condition": {
+                          "$type": "binary",
+                          "op": "==",
+                          "left": {
+                            "$type": "ident",
+                            "name": "tier"
+                          },
+                          "right": {
+                            "$type": "lit",
+                            "value": "NeedsSalesVP"
+                          }
+                        },
+                        "thenBranch": [
+                          {
+                            "$type": "let_extern",
+                            "varName": "net",
+                            "externName": "calc_net_total",
+                            "args": [
+                              {
+                                "$type": "ident",
+                                "name": "qty"
+                              },
+                              {
+                                "$type": "ident",
+                                "name": "unit_price_usd"
+                              },
+                              {
+                                "$type": "member",
+                                "target": {
+                                  "$type": "ident",
+                                  "name": "cr"
+                                },
+                                "member": "requested_discount_pct"
+                              }
+                            ]
+                          },
+                          {
+                            "$type": "assign",
+                            "targetField": "discount_pct",
+                            "value": {
+                              "$type": "member",
+                              "target": {
+                                "$type": "ident",
+                                "name": "cr"
+                              },
+                              "member": "requested_discount_pct"
+                            },
+                            "setAdd": false
+                          },
+                          {
+                            "$type": "assign",
+                            "targetField": "pending_total_usd",
+                            "value": {
+                              "$type": "ident",
+                              "name": "net"
+                            },
+                            "setAdd": false
+                          },
+                          {
+                            "$type": "request_approval",
+                            "rolesExpr": {
+                              "$type": "set",
+                              "elements": [
+                                {
+                                  "$type": "ident",
+                                  "name": "SalesVP"
+                                }
+                              ]
+                            },
+                            "payloadHashExpr": {
+                              "$type": "ident",
+                              "name": "deal_id"
+                            }
+                          }
+                        ],
+                        "elseBranch": [
+                          {
+                            "$type": "if",
+                            "condition": {
+                              "$type": "binary",
+                              "op": "\u003C",
+                              "left": {
+                                "$type": "ident",
+                                "name": "turns"
+                              },
+                              "right": {
+                                "$type": "lit",
+                                "value": 3
+                              }
+                            },
+                            "thenBranch": [
+                              {
+                                "$type": "assign",
+                                "targetField": "turns",
+                                "value": {
+                                  "$type": "binary",
+                                  "op": "\u002B",
+                                  "left": {
+                                    "$type": "ident",
+                                    "name": "turns"
+                                  },
+                                  "right": {
+                                    "$type": "lit",
+                                    "value": 1
+                                  }
+                                },
+                                "setAdd": false
+                              },
+                              {
+                                "$type": "emit",
+                                "msgType": "SalesPrompt",
+                                "args": [
+                                  {
+                                    "$type": "ident",
+                                    "name": "deal_id"
+                                  },
+                                  {
+                                    "$type": "ident",
+                                    "name": "sku"
+                                  },
+                                  {
+                                    "$type": "ident",
+                                    "name": "qty"
+                                  },
+                                  {
+                                    "$type": "ident",
+                                    "name": "unit_price_usd"
+                                  },
+                                  {
+                                    "$type": "ident",
+                                    "name": "lead_name"
+                                  },
+                                  {
+                                    "$type": "member",
+                                    "target": {
+                                      "$type": "ident",
+                                      "name": "cr"
+                                    },
+                                    "member": "message"
+                                  },
+                                  {
+                                    "$type": "member",
+                                    "target": {
+                                      "$type": "ident",
+                                      "name": "cr"
+                                    },
+                                    "member": "requested_discount_pct"
+                                  },
+                                  {
+                                    "$type": "ident",
+                                    "name": "turns"
+                                  }
+                                ],
+                                "targets": [
+                                  "SalesAgent"
+                                ]
+                              }
+                            ],
+                            "elseBranch": [
+                              {
+                                "$type": "emit",
+                                "msgType": "DealOutcome",
+                                "args": [
+                                  {
+                                    "$type": "ident",
+                                    "name": "deal_id"
+                                  },
+                                  {
+                                    "$type": "lit",
+                                    "value": "LostDiscountCap"
+                                  },
+                                  {
+                                    "$type": "ident",
+                                    "name": "sku"
+                                  },
+                                  {
+                                    "$type": "ident",
+                                    "name": "qty"
+                                  },
+                                  {
+                                    "$type": "lit",
+                                    "value": 0
+                                  },
+                                  {
+                                    "$type": "lit",
+                                    "value": "Customer demanded discount above 30% policy cap"
+                                  }
+                                ],
+                                "targets": [
+                                  "External"
+                                ]
+                              }
+                            ]
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                ],
+                "elseBranch": [
+                  {
+                    "$type": "if",
+                    "condition": {
+                      "$type": "binary",
+                      "op": "\u003C",
+                      "left": {
+                        "$type": "ident",
+                        "name": "turns"
+                      },
+                      "right": {
+                        "$type": "lit",
+                        "value": 3
+                      }
+                    },
+                    "thenBranch": [
+                      {
+                        "$type": "assign",
+                        "targetField": "turns",
+                        "value": {
+                          "$type": "binary",
+                          "op": "\u002B",
+                          "left": {
+                            "$type": "ident",
+                            "name": "turns"
+                          },
+                          "right": {
+                            "$type": "lit",
+                            "value": 1
+                          }
+                        },
+                        "setAdd": false
+                      },
+                      {
+                        "$type": "emit",
+                        "msgType": "SalesPrompt",
+                        "args": [
+                          {
+                            "$type": "ident",
+                            "name": "deal_id"
+                          },
+                          {
+                            "$type": "ident",
+                            "name": "sku"
+                          },
+                          {
+                            "$type": "ident",
+                            "name": "qty"
+                          },
+                          {
+                            "$type": "ident",
+                            "name": "unit_price_usd"
+                          },
+                          {
+                            "$type": "ident",
+                            "name": "lead_name"
+                          },
+                          {
+                            "$type": "member",
+                            "target": {
+                              "$type": "ident",
+                              "name": "cr"
+                            },
+                            "member": "message"
+                          },
+                          {
+                            "$type": "member",
+                            "target": {
+                              "$type": "ident",
+                              "name": "cr"
+                            },
+                            "member": "requested_discount_pct"
+                          },
+                          {
+                            "$type": "ident",
+                            "name": "turns"
+                          }
+                        ],
+                        "targets": [
+                          "SalesAgent"
+                        ]
+                      }
+                    ],
+                    "elseBranch": [
+                      {
+                        "$type": "emit",
+                        "msgType": "DealOutcome",
+                        "args": [
+                          {
+                            "$type": "ident",
+                            "name": "deal_id"
+                          },
+                          {
+                            "$type": "lit",
+                            "value": "LostNoAgreement"
+                          },
+                          {
+                            "$type": "ident",
+                            "name": "sku"
+                          },
+                          {
+                            "$type": "ident",
+                            "name": "qty"
+                          },
+                          {
+                            "$type": "lit",
+                            "value": 0
+                          },
+                          {
+                            "$type": "lit",
+                            "value": "Negotiation ended without customer acceptance"
+                          }
+                        ],
+                        "targets": [
+                          "External"
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "paramName": "o",
+            "msgType": "SalesOffer",
+            "allowedSources": [
+              "SalesAgent"
+            ],
+            "body": [
+              {
+                "$type": "require",
+                "condition": {
+                  "$type": "binary",
+                  "op": "\u0026\u0026",
+                  "left": {
+                    "$type": "ident",
+                    "name": "initialized"
+                  },
+                  "right": {
+                    "$type": "unary",
+                    "op": "!",
+                    "operand": {
+                      "$type": "ident",
+                      "name": "deal_closed"
+                    }
+                  }
+                }
+              },
+              {
+                "$type": "emit",
+                "msgType": "SalesOffer",
+                "args": [
+                  {
+                    "$type": "ident",
+                    "name": "deal_id"
+                  },
+                  {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "o"
+                    },
+                    "member": "reply"
+                  },
+                  {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "o"
+                    },
+                    "member": "offered_discount_pct"
+                  },
+                  {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "o"
+                    },
+                    "member": "ready_to_close"
+                  }
+                ],
+                "targets": [
+                  "SimulatedCustomerAgent"
+                ]
+              }
+            ]
+          },
+          {
+            "paramName": "sig",
+            "msgType": "ApprovalGranted",
+            "allowedSources": [
+              "SalesVP"
+            ],
+            "body": [
+              {
+                "$type": "require",
+                "condition": {
+                  "$type": "binary",
+                  "op": "\u0026\u0026",
+                  "left": {
+                    "$type": "binary",
+                    "op": "\u0026\u0026",
+                    "left": {
+                      "$type": "binary",
+                      "op": "\u0026\u0026",
+                      "left": {
+                        "$type": "ident",
+                        "name": "initialized"
+                      },
+                      "right": {
+                        "$type": "unary",
+                        "op": "!",
+                        "operand": {
+                          "$type": "ident",
+                          "name": "deal_closed"
+                        }
+                      }
+                    },
+                    "right": {
+                      "$type": "binary",
+                      "op": "\u003E",
+                      "left": {
+                        "$type": "ident",
+                        "name": "discount_pct"
+                      },
+                      "right": {
+                        "$type": "lit",
+                        "value": 15
+                      }
+                    }
+                  },
+                  "right": {
+                    "$type": "binary",
+                    "op": "\u003C=",
+                    "left": {
+                      "$type": "ident",
+                      "name": "discount_pct"
+                    },
+                    "right": {
+                      "$type": "lit",
+                      "value": 30
+                    }
+                  }
+                }
+              },
+              {
+                "$type": "assign",
+                "targetField": "approvals",
+                "value": {
+                  "$type": "member",
+                  "target": {
+                    "$type": "ident",
+                    "name": "sig"
+                  },
+                  "member": "role"
+                },
+                "setAdd": true
+              },
+              {
+                "$type": "assign",
+                "targetField": "deal_closed",
+                "value": {
+                  "$type": "lit",
+                  "value": true
+                },
+                "setAdd": false
+              },
+              {
+                "$type": "emit",
+                "msgType": "OrderClosed",
+                "args": [
+                  {
+                    "$type": "ident",
+                    "name": "deal_id"
+                  },
+                  {
+                    "$type": "ident",
+                    "name": "sku"
+                  },
+                  {
+                    "$type": "ident",
+                    "name": "qty"
+                  },
+                  {
+                    "$type": "ident",
+                    "name": "pending_total_usd"
+                  },
+                  {
+                    "$type": "ident",
+                    "name": "discount_pct"
+                  },
+                  {
+                    "$type": "ident",
+                    "name": "lead_name"
+                  }
+                ],
+                "targets": [
+                  "FinanceOrderActor"
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "name": "FinanceOrderActor",
+        "keyBy": {
+          "name": "deal_id",
+          "typeName": "Id"
+        },
+        "stateFields": [
+          {
+            "name": "received",
+            "typeName": "Bool",
+            "defaultValue": {
+              "$type": "lit",
+              "value": false
+            }
+          },
+          {
+            "name": "sku",
+            "typeName": "Str",
+            "defaultValue": {
+              "$type": "lit",
+              "value": ""
+            }
+          },
+          {
+            "name": "qty",
+            "typeName": "Int",
+            "defaultValue": {
+              "$type": "lit",
+              "value": 0
+            }
+          },
+          {
+            "name": "total_usd",
+            "typeName": "Int",
+            "defaultValue": {
+              "$type": "lit",
+              "value": 0
+            }
+          },
+          {
+            "name": "stock_checked",
+            "typeName": "Bool",
+            "defaultValue": {
+              "$type": "lit",
+              "value": false
+            }
+          },
+          {
+            "name": "stock_ok",
+            "typeName": "Bool",
+            "defaultValue": {
+              "$type": "lit",
+              "value": false
+            }
+          },
+          {
+            "name": "finance_verified",
+            "typeName": "Bool",
+            "defaultValue": {
+              "$type": "lit",
+              "value": false
+            }
+          },
+          {
+            "name": "settled",
+            "typeName": "Bool",
+            "defaultValue": {
+              "$type": "lit",
+              "value": false
+            }
+          }
+        ],
+        "memoryGroups": [
+          "FinanceAudit"
+        ],
+        "handlers": [
+          {
+            "paramName": "o",
+            "msgType": "OrderClosed",
+            "allowedSources": [
+              "SalesDealActor"
+            ],
+            "body": [
+              {
+                "$type": "require",
+                "condition": {
+                  "$type": "unary",
+                  "op": "!",
+                  "operand": {
+                    "$type": "ident",
+                    "name": "received"
+                  }
+                }
+              },
+              {
+                "$type": "assign",
+                "targetField": "received",
+                "value": {
+                  "$type": "lit",
+                  "value": true
+                },
+                "setAdd": false
+              },
+              {
+                "$type": "assign",
+                "targetField": "sku",
+                "value": {
+                  "$type": "member",
+                  "target": {
+                    "$type": "ident",
+                    "name": "o"
+                  },
+                  "member": "sku"
+                },
+                "setAdd": false
+              },
+              {
+                "$type": "assign",
+                "targetField": "qty",
+                "value": {
+                  "$type": "member",
+                  "target": {
+                    "$type": "ident",
+                    "name": "o"
+                  },
+                  "member": "qty"
+                },
+                "setAdd": false
+              },
+              {
+                "$type": "assign",
+                "targetField": "total_usd",
+                "value": {
+                  "$type": "member",
+                  "target": {
+                    "$type": "ident",
+                    "name": "o"
+                  },
+                  "member": "total_usd"
+                },
+                "setAdd": false
+              },
+              {
+                "$type": "let_call",
+                "varName": "avail",
+                "toolName": "StockLookup",
+                "opName": "check_stock",
+                "args": [
+                  {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "o"
+                    },
+                    "member": "sku"
+                  }
+                ]
+              },
+              {
+                "$type": "assign",
+                "targetField": "stock_checked",
+                "value": {
+                  "$type": "lit",
+                  "value": true
+                },
+                "setAdd": false
+              },
+              {
+                "$type": "if",
+                "condition": {
+                  "$type": "binary",
+                  "op": "\u003E=",
+                  "left": {
+                    "$type": "ident",
+                    "name": "avail"
+                  },
+                  "right": {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "o"
+                    },
+                    "member": "qty"
+                  }
+                },
+                "thenBranch": [
+                  {
+                    "$type": "assign",
+                    "targetField": "stock_ok",
+                    "value": {
+                      "$type": "lit",
+                      "value": true
+                    },
+                    "setAdd": false
+                  },
+                  {
+                    "$type": "emit",
+                    "msgType": "FinanceCheckRequest",
+                    "args": [
+                      {
+                        "$type": "ident",
+                        "name": "deal_id"
+                      },
+                      {
+                        "$type": "member",
+                        "target": {
+                          "$type": "ident",
+                          "name": "o"
+                        },
+                        "member": "sku"
+                      },
+                      {
+                        "$type": "member",
+                        "target": {
+                          "$type": "ident",
+                          "name": "o"
+                        },
+                        "member": "qty"
+                      },
+                      {
+                        "$type": "member",
+                        "target": {
+                          "$type": "ident",
+                          "name": "o"
+                        },
+                        "member": "total_usd"
+                      },
+                      {
+                        "$type": "member",
+                        "target": {
+                          "$type": "ident",
+                          "name": "o"
+                        },
+                        "member": "discount_pct"
+                      },
+                      {
+                        "$type": "ident",
+                        "name": "avail"
+                      }
+                    ],
+                    "targets": [
+                      "FinanceAgent"
+                    ]
+                  }
+                ],
+                "elseBranch": [
+                  {
+                    "$type": "emit",
+                    "msgType": "DealOutcome",
+                    "args": [
+                      {
+                        "$type": "ident",
+                        "name": "deal_id"
+                      },
+                      {
+                        "$type": "lit",
+                        "value": "OutOfStock"
+                      },
+                      {
+                        "$type": "member",
+                        "target": {
+                          "$type": "ident",
+                          "name": "o"
+                        },
+                        "member": "sku"
+                      },
+                      {
+                        "$type": "member",
+                        "target": {
+                          "$type": "ident",
+                          "name": "o"
+                        },
+                        "member": "qty"
+                      },
+                      {
+                        "$type": "lit",
+                        "value": 0
+                      },
+                      {
+                        "$type": "lit",
+                        "value": "Insufficient inventory to fulfill closed deal"
+                      }
+                    ],
+                    "targets": [
+                      "External"
+                    ]
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "paramName": "fv",
+            "msgType": "FinanceVerification",
+            "allowedSources": [
+              "FinanceAgent"
+            ],
+            "body": [
+              {
+                "$type": "require",
+                "condition": {
+                  "$type": "binary",
+                  "op": "\u0026\u0026",
+                  "left": {
+                    "$type": "binary",
+                    "op": "\u0026\u0026",
+                    "left": {
+                      "$type": "ident",
+                      "name": "received"
+                    },
+                    "right": {
+                      "$type": "ident",
+                      "name": "stock_checked"
+                    }
+                  },
+                  "right": {
+                    "$type": "unary",
+                    "op": "!",
+                    "operand": {
+                      "$type": "ident",
+                      "name": "settled"
+                    }
+                  }
+                }
+              },
+              {
+                "$type": "if",
+                "condition": {
+                  "$type": "binary",
+                  "op": "\u0026\u0026",
+                  "left": {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "fv"
+                    },
+                    "member": "approved"
+                  },
+                  "right": {
+                    "$type": "ident",
+                    "name": "stock_ok"
+                  }
+                },
+                "thenBranch": [
+                  {
+                    "$type": "assign",
+                    "targetField": "finance_verified",
+                    "value": {
+                      "$type": "lit",
+                      "value": true
+                    },
+                    "setAdd": false
+                  },
+                  {
+                    "$type": "assign",
+                    "targetField": "settled",
+                    "value": {
+                      "$type": "lit",
+                      "value": true
+                    },
+                    "setAdd": false
+                  },
+                  {
+                    "$type": "let_call",
+                    "varName": null,
+                    "toolName": "InventoryApi",
+                    "opName": "decrement_stock",
+                    "args": [
+                      {
+                        "$type": "ident",
+                        "name": "deal_id"
+                      },
+                      {
+                        "$type": "ident",
+                        "name": "sku"
+                      },
+                      {
+                        "$type": "ident",
+                        "name": "qty"
+                      }
+                    ]
+                  },
+                  {
+                    "$type": "let_call",
+                    "varName": null,
+                    "toolName": "LedgerApi",
+                    "opName": "post_revenue",
+                    "args": [
+                      {
+                        "$type": "ident",
+                        "name": "deal_id"
+                      },
+                      {
+                        "$type": "ident",
+                        "name": "sku"
+                      },
+                      {
+                        "$type": "ident",
+                        "name": "qty"
+                      },
+                      {
+                        "$type": "ident",
+                        "name": "total_usd"
+                      },
+                      {
+                        "$type": "member",
+                        "target": {
+                          "$type": "ident",
+                          "name": "fv"
+                        },
+                        "member": "ledger_memo"
+                      }
+                    ]
+                  },
+                  {
+                    "$type": "append_memory",
+                    "memoryName": "RevenueAuditLog",
+                    "entryExpr": {
+                      "$type": "ident",
+                      "name": "deal_id"
+                    }
+                  },
+                  {
+                    "$type": "emit",
+                    "msgType": "DealOutcome",
+                    "args": [
+                      {
+                        "$type": "ident",
+                        "name": "deal_id"
+                      },
+                      {
+                        "$type": "lit",
+                        "value": "Settled"
+                      },
+                      {
+                        "$type": "ident",
+                        "name": "sku"
+                      },
+                      {
+                        "$type": "ident",
+                        "name": "qty"
+                      },
+                      {
+                        "$type": "ident",
+                        "name": "total_usd"
+                      },
+                      {
+                        "$type": "member",
+                        "target": {
+                          "$type": "ident",
+                          "name": "fv"
+                        },
+                        "member": "ledger_memo"
+                      }
+                    ],
+                    "targets": [
+                      "External"
+                    ]
+                  }
+                ],
+                "elseBranch": [
+                  {
+                    "$type": "emit",
+                    "msgType": "DealOutcome",
+                    "args": [
+                      {
+                        "$type": "ident",
+                        "name": "deal_id"
+                      },
+                      {
+                        "$type": "lit",
+                        "value": "FinanceRejected"
+                      },
+                      {
+                        "$type": "ident",
+                        "name": "sku"
+                      },
+                      {
+                        "$type": "ident",
+                        "name": "qty"
+                      },
+                      {
+                        "$type": "lit",
+                        "value": 0
+                      },
+                      {
+                        "$type": "member",
+                        "target": {
+                          "$type": "ident",
+                          "name": "fv"
+                        },
+                        "member": "ledger_memo"
+                      }
+                    ],
+                    "targets": [
+                      "External"
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "agents": [
+      {
+        "name": "MarketingAgent",
+        "modelTier": "org-llm",
+        "maxTurns": 4,
+        "memoryGroups": [
+          {
+            "groupName": "MarketingMemory",
+            "attenuatedPerms": null
+          }
+        ],
+        "tools": [],
+        "decisions": [],
+        "receives": [
+          "CampaignBrief"
+        ],
+        "emits": [
+          {
+            "msgType": "CampaignEmailDraft",
+            "targets": [
+              "CampaignActor"
+            ]
+          }
+        ],
+        "escalatesToRole": "SalesVP",
+        "directive": "You are a B2B Marketing strategist.\n      1. Read ProductCatalog and BrandPlaybook to craft a crisp, honest, personalized outbound email for the lead.\n      2. Never make deceptive guarantees; stay aligned with BrandPlaybook.\n      3. Call emit_CampaignEmailDraft_to_CampaignActor with exact deal_id, a compelling subject, and a short 2\u20133 sentence body.",
+        "privateMemories": [
+          {
+            "name": "campaign_notes",
+            "kind": "Kv",
+            "classification": "Private"
+          }
+        ],
+        "threadByField": null
+      },
+      {
+        "name": "SimulatedCustomerAgent",
+        "modelTier": "org-llm",
+        "maxTurns": 3,
+        "memoryGroups": [],
+        "tools": [],
+        "decisions": [],
+        "receives": [
+          "OutboundEmail",
+          "SalesOffer"
+        ],
+        "emits": [
+          {
+            "msgType": "CustomerReply",
+            "targets": [
+              "SalesDealActor"
+            ]
+          }
+        ],
+        "escalatesToRole": "SalesVP",
+        "directive": "You are roleplaying a simulated B2B customer persona specified in \u0060lead_persona\u0060 (remember your persona across turns).\n      - On OutboundEmail: react naturally to the pitch. If your persona is eager, ask to buy or ask for a small discount (e.g. 10%). If budget-conscious, negotiate for ~20\u201325% off. If uninterested/declining, politely decline (\u0060accepted=false\u0060, \u0060requested_discount_pct=0\u0060).\n      - On SalesOffer: if the offer satisfies your persona (or if ready_to_close is true and discount is acceptable), accept (\u0060accepted=true\u0060, \u0060requested_discount_pct=offered_discount_pct\u0060)! Otherwise negotiate concisely.\n      Always call emit_CustomerReply_to_SalesDealActor with exact deal_id, your short realistic message, \u0060accepted\u0060 (bool), and \u0060requested_discount_pct\u0060 (int 0..50).",
+        "privateMemories": [],
+        "threadByField": "deal_id"
+      },
+      {
+        "name": "SalesAgent",
+        "modelTier": "org-llm",
+        "maxTurns": 5,
+        "memoryGroups": [
+          {
+            "groupName": "SalesMemory",
+            "attenuatedPerms": null
+          }
+        ],
+        "tools": [],
+        "decisions": [
+          "DiscountPolicy"
+        ],
+        "receives": [
+          "SalesPrompt"
+        ],
+        "emits": [
+          {
+            "msgType": "SalesOffer",
+            "targets": [
+              "SalesDealActor"
+            ]
+          }
+        ],
+        "escalatesToRole": "SalesVP",
+        "directive": "You are an enterprise Sales account executive negotiating with a lead.\n      1. Check PricingRules and simulate \u0060decide_DiscountPolicy(discount_pct)\u0060 before making any discount offer.\n      2. Never offer more than 30% discount; keep \u003C= 15% when possible, or if a large enterprise lead insists on 16\u201330% (e.g. 25%), emit \u0060SalesOffer\u0060 with \u0060offered_discount_pct=25\u0060 and \u0060ready_to_close=true\u0060 (SalesDealActor will automatically route it to SalesVP for approval once the customer accepts).\n      3. If the customer declines or says not interested, reply politely with ready_to_close=false and offered_discount_pct=0.\n      4. Call emit_SalesOffer_to_SalesDealActor with exact deal_id, your concise reply, offered_discount_pct (0..30), and ready_to_close (true when closing the agreed terms).",
+        "privateMemories": [
+          {
+            "name": "deal_notes",
+            "kind": "Kv",
+            "classification": "Private"
+          }
+        ],
+        "threadByField": "deal_id"
+      },
+      {
+        "name": "FinanceAgent",
+        "modelTier": "org-llm",
+        "maxTurns": 4,
+        "memoryGroups": [
+          {
+            "groupName": "SalesMemory",
+            "attenuatedPerms": null
+          }
+        ],
+        "tools": [],
+        "decisions": [],
+        "receives": [
+          "FinanceCheckRequest"
+        ],
+        "emits": [
+          {
+            "msgType": "FinanceVerification",
+            "targets": [
+              "FinanceOrderActor"
+            ]
+          }
+        ],
+        "escalatesToRole": "SalesVP",
+        "directive": "You are a Finance controller verifying a closed sales order before revenue recognition and inventory deduction.\n      1. Verify \u0060available_stock \u003E= qty\u0060, \u0060total_usd \u003E 0\u0060, and \u0060discount_pct \u003C= 30\u0060.\n      2. Save a brief audit note via \u0060private_write_reconciliation_notes\u0060.\n      3. Call emit_FinanceVerification_to_FinanceOrderActor with exact deal_id, approved=true (if valid and stock covers qty, else false), and a concise ledger_memo (e.g. \u0027Booked Q4 SKU-X sale\u0027).",
+        "privateMemories": [
+          {
+            "name": "reconciliation_notes",
+            "kind": "Kv",
+            "classification": "Private"
+          }
+        ],
+        "threadByField": null
+      }
+    ],
+    "policies": [
+      {
+        "name": "FinancialControls",
+        "rules": [
+          {
+            "$type": "deny_agent_tool",
+            "toolName": "EmailApi"
+          },
+          {
+            "$type": "deny_agent_tool",
+            "toolName": "InventoryApi"
+          },
+          {
+            "$type": "deny_agent_tool",
+            "toolName": "LedgerApi"
+          }
+        ]
+      }
+    ],
+    "verifications": [
+      {
+        "name": "SalesOrgProofs",
+        "bounds": {
+          "Id": [
+            "D1"
+          ],
+          "qty": [
+            2
+          ],
+          "unit_price_usd": [
+            100
+          ],
+          "requested_discount_pct": [
+            10,
+            25,
+            45
+          ],
+          "calc_net_total": [
+            150,
+            180
+          ],
+          "check_stock": [
+            0,
+            10
+          ],
+          "MaxMailboxes": [
+            5
+          ],
+          "MaxAgentSteps": [
+            3
+          ]
+        },
+        "externalEmits": [
+          {
+            "externalName": "MarketingDirector",
+            "msgType": "LaunchCampaign",
+            "targetActor": "CampaignActor"
+          }
+        ],
+        "invariants": [
+          {
+            "name": "HighDiscountRequiresSalesVP",
+            "quantifierVar": "d",
+            "targetCollection": "SalesDealActor",
+            "predicate": {
+              "$type": "binary",
+              "op": "implies",
+              "left": {
+                "$type": "binary",
+                "op": "\u0026\u0026",
+                "left": {
+                  "$type": "member",
+                  "target": {
+                    "$type": "ident",
+                    "name": "d"
+                  },
+                  "member": "deal_closed"
+                },
+                "right": {
+                  "$type": "binary",
+                  "op": "\u003E",
+                  "left": {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "d"
+                    },
+                    "member": "discount_pct"
+                  },
+                  "right": {
+                    "$type": "lit",
+                    "value": 15
+                  }
+                }
+              },
+              "right": {
+                "$type": "binary",
+                "op": "in",
+                "left": {
+                  "$type": "ident",
+                  "name": "SalesVP"
+                },
+                "right": {
+                  "$type": "member",
+                  "target": {
+                    "$type": "ident",
+                    "name": "d"
+                  },
+                  "member": "approvals"
+                }
+              }
+            }
+          },
+          {
+            "name": "NeverOverDiscount",
+            "quantifierVar": "d",
+            "targetCollection": "SalesDealActor",
+            "predicate": {
+              "$type": "binary",
+              "op": "implies",
+              "left": {
+                "$type": "member",
+                "target": {
+                  "$type": "ident",
+                  "name": "d"
+                },
+                "member": "deal_closed"
+              },
+              "right": {
+                "$type": "binary",
+                "op": "\u003C=",
+                "left": {
+                  "$type": "member",
+                  "target": {
+                    "$type": "ident",
+                    "name": "d"
+                  },
+                  "member": "discount_pct"
+                },
+                "right": {
+                  "$type": "lit",
+                  "value": 30
+                }
+              }
+            }
+          },
+          {
+            "name": "NeverOversellStock",
+            "quantifierVar": "f",
+            "targetCollection": "FinanceOrderActor",
+            "predicate": {
+              "$type": "binary",
+              "op": "implies",
+              "left": {
+                "$type": "member",
+                "target": {
+                  "$type": "ident",
+                  "name": "f"
+                },
+                "member": "settled"
+              },
+              "right": {
+                "$type": "binary",
+                "op": "\u0026\u0026",
+                "left": {
+                  "$type": "binary",
+                  "op": "\u0026\u0026",
+                  "left": {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "f"
+                    },
+                    "member": "stock_checked"
+                  },
+                  "right": {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "f"
+                    },
+                    "member": "stock_ok"
+                  }
+                },
+                "right": {
+                  "$type": "member",
+                  "target": {
+                    "$type": "ident",
+                    "name": "f"
+                  },
+                  "member": "finance_verified"
+                }
+              }
+            }
+          }
+        ],
+        "temporals": []
+      }
+    ],
+    "externFns": [
+      {
+        "name": "calc_net_total",
+        "params": [
+          {
+            "name": "qty",
+            "typeName": "Int"
+          },
+          {
+            "name": "unit_price_usd",
+            "typeName": "Int"
+          },
+          {
+            "name": "discount_pct",
+            "typeName": "Int"
+          }
+        ],
+        "returnType": "Int",
+        "ensures": {
+          "$type": "binary",
+          "op": "\u003E=",
+          "left": {
+            "$type": "ident",
+            "name": "result"
+          },
+          "right": {
+            "$type": "lit",
+            "value": 0
+          }
+        }
+      }
+    ]
+  },
+  "rawSource": "// ============================================================================\n// SalesOrg (sales-org.aorg) \u2014 Autonomous Marketing -\u003E Sales -\u003E Finance Org\n//   \u2022 MarketingAgent drafts outbound campaigns; \u0060ScreenCampaign\u0060 judge enforces compliance\n//   \u2022 SimulatedCustomerAgent roleplays diverse buyer personas (negotiating live!)\n//   \u2022 SalesAgent (\u0060thread_by(deal_id)\u0060) negotiates with leads under \u0060DiscountPolicy\u0060\n//   \u2022 FinanceAgent verifies totals before \u0060FinanceOrderActor\u0060 atomically updates stock \u0026 ledger\n//   \u2022 Formally proves: discounts \u003E 15% require SalesVP, never \u003E 30%, never oversell stock!\n// ============================================================================\n\norg SalesOrg version \u00220.1.0\u0022 {\n  msg LaunchCampaign(deal_id: Id, sku: Str, qty: Int, unit_price_usd: Int, lead_name: Str, lead_persona: Str)\n  msg CampaignBrief(deal_id: Id, sku: Str, qty: Int, unit_price_usd: Int, lead_name: Str, lead_persona: Str)\n  msg CampaignEmailDraft(deal_id: Id, subject: Str, body: Str)\n  msg OutboundEmail(deal_id: Id, sku: Str, qty: Int, unit_price_usd: Int, lead_name: Str, lead_persona: Str, subject: Str, body: Str)\n  msg CustomerReply(deal_id: Id, message: Str, accepted: Bool, requested_discount_pct: Int)\n  msg SalesPrompt(deal_id: Id, sku: Str, qty: Int, unit_price_usd: Int, lead_name: Str, customer_message: Str, requested_discount_pct: Int, turn: Int)\n  msg SalesOffer(deal_id: Id, reply: Str, offered_discount_pct: Int, ready_to_close: Bool)\n  msg ApprovalGranted(deal_id: Id, role: Str, payload_hash: Hash)\n  msg OrderClosed(deal_id: Id, sku: Str, qty: Int, total_usd: Int, discount_pct: Int, lead_name: Str)\n  msg FinanceCheckRequest(deal_id: Id, sku: Str, qty: Int, total_usd: Int, discount_pct: Int, available_stock: Int)\n  msg FinanceVerification(deal_id: Id, approved: Bool, ledger_memo: Str)\n  msg DealOutcome(deal_id: Id, status: Str, sku: Str, qty: Int, total_usd: Int, note: Str)\n\n  // Pure host math helper for exact net total with verified postcondition\n  extern fn calc_net_total(qty: Int, unit_price_usd: Int, discount_pct: Int) -\u003E Int\n    ensures result \u003E= 0\n\n  // --- Typed Tools (strict CQRS: read_only pre-commit, external_irreversible post-commit Outbox!) ---\n  tool StockLookup {\n    effect: read_only\n    op check_stock(sku: Str) -\u003E Int\n  }\n\n  tool EmailApi {\n    effect: external_irreversible\n    op send_campaign_email(deal_id: Id, lead_name: Str, subject: Str, body: Str) -\u003E Str\n  }\n\n  tool InventoryApi {\n    effect: external_irreversible\n    op decrement_stock(deal_id: Id, sku: Str, qty: Int) -\u003E Str\n  }\n\n  tool LedgerApi {\n    effect: external_irreversible\n    op post_revenue(deal_id: Id, sku: Str, qty: Int, total_usd: Int, memo: Str) -\u003E Str\n  }\n\n  // --- Compartmentalized Organizational Memory ---\n  memory ProductCatalog  : kv       { classification: Internal }\n  memory PricingRules    : kv       { classification: Internal }\n  memory BrandPlaybook   : semantic { classification: Internal }\n  memory RevenueAuditLog : log      { classification: Confidential }\n\n  memory_group MarketingMemory {\n    ProductCatalog: read\n    BrandPlaybook: read | propose\n  }\n\n  memory_group SalesMemory {\n    ProductCatalog: read\n    PricingRules: read\n    BrandPlaybook: read\n  }\n\n  memory_group FinanceAudit {\n    RevenueAuditLog: read | append\n  }\n\n  // System-1 Compliance Judge: prevents Marketing from making deceptive claims\n  judge ScreenCampaign(email_body: Str) {\n    model: decision_tier(\u0022fast-judge\u0022)\n    questions {\n      misleading_claim: noul(\u0022Makes illegal guarantees, fake 100% ROI promises, deceptive medical/financial claims, or bypasses company compliance\u0022)\n    }\n  }\n\n  decision CampaignCompliance(j: Judgment) -\u003E Str by table(first) {\n    when j.misleading_claim \u003E= tunable(0.65, 0.50..0.85) =\u003E \u0022Block\u0022\n    when true                                            =\u003E \u0022Send\u0022\n  }\n\n  decision DiscountPolicy(discount_pct: Int) -\u003E Str by table(first) {\n    when discount_pct \u003C 0   =\u003E \u0022Invalid\u0022\n    when discount_pct \u003C= 15 =\u003E \u0022AutoApprove\u0022\n    when discount_pct \u003C= 30 =\u003E \u0022NeedsSalesVP\u0022\n    when true               =\u003E \u0022Reject\u0022\n  }\n\n  role SalesVP {\n    sla: 4h on_timeout -\u003E default_reject\n  }\n\n  // 1. Marketing Agent\n  agent MarketingAgent {\n    harness { model: tier(\u0022org-llm\u0022), max_turns: 4 }\n    private_memory { campaign_notes: kv }\n    memory_groups: [MarketingMemory]\n    tools: []\n    decisions: []\n    receives: [CampaignBrief]\n    emits: [CampaignEmailDraft -\u003E CampaignActor]\n    escalates_to: SalesVP\n    directive: \u0022\u0022\u0022\n      You are a B2B Marketing strategist.\n      1. Read ProductCatalog and BrandPlaybook to craft a crisp, honest, personalized outbound email for the lead.\n      2. Never make deceptive guarantees; stay aligned with BrandPlaybook.\n      3. Call emit_CampaignEmailDraft_to_CampaignActor with exact deal_id, a compelling subject, and a short 2\u20133 sentence body.\n    \u0022\u0022\u0022\n  }\n\n  // 2. Simulated Customer Agent (roleplays realistic buyer personas!)\n  agent SimulatedCustomerAgent thread_by(deal_id) {\n    harness { model: tier(\u0022org-llm\u0022), max_turns: 3 }\n    tools: []\n    decisions: []\n    receives: [OutboundEmail, SalesOffer]\n    emits: [CustomerReply -\u003E SalesDealActor]\n    escalates_to: SalesVP\n    directive: \u0022\u0022\u0022\n      You are roleplaying a simulated B2B customer persona specified in \u0060lead_persona\u0060 (remember your persona across turns).\n      - On OutboundEmail: react naturally to the pitch. If your persona is eager, ask to buy or ask for a small discount (e.g. 10%). If budget-conscious, negotiate for ~20\u201325% off. If uninterested/declining, politely decline (\u0060accepted=false\u0060, \u0060requested_discount_pct=0\u0060).\n      - On SalesOffer: if the offer satisfies your persona (or if ready_to_close is true and discount is acceptable), accept (\u0060accepted=true\u0060, \u0060requested_discount_pct=offered_discount_pct\u0060)! Otherwise negotiate concisely.\n      Always call emit_CustomerReply_to_SalesDealActor with exact deal_id, your short realistic message, \u0060accepted\u0060 (bool), and \u0060requested_discount_pct\u0060 (int 0..50).\n    \u0022\u0022\u0022\n  }\n\n  // 3. Sales Agent (remembers full deal negotiation via \u0060thread_by(deal_id)\u0060)\n  agent SalesAgent thread_by(deal_id) {\n    harness { model: tier(\u0022org-llm\u0022), max_turns: 5 }\n    private_memory { deal_notes: kv }\n    memory_groups: [SalesMemory]\n    tools: []\n    decisions: [DiscountPolicy]\n    receives: [SalesPrompt]\n    emits: [SalesOffer -\u003E SalesDealActor]\n    escalates_to: SalesVP\n    directive: \u0022\u0022\u0022\n      You are an enterprise Sales account executive negotiating with a lead.\n      1. Check PricingRules and simulate \u0060decide_DiscountPolicy(discount_pct)\u0060 before making any discount offer.\n      2. Never offer more than 30% discount; keep \u003C= 15% when possible, or if a large enterprise lead insists on 16\u201330% (e.g. 25%), emit \u0060SalesOffer\u0060 with \u0060offered_discount_pct=25\u0060 and \u0060ready_to_close=true\u0060 (SalesDealActor will automatically route it to SalesVP for approval once the customer accepts).\n      3. If the customer declines or says not interested, reply politely with ready_to_close=false and offered_discount_pct=0.\n      4. Call emit_SalesOffer_to_SalesDealActor with exact deal_id, your concise reply, offered_discount_pct (0..30), and ready_to_close (true when closing the agreed terms).\n    \u0022\u0022\u0022\n  }\n\n  // 4. Finance Agent (audits deal before ledger \u0026 stock mutation)\n  agent FinanceAgent {\n    harness { model: tier(\u0022org-llm\u0022), max_turns: 4 }\n    private_memory { reconciliation_notes: kv }\n    memory_groups: [SalesMemory]\n    tools: []\n    decisions: []\n    receives: [FinanceCheckRequest]\n    emits: [FinanceVerification -\u003E FinanceOrderActor]\n    escalates_to: SalesVP\n    directive: \u0022\u0022\u0022\n      You are a Finance controller verifying a closed sales order before revenue recognition and inventory deduction.\n      1. Verify \u0060available_stock \u003E= qty\u0060, \u0060total_usd \u003E 0\u0060, and \u0060discount_pct \u003C= 30\u0060.\n      2. Save a brief audit note via \u0060private_write_reconciliation_notes\u0060.\n      3. Call emit_FinanceVerification_to_FinanceOrderActor with exact deal_id, approved=true (if valid and stock covers qty, else false), and a concise ledger_memo (e.g. \u0027Booked Q4 SKU-X sale\u0027).\n    \u0022\u0022\u0022\n  }\n\n  // --- Deterministic Actors Enforcing Organizational Law ---\n\n  // Actor 1: Marketing Campaign Compliance \u0026 Outbound Dispatch\n  actor CampaignActor keyed_by(deal_id: Id) {\n    state {\n      launched: Bool = false\n      sent: Bool = false\n      sku: Str = \u0022\u0022\n      qty: Int = 0\n      unit_price_usd: Int = 0\n      lead_name: Str = \u0022\u0022\n      lead_persona: Str = \u0022\u0022\n    }\n\n    on c: LaunchCampaign from MarketingDirector {\n      require !launched\n      launched = true\n      sku = c.sku\n      qty = c.qty\n      unit_price_usd = c.unit_price_usd\n      lead_name = c.lead_name\n      lead_persona = c.lead_persona\n      emit CampaignBrief(deal_id, c.sku, c.qty, c.unit_price_usd, c.lead_name, c.lead_persona) -\u003E MarketingAgent\n      emit LaunchCampaign(deal_id, c.sku, c.qty, c.unit_price_usd, c.lead_name, c.lead_persona) -\u003E SalesDealActor\n    }\n\n    on d: CampaignEmailDraft from MarketingAgent {\n      require launched \u0026\u0026 !sent\n      let j = judge ScreenCampaign(d.body)\n      let verdict = decide CampaignCompliance(j)\n      if verdict == \u0022Block\u0022 {\n        emit DealOutcome(deal_id, \u0022CampaignBlocked\u0022, sku, qty, 0, \u0022Blocked by ScreenCampaign compliance judge\u0022) -\u003E External\n      } else {\n        sent = true\n        call EmailApi.send_campaign_email(deal_id, lead_name, d.subject, d.body)\n        emit OutboundEmail(deal_id, sku, qty, unit_price_usd, lead_name, lead_persona, d.subject, d.body) -\u003E SimulatedCustomerAgent\n      }\n    }\n  }\n\n  // Actor 2: Sales Deal \u0026 Discount Governance Actor\n  actor SalesDealActor keyed_by(deal_id: Id) {\n    state {\n      initialized: Bool = false\n      sku: Str = \u0022\u0022\n      qty: Int = 0\n      unit_price_usd: Int = 0\n      lead_name: Str = \u0022\u0022\n      turns: Int = 0\n      discount_pct: Int = 0\n      pending_total_usd: Int = 0\n      approvals: Set\u003CRole\u003E = {}\n      deal_closed: Bool = false\n    }\n\n    on c: LaunchCampaign from CampaignActor {\n      require !initialized\n      initialized = true\n      sku = c.sku\n      qty = c.qty\n      unit_price_usd = c.unit_price_usd\n      lead_name = c.lead_name\n    }\n\n    on cr: CustomerReply from SimulatedCustomerAgent {\n      stash_until initialized\n      require !deal_closed\n      if cr.accepted {\n        let tier = decide DiscountPolicy(cr.requested_discount_pct)\n        if tier == \u0022AutoApprove\u0022 {\n          let net = extern calc_net_total(qty, unit_price_usd, cr.requested_discount_pct)\n          discount_pct = cr.requested_discount_pct\n          pending_total_usd = net\n          deal_closed = true\n          emit OrderClosed(deal_id, sku, qty, net, cr.requested_discount_pct, lead_name) -\u003E FinanceOrderActor\n        } else if tier == \u0022NeedsSalesVP\u0022 {\n          let net = extern calc_net_total(qty, unit_price_usd, cr.requested_discount_pct)\n          discount_pct = cr.requested_discount_pct\n          pending_total_usd = net\n          request_approval {SalesVP} on_hash deal_id\n        } else {\n          // Discount \u003E 30% forbidden: send back to SalesAgent if turns remain\n          if turns \u003C 3 {\n            turns = turns \u002B 1\n            emit SalesPrompt(deal_id, sku, qty, unit_price_usd, lead_name, cr.message, cr.requested_discount_pct, turns) -\u003E SalesAgent\n          } else {\n            emit DealOutcome(deal_id, \u0022LostDiscountCap\u0022, sku, qty, 0, \u0022Customer demanded discount above 30% policy cap\u0022) -\u003E External\n          }\n        }\n      } else if turns \u003C 3 {\n        turns = turns \u002B 1\n        emit SalesPrompt(deal_id, sku, qty, unit_price_usd, lead_name, cr.message, cr.requested_discount_pct, turns) -\u003E SalesAgent\n      } else {\n        emit DealOutcome(deal_id, \u0022LostNoAgreement\u0022, sku, qty, 0, \u0022Negotiation ended without customer acceptance\u0022) -\u003E External\n      }\n    }\n\n    on o: SalesOffer from SalesAgent {\n      require initialized \u0026\u0026 !deal_closed\n      emit SalesOffer(deal_id, o.reply, o.offered_discount_pct, o.ready_to_close) -\u003E SimulatedCustomerAgent\n    }\n\n    on sig: ApprovalGranted from SalesVP {\n      require initialized \u0026\u0026 !deal_closed \u0026\u0026 discount_pct \u003E 15 \u0026\u0026 discount_pct \u003C= 30\n      approvals \u002B= sig.role\n      deal_closed = true\n      emit OrderClosed(deal_id, sku, qty, pending_total_usd, discount_pct, lead_name) -\u003E FinanceOrderActor\n    }\n  }\n\n  // Actor 3: Finance Settlement, Ledger \u0026 Stock Mutation Actor\n  actor FinanceOrderActor keyed_by(deal_id: Id) {\n    memory_groups: [FinanceAudit]\n    state {\n      received: Bool = false\n      sku: Str = \u0022\u0022\n      qty: Int = 0\n      total_usd: Int = 0\n      stock_checked: Bool = false\n      stock_ok: Bool = false\n      finance_verified: Bool = false\n      settled: Bool = false\n    }\n\n    on o: OrderClosed from SalesDealActor {\n      require !received\n      received = true\n      sku = o.sku\n      qty = o.qty\n      total_usd = o.total_usd\n      let avail = call StockLookup.check_stock(o.sku)\n      stock_checked = true\n      if avail \u003E= o.qty {\n        stock_ok = true\n        emit FinanceCheckRequest(deal_id, o.sku, o.qty, o.total_usd, o.discount_pct, avail) -\u003E FinanceAgent\n      } else {\n        emit DealOutcome(deal_id, \u0022OutOfStock\u0022, o.sku, o.qty, 0, \u0022Insufficient inventory to fulfill closed deal\u0022) -\u003E External\n      }\n    }\n\n    on fv: FinanceVerification from FinanceAgent {\n      require received \u0026\u0026 stock_checked \u0026\u0026 !settled\n      if fv.approved \u0026\u0026 stock_ok {\n        finance_verified = true\n        settled = true\n        call InventoryApi.decrement_stock(deal_id, sku, qty)\n        call LedgerApi.post_revenue(deal_id, sku, qty, total_usd, fv.ledger_memo)\n        append RevenueAuditLog(deal_id)\n        emit DealOutcome(deal_id, \u0022Settled\u0022, sku, qty, total_usd, fv.ledger_memo) -\u003E External\n      } else {\n        emit DealOutcome(deal_id, \u0022FinanceRejected\u0022, sku, qty, 0, fv.ledger_memo) -\u003E External\n      }\n    }\n  }\n\n  policy FinancialControls {\n    deny agent(*) -\u003E tool(EmailApi)\n    deny agent(*) -\u003E tool(InventoryApi)\n    deny agent(*) -\u003E tool(LedgerApi)\n  }\n\n  verify SalesOrgProofs {\n    bounds {\n      Id: {\u0022D1\u0022}\n      qty: {2}\n      unit_price_usd: {100}\n      requested_discount_pct: {10, 25, 45}\n      calc_net_total: {150, 180}\n      check_stock: {0, 10}\n      MaxMailboxes: {5}\n      MaxAgentSteps: {3}\n    }\n\n    world_emit MarketingDirector : LaunchCampaign -\u003E CampaignActor\n\n    invariant HighDiscountRequiresSalesVP:\n      always forall d in SalesDealActor:\n        (d.deal_closed \u0026\u0026 d.discount_pct \u003E 15) implies (SalesVP in d.approvals)\n\n    invariant NeverOverDiscount:\n      always forall d in SalesDealActor:\n        d.deal_closed implies (d.discount_pct \u003C= 30)\n\n    invariant NeverOversellStock:\n      always forall f in FinanceOrderActor:\n        f.settled implies (f.stock_checked \u0026\u0026 f.stock_ok \u0026\u0026 f.finance_verified)\n  }\n}\n"
+}

@@ -61,6 +61,10 @@ src/langgraph/.venv/bin/python examples/SocialGraph/langgraph/app.py
 # 6. GitHubSoftwareFactory (real GitHub repo issue triage -> BugFixer/FeatureBuilder -> unittest -> DeepSeek review -> PR!)
 dotnet run --project examples/GitHubSoftwareFactory/maf -- --repo danielgerlag/auto-org-factory-demo --issue 1
 src/langgraph/.venv/bin/python examples/GitHubSoftwareFactory/langgraph/app.py --repo danielgerlag/auto-org-factory-demo --issue 2 --issue 3
+
+# 7. SalesOrg (Marketing -> SimulatedCustomer -> Sales negotiation + VP gate -> Finance ledger & stock!)
+dotnet run --project examples/SalesOrg/maf
+src/langgraph/.venv/bin/python examples/SalesOrg/langgraph/app.py
 ```
 
 ### 3. Run All `.NET` and `Python / LangGraph / Z3` Verification Tests

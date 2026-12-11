@@ -17,8 +17,8 @@ Run directly from source with `dotnet run --project src/core/AutoOrg.Cli -- <com
 | **`aorg diff <old.aorg> <new.aorg>`** | Compares `contract_sha256` and `law_sha256` to report `NO_SEMANTIC_CHANGE`, `HOT_SWAP_SAFE`, or `REDEPLOY_REQUIRED`. |
 | **`aorg conformance <spec.aorg> -o <vectors.json>`** | Exports golden `.NET OrgStepKernel` execution vectors for cross-language runtime parity tests. |
 | **`aorg replay <bundle.orgir.json> <trace.json>`** | Deterministically replays recorded `OrgEnvelope` JSON traces through `OrgStepKernel` and verifies invariants + dedup. |
-| **`aorg run <spec.aorg> [--bindings <file.toml>] [--mock-tools] [--auto-approve]`** | Executes auto-derived `world_emit` scenarios in the terminal using optional generic recording tool/`extern fn` stubs. |
-| **`aorg viz <spec.aorg> [--port 5179] [--bindings <file.toml>] [--mock-tools]`** | Launches the interactive real-time SVG network visualizer with auto-derived scenario buttons and generic mock tools. |
+| **`aorg run <spec.aorg> [--bindings <file.toml>] [--tools-assembly <path.dll>] [--opt k=v] [--mock-tools] [--auto-approve]`** | Executes scenarios in the terminal using either a real Plane 3 `IOrgToolModule` plugin or generic recording mock tool/`extern fn` stubs. |
+| **`aorg viz <spec.aorg> [--port 5179] [--bindings <file.toml>] [--tools-assembly <path.dll>] [--opt k=v] [--mock-tools]`** | Launches the interactive real-time SVG network visualizer—either plugged into real tools via `--tools-assembly` or safe dry-run mode via `--mock-tools`. |
 | **`aorg init <dir> --target foundry\|langgraph`** | Scaffolds a starter autonomous organization repo (`specs/org.aorg`, `bindings/aorg.dev.toml`, and `contracts.py` for LangGraph). |
 
 ---

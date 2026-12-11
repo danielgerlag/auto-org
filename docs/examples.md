@@ -82,6 +82,7 @@ Every runnable example ships side-by-side **Microsoft Agent Framework (`.NET 10`
 | **MemoryCompartments** | `dotnet run --project examples/MemoryCompartments/maf` | `src/langgraph/.venv/bin/python examples/MemoryCompartments/langgraph/app.py` |
 | **MiniSoftwareFactory** | `dotnet run --project examples/MiniSoftwareFactory/maf` | `src/langgraph/.venv/bin/python examples/MiniSoftwareFactory/langgraph/app.py` |
 | **GitHubSoftwareFactory** | `dotnet run --project examples/GitHubSoftwareFactory/maf -- --repo owner/repo --issue 1` | `src/langgraph/.venv/bin/python examples/GitHubSoftwareFactory/langgraph/app.py --repo owner/repo --issue 2` |
+| **SalesOrg** | `dotnet run --project examples/SalesOrg/maf` | `src/langgraph/.venv/bin/python examples/SalesOrg/langgraph/app.py` |
 
 ### Run or Visualize Any Level Instantly (Zero C# Boilerplate!)
 
