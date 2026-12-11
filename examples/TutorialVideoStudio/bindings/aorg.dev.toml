@@ -1,0 +1,45 @@
+# TutorialVideoStudio concrete bindings (shared by both MAF .NET and LangGraph Python)
+[foundry]
+endpoint = "https://daniel-foundry-1.cognitiveservices.azure.com"
+
+[models.tiers."writer-llm"]
+provider = "foundry"
+deployment = "gpt-5.4-mini"
+protocol = "chat_completions"
+
+[models.tiers."director-llm"]
+provider = "foundry"
+deployment = "gpt-6.2-sol"
+protocol = "responses"
+
+[models.tiers."qa-llm"]
+provider = "foundry"
+deployment = "DeepSeek-V4-Flash"
+protocol = "chat_completions"
+
+[judges.decision_tiers."fast-judge"]
+provider = "foundry"
+deployment = "gpt-4.1-nano"
+mode = "calibrated_logprobs"
+
+[tunables]
+"ScriptGate#0" = 0.65
+
+[memories.StyleGuide]
+backend = "artifact_dir"
+path = "../data/style-guide"
+
+[memories.StudioAuditLog]
+backend = "jsonl_hash_log"
+path = "../data/studio-audit.jsonl"
+
+[threads]
+backend = "json_dir"
+path = "../data/threads"
+
+[tts]
+backend = "foundry"
+endpoint = "https://daniel-foundry-eastus2.cognitiveservices.azure.com"
+deployment = "gpt-4o-mini-tts"
+voice = "nova"
+instructions = "Clear, warm, energetic developer-advocate tutorial narration at a natural brisk pace."

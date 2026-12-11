@@ -162,7 +162,7 @@ internal static class AtomicFileIO
         var dir = Path.GetDirectoryName(full)!;
         Directory.CreateDirectory(dir);
         var tmp = Path.Combine(dir, $".{Path.GetFileName(full)}.{Guid.NewGuid():N}.tmp");
-        File.WriteAllText(tmp, content, Encoding.UTF8);
+        File.WriteAllText(tmp, content, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
         File.Move(tmp, full, overwrite: true);
     }
 }

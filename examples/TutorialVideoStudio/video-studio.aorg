@@ -1,0 +1,321 @@
+// ============================================================================
+// TutorialVideoStudio (video-studio.aorg)
+// Interactive Autonomous Tutorial Video Production Studio:
+//   • Accepts ANY docs URL + optional live app URL + desired [min..max] duration range
+//   • ResearchAgent (`thread_by`) explores the URL, follows adjacent docs, and asks clarifying Qs
+//   • ScriptAgent (`thread_by`) plans any number of scenes to fit your duration range,
+//     asks clarifying Qs, and iterates with you until Producer approves!
+//   • ProductionDirectorAgent (`gpt-6.2-sol`) renders voiceover (Foundry gpt-4o-mini-tts),
+//     animated HTML5/SVG diagrams, code walkthroughs, and live Playwright browser captures
+//   • VideoQAAgent (`DeepSeek-V4-Flash`) validates every rendered clip (`ffprobe` + frame checks)
+//   • StudioPipelineActor enforces `NeverPublishWithoutProducerAndQA` before `ffmpeg` assembly
+// ============================================================================
+
+org TutorialVideoStudio version "0.2.0" {
+  msg StartProject(project_id: Id, tutorial_url: Str, app_url: Str, min_duration_sec: Int, max_duration_sec: Int, notes: Str)
+  msg ResearchTask(project_id: Id, tutorial_url: Str, app_url: Str, min_duration_sec: Int, max_duration_sec: Int, notes: Str)
+  msg ResearchReply(project_id: Id, user_answer: Str)
+  msg ResearchQuestion(project_id: Id, question: Str, summary_so_far: Str)
+  msg ResearchReady(project_id: Id, summary: Str, research_hash: Hash)
+
+  msg ScriptTask(project_id: Id, tutorial_url: Str, app_url: Str, min_duration_sec: Int, max_duration_sec: Int, research_hash: Hash, feedback: Str)
+  msg ScriptReply(project_id: Id, user_feedback: Str)
+  msg ScriptQuestion(project_id: Id, question: Str, summary_so_far: Str)
+  msg ScriptDraftReady(project_id: Id, scene_count: Int, est_duration_sec: Int, narration_preview: Str, script_hash: Hash)
+
+  msg UserAnswer(project_id: Id, answer: Str)
+  msg ScriptRevisionRequested(project_id: Id, feedback: Str)
+  msg ApprovalGranted(project_id: Id, role: Str, payload_hash: Hash)
+
+  msg ProductionTask(project_id: Id, tutorial_url: Str, app_url: Str, script_hash: Hash, rev: Int, feedback: Str)
+  msg AssetsRendered(project_id: Id, rev: Int, assets_hash: Hash, clip_summary: Str)
+  msg QAVerdict(project_id: Id, rev: Int, assets_hash: Hash, approved: Bool, notes: Str)
+
+  msg StageUpdate(project_id: Id, stage: Str, detail: Str)
+  msg UserPromptRequired(project_id: Id, prompt_kind: Str, question: Str, summary: Str, payload_hash: Str)
+  msg VideoPublished(project_id: Id, output_path: Str, assets_hash: Hash)
+
+  // --- Generic URL-based Documentation Crawler (zero hardcoded paths!) ---
+  tool WebDocs {
+    effect: read_only
+    op fetch_page(url: Str) -> Str
+    op list_links(url: Str) -> Str
+  }
+
+  tool StudioWorkspace {
+    effect: sandboxed_mutating
+    op write_research(markdown: Str) -> Str
+    op read_research() -> Str
+    op write_script(json_content: Str) -> Str
+    op read_script() -> Str
+    op render_voiceover(scene_id: Str, narration_text: Str) -> Str
+    op record_animated_diagram(scene_id: Str, html_content: Str, duration_sec: Float, caption: Str) -> Str
+    op record_screen_demo(scene_id: Str, target_url: Str, actions_json: Str, duration_sec: Float, caption: Str) -> Str
+    op inspect_clips() -> Str
+    op compute_assets_hash() -> Hash
+  }
+
+  tool VideoCompositor {
+    effect: external_irreversible
+    op assemble_final_mp4(project_id: Id, assets_hash: Hash) -> Str
+  }
+
+  memory StyleGuide     : artifact { classification: Internal }
+  memory StudioAuditLog : log      { classification: Internal }
+
+  memory_group CreativeContext { StyleGuide: read }
+  memory_group StudioAudit     { StudioAuditLog: read | append }
+
+  judge ScreenScript(narration: Str) {
+    model: decision_tier("fast-judge")
+    questions {
+      quality_issue: noul("Contains placeholder text like TODO or Lorem ipsum, incoherent gibberish, or completely off-topic content")
+    }
+  }
+
+  decision ScriptGate(j: Judgment) -> Str by table(first) {
+    when j.quality_issue >= tunable(0.65, 0.50..0.85) => "ReviseScript"
+    when true                                         => "ReadyForProducer"
+  }
+
+  role Producer {
+    sla: 24h on_timeout -> default_reject
+  }
+
+  // 1. Research Agent: Crawls the user's URL + adjacent docs, asks clarifying questions before scripting!
+  agent ResearchAgent thread_by(project_id) {
+    harness { model: tier("writer-llm"), max_turns: 10 }
+    memory_groups: [CreativeContext]
+    tools: [WebDocs, StudioWorkspace(write_research, read_research, compute_assets_hash)]
+    decisions: []
+    receives: [ResearchTask, ResearchReply]
+    emits: [ResearchQuestion -> StudioPipelineActor, ResearchReady -> StudioPipelineActor]
+    escalates_to: Producer
+    directive: """
+      You are a technical video researcher exploring a documentation URL provided by the user.
+      - On ResearchTask:
+        1. Call WebDocs_fetch_page(tutorial_url) and WebDocs_list_links(tutorial_url).
+        2. Follow 1–2 relevant adjacent documentation pages via WebDocs_fetch_page to gather complete architectural context.
+        3. Save your structured research brief (key concepts, adjacent pages consulted, code highlights, demo opportunities) via StudioWorkspace_write_research.
+        4. If the user's notes are empty OR do not explicitly specify target audience and desired emphasis, you MUST call emit_ResearchQuestion_to_StudioPipelineActor with 1–2 concise clarifying questions plus a brief summary_so_far of what you discovered, and STOP (do NOT emit ResearchReady yet!).
+        5. ONLY when the user's notes explicitly specify both audience and focus — OR on ResearchReply after receiving the user's answers — update research via StudioWorkspace_write_research, call StudioWorkspace_compute_assets_hash, and call emit_ResearchReady_to_StudioPipelineActor.
+    """
+  }
+
+  // 2. Flexible-Scene Script & Storyboard Agent: Fits user's [min..max] duration range, asks Qs, iterates on revisions!
+  agent ScriptAgent thread_by(project_id) {
+    harness { model: tier("writer-llm"), max_turns: 8 }
+    memory_groups: [CreativeContext]
+    tools: [StudioWorkspace(read_research, write_script, read_script, compute_assets_hash)]
+    decisions: []
+    receives: [ScriptTask, ScriptReply]
+    emits: [ScriptQuestion -> StudioPipelineActor, ScriptDraftReady -> StudioPipelineActor]
+    escalates_to: Producer
+    directive: """
+      You are a developer-advocate video scriptwriter and storyboard designer.
+      1. Read the research brief via StudioWorkspace_read_research (and any prior draft via StudioWorkspace_read_script).
+      2. Plan WHATEVER number of scenes naturally fits the user's target duration `[min_duration_sec .. max_duration_sec]` (assume ~2.5 spoken words per second, so e.g. 45s ≈ 110 words across 2–4 scenes, 120s ≈ 300 words across 5–8 scenes — DO NOT hardcode 3 scenes!).
+      3. Each scene object in the JSON array MUST have:
+         {"scene_id":"scene_1","kind":"diagram"|"code"|"screen_demo","title":"...","est_duration_sec":15,"visual_plan":"...","narration":"clean spoken words with zero markdown symbols","caption":"short 1-line lower-third"}
+         Use `screen_demo` when `app_url` is provided (or to walk through `tutorial_url` live in Chrome), `diagram` for animated SVG concept explainers, and `code` for animated code callouts.
+      4. If something important about pacing, scene mix, or emphasis is still ambiguous, you may emit_ScriptQuestion_to_StudioPipelineActor to ask the user.
+      5. Otherwise save the JSON array via StudioWorkspace_write_script, call StudioWorkspace_compute_assets_hash, and emit_ScriptDraftReady_to_StudioPipelineActor with exact scene_count, sum of est_duration_sec (within [min_duration_sec..max_duration_sec]), a concise narration_preview, and exact script_hash!
+    """
+  }
+
+  // 3. Dynamic-Scene Production Director Agent (renders ALL 1..N scenes in script.json!)
+  agent ProductionDirectorAgent {
+    harness { model: tier("director-llm"), max_turns: 24 }
+    memory_groups: [CreativeContext]
+    tools: [StudioWorkspace]
+    decisions: []
+    receives: [ProductionTask]
+    emits: [AssetsRendered -> StudioPipelineActor]
+    escalates_to: Producer
+    directive: """
+      You are a technical motion-graphics & browser-recording director producing crisp 1280x720 scenes for EVERY scene in script.json (whatever number of scenes the Producer approved!).
+      1. Call StudioWorkspace_read_script to get the approved scene array.
+      2. For EVERY scene in order (`scene_1`, `scene_2`, ..., `scene_N`):
+         a) First call StudioWorkspace_render_voiceover(scene_id, narration) and read the returned `duration_sec`.
+         b) If kind == 'diagram' or kind == 'code': build a self-contained dark-mode (#0b101d) 1280x720 HTML5+SVG+CSS animated explainer (zero external CDNs, crisp typography, smooth @keyframes / animateMotion data packets or step-by-step animated code highlighting) and call StudioWorkspace_record_animated_diagram(scene_id, html_content, duration_sec, caption).
+         c) If kind == 'screen_demo': choose target_url = app_url if non-empty else tutorial_url, author safe declarative Playwright actions ({"action":"wait","ms":1200}, {"action":"scroll","dy":320}, {"action":"click","selector":"..."}, {"action":"fill","selector":"...","value":"..."}, {"action":"highlight","selector":"..."}), and call StudioWorkspace_record_screen_demo(scene_id, target_url, actions_json, duration_sec, caption).
+      3. Call StudioWorkspace_compute_assets_hash and emit_AssetsRendered_to_StudioPipelineActor with exact project_id, rev, assets_hash, and clip_summary.
+    """
+  }
+
+  // 4. Independent Video QA Reviewer Agent (read-only!)
+  agent VideoQAAgent {
+    harness { model: tier("qa-llm"), max_turns: 6 }
+    tools: [StudioWorkspace(read_script, inspect_clips, compute_assets_hash)]
+    decisions: []
+    receives: [AssetsRendered]
+    emits: [QAVerdict -> StudioPipelineActor]
+    escalates_to: Producer
+    directive: """
+      You are an independent Video QA engineer verifying all rendered clips before final MP4 assembly.
+      1. Call StudioWorkspace_read_script, StudioWorkspace_inspect_clips, and StudioWorkspace_compute_assets_hash ONCE.
+      2. Verify the clip count matches the script scene count, every clip has video+audio streams, duration > 2s, non-blank visual content, and hash matches `assets_hash`.
+      3. Immediately call emit_QAVerdict_to_StudioPipelineActor with exact project_id, rev, assets_hash, approved (true/false), and concise notes.
+    """
+  }
+
+  // 5. Deterministic Studio Pipeline Actor (Interactive Async Q&A + Producer Approval + QA + Outbox MP4!)
+  actor StudioPipelineActor keyed_by(project_id: Id) {
+    memory_groups: [StudioAudit]
+    state {
+      started: Bool = false
+      tutorial_url: Str = ""
+      app_url: Str = ""
+      min_duration_sec: Int = 30
+      max_duration_sec: Int = 90
+      waiting_for_user: Bool = false
+      waiting_stage: Str = ""
+      research_ready: Bool = false
+      script_hash: Str = ""
+      script_approved: Bool = false
+      approvals: Set<Role> = {}
+      rev: Int = 0
+      current_assets_hash: Str = ""
+      qa_passed: Bool = false
+      qa_hash: Str = ""
+      published: Bool = false
+      published_hash: Str = ""
+    }
+
+    on req: StartProject from Creator {
+      require !started
+      started = true
+      tutorial_url = req.tutorial_url
+      app_url = req.app_url
+      min_duration_sec = req.min_duration_sec
+      max_duration_sec = req.max_duration_sec
+      emit StageUpdate(project_id, "Research", req.tutorial_url) -> External
+      emit ResearchTask(project_id, req.tutorial_url, req.app_url, req.min_duration_sec, req.max_duration_sec, req.notes) -> ResearchAgent
+    }
+
+    on rq: ResearchQuestion from ResearchAgent {
+      require started && !research_ready
+      waiting_for_user = true
+      waiting_stage = "Research"
+      emit UserPromptRequired(project_id, "ResearchQuestion", rq.question, rq.summary_so_far, "") -> External
+    }
+
+    on rr: ResearchReady from ResearchAgent {
+      require started && !research_ready
+      research_ready = true
+      waiting_for_user = false
+      waiting_stage = ""
+      emit StageUpdate(project_id, "Scripting", rr.summary) -> External
+      emit ScriptTask(project_id, tutorial_url, app_url, min_duration_sec, max_duration_sec, rr.research_hash, "Initial script draft") -> ScriptAgent
+    }
+
+    on sq: ScriptQuestion from ScriptAgent {
+      require research_ready && !script_approved
+      waiting_for_user = true
+      waiting_stage = "Script"
+      emit UserPromptRequired(project_id, "ScriptQuestion", sq.question, sq.summary_so_far, "") -> External
+    }
+
+    on ua: UserAnswer from Producer {
+      require waiting_for_user
+      waiting_for_user = false
+      if waiting_stage == "Research" {
+        waiting_stage = ""
+        emit ResearchReply(project_id, ua.answer) -> ResearchAgent
+      } else if waiting_stage == "Script" {
+        waiting_stage = ""
+        emit ScriptReply(project_id, ua.answer) -> ScriptAgent
+      }
+    }
+
+    on sc: ScriptDraftReady from ScriptAgent {
+      require research_ready && !script_approved
+      let j = judge ScreenScript(sc.narration_preview)
+      let route = decide ScriptGate(j)
+      if route == "ReviseScript" {
+        emit ScriptReply(project_id, "Please remove placeholder text and improve clarity.") -> ScriptAgent
+      } else {
+        script_hash = sc.script_hash
+        waiting_for_user = true
+        waiting_stage = "ScriptApproval"
+        emit StageUpdate(project_id, "AwaitingScriptApproval", sc.narration_preview) -> External
+        emit UserPromptRequired(project_id, "ScriptApproval", "Review the script & scenes below, then Approve & Render or request revisions.", sc.narration_preview, sc.script_hash) -> External
+      }
+    }
+
+    on revReq: ScriptRevisionRequested from Producer {
+      require research_ready && !script_approved
+      waiting_for_user = false
+      waiting_stage = ""
+      emit StageUpdate(project_id, "RevisingScript", revReq.feedback) -> External
+      emit ScriptReply(project_id, revReq.feedback) -> ScriptAgent
+    }
+
+    on sig: ApprovalGranted from Producer {
+      require research_ready && !script_approved && sig.payload_hash == script_hash
+      approvals += sig.role
+      script_approved = true
+      waiting_for_user = false
+      waiting_stage = ""
+      rev = 1
+      emit StageUpdate(project_id, "Rendering", script_hash) -> External
+      emit ProductionTask(project_id, tutorial_url, app_url, script_hash, 1, "Producer approved script — render all scenes") -> ProductionDirectorAgent
+    }
+
+    on ar: AssetsRendered from ProductionDirectorAgent {
+      require script_approved && !published
+      current_assets_hash = ar.assets_hash
+      qa_passed = false
+      emit StageUpdate(project_id, "QA", ar.clip_summary) -> External
+      emit AssetsRendered(project_id, ar.rev, ar.assets_hash, ar.clip_summary) -> VideoQAAgent
+    }
+
+    on qa: QAVerdict from VideoQAAgent {
+      require script_approved && !published
+      if !qa.approved || qa.assets_hash != current_assets_hash {
+        if rev < 3 {
+          rev = rev + 1
+          emit StageUpdate(project_id, "ReRendering", qa.notes) -> External
+          emit ProductionTask(project_id, tutorial_url, app_url, script_hash, rev, qa.notes) -> ProductionDirectorAgent
+        } else {
+          escalate Producer reason "Video QA failed after 3 render attempts"
+        }
+      } else {
+        qa_passed = true
+        qa_hash = qa.assets_hash
+        if (Producer in approvals) && script_approved && qa_hash == current_assets_hash {
+          published = true
+          published_hash = current_assets_hash
+          call VideoCompositor.assemble_final_mp4(project_id, current_assets_hash)
+          append StudioAuditLog(current_assets_hash)
+          emit StageUpdate(project_id, "Published", current_assets_hash) -> External
+          emit VideoPublished(project_id, project_id, current_assets_hash) -> External
+        }
+      }
+    }
+  }
+
+  policy StudioControls {
+    deny agent(*) -> tool(VideoCompositor)
+  }
+
+  verify StudioGuarantees {
+    bounds {
+      Id: {"V1"}
+      Hash: {"H1", "H2"}
+      rev: {1, 2}
+      min_duration_sec: {30}
+      max_duration_sec: {90}
+      scene_count: {2, 5}
+      est_duration_sec: {60}
+      MaxMailboxes: {5}
+      MaxAgentSteps: {4}
+    }
+
+    world_emit Creator : StartProject -> StudioPipelineActor
+
+    invariant NeverPublishWithoutProducerAndQA:
+      always forall s in StudioPipelineActor:
+        s.published implies ((Producer in s.approvals) && s.script_approved && s.qa_passed && s.published_hash == s.qa_hash)
+  }
+}

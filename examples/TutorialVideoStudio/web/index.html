@@ -1,0 +1,371 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TutorialVideoStudio · auto-org</title>
+  <style>
+    :root {
+      --bg: #080d18; --surface: #111827; --surface2: #172136; --border: #253452;
+      --text: #e6edf7; --muted: #93a4c3; --accent: #38bdf8; --purple: #a78bfa;
+      --emerald: #34d399; --amber: #fbbf24; --danger: #f87171;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; background: var(--bg); color: var(--text); height: 100vh;
+      font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
+      display: grid; grid-template-columns: 330px minmax(0, 1fr) 360px;
+    }
+    .col { display: flex; flex-direction: column; height: 100vh; border-right: 1px solid var(--border); overflow: hidden; }
+    .col:last-child { border-right: none; }
+    .hdr {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      padding: 13px 16px; background: var(--surface); border-bottom: 1px solid var(--border);
+    }
+    .hdr strong { font-size: 14px; }
+    .badge { font-size: 11px; padding: 3px 8px; border-radius: 999px; background: var(--surface2); color: var(--accent); border: 1px solid var(--border); }
+    .pane { flex: 1; overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 13px; }
+    label { display: block; font-size: 11.5px; font-weight: 600; color: var(--muted); margin-bottom: 5px; text-transform: uppercase; letter-spacing: 0.05em; }
+    input, textarea, select {
+      width: 100%; background: var(--bg); color: var(--text); border: 1px solid var(--border);
+      border-radius: 8px; padding: 9px 11px; font-size: 13px; font-family: inherit; outline: none;
+    }
+    input:focus, textarea:focus, select:focus { border-color: var(--accent); }
+    textarea { resize: vertical; min-height: 64px; }
+    .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+    button {
+      background: var(--surface2); color: var(--text); border: 1px solid var(--border);
+      border-radius: 8px; padding: 9px 13px; font-size: 13px; font-weight: 600; cursor: pointer;
+    }
+    button:hover { border-color: var(--accent); }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    button.primary { background: #0284c7; border-color: #0284c7; color: #fff; }
+    button.approve { background: #059669; border-color: #10b981; color: #fff; }
+    button.revise { background: rgba(251,191,36,0.14); border-color: var(--amber); color: var(--amber); }
+    .stages { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; }
+    .stage {
+      display: flex; align-items: center; gap: 9px; padding: 8px 11px; border-radius: 8px;
+      background: var(--bg); border: 1px solid var(--border); font-size: 12.5px; color: var(--muted);
+    }
+    .stage .dot { width: 9px; height: 9px; border-radius: 50%; background: #334155; }
+    .stage.active { border-color: var(--accent); color: #fff; background: rgba(56,189,248,0.1); }
+    .stage.active .dot { background: var(--accent); box-shadow: 0 0 8px var(--accent); }
+    .stage.done { border-color: rgba(52,211,153,0.45); color: var(--emerald); }
+    .stage.done .dot { background: var(--emerald); }
+    .card {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
+      padding: 14px 16px; display: flex; flex-direction: column; gap: 10px;
+    }
+    .card.prompt { border-color: var(--amber); background: rgba(251,191,36,0.06); }
+    .card.approval { border-color: var(--emerald); background: rgba(52,211,153,0.06); }
+    .card.video { border-color: var(--accent); }
+    .card-hdr { display: flex; justify-content: space-between; align-items: center; font-size: 12px; font-weight: 700; color: var(--accent); text-transform: uppercase; letter-spacing: 0.05em; }
+    .scene-item {
+      background: var(--bg); border: 1px solid var(--border); border-radius: 9px; padding: 11px 13px;
+      display: flex; flex-direction: column; gap: 5px;
+    }
+    .scene-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 13px; font-weight: 600; }
+    .pill { font-size: 10.5px; padding: 2px 7px; border-radius: 999px; background: var(--surface2); color: var(--purple); border: 1px solid var(--border); }
+    .pill.screen_demo { color: var(--emerald); }
+    .pill.code { color: var(--amber); }
+    .narration { font-size: 13px; color: #dbeafe; line-height: 1.5; }
+    .visual { font-size: 12px; color: var(--muted); }
+    .log-line {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px;
+      padding: 6px 9px; border-radius: 6px; background: var(--bg); border: 1px solid var(--border); color: #cbd5e1;
+      word-break: break-word;
+    }
+    .tabs { display: flex; gap: 6px; padding: 10px 14px; background: var(--surface); border-bottom: 1px solid var(--border); }
+    .tab { padding: 5px 10px; font-size: 12px; border-radius: 7px; background: transparent; border: 1px solid transparent; color: var(--muted); }
+    .tab.active { background: var(--surface2); border-color: var(--border); color: var(--accent); }
+    pre.doc {
+      margin: 0; white-space: pre-wrap; word-break: break-word; font-size: 12px; line-height: 1.5;
+      color: #cbd5e1; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+    video { width: 100%; border-radius: 10px; border: 1px solid var(--border); background: #000; }
+    @media (max-width: 1080px) { body { grid-template-columns: 1fr; height: auto; } .col { height: auto; } }
+  </style>
+</head>
+<body>
+  <!-- Left: Project Configuration & Stage Tracker -->
+  <section class="col">
+    <div class="hdr">
+      <strong>TutorialVideoStudio</strong>
+      <span class="badge" id="runtimeBadge">loading…</span>
+    </div>
+    <div class="pane">
+      <form id="startForm" style="display:flex;flex-direction:column;gap:11px">
+        <div>
+          <label>Tutorial / Docs URL (required)</label>
+          <input id="tutorialUrl" required placeholder="https://danielgerlag.github.io/auto-org/chatbot-tutorial.html" />
+        </div>
+        <div>
+          <label>Live App URL (optional — for screen recording)</label>
+          <input id="appUrl" placeholder="http://127.0.0.1:8080 (leave blank to walk docs URL)" />
+        </div>
+        <div class="grid2">
+          <div>
+            <label>Min Length (sec)</label>
+            <input id="minSec" type="number" min="15" max="600" value="40" />
+          </div>
+          <div>
+            <label>Max Length (sec)</label>
+            <input id="maxSec" type="number" min="20" max="900" value="75" />
+          </div>
+        </div>
+        <div>
+          <label>Voiceover Model / Voice</label>
+          <select id="voiceSel">
+            <option value="foundry:nova">Foundry gpt-4o-mini-tts · nova</option>
+            <option value="foundry:coral">Foundry gpt-4o-mini-tts · coral</option>
+            <option value="foundry:sage">Foundry gpt-4o-mini-tts · sage</option>
+            <option value="foundry:alloy">Foundry gpt-4o-mini-tts · alloy</option>
+            <option value="foundry:ash">Foundry gpt-4o-mini-tts · ash</option>
+            <option value="macos_say:Samantha">Local macOS say (offline)</option>
+          </select>
+        </div>
+        <div>
+          <label>Producer Goals / Notes (optional)</label>
+          <textarea id="notes" placeholder="Audience, key concepts to highlight, or leave blank so ResearchAgent asks you clarifying questions!"></textarea>
+        </div>
+        <button class="primary" type="submit" id="startBtn">▶ Start Video Production</button>
+      </form>
+
+      <div>
+        <label>Pipeline Stage</label>
+        <div class="stages">
+          <div class="stage" data-stage="Research"><span class="dot"></span>1. Research &amp; Adjacent Docs</div>
+          <div class="stage" data-stage="Scripting"><span class="dot"></span>2. Flexible Script &amp; Storyboard</div>
+          <div class="stage" data-stage="AwaitingScriptApproval"><span class="dot"></span>3. Producer Script Approval</div>
+          <div class="stage" data-stage="Rendering"><span class="dot"></span>4. Voiceover, Diagrams &amp; Recording</div>
+          <div class="stage" data-stage="QA"><span class="dot"></span>5. Video QA &amp; Final MP4</div>
+          <div class="stage" data-stage="Published"><span class="dot"></span>6. Published MP4 Ready</div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Center: Interactive Producer Q&A, Script Review & Video Player -->
+  <section class="col">
+    <div class="hdr">
+      <strong>Interactive Producer Studio</strong>
+      <span id="projectBadge" style="font-size:12px;color:var(--muted)">No active project</span>
+    </div>
+    <div class="pane" id="workspace">
+      <div class="card">
+        <div class="card-hdr"><span>Welcome</span><span>auto-org v0.2</span></div>
+        <div style="font-size:13.5px;color:#cbd5e1;line-height:1.55">
+          Provide any documentation URL and your desired video length range on the left.
+          <strong>ResearchAgent</strong> will explore the page and adjacent docs, ask you clarifying questions,
+          and hand off to <strong>ScriptAgent</strong> to design as many scenes as fit your target duration—pausing here for your revisions or final approval before rendering.
+        </div>
+      </div>
+      <div id="promptSlot"></div>
+      <div id="videoSlot"></div>
+      <div id="feed" style="display:flex;flex-direction:column;gap:7px"></div>
+    </div>
+  </section>
+
+  <!-- Right: Live Research / Script / Clips Inspector -->
+  <section class="col">
+    <div class="tabs">
+      <button class="tab active" data-tab="research">Research</button>
+      <button class="tab" data-tab="script">Script JSON</button>
+      <button class="tab" data-tab="clips">Clips QA</button>
+    </div>
+    <div class="pane">
+      <pre class="doc" id="artifactView">Start a project to inspect live research notes, generated scene scripts, and ffprobe QA telemetry.</pre>
+    </div>
+  </section>
+
+  <script>
+    let activeProjectId = null;
+    let activeTab = "research";
+    let lastArtifacts = { research: "", script: [], clips: {} };
+    const STAGE_ORDER = ["Research", "Scripting", "AwaitingScriptApproval", "Rendering", "QA", "Published"];
+
+    function setStage(stage) {
+      const normalized = stage === "RevisingScript" ? "Scripting" : (stage === "ReRendering" ? "Rendering" : stage);
+      const idx = STAGE_ORDER.indexOf(normalized);
+      document.querySelectorAll(".stage").forEach(el => {
+        const si = STAGE_ORDER.indexOf(el.dataset.stage);
+        el.classList.toggle("active", si === idx);
+        el.classList.toggle("done", idx >= 0 && si < idx || (normalized === "Published" && si <= idx));
+      });
+    }
+
+    function addFeed(tag, text) {
+      const div = document.createElement("div");
+      div.className = "log-line";
+      div.textContent = `[${tag}] ${text}`;
+      const feed = document.getElementById("feed");
+      feed.prepend(div);
+    }
+
+    function renderArtifactTab() {
+      const el = document.getElementById("artifactView");
+      if (activeTab === "research") el.textContent = lastArtifacts.research || "(No research notes yet)";
+      else if (activeTab === "script") el.textContent = lastArtifacts.script?.length ? JSON.stringify(lastArtifacts.script, null, 2) : "(No script draft yet)";
+      else el.textContent = lastArtifacts.clips?.clips ? JSON.stringify(lastArtifacts.clips, null, 2) : "(No rendered clips yet)";
+    }
+
+    document.querySelectorAll(".tab").forEach(btn => {
+      btn.addEventListener("click", () => {
+        activeTab = btn.dataset.tab;
+        document.querySelectorAll(".tab").forEach(b => b.classList.toggle("active", b === btn));
+        renderArtifactTab();
+      });
+    });
+
+    async function refreshProject() {
+      if (!activeProjectId) return;
+      const data = await (await fetch(`/api/projects/${activeProjectId}`)).json();
+      lastArtifacts = { research: data.research, script: data.script, clips: data.clips };
+      renderArtifactTab();
+      if (data.stage) setStage(data.stage);
+      if (data.pending_prompt) renderPromptCard(data.pending_prompt, data.script);
+      if (data.video_ready) renderVideoCard(activeProjectId);
+    }
+
+    function renderPromptCard(prompt, scriptScenes) {
+      const slot = document.getElementById("promptSlot");
+      if (prompt.prompt_kind === "ScriptApproval") {
+        const scenes = Array.isArray(scriptScenes) ? scriptScenes : [];
+        const totalEst = scenes.reduce((a, s) => a + (Number(s.est_duration_sec) || 0), 0);
+        const scenesHtml = scenes.map(s => `
+          <div class="scene-item">
+            <div class="scene-top">
+              <span>${escapeHtml(s.scene_id)}: ${escapeHtml(s.title || "")}</span>
+              <span><span class="pill ${escapeHtml(s.kind || '')}">${escapeHtml(s.kind || 'diagram')}</span> · ~${s.est_duration_sec || '?'}s</span>
+            </div>
+            <div class="narration">"${escapeHtml(s.narration || '')}"</div>
+            <div class="visual">Visual: ${escapeHtml(s.visual_plan || s.caption || '')}</div>
+          </div>
+        `).join("");
+        slot.innerHTML = `
+          <div class="card approval">
+            <div class="card-hdr"><span>Producer Gate · Script Review (${scenes.length} scenes · ~${totalEst}s)</span><span>hash=${escapeHtml(prompt.payload_hash)}</span></div>
+            <div style="font-size:13px;color:#cbd5e1">${escapeHtml(prompt.question)}</div>
+            ${scenesHtml}
+            <div>
+              <label>Optional Revision Feedback</label>
+              <textarea id="reviseInput" placeholder="e.g. Make scene 2 focus more on memory isolation, or add a 4th scene on Orleans..."></textarea>
+            </div>
+            <div style="display:flex;gap:10px">
+              <button class="approve" id="approveBtn" style="flex:1">✅ Approve &amp; Render Video</button>
+              <button class="revise" id="reviseBtn" style="flex:1">✏️ Request Revisions</button>
+            </div>
+          </div>`;
+        document.getElementById("approveBtn").onclick = async () => {
+          slot.innerHTML = `<div class="card"><div class="card-hdr"><span>Approved!</span></div><div style="font-size:13px;color:var(--emerald)">Producer approved script hash ${escapeHtml(prompt.payload_hash)}. Rendering voiceover, animated diagrams &amp; screen recordings…</div></div>`;
+          await fetch(`/api/projects/${activeProjectId}/approve`, {
+            method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ script_hash: prompt.payload_hash })
+          });
+        };
+        document.getElementById("reviseBtn").onclick = async () => {
+          const fb = document.getElementById("reviseInput").value.trim() || "Please refine pacing and clarity.";
+          slot.innerHTML = `<div class="card"><div class="card-hdr"><span>Revision Requested</span></div><div style="font-size:13px;color:var(--amber)">Sent feedback to ScriptAgent…</div></div>`;
+          await fetch(`/api/projects/${activeProjectId}/revise`, {
+            method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ feedback: fb })
+          });
+        };
+      } else {
+        slot.innerHTML = `
+          <div class="card prompt">
+            <div class="card-hdr"><span>${escapeHtml(prompt.prompt_kind)}</span><span>Clarifying Question</span></div>
+            ${prompt.summary ? `<div style="font-size:12.5px;color:var(--muted)"><strong>Summary so far:</strong> ${escapeHtml(prompt.summary)}</div>` : ""}
+            <div style="font-size:14px;color:#fff;white-space:pre-wrap;line-height:1.5">${escapeHtml(prompt.question)}</div>
+            <textarea id="answerInput" placeholder="Type your answer to guide the agent…"></textarea>
+            <button class="primary" id="answerBtn">Send Answer</button>
+          </div>`;
+        document.getElementById("answerBtn").onclick = async () => {
+          const ans = document.getElementById("answerInput").value.trim();
+          if (!ans) return;
+          slot.innerHTML = `<div class="card"><div class="card-hdr"><span>Answer Sent</span></div><div style="font-size:13px;color:var(--accent)">Resuming agent thread with your guidance…</div></div>`;
+          await fetch(`/api/projects/${activeProjectId}/reply`, {
+            method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ answer: ans })
+          });
+        };
+      }
+    }
+
+    function renderVideoCard(pid) {
+      const slot = document.getElementById("videoSlot");
+      slot.innerHTML = `
+        <div class="card video">
+          <div class="card-hdr"><span>Published Tutorial Video</span><a href="/api/projects/${pid}/video" download="${pid}.mp4" style="color:var(--emerald)">Download MP4</a></div>
+          <video controls src="/api/projects/${pid}/video?t=${Date.now()}"></video>
+        </div>`;
+    }
+
+    function escapeHtml(s) {
+      return String(s ?? "").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
+    }
+
+    // Live SSE event stream
+    const es = new EventSource("/api/stream");
+    es.onmessage = async (e) => {
+      const ev = JSON.parse(e.data);
+      if (activeProjectId && ev.project_id && ev.project_id !== activeProjectId) return;
+      if (ev.type === "stage") {
+        setStage(ev.stage);
+        addFeed(`STAGE:${ev.stage}`, ev.detail || "");
+        await refreshProject();
+      } else if (ev.type === "prompt") {
+        addFeed(ev.prompt_kind, ev.question);
+        await refreshProject();
+      } else if (ev.type === "published") {
+        setStage("Published");
+        addFeed("PUBLISHED", `MP4 ready (hash=${ev.assets_hash})`);
+        document.getElementById("promptSlot").innerHTML = "";
+        renderVideoCard(ev.project_id);
+        await refreshProject();
+      } else if (ev.type === "flight") {
+        addFeed(ev.event_kind, `${ev.principal} — ${ev.detail}`);
+      } else if (ev.type === "error") {
+        addFeed("ERROR", ev.error || "Unknown error");
+      }
+    };
+
+    document.getElementById("startForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const [ttsBackend, ttsVoice] = document.getElementById("voiceSel").value.split(":");
+      document.getElementById("promptSlot").innerHTML = "";
+      document.getElementById("videoSlot").innerHTML = "";
+      document.getElementById("feed").innerHTML = "";
+      const btn = document.getElementById("startBtn");
+      btn.disabled = true;
+      try {
+        const res = await fetch("/api/projects", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            tutorial_url: document.getElementById("tutorialUrl").value.trim(),
+            app_url: document.getElementById("appUrl").value.trim(),
+            min_duration_sec: Number(document.getElementById("minSec").value) || 40,
+            max_duration_sec: Number(document.getElementById("maxSec").value) || 75,
+            notes: document.getElementById("notes").value.trim(),
+            tts_backend: ttsBackend,
+            tts_voice: ttsVoice
+          })
+        });
+        const data = await res.json();
+        if (!res.ok) { addFeed("ERROR", data.error || "Failed to start"); return; }
+        activeProjectId = data.project_id;
+        document.getElementById("projectBadge").textContent = `Project: ${activeProjectId}`;
+        setStage("Research");
+        addFeed("STARTED", `Researching ${data.tutorial_url} (${data.min_duration_sec}–${data.max_duration_sec}s)…`);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    fetch("/healthz").then(r => r.json()).then(d => {
+      document.getElementById("runtimeBadge").textContent = d.runtime || "auto-org";
+    });
+  </script>
+</body>
+</html>

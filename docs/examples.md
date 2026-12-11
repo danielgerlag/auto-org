@@ -81,6 +81,7 @@ Every runnable example ships side-by-side **Microsoft Agent Framework (`.NET 10`
 | **5** | **MiniSoftwareFactory** | Multi-vendor (`gpt-6.2-sol` + `DeepSeek-V4-Flash`), real `.NET 10` CI, hash-pinned `TechLead` gate | `dotnet run --project examples/MiniSoftwareFactory/maf` | `src/langgraph/.venv/bin/python examples/MiniSoftwareFactory/langgraph/app.py` |
 | **6** | **GitHubSoftwareFactory** | Connected to a real GitHub repo: issue triage → bug/feature agents → `unittest` → review → PR | `dotnet run --project examples/GitHubSoftwareFactory/maf -- --repo owner/repo --issue 1` | `src/langgraph/.venv/bin/python examples/GitHubSoftwareFactory/langgraph/app.py --repo owner/repo --issue 2` |
 | **7** | **SalesOrg** | Marketing → Simulated Customer → Sales negotiation (`SalesVP` gate) → Finance ledger & stock | `dotnet run --project examples/SalesOrg/maf` | `src/langgraph/.venv/bin/python examples/SalesOrg/langgraph/app.py` |
+| **8** | **TutorialVideoStudio** | Storyboard → Script + Producer gate → voiceover + animated SVG diagrams + live Playwright recording → QA → `ffmpeg` MP4 | `dotnet run --project examples/TutorialVideoStudio/maf` | `src/langgraph/.venv/bin/python examples/TutorialVideoStudio/langgraph/app.py` |
 
 ### Run or Visualize Any Level Instantly (Zero C# Boilerplate!)
 

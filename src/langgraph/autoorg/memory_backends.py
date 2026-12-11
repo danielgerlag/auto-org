@@ -118,7 +118,7 @@ class JsonFileKvMemoryBackend(MemoryBackendBase):
         self._staged: list[tuple[str, str]] = []
         file_path.parent.mkdir(parents=True, exist_ok=True)
         if file_path.exists():
-            self._data = json.loads(file_path.read_text(encoding="utf-8"))
+            self._data = json.loads(file_path.read_text(encoding="utf-8-sig"))
 
     def read_all(self) -> list[str]:
         with self._lock:
@@ -250,7 +250,7 @@ class ContentAddressedArtifactBackend(MemoryBackendBase):
         self._staged: list[tuple[str, str]] = []
         dir_path.mkdir(parents=True, exist_ok=True)
         if self.index_path.exists():
-            self._index = json.loads(self.index_path.read_text(encoding="utf-8"))
+            self._index = json.loads(self.index_path.read_text(encoding="utf-8-sig"))
 
     def read_all(self) -> list[str]:
         out = []

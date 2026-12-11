@@ -1,0 +1,2536 @@
+{
+  "bundleVersion": "1.0",
+  "orgName": "TutorialVideoStudio",
+  "orgVersion": "0.2.0",
+  "contractSha256": "ff4fbe734bd9ccdf65c9a002f759175646f919c3a32899f30c2eea793fbff6ff",
+  "lawSha256": "c9259a0f8e91fd05534a1e27c4a40f159468c04950924e7766313ba617657ceb",
+  "attestation": {
+    "tier": "dev_bfs",
+    "passed": true,
+    "exploredStates": 41,
+    "transitionsExplored": 85,
+    "propertiesProved": [
+      "NeverPublishWithoutProducerAndQA"
+    ],
+    "verifierVersion": "aorg/1.0.0"
+  },
+  "ir": {
+    "name": "TutorialVideoStudio",
+    "version": "0.2.0",
+    "enums": [],
+    "messages": [
+      {
+        "name": "StartProject",
+        "fields": [
+          {
+            "name": "project_id",
+            "typeName": "Id"
+          },
+          {
+            "name": "tutorial_url",
+            "typeName": "Str"
+          },
+          {
+            "name": "app_url",
+            "typeName": "Str"
+          },
+          {
+            "name": "min_duration_sec",
+            "typeName": "Int"
+          },
+          {
+            "name": "max_duration_sec",
+            "typeName": "Int"
+          },
+          {
+            "name": "notes",
+            "typeName": "Str"
+          }
+        ]
+      },
+      {
+        "name": "ResearchTask",
+        "fields": [
+          {
+            "name": "project_id",
+            "typeName": "Id"
+          },
+          {
+            "name": "tutorial_url",
+            "typeName": "Str"
+          },
+          {
+            "name": "app_url",
+            "typeName": "Str"
+          },
+          {
+            "name": "min_duration_sec",
+            "typeName": "Int"
+          },
+          {
+            "name": "max_duration_sec",
+            "typeName": "Int"
+          },
+          {
+            "name": "notes",
+            "typeName": "Str"
+          }
+        ]
+      },
+      {
+        "name": "ResearchReply",
+        "fields": [
+          {
+            "name": "project_id",
+            "typeName": "Id"
+          },
+          {
+            "name": "user_answer",
+            "typeName": "Str"
+          }
+        ]
+      },
+      {
+        "name": "ResearchQuestion",
+        "fields": [
+          {
+            "name": "project_id",
+            "typeName": "Id"
+          },
+          {
+            "name": "question",
+            "typeName": "Str"
+          },
+          {
+            "name": "summary_so_far",
+            "typeName": "Str"
+          }
+        ]
+      },
+      {
+        "name": "ResearchReady",
+        "fields": [
+          {
+            "name": "project_id",
+            "typeName": "Id"
+          },
+          {
+            "name": "summary",
+            "typeName": "Str"
+          },
+          {
+            "name": "research_hash",
+            "typeName": "Hash"
+          }
+        ]
+      },
+      {
+        "name": "ScriptTask",
+        "fields": [
+          {
+            "name": "project_id",
+            "typeName": "Id"
+          },
+          {
+            "name": "tutorial_url",
+            "typeName": "Str"
+          },
+          {
+            "name": "app_url",
+            "typeName": "Str"
+          },
+          {
+            "name": "min_duration_sec",
+            "typeName": "Int"
+          },
+          {
+            "name": "max_duration_sec",
+            "typeName": "Int"
+          },
+          {
+            "name": "research_hash",
+            "typeName": "Hash"
+          },
+          {
+            "name": "feedback",
+            "typeName": "Str"
+          }
+        ]
+      },
+      {
+        "name": "ScriptReply",
+        "fields": [
+          {
+            "name": "project_id",
+            "typeName": "Id"
+          },
+          {
+            "name": "user_feedback",
+            "typeName": "Str"
+          }
+        ]
+      },
+      {
+        "name": "ScriptQuestion",
+        "fields": [
+          {
+            "name": "project_id",
+            "typeName": "Id"
+          },
+          {
+            "name": "question",
+            "typeName": "Str"
+          },
+          {
+            "name": "summary_so_far",
+            "typeName": "Str"
+          }
+        ]
+      },
+      {
+        "name": "ScriptDraftReady",
+        "fields": [
+          {
+            "name": "project_id",
+            "typeName": "Id"
+          },
+          {
+            "name": "scene_count",
+            "typeName": "Int"
+          },
+          {
+            "name": "est_duration_sec",
+            "typeName": "Int"
+          },
+          {
+            "name": "narration_preview",
+            "typeName": "Str"
+          },
+          {
+            "name": "script_hash",
+            "typeName": "Hash"
+          }
+        ]
+      },
+      {
+        "name": "UserAnswer",
+        "fields": [
+          {
+            "name": "project_id",
+            "typeName": "Id"
+          },
+          {
+            "name": "answer",
+            "typeName": "Str"
+          }
+        ]
+      },
+      {
+        "name": "ScriptRevisionRequested",
+        "fields": [
+          {
+            "name": "project_id",
+            "typeName": "Id"
+          },
+          {
+            "name": "feedback",
+            "typeName": "Str"
+          }
+        ]
+      },
+      {
+        "name": "ApprovalGranted",
+        "fields": [
+          {
+            "name": "project_id",
+            "typeName": "Id"
+          },
+          {
+            "name": "role",
+            "typeName": "Str"
+          },
+          {
+            "name": "payload_hash",
+            "typeName": "Hash"
+          }
+        ]
+      },
+      {
+        "name": "ProductionTask",
+        "fields": [
+          {
+            "name": "project_id",
+            "typeName": "Id"
+          },
+          {
+            "name": "tutorial_url",
+            "typeName": "Str"
+          },
+          {
+            "name": "app_url",
+            "typeName": "Str"
+          },
+          {
+            "name": "script_hash",
+            "typeName": "Hash"
+          },
+          {
+            "name": "rev",
+            "typeName": "Int"
+          },
+          {
+            "name": "feedback",
+            "typeName": "Str"
+          }
+        ]
+      },
+      {
+        "name": "AssetsRendered",
+        "fields": [
+          {
+            "name": "project_id",
+            "typeName": "Id"
+          },
+          {
+            "name": "rev",
+            "typeName": "Int"
+          },
+          {
+            "name": "assets_hash",
+            "typeName": "Hash"
+          },
+          {
+            "name": "clip_summary",
+            "typeName": "Str"
+          }
+        ]
+      },
+      {
+        "name": "QAVerdict",
+        "fields": [
+          {
+            "name": "project_id",
+            "typeName": "Id"
+          },
+          {
+            "name": "rev",
+            "typeName": "Int"
+          },
+          {
+            "name": "assets_hash",
+            "typeName": "Hash"
+          },
+          {
+            "name": "approved",
+            "typeName": "Bool"
+          },
+          {
+            "name": "notes",
+            "typeName": "Str"
+          }
+        ]
+      },
+      {
+        "name": "StageUpdate",
+        "fields": [
+          {
+            "name": "project_id",
+            "typeName": "Id"
+          },
+          {
+            "name": "stage",
+            "typeName": "Str"
+          },
+          {
+            "name": "detail",
+            "typeName": "Str"
+          }
+        ]
+      },
+      {
+        "name": "UserPromptRequired",
+        "fields": [
+          {
+            "name": "project_id",
+            "typeName": "Id"
+          },
+          {
+            "name": "prompt_kind",
+            "typeName": "Str"
+          },
+          {
+            "name": "question",
+            "typeName": "Str"
+          },
+          {
+            "name": "summary",
+            "typeName": "Str"
+          },
+          {
+            "name": "payload_hash",
+            "typeName": "Str"
+          }
+        ]
+      },
+      {
+        "name": "VideoPublished",
+        "fields": [
+          {
+            "name": "project_id",
+            "typeName": "Id"
+          },
+          {
+            "name": "output_path",
+            "typeName": "Str"
+          },
+          {
+            "name": "assets_hash",
+            "typeName": "Hash"
+          }
+        ]
+      }
+    ],
+    "tools": [
+      {
+        "name": "WebDocs",
+        "effect": "ReadOnly",
+        "opDecls": [
+          {
+            "name": "fetch_page",
+            "params": [
+              {
+                "name": "url",
+                "typeName": "Str"
+              }
+            ],
+            "returnType": "Str"
+          },
+          {
+            "name": "list_links",
+            "params": [
+              {
+                "name": "url",
+                "typeName": "Str"
+              }
+            ],
+            "returnType": "Str"
+          }
+        ]
+      },
+      {
+        "name": "StudioWorkspace",
+        "effect": "SandboxedMutating",
+        "opDecls": [
+          {
+            "name": "write_research",
+            "params": [
+              {
+                "name": "markdown",
+                "typeName": "Str"
+              }
+            ],
+            "returnType": "Str"
+          },
+          {
+            "name": "read_research",
+            "params": [],
+            "returnType": "Str"
+          },
+          {
+            "name": "write_script",
+            "params": [
+              {
+                "name": "json_content",
+                "typeName": "Str"
+              }
+            ],
+            "returnType": "Str"
+          },
+          {
+            "name": "read_script",
+            "params": [],
+            "returnType": "Str"
+          },
+          {
+            "name": "render_voiceover",
+            "params": [
+              {
+                "name": "scene_id",
+                "typeName": "Str"
+              },
+              {
+                "name": "narration_text",
+                "typeName": "Str"
+              }
+            ],
+            "returnType": "Str"
+          },
+          {
+            "name": "record_animated_diagram",
+            "params": [
+              {
+                "name": "scene_id",
+                "typeName": "Str"
+              },
+              {
+                "name": "html_content",
+                "typeName": "Str"
+              },
+              {
+                "name": "duration_sec",
+                "typeName": "Float"
+              },
+              {
+                "name": "caption",
+                "typeName": "Str"
+              }
+            ],
+            "returnType": "Str"
+          },
+          {
+            "name": "record_screen_demo",
+            "params": [
+              {
+                "name": "scene_id",
+                "typeName": "Str"
+              },
+              {
+                "name": "target_url",
+                "typeName": "Str"
+              },
+              {
+                "name": "actions_json",
+                "typeName": "Str"
+              },
+              {
+                "name": "duration_sec",
+                "typeName": "Float"
+              },
+              {
+                "name": "caption",
+                "typeName": "Str"
+              }
+            ],
+            "returnType": "Str"
+          },
+          {
+            "name": "inspect_clips",
+            "params": [],
+            "returnType": "Str"
+          },
+          {
+            "name": "compute_assets_hash",
+            "params": [],
+            "returnType": "Hash"
+          }
+        ]
+      },
+      {
+        "name": "VideoCompositor",
+        "effect": "ExternalIrreversible",
+        "opDecls": [
+          {
+            "name": "assemble_final_mp4",
+            "params": [
+              {
+                "name": "project_id",
+                "typeName": "Id"
+              },
+              {
+                "name": "assets_hash",
+                "typeName": "Hash"
+              }
+            ],
+            "returnType": "Str"
+          }
+        ]
+      }
+    ],
+    "memories": [
+      {
+        "name": "StyleGuide",
+        "kind": "Artifact",
+        "classification": "Internal"
+      },
+      {
+        "name": "StudioAuditLog",
+        "kind": "Log",
+        "classification": "Internal"
+      }
+    ],
+    "memoryGroups": [
+      {
+        "name": "CreativeContext",
+        "grants": {
+          "StyleGuide": [
+            "read"
+          ]
+        }
+      },
+      {
+        "name": "StudioAudit",
+        "grants": {
+          "StudioAuditLog": [
+            "read",
+            "append"
+          ]
+        }
+      }
+    ],
+    "judges": [
+      {
+        "name": "ScreenScript",
+        "params": [
+          {
+            "name": "narration",
+            "typeName": "Str"
+          }
+        ],
+        "decisionTier": "fast-judge",
+        "questions": [
+          {
+            "$type": "noul",
+            "prompt": "Contains placeholder text like TODO or Lorem ipsum, incoherent gibberish, or completely off-topic content",
+            "name": "quality_issue"
+          }
+        ]
+      }
+    ],
+    "decisions": [
+      {
+        "name": "ScriptGate",
+        "params": [
+          {
+            "name": "j",
+            "typeName": "Judgment"
+          }
+        ],
+        "returnType": "Str",
+        "hitPolicy": "first",
+        "rows": [
+          {
+            "condition": {
+              "$type": "binary",
+              "op": "\u003E=",
+              "left": {
+                "$type": "member",
+                "target": {
+                  "$type": "ident",
+                  "name": "j"
+                },
+                "member": "quality_issue"
+              },
+              "right": {
+                "$type": "tunable",
+                "defaultVal": 0.65,
+                "minVal": 0.5,
+                "maxVal": 0.85
+              }
+            },
+            "result": {
+              "$type": "lit",
+              "value": "ReviseScript"
+            }
+          },
+          {
+            "condition": {
+              "$type": "lit",
+              "value": true
+            },
+            "result": {
+              "$type": "lit",
+              "value": "ReadyForProducer"
+            }
+          }
+        ],
+        "utility": null,
+        "protocol": null
+      }
+    ],
+    "roles": [
+      {
+        "name": "Producer",
+        "timeoutAction": "default_reject",
+        "escalateTarget": null,
+        "slaDuration": "24h"
+      }
+    ],
+    "actors": [
+      {
+        "name": "StudioPipelineActor",
+        "keyBy": {
+          "name": "project_id",
+          "typeName": "Id"
+        },
+        "stateFields": [
+          {
+            "name": "started",
+            "typeName": "Bool",
+            "defaultValue": {
+              "$type": "lit",
+              "value": false
+            }
+          },
+          {
+            "name": "tutorial_url",
+            "typeName": "Str",
+            "defaultValue": {
+              "$type": "lit",
+              "value": ""
+            }
+          },
+          {
+            "name": "app_url",
+            "typeName": "Str",
+            "defaultValue": {
+              "$type": "lit",
+              "value": ""
+            }
+          },
+          {
+            "name": "min_duration_sec",
+            "typeName": "Int",
+            "defaultValue": {
+              "$type": "lit",
+              "value": 30
+            }
+          },
+          {
+            "name": "max_duration_sec",
+            "typeName": "Int",
+            "defaultValue": {
+              "$type": "lit",
+              "value": 90
+            }
+          },
+          {
+            "name": "waiting_for_user",
+            "typeName": "Bool",
+            "defaultValue": {
+              "$type": "lit",
+              "value": false
+            }
+          },
+          {
+            "name": "waiting_stage",
+            "typeName": "Str",
+            "defaultValue": {
+              "$type": "lit",
+              "value": ""
+            }
+          },
+          {
+            "name": "research_ready",
+            "typeName": "Bool",
+            "defaultValue": {
+              "$type": "lit",
+              "value": false
+            }
+          },
+          {
+            "name": "script_hash",
+            "typeName": "Str",
+            "defaultValue": {
+              "$type": "lit",
+              "value": ""
+            }
+          },
+          {
+            "name": "script_approved",
+            "typeName": "Bool",
+            "defaultValue": {
+              "$type": "lit",
+              "value": false
+            }
+          },
+          {
+            "name": "approvals",
+            "typeName": "Set\u003CRole\u003E",
+            "defaultValue": {
+              "$type": "set",
+              "elements": []
+            }
+          },
+          {
+            "name": "rev",
+            "typeName": "Int",
+            "defaultValue": {
+              "$type": "lit",
+              "value": 0
+            }
+          },
+          {
+            "name": "current_assets_hash",
+            "typeName": "Str",
+            "defaultValue": {
+              "$type": "lit",
+              "value": ""
+            }
+          },
+          {
+            "name": "qa_passed",
+            "typeName": "Bool",
+            "defaultValue": {
+              "$type": "lit",
+              "value": false
+            }
+          },
+          {
+            "name": "qa_hash",
+            "typeName": "Str",
+            "defaultValue": {
+              "$type": "lit",
+              "value": ""
+            }
+          },
+          {
+            "name": "published",
+            "typeName": "Bool",
+            "defaultValue": {
+              "$type": "lit",
+              "value": false
+            }
+          },
+          {
+            "name": "published_hash",
+            "typeName": "Str",
+            "defaultValue": {
+              "$type": "lit",
+              "value": ""
+            }
+          }
+        ],
+        "memoryGroups": [
+          "StudioAudit"
+        ],
+        "handlers": [
+          {
+            "paramName": "req",
+            "msgType": "StartProject",
+            "allowedSources": [
+              "Creator"
+            ],
+            "body": [
+              {
+                "$type": "require",
+                "condition": {
+                  "$type": "unary",
+                  "op": "!",
+                  "operand": {
+                    "$type": "ident",
+                    "name": "started"
+                  }
+                }
+              },
+              {
+                "$type": "assign",
+                "targetField": "started",
+                "value": {
+                  "$type": "lit",
+                  "value": true
+                },
+                "setAdd": false
+              },
+              {
+                "$type": "assign",
+                "targetField": "tutorial_url",
+                "value": {
+                  "$type": "member",
+                  "target": {
+                    "$type": "ident",
+                    "name": "req"
+                  },
+                  "member": "tutorial_url"
+                },
+                "setAdd": false
+              },
+              {
+                "$type": "assign",
+                "targetField": "app_url",
+                "value": {
+                  "$type": "member",
+                  "target": {
+                    "$type": "ident",
+                    "name": "req"
+                  },
+                  "member": "app_url"
+                },
+                "setAdd": false
+              },
+              {
+                "$type": "assign",
+                "targetField": "min_duration_sec",
+                "value": {
+                  "$type": "member",
+                  "target": {
+                    "$type": "ident",
+                    "name": "req"
+                  },
+                  "member": "min_duration_sec"
+                },
+                "setAdd": false
+              },
+              {
+                "$type": "assign",
+                "targetField": "max_duration_sec",
+                "value": {
+                  "$type": "member",
+                  "target": {
+                    "$type": "ident",
+                    "name": "req"
+                  },
+                  "member": "max_duration_sec"
+                },
+                "setAdd": false
+              },
+              {
+                "$type": "emit",
+                "msgType": "StageUpdate",
+                "args": [
+                  {
+                    "$type": "ident",
+                    "name": "project_id"
+                  },
+                  {
+                    "$type": "lit",
+                    "value": "Research"
+                  },
+                  {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "req"
+                    },
+                    "member": "tutorial_url"
+                  }
+                ],
+                "targets": [
+                  "External"
+                ]
+              },
+              {
+                "$type": "emit",
+                "msgType": "ResearchTask",
+                "args": [
+                  {
+                    "$type": "ident",
+                    "name": "project_id"
+                  },
+                  {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "req"
+                    },
+                    "member": "tutorial_url"
+                  },
+                  {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "req"
+                    },
+                    "member": "app_url"
+                  },
+                  {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "req"
+                    },
+                    "member": "min_duration_sec"
+                  },
+                  {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "req"
+                    },
+                    "member": "max_duration_sec"
+                  },
+                  {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "req"
+                    },
+                    "member": "notes"
+                  }
+                ],
+                "targets": [
+                  "ResearchAgent"
+                ]
+              }
+            ]
+          },
+          {
+            "paramName": "rq",
+            "msgType": "ResearchQuestion",
+            "allowedSources": [
+              "ResearchAgent"
+            ],
+            "body": [
+              {
+                "$type": "require",
+                "condition": {
+                  "$type": "binary",
+                  "op": "\u0026\u0026",
+                  "left": {
+                    "$type": "ident",
+                    "name": "started"
+                  },
+                  "right": {
+                    "$type": "unary",
+                    "op": "!",
+                    "operand": {
+                      "$type": "ident",
+                      "name": "research_ready"
+                    }
+                  }
+                }
+              },
+              {
+                "$type": "assign",
+                "targetField": "waiting_for_user",
+                "value": {
+                  "$type": "lit",
+                  "value": true
+                },
+                "setAdd": false
+              },
+              {
+                "$type": "assign",
+                "targetField": "waiting_stage",
+                "value": {
+                  "$type": "lit",
+                  "value": "Research"
+                },
+                "setAdd": false
+              },
+              {
+                "$type": "emit",
+                "msgType": "UserPromptRequired",
+                "args": [
+                  {
+                    "$type": "ident",
+                    "name": "project_id"
+                  },
+                  {
+                    "$type": "lit",
+                    "value": "ResearchQuestion"
+                  },
+                  {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "rq"
+                    },
+                    "member": "question"
+                  },
+                  {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "rq"
+                    },
+                    "member": "summary_so_far"
+                  },
+                  {
+                    "$type": "lit",
+                    "value": ""
+                  }
+                ],
+                "targets": [
+                  "External"
+                ]
+              }
+            ]
+          },
+          {
+            "paramName": "rr",
+            "msgType": "ResearchReady",
+            "allowedSources": [
+              "ResearchAgent"
+            ],
+            "body": [
+              {
+                "$type": "require",
+                "condition": {
+                  "$type": "binary",
+                  "op": "\u0026\u0026",
+                  "left": {
+                    "$type": "ident",
+                    "name": "started"
+                  },
+                  "right": {
+                    "$type": "unary",
+                    "op": "!",
+                    "operand": {
+                      "$type": "ident",
+                      "name": "research_ready"
+                    }
+                  }
+                }
+              },
+              {
+                "$type": "assign",
+                "targetField": "research_ready",
+                "value": {
+                  "$type": "lit",
+                  "value": true
+                },
+                "setAdd": false
+              },
+              {
+                "$type": "assign",
+                "targetField": "waiting_for_user",
+                "value": {
+                  "$type": "lit",
+                  "value": false
+                },
+                "setAdd": false
+              },
+              {
+                "$type": "assign",
+                "targetField": "waiting_stage",
+                "value": {
+                  "$type": "lit",
+                  "value": ""
+                },
+                "setAdd": false
+              },
+              {
+                "$type": "emit",
+                "msgType": "StageUpdate",
+                "args": [
+                  {
+                    "$type": "ident",
+                    "name": "project_id"
+                  },
+                  {
+                    "$type": "lit",
+                    "value": "Scripting"
+                  },
+                  {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "rr"
+                    },
+                    "member": "summary"
+                  }
+                ],
+                "targets": [
+                  "External"
+                ]
+              },
+              {
+                "$type": "emit",
+                "msgType": "ScriptTask",
+                "args": [
+                  {
+                    "$type": "ident",
+                    "name": "project_id"
+                  },
+                  {
+                    "$type": "ident",
+                    "name": "tutorial_url"
+                  },
+                  {
+                    "$type": "ident",
+                    "name": "app_url"
+                  },
+                  {
+                    "$type": "ident",
+                    "name": "min_duration_sec"
+                  },
+                  {
+                    "$type": "ident",
+                    "name": "max_duration_sec"
+                  },
+                  {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "rr"
+                    },
+                    "member": "research_hash"
+                  },
+                  {
+                    "$type": "lit",
+                    "value": "Initial script draft"
+                  }
+                ],
+                "targets": [
+                  "ScriptAgent"
+                ]
+              }
+            ]
+          },
+          {
+            "paramName": "sq",
+            "msgType": "ScriptQuestion",
+            "allowedSources": [
+              "ScriptAgent"
+            ],
+            "body": [
+              {
+                "$type": "require",
+                "condition": {
+                  "$type": "binary",
+                  "op": "\u0026\u0026",
+                  "left": {
+                    "$type": "ident",
+                    "name": "research_ready"
+                  },
+                  "right": {
+                    "$type": "unary",
+                    "op": "!",
+                    "operand": {
+                      "$type": "ident",
+                      "name": "script_approved"
+                    }
+                  }
+                }
+              },
+              {
+                "$type": "assign",
+                "targetField": "waiting_for_user",
+                "value": {
+                  "$type": "lit",
+                  "value": true
+                },
+                "setAdd": false
+              },
+              {
+                "$type": "assign",
+                "targetField": "waiting_stage",
+                "value": {
+                  "$type": "lit",
+                  "value": "Script"
+                },
+                "setAdd": false
+              },
+              {
+                "$type": "emit",
+                "msgType": "UserPromptRequired",
+                "args": [
+                  {
+                    "$type": "ident",
+                    "name": "project_id"
+                  },
+                  {
+                    "$type": "lit",
+                    "value": "ScriptQuestion"
+                  },
+                  {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "sq"
+                    },
+                    "member": "question"
+                  },
+                  {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "sq"
+                    },
+                    "member": "summary_so_far"
+                  },
+                  {
+                    "$type": "lit",
+                    "value": ""
+                  }
+                ],
+                "targets": [
+                  "External"
+                ]
+              }
+            ]
+          },
+          {
+            "paramName": "ua",
+            "msgType": "UserAnswer",
+            "allowedSources": [
+              "Producer"
+            ],
+            "body": [
+              {
+                "$type": "require",
+                "condition": {
+                  "$type": "ident",
+                  "name": "waiting_for_user"
+                }
+              },
+              {
+                "$type": "assign",
+                "targetField": "waiting_for_user",
+                "value": {
+                  "$type": "lit",
+                  "value": false
+                },
+                "setAdd": false
+              },
+              {
+                "$type": "if",
+                "condition": {
+                  "$type": "binary",
+                  "op": "==",
+                  "left": {
+                    "$type": "ident",
+                    "name": "waiting_stage"
+                  },
+                  "right": {
+                    "$type": "lit",
+                    "value": "Research"
+                  }
+                },
+                "thenBranch": [
+                  {
+                    "$type": "assign",
+                    "targetField": "waiting_stage",
+                    "value": {
+                      "$type": "lit",
+                      "value": ""
+                    },
+                    "setAdd": false
+                  },
+                  {
+                    "$type": "emit",
+                    "msgType": "ResearchReply",
+                    "args": [
+                      {
+                        "$type": "ident",
+                        "name": "project_id"
+                      },
+                      {
+                        "$type": "member",
+                        "target": {
+                          "$type": "ident",
+                          "name": "ua"
+                        },
+                        "member": "answer"
+                      }
+                    ],
+                    "targets": [
+                      "ResearchAgent"
+                    ]
+                  }
+                ],
+                "elseBranch": [
+                  {
+                    "$type": "if",
+                    "condition": {
+                      "$type": "binary",
+                      "op": "==",
+                      "left": {
+                        "$type": "ident",
+                        "name": "waiting_stage"
+                      },
+                      "right": {
+                        "$type": "lit",
+                        "value": "Script"
+                      }
+                    },
+                    "thenBranch": [
+                      {
+                        "$type": "assign",
+                        "targetField": "waiting_stage",
+                        "value": {
+                          "$type": "lit",
+                          "value": ""
+                        },
+                        "setAdd": false
+                      },
+                      {
+                        "$type": "emit",
+                        "msgType": "ScriptReply",
+                        "args": [
+                          {
+                            "$type": "ident",
+                            "name": "project_id"
+                          },
+                          {
+                            "$type": "member",
+                            "target": {
+                              "$type": "ident",
+                              "name": "ua"
+                            },
+                            "member": "answer"
+                          }
+                        ],
+                        "targets": [
+                          "ScriptAgent"
+                        ]
+                      }
+                    ],
+                    "elseBranch": []
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "paramName": "sc",
+            "msgType": "ScriptDraftReady",
+            "allowedSources": [
+              "ScriptAgent"
+            ],
+            "body": [
+              {
+                "$type": "require",
+                "condition": {
+                  "$type": "binary",
+                  "op": "\u0026\u0026",
+                  "left": {
+                    "$type": "ident",
+                    "name": "research_ready"
+                  },
+                  "right": {
+                    "$type": "unary",
+                    "op": "!",
+                    "operand": {
+                      "$type": "ident",
+                      "name": "script_approved"
+                    }
+                  }
+                }
+              },
+              {
+                "$type": "let_judge",
+                "varName": "j",
+                "judgeName": "ScreenScript",
+                "args": [
+                  {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "sc"
+                    },
+                    "member": "narration_preview"
+                  }
+                ]
+              },
+              {
+                "$type": "let_decide",
+                "varName": "route",
+                "decisionName": "ScriptGate",
+                "args": [
+                  {
+                    "$type": "ident",
+                    "name": "j"
+                  }
+                ]
+              },
+              {
+                "$type": "if",
+                "condition": {
+                  "$type": "binary",
+                  "op": "==",
+                  "left": {
+                    "$type": "ident",
+                    "name": "route"
+                  },
+                  "right": {
+                    "$type": "lit",
+                    "value": "ReviseScript"
+                  }
+                },
+                "thenBranch": [
+                  {
+                    "$type": "emit",
+                    "msgType": "ScriptReply",
+                    "args": [
+                      {
+                        "$type": "ident",
+                        "name": "project_id"
+                      },
+                      {
+                        "$type": "lit",
+                        "value": "Please remove placeholder text and improve clarity."
+                      }
+                    ],
+                    "targets": [
+                      "ScriptAgent"
+                    ]
+                  }
+                ],
+                "elseBranch": [
+                  {
+                    "$type": "assign",
+                    "targetField": "script_hash",
+                    "value": {
+                      "$type": "member",
+                      "target": {
+                        "$type": "ident",
+                        "name": "sc"
+                      },
+                      "member": "script_hash"
+                    },
+                    "setAdd": false
+                  },
+                  {
+                    "$type": "assign",
+                    "targetField": "waiting_for_user",
+                    "value": {
+                      "$type": "lit",
+                      "value": true
+                    },
+                    "setAdd": false
+                  },
+                  {
+                    "$type": "assign",
+                    "targetField": "waiting_stage",
+                    "value": {
+                      "$type": "lit",
+                      "value": "ScriptApproval"
+                    },
+                    "setAdd": false
+                  },
+                  {
+                    "$type": "emit",
+                    "msgType": "StageUpdate",
+                    "args": [
+                      {
+                        "$type": "ident",
+                        "name": "project_id"
+                      },
+                      {
+                        "$type": "lit",
+                        "value": "AwaitingScriptApproval"
+                      },
+                      {
+                        "$type": "member",
+                        "target": {
+                          "$type": "ident",
+                          "name": "sc"
+                        },
+                        "member": "narration_preview"
+                      }
+                    ],
+                    "targets": [
+                      "External"
+                    ]
+                  },
+                  {
+                    "$type": "emit",
+                    "msgType": "UserPromptRequired",
+                    "args": [
+                      {
+                        "$type": "ident",
+                        "name": "project_id"
+                      },
+                      {
+                        "$type": "lit",
+                        "value": "ScriptApproval"
+                      },
+                      {
+                        "$type": "lit",
+                        "value": "Review the script \u0026 scenes below, then Approve \u0026 Render or request revisions."
+                      },
+                      {
+                        "$type": "member",
+                        "target": {
+                          "$type": "ident",
+                          "name": "sc"
+                        },
+                        "member": "narration_preview"
+                      },
+                      {
+                        "$type": "member",
+                        "target": {
+                          "$type": "ident",
+                          "name": "sc"
+                        },
+                        "member": "script_hash"
+                      }
+                    ],
+                    "targets": [
+                      "External"
+                    ]
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "paramName": "revReq",
+            "msgType": "ScriptRevisionRequested",
+            "allowedSources": [
+              "Producer"
+            ],
+            "body": [
+              {
+                "$type": "require",
+                "condition": {
+                  "$type": "binary",
+                  "op": "\u0026\u0026",
+                  "left": {
+                    "$type": "ident",
+                    "name": "research_ready"
+                  },
+                  "right": {
+                    "$type": "unary",
+                    "op": "!",
+                    "operand": {
+                      "$type": "ident",
+                      "name": "script_approved"
+                    }
+                  }
+                }
+              },
+              {
+                "$type": "assign",
+                "targetField": "waiting_for_user",
+                "value": {
+                  "$type": "lit",
+                  "value": false
+                },
+                "setAdd": false
+              },
+              {
+                "$type": "assign",
+                "targetField": "waiting_stage",
+                "value": {
+                  "$type": "lit",
+                  "value": ""
+                },
+                "setAdd": false
+              },
+              {
+                "$type": "emit",
+                "msgType": "StageUpdate",
+                "args": [
+                  {
+                    "$type": "ident",
+                    "name": "project_id"
+                  },
+                  {
+                    "$type": "lit",
+                    "value": "RevisingScript"
+                  },
+                  {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "revReq"
+                    },
+                    "member": "feedback"
+                  }
+                ],
+                "targets": [
+                  "External"
+                ]
+              },
+              {
+                "$type": "emit",
+                "msgType": "ScriptReply",
+                "args": [
+                  {
+                    "$type": "ident",
+                    "name": "project_id"
+                  },
+                  {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "revReq"
+                    },
+                    "member": "feedback"
+                  }
+                ],
+                "targets": [
+                  "ScriptAgent"
+                ]
+              }
+            ]
+          },
+          {
+            "paramName": "sig",
+            "msgType": "ApprovalGranted",
+            "allowedSources": [
+              "Producer"
+            ],
+            "body": [
+              {
+                "$type": "require",
+                "condition": {
+                  "$type": "binary",
+                  "op": "\u0026\u0026",
+                  "left": {
+                    "$type": "binary",
+                    "op": "\u0026\u0026",
+                    "left": {
+                      "$type": "ident",
+                      "name": "research_ready"
+                    },
+                    "right": {
+                      "$type": "unary",
+                      "op": "!",
+                      "operand": {
+                        "$type": "ident",
+                        "name": "script_approved"
+                      }
+                    }
+                  },
+                  "right": {
+                    "$type": "binary",
+                    "op": "==",
+                    "left": {
+                      "$type": "member",
+                      "target": {
+                        "$type": "ident",
+                        "name": "sig"
+                      },
+                      "member": "payload_hash"
+                    },
+                    "right": {
+                      "$type": "ident",
+                      "name": "script_hash"
+                    }
+                  }
+                }
+              },
+              {
+                "$type": "assign",
+                "targetField": "approvals",
+                "value": {
+                  "$type": "member",
+                  "target": {
+                    "$type": "ident",
+                    "name": "sig"
+                  },
+                  "member": "role"
+                },
+                "setAdd": true
+              },
+              {
+                "$type": "assign",
+                "targetField": "script_approved",
+                "value": {
+                  "$type": "lit",
+                  "value": true
+                },
+                "setAdd": false
+              },
+              {
+                "$type": "assign",
+                "targetField": "waiting_for_user",
+                "value": {
+                  "$type": "lit",
+                  "value": false
+                },
+                "setAdd": false
+              },
+              {
+                "$type": "assign",
+                "targetField": "waiting_stage",
+                "value": {
+                  "$type": "lit",
+                  "value": ""
+                },
+                "setAdd": false
+              },
+              {
+                "$type": "assign",
+                "targetField": "rev",
+                "value": {
+                  "$type": "lit",
+                  "value": 1
+                },
+                "setAdd": false
+              },
+              {
+                "$type": "emit",
+                "msgType": "StageUpdate",
+                "args": [
+                  {
+                    "$type": "ident",
+                    "name": "project_id"
+                  },
+                  {
+                    "$type": "lit",
+                    "value": "Rendering"
+                  },
+                  {
+                    "$type": "ident",
+                    "name": "script_hash"
+                  }
+                ],
+                "targets": [
+                  "External"
+                ]
+              },
+              {
+                "$type": "emit",
+                "msgType": "ProductionTask",
+                "args": [
+                  {
+                    "$type": "ident",
+                    "name": "project_id"
+                  },
+                  {
+                    "$type": "ident",
+                    "name": "tutorial_url"
+                  },
+                  {
+                    "$type": "ident",
+                    "name": "app_url"
+                  },
+                  {
+                    "$type": "ident",
+                    "name": "script_hash"
+                  },
+                  {
+                    "$type": "lit",
+                    "value": 1
+                  },
+                  {
+                    "$type": "lit",
+                    "value": "Producer approved script \u2014 render all scenes"
+                  }
+                ],
+                "targets": [
+                  "ProductionDirectorAgent"
+                ]
+              }
+            ]
+          },
+          {
+            "paramName": "ar",
+            "msgType": "AssetsRendered",
+            "allowedSources": [
+              "ProductionDirectorAgent"
+            ],
+            "body": [
+              {
+                "$type": "require",
+                "condition": {
+                  "$type": "binary",
+                  "op": "\u0026\u0026",
+                  "left": {
+                    "$type": "ident",
+                    "name": "script_approved"
+                  },
+                  "right": {
+                    "$type": "unary",
+                    "op": "!",
+                    "operand": {
+                      "$type": "ident",
+                      "name": "published"
+                    }
+                  }
+                }
+              },
+              {
+                "$type": "assign",
+                "targetField": "current_assets_hash",
+                "value": {
+                  "$type": "member",
+                  "target": {
+                    "$type": "ident",
+                    "name": "ar"
+                  },
+                  "member": "assets_hash"
+                },
+                "setAdd": false
+              },
+              {
+                "$type": "assign",
+                "targetField": "qa_passed",
+                "value": {
+                  "$type": "lit",
+                  "value": false
+                },
+                "setAdd": false
+              },
+              {
+                "$type": "emit",
+                "msgType": "StageUpdate",
+                "args": [
+                  {
+                    "$type": "ident",
+                    "name": "project_id"
+                  },
+                  {
+                    "$type": "lit",
+                    "value": "QA"
+                  },
+                  {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "ar"
+                    },
+                    "member": "clip_summary"
+                  }
+                ],
+                "targets": [
+                  "External"
+                ]
+              },
+              {
+                "$type": "emit",
+                "msgType": "AssetsRendered",
+                "args": [
+                  {
+                    "$type": "ident",
+                    "name": "project_id"
+                  },
+                  {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "ar"
+                    },
+                    "member": "rev"
+                  },
+                  {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "ar"
+                    },
+                    "member": "assets_hash"
+                  },
+                  {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "ar"
+                    },
+                    "member": "clip_summary"
+                  }
+                ],
+                "targets": [
+                  "VideoQAAgent"
+                ]
+              }
+            ]
+          },
+          {
+            "paramName": "qa",
+            "msgType": "QAVerdict",
+            "allowedSources": [
+              "VideoQAAgent"
+            ],
+            "body": [
+              {
+                "$type": "require",
+                "condition": {
+                  "$type": "binary",
+                  "op": "\u0026\u0026",
+                  "left": {
+                    "$type": "ident",
+                    "name": "script_approved"
+                  },
+                  "right": {
+                    "$type": "unary",
+                    "op": "!",
+                    "operand": {
+                      "$type": "ident",
+                      "name": "published"
+                    }
+                  }
+                }
+              },
+              {
+                "$type": "if",
+                "condition": {
+                  "$type": "binary",
+                  "op": "||",
+                  "left": {
+                    "$type": "unary",
+                    "op": "!",
+                    "operand": {
+                      "$type": "member",
+                      "target": {
+                        "$type": "ident",
+                        "name": "qa"
+                      },
+                      "member": "approved"
+                    }
+                  },
+                  "right": {
+                    "$type": "binary",
+                    "op": "!=",
+                    "left": {
+                      "$type": "member",
+                      "target": {
+                        "$type": "ident",
+                        "name": "qa"
+                      },
+                      "member": "assets_hash"
+                    },
+                    "right": {
+                      "$type": "ident",
+                      "name": "current_assets_hash"
+                    }
+                  }
+                },
+                "thenBranch": [
+                  {
+                    "$type": "if",
+                    "condition": {
+                      "$type": "binary",
+                      "op": "\u003C",
+                      "left": {
+                        "$type": "ident",
+                        "name": "rev"
+                      },
+                      "right": {
+                        "$type": "lit",
+                        "value": 3
+                      }
+                    },
+                    "thenBranch": [
+                      {
+                        "$type": "assign",
+                        "targetField": "rev",
+                        "value": {
+                          "$type": "binary",
+                          "op": "\u002B",
+                          "left": {
+                            "$type": "ident",
+                            "name": "rev"
+                          },
+                          "right": {
+                            "$type": "lit",
+                            "value": 1
+                          }
+                        },
+                        "setAdd": false
+                      },
+                      {
+                        "$type": "emit",
+                        "msgType": "StageUpdate",
+                        "args": [
+                          {
+                            "$type": "ident",
+                            "name": "project_id"
+                          },
+                          {
+                            "$type": "lit",
+                            "value": "ReRendering"
+                          },
+                          {
+                            "$type": "member",
+                            "target": {
+                              "$type": "ident",
+                              "name": "qa"
+                            },
+                            "member": "notes"
+                          }
+                        ],
+                        "targets": [
+                          "External"
+                        ]
+                      },
+                      {
+                        "$type": "emit",
+                        "msgType": "ProductionTask",
+                        "args": [
+                          {
+                            "$type": "ident",
+                            "name": "project_id"
+                          },
+                          {
+                            "$type": "ident",
+                            "name": "tutorial_url"
+                          },
+                          {
+                            "$type": "ident",
+                            "name": "app_url"
+                          },
+                          {
+                            "$type": "ident",
+                            "name": "script_hash"
+                          },
+                          {
+                            "$type": "ident",
+                            "name": "rev"
+                          },
+                          {
+                            "$type": "member",
+                            "target": {
+                              "$type": "ident",
+                              "name": "qa"
+                            },
+                            "member": "notes"
+                          }
+                        ],
+                        "targets": [
+                          "ProductionDirectorAgent"
+                        ]
+                      }
+                    ],
+                    "elseBranch": [
+                      {
+                        "$type": "escalate",
+                        "roleName": "Producer",
+                        "reason": "Video QA failed after 3 render attempts"
+                      }
+                    ]
+                  }
+                ],
+                "elseBranch": [
+                  {
+                    "$type": "assign",
+                    "targetField": "qa_passed",
+                    "value": {
+                      "$type": "lit",
+                      "value": true
+                    },
+                    "setAdd": false
+                  },
+                  {
+                    "$type": "assign",
+                    "targetField": "qa_hash",
+                    "value": {
+                      "$type": "member",
+                      "target": {
+                        "$type": "ident",
+                        "name": "qa"
+                      },
+                      "member": "assets_hash"
+                    },
+                    "setAdd": false
+                  },
+                  {
+                    "$type": "if",
+                    "condition": {
+                      "$type": "binary",
+                      "op": "\u0026\u0026",
+                      "left": {
+                        "$type": "binary",
+                        "op": "\u0026\u0026",
+                        "left": {
+                          "$type": "binary",
+                          "op": "in",
+                          "left": {
+                            "$type": "ident",
+                            "name": "Producer"
+                          },
+                          "right": {
+                            "$type": "ident",
+                            "name": "approvals"
+                          }
+                        },
+                        "right": {
+                          "$type": "ident",
+                          "name": "script_approved"
+                        }
+                      },
+                      "right": {
+                        "$type": "binary",
+                        "op": "==",
+                        "left": {
+                          "$type": "ident",
+                          "name": "qa_hash"
+                        },
+                        "right": {
+                          "$type": "ident",
+                          "name": "current_assets_hash"
+                        }
+                      }
+                    },
+                    "thenBranch": [
+                      {
+                        "$type": "assign",
+                        "targetField": "published",
+                        "value": {
+                          "$type": "lit",
+                          "value": true
+                        },
+                        "setAdd": false
+                      },
+                      {
+                        "$type": "assign",
+                        "targetField": "published_hash",
+                        "value": {
+                          "$type": "ident",
+                          "name": "current_assets_hash"
+                        },
+                        "setAdd": false
+                      },
+                      {
+                        "$type": "let_call",
+                        "varName": null,
+                        "toolName": "VideoCompositor",
+                        "opName": "assemble_final_mp4",
+                        "args": [
+                          {
+                            "$type": "ident",
+                            "name": "project_id"
+                          },
+                          {
+                            "$type": "ident",
+                            "name": "current_assets_hash"
+                          }
+                        ]
+                      },
+                      {
+                        "$type": "append_memory",
+                        "memoryName": "StudioAuditLog",
+                        "entryExpr": {
+                          "$type": "ident",
+                          "name": "current_assets_hash"
+                        }
+                      },
+                      {
+                        "$type": "emit",
+                        "msgType": "StageUpdate",
+                        "args": [
+                          {
+                            "$type": "ident",
+                            "name": "project_id"
+                          },
+                          {
+                            "$type": "lit",
+                            "value": "Published"
+                          },
+                          {
+                            "$type": "ident",
+                            "name": "current_assets_hash"
+                          }
+                        ],
+                        "targets": [
+                          "External"
+                        ]
+                      },
+                      {
+                        "$type": "emit",
+                        "msgType": "VideoPublished",
+                        "args": [
+                          {
+                            "$type": "ident",
+                            "name": "project_id"
+                          },
+                          {
+                            "$type": "ident",
+                            "name": "project_id"
+                          },
+                          {
+                            "$type": "ident",
+                            "name": "current_assets_hash"
+                          }
+                        ],
+                        "targets": [
+                          "External"
+                        ]
+                      }
+                    ],
+                    "elseBranch": []
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "agents": [
+      {
+        "name": "ResearchAgent",
+        "modelTier": "writer-llm",
+        "maxTurns": 10,
+        "memoryGroups": [
+          {
+            "groupName": "CreativeContext",
+            "attenuatedPerms": null
+          }
+        ],
+        "tools": [
+          {
+            "toolName": "WebDocs",
+            "allowedOps": null
+          },
+          {
+            "toolName": "StudioWorkspace",
+            "allowedOps": [
+              "write_research",
+              "read_research",
+              "compute_assets_hash"
+            ]
+          }
+        ],
+        "decisions": [],
+        "receives": [
+          "ResearchTask",
+          "ResearchReply"
+        ],
+        "emits": [
+          {
+            "msgType": "ResearchQuestion",
+            "targets": [
+              "StudioPipelineActor"
+            ]
+          },
+          {
+            "msgType": "ResearchReady",
+            "targets": [
+              "StudioPipelineActor"
+            ]
+          }
+        ],
+        "escalatesToRole": "Producer",
+        "directive": "You are a technical video researcher exploring a documentation URL provided by the user.\n      - On ResearchTask:\n        1. Call WebDocs_fetch_page(tutorial_url) and WebDocs_list_links(tutorial_url).\n        2. Follow 1\u20132 relevant adjacent documentation pages via WebDocs_fetch_page to gather complete architectural context.\n        3. Save your structured research brief (key concepts, adjacent pages consulted, code highlights, demo opportunities) via StudioWorkspace_write_research.\n        4. If the user\u0027s notes are empty OR do not explicitly specify target audience and desired emphasis, you MUST call emit_ResearchQuestion_to_StudioPipelineActor with 1\u20132 concise clarifying questions plus a brief summary_so_far of what you discovered, and STOP (do NOT emit ResearchReady yet!).\n        5. ONLY when the user\u0027s notes explicitly specify both audience and focus \u2014 OR on ResearchReply after receiving the user\u0027s answers \u2014 update research via StudioWorkspace_write_research, call StudioWorkspace_compute_assets_hash, and call emit_ResearchReady_to_StudioPipelineActor.",
+        "privateMemories": [],
+        "threadByField": "project_id"
+      },
+      {
+        "name": "ScriptAgent",
+        "modelTier": "writer-llm",
+        "maxTurns": 8,
+        "memoryGroups": [
+          {
+            "groupName": "CreativeContext",
+            "attenuatedPerms": null
+          }
+        ],
+        "tools": [
+          {
+            "toolName": "StudioWorkspace",
+            "allowedOps": [
+              "read_research",
+              "write_script",
+              "read_script",
+              "compute_assets_hash"
+            ]
+          }
+        ],
+        "decisions": [],
+        "receives": [
+          "ScriptTask",
+          "ScriptReply"
+        ],
+        "emits": [
+          {
+            "msgType": "ScriptQuestion",
+            "targets": [
+              "StudioPipelineActor"
+            ]
+          },
+          {
+            "msgType": "ScriptDraftReady",
+            "targets": [
+              "StudioPipelineActor"
+            ]
+          }
+        ],
+        "escalatesToRole": "Producer",
+        "directive": "You are a developer-advocate video scriptwriter and storyboard designer.\n      1. Read the research brief via StudioWorkspace_read_research (and any prior draft via StudioWorkspace_read_script).\n      2. Plan WHATEVER number of scenes naturally fits the user\u0027s target duration \u0060[min_duration_sec .. max_duration_sec]\u0060 (assume ~2.5 spoken words per second, so e.g. 45s \u2248 110 words across 2\u20134 scenes, 120s \u2248 300 words across 5\u20138 scenes \u2014 DO NOT hardcode 3 scenes!).\n      3. Each scene object in the JSON array MUST have:\n         {\u0022scene_id\u0022:\u0022scene_1\u0022,\u0022kind\u0022:\u0022diagram\u0022|\u0022code\u0022|\u0022screen_demo\u0022,\u0022title\u0022:\u0022...\u0022,\u0022est_duration_sec\u0022:15,\u0022visual_plan\u0022:\u0022...\u0022,\u0022narration\u0022:\u0022clean spoken words with zero markdown symbols\u0022,\u0022caption\u0022:\u0022short 1-line lower-third\u0022}\n         Use \u0060screen_demo\u0060 when \u0060app_url\u0060 is provided (or to walk through \u0060tutorial_url\u0060 live in Chrome), \u0060diagram\u0060 for animated SVG concept explainers, and \u0060code\u0060 for animated code callouts.\n      4. If something important about pacing, scene mix, or emphasis is still ambiguous, you may emit_ScriptQuestion_to_StudioPipelineActor to ask the user.\n      5. Otherwise save the JSON array via StudioWorkspace_write_script, call StudioWorkspace_compute_assets_hash, and emit_ScriptDraftReady_to_StudioPipelineActor with exact scene_count, sum of est_duration_sec (within [min_duration_sec..max_duration_sec]), a concise narration_preview, and exact script_hash!",
+        "privateMemories": [],
+        "threadByField": "project_id"
+      },
+      {
+        "name": "ProductionDirectorAgent",
+        "modelTier": "director-llm",
+        "maxTurns": 24,
+        "memoryGroups": [
+          {
+            "groupName": "CreativeContext",
+            "attenuatedPerms": null
+          }
+        ],
+        "tools": [
+          {
+            "toolName": "StudioWorkspace",
+            "allowedOps": null
+          }
+        ],
+        "decisions": [],
+        "receives": [
+          "ProductionTask"
+        ],
+        "emits": [
+          {
+            "msgType": "AssetsRendered",
+            "targets": [
+              "StudioPipelineActor"
+            ]
+          }
+        ],
+        "escalatesToRole": "Producer",
+        "directive": "You are a technical motion-graphics \u0026 browser-recording director producing crisp 1280x720 scenes for EVERY scene in script.json (whatever number of scenes the Producer approved!).\n      1. Call StudioWorkspace_read_script to get the approved scene array.\n      2. For EVERY scene in order (\u0060scene_1\u0060, \u0060scene_2\u0060, ..., \u0060scene_N\u0060):\n         a) First call StudioWorkspace_render_voiceover(scene_id, narration) and read the returned \u0060duration_sec\u0060.\n         b) If kind == \u0027diagram\u0027 or kind == \u0027code\u0027: build a self-contained dark-mode (#0b101d) 1280x720 HTML5\u002BSVG\u002BCSS animated explainer (zero external CDNs, crisp typography, smooth @keyframes / animateMotion data packets or step-by-step animated code highlighting) and call StudioWorkspace_record_animated_diagram(scene_id, html_content, duration_sec, caption).\n         c) If kind == \u0027screen_demo\u0027: choose target_url = app_url if non-empty else tutorial_url, author safe declarative Playwright actions ({\u0022action\u0022:\u0022wait\u0022,\u0022ms\u0022:1200}, {\u0022action\u0022:\u0022scroll\u0022,\u0022dy\u0022:320}, {\u0022action\u0022:\u0022click\u0022,\u0022selector\u0022:\u0022...\u0022}, {\u0022action\u0022:\u0022fill\u0022,\u0022selector\u0022:\u0022...\u0022,\u0022value\u0022:\u0022...\u0022}, {\u0022action\u0022:\u0022highlight\u0022,\u0022selector\u0022:\u0022...\u0022}), and call StudioWorkspace_record_screen_demo(scene_id, target_url, actions_json, duration_sec, caption).\n      3. Call StudioWorkspace_compute_assets_hash and emit_AssetsRendered_to_StudioPipelineActor with exact project_id, rev, assets_hash, and clip_summary.",
+        "privateMemories": [],
+        "threadByField": null
+      },
+      {
+        "name": "VideoQAAgent",
+        "modelTier": "qa-llm",
+        "maxTurns": 6,
+        "memoryGroups": [],
+        "tools": [
+          {
+            "toolName": "StudioWorkspace",
+            "allowedOps": [
+              "read_script",
+              "inspect_clips",
+              "compute_assets_hash"
+            ]
+          }
+        ],
+        "decisions": [],
+        "receives": [
+          "AssetsRendered"
+        ],
+        "emits": [
+          {
+            "msgType": "QAVerdict",
+            "targets": [
+              "StudioPipelineActor"
+            ]
+          }
+        ],
+        "escalatesToRole": "Producer",
+        "directive": "You are an independent Video QA engineer verifying all rendered clips before final MP4 assembly.\n      1. Call StudioWorkspace_read_script, StudioWorkspace_inspect_clips, and StudioWorkspace_compute_assets_hash ONCE.\n      2. Verify the clip count matches the script scene count, every clip has video\u002Baudio streams, duration \u003E 2s, non-blank visual content, and hash matches \u0060assets_hash\u0060.\n      3. Immediately call emit_QAVerdict_to_StudioPipelineActor with exact project_id, rev, assets_hash, approved (true/false), and concise notes.",
+        "privateMemories": [],
+        "threadByField": null
+      }
+    ],
+    "policies": [
+      {
+        "name": "StudioControls",
+        "rules": [
+          {
+            "$type": "deny_agent_tool",
+            "toolName": "VideoCompositor"
+          }
+        ]
+      }
+    ],
+    "verifications": [
+      {
+        "name": "StudioGuarantees",
+        "bounds": {
+          "Id": [
+            "V1"
+          ],
+          "Hash": [
+            "H1",
+            "H2"
+          ],
+          "rev": [
+            1,
+            2
+          ],
+          "min_duration_sec": [
+            30
+          ],
+          "max_duration_sec": [
+            90
+          ],
+          "scene_count": [
+            2,
+            5
+          ],
+          "est_duration_sec": [
+            60
+          ],
+          "MaxMailboxes": [
+            5
+          ],
+          "MaxAgentSteps": [
+            4
+          ]
+        },
+        "externalEmits": [
+          {
+            "externalName": "Creator",
+            "msgType": "StartProject",
+            "targetActor": "StudioPipelineActor"
+          }
+        ],
+        "invariants": [
+          {
+            "name": "NeverPublishWithoutProducerAndQA",
+            "quantifierVar": "s",
+            "targetCollection": "StudioPipelineActor",
+            "predicate": {
+              "$type": "binary",
+              "op": "implies",
+              "left": {
+                "$type": "member",
+                "target": {
+                  "$type": "ident",
+                  "name": "s"
+                },
+                "member": "published"
+              },
+              "right": {
+                "$type": "binary",
+                "op": "\u0026\u0026",
+                "left": {
+                  "$type": "binary",
+                  "op": "\u0026\u0026",
+                  "left": {
+                    "$type": "binary",
+                    "op": "\u0026\u0026",
+                    "left": {
+                      "$type": "binary",
+                      "op": "in",
+                      "left": {
+                        "$type": "ident",
+                        "name": "Producer"
+                      },
+                      "right": {
+                        "$type": "member",
+                        "target": {
+                          "$type": "ident",
+                          "name": "s"
+                        },
+                        "member": "approvals"
+                      }
+                    },
+                    "right": {
+                      "$type": "member",
+                      "target": {
+                        "$type": "ident",
+                        "name": "s"
+                      },
+                      "member": "script_approved"
+                    }
+                  },
+                  "right": {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "s"
+                    },
+                    "member": "qa_passed"
+                  }
+                },
+                "right": {
+                  "$type": "binary",
+                  "op": "==",
+                  "left": {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "s"
+                    },
+                    "member": "published_hash"
+                  },
+                  "right": {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "s"
+                    },
+                    "member": "qa_hash"
+                  }
+                }
+              }
+            }
+          }
+        ],
+        "temporals": []
+      }
+    ],
+    "externFns": []
+  },
+  "rawSource": "// ============================================================================\n// TutorialVideoStudio (video-studio.aorg)\n// Interactive Autonomous Tutorial Video Production Studio:\n//   \u2022 Accepts ANY docs URL \u002B optional live app URL \u002B desired [min..max] duration range\n//   \u2022 ResearchAgent (\u0060thread_by\u0060) explores the URL, follows adjacent docs, and asks clarifying Qs\n//   \u2022 ScriptAgent (\u0060thread_by\u0060) plans any number of scenes to fit your duration range,\n//     asks clarifying Qs, and iterates with you until Producer approves!\n//   \u2022 ProductionDirectorAgent (\u0060gpt-6.2-sol\u0060) renders voiceover (Foundry gpt-4o-mini-tts),\n//     animated HTML5/SVG diagrams, code walkthroughs, and live Playwright browser captures\n//   \u2022 VideoQAAgent (\u0060DeepSeek-V4-Flash\u0060) validates every rendered clip (\u0060ffprobe\u0060 \u002B frame checks)\n//   \u2022 StudioPipelineActor enforces \u0060NeverPublishWithoutProducerAndQA\u0060 before \u0060ffmpeg\u0060 assembly\n// ============================================================================\n\norg TutorialVideoStudio version \u00220.2.0\u0022 {\n  msg StartProject(project_id: Id, tutorial_url: Str, app_url: Str, min_duration_sec: Int, max_duration_sec: Int, notes: Str)\n  msg ResearchTask(project_id: Id, tutorial_url: Str, app_url: Str, min_duration_sec: Int, max_duration_sec: Int, notes: Str)\n  msg ResearchReply(project_id: Id, user_answer: Str)\n  msg ResearchQuestion(project_id: Id, question: Str, summary_so_far: Str)\n  msg ResearchReady(project_id: Id, summary: Str, research_hash: Hash)\n\n  msg ScriptTask(project_id: Id, tutorial_url: Str, app_url: Str, min_duration_sec: Int, max_duration_sec: Int, research_hash: Hash, feedback: Str)\n  msg ScriptReply(project_id: Id, user_feedback: Str)\n  msg ScriptQuestion(project_id: Id, question: Str, summary_so_far: Str)\n  msg ScriptDraftReady(project_id: Id, scene_count: Int, est_duration_sec: Int, narration_preview: Str, script_hash: Hash)\n\n  msg UserAnswer(project_id: Id, answer: Str)\n  msg ScriptRevisionRequested(project_id: Id, feedback: Str)\n  msg ApprovalGranted(project_id: Id, role: Str, payload_hash: Hash)\n\n  msg ProductionTask(project_id: Id, tutorial_url: Str, app_url: Str, script_hash: Hash, rev: Int, feedback: Str)\n  msg AssetsRendered(project_id: Id, rev: Int, assets_hash: Hash, clip_summary: Str)\n  msg QAVerdict(project_id: Id, rev: Int, assets_hash: Hash, approved: Bool, notes: Str)\n\n  msg StageUpdate(project_id: Id, stage: Str, detail: Str)\n  msg UserPromptRequired(project_id: Id, prompt_kind: Str, question: Str, summary: Str, payload_hash: Str)\n  msg VideoPublished(project_id: Id, output_path: Str, assets_hash: Hash)\n\n  // --- Generic URL-based Documentation Crawler (zero hardcoded paths!) ---\n  tool WebDocs {\n    effect: read_only\n    op fetch_page(url: Str) -\u003E Str\n    op list_links(url: Str) -\u003E Str\n  }\n\n  tool StudioWorkspace {\n    effect: sandboxed_mutating\n    op write_research(markdown: Str) -\u003E Str\n    op read_research() -\u003E Str\n    op write_script(json_content: Str) -\u003E Str\n    op read_script() -\u003E Str\n    op render_voiceover(scene_id: Str, narration_text: Str) -\u003E Str\n    op record_animated_diagram(scene_id: Str, html_content: Str, duration_sec: Float, caption: Str) -\u003E Str\n    op record_screen_demo(scene_id: Str, target_url: Str, actions_json: Str, duration_sec: Float, caption: Str) -\u003E Str\n    op inspect_clips() -\u003E Str\n    op compute_assets_hash() -\u003E Hash\n  }\n\n  tool VideoCompositor {\n    effect: external_irreversible\n    op assemble_final_mp4(project_id: Id, assets_hash: Hash) -\u003E Str\n  }\n\n  memory StyleGuide     : artifact { classification: Internal }\n  memory StudioAuditLog : log      { classification: Internal }\n\n  memory_group CreativeContext { StyleGuide: read }\n  memory_group StudioAudit     { StudioAuditLog: read | append }\n\n  judge ScreenScript(narration: Str) {\n    model: decision_tier(\u0022fast-judge\u0022)\n    questions {\n      quality_issue: noul(\u0022Contains placeholder text like TODO or Lorem ipsum, incoherent gibberish, or completely off-topic content\u0022)\n    }\n  }\n\n  decision ScriptGate(j: Judgment) -\u003E Str by table(first) {\n    when j.quality_issue \u003E= tunable(0.65, 0.50..0.85) =\u003E \u0022ReviseScript\u0022\n    when true                                         =\u003E \u0022ReadyForProducer\u0022\n  }\n\n  role Producer {\n    sla: 24h on_timeout -\u003E default_reject\n  }\n\n  // 1. Research Agent: Crawls the user\u0027s URL \u002B adjacent docs, asks clarifying questions before scripting!\n  agent ResearchAgent thread_by(project_id) {\n    harness { model: tier(\u0022writer-llm\u0022), max_turns: 10 }\n    memory_groups: [CreativeContext]\n    tools: [WebDocs, StudioWorkspace(write_research, read_research, compute_assets_hash)]\n    decisions: []\n    receives: [ResearchTask, ResearchReply]\n    emits: [ResearchQuestion -\u003E StudioPipelineActor, ResearchReady -\u003E StudioPipelineActor]\n    escalates_to: Producer\n    directive: \u0022\u0022\u0022\n      You are a technical video researcher exploring a documentation URL provided by the user.\n      - On ResearchTask:\n        1. Call WebDocs_fetch_page(tutorial_url) and WebDocs_list_links(tutorial_url).\n        2. Follow 1\u20132 relevant adjacent documentation pages via WebDocs_fetch_page to gather complete architectural context.\n        3. Save your structured research brief (key concepts, adjacent pages consulted, code highlights, demo opportunities) via StudioWorkspace_write_research.\n        4. If the user\u0027s notes are empty OR do not explicitly specify target audience and desired emphasis, you MUST call emit_ResearchQuestion_to_StudioPipelineActor with 1\u20132 concise clarifying questions plus a brief summary_so_far of what you discovered, and STOP (do NOT emit ResearchReady yet!).\n        5. ONLY when the user\u0027s notes explicitly specify both audience and focus \u2014 OR on ResearchReply after receiving the user\u0027s answers \u2014 update research via StudioWorkspace_write_research, call StudioWorkspace_compute_assets_hash, and call emit_ResearchReady_to_StudioPipelineActor.\n    \u0022\u0022\u0022\n  }\n\n  // 2. Flexible-Scene Script \u0026 Storyboard Agent: Fits user\u0027s [min..max] duration range, asks Qs, iterates on revisions!\n  agent ScriptAgent thread_by(project_id) {\n    harness { model: tier(\u0022writer-llm\u0022), max_turns: 8 }\n    memory_groups: [CreativeContext]\n    tools: [StudioWorkspace(read_research, write_script, read_script, compute_assets_hash)]\n    decisions: []\n    receives: [ScriptTask, ScriptReply]\n    emits: [ScriptQuestion -\u003E StudioPipelineActor, ScriptDraftReady -\u003E StudioPipelineActor]\n    escalates_to: Producer\n    directive: \u0022\u0022\u0022\n      You are a developer-advocate video scriptwriter and storyboard designer.\n      1. Read the research brief via StudioWorkspace_read_research (and any prior draft via StudioWorkspace_read_script).\n      2. Plan WHATEVER number of scenes naturally fits the user\u0027s target duration \u0060[min_duration_sec .. max_duration_sec]\u0060 (assume ~2.5 spoken words per second, so e.g. 45s \u2248 110 words across 2\u20134 scenes, 120s \u2248 300 words across 5\u20138 scenes \u2014 DO NOT hardcode 3 scenes!).\n      3. Each scene object in the JSON array MUST have:\n         {\u0022scene_id\u0022:\u0022scene_1\u0022,\u0022kind\u0022:\u0022diagram\u0022|\u0022code\u0022|\u0022screen_demo\u0022,\u0022title\u0022:\u0022...\u0022,\u0022est_duration_sec\u0022:15,\u0022visual_plan\u0022:\u0022...\u0022,\u0022narration\u0022:\u0022clean spoken words with zero markdown symbols\u0022,\u0022caption\u0022:\u0022short 1-line lower-third\u0022}\n         Use \u0060screen_demo\u0060 when \u0060app_url\u0060 is provided (or to walk through \u0060tutorial_url\u0060 live in Chrome), \u0060diagram\u0060 for animated SVG concept explainers, and \u0060code\u0060 for animated code callouts.\n      4. If something important about pacing, scene mix, or emphasis is still ambiguous, you may emit_ScriptQuestion_to_StudioPipelineActor to ask the user.\n      5. Otherwise save the JSON array via StudioWorkspace_write_script, call StudioWorkspace_compute_assets_hash, and emit_ScriptDraftReady_to_StudioPipelineActor with exact scene_count, sum of est_duration_sec (within [min_duration_sec..max_duration_sec]), a concise narration_preview, and exact script_hash!\n    \u0022\u0022\u0022\n  }\n\n  // 3. Dynamic-Scene Production Director Agent (renders ALL 1..N scenes in script.json!)\n  agent ProductionDirectorAgent {\n    harness { model: tier(\u0022director-llm\u0022), max_turns: 24 }\n    memory_groups: [CreativeContext]\n    tools: [StudioWorkspace]\n    decisions: []\n    receives: [ProductionTask]\n    emits: [AssetsRendered -\u003E StudioPipelineActor]\n    escalates_to: Producer\n    directive: \u0022\u0022\u0022\n      You are a technical motion-graphics \u0026 browser-recording director producing crisp 1280x720 scenes for EVERY scene in script.json (whatever number of scenes the Producer approved!).\n      1. Call StudioWorkspace_read_script to get the approved scene array.\n      2. For EVERY scene in order (\u0060scene_1\u0060, \u0060scene_2\u0060, ..., \u0060scene_N\u0060):\n         a) First call StudioWorkspace_render_voiceover(scene_id, narration) and read the returned \u0060duration_sec\u0060.\n         b) If kind == \u0027diagram\u0027 or kind == \u0027code\u0027: build a self-contained dark-mode (#0b101d) 1280x720 HTML5\u002BSVG\u002BCSS animated explainer (zero external CDNs, crisp typography, smooth @keyframes / animateMotion data packets or step-by-step animated code highlighting) and call StudioWorkspace_record_animated_diagram(scene_id, html_content, duration_sec, caption).\n         c) If kind == \u0027screen_demo\u0027: choose target_url = app_url if non-empty else tutorial_url, author safe declarative Playwright actions ({\u0022action\u0022:\u0022wait\u0022,\u0022ms\u0022:1200}, {\u0022action\u0022:\u0022scroll\u0022,\u0022dy\u0022:320}, {\u0022action\u0022:\u0022click\u0022,\u0022selector\u0022:\u0022...\u0022}, {\u0022action\u0022:\u0022fill\u0022,\u0022selector\u0022:\u0022...\u0022,\u0022value\u0022:\u0022...\u0022}, {\u0022action\u0022:\u0022highlight\u0022,\u0022selector\u0022:\u0022...\u0022}), and call StudioWorkspace_record_screen_demo(scene_id, target_url, actions_json, duration_sec, caption).\n      3. Call StudioWorkspace_compute_assets_hash and emit_AssetsRendered_to_StudioPipelineActor with exact project_id, rev, assets_hash, and clip_summary.\n    \u0022\u0022\u0022\n  }\n\n  // 4. Independent Video QA Reviewer Agent (read-only!)\n  agent VideoQAAgent {\n    harness { model: tier(\u0022qa-llm\u0022), max_turns: 6 }\n    tools: [StudioWorkspace(read_script, inspect_clips, compute_assets_hash)]\n    decisions: []\n    receives: [AssetsRendered]\n    emits: [QAVerdict -\u003E StudioPipelineActor]\n    escalates_to: Producer\n    directive: \u0022\u0022\u0022\n      You are an independent Video QA engineer verifying all rendered clips before final MP4 assembly.\n      1. Call StudioWorkspace_read_script, StudioWorkspace_inspect_clips, and StudioWorkspace_compute_assets_hash ONCE.\n      2. Verify the clip count matches the script scene count, every clip has video\u002Baudio streams, duration \u003E 2s, non-blank visual content, and hash matches \u0060assets_hash\u0060.\n      3. Immediately call emit_QAVerdict_to_StudioPipelineActor with exact project_id, rev, assets_hash, approved (true/false), and concise notes.\n    \u0022\u0022\u0022\n  }\n\n  // 5. Deterministic Studio Pipeline Actor (Interactive Async Q\u0026A \u002B Producer Approval \u002B QA \u002B Outbox MP4!)\n  actor StudioPipelineActor keyed_by(project_id: Id) {\n    memory_groups: [StudioAudit]\n    state {\n      started: Bool = false\n      tutorial_url: Str = \u0022\u0022\n      app_url: Str = \u0022\u0022\n      min_duration_sec: Int = 30\n      max_duration_sec: Int = 90\n      waiting_for_user: Bool = false\n      waiting_stage: Str = \u0022\u0022\n      research_ready: Bool = false\n      script_hash: Str = \u0022\u0022\n      script_approved: Bool = false\n      approvals: Set\u003CRole\u003E = {}\n      rev: Int = 0\n      current_assets_hash: Str = \u0022\u0022\n      qa_passed: Bool = false\n      qa_hash: Str = \u0022\u0022\n      published: Bool = false\n      published_hash: Str = \u0022\u0022\n    }\n\n    on req: StartProject from Creator {\n      require !started\n      started = true\n      tutorial_url = req.tutorial_url\n      app_url = req.app_url\n      min_duration_sec = req.min_duration_sec\n      max_duration_sec = req.max_duration_sec\n      emit StageUpdate(project_id, \u0022Research\u0022, req.tutorial_url) -\u003E External\n      emit ResearchTask(project_id, req.tutorial_url, req.app_url, req.min_duration_sec, req.max_duration_sec, req.notes) -\u003E ResearchAgent\n    }\n\n    on rq: ResearchQuestion from ResearchAgent {\n      require started \u0026\u0026 !research_ready\n      waiting_for_user = true\n      waiting_stage = \u0022Research\u0022\n      emit UserPromptRequired(project_id, \u0022ResearchQuestion\u0022, rq.question, rq.summary_so_far, \u0022\u0022) -\u003E External\n    }\n\n    on rr: ResearchReady from ResearchAgent {\n      require started \u0026\u0026 !research_ready\n      research_ready = true\n      waiting_for_user = false\n      waiting_stage = \u0022\u0022\n      emit StageUpdate(project_id, \u0022Scripting\u0022, rr.summary) -\u003E External\n      emit ScriptTask(project_id, tutorial_url, app_url, min_duration_sec, max_duration_sec, rr.research_hash, \u0022Initial script draft\u0022) -\u003E ScriptAgent\n    }\n\n    on sq: ScriptQuestion from ScriptAgent {\n      require research_ready \u0026\u0026 !script_approved\n      waiting_for_user = true\n      waiting_stage = \u0022Script\u0022\n      emit UserPromptRequired(project_id, \u0022ScriptQuestion\u0022, sq.question, sq.summary_so_far, \u0022\u0022) -\u003E External\n    }\n\n    on ua: UserAnswer from Producer {\n      require waiting_for_user\n      waiting_for_user = false\n      if waiting_stage == \u0022Research\u0022 {\n        waiting_stage = \u0022\u0022\n        emit ResearchReply(project_id, ua.answer) -\u003E ResearchAgent\n      } else if waiting_stage == \u0022Script\u0022 {\n        waiting_stage = \u0022\u0022\n        emit ScriptReply(project_id, ua.answer) -\u003E ScriptAgent\n      }\n    }\n\n    on sc: ScriptDraftReady from ScriptAgent {\n      require research_ready \u0026\u0026 !script_approved\n      let j = judge ScreenScript(sc.narration_preview)\n      let route = decide ScriptGate(j)\n      if route == \u0022ReviseScript\u0022 {\n        emit ScriptReply(project_id, \u0022Please remove placeholder text and improve clarity.\u0022) -\u003E ScriptAgent\n      } else {\n        script_hash = sc.script_hash\n        waiting_for_user = true\n        waiting_stage = \u0022ScriptApproval\u0022\n        emit StageUpdate(project_id, \u0022AwaitingScriptApproval\u0022, sc.narration_preview) -\u003E External\n        emit UserPromptRequired(project_id, \u0022ScriptApproval\u0022, \u0022Review the script \u0026 scenes below, then Approve \u0026 Render or request revisions.\u0022, sc.narration_preview, sc.script_hash) -\u003E External\n      }\n    }\n\n    on revReq: ScriptRevisionRequested from Producer {\n      require research_ready \u0026\u0026 !script_approved\n      waiting_for_user = false\n      waiting_stage = \u0022\u0022\n      emit StageUpdate(project_id, \u0022RevisingScript\u0022, revReq.feedback) -\u003E External\n      emit ScriptReply(project_id, revReq.feedback) -\u003E ScriptAgent\n    }\n\n    on sig: ApprovalGranted from Producer {\n      require research_ready \u0026\u0026 !script_approved \u0026\u0026 sig.payload_hash == script_hash\n      approvals \u002B= sig.role\n      script_approved = true\n      waiting_for_user = false\n      waiting_stage = \u0022\u0022\n      rev = 1\n      emit StageUpdate(project_id, \u0022Rendering\u0022, script_hash) -\u003E External\n      emit ProductionTask(project_id, tutorial_url, app_url, script_hash, 1, \u0022Producer approved script \u2014 render all scenes\u0022) -\u003E ProductionDirectorAgent\n    }\n\n    on ar: AssetsRendered from ProductionDirectorAgent {\n      require script_approved \u0026\u0026 !published\n      current_assets_hash = ar.assets_hash\n      qa_passed = false\n      emit StageUpdate(project_id, \u0022QA\u0022, ar.clip_summary) -\u003E External\n      emit AssetsRendered(project_id, ar.rev, ar.assets_hash, ar.clip_summary) -\u003E VideoQAAgent\n    }\n\n    on qa: QAVerdict from VideoQAAgent {\n      require script_approved \u0026\u0026 !published\n      if !qa.approved || qa.assets_hash != current_assets_hash {\n        if rev \u003C 3 {\n          rev = rev \u002B 1\n          emit StageUpdate(project_id, \u0022ReRendering\u0022, qa.notes) -\u003E External\n          emit ProductionTask(project_id, tutorial_url, app_url, script_hash, rev, qa.notes) -\u003E ProductionDirectorAgent\n        } else {\n          escalate Producer reason \u0022Video QA failed after 3 render attempts\u0022\n        }\n      } else {\n        qa_passed = true\n        qa_hash = qa.assets_hash\n        if (Producer in approvals) \u0026\u0026 script_approved \u0026\u0026 qa_hash == current_assets_hash {\n          published = true\n          published_hash = current_assets_hash\n          call VideoCompositor.assemble_final_mp4(project_id, current_assets_hash)\n          append StudioAuditLog(current_assets_hash)\n          emit StageUpdate(project_id, \u0022Published\u0022, current_assets_hash) -\u003E External\n          emit VideoPublished(project_id, project_id, current_assets_hash) -\u003E External\n        }\n      }\n    }\n  }\n\n  policy StudioControls {\n    deny agent(*) -\u003E tool(VideoCompositor)\n  }\n\n  verify StudioGuarantees {\n    bounds {\n      Id: {\u0022V1\u0022}\n      Hash: {\u0022H1\u0022, \u0022H2\u0022}\n      rev: {1, 2}\n      min_duration_sec: {30}\n      max_duration_sec: {90}\n      scene_count: {2, 5}\n      est_duration_sec: {60}\n      MaxMailboxes: {5}\n      MaxAgentSteps: {4}\n    }\n\n    world_emit Creator : StartProject -\u003E StudioPipelineActor\n\n    invariant NeverPublishWithoutProducerAndQA:\n      always forall s in StudioPipelineActor:\n        s.published implies ((Producer in s.approvals) \u0026\u0026 s.script_approved \u0026\u0026 s.qa_passed \u0026\u0026 s.published_hash == s.qa_hash)\n  }\n}\n"
+}
