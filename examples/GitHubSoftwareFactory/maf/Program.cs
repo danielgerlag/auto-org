@@ -12,10 +12,12 @@ var dir = File.Exists(Path.Combine(Directory.GetCurrentDirectory(), "github-fact
         : Path.Combine(Directory.GetCurrentDirectory(), "examples", "GitHubSoftwareFactory");
 
 string repoSlug = "danielgerlag/auto-org-factory-demo";
+string bindingsFile = Path.Combine(dir, "bindings", "aorg.copilot.toml");
 var issueNumbers = new List<int>();
 for (int i = 0; i < args.Length; i++)
 {
     if (args[i] == "--repo" && i + 1 < args.Length) repoSlug = args[++i];
+    else if (args[i] == "--bindings" && i + 1 < args.Length) bindingsFile = Path.GetFullPath(args[++i]);
     else if (args[i] == "--issue" && i + 1 < args.Length && int.TryParse(args[++i], out var n)) issueNumbers.Add(n);
 }
 
@@ -41,8 +43,9 @@ IOrgToolAdapter[] tools =
     TypedContractBridge.AdaptTool<IGitHubApiTool>(ghApi)
 ];
 
-var foundry = FoundryRuntimeConfig.FromBindingsFile(Path.Combine(dir, "bindings", "aorg.dev.toml"), spec);
-var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, foundry, tools, new AutoApproveHumanHandler());
+var foundry = FoundryRuntimeConfig.FromBindingsFile(bindingsFile, spec);
+await using var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, foundry, tools, new AutoApproveHumanHandler());
+Console.WriteLine($"Bindings: {Path.GetFileName(bindingsFile)} (builder-llm={foundry.ModelTiers["builder-llm"].Provider}/{foundry.ModelTiers["builder-llm"].Deployment})");
 
 // 3. Fetch real GitHub issues via `gh` CLI (either requested --issue numbers or all open issues)
 var issues = FetchGitHubIssues(repoSlug, issueNumbers);

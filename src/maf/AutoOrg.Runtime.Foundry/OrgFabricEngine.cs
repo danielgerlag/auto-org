@@ -148,15 +148,16 @@ public sealed class ScopedMemoryBroker
 /// Loads a proof-carrying OrgBundle, delegates all deterministic actor turns to the pure Sans-I/O OrgStepKernel,
 /// materializes real MAF AIAgents, and jails Plane 3 tools, extern fns, and external_impl agents.
 /// </summary>
-public sealed class OrgFabricEngine
+public sealed class OrgFabricEngine : IAsyncDisposable
 {
     private OrgBundle _bundle;
     private OrgSpec _spec;
     private OrgStepKernel _kernel;
     private readonly ProofPolicy _proofPolicy;
     private readonly FoundryRuntimeConfig _config;
-    private readonly OpenAIClient _openAiClient;
+    private readonly OpenAIClient? _openAiClient;
     private readonly FoundryJudgeDriver _judgeDriver;
+    private readonly CopilotSdkAgentHost _copilotHost;
     private readonly Dictionary<string, IOrgToolAdapter> _tools;
     private readonly IHumanApprovalHandler _approvalHandler;
     private readonly IOrgExternDispatcher? _externDispatcher;
@@ -214,15 +215,19 @@ public sealed class OrgFabricEngine
         _kernel = new OrgStepKernel(_spec, config.TunableOverrides);
 
         var cred = credential ?? new DefaultAzureCredential();
-        var authPolicy = new BearerTokenPolicy(cred, "https://cognitiveservices.azure.com/.default");
-#pragma warning disable OPENAI001
-        _openAiClient = new OpenAIClient(authPolicy, new OpenAIClientOptions
+        if (!string.IsNullOrWhiteSpace(config.Endpoint))
         {
-            Endpoint = new Uri($"{config.Endpoint.TrimEnd('/')}/openai/v1")
-        });
+            var authPolicy = new BearerTokenPolicy(cred, "https://cognitiveservices.azure.com/.default");
+#pragma warning disable OPENAI001
+            _openAiClient = new OpenAIClient(authPolicy, new OpenAIClientOptions
+            {
+                Endpoint = new Uri($"{config.Endpoint.TrimEnd('/')}/openai/v1")
+            });
 #pragma warning restore OPENAI001
+        }
 
         _judgeDriver = new FoundryJudgeDriver(config, cred);
+        _copilotHost = new CopilotSdkAgentHost(config.CopilotBinding, config.BaseDirectory);
         Memory = new ScopedMemoryBroker(_spec, config.MemoryBindings, config.BaseDirectory, _openAiClient);
         Threads = AgentThreadStoreFactory.Create(config.ThreadBinding, config.BaseDirectory);
 
@@ -234,6 +239,13 @@ public sealed class OrgFabricEngine
 
         foreach (var actor in _spec.Actors)
             _actorStates[actor.Name] = new ConcurrentDictionary<string, ActorInstanceState>(StringComparer.Ordinal);
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        await _copilotHost.DisposeAsync().ConfigureAwait(false);
+        foreach (var tool in _tools.Values)
+            if (tool is IDisposable d) d.Dispose();
     }
 
     public OrgFabricEngine RegisterExternalAgent(string agentName, Func<AgentCapabilityShell, AIAgent> factory)
@@ -702,17 +714,23 @@ public sealed class OrgFabricEngine
         AIAgent mafAgent;
         if (_externalAgents.TryGetValue(agent.Name, out var customFactory))
         {
-            var guardedClient = new OrgHarnessEnforcingChatClient(
-                _openAiClient.GetChatClient(deployment).AsIChatClient(), agent.Name, agent.MaxTurns, maxTotalTokens);
+            IChatClient guardedClient = _openAiClient is not null
+                ? new OrgHarnessEnforcingChatClient(_openAiClient.GetChatClient(deployment).AsIChatClient(), agent.Name, agent.MaxTurns, maxTotalTokens)
+                : throw new InvalidOperationException($"Agent '{agent.Name}' custom factory requires a Foundry endpoint or a non-Foundry client.");
             var shell = new AgentCapabilityShell(
                 agent.Name, corrId, agent.MaxTurns, agent.EscalatesToRole, instructions,
                 aiTools, guardedClient);
             mafAgent = customFactory(shell);
         }
+        else if (string.Equals(tierBinding.Provider, "copilot_sdk", StringComparison.OrdinalIgnoreCase))
+        {
+            mafAgent = await _copilotHost.CreateAgentAsync(agent, tierBinding, instructions, aiTools, ct).ConfigureAwait(false);
+        }
         else if (string.Equals(tierBinding.Protocol, "responses", StringComparison.OrdinalIgnoreCase))
         {
+            var client = _openAiClient ?? throw new InvalidOperationException($"Model tier '{agent.ModelTier}' uses Foundry responses protocol but [foundry].endpoint is empty.");
 #pragma warning disable OPENAI001
-            mafAgent = _openAiClient.GetResponsesClient().AsAIAgent(
+            mafAgent = client.GetResponsesClient().AsAIAgent(
                 instructions: instructions,
                 name: agent.Name,
                 description: $"AutoOrg agent {agent.Name}",
@@ -723,8 +741,9 @@ public sealed class OrgFabricEngine
         }
         else
         {
+            var client = _openAiClient ?? throw new InvalidOperationException($"Model tier '{agent.ModelTier}' uses Foundry chat_completions protocol but [foundry].endpoint is empty.");
             IChatClient guardedChatClient = new OrgHarnessEnforcingChatClient(
-                _openAiClient.GetChatClient(deployment).AsIChatClient(), agent.Name, agent.MaxTurns, maxTotalTokens);
+                client.GetChatClient(deployment).AsIChatClient(), agent.Name, agent.MaxTurns, maxTotalTokens);
             mafAgent = new ChatClientAgent(
                 chatClient: guardedChatClient,
                 instructions: instructions,

@@ -217,16 +217,16 @@ Want full imperative control over one complex agent while keeping every `.aorg` 
 ```csharp
 engine.RegisterExternalAgent("ResearchAgent", shell =>
     myCustomChatClient.AsAIAgent(
-        name: shell.AgentDecl.Name,
-        instructions: shell.SystemPrompt,
-        tools: shell.JailedTools)); // Automatically capability-jailed by OrgFabric!
+        name: shell.AgentName,
+        instructions: shell.CompiledInstructions,
+        tools: shell.BoundTools)); // Automatically capability-jailed by OrgFabric!
 ```
 
 ---
 
 ## 6. Configuring `bindings/aorg.<env>.toml`
 
-All model deployments, wire protocols, memory backends, thread stores, and `tunable` values live outside `.aorg` in environment-specific TOML files:
+All model deployments, agent harnesses (Microsoft Foundry or GitHub Copilot SDK), wire protocols, memory backends, thread stores, declarative `[tools.*]` (`mcp`/`cli`), and `tunable` values live outside `.aorg` in environment-specific TOML files:
 
 ```toml
 [foundry]
@@ -242,7 +242,34 @@ protocol = "responses"
 provider = "foundry"
 deployment = "gpt-5.4-mini"
 protocol = "chat_completions"
+```
 
+### Using the GitHub Copilot SDK (`provider = "copilot_sdk"`)
+
+`AutoOrg.Runtime.Foundry` includes first-class **`Microsoft.Agents.AI.GitHub.Copilot`** support so any `.aorg` agent tier can run on the GitHub Copilot SDK harness **without changing a single line of `.aorg` or C#**:
+
+```toml
+# Optional global Copilot SDK settings
+[copilot]
+cwd = "."                  # optional working directory for Copilot sessions
+use_logged_in_user = true  # uses logged-in Copilot CLI auth, or set GITHUB_TOKEN / GH_TOKEN
+
+[models.tiers."coding-frontier"]
+provider = "copilot_sdk"
+deployment = "gpt-5.3-codex"      # any Copilot-available model (e.g. claude-sonnet-5, gpt-5.3-codex)
+reasoning_effort = "medium"       # optional: "low" | "medium" | "high"
+system_message_mode = "replace"   # "replace" (default, strictest .aorg control) | "append"
+# allow_builtin_tools = []        # omit/empty = strict .aorg capability jail (recommended!)
+```
+
+> **Capability Jailing & Formal Guarantees:** By default (`allow_builtin_tools` omitted), `CopilotSdkAgentHost` locks down every Copilot SDK session so `.aorg`'s verified guarantees hold:
+> - `SessionConfig.AvailableTools` exposes **only** the agent's `.aorg`-bound tools (and typed `emit_*` routes).
+> - `SessionConfig.OnPermissionRequest` fails closed on every unauthorized built-in shell, file read/write, URL, or MCP request unless explicitly opted in via `allow_builtin_tools` (e.g. `["read", "write", "shell"]`).
+> - `SessionHooks.OnPreToolUse` hard-stops tool loops at the `.aorg` `max_turns` ceiling.
+> - Ambient Copilot CLI skill/config discovery is disabled so `.aorg`'s hash-pinned `SKILL.md` skills (`aorg.lock`) remain the single source of truth.
+> - If all agents in an org use `provider = "copilot_sdk"` (and no Foundry judges/embeddings are needed), `[foundry].endpoint` can be omitted completely.
+
+```toml
 # System-1 Judge: "native_decisions" (Microsoft-Decision-1.1) or "calibrated_logprobs"
 [judges.decision_tiers."fast-judge"]
 provider = "foundry"

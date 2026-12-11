@@ -95,9 +95,10 @@ On **both** runtimes:
 ## Run Live Against a GitHub Repo
 
 ```bash
-# MAF (.NET 10) — triage & fix Issue #1 (Bug) and open a real PR
+# MAF (.NET 10) — uses GitHub Copilot SDK (`bindings/aorg.copilot.toml`) for BugFixerAgent & FeatureBuilderAgent
+# + Foundry for System-1 triage & cross-vendor review! (Pass `--bindings bindings/aorg.dev.toml` for pure Foundry.)
 dotnet run --project examples/GitHubSoftwareFactory/maf -- \
-  --repo danielgerlag/auto-org-factory-demo --issue 1
+  --repo danielgerlag/auto-org-factory-demo --issue 6
 
 # LangGraph (Python 3.12) — block Issue #3 (Injection) & implement Issue #2 (Feature) and open a real PR
 src/langgraph/.venv/bin/python examples/GitHubSoftwareFactory/langgraph/app.py \
@@ -107,16 +108,16 @@ src/langgraph/.venv/bin/python examples/GitHubSoftwareFactory/langgraph/app.py \
 ## Run the Interactive Visualizer (`aorg viz`)
 
 ```bash
-# 1. LIVE GitHub-wired visualizer (loads real tools via --tools-assembly — zero viz code in Program.cs!)
-#    Open http://127.0.0.1:5186, type any GitHub issue number (e.g. `9` or `#9`) into the dispatch box,
+# 1. LIVE GitHub-wired visualizer using GitHub Copilot SDK bindings (`aorg.copilot.toml`)
+#    Open http://127.0.0.1:5186, type any GitHub issue number (e.g. `6` or `#6`) into the dispatch box,
 #    and watch the factory triage it, run tests + review, and open a real PR!
 dotnet build examples/GitHubSoftwareFactory/maf/GitHubSoftwareFactory.csproj
 dotnet run --project src/core/AutoOrg.Cli -- viz examples/GitHubSoftwareFactory/github-factory.aorg \
-  --bindings examples/GitHubSoftwareFactory/bindings/aorg.dev.toml \
+  --bindings examples/GitHubSoftwareFactory/bindings/aorg.copilot.toml \
   --tools-assembly examples/GitHubSoftwareFactory/maf/bin/Debug/net10.0/GitHubSoftwareFactory.dll \
   --opt repo=danielgerlag/auto-org-factory-demo --port 5186
 
 # 2. Safe dry-run visualizer with mocked tools (no branches pushed or PRs opened)
 dotnet run --project src/core/AutoOrg.Cli -- viz examples/GitHubSoftwareFactory/github-factory.aorg \
-  --bindings examples/GitHubSoftwareFactory/bindings/aorg.dev.toml --mock-tools --port 5186
+  --bindings examples/GitHubSoftwareFactory/bindings/aorg.copilot.toml --mock-tools --port 5186
 ```

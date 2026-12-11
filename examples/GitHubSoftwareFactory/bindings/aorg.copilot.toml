@@ -1,0 +1,33 @@
+# GitHubSoftwareFactory concrete bindings (MAF .NET with GitHub Copilot SDK for coding agents!)
+# Hybrid multi-harness org:
+#   - System-1 Triage Judge: Microsoft Foundry (`gpt-4.1-nano` calibrated logprobs)
+#   - BugFixerAgent & FeatureBuilderAgent: GitHub Copilot SDK (`provider = "copilot_sdk"`) inside strict .aorg capability jail
+#   - ReviewerAgent (cross-vendor audit): Microsoft Foundry (`DeepSeek-V4-Flash`)
+
+[foundry]
+endpoint = "https://daniel-foundry-1.cognitiveservices.azure.com"
+
+[copilot]
+use_logged_in_user = true
+
+[models.tiers."builder-llm"]
+provider = "copilot_sdk"
+deployment = "gpt-5.3-codex"
+system_message_mode = "replace"
+
+[models.tiers."reviewer-llm"]
+provider = "foundry"
+deployment = "DeepSeek-V4-Flash"
+protocol = "chat_completions"
+
+[judges.decision_tiers."fast-judge"]
+provider = "foundry"
+deployment = "gpt-4.1-nano"
+mode = "calibrated_logprobs"
+
+[tunables]
+"TriageRoute#0" = 0.60
+
+[memories.FactoryAuditLog]
+backend = "jsonl_hash_log"
+path = "../data/factory-audit.jsonl"

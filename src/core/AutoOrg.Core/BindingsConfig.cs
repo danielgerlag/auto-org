@@ -2,10 +2,17 @@ using System.Globalization;
 
 namespace AutoOrg.Core;
 
-public sealed record ModelTierEntry(string Deployment, string Protocol = "chat_completions", string Provider = "foundry");
+public sealed record ModelTierEntry(
+    string Deployment,
+    string Protocol = "chat_completions",
+    string Provider = "foundry",
+    string? ReasoningEffort = null,
+    IReadOnlyList<string>? AllowBuiltinTools = null,
+    string? SystemMessageMode = null);
 public sealed record DecisionTierEntry(string Deployment, string Mode = "calibrated_logprobs", string Provider = "foundry");
 public sealed record MemoryBindingEntry(string Backend, string? Path = null, string? Deployment = null);
 public sealed record ThreadStoreBindingEntry(string Backend, string? Path = null);
+public sealed record CopilotBindingEntry(string? WorkingDirectory = null, string? GitHubToken = null, bool UseLoggedInUser = true);
 public sealed record ToolBindingEntry(
     string Backend,
     string? Transport = null,
@@ -27,7 +34,8 @@ public sealed record OrgBindingsConfig(
     IReadOnlyDictionary<string, MemoryBindingEntry>? Memories = null,
     ThreadStoreBindingEntry? Threads = null,
     IReadOnlyDictionary<string, ToolBindingEntry>? Tools = null,
-    IReadOnlyDictionary<string, SkillBindingEntry>? Skills = null)
+    IReadOnlyDictionary<string, SkillBindingEntry>? Skills = null,
+    CopilotBindingEntry? Copilot = null)
 {
     public IReadOnlyDictionary<string, MemoryBindingEntry> MemoryBindings =>
         Memories ?? new Dictionary<string, MemoryBindingEntry>(StringComparer.Ordinal);
@@ -56,6 +64,7 @@ public static class OrgBindingsLoader
         var toolBindings = new Dictionary<string, ToolBindingEntry>(StringComparer.Ordinal);
         var skillBindings = new Dictionary<string, SkillBindingEntry>(StringComparer.Ordinal);
         ThreadStoreBindingEntry? threadBinding = null;
+        CopilotBindingEntry? copilotBinding = null;
         var tunables = new Dictionary<string, double>(StringComparer.Ordinal);
 
         string section = "";
@@ -67,10 +76,16 @@ public static class OrgBindingsLoader
             if (section.StartsWith("models.tiers.", StringComparison.Ordinal))
             {
                 var tierName = Unquote(section["models.tiers.".Length..]);
+                IReadOnlyList<string>? allowBuiltin = currentRawProps.TryGetValue("allow_builtin_tools", out var rawAllow)
+                    ? ParseStringArray(rawAllow)
+                    : null;
                 modelTiers[tierName] = new ModelTierEntry(
                     Deployment: currentProps.GetValueOrDefault("deployment", ""),
                     Protocol: currentProps.GetValueOrDefault("protocol", "chat_completions"),
-                    Provider: currentProps.GetValueOrDefault("provider", "foundry"));
+                    Provider: currentProps.GetValueOrDefault("provider", "foundry"),
+                    ReasoningEffort: currentProps.GetValueOrDefault("reasoning_effort"),
+                    AllowBuiltinTools: allowBuiltin,
+                    SystemMessageMode: currentProps.GetValueOrDefault("system_message_mode"));
             }
             else if (section.StartsWith("judges.decision_tiers.", StringComparison.Ordinal))
             {
@@ -129,6 +144,15 @@ public static class OrgBindingsLoader
                     Backend: currentProps.GetValueOrDefault("backend", "in_memory"),
                     Path: currentProps.GetValueOrDefault("path"));
             }
+            else if (section == "copilot")
+            {
+                bool useLoggedIn = !currentProps.TryGetValue("use_logged_in_user", out var uli)
+                                   || !string.Equals(uli, "false", StringComparison.OrdinalIgnoreCase);
+                copilotBinding = new CopilotBindingEntry(
+                    WorkingDirectory: currentProps.GetValueOrDefault("cwd"),
+                    GitHubToken: currentProps.GetValueOrDefault("github_token"),
+                    UseLoggedInUser: useLoggedIn);
+            }
             currentProps.Clear();
             currentRawProps.Clear();
         }
@@ -162,7 +186,7 @@ public static class OrgBindingsLoader
         }
         FlushSection();
 
-        return new OrgBindingsConfig(endpoint, modelTiers, decisionTiers, tunables, memoryBindings, threadBinding, toolBindings, skillBindings);
+        return new OrgBindingsConfig(endpoint, modelTiers, decisionTiers, tunables, memoryBindings, threadBinding, toolBindings, skillBindings, copilotBinding);
     }
 
     /// <summary>

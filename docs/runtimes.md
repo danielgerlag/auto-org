@@ -11,9 +11,9 @@ A single verified **`OrgBundle`** (`*.orgir.json`) and declarative **`bindings/a
 
 ## Target 1: `.NET 10` — Microsoft Agent Framework, Foundry & Orleans
 
-### 1. Microsoft Agent Framework + Foundry (`AutoOrg.Runtime.Foundry`)
-- **Multi-Protocol Support**: Automatically binds `/openai/v1/responses` (`GetResponsesClient().AsAIAgent(...)`) for reasoning models like `gpt-6.2-sol` alongside `/openai/v1/chat/completions` (`ChatClientAgent`) for `gpt-5.4-mini` or `DeepSeek-V4-Flash` via `bindings/aorg.<env>.toml`.
-- **Hard Harness Ceilings (`OrgHarnessEnforcingChatClient`)**: Wraps every agent's `IChatClient` with a `DelegatingChatClient` enforcing hard `max_turns` and cumulative token budgets *outside* the LLM—deterministically escalating to `escalates_to` on exhaustion.
+### 1. Microsoft Agent Framework + Foundry & GitHub Copilot SDK (`AutoOrg.Runtime.Foundry`)
+- **Multi-Protocol & Multi-Harness Support**: Automatically binds `/openai/v1/responses` (`GetResponsesClient().AsAIAgent(...)`), `/openai/v1/chat/completions` (`ChatClientAgent`), and the **GitHub Copilot SDK** (`provider = "copilot_sdk"` via `Microsoft.Agents.AI.GitHub.Copilot`) per model tier in `bindings/aorg.<env>.toml`—zero `.aorg` changes required.
+- **Hard Harness Ceilings & Capability Jailing**: Wraps Foundry clients in `OrgHarnessEnforcingChatClient` (enforcing hard `max_turns` and `max_tokens`) and jails Copilot SDK sessions via `AvailableTools`, fail-closed `OnPermissionRequest`, and `OnPreToolUse` `max_turns` enforcement.
 - **System-1 `FoundryJudgeDriver`**: Supports both single-pass zero-output-token **`Microsoft-Decision-1.1`** (`mode = "native_decisions"`) and single-digit calibrated **`logprobs`** (`mode = "calibrated_logprobs"`).
 - **Plane 2 Roslyn Bridge**: Implement the compiler-projected `I*Tool` interface and register with `TypedContractBridge.AdaptTool<IPaymentApiTool>(impl)`.
 

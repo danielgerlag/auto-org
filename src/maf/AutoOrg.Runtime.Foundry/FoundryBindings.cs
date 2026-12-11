@@ -4,7 +4,11 @@ namespace AutoOrg.Runtime.Foundry;
 
 public sealed record ModelTierBinding(
     string Deployment,
-    string Protocol = "chat_completions"); // "chat_completions" | "responses"
+    string Protocol = "chat_completions", // "chat_completions" | "responses"
+    string Provider = "foundry",          // "foundry" | "copilot_sdk"
+    string? ReasoningEffort = null,
+    IReadOnlyList<string>? AllowBuiltinTools = null,
+    string? SystemMessageMode = null);
 
 public sealed record FoundryRuntimeConfig(
     string Endpoint,
@@ -15,7 +19,8 @@ public sealed record FoundryRuntimeConfig(
     string? BaseDirectory = null,
     ThreadStoreBindingEntry? ThreadBinding = null,
     IReadOnlyDictionary<string, ToolBindingEntry>? ToolBindings = null,
-    IReadOnlyDictionary<string, SkillBindingEntry>? SkillBindings = null)
+    IReadOnlyDictionary<string, SkillBindingEntry>? SkillBindings = null,
+    CopilotBindingEntry? CopilotBinding = null)
 {
     public static FoundryRuntimeConfig FromBindingsFile(string tomlPath, OrgSpec spec)
     {
@@ -23,14 +28,24 @@ public sealed record FoundryRuntimeConfig(
         OrgBindingsLoader.ValidateAgainstSpec(parsed, spec);
         return new FoundryRuntimeConfig(
             Endpoint: parsed.Endpoint,
-            ModelTiers: parsed.ModelTiers.ToDictionary(kv => kv.Key, kv => new ModelTierBinding(kv.Value.Deployment, kv.Value.Protocol), StringComparer.Ordinal),
+            ModelTiers: parsed.ModelTiers.ToDictionary(
+                kv => kv.Key,
+                kv => new ModelTierBinding(
+                    kv.Value.Deployment,
+                    kv.Value.Protocol,
+                    kv.Value.Provider,
+                    kv.Value.ReasoningEffort,
+                    kv.Value.AllowBuiltinTools,
+                    kv.Value.SystemMessageMode),
+                StringComparer.Ordinal),
             DecisionTiers: parsed.DecisionTiers.ToDictionary(kv => kv.Key, kv => new DecisionTierBinding(kv.Value.Deployment, kv.Value.Mode), StringComparer.Ordinal),
             TunableOverrides: parsed.Tunables.Count > 0 ? parsed.Tunables : null,
             MemoryBindings: parsed.MemoryBindings.Count > 0 ? parsed.MemoryBindings : null,
             BaseDirectory: Path.GetDirectoryName(Path.GetFullPath(tomlPath)),
             ThreadBinding: parsed.Threads,
             ToolBindings: parsed.ToolBindings.Count > 0 ? parsed.ToolBindings : null,
-            SkillBindings: parsed.SkillBindings.Count > 0 ? parsed.SkillBindings : null);
+            SkillBindings: parsed.SkillBindings.Count > 0 ? parsed.SkillBindings : null,
+            CopilotBinding: parsed.Copilot);
     }
 }
 

@@ -1,0 +1,133 @@
+using AutoOrg.Core;
+using AutoOrg.Runtime.Foundry;
+using GitHub.Copilot;
+using GitHub.Copilot.Rpc;
+using Microsoft.Extensions.AI;
+using Xunit;
+
+namespace AutoOrg.Tests;
+
+public sealed class CopilotSdkBindingTests
+{
+    [Fact]
+    public void BindingsLoader_ParsesCopilotSectionAndCopilotSdkModelTier()
+    {
+        const string toml = """
+            [copilot]
+            cwd = "./workspace"
+            use_logged_in_user = true
+
+            [models.tiers."coding-agent"]
+            provider = "copilot_sdk"
+            deployment = "gpt-5.3-codex"
+            reasoning_effort = "high"
+            allow_builtin_tools = ["read", "shell"]
+            system_message_mode = "append"
+            """;
+
+        var parsed = OrgBindingsLoader.Parse(toml);
+        Assert.Equal("", parsed.Endpoint);
+        Assert.NotNull(parsed.Copilot);
+        Assert.Equal("./workspace", parsed.Copilot!.WorkingDirectory);
+        Assert.True(parsed.Copilot.UseLoggedInUser);
+
+        var tier = parsed.ModelTiers["coding-agent"];
+        Assert.Equal("copilot_sdk", tier.Provider);
+        Assert.Equal("gpt-5.3-codex", tier.Deployment);
+        Assert.Equal("high", tier.ReasoningEffort);
+        Assert.Equal("append", tier.SystemMessageMode);
+        Assert.Equal(["read", "shell"], tier.AllowBuiltinTools);
+    }
+
+    [Fact]
+    public async Task CopilotSdkAgentHost_EnforcesStrictCapabilityJailAndMaxTurns()
+    {
+        const string src = """
+            org CopilotOrg version "1.0.0" {
+              msg Task(id: Id)
+              msg Done(id: Id)
+              role Lead { sla: 1h on_timeout -> default_reject }
+              agent Coder {
+                harness { model: tier("coder"), max_turns: 2 }
+                tools: []
+                decisions: []
+                receives: [Task]
+                emits: [Done -> External]
+                escalates_to: Lead
+                directive: "Solve the task."
+              }
+            }
+            """;
+
+        var spec = AorgParser.Parse(src);
+        var agent = spec.Agents[0];
+        var emitTool = AIFunctionFactory.Create(() => "ok", "emit_Done_to_External");
+        var tier = new ModelTierBinding("claude-sonnet-5", Provider: "copilot_sdk", ReasoningEffort: "medium");
+
+        // 1. Default strict jail (allow_builtin_tools omitted)
+        var cfg = CopilotSdkAgentHost.BuildSessionConfig(agent, tier, null, Path.GetTempPath(), "STRICT DIRECTIVE", [emitTool]);
+        Assert.Equal("claude-sonnet-5", cfg.Model);
+        Assert.Equal("medium", cfg.ReasoningEffort);
+        Assert.Equal(["emit_Done_to_External"], cfg.AvailableTools);
+        Assert.Equal(SystemMessageMode.Replace, cfg.SystemMessage!.Mode);
+        Assert.False(cfg.EnableSkills);
+        Assert.False(cfg.EnableConfigDiscovery);
+        Assert.False(cfg.EnableHostGitOperations);
+
+        // Permission handler approves declared custom tool...
+#pragma warning disable GHCP001
+        var inv = new PermissionInvocation { SessionId = "s1" };
+        var okCustom = await cfg.OnPermissionRequest!(new PermissionRequestCustomTool { ToolName = "emit_Done_to_External", ToolDescription = "emit" }, inv);
+        Assert.IsType<PermissionDecisionApproveOnce>(okCustom);
+
+        // ...and REJECTS undeclared custom tools and built-in shell/write/read!
+        var badCustom = await cfg.OnPermissionRequest!(new PermissionRequestCustomTool { ToolName = "secret_tool", ToolDescription = "secret" }, inv);
+        Assert.IsType<PermissionDecisionReject>(badCustom);
+        var badShell = await cfg.OnPermissionRequest!(new PermissionRequestShell
+        {
+            FullCommandText = "rm -rf /",
+            CanOfferSessionApproval = false,
+            Commands = [],
+            HasWriteFileRedirection = false,
+            Intention = "delete",
+            PossiblePaths = [],
+            PossibleUrls = []
+        }, inv);
+        Assert.IsType<PermissionDecisionReject>(badShell);
+        var badWrite = await cfg.OnPermissionRequest!(new PermissionRequestWrite
+        {
+            FileName = "/etc/passwd",
+            CanOfferSessionApproval = false,
+            Diff = "",
+            Intention = "overwrite"
+        }, inv);
+        Assert.IsType<PermissionDecisionReject>(badWrite);
+#pragma warning restore GHCP001
+
+        // PreToolUse hook enforces hard .aorg max_turns=2 (per LLM turn, allowing parallel calls within a turn) and rejects undeclared tools
+        var denyUndeclared = await cfg.Hooks!.OnPreToolUse!(new PreToolUseHookInput { ToolName = "bash" }, new HookInvocation { SessionId = "s1" });
+        Assert.Equal("deny", denyUndeclared!.PermissionDecision);
+
+        cfg.OnEvent!(new AssistantTurnStartEvent { Data = new AssistantTurnStartData { TurnId = "1" } });
+        var turn1a = await cfg.Hooks!.OnPreToolUse!(new PreToolUseHookInput { ToolName = "emit_Done_to_External" }, new HookInvocation { SessionId = "s1" });
+        var turn1b = await cfg.Hooks!.OnPreToolUse!(new PreToolUseHookInput { ToolName = "emit_Done_to_External" }, new HookInvocation { SessionId = "s1" });
+        cfg.OnEvent!(new AssistantTurnStartEvent { Data = new AssistantTurnStartData { TurnId = "2" } });
+        var turn2 = await cfg.Hooks!.OnPreToolUse!(new PreToolUseHookInput { ToolName = "emit_Done_to_External" }, new HookInvocation { SessionId = "s1" });
+        cfg.OnEvent!(new AssistantTurnStartEvent { Data = new AssistantTurnStartData { TurnId = "3" } });
+        var turn3 = await cfg.Hooks!.OnPreToolUse!(new PreToolUseHookInput { ToolName = "emit_Done_to_External" }, new HookInvocation { SessionId = "s1" });
+        Assert.Equal("allow", turn1a!.PermissionDecision);
+        Assert.Equal("allow", turn1b!.PermissionDecision);
+        Assert.Equal("allow", turn2!.PermissionDecision);
+        Assert.Equal("deny", turn3!.PermissionDecision);
+        Assert.Contains("max_turns=2", turn3.PermissionDecisionReason);
+
+        // 2. Pure Copilot SDK OrgFabricEngine boots with NO Foundry endpoint!
+        var bundle = OrgBundle.Build(spec, src);
+        var runtimeCfg = new FoundryRuntimeConfig(
+            Endpoint: "",
+            ModelTiers: new Dictionary<string, ModelTierBinding> { ["coder"] = tier },
+            DecisionTiers: new Dictionary<string, DecisionTierBinding>());
+        var engine = new OrgFabricEngine(bundle, ProofPolicy.UnsafeUnverified, runtimeCfg, [], new AutoApproveHumanHandler());
+        Assert.NotNull(engine.ActiveBundle);
+    }
+}

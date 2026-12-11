@@ -23,7 +23,8 @@ public sealed class RepoClonePool(string repoSlug, string runtimeTag) : IDisposa
         if (_clones.TryGetValue(correlationId, out var existing)) return existing;
         var safe = new string(correlationId.Select(c => char.IsLetterOrDigit(c) || c == '-' ? c : '_').ToArray());
         if (safe.Length > 16) safe = safe[..16];
-        var dir = Path.Combine(Path.GetTempPath(), $"aorg-gh-{runtimeTag}-{safe}-{Guid.NewGuid():N}"[..56]);
+        var folder = $"aorg-gh-{runtimeTag}-{safe}-{Guid.NewGuid():N}";
+        var dir = Path.Combine(Path.GetTempPath(), folder[..Math.Min(folder.Length, 56)]);
         Directory.CreateDirectory(dir);
         var (rc, _, err) = Shell("gh", ["repo", "clone", repoSlug, dir, "--", "--depth=1"], Path.GetTempPath());
         if (rc != 0)
