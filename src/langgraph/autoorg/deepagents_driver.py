@@ -5,13 +5,31 @@ isolated in-memory `StateBackend`, pinned `.aorg` `SKILL.md` injection, and hard
 """
 from __future__ import annotations
 
-import json
 import os
-from typing import Any, Callable
+import threading
+from typing import Any, Callable, Optional
 
 
 class DeepAgentBudgetExceeded(Exception):
     """Raised by `_AutoOrgDeepAgentGuard` when an agent exceeds `.aorg` `max_turns` or `max_tokens`."""
+
+
+_TOKEN_PROVIDER_LOCK = threading.Lock()
+_CACHED_TOKEN_PROVIDER: Callable[[], str] | None = None
+
+
+def _get_foundry_token_provider() -> Callable[[], str]:
+    global _CACHED_TOKEN_PROVIDER
+    if _CACHED_TOKEN_PROVIDER is None:
+        with _TOKEN_PROVIDER_LOCK:
+            if _CACHED_TOKEN_PROVIDER is None:
+                from azure.identity import DefaultAzureCredential, get_bearer_token_provider
+
+                _CACHED_TOKEN_PROVIDER = get_bearer_token_provider(
+                    DefaultAzureCredential(),
+                    "https://cognitiveservices.azure.com/.default",
+                )
+    return _CACHED_TOKEN_PROVIDER
 
 
 def _import_deepagents() -> tuple[Any, ...]:
@@ -19,8 +37,9 @@ def _import_deepagents() -> tuple[Any, ...]:
         from deepagents import FilesystemPermission, create_deep_agent
         from deepagents.backends import StateBackend
         from langchain.agents.middleware import AgentMiddleware
-        from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+        from langchain_core.messages import ToolMessage
         from langchain_core.tools import StructuredTool
+        from langgraph.errors import GraphRecursionError
         from pydantic import Field, create_model
     except ImportError as exc:
         raise ImportError(
@@ -32,10 +51,9 @@ def _import_deepagents() -> tuple[Any, ...]:
         FilesystemPermission,
         StateBackend,
         AgentMiddleware,
-        AIMessage,
-        HumanMessage,
         ToolMessage,
         StructuredTool,
+        GraphRecursionError,
         Field,
         create_model,
     )
@@ -44,9 +62,9 @@ def _import_deepagents() -> tuple[Any, ...]:
 def build_deepagents_model(tier_cfg: dict[str, Any], foundry_endpoint: str) -> Any:
     """
     Creates the underlying LangChain `BaseChatModel` (or model string) for `create_deep_agent`.
-    Defaults to reusing the org's Entra ID `[foundry]` endpoint via `ChatOpenAI` (supporting both
-    `chat_completions` and `responses` protocols). Other LangChain providers (e.g. `anthropic`,
-    `google_genai`, `openai`) can be selected via `backend_provider`.
+    Defaults to reusing the org's Entra ID `[foundry]` endpoint via `ChatOpenAI` with a cached,
+    auto-refreshing bearer token provider (supporting both `chat_completions` and `responses` protocols).
+    Other LangChain providers (e.g. `anthropic`, `google_genai`, `openai`) can be selected via `backend_provider`.
     """
     deployment = str(tier_cfg.get("deployment") or "")
     backend_provider = str(tier_cfg.get("backend_provider") or "foundry").lower()
@@ -54,20 +72,17 @@ def build_deepagents_model(tier_cfg: dict[str, Any], foundry_endpoint: str) -> A
     if backend_provider != "foundry":
         return f"{backend_provider}:{deployment}" if ":" not in deployment else deployment
 
-    from azure.identity import DefaultAzureCredential
     from langchain_openai import ChatOpenAI
 
     endpoint = (os.environ.get("FOUNDRY_ENDPOINT") or foundry_endpoint or "").rstrip("/")
     if not endpoint:
         raise ValueError("Deep Agents tier uses backend_provider='foundry' but [foundry].endpoint is empty.")
 
-    cred = DefaultAzureCredential()
-    tok = cred.get_token("https://cognitiveservices.azure.com/.default").token
     protocol = str(tier_cfg.get("protocol") or "chat_completions").lower()
     kwargs: dict[str, Any] = {
         "model": deployment,
         "base_url": f"{endpoint}/openai/v1",
-        "api_key": tok,
+        "api_key": _get_foundry_token_provider(),
         "use_responses_api": protocol == "responses",
     }
     if tier_cfg.get("reasoning_effort"):
@@ -86,8 +101,18 @@ def _extract_tokens_from_response(resp: Any) -> int:
         msgs = [resp]
     for m in msgs:
         um = getattr(m, "usage_metadata", None)
-        if isinstance(um, dict):
+        if isinstance(um, dict) and um:
             total += int(um.get("total_tokens") or (int(um.get("input_tokens") or 0) + int(um.get("output_tokens") or 0)))
+            continue
+        rm = getattr(m, "response_metadata", None)
+        if isinstance(rm, dict):
+            tu = rm.get("token_usage") or rm.get("usage")
+            if isinstance(tu, dict):
+                total += int(
+                    tu.get("total_tokens")
+                    or (int(tu.get("prompt_tokens") or tu.get("input_tokens") or 0)
+                        + int(tu.get("completion_tokens") or tu.get("output_tokens") or 0))
+                )
     return total
 
 
@@ -115,10 +140,9 @@ def build_capability_jailed_deep_agent(
         FilesystemPermission,
         StateBackend,
         AgentMiddleware,
-        _AIMessage,
-        _HumanMessage,
         ToolMessage,
         StructuredTool,
+        _GraphRecursionError,
         Field,
         create_model,
     ) = _import_deepagents()
@@ -129,12 +153,21 @@ def build_capability_jailed_deep_agent(
     for schema in tool_schemas:
         tname = schema["name"]
         allowed_names.add(tname)
-        props = schema.get("parameters", {}).get("properties", {})
+        params_spec = schema.get("parameters", {})
+        props = params_spec.get("properties", {})
+        required_set = set(params_spec.get("required") or [])
+        has_required_key = "required" in params_spec
         fields: dict[str, Any] = {}
         for pname, pspec in props.items():
             py_t = _json_type_to_py(str(pspec.get("type", "string")))
-            fields[pname] = (py_t, Field(description=str(pspec.get("description", pname))))
-        args_model = create_model(f"{tname}_Args", **fields)
+            desc = str(pspec.get("description", pname))
+            is_required = (pname in required_set) if has_required_key else True
+            if is_required:
+                fields[pname] = (py_t, Field(description=desc))
+            else:
+                fields[pname] = (Optional[py_t], Field(default=None, description=desc))
+        safe_model_name = "".join(c if c.isalnum() else "_" for c in tname) + "_Args"
+        args_model = create_model(safe_model_name, **fields)
         handler = tool_handlers[tname]
 
         def _make_fn(_h=handler):
@@ -247,6 +280,9 @@ def run_deep_agent(
         if m.get("role") in ("user", "assistant")
     ]
     msgs.append({"role": "user", "content": user_prompt})
+    input_len = len(msgs)
+
+    _, _, _, _, _, _, GraphRecursionError, _, _ = _import_deepagents()
 
     try:
         out = graph.invoke(
@@ -255,10 +291,13 @@ def run_deep_agent(
         )
     except DeepAgentBudgetExceeded as exc:
         return True, str(exc), counters["turns_used"], ""
+    except GraphRecursionError:
+        return True, f"exceeded recursion/turn limit (max_turns={max_turns})", counters["turns_used"], ""
 
     last_text = ""
     out_msgs = out.get("messages", []) if isinstance(out, dict) else []
-    for m in reversed(out_msgs):
+    # Inspect ONLY current-turn messages so old assistant replies from prior_history are never duplicated!
+    for m in reversed(out_msgs[input_len:]):
         mtype = getattr(m, "type", None) or (m.get("role") if isinstance(m, dict) else None)
         if mtype in ("ai", "assistant"):
             content = getattr(m, "content", None) if not isinstance(m, dict) else m.get("content")

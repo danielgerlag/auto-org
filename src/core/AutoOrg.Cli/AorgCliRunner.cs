@@ -575,7 +575,7 @@ public static class AorgCliRunner
         var (module, toolAdapters, externs, moduleApproval, modulePresets) = LoadToolModule(spec, toolsAssembly, moduleOpts, mockTools);
         IHumanApprovalHandler approvals = moduleApproval ?? (autoApprove ? new AutoApproveHandler() : new AutoRejectHandler());
 
-        var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, foundryConfig, toolAdapters, approvals, externs);
+        await using var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, foundryConfig, toolAdapters, approvals, externs);
         var scenarios = modulePresets.Count > 0 ? modulePresets : WorldScenarioDeriver.DeriveFromSpec(spec);
 
         stdout.WriteLine($"Running `{spec.Name}` v{spec.Version} ({scenarios.Count} scenario(s), mockTools={mockTools}, plugin={(module?.GetType().Name ?? "none")})");
@@ -639,7 +639,7 @@ public static class AorgCliRunner
         var (module, toolAdapters, externs, moduleApproval, modulePresets) = LoadToolModule(spec, toolsAssembly, moduleOpts, mockTools);
 
         var broker = new InteractiveApprovalBroker(moduleApproval ?? new AutoApproveHandler(), interactiveByDefault: true);
-        var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, foundryConfig, toolAdapters, broker, externs);
+        await using var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, foundryConfig, toolAdapters, broker, externs);
         var tla = spec.Verifications.Count > 0 ? TlaEmitter.EmitTlaModule(spec, spec.Verifications[0]) : "";
         var scenarios = module is not null ? modulePresets : WorldScenarioDeriver.DeriveFromSpec(spec);
 

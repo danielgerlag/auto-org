@@ -711,6 +711,8 @@ public sealed class OrgFabricEngine : IAsyncDisposable
             (memoryContextLines.Count > 0 ? "\nSHARED ORGANIZATIONAL MEMORY:\n" + string.Join("\n\n", memoryContextLines) : "");
 
         var maxTotalTokens = agent.MaxTokens ?? 250_000;
+        using var copilotBudgetCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        CopilotSessionBudgetTracker? copilotBudget = null;
         AIAgent mafAgent;
         if (_externalAgents.TryGetValue(agent.Name, out var customFactory))
         {
@@ -724,7 +726,8 @@ public sealed class OrgFabricEngine : IAsyncDisposable
         }
         else if (string.Equals(tierBinding.Provider, "copilot_sdk", StringComparison.OrdinalIgnoreCase))
         {
-            mafAgent = await _copilotHost.CreateAgentAsync(agent, tierBinding, instructions, aiTools, ct).ConfigureAwait(false);
+            (mafAgent, copilotBudget) = await _copilotHost.CreateAgentAsync(
+                agent, tierBinding, instructions, aiTools, maxTotalTokens, copilotBudgetCts, ct).ConfigureAwait(false);
         }
         else if (string.Equals(tierBinding.Protocol, "responses", StringComparison.OrdinalIgnoreCase))
         {
@@ -782,8 +785,16 @@ public sealed class OrgFabricEngine : IAsyncDisposable
                 var saved = await Threads.LoadAsync(agent.Name, threadKey, ct);
                 if (saved is not null)
                 {
-                    session = await mafAgent.DeserializeSessionAsync(saved.Value, cancellationToken: ct);
-                    threadNote = $"resumed:{threadKey}";
+                    try
+                    {
+                        session = await mafAgent.DeserializeSessionAsync(saved.Value, cancellationToken: ct);
+                        threadNote = $"resumed:{threadKey}";
+                    }
+                    catch
+                    {
+                        session = await mafAgent.CreateSessionAsync(ct);
+                        threadNote = $"reset:{threadKey}";
+                    }
                 }
                 else
                 {
@@ -792,12 +803,15 @@ public sealed class OrgFabricEngine : IAsyncDisposable
                 }
             }
 
+            var runCt = copilotBudget is not null ? copilotBudgetCts.Token : ct;
             var response = session is not null
-                ? await mafAgent.RunAsync(userPrompt, session, cancellationToken: ct)
-                : await mafAgent.RunAsync(userPrompt, cancellationToken: ct);
+                ? await mafAgent.RunAsync(userPrompt, session, cancellationToken: runCt)
+                : await mafAgent.RunAsync(userPrompt, cancellationToken: runCt);
 
-            inTokens = (int)(response.Usage?.InputTokenCount ?? 0);
-            outTokens = (int)(response.Usage?.OutputTokenCount ?? 0);
+            inTokens = (int)(response.Usage?.InputTokenCount ?? copilotBudget?.InputTokens ?? 0);
+            outTokens = (int)(response.Usage?.OutputTokenCount ?? copilotBudget?.OutputTokens ?? 0);
+            if (copilotBudget?.ExceededReason is string exceededAfterRun)
+                harnessCeilReason = exceededAfterRun;
 
             if (threadKey is not null && session is not null)
             {
@@ -809,8 +823,18 @@ public sealed class OrgFabricEngine : IAsyncDisposable
         {
             harnessCeilReason = hex.Reason;
         }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested && copilotBudget?.ExceededReason is string exceededCancel)
+        {
+            harnessCeilReason = exceededCancel;
+            inTokens = (int)copilotBudget.InputTokens;
+            outTokens = (int)copilotBudget.OutputTokens;
+        }
         finally
         {
+            if (mafAgent is IAsyncDisposable asyncDisposableAgent)
+            {
+                try { await asyncDisposableAgent.DisposeAsync().ConfigureAwait(false); } catch { }
+            }
             threadLock?.Release();
         }
         sw.Stop();

@@ -12,7 +12,11 @@ public sealed record ModelTierEntry(
 public sealed record DecisionTierEntry(string Deployment, string Mode = "calibrated_logprobs", string Provider = "foundry");
 public sealed record MemoryBindingEntry(string Backend, string? Path = null, string? Deployment = null);
 public sealed record ThreadStoreBindingEntry(string Backend, string? Path = null);
-public sealed record CopilotBindingEntry(string? WorkingDirectory = null, string? GitHubToken = null, bool UseLoggedInUser = true);
+public sealed record CopilotBindingEntry(
+    string? WorkingDirectory = null,
+    string? GitHubToken = null,
+    bool UseLoggedInUser = true,
+    string? CliPath = null);
 public sealed record ToolBindingEntry(
     string Backend,
     string? Transport = null,
@@ -151,7 +155,8 @@ public static class OrgBindingsLoader
                 copilotBinding = new CopilotBindingEntry(
                     WorkingDirectory: currentProps.GetValueOrDefault("cwd"),
                     GitHubToken: currentProps.GetValueOrDefault("github_token"),
-                    UseLoggedInUser: useLoggedIn);
+                    UseLoggedInUser: useLoggedIn,
+                    CliPath: currentProps.GetValueOrDefault("cli_path"));
             }
             currentProps.Clear();
             currentRawProps.Clear();

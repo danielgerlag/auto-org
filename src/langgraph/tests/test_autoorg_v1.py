@@ -412,4 +412,85 @@ def test_deepagents_driver_enforces_capability_jail_and_budgets():
     )
     assert esc3 and "token budget=500" in reason3
 
+    # 4. Prior assistant history is NEVER duplicated on a turn with empty assistant text,
+    #    optional tool params work when omitted, and response_metadata token_usage fallback enforces max_tokens!
+    class _MetaAndEmptyTextModel(BaseChatModel):
+        mode: str = "empty_after_tool"
+        counter: list[int] = []
+
+        @property
+        def _llm_type(self) -> str:
+            return "fake-meta"
+
+        def bind_tools(self, tools, **kwargs):
+            return self.model_copy()
+
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            self.counter.append(1)
+            if self.mode == "resp_meta_budget":
+                msg = AIMessage(content="ok", response_metadata={"token_usage": {"prompt_tokens": 400, "completion_tokens": 250}})
+            elif len(self.counter) == 1:
+                # Omit optional `note` param!
+                msg = AIMessage(content="", tool_calls=[{"id": "t1", "name": "emit_Done_to_External", "args": {"id": "OPT-1"}}])
+            else:
+                msg = AIMessage(content="")
+            return ChatResult(generations=[ChatGeneration(message=msg)])
+
+    opt_schemas = [{
+        "name": "emit_Done_to_External",
+        "description": "Emit Done",
+        "parameters": {
+            "type": "object",
+            "properties": {"id": {"type": "string"}, "note": {"type": "string"}},
+            "required": ["id"],
+        },
+    }]
+    opt_emitted: list[dict] = []
+    esc4, _, _, last4 = run_deep_agent(
+        agent_name="ThreadWorker",
+        tier_cfg={"provider": "deepagents", "deployment": "fake"},
+        foundry_endpoint="",
+        instructions="Work",
+        prior_history=[{"role": "user", "content": "old q"}, {"role": "assistant", "content": "OLD_REPLY_DO_NOT_DUP"}],
+        user_prompt="new q",
+        tool_schemas=opt_schemas,
+        tool_handlers={"emit_Done_to_External": lambda a: (opt_emitted.append(a), "ok")[1]},
+        max_turns=4,
+        max_tokens=10_000,
+        model_override=_MetaAndEmptyTextModel(mode="empty_after_tool", counter=[]),
+    )
+    assert not esc4
+    assert opt_emitted == [{"id": "OPT-1", "note": None}]
+    assert last4 == ""
+
+    esc5, reason5, _, _ = run_deep_agent(
+        agent_name="MetaBudget",
+        tier_cfg={"provider": "deepagents", "deployment": "fake"},
+        foundry_endpoint="",
+        instructions="Work",
+        prior_history=[],
+        user_prompt="go",
+        tool_schemas=opt_schemas,
+        tool_handlers={"emit_Done_to_External": lambda a: "ok"},
+        max_turns=4,
+        max_tokens=500,
+        model_override=_MetaAndEmptyTextModel(mode="resp_meta_budget", counter=[]),
+    )
+    assert esc5 and "token budget=500" in reason5
+
+
+def test_engine_boots_without_foundry_endpoint_for_non_foundry_deepagents(tmp_path: Path):
+    from autoorg import AutoOrgLangGraphEngine
+
+    bpath = tmp_path / "aorg.anthropic.toml"
+    bpath.write_text(
+        '[models.tiers."support-llm"]\n'
+        'provider = "deepagents"\n'
+        'backend_provider = "anthropic"\n'
+        'deployment = "claude-sonnet-4-6"\n',
+        encoding="utf-8",
+    )
+    eng = AutoOrgLangGraphEngine(load_bundle(), bpath)
+    assert eng.openai_client is None
+
 

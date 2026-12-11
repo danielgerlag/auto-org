@@ -8,11 +8,52 @@ using Microsoft.Extensions.AI;
 namespace AutoOrg.Runtime.Foundry;
 
 /// <summary>
+/// Tracks live turn & token usage for a single Copilot SDK agent activation and cancels the run
+/// immediately if `.aorg` `max_turns` or `max_tokens` is exceeded.
+/// </summary>
+public sealed class CopilotSessionBudgetTracker(int maxTurns, int maxTotalTokens, CancellationTokenSource? cancelOnExceed = null)
+{
+    private int _turnsUsed;
+    private long _inputTokens;
+    private long _outputTokens;
+    private string? _exceededReason;
+
+    public int TurnsUsed => Volatile.Read(ref _turnsUsed);
+    public long InputTokens => Interlocked.Read(ref _inputTokens);
+    public long OutputTokens => Interlocked.Read(ref _outputTokens);
+    public long TotalTokens => InputTokens + OutputTokens;
+    public string? ExceededReason => Volatile.Read(ref _exceededReason);
+
+    internal void RecordTurnStart()
+    {
+        if (Interlocked.Increment(ref _turnsUsed) > maxTurns)
+            Trip($"exceeded hard max_turns={maxTurns}");
+    }
+
+    internal void RecordUsage(long inputDelta, long outputDelta)
+    {
+        if (inputDelta > 0) Interlocked.Add(ref _inputTokens, inputDelta);
+        if (outputDelta > 0) Interlocked.Add(ref _outputTokens, outputDelta);
+        var total = TotalTokens;
+        if (total > maxTotalTokens)
+            Trip($"exceeded hard token budget={maxTotalTokens} (used={total})");
+    }
+
+    private void Trip(string reason)
+    {
+        if (Interlocked.CompareExchange(ref _exceededReason, reason, null) is null)
+        {
+            try { cancelOnExceed?.Cancel(); } catch { }
+        }
+    }
+}
+
+/// <summary>
 /// Declarative GitHub Copilot SDK harness driver (`provider = "copilot_sdk"` in `[models.tiers.*]`).
 /// Enforces `.aorg` capability jailing at BOTH layers:
-///   1. `SessionConfig.AvailableTools` restricts the session to the agent's `.aorg`-bound `AIFunction`s (plus any explicit `allow_builtin_tools`).
+///   1. `SessionConfig.AvailableTools` restricts the session to the agent's `.aorg`-bound `AIFunctionDeclaration`s (plus expanded `allow_builtin_tools`).
 ///   2. `SessionConfig.OnPermissionRequest` fails closed on every unauthorized built-in shell/file/URL/MCP/custom tool call.
-///   3. `SessionHooks.OnPreToolUse` hard-stops runaway tool loops at `agent.MaxTurns`.
+///   3. `SessionConfig.OnEvent` + `SessionHooks.OnPreToolUse` hard-stop runaway tool/text loops at `agent.MaxTurns` and `agent.MaxTokens`.
 /// </summary>
 public sealed class CopilotSdkAgentHost : IAsyncDisposable
 {
@@ -27,20 +68,24 @@ public sealed class CopilotSdkAgentHost : IAsyncDisposable
         _baseDirectory = baseDirectory;
     }
 
-    public async Task<AIAgent> CreateAgentAsync(
+    public async Task<(AIAgent Agent, CopilotSessionBudgetTracker Budget)> CreateAgentAsync(
         AgentDecl agent,
         ModelTierBinding tierBinding,
         string instructions,
         IList<AITool> boundTools,
+        int maxTotalTokens,
+        CancellationTokenSource? cancelOnExceed = null,
         CancellationToken ct = default)
     {
         var client = await EnsureClientAsync(ct).ConfigureAwait(false);
-        var sessionConfig = BuildSessionConfig(agent, tierBinding, _binding, _baseDirectory, instructions, boundTools);
-        return client.AsAIAgent(
+        var budget = new CopilotSessionBudgetTracker(agent.MaxTurns, maxTotalTokens, cancelOnExceed);
+        var sessionConfig = BuildSessionConfig(agent, tierBinding, _binding, _baseDirectory, instructions, boundTools, budget);
+        var aiAgent = client.AsAIAgent(
             sessionConfig: sessionConfig,
             ownsClient: false,
             name: agent.Name,
             description: $"AutoOrg agent {agent.Name} (GitHub Copilot SDK)");
+        return (aiAgent, budget);
     }
 
     private async Task<CopilotClient> EnsureClientAsync(CancellationToken ct)
@@ -55,17 +100,28 @@ public sealed class CopilotSdkAgentHost : IAsyncDisposable
                 WorkingDirectory = McpToolAdapter.ResolveWorkingDir(_binding?.WorkingDirectory, _baseDirectory),
                 UseLoggedInUser = _binding?.UseLoggedInUser ?? true
             };
-            var bundledCli = FindBundledCopilotBinary();
-            if (bundledCli is not null)
-                opts.Connection = RuntimeConnection.ForStdio(bundledCli);
+            var cliPath = !string.IsNullOrWhiteSpace(_binding?.CliPath)
+                ? McpToolAdapter.ExpandPathTokens(_binding.CliPath, _baseDirectory)
+                : FindBundledCopilotBinary();
+            if (!string.IsNullOrWhiteSpace(cliPath))
+                opts.Connection = RuntimeConnection.ForStdio(cliPath);
             var token = _binding?.GitHubToken
                         ?? Environment.GetEnvironmentVariable("GITHUB_TOKEN")
                         ?? Environment.GetEnvironmentVariable("GH_TOKEN");
             if (!string.IsNullOrWhiteSpace(token))
                 opts.GitHubToken = token.Trim();
 
-            _client = new CopilotClient(opts);
-            await _client.StartAsync(ct).ConfigureAwait(false);
+            var candidate = new CopilotClient(opts);
+            try
+            {
+                await candidate.StartAsync(ct).ConfigureAwait(false);
+            }
+            catch
+            {
+                try { await candidate.DisposeAsync().ConfigureAwait(false); } catch { }
+                throw;
+            }
+            _client = candidate;
             return _client;
         }
         finally
@@ -74,15 +130,53 @@ public sealed class CopilotSdkAgentHost : IAsyncDisposable
         }
     }
 
-    private static string? FindBundledCopilotBinary()
+    internal static string? FindBundledCopilotBinary()
     {
         var exeName = OperatingSystem.IsWindows() ? "copilot.exe" : "copilot";
+        var arch = System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture;
         var rid = OperatingSystem.IsMacOS()
-            ? (System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture == System.Runtime.InteropServices.Architecture.Arm64 ? "osx-arm64" : "osx-x64")
-            : OperatingSystem.IsWindows() ? "win-x64"
-            : (System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture == System.Runtime.InteropServices.Architecture.Arm64 ? "linux-arm64" : "linux-x64");
+            ? (arch == System.Runtime.InteropServices.Architecture.Arm64 ? "osx-arm64" : "osx-x64")
+            : OperatingSystem.IsWindows()
+                ? (arch == System.Runtime.InteropServices.Architecture.Arm64 ? "win-arm64" : "win-x64")
+                : (arch == System.Runtime.InteropServices.Architecture.Arm64 ? "linux-arm64" : "linux-x64");
         var candidate = Path.Combine(AppContext.BaseDirectory, "runtimes", rid, "native", exeName);
         return File.Exists(candidate) ? candidate : null;
+    }
+
+    internal static HashSet<string> ExpandBuiltinToolAliases(IEnumerable<string>? rawAliases)
+    {
+        var expanded = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (rawAliases is null) return expanded;
+        foreach (var raw in rawAliases)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) continue;
+            var key = raw.Trim();
+            expanded.Add(key);
+            switch (key.ToLowerInvariant())
+            {
+                case "shell":
+                case "bash":
+                    foreach (var n in new[] { "shell", "bash", "powershell", "read_bash", "write_bash", "stop_bash" })
+                        expanded.Add(n);
+                    break;
+                case "read":
+                case "view":
+                    foreach (var n in new[] { "read", "view", "glob", "grep" })
+                        expanded.Add(n);
+                    break;
+                case "write":
+                case "edit":
+                    foreach (var n in new[] { "write", "edit", "create" })
+                        expanded.Add(n);
+                    break;
+                case "url":
+                case "web_fetch":
+                    foreach (var n in new[] { "url", "web_fetch", "web_search" })
+                        expanded.Add(n);
+                    break;
+            }
+        }
+        return expanded;
     }
 
     /// <summary>
@@ -95,13 +189,13 @@ public sealed class CopilotSdkAgentHost : IAsyncDisposable
         CopilotBindingEntry? copilotBinding,
         string? baseDirectory,
         string instructions,
-        IList<AITool> boundTools)
+        IList<AITool> boundTools,
+        CopilotSessionBudgetTracker? budget = null)
     {
+        var tracker = budget ?? new CopilotSessionBudgetTracker(agent.MaxTurns, agent.MaxTokens ?? 250_000);
         var aiFunctions = boundTools.OfType<AIFunctionDeclaration>().ToList();
         var allowedCustomToolNames = new HashSet<string>(aiFunctions.Select(f => f.Name), StringComparer.Ordinal);
-        var allowedBuiltinTools = new HashSet<string>(
-            tierBinding.AllowBuiltinTools ?? [],
-            StringComparer.OrdinalIgnoreCase);
+        var allowedBuiltinTools = ExpandBuiltinToolAliases(tierBinding.AllowBuiltinTools);
 
         var availableTools = new List<string>(allowedCustomToolNames);
         foreach (var b in allowedBuiltinTools)
@@ -110,8 +204,6 @@ public sealed class CopilotSdkAgentHost : IAsyncDisposable
         var sysMode = string.Equals(tierBinding.SystemMessageMode, "append", StringComparison.OrdinalIgnoreCase)
             ? SystemMessageMode.Append
             : SystemMessageMode.Replace;
-
-        int turnsUsed = 0;
 
         var cfg = new SessionConfig
         {
@@ -129,11 +221,20 @@ public sealed class CopilotSdkAgentHost : IAsyncDisposable
             OnEvent = ev =>
             {
                 if (ev is AssistantTurnStartEvent)
-                    Interlocked.Increment(ref turnsUsed);
+                {
+                    tracker.RecordTurnStart();
+                }
+                else if (ev is AssistantUsageEvent usage && usage.Data is not null)
+                {
+                    tracker.RecordUsage((long)(usage.Data.InputTokens ?? 0), (long)(usage.Data.OutputTokens ?? 0));
+                }
             },
             OnPermissionRequest = (req, _) =>
             {
 #pragma warning disable GHCP001
+                if (tracker.ExceededReason is string exceeded)
+                    return Task.FromResult(PermissionDecision.Reject($"AutoOrg harness ceiling: {exceeded}"));
+
                 if (req is PermissionRequestCustomTool custom)
                 {
                     return Task.FromResult(allowedCustomToolNames.Contains(custom.ToolName)
@@ -171,14 +272,12 @@ public sealed class CopilotSdkAgentHost : IAsyncDisposable
                         });
                     }
 
-                    // Match Foundry's `OrgHarnessEnforcingChatClient`: enforce hard LLM turn ceiling (`max_turns`),
-                    // allowing parallel tool calls within a single turn!
-                    if (Volatile.Read(ref turnsUsed) > agent.MaxTurns)
+                    if (tracker.ExceededReason is string exceeded)
                     {
                         return Task.FromResult<PreToolUseHookOutput?>(new PreToolUseHookOutput
                         {
                             PermissionDecision = "deny",
-                            PermissionDecisionReason = $"Exceeded hard .aorg max_turns={agent.MaxTurns} on agent '{agent.Name}'."
+                            PermissionDecisionReason = $"Exceeded hard .aorg harness ceiling on agent '{agent.Name}': {exceeded}."
                         });
                     }
 

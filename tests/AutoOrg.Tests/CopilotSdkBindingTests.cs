@@ -127,7 +127,28 @@ public sealed class CopilotSdkBindingTests
             Endpoint: "",
             ModelTiers: new Dictionary<string, ModelTierBinding> { ["coder"] = tier },
             DecisionTiers: new Dictionary<string, DecisionTierBinding>());
-        var engine = new OrgFabricEngine(bundle, ProofPolicy.UnsafeUnverified, runtimeCfg, [], new AutoApproveHumanHandler());
+        await using var engine = new OrgFabricEngine(bundle, ProofPolicy.UnsafeUnverified, runtimeCfg, [], new AutoApproveHumanHandler());
         Assert.NotNull(engine.ActiveBundle);
+
+        // 3. Token budget (max_tokens) cancels runaway session immediately via AssistantUsageEvent!
+        using var cancelCts = new CancellationTokenSource();
+        var tokenTracker = new CopilotSessionBudgetTracker(maxTurns: 10, maxTotalTokens: 1_000, cancelOnExceed: cancelCts);
+        var cfgTok = CopilotSdkAgentHost.BuildSessionConfig(agent, tier, null, Path.GetTempPath(), "STRICT", [emitTool], tokenTracker);
+        cfgTok.OnEvent!(new AssistantUsageEvent { Data = new AssistantUsageData { Model = "claude-sonnet-5", InputTokens = 700, OutputTokens = 400 } });
+        Assert.True(cancelCts.IsCancellationRequested);
+        Assert.Contains("token budget=1000", tokenTracker.ExceededReason);
+        var denyAfterTok = await cfgTok.Hooks!.OnPreToolUse!(new PreToolUseHookInput { ToolName = "emit_Done_to_External" }, new HookInvocation { SessionId = "s1" });
+        Assert.Equal("deny", denyAfterTok!.PermissionDecision);
+
+        // 4. allow_builtin_tools aliases ("read", "shell") expand consistently across AvailableTools, OnPermissionRequest & OnPreToolUse!
+        var tierWithRead = new ModelTierBinding("claude-sonnet-5", Provider: "copilot_sdk", AllowBuiltinTools: ["read", "shell"]);
+        var cfgRead = CopilotSdkAgentHost.BuildSessionConfig(agent, tierWithRead, null, Path.GetTempPath(), "STRICT", [emitTool]);
+        Assert.Contains("view", cfgRead.AvailableTools!);
+        Assert.Contains("bash", cfgRead.AvailableTools!);
+        Assert.DoesNotContain("edit", cfgRead.AvailableTools!);
+        var allowView = await cfgRead.Hooks!.OnPreToolUse!(new PreToolUseHookInput { ToolName = "view" }, new HookInvocation { SessionId = "s1" });
+        var denyEdit = await cfgRead.Hooks!.OnPreToolUse!(new PreToolUseHookInput { ToolName = "edit" }, new HookInvocation { SessionId = "s1" });
+        Assert.Equal("allow", allowView!.PermissionDecision);
+        Assert.Equal("deny", denyEdit!.PermissionDecision);
     }
 }

@@ -59,10 +59,12 @@ class AutoOrgLangGraphEngine:
         base_dir = bpath.parent
 
         endpoint = os.environ.get("FOUNDRY_ENDPOINT") or self.bindings.get("foundry", {}).get("endpoint", "")
-        self.openai_client = create_foundry_openai_client(endpoint)
+        self.openai_client = create_foundry_openai_client(endpoint) if endpoint else None
 
         def embed_factory(deployment: str):
             def _embed(text: str) -> list[float] | None:
+                if self.openai_client is None:
+                    return None
                 try:
                     r = self.openai_client.embeddings.create(model=deployment, input=text)
                     return list(r.data[0].embedding)
