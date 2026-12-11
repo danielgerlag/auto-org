@@ -56,7 +56,7 @@ done = graph.invoke(Command(resume={"approved": True, "principal": "manager@exam
 
 ## Real-Time Interactive Network Visualizer (`AutoOrg.Visualizer`)
 
-Launch for any `.aorg` file via `aorg viz <spec.aorg>` or an example's `-- --serve`:
+Launch for any `.aorg` file via `aorg viz <spec.aorg> [--bindings <file>] [--mock-tools]`:
 - **Auto-Derived SVG Network**: Renders lanes for `World`, `Judges & Decisions`, `Deterministic Actors`, `AI Agents`, and `Roles · Tools · Memory` with drag/pan/zoom.
 - **Live SSE Telemetry (`GET /api/stream`)**: Animates flying message/tool/memory orbs in real time, tracks per-agent thinking timers, and inspects keyed actor states & quarantined memory proposals.
 - **In-Browser Human Governance**: Pause live on `role` gates (`Manager`, `TechLead`), inspect the pinned artifact hash, and click **Approve** or **Reject** to resume execution.

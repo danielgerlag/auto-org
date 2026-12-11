@@ -1,7 +1,6 @@
-﻿using AutoOrg.Core;
+using AutoOrg.Core;
 using AutoOrg.Runtime.Foundry;
 using AutoOrg.Verify;
-using AutoOrg.Visualizer;
 using MemoryCompartments.Contracts;
 
 var dir = File.Exists(Path.Combine(Directory.GetCurrentDirectory(), "memory-demo.aorg"))
@@ -25,8 +24,7 @@ var bundle = OrgBundle.Build(spec, aorgSource, new ProofAttestation(
 
 // 2. Load declarative `bindings/aorg.dev.toml` -> wires ALL 7 concrete memory backends automatically!
 var foundry = FoundryRuntimeConfig.FromBindingsFile(Path.Combine(dir, "bindings", "aorg.dev.toml"), spec);
-var broker = new InteractiveApprovalBroker(interactiveByDefault: true);
-var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, foundry, [], broker);
+var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, foundry, [], new AutoApproveHumanHandler());
 
 Console.WriteLine($"Verified `{spec.Name}` ({proof.ExploredStates} states, {proof.ElapsedMs}ms)");
 Console.WriteLine("Concrete Memory Bindings Loaded:");
@@ -45,22 +43,6 @@ engine.Memory.SeedCanonical(MemoryCompartmentsNames.Memories.IncidentKnowledge,
     "Past Outage INC-2026-14: Clock skew between edge nodes rejected valid JWTs; fixed via NTP sync.");
 engine.Memory.SeedCanonical(MemoryCompartmentsNames.Memories.ThreatIntelVault,
     "RESTRICTED IOC-774: Active credential-stuffing botnet targeting /v1/token endpoints using spoofed X-Forwarded-For headers.");
-
-// Optional interactive browser visualizer (`--serve`)
-if (args.Any(a => a is "--serve" or "--ui"))
-{
-    var app = AutoOrgVisualizerHost.BuildApp(new VisualizerOptions(
-        spec, aorgSource, TlaEmitter.EmitTlaModule(spec, spec.Verifications[0]), proof, null, engine, foundry, broker,
-        [
-            new("EXPLOIT", "Auth Token Stuffing Alert", "Hits TriageAgent -> SecurityAgent (Restricted Vault) -> Hash-Chained AuditLog",
-                "Monitoring", MemoryCompartmentsNames.Actors.IncidentGateActor, nameof(AlertEvent),
-                new Dictionary<string, object?> { ["service"] = "auth-gateway", ["summary"] = "Spike in 401 token failures with spoofed X-Forwarded-For headers" })
-        ],
-        Port: 5182));
-    Console.WriteLine("\nVisualizer running at http://127.0.0.1:5182 (Ctrl+C to stop)");
-    await app.RunAsync();
-    return;
-}
 
 // 4. Run live multi-agent incident across Foundry (`gpt-5.4-mini` + `text-embedding-3-small` vectors)
 Console.WriteLine("\n--- Dispatching AlertEvent INC-901 (Auth Token Abuse) ---");

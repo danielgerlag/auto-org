@@ -4,7 +4,6 @@
     <ProjectReference Include="..\..\..\src\core\AutoOrg.Core\AutoOrg.Core.csproj" />
     <ProjectReference Include="..\..\..\src\core\AutoOrg.Verify\AutoOrg.Verify.csproj" />
     <ProjectReference Include="..\..\..\src\maf\AutoOrg.Runtime.Foundry\AutoOrg.Runtime.Foundry.csproj" />
-    <ProjectReference Include="..\..\..\src\core\AutoOrg.Visualizer\AutoOrg.Visualizer.csproj" />
     <ProjectReference Include="..\..\..\src\maf\AutoOrg.Contracts.Generator\AutoOrg.Contracts.Generator.csproj"
                       OutputItemType="Analyzer"
                       ReferenceOutputAssembly="false" />

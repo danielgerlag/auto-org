@@ -24,7 +24,8 @@ public sealed record VisualizerOptions(
     FoundryRuntimeConfig FoundryConfig,
     InteractiveApprovalBroker ApprovalBroker,
     IReadOnlyList<VisualizerScenario> PresetScenarios,
-    int Port = 5179);
+    int Port = 5179,
+    Func<string, Dictionary<string, object?>, CancellationToken, Task<Dictionary<string, object?>>>? PrepareInboundPayload = null);
 
 public static class AutoOrgVisualizerHost
 {
@@ -154,10 +155,15 @@ public static class AutoOrgVisualizerHost
                     };
                 }
             }
+            if (options.PrepareInboundPayload is not null)
+                payload = await options.PrepareInboundPayload(msgType, payload, stoppingToken);
+
             var mdecl = options.Spec.Messages.FirstOrDefault(m => m.Name == msgType);
             var idField = mdecl?.Fields.FirstOrDefault(f => f.TypeName == "Id")?.Name;
             if (idField is not null && (!payload.ContainsKey(idField) || string.IsNullOrWhiteSpace(payload[idField]?.ToString())))
                 payload[idField] = corrId;
+            else if (idField is not null && payload[idField]?.ToString() is { Length: > 0 } hydratedId)
+                corrId = hydratedId;
 
             BroadcastSse("run_started", new { correlationId = corrId, msgType, target });
 

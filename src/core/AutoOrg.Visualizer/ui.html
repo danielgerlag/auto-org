@@ -672,7 +672,8 @@
         const nonIdFields = (entry.fields || []).filter(f => f.typeName !== 'Id');
         const strField = nonIdFields.find(f => f.typeName === 'Str');
         const intField = nonIdFields.find(f => f.typeName === 'Int');
-        if (strField) payload[strField.name] = text;
+        if (intField && /^#?\d+$/.test(text)) payload[intField.name] = Number(text.replace(/^#/, ''));
+        else if (strField) payload[strField.name] = text;
         else if (intField && !Number.isNaN(Number(text))) payload[intField.name] = Number(text);
         else if (nonIdFields.length > 0) payload[nonIdFields[0].name] = text;
       }

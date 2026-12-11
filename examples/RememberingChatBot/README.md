@@ -17,8 +17,9 @@ src/langgraph/.venv/bin/python examples/RememberingChatBot/langgraph/app.py
 dotnet run --project examples/RememberingChatBot/maf -- --demo
 src/langgraph/.venv/bin/python examples/RememberingChatBot/langgraph/app.py --demo
 
-# Live network topology visualizer (http://127.0.0.1:5183)
-dotnet run --project examples/RememberingChatBot/maf -- --viz
+# Interactive topology visualizer via `aorg viz` (http://127.0.0.1:5183)
+dotnet run --project src/core/AutoOrg.Cli -- viz examples/RememberingChatBot/chatbot.aorg \
+  --bindings examples/RememberingChatBot/bindings/aorg.dev.toml --mock-tools --port 5183
 ```
 
 ## Deploy to Azure Container Apps

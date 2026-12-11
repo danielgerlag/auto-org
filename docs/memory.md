@@ -71,8 +71,9 @@ path = "../data/threads"
 # MAF (.NET 10) — runs TriageAgent + SecurityAgent live on Foundry with real embeddings, artifacts, private JSON KVs & hash-chained audit log
 dotnet run --project examples/MemoryCompartments/maf
 
-# Or watch memory reads, writes, and quarantined proposals live in the visualizer (http://127.0.0.1:5182)
-dotnet run --project examples/MemoryCompartments/maf -- --serve
+# Or watch memory reads, writes, and quarantined proposals live in `aorg viz` (http://127.0.0.1:5182)
+dotnet run --project src/core/AutoOrg.Cli -- viz examples/MemoryCompartments/memory-demo.aorg \
+  --bindings examples/MemoryCompartments/bindings/aorg.dev.toml --mock-tools --port 5182
 
 # LangGraph (Python 3.12)
 src/langgraph/.venv/bin/python examples/MemoryCompartments/langgraph/app.py

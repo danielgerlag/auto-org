@@ -50,16 +50,22 @@ Instead of brittle full-code transpilation, `auto-org` separates law, contracts,
 
 ## Explore the Documentation
 
-- **[Getting Started](./getting-started.md)** — Verify, build, and run `SimpleSupportDesk` in 5 minutes (with the live interactive SVG visualizer).
-- **[Chatbot Web App Tutorial](./chatbot-tutorial.md)** — Minimal-boilerplate walkthrough to build, run, and deploy `RememberingChatBot` to Azure Container Apps on MAF or LangGraph.
+### Start
+- **[Getting Started](./getting-started.md)** — Verify, build, and visualize `SimpleSupportDesk` in 5 minutes.
 - **[Progressive Examples](./examples.md)** — 10-level learning curve from a 40-line zero-LLM actor to a multi-model software factory.
+
+### Tutorials
+- **[Remembering Chatbot Web App](./chatbot-tutorial.md)** — Minimal-boilerplate walkthrough to build, run, and deploy a cross-session chatbot to Azure Container Apps on MAF or LangGraph.
+- **[GitHub Software Factory](./github-factory-tutorial.md)** — Connect `.aorg` to a real GitHub repo, map tools 1:1 in MAF and LangGraph, and open formally verified PRs.
+- **[MAF (`.NET 10`) Integration](./maf-guide.md)** — Wiring Plane 2 Roslyn tools, `extern fn`, human approvals, ASP.NET Core ingress/egress, and Orleans hosting.
+- **[LangGraph (`Python 3.12`) Integration](./langgraph-guide.md)** — Building `OrgBundle`s + `contracts.py`, wiring Python tools, FastAPI async `interrupt()` approvals, and memory inspection.
+- **[Deploying to Azure](./deploy-azure.md)** — Azure Container Apps / Orleans & LangGraph reference architecture, Managed Identity setup, Azure memory plane mappings, and CI verification gates.
+
+### Core Concepts & Reference
 - **[Language Reference](./language.md)** — Complete `.aorg` syntax for judges, decisions, agents, actors, roles, memories, policies, and verification.
 - **[Three-Plane Architecture](./architecture.md)** — How `OrgBundle`, `OrgStepKernel`, two-phase Outbox, and optional zero-logic contracts fit together.
 - **[Memory & Concrete Bindings](./memory.md)** — Private agent memory, compartmentalized `memory_group`s, `propose` quarantine, and concrete disk/vector/hash-log bindings.
 - **[Formal Verification](./verification.md)** — Continuous `tunable` interval/Z3 proofs, demonic-agent BFS model checking, TLA+ export, and cross-language conformance.
-- **[Foundry, Orleans & LangGraph Runtimes](./runtimes.md)** — How the exact same `OrgBundle` runs natively across `.NET 10` and `Python 3.12`.
-- **[MAF (`.NET 10`) Integration Guide](./maf-guide.md)** — Tutorial for wiring Plane 2 Roslyn tools, `extern fn`, human approvals, ASP.NET Core ingress/egress, and Orleans hosting.
-- **[LangGraph (`Python 3.12`) Integration Guide](./langgraph-guide.md)** — Tutorial for building `OrgBundle`s + `contracts.py`, wiring Python tools, FastAPI async `interrupt()` approvals, and memory inspection.
-- **[Deploying to Azure](./deploy-azure.md)** — Azure Container Apps / Orleans & LangGraph reference architecture, Managed Identity setup, Azure memory plane mappings, and CI verification gates.
+- **[Runtimes Overview](./runtimes.md)** — How the exact same `OrgBundle` runs natively across `.NET 10` and `Python 3.12`.
 - **[CLI & Authoring Skills](./cli.md)** — `aorg` CLI commands plus `auto-org-author` and `auto-org-implement` skills.
 - **[Roadmap](./roadmap.md)** — Shipped v1.0 baseline and upcoming v1.1–v3.0 milestones.

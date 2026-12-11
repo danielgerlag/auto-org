@@ -58,6 +58,38 @@ public interface IHumanApprovalHandler
     Task<HumanApprovalDecision> RequestApprovalAsync(HumanApprovalRequest request, CancellationToken ct = default);
 }
 
+public sealed class AutoApproveHumanHandler(string principal = "auto-approver@local") : IHumanApprovalHandler
+{
+    public Task<HumanApprovalDecision> RequestApprovalAsync(HumanApprovalRequest request, CancellationToken ct = default)
+        => Task.FromResult(new HumanApprovalDecision(true, principal, $"Auto-approved {request.RoleName} for {request.CorrelationId}"));
+}
+
+public sealed record OrgPayloadPreset(
+    string Id,
+    string Title,
+    string Description,
+    string ExternalSender,
+    string TargetActor,
+    string MsgType,
+    Dictionary<string, object?> Payload);
+
+/// <summary>
+/// Generic Plane 3 plugin discovered by `aorg viz --tools-assembly &lt;path.dll&gt;` and `aorg run --tools-assembly &lt;path.dll&gt;`.
+/// Keeps CLI/visualizer plumbing completely out of example entrypoints (`Program.cs`).
+/// </summary>
+public interface IOrgToolModule
+{
+    IReadOnlyList<IOrgToolAdapter> CreateTools(IReadOnlyDictionary<string, string> options);
+    IOrgExternDispatcher? CreateExterns(IReadOnlyDictionary<string, string> options) => null;
+    IHumanApprovalHandler? CreateApprovalHandler(IReadOnlyDictionary<string, string> options) => null;
+    IReadOnlyList<OrgPayloadPreset> GetPresets(IReadOnlyDictionary<string, string> options) => [];
+    Task<Dictionary<string, object?>> PrepareInboundPayloadAsync(
+        string msgType,
+        Dictionary<string, object?> payload,
+        IReadOnlyDictionary<string, string> options,
+        CancellationToken ct = default) => Task.FromResult(payload);
+}
+
 public sealed record FlightEvent(
     DateTimeOffset Timestamp,
     string CorrelationId,

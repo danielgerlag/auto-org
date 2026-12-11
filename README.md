@@ -39,25 +39,28 @@ Every runnable example shares the same `.aorg` law and `bindings/aorg.dev.toml` 
 
 ```bash
 # 1. SimpleSupportDesk (1 actor, 1 agent, 1 judge, 2 decisions, 1 human role, 1 tool)
-dotnet run --project examples/SimpleSupportDesk/maf -- --serve  # MAF (.NET) + UI at http://127.0.0.1:5180
-dotnet run --project examples/SimpleSupportDesk/maf             # MAF (.NET) 3-scenario CLI run
+dotnet run --project examples/SimpleSupportDesk/maf
 src/langgraph/.venv/bin/python examples/SimpleSupportDesk/langgraph/app.py
 
-# 2. RememberingChatBot (cross-session JSON KV + Foundry vector memory + disk-persisted threads)
-dotnet run --project examples/RememberingChatBot/maf -- --demo  # MAF (.NET) automated demo (omit --demo to chat)
-src/langgraph/.venv/bin/python examples/RememberingChatBot/langgraph/app.py --demo
+# 2. RememberingChatBot (Web UI at http://localhost:8080, cross-session JSON KV + Foundry vectors + threads)
+dotnet run --project examples/RememberingChatBot/maf
+src/langgraph/.venv/bin/python examples/RememberingChatBot/langgraph/app.py
 
 # 3. MemoryCompartments (private_memory, overlapping groups, Restricted wall, SHA-256 hash-chained log)
-dotnet run --project examples/MemoryCompartments/maf            # MAF (.NET)
+dotnet run --project examples/MemoryCompartments/maf
 src/langgraph/.venv/bin/python examples/MemoryCompartments/langgraph/app.py
 
 # 4. MiniSoftwareFactory (gpt-6.2-sol Responses API + DeepSeek-V4-Flash + real .NET 10 CI + TechLead gate)
-dotnet run --project examples/MiniSoftwareFactory/maf -- --serve # MAF (.NET) + UI at http://127.0.0.1:5179
+dotnet run --project examples/MiniSoftwareFactory/maf
 src/langgraph/.venv/bin/python examples/MiniSoftwareFactory/langgraph/app.py
 
-# 5. SocialGraph (4 persona agents chatting randomly across an interactive live SVG social graph)
-dotnet run --project examples/SocialGraph/maf                    # MAF (.NET) Web UI at http://localhost:8082
+# 5. SocialGraph (Web UI at http://localhost:8082 — 4 persona agents chatting randomly across an SVG graph)
+dotnet run --project examples/SocialGraph/maf
 src/langgraph/.venv/bin/python examples/SocialGraph/langgraph/app.py
+
+# 6. GitHubSoftwareFactory (real GitHub repo issue triage -> BugFixer/FeatureBuilder -> unittest -> DeepSeek review -> PR!)
+dotnet run --project examples/GitHubSoftwareFactory/maf -- --repo danielgerlag/auto-org-factory-demo --issue 1
+src/langgraph/.venv/bin/python examples/GitHubSoftwareFactory/langgraph/app.py --repo danielgerlag/auto-org-factory-demo --issue 2 --issue 3
 ```
 
 ### 3. Run All `.NET` and `Python / LangGraph / Z3` Verification Tests

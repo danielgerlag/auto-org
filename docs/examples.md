@@ -16,9 +16,9 @@ Each example adds **1–2 new `.aorg` concepts** on top of the previous level. E
 | **05** | `examples/learning-curve/05-concurrency-and-extern.aorg` | Parallel actor fan-out, `stash_until`, `extern fn ... ensures` postcondition rollback, `temporal` liveness proof | `aorg verify examples/learning-curve/05-concurrency-and-extern.aorg` |
 | **06** | `examples/learning-curve/06-multi-agent-decisions.aorg` | `by utility` scoring, `table(collect)`, `by protocol(daci)` multi-role quorum, `Restricted` memory taint wall | `aorg verify examples/learning-curve/06-multi-agent-decisions.aorg` |
 | **07** | `examples/RememberingChatBot` | Usable interactive cross-session chatbot app: `UserFacts` (`json_kv`) + `EpisodicMemory` (Foundry `text-embedding-3-small` vectors) + secret/injection `judge` + `OnExternalOutput` egress | `dotnet run --project examples/RememberingChatBot/maf` |
-| **08** | `examples/SimpleSupportDesk` | Full runnable app (`.NET 10` + Foundry + Roslyn Plane 2 contracts + `bindings/aorg.dev.toml` + live interactive visualizer + Python/LangGraph) | `dotnet run --project examples/SimpleSupportDesk/maf -- --serve` |
+| **08** | `examples/SimpleSupportDesk` | Full runnable app (`.NET 10` + Foundry + Roslyn Plane 2 contracts + `bindings/aorg.dev.toml` + Python/LangGraph) | `dotnet run --project examples/SimpleSupportDesk/maf` |
 | **09** | `examples/MemoryCompartments` | Multi-agent memory isolation (`private_memory`, overlapping `memory_group`s, `Restricted` Chinese wall, SHA-256 artifacts & hash-chained JSONL) | `dotnet run --project examples/MemoryCompartments/maf` |
-| **10** | `examples/MiniSoftwareFactory` | Multi-vendor adversarial agents (`gpt-6.2-sol` + `DeepSeek-V4-Flash`), real `.NET 10` sandbox CI, hash-pinned `TechLead` gate, seeded TOCTOU bug demo | `dotnet run --project examples/MiniSoftwareFactory/maf -- --serve` |
+| **10** | `examples/MiniSoftwareFactory` | Multi-vendor adversarial agents (`gpt-6.2-sol` + `DeepSeek-V4-Flash`), real `.NET 10` sandbox CI, hash-pinned `TechLead` gate, seeded TOCTOU bug demo | `dotnet run --project examples/MiniSoftwareFactory/maf` |
 
 ---
 
@@ -76,11 +76,12 @@ Every runnable example ships side-by-side **Microsoft Agent Framework (`.NET 10`
 
 | Example | MAF (`.NET 10`) | LangGraph (`Python 3.12`) |
 | :--- | :--- | :--- |
-| **SimpleSupportDesk** | `dotnet run --project examples/SimpleSupportDesk/maf` (or `-- --serve`) | `src/langgraph/.venv/bin/python examples/SimpleSupportDesk/langgraph/app.py` |
+| **SimpleSupportDesk** | `dotnet run --project examples/SimpleSupportDesk/maf` | `src/langgraph/.venv/bin/python examples/SimpleSupportDesk/langgraph/app.py` |
 | **RememberingChatBot** | `dotnet run --project examples/RememberingChatBot/maf` (Web UI on `:8080`, or `-- --demo`) | `src/langgraph/.venv/bin/python examples/RememberingChatBot/langgraph/app.py` (or `--demo`) |
 | **SocialGraph** | `dotnet run --project examples/SocialGraph/maf` (Live SVG Web UI on `:8082`, or `-- --demo`) | `src/langgraph/.venv/bin/python examples/SocialGraph/langgraph/app.py` (or `--demo`) |
 | **MemoryCompartments** | `dotnet run --project examples/MemoryCompartments/maf` | `src/langgraph/.venv/bin/python examples/MemoryCompartments/langgraph/app.py` |
-| **MiniSoftwareFactory** | `dotnet run --project examples/MiniSoftwareFactory/maf` (or `-- --serve`) | `src/langgraph/.venv/bin/python examples/MiniSoftwareFactory/langgraph/app.py` |
+| **MiniSoftwareFactory** | `dotnet run --project examples/MiniSoftwareFactory/maf` | `src/langgraph/.venv/bin/python examples/MiniSoftwareFactory/langgraph/app.py` |
+| **GitHubSoftwareFactory** | `dotnet run --project examples/GitHubSoftwareFactory/maf -- --repo owner/repo --issue 1` | `src/langgraph/.venv/bin/python examples/GitHubSoftwareFactory/langgraph/app.py --repo owner/repo --issue 2` |
 
 ### Run or Visualize Any Level Instantly (Zero C# Boilerplate!)
 

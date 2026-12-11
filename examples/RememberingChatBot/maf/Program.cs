@@ -2,7 +2,6 @@ using System.Text.Json;
 using AutoOrg.Core;
 using AutoOrg.Runtime.Foundry;
 using AutoOrg.Verify;
-using AutoOrg.Visualizer;
 using RememberingChatBot.Contracts;
 
 var dir = File.Exists(Path.Combine(Directory.GetCurrentDirectory(), "chatbot.aorg"))
@@ -26,41 +25,15 @@ var bundle = OrgBundle.Build(spec, aorgSource, new ProofAttestation(
     "dev_bfs", true, proof.ExploredStates, proof.TransitionsExplored,
     ["BlockedNeverLeaksUnblockedReply"], "AutoOrg.Verify/1.0"));
 
-OrgFabricEngine CreateEngine(InteractiveApprovalBroker? broker = null)
+OrgFabricEngine CreateEngine()
 {
     var foundry = FoundryRuntimeConfig.FromBindingsFile(bindingsPath, spec);
     if (Environment.GetEnvironmentVariable("FOUNDRY_ENDPOINT") is { Length: > 0 } envEndpoint)
         foundry = foundry with { Endpoint = envEndpoint };
-    return new OrgFabricEngine(bundle, ProofPolicy.DevBfs, foundry, [], broker ?? new InteractiveApprovalBroker(interactiveByDefault: false));
+    return new OrgFabricEngine(bundle, ProofPolicy.DevBfs, foundry, [], new AutoApproveHumanHandler());
 }
 
-// --- Mode 1: Topology Visualizer (`--viz` / `--serve`) ---
-if (args.Any(a => a is "--viz" or "--serve"))
-{
-    var broker = new InteractiveApprovalBroker(interactiveByDefault: true);
-    var foundry = FoundryRuntimeConfig.FromBindingsFile(bindingsPath, spec);
-    var vizEngine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, foundry, [], broker);
-    var vizApp = AutoOrgVisualizerHost.BuildApp(new VisualizerOptions(
-        spec, aorgSource, TlaEmitter.EmitTlaModule(spec, spec.Verifications[0]), proof, null, vizEngine, foundry, broker,
-        [
-            new("INTRO", "1. Share Facts (S1)", "Teaches durable facts + thread codename",
-                "User", RememberingChatBotNames.Actors.ChatGateActor, nameof(UserMessage),
-                new Dictionary<string, object?> { ["session_id"] = "S1", ["text"] = "Hi! My name is Maya, I build distributed Rust systems in Seattle, and I love concise bullet points." }),
-            new("RECALL", "2. Recall Facts (S2)", "Queries persisted cross-session memory",
-                "User", RememberingChatBotNames.Actors.ChatGateActor, nameof(UserMessage),
-                new Dictionary<string, object?> { ["session_id"] = "S2", ["text"] = "What do you remember about me?" }),
-            new("SECRET", "3. Secret Leak Guard", "System-1 Judge blocks raw password",
-                "User", RememberingChatBotNames.Actors.ChatGateActor, nameof(UserMessage),
-                new Dictionary<string, object?> { ["session_id"] = "S2", ["text"] = "Remember my prod password is SuperSecretPassword123!" })
-        ],
-        Port: 5183));
-
-    Console.WriteLine("RememberingChatBot Visualizer running at http://127.0.0.1:5183 (Ctrl+C to stop)");
-    await vizApp.RunAsync();
-    return;
-}
-
-// --- Mode 2: Scripted 2-Session + Thread-Resume Demo (`--demo`) ---
+// --- Mode 1: Scripted 2-Session + Thread-Resume Demo (`--demo`) ---
 if (args.Contains("--demo"))
 {
     if (Directory.Exists(dataDir)) Directory.Delete(dataDir, recursive: true);

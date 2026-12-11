@@ -53,10 +53,13 @@ var engine = new OrgFabricEngine(
 ## Run It
 
 ```bash
-# MAF (.NET 10) — interactive visual network (http://127.0.0.1:5180) or headless 3-scenario run
-dotnet run --project examples/SimpleSupportDesk/maf -- --serve
+# MAF (.NET 10) — 3-scenario live Foundry run (Injection, $40 AutoPay, $250 Manager Gate)
 dotnet run --project examples/SimpleSupportDesk/maf
 
 # LangGraph (Python 3.12) — runs the exact same verified OrgBundle & bindings/aorg.dev.toml
 src/langgraph/.venv/bin/python examples/SimpleSupportDesk/langgraph/app.py
+
+# Interactive browser visualizer via `aorg viz` (http://127.0.0.1:5180)
+dotnet run --project src/core/AutoOrg.Cli -- viz examples/SimpleSupportDesk/desk.aorg \
+  --bindings examples/SimpleSupportDesk/bindings/aorg.dev.toml --mock-tools --port 5180
 ```

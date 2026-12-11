@@ -66,7 +66,8 @@ dotnet run --project src/core/AutoOrg.Cli -- build examples/SimpleSupportDesk/de
 ## 3. Launch the Real-Time Interactive Network Visualizer
 
 ```bash
-dotnet run --project examples/SimpleSupportDesk/maf -- --serve
+dotnet run --project src/core/AutoOrg.Cli -- viz examples/SimpleSupportDesk/desk.aorg \
+  --bindings examples/SimpleSupportDesk/bindings/aorg.dev.toml --mock-tools --port 5180
 ```
 
 Open **`http://127.0.0.1:5180`** in your browser:

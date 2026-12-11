@@ -136,17 +136,30 @@ class FoundryJudgeDriver:
             else:
                 raise ValueError(f"Unsupported question kind {qkind}")
 
-            resp = self._client.chat.completions.create(
-                model=deployment,
-                messages=[
-                    {"role": "system", "content": sys_prompt},
-                    {"role": "user", "content": f"<EVIDENCE>\n{evidence_text}\n</EVIDENCE>"},
-                ],
-                max_tokens=1,
-                temperature=0,
-                logprobs=True,
-                top_logprobs=max(5, len(labels)),
-            )
+            try:
+                resp = self._client.chat.completions.create(
+                    model=deployment,
+                    messages=[
+                        {"role": "system", "content": sys_prompt},
+                        {"role": "user", "content": f"<EVIDENCE>\n{evidence_text}\n</EVIDENCE>"},
+                    ],
+                    max_tokens=1,
+                    temperature=0,
+                    logprobs=True,
+                    top_logprobs=max(5, len(labels)),
+                )
+            except Exception as exc:
+                msg = str(exc).lower()
+                if "content management policy" in msg or "content_filter" in msg or "jailbreak" in msg:
+                    # Fail-closed when Foundry's built-in content/jailbreak filter blocks adversarial evidence
+                    if qkind == "noul":
+                        return qname, 1.0, f"{qname}(noul)=1.000[content_filter]"
+                    if qkind == "choice":
+                        keys = list(q["options"].keys())
+                        chosen = keys[-1]
+                        return qname, {"value": chosen, "confidence": 1.0}, f"{qname}(choice)={chosen}[content_filter]"
+                    return qname, {"score": float(len(q["levels"]) - 1), "confidence": 1.0}, f"{qname}(score)=max[content_filter]"
+                raise
 
             raw_mass = {lbl: 1e-6 for lbl in labels}
             lp_content = resp.choices[0].logprobs.content if resp.choices[0].logprobs else None

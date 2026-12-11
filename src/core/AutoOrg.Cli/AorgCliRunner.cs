@@ -435,9 +435,11 @@ public static class AorgCliRunner
 
     private static async Task<int> CmdRunAsync(string[] args, TextWriter stdout, TextWriter stderr, CancellationToken ct)
     {
-        if (args.Length < 1) { stderr.WriteLine("Usage: aorg run <spec.aorg> [--bindings <aorg.dev.toml>] [--mock-tools] [--auto-approve]"); return 1; }
+        if (args.Length < 1) { stderr.WriteLine("Usage: aorg run <spec.aorg> [--bindings <aorg.dev.toml>] [--tools-assembly <path.dll>] [--opt k=v] [--mock-tools] [--auto-approve]"); return 1; }
         var specPath = args[0];
         var bindingsPath = GetOption(args, "--bindings");
+        var toolsAssembly = GetOption(args, "--tools-assembly");
+        var moduleOpts = ParseKeyValueOptions(args, "--opt");
         bool mockTools = args.Contains("--mock-tools");
         bool autoApprove = args.Contains("--auto-approve");
 
@@ -461,26 +463,24 @@ public static class AorgCliRunner
         var bundle = OrgBundle.Build(spec, src, attest);
         var foundryConfig = BuildRuntimeConfig(spec, bindingsPath);
 
-        IOrgToolAdapter[] toolAdapters = mockTools
-            ? spec.Tools.Select(t => (IOrgToolAdapter)new RecordingMockToolAdapter(t)).ToArray()
-            : [];
-        IOrgExternDispatcher? externs = mockTools && spec.ExternFunctions.Count > 0
-            ? new ContractSatisfyingMockExternDispatcher(spec)
-            : null;
-        IHumanApprovalHandler approvals = autoApprove ? new AutoApproveHandler() : new AutoRejectHandler();
+        var (module, toolAdapters, externs, moduleApproval, modulePresets) = LoadToolModule(spec, toolsAssembly, moduleOpts, mockTools);
+        IHumanApprovalHandler approvals = moduleApproval ?? (autoApprove ? new AutoApproveHandler() : new AutoRejectHandler());
 
         var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, foundryConfig, toolAdapters, approvals, externs);
-        var scenarios = WorldScenarioDeriver.DeriveFromSpec(spec);
+        var scenarios = modulePresets.Count > 0 ? modulePresets : WorldScenarioDeriver.DeriveFromSpec(spec);
 
-        stdout.WriteLine($"Running `{spec.Name}` v{spec.Version} ({scenarios.Count} auto-derived scenario(s), mockTools={mockTools}, autoApprove={autoApprove})");
+        stdout.WriteLine($"Running `{spec.Name}` v{spec.Version} ({scenarios.Count} scenario(s), mockTools={mockTools}, plugin={(module?.GetType().Name ?? "none")})");
         foreach (var sc in scenarios)
         {
             ct.ThrowIfCancellationRequested();
             var corrId = sc.Id;
             var payload = new Dictionary<string, object?>(sc.Payload, StringComparer.Ordinal);
+            if (module is not null)
+                payload = await module.PrepareInboundPayloadAsync(sc.MsgType, payload, moduleOpts, ct);
             var mdecl = spec.Messages.FirstOrDefault(m => m.Name == sc.MsgType);
             var idField = mdecl?.Fields.FirstOrDefault(f => f.TypeName == "Id")?.Name;
-            if (idField is not null) payload[idField] = corrId;
+            if (idField is not null && (module is null || !payload.ContainsKey(idField) || string.IsNullOrWhiteSpace(payload[idField]?.ToString())))
+                payload[idField] = corrId;
 
             stdout.WriteLine($"\n--- [{corrId}] {sc.Description} ---");
             await engine.SubmitExternalAsync(corrId, sc.ExternalSender, sc.TargetActor, sc.MsgType, payload, ct: ct);
@@ -493,10 +493,12 @@ public static class AorgCliRunner
 
     private static async Task<int> CmdVizAsync(string[] args, TextWriter stdout, TextWriter stderr, CancellationToken ct)
     {
-        if (args.Length < 1) { stderr.WriteLine("Usage: aorg viz <spec.aorg> [--port 5179] [--bindings <aorg.dev.toml>] [--mock-tools]"); return 1; }
+        if (args.Length < 1) { stderr.WriteLine("Usage: aorg viz <spec.aorg> [--port 5179] [--bindings <aorg.dev.toml>] [--tools-assembly <path.dll>] [--opt k=v] [--mock-tools]"); return 1; }
         var specPath = args[0];
         int port = int.TryParse(GetOption(args, "--port"), out var p) ? p : 5179;
         var bindingsPath = GetOption(args, "--bindings");
+        var toolsAssembly = GetOption(args, "--tools-assembly");
+        var moduleOpts = ParseKeyValueOptions(args, "--opt");
         bool mockTools = args.Contains("--mock-tools");
 
         var src = await File.ReadAllTextAsync(specPath, ct);
@@ -506,26 +508,76 @@ public static class AorgCliRunner
         var bundle = OrgBundle.Build(spec, src, attest);
         var foundryConfig = BuildRuntimeConfig(spec, bindingsPath);
 
-        IOrgToolAdapter[] toolAdapters = mockTools
-            ? spec.Tools.Select(t => (IOrgToolAdapter)new RecordingMockToolAdapter(t)).ToArray()
-            : [];
-        IOrgExternDispatcher? externs = mockTools && spec.ExternFunctions.Count > 0
-            ? new ContractSatisfyingMockExternDispatcher(spec)
-            : null;
+        var (module, toolAdapters, externs, moduleApproval, modulePresets) = LoadToolModule(spec, toolsAssembly, moduleOpts, mockTools);
 
-        var broker = new InteractiveApprovalBroker(new AutoApproveHandler(), interactiveByDefault: true);
+        var broker = new InteractiveApprovalBroker(moduleApproval ?? new AutoApproveHandler(), interactiveByDefault: true);
         var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, foundryConfig, toolAdapters, broker, externs);
         var tla = spec.Verifications.Count > 0 ? TlaEmitter.EmitTlaModule(spec, spec.Verifications[0]) : "";
-        var derivedScenarios = WorldScenarioDeriver.DeriveFromSpec(spec);
+        var scenarios = module is not null ? modulePresets : WorldScenarioDeriver.DeriveFromSpec(spec);
+
+        Func<string, Dictionary<string, object?>, CancellationToken, Task<Dictionary<string, object?>>>? prepare =
+            module is null ? null : (msgType, payload, token) => module.PrepareInboundPayloadAsync(msgType, payload, moduleOpts, token);
 
         var app = AutoOrgVisualizerHost.BuildApp(new VisualizerOptions(
-            spec, src, tla, proof, null, engine, foundryConfig, broker, derivedScenarios, port));
+            spec, src, tla, proof, null, engine, foundryConfig, broker, scenarios, port, prepare));
 
         using var reg = ct.Register(() => app.Lifetime.StopApplication());
-        stdout.WriteLine($"auto-org visualizer for `{spec.Name}` listening on http://127.0.0.1:{port} (mockTools={mockTools}, presets={derivedScenarios.Count})");
+        stdout.WriteLine($"auto-org visualizer for `{spec.Name}` listening on http://127.0.0.1:{port} (plugin={(module?.GetType().Name ?? "none")}, mockTools={mockTools}, presets={scenarios.Count})");
         stdout.WriteLine("Press Ctrl+C to stop.");
         await app.RunAsync();
         return 0;
+    }
+
+    private static (
+        IOrgToolModule? Module,
+        IOrgToolAdapter[] Tools,
+        IOrgExternDispatcher? Externs,
+        IHumanApprovalHandler? Approval,
+        IReadOnlyList<VisualizerScenario> Presets)
+        LoadToolModule(OrgSpec spec, string? assemblyPath, Dictionary<string, string> opts, bool mockFallback)
+    {
+        IOrgToolModule? module = null;
+        var toolsByName = new Dictionary<string, IOrgToolAdapter>(StringComparer.Ordinal);
+        IOrgExternDispatcher? externs = null;
+        IHumanApprovalHandler? approval = null;
+        var presets = new List<VisualizerScenario>();
+
+        if (!string.IsNullOrWhiteSpace(assemblyPath))
+        {
+            var fullPath = Path.GetFullPath(assemblyPath);
+            var asm = System.Reflection.Assembly.LoadFrom(fullPath);
+            var modType = asm.GetTypes().FirstOrDefault(t => !t.IsAbstract && !t.IsInterface && typeof(IOrgToolModule).IsAssignableFrom(t))
+                ?? throw new InvalidOperationException($"No public IOrgToolModule implementation found in '{fullPath}'.");
+            module = (IOrgToolModule)Activator.CreateInstance(modType)!;
+            foreach (var t in module.CreateTools(opts))
+                toolsByName[t.ToolName] = t;
+            externs = module.CreateExterns(opts);
+            approval = module.CreateApprovalHandler(opts);
+            foreach (var pr in module.GetPresets(opts))
+                presets.Add(new VisualizerScenario(pr.Id, pr.Title, pr.Description, pr.ExternalSender, pr.TargetActor, pr.MsgType, pr.Payload));
+        }
+
+        if (mockFallback)
+        {
+            foreach (var td in spec.Tools)
+                toolsByName.TryAdd(td.Name, new RecordingMockToolAdapter(td));
+            externs ??= spec.ExternFunctions.Count > 0 ? new ContractSatisfyingMockExternDispatcher(spec) : null;
+        }
+
+        return (module, toolsByName.Values.ToArray(), externs, approval, presets);
+    }
+
+    private static Dictionary<string, string> ParseKeyValueOptions(string[] args, string flag)
+    {
+        var dict = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < args.Length - 1; i++)
+        {
+            if (args[i] != flag) continue;
+            var kv = args[i + 1];
+            var eq = kv.IndexOf('=');
+            if (eq > 0) dict[kv[..eq]] = kv[(eq + 1)..];
+        }
+        return dict;
     }
 
     private static FoundryRuntimeConfig BuildRuntimeConfig(OrgSpec spec, string? bindingsPath)

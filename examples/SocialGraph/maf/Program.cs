@@ -5,7 +5,6 @@ using System.Threading.Channels;
 using AutoOrg.Core;
 using AutoOrg.Runtime.Foundry;
 using AutoOrg.Verify;
-using AutoOrg.Visualizer;
 using SocialGraph.Contracts;
 
 var dir = File.Exists(Path.Combine(Directory.GetCurrentDirectory(), "social.aorg"))
@@ -39,7 +38,7 @@ OrgFabricEngine CreateEngine()
         foundry = foundry with { Endpoint = envEndpoint };
     return new OrgFabricEngine(
         bundle, ProofPolicy.DevBfs, foundry, [],
-        new InteractiveApprovalBroker(interactiveByDefault: false),
+        new AutoApproveHumanHandler(),
         externDispatcher: externs);
 }
 

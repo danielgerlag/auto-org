@@ -62,10 +62,13 @@ path = "../data/private/TriageAgent-notes.json"
 ## Run It
 
 ```bash
-# MAF (.NET 10)
-dotnet run --project examples/MemoryCompartments/maf            # Headless live run on Foundry
-dotnet run --project examples/MemoryCompartments/maf -- --serve # Live visualizer (http://127.0.0.1:5182)
+# MAF (.NET 10) — live run on Foundry
+dotnet run --project examples/MemoryCompartments/maf
 
 # LangGraph (Python 3.12)
 src/langgraph/.venv/bin/python examples/MemoryCompartments/langgraph/app.py
+
+# Interactive topology visualizer via `aorg viz` (http://127.0.0.1:5182)
+dotnet run --project src/core/AutoOrg.Cli -- viz examples/MemoryCompartments/memory-demo.aorg \
+  --bindings examples/MemoryCompartments/bindings/aorg.dev.toml --mock-tools --port 5182
 ```

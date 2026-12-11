@@ -1,0 +1,25 @@
+# GitHubSoftwareFactory concrete bindings (shared by both MAF .NET and LangGraph Python)
+[foundry]
+endpoint = "https://daniel-foundry-1.cognitiveservices.azure.com"
+
+[models.tiers."builder-llm"]
+provider = "foundry"
+deployment = "gpt-6.2-sol"
+protocol = "responses"
+
+[models.tiers."reviewer-llm"]
+provider = "foundry"
+deployment = "DeepSeek-V4-Flash"
+protocol = "chat_completions"
+
+[judges.decision_tiers."fast-judge"]
+provider = "foundry"
+deployment = "gpt-4.1-nano"
+mode = "calibrated_logprobs"
+
+[tunables]
+"TriageRoute#0" = 0.60
+
+[memories.FactoryAuditLog]
+backend = "jsonl_hash_log"
+path = "../data/factory-audit.jsonl"

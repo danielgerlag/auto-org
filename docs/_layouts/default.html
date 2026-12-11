@@ -23,8 +23,14 @@
         <div class="nav-group">Start</div>
         <a href="{{ '/' | relative_url }}" class="{% if page.url == '/' or page.url == '/index.html' %}active{% endif %}">Overview</a>
         <a href="{{ '/getting-started.html' | relative_url }}" class="{% if page.url contains 'getting-started' %}active{% endif %}">Getting Started</a>
-        <a href="{{ '/chatbot-tutorial.html' | relative_url }}" class="{% if page.url contains 'chatbot-tutorial' %}active{% endif %}">Chatbot Web App Tutorial</a>
         <a href="{{ '/examples.html' | relative_url }}" class="{% if page.url contains 'examples' %}active{% endif %}">Progressive Examples</a>
+
+        <div class="nav-group">Tutorials</div>
+        <a href="{{ '/chatbot-tutorial.html' | relative_url }}" class="{% if page.url contains 'chatbot-tutorial' %}active{% endif %}">Remembering Chatbot App</a>
+        <a href="{{ '/github-factory-tutorial.html' | relative_url }}" class="{% if page.url contains 'github-factory-tutorial' %}active{% endif %}">GitHub Software Factory</a>
+        <a href="{{ '/maf-guide.html' | relative_url }}" class="{% if page.url contains 'maf-guide' %}active{% endif %}">MAF (.NET) Integration</a>
+        <a href="{{ '/langgraph-guide.html' | relative_url }}" class="{% if page.url contains 'langgraph-guide' %}active{% endif %}">LangGraph (Python) Integration</a>
+        <a href="{{ '/deploy-azure.html' | relative_url }}" class="{% if page.url contains 'deploy-azure' %}active{% endif %}">Deploying to Azure</a>
 
         <div class="nav-group">Core Concepts</div>
         <a href="{{ '/language.html' | relative_url }}" class="{% if page.url contains 'language' %}active{% endif %}">Language Reference</a>
@@ -32,11 +38,8 @@
         <a href="{{ '/memory.html' | relative_url }}" class="{% if page.url contains 'memory' %}active{% endif %}">Memory &amp; Bindings</a>
         <a href="{{ '/verification.html' | relative_url }}" class="{% if page.url contains 'verification' %}active{% endif %}">Formal Verification</a>
 
-        <div class="nav-group">Execution &amp; Tooling</div>
+        <div class="nav-group">Reference</div>
         <a href="{{ '/runtimes.html' | relative_url }}" class="{% if page.url contains 'runtimes' %}active{% endif %}">Runtimes Overview</a>
-        <a href="{{ '/maf-guide.html' | relative_url }}" class="{% if page.url contains 'maf-guide' %}active{% endif %}">MAF (.NET) Guide</a>
-        <a href="{{ '/langgraph-guide.html' | relative_url }}" class="{% if page.url contains 'langgraph-guide' %}active{% endif %}">LangGraph (Python) Guide</a>
-        <a href="{{ '/deploy-azure.html' | relative_url }}" class="{% if page.url contains 'deploy-azure' %}active{% endif %}">Deploying to Azure</a>
         <a href="{{ '/cli.html' | relative_url }}" class="{% if page.url contains 'cli' %}active{% endif %}">CLI &amp; Authoring Skills</a>
         <a href="{{ '/roadmap.html' | relative_url }}" class="{% if page.url contains 'roadmap' %}active{% endif %}">Roadmap</a>
       </nav>
