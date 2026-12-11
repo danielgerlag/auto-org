@@ -1,0 +1,295 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SocialGraph · Autonomous Agent Village</title>
+  <style>
+    :root {
+      --bg: #090e1a; --surface: #111827; --surface2: #182338; --border: #253452;
+      --text: #e6edf7; --muted: #93a4c3; --alice: #38bdf8; --bob: #fb923c;
+      --cara: #f472b6; --dan: #34d399; --user: #a78bfa;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; background: var(--bg); color: var(--text); height: 100vh;
+      font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
+      display: grid; grid-template-columns: 440px minmax(0, 1fr) 310px;
+    }
+    .col { display: flex; flex-direction: column; height: 100vh; border-right: 1px solid var(--border); overflow: hidden; }
+    .col:last-child { border-right: none; }
+    .hdr {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      padding: 13px 16px; background: var(--surface); border-bottom: 1px solid var(--border);
+    }
+    .hdr strong { font-size: 14px; }
+    .badge { font-size: 11px; padding: 3px 8px; border-radius: 999px; background: var(--surface2); color: var(--alice); border: 1px solid var(--border); }
+    .graph-wrap { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 12px; position: relative; }
+    svg { width: 100%; max-width: 400px; height: 370px; overflow: visible; }
+    .edge { stroke: #293957; stroke-width: 2.2; transition: stroke 0.25s, stroke-width 0.25s; }
+    .edge.active { stroke: #38bdf8; stroke-width: 4; filter: drop-shadow(0 0 8px #38bdf8); }
+    .node { cursor: pointer; transition: transform 0.15s; }
+    .node circle { stroke-width: 2.5; transition: filter 0.2s, stroke-width 0.2s; }
+    .node.selected circle { stroke-width: 4.5; filter: drop-shadow(0 0 12px rgba(255,255,255,0.45)); }
+    .node.speaking circle { filter: drop-shadow(0 0 16px #38bdf8); }
+    .node text { fill: #fff; font-weight: 700; font-size: 13px; text-anchor: middle; pointer-events: none; }
+    .node .sub { fill: var(--muted); font-weight: 500; font-size: 10.5px; }
+    .controls { padding: 14px 16px; background: var(--surface); border-top: 1px solid var(--border); display: flex; flex-direction: column; gap: 10px; }
+    .row { display: flex; gap: 8px; align-items: center; }
+    select, input, button {
+      background: var(--surface2); color: var(--text); border: 1px solid var(--border);
+      border-radius: 8px; padding: 8px 10px; font-size: 13px;
+    }
+    input { flex: 1; background: var(--bg); outline: none; }
+    input:focus { border-color: var(--alice); }
+    button { cursor: pointer; font-weight: 600; }
+    button:hover { border-color: var(--alice); }
+    button.primary { background: #0284c7; border-color: #0284c7; }
+    button.auto-on { background: #059669; border-color: #10b981; }
+    .feed { flex: 1; overflow-y: auto; padding: 18px; display: flex; flex-direction: column; gap: 11px; }
+    .bubble {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
+      padding: 11px 14px; font-size: 13.5px; line-height: 1.5; border-left: 4px solid var(--alice);
+      animation: fadeIn 0.2s ease-out;
+    }
+    .bubble[data-speaker="Bob"] { border-left-color: var(--bob); }
+    .bubble[data-speaker="Cara"] { border-left-color: var(--cara); }
+    .bubble[data-speaker="Dan"] { border-left-color: var(--dan); }
+    .bubble[data-speaker="User"] { border-left-color: var(--user); background: rgba(167,139,250,0.08); }
+    .bubble .meta { display: flex; justify-content: space-between; font-size: 11.5px; color: var(--muted); margin-bottom: 5px; font-weight: 600; }
+    .bubble .meta .who { color: #f8fafc; }
+    .inspector { flex: 1; overflow-y: auto; padding: 14px; display: flex; flex-direction: column; gap: 12px; background: var(--surface); }
+    .card { background: var(--bg); border: 1px solid var(--border); border-radius: 10px; padding: 11px 12px; }
+    .card h3 { margin: 0 0 7px; font-size: 11px; text-transform: uppercase; letter-spacing: 0.07em; color: var(--muted); display: flex; justify-content: space-between; }
+    .card ul { margin: 0; padding-left: 15px; font-size: 12px; color: #cbd5e1; display: flex; flex-direction: column; gap: 4px; }
+    .empty { font-size: 11.5px; color: #64748b; font-style: italic; }
+    .status-line { font-size: 12px; color: var(--muted); text-align: center; margin-top: 6px; min-height: 18px; }
+    @keyframes fadeIn { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
+    @media (max-width: 1080px) { body { grid-template-columns: 1fr; height: auto; } .col { height: auto; } }
+  </style>
+</head>
+<body>
+  <!-- Left: Interactive Social Graph -->
+  <section class="col">
+    <div class="hdr">
+      <strong>Agent Social Graph</strong>
+      <span class="badge" id="runtimeBadge">connecting…</span>
+    </div>
+    <div class="graph-wrap">
+      <svg id="graphSvg" viewBox="0 0 400 370">
+        <!-- Social graph edges -->
+        <line class="edge" data-edge="Alice-Bob"  x1="100" y1="95"  x2="300" y2="95" />
+        <line class="edge" data-edge="Alice-Cara" x1="100" y1="95"  x2="100" y2="275" />
+        <line class="edge" data-edge="Alice-Dan"  x1="100" y1="95"  x2="300" y2="275" />
+        <line class="edge" data-edge="Bob-Cara"   x1="300" y1="95"  x2="100" y2="275" />
+        <line class="edge" data-edge="Bob-Dan"    x1="300" y1="95"  x2="300" y2="275" />
+        <line class="edge" data-edge="Cara-Dan"   x1="100" y1="275" x2="300" y2="275" />
+        <!-- Animated message pulse orb -->
+        <circle id="orb" r="7" fill="#38bdf8" opacity="0" />
+        <!-- Agent Nodes -->
+        <g class="node selected" data-agent="Alice" transform="translate(100,95)">
+          <circle r="34" fill="#0f2942" stroke="#38bdf8" />
+          <text y="-2">Alice</text><text class="sub" y="14">Inventor</text>
+        </g>
+        <g class="node" data-agent="Bob" transform="translate(300,95)">
+          <circle r="34" fill="#3b1d0c" stroke="#fb923c" />
+          <text y="-2">Bob</text><text class="sub" y="14">Engineer</text>
+        </g>
+        <g class="node" data-agent="Cara" transform="translate(100,275)">
+          <circle r="34" fill="#3b122b" stroke="#f472b6" />
+          <text y="-2">Cara</text><text class="sub" y="14">Storyteller</text>
+        </g>
+        <g class="node" data-agent="Dan" transform="translate(300,275)">
+          <circle r="34" fill="#0b3125" stroke="#34d399" />
+          <text y="-2">Dan</text><text class="sub" y="14">Philosopher</text>
+        </g>
+      </svg>
+      <div class="status-line" id="statusLine">Click any agent to talk to them, or trigger random village chatter.</div>
+    </div>
+    <div class="controls">
+      <div class="row">
+        <button id="randomBtn" style="flex:1">🎲 Trigger Random Chatter</button>
+        <button id="autoBtn">▶ Auto-Chatter: OFF</button>
+      </div>
+      <form id="talkForm" class="row">
+        <select id="targetSelect">
+          <option value="Alice">To Alice</option>
+          <option value="Bob">To Bob</option>
+          <option value="Cara">To Cara</option>
+          <option value="Dan">To Dan</option>
+          <option value="Random">To Random</option>
+        </select>
+        <input id="msgInput" placeholder="Say something to start a ripple…" autocomplete="off" />
+        <button class="primary" type="submit" id="sendBtn">Send</button>
+      </form>
+    </div>
+  </section>
+
+  <!-- Middle: Live Village Chatter Stream -->
+  <section class="col">
+    <div class="hdr">
+      <strong>Live Conversation Stream</strong>
+      <button id="resetBtn" style="padding:4px 9px;font-size:11.5px;color:#f87171">Reset Village</button>
+    </div>
+    <main class="feed" id="feed">
+      <div class="bubble" data-speaker="User">
+        <div class="meta"><span class="who">Village Guide</span><span>auto-org · hops ≤ 4 proven</span></div>
+        Send a message to Alice, Bob, Cara, or Dan—then watch them respond and pass the conversation randomly across the social graph!
+      </div>
+    </main>
+  </section>
+
+  <!-- Right: Private Diaries & TownSquare Inspector -->
+  <section class="col">
+    <div class="hdr">
+      <strong>Memories &amp; Private Diaries</strong>
+      <span id="auditBadge" style="font-size:11px;color:#34d399">SHA-256 ✓</span>
+    </div>
+    <aside class="inspector">
+      <div class="card"><h3><span>TownSquare</span><span style="color:var(--alice)">shared vectors</span></h3><div id="squareList" class="empty">Quiet so far</div></div>
+      <div class="card"><h3><span style="color:var(--alice)">Alice's Diary</span><span>private</span></h3><div id="diaryAlice" class="empty">Empty</div></div>
+      <div class="card"><h3><span style="color:var(--bob)">Bob's Diary</span><span>private</span></h3><div id="diaryBob" class="empty">Empty</div></div>
+      <div class="card"><h3><span style="color:var(--cara)">Cara's Diary</span><span>private</span></h3><div id="diaryCara" class="empty">Empty</div></div>
+      <div class="card"><h3><span style="color:var(--dan)">Dan's Diary</span><span>private</span></h3><div id="diaryDan" class="empty">Empty</div></div>
+    </aside>
+  </section>
+
+  <script>
+    const POS = { Alice: [100, 95], Bob: [300, 95], Cara: [100, 275], Dan: [300, 275] };
+    const feedEl = document.getElementById("feed");
+    const targetSel = document.getElementById("targetSelect");
+    const statusEl = document.getElementById("statusLine");
+    const orb = document.getElementById("orb");
+    let autoTimer = null;
+    let busy = false;
+
+    function selectAgent(name) {
+      targetSel.value = name;
+      document.querySelectorAll(".node").forEach(n => n.classList.toggle("selected", n.dataset.agent === name));
+    }
+    document.querySelectorAll(".node").forEach(n => n.addEventListener("click", () => selectAgent(n.dataset.agent)));
+    targetSel.addEventListener("change", () => selectAgent(targetSel.value));
+
+    function animateEdge(from, to) {
+      document.querySelectorAll(".edge").forEach(e => e.classList.remove("active"));
+      document.querySelectorAll(".node").forEach(n => n.classList.toggle("speaking", n.dataset.agent === from));
+      if (!POS[from] || !POS[to]) return;
+      const key = [from, to].sort().join("-");
+      const edge = document.querySelector(`.edge[data-edge="${key}"]`);
+      if (edge) edge.classList.add("active");
+      const [x1, y1] = POS[from], [x2, y2] = POS[to];
+      let t = 0;
+      orb.setAttribute("opacity", "1");
+      function step() {
+        t += 0.06;
+        orb.setAttribute("cx", x1 + (x2 - x1) * Math.min(t, 1));
+        orb.setAttribute("cy", y1 + (y2 - y1) * Math.min(t, 1));
+        if (t < 1) requestAnimationFrame(step);
+        else orb.setAttribute("opacity", "0");
+      }
+      requestAnimationFrame(step);
+    }
+
+    function addBubble(ev) {
+      const div = document.createElement("div");
+      div.className = "bubble";
+      div.dataset.speaker = ev.speaker;
+      const arrow = ev.hop === 0 ? `You → ${ev.listener}` : `${ev.speaker} → ${ev.listener} (hop ${ev.hop}/4)`;
+      div.innerHTML = `<div class="meta"><span class="who"></span><span></span></div><div class="txt"></div>`;
+      div.querySelector(".who").textContent = arrow;
+      div.querySelector(".meta span:last-child").textContent = ev.event_id || "";
+      div.querySelector(".txt").textContent = ev.text;
+      feedEl.appendChild(div);
+      feedEl.scrollTop = feedEl.scrollHeight;
+      animateEdge(ev.speaker, ev.listener);
+      statusEl.textContent = ev.hop >= 4 ? `Chatter round settled after 4 hops.` : `${ev.speaker} pinged ${ev.listener}…`;
+    }
+
+    function renderList(id, items, empty) {
+      const el = document.getElementById(id);
+      if (!items || !items.length) { el.className = "empty"; el.textContent = empty; return; }
+      el.className = "";
+      el.innerHTML = "<ul>" + items.map(i => `<li>${i.replace(/&/g,"&amp;").replace(/</g,"&lt;")}</li>`).join("") + "</ul>";
+    }
+
+    async function refreshState() {
+      const data = await (await fetch("/api/state")).json();
+      document.getElementById("runtimeBadge").textContent = data.runtime || "auto-org";
+      renderList("squareList", data.town_square, "Quiet so far");
+      renderList("diaryAlice", data.diaries?.Alice, "Empty");
+      renderList("diaryBob", data.diaries?.Bob, "Empty");
+      renderList("diaryCara", data.diaries?.Cara, "Empty");
+      renderList("diaryDan", data.diaries?.Dan, "Empty");
+      document.getElementById("auditBadge").textContent = data.audit_valid ? `SHA-256 ✓ (${data.audit_count})` : "TAMPERED!";
+    }
+
+    // Live SSE stream for real-time agent-to-agent chatter
+    const es = new EventSource("/api/stream");
+    es.onmessage = (e) => {
+      const ev = JSON.parse(e.data);
+      addBubble(ev);
+      refreshState();
+    };
+
+    async function trigger(target, text) {
+      if (busy) return;
+      busy = true;
+      statusEl.textContent = `Sending to ${target}…`;
+      try {
+        await fetch("/api/talk", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ target_agent: target, text })
+        });
+      } finally {
+        busy = false;
+        refreshState();
+      }
+    }
+
+    document.getElementById("talkForm").addEventListener("submit", e => {
+      e.preventDefault();
+      const input = document.getElementById("msgInput");
+      if (!input.value.trim()) return;
+      const txt = input.value.trim();
+      input.value = "";
+      trigger(targetSel.value, txt);
+    });
+
+    const TOPICS = [
+      "What wild invention should our village build next?",
+      "Did anyone hear a strange rumor in the town square today?",
+      "Is perfection the enemy of shipping, or is shipping the enemy of peace?",
+      "If we threw a festival tonight, what's the one thing that would go hilariously wrong?"
+    ];
+    document.getElementById("randomBtn").addEventListener("click", () => {
+      const topic = TOPICS[Math.floor(Math.random() * TOPICS.length)];
+      trigger("Random", topic);
+    });
+
+    const autoBtn = document.getElementById("autoBtn");
+    autoBtn.addEventListener("click", () => {
+      if (autoTimer) {
+        clearInterval(autoTimer);
+        autoTimer = null;
+        autoBtn.textContent = "▶ Auto-Chatter: OFF";
+        autoBtn.classList.remove("auto-on");
+      } else {
+        autoBtn.textContent = "⏸ Auto-Chatter: ON";
+        autoBtn.classList.add("auto-on");
+        const fire = () => trigger("Random", TOPICS[Math.floor(Math.random() * TOPICS.length)]);
+        fire();
+        autoTimer = setInterval(fire, 20000);
+      }
+    });
+
+    document.getElementById("resetBtn").addEventListener("click", async () => {
+      await fetch("/api/reset", { method: "POST" });
+      feedEl.innerHTML = "";
+      refreshState();
+    });
+
+    refreshState();
+  </script>
+</body>
+</html>

@@ -4,6 +4,7 @@
     <Project Path="examples/MiniSoftwareFactory/maf/MiniSoftwareFactory.csproj" />
     <Project Path="examples/RememberingChatBot/maf/RememberingChatBot.csproj" />
     <Project Path="examples/SimpleSupportDesk/maf/SimpleSupportDesk.csproj" />
+    <Project Path="examples/SocialGraph/maf/SocialGraph.csproj" />
   </Folder>
   <Folder Name="/src/core/">
     <Project Path="src/core/AutoOrg.Cli/AutoOrg.Cli.csproj" />

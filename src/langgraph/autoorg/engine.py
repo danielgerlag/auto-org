@@ -10,6 +10,7 @@ as Microsoft Agent Framework (.NET), orchestrating:
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Any, Callable, TypedDict
 from langgraph.checkpoint.memory import MemorySaver
@@ -42,6 +43,8 @@ class AutoOrgLangGraphEngine:
         bindings_path: str | Path,
         tools: dict[str, Callable[[str, dict[str, Any], dict[str, Any]], Any]] | None = None,
         approval_handler: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+        externs: dict[str, Callable[[dict[str, Any]], Any]] | None = None,
+        on_external_output: Callable[[dict[str, Any]], None] | None = None,
     ):
         self.bundle = bundle
         self.ir = bundle["ir"]
@@ -50,7 +53,7 @@ class AutoOrgLangGraphEngine:
         self.tunable_overrides = validate_tunables(self.bindings, bundle)
         base_dir = bpath.parent
 
-        endpoint = self.bindings.get("foundry", {}).get("endpoint", "")
+        endpoint = os.environ.get("FOUNDRY_ENDPOINT") or self.bindings.get("foundry", {}).get("endpoint", "")
         self.openai_client = create_foundry_openai_client(endpoint)
 
         def embed_factory(deployment: str):
@@ -79,6 +82,8 @@ class AutoOrgLangGraphEngine:
 
         self.kernel = PythonOrgStepKernel(bundle, self.tunable_overrides or None)
         self.tools = tools or {}
+        self.externs = externs or {}
+        self.on_external_output = on_external_output
         self.approval_handler = approval_handler
         self.flight_log: list[dict[str, Any]] = []
         self.external_outputs: list[dict[str, Any]] = []
@@ -109,9 +114,18 @@ class AutoOrgLangGraphEngine:
         bindings_path: str | Path,
         tools: dict[str, Callable[[str, dict[str, Any], dict[str, Any]], Any]] | None = None,
         approval_handler: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+        externs: dict[str, Callable[[dict[str, Any]], Any]] | None = None,
+        on_external_output: Callable[[dict[str, Any]], None] | None = None,
     ) -> AutoOrgLangGraphEngine:
         bundle = json.loads(Path(bundle_path).read_text(encoding="utf-8"))
-        return cls(bundle, bindings_path, tools=tools, approval_handler=approval_handler)
+        return cls(
+            bundle,
+            bindings_path,
+            tools=tools,
+            approval_handler=approval_handler,
+            externs=externs,
+            on_external_output=on_external_output,
+        )
 
     def _record_flight(self, corr_id: str, principal: str, kind: str, detail: str) -> None:
         self.flight_log.append({
@@ -149,6 +163,8 @@ class AutoOrgLangGraphEngine:
                     }
                     self.external_outputs.append(out_ev)
                     self._record_flight(corr_id, raw["sender"], "EXTERNAL_OUT", f"{raw['msg_type']}({raw['payload']})")
+                    if self.on_external_output is not None:
+                        self.on_external_output(out_ev)
                     continue
 
                 if target in self.kernel.agents:
@@ -187,6 +203,9 @@ class AutoOrgLangGraphEngine:
                             ctx = {"correlation_id": corr_id, "caller_principal": target, "idempotency_key": None}
                             val = self.tools[eff["tool"]](eff["op"], ctx, eff["args"])
                             self._record_flight(corr_id, f"Tool:{eff['tool']}.{eff['op']}", "ACTOR_TOOL_CALL", f"caller={target} => {val}")
+                        elif eff["kind"] == "extern":
+                            val = self.externs[eff["externName"]](eff["args"])
+                            self._record_flight(corr_id, f"Extern:{eff['externName']}", "ACTOR_EXTERN_CALL", f"caller={target} => {val}")
                         else:
                             raise ValueError(f"Unsupported pre-commit effect {eff}")
                         step = sess.resume(step["continuation_id"], val)

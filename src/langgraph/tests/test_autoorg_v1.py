@@ -201,6 +201,7 @@ def test_concrete_memory_backends_isolation_hash_chain_and_thread_store(tmp_path
     "examples/RememberingChatBot/langgraph/chatbot.orgir.json",
     "examples/MemoryCompartments/langgraph/memory-demo.orgir.json",
     "examples/MiniSoftwareFactory/langgraph/factory.orgir.json",
+    "examples/SocialGraph/langgraph/social.orgir.json",
 ])
 def test_all_example_langgraph_bundles_load_in_python_kernel(rel_bundle):
     bpath = Path(__file__).parents[3] / rel_bundle

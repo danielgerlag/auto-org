@@ -54,6 +54,10 @@ src/langgraph/.venv/bin/python examples/MemoryCompartments/langgraph/app.py
 # 4. MiniSoftwareFactory (gpt-6.2-sol Responses API + DeepSeek-V4-Flash + real .NET 10 CI + TechLead gate)
 dotnet run --project examples/MiniSoftwareFactory/maf -- --serve # MAF (.NET) + UI at http://127.0.0.1:5179
 src/langgraph/.venv/bin/python examples/MiniSoftwareFactory/langgraph/app.py
+
+# 5. SocialGraph (4 persona agents chatting randomly across an interactive live SVG social graph)
+dotnet run --project examples/SocialGraph/maf                    # MAF (.NET) Web UI at http://localhost:8082
+src/langgraph/.venv/bin/python examples/SocialGraph/langgraph/app.py
 ```
 
 ### 3. Run All `.NET` and `Python / LangGraph / Z3` Verification Tests

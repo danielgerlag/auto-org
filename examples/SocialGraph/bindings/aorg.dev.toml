@@ -1,0 +1,37 @@
+# SocialGraph concrete bindings (shared by both MAF .NET and LangGraph Python)
+[foundry]
+endpoint = "https://daniel-foundry-1.cognitiveservices.azure.com"
+
+[models.tiers."village-llm"]
+provider = "foundry"
+deployment = "gpt-5.4-mini"
+protocol = "chat_completions"
+
+[memories.TownSquare]
+backend = "foundry_embeddings"
+deployment = "text-embedding-3-small"
+path = "../data/town-square.vectors.json"
+
+[memories.ChatterLog]
+backend = "jsonl_hash_log"
+path = "../data/chatter-log.jsonl"
+
+[memories."Alice.diary"]
+backend = "json_kv"
+path = "../data/diaries/alice.json"
+
+[memories."Bob.diary"]
+backend = "json_kv"
+path = "../data/diaries/bob.json"
+
+[memories."Cara.diary"]
+backend = "json_kv"
+path = "../data/diaries/cara.json"
+
+[memories."Dan.diary"]
+backend = "json_kv"
+path = "../data/diaries/dan.json"
+
+[threads]
+backend = "json_dir"
+path = "../data/threads"

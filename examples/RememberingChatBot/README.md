@@ -1,6 +1,38 @@
-# RememberingChatBot — Cross-Session Memory Chat App
+# RememberingChatBot — Azure-Deployable Cross-Session Chat Web App
 
-A usable interactive chat application built on `auto-org` that remembers facts and preferences about you **across sessions**, backed by real persistent storage (`json_kv`, Foundry `text-embedding-3-small` vector search, and a SHA-256 hash-chained transcript log) and shielded by a System-1 `judge` that blocks prompt injections and raw passwords/API keys from ever being stored.
+A ready-to-deploy web chat app built on `auto-org` (available on **both MAF `.NET 10` and LangGraph `Python 3.12`**) that remembers facts and preferences **across sessions**, persists **conversation threads (`thread_by`)**, and shields memory with a formally verified System-1 **`ScreenMessage` secret & injection guard**.
+
+> Full step-by-step walkthrough: [`docs/chatbot-tutorial.md`](../../docs/chatbot-tutorial.md)
+
+## Run Locally (Opens Web UI at `http://localhost:8080`)
+
+```bash
+# MAF (.NET 10) Web App
+dotnet run --project examples/RememberingChatBot/maf
+
+# LangGraph (Python 3.12) Web App
+src/langgraph/.venv/bin/python examples/RememberingChatBot/langgraph/app.py
+
+# Scripted 2-session + thread-resume CLI proof (--demo)
+dotnet run --project examples/RememberingChatBot/maf -- --demo
+src/langgraph/.venv/bin/python examples/RememberingChatBot/langgraph/app.py --demo
+
+# Live network topology visualizer (http://127.0.0.1:5183)
+dotnet run --project examples/RememberingChatBot/maf -- --viz
+```
+
+## Deploy to Azure Container Apps
+
+```bash
+# MAF (.NET 10) — or use examples/RememberingChatBot/langgraph/Dockerfile for Python
+az containerapp up \
+  --name remembering-chatbot --resource-group my-rg --location westus \
+  --source . --dockerfile examples/RememberingChatBot/maf/Dockerfile \
+  --ingress external --target-port 8080 \
+  --env-vars FOUNDRY_ENDPOINT=https://my-foundry.cognitiveservices.azure.com
+```
+
+Then enable `--system-assigned` Managed Identity and assign **`Cognitive Services OpenAI User`** on your Microsoft Foundry resource (`DefaultAzureCredential` authenticates with zero API keys).
 
 ## Core `.aorg` Spec (`chatbot.aorg`)
 
@@ -17,7 +49,7 @@ judge ScreenMessage(text: Str) {
   }
 }
 
-agent ChatAgent {
+agent ChatAgent thread_by(session_id) {
   harness { model: tier("chat-llm"), max_turns: 6 }
   private_memory { session_notes: kv }
   memory_groups: [AssistantMemory]
@@ -27,32 +59,10 @@ agent ChatAgent {
 }
 ```
 
-## Concrete Storage Bindings (`bindings/aorg.dev.toml`)
+## Endpoints (Identical on MAF & LangGraph)
 
-```toml
-[memories.UserFacts]
-backend = "json_kv"
-path = "../data/user-facts.json"
-
-[memories.EpisodicMemory]
-backend = "foundry_embeddings"
-deployment = "text-embedding-3-small"
-path = "../data/episodic-memory.vectors.json"
-
-[memories.ChatTranscriptLog]
-backend = "jsonl_hash_log"
-path = "../data/chat-transcript.jsonl"
-```
-
-## Run It
-
-```bash
-# MAF (.NET 10)
-dotnet run --project examples/RememberingChatBot/maf            # Interactive terminal chat app
-dotnet run --project examples/RememberingChatBot/maf -- --demo  # Automated cross-session + thread demo
-dotnet run --project examples/RememberingChatBot/maf -- --serve # Browser visualizer (http://127.0.0.1:5183)
-
-# LangGraph (Python 3.12)
-src/langgraph/.venv/bin/python examples/RememberingChatBot/langgraph/app.py         # Interactive chat
-src/langgraph/.venv/bin/python examples/RememberingChatBot/langgraph/app.py --demo  # Automated demo
-```
+- `GET /` — Chat UI + live Memory, Thread & SHA-256 Audit Inspector (`web/index.html`)
+- `POST /api/chat` — `{ "session_id": "S1", "text": "..." }` → `{ "reply": "...", "blocked": false }`
+- `GET /api/state` — Live snapshot of `UserFacts`, `EpisodicMemory`, private notes, threads, and audit chain validity
+- `POST /api/reset` — Clears local persisted data
+- `GET /healthz` — Azure Container Apps health probe

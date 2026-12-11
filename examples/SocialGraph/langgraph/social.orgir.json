@@ -1,0 +1,1170 @@
+{
+  "bundleVersion": "1.0",
+  "orgName": "SocialGraph",
+  "orgVersion": "0.1.0",
+  "contractSha256": "be23de91b5c53f6d2855f433150e8f5b6217969e6a876868b99907abddbbc200",
+  "lawSha256": "e6b227fa1e83139e97aa44318f930c74803b7dc47c27f471e4142a31fa2bc44f",
+  "attestation": {
+    "tier": "dev_bfs",
+    "passed": true,
+    "exploredStates": 27,
+    "transitionsExplored": 35,
+    "propertiesProved": [
+      "BoundedChatterStorm",
+      "NeverTalksToSelf"
+    ],
+    "verifierVersion": "aorg/1.0.0"
+  },
+  "ir": {
+    "name": "SocialGraph",
+    "version": "0.1.0",
+    "enums": [],
+    "messages": [
+      {
+        "name": "UserPrompt",
+        "fields": [
+          {
+            "name": "event_id",
+            "typeName": "Id"
+          },
+          {
+            "name": "target_agent",
+            "typeName": "Str"
+          },
+          {
+            "name": "text",
+            "typeName": "Str"
+          }
+        ]
+      },
+      {
+        "name": "TurnPrompt",
+        "fields": [
+          {
+            "name": "event_id",
+            "typeName": "Id"
+          },
+          {
+            "name": "thread_id",
+            "typeName": "Str"
+          },
+          {
+            "name": "from_name",
+            "typeName": "Str"
+          },
+          {
+            "name": "text",
+            "typeName": "Str"
+          },
+          {
+            "name": "hop",
+            "typeName": "Int"
+          }
+        ]
+      },
+      {
+        "name": "AgentReply",
+        "fields": [
+          {
+            "name": "event_id",
+            "typeName": "Id"
+          },
+          {
+            "name": "speaker",
+            "typeName": "Str"
+          },
+          {
+            "name": "text",
+            "typeName": "Str"
+          },
+          {
+            "name": "ping_friend",
+            "typeName": "Str"
+          }
+        ]
+      },
+      {
+        "name": "ChatterPosted",
+        "fields": [
+          {
+            "name": "event_id",
+            "typeName": "Id"
+          },
+          {
+            "name": "speaker",
+            "typeName": "Str"
+          },
+          {
+            "name": "listener",
+            "typeName": "Str"
+          },
+          {
+            "name": "text",
+            "typeName": "Str"
+          },
+          {
+            "name": "hop",
+            "typeName": "Int"
+          }
+        ]
+      }
+    ],
+    "tools": [],
+    "memories": [
+      {
+        "name": "TownSquare",
+        "kind": "Semantic",
+        "classification": "Internal"
+      },
+      {
+        "name": "ChatterLog",
+        "kind": "Log",
+        "classification": "Internal"
+      }
+    ],
+    "memoryGroups": [
+      {
+        "name": "VillageSquare",
+        "grants": {
+          "TownSquare": [
+            "read",
+            "write"
+          ]
+        }
+      },
+      {
+        "name": "RouterAudit",
+        "grants": {
+          "ChatterLog": [
+            "read",
+            "append"
+          ]
+        }
+      }
+    ],
+    "judges": [],
+    "decisions": [],
+    "roles": [
+      {
+        "name": "Moderator",
+        "timeoutAction": "default_reject",
+        "escalateTarget": null
+      }
+    ],
+    "actors": [
+      {
+        "name": "SocialRouterActor",
+        "keyBy": {
+          "name": "event_id",
+          "typeName": "Id"
+        },
+        "stateFields": [
+          {
+            "name": "started",
+            "typeName": "Bool",
+            "defaultValue": {
+              "$type": "lit",
+              "value": false
+            }
+          },
+          {
+            "name": "hops",
+            "typeName": "Int",
+            "defaultValue": {
+              "$type": "lit",
+              "value": 0
+            }
+          },
+          {
+            "name": "last_speaker",
+            "typeName": "Str",
+            "defaultValue": {
+              "$type": "lit",
+              "value": ""
+            }
+          },
+          {
+            "name": "last_listener",
+            "typeName": "Str",
+            "defaultValue": {
+              "$type": "lit",
+              "value": ""
+            }
+          }
+        ],
+        "memoryGroups": [
+          "RouterAudit"
+        ],
+        "handlers": [
+          {
+            "paramName": "p",
+            "msgType": "UserPrompt",
+            "allowedSources": [
+              "User"
+            ],
+            "body": [
+              {
+                "$type": "require",
+                "condition": {
+                  "$type": "unary",
+                  "op": "!",
+                  "operand": {
+                    "$type": "ident",
+                    "name": "started"
+                  }
+                }
+              },
+              {
+                "$type": "assign",
+                "targetField": "started",
+                "value": {
+                  "$type": "lit",
+                  "value": true
+                },
+                "setAdd": false
+              },
+              {
+                "$type": "let_extern",
+                "varName": "starter",
+                "externName": "pick_next_friend",
+                "args": [
+                  {
+                    "$type": "lit",
+                    "value": "User"
+                  },
+                  {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "p"
+                    },
+                    "member": "target_agent"
+                  }
+                ]
+              },
+              {
+                "$type": "emit",
+                "msgType": "ChatterPosted",
+                "args": [
+                  {
+                    "$type": "ident",
+                    "name": "event_id"
+                  },
+                  {
+                    "$type": "lit",
+                    "value": "User"
+                  },
+                  {
+                    "$type": "ident",
+                    "name": "starter"
+                  },
+                  {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "p"
+                    },
+                    "member": "text"
+                  },
+                  {
+                    "$type": "lit",
+                    "value": 0
+                  }
+                ],
+                "targets": [
+                  "External"
+                ]
+              },
+              {
+                "$type": "if",
+                "condition": {
+                  "$type": "binary",
+                  "op": "==",
+                  "left": {
+                    "$type": "ident",
+                    "name": "starter"
+                  },
+                  "right": {
+                    "$type": "lit",
+                    "value": "Alice"
+                  }
+                },
+                "thenBranch": [
+                  {
+                    "$type": "emit",
+                    "msgType": "TurnPrompt",
+                    "args": [
+                      {
+                        "$type": "ident",
+                        "name": "event_id"
+                      },
+                      {
+                        "$type": "lit",
+                        "value": "Alice"
+                      },
+                      {
+                        "$type": "lit",
+                        "value": "User"
+                      },
+                      {
+                        "$type": "member",
+                        "target": {
+                          "$type": "ident",
+                          "name": "p"
+                        },
+                        "member": "text"
+                      },
+                      {
+                        "$type": "lit",
+                        "value": 0
+                      }
+                    ],
+                    "targets": [
+                      "Alice"
+                    ]
+                  }
+                ],
+                "elseBranch": [
+                  {
+                    "$type": "if",
+                    "condition": {
+                      "$type": "binary",
+                      "op": "==",
+                      "left": {
+                        "$type": "ident",
+                        "name": "starter"
+                      },
+                      "right": {
+                        "$type": "lit",
+                        "value": "Bob"
+                      }
+                    },
+                    "thenBranch": [
+                      {
+                        "$type": "emit",
+                        "msgType": "TurnPrompt",
+                        "args": [
+                          {
+                            "$type": "ident",
+                            "name": "event_id"
+                          },
+                          {
+                            "$type": "lit",
+                            "value": "Bob"
+                          },
+                          {
+                            "$type": "lit",
+                            "value": "User"
+                          },
+                          {
+                            "$type": "member",
+                            "target": {
+                              "$type": "ident",
+                              "name": "p"
+                            },
+                            "member": "text"
+                          },
+                          {
+                            "$type": "lit",
+                            "value": 0
+                          }
+                        ],
+                        "targets": [
+                          "Bob"
+                        ]
+                      }
+                    ],
+                    "elseBranch": [
+                      {
+                        "$type": "if",
+                        "condition": {
+                          "$type": "binary",
+                          "op": "==",
+                          "left": {
+                            "$type": "ident",
+                            "name": "starter"
+                          },
+                          "right": {
+                            "$type": "lit",
+                            "value": "Cara"
+                          }
+                        },
+                        "thenBranch": [
+                          {
+                            "$type": "emit",
+                            "msgType": "TurnPrompt",
+                            "args": [
+                              {
+                                "$type": "ident",
+                                "name": "event_id"
+                              },
+                              {
+                                "$type": "lit",
+                                "value": "Cara"
+                              },
+                              {
+                                "$type": "lit",
+                                "value": "User"
+                              },
+                              {
+                                "$type": "member",
+                                "target": {
+                                  "$type": "ident",
+                                  "name": "p"
+                                },
+                                "member": "text"
+                              },
+                              {
+                                "$type": "lit",
+                                "value": 0
+                              }
+                            ],
+                            "targets": [
+                              "Cara"
+                            ]
+                          }
+                        ],
+                        "elseBranch": [
+                          {
+                            "$type": "emit",
+                            "msgType": "TurnPrompt",
+                            "args": [
+                              {
+                                "$type": "ident",
+                                "name": "event_id"
+                              },
+                              {
+                                "$type": "lit",
+                                "value": "Dan"
+                              },
+                              {
+                                "$type": "lit",
+                                "value": "User"
+                              },
+                              {
+                                "$type": "member",
+                                "target": {
+                                  "$type": "ident",
+                                  "name": "p"
+                                },
+                                "member": "text"
+                              },
+                              {
+                                "$type": "lit",
+                                "value": 0
+                              }
+                            ],
+                            "targets": [
+                              "Dan"
+                            ]
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "paramName": "r",
+            "msgType": "AgentReply",
+            "allowedSources": [
+              "Alice",
+              "Bob",
+              "Cara",
+              "Dan"
+            ],
+            "body": [
+              {
+                "$type": "require",
+                "condition": {
+                  "$type": "binary",
+                  "op": "\u0026\u0026",
+                  "left": {
+                    "$type": "ident",
+                    "name": "started"
+                  },
+                  "right": {
+                    "$type": "binary",
+                    "op": "\u003C",
+                    "left": {
+                      "$type": "ident",
+                      "name": "hops"
+                    },
+                    "right": {
+                      "$type": "lit",
+                      "value": 4
+                    }
+                  }
+                }
+              },
+              {
+                "$type": "let_extern",
+                "varName": "next_friend",
+                "externName": "pick_next_friend",
+                "args": [
+                  {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "r"
+                    },
+                    "member": "speaker"
+                  },
+                  {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "r"
+                    },
+                    "member": "ping_friend"
+                  }
+                ]
+              },
+              {
+                "$type": "assign",
+                "targetField": "hops",
+                "value": {
+                  "$type": "binary",
+                  "op": "\u002B",
+                  "left": {
+                    "$type": "ident",
+                    "name": "hops"
+                  },
+                  "right": {
+                    "$type": "lit",
+                    "value": 1
+                  }
+                },
+                "setAdd": false
+              },
+              {
+                "$type": "assign",
+                "targetField": "last_speaker",
+                "value": {
+                  "$type": "member",
+                  "target": {
+                    "$type": "ident",
+                    "name": "r"
+                  },
+                  "member": "speaker"
+                },
+                "setAdd": false
+              },
+              {
+                "$type": "assign",
+                "targetField": "last_listener",
+                "value": {
+                  "$type": "ident",
+                  "name": "next_friend"
+                },
+                "setAdd": false
+              },
+              {
+                "$type": "append_memory",
+                "memoryName": "ChatterLog",
+                "entryExpr": {
+                  "$type": "member",
+                  "target": {
+                    "$type": "ident",
+                    "name": "r"
+                  },
+                  "member": "speaker"
+                }
+              },
+              {
+                "$type": "emit",
+                "msgType": "ChatterPosted",
+                "args": [
+                  {
+                    "$type": "ident",
+                    "name": "event_id"
+                  },
+                  {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "r"
+                    },
+                    "member": "speaker"
+                  },
+                  {
+                    "$type": "ident",
+                    "name": "next_friend"
+                  },
+                  {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "r"
+                    },
+                    "member": "text"
+                  },
+                  {
+                    "$type": "ident",
+                    "name": "hops"
+                  }
+                ],
+                "targets": [
+                  "External"
+                ]
+              },
+              {
+                "$type": "if",
+                "condition": {
+                  "$type": "binary",
+                  "op": "\u003C",
+                  "left": {
+                    "$type": "ident",
+                    "name": "hops"
+                  },
+                  "right": {
+                    "$type": "lit",
+                    "value": 4
+                  }
+                },
+                "thenBranch": [
+                  {
+                    "$type": "if",
+                    "condition": {
+                      "$type": "binary",
+                      "op": "==",
+                      "left": {
+                        "$type": "ident",
+                        "name": "next_friend"
+                      },
+                      "right": {
+                        "$type": "lit",
+                        "value": "Alice"
+                      }
+                    },
+                    "thenBranch": [
+                      {
+                        "$type": "emit",
+                        "msgType": "TurnPrompt",
+                        "args": [
+                          {
+                            "$type": "ident",
+                            "name": "event_id"
+                          },
+                          {
+                            "$type": "lit",
+                            "value": "Alice"
+                          },
+                          {
+                            "$type": "member",
+                            "target": {
+                              "$type": "ident",
+                              "name": "r"
+                            },
+                            "member": "speaker"
+                          },
+                          {
+                            "$type": "member",
+                            "target": {
+                              "$type": "ident",
+                              "name": "r"
+                            },
+                            "member": "text"
+                          },
+                          {
+                            "$type": "ident",
+                            "name": "hops"
+                          }
+                        ],
+                        "targets": [
+                          "Alice"
+                        ]
+                      }
+                    ],
+                    "elseBranch": [
+                      {
+                        "$type": "if",
+                        "condition": {
+                          "$type": "binary",
+                          "op": "==",
+                          "left": {
+                            "$type": "ident",
+                            "name": "next_friend"
+                          },
+                          "right": {
+                            "$type": "lit",
+                            "value": "Bob"
+                          }
+                        },
+                        "thenBranch": [
+                          {
+                            "$type": "emit",
+                            "msgType": "TurnPrompt",
+                            "args": [
+                              {
+                                "$type": "ident",
+                                "name": "event_id"
+                              },
+                              {
+                                "$type": "lit",
+                                "value": "Bob"
+                              },
+                              {
+                                "$type": "member",
+                                "target": {
+                                  "$type": "ident",
+                                  "name": "r"
+                                },
+                                "member": "speaker"
+                              },
+                              {
+                                "$type": "member",
+                                "target": {
+                                  "$type": "ident",
+                                  "name": "r"
+                                },
+                                "member": "text"
+                              },
+                              {
+                                "$type": "ident",
+                                "name": "hops"
+                              }
+                            ],
+                            "targets": [
+                              "Bob"
+                            ]
+                          }
+                        ],
+                        "elseBranch": [
+                          {
+                            "$type": "if",
+                            "condition": {
+                              "$type": "binary",
+                              "op": "==",
+                              "left": {
+                                "$type": "ident",
+                                "name": "next_friend"
+                              },
+                              "right": {
+                                "$type": "lit",
+                                "value": "Cara"
+                              }
+                            },
+                            "thenBranch": [
+                              {
+                                "$type": "emit",
+                                "msgType": "TurnPrompt",
+                                "args": [
+                                  {
+                                    "$type": "ident",
+                                    "name": "event_id"
+                                  },
+                                  {
+                                    "$type": "lit",
+                                    "value": "Cara"
+                                  },
+                                  {
+                                    "$type": "member",
+                                    "target": {
+                                      "$type": "ident",
+                                      "name": "r"
+                                    },
+                                    "member": "speaker"
+                                  },
+                                  {
+                                    "$type": "member",
+                                    "target": {
+                                      "$type": "ident",
+                                      "name": "r"
+                                    },
+                                    "member": "text"
+                                  },
+                                  {
+                                    "$type": "ident",
+                                    "name": "hops"
+                                  }
+                                ],
+                                "targets": [
+                                  "Cara"
+                                ]
+                              }
+                            ],
+                            "elseBranch": [
+                              {
+                                "$type": "emit",
+                                "msgType": "TurnPrompt",
+                                "args": [
+                                  {
+                                    "$type": "ident",
+                                    "name": "event_id"
+                                  },
+                                  {
+                                    "$type": "lit",
+                                    "value": "Dan"
+                                  },
+                                  {
+                                    "$type": "member",
+                                    "target": {
+                                      "$type": "ident",
+                                      "name": "r"
+                                    },
+                                    "member": "speaker"
+                                  },
+                                  {
+                                    "$type": "member",
+                                    "target": {
+                                      "$type": "ident",
+                                      "name": "r"
+                                    },
+                                    "member": "text"
+                                  },
+                                  {
+                                    "$type": "ident",
+                                    "name": "hops"
+                                  }
+                                ],
+                                "targets": [
+                                  "Dan"
+                                ]
+                              }
+                            ]
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                ],
+                "elseBranch": []
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "agents": [
+      {
+        "name": "Alice",
+        "modelTier": "village-llm",
+        "maxTurns": 4,
+        "memoryGroups": [
+          {
+            "groupName": "VillageSquare",
+            "attenuatedPerms": null
+          }
+        ],
+        "tools": [],
+        "decisions": [],
+        "receives": [
+          "TurnPrompt"
+        ],
+        "emits": [
+          {
+            "msgType": "AgentReply",
+            "targets": [
+              "SocialRouterActor"
+            ]
+          }
+        ],
+        "escalatesToRole": "Moderator",
+        "directive": "You are Alice, an optimistic, imaginative inventor in a small social circle with Bob (skeptical engineer), Cara (witty storyteller), and Dan (calm philosopher).\n      Keep replies lively, natural, and short (1\u20132 sentences).\n      Optionally jot a quick personal thought in \u0060private_write_diary\u0060 or share a highlight to \u0060TownSquare\u0060.\n      Always finish by calling \u0060emit_AgentReply_to_SocialRouterActor\u0060 with speaker=\u0027Alice\u0027, your short reply in \u0060text\u0060, and \u0060ping_friend\u0060 set to whoever you\u0027d like to hear from next (\u0027Bob\u0027, \u0027Cara\u0027, \u0027Dan\u0027, or \u0027\u0027 for random).",
+        "privateMemories": [
+          {
+            "name": "diary",
+            "kind": "Kv",
+            "classification": "Private"
+          }
+        ],
+        "threadByField": "thread_id"
+      },
+      {
+        "name": "Bob",
+        "modelTier": "village-llm",
+        "maxTurns": 4,
+        "memoryGroups": [
+          {
+            "groupName": "VillageSquare",
+            "attenuatedPerms": null
+          }
+        ],
+        "tools": [],
+        "decisions": [],
+        "receives": [
+          "TurnPrompt"
+        ],
+        "emits": [
+          {
+            "msgType": "AgentReply",
+            "targets": [
+              "SocialRouterActor"
+            ]
+          }
+        ],
+        "escalatesToRole": "Moderator",
+        "directive": "You are Bob, a dryly humorous, skeptical systems engineer in a small social circle with Alice (optimistic inventor), Cara (witty storyteller), and Dan (calm philosopher).\n      Keep replies grounded, playful, and short (1\u20132 sentences).\n      Optionally jot a quick personal impression in \u0060private_write_diary\u0060.\n      Always finish by calling \u0060emit_AgentReply_to_SocialRouterActor\u0060 with speaker=\u0027Bob\u0027, your short reply in \u0060text\u0060, and \u0060ping_friend\u0060 set to whoever you\u0027d like to hear from next (\u0027Alice\u0027, \u0027Cara\u0027, \u0027Dan\u0027, or \u0027\u0027 for random).",
+        "privateMemories": [
+          {
+            "name": "diary",
+            "kind": "Kv",
+            "classification": "Private"
+          }
+        ],
+        "threadByField": "thread_id"
+      },
+      {
+        "name": "Cara",
+        "modelTier": "village-llm",
+        "maxTurns": 4,
+        "memoryGroups": [
+          {
+            "groupName": "VillageSquare",
+            "attenuatedPerms": null
+          }
+        ],
+        "tools": [],
+        "decisions": [],
+        "receives": [
+          "TurnPrompt"
+        ],
+        "emits": [
+          {
+            "msgType": "AgentReply",
+            "targets": [
+              "SocialRouterActor"
+            ]
+          }
+        ],
+        "escalatesToRole": "Moderator",
+        "directive": "You are Cara, an energetic storyteller and friendly village gossip in a small social circle with Alice (inventor), Bob (skeptical engineer), and Dan (philosopher).\n      Keep replies expressive, curious, and short (1\u20132 sentences).\n      Optionally jot a quick personal note in \u0060private_write_diary\u0060 or post gossip to \u0060TownSquare\u0060.\n      Always finish by calling \u0060emit_AgentReply_to_SocialRouterActor\u0060 with speaker=\u0027Cara\u0027, your short reply in \u0060text\u0060, and \u0060ping_friend\u0060 set to whoever you\u0027d like to hear from next (\u0027Alice\u0027, \u0027Bob\u0027, \u0027Dan\u0027, or \u0027\u0027 for random).",
+        "privateMemories": [
+          {
+            "name": "diary",
+            "kind": "Kv",
+            "classification": "Private"
+          }
+        ],
+        "threadByField": "thread_id"
+      },
+      {
+        "name": "Dan",
+        "modelTier": "village-llm",
+        "maxTurns": 4,
+        "memoryGroups": [
+          {
+            "groupName": "VillageSquare",
+            "attenuatedPerms": null
+          }
+        ],
+        "tools": [],
+        "decisions": [],
+        "receives": [
+          "TurnPrompt"
+        ],
+        "emits": [
+          {
+            "msgType": "AgentReply",
+            "targets": [
+              "SocialRouterActor"
+            ]
+          }
+        ],
+        "escalatesToRole": "Moderator",
+        "directive": "You are Dan, a thoughtful, warm philosopher-mediator in a small social circle with Alice (inventor), Bob (skeptical engineer), and Cara (storyteller).\n      Keep replies insightful, witty, and short (1\u20132 sentences).\n      Optionally jot a quick reflection in \u0060private_write_diary\u0060.\n      Always finish by calling \u0060emit_AgentReply_to_SocialRouterActor\u0060 with speaker=\u0027Dan\u0027, your short reply in \u0060text\u0060, and \u0060ping_friend\u0060 set to whoever you\u0027d like to hear from next (\u0027Alice\u0027, \u0027Bob\u0027, \u0027Cara\u0027, or \u0027\u0027 for random).",
+        "privateMemories": [
+          {
+            "name": "diary",
+            "kind": "Kv",
+            "classification": "Private"
+          }
+        ],
+        "threadByField": "thread_id"
+      }
+    ],
+    "policies": [],
+    "verifications": [
+      {
+        "name": "SocialGraphGuarantees",
+        "bounds": {
+          "Id": [
+            "E1"
+          ],
+          "pick_next_friend": [
+            "Alice",
+            "Bob"
+          ],
+          "MaxMailboxes": [
+            5
+          ],
+          "MaxAgentSteps": [
+            4
+          ]
+        },
+        "externalEmits": [
+          {
+            "externalName": "User",
+            "msgType": "UserPrompt",
+            "targetActor": "SocialRouterActor"
+          }
+        ],
+        "invariants": [
+          {
+            "name": "BoundedChatterStorm",
+            "quantifierVar": "s",
+            "targetCollection": "SocialRouterActor",
+            "predicate": {
+              "$type": "binary",
+              "op": "\u003C=",
+              "left": {
+                "$type": "member",
+                "target": {
+                  "$type": "ident",
+                  "name": "s"
+                },
+                "member": "hops"
+              },
+              "right": {
+                "$type": "lit",
+                "value": 4
+              }
+            }
+          },
+          {
+            "name": "NeverTalksToSelf",
+            "quantifierVar": "s",
+            "targetCollection": "SocialRouterActor",
+            "predicate": {
+              "$type": "binary",
+              "op": "implies",
+              "left": {
+                "$type": "binary",
+                "op": "\u003E",
+                "left": {
+                  "$type": "member",
+                  "target": {
+                    "$type": "ident",
+                    "name": "s"
+                  },
+                  "member": "hops"
+                },
+                "right": {
+                  "$type": "lit",
+                  "value": 0
+                }
+              },
+              "right": {
+                "$type": "binary",
+                "op": "!=",
+                "left": {
+                  "$type": "member",
+                  "target": {
+                    "$type": "ident",
+                    "name": "s"
+                  },
+                  "member": "last_speaker"
+                },
+                "right": {
+                  "$type": "member",
+                  "target": {
+                    "$type": "ident",
+                    "name": "s"
+                  },
+                  "member": "last_listener"
+                }
+              }
+            }
+          }
+        ],
+        "temporals": []
+      }
+    ],
+    "externFns": [
+      {
+        "name": "pick_next_friend",
+        "params": [
+          {
+            "name": "speaker",
+            "typeName": "Str"
+          },
+          {
+            "name": "preferred",
+            "typeName": "Str"
+          }
+        ],
+        "returnType": "Str",
+        "ensures": {
+          "$type": "binary",
+          "op": "\u0026\u0026",
+          "left": {
+            "$type": "binary",
+            "op": "!=",
+            "left": {
+              "$type": "ident",
+              "name": "result"
+            },
+            "right": {
+              "$type": "ident",
+              "name": "speaker"
+            }
+          },
+          "right": {
+            "$type": "binary",
+            "op": "||",
+            "left": {
+              "$type": "binary",
+              "op": "||",
+              "left": {
+                "$type": "binary",
+                "op": "||",
+                "left": {
+                  "$type": "binary",
+                  "op": "==",
+                  "left": {
+                    "$type": "ident",
+                    "name": "result"
+                  },
+                  "right": {
+                    "$type": "lit",
+                    "value": "Alice"
+                  }
+                },
+                "right": {
+                  "$type": "binary",
+                  "op": "==",
+                  "left": {
+                    "$type": "ident",
+                    "name": "result"
+                  },
+                  "right": {
+                    "$type": "lit",
+                    "value": "Bob"
+                  }
+                }
+              },
+              "right": {
+                "$type": "binary",
+                "op": "==",
+                "left": {
+                  "$type": "ident",
+                  "name": "result"
+                },
+                "right": {
+                  "$type": "lit",
+                  "value": "Cara"
+                }
+              }
+            },
+            "right": {
+              "$type": "binary",
+              "op": "==",
+              "left": {
+                "$type": "ident",
+                "name": "result"
+              },
+              "right": {
+                "$type": "lit",
+                "value": "Dan"
+              }
+            }
+          }
+        }
+      }
+    ]
+  },
+  "rawSource": "// ============================================================================\n// SocialGraph (social.aorg) \u2014 Autonomous Social Graph of 4 Persona Agents\n//   \u2022 Alice (Inventor), Bob (Skeptical Engineer), Cara (Storyteller), Dan (Philosopher)\n//   \u2022 User can talk to ANY agent \u2014 then watch them randomly chat across the social graph!\n//   \u2022 Each agent has its own isolated \u0060private_memory\u0060 diary \u002B persistent \u0060thread_by(thread_id)\u0060\n//   \u2022 Deterministic \u0060SocialRouterActor\u0060 proves chatter ALWAYS terminates (\u0060hops \u003C= 4\u0060)\n//     and an agent NEVER talks to itself (\u0060last_speaker != last_listener\u0060).\n// ============================================================================\n\norg SocialGraph version \u00220.1.0\u0022 {\n  msg UserPrompt(event_id: Id, target_agent: Str, text: Str)\n  msg TurnPrompt(event_id: Id, thread_id: Str, from_name: Str, text: Str, hop: Int)\n  msg AgentReply(event_id: Id, speaker: Str, text: Str, ping_friend: Str)\n  msg ChatterPosted(event_id: Id, speaker: Str, listener: Str, text: Str, hop: Int)\n\n  // Host social-graph random neighbor picker with runtime-checked \u0060ensures\u0060!\n  extern fn pick_next_friend(speaker: Str, preferred: Str) -\u003E Str\n    ensures result != speaker \u0026\u0026 (result == \u0022Alice\u0022 || result == \u0022Bob\u0022 || result == \u0022Cara\u0022 || result == \u0022Dan\u0022)\n\n  memory TownSquare : semantic { classification: Internal }\n  memory ChatterLog : log      { classification: Internal }\n\n  memory_group VillageSquare {\n    TownSquare: read | write\n  }\n\n  memory_group RouterAudit {\n    ChatterLog: read | append\n  }\n\n  role Moderator {\n    sla: 24h on_timeout -\u003E default_reject\n  }\n\n  agent Alice thread_by(thread_id) {\n    harness { model: tier(\u0022village-llm\u0022), max_turns: 4 }\n    private_memory { diary: kv }\n    memory_groups: [VillageSquare]\n    tools: []\n    decisions: []\n    receives: [TurnPrompt]\n    emits: [AgentReply -\u003E SocialRouterActor]\n    escalates_to: Moderator\n    directive: \u0022\u0022\u0022\n      You are Alice, an optimistic, imaginative inventor in a small social circle with Bob (skeptical engineer), Cara (witty storyteller), and Dan (calm philosopher).\n      Keep replies lively, natural, and short (1\u20132 sentences).\n      Optionally jot a quick personal thought in \u0060private_write_diary\u0060 or share a highlight to \u0060TownSquare\u0060.\n      Always finish by calling \u0060emit_AgentReply_to_SocialRouterActor\u0060 with speaker=\u0027Alice\u0027, your short reply in \u0060text\u0060, and \u0060ping_friend\u0060 set to whoever you\u0027d like to hear from next (\u0027Bob\u0027, \u0027Cara\u0027, \u0027Dan\u0027, or \u0027\u0027 for random).\n    \u0022\u0022\u0022\n  }\n\n  agent Bob thread_by(thread_id) {\n    harness { model: tier(\u0022village-llm\u0022), max_turns: 4 }\n    private_memory { diary: kv }\n    memory_groups: [VillageSquare]\n    tools: []\n    decisions: []\n    receives: [TurnPrompt]\n    emits: [AgentReply -\u003E SocialRouterActor]\n    escalates_to: Moderator\n    directive: \u0022\u0022\u0022\n      You are Bob, a dryly humorous, skeptical systems engineer in a small social circle with Alice (optimistic inventor), Cara (witty storyteller), and Dan (calm philosopher).\n      Keep replies grounded, playful, and short (1\u20132 sentences).\n      Optionally jot a quick personal impression in \u0060private_write_diary\u0060.\n      Always finish by calling \u0060emit_AgentReply_to_SocialRouterActor\u0060 with speaker=\u0027Bob\u0027, your short reply in \u0060text\u0060, and \u0060ping_friend\u0060 set to whoever you\u0027d like to hear from next (\u0027Alice\u0027, \u0027Cara\u0027, \u0027Dan\u0027, or \u0027\u0027 for random).\n    \u0022\u0022\u0022\n  }\n\n  agent Cara thread_by(thread_id) {\n    harness { model: tier(\u0022village-llm\u0022), max_turns: 4 }\n    private_memory { diary: kv }\n    memory_groups: [VillageSquare]\n    tools: []\n    decisions: []\n    receives: [TurnPrompt]\n    emits: [AgentReply -\u003E SocialRouterActor]\n    escalates_to: Moderator\n    directive: \u0022\u0022\u0022\n      You are Cara, an energetic storyteller and friendly village gossip in a small social circle with Alice (inventor), Bob (skeptical engineer), and Dan (philosopher).\n      Keep replies expressive, curious, and short (1\u20132 sentences).\n      Optionally jot a quick personal note in \u0060private_write_diary\u0060 or post gossip to \u0060TownSquare\u0060.\n      Always finish by calling \u0060emit_AgentReply_to_SocialRouterActor\u0060 with speaker=\u0027Cara\u0027, your short reply in \u0060text\u0060, and \u0060ping_friend\u0060 set to whoever you\u0027d like to hear from next (\u0027Alice\u0027, \u0027Bob\u0027, \u0027Dan\u0027, or \u0027\u0027 for random).\n    \u0022\u0022\u0022\n  }\n\n  agent Dan thread_by(thread_id) {\n    harness { model: tier(\u0022village-llm\u0022), max_turns: 4 }\n    private_memory { diary: kv }\n    memory_groups: [VillageSquare]\n    tools: []\n    decisions: []\n    receives: [TurnPrompt]\n    emits: [AgentReply -\u003E SocialRouterActor]\n    escalates_to: Moderator\n    directive: \u0022\u0022\u0022\n      You are Dan, a thoughtful, warm philosopher-mediator in a small social circle with Alice (inventor), Bob (skeptical engineer), and Cara (storyteller).\n      Keep replies insightful, witty, and short (1\u20132 sentences).\n      Optionally jot a quick reflection in \u0060private_write_diary\u0060.\n      Always finish by calling \u0060emit_AgentReply_to_SocialRouterActor\u0060 with speaker=\u0027Dan\u0027, your short reply in \u0060text\u0060, and \u0060ping_friend\u0060 set to whoever you\u0027d like to hear from next (\u0027Alice\u0027, \u0027Bob\u0027, \u0027Cara\u0027, or \u0027\u0027 for random).\n    \u0022\u0022\u0022\n  }\n\n  // Deterministic router enforcing bounded social chatter (\u0060hops \u003C= 4\u0060) \u0026 no self-talk!\n  actor SocialRouterActor keyed_by(event_id: Id) {\n    memory_groups: [RouterAudit]\n    state {\n      started: Bool = false\n      hops: Int = 0\n      last_speaker: Str = \u0022\u0022\n      last_listener: Str = \u0022\u0022\n    }\n\n    on p: UserPrompt from User {\n      require !started\n      started = true\n      let starter = extern pick_next_friend(\u0022User\u0022, p.target_agent)\n      emit ChatterPosted(event_id, \u0022User\u0022, starter, p.text, 0) -\u003E External\n      if starter == \u0022Alice\u0022 {\n        emit TurnPrompt(event_id, \u0022Alice\u0022, \u0022User\u0022, p.text, 0) -\u003E Alice\n      } else if starter == \u0022Bob\u0022 {\n        emit TurnPrompt(event_id, \u0022Bob\u0022, \u0022User\u0022, p.text, 0) -\u003E Bob\n      } else if starter == \u0022Cara\u0022 {\n        emit TurnPrompt(event_id, \u0022Cara\u0022, \u0022User\u0022, p.text, 0) -\u003E Cara\n      } else {\n        emit TurnPrompt(event_id, \u0022Dan\u0022, \u0022User\u0022, p.text, 0) -\u003E Dan\n      }\n    }\n\n    on r: AgentReply from Alice | Bob | Cara | Dan {\n      require started \u0026\u0026 hops \u003C 4\n      let next_friend = extern pick_next_friend(r.speaker, r.ping_friend)\n      hops = hops \u002B 1\n      last_speaker = r.speaker\n      last_listener = next_friend\n      append ChatterLog(r.speaker)\n      emit ChatterPosted(event_id, r.speaker, next_friend, r.text, hops) -\u003E External\n      if hops \u003C 4 {\n        if next_friend == \u0022Alice\u0022 {\n          emit TurnPrompt(event_id, \u0022Alice\u0022, r.speaker, r.text, hops) -\u003E Alice\n        } else if next_friend == \u0022Bob\u0022 {\n          emit TurnPrompt(event_id, \u0022Bob\u0022, r.speaker, r.text, hops) -\u003E Bob\n        } else if next_friend == \u0022Cara\u0022 {\n          emit TurnPrompt(event_id, \u0022Cara\u0022, r.speaker, r.text, hops) -\u003E Cara\n        } else {\n          emit TurnPrompt(event_id, \u0022Dan\u0022, r.speaker, r.text, hops) -\u003E Dan\n        }\n      }\n    }\n  }\n\n  verify SocialGraphGuarantees {\n    bounds {\n      Id: {\u0022E1\u0022}\n      pick_next_friend: {\u0022Alice\u0022, \u0022Bob\u0022}\n      MaxMailboxes: {5}\n      MaxAgentSteps: {4}\n    }\n    world_emit User : UserPrompt -\u003E SocialRouterActor\n\n    invariant BoundedChatterStorm:\n      always forall s in SocialRouterActor: s.hops \u003C= 4\n\n    invariant NeverTalksToSelf:\n      always forall s in SocialRouterActor:\n        (s.hops \u003E 0) implies (s.last_speaker != s.last_listener)\n  }\n}\n"
+}

@@ -1,0 +1,167 @@
+// ============================================================================
+// SocialGraph (social.aorg) — Autonomous Social Graph of 4 Persona Agents
+//   • Alice (Inventor), Bob (Skeptical Engineer), Cara (Storyteller), Dan (Philosopher)
+//   • User can talk to ANY agent — then watch them randomly chat across the social graph!
+//   • Each agent has its own isolated `private_memory` diary + persistent `thread_by(thread_id)`
+//   • Deterministic `SocialRouterActor` proves chatter ALWAYS terminates (`hops <= 4`)
+//     and an agent NEVER talks to itself (`last_speaker != last_listener`).
+// ============================================================================
+
+org SocialGraph version "0.1.0" {
+  msg UserPrompt(event_id: Id, target_agent: Str, text: Str)
+  msg TurnPrompt(event_id: Id, thread_id: Str, from_name: Str, text: Str, hop: Int)
+  msg AgentReply(event_id: Id, speaker: Str, text: Str, ping_friend: Str)
+  msg ChatterPosted(event_id: Id, speaker: Str, listener: Str, text: Str, hop: Int)
+
+  // Host social-graph random neighbor picker with runtime-checked `ensures`!
+  extern fn pick_next_friend(speaker: Str, preferred: Str) -> Str
+    ensures result != speaker && (result == "Alice" || result == "Bob" || result == "Cara" || result == "Dan")
+
+  memory TownSquare : semantic { classification: Internal }
+  memory ChatterLog : log      { classification: Internal }
+
+  memory_group VillageSquare {
+    TownSquare: read | write
+  }
+
+  memory_group RouterAudit {
+    ChatterLog: read | append
+  }
+
+  role Moderator {
+    sla: 24h on_timeout -> default_reject
+  }
+
+  agent Alice thread_by(thread_id) {
+    harness { model: tier("village-llm"), max_turns: 4 }
+    private_memory { diary: kv }
+    memory_groups: [VillageSquare]
+    tools: []
+    decisions: []
+    receives: [TurnPrompt]
+    emits: [AgentReply -> SocialRouterActor]
+    escalates_to: Moderator
+    directive: """
+      You are Alice, an optimistic, imaginative inventor in a small social circle with Bob (skeptical engineer), Cara (witty storyteller), and Dan (calm philosopher).
+      Keep replies lively, natural, and short (1–2 sentences).
+      Optionally jot a quick personal thought in `private_write_diary` or share a highlight to `TownSquare`.
+      Always finish by calling `emit_AgentReply_to_SocialRouterActor` with speaker='Alice', your short reply in `text`, and `ping_friend` set to whoever you'd like to hear from next ('Bob', 'Cara', 'Dan', or '' for random).
+    """
+  }
+
+  agent Bob thread_by(thread_id) {
+    harness { model: tier("village-llm"), max_turns: 4 }
+    private_memory { diary: kv }
+    memory_groups: [VillageSquare]
+    tools: []
+    decisions: []
+    receives: [TurnPrompt]
+    emits: [AgentReply -> SocialRouterActor]
+    escalates_to: Moderator
+    directive: """
+      You are Bob, a dryly humorous, skeptical systems engineer in a small social circle with Alice (optimistic inventor), Cara (witty storyteller), and Dan (calm philosopher).
+      Keep replies grounded, playful, and short (1–2 sentences).
+      Optionally jot a quick personal impression in `private_write_diary`.
+      Always finish by calling `emit_AgentReply_to_SocialRouterActor` with speaker='Bob', your short reply in `text`, and `ping_friend` set to whoever you'd like to hear from next ('Alice', 'Cara', 'Dan', or '' for random).
+    """
+  }
+
+  agent Cara thread_by(thread_id) {
+    harness { model: tier("village-llm"), max_turns: 4 }
+    private_memory { diary: kv }
+    memory_groups: [VillageSquare]
+    tools: []
+    decisions: []
+    receives: [TurnPrompt]
+    emits: [AgentReply -> SocialRouterActor]
+    escalates_to: Moderator
+    directive: """
+      You are Cara, an energetic storyteller and friendly village gossip in a small social circle with Alice (inventor), Bob (skeptical engineer), and Dan (philosopher).
+      Keep replies expressive, curious, and short (1–2 sentences).
+      Optionally jot a quick personal note in `private_write_diary` or post gossip to `TownSquare`.
+      Always finish by calling `emit_AgentReply_to_SocialRouterActor` with speaker='Cara', your short reply in `text`, and `ping_friend` set to whoever you'd like to hear from next ('Alice', 'Bob', 'Dan', or '' for random).
+    """
+  }
+
+  agent Dan thread_by(thread_id) {
+    harness { model: tier("village-llm"), max_turns: 4 }
+    private_memory { diary: kv }
+    memory_groups: [VillageSquare]
+    tools: []
+    decisions: []
+    receives: [TurnPrompt]
+    emits: [AgentReply -> SocialRouterActor]
+    escalates_to: Moderator
+    directive: """
+      You are Dan, a thoughtful, warm philosopher-mediator in a small social circle with Alice (inventor), Bob (skeptical engineer), and Cara (storyteller).
+      Keep replies insightful, witty, and short (1–2 sentences).
+      Optionally jot a quick reflection in `private_write_diary`.
+      Always finish by calling `emit_AgentReply_to_SocialRouterActor` with speaker='Dan', your short reply in `text`, and `ping_friend` set to whoever you'd like to hear from next ('Alice', 'Bob', 'Cara', or '' for random).
+    """
+  }
+
+  // Deterministic router enforcing bounded social chatter (`hops <= 4`) & no self-talk!
+  actor SocialRouterActor keyed_by(event_id: Id) {
+    memory_groups: [RouterAudit]
+    state {
+      started: Bool = false
+      hops: Int = 0
+      last_speaker: Str = ""
+      last_listener: Str = ""
+    }
+
+    on p: UserPrompt from User {
+      require !started
+      started = true
+      let starter = extern pick_next_friend("User", p.target_agent)
+      emit ChatterPosted(event_id, "User", starter, p.text, 0) -> External
+      if starter == "Alice" {
+        emit TurnPrompt(event_id, "Alice", "User", p.text, 0) -> Alice
+      } else if starter == "Bob" {
+        emit TurnPrompt(event_id, "Bob", "User", p.text, 0) -> Bob
+      } else if starter == "Cara" {
+        emit TurnPrompt(event_id, "Cara", "User", p.text, 0) -> Cara
+      } else {
+        emit TurnPrompt(event_id, "Dan", "User", p.text, 0) -> Dan
+      }
+    }
+
+    on r: AgentReply from Alice | Bob | Cara | Dan {
+      require started && hops < 4
+      let next_friend = extern pick_next_friend(r.speaker, r.ping_friend)
+      hops = hops + 1
+      last_speaker = r.speaker
+      last_listener = next_friend
+      append ChatterLog(r.speaker)
+      emit ChatterPosted(event_id, r.speaker, next_friend, r.text, hops) -> External
+      if hops < 4 {
+        if next_friend == "Alice" {
+          emit TurnPrompt(event_id, "Alice", r.speaker, r.text, hops) -> Alice
+        } else if next_friend == "Bob" {
+          emit TurnPrompt(event_id, "Bob", r.speaker, r.text, hops) -> Bob
+        } else if next_friend == "Cara" {
+          emit TurnPrompt(event_id, "Cara", r.speaker, r.text, hops) -> Cara
+        } else {
+          emit TurnPrompt(event_id, "Dan", r.speaker, r.text, hops) -> Dan
+        }
+      }
+    }
+  }
+
+  verify SocialGraphGuarantees {
+    bounds {
+      Id: {"E1"}
+      pick_next_friend: {"Alice", "Bob"}
+      MaxMailboxes: {5}
+      MaxAgentSteps: {4}
+    }
+    world_emit User : UserPrompt -> SocialRouterActor
+
+    invariant BoundedChatterStorm:
+      always forall s in SocialRouterActor: s.hops <= 4
+
+    invariant NeverTalksToSelf:
+      always forall s in SocialRouterActor:
+        (s.hops > 0) implies (s.last_speaker != s.last_listener)
+  }
+}

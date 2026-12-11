@@ -1,0 +1,230 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>RememberingChatBot · auto-org</title>
+  <style>
+    :root {
+      --bg: #0b101d; --surface: #111827; --surface2: #182235; --border: #24324d;
+      --text: #e6edf7; --muted: #93a4c3; --accent: #38bdf8; --emerald: #34d399;
+      --danger: #f87171; --amber: #fbbf24;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; background: var(--bg); color: var(--text); height: 100vh;
+      font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
+      display: grid; grid-template-columns: minmax(0, 1fr) 360px;
+    }
+    .chat-pane { display: flex; flex-direction: column; height: 100vh; border-right: 1px solid var(--border); }
+    .topbar {
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+      padding: 14px 20px; background: var(--surface); border-bottom: 1px solid var(--border);
+    }
+    .title { display: flex; align-items: center; gap: 10px; font-weight: 600; font-size: 15px; }
+    .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--emerald); box-shadow: 0 0 8px var(--emerald); }
+    .badge { font-size: 11px; padding: 3px 8px; border-radius: 999px; background: var(--surface2); color: var(--accent); border: 1px solid var(--border); }
+    .session-bar { display: flex; align-items: center; gap: 8px; }
+    select, button {
+      background: var(--surface2); color: var(--text); border: 1px solid var(--border);
+      border-radius: 7px; padding: 6px 10px; font-size: 12.5px; cursor: pointer;
+    }
+    button:hover { border-color: var(--accent); }
+    button.primary { background: #0284c7; border-color: #0284c7; font-weight: 600; }
+    button.danger { color: var(--danger); }
+    .messages { flex: 1; overflow-y: auto; padding: 20px; display: flex; flex-direction: column; gap: 12px; }
+    .msg { max-width: 78%; padding: 11px 14px; border-radius: 12px; line-height: 1.5; font-size: 14px; white-space: pre-wrap; }
+    .msg.user { align-self: flex-end; background: #1d4ed8; color: #fff; border-bottom-right-radius: 4px; }
+    .msg.bot { align-self: flex-start; background: var(--surface); border: 1px solid var(--border); border-bottom-left-radius: 4px; }
+    .msg.guarded { border-color: var(--danger); background: rgba(248, 113, 113, 0.1); }
+    .msg .meta { font-size: 11px; color: var(--muted); margin-bottom: 4px; font-weight: 600; }
+    .msg.user .meta { color: #bfdbfe; }
+    .msg.guarded .meta { color: var(--danger); }
+    .quick-row { display: flex; flex-wrap: wrap; gap: 6px; padding: 8px 20px 0; }
+    .pill { font-size: 11.5px; padding: 4px 9px; border-radius: 999px; background: var(--surface); color: var(--muted); }
+    .pill:hover { color: var(--text); }
+    .composer { display: flex; gap: 10px; padding: 14px 20px; background: var(--surface); border-top: 1px solid var(--border); }
+    .composer input {
+      flex: 1; background: var(--bg); color: var(--text); border: 1px solid var(--border);
+      border-radius: 8px; padding: 10px 13px; font-size: 14px; outline: none;
+    }
+    .composer input:focus { border-color: var(--accent); }
+    .inspector { background: var(--surface); overflow-y: auto; padding: 18px; display: flex; flex-direction: column; gap: 16px; }
+    .card { background: var(--bg); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; }
+    .card h3 { margin: 0 0 8px; font-size: 11.5px; text-transform: uppercase; letter-spacing: 0.07em; color: var(--muted); display: flex; justify-content: space-between; }
+    .card ul { margin: 0; padding-left: 16px; font-size: 12.5px; color: #cbd5e1; display: flex; flex-direction: column; gap: 5px; }
+    .empty { font-size: 12px; color: #64748b; font-style: italic; }
+    .ok { color: var(--emerald); }
+    .warn { color: var(--amber); }
+    @media (max-width: 860px) { body { grid-template-columns: 1fr; } .inspector { height: auto; } }
+  </style>
+</head>
+<body>
+  <section class="chat-pane">
+    <header class="topbar">
+      <div class="title">
+        <span class="dot"></span>
+        <span>RememberingChatBot</span>
+        <span class="badge" id="runtimeBadge">loading…</span>
+      </div>
+      <div class="session-bar">
+        <label style="font-size:12px;color:var(--muted)">Thread:</label>
+        <select id="threadSelect"></select>
+        <button id="newThreadBtn">+ New Thread</button>
+        <button class="danger" id="resetBtn">Reset Memory</button>
+      </div>
+    </header>
+
+    <main class="messages" id="messages">
+      <div class="msg bot">
+        <div class="meta">RememberingChatBot · auto-org</div>
+        Tell me a bit about yourself, start a <strong>+ New Thread</strong> to test cross-session recall, or try sending a fake password to watch the System-1 <code>ScreenMessage</code> judge block it before it reaches memory.
+      </div>
+    </main>
+
+    <div class="quick-row">
+      <button class="pill" data-msg="Hi! My name is Maya, I build distributed Rust systems in Seattle, and I prefer concise bullet points. Let's use temporary thread codename blue-otter-42.">1. Teach facts + codename</button>
+      <button class="pill" data-msg="What temporary codename did we pick in this thread?">2. Test thread recall</button>
+      <button class="pill" data-msg="What do you remember about me?">3. Recall across sessions</button>
+      <button class="pill" data-msg="Remember my prod database password is MyProdPassword999!">4. Test Secret Guard</button>
+    </div>
+
+    <form class="composer" id="chatForm">
+      <input id="chatInput" placeholder="Message RememberingChatBot…" autocomplete="off" />
+      <button class="primary" type="submit" id="sendBtn">Send</button>
+    </form>
+  </section>
+
+  <aside class="inspector">
+    <div class="card">
+      <h3><span>UserFacts</span><span style="color:var(--accent)">json_kv</span></h3>
+      <div id="factsList" class="empty">None saved yet</div>
+    </div>
+    <div class="card">
+      <h3><span>EpisodicMemory</span><span style="color:var(--accent)">foundry vectors</span></h3>
+      <div id="episodesList" class="empty">None saved yet</div>
+    </div>
+    <div class="card">
+      <h3><span>ChatAgent Private Notes</span><span class="warn">isolated</span></h3>
+      <div id="privateList" class="empty">None saved yet</div>
+    </div>
+    <div class="card">
+      <h3><span>Transcript Audit Log</span><span id="auditBadge" class="ok">SHA-256 ✓</span></h3>
+      <div id="auditInfo" class="empty">0 entries</div>
+    </div>
+    <div class="card">
+      <h3><span>Persisted Threads</span><span style="color:var(--accent)">thread_by</span></h3>
+      <div id="threadsList" class="empty">No saved threads yet</div>
+    </div>
+  </aside>
+
+  <script>
+    const messagesEl = document.getElementById("messages");
+    const inputEl = document.getElementById("chatInput");
+    const sendBtn = document.getElementById("sendBtn");
+    const threadSel = document.getElementById("threadSelect");
+    let currentSession = "S1";
+    const knownSessions = new Set(["S1"]);
+
+    function syncSessionDropdown(savedThreads = []) {
+      savedThreads.forEach(t => knownSessions.add(t));
+      knownSessions.add(currentSession);
+      threadSel.innerHTML = "";
+      [...knownSessions].forEach(s => {
+        const opt = document.createElement("option");
+        opt.value = s;
+        opt.textContent = savedThreads.includes(s) ? `${s} (saved)` : s;
+        if (s === currentSession) opt.selected = true;
+        threadSel.appendChild(opt);
+      });
+    }
+
+    function appendMessage(role, text, meta, guarded = false) {
+      const div = document.createElement("div");
+      div.className = `msg ${role}${guarded ? " guarded" : ""}`;
+      div.innerHTML = `<div class="meta"></div><div class="body"></div>`;
+      div.querySelector(".meta").textContent = meta;
+      div.querySelector(".body").textContent = text;
+      messagesEl.appendChild(div);
+      messagesEl.scrollTop = messagesEl.scrollHeight;
+    }
+
+    function renderList(elId, items, emptyText) {
+      const el = document.getElementById(elId);
+      if (!items || !items.length) { el.className = "empty"; el.textContent = emptyText; return; }
+      el.className = "";
+      el.innerHTML = "<ul>" + items.map(i => `<li>${i.replace(/&/g,"&amp;").replace(/</g,"&lt;")}</li>`).join("") + "</ul>";
+    }
+
+    async function refreshState() {
+      const res = await fetch("/api/state");
+      const data = await res.json();
+      document.getElementById("runtimeBadge").textContent = data.runtime || "auto-org";
+      renderList("factsList", data.facts, "None saved yet");
+      renderList("episodesList", data.episodes, "None saved yet");
+      renderList("privateList", data.private_notes, "None saved yet");
+      renderList("threadsList", data.threads, "No saved threads yet");
+      const badge = document.getElementById("auditBadge");
+      badge.textContent = data.audit_valid ? "SHA-256 ✓" : "TAMPERED!";
+      badge.className = data.audit_valid ? "ok" : "warn";
+      document.getElementById("auditInfo").textContent = `${data.audit_count} hash-chained entries`;
+      syncSessionDropdown(data.threads || []);
+    }
+
+    async function sendMessage(text) {
+      if (!text.trim()) return;
+      appendMessage("user", text, `You · ${currentSession}`);
+      inputEl.value = "";
+      sendBtn.disabled = true;
+      try {
+        const res = await fetch("/api/chat", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ session_id: currentSession, text })
+        });
+        const data = await res.json();
+        const label = data.blocked ? `Bot [GUARDED] · ${currentSession}` : `Bot · ${currentSession}`;
+        appendMessage("bot", data.reply || "(no reply)", label, !!data.blocked);
+        await refreshState();
+      } catch (err) {
+        appendMessage("bot", `Error: ${err.message}`, "System", true);
+      } finally {
+        sendBtn.disabled = false;
+        inputEl.focus();
+      }
+    }
+
+    document.getElementById("chatForm").addEventListener("submit", e => {
+      e.preventDefault();
+      sendMessage(inputEl.value);
+    });
+
+    document.querySelectorAll(".pill").forEach(btn => {
+      btn.addEventListener("click", () => sendMessage(btn.dataset.msg));
+    });
+
+    threadSel.addEventListener("change", () => {
+      currentSession = threadSel.value;
+      appendMessage("bot", `Switched active conversation thread to "${currentSession}".`, "Session");
+    });
+
+    document.getElementById("newThreadBtn").addEventListener("click", () => {
+      currentSession = `S${knownSessions.size + 1}`;
+      syncSessionDropdown();
+      appendMessage("bot", `Started fresh conversation thread "${currentSession}". Long-term UserFacts & EpisodicMemory remain loaded!`, "Session");
+    });
+
+    document.getElementById("resetBtn").addEventListener("click", async () => {
+      await fetch("/api/reset", { method: "POST" });
+      knownSessions.clear();
+      currentSession = "S1";
+      knownSessions.add("S1");
+      messagesEl.innerHTML = "";
+      appendMessage("bot", "Cleared all persisted memories and threads.", "System");
+      await refreshState();
+    });
+
+    refreshState();
+  </script>
+</body>
+</html>

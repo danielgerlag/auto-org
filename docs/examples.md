@@ -77,7 +77,8 @@ Every runnable example ships side-by-side **Microsoft Agent Framework (`.NET 10`
 | Example | MAF (`.NET 10`) | LangGraph (`Python 3.12`) |
 | :--- | :--- | :--- |
 | **SimpleSupportDesk** | `dotnet run --project examples/SimpleSupportDesk/maf` (or `-- --serve`) | `src/langgraph/.venv/bin/python examples/SimpleSupportDesk/langgraph/app.py` |
-| **RememberingChatBot** | `dotnet run --project examples/RememberingChatBot/maf -- --demo` (or omit `--demo` for interactive chat) | `src/langgraph/.venv/bin/python examples/RememberingChatBot/langgraph/app.py --demo` (or omit `--demo` for interactive chat) |
+| **RememberingChatBot** | `dotnet run --project examples/RememberingChatBot/maf` (Web UI on `:8080`, or `-- --demo`) | `src/langgraph/.venv/bin/python examples/RememberingChatBot/langgraph/app.py` (or `--demo`) |
+| **SocialGraph** | `dotnet run --project examples/SocialGraph/maf` (Live SVG Web UI on `:8082`, or `-- --demo`) | `src/langgraph/.venv/bin/python examples/SocialGraph/langgraph/app.py` (or `--demo`) |
 | **MemoryCompartments** | `dotnet run --project examples/MemoryCompartments/maf` | `src/langgraph/.venv/bin/python examples/MemoryCompartments/langgraph/app.py` |
 | **MiniSoftwareFactory** | `dotnet run --project examples/MiniSoftwareFactory/maf` (or `-- --serve`) | `src/langgraph/.venv/bin/python examples/MiniSoftwareFactory/langgraph/app.py` |
 
