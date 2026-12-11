@@ -43,3 +43,27 @@ endpoint = "https://daniel-foundry-eastus2.cognitiveservices.azure.com"
 deployment = "gpt-4o-mini-tts"
 voice = "nova"
 instructions = "Clear, warm, energetic developer-advocate tutorial narration at a natural brisk pace."
+
+# Declarative CLI binding for the official Microsoft `@playwright/cli` tool (`libs/playwright/playwright.aorg`).
+# Session-isolated per project (`-s={correlation_id}`) and works identically on MAF (.NET) and LangGraph (Python)!
+[tools."pw.PlaywrightCli"]
+backend = "cli"
+command = "npx"
+args = ["--yes", "@playwright/cli@latest", "-s={correlation_id}"]
+cwd = "../output/work"
+timeout_sec = 90
+subcommand.open = "open {url} --browser=chrome"
+subcommand.goto = "goto {url}"
+subcommand.resize = "resize {width} {height}"
+subcommand.snapshot = "snapshot"
+subcommand.click = "click {ref}"
+subcommand.fill = "fill {ref} {text}"
+subcommand.press = "press {key}"
+subcommand.highlight = "highlight {ref}"
+subcommand.scroll = "mousewheel {dx} {dy}"
+subcommand.screenshot = "screenshot --filename={filename}"
+subcommand.video_start = "video-start {filename}"
+subcommand.video_chapter = "video-chapter {title} --duration={duration_ms}"
+subcommand.video_show_actions = "video-show-actions --duration=600 --position=top-right"
+subcommand.video_stop = "video-stop"
+subcommand.close = "close"

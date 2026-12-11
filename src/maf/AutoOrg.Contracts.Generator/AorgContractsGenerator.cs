@@ -230,6 +230,14 @@ public sealed class AorgContractsGenerator : IIncrementalGenerator
                 return list;
             }
 
+            // Skip leading `import "..." [as alias]` declarations
+            while (Peek() == "import")
+            {
+                Next(); // import
+                Next(); // path string
+                if (Peek() == "as") { Next(); Next(); }
+            }
+
             if (Peek() != "org") return null;
             Next();
             var model = new ContractSurfaceModel { OrgName = Next() };
@@ -335,6 +343,11 @@ public sealed class AorgContractsGenerator : IIncrementalGenerator
 
                     case "role":
                         model.Roles.Add(Next());
+                        SkipBlock();
+                        break;
+
+                    case "skill":
+                        Next(); // skill name
                         SkipBlock();
                         break;
 

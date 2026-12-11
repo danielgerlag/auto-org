@@ -46,12 +46,63 @@
     .stage {
       display: flex; align-items: center; gap: 9px; padding: 8px 11px; border-radius: 8px;
       background: var(--bg); border: 1px solid var(--border); font-size: 12.5px; color: var(--muted);
+      transition: border-color 0.2s, background 0.2s, color 0.2s;
     }
-    .stage .dot { width: 9px; height: 9px; border-radius: 50%; background: #334155; }
+    .stage .dot { width: 9px; height: 9px; border-radius: 50%; background: #334155; flex-shrink: 0; }
     .stage.active { border-color: var(--accent); color: #fff; background: rgba(56,189,248,0.1); }
-    .stage.active .dot { background: var(--accent); box-shadow: 0 0 8px var(--accent); }
+    .stage.active .dot { background: var(--accent); box-shadow: 0 0 8px var(--accent); animation: pulseRing 1.5s ease-in-out infinite; }
+    .stage.waiting { border-color: var(--amber); color: #fef3c7; background: rgba(251,191,36,0.1); }
+    .stage.waiting .dot { background: var(--amber); box-shadow: 0 0 8px var(--amber); animation: pulseRing 1.5s ease-in-out infinite; }
     .stage.done { border-color: rgba(52,211,153,0.45); color: var(--emerald); }
     .stage.done .dot { background: var(--emerald); }
+    .status-pill {
+      display: inline-flex; align-items: center; gap: 6px; font-size: 11px; font-weight: 600;
+      padding: 3px 9px; border-radius: 999px; border: 1px solid var(--border); background: var(--surface2); color: var(--muted);
+    }
+    .status-pill .sdot { width: 7px; height: 7px; border-radius: 50%; background: #64748b; }
+    .status-pill.working { border-color: rgba(56,189,248,0.55); color: var(--accent); background: rgba(56,189,248,0.12); }
+    .status-pill.working .sdot { background: var(--accent); animation: pulseRing 1.2s ease-in-out infinite; }
+    .status-pill.waiting { border-color: rgba(251,191,36,0.6); color: var(--amber); background: rgba(251,191,36,0.12); }
+    .status-pill.waiting .sdot { background: var(--amber); animation: pulseRing 1.2s ease-in-out infinite; }
+    .status-pill.done { border-color: rgba(52,211,153,0.6); color: var(--emerald); background: rgba(52,211,153,0.12); }
+    .status-pill.done .sdot { background: var(--emerald); }
+    .status-pill.error { border-color: rgba(248,113,113,0.6); color: var(--danger); background: rgba(248,113,113,0.12); }
+    .status-pill.error .sdot { background: var(--danger); }
+    .busy-banner {
+      background: linear-gradient(135deg, rgba(14,165,233,0.12), rgba(167,139,250,0.08));
+      border: 1px solid rgba(56,189,248,0.5); border-radius: 12px; padding: 13px 15px;
+      display: none; flex-direction: column; gap: 9px;
+    }
+    .busy-banner.visible { display: flex; }
+    .busy-banner.waiting { background: rgba(251,191,36,0.08); border-color: rgba(251,191,36,0.55); }
+    .busy-banner.done { background: rgba(52,211,153,0.08); border-color: rgba(52,211,153,0.55); }
+    .busy-banner.error { background: rgba(248,113,113,0.08); border-color: rgba(248,113,113,0.55); }
+    .busy-top { display: flex; align-items: center; gap: 11px; }
+    .spinner {
+      width: 18px; height: 18px; border-radius: 50%; flex-shrink: 0;
+      border: 2.5px solid rgba(56,189,248,0.22); border-top-color: var(--accent);
+      animation: spin 0.8s linear infinite;
+    }
+    .busy-icon { width: 18px; height: 18px; display: flex; align-items: center; justify-content: center; flex-shrink: 0; font-size: 14px; }
+    .busy-text { flex: 1; min-width: 0; }
+    .busy-title { font-size: 13px; font-weight: 700; color: #fff; }
+    .busy-sub { font-size: 12px; color: #cbd5e1; margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .busy-timer { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; color: var(--muted); text-align: right; flex-shrink: 0; }
+    .progress-track { height: 5px; border-radius: 999px; background: rgba(148,163,184,0.18); overflow: hidden; position: relative; }
+    .progress-fill { height: 100%; border-radius: 999px; background: linear-gradient(90deg, var(--accent), var(--purple)); transition: width 0.35s ease; }
+    .progress-fill.indeterminate {
+      width: 38% !important; position: absolute; left: 0; top: 0;
+      animation: indeterminate 1.4s ease-in-out infinite;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    @keyframes pulseRing {
+      0%, 100% { transform: scale(1); opacity: 1; }
+      50% { transform: scale(1.35); opacity: 0.55; }
+    }
+    @keyframes indeterminate {
+      0% { transform: translateX(-110%); }
+      100% { transform: translateX(310%); }
+    }
     .card {
       background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
       padding: 14px 16px; display: flex; flex-direction: column; gap: 10px;
@@ -149,15 +200,31 @@
   <section class="col">
     <div class="hdr">
       <strong>Interactive Producer Studio</strong>
-      <span id="projectBadge" style="font-size:12px;color:var(--muted)">No active project</span>
+      <div style="display:flex;align-items:center;gap:8px">
+        <span class="status-pill" id="statusPill"><span class="sdot"></span><span id="statusPillText">Idle</span></span>
+        <span id="projectBadge" style="font-size:12px;color:var(--muted)">No active project</span>
+      </div>
     </div>
     <div class="pane" id="workspace">
-      <div class="card">
+      <div class="card" id="welcomeCard">
         <div class="card-hdr"><span>Welcome</span><span>auto-org v0.2</span></div>
         <div style="font-size:13.5px;color:#cbd5e1;line-height:1.55">
           Provide any documentation URL and your desired video length range on the left.
           <strong>ResearchAgent</strong> will explore the page and adjacent docs, ask you clarifying questions,
           and hand off to <strong>ScriptAgent</strong> to design as many scenes as fit your target duration—pausing here for your revisions or final approval before rendering.
+        </div>
+      </div>
+      <div class="busy-banner" id="busyBanner">
+        <div class="busy-top">
+          <div id="busyIndicator" class="spinner"></div>
+          <div class="busy-text">
+            <div class="busy-title" id="busyTitle">Working…</div>
+            <div class="busy-sub" id="busySub">Starting pipeline…</div>
+          </div>
+          <div class="busy-timer" id="busyTimer">0:00</div>
+        </div>
+        <div class="progress-track" id="progressTrack">
+          <div class="progress-fill indeterminate" id="progressFill"></div>
         </div>
       </div>
       <div id="promptSlot"></div>
@@ -169,9 +236,9 @@
   <!-- Right: Live Research / Script / Clips Inspector -->
   <section class="col">
     <div class="tabs">
-      <button class="tab active" data-tab="research">Research</button>
-      <button class="tab" data-tab="script">Script JSON</button>
-      <button class="tab" data-tab="clips">Clips QA</button>
+      <button class="tab active" data-tab="research" id="tabResearch">Research</button>
+      <button class="tab" data-tab="script" id="tabScript">Script JSON</button>
+      <button class="tab" data-tab="clips" id="tabClips">Clips QA</button>
     </div>
     <div class="pane">
       <pre class="doc" id="artifactView">Start a project to inspect live research notes, generated scene scripts, and ffprobe QA telemetry.</pre>
@@ -181,15 +248,119 @@
   <script>
     let activeProjectId = null;
     let activeTab = "research";
+    let currentStage = "Idle";
+    let busyMode = "idle"; // "idle" | "working" | "waiting" | "done" | "error"
+    let busyMessage = "";
+    let projectStartedAt = null;
+    let stepStartedAt = null;
     let lastArtifacts = { research: "", script: [], clips: {} };
     const STAGE_ORDER = ["Research", "Scripting", "AwaitingScriptApproval", "Rendering", "QA", "Published"];
+    const STAGE_TITLES = {
+      Research: "ResearchAgent exploring tutorial & adjacent docs…",
+      Scripting: "ScriptAgent designing scenes for your target duration…",
+      RevisingScript: "ScriptAgent revising scenes from your feedback…",
+      AwaitingScriptApproval: "Waiting for Producer script approval",
+      Rendering: "ProductionDirectorAgent rendering voiceover & visuals…",
+      ReRendering: "ProductionDirectorAgent re-rendering clips…",
+      QA: "VideoQAAgent verifying clips & assembling final MP4…",
+      Published: "Tutorial video published!"
+    };
+
+    function fmtDur(ms) {
+      const s = Math.max(0, Math.floor(ms / 1000));
+      const m = Math.floor(s / 60);
+      return `${m}:${String(s % 60).padStart(2, "0")}`;
+    }
+
+    function updateBusyUI() {
+      const banner = document.getElementById("busyBanner");
+      const indicator = document.getElementById("busyIndicator");
+      const titleEl = document.getElementById("busyTitle");
+      const subEl = document.getElementById("busySub");
+      const timerEl = document.getElementById("busyTimer");
+      const track = document.getElementById("progressTrack");
+      const fill = document.getElementById("progressFill");
+      const pill = document.getElementById("statusPill");
+      const pillText = document.getElementById("statusPillText");
+
+      pill.className = `status-pill ${busyMode === "idle" ? "" : busyMode}`;
+      pillText.textContent = busyMode === "working" ? "Working"
+        : busyMode === "waiting" ? "Action Needed"
+        : busyMode === "done" ? "Published"
+        : busyMode === "error" ? "Stopped"
+        : "Idle";
+
+      if (busyMode === "idle") {
+        banner.className = "busy-banner";
+        return;
+      }
+
+      banner.className = `busy-banner visible ${busyMode === "working" ? "" : busyMode}`;
+      const totalScenes = Array.isArray(lastArtifacts.script) ? lastArtifacts.script.length : 0;
+      const doneClips = lastArtifacts.clips?.clip_count ?? (Array.isArray(lastArtifacts.clips?.clips) ? lastArtifacts.clips.clips.length : 0);
+
+      let title = STAGE_TITLES[currentStage] || "Working…";
+      if (busyMode === "working" && (currentStage === "Rendering" || currentStage === "ReRendering") && totalScenes > 0) {
+        title = `Rendering scenes (${doneClips} / ${totalScenes} clips ready)…`;
+      } else if (busyMode === "waiting") {
+        title = "Waiting for your input";
+      } else if (busyMode === "done") {
+        title = "Tutorial video published!";
+      } else if (busyMode === "error") {
+        title = "Pipeline stopped";
+      }
+      titleEl.textContent = title;
+      subEl.textContent = busyMessage || "Processing…";
+
+      if (busyMode === "working") {
+        indicator.className = "spinner";
+        indicator.textContent = "";
+        track.style.display = "block";
+        if ((currentStage === "Rendering" || currentStage === "ReRendering") && totalScenes > 0) {
+          const pct = Math.min(98, Math.max(6, Math.round((doneClips / totalScenes) * 100)));
+          fill.className = "progress-fill";
+          fill.style.width = `${pct}%`;
+        } else {
+          fill.className = "progress-fill indeterminate";
+          fill.style.width = "";
+        }
+      } else {
+        indicator.className = "busy-icon";
+        indicator.textContent = busyMode === "waiting" ? "✋" : busyMode === "done" ? "✅" : "⚠️";
+        track.style.display = "none";
+      }
+
+      if (projectStartedAt) {
+        const totalTxt = fmtDur(Date.now() - projectStartedAt);
+        const stepTxt = stepStartedAt ? fmtDur(Date.now() - stepStartedAt) : "0:00";
+        timerEl.textContent = busyMode === "working" ? `step ${stepTxt} · total ${totalTxt}` : `total ${totalTxt}`;
+      }
+      setStage(currentStage);
+    }
+
+    function setBusy(mode, message) {
+      if (message !== undefined && message !== busyMessage) {
+        busyMessage = message;
+        if (mode === "working") stepStartedAt = Date.now();
+      }
+      if (mode !== busyMode && mode === "working") stepStartedAt = Date.now();
+      busyMode = mode;
+      updateBusyUI();
+    }
+
+    setInterval(() => {
+      if (busyMode === "working") updateBusyUI();
+    }, 1000);
 
     function setStage(stage) {
+      currentStage = stage || currentStage;
       const normalized = stage === "RevisingScript" ? "Scripting" : (stage === "ReRendering" ? "Rendering" : stage);
       const idx = STAGE_ORDER.indexOf(normalized);
       document.querySelectorAll(".stage").forEach(el => {
         const si = STAGE_ORDER.indexOf(el.dataset.stage);
-        el.classList.toggle("active", si === idx);
+        const isCurrent = si === idx;
+        el.classList.toggle("active", isCurrent && busyMode !== "waiting");
+        el.classList.toggle("waiting", isCurrent && busyMode === "waiting");
         el.classList.toggle("done", idx >= 0 && si < idx || (normalized === "Published" && si <= idx));
       });
     }
@@ -204,8 +375,14 @@
 
     function renderArtifactTab() {
       const el = document.getElementById("artifactView");
+      const nScenes = Array.isArray(lastArtifacts.script) ? lastArtifacts.script.length : 0;
+      const nClips = lastArtifacts.clips?.clip_count ?? (Array.isArray(lastArtifacts.clips?.clips) ? lastArtifacts.clips.clips.length : 0);
+      document.getElementById("tabResearch").textContent = lastArtifacts.research ? "Research ✓" : "Research";
+      document.getElementById("tabScript").textContent = nScenes ? `Script JSON (${nScenes})` : "Script JSON";
+      document.getElementById("tabClips").textContent = nClips ? `Clips QA (${nClips}${nScenes ? "/" + nScenes : ""})` : "Clips QA";
+
       if (activeTab === "research") el.textContent = lastArtifacts.research || "(No research notes yet)";
-      else if (activeTab === "script") el.textContent = lastArtifacts.script?.length ? JSON.stringify(lastArtifacts.script, null, 2) : "(No script draft yet)";
+      else if (activeTab === "script") el.textContent = nScenes ? JSON.stringify(lastArtifacts.script, null, 2) : "(No script draft yet)";
       else el.textContent = lastArtifacts.clips?.clips ? JSON.stringify(lastArtifacts.clips, null, 2) : "(No rendered clips yet)";
     }
 
@@ -222,9 +399,18 @@
       const data = await (await fetch(`/api/projects/${activeProjectId}`)).json();
       lastArtifacts = { research: data.research, script: data.script, clips: data.clips };
       renderArtifactTab();
-      if (data.stage) setStage(data.stage);
-      if (data.pending_prompt) renderPromptCard(data.pending_prompt, data.script);
-      if (data.video_ready) renderVideoCard(activeProjectId);
+      if (data.stage) currentStage = data.stage;
+      if (data.video_ready) {
+        setBusy("done", "Published 720p H.264 + AAC MP4 is ready below.");
+        renderVideoCard(activeProjectId);
+      } else if (data.pending_prompt) {
+        setBusy("waiting", data.activity || `Producer input needed (${data.pending_prompt.prompt_kind})`);
+        renderPromptCard(data.pending_prompt, data.script);
+      } else if (data.busy) {
+        setBusy("working", data.activity || STAGE_TITLES[currentStage] || "Working…");
+      } else {
+        updateBusyUI();
+      }
     }
 
     function renderPromptCard(prompt, scriptScenes) {
@@ -257,7 +443,9 @@
             </div>
           </div>`;
         document.getElementById("approveBtn").onclick = async () => {
-          slot.innerHTML = `<div class="card"><div class="card-hdr"><span>Approved!</span></div><div style="font-size:13px;color:var(--emerald)">Producer approved script hash ${escapeHtml(prompt.payload_hash)}. Rendering voiceover, animated diagrams &amp; screen recordings…</div></div>`;
+          slot.innerHTML = "";
+          currentStage = "Rendering";
+          setBusy("working", `Approved script (${prompt.payload_hash}) — starting voiceover & visual rendering…`);
           await fetch(`/api/projects/${activeProjectId}/approve`, {
             method: "POST", headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ script_hash: prompt.payload_hash })
@@ -265,7 +453,9 @@
         };
         document.getElementById("reviseBtn").onclick = async () => {
           const fb = document.getElementById("reviseInput").value.trim() || "Please refine pacing and clarity.";
-          slot.innerHTML = `<div class="card"><div class="card-hdr"><span>Revision Requested</span></div><div style="font-size:13px;color:var(--amber)">Sent feedback to ScriptAgent…</div></div>`;
+          slot.innerHTML = "";
+          currentStage = "RevisingScript";
+          setBusy("working", "Sending revision feedback to ScriptAgent…");
           await fetch(`/api/projects/${activeProjectId}/revise`, {
             method: "POST", headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ feedback: fb })
@@ -283,7 +473,8 @@
         document.getElementById("answerBtn").onclick = async () => {
           const ans = document.getElementById("answerInput").value.trim();
           if (!ans) return;
-          slot.innerHTML = `<div class="card"><div class="card-hdr"><span>Answer Sent</span></div><div style="font-size:13px;color:var(--accent)">Resuming agent thread with your guidance…</div></div>`;
+          slot.innerHTML = "";
+          setBusy("working", "Resuming agent thread with your answers…");
           await fetch(`/api/projects/${activeProjectId}/reply`, {
             method: "POST", headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ answer: ans })
@@ -310,22 +501,38 @@
     es.onmessage = async (e) => {
       const ev = JSON.parse(e.data);
       if (activeProjectId && ev.project_id && ev.project_id !== activeProjectId) return;
-      if (ev.type === "stage") {
-        setStage(ev.stage);
+      if (ev.type === "activity") {
+        setBusy("working", ev.message);
+        if (ev.artifact) await refreshProject();
+      } else if (ev.type === "stage") {
+        currentStage = ev.stage;
+        const waitingStage = ev.stage === "AwaitingScriptApproval";
+        setBusy(ev.stage === "Published" ? "done" : (waitingStage ? "waiting" : "working"), ev.detail || STAGE_TITLES[ev.stage] || "");
         addFeed(`STAGE:${ev.stage}`, ev.detail || "");
         await refreshProject();
       } else if (ev.type === "prompt") {
+        setBusy("waiting", `Producer input needed (${ev.prompt_kind})`);
         addFeed(ev.prompt_kind, ev.question);
         await refreshProject();
       } else if (ev.type === "published") {
-        setStage("Published");
+        currentStage = "Published";
+        setBusy("done", `Published 720p MP4 (hash=${ev.assets_hash})`);
         addFeed("PUBLISHED", `MP4 ready (hash=${ev.assets_hash})`);
         document.getElementById("promptSlot").innerHTML = "";
         renderVideoCard(ev.project_id);
         await refreshProject();
       } else if (ev.type === "flight") {
         addFeed(ev.event_kind, `${ev.principal} — ${ev.detail}`);
+        if (ev.event_kind === "MAX_TURNS_ESCALATE" || ev.event_kind === "ESCALATE") {
+          setBusy("error", `${ev.principal}: ${ev.detail}`);
+          document.getElementById("promptSlot").innerHTML = `
+            <div class="card" style="border-color:var(--amber)">
+              <div class="card-hdr"><span style="color:var(--amber)">⚠️ Agent Escalated (${escapeHtml(ev.principal)})</span><span>Harness Ceiling</span></div>
+              <div style="font-size:13px;color:#fde68a">${escapeHtml(ev.detail)}</div>
+            </div>`;
+        }
       } else if (ev.type === "error") {
+        setBusy("error", ev.error || "Unknown error");
         addFeed("ERROR", ev.error || "Unknown error");
       }
     };
@@ -333,11 +540,15 @@
     document.getElementById("startForm").addEventListener("submit", async (e) => {
       e.preventDefault();
       const [ttsBackend, ttsVoice] = document.getElementById("voiceSel").value.split(":");
+      document.getElementById("welcomeCard").style.display = "none";
       document.getElementById("promptSlot").innerHTML = "";
       document.getElementById("videoSlot").innerHTML = "";
       document.getElementById("feed").innerHTML = "";
+      lastArtifacts = { research: "", script: [], clips: {} };
+      renderArtifactTab();
       const btn = document.getElementById("startBtn");
       btn.disabled = true;
+      btn.textContent = "⏳ Starting…";
       try {
         const res = await fetch("/api/projects", {
           method: "POST",
@@ -353,13 +564,21 @@
           })
         });
         const data = await res.json();
-        if (!res.ok) { addFeed("ERROR", data.error || "Failed to start"); return; }
+        if (!res.ok) {
+          setBusy("error", data.error || "Failed to start");
+          addFeed("ERROR", data.error || "Failed to start");
+          return;
+        }
         activeProjectId = data.project_id;
+        projectStartedAt = Date.now();
+        stepStartedAt = Date.now();
+        currentStage = "Research";
         document.getElementById("projectBadge").textContent = `Project: ${activeProjectId}`;
-        setStage("Research");
+        setBusy("working", `Launching ResearchAgent on ${data.tutorial_url}…`);
         addFeed("STARTED", `Researching ${data.tutorial_url} (${data.min_duration_sec}–${data.max_duration_sec}s)…`);
       } finally {
         btn.disabled = false;
+        btn.textContent = "▶ Start Video Production";
       }
     });
 

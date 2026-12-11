@@ -1,0 +1,14 @@
+{
+  "lockVersion": "1.0",
+  "entries": {
+    "github:microsoft/playwright-cli/skills/playwright-cli@main": {
+      "uri": "github:microsoft/playwright-cli/skills/playwright-cli@main",
+      "kind": "skill",
+      "resolvedUrl": "https://raw.githubusercontent.com/microsoft/playwright-cli/9d4d8e9a9070b2cb3438e64477b2f2674f52bce0/skills/playwright-cli/SKILL.md",
+      "resolvedCommit": "9d4d8e9a9070b2cb3438e64477b2f2674f52bce0",
+      "contentSha256": "5496dc89594cae778ee7b06d96a7ad494419e1d6a7cbead885737da4840f683b",
+      "cacheFile": ".aorg/cache/5496dc89594cae778ee7b06d96a7ad494419e1d6a7cbead885737da4840f683b.txt",
+      "fetchedAt": "2026-12-11T17:23:28.057098+00:00"
+    }
+  }
+}

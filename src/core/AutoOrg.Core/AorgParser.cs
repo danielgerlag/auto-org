@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Security.Cryptography;
 using System.Text;
 
 namespace AutoOrg.Core;
@@ -8,14 +9,66 @@ public sealed record Token(string Kind, string Text, int Line);
 public sealed class AorgParser
 {
     private readonly List<Token> _tokens;
+    private readonly string? _baseDirectory;
+    private readonly string? _rootDirectory;
+    private readonly HashSet<string> _importStack;
     private int _pos;
 
-    private AorgParser(List<Token> tokens) => _tokens = tokens;
+    private AorgParser(List<Token> tokens, string? baseDirectory, string? rootDirectory = null, HashSet<string>? importStack = null)
+    {
+        _tokens = tokens;
+        _baseDirectory = baseDirectory;
+        _rootDirectory = rootDirectory ?? baseDirectory;
+        _importStack = importStack ?? new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    }
 
-    public static OrgSpec Parse(string source)
+    public static OrgSpec Parse(string source, string? baseDirectory = null)
     {
         var tokens = Tokenize(source);
-        return new AorgParser(tokens).ParseOrg();
+        return new AorgParser(tokens, baseDirectory, baseDirectory).ParseOrg();
+    }
+
+    public static OrgSpec ParseFile(string filePath)
+    {
+        var fullPath = Path.GetFullPath(filePath);
+        var source = File.ReadAllText(fullPath);
+        var stack = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { fullPath };
+        var dir = Path.GetDirectoryName(fullPath);
+        var tokens = Tokenize(source);
+        return new AorgParser(tokens, dir, dir, stack).ParseOrg();
+    }
+
+    /// <summary>
+    /// Lightweight syntax-only scan used by `aorg fetch` to discover `import` and `skill { source: ... }` references
+    /// before remote entries are locked in `aorg.lock`.
+    /// </summary>
+    public static (IReadOnlyList<ImportDecl> Imports, IReadOnlyList<string> SkillSources) ExtractSourceReferences(string source)
+    {
+        var tokens = Tokenize(source);
+        var imports = new List<ImportDecl>();
+        var skillSources = new List<string>();
+        for (int i = 0; i < tokens.Count; i++)
+        {
+            if (tokens[i].Text == "import" && i + 1 < tokens.Count && tokens[i + 1].Kind == "STRING")
+            {
+                var p = tokens[i + 1].Text;
+                string? alias = null;
+                if (i + 3 < tokens.Count && tokens[i + 2].Text == "as" && tokens[i + 3].Kind == "IDENT")
+                    alias = tokens[i + 3].Text;
+                imports.Add(new ImportDecl(p, alias));
+            }
+            else if (tokens[i].Text == "skill" && i + 2 < tokens.Count && tokens[i + 1].Kind == "IDENT" && tokens[i + 2].Text == "{")
+            {
+                int j = i + 3;
+                while (j < tokens.Count && tokens[j].Text != "}")
+                {
+                    if (tokens[j].Text == "source" && j + 2 < tokens.Count && tokens[j + 1].Text == ":" && tokens[j + 2].Kind == "STRING")
+                        skillSources.Add(tokens[j + 2].Text);
+                    j++;
+                }
+            }
+        }
+        return (imports, skillSources);
     }
 
     private Token Peek(int offset = 0) => _pos + offset < _tokens.Count ? _tokens[_pos + offset] : new Token("EOF", "", _tokens.LastOrDefault()?.Line ?? 1);
@@ -38,6 +91,17 @@ public sealed class AorgParser
         return t.Text;
     }
 
+    private string ExpectQualifiedIdent()
+    {
+        var sb = new StringBuilder(ExpectIdent());
+        while (Peek().Text == "." && Peek(1).Kind == "IDENT")
+        {
+            Next(); // '.'
+            sb.Append('.').Append(ExpectIdent());
+        }
+        return sb.ToString();
+    }
+
     private string ExpectString()
     {
         var t = Next();
@@ -46,8 +110,186 @@ public sealed class AorgParser
         return t.Text;
     }
 
+    private List<ImportDecl> ParseImports()
+    {
+        var imports = new List<ImportDecl>();
+        while (Peek().Text == "import")
+        {
+            Expect("import");
+            var path = ExpectString();
+            string? alias = Match("as") ? ExpectIdent() : null;
+            imports.Add(new ImportDecl(path, alias));
+        }
+        return imports;
+    }
+
+    private sealed record ParsedLib(
+        string Name,
+        string Version,
+        List<EnumDecl> Enums,
+        List<MsgDecl> Messages,
+        List<ToolDecl> Tools,
+        List<ExternFnDecl> Externs,
+        List<JudgeDecl> Judges,
+        List<DecisionDecl> Decisions,
+        List<RoleDecl> Roles,
+        List<PolicyDecl> Policies,
+        List<SkillDecl> Skills);
+
+    private ParsedLib ParseLib()
+    {
+        var imports = ParseImports();
+        Expect("lib");
+        var name = ExpectIdent();
+        var version = Match("version") ? ExpectString() : "0.1.0";
+        Expect("{");
+
+        var enums = new List<EnumDecl>();
+        var msgs = new List<MsgDecl>();
+        var tools = new List<ToolDecl>();
+        var externs = new List<ExternFnDecl>();
+        var judges = new List<JudgeDecl>();
+        var decisions = new List<DecisionDecl>();
+        var roles = new List<RoleDecl>();
+        var policies = new List<PolicyDecl>();
+        var skills = new List<SkillDecl>();
+
+        ResolveImportsInto(imports, enums, msgs, tools, externs, judges, decisions, roles, policies, skills);
+
+        while (Peek().Text != "}" && Peek().Kind != "EOF")
+        {
+            switch (Peek().Text)
+            {
+                case "enum": enums.Add(ParseEnum()); break;
+                case "msg": msgs.Add(ParseMsg()); break;
+                case "tool": tools.Add(ParseTool()); break;
+                case "extern": externs.Add(ParseExternFn()); break;
+                case "judge": judges.Add(ParseJudge()); break;
+                case "decision": decisions.Add(ParseDecision()); break;
+                case "role": roles.Add(ParseRole()); break;
+                case "policy": policies.Add(ParsePolicy()); break;
+                case "skill": skills.Add(ParseSkill()); break;
+                default:
+                    throw new FormatException($"Line {Peek().Line}: Unexpected keyword '{Peek().Text}' inside lib '{name}'");
+            }
+        }
+        Expect("}");
+        return new ParsedLib(name, version, enums, msgs, tools, externs, judges, decisions, roles, policies, skills);
+    }
+
+    private void ResolveImportsInto(
+        List<ImportDecl> imports,
+        List<EnumDecl> enums,
+        List<MsgDecl> msgs,
+        List<ToolDecl> tools,
+        List<ExternFnDecl> externs,
+        List<JudgeDecl> judges,
+        List<DecisionDecl> decisions,
+        List<RoleDecl> roles,
+        List<PolicyDecl> policies,
+        List<SkillDecl> skills)
+    {
+        foreach (var imp in imports)
+        {
+            string libSrc;
+            string? nextBaseDir;
+            string cycleKey;
+
+            if (RemoteSourceResolver.IsRemoteUri(imp.Path))
+            {
+                if (string.IsNullOrWhiteSpace(_rootDirectory))
+                    throw new FormatException($"Cannot resolve remote import '{imp.Path}' without a root directory (use AorgParser.ParseFile or pass baseDirectory).");
+                cycleKey = imp.Path;
+                if (!_importStack.Add(cycleKey))
+                    throw new FormatException($"Cyclic .aorg import detected: '{cycleKey}'");
+                (libSrc, _) = RemoteSourceResolver.ResolveLockedOffline(imp.Path, _rootDirectory, "lib");
+                nextBaseDir = _rootDirectory;
+            }
+            else
+            {
+                if (string.IsNullOrWhiteSpace(_baseDirectory))
+                    throw new FormatException($"Cannot resolve import '{imp.Path}' without a base directory (use AorgParser.ParseFile or pass baseDirectory).");
+
+                var resolved = Path.GetFullPath(Path.Combine(_baseDirectory, imp.Path));
+                if (!File.Exists(resolved))
+                    throw new FileNotFoundException($"Imported .aorg library not found: '{imp.Path}' (resolved to '{resolved}')", resolved);
+                cycleKey = resolved;
+                if (!_importStack.Add(cycleKey))
+                    throw new FormatException($"Cyclic .aorg import detected: '{resolved}'");
+                libSrc = File.ReadAllText(resolved);
+                nextBaseDir = Path.GetDirectoryName(resolved);
+            }
+
+            try
+            {
+                var lib = new AorgParser(Tokenize(libSrc), nextBaseDir, _rootDirectory, _importStack).ParseLib();
+                string Qualify(string n) => string.IsNullOrEmpty(imp.Alias) ? n : $"{imp.Alias}.{n}";
+
+                foreach (var e in lib.Enums) enums.Add(e with { Name = Qualify(e.Name) });
+                foreach (var m in lib.Messages) msgs.Add(m with { Name = Qualify(m.Name) });
+                foreach (var t in lib.Tools) tools.Add(t with { Name = Qualify(t.Name) });
+                foreach (var x in lib.Externs) externs.Add(x with { Name = Qualify(x.Name) });
+                foreach (var j in lib.Judges) judges.Add(j with { Name = Qualify(j.Name) });
+                foreach (var d in lib.Decisions) decisions.Add(d with { Name = Qualify(d.Name) });
+                foreach (var r in lib.Roles) roles.Add(r with { Name = Qualify(r.Name) });
+                foreach (var p in lib.Policies)
+                {
+                    var remappedRules = p.Rules.Select(rule => rule is DenyAgentToolRule dat
+                        ? new DenyAgentToolRule(Qualify(dat.ToolName))
+                        : rule).ToList();
+                    policies.Add(p with { Name = Qualify(p.Name), Rules = remappedRules });
+                }
+                foreach (var s in lib.Skills) skills.Add(s with { Name = Qualify(s.Name) });
+            }
+            finally
+            {
+                _importStack.Remove(cycleKey);
+            }
+        }
+    }
+
+    private SkillDecl ParseSkill()
+    {
+        Expect("skill");
+        var name = ExpectIdent();
+        Expect("{");
+        var sourcePath = "";
+        string? description = null;
+        while (Peek().Text != "}")
+        {
+            var k = ExpectIdent();
+            Expect(":");
+            if (k == "source") sourcePath = ExpectString();
+            else if (k == "description") description = ExpectString();
+            else Next();
+            Match(",");
+        }
+        Expect("}");
+        if (string.IsNullOrWhiteSpace(sourcePath))
+            throw new FormatException($"Skill '{name}' must declare a 'source' path to a SKILL.md file.");
+
+        string? resolvedContent = null;
+        string? contentHash = null;
+        if (RemoteSourceResolver.IsRemoteUri(sourcePath))
+        {
+            if (string.IsNullOrWhiteSpace(_rootDirectory))
+                throw new FormatException($"Cannot resolve remote skill '{name}' ('{sourcePath}') without a root directory (use AorgParser.ParseFile or pass baseDirectory).");
+            (resolvedContent, contentHash) = RemoteSourceResolver.ResolveLockedOffline(sourcePath, _rootDirectory, "skill");
+        }
+        else if (!string.IsNullOrWhiteSpace(_baseDirectory))
+        {
+            var fullSkillPath = Path.GetFullPath(Path.Combine(_baseDirectory, sourcePath));
+            if (!File.Exists(fullSkillPath))
+                throw new FileNotFoundException($"Skill '{name}' source file not found: '{sourcePath}' (resolved to '{fullSkillPath}')", fullSkillPath);
+            resolvedContent = File.ReadAllText(fullSkillPath);
+            contentHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(resolvedContent))).ToLowerInvariant();
+        }
+        return new SkillDecl(name, sourcePath, description, resolvedContent, contentHash);
+    }
+
     private OrgSpec ParseOrg()
     {
+        var imports = ParseImports();
         Expect("org");
         var name = ExpectIdent();
         var version = Match("version") ? ExpectString() : "0.1.0";
@@ -66,6 +308,9 @@ public sealed class AorgParser
         var agents = new List<AgentDecl>();
         var policies = new List<PolicyDecl>();
         var verifies = new List<VerifyDecl>();
+        var skills = new List<SkillDecl>();
+
+        ResolveImportsInto(imports, enums, msgs, tools, externs, judges, decisions, roles, policies, skills);
 
         while (Peek().Text != "}" && Peek().Kind != "EOF")
         {
@@ -83,13 +328,27 @@ public sealed class AorgParser
                 case "actor": actors.Add(ParseActor()); break;
                 case "agent": agents.Add(ParseAgent()); break;
                 case "policy": policies.Add(ParsePolicy()); break;
+                case "skill": skills.Add(ParseSkill()); break;
                 case "verify": verifies.Add(ParseVerify()); break;
                 default:
                     throw new FormatException($"Line {Peek().Line}: Unexpected top-level keyword '{Peek().Text}'");
             }
         }
         Expect("}");
-        return new OrgSpec(name, version, enums, msgs, tools, memories, groups, judges, decisions, roles, actors, agents, policies, verifies, externs);
+
+        CheckNoDuplicates("tool", tools.Select(t => t.Name));
+        CheckNoDuplicates("skill", skills.Select(s => s.Name));
+        CheckNoDuplicates("msg", msgs.Select(m => m.Name));
+
+        return new OrgSpec(name, version, enums, msgs, tools, memories, groups, judges, decisions, roles, actors, agents, policies, verifies, externs, skills, imports);
+    }
+
+    private static void CheckNoDuplicates(string kind, IEnumerable<string> names)
+    {
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var n in names)
+            if (!seen.Add(n))
+                throw new FormatException($"Duplicate {kind} declaration '{n}' (use an import alias `import \"...\" as alias` to disambiguate).");
     }
 
     private EnumDecl ParseEnum()
@@ -578,9 +837,11 @@ public sealed class AorgParser
                 }
                 else if (Match("call"))
                 {
-                    var tool = ExpectIdent();
-                    Expect(".");
-                    var op = ExpectIdent();
+                    var fullCall = ExpectQualifiedIdent();
+                    var lastDot = fullCall.LastIndexOf('.');
+                    if (lastDot <= 0) throw new FormatException($"Expected Tool.op in call '{fullCall}'");
+                    var tool = fullCall[..lastDot];
+                    var op = fullCall[(lastDot + 1)..];
                     list.Add(new LetCallStmt(vname, tool, op, ParseArgExprList()));
                 }
                 else
@@ -590,9 +851,11 @@ public sealed class AorgParser
             }
             else if (Match("call"))
             {
-                var tool = ExpectIdent();
-                Expect(".");
-                var op = ExpectIdent();
+                var fullCall = ExpectQualifiedIdent();
+                var lastDot = fullCall.LastIndexOf('.');
+                if (lastDot <= 0) throw new FormatException($"Expected Tool.op in call '{fullCall}'");
+                var tool = fullCall[..lastDot];
+                var op = fullCall[(lastDot + 1)..];
                 list.Add(new LetCallStmt(null, tool, op, ParseArgExprList()));
             }
             else if (Match("append"))
@@ -708,9 +971,11 @@ public sealed class AorgParser
         Expect("{");
         var modelTier = "reasoning-high";
         var maxTurns = 8;
+        int? maxTokens = null;
         var privateMems = new List<MemoryDecl>();
         var memGroups = new List<MemoryGroupBinding>();
         var tools = new List<ToolBinding>();
+        var skills = new List<string>();
         var decisions = new List<string>();
         var receives = new List<string>();
         var emits = new List<AgentEmitRoute>();
@@ -730,6 +995,7 @@ public sealed class AorgParser
                         Expect(":");
                         if (hk == "model") { Expect("tier"); Expect("("); modelTier = ExpectString(); Expect(")"); }
                         else if (hk == "max_turns") maxTurns = int.Parse(Next().Text, CultureInfo.InvariantCulture);
+                        else if (hk == "max_tokens") maxTokens = int.Parse(Next().Text, CultureInfo.InvariantCulture);
                         Match(",");
                     }
                     Expect("}");
@@ -773,7 +1039,7 @@ public sealed class AorgParser
                     Expect(":"); Expect("[");
                     while (Peek().Text != "]")
                     {
-                        var tn = ExpectIdent();
+                        var tn = ExpectQualifiedIdent();
                         List<string>? ops = null;
                         if (Match("(")) { ops = []; while (Peek().Text != ")") { ops.Add(ExpectIdent()); Match(","); } Expect(")"); }
                         tools.Add(new ToolBinding(tn, ops));
@@ -782,15 +1048,25 @@ public sealed class AorgParser
                     Expect("]");
                     break;
 
+                case "skills":
+                    Expect(":"); Expect("[");
+                    while (Peek().Text != "]")
+                    {
+                        skills.Add(ExpectQualifiedIdent());
+                        Match(",");
+                    }
+                    Expect("]");
+                    break;
+
                 case "decisions":
                     Expect(":"); Expect("[");
-                    while (Peek().Text != "]") { decisions.Add(ExpectIdent()); Match(","); }
+                    while (Peek().Text != "]") { decisions.Add(ExpectQualifiedIdent()); Match(","); }
                     Expect("]");
                     break;
 
                 case "receives":
                     Expect(":"); Expect("[");
-                    while (Peek().Text != "]") { receives.Add(ExpectIdent()); Match(","); }
+                    while (Peek().Text != "]") { receives.Add(ExpectQualifiedIdent()); Match(","); }
                     Expect("]");
                     break;
 
@@ -798,7 +1074,7 @@ public sealed class AorgParser
                     Expect(":"); Expect("[");
                     while (Peek().Text != "]")
                     {
-                        var mt = ExpectIdent();
+                        var mt = ExpectQualifiedIdent();
                         Expect("->");
                         var tgts = new List<string> { ExpectIdent() };
                         while (Match("|")) tgts.Add(ExpectIdent());
@@ -809,7 +1085,7 @@ public sealed class AorgParser
                     break;
 
                 case "escalates_to":
-                    Expect(":"); escalatesTo = ExpectIdent();
+                    Expect(":"); escalatesTo = ExpectQualifiedIdent();
                     break;
 
                 case "directive":
@@ -818,7 +1094,7 @@ public sealed class AorgParser
             }
         }
         Expect("}");
-        return new AgentDecl(name, modelTier, maxTurns, memGroups, tools, decisions, receives, emits, escalatesTo, directive, privateMems, threadBy);
+        return new AgentDecl(name, modelTier, maxTurns, memGroups, tools, decisions, receives, emits, escalatesTo, directive, privateMems, threadBy, maxTokens, skills);
     }
 
     private PolicyDecl ParsePolicy()
@@ -833,7 +1109,7 @@ public sealed class AorgParser
             if (Match("agent"))
             {
                 Expect("("); Expect("*"); Expect(")"); Expect("->"); Expect("tool"); Expect("(");
-                var toolName = ExpectIdent();
+                var toolName = ExpectQualifiedIdent();
                 Expect(")");
                 rules.Add(new DenyAgentToolRule(toolName));
             }

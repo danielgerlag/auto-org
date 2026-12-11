@@ -24,6 +24,8 @@ public static class AorgCliRunner
             {
                 "verify" => await CmdVerifyAsync(rest, stdout, stderr),
                 "build" => await CmdBuildAsync(rest, stdout, stderr),
+                "fetch" => await CmdFetchAsync(rest, stdout, stderr, ct),
+                "skill" => await CmdSkillAsync(rest, stdout, stderr, ct),
                 "contracts" => await CmdContractsAsync(rest, stdout, stderr),
                 "diff" => await CmdDiffAsync(rest, stdout, stderr),
                 "conformance" => await CmdConformanceAsync(rest, stdout, stderr),
@@ -64,6 +66,12 @@ public static class AorgCliRunner
               aorg build <spec.aorg> [-o <bundle.orgir.json>]
                   Verify spec and emit a proof-carrying Plane 1 OrgBundle (contract_sha256 + law_sha256 + structured IR).
 
+              aorg fetch <spec.aorg> [--update]
+                  Resolve remote `github:` / `https:` imports and skills, pin commit SHAs + SHA-256 digests in `aorg.lock`, and populate `.aorg/cache/`.
+
+              aorg skill add <github:...|https://...> [--dir <org-dir>] [--name <SkillName>]
+                  Fetch and pin a single remote skill into `aorg.lock` and print its `.aorg` declaration snippet.
+
               aorg contracts <spec.aorg> --lang <csharp|python> [-o <output-file>]
                   Project Plane 2 zero-logic DTOs and typed tool/extern interfaces (zero logic codegen).
 
@@ -87,14 +95,78 @@ public static class AorgCliRunner
             """);
     }
 
+    private static async Task<int> CmdFetchAsync(string[] args, TextWriter stdout, TextWriter stderr, CancellationToken ct)
+    {
+        if (args.Length < 1) { stderr.WriteLine("Usage: aorg fetch <spec.aorg> [--update]"); return 1; }
+        var specPath = args[0];
+        bool forceUpdate = args.Contains("--update");
+
+        var results = await RemoteSourceResolver.FetchAllForSpecAsync(specPath, forceUpdate, ct: ct);
+        if (results.Count == 0)
+        {
+            stdout.WriteLine($"No remote `github:` or `https:` imports/skills declared in '{specPath}'.");
+            return 0;
+        }
+        foreach (var r in results)
+        {
+            var tag = r.FromCache ? "CACHED " : "FETCHED";
+            var commit = r.ResolvedCommit is not null ? $" commit={r.ResolvedCommit[..10]}" : "";
+            stdout.WriteLine($"[{tag}] {r.Kind,-5} {r.Uri} -> sha256={r.ContentSha256[..12]}{commit}");
+        }
+        var lockPath = RemoteSourceResolver.GetLockfilePath(Path.GetDirectoryName(Path.GetFullPath(specPath))!);
+        stdout.WriteLine($"Pinned {results.Count} remote artifact(s) in {lockPath}. `aorg verify` and `aorg build` now run 100% offline.");
+        return 0;
+    }
+
+    private static async Task<int> CmdSkillAsync(string[] args, TextWriter stdout, TextWriter stderr, CancellationToken ct)
+    {
+        if (args.Length < 2 || !args[0].Equals("add", StringComparison.OrdinalIgnoreCase))
+        {
+            stderr.WriteLine("Usage: aorg skill add <github:owner/repo/path@ref|https://...> [--dir <org-dir>] [--name <SkillName>]");
+            return 1;
+        }
+        var uri = args[1];
+        if (!RemoteSourceResolver.IsRemoteUri(uri))
+        {
+            stderr.WriteLine($"Expected a remote 'github:' or 'https://' URI, got '{uri}'.");
+            return 1;
+        }
+        var targetDir = Path.GetFullPath(GetOption(args, "--dir") ?? Directory.GetCurrentDirectory());
+        var skillName = GetOption(args, "--name") ?? InferSkillName(uri);
+        var lockfile = RemoteSourceResolver.LoadLockfile(targetDir);
+        using var http = RemoteSourceResolver.CreateDefaultHttpClient();
+        var res = await RemoteSourceResolver.FetchSingleUriAsync(uri, "skill", targetDir, lockfile, forceUpdate: true, http, ct);
+        RemoteSourceResolver.SaveLockfile(targetDir, lockfile);
+
+        var commit = res.ResolvedCommit is not null ? $" (commit {res.ResolvedCommit[..10]})" : "";
+        stdout.WriteLine($"Pinned skill '{skillName}' -> sha256={res.ContentSha256[..12]}{commit} in {RemoteSourceResolver.GetLockfilePath(targetDir)}");
+        stdout.WriteLine("Add to your .aorg spec:");
+        stdout.WriteLine($"  skill {skillName} {{");
+        stdout.WriteLine($"    source: \"{uri}\"");
+        stdout.WriteLine("  }");
+        return 0;
+    }
+
+    private static string InferSkillName(string uri)
+    {
+        var body = uri.Split('@')[0].TrimEnd('/');
+        var parts = body.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        var raw = parts.LastOrDefault() ?? "RemoteSkill";
+        if (raw.Equals("SKILL.md", StringComparison.OrdinalIgnoreCase) && parts.Length >= 2)
+            raw = parts[^2];
+        raw = Path.GetFileNameWithoutExtension(raw);
+        var tokens = raw.Split(['-', '_', '.'], StringSplitOptions.RemoveEmptyEntries);
+        var pascal = string.Concat(tokens.Select(t => char.ToUpperInvariant(t[0]) + (t.Length > 1 ? t[1..] : "")));
+        return string.IsNullOrWhiteSpace(pascal) || !char.IsLetter(pascal[0]) ? "RemoteSkill" : pascal;
+    }
+
     private static async Task<int> CmdVerifyAsync(string[] args, TextWriter stdout, TextWriter stderr)
     {
         if (args.Length < 1) { stderr.WriteLine("Usage: aorg verify <spec.aorg> [--emit-tla <dir>]"); return 1; }
         var specPath = args[0];
         var emitTlaDir = GetOption(args, "--emit-tla");
 
-        var src = await File.ReadAllTextAsync(specPath);
-        var spec = AorgParser.Parse(src);
+        var spec = AorgParser.ParseFile(specPath);
         var (contractHash, lawHash) = OrgBundle.ComputeHashes(spec);
         stdout.WriteLine($"[PARSE]  {spec.Name} v{spec.Version} | contract={contractHash[..12]} | law={lawHash[..12]}");
 
@@ -151,7 +223,7 @@ public static class AorgCliRunner
         var outPath = GetOption(args, "-o") ?? Path.ChangeExtension(specPath, ".orgir.json");
 
         var src = await File.ReadAllTextAsync(specPath);
-        var spec = AorgParser.Parse(src);
+        var spec = AorgParser.ParseFile(specPath);
         var diags = StaticAnalyzer.Analyze(spec);
         if (diags.Any(d => d.Severity == "ERROR"))
         {
@@ -203,7 +275,7 @@ public static class AorgCliRunner
         var lang = (GetOption(args, "--lang") ?? "python").ToLowerInvariant();
         var outPath = GetOption(args, "-o");
 
-        var spec = AorgParser.Parse(await File.ReadAllTextAsync(specPath));
+        var spec = AorgParser.ParseFile(specPath);
         var code = lang switch
         {
             "python" or "py" => ContractCodeEmitter.EmitPythonContracts(spec),
@@ -230,8 +302,8 @@ public static class AorgCliRunner
         if (args.Length < 2) { stderr.WriteLine("Usage: aorg diff <old.aorg> <new.aorg>"); return 1; }
         var oldSrc = await File.ReadAllTextAsync(args[0]);
         var newSrc = await File.ReadAllTextAsync(args[1]);
-        var oldSpec = AorgParser.Parse(oldSrc);
-        var newSpec = AorgParser.Parse(newSrc);
+        var oldSpec = AorgParser.ParseFile(args[0]);
+        var newSpec = AorgParser.ParseFile(args[1]);
         var ok = new ProofAttestation("dev_bfs", true, 1, 1, [], "diff");
         var oldB = OrgBundle.Build(oldSpec, oldSrc, ok);
         var newB = OrgBundle.Build(newSpec, newSrc, ok);
@@ -254,7 +326,7 @@ public static class AorgCliRunner
         var specPath = args[0];
         var outPath = GetOption(args, "-o") ?? Path.ChangeExtension(specPath, ".conformance.json");
         var src = await File.ReadAllTextAsync(specPath);
-        var spec = AorgParser.Parse(src);
+        var spec = AorgParser.ParseFile(specPath);
         var bundle = OrgBundle.Build(spec, src);
         var suite = ConformanceExporter.GenerateForSpec(bundle);
         await File.WriteAllTextAsync(outPath, ConformanceExporter.ToJson(suite));
@@ -469,7 +541,7 @@ public static class AorgCliRunner
         bool autoApprove = args.Contains("--auto-approve");
 
         var src = await File.ReadAllTextAsync(specPath, ct);
-        var spec = AorgParser.Parse(src);
+        var spec = AorgParser.ParseFile(specPath);
         var diags = StaticAnalyzer.Analyze(spec);
         if (diags.Any(d => d.Severity == "ERROR"))
         {
@@ -539,7 +611,7 @@ public static class AorgCliRunner
         bool mockTools = args.Contains("--mock-tools");
 
         var src = await File.ReadAllTextAsync(specPath, ct);
-        var spec = AorgParser.Parse(src);
+        var spec = AorgParser.ParseFile(specPath);
         var diags = StaticAnalyzer.Analyze(spec);
         if (diags.Any(d => d.Severity == "ERROR"))
         {

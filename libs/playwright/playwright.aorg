@@ -1,0 +1,31 @@
+// Reusable Auto-Org Library: Official Microsoft Playwright CLI (`@playwright/cli`)
+// Import into any organization with:
+//   import "../../libs/playwright/playwright.aorg" as pw
+// Then run `aorg fetch <spec.aorg>` to pin the official `microsoft/playwright-cli` SKILL.md in `aorg.lock`,
+// and bind `[tools."pw.PlaywrightCli"]` in `bindings/aorg.<env>.toml` to `backend = "cli"` (`npx --yes @playwright/cli@latest`).
+
+lib Playwright version "1.0.0" {
+  tool PlaywrightCli {
+    effect: sandboxed_mutating
+    op open(url: Str) -> Str
+    op goto(url: Str) -> Str
+    op resize(width: Int, height: Int) -> Str
+    op snapshot() -> Str
+    op click(ref: Str) -> Str
+    op fill(ref: Str, text: Str) -> Str
+    op press(key: Str) -> Str
+    op highlight(ref: Str) -> Str
+    op scroll(dx: Int, dy: Int) -> Str
+    op screenshot(filename: Str) -> Str
+    op video_start(filename: Str) -> Str
+    op video_chapter(title: Str, duration_ms: Int) -> Str
+    op video_show_actions() -> Str
+    op video_stop() -> Str
+    op close() -> Str
+  }
+
+  skill PlaywrightCli {
+    description: "Official Microsoft playwright-cli browser automation, snapshot, screenshot, and video recording skill."
+    source: "github:microsoft/playwright-cli/skills/playwright-cli@main"
+  }
+}

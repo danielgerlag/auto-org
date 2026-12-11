@@ -108,6 +108,13 @@ public sealed record ActorDecl(
 public sealed record ToolBinding(string ToolName, IReadOnlyList<string>? AllowedOps);
 public sealed record MemoryGroupBinding(string GroupName, IReadOnlyList<string>? AttenuatedPerms);
 public sealed record AgentEmitRoute(string MsgType, IReadOnlyList<string> Targets);
+public sealed record ImportDecl(string Path, string? Alias = null);
+public sealed record SkillDecl(
+    string Name,
+    string SourcePath,
+    string? Description = null,
+    string? ResolvedContent = null,
+    string? ContentSha256 = null);
 
 public sealed record AgentDecl(
     string Name,
@@ -121,10 +128,14 @@ public sealed record AgentDecl(
     string EscalatesToRole,
     string Directive,
     IReadOnlyList<MemoryDecl>? PrivateMemories = null,
-    string? ThreadByField = null)
+    string? ThreadByField = null,
+    int? MaxTokens = null,
+    IReadOnlyList<string>? Skills = null)
 {
     [JsonIgnore]
     public IReadOnlyList<MemoryDecl> PrivateMemoryDecls => PrivateMemories ?? [];
+    [JsonIgnore]
+    public IReadOnlyList<string> SkillNames => Skills ?? [];
 }
 
 [JsonPolymorphic(TypeDiscriminatorPropertyName = "$type")]
@@ -161,10 +172,16 @@ public sealed record OrgSpec(
     IReadOnlyList<AgentDecl> Agents,
     IReadOnlyList<PolicyDecl> Policies,
     IReadOnlyList<VerifyDecl> Verifications,
-    IReadOnlyList<ExternFnDecl>? ExternFns = null)
+    IReadOnlyList<ExternFnDecl>? ExternFns = null,
+    IReadOnlyList<SkillDecl>? Skills = null,
+    IReadOnlyList<ImportDecl>? Imports = null)
 {
     [JsonIgnore]
     public IReadOnlyList<ExternFnDecl> ExternFunctions => ExternFns ?? [];
+    [JsonIgnore]
+    public IReadOnlyList<SkillDecl> SkillDecls => Skills ?? [];
+    [JsonIgnore]
+    public IReadOnlyList<ImportDecl> ImportDecls => Imports ?? [];
 }
 
 // --- Expressions ---

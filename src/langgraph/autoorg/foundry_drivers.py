@@ -230,9 +230,11 @@ class FoundryJudgeDriver:
 class _AgentTurnState(TypedDict):
     messages: list[dict[str, Any]]
     turns_used: int
+    tokens_used: int
     emitted: list[dict[str, Any]]
     pending_tool_calls: list[dict[str, Any]]
     escalated: bool
+    escalation_reason: str
 
 
 def _map_json_type(aorg_type: str) -> str:
@@ -267,6 +269,8 @@ class LangGraphFoundryAgentRunner:
         tools_registry: dict[str, Callable[[str, dict[str, Any], dict[str, Any]], Any]],
         tunable_overrides: dict[str, float] | None,
         record_flight: Callable[[str, str, str, str], None],
+        skill_overrides: dict[str, Any] | None = None,
+        base_dir: Path | None = None,
     ):
         self._bundle = bundle
         self._ir = bundle["ir"]
@@ -277,9 +281,12 @@ class LangGraphFoundryAgentRunner:
         self._tools_registry = tools_registry
         self._tunable_overrides = tunable_overrides
         self._record_flight = record_flight
+        self._skill_overrides = skill_overrides or {}
+        self._base_dir = base_dir
         self._messages = {m["name"]: m for m in self._ir["messages"]}
         self._decisions = {d["name"]: d for d in self._ir["decisions"]}
         self._tools_ir = {t["name"]: t for t in self._ir["tools"]}
+        self._skills_ir = {s["name"]: s for s in (self._ir.get("skills") or [])}
         self._mem_by_name = {m["name"]: m for m in self._ir["memories"]}
         self._groups_by_name = {g["name"]: g for g in self._ir["memoryGroups"]}
         self._emit_seq = 0
@@ -305,6 +312,7 @@ class LangGraphFoundryAgentRunner:
         deployment = tier_cfg["deployment"]
         protocol = tier_cfg.get("protocol", "chat_completions").lower()
         max_turns = int(agent_ir["maxTurns"])
+        max_tokens = int(agent_ir.get("maxTokens") or 250_000)
 
         # 1. Build capability-jailed tool specs & dispatch table
         tool_schemas: list[dict[str, Any]] = []
@@ -465,7 +473,7 @@ class LangGraphFoundryAgentRunner:
             for op in tdecl["opDecls"]:
                 if op["name"] not in allowed_ops:
                     continue
-                fn_name = f"{tn}_{op['name']}"
+                fn_name = f"{tn.replace('.', '_')}_{op['name']}"
                 props = {p["name"]: {"type": _map_json_type(p["typeName"])} for p in op["params"]}
                 tool_schemas.append({
                     "name": fn_name,
@@ -502,8 +510,27 @@ class LangGraphFoundryAgentRunner:
                 except PermissionError:
                     pass
 
+        skill_sections = []
+        for sk_name in (agent_ir.get("skills") or []):
+            sk_body: str | None = None
+            ov = self._skill_overrides.get(sk_name)
+            if isinstance(ov, dict) and ov.get("source"):
+                sp = Path(str(ov["source"]))
+                if not sp.is_absolute() and self._base_dir is not None:
+                    sp = (self._base_dir / sp).resolve()
+                if sp.exists():
+                    sk_body = sp.read_text(encoding="utf-8")
+            if sk_body is None:
+                sk_decl = self._skills_ir.get(sk_name)
+                if sk_decl and sk_decl.get("resolvedContent"):
+                    sk_body = str(sk_decl["resolvedContent"])
+            if sk_body and sk_body.strip():
+                skill_sections.append(f"### SKILL: {sk_name}\n{sk_body.strip()}")
+
         instructions = (
-            f"{agent_ir['directive']}\n\nHARNESS RULES:\n"
+            f"{agent_ir['directive']}\n\n"
+            + ("ATTACHED AGENT SKILLS (follow these procedures carefully):\n" + "\n\n".join(skill_sections) + "\n\n" if skill_sections else "")
+            + "HARNESS RULES:\n"
             f"- You are organizational agent '{agent_name}'. Correlation ID: '{corr_id}'.\n"
             f"- Hard turn ceiling: {max_turns}.\n"
             "- When ready, you MUST call one of your `emit_*` tools to pass a typed message forward.\n"
@@ -529,9 +556,22 @@ class LangGraphFoundryAgentRunner:
         initial_msgs = list(prior_history) + [{"role": "user", "content": user_prompt}]
 
         # 4. Materialize a REAL LangGraph StateGraph for this agent's reasoning/tool loop!
+        def _usage_tokens(resp: Any) -> int:
+            u = getattr(resp, "usage", None)
+            if u is None:
+                return 0
+            tot = getattr(u, "total_tokens", None)
+            if tot is not None:
+                return int(tot)
+            return int(getattr(u, "input_tokens", 0) or getattr(u, "prompt_tokens", 0) or 0) + int(
+                getattr(u, "output_tokens", 0) or getattr(u, "completion_tokens", 0) or 0
+            )
+
         def agent_node(st: _AgentTurnState) -> dict[str, Any]:
             if st["turns_used"] >= max_turns:
-                return {"escalated": True, "pending_tool_calls": []}
+                return {"escalated": True, "escalation_reason": f"exceeded hard max_turns={max_turns}", "pending_tool_calls": []}
+            if st["tokens_used"] >= max_tokens:
+                return {"escalated": True, "escalation_reason": f"exceeded hard token budget={max_tokens} (used={st['tokens_used']})", "pending_tool_calls": []}
 
             if protocol == "responses":
                 resp_tools = [{"type": "function", "name": t["name"], "description": t["description"], "parameters": t["parameters"]} for t in tool_schemas]
@@ -541,6 +581,9 @@ class LangGraphFoundryAgentRunner:
                     input=st["messages"],
                     tools=resp_tools if resp_tools else None,
                 )
+                new_tokens = st["tokens_used"] + _usage_tokens(resp)
+                if new_tokens > max_tokens:
+                    return {"tokens_used": new_tokens, "turns_used": st["turns_used"] + 1, "escalated": True, "escalation_reason": f"exceeded hard token budget={max_tokens} (used={new_tokens})", "pending_tool_calls": []}
                 calls = []
                 new_msgs = list(st["messages"])
                 text_parts = []
@@ -555,7 +598,7 @@ class LangGraphFoundryAgentRunner:
                                 text_parts.append(c.text)
                 if text_parts:
                     new_msgs.append({"role": "assistant", "content": "\n".join(text_parts)})
-                return {"messages": new_msgs, "turns_used": st["turns_used"] + 1, "pending_tool_calls": calls}
+                return {"messages": new_msgs, "turns_used": st["turns_used"] + 1, "tokens_used": new_tokens, "pending_tool_calls": calls}
 
             # Standard Chat Completions protocol (`gpt-5.4-mini`, `DeepSeek-V4-Flash`, `gpt-4.1-nano`)
             chat_tools = [{"type": "function", "function": t} for t in tool_schemas]
@@ -564,6 +607,9 @@ class LangGraphFoundryAgentRunner:
             if chat_tools:
                 kwargs["tools"] = chat_tools
             resp = self._client.chat.completions.create(**kwargs)
+            new_tokens = st["tokens_used"] + _usage_tokens(resp)
+            if new_tokens > max_tokens:
+                return {"tokens_used": new_tokens, "turns_used": st["turns_used"] + 1, "escalated": True, "escalation_reason": f"exceeded hard token budget={max_tokens} (used={new_tokens})", "pending_tool_calls": []}
             msg = resp.choices[0].message
             calls = []
             assistant_rec: dict[str, Any] = {"role": "assistant", "content": msg.content or ""}
@@ -574,7 +620,7 @@ class LangGraphFoundryAgentRunner:
                 ]
                 for tc in msg.tool_calls:
                     calls.append({"id": tc.id, "name": tc.function.name, "arguments": tc.function.arguments})
-            return {"messages": st["messages"] + [assistant_rec], "turns_used": st["turns_used"] + 1, "pending_tool_calls": calls}
+            return {"messages": st["messages"] + [assistant_rec], "turns_used": st["turns_used"] + 1, "tokens_used": new_tokens, "pending_tool_calls": calls}
 
         def tools_node(st: _AgentTurnState) -> dict[str, Any]:
             new_msgs = list(st["messages"])
@@ -588,7 +634,8 @@ class LangGraphFoundryAgentRunner:
             return {"messages": new_msgs, "pending_tool_calls": []}
 
         def escalate_node(st: _AgentTurnState) -> dict[str, Any]:
-            self._record_flight(corr_id, f"Harness:{agent_name}", "MAX_TURNS_ESCALATE", f"Escalated to {agent_ir['escalatesToRole']}")
+            reason = st.get("escalation_reason") or f"Escalated to {agent_ir['escalatesToRole']}"
+            self._record_flight(corr_id, f"Harness:{agent_name}", "MAX_TURNS_ESCALATE", f"{reason} -> {agent_ir['escalatesToRole']}")
             return {"escalated": True}
 
         def route_next(st: _AgentTurnState) -> str:
@@ -626,9 +673,11 @@ class LangGraphFoundryAgentRunner:
             res_st = compiled_agent_graph.invoke({
                 "messages": run_msgs,
                 "turns_used": 0,
+                "tokens_used": 0,
                 "emitted": [],
                 "pending_tool_calls": [],
                 "escalated": False,
+                "escalation_reason": "",
             })
             elapsed = int((time.monotonic() - t0) * 1000)
             if thread_key is not None:

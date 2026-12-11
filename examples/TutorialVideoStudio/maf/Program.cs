@@ -16,9 +16,10 @@ var exampleDir = File.Exists(Path.Combine(Directory.GetCurrentDirectory(), "vide
 var repoRoot = Path.GetFullPath(Path.Combine(exampleDir, "..", ".."));
 var webUiPath = Path.Combine(exampleDir, "web", "index.html");
 
-// 1. Parse, formally verify, and seal Proof-Carrying OrgBundle (Plane 1)
-var aorgSource = await File.ReadAllTextAsync(Path.Combine(exampleDir, "video-studio.aorg"));
-var spec = AorgParser.Parse(aorgSource);
+// 1. Parse (resolving `import "../../libs/playwright/playwright.aorg"` + skills), formally verify, and seal Proof-Carrying OrgBundle (Plane 1)
+var aorgPath = Path.Combine(exampleDir, "video-studio.aorg");
+var aorgSource = await File.ReadAllTextAsync(aorgPath);
+var spec = AorgParser.ParseFile(aorgPath);
 var proof = OrgModelChecker.Verify(spec, spec.Verifications[0]);
 if (!proof.Passed) throw new Exception($"Proof failed: {proof.ViolatedProperty}");
 
@@ -53,6 +54,8 @@ var app = builder.Build();
 var subscribers = new ConcurrentDictionary<Guid, Channel<string>>();
 var stages = new ConcurrentDictionary<string, string>(StringComparer.Ordinal);
 var pendingPrompts = new ConcurrentDictionary<string, object?>(StringComparer.Ordinal);
+var activities = new ConcurrentDictionary<string, string>(StringComparer.Ordinal);
+var busyProjects = new ConcurrentDictionary<string, bool>(StringComparer.Ordinal);
 
 void Broadcast(object payload)
 {
@@ -60,10 +63,24 @@ void Broadcast(object payload)
     foreach (var ch in subscribers.Values) ch.Writer.TryWrite(json);
 }
 
+mgr.OnActivity = (pid, message, artifact) =>
+{
+    activities[pid] = message;
+    busyProjects[pid] = true;
+    Broadcast(new { type = "activity", project_id = pid, message, artifact });
+};
+
 engine.OnSignal += sig =>
 {
     if (sig.Type == "flight" && sig.Data is FlightEvent fe)
+    {
+        if (fe.EventKind is "MAX_TURNS_ESCALATE" or "ESCALATE")
+        {
+            busyProjects[sig.CorrelationId] = false;
+            activities[sig.CorrelationId] = fe.Detail;
+        }
         Broadcast(new { type = "flight", project_id = sig.CorrelationId, event_kind = fe.EventKind, principal = fe.Principal, detail = fe.Detail });
+    }
 };
 
 engine.OnExternalOutput += ev =>
@@ -72,10 +89,13 @@ engine.OnExternalOutput += ev =>
     if (ev.MsgType == nameof(StageUpdate))
     {
         var st = ev.Payload["stage"]?.ToString() ?? "";
+        var detail = ev.Payload["detail"]?.ToString() ?? "";
         stages[pid] = st;
         if (st is "Rendering" or "QA" or "Published" or "RevisingScript")
             pendingPrompts.TryRemove(pid, out _);
-        Broadcast(new { type = "stage", project_id = pid, stage = st, detail = ev.Payload["detail"]?.ToString() });
+        busyProjects[pid] = st is not ("AwaitingScriptApproval" or "Published");
+        if (!string.IsNullOrWhiteSpace(detail)) activities[pid] = detail;
+        Broadcast(new { type = "stage", project_id = pid, stage = st, detail });
     }
     else if (ev.MsgType == nameof(UserPromptRequired))
     {
@@ -87,12 +107,16 @@ engine.OnExternalOutput += ev =>
             payload_hash = ev.Payload["payload_hash"]?.ToString()
         };
         pendingPrompts[pid] = prompt;
+        busyProjects[pid] = false;
+        activities[pid] = $"Waiting for Producer ({prompt.prompt_kind})";
         Broadcast(new { type = "prompt", project_id = pid, prompt.prompt_kind, prompt.question, prompt.summary, prompt.payload_hash });
     }
     else if (ev.MsgType == nameof(VideoPublished))
     {
         stages[pid] = "Published";
         pendingPrompts.TryRemove(pid, out _);
+        busyProjects[pid] = false;
+        activities[pid] = "Video published and ready to play!";
         Broadcast(new { type = "published", project_id = pid, assets_hash = ev.Payload["assets_hash"]?.ToString() });
     }
 };
@@ -104,11 +128,17 @@ app.Lifetime.ApplicationStopping.Register(() =>
 
 void RunInBackground(string projectId, Func<CancellationToken, Task> work)
 {
+    busyProjects[projectId] = true;
     _ = Task.Run(async () =>
     {
         try { await work(app.Lifetime.ApplicationStopping); }
-        catch (OperationCanceledException) { }
-        catch (Exception ex) { Broadcast(new { type = "error", project_id = projectId, error = ex.Message }); }
+        catch (OperationCanceledException) { busyProjects[projectId] = false; }
+        catch (Exception ex)
+        {
+            busyProjects[projectId] = false;
+            activities[projectId] = ex.Message;
+            Broadcast(new { type = "error", project_id = projectId, error = ex.Message });
+        }
     });
 }
 
@@ -179,6 +209,8 @@ app.MapGet("/api/projects/{id}", (string id) =>
         project_id = id,
         runtime = "MAF (.NET 10)",
         stage = curStage,
+        busy = busyProjects.GetValueOrDefault(id, false),
+        activity = activities.GetValueOrDefault(id, ""),
         pending_prompt = pendingPrompts.GetValueOrDefault(id),
         research = File.Exists(resPath) ? File.ReadAllText(resPath) : "",
         script = scriptObj,

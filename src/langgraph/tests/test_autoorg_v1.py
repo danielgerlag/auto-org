@@ -252,3 +252,47 @@ def test_review_regressions_pending_effect_nan_tunables_idem_escape_and_thread_k
     assert ts.load("ChatAgent", "alice@example.com")[0]["content"] == "one"
     assert ts.load("ChatAgent", "alice_example_com")[0]["content"] == "two"
     assert ts.list_keys("ChatAgent") == ["alice@example.com", "alice_example_com"]
+
+
+def test_declarative_cli_and_mcp_tool_drivers(tmp_path: Path):
+    import sys
+    from autoorg.tool_drivers import McpToolDriver, build_declarative_tools
+
+    mcp_script = (
+        "import json, sys\n"
+        "for ln in sys.stdin:\n"
+        "    m = json.loads(ln)\n"
+        "    if m.get('method') == 'initialize':\n"
+        "        print(json.dumps({'jsonrpc': '2.0', 'id': m['id'], 'result': {'protocolVersion': '2024-11-05', 'capabilities': {}}}), flush=True)\n"
+        "    elif m.get('method') == 'tools/call':\n"
+        "        p = m['params']\n"
+        "        print(json.dumps({'jsonrpc': '2.0', 'id': m['id'], 'result': {'content': [{'type': 'text', 'text': 'PYMCP:' + p['name'] + ':' + str(p['arguments'].get('msg'))}]}}), flush=True)\n"
+    )
+    bindings = {
+        "tools": {
+            "demo.Cli": {
+                "backend": "cli",
+                "command": sys.executable,
+                "args": ["-c", "import sys; print('PYCLI:' + '|'.join(sys.argv[1:]))"],
+                "subcommand": {"greet": "hi {name} {correlation_id}"},
+            },
+            "demo.Mcp": {
+                "backend": "mcp",
+                "transport": "stdio",
+                "command": sys.executable,
+                "args": ["-u", "-c", mcp_script],
+                "map": {"ping": "remote_ping"},
+            },
+        }
+    }
+    tools = build_declarative_tools(bindings, base_dir=tmp_path)
+    ctx = {"correlation_id": "c-7", "caller_principal": "AgentA"}
+    assert tools["demo.Cli"]("greet", ctx, {"name": "Sam"}) == "PYCLI:hi|Sam|c-7"
+
+    mcp = tools["demo.Mcp"]
+    assert isinstance(mcp, McpToolDriver)
+    try:
+        assert mcp("ping", ctx, {"msg": "ok"}) == "PYMCP:remote_ping:ok"
+    finally:
+        mcp.close()
+

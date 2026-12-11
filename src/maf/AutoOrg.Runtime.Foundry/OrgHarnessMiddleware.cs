@@ -17,7 +17,7 @@ public sealed class OrgHarnessEnforcingChatClient(
     IChatClient innerClient,
     string agentName,
     int maxTurns,
-    int maxTotalTokens = 100_000) : DelegatingChatClient(innerClient)
+    int maxTotalTokens = 250_000) : DelegatingChatClient(innerClient)
 {
     private int _turnsUsed;
     private long _tokensUsed;

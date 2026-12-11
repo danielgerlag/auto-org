@@ -46,7 +46,7 @@ public static class ContractCodeEmitter
         foreach (var e in spec.Enums)
         {
             var lits = string.Join(", ", e.Values.Select(v => $"\"{v}\""));
-            sb.AppendLine($"{e.Name} = Literal[{lits}]");
+            sb.AppendLine($"{SafeIdent(e.Name)} = Literal[{lits}]");
         }
         if (spec.Enums.Count > 0) sb.AppendLine();
 
@@ -58,7 +58,7 @@ public static class ContractCodeEmitter
 
         foreach (var m in spec.Messages)
         {
-            sb.AppendLine($"class {m.Name}(TypedDict):");
+            sb.AppendLine($"class {SafeIdent(m.Name)}(TypedDict):");
             if (m.Fields.Count == 0)
                 sb.AppendLine("    pass");
             else
@@ -69,7 +69,7 @@ public static class ContractCodeEmitter
 
         foreach (var t in spec.Tools)
         {
-            sb.AppendLine($"class {t.Name}Tool(Protocol):");
+            sb.AppendLine($"class {SafeIdent(t.Name)}Tool(Protocol):");
             if (t.OpDecls.Count == 0)
                 sb.AppendLine("    ...");
             else
@@ -116,20 +116,20 @@ public static class ContractCodeEmitter
 
         var enumNames = spec.Enums.Select(e => e.Name).ToHashSet(StringComparer.Ordinal);
         foreach (var e in spec.Enums)
-            sb.AppendLine($"public enum {e.Name} {{ {string.Join(", ", e.Values)} }}");
+            sb.AppendLine($"public enum {SafeIdent(e.Name)} {{ {string.Join(", ", e.Values)} }}");
         if (spec.Enums.Count > 0) sb.AppendLine();
 
         foreach (var m in spec.Messages)
         {
             var ctor = string.Join(", ", m.Fields.Select(f => $"{MapCsType(f.TypeName, enumNames)} {ToPascal(f.Name)}"));
-            sb.AppendLine($"public sealed record {m.Name}({ctor});");
+            sb.AppendLine($"public sealed record {SafeIdent(m.Name)}({ctor});");
         }
         sb.AppendLine();
 
         foreach (var t in spec.Tools)
         {
             sb.AppendLine($"[OrgToolContract(\"{t.Name}\")]");
-            sb.AppendLine($"public interface I{t.Name}Tool");
+            sb.AppendLine($"public interface I{SafeIdent(t.Name)}Tool");
             sb.AppendLine("{");
             foreach (var op in t.OpDecls)
             {
@@ -145,6 +145,8 @@ public static class ContractCodeEmitter
 
         return sb.ToString();
     }
+
+    private static string SafeIdent(string name) => name.Replace('.', '_');
 
     private static string MapPyType(string t, HashSet<string> enums) => t switch
     {

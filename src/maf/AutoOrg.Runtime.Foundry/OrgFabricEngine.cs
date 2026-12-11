@@ -207,6 +207,8 @@ public sealed class OrgFabricEngine
         _proofPolicy = proofPolicy;
         _config = config;
         _tools = toolAdapters.ToDictionary(t => t.ToolName, StringComparer.Ordinal);
+        foreach (var declTool in DeclarativeToolFactory.CreateFromBindings(config))
+            _tools.TryAdd(declTool.ToolName, declTool);
         _approvalHandler = approvalHandler;
         _externDispatcher = externDispatcher;
         _kernel = new OrgStepKernel(_spec, config.TunableOverrides);
@@ -666,8 +668,29 @@ public sealed class OrgFabricEngine
                 privateContextLines.Add($"[PrivateMemory:{pm.Name}]\n- " + string.Join("\n- ", pitems));
         }
 
+        var skillSections = new List<string>();
+        foreach (var skName in agent.SkillNames)
+        {
+            string? skBody = null;
+            if (_config.SkillBindings is not null && _config.SkillBindings.TryGetValue(skName, out var skOverride))
+            {
+                var p = Path.IsPathRooted(skOverride.SourcePath)
+                    ? skOverride.SourcePath
+                    : Path.GetFullPath(Path.Combine(_config.BaseDirectory ?? Directory.GetCurrentDirectory(), skOverride.SourcePath));
+                if (File.Exists(p)) skBody = File.ReadAllText(p);
+            }
+            if (skBody is null)
+            {
+                var skDecl = _spec.SkillDecls.FirstOrDefault(s => s.Name == skName);
+                skBody = skDecl?.ResolvedContent;
+            }
+            if (!string.IsNullOrWhiteSpace(skBody))
+                skillSections.Add($"### SKILL: {skName}\n{skBody.Trim()}");
+        }
+
         string instructions =
             $"{agent.Directive}\n\n" +
+            (skillSections.Count > 0 ? "ATTACHED AGENT SKILLS (follow these procedures carefully):\n" + string.Join("\n\n", skillSections) + "\n\n" : "") +
             "HARNESS RULES:\n" +
             $"- You are organizational agent '{agent.Name}'. Correlation ID: '{corrId}'.\n" +
             $"- You have a hard turn/tool call budget of {agent.MaxTurns}.\n" +
@@ -675,11 +698,12 @@ public sealed class OrgFabricEngine
             (privateContextLines.Count > 0 ? "\nYOUR PRIVATE MEMORY (invisible to all other agents):\n" + string.Join("\n\n", privateContextLines) : "") +
             (memoryContextLines.Count > 0 ? "\nSHARED ORGANIZATIONAL MEMORY:\n" + string.Join("\n\n", memoryContextLines) : "");
 
+        var maxTotalTokens = agent.MaxTokens ?? 250_000;
         AIAgent mafAgent;
         if (_externalAgents.TryGetValue(agent.Name, out var customFactory))
         {
             var guardedClient = new OrgHarnessEnforcingChatClient(
-                _openAiClient.GetChatClient(deployment).AsIChatClient(), agent.Name, agent.MaxTurns);
+                _openAiClient.GetChatClient(deployment).AsIChatClient(), agent.Name, agent.MaxTurns, maxTotalTokens);
             var shell = new AgentCapabilityShell(
                 agent.Name, corrId, agent.MaxTurns, agent.EscalatesToRole, instructions,
                 aiTools, guardedClient);
@@ -694,13 +718,13 @@ public sealed class OrgFabricEngine
                 description: $"AutoOrg agent {agent.Name}",
                 model: deployment,
                 tools: aiTools,
-                clientFactory: inner => new OrgHarnessEnforcingChatClient(inner, agent.Name, agent.MaxTurns));
+                clientFactory: inner => new OrgHarnessEnforcingChatClient(inner, agent.Name, agent.MaxTurns, maxTotalTokens));
 #pragma warning restore OPENAI001
         }
         else
         {
             IChatClient guardedChatClient = new OrgHarnessEnforcingChatClient(
-                _openAiClient.GetChatClient(deployment).AsIChatClient(), agent.Name, agent.MaxTurns);
+                _openAiClient.GetChatClient(deployment).AsIChatClient(), agent.Name, agent.MaxTurns, maxTotalTokens);
             mafAgent = new ChatClientAgent(
                 chatClient: guardedChatClient,
                 instructions: instructions,
@@ -1024,7 +1048,7 @@ public sealed class OrgFabricEngine
                 });
 
                 list.Add(new OrgDynamicAIFunction(
-                    name: $"{tb.ToolName}_{opDecl.Name}",
+                    name: $"{tb.ToolName.Replace('.', '_')}_{opDecl.Name}",
                     description: $"Invoke '{tb.ToolName}.{opDecl.Name}' -> {opDecl.ReturnType}.",
                     schema: schema,
                     handler: async (args, token) =>

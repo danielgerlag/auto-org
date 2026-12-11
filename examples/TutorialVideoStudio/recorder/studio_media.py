@@ -302,49 +302,61 @@ def record_screen_demo(work_dir: Path, scene_id: str, app_url: str, actions_json
         actions = []
 
     rec_tmp = Path(tempfile.mkdtemp(prefix=f"aorg-scr-{scene_id}-"))
+    frames_dir = work_dir / "frames"
+    frames_dir.mkdir(parents=True, exist_ok=True)
     executed = 0
+    action_errors: list[str] = []
     try:
         with sync_playwright() as p:
             browser = p.chromium.launch(channel="chrome", headless=True)
             ctx = browser.new_context(viewport={"width": 1280, "height": 720}, record_video_dir=str(rec_tmp), record_video_size={"width": 1280, "height": 720})
             page = ctx.new_page()
             t0 = time.monotonic()
-            page.goto(app_url, wait_until="networkidle", timeout=15000)
+            # Use `domcontentloaded` (NEVER `networkidle`) so SSE/WebSocket apps like `aorg viz` never time out!
+            page.goto(app_url, wait_until="domcontentloaded", timeout=20000)
+            page.wait_for_timeout(1000)
             page.evaluate(_inject_caption_overlay_js(caption))
-            page.wait_for_timeout(700)
+            page.wait_for_timeout(500)
 
-            for act in actions:
+            for idx, act in enumerate(actions):
                 if not isinstance(act, dict):
                     continue
                 kind = str(act.get("action", "")).lower()
                 sel = str(act.get("selector", ""))
                 try:
                     if kind == "wait":
-                        page.wait_for_timeout(min(5000, max(100, int(act.get("ms", 1000)))))
+                        page.wait_for_timeout(min(8000, max(100, int(act.get("ms", 1000)))))
                     elif kind == "click" and sel:
-                        page.locator(sel).first.click(timeout=5000)
+                        page.locator(sel).first.click(timeout=6000)
                         executed += 1
-                        # If clicking a chat send/pill button, wait briefly for the live bot reply to render!
-                        if "pill" in sel or "sendBtn" in sel:
-                            try:
-                                page.wait_for_selector("#sendBtn:not([disabled])", timeout=15000)
-                                page.wait_for_timeout(500)
-                            except Exception:
-                                pass
-                    elif kind == "fill" and sel:
-                        page.locator(sel).first.fill(str(act.get("value", "")), timeout=5000)
+                    elif kind == "click_text" and act.get("text"):
+                        page.get_by_text(str(act["text"]), exact=False).first.click(timeout=6000)
+                        executed += 1
+                    elif kind in ("fill", "type") and sel:
+                        page.locator(sel).first.fill(str(act.get("value", "")), timeout=6000)
                         executed += 1
                     elif kind == "press" and sel:
-                        page.locator(sel).first.press(str(act.get("key", "Enter")), timeout=5000)
+                        page.locator(sel).first.press(str(act.get("key", "Enter")), timeout=6000)
                         executed += 1
                     elif kind == "highlight" and sel:
-                        page.locator(sel).first.evaluate("el => { el.style.outline = '3px solid #38bdf8'; el.style.outlineOffset = '3px'; }")
+                        page.locator(sel).first.evaluate("el => { el.scrollIntoView({block:'center',behavior:'smooth'}); el.style.outline = '3px solid #38bdf8'; el.style.outlineOffset = '3px'; }")
                         executed += 1
                     elif kind == "scroll":
                         page.mouse.wheel(0, int(act.get("dy", 250)))
                         executed += 1
-                except Exception:
-                    pass  # keep recording smoothly even if a single selector times out
+                    elif kind == "screenshot":
+                        sname = str(act.get("name") or f"{scene_id}_step_{idx + 1}")
+                        safe_s = "".join(c if (c.isalnum() or c in "-_") else "_" for c in sname)
+                        page.screenshot(path=str(frames_dir / f"{safe_s}.png"))
+                        executed += 1
+                except Exception as exc:
+                    action_errors.append(f"action[{idx}] {kind}({sel or act.get('text','')}): {str(exc).splitlines()[0]}")
+
+            # Always capture a crisp PNG frame of the recorded screen demo for inspection
+            try:
+                page.screenshot(path=str(frames_dir / f"{scene_id}_demo.png"))
+            except Exception:
+                pass
 
             elapsed = time.monotonic() - t0
             remaining = max(1.0, (duration_sec + 0.8) - elapsed)
@@ -359,6 +371,8 @@ def record_screen_demo(work_dir: Path, scene_id: str, app_url: str, actions_json
         res["scene_id"] = scene_id
         res["kind"] = "screen_demo"
         res["actions_executed"] = executed
+        if action_errors:
+            res["action_errors"] = action_errors
         return res
     finally:
         shutil.rmtree(rec_tmp, ignore_errors=True)
@@ -471,6 +485,12 @@ def main() -> None:
     p_sc.add_argument("--duration", type=float, required=True)
     p_sc.add_argument("--caption", default="")
 
+    p_mx = sub.add_parser("mux-clip")
+    p_mx.add_argument("--work-dir", required=True)
+    p_mx.add_argument("--scene-id", required=True)
+    p_mx.add_argument("--video-path", required=True)
+    p_mx.add_argument("--duration", type=float, required=True)
+
     p_in = sub.add_parser("inspect-clips")
     p_in.add_argument("--work-dir", required=True)
 
@@ -502,6 +522,19 @@ def main() -> None:
         res = record_animated_diagram(wdir, args.scene_id, Path(args.html_file).read_text(encoding="utf-8"), args.duration, args.caption)
     elif args.cmd == "record-screen":
         res = record_screen_demo(wdir, args.scene_id, args.app_url, Path(args.actions_file).read_text(encoding="utf-8"), args.duration, args.caption)
+    elif args.cmd == "mux-clip":
+        vp = Path(args.video_path)
+        if not vp.is_absolute():
+            cand = (wdir / vp) if (wdir / vp).exists() else (wdir.parent / vp)
+            vp = cand.resolve()
+        if not vp.exists():
+            raise FileNotFoundError(f"Recorded video file not found: {vp}")
+        audio_p = wdir / "audio" / f"{args.scene_id}.m4a"
+        out_mp4 = wdir / "clips" / f"{args.scene_id}.mp4"
+        out_mp4.parent.mkdir(parents=True, exist_ok=True)
+        res = _mux_video_and_audio(vp, audio_p if audio_p.exists() else None, out_mp4, args.duration)
+        res["scene_id"] = args.scene_id
+        res["kind"] = "screen_demo"
     elif args.cmd == "inspect-clips":
         res = inspect_clips(wdir)
     elif args.cmd == "compute-hash":

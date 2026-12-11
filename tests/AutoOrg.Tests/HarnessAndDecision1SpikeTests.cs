@@ -232,4 +232,32 @@ public class HarnessAndDecision1SpikeTests
             try { Directory.Delete(tmp, recursive: true); } catch { }
         }
     }
+
+    [Fact]
+    public void HarnessMaxTokens_ParsesFromSpecAndUpdatesLawHash()
+    {
+        const string baseSrc = """
+            org TokenCapDemo version "1.0.0" {
+              msg Ping(id: Id)
+              role Ops { sla: 1h on_timeout -> default_reject }
+              agent Worker {
+                harness { model: tier("m"), max_turns: 45, max_tokens: 750000 }
+                tools: []
+                decisions: []
+                receives: [Ping]
+                emits: []
+                escalates_to: Ops
+                directive: "work"
+              }
+            }
+            """;
+
+        var spec = AorgParser.Parse(baseSrc);
+        Assert.Equal(45, spec.Agents[0].MaxTurns);
+        Assert.Equal(750_000, spec.Agents[0].MaxTokens);
+
+        var bundleA = OrgBundle.Build(spec, baseSrc);
+        var bundleB = OrgBundle.Build(AorgParser.Parse(baseSrc.Replace("750000", "250000")), baseSrc.Replace("750000", "250000"));
+        Assert.NotEqual(bundleA.LawSha256, bundleB.LawSha256);
+    }
 }

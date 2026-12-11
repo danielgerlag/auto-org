@@ -30,6 +30,7 @@ from .foundry_drivers import (
 )
 from .kernel import ActorInstanceState, OrgEnvelope, PythonOrgStepKernel
 from .memory_backends import ScopedMemoryBroker
+from .tool_drivers import build_declarative_tools
 
 
 class _OuterOrgState(TypedDict):
@@ -85,7 +86,9 @@ class AutoOrgLangGraphEngine:
             self.threads = InMemoryThreadStore()
 
         self.kernel = PythonOrgStepKernel(bundle, self.tunable_overrides or None)
-        self.tools = tools or {}
+        self.tools = build_declarative_tools(self.bindings, base_dir=base_dir)
+        if tools:
+            self.tools.update(tools)
         self.externs = externs or {}
         self.on_external_output = on_external_output
         self.approval_handler = approval_handler
@@ -108,6 +111,8 @@ class AutoOrgLangGraphEngine:
             tools_registry=self.tools,
             tunable_overrides=self.tunable_overrides or None,
             record_flight=self._record_flight,
+            skill_overrides=self.bindings.get("skills") or {},
+            base_dir=base_dir,
         )
 
         self._checkpointer = checkpointer if checkpointer is not None else MemorySaver()

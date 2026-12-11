@@ -79,11 +79,18 @@ public sealed record OrgBundle(
                 .Append(':').Append(string.Join(",", a.StateFields.Select(sf => sf.ToString())))
                 .Append(':').AppendLine(string.Join(";", a.Handlers.Select(h => $"{h.MsgType}<-{string.Join("|", h.AllowedSources)}:{string.Join(",", h.Body)}")));
         foreach (var ag in spec.Agents.OrderBy(x => x.Name, StringComparer.Ordinal))
-            lawCanonical.Append("AGENT:").Append(ag.Name).Append(':').Append(ag.ModelTier).Append(':').Append(ag.MaxTurns)
-                .Append(':').Append(ag.ThreadByField ?? "")
-                .Append(':').Append(string.Join(",", ag.Tools.Select(t => $"{t.ToolName}({string.Join(",", t.AllowedOps ?? [])})")))
-                .Append(':').Append(string.Join(",", ag.Emits.Select(e => $"{e.MsgType}->{string.Join("|", e.Targets)}")))
+        {
+            lawCanonical.Append("AGENT:").Append(ag.Name).Append(':').Append(ag.ModelTier).Append(':').Append(ag.MaxTurns);
+            if (ag.MaxTokens is int mt) lawCanonical.Append(":tok=").Append(mt);
+            lawCanonical.Append(':').Append(ag.ThreadByField ?? "")
+                .Append(':').Append(string.Join(",", ag.Tools.Select(t => $"{t.ToolName}({string.Join(",", t.AllowedOps ?? [])})")));
+            if (ag.SkillNames.Count > 0)
+                lawCanonical.Append(":skills=").Append(string.Join(",", ag.SkillNames.OrderBy(s => s, StringComparer.Ordinal)));
+            lawCanonical.Append(':').Append(string.Join(",", ag.Emits.Select(e => $"{e.MsgType}->{string.Join("|", e.Targets)}")))
                 .Append(':').AppendLine(ag.Directive);
+        }
+        foreach (var sk in spec.SkillDecls.OrderBy(x => x.Name, StringComparer.Ordinal))
+            lawCanonical.Append("SKILL:").Append(sk.Name).Append(':').AppendLine(sk.ContentSha256 ?? sk.SourcePath);
         foreach (var p in spec.Policies.OrderBy(x => x.Name, StringComparer.Ordinal))
             lawCanonical.Append("POL:").Append(p.Name).Append(':').AppendLine(string.Join(",", p.Rules));
         foreach (var fn in spec.ExternFunctions.OrderBy(x => x.Name, StringComparer.Ordinal))
@@ -163,10 +170,75 @@ public sealed record OrgBundle(
     {
         var dto = JsonSerializer.Deserialize<OrgBundleDiskDto>(json, new JsonSerializerOptions { PropertyNameCaseInsensitive = true })
                   ?? throw new OrgBundleIntegrityException("Invalid OrgBundle manifest JSON.");
-        var spec = AorgParser.Parse(dto.RawSource);
+        var spec = dto.Ir is not null
+            ? NormalizeSpec(dto.Ir)
+            : AorgParser.Parse(dto.RawSource);
         var bundle = new OrgBundle(spec, dto.RawSource, dto.ContractSha256, dto.LawSha256, dto.Attestation);
         bundle.VerifyIntegrity(policy);
         return bundle;
+    }
+
+    private static OrgSpec NormalizeSpec(OrgSpec s)
+    {
+        static object? Unwrap(object? v) => v is JsonElement je ? je.ValueKind switch
+        {
+            JsonValueKind.String => je.GetString(),
+            JsonValueKind.True => true,
+            JsonValueKind.False => false,
+            JsonValueKind.Null or JsonValueKind.Undefined => null,
+            JsonValueKind.Number => je.TryGetInt32(out var i) ? i : je.GetDouble(),
+            _ => je.ToString()
+        } : v;
+
+        static Expr NormExpr(Expr e) => e switch
+        {
+            LiteralExpr l => new LiteralExpr(Unwrap(l.Value)),
+            UnaryExpr u => new UnaryExpr(u.Op, NormExpr(u.Operand)),
+            BinaryExpr b => new BinaryExpr(b.Op, NormExpr(b.Left), NormExpr(b.Right)),
+            MemberExpr m => new MemberExpr(NormExpr(m.Target), m.Member),
+            SetLiteralExpr sl => new SetLiteralExpr(sl.Elements.Select(NormExpr).ToList()),
+            CallExpr c => new CallExpr(c.FuncName, c.Args.Select(NormExpr).ToList()),
+            _ => e
+        };
+
+        static ActorStmt NormStmt(ActorStmt st) => st switch
+        {
+            RequireStmt r => new RequireStmt(NormExpr(r.Condition)),
+            StashUntilStmt su => new StashUntilStmt(NormExpr(su.Condition)),
+            AssignStmt a => new AssignStmt(a.TargetField, NormExpr(a.Value), a.SetAdd),
+            LetJudgeStmt lj => new LetJudgeStmt(lj.VarName, lj.JudgeName, lj.Args.Select(NormExpr).ToList()),
+            LetDecideStmt ld => new LetDecideStmt(ld.VarName, ld.DecisionName, ld.Args.Select(NormExpr).ToList()),
+            LetExternStmt le => new LetExternStmt(le.VarName, le.ExternName, le.Args.Select(NormExpr).ToList()),
+            LetCallStmt lc => new LetCallStmt(lc.VarName, lc.ToolName, lc.OpName, lc.Args.Select(NormExpr).ToList()),
+            AppendMemoryStmt am => new AppendMemoryStmt(am.MemoryName, NormExpr(am.EntryExpr)),
+            EmitStmt em => new EmitStmt(em.MsgType, em.Args.Select(NormExpr).ToList(), em.Targets),
+            RequestApprovalStmt ra => new RequestApprovalStmt(NormExpr(ra.RolesExpr), NormExpr(ra.PayloadHashExpr)),
+            IfStmt i => new IfStmt(NormExpr(i.Condition), i.ThenBranch.Select(NormStmt).ToList(), i.ElseBranch.Select(NormStmt).ToList()),
+            _ => st
+        };
+
+        return s with
+        {
+            Decisions = s.Decisions.Select(d => d with
+            {
+                Rows = d.Rows.Select(r => new DecisionRow(NormExpr(r.Condition), NormExpr(r.Result))).ToList(),
+                Utility = d.Utility is null ? null : new UtilitySpec(
+                    d.Utility.HardConstraints.Select(NormExpr).ToList(),
+                    d.Utility.Terms.Select(t => t with { ValueExpr = NormExpr(t.ValueExpr) }).ToList())
+            }).ToList(),
+            Actors = s.Actors.Select(a => a with
+            {
+                StateFields = a.StateFields.Select(sf => sf with { DefaultValue = NormExpr(sf.DefaultValue) }).ToList(),
+                Handlers = a.Handlers.Select(h => h with { Body = h.Body.Select(NormStmt).ToList() }).ToList()
+            }).ToList(),
+            Verifications = s.Verifications.Select(v => v with
+            {
+                Bounds = v.Bounds.ToDictionary(kv => kv.Key, kv => (IReadOnlyList<object>)kv.Value.Select(x => Unwrap(x)!).ToList(), StringComparer.Ordinal),
+                Invariants = v.Invariants.Select(inv => inv with { Predicate = NormExpr(inv.Predicate) }).ToList(),
+                Temporals = v.Temporals.Select(t => t with { Predicate = NormExpr(t.Predicate) }).ToList()
+            }).ToList(),
+            ExternFns = s.ExternFns?.Select(f => f with { Ensures = f.Ensures is null ? null : NormExpr(f.Ensures) }).ToList()
+        };
     }
 
     private sealed record OrgBundleDiskDto(

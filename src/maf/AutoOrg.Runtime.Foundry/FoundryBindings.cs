@@ -13,7 +13,9 @@ public sealed record FoundryRuntimeConfig(
     IReadOnlyDictionary<string, double>? TunableOverrides = null,
     IReadOnlyDictionary<string, MemoryBindingEntry>? MemoryBindings = null,
     string? BaseDirectory = null,
-    ThreadStoreBindingEntry? ThreadBinding = null)
+    ThreadStoreBindingEntry? ThreadBinding = null,
+    IReadOnlyDictionary<string, ToolBindingEntry>? ToolBindings = null,
+    IReadOnlyDictionary<string, SkillBindingEntry>? SkillBindings = null)
 {
     public static FoundryRuntimeConfig FromBindingsFile(string tomlPath, OrgSpec spec)
     {
@@ -26,7 +28,9 @@ public sealed record FoundryRuntimeConfig(
             TunableOverrides: parsed.Tunables.Count > 0 ? parsed.Tunables : null,
             MemoryBindings: parsed.MemoryBindings.Count > 0 ? parsed.MemoryBindings : null,
             BaseDirectory: Path.GetDirectoryName(Path.GetFullPath(tomlPath)),
-            ThreadBinding: parsed.Threads);
+            ThreadBinding: parsed.Threads,
+            ToolBindings: parsed.ToolBindings.Count > 0 ? parsed.ToolBindings : null,
+            SkillBindings: parsed.SkillBindings.Count > 0 ? parsed.SkillBindings : null);
     }
 }
 

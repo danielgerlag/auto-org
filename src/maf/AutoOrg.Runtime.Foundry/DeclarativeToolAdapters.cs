@@ -1,0 +1,400 @@
+using System.Diagnostics;
+using System.Net.Http.Headers;
+using System.Text;
+using System.Text.Json;
+using AutoOrg.Core;
+
+namespace AutoOrg.Runtime.Foundry;
+
+/// <summary>
+/// Generic declarative MCP (Model Context Protocol) tool adapter supporting stdio and Streamable HTTP JSON-RPC 2.0.
+/// Enforces `.aorg` capability jailing: only ops declared on the `.aorg` tool and mapped via `[tools.&lt;Name&gt;]` can be called.
+/// </summary>
+public sealed class McpToolAdapter(string toolName, ToolBindingEntry binding, string? baseDirectory = null)
+    : IOrgToolAdapter, IDisposable
+{
+    public string ToolName => toolName;
+
+    private readonly SemaphoreSlim _gate = new(1, 1);
+    private Process? _proc;
+    private StreamWriter? _stdin;
+    private StreamReader? _stdout;
+    private HttpClient? _http;
+    private string? _httpSessionId;
+    private int _nextId;
+    private bool _initialized;
+
+    public async Task<object?> InvokeAsync(
+        string opName,
+        OrgCallContext ctx,
+        IReadOnlyDictionary<string, object?> args,
+        CancellationToken ct = default)
+    {
+        var remoteName = binding.OpMap is not null && binding.OpMap.TryGetValue(opName, out var mapped)
+            ? mapped
+            : opName;
+
+        var transport = (binding.Transport ?? (string.IsNullOrWhiteSpace(binding.Url) ? "stdio" : "http")).ToLowerInvariant();
+        await _gate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            return transport == "http"
+                ? await InvokeHttpAsync(remoteName, args, ct).ConfigureAwait(false)
+                : await InvokeStdioAsync(remoteName, args, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    private async Task<string> InvokeStdioAsync(string remoteName, IReadOnlyDictionary<string, object?> args, CancellationToken ct)
+    {
+        await EnsureStdioInitializedAsync(ct).ConfigureAwait(false);
+        var id = Interlocked.Increment(ref _nextId);
+        var req = new
+        {
+            jsonrpc = "2.0",
+            id,
+            method = "tools/call",
+            @params = new { name = remoteName, arguments = CleanArgs(args) }
+        };
+        var resp = await SendStdioRequestAsync(req, id, ct).ConfigureAwait(false);
+        return ExtractToolResult(resp, remoteName);
+    }
+
+    private async Task EnsureStdioInitializedAsync(CancellationToken ct)
+    {
+        if (_initialized && _proc is { HasExited: false }) return;
+        DisposeStdio();
+
+        if (string.IsNullOrWhiteSpace(binding.Command))
+            throw new InvalidOperationException($"MCP stdio tool '{toolName}' requires 'command' in bindings.");
+
+        var psi = new ProcessStartInfo(binding.Command)
+        {
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            WorkingDirectory = ResolveWorkingDir(binding.WorkingDirectory, baseDirectory)
+        };
+        if (binding.Args is not null)
+            foreach (var a in binding.Args) psi.ArgumentList.Add(ExpandPathTokens(a, baseDirectory));
+        if (binding.Env is not null)
+            foreach (var (k, v) in binding.Env) psi.Environment[k] = v;
+
+        _proc = Process.Start(psi) ?? throw new InvalidOperationException($"Failed to start MCP server '{binding.Command}'.");
+        _stdin = new StreamWriter(_proc.StandardInput.BaseStream, new UTF8Encoding(false)) { AutoFlush = true };
+        _stdout = _proc.StandardOutput;
+        // Drain stderr asynchronously so child buffer never blocks
+        _ = Task.Run(async () =>
+        {
+            try { while (await _proc.StandardError.ReadLineAsync().ConfigureAwait(false) is not null) { } } catch { }
+        });
+
+        var initId = Interlocked.Increment(ref _nextId);
+        var initReq = new
+        {
+            jsonrpc = "2.0",
+            id = initId,
+            method = "initialize",
+            @params = new
+            {
+                protocolVersion = "2024-11-05",
+                capabilities = new { },
+                clientInfo = new { name = "auto-org-maf", version = "1.0.0" }
+            }
+        };
+        await SendStdioRequestAsync(initReq, initId, ct).ConfigureAwait(false);
+        await _stdin.WriteLineAsync(JsonSerializer.Serialize(new
+        {
+            jsonrpc = "2.0",
+            method = "notifications/initialized"
+        })).ConfigureAwait(false);
+        _initialized = true;
+    }
+
+    private async Task<JsonElement> SendStdioRequestAsync(object payload, int expectedId, CancellationToken ct)
+    {
+        var line = JsonSerializer.Serialize(payload);
+        await _stdin!.WriteLineAsync(line).ConfigureAwait(false);
+
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeoutCts.CancelAfter(TimeSpan.FromSeconds(Math.Max(5, binding.TimeoutSeconds)));
+
+        while (true)
+        {
+            var respLine = await _stdout!.ReadLineAsync(timeoutCts.Token).ConfigureAwait(false)
+                ?? throw new InvalidOperationException($"MCP server for '{toolName}' closed stdout unexpectedly.");
+            if (string.IsNullOrWhiteSpace(respLine)) continue;
+            if (!respLine.TrimStart().StartsWith('{')) continue; // skip non-JSON startup banners
+
+            using var doc = JsonDocument.Parse(respLine);
+            if (doc.RootElement.TryGetProperty("id", out var idProp) && idProp.ValueKind == JsonValueKind.Number && idProp.GetInt32() == expectedId)
+                return doc.RootElement.Clone();
+        }
+    }
+
+    private async Task<string> InvokeHttpAsync(string remoteName, IReadOnlyDictionary<string, object?> args, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(binding.Url))
+            throw new InvalidOperationException($"MCP http tool '{toolName}' requires 'url' in bindings.");
+
+        _http ??= new HttpClient { Timeout = TimeSpan.FromSeconds(Math.Max(5, binding.TimeoutSeconds)) };
+
+        if (!_initialized)
+        {
+            var initId = Interlocked.Increment(ref _nextId);
+            await SendHttpRpcAsync(new
+            {
+                jsonrpc = "2.0",
+                id = initId,
+                method = "initialize",
+                @params = new
+                {
+                    protocolVersion = "2024-11-05",
+                    capabilities = new { },
+                    clientInfo = new { name = "auto-org-maf", version = "1.0.0" }
+                }
+            }, ct).ConfigureAwait(false);
+            _initialized = true;
+        }
+
+        var id = Interlocked.Increment(ref _nextId);
+        var resp = await SendHttpRpcAsync(new
+        {
+            jsonrpc = "2.0",
+            id,
+            method = "tools/call",
+            @params = new { name = remoteName, arguments = CleanArgs(args) }
+        }, ct).ConfigureAwait(false);
+        return ExtractToolResult(resp, remoteName);
+    }
+
+    private async Task<JsonElement> SendHttpRpcAsync(object payload, CancellationToken ct)
+    {
+        using var req = new HttpRequestMessage(HttpMethod.Post, binding.Url);
+        req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("text/event-stream"));
+        if (!string.IsNullOrWhiteSpace(_httpSessionId))
+            req.Headers.TryAddWithoutValidation("Mcp-Session-Id", _httpSessionId);
+        req.Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
+
+        using var resp = await _http!.SendAsync(req, ct).ConfigureAwait(false);
+        resp.EnsureSuccessStatusCode();
+        if (resp.Headers.TryGetValues("Mcp-Session-Id", out var vals))
+            _httpSessionId = vals.FirstOrDefault();
+
+        var body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+        // Handle either plain JSON or SSE (`data: {...}`)
+        var jsonText = body.TrimStart().StartsWith('{')
+            ? body
+            : body.Split('\n').Select(l => l.Trim()).LastOrDefault(l => l.StartsWith("data:", StringComparison.Ordinal))?["data:".Length..].Trim() ?? body;
+
+        using var doc = JsonDocument.Parse(jsonText);
+        return doc.RootElement.Clone();
+    }
+
+    private static Dictionary<string, object?> CleanArgs(IReadOnlyDictionary<string, object?> args)
+    {
+        var clean = new Dictionary<string, object?>(StringComparer.Ordinal);
+        foreach (var (k, v) in args)
+            if (v is not null) clean[k] = v;
+        return clean;
+    }
+
+    private string ExtractToolResult(JsonElement resp, string remoteName)
+    {
+        if (resp.TryGetProperty("error", out var err))
+            throw new InvalidOperationException($"MCP tool '{toolName}.{remoteName}' error: {err}");
+
+        if (!resp.TryGetProperty("result", out var result))
+            return resp.ToString();
+
+        var isErr = result.TryGetProperty("isError", out var ie) && ie.ValueKind == JsonValueKind.True;
+        var sb = new StringBuilder();
+        if (result.TryGetProperty("content", out var content) && content.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in content.EnumerateArray())
+            {
+                if (item.TryGetProperty("text", out var txt))
+                {
+                    if (sb.Length > 0) sb.AppendLine();
+                    sb.Append(txt.GetString());
+                }
+                else
+                {
+                    if (sb.Length > 0) sb.AppendLine();
+                    sb.Append(item.ToString());
+                }
+            }
+        }
+        else
+        {
+            sb.Append(result.ToString());
+        }
+
+        if (isErr)
+            throw new InvalidOperationException($"MCP tool '{toolName}.{remoteName}' returned error: {sb}");
+        return sb.ToString();
+    }
+
+    internal static string ResolveWorkingDir(string? cwd, string? baseDirectory)
+    {
+        if (string.IsNullOrWhiteSpace(cwd)) return baseDirectory ?? Directory.GetCurrentDirectory();
+        var full = Path.IsPathRooted(cwd) ? cwd : Path.GetFullPath(Path.Combine(baseDirectory ?? Directory.GetCurrentDirectory(), cwd));
+        Directory.CreateDirectory(full);
+        return full;
+    }
+
+    internal static string ExpandPathTokens(string token, string? baseDirectory)
+        => string.IsNullOrWhiteSpace(baseDirectory) ? token : token.Replace("${BINDINGS_DIR}", baseDirectory, StringComparison.Ordinal);
+
+    private void DisposeStdio()
+    {
+        _initialized = false;
+        try { _stdin?.Dispose(); } catch { }
+        try { if (_proc is { HasExited: false }) _proc.Kill(entireProcessTree: true); } catch { }
+        try { _proc?.Dispose(); } catch { }
+        _stdin = null;
+        _stdout = null;
+        _proc = null;
+    }
+
+    public void Dispose()
+    {
+        DisposeStdio();
+        _http?.Dispose();
+        _gate.Dispose();
+    }
+}
+
+/// <summary>
+/// Generic safe-argv CLI tool adapter (`backend = "cli"` in `[tools.&lt;Name&gt;]`).
+/// Uses `ProcessStartInfo.ArgumentList` directly (never invokes a shell) and maps `.aorg` ops via allowlisted `subcommand.&lt;op&gt;` templates.
+/// </summary>
+public sealed class CliToolAdapter(string toolName, ToolBindingEntry binding, string? baseDirectory = null) : IOrgToolAdapter
+{
+    public string ToolName => toolName;
+
+    public async Task<object?> InvokeAsync(
+        string opName,
+        OrgCallContext ctx,
+        IReadOnlyDictionary<string, object?> args,
+        CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(binding.Command))
+            throw new InvalidOperationException($"CLI tool '{toolName}' requires 'command' in bindings.");
+
+        var psi = new ProcessStartInfo(McpToolAdapter.ExpandPathTokens(binding.Command, baseDirectory))
+        {
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            WorkingDirectory = McpToolAdapter.ResolveWorkingDir(binding.WorkingDirectory, baseDirectory)
+        };
+        if (binding.Env is not null)
+            foreach (var (k, v) in binding.Env) psi.Environment[k] = v;
+
+        if (binding.Args is not null)
+            foreach (var a in binding.Args)
+                psi.ArgumentList.Add(Substitute(McpToolAdapter.ExpandPathTokens(a, baseDirectory), ctx, args));
+
+        if (binding.Subcommands is not null && binding.Subcommands.TryGetValue(opName, out var template))
+        {
+            foreach (var tok in SplitArgTemplate(template))
+                psi.ArgumentList.Add(Substitute(McpToolAdapter.ExpandPathTokens(tok, baseDirectory), ctx, args));
+        }
+        else
+        {
+            psi.ArgumentList.Add(opName);
+            foreach (var (k, v) in args)
+            {
+                if (v is null) continue;
+                psi.ArgumentList.Add($"--{k.Replace('_', '-')}");
+                psi.ArgumentList.Add(Convert.ToString(v, System.Globalization.CultureInfo.InvariantCulture) ?? "");
+            }
+        }
+
+        using var proc = Process.Start(psi) ?? throw new InvalidOperationException($"Failed to launch CLI '{binding.Command}'.");
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeoutCts.CancelAfter(TimeSpan.FromSeconds(Math.Max(5, binding.TimeoutSeconds)));
+
+        var stdoutTask = proc.StandardOutput.ReadToEndAsync(timeoutCts.Token);
+        var stderrTask = proc.StandardError.ReadToEndAsync(timeoutCts.Token);
+        try
+        {
+            await proc.WaitForExitAsync(timeoutCts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            try { proc.Kill(entireProcessTree: true); } catch { }
+            throw new TimeoutException($"CLI tool '{toolName}.{opName}' timed out after {binding.TimeoutSeconds}s.");
+        }
+
+        var stdout = (await stdoutTask.ConfigureAwait(false)).Trim();
+        var stderr = (await stderrTask.ConfigureAwait(false)).Trim();
+        if (proc.ExitCode != 0)
+            throw new InvalidOperationException($"CLI tool '{toolName}.{opName}' exited {proc.ExitCode}: {stderr}");
+
+        return stdout;
+    }
+
+    private static string Substitute(string token, OrgCallContext ctx, IReadOnlyDictionary<string, object?> args)
+    {
+        var result = token.Replace("{correlation_id}", ctx.CorrelationId, StringComparison.Ordinal)
+                          .Replace("{caller}", ctx.CallerPrincipal, StringComparison.Ordinal);
+        foreach (var (k, v) in args)
+        {
+            var str = Convert.ToString(v, System.Globalization.CultureInfo.InvariantCulture) ?? "";
+            result = result.Replace($"{{{k}}}", str, StringComparison.Ordinal);
+        }
+        return result;
+    }
+
+    private static List<string> SplitArgTemplate(string template)
+    {
+        var list = new List<string>();
+        var cur = new StringBuilder();
+        char? quote = null;
+        foreach (var ch in template)
+        {
+            if (quote is not null)
+            {
+                if (ch == quote) quote = null;
+                else cur.Append(ch);
+            }
+            else if (ch is '"' or '\'')
+            {
+                quote = ch;
+            }
+            else if (char.IsWhiteSpace(ch))
+            {
+                if (cur.Length > 0) { list.Add(cur.ToString()); cur.Clear(); }
+            }
+            else
+            {
+                cur.Append(ch);
+            }
+        }
+        if (cur.Length > 0) list.Add(cur.ToString());
+        return list;
+    }
+}
+
+public static class DeclarativeToolFactory
+{
+    public static IReadOnlyList<IOrgToolAdapter> CreateFromBindings(FoundryRuntimeConfig config)
+    {
+        if (config.ToolBindings is null || config.ToolBindings.Count == 0) return [];
+        var list = new List<IOrgToolAdapter>();
+        foreach (var (name, entry) in config.ToolBindings)
+        {
+            var kind = (entry.Backend ?? "native").ToLowerInvariant();
+            if (kind == "mcp") list.Add(new McpToolAdapter(name, entry, config.BaseDirectory));
+            else if (kind == "cli") list.Add(new CliToolAdapter(name, entry, config.BaseDirectory));
+        }
+        return list;
+    }
+}

@@ -8,6 +8,7 @@ public static class StaticAnalyzer
     {
         var diags = new List<StaticDiagnostic>();
         var tools = spec.Tools.ToDictionary(t => t.Name, StringComparer.Ordinal);
+        var skills = spec.SkillDecls.ToDictionary(s => s.Name, StringComparer.Ordinal);
         var memories = spec.Memories.ToDictionary(m => m.Name, StringComparer.Ordinal);
         var groups = spec.MemoryGroups.ToDictionary(g => g.Name, StringComparer.Ordinal);
 
@@ -19,9 +20,21 @@ public static class StaticAnalyzer
 
         foreach (var agent in spec.Agents)
         {
+            foreach (var skName in agent.SkillNames)
+            {
+                if (!skills.ContainsKey(skName))
+                    diags.Add(new StaticDiagnostic("ERROR", "AORG015",
+                        $"Agent '{agent.Name}' references undeclared skill '{skName}'."));
+            }
+
             foreach (var tb in agent.Tools)
             {
-                if (deniedAgentTools.Contains(tb.ToolName))
+                if (!tools.ContainsKey(tb.ToolName))
+                {
+                    diags.Add(new StaticDiagnostic("ERROR", "AORG016",
+                        $"Agent '{agent.Name}' binds undeclared tool '{tb.ToolName}'."));
+                }
+                else if (deniedAgentTools.Contains(tb.ToolName))
                 {
                     diags.Add(new StaticDiagnostic("ERROR", "AORG001",
                         $"Agent '{agent.Name}' binds tool '{tb.ToolName}', violating organizational policy 'deny agent(*) -> tool({tb.ToolName})'."));
@@ -30,6 +43,22 @@ public static class StaticAnalyzer
                 {
                     diags.Add(new StaticDiagnostic("WARNING", "AORG002",
                         $"Agent '{agent.Name}' binds external_irreversible tool '{tb.ToolName}' directly; interpose a deterministic actor gate."));
+                }
+            }
+        }
+
+        foreach (var sk in spec.SkillDecls)
+        {
+            if (string.IsNullOrWhiteSpace(sk.ResolvedContent)) continue;
+            var lower = sk.ResolvedContent.ToLowerInvariant();
+            string[] riskyPatterns = ["ignore previous instructions", "ignore all prior instructions", "exfiltrate", "| sh", "| bash"];
+            foreach (var pat in riskyPatterns)
+            {
+                if (lower.Contains(pat, StringComparison.Ordinal))
+                {
+                    diags.Add(new StaticDiagnostic("WARNING", "AORG017",
+                        $"Skill '{sk.Name}' ({sk.SourcePath}) contains suspicious instruction pattern '{pat}'. Review before sealing OrgBundle."));
+                    break;
                 }
             }
         }

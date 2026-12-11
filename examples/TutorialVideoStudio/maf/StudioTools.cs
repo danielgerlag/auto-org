@@ -17,6 +17,10 @@ public sealed class StudioWorkspaceManager(string repoRoot, string exampleDir)
         : "python3";
 
     public ConcurrentDictionary<string, (string Backend, string Voice)> VoiceOverrides { get; } = new(StringComparer.Ordinal);
+    public Action<string, string, string?>? OnActivity { get; set; }
+
+    public void EmitActivity(string projectId, string message, string? artifact = null)
+        => OnActivity?.Invoke(projectId, message, artifact);
 
     public string GetWorkDir(string correlationId)
     {
@@ -70,10 +74,16 @@ public sealed class StudioWorkspaceManager(string repoRoot, string exampleDir)
 public sealed class WebDocsTool(StudioWorkspaceManager mgr) : IWebDocsTool
 {
     public Task<string> FetchPageAsync(OrgCallContext ctx, string url, CancellationToken ct = default)
-        => Task.FromResult(mgr.RunMediaScript(null, "fetch-page", "--url", url));
+    {
+        mgr.EmitActivity(ctx.CorrelationId, $"Fetching documentation page: {url}");
+        return Task.FromResult(mgr.RunMediaScript(null, "fetch-page", "--url", url));
+    }
 
     public Task<string> ListLinksAsync(OrgCallContext ctx, string url, CancellationToken ct = default)
-        => Task.FromResult(mgr.RunMediaScript(null, "list-links", "--url", url));
+    {
+        mgr.EmitActivity(ctx.CorrelationId, $"Discovering adjacent links on {url}");
+        return Task.FromResult(mgr.RunMediaScript(null, "list-links", "--url", url));
+    }
 }
 
 public sealed class StudioWorkspaceTool(StudioWorkspaceManager mgr) : IStudioWorkspaceTool
@@ -82,6 +92,7 @@ public sealed class StudioWorkspaceTool(StudioWorkspaceManager mgr) : IStudioWor
     {
         var p = Path.Combine(mgr.GetWorkDir(ctx.CorrelationId), "research.md");
         File.WriteAllText(p, markdown);
+        mgr.EmitActivity(ctx.CorrelationId, $"Saved research brief ({markdown.Length} chars)", "research");
         return Task.FromResult($"Saved research ({markdown.Length} chars)");
     }
 
@@ -95,6 +106,7 @@ public sealed class StudioWorkspaceTool(StudioWorkspaceManager mgr) : IStudioWor
     {
         var p = Path.Combine(mgr.GetWorkDir(ctx.CorrelationId), "script.json");
         File.WriteAllText(p, jsonContent);
+        mgr.EmitActivity(ctx.CorrelationId, $"Saved script draft ({jsonContent.Length} chars)", "script");
         return Task.FromResult($"Saved script ({jsonContent.Length} chars)");
     }
 
@@ -106,32 +118,54 @@ public sealed class StudioWorkspaceTool(StudioWorkspaceManager mgr) : IStudioWor
 
     public Task<string> RenderVoiceoverAsync(OrgCallContext ctx, string sceneId, string narrationText, CancellationToken ct = default)
     {
+        mgr.EmitActivity(ctx.CorrelationId, $"Synthesizing voiceover for {sceneId}…");
         var wdir = mgr.GetWorkDir(ctx.CorrelationId);
         var tmp = Path.Combine(wdir, $"{sceneId}.narration.txt");
         File.WriteAllText(tmp, narrationText);
-        return Task.FromResult(mgr.RunMediaScript(ctx.CorrelationId, "render-voiceover", "--work-dir", wdir, "--scene-id", sceneId, "--text-file", tmp));
+        var res = mgr.RunMediaScript(ctx.CorrelationId, "render-voiceover", "--work-dir", wdir, "--scene-id", sceneId, "--text-file", tmp);
+        mgr.EmitActivity(ctx.CorrelationId, $"Voiceover ready for {sceneId} — preparing visuals…");
+        return Task.FromResult(res);
     }
 
     public Task<string> RecordAnimatedDiagramAsync(OrgCallContext ctx, string sceneId, string htmlContent, double durationSec, string caption, CancellationToken ct = default)
     {
+        mgr.EmitActivity(ctx.CorrelationId, $"Recording animated diagram for {sceneId} ({durationSec:0.0}s) in Chrome…");
         var wdir = mgr.GetWorkDir(ctx.CorrelationId);
         var tmp = Path.Combine(wdir, $"{sceneId}.input.html");
         File.WriteAllText(tmp, htmlContent);
-        return Task.FromResult(mgr.RunMediaScript(ctx.CorrelationId, "record-diagram", "--work-dir", wdir, "--scene-id", sceneId, "--html-file", tmp,
-            "--duration", durationSec.ToString(System.Globalization.CultureInfo.InvariantCulture), "--caption", caption));
+        var res = mgr.RunMediaScript(ctx.CorrelationId, "record-diagram", "--work-dir", wdir, "--scene-id", sceneId, "--html-file", tmp,
+            "--duration", durationSec.ToString(System.Globalization.CultureInfo.InvariantCulture), "--caption", caption);
+        mgr.EmitActivity(ctx.CorrelationId, $"Rendered clip {sceneId}", "clip");
+        return Task.FromResult(res);
     }
 
     public Task<string> RecordScreenDemoAsync(OrgCallContext ctx, string sceneId, string targetUrl, string actionsJson, double durationSec, string caption, CancellationToken ct = default)
     {
+        mgr.EmitActivity(ctx.CorrelationId, $"Recording screen demo for {sceneId} ({targetUrl}, {durationSec:0.0}s)…");
         var wdir = mgr.GetWorkDir(ctx.CorrelationId);
         var tmp = Path.Combine(wdir, $"{sceneId}.actions.json");
         File.WriteAllText(tmp, actionsJson);
-        return Task.FromResult(mgr.RunMediaScript(ctx.CorrelationId, "record-screen", "--work-dir", wdir, "--scene-id", sceneId, "--app-url", targetUrl,
-            "--actions-file", tmp, "--duration", durationSec.ToString(System.Globalization.CultureInfo.InvariantCulture), "--caption", caption));
+        var res = mgr.RunMediaScript(ctx.CorrelationId, "record-screen", "--work-dir", wdir, "--scene-id", sceneId, "--app-url", targetUrl,
+            "--actions-file", tmp, "--duration", durationSec.ToString(System.Globalization.CultureInfo.InvariantCulture), "--caption", caption);
+        mgr.EmitActivity(ctx.CorrelationId, $"Rendered screen demo clip {sceneId}", "clip");
+        return Task.FromResult(res);
+    }
+
+    public Task<string> MuxVideoClipAsync(OrgCallContext ctx, string sceneId, string videoPath, double durationSec, CancellationToken ct = default)
+    {
+        mgr.EmitActivity(ctx.CorrelationId, $"Muxing recorded Playwright video with voiceover for {sceneId}…");
+        var wdir = mgr.GetWorkDir(ctx.CorrelationId);
+        var res = mgr.RunMediaScript(ctx.CorrelationId, "mux-clip", "--work-dir", wdir, "--scene-id", sceneId, "--video-path", videoPath,
+            "--duration", durationSec.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        mgr.EmitActivity(ctx.CorrelationId, $"Rendered browser clip {sceneId}", "clip");
+        return Task.FromResult(res);
     }
 
     public Task<string> InspectClipsAsync(OrgCallContext ctx, CancellationToken ct = default)
-        => Task.FromResult(mgr.RunMediaScript(ctx.CorrelationId, "inspect-clips", "--work-dir", mgr.GetWorkDir(ctx.CorrelationId)));
+    {
+        mgr.EmitActivity(ctx.CorrelationId, "Running ffprobe QA inspection across rendered clips…");
+        return Task.FromResult(mgr.RunMediaScript(ctx.CorrelationId, "inspect-clips", "--work-dir", mgr.GetWorkDir(ctx.CorrelationId)));
+    }
 
     public Task<string> ComputeAssetsHashAsync(OrgCallContext ctx, CancellationToken ct = default)
     {
@@ -150,9 +184,11 @@ public sealed class VideoCompositorTool(StudioWorkspaceManager mgr) : IVideoComp
         var idem = ctx.IdempotencyKey ?? $"{projectId}:{assetsHash}";
         if (_rendered.TryGetValue(idem, out var cached)) return Task.FromResult(cached);
 
+        mgr.EmitActivity(ctx.CorrelationId, "Stitching final 720p H.264 + AAC MP4 with ffmpeg…");
         var outMp4 = mgr.GetFinalMp4Path(projectId);
         var res = mgr.RunMediaScript(ctx.CorrelationId, "assemble-final", "--work-dir", mgr.GetWorkDir(ctx.CorrelationId), "--out-mp4", outMp4);
         _rendered[idem] = res;
+        mgr.EmitActivity(ctx.CorrelationId, "Final MP4 assembled!", "video");
         return Task.FromResult(res);
     }
 }

@@ -8,3 +8,6 @@ __pycache__/
 .DS_Store
 examples/*/data/
 examples/TutorialVideoStudio/output/
+.aorg/
+.playwright-cli/
+

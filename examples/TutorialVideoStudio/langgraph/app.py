@@ -38,6 +38,8 @@ def main() -> None:
     stages: dict[str, str] = {}
     pending_prompts: dict[str, dict] = {}
     voice_overrides: dict[str, tuple[str, str]] = {}
+    activities: dict[str, str] = {}
+    busy_projects: dict[str, bool] = {}
 
     def broadcast(obj: dict) -> None:
         raw = json.dumps(obj)
@@ -45,16 +47,25 @@ def main() -> None:
             for q in list(subscribers):
                 q.put(raw)
 
+    def on_activity(pid: str, message: str, artifact: str | None = None) -> None:
+        activities[pid] = message
+        busy_projects[pid] = True
+        broadcast({"type": "activity", "project_id": pid, "message": message, "artifact": artifact})
+
     def on_external_out(ev: dict) -> None:
         pid = ev["correlation_id"]
         mt = ev["msg_type"]
         p = ev["payload"]
         if mt == "StageUpdate":
             st = str(p.get("stage", ""))
+            detail = str(p.get("detail", ""))
             stages[pid] = st
             if st in ("Rendering", "QA", "Published", "RevisingScript"):
                 pending_prompts.pop(pid, None)
-            broadcast({"type": "stage", "project_id": pid, "stage": st, "detail": p.get("detail", "")})
+            busy_projects[pid] = st not in ("AwaitingScriptApproval", "Published")
+            if detail:
+                activities[pid] = detail
+            broadcast({"type": "stage", "project_id": pid, "stage": st, "detail": detail})
         elif mt == "UserPromptRequired":
             prompt = {
                 "prompt_kind": p.get("prompt_kind"),
@@ -63,13 +74,17 @@ def main() -> None:
                 "payload_hash": p.get("payload_hash"),
             }
             pending_prompts[pid] = prompt
+            busy_projects[pid] = False
+            activities[pid] = f"Waiting for Producer ({prompt['prompt_kind']})"
             broadcast({"type": "prompt", "project_id": pid, **prompt})
         elif mt == "VideoPublished":
             stages[pid] = "Published"
             pending_prompts.pop(pid, None)
+            busy_projects[pid] = False
+            activities[pid] = "Video published and ready to play!"
             broadcast({"type": "published", "project_id": pid, "assets_hash": p.get("assets_hash")})
 
-    tools_map = build_video_studio_tools(EXAMPLE_DIR, voice_overrides)
+    tools_map = build_video_studio_tools(EXAMPLE_DIR, voice_overrides, on_activity=on_activity)
     engine = AutoOrgLangGraphEngine.from_files(
         bundle_path=HERE / "video-studio.orgir.json",
         bindings_path=EXAMPLE_DIR / "bindings" / "aorg.dev.toml",
@@ -83,15 +98,21 @@ def main() -> None:
     )
 
     def run_bg(pid: str, fn) -> None:
+        busy_projects[pid] = True
         def _target():
             try:
                 before = len(engine.flight_log)
                 fn()
                 for fl in engine.flight_log[before:]:
+                    if fl.get("event_kind") in ("MAX_TURNS_ESCALATE", "ESCALATE"):
+                        busy_projects[pid] = False
+                        activities[pid] = str(fl.get("detail", ""))
                     broadcast({"type": "flight", "project_id": pid, **fl})
             except Exception as exc:
                 import traceback
                 traceback.print_exc()
+                busy_projects[pid] = False
+                activities[pid] = str(exc)
                 broadcast({"type": "error", "project_id": pid, "error": str(exc)})
         threading.Thread(target=_target, daemon=True).start()
 
@@ -173,6 +194,8 @@ def main() -> None:
                     "project_id": pid,
                     "runtime": "LangGraph (Python 3.12)",
                     "stage": cur_stage,
+                    "busy": busy_projects.get(pid, False),
+                    "activity": activities.get(pid, ""),
                     "pending_prompt": pending_prompts.get(pid),
                     "research": res_p.read_text(encoding="utf-8") if res_p.exists() else "",
                     "script": script_obj,

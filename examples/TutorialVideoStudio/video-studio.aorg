@@ -11,7 +11,9 @@
 //   • StudioPipelineActor enforces `NeverPublishWithoutProducerAndQA` before `ffmpeg` assembly
 // ============================================================================
 
-org TutorialVideoStudio version "0.2.0" {
+import "../../libs/playwright/playwright.aorg" as pw
+
+org TutorialVideoStudio version "0.3.0" {
   msg StartProject(project_id: Id, tutorial_url: Str, app_url: Str, min_duration_sec: Int, max_duration_sec: Int, notes: Str)
   msg ResearchTask(project_id: Id, tutorial_url: Str, app_url: Str, min_duration_sec: Int, max_duration_sec: Int, notes: Str)
   msg ResearchReply(project_id: Id, user_answer: Str)
@@ -51,6 +53,7 @@ org TutorialVideoStudio version "0.2.0" {
     op render_voiceover(scene_id: Str, narration_text: Str) -> Str
     op record_animated_diagram(scene_id: Str, html_content: Str, duration_sec: Float, caption: Str) -> Str
     op record_screen_demo(scene_id: Str, target_url: Str, actions_json: Str, duration_sec: Float, caption: Str) -> Str
+    op mux_video_clip(scene_id: Str, video_path: Str, duration_sec: Float) -> Str
     op inspect_clips() -> Str
     op compute_assets_hash() -> Hash
   }
@@ -82,11 +85,12 @@ org TutorialVideoStudio version "0.2.0" {
     sla: 24h on_timeout -> default_reject
   }
 
-  // 1. Research Agent: Crawls the user's URL + adjacent docs, asks clarifying questions before scripting!
+  // 1. Research Agent: Crawls the user's URL + adjacent docs (and inspects live app_url via official playwright-cli!), asks clarifying questions!
   agent ResearchAgent thread_by(project_id) {
-    harness { model: tier("writer-llm"), max_turns: 10 }
+    harness { model: tier("writer-llm"), max_turns: 12, max_tokens: 250000 }
     memory_groups: [CreativeContext]
-    tools: [WebDocs, StudioWorkspace(write_research, read_research, compute_assets_hash)]
+    skills: [pw.PlaywrightCli]
+    tools: [WebDocs, pw.PlaywrightCli(open, snapshot, close), StudioWorkspace(write_research, read_research, compute_assets_hash)]
     decisions: []
     receives: [ResearchTask, ResearchReply]
     emits: [ResearchQuestion -> StudioPipelineActor, ResearchReady -> StudioPipelineActor]
@@ -96,15 +100,16 @@ org TutorialVideoStudio version "0.2.0" {
       - On ResearchTask:
         1. Call WebDocs_fetch_page(tutorial_url) and WebDocs_list_links(tutorial_url).
         2. Follow 1–2 relevant adjacent documentation pages via WebDocs_fetch_page to gather complete architectural context.
-        3. Save your structured research brief (key concepts, adjacent pages consulted, code highlights, demo opportunities) via StudioWorkspace_write_research.
-        4. If the user's notes are empty OR do not explicitly specify target audience and desired emphasis, you MUST call emit_ResearchQuestion_to_StudioPipelineActor with 1–2 concise clarifying questions plus a brief summary_so_far of what you discovered, and STOP (do NOT emit ResearchReady yet!).
-        5. ONLY when the user's notes explicitly specify both audience and focus — OR on ResearchReply after receiving the user's answers — update research via StudioWorkspace_write_research, call StudioWorkspace_compute_assets_hash, and call emit_ResearchReady_to_StudioPipelineActor.
+        3. If `app_url` is non-empty, call pw_PlaywrightCli_open(app_url), then pw_PlaywrightCli_snapshot() to see the live app's real UI controls and refs, then pw_PlaywrightCli_close().
+        4. Save your structured research brief (key concepts, adjacent pages consulted, code highlights, live app UI controls & demo opportunities) via StudioWorkspace_write_research.
+        5. If the user's notes are empty OR do not explicitly specify target audience and desired emphasis, you MUST call emit_ResearchQuestion_to_StudioPipelineActor with 1–2 concise clarifying questions plus a brief summary_so_far of what you discovered, and STOP (do NOT emit ResearchReady yet!).
+        6. ONLY when the user's notes explicitly specify both audience and focus — OR on ResearchReply after receiving the user's answers — update research via StudioWorkspace_write_research, call StudioWorkspace_compute_assets_hash, and call emit_ResearchReady_to_StudioPipelineActor.
     """
   }
 
   // 2. Flexible-Scene Script & Storyboard Agent: Fits user's [min..max] duration range, asks Qs, iterates on revisions!
   agent ScriptAgent thread_by(project_id) {
-    harness { model: tier("writer-llm"), max_turns: 8 }
+    harness { model: tier("writer-llm"), max_turns: 10, max_tokens: 250000 }
     memory_groups: [CreativeContext]
     tools: [StudioWorkspace(read_research, write_script, read_script, compute_assets_hash)]
     decisions: []
@@ -123,11 +128,12 @@ org TutorialVideoStudio version "0.2.0" {
     """
   }
 
-  // 3. Dynamic-Scene Production Director Agent (renders ALL 1..N scenes in script.json!)
+  // 3. Dynamic-Scene Production Director Agent (renders ALL 1..N scenes using official Microsoft `playwright-cli` lib + skill!)
   agent ProductionDirectorAgent {
-    harness { model: tier("director-llm"), max_turns: 24 }
+    harness { model: tier("director-llm"), max_turns: 45, max_tokens: 750000 }
     memory_groups: [CreativeContext]
-    tools: [StudioWorkspace]
+    skills: [pw.PlaywrightCli]
+    tools: [pw.PlaywrightCli, StudioWorkspace]
     decisions: []
     receives: [ProductionTask]
     emits: [AssetsRendered -> StudioPipelineActor]
@@ -137,15 +143,21 @@ org TutorialVideoStudio version "0.2.0" {
       1. Call StudioWorkspace_read_script to get the approved scene array.
       2. For EVERY scene in order (`scene_1`, `scene_2`, ..., `scene_N`):
          a) First call StudioWorkspace_render_voiceover(scene_id, narration) and read the returned `duration_sec`.
-         b) If kind == 'diagram' or kind == 'code': build a self-contained dark-mode (#0b101d) 1280x720 HTML5+SVG+CSS animated explainer (zero external CDNs, crisp typography, smooth @keyframes / animateMotion data packets or step-by-step animated code highlighting) and call StudioWorkspace_record_animated_diagram(scene_id, html_content, duration_sec, caption).
-         c) If kind == 'screen_demo': choose target_url = app_url if non-empty else tutorial_url, author safe declarative Playwright actions ({"action":"wait","ms":1200}, {"action":"scroll","dy":320}, {"action":"click","selector":"..."}, {"action":"fill","selector":"...","value":"..."}, {"action":"highlight","selector":"..."}), and call StudioWorkspace_record_screen_demo(scene_id, target_url, actions_json, duration_sec, caption).
+         b) If kind == 'diagram' or kind == 'code': build a concise (~40–60 lines), self-contained dark-mode (#0b101d) 1280x720 HTML5+SVG+CSS animated explainer (zero external CDNs, crisp typography, smooth @keyframes / animateMotion data packets or step-by-step animated code highlighting) and call StudioWorkspace_record_animated_diagram(scene_id, html_content, duration_sec, caption).
+         c) If kind == 'screen_demo': drive the REAL browser using the official `pw.PlaywrightCli` tools (follow the attached `pw.PlaywrightCli` skill!):
+            - `pw_PlaywrightCli_open(target_url)` (target_url = app_url if non-empty else tutorial_url)
+            - `pw_PlaywrightCli_resize(1280, 720)` and `pw_PlaywrightCli_snapshot()` to see exact element refs (`e1`, `e5`, ...)
+            - `pw_PlaywrightCli_video_start(scene_id + ".webm")` + `pw_PlaywrightCli_video_show_actions()`
+            - Perform real interactions using refs from `snapshot` (`highlight`, `click`, `fill`, `press`, `scroll`, `video_chapter`)
+            - `pw_PlaywrightCli_video_stop()` and `pw_PlaywrightCli_close()`
+            - Call `StudioWorkspace_mux_video_clip(scene_id, scene_id + ".webm", duration_sec)` to sync the recorded browser video with the scene's voiceover into `clips/{scene_id}.mp4`!
       3. Call StudioWorkspace_compute_assets_hash and emit_AssetsRendered_to_StudioPipelineActor with exact project_id, rev, assets_hash, and clip_summary.
     """
   }
 
   // 4. Independent Video QA Reviewer Agent (read-only!)
   agent VideoQAAgent {
-    harness { model: tier("qa-llm"), max_turns: 6 }
+    harness { model: tier("qa-llm"), max_turns: 6, max_tokens: 150000 }
     tools: [StudioWorkspace(read_script, inspect_clips, compute_assets_hash)]
     decisions: []
     receives: [AssetsRendered]
