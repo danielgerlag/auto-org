@@ -86,4 +86,5 @@ cd src/langgraph && .venv/bin/pytest -v
 - `skills/` — `auto-org-author` and `auto-org-implement` agent skills.
 - `editors/vscode-aorg` — VS Code TextMate syntax highlighting extension for `.aorg`.
 - `docs/` — GitHub Pages documentation site (enable via **Settings → Pages → Deploy from branch → `/docs`**).
+- `ROADMAP.md` — Project roadmap from v1.0 through v1.1 durability, v1.2 closed-loop learning, and v2.0 enterprise composition.
 - `brainstorm/` — Complete design specifications and empirical experiment logs (`01`–`12`).

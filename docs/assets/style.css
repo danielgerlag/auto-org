@@ -145,13 +145,28 @@ html, body {
 }
 
 .prose pre {
+  position: relative;
   background: var(--code-bg);
   border: 1px solid var(--border);
   border-radius: 10px;
   padding: 16px 18px;
   overflow-x: auto;
-  line-height: 1.5;
+  line-height: 1.55;
   margin: 1.1rem 0;
+}
+
+.prose pre[data-lang]::after {
+  content: attr(data-lang);
+  position: absolute;
+  top: 8px;
+  right: 12px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: #64748b;
+  pointer-events: none;
 }
 
 .prose pre code {
@@ -188,13 +203,38 @@ html, body {
 .prose ul, .prose ol { padding-left: 1.4rem; color: #d5e0f2; }
 .prose li { margin: 0.35rem 0; }
 
-/* Rouge Syntax Highlights */
-.highlight .k, .highlight .kd, .highlight .kn { color: #c084fc; font-weight: 600; }
-.highlight .s, .highlight .s1, .highlight .s2 { color: #86efac; }
-.highlight .c, .highlight .c1, .highlight .cm { color: #64748b; font-style: italic; }
-.highlight .mi, .highlight .mf, .highlight .m { color: #fbbf24; }
-.highlight .nc, .highlight .nn, .highlight .kt { color: #38bdf8; }
-.highlight .nf, .highlight .na { color: #93c5fd; }
+/* Rouge Syntax Highlights (C#, Python, Bash, TOML, JSON) */
+.highlight { background: transparent; }
+.highlight .k, .highlight .kd, .highlight .kn, .highlight .kp, .highlight .kr { color: #c084fc; font-weight: 600; }
+.highlight .kc { color: #f472b6; font-weight: 600; }
+.highlight .kt, .highlight .nc, .highlight .nn { color: #38bdf8; }
+.highlight .nf, .highlight .fm, .highlight .na, .highlight .nd { color: #93c5fd; }
+.highlight .nb, .highlight .bp { color: #67e8f9; }
+.highlight .s, .highlight .s1, .highlight .s2, .highlight .sb, .highlight .sc, .highlight .sd, .highlight .sh, .highlight .si, .highlight .sr, .highlight .ss { color: #86efac; }
+.highlight .se { color: #fde047; }
+.highlight .c, .highlight .c1, .highlight .cm, .highlight .cp, .highlight .cs { color: #64748b; font-style: italic; }
+.highlight .m, .highlight .mi, .highlight .mf, .highlight .mh, .highlight .mo, .highlight .il { color: #fbbf24; }
+.highlight .o, .highlight .ow { color: #f472b6; }
+.highlight .nv, .highlight .vi, .highlight .vg { color: #cbd5e1; }
+.highlight .p { color: #94a3b8; }
+
+/* .aorg DSL Syntax Highlights (matches editors/vscode-aorg) */
+.aorg-comment   { color: #64748b; font-style: italic; }
+.aorg-string    { color: #86efac; }
+.aorg-decl      { color: #c084fc; font-weight: 600; }
+.aorg-kw        { color: #e879f9; font-weight: 500; }
+.aorg-verify    { color: #f472b6; font-weight: 600; }
+.aorg-section   { color: #a5b4fc; }
+.aorg-type-name { color: #38bdf8; font-weight: 600; }
+.aorg-type      { color: #22d3ee; }
+.aorg-fn-name   { color: #93c5fd; font-weight: 600; }
+.aorg-call      { color: #93c5fd; }
+.aorg-builtin   { color: #67e8f9; font-weight: 500; }
+.aorg-mode      { color: #34d399; }
+.aorg-bool      { color: #f472b6; font-weight: 600; }
+.aorg-number    { color: #fbbf24; }
+.aorg-arrow     { color: #f59e0b; font-weight: 600; }
+.aorg-op        { color: #94a3b8; }
 
 .doc-footer {
   margin-top: 56px;

@@ -1,0 +1,87 @@
+# `auto-org` Roadmap
+
+> **North Star**: Define an entire autonomous organization—from System-1 neural judges and deterministic actor invariants to multi-vendor AI agents, compartmentalized memories, and human governance—in a single formally verified `.aorg` specification that runs identically across Microsoft Agent Framework / Orleans and LangGraph.
+
+---
+
+## Shipped — v1.0 Foundation (`Done`)
+
+- [x] **Language & Compiler (`src/core/AutoOrg.Core`)**: `.aorg` parser, AST, `StaticAnalyzer` (taint walls, capability firewalls, two-phase side-effect checks), `OrgBundle` (`contract_sha256` + `law_sha256` + polymorphic JSON IR), pure Sans-I/O two-phase `OrgStepKernel` (`envelope_id` dedup, `stash_until`, `ensures` rollback, post-commit idempotent Outbox).
+- [x] **Three Cognitive Tiers**: System-1 `judge` (`noul`, `choice`, `score`, `box`), deterministic `decision` (`by table(unique|first|collect)`, `by utility`, `by protocol(daci)`) with continuous `tunable(default, min..max)`, and capability-jailed System-2 `agent`s with `thread_by`.
+- [x] **Formal Verification (`src/core/AutoOrg.Verify` + Z3)**: Exhaustive BFS model checker with demonic-agent non-determinism, `DecisionIntervalProver`, `.tla` + `.cfg` emission, cross-runtime golden conformance vectors, and Python Z3 SMT proofs.
+- [x] **Dual Runtime Parity (`src/maf/` & `src/langgraph/`)**:
+  - **MAF (`.NET 10`)**: Microsoft Agent Framework (`ResponsesClient` + `ChatClientAgent`), `OrgHarnessEnforcingChatClient`, `FoundryJudgeDriver`, Roslyn Plane 2 `AutoOrg.Contracts.Generator`, Orleans `OrgActorGrain` + SLA Reminders, and real-time SVG `AutoOrg.Visualizer`.
+  - **LangGraph (`Python 3.12`)**: `PythonOrgStepKernel`, `AutoOrgLangGraphEngine` (`StateGraph` + native `interrupt()` human gates), live Foundry drivers (`chat_completions` + `responses`), concrete memory backends, and disk-persisted threads.
+- [x] **Compartmentalized Memory & Concrete Backends**: `private_memory`, overlapping `memory_group`s, `propose` quarantine, `Restricted` taint walls, and declarative TOML bindings (`json_kv`, `jsonl_hash_log`, `artifact_dir`, `foundry_embeddings`).
+- [x] **Developer Experience**: `aorg` CLI (`verify`, `build`, `contracts`, `diff`, `conformance`, `replay`, `run`, `viz`, `init`), VS Code syntax extension (`editors/vscode-aorg`), progressive learning curve (`01`–`06`), 4 dual MAF+LangGraph live examples, authoring skills, and GitHub Pages docs.
+
+---
+
+## Phase 1 — v1.1 Production Durability & Developer Ergonomics (`Next`)
+
+Goal: Make deploying a real department-sized `.aorg` service into cloud production boring, observable, and crash-safe on both runtimes.
+
+- [ ] **Persistent Checkpointing & Cloud Memory Backends**
+  - LangGraph: pluggable `PostgresSaver` / `SqliteSaver` checkpointer wired from `bindings/aorg.<env>.toml` (replacing in-memory `MemorySaver` for production `interrupt()` longevity).
+  - Shared memory adapters for Azure Cosmos DB (`kv`), Azure AI Search / Foundry IQ (`semantic`), Azure Blob Storage (`artifact`), and immutable ledger storage (`log`).
+  - Thread store backends (`IAgentThreadStore` / `ThreadStore`) backed by Cosmos DB / Postgres with TTL & retention policies.
+- [ ] **OpenTelemetry & Distributed Flight Recording**
+  - Emit standard W3C TraceContext spans (`org.turn`, `org.judge`, `org.agent`, `org.outbox`, `org.human_gate`) correlated by `correlation_id` and `envelope_id` across both `.NET` and `Python`.
+  - Export JSONL flight logs directly into `aorg replay` for deterministic post-incident time-travel debugging.
+- [ ] **Real-World Ingress / Egress & Human Gate Adapters**
+  - Turnkey HTTP/Webhook + Service Bus / Kafka ingress/egress adapters feeding `SubmitExternalAsync` and subscribing to `OnExternalOutput`.
+  - Entra ID / OIDC principal binding for `role` declarations (`Manager`, `TechLead`, `CFO`) with cryptographic signature verification on `ApprovalGranted`.
+  - Adaptive Card / Slack / GitHub PR comment human approval brokers for async out-of-band sign-offs.
+- [ ] **VS Code Language Server (LSP)**
+  - Upgrade `editors/vscode-aorg` from TextMate highlighting to a real `.aorg` LSP providing live diagnostics (`StaticAnalyzer`), go-to-definition across `msg`/`actor`/`memory`, hover types, and inline proof status.
+- [ ] **LangGraph Visualizer Parity**
+  - Stream `AutoOrgLangGraphEngine` flight events over SSE to the shared `AutoOrg.Visualizer` UI (or a lightweight embedded endpoint) so Python runs get the same real-time interactive network graph.
+
+---
+
+## Phase 2 — v1.2 Closed-Loop `learn` & Quarantine Curation (`Planned`)
+
+Goal: Close the safe self-improvement loop ("Plasticity Inside Proof") without sacrificing formal guarantees or risking wireheading.
+
+- [ ] **Quarantine Curation Workflow (`aorg curate`)**
+  - CLI + Visualizer inbox to inspect, diff, approve, or reject staged `propose` entries before promoting them to canonical `semantic`/`kv` memory.
+  - Optional reviewer-agent + human-role curation gate defined in `.aorg` itself.
+- [ ] **Bounded `learn` Loop Execution**
+  - Parse and execute declarative `learn` blocks that replay historical flight traces, evaluate counterfactual outcomes against a frozen evaluator, and propose new `[tunables]` values strictly inside proven `[min..max]` intervals.
+  - Automated `aorg diff` + regression verification gate before promoting an updated `bindings/aorg.prod.toml`.
+- [ ] **Canary & Shadow Evaluation Mode**
+  - Run a candidate `law_sha256` bundle or `tunable` profile in shadow mode alongside production traffic, comparing `judge`/`decision` divergence and outbox intents before cutover.
+
+---
+
+## Phase 3 — v2.0 Enterprise-Scale Verification & Composition (`Future`)
+
+Goal: Scale `.aorg` from single-department workflows to an entire multi-department autonomous enterprise (Product, Engineering, Sales, Legal, Finance).
+
+- [ ] **Multi-File Modules & Org Composition (`import` / `department`)**
+  - Split large organizations across versioned `.aorg` modules with explicit inter-department `msg` contracts and `memory_group` export boundaries.
+  - **Assume-Guarantee Compositional Verification**: Prove each department against its contract interface, then verify cross-department invariants without state-space explosion.
+- [ ] **CI-Grade Formal Verification Backends**
+  - First-class `aorg verify --backend tlc|apalache|z3` runners in GitHub Actions to run full unbounded symbolic model checking on the emitted `.tla` specs.
+  - Probabilistic / Monte Carlo world simulation (`world` stochastic profiles) to measure SLA breach rates, cost curves, and human-escalation load before launch.
+- [ ] **Zero-Downtime Bundle Migration (`law_sha256` Hot-Swap)**
+  - Versioned actor state migration rules when upgrading an active organization with thousands of in-flight keyed actors and parked `interrupt()` approvals.
+  - Safe drain-or-upgrade routing in `OrgActorGrain` (Orleans) and LangGraph checkpoints.
+- [ ] **Cost, Token & Latency Budgets as First-Class Law**
+  - Formal `budget { max_usd_per_correlation, max_tokens_per_day }` constraints enforced by the harness and verifiable in `verify` blocks (e.g., `always correlation_cost <= 5.00`).
+
+---
+
+## Phase 4 — v3.0 Ecosystem & Inter-Org Protocols (`Exploratory`)
+
+- [ ] **Inter-Org Federation**: Two independent `.aorg` organizations transacting over verified protocol contracts (e.g., Autonomous Vendor ↔ Autonomous Procurement Desk) with mutually attested `OrgBundle` proofs.
+- [ ] **Additional Compilation Targets**: Explore TypeScript/Cloudflare Durable Objects and Temporal as Plane 1 execution targets validated by the exact same golden conformance test suite.
+- [ ] **Model-Router & Eval Calibration**: Automated calibration of `judge` logprob thresholds (`Microsoft-Decision-1.1`, OpenAI Decisions, local SLMs) against labeled golden datasets during `aorg verify`.
+
+---
+
+## Guiding Principles
+
+1. **Zero Logic Codegen**: All runtimes execute the verified Plane 1 `OrgBundle` through a conformant Sans-I/O `OrgStepKernel`.
+2. **Domain Isolation**: Generic core/runtime/skill code never hard-codes concrete business domains; every concrete scenario lives under `examples/`.
+3. **Proof Before Runtime**: Any new language feature (`learn`, `budget`, `import`, federation) ships with static/formal verification semantics at the same time as runtime execution.

@@ -84,7 +84,7 @@
         },
         {
           "name": "keyword.other.section.aorg",
-          "match": "\\b(state|harness|questions|bounds|model|max_turns|memory_groups|tools|decisions|receives|emits|escalates_to|directive|effect|ops|classification|sla|approvers|vetoers|consult|maximize|table|utility|protocol)\\b"
+          "match": "\\b(state|harness|questions|bounds|model|max_turns|memory_groups|private_memory|tools|decisions|receives|emits|escalates_to|directive|effect|ops|classification|sla|approvers|vetoers|consult|maximize|table|utility|protocol)\\b"
         },
         {
           "name": "support.constant.mode.aorg",
