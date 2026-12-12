@@ -310,7 +310,7 @@ public sealed class AorgParser
         var verifies = new List<VerifyDecl>();
         var learns = new List<LearnDecl>();
         var budgets = new List<BudgetDecl>();
-        var departments = new List<DepartmentDecl>();
+        var domains = new List<DomainDecl>();
         var worlds = new List<WorldDecl>();
         var migrations = new List<MigrateDecl>();
         var skills = new List<SkillDecl>();
@@ -339,9 +339,9 @@ public sealed class AorgParser
                 case "budget": budgets.Add(ParseBudget()); break;
                 case "world": worlds.Add(ParseWorld()); break;
                 case "migrate": migrations.Add(ParseMigrate()); break;
-                case "department":
-                    var dept = ParseDepartment(enums, msgs, tools, externs, memories, groups, judges, decisions, roles, actors, agents, policies, budgets, skills);
-                    departments.Add(dept);
+                case "domain":
+                    var dom = ParseDomain(enums, msgs, tools, externs, memories, groups, judges, decisions, roles, actors, agents, policies, budgets, skills);
+                    domains.Add(dom);
                     break;
                 default:
                     throw new FormatException($"Line {Peek().Line}: Unexpected top-level keyword '{Peek().Text}'");
@@ -358,7 +358,7 @@ public sealed class AorgParser
             externs, skills, imports,
             learns.Count > 0 ? learns : null,
             budgets.Count > 0 ? budgets : null,
-            departments.Count > 0 ? departments : null,
+            domains.Count > 0 ? domains : null,
             worlds.Count > 0 ? worlds : null,
             migrations.Count > 0 ? migrations : null);
     }
@@ -1287,7 +1287,7 @@ public sealed class AorgParser
         return new BudgetDecl(name, maxUsd, maxTokens, maxLatencyMs, onExceeded, escalateRole);
     }
 
-    private DepartmentDecl ParseDepartment(
+    private DomainDecl ParseDomain(
         List<EnumDecl> enums,
         List<MsgDecl> msgs,
         List<ToolDecl> tools,
@@ -1303,14 +1303,14 @@ public sealed class AorgParser
         List<BudgetDecl> budgets,
         List<SkillDecl> skills)
     {
-        Expect("department");
+        Expect("domain");
         var name = ExpectIdent();
         string? sourcePath = null;
         var exportsMsgs = new List<string>();
         var importsMsgs = new List<string>();
         var exportsMems = new List<string>();
-        var deptActors = new List<string>();
-        var deptAgents = new List<string>();
+        var domActors = new List<string>();
+        var domAgents = new List<string>();
         var assumes = new List<string>();
         var guarantees = new List<string>();
 
@@ -1321,9 +1321,9 @@ public sealed class AorgParser
                 ? sourcePath
                 : Path.GetFullPath(Path.Combine(_baseDirectory ?? Directory.GetCurrentDirectory(), sourcePath));
             if (!File.Exists(resolved))
-                throw new FileNotFoundException($"Department '{name}' module file not found: {resolved}");
+                throw new FileNotFoundException($"Domain '{name}' module file not found: {resolved}");
             if (!_importStack.Add(resolved))
-                throw new FormatException($"Cyclic department module import detected involving '{resolved}'.");
+                throw new FormatException($"Cyclic domain module import detected involving '{resolved}'.");
             OrgSpec sub;
             try
             {
@@ -1356,19 +1356,19 @@ public sealed class AorgParser
             MergeUnique(policies, sub.Policies, x => x.Name);
             MergeUnique(budgets, sub.Budgets, x => x.Name);
             MergeUnique(skills, sub.SkillDecls, x => x.Name);
-            deptActors.AddRange(sub.Actors.Select(a => a.Name));
-            deptAgents.AddRange(sub.Agents.Select(a => a.Name));
-            var subDept = sub.Departments.FirstOrDefault();
-            if (subDept is not null)
+            domActors.AddRange(sub.Actors.Select(a => a.Name));
+            domAgents.AddRange(sub.Agents.Select(a => a.Name));
+            var subDom = sub.Domains.FirstOrDefault();
+            if (subDom is not null)
             {
-                exportsMsgs.AddRange(subDept.ExportsMsgs);
-                importsMsgs.AddRange(subDept.ImportsMsgs);
-                exportsMems.AddRange(subDept.ExportsMemories);
-                assumes.AddRange(subDept.Assumes);
-                guarantees.AddRange(subDept.Guarantees);
+                exportsMsgs.AddRange(subDom.ExportsMsgs);
+                importsMsgs.AddRange(subDom.ImportsMsgs);
+                exportsMems.AddRange(subDom.ExportsMemories);
+                assumes.AddRange(subDom.Assumes);
+                guarantees.AddRange(subDom.Guarantees);
             }
             if (!Match("{"))
-                return new DepartmentDecl(name, exportsMsgs, importsMsgs, exportsMems, deptActors, deptAgents, assumes, guarantees, sourcePath);
+                return new DomainDecl(name, exportsMsgs, importsMsgs, exportsMems, domActors, domAgents, assumes, guarantees, sourcePath);
         }
         else
         {
@@ -1393,15 +1393,15 @@ public sealed class AorgParser
             if (Match("exports_msgs") || Match("exports")) exportsMsgs.AddRange(ParseListOfIdOrStr());
             else if (Match("imports_msgs") || Match("imports")) importsMsgs.AddRange(ParseListOfIdOrStr());
             else if (Match("exports_memories") || Match("exports_memory")) exportsMems.AddRange(ParseListOfIdOrStr());
-            else if (Match("actors")) deptActors.AddRange(ParseListOfIdOrStr());
-            else if (Match("agents")) deptAgents.AddRange(ParseListOfIdOrStr());
+            else if (Match("actors")) domActors.AddRange(ParseListOfIdOrStr());
+            else if (Match("agents")) domAgents.AddRange(ParseListOfIdOrStr());
             else if (Match("assume") || Match("assumes")) assumes.AddRange(ParseListOfIdOrStr());
             else if (Match("guarantee") || Match("guarantees")) guarantees.AddRange(ParseListOfIdOrStr());
-            else throw new FormatException($"Line {Peek().Line}: Unexpected field '{Peek().Text}' inside department '{name}'");
+            else throw new FormatException($"Line {Peek().Line}: Unexpected field '{Peek().Text}' inside domain '{name}'");
             Match(",");
         }
         Expect("}");
-        return new DepartmentDecl(name, exportsMsgs, importsMsgs, exportsMems, deptActors, deptAgents, assumes, guarantees, sourcePath);
+        return new DomainDecl(name, exportsMsgs, importsMsgs, exportsMems, domActors, domAgents, assumes, guarantees, sourcePath);
     }
 
     private WorldDecl ParseWorld()

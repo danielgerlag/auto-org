@@ -68,7 +68,7 @@ public static class AorgCliRunner
 
             Commands:
               aorg verify <spec.aorg> [--emit-tla <dir>] [--backend bfs|tlc|apalache|z3]
-                  Run static/taint analysis, continuous tunable interval proofs, assume-guarantee department composition, and model checking (BFS, TLA+ TLC, Apalache, or Z3 symbolic).
+                  Run static/taint analysis, continuous tunable interval proofs, assume-guarantee domain composition, and model checking (BFS, TLA+ TLC, Apalache, or Z3 symbolic).
 
               aorg build <spec.aorg> [-o <bundle.orgir.json>] [--backend bfs|tlc|apalache|z3]
                   Verify spec and emit a proof-carrying Plane 1 OrgBundle (`dev_bfs` or `strict_formal` with `--backend tlc|apalache|z3`).
@@ -219,17 +219,17 @@ public static class AorgCliRunner
 
         foreach (var v in spec.Verifications)
         {
-            if (spec.Departments.Count > 0)
+            if (spec.Domains.Count > 0)
             {
                 var comp = CompositionalVerifier.Verify(spec, v);
-                foreach (var dr in comp.Departments)
-                    stdout.WriteLine($"[DEPT]   {dr.DepartmentName}: {(dr.Passed ? "PASS" : $"FAIL ({dr.ViolatedProperty})")} (states={dr.ExploredStates}, transitions={dr.TransitionsExplored}, {dr.ElapsedMs}ms)");
+                foreach (var dr in comp.Domains)
+                    stdout.WriteLine($"[DOMAIN] {dr.DomainName}: {(dr.Passed ? "PASS" : $"FAIL ({dr.ViolatedProperty})")} (states={dr.ExploredStates}, transitions={dr.TransitionsExplored}, {dr.ElapsedMs}ms)");
                 if (!comp.Passed)
                 {
-                    stderr.WriteLine($"FAIL: Compositional department verification failed (unmatched assumptions: {string.Join(", ", comp.UnmatchedAssumptions)}).");
+                    stderr.WriteLine($"FAIL: Compositional domain verification failed (unmatched assumptions: {string.Join(", ", comp.UnmatchedAssumptions)}).");
                     return 1;
                 }
-                stdout.WriteLine($"[COMP]   PASS ({comp.Departments.Count} departments, total_states={comp.TotalExploredStates}, {comp.ElapsedMs}ms)");
+                stdout.WriteLine($"[COMP]   PASS ({comp.Domains.Count} domains, total_states={comp.TotalExploredStates}, {comp.ElapsedMs}ms)");
             }
 
             var rep = OrgModelChecker.Verify(spec, v);
@@ -326,7 +326,7 @@ public static class AorgCliRunner
         var provedProps = new List<string>();
         foreach (var v in spec.Verifications)
         {
-            if (spec.Departments.Count > 0)
+            if (spec.Domains.Count > 0)
             {
                 var comp = CompositionalVerifier.Verify(spec, v);
                 if (!comp.Passed)

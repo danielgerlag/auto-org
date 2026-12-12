@@ -1,11 +1,11 @@
 ---
 title: Enterprise-Scale Verification & Composition
-description: Cost and token budgets, multi-department assume-guarantee verification, Monte Carlo world simulation, symbolic backends, and zero-downtime state migration.
+description: Cost and token budgets, multi-domain assume-guarantee verification, Monte Carlo world simulation, symbolic backends, and zero-downtime state migration.
 ---
 
 # Enterprise-scale verification and composition
 
-Phase 3 scales `.aorg` specifications from a single department to multi-department organizations with formally bounded spend, compositional proofs, stochastic capacity forecasting, and zero-downtime actor state upgrades.
+Phase 3 scales `.aorg` specifications from a single bounded context to multi-domain organizations with formally bounded spend, compositional proofs, stochastic capacity forecasting, and zero-downtime actor state upgrades.
 
 All four capabilities work offline in `examples/EnterpriseOrderFlow/`.
 
@@ -36,17 +36,17 @@ output_usd_per_1m = 1.60
 cost_usd_per_call = 0.04
 ```
 
-## 2. Multi-department composition (`department`)
+## 2. Multi-domain composition (`domain`)
 
 Large organizations can split actors, agents, decisions, and memory across separate `.aorg` files and compose them with explicit interface contracts:
 
 ```aorg
-department Intake from "./departments/intake.aorg" {
+domain Intake from "./domains/intake.aorg" {
   exports: [OrderApproved]
   guarantees: [OrderValidated]
 }
 
-department Fulfillment from "./departments/fulfillment.aorg" {
+domain Fulfillment from "./domains/fulfillment.aorg" {
   imports: [OrderApproved]
   exports: [ShipmentDispatched]
   assumes: [OrderValidated]
@@ -54,9 +54,9 @@ department Fulfillment from "./departments/fulfillment.aorg" {
 }
 ```
 
-- **Boundary checks (`AORG023` and `AORG024`).** Every `assume` clause must be discharged by a peer department's `guarantee`. Departments cannot export `Restricted` memory across boundaries.
-- **Assume-guarantee verification (`CompositionalVerifier`).** `aorg verify` proves each department in isolation by stubbing imported peer messages as bounded external stimuli, preventing cross-department state-space explosion, and prints per-department results (`[DEPT]` and `[COMP]`).
-- **Visualizer metadata.** `OrgTopologyBuilder` (.NET) and `build_topology` (Python) include `departments` cluster metadata alongside nodes and edges.
+- **Boundary checks (`AORG023` and `AORG024`).** Every `assume` clause must be discharged by a peer domain's `guarantee`. Domains cannot export `Restricted` memory across boundaries.
+- **Assume-guarantee verification (`CompositionalVerifier`).** `aorg verify` proves each domain in isolation by stubbing imported peer messages as bounded external stimuli, preventing cross-domain state-space explosion, and prints per-domain results (`[DOMAIN]` and `[COMP]`).
+- **Visualizer metadata.** `OrgTopologyBuilder` (.NET) and `build_topology` (Python) include `domains` cluster metadata alongside nodes and edges.
 
 ## 3. Symbolic backends and Monte Carlo world simulation (`world` and `aorg simulate`)
 
@@ -71,7 +71,7 @@ aorg verify examples/EnterpriseOrderFlow/order-flow.aorg --backend apalache
 aorg verify examples/EnterpriseOrderFlow/order-flow.aorg --backend z3
 ```
 
-- `--backend z3` runs continuous tunable interval proofs (`DecisionIntervalProver`), compositional department verification, and inductive transition checks without requiring a JVM.
+- `--backend z3` runs continuous tunable interval proofs (`DecisionIntervalProver`), compositional domain verification, and inductive transition checks without requiring a JVM.
 - `--backend apalache` emits Apalache Snowcat-typed TLA+ (`@type:` annotations) and invokes `apalache-mc check` when installed on `PATH`.
 
 ### Stochastic world simulation

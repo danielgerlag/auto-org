@@ -209,40 +209,39 @@ public static class StaticAnalyzer
             }
         }
 
-        // 8. Phase 3 Multi-Department Assume-Guarantee & Boundary static rules (AORG023, AORG024)
-        if (spec.Departments.Count > 0)
+        // 8. Phase 3 Multi-Domain Assume-Guarantee & Boundary static rules (AORG023, AORG024)
+        if (spec.Domains.Count > 0)
         {
             var msgNames = spec.Messages.Select(m => m.Name).ToHashSet(StringComparer.Ordinal);
-            var allGuarantees = spec.Departments.SelectMany(d => d.Guarantees).ToHashSet(StringComparer.Ordinal);
             var memMap = spec.Memories.ToDictionary(m => m.Name, StringComparer.Ordinal);
 
-            foreach (var d in spec.Departments)
+            foreach (var d in spec.Domains)
             {
                 foreach (var m in d.ExportsMsgs.Concat(d.ImportsMsgs))
                 {
                     if (!msgNames.Contains(m))
                         diags.Add(new StaticDiagnostic("ERROR", "AORG023",
-                            $"Department '{d.Name}' references undeclared message '{m}' in its interface."));
+                            $"Domain '{d.Name}' references undeclared message '{m}' in its interface."));
                 }
 
-                // AORG023: every `assume` must be discharged by a peer department's `guarantee` (never self-discharged)
-                var peerGuarantees = spec.Departments.Where(p => p.Name != d.Name).SelectMany(p => p.Guarantees).ToHashSet(StringComparer.Ordinal);
+                // AORG023: every `assume` must be discharged by a peer domain's `guarantee` (never self-discharged)
+                var peerGuarantees = spec.Domains.Where(p => p.Name != d.Name).SelectMany(p => p.Guarantees).ToHashSet(StringComparer.Ordinal);
                 foreach (var assump in d.Assumes)
                 {
                     if (!peerGuarantees.Contains(assump))
                         diags.Add(new StaticDiagnostic("ERROR", "AORG023",
-                            $"Department '{d.Name}' assumes '{assump}', which is not guaranteed by any peer department."));
+                            $"Domain '{d.Name}' assumes '{assump}', which is not guaranteed by any peer domain."));
                 }
 
-                // AORG024: Restricted memory cannot be exported across department boundaries
+                // AORG024: Restricted memory cannot be exported across domain boundaries
                 foreach (var expMem in d.ExportsMemories)
                 {
                     if (!memMap.TryGetValue(expMem, out var md))
                         diags.Add(new StaticDiagnostic("ERROR", "AORG024",
-                            $"Department '{d.Name}' exports undeclared memory '{expMem}'."));
+                            $"Domain '{d.Name}' exports undeclared memory '{expMem}'."));
                     else if (string.Equals(md.Classification, "Restricted", StringComparison.OrdinalIgnoreCase))
                         diags.Add(new StaticDiagnostic("ERROR", "AORG024",
-                            $"Department '{d.Name}' cannot export Restricted memory '{expMem}' across department boundaries."));
+                            $"Domain '{d.Name}' cannot export Restricted memory '{expMem}' across domain boundaries."));
                 }
             }
         }

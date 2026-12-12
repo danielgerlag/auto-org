@@ -46,7 +46,7 @@
     "declarations": {
       "patterns": [
         {
-          "match": "\\b(org|unit|enum|msg|tool|memory|memory_group|judge|decision|role|actor|agent|policy|verify|world|learn|budget|department|migrate)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "match": "\\b(org|lib|enum|msg|tool|memory|memory_group|skill|judge|decision|role|actor|agent|policy|verify|world|learn|budget|domain|migrate)\\s+([A-Za-z_][A-Za-z0-9_]*)",
           "captures": {
             "1": { "name": "storage.type.aorg" },
             "2": { "name": "entity.name.type.aorg" }

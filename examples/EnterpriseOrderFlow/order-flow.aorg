@@ -7,12 +7,12 @@ org EnterpriseOrderFlow version "1.0.0" {
     on_exceeded: escalate(FinanceLead)
   }
 
-  department Intake from "./departments/intake.aorg" {
+  domain Intake from "./domains/intake.aorg" {
     exports: [OrderApproved]
     guarantees: [OrderValidated]
   }
 
-  department Fulfillment from "./departments/fulfillment.aorg" {
+  domain Fulfillment from "./domains/fulfillment.aorg" {
     imports: [OrderApproved]
     exports: [ShipmentDispatched]
     assumes: [OrderValidated]

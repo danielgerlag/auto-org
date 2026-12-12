@@ -176,7 +176,7 @@ public sealed record BudgetDecl(
     string OnExceededAction = "halt",
     string? EscalateRole = null);
 
-public sealed record DepartmentDecl(
+public sealed record DomainDecl(
     string Name,
     IReadOnlyList<string> ExportsMsgs,
     IReadOnlyList<string> ImportsMsgs,
@@ -244,7 +244,7 @@ public sealed record OrgSpec(
     IReadOnlyList<ImportDecl>? Imports = null,
     IReadOnlyList<LearnDecl>? LearnDecls = null,
     IReadOnlyList<BudgetDecl>? BudgetDecls = null,
-    IReadOnlyList<DepartmentDecl>? DepartmentDecls = null,
+    IReadOnlyList<DomainDecl>? DomainDecls = null,
     IReadOnlyList<WorldDecl>? WorldDecls = null,
     IReadOnlyList<MigrateDecl>? MigrateDecls = null)
 {
@@ -259,7 +259,7 @@ public sealed record OrgSpec(
     [JsonIgnore]
     public IReadOnlyList<BudgetDecl> Budgets => BudgetDecls ?? [];
     [JsonIgnore]
-    public IReadOnlyList<DepartmentDecl> Departments => DepartmentDecls ?? [];
+    public IReadOnlyList<DomainDecl> Domains => DomainDecls ?? [];
     [JsonIgnore]
     public IReadOnlyList<WorldDecl> Worlds => WorldDecls ?? [];
     [JsonIgnore]

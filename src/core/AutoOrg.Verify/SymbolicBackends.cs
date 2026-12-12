@@ -157,7 +157,7 @@ public static class SymbolicBackends
                 "z3",
                 Passed: false,
                 Available: true,
-                Summary: $"Failed: {(comp.UnmatchedAssumptions.FirstOrDefault() ?? comp.Departments.FirstOrDefault(d => !d.Passed)?.ViolatedProperty ?? "invariant violation")}",
+                Summary: $"Failed: {(comp.UnmatchedAssumptions.FirstOrDefault() ?? comp.Domains.FirstOrDefault(d => !d.Passed)?.ViolatedProperty ?? "invariant violation")}",
                 ElapsedMs: sw.ElapsedMilliseconds,
                 UsedExternalSolver: false);
         }
@@ -181,8 +181,8 @@ public static class SymbolicBackends
             Passed: true,
             Available: true,
             Summary: usedRealZ3
-                ? $"External Z3 SMT ({z3Note}) + interval proofs ({decProofs.Count} proved) + compositional check ({comp.TotalExploredStates} states across {comp.Departments.Count} unit(s)) passed"
-                : $"Interval proofs ({decProofs.Count} proved) + compositional check ({comp.TotalExploredStates} states across {comp.Departments.Count} unit(s)) passed (built-in prover; install Python `z3-solver` for external SMT attestation)",
+                ? $"External Z3 SMT ({z3Note}) + interval proofs ({decProofs.Count} proved) + compositional check ({comp.TotalExploredStates} states across {comp.Domains.Count} domain(s)) passed"
+                : $"Interval proofs ({decProofs.Count} proved) + compositional check ({comp.TotalExploredStates} states across {comp.Domains.Count} domain(s)) passed (built-in prover; install Python `z3-solver` for external SMT attestation)",
             ElapsedMs: sw.ElapsedMilliseconds,
             UsedExternalSolver: usedRealZ3);
     }

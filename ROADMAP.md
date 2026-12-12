@@ -56,9 +56,9 @@ Goal: Close the safe self-improvement loop ("Plasticity Inside Proof") without s
 
 Goal: Scale `.aorg` from single-department workflows to an entire multi-department autonomous enterprise (Product, Engineering, Sales, Legal, Finance).
 
-- [x] **Multi-File Modules & Org Composition (`import` / `department`)**
-  - Split large organizations across versioned `.aorg` modules (`department <Name> from "./path.aorg"`) with explicit `exports`/`imports` message contracts, `exports_memory` boundaries (`AORG024` blocks `Restricted` memory exports), and visualizer `departments` cluster metadata.
-  - **Assume-Guarantee Compositional Verification (`CompositionalVerifier`)**: Proves each department in isolation against stubbed peer imports and verifies that all `assume` clauses are discharged by peer `guarantee` contracts (`AORG023`).
+- [x] **Multi-File Modules & Org Composition (`import` / `domain`)**
+  - Split large organizations across versioned `.aorg` modules (`domain <Name> from "./path.aorg"`) with explicit `exports`/`imports` message contracts, `exports_memory` boundaries (`AORG024` blocks `Restricted` memory exports), and visualizer `domains` cluster metadata.
+  - **Assume-Guarantee Compositional Verification (`CompositionalVerifier`)**: Proves each domain in isolation against stubbed peer imports and verifies that all `assume` clauses are discharged by peer `guarantee` contracts (`AORG023`).
 - [x] **CI-Grade Formal Verification Backends & World Simulation**
   - First-class `aorg verify --backend bfs|tlc|apalache|z3` and `aorg build --backend ...` runners (Snowcat-typed TLA+ emission for Apalache plus JVM-free Z3 symbolic interval + compositional verification).
   - Deterministic Monte Carlo world simulation (`world` stochastic profiles + `aorg simulate` + `autoorg_core.simulate_world`) measuring p50/p95/p99 latency, SLA breach rates, cost curves, and human-escalation queue load before launch.

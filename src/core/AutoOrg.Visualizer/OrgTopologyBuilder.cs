@@ -241,7 +241,7 @@ public static class OrgTopologyBuilder
         {
             orgName = spec.Name,
             version = spec.Version,
-            departments = spec.Departments.Select(d => new
+            domains = spec.Domains.Select(d => new
             {
                 name = d.Name,
                 exports = d.ExportsMsgs,

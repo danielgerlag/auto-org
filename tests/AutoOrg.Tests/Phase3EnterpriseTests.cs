@@ -98,18 +98,18 @@ public class Phase3EnterpriseTests
         Assert.True(tracker.GetSnapshot("c1").Breached);
     }
 
-    // --- Pillar 2: Multi-Department Assume-Guarantee Composition ---
+    // --- Pillar 2: Multi-Domain Assume-Guarantee Composition ---
 
     [Fact]
-    public void Departments_StaticAnalysis_Catches_AORG023_And_AORG024()
+    public void Domains_StaticAnalysis_Catches_AORG023_And_AORG024()
     {
-        const string badDept = """
-            org BadDeptOrg version "1.0.0" {
+        const string badDom = """
+            org BadDomainOrg version "1.0.0" {
               msg Ping(id: Id)
               memory SecretVault : kv {
                 classification: Restricted
               }
-              department Alpha {
+              domain Alpha {
                 exports: [Ping]
                 exports_memory: [SecretVault]
                 assumes: [UnmetGuarantee]
@@ -117,27 +117,27 @@ public class Phase3EnterpriseTests
               }
             }
             """;
-        var spec = AorgParser.Parse(badDept);
+        var spec = AorgParser.Parse(badDom);
         var diags = StaticAnalyzer.Analyze(spec);
         Assert.Contains(diags, d => d.Code == "AORG023" && d.Message.Contains("UnmetGuarantee"));
         Assert.Contains(diags, d => d.Code == "AORG024" && d.Message.Contains("SecretVault"));
     }
 
     [Fact]
-    public async Task EnterpriseOrderFlow_MultiFile_Departments_Verify_And_Simulate_Via_Cli()
+    public async Task EnterpriseOrderFlow_MultiFile_Domains_Verify_And_Simulate_Via_Cli()
     {
         var root = RepoRoot();
         var v1Path = Path.Combine(root, "examples", "EnterpriseOrderFlow", "order-flow.aorg");
         var v2Path = Path.Combine(root, "examples", "EnterpriseOrderFlow", "order-flow-v2.aorg");
         var bindingsPath = Path.Combine(root, "examples", "EnterpriseOrderFlow", "bindings", "aorg.dev.toml");
 
-        // 1. aorg verify (BFS + compositional departments)
+        // 1. aorg verify (BFS + compositional domains)
         var sw1 = new StringWriter();
         var se1 = new StringWriter();
         int rc1 = await AorgCliRunner.RunAsync(["verify", v1Path], sw1, se1);
         Assert.Equal(0, rc1);
-        Assert.Contains("[DEPT]   Intake: PASS", sw1.ToString());
-        Assert.Contains("[DEPT]   Fulfillment: PASS", sw1.ToString());
+        Assert.Contains("[DOMAIN] Intake: PASS", sw1.ToString());
+        Assert.Contains("[DOMAIN] Fulfillment: PASS", sw1.ToString());
         Assert.Contains("[COMP]   PASS", sw1.ToString());
 
         // 2. aorg verify --backend z3
@@ -340,11 +340,11 @@ public class Phase3EnterpriseTests
     }
 
     [Fact]
-    public void Issue8_StaticAnalyzer_Rejects_SelfDischargedAssume_And_Parser_Rejects_CyclicDepartments()
+    public void Issue8_StaticAnalyzer_Rejects_SelfDischargedAssume_And_Parser_Rejects_CyclicDomains()
     {
         const string selfAssume = """
             org SelfAssumeOrg version "1.0.0" {
-              department Loop {
+              domain Loop {
                 assumes: [Ready]
                 guarantees: [Ready]
               }
@@ -353,15 +353,15 @@ public class Phase3EnterpriseTests
         var diags = StaticAnalyzer.Analyze(AorgParser.Parse(selfAssume));
         Assert.Contains(diags, d => d.Code == "AORG023" && d.Message.Contains("Ready"));
 
-        // Cyclic department `from` import must raise FormatException instead of StackOverflowException
+        // Cyclic domain `from` import must raise FormatException instead of StackOverflowException
         var tmpDir = Path.Combine(Path.GetTempPath(), $"aorg_cycle_{Guid.NewGuid():N}");
         Directory.CreateDirectory(tmpDir);
         try
         {
             var aPath = Path.Combine(tmpDir, "a.aorg");
             var bPath = Path.Combine(tmpDir, "b.aorg");
-            File.WriteAllText(aPath, "org A version \"1.0.0\" { department B from \"./b.aorg\" { guarantees: [G1] } }");
-            File.WriteAllText(bPath, "org B version \"1.0.0\" { department A from \"./a.aorg\" { guarantees: [G2] } }");
+            File.WriteAllText(aPath, "org A version \"1.0.0\" { domain B from \"./b.aorg\" { guarantees: [G1] } }");
+            File.WriteAllText(bPath, "org B version \"1.0.0\" { domain A from \"./a.aorg\" { guarantees: [G2] } }");
             Assert.Throws<FormatException>(() => AorgParser.ParseFile(aPath));
         }
         finally

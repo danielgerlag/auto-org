@@ -3,7 +3,7 @@
 This offline-verifiable example combines all four Phase 3 capabilities:
 
 - **Cost and token budgets (`budget OrderBudget`)**: verified formally (`always correlation_cost <= 2.0`) and tracked per correlation at runtime.
-- **Multi-department composition (`department Intake from "./departments/intake.aorg"` and `department Fulfillment from "./departments/fulfillment.aorg"`)**: checked compositionally via assume-guarantee contracts (`OrderValidated`).
+- **Multi-domain composition (`domain Intake from "./domains/intake.aorg"` and `domain Fulfillment from "./domains/fulfillment.aorg"`)**: checked compositionally via assume-guarantee contracts (`OrderValidated`).
 - **Monte Carlo world simulation (`world PeakTraffic`)**: estimates p50/p95/p99 latency, human approval queue load, SLA breach rate, and mean USD cost before deployment.
 - **Zero-downtime state migration (`migrate from "1.0.0"`)**: upgrades `IntakeActor` from v1 (`order-flow.aorg`) to v2 (`order-flow-v2.aorg`) by renaming `approved_amount -> settled_amount`, initializing `fulfillment_tier`, and dropping `legacy_checked`.
 

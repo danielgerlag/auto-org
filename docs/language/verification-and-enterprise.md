@@ -1,6 +1,6 @@
 ---
 title: Verification, Learning & Enterprise Blocks
-description: Complete .aorg reference for verify, learn, budget, department, world, and migrate blocks.
+description: Complete .aorg reference for verify, learn, budget, domain, world, and migrate blocks.
 ---
 
 # Verification, learning, and enterprise blocks
@@ -85,46 +85,46 @@ budget OrderBudget {
 
 ---
 
-## Departments (`department`)
+## Domains (`domain`)
 
-Splits large organizations across versioned `.aorg` modules with explicit message/memory boundaries and assume-guarantee contracts verified compositionally by `CompositionalVerifier`.
+Splits large organizations across versioned `.aorg` bounded-context modules with explicit message/memory boundaries and assume-guarantee contracts verified compositionally by `CompositionalVerifier`.
 
 ```aorg
-// File-backed department (merges declarations from ./departments/intake.aorg)
-department Intake from "./departments/intake.aorg" {
+// File-backed domain (merges declarations from ./domains/intake.aorg)
+domain Intake from "./domains/intake.aorg" {
   exports: [OrderApproved]
   guarantees: [OrderValidated]
 }
 
-// Consumer department assuming peer guarantee
-department Fulfillment from "./departments/fulfillment.aorg" {
+// Consumer domain assuming peer guarantee
+domain Fulfillment from "./domains/fulfillment.aorg" {
   imports: [OrderApproved]
   exports: [ShipmentDispatched]
   assumes: [OrderValidated]
   guarantees: [ShipmentCommitted]
 }
 
-// Inline department grouping existing actors/agents
-department Governance {
+// Inline domain grouping existing actors/agents
+domain Governance {
   actors: [AuditActor]
   exports_memory: [OrderLedger]
   guarantees: [AuditRecorded]
 }
 ```
 
-### Department fields and aliases
+### Domain fields and aliases
 
 | Canonical field | Accepted alias | Rules |
 | :--- | :--- | :--- |
-| `exports_msgs` | `exports` | Declared `msg` names produced by this department (`AORG023`). |
-| `imports_msgs` | `imports` | Declared `msg` names consumed from peer departments (`AORG023`). |
+| `exports_msgs` | `exports` | Declared `msg` names produced by this domain (`AORG023`). |
+| `imports_msgs` | `imports` | Declared `msg` names consumed from peer domains (`AORG023`). |
 | `exports_memories` | `exports_memory` | Declared non-`Restricted` `memory` stores shared across boundaries (`AORG024`). |
-| `actors` | - | Actor names belonging to this department (auto-populated when using `from`). |
-| `agents` | - | Agent names belonging to this department (auto-populated when using `from`). |
-| `assume` | `assumes` | Contract tags that must be discharged by at least one peer department's `guarantee` (`AORG023`; self-discharge is rejected). |
-| `guarantee` | `guarantees` | Contract tags provided to peer departments. |
+| `actors` | - | Actor names belonging to this domain (auto-populated when using `from`). |
+| `agents` | - | Agent names belonging to this domain (auto-populated when using `from`). |
+| `assume` | `assumes` | Contract tags that must be discharged by at least one peer domain's `guarantee` (`AORG023`; self-discharge is rejected). |
+| `guarantee` | `guarantees` | Contract tags provided to peer domains. |
 
-Cyclic `department ... from "..."` references raise a parse error.
+Cyclic `domain ... from "..."` references raise a parse error.
 
 ---
 

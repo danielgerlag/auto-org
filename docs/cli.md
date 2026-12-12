@@ -17,7 +17,7 @@ Or run from source with `dotnet run --project src/core/AutoOrg.Cli -- <command>`
 
 | Command | Purpose |
 | :--- | :--- |
-| `aorg verify <spec.aorg> [--emit-tla <dir>] [--backend bfs\|tlc\|apalache\|z3]` | Parses `.aorg`, runs `StaticAnalyzer`, runs `DecisionIntervalProver` over continuous `tunable` bounds, verifies multi-department assume-guarantee contracts, executes `OrgModelChecker` (or TLC, Apalache, or Z3), and optionally emits `.tla` and `.cfg` files. |
+| `aorg verify <spec.aorg> [--emit-tla <dir>] [--backend bfs\|tlc\|apalache\|z3]` | Parses `.aorg`, runs `StaticAnalyzer`, runs `DecisionIntervalProver` over continuous `tunable` bounds, verifies multi-domain assume-guarantee contracts, executes `OrgModelChecker` (or TLC, Apalache, or Z3), and optionally emits `.tla` and `.cfg` files. |
 | `aorg build <spec.aorg> [-o <bundle.orgir.json>] [--backend bfs\|tlc\|apalache\|z3]` | Verifies the spec and seals a proof-carrying Plane 1 `OrgBundle` (`dev_bfs`, or `strict_formal` with `--backend tlc\|apalache\|z3`) containing `contract_sha256`, `law_sha256`, attestation, and polymorphic JSON IR. |
 | `aorg simulate <spec.aorg> [--world <Name>] [--runs N] [--seed N] [--bindings <file.toml>] [--json]` | Runs deterministic seeded Monte Carlo world simulations through `OrgStepKernel` to report p50/p95/p99 latency, human queue load, mean USD cost, and SLA/budget breach rates. |
 | `aorg fetch <spec.aorg> [--update]` | Resolves remote `github:` and `https:` `import`s and `skill`s, pins immutable commit SHAs and SHA-256 digests in `aorg.lock`, and populates `.aorg/cache/` so `verify`, `build`, and runtime stay offline. |

@@ -57,7 +57,7 @@ def test_python_budget_tracker_enforces_usd_and_token_caps():
     assert snap2.escalate_role == "FinanceLead"
 
 
-def test_python_world_simulator_and_department_topology(tmp_path: Path):
+def test_python_world_simulator_and_domain_topology(tmp_path: Path):
     v1_aorg = REPO_ROOT / "examples/EnterpriseOrderFlow/order-flow.aorg"
     b1 = _build_bundle(v1_aorg, tmp_path / "order-v1.orgir.json")
 
@@ -69,8 +69,8 @@ def test_python_world_simulator_and_department_topology(tmp_path: Path):
     assert rep_a.total_approvals_requested == rep_b.total_approvals_requested
 
     topo = build_topology(b1)
-    dept_names = {d["name"] for d in topo["departments"]}
-    assert dept_names == {"Intake", "Fulfillment"}
+    dom_names = {d["name"] for d in topo["domains"]}
+    assert dom_names == {"Intake", "Fulfillment"}
 
 
 def test_python_upgrade_bundle_migrate_in_place_and_drain_in_flight(tmp_path: Path):

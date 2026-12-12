@@ -114,8 +114,8 @@ public sealed record OrgBundle(
                 .Append(b.MaxLatencyMs?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "").Append(':')
                 .Append(b.OnExceededAction).Append(':')
                 .AppendLine(b.EscalateRole ?? "");
-        foreach (var d in spec.Departments.OrderBy(x => x.Name, StringComparer.Ordinal))
-            lawCanonical.Append("DEPT:").Append(d.Name).Append(':')
+        foreach (var d in spec.Domains.OrderBy(x => x.Name, StringComparer.Ordinal))
+            lawCanonical.Append("DOM:").Append(d.Name).Append(':')
                 .Append(string.Join(",", d.ExportsMsgs.OrderBy(x => x, StringComparer.Ordinal))).Append('|')
                 .Append(string.Join(",", d.ImportsMsgs.OrderBy(x => x, StringComparer.Ordinal))).Append('|')
                 .Append(string.Join(",", d.Assumes.OrderBy(x => x, StringComparer.Ordinal))).Append('|')

@@ -64,7 +64,7 @@ Single-character delimiters and operators: `{`, `}`, `(`, `)`, `[`, `]`, `,`, `:
 | `agent` | Capability-jailed System-2 LLM agent | [Agents](/language/cognition-and-actors#agents-agent) |
 | `budget` | Per-correlation cost, token, and latency caps | [Budgets](/language/verification-and-enterprise#budgets-budget) |
 | `decision` | Pure deterministic table, utility, or governance protocol | [Decisions](/language/cognition-and-actors#decisions-decision) |
-| `department` | Inline or file-backed department module with assume-guarantee interface | [Departments](/language/verification-and-enterprise#departments-department) |
+| `domain` | Inline or file-backed bounded domain module with assume-guarantee interface | [Domains](/language/verification-and-enterprise#domains-domain) |
 | `enum` | Closed finite set of named symbolic values | [Enums](/language/declarations#enums-enum) |
 | `extern` | Prefix for contract-checked leaf function (`extern fn`) | [Extern functions](/language/declarations#extern-functions-extern-fn) |
 | `fn` | Function keyword in `extern fn` | [Extern functions](/language/declarations#extern-functions-extern-fn) |
@@ -104,7 +104,7 @@ Single-character delimiters and operators: `{`, `}`, `(`, `)`, `[`, `]`, `,`, `:
 | `eventually` | Liveness modality | `verify { temporal ... : eventually ... }` |
 | `false` | Boolean false literal | Expressions |
 | `forall` | Quantifier over all instances of an actor | `verify` invariants and temporals |
-| `from` | Allowed sender list, file source, or migration source version | `on m: M from S`, `department D from "..."`, `migrate from "..."` |
+| `from` | Allowed sender list, file source, or migration source version | `on m: M from S`, `domain D from "..."`, `migrate from "..."` |
 | `if` | Conditional branch | Actor handler statement |
 | `implies` | Logical implication (`a implies b`) | Expressions (lowest precedence) |
 | `in` | Set membership (`x in S`) or quantifier domain (`forall a in Actor`) | Expressions / `verify` |
@@ -143,7 +143,7 @@ Single-character delimiters and operators: `{`, `}`, `(`, `)`, `[`, `]`, `,`, `:
 | `agent` | `thread_by`, `harness`, `model`, `tier`, `max_turns`, `max_tokens`, `private_memory`, `memory_groups`, `tools`, `skills`, `decisions`, `receives`, `emits`, `escalates_to`, `directive` |
 | `policy` | `deny`, `agent`, `tool`, `classification`, `external` |
 | `budget` | `max_usd_per_correlation`, `max_tokens_per_correlation`, `max_latency_ms`, `on_exceeded`, `halt`, `escalate` |
-| `department` | `from`, `exports`, `exports_msgs`, `imports`, `imports_msgs`, `exports_memory`, `exports_memories`, `actors`, `agents`, `assume`, `assumes`, `guarantee`, `guarantees` |
+| `domain` | `from`, `exports`, `exports_msgs`, `imports`, `imports_msgs`, `exports_memory`, `exports_memories`, `actors`, `agents`, `assume`, `assumes`, `guarantee`, `guarantees` |
 | `world` | `arrivals`, `seed`, `judge_latency_ms`, `approval_latency_min`, `approval_rate`, `profile`, `uniform`, `normal`, `choice`, `const` |
 | `learn` | `targets`, `evaluator`, `frozen`, `metric`, `step_size`, `require_approval` |
 | `migrate` | `from`, `actor`, `map`, `init`, `drop` |

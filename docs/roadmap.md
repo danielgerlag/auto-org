@@ -39,7 +39,7 @@ The goal is straightforward: define an autonomous organization, including its Sy
 
 ## Phase 3: v2.0 enterprise-scale verification and composition (Completed)
 
-- **Multi-file modules and assume-guarantee proofs.** Split whole-company orgs into `department <Name> from "./path.aorg"` modules checked by `AORG023`/`AORG024` and verified compositionally by `CompositionalVerifier`.
+- **Multi-file modules and assume-guarantee proofs.** Split whole-company orgs into `domain <Name> from "./path.aorg"` modules checked by `AORG023`/`AORG024` and verified compositionally by `CompositionalVerifier`.
 - **CI formal verification and world simulation.** `aorg verify --backend bfs|tlc|apalache|z3` plus deterministic Monte Carlo `world` simulations (`aorg simulate` and `autoorg.simulate_world`) for latency, SLA, cost, and human-queue forecasting.
 - **Zero-downtime bundle migration.** Declarative `migrate from "<version>"` rules (`AORG025`), `MIGRATION_SAFE` classification in `aorg diff`, and `MigrateInPlace` / `DrainInFlight` upgrades in MAF, Orleans, and LangGraph, certified in TCK Suite 10.
 - **Formally verified cost and token budgets.** First-class `budget` blocks checked by `AORG022`, verified formally via `always correlation_cost <= ...`, and enforced by `CorrelationBudgetTracker` in `.NET` and `Python`. See [Enterprise-scale verification and composition](/enterprise-scale).
