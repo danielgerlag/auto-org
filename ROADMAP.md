@@ -17,7 +17,7 @@
 
 ---
 
-## Phase 1 — v1.1 Production Durability & Developer Ergonomics (`Next`)
+## Phase 1 — v1.1 Production Durability & Developer Ergonomics (`Done`)
 
 Goal: Make deploying a real department-sized `.aorg` service into cloud production boring, observable, and crash-safe on both runtimes.
 
@@ -28,14 +28,14 @@ Goal: Make deploying a real department-sized `.aorg` service into cloud producti
 - [x] **OpenTelemetry & Distributed Flight Recording**
   - Standard W3C TraceContext spans (`org.turn`, `org.judge`, `org.agent`, `org.outbox`, `org.human_gate`) correlated by `correlation_id`, `envelope_id`, and `law_sha256` across both `.NET` (`ActivitySource` + `AutoOrg.Telemetry.Otlp`) and `Python` (`[otel]`), verified end-to-end against Jaeger OTLP.
   - Replay-ready JSONL flight export (`[telemetry] replay_log`) compatible directly with `aorg replay` for deterministic offline time-travel debugging.
-- [ ] **Real-World Ingress / Egress & Human Gate Adapters**
-  - Turnkey HTTP/Webhook + Service Bus / Kafka ingress/egress adapters feeding `SubmitExternalAsync` and subscribing to `OnExternalOutput`.
-  - Entra ID / OIDC principal binding for `role` declarations (`Manager`, `TechLead`, `CFO`) with cryptographic signature verification on `ApprovalGranted`.
-  - Adaptive Card / Slack / GitHub PR comment human approval brokers for async out-of-band sign-offs.
-- [ ] **VS Code Language Server (LSP)**
-  - Upgrade `editors/vscode-aorg` from TextMate highlighting to a real `.aorg` LSP providing live diagnostics (`StaticAnalyzer`), go-to-definition across `msg`/`actor`/`memory`, hover types, and inline proof status.
-- [ ] **LangGraph Visualizer Parity**
-  - Stream `AutoOrgLangGraphEngine` flight events over SSE to the shared `AutoOrg.Visualizer` UI (or a lightweight embedded endpoint) so Python runs get the same real-time interactive network graph.
+- [x] **Real-World Ingress / Egress & Human Gate Adapters**
+  - Turnkey HTTP/Webhook ingress (`OrgHttpIngressHost` in `.NET`, `OrgHttpIngressServer` in `Python`) with HMAC-SHA256 verification and `WebhookEgressDispatcher` subscribing to external outputs with retry.
+  - Role-to-principal authorization and cryptographic HMAC-SHA256 `SignedApprovalVerifier` across both `.NET` and `Python` (canonical cross-runtime signing format).
+  - Async out-of-band `WebhookHumanApprovalBroker` supporting Slack Block Kit, Teams Adaptive Cards, and generic webhook callbacks with SLA timeout.
+- [x] **VS Code Language Server (LSP)**
+  - Zero-dependency stdio JSON-RPC 2.0 Language Server (`aorg lsp`) powered by `AorgParser`, `StaticAnalyzer`, and `DecisionIntervalProver`, wired into `editors/vscode-aorg` (`extension.js`) for live diagnostics, go-to-definition, hover type/capability cards, outline symbols, and completions.
+- [x] **LangGraph Visualizer Parity**
+  - `AutoOrgVisualizerServer` (`python -m autoorg.visualizer`) serves the shared interactive SVG network UI (`viz_ui.html`) over SSE with live packets, actor/memory snapshots, and in-browser Approve/Reject buttons resuming native LangGraph `interrupt()` checkpoints.
 
 ---
 

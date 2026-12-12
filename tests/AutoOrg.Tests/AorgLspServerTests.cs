@@ -1,0 +1,173 @@
+using System.IO.Pipelines;
+using System.Text;
+using System.Text.Json;
+using AutoOrg.Cli;
+using Xunit;
+
+namespace AutoOrg.Tests;
+
+public sealed class AorgLspServerTests
+{
+    private const string ValidSpec = """
+        org LspDemo version "0.1.0" {
+          msg PayOrder(order_id: Id, amount_usd: Int)
+          msg Paid(order_id: Id)
+
+          tool PaymentApi {
+            effect: external_irreversible
+            op pay(order_id: Id, amount_usd: Int) -> Str
+          }
+
+          role Manager { sla: 4h on_timeout -> default_reject }
+
+          actor OrderActor keyed_by(order_id: Id) {
+            state { paid: Bool = false }
+            on p: PayOrder from Client {
+              require !paid
+              paid = true
+              call PaymentApi.pay(order_id, p.amount_usd)
+              emit Paid(order_id) -> External
+            }
+          }
+        }
+        """;
+
+    private const string ViolatingSpec = """
+        org BadDemo version "0.1.0" {
+          msg PayOrder(order_id: Id)
+          tool PaymentApi {
+            effect: external_irreversible
+            op pay(order_id: Id) -> Str
+          }
+          role Manager { sla: 4h on_timeout -> default_reject }
+          agent RogueAgent {
+            harness { model: tier("m"), max_turns: 2 }
+            tools: [PaymentApi]
+            decisions: []
+            receives: [PayOrder]
+            emits: []
+            escalates_to: Manager
+            directive: "test"
+          }
+          policy Controls {
+            deny agent(*) -> tool(PaymentApi)
+          }
+        }
+        """;
+
+    private static async Task SendFrameAsync(Stream s, object payload)
+    {
+        var bytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(payload));
+        var hdr = Encoding.ASCII.GetBytes($"Content-Length: {bytes.Length}\r\n\r\n");
+        await s.WriteAsync(hdr);
+        await s.WriteAsync(bytes);
+        await s.FlushAsync();
+    }
+
+    private static async Task<JsonDocument> ReadFrameAsync(Stream s)
+    {
+        var hdr = new List<byte>();
+        var b = new byte[1];
+        while (true)
+        {
+            Assert.Equal(1, await s.ReadAsync(b));
+            hdr.Add(b[0]);
+            if (hdr.Count >= 4 && hdr[^4] == '\r' && hdr[^3] == '\n' && hdr[^2] == '\r' && hdr[^1] == '\n')
+                break;
+        }
+        var len = int.Parse(Encoding.ASCII.GetString(hdr.ToArray()).Split("Content-Length:")[1].Trim());
+        var body = new byte[len];
+        int read = 0;
+        while (read < len) read += await s.ReadAsync(body.AsMemory(read, len - read));
+        return JsonDocument.Parse(body);
+    }
+
+    [Fact]
+    public async Task LspServer_Diagnostics_Definition_Hover_Outline_And_Completion_WorkEndToEnd()
+    {
+        var c2s = new Pipe();
+        var s2c = new Pipe();
+        var server = new AorgLspServer(c2s.Reader.AsStream(), s2c.Writer.AsStream());
+        var runTask = Task.Run(() => server.RunAsync());
+
+        var tx = c2s.Writer.AsStream();
+        var rx = s2c.Reader.AsStream();
+        const string uri = "file:///tmp/demo.aorg";
+
+        // 1. Initialize
+        await SendFrameAsync(tx, new { jsonrpc = "2.0", id = 1, method = "initialize", @params = new { } });
+        using (var initResp = await ReadFrameAsync(rx))
+            Assert.True(initResp.RootElement.GetProperty("result").GetProperty("capabilities").GetProperty("definitionProvider").GetBoolean());
+
+        // 2. didOpen valid spec -> 0 diagnostics
+        await SendFrameAsync(tx, new
+        {
+            jsonrpc = "2.0",
+            method = "textDocument/didOpen",
+            @params = new { textDocument = new { uri, languageId = "aorg", version = 1, text = ValidSpec } }
+        });
+        using (var diag1 = await ReadFrameAsync(rx))
+        {
+            Assert.Equal("textDocument/publishDiagnostics", diag1.RootElement.GetProperty("method").GetString());
+            Assert.Equal(0, diag1.RootElement.GetProperty("params").GetProperty("diagnostics").GetArrayLength());
+        }
+
+        // 3. Go-to-definition on `PaymentApi` in `call PaymentApi.pay(...)` (line 16, col 14)
+        await SendFrameAsync(tx, new
+        {
+            jsonrpc = "2.0",
+            id = 2,
+            method = "textDocument/definition",
+            @params = new { textDocument = new { uri }, position = new { line = 16, character = 14 } }
+        });
+        using (var defResp = await ReadFrameAsync(rx))
+        {
+            var startLine = defResp.RootElement.GetProperty("result").GetProperty("range").GetProperty("start").GetProperty("line").GetInt32();
+            Assert.Equal(4, startLine); // `tool PaymentApi {`
+        }
+
+        // 4. Hover on `PaymentApi`
+        await SendFrameAsync(tx, new
+        {
+            jsonrpc = "2.0",
+            id = 3,
+            method = "textDocument/hover",
+            @params = new { textDocument = new { uri }, position = new { line = 16, character = 14 } }
+        });
+        using (var hoverResp = await ReadFrameAsync(rx))
+        {
+            var md = hoverResp.RootElement.GetProperty("result").GetProperty("contents").GetProperty("value").GetString();
+            Assert.Contains("PaymentApi", md);
+            Assert.Contains("ExternalIrreversible", md);
+        }
+
+        // 5. Document symbols + completions
+        await SendFrameAsync(tx, new { jsonrpc = "2.0", id = 4, method = "textDocument/documentSymbol", @params = new { textDocument = new { uri } } });
+        using (var symResp = await ReadFrameAsync(rx))
+            Assert.True(symResp.RootElement.GetProperty("result").GetArrayLength() >= 5);
+
+        await SendFrameAsync(tx, new { jsonrpc = "2.0", id = 5, method = "textDocument/completion", @params = new { textDocument = new { uri }, position = new { line = 1, character = 0 } } });
+        using (var compResp = await ReadFrameAsync(rx))
+            Assert.Contains(compResp.RootElement.GetProperty("result").EnumerateArray(), x => x.GetProperty("label").GetString() == "PaymentApi");
+
+        // 6. didChange with policy violation -> live ERROR diagnostic
+        await SendFrameAsync(tx, new
+        {
+            jsonrpc = "2.0",
+            method = "textDocument/didChange",
+            @params = new { textDocument = new { uri, version = 2 }, contentChanges = new[] { new { text = ViolatingSpec } } }
+        });
+        using (var diag2 = await ReadFrameAsync(rx))
+        {
+            var diags = diag2.RootElement.GetProperty("params").GetProperty("diagnostics");
+            Assert.True(diags.GetArrayLength() >= 1);
+            Assert.Equal(1, diags[0].GetProperty("severity").GetInt32());
+        }
+
+        // 7. Shutdown + exit
+        await SendFrameAsync(tx, new { jsonrpc = "2.0", id = 6, method = "shutdown" });
+        using (var _ = await ReadFrameAsync(rx)) { }
+        await SendFrameAsync(tx, new { jsonrpc = "2.0", method = "exit" });
+        await runTask;
+    }
+}

@@ -55,6 +55,7 @@ class AutoOrgLangGraphEngine:
         checkpointer: Any = None,
         compactor: Callable[[str, list[dict[str, Any]], dict[str, Any]], list[dict[str, Any]]] | None = None,
         actor_store: ActorStateStore | None = None,
+        on_signal: Callable[[str, str, dict[str, Any]], None] | None = None,
     ):
         self.bundle = bundle
         self.ir = bundle["ir"]
@@ -121,6 +122,7 @@ class AutoOrgLangGraphEngine:
             self.tools.update(tools)
         self.externs = externs or {}
         self.on_external_output = on_external_output
+        self.on_signal = on_signal
         self.approval_handler = approval_handler
         self.flight_log: list[dict[str, Any]] = []
         self.external_outputs: list[dict[str, Any]] = []
@@ -294,13 +296,24 @@ class AutoOrgLangGraphEngine:
             result = self._outer_graph.invoke(Command(resume=decision), config=config)
         return result
 
+    def _emit_signal(self, sig_type: str, corr_id: str, data: dict[str, Any]) -> None:
+        if self.on_signal is not None:
+            try:
+                self.on_signal(sig_type, corr_id, data)
+            except Exception:
+                pass
+
     def _record_flight(self, corr_id: str, principal: str, kind: str, detail: str) -> None:
-        self.flight_log.append({
+        ev = {
             "correlation_id": corr_id,
+            "correlationId": corr_id,
             "principal": principal,
             "event_kind": kind,
+            "eventKind": kind,
             "detail": detail,
-        })
+        }
+        self.flight_log.append(ev)
+        self._emit_signal("flight", corr_id, ev)
 
     def get_external_outputs(self, correlation_id: str | None = None) -> list[dict[str, Any]]:
         if correlation_id is None:
@@ -470,6 +483,12 @@ class AutoOrgLangGraphEngine:
                             self.actor_states[target][ekey] = step["state"]
                             self.actor_store.save(target, ekey, step["state"], list(step["outbox"]), corr_id)
                             actor_snapshots[snap_key] = self._serialize_actor_state(step["state"])
+                            self._emit_signal("actor_state", corr_id, {
+                                "actorName": target,
+                                "key": ekey,
+                                "state": {k: (sorted(v) if isinstance(v, set) else v) for k, v in step["state"].fields.items()},
+                            })
+                            self._emit_signal("packet", corr_id, {"from": raw["sender"], "to": target, "label": raw["msg_type"], "category": "message"})
                             self._record_flight(corr_id, f"{target}[{ekey}]", "ACTOR_TURN", f"on {raw['msg_type']} from {raw['sender']}")
                             # Phase 2B: flush outbox, then clear pending outbox on completion
                             self._flush_outbox_items(

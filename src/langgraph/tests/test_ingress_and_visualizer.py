@@ -1,0 +1,242 @@
+"""
+End-to-end tests for Python:
+  1. HTTP/Webhook ingress, HMAC-signed egress, role-bound SignedApprovalVerifier, and interrupt() callback resume.
+  2. LangGraph Visualizer Parity (`AutoOrgVisualizerServer`): shared SVG HTML, `/api/bootstrap`, live SSE `/api/stream`,
+     `/api/dispatch`, and in-browser `/api/approvals/{id}/resolve` resuming native LangGraph `interrupt()`.
+"""
+from __future__ import annotations
+
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+from pathlib import Path
+import threading
+import time
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+from autoorg import (
+    AutoOrgLangGraphEngine,
+    AutoOrgVisualizerServer,
+    OrgHttpIngressServer,
+    SignedApprovalVerifier,
+    WebhookEgressDispatcher,
+)
+import sys
+sys.path.insert(0, str(Path(__file__).parent))
+from test_emulator_e2e import _make_cloud_bundle
+
+
+def test_python_webhook_ingress_hmac_egress_and_signed_approvals(tmp_path: Path) -> None:
+    toml_path = tmp_path / "aorg.toml"
+    toml_path.write_text('[actors]\nbackend = "in_memory"\n', encoding="utf-8")
+
+    # Local webhook receiver for approval notifications and signed egress
+    notifications: list[dict] = []
+    egress_events: list[tuple[bytes, str | None]] = []
+
+    class RecvHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            return
+
+        def do_POST(self):
+            raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            if self.path == "/notify":
+                notifications.append(json.loads(raw.decode("utf-8")))
+            elif self.path == "/egress":
+                egress_events.append((raw, self.headers.get("X-AutoOrg-Signature")))
+            self.send_response(200)
+            self.end_headers()
+
+    recv_srv = ThreadingHTTPServer(("127.0.0.1", 0), RecvHandler)
+    recv_port = recv_srv.server_address[1]
+    threading.Thread(target=recv_srv.serve_forever, daemon=True).start()
+
+    try:
+        paid: list[int] = []
+        egress = WebhookEgressDispatcher(f"http://127.0.0.1:{recv_port}/egress", hmac_secret="egr-sec")
+        engine = AutoOrgLangGraphEngine(
+            _make_cloud_bundle(),
+            toml_path,
+            tools={"PayoutApi": lambda op, ctx, a: (paid.append(int(a["amount_usd"])), "ok")[1]},
+            on_external_output=egress,
+        )
+        verifier = SignedApprovalVerifier("PyCloudDemo", "apr-sec", role_principals={"Manager": ["*@mgr.test"]})
+
+        with OrgHttpIngressServer(
+            engine,
+            port=0,
+            ingress_hmac_secret="ing-sec",
+            approval_verifier=verifier,
+            notify_webhook_url=f"http://127.0.0.1:{recv_port}/notify",
+        ) as srv:
+            raw = json.dumps({"order_id": "PY-250", "amount_usd": 250}).encode("utf-8")
+
+            # 1. Unsigned ingress rejected with 401
+            bad_req = Request(f"{srv.base_url}/ingress/OrderActor/SubmitOrder", data=raw, headers={"X-Sender": "Client"}, method="POST")
+            try:
+                urlopen(bad_req, timeout=5)
+                assert False, "Expected 401"
+            except HTTPError as e:
+                assert e.code == 401
+
+            # 1b. Spoofing Manager / ApprovalGranted on /ingress/* is rejected with 403!
+            spoof_raw = json.dumps({"order_id": "PY-250", "role": "Manager", "payload_hash": "PY-250"}).encode("utf-8")
+            spoof_sig = SignedApprovalVerifier.compute_ingress_signature(
+                "ing-sec", "POST", "/ingress/OrderActor/ApprovalGranted", "Manager", None, None, spoof_raw
+            )
+            try:
+                urlopen(Request(
+                    f"{srv.base_url}/ingress/OrderActor/ApprovalGranted",
+                    data=spoof_raw,
+                    headers={"X-Sender": "Manager", "X-AutoOrg-Signature": spoof_sig},
+                    method="POST",
+                ), timeout=5)
+                assert False, "Expected 403 for spoofed ApprovalGranted"
+            except HTTPError as e:
+                assert e.code == 403
+
+            # 2. Signed ingress parks on Manager interrupt() & posts notification
+            ts = str(int(time.time()))
+            sig = SignedApprovalVerifier.compute_ingress_signature(
+                "ing-sec", "POST", "/ingress/OrderActor/SubmitOrder", "Client", "idem-py-250", ts, raw
+            )
+            good_req = Request(
+                f"{srv.base_url}/ingress/OrderActor/SubmitOrder",
+                data=raw,
+                headers={
+                    "X-Sender": "Client",
+                    "X-Correlation-Id": "PY-250",
+                    "X-Idempotency-Key": "idem-py-250",
+                    "X-AutoOrg-Timestamp": ts,
+                    "X-AutoOrg-Signature": sig,
+                },
+                method="POST",
+            )
+            with urlopen(good_req, timeout=5) as resp:
+                assert resp.status == 202
+            assert len(notifications) == 1
+            assert paid == []
+
+            # 3. Unauthorized principal (including @mgr.test and evil@x@mgr.test) rejected with 403
+            for bad_principal in ("bob@intern.test", "@mgr.test", "evil@x@mgr.test"):
+                wrong_sig = verifier.sign("PY-250", "OrderActor", "Manager", "PY-250", bad_principal, True)
+                wrong_body = json.dumps({
+                    "correlationId": "PY-250", "actorName": "OrderActor", "roleName": "Manager",
+                    "boundHash": "PY-250", "principalId": bad_principal, "approved": True,
+                    "reason": "nope", "signatureHex": wrong_sig,
+                }).encode("utf-8")
+                try:
+                    urlopen(Request(f"{srv.base_url}/approvals/PY-250/decide", data=wrong_body, method="POST"), timeout=5)
+                    assert False, f"Expected 403 for {bad_principal}"
+                except HTTPError as e:
+                    assert e.code == 403
+
+            # 3b. Path correlation_id mismatch rejected with 400
+            ok_sig = verifier.sign("PY-250", "OrderActor", "Manager", "PY-250", "alice@mgr.test", True)
+            ok_body = json.dumps({
+                "correlationId": "PY-250", "actorName": "OrderActor", "roleName": "Manager",
+                "boundHash": "PY-250", "principalId": "alice@mgr.test", "approved": True,
+                "reason": "Signed OK", "signatureHex": ok_sig,
+            }).encode("utf-8")
+            try:
+                urlopen(Request(f"{srv.base_url}/approvals/WRONG-ID/decide", data=ok_body, method="POST"), timeout=5)
+                assert False, "Expected 400 on path mismatch"
+            except HTTPError as e:
+                assert e.code == 400
+
+            # 4. Valid signed Manager approval resumes interrupt() -> payout + HMAC-signed egress!
+            with urlopen(Request(f"{srv.base_url}/approvals/PY-250/decide", data=ok_body, method="POST"), timeout=5) as resp:
+                assert resp.status == 200
+
+            assert paid == [250]
+            assert len(egress_events) == 1
+            egr_raw, egr_hdr = egress_events[0]
+            assert SignedApprovalVerifier.verify_webhook_signature("egr-sec", egr_raw, egr_hdr)
+    finally:
+        recv_srv.shutdown()
+        recv_srv.server_close()
+
+
+def test_python_langgraph_visualizer_sse_and_interactive_approval(tmp_path: Path) -> None:
+    toml_path = tmp_path / "aorg.toml"
+    toml_path.write_text('[actors]\nbackend = "in_memory"\n', encoding="utf-8")
+    paid: list[int] = []
+    engine = AutoOrgLangGraphEngine(
+        _make_cloud_bundle(),
+        toml_path,
+        tools={"PayoutApi": lambda op, ctx, a: (paid.append(int(a["amount_usd"])), "ok")[1]},
+    )
+
+    with AutoOrgVisualizerServer(engine, port=0) as viz:
+        # 1. Shared HTML UI served at /
+        with urlopen(f"{viz.base_url}/", timeout=5) as r:
+            html = r.read().decode("utf-8")
+            assert "panel-resizer" in html and "network-svg" in html
+
+        # 2. Bootstrap topology JSON
+        with urlopen(f"{viz.base_url}/api/bootstrap", timeout=5) as r:
+            boot = json.loads(r.read().decode("utf-8"))
+            assert boot["topology"]["orgName"] == "PyCloudDemo"
+            assert any(n["id"] == "OrderActor" for n in boot["topology"]["nodes"])
+
+        # 3. Connect SSE stream in background thread and capture live events
+        sse_events: list[dict] = []
+        stop_sse = threading.Event()
+
+        def _read_sse() -> None:
+            try:
+                with urlopen(f"{viz.base_url}/api/stream", timeout=10) as stream:
+                    for raw_line in stream:
+                        if stop_sse.is_set():
+                            break
+                        line = raw_line.decode("utf-8").strip()
+                        if line.startswith("data: "):
+                            sse_events.append(json.loads(line[6:]))
+                            if any(e.get("eventType") == "run_completed" for e in sse_events):
+                                break
+            except Exception:
+                pass
+
+        t = threading.Thread(target=_read_sse, daemon=True)
+        t.start()
+        for _ in range(30):
+            if any(e.get("eventType") == "connected" for e in sse_events):
+                break
+            time.sleep(0.05)
+
+        # 4. Dispatch $300 order -> pauses on Manager approval and emits SSE `approval_pending`
+        disp_body = json.dumps({
+            "correlationId": "VIZ-300",
+            "externalSender": "Client",
+            "targetActor": "OrderActor",
+            "msgType": "SubmitOrder",
+            "payload": {"order_id": "VIZ-300", "amount_usd": 300},
+        }).encode("utf-8")
+        with urlopen(Request(f"{viz.base_url}/api/dispatch", data=disp_body, method="POST"), timeout=5) as r:
+            assert r.status == 202
+
+        req_id = None
+        for _ in range(40):
+            pend = [e for e in sse_events if e.get("eventType") == "approval_pending"]
+            if pend:
+                req_id = pend[0]["payload"]["requestId"]
+                break
+            time.sleep(0.05)
+        assert req_id is not None, f"Never saw approval_pending in SSE events: {sse_events}"
+        assert paid == []
+
+        # 5. Click Approve via `/api/approvals/{req_id}/resolve` -> resumes LangGraph interrupt()!
+        res_body = json.dumps({"approved": True, "principal": "mgr@viz.test", "reason": "Looks good"}).encode("utf-8")
+        with urlopen(Request(f"{viz.base_url}/api/approvals/{req_id}/resolve", data=res_body, method="POST"), timeout=5) as r:
+            assert r.status == 200
+
+        for _ in range(60):
+            if paid and any(e.get("eventType") == "run_completed" for e in sse_events):
+                break
+            time.sleep(0.05)
+        stop_sse.set()
+        t.join(timeout=2)
+
+        assert paid == [300]
+        event_types = {e["eventType"] for e in sse_events}
+        assert {"connected", "run_started", "flight", "actor_state", "approval_pending", "approval_resolved", "run_completed"}.issubset(event_types)

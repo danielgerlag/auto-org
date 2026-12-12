@@ -34,3 +34,6 @@ otel = ["opentelemetry-api>=1.27", "opentelemetry-sdk>=1.27", "opentelemetry-exp
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["autoorg*"]
+
+[tool.setuptools.package-data]
+autoorg = ["viz_ui.html"]

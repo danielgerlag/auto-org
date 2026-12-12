@@ -33,6 +33,7 @@ public static class AorgCliRunner
                 "init" => await CmdInitAsync(rest, stdout, stderr),
                 "run" => await CmdRunAsync(rest, stdout, stderr, ct),
                 "viz" => await CmdVizAsync(rest, stdout, stderr, ct),
+                "lsp" => await CmdLspAsync(ct),
                 _ => UnknownCommand(cmd, stderr)
             };
         }
@@ -89,6 +90,8 @@ public static class AorgCliRunner
 
               aorg viz <spec.aorg> [--port 5179] [--bindings <aorg.dev.toml>] [--tools-assembly <path.dll>] [--opt k=v] [--mock-tools]
                   Launch the interactive real-time SVG network visualizer (via real Plane 3 tool plugin or --mock-tools).
+              aorg lsp
+                  Start the stdio JSON-RPC 2.0 Language Server for VS Code (live diagnostics, go-to-definition, hover, outline, completion).
 
               aorg init <dir> --target <foundry|langgraph>
                   Scaffold a clean starter autonomous organization project.
@@ -761,6 +764,13 @@ public static class AorgCliRunner
             "https://localhost.invalid",
             spec.Agents.Select(a => a.ModelTier).Distinct().ToDictionary(t => t, t => new ModelTierBinding(t)),
             spec.Judges.Select(j => j.DecisionTier).Distinct().ToDictionary(t => t, t => new DecisionTierBinding(t)));
+    }
+
+    private static async Task<int> CmdLspAsync(CancellationToken ct)
+    {
+        var server = new AorgLspServer(Console.OpenStandardInput(), Console.OpenStandardOutput());
+        await server.RunAsync(ct).ConfigureAwait(false);
+        return 0;
     }
 
     private static string? GetOption(string[] args, string flag)

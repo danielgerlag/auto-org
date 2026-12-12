@@ -19,13 +19,13 @@ The goal is straightforward: define an autonomous organization, including its Sy
 
 ---
 
-## Phase 1: v1.1 production durability and developer ergonomics (In progress)
+## Phase 1: v1.1 production durability and developer ergonomics (Done)
 
-- **Persistent cloud storage and checkpointers (Done).** Declarative Postgres and SQLite LangGraph `[checkpointer]`, durable `[actors]` two-phase outbox persistence, modular `.NET` packages (`AutoOrg.Persistence.AzureStorage`, `AutoOrg.Persistence.Postgres`, `AutoOrg.Persistence.Cosmos`) and Python extras (`[azure]`, `[postgres]`, `[sqlite]`, `[cosmos]`), thread `ttl_hours`, and local emulator E2E verification (`infra/docker-compose.emulators.yml`).
+- **Persistent cloud storage and checkpointers (Done).** Declarative Postgres and SQLite LangGraph `[checkpointer]`, durable `[actors]` two-phase outbox persistence, modular `.NET` packages (`AutoOrg.Persistence.AzureStorage`, `AutoOrg.Persistence.Postgres`, `AutoOrg.Persistence.Cosmos`) and Python extras (`[azure]`, `[postgres]`, `[sqlite]`, `[cosmos]`), thread `ttl_hours`, and full-stack Dockerized emulator + MCP E2E verification (`./infra/run-e2e.sh`).
 - **OpenTelemetry and time-travel replay (Done).** W3C distributed tracing (`org.turn`, `org.judge`, `org.agent`, `org.outbox`, `org.human_gate`) via `AutoOrg.Telemetry.Otlp` / `autoorg-langgraph[otel]` and `[telemetry] replay_log` JSONL export feeding directly into `aorg replay`.
-- **Enterprise ingress, egress, and authz.** HTTP, webhook, and Service Bus adapters, Entra ID and OIDC role binding with signed `ApprovalGranted` proofs, and Teams, Slack, and GitHub async approval brokers.
-- **VS Code `.aorg` LSP.** Live static diagnostics, go-to-definition, hover types, and inline proof status.
-- **LangGraph visualizer parity.** SSE telemetry from `AutoOrgLangGraphEngine` streaming into the shared real-time SVG visualizer.
+- **Enterprise ingress, egress, and signed approvals (Done).** Turnkey HTTP/Webhook ingress (`OrgHttpIngressHost` / `OrgHttpIngressServer`), HMAC-signed `WebhookEgressDispatcher`, role-bound `SignedApprovalVerifier`, and async Slack/Teams/Webhook approval brokers.
+- **VS Code `.aorg` LSP (Done).** Zero-dependency stdio Language Server (`aorg lsp`) wired into `editors/vscode-aorg` for live static/SMT diagnostics, go-to-definition, hover cards, outline symbols, and completions.
+- **LangGraph visualizer parity (Done).** `AutoOrgVisualizerServer` (`python -m autoorg.visualizer`) serves the shared real-time SVG visualizer over SSE with in-browser Approve and Reject buttons resuming LangGraph `interrupt()` checkpoints.
 
 ---
 

@@ -1,8 +1,8 @@
 {
   "name": "aorg",
   "displayName": "Autonomous Organization Language (.aorg)",
-  "description": "Syntax highlighting and language configuration for auto-org (.aorg) specifications.",
-  "version": "1.0.0",
+  "description": "Syntax highlighting, live diagnostics, go-to-definition, hover types, and outline for auto-org (.aorg) specifications.",
+  "version": "1.1.0",
   "publisher": "auto-org",
   "engines": {
     "vscode": "^1.85.0"
@@ -10,6 +10,10 @@
   "categories": [
     "Programming Languages"
   ],
+  "activationEvents": [
+    "onLanguage:aorg"
+  ],
+  "main": "./extension.js",
   "contributes": {
     "languages": [
       {
@@ -30,6 +34,27 @@
         "scopeName": "source.aorg",
         "path": "./syntaxes/aorg.tmLanguage.json"
       }
-    ]
+    ],
+    "configuration": {
+      "title": "auto-org (.aorg)",
+      "properties": {
+        "aorg.lsp.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable the auto-org Language Server (`aorg lsp`) for live diagnostics, hover, and go-to-definition."
+        },
+        "aorg.lsp.command": {
+          "type": "string",
+          "default": "aorg",
+          "description": "Executable to launch the auto-org LSP server (default: global `aorg` CLI)."
+        },
+        "aorg.lsp.args": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": ["lsp"],
+          "description": "Arguments passed to `aorg.lsp.command`."
+        }
+      }
+    }
   }
 }

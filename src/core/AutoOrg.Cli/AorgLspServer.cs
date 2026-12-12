@@ -1,0 +1,527 @@
+using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using AutoOrg.Core;
+using AutoOrg.Verify;
+
+namespace AutoOrg.Cli;
+
+/// <summary>
+/// Zero-dependency LSP 3.17 stdio Language Server for `.aorg` specifications (`aorg lsp`).
+/// Provides live diagnostics (`AorgParser` + `StaticAnalyzer` + `DecisionIntervalProver`),
+/// go-to-definition, hover type/capability cards, document outline symbols, and completions.
+/// </summary>
+public sealed class AorgLspServer(Stream input, Stream output)
+{
+    private readonly Dictionary<string, DocumentState> _docs = new(StringComparer.Ordinal);
+    private readonly SemaphoreSlim _writeLock = new(1, 1);
+    private bool _shutdownRequested;
+
+    private static readonly string[] Keywords =
+    [
+        "org", "lib", "import", "version", "enum", "msg", "tool", "effect", "op",
+        "memory", "memory_group", "classification", "judge", "noul", "choice", "score",
+        "decision", "by", "table", "utility", "protocol", "when", "tunable",
+        "role", "sla", "on_timeout", "default_reject", "escalate",
+        "agent", "thread_by", "harness", "private_memory", "memory_groups", "tools", "decisions",
+        "receives", "emits", "escalates_to", "directive", "skills", "skill",
+        "actor", "keyed_by", "state", "on", "from", "require", "stash_until",
+        "let", "decide", "call", "emit", "append", "request_approval", "on_hash",
+        "policy", "deny", "extern", "fn", "ensures", "verify", "bounds", "world_emit", "invariant", "temporal", "always", "forall", "implies"
+    ];
+
+    private sealed record SymbolLocation(string Name, string Kind, int Line, int Col, int EndCol, string HoverMarkdown);
+    private sealed record DocumentState(string Uri, string Text, OrgSpec? Spec, List<SymbolLocation> Symbols);
+
+    public async Task RunAsync(CancellationToken ct = default)
+    {
+        while (!ct.IsCancellationRequested)
+        {
+            string? msg;
+            try
+            {
+                msg = await ReadMessageAsync(ct).ConfigureAwait(false);
+            }
+            catch (InvalidDataException ex)
+            {
+                await SendErrorAsync(default, -32700, ex.Message, ct).ConfigureAwait(false);
+                break;
+            }
+            if (msg is null) break;
+
+            JsonDocument doc;
+            try
+            {
+                doc = JsonDocument.Parse(msg);
+            }
+            catch (JsonException ex)
+            {
+                await SendErrorAsync(default, -32700, $"Malformed JSON-RPC frame: {ex.Message}", ct).ConfigureAwait(false);
+                continue;
+            }
+
+            using (doc)
+            {
+                var root = doc.RootElement;
+                var method = root.TryGetProperty("method", out var mEl) ? mEl.GetString() : null;
+                var hasId = root.TryGetProperty("id", out var idEl);
+                JsonElement? idCopy = hasId ? idEl.Clone() : null;
+                var hasParams = root.TryGetProperty("params", out var pEl);
+
+                if (method == "exit") break;
+
+                try
+                {
+                    if (method == "initialize" && idCopy is not null)
+                    {
+                        await SendResponseAsync(idCopy.Value, new
+                        {
+                            capabilities = new
+                            {
+                                textDocumentSync = 1,
+                                definitionProvider = true,
+                                hoverProvider = true,
+                                documentSymbolProvider = true,
+                                completionProvider = new { triggerCharacters = new[] { ".", ":" } }
+                            },
+                            serverInfo = new { name = "aorg-lsp", version = "1.0.0" }
+                        }, ct).ConfigureAwait(false);
+                        continue;
+                    }
+
+                    if (method == "shutdown" && idCopy is not null)
+                    {
+                        _shutdownRequested = true;
+                        await SendResponseAsync(idCopy.Value, null, ct).ConfigureAwait(false);
+                        continue;
+                    }
+
+                    if (_shutdownRequested)
+                    {
+                        if (idCopy is not null)
+                            await SendErrorAsync(idCopy.Value, -32600, "Server is shutting down", ct).ConfigureAwait(false);
+                        continue;
+                    }
+
+                    switch (method)
+                    {
+                        case "textDocument/didOpen" when hasParams:
+                        {
+                            var td = pEl.GetProperty("textDocument");
+                            var uri = td.GetProperty("uri").GetString() ?? "";
+                            var text = td.GetProperty("text").GetString() ?? "";
+                            await AnalyzeAndPublishAsync(uri, text, ct).ConfigureAwait(false);
+                            break;
+                        }
+                        case "textDocument/didChange" when hasParams:
+                        {
+                            var uri = pEl.GetProperty("textDocument").GetProperty("uri").GetString() ?? "";
+                            var changes = pEl.GetProperty("contentChanges");
+                            if (changes.GetArrayLength() > 0)
+                            {
+                                var text = changes[changes.GetArrayLength() - 1].GetProperty("text").GetString() ?? "";
+                                await AnalyzeAndPublishAsync(uri, text, ct).ConfigureAwait(false);
+                            }
+                            break;
+                        }
+                        case "textDocument/didSave" when hasParams:
+                        {
+                            var uri = pEl.GetProperty("textDocument").GetProperty("uri").GetString() ?? "";
+                            if (pEl.TryGetProperty("text", out var tEl) && tEl.ValueKind == JsonValueKind.String)
+                                await AnalyzeAndPublishAsync(uri, tEl.GetString() ?? "", ct).ConfigureAwait(false);
+                            else if (_docs.TryGetValue(uri, out var existing))
+                                await AnalyzeAndPublishAsync(uri, existing.Text, ct).ConfigureAwait(false);
+                            break;
+                        }
+                        case "textDocument/didClose" when hasParams:
+                        {
+                            var uri = pEl.GetProperty("textDocument").GetProperty("uri").GetString() ?? "";
+                            _docs.Remove(uri);
+                            await SendNotificationAsync("textDocument/publishDiagnostics", new { uri, diagnostics = Array.Empty<object>() }, ct).ConfigureAwait(false);
+                            break;
+                        }
+                        case "textDocument/definition" when hasParams && idCopy is not null:
+                        {
+                            var uri = pEl.GetProperty("textDocument").GetProperty("uri").GetString() ?? "";
+                            var pos = pEl.GetProperty("position");
+                            var result = HandleDefinition(uri, pos.GetProperty("line").GetInt32(), pos.GetProperty("character").GetInt32());
+                            await SendResponseAsync(idCopy.Value, result, ct).ConfigureAwait(false);
+                            break;
+                        }
+                        case "textDocument/hover" when hasParams && idCopy is not null:
+                        {
+                            var uri = pEl.GetProperty("textDocument").GetProperty("uri").GetString() ?? "";
+                            var pos = pEl.GetProperty("position");
+                            var result = HandleHover(uri, pos.GetProperty("line").GetInt32(), pos.GetProperty("character").GetInt32());
+                            await SendResponseAsync(idCopy.Value, result, ct).ConfigureAwait(false);
+                            break;
+                        }
+                        case "textDocument/documentSymbol" when hasParams && idCopy is not null:
+                        {
+                            var uri = pEl.GetProperty("textDocument").GetProperty("uri").GetString() ?? "";
+                            var result = HandleDocumentSymbols(uri);
+                            await SendResponseAsync(idCopy.Value, result, ct).ConfigureAwait(false);
+                            break;
+                        }
+                        case "textDocument/completion" when hasParams && idCopy is not null:
+                        {
+                            var uri = pEl.GetProperty("textDocument").GetProperty("uri").GetString() ?? "";
+                            var result = HandleCompletion(uri);
+                            await SendResponseAsync(idCopy.Value, result, ct).ConfigureAwait(false);
+                            break;
+                        }
+                        default:
+                            if (idCopy is not null)
+                                await SendResponseAsync(idCopy.Value, null, ct).ConfigureAwait(false);
+                            break;
+                    }
+                }
+                catch (Exception ex) when (ex is KeyNotFoundException or InvalidOperationException or FormatException)
+                {
+                    if (idCopy is not null)
+                        await SendErrorAsync(idCopy.Value, -32602, $"Invalid params: {ex.Message}", ct).ConfigureAwait(false);
+                }
+            }
+        }
+    }
+
+    private async Task AnalyzeAndPublishAsync(string uri, string text, CancellationToken ct)
+    {
+        var diagnostics = new List<object>();
+        OrgSpec? spec = null;
+        var symbols = new List<SymbolLocation>();
+        var lines = text.Split('\n');
+
+        try
+        {
+            var localPath = UriToPath(uri);
+            var baseDir = localPath is not null ? Path.GetDirectoryName(localPath) : null;
+            spec = AorgParser.Parse(text, baseDir);
+
+            symbols = IndexSymbols(spec, lines);
+
+            foreach (var d in StaticAnalyzer.Analyze(spec))
+            {
+                var lineIdx = FindBestLineForDiagnostic(d.Message, lines, symbols);
+                diagnostics.Add(MakeDiagnostic(lineIdx, 0, Math.Max(1, lines[Math.Min(lineIdx, lines.Length - 1)].TrimEnd('\r').Length),
+                    d.Severity == "ERROR" ? 1 : 2, d.Code, d.Message));
+            }
+
+            foreach (var dp in DecisionIntervalProver.VerifyAll(spec))
+            {
+                if (!dp.Proved)
+                {
+                    var sym = symbols.FirstOrDefault(s => s.Name == dp.DecisionName);
+                    int lineIdx = sym?.Line ?? 0;
+                    diagnostics.Add(MakeDiagnostic(lineIdx, sym?.Col ?? 0, sym?.EndCol ?? 20, 1, "AORG_SMT",
+                        $"Decision '{dp.DecisionName}' failed {dp.PropertyName}: {dp.Counterexample}"));
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            int lineIdx = 0;
+            var m = Regex.Match(ex.Message, @"Line\s+(\d+)", RegexOptions.IgnoreCase);
+            if (m.Success && int.TryParse(m.Groups[1].Value, out var parsedLine) && parsedLine > 0)
+                lineIdx = Math.Min(parsedLine - 1, Math.Max(0, lines.Length - 1));
+            diagnostics.Add(MakeDiagnostic(lineIdx, 0, Math.Max(1, lines[Math.Min(lineIdx, lines.Length - 1)].TrimEnd('\r').Length),
+                1, "AORG_PARSE", ex.Message));
+        }
+
+        _docs[uri] = new DocumentState(uri, text, spec, symbols);
+        await SendNotificationAsync("textDocument/publishDiagnostics", new { uri, diagnostics }, ct).ConfigureAwait(false);
+    }
+
+    private object? HandleDefinition(string uri, int line, int character)
+    {
+        if (!_docs.TryGetValue(uri, out var doc)) return null;
+        var word = ExtractWordAt(doc.Text, line, character);
+        if (string.IsNullOrEmpty(word)) return null;
+
+        var target = doc.Symbols.FirstOrDefault(s => string.Equals(s.Name, word, StringComparison.Ordinal));
+        if (target is null) return null;
+
+        return new
+        {
+            uri,
+            range = new
+            {
+                start = new { line = target.Line, character = target.Col },
+                end = new { line = target.Line, character = target.EndCol }
+            }
+        };
+    }
+
+    private object? HandleHover(string uri, int line, int character)
+    {
+        if (!_docs.TryGetValue(uri, out var doc)) return null;
+        var word = ExtractWordAt(doc.Text, line, character);
+        if (string.IsNullOrEmpty(word)) return null;
+
+        var target = doc.Symbols.FirstOrDefault(s => string.Equals(s.Name, word, StringComparison.Ordinal));
+        if (target is null) return null;
+
+        return new
+        {
+            contents = new { kind = "markdown", value = target.HoverMarkdown }
+        };
+    }
+
+    private object HandleDocumentSymbols(string uri)
+    {
+        if (!_docs.TryGetValue(uri, out var doc)) return Array.Empty<object>();
+        return doc.Symbols.Select(s => new
+        {
+            name = s.Name,
+            detail = s.Kind,
+            kind = MapLspSymbolKind(s.Kind),
+            range = new { start = new { line = s.Line, character = 0 }, end = new { line = s.Line, character = s.EndCol } },
+            selectionRange = new { start = new { line = s.Line, character = s.Col }, end = new { line = s.Line, character = s.EndCol } }
+        }).ToArray();
+    }
+
+    private object HandleCompletion(string uri)
+    {
+        var items = new List<object>();
+        foreach (var kw in Keywords)
+            items.Add(new { label = kw, kind = 14, detail = "keyword" });
+        if (_docs.TryGetValue(uri, out var doc))
+        {
+            foreach (var s in doc.Symbols)
+                items.Add(new { label = s.Name, kind = MapCompletionKind(s.Kind), detail = s.Kind });
+        }
+        return items;
+    }
+
+    private static List<SymbolLocation> IndexSymbols(OrgSpec spec, string[] lines)
+    {
+        var list = new List<SymbolLocation>();
+
+        void Add(string keyword, string name, string kind, string hover)
+        {
+            var (line, col) = FindDeclarationPosition(lines, keyword, name);
+            list.Add(new SymbolLocation(name, kind, line, col, col + name.Length, hover));
+        }
+
+        foreach (var en in spec.Enums)
+            Add("enum", en.Name, "enum", $"```aorg\nenum {en.Name} {{ {string.Join(", ", en.Values)} }}\n```");
+
+        foreach (var m in spec.Messages)
+        {
+            var fields = string.Join(", ", m.Fields.Select(f => $"{f.Name}: {f.TypeName}"));
+            Add("msg", m.Name, "msg", $"```aorg\nmsg {m.Name}({fields})\n```");
+        }
+
+        foreach (var t in spec.Tools)
+        {
+            var ops = string.Join("\n  ", t.OpDecls.Select(o => $"op {o.Name}({string.Join(", ", o.Params.Select(p => $"{p.Name}: {p.TypeName}"))}) -> {o.ReturnType}"));
+            Add("tool", t.Name, "tool", $"```aorg\ntool {t.Name} // effect: {t.Effect}\n  {ops}\n```");
+        }
+
+        foreach (var mem in spec.Memories)
+            Add("memory", mem.Name, "memory", $"```aorg\nmemory {mem.Name} : {mem.Kind} {{ classification: {mem.Classification} }}\n```");
+
+        foreach (var mg in spec.MemoryGroups)
+        {
+            var grants = string.Join(", ", mg.Grants.Select(g => $"{g.Key}: {string.Join(" | ", g.Value)}"));
+            Add("memory_group", mg.Name, "memory_group", $"```aorg\nmemory_group {mg.Name} {{ {grants} }}\n```");
+        }
+
+        foreach (var j in spec.Judges)
+            Add("judge", j.Name, "judge", $"```aorg\njudge {j.Name} // tier={j.DecisionTier}, questions={j.Questions.Count}\n```");
+
+        foreach (var d in spec.Decisions)
+        {
+            var ps = string.Join(", ", d.Params.Select(p => $"{p.Name}: {p.TypeName}"));
+            Add("decision", d.Name, "decision", $"```aorg\ndecision {d.Name}({ps}) -> {d.ReturnType} by {d.HitPolicy}\n```");
+        }
+
+        foreach (var r in spec.Roles)
+            Add("role", r.Name, "role", $"```aorg\nrole {r.Name} {{ sla: {r.SlaDuration ?? "none"}, on_timeout -> {r.TimeoutAction} }}\n```");
+
+        foreach (var ag in spec.Agents)
+        {
+            var summary = $"```aorg\nagent {ag.Name} // tier={ag.ModelTier}, max_turns={ag.MaxTurns}\n// tools: [{string.Join(", ", ag.Tools.Select(t => t.ToolName))}]\n// emits: [{string.Join(", ", ag.Emits.Select(e => $"{e.MsgType}->{string.Join("|", e.Targets)}"))}]\n```";
+            Add("agent", ag.Name, "agent", summary);
+        }
+
+        foreach (var ac in spec.Actors)
+        {
+            var keyNote = ac.KeyBy is not null ? $" keyed_by({ac.KeyBy.Name}: {ac.KeyBy.TypeName})" : "";
+            var summary = $"```aorg\nactor {ac.Name}{keyNote}\n// state fields: {ac.StateFields.Count}, handlers: {ac.Handlers.Count}\n```";
+            Add("actor", ac.Name, "actor", summary);
+        }
+
+        foreach (var sk in spec.SkillDecls)
+            Add("skill", sk.Name, "skill", $"```aorg\nskill {sk.Name} from \"{sk.SourcePath}\"\n```");
+
+        foreach (var ex in spec.ExternFunctions)
+        {
+            var ps = string.Join(", ", ex.Params.Select(p => $"{p.Name}: {p.TypeName}"));
+            Add("fn", ex.Name, "extern fn", $"```aorg\nextern fn {ex.Name}({ps}) -> {ex.ReturnType}\n```");
+        }
+
+        return list;
+    }
+
+    private static (int Line, int Col) FindDeclarationPosition(string[] lines, string keyword, string name)
+    {
+        var pattern = $@"\b{Regex.Escape(keyword)}\s+{Regex.Escape(name)}\b";
+        for (int i = 0; i < lines.Length; i++)
+        {
+            var m = Regex.Match(lines[i], pattern);
+            if (m.Success)
+            {
+                var col = lines[i].IndexOf(name, m.Index + keyword.Length, StringComparison.Ordinal);
+                return (i, Math.Max(0, col));
+            }
+        }
+        return (0, 0);
+    }
+
+    private static int FindBestLineForDiagnostic(string message, string[] lines, List<SymbolLocation> symbols)
+    {
+        foreach (Match m in Regex.Matches(message, @"'([A-Za-z_][A-Za-z0-9_]*)'"))
+        {
+            var sym = symbols.FirstOrDefault(s => s.Name == m.Groups[1].Value);
+            if (sym is not null) return sym.Line;
+        }
+        for (int i = 0; i < lines.Length; i++)
+            if (lines[i].Contains("policy ", StringComparison.Ordinal)) return i;
+        return 0;
+    }
+
+    private static string ExtractWordAt(string text, int line, int character)
+    {
+        var lines = text.Split('\n');
+        if (line < 0 || line >= lines.Length) return "";
+        var row = lines[line].TrimEnd('\r');
+        if (row.Length == 0) return "";
+        int pos = Math.Clamp(character, 0, row.Length - 1);
+        if (!IsIdentChar(row[pos]) && pos > 0 && IsIdentChar(row[pos - 1])) pos--;
+        if (!IsIdentChar(row[pos])) return "";
+        int start = pos, end = pos;
+        while (start > 0 && IsIdentChar(row[start - 1])) start--;
+        while (end + 1 < row.Length && IsIdentChar(row[end + 1])) end++;
+        return row[start..(end + 1)];
+    }
+
+    private static bool IsIdentChar(char c) => char.IsLetterOrDigit(c) || c == '_';
+
+    private static int MapLspSymbolKind(string kind) => kind switch
+    {
+        "enum" => 10,
+        "msg" => 23,
+        "tool" => 11,
+        "memory" => 13,
+        "memory_group" => 3,
+        "judge" or "decision" or "extern fn" => 12,
+        "role" => 8,
+        "agent" or "actor" => 5,
+        _ => 14
+    };
+
+    private static int MapCompletionKind(string kind) => kind switch
+    {
+        "msg" or "enum" => 22,
+        "tool" => 8,
+        "judge" or "decision" or "extern fn" => 3,
+        "agent" or "actor" => 7,
+        _ => 6
+    };
+
+    private static object MakeDiagnostic(int line, int startCol, int endCol, int severity, string code, string message) => new
+    {
+        range = new
+        {
+            start = new { line, character = startCol },
+            end = new { line, character = Math.Max(startCol + 1, endCol) }
+        },
+        severity,
+        code,
+        source = "aorg",
+        message
+    };
+
+    private static string? UriToPath(string uri)
+    {
+        if (Uri.TryCreate(uri, UriKind.Absolute, out var u) && u.IsFile)
+            return u.LocalPath;
+        return null;
+    }
+
+    private const int MaxHeaderBytes = 16 * 1024;
+    private const int MaxContentBytes = 16 * 1024 * 1024;
+
+    private async Task<string?> ReadMessageAsync(CancellationToken ct)
+    {
+        var headerBuf = new List<byte>();
+        var one = new byte[1];
+        while (true)
+        {
+            int n = await input.ReadAsync(one, ct).ConfigureAwait(false);
+            if (n == 0) return null;
+            headerBuf.Add(one[0]);
+            if (headerBuf.Count > MaxHeaderBytes)
+                throw new InvalidDataException("LSP header exceeds maximum allowed size.");
+            int len = headerBuf.Count;
+            if (len >= 4 && headerBuf[len - 4] == '\r' && headerBuf[len - 3] == '\n'
+                         && headerBuf[len - 2] == '\r' && headerBuf[len - 1] == '\n')
+                break;
+        }
+
+        var headerText = Encoding.ASCII.GetString(headerBuf.ToArray());
+        int contentLength = -1;
+        foreach (var line in headerText.Split("\r\n", StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (line.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!int.TryParse(line["Content-Length:".Length..].Trim(), out contentLength))
+                    throw new InvalidDataException("Malformed Content-Length header.");
+            }
+        }
+        if (contentLength <= 0 || contentLength > MaxContentBytes)
+            throw new InvalidDataException($"Invalid Content-Length: {contentLength}");
+
+        var body = new byte[contentLength];
+        int read = 0;
+        while (read < contentLength)
+        {
+            int n = await input.ReadAsync(body.AsMemory(read, contentLength - read), ct).ConfigureAwait(false);
+            if (n == 0) return null;
+            read += n;
+        }
+        return Encoding.UTF8.GetString(body);
+    }
+
+    private Task SendResponseAsync(JsonElement id, object? result, CancellationToken ct)
+        => SendRawAsync(JsonSerializer.Serialize(new { jsonrpc = "2.0", id, result }), ct);
+
+    private Task SendErrorAsync(JsonElement id, int code, string message, CancellationToken ct)
+        => SendRawAsync(JsonSerializer.Serialize(new
+        {
+            jsonrpc = "2.0",
+            id = id.ValueKind == JsonValueKind.Undefined ? (object?)null : id,
+            error = new { code, message }
+        }), ct);
+
+    private Task SendNotificationAsync(string method, object @params, CancellationToken ct)
+        => SendRawAsync(JsonSerializer.Serialize(new { jsonrpc = "2.0", method, @params }), ct);
+
+    private async Task SendRawAsync(string json, CancellationToken ct)
+    {
+        var bytes = Encoding.UTF8.GetBytes(json);
+        var header = Encoding.ASCII.GetBytes($"Content-Length: {bytes.Length}\r\n\r\n");
+        await _writeLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await output.WriteAsync(header, ct).ConfigureAwait(false);
+            await output.WriteAsync(bytes, ct).ConfigureAwait(false);
+            await output.FlushAsync(ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+}
