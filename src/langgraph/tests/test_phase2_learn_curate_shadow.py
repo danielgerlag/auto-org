@@ -183,7 +183,7 @@ sample_rate = 1.0
 
 def test_viz_ui_html_stays_synced_with_dotnet_ui_html() -> None:
     dotnet_ui = (REPO_ROOT / "src/core/AutoOrg.Visualizer/ui.html").read_bytes()
-    python_ui = (REPO_ROOT / "src/langgraph/autoorg/viz_ui.html").read_bytes()
+    python_ui = (REPO_ROOT / "src/python/autoorg-core/autoorg_core/viz_ui.html").read_bytes()
     assert dotnet_ui == python_ui
 
 

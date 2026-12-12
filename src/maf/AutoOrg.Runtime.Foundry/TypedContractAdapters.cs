@@ -5,11 +5,6 @@ using Microsoft.Extensions.AI;
 
 namespace AutoOrg.Runtime.Foundry;
 
-public interface IOrgExternDispatcher
-{
-    Task<object?> InvokeAsync(string externName, OrgCallContext ctx, IReadOnlyDictionary<string, object?> args, CancellationToken ct = default);
-}
-
 /// <summary>
 /// Attenuated capability handle passed to Plane 3 `external_impl` custom agents.
 /// Exposes ONLY the agent's declared tools, memory read/propose context, and typed emit capabilities.

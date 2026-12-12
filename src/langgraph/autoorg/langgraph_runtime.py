@@ -12,7 +12,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.store.memory import InMemoryStore
 from langgraph.types import interrupt
 
-from .kernel import ActorInstanceState, OrgEnvelope, PythonOrgStepKernel
+from autoorg_core.kernel import ActorInstanceState, OrgEnvelope, PythonOrgStepKernel
 
 
 class CapabilityStoreProxy:

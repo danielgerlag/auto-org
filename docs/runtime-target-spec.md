@@ -161,19 +161,24 @@ Shadow evaluation (`[shadow]`) must clone pre-turn actor state, reuse recorded `
 
 ## 8. Blueprint: implementing a Google ADK target (`autoorg-adk`)
 
-If you are building a Python **Google ADK** target (`src/adk/autoorg_adk/`), you do **not** need to rewrite the step kernel, bindings loader, memory brokers, or shadow/learn engines. Reuse the pure runtime core from `autoorg` and replace only the agent/session/runner plane:
+Both language ecosystems already ship framework-agnostic runtime foundations with zero LLM-framework dependencies:
+
+- **Python (`autoorg-core`, under `src/python/autoorg-core/`):** pure Python 3.11+ stdlib package (`import autoorg_core`) with zero mandatory dependencies. Future Python targets depend on `autoorg-core` and never pull in `langgraph`, `openai`, or `azure-identity`.
+- **.NET 10 (`AutoOrg.Core` + `AutoOrg.Runtime`, under `src/core/`):** zero MAF, Foundry, Copilot SDK, OpenAI, or Azure dependencies. Companion persistence (`AutoOrg.Persistence.*`), telemetry (`AutoOrg.Telemetry.Otlp`), and Orleans (`AutoOrg.Runtime.Orleans`) depend only on `AutoOrg.Core` and `AutoOrg.Runtime`.
+
+If you are building a Python **Google ADK** target (`src/adk/autoorg_adk/`), install `autoorg-core` + `google-adk` and replace only the agent/session/runner plane:
 
 | `auto-org` concept | Recommended Google ADK mapping |
 | :--- | :--- |
-| Plane 1 `OrgStepKernel` + `OrgBundle` verification | Reuse `autoorg.PythonOrgStepKernel` and `autoorg.verify_bundle_integrity` directly (zero reimplementation). |
-| `actor` state + outbox durability | Reuse `autoorg.ActorStateStore` (or wrap ADK `SessionService` state scoped per `(actor, key)` with two-phase outbox persistence). |
+| Plane 1 `OrgStepKernel` + `OrgBundle` verification | Reuse `autoorg_core.PythonOrgStepKernel` and `autoorg_core.verify_bundle_integrity` directly (zero reimplementation). |
+| `actor` state + outbox durability | Reuse `autoorg_core.ActorStateStore` (or wrap ADK `SessionService` state scoped per `(actor, key)` with two-phase outbox persistence). |
 | `agent` declaration (`directive`, `model`, `tools`) | Instantiate `google.adk.agents.LlmAgent(name=ag["name"], model=tier_model, instruction=directive, tools=jailed_tools)`. |
-| Capability jail (`agent.tools`, `agent.emits`, `memory_groups`) | Wrap each allowed tool op, emit route (`emit_<MsgType>`), memory read/propose, and `escalate` as `google.adk.tools.FunctionTool` callables enforcing `ScopedMemoryBroker` and `allowed_routes`. |
+| Capability jail (`agent.tools`, `agent.emits`, `memory_groups`) | Wrap each allowed tool op, emit route (`emit_<MsgType>`), memory read/propose, and `escalate` as `google.adk.tools.FunctionTool` callables enforcing `autoorg_core.ScopedMemoryBroker` and `allowed_routes`. |
 | `thread_by` conversation threads | Bind to ADK `BaseSessionService` (`InMemorySessionService` / `DatabaseSessionService` / `VertexAiSessionService`) keyed by `(app_name=org_name, user_id=agent_name, session_id=thread_key)`. |
 | `max_turns` / `max_tokens` budgets | Enforce via ADK `before_model_callback` / `after_model_callback` hooks; abort with escalation when exceeded. |
 | `judge` (System-1) | Lightweight Gemini structured-output call (`response_mime_type="application/json"`) with fail-closed `SAFETY` finish-reason handling. |
-| Human `request_approval` | ADK long-running `FunctionTool` / `ToolConfirmation` or `autoorg.WebhookApprovalBroker` (Slack/Teams/Webhook). |
-| OTel + Replay + Shadow + Learn + Visualizer | Reuse `autoorg.OrgTelemetry`, `JsonlReplayRecorder`, `ShadowEvaluationRunner`, `optimize_tunables`, and `AutoOrgVisualizerServer` directly. |
+| Human `request_approval` | ADK long-running `FunctionTool` / `ToolConfirmation` or `autoorg_core.WebhookApprovalBroker` (Slack/Teams/Webhook). |
+| OTel + Replay + Shadow + Learn + Visualizer | Reuse `autoorg_core.OrgTelemetry`, `JsonlReplayRecorder`, `ShadowEvaluationRunner`, `optimize_tunables`, and `AutoOrgVisualizerServer` directly. |
 
 ---
 

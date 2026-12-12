@@ -7,7 +7,7 @@ description: Running verified OrgBundles natively on .NET 10 (Foundry + Orleans)
 
 A single verified `OrgBundle` (`*.orgir.json`) and a declarative `bindings/aorg.<env>.toml` file run natively on both .NET and Python with no rewritten org logic.
 
-Building a new execution target such as Google ADK, Temporal, or TypeScript Durable Objects? Follow the normative [Runtime target implementation specification](/runtime-target-spec) and its 9-point certification checklist.
+Building a new execution target such as Google ADK, Temporal, or TypeScript Durable Objects? Reuse the zero-framework core packages (`AutoOrg.Core` + `AutoOrg.Runtime` in .NET, or `autoorg-core` in Python) and follow the normative [Runtime target implementation specification](/runtime-target-spec) and its 9-point certification checklist.
 
 ---
 

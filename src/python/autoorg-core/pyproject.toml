@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "autoorg-core"
+version = "0.1.0a1"
+description = "Framework-agnostic Plane 1 Python Sans-I/O OrgStepKernel, bundle verifier, memory/actor/thread stores, ingress/approvals, OTel/replay, learn, shadow, and visualizer for auto-org (.aorg)"
+readme = "README.md"
+license = "MIT"
+authors = [{ name = "Daniel Gerlag" }]
+requires-python = ">=3.11"
+dependencies = []
+
+[project.urls]
+Homepage = "https://danielgerlag.github.io/auto-org/"
+Documentation = "https://danielgerlag.github.io/auto-org/runtime-target-spec"
+Repository = "https://github.com/danielgerlag/auto-org"
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0", "build>=1.2", "twine>=5.0"]
+z3 = ["z3-solver>=4.12"]
+postgres = ["psycopg[binary]>=3.2"]
+azure = ["azure-storage-blob>=12.23", "azure-data-tables>=12.5"]
+cosmos = ["azure-cosmos>=4.7"]
+otel = ["opentelemetry-api>=1.27", "opentelemetry-sdk>=1.27", "opentelemetry-exporter-otlp-proto-http>=1.27"]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["autoorg_core*"]
+
+[tool.setuptools.package-data]
+autoorg_core = ["viz_ui.html"]

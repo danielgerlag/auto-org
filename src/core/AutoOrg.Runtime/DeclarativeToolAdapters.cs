@@ -240,7 +240,7 @@ public sealed class McpToolAdapter(string toolName, ToolBindingEntry binding, st
         return sb.ToString();
     }
 
-    internal static string ResolveWorkingDir(string? cwd, string? baseDirectory)
+    public static string ResolveWorkingDir(string? cwd, string? baseDirectory)
     {
         if (string.IsNullOrWhiteSpace(cwd)) return baseDirectory ?? Directory.GetCurrentDirectory();
         var full = Path.IsPathRooted(cwd) ? cwd : Path.GetFullPath(Path.Combine(baseDirectory ?? Directory.GetCurrentDirectory(), cwd));
@@ -248,7 +248,7 @@ public sealed class McpToolAdapter(string toolName, ToolBindingEntry binding, st
         return full;
     }
 
-    internal static string ExpandPathTokens(string token, string? baseDirectory)
+    public static string ExpandPathTokens(string token, string? baseDirectory)
         => string.IsNullOrWhiteSpace(baseDirectory) ? token : token.Replace("${BINDINGS_DIR}", baseDirectory, StringComparison.Ordinal);
 
     private void DisposeStdio()

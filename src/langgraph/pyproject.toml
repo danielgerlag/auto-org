@@ -5,14 +5,14 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "autoorg-langgraph"
 version = "0.1.0a1"
-description = "Plane 1 Python Sans-I/O OrgStepKernel, LangGraph Materializer, Deep Agents harness, and Z3 Verifier for auto-org (.aorg) OrgBundles"
+description = "LangGraph Materializer, Foundry Agent/Judge Drivers, and Deep Agents harness built on autoorg-core for auto-org (.aorg) OrgBundles"
 readme = "README.md"
 license = "MIT"
 authors = [{ name = "Daniel Gerlag" }]
 requires-python = ">=3.11"
 dependencies = [
+    "autoorg-core>=0.1.0a1",
     "langgraph>=0.2",
-    "z3-solver>=4.12",
     "openai>=1.60",
     "azure-identity>=1.19",
 ]
@@ -23,17 +23,15 @@ Documentation = "https://danielgerlag.github.io/auto-org/langgraph-guide"
 Repository = "https://github.com/danielgerlag/auto-org"
 
 [project.optional-dependencies]
-dev = ["pytest>=8.0", "build>=1.2", "twine>=5.0"]
+dev = ["pytest>=8.0", "build>=1.2", "twine>=5.0", "z3-solver>=4.12"]
+z3 = ["autoorg-core[z3]"]
 deepagents = ["deepagents>=0.7", "langchain-openai>=0.3"]
 sqlite = ["langgraph-checkpoint-sqlite>=2.0"]
-postgres = ["psycopg[binary]>=3.2", "langgraph-checkpoint-postgres>=2.0"]
-azure = ["azure-storage-blob>=12.23", "azure-data-tables>=12.5"]
-cosmos = ["azure-cosmos>=4.7"]
-otel = ["opentelemetry-api>=1.27", "opentelemetry-sdk>=1.27", "opentelemetry-exporter-otlp-proto-http>=1.27"]
+postgres = ["autoorg-core[postgres]", "langgraph-checkpoint-postgres>=2.0"]
+azure = ["autoorg-core[azure]"]
+cosmos = ["autoorg-core[cosmos]"]
+otel = ["autoorg-core[otel]"]
 
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["autoorg*"]
-
-[tool.setuptools.package-data]
-autoorg = ["viz_ui.html"]

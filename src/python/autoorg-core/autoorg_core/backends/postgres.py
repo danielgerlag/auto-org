@@ -1,0 +1,501 @@
+"""PostgreSQL and pgvector persistence backends for `autoorg-langgraph` (`[postgres]` extra)."""
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+import hashlib
+import json
+import math
+import re
+import uuid
+from typing import Any, Callable
+
+from ..actor_store import ActorStateStore, PersistedActorEntry, _deserialize_entry, _serialize_state
+from ..kernel import ActorInstanceState
+from ..memory_backends import MemoryBackendBase
+
+
+def _import_psycopg():
+    try:
+        import psycopg  # type: ignore[import-not-found]
+        return psycopg
+    except ImportError as exc:
+        raise ImportError("PostgreSQL backend requires [postgres] extra: pip install 'autoorg-langgraph[postgres]'") from exc
+
+
+def _deterministic_local_vector(text: str, dims: int) -> list[float]:
+    v = [0.0] * dims
+    for tok in re.findall(r"[a-z0-9]+", text.lower()):
+        idx = int.from_bytes(hashlib.sha256(tok.encode("utf-8")).digest()[:4], "little") % dims
+        v[idx] += 1.0
+    norm = math.sqrt(sum(x * x for x in v))
+    if norm > 0:
+        return [x / norm for x in v]
+    v[0] = 1.0
+    return v
+
+
+def _fmt_vec(vec: list[float]) -> str:
+    return "[" + ",".join(f"{x:.7g}" for x in vec) + "]"
+
+
+class PostgresActorStateStore(ActorStateStore):
+    def __init__(self, connection_string: str) -> None:
+        self._psycopg = _import_psycopg()
+        self._conn_str = connection_string
+        with self._psycopg.connect(self._conn_str, autocommit=True) as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS autoorg_actors (
+                    actor_name TEXT NOT NULL,
+                    actor_key TEXT NOT NULL,
+                    payload_json JSONB NOT NULL,
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    PRIMARY KEY (actor_name, actor_key)
+                )
+                """
+            )
+
+    def load_all(self) -> list[PersistedActorEntry]:
+        with self._psycopg.connect(self._conn_str) as conn:
+            rows = conn.execute("SELECT payload_json::text FROM autoorg_actors").fetchall()
+        return [_deserialize_entry(json.loads(raw_json)) for (raw_json,) in rows]
+
+    def save(
+        self,
+        actor_name: str,
+        key: str,
+        state: ActorInstanceState,
+        pending_outbox: list[dict[str, Any]],
+        correlation_id: str,
+    ) -> None:
+        payload = json.dumps({
+            "actor_name": actor_name,
+            "key": key,
+            "correlation_id": correlation_id,
+            "state": _serialize_state(state),
+            "pending_outbox": pending_outbox,
+        })
+        with self._psycopg.connect(self._conn_str, autocommit=True) as conn:
+            conn.execute(
+                """
+                INSERT INTO autoorg_actors (actor_name, actor_key, payload_json, updated_at)
+                VALUES (%s, %s, %s::jsonb, NOW())
+                ON CONFLICT (actor_name, actor_key) DO UPDATE SET
+                    payload_json = EXCLUDED.payload_json,
+                    updated_at = NOW()
+                """,
+                (actor_name, key, payload),
+            )
+
+
+class PostgresThreadStore:
+    def __init__(self, connection_string: str, ttl_hours: float | None = None) -> None:
+        self._psycopg = _import_psycopg()
+        self._conn_str = connection_string
+        self._ttl = timedelta(hours=ttl_hours) if ttl_hours else None
+        self.backend_description = f"postgres (ttl={ttl_hours}h)" if ttl_hours else "postgres"
+        with self._psycopg.connect(self._conn_str, autocommit=True) as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS autoorg_threads (
+                    agent_name TEXT NOT NULL,
+                    thread_key TEXT NOT NULL,
+                    session_json JSONB NOT NULL,
+                    saved_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    PRIMARY KEY (agent_name, thread_key)
+                )
+                """
+            )
+
+    def load(self, agent_name: str, thread_key: str) -> list[dict[str, Any]] | None:
+        with self._psycopg.connect(self._conn_str, autocommit=True) as conn:
+            row = conn.execute(
+                "SELECT session_json::text, saved_at FROM autoorg_threads WHERE agent_name = %s AND thread_key = %s",
+                (agent_name, thread_key),
+            ).fetchone()
+            if not row:
+                return None
+            raw_json, saved_at = row
+            if self._ttl is not None and (datetime.now(timezone.utc) - saved_at) > self._ttl:
+                conn.execute("DELETE FROM autoorg_threads WHERE agent_name = %s AND thread_key = %s", (agent_name, thread_key))
+                return None
+            parsed = json.loads(raw_json)
+            return parsed["history"] if isinstance(parsed, dict) and "history" in parsed else parsed
+
+    def save(self, agent_name: str, thread_key: str, history: list[dict[str, Any]]) -> None:
+        payload = json.dumps({"history": history})
+        with self._psycopg.connect(self._conn_str, autocommit=True) as conn:
+            conn.execute(
+                """
+                INSERT INTO autoorg_threads (agent_name, thread_key, session_json, saved_at)
+                VALUES (%s, %s, %s::jsonb, NOW())
+                ON CONFLICT (agent_name, thread_key) DO UPDATE SET
+                    session_json = EXCLUDED.session_json,
+                    saved_at = NOW()
+                """,
+                (agent_name, thread_key, payload),
+            )
+
+    def delete(self, agent_name: str, thread_key: str) -> None:
+        with self._psycopg.connect(self._conn_str, autocommit=True) as conn:
+            conn.execute(
+                "DELETE FROM autoorg_threads WHERE agent_name = %s AND thread_key = %s",
+                (agent_name, thread_key),
+            )
+
+    def list_keys(self, agent_name: str) -> list[str]:
+        now = datetime.now(timezone.utc)
+        with self._psycopg.connect(self._conn_str) as conn:
+            rows = conn.execute(
+                "SELECT thread_key, saved_at FROM autoorg_threads WHERE agent_name = %s ORDER BY thread_key",
+                (agent_name,),
+            ).fetchall()
+        return [k for k, ts in rows if self._ttl is None or (now - ts) <= self._ttl]
+
+
+class PostgresKvMemoryBackend(MemoryBackendBase):
+    def __init__(self, store_name: str, kind: str, connection_string: str) -> None:
+        self._psycopg = _import_psycopg()
+        self._conn_str = connection_string
+        self.store_name = store_name
+        self.kind = kind
+        self.backend_description = f"postgres_kv ({store_name})"
+        with self._psycopg.connect(self._conn_str, autocommit=True) as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS autoorg_memory_kv (
+                    store_name TEXT NOT NULL,
+                    entry_key TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    author TEXT NOT NULL,
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    PRIMARY KEY (store_name, entry_key)
+                );
+                CREATE TABLE IF NOT EXISTS autoorg_memory_staged (
+                    id BIGSERIAL PRIMARY KEY,
+                    store_name TEXT NOT NULL,
+                    author TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                );
+                """
+            )
+
+    def read_all(self) -> list[str]:
+        with self._psycopg.connect(self._conn_str) as conn:
+            rows = conn.execute(
+                "SELECT entry_key, content FROM autoorg_memory_kv WHERE store_name = %s ORDER BY entry_key",
+                (self.store_name,),
+            ).fetchall()
+        return [f"{k}={c}" if self.kind == "Kv" else c for k, c in rows]
+
+    def write_or_append(self, key: str | None, content: str, author: str) -> None:
+        ek = key if key else uuid.uuid4().hex
+        with self._psycopg.connect(self._conn_str, autocommit=True) as conn:
+            conn.execute(
+                """
+                INSERT INTO autoorg_memory_kv (store_name, entry_key, content, author, updated_at)
+                VALUES (%s, %s, %s, %s, NOW())
+                ON CONFLICT (store_name, entry_key) DO UPDATE SET
+                    content = EXCLUDED.content, author = EXCLUDED.author, updated_at = NOW()
+                """,
+                (self.store_name, ek, content, author),
+            )
+
+    def propose(self, content: str, author: str) -> None:
+        with self._psycopg.connect(self._conn_str, autocommit=True) as conn:
+            conn.execute(
+                "INSERT INTO autoorg_memory_staged (store_name, author, content) VALUES (%s, %s, %s)",
+                (self.store_name, author, content),
+            )
+
+    def peek_staged(self) -> list[tuple[str, str]]:
+        with self._psycopg.connect(self._conn_str) as conn:
+            rows = conn.execute(
+                "SELECT author, content FROM autoorg_memory_staged WHERE store_name = %s ORDER BY id",
+                (self.store_name,),
+            ).fetchall()
+        return [(a, c) for a, c in rows]
+
+    def clear_staged(self) -> None:
+        with self._psycopg.connect(self._conn_str, autocommit=True) as conn:
+            conn.execute("DELETE FROM autoorg_memory_staged WHERE store_name = %s", (self.store_name,))
+
+    def curate_staged(self, pred: Callable[[str], bool] | None = None) -> int:
+        with self._psycopg.connect(self._conn_str) as conn:
+            rows = conn.execute(
+                "SELECT id, author, content FROM autoorg_memory_staged WHERE store_name = %s ORDER BY id",
+                (self.store_name,),
+            ).fetchall()
+        n = 0
+        for row_id, author, entry in rows:
+            if pred is None or pred(entry):
+                self.write_or_append(None, entry, author)
+                n += 1
+            with self._psycopg.connect(self._conn_str, autocommit=True) as conn:
+                conn.execute("DELETE FROM autoorg_memory_staged WHERE id = %s", (row_id,))
+        return n
+
+    def curate_staged_at_index(self, index: int, promote: bool) -> int:
+        if index < 0:
+            return 0
+        with self._psycopg.connect(self._conn_str) as conn:
+            conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"curate:{self.store_name}",))
+            row = conn.execute(
+                "SELECT id, author, content FROM autoorg_memory_staged WHERE store_name = %s ORDER BY id OFFSET %s LIMIT 1",
+                (self.store_name, index),
+            ).fetchone()
+            if row is None:
+                return 0
+            row_id, author, entry = row
+            if promote:
+                conn.execute(
+                    """
+                    INSERT INTO autoorg_memory_kv (store_name, entry_key, content, author, updated_at)
+                    VALUES (%s, %s, %s, %s, NOW())
+                    ON CONFLICT (store_name, entry_key) DO UPDATE SET
+                        content = EXCLUDED.content, author = EXCLUDED.author, updated_at = NOW()
+                    """,
+                    (self.store_name, f"curated_{uuid.uuid4().hex}", entry, author),
+                )
+            conn.execute("DELETE FROM autoorg_memory_staged WHERE id = %s", (row_id,))
+            conn.commit()
+        return 1 if promote else 0
+
+    def curate_matching_staged(self, entry: str, curator: str) -> int:
+        if entry == "*":
+            return self.curate_staged()
+        with self._psycopg.connect(self._conn_str) as conn:
+            conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"curate:{self.store_name}",))
+            row = conn.execute(
+                "SELECT id, author FROM autoorg_memory_staged WHERE store_name = %s AND content = %s ORDER BY id LIMIT 1",
+                (self.store_name, entry),
+            ).fetchone()
+            author = row[1] if row is not None else curator
+            conn.execute(
+                """
+                INSERT INTO autoorg_memory_kv (store_name, entry_key, content, author, updated_at)
+                VALUES (%s, %s, %s, %s, NOW())
+                ON CONFLICT (store_name, entry_key) DO UPDATE SET
+                    content = EXCLUDED.content, author = EXCLUDED.author, updated_at = NOW()
+                """,
+                (self.store_name, f"curated_{uuid.uuid4().hex}", entry, author),
+            )
+            if row is not None:
+                conn.execute("DELETE FROM autoorg_memory_staged WHERE id = %s", (row[0],))
+            conn.commit()
+        return 1
+
+
+class PostgresPgVectorMemoryBackend(MemoryBackendBase):
+    def __init__(
+        self,
+        store_name: str,
+        connection_string: str,
+        embed_fn: Callable[[str], list[float] | None] | None = None,
+        dimensions: int = 1536,
+    ) -> None:
+        self._psycopg = _import_psycopg()
+        self._conn_str = connection_string
+        self._embed_fn = embed_fn
+        self._dims = dimensions
+        self.store_name = store_name
+        self.kind = "Semantic"
+        self.backend_description = f"postgres_pgvector ({store_name}, dims={dimensions})"
+        with self._psycopg.connect(self._conn_str, autocommit=True) as conn:
+            conn.execute("CREATE EXTENSION IF NOT EXISTS vector")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS autoorg_memory_vectors (
+                    id BIGSERIAL PRIMARY KEY,
+                    store_name TEXT NOT NULL,
+                    entry_key TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    author TEXT NOT NULL,
+                    embedding vector,
+                    UNIQUE (store_name, content)
+                );
+                CREATE TABLE IF NOT EXISTS autoorg_memory_staged (
+                    id BIGSERIAL PRIMARY KEY,
+                    store_name TEXT NOT NULL,
+                    author TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                );
+                """
+            )
+
+    def _embed(self, text: str) -> list[float]:
+        if self._embed_fn is not None:
+            vec = self._embed_fn(text)
+            if vec is not None:
+                return vec
+        return _deterministic_local_vector(text, self._dims)
+
+    def read_all(self) -> list[str]:
+        with self._psycopg.connect(self._conn_str) as conn:
+            rows = conn.execute(
+                "SELECT content FROM autoorg_memory_vectors WHERE store_name = %s ORDER BY id",
+                (self.store_name,),
+            ).fetchall()
+        return [r[0] for r in rows]
+
+    def query(self, query_text: str, top_k: int = 5) -> list[str]:
+        vlit = _fmt_vec(self._embed(query_text))
+        with self._psycopg.connect(self._conn_str) as conn:
+            rows = conn.execute(
+                "SELECT content FROM autoorg_memory_vectors WHERE store_name = %s ORDER BY embedding <=> %s::vector LIMIT %s",
+                (self.store_name, vlit, top_k),
+            ).fetchall()
+        return [r[0] for r in rows]
+
+    def write_or_append(self, key: str | None, content: str, author: str) -> None:
+        vlit = _fmt_vec(self._embed(content))
+        ek = key if key else uuid.uuid4().hex
+        with self._psycopg.connect(self._conn_str, autocommit=True) as conn:
+            conn.execute(
+                """
+                INSERT INTO autoorg_memory_vectors (store_name, entry_key, content, author, embedding)
+                VALUES (%s, %s, %s, %s, %s::vector)
+                ON CONFLICT (store_name, content) DO NOTHING
+                """,
+                (self.store_name, ek, content, author, vlit),
+            )
+
+    def propose(self, content: str, author: str) -> None:
+        with self._psycopg.connect(self._conn_str, autocommit=True) as conn:
+            conn.execute(
+                "INSERT INTO autoorg_memory_staged (store_name, author, content) VALUES (%s, %s, %s)",
+                (self.store_name, author, content),
+            )
+
+    def peek_staged(self) -> list[tuple[str, str]]:
+        with self._psycopg.connect(self._conn_str) as conn:
+            rows = conn.execute(
+                "SELECT author, content FROM autoorg_memory_staged WHERE store_name = %s ORDER BY id",
+                (self.store_name,),
+            ).fetchall()
+        return [(a, c) for a, c in rows]
+
+    def clear_staged(self) -> None:
+        with self._psycopg.connect(self._conn_str, autocommit=True) as conn:
+            conn.execute("DELETE FROM autoorg_memory_staged WHERE store_name = %s", (self.store_name,))
+
+    def curate_staged(self, pred: Callable[[str], bool] | None = None) -> int:
+        with self._psycopg.connect(self._conn_str) as conn:
+            rows = conn.execute(
+                "SELECT id, author, content FROM autoorg_memory_staged WHERE store_name = %s ORDER BY id",
+                (self.store_name,),
+            ).fetchall()
+        n = 0
+        for row_id, author, entry in rows:
+            if pred is None or pred(entry):
+                self.write_or_append(None, entry, author)
+                n += 1
+            with self._psycopg.connect(self._conn_str, autocommit=True) as conn:
+                conn.execute("DELETE FROM autoorg_memory_staged WHERE id = %s", (row_id,))
+        return n
+
+    def curate_staged_at_index(self, index: int, promote: bool) -> int:
+        if index < 0:
+            return 0
+        with self._psycopg.connect(self._conn_str) as conn:
+            row = conn.execute(
+                "SELECT id, author, content FROM autoorg_memory_staged WHERE store_name = %s ORDER BY id OFFSET %s LIMIT 1",
+                (self.store_name, index),
+            ).fetchone()
+        if row is None:
+            return 0
+        row_id, author, entry = row
+        if promote:
+            self.write_or_append(None, entry, author)
+        with self._psycopg.connect(self._conn_str, autocommit=True) as conn:
+            conn.execute("DELETE FROM autoorg_memory_staged WHERE id = %s", (row_id,))
+        return 1 if promote else 0
+
+    def curate_matching_staged(self, entry: str, curator: str) -> int:
+        if entry == "*":
+            return self.curate_staged()
+        with self._psycopg.connect(self._conn_str) as conn:
+            row = conn.execute(
+                "SELECT id, author FROM autoorg_memory_staged WHERE store_name = %s AND content = %s ORDER BY id LIMIT 1",
+                (self.store_name, entry),
+            ).fetchone()
+        self.write_or_append(None, entry, row[1] if row is not None else curator)
+        if row is not None:
+            with self._psycopg.connect(self._conn_str, autocommit=True) as conn:
+                conn.execute("DELETE FROM autoorg_memory_staged WHERE id = %s", (row[0],))
+        return 1
+
+
+class PostgresHashLogMemoryBackend(MemoryBackendBase):
+    def __init__(self, store_name: str, connection_string: str) -> None:
+        self._psycopg = _import_psycopg()
+        self._conn_str = connection_string
+        self.store_name = store_name
+        self.kind = "Log"
+        self.backend_description = f"postgres_log ({store_name})"
+        with self._psycopg.connect(self._conn_str, autocommit=True) as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS autoorg_audit_log (
+                    id BIGSERIAL PRIMARY KEY,
+                    store_name TEXT NOT NULL,
+                    author TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    prev_hash TEXT NOT NULL,
+                    entry_hash TEXT NOT NULL,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                )
+                """
+            )
+
+    def read_all(self) -> list[str]:
+        with self._psycopg.connect(self._conn_str) as conn:
+            rows = conn.execute(
+                "SELECT content FROM autoorg_audit_log WHERE store_name = %s ORDER BY id",
+                (self.store_name,),
+            ).fetchall()
+        return [r[0] for r in rows]
+
+    def write_or_append(self, key: str | None, content: str, author: str) -> None:
+        with self._psycopg.connect(self._conn_str) as conn:
+            conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (self.store_name,))
+            row = conn.execute(
+                "SELECT entry_hash FROM autoorg_audit_log WHERE store_name = %s ORDER BY id DESC LIMIT 1",
+                (self.store_name,),
+            ).fetchone()
+            prev = row[0] if row else "GENESIS"
+            h = hashlib.sha256(f"{prev}|{author}|{content}".encode("utf-8")).hexdigest()
+            conn.execute(
+                "INSERT INTO autoorg_audit_log (store_name, author, content, prev_hash, entry_hash) VALUES (%s, %s, %s, %s, %s)",
+                (self.store_name, author, content, prev, h),
+            )
+            conn.commit()
+
+    def verify_hash_chain(self) -> bool:
+        with self._psycopg.connect(self._conn_str) as conn:
+            rows = conn.execute(
+                "SELECT author, content, prev_hash, entry_hash FROM autoorg_audit_log WHERE store_name = %s ORDER BY id",
+                (self.store_name,),
+            ).fetchall()
+        expected = "GENESIS"
+        for author, content, prev, h in rows:
+            if prev != expected:
+                return False
+            if h != hashlib.sha256(f"{prev}|{author}|{content}".encode("utf-8")).hexdigest():
+                return False
+            expected = h
+        return True
+
+    def propose(self, content: str, author: str) -> None:
+        self.write_or_append(None, content, author)
+
+    def peek_staged(self) -> list[tuple[str, str]]:
+        return []
+
+    def clear_staged(self) -> None:
+        pass
+
+    def curate_staged(self, pred: Callable[[str], bool] | None = None) -> int:
+        return 0

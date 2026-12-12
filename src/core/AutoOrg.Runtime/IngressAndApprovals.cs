@@ -316,7 +316,7 @@ public sealed class WebhookHumanApprovalBroker : IHumanApprovalHandler, IDisposa
 /// </summary>
 public sealed class WebhookEgressDispatcher : IDisposable
 {
-    private readonly OrgFabricEngine _engine;
+    private readonly IOrgIngressEngine _engine;
     private readonly string _egressUrl;
     private readonly string? _hmacSecret;
     private readonly int _maxRetries;
@@ -324,7 +324,7 @@ public sealed class WebhookEgressDispatcher : IDisposable
     private readonly ConcurrentDictionary<long, Task> _inflight = new();
     private long _seq;
 
-    public WebhookEgressDispatcher(OrgFabricEngine engine, string egressUrl, string? hmacSecret = null, int maxRetries = 3)
+    public WebhookEgressDispatcher(IOrgIngressEngine engine, string egressUrl, string? hmacSecret = null, int maxRetries = 3)
     {
         _engine = engine;
         _egressUrl = egressUrl;
@@ -398,7 +398,7 @@ public sealed class OrgHttpIngressHost : IAsyncDisposable
 {
     public const int MaxBodyBytes = 1024 * 1024; // 1 MiB
 
-    private readonly OrgFabricEngine _engine;
+    private readonly IOrgIngressEngine _engine;
     private readonly WebhookHumanApprovalBroker? _approvalBroker;
     private readonly string? _ingressHmacSecret;
     private readonly HashSet<string> _internalPrincipals;
@@ -410,7 +410,7 @@ public sealed class OrgHttpIngressHost : IAsyncDisposable
     public string BaseUrl { get; }
 
     public OrgHttpIngressHost(
-        OrgFabricEngine engine,
+        IOrgIngressEngine engine,
         int port,
         string? ingressHmacSecret = null,
         WebhookHumanApprovalBroker? approvalBroker = null,

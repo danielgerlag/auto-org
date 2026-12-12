@@ -2,7 +2,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\core\AutoOrg.Core\AutoOrg.Core.csproj" />
-    <ProjectReference Include="..\AutoOrg.Runtime.Foundry\AutoOrg.Runtime.Foundry.csproj" />
+    <ProjectReference Include="..\..\core\AutoOrg.Runtime\AutoOrg.Runtime.csproj" />
   </ItemGroup>
 
   <ItemGroup>
@@ -16,7 +16,6 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <Description>Generic Microsoft Orleans Virtual Grain runtime with durable two-phase outbox and SLA reminders for auto-org (.aorg).</Description>
-    <CopilotSkipCliDownload>true</CopilotSkipCliDownload>
   </PropertyGroup>
 
 </Project>

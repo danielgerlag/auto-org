@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <ItemGroup>
+    <ProjectReference Include="..\AutoOrg.Core\AutoOrg.Core.csproj" />
+  </ItemGroup>
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <Description>Framework-agnostic .NET 10 runtime primitives for auto-org (.aorg): actor/thread/memory stores, quarantine curation, declarative CLI/MCP tools, HTTP ingress &amp; signed approval brokers, W3C OpenTelemetry &amp; replay, and shadow evaluation.</Description>
+  </PropertyGroup>
+
+</Project>

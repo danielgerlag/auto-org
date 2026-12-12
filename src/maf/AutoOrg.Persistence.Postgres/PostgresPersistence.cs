@@ -5,7 +5,6 @@ using System.Text.Json;
 using AutoOrg.Core;
 using AutoOrg.Runtime.Foundry;
 using Npgsql;
-using OpenAI;
 
 namespace AutoOrg.Persistence.Postgres;
 
@@ -19,10 +18,10 @@ public static class PostgresPersistence
         MemoryBackendFactory.Register("postgres_log", (storeName, _, binding, _, _) =>
             new PostgresHashLogMemoryBackend(storeName, RequireConn(binding.Options, "postgres_log")));
 
-        MemoryBackendFactory.Register("postgres_pgvector", (storeName, _, binding, _, openAi) =>
+        MemoryBackendFactory.Register("postgres_pgvector", (storeName, _, binding, _, embedder) =>
         {
             var dims = binding.Options is not null && binding.Options.TryGetValue("dimensions", out var ds) && int.TryParse(ds, out var d) ? d : 1536;
-            return new PostgresPgVectorMemoryBackend(storeName, RequireConn(binding.Options, "postgres_pgvector"), openAi, binding.Deployment, dims);
+            return new PostgresPgVectorMemoryBackend(storeName, RequireConn(binding.Options, "postgres_pgvector"), embedder, binding.Deployment, dims);
         });
 
         ActorStateStoreFactory.Register("postgres", (binding, _) =>
@@ -365,7 +364,7 @@ public sealed class PostgresHashLogMemoryBackend : IMemoryStoreBackend
 public sealed class PostgresPgVectorMemoryBackend : IMemoryStoreBackend
 {
     private readonly string _connStr;
-    private readonly OpenAIClient? _openAiClient;
+    private readonly Func<string, string, float[]?>? _embedder;
     private readonly string? _deployment;
     private readonly int _dims;
 
@@ -373,11 +372,11 @@ public sealed class PostgresPgVectorMemoryBackend : IMemoryStoreBackend
     public MemoryKind Kind => MemoryKind.Semantic;
     public string BackendDescription => $"postgres_pgvector ({StoreName}, dims={_dims})";
 
-    public PostgresPgVectorMemoryBackend(string storeName, string connectionString, OpenAIClient? openAiClient = null, string? deployment = null, int dimensions = 1536)
+    public PostgresPgVectorMemoryBackend(string storeName, string connectionString, Func<string, string, float[]?>? embedder = null, string? deployment = null, int dimensions = 1536)
     {
         StoreName = storeName;
         _connStr = connectionString;
-        _openAiClient = openAiClient;
+        _embedder = embedder;
         _deployment = deployment;
         _dims = dimensions;
         EnsureSchema();
@@ -572,10 +571,10 @@ public sealed class PostgresPgVectorMemoryBackend : IMemoryStoreBackend
 
     private float[]? TryEmbed(string text)
     {
-        if (_openAiClient is null || string.IsNullOrWhiteSpace(_deployment)) return null;
+        if (_embedder is null || string.IsNullOrWhiteSpace(_deployment)) return null;
         try
         {
-            return _openAiClient.GetEmbeddingClient(_deployment).GenerateEmbedding(text).Value.ToFloats().ToArray();
+            return _embedder(_deployment, text);
         }
         catch { return null; }
     }

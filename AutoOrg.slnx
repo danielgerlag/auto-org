@@ -14,6 +14,7 @@
   <Folder Name="/src/core/">
     <Project Path="src/core/AutoOrg.Cli/AutoOrg.Cli.csproj" />
     <Project Path="src/core/AutoOrg.Core/AutoOrg.Core.csproj" />
+    <Project Path="src/core/AutoOrg.Runtime/AutoOrg.Runtime.csproj" />
     <Project Path="src/core/AutoOrg.Verify/AutoOrg.Verify.csproj" />
     <Project Path="src/core/AutoOrg.Visualizer/AutoOrg.Visualizer.csproj" />
   </Folder>

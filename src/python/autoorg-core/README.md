@@ -1,0 +1,13 @@
+# autoorg-core
+
+Framework-agnostic Plane 1 runtime core for `auto-org` (`.aorg`) in pure Python 3.11+ with zero mandatory third-party dependencies.
+
+Shared by `autoorg-langgraph` and designed to be reused directly by future Python targets such as Google ADK (`autoorg-adk`), CrewAI, or custom engines.
+
+## Included modules
+
+- `kernel`: Sans-I/O `PythonOrgStepKernel`, expressions, all 5 decision modes, idempotency keys, invariants.
+- `bundle`: Canonical `contractSha256` verification, `ProofPolicy`, and `can_hot_swap`.
+- `bindings`: TOML loader, `${ENV_VAR}` expansion, and eager section + tunable interval validation.
+- `actor_store`, `thread_store`, `memory_backends`, `backends`: Crash-safe two-phase actor persistence, thread stores with TTL and `delete()`, scoped memory ACLs, `.staged.json` quarantine curation, and optional cloud plugins (`[postgres]`, `[azure]`, `[cosmos]`).
+- `compaction`, `tool_drivers`, `telemetry`, `ingress`, `learn`, `shadow`, `visualizer`, and optional `z3_verifier` (`[z3]`).

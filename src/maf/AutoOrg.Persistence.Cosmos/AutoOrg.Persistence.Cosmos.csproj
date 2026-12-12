@@ -2,7 +2,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\core\AutoOrg.Core\AutoOrg.Core.csproj" />
-    <ProjectReference Include="..\AutoOrg.Runtime.Foundry\AutoOrg.Runtime.Foundry.csproj" />
+    <ProjectReference Include="..\..\core\AutoOrg.Runtime\AutoOrg.Runtime.csproj" />
   </ItemGroup>
 
   <ItemGroup>

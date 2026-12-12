@@ -72,6 +72,11 @@ public sealed record DecisionTierBinding(
     string Deployment,
     string Mode = "calibrated_logprobs"); // "calibrated_logprobs" | "native_decisions"
 
+public interface IOrgExternDispatcher
+{
+    Task<object?> InvokeAsync(string externName, OrgCallContext ctx, IReadOnlyDictionary<string, object?> args, CancellationToken ct = default);
+}
+
 public interface IOrgToolAdapter
 {
     string ToolName { get; }

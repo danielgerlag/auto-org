@@ -38,6 +38,9 @@ jobs:
       - name: Verify .NET + TLC + Python
         run: |
           dotnet test AutoOrg.slnx -c Release
+          dotnet build src/core/AutoOrg.Cli/AutoOrg.Cli.csproj
+          pip install -e "src/python/autoorg-core[dev]"
+          (cd src/python/autoorg-core && pytest -v)
           pip install -e "src/langgraph[dev,deepagents,sqlite,otel]"
           (cd src/langgraph && pytest -v)
 
@@ -69,6 +72,7 @@ jobs:
           mkdir -p dist-nuget
           for proj in \
             src/core/AutoOrg.Core/AutoOrg.Core.csproj \
+            src/core/AutoOrg.Runtime/AutoOrg.Runtime.csproj \
             src/core/AutoOrg.Verify/AutoOrg.Verify.csproj \
             src/core/AutoOrg.Visualizer/AutoOrg.Visualizer.csproj \
             src/maf/AutoOrg.Contracts.Generator/AutoOrg.Contracts.Generator.csproj \
@@ -126,20 +130,30 @@ jobs:
           pep = re.sub(r"-alpha\.?(\d+)$", r"a\1", pep)
           pep = re.sub(r"-beta\.?(\d+)$", r"b\1", pep)
           pep = re.sub(r"-rc\.?(\d+)$", r"rc\1", pep)
-          p = Path("src/langgraph/pyproject.toml")
-          txt = p.read_text(encoding="utf-8")
-          new_txt, n = re.subn(r'(?m)^version\s*=\s*"[^"]+"', f'version = "{pep}"', txt, count=1)
-          assert n == 1, "Failed to update version in pyproject.toml"
-          p.write_text(new_txt, encoding="utf-8")
-          print(f"Prepared autoorg-langgraph version: {raw} -> {pep}")
+          for rel in ("src/python/autoorg-core/pyproject.toml", "src/langgraph/pyproject.toml"):
+              p = Path(rel)
+              txt = p.read_text(encoding="utf-8")
+              new_txt, n = re.subn(r'(?m)^version\s*=\s*"[^"]+"', f'version = "{pep}"', txt, count=1)
+              assert n == 1, f"Failed to update version in {rel}"
+              new_txt = re.sub(r'"autoorg-core>=[^"]+"', f'"autoorg-core>={pep}"', new_txt)
+              p.write_text(new_txt, encoding="utf-8")
+              print(f"Prepared {rel} version: {raw} -> {pep}")
           PY
           python -m pip install --upgrade pip build twine
-          python -m build --outdir dist-py src/langgraph
-          twine check dist-py/*
+          python -m build --outdir dist-py-core src/python/autoorg-core
+          python -m build --outdir dist-py-langgraph src/langgraph
+          twine check dist-py-core/* dist-py-langgraph/*
 
-      - name: Publish to PyPI via OIDC Trusted Publishing
+      - name: Publish autoorg-core to PyPI via OIDC Trusted Publishing
         if: ${{ github.event_name != 'workflow_dispatch' || !inputs.dry_run }}
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
-          packages-dir: dist-py/
+          packages-dir: dist-py-core/
+          skip-existing: true
+
+      - name: Publish autoorg-langgraph to PyPI via OIDC Trusted Publishing
+        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.dry_run }}
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist-py-langgraph/
           skip-existing: true

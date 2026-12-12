@@ -19,22 +19,20 @@ from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 
-from .actor_store import ActorStateStore, create_actor_state_store
-from .bindings import load_bindings, validate_bindings_config, validate_tunables
-from .bundle import OrgBundleIntegrityError, ProofPolicy, can_hot_swap, verify_bundle_integrity
+from autoorg_core.actor_store import ActorStateStore, create_actor_state_store
+from autoorg_core.bindings import load_bindings, validate_bindings_config, validate_tunables
+from autoorg_core.bundle import OrgBundleIntegrityError, ProofPolicy, can_hot_swap, verify_bundle_integrity
+from autoorg_core.kernel import ActorInstanceState, OrgEnvelope, PythonOrgStepKernel
+from autoorg_core.memory_backends import ScopedMemoryBroker
+from autoorg_core.telemetry import JsonlReplayRecorder, OrgTelemetry
+from autoorg_core.thread_store import InMemoryThreadStore, JsonDirThreadStore, ThreadStore
+from autoorg_core.tool_drivers import build_declarative_tools
 from .checkpointer import create_checkpointer
-from .telemetry import JsonlReplayRecorder, OrgTelemetry
 from .foundry_drivers import (
     FoundryJudgeDriver,
-    InMemoryThreadStore,
-    JsonDirThreadStore,
     LangGraphFoundryAgentRunner,
-    ThreadStore,
     create_foundry_openai_client,
 )
-from .kernel import ActorInstanceState, OrgEnvelope, PythonOrgStepKernel
-from .memory_backends import ScopedMemoryBroker
-from .tool_drivers import build_declarative_tools
 
 
 class _OuterOrgState(TypedDict):
@@ -99,7 +97,7 @@ class AutoOrgLangGraphEngine:
         elif th_backend in ("in_memory", "memory"):
             self.threads = InMemoryThreadStore(ttl_hours=th_ttl)
         else:
-            from .backends import resolve_thread_store
+            from autoorg_core.backends import resolve_thread_store
             resolved_th = resolve_thread_store(th_backend, th_cfg, base_dir, th_ttl)
             if resolved_th is not None:
                 self.threads = resolved_th
@@ -122,7 +120,7 @@ class AutoOrgLangGraphEngine:
 
         shadow_cfg = self.bindings.get("shadow") or {}
         if shadow_cfg.get("bundle") or shadow_cfg.get("tunables_file"):
-            from .shadow import ShadowEvaluationRunner
+            from autoorg_core.shadow import ShadowEvaluationRunner
             self.shadow_runner: Any = ShadowEvaluationRunner(bundle, shadow_cfg, base_dir, self.telemetry, proof_policy=self._proof_policy)
         else:
             self.shadow_runner = None

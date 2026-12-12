@@ -3,7 +3,6 @@ using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using AutoOrg.Core;
-using OpenAI;
 
 namespace AutoOrg.Runtime.Foundry;
 
@@ -505,7 +504,7 @@ public sealed class ContentAddressedArtifactBackend : IMemoryStoreBackend
 public sealed class FoundrySemanticMemoryBackend : IMemoryStoreBackend
 {
     private readonly string _filePath;
-    private readonly OpenAIClient? _openAiClient;
+    private readonly Func<string, string, float[]?>? _embedder;
     private readonly string? _embeddingDeployment;
     private readonly object _lock = new();
     private readonly List<VectorEntry> _canonical = [];
@@ -521,11 +520,11 @@ public sealed class FoundrySemanticMemoryBackend : IMemoryStoreBackend
         ? $"foundry_embeddings ({_embeddingDeployment} -> {_filePath})"
         : $"local_semantic ({_filePath})";
 
-    public FoundrySemanticMemoryBackend(string storeName, string filePath, OpenAIClient? openAiClient = null, string? embeddingDeployment = null)
+    public FoundrySemanticMemoryBackend(string storeName, string filePath, Func<string, string, float[]?>? embedder = null, string? embeddingDeployment = null)
     {
         StoreName = storeName;
         _filePath = filePath;
-        _openAiClient = openAiClient;
+        _embedder = embedder;
         _embeddingDeployment = embeddingDeployment;
         Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(filePath))!);
         if (File.Exists(filePath))
@@ -649,11 +648,10 @@ public sealed class FoundrySemanticMemoryBackend : IMemoryStoreBackend
 
     private float[]? TryEmbed(string text)
     {
-        if (_openAiClient is null || string.IsNullOrWhiteSpace(_embeddingDeployment)) return null;
+        if (_embedder is null || string.IsNullOrWhiteSpace(_embeddingDeployment)) return null;
         try
         {
-            var resp = _openAiClient.GetEmbeddingClient(_embeddingDeployment).GenerateEmbedding(text);
-            return resp.Value.ToFloats().ToArray();
+            return _embedder(_embeddingDeployment, text);
         }
         catch
         {
@@ -677,12 +675,12 @@ public static class MemoryBackendFactory
 {
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<
         string,
-        Func<string, MemoryKind, MemoryBindingEntry, string, OpenAIClient?, IMemoryStoreBackend>> _registry =
+        Func<string, MemoryKind, MemoryBindingEntry, string, Func<string, string, float[]?>?, IMemoryStoreBackend>> _registry =
         new(StringComparer.OrdinalIgnoreCase);
 
     public static void Register(
         string backendName,
-        Func<string, MemoryKind, MemoryBindingEntry, string, OpenAIClient?, IMemoryStoreBackend> factory)
+        Func<string, MemoryKind, MemoryBindingEntry, string, Func<string, string, float[]?>?, IMemoryStoreBackend> factory)
         => _registry[backendName] = factory;
 
     public static IMemoryStoreBackend Create(
@@ -690,13 +688,13 @@ public static class MemoryBackendFactory
         MemoryKind kind,
         MemoryBindingEntry? binding,
         string baseDirectory,
-        OpenAIClient? openAiClient)
+        Func<string, string, float[]?>? embedder = null)
     {
         if (binding is null || binding.Backend == "in_memory")
             return new InMemoryStoreBackend(storeName, kind);
 
         if (_registry.TryGetValue(binding.Backend, out var customFactory))
-            return customFactory(storeName, kind, binding, baseDirectory, openAiClient);
+            return customFactory(storeName, kind, binding, baseDirectory, embedder);
 
         string ResolvePath(string fallbackFile)
         {
@@ -709,7 +707,7 @@ public static class MemoryBackendFactory
             "json_kv" => new JsonFileKvMemoryBackend(storeName, ResolvePath($"data/{storeName}.json")),
             "jsonl_hash_log" => new HashChainedJsonlLogBackend(storeName, ResolvePath($"data/{storeName}.jsonl")),
             "artifact_dir" => new ContentAddressedArtifactBackend(storeName, ResolvePath($"data/{storeName}")),
-            "foundry_embeddings" => new FoundrySemanticMemoryBackend(storeName, ResolvePath($"data/{storeName}.vectors.json"), openAiClient, binding.Deployment),
+            "foundry_embeddings" => new FoundrySemanticMemoryBackend(storeName, ResolvePath($"data/{storeName}.vectors.json"), embedder, binding.Deployment),
             _ => throw new InvalidOperationException($"Unsupported memory backend '{binding.Backend}' for store '{storeName}'.")
         };
     }
