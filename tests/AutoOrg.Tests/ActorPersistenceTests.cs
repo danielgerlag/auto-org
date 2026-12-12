@@ -159,11 +159,57 @@ public sealed class ActorPersistenceTests
     }
 
     [Fact]
-    public void BindingsLoader_RejectsUnknownActorBackend()
+    public void ActorStateStoreFactory_RejectsUnregisteredBackend_AndAllowsCustomRegistration()
     {
-        Assert.Throws<OrgBindingsValidationException>(() => OrgBindingsLoader.Parse("""
+        var parsed = OrgBindingsLoader.Parse("""
             [actors]
             backend = "redis_magic"
-            """));
+            """);
+        Assert.Throws<NotSupportedException>(() => ActorStateStoreFactory.Create(parsed.Actors, null));
+
+        ActorStateStoreFactory.Register("custom_test_mem", (_, _) => new InMemoryActorStateStore());
+        var customParsed = OrgBindingsLoader.Parse("""
+            [actors]
+            backend = "custom_test_mem"
+            """);
+        Assert.IsType<InMemoryActorStateStore>(ActorStateStoreFactory.Create(customParsed.Actors, null));
+    }
+
+    [Fact]
+    public void ActorStateCodec_DeserializesPythonSnakeCaseOutboxAndStashedEnvelopes()
+    {
+        var spec = AorgParser.Parse(SpecSource);
+        var actors = spec.Actors.ToDictionary(a => a.Name, StringComparer.Ordinal);
+        const string pyJson = """
+            {
+              "actor_name": "OrderActor",
+              "key": "O-PY",
+              "correlation_id": "O-PY",
+              "state": {
+                "fields": { "paid": true, "amount": 120 },
+                "processed_ids": ["env-py-9"],
+                "stashed": [
+                  { "envelope_id": "e-st", "correlation_id": "O-PY", "sender": "Client", "target": "OrderActor", "msg_type": "PayOrder", "payload": { "order_id": "O-PY", "amount_usd": 120 } }
+                ]
+              },
+              "pending_outbox": [
+                { "kind": "irreversible_tool", "idempotency_key": "k-1", "tool": "PayoutApi", "op": "pay", "args": { "order_id": "O-PY", "amount_usd": 120 } },
+                { "kind": "emit", "target": "External", "msg_type": "Paid", "payload": { "order_id": "O-PY", "amount_usd": 120 } }
+              ]
+            }
+            """;
+
+        var entry = ActorStateCodec.DeserializeEntry(pyJson, actors);
+        Assert.NotNull(entry);
+        Assert.Equal("OrderActor", entry!.ActorName);
+        Assert.Single(entry.State.StashedEnvelopes);
+        Assert.Equal("e-st", entry.State.StashedEnvelopes[0].EnvelopeId);
+        Assert.Equal(2, entry.PendingOutbox.Count);
+        var irr = Assert.IsType<InvokeIrreversibleToolOutbox>(entry.PendingOutbox[0]);
+        Assert.Equal("k-1", irr.IdempotencyKey);
+        Assert.Equal("PayoutApi", irr.ToolName);
+        var em = Assert.IsType<EmitMessageOutbox>(entry.PendingOutbox[1]);
+        Assert.Equal("External", em.Target);
+        Assert.Equal("Paid", em.MsgType);
     }
 }

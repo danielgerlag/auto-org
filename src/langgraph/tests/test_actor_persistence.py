@@ -126,3 +126,40 @@ def test_actor_store_persists_state_and_recovers_outbox(tmp_path: Path, backend:
     eng2.submit_external("O-1", "Client", "OrderActor", "PayOrder", {"order_id": "O-1", "amount_usd": 85}, envelope_id="env-py-1")
     assert len(calls_2) == 1
     assert any(fl["event_kind"] == "DUPLICATE_IGNORED" for fl in eng2.flight_log)
+
+
+def test_deserialize_dotnet_pascalcase_outbox_and_unknown_thread_backend(tmp_path: Path) -> None:
+    from autoorg.actor_store import _deserialize_entry
+
+    dotnet_payload = {
+        "ActorName": "OrderActor",
+        "Key": "O-NET",
+        "CorrelationId": "O-NET",
+        "Fields": {"paid": True, "amount": 95},
+        "ProcessedEnvelopeIds": ["env-net-1"],
+        "StashedEnvelopes": [],
+        "PendingOutbox": [
+            {"Kind": "irreversible_tool", "IdempotencyKey": "net-k-1", "TargetOrTool": "PayoutApi", "OpOrDetail": "pay", "Args": {"order_id": "O-NET", "amount_usd": 95}},
+            {"Kind": "emit_message", "IdempotencyKey": None, "TargetOrTool": "External", "OpOrDetail": "Paid", "Args": {"order_id": "O-NET", "amount_usd": 95}},
+        ],
+    }
+    entry = _deserialize_entry(dotnet_payload)
+    assert entry.actor_name == "OrderActor"
+    assert len(entry.pending_outbox) == 2
+    assert entry.pending_outbox[0] == {"kind": "irreversible_tool", "idempotency_key": "net-k-1", "tool": "PayoutApi", "op": "pay", "args": {"order_id": "O-NET", "amount_usd": 95}}
+    assert entry.pending_outbox[1] == {"kind": "emit", "target": "External", "msg_type": "Paid", "payload": {"order_id": "O-NET", "amount_usd": 95}}
+
+    bad_toml = tmp_path / "bad.toml"
+    bad_toml.write_text('[threads]\nbackend = "postgress_typo"\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="Unsupported \\[threads\\] backend"):
+        AutoOrgLangGraphEngine(_make_minimal_bundle(), bad_toml)
+
+    from autoorg import InMemoryActorStateStore, InMemoryThreadStore, register_actor_store, register_thread_store
+
+    register_actor_store("custom_plugin_actor", lambda cfg, base: InMemoryActorStateStore())
+    register_thread_store("custom_plugin_thread", lambda cfg, base, ttl: InMemoryThreadStore(ttl_hours=ttl))
+    plugin_toml = tmp_path / "plugin.toml"
+    plugin_toml.write_text('[actors]\nbackend = "custom_plugin_actor"\n[threads]\nbackend = "custom_plugin_thread"\nttl_hours = 2.0\n', encoding="utf-8")
+    eng = AutoOrgLangGraphEngine(_make_minimal_bundle(), plugin_toml)
+    assert isinstance(eng.actor_store, InMemoryActorStateStore)
+    assert isinstance(eng.threads, InMemoryThreadStore)

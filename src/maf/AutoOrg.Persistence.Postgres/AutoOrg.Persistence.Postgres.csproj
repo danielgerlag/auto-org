@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\core\AutoOrg.Core\AutoOrg.Core.csproj" />
+    <ProjectReference Include="..\AutoOrg.Runtime.Foundry\AutoOrg.Runtime.Foundry.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Npgsql" Version="9.0.3" />
+  </ItemGroup>
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <Description>PostgreSQL and pgvector persistence backends (actors, threads, kv, semantic vectors, hash-chained audit logs) for auto-org.</Description>
+  </PropertyGroup>
+
+</Project>

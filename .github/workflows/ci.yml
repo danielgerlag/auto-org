@@ -40,6 +40,10 @@ jobs:
             src/maf/AutoOrg.Contracts.Generator/AutoOrg.Contracts.Generator.csproj \
             src/maf/AutoOrg.Runtime.Foundry/AutoOrg.Runtime.Foundry.csproj \
             src/maf/AutoOrg.Runtime.Orleans/AutoOrg.Runtime.Orleans.csproj \
+            src/maf/AutoOrg.Persistence.AzureStorage/AutoOrg.Persistence.AzureStorage.csproj \
+            src/maf/AutoOrg.Persistence.Postgres/AutoOrg.Persistence.Postgres.csproj \
+            src/maf/AutoOrg.Persistence.Cosmos/AutoOrg.Persistence.Cosmos.csproj \
+            src/maf/AutoOrg.Telemetry.Otlp/AutoOrg.Telemetry.Otlp.csproj \
             src/core/AutoOrg.Cli/AutoOrg.Cli.csproj; do
             dotnet pack "$proj" -c Release -o dist-nuget
           done
@@ -57,7 +61,7 @@ jobs:
       - name: Install & test autoorg-langgraph
         run: |
           python -m pip install --upgrade pip
-          pip install -e "src/langgraph[dev,deepagents]"
+          pip install -e "src/langgraph[dev,deepagents,sqlite,otel]"
           cd src/langgraph && pytest -v
 
       - name: Dry-run PyPI wheel & sdist build

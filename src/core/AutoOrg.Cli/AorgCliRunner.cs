@@ -373,10 +373,26 @@ public static class AorgCliRunner
 
     private static async Task<int> CmdReplayAsync(string[] args, TextWriter stdout, TextWriter stderr)
     {
-        if (args.Length < 2) { stderr.WriteLine("Usage: aorg replay <bundle.orgir.json> <trace.json>"); return 1; }
+        if (args.Length < 2) { stderr.WriteLine("Usage: aorg replay <bundle.orgir.json> <trace.json|trace.jsonl>"); return 1; }
         var bundle = OrgBundle.FromManifestJson(await File.ReadAllTextAsync(args[0]), ProofPolicy.DevBfs);
-        var traceJson = await File.ReadAllTextAsync(args[1]);
-        var entries = JsonSerializer.Deserialize<List<ReplayTraceEntry>>(traceJson, new JsonSerializerOptions { PropertyNameCaseInsensitive = true }) ?? [];
+        var traceRaw = (await File.ReadAllTextAsync(args[1])).Trim();
+        var jsonOpts = new JsonSerializerOptions { PropertyNameCaseInsensitive = true };
+        List<ReplayTraceEntry> entries;
+        if (traceRaw.StartsWith('['))
+        {
+            entries = JsonSerializer.Deserialize<List<ReplayTraceEntry>>(traceRaw, jsonOpts) ?? [];
+        }
+        else
+        {
+            entries = [];
+            foreach (var line in traceRaw.Split('\n'))
+            {
+                var trimmed = line.Trim();
+                if (trimmed.Length == 0) continue;
+                var item = JsonSerializer.Deserialize<ReplayTraceEntry>(trimmed, jsonOpts);
+                if (item is not null) entries.Add(item);
+            }
+        }
 
         var kernel = new OrgStepKernel(bundle.Spec);
         var states = new Dictionary<string, ActorInstanceState>(StringComparer.Ordinal);
@@ -758,9 +774,12 @@ public static class AorgCliRunner
         ? je.ValueKind switch
         {
             JsonValueKind.String => je.GetString(),
-            JsonValueKind.Number => je.TryGetInt32(out var iv) ? iv : je.GetDouble(),
+            JsonValueKind.Number => je.TryGetInt32(out var iv) ? iv : je.TryGetInt64(out var lv) ? lv : je.GetDouble(),
             JsonValueKind.True => true,
             JsonValueKind.False => false,
+            JsonValueKind.Null or JsonValueKind.Undefined => null,
+            JsonValueKind.Array => je.EnumerateArray().Select(item => UnwrapJson(item)).ToList(),
+            JsonValueKind.Object => je.EnumerateObject().ToDictionary(p => p.Name, p => UnwrapJson(p.Value), StringComparer.Ordinal),
             _ => je.GetRawText()
         }
         : v;

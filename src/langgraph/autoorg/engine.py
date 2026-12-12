@@ -21,6 +21,8 @@ from langgraph.types import Command, interrupt
 
 from .actor_store import ActorStateStore, create_actor_state_store
 from .bindings import load_bindings, validate_tunables
+from .checkpointer import create_checkpointer
+from .telemetry import JsonlReplayRecorder, OrgTelemetry
 from .foundry_drivers import (
     FoundryJudgeDriver,
     InMemoryThreadStore,
@@ -82,13 +84,36 @@ class AutoOrgLangGraphEngine:
             embed_factory=embed_factory,
         )
 
-        th_cfg = self.bindings.get("threads")
-        if th_cfg and th_cfg.get("backend") == "json_dir":
+        th_cfg = self.bindings.get("threads") or {}
+        th_backend = str(th_cfg.get("backend", "in_memory")).strip().lower()
+        th_ttl = float(th_cfg["ttl_hours"]) if th_cfg.get("ttl_hours") is not None else None
+        if th_backend == "json_dir":
             rel = th_cfg.get("path", "data/threads")
             tdir = Path(rel) if Path(rel).is_absolute() else (base_dir / rel).resolve()
-            self.threads: ThreadStore = JsonDirThreadStore(tdir)
+            self.threads: Any = JsonDirThreadStore(tdir, ttl_hours=th_ttl)
+        elif th_backend in ("in_memory", "memory"):
+            self.threads = InMemoryThreadStore(ttl_hours=th_ttl)
         else:
-            self.threads = InMemoryThreadStore()
+            from .backends import resolve_thread_store
+            resolved_th = resolve_thread_store(th_backend, th_cfg, base_dir, th_ttl)
+            if resolved_th is not None:
+                self.threads = resolved_th
+            else:
+                raise ValueError(
+                    f"Unsupported [threads] backend '{th_backend}'. Expected 'in_memory', 'json_dir', 'postgres', 'azure_table', 'cosmos', or a registered plugin."
+                )
+
+        tel_cfg = self.bindings.get("telemetry") or {}
+        self.telemetry = OrgTelemetry(
+            otlp_endpoint=tel_cfg.get("otlp_endpoint"),
+            service_name=tel_cfg.get("service_name") or self.ir.get("name", "auto-org"),
+        )
+        replay_rel = tel_cfg.get("replay_log")
+        if replay_rel:
+            rpath = Path(replay_rel) if Path(replay_rel).is_absolute() else (base_dir / replay_rel).resolve()
+            self.replay_recorder: JsonlReplayRecorder | None = JsonlReplayRecorder(rpath)
+        else:
+            self.replay_recorder = None
 
         self.kernel = PythonOrgStepKernel(bundle, self.tunable_overrides or None)
         self.tools = build_declarative_tools(self.bindings, base_dir=base_dir)
@@ -129,8 +154,22 @@ class AutoOrgLangGraphEngine:
             custom_compactor=compactor,
         )
 
-        self._checkpointer = checkpointer if checkpointer is not None else MemorySaver()
+        if checkpointer is not None:
+            self._checkpointer = checkpointer
+            self._close_checkpointer: Callable[[], None] = lambda: None
+        else:
+            self._checkpointer, self._close_checkpointer = create_checkpointer(self.bindings.get("checkpointer"), base_dir)
         self._outer_graph = self._build_outer_langgraph()
+
+    def close(self) -> None:
+        self.telemetry.flush_and_close()
+        self._close_checkpointer()
+
+    def __enter__(self) -> AutoOrgLangGraphEngine:
+        return self
+
+    def __exit__(self, *args: Any) -> None:
+        self.close()
 
     @classmethod
     def from_files(
@@ -194,9 +233,17 @@ class AutoOrgLangGraphEngine:
     ) -> None:
         for ob in outbox:
             if ob["kind"] == "irreversible_tool":
-                ctx = {"correlation_id": corr_id, "caller_principal": target, "idempotency_key": ob["idempotency_key"]}
-                res = self.tools[ob["tool"]](ob["op"], ctx, ob["args"])
-                self._record_flight(corr_id, f"Tool:{ob['tool']}.{ob['op']}", "OUTBOX_IRREVERSIBLE_CALL", f"idem={ob['idempotency_key']} => {res}")
+                with self.telemetry.start_span("org.outbox", {
+                    "org.name": self.ir.get("name"),
+                    "org.correlation_id": corr_id,
+                    "org.actor": target,
+                    "org.outbox.kind": "irreversible_tool",
+                    "org.tool": f"{ob['tool']}.{ob['op']}",
+                    "org.idempotency_key": ob["idempotency_key"],
+                }):
+                    ctx = {"correlation_id": corr_id, "caller_principal": target, "idempotency_key": ob["idempotency_key"]}
+                    res = self.tools[ob["tool"]](ob["op"], ctx, ob["args"])
+                    self._record_flight(corr_id, f"Tool:{ob['tool']}.{ob['op']}", "OUTBOX_IRREVERSIBLE_CALL", f"idem={ob['idempotency_key']} => {res}")
             elif ob["kind"] == "append_memory":
                 self.memory.append_direct(target, actor["memoryGroups"], ob["memory"], ob["entry"])
                 self._record_flight(corr_id, f"Memory:{ob['memory']}", "MEMORY_APPEND", ob["entry"])
@@ -338,7 +385,14 @@ class AutoOrgLangGraphEngine:
 
                 if target in self.kernel.agents:
                     ag = self.kernel.agents[target]
-                    emitted, escalated = self.agent_runner.run_agent(corr_id, raw["sender"], ag, raw["msg_type"], raw["payload"])
+                    with self.telemetry.start_span("org.agent", {
+                        "org.name": self.ir.get("name"),
+                        "org.law_sha256": self.bundle.get("lawSha256"),
+                        "org.correlation_id": corr_id,
+                        "org.agent": ag["name"],
+                        "org.msg_type": raw["msg_type"],
+                    }):
+                        emitted, escalated = self.agent_runner.run_agent(corr_id, raw["sender"], ag, raw["msg_type"], raw["payload"])
                     if escalated and not emitted:
                         self.escalations.append(f"{ag['escalatesToRole']}:{corr_id}:AgentEscalated")
                     for em in emitted:
@@ -351,7 +405,16 @@ class AutoOrgLangGraphEngine:
                     ekey = str(raw["payload"].get(key_field, corr_id)) if key_field else "__singleton__"
                     snap_key = f"{target}::{ekey}"
 
-                    with self._lock_for_actor(target, ekey):
+                    with self._lock_for_actor(target, ekey), self.telemetry.start_span("org.turn", {
+                        "org.name": self.ir.get("name"),
+                        "org.law_sha256": self.bundle.get("lawSha256"),
+                        "org.actor": target,
+                        "org.key": ekey,
+                        "org.correlation_id": corr_id,
+                        "org.envelope_id": raw["envelope_id"],
+                        "org.msg_type": raw["msg_type"],
+                        "org.sender": raw["sender"],
+                    }) as turn_span:
                         st = self.actor_states[target].get(ekey)
                         if st is None and snap_key in actor_snapshots:
                             st = self._deserialize_actor_state(actor_snapshots[snap_key])
@@ -368,11 +431,20 @@ class AutoOrgLangGraphEngine:
                         )
                         sess = self.kernel.begin_turn(target, ekey, st, env)
                         step = sess.advance()
+                        effect_results: list[Any] = []
                         while step["outcome"] == "need_effect":
                             eff = step["effect"]
                             if eff["kind"] == "judge":
                                 jdecl = self.kernel.judges[eff["judgeName"]]
-                                jval, jsumm, jms = self.judge_driver.evaluate(jdecl, eff["evidence"])
+                                with self.telemetry.start_span("org.judge", {
+                                    "org.name": self.ir.get("name"),
+                                    "org.correlation_id": corr_id,
+                                    "org.actor": target,
+                                    "org.judge": jdecl["name"],
+                                }) as jspan:
+                                    jval, jsumm, jms = self.judge_driver.evaluate(jdecl, eff["evidence"])
+                                    jspan.set_attribute("org.latency_ms", jms)
+                                    jspan.set_attribute("org.summary", jsumm)
                                 self._record_flight(corr_id, f"Judge:{jdecl['name']}", "JUDGE_EVAL", f"{jsumm} [{jms}ms]")
                                 val = jval
                             elif eff["kind"] == "tool":
@@ -384,7 +456,14 @@ class AutoOrgLangGraphEngine:
                                 self._record_flight(corr_id, f"Extern:{eff['externName']}", "ACTOR_EXTERN_CALL", f"caller={target} => {val}")
                             else:
                                 raise ValueError(f"Unsupported pre-commit effect {eff}")
+                            effect_results.append(val)
                             step = sess.resume(step["continuation_id"], val)
+
+                        turn_span.set_attribute("org.outcome", step["outcome"])
+                        if self.replay_recorder is not None:
+                            self.replay_recorder.record_actor_turn(
+                                raw["envelope_id"], corr_id, raw["sender"], target, raw["msg_type"], raw["payload"], effect_results
+                            )
 
                         if step["outcome"] == "committed":
                             # Phase 2A: persist committed state + pending outbox BEFORE flushing effects
@@ -427,6 +506,16 @@ class AutoOrgLangGraphEngine:
             pending = list(state.get("pending_approvals") or [])
             req = pending.pop(0)
             decision = interrupt(req)
+            with self.telemetry.start_span("org.human_gate", {
+                "org.name": self.ir.get("name"),
+                "org.correlation_id": req["correlation_id"],
+                "org.actor": req["actor"],
+                "org.role": req["role"],
+                "org.bound_hash": req["bound_hash"],
+                "org.approved": bool(decision.get("approved")),
+                "org.principal": decision.get("principal", "human"),
+            }):
+                pass
             queue = list(state["queue"])
             if decision.get("approved"):
                 self._record_flight(req["correlation_id"], f"Role:{req['role']}", "APPROVAL_GRANTED", f"by={decision.get('principal', 'human')} reason={decision.get('reason', '')}")

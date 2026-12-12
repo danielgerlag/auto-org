@@ -72,6 +72,67 @@ def _deserialize_state(snap: dict[str, Any]) -> ActorInstanceState:
     )
 
 
+def _translate_dotnet_outbox(item: dict[str, Any]) -> dict[str, Any]:
+    if "kind" in item:
+        return item
+    kind = str(item.get("Kind") or "")
+    tgt = str(item.get("TargetOrTool") or "")
+    op = str(item.get("OpOrDetail") or "")
+    idem = str(item.get("IdempotencyKey") or "")
+    args = dict(item.get("Args") or {})
+    if kind == "irreversible_tool":
+        return {"kind": "irreversible_tool", "idempotency_key": idem, "tool": tgt, "op": op, "args": args}
+    if kind in ("emit_message", "emit"):
+        return {"kind": "emit", "target": tgt, "msg_type": op, "payload": args}
+    if kind == "request_approval":
+        return {"kind": "request_approval", "role": tgt, "bound_hash": op}
+    if kind == "escalate":
+        return {"kind": "escalate", "role": tgt, "reason": op}
+    if kind == "append_memory":
+        return {"kind": "append_memory", "memory": tgt, "entry": op}
+    return {"kind": kind, "target": tgt, "op": op, "args": args}
+
+
+def _deserialize_entry(raw: dict[str, Any]) -> PersistedActorEntry:
+    # Accept both Python snake_case and .NET ActorStateCodec PascalCase payloads for cross-runtime storage sharing
+    if "ActorName" in raw and "actor_name" not in raw:
+        raw_fields = raw.get("Fields") or {}
+        fields = {
+            k: (set(v) if isinstance(v, list) else v)
+            for k, v in raw_fields.items()
+        }
+        stashed = [
+            OrgEnvelope(
+                envelope_id=e.get("EnvelopeId", ""),
+                correlation_id=e.get("CorrelationId", ""),
+                sender=e.get("Sender", ""),
+                target=e.get("Target", ""),
+                msg_type=e.get("MsgType", ""),
+                payload=e.get("Payload") or {},
+            )
+            for e in (raw.get("StashedEnvelopes") or [])
+        ]
+        state = ActorInstanceState(
+            fields=fields,
+            processed_envelope_ids=set(raw.get("ProcessedEnvelopeIds") or []),
+            stashed_envelopes=stashed,
+        )
+        return PersistedActorEntry(
+            actor_name=raw["ActorName"],
+            key=raw["Key"],
+            correlation_id=raw.get("CorrelationId", raw["Key"]),
+            state=state,
+            pending_outbox=[_translate_dotnet_outbox(o) for o in (raw.get("PendingOutbox") or [])],
+        )
+    return PersistedActorEntry(
+        actor_name=raw["actor_name"],
+        key=raw["key"],
+        correlation_id=raw.get("correlation_id", raw["key"]),
+        state=_deserialize_state(raw["state"]),
+        pending_outbox=[_translate_dotnet_outbox(o) for o in (raw.get("pending_outbox") or [])],
+    )
+
+
 def _sanitize(s: str) -> str:
     return "".join(c if (c.isalnum() or c in "-_.") else "_" for c in s)
 
@@ -265,4 +326,8 @@ def create_actor_state_store(cfg: dict[str, Any] | None, base_dir: Path) -> Acto
         rel = cfg.get("path", "data/actors.db")
         p = Path(rel) if Path(rel).is_absolute() else (base_dir / rel).resolve()
         return SqliteActorStateStore(p)
-    raise ValueError(f"Unsupported [actors] backend '{backend}'. Expected 'in_memory', 'json_dir', or 'sqlite'.")
+    from .backends import resolve_actor_store
+    resolved = resolve_actor_store(backend, cfg, base_dir)
+    if resolved is not None:
+        return resolved
+    raise ValueError(f"Unsupported [actors] backend '{backend}'. Expected 'in_memory', 'json_dir', 'sqlite', 'postgres', 'azure_table', 'cosmos', or a registered plugin.")

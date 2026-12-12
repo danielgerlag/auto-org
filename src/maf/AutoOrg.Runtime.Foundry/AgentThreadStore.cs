@@ -21,26 +21,46 @@ public interface IAgentThreadStore
 
 public sealed class InMemoryAgentThreadStore : IAgentThreadStore
 {
-    private readonly ConcurrentDictionary<string, JsonElement> _sessions = new(StringComparer.Ordinal);
-    public string BackendDescription => "in_memory";
+    private readonly TimeSpan? _ttl;
+    private readonly ConcurrentDictionary<string, (JsonElement Session, DateTimeOffset SavedAt)> _sessions = new(StringComparer.Ordinal);
+    public string BackendDescription => _ttl is { } t ? $"in_memory (ttl={t.TotalHours:0.##}h)" : "in_memory";
+
+    public InMemoryAgentThreadStore(TimeSpan? ttl = null) => _ttl = ttl;
 
     public Task<JsonElement?> LoadAsync(string agentName, string threadKey, CancellationToken ct = default)
-        => Task.FromResult(_sessions.TryGetValue($"{agentName}::{threadKey}", out var el) ? (JsonElement?)el.Clone() : null);
+    {
+        var k = $"{agentName}::{threadKey}";
+        if (!_sessions.TryGetValue(k, out var entry)) return Task.FromResult<JsonElement?>(null);
+        if (_ttl is { } ttl && DateTimeOffset.UtcNow - entry.SavedAt > ttl)
+        {
+            _sessions.TryRemove(k, out _);
+            return Task.FromResult<JsonElement?>(null);
+        }
+        return Task.FromResult<JsonElement?>(entry.Session.Clone());
+    }
 
     public Task SaveAsync(string agentName, string threadKey, JsonElement serializedSession, CancellationToken ct = default)
     {
-        _sessions[$"{agentName}::{threadKey}"] = serializedSession.Clone();
+        _sessions[$"{agentName}::{threadKey}"] = (serializedSession.Clone(), DateTimeOffset.UtcNow);
         return Task.CompletedTask;
     }
 
     public IReadOnlyList<string> ListThreadKeys(string agentName)
     {
         var prefix = $"{agentName}::";
-        return _sessions.Keys
-            .Where(k => k.StartsWith(prefix, StringComparison.Ordinal))
-            .Select(k => k[prefix.Length..])
-            .OrderBy(k => k, StringComparer.Ordinal)
-            .ToList();
+        var now = DateTimeOffset.UtcNow;
+        var keys = new List<string>();
+        foreach (var (k, v) in _sessions)
+        {
+            if (!k.StartsWith(prefix, StringComparison.Ordinal)) continue;
+            if (_ttl is { } ttl && now - v.SavedAt > ttl)
+            {
+                _sessions.TryRemove(k, out _);
+                continue;
+            }
+            keys.Add(k[prefix.Length..]);
+        }
+        return keys.OrderBy(k => k, StringComparer.Ordinal).ToList();
     }
 
     public Task DeleteAsync(string agentName, string threadKey, CancellationToken ct = default)
@@ -52,19 +72,22 @@ public sealed class InMemoryAgentThreadStore : IAgentThreadStore
 
 /// <summary>
 /// Concrete disk-persisted MAF `AgentSession` thread store (`[threads] backend = "json_dir"`).
-/// Stores one JSON file per `(agentName, threadKey)` so conversation threads resume cleanly across restarts.
+/// Stores one JSON file per `(agentName, threadKey)` so conversation threads resume cleanly across restarts,
+/// with optional `ttl_hours` expiration.
 /// </summary>
 public sealed class JsonDirAgentThreadStore : IAgentThreadStore
 {
     private readonly string _rootDir;
+    private readonly TimeSpan? _ttl;
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _fileLocks = new(StringComparer.Ordinal);
-    public string BackendDescription => $"json_dir ({_rootDir})";
+    public string BackendDescription => _ttl is { } t ? $"json_dir ({_rootDir}, ttl={t.TotalHours:0.##}h)" : $"json_dir ({_rootDir})";
 
-    private sealed record PersistedThread(string ThreadKey, JsonElement Session);
+    private sealed record PersistedThread(string ThreadKey, JsonElement Session, DateTimeOffset? SavedAtUtc = null);
 
-    public JsonDirAgentThreadStore(string rootDir)
+    public JsonDirAgentThreadStore(string rootDir, TimeSpan? ttl = null)
     {
         _rootDir = rootDir;
+        _ttl = ttl;
         Directory.CreateDirectory(_rootDir);
     }
 
@@ -78,9 +101,23 @@ public sealed class JsonDirAgentThreadStore : IAgentThreadStore
             if (!File.Exists(path)) return null;
             var json = await File.ReadAllTextAsync(path, ct).ConfigureAwait(false);
             using var doc = JsonDocument.Parse(json);
-            if (doc.RootElement.ValueKind == JsonValueKind.Object
-                && doc.RootElement.TryGetProperty("Session", out var wrapped))
-                return wrapped.Clone();
+            if (doc.RootElement.ValueKind == JsonValueKind.Object)
+            {
+                if (_ttl is { } ttl)
+                {
+                    DateTimeOffset savedAt = doc.RootElement.TryGetProperty("SavedAtUtc", out var tsEl) && tsEl.ValueKind == JsonValueKind.String
+                        && DateTimeOffset.TryParse(tsEl.GetString(), out var parsedTs)
+                        ? parsedTs
+                        : new DateTimeOffset(File.GetLastWriteTimeUtc(path), TimeSpan.Zero);
+                    if (DateTimeOffset.UtcNow - savedAt > ttl)
+                    {
+                        File.Delete(path);
+                        return null;
+                    }
+                }
+                if (doc.RootElement.TryGetProperty("Session", out var wrapped))
+                    return wrapped.Clone();
+            }
             return doc.RootElement.Clone();
         }
         finally { sem.Release(); }
@@ -93,7 +130,7 @@ public sealed class JsonDirAgentThreadStore : IAgentThreadStore
         await sem.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            var formatted = JsonSerializer.Serialize(new PersistedThread(threadKey, serializedSession), new JsonSerializerOptions { WriteIndented = true });
+            var formatted = JsonSerializer.Serialize(new PersistedThread(threadKey, serializedSession, DateTimeOffset.UtcNow), new JsonSerializerOptions { WriteIndented = true });
             AtomicFileIO.WriteAllTextAtomic(path, formatted);
         }
         finally { sem.Release(); }
@@ -103,19 +140,34 @@ public sealed class JsonDirAgentThreadStore : IAgentThreadStore
     {
         var agentDir = Path.Combine(_rootDir, Sanitize(agentName));
         if (!Directory.Exists(agentDir)) return [];
+        var now = DateTimeOffset.UtcNow;
         var keys = new List<string>();
         foreach (var file in Directory.GetFiles(agentDir, "*.session.json"))
         {
             try
             {
                 using var doc = JsonDocument.Parse(File.ReadAllText(file));
-                if (doc.RootElement.ValueKind == JsonValueKind.Object && doc.RootElement.TryGetProperty("ThreadKey", out var tk) && tk.GetString() is { Length: > 0 } k)
+                if (doc.RootElement.ValueKind == JsonValueKind.Object)
                 {
-                    keys.Add(k);
-                    continue;
+                    if (_ttl is { } ttl)
+                    {
+                        DateTimeOffset savedAt = doc.RootElement.TryGetProperty("SavedAtUtc", out var tsEl) && tsEl.ValueKind == JsonValueKind.String
+                            && DateTimeOffset.TryParse(tsEl.GetString(), out var parsedTs)
+                            ? parsedTs
+                            : new DateTimeOffset(File.GetLastWriteTimeUtc(file), TimeSpan.Zero);
+                        if (now - savedAt > ttl)
+                            continue;
+                    }
+                    if (doc.RootElement.TryGetProperty("ThreadKey", out var tk) && tk.GetString() is { Length: > 0 } k)
+                    {
+                        keys.Add(k);
+                        continue;
+                    }
                 }
             }
             catch { }
+            if (_ttl is { } fttl && now - new DateTimeOffset(File.GetLastWriteTimeUtc(file), TimeSpan.Zero) > fttl)
+                continue;
             keys.Add(Path.GetFileName(file)[..^".session.json".Length]);
         }
         return keys.OrderBy(k => k, StringComparer.Ordinal).ToList();
@@ -147,19 +199,29 @@ public sealed class JsonDirAgentThreadStore : IAgentThreadStore
 
 public static class AgentThreadStoreFactory
 {
+    private static readonly ConcurrentDictionary<string, Func<ThreadStoreBindingEntry, string?, IAgentThreadStore>> _registry =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    public static void Register(string backendName, Func<ThreadStoreBindingEntry, string?, IAgentThreadStore> factory)
+        => _registry[backendName] = factory;
+
     public static IAgentThreadStore Create(ThreadStoreBindingEntry? binding, string? baseDirectory)
     {
+        var ttl = binding?.TtlHours is { } h ? TimeSpan.FromHours(h) : (TimeSpan?)null;
         if (binding is null || binding.Backend == "in_memory")
-            return new InMemoryAgentThreadStore();
+            return new InMemoryAgentThreadStore(ttl);
+
+        if (_registry.TryGetValue(binding.Backend, out var customFactory))
+            return customFactory(binding, baseDirectory);
 
         if (binding.Backend == "json_dir")
         {
             var root = baseDirectory ?? Directory.GetCurrentDirectory();
             var rel = string.IsNullOrWhiteSpace(binding.Path) ? "data/threads" : binding.Path;
             var full = Path.IsPathRooted(rel) ? rel : Path.GetFullPath(Path.Combine(root, rel));
-            return new JsonDirAgentThreadStore(full);
+            return new JsonDirAgentThreadStore(full, ttl);
         }
 
-        throw new InvalidOperationException($"Unsupported thread store backend '{binding.Backend}'.");
+        throw new InvalidOperationException($"Unsupported thread store backend '{binding.Backend}'. Register a companion persistence package (e.g. AutoOrg.Persistence.Postgres, AutoOrg.Persistence.AzureStorage, or AutoOrg.Persistence.Cosmos).");
     }
 }

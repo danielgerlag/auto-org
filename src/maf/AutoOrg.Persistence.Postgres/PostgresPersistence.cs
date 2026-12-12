@@ -1,0 +1,625 @@
+using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using AutoOrg.Core;
+using AutoOrg.Runtime.Foundry;
+using Npgsql;
+using OpenAI;
+
+namespace AutoOrg.Persistence.Postgres;
+
+public static class PostgresPersistence
+{
+    public static void Register()
+    {
+        MemoryBackendFactory.Register("postgres_kv", (storeName, kind, binding, _, _) =>
+            new PostgresKvMemoryBackend(storeName, kind, RequireConn(binding.Options, "postgres_kv")));
+
+        MemoryBackendFactory.Register("postgres_log", (storeName, _, binding, _, _) =>
+            new PostgresHashLogMemoryBackend(storeName, RequireConn(binding.Options, "postgres_log")));
+
+        MemoryBackendFactory.Register("postgres_pgvector", (storeName, _, binding, _, openAi) =>
+        {
+            var dims = binding.Options is not null && binding.Options.TryGetValue("dimensions", out var ds) && int.TryParse(ds, out var d) ? d : 1536;
+            return new PostgresPgVectorMemoryBackend(storeName, RequireConn(binding.Options, "postgres_pgvector"), openAi, binding.Deployment, dims);
+        });
+
+        ActorStateStoreFactory.Register("postgres", (binding, _) =>
+            new PostgresActorStateStore(RequireConn(binding.Options, "actors.postgres")));
+
+        AgentThreadStoreFactory.Register("postgres", (binding, _) =>
+        {
+            var ttl = binding.TtlHours is { } h ? TimeSpan.FromHours(h) : (TimeSpan?)null;
+            return new PostgresAgentThreadStore(RequireConn(binding.Options, "threads.postgres"), ttl);
+        });
+    }
+
+    private static string RequireConn(IReadOnlyDictionary<string, string>? options, string ctx)
+        => options is not null && options.TryGetValue("connection_string", out var v) && !string.IsNullOrWhiteSpace(v)
+            ? v
+            : throw new InvalidOperationException($"Missing required 'connection_string' option for {ctx} backend.");
+}
+
+public sealed class PostgresKvMemoryBackend : IMemoryStoreBackend
+{
+    private readonly string _connStr;
+    public string StoreName { get; }
+    public MemoryKind Kind { get; }
+    public string BackendDescription => $"postgres_kv ({StoreName})";
+
+    public PostgresKvMemoryBackend(string storeName, MemoryKind kind, string connectionString)
+    {
+        StoreName = storeName;
+        Kind = kind;
+        _connStr = connectionString;
+        EnsureSchema();
+    }
+
+    private void EnsureSchema()
+    {
+        using var conn = new NpgsqlConnection(_connStr);
+        conn.Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            CREATE TABLE IF NOT EXISTS autoorg_memory_kv (
+                store_name TEXT NOT NULL,
+                entry_key TEXT NOT NULL,
+                content TEXT NOT NULL,
+                author TEXT NOT NULL,
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                PRIMARY KEY (store_name, entry_key)
+            );
+            CREATE TABLE IF NOT EXISTS autoorg_memory_staged (
+                id BIGSERIAL PRIMARY KEY,
+                store_name TEXT NOT NULL,
+                author TEXT NOT NULL,
+                content TEXT NOT NULL,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            );
+            """;
+        cmd.ExecuteNonQuery();
+    }
+
+    public IReadOnlyList<string> ReadAll()
+    {
+        using var conn = new NpgsqlConnection(_connStr);
+        conn.Open();
+        using var cmd = new NpgsqlCommand("SELECT entry_key, content FROM autoorg_memory_kv WHERE store_name = @s ORDER BY entry_key", conn);
+        cmd.Parameters.AddWithValue("s", StoreName);
+        var list = new List<string>();
+        using var r = cmd.ExecuteReader();
+        while (r.Read())
+            list.Add(Kind == MemoryKind.Kv ? $"{r.GetString(0)}={r.GetString(1)}" : r.GetString(1));
+        return list;
+    }
+
+    public IReadOnlyList<string> Query(string queryText, int topK = 5)
+        => ReadAll()
+            .OrderByDescending(c => queryText.Split(' ', StringSplitOptions.RemoveEmptyEntries).Count(t => c.Contains(t, StringComparison.OrdinalIgnoreCase)))
+            .Take(topK)
+            .ToList();
+
+    public void WriteOrAppend(string? key, string content, string author)
+    {
+        using var conn = new NpgsqlConnection(_connStr);
+        conn.Open();
+        using var cmd = new NpgsqlCommand("""
+            INSERT INTO autoorg_memory_kv (store_name, entry_key, content, author, updated_at)
+            VALUES (@s, @k, @c, @a, NOW())
+            ON CONFLICT (store_name, entry_key) DO UPDATE SET content = EXCLUDED.content, author = EXCLUDED.author, updated_at = NOW()
+            """, conn);
+        cmd.Parameters.AddWithValue("s", StoreName);
+        cmd.Parameters.AddWithValue("k", string.IsNullOrWhiteSpace(key) ? Guid.NewGuid().ToString("N") : key);
+        cmd.Parameters.AddWithValue("c", content);
+        cmd.Parameters.AddWithValue("a", author);
+        cmd.ExecuteNonQuery();
+    }
+
+    public void Propose(string content, string author)
+    {
+        using var conn = new NpgsqlConnection(_connStr);
+        conn.Open();
+        using var cmd = new NpgsqlCommand("INSERT INTO autoorg_memory_staged (store_name, author, content) VALUES (@s, @a, @c)", conn);
+        cmd.Parameters.AddWithValue("s", StoreName);
+        cmd.Parameters.AddWithValue("a", author);
+        cmd.Parameters.AddWithValue("c", content);
+        cmd.ExecuteNonQuery();
+    }
+
+    public IReadOnlyList<(string ProposedBy, string Entry)> PeekStaged()
+    {
+        using var conn = new NpgsqlConnection(_connStr);
+        conn.Open();
+        using var cmd = new NpgsqlCommand("SELECT author, content FROM autoorg_memory_staged WHERE store_name = @s ORDER BY id", conn);
+        cmd.Parameters.AddWithValue("s", StoreName);
+        var list = new List<(string, string)>();
+        using var r = cmd.ExecuteReader();
+        while (r.Read()) list.Add((r.GetString(0), r.GetString(1)));
+        return list;
+    }
+
+    public void ClearStaged()
+    {
+        using var conn = new NpgsqlConnection(_connStr);
+        conn.Open();
+        using var cmd = new NpgsqlCommand("DELETE FROM autoorg_memory_staged WHERE store_name = @s", conn);
+        cmd.Parameters.AddWithValue("s", StoreName);
+        cmd.ExecuteNonQuery();
+    }
+
+    public int CurateStaged(Func<string, bool>? filter = null)
+    {
+        var staged = new List<(long Id, string Author, string Entry)>();
+        using (var conn = new NpgsqlConnection(_connStr))
+        {
+            conn.Open();
+            using var cmd = new NpgsqlCommand("SELECT id, author, content FROM autoorg_memory_staged WHERE store_name = @s ORDER BY id", conn);
+            cmd.Parameters.AddWithValue("s", StoreName);
+            using var r = cmd.ExecuteReader();
+            while (r.Read()) staged.Add((r.GetInt64(0), r.GetString(1), r.GetString(2)));
+        }
+        int promoted = 0;
+        foreach (var (id, author, entry) in staged)
+        {
+            if (filter is null || filter(entry))
+            {
+                WriteOrAppend(null, entry, author);
+                promoted++;
+            }
+            using var delConn = new NpgsqlConnection(_connStr);
+            delConn.Open();
+            using var del = new NpgsqlCommand("DELETE FROM autoorg_memory_staged WHERE id = @id", delConn);
+            del.Parameters.AddWithValue("id", id);
+            del.ExecuteNonQuery();
+        }
+        return promoted;
+    }
+}
+
+public sealed class PostgresHashLogMemoryBackend : IMemoryStoreBackend
+{
+    private readonly string _connStr;
+    public string StoreName { get; }
+    public MemoryKind Kind => MemoryKind.Log;
+    public string BackendDescription => $"postgres_log ({StoreName})";
+
+    public PostgresHashLogMemoryBackend(string storeName, string connectionString)
+    {
+        StoreName = storeName;
+        _connStr = connectionString;
+        using var conn = new NpgsqlConnection(_connStr);
+        conn.Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            CREATE TABLE IF NOT EXISTS autoorg_audit_log (
+                id BIGSERIAL PRIMARY KEY,
+                store_name TEXT NOT NULL,
+                author TEXT NOT NULL,
+                content TEXT NOT NULL,
+                prev_hash TEXT NOT NULL,
+                entry_hash TEXT NOT NULL,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            );
+            """;
+        cmd.ExecuteNonQuery();
+    }
+
+    public IReadOnlyList<string> ReadAll()
+    {
+        using var conn = new NpgsqlConnection(_connStr);
+        conn.Open();
+        using var cmd = new NpgsqlCommand("SELECT content FROM autoorg_audit_log WHERE store_name = @s ORDER BY id", conn);
+        cmd.Parameters.AddWithValue("s", StoreName);
+        var list = new List<string>();
+        using var r = cmd.ExecuteReader();
+        while (r.Read()) list.Add(r.GetString(0));
+        return list;
+    }
+
+    public IReadOnlyList<string> Query(string queryText, int topK = 5)
+        => ReadAll().Where(c => c.Contains(queryText, StringComparison.OrdinalIgnoreCase)).Take(topK).ToList();
+
+    public void WriteOrAppend(string? key, string content, string author)
+    {
+        using var conn = new NpgsqlConnection(_connStr);
+        conn.Open();
+        using var tx = conn.BeginTransaction();
+        using (var lockCmd = new NpgsqlCommand("SELECT pg_advisory_xact_lock(hashtext(@s))", conn, tx))
+        {
+            lockCmd.Parameters.AddWithValue("s", StoreName);
+            lockCmd.ExecuteNonQuery();
+        }
+        string prev = "GENESIS";
+        using (var lastCmd = new NpgsqlCommand("SELECT entry_hash FROM autoorg_audit_log WHERE store_name = @s ORDER BY id DESC LIMIT 1", conn, tx))
+        {
+            lastCmd.Parameters.AddWithValue("s", StoreName);
+            if (lastCmd.ExecuteScalar() is string s) prev = s;
+        }
+        var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes($"{prev}|{author}|{content}"))).ToLowerInvariant();
+        using (var ins = new NpgsqlCommand("INSERT INTO autoorg_audit_log (store_name, author, content, prev_hash, entry_hash) VALUES (@s, @a, @c, @p, @h)", conn, tx))
+        {
+            ins.Parameters.AddWithValue("s", StoreName);
+            ins.Parameters.AddWithValue("a", author);
+            ins.Parameters.AddWithValue("c", content);
+            ins.Parameters.AddWithValue("p", prev);
+            ins.Parameters.AddWithValue("h", hash);
+            ins.ExecuteNonQuery();
+        }
+        tx.Commit();
+    }
+
+    public bool VerifyHashChain()
+    {
+        using var conn = new NpgsqlConnection(_connStr);
+        conn.Open();
+        using var cmd = new NpgsqlCommand("SELECT author, content, prev_hash, entry_hash FROM autoorg_audit_log WHERE store_name = @s ORDER BY id", conn);
+        cmd.Parameters.AddWithValue("s", StoreName);
+        string expectedPrev = "GENESIS";
+        using var r = cmd.ExecuteReader();
+        while (r.Read())
+        {
+            var author = r.GetString(0);
+            var content = r.GetString(1);
+            var prev = r.GetString(2);
+            var hash = r.GetString(3);
+            if (prev != expectedPrev) return false;
+            var computed = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes($"{prev}|{author}|{content}"))).ToLowerInvariant();
+            if (hash != computed) return false;
+            expectedPrev = hash;
+        }
+        return true;
+    }
+
+    public void Propose(string content, string author) => WriteOrAppend(null, content, author);
+    public IReadOnlyList<(string ProposedBy, string Entry)> PeekStaged() => [];
+    public void ClearStaged() { }
+    public int CurateStaged(Func<string, bool>? filter = null) => 0;
+}
+
+public sealed class PostgresPgVectorMemoryBackend : IMemoryStoreBackend
+{
+    private readonly string _connStr;
+    private readonly OpenAIClient? _openAiClient;
+    private readonly string? _deployment;
+    private readonly int _dims;
+
+    public string StoreName { get; }
+    public MemoryKind Kind => MemoryKind.Semantic;
+    public string BackendDescription => $"postgres_pgvector ({StoreName}, dims={_dims})";
+
+    public PostgresPgVectorMemoryBackend(string storeName, string connectionString, OpenAIClient? openAiClient = null, string? deployment = null, int dimensions = 1536)
+    {
+        StoreName = storeName;
+        _connStr = connectionString;
+        _openAiClient = openAiClient;
+        _deployment = deployment;
+        _dims = dimensions;
+        EnsureSchema();
+    }
+
+    private void EnsureSchema()
+    {
+        using var conn = new NpgsqlConnection(_connStr);
+        conn.Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            CREATE EXTENSION IF NOT EXISTS vector;
+            CREATE TABLE IF NOT EXISTS autoorg_memory_vectors (
+                id BIGSERIAL PRIMARY KEY,
+                store_name TEXT NOT NULL,
+                entry_key TEXT NOT NULL,
+                content TEXT NOT NULL,
+                author TEXT NOT NULL,
+                embedding vector,
+                UNIQUE (store_name, content)
+            );
+            CREATE TABLE IF NOT EXISTS autoorg_memory_staged (
+                id BIGSERIAL PRIMARY KEY,
+                store_name TEXT NOT NULL,
+                author TEXT NOT NULL,
+                content TEXT NOT NULL,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            );
+            """;
+        cmd.ExecuteNonQuery();
+    }
+
+    public IReadOnlyList<string> ReadAll()
+    {
+        using var conn = new NpgsqlConnection(_connStr);
+        conn.Open();
+        using var cmd = new NpgsqlCommand("SELECT content FROM autoorg_memory_vectors WHERE store_name = @s ORDER BY id", conn);
+        cmd.Parameters.AddWithValue("s", StoreName);
+        var list = new List<string>();
+        using var r = cmd.ExecuteReader();
+        while (r.Read()) list.Add(r.GetString(0));
+        return list;
+    }
+
+    public IReadOnlyList<string> Query(string queryText, int topK = 5)
+    {
+        var vec = TryEmbed(queryText) ?? DeterministicLocalVector(queryText, _dims);
+        var vecLit = FormatVector(vec);
+        using var conn = new NpgsqlConnection(_connStr);
+        conn.Open();
+        using var cmd = new NpgsqlCommand(
+            "SELECT content FROM autoorg_memory_vectors WHERE store_name = @s AND embedding IS NOT NULL ORDER BY embedding <=> @v::vector LIMIT @k",
+            conn);
+        cmd.Parameters.AddWithValue("s", StoreName);
+        cmd.Parameters.AddWithValue("v", vecLit);
+        cmd.Parameters.AddWithValue("k", topK);
+        var list = new List<string>();
+        using var r = cmd.ExecuteReader();
+        while (r.Read()) list.Add(r.GetString(0));
+        return list;
+    }
+
+    public void WriteOrAppend(string? key, string content, string author)
+    {
+        var vec = TryEmbed(content) ?? DeterministicLocalVector(content, _dims);
+        using var conn = new NpgsqlConnection(_connStr);
+        conn.Open();
+        using var cmd = new NpgsqlCommand("""
+            INSERT INTO autoorg_memory_vectors (store_name, entry_key, content, author, embedding)
+            VALUES (@s, @k, @c, @a, @v::vector)
+            ON CONFLICT (store_name, content) DO NOTHING
+            """, conn);
+        cmd.Parameters.AddWithValue("s", StoreName);
+        cmd.Parameters.AddWithValue("k", string.IsNullOrWhiteSpace(key) ? Guid.NewGuid().ToString("N") : key);
+        cmd.Parameters.AddWithValue("c", content);
+        cmd.Parameters.AddWithValue("a", author);
+        cmd.Parameters.AddWithValue("v", FormatVector(vec));
+        cmd.ExecuteNonQuery();
+    }
+
+    public void Propose(string content, string author)
+    {
+        using var conn = new NpgsqlConnection(_connStr);
+        conn.Open();
+        using var cmd = new NpgsqlCommand("INSERT INTO autoorg_memory_staged (store_name, author, content) VALUES (@s, @a, @c)", conn);
+        cmd.Parameters.AddWithValue("s", StoreName);
+        cmd.Parameters.AddWithValue("a", author);
+        cmd.Parameters.AddWithValue("c", content);
+        cmd.ExecuteNonQuery();
+    }
+
+    public IReadOnlyList<(string ProposedBy, string Entry)> PeekStaged()
+    {
+        using var conn = new NpgsqlConnection(_connStr);
+        conn.Open();
+        using var cmd = new NpgsqlCommand("SELECT author, content FROM autoorg_memory_staged WHERE store_name = @s ORDER BY id", conn);
+        cmd.Parameters.AddWithValue("s", StoreName);
+        var list = new List<(string, string)>();
+        using var r = cmd.ExecuteReader();
+        while (r.Read()) list.Add((r.GetString(0), r.GetString(1)));
+        return list;
+    }
+
+    public void ClearStaged()
+    {
+        using var conn = new NpgsqlConnection(_connStr);
+        conn.Open();
+        using var cmd = new NpgsqlCommand("DELETE FROM autoorg_memory_staged WHERE store_name = @s", conn);
+        cmd.Parameters.AddWithValue("s", StoreName);
+        cmd.ExecuteNonQuery();
+    }
+
+    public int CurateStaged(Func<string, bool>? filter = null)
+    {
+        var staged = new List<(long Id, string Author, string Entry)>();
+        using (var conn = new NpgsqlConnection(_connStr))
+        {
+            conn.Open();
+            using var cmd = new NpgsqlCommand("SELECT id, author, content FROM autoorg_memory_staged WHERE store_name = @s ORDER BY id", conn);
+            cmd.Parameters.AddWithValue("s", StoreName);
+            using var r = cmd.ExecuteReader();
+            while (r.Read()) staged.Add((r.GetInt64(0), r.GetString(1), r.GetString(2)));
+        }
+        int promoted = 0;
+        foreach (var (id, author, entry) in staged)
+        {
+            if (filter is null || filter(entry))
+            {
+                WriteOrAppend(null, entry, author);
+                promoted++;
+            }
+            using var delConn = new NpgsqlConnection(_connStr);
+            delConn.Open();
+            using var del = new NpgsqlCommand("DELETE FROM autoorg_memory_staged WHERE id = @id", delConn);
+            del.Parameters.AddWithValue("id", id);
+            del.ExecuteNonQuery();
+        }
+        return promoted;
+    }
+
+    private float[]? TryEmbed(string text)
+    {
+        if (_openAiClient is null || string.IsNullOrWhiteSpace(_deployment)) return null;
+        try
+        {
+            return _openAiClient.GetEmbeddingClient(_deployment).GenerateEmbedding(text).Value.ToFloats().ToArray();
+        }
+        catch { return null; }
+    }
+
+    // Deterministic hashed bag-of-tokens embedding fallback when no live Foundry endpoint is configured (e.g. offline emulator tests).
+    private static float[] DeterministicLocalVector(string text, int dims)
+    {
+        var v = new float[dims];
+        foreach (var tok in text.ToLowerInvariant().Split([' ', '\t', '\n', ',', '.', ':', ';', '!', '?', '-', '_'], StringSplitOptions.RemoveEmptyEntries))
+        {
+            var h = SHA256.HashData(Encoding.UTF8.GetBytes(tok));
+            var idx = (int)(BitConverter.ToUInt32(h, 0) % (uint)dims);
+            v[idx] += 1f;
+        }
+        float norm = MathF.Sqrt(v.Sum(x => x * x));
+        if (norm > 0f) for (int i = 0; i < dims; i++) v[i] /= norm;
+        else v[0] = 1f;
+        return v;
+    }
+
+    private static string FormatVector(float[] v)
+        => "[" + string.Join(",", v.Select(x => x.ToString("G7", CultureInfo.InvariantCulture))) + "]";
+}
+
+public sealed class PostgresActorStateStore : IActorStateStore
+{
+    private readonly string _connStr;
+
+    public PostgresActorStateStore(string connectionString)
+    {
+        _connStr = connectionString;
+        using var conn = new NpgsqlConnection(_connStr);
+        conn.Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            CREATE TABLE IF NOT EXISTS autoorg_actors (
+                actor_name TEXT NOT NULL,
+                actor_key TEXT NOT NULL,
+                payload_json JSONB NOT NULL,
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                PRIMARY KEY (actor_name, actor_key)
+            );
+            """;
+        cmd.ExecuteNonQuery();
+    }
+
+    public async Task<IReadOnlyList<ActorPersistedEntry>> LoadAllAsync(
+        IReadOnlyDictionary<string, ActorDecl> actors,
+        CancellationToken ct = default)
+    {
+        var list = new List<ActorPersistedEntry>();
+        await using var conn = new NpgsqlConnection(_connStr);
+        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var cmd = new NpgsqlCommand("SELECT payload_json::text FROM autoorg_actors", conn);
+        await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        while (await r.ReadAsync(ct).ConfigureAwait(false))
+        {
+            var entry = ActorStateCodec.DeserializeEntry(r.GetString(0), actors);
+            if (entry is not null) list.Add(entry);
+        }
+        return list;
+    }
+
+    public async Task SaveAsync(
+        string actorName,
+        string key,
+        ActorInstanceState state,
+        IReadOnlyList<OutboxEffect> pendingOutbox,
+        string correlationId,
+        CancellationToken ct = default)
+    {
+        var payload = ActorStateCodec.SerializeEntry(actorName, key, state, pendingOutbox, correlationId);
+        await using var conn = new NpgsqlConnection(_connStr);
+        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var cmd = new NpgsqlCommand("""
+            INSERT INTO autoorg_actors (actor_name, actor_key, payload_json, updated_at)
+            VALUES (@a, @k, @p::jsonb, NOW())
+            ON CONFLICT (actor_name, actor_key) DO UPDATE SET payload_json = EXCLUDED.payload_json, updated_at = NOW()
+            """, conn);
+        cmd.Parameters.AddWithValue("a", actorName);
+        cmd.Parameters.AddWithValue("k", key);
+        cmd.Parameters.AddWithValue("p", payload);
+        await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+    }
+
+    public Task ClearPendingOutboxAsync(
+        string actorName,
+        string key,
+        ActorInstanceState state,
+        string correlationId,
+        CancellationToken ct = default)
+        => SaveAsync(actorName, key, state, [], correlationId, ct);
+}
+
+public sealed class PostgresAgentThreadStore : IAgentThreadStore
+{
+    private readonly string _connStr;
+    private readonly TimeSpan? _ttl;
+    public string BackendDescription => _ttl is { } t ? $"postgres (ttl={t.TotalHours:0.##}h)" : "postgres";
+
+    public PostgresAgentThreadStore(string connectionString, TimeSpan? ttl = null)
+    {
+        _connStr = connectionString;
+        _ttl = ttl;
+        using var conn = new NpgsqlConnection(_connStr);
+        conn.Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            CREATE TABLE IF NOT EXISTS autoorg_threads (
+                agent_name TEXT NOT NULL,
+                thread_key TEXT NOT NULL,
+                session_json JSONB NOT NULL,
+                saved_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                PRIMARY KEY (agent_name, thread_key)
+            );
+            """;
+        cmd.ExecuteNonQuery();
+    }
+
+    public async Task<JsonElement?> LoadAsync(string agentName, string threadKey, CancellationToken ct = default)
+    {
+        await using var conn = new NpgsqlConnection(_connStr);
+        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var cmd = new NpgsqlCommand(
+            "SELECT session_json::text, saved_at FROM autoorg_threads WHERE agent_name = @a AND thread_key = @k", conn);
+        cmd.Parameters.AddWithValue("a", agentName);
+        cmd.Parameters.AddWithValue("k", threadKey);
+        await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        if (!await r.ReadAsync(ct).ConfigureAwait(false)) return null;
+        var json = r.GetString(0);
+        var savedAt = r.GetFieldValue<DateTimeOffset>(1);
+        if (_ttl is { } ttl && DateTimeOffset.UtcNow - savedAt > ttl)
+        {
+            await r.DisposeAsync().ConfigureAwait(false);
+            await DeleteAsync(agentName, threadKey, ct).ConfigureAwait(false);
+            return null;
+        }
+        using var doc = JsonDocument.Parse(json);
+        return doc.RootElement.Clone();
+    }
+
+    public async Task SaveAsync(string agentName, string threadKey, JsonElement serializedSession, CancellationToken ct = default)
+    {
+        await using var conn = new NpgsqlConnection(_connStr);
+        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var cmd = new NpgsqlCommand("""
+            INSERT INTO autoorg_threads (agent_name, thread_key, session_json, saved_at)
+            VALUES (@a, @k, @s::jsonb, NOW())
+            ON CONFLICT (agent_name, thread_key) DO UPDATE SET session_json = EXCLUDED.session_json, saved_at = NOW()
+            """, conn);
+        cmd.Parameters.AddWithValue("a", agentName);
+        cmd.Parameters.AddWithValue("k", threadKey);
+        cmd.Parameters.AddWithValue("s", serializedSession.GetRawText());
+        await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+    }
+
+    public IReadOnlyList<string> ListThreadKeys(string agentName)
+    {
+        using var conn = new NpgsqlConnection(_connStr);
+        conn.Open();
+        using var cmd = new NpgsqlCommand("SELECT thread_key, saved_at FROM autoorg_threads WHERE agent_name = @a ORDER BY thread_key", conn);
+        cmd.Parameters.AddWithValue("a", agentName);
+        var now = DateTimeOffset.UtcNow;
+        var list = new List<string>();
+        using var r = cmd.ExecuteReader();
+        while (r.Read())
+        {
+            var savedAt = r.GetFieldValue<DateTimeOffset>(1);
+            if (_ttl is { } ttl && now - savedAt > ttl) continue;
+            list.Add(r.GetString(0));
+        }
+        return list;
+    }
+
+    public async Task DeleteAsync(string agentName, string threadKey, CancellationToken ct = default)
+    {
+        await using var conn = new NpgsqlConnection(_connStr);
+        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var cmd = new NpgsqlCommand("DELETE FROM autoorg_threads WHERE agent_name = @a AND thread_key = @k", conn);
+        cmd.Parameters.AddWithValue("a", agentName);
+        cmd.Parameters.AddWithValue("k", threadKey);
+        await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+    }
+}

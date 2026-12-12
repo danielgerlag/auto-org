@@ -21,13 +21,13 @@
 
 Goal: Make deploying a real department-sized `.aorg` service into cloud production boring, observable, and crash-safe on both runtimes.
 
-- [ ] **Persistent Checkpointing & Cloud Memory Backends**
-  - LangGraph: pluggable `PostgresSaver` / `SqliteSaver` checkpointer wired from `bindings/aorg.<env>.toml` (replacing in-memory `MemorySaver` for production `interrupt()` longevity).
-  - Shared memory adapters for Azure Cosmos DB (`kv`), Azure AI Search / Foundry IQ (`semantic`), Azure Blob Storage (`artifact`), and immutable ledger storage (`log`).
-  - Thread store backends (`IAgentThreadStore` / `ThreadStore`) backed by Cosmos DB / Postgres with TTL & retention policies.
-- [ ] **OpenTelemetry & Distributed Flight Recording**
-  - Emit standard W3C TraceContext spans (`org.turn`, `org.judge`, `org.agent`, `org.outbox`, `org.human_gate`) correlated by `correlation_id` and `envelope_id` across both `.NET` and `Python`.
-  - Export JSONL flight logs directly into `aorg replay` for deterministic post-incident time-travel debugging.
+- [x] **Persistent Checkpointing & Cloud Memory Backends**
+  - LangGraph: declarative `[checkpointer]` (`memory` / `sqlite` / `postgres`) wired from `bindings/aorg.<env>.toml` for cross-restart `interrupt()` longevity, plus durable `[actors]` (`json_dir` / `sqlite` / `postgres` / `azure_table` / `cosmos`) with two-phase outbox crash recovery.
+  - Modular `.NET` packages (`AutoOrg.Persistence.AzureStorage`, `AutoOrg.Persistence.Postgres`, `AutoOrg.Persistence.Cosmos`) and Python extras (`[azure]`, `[postgres]`, `[sqlite]`, `[cosmos]`) with `${ENV_VAR}` expansion and local emulator E2E verification (`infra/docker-compose.emulators.yml`).
+  - Thread store backends (`IAgentThreadStore` / `ThreadStore`) across `json_dir`, Postgres, Azure Table, and Cosmos DB with `ttl_hours` expiration.
+- [x] **OpenTelemetry & Distributed Flight Recording**
+  - Standard W3C TraceContext spans (`org.turn`, `org.judge`, `org.agent`, `org.outbox`, `org.human_gate`) correlated by `correlation_id`, `envelope_id`, and `law_sha256` across both `.NET` (`ActivitySource` + `AutoOrg.Telemetry.Otlp`) and `Python` (`[otel]`), verified end-to-end against Jaeger OTLP.
+  - Replay-ready JSONL flight export (`[telemetry] replay_log`) compatible directly with `aorg replay` for deterministic offline time-travel debugging.
 - [ ] **Real-World Ingress / Egress & Human Gate Adapters**
   - Turnkey HTTP/Webhook + Service Bus / Kafka ingress/egress adapters feeding `SubmitExternalAsync` and subscribing to `OnExternalOutput`.
   - Entra ID / OIDC principal binding for `role` declarations (`Manager`, `TechLead`, `CFO`) with cryptographic signature verification on `ApprovalGranted`.

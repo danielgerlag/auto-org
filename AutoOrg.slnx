@@ -18,8 +18,12 @@
   </Folder>
   <Folder Name="/src/maf/">
     <Project Path="src/maf/AutoOrg.Contracts.Generator/AutoOrg.Contracts.Generator.csproj" />
+    <Project Path="src/maf/AutoOrg.Persistence.AzureStorage/AutoOrg.Persistence.AzureStorage.csproj" />
+    <Project Path="src/maf/AutoOrg.Persistence.Cosmos/AutoOrg.Persistence.Cosmos.csproj" />
+    <Project Path="src/maf/AutoOrg.Persistence.Postgres/AutoOrg.Persistence.Postgres.csproj" />
     <Project Path="src/maf/AutoOrg.Runtime.Foundry/AutoOrg.Runtime.Foundry.csproj" />
     <Project Path="src/maf/AutoOrg.Runtime.Orleans/AutoOrg.Runtime.Orleans.csproj" />
+    <Project Path="src/maf/AutoOrg.Telemetry.Otlp/AutoOrg.Telemetry.Otlp.csproj" />
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/AutoOrg.Tests/AutoOrg.Tests.csproj" />

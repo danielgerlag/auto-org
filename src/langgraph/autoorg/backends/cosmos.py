@@ -1,0 +1,181 @@
+"""Azure Cosmos DB persistence backends for `autoorg-langgraph` (`[cosmos]` extra)."""
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+import json
+import math
+import uuid
+from typing import Any, Callable
+
+from ..actor_store import ActorStateStore, PersistedActorEntry, _deserialize_entry, _serialize_state
+from ..kernel import ActorInstanceState
+from ..memory_backends import MemoryBackendBase
+from .azure_storage import encode_azure_key
+
+_COSMOS_CLIENT_CACHE: dict[tuple[str, bool], Any] = {}
+
+
+def _cosmos_container(cfg: dict[str, Any], default_container: str, enable_ttl: bool = False):
+    try:
+        from azure.cosmos import CosmosClient, PartitionKey  # type: ignore[import-not-found]
+    except ImportError as exc:
+        raise ImportError("Cosmos DB backend requires [cosmos] extra: pip install 'autoorg-langgraph[cosmos]'") from exc
+    conn = cfg.get("connection_string")
+    if not conn:
+        raise ValueError("Cosmos DB backend requires 'connection_string'")
+    db_name = cfg.get("database", "autoorg")
+    cont_name = cfg.get("container", default_container)
+    verify_ssl = str(cfg.get("disable_ssl_verify", "false")).lower() != "true"
+    cache_key = (str(conn), verify_ssl)
+    client = _COSMOS_CLIENT_CACHE.get(cache_key)
+    if client is None:
+        client = CosmosClient.from_connection_string(conn, connection_verify=verify_ssl)
+        _COSMOS_CLIENT_CACHE[cache_key] = client
+    db = client.create_database_if_not_exists(id=db_name)
+    kwargs: dict[str, Any] = {"id": cont_name, "partition_key": PartitionKey(path="/pk")}
+    if enable_ttl:
+        kwargs["default_ttl"] = -1
+    return db.create_container_if_not_exists(**kwargs)
+
+
+class CosmosKvMemoryBackend(MemoryBackendBase):
+    def __init__(self, store_name: str, kind: str, cfg: dict[str, Any]) -> None:
+        self.store_name = store_name
+        self.kind = kind
+        self._container = _cosmos_container(cfg, "autoorg-memories")
+        self.backend_description = f"cosmos_kv ({store_name})"
+
+    def read_all(self) -> list[str]:
+        items = list(self._container.query_items(
+            query="SELECT * FROM c WHERE c.pk = @pk",
+            parameters=[{"name": "@pk", "value": self.store_name}],
+            enable_cross_partition_query=True,
+        ))
+        return [f"{i['origKey']}={i['content']}" if self.kind == "Kv" and i.get("origKey") else i["content"] for i in items]
+
+    def write_or_append(self, key: str | None, content: str, author: str) -> None:
+        doc_id = encode_azure_key(key) if key else uuid.uuid4().hex
+        self._container.upsert_item({
+            "id": doc_id,
+            "pk": self.store_name,
+            "origKey": key or doc_id,
+            "content": content,
+            "author": author,
+        })
+
+    def propose(self, content: str, author: str) -> None:
+        self._container.upsert_item({
+            "id": uuid.uuid4().hex,
+            "pk": f"{self.store_name}__staged",
+            "content": content,
+            "author": author,
+        })
+
+    def peek_staged(self) -> list[tuple[str, str]]:
+        items = list(self._container.query_items(
+            query="SELECT * FROM c WHERE c.pk = @pk",
+            parameters=[{"name": "@pk", "value": f"{self.store_name}__staged"}],
+            enable_cross_partition_query=True,
+        ))
+        return [(i["author"], i["content"]) for i in items]
+
+    def clear_staged(self) -> None:
+        pk = f"{self.store_name}__staged"
+        items = list(self._container.query_items(
+            query="SELECT c.id FROM c WHERE c.pk = @pk",
+            parameters=[{"name": "@pk", "value": pk}],
+            enable_cross_partition_query=True,
+        ))
+        for i in items:
+            self._container.delete_item(item=i["id"], partition_key=pk)
+
+    def curate_staged(self, pred: Callable[[str], bool] | None = None) -> int:
+        pk = f"{self.store_name}__staged"
+        items = list(self._container.query_items(
+            query="SELECT * FROM c WHERE c.pk = @pk",
+            parameters=[{"name": "@pk", "value": pk}],
+            enable_cross_partition_query=True,
+        ))
+        n = 0
+        for i in items:
+            if pred is None or pred(i["content"]):
+                self.write_or_append(None, i["content"], i["author"])
+                n += 1
+            self._container.delete_item(item=i["id"], partition_key=pk)
+        return n
+
+
+class CosmosActorStateStore(ActorStateStore):
+    def __init__(self, cfg: dict[str, Any]) -> None:
+        self._container = _cosmos_container(cfg, "autoorg-actors")
+
+    def load_all(self) -> list[PersistedActorEntry]:
+        items = list(self._container.query_items(query="SELECT * FROM c", enable_cross_partition_query=True))
+        return [_deserialize_entry(json.loads(i["payloadJson"])) for i in items]
+
+    def save(
+        self,
+        actor_name: str,
+        key: str,
+        state: ActorInstanceState,
+        pending_outbox: list[dict[str, Any]],
+        correlation_id: str,
+    ) -> None:
+        payload = json.dumps({
+            "actor_name": actor_name,
+            "key": key,
+            "correlation_id": correlation_id,
+            "state": _serialize_state(state),
+            "pending_outbox": pending_outbox,
+        })
+        self._container.upsert_item({
+            "id": encode_azure_key(key),
+            "pk": actor_name,
+            "payloadJson": payload,
+        })
+
+
+class CosmosThreadStore:
+    def __init__(self, cfg: dict[str, Any], ttl_hours: float | None = None) -> None:
+        self._ttl = timedelta(hours=ttl_hours) if ttl_hours else None
+        self._container = _cosmos_container(cfg, "autoorg-threads", enable_ttl=True)
+        self.backend_description = f"cosmos (ttl={ttl_hours}h)" if ttl_hours else "cosmos"
+
+    def load(self, agent_name: str, thread_key: str) -> list[dict[str, Any]] | None:
+        from azure.cosmos.exceptions import CosmosResourceNotFoundError  # type: ignore[import-not-found]
+        try:
+            doc = self._container.read_item(item=encode_azure_key(thread_key), partition_key=agent_name)
+        except CosmosResourceNotFoundError:
+            return None
+        if self._ttl is not None and doc.get("savedAtUtc"):
+            if datetime.now(timezone.utc) - datetime.fromisoformat(doc["savedAtUtc"]) > self._ttl:
+                self._container.delete_item(item=doc["id"], partition_key=agent_name)
+                return None
+        return json.loads(doc["sessionJson"])
+
+    def save(self, agent_name: str, thread_key: str, history: list[dict[str, Any]]) -> None:
+        doc: dict[str, Any] = {
+            "id": encode_azure_key(thread_key),
+            "pk": agent_name,
+            "threadKey": thread_key,
+            "sessionJson": json.dumps(history),
+            "savedAtUtc": datetime.now(timezone.utc).isoformat(),
+        }
+        if self._ttl is not None:
+            doc["ttl"] = max(1, int(math.ceil(self._ttl.total_seconds())))
+        self._container.upsert_item(doc)
+
+    def list_keys(self, agent_name: str) -> list[str]:
+        now = datetime.now(timezone.utc)
+        items = list(self._container.query_items(
+            query="SELECT c.threadKey, c.savedAtUtc FROM c WHERE c.pk = @pk",
+            parameters=[{"name": "@pk", "value": agent_name}],
+            enable_cross_partition_query=True,
+        ))
+        out: list[str] = []
+        for i in items:
+            if self._ttl is not None and i.get("savedAtUtc"):
+                if now - datetime.fromisoformat(i["savedAtUtc"]) > self._ttl:
+                    continue
+            out.append(str(i["threadKey"]))
+        return sorted(out)

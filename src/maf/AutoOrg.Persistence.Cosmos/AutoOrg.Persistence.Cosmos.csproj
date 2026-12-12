@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\core\AutoOrg.Core\AutoOrg.Core.csproj" />
+    <ProjectReference Include="..\AutoOrg.Runtime.Foundry\AutoOrg.Runtime.Foundry.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Azure.Cosmos" Version="3.47.2" />
+    <PackageReference Include="Newtonsoft.Json" Version="13.0.3" />
+  </ItemGroup>
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <Description>Azure Cosmos DB persistence backends (actors, threads with native TTL, kv/log memory) for auto-org.</Description>
+  </PropertyGroup>
+
+</Project>

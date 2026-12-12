@@ -13,10 +13,26 @@ Every `auto-org` deployment manages four distinct kinds of state. Separating the
 
 | State layer | What lives here | MAF standalone (`.NET 10`) | MAF + Orleans (`.NET 10`) | LangGraph (`Python 3.12`) |
 | :--- | :--- | :--- | :--- | :--- |
-| Deterministic actor state & outbox | Actor fields, processed envelope IDs, stashed envelopes, pending post-commit outbox | `[actors]` (`in_memory` or `json_dir`) or custom `IActorStateStore` | `[PersistentState("orgActor", "AutoOrgStore")]` in Orleans grain storage | `[actors]` (`in_memory`, `json_dir`, or `sqlite`) or custom `ActorStateStore` |
-| Agent conversation threads (`thread_by`) | Serialized multi-turn LLM sessions and compacted history | `[threads]` (`in_memory` or `json_dir`) via `IAgentThreadStore` | Same `IAgentThreadStore` (or custom Azure/DB implementation) | `[threads]` (`in_memory` or `json_dir`) via `ThreadStore` |
-| Shared & private memory (`memory`, `private_memory`) | KV stores, SHA-256 hash-chained logs, content-addressed artifacts, vector embeddings + quarantine | `[memories.*]` via `IMemoryStoreBackend` | Same `IMemoryStoreBackend` | `[memories.*]` via `MemoryBackend` |
-| Human approval pauses & SLA timers | In-flight approval requests and SLA timeouts | In-process `IHumanApprovalHandler` (or `InteractiveApprovalBroker` in `aorg viz`) | Durable Orleans `IRemindable` timers + grain state | LangGraph `interrupt()` persisted via `checkpointer` (`MemorySaver`, `SqliteSaver`, `PostgresSaver`) |
+| Deterministic actor state & outbox | Actor fields, processed envelope IDs, stashed envelopes, pending post-commit outbox | `[actors]` (`in_memory`, `json_dir`, `postgres`, `azure_table`, `cosmos`) or custom `IActorStateStore` | `[PersistentState("orgActor", "AutoOrgStore")]` in Orleans grain storage | `[actors]` (`in_memory`, `json_dir`, `sqlite`, `postgres`, `azure_table`, `cosmos`) |
+| Agent conversation threads (`thread_by`) | Serialized multi-turn LLM sessions, `ttl_hours` expiration, and compacted history | `[threads]` (`in_memory`, `json_dir`, `postgres`, `azure_table`, `cosmos`) via `IAgentThreadStore` | Same `IAgentThreadStore` | `[threads]` (`in_memory`, `json_dir`, `postgres`, `azure_table`, `cosmos`) via `ThreadStore` |
+| Shared & private memory (`memory`, `private_memory`) | KV stores, SHA-256 hash-chained logs, content-addressed artifacts, `pgvector` / Foundry embeddings + quarantine | `[memories.*]` (`json_kv`, `jsonl_hash_log`, `artifact_dir`, `foundry_embeddings`, `postgres_*`, `azure_blob`, `azure_table`, `cosmos_kv`) | Same `IMemoryStoreBackend` | Same `[memories.*]` backends via `MemoryBackendBase` |
+| Human approval pauses & SLA timers | In-flight approval requests and SLA timeouts | In-process `IHumanApprovalHandler` (or `InteractiveApprovalBroker` in `aorg viz`) | Durable Orleans `IRemindable` timers + grain state | Declarative `[checkpointer]` (`memory`, `sqlite`, `postgres`) persisting native LangGraph `interrupt()` |
+
+---
+
+## Modular optional packages
+
+Core runtimes (`AutoOrg.Runtime.Foundry` and `autoorg-langgraph`) stay lean with zero cloud DB SDK dependencies. Add only the persistence or telemetry package you need:
+
+| Backend family | .NET 10 NuGet package | One-line registration | Python 3.12 extra |
+| :--- | :--- | :--- | :--- |
+| Azure Blob & Table Storage | `AutoOrg.Persistence.AzureStorage` | `AzureStoragePersistence.Register();` | `autoorg-langgraph[azure]` |
+| PostgreSQL & `pgvector` | `AutoOrg.Persistence.Postgres` | `PostgresPersistence.Register();` | `autoorg-langgraph[postgres]` |
+| Azure Cosmos DB | `AutoOrg.Persistence.Cosmos` | `CosmosPersistence.Register();` | `autoorg-langgraph[cosmos]` |
+| LangGraph SQLite checkpointer | (built-in `json_dir` in MAF) | n/a | `autoorg-langgraph[sqlite]` |
+| OpenTelemetry OTLP exporter | `AutoOrg.Telemetry.Otlp` | `AutoOrgOtlpTelemetry.StartFromBindings(...)` | `autoorg-langgraph[otel]` |
+
+All string values in `bindings/aorg.<env>.toml` support `${ENV_VAR}` expansion so connection strings and keys never need to be committed to source control.
 
 ---
 
@@ -65,29 +81,30 @@ Because `storage.WriteStateAsync()` runs before `FlushPendingOutboxAsync()`, gra
 
 ### LangGraph (`Python 3.12`)
 
-`AutoOrgLangGraphEngine` supports three built-in `[actors]` backends with zero extra dependencies (`sqlite` uses Python's stdlib `sqlite3` in WAL mode):
+`AutoOrgLangGraphEngine` wires `[actors]` and `[checkpointer]` directly from `bindings/aorg.<env>.toml` so both actor state and paused LangGraph `interrupt()` human gates survive restarts with zero boilerplate:
 
 ```toml
 [actors]
-backend = "sqlite"     # "in_memory" | "json_dir" | "sqlite"
-path = "../data/actors.db"
+backend = "postgres"     # "in_memory" | "json_dir" | "sqlite" | "postgres" | "azure_table" | "cosmos"
+connection_string = "${POSTGRES_CONN}"
+
+[checkpointer]
+backend = "postgres"     # "memory" | "sqlite" | "postgres"
+connection_string = "${POSTGRES_CONN}"
 ```
 
-On startup, `AutoOrgLangGraphEngine` reloads all saved actor states and dedup sets. Call `recover_pending_outboxes()` to replay any interrupted outbox items, and pass a durable LangGraph `checkpointer` (such as `SqliteSaver` or `PostgresSaver`) so `interrupt()` human approval gates also survive restarts:
+On startup, `AutoOrgLangGraphEngine` reloads all saved actor states and dedup sets. Call `recover_pending_outboxes()` to replay any interrupted outbox items, and use a context manager (`with AutoOrgLangGraphEngine.from_files(...) as engine:`) so checkpointer and OTLP connections flush cleanly on exit:
 
 ```python
-from langgraph.checkpoint.sqlite import SqliteSaver
-from autoorg import AutoOrgLangGraphEngine
-
-with SqliteSaver.from_conn_string("data/checkpoints.db") as checkpointer:
-    engine = AutoOrgLangGraphEngine.from_files(
-        bundle_path="company.orgir.json",
-        bindings_path="bindings/aorg.dev.toml",
-        tools=tools,
-        checkpointer=checkpointer,
-    )
+with AutoOrgLangGraphEngine.from_files(
+    bundle_path="company.orgir.json",
+    bindings_path="bindings/aorg.prod.toml",
+    tools=tools,
+) as engine:
     engine.recover_pending_outboxes()
 ```
+
+For thread expiration, add `ttl_hours = 24` under `[threads]` in both `.NET` and `Python`. For OTLP tracing and `aorg replay`, see [OpenTelemetry and deterministic replay](/observability).
 
 ---
 

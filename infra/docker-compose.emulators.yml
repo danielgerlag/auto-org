@@ -1,0 +1,51 @@
+# Local cloud emulators for auto-org E2E verification (native arm64/amd64, non-conflicting host ports).
+#
+# Start core stack (Azurite + Postgres/pgvector + Jaeger OTLP):
+#   docker compose -f infra/docker-compose.emulators.yml up -d
+#
+# Optionally include Azure Cosmos DB Linux vNext emulator (needs ~500MB extra VM RAM):
+#   docker compose -f infra/docker-compose.emulators.yml --profile cosmos up -d
+#
+# Stop & remove volumes:
+#   docker compose -f infra/docker-compose.emulators.yml --profile cosmos down -v
+
+services:
+  azurite:
+    image: mcr.microsoft.com/azure-storage/azurite:latest
+    command: azurite --blobHost 0.0.0.0 --queueHost 0.0.0.0 --tableHost 0.0.0.0 --loose --skipApiVersionCheck
+    ports:
+      - "11000:10000"   # Blob
+      - "11001:10001"   # Queue
+      - "11002:10002"   # Table
+
+  postgres:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_USER: autoorg
+      POSTGRES_PASSWORD: autoorg
+      POSTGRES_DB: autoorg
+    ports:
+      - "15432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U autoorg -d autoorg"]
+      interval: 2s
+      timeout: 5s
+      retries: 15
+
+  jaeger:
+    image: jaegertracing/all-in-one:latest
+    environment:
+      COLLECTOR_OTLP_ENABLED: "true"
+    ports:
+      - "14317:4317"    # OTLP gRPC
+      - "14318:4318"    # OTLP HTTP
+      - "16686:16686"   # Jaeger UI & Query API
+
+  cosmos:
+    profiles: ["cosmos"]
+    image: mcr.microsoft.com/cosmosdb/linux/azure-cosmos-emulator:vnext-preview
+    environment:
+      PROTOCOL: http
+    ports:
+      - "18081:8081"
+      - "11234:1234"

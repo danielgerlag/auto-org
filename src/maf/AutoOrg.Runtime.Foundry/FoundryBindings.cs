@@ -23,7 +23,9 @@ public sealed record FoundryRuntimeConfig(
     CopilotBindingEntry? CopilotBinding = null,
     CompactionBindingEntry? ThreadCompaction = null,
     IReadOnlyDictionary<string, CompactionBindingEntry>? AgentCompactions = null,
-    ActorStoreBindingEntry? ActorBinding = null)
+    ActorStoreBindingEntry? ActorBinding = null,
+    CheckpointerBindingEntry? CheckpointerBinding = null,
+    TelemetryBindingEntry? TelemetryBinding = null)
 {
     public CompactionBindingEntry? ResolveCompaction(string agentName)
     {
@@ -58,7 +60,9 @@ public sealed record FoundryRuntimeConfig(
             CopilotBinding: parsed.Copilot,
             ThreadCompaction: parsed.ThreadCompaction,
             AgentCompactions: parsed.AgentCompactionBindings.Count > 0 ? parsed.AgentCompactionBindings : null,
-            ActorBinding: parsed.Actors);
+            ActorBinding: parsed.Actors,
+            CheckpointerBinding: parsed.Checkpointer,
+            TelemetryBinding: parsed.Telemetry);
     }
 }
 

@@ -6,6 +6,7 @@ from .actor_store import (
     SqliteActorStateStore,
     create_actor_state_store,
 )
+from .backends import register_actor_store, register_memory_backend, register_thread_store
 from .bindings import load_bindings, validate_tunables
 from .engine import AutoOrgLangGraphEngine
 from .foundry_drivers import FoundryJudgeDriver, InMemoryThreadStore, JsonDirThreadStore, LangGraphFoundryAgentRunner
@@ -51,6 +52,9 @@ __all__ = [
     "create_actor_state_store",
     "load_bindings",
     "materialize_langgraph_org",
+    "register_actor_store",
+    "register_memory_backend",
+    "register_thread_store",
     "validate_tunables",
     "verify_decision_table_z3",
 ]

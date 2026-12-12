@@ -467,6 +467,16 @@ public sealed class FoundrySemanticMemoryBackend : IMemoryStoreBackend
 
 public static class MemoryBackendFactory
 {
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<
+        string,
+        Func<string, MemoryKind, MemoryBindingEntry, string, OpenAIClient?, IMemoryStoreBackend>> _registry =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    public static void Register(
+        string backendName,
+        Func<string, MemoryKind, MemoryBindingEntry, string, OpenAIClient?, IMemoryStoreBackend> factory)
+        => _registry[backendName] = factory;
+
     public static IMemoryStoreBackend Create(
         string storeName,
         MemoryKind kind,
@@ -476,6 +486,9 @@ public static class MemoryBackendFactory
     {
         if (binding is null || binding.Backend == "in_memory")
             return new InMemoryStoreBackend(storeName, kind);
+
+        if (_registry.TryGetValue(binding.Backend, out var customFactory))
+            return customFactory(storeName, kind, binding, baseDirectory, openAiClient);
 
         string ResolvePath(string fallbackFile)
         {

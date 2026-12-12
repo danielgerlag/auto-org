@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import math
+import os
 from pathlib import Path
+import re
 import tomllib
 from typing import Any
 
@@ -11,9 +13,24 @@ class OrgBindingsValidationError(ValueError):
     pass
 
 
+_ENV_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+
+
+def _expand_env(obj: Any) -> Any:
+    if isinstance(obj, str):
+        if "${" not in obj:
+            return obj
+        return _ENV_RE.sub(lambda m: os.environ.get(m.group(1), m.group(0)), obj)
+    if isinstance(obj, dict):
+        return {k: _expand_env(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_expand_env(v) for v in obj]
+    return obj
+
+
 def load_bindings(path: str | Path) -> dict[str, Any]:
     with open(path, "rb") as f:
-        return tomllib.load(f)
+        return _expand_env(tomllib.load(f))
 
 
 def extract_tunable_bounds(bundle: dict[str, Any]) -> dict[str, tuple[float, float]]:

@@ -183,6 +183,7 @@ public sealed class OrgFabricEngine : IAsyncDisposable
     public ScopedMemoryBroker Memory { get; }
     public IAgentThreadStore Threads { get; }
     public IActorStateStore ActorStore { get; }
+    public JsonlReplayRecorder? ReplayRecorder { get; }
     public IThreadCompactor? ThreadCompactor { get; set; }
     public event Action<RealtimeOrgSignal>? OnSignal;
     public event Action<ExternalOutputEvent>? OnExternalOutput;
@@ -234,6 +235,13 @@ public sealed class OrgFabricEngine : IAsyncDisposable
         Memory = new ScopedMemoryBroker(_spec, config.MemoryBindings, config.BaseDirectory, _openAiClient);
         Threads = AgentThreadStoreFactory.Create(config.ThreadBinding, config.BaseDirectory);
         ActorStore = actorStateStore ?? ActorStateStoreFactory.Create(config.ActorBinding, config.BaseDirectory);
+        if (!string.IsNullOrWhiteSpace(config.TelemetryBinding?.ReplayLogPath))
+        {
+            var rel = config.TelemetryBinding.ReplayLogPath!;
+            var root = config.BaseDirectory ?? Directory.GetCurrentDirectory();
+            var full = Path.IsPathRooted(rel) ? rel : Path.GetFullPath(Path.Combine(root, rel));
+            ReplayRecorder = new JsonlReplayRecorder(full);
+        }
 
         _actors = _spec.Actors.ToDictionary(a => a.Name, StringComparer.Ordinal);
         _agents = _spec.Agents.ToDictionary(a => a.Name, StringComparer.Ordinal);
@@ -454,6 +462,16 @@ public sealed class OrgFabricEngine : IAsyncDisposable
         await lockObj.WaitAsync(ct);
         try
         {
+            using var turnActivity = OrgTelemetry.Source.StartActivity("org.turn");
+            turnActivity?.SetTag("org.name", _spec.Name);
+            turnActivity?.SetTag("org.law_sha256", _bundle.LawSha256);
+            turnActivity?.SetTag("org.actor", actor.Name);
+            turnActivity?.SetTag("org.key", key);
+            turnActivity?.SetTag("org.correlation_id", corrId);
+            turnActivity?.SetTag("org.envelope_id", env.EnvelopeId);
+            turnActivity?.SetTag("org.msg_type", env.MsgType);
+            turnActivity?.SetTag("org.sender", env.Sender);
+
             var committedState = _actorStates[actor.Name].GetOrAdd(key, _ => ActorInstanceState.CreateInitial(actor));
             EmitNodeStatus(corrId, actor.Name, "active", $"on {env.MsgType}");
             var sw = Stopwatch.StartNew();
@@ -465,10 +483,12 @@ public sealed class OrgFabricEngine : IAsyncDisposable
             }
             catch (OrgAclDeniedException ex)
             {
+                turnActivity?.SetStatus(ActivityStatusCode.Error, ex.Message);
                 throw new OrgSecurityViolationException(ex.Message);
             }
 
             var step = session.Advance();
+            var effectResults = new List<object?>();
 
             while (step is NeedPreCommitEffect need)
             {
@@ -479,10 +499,13 @@ public sealed class OrgFabricEngine : IAsyncDisposable
                     InvokeExternFnEffect ee => await ExecuteExternFnAsync(corrId, actor.Name, ee, ct),
                     _ => throw new NotSupportedException($"Unknown pre-commit effect: {need.Effect}")
                 };
+                effectResults.Add(effectResult);
                 step = session.Resume(need.ContinuationId, effectResult);
             }
 
             sw.Stop();
+            ReplayRecorder?.RecordActorTurn(env, effectResults);
+            turnActivity?.SetTag("org.outcome", step.GetType().Name);
 
             switch (step)
             {
@@ -545,9 +568,16 @@ public sealed class OrgFabricEngine : IAsyncDisposable
     private async Task<object?> ExecuteJudgeEffectAsync(string corrId, string actorName, EvalJudgeEffect je, CancellationToken ct)
     {
         var jdecl = _judges[je.JudgeName];
+        using var activity = OrgTelemetry.Source.StartActivity("org.judge");
+        activity?.SetTag("org.name", _spec.Name);
+        activity?.SetTag("org.correlation_id", corrId);
+        activity?.SetTag("org.actor", actorName);
+        activity?.SetTag("org.judge", jdecl.Name);
         EmitPacket(corrId, actorName, jdecl.Name, "judge", "judge");
         EmitNodeStatus(corrId, jdecl.Name, "active", "evaluating logprobs...");
         var jRes = await _judgeDriver.EvaluateAsync(jdecl, je.Evidence, ct);
+        activity?.SetTag("org.latency_ms", jRes.LatencyMs);
+        activity?.SetTag("org.summary", jRes.RawTelemetrySummary);
         EmitPacket(corrId, jdecl.Name, actorName, $"{jRes.LatencyMs}ms", "judge");
         EmitNodeStatus(corrId, jdecl.Name, "success", jRes.RawTelemetrySummary);
         RecordFlight(corrId, $"Judge:{jdecl.Name}", "JUDGE_EVAL",
@@ -601,18 +631,27 @@ public sealed class OrgFabricEngine : IAsyncDisposable
             switch (eff)
             {
                 case InvokeIrreversibleToolOutbox irr:
-                    if (!_tools.TryGetValue(irr.ToolName, out var tool))
-                        throw new InvalidOperationException($"Missing Plane 3 tool adapter for '{irr.ToolName}'.");
-                    EmitPacket(corrId, actor.Name, irr.ToolName, $"{irr.OpName} [outbox]", "tool");
-                    EmitNodeStatus(corrId, irr.ToolName, "active", $"{irr.OpName} (idempotent)");
-                    var sw = Stopwatch.StartNew();
-                    var ctx = new OrgCallContext(corrId, actor.Name, IdempotencyKey: irr.IdempotencyKey);
-                    var res = await tool.InvokeAsync(irr.OpName, ctx, irr.NamedArgs, ct);
-                    sw.Stop();
-                    EmitPacket(corrId, irr.ToolName, actor.Name, "OK", "tool");
-                    EmitNodeStatus(corrId, irr.ToolName, "success", $"{irr.OpName} ({sw.ElapsedMilliseconds}ms)");
-                    RecordFlight(corrId, $"Tool:{irr.ToolName}.{irr.OpName}", "OUTBOX_IRREVERSIBLE_CALL",
-                        $"idem={irr.IdempotencyKey} => {res}", sw.ElapsedMilliseconds);
+                    using (var outboxActivity = OrgTelemetry.Source.StartActivity("org.outbox"))
+                    {
+                        outboxActivity?.SetTag("org.name", _spec.Name);
+                        outboxActivity?.SetTag("org.correlation_id", corrId);
+                        outboxActivity?.SetTag("org.actor", actor.Name);
+                        outboxActivity?.SetTag("org.outbox.kind", "irreversible_tool");
+                        outboxActivity?.SetTag("org.tool", $"{irr.ToolName}.{irr.OpName}");
+                        outboxActivity?.SetTag("org.idempotency_key", irr.IdempotencyKey);
+                        if (!_tools.TryGetValue(irr.ToolName, out var tool))
+                            throw new InvalidOperationException($"Missing Plane 3 tool adapter for '{irr.ToolName}'.");
+                        EmitPacket(corrId, actor.Name, irr.ToolName, $"{irr.OpName} [outbox]", "tool");
+                        EmitNodeStatus(corrId, irr.ToolName, "active", $"{irr.OpName} (idempotent)");
+                        var sw = Stopwatch.StartNew();
+                        var ctx = new OrgCallContext(corrId, actor.Name, IdempotencyKey: irr.IdempotencyKey);
+                        var res = await tool.InvokeAsync(irr.OpName, ctx, irr.NamedArgs, ct);
+                        sw.Stop();
+                        EmitPacket(corrId, irr.ToolName, actor.Name, "OK", "tool");
+                        EmitNodeStatus(corrId, irr.ToolName, "success", $"{irr.OpName} ({sw.ElapsedMilliseconds}ms)");
+                        RecordFlight(corrId, $"Tool:{irr.ToolName}.{irr.OpName}", "OUTBOX_IRREVERSIBLE_CALL",
+                            $"idem={irr.IdempotencyKey} => {res}", sw.ElapsedMilliseconds);
+                    }
                     break;
 
                 case AppendMemoryOutbox am:
@@ -635,38 +674,48 @@ public sealed class OrgFabricEngine : IAsyncDisposable
                     break;
 
                 case RequestApprovalOutbox ra:
-                    EmitPacket(corrId, actor.Name, ra.RoleName, $"approve? ({ra.BoundHash})", "governance");
-                    EmitNodeStatus(corrId, ra.RoleName, "waiting_human", $"Awaiting sign-off ({ra.BoundHash})");
-                    EmitNodeStatus(corrId, actor.Name, "waiting_human", $"Paused on {ra.RoleName}");
-                    RecordFlight(corrId, $"HumanGate:{ra.RoleName}", "APPROVAL_REQUESTED", $"actor={actor.Name}[{key}] hash={ra.BoundHash}");
-
-                    var decision = await _approvalHandler.RequestApprovalAsync(
-                        new HumanApprovalRequest(corrId, actor.Name, ra.RoleName, ra.BoundHash, committedState.SnapshotForSerialization()), ct);
-
-                    EmitNodeStatus(corrId, ra.RoleName, decision.Approved ? "success" : "error",
-                        decision.Approved ? $"Approved ({ra.BoundHash})" : "Rejected");
-                    RecordFlight(corrId, $"Role:{ra.RoleName}", decision.Approved ? "APPROVAL_GRANTED" : "APPROVAL_REJECTED",
-                        $"by={decision.PrincipalId} reason={decision.Reason}");
-
-                    if (decision.Approved)
+                    using (var gateActivity = OrgTelemetry.Source.StartActivity("org.human_gate"))
                     {
-                        EmitPacket(corrId, ra.RoleName, actor.Name, "ApprovalGranted", "governance");
-                        EnqueueForCorrelation(new OrgEnvelope(
-                            EnvelopeId: $"env_{Guid.NewGuid():N}"[..16],
-                            CorrelationId: corrId,
-                            Sender: ra.RoleName,
-                            Target: actor.Name,
-                            MsgType: "ApprovalGranted",
-                            Payload: new Dictionary<string, object?>(StringComparer.Ordinal)
-                            {
-                                [actor.KeyBy?.Name ?? "task_id"] = key,
-                                ["role"] = ra.RoleName,
-                                ["payload_hash"] = ra.BoundHash
-                            }));
-                    }
-                    else
-                    {
-                        lock (_escalations) _escalations.Add($"{ra.RoleName}:{key}:Rejected({decision.Reason})");
+                        gateActivity?.SetTag("org.name", _spec.Name);
+                        gateActivity?.SetTag("org.correlation_id", corrId);
+                        gateActivity?.SetTag("org.actor", actor.Name);
+                        gateActivity?.SetTag("org.role", ra.RoleName);
+                        gateActivity?.SetTag("org.bound_hash", ra.BoundHash);
+                        EmitPacket(corrId, actor.Name, ra.RoleName, $"approve? ({ra.BoundHash})", "governance");
+                        EmitNodeStatus(corrId, ra.RoleName, "waiting_human", $"Awaiting sign-off ({ra.BoundHash})");
+                        EmitNodeStatus(corrId, actor.Name, "waiting_human", $"Paused on {ra.RoleName}");
+                        RecordFlight(corrId, $"HumanGate:{ra.RoleName}", "APPROVAL_REQUESTED", $"actor={actor.Name}[{key}] hash={ra.BoundHash}");
+
+                        var decision = await _approvalHandler.RequestApprovalAsync(
+                            new HumanApprovalRequest(corrId, actor.Name, ra.RoleName, ra.BoundHash, committedState.SnapshotForSerialization()), ct);
+                        gateActivity?.SetTag("org.approved", decision.Approved);
+                        gateActivity?.SetTag("org.principal", decision.PrincipalId);
+
+                        EmitNodeStatus(corrId, ra.RoleName, decision.Approved ? "success" : "error",
+                            decision.Approved ? $"Approved ({ra.BoundHash})" : "Rejected");
+                        RecordFlight(corrId, $"Role:{ra.RoleName}", decision.Approved ? "APPROVAL_GRANTED" : "APPROVAL_REJECTED",
+                            $"by={decision.PrincipalId} reason={decision.Reason}");
+
+                        if (decision.Approved)
+                        {
+                            EmitPacket(corrId, ra.RoleName, actor.Name, "ApprovalGranted", "governance");
+                            EnqueueForCorrelation(new OrgEnvelope(
+                                EnvelopeId: $"env_{Guid.NewGuid():N}"[..16],
+                                CorrelationId: corrId,
+                                Sender: ra.RoleName,
+                                Target: actor.Name,
+                                MsgType: "ApprovalGranted",
+                                Payload: new Dictionary<string, object?>(StringComparer.Ordinal)
+                                {
+                                    [actor.KeyBy?.Name ?? "task_id"] = key,
+                                    ["role"] = ra.RoleName,
+                                    ["payload_hash"] = ra.BoundHash
+                                }));
+                        }
+                        else
+                        {
+                            lock (_escalations) _escalations.Add($"{ra.RoleName}:{key}:Rejected({decision.Reason})");
+                        }
                     }
                     break;
 
@@ -844,6 +893,14 @@ public sealed class OrgFabricEngine : IAsyncDisposable
         }
 
         string threadNote = "fresh";
+        using var agentActivity = OrgTelemetry.Source.StartActivity("org.agent");
+        agentActivity?.SetTag("org.name", _spec.Name);
+        agentActivity?.SetTag("org.law_sha256", _bundle.LawSha256);
+        agentActivity?.SetTag("org.correlation_id", corrId);
+        agentActivity?.SetTag("org.agent", agent.Name);
+        agentActivity?.SetTag("org.model", deployment);
+        agentActivity?.SetTag("org.provider", tierBinding.Provider);
+        agentActivity?.SetTag("org.msg_type", msgType);
         EmitNodeStatus(corrId, agent.Name, "active",
             threadKey is not null ? $"Thinking ({deployment} · thread={threadKey})..." : $"Thinking ({deployment})...");
         var sw = Stopwatch.StartNew();

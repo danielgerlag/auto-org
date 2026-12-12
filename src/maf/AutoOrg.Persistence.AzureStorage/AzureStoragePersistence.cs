@@ -1,0 +1,405 @@
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using AutoOrg.Core;
+using AutoOrg.Runtime.Foundry;
+using Azure;
+using Azure.Data.Tables;
+using Azure.Storage.Blobs;
+
+namespace AutoOrg.Persistence.AzureStorage;
+
+public static class AzureStoragePersistence
+{
+    public static void Register()
+    {
+        MemoryBackendFactory.Register("azure_blob", (storeName, kind, binding, _, _) =>
+        {
+            var conn = RequireOption(binding.Options, "connection_string", "azure_blob");
+            var container = binding.Options?.GetValueOrDefault("container") ?? SanitizeContainer($"autoorg-{storeName}");
+            return new AzureBlobMemoryBackend(storeName, kind, conn, container);
+        });
+
+        MemoryBackendFactory.Register("azure_table", (storeName, kind, binding, _, _) =>
+        {
+            var conn = RequireOption(binding.Options, "connection_string", "azure_table");
+            var table = binding.Options?.GetValueOrDefault("table") ?? SanitizeTable($"AutoOrgMem{storeName}");
+            return new AzureTableMemoryBackend(storeName, kind, conn, table);
+        });
+
+        ActorStateStoreFactory.Register("azure_table", (binding, _) =>
+        {
+            var conn = RequireOption(binding.Options, "connection_string", "actors.azure_table");
+            var table = binding.Options?.GetValueOrDefault("table") ?? "AutoOrgActors";
+            return new AzureTableActorStateStore(conn, table);
+        });
+
+        AgentThreadStoreFactory.Register("azure_table", (binding, _) =>
+        {
+            var conn = RequireOption(binding.Options, "connection_string", "threads.azure_table");
+            var table = binding.Options?.GetValueOrDefault("table") ?? "AutoOrgThreads";
+            var ttl = binding.TtlHours is { } h ? TimeSpan.FromHours(h) : (TimeSpan?)null;
+            return new AzureTableAgentThreadStore(conn, table, ttl);
+        });
+    }
+
+    private static string RequireOption(IReadOnlyDictionary<string, string>? options, string key, string context)
+        => options is not null && options.TryGetValue(key, out var v) && !string.IsNullOrWhiteSpace(v)
+            ? v
+            : throw new InvalidOperationException($"Missing required '{key}' option for {context} backend.");
+
+    private static string SanitizeContainer(string raw)
+    {
+        var clean = new string(raw.ToLowerInvariant().Select(c => char.IsLetterOrDigit(c) ? c : '-').ToArray()).Trim('-');
+        while (clean.Contains("--", StringComparison.Ordinal)) clean = clean.Replace("--", "-", StringComparison.Ordinal);
+        return clean.Length < 3 ? "autoorg-store" : (clean.Length > 63 ? clean[..63].TrimEnd('-') : clean);
+    }
+
+    private static string SanitizeTable(string raw)
+    {
+        var clean = new string(raw.Where(char.IsLetterOrDigit).ToArray());
+        if (clean.Length == 0 || !char.IsLetter(clean[0])) clean = "T" + clean;
+        return clean.Length > 63 ? clean[..63] : clean;
+    }
+}
+
+public sealed class AzureBlobMemoryBackend : IMemoryStoreBackend
+{
+    private readonly BlobContainerClient _container;
+    private readonly List<(string ProposedBy, string Entry)> _staged = [];
+    private readonly object _lock = new();
+
+    public string StoreName { get; }
+    public MemoryKind Kind { get; }
+    public string BackendDescription => $"azure_blob ({_container.Name})";
+
+    public AzureBlobMemoryBackend(string storeName, MemoryKind kind, string connectionString, string containerName)
+    {
+        StoreName = storeName;
+        Kind = kind;
+        _container = new BlobContainerClient(connectionString, containerName);
+        _container.CreateIfNotExists();
+    }
+
+    public IReadOnlyList<string> ReadAll()
+    {
+        var items = new List<string>();
+        foreach (var blob in _container.GetBlobs(prefix: "entries/"))
+        {
+            var content = _container.GetBlobClient(blob.Name).DownloadContent().Value.Content.ToString();
+            var shortName = blob.Name["entries/".Length..];
+            items.Add(Kind == MemoryKind.Artifact ? $"[{shortName}] {content}" : content);
+        }
+        return items;
+    }
+
+    public IReadOnlyList<string> Query(string queryText, int topK = 5)
+        => ReadAll()
+            .OrderByDescending(c => ScoreTokens(queryText, c))
+            .Take(topK)
+            .ToList();
+
+    public void WriteOrAppend(string? key, string content, string author)
+    {
+        string blobName;
+        if (Kind == MemoryKind.Artifact)
+        {
+            var sha = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(content))).ToLowerInvariant();
+            blobName = $"entries/{sha[..16]}.txt";
+        }
+        else
+        {
+            var safe = string.IsNullOrWhiteSpace(key) ? $"entry-{Guid.NewGuid():N}" : AzureTableMemoryBackend.EncodeKey(key);
+            blobName = $"entries/{safe}.txt";
+        }
+
+        _container.GetBlobClient(blobName).Upload(BinaryData.FromString(content), overwrite: true);
+    }
+
+    public void Propose(string content, string author)
+    {
+        var name = $"staged/{DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()}-{Guid.NewGuid():N}.json";
+        var payload = JsonSerializer.Serialize(new { ProposedBy = author, Entry = content });
+        _container.GetBlobClient(name).Upload(BinaryData.FromString(payload), overwrite: true);
+        lock (_lock) _staged.Add((author, content));
+    }
+
+    public IReadOnlyList<(string ProposedBy, string Entry)> PeekStaged()
+        => ListStagedWithIds().Select(x => (x.Author, x.Entry)).ToList();
+
+    private List<(string BlobName, string Author, string Entry)> ListStagedWithIds()
+    {
+        var list = new List<(string, string, string)>();
+        foreach (var blob in _container.GetBlobs(prefix: "staged/"))
+        {
+            var raw = _container.GetBlobClient(blob.Name).DownloadContent().Value.Content.ToString();
+            using var doc = JsonDocument.Parse(raw);
+            var root = doc.RootElement;
+            var author = root.TryGetProperty("ProposedBy", out var a1) ? a1.GetString() ?? ""
+                : (root.TryGetProperty("author", out var a2) ? a2.GetString() ?? "" : "");
+            var entry = root.TryGetProperty("Entry", out var e1) ? e1.GetString() ?? ""
+                : (root.TryGetProperty("entry", out var e2) ? e2.GetString() ?? "" : "");
+            list.Add((blob.Name, author, entry));
+        }
+        return list;
+    }
+
+    public void ClearStaged()
+    {
+        foreach (var blob in _container.GetBlobs(prefix: "staged/"))
+            _container.DeleteBlobIfExists(blob.Name);
+        lock (_lock) _staged.Clear();
+    }
+
+    public int CurateStaged(Func<string, bool>? filter = null)
+    {
+        var pending = ListStagedWithIds();
+        int promoted = 0;
+        foreach (var (blobName, author, entry) in pending)
+        {
+            if (filter is null || filter(entry))
+            {
+                WriteOrAppend(null, entry, author);
+                promoted++;
+            }
+            _container.DeleteBlobIfExists(blobName);
+        }
+        return promoted;
+    }
+
+    private static double ScoreTokens(string q, string doc)
+    {
+        var qTokens = q.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (qTokens.Length == 0) return 0;
+        return qTokens.Count(t => doc.Contains(t, StringComparison.OrdinalIgnoreCase)) / (double)qTokens.Length;
+    }
+}
+
+public sealed class AzureTableMemoryBackend : IMemoryStoreBackend
+{
+    private readonly TableClient _table;
+    private readonly string _partition;
+
+    public string StoreName { get; }
+    public MemoryKind Kind { get; }
+    public string BackendDescription => $"azure_table ({_table.Name})";
+
+    public AzureTableMemoryBackend(string storeName, MemoryKind kind, string connectionString, string tableName)
+    {
+        StoreName = storeName;
+        Kind = kind;
+        _partition = EncodeKey(storeName);
+        _table = new TableClient(connectionString, tableName);
+        _table.CreateIfNotExists();
+    }
+
+    public IReadOnlyList<string> ReadAll()
+    {
+        var results = new List<string>();
+        foreach (var e in _table.Query<TableEntity>(x => x.PartitionKey == _partition))
+        {
+            var val = e.GetString("Content") ?? "";
+            var origKey = e.GetString("OrigKey");
+            results.Add(Kind == MemoryKind.Kv && !string.IsNullOrEmpty(origKey) ? $"{origKey}={val}" : val);
+        }
+        return results;
+    }
+
+    public IReadOnlyList<string> Query(string queryText, int topK = 5)
+        => ReadAll()
+            .OrderByDescending(c => queryText.Split(' ', StringSplitOptions.RemoveEmptyEntries).Count(t => c.Contains(t, StringComparison.OrdinalIgnoreCase)))
+            .Take(topK)
+            .ToList();
+
+    public void WriteOrAppend(string? key, string content, string author)
+    {
+        var rowKey = Kind == MemoryKind.Kv && !string.IsNullOrWhiteSpace(key)
+            ? EncodeKey(key)
+            : $"{DateTimeOffset.UtcNow.ToUnixTimeMilliseconds():D19}_{Guid.NewGuid():N}"[..32];
+        var entity = new TableEntity(_partition, rowKey)
+        {
+            ["OrigKey"] = key ?? rowKey,
+            ["Content"] = content,
+            ["Author"] = author,
+            ["UpdatedUtc"] = DateTimeOffset.UtcNow.ToString("O")
+        };
+        _table.UpsertEntity(entity, TableUpdateMode.Replace);
+    }
+
+    public void Propose(string content, string author)
+    {
+        var entity = new TableEntity($"{_partition}_staged", $"{DateTimeOffset.UtcNow.ToUnixTimeMilliseconds():D19}_{Guid.NewGuid():N}"[..32])
+        {
+            ["Content"] = content,
+            ["Author"] = author
+        };
+        _table.UpsertEntity(entity, TableUpdateMode.Replace);
+    }
+
+    public IReadOnlyList<(string ProposedBy, string Entry)> PeekStaged()
+        => _table.Query<TableEntity>(x => x.PartitionKey == $"{_partition}_staged")
+            .Select(e => (e.GetString("Author") ?? "", e.GetString("Content") ?? ""))
+            .ToList();
+
+    public void ClearStaged()
+    {
+        foreach (var e in _table.Query<TableEntity>(x => x.PartitionKey == $"{_partition}_staged"))
+            _table.DeleteEntity(e.PartitionKey, e.RowKey);
+    }
+
+    public int CurateStaged(Func<string, bool>? filter = null)
+    {
+        var pending = _table.Query<TableEntity>(x => x.PartitionKey == $"{_partition}_staged").ToList();
+        int promoted = 0;
+        foreach (var e in pending)
+        {
+            var author = e.GetString("Author") ?? "";
+            var entry = e.GetString("Content") ?? "";
+            if (filter is null || filter(entry))
+            {
+                WriteOrAppend(null, entry, author);
+                promoted++;
+            }
+            _table.DeleteEntity(e.PartitionKey, e.RowKey);
+        }
+        return promoted;
+    }
+
+    internal static string EncodeKey(string raw)
+    {
+        var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(raw)))[..12].ToLowerInvariant();
+        var prefix = new string(raw.Select(c => char.IsLetterOrDigit(c) || c is '-' or '_' ? c : '_').ToArray());
+        if (prefix.Length > 40) prefix = prefix[..40];
+        return $"{prefix}_{hash}";
+    }
+}
+
+public sealed class AzureTableActorStateStore : IActorStateStore
+{
+    private readonly TableClient _table;
+
+    public AzureTableActorStateStore(string connectionString, string tableName = "AutoOrgActors")
+    {
+        _table = new TableClient(connectionString, tableName);
+        _table.CreateIfNotExists();
+    }
+
+    public async Task<IReadOnlyList<ActorPersistedEntry>> LoadAllAsync(
+        IReadOnlyDictionary<string, ActorDecl> actors,
+        CancellationToken ct = default)
+    {
+        var results = new List<ActorPersistedEntry>();
+        await foreach (var entity in _table.QueryAsync<TableEntity>(cancellationToken: ct))
+        {
+            var payload = entity.GetString("PayloadJson");
+            if (string.IsNullOrWhiteSpace(payload)) continue;
+            var entry = ActorStateCodec.DeserializeEntry(payload, actors);
+            if (entry is not null) results.Add(entry);
+        }
+        return results;
+    }
+
+    public async Task SaveAsync(
+        string actorName,
+        string key,
+        ActorInstanceState state,
+        IReadOnlyList<OutboxEffect> pendingOutbox,
+        string correlationId,
+        CancellationToken ct = default)
+    {
+        var payload = ActorStateCodec.SerializeEntry(actorName, key, state, pendingOutbox, correlationId);
+        var entity = new TableEntity(AzureTableMemoryBackend.EncodeKey(actorName), AzureTableMemoryBackend.EncodeKey(key))
+        {
+            ["PayloadJson"] = payload,
+            ["UpdatedUtc"] = DateTimeOffset.UtcNow.ToString("O")
+        };
+        await _table.UpsertEntityAsync(entity, TableUpdateMode.Replace, ct).ConfigureAwait(false);
+    }
+
+    public Task ClearPendingOutboxAsync(
+        string actorName,
+        string key,
+        ActorInstanceState state,
+        string correlationId,
+        CancellationToken ct = default)
+        => SaveAsync(actorName, key, state, [], correlationId, ct);
+}
+
+public sealed class AzureTableAgentThreadStore : IAgentThreadStore
+{
+    private readonly TableClient _table;
+    private readonly TimeSpan? _ttl;
+
+    public string BackendDescription => _ttl is { } t ? $"azure_table ({_table.Name}, ttl={t.TotalHours:0.##}h)" : $"azure_table ({_table.Name})";
+
+    public AzureTableAgentThreadStore(string connectionString, string tableName = "AutoOrgThreads", TimeSpan? ttl = null)
+    {
+        _ttl = ttl;
+        _table = new TableClient(connectionString, tableName);
+        _table.CreateIfNotExists();
+    }
+
+    public async Task<JsonElement?> LoadAsync(string agentName, string threadKey, CancellationToken ct = default)
+    {
+        try
+        {
+            var resp = await _table.GetEntityAsync<TableEntity>(
+                AzureTableMemoryBackend.EncodeKey(agentName),
+                AzureTableMemoryBackend.EncodeKey(threadKey),
+                cancellationToken: ct).ConfigureAwait(false);
+            var e = resp.Value;
+            if (_ttl is { } ttl && DateTimeOffset.TryParse(e.GetString("SavedAtUtc"), out var savedAt) && DateTimeOffset.UtcNow - savedAt > ttl)
+            {
+                await DeleteAsync(agentName, threadKey, ct).ConfigureAwait(false);
+                return null;
+            }
+            var json = e.GetString("SessionJson");
+            if (string.IsNullOrWhiteSpace(json)) return null;
+            using var doc = JsonDocument.Parse(json);
+            return doc.RootElement.Clone();
+        }
+        catch (RequestFailedException ex) when (ex.Status == 404)
+        {
+            return null;
+        }
+    }
+
+    public async Task SaveAsync(string agentName, string threadKey, JsonElement serializedSession, CancellationToken ct = default)
+    {
+        var entity = new TableEntity(
+            AzureTableMemoryBackend.EncodeKey(agentName),
+            AzureTableMemoryBackend.EncodeKey(threadKey))
+        {
+            ["ThreadKey"] = threadKey,
+            ["SessionJson"] = serializedSession.GetRawText(),
+            ["SavedAtUtc"] = DateTimeOffset.UtcNow.ToString("O")
+        };
+        await _table.UpsertEntityAsync(entity, TableUpdateMode.Replace, ct).ConfigureAwait(false);
+    }
+
+    public IReadOnlyList<string> ListThreadKeys(string agentName)
+    {
+        var pk = AzureTableMemoryBackend.EncodeKey(agentName);
+        var now = DateTimeOffset.UtcNow;
+        var keys = new List<string>();
+        foreach (var e in _table.Query<TableEntity>(x => x.PartitionKey == pk))
+        {
+            if (_ttl is { } ttl && DateTimeOffset.TryParse(e.GetString("SavedAtUtc"), out var savedAt) && now - savedAt > ttl)
+                continue;
+            keys.Add(e.GetString("ThreadKey") ?? e.RowKey);
+        }
+        return keys.OrderBy(k => k, StringComparer.Ordinal).ToList();
+    }
+
+    public async Task DeleteAsync(string agentName, string threadKey, CancellationToken ct = default)
+    {
+        try
+        {
+            await _table.DeleteEntityAsync(
+                AzureTableMemoryBackend.EncodeKey(agentName),
+                AzureTableMemoryBackend.EncodeKey(threadKey),
+                cancellationToken: ct).ConfigureAwait(false);
+        }
+        catch (RequestFailedException ex) when (ex.Status == 404) { }
+    }
+}

@@ -10,9 +10,29 @@ public sealed record ModelTierEntry(
     IReadOnlyList<string>? AllowBuiltinTools = null,
     string? SystemMessageMode = null);
 public sealed record DecisionTierEntry(string Deployment, string Mode = "calibrated_logprobs", string Provider = "foundry");
-public sealed record MemoryBindingEntry(string Backend, string? Path = null, string? Deployment = null);
-public sealed record ThreadStoreBindingEntry(string Backend, string? Path = null);
-public sealed record ActorStoreBindingEntry(string Backend, string? Path = null);
+public sealed record MemoryBindingEntry(
+    string Backend,
+    string? Path = null,
+    string? Deployment = null,
+    IReadOnlyDictionary<string, string>? Options = null);
+public sealed record ThreadStoreBindingEntry(
+    string Backend,
+    string? Path = null,
+    double? TtlHours = null,
+    IReadOnlyDictionary<string, string>? Options = null);
+public sealed record ActorStoreBindingEntry(
+    string Backend,
+    string? Path = null,
+    IReadOnlyDictionary<string, string>? Options = null);
+public sealed record CheckpointerBindingEntry(
+    string Backend,
+    string? Path = null,
+    string? ConnectionString = null,
+    IReadOnlyDictionary<string, string>? Options = null);
+public sealed record TelemetryBindingEntry(
+    string? OtlpEndpoint = null,
+    string? ServiceName = null,
+    string? ReplayLogPath = null);
 public sealed record CompactionBindingEntry(
     string Strategy = "none",          // "none" | "sliding_window" | "summarize"
     int TriggerTokens = 60_000,
@@ -49,7 +69,9 @@ public sealed record OrgBindingsConfig(
     CopilotBindingEntry? Copilot = null,
     CompactionBindingEntry? ThreadCompaction = null,
     IReadOnlyDictionary<string, CompactionBindingEntry>? AgentCompactions = null,
-    ActorStoreBindingEntry? Actors = null)
+    ActorStoreBindingEntry? Actors = null,
+    CheckpointerBindingEntry? Checkpointer = null,
+    TelemetryBindingEntry? Telemetry = null)
 {
     public IReadOnlyDictionary<string, MemoryBindingEntry> MemoryBindings =>
         Memories ?? new Dictionary<string, MemoryBindingEntry>(StringComparer.Ordinal);
@@ -82,6 +104,8 @@ public static class OrgBindingsLoader
         var agentCompactions = new Dictionary<string, CompactionBindingEntry>(StringComparer.Ordinal);
         ThreadStoreBindingEntry? threadBinding = null;
         ActorStoreBindingEntry? actorBinding = null;
+        CheckpointerBindingEntry? checkpointerBinding = null;
+        TelemetryBindingEntry? telemetryBinding = null;
         CompactionBindingEntry? threadCompaction = null;
         CopilotBindingEntry? copilotBinding = null;
         var tunables = new Dictionary<string, double>(StringComparer.Ordinal);
@@ -120,7 +144,8 @@ public static class OrgBindingsLoader
                 memoryBindings[storeKey] = new MemoryBindingEntry(
                     Backend: currentProps.GetValueOrDefault("backend", "in_memory"),
                     Path: currentProps.GetValueOrDefault("path"),
-                    Deployment: currentProps.GetValueOrDefault("deployment"));
+                    Deployment: currentProps.GetValueOrDefault("deployment"),
+                    Options: new Dictionary<string, string>(currentProps, StringComparer.Ordinal));
             }
             else if (section.StartsWith("tools.", StringComparison.Ordinal))
             {
@@ -159,19 +184,45 @@ public static class OrgBindingsLoader
             }
             else if (section == "threads")
             {
+                double? ttlHours = currentProps.TryGetValue("ttl_hours", out var ttlStr)
+                    ? double.Parse(ttlStr, CultureInfo.InvariantCulture)
+                    : null;
+                if (ttlHours is <= 0)
+                    throw new OrgBindingsValidationException($"[threads].ttl_hours must be > 0 (got {ttlHours}).");
                 threadBinding = new ThreadStoreBindingEntry(
                     Backend: currentProps.GetValueOrDefault("backend", "in_memory"),
-                    Path: currentProps.GetValueOrDefault("path"));
+                    Path: currentProps.GetValueOrDefault("path"),
+                    TtlHours: ttlHours,
+                    Options: new Dictionary<string, string>(currentProps, StringComparer.Ordinal));
             }
             else if (section == "actors")
             {
-                var actorBackend = currentProps.GetValueOrDefault("backend", "in_memory").Trim().ToLowerInvariant();
-                if (actorBackend is not ("in_memory" or "json_dir" or "sqlite"))
-                    throw new OrgBindingsValidationException(
-                        $"Invalid actor store backend '{actorBackend}' in [actors]. Expected 'in_memory', 'json_dir', or 'sqlite'.");
+                var actorBackend = currentProps.GetValueOrDefault("backend", "in_memory").Trim();
+                if (string.IsNullOrWhiteSpace(actorBackend))
+                    throw new OrgBindingsValidationException("[actors].backend cannot be empty.");
                 actorBinding = new ActorStoreBindingEntry(
                     Backend: actorBackend,
-                    Path: currentProps.GetValueOrDefault("path"));
+                    Path: currentProps.GetValueOrDefault("path"),
+                    Options: new Dictionary<string, string>(currentProps, StringComparer.Ordinal));
+            }
+            else if (section == "checkpointer")
+            {
+                var cpBackend = currentProps.GetValueOrDefault("backend", "memory").Trim().ToLowerInvariant();
+                if (cpBackend is not ("memory" or "sqlite" or "postgres"))
+                    throw new OrgBindingsValidationException(
+                        $"Invalid checkpointer backend '{cpBackend}' in [checkpointer]. Expected 'memory', 'sqlite', or 'postgres'.");
+                checkpointerBinding = new CheckpointerBindingEntry(
+                    Backend: cpBackend,
+                    Path: currentProps.GetValueOrDefault("path"),
+                    ConnectionString: currentProps.GetValueOrDefault("connection_string"),
+                    Options: new Dictionary<string, string>(currentProps, StringComparer.Ordinal));
+            }
+            else if (section == "telemetry")
+            {
+                telemetryBinding = new TelemetryBindingEntry(
+                    OtlpEndpoint: currentProps.GetValueOrDefault("otlp_endpoint"),
+                    ServiceName: currentProps.GetValueOrDefault("service_name"),
+                    ReplayLogPath: currentProps.GetValueOrDefault("replay_log"));
             }
             else if (section == "threads.compaction")
             {
@@ -214,12 +265,12 @@ public static class OrgBindingsLoader
             var val = line[(eq + 1)..].Trim();
 
             if (section == "foundry" && key == "endpoint")
-                endpoint = Unquote(val);
+                endpoint = ExpandEnvVars(Unquote(val));
             else if (section == "tunables")
                 tunables[key] = double.Parse(val, CultureInfo.InvariantCulture);
             else
             {
-                currentProps[key] = Unquote(val);
+                currentProps[key] = ExpandEnvVars(Unquote(val));
                 currentRawProps[key] = val;
             }
         }
@@ -229,7 +280,16 @@ public static class OrgBindingsLoader
             endpoint, modelTiers, decisionTiers, tunables, memoryBindings, threadBinding,
             toolBindings, skillBindings, copilotBinding, threadCompaction,
             agentCompactions.Count > 0 ? agentCompactions : null,
-            actorBinding);
+            actorBinding, checkpointerBinding, telemetryBinding);
+    }
+
+    private static string ExpandEnvVars(string value)
+    {
+        if (!value.Contains("${", StringComparison.Ordinal)) return value;
+        return System.Text.RegularExpressions.Regex.Replace(
+            value,
+            @"\$\{([A-Za-z_][A-Za-z0-9_]*)\}",
+            m => Environment.GetEnvironmentVariable(m.Groups[1].Value) ?? m.Value);
     }
 
     private static CompactionBindingEntry ParseCompactionProps(Dictionary<string, string> props, string section)
@@ -355,13 +415,13 @@ public static class OrgBindingsLoader
                     else sb.Append(s[i++]);
                 }
                 if (i < s.Length) i++;
-                list.Add(sb.ToString());
+                list.Add(ExpandEnvVars(sb.ToString()));
             }
             else
             {
                 int start = i;
                 while (i < s.Length && s[i] != ',' && !char.IsWhiteSpace(s[i])) i++;
-                list.Add(s[start..i]);
+                list.Add(ExpandEnvVars(s[start..i]));
             }
         }
         return list;

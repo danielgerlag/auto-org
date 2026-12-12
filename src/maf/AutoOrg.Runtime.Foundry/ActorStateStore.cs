@@ -307,12 +307,254 @@ public sealed class JsonDirActorStateStore : IActorStateStore
         List<PersistedOutboxDto> PendingOutbox);
 }
 
+public static class ActorStateCodec
+{
+    private static readonly JsonSerializerOptions JsonOpts = new() { WriteIndented = false };
+
+    public static string SerializeEntry(
+        string actorName,
+        string key,
+        ActorInstanceState state,
+        IReadOnlyList<OutboxEffect> pendingOutbox,
+        string correlationId)
+    {
+        var fields = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+        foreach (var (k, v) in state.Fields)
+        {
+            object? boxed = v is HashSet<string> hs ? hs.OrderBy(x => x, StringComparer.Ordinal).ToArray() : v;
+            fields[k] = JsonSerializer.SerializeToElement(boxed);
+        }
+
+        var stashed = state.StashedEnvelopes.Select(e => new
+        {
+            e.EnvelopeId,
+            e.CorrelationId,
+            e.Sender,
+            e.Target,
+            e.MsgType,
+            Payload = e.Payload.ToDictionary(kv => kv.Key, kv => JsonSerializer.SerializeToElement(kv.Value), StringComparer.Ordinal)
+        }).ToList();
+
+        var outbox = pendingOutbox.Select(SerializeOutbox).ToList();
+
+        return JsonSerializer.Serialize(new
+        {
+            ActorName = actorName,
+            Key = key,
+            CorrelationId = correlationId,
+            Fields = fields,
+            ProcessedEnvelopeIds = state.ProcessedEnvelopeIds.OrderBy(x => x, StringComparer.Ordinal).ToList(),
+            StashedEnvelopes = stashed,
+            PendingOutbox = outbox
+        }, JsonOpts);
+    }
+
+    public static ActorPersistedEntry? DeserializeEntry(string json, IReadOnlyDictionary<string, ActorDecl> actors)
+    {
+        using var doc = JsonDocument.Parse(json);
+        var root = doc.RootElement;
+        if (!root.TryGetProperty("ActorName", out var anEl) && !root.TryGetProperty("actor_name", out anEl))
+            return null;
+        var actorName = anEl.GetString() ?? "";
+        if (!actors.TryGetValue(actorName, out var decl)) return null;
+        var key = (root.TryGetProperty("Key", out var kEl) ? kEl : root.GetProperty("key")).GetString() ?? "";
+        var corrId = root.TryGetProperty("CorrelationId", out var cEl)
+            ? cEl.GetString() ?? key
+            : (root.TryGetProperty("correlation_id", out var c2El) ? c2El.GetString() ?? key : key);
+
+        var initial = ActorInstanceState.CreateInitial(decl);
+        var fields = new Dictionary<string, object?>(initial.Fields, StringComparer.Ordinal);
+        JsonElement stateContainer = root.TryGetProperty("state", out var pyState) && pyState.ValueKind == JsonValueKind.Object ? pyState : root;
+        if ((stateContainer.TryGetProperty("Fields", out var fieldsEl) || stateContainer.TryGetProperty("fields", out fieldsEl))
+            && fieldsEl.ValueKind == JsonValueKind.Object)
+        {
+            foreach (var prop in fieldsEl.EnumerateObject())
+            {
+                if (initial.Fields.TryGetValue(prop.Name, out var initVal) && initVal is HashSet<string>)
+                {
+                    var set = new HashSet<string>(StringComparer.Ordinal);
+                    JsonElement arr = prop.Value.ValueKind == JsonValueKind.Object && prop.Value.TryGetProperty("__set__", out var pySet)
+                        ? pySet
+                        : prop.Value;
+                    if (arr.ValueKind == JsonValueKind.Array)
+                        foreach (var item in arr.EnumerateArray())
+                            if (item.GetString() is { } s) set.Add(s);
+                    fields[prop.Name] = set;
+                }
+                else
+                {
+                    fields[prop.Name] = Unwrap(prop.Value);
+                }
+            }
+        }
+
+        var processed = new HashSet<string>(StringComparer.Ordinal);
+        if ((stateContainer.TryGetProperty("ProcessedEnvelopeIds", out var procEl) || stateContainer.TryGetProperty("processed_ids", out procEl))
+            && procEl.ValueKind == JsonValueKind.Array)
+            foreach (var item in procEl.EnumerateArray())
+                if (item.GetString() is { } id) processed.Add(id);
+
+        var stashed = new List<OrgEnvelope>();
+        if ((stateContainer.TryGetProperty("StashedEnvelopes", out var stEl) || stateContainer.TryGetProperty("stashed", out stEl))
+            && stEl.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var e in stEl.EnumerateArray())
+            {
+                stashed.Add(new OrgEnvelope(
+                    GetStringEither(e, "EnvelopeId", "envelope_id"),
+                    GetStringEither(e, "CorrelationId", "correlation_id"),
+                    GetStringEither(e, "Sender", "sender"),
+                    GetStringEither(e, "Target", "target"),
+                    GetStringEither(e, "MsgType", "msg_type"),
+                    e.TryGetProperty("Payload", out var pEl) ? UnwrapObject(pEl)
+                        : (e.TryGetProperty("payload", out var p2El) ? UnwrapObject(p2El) : new Dictionary<string, object?>(StringComparer.Ordinal))));
+            }
+        }
+
+        var outbox = new List<OutboxEffect>();
+        if ((root.TryGetProperty("PendingOutbox", out var obEl) || root.TryGetProperty("pending_outbox", out obEl))
+            && obEl.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in obEl.EnumerateArray())
+            {
+                var eff = DeserializeOutbox(item);
+                if (eff is not null) outbox.Add(eff);
+            }
+        }
+
+        return new ActorPersistedEntry(actorName, key, new ActorInstanceState(fields, processed, stashed), outbox, corrId);
+    }
+
+    private static string GetStringEither(JsonElement el, string pascal, string snake)
+        => el.TryGetProperty(pascal, out var p) && p.ValueKind == JsonValueKind.String
+            ? p.GetString() ?? ""
+            : (el.TryGetProperty(snake, out var s) && s.ValueKind == JsonValueKind.String ? s.GetString() ?? "" : "");
+
+    private static object SerializeOutbox(OutboxEffect eff) => eff switch
+    {
+        InvokeIrreversibleToolOutbox irr => new
+        {
+            Kind = "irreversible_tool",
+            IdempotencyKey = (string?)irr.IdempotencyKey,
+            TargetOrTool = irr.ToolName,
+            OpOrDetail = irr.OpName,
+            Args = (Dictionary<string, JsonElement>?)irr.NamedArgs.ToDictionary(kv => kv.Key, kv => JsonSerializer.SerializeToElement(kv.Value), StringComparer.Ordinal)
+        },
+        EmitMessageOutbox em => new
+        {
+            Kind = "emit_message",
+            IdempotencyKey = (string?)null,
+            TargetOrTool = em.Target,
+            OpOrDetail = em.MsgType,
+            Args = (Dictionary<string, JsonElement>?)em.Payload.ToDictionary(kv => kv.Key, kv => JsonSerializer.SerializeToElement(kv.Value), StringComparer.Ordinal)
+        },
+        RequestApprovalOutbox ra => new
+        {
+            Kind = "request_approval",
+            IdempotencyKey = (string?)null,
+            TargetOrTool = ra.RoleName,
+            OpOrDetail = ra.BoundHash,
+            Args = (Dictionary<string, JsonElement>?)null
+        },
+        EscalateOutbox esc => new
+        {
+            Kind = "escalate",
+            IdempotencyKey = (string?)null,
+            TargetOrTool = esc.RoleName,
+            OpOrDetail = esc.Reason,
+            Args = (Dictionary<string, JsonElement>?)null
+        },
+        AppendMemoryOutbox am => new
+        {
+            Kind = "append_memory",
+            IdempotencyKey = (string?)null,
+            TargetOrTool = am.MemoryName,
+            OpOrDetail = am.Entry,
+            Args = (Dictionary<string, JsonElement>?)null
+        },
+        _ => throw new NotSupportedException($"Unsupported OutboxEffect '{eff.GetType().Name}'")
+    };
+
+    private static OutboxEffect? DeserializeOutbox(JsonElement el)
+    {
+        var kind = GetStringEither(el, "Kind", "kind");
+        if (el.TryGetProperty("TargetOrTool", out _))
+        {
+            var tgt = el.GetProperty("TargetOrTool").GetString() ?? "";
+            var op = el.GetProperty("OpOrDetail").GetString() ?? "";
+            var idem = el.TryGetProperty("IdempotencyKey", out var idEl) && idEl.ValueKind == JsonValueKind.String ? idEl.GetString() ?? "" : "";
+            var args = el.TryGetProperty("Args", out var aEl) && aEl.ValueKind == JsonValueKind.Object ? UnwrapObject(aEl) : new Dictionary<string, object?>(StringComparer.Ordinal);
+            return kind switch
+            {
+                "irreversible_tool" => new InvokeIrreversibleToolOutbox(idem, tgt, op, args),
+                "emit_message" or "emit" => new EmitMessageOutbox(tgt, op, args),
+                "request_approval" => new RequestApprovalOutbox(tgt, op),
+                "escalate" => new EscalateOutbox(tgt, op),
+                "append_memory" => new AppendMemoryOutbox(tgt, op),
+                _ => null
+            };
+        }
+
+        // Python snake_case outbox format
+        return kind switch
+        {
+            "irreversible_tool" => new InvokeIrreversibleToolOutbox(
+                GetStringEither(el, "IdempotencyKey", "idempotency_key"),
+                GetStringEither(el, "Tool", "tool"),
+                GetStringEither(el, "Op", "op"),
+                el.TryGetProperty("args", out var aEl) && aEl.ValueKind == JsonValueKind.Object ? UnwrapObject(aEl) : new Dictionary<string, object?>(StringComparer.Ordinal)),
+            "emit" or "emit_message" => new EmitMessageOutbox(
+                GetStringEither(el, "Target", "target"),
+                GetStringEither(el, "MsgType", "msg_type"),
+                el.TryGetProperty("payload", out var pEl) && pEl.ValueKind == JsonValueKind.Object ? UnwrapObject(pEl) : new Dictionary<string, object?>(StringComparer.Ordinal)),
+            "request_approval" => new RequestApprovalOutbox(
+                GetStringEither(el, "Role", "role"),
+                GetStringEither(el, "BoundHash", "bound_hash")),
+            "escalate" => new EscalateOutbox(
+                GetStringEither(el, "Role", "role"),
+                GetStringEither(el, "Reason", "reason")),
+            "append_memory" => new AppendMemoryOutbox(
+                GetStringEither(el, "Memory", "memory"),
+                GetStringEither(el, "Entry", "entry")),
+            _ => null
+        };
+    }
+
+    private static Dictionary<string, object?> UnwrapObject(JsonElement obj)
+    {
+        var res = new Dictionary<string, object?>(StringComparer.Ordinal);
+        foreach (var p in obj.EnumerateObject()) res[p.Name] = Unwrap(p.Value);
+        return res;
+    }
+
+    private static object? Unwrap(JsonElement el) => el.ValueKind switch
+    {
+        JsonValueKind.String => el.GetString(),
+        JsonValueKind.Number => el.TryGetInt32(out var i) ? i : el.TryGetInt64(out var l) ? l : el.GetDouble(),
+        JsonValueKind.True => true,
+        JsonValueKind.False => false,
+        JsonValueKind.Null or JsonValueKind.Undefined => null,
+        JsonValueKind.Array => el.EnumerateArray().Select(Unwrap).ToList(),
+        JsonValueKind.Object => UnwrapObject(el),
+        _ => el.GetRawText()
+    };
+}
+
 public static class ActorStateStoreFactory
 {
+    private static readonly ConcurrentDictionary<string, Func<ActorStoreBindingEntry, string?, IActorStateStore>> _registry =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    public static void Register(string backendName, Func<ActorStoreBindingEntry, string?, IActorStateStore> factory)
+        => _registry[backendName] = factory;
+
     public static IActorStateStore Create(ActorStoreBindingEntry? binding, string? baseDirectory)
     {
         if (binding is null || string.Equals(binding.Backend, "in_memory", StringComparison.OrdinalIgnoreCase))
             return new InMemoryActorStateStore();
+
+        if (_registry.TryGetValue(binding.Backend, out var customFactory))
+            return customFactory(binding, baseDirectory);
 
         if (string.Equals(binding.Backend, "json_dir", StringComparison.OrdinalIgnoreCase))
         {
@@ -323,7 +565,7 @@ public static class ActorStateStoreFactory
         }
 
         throw new NotSupportedException(
-            $"Actor store backend '{binding.Backend}' is not built into AutoOrg.Runtime.Foundry. " +
-            "Use 'in_memory' or 'json_dir', pass a custom IActorStateStore into OrgFabricEngine, or host durable actors on AutoOrg.Runtime.Orleans.");
+            $"Actor store backend '{binding.Backend}' is not registered. " +
+            "Register a companion persistence package (e.g. AutoOrg.Persistence.Postgres, AutoOrg.Persistence.AzureStorage, or AutoOrg.Persistence.Cosmos), use 'in_memory'/'json_dir', or host on AutoOrg.Runtime.Orleans.");
     }
 }

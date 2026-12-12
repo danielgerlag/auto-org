@@ -390,6 +390,10 @@ class ScopedMemoryBroker:
                 dep = b.get("deployment")
                 efn = embed_factory(dep) if (embed_factory and dep) else None
                 return FoundrySemanticMemoryBackend(store_key, path, embed_fn=efn, deployment=dep)
+            from .backends import resolve_memory_backend
+            resolved = resolve_memory_backend(btype, store_key, kind, b, root, embed_factory)
+            if resolved is not None:
+                return resolved
             raise ValueError(f"Unsupported memory backend '{btype}' for '{store_key}'")
 
         for m in ir.get("memories", []):
