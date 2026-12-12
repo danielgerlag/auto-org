@@ -1,6 +1,6 @@
 # SocialGraph concrete bindings (shared by both MAF .NET and LangGraph Python)
 [foundry]
-endpoint = "https://daniel-foundry-1.cognitiveservices.azure.com"
+endpoint = "${FOUNDRY_ENDPOINT}"
 
 [models.tiers."village-llm"]
 provider = "foundry"

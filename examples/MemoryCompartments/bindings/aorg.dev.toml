@@ -2,7 +2,7 @@
 # Change backends here (e.g. local JSON/JSONL/vectors -> Cosmos/Foundry IQ/Postgres) with ZERO .aorg changes.
 
 [foundry]
-endpoint = "https://daniel-foundry-1.cognitiveservices.azure.com"
+endpoint = "${FOUNDRY_ENDPOINT}"
 
 [models.tiers."ops-llm"]
 provider = "foundry"

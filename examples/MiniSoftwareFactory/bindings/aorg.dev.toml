@@ -1,7 +1,7 @@
 # Environment Binding Overlay for MiniSoftwareFactory
 
 [foundry]
-endpoint = "https://daniel-foundry-1.cognitiveservices.azure.com"
+endpoint = "${FOUNDRY_ENDPOINT}"
 
 [models.tiers."coding-frontier"]
 provider = "foundry"

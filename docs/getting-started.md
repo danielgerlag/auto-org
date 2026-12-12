@@ -25,6 +25,15 @@ pip install --pre autoorg-langgraph
 
 Working from a clone of this repo? Run `dotnet run --project src/core/AutoOrg.Cli -- <cmd>` without installing globally.
 
+For live Foundry examples, copy `.env.example` to `.env` (gitignored) and set `FOUNDRY_ENDPOINT`:
+
+```bash
+cp .env.example .env
+# Edit .env -> FOUNDRY_ENDPOINT=https://<your-resource>.cognitiveservices.azure.com
+```
+
+Both `OrgBindingsLoader` (`.NET`) and `load_bindings` (`Python`) automatically resolve `${FOUNDRY_ENDPOINT}` from your shell environment or the nearest `.env` file.
+
 ---
 
 ## 1. Inspect the `.aorg` spec (`examples/SimpleSupportDesk/desk.aorg`)

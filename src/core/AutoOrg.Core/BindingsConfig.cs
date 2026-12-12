@@ -97,9 +97,14 @@ public sealed class OrgBindingsValidationException(string message) : Exception(m
 /// </summary>
 public static class OrgBindingsLoader
 {
-    public static OrgBindingsConfig LoadFile(string path) => Parse(File.ReadAllText(path));
+    public static OrgBindingsConfig LoadFile(string path)
+    {
+        var full = Path.GetFullPath(path);
+        var dotenv = LoadNearestDotEnv(Path.GetDirectoryName(full));
+        return Parse(File.ReadAllText(full), dotenv);
+    }
 
-    public static OrgBindingsConfig Parse(string toml)
+    public static OrgBindingsConfig Parse(string toml, IReadOnlyDictionary<string, string>? fallbackEnv = null)
     {
         string endpoint = "";
         var modelTiers = new Dictionary<string, ModelTierEntry>(StringComparer.Ordinal);
@@ -127,7 +132,7 @@ public static class OrgBindingsLoader
             {
                 var tierName = Unquote(section["models.tiers.".Length..]);
                 IReadOnlyList<string>? allowBuiltin = currentRawProps.TryGetValue("allow_builtin_tools", out var rawAllow)
-                    ? ParseStringArray(rawAllow)
+                    ? ParseStringArray(rawAllow, fallbackEnv)
                     : null;
                 modelTiers[tierName] = new ModelTierEntry(
                     Deployment: currentProps.GetValueOrDefault("deployment", ""),
@@ -167,7 +172,7 @@ public static class OrgBindingsLoader
                     else if (pk.StartsWith("env.", StringComparison.Ordinal)) env[pk["env.".Length..]] = pv;
                 }
                 IReadOnlyList<string>? parsedArgs = currentRawProps.TryGetValue("args", out var rawArgs)
-                    ? ParseStringArray(rawArgs)
+                    ? ParseStringArray(rawArgs, fallbackEnv)
                     : null;
                 int timeout = currentProps.TryGetValue("timeout_sec", out var ts) && int.TryParse(ts, NumberStyles.Integer, CultureInfo.InvariantCulture, out var tval)
                     ? tval : 120;
@@ -285,12 +290,12 @@ public static class OrgBindingsLoader
             var val = line[(eq + 1)..].Trim();
 
             if (section == "foundry" && key == "endpoint")
-                endpoint = ExpandEnvVars(Unquote(val));
+                endpoint = ExpandEnvVars(Unquote(val), fallbackEnv);
             else if (section == "tunables")
                 tunables[key] = double.Parse(val, CultureInfo.InvariantCulture);
             else
             {
-                currentProps[key] = ExpandEnvVars(Unquote(val));
+                currentProps[key] = ExpandEnvVars(Unquote(val), fallbackEnv);
                 currentRawProps[key] = val;
             }
         }
@@ -303,13 +308,50 @@ public static class OrgBindingsLoader
             actorBinding, checkpointerBinding, telemetryBinding, shadowBinding);
     }
 
-    private static string ExpandEnvVars(string value)
+    private static string ExpandEnvVars(string value, IReadOnlyDictionary<string, string>? fallbackEnv = null)
     {
         if (!value.Contains("${", StringComparison.Ordinal)) return value;
         return System.Text.RegularExpressions.Regex.Replace(
             value,
             @"\$\{([A-Za-z_][A-Za-z0-9_]*)\}",
-            m => Environment.GetEnvironmentVariable(m.Groups[1].Value) ?? m.Value);
+            m =>
+            {
+                var k = m.Groups[1].Value;
+                var env = Environment.GetEnvironmentVariable(k);
+                if (!string.IsNullOrEmpty(env)) return env;
+                if (fallbackEnv is not null && fallbackEnv.TryGetValue(k, out var fv)) return fv;
+                return m.Value;
+            });
+    }
+
+    private static IReadOnlyDictionary<string, string>? LoadNearestDotEnv(string? startDir)
+    {
+        var dir = startDir;
+        while (!string.IsNullOrEmpty(dir))
+        {
+            var candidate = Path.Combine(dir, ".env");
+            if (File.Exists(candidate))
+            {
+                var dict = new Dictionary<string, string>(StringComparer.Ordinal);
+                foreach (var raw in File.ReadAllLines(candidate))
+                {
+                    var line = raw.Trim();
+                    if (line.Length == 0 || line.StartsWith('#')) continue;
+                    if (line.StartsWith("export ", StringComparison.Ordinal)) line = line[7..].Trim();
+                    int eq = line.IndexOf('=');
+                    if (eq <= 0) continue;
+                    var key = line[..eq].Trim();
+                    var val = line[(eq + 1)..].Trim();
+                    if (val.Length >= 2 && ((val[0] == '"' && val[^1] == '"') || (val[0] == '\'' && val[^1] == '\'')))
+                        val = val[1..^1];
+                    dict[key] = val;
+                }
+                return dict;
+            }
+            if (Directory.Exists(Path.Combine(dir, ".git"))) break;
+            dir = Path.GetDirectoryName(dir);
+        }
+        return null;
     }
 
     private static CompactionBindingEntry ParseCompactionProps(Dictionary<string, string> props, string section)
@@ -403,7 +445,7 @@ public static class OrgBindingsLoader
             ? s[1..^1]
             : s;
 
-    private static List<string> ParseStringArray(string raw)
+    private static List<string> ParseStringArray(string raw, IReadOnlyDictionary<string, string>? fallbackEnv = null)
     {
         var list = new List<string>();
         var s = raw.Trim();
@@ -435,13 +477,13 @@ public static class OrgBindingsLoader
                     else sb.Append(s[i++]);
                 }
                 if (i < s.Length) i++;
-                list.Add(ExpandEnvVars(sb.ToString()));
+                list.Add(ExpandEnvVars(sb.ToString(), fallbackEnv));
             }
             else
             {
                 int start = i;
                 while (i < s.Length && s[i] != ',' && !char.IsWhiteSpace(s[i])) i++;
-                list.Add(ExpandEnvVars(s[start..i]));
+                list.Add(ExpandEnvVars(s[start..i], fallbackEnv));
             }
         }
         return list;

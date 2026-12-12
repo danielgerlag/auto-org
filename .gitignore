@@ -14,5 +14,7 @@ examples/TutorialVideoStudio/output/
 docs/node_modules/
 docs/.vitepress/dist/
 docs/.vitepress/cache/
+.env
+.env.local
 
 

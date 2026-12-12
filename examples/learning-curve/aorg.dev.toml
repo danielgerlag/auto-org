@@ -2,7 +2,7 @@
 # (Levels 01, 02, and 05 require zero LLMs and run 100% offline!)
 
 [foundry]
-endpoint = "https://daniel-foundry-1.cognitiveservices.azure.com"
+endpoint = "${FOUNDRY_ENDPOINT}"
 
 [models.tiers."fast-llm"]
 provider = "foundry"

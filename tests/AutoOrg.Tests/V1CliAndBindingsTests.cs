@@ -22,7 +22,7 @@ public class V1CliAndBindingsTests
 
         const string validToml = """
             [foundry]
-            endpoint = "https://daniel-foundry-1.cognitiveservices.azure.com"
+            endpoint = "https://example-foundry.cognitiveservices.azure.com"
 
             [models.tiers."coding-frontier"]
             provider = "foundry"
@@ -39,7 +39,7 @@ public class V1CliAndBindingsTests
             """;
 
         var cfg = OrgBindingsLoader.Parse(validToml);
-        Assert.Equal("https://daniel-foundry-1.cognitiveservices.azure.com", cfg.Endpoint);
+        Assert.Equal("https://example-foundry.cognitiveservices.azure.com", cfg.Endpoint);
         Assert.Equal("responses", cfg.ModelTiers["coding-frontier"].Protocol);
         Assert.Equal("native_decisions", cfg.DecisionTiers["fast-judge"].Mode);
         OrgBindingsLoader.ValidateAgainstSpec(cfg, spec); // passes (0.72 in [0.50..0.85])
@@ -49,6 +49,23 @@ public class V1CliAndBindingsTests
         var badCfg = OrgBindingsLoader.Parse(badToml);
         var ex = Assert.Throws<OrgBindingsValidationException>(() => OrgBindingsLoader.ValidateAgainstSpec(badCfg, spec));
         Assert.Contains("[0.5..0.85]", ex.Message);
+
+        // Automatic `.env` discovery walks up from bindings directory and expands ${ENV_VAR}
+        var tmpRoot = Path.Combine(Path.GetTempPath(), $"aorg-dotenv-{Guid.NewGuid():N}");
+        var subDir = Path.Combine(tmpRoot, "examples", "demo", "bindings");
+        Directory.CreateDirectory(subDir);
+        try
+        {
+            File.WriteAllText(Path.Combine(tmpRoot, ".env"), "AUTOORG_TEST_EP=https://dotenv-resolved.example.com\n");
+            var bFile = Path.Combine(subDir, "aorg.dev.toml");
+            File.WriteAllText(bFile, "[foundry]\nendpoint = \"${AUTOORG_TEST_EP}\"\n");
+            var loaded = OrgBindingsLoader.LoadFile(bFile);
+            Assert.Equal("https://dotenv-resolved.example.com", loaded.Endpoint);
+        }
+        finally
+        {
+            if (Directory.Exists(tmpRoot)) Directory.Delete(tmpRoot, recursive: true);
+        }
     }
 
     [Fact]

@@ -201,7 +201,7 @@ Switch any `.aorg` model tier to `provider = "deepagents"` in `bindings/aorg.<en
 
 ```toml
 [foundry]
-endpoint = "https://my-foundry-resource.cognitiveservices.azure.com"
+endpoint = "${FOUNDRY_ENDPOINT}"
 
 [models.tiers."builder-llm"]
 provider = "deepagents"          # executes via LangGraph `create_deep_agent(...)`

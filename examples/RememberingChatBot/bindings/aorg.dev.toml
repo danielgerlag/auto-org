@@ -2,7 +2,7 @@
 # Files under ../data/ persist across restarts so the bot remembers you in future sessions!
 
 [foundry]
-endpoint = "https://daniel-foundry-1.cognitiveservices.azure.com"
+endpoint = "${FOUNDRY_ENDPOINT}"
 
 [models.tiers."chat-llm"]
 provider = "foundry"

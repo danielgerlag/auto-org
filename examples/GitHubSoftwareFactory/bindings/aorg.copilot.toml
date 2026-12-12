@@ -5,7 +5,7 @@
 #   - ReviewerAgent (cross-vendor audit): Microsoft Foundry (`DeepSeek-V4-Flash`)
 
 [foundry]
-endpoint = "https://daniel-foundry-1.cognitiveservices.azure.com"
+endpoint = "${FOUNDRY_ENDPOINT}"
 
 [copilot]
 use_logged_in_user = true

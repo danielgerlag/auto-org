@@ -6,7 +6,7 @@ using MiniSoftwareFactory;
 using MiniSoftwareFactory.Contracts;
 
 Console.WriteLine("================================================================================");
-Console.WriteLine("  auto-org PoC — Live Experiment on Microsoft Foundry (`daniel-foundry-1`)");
+Console.WriteLine("  auto-org PoC — Live Experiment on Microsoft Foundry");
 Console.WriteLine("================================================================================");
 
 var exampleDir = File.Exists(Path.Combine(Directory.GetCurrentDirectory(), "factory.aorg"))
@@ -84,12 +84,12 @@ Console.WriteLine($"  1E. Verified Plane 1 OrgBundle -> {bundlePath}");
 Console.WriteLine($"      contract_sha256={verifiedBundle.ContractSha256[..16]}... | law_sha256={verifiedBundle.LawSha256[..16]}... | tier={verifiedBundle.Attestation?.Tier}");
 
 // ============================================================================
-// PHASE 2: Live Multi-Model Execution on `daniel-foundry-1` (Three-Plane Runtime)
+// PHASE 2: Live Multi-Model Execution on Microsoft Foundry (Three-Plane Runtime)
 // - Plane 1 (Law):       Verified OrgBundle + Sans-I/O Two-Phase OrgStepKernel
 // - Plane 2 (Contracts): Roslyn-generated I*Tool interfaces + DTOs (zero logic!)
 // - Plane 3 (Leaves):    Typed SandboxAdapters + Foundry bindings
 // ============================================================================
-Console.WriteLine("\n[PHASE 2] Live Foundry Execution (`daniel-foundry-1`)");
+Console.WriteLine("\n[PHASE 2] Live Foundry Execution");
 
 var sandboxRoot = Path.Combine(Path.GetTempPath(), "auto-org-poc-sandboxes-" + Guid.NewGuid().ToString("N")[..6]);
 var workspaces = new DotNetWorkspaceManager(sandboxRoot);

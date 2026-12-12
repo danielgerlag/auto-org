@@ -112,7 +112,17 @@ pip install --pre autoorg-langgraph
 pip install --pre "autoorg-langgraph[deepagents]"         # optional Deep Agents support
 ```
 
-### 2. Verify, visualize, and scaffold
+### 2. Configure Foundry endpoint (for live LLM examples)
+Copy `.env.example` to `.env` (gitignored) and set your Microsoft Foundry endpoint, or export `FOUNDRY_ENDPOINT` in your shell. Both the `.NET` and `Python` bindings loaders automatically read `.env` when resolving `${FOUNDRY_ENDPOINT}` in `bindings/aorg.*.toml`:
+
+```bash
+cp .env.example .env
+# Edit .env -> FOUNDRY_ENDPOINT=https://<your-resource>.cognitiveservices.azure.com
+```
+
+*(Offline examples like `examples/SelfTuningFraudDesk`, `aorg verify`, `aorg certify`, and `--mock-tools` runs require no `.env` or Azure login.)*
+
+### 3. Verify, visualize, and scaffold
 ```bash
 # Verify any spec offline (add `--backend tlc` for external TLA+ TLC)
 aorg verify examples/SimpleSupportDesk/desk.aorg

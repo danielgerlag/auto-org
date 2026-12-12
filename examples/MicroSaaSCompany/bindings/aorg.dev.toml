@@ -1,6 +1,6 @@
 # MicroSaaSCompany concrete bindings (shared by .NET 10 MAF and Python 3.12 LangGraph)
 [foundry]
-endpoint = "https://daniel-foundry-1.cognitiveservices.azure.com"
+endpoint = "${FOUNDRY_ENDPOINT}"
 
 [models.tiers."org-llm"]
 provider = "foundry"

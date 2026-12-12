@@ -16,21 +16,61 @@ class OrgBindingsValidationError(ValueError):
 _ENV_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
 
-def _expand_env(obj: Any) -> Any:
+def _load_nearest_dotenv(start_dir: Path) -> dict[str, str]:
+    cur = start_dir.resolve()
+    while True:
+        candidate = cur / ".env"
+        if candidate.is_file():
+            out: dict[str, str] = {}
+            for raw in candidate.read_text(encoding="utf-8").splitlines():
+                line = raw.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if line.startswith("export "):
+                    line = line[7:].strip()
+                if "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                k = k.strip()
+                v = v.strip()
+                if len(v) >= 2 and ((v[0] == '"' and v[-1] == '"') or (v[0] == "'" and v[-1] == "'")):
+                    v = v[1:-1]
+                if k:
+                    out[k] = v
+            return out
+        if (cur / ".git").exists() or cur.parent == cur:
+            break
+        cur = cur.parent
+    return {}
+
+
+def _expand_env(obj: Any, fallback_env: dict[str, str] | None = None) -> Any:
     if isinstance(obj, str):
         if "${" not in obj:
             return obj
-        return _ENV_RE.sub(lambda m: os.environ.get(m.group(1), m.group(0)), obj)
+
+        def _repl(m: re.Match[str]) -> str:
+            k = m.group(1)
+            val = os.environ.get(k)
+            if val:
+                return val
+            if fallback_env and k in fallback_env:
+                return fallback_env[k]
+            return m.group(0)
+
+        return _ENV_RE.sub(_repl, obj)
     if isinstance(obj, dict):
-        return {k: _expand_env(v) for k, v in obj.items()}
+        return {k: _expand_env(v, fallback_env) for k, v in obj.items()}
     if isinstance(obj, list):
-        return [_expand_env(v) for v in obj]
+        return [_expand_env(v, fallback_env) for v in obj]
     return obj
 
 
 def load_bindings(path: str | Path) -> dict[str, Any]:
-    with open(path, "rb") as f:
-        return _expand_env(tomllib.load(f))
+    p = Path(path).resolve()
+    dotenv = _load_nearest_dotenv(p.parent)
+    with open(p, "rb") as f:
+        return _expand_env(tomllib.load(f), dotenv)
 
 
 def extract_tunable_bounds(bundle: dict[str, Any]) -> dict[str, tuple[float, float]]:

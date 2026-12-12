@@ -1,7 +1,7 @@
 # Environment Binding Overlay for SimpleSupportDesk (shared by .NET Foundry and Python LangGraph!)
 
 [foundry]
-endpoint = "https://daniel-foundry-1.cognitiveservices.azure.com"
+endpoint = "${FOUNDRY_ENDPOINT}"
 
 [models.tiers."support-llm"]
 provider = "foundry"

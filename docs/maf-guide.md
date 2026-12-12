@@ -236,7 +236,7 @@ Model deployments, agent harnesses (Microsoft Foundry or GitHub Copilot SDK), wi
 
 ```toml
 [foundry]
-endpoint = "https://my-foundry-resource.cognitiveservices.azure.com"
+endpoint = "${FOUNDRY_ENDPOINT}"
 
 # Reasoning models (e.g. gpt-6.2-sol) use the Responses API; others use Chat Completions
 [models.tiers."coding-frontier"]

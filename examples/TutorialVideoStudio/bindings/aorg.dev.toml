@@ -1,6 +1,6 @@
 # TutorialVideoStudio concrete bindings (shared by both MAF .NET and LangGraph Python)
 [foundry]
-endpoint = "https://daniel-foundry-1.cognitiveservices.azure.com"
+endpoint = "${FOUNDRY_ENDPOINT}"
 
 [models.tiers."writer-llm"]
 provider = "foundry"
@@ -39,7 +39,7 @@ path = "../data/threads"
 
 [tts]
 backend = "foundry"
-endpoint = "https://daniel-foundry-eastus2.cognitiveservices.azure.com"
+endpoint = "${FOUNDRY_TTS_ENDPOINT}"
 deployment = "gpt-4o-mini-tts"
 voice = "nova"
 instructions = "Clear, warm, energetic developer-advocate tutorial narration at a natural brisk pace."

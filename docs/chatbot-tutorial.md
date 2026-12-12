@@ -78,7 +78,7 @@ Bind the logical tiers and memory stores declaratively. In Azure, override `FOUN
 
 ```toml
 [foundry]
-endpoint = "https://daniel-foundry-1.cognitiveservices.azure.com"
+endpoint = "${FOUNDRY_ENDPOINT}"
 
 [models.tiers."chat-llm"]
 provider = "foundry"

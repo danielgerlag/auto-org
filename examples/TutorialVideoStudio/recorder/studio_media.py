@@ -134,9 +134,31 @@ def _load_tts_config() -> dict:
     }
     bindings = Path(__file__).resolve().parents[1] / "bindings" / "aorg.dev.toml"
     if bindings.exists():
-        import tomllib
+        import re, tomllib
+        dotenv: dict[str, str] = {}
+        cur = bindings.parent
+        while True:
+            cand = cur / ".env"
+            if cand.is_file():
+                for raw in cand.read_text(encoding="utf-8").splitlines():
+                    ln = raw.strip()
+                    if not ln or ln.startswith("#") or "=" not in ln:
+                        continue
+                    if ln.startswith("export "):
+                        ln = ln[7:].strip()
+                    ek, ev = ln.split("=", 1)
+                    ev = ev.strip()
+                    if len(ev) >= 2 and ((ev[0] == '"' and ev[-1] == '"') or (ev[0] == "'" and ev[-1] == "'")):
+                        ev = ev[1:-1]
+                    dotenv[ek.strip()] = ev
+                break
+            if (cur / ".git").exists() or cur.parent == cur:
+                break
+            cur = cur.parent
         data = tomllib.loads(bindings.read_text(encoding="utf-8"))
         for k, v in (data.get("tts") or {}).items():
+            if isinstance(v, str) and "${" in v:
+                v = re.sub(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}", lambda m: os.environ.get(m.group(1)) or dotenv.get(m.group(1), m.group(0)), v)
             cfg[k] = v
     if os.environ.get("TTS_BACKEND"):
         cfg["backend"] = os.environ["TTS_BACKEND"]
