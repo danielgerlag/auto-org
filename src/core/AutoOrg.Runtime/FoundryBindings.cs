@@ -8,7 +8,9 @@ public sealed record ModelTierBinding(
     string Provider = "foundry",          // "foundry" | "copilot_sdk"
     string? ReasoningEffort = null,
     IReadOnlyList<string>? AllowBuiltinTools = null,
-    string? SystemMessageMode = null);
+    string? SystemMessageMode = null,
+    double InputUsdPer1M = 0.0,
+    double OutputUsdPer1M = 0.0);
 
 public sealed record FoundryRuntimeConfig(
     string Endpoint,
@@ -49,7 +51,9 @@ public sealed record FoundryRuntimeConfig(
                     kv.Value.Provider,
                     kv.Value.ReasoningEffort,
                     kv.Value.AllowBuiltinTools,
-                    kv.Value.SystemMessageMode),
+                    kv.Value.SystemMessageMode,
+                    kv.Value.InputUsdPer1M,
+                    kv.Value.OutputUsdPer1M),
                 StringComparer.Ordinal),
             DecisionTiers: parsed.DecisionTiers.ToDictionary(kv => kv.Key, kv => new DecisionTierBinding(kv.Value.Deployment, kv.Value.Mode), StringComparer.Ordinal),
             TunableOverrides: parsed.Tunables.Count > 0 ? parsed.Tunables : null,

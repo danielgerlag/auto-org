@@ -1,0 +1,46 @@
+org EnterpriseOrderFlow version "1.0.0" {
+
+  budget OrderBudget {
+    max_usd_per_correlation: 2.00
+    max_tokens_per_correlation: 25000
+    max_latency_ms: 15000
+    on_exceeded: escalate(FinanceLead)
+  }
+
+  department Intake from "./departments/intake.aorg" {
+    exports: [OrderApproved]
+    guarantees: [OrderValidated]
+  }
+
+  department Fulfillment from "./departments/fulfillment.aorg" {
+    imports: [OrderApproved]
+    exports: [ShipmentDispatched]
+    assumes: [OrderValidated]
+    guarantees: [ShipmentCommitted]
+  }
+
+  world PeakTraffic {
+    arrivals: 200
+    seed: 42
+    judge_latency_ms: normal(90, 20)
+    approval_latency_min: 12
+    approval_rate FinanceLead: 0.92
+    profile Customer : OrderSubmitted -> IntakeActor {
+      amount: uniform(100, 9000)
+      risk: uniform(0.10, 0.95)
+    }
+  }
+
+  verify EnterpriseSafety {
+    bounds {
+      Id: {"ORD-1"}
+      amount: {500, 6000}
+      risk: {0.20, 0.85}
+      MaxMailboxes: {4}
+      MaxAgentSteps: {1}
+    }
+    world_emit Customer : OrderSubmitted -> IntakeActor
+    invariant BoundedCorrelationCost: always correlation_cost <= 2.0
+    invariant NonNegativeShipped: always forall f in FulfillmentActor: f.shipped_amount >= 0
+  }
+}

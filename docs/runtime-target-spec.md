@@ -200,7 +200,7 @@ A new runtime target is considered conformant when all nine checks pass:
 
 ## 10. Automated verification harness (`aorg certify`)
 
-Every runtime target can run the built-in 9-suite, 34-check Technology Compatibility Kit (TCK) directly from the CLI:
+Every runtime target can run the built-in 10-suite, 37-check Technology Compatibility Kit (TCK) directly from the CLI:
 
 ```bash
 # Certify the built-in .NET 10 runtime
@@ -241,7 +241,7 @@ For TypeScript, Go, Rust, or Java targets, implement a small CLI process that re
 {"id": 1, "ok": false, "error": {"code": "OrgBundleIntegrityError", "message": "..."}}
 ```
 
-The 10 protocol operations exercised by `aorg certify` are:
+The 12 protocol operations exercised by `aorg certify` are:
 
 | Operation | Suite(s) | Request `params` and required `result` fields |
 | :--- | :---: | :--- |
@@ -254,5 +254,7 @@ The 10 protocol operations exercised by `aorg certify` are:
 | `validate_bindings` | 6 | Params: `{bundle, bindingsPath}`. Return `{valid: true}` or `ok: false` on out-of-range tunables, invalid `[shadow].sample_rate`, or non-positive `[threads].ttl_hours`. |
 | `verify_crypto` | 7 | Params: `{mode: "ingress", secret, method, path, sender, idempotencyKey, timestamp, rawBody, signature}` or `{mode: "approval", orgName, secret, allowedPrincipals, correlationId, actorName, roleName, boundHash, principalId, approved, signatureHex}`. Result: `{valid: true\|false}`. |
 | `shadow_turn` | 8 | Params: `{bundle, bindingsPath, divergenceLogPath, envelopes: [...]}`. Boot engine with `[shadow]` bindings, dispatch every envelope in `envelopes` (recording `LedgerApi` calls), and return `{primaryToolCalls, divergedCount}` while persisting structured JSONL to `divergenceLogPath`. |
-| `build_topology` | 9 | Params: `{bundle}`. Result: `{orgName, nodes: [{id, ...}], edges: [{source, target, label, ...}]}` including `GateActor`, `SharedPlaybook`, and the `curate` edge. |
+| `build_topology` | 9 | Params: `{bundle}`. Result: `{orgName, nodes: [{id, ...}], edges: [{source, target, label, ...}], departments?: [...]}` including `GateActor`, `SharedPlaybook`, and the `curate` edge. |
+| `budget_test` | 10 | Params: `{bundle, bindingsPath}`. Initialize `CorrelationBudgetTracker`, record one `LedgerApi` tool call exceeding `max_usd_per_correlation`, and return `{breached, totalUsd, onExceededAction, escalateRole}`. |
+| `migrate_test` | 10 | Params: `{v1Bundle, v2Bundle, bindingsPath, policy}` (`migrate_in_place` or `drain_in_flight`). Commit key `"R1"` on `v1Bundle`, upgrade to `v2Bundle`, and return `{migratedAmount, tierLabel}` (`migrate_in_place`) or commit `"R2"` and return `{oldKeyRetainedV1Schema, newKeyUsedV2Schema}` (`drain_in_flight`). |
 

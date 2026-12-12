@@ -1,0 +1,13 @@
+[foundry]
+endpoint = "${FOUNDRY_ENDPOINT}"
+
+[models.tiers.standard]
+deployment = "gpt-5.4-mini"
+input_usd_per_1m = 0.40
+output_usd_per_1m = 1.60
+
+[tools.ShippingApi]
+cost_usd_per_call = 0.04
+
+[actors]
+backend = "in_memory"

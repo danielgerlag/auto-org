@@ -161,6 +161,18 @@ def build_topology(bundle: dict[str, Any], bindings: dict[str, Any] | None = Non
         },
         "nodes": nodes,
         "edges": edges,
+        "departments": [
+            {
+                "name": d.get("name"),
+                "exports": d.get("exportsMsgs") or [],
+                "imports": d.get("importsMsgs") or [],
+                "actors": d.get("actors") or [],
+                "agents": d.get("agents") or [],
+                "assumes": d.get("assumes") or [],
+                "guarantees": d.get("guarantees") or [],
+            }
+            for d in (ir.get("departmentDecls") or [])
+        ],
     }
 
 

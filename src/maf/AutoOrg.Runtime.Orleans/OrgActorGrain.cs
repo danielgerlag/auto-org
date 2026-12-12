@@ -37,6 +37,7 @@ public sealed class OrleansActorRecord
     [Id(3)] public List<PendingOutboxItemDto> PendingOutbox { get; set; } = [];
     [Id(4)] public List<string> Escalations { get; set; } = [];
     [Id(5)] public List<OrleansEnvelopeDto> StashedEnvelopes { get; set; } = [];
+    [Id(6)] public string? ActiveBundleJson { get; set; }
 }
 
 public interface IOrgActorGrain : IGrainWithStringKey
@@ -45,6 +46,7 @@ public interface IOrgActorGrain : IGrainWithStringKey
     Task<int> FlushPendingOutboxAsync();
     Task<OrleansActorRecord> InspectStateAsync();
     Task TriggerReminderForTestAsync(string reminderName);
+    Task<bool> MigrateStateAsync(string nextBundleJson, ProofPolicy proofPolicy = ProofPolicy.DevBfs);
 }
 
 public interface IOrleansEffectHost
@@ -66,7 +68,18 @@ public sealed class OrgActorGrain(
     [PersistentState("orgActor", "AutoOrgStore")] IPersistentState<OrleansActorRecord> storage)
     : Grain, IOrgActorGrain, IRemindable
 {
-    private readonly OrgStepKernel _kernel = new(bundle.Spec);
+    private OrgBundle _activeBundle = bundle;
+    private OrgStepKernel _kernel = new(bundle.Spec);
+
+    public override Task OnActivateAsync(CancellationToken cancellationToken)
+    {
+        if (!string.IsNullOrWhiteSpace(storage.State.ActiveBundleJson))
+        {
+            _activeBundle = OrgBundle.FromManifestJson(storage.State.ActiveBundleJson, ProofPolicy.DevBfs);
+            _kernel = new OrgStepKernel(_activeBundle.Spec);
+        }
+        return base.OnActivateAsync(cancellationToken);
+    }
 
     private (string ActorName, string EntityKey, ActorDecl Decl) ResolveIdentity()
     {
@@ -75,8 +88,34 @@ public sealed class OrgActorGrain(
         if (sep <= 0) throw new InvalidOperationException($"Invalid OrgActorGrain key '{rawKey}'. Expected 'ActorName::EntityKey'.");
         var actorName = rawKey[..sep];
         var entityKey = rawKey[(sep + 2)..];
-        var decl = bundle.Spec.Actors.First(a => a.Name == actorName);
+        var decl = _activeBundle.Spec.Actors.First(a => a.Name == actorName);
         return (actorName, entityKey, decl);
+    }
+
+    public async Task<bool> MigrateStateAsync(string nextBundleJson, ProofPolicy proofPolicy = ProofPolicy.DevBfs)
+    {
+        var nextBundle = OrgBundle.FromManifestJson(nextBundleJson, proofPolicy);
+        if (!nextBundle.CanHotSwapFrom(_activeBundle, proofPolicy, out var reason))
+            throw new OrgBundleIntegrityException(reason);
+
+        var (actorName, _, oldDecl) = ResolveIdentity();
+        var nextDecl = nextBundle.Spec.Actors.FirstOrDefault(a => a.Name == actorName);
+        if (nextDecl is null) return false;
+
+        var mig = nextBundle.Spec.Migrations.FirstOrDefault(m => string.Equals(m.FromVersion, _activeBundle.Spec.Version, StringComparison.Ordinal));
+        if (storage.State.Initialized)
+        {
+            var oldState = RehydrateState(oldDecl);
+            var migrated = StateMigrator.MigrateActorState(nextDecl, oldState, mig);
+            storage.State.FieldsJson = SerializeFields(migrated.Fields);
+            storage.State.ProcessedEnvelopeIds = migrated.ProcessedEnvelopeIds;
+            storage.State.StashedEnvelopes = migrated.StashedEnvelopes.Select(ToEnvelopeDto).ToList();
+        }
+        storage.State.ActiveBundleJson = nextBundleJson;
+        await storage.WriteStateAsync();
+        _activeBundle = nextBundle;
+        _kernel = new OrgStepKernel(nextBundle.Spec);
+        return true;
     }
 
     public async Task<string> ReceiveEnvelopeAsync(OrleansEnvelopeDto dto)
@@ -142,7 +181,7 @@ public sealed class OrgActorGrain(
                 // Register real Orleans SLA Reminders for any human `request_approval` outbox items!
                 foreach (var req in committed.Outbox.OfType<RequestApprovalOutbox>())
                 {
-                    var roleDecl = bundle.Spec.Roles.FirstOrDefault(r => r.Name == req.RoleName);
+                    var roleDecl = _activeBundle.Spec.Roles.FirstOrDefault(r => r.Name == req.RoleName);
                     var slaDue = ParseSlaDuration(roleDecl?.SlaDuration);
                     await reminderRegistry.RegisterOrUpdateReminder(
                         this.GetGrainId(),
@@ -192,7 +231,7 @@ public sealed class OrgActorGrain(
             var corrId = parts.Length > 2 ? parts[2] : "";
             var (actorName, entityKey, _) = ResolveIdentity();
 
-            var role = bundle.Spec.Roles.FirstOrDefault(r => r.Name == roleName);
+            var role = _activeBundle.Spec.Roles.FirstOrDefault(r => r.Name == roleName);
             var outcome = role?.TimeoutAction == "escalate" && role.EscalateTarget is not null
                 ? $"sla_escalated->{role.EscalateTarget}"
                 : "sla_default_reject";

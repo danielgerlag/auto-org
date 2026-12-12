@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json;
 using AutoOrg.Core;
 using AutoOrg.Runtime.Foundry;
@@ -33,6 +34,7 @@ public static class AorgCliRunner
                 "curate" => await CmdCurateAsync(rest, stdout, stderr),
                 "learn" => await CmdLearnAsync(rest, stdout, stderr),
                 "shadow-report" => await CmdShadowReportAsync(rest, stdout, stderr),
+                "simulate" => await CmdSimulateAsync(rest, stdout, stderr),
                 "certify" => await CmdCertifyAsync(rest, stdout, stderr, ct),
                 "init" => await CmdInitAsync(rest, stdout, stderr),
                 "run" => await CmdRunAsync(rest, stdout, stderr, ct),
@@ -65,11 +67,14 @@ public static class AorgCliRunner
             aorg 1.0.0 — Autonomous Organization Language CLI (Three-Plane Architecture)
 
             Commands:
-              aorg verify <spec.aorg> [--emit-tla <dir>] [--backend bfs|tlc]
-                  Run static/taint analysis, continuous tunable interval proofs, and exhaustive model checking (built-in BFS or external TLA+ TLC).
+              aorg verify <spec.aorg> [--emit-tla <dir>] [--backend bfs|tlc|apalache|z3]
+                  Run static/taint analysis, continuous tunable interval proofs, assume-guarantee department composition, and model checking (BFS, TLA+ TLC, Apalache, or Z3 symbolic).
 
-              aorg build <spec.aorg> [-o <bundle.orgir.json>] [--backend bfs|tlc]
-                  Verify spec and emit a proof-carrying Plane 1 OrgBundle (`dev_bfs` or `strict_formal` with `--backend tlc`).
+              aorg build <spec.aorg> [-o <bundle.orgir.json>] [--backend bfs|tlc|apalache|z3]
+                  Verify spec and emit a proof-carrying Plane 1 OrgBundle (`dev_bfs` or `strict_formal` with `--backend tlc|apalache|z3`).
+
+              aorg simulate <spec.aorg> [--world <Name>] [--runs N] [--seed N] [--bindings <aorg.dev.toml>] [--json]
+                  Run deterministic seeded Monte Carlo world simulation against OrgStepKernel (p50/p95/p99 latency, human queue load, mean USD cost, SLA/budget breaches).
 
               aorg fetch <spec.aorg> [--update]
                   Resolve remote `github:` / `https:` imports and skills, pin commit SHAs + SHA-256 digests in `aorg.lock`, and populate `.aorg/cache/`.
@@ -98,8 +103,8 @@ public static class AorgCliRunner
               aorg shadow-report <shadow-diff.jsonl> [--json]
                   Summarize primary vs shadow turn divergences, decision deltas, and outbox intent diffs.
 
-              aorg certify (--builtin dotnet | --adapter "<command>") [--suite <1-9|id>] [--json]
-                  Run the 9-suite language-agnostic Runtime Certification Harness (TCK) against any auto-org runtime target.
+              aorg certify (--builtin dotnet | --adapter "<command>") [--suite <1-10|id>] [--json]
+                  Run the 10-suite language-agnostic Runtime Certification Harness (TCK) against any auto-org runtime target.
 
               aorg run <spec.aorg> [--bindings <aorg.dev.toml>] [--tools-assembly <path.dll>] [--opt k=v] [--mock-tools] [--auto-approve]
                   Execute scenarios for any .aorg spec in the terminal (via real Plane 3 tool plugin or --mock-tools).
@@ -181,10 +186,15 @@ public static class AorgCliRunner
 
     private static async Task<int> CmdVerifyAsync(string[] args, TextWriter stdout, TextWriter stderr)
     {
-        if (args.Length < 1) { stderr.WriteLine("Usage: aorg verify <spec.aorg> [--emit-tla <dir>] [--backend bfs|tlc]"); return 1; }
+        if (args.Length < 1) { stderr.WriteLine("Usage: aorg verify <spec.aorg> [--emit-tla <dir>] [--backend bfs|tlc|apalache|z3]"); return 1; }
         var specPath = args[0];
         var emitTlaDir = GetOption(args, "--emit-tla");
         var backend = (GetOption(args, "--backend") ?? "bfs").ToLowerInvariant();
+        if (backend is not ("bfs" or "tlc" or "apalache" or "z3"))
+        {
+            stderr.WriteLine($"Unsupported --backend '{backend}'. Expected bfs, tlc, apalache, or z3.");
+            return 1;
+        }
 
         var spec = AorgParser.ParseFile(specPath);
         var (contractHash, lawHash) = OrgBundle.ComputeHashes(spec);
@@ -209,6 +219,19 @@ public static class AorgCliRunner
 
         foreach (var v in spec.Verifications)
         {
+            if (spec.Departments.Count > 0)
+            {
+                var comp = CompositionalVerifier.Verify(spec, v);
+                foreach (var dr in comp.Departments)
+                    stdout.WriteLine($"[DEPT]   {dr.DepartmentName}: {(dr.Passed ? "PASS" : $"FAIL ({dr.ViolatedProperty})")} (states={dr.ExploredStates}, transitions={dr.TransitionsExplored}, {dr.ElapsedMs}ms)");
+                if (!comp.Passed)
+                {
+                    stderr.WriteLine($"FAIL: Compositional department verification failed (unmatched assumptions: {string.Join(", ", comp.UnmatchedAssumptions)}).");
+                    return 1;
+                }
+                stdout.WriteLine($"[COMP]   PASS ({comp.Departments.Count} departments, total_states={comp.TotalExploredStates}, {comp.ElapsedMs}ms)");
+            }
+
             var rep = OrgModelChecker.Verify(spec, v);
             stdout.WriteLine($"[MODEL]  {v.Name}: {(rep.Passed ? "PASS" : "FAIL")} (states={rep.ExploredStates}, transitions={rep.TransitionsExplored}, {rep.ElapsedMs}ms)");
             if (emitTlaDir is not null)
@@ -216,7 +239,10 @@ public static class AorgCliRunner
                 Directory.CreateDirectory(emitTlaDir);
                 var tlaFile = Path.Combine(emitTlaDir, $"{spec.Name}_{v.Name}.tla");
                 var cfgFile = Path.Combine(emitTlaDir, $"{spec.Name}_{v.Name}.cfg");
-                await File.WriteAllTextAsync(tlaFile, TlaEmitter.EmitTlaModule(spec, v));
+                var content = backend == "apalache"
+                    ? SymbolicBackends.EmitTypedTlaModule(spec, v)
+                    : TlaEmitter.EmitTlaModule(spec, v);
+                await File.WriteAllTextAsync(tlaFile, content);
                 await File.WriteAllTextAsync(cfgFile, TlaEmitter.EmitTlcConfig(spec, v));
                 stdout.WriteLine($"[TLA+]   Emitted {tlaFile} + {cfgFile}");
             }
@@ -240,6 +266,26 @@ public static class AorgCliRunner
                     return 1;
                 }
             }
+            else if (backend == "apalache")
+            {
+                var apa = SymbolicBackends.RunApalache(spec, v, emitTlaDir);
+                stdout.WriteLine($"[APALACHE] {v.Name}: {(apa.Passed ? "PASS" : "FAIL")} ({apa.Summary}, {apa.ElapsedMs}ms)");
+                if (!apa.Passed)
+                {
+                    stderr.WriteLine($"APALACHE FAIL: {apa.Summary}");
+                    return 1;
+                }
+            }
+            else if (backend == "z3")
+            {
+                var z3 = SymbolicBackends.RunZ3Symbolic(spec, v);
+                stdout.WriteLine($"[Z3]     {v.Name}: {(z3.Passed ? "PASS" : "FAIL")} ({z3.Summary}, {z3.ElapsedMs}ms)");
+                if (!z3.Passed)
+                {
+                    stderr.WriteLine($"Z3 FAIL: {z3.Summary}");
+                    return 1;
+                }
+            }
         }
 
         stdout.WriteLine("[OK]     All verification checks passed.");
@@ -248,10 +294,15 @@ public static class AorgCliRunner
 
     private static async Task<int> CmdBuildAsync(string[] args, TextWriter stdout, TextWriter stderr)
     {
-        if (args.Length < 1) { stderr.WriteLine("Usage: aorg build <spec.aorg> [-o <bundle.orgir.json>] [--backend bfs|tlc]"); return 1; }
+        if (args.Length < 1) { stderr.WriteLine("Usage: aorg build <spec.aorg> [-o <bundle.orgir.json>] [--backend bfs|tlc|apalache|z3]"); return 1; }
         var specPath = args[0];
         var outPath = GetOption(args, "-o") ?? Path.ChangeExtension(specPath, ".orgir.json");
         var backend = (GetOption(args, "--backend") ?? "bfs").ToLowerInvariant();
+        if (backend is not ("bfs" or "tlc" or "apalache" or "z3"))
+        {
+            stderr.WriteLine($"Unsupported --backend '{backend}'. Expected bfs, tlc, apalache, or z3.");
+            return 1;
+        }
 
         var src = await File.ReadAllTextAsync(specPath);
         var spec = AorgParser.ParseFile(specPath);
@@ -271,9 +322,19 @@ public static class AorgCliRunner
         }
 
         int totalStates = 0, totalTrans = 0;
+        bool externalFormalVerified = backend == "tlc";
         var provedProps = new List<string>();
         foreach (var v in spec.Verifications)
         {
+            if (spec.Departments.Count > 0)
+            {
+                var comp = CompositionalVerifier.Verify(spec, v);
+                if (!comp.Passed)
+                {
+                    stderr.WriteLine($"[COMP FAIL] {v.Name}: unmatched assumptions [{string.Join(", ", comp.UnmatchedAssumptions)}]");
+                    return 1;
+                }
+            }
             var rep = OrgModelChecker.Verify(spec, v);
             if (!rep.Passed)
             {
@@ -291,6 +352,30 @@ public static class AorgCliRunner
                 totalStates += tlc.DistinctStates;
                 totalTrans += tlc.StatesGenerated;
             }
+            else if (backend == "apalache")
+            {
+                var apa = SymbolicBackends.RunApalache(spec, v);
+                if (!apa.Passed)
+                {
+                    stderr.WriteLine($"[APALACHE FAIL] {v.Name}: {apa.Summary}");
+                    return 1;
+                }
+                externalFormalVerified = apa.UsedExternalSolver;
+                totalStates += rep.ExploredStates;
+                totalTrans += rep.TransitionsExplored;
+            }
+            else if (backend == "z3")
+            {
+                var z3 = SymbolicBackends.RunZ3Symbolic(spec, v);
+                if (!z3.Passed)
+                {
+                    stderr.WriteLine($"[Z3 FAIL] {v.Name}: {z3.Summary}");
+                    return 1;
+                }
+                externalFormalVerified = z3.UsedExternalSolver;
+                totalStates += rep.ExploredStates;
+                totalTrans += rep.TransitionsExplored;
+            }
             else
             {
                 totalStates += rep.ExploredStates;
@@ -300,8 +385,14 @@ public static class AorgCliRunner
             provedProps.AddRange(v.Temporals.Select(t => t.Name));
         }
 
-        var tier = backend == "tlc" ? "strict_formal" : "dev_bfs";
-        var prover = backend == "tlc" ? "aorg/1.0.0+TLC" : "aorg/1.0.0";
+        var tier = externalFormalVerified ? "strict_formal" : "dev_bfs";
+        var prover = backend switch
+        {
+            "tlc" => "aorg/1.0.0+TLC",
+            "apalache" => "aorg/1.0.0+Apalache",
+            "z3" when externalFormalVerified => "aorg/1.0.0+Z3",
+            _ => "aorg/1.0.0"
+        };
         var attest = new ProofAttestation(tier, true, totalStates, totalTrans, provedProps, prover);
         var bundle = OrgBundle.Build(spec, src, attest);
         var dir = Path.GetDirectoryName(Path.GetFullPath(outPath));
@@ -355,16 +446,65 @@ public static class AorgCliRunner
         var oldB = OrgBundle.Build(oldSpec, oldSrc, ok);
         var newB = OrgBundle.Build(newSpec, newSrc, ok);
 
-        bool canHotSwap = newB.CanHotSwapFrom(oldB, ProofPolicy.DevBfs, out var reason);
+        var cls = StateMigrator.ClassifyUpgrade(oldSpec, newSpec);
         stdout.WriteLine($"Old: {oldSpec.Name} v{oldSpec.Version} | contract={oldB.ContractSha256[..12]} | law={oldB.LawSha256[..12]}");
         stdout.WriteLine($"New: {newSpec.Name} v{newSpec.Version} | contract={newB.ContractSha256[..12]} | law={newB.LawSha256[..12]}");
-        if (oldB.LawSha256 == newB.LawSha256 && oldB.ContractSha256 == newB.ContractSha256)
-            stdout.WriteLine("Status: NO_SEMANTIC_CHANGE");
-        else if (canHotSwap)
-            stdout.WriteLine($"Status: HOT_SWAP_SAFE ({reason})");
-        else
-            stdout.WriteLine($"Status: REDEPLOY_REQUIRED ({reason})");
+        stdout.WriteLine($"Status: {cls.Classification} ({cls.Detail})");
         return 0;
+    }
+
+    private static Task<int> CmdSimulateAsync(string[] args, TextWriter stdout, TextWriter stderr)
+    {
+        if (args.Length < 1)
+        {
+            stderr.WriteLine("Usage: aorg simulate <spec.aorg> [--world <Name>] [--runs N] [--seed N] [--bindings <aorg.dev.toml>] [--json]");
+            return Task.FromResult(1);
+        }
+        var specPath = args[0];
+        var worldName = GetOption(args, "--world");
+        int? runsOverride = int.TryParse(GetOption(args, "--runs"), out var r) ? r : null;
+        int? seedOverride = int.TryParse(GetOption(args, "--seed"), out var s) ? s : null;
+        var bindingsPath = GetOption(args, "--bindings");
+        bool asJson = args.Contains("--json");
+
+        var spec = AorgParser.ParseFile(specPath);
+        WorldDecl? world = null;
+        if (worldName is not null)
+        {
+            world = spec.Worlds.FirstOrDefault(w => string.Equals(w.Name, worldName, StringComparison.Ordinal));
+            if (world is null)
+            {
+                stderr.WriteLine($"World '{worldName}' not found. Available: {string.Join(", ", spec.Worlds.Select(w => w.Name))}");
+                return Task.FromResult(1);
+            }
+        }
+
+        IReadOnlyDictionary<string, double>? tunables = null;
+        IReadOnlyDictionary<string, double>? toolCosts = null;
+        if (bindingsPath is not null)
+        {
+            var cfg = OrgBindingsLoader.LoadFile(bindingsPath);
+            tunables = cfg.Tunables;
+            toolCosts = (cfg.Tools ?? new Dictionary<string, ToolBindingEntry>())
+                .ToDictionary(kv => kv.Key, kv => kv.Value.CostUsdPerCall, StringComparer.Ordinal);
+        }
+
+        var report = WorldSimulator.Run(spec, world, runsOverride, seedOverride, tunables, toolCosts);
+        if (asJson)
+        {
+            stdout.WriteLine(JsonSerializer.Serialize(report, new JsonSerializerOptions { WriteIndented = true }));
+            return Task.FromResult(0);
+        }
+
+        var slaPct = (report.SlaBreachRate * 100.0).ToString("0.0", CultureInfo.InvariantCulture) + "%";
+        stdout.WriteLine($"[SIMULATE] {report.OrgName} | world={report.WorldName} | runs={report.Runs} | seed={report.Seed} | {report.ElapsedMs}ms");
+        stdout.WriteLine($"  Latency (ms)   : p50={report.LatencyP50Ms.ToString("0.0", CultureInfo.InvariantCulture)} | p95={report.LatencyP95Ms.ToString("0.0", CultureInfo.InvariantCulture)} | p99={report.LatencyP99Ms.ToString("0.0", CultureInfo.InvariantCulture)}");
+        stdout.WriteLine($"  Cost & Breaches: mean=${report.MeanCostUsd.ToString("0.0000", CultureInfo.InvariantCulture)} | approvals={report.TotalApprovalsRequested} | sla_breaches={report.SlaBreaches} ({slaPct}) | budget_breaches={report.BudgetBreaches}");
+        if (report.HumanEscalationsByRole.Count > 0)
+            stdout.WriteLine($"  Human Queue    : {string.Join(", ", report.HumanEscalationsByRole.Select(kv => $"{kv.Key}={kv.Value}"))}");
+        if (report.DecisionCounts.Count > 0)
+            stdout.WriteLine($"  Decisions      : {string.Join(", ", report.DecisionCounts.Select(kv => $"{kv.Key}:{kv.Value}"))}");
+        return Task.FromResult(0);
     }
 
     private static async Task<int> CmdConformanceAsync(string[] args, TextWriter stdout, TextWriter stderr)

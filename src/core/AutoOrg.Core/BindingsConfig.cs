@@ -8,7 +8,9 @@ public sealed record ModelTierEntry(
     string Provider = "foundry",
     string? ReasoningEffort = null,
     IReadOnlyList<string>? AllowBuiltinTools = null,
-    string? SystemMessageMode = null);
+    string? SystemMessageMode = null,
+    double InputUsdPer1M = 0.0,
+    double OutputUsdPer1M = 0.0);
 public sealed record DecisionTierEntry(string Deployment, string Mode = "calibrated_logprobs", string Provider = "foundry");
 public sealed record MemoryBindingEntry(
     string Backend,
@@ -59,7 +61,8 @@ public sealed record ToolBindingEntry(
     int TimeoutSeconds = 120,
     IReadOnlyDictionary<string, string>? OpMap = null,
     IReadOnlyDictionary<string, string>? Subcommands = null,
-    IReadOnlyDictionary<string, string>? Env = null);
+    IReadOnlyDictionary<string, string>? Env = null,
+    double CostUsdPerCall = 0.0);
 public sealed record SkillBindingEntry(string SourcePath);
 
 public sealed record OrgBindingsConfig(
@@ -134,13 +137,19 @@ public static class OrgBindingsLoader
                 IReadOnlyList<string>? allowBuiltin = currentRawProps.TryGetValue("allow_builtin_tools", out var rawAllow)
                     ? ParseStringArray(rawAllow, fallbackEnv)
                     : null;
+                double inUsd = currentProps.TryGetValue("input_usd_per_1m", out var iu) && double.TryParse(iu, CultureInfo.InvariantCulture, out var iuv) ? iuv : 0.0;
+                double outUsd = currentProps.TryGetValue("output_usd_per_1m", out var ou) && double.TryParse(ou, CultureInfo.InvariantCulture, out var ouv) ? ouv : 0.0;
+                if (!double.IsFinite(inUsd) || inUsd < 0 || !double.IsFinite(outUsd) || outUsd < 0)
+                    throw new OrgBindingsValidationException($"Pricing in [models.tiers.\"{tierName}\"] must be finite and >= 0.");
                 modelTiers[tierName] = new ModelTierEntry(
                     Deployment: currentProps.GetValueOrDefault("deployment", ""),
                     Protocol: currentProps.GetValueOrDefault("protocol", "chat_completions"),
                     Provider: currentProps.GetValueOrDefault("provider", "foundry"),
                     ReasoningEffort: currentProps.GetValueOrDefault("reasoning_effort"),
                     AllowBuiltinTools: allowBuiltin,
-                    SystemMessageMode: currentProps.GetValueOrDefault("system_message_mode"));
+                    SystemMessageMode: currentProps.GetValueOrDefault("system_message_mode"),
+                    InputUsdPer1M: inUsd,
+                    OutputUsdPer1M: outUsd);
             }
             else if (section.StartsWith("judges.decision_tiers.", StringComparison.Ordinal))
             {
@@ -176,6 +185,9 @@ public static class OrgBindingsLoader
                     : null;
                 int timeout = currentProps.TryGetValue("timeout_sec", out var ts) && int.TryParse(ts, NumberStyles.Integer, CultureInfo.InvariantCulture, out var tval)
                     ? tval : 120;
+                double toolCost = currentProps.TryGetValue("cost_usd_per_call", out var tcStr) && double.TryParse(tcStr, CultureInfo.InvariantCulture, out var tcv) ? tcv : 0.0;
+                if (!double.IsFinite(toolCost) || toolCost < 0)
+                    throw new OrgBindingsValidationException($"[tools.\"{toolKey}\"].cost_usd_per_call must be finite and >= 0.");
                 toolBindings[toolKey] = new ToolBindingEntry(
                     Backend: currentProps.GetValueOrDefault("backend", "native"),
                     Transport: currentProps.GetValueOrDefault("transport"),
@@ -186,7 +198,8 @@ public static class OrgBindingsLoader
                     TimeoutSeconds: timeout,
                     OpMap: opMap.Count > 0 ? opMap : null,
                     Subcommands: subcommands.Count > 0 ? subcommands : null,
-                    Env: env.Count > 0 ? env : null);
+                    Env: env.Count > 0 ? env : null,
+                    CostUsdPerCall: toolCost);
             }
             else if (section.StartsWith("skills.", StringComparison.Ordinal))
             {

@@ -341,6 +341,53 @@ def handle_tck_request(
     if op == "build_topology":
         return build_topology(p["bundle"])
 
+    if op == "budget_test":
+        from .budget import CorrelationBudgetTracker
+        bundle = p["bundle"]
+        cfg = load_bindings(Path(p["bindingsPath"]))
+        tracker = CorrelationBudgetTracker((bundle.get("ir") or {}).get("budgetDecls"), cfg)
+        tracker.record_tool_call("corr-budget-1", "LedgerApi")
+        snap = tracker.get_snapshot("corr-budget-1")
+        return {
+            "breached": snap.breached,
+            "totalUsd": snap.total_usd,
+            "onExceededAction": snap.on_exceeded_action or "",
+            "escalateRole": snap.escalate_role or "",
+        }
+
+    if op == "migrate_test":
+        if engine_factory is None:
+            raise RuntimeError("migrate_test requires an engine_factory")
+        b1 = p["v1Bundle"]
+        b2 = p["v2Bundle"]
+        bpath = Path(p["bindingsPath"])
+        policy = p.get("policy") or "migrate_in_place"
+        with engine_factory(
+            b1,
+            bpath,
+            tools={"LedgerApi": lambda op_, ctx, args: "ok", "LookupApi": lambda op_, ctx, args: "ok"},
+            externs={"clamp_bonus": lambda args: max(0, int(args["amount"]))},
+            approval_handler=lambda req: {"approved": True, "principal": "tck", "reason": "ok"},
+        ) as eng:
+            eng.submit_external("R1", "Client", "GateActor", "ContextReady", {"req_id": "R1"}, envelope_id="env-r1-ctx")
+            eng.submit_external("R1", "Client", "GateActor", "WorkItem", {"req_id": "R1", "amount": 600, "score": 0.75, "flags": ""}, envelope_id="env-r1-work")
+            eng.upgrade_bundle(b2, policy=policy)
+            if policy == "migrate_in_place":
+                st = eng.actor_states["GateActor"]["R1"].fields
+                return {
+                    "migratedAmount": int(st.get("migrated_amount", -1)),
+                    "tierLabel": str(st.get("tier_label", "")),
+                }
+            else:
+                eng.submit_external("R2", "Client", "GateActor", "ContextReady", {"req_id": "R2"}, envelope_id="env-r2-ctx")
+                eng.submit_external("R2", "Client", "GateActor", "WorkItem", {"req_id": "R2", "amount": 450, "score": 0.75, "flags": ""}, envelope_id="env-r2-work")
+                st1 = eng.actor_states["GateActor"]["R1"].fields
+                st2 = eng.actor_states["GateActor"]["R2"].fields
+                return {
+                    "oldKeyRetainedV1Schema": "settled_amount" in st1 and "migrated_amount" not in st1,
+                    "newKeyUsedV2Schema": int(st2.get("migrated_amount", -1)) == 450,
+                }
+
     raise ValueError(f"Unsupported TCK op '{op}'")
 
 

@@ -181,6 +181,108 @@ public static class StaticAnalyzer
                     $"Learn loop '{learn.Name}' references undeclared approval role '{learn.RequireApprovalRole}'."));
         }
 
+        // 7. Phase 3 Budget static rules (AORG022)
+        foreach (var b in spec.Budgets)
+        {
+            bool hasPositiveCap = (b.MaxUsdPerCorrelation is > 0)
+                                  || (b.MaxTokensPerCorrelation is > 0)
+                                  || (b.MaxLatencyMs is > 0);
+            if (!hasPositiveCap)
+                diags.Add(new StaticDiagnostic("ERROR", "AORG022",
+                    $"Budget '{b.Name}' must declare at least one positive cap (max_usd_per_correlation, max_tokens_per_correlation, or max_latency_ms)."));
+            if (b.MaxUsdPerCorrelation is double u && (double.IsNaN(u) || double.IsInfinity(u) || u <= 0))
+                diags.Add(new StaticDiagnostic("ERROR", "AORG022", $"Budget '{b.Name}' max_usd_per_correlation must be > 0 (got {u})."));
+            if (b.MaxTokensPerCorrelation is int tk && tk <= 0)
+                diags.Add(new StaticDiagnostic("ERROR", "AORG022", $"Budget '{b.Name}' max_tokens_per_correlation must be > 0 (got {tk})."));
+            if (b.MaxLatencyMs is int lm && lm <= 0)
+                diags.Add(new StaticDiagnostic("ERROR", "AORG022", $"Budget '{b.Name}' max_latency_ms must be > 0 (got {lm})."));
+            if (string.Equals(b.OnExceededAction, "escalate", StringComparison.OrdinalIgnoreCase))
+            {
+                if (string.IsNullOrWhiteSpace(b.EscalateRole) || !roleNames.Contains(b.EscalateRole))
+                    diags.Add(new StaticDiagnostic("ERROR", "AORG022",
+                        $"Budget '{b.Name}' on_exceeded escalate references undeclared role '{b.EscalateRole}'."));
+            }
+            else if (!string.Equals(b.OnExceededAction, "halt", StringComparison.OrdinalIgnoreCase))
+            {
+                diags.Add(new StaticDiagnostic("ERROR", "AORG022",
+                    $"Budget '{b.Name}' on_exceeded action '{b.OnExceededAction}' is invalid (expected 'halt' or 'escalate(Role)')."));
+            }
+        }
+
+        // 8. Phase 3 Multi-Department Assume-Guarantee & Boundary static rules (AORG023, AORG024)
+        if (spec.Departments.Count > 0)
+        {
+            var msgNames = spec.Messages.Select(m => m.Name).ToHashSet(StringComparer.Ordinal);
+            var allGuarantees = spec.Departments.SelectMany(d => d.Guarantees).ToHashSet(StringComparer.Ordinal);
+            var memMap = spec.Memories.ToDictionary(m => m.Name, StringComparer.Ordinal);
+
+            foreach (var d in spec.Departments)
+            {
+                foreach (var m in d.ExportsMsgs.Concat(d.ImportsMsgs))
+                {
+                    if (!msgNames.Contains(m))
+                        diags.Add(new StaticDiagnostic("ERROR", "AORG023",
+                            $"Department '{d.Name}' references undeclared message '{m}' in its interface."));
+                }
+
+                // AORG023: every `assume` must be discharged by a peer department's `guarantee` (never self-discharged)
+                var peerGuarantees = spec.Departments.Where(p => p.Name != d.Name).SelectMany(p => p.Guarantees).ToHashSet(StringComparer.Ordinal);
+                foreach (var assump in d.Assumes)
+                {
+                    if (!peerGuarantees.Contains(assump))
+                        diags.Add(new StaticDiagnostic("ERROR", "AORG023",
+                            $"Department '{d.Name}' assumes '{assump}', which is not guaranteed by any peer department."));
+                }
+
+                // AORG024: Restricted memory cannot be exported across department boundaries
+                foreach (var expMem in d.ExportsMemories)
+                {
+                    if (!memMap.TryGetValue(expMem, out var md))
+                        diags.Add(new StaticDiagnostic("ERROR", "AORG024",
+                            $"Department '{d.Name}' exports undeclared memory '{expMem}'."));
+                    else if (string.Equals(md.Classification, "Restricted", StringComparison.OrdinalIgnoreCase))
+                        diags.Add(new StaticDiagnostic("ERROR", "AORG024",
+                            $"Department '{d.Name}' cannot export Restricted memory '{expMem}' across department boundaries."));
+                }
+            }
+        }
+
+        // 9. Phase 3 State Migration static rules (AORG025)
+        var actorsByName = spec.Actors.ToDictionary(a => a.Name, StringComparer.Ordinal);
+        foreach (var mig in spec.Migrations)
+        {
+            if (string.IsNullOrWhiteSpace(mig.FromVersion))
+                diags.Add(new StaticDiagnostic("ERROR", "AORG025", "migrate block must specify a non-empty `from \"<version>\"`."));
+            foreach (var rule in mig.ActorRules)
+            {
+                if (!actorsByName.TryGetValue(rule.ActorName, out var actDecl))
+                {
+                    diags.Add(new StaticDiagnostic("ERROR", "AORG025",
+                        $"migrate from \"{mig.FromVersion}\" references undeclared actor '{rule.ActorName}'."));
+                    continue;
+                }
+                var declaredFields = actDecl.StateFields.Select(f => f.Name).ToHashSet(StringComparer.Ordinal);
+                var writtenTargets = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var op in rule.Ops)
+                {
+                    if (op.Kind is "map" or "init")
+                    {
+                        if (!declaredFields.Contains(op.TargetField))
+                            diags.Add(new StaticDiagnostic("ERROR", "AORG025",
+                                $"migrate actor '{rule.ActorName}' {op.Kind} targets undeclared state field '{op.TargetField}'."));
+                        if (!writtenTargets.Add(op.TargetField))
+                            diags.Add(new StaticDiagnostic("ERROR", "AORG025",
+                                $"migrate actor '{rule.ActorName}' has duplicate migration operation for field '{op.TargetField}'."));
+                    }
+                    else if (op.Kind == "drop" && declaredFields.Contains(op.TargetField))
+                    {
+                        diags.Add(new StaticDiagnostic("ERROR", "AORG025",
+                            $"migrate actor '{rule.ActorName}' drops field '{op.TargetField}' which still exists in the new actor state."));
+                    }
+                }
+            }
+        }
+
         return diags;
     }
 

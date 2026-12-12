@@ -143,4 +143,70 @@ public class OrleansSpikeTests
             await host.StopAsync();
         }
     }
+
+    [Fact]
+    public async Task Issue1_OrgActorGrain_MigrateStateAsync_ParsesManifestJson_And_PersistsActiveBundle()
+    {
+        var repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));
+        var v1Path = Path.Combine(repoRoot, "examples", "EnterpriseOrderFlow", "order-flow.aorg");
+        var v2Path = Path.Combine(repoRoot, "examples", "EnterpriseOrderFlow", "order-flow-v2.aorg");
+
+        var s1 = AorgParser.ParseFile(v1Path);
+        var s2 = AorgParser.ParseFile(v2Path);
+        var b1 = OrgBundle.Build(s1, await File.ReadAllTextAsync(v1Path), new ProofAttestation("dev_bfs", true, 10, 10, ["NonNegativeShipped"], "test"));
+        var b2 = OrgBundle.Build(s2, await File.ReadAllTextAsync(v2Path), new ProofAttestation("dev_bfs", true, 10, 10, ["NonNegativeShipped"], "test"));
+
+        var effectHost = new FaultInjectingEffectHost();
+        using var host = Host.CreateDefaultBuilder()
+            .UseOrleans(silo =>
+            {
+                silo.UseLocalhostClustering(siloPort: 11122, gatewayPort: 30022)
+                    .AddMemoryGrainStorage("AutoOrgStore")
+                    .UseInMemoryReminderService();
+            })
+            .ConfigureServices(services =>
+            {
+                services.AddSingleton(b1);
+                services.AddSingleton<IOrleansEffectHost>(effectHost);
+            })
+            .Build();
+
+        await host.StartAsync();
+        try
+        {
+            var grainFactory = host.Services.GetRequiredService<IGrainFactory>();
+            var grain = grainFactory.GetGrain<IOrgActorGrain>("IntakeActor::ORD-ORL-1");
+
+            var env = new OrleansEnvelopeDto
+            {
+                EnvelopeId = "env-orl-1",
+                CorrelationId = "ORD-ORL-1",
+                Sender = "Customer",
+                Target = "IntakeActor",
+                MsgType = "OrderSubmitted",
+                PayloadJson = new Dictionary<string, string>
+                {
+                    ["order_id"] = JsonSerializer.Serialize("ORD-ORL-1"),
+                    ["amount"] = JsonSerializer.Serialize(1500),
+                    ["risk"] = JsonSerializer.Serialize(0.20)
+                }
+            };
+            var outcome = await grain.ReceiveEnvelopeAsync(env);
+            Assert.Equal("Committed", outcome);
+
+            // Migrate using standard `ToManifestJson()` (previously threw NullReferenceException!)
+            bool migrated = await grain.MigrateStateAsync(b2.ToManifestJson(), ProofPolicy.DevBfs);
+            Assert.True(migrated);
+
+            var inspected = await grain.InspectStateAsync();
+            Assert.Equal("1500", inspected.FieldsJson["settled_amount"]);
+            Assert.Equal("\"Express\"", inspected.FieldsJson["fulfillment_tier"]);
+            Assert.False(inspected.FieldsJson.ContainsKey("legacy_checked"));
+            Assert.False(string.IsNullOrWhiteSpace(inspected.ActiveBundleJson));
+        }
+        finally
+        {
+            await host.StopAsync();
+        }
+    }
 }

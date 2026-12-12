@@ -9,6 +9,7 @@ from .actor_store import (
 )
 from .backends import register_actor_store, register_memory_backend, register_thread_store
 from .bindings import OrgBindingsValidationError, extract_tunable_bounds, load_bindings, validate_bindings_config, validate_tunables
+from .budget import BudgetSnapshot, CorrelationBudgetTracker
 from .bundle import (
     OrgBundleIntegrityError,
     ProofPolicy,
@@ -43,7 +44,9 @@ from .memory_backends import (
     OrgSecurityViolationError,
     ScopedMemoryBroker,
 )
+from .migration import find_migration, migrate_actor_state
 from .shadow import ShadowEvaluationRunner
+from .simulator import WorldSimulationReport, simulate_world
 from .telemetry import JsonlReplayRecorder, OrgTelemetry
 from .thread_store import InMemoryThreadStore, JsonDirThreadStore, ThreadStore
 from .tool_drivers import build_declarative_tools
@@ -53,7 +56,9 @@ __all__ = [
     "ActorInstanceState",
     "ActorStateStore",
     "AutoOrgVisualizerServer",
+    "BudgetSnapshot",
     "ContentAddressedArtifactBackend",
+    "CorrelationBudgetTracker",
     "FoundrySemanticMemoryBackend",
     "HashChainedJsonlLogBackend",
     "InMemoryActorStateStore",
@@ -83,6 +88,7 @@ __all__ = [
     "ThreadStore",
     "WebhookApprovalBroker",
     "WebhookEgressDispatcher",
+    "WorldSimulationReport",
     "build_declarative_tools",
     "build_topology",
     "can_hot_swap",
@@ -91,13 +97,16 @@ __all__ = [
     "create_actor_state_store",
     "eval_decision",
     "extract_tunable_bounds",
+    "find_migration",
     "format_approval_card",
     "load_bindings",
+    "migrate_actor_state",
     "optimize_tunables",
     "register_actor_store",
     "register_memory_backend",
     "register_thread_store",
     "resolve_compaction",
+    "simulate_world",
     "validate_bindings_config",
     "validate_tunables",
     "verify_bundle_integrity",

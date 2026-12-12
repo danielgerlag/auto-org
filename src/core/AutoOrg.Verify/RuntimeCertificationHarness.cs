@@ -371,6 +371,8 @@ public static class RuntimeCertificationHarness
                 suites.Add(await RunSuite8ShadowModeAsync(adapter, bundleV1, tmpDir, ct).ConfigureAwait(false));
             if (ShouldRun(9, "visualizer-topology"))
                 suites.Add(await RunSuite9TopologyAsync(adapter, bundleV1, ct).ConfigureAwait(false));
+            if (ShouldRun(10, "budget-migration"))
+                suites.Add(await RunSuite10BudgetAndMigrationAsync(adapter, bundleV1, tmpDir, ct).ConfigureAwait(false));
 
             sw.Stop();
             int total = suites.Sum(s => s.Checks.Count);
@@ -996,5 +998,72 @@ public static class RuntimeCertificationHarness
         checks.Add(new("9.2", "Topology includes curate edge from GateActor -> SharedPlaybook", hasCurateEdge, hasCurateEdge ? "curate edge present" : $"{r.Result}"));
 
         return new(9, "visualizer-topology", "Visualizer Topology Parity", checks.All(c => c.Passed), checks);
+    }
+
+    private static async Task<CertificationSuiteResult> RunSuite10BudgetAndMigrationAsync(
+        IRuntimeTckAdapter adapter, OrgBundle bundleV1, string tmpDir, CancellationToken ct)
+    {
+        var checks = new List<CertificationCheckResult>();
+
+        // Build budget-capped spec for check 10.1
+        var budgetSrc = TckSpecV1.Replace(
+            "role RiskLead {",
+            "budget TightCap {\n    max_usd_per_correlation: 0.05\n    on_exceeded: escalate(RiskLead)\n  }\n\n  role RiskLead {");
+        var budgetSpec = AorgParser.Parse(budgetSrc);
+        var budgetBundle = OrgBundle.Build(budgetSpec, budgetSrc, new ProofAttestation("dev_bfs", true, 10, 10, ["NonNegativeSettled"], "TCK"));
+        var budgetBindings = Path.Combine(tmpDir, "budget.toml");
+        File.WriteAllText(budgetBindings, "[tools.LedgerApi]\ncost_usd_per_call = 0.10\n");
+
+        var rBud = await adapter.InvokeAsync("budget_test", new JsonObject
+        {
+            ["bundle"] = ParseBundleObj(budgetBundle),
+            ["bindingsPath"] = budgetBindings
+        }, ct);
+        bool budBreached = rBud.Ok && (rBud.Result?["breached"]?.GetValue<bool>() ?? false)
+            && string.Equals(rBud.Result?["onExceededAction"]?.GetValue<string>(), "escalate", StringComparison.OrdinalIgnoreCase);
+        checks.Add(new("10.1", "CorrelationBudgetTracker enforces max_usd_per_correlation and reports escalation policy",
+            budBreached, budBreached ? "breached -> escalate(RiskLead)" : $"{rBud.ErrorMessage} {rBud.Result}"));
+
+        // Build v2 spec with evolved actor state schema + declarative `migrate from "1.0.0"` block
+        var migSrc = TckSpecV1
+            .Replace("version \"1.0.0\"", "version \"2.0.0\"")
+            .Replace("settled_amount: Int = 0", "migrated_amount: Int = 0\n      tier_label: Str = \"Standard\"")
+            .Replace("settled_amount = bonus", "migrated_amount = bonus")
+            .Replace("g.settled_amount >= 0", "g.migrated_amount >= 0")
+            .Replace("verify TckProof {",
+                "migrate from \"1.0.0\" {\n    actor GateActor {\n      map settled_amount -> migrated_amount\n      init tier_label = \"MigratedV2\"\n    }\n  }\n\n  verify TckProof {");
+        var migSpec = AorgParser.Parse(migSrc);
+        var migBundle = OrgBundle.Build(migSpec, migSrc, new ProofAttestation("dev_bfs", true, 10, 10, ["NonNegativeSettled"], "TCK"));
+
+        var migBindings = Path.Combine(tmpDir, "migrate.toml");
+        File.WriteAllText(migBindings, "[actors]\nbackend = \"in_memory\"\n");
+
+        var rMig = await adapter.InvokeAsync("migrate_test", new JsonObject
+        {
+            ["v1Bundle"] = ParseBundleObj(bundleV1),
+            ["v2Bundle"] = ParseBundleObj(migBundle),
+            ["bindingsPath"] = migBindings,
+            ["policy"] = "migrate_in_place"
+        }, ct);
+        int migratedAmt = rMig.Result?["migratedAmount"]?.GetValue<int>() ?? -1;
+        string tierLabel = rMig.Result?["tierLabel"]?.GetValue<string>() ?? "";
+        bool migOk = rMig.Ok && migratedAmt == 600 && tierLabel == "MigratedV2";
+        checks.Add(new("10.2", "Zero-downtime migrate_in_place maps renamed fields and initializes new fields",
+            migOk, migOk ? $"migrated_amount={migratedAmt}, tier_label={tierLabel}" : $"{rMig.ErrorMessage} {rMig.Result}"));
+
+        var rDrain = await adapter.InvokeAsync("migrate_test", new JsonObject
+        {
+            ["v1Bundle"] = ParseBundleObj(bundleV1),
+            ["v2Bundle"] = ParseBundleObj(migBundle),
+            ["bindingsPath"] = migBindings,
+            ["policy"] = "drain_in_flight"
+        }, ct);
+        bool drainOk = rDrain.Ok
+            && (rDrain.Result?["oldKeyRetainedV1Schema"]?.GetValue<bool>() ?? false)
+            && (rDrain.Result?["newKeyUsedV2Schema"]?.GetValue<bool>() ?? false);
+        checks.Add(new("10.3", "Zero-downtime drain_in_flight pins existing keys on v1 while routing new keys to v2",
+            drainOk, drainOk ? "oldKey=v1, newKey=v2" : $"{rDrain.ErrorMessage} {rDrain.Result}"));
+
+        return new(10, "budget-migration", "Enterprise Budgets & Zero-Downtime State Migration", checks.All(c => c.Passed), checks);
     }
 }

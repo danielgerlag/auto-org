@@ -309,6 +309,10 @@ public sealed class AorgParser
         var policies = new List<PolicyDecl>();
         var verifies = new List<VerifyDecl>();
         var learns = new List<LearnDecl>();
+        var budgets = new List<BudgetDecl>();
+        var departments = new List<DepartmentDecl>();
+        var worlds = new List<WorldDecl>();
+        var migrations = new List<MigrateDecl>();
         var skills = new List<SkillDecl>();
 
         ResolveImportsInto(imports, enums, msgs, tools, externs, judges, decisions, roles, policies, skills);
@@ -332,6 +336,13 @@ public sealed class AorgParser
                 case "skill": skills.Add(ParseSkill()); break;
                 case "verify": verifies.Add(ParseVerify()); break;
                 case "learn": learns.Add(ParseLearn()); break;
+                case "budget": budgets.Add(ParseBudget()); break;
+                case "world": worlds.Add(ParseWorld()); break;
+                case "migrate": migrations.Add(ParseMigrate()); break;
+                case "department":
+                    var dept = ParseDepartment(enums, msgs, tools, externs, memories, groups, judges, decisions, roles, actors, agents, policies, budgets, skills);
+                    departments.Add(dept);
+                    break;
                 default:
                     throw new FormatException($"Line {Peek().Line}: Unexpected top-level keyword '{Peek().Text}'");
             }
@@ -342,7 +353,14 @@ public sealed class AorgParser
         CheckNoDuplicates("skill", skills.Select(s => s.Name));
         CheckNoDuplicates("msg", msgs.Select(m => m.Name));
 
-        return new OrgSpec(name, version, enums, msgs, tools, memories, groups, judges, decisions, roles, actors, agents, policies, verifies, externs, skills, imports, learns.Count > 0 ? learns : null);
+        return new OrgSpec(
+            name, version, enums, msgs, tools, memories, groups, judges, decisions, roles, actors, agents, policies, verifies,
+            externs, skills, imports,
+            learns.Count > 0 ? learns : null,
+            budgets.Count > 0 ? budgets : null,
+            departments.Count > 0 ? departments : null,
+            worlds.Count > 0 ? worlds : null,
+            migrations.Count > 0 ? migrations : null);
     }
 
     private static void CheckNoDuplicates(string kind, IEnumerable<string> names)
@@ -411,6 +429,7 @@ public sealed class AorgParser
         Expect("{");
         var effect = EffectKind.SandboxedMutating;
         var ops = new List<ToolOpDecl>();
+        double costUsd = 0.0;
         while (Peek().Text != "}")
         {
             if (Match("op"))
@@ -435,6 +454,11 @@ public sealed class AorgParser
                     var e => throw new FormatException($"Unknown effect '{e}'")
                 };
             }
+            else if (prop == "cost_usd")
+            {
+                bool neg = Match("-");
+                costUsd = double.Parse(Next().Text, CultureInfo.InvariantCulture) * (neg ? -1.0 : 1.0);
+            }
             else if (prop == "ops")
             {
                 Expect("[");
@@ -447,7 +471,7 @@ public sealed class AorgParser
             }
         }
         Expect("}");
-        return new ToolDecl(name, effect, ops);
+        return new ToolDecl(name, effect, ops, costUsd);
     }
 
     private ExternFnDecl ParseExternFn()
@@ -1208,6 +1232,324 @@ public sealed class AorgParser
         return new LearnDecl(name, targets, evalPath, evalFrozen, metric, stepSize, reqRole);
     }
 
+    private BudgetDecl ParseBudget()
+    {
+        Expect("budget");
+        var name = ExpectIdent();
+        Expect("{");
+        double? maxUsd = null;
+        int? maxTokens = null;
+        int? maxLatencyMs = null;
+        string onExceeded = "halt";
+        string? escalateRole = null;
+
+        while (Peek().Text != "}" && Peek().Kind != "EOF")
+        {
+            if (Match("max_usd_per_correlation"))
+            {
+                Expect(":");
+                bool neg = Match("-");
+                maxUsd = double.Parse(Next().Text, CultureInfo.InvariantCulture) * (neg ? -1.0 : 1.0);
+            }
+            else if (Match("max_tokens_per_correlation"))
+            {
+                Expect(":");
+                bool neg = Match("-");
+                maxTokens = int.Parse(Next().Text, CultureInfo.InvariantCulture) * (neg ? -1 : 1);
+            }
+            else if (Match("max_latency_ms"))
+            {
+                Expect(":");
+                bool neg = Match("-");
+                maxLatencyMs = int.Parse(Next().Text, CultureInfo.InvariantCulture) * (neg ? -1 : 1);
+            }
+            else if (Match("on_exceeded"))
+            {
+                if (!Match("->")) Expect(":");
+                if (Match("escalate"))
+                {
+                    onExceeded = "escalate";
+                    if (Match("(")) { escalateRole = ExpectIdent(); Expect(")"); }
+                    else escalateRole = ExpectIdent();
+                }
+                else
+                {
+                    onExceeded = ExpectIdent();
+                }
+            }
+            else
+            {
+                throw new FormatException($"Line {Peek().Line}: Unexpected field '{Peek().Text}' inside budget '{name}'");
+            }
+            Match(",");
+        }
+        Expect("}");
+        return new BudgetDecl(name, maxUsd, maxTokens, maxLatencyMs, onExceeded, escalateRole);
+    }
+
+    private DepartmentDecl ParseDepartment(
+        List<EnumDecl> enums,
+        List<MsgDecl> msgs,
+        List<ToolDecl> tools,
+        List<ExternFnDecl> externs,
+        List<MemoryDecl> memories,
+        List<MemoryGroupDecl> groups,
+        List<JudgeDecl> judges,
+        List<DecisionDecl> decisions,
+        List<RoleDecl> roles,
+        List<ActorDecl> actors,
+        List<AgentDecl> agents,
+        List<PolicyDecl> policies,
+        List<BudgetDecl> budgets,
+        List<SkillDecl> skills)
+    {
+        Expect("department");
+        var name = ExpectIdent();
+        string? sourcePath = null;
+        var exportsMsgs = new List<string>();
+        var importsMsgs = new List<string>();
+        var exportsMems = new List<string>();
+        var deptActors = new List<string>();
+        var deptAgents = new List<string>();
+        var assumes = new List<string>();
+        var guarantees = new List<string>();
+
+        if (Match("from"))
+        {
+            sourcePath = ExpectString();
+            var resolved = Path.IsPathRooted(sourcePath)
+                ? sourcePath
+                : Path.GetFullPath(Path.Combine(_baseDirectory ?? Directory.GetCurrentDirectory(), sourcePath));
+            if (!File.Exists(resolved))
+                throw new FileNotFoundException($"Department '{name}' module file not found: {resolved}");
+            if (!_importStack.Add(resolved))
+                throw new FormatException($"Cyclic department module import detected involving '{resolved}'.");
+            OrgSpec sub;
+            try
+            {
+                var subSource = File.ReadAllText(resolved);
+                var subTokens = Tokenize(subSource);
+                var subDir = Path.GetDirectoryName(resolved);
+                sub = new AorgParser(subTokens, subDir, _rootDirectory, _importStack).ParseOrg();
+            }
+            finally
+            {
+                _importStack.Remove(resolved);
+            }
+            void MergeUnique<T>(List<T> target, IEnumerable<T> src, Func<T, string> keyOf)
+            {
+                var existing = target.Select(keyOf).ToHashSet(StringComparer.Ordinal);
+                foreach (var item in src)
+                    if (existing.Add(keyOf(item))) target.Add(item);
+            }
+            MergeUnique(enums, sub.Enums, x => x.Name);
+            MergeUnique(msgs, sub.Messages, x => x.Name);
+            MergeUnique(tools, sub.Tools, x => x.Name);
+            MergeUnique(externs, sub.ExternFunctions, x => x.Name);
+            MergeUnique(memories, sub.Memories, x => x.Name);
+            MergeUnique(groups, sub.MemoryGroups, x => x.Name);
+            MergeUnique(judges, sub.Judges, x => x.Name);
+            MergeUnique(decisions, sub.Decisions, x => x.Name);
+            MergeUnique(roles, sub.Roles, x => x.Name);
+            MergeUnique(actors, sub.Actors, x => x.Name);
+            MergeUnique(agents, sub.Agents, x => x.Name);
+            MergeUnique(policies, sub.Policies, x => x.Name);
+            MergeUnique(budgets, sub.Budgets, x => x.Name);
+            MergeUnique(skills, sub.SkillDecls, x => x.Name);
+            deptActors.AddRange(sub.Actors.Select(a => a.Name));
+            deptAgents.AddRange(sub.Agents.Select(a => a.Name));
+            var subDept = sub.Departments.FirstOrDefault();
+            if (subDept is not null)
+            {
+                exportsMsgs.AddRange(subDept.ExportsMsgs);
+                importsMsgs.AddRange(subDept.ImportsMsgs);
+                exportsMems.AddRange(subDept.ExportsMemories);
+                assumes.AddRange(subDept.Assumes);
+                guarantees.AddRange(subDept.Guarantees);
+            }
+            if (!Match("{"))
+                return new DepartmentDecl(name, exportsMsgs, importsMsgs, exportsMems, deptActors, deptAgents, assumes, guarantees, sourcePath);
+        }
+        else
+        {
+            Expect("{");
+        }
+
+        List<string> ParseListOfIdOrStr()
+        {
+            Expect(":"); Expect("[");
+            var res = new List<string>();
+            while (Peek().Text != "]" && Peek().Kind != "EOF")
+            {
+                res.Add(Peek().Kind == "STRING" ? ExpectString() : ExpectQualifiedIdent());
+                Match(",");
+            }
+            Expect("]");
+            return res;
+        }
+
+        while (Peek().Text != "}" && Peek().Kind != "EOF")
+        {
+            if (Match("exports_msgs") || Match("exports")) exportsMsgs.AddRange(ParseListOfIdOrStr());
+            else if (Match("imports_msgs") || Match("imports")) importsMsgs.AddRange(ParseListOfIdOrStr());
+            else if (Match("exports_memories") || Match("exports_memory")) exportsMems.AddRange(ParseListOfIdOrStr());
+            else if (Match("actors")) deptActors.AddRange(ParseListOfIdOrStr());
+            else if (Match("agents")) deptAgents.AddRange(ParseListOfIdOrStr());
+            else if (Match("assume") || Match("assumes")) assumes.AddRange(ParseListOfIdOrStr());
+            else if (Match("guarantee") || Match("guarantees")) guarantees.AddRange(ParseListOfIdOrStr());
+            else throw new FormatException($"Line {Peek().Line}: Unexpected field '{Peek().Text}' inside department '{name}'");
+            Match(",");
+        }
+        Expect("}");
+        return new DepartmentDecl(name, exportsMsgs, importsMsgs, exportsMems, deptActors, deptAgents, assumes, guarantees, sourcePath);
+    }
+
+    private WorldDecl ParseWorld()
+    {
+        Expect("world");
+        var name = ExpectIdent();
+        Expect("{");
+        int arrivals = 100;
+        int seed = 42;
+        double judgeMean = 120.0, judgeStd = 30.0, apprLatMin = 15.0;
+        var approvalRates = new Dictionary<string, double>(StringComparer.Ordinal);
+        var profiles = new List<WorldProfileDecl>();
+
+        while (Peek().Text != "}" && Peek().Kind != "EOF")
+        {
+            if (Match("arrivals")) { Expect(":"); arrivals = int.Parse(Next().Text, CultureInfo.InvariantCulture); }
+            else if (Match("seed")) { Expect(":"); seed = int.Parse(Next().Text, CultureInfo.InvariantCulture); }
+            else if (Match("judge_latency_ms"))
+            {
+                Expect(":");
+                if (Match("normal")) { Expect("("); judgeMean = double.Parse(Next().Text, CultureInfo.InvariantCulture); Expect(","); judgeStd = double.Parse(Next().Text, CultureInfo.InvariantCulture); Expect(")"); }
+                else judgeMean = double.Parse(Next().Text, CultureInfo.InvariantCulture);
+            }
+            else if (Match("approval_latency_min"))
+            {
+                Expect(":");
+                if (Match("exp") || Match("normal")) { Expect("("); apprLatMin = double.Parse(Next().Text, CultureInfo.InvariantCulture); if (Match(",")) Next(); Expect(")"); }
+                else apprLatMin = double.Parse(Next().Text, CultureInfo.InvariantCulture);
+            }
+            else if (Match("approval_rate"))
+            {
+                var role = ExpectIdent();
+                Expect(":");
+                approvalRates[role] = double.Parse(Next().Text, CultureInfo.InvariantCulture);
+            }
+            else if (Match("profile"))
+            {
+                var extName = ExpectIdent();
+                Expect(":");
+                var msgType = ExpectIdent();
+                Expect("->");
+                var target = ExpectIdent();
+                Expect("{");
+                var fields = new List<WorldFieldDist>();
+                while (Peek().Text != "}" && Peek().Kind != "EOF")
+                {
+                    var fn = ExpectIdent();
+                    Expect(":");
+                    if (Match("uniform"))
+                    {
+                        Expect("(");
+                        var lo = double.Parse(Next().Text, CultureInfo.InvariantCulture);
+                        if (!Match("..")) Expect(",");
+                        var hi = double.Parse(Next().Text, CultureInfo.InvariantCulture);
+                        Expect(")");
+                        fields.Add(new WorldFieldDist(fn, "uniform", lo, hi));
+                    }
+                    else if (Match("normal"))
+                    {
+                        Expect("(");
+                        var mean = double.Parse(Next().Text, CultureInfo.InvariantCulture);
+                        Expect(",");
+                        var std = double.Parse(Next().Text, CultureInfo.InvariantCulture);
+                        Expect(")");
+                        fields.Add(new WorldFieldDist(fn, "normal", mean, std));
+                    }
+                    else if (Match("choice"))
+                    {
+                        Expect("(");
+                        var ch = new List<string>();
+                        while (Peek().Text != ")" && Peek().Kind != "EOF")
+                        {
+                            ch.Add(Peek().Kind == "STRING" ? ExpectString() : Next().Text);
+                            Match(",");
+                        }
+                        Expect(")");
+                        fields.Add(new WorldFieldDist(fn, "choice", Choices: ch));
+                    }
+                    else
+                    {
+                        var lit = Peek().Kind == "STRING" ? ExpectString() : Next().Text;
+                        if (double.TryParse(lit, CultureInfo.InvariantCulture, out var num))
+                            fields.Add(new WorldFieldDist(fn, "const", num));
+                        else
+                            fields.Add(new WorldFieldDist(fn, "choice", Choices: [lit]));
+                    }
+                    Match(",");
+                }
+                Expect("}");
+                profiles.Add(new WorldProfileDecl(extName, msgType, target, fields));
+            }
+            else
+            {
+                throw new FormatException($"Line {Peek().Line}: Unexpected field '{Peek().Text}' inside world '{name}'");
+            }
+            Match(",");
+        }
+        Expect("}");
+        return new WorldDecl(name, arrivals, seed, profiles, judgeMean, judgeStd, approvalRates.Count > 0 ? approvalRates : null, apprLatMin);
+    }
+
+    private MigrateDecl ParseMigrate()
+    {
+        Expect("migrate");
+        Expect("from");
+        var fromVer = ExpectString();
+        Expect("{");
+        var rules = new List<ActorMigrationRule>();
+        while (Peek().Text != "}" && Peek().Kind != "EOF")
+        {
+            Expect("actor");
+            var actorName = ExpectIdent();
+            Expect("{");
+            var ops = new List<ActorFieldMigration>();
+            while (Peek().Text != "}" && Peek().Kind != "EOF")
+            {
+                if (Match("map"))
+                {
+                    var src = ExpectIdent();
+                    Expect("->");
+                    var dst = ExpectIdent();
+                    ops.Add(new ActorFieldMigration("map", dst, SourceField: src));
+                }
+                else if (Match("init"))
+                {
+                    var dst = ExpectIdent();
+                    Expect("=");
+                    var expr = ParseExpr();
+                    ops.Add(new ActorFieldMigration("init", dst, InitExpr: expr));
+                }
+                else if (Match("drop"))
+                {
+                    var oldField = ExpectIdent();
+                    ops.Add(new ActorFieldMigration("drop", oldField));
+                }
+                else
+                {
+                    throw new FormatException($"Line {Peek().Line}: Unexpected migration op '{Peek().Text}' in actor '{actorName}'");
+                }
+                Match(",");
+            }
+            Expect("}");
+            rules.Add(new ActorMigrationRule(actorName, ops));
+        }
+        Expect("}");
+        return new MigrateDecl(fromVer, rules);
+    }
+
     private VerifyDecl ParseVerify()
     {
         Expect("verify");
@@ -1256,12 +1598,18 @@ public sealed class AorgParser
                 var iname = ExpectIdent();
                 Expect(":");
                 Expect("always");
-                Expect("forall");
-                var qvar = ExpectIdent();
-                Expect("in");
-                var col = ExpectIdent();
-                Expect(":");
-                invariants.Add(new NamedAssertion(iname, qvar, col, ParseExpr()));
+                if (Match("forall"))
+                {
+                    var qvar = ExpectIdent();
+                    Expect("in");
+                    var col = ExpectIdent();
+                    Expect(":");
+                    invariants.Add(new NamedAssertion(iname, qvar, col, ParseExpr()));
+                }
+                else
+                {
+                    invariants.Add(new NamedAssertion(iname, "__global__", "__global__", ParseExpr()));
+                }
             }
             else if (Match("temporal"))
             {

@@ -29,6 +29,8 @@ public static class OrgModelChecker
         public HashSet<string> FiredWorldInputs { get; init; } = new(StringComparer.Ordinal);
         public HashSet<string> EscalatedKeys { get; init; } = new(StringComparer.Ordinal);
         public int AgentStepCount { get; init; }
+        public double CorrelationCostUsd { get; set; }
+        public int CorrelationTokens { get; set; }
 
         public WorldState Clone()
         {
@@ -52,7 +54,9 @@ public static class OrgModelChecker
                 Approvals = new List<PendingApproval>(Approvals),
                 FiredWorldInputs = new HashSet<string>(FiredWorldInputs, StringComparer.Ordinal),
                 EscalatedKeys = new HashSet<string>(EscalatedKeys, StringComparer.Ordinal),
-                AgentStepCount = AgentStepCount
+                AgentStepCount = AgentStepCount,
+                CorrelationCostUsd = CorrelationCostUsd,
+                CorrelationTokens = CorrelationTokens
             };
         }
 
@@ -90,6 +94,8 @@ public static class OrgModelChecker
             sb.Append("|W:").Append(string.Join(",", FiredWorldInputs.OrderBy(x => x, StringComparer.Ordinal)));
             sb.Append("|E:").Append(string.Join(",", EscalatedKeys.OrderBy(x => x, StringComparer.Ordinal)));
             sb.Append("|S:").Append(AgentStepCount);
+            sb.Append("|C:").Append(CorrelationCostUsd.ToString("R", System.Globalization.CultureInfo.InvariantCulture));
+            sb.Append("|T:").Append(CorrelationTokens);
             return sb.ToString();
         }
 
@@ -235,6 +241,33 @@ public static class OrgModelChecker
                         continue;
                     }
 
+                    // Formal budget cap enforcement: if next agent step would breach a declared `budget`, halt/escalate instead!
+                    double stepCostUsd = verify.Bounds.TryGetValue("AgentStepCostUsd", out var costVals) && costVals.Count > 0
+                        ? Convert.ToDouble(costVals[0], System.Globalization.CultureInfo.InvariantCulture)
+                        : 0.25;
+                    int stepTokens = verify.Bounds.TryGetValue("AgentStepTokens", out var tokVals) && tokVals.Count > 0
+                        ? Convert.ToInt32(tokVals[0], System.Globalization.CultureInfo.InvariantCulture)
+                        : 1000;
+                    double nextCost = Math.Round(curr.CorrelationCostUsd + stepCostUsd, 6);
+                    int nextTokens = curr.CorrelationTokens + stepTokens;
+
+                    var breachedBudget = spec.Budgets.FirstOrDefault(b =>
+                        (b.MaxUsdPerCorrelation is double mu && nextCost > mu + 1e-9)
+                        || (b.MaxTokensPerCorrelation is int mt && nextTokens > mt));
+                    if (breachedBudget is not null)
+                    {
+                        var bState = curr.Clone();
+                        bState.Mailbox.RemoveAt(mi);
+                        var corrKey = env.Payload.Values.FirstOrDefault()?.ToString() ?? "global";
+                        if (string.Equals(breachedBudget.OnExceededAction, "escalate", StringComparison.OrdinalIgnoreCase) && breachedBudget.EscalateRole is not null)
+                            bState.EscalatedKeys.Add($"{breachedBudget.EscalateRole}:{corrKey}");
+                        successors.Add((bState, new VerificationStep(
+                            $"Budget:{breachedBudget.Name}",
+                            $"budget_cap -> {breachedBudget.OnExceededAction}({breachedBudget.EscalateRole ?? "halt"})",
+                            bState.Summarize())));
+                        continue;
+                    }
+
                     // Demonic non-determinism Choice A: Agent emits ANY declared outbound message with ANY bounded values!
                     foreach (var route in agent.Emits)
                     {
@@ -250,7 +283,9 @@ public static class OrgModelChecker
                                     Approvals = new List<PendingApproval>(baseNext.Approvals),
                                     FiredWorldInputs = new HashSet<string>(baseNext.FiredWorldInputs, StringComparer.Ordinal),
                                     EscalatedKeys = new HashSet<string>(baseNext.EscalatedKeys, StringComparer.Ordinal),
-                                    AgentStepCount = curr.AgentStepCount + 1
+                                    AgentStepCount = curr.AgentStepCount + 1,
+                                    CorrelationCostUsd = nextCost,
+                                    CorrelationTokens = nextTokens
                                 };
                                 if (ns.Mailbox.Count <= maxMailbox)
                                 {
@@ -517,9 +552,12 @@ public static class OrgModelChecker
                 break;
 
             case LetCallStmt lc:
+                var toolCost = spec.Tools.FirstOrDefault(t => t.Name == lc.ToolName)?.CostUsd ?? 0.0;
                 if (lc.VarName is null)
                 {
-                    foreach (var r in ExecuteActorStatements(state, rollbackState, actor, key, msgParamName, msgPayload, stmts, idx + 1, locals, spec, verify, decisions, judges, enums))
+                    var callState = state.Clone();
+                    callState.CorrelationCostUsd = Math.Round(callState.CorrelationCostUsd + toolCost, 6);
+                    foreach (var r in ExecuteActorStatements(callState, rollbackState, actor, key, msgParamName, msgPayload, stmts, idx + 1, locals, spec, verify, decisions, judges, enums))
                         yield return r;
                 }
                 else
@@ -531,6 +569,7 @@ public static class OrgModelChecker
                     foreach (var outcome in outcomes)
                     {
                         var branchState = state.Clone();
+                        branchState.CorrelationCostUsd = Math.Round(branchState.CorrelationCostUsd + toolCost, 6);
                         var branchLocals = new Dictionary<string, object?>(locals, StringComparer.Ordinal) { [lc.VarName] = outcome };
                         foreach (var (resState, note) in ExecuteActorStatements(branchState, rollbackState, actor, key, msgParamName, msgPayload, stmts, idx + 1, branchLocals, spec, verify, decisions, judges, enums))
                             yield return (resState, $" [{lc.OpName}=>{outcome}]{note}");
@@ -679,6 +718,18 @@ public static class OrgModelChecker
     {
         foreach (var a in assertions)
         {
+            if (a.TargetCollection == "__global__")
+            {
+                var gEnv = new Dictionary<string, object?>(StringComparer.Ordinal)
+                {
+                    ["correlation_cost"] = state.CorrelationCostUsd,
+                    ["correlation_tokens"] = state.CorrelationTokens,
+                    ["agent_steps"] = state.AgentStepCount
+                };
+                if (!ExprEvaluator.ToBool(ExprEvaluator.Evaluate(a.Predicate, gEnv)))
+                    return a.Name;
+                continue;
+            }
             if (!state.ActorStates.TryGetValue(a.TargetCollection, out var instances)) continue;
             foreach (var (key, fields) in instances)
             {

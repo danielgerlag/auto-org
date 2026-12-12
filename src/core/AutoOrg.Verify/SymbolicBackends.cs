@@ -1,0 +1,271 @@
+using System.Diagnostics;
+using System.Text;
+using AutoOrg.Core;
+
+namespace AutoOrg.Verify;
+
+public sealed record SymbolicBackendResult(
+    string Backend,
+    bool Passed,
+    bool Available,
+    string Summary,
+    long ElapsedMs,
+    string? EmittedPath = null,
+    bool UsedExternalSolver = false);
+
+/// <summary>
+/// CI-grade symbolic verification runners (`--backend apalache` and `--backend z3`).
+/// </summary>
+public static class SymbolicBackends
+{
+    /// <summary>
+    /// Emits Apalache Snowcat-compatible TLA+ with valid per-variable `@type:` annotations
+    /// on individual VARIABLE declarations (never invalid prose `@type:` headers).
+    /// </summary>
+    public static string EmitTypedTlaModule(OrgSpec spec, VerifyDecl verify)
+    {
+        var raw = TlaEmitter.EmitTlaModule(spec, verify);
+        var lines = raw.Split('\n');
+        var sb = new StringBuilder(raw.Length + 512);
+        foreach (var line in lines)
+        {
+            var trimmed = line.TrimEnd('\r');
+            if (trimmed.StartsWith("VARIABLES ", StringComparison.Ordinal))
+            {
+                var varNames = trimmed["VARIABLES ".Length..]
+                    .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+                foreach (var v in varNames)
+                {
+                    var snowcatType = v switch
+                    {
+                        "agentSteps" or "correlationCostCents" or "correlationTokens" => "Int",
+                        "escalated" or "worldFired" => "Set(Str)",
+                        "approvals" => "Set([actor: Str, key: Str, role: Str, hash: Str])",
+                        _ => null
+                    };
+                    if (snowcatType is not null)
+                        sb.AppendLine($"\\* @type: {snowcatType};");
+                    sb.AppendLine($"VARIABLE {v}");
+                }
+            }
+            else
+            {
+                sb.AppendLine(trimmed);
+            }
+        }
+        return sb.ToString();
+    }
+
+    /// <summary>
+    /// Emits Apalache Snowcat-typed TLA+ and invokes `apalache-mc check` when installed on PATH.
+    /// </summary>
+    public static SymbolicBackendResult RunApalache(OrgSpec spec, VerifyDecl verify, string? emitDir = null)
+    {
+        var sw = Stopwatch.StartNew();
+        var dir = emitDir ?? Path.Combine(Path.GetTempPath(), $"aorg_apalache_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(dir);
+        var tlaPath = Path.Combine(dir, $"{spec.Name}_{verify.Name}.tla");
+        var cfgPath = Path.Combine(dir, $"{spec.Name}_{verify.Name}.cfg");
+        File.WriteAllText(tlaPath, EmitTypedTlaModule(spec, verify));
+        File.WriteAllText(cfgPath, TlaEmitter.EmitTlcConfig(spec, verify));
+
+        var apalacheExe = FindOnPath("apalache-mc");
+        if (apalacheExe is null)
+        {
+            sw.Stop();
+            return new SymbolicBackendResult(
+                "apalache",
+                Passed: false,
+                Available: false,
+                Summary: $"Emitted Apalache-ready TLA+ to {tlaPath}, but `apalache-mc` was not found on PATH. Install from https://apalache-mc.org/ or run in CI with Apalache installed.",
+                ElapsedMs: sw.ElapsedMilliseconds,
+                EmittedPath: tlaPath,
+                UsedExternalSolver: false);
+        }
+
+        var psi = new ProcessStartInfo(apalacheExe)
+        {
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            WorkingDirectory = dir
+        };
+        psi.ArgumentList.Add("check");
+        psi.ArgumentList.Add($"--config={Path.GetFileName(cfgPath)}");
+        psi.ArgumentList.Add(Path.GetFileName(tlaPath));
+
+        using var proc = Process.Start(psi)!;
+        // Drain stdout and stderr concurrently to prevent pipe deadlocks
+        var stdoutTask = Task.Run(() => proc.StandardOutput.ReadToEnd());
+        var stderrTask = Task.Run(() => proc.StandardError.ReadToEnd());
+        bool exited = proc.WaitForExit(120_000);
+        if (!exited)
+        {
+            try { proc.Kill(entireProcessTree: true); } catch { }
+            sw.Stop();
+            return new SymbolicBackendResult(
+                "apalache",
+                Passed: false,
+                Available: true,
+                Summary: "Apalache timed out after 120s.",
+                ElapsedMs: sw.ElapsedMilliseconds,
+                EmittedPath: tlaPath,
+                UsedExternalSolver: true);
+        }
+        var stdout = stdoutTask.GetAwaiter().GetResult();
+        var stderr = stderrTask.GetAwaiter().GetResult();
+        sw.Stop();
+
+        bool ok = proc.ExitCode == 0 && stdout.Contains("The outcome is: NoError", StringComparison.OrdinalIgnoreCase);
+        return new SymbolicBackendResult(
+            "apalache",
+            Passed: ok,
+            Available: true,
+            Summary: ok ? $"Apalache symbolic check passed ({Path.GetFileName(tlaPath)})" : $"Apalache failed (exit={proc.ExitCode}): {(stderr.Length > 0 ? stderr : stdout)}",
+            ElapsedMs: sw.ElapsedMilliseconds,
+            EmittedPath: tlaPath,
+            UsedExternalSolver: true);
+    }
+
+    /// <summary>
+    /// Symbolic interval + compositional check (`--backend z3`):
+    /// runs `DecisionIntervalProver` + `CompositionalVerifier` and also invokes external Z3 (`z3-solver` via Python)
+    /// when available on PATH; sets `UsedExternalSolver` honestly so `strict_formal` is ONLY minted when a real SMT solver runs.
+    /// </summary>
+    public static SymbolicBackendResult RunZ3Symbolic(OrgSpec spec, VerifyDecl verify)
+    {
+        var sw = Stopwatch.StartNew();
+        var decProofs = DecisionIntervalProver.VerifyAll(spec);
+        var failedDec = decProofs.FirstOrDefault(p => !p.Proved);
+        if (failedDec is not null)
+        {
+            sw.Stop();
+            return new SymbolicBackendResult(
+                "z3",
+                Passed: false,
+                Available: true,
+                Summary: $"Decision interval counterexample in {failedDec.DecisionName}.{failedDec.PropertyName}: {failedDec.Counterexample}",
+                ElapsedMs: sw.ElapsedMilliseconds,
+                UsedExternalSolver: false);
+        }
+
+        var comp = CompositionalVerifier.Verify(spec, verify);
+        if (!comp.Passed)
+        {
+            sw.Stop();
+            return new SymbolicBackendResult(
+                "z3",
+                Passed: false,
+                Available: true,
+                Summary: $"Failed: {(comp.UnmatchedAssumptions.FirstOrDefault() ?? comp.Departments.FirstOrDefault(d => !d.Passed)?.ViolatedProperty ?? "invariant violation")}",
+                ElapsedMs: sw.ElapsedMilliseconds,
+                UsedExternalSolver: false);
+        }
+
+        // Check if external z3-solver is available to discharge decision tables via real SMT
+        bool usedRealZ3 = TryVerifyWithExternalZ3(spec, out var z3Note, out var z3Failed);
+        sw.Stop();
+        if (z3Failed)
+        {
+            return new SymbolicBackendResult(
+                "z3",
+                Passed: false,
+                Available: true,
+                Summary: $"External Z3 SMT check failed: {z3Note}",
+                ElapsedMs: sw.ElapsedMilliseconds,
+                UsedExternalSolver: true);
+        }
+
+        return new SymbolicBackendResult(
+            "z3",
+            Passed: true,
+            Available: true,
+            Summary: usedRealZ3
+                ? $"External Z3 SMT ({z3Note}) + interval proofs ({decProofs.Count} proved) + compositional check ({comp.TotalExploredStates} states across {comp.Departments.Count} unit(s)) passed"
+                : $"Interval proofs ({decProofs.Count} proved) + compositional check ({comp.TotalExploredStates} states across {comp.Departments.Count} unit(s)) passed (built-in prover; install Python `z3-solver` for external SMT attestation)",
+            ElapsedMs: sw.ElapsedMilliseconds,
+            UsedExternalSolver: usedRealZ3);
+    }
+
+    private static bool TryVerifyWithExternalZ3(OrgSpec spec, out string note, out bool failed)
+    {
+        note = "";
+        failed = false;
+        var pyExe = FindOnPath("python3") ?? FindOnPath("python");
+        if (pyExe is null || spec.Decisions.Count == 0) return false;
+
+        var tmpBundle = Path.Combine(Path.GetTempPath(), $"aorg_z3_{Guid.NewGuid():N}.json");
+        try
+        {
+            var b = OrgBundle.Build(spec, "", new ProofAttestation("dev_bfs", true, 1, 1, [], "z3-check"));
+            File.WriteAllText(tmpBundle, b.ToManifestJson());
+            var script =
+                "import json, sys\n" +
+                "try:\n" +
+                "  import z3\n" +
+                "  from autoorg_core.z3_verifier import verify_decision_table_z3\n" +
+                "except Exception:\n" +
+                "  sys.exit(42)\n" +
+                "b = json.load(open(sys.argv[1]))\n" +
+                "checked = 0\n" +
+                "for d in b['ir'].get('decisions') or []:\n" +
+                "  if d.get('hitPolicy') in ('unique', 'first'):\n" +
+                "    r = verify_decision_table_z3(d)\n" +
+                "    checked += 1\n" +
+                "    if not r.proved:\n" +
+                "      print(f'{d[\"name\"]}: {r.counterexample}')\n" +
+                "      sys.exit(2)\n" +
+                "print(f'{checked} decision(s) proved')\n";
+
+            var psi = new ProcessStartInfo(pyExe)
+            {
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false
+            };
+            psi.ArgumentList.Add("-c");
+            psi.ArgumentList.Add(script);
+            psi.ArgumentList.Add(tmpBundle);
+
+            using var proc = Process.Start(psi);
+            if (proc is null) return false;
+            var outTask = Task.Run(() => proc.StandardOutput.ReadToEnd());
+            var errTask = Task.Run(() => proc.StandardError.ReadToEnd());
+            if (!proc.WaitForExit(30_000))
+            {
+                try { proc.Kill(entireProcessTree: true); } catch { }
+                return false;
+            }
+            var outTxt = outTask.GetAwaiter().GetResult().Trim();
+            var errTxt = errTask.GetAwaiter().GetResult().Trim();
+            if (proc.ExitCode == 42) return false; // z3 / autoorg_core not installed in system python
+            if (proc.ExitCode != 0)
+            {
+                failed = true;
+                note = string.IsNullOrEmpty(outTxt) ? errTxt : outTxt;
+                return true;
+            }
+            note = string.IsNullOrEmpty(outTxt) ? "z3 proved" : outTxt;
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+        finally
+        {
+            try { if (File.Exists(tmpBundle)) File.Delete(tmpBundle); } catch { }
+        }
+    }
+
+    private static string? FindOnPath(string exe)
+    {
+        var pathEnv = Environment.GetEnvironmentVariable("PATH") ?? "";
+        foreach (var dir in pathEnv.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+        {
+            var candidate = Path.Combine(dir, exe);
+            if (File.Exists(candidate)) return candidate;
+        }
+        return null;
+    }
+}

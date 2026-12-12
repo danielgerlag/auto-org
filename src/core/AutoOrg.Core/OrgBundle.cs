@@ -107,6 +107,23 @@ public sealed record OrgBundle(
                 .Append(l.Metric).Append(':')
                 .Append(l.StepSize.ToString("R", System.Globalization.CultureInfo.InvariantCulture)).Append(':')
                 .AppendLine(l.RequireApprovalRole ?? "");
+        foreach (var b in spec.Budgets.OrderBy(x => x.Name, StringComparer.Ordinal))
+            lawCanonical.Append("BUDGET:").Append(b.Name).Append(':')
+                .Append(b.MaxUsdPerCorrelation?.ToString("R", System.Globalization.CultureInfo.InvariantCulture) ?? "").Append(':')
+                .Append(b.MaxTokensPerCorrelation?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "").Append(':')
+                .Append(b.MaxLatencyMs?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "").Append(':')
+                .Append(b.OnExceededAction).Append(':')
+                .AppendLine(b.EscalateRole ?? "");
+        foreach (var d in spec.Departments.OrderBy(x => x.Name, StringComparer.Ordinal))
+            lawCanonical.Append("DEPT:").Append(d.Name).Append(':')
+                .Append(string.Join(",", d.ExportsMsgs.OrderBy(x => x, StringComparer.Ordinal))).Append('|')
+                .Append(string.Join(",", d.ImportsMsgs.OrderBy(x => x, StringComparer.Ordinal))).Append('|')
+                .Append(string.Join(",", d.Assumes.OrderBy(x => x, StringComparer.Ordinal))).Append('|')
+                .AppendLine(string.Join(",", d.Guarantees.OrderBy(x => x, StringComparer.Ordinal)));
+        foreach (var m in spec.Migrations.OrderBy(x => x.FromVersion, StringComparer.Ordinal))
+            lawCanonical.Append("MIG:").Append(m.FromVersion).Append(':')
+                .AppendLine(string.Join(";", m.ActorRules.OrderBy(r => r.ActorName, StringComparer.Ordinal)
+                    .Select(r => $"{r.ActorName}({string.Join(",", r.Ops.Select(o => $"{o.Kind}:{o.SourceField}->{o.TargetField}={(o.InitExpr is null ? "" : JsonSerializer.Serialize(o.InitExpr))}"))})")));
 
         return (Sha256Hex(contractCanonical.ToString()), Sha256Hex(lawCanonical.ToString()));
     }
@@ -246,7 +263,17 @@ public sealed record OrgBundle(
                 Invariants = v.Invariants.Select(inv => inv with { Predicate = NormExpr(inv.Predicate) }).ToList(),
                 Temporals = v.Temporals.Select(t => t with { Predicate = NormExpr(t.Predicate) }).ToList()
             }).ToList(),
-            ExternFns = s.ExternFns?.Select(f => f with { Ensures = f.Ensures is null ? null : NormExpr(f.Ensures) }).ToList()
+            ExternFns = s.ExternFns?.Select(f => f with { Ensures = f.Ensures is null ? null : NormExpr(f.Ensures) }).ToList(),
+            MigrateDecls = s.MigrateDecls?.Select(m => m with
+            {
+                ActorRules = m.ActorRules.Select(r => r with
+                {
+                    Ops = r.Ops.Select(o => o with
+                    {
+                        InitExpr = o.InitExpr is null ? null : NormExpr(o.InitExpr)
+                    }).ToList()
+                }).ToList()
+            }).ToList()
         };
     }
 

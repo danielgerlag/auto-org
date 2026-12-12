@@ -40,7 +40,18 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
     private Dictionary<string, JudgeDecl> _judges;
 
     // ActorName -> Key -> Committed ActorInstanceState (with envelope_id deduplication!)
+    private sealed record PinnedInstance(
+        OrgBundle Bundle,
+        OrgStepKernel Kernel,
+        ActorDecl Actor,
+        Dictionary<string, JudgeDecl> Judges);
+
     private readonly ConcurrentDictionary<string, ConcurrentDictionary<string, ActorInstanceState>> _actorStates = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, PinnedInstance> _drainingInstances = new(StringComparer.Ordinal);
+    private readonly SemaphoreSlim _upgradeGate = new(1, 1);
+    private readonly object _activeTurnsLock = new();
+    private int _activeTurnCount;
+    private TaskCompletionSource<bool>? _turnsDrainedTcs;
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _actorLocks = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _threadLocks = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, ConcurrentQueue<OrgEnvelope>> _correlationQueues = new(StringComparer.Ordinal);
@@ -55,6 +66,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
     public IActorStateStore ActorStore { get; }
     public JsonlReplayRecorder? ReplayRecorder { get; }
     public ShadowEvaluationRunner? ShadowRunner { get; }
+    public CorrelationBudgetTracker Budgets { get; private set; }
     public IThreadCompactor? ThreadCompactor { get; set; }
     public event Action<RealtimeOrgSignal>? OnSignal;
     public event Action<ExternalOutputEvent>? OnExternalOutput;
@@ -122,6 +134,8 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
         {
             ShadowRunner = new ShadowEvaluationRunner(_bundle, config.ShadowBinding, config.BaseDirectory, _proofPolicy);
         }
+        var (tierPricing, toolPricing) = BuildPricingMaps(_spec, config);
+        Budgets = new CorrelationBudgetTracker(_spec.Budgets, tierPricing: tierPricing, toolCallPricing: toolPricing);
 
         _actors = _spec.Actors.ToDictionary(a => a.Name, StringComparer.Ordinal);
         _agents = _spec.Agents.ToDictionary(a => a.Name, StringComparer.Ordinal);
@@ -191,23 +205,166 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
     /// Zero-rebuild Plane 1 hot-swap: permitted ONLY when the new bundle passes ProofPolicy AND keeps identical contract_sha256.
     /// </summary>
     public void HotSwapBundle(OrgBundle nextBundle)
+        => UpgradeBundleAsync(nextBundle, UpgradePolicy.MigrateInPlace).GetAwaiter().GetResult();
+
+    private static (Dictionary<string, (double InputPer1M, double OutputPer1M)> TierPricing, Dictionary<string, double> ToolPricing)
+        BuildPricingMaps(OrgSpec spec, FoundryRuntimeConfig config)
     {
-        if (!nextBundle.CanHotSwapFrom(_bundle, _proofPolicy, out var reason))
-            throw new OrgBundleIntegrityException(reason);
+        var tierPricing = new Dictionary<string, (double, double)>(StringComparer.Ordinal);
+        foreach (var (name, tier) in config.ModelTiers)
+            if (tier.InputUsdPer1M > 0.0 || tier.OutputUsdPer1M > 0.0)
+                tierPricing[name] = (tier.InputUsdPer1M, tier.OutputUsdPer1M);
 
-        _bundle = nextBundle;
-        _spec = nextBundle.Spec;
-        _kernel = new OrgStepKernel(_spec, _config.TunableOverrides);
-        _actors = _spec.Actors.ToDictionary(a => a.Name, StringComparer.Ordinal);
-        _agents = _spec.Agents.ToDictionary(a => a.Name, StringComparer.Ordinal);
-        _messages = _spec.Messages.ToDictionary(m => m.Name, StringComparer.Ordinal);
-        _decisions = _spec.Decisions.ToDictionary(d => d.Name, StringComparer.Ordinal);
-        _judges = _spec.Judges.ToDictionary(j => j.Name, StringComparer.Ordinal);
-        foreach (var actor in _spec.Actors)
-            _actorStates.TryAdd(actor.Name, new ConcurrentDictionary<string, ActorInstanceState>(StringComparer.Ordinal));
+        var toolPricing = new Dictionary<string, double>(StringComparer.Ordinal);
+        foreach (var t in spec.Tools)
+            if (t.CostUsd > 0.0)
+                toolPricing[t.Name] = t.CostUsd;
+        if (config.ToolBindings is not null)
+            foreach (var (name, tb) in config.ToolBindings)
+                if (tb.CostUsdPerCall > 0.0)
+                    toolPricing[name] = tb.CostUsdPerCall;
+        return (tierPricing, toolPricing);
+    }
 
-        RecordFlight("system", "OrgFabric", "BUNDLE_HOT_SWAPPED",
-            $"law_sha256={nextBundle.LawSha256[..12]} (contract_sha256 preserved={nextBundle.ContractSha256[..12]})");
+    private async Task EnterTurnReadGateAsync(CancellationToken ct)
+    {
+        await _upgradeGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            lock (_activeTurnsLock) _activeTurnCount++;
+        }
+        finally
+        {
+            _upgradeGate.Release();
+        }
+    }
+
+    private void ExitTurnReadGate()
+    {
+        TaskCompletionSource<bool>? toSignal = null;
+        lock (_activeTurnsLock)
+        {
+            _activeTurnCount--;
+            if (_activeTurnCount == 0 && _turnsDrainedTcs is not null)
+            {
+                toSignal = _turnsDrainedTcs;
+                _turnsDrainedTcs = null;
+            }
+        }
+        toSignal?.TrySetResult(true);
+    }
+
+    /// <summary>
+    /// Zero-downtime bundle upgrade supporting both declarative in-place actor state migration (`MigrateInPlace`)
+    /// and pinned in-flight draining (`DrainInFlight`) for active actor instances.
+    /// </summary>
+    public async Task<int> UpgradeBundleAsync(
+        OrgBundle nextBundle,
+        UpgradePolicy policy = UpgradePolicy.MigrateInPlace,
+        CancellationToken ct = default)
+    {
+        await _upgradeGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            // Wait for any already-running actor turns to finish before swapping state & kernel atomically
+            Task? drainWait = null;
+            lock (_activeTurnsLock)
+            {
+                if (_activeTurnCount > 0)
+                {
+                    _turnsDrainedTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    drainWait = _turnsDrainedTcs.Task;
+                }
+            }
+            if (drainWait is not null)
+                await drainWait.WaitAsync(ct).ConfigureAwait(false);
+
+            if (!nextBundle.CanHotSwapFrom(_bundle, _proofPolicy, out var reason))
+                throw new OrgBundleIntegrityException(reason);
+
+            var prevBundle = _bundle;
+            var prevVersion = _spec.Version;
+            var prevKernel = _kernel;
+            var prevActors = _actors;
+            var prevJudges = _judges;
+
+            int affected = 0;
+            if (policy == UpgradePolicy.DrainInFlight)
+            {
+                foreach (var (actorName, byKey) in _actorStates)
+                {
+                    if (!prevActors.TryGetValue(actorName, out var oldDecl)) continue;
+                    foreach (var key in byKey.Keys)
+                    {
+                        // Preserve any earlier v1 pin on repeated DrainInFlight upgrades!
+                        if (_drainingInstances.TryAdd($"{actorName}::{key}", new PinnedInstance(prevBundle, prevKernel, oldDecl, prevJudges)))
+                            affected++;
+                    }
+                }
+            }
+            else
+            {
+                // Preserve persisted pending outboxes & correlation IDs when writing migrated actor states
+                var persistedMap = new Dictionary<string, ActorPersistedEntry>(StringComparer.Ordinal);
+                foreach (var pe in await ActorStore.LoadAllAsync(prevActors, ct).ConfigureAwait(false))
+                    persistedMap[$"{pe.ActorName}::{pe.Key}"] = pe;
+
+                var nextActorsMap = nextBundle.Spec.Actors.ToDictionary(a => a.Name, StringComparer.Ordinal);
+                foreach (var (actorName, byKey) in _actorStates)
+                {
+                    if (!nextActorsMap.TryGetValue(actorName, out var nextDecl)) continue;
+                    foreach (var key in byKey.Keys.ToList())
+                    {
+                        var compositeKey = $"{actorName}::{key}";
+                        var srcVersion = _drainingInstances.TryGetValue(compositeKey, out var pinned)
+                            ? pinned.Bundle.Spec.Version
+                            : prevVersion;
+                        var mig = nextBundle.Spec.Migrations.FirstOrDefault(m => string.Equals(m.FromVersion, srcVersion, StringComparison.Ordinal));
+
+                        var lockObj = _actorLocks.GetOrAdd($"{actorName}:{key}", _ => new SemaphoreSlim(1, 1));
+                        await lockObj.WaitAsync(ct).ConfigureAwait(false);
+                        try
+                        {
+                            if (byKey.TryGetValue(key, out var oldState))
+                            {
+                                var migrated = StateMigrator.MigrateActorState(nextDecl, oldState, mig);
+                                byKey[key] = migrated;
+                                var pendingOutbox = persistedMap.TryGetValue(compositeKey, out var pe) ? pe.PendingOutbox : [];
+                                var corrId = pe is not null && !string.IsNullOrEmpty(pe.CorrelationId) ? pe.CorrelationId : key;
+                                await ActorStore.SaveAsync(actorName, key, migrated, pendingOutbox, corrId, ct).ConfigureAwait(false);
+                                affected++;
+                            }
+                        }
+                        finally
+                        {
+                            lockObj.Release();
+                        }
+                    }
+                }
+                _drainingInstances.Clear();
+            }
+
+            _bundle = nextBundle;
+            _spec = nextBundle.Spec;
+            _kernel = new OrgStepKernel(_spec, _config.TunableOverrides);
+            var (nextTierPricing, nextToolPricing) = BuildPricingMaps(_spec, _config);
+            Budgets.UpdateRules(_spec.Budgets, nextTierPricing, nextToolPricing);
+            _actors = _spec.Actors.ToDictionary(a => a.Name, StringComparer.Ordinal);
+            _agents = _spec.Agents.ToDictionary(a => a.Name, StringComparer.Ordinal);
+            _messages = _spec.Messages.ToDictionary(m => m.Name, StringComparer.Ordinal);
+            _decisions = _spec.Decisions.ToDictionary(d => d.Name, StringComparer.Ordinal);
+            _judges = _spec.Judges.ToDictionary(j => j.Name, StringComparer.Ordinal);
+            foreach (var actor in _spec.Actors)
+                _actorStates.TryAdd(actor.Name, new ConcurrentDictionary<string, ActorInstanceState>(StringComparer.Ordinal));
+
+            RecordFlight("system", "OrgFabric", "BUNDLE_HOT_SWAPPED",
+                $"policy={policy} affected={affected} law_sha256={nextBundle.LawSha256[..12]} (contract_sha256 preserved={nextBundle.ContractSha256[..12]})");
+            return affected;
+        }
+        finally
+        {
+            _upgradeGate.Release();
+        }
     }
 
     private void EmitSignal(string type, string corrId, object data)
@@ -333,128 +490,153 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
 
     private async Task DispatchToActorViaKernelAsync(ActorDecl actor, OrgEnvelope env, CancellationToken ct)
     {
-        string corrId = env.CorrelationId;
-        string key = actor.KeyBy is not null && env.Payload.TryGetValue(actor.KeyBy.Name, out var kv) && kv is not null
-            ? kv.ToString()!
-            : corrId;
-
-        var lockObj = _actorLocks.GetOrAdd($"{actor.Name}:{key}", _ => new SemaphoreSlim(1, 1));
-        await lockObj.WaitAsync(ct);
+        await EnterTurnReadGateAsync(ct).ConfigureAwait(false);
         try
         {
-            using var turnActivity = OrgTelemetry.Source.StartActivity("org.turn");
-            turnActivity?.SetTag("org.name", _spec.Name);
-            turnActivity?.SetTag("org.law_sha256", _bundle.LawSha256);
-            turnActivity?.SetTag("org.actor", actor.Name);
-            turnActivity?.SetTag("org.key", key);
-            turnActivity?.SetTag("org.correlation_id", corrId);
-            turnActivity?.SetTag("org.envelope_id", env.EnvelopeId);
-            turnActivity?.SetTag("org.msg_type", env.MsgType);
-            turnActivity?.SetTag("org.sender", env.Sender);
+            string corrId = env.CorrelationId;
+            string key = actor.KeyBy is not null && env.Payload.TryGetValue(actor.KeyBy.Name, out var kv) && kv is not null
+                ? kv.ToString()!
+                : corrId;
 
-            var committedState = _actorStates[actor.Name].GetOrAdd(key, _ => ActorInstanceState.CreateInitial(actor));
-            var preTurnSnapshot = ShadowRunner is not null ? committedState.Clone() : null;
-            EmitNodeStatus(corrId, actor.Name, "active", $"on {env.MsgType}");
-            var sw = Stopwatch.StartNew();
-
-            OrgStepKernel.TurnSession session;
+            var lockObj = _actorLocks.GetOrAdd($"{actor.Name}:{key}", _ => new SemaphoreSlim(1, 1));
+            await lockObj.WaitAsync(ct);
             try
             {
-                session = _kernel.BeginTurn(actor, key, committedState, env);
-            }
-            catch (OrgAclDeniedException ex)
-            {
-                turnActivity?.SetStatus(ActivityStatusCode.Error, ex.Message);
-                throw new OrgSecurityViolationException(ex.Message);
-            }
-
-            var step = session.Advance();
-            var effectResults = new List<object?>();
-
-            while (step is NeedPreCommitEffect need)
-            {
-                object? effectResult = need.Effect switch
+                var activeBundle = _bundle;
+                var activeKernel = _kernel;
+                var activeActor = actor;
+                var activeJudges = _judges;
+                if (_drainingInstances.TryGetValue($"{actor.Name}::{key}", out var pinned))
                 {
-                    EvalJudgeEffect je => await ExecuteJudgeEffectAsync(corrId, actor.Name, je, ct),
-                    InvokePreCommitToolEffect te => await ExecutePreCommitToolAsync(corrId, actor.Name, te, ct),
-                    InvokeExternFnEffect ee => await ExecuteExternFnAsync(corrId, actor.Name, ee, ct),
-                    _ => throw new NotSupportedException($"Unknown pre-commit effect: {need.Effect}")
-                };
-                effectResults.Add(effectResult);
-                step = session.Resume(need.ContinuationId, effectResult);
-            }
+                    activeBundle = pinned.Bundle;
+                    activeKernel = pinned.Kernel;
+                    activeActor = pinned.Actor;
+                    activeJudges = pinned.Judges;
+                }
 
-            sw.Stop();
-            ReplayRecorder?.RecordActorTurn(env, effectResults);
-            if (ShadowRunner is not null && preTurnSnapshot is not null)
-            {
-                var shadowRec = ShadowRunner.EvaluateTurn(_bundle.LawSha256, actor.Name, key, preTurnSnapshot, env, effectResults, step);
-                if (shadowRec is not null && shadowRec.Diverged)
-                    RecordFlight(corrId, $"Shadow:{actor.Name}[{key}]", "SHADOW_DIVERGED", $"primary={shadowRec.PrimaryOutcome} shadow={shadowRec.ShadowOutcome}");
-            }
-            turnActivity?.SetTag("org.outcome", step.GetType().Name);
+                using var turnActivity = OrgTelemetry.Source.StartActivity("org.turn");
+                turnActivity?.SetTag("org.name", activeBundle.Spec.Name);
+                turnActivity?.SetTag("org.law_sha256", activeBundle.LawSha256);
+                turnActivity?.SetTag("org.actor", activeActor.Name);
+                turnActivity?.SetTag("org.key", key);
+                turnActivity?.SetTag("org.correlation_id", corrId);
+                turnActivity?.SetTag("org.envelope_id", env.EnvelopeId);
+                turnActivity?.SetTag("org.msg_type", env.MsgType);
+                turnActivity?.SetTag("org.sender", env.Sender);
 
-            switch (step)
-            {
-                case DuplicateEnvelopeIgnored dup:
-                    EmitNodeStatus(corrId, actor.Name, "idle", "dedup-ignored");
-                    RecordFlight(corrId, $"{actor.Name}[{key}]", "ACTOR_DEDUP", $"ignored duplicate envelope {dup.EnvelopeId}");
-                    break;
+                var committedState = _actorStates[activeActor.Name].GetOrAdd(key, _ => ActorInstanceState.CreateInitial(activeActor));
+                var preTurnSnapshot = ShadowRunner is not null ? committedState.Clone() : null;
+                EmitNodeStatus(corrId, activeActor.Name, "active", $"on {env.MsgType}");
+                var sw = Stopwatch.StartNew();
 
-                case GuardBlocked gb:
-                    EmitNodeStatus(corrId, actor.Name, "blocked", "guard-blocked");
-                    RecordFlight(corrId, $"{actor.Name}[{key}]", "ACTOR_GUARD_BLOCK", gb.Detail, sw.ElapsedMilliseconds);
-                    break;
+                OrgStepKernel.TurnSession session;
+                try
+                {
+                    session = activeKernel.BeginTurn(activeActor, key, committedState, env);
+                }
+                catch (OrgAclDeniedException ex)
+                {
+                    turnActivity?.SetStatus(ActivityStatusCode.Error, ex.Message);
+                    throw new OrgSecurityViolationException(ex.Message);
+                }
 
-                case Stashed stashed:
-                    _actorStates[actor.Name][key] = stashed.UpdatedState;
-                    await ActorStore.SaveAsync(actor.Name, key, stashed.UpdatedState, [], corrId, ct);
-                    EmitNodeStatus(corrId, actor.Name, "waiting_human", $"stashed {env.MsgType}");
-                    RecordFlight(corrId, $"{actor.Name}[{key}]", "ACTOR_STASHED", stashed.Detail, sw.ElapsedMilliseconds);
-                    break;
+                var step = session.Advance();
+                var effectResults = new List<object?>();
 
-                case ContractViolation cv:
-                    EmitNodeStatus(corrId, actor.Name, "error", cv.Code);
-                    RecordFlight(corrId, $"{actor.Name}[{key}]", "CONTRACT_VIOLATION", $"{cv.Code}: {cv.Detail}", sw.ElapsedMilliseconds);
-                    throw new OrgSecurityViolationException($"{cv.Code}: {cv.Detail}");
-
-                case Committed committed:
-                    foreach (var dt in committed.DecisionsEvaluated)
+                while (step is NeedPreCommitEffect need)
+                {
+                    object? effectResult = need.Effect switch
                     {
-                        EmitPacket(corrId, actor.Name, dt.DecisionName, "decide", "decide");
-                        EmitNodeStatus(corrId, dt.DecisionName, "success", $"=> {dt.ResultSummary}");
-                        RecordFlight(corrId, $"Decision:{dt.DecisionName}", "DECISION_EVAL", $"=> {dt.ResultSummary}");
-                    }
+                        EvalJudgeEffect je => await ExecuteJudgeEffectAsync(corrId, activeActor.Name, je, activeJudges, ct),
+                        InvokePreCommitToolEffect te => await ExecutePreCommitToolAsync(corrId, activeActor.Name, te, ct),
+                        InvokeExternFnEffect ee => await ExecuteExternFnAsync(corrId, activeActor.Name, ee, ct),
+                        _ => throw new NotSupportedException($"Unknown pre-commit effect: {need.Effect}")
+                    };
+                    effectResults.Add(effectResult);
+                    step = session.Resume(need.ContinuationId, effectResult);
+                }
 
-                    // Phase 2A: persist committed state + pending outbox BEFORE flushing irreversible effects
-                    _actorStates[actor.Name][key] = committed.NewState;
-                    await ActorStore.SaveAsync(actor.Name, key, committed.NewState, committed.Outbox, corrId, ct);
-                    EmitSignal("actor_state", corrId, new { actorName = actor.Name, key, state = committed.NewState.SnapshotForSerialization() });
+                sw.Stop();
+                ReplayRecorder?.RecordActorTurn(env, effectResults);
+                if (ShadowRunner is not null && preTurnSnapshot is not null)
+                {
+                    var shadowRec = ShadowRunner.EvaluateTurn(activeBundle.LawSha256, activeActor.Name, key, preTurnSnapshot, env, effectResults, step);
+                    if (shadowRec is not null && shadowRec.Diverged)
+                        RecordFlight(corrId, $"Shadow:{activeActor.Name}[{key}]", "SHADOW_DIVERGED", $"primary={shadowRec.PrimaryOutcome} shadow={shadowRec.ShadowOutcome}");
+                }
+                turnActivity?.SetTag("org.outcome", step.GetType().Name);
 
-                    // Phase 2B: flush post-commit outbox, then clear pending outbox on completion
-                    await FlushOutboxAsync(corrId, actor, key, committed.NewState, committed.Outbox, ct);
-                    await ActorStore.ClearPendingOutboxAsync(actor.Name, key, committed.NewState, corrId, ct);
+                switch (step)
+                {
+                    case DuplicateEnvelopeIgnored dup:
+                        EmitNodeStatus(corrId, activeActor.Name, "idle", "dedup-ignored");
+                        RecordFlight(corrId, $"{activeActor.Name}[{key}]", "ACTOR_DEDUP", $"ignored duplicate envelope {dup.EnvelopeId}");
+                        break;
 
-                    foreach (var replayEnv in committed.UnstashedToReplay)
-                    {
-                        EnqueueForCorrelation(replayEnv);
-                        RecordFlight(corrId, $"{actor.Name}[{key}]", "ACTOR_UNSTASH_REPLAY", $"re-queued {replayEnv.MsgType}");
-                    }
+                    case GuardBlocked gb:
+                        EmitNodeStatus(corrId, activeActor.Name, "blocked", "guard-blocked");
+                        RecordFlight(corrId, $"{activeActor.Name}[{key}]", "ACTOR_GUARD_BLOCK", gb.Detail, sw.ElapsedMilliseconds);
+                        break;
 
-                    EmitNodeStatus(corrId, actor.Name, "idle", $"{sw.ElapsedMilliseconds}ms");
-                    RecordFlight(corrId, $"{actor.Name}[{key}]", "ACTOR_TURN", $"on {env.MsgType} from {env.Sender}", sw.ElapsedMilliseconds);
-                    break;
+                    case Stashed stashed:
+                        _actorStates[activeActor.Name][key] = stashed.UpdatedState;
+                        await ActorStore.SaveAsync(activeActor.Name, key, stashed.UpdatedState, [], corrId, ct);
+                        EmitNodeStatus(corrId, activeActor.Name, "waiting_human", $"stashed {env.MsgType}");
+                        RecordFlight(corrId, $"{activeActor.Name}[{key}]", "ACTOR_STASHED", stashed.Detail, sw.ElapsedMilliseconds);
+                        break;
+
+                    case ContractViolation cv:
+                        EmitNodeStatus(corrId, activeActor.Name, "error", cv.Code);
+                        RecordFlight(corrId, $"{activeActor.Name}[{key}]", "CONTRACT_VIOLATION", $"{cv.Code}: {cv.Detail}", sw.ElapsedMilliseconds);
+                        throw new OrgSecurityViolationException($"{cv.Code}: {cv.Detail}");
+
+                    case Committed committed:
+                        foreach (var dt in committed.DecisionsEvaluated)
+                        {
+                            EmitPacket(corrId, activeActor.Name, dt.DecisionName, "decide", "decide");
+                            EmitNodeStatus(corrId, dt.DecisionName, "success", $"=> {dt.ResultSummary}");
+                            RecordFlight(corrId, $"Decision:{dt.DecisionName}", "DECISION_EVAL", $"=> {dt.ResultSummary}");
+                        }
+
+                        // Phase 2A: persist committed state + pending outbox BEFORE flushing irreversible effects
+                        _actorStates[activeActor.Name][key] = committed.NewState;
+                        await ActorStore.SaveAsync(activeActor.Name, key, committed.NewState, committed.Outbox, corrId, ct);
+                        EmitSignal("actor_state", corrId, new { actorName = activeActor.Name, key, state = committed.NewState.SnapshotForSerialization() });
+
+                        // Phase 2B: flush post-commit outbox using the active (pinned or current) actor declaration
+                        await FlushOutboxAsync(corrId, activeActor, key, committed.NewState, committed.Outbox, ct);
+                        await ActorStore.ClearPendingOutboxAsync(activeActor.Name, key, committed.NewState, corrId, ct);
+
+                        foreach (var replayEnv in committed.UnstashedToReplay)
+                        {
+                            EnqueueForCorrelation(replayEnv);
+                            RecordFlight(corrId, $"{activeActor.Name}[{key}]", "ACTOR_UNSTASH_REPLAY", $"re-queued {replayEnv.MsgType}");
+                        }
+
+                        EmitNodeStatus(corrId, activeActor.Name, "idle", $"{sw.ElapsedMilliseconds}ms");
+                        RecordFlight(corrId, $"{activeActor.Name}[{key}]", "ACTOR_TURN", $"on {env.MsgType} from {env.Sender}", sw.ElapsedMilliseconds);
+                        break;
+                }
+            }
+            finally
+            {
+                lockObj.Release();
             }
         }
         finally
         {
-            lockObj.Release();
+            ExitTurnReadGate();
         }
     }
 
-    private async Task<object?> ExecuteJudgeEffectAsync(string corrId, string actorName, EvalJudgeEffect je, CancellationToken ct)
+    private async Task<object?> ExecuteJudgeEffectAsync(
+        string corrId,
+        string actorName,
+        EvalJudgeEffect je,
+        IReadOnlyDictionary<string, JudgeDecl> judgesMap,
+        CancellationToken ct)
     {
-        var jdecl = _judges[je.JudgeName];
+        var jdecl = judgesMap[je.JudgeName];
         using var activity = OrgTelemetry.Source.StartActivity("org.judge");
         activity?.SetTag("org.name", _spec.Name);
         activity?.SetTag("org.correlation_id", corrId);
@@ -463,6 +645,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
         EmitPacket(corrId, actorName, jdecl.Name, "judge", "judge");
         EmitNodeStatus(corrId, jdecl.Name, "active", "evaluating logprobs...");
         var jRes = await _judgeDriver.EvaluateAsync(jdecl, je.Evidence, ct);
+        Budgets.RecordModelUsage(corrId, jdecl.DecisionTier, jRes.InputTokens, jRes.OutputTokens);
         activity?.SetTag("org.latency_ms", jRes.LatencyMs);
         activity?.SetTag("org.summary", jRes.RawTelemetrySummary);
         EmitPacket(corrId, jdecl.Name, actorName, $"{jRes.LatencyMs}ms", "judge");
@@ -477,12 +660,23 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
         if (!_tools.TryGetValue(te.ToolName, out var tool))
             throw new InvalidOperationException($"Missing Plane 3 tool adapter for '{te.ToolName}'.");
 
+        var budAuth = Budgets.TryAuthorizeStep(corrId);
+        if (!budAuth.Allowed)
+        {
+            RecordFlight(corrId, $"Budget:{budAuth.Snapshot.BreachedBudgetName}", "BUDGET_EXCEEDED",
+                budAuth.Snapshot.BreachReason ?? "budget exceeded");
+            if (string.Equals(budAuth.Snapshot.OnExceededAction, "escalate", StringComparison.OrdinalIgnoreCase) && budAuth.Snapshot.EscalateRole is not null)
+                lock (_escalations) _escalations.Add($"{budAuth.Snapshot.EscalateRole}:{corrId}:BudgetExceeded");
+            throw new OrgSecurityViolationException($"Budget '{budAuth.Snapshot.BreachedBudgetName}' exceeded before tool call '{te.ToolName}.{te.OpName}': {budAuth.Snapshot.BreachReason}");
+        }
+
         EmitPacket(corrId, actorName, te.ToolName, te.OpName, "tool");
         EmitNodeStatus(corrId, te.ToolName, "active", te.OpName);
         var sw = Stopwatch.StartNew();
         var ctx = new OrgCallContext(corrId, actorName);
         var res = await tool.InvokeAsync(te.OpName, ctx, te.NamedArgs, ct);
         sw.Stop();
+        Budgets.RecordToolCall(corrId, te.ToolName);
 
         var isFail = res?.ToString()?.StartsWith("Failed", StringComparison.OrdinalIgnoreCase) == true;
         EmitPacket(corrId, te.ToolName, actorName, isFail ? "Failed" : "OK", "tool");
@@ -518,6 +712,14 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
             switch (eff)
             {
                 case InvokeIrreversibleToolOutbox irr:
+                    var toolBudget = Budgets.TryAuthorizeStep(corrId);
+                    if (!toolBudget.Allowed)
+                    {
+                        RecordFlight(corrId, $"Budget:{toolBudget.Snapshot.BreachedBudgetName}", "BUDGET_EXCEEDED", toolBudget.Snapshot.BreachReason ?? "budget exceeded");
+                        if (string.Equals(toolBudget.Snapshot.OnExceededAction, "escalate", StringComparison.OrdinalIgnoreCase) && toolBudget.Snapshot.EscalateRole is string br)
+                            lock (_escalations) _escalations.Add($"{br}:{corrId}:BudgetExceeded");
+                        break;
+                    }
                     using (var outboxActivity = OrgTelemetry.Source.StartActivity("org.outbox"))
                     {
                         outboxActivity?.SetTag("org.name", _spec.Name);
@@ -533,6 +735,9 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
                         var sw = Stopwatch.StartNew();
                         var ctx = new OrgCallContext(corrId, actor.Name, IdempotencyKey: irr.IdempotencyKey);
                         var res = await tool.InvokeAsync(irr.OpName, ctx, irr.NamedArgs, ct);
+                        var afterTool = Budgets.RecordToolCall(corrId, irr.ToolName);
+                        outboxActivity?.SetTag("org.budget.usd", afterTool.Snapshot.TotalUsd);
+                        outboxActivity?.SetTag("org.budget.breached", afterTool.Snapshot.Breached);
                         sw.Stop();
                         EmitPacket(corrId, irr.ToolName, actor.Name, "OK", "tool");
                         EmitNodeStatus(corrId, irr.ToolName, "success", $"{irr.OpName} ({sw.ElapsedMilliseconds}ms)");
@@ -635,6 +840,16 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
         if (!agent.Receives.Contains(msgType))
             throw new OrgSecurityViolationException(
                 $"OrgFabric Routing ACL Deny: Agent '{agent.Name}' does not accept message '{msgType}'.");
+
+        var agentBudget = Budgets.TryAuthorizeStep(corrId);
+        if (!agentBudget.Allowed)
+        {
+            EmitNodeStatus(corrId, agent.Name, "blocked", "budget-exceeded");
+            RecordFlight(corrId, $"Budget:{agentBudget.Snapshot.BreachedBudgetName}", "BUDGET_EXCEEDED", agentBudget.Snapshot.BreachReason ?? "budget exceeded");
+            if (string.Equals(agentBudget.Snapshot.OnExceededAction, "escalate", StringComparison.OrdinalIgnoreCase) && agentBudget.Snapshot.EscalateRole is string escRole)
+                lock (_escalations) _escalations.Add($"{escRole}:{corrId}:BudgetExceeded");
+            return;
+        }
 
         if (!_config.ModelTiers.TryGetValue(agent.ModelTier, out var tierBinding))
             throw new InvalidOperationException($"Missing ModelTier binding for '{agent.ModelTier}'.");
@@ -862,6 +1077,14 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
             threadLock?.Release();
         }
         sw.Stop();
+        var afterBudget = Budgets.RecordModelUsage(corrId, agent.ModelTier, inTokens, outTokens);
+        if (!afterBudget.Allowed)
+        {
+            RecordFlight(corrId, $"Budget:{afterBudget.Snapshot.BreachedBudgetName}", "BUDGET_EXCEEDED",
+                afterBudget.Snapshot.BreachReason ?? "budget exceeded");
+            if (string.Equals(afterBudget.Snapshot.OnExceededAction, "escalate", StringComparison.OrdinalIgnoreCase) && afterBudget.Snapshot.EscalateRole is not null)
+                lock (_escalations) _escalations.Add($"{afterBudget.Snapshot.EscalateRole}:{corrId}:BudgetExceeded");
+        }
 
         EmitNodeStatus(corrId, agent.Name, emittedValidMessage ? "success" : "error",
             harnessCeilReason is not null
@@ -1128,12 +1351,21 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
                         foreach (var p in opDecl.Params)
                             namedArgs[p.Name] = ExtractArg(args, p.Name, p.TypeName);
 
+                        var budAuth = Budgets.TryAuthorizeStep(corrId);
+                        if (!budAuth.Allowed)
+                        {
+                            RecordFlight(corrId, $"Budget:{budAuth.Snapshot.BreachedBudgetName}", "BUDGET_EXCEEDED",
+                                budAuth.Snapshot.BreachReason ?? "budget exceeded");
+                            return $"BUDGET_EXCEEDED: {budAuth.Snapshot.BreachReason}";
+                        }
+
                         EmitPacket(corrId, agent.Name, tb.ToolName, opDecl.Name, "tool");
                         EmitNodeStatus(corrId, tb.ToolName, "active", $"{opDecl.Name} ({agent.Name})");
                         var swOp = Stopwatch.StartNew();
                         var ctx = new OrgCallContext(corrId, agent.Name);
                         var res = await adapter.InvokeAsync(opDecl.Name, ctx, namedArgs, token);
                         swOp.Stop();
+                        Budgets.RecordToolCall(corrId, tb.ToolName);
                         EmitPacket(corrId, tb.ToolName, agent.Name, $"{opDecl.Name} done", "tool");
                         EmitNodeStatus(corrId, tb.ToolName, "idle", $"{opDecl.Name} ({swOp.ElapsedMilliseconds}ms)");
                         RecordFlight(corrId, $"Tool:{tb.ToolName}.{opDecl.Name}", "AGENT_TOOL_CALL",

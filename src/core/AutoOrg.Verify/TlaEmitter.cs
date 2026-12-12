@@ -39,7 +39,7 @@ public static class TlaEmitter
         sb.AppendLine($"MaxMailboxes == {maxMailboxes}");
         sb.AppendLine();
 
-        var vars = new List<string> { "mailboxes", "approvals", "escalated", "worldFired", "agentSteps" };
+        var vars = new List<string> { "mailboxes", "approvals", "escalated", "worldFired", "agentSteps", "correlationCostCents", "correlationTokens" };
         foreach (var a in spec.Actors)
             vars.Add($"actor_{a.Name}");
 
@@ -132,7 +132,7 @@ public static class TlaEmitter
             var indent = quantifiers.Count > 0 ? "       " : "  ";
             sb.AppendLine($"{indent}/\\ worldFired' = worldFired \\cup {{{wi}}}");
             sb.AppendLine($"{indent}/\\ mailboxes' = mailboxes \\cup {{[src |-> {Quote(we.ExternalName)}, dst |-> {Quote(we.TargetActor)}, type |-> {Quote(we.MsgType)}, key |-> {keyExpr}, payload |-> [{string.Join(", ", payloadParts)}]]}}");
-            sb.AppendLine($"{indent}/\\ UNCHANGED <<approvals, escalated, agentSteps{FormatActorVarsSuffix(spec)}>>");
+            sb.AppendLine($"{indent}/\\ UNCHANGED <<approvals, escalated, agentSteps, correlationCostCents, correlationTokens{FormatActorVarsSuffix(spec)}>>");
             sb.AppendLine();
         }
 
@@ -187,6 +187,8 @@ public static class TlaEmitter
             sb.AppendLine("  /\\ \\E msg \\in mailboxes :");
             sb.AppendLine($"       /\\ msg.dst = {Quote(ag.Name)}");
             sb.AppendLine("       /\\ agentSteps' = agentSteps + 1");
+            sb.AppendLine("       /\\ correlationCostCents' = correlationCostCents + 25");
+            sb.AppendLine("       /\\ correlationTokens' = correlationTokens + 1000");
             sb.AppendLine("       /\\ (\\/ (escalated' = escalated \\cup {msg.key}");
             sb.AppendLine("                /\\ mailboxes' = mailboxes \\ {msg}");
             sb.AppendLine($"                /\\ UNCHANGED <<approvals, worldFired{FormatActorVarsSuffix(spec)}>>)");
@@ -261,9 +263,9 @@ public static class TlaEmitter
             sb.AppendLine("  \\E pa \\in approvals :");
             sb.AppendLine("    /\\ approvals' = approvals \\ {pa}");
             sb.AppendLine($"    /\\ (\\/ (/\\ mailboxes' = mailboxes \\cup {{[src |-> pa.role, dst |-> pa.actor, type |-> \"ApprovalGranted\", key |-> pa.key, payload |-> [{string.Join(", ", payloadParts)}]]}}");
-            sb.AppendLine($"            /\\ UNCHANGED <<escalated, worldFired, agentSteps{FormatActorVarsSuffix(spec)}>>)");
+            sb.AppendLine($"            /\\ UNCHANGED <<escalated, worldFired, agentSteps, correlationCostCents, correlationTokens{FormatActorVarsSuffix(spec)}>>)");
             sb.AppendLine("        \\/ (/\\ escalated' = escalated \\cup {pa.key}");
-            sb.AppendLine($"            /\\ UNCHANGED <<mailboxes, worldFired, agentSteps{FormatActorVarsSuffix(spec)}>>))");
+            sb.AppendLine($"            /\\ UNCHANGED <<mailboxes, worldFired, agentSteps, correlationCostCents, correlationTokens{FormatActorVarsSuffix(spec)}>>))");
             sb.AppendLine();
         }
 
@@ -274,6 +276,8 @@ public static class TlaEmitter
         sb.AppendLine("  /\\ escalated = {}");
         sb.AppendLine("  /\\ worldFired = {}");
         sb.AppendLine("  /\\ agentSteps = 0");
+        sb.AppendLine("  /\\ correlationCostCents = 0");
+        sb.AppendLine("  /\\ correlationTokens = 0");
         foreach (var a in spec.Actors)
             sb.AppendLine($"  /\\ actor_{a.Name} = [k \\in Keys_{a.Name} |-> InitState_{a.Name}]");
         sb.AppendLine();
@@ -287,21 +291,37 @@ public static class TlaEmitter
         sb.AppendLine(@"\* --- Safety Invariants & Temporal Properties ---");
         foreach (var inv in verify.Invariants)
         {
-            var tgtFields = actorByName.GetValueOrDefault(inv.TargetCollection)?.StateFields.Select(f => f.Name).ToHashSet(StringComparer.Ordinal);
-            var invCtx = new ExprRenderContext(roleNames, enumValues, ScaleProbabilities: false, QuantifierVar: inv.QuantifierVar, StateFields: tgtFields);
             sb.AppendLine($"Inv_{inv.Name} ==");
-            sb.AppendLine($"  \\A k \\in Keys_{inv.TargetCollection} :");
-            sb.AppendLine($"    LET {inv.QuantifierVar} == actor_{inv.TargetCollection}[k] IN {RenderExpr(inv.Predicate, invCtx)}");
+            if (string.Equals(inv.TargetCollection, "__global__", StringComparison.Ordinal))
+            {
+                var gCtx = new ExprRenderContext(roleNames, enumValues, ScaleProbabilities: false, IsGlobalInvariant: true);
+                sb.AppendLine($"  {RenderExpr(inv.Predicate, gCtx)}");
+            }
+            else
+            {
+                var tgtFields = actorByName.GetValueOrDefault(inv.TargetCollection)?.StateFields.Select(f => f.Name).ToHashSet(StringComparer.Ordinal);
+                var invCtx = new ExprRenderContext(roleNames, enumValues, ScaleProbabilities: false, QuantifierVar: inv.QuantifierVar, StateFields: tgtFields);
+                sb.AppendLine($"  \\A k \\in Keys_{inv.TargetCollection} :");
+                sb.AppendLine($"    LET {inv.QuantifierVar} == actor_{inv.TargetCollection}[k] IN {RenderExpr(inv.Predicate, invCtx)}");
+            }
             sb.AppendLine();
         }
 
         foreach (var tmp in verify.Temporals)
         {
-            var tgtFields = actorByName.GetValueOrDefault(tmp.TargetCollection)?.StateFields.Select(f => f.Name).ToHashSet(StringComparer.Ordinal);
-            var tmpCtx = new ExprRenderContext(roleNames, enumValues, ScaleProbabilities: false, QuantifierVar: tmp.QuantifierVar, StateFields: tgtFields);
             sb.AppendLine($"Prop_{tmp.Name} ==");
-            sb.AppendLine($"  <>(\\A k \\in Keys_{tmp.TargetCollection} :");
-            sb.AppendLine($"      LET {tmp.QuantifierVar} == actor_{tmp.TargetCollection}[k] IN {RenderExpr(tmp.Predicate, tmpCtx)})");
+            if (string.Equals(tmp.TargetCollection, "__global__", StringComparison.Ordinal))
+            {
+                var gCtx = new ExprRenderContext(roleNames, enumValues, ScaleProbabilities: false, IsGlobalInvariant: true);
+                sb.AppendLine($"  <>({RenderExpr(tmp.Predicate, gCtx)})");
+            }
+            else
+            {
+                var tgtFields = actorByName.GetValueOrDefault(tmp.TargetCollection)?.StateFields.Select(f => f.Name).ToHashSet(StringComparer.Ordinal);
+                var tmpCtx = new ExprRenderContext(roleNames, enumValues, ScaleProbabilities: false, QuantifierVar: tmp.QuantifierVar, StateFields: tgtFields);
+                sb.AppendLine($"  <>(\\A k \\in Keys_{tmp.TargetCollection} :");
+                sb.AppendLine($"      LET {tmp.QuantifierVar} == actor_{tmp.TargetCollection}[k] IN {RenderExpr(tmp.Predicate, tmpCtx)})");
+            }
             sb.AppendLine();
         }
 
@@ -349,11 +369,16 @@ public static class TlaEmitter
 
         if (index >= stmts.Count)
         {
+            int toolCents = stmts.OfType<LetCallStmt>()
+                .Sum(lc => (int)Math.Round((toolByName.GetValueOrDefault(lc.ToolName)?.CostUsd ?? 0.0) * 100.0));
             return $"{indent}/\\ actor_{actor.Name}' = [actor_{actor.Name} EXCEPT ![key] = {stVar}]\n"
                  + $"{indent}/\\ mailboxes' = {mbVar}\n"
                  + $"{indent}/\\ approvals' = {apVar}\n"
                  + $"{indent}/\\ escalated' = {esVar}\n"
-                 + $"{indent}/\\ UNCHANGED <<worldFired, agentSteps{unchOther}>>";
+                 + (toolCents > 0
+                    ? $"{indent}/\\ correlationCostCents' = correlationCostCents + {toolCents}\n"
+                      + $"{indent}/\\ UNCHANGED <<worldFired, agentSteps, correlationTokens{unchOther}>>"
+                    : $"{indent}/\\ UNCHANGED <<worldFired, agentSteps, correlationCostCents, correlationTokens{unchOther}>>");
         }
 
         var stmt = stmts[index];
@@ -550,18 +575,28 @@ public static class TlaEmitter
         string? KeyField = null,
         HashSet<string>? LocalVars = null,
         bool ScaleProbabilities = false,
-        string? QuantifierVar = null);
+        string? QuantifierVar = null,
+        bool IsGlobalInvariant = false);
+
+    private static bool IsCorrelationCostIdent(Expr e)
+        => e is IdentExpr id && string.Equals(id.Name, "correlation_cost", StringComparison.Ordinal);
 
     private static string RenderExpr(Expr e, ExprRenderContext ctx) => e switch
     {
         LiteralExpr l => RenderLiteral(l.Value, ctx.ScaleProbabilities),
         TunableExpr t => FormatScaledNumber(t.DefaultVal),
+        IdentExpr id when ctx.IsGlobalInvariant && id.Name == "correlation_cost" => "correlationCostCents",
+        IdentExpr id when ctx.IsGlobalInvariant && id.Name == "correlation_tokens" => "correlationTokens",
         IdentExpr id => RenderIdent(id.Name, ctx),
         MemberExpr m when m.Member == "escalated" && m.Target is IdentExpr qid && qid.Name == ctx.QuantifierVar && (ctx.StateFields is null || !ctx.StateFields.Contains("escalated"))
             => "(k \\in escalated)",
         MemberExpr m => $"{RenderExpr(m.Target, ctx)}.{m.Member}",
         SetLiteralExpr s => "{" + string.Join(", ", s.Elements.Select(x => RenderExpr(x, ctx))) + "}",
         UnaryExpr u => u.Op == "-" ? $"(-({RenderExpr(u.Operand, ctx)}))" : $"~({RenderExpr(u.Operand, ctx)})",
+        BinaryExpr b when ctx.IsGlobalInvariant && IsCorrelationCostIdent(b.Left) && b.Right is LiteralExpr rl && rl.Value is double or int or long or float
+            => $"(correlationCostCents {MapOp(b.Op)} {(int)Math.Round(Convert.ToDouble(rl.Value, CultureInfo.InvariantCulture) * 100.0)})",
+        BinaryExpr b when ctx.IsGlobalInvariant && IsCorrelationCostIdent(b.Right) && b.Left is LiteralExpr ll && ll.Value is double or int or long or float
+            => $"({(int)Math.Round(Convert.ToDouble(ll.Value, CultureInfo.InvariantCulture) * 100.0)} {MapOp(b.Op)} correlationCostCents)",
         BinaryExpr b => $"({RenderExpr(b.Left, ctx)} {MapOp(b.Op)} {RenderExpr(b.Right, ctx)})",
         CallExpr c => RenderCall(c, ctx),
         _ => "TRUE"

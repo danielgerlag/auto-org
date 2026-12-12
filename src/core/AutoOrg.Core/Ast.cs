@@ -11,7 +11,7 @@ public sealed record FieldDecl(string Name, string TypeName);
 public sealed record EnumDecl(string Name, IReadOnlyList<string> Values);
 public sealed record MsgDecl(string Name, IReadOnlyList<FieldDecl> Fields);
 public sealed record ToolOpDecl(string Name, IReadOnlyList<FieldDecl> Params, string ReturnType);
-public sealed record ToolDecl(string Name, EffectKind Effect, IReadOnlyList<ToolOpDecl> OpDecls)
+public sealed record ToolDecl(string Name, EffectKind Effect, IReadOnlyList<ToolOpDecl> OpDecls, double CostUsd = 0.0)
 {
     [JsonIgnore]
     public IReadOnlyList<string> Ops => OpDecls.Select(o => o.Name).ToList();
@@ -168,6 +168,62 @@ public sealed record LearnDecl(
     double StepSize = 0.05,
     string? RequireApprovalRole = null);
 
+public sealed record BudgetDecl(
+    string Name,
+    double? MaxUsdPerCorrelation = null,
+    int? MaxTokensPerCorrelation = null,
+    int? MaxLatencyMs = null,
+    string OnExceededAction = "halt",
+    string? EscalateRole = null);
+
+public sealed record DepartmentDecl(
+    string Name,
+    IReadOnlyList<string> ExportsMsgs,
+    IReadOnlyList<string> ImportsMsgs,
+    IReadOnlyList<string> ExportsMemories,
+    IReadOnlyList<string> Actors,
+    IReadOnlyList<string> Agents,
+    IReadOnlyList<string> Assumes,
+    IReadOnlyList<string> Guarantees,
+    string? SourcePath = null);
+
+public sealed record WorldFieldDist(
+    string FieldName,
+    string Kind, // "uniform" | "normal" | "choice" | "const"
+    double ParamA = 0,
+    double ParamB = 0,
+    IReadOnlyList<string>? Choices = null);
+
+public sealed record WorldProfileDecl(
+    string ExternalName,
+    string MsgType,
+    string TargetActor,
+    IReadOnlyList<WorldFieldDist> Fields);
+
+public sealed record WorldDecl(
+    string Name,
+    int Arrivals,
+    int Seed,
+    IReadOnlyList<WorldProfileDecl> Profiles,
+    double JudgeLatencyMeanMs = 120.0,
+    double JudgeLatencyStdMs = 30.0,
+    IReadOnlyDictionary<string, double>? ApprovalRates = null,
+    double ApprovalLatencyMeanMin = 15.0);
+
+public sealed record ActorFieldMigration(
+    string Kind, // "map" | "init" | "drop"
+    string TargetField,
+    string? SourceField = null,
+    Expr? InitExpr = null);
+
+public sealed record ActorMigrationRule(
+    string ActorName,
+    IReadOnlyList<ActorFieldMigration> Ops);
+
+public sealed record MigrateDecl(
+    string FromVersion,
+    IReadOnlyList<ActorMigrationRule> ActorRules);
+
 public sealed record OrgSpec(
     string Name,
     string Version,
@@ -186,7 +242,11 @@ public sealed record OrgSpec(
     IReadOnlyList<ExternFnDecl>? ExternFns = null,
     IReadOnlyList<SkillDecl>? Skills = null,
     IReadOnlyList<ImportDecl>? Imports = null,
-    IReadOnlyList<LearnDecl>? LearnDecls = null)
+    IReadOnlyList<LearnDecl>? LearnDecls = null,
+    IReadOnlyList<BudgetDecl>? BudgetDecls = null,
+    IReadOnlyList<DepartmentDecl>? DepartmentDecls = null,
+    IReadOnlyList<WorldDecl>? WorldDecls = null,
+    IReadOnlyList<MigrateDecl>? MigrateDecls = null)
 {
     [JsonIgnore]
     public IReadOnlyList<ExternFnDecl> ExternFunctions => ExternFns ?? [];
@@ -196,6 +256,14 @@ public sealed record OrgSpec(
     public IReadOnlyList<ImportDecl> ImportDecls => Imports ?? [];
     [JsonIgnore]
     public IReadOnlyList<LearnDecl> LearnLoops => LearnDecls ?? [];
+    [JsonIgnore]
+    public IReadOnlyList<BudgetDecl> Budgets => BudgetDecls ?? [];
+    [JsonIgnore]
+    public IReadOnlyList<DepartmentDecl> Departments => DepartmentDecls ?? [];
+    [JsonIgnore]
+    public IReadOnlyList<WorldDecl> Worlds => WorldDecls ?? [];
+    [JsonIgnore]
+    public IReadOnlyList<MigrateDecl> Migrations => MigrateDecls ?? [];
 }
 
 // --- Expressions ---

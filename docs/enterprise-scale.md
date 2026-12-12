@@ -1,0 +1,137 @@
+---
+title: Enterprise-Scale Verification & Composition
+description: Cost and token budgets, multi-department assume-guarantee verification, Monte Carlo world simulation, symbolic backends, and zero-downtime state migration.
+---
+
+# Enterprise-scale verification and composition
+
+Phase 3 scales `.aorg` specifications from a single department to multi-department organizations with formally bounded spend, compositional proofs, stochastic capacity forecasting, and zero-downtime actor state upgrades.
+
+All four capabilities work offline in `examples/EnterpriseOrderFlow/`.
+
+## 1. Cost, token, and latency budgets (`budget`)
+
+Declare per-correlation caps directly in `.aorg` law:
+
+```aorg
+budget OrderBudget {
+  max_usd_per_correlation: 2.00
+  max_tokens_per_correlation: 25000
+  max_latency_ms: 15000
+  on_exceeded: escalate(FinanceLead)
+}
+```
+
+- **Static checks (`AORG022`).** Rejects non-positive limits, invalid `on_exceeded` actions (must be `halt` or `escalate(Role)`), and undeclared escalation roles.
+- **Formal verification.** `OrgModelChecker` tracks `correlation_cost` across agent steps and tool calls (`cost_usd` on `tool` declarations) and checks global invariants such as `always correlation_cost <= 2.0`.
+- **Runtime enforcement.** `CorrelationBudgetTracker` in `AutoOrg.Runtime` (.NET) and `autoorg_core.budget` (Python) enforces caps before every agent turn and irreversible tool call using pricing from `bindings/aorg.<env>.toml`:
+
+```toml
+[models.tiers.standard]
+deployment = "gpt-5.4-mini"
+input_usd_per_1m = 0.40
+output_usd_per_1m = 1.60
+
+[tools.ShippingApi]
+cost_usd_per_call = 0.04
+```
+
+## 2. Multi-department composition (`department`)
+
+Large organizations can split actors, agents, decisions, and memory across separate `.aorg` files and compose them with explicit interface contracts:
+
+```aorg
+department Intake from "./departments/intake.aorg" {
+  exports: [OrderApproved]
+  guarantees: [OrderValidated]
+}
+
+department Fulfillment from "./departments/fulfillment.aorg" {
+  imports: [OrderApproved]
+  exports: [ShipmentDispatched]
+  assumes: [OrderValidated]
+  guarantees: [ShipmentCommitted]
+}
+```
+
+- **Boundary checks (`AORG023` and `AORG024`).** Every `assume` clause must be discharged by a peer department's `guarantee`. Departments cannot export `Restricted` memory across boundaries.
+- **Assume-guarantee verification (`CompositionalVerifier`).** `aorg verify` proves each department in isolation by stubbing imported peer messages as bounded external stimuli, preventing cross-department state-space explosion, and prints per-department results (`[DEPT]` and `[COMP]`).
+- **Visualizer metadata.** `OrgTopologyBuilder` (.NET) and `build_topology` (Python) include `departments` cluster metadata alongside nodes and edges.
+
+## 3. Symbolic backends and Monte Carlo world simulation (`world` and `aorg simulate`)
+
+### Symbolic verification backends
+
+`aorg verify` and `aorg build` accept four verification backends:
+
+```bash
+aorg verify examples/EnterpriseOrderFlow/order-flow.aorg --backend bfs
+aorg verify examples/EnterpriseOrderFlow/order-flow.aorg --backend tlc
+aorg verify examples/EnterpriseOrderFlow/order-flow.aorg --backend apalache
+aorg verify examples/EnterpriseOrderFlow/order-flow.aorg --backend z3
+```
+
+- `--backend z3` runs continuous tunable interval proofs (`DecisionIntervalProver`), compositional department verification, and inductive transition checks without requiring a JVM.
+- `--backend apalache` emits Apalache Snowcat-typed TLA+ (`@type:` annotations) and invokes `apalache-mc check` when installed on `PATH`.
+
+### Stochastic world simulation
+
+Declare arrival profiles, latency distributions, and approval rates in a `world` block:
+
+```aorg
+world PeakTraffic {
+  arrivals: 200
+  seed: 42
+  judge_latency_ms: normal(90, 20)
+  approval_latency_min: 12
+  approval_rate FinanceLead: 0.92
+  profile Customer : OrderSubmitted -> IntakeActor {
+    amount: uniform(100, 9000)
+    risk: uniform(0.10, 0.95)
+  }
+}
+```
+
+Run deterministic seeded Monte Carlo simulations directly through the Sans-I/O `OrgStepKernel` before deployment:
+
+```bash
+aorg simulate examples/EnterpriseOrderFlow/order-flow.aorg \
+  --bindings examples/EnterpriseOrderFlow/bindings/aorg.dev.toml
+```
+
+In Python, call `simulate_world(bundle, runs=200, seed=42)` from `autoorg_core` or `autoorg`. Both `.NET` and `Python` report p50/p95/p99 latency, approval volume, SLA breach rate, human queue load by role, mean USD cost, and budget breach counts.
+
+## 4. Zero-downtime state migration and in-flight drain (`migrate`)
+
+When a new law version evolves persisted actor state fields while keeping `contract_sha256` identical, declare a `migrate` block:
+
+```aorg
+migrate from "1.0.0" {
+  actor IntakeActor {
+    map approved_amount -> settled_amount
+    init fulfillment_tier = "Express"
+    drop legacy_checked
+  }
+}
+```
+
+- **Static checks (`AORG025`).** Verifies that every referenced actor and target field exists, rejects duplicate target operations, and prevents dropping fields still present in the new schema.
+- **Upgrade classification (`aorg diff`).** Running `aorg diff order-flow.aorg order-flow-v2.aorg` reports `MIGRATION_SAFE` when `contract_sha256` is unchanged and a matching `migrate from "<old_version>"` plan covers the schema evolution.
+- **Two runtime upgrade policies across MAF (.NET), Orleans, and LangGraph (Python):**
+  - **`MigrateInPlace` (`"migrate_in_place"`):** Atomically transforms every live actor instance via `StateMigrator` (applying `map`, `init`, `drop`, and preserving envelope deduplication and stashed envelopes), persists the migrated state to the configured actor store, and swaps kernels.
+  - **`DrainInFlight` (`"drain_in_flight"`):** Pins already-active actor keys onto the previous kernel so in-flight workflows finish cleanly on v1 while all new keys start immediately on v2.
+
+```csharp
+// .NET MAF
+await engine.UpgradeBundleAsync(nextBundle, UpgradePolicy.MigrateInPlace);
+await engine.UpgradeBundleAsync(nextBundle, UpgradePolicy.DrainInFlight);
+
+// .NET Orleans grain
+await grain.MigrateStateAsync(nextBundle.ToManifestJson());
+```
+
+```python
+# Python LangGraph
+engine.upgrade_bundle(next_bundle, policy="migrate_in_place")
+engine.upgrade_bundle(next_bundle, policy="drain_in_flight")
+```

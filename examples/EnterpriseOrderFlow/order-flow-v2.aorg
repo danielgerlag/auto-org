@@ -1,0 +1,101 @@
+org EnterpriseOrderFlow version "2.0.0" {
+
+  budget OrderBudget {
+    max_usd_per_correlation: 2.00
+    max_tokens_per_correlation: 25000
+    max_latency_ms: 15000
+    on_exceeded: escalate(FinanceLead)
+  }
+
+  msg OrderSubmitted(order_id: Id, amount: Int, risk: Float)
+  msg OrderApproved(order_id: Id, amount: Int)
+  msg ShipmentDispatched(order_id: Id, amount: Int)
+
+  tool ShippingApi {
+    effect: external_irreversible
+    ops: [dispatch_shipment]
+    cost_usd: 0.04
+  }
+
+  memory OrderLedger : log {
+    classification: Internal
+  }
+
+  memory_group FulfillmentLog {
+    OrderLedger: read | append
+  }
+
+  role FinanceLead {
+    sla: 30m on_timeout -> default_reject
+  }
+
+  decision OrderGate(amount: Int, risk: Float) -> Str by table(first) {
+    when amount > 5000 || risk >= tunable(0.65, 0.50..0.90) => "NeedsFinance"
+    when true                                               => "AutoApprove"
+  }
+
+  actor IntakeActor keyed_by(order_id: Id) {
+    state {
+      settled_amount: Int = 0
+      approved: Bool = false
+      fulfillment_tier: Str = "Standard"
+    }
+
+    on req: OrderSubmitted from Customer {
+      require !approved
+      let gate = decide OrderGate(req.amount, req.risk)
+      if gate == "AutoApprove" {
+        approved = true
+        settled_amount = req.amount
+        emit OrderApproved(req.order_id, req.amount) -> FulfillmentActor
+      } else {
+        request_approval {FinanceLead} on_hash req.order_id
+      }
+    }
+
+    on sig: ApprovalGranted from FinanceLead {
+      require !approved
+      approved = true
+      settled_amount = 5000
+      emit OrderApproved(order_id, settled_amount) -> FulfillmentActor
+    }
+  }
+
+  actor FulfillmentActor keyed_by(order_id: Id) {
+    memory_groups: [FulfillmentLog]
+    state {
+      dispatched: Bool = false
+      shipped_amount: Int = 0
+    }
+
+    on ord: OrderApproved from IntakeActor {
+      require !dispatched
+      dispatched = true
+      shipped_amount = ord.amount
+      append OrderLedger(ord.order_id)
+      call ShippingApi.dispatch_shipment(ord.order_id, ord.amount)
+      emit ShipmentDispatched(ord.order_id, ord.amount) -> External
+    }
+  }
+
+  migrate from "1.0.0" {
+    actor IntakeActor {
+      map approved_amount -> settled_amount
+      init fulfillment_tier = "Express"
+      drop legacy_checked
+    }
+  }
+
+  verify EnterpriseSafety {
+    bounds {
+      Id: {"ORD-1"}
+      amount: {500, 6000}
+      risk: {0.20, 0.85}
+      MaxMailboxes: {4}
+      MaxAgentSteps: {1}
+    }
+    world_emit Customer : OrderSubmitted -> IntakeActor
+    invariant BoundedCorrelationCost: always correlation_cost <= 2.0
+    invariant NonNegativeShipped: always forall f in FulfillmentActor: f.shipped_amount >= 0
+  }
+}

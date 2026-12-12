@@ -1,0 +1,42 @@
+org IntakeModule version "1.0.0" {
+
+  msg OrderSubmitted(order_id: Id, amount: Int, risk: Float)
+  msg OrderApproved(order_id: Id, amount: Int)
+
+  role FinanceLead {
+    sla: 30m on_timeout -> default_reject
+  }
+
+  decision OrderGate(amount: Int, risk: Float) -> Str by table(first) {
+    when amount > 5000 || risk >= tunable(0.70, 0.50..0.90) => "NeedsFinance"
+    when true                                               => "AutoApprove"
+  }
+
+  actor IntakeActor keyed_by(order_id: Id) {
+    state {
+      legacy_checked: Bool = false
+      approved_amount: Int = 0
+      approved: Bool = false
+    }
+
+    on req: OrderSubmitted from Customer {
+      require !approved
+      legacy_checked = true
+      let gate = decide OrderGate(req.amount, req.risk)
+      if gate == "AutoApprove" {
+        approved = true
+        approved_amount = req.amount
+        emit OrderApproved(req.order_id, req.amount) -> FulfillmentActor
+      } else {
+        request_approval {FinanceLead} on_hash req.order_id
+      }
+    }
+
+    on sig: ApprovalGranted from FinanceLead {
+      require !approved
+      approved = true
+      approved_amount = 5000
+      emit OrderApproved(order_id, approved_amount) -> FulfillmentActor
+    }
+  }
+}

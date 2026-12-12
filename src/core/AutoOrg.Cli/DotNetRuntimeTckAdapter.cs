@@ -34,6 +34,8 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
                 "verify_crypto" => HandleVerifyCrypto(p),
                 "shadow_turn" => await HandleShadowTurnAsync(p, ct).ConfigureAwait(false),
                 "build_topology" => HandleBuildTopology(p),
+                "budget_test" => HandleBudgetTest(p),
+                "migrate_test" => await HandleMigrateTestAsync(p, ct).ConfigureAwait(false),
                 _ => new TckResponse(false, null, "UNSUPPORTED_OP", $"Unsupported TCK op '{op}'")
             };
         }
@@ -353,6 +355,74 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
         var topo = OrgTopologyBuilder.BuildTopology(bundle.Spec, cfg, null);
         var node = JsonSerializer.SerializeToNode(topo, new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase })!.AsObject();
         return new TckResponse(true, node);
+    }
+
+    private static TckResponse HandleBudgetTest(JsonObject p)
+    {
+        var bundle = OrgBundle.FromManifestJson(p["bundle"]!.ToJsonString(), ProofPolicy.DevBfs);
+        var cfg = OrgBindingsLoader.LoadFile(p["bindingsPath"]!.GetValue<string>());
+        var toolPricing = (cfg.Tools ?? new Dictionary<string, ToolBindingEntry>())
+            .ToDictionary(kv => kv.Key, kv => kv.Value.CostUsdPerCall, StringComparer.Ordinal);
+        var tracker = new CorrelationBudgetTracker(bundle.Spec.Budgets, tierPricing: null, toolCallPricing: toolPricing);
+        tracker.RecordToolCall("corr-budget-1", "LedgerApi");
+        var snap = tracker.GetSnapshot("corr-budget-1");
+        return new TckResponse(true, new JsonObject
+        {
+            ["breached"] = snap.Breached,
+            ["totalUsd"] = snap.TotalUsd,
+            ["onExceededAction"] = snap.OnExceededAction ?? "",
+            ["escalateRole"] = snap.EscalateRole ?? ""
+        });
+    }
+
+    private static async Task<TckResponse> HandleMigrateTestAsync(JsonObject p, CancellationToken ct)
+    {
+        var b1 = OrgBundle.FromManifestJson(p["v1Bundle"]!.ToJsonString(), ProofPolicy.DevBfs);
+        var b2 = OrgBundle.FromManifestJson(p["v2Bundle"]!.ToJsonString(), ProofPolicy.DevBfs);
+        var cfg = FoundryRuntimeConfig.FromBindingsFile(p["bindingsPath"]!.GetValue<string>(), b1.Spec);
+        var policyStr = p["policy"]?.GetValue<string>() ?? "migrate_in_place";
+        var policy = policyStr == "drain_in_flight" ? UpgradePolicy.DrainInFlight : UpgradePolicy.MigrateInPlace;
+
+        var tools = b1.Spec.Tools.Select(t => (IOrgToolAdapter)new RecordingMockToolAdapter(t)).ToList();
+        await using var engine = new OrgFabricEngine(
+            b1, ProofPolicy.DevBfs, cfg, tools, new AutoApproveHumanHandler(),
+            externDispatcher: new SimpleClampExtern());
+
+        await engine.SubmitExternalAsync("R1", "Client", "GateActor", "ContextReady",
+            new Dictionary<string, object?> { ["req_id"] = "R1" }, "env-r1-ctx", ct).ConfigureAwait(false);
+        await engine.SubmitExternalAsync("R1", "Client", "GateActor", "WorkItem",
+            new Dictionary<string, object?> { ["req_id"] = "R1", ["amount"] = 600, ["score"] = 0.75, ["flags"] = "" }, "env-r1-work", ct).ConfigureAwait(false);
+
+        await engine.UpgradeBundleAsync(b2, policy, ct).ConfigureAwait(false);
+
+        if (policy == UpgradePolicy.MigrateInPlace)
+        {
+            var st = engine.GetActorState("GateActor", "R1");
+            int amt = st is not null && st.TryGetValue("migrated_amount", out var v) && v is not null ? Convert.ToInt32(v) : -1;
+            string tier = st is not null && st.TryGetValue("tier_label", out var tv) && tv is not null ? tv.ToString()! : "";
+            return new TckResponse(true, new JsonObject
+            {
+                ["migratedAmount"] = amt,
+                ["tierLabel"] = tier
+            });
+        }
+        else
+        {
+            // Existing key R1 stays pinned on v1 schema (has settled_amount); new key R2 runs on v2 schema (has migrated_amount)
+            await engine.SubmitExternalAsync("R2", "Client", "GateActor", "ContextReady",
+                new Dictionary<string, object?> { ["req_id"] = "R2" }, "env-r2-ctx", ct).ConfigureAwait(false);
+            await engine.SubmitExternalAsync("R2", "Client", "GateActor", "WorkItem",
+                new Dictionary<string, object?> { ["req_id"] = "R2", ["amount"] = 450, ["score"] = 0.75, ["flags"] = "" }, "env-r2-work", ct).ConfigureAwait(false);
+            var st1 = engine.GetActorState("GateActor", "R1");
+            var st2 = engine.GetActorState("GateActor", "R2");
+            bool oldV1 = st1 is not null && st1.ContainsKey("settled_amount") && !st1.ContainsKey("migrated_amount");
+            bool newV2 = st2 is not null && st2.TryGetValue("migrated_amount", out var m2) && Convert.ToInt32(m2) == 450;
+            return new TckResponse(true, new JsonObject
+            {
+                ["oldKeyRetainedV1Schema"] = oldV1,
+                ["newKeyUsedV2Schema"] = newV2
+            });
+        }
     }
 
     private sealed class SimpleClampExtern : IOrgExternDispatcher

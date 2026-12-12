@@ -187,6 +187,7 @@ class LangGraphFoundryAgentRunner:
         foundry_endpoint: str = "",
         bindings: dict[str, Any] | None = None,
         custom_compactor: Callable[[str, list[dict[str, Any]], dict[str, Any]], list[dict[str, Any]]] | None = None,
+        budgets: Any = None,
     ):
         self._bundle = bundle
         self._ir = bundle["ir"]
@@ -202,6 +203,7 @@ class LangGraphFoundryAgentRunner:
         self._foundry_endpoint = foundry_endpoint
         self._bindings = bindings or {}
         self._custom_compactor = custom_compactor
+        self._budgets = budgets
         self._messages = {m["name"]: m for m in self._ir["messages"]}
         self._decisions = {d["name"]: d for d in self._ir["decisions"]}
         self._tools_ir = {t["name"]: t for t in self._ir["tools"]}
@@ -402,9 +404,16 @@ class LangGraphFoundryAgentRunner:
 
                 def make_ext_tool(_tn=tn, _op=op):
                     def _handle(args: dict[str, Any]) -> str:
+                        if self._budgets is not None:
+                            allowed, bsnap = self._budgets.try_authorize_step(corr_id)
+                            if not allowed:
+                                self._record_flight(corr_id, f"Budget:{bsnap.breached_budget_name}", "BUDGET_EXCEEDED", bsnap.breach_reason or "budget exceeded")
+                                return f"BUDGET_EXCEEDED: {bsnap.breach_reason}"
                         coerced = {p["name"]: _coerce_value(args.get(p["name"]), p["typeName"]) for p in _op["params"]}
                         ctx = {"correlation_id": corr_id, "caller_principal": agent_name, "idempotency_key": None}
                         res = self._tools_registry[_tn](_op["name"], ctx, coerced)
+                        if self._budgets is not None:
+                            self._budgets.record_tool_call(corr_id, _tn)
                         self._record_flight(corr_id, f"Tool:{_tn}.{_op['name']}", "AGENT_TOOL_CALL", f"caller={agent_name}")
                         return str(res)
                     return _handle
@@ -475,16 +484,23 @@ class LangGraphFoundryAgentRunner:
         initial_msgs = list(prior_history) + [{"role": "user", "content": user_prompt}]
 
         # 4. Materialize a REAL LangGraph StateGraph for this agent's reasoning/tool loop!
-        def _usage_tokens(resp: Any) -> int:
+        def _usage_split(resp: Any) -> tuple[int, int]:
             u = getattr(resp, "usage", None)
             if u is None:
-                return 0
-            tot = getattr(u, "total_tokens", None)
-            if tot is not None:
-                return int(tot)
-            return int(getattr(u, "input_tokens", 0) or getattr(u, "prompt_tokens", 0) or 0) + int(
-                getattr(u, "output_tokens", 0) or getattr(u, "completion_tokens", 0) or 0
-            )
+                return (0, 0)
+            inp = int(getattr(u, "input_tokens", 0) or getattr(u, "prompt_tokens", 0) or 0)
+            out = int(getattr(u, "output_tokens", 0) or getattr(u, "completion_tokens", 0) or 0)
+            if inp == 0 and out == 0:
+                tot = getattr(u, "total_tokens", None)
+                if tot is not None:
+                    return (int(tot), 0)
+            return (inp, out)
+
+        def _record_llm_usage(resp: Any) -> int:
+            in_t, out_t = _usage_split(resp)
+            if self._budgets is not None and (in_t > 0 or out_t > 0):
+                self._budgets.record_model_usage(corr_id, agent_ir["modelTier"], in_t, out_t)
+            return in_t + out_t
 
         def agent_node(st: _AgentTurnState) -> dict[str, Any]:
             if st["turns_used"] >= max_turns:
@@ -500,7 +516,7 @@ class LangGraphFoundryAgentRunner:
                     input=st["messages"],
                     tools=resp_tools if resp_tools else None,
                 )
-                new_tokens = st["tokens_used"] + _usage_tokens(resp)
+                new_tokens = st["tokens_used"] + _record_llm_usage(resp)
                 if new_tokens > max_tokens:
                     return {"tokens_used": new_tokens, "turns_used": st["turns_used"] + 1, "escalated": True, "escalation_reason": f"exceeded hard token budget={max_tokens} (used={new_tokens})", "pending_tool_calls": []}
                 calls = []
@@ -526,7 +542,7 @@ class LangGraphFoundryAgentRunner:
             if chat_tools:
                 kwargs["tools"] = chat_tools
             resp = self._client.chat.completions.create(**kwargs)
-            new_tokens = st["tokens_used"] + _usage_tokens(resp)
+            new_tokens = st["tokens_used"] + _record_llm_usage(resp)
             if new_tokens > max_tokens:
                 return {"tokens_used": new_tokens, "turns_used": st["turns_used"] + 1, "escalated": True, "escalation_reason": f"exceeded hard token budget={max_tokens} (used={new_tokens})", "pending_tool_calls": []}
             msg = resp.choices[0].message

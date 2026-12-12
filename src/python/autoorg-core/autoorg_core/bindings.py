@@ -140,6 +140,25 @@ def validate_bindings_config(bindings: dict[str, Any], bundle: dict[str, Any] | 
         if comp.get("keep_recent_turns") is not None and int(comp["keep_recent_turns"]) < 0:
             raise OrgBindingsValidationError(f"[{section_name}].keep_recent_turns must be >= 0.")
 
+    # Phase 3: validate model tier & tool cost pricing fields (finite numbers >= 0) matching .NET BindingsConfig
+    tiers = (bindings.get("models") or {}).get("tiers") or {}
+    if isinstance(tiers, dict):
+        for tname, tcfg in tiers.items():
+            if not isinstance(tcfg, dict):
+                continue
+            for pkey in ("input_usd_per_1m", "output_usd_per_1m"):
+                if tcfg.get(pkey) is not None:
+                    pval = float(tcfg[pkey])
+                    if not math.isfinite(pval) or pval < 0.0:
+                        raise OrgBindingsValidationError(f"[models.tiers.{tname}].{pkey} must be a finite number >= 0 (got {pval}).")
+    tools_cfg = bindings.get("tools") or {}
+    if isinstance(tools_cfg, dict):
+        for tname, tcfg in tools_cfg.items():
+            if isinstance(tcfg, dict) and tcfg.get("cost_usd_per_call") is not None:
+                cval = float(tcfg["cost_usd_per_call"])
+                if not math.isfinite(cval) or cval < 0.0:
+                    raise OrgBindingsValidationError(f"[tools.{tname}].cost_usd_per_call must be a finite number >= 0 (got {cval}).")
+
     return validate_tunables(bindings, bundle) if bundle is not None else {}
 
 

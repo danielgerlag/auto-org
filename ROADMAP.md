@@ -52,21 +52,20 @@ Goal: Close the safe self-improvement loop ("Plasticity Inside Proof") without s
 
 ---
 
-## Phase 3 — v2.0 Enterprise-Scale Verification & Composition (`Future`)
+## Phase 3 — v2.0 Enterprise-Scale Verification & Composition (`Completed`)
 
 Goal: Scale `.aorg` from single-department workflows to an entire multi-department autonomous enterprise (Product, Engineering, Sales, Legal, Finance).
 
-- [ ] **Multi-File Modules & Org Composition (`import` / `department`)**
-  - Split large organizations across versioned `.aorg` modules with explicit inter-department `msg` contracts and `memory_group` export boundaries.
-  - **Assume-Guarantee Compositional Verification**: Prove each department against its contract interface, then verify cross-department invariants without state-space explosion.
-- [ ] **CI-Grade Formal Verification Backends**
-  - First-class `aorg verify --backend tlc|apalache|z3` runners in GitHub Actions to run full unbounded symbolic model checking on the emitted `.tla` specs.
-  - Probabilistic / Monte Carlo world simulation (`world` stochastic profiles) to measure SLA breach rates, cost curves, and human-escalation load before launch.
-- [ ] **Zero-Downtime Bundle Migration (`law_sha256` Hot-Swap)**
-  - Versioned actor state migration rules when upgrading an active organization with thousands of in-flight keyed actors and parked `interrupt()` approvals.
-  - Safe drain-or-upgrade routing in `OrgActorGrain` (Orleans) and LangGraph checkpoints.
-- [ ] **Cost, Token & Latency Budgets as First-Class Law**
-  - Formal `budget { max_usd_per_correlation, max_tokens_per_day }` constraints enforced by the harness and verifiable in `verify` blocks (e.g., `always correlation_cost <= 5.00`).
+- [x] **Multi-File Modules & Org Composition (`import` / `department`)**
+  - Split large organizations across versioned `.aorg` modules (`department <Name> from "./path.aorg"`) with explicit `exports`/`imports` message contracts, `exports_memory` boundaries (`AORG024` blocks `Restricted` memory exports), and visualizer `departments` cluster metadata.
+  - **Assume-Guarantee Compositional Verification (`CompositionalVerifier`)**: Proves each department in isolation against stubbed peer imports and verifies that all `assume` clauses are discharged by peer `guarantee` contracts (`AORG023`).
+- [x] **CI-Grade Formal Verification Backends & World Simulation**
+  - First-class `aorg verify --backend bfs|tlc|apalache|z3` and `aorg build --backend ...` runners (Snowcat-typed TLA+ emission for Apalache plus JVM-free Z3 symbolic interval + compositional verification).
+  - Deterministic Monte Carlo world simulation (`world` stochastic profiles + `aorg simulate` + `autoorg_core.simulate_world`) measuring p50/p95/p99 latency, SLA breach rates, cost curves, and human-escalation queue load before launch.
+- [x] **Zero-Downtime Bundle Migration (`migrate` + `UpgradeBundle`)**
+  - Declarative `migrate from "<version>"` blocks (`map`, `init`, `drop` checked by `AORG025`), `MIGRATION_SAFE` classification in `aorg diff`, and `MigrateInPlace` + `DrainInFlight` upgrade policies across `.NET` MAF (`OrgFabricEngine.UpgradeBundleAsync`), `.NET` Orleans (`OrgActorGrain.MigrateStateAsync`), and `Python` LangGraph (`AutoOrgLangGraphEngine.upgrade_bundle`), certified in TCK Suite 10.
+- [x] **Cost, Token & Latency Budgets as First-Class Law (`budget`)**
+  - Formal `budget { max_usd_per_correlation, max_tokens_per_correlation, max_latency_ms, on_exceeded }` constraints checked statically (`AORG022`), verified formally (`always correlation_cost <= ...` in `OrgModelChecker`), and enforced per correlation at runtime by `CorrelationBudgetTracker` in both `.NET` and `Python`.
 
 ---
 

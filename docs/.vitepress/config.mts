@@ -89,6 +89,7 @@ export default defineConfig({
           { text: 'Persistence & Recovery', link: '/persistence' },
           { text: 'OpenTelemetry & Replay', link: '/observability' },
           { text: 'Learning, Curation & Shadow Mode', link: '/learning-and-curation' },
+          { text: 'Enterprise-Scale Composition', link: '/enterprise-scale' },
           { text: 'Formal Verification', link: '/verification' },
           { text: 'Testing & Simulation', link: '/testing' },
           { text: 'Runtimes Overview', link: '/runtimes' },
@@ -132,6 +133,7 @@ export default defineConfig({
           { text: 'Persistence & Recovery', link: '/persistence' },
           { text: 'OpenTelemetry & Replay', link: '/observability' },
           { text: 'Learning, Curation & Shadow Mode', link: '/learning-and-curation' },
+          { text: 'Enterprise-Scale Composition', link: '/enterprise-scale' },
           { text: 'Formal Verification', link: '/verification' },
           { text: 'Testing & Simulation', link: '/testing' }
         ]

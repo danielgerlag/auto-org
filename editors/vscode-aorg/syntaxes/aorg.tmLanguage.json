@@ -46,7 +46,7 @@
     "declarations": {
       "patterns": [
         {
-          "match": "\\b(org|unit|enum|msg|tool|memory|memory_group|judge|decision|role|actor|agent|policy|verify|world|learn)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "match": "\\b(org|unit|enum|msg|tool|memory|memory_group|judge|decision|role|actor|agent|policy|verify|world|learn|budget|department|migrate)\\s+([A-Za-z_][A-Za-z0-9_]*)",
           "captures": {
             "1": { "name": "storage.type.aorg" },
             "2": { "name": "entity.name.type.aorg" }
@@ -84,7 +84,7 @@
         },
         {
           "name": "keyword.other.section.aorg",
-          "match": "\\b(state|harness|questions|bounds|model|max_turns|memory_groups|private_memory|tools|decisions|receives|emits|escalates_to|directive|effect|ops|classification|sla|approvers|vetoers|consult|maximize|table|utility|protocol|targets|evaluator|metric|step_size|require_approval)\\b"
+          "match": "\\b(state|harness|questions|bounds|model|max_turns|memory_groups|private_memory|tools|decisions|receives|emits|escalates_to|directive|effect|ops|classification|sla|approvers|vetoers|consult|maximize|table|utility|protocol|targets|evaluator|metric|step_size|require_approval|max_usd_per_correlation|max_tokens_per_correlation|max_latency_ms|on_exceeded|halt|exports_msgs|imports_msgs|exports_memories|assume|guarantee|arrivals|seed|profile|from|map|init|drop)\\b"
         },
         {
           "name": "support.constant.mode.aorg",
