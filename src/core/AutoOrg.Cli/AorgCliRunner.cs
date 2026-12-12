@@ -869,7 +869,7 @@ public static class AorgCliRunner
                 stdout.WriteLine($"      + {entry}");
                 var closest = FindClosestCanonical(entry, canonical);
                 if (closest is not null)
-                    stdout.WriteLine($"      ~ closest canonical ({closest.Value.Score:P0} overlap): {closest.Value.Entry}");
+                    stdout.WriteLine($"      ~ closest canonical ({(closest.Value.Score * 100.0).ToString("0", System.Globalization.CultureInfo.InvariantCulture)}% overlap): {closest.Value.Entry}");
             }
         }
         if (totalStaged == 0)
@@ -976,15 +976,15 @@ public static class AorgCliRunner
         OrgBindingsLoader.ValidateAgainstSpec(parsedCandidate, spec);
 
         stdout.WriteLine($"Learn `{report.LearnName}` on `{spec.Name}` ({traces.Count} trace turn(s), {report.TotalLabeled} frozen label(s))");
-        stdout.WriteLine($"  Baseline score : {report.BaselineScore:P1} ({report.BaselineMatches}/{report.TotalLabeled})");
-        stdout.WriteLine($"  Candidate score: {report.CandidateScore:P1} ({report.CandidateMatches}/{report.TotalLabeled})");
+        stdout.WriteLine($"  Baseline score : {(report.BaselineScore * 100.0).ToString("0.0", System.Globalization.CultureInfo.InvariantCulture)}% ({report.BaselineMatches}/{report.TotalLabeled})");
+        stdout.WriteLine($"  Candidate score: {(report.CandidateScore * 100.0).ToString("0.0", System.Globalization.CultureInfo.InvariantCulture)}% ({report.CandidateMatches}/{report.TotalLabeled})");
         stdout.WriteLine($"  Zero violations: {report.ZeroContractViolations}");
         stdout.WriteLine("  Tunables:");
         foreach (var (k, v) in report.CandidateTunables.OrderBy(kv => kv.Key, StringComparer.Ordinal))
         {
             var bv = report.BaselineTunables.GetValueOrDefault(k);
-            var delta = Math.Abs(v - bv) > 1e-9 ? $" (was {bv:0.####})" : " (unchanged)";
-            stdout.WriteLine($"    {k} = {v:0.####}{delta}");
+            var delta = Math.Abs(v - bv) > 1e-9 ? $" (was {bv.ToString("0.####", System.Globalization.CultureInfo.InvariantCulture)})" : " (unchanged)";
+            stdout.WriteLine($"    {k} = {v.ToString("0.####", System.Globalization.CultureInfo.InvariantCulture)}{delta}");
         }
         if (report.Diffs.Count > 0)
         {
@@ -1128,7 +1128,7 @@ public static class AorgCliRunner
 
         stdout.WriteLine($"Shadow Divergence Report ({path})");
         stdout.WriteLine($"  Sampled turns : {records.Count}");
-        stdout.WriteLine($"  Diverged turns: {diverged.Count} ({rate:P1})");
+        stdout.WriteLine($"  Diverged turns: {diverged.Count} ({(rate * 100.0).ToString("0.0", System.Globalization.CultureInfo.InvariantCulture)}%)");
         if (records.Count > 0)
         {
             stdout.WriteLine($"  Primary law   : {records[0].PrimaryLawSha256[..Math.Min(16, records[0].PrimaryLawSha256.Length)]}...");
