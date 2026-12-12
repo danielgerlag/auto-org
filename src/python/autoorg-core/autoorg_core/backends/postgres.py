@@ -1,6 +1,7 @@
 """PostgreSQL and pgvector persistence backends for `autoorg-langgraph` (`[postgres]` extra)."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -39,6 +40,8 @@ def _fmt_vec(vec: list[float]) -> str:
 
 
 class PostgresActorStateStore(ActorStateStore):
+    is_distributed: bool = True
+
     def __init__(self, connection_string: str) -> None:
         self._psycopg = _import_psycopg()
         self._conn_str = connection_string
@@ -59,6 +62,32 @@ class PostgresActorStateStore(ActorStateStore):
         with self._psycopg.connect(self._conn_str) as conn:
             rows = conn.execute("SELECT payload_json::text FROM autoorg_actors").fetchall()
         return [_deserialize_entry(json.loads(raw_json)) for (raw_json,) in rows]
+
+    def load_one(self, actor_name: str, key: str) -> PersistedActorEntry | None:
+        with self._psycopg.connect(self._conn_str) as conn:
+            row = conn.execute(
+                "SELECT payload_json::text FROM autoorg_actors WHERE actor_name = %s AND actor_key = %s",
+                (actor_name, key),
+            ).fetchone()
+        if not row:
+            return None
+        return _deserialize_entry(json.loads(row[0]))
+
+    @contextmanager
+    def acquire_distributed_lock(self, actor_name: str, key: str):
+        lock_key = f"autoorg:actor:{actor_name}:{key}"
+        conn = self._psycopg.connect(self._conn_str, autocommit=True)
+        try:
+            conn.execute("SELECT pg_advisory_lock(hashtext(%s))", (lock_key,))
+            try:
+                yield
+            finally:
+                try:
+                    conn.execute("SELECT pg_advisory_unlock(hashtext(%s))", (lock_key,))
+                except Exception:
+                    pass
+        finally:
+            conn.close()
 
     def save(
         self,

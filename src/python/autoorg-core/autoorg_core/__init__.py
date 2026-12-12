@@ -17,6 +17,7 @@ from .bundle import (
     compute_contract_sha256,
     verify_bundle_integrity,
 )
+from .cluster import ClusterPeer, OrgClusterRouter, pick_owner, rendezvous_score
 from .compaction import compact_messages, resolve_compaction
 from .ingress import (
     OrgHttpIngressServer,
@@ -65,6 +66,7 @@ __all__ = [
     "ActorStateStore",
     "AutoOrgVisualizerServer",
     "BudgetSnapshot",
+    "ClusterPeer",
     "ContentAddressedArtifactBackend",
     "CorrelationBudgetTracker",
     "FoundrySemanticMemoryBackend",
@@ -87,6 +89,7 @@ __all__ = [
     "OrgAclDeniedError",
     "OrgBindingsValidationError",
     "OrgBundleIntegrityError",
+    "OrgClusterRouter",
     "OrgContractViolationError",
     "OrgEnvelope",
     "OrgHttpIngressServer",
@@ -116,9 +119,11 @@ __all__ = [
     "load_bindings",
     "migrate_actor_state",
     "optimize_tunables",
+    "pick_owner",
     "register_actor_store",
     "register_memory_backend",
     "register_thread_store",
+    "rendezvous_score",
     "resolve_compaction",
     "simulate_world",
     "validate_bindings_config",

@@ -1,0 +1,141 @@
+"""
+Deterministic Rendezvous (Highest Random Weight) consistent-hash actor cluster router
+for `autoorg-core` / `autoorg-langgraph`.
+
+Uses the exact same SHA-256 scoring function as `.NET` `AutoOrg.Runtime.Foundry.OrgClusterRouter`,
+discovering live peer pods via Kubernetes Headless Service DNS (or static peer lists) and
+forwarding actor envelopes over HTTP to each `(actor_name, entity_key)`'s authoritative owner pod.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import hashlib
+import json
+import socket
+import threading
+import time
+from typing import Any
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
+
+
+@dataclass(frozen=True)
+class ClusterPeer:
+    peer_id: str
+    base_url: str
+
+
+def rendezvous_score(resource_key: str, peer_id: str) -> int:
+    digest = hashlib.sha256(f"{resource_key}@{peer_id}".encode("utf-8")).digest()
+    return int.from_bytes(digest[:8], "big")
+
+
+def pick_owner(actor_name: str, entity_key: str, peers: list[ClusterPeer]) -> ClusterPeer:
+    if not peers:
+        raise RuntimeError("Cannot route actor with an empty peer ring.")
+    rkey = f"{actor_name}::{entity_key}"
+    best = peers[0]
+    best_score = rendezvous_score(rkey, best.peer_id)
+    for p in peers[1:]:
+        s = rendezvous_score(rkey, p.peer_id)
+        if s > best_score or (s == best_score and p.peer_id < best.peer_id):
+            best = p
+            best_score = s
+    return best
+
+
+class OrgClusterRouter:
+    def __init__(
+        self,
+        self_peer_id: str,
+        self_base_url: str,
+        headless_dns_host: str | None = None,
+        peer_port: int = 8080,
+        static_peers: list[ClusterPeer] | None = None,
+        dns_cache_ttl_sec: float = 0.5,
+    ) -> None:
+        self.self_peer_id = self_peer_id
+        self.self_base_url = self_base_url.rstrip("/")
+        self._headless_host = headless_dns_host.strip() if headless_dns_host and headless_dns_host.strip() else None
+        self._peer_port = int(peer_port)
+        self._static_peers = list(static_peers) if static_peers is not None else None
+        self._ttl = float(dns_cache_ttl_sec)
+        self._lock = threading.Lock()
+        self._cached_at = 0.0
+        self._cached_peers: list[ClusterPeer] = []
+
+    def get_live_peers(self, force_refresh: bool = False) -> list[ClusterPeer]:
+        if self._static_peers is not None:
+            return list(self._static_peers)
+        now = time.monotonic()
+        if not force_refresh:
+            with self._lock:
+                if self._cached_peers and (now - self._cached_at) < self._ttl:
+                    return list(self._cached_peers)
+
+        discovered: dict[str, ClusterPeer] = {}
+        if self._headless_host:
+            try:
+                infos = socket.getaddrinfo(self._headless_host, self._peer_port, socket.AF_INET, socket.SOCK_STREAM)
+                for info in infos:
+                    ip = str(info[4][0])
+                    discovered[ip] = ClusterPeer(peer_id=ip, base_url=f"http://{ip}:{self._peer_port}")
+            except OSError:
+                pass
+
+        if self.self_peer_id not in discovered:
+            discovered[self.self_peer_id] = ClusterPeer(peer_id=self.self_peer_id, base_url=self.self_base_url)
+
+        ring = [discovered[k] for k in sorted(discovered.keys())]
+        with self._lock:
+            self._cached_peers = ring
+            self._cached_at = time.monotonic()
+        return list(ring)
+
+    def resolve_owner(self, actor_name: str, entity_key: str, force_refresh: bool = False) -> tuple[ClusterPeer, bool, list[ClusterPeer]]:
+        ring = self.get_live_peers(force_refresh=force_refresh)
+        owner = pick_owner(actor_name, entity_key, ring)
+        return owner, (owner.peer_id == self.self_peer_id), ring
+
+    def route_or_forward(
+        self,
+        actor_name: str,
+        entity_key: str,
+        envelope: dict[str, Any],
+        ingress_pod: str,
+    ) -> tuple[bool, str]:
+        last_err: Exception | None = None
+        for attempt in range(4):
+            owner, is_local, _ = self.resolve_owner(actor_name, entity_key, force_refresh=(attempt > 0))
+            if is_local:
+                return (False, self.self_peer_id)
+
+            body = json.dumps({
+                "envelopeId": envelope["envelope_id"],
+                "correlationId": envelope["correlation_id"],
+                "sender": envelope["sender"],
+                "target": envelope["target"],
+                "msgType": envelope["msg_type"],
+                "payload": envelope["payload"],
+                "ingressPod": ingress_pod,
+                "routedBy": self.self_peer_id,
+            }).encode("utf-8")
+            req = Request(
+                f"{owner.base_url}/internal/deliver",
+                data=body,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            try:
+                with urlopen(req, timeout=15) as resp:
+                    exec_pod = resp.headers.get("X-AutoOrg-Executed-Pod") or owner.peer_id
+                    return (True, exec_pod)
+            except HTTPError as exc:
+                if 400 <= exc.code < 500:
+                    raise RuntimeError(f"Peer '{owner.peer_id}' rejected envelope ({exc.code}): {exc.read().decode('utf-8', 'replace')}") from exc
+                last_err = exc
+            except (URLError, OSError, TimeoutError) as exc:
+                last_err = exc
+            time.sleep(0.15 * (attempt + 1))
+
+        raise RuntimeError(f"Failed to forward envelope for {actor_name}::{entity_key} after retries: {last_err}")

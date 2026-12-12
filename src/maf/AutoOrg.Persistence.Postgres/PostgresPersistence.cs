@@ -602,6 +602,7 @@ public sealed class PostgresPgVectorMemoryBackend : IMemoryStoreBackend
 public sealed class PostgresActorStateStore : IActorStateStore
 {
     private readonly string _connStr;
+    public bool IsDistributed => true;
 
     public PostgresActorStateStore(string connectionString)
     {
@@ -619,6 +620,63 @@ public sealed class PostgresActorStateStore : IActorStateStore
             );
             """;
         cmd.ExecuteNonQuery();
+    }
+
+    public async Task<ActorPersistedEntry?> LoadOneAsync(
+        string actorName,
+        string key,
+        ActorDecl actor,
+        CancellationToken ct = default)
+    {
+        await using var conn = new NpgsqlConnection(_connStr);
+        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var cmd = new NpgsqlCommand(
+            "SELECT payload_json::text FROM autoorg_actors WHERE actor_name = @a AND actor_key = @k", conn);
+        cmd.Parameters.AddWithValue("a", actorName);
+        cmd.Parameters.AddWithValue("k", key);
+        var raw = await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false) as string;
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        return ActorStateCodec.DeserializeEntry(raw, new Dictionary<string, ActorDecl>(StringComparer.Ordinal) { [actor.Name] = actor });
+    }
+
+    public async Task<IAsyncDisposable> AcquireDistributedLockAsync(
+        string actorName,
+        string key,
+        CancellationToken ct = default)
+    {
+        var lockKey = $"autoorg:actor:{actorName}:{key}";
+        var conn = new NpgsqlConnection(_connStr);
+        try
+        {
+            await conn.OpenAsync(ct).ConfigureAwait(false);
+            await using var cmd = new NpgsqlCommand("SELECT pg_advisory_lock(hashtext(@k))", conn);
+            cmd.Parameters.AddWithValue("k", lockKey);
+            await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            return new PgAdvisoryLockHandle(conn, lockKey);
+        }
+        catch
+        {
+            await conn.DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
+    }
+
+    private sealed class PgAdvisoryLockHandle(NpgsqlConnection conn, string lockKey) : IAsyncDisposable
+    {
+        public async ValueTask DisposeAsync()
+        {
+            try
+            {
+                await using var cmd = new NpgsqlCommand("SELECT pg_advisory_unlock(hashtext(@k))", conn);
+                cmd.Parameters.AddWithValue("k", lockKey);
+                await cmd.ExecuteNonQueryAsync().ConfigureAwait(false);
+            }
+            catch { /* connection close releases session advisory lock automatically */ }
+            finally
+            {
+                await conn.DisposeAsync().ConfigureAwait(false);
+            }
+        }
     }
 
     public async Task<IReadOnlyList<ActorPersistedEntry>> LoadAllAsync(

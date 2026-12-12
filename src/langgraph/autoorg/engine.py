@@ -146,6 +146,8 @@ class AutoOrgLangGraphEngine:
         self.actor_states: dict[str, dict[str, ActorInstanceState]] = {a["name"]: {} for a in self.ir["actors"]}
         self._draining_bundles: dict[str, tuple[dict[str, Any], PythonOrgStepKernel]] = {}
         self._upgrade_lock = threading.RLock()
+        self.cluster_actor_forwarder: Callable[[str, str, dict[str, Any]], bool] | None = None
+        self.on_actor_turn_executed: Callable[[str, str, str, str, str], None] | None = None
         self.actor_store: ActorStateStore = actor_store if actor_store is not None else create_actor_state_store(
             self.bindings.get("actors"), base_dir
         )
@@ -552,127 +554,151 @@ class AutoOrgLangGraphEngine:
                         active_actor = active_kernel.actors[target]
                         key_field = active_actor["keyBy"]["name"] if active_actor.get("keyBy") else None
 
-                        with self._lock_for_actor(target, ekey), self.telemetry.start_span("org.turn", {
-                            "org.name": (active_bundle.get("ir") or {}).get("name"),
-                            "org.law_sha256": active_bundle.get("lawSha256"),
-                            "org.actor": target,
-                            "org.key": ekey,
-                            "org.correlation_id": corr_id,
-                            "org.envelope_id": raw["envelope_id"],
-                            "org.msg_type": raw["msg_type"],
-                            "org.sender": raw["sender"],
-                        }) as turn_span:
+                    # In multi-node cluster mode, forward actor turn to its deterministic owner pod (outside _upgrade_lock!)
+                    if self.cluster_actor_forwarder is not None:
+                        forwarded = self.cluster_actor_forwarder(
+                            target,
+                            ekey,
+                            {
+                                "envelope_id": raw["envelope_id"],
+                                "correlation_id": corr_id,
+                                "sender": raw["sender"],
+                                "target": target,
+                                "msg_type": raw["msg_type"],
+                                "payload": raw["payload"],
+                            },
+                        )
+                        if forwarded:
+                            continue
+
+                    with self._lock_for_actor(target, ekey), self.actor_store.acquire_distributed_lock(target, ekey), self.telemetry.start_span("org.turn", {
+                        "org.name": (active_bundle.get("ir") or {}).get("name"),
+                        "org.law_sha256": active_bundle.get("lawSha256"),
+                        "org.actor": target,
+                        "org.key": ekey,
+                        "org.correlation_id": corr_id,
+                        "org.envelope_id": raw["envelope_id"],
+                        "org.msg_type": raw["msg_type"],
+                        "org.sender": raw["sender"],
+                    }) as turn_span:
+                        if getattr(self.actor_store, "is_distributed", False):
+                            fresh = self.actor_store.load_one(target, ekey)
+                            st = fresh.state if fresh is not None else active_kernel.create_initial_state(target)
+                            self.actor_states[target][ekey] = st
+                        else:
                             st = self.actor_states[target].get(ekey)
                             if st is None and snap_key in actor_snapshots:
                                 st = self._deserialize_actor_state(actor_snapshots[snap_key])
                             if st is None:
                                 st = active_kernel.create_initial_state(target)
-                            pre_turn_snapshot = st.clone() if self.shadow_runner is not None else None
+                        pre_turn_snapshot = st.clone() if self.shadow_runner is not None else None
 
-                            env = OrgEnvelope(
-                                envelope_id=raw["envelope_id"],
-                                correlation_id=corr_id,
-                                sender=raw["sender"],
-                                target=target,
-                                msg_type=raw["msg_type"],
-                                payload=raw["payload"],
+                        env = OrgEnvelope(
+                            envelope_id=raw["envelope_id"],
+                            correlation_id=corr_id,
+                            sender=raw["sender"],
+                            target=target,
+                            msg_type=raw["msg_type"],
+                            payload=raw["payload"],
+                        )
+                        sess = active_kernel.begin_turn(target, ekey, st, env)
+                        step = sess.advance()
+                        effect_results: list[Any] = []
+                        while step["outcome"] == "need_effect":
+                            eff = step["effect"]
+                            if eff["kind"] == "judge":
+                                jdecl = active_kernel.judges[eff["judgeName"]]
+                                with self.telemetry.start_span("org.judge", {
+                                    "org.name": (active_bundle.get("ir") or {}).get("name"),
+                                    "org.correlation_id": corr_id,
+                                    "org.actor": target,
+                                    "org.judge": jdecl["name"],
+                                }) as jspan:
+                                    jval, jsumm, jms = self.judge_driver.evaluate(jdecl, eff["evidence"])
+                                    jspan.set_attribute("org.latency_ms", jms)
+                                    jspan.set_attribute("org.summary", jsumm)
+                                self.budgets.record_model_usage(corr_id, jdecl["decisionTier"], 128, 32)
+                                self._record_flight(corr_id, f"Judge:{jdecl['name']}", "JUDGE_EVAL", f"{jsumm} [{jms}ms]")
+                                val = jval
+                            elif eff["kind"] == "tool":
+                                allowed, bsnap = self.budgets.try_authorize_step(corr_id)
+                                if not allowed:
+                                    self._record_flight(corr_id, f"Budget:{bsnap.breached_budget_name}", "BUDGET_EXCEEDED", bsnap.breach_reason or "budget exceeded")
+                                    if bsnap.on_exceeded_action == "escalate" and bsnap.escalate_role:
+                                        self.escalations.append(f"{bsnap.escalate_role}:{corr_id}:BudgetExceeded")
+                                    raise PermissionError(f"Budget '{bsnap.breached_budget_name}' exceeded before tool '{eff['tool']}.{eff['op']}': {bsnap.breach_reason}")
+                                ctx = {"correlation_id": corr_id, "caller_principal": target, "idempotency_key": None}
+                                val = self.tools[eff["tool"]](eff["op"], ctx, eff["args"])
+                                self.budgets.record_tool_call(corr_id, eff["tool"])
+                                self._record_flight(corr_id, f"Tool:{eff['tool']}.{eff['op']}", "ACTOR_TOOL_CALL", f"caller={target} => {val}")
+                            elif eff["kind"] == "extern":
+                                val = self.externs[eff["externName"]](eff["args"])
+                                self._record_flight(corr_id, f"Extern:{eff['externName']}", "ACTOR_EXTERN_CALL", f"caller={target} => {val}")
+                            else:
+                                raise ValueError(f"Unsupported pre-commit effect {eff}")
+                            effect_results.append(val)
+                            step = sess.resume(step["continuation_id"], val)
+
+                        turn_span.set_attribute("org.outcome", step["outcome"])
+                        if self.on_actor_turn_executed is not None:
+                            self.on_actor_turn_executed(corr_id, target, ekey, raw["msg_type"], step["outcome"])
+                        if self.replay_recorder is not None:
+                            self.replay_recorder.record_actor_turn(
+                                raw["envelope_id"], corr_id, raw["sender"], target, raw["msg_type"], raw["payload"], effect_results
                             )
-                            sess = active_kernel.begin_turn(target, ekey, st, env)
-                            step = sess.advance()
-                            effect_results: list[Any] = []
-                            while step["outcome"] == "need_effect":
-                                eff = step["effect"]
-                                if eff["kind"] == "judge":
-                                    jdecl = active_kernel.judges[eff["judgeName"]]
-                                    with self.telemetry.start_span("org.judge", {
-                                        "org.name": (active_bundle.get("ir") or {}).get("name"),
-                                        "org.correlation_id": corr_id,
-                                        "org.actor": target,
-                                        "org.judge": jdecl["name"],
-                                    }) as jspan:
-                                        jval, jsumm, jms = self.judge_driver.evaluate(jdecl, eff["evidence"])
-                                        jspan.set_attribute("org.latency_ms", jms)
-                                        jspan.set_attribute("org.summary", jsumm)
-                                    self.budgets.record_model_usage(corr_id, jdecl["decisionTier"], 128, 32)
-                                    self._record_flight(corr_id, f"Judge:{jdecl['name']}", "JUDGE_EVAL", f"{jsumm} [{jms}ms]")
-                                    val = jval
-                                elif eff["kind"] == "tool":
-                                    allowed, bsnap = self.budgets.try_authorize_step(corr_id)
-                                    if not allowed:
-                                        self._record_flight(corr_id, f"Budget:{bsnap.breached_budget_name}", "BUDGET_EXCEEDED", bsnap.breach_reason or "budget exceeded")
-                                        if bsnap.on_exceeded_action == "escalate" and bsnap.escalate_role:
-                                            self.escalations.append(f"{bsnap.escalate_role}:{corr_id}:BudgetExceeded")
-                                        raise PermissionError(f"Budget '{bsnap.breached_budget_name}' exceeded before tool '{eff['tool']}.{eff['op']}': {bsnap.breach_reason}")
-                                    ctx = {"correlation_id": corr_id, "caller_principal": target, "idempotency_key": None}
-                                    val = self.tools[eff["tool"]](eff["op"], ctx, eff["args"])
-                                    self.budgets.record_tool_call(corr_id, eff["tool"])
-                                    self._record_flight(corr_id, f"Tool:{eff['tool']}.{eff['op']}", "ACTOR_TOOL_CALL", f"caller={target} => {val}")
-                                elif eff["kind"] == "extern":
-                                    val = self.externs[eff["externName"]](eff["args"])
-                                    self._record_flight(corr_id, f"Extern:{eff['externName']}", "ACTOR_EXTERN_CALL", f"caller={target} => {val}")
-                                else:
-                                    raise ValueError(f"Unsupported pre-commit effect {eff}")
-                                effect_results.append(val)
-                                step = sess.resume(step["continuation_id"], val)
+                        if self.shadow_runner is not None and pre_turn_snapshot is not None:
+                            srec = self.shadow_runner.evaluate_turn(
+                                str(active_bundle.get("lawSha256", "")),
+                                target,
+                                ekey,
+                                pre_turn_snapshot,
+                                env,
+                                effect_results,
+                                step,
+                            )
+                            if srec is not None and srec["Diverged"]:
+                                self._record_flight(corr_id, f"Shadow:{target}[{ekey}]", "SHADOW_DIVERGED", f"primary={srec['PrimaryOutcome']} shadow={srec['ShadowOutcome']}")
 
-                            turn_span.set_attribute("org.outcome", step["outcome"])
-                            if self.replay_recorder is not None:
-                                self.replay_recorder.record_actor_turn(
-                                    raw["envelope_id"], corr_id, raw["sender"], target, raw["msg_type"], raw["payload"], effect_results
-                                )
-                            if self.shadow_runner is not None and pre_turn_snapshot is not None:
-                                srec = self.shadow_runner.evaluate_turn(
-                                    str(active_bundle.get("lawSha256", "")),
-                                    target,
-                                    ekey,
-                                    pre_turn_snapshot,
-                                    env,
-                                    effect_results,
-                                    step,
-                                )
-                                if srec is not None and srec["Diverged"]:
-                                    self._record_flight(corr_id, f"Shadow:{target}[{ekey}]", "SHADOW_DIVERGED", f"primary={srec['PrimaryOutcome']} shadow={srec['ShadowOutcome']}")
-
-                            if step["outcome"] == "committed":
-                                # Phase 2A: persist committed state + pending outbox BEFORE flushing effects
-                                self.actor_states[target][ekey] = step["state"]
-                                self.actor_store.save(target, ekey, step["state"], list(step["outbox"]), corr_id)
-                                actor_snapshots[snap_key] = self._serialize_actor_state(step["state"])
-                                self._emit_signal("actor_state", corr_id, {
-                                    "actorName": target,
-                                    "key": ekey,
-                                    "state": {k: (sorted(v) if isinstance(v, set) else v) for k, v in step["state"].fields.items()},
+                        if step["outcome"] == "committed":
+                            # Phase 2A: persist committed state + pending outbox BEFORE flushing effects
+                            self.actor_states[target][ekey] = step["state"]
+                            self.actor_store.save(target, ekey, step["state"], list(step["outbox"]), corr_id)
+                            actor_snapshots[snap_key] = self._serialize_actor_state(step["state"])
+                            self._emit_signal("actor_state", corr_id, {
+                                "actorName": target,
+                                "key": ekey,
+                                "state": {k: (sorted(v) if isinstance(v, set) else v) for k, v in step["state"].fields.items()},
+                            })
+                            self._emit_signal("packet", corr_id, {"from": raw["sender"], "to": target, "label": raw["msg_type"], "category": "message"})
+                            self._record_flight(corr_id, f"{target}[{ekey}]", "ACTOR_TURN", f"on {raw['msg_type']} from {raw['sender']}")
+                            # Phase 2B: flush outbox using active (pinned or current) actor declaration
+                            self._flush_outbox_items(
+                                corr_id, target, active_actor, ekey, key_field,
+                                step["outbox"], queue, pending_approvals,
+                            )
+                            self.actor_store.clear_pending_outbox(target, ekey, step["state"], corr_id)
+                            for unstashed in step.get("unstashed", []):
+                                queue.append({
+                                    "envelope_id": unstashed.envelope_id,
+                                    "sender": unstashed.sender,
+                                    "target": unstashed.target,
+                                    "msg_type": unstashed.msg_type,
+                                    "payload": unstashed.payload,
                                 })
-                                self._emit_signal("packet", corr_id, {"from": raw["sender"], "to": target, "label": raw["msg_type"], "category": "message"})
-                                self._record_flight(corr_id, f"{target}[{ekey}]", "ACTOR_TURN", f"on {raw['msg_type']} from {raw['sender']}")
-                                # Phase 2B: flush outbox using active (pinned or current) actor declaration
-                                self._flush_outbox_items(
-                                    corr_id, target, active_actor, ekey, key_field,
-                                    step["outbox"], queue, pending_approvals,
-                                )
-                                self.actor_store.clear_pending_outbox(target, ekey, step["state"], corr_id)
-                                for unstashed in step.get("unstashed", []):
-                                    queue.append({
-                                        "envelope_id": unstashed.envelope_id,
-                                        "sender": unstashed.sender,
-                                        "target": unstashed.target,
-                                        "msg_type": unstashed.msg_type,
-                                        "payload": unstashed.payload,
-                                    })
-                                if pending_approvals:
-                                    break
-                            elif step["outcome"] == "stashed":
-                                self.actor_states[target][ekey] = step["state"]
-                                self.actor_store.save(target, ekey, step["state"], [], corr_id)
-                                actor_snapshots[snap_key] = self._serialize_actor_state(step["state"])
-                            elif step["outcome"] == "guard_blocked":
-                                self._record_flight(corr_id, f"{target}[{ekey}]", "ACTOR_GUARD_BLOCK", f"on {raw['msg_type']}")
-                            elif step["outcome"] == "duplicate":
-                                self._record_flight(corr_id, f"{target}[{ekey}]", "DUPLICATE_IGNORED", f"env={raw['envelope_id']}")
-                            elif step["outcome"] == "contract_violation":
-                                detail = f"{step.get('code')}: {step.get('detail') or step.get('invariant') or step.get('extern')}"
-                                self._record_flight(corr_id, f"{target}[{ekey}]", "CONTRACT_VIOLATION", detail)
-                                raise RuntimeError(f"Org contract violation on {target}[{ekey}]: {detail}")
+                            if pending_approvals:
+                                break
+                        elif step["outcome"] == "stashed":
+                            self.actor_states[target][ekey] = step["state"]
+                            self.actor_store.save(target, ekey, step["state"], [], corr_id)
+                            actor_snapshots[snap_key] = self._serialize_actor_state(step["state"])
+                        elif step["outcome"] == "guard_blocked":
+                            self._record_flight(corr_id, f"{target}[{ekey}]", "ACTOR_GUARD_BLOCK", f"on {raw['msg_type']}")
+                        elif step["outcome"] == "duplicate":
+                            self._record_flight(corr_id, f"{target}[{ekey}]", "DUPLICATE_IGNORED", f"env={raw['envelope_id']}")
+                        elif step["outcome"] == "contract_violation":
+                            detail = f"{step.get('code')}: {step.get('detail') or step.get('invariant') or step.get('extern')}"
+                            self._record_flight(corr_id, f"{target}[{ekey}]", "CONTRACT_VIOLATION", detail)
+                            raise RuntimeError(f"Org contract violation on {target}[{ekey}]: {detail}")
 
             return {"queue": queue, "pending_approvals": pending_approvals, "actor_snapshots": actor_snapshots}
 
@@ -738,8 +764,9 @@ class AutoOrgLangGraphEngine:
         envelope_id: str | None = None,
     ) -> dict[str, Any]:
         self._record_flight(correlation_id, f"World:{external_sender}", "EXTERNAL_IN", f"{msg_type} -> {target}")
-        cfg = {"configurable": {"thread_id": correlation_id}}
         env_id = envelope_id or f"ext_{correlation_id}_{uuid.uuid4().hex[:8]}"
+        thread_id = f"{correlation_id}:{env_id}:{uuid.uuid4().hex[:6]}" if self.cluster_actor_forwarder is not None else correlation_id
+        cfg = {"configurable": {"thread_id": thread_id}}
         result = self._outer_graph.invoke({
             "correlation_id": correlation_id,
             "queue": [{

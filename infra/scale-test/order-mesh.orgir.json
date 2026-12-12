@@ -1,0 +1,1169 @@
+{
+  "bundleVersion": "1.0",
+  "orgName": "ScaleOrderMesh",
+  "orgVersion": "1.0.0",
+  "contractSha256": "da509e9c2820b36f276630cb8637bde492ac462a8fc13e2abe06679a2f68b06d",
+  "lawSha256": "c3a1ab604569ecece71c2f5a5da57ec8f5e8a50e0e10c575ed8b25b454c89f69",
+  "attestation": {
+    "tier": "dev_bfs",
+    "passed": true,
+    "exploredStates": 120,
+    "transitionsExplored": 265,
+    "propertiesProved": [
+      "HighValueRequiresFinance",
+      "NonNegativeRevenue"
+    ],
+    "verifierVersion": "aorg/1.0.0"
+  },
+  "ir": {
+    "name": "ScaleOrderMesh",
+    "version": "1.0.0",
+    "enums": [],
+    "messages": [
+      {
+        "name": "CustomerVerified",
+        "fields": [
+          {
+            "name": "order_id",
+            "typeName": "Id"
+          },
+          {
+            "name": "risk_score",
+            "typeName": "Float"
+          }
+        ]
+      },
+      {
+        "name": "OrderPlaced",
+        "fields": [
+          {
+            "name": "order_id",
+            "typeName": "Id"
+          },
+          {
+            "name": "amount_usd",
+            "typeName": "Int"
+          },
+          {
+            "name": "qty",
+            "typeName": "Int"
+          }
+        ]
+      },
+      {
+        "name": "ReserveStock",
+        "fields": [
+          {
+            "name": "order_id",
+            "typeName": "Id"
+          },
+          {
+            "name": "amount_usd",
+            "typeName": "Int"
+          },
+          {
+            "name": "qty",
+            "typeName": "Int"
+          }
+        ]
+      },
+      {
+        "name": "ChargeOrder",
+        "fields": [
+          {
+            "name": "order_id",
+            "typeName": "Id"
+          },
+          {
+            "name": "amount_usd",
+            "typeName": "Int"
+          }
+        ]
+      },
+      {
+        "name": "ApprovalGranted",
+        "fields": [
+          {
+            "name": "order_id",
+            "typeName": "Id"
+          },
+          {
+            "name": "role",
+            "typeName": "Str"
+          },
+          {
+            "name": "payload_hash",
+            "typeName": "Hash"
+          }
+        ]
+      },
+      {
+        "name": "ShipOrder",
+        "fields": [
+          {
+            "name": "order_id",
+            "typeName": "Id"
+          },
+          {
+            "name": "amount_usd",
+            "typeName": "Int"
+          }
+        ]
+      },
+      {
+        "name": "RecordSale",
+        "fields": [
+          {
+            "name": "order_id",
+            "typeName": "Id"
+          },
+          {
+            "name": "amount_usd",
+            "typeName": "Int"
+          }
+        ]
+      },
+      {
+        "name": "OrderCompleted",
+        "fields": [
+          {
+            "name": "order_id",
+            "typeName": "Id"
+          },
+          {
+            "name": "amount_usd",
+            "typeName": "Int"
+          }
+        ]
+      }
+    ],
+    "tools": [
+      {
+        "name": "InventoryApi",
+        "effect": "SandboxedMutating",
+        "opDecls": [
+          {
+            "name": "reserve_units",
+            "params": [
+              {
+                "name": "order_id",
+                "typeName": "Id"
+              },
+              {
+                "name": "qty",
+                "typeName": "Int"
+              }
+            ],
+            "returnType": "Str"
+          }
+        ],
+        "costUsd": 0
+      },
+      {
+        "name": "PaymentApi",
+        "effect": "ExternalIrreversible",
+        "opDecls": [
+          {
+            "name": "capture",
+            "params": [
+              {
+                "name": "order_id",
+                "typeName": "Id"
+              },
+              {
+                "name": "amount_usd",
+                "typeName": "Int"
+              }
+            ],
+            "returnType": "Str"
+          }
+        ],
+        "costUsd": 0
+      }
+    ],
+    "memories": [
+      {
+        "name": "OrderAuditLog",
+        "kind": "Log",
+        "classification": "Internal"
+      }
+    ],
+    "memoryGroups": [
+      {
+        "name": "AuditWriters",
+        "grants": {
+          "OrderAuditLog": [
+            "read",
+            "append"
+          ]
+        }
+      }
+    ],
+    "judges": [],
+    "decisions": [
+      {
+        "name": "PaymentPolicy",
+        "params": [
+          {
+            "name": "amount_usd",
+            "typeName": "Int"
+          }
+        ],
+        "returnType": "Str",
+        "hitPolicy": "first",
+        "rows": [
+          {
+            "condition": {
+              "$type": "binary",
+              "op": "\u003E",
+              "left": {
+                "$type": "ident",
+                "name": "amount_usd"
+              },
+              "right": {
+                "$type": "lit",
+                "value": 500
+              }
+            },
+            "result": {
+              "$type": "lit",
+              "value": "NeedsFinance"
+            }
+          },
+          {
+            "condition": {
+              "$type": "lit",
+              "value": true
+            },
+            "result": {
+              "$type": "lit",
+              "value": "AutoCapture"
+            }
+          }
+        ],
+        "utility": null,
+        "protocol": null
+      }
+    ],
+    "roles": [
+      {
+        "name": "FinanceLead",
+        "timeoutAction": "default_reject",
+        "escalateTarget": null,
+        "slaDuration": "30m"
+      }
+    ],
+    "actors": [
+      {
+        "name": "OrderIntakeActor",
+        "keyBy": {
+          "name": "order_id",
+          "typeName": "Id"
+        },
+        "stateFields": [
+          {
+            "name": "customer_verified",
+            "typeName": "Bool",
+            "defaultValue": {
+              "$type": "lit",
+              "value": false
+            }
+          },
+          {
+            "name": "submitted",
+            "typeName": "Bool",
+            "defaultValue": {
+              "$type": "lit",
+              "value": false
+            }
+          },
+          {
+            "name": "amount_usd",
+            "typeName": "Int",
+            "defaultValue": {
+              "$type": "lit",
+              "value": 0
+            }
+          },
+          {
+            "name": "qty",
+            "typeName": "Int",
+            "defaultValue": {
+              "$type": "lit",
+              "value": 0
+            }
+          }
+        ],
+        "memoryGroups": [],
+        "handlers": [
+          {
+            "paramName": "v",
+            "msgType": "CustomerVerified",
+            "allowedSources": [
+              "Gateway"
+            ],
+            "body": [
+              {
+                "$type": "assign",
+                "targetField": "customer_verified",
+                "value": {
+                  "$type": "lit",
+                  "value": true
+                },
+                "setAdd": false
+              }
+            ]
+          },
+          {
+            "paramName": "o",
+            "msgType": "OrderPlaced",
+            "allowedSources": [
+              "Gateway"
+            ],
+            "body": [
+              {
+                "$type": "stash_until",
+                "condition": {
+                  "$type": "ident",
+                  "name": "customer_verified"
+                }
+              },
+              {
+                "$type": "require",
+                "condition": {
+                  "$type": "unary",
+                  "op": "!",
+                  "operand": {
+                    "$type": "ident",
+                    "name": "submitted"
+                  }
+                }
+              },
+              {
+                "$type": "assign",
+                "targetField": "submitted",
+                "value": {
+                  "$type": "lit",
+                  "value": true
+                },
+                "setAdd": false
+              },
+              {
+                "$type": "assign",
+                "targetField": "amount_usd",
+                "value": {
+                  "$type": "member",
+                  "target": {
+                    "$type": "ident",
+                    "name": "o"
+                  },
+                  "member": "amount_usd"
+                },
+                "setAdd": false
+              },
+              {
+                "$type": "assign",
+                "targetField": "qty",
+                "value": {
+                  "$type": "member",
+                  "target": {
+                    "$type": "ident",
+                    "name": "o"
+                  },
+                  "member": "qty"
+                },
+                "setAdd": false
+              },
+              {
+                "$type": "emit",
+                "msgType": "ReserveStock",
+                "args": [
+                  {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "o"
+                    },
+                    "member": "order_id"
+                  },
+                  {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "o"
+                    },
+                    "member": "amount_usd"
+                  },
+                  {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "o"
+                    },
+                    "member": "qty"
+                  }
+                ],
+                "targets": [
+                  "InventoryActor"
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "name": "InventoryActor",
+        "keyBy": {
+          "name": "order_id",
+          "typeName": "Id"
+        },
+        "stateFields": [
+          {
+            "name": "reserved",
+            "typeName": "Bool",
+            "defaultValue": {
+              "$type": "lit",
+              "value": false
+            }
+          },
+          {
+            "name": "qty_reserved",
+            "typeName": "Int",
+            "defaultValue": {
+              "$type": "lit",
+              "value": 0
+            }
+          }
+        ],
+        "memoryGroups": [],
+        "handlers": [
+          {
+            "paramName": "r",
+            "msgType": "ReserveStock",
+            "allowedSources": [
+              "OrderIntakeActor"
+            ],
+            "body": [
+              {
+                "$type": "require",
+                "condition": {
+                  "$type": "unary",
+                  "op": "!",
+                  "operand": {
+                    "$type": "ident",
+                    "name": "reserved"
+                  }
+                }
+              },
+              {
+                "$type": "let_call",
+                "varName": "res",
+                "toolName": "InventoryApi",
+                "opName": "reserve_units",
+                "args": [
+                  {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "r"
+                    },
+                    "member": "order_id"
+                  },
+                  {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "r"
+                    },
+                    "member": "qty"
+                  }
+                ]
+              },
+              {
+                "$type": "assign",
+                "targetField": "reserved",
+                "value": {
+                  "$type": "lit",
+                  "value": true
+                },
+                "setAdd": false
+              },
+              {
+                "$type": "assign",
+                "targetField": "qty_reserved",
+                "value": {
+                  "$type": "member",
+                  "target": {
+                    "$type": "ident",
+                    "name": "r"
+                  },
+                  "member": "qty"
+                },
+                "setAdd": false
+              },
+              {
+                "$type": "emit",
+                "msgType": "ChargeOrder",
+                "args": [
+                  {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "r"
+                    },
+                    "member": "order_id"
+                  },
+                  {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "r"
+                    },
+                    "member": "amount_usd"
+                  }
+                ],
+                "targets": [
+                  "PaymentActor"
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "name": "PaymentActor",
+        "keyBy": {
+          "name": "order_id",
+          "typeName": "Id"
+        },
+        "stateFields": [
+          {
+            "name": "charged",
+            "typeName": "Bool",
+            "defaultValue": {
+              "$type": "lit",
+              "value": false
+            }
+          },
+          {
+            "name": "pending_amount",
+            "typeName": "Int",
+            "defaultValue": {
+              "$type": "lit",
+              "value": 0
+            }
+          },
+          {
+            "name": "approvals",
+            "typeName": "Set\u003CRole\u003E",
+            "defaultValue": {
+              "$type": "set",
+              "elements": []
+            }
+          }
+        ],
+        "memoryGroups": [],
+        "handlers": [
+          {
+            "paramName": "c",
+            "msgType": "ChargeOrder",
+            "allowedSources": [
+              "InventoryActor"
+            ],
+            "body": [
+              {
+                "$type": "require",
+                "condition": {
+                  "$type": "unary",
+                  "op": "!",
+                  "operand": {
+                    "$type": "ident",
+                    "name": "charged"
+                  }
+                }
+              },
+              {
+                "$type": "assign",
+                "targetField": "pending_amount",
+                "value": {
+                  "$type": "member",
+                  "target": {
+                    "$type": "ident",
+                    "name": "c"
+                  },
+                  "member": "amount_usd"
+                },
+                "setAdd": false
+              },
+              {
+                "$type": "let_decide",
+                "varName": "route",
+                "decisionName": "PaymentPolicy",
+                "args": [
+                  {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "c"
+                    },
+                    "member": "amount_usd"
+                  }
+                ]
+              },
+              {
+                "$type": "if",
+                "condition": {
+                  "$type": "binary",
+                  "op": "==",
+                  "left": {
+                    "$type": "ident",
+                    "name": "route"
+                  },
+                  "right": {
+                    "$type": "lit",
+                    "value": "AutoCapture"
+                  }
+                },
+                "thenBranch": [
+                  {
+                    "$type": "assign",
+                    "targetField": "charged",
+                    "value": {
+                      "$type": "lit",
+                      "value": true
+                    },
+                    "setAdd": false
+                  },
+                  {
+                    "$type": "let_call",
+                    "varName": null,
+                    "toolName": "PaymentApi",
+                    "opName": "capture",
+                    "args": [
+                      {
+                        "$type": "member",
+                        "target": {
+                          "$type": "ident",
+                          "name": "c"
+                        },
+                        "member": "order_id"
+                      },
+                      {
+                        "$type": "member",
+                        "target": {
+                          "$type": "ident",
+                          "name": "c"
+                        },
+                        "member": "amount_usd"
+                      }
+                    ]
+                  },
+                  {
+                    "$type": "emit",
+                    "msgType": "ShipOrder",
+                    "args": [
+                      {
+                        "$type": "member",
+                        "target": {
+                          "$type": "ident",
+                          "name": "c"
+                        },
+                        "member": "order_id"
+                      },
+                      {
+                        "$type": "member",
+                        "target": {
+                          "$type": "ident",
+                          "name": "c"
+                        },
+                        "member": "amount_usd"
+                      }
+                    ],
+                    "targets": [
+                      "FulfillmentActor"
+                    ]
+                  }
+                ],
+                "elseBranch": [
+                  {
+                    "$type": "request_approval",
+                    "rolesExpr": {
+                      "$type": "set",
+                      "elements": [
+                        {
+                          "$type": "ident",
+                          "name": "FinanceLead"
+                        }
+                      ]
+                    },
+                    "payloadHashExpr": {
+                      "$type": "member",
+                      "target": {
+                        "$type": "ident",
+                        "name": "c"
+                      },
+                      "member": "order_id"
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "paramName": "sig",
+            "msgType": "ApprovalGranted",
+            "allowedSources": [
+              "FinanceLead"
+            ],
+            "body": [
+              {
+                "$type": "require",
+                "condition": {
+                  "$type": "unary",
+                  "op": "!",
+                  "operand": {
+                    "$type": "ident",
+                    "name": "charged"
+                  }
+                }
+              },
+              {
+                "$type": "assign",
+                "targetField": "approvals",
+                "value": {
+                  "$type": "member",
+                  "target": {
+                    "$type": "ident",
+                    "name": "sig"
+                  },
+                  "member": "role"
+                },
+                "setAdd": true
+              },
+              {
+                "$type": "if",
+                "condition": {
+                  "$type": "binary",
+                  "op": "subset_of",
+                  "left": {
+                    "$type": "set",
+                    "elements": [
+                      {
+                        "$type": "ident",
+                        "name": "FinanceLead"
+                      }
+                    ]
+                  },
+                  "right": {
+                    "$type": "ident",
+                    "name": "approvals"
+                  }
+                },
+                "thenBranch": [
+                  {
+                    "$type": "assign",
+                    "targetField": "charged",
+                    "value": {
+                      "$type": "lit",
+                      "value": true
+                    },
+                    "setAdd": false
+                  },
+                  {
+                    "$type": "let_call",
+                    "varName": null,
+                    "toolName": "PaymentApi",
+                    "opName": "capture",
+                    "args": [
+                      {
+                        "$type": "ident",
+                        "name": "order_id"
+                      },
+                      {
+                        "$type": "ident",
+                        "name": "pending_amount"
+                      }
+                    ]
+                  },
+                  {
+                    "$type": "emit",
+                    "msgType": "ShipOrder",
+                    "args": [
+                      {
+                        "$type": "ident",
+                        "name": "order_id"
+                      },
+                      {
+                        "$type": "ident",
+                        "name": "pending_amount"
+                      }
+                    ],
+                    "targets": [
+                      "FulfillmentActor"
+                    ]
+                  }
+                ],
+                "elseBranch": []
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "name": "FulfillmentActor",
+        "keyBy": {
+          "name": "order_id",
+          "typeName": "Id"
+        },
+        "stateFields": [
+          {
+            "name": "shipped",
+            "typeName": "Bool",
+            "defaultValue": {
+              "$type": "lit",
+              "value": false
+            }
+          },
+          {
+            "name": "shipped_amount",
+            "typeName": "Int",
+            "defaultValue": {
+              "$type": "lit",
+              "value": 0
+            }
+          }
+        ],
+        "memoryGroups": [
+          "AuditWriters"
+        ],
+        "handlers": [
+          {
+            "paramName": "s",
+            "msgType": "ShipOrder",
+            "allowedSources": [
+              "PaymentActor"
+            ],
+            "body": [
+              {
+                "$type": "require",
+                "condition": {
+                  "$type": "unary",
+                  "op": "!",
+                  "operand": {
+                    "$type": "ident",
+                    "name": "shipped"
+                  }
+                }
+              },
+              {
+                "$type": "assign",
+                "targetField": "shipped",
+                "value": {
+                  "$type": "lit",
+                  "value": true
+                },
+                "setAdd": false
+              },
+              {
+                "$type": "assign",
+                "targetField": "shipped_amount",
+                "value": {
+                  "$type": "member",
+                  "target": {
+                    "$type": "ident",
+                    "name": "s"
+                  },
+                  "member": "amount_usd"
+                },
+                "setAdd": false
+              },
+              {
+                "$type": "append_memory",
+                "memoryName": "OrderAuditLog",
+                "entryExpr": {
+                  "$type": "member",
+                  "target": {
+                    "$type": "ident",
+                    "name": "s"
+                  },
+                  "member": "order_id"
+                }
+              },
+              {
+                "$type": "emit",
+                "msgType": "RecordSale",
+                "args": [
+                  {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "s"
+                    },
+                    "member": "order_id"
+                  },
+                  {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "s"
+                    },
+                    "member": "amount_usd"
+                  }
+                ],
+                "targets": [
+                  "MetricsActor"
+                ]
+              },
+              {
+                "$type": "emit",
+                "msgType": "OrderCompleted",
+                "args": [
+                  {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "s"
+                    },
+                    "member": "order_id"
+                  },
+                  {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "s"
+                    },
+                    "member": "amount_usd"
+                  }
+                ],
+                "targets": [
+                  "External"
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "name": "MetricsActor",
+        "keyBy": null,
+        "stateFields": [
+          {
+            "name": "completed_orders",
+            "typeName": "Int",
+            "defaultValue": {
+              "$type": "lit",
+              "value": 0
+            }
+          },
+          {
+            "name": "total_revenue_usd",
+            "typeName": "Int",
+            "defaultValue": {
+              "$type": "lit",
+              "value": 0
+            }
+          }
+        ],
+        "memoryGroups": [],
+        "handlers": [
+          {
+            "paramName": "m",
+            "msgType": "RecordSale",
+            "allowedSources": [
+              "FulfillmentActor"
+            ],
+            "body": [
+              {
+                "$type": "assign",
+                "targetField": "completed_orders",
+                "value": {
+                  "$type": "binary",
+                  "op": "\u002B",
+                  "left": {
+                    "$type": "ident",
+                    "name": "completed_orders"
+                  },
+                  "right": {
+                    "$type": "lit",
+                    "value": 1
+                  }
+                },
+                "setAdd": false
+              },
+              {
+                "$type": "assign",
+                "targetField": "total_revenue_usd",
+                "value": {
+                  "$type": "binary",
+                  "op": "\u002B",
+                  "left": {
+                    "$type": "ident",
+                    "name": "total_revenue_usd"
+                  },
+                  "right": {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "m"
+                    },
+                    "member": "amount_usd"
+                  }
+                },
+                "setAdd": false
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "agents": [],
+    "policies": [],
+    "verifications": [
+      {
+        "name": "ScaleMeshSafety",
+        "bounds": {
+          "Id": [
+            "ORD-1"
+          ],
+          "amount_usd": [
+            200,
+            800
+          ],
+          "qty": [
+            2
+          ],
+          "risk_score": [
+            0.1
+          ],
+          "reserve_units": [
+            "OK"
+          ],
+          "MaxMailboxes": [
+            6
+          ],
+          "MaxAgentSteps": [
+            1
+          ]
+        },
+        "externalEmits": [
+          {
+            "externalName": "Gateway",
+            "msgType": "CustomerVerified",
+            "targetActor": "OrderIntakeActor"
+          },
+          {
+            "externalName": "Gateway",
+            "msgType": "OrderPlaced",
+            "targetActor": "OrderIntakeActor"
+          }
+        ],
+        "invariants": [
+          {
+            "name": "HighValueRequiresFinance",
+            "quantifierVar": "p",
+            "targetCollection": "PaymentActor",
+            "predicate": {
+              "$type": "binary",
+              "op": "implies",
+              "left": {
+                "$type": "binary",
+                "op": "\u0026\u0026",
+                "left": {
+                  "$type": "member",
+                  "target": {
+                    "$type": "ident",
+                    "name": "p"
+                  },
+                  "member": "charged"
+                },
+                "right": {
+                  "$type": "binary",
+                  "op": "\u003E",
+                  "left": {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "p"
+                    },
+                    "member": "pending_amount"
+                  },
+                  "right": {
+                    "$type": "lit",
+                    "value": 500
+                  }
+                }
+              },
+              "right": {
+                "$type": "binary",
+                "op": "in",
+                "left": {
+                  "$type": "ident",
+                  "name": "FinanceLead"
+                },
+                "right": {
+                  "$type": "member",
+                  "target": {
+                    "$type": "ident",
+                    "name": "p"
+                  },
+                  "member": "approvals"
+                }
+              }
+            }
+          },
+          {
+            "name": "NonNegativeRevenue",
+            "quantifierVar": "m",
+            "targetCollection": "MetricsActor",
+            "predicate": {
+              "$type": "binary",
+              "op": "\u0026\u0026",
+              "left": {
+                "$type": "binary",
+                "op": "\u003E=",
+                "left": {
+                  "$type": "member",
+                  "target": {
+                    "$type": "ident",
+                    "name": "m"
+                  },
+                  "member": "total_revenue_usd"
+                },
+                "right": {
+                  "$type": "lit",
+                  "value": 0
+                }
+              },
+              "right": {
+                "$type": "binary",
+                "op": "\u003E=",
+                "left": {
+                  "$type": "member",
+                  "target": {
+                    "$type": "ident",
+                    "name": "m"
+                  },
+                  "member": "completed_orders"
+                },
+                "right": {
+                  "$type": "lit",
+                  "value": 0
+                }
+              }
+            }
+          }
+        ],
+        "temporals": []
+      }
+    ],
+    "externFns": [],
+    "skills": [],
+    "imports": [],
+    "learnDecls": null,
+    "budgetDecls": null,
+    "domainDecls": null,
+    "worldDecls": null,
+    "migrateDecls": null
+  },
+  "rawSource": "org ScaleOrderMesh version \u00221.0.0\u0022 {\n  msg CustomerVerified(order_id: Id, risk_score: Float)\n  msg OrderPlaced(order_id: Id, amount_usd: Int, qty: Int)\n  msg ReserveStock(order_id: Id, amount_usd: Int, qty: Int)\n  msg ChargeOrder(order_id: Id, amount_usd: Int)\n  msg ApprovalGranted(order_id: Id, role: Str, payload_hash: Hash)\n  msg ShipOrder(order_id: Id, amount_usd: Int)\n  msg RecordSale(order_id: Id, amount_usd: Int)\n  msg OrderCompleted(order_id: Id, amount_usd: Int)\n\n  tool InventoryApi {\n    effect: sandboxed_mutating\n    op reserve_units(order_id: Id, qty: Int) -\u003E Str\n  }\n\n  tool PaymentApi {\n    effect: external_irreversible\n    op capture(order_id: Id, amount_usd: Int) -\u003E Str\n  }\n\n  memory OrderAuditLog : log {\n    classification: Internal\n  }\n\n  memory_group AuditWriters {\n    OrderAuditLog: read | append\n  }\n\n  role FinanceLead {\n    sla: 30m on_timeout -\u003E default_reject\n  }\n\n  decision PaymentPolicy(amount_usd: Int) -\u003E Str by table(first) {\n    when amount_usd \u003E 500 =\u003E \u0022NeedsFinance\u0022\n    when true             =\u003E \u0022AutoCapture\u0022\n  }\n\n  // Actor 1: Tests out-of-order cross-pod delivery (\u0060stash_until\u0060) \u002B persisted state\n  actor OrderIntakeActor keyed_by(order_id: Id) {\n    state {\n      customer_verified: Bool = false\n      submitted: Bool = false\n      amount_usd: Int = 0\n      qty: Int = 0\n    }\n\n    on v: CustomerVerified from Gateway {\n      customer_verified = true\n    }\n\n    on o: OrderPlaced from Gateway {\n      stash_until customer_verified\n      require !submitted\n      submitted = true\n      amount_usd = o.amount_usd\n      qty = o.qty\n      emit ReserveStock(o.order_id, o.amount_usd, o.qty) -\u003E InventoryActor\n    }\n  }\n\n  // Actor 2: Keyed inventory actor on a potentially different Rendezvous owner node\n  actor InventoryActor keyed_by(order_id: Id) {\n    state {\n      reserved: Bool = false\n      qty_reserved: Int = 0\n    }\n\n    on r: ReserveStock from OrderIntakeActor {\n      require !reserved\n      let res = call InventoryApi.reserve_units(r.order_id, r.qty)\n      reserved = true\n      qty_reserved = r.qty\n      emit ChargeOrder(r.order_id, r.amount_usd) -\u003E PaymentActor\n    }\n  }\n\n  // Actor 3: Keyed payment actor with human approval gate \u002B irreversible outbox capture\n  actor PaymentActor keyed_by(order_id: Id) {\n    state {\n      charged: Bool = false\n      pending_amount: Int = 0\n      approvals: Set\u003CRole\u003E = {}\n    }\n\n    on c: ChargeOrder from InventoryActor {\n      require !charged\n      pending_amount = c.amount_usd\n      let route = decide PaymentPolicy(c.amount_usd)\n      if route == \u0022AutoCapture\u0022 {\n        charged = true\n        call PaymentApi.capture(c.order_id, c.amount_usd)\n        emit ShipOrder(c.order_id, c.amount_usd) -\u003E FulfillmentActor\n      } else {\n        request_approval {FinanceLead} on_hash c.order_id\n      }\n    }\n\n    on sig: ApprovalGranted from FinanceLead {\n      require !charged\n      approvals \u002B= sig.role\n      if {FinanceLead} subset_of approvals {\n        charged = true\n        call PaymentApi.capture(order_id, pending_amount)\n        emit ShipOrder(order_id, pending_amount) -\u003E FulfillmentActor\n      }\n    }\n  }\n\n  // Actor 4: Keyed fulfillment actor appending to Postgres hash-chained log \u002B fanning out to singleton MetricsActor\n  actor FulfillmentActor keyed_by(order_id: Id) {\n    memory_groups: [AuditWriters]\n    state {\n      shipped: Bool = false\n      shipped_amount: Int = 0\n    }\n\n    on s: ShipOrder from PaymentActor {\n      require !shipped\n      shipped = true\n      shipped_amount = s.amount_usd\n      append OrderAuditLog(s.order_id)\n      emit RecordSale(s.order_id, s.amount_usd) -\u003E MetricsActor\n      emit OrderCompleted(s.order_id, s.amount_usd) -\u003E External\n    }\n  }\n\n  // Actor 5: Contended singleton actor aggregating all completed orders \u0026 revenue across the cluster\n  actor MetricsActor {\n    state {\n      completed_orders: Int = 0\n      total_revenue_usd: Int = 0\n    }\n\n    on m: RecordSale from FulfillmentActor {\n      completed_orders = completed_orders \u002B 1\n      total_revenue_usd = total_revenue_usd \u002B m.amount_usd\n    }\n  }\n\n  verify ScaleMeshSafety {\n    bounds {\n      Id: {\u0022ORD-1\u0022}\n      amount_usd: {200, 800}\n      qty: {2}\n      risk_score: {0.1}\n      reserve_units: {\u0022OK\u0022}\n      MaxMailboxes: {6}\n      MaxAgentSteps: {1}\n    }\n    world_emit Gateway : CustomerVerified -\u003E OrderIntakeActor\n    world_emit Gateway : OrderPlaced -\u003E OrderIntakeActor\n    invariant HighValueRequiresFinance:\n      always forall p in PaymentActor:\n        (p.charged \u0026\u0026 p.pending_amount \u003E 500) implies (FinanceLead in p.approvals)\n    invariant NonNegativeRevenue:\n      always forall m in MetricsActor: m.total_revenue_usd \u003E= 0 \u0026\u0026 m.completed_orders \u003E= 0\n  }\n}\n"
+}

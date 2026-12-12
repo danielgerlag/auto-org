@@ -1,0 +1,7 @@
+[actors]
+backend = "postgres"
+connection_string = "${POSTGRES_CONN}"
+
+[memories.OrderAuditLog]
+backend = "postgres_log"
+connection_string = "${POSTGRES_CONN}"

@@ -165,3 +165,137 @@ def test_deserialize_dotnet_pascalcase_outbox_and_unknown_thread_backend(tmp_pat
     eng = AutoOrgLangGraphEngine(_make_minimal_bundle(), plugin_toml)
     assert isinstance(eng.actor_store, InMemoryActorStateStore)
     assert isinstance(eng.threads, InMemoryThreadStore)
+
+
+def test_cluster_rendezvous_minimal_churn_and_reentrant_cross_pod_callback(tmp_path: Path) -> None:
+    """Rendezvous hashing preserves pre-existing owners on scale-up, and Pod A -> Pod B -> Pod A callbacks never deadlock."""
+    from autoorg import ClusterPeer, pick_owner
+
+    ring3 = [ClusterPeer(f"10.42.0.{i}", f"http://10.42.0.{i}:8080") for i in (1, 2, 3)]
+    ring5 = ring3 + [ClusterPeer(f"10.42.0.{i}", f"http://10.42.0.{i}:8080") for i in (4, 5)]
+    moved_to_new = 0
+    for i in range(100):
+        o3 = pick_owner("OrderIntakeActor", f"ord-{i}", ring3)
+        o5 = pick_owner("OrderIntakeActor", f"ord-{i}", ring5)
+        if o5.peer_id != o3.peer_id:
+            assert o5.peer_id in {"10.42.0.4", "10.42.0.5"}
+            moved_to_new += 1
+    assert 15 <= moved_to_new <= 65
+
+    # Cross-pod Pod A -> Pod B -> Pod A callback on the same correlation_id (uses separate thread to mirror HTTP server)
+    import threading
+
+    ir = {
+        "name": "RingChainOrg",
+        "version": "0.1.0",
+        "messages": [
+            {"name": "Start", "fields": [{"name": "order_id", "type": {"name": "Id"}}]},
+            {"name": "HopB", "fields": [{"name": "order_id", "type": {"name": "Id"}}]},
+            {"name": "DoneA", "fields": [{"name": "order_id", "type": {"name": "Id"}}]},
+        ],
+        "tools": [],
+        "memories": [],
+        "memoryGroups": [],
+        "roles": [],
+        "judges": [],
+        "decisions": [],
+        "agents": [],
+        "actors": [
+            {
+                "name": "ActorA",
+                "keyBy": {"name": "order_id", "type": {"name": "Id"}},
+                "memoryGroups": [],
+                "stateFields": [{"name": "hops", "type": {"name": "Int"}, "defaultValue": {"$type": "lit", "value": 0}}],
+                "handlers": [
+                    {
+                        "paramName": "s",
+                        "msgType": "Start",
+                        "allowedSources": ["Gateway"],
+                        "body": [
+                            {"$type": "assign", "targetField": "hops", "value": {"$type": "binary", "op": "+", "left": {"$type": "ident", "name": "hops"}, "right": {"$type": "lit", "value": 1}}},
+                            {"$type": "emit", "msgType": "HopB", "targets": ["ActorB"], "args": [{"$type": "member", "target": {"$type": "ident", "name": "s"}, "member": "order_id"}]},
+                        ],
+                    },
+                    {
+                        "paramName": "d",
+                        "msgType": "DoneA",
+                        "allowedSources": ["ActorB"],
+                        "body": [
+                            {"$type": "assign", "targetField": "hops", "value": {"$type": "binary", "op": "+", "left": {"$type": "ident", "name": "hops"}, "right": {"$type": "lit", "value": 1}}},
+                        ],
+                    },
+                ],
+            },
+            {
+                "name": "ActorB",
+                "keyBy": {"name": "order_id", "type": {"name": "Id"}},
+                "memoryGroups": [],
+                "stateFields": [{"name": "seen", "type": {"name": "Bool"}, "defaultValue": {"$type": "lit", "value": False}}],
+                "handlers": [
+                    {
+                        "paramName": "h",
+                        "msgType": "HopB",
+                        "allowedSources": ["ActorA"],
+                        "body": [
+                            {"$type": "assign", "targetField": "seen", "value": {"$type": "lit", "value": True}},
+                            {"$type": "emit", "msgType": "DoneA", "targets": ["ActorA"], "args": [{"$type": "member", "target": {"$type": "ident", "name": "h"}, "member": "order_id"}]},
+                        ],
+                    }
+                ],
+            },
+        ],
+        "policies": [],
+        "externFunctions": [],
+        "verifications": [],
+    }
+    bundle = {
+        "schemaVersion": "1.0",
+        "orgName": "RingChainOrg",
+        "orgVersion": "0.1.0",
+        "contractSha256": compute_contract_sha256(ir),
+        "lawSha256": "b" * 64,
+        "attestation": {"tier": "dev_bfs", "passed": True, "exploredStates": 1, "transitionsExplored": 1, "verifiedProperties": [], "verifierVersion": "test"},
+        "ir": ir,
+    }
+
+    cfg = tmp_path / "aorg.toml"
+    cfg.write_text("", encoding="utf-8")
+    pod_a = AutoOrgLangGraphEngine(bundle, cfg)
+    pod_b = AutoOrgLangGraphEngine(bundle, cfg)
+    executed: list[str] = []
+
+    def _run_on_thread(target_pod: AutoOrgLangGraphEngine, env: dict) -> None:
+        err: list[BaseException] = []
+        def _w() -> None:
+            try:
+                target_pod.submit_external(env["correlation_id"], env["sender"], env["target"], env["msg_type"], env["payload"], envelope_id=env["envelope_id"])
+            except BaseException as exc:
+                err.append(exc)
+        t = threading.Thread(target=_w)
+        t.start()
+        t.join(timeout=5.0)
+        assert not t.is_alive(), "Deadlocked during cross-pod re-entrant callback!"
+        if err:
+            raise err[0]
+
+    def fwd_a(actor: str, key: str, env: dict) -> bool:
+        if actor == "ActorB":
+            _run_on_thread(pod_b, env)
+            return True
+        return False
+
+    def fwd_b(actor: str, key: str, env: dict) -> bool:
+        if actor == "ActorA":
+            _run_on_thread(pod_a, env)
+            return True
+        return False
+
+    pod_a.cluster_actor_forwarder = fwd_a
+    pod_b.cluster_actor_forwarder = fwd_b
+    pod_a.on_actor_turn_executed = lambda c, a, k, m, o: executed.append(f"A:{a}[{k}]:{m}")
+    pod_b.on_actor_turn_executed = lambda c, a, k, m, o: executed.append(f"B:{a}[{k}]:{m}")
+
+    pod_a.submit_external("ord-loop", "Gateway", "ActorA", "Start", {"order_id": "ord-loop"})
+    assert executed == ["A:ActorA[ord-loop]:Start", "B:ActorB[ord-loop]:HopB", "A:ActorA[ord-loop]:DoneA"]
+    assert pod_a.actor_states["ActorA"]["ord-loop"].fields["hops"] == 2
+    assert pod_b.actor_states["ActorB"]["ord-loop"].fields["seen"] is True

@@ -212,4 +212,108 @@ public sealed class ActorPersistenceTests
         Assert.Equal("External", em.Target);
         Assert.Equal("Paid", em.MsgType);
     }
+
+    [Fact]
+    public async Task OrgClusterRouter_RendezvousMinimalChurn_And_ReentrantCrossPodCallbackDoesNotDeadlock()
+    {
+        var ring3 = new[]
+        {
+            new ClusterPeer("10.42.0.1", "http://10.42.0.1:8080"),
+            new ClusterPeer("10.42.0.2", "http://10.42.0.2:8080"),
+            new ClusterPeer("10.42.0.3", "http://10.42.0.3:8080"),
+        };
+        var ring5 = ring3.Concat([
+            new ClusterPeer("10.42.0.4", "http://10.42.0.4:8080"),
+            new ClusterPeer("10.42.0.5", "http://10.42.0.5:8080"),
+        ]).ToArray();
+
+        // Adding 2 nodes must NEVER move a key between two pre-existing nodes
+        int movedToNew = 0;
+        for (int i = 0; i < 100; i++)
+        {
+            var o3 = OrgClusterRouter.PickOwner("OrderIntakeActor", $"ord-{i}", ring3);
+            var o5 = OrgClusterRouter.PickOwner("OrderIntakeActor", $"ord-{i}", ring5);
+            if (o5.PeerId != o3.PeerId)
+            {
+                Assert.Contains(o5.PeerId, new[] { "10.42.0.4", "10.42.0.5" });
+                movedToNew++;
+            }
+        }
+        Assert.InRange(movedToNew, 15, 65);
+
+        // Re-entrant Pod A -> Pod B -> Pod A chain for the same correlationId must complete without deadlocking
+        const string chainSpec = """
+            org RingChainOrg version "0.1.0" {
+              msg Start(order_id: Id)
+              msg HopB(order_id: Id)
+              msg DoneA(order_id: Id)
+
+              actor ActorA keyed_by(order_id: Id) {
+                state { hops: Int = 0 }
+                on s: Start from Gateway {
+                  hops = hops + 1
+                  emit HopB(s.order_id) -> ActorB
+                }
+                on d: DoneA from ActorB {
+                  hops = hops + 1
+                }
+              }
+
+              actor ActorB keyed_by(order_id: Id) {
+                state { seen: Bool = false }
+                on h: HopB from ActorA {
+                  seen = true
+                  emit DoneA(h.order_id) -> ActorA
+                }
+              }
+
+              verify ChainProof {
+                bounds { Id: {"O1"} MaxMailboxes: {4} MaxAgentSteps: {0} }
+                world_emit Gateway : Start -> ActorA
+                invariant BoundedHops: always forall a in ActorA: a.hops <= 2
+              }
+            }
+            """;
+
+        var spec = AorgParser.Parse(chainSpec);
+        var rep = OrgModelChecker.Verify(spec, spec.Verifications[0]);
+        Assert.True(rep.Passed);
+        var bundle = OrgBundle.Build(spec, chainSpec, new ProofAttestation(
+            "dev_bfs", true, rep.ExploredStates, rep.TransitionsExplored, ["BoundedHops"], "test"));
+        var cfg = new FoundryRuntimeConfig(
+            "http://localhost",
+            new Dictionary<string, ModelTierBinding>(),
+            new Dictionary<string, DecisionTierBinding>());
+        await using var podA = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, cfg, [], new AutoApproveHumanHandler());
+        await using var podB = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, cfg, [], new AutoApproveHumanHandler());
+        var executed = new List<string>();
+
+        podA.ClusterActorForwarder = async (actorName, _, env, ct) =>
+        {
+            if (actorName == "ActorB")
+            {
+                await podB.SubmitExternalAsync(env.CorrelationId, env.Sender, env.Target, env.MsgType, new Dictionary<string, object?>(env.Payload), env.EnvelopeId, ct);
+                return true;
+            }
+            return false;
+        };
+        podB.ClusterActorForwarder = async (actorName, _, env, ct) =>
+        {
+            if (actorName == "ActorA")
+            {
+                await podA.SubmitExternalAsync(env.CorrelationId, env.Sender, env.Target, env.MsgType, new Dictionary<string, object?>(env.Payload), env.EnvelopeId, ct);
+                return true;
+            }
+            return false;
+        };
+        podA.OnActorTurnExecuted = (_, a, k, m, _) => executed.Add($"A:{a}[{k}]:{m}");
+        podB.OnActorTurnExecuted = (_, a, k, m, _) => executed.Add($"B:{a}[{k}]:{m}");
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        await podA.SubmitExternalAsync("ord-loop", "Gateway", "ActorA", "Start", new() { ["order_id"] = "ord-loop" }, ct: cts.Token);
+
+        Assert.Equal(["A:ActorA[ord-loop]:Start", "B:ActorB[ord-loop]:HopB", "A:ActorA[ord-loop]:DoneA"], executed);
+        Assert.Equal(2, Convert.ToInt32(podA.GetActorState("ActorA", "ord-loop")!["hops"]));
+        Assert.Equal(true, podB.GetActorState("ActorB", "ord-loop")!["seen"]);
+    }
 }

@@ -1,0 +1,158 @@
+org ScaleOrderMesh version "1.0.0" {
+  msg CustomerVerified(order_id: Id, risk_score: Float)
+  msg OrderPlaced(order_id: Id, amount_usd: Int, qty: Int)
+  msg ReserveStock(order_id: Id, amount_usd: Int, qty: Int)
+  msg ChargeOrder(order_id: Id, amount_usd: Int)
+  msg ApprovalGranted(order_id: Id, role: Str, payload_hash: Hash)
+  msg ShipOrder(order_id: Id, amount_usd: Int)
+  msg RecordSale(order_id: Id, amount_usd: Int)
+  msg OrderCompleted(order_id: Id, amount_usd: Int)
+
+  tool InventoryApi {
+    effect: sandboxed_mutating
+    op reserve_units(order_id: Id, qty: Int) -> Str
+  }
+
+  tool PaymentApi {
+    effect: external_irreversible
+    op capture(order_id: Id, amount_usd: Int) -> Str
+  }
+
+  memory OrderAuditLog : log {
+    classification: Internal
+  }
+
+  memory_group AuditWriters {
+    OrderAuditLog: read | append
+  }
+
+  role FinanceLead {
+    sla: 30m on_timeout -> default_reject
+  }
+
+  decision PaymentPolicy(amount_usd: Int) -> Str by table(first) {
+    when amount_usd > 500 => "NeedsFinance"
+    when true             => "AutoCapture"
+  }
+
+  // Actor 1: Tests out-of-order cross-pod delivery (`stash_until`) + persisted state
+  actor OrderIntakeActor keyed_by(order_id: Id) {
+    state {
+      customer_verified: Bool = false
+      submitted: Bool = false
+      amount_usd: Int = 0
+      qty: Int = 0
+    }
+
+    on v: CustomerVerified from Gateway {
+      customer_verified = true
+    }
+
+    on o: OrderPlaced from Gateway {
+      stash_until customer_verified
+      require !submitted
+      submitted = true
+      amount_usd = o.amount_usd
+      qty = o.qty
+      emit ReserveStock(o.order_id, o.amount_usd, o.qty) -> InventoryActor
+    }
+  }
+
+  // Actor 2: Keyed inventory actor on a potentially different Rendezvous owner node
+  actor InventoryActor keyed_by(order_id: Id) {
+    state {
+      reserved: Bool = false
+      qty_reserved: Int = 0
+    }
+
+    on r: ReserveStock from OrderIntakeActor {
+      require !reserved
+      let res = call InventoryApi.reserve_units(r.order_id, r.qty)
+      reserved = true
+      qty_reserved = r.qty
+      emit ChargeOrder(r.order_id, r.amount_usd) -> PaymentActor
+    }
+  }
+
+  // Actor 3: Keyed payment actor with human approval gate + irreversible outbox capture
+  actor PaymentActor keyed_by(order_id: Id) {
+    state {
+      charged: Bool = false
+      pending_amount: Int = 0
+      approvals: Set<Role> = {}
+    }
+
+    on c: ChargeOrder from InventoryActor {
+      require !charged
+      pending_amount = c.amount_usd
+      let route = decide PaymentPolicy(c.amount_usd)
+      if route == "AutoCapture" {
+        charged = true
+        call PaymentApi.capture(c.order_id, c.amount_usd)
+        emit ShipOrder(c.order_id, c.amount_usd) -> FulfillmentActor
+      } else {
+        request_approval {FinanceLead} on_hash c.order_id
+      }
+    }
+
+    on sig: ApprovalGranted from FinanceLead {
+      require !charged
+      approvals += sig.role
+      if {FinanceLead} subset_of approvals {
+        charged = true
+        call PaymentApi.capture(order_id, pending_amount)
+        emit ShipOrder(order_id, pending_amount) -> FulfillmentActor
+      }
+    }
+  }
+
+  // Actor 4: Keyed fulfillment actor appending to Postgres hash-chained log + fanning out to singleton MetricsActor
+  actor FulfillmentActor keyed_by(order_id: Id) {
+    memory_groups: [AuditWriters]
+    state {
+      shipped: Bool = false
+      shipped_amount: Int = 0
+    }
+
+    on s: ShipOrder from PaymentActor {
+      require !shipped
+      shipped = true
+      shipped_amount = s.amount_usd
+      append OrderAuditLog(s.order_id)
+      emit RecordSale(s.order_id, s.amount_usd) -> MetricsActor
+      emit OrderCompleted(s.order_id, s.amount_usd) -> External
+    }
+  }
+
+  // Actor 5: Contended singleton actor aggregating all completed orders & revenue across the cluster
+  actor MetricsActor {
+    state {
+      completed_orders: Int = 0
+      total_revenue_usd: Int = 0
+    }
+
+    on m: RecordSale from FulfillmentActor {
+      completed_orders = completed_orders + 1
+      total_revenue_usd = total_revenue_usd + m.amount_usd
+    }
+  }
+
+  verify ScaleMeshSafety {
+    bounds {
+      Id: {"ORD-1"}
+      amount_usd: {200, 800}
+      qty: {2}
+      risk_score: {0.1}
+      reserve_units: {"OK"}
+      MaxMailboxes: {6}
+      MaxAgentSteps: {1}
+    }
+    world_emit Gateway : CustomerVerified -> OrderIntakeActor
+    world_emit Gateway : OrderPlaced -> OrderIntakeActor
+    invariant HighValueRequiresFinance:
+      always forall p in PaymentActor:
+        (p.charged && p.pending_amount > 500) implies (FinanceLead in p.approvals)
+    invariant NonNegativeRevenue:
+      always forall m in MetricsActor: m.total_revenue_usd >= 0 && m.completed_orders >= 0
+  }
+}

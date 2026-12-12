@@ -10,7 +10,19 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Any
-import z3
+
+try:
+    import z3  # type: ignore
+except ImportError:
+    z3 = None
+
+
+def _require_z3() -> Any:
+    if z3 is None:
+        raise ImportError(
+            "z3-solver is required for Z3 SMT verification. Install with: pip install 'autoorg-core[z3]'"
+        )
+    return z3
 
 
 @dataclass
@@ -27,6 +39,7 @@ def _compile_expr_to_z3(
     tunable_prefix: str,
     tunable_counter: list[int],
 ) -> Any:
+    _require_z3()
     k = expr["$type"]
     if k == "lit":
         v = expr.get("value")

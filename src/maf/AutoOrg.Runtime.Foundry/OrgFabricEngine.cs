@@ -56,6 +56,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _threadLocks = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, ConcurrentQueue<OrgEnvelope>> _correlationQueues = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _correlationDrainLocks = new(StringComparer.Ordinal);
+    private readonly AsyncLocal<Queue<OrgEnvelope>?> _activeLocalQueue = new();
     private readonly List<FlightEvent> _flightLog = [];
     private readonly List<ExternalOutputEvent> _externalOutputs = [];
     private readonly HashSet<string> _escalations = new(StringComparer.Ordinal);
@@ -68,6 +69,13 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
     public ShadowEvaluationRunner? ShadowRunner { get; }
     public CorrelationBudgetTracker Budgets { get; private set; }
     public IThreadCompactor? ThreadCompactor { get; set; }
+    /// <summary>
+    /// Optional cluster routing hook for multi-node deployments: invoked before executing an actor turn locally.
+    /// Return true if the envelope was forwarded to the remote owner pod (skipping local execution).
+    /// </summary>
+    public Func<string, string, OrgEnvelope, CancellationToken, Task<bool>>? ClusterActorForwarder { get; set; }
+    /// <summary>Optional hook invoked after an actor turn executes locally (actorName, key, msgType, outcome).</summary>
+    public Action<string, string, string, string, string>? OnActorTurnExecuted { get; set; }
     public event Action<RealtimeOrgSignal>? OnSignal;
     public event Action<ExternalOutputEvent>? OnExternalOutput;
 
@@ -425,7 +433,14 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
     }
 
     private void EnqueueForCorrelation(OrgEnvelope env)
-        => _correlationQueues.GetOrAdd(env.CorrelationId, _ => new ConcurrentQueue<OrgEnvelope>()).Enqueue(env);
+    {
+        if (_activeLocalQueue.Value is { } local)
+        {
+            local.Enqueue(env);
+            return;
+        }
+        _correlationQueues.GetOrAdd(env.CorrelationId, _ => new ConcurrentQueue<OrgEnvelope>()).Enqueue(env);
+    }
 
     public async Task SubmitExternalAsync(
         string correlationId,
@@ -447,9 +462,62 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
         EmitNodeStatus(correlationId, externalSender, "active", msgType);
         EmitPacket(correlationId, externalSender, target, msgType, "external");
         RecordFlight(correlationId, $"World:{externalSender}", "EXTERNAL_IN", $"{msgType} -> {target}");
-        EnqueueForCorrelation(env);
         EmitNodeStatus(correlationId, externalSender, "idle");
+
+        if (ClusterActorForwarder is not null)
+        {
+            // In multi-node cluster mode, use a per-call local queue instead of a pod-wide per-correlation
+            // drain lock so Pod A -> Pod B -> Pod A callbacks for the same correlation never self-deadlock.
+            var prev = _activeLocalQueue.Value;
+            var local = new Queue<OrgEnvelope>();
+            local.Enqueue(env);
+            _activeLocalQueue.Value = local;
+            try
+            {
+                while (local.Count > 0)
+                {
+                    var next = local.Dequeue();
+                    await DispatchEnvelopeAsync(next, ct);
+                }
+            }
+            finally
+            {
+                _activeLocalQueue.Value = prev;
+            }
+            return;
+        }
+
+        EnqueueForCorrelation(env);
         await DrainUntilQuiescentAsync(correlationId, ct);
+    }
+
+    private async Task DispatchEnvelopeAsync(OrgEnvelope env, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (_actors.TryGetValue(env.Target, out var actor))
+        {
+            await DispatchToActorViaKernelAsync(actor, env, ct);
+        }
+        else if (_agents.TryGetValue(env.Target, out var agent))
+        {
+            await DispatchToAgentAsync(env.CorrelationId, env.Sender, agent, env.MsgType, env.Payload, ct);
+        }
+        else if (env.Target == "External")
+        {
+            var extOut = new ExternalOutputEvent(
+                DateTimeOffset.UtcNow,
+                env.EnvelopeId,
+                env.CorrelationId,
+                env.Sender,
+                env.MsgType,
+                new Dictionary<string, object?>(env.Payload, StringComparer.Ordinal));
+            lock (_externalOutputs)
+                _externalOutputs.Add(extOut);
+            try { OnExternalOutput?.Invoke(extOut); } catch { /* observer exceptions never disrupt runtime */ }
+
+            EmitNodeStatus(env.CorrelationId, "External", "success", env.MsgType);
+            RecordFlight(env.CorrelationId, env.Sender, "EXTERNAL_OUT", $"{env.MsgType}({FormatMap(env.Payload)})");
+        }
     }
 
     private async Task DrainUntilQuiescentAsync(string correlationId, CancellationToken ct)
@@ -461,31 +529,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
         {
             while (queue.TryDequeue(out var env))
             {
-                ct.ThrowIfCancellationRequested();
-                if (_actors.TryGetValue(env.Target, out var actor))
-                {
-                    await DispatchToActorViaKernelAsync(actor, env, ct);
-                }
-                else if (_agents.TryGetValue(env.Target, out var agent))
-                {
-                    await DispatchToAgentAsync(env.CorrelationId, env.Sender, agent, env.MsgType, env.Payload, ct);
-                }
-                else if (env.Target == "External")
-                {
-                    var extOut = new ExternalOutputEvent(
-                        DateTimeOffset.UtcNow,
-                        env.EnvelopeId,
-                        env.CorrelationId,
-                        env.Sender,
-                        env.MsgType,
-                        new Dictionary<string, object?>(env.Payload, StringComparer.Ordinal));
-                    lock (_externalOutputs)
-                        _externalOutputs.Add(extOut);
-                    try { OnExternalOutput?.Invoke(extOut); } catch { /* observer exceptions never disrupt runtime */ }
-
-                    EmitNodeStatus(env.CorrelationId, "External", "success", env.MsgType);
-                    RecordFlight(env.CorrelationId, env.Sender, "EXTERNAL_OUT", $"{env.MsgType}({FormatMap(env.Payload)})");
-                }
+                await DispatchEnvelopeAsync(env, ct);
             }
         }
         finally
@@ -496,18 +540,29 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
 
     private async Task DispatchToActorViaKernelAsync(ActorDecl actor, OrgEnvelope env, CancellationToken ct)
     {
+        string corrId = env.CorrelationId;
+        string key = actor.KeyBy is not null && env.Payload.TryGetValue(actor.KeyBy.Name, out var kv) && kv is not null
+            ? kv.ToString()!
+            : "__singleton__";
+
+        // In multi-node cluster mode, forward actor turns to their deterministic owner pod before entering local gates
+        if (ClusterActorForwarder is not null)
+        {
+            bool forwarded = await ClusterActorForwarder(actor.Name, key, env, ct).ConfigureAwait(false);
+            if (forwarded)
+                return;
+        }
+
         await EnterTurnReadGateAsync(ct).ConfigureAwait(false);
         try
         {
-            string corrId = env.CorrelationId;
-            string key = actor.KeyBy is not null && env.Payload.TryGetValue(actor.KeyBy.Name, out var kv) && kv is not null
-                ? kv.ToString()!
-                : corrId;
 
             var lockObj = _actorLocks.GetOrAdd($"{actor.Name}:{key}", _ => new SemaphoreSlim(1, 1));
             await lockObj.WaitAsync(ct);
             try
             {
+                await using var distLock = await ActorStore.AcquireDistributedLockAsync(actor.Name, key, ct).ConfigureAwait(false);
+
                 var activeBundle = _bundle;
                 var activeKernel = _kernel;
                 var activeActor = actor;
@@ -520,6 +575,18 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
                     activeJudges = pinned.Judges;
                 }
 
+                // For distributed multi-pod stores (e.g. Postgres), always reload fresh authoritative state under the distributed lock!
+                ActorInstanceState committedState;
+                if (ActorStore.IsDistributed)
+                {
+                    var fresh = await ActorStore.LoadOneAsync(activeActor.Name, key, activeActor, ct).ConfigureAwait(false);
+                    committedState = fresh?.State ?? ActorInstanceState.CreateInitial(activeActor);
+                    _actorStates[activeActor.Name][key] = committedState;
+                }
+                else
+                {
+                    committedState = _actorStates[activeActor.Name].GetOrAdd(key, _ => ActorInstanceState.CreateInitial(activeActor));
+                }
                 using var turnActivity = OrgTelemetry.Source.StartActivity("org.turn");
                 turnActivity?.SetTag("org.name", activeBundle.Spec.Name);
                 turnActivity?.SetTag("org.law_sha256", activeBundle.LawSha256);
@@ -530,7 +597,6 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
                 turnActivity?.SetTag("org.msg_type", env.MsgType);
                 turnActivity?.SetTag("org.sender", env.Sender);
 
-                var committedState = _actorStates[activeActor.Name].GetOrAdd(key, _ => ActorInstanceState.CreateInitial(activeActor));
                 var preTurnSnapshot = ShadowRunner is not null ? committedState.Clone() : null;
                 EmitNodeStatus(corrId, activeActor.Name, "active", $"on {env.MsgType}");
                 var sw = Stopwatch.StartNew();
@@ -571,6 +637,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
                         RecordFlight(corrId, $"Shadow:{activeActor.Name}[{key}]", "SHADOW_DIVERGED", $"primary={shadowRec.PrimaryOutcome} shadow={shadowRec.ShadowOutcome}");
                 }
                 turnActivity?.SetTag("org.outcome", step.GetType().Name);
+                OnActorTurnExecuted?.Invoke(corrId, activeActor.Name, key, env.MsgType, step.GetType().Name);
 
                 switch (step)
                 {

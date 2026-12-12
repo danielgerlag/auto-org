@@ -11,16 +11,39 @@ public sealed record ActorPersistedEntry(
     IReadOnlyList<OutboxEffect> PendingOutbox,
     string CorrelationId);
 
+public sealed class NoopAsyncDisposable : IAsyncDisposable
+{
+    public static readonly NoopAsyncDisposable Instance = new();
+    public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+}
+
 /// <summary>
 /// Pluggable durable actor state + two-phase post-commit outbox store for standalone MAF hosts.
 /// Persists committed actor fields, envelope deduplication IDs, stashed envelopes, and pending outbox items
 /// before side effects flush so a process crash between Phase 2A and Phase 2B can recover safely.
+/// Distributed stores (such as PostgreSQL) also opt into `IsDistributed`, `LoadOneAsync`, and `AcquireDistributedLockAsync`
+/// so multiple pods behind a load balancer share authoritative actor state without stale caches or races.
 /// </summary>
 public interface IActorStateStore
 {
+    bool IsDistributed => false;
+
     Task<IReadOnlyList<ActorPersistedEntry>> LoadAllAsync(
         IReadOnlyDictionary<string, ActorDecl> actors,
         CancellationToken ct = default);
+
+    Task<ActorPersistedEntry?> LoadOneAsync(
+        string actorName,
+        string key,
+        ActorDecl actor,
+        CancellationToken ct = default)
+        => Task.FromResult<ActorPersistedEntry?>(null);
+
+    Task<IAsyncDisposable> AcquireDistributedLockAsync(
+        string actorName,
+        string key,
+        CancellationToken ct = default)
+        => Task.FromResult<IAsyncDisposable>(NoopAsyncDisposable.Instance);
 
     Task SaveAsync(
         string actorName,

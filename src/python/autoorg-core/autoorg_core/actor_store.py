@@ -7,6 +7,7 @@ Supports:
 """
 from __future__ import annotations
 
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 import json
 import os
@@ -140,8 +141,16 @@ def _sanitize(s: str) -> str:
 
 
 class ActorStateStore:
+    is_distributed: bool = False
+
     def load_all(self) -> list[PersistedActorEntry]:
         raise NotImplementedError
+
+    def load_one(self, actor_name: str, key: str) -> PersistedActorEntry | None:
+        return None
+
+    def acquire_distributed_lock(self, actor_name: str, key: str) -> AbstractContextManager[None]:
+        return nullcontext()
 
     def save(
         self,
