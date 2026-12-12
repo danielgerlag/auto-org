@@ -46,6 +46,24 @@ class CapabilityStoreProxy:
         key = f"log_{uuid.uuid4().hex}"
         self._store.put(("shared", store_name), key, {"by": caller, "entry": entry})
 
+    def curate_direct(self, caller: str, group_names: list[str], store_name: str, entry: str) -> int:
+        self._assert_perm(caller, group_names, store_name, "curate")
+        import uuid
+        staged = list(self._store.search(("staging", store_name), limit=1000))
+        if entry == "*":
+            n = 0
+            for it in staged:
+                self._store.put(("shared", store_name), f"cur_{uuid.uuid4().hex}", {"by": it.value.get("proposed_by", caller), "entry": it.value["entry"]})
+                self._store.delete(("staging", store_name), it.key)
+                n += 1
+            return n
+        matched = next((it for it in staged if it.value.get("entry") == entry), None)
+        author = matched.value.get("proposed_by", caller) if matched is not None else caller
+        self._store.put(("shared", store_name), f"cur_{uuid.uuid4().hex}", {"by": author, "entry": entry})
+        if matched is not None:
+            self._store.delete(("staging", store_name), matched.key)
+        return 1
+
 
 class OrgGraphState(TypedDict, total=False):
     correlation_id: str
@@ -179,6 +197,8 @@ def materialize_langgraph_org(
                             tool_fn(ob["tool"], ob["op"], ob["args"], ob["idempotency_key"])
                         elif ob["kind"] == "append_memory":
                             memory_proxy.append_direct(target, actor["memoryGroups"], ob["memory"], ob["entry"])
+                        elif ob["kind"] == "curate_memory":
+                            memory_proxy.curate_direct(target, actor["memoryGroups"], ob["memory"], ob["entry"])
                         elif ob["kind"] == "emit":
                             queue.append({
                                 "envelope_id": f"lg_{len(processed_ids[state_key])}_{len(queue)}",

@@ -90,6 +90,8 @@ def _translate_dotnet_outbox(item: dict[str, Any]) -> dict[str, Any]:
         return {"kind": "escalate", "role": tgt, "reason": op}
     if kind == "append_memory":
         return {"kind": "append_memory", "memory": tgt, "entry": op}
+    if kind == "curate_memory":
+        return {"kind": "curate_memory", "memory": tgt, "entry": op}
     return {"kind": kind, "target": tgt, "op": op, "args": args}
 
 

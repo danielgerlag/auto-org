@@ -26,8 +26,9 @@ public sealed class AorgLspServer(Stream input, Stream output)
         "agent", "thread_by", "harness", "private_memory", "memory_groups", "tools", "decisions",
         "receives", "emits", "escalates_to", "directive", "skills", "skill",
         "actor", "keyed_by", "state", "on", "from", "require", "stash_until",
-        "let", "decide", "call", "emit", "append", "request_approval", "on_hash",
-        "policy", "deny", "extern", "fn", "ensures", "verify", "bounds", "world_emit", "invariant", "temporal", "always", "forall", "implies"
+        "let", "decide", "call", "emit", "append", "curate", "request_approval", "on_hash",
+        "policy", "deny", "extern", "fn", "ensures", "verify", "bounds", "world_emit", "invariant", "temporal", "always", "forall", "implies",
+        "learn", "targets", "evaluator", "frozen", "metric", "step_size", "require_approval"
     ];
 
     private sealed record SymbolLocation(string Name, string Kind, int Line, int Col, int EndCol, string HoverMarkdown);
@@ -360,6 +361,9 @@ public sealed class AorgLspServer(Stream input, Stream output)
             var ps = string.Join(", ", ex.Params.Select(p => $"{p.Name}: {p.TypeName}"));
             Add("fn", ex.Name, "extern fn", $"```aorg\nextern fn {ex.Name}({ps}) -> {ex.ReturnType}\n```");
         }
+
+        foreach (var ln in spec.LearnLoops)
+            Add("learn", ln.Name, "learn", $"```aorg\nlearn {ln.Name} // targets=[{string.Join(", ", ln.Targets)}], evaluator=frozen(\"{ln.FrozenEvaluatorPath}\"), step_size={ln.StepSize}\n```");
 
         return list;
     }

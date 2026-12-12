@@ -190,6 +190,9 @@ public static class OrgTopologyBuilder
                         case AppendMemoryStmt am:
                             AddEdge(actor.Name, am.MemoryName, "append", "memory");
                             break;
+                        case CurateMemoryStmt cm:
+                            AddEdge(actor.Name, cm.MemoryName, "curate", "memory");
+                            break;
                         case EmitStmt em:
                             foreach (var tgt in em.Targets)
                                 AddEdge(actor.Name, tgt, em.MsgType, tgt == "External" ? "external" : "message");

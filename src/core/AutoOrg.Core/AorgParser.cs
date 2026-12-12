@@ -308,6 +308,7 @@ public sealed class AorgParser
         var agents = new List<AgentDecl>();
         var policies = new List<PolicyDecl>();
         var verifies = new List<VerifyDecl>();
+        var learns = new List<LearnDecl>();
         var skills = new List<SkillDecl>();
 
         ResolveImportsInto(imports, enums, msgs, tools, externs, judges, decisions, roles, policies, skills);
@@ -330,6 +331,7 @@ public sealed class AorgParser
                 case "policy": policies.Add(ParsePolicy()); break;
                 case "skill": skills.Add(ParseSkill()); break;
                 case "verify": verifies.Add(ParseVerify()); break;
+                case "learn": learns.Add(ParseLearn()); break;
                 default:
                     throw new FormatException($"Line {Peek().Line}: Unexpected top-level keyword '{Peek().Text}'");
             }
@@ -340,7 +342,7 @@ public sealed class AorgParser
         CheckNoDuplicates("skill", skills.Select(s => s.Name));
         CheckNoDuplicates("msg", msgs.Select(m => m.Name));
 
-        return new OrgSpec(name, version, enums, msgs, tools, memories, groups, judges, decisions, roles, actors, agents, policies, verifies, externs, skills, imports);
+        return new OrgSpec(name, version, enums, msgs, tools, memories, groups, judges, decisions, roles, actors, agents, policies, verifies, externs, skills, imports, learns.Count > 0 ? learns : null);
     }
 
     private static void CheckNoDuplicates(string kind, IEnumerable<string> names)
@@ -866,6 +868,14 @@ public sealed class AorgParser
                 Expect(")");
                 list.Add(new AppendMemoryStmt(mem, entry));
             }
+            else if (Match("curate"))
+            {
+                var mem = ExpectIdent();
+                Expect("(");
+                var entry = ParseExpr();
+                Expect(")");
+                list.Add(new CurateMemoryStmt(mem, entry));
+            }
             else if (Match("emit"))
             {
                 var msgType = ExpectIdent();
@@ -1121,6 +1131,81 @@ public sealed class AorgParser
         }
         Expect("}");
         return new PolicyDecl(name, rules);
+    }
+
+    private LearnDecl ParseLearn()
+    {
+        Expect("learn");
+        var name = ExpectIdent();
+        Expect("{");
+        var targets = new List<string>();
+        string evalPath = "";
+        bool evalFrozen = false;
+        string metric = "accuracy";
+        double stepSize = 0.05;
+        string? reqRole = null;
+
+        while (Peek().Text != "}" && Peek().Kind != "EOF")
+        {
+            if (Match("targets"))
+            {
+                Expect(":");
+                Expect("[");
+                if (Peek().Text != "]")
+                {
+                    do
+                    {
+                        if (Peek().Kind == "STRING")
+                            targets.Add(ExpectString());
+                        else
+                        {
+                            var baseName = ExpectIdent();
+                            if (Match("#"))
+                                baseName += "#" + Next().Text;
+                            targets.Add(baseName);
+                        }
+                    } while (Match(","));
+                }
+                Expect("]");
+            }
+            else if (Match("evaluator"))
+            {
+                Expect(":");
+                if (Match("frozen"))
+                {
+                    evalFrozen = true;
+                    Expect("(");
+                    evalPath = ExpectString();
+                    Expect(")");
+                }
+                else
+                {
+                    evalFrozen = false;
+                    evalPath = Peek().Kind == "STRING" ? ExpectString() : ExpectIdent();
+                }
+            }
+            else if (Match("metric"))
+            {
+                Expect(":");
+                metric = Peek().Kind == "STRING" ? ExpectString() : ExpectIdent();
+            }
+            else if (Match("step_size"))
+            {
+                Expect(":");
+                stepSize = double.Parse(Next().Text, System.Globalization.CultureInfo.InvariantCulture);
+            }
+            else if (Match("require_approval"))
+            {
+                Expect(":");
+                reqRole = ExpectIdent();
+            }
+            else
+            {
+                throw new FormatException($"Line {Peek().Line}: Unexpected field '{Peek().Text}' inside learn '{name}'");
+            }
+        }
+        Expect("}");
+        return new LearnDecl(name, targets, evalPath, evalFrozen, metric, stepSize, reqRole);
     }
 
     private VerifyDecl ParseVerify()

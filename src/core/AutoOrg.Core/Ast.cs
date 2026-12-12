@@ -74,6 +74,7 @@ public sealed record StateFieldDecl(string Name, string TypeName, Expr DefaultVa
 [JsonDerivedType(typeof(LetExternStmt), "let_extern")]
 [JsonDerivedType(typeof(LetCallStmt), "let_call")]
 [JsonDerivedType(typeof(AppendMemoryStmt), "append_memory")]
+[JsonDerivedType(typeof(CurateMemoryStmt), "curate_memory")]
 [JsonDerivedType(typeof(EmitStmt), "emit")]
 [JsonDerivedType(typeof(RequestApprovalStmt), "request_approval")]
 [JsonDerivedType(typeof(EscalateStmt), "escalate")]
@@ -87,6 +88,7 @@ public sealed record LetDecideStmt(string VarName, string DecisionName, IReadOnl
 public sealed record LetExternStmt(string VarName, string ExternName, IReadOnlyList<Expr> Args) : ActorStmt;
 public sealed record LetCallStmt(string? VarName, string ToolName, string OpName, IReadOnlyList<Expr> Args) : ActorStmt;
 public sealed record AppendMemoryStmt(string MemoryName, Expr EntryExpr) : ActorStmt;
+public sealed record CurateMemoryStmt(string MemoryName, Expr EntryExpr) : ActorStmt;
 public sealed record EmitStmt(string MsgType, IReadOnlyList<Expr> Args, IReadOnlyList<string> Targets) : ActorStmt;
 public sealed record RequestApprovalStmt(Expr RolesExpr, Expr PayloadHashExpr) : ActorStmt;
 public sealed record EscalateStmt(string RoleName, string Reason) : ActorStmt;
@@ -157,6 +159,15 @@ public sealed record VerifyDecl(
     IReadOnlyList<NamedAssertion> Invariants,
     IReadOnlyList<NamedAssertion> Temporals);
 
+public sealed record LearnDecl(
+    string Name,
+    IReadOnlyList<string> Targets,
+    string FrozenEvaluatorPath,
+    bool EvaluatorIsFrozen,
+    string Metric,
+    double StepSize = 0.05,
+    string? RequireApprovalRole = null);
+
 public sealed record OrgSpec(
     string Name,
     string Version,
@@ -174,7 +185,8 @@ public sealed record OrgSpec(
     IReadOnlyList<VerifyDecl> Verifications,
     IReadOnlyList<ExternFnDecl>? ExternFns = null,
     IReadOnlyList<SkillDecl>? Skills = null,
-    IReadOnlyList<ImportDecl>? Imports = null)
+    IReadOnlyList<ImportDecl>? Imports = null,
+    IReadOnlyList<LearnDecl>? LearnDecls = null)
 {
     [JsonIgnore]
     public IReadOnlyList<ExternFnDecl> ExternFunctions => ExternFns ?? [];
@@ -182,6 +194,8 @@ public sealed record OrgSpec(
     public IReadOnlyList<SkillDecl> SkillDecls => Skills ?? [];
     [JsonIgnore]
     public IReadOnlyList<ImportDecl> ImportDecls => Imports ?? [];
+    [JsonIgnore]
+    public IReadOnlyList<LearnDecl> LearnLoops => LearnDecls ?? [];
 }
 
 // --- Expressions ---

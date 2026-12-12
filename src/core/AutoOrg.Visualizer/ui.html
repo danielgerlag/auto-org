@@ -691,13 +691,22 @@
       const pane = document.getElementById('pane-states');
       let html = '';
       for (const [storeName, mem] of Object.entries(state.memories)) {
-        const stagedHtml = (mem.staged || []).length > 0
+        const stagedItems = mem.staged || [];
+        const stagedHtml = stagedItems.length > 0
           ? `<div style="margin-top:7px; padding:7px; border:1px dashed var(--gold); border-radius:6px;">
-               <div style="color:var(--gold); font-weight:700; margin-bottom:5px;">Quarantined Proposals (${mem.staged.length})</div>
-               <pre class="code-view">${escapeHtml(JSON.stringify(mem.staged, null, 2))}</pre>
+               <div style="color:var(--gold); font-weight:700; margin-bottom:6px;">Quarantined Proposals (${stagedItems.length})</div>
+               ${stagedItems.map((it, idx) => `
+                 <div style="padding:6px; margin-bottom:5px; background:var(--panel); border:1px solid var(--border); border-radius:6px;">
+                   <div style="font-size:10.5px; color:var(--muted); margin-bottom:3px;">#${idx} by <strong>${escapeHtml(it.proposedBy || 'agent')}</strong></div>
+                   <pre class="code-view" style="margin:0 0 6px;">${escapeHtml(it.entry || '')}</pre>
+                   <div style="display:flex; gap:6px;">
+                     <button class="btn approve" style="padding:3px 8px; font-size:11px;" onclick="curateMemory('${storeName}','promote',${idx})">Promote</button>
+                     <button class="btn reject" style="padding:3px 8px; font-size:11px;" onclick="curateMemory('${storeName}','discard',${idx})">Discard</button>
+                   </div>
+                 </div>`).join('')}
                <div style="display:flex; gap:6px; margin-top:6px;">
-                 <button class="btn approve" onclick="curateMemory('${storeName}','promote')">Curate &amp; Promote</button>
-                 <button class="btn reject" onclick="curateMemory('${storeName}','discard')">Discard Poison/Noise</button>
+                 <button class="btn approve" onclick="curateMemory('${storeName}','promote')">Promote All</button>
+                 <button class="btn reject" onclick="curateMemory('${storeName}','discard')">Discard All</button>
                </div>
              </div>`
           : '';
@@ -720,10 +729,11 @@
       if (state.selectedNodeId) renderInspector();
     }
 
-    window.curateMemory = async (storeName, action) => {
+    window.curateMemory = async (storeName, action, index = null) => {
+      const payload = index === null ? { action } : { action, index };
       await fetch(`/api/memory/${encodeURIComponent(storeName)}/curate`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action })
+        body: JSON.stringify(payload)
       });
     };
 

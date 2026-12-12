@@ -539,6 +539,7 @@ public static class OrgModelChecker
                 break;
 
             case AppendMemoryStmt:
+            case CurateMemoryStmt:
                 foreach (var r in ExecuteActorStatements(state, rollbackState, actor, key, msgParamName, msgPayload, stmts, idx + 1, locals, spec, verify, decisions, judges, enums))
                     yield return r;
                 break;

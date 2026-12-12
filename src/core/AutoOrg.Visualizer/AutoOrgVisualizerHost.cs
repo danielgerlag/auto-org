@@ -213,8 +213,15 @@ public static class AutoOrgVisualizerHost
         {
             using var doc = await JsonDocument.ParseAsync(ctx.Request.Body);
             var action = doc.RootElement.TryGetProperty("action", out var act) ? act.GetString() : "promote";
+            int? index = doc.RootElement.TryGetProperty("index", out var idxEl) && idxEl.ValueKind == JsonValueKind.Number
+                ? idxEl.GetInt32()
+                : null;
             int count = 0;
-            if (action == "discard")
+            if (index is { } idx)
+            {
+                count = options.Engine.Memory.CurateStagedAtIndex("HumanCurator", storeName, idx, promote: action != "discard");
+            }
+            else if (action == "discard")
                 options.Engine.Memory.ClearStaged(storeName);
             else
                 count = options.Engine.Memory.CurateStagedProposals("HumanCurator", storeName);

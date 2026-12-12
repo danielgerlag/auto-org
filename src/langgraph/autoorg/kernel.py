@@ -288,6 +288,7 @@ class TurnSession:
         self.draft = committed if self.is_duplicate else committed.clone()
         self.locals: dict[str, Any] = {}
         self.outbox: list[dict[str, Any]] = []
+        self.decisions_evaluated: list[dict[str, Any]] = []
         self.frames: list[tuple[list[dict[str, Any]], int]] = [] if self.is_duplicate else [(handler["body"], 0)]
         self.cont_seq = 0
         self.pending_cont_id: int | None = None
@@ -354,7 +355,15 @@ class TurnSession:
                 elif kind == "let_decide":
                     dec = self.kernel.decisions[stmt["decisionName"]]
                     d_env = {dec["params"][i]["name"]: eval_expr(stmt["args"][i], ev, self.kernel.tunable_overrides) for i in range(min(len(dec["params"]), len(stmt["args"])))}
-                    self.locals[stmt["varName"]] = eval_decision(dec, d_env, self.kernel.decisions, self.kernel.tunable_overrides)
+                    d_res = eval_decision(dec, d_env, self.kernel.decisions, self.kernel.tunable_overrides)
+                    self.locals[stmt["varName"]] = d_res
+                    if d_res is None:
+                        summary = "null"
+                    elif isinstance(d_res, (set, frozenset, list, tuple)):
+                        summary = "{" + ",".join(sorted(str(x) for x in d_res)) + "}"
+                    else:
+                        summary = str(d_res)
+                    self.decisions_evaluated.append({"decision": stmt["decisionName"], "result": summary})
                 elif kind == "let_extern":
                     ext = self.kernel.externs[stmt["externName"]]
                     named = {ext["params"][i]["name"]: eval_expr(stmt["args"][i], ev, self.kernel.tunable_overrides) for i in range(min(len(ext["params"]), len(stmt["args"])))}
@@ -379,6 +388,9 @@ class TurnSession:
                 elif kind == "append_memory":
                     entry = str(eval_expr(stmt["entryExpr"], ev, self.kernel.tunable_overrides))
                     self.outbox.append({"kind": "append_memory", "memory": stmt["memoryName"], "entry": entry})
+                elif kind == "curate_memory":
+                    entry = str(eval_expr(stmt["entryExpr"], ev, self.kernel.tunable_overrides))
+                    self.outbox.append({"kind": "curate_memory", "memory": stmt["memoryName"], "entry": entry})
                 elif kind == "emit":
                     mdecl = self.kernel.messages[stmt["msgType"]]
                     payload = {mdecl["fields"][i]["name"]: eval_expr(stmt["args"][i], ev, self.kernel.tunable_overrides) for i in range(min(len(mdecl["fields"]), len(stmt["args"])))}
@@ -407,7 +419,13 @@ class TurnSession:
         self.draft.processed_envelope_ids.add(self.env.envelope_id)
         to_replay = list(self.draft.stashed_envelopes)
         self.draft.stashed_envelopes.clear()
-        self.terminal = {"outcome": "committed", "state": self.draft, "outbox": self.outbox, "unstashed": to_replay}
+        self.terminal = {
+            "outcome": "committed",
+            "state": self.draft,
+            "outbox": self.outbox,
+            "unstashed": to_replay,
+            "decisions_evaluated": self.decisions_evaluated,
+        }
         return self.terminal
 
     def resume(self, continuation_id: int, value: Any) -> dict[str, Any]:

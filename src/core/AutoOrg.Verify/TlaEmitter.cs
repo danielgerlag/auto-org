@@ -447,6 +447,7 @@ public static class TlaEmitter
             }
 
             case AppendMemoryStmt:
+            case CurateMemoryStmt:
                 return RenderHandlerStmts(spec, verify, actor, stmts, index + 1, stVar, mbVar, apVar, esVar,
                     stateFields, localVars, roleNames, enumValues, msgByName, actorByName, judgeByName, toolByName, externByName,
                     idValues, hashValues, unchOther, ref counter, indent);

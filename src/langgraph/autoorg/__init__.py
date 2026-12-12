@@ -12,6 +12,8 @@ from .engine import AutoOrgLangGraphEngine
 from .foundry_drivers import FoundryJudgeDriver, InMemoryThreadStore, JsonDirThreadStore, LangGraphFoundryAgentRunner
 from .ingress import OrgHttpIngressServer, SignedApprovalVerifier, WebhookEgressDispatcher
 from .kernel import ActorInstanceState, OrgAclDeniedError, OrgContractViolationError, OrgEnvelope, PythonOrgStepKernel
+from .learn import LearnLoopResult, optimize_tunables
+from .shadow import ShadowEvaluationRunner
 from .visualizer import AutoOrgVisualizerServer, build_topology
 from .langgraph_runtime import CapabilityStoreProxy, assert_embedded_graph_safe, materialize_langgraph_org
 from .memory_backends import (
@@ -42,6 +44,7 @@ __all__ = [
     "JsonDirThreadStore",
     "JsonFileKvMemoryBackend",
     "LangGraphFoundryAgentRunner",
+    "LearnLoopResult",
     "OrgAclDeniedError",
     "OrgContractViolationError",
     "OrgEnvelope",
@@ -50,6 +53,7 @@ __all__ = [
     "PersistedActorEntry",
     "PythonOrgStepKernel",
     "ScopedMemoryBroker",
+    "ShadowEvaluationRunner",
     "SignedApprovalVerifier",
     "SmtCheckResult",
     "SqliteActorStateStore",
@@ -59,6 +63,7 @@ __all__ = [
     "create_actor_state_store",
     "load_bindings",
     "materialize_langgraph_org",
+    "optimize_tunables",
     "register_actor_store",
     "register_memory_backend",
     "register_thread_store",

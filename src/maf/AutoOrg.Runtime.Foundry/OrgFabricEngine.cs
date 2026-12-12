@@ -100,6 +100,16 @@ public sealed class ScopedMemoryBroker
         _sharedBackends[storeName].WriteOrAppend(null, content, caller);
     }
 
+    public int CurateDirect(string caller, IEnumerable<string> groupNames, string storeName, string entry)
+    {
+        var bindings = groupNames.Select(g => new MemoryGroupBinding(g, null));
+        AssertPermission(caller, bindings, storeName, "curate");
+        return _sharedBackends[storeName].CurateMatchingStaged(entry, caller);
+    }
+
+    public int CurateStagedAtIndex(string curatorPrincipal, string storeName, int index, bool promote)
+        => _sharedBackends[storeName].CurateStagedAtIndex(index, promote);
+
     public IReadOnlyList<string> ReadPrivate(string callerAgent, string ownerAgent, string storeName)
     {
         if (!string.Equals(callerAgent, ownerAgent, StringComparison.Ordinal))
@@ -184,6 +194,7 @@ public sealed class OrgFabricEngine : IAsyncDisposable
     public IAgentThreadStore Threads { get; }
     public IActorStateStore ActorStore { get; }
     public JsonlReplayRecorder? ReplayRecorder { get; }
+    public ShadowEvaluationRunner? ShadowRunner { get; }
     public IThreadCompactor? ThreadCompactor { get; set; }
     public event Action<RealtimeOrgSignal>? OnSignal;
     public event Action<ExternalOutputEvent>? OnExternalOutput;
@@ -241,6 +252,12 @@ public sealed class OrgFabricEngine : IAsyncDisposable
             var root = config.BaseDirectory ?? Directory.GetCurrentDirectory();
             var full = Path.IsPathRooted(rel) ? rel : Path.GetFullPath(Path.Combine(root, rel));
             ReplayRecorder = new JsonlReplayRecorder(full);
+        }
+        if (config.ShadowBinding is not null
+            && (!string.IsNullOrWhiteSpace(config.ShadowBinding.BundlePath)
+                || !string.IsNullOrWhiteSpace(config.ShadowBinding.TunablesFile)))
+        {
+            ShadowRunner = new ShadowEvaluationRunner(_bundle, config.ShadowBinding, config.BaseDirectory, _proofPolicy);
         }
 
         _actors = _spec.Actors.ToDictionary(a => a.Name, StringComparer.Ordinal);
@@ -473,6 +490,7 @@ public sealed class OrgFabricEngine : IAsyncDisposable
             turnActivity?.SetTag("org.sender", env.Sender);
 
             var committedState = _actorStates[actor.Name].GetOrAdd(key, _ => ActorInstanceState.CreateInitial(actor));
+            var preTurnSnapshot = ShadowRunner is not null ? committedState.Clone() : null;
             EmitNodeStatus(corrId, actor.Name, "active", $"on {env.MsgType}");
             var sw = Stopwatch.StartNew();
 
@@ -505,6 +523,12 @@ public sealed class OrgFabricEngine : IAsyncDisposable
 
             sw.Stop();
             ReplayRecorder?.RecordActorTurn(env, effectResults);
+            if (ShadowRunner is not null && preTurnSnapshot is not null)
+            {
+                var shadowRec = ShadowRunner.EvaluateTurn(_bundle.LawSha256, actor.Name, key, preTurnSnapshot, env, effectResults, step);
+                if (shadowRec is not null && shadowRec.Diverged)
+                    RecordFlight(corrId, $"Shadow:{actor.Name}[{key}]", "SHADOW_DIVERGED", $"primary={shadowRec.PrimaryOutcome} shadow={shadowRec.ShadowOutcome}");
+            }
             turnActivity?.SetTag("org.outcome", step.GetType().Name);
 
             switch (step)
@@ -660,6 +684,14 @@ public sealed class OrgFabricEngine : IAsyncDisposable
                     BroadcastMemorySnapshot(am.MemoryName, corrId);
                     EmitNodeStatus(corrId, am.MemoryName, "success", $"appended ({Memory.PeekCanonical(am.MemoryName).Count})");
                     RecordFlight(corrId, $"Memory:{am.MemoryName}", "MEMORY_APPEND", am.Entry);
+                    break;
+
+                case CurateMemoryOutbox cm:
+                    EmitPacket(corrId, actor.Name, cm.MemoryName, "curate", "memory");
+                    var promoted = Memory.CurateDirect(actor.Name, actor.MemoryGroups, cm.MemoryName, cm.Entry);
+                    BroadcastMemorySnapshot(cm.MemoryName, corrId);
+                    EmitNodeStatus(corrId, cm.MemoryName, "success", $"curated ({promoted})");
+                    RecordFlight(corrId, $"Memory:{cm.MemoryName}", "MEMORY_CURATED", $"promoted={promoted} entry={cm.Entry}");
                     break;
 
                 case EmitMessageOutbox em:

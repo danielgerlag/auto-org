@@ -99,6 +99,14 @@ public sealed record OrgBundle(
             lawCanonical.Append("VER:").Append(v.Name).Append(':')
                 .Append(string.Join(";", v.Invariants.Select(i => $"{i.Name}:{i.Predicate}")))
                 .Append('|').AppendLine(string.Join(";", v.Temporals.Select(t => $"{t.Name}:{t.Predicate}")));
+        foreach (var l in spec.LearnLoops.OrderBy(x => x.Name, StringComparer.Ordinal))
+            lawCanonical.Append("LEARN:").Append(l.Name).Append(':')
+                .Append(string.Join(",", l.Targets)).Append(':')
+                .Append(l.EvaluatorIsFrozen ? "frozen" : "unfrozen").Append(':')
+                .Append(l.FrozenEvaluatorPath).Append(':')
+                .Append(l.Metric).Append(':')
+                .Append(l.StepSize.ToString("R", System.Globalization.CultureInfo.InvariantCulture)).Append(':')
+                .AppendLine(l.RequireApprovalRole ?? "");
 
         return (Sha256Hex(contractCanonical.ToString()), Sha256Hex(lawCanonical.ToString()));
     }
@@ -211,6 +219,7 @@ public sealed record OrgBundle(
             LetExternStmt le => new LetExternStmt(le.VarName, le.ExternName, le.Args.Select(NormExpr).ToList()),
             LetCallStmt lc => new LetCallStmt(lc.VarName, lc.ToolName, lc.OpName, lc.Args.Select(NormExpr).ToList()),
             AppendMemoryStmt am => new AppendMemoryStmt(am.MemoryName, NormExpr(am.EntryExpr)),
+            CurateMemoryStmt cm => new CurateMemoryStmt(cm.MemoryName, NormExpr(cm.EntryExpr)),
             EmitStmt em => new EmitStmt(em.MsgType, em.Args.Select(NormExpr).ToList(), em.Targets),
             RequestApprovalStmt ra => new RequestApprovalStmt(NormExpr(ra.RolesExpr), NormExpr(ra.PayloadHashExpr)),
             IfStmt i => new IfStmt(NormExpr(i.Condition), i.ThenBranch.Select(NormStmt).ToList(), i.ElseBranch.Select(NormStmt).ToList()),

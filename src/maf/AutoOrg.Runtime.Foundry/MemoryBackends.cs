@@ -20,6 +20,35 @@ public interface IMemoryStoreBackend
     IReadOnlyList<(string ProposedBy, string Entry)> PeekStaged();
     int CurateStaged(Func<string, bool>? filter = null);
     void ClearStaged();
+
+    /// <summary>Atomically promote or discard a single staged proposal by 0-based index (canonical write first).</summary>
+    int CurateStagedAtIndex(int index, bool promote)
+    {
+        var staged = PeekStaged();
+        if (index < 0 || index >= staged.Count) return 0;
+        var (author, entry) = staged[index];
+        var remaining = staged.Where((_, i) => i != index).ToList();
+        if (promote) WriteOrAppend(null, entry, author);
+        ClearStaged();
+        foreach (var (a, e) in remaining) Propose(e, a);
+        return promote ? 1 : 0;
+    }
+
+    /// <summary>Atomically promote matching staged entry (or directly write if not staged; "*" promotes all).</summary>
+    int CurateMatchingStaged(string entry, string curator)
+    {
+        if (string.Equals(entry, "*", StringComparison.Ordinal))
+            return CurateStaged();
+        var staged = PeekStaged();
+        var idx = -1;
+        for (int i = 0; i < staged.Count; i++)
+        {
+            if (string.Equals(staged[i].Entry, entry, StringComparison.Ordinal)) { idx = i; break; }
+        }
+        if (idx >= 0) return CurateStagedAtIndex(idx, promote: true);
+        WriteOrAppend(null, entry, curator);
+        return 1;
+    }
 }
 
 /// <summary>Default in-memory store (zero disk I/O; used when no [memories.*] binding is configured).</summary>
@@ -51,6 +80,30 @@ public sealed class InMemoryStoreBackend(string storeName, MemoryKind kind) : IM
     public void Propose(string content, string author) { lock (_lock) _staged.Add((author, content)); }
     public IReadOnlyList<(string ProposedBy, string Entry)> PeekStaged() { lock (_lock) return _staged.ToList(); }
     public void ClearStaged() { lock (_lock) _staged.Clear(); }
+
+    public int CurateStagedAtIndex(int index, bool promote)
+    {
+        lock (_lock)
+        {
+            if (index < 0 || index >= _staged.Count) return 0;
+            var (_, entry) = _staged[index];
+            if (promote) _canonical.Add(entry);
+            _staged.RemoveAt(index);
+            return promote ? 1 : 0;
+        }
+    }
+
+    public int CurateMatchingStaged(string entry, string curator)
+    {
+        if (string.Equals(entry, "*", StringComparison.Ordinal)) return CurateStaged();
+        lock (_lock)
+        {
+            var idx = _staged.FindIndex(s => string.Equals(s.Entry, entry, StringComparison.Ordinal));
+            _canonical.Add(entry);
+            if (idx >= 0) _staged.RemoveAt(idx);
+            return 1;
+        }
+    }
 
     public int CurateStaged(Func<string, bool>? filter = null)
     {
@@ -96,6 +149,7 @@ public sealed class JsonFileKvMemoryBackend : IMemoryStoreBackend
             if (loaded is not null)
                 foreach (var (k, v) in loaded) _data[k] = v;
         }
+        _staged.AddRange(AtomicFileIO.LoadStagedSidecar(_filePath + ".staged.json"));
     }
 
     public IReadOnlyList<string> ReadAll()
@@ -127,9 +181,23 @@ public sealed class JsonFileKvMemoryBackend : IMemoryStoreBackend
         }
     }
 
-    public void Propose(string content, string author) { lock (_lock) _staged.Add((author, content)); }
+    public void Propose(string content, string author)
+    {
+        lock (_lock)
+        {
+            _staged.Add((author, content));
+            AtomicFileIO.SaveStagedSidecar(_filePath + ".staged.json", _staged);
+        }
+    }
     public IReadOnlyList<(string ProposedBy, string Entry)> PeekStaged() { lock (_lock) return _staged.ToList(); }
-    public void ClearStaged() { lock (_lock) _staged.Clear(); }
+    public void ClearStaged()
+    {
+        lock (_lock)
+        {
+            _staged.Clear();
+            AtomicFileIO.SaveStagedSidecar(_filePath + ".staged.json", _staged);
+        }
+    }
 
     public int CurateStaged(Func<string, bool>? filter = null)
     {
@@ -146,8 +214,44 @@ public sealed class JsonFileKvMemoryBackend : IMemoryStoreBackend
             }
             _staged.Clear();
             PersistLocked();
+            AtomicFileIO.SaveStagedSidecar(_filePath + ".staged.json", _staged);
         }
         return n;
+    }
+
+    public int CurateStagedAtIndex(int index, bool promote)
+    {
+        lock (_lock)
+        {
+            if (index < 0 || index >= _staged.Count) return 0;
+            var (by, entry) = _staged[index];
+            if (promote)
+            {
+                _data[$"curated_{_data.Count + 1}"] = new KvRecord(entry, by, DateTimeOffset.UtcNow);
+                PersistLocked();
+            }
+            _staged.RemoveAt(index);
+            AtomicFileIO.SaveStagedSidecar(_filePath + ".staged.json", _staged);
+            return promote ? 1 : 0;
+        }
+    }
+
+    public int CurateMatchingStaged(string entry, string curator)
+    {
+        if (string.Equals(entry, "*", StringComparison.Ordinal)) return CurateStaged();
+        lock (_lock)
+        {
+            var idx = _staged.FindIndex(s => string.Equals(s.Entry, entry, StringComparison.Ordinal));
+            var author = idx >= 0 ? _staged[idx].ProposedBy : curator;
+            _data[$"curated_{_data.Count + 1}"] = new KvRecord(entry, author, DateTimeOffset.UtcNow);
+            PersistLocked();
+            if (idx >= 0)
+            {
+                _staged.RemoveAt(idx);
+                AtomicFileIO.SaveStagedSidecar(_filePath + ".staged.json", _staged);
+            }
+            return 1;
+        }
     }
 
     private void PersistLocked()
@@ -156,6 +260,8 @@ public sealed class JsonFileKvMemoryBackend : IMemoryStoreBackend
 
 internal static class AtomicFileIO
 {
+    private sealed record StagedDto(string ProposedBy, string Entry);
+
     public static void WriteAllTextAtomic(string path, string content)
     {
         var full = Path.GetFullPath(path);
@@ -164,6 +270,25 @@ internal static class AtomicFileIO
         var tmp = Path.Combine(dir, $".{Path.GetFileName(full)}.{Guid.NewGuid():N}.tmp");
         File.WriteAllText(tmp, content, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
         File.Move(tmp, full, overwrite: true);
+    }
+
+    public static List<(string ProposedBy, string Entry)> LoadStagedSidecar(string sidecarPath)
+    {
+        if (!File.Exists(sidecarPath)) return [];
+        var raw = File.ReadAllText(sidecarPath);
+        var list = JsonSerializer.Deserialize<List<StagedDto>>(raw) ?? [];
+        return list.Select(s => (s.ProposedBy, s.Entry)).ToList();
+    }
+
+    public static void SaveStagedSidecar(string sidecarPath, IReadOnlyList<(string ProposedBy, string Entry)> staged)
+    {
+        if (staged.Count == 0)
+        {
+            if (File.Exists(sidecarPath)) File.Delete(sidecarPath);
+            return;
+        }
+        var dtos = staged.Select(s => new StagedDto(s.ProposedBy, s.Entry)).ToList();
+        WriteAllTextAtomic(sidecarPath, JsonSerializer.Serialize(dtos, new JsonSerializerOptions { WriteIndented = true }));
     }
 }
 
@@ -268,6 +393,7 @@ public sealed class ContentAddressedArtifactBackend : IMemoryStoreBackend
             var loaded = JsonSerializer.Deserialize<List<ArtifactMeta>>(File.ReadAllText(_indexPath));
             if (loaded is not null) _index.AddRange(loaded);
         }
+        _staged.AddRange(AtomicFileIO.LoadStagedSidecar(Path.Combine(_dirPath, "staged.json")));
     }
 
     public IReadOnlyList<string> ReadAll()
@@ -303,9 +429,23 @@ public sealed class ContentAddressedArtifactBackend : IMemoryStoreBackend
         }
     }
 
-    public void Propose(string content, string author) { lock (_lock) _staged.Add((author, content)); }
+    public void Propose(string content, string author)
+    {
+        lock (_lock)
+        {
+            _staged.Add((author, content));
+            AtomicFileIO.SaveStagedSidecar(Path.Combine(_dirPath, "staged.json"), _staged);
+        }
+    }
     public IReadOnlyList<(string ProposedBy, string Entry)> PeekStaged() { lock (_lock) return _staged.ToList(); }
-    public void ClearStaged() { lock (_lock) _staged.Clear(); }
+    public void ClearStaged()
+    {
+        lock (_lock)
+        {
+            _staged.Clear();
+            AtomicFileIO.SaveStagedSidecar(Path.Combine(_dirPath, "staged.json"), _staged);
+        }
+    }
 
     public int CurateStaged(Func<string, bool>? filter = null)
     {
@@ -321,8 +461,39 @@ public sealed class ContentAddressedArtifactBackend : IMemoryStoreBackend
                 }
             }
             _staged.Clear();
+            AtomicFileIO.SaveStagedSidecar(Path.Combine(_dirPath, "staged.json"), _staged);
         }
         return n;
+    }
+
+    public int CurateStagedAtIndex(int index, bool promote)
+    {
+        lock (_lock)
+        {
+            if (index < 0 || index >= _staged.Count) return 0;
+            var (by, entry) = _staged[index];
+            if (promote) WriteOrAppend($"curated_{_index.Count + 1}", entry, by);
+            _staged.RemoveAt(index);
+            AtomicFileIO.SaveStagedSidecar(Path.Combine(_dirPath, "staged.json"), _staged);
+            return promote ? 1 : 0;
+        }
+    }
+
+    public int CurateMatchingStaged(string entry, string curator)
+    {
+        if (string.Equals(entry, "*", StringComparison.Ordinal)) return CurateStaged();
+        lock (_lock)
+        {
+            var idx = _staged.FindIndex(s => string.Equals(s.Entry, entry, StringComparison.Ordinal));
+            var author = idx >= 0 ? _staged[idx].ProposedBy : curator;
+            WriteOrAppend($"curated_{_index.Count + 1}", entry, author);
+            if (idx >= 0)
+            {
+                _staged.RemoveAt(idx);
+                AtomicFileIO.SaveStagedSidecar(Path.Combine(_dirPath, "staged.json"), _staged);
+            }
+            return 1;
+        }
     }
 }
 
@@ -437,6 +608,43 @@ public sealed class FoundrySemanticMemoryBackend : IMemoryStoreBackend
             }
         }
         return promoted;
+    }
+
+    public int CurateStagedAtIndex(int index, bool promote)
+    {
+        StagedProposal target;
+        lock (_lock)
+        {
+            if (index < 0 || index >= _staged.Count) return 0;
+            target = _staged[index];
+        }
+        var vec = promote ? TryEmbed(target.Entry) : null;
+        lock (_lock)
+        {
+            var curIdx = _staged.FindIndex(s => s.ProposedBy == target.ProposedBy && s.Entry == target.Entry);
+            if (curIdx < 0) return 0;
+            if (promote && !_canonical.Any(c => string.Equals(c.Content, target.Entry, StringComparison.Ordinal)))
+                _canonical.Add(new VectorEntry($"v_{_canonical.Count + 1}", target.Entry, target.ProposedBy, vec));
+            _staged.RemoveAt(curIdx);
+            PersistLocked();
+            return promote ? 1 : 0;
+        }
+    }
+
+    public int CurateMatchingStaged(string entry, string curator)
+    {
+        if (string.Equals(entry, "*", StringComparison.Ordinal)) return CurateStaged();
+        var vec = TryEmbed(entry);
+        lock (_lock)
+        {
+            var curIdx = _staged.FindIndex(s => string.Equals(s.Entry, entry, StringComparison.Ordinal));
+            var author = curIdx >= 0 ? _staged[curIdx].ProposedBy : curator;
+            if (!_canonical.Any(c => string.Equals(c.Content, entry, StringComparison.Ordinal)))
+                _canonical.Add(new VectorEntry($"v_{_canonical.Count + 1}", entry, author, vec));
+            if (curIdx >= 0) _staged.RemoveAt(curIdx);
+            PersistLocked();
+            return 1;
+        }
     }
 
     private float[]? TryEmbed(string text)

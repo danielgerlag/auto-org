@@ -80,11 +80,11 @@
       "patterns": [
         {
           "name": "keyword.control.aorg",
-          "match": "\\b(if|else|when|on|from|require|stash_until|emit|call|append|request_approval|escalate|decide|by|ensures|always|eventually|forall|implies|in|subset_of|on_timeout|on_hash|reason|keyed_by|thread_by|version|world_emit|deny|let|pub)\\b"
+          "match": "\\b(if|else|when|on|from|require|stash_until|emit|call|append|curate|request_approval|escalate|decide|by|ensures|always|eventually|forall|implies|in|subset_of|on_timeout|on_hash|reason|keyed_by|thread_by|version|world_emit|deny|let|pub)\\b"
         },
         {
           "name": "keyword.other.section.aorg",
-          "match": "\\b(state|harness|questions|bounds|model|max_turns|memory_groups|private_memory|tools|decisions|receives|emits|escalates_to|directive|effect|ops|classification|sla|approvers|vetoers|consult|maximize|table|utility|protocol)\\b"
+          "match": "\\b(state|harness|questions|bounds|model|max_turns|memory_groups|private_memory|tools|decisions|receives|emits|escalates_to|directive|effect|ops|classification|sla|approvers|vetoers|consult|maximize|table|utility|protocol|targets|evaluator|metric|step_size|require_approval)\\b"
         },
         {
           "name": "support.constant.mode.aorg",
@@ -96,7 +96,7 @@
       "patterns": [
         {
           "name": "support.function.builtin.aorg",
-          "match": "\\b(tunable|tier|decision_tier|noul|predicate|choice|score|box|linear|is_empty|non_empty|hash|classification)\\b"
+          "match": "\\b(tunable|frozen|tier|decision_tier|noul|predicate|choice|score|box|linear|is_empty|non_empty|hash|classification)\\b"
         }
       ]
     },

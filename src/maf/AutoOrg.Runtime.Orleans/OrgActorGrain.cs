@@ -301,6 +301,13 @@ public sealed class OrgActorGrain(
             OpOrMsgType = am.Entry,
             CorrelationId = correlationId
         },
+        CurateMemoryOutbox cm => new PendingOutboxItemDto
+        {
+            Kind = "curate_memory",
+            TargetOrTool = cm.MemoryName,
+            OpOrMsgType = cm.Entry,
+            CorrelationId = correlationId
+        },
         EscalateOutbox esc => new PendingOutboxItemDto
         {
             Kind = "escalate",

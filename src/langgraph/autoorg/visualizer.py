@@ -133,6 +133,8 @@ def build_topology(bundle: dict[str, Any], bindings: dict[str, Any] | None = Non
                     add_edge(a["name"], st["toolName"], st["opName"], "tool")
                 elif k == "append_memory":
                     add_edge(a["name"], st["memoryName"], "append", "memory")
+                elif k == "curate_memory":
+                    add_edge(a["name"], st["memoryName"], "curate", "memory")
                 elif k == "emit":
                     for tgt in st.get("targets") or []:
                         add_edge(a["name"], tgt, st["msgType"], "message")
@@ -481,7 +483,10 @@ class AutoOrgVisualizerServer:
                             self._json(404, {"error": f"Unknown memory store '{store_name}'"})
                             return
                         action = body.get("action", "promote")
-                        if action == "discard":
+                        idx = body.get("index")
+                        if isinstance(idx, int):
+                            count = parent.engine.memory.curate_staged_at_index(store_name, idx, promote=(action != "discard"))
+                        elif action == "discard":
                             b.clear_staged()
                             count = 0
                         else:

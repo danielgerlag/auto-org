@@ -129,6 +129,58 @@ public static class StaticAnalyzer
                 VerifyDecisionTable(dec, enums, diags);
         }
 
+        // 5. In-spec `curate <Memory>(...)` capability enforcement (`AORG021`)
+        var memGroupMap = spec.MemoryGroups.ToDictionary(g => g.Name, StringComparer.Ordinal);
+        foreach (var actor in spec.Actors)
+        {
+            foreach (var h in actor.Handlers)
+            {
+                foreach (var st in FlattenStmts(h.Body))
+                {
+                    if (st is CurateMemoryStmt cm)
+                    {
+                        bool hasCurate = actor.MemoryGroups.Any(gn =>
+                            memGroupMap.TryGetValue(gn, out var grp)
+                            && grp.Grants.TryGetValue(cm.MemoryName, out var modes)
+                            && modes.Contains("curate"));
+                        if (!hasCurate)
+                            diags.Add(new StaticDiagnostic("ERROR", "AORG021",
+                                $"Actor '{actor.Name}' executes 'curate {cm.MemoryName}(...)' without a 'curate' grant in its memory_groups."));
+                    }
+                }
+            }
+        }
+
+        // 6. Bounded `learn` loop anti-wireheading & tunable checks (`AORG018`-`AORG020`)
+        var declaredTunables = OrgBindingsLoader.ExtractTunableBounds(spec);
+        var memoryNames = spec.Memories.Select(m => m.Name).ToHashSet(StringComparer.Ordinal);
+        var roleNames = spec.Roles.Select(r => r.Name).ToHashSet(StringComparer.Ordinal);
+        foreach (var learn in spec.LearnLoops)
+        {
+            if (learn.Targets.Count == 0)
+                diags.Add(new StaticDiagnostic("ERROR", "AORG018",
+                    $"Learn loop '{learn.Name}' must declare at least one tunable target."));
+
+            foreach (var t in learn.Targets)
+            {
+                if (!declaredTunables.ContainsKey(t))
+                    diags.Add(new StaticDiagnostic("ERROR", "AORG018",
+                        $"Learn loop '{learn.Name}' target '{t}' is not a declared tunable(default, min..max) in '{spec.Name}'."));
+            }
+
+            if (!learn.EvaluatorIsFrozen || string.IsNullOrWhiteSpace(learn.FrozenEvaluatorPath) || memoryNames.Contains(learn.FrozenEvaluatorPath))
+                diags.Add(new StaticDiagnostic("ERROR", "AORG019",
+                    $"Learn loop '{learn.Name}' evaluator must use frozen(\"path\") and cannot reference writable org memory (anti-wireheading)."));
+
+            if (double.IsNaN(learn.StepSize) || learn.StepSize <= 0)
+                diags.Add(new StaticDiagnostic("ERROR", "AORG020",
+                    $"Learn loop '{learn.Name}' step_size must be > 0 (got {learn.StepSize})."));
+
+            if (!string.IsNullOrWhiteSpace(learn.RequireApprovalRole) && !roleNames.Contains(learn.RequireApprovalRole))
+                diags.Add(new StaticDiagnostic("ERROR", "AORG020",
+                    $"Learn loop '{learn.Name}' references undeclared approval role '{learn.RequireApprovalRole}'."));
+        }
+
         return diags;
     }
 

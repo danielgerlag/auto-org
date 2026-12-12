@@ -39,18 +39,16 @@ Goal: Make deploying a real department-sized `.aorg` service into cloud producti
 
 ---
 
-## Phase 2 — v1.2 Closed-Loop `learn` & Quarantine Curation (`Planned`)
+## Phase 2 — v1.2 Closed-Loop `learn` & Quarantine Curation (`Completed`)
 
 Goal: Close the safe self-improvement loop ("Plasticity Inside Proof") without sacrificing formal guarantees or risking wireheading.
 
-- [ ] **Quarantine Curation Workflow (`aorg curate`)**
-  - CLI + Visualizer inbox to inspect, diff, approve, or reject staged `propose` entries before promoting them to canonical `semantic`/`kv` memory.
-  - Optional reviewer-agent + human-role curation gate defined in `.aorg` itself.
-- [ ] **Bounded `learn` Loop Execution**
-  - Parse and execute declarative `learn` blocks that replay historical flight traces, evaluate counterfactual outcomes against a frozen evaluator, and propose new `[tunables]` values strictly inside proven `[min..max]` intervals.
-  - Automated `aorg diff` + regression verification gate before promoting an updated `bindings/aorg.prod.toml`.
-- [ ] **Canary & Shadow Evaluation Mode**
-  - Run a candidate `law_sha256` bundle or `tunable` profile in shadow mode alongside production traffic, comparing `judge`/`decision` divergence and outbox intents before cutover.
+- [x] **Quarantine Curation Workflow (`aorg curate` + in-spec `curate`)**
+  - Durable `.staged.json` quarantine sidecars across `.NET` and `Python` file-backed stores, in-spec `curate <Memory>(<entry>)` actor statement enforced by `AORG021`, `aorg curate` CLI (`--list` with closest-canonical diff preview, `--approve`, `--reject`), and per-entry Promote/Discard controls in both visualizers.
+- [x] **Bounded `learn` Loop Execution (`aorg learn` + `autoorg.optimize_tunables`)**
+  - Declarative `learn` blocks with anti-wireheading static rules (`AORG018`-`AORG020` requiring `frozen("...")` evaluators and valid tunables/roles), offline counterfactual replay strictly inside proven `[min..max]` intervals with zero LLM calls, and approval-gated `[tunables]` promotion (`--apply --approved-by <Role>`).
+- [x] **Canary & Shadow Evaluation Mode (`[shadow]` + `aorg shadow-report`)**
+  - Zero-side-effect shadow evaluation in both `OrgFabricEngine` (`.NET`) and `AutoOrgLangGraphEngine` (`Python`) reusing pre-commit `effectResults` (zero extra LLM/judge calls, zero shadow outbox execution), emitting `org.shadow` OpenTelemetry spans and cross-runtime divergence JSONL summarized by `aorg shadow-report`.
 
 ---
 

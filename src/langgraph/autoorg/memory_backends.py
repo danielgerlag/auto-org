@@ -73,38 +73,104 @@ class MemoryBackendBase:
     def clear_staged(self) -> None:
         raise NotImplementedError
 
+    def curate_staged_at_index(self, index: int, promote: bool) -> int:
+        staged = self.peek_staged()
+        if index < 0 or index >= len(staged):
+            return 0
+        author, entry = staged[index]
+        remaining = [item for i, item in enumerate(staged) if i != index]
+        if promote:
+            self.write_or_append(None, entry, author)
+        self.clear_staged()
+        for a, rem in remaining:
+            self.propose(rem, a)
+        return 1 if promote else 0
+
+    def curate_matching_staged(self, entry: str, curator: str) -> int:
+        if entry == "*":
+            return self.curate_staged()
+        staged = self.peek_staged()
+        for i, (_a, e) in enumerate(staged):
+            if e == entry:
+                return self.curate_staged_at_index(i, promote=True)
+        self.write_or_append(None, entry, curator)
+        return 1
+
 
 class InMemoryStoreBackend(MemoryBackendBase):
     def __init__(self, store_name: str, kind: str):
         self.store_name = store_name
         self.kind = kind
         self.backend_description = "in_memory"
+        self._lock = threading.RLock()
         self._canonical: list[str] = []
         self._staged: list[tuple[str, str]] = []
 
     def read_all(self) -> list[str]:
-        return list(self._canonical)
+        with self._lock:
+            return list(self._canonical)
 
     def write_or_append(self, key: str | None, content: str, author: str) -> None:
-        self._canonical.append(f"{key}: {content}" if key else content)
+        with self._lock:
+            self._canonical.append(f"{key}: {content}" if key else content)
 
     def propose(self, content: str, author: str) -> None:
-        self._staged.append((author, content))
+        with self._lock:
+            self._staged.append((author, content))
 
     def peek_staged(self) -> list[tuple[str, str]]:
-        return list(self._staged)
+        with self._lock:
+            return list(self._staged)
 
     def curate_staged(self, pred: Callable[[str], bool] | None = None) -> int:
-        promoted = 0
-        for _by, entry in self._staged:
-            if pred is None or pred(entry):
-                self._canonical.append(entry)
-                promoted += 1
-        self._staged.clear()
-        return promoted
+        with self._lock:
+            promoted = 0
+            for _by, entry in self._staged:
+                if pred is None or pred(entry):
+                    self._canonical.append(entry)
+                    promoted += 1
+            self._staged.clear()
+            return promoted
 
     def clear_staged(self) -> None:
-        self._staged.clear()
+        with self._lock:
+            self._staged.clear()
+
+    def curate_staged_at_index(self, index: int, promote: bool) -> int:
+        with self._lock:
+            if index < 0 or index >= len(self._staged):
+                return 0
+            _author, entry = self._staged[index]
+            if promote:
+                self._canonical.append(entry)
+            del self._staged[index]
+            return 1 if promote else 0
+
+    def curate_matching_staged(self, entry: str, curator: str) -> int:
+        if entry == "*":
+            return self.curate_staged()
+        with self._lock:
+            self._canonical.append(entry)
+            for i, (_a, e) in enumerate(self._staged):
+                if e == entry:
+                    del self._staged[i]
+                    break
+            return 1
+
+
+def _load_staged_sidecar(sidecar_path: Path) -> list[tuple[str, str]]:
+    if not sidecar_path.exists():
+        return []
+    raw = json.loads(sidecar_path.read_text(encoding="utf-8-sig"))
+    return [(str(item["ProposedBy"]), str(item["Entry"])) for item in raw]
+
+
+def _save_staged_sidecar(sidecar_path: Path, staged: list[tuple[str, str]]) -> None:
+    if not staged:
+        if sidecar_path.exists():
+            sidecar_path.unlink()
+        return
+    _atomic_write_text(sidecar_path, json.dumps([{"ProposedBy": a, "Entry": e} for a, e in staged], indent=2))
 
 
 class JsonFileKvMemoryBackend(MemoryBackendBase):
@@ -112,6 +178,7 @@ class JsonFileKvMemoryBackend(MemoryBackendBase):
         self.store_name = store_name
         self.kind = "Kv"
         self.file_path = file_path
+        self._staged_path = Path(f"{file_path}.staged.json")
         self.backend_description = f"json_kv ({file_path})"
         self._lock = threading.RLock()
         self._data: dict[str, dict[str, Any]] = {}
@@ -119,6 +186,7 @@ class JsonFileKvMemoryBackend(MemoryBackendBase):
         file_path.parent.mkdir(parents=True, exist_ok=True)
         if file_path.exists():
             self._data = json.loads(file_path.read_text(encoding="utf-8-sig"))
+        self._staged = _load_staged_sidecar(self._staged_path)
 
     def read_all(self) -> list[str]:
         with self._lock:
@@ -145,6 +213,7 @@ class JsonFileKvMemoryBackend(MemoryBackendBase):
     def propose(self, content: str, author: str) -> None:
         with self._lock:
             self._staged.append((author, content))
+            _save_staged_sidecar(self._staged_path, self._staged)
 
     def peek_staged(self) -> list[tuple[str, str]]:
         with self._lock:
@@ -158,11 +227,36 @@ class JsonFileKvMemoryBackend(MemoryBackendBase):
                     self.write_or_append(f"curated_{len(self._data) + 1}", entry, by)
                     n += 1
             self._staged.clear()
+            _save_staged_sidecar(self._staged_path, self._staged)
             return n
 
     def clear_staged(self) -> None:
         with self._lock:
             self._staged.clear()
+            _save_staged_sidecar(self._staged_path, self._staged)
+
+    def curate_staged_at_index(self, index: int, promote: bool) -> int:
+        with self._lock:
+            if index < 0 or index >= len(self._staged):
+                return 0
+            by, entry = self._staged[index]
+            if promote:
+                self.write_or_append(f"curated_{len(self._data) + 1}", entry, by)
+            del self._staged[index]
+            _save_staged_sidecar(self._staged_path, self._staged)
+            return 1 if promote else 0
+
+    def curate_matching_staged(self, entry: str, curator: str) -> int:
+        if entry == "*":
+            return self.curate_staged()
+        with self._lock:
+            idx = next((i for i, (_a, e) in enumerate(self._staged) if e == entry), -1)
+            author = self._staged[idx][0] if idx >= 0 else curator
+            self.write_or_append(f"curated_{len(self._data) + 1}", entry, author)
+            if idx >= 0:
+                del self._staged[idx]
+                _save_staged_sidecar(self._staged_path, self._staged)
+            return 1
 
     def _persist(self) -> None:
         _atomic_write_text(self.file_path, json.dumps(self._data, indent=2))
@@ -245,48 +339,83 @@ class ContentAddressedArtifactBackend(MemoryBackendBase):
         self.kind = "Artifact"
         self.dir_path = dir_path
         self.index_path = dir_path / "index.json"
+        self._staged_path = dir_path / "staged.json"
         self.backend_description = f"artifact_dir ({dir_path})"
+        self._lock = threading.RLock()
         self._index: list[dict[str, Any]] = []
         self._staged: list[tuple[str, str]] = []
         dir_path.mkdir(parents=True, exist_ok=True)
         if self.index_path.exists():
             self._index = json.loads(self.index_path.read_text(encoding="utf-8-sig"))
+        self._staged = _load_staged_sidecar(self._staged_path)
 
     def read_all(self) -> list[str]:
-        out = []
-        for m in self._index:
-            blob = self.dir_path / f"{m['Sha256']}.txt"
-            txt = blob.read_text(encoding="utf-8") if blob.exists() else ""
-            out.append(f"[{m['Name']}@{m['Sha256'][:8]}] {txt}")
-        return out
+        with self._lock:
+            out = []
+            for m in self._index:
+                blob = self.dir_path / f"{m['Sha256']}.txt"
+                txt = blob.read_text(encoding="utf-8") if blob.exists() else ""
+                out.append(f"[{m['Name']}@{m['Sha256'][:8]}] {txt}")
+            return out
 
     def write_or_append(self, key: str | None, content: str, author: str) -> None:
-        sha = hashlib.sha256(content.encode("utf-8")).hexdigest()
-        blob = self.dir_path / f"{sha}.txt"
-        if not blob.exists():
-            blob.write_text(content, encoding="utf-8")
-        name = key if key else f"doc_{len(self._index) + 1}"
-        if not any(m["Sha256"] == sha and m["Name"] == name for m in self._index):
-            self._index.append({"Name": name, "Sha256": sha, "Author": author, "CreatedAt": datetime.now(timezone.utc).isoformat()})
-            self.index_path.write_text(json.dumps(self._index, indent=2), encoding="utf-8")
+        with self._lock:
+            sha = hashlib.sha256(content.encode("utf-8")).hexdigest()
+            blob = self.dir_path / f"{sha}.txt"
+            if not blob.exists():
+                _atomic_write_text(blob, content)
+            name = key if key else f"doc_{len(self._index) + 1}"
+            if not any(m["Sha256"] == sha and m["Name"] == name for m in self._index):
+                self._index.append({"Name": name, "Sha256": sha, "Author": author, "CreatedAt": datetime.now(timezone.utc).isoformat()})
+                _atomic_write_text(self.index_path, json.dumps(self._index, indent=2))
 
     def propose(self, content: str, author: str) -> None:
-        self._staged.append((author, content))
+        with self._lock:
+            self._staged.append((author, content))
+            _save_staged_sidecar(self._staged_path, self._staged)
 
     def peek_staged(self) -> list[tuple[str, str]]:
-        return list(self._staged)
+        with self._lock:
+            return list(self._staged)
 
     def curate_staged(self, pred: Callable[[str], bool] | None = None) -> int:
-        n = 0
-        for by, entry in self._staged:
-            if pred is None or pred(entry):
-                self.write_or_append(f"curated_{len(self._index) + 1}", entry, by)
-                n += 1
-        self._staged.clear()
-        return n
+        with self._lock:
+            n = 0
+            for by, entry in self._staged:
+                if pred is None or pred(entry):
+                    self.write_or_append(f"curated_{len(self._index) + 1}", entry, by)
+                    n += 1
+            self._staged.clear()
+            _save_staged_sidecar(self._staged_path, self._staged)
+            return n
 
     def clear_staged(self) -> None:
-        self._staged.clear()
+        with self._lock:
+            self._staged.clear()
+            _save_staged_sidecar(self._staged_path, self._staged)
+
+    def curate_staged_at_index(self, index: int, promote: bool) -> int:
+        with self._lock:
+            if index < 0 or index >= len(self._staged):
+                return 0
+            by, entry = self._staged[index]
+            if promote:
+                self.write_or_append(f"curated_{len(self._index) + 1}", entry, by)
+            del self._staged[index]
+            _save_staged_sidecar(self._staged_path, self._staged)
+            return 1 if promote else 0
+
+    def curate_matching_staged(self, entry: str, curator: str) -> int:
+        if entry == "*":
+            return self.curate_staged()
+        with self._lock:
+            idx = next((i for i, (_a, e) in enumerate(self._staged) if e == entry), -1)
+            author = self._staged[idx][0] if idx >= 0 else curator
+            self.write_or_append(f"curated_{len(self._index) + 1}", entry, author)
+            if idx >= 0:
+                del self._staged[idx]
+                _save_staged_sidecar(self._staged_path, self._staged)
+            return 1
 
 
 class FoundrySemanticMemoryBackend(MemoryBackendBase):
@@ -295,6 +424,7 @@ class FoundrySemanticMemoryBackend(MemoryBackendBase):
         self.kind = "Semantic"
         self.file_path = file_path
         self._embed_fn = embed_fn
+        self._lock = threading.RLock()
         self.backend_description = f"foundry_embeddings ({deployment} -> {file_path})" if deployment else f"local_semantic ({file_path})"
         self._canonical: list[dict[str, Any]] = []
         self._staged: list[dict[str, str]] = []
@@ -331,16 +461,19 @@ class FoundrySemanticMemoryBackend(MemoryBackendBase):
         self._persist()
 
     def propose(self, content: str, author: str) -> None:
-        self._staged.append({"ProposedBy": author, "Entry": content})
-        self._persist()
+        with self._lock:
+            self._staged.append({"ProposedBy": author, "Entry": content})
+            self._persist()
 
     def peek_staged(self) -> list[tuple[str, str]]:
-        return [(s["ProposedBy"], s["Entry"]) for s in self._staged]
+        with self._lock:
+            return [(s["ProposedBy"], s["Entry"]) for s in self._staged]
 
     def curate_staged(self, pred: Callable[[str], bool] | None = None) -> int:
-        snap = list(self._staged)
-        self._staged.clear()
-        self._persist()
+        with self._lock:
+            snap = list(self._staged)
+            self._staged.clear()
+            self._persist()
         n = 0
         for s in snap:
             if pred is None or pred(s["Entry"]):
@@ -349,11 +482,52 @@ class FoundrySemanticMemoryBackend(MemoryBackendBase):
         return n
 
     def clear_staged(self) -> None:
-        self._staged.clear()
-        self._persist()
+        with self._lock:
+            self._staged.clear()
+            self._persist()
+
+    def curate_staged_at_index(self, index: int, promote: bool) -> int:
+        with self._lock:
+            if index < 0 or index >= len(self._staged):
+                return 0
+            target = dict(self._staged[index])
+        vec = self._embed_fn(target["Entry"]) if (promote and self._embed_fn) else None
+        with self._lock:
+            cur_idx = next((i for i, s in enumerate(self._staged) if s["ProposedBy"] == target["ProposedBy"] and s["Entry"] == target["Entry"]), -1)
+            if cur_idx < 0:
+                return 0
+            if promote and not any(c["Content"] == target["Entry"] for c in self._canonical):
+                self._canonical.append({
+                    "Id": f"v_{len(self._canonical) + 1}",
+                    "Content": target["Entry"],
+                    "Author": target["ProposedBy"],
+                    "Embedding": vec,
+                })
+            del self._staged[cur_idx]
+            self._persist()
+            return 1 if promote else 0
+
+    def curate_matching_staged(self, entry: str, curator: str) -> int:
+        if entry == "*":
+            return self.curate_staged()
+        vec = self._embed_fn(entry) if self._embed_fn else None
+        with self._lock:
+            cur_idx = next((i for i, s in enumerate(self._staged) if s["Entry"] == entry), -1)
+            author = self._staged[cur_idx]["ProposedBy"] if cur_idx >= 0 else curator
+            if not any(c["Content"] == entry for c in self._canonical):
+                self._canonical.append({
+                    "Id": f"v_{len(self._canonical) + 1}",
+                    "Content": entry,
+                    "Author": author,
+                    "Embedding": vec,
+                })
+            if cur_idx >= 0:
+                del self._staged[cur_idx]
+            self._persist()
+            return 1
 
     def _persist(self) -> None:
-        self.file_path.write_text(json.dumps({"Canonical": self._canonical, "Staged": self._staged}, indent=2), encoding="utf-8")
+        _atomic_write_text(self.file_path, json.dumps({"Canonical": self._canonical, "Staged": self._staged}, indent=2))
 
 
 class ScopedMemoryBroker:
@@ -446,6 +620,13 @@ class ScopedMemoryBroker:
     def append_direct(self, caller: str, group_names: list[str], store_name: str, content: str) -> None:
         self._assert_perm(caller, [{"groupName": g, "attenuatedPerms": None} for g in group_names], store_name, "append")
         self._shared[store_name].write_or_append(None, content, caller)
+
+    def curate_direct(self, caller: str, group_names: list[str], store_name: str, entry: str) -> int:
+        self._assert_perm(caller, [{"groupName": g, "attenuatedPerms": None} for g in group_names], store_name, "curate")
+        return self._shared[store_name].curate_matching_staged(entry, caller)
+
+    def curate_staged_at_index(self, store_name: str, index: int, promote: bool) -> int:
+        return self._shared[store_name].curate_staged_at_index(index, promote)
 
     def read_private(self, caller_agent: str, owner_agent: str, store_name: str) -> list[str]:
         if caller_agent != owner_agent:

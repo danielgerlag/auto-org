@@ -1,0 +1,430 @@
+using System.Diagnostics;
+using System.Text.Json;
+using AutoOrg.Cli;
+using AutoOrg.Core;
+using AutoOrg.Runtime.Foundry;
+using AutoOrg.Verify;
+using Xunit;
+
+namespace AutoOrg.Tests;
+
+public sealed class Phase2LearnCurateShadowTests
+{
+    private const string SpecWithLearnAndCurate = """
+        org PlasticityOrg version "1.2.0" {
+          msg ReviewReq(req_id: Id, score: Float)
+          msg CurateReq(req_id: Id, note: Str)
+          msg VerdictOut(req_id: Id, verdict: Str)
+
+          tool ActionApi {
+            effect: external_irreversible
+            op commit_auto(req_id: Id) -> Str
+          }
+
+          memory Playbook : kv { classification: Internal }
+          memory_group OpsGroup { Playbook: read | propose | curate }
+
+          decision RiskGate(score: Float) -> Str by table(first) {
+            when score >= tunable(0.80, 0.40..0.90) => "Escalate"
+            when true                               => "Auto"
+          }
+
+          role OpsLead { sla: 2h on_timeout -> default_reject }
+
+          actor GateActor keyed_by(req_id: Id) {
+            memory_groups: [OpsGroup]
+            state { done: Bool = false }
+
+            on r: ReviewReq from Client {
+              require !done
+              let v = decide RiskGate(r.score)
+              done = true
+              if v == "Auto" {
+                call ActionApi.commit_auto(req_id)
+              }
+              emit VerdictOut(req_id, v) -> External
+            }
+
+            on c: CurateReq from OpsLead {
+              curate Playbook(c.note)
+            }
+          }
+
+          learn TuneRiskGate {
+            targets: [RiskGate#0]
+            evaluator: frozen("eval/golden.jsonl")
+            metric: accuracy
+            step_size: 0.05
+            require_approval: OpsLead
+          }
+
+          verify SafetyProof {
+            bounds { Id: {"R1"} score: {0.2, 0.95} MaxMailboxes: {2} MaxAgentSteps: {1} }
+            world_emit Client : ReviewReq -> GateActor
+            invariant AlwaysFinishes: always forall g in GateActor: (g.done || !g.done)
+          }
+        }
+        """;
+
+    [Fact]
+    public void StaticAnalyzer_Enforces_AntiWireheading_And_Curate_Rules_AORG018_To_AORG021()
+    {
+        var goodSpec = AorgParser.Parse(SpecWithLearnAndCurate);
+        var goodDiags = StaticAnalyzer.Analyze(goodSpec);
+        Assert.DoesNotContain(goodDiags, d => d.Severity == "ERROR");
+        Assert.Single(goodSpec.LearnLoops);
+        Assert.Equal("TuneRiskGate", goodSpec.LearnLoops[0].Name);
+        Assert.True(goodSpec.LearnLoops[0].EvaluatorIsFrozen);
+
+        // Violation spec: unknown tunable (AORG018), non-frozen memory evaluator (AORG019),
+        // non-positive step_size + unknown role (AORG020), curate without curate grant (AORG021)
+        const string badSpecSrc = """
+            org BadPlasticity version "1.0.0" {
+              msg CurateReq(req_id: Id, note: Str)
+              memory Playbook : kv { classification: Internal }
+              memory_group ReadOnlyGroup { Playbook: read }
+              role OpsLead { sla: 2h on_timeout -> default_reject }
+
+              actor BadActor keyed_by(req_id: Id) {
+                memory_groups: [ReadOnlyGroup]
+                state { x: Int = 0 }
+                on c: CurateReq from OpsLead {
+                  curate Playbook(c.note)
+                }
+              }
+
+              learn BadLearn {
+                targets: [MissingDecision#0]
+                evaluator: Playbook
+                metric: accuracy
+                step_size: 0.0
+                require_approval: GhostRole
+              }
+            }
+            """;
+
+        var badSpec = AorgParser.Parse(badSpecSrc);
+        var diags = StaticAnalyzer.Analyze(badSpec);
+        Assert.Contains(diags, d => d.Code == "AORG018" && d.Severity == "ERROR");
+        Assert.Contains(diags, d => d.Code == "AORG019" && d.Severity == "ERROR");
+        Assert.Contains(diags, d => d.Code == "AORG020" && d.Severity == "ERROR");
+        Assert.Contains(diags, d => d.Code == "AORG021" && d.Severity == "ERROR");
+    }
+
+    [Fact]
+    public async Task InSpec_Curate_Statement_And_Aorg_Curate_Cli_Work_End_To_End()
+    {
+        var tmpDir = Path.Combine(Path.GetTempPath(), $"aorg-curate-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmpDir);
+        try
+        {
+            var specPath = Path.Combine(tmpDir, "org.aorg");
+            var bindingsPath = Path.Combine(tmpDir, "aorg.toml");
+            var memDir = Path.Combine(tmpDir, "mem");
+            File.WriteAllText(specPath, SpecWithLearnAndCurate);
+            File.WriteAllText(bindingsPath, $"""
+                [memories.Playbook]
+                backend = "json_kv"
+                path = "{memDir.Replace("\\", "/")}/playbook.json"
+                """);
+
+            var spec = AorgParser.ParseFile(specPath);
+            var verified = OrgModelChecker.Verify(spec, spec.Verifications[0]);
+            Assert.True(verified.Passed);
+            var bundle = OrgBundle.Build(spec, SpecWithLearnAndCurate, new ProofAttestation("dev_bfs", verified.Passed, verified.ExploredStates, verified.TransitionsExplored, ["AlwaysFinishes"], "test"));
+            var cfg = FoundryRuntimeConfig.FromBindingsFile(bindingsPath, spec);
+
+            var engine = new OrgFabricEngine(
+                bundle,
+                ProofPolicy.DevBfs,
+                cfg,
+                [new RecordingMockToolAdapter(spec.Tools[0])],
+                new AutoApproveHumanHandler());
+
+            // Seed canonical memory and stage two quarantine proposals
+            engine.Memory.SeedCanonical("Playbook", "retry_policy=exponential backoff 3x");
+            engine.Memory.Propose("Worker", [new MemoryGroupBinding("OpsGroup", null)], "Playbook", "retry_policy=exponential backoff 5x");
+            engine.Memory.Propose("Worker", [new MemoryGroupBinding("OpsGroup", null)], "Playbook", "timeout_sec=30");
+            Assert.Equal(2, engine.Memory.PeekStaged("Playbook").Count);
+
+            // 1. In-spec `curate Playbook(c.note)` promotes matching staged proposal directly!
+            await engine.SubmitExternalAsync("c1", "OpsLead", "GateActor", "CurateReq",
+                new Dictionary<string, object?> { ["req_id"] = "c1", ["note"] = "timeout_sec=30" });
+
+            Assert.Contains(engine.Memory.PeekCanonical("Playbook"), e => e.Contains("timeout_sec=30", StringComparison.Ordinal));
+            Assert.Single(engine.Memory.PeekStaged("Playbook"));
+
+            // 2. CLI `aorg curate --list` shows closest canonical diff preview for remaining proposal
+            var listOut = new StringWriter();
+            var listErr = new StringWriter();
+            int listRc = await AorgCliRunner.RunAsync(["curate", specPath, "--bindings", bindingsPath, "--list"], listOut, listErr);
+            Assert.Equal(0, listRc);
+            Assert.Contains("retry_policy=exponential backoff 5x", listOut.ToString());
+            Assert.Contains("closest canonical", listOut.ToString());
+
+            // 3. CLI `aorg curate --approve 0` promotes the remaining staged proposal
+            var appOut = new StringWriter();
+            int appRc = await AorgCliRunner.RunAsync(["curate", specPath, "--bindings", bindingsPath, "--store", "Playbook", "--approve", "0"], appOut, new StringWriter());
+            Assert.Equal(0, appRc);
+            Assert.Contains("Approved and promoted proposal [0]", appOut.ToString());
+
+            var reloadedBroker = new ScopedMemoryBroker(spec, cfg.MemoryBindings, cfg.BaseDirectory);
+            Assert.Empty(reloadedBroker.PeekStaged("Playbook"));
+            Assert.Contains(reloadedBroker.PeekCanonical("Playbook"), e => e.Contains("retry_policy=exponential backoff 5x", StringComparison.Ordinal));
+        }
+        finally
+        {
+            if (Directory.Exists(tmpDir)) Directory.Delete(tmpDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task Bounded_Learn_Loop_Optimizes_Within_Proven_Bounds_And_Enforces_Approval_Gate()
+    {
+        var tmpDir = Path.Combine(Path.GetTempPath(), $"aorg-learn-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmpDir);
+        try
+        {
+            var specPath = Path.Combine(tmpDir, "org.aorg");
+            var bindingsPath = Path.Combine(tmpDir, "aorg.toml");
+            var tracePath = Path.Combine(tmpDir, "flight.jsonl");
+            var labelsPath = Path.Combine(tmpDir, "golden.jsonl");
+            var outPath = Path.Combine(tmpDir, "candidate.toml");
+
+            File.WriteAllText(specPath, SpecWithLearnAndCurate);
+            File.WriteAllText(bindingsPath, """
+                [tunables]
+                "RiskGate#0" = 0.80
+                """);
+
+            // Baseline threshold 0.80 classifies 0.55 and 0.65 as "Auto", but frozen labels mark >= 0.55 as "Escalate".
+            // Proven bounds are [0.40..0.90], so optimizer should move RiskGate#0 down to ~0.50-0.55 for 100% accuracy!
+            var traces = new[]
+            {
+                new ReplayTraceRecord("e1", "r1", "Client", "GateActor", "ReviewReq", new() { ["req_id"] = "r1", ["score"] = 0.30 }),
+                new ReplayTraceRecord("e2", "r2", "Client", "GateActor", "ReviewReq", new() { ["req_id"] = "r2", ["score"] = 0.55 }),
+                new ReplayTraceRecord("e3", "r3", "Client", "GateActor", "ReviewReq", new() { ["req_id"] = "r3", ["score"] = 0.65 }),
+                new ReplayTraceRecord("e4", "r4", "Client", "GateActor", "ReviewReq", new() { ["req_id"] = "r4", ["score"] = 0.85 }),
+            };
+            File.WriteAllLines(tracePath, traces.Select(t => JsonSerializer.Serialize(t)));
+
+            var labels = new[]
+            {
+                new FrozenEvalLabel("r1", "Auto"),
+                new FrozenEvalLabel("r2", "Escalate"),
+                new FrozenEvalLabel("r3", "Escalate"),
+                new FrozenEvalLabel("r4", "Escalate"),
+            };
+            File.WriteAllLines(labelsPath, labels.Select(l => JsonSerializer.Serialize(l)));
+
+            // Run CLI without --approved-by first: --apply must fail closed because require_approval: OpsLead
+            var blockedOut = new StringWriter();
+            var blockedErr = new StringWriter();
+            int blockedRc = await AorgCliRunner.RunAsync(
+                ["learn", specPath, "--trace", tracePath, "--labels", labelsPath, "--bindings", bindingsPath, "--out", outPath, "--apply"],
+                blockedOut, blockedErr);
+            Assert.Equal(1, blockedRc);
+            Assert.Contains("OpsLead", blockedErr.ToString());
+
+            // Now apply with --approved-by OpsLead
+            var okOut = new StringWriter();
+            var okErr = new StringWriter();
+            int okRc = await AorgCliRunner.RunAsync(
+                ["learn", specPath, "--trace", tracePath, "--labels", labelsPath, "--bindings", bindingsPath, "--out", outPath, "--apply", "--approved-by", "OpsLead"],
+                okOut, okErr);
+            Assert.Equal(0, okRc);
+            Assert.Contains("Baseline score : 50.0%", okOut.ToString());
+            Assert.Contains("Candidate score: 100.0%", okOut.ToString());
+            Assert.Contains("Zero violations: True", okOut.ToString());
+
+            var promoted = OrgBindingsLoader.LoadFile(bindingsPath);
+            var spec = AorgParser.ParseFile(specPath);
+            OrgBindingsLoader.ValidateAgainstSpec(promoted, spec);
+            Assert.InRange(promoted.Tunables["RiskGate#0"], 0.40, 0.55);
+        }
+        finally
+        {
+            if (Directory.Exists(tmpDir)) Directory.Delete(tmpDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task ShadowMode_Reuses_Effects_Executes_Zero_Shadow_SideEffects_Emits_Otel_And_Report()
+    {
+        var tmpDir = Path.Combine(Path.GetTempPath(), $"aorg-shadow-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmpDir);
+        try
+        {
+            var spec = AorgParser.Parse(SpecWithLearnAndCurate);
+            var verified = OrgModelChecker.Verify(spec, spec.Verifications[0]);
+            var bundle = OrgBundle.Build(spec, SpecWithLearnAndCurate, new ProofAttestation("dev_bfs", verified.Passed, verified.ExploredStates, verified.TransitionsExplored, ["AlwaysFinishes"], "test"));
+
+            var candidateTunablesPath = Path.Combine(tmpDir, "candidate.toml");
+            var diffLogPath = Path.Combine(tmpDir, "shadow-diff.jsonl");
+            var bindingsPath = Path.Combine(tmpDir, "aorg.toml");
+            File.WriteAllText(candidateTunablesPath, """
+                [tunables]
+                "RiskGate#0" = 0.50
+                """);
+            File.WriteAllText(bindingsPath, $"""
+                [tunables]
+                "RiskGate#0" = 0.80
+
+                [shadow]
+                tunables_file = "{candidateTunablesPath.Replace("\\", "/")}"
+                divergence_log = "{diffLogPath.Replace("\\", "/")}"
+                sample_rate = 1.0
+                """);
+
+            var shadowSpans = new List<Activity>();
+            using var listener = new ActivityListener
+            {
+                ShouldListenTo = src => src.Name == OrgTelemetry.ActivitySourceName,
+                Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllData,
+                ActivityStopped = act => { if (act.DisplayName == "org.shadow") shadowSpans.Add(act); }
+            };
+            ActivitySource.AddActivityListener(listener);
+
+            var mockTool = new RecordingMockToolAdapter(spec.Tools[0]);
+            var cfg = FoundryRuntimeConfig.FromBindingsFile(bindingsPath, spec);
+            var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, cfg, [mockTool], new AutoApproveHumanHandler());
+
+            // Score 0.65: primary (0.80) => Auto + ActionApi.commit_auto; shadow (0.50) => Escalate (diverged!)
+            await engine.SubmitExternalAsync("s1", "Client", "GateActor", "ReviewReq",
+                new Dictionary<string, object?> { ["req_id"] = "s1", ["score"] = 0.65 });
+            // Score 0.30: both primary and shadow => Auto (no divergence; tool called once for primary, NEVER for shadow)
+            await engine.SubmitExternalAsync("s2", "Client", "GateActor", "ReviewReq",
+                new Dictionary<string, object?> { ["req_id"] = "s2", ["score"] = 0.30 });
+
+            // Tool must have been called ONLY twice (once per primary turn), NEVER for shadow!
+            Assert.Equal(2, mockTool.Calls.Count);
+            Assert.NotNull(engine.ShadowRunner);
+            Assert.Equal(2, engine.ShadowRunner!.Records.Count);
+            Assert.True(engine.ShadowRunner.Records[0].Diverged);
+            Assert.False(engine.ShadowRunner.Records[1].Diverged);
+
+            // Verify org.shadow OTel spans
+            Assert.Equal(2, shadowSpans.Count);
+            Assert.Contains(shadowSpans, a => Equals(a.GetTagItem("org.shadow.diverged"), true));
+            Assert.Contains(shadowSpans, a => Equals(a.GetTagItem("org.shadow.diverged"), false));
+
+            // Verify `aorg shadow-report` CLI summary
+            var repOut = new StringWriter();
+            int repRc = await AorgCliRunner.RunAsync(["shadow-report", diffLogPath], repOut, new StringWriter());
+            Assert.Equal(0, repRc);
+            Assert.Contains("Sampled turns : 2", repOut.ToString());
+            Assert.Contains("Diverged turns: 1 (50.0%)", repOut.ToString());
+            Assert.Contains("[DIVERGED] corr=s1", repOut.ToString());
+        }
+        finally
+        {
+            if (Directory.Exists(tmpDir)) Directory.Delete(tmpDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task ReviewRegressions_WideIntervalGrid_CommentSafeToml_LearnHashIntegrity_And_ShadowMissingEffect()
+    {
+        var tmpDir = Path.Combine(Path.GetTempPath(), $"aorg-p2reg-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmpDir);
+        try
+        {
+            // 1. Wide interval [100..2000] with fine step_size 0.05 must scale uniformly to reach optimum at ~1500
+            const string wideSpecSrc = """
+                org WideOrg version "1.0.0" {
+                  msg Check(id: Id, amt: Float)
+                  msg Out(id: Id, verdict: Str)
+                  role Lead { sla: 1h on_timeout -> default_reject }
+                  decision LimitGate(amt: Float) -> Str by table(first) {
+                    when amt >= tunable(200, 100..2000) => "Escalate"
+                    when true                           => "Auto"
+                  }
+                  actor A keyed_by(id: Id) {
+                    state { done: Bool = false }
+                    on c: Check from Client {
+                      let v = decide LimitGate(c.amt)
+                      done = true
+                      emit Out(id, v) -> External
+                    }
+                  }
+                  learn TuneLimit {
+                    targets: [LimitGate#0]
+                    evaluator: frozen("eval.jsonl")
+                    metric: accuracy
+                    step_size: 0.05
+                    require_approval: Lead
+                  }
+                }
+                """;
+            var specPath = Path.Combine(tmpDir, "wide.aorg");
+            var bindingsPath = Path.Combine(tmpDir, "aorg.toml");
+            var tracePath = Path.Combine(tmpDir, "trace.jsonl");
+            var labelsPath = Path.Combine(tmpDir, "eval.jsonl");
+            File.WriteAllText(specPath, wideSpecSrc);
+            // Comment mentioning [tunables] BEFORE the real [tunables] table must NOT corrupt TOML
+            File.WriteAllText(bindingsPath, """
+                # Do not edit [tunables] manually
+                [foundry]
+                endpoint = "https://example.invalid"
+
+                [tunables]
+                "LimitGate#0" = 200
+                """);
+            File.WriteAllLines(tracePath, new[]
+            {
+                JsonSerializer.Serialize(new ReplayTraceRecord("e1", "c1", "Client", "A", "Check", new() { ["id"] = "c1", ["amt"] = 1200.0 })),
+                JsonSerializer.Serialize(new ReplayTraceRecord("e2", "c2", "Client", "A", "Check", new() { ["id"] = "c2", ["amt"] = 1800.0 })),
+            });
+            File.WriteAllLines(labelsPath, new[]
+            {
+                JsonSerializer.Serialize(new FrozenEvalLabel("c1", "Auto")),
+                JsonSerializer.Serialize(new FrozenEvalLabel("c2", "Escalate")),
+            });
+
+            var outBuf = new StringWriter();
+            var errBuf = new StringWriter();
+            int rc = await AorgCliRunner.RunAsync(
+                ["learn", specPath, "--trace", tracePath, "--labels", labelsPath, "--bindings", bindingsPath, "--apply", "--approved-by", "Lead"],
+                outBuf, errBuf);
+            Assert.Equal(0, rc);
+            var reloaded = OrgBindingsLoader.LoadFile(bindingsPath);
+            Assert.Equal("https://example.invalid", reloaded.Endpoint);
+            Assert.InRange(reloaded.Tunables["LimitGate#0"], 1201.0, 1800.0);
+
+            // 2. OrgBundle.LawSha256 must cover LearnLoops so tampering with learnDecls fails VerifyIntegrity
+            var spec = AorgParser.ParseFile(specPath);
+            var bundle = OrgBundle.Build(spec, wideSpecSrc, new ProofAttestation("dev_bfs", true, 1, 1, [], "test"));
+            var tamperedJson = bundle.ToManifestJson().Replace("\"requireApprovalRole\": \"Lead\"", "\"requireApprovalRole\": null");
+            Assert.Throws<OrgBundleIntegrityException>(() => OrgBundle.FromManifestJson(tamperedJson, ProofPolicy.DevBfs));
+
+            // 3. Shadow runner reports SHADOW_MISSING_EFFECT instead of silently passing null when candidate needs an extra pre-commit effect
+            const string extraEffectSpecSrc = """
+                org ExtraEff version "1.0.0" {
+                  msg Check(id: Id, amt: Float)
+                  tool ProbeApi { effect: read_only op score(id: Id) -> Float }
+                  actor A keyed_by(id: Id) {
+                    state { done: Bool = false }
+                    on c: Check from Client {
+                      let s = call ProbeApi.score(id)
+                      done = true
+                    }
+                  }
+                }
+                """;
+            var extraSpec = AorgParser.Parse(extraEffectSpecSrc);
+            var extraBundle = OrgBundle.Build(extraSpec, extraEffectSpecSrc, new ProofAttestation("dev_bfs", true, 1, 1, [], "test"));
+            var extraBundlePath = Path.Combine(tmpDir, "extra.orgir.json");
+            File.WriteAllText(extraBundlePath, extraBundle.ToManifestJson());
+            var runner = new ShadowEvaluationRunner(bundle, new ShadowBindingEntry(extraBundlePath, null, null, 1.0), tmpDir, ProofPolicy.DevBfs);
+            var env = new OrgEnvelope("e1", "c1", "Client", "A", "Check", new Dictionary<string, object?> { ["id"] = "c1", ["amt"] = 100.0 });
+            var rec = runner.EvaluateTurn(bundle.LawSha256, "A", "c1", ActorInstanceState.CreateInitial(spec.Actors[0]), env, [], new Committed(ActorInstanceState.CreateInitial(spec.Actors[0]), [], [], []));
+            Assert.NotNull(rec);
+            Assert.True(rec!.Diverged);
+            Assert.Equal(nameof(ContractViolation), rec.ShadowOutcome);
+        }
+        finally
+        {
+            if (Directory.Exists(tmpDir)) Directory.Delete(tmpDir, recursive: true);
+        }
+    }
+}

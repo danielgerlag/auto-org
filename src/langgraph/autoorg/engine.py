@@ -116,6 +116,13 @@ class AutoOrgLangGraphEngine:
         else:
             self.replay_recorder = None
 
+        shadow_cfg = self.bindings.get("shadow") or {}
+        if shadow_cfg.get("bundle") or shadow_cfg.get("tunables_file"):
+            from .shadow import ShadowEvaluationRunner
+            self.shadow_runner: Any = ShadowEvaluationRunner(bundle, shadow_cfg, base_dir, self.telemetry)
+        else:
+            self.shadow_runner = None
+
         self.kernel = PythonOrgStepKernel(bundle, self.tunable_overrides or None)
         self.tools = build_declarative_tools(self.bindings, base_dir=base_dir)
         if tools:
@@ -249,6 +256,9 @@ class AutoOrgLangGraphEngine:
             elif ob["kind"] == "append_memory":
                 self.memory.append_direct(target, actor["memoryGroups"], ob["memory"], ob["entry"])
                 self._record_flight(corr_id, f"Memory:{ob['memory']}", "MEMORY_APPEND", ob["entry"])
+            elif ob["kind"] == "curate_memory":
+                promoted = self.memory.curate_direct(target, actor["memoryGroups"], ob["memory"], ob["entry"])
+                self._record_flight(corr_id, f"Memory:{ob['memory']}", "MEMORY_CURATED", f"promoted={promoted} entry={ob['entry']}")
             elif ob["kind"] == "emit":
                 queue.append({
                     "envelope_id": f"lg_act_{corr_id}_{uuid.uuid4().hex[:8]}",
@@ -433,6 +443,7 @@ class AutoOrgLangGraphEngine:
                             st = self._deserialize_actor_state(actor_snapshots[snap_key])
                         if st is None:
                             st = self.kernel.create_initial_state(target)
+                        pre_turn_snapshot = st.clone() if self.shadow_runner is not None else None
 
                         env = OrgEnvelope(
                             envelope_id=raw["envelope_id"],
@@ -477,6 +488,18 @@ class AutoOrgLangGraphEngine:
                             self.replay_recorder.record_actor_turn(
                                 raw["envelope_id"], corr_id, raw["sender"], target, raw["msg_type"], raw["payload"], effect_results
                             )
+                        if self.shadow_runner is not None and pre_turn_snapshot is not None:
+                            srec = self.shadow_runner.evaluate_turn(
+                                str(self.bundle.get("lawSha256", "")),
+                                target,
+                                ekey,
+                                pre_turn_snapshot,
+                                env,
+                                effect_results,
+                                step,
+                            )
+                            if srec is not None and srec["Diverged"]:
+                                self._record_flight(corr_id, f"Shadow:{target}[{ekey}]", "SHADOW_DIVERGED", f"primary={srec['PrimaryOutcome']} shadow={srec['ShadowOutcome']}")
 
                         if step["outcome"] == "committed":
                             # Phase 2A: persist committed state + pending outbox BEFORE flushing effects

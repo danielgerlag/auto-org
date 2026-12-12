@@ -205,6 +205,8 @@ public sealed class JsonDirActorStateStore : IActorStateStore
             "escalate", null, esc.RoleName, esc.Reason, null),
         AppendMemoryOutbox am => new PersistedOutboxDto(
             "append_memory", null, am.MemoryName, am.Entry, null),
+        CurateMemoryOutbox cm => new PersistedOutboxDto(
+            "curate_memory", null, cm.MemoryName, cm.Entry, null),
         _ => throw new NotSupportedException($"Unsupported OutboxEffect '{eff.GetType().Name}'")
     };
 
@@ -222,6 +224,7 @@ public sealed class JsonDirActorStateStore : IActorStateStore
         "request_approval" => new RequestApprovalOutbox(dto.TargetOrTool, dto.OpOrDetail),
         "escalate" => new EscalateOutbox(dto.TargetOrTool, dto.OpOrDetail),
         "append_memory" => new AppendMemoryOutbox(dto.TargetOrTool, dto.OpOrDetail),
+        "curate_memory" => new CurateMemoryOutbox(dto.TargetOrTool, dto.OpOrDetail),
         _ => null
     };
 
@@ -472,6 +475,14 @@ public static class ActorStateCodec
             OpOrDetail = am.Entry,
             Args = (Dictionary<string, JsonElement>?)null
         },
+        CurateMemoryOutbox cm => new
+        {
+            Kind = "curate_memory",
+            IdempotencyKey = (string?)null,
+            TargetOrTool = cm.MemoryName,
+            OpOrDetail = cm.Entry,
+            Args = (Dictionary<string, JsonElement>?)null
+        },
         _ => throw new NotSupportedException($"Unsupported OutboxEffect '{eff.GetType().Name}'")
     };
 
@@ -491,6 +502,7 @@ public static class ActorStateCodec
                 "request_approval" => new RequestApprovalOutbox(tgt, op),
                 "escalate" => new EscalateOutbox(tgt, op),
                 "append_memory" => new AppendMemoryOutbox(tgt, op),
+                "curate_memory" => new CurateMemoryOutbox(tgt, op),
                 _ => null
             };
         }
@@ -514,6 +526,9 @@ public static class ActorStateCodec
                 GetStringEither(el, "Role", "role"),
                 GetStringEither(el, "Reason", "reason")),
             "append_memory" => new AppendMemoryOutbox(
+                GetStringEither(el, "Memory", "memory"),
+                GetStringEither(el, "Entry", "entry")),
+            "curate_memory" => new CurateMemoryOutbox(
                 GetStringEither(el, "Memory", "memory"),
                 GetStringEither(el, "Entry", "entry")),
             _ => null

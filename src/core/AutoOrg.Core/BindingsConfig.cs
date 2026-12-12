@@ -33,6 +33,11 @@ public sealed record TelemetryBindingEntry(
     string? OtlpEndpoint = null,
     string? ServiceName = null,
     string? ReplayLogPath = null);
+public sealed record ShadowBindingEntry(
+    string? BundlePath = null,
+    string? TunablesFile = null,
+    string? DivergenceLogPath = null,
+    double SampleRate = 1.0);
 public sealed record CompactionBindingEntry(
     string Strategy = "none",          // "none" | "sliding_window" | "summarize"
     int TriggerTokens = 60_000,
@@ -71,7 +76,8 @@ public sealed record OrgBindingsConfig(
     IReadOnlyDictionary<string, CompactionBindingEntry>? AgentCompactions = null,
     ActorStoreBindingEntry? Actors = null,
     CheckpointerBindingEntry? Checkpointer = null,
-    TelemetryBindingEntry? Telemetry = null)
+    TelemetryBindingEntry? Telemetry = null,
+    ShadowBindingEntry? Shadow = null)
 {
     public IReadOnlyDictionary<string, MemoryBindingEntry> MemoryBindings =>
         Memories ?? new Dictionary<string, MemoryBindingEntry>(StringComparer.Ordinal);
@@ -106,6 +112,7 @@ public static class OrgBindingsLoader
         ActorStoreBindingEntry? actorBinding = null;
         CheckpointerBindingEntry? checkpointerBinding = null;
         TelemetryBindingEntry? telemetryBinding = null;
+        ShadowBindingEntry? shadowBinding = null;
         CompactionBindingEntry? threadCompaction = null;
         CopilotBindingEntry? copilotBinding = null;
         var tunables = new Dictionary<string, double>(StringComparer.Ordinal);
@@ -224,6 +231,19 @@ public static class OrgBindingsLoader
                     ServiceName: currentProps.GetValueOrDefault("service_name"),
                     ReplayLogPath: currentProps.GetValueOrDefault("replay_log"));
             }
+            else if (section == "shadow")
+            {
+                double rate = currentProps.TryGetValue("sample_rate", out var rs)
+                    ? double.Parse(rs, CultureInfo.InvariantCulture)
+                    : 1.0;
+                if (double.IsNaN(rate) || rate < 0.0 || rate > 1.0)
+                    throw new OrgBindingsValidationException($"[shadow].sample_rate must be in [0.0, 1.0] (got {rate}).");
+                shadowBinding = new ShadowBindingEntry(
+                    BundlePath: currentProps.GetValueOrDefault("bundle"),
+                    TunablesFile: currentProps.GetValueOrDefault("tunables_file"),
+                    DivergenceLogPath: currentProps.GetValueOrDefault("divergence_log"),
+                    SampleRate: rate);
+            }
             else if (section == "threads.compaction")
             {
                 threadCompaction = ParseCompactionProps(currentProps, section);
@@ -280,7 +300,7 @@ public static class OrgBindingsLoader
             endpoint, modelTiers, decisionTiers, tunables, memoryBindings, threadBinding,
             toolBindings, skillBindings, copilotBinding, threadCompaction,
             agentCompactions.Count > 0 ? agentCompactions : null,
-            actorBinding, checkpointerBinding, telemetryBinding);
+            actorBinding, checkpointerBinding, telemetryBinding, shadowBinding);
     }
 
     private static string ExpandEnvVars(string value)

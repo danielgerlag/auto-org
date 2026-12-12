@@ -30,6 +30,9 @@ public static class AorgCliRunner
                 "diff" => await CmdDiffAsync(rest, stdout, stderr),
                 "conformance" => await CmdConformanceAsync(rest, stdout, stderr),
                 "replay" => await CmdReplayAsync(rest, stdout, stderr),
+                "curate" => await CmdCurateAsync(rest, stdout, stderr),
+                "learn" => await CmdLearnAsync(rest, stdout, stderr),
+                "shadow-report" => await CmdShadowReportAsync(rest, stdout, stderr),
                 "init" => await CmdInitAsync(rest, stdout, stderr),
                 "run" => await CmdRunAsync(rest, stdout, stderr, ct),
                 "viz" => await CmdVizAsync(rest, stdout, stderr, ct),
@@ -84,6 +87,15 @@ public static class AorgCliRunner
 
               aorg replay <bundle.orgir.json> <trace.json>
                   Deterministically replay recorded envelopes through OrgStepKernel and verify invariants.
+
+              aorg curate <spec.aorg> [--bindings <aorg.dev.toml>] [--store <MemName>] [--list | --approve <idx|all> | --reject <idx|all>]
+                  Inspect quarantine-staged memory proposals with canonical diff preview and promote or reject entries.
+
+              aorg learn <spec.aorg> --trace <flight.jsonl> --labels <eval.jsonl> [--learn <Name>] [--bindings <toml>] [--out <candidate.toml>] [--apply] [--approved-by <Role>]
+                  Run bounded counterfactual replay optimization strictly inside proven tunable [min..max] intervals against a frozen evaluator.
+
+              aorg shadow-report <shadow-diff.jsonl> [--json]
+                  Summarize primary vs shadow turn divergences, decision deltas, and outbox intent diffs.
 
               aorg run <spec.aorg> [--bindings <aorg.dev.toml>] [--tools-assembly <path.dll>] [--opt k=v] [--mock-tools] [--auto-approve]
                   Execute scenarios for any .aorg spec in the terminal (via real Plane 3 tool plugin or --mock-tools).
@@ -771,6 +783,367 @@ public static class AorgCliRunner
         var server = new AorgLspServer(Console.OpenStandardInput(), Console.OpenStandardOutput());
         await server.RunAsync(ct).ConfigureAwait(false);
         return 0;
+    }
+
+    private static Task<int> CmdCurateAsync(string[] args, TextWriter stdout, TextWriter stderr)
+    {
+        if (args.Length < 1)
+        {
+            stderr.WriteLine("Usage: aorg curate <spec.aorg> [--bindings <toml>] [--store <MemName>] [--list | --approve <idx|all> | --reject <idx|all>]");
+            return Task.FromResult(1);
+        }
+
+        var specPath = args[0];
+        var bindingsPath = GetOption(args, "--bindings");
+        var storeFilter = GetOption(args, "--store");
+        var approveArg = GetOption(args, "--approve");
+        var rejectArg = GetOption(args, "--reject");
+
+        var spec = AorgParser.ParseFile(specPath);
+        var config = BuildRuntimeConfig(spec, bindingsPath);
+        var broker = new ScopedMemoryBroker(spec, config.MemoryBindings, config.BaseDirectory);
+
+        var stores = storeFilter is not null
+            ? spec.Memories.Where(m => string.Equals(m.Name, storeFilter, StringComparison.Ordinal)).ToList()
+            : spec.Memories.ToList();
+        if (stores.Count == 0)
+        {
+            stderr.WriteLine($"Memory store '{storeFilter}' not found in `{spec.Name}`.");
+            return Task.FromResult(1);
+        }
+
+        if (approveArg is not null || rejectArg is not null)
+        {
+            if (storeFilter is null && stores.Count > 1)
+            {
+                stderr.WriteLine("Specify --store <MemName> when using --approve or --reject on a spec with multiple memories.");
+                return Task.FromResult(1);
+            }
+            var targetStore = stores[0].Name;
+            bool isApprove = approveArg is not null;
+            var sel = (approveArg ?? rejectArg)!.Trim();
+            if (string.Equals(sel, "all", StringComparison.OrdinalIgnoreCase))
+            {
+                if (isApprove)
+                {
+                    int n = broker.CurateStagedProposals("CliCurator", targetStore);
+                    stdout.WriteLine($"Approved and promoted {n} staged proposal(s) into `{targetStore}`.");
+                }
+                else
+                {
+                    int n = broker.PeekStaged(targetStore).Count;
+                    broker.ClearStaged(targetStore);
+                    stdout.WriteLine($"Rejected and discarded {n} staged proposal(s) from `{targetStore}`.");
+                }
+                return Task.FromResult(0);
+            }
+            if (!int.TryParse(sel, out var idx))
+            {
+                stderr.WriteLine($"Invalid index '{sel}'. Use a 0-based integer index or 'all'.");
+                return Task.FromResult(1);
+            }
+            var countBefore = broker.PeekStaged(targetStore).Count;
+            if (idx < 0 || idx >= countBefore)
+            {
+                stderr.WriteLine($"Index {idx} out of range (staged count: {countBefore}).");
+                return Task.FromResult(1);
+            }
+            broker.CurateStagedAtIndex("CliCurator", targetStore, idx, isApprove);
+            stdout.WriteLine(isApprove
+                ? $"Approved and promoted proposal [{idx}] into `{targetStore}`."
+                : $"Rejected and discarded proposal [{idx}] from `{targetStore}`.");
+            return Task.FromResult(0);
+        }
+
+        int totalStaged = 0;
+        foreach (var mem in stores)
+        {
+            var staged = broker.PeekStaged(mem.Name);
+            var canonical = broker.PeekCanonical(mem.Name);
+            stdout.WriteLine($"Memory `{mem.Name}` ({mem.Kind}, {mem.Classification}): {canonical.Count} canonical, {staged.Count} staged");
+            for (int i = 0; i < staged.Count; i++)
+            {
+                var (author, entry) = staged[i];
+                totalStaged++;
+                stdout.WriteLine($"  [{i}] author={author}");
+                stdout.WriteLine($"      + {entry}");
+                var closest = FindClosestCanonical(entry, canonical);
+                if (closest is not null)
+                    stdout.WriteLine($"      ~ closest canonical ({closest.Value.Score:P0} overlap): {closest.Value.Entry}");
+            }
+        }
+        if (totalStaged == 0)
+            stdout.WriteLine("No staged quarantine proposals pending.");
+        return Task.FromResult(0);
+    }
+
+    private static (string Entry, double Score)? FindClosestCanonical(string proposal, IReadOnlyList<string> canonical)
+    {
+        if (canonical.Count == 0) return null;
+        var pTokens = proposal.ToLowerInvariant().Split([' ', '\t', '\r', '\n', ',', '.', ';', ':', '(', ')'], StringSplitOptions.RemoveEmptyEntries).ToHashSet();
+        if (pTokens.Count == 0) return null;
+        string? best = null;
+        double bestScore = 0.0;
+        foreach (var c in canonical)
+        {
+            var cTokens = c.ToLowerInvariant().Split([' ', '\t', '\r', '\n', ',', '.', ';', ':', '(', ')'], StringSplitOptions.RemoveEmptyEntries).ToHashSet();
+            if (cTokens.Count == 0) continue;
+            int inter = pTokens.Intersect(cTokens).Count();
+            double jaccard = (double)inter / pTokens.Union(cTokens).Count();
+            if (jaccard > bestScore)
+            {
+                bestScore = jaccard;
+                best = c;
+            }
+        }
+        return best is not null && bestScore >= 0.15 ? (best, bestScore) : null;
+    }
+
+    private static Task<int> CmdLearnAsync(string[] args, TextWriter stdout, TextWriter stderr)
+    {
+        if (args.Length < 1)
+        {
+            stderr.WriteLine("Usage: aorg learn <spec.aorg> --trace <flight.jsonl> --labels <eval.jsonl> [--learn <Name>] [--bindings <toml>] [--out <candidate.toml>] [--apply] [--approved-by <Role>]");
+            return Task.FromResult(1);
+        }
+
+        var specPath = args[0];
+        var tracePath = GetOption(args, "--trace");
+        var labelsPath = GetOption(args, "--labels");
+        var learnName = GetOption(args, "--learn");
+        var bindingsPath = GetOption(args, "--bindings");
+        var outPath = GetOption(args, "--out");
+        var apply = args.Contains("--apply", StringComparer.Ordinal);
+        var approvedBy = GetOption(args, "--approved-by");
+
+        var spec = AorgParser.ParseFile(specPath);
+        var diags = StaticAnalyzer.Analyze(spec);
+        var errs = diags.Where(d => string.Equals(d.Severity, "error", StringComparison.OrdinalIgnoreCase)).ToList();
+        if (errs.Count > 0)
+        {
+            foreach (var e in errs) stderr.WriteLine($"error {e.Code}: {e.Message}");
+            return Task.FromResult(1);
+        }
+        var intervalChecks = DecisionIntervalProver.VerifyAll(spec);
+        var failedIntervals = intervalChecks.Where(r => !r.Proved).ToList();
+        if (failedIntervals.Count > 0)
+        {
+            foreach (var fi in failedIntervals) stderr.WriteLine($"error INTERVAL_PROOF: {fi.DecisionName}.{fi.PropertyName}: {fi.Counterexample}");
+            return Task.FromResult(1);
+        }
+
+        var learnDecl = learnName is not null
+            ? spec.LearnLoops.FirstOrDefault(l => string.Equals(l.Name, learnName, StringComparison.Ordinal))
+            : spec.LearnLoops.FirstOrDefault();
+        if (learnName is not null && learnDecl is null)
+        {
+            stderr.WriteLine($"Learn block '{learnName}' not found in `{spec.Name}`.");
+            return Task.FromResult(1);
+        }
+
+        if (string.IsNullOrWhiteSpace(tracePath))
+        {
+            stderr.WriteLine("Missing required --trace <flight.jsonl>.");
+            return Task.FromResult(1);
+        }
+        var effectiveLabels = labelsPath ?? learnDecl?.FrozenEvaluatorPath;
+        if (string.IsNullOrWhiteSpace(effectiveLabels))
+        {
+            stderr.WriteLine("Missing required --labels <eval.jsonl> (or declare `evaluator: frozen(\"...\")` in a `learn` block).");
+            return Task.FromResult(1);
+        }
+        if (!Path.IsPathRooted(effectiveLabels) && !File.Exists(effectiveLabels))
+        {
+            var relToSpec = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(Path.GetFullPath(specPath))!, effectiveLabels));
+            if (File.Exists(relToSpec)) effectiveLabels = relToSpec;
+        }
+
+        IReadOnlyDictionary<string, double>? baselineOverrides = null;
+        if (bindingsPath is not null)
+        {
+            var cfg = OrgBindingsLoader.LoadFile(bindingsPath);
+            OrgBindingsLoader.ValidateAgainstSpec(cfg, spec);
+            baselineOverrides = cfg.Tunables;
+        }
+
+        var traces = LearnLoopEngine.LoadTraces(tracePath);
+        var labels = LearnLoopEngine.LoadFrozenLabels(effectiveLabels);
+        var report = LearnLoopEngine.Optimize(spec, traces, labels, baselineOverrides, learnDecl);
+
+        // Validate candidate tunables strictly against `.aorg` proven intervals
+        var candidateToml = LearnLoopEngine.RenderTunablesToml(report.CandidateTunables);
+        var parsedCandidate = OrgBindingsLoader.Parse(candidateToml);
+        OrgBindingsLoader.ValidateAgainstSpec(parsedCandidate, spec);
+
+        stdout.WriteLine($"Learn `{report.LearnName}` on `{spec.Name}` ({traces.Count} trace turn(s), {report.TotalLabeled} frozen label(s))");
+        stdout.WriteLine($"  Baseline score : {report.BaselineScore:P1} ({report.BaselineMatches}/{report.TotalLabeled})");
+        stdout.WriteLine($"  Candidate score: {report.CandidateScore:P1} ({report.CandidateMatches}/{report.TotalLabeled})");
+        stdout.WriteLine($"  Zero violations: {report.ZeroContractViolations}");
+        stdout.WriteLine("  Tunables:");
+        foreach (var (k, v) in report.CandidateTunables.OrderBy(kv => kv.Key, StringComparer.Ordinal))
+        {
+            var bv = report.BaselineTunables.GetValueOrDefault(k);
+            var delta = Math.Abs(v - bv) > 1e-9 ? $" (was {bv:0.####})" : " (unchanged)";
+            stdout.WriteLine($"    {k} = {v:0.####}{delta}");
+        }
+        if (report.Diffs.Count > 0)
+        {
+            stdout.WriteLine($"  Counterfactual diffs ({report.Diffs.Count}):");
+            foreach (var d in report.Diffs)
+                stdout.WriteLine($"    [{d.CorrelationId}] expected={d.Expected} baseline={d.BaselineActual} -> candidate={d.CandidateActual}");
+        }
+
+        if (!report.ZeroContractViolations)
+        {
+            stderr.WriteLine("Refusing to write or promote candidate [tunables] because counterfactual replay detected contract violations.");
+            return Task.FromResult(1);
+        }
+
+        if (!string.IsNullOrWhiteSpace(outPath))
+        {
+            var fullOut = Path.GetFullPath(outPath);
+            Directory.CreateDirectory(Path.GetDirectoryName(fullOut)!);
+            WriteFileAtomic(fullOut, candidateToml);
+            stdout.WriteLine($"Wrote candidate [tunables] TOML to {outPath}");
+        }
+
+        if (apply)
+        {
+            if (bindingsPath is null)
+            {
+                stderr.WriteLine("--apply requires --bindings <aorg.toml>.");
+                return Task.FromResult(1);
+            }
+            if (learnDecl?.RequireApprovalRole is not null
+                && !string.Equals(approvedBy, learnDecl.RequireApprovalRole, StringComparison.Ordinal))
+            {
+                stderr.WriteLine($"Promotion requires human approval from role `{learnDecl.RequireApprovalRole}`. Pass --approved-by {learnDecl.RequireApprovalRole} after review.");
+                return Task.FromResult(1);
+            }
+            var orig = File.ReadAllText(bindingsPath);
+            var updated = ReplaceTunablesSection(orig, candidateToml);
+            WriteFileAtomic(Path.GetFullPath(bindingsPath), updated);
+            stdout.WriteLine($"Applied bounded [tunables] promotion to {bindingsPath}");
+        }
+
+        return Task.FromResult(0);
+    }
+
+    private static string ReplaceTunablesSection(string origToml, string candidateSectionToml)
+    {
+        var lines = origToml.Replace("\r\n", "\n").Split('\n').ToList();
+        int startLine = -1;
+        int endLine = lines.Count;
+        for (int i = 0; i < lines.Count; i++)
+        {
+            var stripped = StripTomlComment(lines[i]).Trim();
+            if (startLine < 0)
+            {
+                if (string.Equals(stripped, "[tunables]", StringComparison.Ordinal))
+                    startLine = i;
+            }
+            else if (stripped.StartsWith('[') && stripped.EndsWith(']'))
+            {
+                endLine = i;
+                break;
+            }
+        }
+
+        var replacementLines = candidateSectionToml.Replace("\r\n", "\n").TrimEnd('\n').Split('\n').ToList();
+        if (startLine >= 0)
+        {
+            lines.RemoveRange(startLine, endLine - startLine);
+            if (startLine < lines.Count) replacementLines.Add("");
+            lines.InsertRange(startLine, replacementLines);
+        }
+        else
+        {
+            if (lines.Count > 0 && !string.IsNullOrWhiteSpace(lines[^1])) lines.Add("");
+            lines.AddRange(replacementLines);
+        }
+        return string.Join(Environment.NewLine, lines).TrimEnd() + Environment.NewLine;
+    }
+
+    private static string StripTomlComment(string line)
+    {
+        bool inStr = false;
+        for (int i = 0; i < line.Length; i++)
+        {
+            if (line[i] == '"' && (i == 0 || line[i - 1] != '\\')) inStr = !inStr;
+            else if (line[i] == '#' && !inStr) return line[..i];
+        }
+        return line;
+    }
+
+    private static void WriteFileAtomic(string fullPath, string content)
+    {
+        var dir = Path.GetDirectoryName(fullPath)!;
+        Directory.CreateDirectory(dir);
+        var tmp = Path.Combine(dir, $".{Path.GetFileName(fullPath)}.{Guid.NewGuid():N}.tmp");
+        File.WriteAllText(tmp, content, new System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+        File.Move(tmp, fullPath, overwrite: true);
+    }
+
+    private static Task<int> CmdShadowReportAsync(string[] args, TextWriter stdout, TextWriter stderr)
+    {
+        if (args.Length < 1)
+        {
+            stderr.WriteLine("Usage: aorg shadow-report <shadow-diff.jsonl> [--json]");
+            return Task.FromResult(1);
+        }
+
+        var path = args[0];
+        var asJson = args.Contains("--json", StringComparer.Ordinal);
+        if (!File.Exists(path))
+        {
+            stderr.WriteLine($"Shadow divergence log not found: {path}");
+            return Task.FromResult(1);
+        }
+
+        var opts = new JsonSerializerOptions { PropertyNameCaseInsensitive = true };
+        var records = new List<ShadowComparisonRecord>();
+        foreach (var line in File.ReadLines(path))
+        {
+            var trimmed = line.Trim();
+            if (trimmed.Length == 0) continue;
+            var rec = JsonSerializer.Deserialize<ShadowComparisonRecord>(trimmed, opts);
+            if (rec is not null) records.Add(rec);
+        }
+
+        var diverged = records.Where(r => r.Diverged).ToList();
+        double rate = records.Count > 0 ? (double)diverged.Count / records.Count : 0.0;
+
+        if (asJson)
+        {
+            stdout.WriteLine(JsonSerializer.Serialize(new
+            {
+                totalTurns = records.Count,
+                divergedTurns = diverged.Count,
+                divergenceRate = Math.Round(rate, 4),
+                byActor = diverged.GroupBy(r => r.ActorName).ToDictionary(g => g.Key, g => g.Count()),
+                divergences = diverged
+            }, new JsonSerializerOptions { WriteIndented = true }));
+            return Task.FromResult(0);
+        }
+
+        stdout.WriteLine($"Shadow Divergence Report ({path})");
+        stdout.WriteLine($"  Sampled turns : {records.Count}");
+        stdout.WriteLine($"  Diverged turns: {diverged.Count} ({rate:P1})");
+        if (records.Count > 0)
+        {
+            stdout.WriteLine($"  Primary law   : {records[0].PrimaryLawSha256[..Math.Min(16, records[0].PrimaryLawSha256.Length)]}...");
+            stdout.WriteLine($"  Candidate law : {records[0].CandidateLawSha256[..Math.Min(16, records[0].CandidateLawSha256.Length)]}...");
+        }
+        foreach (var d in diverged.Take(20))
+        {
+            stdout.WriteLine($"  [DIVERGED] corr={d.CorrelationId} actor={d.ActorName} msg={d.MsgType}");
+            stdout.WriteLine($"    outcome  : {d.PrimaryOutcome} -> {d.ShadowOutcome}");
+            if (!d.PrimaryDecisions.SequenceEqual(d.ShadowDecisions))
+                stdout.WriteLine($"    decisions: [{string.Join(", ", d.PrimaryDecisions)}] -> [{string.Join(", ", d.ShadowDecisions)}]");
+            if (!d.PrimaryOutboxIntents.SequenceEqual(d.ShadowOutboxIntents))
+                stdout.WriteLine($"    outbox   : [{string.Join(", ", d.PrimaryOutboxIntents)}] -> [{string.Join(", ", d.ShadowOutboxIntents)}]");
+        }
+        return Task.FromResult(0);
     }
 
     private static string? GetOption(string[] args, string flag)

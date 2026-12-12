@@ -67,6 +67,7 @@ public sealed record EmitMessageOutbox(string Target, string MsgType, Dictionary
 public sealed record RequestApprovalOutbox(string RoleName, string BoundHash) : OutboxEffect;
 public sealed record EscalateOutbox(string RoleName, string Reason) : OutboxEffect;
 public sealed record AppendMemoryOutbox(string MemoryName, string Entry) : OutboxEffect;
+public sealed record CurateMemoryOutbox(string MemoryName, string Entry) : OutboxEffect;
 
 public sealed record KernelDecisionTrace(string DecisionName, string ResultSummary);
 
@@ -266,7 +267,9 @@ public sealed class OrgStepKernel
                             dEnv[dec.Params[i].Name] = ExprEvaluator.Evaluate(ld.Args[i], evalEnv, _kernel._tunableOverrides);
                         var dVal = ExprEvaluator.EvaluateDecision(dec, dEnv, _kernel._tunableOverrides, _kernel._decisions);
                         _locals[ld.VarName] = dVal;
-                        var summary = dVal is IEnumerable<string> set ? "{" + string.Join(",", set) + "}" : dVal?.ToString() ?? "null";
+                        var summary = dVal is IEnumerable<string> set
+                            ? "{" + string.Join(",", set.OrderBy(x => x, StringComparer.Ordinal)) + "}"
+                            : dVal?.ToString() ?? "null";
                         _decisionTraces.Add(new KernelDecisionTrace(dec.Name, summary));
                         break;
 
@@ -307,6 +310,11 @@ public sealed class OrgStepKernel
                     case AppendMemoryStmt am:
                         var entry = ExprEvaluator.Evaluate(am.EntryExpr, evalEnv, _kernel._tunableOverrides)?.ToString() ?? "";
                         _outbox.Add(new AppendMemoryOutbox(am.MemoryName, entry));
+                        break;
+
+                    case CurateMemoryStmt cm:
+                        var curateEntry = ExprEvaluator.Evaluate(cm.EntryExpr, evalEnv, _kernel._tunableOverrides)?.ToString() ?? "";
+                        _outbox.Add(new CurateMemoryOutbox(cm.MemoryName, curateEntry));
                         break;
 
                     case EmitStmt em:
