@@ -135,7 +135,7 @@ Runtimes must expand `${ENV_VAR}` references in TOML string values and validate 
 ## 7. Security, observability, replay, and Phase 2 shadow/learn
 
 ### HTTP ingress and human approval brokers
-- **Ingress (`POST /ingress/{actor}/{msg_type}`).** Cap request body at `1 MiB`. Block internal principal spoofing (`sender` in roles/actors/agents) and reject `ApprovalGranted` over public ingress. When HMAC is configured, verify canonical signature over `METHOD\nPATH\nSENDER\nIDEMPOTENCY_KEY\nTIMESTAMP\nSHA256(BODY)` with a 300-second replay window.
+- **Ingress (`POST /ingress/{actor}/{msg_type}`).** Cap request body at `1 MiB`. Block internal principal spoofing (`sender` in roles/actors/agents) and reject `ApprovalGranted` over public ingress. When HMAC is configured, verify `sha256=` HMAC-SHA256 over `encode_length_prefixed(METHOD, PATH, SENDER, IDEMPOTENCY_KEY, TIMESTAMP) + "\n" + rawBody` (where `encode_length_prefixed` encodes each UTF-8 field as `<byte_len>:<value>` joined by `;`) with a 300-second replay window.
 - **Signed approvals (`POST /approvals/{correlation_id}/decide`).** Fail closed if no `SignedApprovalVerifier` is configured. Compute HMAC-SHA256 over length-prefixed `(orgName, correlationId, actorName, roleName, boundHash, principalId, approved)` and enforce `role_principals` allow-lists when configured.
 - **Outbound approval cards.** Support `generic`, `slack` (Block Kit), and `teams` (Adaptive Card v1.4) webhook formats plus SLA timeout fallback (`default_reject`).
 
@@ -195,3 +195,64 @@ A new runtime target is considered conformant when all nine checks pass:
 7. **Ingress & approval security.** Passes canonical HMAC verification, blocks spoofed `X-Sender` and `ApprovalGranted`, enforces `1 MiB` cap, and verifies length-prefixed signed approvals.
 8. **Cross-runtime telemetry & Phase 2.** Produces `flight.jsonl` accepted by `aorg replay` and `aorg learn`, emits all six `org.*` OTel spans, and produces `shadow-diff.jsonl` accepted by `aorg shadow-report` with zero shadow side effects.
 9. **Visualizer parity.** Serves the shared `ui.html` / `viz_ui.html` over SSE (drop-oldest backpressure) with working dispatch, interactive Approve/Reject, and per-entry memory curation.
+
+---
+
+## 10. Automated verification harness (`aorg certify`)
+
+Every runtime target can run the built-in 9-suite, 34-check Technology Compatibility Kit (TCK) directly from the CLI:
+
+```bash
+# Certify the built-in .NET 10 runtime
+aorg certify --builtin dotnet
+
+# Certify the Python LangGraph runtime over JSON-lines stdio
+aorg certify --adapter "python -m autoorg.tck_adapter"
+
+# Certify a single suite or emit machine-readable JSON for CI
+aorg certify --adapter "python -m autoorg_adk.tck_adapter" --suite 2
+aorg certify --adapter "node dist/tck-adapter.js" --json
+```
+
+### Python runtimes (3-line adapter)
+
+Any Python target built on `autoorg-core` (such as `autoorg-adk`) gets a complete `aorg-tck/1.0` stdio adapter by passing its engine constructor to `run_stdio_tck_adapter`:
+
+```python
+from autoorg_core.tck_adapter import run_stdio_tck_adapter
+from autoorg_adk.engine import AutoOrgAdkEngine
+
+if __name__ == "__main__":
+    run_stdio_tck_adapter(runtime_name="autoorg-adk/python", engine_factory=AutoOrgAdkEngine)
+```
+
+### Non-Python runtimes (`aorg-tck/1.0` JSON-lines stdio protocol)
+
+For TypeScript, Go, Rust, or Java targets, implement a small CLI process that reads one JSON request line per call from `stdin` and writes one JSON response line to `stdout`:
+
+```json
+// Request
+{"id": 1, "op": "verify_bundle", "params": {"bundle": {...}, "proofPolicy": "dev_bfs"}}
+
+// Success response
+{"id": 1, "ok": true, "result": {"contractSha256": "...", "lawSha256": "..."}}
+
+// Failure response
+{"id": 1, "ok": false, "error": {"code": "OrgBundleIntegrityError", "message": "..."}}
+```
+
+The 10 protocol operations exercised by `aorg certify` are:
+
+| Operation | Suite(s) | Request `params` and required `result` fields |
+| :--- | :---: | :--- |
+| `hello` | Startup | Params: `{}`. Result: `{runtime, protocolVersion: "1.0", capabilities: [...]}`. |
+| `verify_bundle` | 1 | Params: `{bundle, proofPolicy}` (`dev_bfs` or `strict_formal`). Succeed with `{contractSha256, lawSha256}` or return `ok: false` on tampering/tier mismatch. |
+| `step_turn` | 2 | Params: `{bundle, tunables?, actorName, key, state?, envelope, effectResults?}`. Result: `{outcome, state?, decisionsEvaluated?, outbox?, unstashed?, errorCode?, detail?}`. |
+| `hot_swap` | 3 | Params: `{baseBundle, nextBundle, bindingsPath, proofPolicy, preSwapEnvelope, postSwapEnvelope?}`. Run `preSwapEnvelope`, hot-swap to `nextBundle`, run `postSwapEnvelope`, and return `{swapped, statePreserved, postSwapToolCalls}` (or `ok: false` on contract mismatch). |
+| `recover_outbox` | 4 | Params: `{bundle, bindingsPath}`. Boot against `[actors]` `json_dir` containing a `.NET` PascalCase `<actor>/<key>.actor.json` file, flush pending outbox, and return `{recoveredCount, toolCalls: [{tool, op, idempotencyKey}], remainingPendingOutboxCount}`. |
+| `memory_test` | 5 | Params: `{bundle, bindingsPath}`. Against `TckCertOrg` (`SharedPlaybook`, `OpsFull`, `OpsReadOnly`, `WorkerAgent`, `OtherAgent`, private `scratch`), seed `"canon-1"`, propose `"prop-a"` and `"prop-b"`, verify reload sidecar, selectively curate index `0` (`"prop-a"`), verify unauthorized write denial and cross-agent private read denial, and return `{proposeQuarantined, sidecarVerified, selectiveCurateOk, unauthorizedWriteDenied, privateMemoryIsolated}`. |
+| `validate_bindings` | 6 | Params: `{bundle, bindingsPath}`. Return `{valid: true}` or `ok: false` on out-of-range tunables, invalid `[shadow].sample_rate`, or non-positive `[threads].ttl_hours`. |
+| `verify_crypto` | 7 | Params: `{mode: "ingress", secret, method, path, sender, idempotencyKey, timestamp, rawBody, signature}` or `{mode: "approval", orgName, secret, allowedPrincipals, correlationId, actorName, roleName, boundHash, principalId, approved, signatureHex}`. Result: `{valid: true\|false}`. |
+| `shadow_turn` | 8 | Params: `{bundle, bindingsPath, divergenceLogPath, envelopes: [...]}`. Boot engine with `[shadow]` bindings, dispatch every envelope in `envelopes` (recording `LedgerApi` calls), and return `{primaryToolCalls, divergedCount}` while persisting structured JSONL to `divergenceLogPath`. |
+| `build_topology` | 9 | Params: `{bundle}`. Result: `{orgName, nodes: [{id, ...}], edges: [{source, target, label, ...}]}` including `GateActor`, `SharedPlaybook`, and the `curate` edge. |
+

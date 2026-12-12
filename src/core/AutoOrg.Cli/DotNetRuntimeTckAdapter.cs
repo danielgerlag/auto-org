@@ -1,0 +1,453 @@
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using AutoOrg.Core;
+using AutoOrg.Runtime.Foundry;
+using AutoOrg.Verify;
+using AutoOrg.Visualizer;
+
+namespace AutoOrg.Cli;
+
+/// <summary>
+/// Built-in .NET 10 (`AutoOrg.Core` + `AutoOrg.Runtime` + `AutoOrg.Runtime.Foundry`) reference adapter
+/// for `aorg certify --builtin dotnet`.
+/// </summary>
+public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
+{
+    public async Task<TckResponse> InvokeAsync(string op, JsonObject p, CancellationToken ct = default)
+    {
+        try
+        {
+            return op switch
+            {
+                "hello" => new TckResponse(true, new JsonObject
+                {
+                    ["runtime"] = "dotnet-maf-runtime/10.0",
+                    ["protocolVersion"] = "1.0",
+                    ["capabilities"] = new JsonArray("bundle", "kernel", "hot_swap", "crash_recovery", "memory", "bindings", "crypto", "shadow", "topology")
+                }),
+                "verify_bundle" => HandleVerifyBundle(p),
+                "step_turn" => HandleStepTurn(p),
+                "hot_swap" => await HandleHotSwapAsync(p, ct).ConfigureAwait(false),
+                "recover_outbox" => await HandleRecoverOutboxAsync(p, ct).ConfigureAwait(false),
+                "memory_test" => HandleMemoryTest(p),
+                "validate_bindings" => HandleValidateBindings(p),
+                "verify_crypto" => HandleVerifyCrypto(p),
+                "shadow_turn" => await HandleShadowTurnAsync(p, ct).ConfigureAwait(false),
+                "build_topology" => HandleBuildTopology(p),
+                _ => new TckResponse(false, null, "UNSUPPORTED_OP", $"Unsupported TCK op '{op}'")
+            };
+        }
+        catch (Exception ex)
+        {
+            return new TckResponse(false, null, ex.GetType().Name, ex.Message);
+        }
+    }
+
+    public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+
+    private static ProofPolicy ParsePolicy(string? s) => (s ?? "dev_bfs").Trim().ToLowerInvariant() switch
+    {
+        "unsafe_unverified" => ProofPolicy.UnsafeUnverified,
+        "strict_formal" => ProofPolicy.StrictFormal,
+        _ => ProofPolicy.DevBfs
+    };
+
+    private static TckResponse HandleVerifyBundle(JsonObject p)
+    {
+        var json = p["bundle"]!.ToJsonString();
+        var policy = ParsePolicy(p["proofPolicy"]?.GetValue<string>());
+        var b = OrgBundle.FromManifestJson(json, policy);
+        return new TckResponse(true, new JsonObject
+        {
+            ["contractSha256"] = b.ContractSha256,
+            ["lawSha256"] = b.LawSha256
+        });
+    }
+
+    private static TckResponse HandleStepTurn(JsonObject p)
+    {
+        var bundle = OrgBundle.FromManifestJson(p["bundle"]!.ToJsonString(), ProofPolicy.UnsafeUnverified);
+        var actorName = p["actorName"]!.GetValue<string>();
+        var key = p["key"]!.GetValue<string>();
+        var actor = bundle.Spec.Actors.First(a => a.Name == actorName);
+
+        var tunables = p["tunables"]?.AsObject()?.ToDictionary(kv => kv.Key, kv => kv.Value!.GetValue<double>(), StringComparer.Ordinal);
+        var kernel = new OrgStepKernel(bundle.Spec, tunables);
+
+        ActorInstanceState state;
+        if (p["state"] is JsonObject stObj)
+            state = DeserializeState(stObj, actor);
+        else
+            state = ActorInstanceState.CreateInitial(actor);
+
+        var envObj = p["envelope"]!.AsObject();
+        var payload = DeserializeMap(envObj["payload"]?.AsObject());
+        var env = new OrgEnvelope(
+            envObj["envelopeId"]!.GetValue<string>(),
+            envObj["correlationId"]!.GetValue<string>(),
+            envObj["sender"]!.GetValue<string>(),
+            envObj["target"]!.GetValue<string>(),
+            envObj["msgType"]!.GetValue<string>(),
+            payload);
+
+        OrgStepKernel.TurnSession session;
+        try
+        {
+            session = kernel.BeginTurn(actor, key, state, env);
+        }
+        catch (OrgAclDeniedException ex)
+        {
+            return new TckResponse(true, new JsonObject { ["outcome"] = "acl_denied", ["detail"] = ex.Message });
+        }
+
+        var effs = p["effectResults"]?.AsArray();
+        int effIdx = 0;
+        var step = session.Advance();
+        while (step is NeedPreCommitEffect need)
+        {
+            object? val = effs is not null && effIdx < effs.Count ? UnwrapNode(effs[effIdx++]) : null;
+            step = session.Resume(need.ContinuationId, val);
+        }
+
+        return step switch
+        {
+            DuplicateEnvelopeIgnored => new TckResponse(true, new JsonObject { ["outcome"] = "duplicate" }),
+            GuardBlocked gb => new TckResponse(true, new JsonObject { ["outcome"] = "guard_blocked", ["detail"] = gb.Detail }),
+            Stashed st => new TckResponse(true, new JsonObject { ["outcome"] = "stashed", ["state"] = SerializeState(st.UpdatedState) }),
+            ContractViolation cv => new TckResponse(true, new JsonObject { ["outcome"] = "contract_violation", ["errorCode"] = cv.Code, ["detail"] = cv.Detail }),
+            Committed c => new TckResponse(true, new JsonObject
+            {
+                ["outcome"] = "committed",
+                ["state"] = SerializeState(c.NewState),
+                ["decisionsEvaluated"] = new JsonArray(c.DecisionsEvaluated.Select(d => (JsonNode)new JsonObject
+                {
+                    ["decision"] = d.DecisionName,
+                    ["result"] = d.ResultSummary
+                }).ToArray()),
+                ["outbox"] = new JsonArray(c.Outbox.Select(SerializeOutbox).ToArray()),
+                ["unstashed"] = new JsonArray(c.UnstashedToReplay.Select(SerializeEnvelope).ToArray())
+            }),
+            _ => new TckResponse(false, null, "UNKNOWN_OUTCOME", step.GetType().Name)
+        };
+    }
+
+    private static async Task<TckResponse> HandleHotSwapAsync(JsonObject p, CancellationToken ct)
+    {
+        var policy = ParsePolicy(p["proofPolicy"]?.GetValue<string>());
+        var baseBundle = OrgBundle.FromManifestJson(p["baseBundle"]!.ToJsonString(), policy);
+        var nextBundle = OrgBundle.FromManifestJson(p["nextBundle"]!.ToJsonString(), policy);
+        var bindingsPath = p["bindingsPath"]!.GetValue<string>();
+        var cfg = FoundryRuntimeConfig.FromBindingsFile(bindingsPath, baseBundle.Spec);
+
+        var ledgerMock = new RecordingMockToolAdapter(baseBundle.Spec.Tools.First(t => t.Name == "LedgerApi"));
+        var otherTools = baseBundle.Spec.Tools.Where(t => t.Name != "LedgerApi").Select(t => (IOrgToolAdapter)new RecordingMockToolAdapter(t));
+        await using var engine = new OrgFabricEngine(
+            baseBundle, policy, cfg, [ledgerMock, .. otherTools], new AutoApproveHumanHandler(),
+            externDispatcher: new SimpleClampExtern());
+
+        var pre = p["preSwapEnvelope"]!.AsObject();
+        var corr = pre["correlationId"]!.GetValue<string>();
+        await engine.SubmitExternalAsync(
+            corr,
+            pre["sender"]!.GetValue<string>(),
+            pre["target"]!.GetValue<string>(),
+            pre["msgType"]!.GetValue<string>(),
+            DeserializeMap(pre["payload"]?.AsObject()),
+            pre["envelopeId"]!.GetValue<string>(),
+            ct).ConfigureAwait(false);
+
+        engine.HotSwapBundle(nextBundle);
+
+        // Verify live actor state persisted across hot-swap: re-submitting duplicate envelopeId must dedup!
+        int beforeLog = engine.FlightLog.Count;
+        await engine.SubmitExternalAsync(
+            corr,
+            pre["sender"]!.GetValue<string>(),
+            pre["target"]!.GetValue<string>(),
+            pre["msgType"]!.GetValue<string>(),
+            DeserializeMap(pre["payload"]?.AsObject()),
+            pre["envelopeId"]!.GetValue<string>(),
+            ct).ConfigureAwait(false);
+        bool statePreserved = engine.FlightLog.Skip(beforeLog).Any(f => f.EventKind == "ACTOR_DEDUP");
+
+        int postSwapCalls = 0;
+        if (p["postSwapEnvelope"] is JsonObject post)
+        {
+            int beforeCalls = ledgerMock.Calls.Count;
+            await engine.SubmitExternalAsync(
+                post["correlationId"]!.GetValue<string>(),
+                post["sender"]!.GetValue<string>(),
+                post["target"]!.GetValue<string>(),
+                post["msgType"]!.GetValue<string>(),
+                DeserializeMap(post["payload"]?.AsObject()),
+                post["envelopeId"]!.GetValue<string>(),
+                ct).ConfigureAwait(false);
+            postSwapCalls = ledgerMock.Calls.Count - beforeCalls;
+        }
+
+        return new TckResponse(true, new JsonObject
+        {
+            ["swapped"] = true,
+            ["statePreserved"] = statePreserved,
+            ["postSwapToolCalls"] = postSwapCalls
+        });
+    }
+
+    private static async Task<TckResponse> HandleRecoverOutboxAsync(JsonObject p, CancellationToken ct)
+    {
+        var bundle = OrgBundle.FromManifestJson(p["bundle"]!.ToJsonString(), ProofPolicy.DevBfs);
+        var bindingsPath = p["bindingsPath"]!.GetValue<string>();
+        var cfg = FoundryRuntimeConfig.FromBindingsFile(bindingsPath, bundle.Spec);
+
+        var ledgerMock = new RecordingMockToolAdapter(bundle.Spec.Tools.First(t => t.Name == "LedgerApi"));
+        var otherTools = bundle.Spec.Tools.Where(t => t.Name != "LedgerApi").Select(t => (IOrgToolAdapter)new RecordingMockToolAdapter(t));
+        await using var engine = new OrgFabricEngine(
+            bundle, ProofPolicy.DevBfs, cfg, [ledgerMock, .. otherTools], new AutoApproveHumanHandler(),
+            externDispatcher: new SimpleClampExtern());
+
+        int recovered = await engine.RecoverPendingOutboxesAsync(ct).ConfigureAwait(false);
+        var actorsMap = bundle.Spec.Actors.ToDictionary(a => a.Name, StringComparer.Ordinal);
+        var entriesAfter = await engine.ActorStore.LoadAllAsync(actorsMap, ct).ConfigureAwait(false);
+        int remaining = entriesAfter.Sum(e => e.PendingOutbox.Count);
+
+        var callsArr = new JsonArray(ledgerMock.Calls.Select(c => (JsonNode)new JsonObject
+        {
+            ["tool"] = "LedgerApi",
+            ["op"] = c.Op,
+            ["idempotencyKey"] = c.Ctx.IdempotencyKey ?? ""
+        }).ToArray());
+
+        return new TckResponse(true, new JsonObject
+        {
+            ["recoveredCount"] = recovered,
+            ["toolCalls"] = callsArr,
+            ["remainingPendingOutboxCount"] = remaining
+        });
+    }
+
+    private static TckResponse HandleMemoryTest(JsonObject p)
+    {
+        var bundle = OrgBundle.FromManifestJson(p["bundle"]!.ToJsonString(), ProofPolicy.DevBfs);
+        var bindingsPath = p["bindingsPath"]!.GetValue<string>();
+        var cfg = FoundryRuntimeConfig.FromBindingsFile(bindingsPath, bundle.Spec);
+        var broker = new ScopedMemoryBroker(bundle.Spec, cfg.MemoryBindings, cfg.BaseDirectory);
+
+        broker.SeedCanonical("SharedPlaybook", "canon-1");
+        broker.Propose("GateActor", [new MemoryGroupBinding("OpsFull", null)], "SharedPlaybook", "prop-a");
+        broker.Propose("GateActor", [new MemoryGroupBinding("OpsFull", null)], "SharedPlaybook", "prop-b");
+
+        bool proposeQuarantined = broker.PeekCanonical("SharedPlaybook").Count == 1
+                                  && broker.PeekStaged("SharedPlaybook").Count == 2;
+        bool sidecarVerified = new ScopedMemoryBroker(bundle.Spec, cfg.MemoryBindings, cfg.BaseDirectory)
+            .PeekStaged("SharedPlaybook").Count == 2;
+
+        broker.CurateStagedAtIndex("RiskLead", "SharedPlaybook", 0, promote: true);
+        bool selectiveCurateOk = broker.PeekCanonical("SharedPlaybook").Any(e => e.Contains("prop-a", StringComparison.Ordinal))
+                                 && broker.PeekStaged("SharedPlaybook").Count == 1
+                                 && broker.PeekStaged("SharedPlaybook")[0].Entry == "prop-b";
+
+        bool unauthorizedDenied = false;
+        try { broker.WriteCanonical("WorkerAgent", [new MemoryGroupBinding("OpsReadOnly", null)], "SharedPlaybook", null, "evil"); }
+        catch (OrgSecurityViolationException) { unauthorizedDenied = true; }
+
+        bool privateIsolated = false;
+        broker.WritePrivate("WorkerAgent", "WorkerAgent", "scratch", "k", "secret");
+        try { broker.ReadPrivate("OtherAgent", "WorkerAgent", "scratch"); }
+        catch (OrgSecurityViolationException) { privateIsolated = true; }
+
+        return new TckResponse(true, new JsonObject
+        {
+            ["proposeQuarantined"] = proposeQuarantined,
+            ["sidecarVerified"] = sidecarVerified,
+            ["selectiveCurateOk"] = selectiveCurateOk,
+            ["unauthorizedWriteDenied"] = unauthorizedDenied,
+            ["privateMemoryIsolated"] = privateIsolated
+        });
+    }
+
+    private static TckResponse HandleValidateBindings(JsonObject p)
+    {
+        var bundle = OrgBundle.FromManifestJson(p["bundle"]!.ToJsonString(), ProofPolicy.DevBfs);
+        var bindingsPath = p["bindingsPath"]!.GetValue<string>();
+        var cfg = OrgBindingsLoader.LoadFile(bindingsPath);
+        OrgBindingsLoader.ValidateAgainstSpec(cfg, bundle.Spec);
+        return new TckResponse(true, new JsonObject { ["valid"] = true });
+    }
+
+    private static TckResponse HandleVerifyCrypto(JsonObject p)
+    {
+        var mode = p["mode"]!.GetValue<string>();
+        if (mode == "ingress")
+        {
+            bool valid = SignedApprovalVerifier.VerifyIngressSignature(
+                p["secret"]!.GetValue<string>(),
+                p["method"]!.GetValue<string>(),
+                p["path"]!.GetValue<string>(),
+                p["sender"]!.GetValue<string>(),
+                p["idempotencyKey"]!.GetValue<string>(),
+                p["timestamp"]!.GetValue<string>(),
+                System.Text.Encoding.UTF8.GetBytes(p["rawBody"]!.GetValue<string>()),
+                p["signature"]!.GetValue<string>());
+            return new TckResponse(true, new JsonObject { ["valid"] = valid });
+        }
+        if (mode == "approval")
+        {
+            var principals = p["allowedPrincipals"]!.AsArray().Select(n => n!.GetValue<string>()).ToList();
+            var roleName = p["roleName"]!.GetValue<string>();
+            var verifier = new SignedApprovalVerifier(
+                p["orgName"]!.GetValue<string>(),
+                p["secret"]!.GetValue<string>(),
+                new Dictionary<string, IEnumerable<string>> { [roleName] = principals });
+            var dec = new SignedApprovalDecision(
+                p["correlationId"]!.GetValue<string>(),
+                p["actorName"]!.GetValue<string>(),
+                roleName,
+                p["boundHash"]!.GetValue<string>(),
+                p["principalId"]!.GetValue<string>(),
+                p["approved"]!.GetValue<bool>(),
+                "tck",
+                p["signatureHex"]!.GetValue<string>());
+            bool valid = verifier.TryVerify(dec, out _);
+            return new TckResponse(true, new JsonObject { ["valid"] = valid });
+        }
+        return new TckResponse(false, null, "BAD_MODE", mode);
+    }
+
+    private static async Task<TckResponse> HandleShadowTurnAsync(JsonObject p, CancellationToken ct)
+    {
+        var bundle = OrgBundle.FromManifestJson(p["bundle"]!.ToJsonString(), ProofPolicy.DevBfs);
+        var bindingsPath = p["bindingsPath"]!.GetValue<string>();
+        var cfg = FoundryRuntimeConfig.FromBindingsFile(bindingsPath, bundle.Spec);
+
+        var ledgerMock = new RecordingMockToolAdapter(bundle.Spec.Tools.First(t => t.Name == "LedgerApi"));
+        var otherTools = bundle.Spec.Tools.Where(t => t.Name != "LedgerApi").Select(t => (IOrgToolAdapter)new RecordingMockToolAdapter(t));
+        await using var engine = new OrgFabricEngine(
+            bundle, ProofPolicy.DevBfs, cfg, [ledgerMock, .. otherTools], new AutoApproveHumanHandler(),
+            externDispatcher: new SimpleClampExtern());
+
+        var envelopes = p["envelopes"]!.AsArray();
+        foreach (var item in envelopes)
+        {
+            var eo = item!.AsObject();
+            await engine.SubmitExternalAsync(
+                eo["correlationId"]!.GetValue<string>(),
+                eo["sender"]!.GetValue<string>(),
+                eo["target"]!.GetValue<string>(),
+                eo["msgType"]!.GetValue<string>(),
+                DeserializeMap(eo["payload"]?.AsObject()),
+                eo["envelopeId"]!.GetValue<string>(),
+                ct).ConfigureAwait(false);
+        }
+
+        return new TckResponse(true, new JsonObject
+        {
+            ["primaryToolCalls"] = ledgerMock.Calls.Count,
+            ["divergedCount"] = engine.ShadowRunner?.Records.Count(r => r.Diverged) ?? 0
+        });
+    }
+
+    private static TckResponse HandleBuildTopology(JsonObject p)
+    {
+        var bundle = OrgBundle.FromManifestJson(p["bundle"]!.ToJsonString(), ProofPolicy.DevBfs);
+        var cfg = new FoundryRuntimeConfig("https://localhost.invalid", new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>());
+        var topo = OrgTopologyBuilder.BuildTopology(bundle.Spec, cfg, null);
+        var node = JsonSerializer.SerializeToNode(topo, new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase })!.AsObject();
+        return new TckResponse(true, node);
+    }
+
+    private sealed class SimpleClampExtern : IOrgExternDispatcher
+    {
+        public Task<object?> InvokeAsync(string externName, OrgCallContext ctx, IReadOnlyDictionary<string, object?> args, CancellationToken ct = default)
+        {
+            var amt = args.TryGetValue("amount", out var v) ? Convert.ToInt32(v) : 0;
+            return Task.FromResult<object?>(Math.Max(0, amt));
+        }
+    }
+
+    private static JsonObject SerializeState(ActorInstanceState st)
+    {
+        var fields = new JsonObject();
+        foreach (var (k, v) in st.Fields)
+            fields[k] = v is HashSet<string> hs ? new JsonObject { ["__set__"] = new JsonArray(hs.OrderBy(x => x).Select(x => (JsonNode)JsonValue.Create(x)!).ToArray()) } : JsonSerializer.SerializeToNode(v);
+        return new JsonObject
+        {
+            ["fields"] = fields,
+            ["processedIds"] = new JsonArray(st.ProcessedEnvelopeIds.OrderBy(x => x).Select(x => (JsonNode)JsonValue.Create(x)!).ToArray()),
+            ["stashed"] = new JsonArray(st.StashedEnvelopes.Select(SerializeEnvelope).ToArray())
+        };
+    }
+
+    private static ActorInstanceState DeserializeState(JsonObject obj, ActorDecl actor)
+    {
+        var fields = new Dictionary<string, object?>(StringComparer.Ordinal);
+        if (obj["fields"] is JsonObject fo)
+        {
+            foreach (var (k, v) in fo)
+            {
+                if (v is JsonObject vo && vo["__set__"] is JsonArray sa)
+                    fields[k] = sa.Select(x => x!.GetValue<string>()).ToHashSet(StringComparer.Ordinal);
+                else
+                    fields[k] = UnwrapNode(v);
+            }
+        }
+        var proc = (obj["processedIds"]?.AsArray()?.Select(x => x!.GetValue<string>()) ?? []).ToHashSet(StringComparer.Ordinal);
+        var stashed = new List<OrgEnvelope>();
+        if (obj["stashed"] is JsonArray stArr)
+        {
+            foreach (var item in stArr)
+            {
+                var eo = item!.AsObject();
+                stashed.Add(new OrgEnvelope(
+                    eo["envelopeId"]!.GetValue<string>(),
+                    eo["correlationId"]!.GetValue<string>(),
+                    eo["sender"]!.GetValue<string>(),
+                    eo["target"]!.GetValue<string>(),
+                    eo["msgType"]!.GetValue<string>(),
+                    DeserializeMap(eo["payload"]?.AsObject())));
+            }
+        }
+        return new ActorInstanceState(fields, proc, stashed);
+    }
+
+    private static JsonNode SerializeEnvelope(OrgEnvelope e) => new JsonObject
+    {
+        ["envelopeId"] = e.EnvelopeId,
+        ["correlationId"] = e.CorrelationId,
+        ["sender"] = e.Sender,
+        ["target"] = e.Target,
+        ["msgType"] = e.MsgType,
+        ["payload"] = JsonSerializer.SerializeToNode(e.Payload)
+    };
+
+    private static JsonNode SerializeOutbox(OutboxEffect eff) => eff switch
+    {
+        InvokeIrreversibleToolOutbox irr => new JsonObject { ["kind"] = "irreversible_tool", ["tool"] = irr.ToolName, ["op"] = irr.OpName, ["idempotencyKey"] = irr.IdempotencyKey },
+        EmitMessageOutbox em => new JsonObject { ["kind"] = "emit", ["target"] = em.Target, ["msgType"] = em.MsgType },
+        RequestApprovalOutbox ra => new JsonObject { ["kind"] = "request_approval", ["role"] = ra.RoleName, ["boundHash"] = ra.BoundHash },
+        AppendMemoryOutbox am => new JsonObject { ["kind"] = "append_memory", ["memory"] = am.MemoryName, ["entry"] = am.Entry },
+        CurateMemoryOutbox cm => new JsonObject { ["kind"] = "curate_memory", ["memory"] = cm.MemoryName, ["entry"] = cm.Entry },
+        EscalateOutbox esc => new JsonObject { ["kind"] = "escalate", ["role"] = esc.RoleName, ["reason"] = esc.Reason },
+        _ => new JsonObject { ["kind"] = eff.GetType().Name }
+    };
+
+    private static Dictionary<string, object?> DeserializeMap(JsonObject? obj)
+    {
+        var dict = new Dictionary<string, object?>(StringComparer.Ordinal);
+        if (obj is null) return dict;
+        foreach (var (k, v) in obj) dict[k] = UnwrapNode(v);
+        return dict;
+    }
+
+    private static object? UnwrapNode(JsonNode? n) => n switch
+    {
+        null => null,
+        JsonValue jv when jv.TryGetValue<bool>(out var b) => b,
+        JsonValue jv when jv.TryGetValue<int>(out var i) => i,
+        JsonValue jv when jv.TryGetValue<long>(out var l) => l,
+        JsonValue jv when jv.TryGetValue<double>(out var d) => d,
+        JsonValue jv when jv.TryGetValue<string>(out var s) => s,
+        JsonArray ja => ja.Select(UnwrapNode).ToList(),
+        JsonObject jo => DeserializeMap(jo),
+        _ => n.ToJsonString()
+    };
+}

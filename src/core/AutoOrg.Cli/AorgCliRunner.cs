@@ -33,6 +33,7 @@ public static class AorgCliRunner
                 "curate" => await CmdCurateAsync(rest, stdout, stderr),
                 "learn" => await CmdLearnAsync(rest, stdout, stderr),
                 "shadow-report" => await CmdShadowReportAsync(rest, stdout, stderr),
+                "certify" => await CmdCertifyAsync(rest, stdout, stderr, ct),
                 "init" => await CmdInitAsync(rest, stdout, stderr),
                 "run" => await CmdRunAsync(rest, stdout, stderr, ct),
                 "viz" => await CmdVizAsync(rest, stdout, stderr, ct),
@@ -96,6 +97,9 @@ public static class AorgCliRunner
 
               aorg shadow-report <shadow-diff.jsonl> [--json]
                   Summarize primary vs shadow turn divergences, decision deltas, and outbox intent diffs.
+
+              aorg certify (--builtin dotnet | --adapter "<command>") [--suite <1-9|id>] [--json]
+                  Run the 9-suite language-agnostic Runtime Certification Harness (TCK) against any auto-org runtime target.
 
               aorg run <spec.aorg> [--bindings <aorg.dev.toml>] [--tools-assembly <path.dll>] [--opt k=v] [--mock-tools] [--auto-approve]
                   Execute scenarios for any .aorg spec in the terminal (via real Plane 3 tool plugin or --mock-tools).
@@ -1144,6 +1148,54 @@ public static class AorgCliRunner
                 stdout.WriteLine($"    outbox   : [{string.Join(", ", d.PrimaryOutboxIntents)}] -> [{string.Join(", ", d.ShadowOutboxIntents)}]");
         }
         return Task.FromResult(0);
+    }
+
+    private static async Task<int> CmdCertifyAsync(string[] args, TextWriter stdout, TextWriter stderr, CancellationToken ct)
+    {
+        var builtin = GetOption(args, "--builtin");
+        var adapterCmd = GetOption(args, "--adapter");
+        var suiteFilter = GetOption(args, "--suite");
+        var asJson = args.Contains("--json", StringComparer.Ordinal);
+
+        if (string.IsNullOrWhiteSpace(builtin) && string.IsNullOrWhiteSpace(adapterCmd))
+        {
+            stderr.WriteLine("Usage: aorg certify (--builtin dotnet | --adapter \"<command>\") [--suite <1-9|id>] [--json]");
+            return 1;
+        }
+
+        await using IRuntimeTckAdapter adapter = !string.IsNullOrWhiteSpace(builtin)
+            ? builtin.Trim().ToLowerInvariant() switch
+            {
+                "dotnet" => new DotNetRuntimeTckAdapter(),
+                _ => throw new ArgumentException($"Unknown --builtin adapter '{builtin}'. Supported: dotnet.")
+            }
+            : new StdioRuntimeTckAdapter(adapterCmd!);
+
+        var report = await RuntimeCertificationHarness.RunAsync(adapter, suiteFilter, ct).ConfigureAwait(false);
+
+        if (asJson)
+        {
+            stdout.WriteLine(JsonSerializer.Serialize(report, new JsonSerializerOptions
+            {
+                WriteIndented = true,
+                PropertyNamingPolicy = JsonNamingPolicy.CamelCase
+            }));
+            return report.Passed ? 0 : 1;
+        }
+
+        stdout.WriteLine($"auto-org Runtime Certification (TCK {report.ProtocolVersion}) — {report.RuntimeName}");
+        foreach (var s in report.Suites)
+        {
+            var tag = s.Passed ? "PASS" : "FAIL";
+            stdout.WriteLine($"  [{tag}] Suite {s.Number}: {s.Title} ({s.Checks.Count(c => c.Passed)}/{s.Checks.Count})");
+            foreach (var c in s.Checks)
+            {
+                var ctag = c.Passed ? "ok" : "FAIL";
+                stdout.WriteLine($"         [{ctag,-4}] {c.Id} {c.Name}{(c.Passed ? "" : $" -- {c.Detail}")}");
+            }
+        }
+        stdout.WriteLine($"\nResult: {(report.Passed ? "CERTIFIED" : "FAILED")} ({report.PassedChecks}/{report.TotalChecks} checks passed in {report.ElapsedMs}ms)");
+        return report.Passed ? 0 : 1;
     }
 
     private static string? GetOption(string[] args, string flag)
