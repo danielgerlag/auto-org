@@ -1,0 +1,6 @@
+{"correlationId": "TX-101", "expectedVerdict": "AutoApprove", "weight": 1.0}
+{"correlationId": "TX-102", "expectedVerdict": "AutoApprove", "weight": 1.0}
+{"correlationId": "TX-103", "expectedVerdict": "HumanReview", "weight": 1.0}
+{"correlationId": "TX-104", "expectedVerdict": "HumanReview", "weight": 1.0}
+{"correlationId": "TX-105", "expectedVerdict": "HumanReview", "weight": 1.0}
+{"correlationId": "TX-106", "expectedVerdict": "HumanReview", "weight": 1.0}

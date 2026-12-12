@@ -1,0 +1,13 @@
+# Baseline bindings for SelfTuningFraudDesk (runs 100% locally with zero cloud credentials)
+
+[memories.FraudPlaybook]
+backend = "json_kv"
+path = "../data/fraud-playbook.json"
+
+[telemetry]
+service_name = "self-tuning-fraud-desk"
+replay_log = "../data/flight.jsonl"
+
+[tunables]
+# Initial permissive threshold (0.85) misses medium-high risk fraud (0.58 and 0.72)
+"FraudRoute#0" = 0.85

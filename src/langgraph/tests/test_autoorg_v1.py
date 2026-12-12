@@ -198,6 +198,7 @@ def test_concrete_memory_backends_isolation_hash_chain_and_thread_store(tmp_path
 
 @pytest.mark.parametrize("rel_bundle", [
     "examples/SimpleSupportDesk/langgraph/desk.orgir.json",
+    "examples/SelfTuningFraudDesk/langgraph/fraud-desk.orgir.json",
     "examples/RememberingChatBot/langgraph/chatbot.orgir.json",
     "examples/MemoryCompartments/langgraph/memory-demo.orgir.json",
     "examples/MiniSoftwareFactory/langgraph/factory.orgir.json",

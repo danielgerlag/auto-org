@@ -427,4 +427,92 @@ public sealed class Phase2LearnCurateShadowTests
             if (Directory.Exists(tmpDir)) Directory.Delete(tmpDir, recursive: true);
         }
     }
+
+    [Fact]
+    public async Task SelfTuningFraudDesk_Example_Runs_Full_ClosedLoop_End_To_End()
+    {
+        var repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));
+        var exampleDir = Path.Combine(repoRoot, "examples", "SelfTuningFraudDesk");
+        var specPath = Path.Combine(exampleDir, "fraud-desk.aorg");
+        var labelsPath = Path.Combine(exampleDir, "eval", "golden-labels.jsonl");
+        Assert.True(File.Exists(specPath));
+
+        var tmpDir = Path.Combine(Path.GetTempPath(), $"aorg-fraud-e2e-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmpDir);
+        try
+        {
+            var flightPath = Path.Combine(tmpDir, "flight.jsonl");
+            var candPath = Path.Combine(tmpDir, "candidate.toml");
+            var diffPath = Path.Combine(tmpDir, "shadow-diff.jsonl");
+            var devToml = Path.Combine(tmpDir, "aorg.dev.toml");
+            var shadowToml = Path.Combine(tmpDir, "aorg.shadow.toml");
+
+            File.WriteAllText(devToml, $"""
+                [memories.FraudPlaybook]
+                backend = "json_kv"
+                path = "{Path.Combine(tmpDir, "playbook.json").Replace("\\", "/")}"
+
+                [telemetry]
+                replay_log = "{flightPath.Replace("\\", "/")}"
+
+                [tunables]
+                "FraudRoute#0" = 0.85
+                """);
+
+            var spec = AorgParser.ParseFile(specPath);
+            var proof = OrgModelChecker.Verify(spec, spec.Verifications[0]);
+            Assert.True(proof.Passed);
+            var bundle = OrgBundle.Build(spec, File.ReadAllText(specPath),
+                new ProofAttestation("dev_bfs", true, proof.ExploredStates, proof.TransitionsExplored, ["HighAmountAlwaysReviewed"], "test"));
+
+            var cfg = FoundryRuntimeConfig.FromBindingsFile(devToml, spec);
+            var mockLedger = new RecordingMockToolAdapter(spec.Tools[0]);
+            var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, cfg, [mockLedger], new AutoApproveHumanHandler("risk-lead@example.com"));
+
+            (string Id, int Amt, double Risk)[] batch =
+            [
+                ("TX-101", 80, 0.18), ("TX-102", 420, 0.42), ("TX-103", 310, 0.58),
+                ("TX-104", 950, 0.72), ("TX-105", 600, 0.89), ("TX-106", 7200, 0.20)
+            ];
+            foreach (var (id, amt, risk) in batch)
+            {
+                await engine.SubmitExternalAsync(id, "PaymentGateway", "FraudGateActor", "TransactionSubmitted",
+                    new Dictionary<string, object?> { ["tx_id"] = id, ["amount_usd"] = amt, ["risk_score"] = risk });
+            }
+
+            // `aorg learn` must improve baseline 66.7% (4/6) -> 100.0% (6/6) even with TX-105/TX-106 ApprovalGranted follow-up turns
+            var learnOut = new StringWriter();
+            int learnRc = await AorgCliRunner.RunAsync(
+                ["learn", specPath, "--trace", flightPath, "--labels", labelsPath, "--bindings", devToml, "--out", candPath],
+                learnOut, new StringWriter());
+            Assert.Equal(0, learnRc);
+            Assert.Contains("Baseline score : 66.7% (4/6)", learnOut.ToString());
+            Assert.Contains("Candidate score: 100.0% (6/6)", learnOut.ToString());
+
+            // Run shadow mode against candidate.toml: primary settles 6 charges, shadow settles 0, diverges on TX-103 and TX-104
+            File.WriteAllText(shadowToml, $"""
+                [tunables]
+                "FraudRoute#0" = 0.85
+
+                [shadow]
+                tunables_file = "{candPath.Replace("\\", "/")}"
+                divergence_log = "{diffPath.Replace("\\", "/")}"
+                sample_rate = 1.0
+                """);
+            var shadowLedger = new RecordingMockToolAdapter(spec.Tools[0]);
+            var shadowEng = new OrgFabricEngine(bundle, ProofPolicy.DevBfs,
+                FoundryRuntimeConfig.FromBindingsFile(shadowToml, spec), [shadowLedger], new AutoApproveHumanHandler("risk-lead@example.com"));
+            foreach (var (id, amt, risk) in batch)
+            {
+                await shadowEng.SubmitExternalAsync(id, "PaymentGateway", "FraudGateActor", "TransactionSubmitted",
+                    new Dictionary<string, object?> { ["tx_id"] = id, ["amount_usd"] = amt, ["risk_score"] = risk });
+            }
+            Assert.Equal(6, shadowLedger.Calls.Count);
+            Assert.Equal(2, shadowEng.ShadowRunner!.Records.Count(r => r.Diverged));
+        }
+        finally
+        {
+            if (Directory.Exists(tmpDir)) Directory.Delete(tmpDir, recursive: true);
+        }
+    }
 }

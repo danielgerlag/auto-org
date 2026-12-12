@@ -1,0 +1,17 @@
+# Shadow-mode bindings: primary stays at 0.85 while shadow evaluates candidate-tunables.toml
+# Zero duplicate pre-commit calls, zero shadow CardLedgerApi charges!
+
+[memories.FraudPlaybook]
+backend = "json_kv"
+path = "../data/fraud-playbook.json"
+
+[telemetry]
+service_name = "self-tuning-fraud-desk-shadow"
+
+[tunables]
+"FraudRoute#0" = 0.85
+
+[shadow]
+tunables_file = "../data/candidate-tunables.toml"
+divergence_log = "../data/shadow-diff.jsonl"
+sample_rate = 1.0

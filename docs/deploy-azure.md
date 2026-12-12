@@ -193,15 +193,16 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
         with: { dotnet-version: "10.0.x" }
+      - run: dotnet tool install -g AutoOrg.Cli --prerelease
 
       # 1. Fail PR immediately if any static taint wall, tunable bound, or actor invariant fails
-      - run: dotnet run --project src/core/AutoOrg.Cli -- verify examples/SimpleSupportDesk/desk.aorg
+      - run: aorg verify examples/SimpleSupportDesk/desk.aorg
 
       # 2. Seal proof-carrying OrgBundle for both MAF & LangGraph deployments
-      - run: dotnet run --project src/core/AutoOrg.Cli -- build examples/SimpleSupportDesk/desk.aorg -o dist/desk.orgir.json
+      - run: aorg build examples/SimpleSupportDesk/desk.aorg -o dist/desk.orgir.json
 
       # 3. Classify deployment impact (safe law_sha256 hot-swap vs contract_sha256 redeploy)
-      - run: dotnet run --project src/core/AutoOrg.Cli -- diff main-desk.aorg examples/SimpleSupportDesk/desk.aorg || true
+      - run: aorg diff main-desk.aorg examples/SimpleSupportDesk/desk.aorg || true
 
       # 4. Run full .NET + Python golden conformance & Z3 SMT test suites
       - run: dotnet test AutoOrg.slnx

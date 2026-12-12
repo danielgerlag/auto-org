@@ -1,0 +1,82 @@
+org SelfTuningFraudDesk version "1.0.0" {
+  msg TransactionSubmitted(tx_id: Id, amount_usd: Int, risk_score: Float)
+  msg ApprovalGranted(tx_id: Id, role: Str, payload_hash: Hash)
+  msg CurationApproved(tx_id: Id, rule_note: Str)
+  msg TransactionSettled(tx_id: Id, status: Str, amount_usd: Int)
+
+  tool CardLedgerApi {
+    effect: external_irreversible
+    op settle_charge(tx_id: Id, amount_usd: Int) -> Str
+  }
+
+  memory FraudPlaybook : kv { classification: Internal }
+  memory_group DeskOps { FraudPlaybook: read | propose | curate }
+
+  // Regulatory ceiling ($5,000) is fixed law. Risk threshold is tunable inside proven [0.45..0.90].
+  decision FraudRoute(amount_usd: Int, risk_score: Float) -> Str by table(first) {
+    when amount_usd > 5000                         => "HumanReview"
+    when risk_score >= tunable(0.85, 0.45..0.90)   => "HumanReview"
+    when true                                      => "AutoApprove"
+  }
+
+  role RiskLead { sla: 1h on_timeout -> default_reject }
+
+  actor FraudGateActor keyed_by(tx_id: Id) {
+    memory_groups: [DeskOps]
+    state {
+      settled: Bool = false
+      settled_amount: Int = 0
+      pending_amount: Int = 0
+      approvals: Set<Role> = {}
+    }
+
+    on tx: TransactionSubmitted from PaymentGateway {
+      require !settled
+      let route = decide FraudRoute(tx.amount_usd, tx.risk_score)
+      if route == "AutoApprove" {
+        settled = true
+        settled_amount = tx.amount_usd
+        call CardLedgerApi.settle_charge(tx_id, tx.amount_usd)
+        emit TransactionSettled(tx_id, "AutoApprove", tx.amount_usd) -> External
+      } else {
+        pending_amount = tx.amount_usd
+        request_approval {RiskLead} on_hash tx_id
+      }
+    }
+
+    on sig: ApprovalGranted from RiskLead {
+      require !settled && pending_amount > 0
+      approvals += sig.role
+      settled = true
+      settled_amount = pending_amount
+      call CardLedgerApi.settle_charge(tx_id, pending_amount)
+      emit TransactionSettled(tx_id, "RiskLeadApproved", pending_amount) -> External
+    }
+
+    on c: CurationApproved from RiskLead {
+      curate FraudPlaybook(c.rule_note)
+    }
+  }
+
+  learn TuneFraudRisk {
+    targets: [FraudRoute#0]
+    evaluator: frozen("eval/golden-labels.jsonl")
+    metric: accuracy
+    step_size: 0.05
+    require_approval: RiskLead
+  }
+
+  verify FraudSafetyProof {
+    bounds {
+      Id: {"TX1"}
+      amount_usd: {100, 7500}
+      risk_score: {0.20, 0.92}
+      MaxMailboxes: {3}
+      MaxAgentSteps: {1}
+    }
+    world_emit PaymentGateway : TransactionSubmitted -> FraudGateActor
+    invariant HighAmountAlwaysReviewed:
+      always forall g in FraudGateActor:
+        (g.settled && g.settled_amount > 5000) implies (RiskLead in g.approvals)
+  }
+}

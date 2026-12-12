@@ -26,10 +26,10 @@ Run this before writing any C# or Python host code:
 
 ```bash
 # Static taint/policy checks + continuous tunable proofs + exhaustive demonic-agent BFS
-dotnet run --project src/core/AutoOrg.Cli -- verify examples/SalesOrg/sales-org.aorg
+aorg verify examples/SalesOrg/sales-org.aorg
 
 # Optional: export .tla + .cfg for TLC / Apalache model checking
-dotnet run --project src/core/AutoOrg.Cli -- verify examples/SalesOrg/sales-org.aorg --emit-tla /tmp/tla-out
+aorg verify examples/SalesOrg/sales-org.aorg --emit-tla /tmp/tla-out
 
 # Optional: run unbounded Z3 SMT proofs in Python
 cd src/langgraph && .venv/bin/pytest -v
@@ -104,7 +104,7 @@ assert len(payouts) == 1  # Executed only after Manager approval
 Capture production or test envelopes as JSON and replay them offline through `OrgStepKernel` to verify deduplication, state transitions, and invariant preservation:
 
 ```bash
-dotnet run --project src/core/AutoOrg.Cli -- replay dist/desk.orgir.json traces/incident-42.json
+aorg replay dist/desk.orgir.json traces/incident-42.json
 ```
 
 ### Verify safe upgrades (`aorg diff`)
@@ -112,7 +112,7 @@ dotnet run --project src/core/AutoOrg.Cli -- replay dist/desk.orgir.json traces/
 Check whether an edit to your `.aorg` spec requires redeploying Plane 3 tool adapters (`REDEPLOY_REQUIRED` when `contract_sha256` changes) or qualifies for a hot-swap (`HOT_SWAP_SAFE` when only `law_sha256` changes):
 
 ```bash
-dotnet run --project src/core/AutoOrg.Cli -- diff main-desk.aorg new-desk.aorg
+aorg diff main-desk.aorg new-desk.aorg
 ```
 
 ### Cross-language golden parity (`aorg conformance`)
@@ -120,7 +120,7 @@ dotnet run --project src/core/AutoOrg.Cli -- diff main-desk.aorg new-desk.aorg
 Export golden .NET kernel execution vectors and replay them in Python to prove both runtimes produce identical state fields and outbox idempotency keys:
 
 ```bash
-dotnet run --project src/core/AutoOrg.Cli -- conformance examples/SimpleSupportDesk/desk.aorg \
+aorg conformance examples/SimpleSupportDesk/desk.aorg \
   -o src/langgraph/tests/fixtures/desk.conformance.json
 cd src/langgraph && .venv/bin/pytest -v
 ```
@@ -135,11 +135,11 @@ Pass `--mock-tools` to substitute every `tool` with `RecordingMockToolAdapter` a
 
 ```bash
 # Headless terminal dry-run (works offline for 0-LLM specs like learning-curve 01, 02, 05)
-dotnet run --project src/core/AutoOrg.Cli -- run examples/learning-curve/02-human-gate.aorg \
+aorg run examples/learning-curve/02-human-gate.aorg \
   --mock-tools --auto-approve
 
 # Interactive browser visualizer with mocked tools (safe for any org)
-dotnet run --project src/core/AutoOrg.Cli -- viz examples/GitHubSoftwareFactory/github-factory.aorg \
+aorg viz examples/GitHubSoftwareFactory/github-factory.aorg \
   --bindings examples/GitHubSoftwareFactory/bindings/aorg.dev.toml --mock-tools --port 5186
 ```
 

@@ -92,7 +92,7 @@ def _evaluate_profile(
             decs = step.get("decisions_evaluated") or []
             if decs:
                 outcomes[env.correlation_id] = str(decs[-1]["result"])
-            else:
+            elif env.correlation_id not in outcomes:
                 ext = next((ob for ob in step["outbox"] if ob["kind"] == "emit" and ob["target"] == "External"), None)
                 if ext is not None:
                     outcomes[env.correlation_id] = str(ext["payload"].get("status") or ext["msg_type"])

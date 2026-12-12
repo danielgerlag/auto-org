@@ -1,0 +1,644 @@
+{
+  "bundleVersion": "1.0",
+  "orgName": "SelfTuningFraudDesk",
+  "orgVersion": "1.0.0",
+  "contractSha256": "e7d7af11ae82e9ef5c62d8111f6916ee4a0e57f4654c11b62307f77f63f4dad1",
+  "lawSha256": "400975b340e6db61e4a817c662537862d24655e1eebfc3785c644842c58a671d",
+  "attestation": {
+    "tier": "dev_bfs",
+    "passed": true,
+    "exploredStates": 1072,
+    "transitionsExplored": 3159,
+    "propertiesProved": [
+      "HighAmountAlwaysReviewed"
+    ],
+    "verifierVersion": "aorg/1.0.0"
+  },
+  "ir": {
+    "name": "SelfTuningFraudDesk",
+    "version": "1.0.0",
+    "enums": [],
+    "messages": [
+      {
+        "name": "TransactionSubmitted",
+        "fields": [
+          {
+            "name": "tx_id",
+            "typeName": "Id"
+          },
+          {
+            "name": "amount_usd",
+            "typeName": "Int"
+          },
+          {
+            "name": "risk_score",
+            "typeName": "Float"
+          }
+        ]
+      },
+      {
+        "name": "ApprovalGranted",
+        "fields": [
+          {
+            "name": "tx_id",
+            "typeName": "Id"
+          },
+          {
+            "name": "role",
+            "typeName": "Str"
+          },
+          {
+            "name": "payload_hash",
+            "typeName": "Hash"
+          }
+        ]
+      },
+      {
+        "name": "CurationApproved",
+        "fields": [
+          {
+            "name": "tx_id",
+            "typeName": "Id"
+          },
+          {
+            "name": "rule_note",
+            "typeName": "Str"
+          }
+        ]
+      },
+      {
+        "name": "TransactionSettled",
+        "fields": [
+          {
+            "name": "tx_id",
+            "typeName": "Id"
+          },
+          {
+            "name": "status",
+            "typeName": "Str"
+          },
+          {
+            "name": "amount_usd",
+            "typeName": "Int"
+          }
+        ]
+      }
+    ],
+    "tools": [
+      {
+        "name": "CardLedgerApi",
+        "effect": "ExternalIrreversible",
+        "opDecls": [
+          {
+            "name": "settle_charge",
+            "params": [
+              {
+                "name": "tx_id",
+                "typeName": "Id"
+              },
+              {
+                "name": "amount_usd",
+                "typeName": "Int"
+              }
+            ],
+            "returnType": "Str"
+          }
+        ]
+      }
+    ],
+    "memories": [
+      {
+        "name": "FraudPlaybook",
+        "kind": "Kv",
+        "classification": "Internal"
+      }
+    ],
+    "memoryGroups": [
+      {
+        "name": "DeskOps",
+        "grants": {
+          "FraudPlaybook": [
+            "read",
+            "propose",
+            "curate"
+          ]
+        }
+      }
+    ],
+    "judges": [],
+    "decisions": [
+      {
+        "name": "FraudRoute",
+        "params": [
+          {
+            "name": "amount_usd",
+            "typeName": "Int"
+          },
+          {
+            "name": "risk_score",
+            "typeName": "Float"
+          }
+        ],
+        "returnType": "Str",
+        "hitPolicy": "first",
+        "rows": [
+          {
+            "condition": {
+              "$type": "binary",
+              "op": "\u003E",
+              "left": {
+                "$type": "ident",
+                "name": "amount_usd"
+              },
+              "right": {
+                "$type": "lit",
+                "value": 5000
+              }
+            },
+            "result": {
+              "$type": "lit",
+              "value": "HumanReview"
+            }
+          },
+          {
+            "condition": {
+              "$type": "binary",
+              "op": "\u003E=",
+              "left": {
+                "$type": "ident",
+                "name": "risk_score"
+              },
+              "right": {
+                "$type": "tunable",
+                "defaultVal": 0.85,
+                "minVal": 0.45,
+                "maxVal": 0.9
+              }
+            },
+            "result": {
+              "$type": "lit",
+              "value": "HumanReview"
+            }
+          },
+          {
+            "condition": {
+              "$type": "lit",
+              "value": true
+            },
+            "result": {
+              "$type": "lit",
+              "value": "AutoApprove"
+            }
+          }
+        ],
+        "utility": null,
+        "protocol": null
+      }
+    ],
+    "roles": [
+      {
+        "name": "RiskLead",
+        "timeoutAction": "default_reject",
+        "escalateTarget": null,
+        "slaDuration": "1h"
+      }
+    ],
+    "actors": [
+      {
+        "name": "FraudGateActor",
+        "keyBy": {
+          "name": "tx_id",
+          "typeName": "Id"
+        },
+        "stateFields": [
+          {
+            "name": "settled",
+            "typeName": "Bool",
+            "defaultValue": {
+              "$type": "lit",
+              "value": false
+            }
+          },
+          {
+            "name": "settled_amount",
+            "typeName": "Int",
+            "defaultValue": {
+              "$type": "lit",
+              "value": 0
+            }
+          },
+          {
+            "name": "pending_amount",
+            "typeName": "Int",
+            "defaultValue": {
+              "$type": "lit",
+              "value": 0
+            }
+          },
+          {
+            "name": "approvals",
+            "typeName": "Set\u003CRole\u003E",
+            "defaultValue": {
+              "$type": "set",
+              "elements": []
+            }
+          }
+        ],
+        "memoryGroups": [
+          "DeskOps"
+        ],
+        "handlers": [
+          {
+            "paramName": "tx",
+            "msgType": "TransactionSubmitted",
+            "allowedSources": [
+              "PaymentGateway"
+            ],
+            "body": [
+              {
+                "$type": "require",
+                "condition": {
+                  "$type": "unary",
+                  "op": "!",
+                  "operand": {
+                    "$type": "ident",
+                    "name": "settled"
+                  }
+                }
+              },
+              {
+                "$type": "let_decide",
+                "varName": "route",
+                "decisionName": "FraudRoute",
+                "args": [
+                  {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "tx"
+                    },
+                    "member": "amount_usd"
+                  },
+                  {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "tx"
+                    },
+                    "member": "risk_score"
+                  }
+                ]
+              },
+              {
+                "$type": "if",
+                "condition": {
+                  "$type": "binary",
+                  "op": "==",
+                  "left": {
+                    "$type": "ident",
+                    "name": "route"
+                  },
+                  "right": {
+                    "$type": "lit",
+                    "value": "AutoApprove"
+                  }
+                },
+                "thenBranch": [
+                  {
+                    "$type": "assign",
+                    "targetField": "settled",
+                    "value": {
+                      "$type": "lit",
+                      "value": true
+                    },
+                    "setAdd": false
+                  },
+                  {
+                    "$type": "assign",
+                    "targetField": "settled_amount",
+                    "value": {
+                      "$type": "member",
+                      "target": {
+                        "$type": "ident",
+                        "name": "tx"
+                      },
+                      "member": "amount_usd"
+                    },
+                    "setAdd": false
+                  },
+                  {
+                    "$type": "let_call",
+                    "varName": null,
+                    "toolName": "CardLedgerApi",
+                    "opName": "settle_charge",
+                    "args": [
+                      {
+                        "$type": "ident",
+                        "name": "tx_id"
+                      },
+                      {
+                        "$type": "member",
+                        "target": {
+                          "$type": "ident",
+                          "name": "tx"
+                        },
+                        "member": "amount_usd"
+                      }
+                    ]
+                  },
+                  {
+                    "$type": "emit",
+                    "msgType": "TransactionSettled",
+                    "args": [
+                      {
+                        "$type": "ident",
+                        "name": "tx_id"
+                      },
+                      {
+                        "$type": "lit",
+                        "value": "AutoApprove"
+                      },
+                      {
+                        "$type": "member",
+                        "target": {
+                          "$type": "ident",
+                          "name": "tx"
+                        },
+                        "member": "amount_usd"
+                      }
+                    ],
+                    "targets": [
+                      "External"
+                    ]
+                  }
+                ],
+                "elseBranch": [
+                  {
+                    "$type": "assign",
+                    "targetField": "pending_amount",
+                    "value": {
+                      "$type": "member",
+                      "target": {
+                        "$type": "ident",
+                        "name": "tx"
+                      },
+                      "member": "amount_usd"
+                    },
+                    "setAdd": false
+                  },
+                  {
+                    "$type": "request_approval",
+                    "rolesExpr": {
+                      "$type": "set",
+                      "elements": [
+                        {
+                          "$type": "ident",
+                          "name": "RiskLead"
+                        }
+                      ]
+                    },
+                    "payloadHashExpr": {
+                      "$type": "ident",
+                      "name": "tx_id"
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "paramName": "sig",
+            "msgType": "ApprovalGranted",
+            "allowedSources": [
+              "RiskLead"
+            ],
+            "body": [
+              {
+                "$type": "require",
+                "condition": {
+                  "$type": "binary",
+                  "op": "\u0026\u0026",
+                  "left": {
+                    "$type": "unary",
+                    "op": "!",
+                    "operand": {
+                      "$type": "ident",
+                      "name": "settled"
+                    }
+                  },
+                  "right": {
+                    "$type": "binary",
+                    "op": "\u003E",
+                    "left": {
+                      "$type": "ident",
+                      "name": "pending_amount"
+                    },
+                    "right": {
+                      "$type": "lit",
+                      "value": 0
+                    }
+                  }
+                }
+              },
+              {
+                "$type": "assign",
+                "targetField": "approvals",
+                "value": {
+                  "$type": "member",
+                  "target": {
+                    "$type": "ident",
+                    "name": "sig"
+                  },
+                  "member": "role"
+                },
+                "setAdd": true
+              },
+              {
+                "$type": "assign",
+                "targetField": "settled",
+                "value": {
+                  "$type": "lit",
+                  "value": true
+                },
+                "setAdd": false
+              },
+              {
+                "$type": "assign",
+                "targetField": "settled_amount",
+                "value": {
+                  "$type": "ident",
+                  "name": "pending_amount"
+                },
+                "setAdd": false
+              },
+              {
+                "$type": "let_call",
+                "varName": null,
+                "toolName": "CardLedgerApi",
+                "opName": "settle_charge",
+                "args": [
+                  {
+                    "$type": "ident",
+                    "name": "tx_id"
+                  },
+                  {
+                    "$type": "ident",
+                    "name": "pending_amount"
+                  }
+                ]
+              },
+              {
+                "$type": "emit",
+                "msgType": "TransactionSettled",
+                "args": [
+                  {
+                    "$type": "ident",
+                    "name": "tx_id"
+                  },
+                  {
+                    "$type": "lit",
+                    "value": "RiskLeadApproved"
+                  },
+                  {
+                    "$type": "ident",
+                    "name": "pending_amount"
+                  }
+                ],
+                "targets": [
+                  "External"
+                ]
+              }
+            ]
+          },
+          {
+            "paramName": "c",
+            "msgType": "CurationApproved",
+            "allowedSources": [
+              "RiskLead"
+            ],
+            "body": [
+              {
+                "$type": "curate_memory",
+                "memoryName": "FraudPlaybook",
+                "entryExpr": {
+                  "$type": "member",
+                  "target": {
+                    "$type": "ident",
+                    "name": "c"
+                  },
+                  "member": "rule_note"
+                }
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "agents": [],
+    "policies": [],
+    "verifications": [
+      {
+        "name": "FraudSafetyProof",
+        "bounds": {
+          "Id": [
+            "TX1"
+          ],
+          "amount_usd": [
+            100,
+            7500
+          ],
+          "risk_score": [
+            0.2,
+            0.92
+          ],
+          "MaxMailboxes": [
+            3
+          ],
+          "MaxAgentSteps": [
+            1
+          ]
+        },
+        "externalEmits": [
+          {
+            "externalName": "PaymentGateway",
+            "msgType": "TransactionSubmitted",
+            "targetActor": "FraudGateActor"
+          }
+        ],
+        "invariants": [
+          {
+            "name": "HighAmountAlwaysReviewed",
+            "quantifierVar": "g",
+            "targetCollection": "FraudGateActor",
+            "predicate": {
+              "$type": "binary",
+              "op": "implies",
+              "left": {
+                "$type": "binary",
+                "op": "\u0026\u0026",
+                "left": {
+                  "$type": "member",
+                  "target": {
+                    "$type": "ident",
+                    "name": "g"
+                  },
+                  "member": "settled"
+                },
+                "right": {
+                  "$type": "binary",
+                  "op": "\u003E",
+                  "left": {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "g"
+                    },
+                    "member": "settled_amount"
+                  },
+                  "right": {
+                    "$type": "lit",
+                    "value": 5000
+                  }
+                }
+              },
+              "right": {
+                "$type": "binary",
+                "op": "in",
+                "left": {
+                  "$type": "ident",
+                  "name": "RiskLead"
+                },
+                "right": {
+                  "$type": "member",
+                  "target": {
+                    "$type": "ident",
+                    "name": "g"
+                  },
+                  "member": "approvals"
+                }
+              }
+            }
+          }
+        ],
+        "temporals": []
+      }
+    ],
+    "externFns": [],
+    "skills": [],
+    "imports": [],
+    "learnDecls": [
+      {
+        "name": "TuneFraudRisk",
+        "targets": [
+          "FraudRoute#0"
+        ],
+        "frozenEvaluatorPath": "eval/golden-labels.jsonl",
+        "evaluatorIsFrozen": true,
+        "metric": "accuracy",
+        "stepSize": 0.05,
+        "requireApprovalRole": "RiskLead"
+      }
+    ]
+  },
+  "rawSource": "org SelfTuningFraudDesk version \u00221.0.0\u0022 {\n  msg TransactionSubmitted(tx_id: Id, amount_usd: Int, risk_score: Float)\n  msg ApprovalGranted(tx_id: Id, role: Str, payload_hash: Hash)\n  msg CurationApproved(tx_id: Id, rule_note: Str)\n  msg TransactionSettled(tx_id: Id, status: Str, amount_usd: Int)\n\n  tool CardLedgerApi {\n    effect: external_irreversible\n    op settle_charge(tx_id: Id, amount_usd: Int) -\u003E Str\n  }\n\n  memory FraudPlaybook : kv { classification: Internal }\n  memory_group DeskOps { FraudPlaybook: read | propose | curate }\n\n  // Regulatory ceiling ($5,000) is fixed law. Risk threshold is tunable inside proven [0.45..0.90].\n  decision FraudRoute(amount_usd: Int, risk_score: Float) -\u003E Str by table(first) {\n    when amount_usd \u003E 5000                         =\u003E \u0022HumanReview\u0022\n    when risk_score \u003E= tunable(0.85, 0.45..0.90)   =\u003E \u0022HumanReview\u0022\n    when true                                      =\u003E \u0022AutoApprove\u0022\n  }\n\n  role RiskLead { sla: 1h on_timeout -\u003E default_reject }\n\n  actor FraudGateActor keyed_by(tx_id: Id) {\n    memory_groups: [DeskOps]\n    state {\n      settled: Bool = false\n      settled_amount: Int = 0\n      pending_amount: Int = 0\n      approvals: Set\u003CRole\u003E = {}\n    }\n\n    on tx: TransactionSubmitted from PaymentGateway {\n      require !settled\n      let route = decide FraudRoute(tx.amount_usd, tx.risk_score)\n      if route == \u0022AutoApprove\u0022 {\n        settled = true\n        settled_amount = tx.amount_usd\n        call CardLedgerApi.settle_charge(tx_id, tx.amount_usd)\n        emit TransactionSettled(tx_id, \u0022AutoApprove\u0022, tx.amount_usd) -\u003E External\n      } else {\n        pending_amount = tx.amount_usd\n        request_approval {RiskLead} on_hash tx_id\n      }\n    }\n\n    on sig: ApprovalGranted from RiskLead {\n      require !settled \u0026\u0026 pending_amount \u003E 0\n      approvals \u002B= sig.role\n      settled = true\n      settled_amount = pending_amount\n      call CardLedgerApi.settle_charge(tx_id, pending_amount)\n      emit TransactionSettled(tx_id, \u0022RiskLeadApproved\u0022, pending_amount) -\u003E External\n    }\n\n    on c: CurationApproved from RiskLead {\n      curate FraudPlaybook(c.rule_note)\n    }\n  }\n\n  learn TuneFraudRisk {\n    targets: [FraudRoute#0]\n    evaluator: frozen(\u0022eval/golden-labels.jsonl\u0022)\n    metric: accuracy\n    step_size: 0.05\n    require_approval: RiskLead\n  }\n\n  verify FraudSafetyProof {\n    bounds {\n      Id: {\u0022TX1\u0022}\n      amount_usd: {100, 7500}\n      risk_score: {0.20, 0.92}\n      MaxMailboxes: {3}\n      MaxAgentSteps: {1}\n    }\n    world_emit PaymentGateway : TransactionSubmitted -\u003E FraudGateActor\n    invariant HighAmountAlwaysReviewed:\n      always forall g in FraudGateActor:\n        (g.settled \u0026\u0026 g.settled_amount \u003E 5000) implies (RiskLead in g.approvals)\n  }\n}\n"
+}

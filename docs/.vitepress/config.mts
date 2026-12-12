@@ -75,6 +75,7 @@ export default defineConfig({
         items: [
           { text: 'Remembering Chatbot App', link: '/chatbot-tutorial' },
           { text: 'GitHub Software Factory', link: '/github-factory-tutorial' },
+          { text: 'Self-Learning Loop Tutorial', link: '/self-learning-tutorial' },
           { text: 'MAF (.NET) Integration', link: '/maf-guide' },
           { text: 'LangGraph (Python) Integration', link: '/langgraph-guide' },
           { text: 'Deploying to Azure', link: '/deploy-azure' }
@@ -114,6 +115,7 @@ export default defineConfig({
         items: [
           { text: 'Remembering Chatbot App', link: '/chatbot-tutorial' },
           { text: 'GitHub Software Factory', link: '/github-factory-tutorial' },
+          { text: 'Self-Learning Loop Tutorial', link: '/self-learning-tutorial' },
           { text: 'MAF (.NET) Integration', link: '/maf-guide' },
           { text: 'LangGraph (Python) Integration', link: '/langgraph-guide' },
           { text: 'Deploying to Azure', link: '/deploy-azure' }

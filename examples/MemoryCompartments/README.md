@@ -69,6 +69,6 @@ dotnet run --project examples/MemoryCompartments/maf
 src/langgraph/.venv/bin/python examples/MemoryCompartments/langgraph/app.py
 
 # Interactive topology visualizer via `aorg viz` (http://127.0.0.1:5182)
-dotnet run --project src/core/AutoOrg.Cli -- viz examples/MemoryCompartments/memory-demo.aorg \
+aorg viz examples/MemoryCompartments/memory-demo.aorg \
   --bindings examples/MemoryCompartments/bindings/aorg.dev.toml --mock-tools --port 5182
 ```

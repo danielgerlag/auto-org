@@ -87,7 +87,7 @@ Every runtime maps `[threads.compaction]` (and per-agent `[agents.<Name>.compact
 dotnet run --project examples/MemoryCompartments/maf
 
 # Or watch memory reads, writes, and quarantined proposals live in `aorg viz` (http://127.0.0.1:5182)
-dotnet run --project src/core/AutoOrg.Cli -- viz examples/MemoryCompartments/memory-demo.aorg \
+aorg viz examples/MemoryCompartments/memory-demo.aorg \
   --bindings examples/MemoryCompartments/bindings/aorg.dev.toml --mock-tools --port 5182
 
 # LangGraph (Python 3.12)

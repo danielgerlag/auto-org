@@ -81,10 +81,10 @@ verify GitHubFactoryProofs {
 Verify the spec and build the shared Plane 1 `OrgBundle` and Python contracts:
 
 ```bash
-dotnet run --project src/core/AutoOrg.Cli -- verify examples/GitHubSoftwareFactory/github-factory.aorg
-dotnet run --project src/core/AutoOrg.Cli -- build examples/GitHubSoftwareFactory/github-factory.aorg \
+aorg verify examples/GitHubSoftwareFactory/github-factory.aorg
+aorg build examples/GitHubSoftwareFactory/github-factory.aorg \
   -o examples/GitHubSoftwareFactory/langgraph/github-factory.orgir.json
-dotnet run --project src/core/AutoOrg.Cli -- contracts examples/GitHubSoftwareFactory/github-factory.aorg \
+aorg contracts examples/GitHubSoftwareFactory/github-factory.aorg \
   --lang python -o examples/GitHubSoftwareFactory/langgraph/contracts.py
 ```
 
@@ -185,7 +185,7 @@ gh issue list --repo <owner>/<repo>
 dotnet build examples/GitHubSoftwareFactory/maf/GitHubSoftwareFactory.csproj
 
 # 2. Launch `aorg viz` plugged into your real GitHub repo tools
-dotnet run --project src/core/AutoOrg.Cli -- viz examples/GitHubSoftwareFactory/github-factory.aorg \
+aorg viz examples/GitHubSoftwareFactory/github-factory.aorg \
   --bindings examples/GitHubSoftwareFactory/bindings/aorg.dev.toml \
   --tools-assembly examples/GitHubSoftwareFactory/maf/bin/Debug/net10.0/GitHubSoftwareFactory.dll \
   --opt repo=<owner>/<repo> --port 5186
@@ -200,7 +200,7 @@ Drive it live from your browser:
 
 > **Safe dry-run mode.** To explore the topology without touching GitHub, omit `--tools-assembly` and pass `--mock-tools`:
 > ```bash
-> dotnet run --project src/core/AutoOrg.Cli -- viz examples/GitHubSoftwareFactory/github-factory.aorg \
+> aorg viz examples/GitHubSoftwareFactory/github-factory.aorg \
 >   --bindings examples/GitHubSoftwareFactory/bindings/aorg.dev.toml --mock-tools --port 5186
 > ```
 

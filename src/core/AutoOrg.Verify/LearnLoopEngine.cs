@@ -231,7 +231,8 @@ public static class LearnLoopEngine
                 states[skey] = c.NewState;
                 if (c.DecisionsEvaluated.Count > 0)
                     outcomes[env.CorrelationId] = c.DecisionsEvaluated[^1].ResultSummary;
-                else if (c.Outbox.OfType<EmitMessageOutbox>().FirstOrDefault(e => e.Target == "External") is { } ext)
+                else if (!outcomes.ContainsKey(env.CorrelationId)
+                    && c.Outbox.OfType<EmitMessageOutbox>().FirstOrDefault(e => e.Target == "External") is { } ext)
                     outcomes[env.CorrelationId] = ext.Payload.TryGetValue("status", out var s) && s is not null ? s.ToString()! : ext.MsgType;
                 foreach (var unstashed in c.UnstashedToReplay)
                     queue.Enqueue((unstashed, null));

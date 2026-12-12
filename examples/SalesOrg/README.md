@@ -24,7 +24,7 @@ src/langgraph/.venv/bin/python examples/SalesOrg/langgraph/app.py
 
 # Visualize live via `aorg viz` (plugged into SalesOrgToolModule — zero viz code in Program.cs!)
 dotnet build examples/SalesOrg/maf/SalesOrg.csproj
-dotnet run --project src/core/AutoOrg.Cli -- viz examples/SalesOrg/sales-org.aorg \
+aorg viz examples/SalesOrg/sales-org.aorg \
   --bindings examples/SalesOrg/bindings/aorg.dev.toml \
   --tools-assembly examples/SalesOrg/maf/bin/Debug/net10.0/SalesOrg.dll --port 5189
 ```

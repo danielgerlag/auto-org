@@ -69,33 +69,34 @@ Combines all three `decision` forms (`ScoreDeal` `by utility`, `RequiredRoles` `
 
 ---
 
-## Part 2: 9 dual-runtime live apps (MAF `.NET 10` and LangGraph `Python 3.12`)
+## Part 2: 10 dual-runtime live apps (MAF `.NET 10` and LangGraph `Python 3.12`)
 Every runnable example ships side-by-side Microsoft Agent Framework (`.NET 10`) and LangGraph (`Python 3.12`) implementations sharing the same `.aorg` spec, verified Plane 1 `OrgBundle`, and `bindings/aorg.dev.toml`:
 
 | # | Example | What it covers | MAF (`.NET 10`) | LangGraph (`Python 3.12`) |
 | :---: | :--- | :--- | :--- | :--- |
 | 1 | SimpleSupportDesk | Starter org: 1 judge, 2 decisions, 1 agent, 1 actor, Manager gate, outbox payout | `dotnet run --project examples/SimpleSupportDesk/maf` | `src/langgraph/.venv/bin/python examples/SimpleSupportDesk/langgraph/app.py` |
-| 2 | RememberingChatBot | Azure-deployable web chat app, cross-session KV + Foundry vectors, `thread_by`, secret guard | `dotnet run --project examples/RememberingChatBot/maf` (`:8080`) | `src/langgraph/.venv/bin/python examples/RememberingChatBot/langgraph/app.py` (`:8080`) |
-| 3 | MemoryCompartments | `private_memory`, overlapping groups, `Restricted` wall, SHA-256 artifacts, hash-chained log | `dotnet run --project examples/MemoryCompartments/maf` | `src/langgraph/.venv/bin/python examples/MemoryCompartments/langgraph/app.py` |
-| 4 | SocialGraph | Live SVG web app of 4 persona agents chatting randomly with proven `hops <= 4` termination | `dotnet run --project examples/SocialGraph/maf` (`:8082`) | `src/langgraph/.venv/bin/python examples/SocialGraph/langgraph/app.py` (`:8082`) |
-| 5 | MiniSoftwareFactory | Multi-vendor (`gpt-6.2-sol` + `DeepSeek-V4-Flash`), real `.NET 10` CI, hash-pinned `TechLead` gate | `dotnet run --project examples/MiniSoftwareFactory/maf` | `src/langgraph/.venv/bin/python examples/MiniSoftwareFactory/langgraph/app.py` |
-| 6 | GitHubSoftwareFactory | Connected to a real GitHub repo: issue triage -> bug/feature agents -> `unittest` -> review -> PR | `dotnet run --project examples/GitHubSoftwareFactory/maf -- --repo owner/repo --issue 1` | `src/langgraph/.venv/bin/python examples/GitHubSoftwareFactory/langgraph/app.py --repo owner/repo --issue 2` |
-| 7 | SalesOrg | Marketing -> simulated customer -> sales negotiation (`SalesVP` gate) -> finance ledger and stock | `dotnet run --project examples/SalesOrg/maf` | `src/langgraph/.venv/bin/python examples/SalesOrg/langgraph/app.py` |
-| 8 | MicroSaaSCompany | Full 5-department SaaS company: Support (PII wall) -> Engineering (CI + `TechLead` gate) -> Marketing -> Finance (`Founder` gate + cash cap) | `dotnet run --project examples/MicroSaaSCompany/maf` | `src/langgraph/.venv/bin/python examples/MicroSaaSCompany/langgraph/app.py` |
-| 9 | TutorialVideoStudio | Storyboard -> script + Producer gate -> voiceover + animated SVG diagrams + live Playwright recording -> QA -> `ffmpeg` MP4 | `dotnet run --project examples/TutorialVideoStudio/maf` | `src/langgraph/.venv/bin/python examples/TutorialVideoStudio/langgraph/app.py` |
+| 2 | SelfTuningFraudDesk | Offline closed-loop v1.2 example: quarantine `aorg curate` + in-spec `curate`, bounded `aorg learn`, `[shadow]` + `aorg shadow-report` ([Tutorial](/self-learning-tutorial)) | `dotnet run --project examples/SelfTuningFraudDesk/maf` | `src/langgraph/.venv/bin/python examples/SelfTuningFraudDesk/langgraph/app.py` |
+| 3 | RememberingChatBot | Azure-deployable web chat app, cross-session KV + Foundry vectors, `thread_by`, secret guard | `dotnet run --project examples/RememberingChatBot/maf` (`:8080`) | `src/langgraph/.venv/bin/python examples/RememberingChatBot/langgraph/app.py` (`:8080`) |
+| 4 | MemoryCompartments | `private_memory`, overlapping groups, `Restricted` wall, SHA-256 artifacts, hash-chained log | `dotnet run --project examples/MemoryCompartments/maf` | `src/langgraph/.venv/bin/python examples/MemoryCompartments/langgraph/app.py` |
+| 5 | SocialGraph | Live SVG web app of 4 persona agents chatting randomly with proven `hops <= 4` termination | `dotnet run --project examples/SocialGraph/maf` (`:8082`) | `src/langgraph/.venv/bin/python examples/SocialGraph/langgraph/app.py` (`:8082`) |
+| 6 | MiniSoftwareFactory | Multi-vendor (`gpt-6.2-sol` + `DeepSeek-V4-Flash`), real `.NET 10` CI, hash-pinned `TechLead` gate | `dotnet run --project examples/MiniSoftwareFactory/maf` | `src/langgraph/.venv/bin/python examples/MiniSoftwareFactory/langgraph/app.py` |
+| 7 | GitHubSoftwareFactory | Connected to a real GitHub repo: issue triage -> bug/feature agents -> `unittest` -> review -> PR | `dotnet run --project examples/GitHubSoftwareFactory/maf -- --repo owner/repo --issue 1` | `src/langgraph/.venv/bin/python examples/GitHubSoftwareFactory/langgraph/app.py --repo owner/repo --issue 2` |
+| 8 | SalesOrg | Marketing -> simulated customer -> sales negotiation (`SalesVP` gate) -> finance ledger and stock | `dotnet run --project examples/SalesOrg/maf` | `src/langgraph/.venv/bin/python examples/SalesOrg/langgraph/app.py` |
+| 9 | MicroSaaSCompany | Full 5-department SaaS company: Support (PII wall) -> Engineering (CI + `TechLead` gate) -> Marketing -> Finance (`Founder` gate + cash cap) | `dotnet run --project examples/MicroSaaSCompany/maf` | `src/langgraph/.venv/bin/python examples/MicroSaaSCompany/langgraph/app.py` |
+| 10 | TutorialVideoStudio | Storyboard -> script + Producer gate -> voiceover + animated SVG diagrams + live Playwright recording -> QA -> `ffmpeg` MP4 | `dotnet run --project examples/TutorialVideoStudio/maf` | `src/langgraph/.venv/bin/python examples/TutorialVideoStudio/langgraph/app.py` |
 
 ### Run or visualize any level without C# boilerplate
 
 ```bash
 # Run Levels 01, 02, and 05 completely offline in the terminal with auto-stubbed tools & externs:
-dotnet run --project src/core/AutoOrg.Cli -- run examples/learning-curve/02-human-gate.aorg --mock-tools --auto-approve
-dotnet run --project src/core/AutoOrg.Cli -- run examples/learning-curve/05-concurrency-and-extern.aorg --mock-tools
+aorg run examples/learning-curve/02-human-gate.aorg --mock-tools --auto-approve
+aorg run examples/learning-curve/05-concurrency-and-extern.aorg --mock-tools
 
 # Run Levels 03, 04, and 06 live against Foundry using the shared bindings file:
-dotnet run --project src/core/AutoOrg.Cli -- run examples/learning-curve/04-system1-judge.aorg \
+aorg run examples/learning-curve/04-system1-judge.aorg \
   --bindings examples/learning-curve/aorg.dev.toml --mock-tools --auto-approve
 
 # Open ANY level in the interactive browser visualizer (with auto-derived scenario buttons & live Approve/Reject):
-dotnet run --project src/core/AutoOrg.Cli -- viz examples/learning-curve/06-multi-agent-decisions.aorg \
+aorg viz examples/learning-curve/06-multi-agent-decisions.aorg \
   --bindings examples/learning-curve/aorg.dev.toml --mock-tools --port 5181
 ```

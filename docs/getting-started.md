@@ -67,10 +67,10 @@ verify SupportGuarantees {
 
 ```bash
 # Run static/taint checks + continuous tunable proofs + exhaustive BFS model check
-dotnet run --project src/core/AutoOrg.Cli -- verify examples/SimpleSupportDesk/desk.aorg
+aorg verify examples/SimpleSupportDesk/desk.aorg
 
 # Seal the proof-carrying Plane 1 OrgBundle (contract_sha256 + law_sha256 + structured JSON IR)
-dotnet run --project src/core/AutoOrg.Cli -- build examples/SimpleSupportDesk/desk.aorg -o /tmp/desk.orgir.json
+aorg build examples/SimpleSupportDesk/desk.aorg -o /tmp/desk.orgir.json
 ```
 
 ---
@@ -78,7 +78,7 @@ dotnet run --project src/core/AutoOrg.Cli -- build examples/SimpleSupportDesk/de
 ## 3. Launch the interactive network visualizer
 
 ```bash
-dotnet run --project src/core/AutoOrg.Cli -- viz examples/SimpleSupportDesk/desk.aorg \
+aorg viz examples/SimpleSupportDesk/desk.aorg \
   --bindings examples/SimpleSupportDesk/bindings/aorg.dev.toml --mock-tools --port 5180
 ```
 
@@ -110,7 +110,7 @@ cd src/langgraph && .venv/bin/pytest -v
 ## 5. Scaffold your own project
 
 ```bash
-dotnet run --project src/core/AutoOrg.Cli -- init ./my-org --target foundry
+aorg init ./my-org --target foundry
 # or:
-dotnet run --project src/core/AutoOrg.Cli -- init ./my-org --target langgraph
+aorg init ./my-org --target langgraph
 ```

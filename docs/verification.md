@@ -48,7 +48,7 @@ To keep the .NET and Python runtimes bit-for-bit identical without maintaining t
 
 ```bash
 # Export golden OrgStepKernel vectors from .NET
-dotnet run --project src/core/AutoOrg.Cli -- conformance examples/SimpleSupportDesk/desk.aorg -o src/langgraph/tests/fixtures/desk.conformance.json
+aorg conformance examples/SimpleSupportDesk/desk.aorg -o src/langgraph/tests/fixtures/desk.conformance.json
 
 # Replay and assert identical state fields, outcomes, and idempotency keys in Python
 cd src/langgraph && .venv/bin/pytest -v
@@ -67,8 +67,8 @@ mkdir -p ~/.aorg/tools
 curl -fsSL https://github.com/tlaplus/tlaplus/releases/latest/download/tla2tools.jar -o ~/.aorg/tools/tla2tools.jar
 
 # 2. Verify any .aorg spec with TLC (or seal a ProofPolicy.StrictFormal OrgBundle)
-dotnet run --project src/core/AutoOrg.Cli -- verify examples/GitHubSoftwareFactory/github-factory.aorg --backend tlc
-dotnet run --project src/core/AutoOrg.Cli -- build  examples/GitHubSoftwareFactory/github-factory.aorg --backend tlc
+aorg verify examples/GitHubSoftwareFactory/github-factory.aorg --backend tlc
+aorg build  examples/GitHubSoftwareFactory/github-factory.aorg --backend tlc
 
 # 3. Verify auto-org's own core runtime protocol specs (`specs/tla/`)
 mise exec -- java -cp ~/.aorg/tools/tla2tools.jar tlc2.TLC -workers auto -cleanup -deadlock -config specs/tla/TwoPhaseOutbox.cfg specs/tla/TwoPhaseOutbox.tla

@@ -113,12 +113,12 @@ src/langgraph/.venv/bin/python examples/GitHubSoftwareFactory/langgraph/app.py \
 #    Open http://127.0.0.1:5186, type any GitHub issue number (e.g. `6` or `#6`) into the dispatch box,
 #    and watch the factory triage it, run tests + review, and open a real PR!
 dotnet build examples/GitHubSoftwareFactory/maf/GitHubSoftwareFactory.csproj
-dotnet run --project src/core/AutoOrg.Cli -- viz examples/GitHubSoftwareFactory/github-factory.aorg \
+aorg viz examples/GitHubSoftwareFactory/github-factory.aorg \
   --bindings examples/GitHubSoftwareFactory/bindings/aorg.copilot.toml \
   --tools-assembly examples/GitHubSoftwareFactory/maf/bin/Debug/net10.0/GitHubSoftwareFactory.dll \
   --opt repo=danielgerlag/auto-org-factory-demo --port 5186
 
 # 2. Safe dry-run visualizer with mocked tools (no branches pushed or PRs opened)
-dotnet run --project src/core/AutoOrg.Cli -- viz examples/GitHubSoftwareFactory/github-factory.aorg \
+aorg viz examples/GitHubSoftwareFactory/github-factory.aorg \
   --bindings examples/GitHubSoftwareFactory/bindings/aorg.copilot.toml --mock-tools --port 5186
 ```

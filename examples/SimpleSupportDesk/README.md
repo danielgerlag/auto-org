@@ -60,6 +60,6 @@ dotnet run --project examples/SimpleSupportDesk/maf
 src/langgraph/.venv/bin/python examples/SimpleSupportDesk/langgraph/app.py
 
 # Interactive browser visualizer via `aorg viz` (http://127.0.0.1:5180)
-dotnet run --project src/core/AutoOrg.Cli -- viz examples/SimpleSupportDesk/desk.aorg \
+aorg viz examples/SimpleSupportDesk/desk.aorg \
   --bindings examples/SimpleSupportDesk/bindings/aorg.dev.toml --mock-tools --port 5180
 ```
