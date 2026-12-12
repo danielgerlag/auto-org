@@ -1,0 +1,19 @@
+[foundry]
+endpoint = "${FOUNDRY_ENDPOINT}"
+
+[models.tiers.standard]
+deployment = "gpt-5.4-mini"
+
+[memories.OrgKnowledge]
+backend = "git_memory_graph"
+path = "../data/org-knowledge-clone"
+remote = "${MEMORY_GRAPH_REMOTE}"
+mode = "propose"
+token = "${GITHUB_TOKEN}"
+sync_on_start = "true"
+auto_publish = "true"
+scope = "ops"
+node_kind = "claim"
+
+[actors]
+backend = "in_memory"

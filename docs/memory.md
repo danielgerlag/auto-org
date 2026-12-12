@@ -16,7 +16,20 @@ Real organizations do not dump every agent into one flat vector database. `auto-
 | `kv` | Mutable key-value state | `json_kv` (atomic JSON file per store/agent) | Cosmos DB / Redis / Postgres |
 | `artifact` | Immutable versioned documents | `artifact_dir` (content-addressed `<sha256>.txt` + `index.json`) | Azure Blob Storage (immutable) / S3 |
 | `semantic` | Vector similarity search + `propose` quarantine | `foundry_embeddings` (live `text-embedding-3-small` vectors + cosine search) | Foundry IQ / Azure AI Search / `pgvector` |
+| `graph` | Labeled directed knowledge graph + `propose` quarantine | `git_memory_graph` ([`danielgerlag/memory-graph`](https://github.com/danielgerlag/memory-graph) Git-backed Markdown graph) | Git-backed Markdown repo / Graph DB |
 | `log` | Append-only tamper-evident trail | `jsonl_hash_log` (SHA-256 hash-chained `.jsonl` with `VerifyHashChain()`) | Cosmos DB Change Feed / Immutable Ledger |
+
+### Opt-in graph backend capabilities
+
+Not every `graph` backend supports every advanced operation. Backends opt into graph capabilities independently via interface / `Protocol` implementation, and the agent runtime exposes each graph tool **only** when both the concrete backend opts in and the agent's `memory_group` ACL permits it:
+
+| Capability (`.NET` / `Python`) | Required ACL | Agent tools exposed |
+| :--- | :---: | :--- |
+| `IGraphTraversalCapability` / `GraphTraversalCapability` | `read` | `query_memory_<Store>(query?, kind?, tag?)`, `graph_neighbors_<Store>(node_id, direction?, edge_label?, depth?)` |
+| `IGraphMutationCapability` / `GraphMutationCapability` | `write` | `graph_link_<Store>(from_node_id, edge_label, to_node_id)`, `graph_unlink_<Store>(...)` |
+| `IGraphLineageCapability` / `GraphLineageCapability` | `read` / `write` | `graph_review_<Store>()` (`read`), `graph_supersede_<Store>(old_node_id, label, body, source_uri?)` (`write`) |
+
+`git_memory_graph` opts into all three. `InMemoryStoreBackend` opts into none, so agents bound to an in-memory `graph` store never see unsupported graph tools.
 
 ---
 
@@ -52,6 +65,20 @@ path = "../data/incident-knowledge.vectors.json"
 [memories.IncidentAuditLog]
 backend = "jsonl_hash_log"
 path = "../data/incident-audit.jsonl"
+
+[memories.OrgKnowledgeGraph]
+backend = "git_memory_graph"
+path = "../data/knowledge-graph"
+remote = "https://github.com/org/team-memory.git"  # optional: auto-clones/attaches remote GitHub repo
+# store = "team"                                   # alternative: use .memory-graph.json named store
+mode = "propose"                                   # read | propose | write (when attached to remote)
+token = "${GITHUB_TOKEN}"                          # optional: injected via ephemeral XDG git credential helper (never written to disk/URL)
+sync_on_start = "true"                             # runs `fetch` on startup
+auto_publish = "true"                              # pushes proposal branch `refs/heads/memory-graph/<op_id>` after writes
+scope = "ops"                                      # optional; defaults to store name
+node_kind = "claim"                                # optional; defaults to "claim"
+# python = "${MEMORY_GRAPH_PYTHON}"                # optional; auto-discovered from installed memory-graph skill .venv
+# script = "${MEMORY_GRAPH_SCRIPT}"                # optional; auto-discovered from installed memory-graph skill
 
 [memories."TriageAgent.triage_notes"]
 backend = "json_kv"

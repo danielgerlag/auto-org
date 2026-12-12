@@ -190,7 +190,7 @@ actor OrderGate keyed_by(order_id: Id) {
 ### Message handler routing ACL (`on`)
 
 ```aorg
-on <param>: <MsgType> from <Sender1>, <Sender2> {
+on <param>: <MsgType> from <Sender1> | <Sender2> {
   // statements
 }
 ```

@@ -1,0 +1,282 @@
+{
+  "bundleVersion": "1.0",
+  "orgName": "GitKnowledgeDesk",
+  "orgVersion": "1.0.0",
+  "contractSha256": "3cae62f56c0159fda0a8eec1220e76c17d04bb96abcd2ccf2e76a6b7cf318e27",
+  "lawSha256": "a801266a99cd937eed4866b4f6436075c39075cb237face520f7974137923e85",
+  "attestation": {
+    "tier": "dev_bfs",
+    "passed": true,
+    "exploredStates": 3,
+    "transitionsExplored": 2,
+    "propertiesProved": [
+      "NonNegativePublished"
+    ],
+    "verifierVersion": "aorg/1.0.0"
+  },
+  "ir": {
+    "name": "GitKnowledgeDesk",
+    "version": "1.0.0",
+    "enums": [],
+    "messages": [
+      {
+        "name": "ResearchQuestion",
+        "fields": [
+          {
+            "name": "req_id",
+            "typeName": "Id"
+          },
+          {
+            "name": "question",
+            "typeName": "Str"
+          }
+        ]
+      },
+      {
+        "name": "PublishKnowledge",
+        "fields": [
+          {
+            "name": "req_id",
+            "typeName": "Id"
+          },
+          {
+            "name": "fact",
+            "typeName": "Str"
+          }
+        ]
+      },
+      {
+        "name": "KnowledgePublished",
+        "fields": [
+          {
+            "name": "req_id",
+            "typeName": "Id"
+          },
+          {
+            "name": "fact",
+            "typeName": "Str"
+          }
+        ]
+      }
+    ],
+    "tools": [],
+    "memories": [
+      {
+        "name": "OrgKnowledge",
+        "kind": "Graph",
+        "classification": "Internal"
+      }
+    ],
+    "memoryGroups": [
+      {
+        "name": "ReaderPropose",
+        "grants": {
+          "OrgKnowledge": [
+            "read",
+            "propose"
+          ]
+        }
+      },
+      {
+        "name": "StewardCurate",
+        "grants": {
+          "OrgKnowledge": [
+            "read",
+            "write",
+            "curate"
+          ]
+        }
+      }
+    ],
+    "judges": [],
+    "decisions": [],
+    "roles": [
+      {
+        "name": "KnowledgeSteward",
+        "timeoutAction": "default_reject",
+        "escalateTarget": null,
+        "slaDuration": "4h"
+      }
+    ],
+    "actors": [
+      {
+        "name": "StewardActor",
+        "keyBy": {
+          "name": "req_id",
+          "typeName": "Id"
+        },
+        "stateFields": [
+          {
+            "name": "published_count",
+            "typeName": "Int",
+            "defaultValue": {
+              "$type": "lit",
+              "value": 0
+            }
+          }
+        ],
+        "memoryGroups": [
+          "StewardCurate"
+        ],
+        "handlers": [
+          {
+            "paramName": "p",
+            "msgType": "PublishKnowledge",
+            "allowedSources": [
+              "KnowledgeSteward",
+              "ResearcherAgent"
+            ],
+            "body": [
+              {
+                "$type": "curate_memory",
+                "memoryName": "OrgKnowledge",
+                "entryExpr": {
+                  "$type": "member",
+                  "target": {
+                    "$type": "ident",
+                    "name": "p"
+                  },
+                  "member": "fact"
+                }
+              },
+              {
+                "$type": "assign",
+                "targetField": "published_count",
+                "value": {
+                  "$type": "binary",
+                  "op": "\u002B",
+                  "left": {
+                    "$type": "ident",
+                    "name": "published_count"
+                  },
+                  "right": {
+                    "$type": "lit",
+                    "value": 1
+                  }
+                },
+                "setAdd": false
+              },
+              {
+                "$type": "emit",
+                "msgType": "KnowledgePublished",
+                "args": [
+                  {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "p"
+                    },
+                    "member": "req_id"
+                  },
+                  {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "p"
+                    },
+                    "member": "fact"
+                  }
+                ],
+                "targets": [
+                  "External"
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "agents": [
+      {
+        "name": "ResearcherAgent",
+        "modelTier": "standard",
+        "maxTurns": 4,
+        "memoryGroups": [
+          {
+            "groupName": "ReaderPropose",
+            "attenuatedPerms": null
+          }
+        ],
+        "tools": [],
+        "decisions": [],
+        "receives": [
+          "ResearchQuestion"
+        ],
+        "emits": [
+          {
+            "msgType": "PublishKnowledge",
+            "targets": [
+              "StewardActor"
+            ]
+          }
+        ],
+        "escalatesToRole": "KnowledgeSteward",
+        "directive": "Search OrgKnowledge using your graph tools, propose any durable new lessons\n      into quarantine, and emit PublishKnowledge to StewardActor.",
+        "privateMemories": [],
+        "threadByField": null,
+        "maxTokens": null,
+        "skills": []
+      }
+    ],
+    "policies": [],
+    "verifications": [
+      {
+        "name": "KnowledgeGuarantees",
+        "bounds": {
+          "Id": [
+            "REQ-1"
+          ],
+          "fact": [
+            "F1"
+          ],
+          "MaxMailboxes": [
+            3
+          ],
+          "MaxAgentSteps": [
+            1
+          ]
+        },
+        "externalEmits": [
+          {
+            "externalName": "KnowledgeSteward",
+            "msgType": "PublishKnowledge",
+            "targetActor": "StewardActor"
+          }
+        ],
+        "invariants": [
+          {
+            "name": "NonNegativePublished",
+            "quantifierVar": "s",
+            "targetCollection": "StewardActor",
+            "predicate": {
+              "$type": "binary",
+              "op": "\u003E=",
+              "left": {
+                "$type": "member",
+                "target": {
+                  "$type": "ident",
+                  "name": "s"
+                },
+                "member": "published_count"
+              },
+              "right": {
+                "$type": "lit",
+                "value": 0
+              }
+            }
+          }
+        ],
+        "temporals": []
+      }
+    ],
+    "externFns": [],
+    "skills": [],
+    "imports": [],
+    "learnDecls": null,
+    "budgetDecls": null,
+    "domainDecls": null,
+    "worldDecls": null,
+    "migrateDecls": null
+  },
+  "rawSource": "org GitKnowledgeDesk version \u00221.0.0\u0022 {\n  msg ResearchQuestion(req_id: Id, question: Str)\n  msg PublishKnowledge(req_id: Id, fact: Str)\n  msg KnowledgePublished(req_id: Id, fact: Str)\n\n  memory OrgKnowledge : graph { classification: Internal }\n\n  memory_group ReaderPropose {\n    OrgKnowledge: read | propose\n  }\n\n  memory_group StewardCurate {\n    OrgKnowledge: read | write | curate\n  }\n\n  role KnowledgeSteward {\n    sla: 4h on_timeout -\u003E default_reject\n  }\n\n  agent ResearcherAgent {\n    harness {\n      model: tier(\u0022standard\u0022)\n      max_turns: 4\n    }\n    memory_groups: [ReaderPropose]\n    receives: [ResearchQuestion]\n    emits: [PublishKnowledge -\u003E StewardActor]\n    escalates_to: KnowledgeSteward\n    directive: \u0022\u0022\u0022\n      Search OrgKnowledge using your graph tools, propose any durable new lessons\n      into quarantine, and emit PublishKnowledge to StewardActor.\n    \u0022\u0022\u0022\n  }\n\n  actor StewardActor keyed_by(req_id: Id) {\n    memory_groups: [StewardCurate]\n    state {\n      published_count: Int = 0\n    }\n\n    on p: PublishKnowledge from KnowledgeSteward | ResearcherAgent {\n      curate OrgKnowledge(p.fact)\n      published_count = published_count \u002B 1\n      emit KnowledgePublished(p.req_id, p.fact) -\u003E External\n    }\n  }\n\n  verify KnowledgeGuarantees {\n    bounds {\n      Id: {\u0022REQ-1\u0022}\n      fact: {\u0022F1\u0022}\n      MaxMailboxes: {3}\n      MaxAgentSteps: {1}\n    }\n    world_emit KnowledgeSteward : PublishKnowledge -\u003E StewardActor\n    invariant NonNegativePublished:\n      always forall s in StewardActor: s.published_count \u003E= 0\n  }\n}\n"
+}

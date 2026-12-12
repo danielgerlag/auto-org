@@ -576,6 +576,9 @@ class ScopedMemoryBroker:
                 dep = b.get("deployment")
                 efn = embed_factory(dep) if (embed_factory and dep) else None
                 return FoundrySemanticMemoryBackend(store_key, path, embed_fn=efn, deployment=dep)
+            if btype == "git_memory_graph":
+                from .memory_graph_backend import GitMemoryGraphBackend
+                return GitMemoryGraphBackend.from_binding(store_key, b, root)
             from .backends import resolve_memory_backend
             resolved = resolve_memory_backend(btype, store_key, kind, b, root, embed_factory)
             if resolved is not None:
@@ -620,6 +623,71 @@ class ScopedMemoryBroker:
     def query_canonical(self, caller: str, group_bindings: list[dict[str, Any]], store_name: str, query: str, top_k: int = 3) -> list[str]:
         self._assert_perm(caller, group_bindings, store_name, "read")
         return self._shared[store_name].query(query, top_k=top_k)
+
+    def query_graph_filtered(
+        self, caller: str, group_bindings: list[dict[str, Any]], store_name: str,
+        query: str | None = None, kind: str | None = None, tag: str | None = None, top_k: int = 5,
+    ) -> list[str]:
+        from .memory_graph_backend import GraphTraversalCapability
+        self._assert_perm(caller, group_bindings, store_name, "read")
+        b = self._shared[store_name]
+        if not isinstance(b, GraphTraversalCapability):
+            raise NotImplementedError(f"Memory store '{store_name}' backend does not opt into GraphTraversalCapability.")
+        return b.query_filtered(query, kind=kind, tag=tag, top_k=top_k)
+
+    def get_graph_neighbors(
+        self, caller: str, group_bindings: list[dict[str, Any]], store_name: str,
+        node_id: str, direction: str = "both", edge_label: str | None = None, depth: int = 1,
+    ) -> list[Any]:
+        from .memory_graph_backend import GraphTraversalCapability
+        self._assert_perm(caller, group_bindings, store_name, "read")
+        b = self._shared[store_name]
+        if not isinstance(b, GraphTraversalCapability):
+            raise NotImplementedError(f"Memory store '{store_name}' backend does not opt into GraphTraversalCapability.")
+        return b.get_neighbors(node_id, direction=direction, edge_label=edge_label, depth=depth)
+
+    def link_graph_nodes(
+        self, caller: str, group_bindings: list[dict[str, Any]], store_name: str,
+        from_node_id: str, edge_label: str, to_node_id: str,
+    ) -> str:
+        from .memory_graph_backend import GraphMutationCapability
+        self._assert_perm(caller, group_bindings, store_name, "write")
+        b = self._shared[store_name]
+        if not isinstance(b, GraphMutationCapability):
+            raise NotImplementedError(f"Memory store '{store_name}' backend does not opt into GraphMutationCapability.")
+        return b.link_nodes(from_node_id, edge_label, to_node_id)
+
+    def unlink_graph_nodes(
+        self, caller: str, group_bindings: list[dict[str, Any]], store_name: str,
+        from_node_id: str, edge_label: str, to_node_id: str,
+    ) -> str:
+        from .memory_graph_backend import GraphMutationCapability
+        self._assert_perm(caller, group_bindings, store_name, "write")
+        b = self._shared[store_name]
+        if not isinstance(b, GraphMutationCapability):
+            raise NotImplementedError(f"Memory store '{store_name}' backend does not opt into GraphMutationCapability.")
+        return b.unlink_nodes(from_node_id, edge_label, to_node_id)
+
+    def supersede_graph_node(
+        self, caller: str, group_bindings: list[dict[str, Any]], store_name: str,
+        old_node_id: str, new_label: str, new_body: str, source_uri: str | None = None,
+    ) -> tuple[str, str]:
+        from .memory_graph_backend import GraphLineageCapability
+        self._assert_perm(caller, group_bindings, store_name, "write")
+        b = self._shared[store_name]
+        if not isinstance(b, GraphLineageCapability):
+            raise NotImplementedError(f"Memory store '{store_name}' backend does not opt into GraphLineageCapability.")
+        return b.supersede_node(old_node_id, new_label, new_body, caller, source_uri=source_uri)
+
+    def list_graph_review_items(
+        self, caller: str, group_bindings: list[dict[str, Any]], store_name: str,
+    ) -> list[str]:
+        from .memory_graph_backend import GraphLineageCapability
+        self._assert_perm(caller, group_bindings, store_name, "read")
+        b = self._shared[store_name]
+        if not isinstance(b, GraphLineageCapability):
+            raise NotImplementedError(f"Memory store '{store_name}' backend does not opt into GraphLineageCapability.")
+        return b.list_review_items()
 
     def write_canonical(self, caller: str, group_bindings: list[dict[str, Any]], store_name: str, key: str | None, content: str) -> None:
         self._assert_perm(caller, group_bindings, store_name, "write")

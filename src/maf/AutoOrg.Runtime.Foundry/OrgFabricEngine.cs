@@ -392,6 +392,12 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
     public IReadOnlyList<FlightEvent> FlightLog { get { lock (_flightLog) return _flightLog.ToList(); } }
     public IReadOnlyCollection<string> Escalations { get { lock (_escalations) return _escalations.ToList(); } }
 
+    public IReadOnlyList<string> GetAgentCapabilityToolNames(string agentName)
+    {
+        var ag = _agents[agentName];
+        return BuildAgentCapabilityTools("inspect", ag, () => { }, () => { }).Select(t => t.Name).ToList();
+    }
+
     public IReadOnlyDictionary<string, object?>? GetActorState(string actorName, string key)
         => _actorStates.TryGetValue(actorName, out var byKey) && byKey.TryGetValue(key, out var st)
             ? st.SnapshotForSerialization()
@@ -1229,27 +1235,188 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
                 bool canWrite = modes.Contains("write") && (mgb.AttenuatedPerms is null || mgb.AttenuatedPerms.Contains("write"));
                 bool canPropose = modes.Contains("propose") && (mgb.AttenuatedPerms is null || mgb.AttenuatedPerms.Contains("propose"));
 
-                if (canRead && _spec.Memories.FirstOrDefault(m => m.Name == storeName)?.Kind == MemoryKind.Semantic)
+                var memKind = _spec.Memories.FirstOrDefault(m => m.Name == storeName)?.Kind;
+                var sharedBackend = Memory.GetSharedBackend(storeName);
+
+                if (canRead && memKind is MemoryKind.Semantic or MemoryKind.Graph)
                 {
-                    var qSchema = JsonSerializer.SerializeToElement(new
-                    {
-                        type = "object",
-                        properties = new { query = new { type = "string", description = "Semantic search query" } },
-                        required = new[] { "query" },
-                        additionalProperties = false
-                    });
+                    bool hasGraphTraversal = sharedBackend is IGraphTraversalCapability;
+                    var qSchema = hasGraphTraversal
+                        ? JsonSerializer.SerializeToElement(new
+                        {
+                            type = "object",
+                            properties = new
+                            {
+                                query = new { type = "string", description = "Search query text (optional when kind or tag is supplied)" },
+                                kind = new { type = "string", description = "Optional node kind filter (e.g. claim)" },
+                                tag = new { type = "string", description = "Optional tag filter" }
+                            },
+                            additionalProperties = false
+                        })
+                        : JsonSerializer.SerializeToElement(new
+                        {
+                            type = "object",
+                            properties = new { query = new { type = "string", description = memKind == MemoryKind.Graph ? "Knowledge graph search query" : "Semantic search query" } },
+                            required = new[] { "query" },
+                            additionalProperties = false
+                        });
                     list.Add(new OrgDynamicAIFunction(
                         name: $"query_memory_{storeName}",
-                        description: $"Run semantic vector similarity search over shared memory '{storeName}'.",
+                        description: memKind == MemoryKind.Graph
+                            ? $"Search knowledge graph shared memory '{storeName}'."
+                            : $"Run semantic vector similarity search over shared memory '{storeName}'.",
                         schema: qSchema,
                         handler: (args, _) =>
                         {
                             countCall();
                             var q = ExtractArg(args, "query", "Str")?.ToString() ?? "";
-                            var hits = Memory.QueryCanonical(agent.Name, [mgb], storeName, q, topK: 3);
+                            IReadOnlyList<string> hits;
+                            if (hasGraphTraversal)
+                            {
+                                var kFilter = ExtractArg(args, "kind", "Str")?.ToString();
+                                var tFilter = ExtractArg(args, "tag", "Str")?.ToString();
+                                hits = Memory.QueryGraphFiltered(agent.Name, [mgb], storeName, q, kFilter, tFilter, topK: 5);
+                            }
+                            else
+                            {
+                                hits = Memory.QueryCanonical(agent.Name, [mgb], storeName, q, topK: 3);
+                            }
                             EmitPacket(corrId, storeName, agent.Name, $"search ({hits.Count})", "memory");
                             RecordFlight(corrId, $"Memory:{storeName}", "MEMORY_SEARCH", $"q='{q}' -> {hits.Count} hits");
                             return ValueTask.FromResult<object?>(string.Join("\n", hits));
+                        }));
+                }
+
+                // Opt-in Graph Capabilities (ONLY exposed when concrete backend implements the interface AND ACL permits)
+                if (canRead && sharedBackend is IGraphTraversalCapability)
+                {
+                    var nbSchema = JsonSerializer.SerializeToElement(new
+                    {
+                        type = "object",
+                        properties = new
+                        {
+                            node_id = new { type = "string", description = "UUID of the starting node" },
+                            direction = new { type = "string", description = "Traversal direction: out, in, or both (default both)" },
+                            edge_label = new { type = "string", description = "Optional exact case-sensitive edge label filter" },
+                            depth = new { type = "integer", description = "Hop depth (default 1)" }
+                        },
+                        required = new[] { "node_id" },
+                        additionalProperties = false
+                    });
+                    list.Add(new OrgDynamicAIFunction(
+                        name: $"graph_neighbors_{storeName}",
+                        description: $"Traverse connected neighbor nodes in graph memory '{storeName}'.",
+                        schema: nbSchema,
+                        handler: (args, _) =>
+                        {
+                            countCall();
+                            var nid = ExtractArg(args, "node_id", "Str")?.ToString() ?? "";
+                            var dir = ExtractArg(args, "direction", "Str")?.ToString();
+                            var elbl = ExtractArg(args, "edge_label", "Str")?.ToString();
+                            var depthObj = ExtractArg(args, "depth", "Int");
+                            int depth = depthObj is int d && d > 0 ? d : 1;
+                            var nbs = Memory.GetGraphNeighbors(agent.Name, [mgb], storeName, nid, string.IsNullOrWhiteSpace(dir) ? "both" : dir, elbl, depth);
+                            EmitPacket(corrId, storeName, agent.Name, $"neighbors ({nbs.Count})", "memory");
+                            RecordFlight(corrId, $"Memory:{storeName}", "MEMORY_GRAPH_NEIGHBORS", $"node={nid} -> {nbs.Count} neighbor(s)");
+                            return ValueTask.FromResult<object?>(nbs.Count == 0
+                                ? "No connected neighbors found."
+                                : string.Join("\n", nbs.Select(n => $"- [{n.Label} | id={n.Id}] {n.Body}")));
+                        }));
+                }
+
+                if (canWrite && sharedBackend is IGraphMutationCapability)
+                {
+                    var edgeSchema = JsonSerializer.SerializeToElement(new
+                    {
+                        type = "object",
+                        properties = new
+                        {
+                            from_node_id = new { type = "string", description = "Source node UUID" },
+                            edge_label = new { type = "string", description = "Directed relationship label" },
+                            to_node_id = new { type = "string", description = "Target node UUID" }
+                        },
+                        required = new[] { "from_node_id", "edge_label", "to_node_id" },
+                        additionalProperties = false
+                    });
+                    list.Add(new OrgDynamicAIFunction(
+                        name: $"graph_link_{storeName}",
+                        description: $"Add a directed labeled edge between two nodes in graph memory '{storeName}'.",
+                        schema: edgeSchema,
+                        handler: (args, _) =>
+                        {
+                            countCall();
+                            var f = ExtractArg(args, "from_node_id", "Str")?.ToString() ?? "";
+                            var l = ExtractArg(args, "edge_label", "Str")?.ToString() ?? "";
+                            var t = ExtractArg(args, "to_node_id", "Str")?.ToString() ?? "";
+                            var commit = Memory.LinkGraphNodes(agent.Name, [mgb], storeName, f, l, t);
+                            EmitPacket(corrId, agent.Name, storeName, $"link ({l})", "memory");
+                            RecordFlight(corrId, $"Memory:{storeName}", "MEMORY_GRAPH_LINK", $"{f} -[{l}]-> {t} ({commit})");
+                            return ValueTask.FromResult<object?>($"Linked {f} -[{l}]-> {t} (commit={commit}).");
+                        }));
+                    list.Add(new OrgDynamicAIFunction(
+                        name: $"graph_unlink_{storeName}",
+                        description: $"Remove a directed labeled edge between two nodes in graph memory '{storeName}'.",
+                        schema: edgeSchema,
+                        handler: (args, _) =>
+                        {
+                            countCall();
+                            var f = ExtractArg(args, "from_node_id", "Str")?.ToString() ?? "";
+                            var l = ExtractArg(args, "edge_label", "Str")?.ToString() ?? "";
+                            var t = ExtractArg(args, "to_node_id", "Str")?.ToString() ?? "";
+                            var commit = Memory.UnlinkGraphNodes(agent.Name, [mgb], storeName, f, l, t);
+                            EmitPacket(corrId, agent.Name, storeName, $"unlink ({l})", "memory");
+                            RecordFlight(corrId, $"Memory:{storeName}", "MEMORY_GRAPH_UNLINK", $"{f} -[{l}]-> {t} ({commit})");
+                            return ValueTask.FromResult<object?>($"Unlinked {f} -[{l}]-> {t} (commit={commit}).");
+                        }));
+                }
+
+                if (canWrite && sharedBackend is IGraphLineageCapability)
+                {
+                    var supSchema = JsonSerializer.SerializeToElement(new
+                    {
+                        type = "object",
+                        properties = new
+                        {
+                            old_node_id = new { type = "string", description = "UUID of the existing node to supersede" },
+                            label = new { type = "string", description = "Label for the replacement node" },
+                            body = new { type = "string", description = "Updated body content for the replacement node" },
+                            source_uri = new { type = "string", description = "Optional citation URL" }
+                        },
+                        required = new[] { "old_node_id", "label", "body" },
+                        additionalProperties = false
+                    });
+                    list.Add(new OrgDynamicAIFunction(
+                        name: $"graph_supersede_{storeName}",
+                        description: $"Supersede an outdated claim in graph memory '{storeName}' with a new replacement node preserving lineage.",
+                        schema: supSchema,
+                        handler: (args, _) =>
+                        {
+                            countCall();
+                            var oldId = ExtractArg(args, "old_node_id", "Str")?.ToString() ?? "";
+                            var lbl = ExtractArg(args, "label", "Str")?.ToString() ?? "";
+                            var body = ExtractArg(args, "body", "Str")?.ToString() ?? "";
+                            var uri = ExtractArg(args, "source_uri", "Str")?.ToString();
+                            var (newId, commit) = Memory.SupersedeGraphNode(agent.Name, [mgb], storeName, oldId, lbl, body, uri);
+                            EmitPacket(corrId, agent.Name, storeName, $"supersede ({oldId})", "memory");
+                            RecordFlight(corrId, $"Memory:{storeName}", "MEMORY_GRAPH_SUPERSEDE", $"{oldId} -> {newId} ({commit})");
+                            return ValueTask.FromResult<object?>($"Superseded {oldId} with {newId} (commit={commit}).");
+                        }));
+                }
+
+                if (canRead && sharedBackend is IGraphLineageCapability)
+                {
+                    var revSchema = JsonSerializer.SerializeToElement(new { type = "object", properties = new { }, additionalProperties = false });
+                    list.Add(new OrgDynamicAIFunction(
+                        name: $"graph_review_{storeName}",
+                        description: $"List expired, disputed, overdue, or superseded nodes in graph memory '{storeName}'.",
+                        schema: revSchema,
+                        handler: (_, _) =>
+                        {
+                            countCall();
+                            var items = Memory.ListGraphReviewItems(agent.Name, [mgb], storeName);
+                            EmitPacket(corrId, storeName, agent.Name, $"review ({items.Count})", "memory");
+                            RecordFlight(corrId, $"Memory:{storeName}", "MEMORY_GRAPH_REVIEW", $"{items.Count} item(s)");
+                            return ValueTask.FromResult<object?>(items.Count == 0 ? "No review items." : string.Join("\n- ", items));
                         }));
                 }
 

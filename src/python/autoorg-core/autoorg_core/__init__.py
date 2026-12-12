@@ -44,6 +44,14 @@ from .memory_backends import (
     OrgSecurityViolationError,
     ScopedMemoryBroker,
 )
+from .memory_graph_backend import (
+    GitMemoryGraphBackend,
+    GitMemoryGraphNode,
+    GraphLineageCapability,
+    GraphMutationCapability,
+    GraphRemoteSyncCapability,
+    GraphTraversalCapability,
+)
 from .migration import find_migration, migrate_actor_state
 from .shadow import ShadowEvaluationRunner
 from .simulator import WorldSimulationReport, simulate_world
@@ -60,6 +68,12 @@ __all__ = [
     "ContentAddressedArtifactBackend",
     "CorrelationBudgetTracker",
     "FoundrySemanticMemoryBackend",
+    "GitMemoryGraphBackend",
+    "GitMemoryGraphNode",
+    "GraphLineageCapability",
+    "GraphMutationCapability",
+    "GraphRemoteSyncCapability",
+    "GraphTraversalCapability",
     "HashChainedJsonlLogBackend",
     "InMemoryActorStateStore",
     "InMemoryStoreBackend",

@@ -88,6 +88,65 @@ public sealed class ScopedMemoryBroker
         return _sharedBackends[storeName].Query(query, topK);
     }
 
+    public IReadOnlyList<string> QueryGraphFiltered(
+        string caller, IEnumerable<MemoryGroupBinding> bindings, string storeName,
+        string? query, string? kind = null, string? tag = null, int topK = 5)
+    {
+        AssertPermission(caller, bindings, storeName, "read");
+        if (_sharedBackends[storeName] is not IGraphTraversalCapability cap)
+            throw new NotSupportedException($"Memory store '{storeName}' backend does not opt into IGraphTraversalCapability.");
+        return cap.QueryFiltered(query, kind, tag, topK);
+    }
+
+    public IReadOnlyList<GitMemoryGraphNodeResult> GetGraphNeighbors(
+        string caller, IEnumerable<MemoryGroupBinding> bindings, string storeName,
+        string nodeId, string direction = "both", string? edgeLabel = null, int depth = 1)
+    {
+        AssertPermission(caller, bindings, storeName, "read");
+        if (_sharedBackends[storeName] is not IGraphTraversalCapability cap)
+            throw new NotSupportedException($"Memory store '{storeName}' backend does not opt into IGraphTraversalCapability.");
+        return cap.GetNeighbors(nodeId, direction, edgeLabel, depth);
+    }
+
+    public string LinkGraphNodes(
+        string caller, IEnumerable<MemoryGroupBinding> bindings, string storeName,
+        string fromNodeId, string edgeLabel, string toNodeId)
+    {
+        AssertPermission(caller, bindings, storeName, "write");
+        if (_sharedBackends[storeName] is not IGraphMutationCapability cap)
+            throw new NotSupportedException($"Memory store '{storeName}' backend does not opt into IGraphMutationCapability.");
+        return cap.LinkNodes(fromNodeId, edgeLabel, toNodeId);
+    }
+
+    public string UnlinkGraphNodes(
+        string caller, IEnumerable<MemoryGroupBinding> bindings, string storeName,
+        string fromNodeId, string edgeLabel, string toNodeId)
+    {
+        AssertPermission(caller, bindings, storeName, "write");
+        if (_sharedBackends[storeName] is not IGraphMutationCapability cap)
+            throw new NotSupportedException($"Memory store '{storeName}' backend does not opt into IGraphMutationCapability.");
+        return cap.UnlinkNodes(fromNodeId, edgeLabel, toNodeId);
+    }
+
+    public (string ReplacementNodeId, string Commit) SupersedeGraphNode(
+        string caller, IEnumerable<MemoryGroupBinding> bindings, string storeName,
+        string oldNodeId, string newLabel, string newBody, string? sourceUri = null)
+    {
+        AssertPermission(caller, bindings, storeName, "write");
+        if (_sharedBackends[storeName] is not IGraphLineageCapability cap)
+            throw new NotSupportedException($"Memory store '{storeName}' backend does not opt into IGraphLineageCapability.");
+        return cap.SupersedeNode(oldNodeId, newLabel, newBody, caller, sourceUri);
+    }
+
+    public IReadOnlyList<string> ListGraphReviewItems(
+        string caller, IEnumerable<MemoryGroupBinding> bindings, string storeName)
+    {
+        AssertPermission(caller, bindings, storeName, "read");
+        if (_sharedBackends[storeName] is not IGraphLineageCapability cap)
+            throw new NotSupportedException($"Memory store '{storeName}' backend does not opt into IGraphLineageCapability.");
+        return cap.ListReviewItems();
+    }
+
     public void WriteCanonical(string caller, IEnumerable<MemoryGroupBinding> bindings, string storeName, string? key, string content)
     {
         AssertPermission(caller, bindings, storeName, "write");

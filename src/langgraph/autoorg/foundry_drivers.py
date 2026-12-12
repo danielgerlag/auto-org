@@ -220,6 +220,253 @@ class LangGraphFoundryAgentRunner:
             if r.get("$type") == "deny_agent_tool"
         }
 
+    def build_shared_memory_tools(
+        self,
+        corr_id: str,
+        agent_ir: dict[str, Any],
+    ) -> tuple[list[dict[str, Any]], dict[str, Callable[[dict[str, Any]], str]]]:
+        from autoorg_core.memory_graph_backend import (
+            GraphLineageCapability,
+            GraphMutationCapability,
+            GraphTraversalCapability,
+        )
+
+        agent_name = agent_ir["name"]
+        tool_schemas: list[dict[str, Any]] = []
+        tool_handlers: dict[str, Callable[[dict[str, Any]], str]] = {}
+
+        for mgb in agent_ir.get("memoryGroups", []):
+            grp = self._groups_by_name[mgb["groupName"]]
+            att = mgb.get("attenuatedPerms")
+            for store_name, modes in grp["grants"].items():
+                can_read = "read" in modes and (att is None or "read" in att)
+                can_write = "write" in modes and (att is None or "write" in att)
+                can_propose = "propose" in modes and (att is None or "propose" in att)
+
+                mem_kind = self._mem_by_name.get(store_name, {}).get("kind")
+                shared_backend = self._memory.get_shared_backend(store_name)
+                has_traversal = isinstance(shared_backend, GraphTraversalCapability)
+                has_mutation = isinstance(shared_backend, GraphMutationCapability)
+                has_lineage = isinstance(shared_backend, GraphLineageCapability)
+
+                if can_read and mem_kind in ("Semantic", "Graph"):
+                    tname = f"query_memory_{store_name}"
+                    q_params = (
+                        {
+                            "type": "object",
+                            "properties": {
+                                "query": {"type": "string"},
+                                "kind": {"type": "string"},
+                                "tag": {"type": "string"},
+                            },
+                            "additionalProperties": False,
+                        }
+                        if has_traversal
+                        else {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"], "additionalProperties": False}
+                    )
+                    tool_schemas.append({
+                        "name": tname,
+                        "description": (
+                            f"Search knowledge graph shared memory '{store_name}'."
+                            if mem_kind == "Graph"
+                            else f"Semantic vector search over shared memory '{store_name}'."
+                        ),
+                        "parameters": q_params,
+                    })
+
+                    def make_q(_sn=store_name, _mgb=mgb, _ht=has_traversal):
+                        def _handle(args: dict[str, Any]) -> str:
+                            q = str(args.get("query", "") or "")
+                            if _ht:
+                                hits = self._memory.query_graph_filtered(
+                                    agent_name, [_mgb], _sn,
+                                    query=q or None,
+                                    kind=args.get("kind"),
+                                    tag=args.get("tag"),
+                                    top_k=5,
+                                )
+                            else:
+                                hits = self._memory.query_canonical(agent_name, [_mgb], _sn, q, top_k=3)
+                            self._record_flight(corr_id, f"Memory:{_sn}", "MEMORY_SEARCH", f"q='{q}' -> {len(hits)} hits")
+                            return "\n".join(hits) if hits else "(no matches)"
+                        return _handle
+
+                    tool_handlers[tname] = make_q()
+
+                if can_read and has_traversal:
+                    tname = f"graph_neighbors_{store_name}"
+                    tool_schemas.append({
+                        "name": tname,
+                        "description": f"Traverse connected neighbor nodes in graph memory '{store_name}'.",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "node_id": {"type": "string"},
+                                "direction": {"type": "string"},
+                                "edge_label": {"type": "string"},
+                                "depth": {"type": "integer"},
+                            },
+                            "required": ["node_id"],
+                            "additionalProperties": False,
+                        },
+                    })
+
+                    def make_nb(_sn=store_name, _mgb=mgb):
+                        def _handle(args: dict[str, Any]) -> str:
+                            nid = str(args.get("node_id", ""))
+                            nbs = self._memory.get_graph_neighbors(
+                                agent_name, [_mgb], _sn, nid,
+                                direction=str(args.get("direction") or "both"),
+                                edge_label=args.get("edge_label"),
+                                depth=int(args.get("depth") or 1),
+                            )
+                            self._record_flight(corr_id, f"Memory:{_sn}", "MEMORY_GRAPH_NEIGHBORS", f"node={nid} -> {len(nbs)}")
+                            return "\n".join(f"- [{n.label} | id={n.id}] {n.body}" for n in nbs) if nbs else "No connected neighbors found."
+                        return _handle
+
+                    tool_handlers[tname] = make_nb()
+
+                if can_write and has_mutation:
+                    edge_params = {
+                        "type": "object",
+                        "properties": {
+                            "from_node_id": {"type": "string"},
+                            "edge_label": {"type": "string"},
+                            "to_node_id": {"type": "string"},
+                        },
+                        "required": ["from_node_id", "edge_label", "to_node_id"],
+                        "additionalProperties": False,
+                    }
+                    ln_name = f"graph_link_{store_name}"
+                    tool_schemas.append({
+                        "name": ln_name,
+                        "description": f"Add a directed labeled edge between two nodes in graph memory '{store_name}'.",
+                        "parameters": edge_params,
+                    })
+
+                    def make_link(_sn=store_name, _mgb=mgb):
+                        def _handle(args: dict[str, Any]) -> str:
+                            f, l, t = str(args["from_node_id"]), str(args["edge_label"]), str(args["to_node_id"])
+                            c = self._memory.link_graph_nodes(agent_name, [_mgb], _sn, f, l, t)
+                            self._record_flight(corr_id, f"Memory:{_sn}", "MEMORY_GRAPH_LINK", f"{f}-[{l}]->{t}")
+                            return f"Linked {f} -[{l}]-> {t} (commit={c})."
+                        return _handle
+
+                    tool_handlers[ln_name] = make_link()
+
+                    un_name = f"graph_unlink_{store_name}"
+                    tool_schemas.append({
+                        "name": un_name,
+                        "description": f"Remove a directed labeled edge between two nodes in graph memory '{store_name}'.",
+                        "parameters": edge_params,
+                    })
+
+                    def make_unlink(_sn=store_name, _mgb=mgb):
+                        def _handle(args: dict[str, Any]) -> str:
+                            f, l, t = str(args["from_node_id"]), str(args["edge_label"]), str(args["to_node_id"])
+                            c = self._memory.unlink_graph_nodes(agent_name, [_mgb], _sn, f, l, t)
+                            self._record_flight(corr_id, f"Memory:{_sn}", "MEMORY_GRAPH_UNLINK", f"{f}-[{l}]->{t}")
+                            return f"Unlinked {f} -[{l}]-> {t} (commit={c})."
+                        return _handle
+
+                    tool_handlers[un_name] = make_unlink()
+
+                if can_write and has_lineage:
+                    sup_name = f"graph_supersede_{store_name}"
+                    tool_schemas.append({
+                        "name": sup_name,
+                        "description": f"Supersede an outdated claim in graph memory '{store_name}' preserving lineage.",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "old_node_id": {"type": "string"},
+                                "label": {"type": "string"},
+                                "body": {"type": "string"},
+                                "source_uri": {"type": "string"},
+                            },
+                            "required": ["old_node_id", "label", "body"],
+                            "additionalProperties": False,
+                        },
+                    })
+
+                    def make_sup(_sn=store_name, _mgb=mgb):
+                        def _handle(args: dict[str, Any]) -> str:
+                            nid, c = self._memory.supersede_graph_node(
+                                agent_name, [_mgb], _sn,
+                                str(args["old_node_id"]), str(args["label"]), str(args["body"]),
+                                source_uri=args.get("source_uri"),
+                            )
+                            self._record_flight(corr_id, f"Memory:{_sn}", "MEMORY_GRAPH_SUPERSEDE", f"{args['old_node_id']}->{nid}")
+                            return f"Superseded {args['old_node_id']} with {nid} (commit={c})."
+                        return _handle
+
+                    tool_handlers[sup_name] = make_sup()
+
+                if can_read and has_lineage:
+                    rev_name = f"graph_review_{store_name}"
+                    tool_schemas.append({
+                        "name": rev_name,
+                        "description": f"List expired, disputed, overdue, or superseded nodes in graph memory '{store_name}'.",
+                        "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
+                    })
+
+                    def make_rev(_sn=store_name, _mgb=mgb):
+                        def _handle(args: dict[str, Any]) -> str:
+                            items = self._memory.list_graph_review_items(agent_name, [_mgb], _sn)
+                            self._record_flight(corr_id, f"Memory:{_sn}", "MEMORY_GRAPH_REVIEW", f"{len(items)} item(s)")
+                            return "\n- ".join(items) if items else "No review items."
+                        return _handle
+
+                    tool_handlers[rev_name] = make_rev()
+
+                if can_write:
+                    tname = f"write_memory_{store_name}"
+                    tool_schemas.append({
+                        "name": tname,
+                        "description": f"Write/upsert into shared memory '{store_name}'.",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"key": {"type": "string"}, "value": {"type": "string"}},
+                            "required": ["key", "value"],
+                            "additionalProperties": False,
+                        },
+                    })
+
+                    def make_w(_sn=store_name, _mgb=mgb):
+                        def _handle(args: dict[str, Any]) -> str:
+                            k, v = str(args.get("key", corr_id)), str(args.get("value", ""))
+                            self._memory.write_canonical(agent_name, [_mgb], _sn, k, v)
+                            self._record_flight(corr_id, f"Agent:{agent_name}", "MEMORY_WRITE", f"{_sn}[{k}]={v}")
+                            return f"Wrote {_sn}[{k}]"
+                        return _handle
+
+                    tool_handlers[tname] = make_w()
+
+                if can_propose:
+                    tname = f"propose_memory_{store_name}"
+                    tool_schemas.append({
+                        "name": tname,
+                        "description": f"Propose lesson to '{store_name}' staging quarantine.",
+                        "parameters": {"type": "object", "properties": {"lesson": {"type": "string"}}, "required": ["lesson"], "additionalProperties": False},
+                    })
+
+                    def make_p(_sn=store_name, _mgb=mgb):
+                        def _handle(args: dict[str, Any]) -> str:
+                            txt = str(args.get("lesson", ""))
+                            self._memory.propose(agent_name, [_mgb], _sn, txt)
+                            self._record_flight(corr_id, f"Agent:{agent_name}", "MEMORY_PROPOSE", f"{_sn}: {txt}")
+                            return "Staged in quarantine for curation."
+                        return _handle
+
+                    tool_handlers[tname] = make_p()
+
+        return tool_schemas, tool_handlers
+
+    def get_shared_memory_tool_names(self, agent_name: str) -> list[str]:
+        agent_ir = next(a for a in self._ir.get("agents", []) if a["name"] == agent_name)
+        schemas, _ = self.build_shared_memory_tools("inspect", agent_ir)
+        return [s["name"] for s in schemas]
+
     def run_agent(
         self,
         corr_id: str,
@@ -316,73 +563,10 @@ class LangGraphFoundryAgentRunner:
 
             tool_handlers[tname] = make_priv_handler()
 
-        # 1D. Shared memory tools (query / write / propose)
-        for mgb in agent_ir.get("memoryGroups", []):
-            grp = self._groups_by_name[mgb["groupName"]]
-            att = mgb.get("attenuatedPerms")
-            for store_name, modes in grp["grants"].items():
-                can_read = "read" in modes and (att is None or "read" in att)
-                can_write = "write" in modes and (att is None or "write" in att)
-                can_propose = "propose" in modes and (att is None or "propose" in att)
-
-                if can_read and self._mem_by_name.get(store_name, {}).get("kind") == "Semantic":
-                    tname = f"query_memory_{store_name}"
-                    tool_schemas.append({
-                        "name": tname,
-                        "description": f"Semantic vector search over shared memory '{store_name}'.",
-                        "parameters": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"], "additionalProperties": False},
-                    })
-
-                    def make_q(_sn=store_name, _mgb=mgb):
-                        def _handle(args: dict[str, Any]) -> str:
-                            q = str(args.get("query", ""))
-                            hits = self._memory.query_canonical(agent_name, [_mgb], _sn, q, top_k=3)
-                            self._record_flight(corr_id, f"Memory:{_sn}", "MEMORY_SEARCH", f"q='{q}' -> {len(hits)} hits")
-                            return "\n".join(hits) if hits else "(no matches)"
-                        return _handle
-
-                    tool_handlers[tname] = make_q()
-
-                if can_write:
-                    tname = f"write_memory_{store_name}"
-                    tool_schemas.append({
-                        "name": tname,
-                        "description": f"Write/upsert into shared memory '{store_name}'.",
-                        "parameters": {
-                            "type": "object",
-                            "properties": {"key": {"type": "string"}, "value": {"type": "string"}},
-                            "required": ["key", "value"],
-                            "additionalProperties": False,
-                        },
-                    })
-
-                    def make_w(_sn=store_name, _mgb=mgb):
-                        def _handle(args: dict[str, Any]) -> str:
-                            k, v = str(args.get("key", corr_id)), str(args.get("value", ""))
-                            self._memory.write_canonical(agent_name, [_mgb], _sn, k, v)
-                            self._record_flight(corr_id, f"Agent:{agent_name}", "MEMORY_WRITE", f"{_sn}[{k}]={v}")
-                            return f"Wrote {_sn}[{k}]"
-                        return _handle
-
-                    tool_handlers[tname] = make_w()
-
-                if can_propose:
-                    tname = f"propose_memory_{store_name}"
-                    tool_schemas.append({
-                        "name": tname,
-                        "description": f"Propose lesson to '{store_name}' staging quarantine.",
-                        "parameters": {"type": "object", "properties": {"lesson": {"type": "string"}}, "required": ["lesson"], "additionalProperties": False},
-                    })
-
-                    def make_p(_sn=store_name, _mgb=mgb):
-                        def _handle(args: dict[str, Any]) -> str:
-                            txt = str(args.get("lesson", ""))
-                            self._memory.propose(agent_name, [_mgb], _sn, txt)
-                            self._record_flight(corr_id, f"Agent:{agent_name}", "MEMORY_PROPOSE", f"{_sn}: {txt}")
-                            return "Staged in quarantine for curation."
-                        return _handle
-
-                    tool_handlers[tname] = make_p()
+        # 1D. Shared memory tools (query / write / propose + opt-in graph capabilities)
+        sm_schemas, sm_handlers = self.build_shared_memory_tools(corr_id, agent_ir)
+        tool_schemas.extend(sm_schemas)
+        tool_handlers.update(sm_handlers)
 
         # 1E. Typed external tools
         for tb in agent_ir.get("tools", []):

@@ -708,6 +708,7 @@ public static class MemoryBackendFactory
             "jsonl_hash_log" => new HashChainedJsonlLogBackend(storeName, ResolvePath($"data/{storeName}.jsonl")),
             "artifact_dir" => new ContentAddressedArtifactBackend(storeName, ResolvePath($"data/{storeName}")),
             "foundry_embeddings" => new FoundrySemanticMemoryBackend(storeName, ResolvePath($"data/{storeName}.vectors.json"), embedder, binding.Deployment),
+            "git_memory_graph" => GitMemoryGraphBackend.FromBinding(storeName, binding, baseDirectory),
             _ => throw new InvalidOperationException($"Unsupported memory backend '{binding.Backend}' for store '{storeName}'.")
         };
     }
