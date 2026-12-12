@@ -35,6 +35,9 @@ class ThreadStore:
     def save(self, agent_name: str, thread_key: str, history: list[dict[str, Any]]) -> None:
         raise NotImplementedError
 
+    def delete(self, agent_name: str, thread_key: str) -> None:
+        raise NotImplementedError
+
     def list_keys(self, agent_name: str) -> list[str]:
         raise NotImplementedError
 
@@ -58,6 +61,9 @@ class InMemoryThreadStore(ThreadStore):
 
     def save(self, agent_name: str, thread_key: str, history: list[dict[str, Any]]) -> None:
         self._data[f"{agent_name}::{thread_key}"] = (list(history), time.time())
+
+    def delete(self, agent_name: str, thread_key: str) -> None:
+        self._data.pop(f"{agent_name}::{thread_key}", None)
 
     def list_keys(self, agent_name: str) -> list[str]:
         p = f"{agent_name}::"
@@ -121,6 +127,11 @@ class JsonDirThreadStore(ThreadStore):
             payload = {"thread_key": thread_key, "saved_at_epoch": time.time(), "history": history}
             tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
             os.replace(tmp, p)
+
+    def delete(self, agent_name: str, thread_key: str) -> None:
+        p = self._path(agent_name, thread_key)
+        with self._lock_for(str(p)):
+            p.unlink(missing_ok=True)
 
     def list_keys(self, agent_name: str) -> list[str]:
         sa = "".join(c if (c.isalnum() or c in "-_") else "_" for c in agent_name)

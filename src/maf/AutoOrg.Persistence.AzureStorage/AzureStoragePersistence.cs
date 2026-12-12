@@ -167,6 +167,27 @@ public sealed class AzureBlobMemoryBackend : IMemoryStoreBackend
         return promoted;
     }
 
+    public int CurateStagedAtIndex(int index, bool promote)
+    {
+        var pending = ListStagedWithIds();
+        if (index < 0 || index >= pending.Count) return 0;
+        var (blobName, author, entry) = pending[index];
+        if (promote) WriteOrAppend(null, entry, author);
+        _container.DeleteBlobIfExists(blobName);
+        return promote ? 1 : 0;
+    }
+
+    public int CurateMatchingStaged(string entry, string curator)
+    {
+        if (string.Equals(entry, "*", StringComparison.Ordinal)) return CurateStaged();
+        var pending = ListStagedWithIds();
+        var matchIdx = pending.FindIndex(p => string.Equals(p.Entry, entry, StringComparison.Ordinal));
+        var author = matchIdx >= 0 ? pending[matchIdx].Author : curator;
+        WriteOrAppend(null, entry, author);
+        if (matchIdx >= 0) _container.DeleteBlobIfExists(pending[matchIdx].BlobName);
+        return 1;
+    }
+
     private static double ScoreTokens(string q, string doc)
     {
         var qTokens = q.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
@@ -263,6 +284,27 @@ public sealed class AzureTableMemoryBackend : IMemoryStoreBackend
             _table.DeleteEntity(e.PartitionKey, e.RowKey);
         }
         return promoted;
+    }
+
+    public int CurateStagedAtIndex(int index, bool promote)
+    {
+        var pending = _table.Query<TableEntity>(x => x.PartitionKey == $"{_partition}_staged").ToList();
+        if (index < 0 || index >= pending.Count) return 0;
+        var target = pending[index];
+        if (promote) WriteOrAppend(null, target.GetString("Content") ?? "", target.GetString("Author") ?? "");
+        _table.DeleteEntity(target.PartitionKey, target.RowKey);
+        return promote ? 1 : 0;
+    }
+
+    public int CurateMatchingStaged(string entry, string curator)
+    {
+        if (string.Equals(entry, "*", StringComparison.Ordinal)) return CurateStaged();
+        var pending = _table.Query<TableEntity>(x => x.PartitionKey == $"{_partition}_staged").ToList();
+        var match = pending.FirstOrDefault(e => string.Equals(e.GetString("Content"), entry, StringComparison.Ordinal));
+        var author = match?.GetString("Author") ?? curator;
+        WriteOrAppend(null, entry, author);
+        if (match is not null) _table.DeleteEntity(match.PartitionKey, match.RowKey);
+        return 1;
     }
 
     internal static string EncodeKey(string raw)

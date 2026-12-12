@@ -136,6 +136,13 @@ class PostgresThreadStore:
                 (agent_name, thread_key, payload),
             )
 
+    def delete(self, agent_name: str, thread_key: str) -> None:
+        with self._psycopg.connect(self._conn_str, autocommit=True) as conn:
+            conn.execute(
+                "DELETE FROM autoorg_threads WHERE agent_name = %s AND thread_key = %s",
+                (agent_name, thread_key),
+            )
+
     def list_keys(self, agent_name: str) -> list[str]:
         now = datetime.now(timezone.utc)
         with self._psycopg.connect(self._conn_str) as conn:
@@ -228,6 +235,56 @@ class PostgresKvMemoryBackend(MemoryBackendBase):
             with self._psycopg.connect(self._conn_str, autocommit=True) as conn:
                 conn.execute("DELETE FROM autoorg_memory_staged WHERE id = %s", (row_id,))
         return n
+
+    def curate_staged_at_index(self, index: int, promote: bool) -> int:
+        if index < 0:
+            return 0
+        with self._psycopg.connect(self._conn_str) as conn:
+            conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"curate:{self.store_name}",))
+            row = conn.execute(
+                "SELECT id, author, content FROM autoorg_memory_staged WHERE store_name = %s ORDER BY id OFFSET %s LIMIT 1",
+                (self.store_name, index),
+            ).fetchone()
+            if row is None:
+                return 0
+            row_id, author, entry = row
+            if promote:
+                conn.execute(
+                    """
+                    INSERT INTO autoorg_memory_kv (store_name, entry_key, content, author, updated_at)
+                    VALUES (%s, %s, %s, %s, NOW())
+                    ON CONFLICT (store_name, entry_key) DO UPDATE SET
+                        content = EXCLUDED.content, author = EXCLUDED.author, updated_at = NOW()
+                    """,
+                    (self.store_name, f"curated_{uuid.uuid4().hex}", entry, author),
+                )
+            conn.execute("DELETE FROM autoorg_memory_staged WHERE id = %s", (row_id,))
+            conn.commit()
+        return 1 if promote else 0
+
+    def curate_matching_staged(self, entry: str, curator: str) -> int:
+        if entry == "*":
+            return self.curate_staged()
+        with self._psycopg.connect(self._conn_str) as conn:
+            conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"curate:{self.store_name}",))
+            row = conn.execute(
+                "SELECT id, author FROM autoorg_memory_staged WHERE store_name = %s AND content = %s ORDER BY id LIMIT 1",
+                (self.store_name, entry),
+            ).fetchone()
+            author = row[1] if row is not None else curator
+            conn.execute(
+                """
+                INSERT INTO autoorg_memory_kv (store_name, entry_key, content, author, updated_at)
+                VALUES (%s, %s, %s, %s, NOW())
+                ON CONFLICT (store_name, entry_key) DO UPDATE SET
+                    content = EXCLUDED.content, author = EXCLUDED.author, updated_at = NOW()
+                """,
+                (self.store_name, f"curated_{uuid.uuid4().hex}", entry, author),
+            )
+            if row is not None:
+                conn.execute("DELETE FROM autoorg_memory_staged WHERE id = %s", (row[0],))
+            conn.commit()
+        return 1
 
 
 class PostgresPgVectorMemoryBackend(MemoryBackendBase):
@@ -338,6 +395,37 @@ class PostgresPgVectorMemoryBackend(MemoryBackendBase):
             with self._psycopg.connect(self._conn_str, autocommit=True) as conn:
                 conn.execute("DELETE FROM autoorg_memory_staged WHERE id = %s", (row_id,))
         return n
+
+    def curate_staged_at_index(self, index: int, promote: bool) -> int:
+        if index < 0:
+            return 0
+        with self._psycopg.connect(self._conn_str) as conn:
+            row = conn.execute(
+                "SELECT id, author, content FROM autoorg_memory_staged WHERE store_name = %s ORDER BY id OFFSET %s LIMIT 1",
+                (self.store_name, index),
+            ).fetchone()
+        if row is None:
+            return 0
+        row_id, author, entry = row
+        if promote:
+            self.write_or_append(None, entry, author)
+        with self._psycopg.connect(self._conn_str, autocommit=True) as conn:
+            conn.execute("DELETE FROM autoorg_memory_staged WHERE id = %s", (row_id,))
+        return 1 if promote else 0
+
+    def curate_matching_staged(self, entry: str, curator: str) -> int:
+        if entry == "*":
+            return self.curate_staged()
+        with self._psycopg.connect(self._conn_str) as conn:
+            row = conn.execute(
+                "SELECT id, author FROM autoorg_memory_staged WHERE store_name = %s AND content = %s ORDER BY id LIMIT 1",
+                (self.store_name, entry),
+            ).fetchone()
+        self.write_or_append(None, entry, row[1] if row is not None else curator)
+        if row is not None:
+            with self._psycopg.connect(self._conn_str, autocommit=True) as conn:
+                conn.execute("DELETE FROM autoorg_memory_staged WHERE id = %s", (row[0],))
+        return 1
 
 
 class PostgresHashLogMemoryBackend(MemoryBackendBase):

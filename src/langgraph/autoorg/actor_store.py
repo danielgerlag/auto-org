@@ -215,15 +215,7 @@ class JsonDirActorStateStore(ActorStateStore):
                     continue
                 for path in sorted(actor_dir.glob("*.actor.json")):
                     raw = json.loads(path.read_text(encoding="utf-8"))
-                    entries.append(
-                        PersistedActorEntry(
-                            actor_name=raw["actor_name"],
-                            key=raw["key"],
-                            correlation_id=raw.get("correlation_id", raw["key"]),
-                            state=_deserialize_state(raw["state"]),
-                            pending_outbox=list(raw.get("pending_outbox", [])),
-                        )
-                    )
+                    entries.append(_deserialize_entry(raw))
         return entries
 
     def save(

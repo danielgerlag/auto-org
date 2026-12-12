@@ -20,7 +20,8 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 
 from .actor_store import ActorStateStore, create_actor_state_store
-from .bindings import load_bindings, validate_tunables
+from .bindings import load_bindings, validate_bindings_config, validate_tunables
+from .bundle import OrgBundleIntegrityError, ProofPolicy, can_hot_swap, verify_bundle_integrity
 from .checkpointer import create_checkpointer
 from .telemetry import JsonlReplayRecorder, OrgTelemetry
 from .foundry_drivers import (
@@ -56,12 +57,15 @@ class AutoOrgLangGraphEngine:
         compactor: Callable[[str, list[dict[str, Any]], dict[str, Any]], list[dict[str, Any]]] | None = None,
         actor_store: ActorStateStore | None = None,
         on_signal: Callable[[str, str, dict[str, Any]], None] | None = None,
+        proof_policy: ProofPolicy | str = ProofPolicy.DEV_BFS,
     ):
+        verify_bundle_integrity(bundle, proof_policy)
+        self._proof_policy = proof_policy
         self.bundle = bundle
         self.ir = bundle["ir"]
         bpath = Path(bindings_path).resolve()
         self.bindings = load_bindings(bpath)
-        self.tunable_overrides = validate_tunables(self.bindings, bundle)
+        self.tunable_overrides = validate_bindings_config(self.bindings, bundle)
         base_dir = bpath.parent
 
         endpoint = os.environ.get("FOUNDRY_ENDPOINT") or self.bindings.get("foundry", {}).get("endpoint", "")
@@ -119,7 +123,7 @@ class AutoOrgLangGraphEngine:
         shadow_cfg = self.bindings.get("shadow") or {}
         if shadow_cfg.get("bundle") or shadow_cfg.get("tunables_file"):
             from .shadow import ShadowEvaluationRunner
-            self.shadow_runner: Any = ShadowEvaluationRunner(bundle, shadow_cfg, base_dir, self.telemetry)
+            self.shadow_runner: Any = ShadowEvaluationRunner(bundle, shadow_cfg, base_dir, self.telemetry, proof_policy=self._proof_policy)
         else:
             self.shadow_runner = None
 
@@ -192,6 +196,7 @@ class AutoOrgLangGraphEngine:
         checkpointer: Any = None,
         compactor: Callable[[str, list[dict[str, Any]], dict[str, Any]], list[dict[str, Any]]] | None = None,
         actor_store: ActorStateStore | None = None,
+        proof_policy: ProofPolicy | str = ProofPolicy.DEV_BFS,
     ) -> AutoOrgLangGraphEngine:
         bundle = json.loads(Path(bundle_path).read_text(encoding="utf-8"))
         return cls(
@@ -204,6 +209,39 @@ class AutoOrgLangGraphEngine:
             checkpointer=checkpointer,
             compactor=compactor,
             actor_store=actor_store,
+            proof_policy=proof_policy,
+        )
+
+    def hot_swap_bundle(
+        self,
+        next_bundle: dict[str, Any],
+        proof_policy: ProofPolicy | str | None = None,
+    ) -> None:
+        """
+        Zero-downtime law_sha256 hot-swap matching `.NET` `OrgFabricEngine.HotSwapBundle`:
+        verifies `next_bundle` integrity + `contractSha256` match, re-validates `[tunables]`,
+        and swaps the step kernel & agent definitions while preserving live actor states, memory, and threads.
+        """
+        effective_policy = proof_policy if proof_policy is not None else self._proof_policy
+        ok, reason = can_hot_swap(self.bundle, next_bundle, effective_policy)
+        if not ok:
+            raise OrgBundleIntegrityError(f"Hot-swap refused: {reason}")
+        next_tunables = validate_tunables(self.bindings, next_bundle)
+        self.bundle = next_bundle
+        self.ir = next_bundle["ir"]
+        self.tunable_overrides = next_tunables
+        self.kernel = PythonOrgStepKernel(next_bundle, next_tunables or None)
+        for a in self.ir["actors"]:
+            self.actor_states.setdefault(a["name"], {})
+        self.agent_runner.bundle = next_bundle
+        self.agent_runner.ir = next_bundle["ir"]
+        self.agent_runner.tunable_overrides = next_tunables or None
+        self._outer_graph = self._build_outer_langgraph()
+        self._record_flight(
+            "system",
+            "OrgFabric",
+            "HOT_SWAP_LAW",
+            f"contract={next_bundle['contractSha256'][:12]} law={next_bundle['lawSha256'][:12]}",
         )
 
     def recover_pending_outboxes(self) -> int:

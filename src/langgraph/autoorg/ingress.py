@@ -153,11 +153,180 @@ class SignedApprovalVerifier:
         return hmac.compare_digest(expected, header_value.strip().lower())
 
 
+def format_approval_card(req: dict[str, Any], card_format: str = "generic") -> dict[str, Any]:
+    """Build a generic JSON, Slack Block Kit, or Microsoft Teams Adaptive Card approval payload matching `.NET`."""
+    fmt = (card_format or "generic").strip().lower()
+    role = str(req.get("role") or req.get("role_name") or "")
+    actor = str(req.get("actor") or req.get("actor_name") or "")
+    corr = str(req.get("correlation_id") or "")
+    bhash = str(req.get("bound_hash") or "")
+    if fmt == "slack":
+        return {
+            "text": f"Approval required from {role} for {actor}[{corr}] (hash={bhash})",
+            "blocks": [
+                {
+                    "type": "section",
+                    "text": {
+                        "type": "mrkdwn",
+                        "text": f"*auto-org Governance Gate*\nRole: `{role}` | Actor: `{actor}` | Correlation: `{corr}` | Hash: `{bhash}`",
+                    },
+                }
+            ],
+        }
+    if fmt == "teams":
+        return {
+            "type": "message",
+            "attachments": [
+                {
+                    "contentType": "application/vnd.microsoft.card.adaptive",
+                    "content": {
+                        "type": "AdaptiveCard",
+                        "version": "1.4",
+                        "body": [
+                            {"type": "TextBlock", "text": f"auto-org Approval Required ({role})", "weight": "Bolder"},
+                            {"type": "TextBlock", "text": f"Actor: {actor} | Correlation: {corr} | Hash: {bhash}"},
+                        ],
+                    },
+                }
+            ],
+        }
+    return {
+        "event_type": "approval_requested",
+        "correlation_id": corr,
+        "actor": actor,
+        "role": role,
+        "bound_hash": bhash,
+        **{k: v for k, v in req.items() if k not in ("correlation_id", "actor", "role", "bound_hash")},
+    }
+
+
+class WebhookApprovalBroker:
+    """
+    Async out-of-band human approval broker matching `.NET` `WebhookHumanApprovalBroker`:
+    dispatches Slack Block Kit, Teams Adaptive Card, or generic webhook notifications and parks
+    until a cryptographically signed callback arrives or the SLA timeout expires.
+    """
+
+    def __init__(
+        self,
+        verifier: SignedApprovalVerifier,
+        notify_webhook_url: str | None = None,
+        card_format: str = "generic",
+        timeout_sec: float = 1800.0,
+    ) -> None:
+        self._verifier = verifier
+        self._notify_url = notify_webhook_url
+        self._card_format = card_format
+        self._timeout_sec = timeout_sec
+        self._lock = threading.Lock()
+        self._pending: dict[str, tuple[dict[str, Any], threading.Event, dict[str, Any]]] = {}
+
+    def list_pending(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [dict(req) for req, _, _ in self._pending.values()]
+
+    def __call__(self, req: dict[str, Any]) -> dict[str, Any]:
+        return self.request_approval(req)
+
+    def request_approval(self, req: dict[str, Any]) -> dict[str, Any]:
+        corr_id = str(req["correlation_id"])
+        ev = threading.Event()
+        result_box: dict[str, Any] = {}
+        with self._lock:
+            if corr_id in self._pending:
+                raise RuntimeError(f"An approval request is already pending for correlation '{corr_id}'.")
+            self._pending[corr_id] = (dict(req), ev, result_box)
+
+        try:
+            if self._notify_url:
+                card = format_approval_card(req, self._card_format)
+                raw = json.dumps(card).encode("utf-8")
+                r = Request(self._notify_url, data=raw, headers={"Content-Type": "application/json"}, method="POST")
+                with urlopen(r, timeout=15):
+                    pass
+
+            signaled = ev.wait(timeout=self._timeout_sec)
+            if not signaled or "decision" not in result_box:
+                return {"approved": False, "principal": "sla-timeout", "reason": "SLA timeout expired (default_reject)"}
+            return result_box["decision"]
+        finally:
+            with self._lock:
+                self._pending.pop(corr_id, None)
+
+    def submit_signed_decision(self, decision: dict[str, Any]) -> tuple[bool, str]:
+        corr_id = str(decision.get("correlationId") or decision.get("correlation_id") or "")
+        with self._lock:
+            entry = self._pending.get(corr_id)
+        if entry is None:
+            return False, f"No pending approval found for correlation '{corr_id}'."
+        req, ev, result_box = entry
+        expected_actor = str(req.get("actor") or req.get("actor_name") or "")
+        expected_role = str(req.get("role") or req.get("role_name") or "")
+        expected_hash = str(req.get("bound_hash") or req.get("boundHash") or "")
+        dec_actor = str(decision.get("actorName") or decision.get("actor_name") or "")
+        dec_role = str(decision.get("roleName") or decision.get("role_name") or "")
+        dec_hash = str(decision.get("boundHash") or decision.get("bound_hash") or "")
+        if expected_actor and dec_actor != expected_actor:
+            return False, f"Actor mismatch: expected '{expected_actor}', got '{dec_actor}'."
+        if expected_role and dec_role != expected_role:
+            return False, f"Role mismatch: expected '{expected_role}', got '{dec_role}'."
+        if expected_hash and dec_hash != expected_hash:
+            return False, f"Hash mismatch: expected '{expected_hash}', got '{dec_hash}'."
+        ok, err = self._verifier.verify(decision)
+        if not ok:
+            return False, err
+        principal = str(decision.get("principalId") or decision.get("principal_id") or "")
+        result_box["decision"] = {
+            "approved": bool(decision["approved"]),
+            "principal": principal,
+            "reason": str(decision.get("reason") or "signed-webhook-approval"),
+        }
+        ev.set()
+        return True, ""
+
+
 class WebhookEgressDispatcher:
-    def __init__(self, egress_url: str, hmac_secret: str | None = None, max_retries: int = 3) -> None:
+    def __init__(
+        self,
+        egress_url: str,
+        hmac_secret: str | None = None,
+        max_retries: int = 3,
+        engine: AutoOrgLangGraphEngine | None = None,
+    ) -> None:
         self.egress_url = egress_url
         self.hmac_secret = hmac_secret
         self.max_retries = max(1, max_retries)
+        self._inflight: list[threading.Thread] = []
+        self._lock = threading.Lock()
+        self.errors: list[Exception] = []
+        if engine is not None:
+            prev = engine.on_external_output
+
+            def _wrapped(out_ev: dict[str, Any]) -> None:
+                t = threading.Thread(target=self._dispatch_safe, args=(out_ev,), daemon=True)
+                with self._lock:
+                    self._inflight.append(t)
+                t.start()
+                if prev is not None:
+                    prev(out_ev)
+
+            engine.on_external_output = _wrapped
+
+    def _dispatch_safe(self, out_ev: dict[str, Any]) -> None:
+        try:
+            self(out_ev)
+        except Exception as exc:
+            with self._lock:
+                self.errors.append(exc)
+
+    def flush(self, timeout_sec: float = 30.0) -> None:
+        with self._lock:
+            threads = list(self._inflight)
+            self._inflight.clear()
+        deadline = time.time() + timeout_sec
+        for t in threads:
+            rem = max(0.0, deadline - time.time())
+            t.join(timeout=rem)
 
     def __call__(self, out_ev: dict[str, Any]) -> None:
         raw = json.dumps(out_ev).encode("utf-8")
@@ -194,11 +363,13 @@ class OrgHttpIngressServer:
         approval_verifier: SignedApprovalVerifier | None = None,
         notify_webhook_url: str | None = None,
         allowed_external_senders: list[str] | None = None,
+        card_format: str = "generic",
     ) -> None:
         self.engine = engine
         self.ingress_hmac_secret = ingress_hmac_secret
         self.approval_verifier = approval_verifier
         self.notify_webhook_url = notify_webhook_url
+        self.card_format = card_format
         self._allowed_senders = set(allowed_external_senders) if allowed_external_senders is not None else None
         ir = engine.ir
         self._internal_principals: set[str] = (
@@ -231,7 +402,8 @@ class OrgHttpIngressServer:
     def _notify_approval(self, req: dict[str, Any]) -> None:
         if not self.notify_webhook_url:
             return
-        raw = json.dumps({"event_type": "approval_requested", **req}).encode("utf-8")
+        card = format_approval_card(req, self.card_format)
+        raw = json.dumps(card).encode("utf-8")
         r = Request(self.notify_webhook_url, data=raw, headers={"Content-Type": "application/json"}, method="POST")
         with urlopen(r, timeout=15):
             pass

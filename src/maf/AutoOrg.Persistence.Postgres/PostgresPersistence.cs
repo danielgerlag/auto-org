@@ -175,6 +175,91 @@ public sealed class PostgresKvMemoryBackend : IMemoryStoreBackend
         }
         return promoted;
     }
+
+    public int CurateStagedAtIndex(int index, bool promote)
+    {
+        if (index < 0) return 0;
+        using var conn = new NpgsqlConnection(_connStr);
+        conn.Open();
+        using var tx = conn.BeginTransaction();
+        using (var lk = new NpgsqlCommand("SELECT pg_advisory_xact_lock(hashtext(@s))", conn, tx))
+        {
+            lk.Parameters.AddWithValue("s", $"curate:{StoreName}");
+            lk.ExecuteNonQuery();
+        }
+        long? rowId = null;
+        string author = "", entry = "";
+        using (var sel = new NpgsqlCommand("SELECT id, author, content FROM autoorg_memory_staged WHERE store_name = @s ORDER BY id OFFSET @off LIMIT 1", conn, tx))
+        {
+            sel.Parameters.AddWithValue("s", StoreName);
+            sel.Parameters.AddWithValue("off", index);
+            using var r = sel.ExecuteReader();
+            if (r.Read()) { rowId = r.GetInt64(0); author = r.GetString(1); entry = r.GetString(2); }
+        }
+        if (rowId is null) return 0;
+        if (promote)
+        {
+            using var ins = new NpgsqlCommand("""
+                INSERT INTO autoorg_memory_kv (store_name, entry_key, content, author, updated_at)
+                VALUES (@s, @k, @c, @a, NOW())
+                ON CONFLICT (store_name, entry_key) DO UPDATE SET content = EXCLUDED.content, author = EXCLUDED.author, updated_at = NOW()
+                """, conn, tx);
+            ins.Parameters.AddWithValue("s", StoreName);
+            ins.Parameters.AddWithValue("k", $"curated_{Guid.NewGuid():N}");
+            ins.Parameters.AddWithValue("c", entry);
+            ins.Parameters.AddWithValue("a", author);
+            ins.ExecuteNonQuery();
+        }
+        using (var del = new NpgsqlCommand("DELETE FROM autoorg_memory_staged WHERE id = @id", conn, tx))
+        {
+            del.Parameters.AddWithValue("id", rowId.Value);
+            del.ExecuteNonQuery();
+        }
+        tx.Commit();
+        return promote ? 1 : 0;
+    }
+
+    public int CurateMatchingStaged(string entry, string curator)
+    {
+        if (string.Equals(entry, "*", StringComparison.Ordinal)) return CurateStaged();
+        using var conn = new NpgsqlConnection(_connStr);
+        conn.Open();
+        using var tx = conn.BeginTransaction();
+        using (var lk = new NpgsqlCommand("SELECT pg_advisory_xact_lock(hashtext(@s))", conn, tx))
+        {
+            lk.Parameters.AddWithValue("s", $"curate:{StoreName}");
+            lk.ExecuteNonQuery();
+        }
+        long? rowId = null;
+        string author = curator;
+        using (var sel = new NpgsqlCommand("SELECT id, author FROM autoorg_memory_staged WHERE store_name = @s AND content = @c ORDER BY id LIMIT 1", conn, tx))
+        {
+            sel.Parameters.AddWithValue("s", StoreName);
+            sel.Parameters.AddWithValue("c", entry);
+            using var r = sel.ExecuteReader();
+            if (r.Read()) { rowId = r.GetInt64(0); author = r.GetString(1); }
+        }
+        using (var ins = new NpgsqlCommand("""
+            INSERT INTO autoorg_memory_kv (store_name, entry_key, content, author, updated_at)
+            VALUES (@s, @k, @c, @a, NOW())
+            ON CONFLICT (store_name, entry_key) DO UPDATE SET content = EXCLUDED.content, author = EXCLUDED.author, updated_at = NOW()
+            """, conn, tx))
+        {
+            ins.Parameters.AddWithValue("s", StoreName);
+            ins.Parameters.AddWithValue("k", $"curated_{Guid.NewGuid():N}");
+            ins.Parameters.AddWithValue("c", entry);
+            ins.Parameters.AddWithValue("a", author);
+            ins.ExecuteNonQuery();
+        }
+        if (rowId is not null)
+        {
+            using var del = new NpgsqlCommand("DELETE FROM autoorg_memory_staged WHERE id = @id", conn, tx);
+            del.Parameters.AddWithValue("id", rowId.Value);
+            del.ExecuteNonQuery();
+        }
+        tx.Commit();
+        return 1;
+    }
 }
 
 public sealed class PostgresHashLogMemoryBackend : IMemoryStoreBackend
@@ -431,6 +516,58 @@ public sealed class PostgresPgVectorMemoryBackend : IMemoryStoreBackend
             del.ExecuteNonQuery();
         }
         return promoted;
+    }
+
+    public int CurateStagedAtIndex(int index, bool promote)
+    {
+        if (index < 0) return 0;
+        long? rowId = null;
+        string author = "", entry = "";
+        using (var conn = new NpgsqlConnection(_connStr))
+        {
+            conn.Open();
+            using var sel = new NpgsqlCommand("SELECT id, author, content FROM autoorg_memory_staged WHERE store_name = @s ORDER BY id OFFSET @off LIMIT 1", conn);
+            sel.Parameters.AddWithValue("s", StoreName);
+            sel.Parameters.AddWithValue("off", index);
+            using var r = sel.ExecuteReader();
+            if (r.Read()) { rowId = r.GetInt64(0); author = r.GetString(1); entry = r.GetString(2); }
+        }
+        if (rowId is null) return 0;
+        if (promote) WriteOrAppend(null, entry, author);
+        using (var delConn = new NpgsqlConnection(_connStr))
+        {
+            delConn.Open();
+            using var del = new NpgsqlCommand("DELETE FROM autoorg_memory_staged WHERE id = @id", delConn);
+            del.Parameters.AddWithValue("id", rowId.Value);
+            del.ExecuteNonQuery();
+        }
+        return promote ? 1 : 0;
+    }
+
+    public int CurateMatchingStaged(string entry, string curator)
+    {
+        if (string.Equals(entry, "*", StringComparison.Ordinal)) return CurateStaged();
+        long? rowId = null;
+        string author = curator;
+        using (var conn = new NpgsqlConnection(_connStr))
+        {
+            conn.Open();
+            using var sel = new NpgsqlCommand("SELECT id, author FROM autoorg_memory_staged WHERE store_name = @s AND content = @c ORDER BY id LIMIT 1", conn);
+            sel.Parameters.AddWithValue("s", StoreName);
+            sel.Parameters.AddWithValue("c", entry);
+            using var r = sel.ExecuteReader();
+            if (r.Read()) { rowId = r.GetInt64(0); author = r.GetString(1); }
+        }
+        WriteOrAppend(null, entry, author);
+        if (rowId is not null)
+        {
+            using var delConn = new NpgsqlConnection(_connStr);
+            delConn.Open();
+            using var del = new NpgsqlCommand("DELETE FROM autoorg_memory_staged WHERE id = @id", delConn);
+            del.Parameters.AddWithValue("id", rowId.Value);
+            del.ExecuteNonQuery();
+        }
+        return 1;
     }
 
     private float[]? TryEmbed(string text)

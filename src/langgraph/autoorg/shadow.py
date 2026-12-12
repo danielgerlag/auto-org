@@ -16,6 +16,7 @@ import threading
 from typing import Any
 
 from .bindings import OrgBindingsValidationError, load_bindings, validate_tunables
+from .bundle import ProofPolicy, verify_bundle_integrity
 from .kernel import ActorInstanceState, OrgEnvelope, PythonOrgStepKernel
 from .telemetry import OrgTelemetry
 
@@ -44,6 +45,7 @@ class ShadowEvaluationRunner:
         shadow_cfg: dict[str, Any],
         base_dir: Path,
         telemetry: OrgTelemetry,
+        proof_policy: ProofPolicy | str = ProofPolicy.DEV_BFS,
     ) -> None:
         self._telemetry = telemetry
         self._lock = threading.Lock()
@@ -53,6 +55,7 @@ class ShadowEvaluationRunner:
         if b_rel:
             b_path = Path(b_rel) if Path(b_rel).is_absolute() else (base_dir / b_rel).resolve()
             self.candidate_bundle = json.loads(b_path.read_text(encoding="utf-8"))
+            verify_bundle_integrity(self.candidate_bundle, proof_policy)
         else:
             self.candidate_bundle = primary_bundle
 

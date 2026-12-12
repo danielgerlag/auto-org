@@ -33,15 +33,10 @@ JAEGER_API = "http://127.0.0.1:16686"
 
 
 def _make_cloud_bundle() -> dict:
-    return {
-        "schemaVersion": "1.0",
-        "orgName": "PyCloudDemo",
-        "orgVersion": "0.1.0",
-        "contractSha256": "c1",
-        "lawSha256": "l1",
-        "ir": {
-            "name": "PyCloudDemo",
-            "version": "0.1.0",
+    from autoorg import compute_contract_sha256
+    ir = {
+        "name": "PyCloudDemo",
+        "version": "0.1.0",
             "messages": [
                 {"name": "SubmitOrder", "fields": [{"name": "order_id", "type": {"name": "Id"}}, {"name": "amount_usd", "type": {"name": "Int"}}]},
                 {"name": "ApprovalGranted", "fields": [{"name": "order_id", "type": {"name": "Id"}}, {"name": "role", "type": {"name": "Str"}}, {"name": "payload_hash", "type": {"name": "Hash"}}]},
@@ -115,7 +110,15 @@ def _make_cloud_bundle() -> dict:
             "policies": [],
             "externFunctions": [],
             "verifications": [],
-        },
+        }
+    return {
+        "schemaVersion": "1.0",
+        "orgName": "PyCloudDemo",
+        "orgVersion": "0.1.0",
+        "contractSha256": compute_contract_sha256(ir),
+        "lawSha256": "b" * 64,
+        "attestation": {"tier": "dev_bfs", "passed": True, "exploredStates": 1, "transitionsExplored": 1, "verifiedProperties": [], "verifierVersion": "test"},
+        "ir": ir,
     }
 
 

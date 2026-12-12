@@ -99,6 +99,26 @@ class AzureBlobMemoryBackend(MemoryBackendBase):
             self._container.delete_blob(blob_name)
         return n
 
+    def curate_staged_at_index(self, index: int, promote: bool) -> int:
+        staged = self._list_staged_with_names()
+        if index < 0 or index >= len(staged):
+            return 0
+        blob_name, author, entry = staged[index]
+        if promote:
+            self.write_or_append(None, entry, author)
+        self._container.delete_blob(blob_name)
+        return 1 if promote else 0
+
+    def curate_matching_staged(self, entry: str, curator: str) -> int:
+        if entry == "*":
+            return self.curate_staged()
+        staged = self._list_staged_with_names()
+        match = next(((b, a) for b, a, e in staged if e == entry), None)
+        self.write_or_append(None, entry, match[1] if match is not None else curator)
+        if match is not None:
+            self._container.delete_blob(match[0])
+        return 1
+
 
 class AzureTableMemoryBackend(MemoryBackendBase):
     def __init__(self, store_name: str, kind: str, connection_string: str, table_name: str) -> None:
@@ -161,6 +181,26 @@ class AzureTableMemoryBackend(MemoryBackendBase):
                 n += 1
             self._table.delete_entity(e["PartitionKey"], e["RowKey"])
         return n
+
+    def curate_staged_at_index(self, index: int, promote: bool) -> int:
+        rows = list(self._table.query_entities("PartitionKey eq @pk", parameters={"pk": f"{self._pk}_staged"}))
+        if index < 0 or index >= len(rows):
+            return 0
+        target = rows[index]
+        if promote:
+            self.write_or_append(None, str(target.get("Content", "")), str(target.get("Author", "")))
+        self._table.delete_entity(target["PartitionKey"], target["RowKey"])
+        return 1 if promote else 0
+
+    def curate_matching_staged(self, entry: str, curator: str) -> int:
+        if entry == "*":
+            return self.curate_staged()
+        rows = list(self._table.query_entities("PartitionKey eq @pk", parameters={"pk": f"{self._pk}_staged"}))
+        match = next((e for e in rows if str(e.get("Content", "")) == entry), None)
+        self.write_or_append(None, entry, str(match.get("Author", "")) if match is not None else curator)
+        if match is not None:
+            self._table.delete_entity(match["PartitionKey"], match["RowKey"])
+        return 1
 
 
 class AzureTableActorStateStore(ActorStateStore):
@@ -229,6 +269,12 @@ class AzureTableThreadStore:
             "SessionJson": json.dumps(history),
             "SavedAtUtc": datetime.now(timezone.utc).isoformat(),
         })
+
+    def delete(self, agent_name: str, thread_key: str) -> None:
+        try:
+            self._table.delete_entity(encode_azure_key(agent_name), encode_azure_key(thread_key))
+        except Exception:
+            pass
 
     def list_keys(self, agent_name: str) -> list[str]:
         pk = encode_azure_key(agent_name)

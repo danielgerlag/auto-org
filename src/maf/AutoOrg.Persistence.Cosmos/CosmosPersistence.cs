@@ -167,6 +167,39 @@ public sealed class CosmosKvMemoryBackend : IMemoryStoreBackend
         return promoted;
     }
 
+    public int CurateStagedAtIndex(int index, bool promote)
+    {
+        if (index < 0) return 0;
+        var pk = $"{StoreName}__staged";
+        var q = new QueryDefinition("SELECT * FROM c WHERE c.pk = @pk").WithParameter("@pk", pk);
+        var docs = new List<Doc>();
+        using (var iter = _container.GetItemQueryIterator<Doc>(q))
+            while (iter.HasMoreResults)
+                docs.AddRange(iter.ReadNextAsync().GetAwaiter().GetResult());
+        if (index >= docs.Count) return 0;
+        var target = docs[index];
+        if (promote) WriteOrAppend(null, target.content, target.author);
+        _container.DeleteItemAsync<Doc>(target.id, new PartitionKey(pk)).GetAwaiter().GetResult();
+        return promote ? 1 : 0;
+    }
+
+    public int CurateMatchingStaged(string entry, string curator)
+    {
+        if (string.Equals(entry, "*", StringComparison.Ordinal)) return CurateStaged();
+        var pk = $"{StoreName}__staged";
+        var q = new QueryDefinition("SELECT * FROM c WHERE c.pk = @pk AND c.content = @c")
+            .WithParameter("@pk", pk)
+            .WithParameter("@c", entry);
+        Doc? match = null;
+        using (var iter = _container.GetItemQueryIterator<Doc>(q))
+            while (iter.HasMoreResults && match is null)
+                match = iter.ReadNextAsync().GetAwaiter().GetResult().FirstOrDefault();
+        WriteOrAppend(null, entry, match?.author ?? curator);
+        if (match is not null)
+            _container.DeleteItemAsync<Doc>(match.id, new PartitionKey(pk)).GetAwaiter().GetResult();
+        return 1;
+    }
+
     internal static string SanitizeId(string raw)
     {
         var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(raw)))[..12].ToLowerInvariant();

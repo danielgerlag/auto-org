@@ -104,6 +104,38 @@ class CosmosKvMemoryBackend(MemoryBackendBase):
             self._container.delete_item(item=i["id"], partition_key=pk)
         return n
 
+    def curate_staged_at_index(self, index: int, promote: bool) -> int:
+        if index < 0:
+            return 0
+        pk = f"{self.store_name}__staged"
+        items = list(self._container.query_items(
+            query="SELECT * FROM c WHERE c.pk = @pk",
+            parameters=[{"name": "@pk", "value": pk}],
+            enable_cross_partition_query=True,
+        ))
+        if index >= len(items):
+            return 0
+        target = items[index]
+        if promote:
+            self.write_or_append(None, target["content"], target["author"])
+        self._container.delete_item(item=target["id"], partition_key=pk)
+        return 1 if promote else 0
+
+    def curate_matching_staged(self, entry: str, curator: str) -> int:
+        if entry == "*":
+            return self.curate_staged()
+        pk = f"{self.store_name}__staged"
+        items = list(self._container.query_items(
+            query="SELECT * FROM c WHERE c.pk = @pk AND c.content = @c",
+            parameters=[{"name": "@pk", "value": pk}, {"name": "@c", "value": entry}],
+            enable_cross_partition_query=True,
+        ))
+        match = items[0] if items else None
+        self.write_or_append(None, entry, match["author"] if match is not None else curator)
+        if match is not None:
+            self._container.delete_item(item=match["id"], partition_key=pk)
+        return 1
+
 
 class CosmosActorStateStore(ActorStateStore):
     def __init__(self, cfg: dict[str, Any]) -> None:
@@ -164,6 +196,12 @@ class CosmosThreadStore:
         if self._ttl is not None:
             doc["ttl"] = max(1, int(math.ceil(self._ttl.total_seconds())))
         self._container.upsert_item(doc)
+
+    def delete(self, agent_name: str, thread_key: str) -> None:
+        try:
+            self._container.delete_item(item=encode_azure_key(thread_key), partition_key=agent_name)
+        except Exception:
+            pass
 
     def list_keys(self, agent_name: str) -> list[str]:
         now = datetime.now(timezone.utc)

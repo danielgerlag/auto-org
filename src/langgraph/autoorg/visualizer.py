@@ -239,6 +239,11 @@ class AutoOrgVisualizerServer:
         msg = json.dumps({"eventType": event_type, "payload": payload})
         with self._lock:
             for q in list(self._subscribers.values()):
+                if q.full():
+                    try:
+                        q.get_nowait()  # Drop oldest event on backpressure (matching .NET DropOldest)
+                    except queue.Empty:
+                        pass
                 try:
                     q.put_nowait(msg)
                 except queue.Full:

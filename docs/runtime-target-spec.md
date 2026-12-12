@@ -1,0 +1,192 @@
+---
+title: Runtime Target Implementation Spec
+description: Normative specification and certification checklist for building new auto-org runtime targets such as Google ADK, Temporal, or TypeScript Durable Objects.
+---
+
+# Runtime target implementation specification
+
+This document defines the normative contract that any new `auto-org` execution target (for example Google ADK, Temporal, Cloudflare Durable Objects, CrewAI, or a custom Rust/Go engine) must satisfy to run verified `.orgir.json` bundles produced by `aorg build`.
+
+The core rule of `auto-org` is **zero logic codegen**. A runtime target never translates `.aorg` actors or decisions into target-language source files. Instead, it embeds a conformant Sans-I/O `OrgStepKernel` that interprets the verified Plane 1 `OrgBundle` and bridges pre-commit effects, post-commit outbox items, capability-jailed agents, and human approval gates to the host framework.
+
+---
+
+## 1. Plane 1 `OrgBundle` loading and integrity
+
+Before executing any envelope or accepting a hot-swap, a runtime target must verify the `.orgir.json` manifest against a caller-selected `ProofPolicy` (`unsafe_unverified`, `dev_bfs`, or `strict_formal`).
+
+### Canonical `contractSha256` algorithm
+
+Recompute the SHA-256 hex digest of the UTF-8 canonical contract string built from `bundle.ir` (entries sorted lexicographically by ordinal `name`, each line terminated by `\n`; accept `\r\n` hashes as well when reading Windows-generated bundles):
+
+```text
+ORG:<ir.name>
+ENUM:<e.name>=<v1>,<v2>,...
+MSG:<m.name>(<f1.name>:<f1.typeName>,<f2.name>:<f2.typeName>,...)
+TOOL:<t.name>:<t.effect>{<op1.name>(<p1.name>:<p1.typeName>,...)->ReturnType;...}
+EXTERN:<fn.name>(<p1.name>:<p1.typeName>,...)->ReturnType
+```
+
+Reject the bundle if:
+- Recomputed `contractSha256` does not equal `bundle.contractSha256`.
+- `bundle.lawSha256` is missing or not a 64-character lowercase hex string.
+- `proof_policy == dev_bfs` and `attestation.passed != true` or `attestation.tier` is not `dev_bfs` or `strict_formal`.
+- `proof_policy == strict_formal` and `attestation.passed != true` or `attestation.tier != "strict_formal"`.
+
+### Zero-downtime hot-swap (`lawSha256`)
+
+A runtime target supporting hot-swap must expose a method equivalent to `HotSwapBundle(nextBundle)`:
+1. Verify `nextBundle` integrity under the active `ProofPolicy`.
+2. Require `currentBundle.contractSha256 == nextBundle.contractSha256` (if it differs, fail closed and require a full redeploy).
+3. Re-validate active `[tunables]` overrides against `nextBundle`.
+4. Swap the step kernel and agent definitions while preserving live actor states, memory stores, and agent threads.
+
+---
+
+## 2. Sans-I/O `OrgStepKernel` contract
+
+The step kernel must be pure and deterministic: zero network calls, zero file I/O, zero clocks, zero randomness. Every runtime target must pass 100% of the golden conformance vectors emitted by:
+
+```bash
+aorg conformance <spec.aorg> -o vectors.json
+```
+
+### Turn lifecycle
+
+Given `(actorName, entityKey, committedState, envelope)`:
+1. **Routing ACL check.** Match a handler on `actor` where `handler.msgType == envelope.msgType` and (`envelope.sender in handler.allowedSources` or `"*" in handler.allowedSources`). Reject mismatches with an ACL security error.
+2. **Envelope deduplication.** If `envelope.envelopeId` is already in `committedState.processedEnvelopeIds`, immediately return `duplicate` with zero state mutation and zero outbox items.
+3. **Draft isolation.** Clone `committedState` into `draftState`. Execute statements sequentially until one of five terminal outcomes occurs:
+   - `need_effect(continuationId, effect)`: suspends execution before commit to request a pre-commit `judge`, `read_only`/`pure`/`sandboxed_mutating` tool, or `extern fn`. Calling `advance()` before `resume(continuationId, value)` must raise an error.
+   - `guard_blocked`: a `require` expression evaluated to false; discard `draftState`.
+   - `stashed(updatedState)`: a `stash_until` expression evaluated to false; append `envelope` to `committedState.stashedEnvelopes` (preserving pre-turn fields) and persist.
+   - `contract_violation(code, detail)`: evaluation error, failed `extern fn ... ensures` postcondition, or violated local actor `invariant`; discard `draftState` and emit zero outbox items.
+   - `committed(newState, outbox, unstashed, decisionsEvaluated)`: add `envelope.envelopeId` to `newState.processedEnvelopeIds`, drain `stashedEnvelopes` into `unstashed`, and return the committed state plus ordered post-commit outbox intents.
+
+### Expression, decision, and idempotency parity rules
+
+- **Decisions.** Support all five decision modes: `table(unique)`, `table(first)`, `table(collect)`, `utility`, and `protocol` (`daci`, `signoff`, `consent`, `quorum_vote`).
+- **Canonical decision summaries.** Record every `let x = decide D(...)` in `decisionsEvaluated` using canonical string formatting so `learn` and `shadow` logs match across runtimes: `"null"` for null/None, sorted `"{" + ",".join(sorted(items)) + "}"` for sets/collections, and plain stringification for scalars.
+- **Irreversible tool idempotency keys.** Never execute `effect: external_irreversible` tools pre-commit. Enqueue them into the post-commit outbox with deterministic escaped key:
+  `escape(orgName) + ":" + escape(actorName) + ":" + escape(entityKey) + ":" + escape(envelopeId) + ":" + seq`
+  where `escape(s)` replaces `%` with `%25` and `:` with `%3A`.
+- **All outbox kinds.** Every runtime must handle all six outbox intents: `irreversible_tool`, `emit`, `request_approval`, `escalate`, `append_memory`, and `curate_memory`.
+
+---
+
+## 3. Two-phase crash-safe actor persistence
+
+Every actor instance must be serialized by a per-`(actorName, entityKey)` mutex (or single-threaded actor grain/durable object). State commits must follow two-phase outbox durability:
+
+1. **Phase 2A (Durable commit).** Atomically persist `(newState, pendingOutbox, correlationId)` to the actor store BEFORE executing any post-commit outbox effect.
+2. **Phase 2B (Outbox flush).** Execute each outbox item in order (passing `idempotencyKey` to irreversible tools).
+3. **Phase 2C (Clear outbox + replay unstashed).** Atomically clear `pendingOutbox` for `(actorName, entityKey)` and enqueue any `unstashed` envelopes.
+4. **Startup crash recovery (`recover_pending_outboxes`).** On boot, load all persisted actor entries with non-empty `pendingOutbox`, flush them idempotently, and clear `pendingOutbox`.
+
+### Cross-runtime actor JSON schema
+
+To allow `.NET`, `Python`, and future runtimes to share `json_dir`, Postgres, Azure Table, or Cosmos stores, readers must accept both `snake_case` and `PascalCase` keys (`actor_name`/`ActorName`, `pending_outbox`/`PendingOutbox`, `fields`/`Fields`, `processed_envelope_ids`/`ProcessedEnvelopeIds`, `stashed_envelopes`/`StashedEnvelopes`), and normalize outbox kind aliases (`emit` / `emit_message`).
+
+---
+
+## 4. Scoped memory, quarantine staging, and private isolation
+
+A runtime must mediate every memory access through a `ScopedMemoryBroker` rather than exposing raw storage clients to agents:
+
+- **Shared `memory_group` ACLs.** Enforce `read`, `write`, `append`, `propose`, and `curate` grants declared in `ir.memoryGroups`, honoring per-agent attenuated permissions (`attenuatedPerms`).
+- **Quarantine staging.** `propose` writes must never mutate canonical entries directly. File-backed local stores must persist staged items atomically to a cross-runtime sidecar (`<path>.staged.json` or `<dir>/staged.json`) containing JSON array `[{"ProposedBy": "...", "Entry": "..."}]`.
+- **Atomic selective curation.** `curate <Memory>(<entry>)` and index-based curation (`CurateStagedAtIndex` / `CurateMatchingStaged`) must write the canonical entry FIRST (when promoting) and delete only the targeted staged item under a lock or database transaction, never clearing and re-proposing the full queue.
+- **Private memory isolation.** `agent.privateMemory` stores must reject any caller where `callerAgent != ownerAgent`.
+- **Semantic embedding fallback.** If a configured embedding endpoint fails or is unreachable, semantic stores must catch the error and degrade cleanly to lexical similarity rather than crashing turns.
+
+---
+
+## 5. Agent capability jail, threads, and System-1 judges
+
+### Generative agent jail
+
+When dispatching a message to an `agent` declared in `ir.agents`, the host framework adapter (MAF, LangGraph, Google ADK, etc.) must enforce:
+1. **Tool allow-list.** Register ONLY tools listed in `agent.tools`, filtered to `allowedOps` when specified, and NEVER expose any tool denied by `policy` (`deny agent(*) -> tool(X)`).
+2. **Emit route allow-list.** Expose structured emit tool(s) that validate `(msgType, target)` against `agent.emits` and schema-validate required payload fields before enqueuing messages.
+3. **Memory tools.** Expose only memory stores granted via `agent.memoryGroups` (with attenuated permissions) plus the agent's own `privateMemory`.
+4. **Budgets.** Enforce `maxTurns` and `maxTokens` (when set). On budget exhaustion, terminate the run cleanly and emit an escalation to `agent.escalatesToRole`.
+5. **Conversation threads.** When `agent.threadByField` is set, load/save conversation history keyed by `(agent.name, payload[threadByField])` through a `ThreadStore` supporting `load`, `save`, `delete`, `list_keys`, optional `ttl_hours`, and declarative compaction (`sliding_window` or `summarize`).
+
+### System-1 neural judges (`judge`)
+
+Judges run pre-commit, return typed structured verdicts (`noul`, `predicate`, `choice`, `score`), and must **fail closed**: if the LLM provider returns a content-filter rejection (`finish_reason == "content_filter"` or HTTP 400 content-policy block), return maximum risk (`1.0` for `noul`, `true` for risk `predicate`, or the fail-safe choice) rather than passing untrusted input through.
+
+---
+
+## 6. Declarative bindings (`bindings/aorg.<env>.toml`)
+
+Runtimes must expand `${ENV_VAR}` references in TOML string values and validate sections eagerly at startup:
+
+| Section | Required validation rules |
+| :--- | :--- |
+| `[tunables]` | Every key must exist as `DecisionName#idx` in `ir.decisions`; value must be finite and within `[minVal..maxVal]`. |
+| `[threads]` | `ttl_hours` (if set) must be finite and `> 0`; `compaction.strategy` must be `none`, `sliding_window`, or `summarize`; `trigger_tokens > 0`; `trigger_ratio` in `(0, 1]`; `keep_recent_turns >= 0`. |
+| `[shadow]` | `sample_rate` must be finite and in `[0.0, 1.0]`. Candidate `bundle` (if set) must pass `verify_bundle_integrity` under the engine's active `ProofPolicy`. |
+| `[actors]` | `backend` must match a built-in or registered plugin store; unknown backends must fail closed. |
+| `[memories.*]` | Support local backends (`in_memory`, `json_kv`, `jsonl_hash_log`, `artifact_dir`, `foundry_embeddings`) and pluggable cloud registries. |
+
+---
+
+## 7. Security, observability, replay, and Phase 2 shadow/learn
+
+### HTTP ingress and human approval brokers
+- **Ingress (`POST /ingress/{actor}/{msg_type}`).** Cap request body at `1 MiB`. Block internal principal spoofing (`sender` in roles/actors/agents) and reject `ApprovalGranted` over public ingress. When HMAC is configured, verify canonical signature over `METHOD\nPATH\nSENDER\nIDEMPOTENCY_KEY\nTIMESTAMP\nSHA256(BODY)` with a 300-second replay window.
+- **Signed approvals (`POST /approvals/{correlation_id}/decide`).** Fail closed if no `SignedApprovalVerifier` is configured. Compute HMAC-SHA256 over length-prefixed `(orgName, correlationId, actorName, roleName, boundHash, principalId, approved)` and enforce `role_principals` allow-lists when configured.
+- **Outbound approval cards.** Support `generic`, `slack` (Block Kit), and `teams` (Adaptive Card v1.4) webhook formats plus SLA timeout fallback (`default_reject`).
+
+### OpenTelemetry spans and cross-runtime JSONL
+
+Emit W3C OpenTelemetry spans under instrumentation scope `AutoOrg.Runtime`:
+- `org.turn` (`org.name`, `org.law_sha256`, `org.actor`, `org.key`, `org.correlation_id`, `org.envelope_id`, `org.msg_type`, `org.sender`, `org.outcome`)
+- `org.judge` (`org.judge`, `org.latency_ms`, `org.summary`)
+- `org.agent` (`org.agent`, `org.msg_type`)
+- `org.outbox` (`org.outbox.kind`, `org.tool`, `org.idempotency_key`)
+- `org.human_gate` (`org.role`, `org.bound_hash`, `org.approved`)
+- `org.shadow` (`org.shadow.diverged`, `org.shadow.primary_law`, `org.shadow.candidate_law`, `org.shadow.primary_outcome`, `org.shadow.candidate_outcome`)
+
+Record pre-commit `effectResults` per actor turn to `[telemetry].replay_log` as JSONL compatible with `aorg replay` and `aorg learn`:
+
+```json
+{"envelopeId":"e1","correlationId":"c1","sender":"Client","target":"GateActor","msgType":"ReviewReq","payload":{"req_id":"c1"},"effectResults":[]}
+```
+
+Shadow evaluation (`[shadow]`) must clone pre-turn actor state, reuse recorded `effectResults` (zero duplicate LLM/judge/tool calls), never flush shadow outbox items, return `SHADOW_MISSING_EFFECT` if the candidate requests an unrecorded pre-commit effect, and append JSONL records compatible with `aorg shadow-report`.
+
+---
+
+## 8. Blueprint: implementing a Google ADK target (`autoorg-adk`)
+
+If you are building a Python **Google ADK** target (`src/adk/autoorg_adk/`), you do **not** need to rewrite the step kernel, bindings loader, memory brokers, or shadow/learn engines. Reuse the pure runtime core from `autoorg` and replace only the agent/session/runner plane:
+
+| `auto-org` concept | Recommended Google ADK mapping |
+| :--- | :--- |
+| Plane 1 `OrgStepKernel` + `OrgBundle` verification | Reuse `autoorg.PythonOrgStepKernel` and `autoorg.verify_bundle_integrity` directly (zero reimplementation). |
+| `actor` state + outbox durability | Reuse `autoorg.ActorStateStore` (or wrap ADK `SessionService` state scoped per `(actor, key)` with two-phase outbox persistence). |
+| `agent` declaration (`directive`, `model`, `tools`) | Instantiate `google.adk.agents.LlmAgent(name=ag["name"], model=tier_model, instruction=directive, tools=jailed_tools)`. |
+| Capability jail (`agent.tools`, `agent.emits`, `memory_groups`) | Wrap each allowed tool op, emit route (`emit_<MsgType>`), memory read/propose, and `escalate` as `google.adk.tools.FunctionTool` callables enforcing `ScopedMemoryBroker` and `allowed_routes`. |
+| `thread_by` conversation threads | Bind to ADK `BaseSessionService` (`InMemorySessionService` / `DatabaseSessionService` / `VertexAiSessionService`) keyed by `(app_name=org_name, user_id=agent_name, session_id=thread_key)`. |
+| `max_turns` / `max_tokens` budgets | Enforce via ADK `before_model_callback` / `after_model_callback` hooks; abort with escalation when exceeded. |
+| `judge` (System-1) | Lightweight Gemini structured-output call (`response_mime_type="application/json"`) with fail-closed `SAFETY` finish-reason handling. |
+| Human `request_approval` | ADK long-running `FunctionTool` / `ToolConfirmation` or `autoorg.WebhookApprovalBroker` (Slack/Teams/Webhook). |
+| OTel + Replay + Shadow + Learn + Visualizer | Reuse `autoorg.OrgTelemetry`, `JsonlReplayRecorder`, `ShadowEvaluationRunner`, `optimize_tunables`, and `AutoOrgVisualizerServer` directly. |
+
+---
+
+## 9. Runtime target certification checklist
+
+A new runtime target is considered conformant when all nine checks pass:
+
+1. **Golden kernel conformance.** Passes 100% of vectors exported by `aorg conformance` for all example specs.
+2. **Bundle integrity.** Rejects tampered `contractSha256`, malformed `lawSha256`, and `dev_bfs` bundles under `ProofPolicy.STRICT_FORMAL`.
+3. **Hot-swap safety.** Allows `lawSha256`-only hot-swap while preserving live actor states and refuses `contractSha256` mismatches.
+4. **Two-phase crash recovery.** Recovers and idempotently flushes persisted `pendingOutbox` after a simulated mid-flush crash, including cross-runtime `.actor.json` files written by `.NET`.
+5. **Capability jail & memory walls.** Blocks undeclared agent tools, undeclared emit routes, `Restricted` leaks, cross-agent `private_memory` reads, and ungranted `curate`/`write` calls.
+6. **Atomic quarantine curation.** Persists `.staged.json` sidecars (or atomic cloud rows) readable by `aorg curate`, and promotes/discards single items without dropping concurrent proposals.
+7. **Ingress & approval security.** Passes canonical HMAC verification, blocks spoofed `X-Sender` and `ApprovalGranted`, enforces `1 MiB` cap, and verifies length-prefixed signed approvals.
+8. **Cross-runtime telemetry & Phase 2.** Produces `flight.jsonl` accepted by `aorg replay` and `aorg learn`, emits all six `org.*` OTel spans, and produces `shadow-diff.jsonl` accepted by `aorg shadow-report` with zero shadow side effects.
+9. **Visualizer parity.** Serves the shared `ui.html` / `viz_ui.html` over SSE (drop-oldest backpressure) with working dispatch, interactive Approve/Reject, and per-entry memory curation.

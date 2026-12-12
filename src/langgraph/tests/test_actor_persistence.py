@@ -5,39 +5,33 @@ import json
 from pathlib import Path
 import pytest
 
-from autoorg import AutoOrgLangGraphEngine
+from autoorg import AutoOrgLangGraphEngine, compute_contract_sha256
 
 
 def _make_minimal_bundle() -> dict:
-    return {
-        "schemaVersion": "1.0",
-        "orgName": "PersistPyTest",
-        "orgVersion": "0.1.0",
-        "contractSha256": "abc",
-        "lawSha256": "def",
-        "ir": {
-            "name": "PersistPyTest",
-            "version": "0.1.0",
-            "messages": [
-                {"name": "PayOrder", "fields": [{"name": "order_id", "type": {"name": "Id"}}, {"name": "amount_usd", "type": {"name": "Int"}}]},
-                {"name": "Paid", "fields": [{"name": "order_id", "type": {"name": "Id"}}, {"name": "amount_usd", "type": {"name": "Int"}}]},
-            ],
-            "tools": [
-                {"name": "PayoutApi", "effect": "ExternalIrreversible", "opDecls": [{"name": "pay", "params": [{"name": "order_id", "type": {"name": "Id"}}, {"name": "amount_usd", "type": {"name": "Int"}}]}]},
-            ],
-            "memories": [],
-            "memoryGroups": [],
-            "roles": [],
-            "judges": [],
-            "decisions": [],
-            "agents": [],
-            "actors": [
-                {
-                    "name": "OrderActor",
-                    "keyBy": {"name": "order_id", "type": {"name": "Id"}},
-                    "memoryGroups": [],
-                    "stateFields": [
-                        {"name": "paid", "type": {"name": "Bool"}, "defaultValue": {"$type": "lit", "value": False}},
+    ir = {
+        "name": "PersistPyTest",
+        "version": "0.1.0",
+        "messages": [
+            {"name": "PayOrder", "fields": [{"name": "order_id", "type": {"name": "Id"}}, {"name": "amount_usd", "type": {"name": "Int"}}]},
+            {"name": "Paid", "fields": [{"name": "order_id", "type": {"name": "Id"}}, {"name": "amount_usd", "type": {"name": "Int"}}]},
+        ],
+        "tools": [
+            {"name": "PayoutApi", "effect": "ExternalIrreversible", "opDecls": [{"name": "pay", "params": [{"name": "order_id", "type": {"name": "Id"}}, {"name": "amount_usd", "type": {"name": "Int"}}]}]},
+        ],
+        "memories": [],
+        "memoryGroups": [],
+        "roles": [],
+        "judges": [],
+        "decisions": [],
+        "agents": [],
+        "actors": [
+            {
+                "name": "OrderActor",
+                "keyBy": {"name": "order_id", "type": {"name": "Id"}},
+                "memoryGroups": [],
+                "stateFields": [
+                    {"name": "paid", "type": {"name": "Bool"}, "defaultValue": {"$type": "lit", "value": False}},
                         {"name": "amount", "type": {"name": "Int"}, "defaultValue": {"$type": "lit", "value": 0}},
                     ],
                     "handlers": [
@@ -75,7 +69,15 @@ def _make_minimal_bundle() -> dict:
             "policies": [],
             "externFunctions": [],
             "verifications": [],
-        },
+        }
+    return {
+        "schemaVersion": "1.0",
+        "orgName": "PersistPyTest",
+        "orgVersion": "0.1.0",
+        "contractSha256": compute_contract_sha256(ir),
+        "lawSha256": "a" * 64,
+        "attestation": {"tier": "dev_bfs", "passed": True, "exploredStates": 1, "transitionsExplored": 1, "verifiedProperties": [], "verifierVersion": "test"},
+        "ir": ir,
     }
 
 

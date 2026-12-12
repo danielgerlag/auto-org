@@ -434,14 +434,25 @@ class FoundrySemanticMemoryBackend(MemoryBackendBase):
             self._canonical = raw.get("Canonical", [])
             self._staged = raw.get("Staged", [])
 
+    def _try_embed(self, text: str) -> list[float] | None:
+        if not self._embed_fn:
+            return None
+        try:
+            return self._embed_fn(text)
+        except Exception:
+            return None
+
     def read_all(self) -> list[str]:
-        return [c["Content"] for c in self._canonical]
+        with self._lock:
+            return [c["Content"] for c in self._canonical]
 
     def query(self, query_text: str, top_k: int = 5) -> list[str]:
-        qvec = self._embed_fn(query_text) if self._embed_fn else None
-        if qvec is not None and any(c.get("Embedding") for c in self._canonical):
+        qvec = self._try_embed(query_text)
+        with self._lock:
+            snap = list(self._canonical)
+        if qvec is not None and any(c.get("Embedding") for c in snap):
             ranked = sorted(
-                self._canonical,
+                snap,
                 key=lambda c: _cosine(qvec, c["Embedding"]) if c.get("Embedding") else _lexical_score(query_text, c["Content"]),
                 reverse=True,
             )
@@ -449,16 +460,17 @@ class FoundrySemanticMemoryBackend(MemoryBackendBase):
         return super().query(query_text, top_k)
 
     def write_or_append(self, key: str | None, content: str, author: str) -> None:
-        if any(c["Content"] == content for c in self._canonical):
-            return
-        vec = self._embed_fn(content) if self._embed_fn else None
-        self._canonical.append({
-            "Id": key if key else f"v_{len(self._canonical) + 1}",
-            "Content": content,
-            "Author": author,
-            "Embedding": vec,
-        })
-        self._persist()
+        vec = self._try_embed(content)
+        with self._lock:
+            if any(c["Content"] == content for c in self._canonical):
+                return
+            self._canonical.append({
+                "Id": key if key else f"v_{len(self._canonical) + 1}",
+                "Content": content,
+                "Author": author,
+                "Embedding": vec,
+            })
+            self._persist()
 
     def propose(self, content: str, author: str) -> None:
         with self._lock:
