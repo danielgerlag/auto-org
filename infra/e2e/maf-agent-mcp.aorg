@@ -1,0 +1,138 @@
+// ============================================================================
+// MafAgentFullStackE2E (maf-agent-mcp.aorg)
+// TLC-verified MAF Agent + Actor org exercising every Dockerized dependency:
+//   - TriageAgent (MAF ChatClientAgent, thread_by(order_id)):
+//       * Calls CatalogMcp over Dockerized stdio MCP (`docker exec -i`)
+//       * Writes private_memory `triage_notes` to Azurite Table Storage
+//       * Proposes lessons to Postgres `pgvector` quarantine (`ComplianceKB`)
+//       * Persists serialized MAF AgentSession threads in Postgres (`ttl_hours`)
+//       * Statically jailed from irreversible `SettlementMcp`
+//   - SettlementActor (Postgres durable actor + Postgres SHA-256 audit log):
+//       * Enforces blocked-SKU and > $100 Manager approval invariants
+//       * Calls Dockerized Streamable HTTP MCP `SettlementMcp` post-commit
+// ============================================================================
+
+org MafAgentFullStackE2E version "0.1.0" {
+  msg InboundOrder(order_id: Id, sku: Str, amount_usd: Int)
+  msg TriageDecision(order_id: Id, sku: Str, tier: Str, amount_usd: Int)
+  msg ApprovalGranted(order_id: Id, role: Str, payload_hash: Hash)
+  msg OrderSettled(order_id: Id, sku: Str, amount_usd: Int, status: Str)
+
+  tool CatalogMcp {
+    effect: read_only
+    op lookup_catalog(sku: Str) -> Str
+  }
+
+  tool SettlementMcp {
+    effect: external_irreversible
+    op settle_order(order_id: Id, sku: Str, amount_usd: Int) -> Str
+  }
+
+  memory OrderContracts  : artifact { classification: Internal }
+  memory ComplianceKB    : semantic { classification: Internal }
+  memory SettlementAudit : log      { classification: Confidential }
+
+  memory_group CatalogMemory {
+    OrderContracts: read
+    ComplianceKB: read | propose
+  }
+
+  memory_group AuditGroup {
+    SettlementAudit: read | append
+  }
+
+  role Manager {
+    sla: 4h on_timeout -> default_reject
+  }
+
+  agent TriageAgent thread_by(order_id) {
+    harness { model: tier("triage-llm"), max_turns: 6 }
+    private_memory { triage_notes: kv }
+    memory_groups: [CatalogMemory]
+    tools: [CatalogMcp]
+    decisions: []
+    receives: [InboundOrder]
+    emits: [TriageDecision -> SettlementActor]
+    escalates_to: Manager
+    directive: """
+      Look up the SKU via CatalogMcp.lookup_catalog, save a private triage note,
+      propose a compliance lesson to ComplianceKB, and emit TriageDecision to SettlementActor.
+    """
+  }
+
+  actor IntakeActor keyed_by(order_id: Id) {
+    state {
+      routed: Bool = false
+    }
+
+    on o: InboundOrder from Client {
+      require !routed
+      routed = true
+      emit InboundOrder(order_id, o.sku, o.amount_usd) -> TriageAgent
+    }
+  }
+
+  actor SettlementActor keyed_by(order_id: Id) {
+    memory_groups: [AuditGroup]
+    state {
+      sku: Str = ""
+      tier: Str = ""
+      amount_usd: Int = 0
+      settled: Bool = false
+      rejected: Bool = false
+      approvals: Set<Role> = {}
+    }
+
+    on td: TriageDecision from TriageAgent {
+      require !settled && !rejected && amount_usd == 0
+      sku = td.sku
+      tier = td.tier
+      amount_usd = td.amount_usd
+      if td.tier == "blocked" || td.amount_usd <= 0 {
+        rejected = true
+        emit OrderSettled(order_id, td.sku, td.amount_usd, "Rejected") -> External
+      } else if td.amount_usd <= 100 {
+        settled = true
+        call SettlementMcp.settle_order(order_id, td.sku, td.amount_usd)
+        append SettlementAudit(order_id)
+        emit OrderSettled(order_id, td.sku, td.amount_usd, "AutoSettled") -> External
+      } else {
+        request_approval {Manager} on_hash order_id
+      }
+    }
+
+    on sig: ApprovalGranted from Manager {
+      require !settled && !rejected && amount_usd > 100 && tier != "blocked"
+      approvals += sig.role
+      settled = true
+      call SettlementMcp.settle_order(order_id, sku, amount_usd)
+      append SettlementAudit(order_id)
+      emit OrderSettled(order_id, sku, amount_usd, "ApprovedAndSettled") -> External
+    }
+  }
+
+  policy SettlementControls {
+    deny agent(*) -> tool(SettlementMcp)
+  }
+
+  verify MafAgentGuarantees {
+    bounds {
+      Id: {"O1"}
+      sku: {"ENT-CLUSTER", "RESTRICTED-SKU"}
+      tier: {"enterprise", "blocked"}
+      amount_usd: {50, 250}
+      MaxMailboxes: {4}
+      MaxAgentSteps: {1}
+    }
+
+    world_emit Client : InboundOrder -> IntakeActor
+
+    invariant NeverSettleBlockedSku:
+      always forall s in SettlementActor:
+        s.settled implies s.tier != "blocked"
+
+    invariant HighValueRequiresManager:
+      always forall s in SettlementActor:
+        (s.settled && s.amount_usd > 100) implies (Manager in s.approvals)
+  }
+}

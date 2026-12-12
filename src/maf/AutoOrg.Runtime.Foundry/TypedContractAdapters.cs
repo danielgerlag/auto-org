@@ -21,7 +21,7 @@ public sealed record AgentCapabilityShell(
     string EscalatesToRole,
     string CompiledInstructions,
     IList<AITool> BoundTools,
-    IChatClient ChatClient);
+    IChatClient? ChatClient);
 
 /// <summary>
 /// Bridges strongly-typed Plane 2 Roslyn-generated interfaces (`[OrgToolContract]`, `[OrgToolOp]`, `[OrgExternFn]`)

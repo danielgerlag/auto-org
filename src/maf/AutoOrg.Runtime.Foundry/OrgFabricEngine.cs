@@ -837,9 +837,9 @@ public sealed class OrgFabricEngine : IAsyncDisposable
         AIAgent mafAgent;
         if (_externalAgents.TryGetValue(agent.Name, out var customFactory))
         {
-            IChatClient guardedClient = _openAiClient is not null
+            IChatClient? guardedClient = _openAiClient is not null
                 ? WrapWithCompaction(new OrgHarnessEnforcingChatClient(_openAiClient.GetChatClient(deployment).AsIChatClient(), agent.Name, agent.MaxTurns, maxTotalTokens))
-                : throw new InvalidOperationException($"Agent '{agent.Name}' custom factory requires a Foundry endpoint or a non-Foundry client.");
+                : null;
             var shell = new AgentCapabilityShell(
                 agent.Name, corrId, agent.MaxTurns, agent.EscalatesToRole, instructions,
                 aiTools, guardedClient);

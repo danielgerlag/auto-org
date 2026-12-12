@@ -41,6 +41,23 @@ services:
       - "14318:4318"    # OTLP HTTP
       - "16686:16686"   # Jaeger UI & Query API
 
+  mcp-http:
+    image: python:3.12-alpine
+    command: python3 /app/http_mcp_server.py
+    environment:
+      PORT: "8120"
+    volumes:
+      - ./mcp-servers:/app:ro
+    ports:
+      - "18120:8120"
+
+  mcp-stdio:
+    image: python:3.12-alpine
+    container_name: autoorg-e2e-mcp-stdio
+    command: sleep infinity
+    volumes:
+      - ./mcp-servers:/app:ro
+
   cosmos:
     profiles: ["cosmos"]
     image: mcr.microsoft.com/cosmosdb/linux/azure-cosmos-emulator:vnext-preview

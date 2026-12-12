@@ -1,0 +1,115 @@
+// ============================================================================
+// FullStackDockerE2E (full-stack.aorg)
+// TLC-verified spec exercising EVERY Dockerized dependency simultaneously:
+//   - CatalogMcp     : read_only MCP stdio tool (Dockerized via `docker exec -i`)
+//   - SettlementMcp  : external_irreversible MCP HTTP tool (Dockerized Streamable HTTP)
+//   - OrderNotes     : Azurite Azure Table KV memory
+//   - OrderContracts : Azurite Azure Blob content-addressed artifact memory
+//   - ComplianceKB   : Postgres pgvector semantic memory + propose quarantine
+//   - SettlementAudit: Postgres SHA-256 hash-chained audit log
+//   - OrderActor     : Postgres durable actors + LangGraph PostgresSaver interrupt()
+//   - Manager        : Human approval role for enterprise/high-value orders (> $100)
+// ============================================================================
+
+org FullStackDockerE2E version "0.1.0" {
+  msg PlaceOrder(order_id: Id, sku: Str, amount_usd: Int)
+  msg ApprovalGranted(order_id: Id, role: Str, payload_hash: Hash)
+  msg OrderSettled(order_id: Id, sku: Str, amount_usd: Int, status: Str)
+
+  tool CatalogMcp {
+    effect: read_only
+    op lookup_catalog(sku: Str) -> Str
+  }
+
+  tool SettlementMcp {
+    effect: external_irreversible
+    op settle_order(order_id: Id, sku: Str, amount_usd: Int) -> Str
+  }
+
+  memory OrderNotes      : kv       { classification: Internal }
+  memory OrderContracts  : artifact { classification: Internal }
+  memory ComplianceKB    : semantic { classification: Internal }
+  memory SettlementAudit : log      { classification: Confidential }
+
+  memory_group AuditGroup {
+    SettlementAudit: read | append
+  }
+
+  decision ApprovalPolicy(tier: Str, amount_usd: Int) -> Str by table(first) {
+    when tier == "blocked"  => "Reject"
+    when amount_usd <= 0    => "Reject"
+    when amount_usd <= 100  => "AutoSettle"
+    when true               => "NeedsManager"
+  }
+
+  role Manager {
+    sla: 4h on_timeout -> default_reject
+  }
+
+  actor OrderActor keyed_by(order_id: Id) {
+    memory_groups: [AuditGroup]
+    state {
+      sku: Str = ""
+      tier: Str = ""
+      amount_usd: Int = 0
+      settled: Bool = false
+      rejected: Bool = false
+      approvals: Set<Role> = {}
+    }
+
+    on p: PlaceOrder from Client {
+      require !settled && !rejected && amount_usd == 0
+      let t = call CatalogMcp.lookup_catalog(p.sku)
+      let verdict = decide ApprovalPolicy(t, p.amount_usd)
+      sku = p.sku
+      tier = t
+      amount_usd = p.amount_usd
+
+      if verdict == "Reject" {
+        rejected = true
+        emit OrderSettled(order_id, p.sku, p.amount_usd, "Rejected") -> External
+      } else if verdict == "AutoSettle" {
+        settled = true
+        call SettlementMcp.settle_order(order_id, p.sku, p.amount_usd)
+        append SettlementAudit(order_id)
+        emit OrderSettled(order_id, p.sku, p.amount_usd, "AutoSettled") -> External
+      } else {
+        request_approval {Manager} on_hash order_id
+      }
+    }
+
+    on sig: ApprovalGranted from Manager {
+      require !settled && !rejected && amount_usd > 100 && tier != "blocked"
+      approvals += sig.role
+      settled = true
+      call SettlementMcp.settle_order(order_id, sku, amount_usd)
+      append SettlementAudit(order_id)
+      emit OrderSettled(order_id, sku, amount_usd, "ApprovedAndSettled") -> External
+    }
+  }
+
+  policy SettlementControls {
+    deny agent(*) -> tool(SettlementMcp)
+  }
+
+  verify FullStackGuarantees {
+    bounds {
+      Id: {"O1"}
+      sku: {"PRO-SEAT", "ENT-CLUSTER", "RESTRICTED-SKU"}
+      amount_usd: {50, 250}
+      lookup_catalog: {"standard", "enterprise", "blocked"}
+      MaxMailboxes: {4}
+      MaxAgentSteps: {0}
+    }
+
+    world_emit Client : PlaceOrder -> OrderActor
+
+    invariant NeverSettleBlockedSku:
+      always forall o in OrderActor:
+        o.settled implies o.tier != "blocked"
+
+    invariant HighValueRequiresManager:
+      always forall o in OrderActor:
+        (o.settled && o.amount_usd > 100) implies (Manager in o.approvals)
+  }
+}

@@ -1,0 +1,886 @@
+{
+  "bundleVersion": "1.0",
+  "orgName": "FullStackDockerE2E",
+  "orgVersion": "0.1.0",
+  "contractSha256": "46b218f6e95ed1538625d89f3329515e7ca7119ed070bc5e40ad347a6da26e69",
+  "lawSha256": "70994bdfde93b1db6e0d25787b567c3c99ea15d0ed094b16c7c2a119c7fec984",
+  "attestation": {
+    "tier": "strict_formal",
+    "passed": true,
+    "exploredStates": 43,
+    "transitionsExplored": 43,
+    "propertiesProved": [
+      "NeverSettleBlockedSku",
+      "HighValueRequiresManager"
+    ],
+    "verifierVersion": "aorg/1.0.0\u002BTLC"
+  },
+  "ir": {
+    "name": "FullStackDockerE2E",
+    "version": "0.1.0",
+    "enums": [],
+    "messages": [
+      {
+        "name": "PlaceOrder",
+        "fields": [
+          {
+            "name": "order_id",
+            "typeName": "Id"
+          },
+          {
+            "name": "sku",
+            "typeName": "Str"
+          },
+          {
+            "name": "amount_usd",
+            "typeName": "Int"
+          }
+        ]
+      },
+      {
+        "name": "ApprovalGranted",
+        "fields": [
+          {
+            "name": "order_id",
+            "typeName": "Id"
+          },
+          {
+            "name": "role",
+            "typeName": "Str"
+          },
+          {
+            "name": "payload_hash",
+            "typeName": "Hash"
+          }
+        ]
+      },
+      {
+        "name": "OrderSettled",
+        "fields": [
+          {
+            "name": "order_id",
+            "typeName": "Id"
+          },
+          {
+            "name": "sku",
+            "typeName": "Str"
+          },
+          {
+            "name": "amount_usd",
+            "typeName": "Int"
+          },
+          {
+            "name": "status",
+            "typeName": "Str"
+          }
+        ]
+      }
+    ],
+    "tools": [
+      {
+        "name": "CatalogMcp",
+        "effect": "ReadOnly",
+        "opDecls": [
+          {
+            "name": "lookup_catalog",
+            "params": [
+              {
+                "name": "sku",
+                "typeName": "Str"
+              }
+            ],
+            "returnType": "Str"
+          }
+        ]
+      },
+      {
+        "name": "SettlementMcp",
+        "effect": "ExternalIrreversible",
+        "opDecls": [
+          {
+            "name": "settle_order",
+            "params": [
+              {
+                "name": "order_id",
+                "typeName": "Id"
+              },
+              {
+                "name": "sku",
+                "typeName": "Str"
+              },
+              {
+                "name": "amount_usd",
+                "typeName": "Int"
+              }
+            ],
+            "returnType": "Str"
+          }
+        ]
+      }
+    ],
+    "memories": [
+      {
+        "name": "OrderNotes",
+        "kind": "Kv",
+        "classification": "Internal"
+      },
+      {
+        "name": "OrderContracts",
+        "kind": "Artifact",
+        "classification": "Internal"
+      },
+      {
+        "name": "ComplianceKB",
+        "kind": "Semantic",
+        "classification": "Internal"
+      },
+      {
+        "name": "SettlementAudit",
+        "kind": "Log",
+        "classification": "Confidential"
+      }
+    ],
+    "memoryGroups": [
+      {
+        "name": "AuditGroup",
+        "grants": {
+          "SettlementAudit": [
+            "read",
+            "append"
+          ]
+        }
+      }
+    ],
+    "judges": [],
+    "decisions": [
+      {
+        "name": "ApprovalPolicy",
+        "params": [
+          {
+            "name": "tier",
+            "typeName": "Str"
+          },
+          {
+            "name": "amount_usd",
+            "typeName": "Int"
+          }
+        ],
+        "returnType": "Str",
+        "hitPolicy": "first",
+        "rows": [
+          {
+            "condition": {
+              "$type": "binary",
+              "op": "==",
+              "left": {
+                "$type": "ident",
+                "name": "tier"
+              },
+              "right": {
+                "$type": "lit",
+                "value": "blocked"
+              }
+            },
+            "result": {
+              "$type": "lit",
+              "value": "Reject"
+            }
+          },
+          {
+            "condition": {
+              "$type": "binary",
+              "op": "\u003C=",
+              "left": {
+                "$type": "ident",
+                "name": "amount_usd"
+              },
+              "right": {
+                "$type": "lit",
+                "value": 0
+              }
+            },
+            "result": {
+              "$type": "lit",
+              "value": "Reject"
+            }
+          },
+          {
+            "condition": {
+              "$type": "binary",
+              "op": "\u003C=",
+              "left": {
+                "$type": "ident",
+                "name": "amount_usd"
+              },
+              "right": {
+                "$type": "lit",
+                "value": 100
+              }
+            },
+            "result": {
+              "$type": "lit",
+              "value": "AutoSettle"
+            }
+          },
+          {
+            "condition": {
+              "$type": "lit",
+              "value": true
+            },
+            "result": {
+              "$type": "lit",
+              "value": "NeedsManager"
+            }
+          }
+        ],
+        "utility": null,
+        "protocol": null
+      }
+    ],
+    "roles": [
+      {
+        "name": "Manager",
+        "timeoutAction": "default_reject",
+        "escalateTarget": null,
+        "slaDuration": "4h"
+      }
+    ],
+    "actors": [
+      {
+        "name": "OrderActor",
+        "keyBy": {
+          "name": "order_id",
+          "typeName": "Id"
+        },
+        "stateFields": [
+          {
+            "name": "sku",
+            "typeName": "Str",
+            "defaultValue": {
+              "$type": "lit",
+              "value": ""
+            }
+          },
+          {
+            "name": "tier",
+            "typeName": "Str",
+            "defaultValue": {
+              "$type": "lit",
+              "value": ""
+            }
+          },
+          {
+            "name": "amount_usd",
+            "typeName": "Int",
+            "defaultValue": {
+              "$type": "lit",
+              "value": 0
+            }
+          },
+          {
+            "name": "settled",
+            "typeName": "Bool",
+            "defaultValue": {
+              "$type": "lit",
+              "value": false
+            }
+          },
+          {
+            "name": "rejected",
+            "typeName": "Bool",
+            "defaultValue": {
+              "$type": "lit",
+              "value": false
+            }
+          },
+          {
+            "name": "approvals",
+            "typeName": "Set\u003CRole\u003E",
+            "defaultValue": {
+              "$type": "set",
+              "elements": []
+            }
+          }
+        ],
+        "memoryGroups": [
+          "AuditGroup"
+        ],
+        "handlers": [
+          {
+            "paramName": "p",
+            "msgType": "PlaceOrder",
+            "allowedSources": [
+              "Client"
+            ],
+            "body": [
+              {
+                "$type": "require",
+                "condition": {
+                  "$type": "binary",
+                  "op": "\u0026\u0026",
+                  "left": {
+                    "$type": "binary",
+                    "op": "\u0026\u0026",
+                    "left": {
+                      "$type": "unary",
+                      "op": "!",
+                      "operand": {
+                        "$type": "ident",
+                        "name": "settled"
+                      }
+                    },
+                    "right": {
+                      "$type": "unary",
+                      "op": "!",
+                      "operand": {
+                        "$type": "ident",
+                        "name": "rejected"
+                      }
+                    }
+                  },
+                  "right": {
+                    "$type": "binary",
+                    "op": "==",
+                    "left": {
+                      "$type": "ident",
+                      "name": "amount_usd"
+                    },
+                    "right": {
+                      "$type": "lit",
+                      "value": 0
+                    }
+                  }
+                }
+              },
+              {
+                "$type": "let_call",
+                "varName": "t",
+                "toolName": "CatalogMcp",
+                "opName": "lookup_catalog",
+                "args": [
+                  {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "p"
+                    },
+                    "member": "sku"
+                  }
+                ]
+              },
+              {
+                "$type": "let_decide",
+                "varName": "verdict",
+                "decisionName": "ApprovalPolicy",
+                "args": [
+                  {
+                    "$type": "ident",
+                    "name": "t"
+                  },
+                  {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "p"
+                    },
+                    "member": "amount_usd"
+                  }
+                ]
+              },
+              {
+                "$type": "assign",
+                "targetField": "sku",
+                "value": {
+                  "$type": "member",
+                  "target": {
+                    "$type": "ident",
+                    "name": "p"
+                  },
+                  "member": "sku"
+                },
+                "setAdd": false
+              },
+              {
+                "$type": "assign",
+                "targetField": "tier",
+                "value": {
+                  "$type": "ident",
+                  "name": "t"
+                },
+                "setAdd": false
+              },
+              {
+                "$type": "assign",
+                "targetField": "amount_usd",
+                "value": {
+                  "$type": "member",
+                  "target": {
+                    "$type": "ident",
+                    "name": "p"
+                  },
+                  "member": "amount_usd"
+                },
+                "setAdd": false
+              },
+              {
+                "$type": "if",
+                "condition": {
+                  "$type": "binary",
+                  "op": "==",
+                  "left": {
+                    "$type": "ident",
+                    "name": "verdict"
+                  },
+                  "right": {
+                    "$type": "lit",
+                    "value": "Reject"
+                  }
+                },
+                "thenBranch": [
+                  {
+                    "$type": "assign",
+                    "targetField": "rejected",
+                    "value": {
+                      "$type": "lit",
+                      "value": true
+                    },
+                    "setAdd": false
+                  },
+                  {
+                    "$type": "emit",
+                    "msgType": "OrderSettled",
+                    "args": [
+                      {
+                        "$type": "ident",
+                        "name": "order_id"
+                      },
+                      {
+                        "$type": "member",
+                        "target": {
+                          "$type": "ident",
+                          "name": "p"
+                        },
+                        "member": "sku"
+                      },
+                      {
+                        "$type": "member",
+                        "target": {
+                          "$type": "ident",
+                          "name": "p"
+                        },
+                        "member": "amount_usd"
+                      },
+                      {
+                        "$type": "lit",
+                        "value": "Rejected"
+                      }
+                    ],
+                    "targets": [
+                      "External"
+                    ]
+                  }
+                ],
+                "elseBranch": [
+                  {
+                    "$type": "if",
+                    "condition": {
+                      "$type": "binary",
+                      "op": "==",
+                      "left": {
+                        "$type": "ident",
+                        "name": "verdict"
+                      },
+                      "right": {
+                        "$type": "lit",
+                        "value": "AutoSettle"
+                      }
+                    },
+                    "thenBranch": [
+                      {
+                        "$type": "assign",
+                        "targetField": "settled",
+                        "value": {
+                          "$type": "lit",
+                          "value": true
+                        },
+                        "setAdd": false
+                      },
+                      {
+                        "$type": "let_call",
+                        "varName": null,
+                        "toolName": "SettlementMcp",
+                        "opName": "settle_order",
+                        "args": [
+                          {
+                            "$type": "ident",
+                            "name": "order_id"
+                          },
+                          {
+                            "$type": "member",
+                            "target": {
+                              "$type": "ident",
+                              "name": "p"
+                            },
+                            "member": "sku"
+                          },
+                          {
+                            "$type": "member",
+                            "target": {
+                              "$type": "ident",
+                              "name": "p"
+                            },
+                            "member": "amount_usd"
+                          }
+                        ]
+                      },
+                      {
+                        "$type": "append_memory",
+                        "memoryName": "SettlementAudit",
+                        "entryExpr": {
+                          "$type": "ident",
+                          "name": "order_id"
+                        }
+                      },
+                      {
+                        "$type": "emit",
+                        "msgType": "OrderSettled",
+                        "args": [
+                          {
+                            "$type": "ident",
+                            "name": "order_id"
+                          },
+                          {
+                            "$type": "member",
+                            "target": {
+                              "$type": "ident",
+                              "name": "p"
+                            },
+                            "member": "sku"
+                          },
+                          {
+                            "$type": "member",
+                            "target": {
+                              "$type": "ident",
+                              "name": "p"
+                            },
+                            "member": "amount_usd"
+                          },
+                          {
+                            "$type": "lit",
+                            "value": "AutoSettled"
+                          }
+                        ],
+                        "targets": [
+                          "External"
+                        ]
+                      }
+                    ],
+                    "elseBranch": [
+                      {
+                        "$type": "request_approval",
+                        "rolesExpr": {
+                          "$type": "set",
+                          "elements": [
+                            {
+                              "$type": "ident",
+                              "name": "Manager"
+                            }
+                          ]
+                        },
+                        "payloadHashExpr": {
+                          "$type": "ident",
+                          "name": "order_id"
+                        }
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "paramName": "sig",
+            "msgType": "ApprovalGranted",
+            "allowedSources": [
+              "Manager"
+            ],
+            "body": [
+              {
+                "$type": "require",
+                "condition": {
+                  "$type": "binary",
+                  "op": "\u0026\u0026",
+                  "left": {
+                    "$type": "binary",
+                    "op": "\u0026\u0026",
+                    "left": {
+                      "$type": "binary",
+                      "op": "\u0026\u0026",
+                      "left": {
+                        "$type": "unary",
+                        "op": "!",
+                        "operand": {
+                          "$type": "ident",
+                          "name": "settled"
+                        }
+                      },
+                      "right": {
+                        "$type": "unary",
+                        "op": "!",
+                        "operand": {
+                          "$type": "ident",
+                          "name": "rejected"
+                        }
+                      }
+                    },
+                    "right": {
+                      "$type": "binary",
+                      "op": "\u003E",
+                      "left": {
+                        "$type": "ident",
+                        "name": "amount_usd"
+                      },
+                      "right": {
+                        "$type": "lit",
+                        "value": 100
+                      }
+                    }
+                  },
+                  "right": {
+                    "$type": "binary",
+                    "op": "!=",
+                    "left": {
+                      "$type": "ident",
+                      "name": "tier"
+                    },
+                    "right": {
+                      "$type": "lit",
+                      "value": "blocked"
+                    }
+                  }
+                }
+              },
+              {
+                "$type": "assign",
+                "targetField": "approvals",
+                "value": {
+                  "$type": "member",
+                  "target": {
+                    "$type": "ident",
+                    "name": "sig"
+                  },
+                  "member": "role"
+                },
+                "setAdd": true
+              },
+              {
+                "$type": "assign",
+                "targetField": "settled",
+                "value": {
+                  "$type": "lit",
+                  "value": true
+                },
+                "setAdd": false
+              },
+              {
+                "$type": "let_call",
+                "varName": null,
+                "toolName": "SettlementMcp",
+                "opName": "settle_order",
+                "args": [
+                  {
+                    "$type": "ident",
+                    "name": "order_id"
+                  },
+                  {
+                    "$type": "ident",
+                    "name": "sku"
+                  },
+                  {
+                    "$type": "ident",
+                    "name": "amount_usd"
+                  }
+                ]
+              },
+              {
+                "$type": "append_memory",
+                "memoryName": "SettlementAudit",
+                "entryExpr": {
+                  "$type": "ident",
+                  "name": "order_id"
+                }
+              },
+              {
+                "$type": "emit",
+                "msgType": "OrderSettled",
+                "args": [
+                  {
+                    "$type": "ident",
+                    "name": "order_id"
+                  },
+                  {
+                    "$type": "ident",
+                    "name": "sku"
+                  },
+                  {
+                    "$type": "ident",
+                    "name": "amount_usd"
+                  },
+                  {
+                    "$type": "lit",
+                    "value": "ApprovedAndSettled"
+                  }
+                ],
+                "targets": [
+                  "External"
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "agents": [],
+    "policies": [
+      {
+        "name": "SettlementControls",
+        "rules": [
+          {
+            "$type": "deny_agent_tool",
+            "toolName": "SettlementMcp"
+          }
+        ]
+      }
+    ],
+    "verifications": [
+      {
+        "name": "FullStackGuarantees",
+        "bounds": {
+          "Id": [
+            "O1"
+          ],
+          "sku": [
+            "PRO-SEAT",
+            "ENT-CLUSTER",
+            "RESTRICTED-SKU"
+          ],
+          "amount_usd": [
+            50,
+            250
+          ],
+          "lookup_catalog": [
+            "standard",
+            "enterprise",
+            "blocked"
+          ],
+          "MaxMailboxes": [
+            4
+          ],
+          "MaxAgentSteps": [
+            0
+          ]
+        },
+        "externalEmits": [
+          {
+            "externalName": "Client",
+            "msgType": "PlaceOrder",
+            "targetActor": "OrderActor"
+          }
+        ],
+        "invariants": [
+          {
+            "name": "NeverSettleBlockedSku",
+            "quantifierVar": "o",
+            "targetCollection": "OrderActor",
+            "predicate": {
+              "$type": "binary",
+              "op": "implies",
+              "left": {
+                "$type": "member",
+                "target": {
+                  "$type": "ident",
+                  "name": "o"
+                },
+                "member": "settled"
+              },
+              "right": {
+                "$type": "binary",
+                "op": "!=",
+                "left": {
+                  "$type": "member",
+                  "target": {
+                    "$type": "ident",
+                    "name": "o"
+                  },
+                  "member": "tier"
+                },
+                "right": {
+                  "$type": "lit",
+                  "value": "blocked"
+                }
+              }
+            }
+          },
+          {
+            "name": "HighValueRequiresManager",
+            "quantifierVar": "o",
+            "targetCollection": "OrderActor",
+            "predicate": {
+              "$type": "binary",
+              "op": "implies",
+              "left": {
+                "$type": "binary",
+                "op": "\u0026\u0026",
+                "left": {
+                  "$type": "member",
+                  "target": {
+                    "$type": "ident",
+                    "name": "o"
+                  },
+                  "member": "settled"
+                },
+                "right": {
+                  "$type": "binary",
+                  "op": "\u003E",
+                  "left": {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "o"
+                    },
+                    "member": "amount_usd"
+                  },
+                  "right": {
+                    "$type": "lit",
+                    "value": 100
+                  }
+                }
+              },
+              "right": {
+                "$type": "binary",
+                "op": "in",
+                "left": {
+                  "$type": "ident",
+                  "name": "Manager"
+                },
+                "right": {
+                  "$type": "member",
+                  "target": {
+                    "$type": "ident",
+                    "name": "o"
+                  },
+                  "member": "approvals"
+                }
+              }
+            }
+          }
+        ],
+        "temporals": []
+      }
+    ],
+    "externFns": [],
+    "skills": [],
+    "imports": []
+  },
+  "rawSource": "// ============================================================================\n// FullStackDockerE2E (full-stack.aorg)\n// TLC-verified spec exercising EVERY Dockerized dependency simultaneously:\n//   - CatalogMcp     : read_only MCP stdio tool (Dockerized via \u0060docker exec -i\u0060)\n//   - SettlementMcp  : external_irreversible MCP HTTP tool (Dockerized Streamable HTTP)\n//   - OrderNotes     : Azurite Azure Table KV memory\n//   - OrderContracts : Azurite Azure Blob content-addressed artifact memory\n//   - ComplianceKB   : Postgres pgvector semantic memory \u002B propose quarantine\n//   - SettlementAudit: Postgres SHA-256 hash-chained audit log\n//   - OrderActor     : Postgres durable actors \u002B LangGraph PostgresSaver interrupt()\n//   - Manager        : Human approval role for enterprise/high-value orders (\u003E $100)\n// ============================================================================\n\norg FullStackDockerE2E version \u00220.1.0\u0022 {\n  msg PlaceOrder(order_id: Id, sku: Str, amount_usd: Int)\n  msg ApprovalGranted(order_id: Id, role: Str, payload_hash: Hash)\n  msg OrderSettled(order_id: Id, sku: Str, amount_usd: Int, status: Str)\n\n  tool CatalogMcp {\n    effect: read_only\n    op lookup_catalog(sku: Str) -\u003E Str\n  }\n\n  tool SettlementMcp {\n    effect: external_irreversible\n    op settle_order(order_id: Id, sku: Str, amount_usd: Int) -\u003E Str\n  }\n\n  memory OrderNotes      : kv       { classification: Internal }\n  memory OrderContracts  : artifact { classification: Internal }\n  memory ComplianceKB    : semantic { classification: Internal }\n  memory SettlementAudit : log      { classification: Confidential }\n\n  memory_group AuditGroup {\n    SettlementAudit: read | append\n  }\n\n  decision ApprovalPolicy(tier: Str, amount_usd: Int) -\u003E Str by table(first) {\n    when tier == \u0022blocked\u0022  =\u003E \u0022Reject\u0022\n    when amount_usd \u003C= 0    =\u003E \u0022Reject\u0022\n    when amount_usd \u003C= 100  =\u003E \u0022AutoSettle\u0022\n    when true               =\u003E \u0022NeedsManager\u0022\n  }\n\n  role Manager {\n    sla: 4h on_timeout -\u003E default_reject\n  }\n\n  actor OrderActor keyed_by(order_id: Id) {\n    memory_groups: [AuditGroup]\n    state {\n      sku: Str = \u0022\u0022\n      tier: Str = \u0022\u0022\n      amount_usd: Int = 0\n      settled: Bool = false\n      rejected: Bool = false\n      approvals: Set\u003CRole\u003E = {}\n    }\n\n    on p: PlaceOrder from Client {\n      require !settled \u0026\u0026 !rejected \u0026\u0026 amount_usd == 0\n      let t = call CatalogMcp.lookup_catalog(p.sku)\n      let verdict = decide ApprovalPolicy(t, p.amount_usd)\n      sku = p.sku\n      tier = t\n      amount_usd = p.amount_usd\n\n      if verdict == \u0022Reject\u0022 {\n        rejected = true\n        emit OrderSettled(order_id, p.sku, p.amount_usd, \u0022Rejected\u0022) -\u003E External\n      } else if verdict == \u0022AutoSettle\u0022 {\n        settled = true\n        call SettlementMcp.settle_order(order_id, p.sku, p.amount_usd)\n        append SettlementAudit(order_id)\n        emit OrderSettled(order_id, p.sku, p.amount_usd, \u0022AutoSettled\u0022) -\u003E External\n      } else {\n        request_approval {Manager} on_hash order_id\n      }\n    }\n\n    on sig: ApprovalGranted from Manager {\n      require !settled \u0026\u0026 !rejected \u0026\u0026 amount_usd \u003E 100 \u0026\u0026 tier != \u0022blocked\u0022\n      approvals \u002B= sig.role\n      settled = true\n      call SettlementMcp.settle_order(order_id, sku, amount_usd)\n      append SettlementAudit(order_id)\n      emit OrderSettled(order_id, sku, amount_usd, \u0022ApprovedAndSettled\u0022) -\u003E External\n    }\n  }\n\n  policy SettlementControls {\n    deny agent(*) -\u003E tool(SettlementMcp)\n  }\n\n  verify FullStackGuarantees {\n    bounds {\n      Id: {\u0022O1\u0022}\n      sku: {\u0022PRO-SEAT\u0022, \u0022ENT-CLUSTER\u0022, \u0022RESTRICTED-SKU\u0022}\n      amount_usd: {50, 250}\n      lookup_catalog: {\u0022standard\u0022, \u0022enterprise\u0022, \u0022blocked\u0022}\n      MaxMailboxes: {4}\n      MaxAgentSteps: {0}\n    }\n\n    world_emit Client : PlaceOrder -\u003E OrderActor\n\n    invariant NeverSettleBlockedSku:\n      always forall o in OrderActor:\n        o.settled implies o.tier != \u0022blocked\u0022\n\n    invariant HighValueRequiresManager:\n      always forall o in OrderActor:\n        (o.settled \u0026\u0026 o.amount_usd \u003E 100) implies (Manager in o.approvals)\n  }\n}\n"
+}
