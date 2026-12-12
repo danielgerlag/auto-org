@@ -2,6 +2,7 @@
   <Folder Name="/examples/">
     <Project Path="examples/GitHubSoftwareFactory/maf/GitHubSoftwareFactory.csproj" />
     <Project Path="examples/MemoryCompartments/maf/MemoryCompartments.csproj" />
+    <Project Path="examples/MicroSaaSCompany/maf/MicroSaaSCompany.csproj" />
     <Project Path="examples/MiniSoftwareFactory/maf/MiniSoftwareFactory.csproj" />
     <Project Path="examples/RememberingChatBot/maf/RememberingChatBot.csproj" />
     <Project Path="examples/SalesOrg/maf/SalesOrg.csproj" />

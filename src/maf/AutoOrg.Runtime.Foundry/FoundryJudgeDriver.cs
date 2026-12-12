@@ -219,7 +219,27 @@ public sealed class FoundryJudgeDriver
         using var resp = await _http.SendAsync(req, ct);
         var body = await resp.Content.ReadAsStringAsync(ct);
         if (!resp.IsSuccessStatusCode)
+        {
+            if (body.Contains("content_filter", StringComparison.OrdinalIgnoreCase) ||
+                body.Contains("content management policy", StringComparison.OrdinalIgnoreCase) ||
+                body.Contains("jailbreak", StringComparison.OrdinalIgnoreCase))
+            {
+                return question switch
+                {
+                    NoulQuestion nq => new SingleQuestionResult(nq.Name, 1.0, 0, 0, $"{nq.Name}(noul)=1.000[content_filter]", false),
+                    ChoiceQuestion cq => new SingleQuestionResult(
+                        cq.Name,
+                        new Dictionary<string, object?>(StringComparer.Ordinal) { ["value"] = cq.Options.Keys.LastOrDefault() ?? "", ["confidence"] = 1.0 },
+                        0, 0, $"{cq.Name}(choice)={cq.Options.Keys.LastOrDefault() ?? ""}[content_filter]", false),
+                    ScoreQuestion sq => new SingleQuestionResult(
+                        sq.Name,
+                        new Dictionary<string, object?>(StringComparer.Ordinal) { ["score"] = (double)Math.Max(0, sq.Levels.Count - 1), ["confidence"] = 1.0 },
+                        0, 0, $"{sq.Name}(score)=max[content_filter]", false),
+                    _ => new SingleQuestionResult(question.Name, 1.0, 0, 0, $"{question.Name}=1.000[content_filter]", false)
+                };
+            }
             return new SingleQuestionResult(question.Name, 0.5, 0, 0, $"{question.Name}=ERR({(int)resp.StatusCode})", true);
+        }
 
         using var doc = JsonDocument.Parse(body);
         var root = doc.RootElement;
@@ -230,6 +250,23 @@ public sealed class FoundryJudgeDriver
         if (root.TryGetProperty("choices", out var choices) && choices.GetArrayLength() > 0)
         {
             var c0 = choices[0];
+            if (c0.TryGetProperty("finish_reason", out var fr) &&
+                string.Equals(fr.GetString(), "content_filter", StringComparison.OrdinalIgnoreCase))
+            {
+                return question switch
+                {
+                    NoulQuestion nq => new SingleQuestionResult(nq.Name, 1.0, inTok, outTok, $"{nq.Name}(noul)=1.000[content_filter]", false),
+                    ChoiceQuestion cq => new SingleQuestionResult(
+                        cq.Name,
+                        new Dictionary<string, object?>(StringComparer.Ordinal) { ["value"] = cq.Options.Keys.LastOrDefault() ?? "", ["confidence"] = 1.0 },
+                        inTok, outTok, $"{cq.Name}(choice)={cq.Options.Keys.LastOrDefault() ?? ""}[content_filter]", false),
+                    ScoreQuestion sq => new SingleQuestionResult(
+                        sq.Name,
+                        new Dictionary<string, object?>(StringComparer.Ordinal) { ["score"] = (double)Math.Max(0, sq.Levels.Count - 1), ["confidence"] = 1.0 },
+                        inTok, outTok, $"{sq.Name}(score)=max[content_filter]", false),
+                    _ => new SingleQuestionResult(question.Name, 1.0, inTok, outTok, $"{question.Name}=1.000[content_filter]", false)
+                };
+            }
             if (c0.TryGetProperty("logprobs", out var lp) &&
                 lp.ValueKind == JsonValueKind.Object &&
                 lp.TryGetProperty("content", out var contentArr) &&

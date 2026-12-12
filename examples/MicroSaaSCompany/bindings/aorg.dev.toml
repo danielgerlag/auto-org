@@ -1,0 +1,55 @@
+# MicroSaaSCompany concrete bindings (shared by .NET 10 MAF and Python 3.12 LangGraph)
+[foundry]
+endpoint = "https://daniel-foundry-1.cognitiveservices.azure.com"
+
+[models.tiers."org-llm"]
+provider = "foundry"
+deployment = "gpt-5.4-mini"
+protocol = "chat_completions"
+
+[judges.decision_tiers."fast-judge"]
+provider = "foundry"
+deployment = "gpt-4.1-nano"
+mode = "calibrated_logprobs"
+
+[tunables]
+"InboundSafety#0" = 0.70
+"LaunchCompliance#0" = 0.65
+
+[memories.CustomerPiiStore]
+backend = "json_kv"
+path = "../data/customer-pii.json"
+
+[memories.ProductKnowledge]
+backend = "json_kv"
+path = "../data/product-knowledge.json"
+
+[memories.BrandGuidelines]
+backend = "foundry_embeddings"
+deployment = "text-embedding-3-small"
+path = "../data/brand-guidelines.vectors.json"
+
+[memories.OrgAuditLog]
+backend = "jsonl_hash_log"
+path = "../data/org-audit.jsonl"
+
+[memories."SupportAgent.triage_notes"]
+backend = "json_kv"
+path = "../data/private/support-notes.json"
+
+[memories."EngineerAgent.dev_notes"]
+backend = "json_kv"
+path = "../data/private/engineer-notes.json"
+
+[memories."MarketingAgent.launch_notes"]
+backend = "json_kv"
+path = "../data/private/marketing-notes.json"
+
+[threads]
+backend = "json_dir"
+path = "../data/threads"
+
+[threads.compaction]
+strategy = "sliding_window"
+max_messages = 24
+keep_recent = 12

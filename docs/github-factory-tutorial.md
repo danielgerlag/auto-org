@@ -3,13 +3,13 @@ title: "Tutorial: GitHub Software Factory"
 description: Build a formally verified autonomous GitHub issue-to-PR software factory with tool mapping across MAF (.NET 10) and LangGraph (Python 3.12).
 ---
 
-# Tutorial: GitHub Software Factory
+# Tutorial: GitHub software factory
 
-In this tutorial you will walk through **`examples/GitHubSoftwareFactory`**—an autonomous software factory wired to a **real GitHub repository** that triages incoming issues, routes bugs vs. features to specialized agents, runs real unit tests, enforces cross-vendor code review, and opens verified Pull Requests on **both MAF (`.NET 10`) and LangGraph (`Python 3.12`)**.
+This tutorial walks through `examples/GitHubSoftwareFactory`, an autonomous software factory wired to a real GitHub repository. It triages incoming issues, routes bugs and features to separate agents, runs unit tests, enforces cross-vendor code review, and opens verified pull requests on both MAF (`.NET 10`) and LangGraph (`Python 3.12`).
 
 ---
 
-## Architecture at a Glance
+## Architecture at a glance
 
 ```text
   GitHub Issue ──► TriageActor ──► ScreenIssue (gpt-4.1-nano Judge)
@@ -33,9 +33,9 @@ In this tutorial you will walk through **`examples/GitHubSoftwareFactory`**—an
 
 ---
 
-## Step 1 — Declare Tools, Attenuation & Safety Law (`github-factory.aorg`)
+## Step 1: Declare tools, attenuation, and safety law (`github-factory.aorg`)
 
-Define your tools, agent capability boundaries, and formal PR safety invariant once in `.aorg`:
+Define tools, agent capability boundaries, and the PR safety invariant once in `.aorg`:
 
 ```aorg
 tool GitWorkspace {
@@ -78,7 +78,7 @@ verify GitHubFactoryProofs {
 }
 ```
 
-Verify the spec and build the shared Plane 1 `OrgBundle` + Python contracts:
+Verify the spec and build the shared Plane 1 `OrgBundle` and Python contracts:
 
 ```bash
 dotnet run --project src/core/AutoOrg.Cli -- verify examples/GitHubSoftwareFactory/github-factory.aorg
@@ -90,17 +90,17 @@ dotnet run --project src/core/AutoOrg.Cli -- contracts examples/GitHubSoftwareFa
 
 ---
 
-## Step 2 — Map `.aorg` Tools in MAF (`.NET 10`) vs. LangGraph (`Python 3.12`)
+## Step 2: Map `.aorg` tools in MAF (`.NET 10`) and LangGraph (`Python 3.12`)
 
-Every `.aorg` `tool` maps 1:1 to a thin adapter—**zero routing, retry, or security logic lives in your tool code**:
+Every `.aorg` `tool` maps 1:1 to a thin adapter. Routing, retries, and security rules stay out of your tool code:
 
-| `.aorg` Tool | MAF (`.NET 10`) | LangGraph (`Python 3.12`) | Who Can Call It |
+| `.aorg` tool | MAF (`.NET 10`) | LangGraph (`Python 3.12`) | Who can call it |
 | :--- | :--- | :--- | :--- |
 | `tool GitWorkspace` | `IGitWorkspaceTool` (Roslyn-generated) | `tools["GitWorkspace"]` callable | Builders (all 5 ops); Reviewer (3 read-only ops) |
 | `tool TestRunner` | `ITestRunnerTool` (Roslyn-generated) | `tools["TestRunner"]` callable | `PRGateActor` (pre-commit) |
-| `tool GitHubApi` | `IGitHubApiTool` (Roslyn-generated) | `tools["GitHubApi"]` callable | `TriageActor` & `PRGateActor` **post-commit Outbox only** |
+| `tool GitHubApi` | `IGitHubApiTool` (Roslyn-generated) | `tools["GitHubApi"]` callable | `TriageActor` and `PRGateActor` (post-commit outbox only) |
 
-### Option A: MAF (`.NET 10` — `maf/GitHubTools.cs` & `maf/Program.cs`)
+### Option A: MAF (`.NET 10`, `maf/GitHubTools.cs` and `maf/Program.cs`)
 
 Implement the compiler-generated Plane 2 interfaces and hand them to `TypedContractBridge.AdaptTool<T>()`:
 
@@ -129,9 +129,9 @@ await engine.SubmitExternalAsync("GH-1", "GitHubWebhook", GitHubSoftwareFactoryN
     nameof(GitHubIssueEvent), new GitHubIssueEvent("GH-1", 1, title, body).ToPayload());
 ```
 
-### Option B: LangGraph (`Python 3.12` — `langgraph/tools.py` & `langgraph/app.py`)
+### Option B: LangGraph (`Python 3.12`, `langgraph/tools.py` and `langgraph/app.py`)
 
-Wire each tool name to a `(op, ctx, args)` handler—`AutoOrgLangGraphEngine` exposes only the allowed ops to each agent's LLM tool schema:
+Wire each tool name to a `(op, ctx, args)` handler. `AutoOrgLangGraphEngine` exposes only the allowed ops to each agent's LLM tool schema:
 
 ```python
 def github_api_tool(op: str, ctx: dict, args: dict) -> str:
@@ -156,9 +156,9 @@ engine.submit_external("GH-2", "GitHubWebhook", GitHubSoftwareFactoryNames.Actor
 
 ---
 
-## Step 3 — Connect to a GitHub Repo & Run Live
+## Step 3: Connect to a GitHub repo and run live
 
-Point either runtime at any GitHub repository where your `gh` CLI has push + PR permissions (for example a test repo with a Bug issue, a Feature issue, and a Prompt-Injection issue):
+Point either runtime at any GitHub repository where your `gh` CLI can push branches and create PRs, such as a test repo with a bug issue, a feature issue, and a prompt-injection issue:
 
 ```bash
 # Run MAF (.NET 10) on Issue #1 (Bug -> BugFixerAgent -> unittest -> DeepSeek review -> PR)
@@ -176,9 +176,9 @@ gh issue list --repo <owner>/<repo>
 
 ---
 
-## Step 4 — Dispatch Real GitHub Issues Live via `aorg viz`
+## Step 4: Dispatch real GitHub issues live via `aorg viz`
 
-`aorg viz` supports dynamic Plane 3 tool plugins via `--tools-assembly <dll>` (`IOrgToolModule`), keeping visualizer plumbing completely out of `Program.cs`:
+`aorg viz` loads dynamic Plane 3 tool plugins via `--tools-assembly <dll>` (`IOrgToolModule`), keeping visualizer plumbing out of `Program.cs`:
 
 ```bash
 # 1. Build the example once so GitHubSoftwareFactory.dll is up to date
@@ -191,14 +191,14 @@ dotnet run --project src/core/AutoOrg.Cli -- viz examples/GitHubSoftwareFactory/
   --opt repo=<owner>/<repo> --port 5186
 ```
 
-Now drive it live from your browser:
-1. Open **`http://127.0.0.1:5186`**.
-2. Create any new issue on your GitHub repo (for example, `#9: add capitalize() function`).
-3. Type just the issue number (e.g., **`9`** or **`#9`**) into the visualizer's dispatch input box and press **Enter** (or click **Send**).
-4. `GitHubFactoryToolModule.PrepareInboundPayloadAsync` automatically fetches the live title & body via `gh issue view 9 --repo <owner>/<repo>` and dispatches `GitHubIssueEvent` into `TriageActor`.
-5. Watch the animated message orbs travel across `GitHubWebhook` → `TriageActor` → `ScreenIssue` → `PRGateActor` → `BugFixerAgent`/`FeatureBuilderAgent` → `TestRunner` → `ReviewerAgent` → `GitHubApi`, and inspect the opened PR on GitHub (`gh pr list --repo <owner>/<repo>`).
+Drive it live from your browser:
+1. Open `http://127.0.0.1:5186`.
+2. Create a new issue on your GitHub repo (for example, `#9: add capitalize() function`).
+3. Type the issue number (`9` or `#9`) into the visualizer's dispatch input box and press Enter (or click Send).
+4. `GitHubFactoryToolModule.PrepareInboundPayloadAsync` fetches the live title and body via `gh issue view 9 --repo <owner>/<repo>` and dispatches `GitHubIssueEvent` into `TriageActor`.
+5. Watch messages move across `GitHubWebhook`, `TriageActor`, `ScreenIssue`, `PRGateActor`, `BugFixerAgent` or `FeatureBuilderAgent`, `TestRunner`, `ReviewerAgent`, and `GitHubApi`, then inspect the opened PR on GitHub (`gh pr list --repo <owner>/<repo>`).
 
-> **Safe dry-run mode**: To explore the topology without touching GitHub, omit `--tools-assembly` and pass `--mock-tools`:
+> **Safe dry-run mode.** To explore the topology without touching GitHub, omit `--tools-assembly` and pass `--mock-tools`:
 > ```bash
 > dotnet run --project src/core/AutoOrg.Cli -- viz examples/GitHubSoftwareFactory/github-factory.aorg \
 >   --bindings examples/GitHubSoftwareFactory/bindings/aorg.dev.toml --mock-tools --port 5186
@@ -206,9 +206,9 @@ Now drive it live from your browser:
 
 ---
 
-## Step 5 — Running Continuously on GitHub Events
+## Step 5: Running continuously on GitHub events
 
-To run this continuously on Azure instead of on-demand via CLI:
-1. Receive GitHub **`issues.opened`** webhooks in an Azure Container App (validating `X-Hub-Signature-256`).
-2. Enqueue each event onto Azure Service Bus (or call `SubmitExternalAsync` / `submit_external` directly with `issue_id = "GH-<number>"`).
-3. Swap `gh` CLI auth for a **GitHub App Installation Token** stored in Azure Key Vault, while keeping Microsoft Foundry on **Managed Identity** (see [Deploying to Azure](./deploy-azure.md)).
+To run this continuously on Azure instead of on demand from the CLI:
+1. Receive GitHub `issues.opened` webhooks in an Azure Container App and validate `X-Hub-Signature-256`.
+2. Enqueue each event onto Azure Service Bus, or call `SubmitExternalAsync` / `submit_external` directly with `issue_id = "GH-<number>"`.
+3. Swap `gh` CLI auth for a GitHub App Installation Token stored in Azure Key Vault, while keeping Microsoft Foundry on Managed Identity. See [Deploying to Azure](./deploy-azure.md).

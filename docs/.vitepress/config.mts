@@ -15,7 +15,7 @@ const aorgLanguage = {
 
 export default defineConfig({
   title: 'auto-org',
-  description: 'Autonomous Organization Language (.aorg) — Prompting is Advice; Topology is Law.',
+  description: 'Autonomous Organization Language (.aorg). Prompting is advice. Topology is law.',
   base: '/auto-org/',
   appearance: 'dark',
   lastUpdated: true,

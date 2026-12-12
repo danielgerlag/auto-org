@@ -5,11 +5,11 @@ description: Reference architecture, Managed Identity setup, Azure memory plane 
 
 # Deploying `auto-org` to Azure
 
-Because `auto-org` strictly separates **verified law** (`.aorg` → `OrgBundle`), **environment bindings** (`bindings/aorg.prod.toml`), and **leaf adapters**, moving from local dev (`az login` + local disk files) to production Azure requires **zero changes to your `.aorg` spec**.
+Because `auto-org` separates verified law (`.aorg` compiled to `OrgBundle`), environment bindings (`bindings/aorg.prod.toml`), and leaf adapters, moving from local dev (`az login` and local disk files) to production Azure requires zero changes to your `.aorg` spec.
 
 ---
 
-## 1. Azure Reference Architecture
+## 1. Azure reference architecture
 
 ```text
                        ┌─────────────────────────────────────────────┐
@@ -39,13 +39,13 @@ Because `auto-org` strictly separates **verified law** (`.aorg` → `OrgBundle`)
 
 ---
 
-## 2. Zero-Secret Auth with Managed Identity
+## 2. Passwordless auth with Managed Identity
 
-Both `AutoOrg.Runtime.Foundry` (`.NET`) and `autoorg-langgraph` (`Python`) authenticate to Microsoft Foundry using **`DefaultAzureCredential`** scoped to `https://cognitiveservices.azure.com/.default`:
-- **Locally**: picks up your `az login` session automatically.
-- **In Azure**: picks up the Container App / AKS **Managed Identity** automatically—zero API keys in env vars or Key Vault.
+Both `AutoOrg.Runtime.Foundry` (`.NET`) and `autoorg-langgraph` (`Python`) authenticate to Microsoft Foundry through `DefaultAzureCredential` scoped to `https://cognitiveservices.azure.com/.default`:
+- **Locally.** Picks up your `az login` session automatically.
+- **In Azure.** Picks up the Container App or AKS Managed Identity automatically, with no API keys in environment variables or Key Vault.
 
-Grant your Container App's managed identity access to your Microsoft Foundry resource:
+Grant your Container App's Managed Identity access to your Microsoft Foundry resource:
 
 ```bash
 # Assign "Cognitive Services OpenAI User" to your Container App's managed identity
@@ -61,7 +61,7 @@ az role assignment create \
 
 ---
 
-## 3. Environment Promotion via `bindings/aorg.prod.toml`
+## 3. Environment promotion via `bindings/aorg.prod.toml`
 
 Keep your `.aorg` file identical across `dev`, `staging`, and `prod`. Swap endpoints, model deployments, tighter `tunable` thresholds (checked against proven `.aorg` bounds at startup), and production storage URIs in `bindings/aorg.prod.toml`:
 
@@ -89,23 +89,23 @@ mode = "native_decisions"
 "ScreenRoute#0" = 0.60
 ```
 
-### Mapping `.aorg` Memory Modalities to Azure Services
+### Map `.aorg` memory types to Azure services
 
-| `.aorg` Modality | Local Dev (`aorg.dev.toml`) | Azure Production Target |
+| `.aorg` memory type | Local dev (`aorg.dev.toml`) | Azure production target |
 | :--- | :--- | :--- |
-| **`kv`** (shared & `private_memory`) | `json_kv` | **Azure Cosmos DB** (partitioned by `storeName` / `agentName`) or **Azure Postgres** |
-| **`semantic`** (shared + `propose` staging) | `foundry_embeddings` (`*.vectors.json`) | **Foundry IQ / Azure AI Search** (canonical index + separate `staging` index for quarantine) |
-| **`artifact`** (content-addressed blobs) | `artifact_dir` | **Azure Blob Storage** (immutable SHA-256 blob keys) |
-| **`log`** (append-only audit) | `jsonl_hash_log` | **Azure Confidential Ledger** or **WORM Immutable Append Blob** |
-| **`thread_by`** (agent conversations) | `json_dir` | **Cosmos DB** / **Azure Postgres** with TTL retention |
+| `kv` (shared and `private_memory`) | `json_kv` | Azure Cosmos DB (partitioned by `storeName` / `agentName`) or Azure Postgres |
+| `semantic` (shared and `propose` staging) | `foundry_embeddings` (`*.vectors.json`) | Foundry IQ / Azure AI Search (canonical index plus a separate `staging` index for quarantine) |
+| `artifact` (content-addressed blobs) | `artifact_dir` | Azure Blob Storage (immutable SHA-256 blob keys) |
+| `log` (append-only audit) | `jsonl_hash_log` | Azure Confidential Ledger or WORM Immutable Append Blob |
+| `thread_by` (agent conversations) | `json_dir` | Cosmos DB or Azure Postgres with TTL retention |
 
-> **Current v1 status**: Local disk + live Foundry `text-embedding-3-small` backends ship out of the box; Cosmos DB / AI Search / Postgres backends implement the single `IMemoryStoreBackend` (`.NET`) or `MemoryBackendBase` (`Python`) interface (see [Roadmap — Phase 1](./roadmap.md)).
+> **Current v1 status.** Local disk and live Foundry `text-embedding-3-small` backends ship out of the box. Cosmos DB, AI Search, and Postgres backends implement the single `IMemoryStoreBackend` (`.NET`) or `MemoryBackendBase` (`Python`) interface. See [Roadmap, Phase 1](./roadmap.md).
 
 ---
 
-## 4. Option A: Deploy MAF (`.NET 10`) + Orleans on Azure Container Apps
+## 4. Option A: Deploy MAF (`.NET 10`) and Orleans on Azure Container Apps
 
-### Dockerfile (MAF Web + Orleans Silo)
+### Dockerfile (MAF web and Orleans silo)
 
 ```dockerfile
 FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
@@ -125,7 +125,7 @@ ENTRYPOINT ["dotnet", "SimpleSupportDesk.dll"]
 
 ### Deploy to Azure Container Apps
 
-> **Prerequisites**: Run `az login`, ensure the Container Apps extension is installed (`az extension add --name containerapp --upgrade`), and create or pick a resource group (`az group create -n my-rg -l westus`).
+> **Prerequisites.** Run `az login`, install the Container Apps extension (`az extension add --name containerapp --upgrade`), and create or pick a resource group (`az group create -n my-rg -l westus`).
 
 ```bash
 az containerapp up \
@@ -139,15 +139,15 @@ az containerapp up \
 az containerapp identity assign -g my-rg -n support-desk-maf --system-assigned
 ```
 
-**Orleans clustering & reminders in Azure**:
-- Configure `UseAzureStorageClustering` (or Cosmos DB clustering) + `AddAzureTableGrainStorage("org-actors")` + `UseAzureTableReminderService` so multiple Container App / AKS replicas form one virtual actor mesh where every `OrgActorGrain` has single-writer isolation, crash-safe Outbox replay, and durable SLA Reminders.
-- Enable **Session Affinity / VNet integration** for internal Orleans silo-to-silo TCP ports (`11111` / `30000`) on Container Apps Environments or AKS.
+**Orleans clustering and reminders in Azure.**
+- Configure `UseAzureStorageClustering` (or Cosmos DB clustering), `AddAzureTableGrainStorage("org-actors")`, and `UseAzureTableReminderService` so multiple Container App or AKS replicas form one virtual actor mesh with single-writer isolation per `OrgActorGrain`, crash-safe outbox replay, and durable SLA Reminders.
+- Enable Session Affinity and VNet integration for internal Orleans silo-to-silo TCP ports (`11111` and `30000`) on Container Apps Environments or AKS.
 
 ---
 
 ## 5. Option B: Deploy LangGraph (`Python 3.12`) on Azure Container Apps
 
-### Dockerfile (LangGraph + FastAPI)
+### Dockerfile (LangGraph and FastAPI)
 
 ```dockerfile
 FROM python:3.12-slim
@@ -162,23 +162,23 @@ EXPOSE 8080
 CMD ["uvicorn", "server:app", "--host", "0.0.0.0", "--port", "8080"]
 ```
 
-**Production checklist for LangGraph on Azure**:
-1. Point the checkpointer at **Azure Database for PostgreSQL Flexible Server** (`PostgresSaver`) so parked `interrupt()` human approval gates survive container scale-to-zero and rolling deploys.
-2. Connect **Azure Service Bus** (or API Management webhooks) to invoke `POST /api/tickets` and resume `POST /api/approvals/{correlation_id}` when a human clicks Approve in Teams/Slack.
-3. Keep `desk.orgir.json` checked into your release artifact (produced by `aorg build` in CI)—never skip proof attestation (`ProofPolicy.Production` rejects unverified bundles).
+**Production checklist for LangGraph on Azure.**
+1. Point the checkpointer at Azure Database for PostgreSQL Flexible Server (`PostgresSaver`) so parked `interrupt()` human approval gates survive container scale-to-zero and rolling deploys.
+2. Connect Azure Service Bus (or API Management webhooks) to invoke `POST /api/tickets` and resume `POST /api/approvals/{correlation_id}` when a human clicks Approve in Teams or Slack.
+3. Keep `desk.orgir.json` in your release artifact (produced by `aorg build` in CI). Never skip proof attestation, as `ProofPolicy.Production` rejects unverified bundles.
 
 ---
 
-## 6. Human Gates & Enterprise AuthZ in Azure
+## 6. Human gates and enterprise AuthZ in Azure
 
 For production `role` gates (`Manager`, `TechLead`, `CFO`):
-1. Map each `.aorg` role name to a **Microsoft Entra ID security group** in your approval service.
-2. When `request_approval` fires, post an **Adaptive Card in Microsoft Teams** (or a Slack/GitHub action) displaying `ActorName`, `RoleName`, and the cryptographic **`BoundHash`** (e.g., exact PR `diff_hash`).
-3. When the human clicks **Approve**, validate their Entra ID JWT + group membership on your backend before feeding `ApprovalGranted(role, payload_hash)` back into `OrgActorGrain` or LangGraph `Command(resume=...)`.
+1. Map each `.aorg` role name to a Microsoft Entra ID security group in your approval service.
+2. When `request_approval` fires, post an Adaptive Card in Microsoft Teams (or a Slack/GitHub action) showing `ActorName`, `RoleName`, and the cryptographic `BoundHash` (for example, the exact PR `diff_hash`).
+3. When the human clicks Approve, validate their Entra ID JWT and group membership on your backend before feeding `ApprovalGranted(role, payload_hash)` back into `OrgActorGrain` or LangGraph `Command(resume=...)`.
 
 ---
 
-## 7. CI/CD Formal Verification Gate (GitHub Actions)
+## 7. CI/CD formal verification gate (GitHub Actions)
 
 Gate every PR and release with `aorg verify`, `aorg diff`, and `aorg build`:
 
@@ -207,4 +207,4 @@ jobs:
       - run: dotnet test AutoOrg.slnx
 ```
 
-> **Zero-Rebuild Hot-Swap**: If `aorg diff` reports `contract_sha256` unchanged (only `law_sha256` changed—e.g. a new rule row, prompt directive, or `tunable` adjustment), your existing tool adapters remain binary-compatible and MAF can hot-swap the verified bundle via `OrgFabricEngine.HotSwapLawBundle(nextBundle)` without recompiling adapters.
+> **Hot-swap without rebuild.** If `aorg diff` reports `contract_sha256` unchanged and only `law_sha256` changed (such as a new rule row, prompt directive, or `tunable` adjustment), your existing tool adapters remain binary-compatible. MAF can hot-swap the verified bundle via `OrgFabricEngine.HotSwapLawBundle(nextBundle)` without recompiling adapters.

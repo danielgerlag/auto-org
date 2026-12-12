@@ -3,39 +3,37 @@ title: Memory & Concrete Bindings
 description: Private agent memory, shared memory_group compartments, propose quarantine, and concrete storage bindings.
 ---
 
-# Memory Scopes & Concrete Bindings
+# Memory scopes and concrete bindings
 
-Real organizations do not dump every agent into one flat vector database. `auto-org` models memory along three orthogonal dimensions: **Modality**, **Visibility Scope**, and **Concrete Binding**.
+Real organizations do not dump every agent into one flat vector database. `auto-org` splits memory along three axes: storage kind, visibility scope, and concrete backend binding.
 
 ---
 
-## 1. Storage Modalities & Concrete Backends
+## 1. Storage kinds and concrete backends
 
-| `.aorg` Kind | Semantics | Built-In Concrete Backend (`aorg.<env>.toml`) | Production Cloud Mapping |
+| `.aorg` kind | Semantics | Built-in concrete backend (`aorg.<env>.toml`) | Production cloud mapping |
 | :--- | :--- | :--- | :--- |
-| **`kv`** | Mutable key-value state | `json_kv` (atomic JSON file per store/agent) | Cosmos DB / Redis / Postgres |
-| **`artifact`** | Immutable versioned documents | `artifact_dir` (content-addressed `<sha256>.txt` + `index.json`) | Azure Blob Storage (immutable) / S3 |
-| **`semantic`** | Vector similarity search + `propose` quarantine | `foundry_embeddings` (live `text-embedding-3-small` vectors + cosine search) | Foundry IQ / Azure AI Search / `pgvector` |
-| **`log`** | Append-only tamper-evident trail | `jsonl_hash_log` (SHA-256 hash-chained `.jsonl` with `VerifyHashChain()`) | Cosmos DB Change Feed / Immutable Ledger |
+| `kv` | Mutable key-value state | `json_kv` (atomic JSON file per store/agent) | Cosmos DB / Redis / Postgres |
+| `artifact` | Immutable versioned documents | `artifact_dir` (content-addressed `<sha256>.txt` + `index.json`) | Azure Blob Storage (immutable) / S3 |
+| `semantic` | Vector similarity search + `propose` quarantine | `foundry_embeddings` (live `text-embedding-3-small` vectors + cosine search) | Foundry IQ / Azure AI Search / `pgvector` |
+| `log` | Append-only tamper-evident trail | `jsonl_hash_log` (SHA-256 hash-chained `.jsonl` with `VerifyHashChain()`) | Cosmos DB Change Feed / Immutable Ledger |
 
 ---
 
-## 2. Three Visibility Scopes
+## 2. Three visibility scopes
 
-1. **`private_memory { ... }` (Agent-Isolated)**:
-   - Declared inside an `agent` block and bound via `[memories."AgentName.store_name"]`.
-   - Automatically exposed to that agent as `private_write_<store>` and injected into its context—**isolated by `ScopedMemoryBroker` so any cross-agent read/write raises `OrgSecurityViolationException` (`.NET`) / `OrgSecurityViolationError` (`Python`)**.
-2. **Overlapping `memory_group`s (Compartments)**:
-   - Group shared `memory` stores with per-store capabilities (`read`, `write`, `append`, `propose`, `curate`), optionally attenuated per agent (`OpsShared(read)`).
-   - `propose` writes into a **staging quarantine**—invisible to `read`/`query` consumers until explicitly curated, preventing hallucinated lessons from poisoning shared memory.
-3. **Confidentiality Taint Walls (`classification: Restricted`)**:
-   - `policy { deny classification(Restricted) ~> external }` statically blocks any agent that reads `Restricted` memory from emitting directly to `External`.
+1. **`private_memory { ... }` (agent-isolated).**
+   Declared inside an `agent` block and bound via `[memories."AgentName.store_name"]`. The runtime exposes it to that agent as `private_write_<store>` and injects it into the agent's context. `ScopedMemoryBroker` isolates every store so cross-agent reads or writes raise `OrgSecurityViolationException` (.NET) or `OrgSecurityViolationError` (Python).
+2. **Overlapping `memory_group` compartments.**
+   Groups shared `memory` stores with per-store capabilities (`read`, `write`, `append`, `propose`, `curate`), optionally narrowed per agent (`OpsShared(read)`). Calls with `propose` write to a staging quarantine that stays invisible to `read` and `query` consumers until explicitly curated, stopping hallucinated lessons from poisoning shared memory.
+3. **Confidentiality taint walls (`classification: Restricted`).**
+   `policy { deny classification(Restricted) ~> external }` statically blocks any agent that reads `Restricted` memory from emitting directly to `External`.
 
 ---
 
-## 3. Declarative Concrete Binding (`bindings/aorg.dev.toml`)
+## 3. Declarative concrete binding (`bindings/aorg.dev.toml`)
 
-Keep `.aorg` 100% storage-agnostic and bind concrete backends per environment in TOML:
+Keep `.aorg` storage-agnostic and bind concrete backends per environment in TOML:
 
 ```toml
 [memories.ServiceCatalog]
@@ -78,14 +76,14 @@ strategy = "none"
 ```
 
 Every runtime maps `[threads.compaction]` (and per-agent `[agents.<Name>.compaction]`) to its native mechanism:
-- **Foundry (MAF)**: `CompactingChatClient` wraps both Chat Completions and Responses clients with SHA-256 prefix summary caching and tool-pair boundary safety (optional `engine.ThreadCompactor = ...` escape hatch).
-- **GitHub Copilot SDK (MAF)**: Maps directly to `SessionConfig.InfiniteSessions` (`Enabled`, `BackgroundCompactionThreshold`, `BufferExhaustionThreshold`).
-- **LangGraph (Python)**: Compacts `thread_by(...)` history before/after turns (optional `compactor=...` escape hatch) and, for `provider = "deepagents"` with `strategy = "summarize"`, attaches Deep Agents' native `SummarizationMiddleware`.
+- **Foundry (MAF).** `CompactingChatClient` wraps both Chat Completions and Responses clients with SHA-256 prefix summary caching and tool-pair boundary safety (with an optional `engine.ThreadCompactor = ...` escape hatch).
+- **GitHub Copilot SDK (MAF).** Maps directly to `SessionConfig.InfiniteSessions` (`Enabled`, `BackgroundCompactionThreshold`, `BufferExhaustionThreshold`).
+- **LangGraph (Python).** Compacts `thread_by(...)` history before and after turns (with an optional `compactor=...` escape hatch). For `provider = "deepagents"` with `strategy = "summarize"`, it attaches Deep Agents' native `SummarizationMiddleware`.
 
-## 4. Try the Full Runnable Example
+## 4. Try the runnable example
 
 ```bash
-# MAF (.NET 10) — runs TriageAgent + SecurityAgent live on Foundry with real embeddings, artifacts, private JSON KVs & hash-chained audit log
+# MAF (.NET 10): runs TriageAgent and SecurityAgent live on Foundry with real embeddings, artifacts, private JSON KVs, and a hash-chained audit log
 dotnet run --project examples/MemoryCompartments/maf
 
 # Or watch memory reads, writes, and quarantined proposals live in `aorg viz` (http://127.0.0.1:5182)

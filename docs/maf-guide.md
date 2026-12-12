@@ -3,17 +3,26 @@ title: MAF (.NET 10) Integration Guide
 description: Step-by-step tutorial for wiring tools, extern functions, human approvals, HTTP/Service Bus ingress, Foundry bindings, and Orleans hosting in .NET 10.
 ---
 
-# MAF (`.NET 10`) Integration Guide
+# MAF (`.NET 10`) integration guide
 
-This tutorial walks through turning any verified `.aorg` specification into a production `.NET 10` service using **Microsoft Agent Framework (`AutoOrg.Runtime.Foundry`)** and **Microsoft Orleans (`AutoOrg.Runtime.Orleans`)**.
+This guide walks through turning a verified `.aorg` specification into a `.NET 10` service using Microsoft Agent Framework (`AutoOrg.Runtime.Foundry`) and Microsoft Orleans (`AutoOrg.Runtime.Orleans`).
 
-> **Working reference apps**: `examples/SimpleSupportDesk/maf`, `examples/RememberingChatBot/maf`, `examples/MemoryCompartments/maf`, and `examples/MiniSoftwareFactory/maf`.
+> **Working reference apps.** `examples/SimpleSupportDesk/maf`, `examples/RememberingChatBot/maf`, `examples/MemoryCompartments/maf`, and `examples/MiniSoftwareFactory/maf`.
 
 ---
 
-## 1. Project Setup & Plane 2 Contract Generation
+## 1. Project setup and Plane 2 contract generation
 
-Keep your `.aorg` spec and `bindings/aorg.<env>.toml` at the app root, and point your `.csproj` at the Plane 1 runtime packages plus the optional **Plane 2 Roslyn Source Generator** (`AutoOrg.Contracts.Generator`):
+Install the NuGet packages into your `.NET 10` project along with the optional Plane 2 Roslyn Source Generator (`AutoOrg.Contracts.Generator`):
+
+```bash
+dotnet add package AutoOrg.Runtime.Foundry --prerelease
+dotnet add package AutoOrg.Contracts.Generator --prerelease
+# Optional: Microsoft Orleans virtual-grain hosting
+dotnet add package AutoOrg.Runtime.Orleans --prerelease
+```
+
+Keep your `.aorg` spec and `bindings/aorg.<env>.toml` at the app root and pass the `.aorg` file into Roslyn via `<AdditionalFiles>` in your `.csproj`:
 
 ```xml
 <Project Sdk="Microsoft.NET.Sdk.Web">
@@ -24,12 +33,8 @@ Keep your `.aorg` spec and `bindings/aorg.<env>.toml` at the app root, and point
   </PropertyGroup>
 
   <ItemGroup>
-    <ProjectReference Include="...\src\core\AutoOrg.Core\AutoOrg.Core.csproj" />
-    <ProjectReference Include="...\src\core\AutoOrg.Verify\AutoOrg.Verify.csproj" />
-    <ProjectReference Include="...\src\maf\AutoOrg.Runtime.Foundry\AutoOrg.Runtime.Foundry.csproj" />
-    <ProjectReference Include="...\src\maf\AutoOrg.Contracts.Generator\AutoOrg.Contracts.Generator.csproj"
-                      OutputItemType="Analyzer"
-                      ReferenceOutputAssembly="false" />
+    <PackageReference Include="AutoOrg.Runtime.Foundry" Version="0.1.0-preview.1" />
+    <PackageReference Include="AutoOrg.Contracts.Generator" Version="0.1.0-preview.1" PrivateAssets="all" />
   </ItemGroup>
 
   <!-- Feeds desk.aorg into the Roslyn generator at compile time -->
@@ -38,8 +43,9 @@ Keep your `.aorg` spec and `bindings/aorg.<env>.toml` at the app root, and point
   </ItemGroup>
 </Project>
 ```
+In-repo examples reference the local projects under `src/` directly instead of NuGet packages.
 
-At build time, Roslyn generates zero-logic C# contracts under `<OrgName>.Contracts` (for example `SimpleSupportDesk.Contracts`):
+At build time, Roslyn emits zero-logic C# contracts under `<OrgName>.Contracts` (for example, `SimpleSupportDesk.Contracts`):
 - Message DTO records (`CustomerTicket`, `TicketResolved`, ...)
 - Enums (`RiskLevel`, ...)
 - Typed tool interfaces (`IPaymentApiTool`, ...)
@@ -47,7 +53,7 @@ At build time, Roslyn generates zero-logic C# contracts under `<OrgName>.Contrac
 
 ---
 
-## 2. Wiring Your Tools (`I*Tool` + Idempotency)
+## 2. Wire your tools (`I*Tool` and idempotency)
 
 For every `tool` block in `.aorg`:
 
@@ -58,7 +64,7 @@ tool PaymentApi {
 }
 ```
 
-Implement the generated `IPaymentApiTool` interface. Notice `OrgCallContext ctx`—for `external_irreversible` tools, `OrgStepKernel` commits actor state *first* and then flushes the call from the post-commit Outbox with a **deterministic `ctx.IdempotencyKey`**. Pass that key directly to Stripe, Adyen, SQL, or your downstream API so crash-replays never double-charge:
+Implement the generated `IPaymentApiTool` interface. Look at `OrgCallContext ctx`. For `external_irreversible` tools, `OrgStepKernel` commits actor state first and then flushes the call from the post-commit outbox with a deterministic `ctx.IdempotencyKey`. Pass that key directly to Stripe, Adyen, SQL, or your downstream API so crash-replays never double-charge:
 
 ```csharp
 using AutoOrg.Core;
@@ -93,11 +99,11 @@ var tools = new IOrgToolAdapter[]
 };
 ```
 
-> **Escape hatch**: If you prefer dynamic dispatch without the Roslyn generator, implement `IOrgToolAdapter` directly (`string ToolName`, `Task<object?> InvokeAsync(string opName, OrgCallContext ctx, IReadOnlyDictionary<string, object?> args, CancellationToken ct)`).
+> **Escape hatch.** If you prefer dynamic dispatch without the Roslyn generator, implement `IOrgToolAdapter` directly (`string ToolName`, `Task<object?> InvokeAsync(string opName, OrgCallContext ctx, IReadOnlyDictionary<string, object?> args, CancellationToken ct)`).
 
 ---
 
-## 3. Wiring `extern fn` (Deterministic Host Functions)
+## 3. Wire `extern fn` (deterministic host functions)
 
 If your `.aorg` spec declares a pure host function with a runtime-checked `ensures` postcondition:
 
@@ -106,7 +112,7 @@ extern fn calc_prorated_refund(captured_usd: Int, elapsed_days: Int) -> Int
   ensures result >= 0 && result <= captured_usd
 ```
 
-Implement `IOrgExternDispatcher` and pass it to `OrgFabricEngine`. If your C# code ever returns a value violating `ensures`, `OrgStepKernel` automatically rolls back the actor turn before anything reaches the Outbox:
+Implement `IOrgExternDispatcher` and pass it to `OrgFabricEngine`. If your C# code returns a value that violates `ensures`, `OrgStepKernel` rolls back the actor turn before anything reaches the outbox:
 
 ```csharp
 public sealed class BillingExterns : IOrgExternDispatcher
@@ -126,7 +132,7 @@ public sealed class BillingExterns : IOrgExternDispatcher
 
 ---
 
-## 4. Wiring Human Approvals (`IHumanApprovalHandler`)
+## 4. Wire human approvals (`IHumanApprovalHandler`)
 
 When an actor executes `request_approval {Manager} on_hash current_hash`, `OrgFabricEngine` calls your `IHumanApprovalHandler`:
 
@@ -153,11 +159,11 @@ public sealed class TeamsOrWebhookApprovalHandler(IApprovalInbox inbox) : IHuman
 }
 ```
 
-For local interactive development, drop in `InteractiveApprovalBroker` from `AutoOrg.Visualizer` to approve/reject live in your browser.
+For local interactive development, drop in `InteractiveApprovalBroker` from `AutoOrg.Visualizer` to approve or reject requests live in your browser.
 
 ---
 
-## 5. Booting `OrgFabricEngine` & Wiring Ingress / Egress (ASP.NET Core)
+## 5. Boot `OrgFabricEngine` and wire ingress / egress (ASP.NET Core)
 
 Load your verified `OrgBundle` (or verify at startup), load `bindings/aorg.<env>.toml`, register `OnExternalOutput` to receive `emit ... -> External` messages, and expose an HTTP or Service Bus endpoint that calls `SubmitExternalAsync`:
 
@@ -210,9 +216,9 @@ app.MapPost("/api/tickets", async (CustomerTicket ticket, CancellationToken ct) 
 app.Run();
 ```
 
-### Customizing a Single Agent (`RegisterExternalAgent`)
+### Customize a single agent (`RegisterExternalAgent`)
 
-Want full imperative control over one complex agent while keeping every `.aorg` capability jail, `max_turns` ceiling, and memory scope enforced? Register an `AIAgent` factory for that agent:
+If you want imperative control over one complex agent while keeping `.aorg` capability jails, `max_turns` ceilings, and memory scopes enforced, register an `AIAgent` factory for that agent:
 
 ```csharp
 engine.RegisterExternalAgent("ResearchAgent", shell =>
@@ -224,9 +230,9 @@ engine.RegisterExternalAgent("ResearchAgent", shell =>
 
 ---
 
-## 6. Configuring `bindings/aorg.<env>.toml`
+## 6. Configure `bindings/aorg.<env>.toml`
 
-All model deployments, agent harnesses (Microsoft Foundry or GitHub Copilot SDK), wire protocols, memory backends, thread stores, declarative `[tools.*]` (`mcp`/`cli`), and `tunable` values live outside `.aorg` in environment-specific TOML files:
+Model deployments, agent harnesses (Microsoft Foundry or GitHub Copilot SDK), wire protocols, memory backends, thread stores, declarative `[tools.*]` (`mcp`/`cli`), and `tunable` values all live outside `.aorg` in environment-specific TOML files:
 
 ```toml
 [foundry]
@@ -244,9 +250,9 @@ deployment = "gpt-5.4-mini"
 protocol = "chat_completions"
 ```
 
-### Using the GitHub Copilot SDK (`provider = "copilot_sdk"`)
+### Use the GitHub Copilot SDK (`provider = "copilot_sdk"`)
 
-`AutoOrg.Runtime.Foundry` includes first-class **`Microsoft.Agents.AI.GitHub.Copilot`** support so any `.aorg` agent tier can run on the GitHub Copilot SDK harness **without changing a single line of `.aorg` or C#**:
+`AutoOrg.Runtime.Foundry` includes `Microsoft.Agents.AI.GitHub.Copilot` support, so any `.aorg` agent tier can run on the GitHub Copilot SDK without changing `.aorg` or C# code:
 
 ```toml
 # Optional global Copilot SDK settings
@@ -262,12 +268,12 @@ system_message_mode = "replace"   # "replace" (default, strictest .aorg control)
 # allow_builtin_tools = []        # omit/empty = strict .aorg capability jail (recommended!)
 ```
 
-> **Capability Jailing & Formal Guarantees:** By default (`allow_builtin_tools` omitted), `CopilotSdkAgentHost` locks down every Copilot SDK session so `.aorg`'s verified guarantees hold:
-> - `SessionConfig.AvailableTools` exposes **only** the agent's `.aorg`-bound tools (and typed `emit_*` routes).
-> - `SessionConfig.OnPermissionRequest` fails closed on every unauthorized built-in shell, file read/write, URL, or MCP request unless explicitly opted in via `allow_builtin_tools` (e.g. `["read", "write", "shell"]`).
+> **Capability jailing and formal guarantees.** By default (`allow_builtin_tools` omitted), `CopilotSdkAgentHost` locks down every Copilot SDK session so `.aorg`'s verified guarantees hold:
+> - `SessionConfig.AvailableTools` exposes only the agent's `.aorg`-bound tools and typed `emit_*` routes.
+> - `SessionConfig.OnPermissionRequest` fails closed on every unauthorized built-in shell, file read/write, URL, or MCP request unless opted in via `allow_builtin_tools` (for example, `["read", "write", "shell"]`).
 > - `SessionHooks.OnPreToolUse` hard-stops tool loops at the `.aorg` `max_turns` ceiling.
-> - Ambient Copilot CLI skill/config discovery is disabled so `.aorg`'s hash-pinned `SKILL.md` skills (`aorg.lock`) remain the single source of truth.
-> - If all agents in an org use `provider = "copilot_sdk"` (and no Foundry judges/embeddings are needed), `[foundry].endpoint` can be omitted completely.
+> - Ambient Copilot CLI skill and config discovery is disabled so `.aorg`'s hash-pinned `SKILL.md` skills (`aorg.lock`) remain the single source of truth.
+> - If all agents in an org use `provider = "copilot_sdk"` and no Foundry judges or embeddings are needed, omit `[foundry].endpoint`.
 
 ```toml
 # System-1 Judge: "native_decisions" (Microsoft-Decision-1.1) or "calibrated_logprobs"
@@ -296,9 +302,9 @@ path = "../data/threads"
 
 ---
 
-## 7. Production Durability with Microsoft Orleans (`AutoOrg.Runtime.Orleans`)
+## 7. Production durability with Microsoft Orleans (`AutoOrg.Runtime.Orleans`)
 
-For multi-replica scale, crash-safe outbox replay, and durable multi-day human SLA timers (`sla: 8h on_timeout -> default_reject`), host actors on the single domain-agnostic **`OrgActorGrain`**:
+For multi-replica scale, crash-safe outbox replay, and multi-day human SLA timers (`sla: 8h on_timeout -> default_reject`), host actors on the domain-agnostic `OrgActorGrain`:
 
 ```csharp
 builder.UseOrleans(silo =>
@@ -312,7 +318,7 @@ builder.Services.AddSingleton(bundle);
 builder.Services.AddSingleton<IOrleansEffectHost, FoundryOrleansEffectHost>();
 ```
 
-Every keyed `.aorg` actor automatically addresses grain key `"{ActorName}::{EntityKey}"` (e.g., `RefundGateActor::T-250`):
+Every keyed `.aorg` actor maps to grain key `"{ActorName}::{EntityKey}"` (for example, `RefundGateActor::T-250`):
 1. `OrgActorGrain` runs `OrgStepKernel` in memory, writes `{FieldsJson, ProcessedEnvelopeIds, PendingOutbox}` atomically via `WriteStateAsync()`, and only then flushes irreversible tool calls.
-2. If the pod crashes mid-outbox, the next activation resumes pending outbox items using the exact same `IdempotencyKey`.
-3. `request_approval` registers a real **Orleans Reminder** for the role's `sla` duration so `on_timeout` fires reliably even across restarts.
+2. If the pod crashes mid-outbox, the next activation resumes pending outbox items with the exact same `IdempotencyKey`.
+3. `request_approval` registers an Orleans Reminder for the role's `sla` duration so `on_timeout` fires reliably across restarts.

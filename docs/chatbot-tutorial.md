@@ -3,24 +3,24 @@ title: "Tutorial: Build & Deploy a Remembering Chatbot"
 description: Step-by-step minimal-boilerplate tutorial for building a cross-session, secret-guarded chatbot web app in auto-org and deploying it to Azure Container Apps.
 ---
 
-# Tutorial: Build & Deploy a Remembering Chatbot
+# Tutorial: Build and deploy a remembering chatbot
 
-In this walkthrough you will run and deploy **`examples/RememberingChatBot`**—a real web chat app backed by **cross-session memory**, **disk-persisted conversation threads**, and a **System-1 secret/injection guard**—with minimal application code on either **MAF (`.NET 10`)** or **LangGraph (`Python 3.12`)**.
-
----
-
-## What You Get
-
-- **Cross-session long-term memory**: `UserFacts` (`json_kv`) + `EpisodicMemory` (Foundry `text-embedding-3-small` vectors) survive container restarts and carry over into new chat threads.
-- **Persistent conversation threads**: `agent ChatAgent thread_by(session_id)` resumes prior thread history (`S1`, `S2`, ...) seamlessly.
-- **Pre-LLM Secret & Injection Guard**: `judge ScreenMessage` drops prompt injections and raw passwords/API keys *before* they ever touch memory or the LLM—formally verified by `invariant BlockedNeverLeaksUnblockedReply`.
-- **Tamper-evident audit trail**: Every turn appends to a SHA-256 hash-chained `ChatTranscriptLog`.
+This walkthrough runs and deploys `examples/RememberingChatBot`, a web chat app with cross-session memory, disk-persisted conversation threads, and a System-1 secret and injection guard. You can host it on either MAF (`.NET 10`) or LangGraph (`Python 3.12`) with minimal application code.
 
 ---
 
-## Step 1 — The Entire Organization Law (`chatbot.aorg`)
+## What you get
 
-Your safety rules, memory compartments, and thread keying live in one short `.aorg` file—zero safety `if` statements in C# or Python:
+- **Cross-session long-term memory.** `UserFacts` (`json_kv`) and `EpisodicMemory` (Foundry `text-embedding-3-small` vectors) survive container restarts and carry over into new chat threads.
+- **Persistent conversation threads.** `agent ChatAgent thread_by(session_id)` resumes prior thread history (`S1`, `S2`, ...) across requests.
+- **Pre-LLM secret and injection guard.** `judge ScreenMessage` drops prompt injections and raw passwords or API keys before they touch memory or the LLM. `invariant BlockedNeverLeaksUnblockedReply` verifies this rule across all reachable states.
+- **Tamper-evident audit trail.** Every turn appends to a SHA-256 hash-chained `ChatTranscriptLog`.
+
+---
+
+## Step 1: The organization law (`chatbot.aorg`)
+
+Your safety rules, memory compartments, and thread keys live in one short `.aorg` file, with zero safety `if` statements in C# or Python:
 
 ```aorg
 org RememberingChatBot version "0.1.0" {
@@ -72,9 +72,9 @@ org RememberingChatBot version "0.1.0" {
 
 ---
 
-## Step 2 — Bind Models & Storage (`bindings/aorg.dev.toml`)
+## Step 2: Bind models and storage (`bindings/aorg.dev.toml`)
 
-Bind the logical tiers and memory stores declaratively (override `FOUNDRY_ENDPOINT` via environment variable in Azure):
+Bind the logical tiers and memory stores declaratively. In Azure, override `FOUNDRY_ENDPOINT` via environment variable:
 
 ```toml
 [foundry]
@@ -110,11 +110,11 @@ path = "../data/threads"
 
 ---
 
-## Step 3 — Minimal Web App Wiring
+## Step 3: Minimal web app wiring
 
-The entire web backend is just **one ingress call** (`POST /api/chat`) and **one memory state endpoint** (`GET /api/state`) serving the shared `web/index.html` UI. Below are the core wiring snippets—see the complete runnable web servers in `examples/RememberingChatBot/maf/Program.cs` (ASP.NET Core Minimal API) and `examples/RememberingChatBot/langgraph/app.py` (Python stdlib `ThreadingHTTPServer`).
+The web backend needs one ingress call (`POST /api/chat`) and one memory state endpoint (`GET /api/state`) serving the shared `web/index.html` UI. Below are the core wiring snippets. For the full web servers, see `examples/RememberingChatBot/maf/Program.cs` (ASP.NET Core Minimal API) and `examples/RememberingChatBot/langgraph/app.py` (Python stdlib `ThreadingHTTPServer`).
 
-### Option A: MAF (`.NET 10` Minimal API — `maf/Program.cs`)
+### Option A: MAF (`.NET 10` Minimal API, `maf/Program.cs`)
 
 ```csharp
 var spec = AorgParser.Parse(await File.ReadAllTextAsync(aorgPath));
@@ -143,7 +143,7 @@ app.MapPost("/api/chat", async (ChatRequest req, CancellationToken ct) =>
 });
 ```
 
-### Option B: LangGraph (`Python 3.12` — `langgraph/app.py`)
+### Option B: LangGraph (`Python 3.12`, `langgraph/app.py`)
 
 ```python
 engine = AutoOrgLangGraphEngine.from_files(
@@ -160,9 +160,9 @@ def handle_chat(session_id: str, turn_id: str, text: str) -> dict:
 
 ---
 
-## Step 4 — Run Locally & Test in Your Browser
+## Step 4: Run locally and test in your browser
 
-Launch either runtime and open **`http://localhost:8080`**:
+Launch either runtime and open `http://localhost:8080`:
 
 ```bash
 # Option A: MAF (.NET 10) Web App
@@ -172,21 +172,21 @@ dotnet run --project examples/RememberingChatBot/maf
 src/langgraph/.venv/bin/python examples/RememberingChatBot/langgraph/app.py
 ```
 
-Try the 4 quick-action pills in the browser UI:
-1. Click **1. Teach facts + codename** in thread `S1` → watch **`UserFacts`**, **`EpisodicMemory`**, and **`Persisted Threads`** populate live on the right.
-2. Click **2. Test thread recall** in `S1` → recalls temporary codename `blue-otter-42` from the persisted thread.
-3. Click **+ New Thread** (`S2`), then **3. Recall across sessions** → recalls Maya's durable facts in a brand-new thread.
-4. Click **4. Test Secret Guard** → red **`Bot [GUARDED]`** card blocks `MyProdPassword999!` before it touches memory.
+Try the 4 quick-action buttons in the browser UI:
+1. Click **1. Teach facts + codename** in thread `S1`. Watch `UserFacts`, `EpisodicMemory`, and `Persisted Threads` populate on the right.
+2. Click **2. Test thread recall** in `S1`. The bot recalls the temporary codename `blue-otter-42` from the persisted thread.
+3. Click **+ New Thread** (`S2`), then **3. Recall across sessions**. The bot recalls Maya's durable facts in a fresh thread.
+4. Click **4. Test Secret Guard**. A red `Bot [GUARDED]` card blocks `MyProdPassword999!` before it reaches memory.
 
 ---
 
-## Step 5 — Deploy to Azure Container Apps (Zero API Keys!)
+## Step 5: Deploy to Azure Container Apps without API keys
 
-Both `maf/Dockerfile` and `langgraph/Dockerfile` are ready to deploy straight from the repo root.
+Both `maf/Dockerfile` and `langgraph/Dockerfile` build straight from the repo root.
 
-**Prerequisites**: Sign in to Azure (`az login`) with the Container Apps extension (`az extension add --name containerapp --upgrade`) and have a resource group + Microsoft Foundry account ready (`az group create -n my-rg -l westus`).
+Prerequisites: sign in to Azure (`az login`), install the Container Apps extension (`az extension add --name containerapp --upgrade`), and have a resource group and Microsoft Foundry account ready (`az group create -n my-rg -l westus`).
 
-### 1. Build & Deploy Container App
+### 1. Build and deploy the container app
 
 ```bash
 # Deploy the MAF (.NET 10) container (or swap Dockerfile path to .../langgraph/Dockerfile)
@@ -201,7 +201,7 @@ az containerapp up \
   --env-vars FOUNDRY_ENDPOINT=https://my-foundry.cognitiveservices.azure.com
 ```
 
-### 2. Enable Managed Identity & Grant Foundry Access
+### 2. Enable Managed Identity and grant Foundry access
 
 ```bash
 # Enable system-assigned managed identity (picked up automatically by DefaultAzureCredential)
@@ -218,13 +218,13 @@ az role assignment create \
   --scope "$FOUNDRY_ID"
 ```
 
-### 3. Verify Live Deployment
+### 3. Verify the live deployment
 
 ```bash
 APP_URL=$(az containerapp show -g my-rg -n remembering-chatbot --query properties.configuration.ingress.fqdn -o tsv)
 curl "https://$APP_URL/healthz"
 ```
 
-Open **`https://<APP_URL>`** in your browser—you now have a formally verified, secret-guarded, cross-session remembering chatbot running on Azure with zero API keys.
+Open `https://<APP_URL>` in your browser. Your verified, secret-guarded, cross-session chatbot is running on Azure with Managed Identity and no API keys.
 
-> **Production storage tip**: For multi-replica persistence beyond a single container disk, mount an Azure Files volume at `/app/data` or plug Cosmos DB / Foundry IQ backends into `IMemoryStoreBackend` / `MemoryBackendBase` (see [Deploying to Azure](./deploy-azure.md)).
+> **Production storage tip.** For multi-replica persistence beyond a single container disk, mount an Azure Files volume at `/app/data` or plug Cosmos DB or Foundry IQ backends into `IMemoryStoreBackend` or `MemoryBackendBase`. See [Deploying to Azure](./deploy-azure.md).
