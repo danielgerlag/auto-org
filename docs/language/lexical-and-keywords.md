@@ -1,0 +1,212 @@
+---
+title: Lexical Grammar, Reserved Words & Types
+description: Complete .aorg lexical rules, punctuation tokens, alphabetical reserved word index, and type system.
+---
+
+# Lexical grammar, reserved words, and types
+
+This page documents the exact lexer rules implemented in `AorgParser.Tokenize` (`src/core/AutoOrg.Core/AorgParser.cs`) and every keyword recognized by the `.aorg` parser.
+
+## Lexical structure
+
+### Whitespace and comments
+
+- Whitespace (`' '`, `'\t'`, `'\r'`, `'\n'`) separates tokens and is otherwise insignificant.
+- Line comments begin with `//` and run to the end of the line. Block comments (`/* ... */`) are not supported.
+
+### Identifiers
+
+Identifiers match `[A-Za-z_][A-Za-z0-9_]*` and are case-sensitive. Qualified identifiers join segments with `.` (for example `Ctrl.PaymentApi` from an aliased import, or `PaymentApi.issue_refund`).
+
+### Literals
+
+| Kind | Syntax | Notes |
+| :--- | :--- | :--- |
+| Integer | `0`, `42`, `10_000` | Underscores (`_`) inside digit sequences are stripped at lex time. |
+| Float | `0.65`, `1_500.50` | Requires at least one digit before and after `.` so `0.50..0.90` lexes cleanly as `0.50`, `..`, `0.90`. |
+| Boolean | `true`, `false` | Case-sensitive lowercase literals. |
+| String | `"text with \"escapes\""` | Double-quoted single-line string supporting backslash escapes (`\"`, `\\`). |
+| Multi-line string | `"""..."""` | Triple-quoted string used for `directive` prompts and long descriptions; leading and trailing whitespace is trimmed. |
+| Duration | `30s`, `15m`, `4h`, `7d` | Used in `role { sla: ... }`. Units: `s` (seconds), `m` (minutes), `h` (hours), `d` (days). |
+| Set literal | `{}`, `{Manager, SecurityLead}` | Comma-separated expressions enclosed in `{ ... }`. |
+
+### Multi-character and punctuation tokens
+
+The lexer recognizes 11 two-character operator tokens before falling back to single-character symbols:
+
+| Token | Meaning | Where used |
+| :--- | :--- | :--- |
+| `->` | Return type, message target, timeout action, or field rename | `decision ... -> Str`, `emit M(...) -> Target`, `on_timeout -> default_reject`, `map old -> new`, `deny agent(*) -> tool(T)` |
+| `=>` | Rule table arm separator | `when cond => result` |
+| `~>` | Information-flow taint edge | `deny classification(Restricted) ~> external` |
+| `..` | Inclusive range separator | `tunable(0.7, 0.5..0.9)`, `linear(x, 0..100)` |
+| `==` | Equality comparison | Expressions |
+| `!=` | Inequality comparison | Expressions |
+| `<=` | Less than or equal | Expressions |
+| `>=` | Greater than or equal | Expressions |
+| `&&` | Logical AND (short-circuiting) | Expressions |
+| `||` | Logical OR (short-circuiting) | Expressions |
+| `+=` | Set union assignment | `approvals += sig.role` |
+
+Single-character delimiters and operators: `{`, `}`, `(`, `)`, `[`, `]`, `,`, `:`, `.`, `;`, `!`, `=`, `<`, `>`, `+`, `-`, `*`, `|`, `#`.
+
+---
+
+## Reserved words and contextual keywords
+
+`.aorg` uses a recursive-descent parser where some words are strictly reserved in expression or top-level positions, while section/field keywords are contextual inside their parent block. Avoid using any word below as a user-defined identifier (`org`, `actor`, `msg`, field, or variable name) so specs stay unambiguous and highlight cleanly in VS Code.
+
+### Top-level declaration keywords (21)
+
+| Keyword | Introduces | Reference |
+| :--- | :--- | :--- |
+| `actor` | Deterministic state-machine actor (also used inside `migrate`) | [Actors](/language/cognition-and-actors#actors-actor) |
+| `agent` | Capability-jailed System-2 LLM agent | [Agents](/language/cognition-and-actors#agents-agent) |
+| `budget` | Per-correlation cost, token, and latency caps | [Budgets](/language/verification-and-enterprise#budgets-budget) |
+| `decision` | Pure deterministic table, utility, or governance protocol | [Decisions](/language/cognition-and-actors#decisions-decision) |
+| `department` | Inline or file-backed department module with assume-guarantee interface | [Departments](/language/verification-and-enterprise#departments-department) |
+| `enum` | Closed finite set of named symbolic values | [Enums](/language/declarations#enums-enum) |
+| `extern` | Prefix for contract-checked leaf function (`extern fn`) | [Extern functions](/language/declarations#extern-functions-extern-fn) |
+| `fn` | Function keyword in `extern fn` | [Extern functions](/language/declarations#extern-functions-extern-fn) |
+| `import` | Local or remote `.aorg` library import before `org`/`lib` header | [Imports and libraries](/language/declarations#imports-and-libraries-import-lib) |
+| `judge` | System-1 non-generative neural decision head | [Judges](/language/cognition-and-actors#judges-judge) |
+| `learn` | Bounded counterfactual tunable optimization loop | [Learn loops](/language/verification-and-enterprise#learn-loops-learn) |
+| `lib` | Reusable library compilation unit | [Imports and libraries](/language/declarations#imports-and-libraries-import-lib) |
+| `memory` | Compartmentalized named memory store | [Memory](/language/declarations#memory-and-memory-groups-memory-memory-group) |
+| `memory_group` | Named capability bundle granting permissions over memory stores | [Memory](/language/declarations#memory-and-memory-groups-memory-memory-group) |
+| `migrate` | Declarative actor state migration plan (`migrate from "<ver>"`) | [State migration](/language/verification-and-enterprise#state-migration-migrate) |
+| `msg` | Typed message contract | [Messages](/language/declarations#messages-msg) |
+| `org` | Root autonomous organization compilation unit | [Language Index](/language) |
+| `policy` | Static security and information-flow firewall rules | [Policies](/language/declarations#policies-policy) |
+| `role` | Human governance authority with SLA and timeout action | [Roles](/language/declarations#roles-role) |
+| `skill` | Reusable markdown procedure attached to agents | [Skills](/language/declarations#skills-skill) |
+| `tool` | Typed external tool contract with effect class and optional cost | [Tools](/language/declarations#tools-tool) |
+| `verify` | Formal model-checking scenario, bounds, and assertions | [Verification](/language/verification-and-enterprise#verification-verify) |
+| `world` | Stochastic arrival and latency simulation profile | [World simulation](/language/verification-and-enterprise#world-simulation-world) |
+
+### Statement, clause, and expression keywords
+
+| Keyword | Role | Context |
+| :--- | :--- | :--- |
+| `always` | Universal safety modality | `verify { invariant ... : always ... }` |
+| `append` | Post-commit append to a `log` memory store | Actor handler statement |
+| `as` | Optional namespace alias | `import "./lib.aorg" as Alias` |
+| `by` | Selects decision evaluation mode | `decision ... by table(...) \| utility \| protocol(...)` |
+| `call` | Invokes a tool operation (`call T.op(...)` or `let x = call T.op(...)`) | Actor handler statement |
+| `curate` | Post-commit promotion from memory quarantine (requires `curate` grant) | Actor handler statement |
+| `decide` | Evaluates a pure `decision` (`let x = decide D(...)` or `approvers: decide D(...)`) | Actor handler / protocol decision |
+| `deny` | Security firewall rule | `policy` |
+| `drop` | Drops a removed state field | `migrate { actor ... { drop field } }` |
+| `else` | Alternative branch (`else { ... }` or `else if ...`) | Actor handler `if` statement |
+| `emit` | Post-commit message dispatch (`emit M(...) -> Target`) | Actor handler statement |
+| `ensures` | Postcondition predicate checked at verification and runtime | `extern fn` |
+| `escalate` | Escalates to a human `role` | Actor handler, `role` timeout, `budget` `on_exceeded` |
+| `eventually` | Liveness modality | `verify { temporal ... : eventually ... }` |
+| `false` | Boolean false literal | Expressions |
+| `forall` | Quantifier over all instances of an actor | `verify` invariants and temporals |
+| `from` | Allowed sender list, file source, or migration source version | `on m: M from S`, `department D from "..."`, `migrate from "..."` |
+| `if` | Conditional branch | Actor handler statement |
+| `implies` | Logical implication (`a implies b`) | Expressions (lowest precedence) |
+| `in` | Set membership (`x in S`) or quantifier domain (`forall a in Actor`) | Expressions / `verify` |
+| `init` | Initializes a new or transformed state field | `migrate { actor ... { init field = expr } }` |
+| `invariant` | Named safety property | `verify` |
+| `keyed_by` | Declares entity key field on a keyed actor | `actor Name keyed_by(id: Id)` |
+| `let` | Binds a local variable from `judge`, `decide`, `extern`, or `call` | Actor handler statement |
+| `map` | Renames a state field during migration | `migrate { actor ... { map old -> new } }` |
+| `on` | Declares an actor message handler | `actor { on m: Msg from Sender { ... } }` |
+| `on_hash` | Binds a human approval request to a payload hash | `request_approval {Role} on_hash expr` |
+| `on_timeout` | Specifies SLA expiration action | `role { sla: 4h on_timeout -> ... }` |
+| `op` | Declares a typed tool operation signature | `tool` |
+| `reason` | Human-readable escalation reason string | `escalate Role reason "..."` |
+| `request_approval` | Parks execution for human role sign-off | Actor handler statement |
+| `require` | Guard precondition (blocks turn in actor; disqualifies candidate in utility) | Actor handler / `decision ... by utility` |
+| `stash_until` | Defers an out-of-order envelope until predicate holds | Actor handler statement |
+| `subset_of` | Set inclusion (`required subset_of approvals`) | Expressions |
+| `temporal` | Named liveness property | `verify` |
+| `thread_by` | Pins persistent conversation thread key on an agent | `agent Name thread_by(key)` |
+| `true` | Boolean true literal | Expressions |
+| `version` | Semantic version string on `org` or `lib` | `org Name version "1.0.0"` |
+| `when` | Guarded rule row in a decision table | `decision ... by table(...)` |
+| `world_emit` | External world stimulus in verification | `verify` |
+
+### Section and property keywords
+
+| Block | Contextual keywords |
+| :--- | :--- |
+| `tool` | `effect`, `op`, `ops`, `cost_usd` |
+| `memory` | `classification` |
+| `skill` | `source`, `description` |
+| `judge` | `model`, `decision_tier`, `questions`, `noul`, `choice`, `score` |
+| `decision` | `table`, `unique`, `first`, `collect`, `utility`, `maximize`, `linear`, `protocol`, `daci`, `signoff`, `consent`, `quorum_vote`, `approvers`, `vetoers`, `consult` |
+| `role` | `sla`, `on_timeout`, `default_reject`, `escalate` |
+| `actor` | `keyed_by`, `memory_groups`, `state` |
+| `agent` | `thread_by`, `harness`, `model`, `tier`, `max_turns`, `max_tokens`, `private_memory`, `memory_groups`, `tools`, `skills`, `decisions`, `receives`, `emits`, `escalates_to`, `directive` |
+| `policy` | `deny`, `agent`, `tool`, `classification`, `external` |
+| `budget` | `max_usd_per_correlation`, `max_tokens_per_correlation`, `max_latency_ms`, `on_exceeded`, `halt`, `escalate` |
+| `department` | `from`, `exports`, `exports_msgs`, `imports`, `imports_msgs`, `exports_memory`, `exports_memories`, `actors`, `agents`, `assume`, `assumes`, `guarantee`, `guarantees` |
+| `world` | `arrivals`, `seed`, `judge_latency_ms`, `approval_latency_min`, `approval_rate`, `profile`, `uniform`, `normal`, `choice`, `const` |
+| `learn` | `targets`, `evaluator`, `frozen`, `metric`, `step_size`, `require_approval` |
+| `migrate` | `from`, `actor`, `map`, `init`, `drop` |
+| `verify` | `bounds`, `world_emit`, `invariant`, `temporal`, `correlation_cost`, `correlation_tokens` |
+
+### Mode, effect, memory, and classification constants
+
+| Category | Valid identifiers |
+| :--- | :--- |
+| Tool effect classes | `pure`, `read_only`, `sandboxed_mutating`, `external_irreversible` |
+| Memory store kinds | `kv`, `log`, `semantic`, `graph`, `artifact` |
+| Memory permissions | `read`, `append`, `propose`, `write`, `curate` |
+| Data classifications | `Public`, `Internal`, `Confidential`, `Restricted` |
+| Decision hit policies | `unique`, `first`, `collect` |
+| Governance protocols | `daci`, `signoff`, `consent`, `quorum_vote` |
+| Role timeout actions | `default_reject`, `escalate(<Role>)` |
+| Budget breach actions | `halt`, `escalate(<Role>)` |
+
+### Built-in functions
+
+| Function | Where valid | Purpose |
+| :--- | :--- | :--- |
+| `tunable(default, min..max)` | `decision` expressions | Declares a bounded learnable parameter verified over the full continuous interval `[min, max]`. |
+| `is_empty(x)` | Expressions | Returns `true` when set `x` has 0 items or string `x` is null/empty. |
+| `non_empty(x)` | Expressions | Returns `true` when set `x` has 1+ items or string `x` is non-empty. |
+| `linear(expr, min..max)` | `decision ... by utility` | Normalizes `expr` linearly into `[0.0, 1.0]` clamped to `[min, max]`. |
+| `tier("name")` | `agent { harness { model: ... } }` | References a `[models.tiers.<name>]` binding in TOML. |
+| `decision_tier("name")` | `judge { model: ... }` | References a `[judges.decision_tiers.<name>]` binding in TOML. |
+| `frozen("path")` | `learn { evaluator: ... }` | Marks an immutable golden evaluation dataset path (required by `AORG019`). |
+| `noul("prompt")` | `judge { questions { ... } }` | Binary probability question returning `Float` in `[0.0, 1.0]`. |
+| `choice { Opt: "desc" }` | `judge { questions { ... } }` | Multi-class classification question returning `{value, confidence}`. |
+| `score ["L0", "L1", ...]` | `judge { questions { ... } }` | Ordinal rubric question returning `{score, confidence}`. |
+| `uniform(min, max)` | `world { profile ... }` | Continuous or integer uniform distribution. |
+| `normal(mean, std)` | `world { profile ... }` | Gaussian distribution (also used for `judge_latency_ms`). |
+| `choice(v1, v2, ...)` | `world { profile ... }` | Uniform discrete choice over literals. |
+| `const(v)` | `world { profile ... }` | Constant field value. |
+
+---
+
+## Type system
+
+### Built-in scalar and special types
+
+| Type | Runtime representation (.NET / Python) | Default / domain notes |
+| :--- | :--- | :--- |
+| `Id` | `string` / `str` | Entity correlation key used in `keyed_by(field: Id)` and message payloads. |
+| `Hash` | `string` / `str` | Content or payload digest bound to `request_approval ... on_hash <expr>`. |
+| `Str` | `string` / `str` | UTF-8 string. |
+| `Int` | `int` / `int` | Signed 32-bit integer (checked arithmetic for `+` and `-`). |
+| `Float` | `double` / `float` | IEEE-754 double-precision floating-point number. |
+| `Bool` | `bool` / `bool` | `true` or `false`. |
+| `Judgment` | Structured dictionary | Return type of `judge` calls; exposes `status` plus each named question field. |
+| `Role` | `string` / `str` | Declared `role` name (typically used inside `Set<Role>`). |
+
+### Generic and user-defined types
+
+- **`Set<T>`**: Finite unordered set of strings/roles (most commonly `Set<Role>` for tracking approvals and computing required approver sets). Serializes canonically in sorted order (`{RiskLead,SecurityLead}`).
+- **`enum` types**: Any declared `enum Name { V1, V2, ... }` can be used as a field or parameter type and referenced directly by member name (`Low`, `High`).
+- **`List<T>` and `Option<T>`**: Recognized by the type parser for typed tool and message signatures.
+
+### Built-in runtime identifiers
+
+- **`External`**: Reserved virtual target in `emit Msg(...) -> External` (routes message out of the organization to `OnExternalOutput` / `WebhookEgressDispatcher`). Never declare an actor or agent named `External`.
+- **`ApprovalGranted`**: Reserved inbound message delivered by the runtime when a human `role` approves a `request_approval` gate. Payload contains the actor's `keyed_by` field (if keyed), `role` (`Str`), and `payload_hash` (`Hash`).
+- **`result`**: Implicit identifier bound to the return value inside `extern fn ... ensures <expr>`.
+- **`correlation_cost` / `correlation_tokens`**: Built-in global state variables accessible inside unquantified `verify` invariants (`invariant Cap: always correlation_cost <= 2.0`).

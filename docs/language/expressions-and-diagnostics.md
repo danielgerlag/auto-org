@@ -1,0 +1,61 @@
+---
+title: Expressions, Operators & Diagnostics
+description: Complete .aorg expression precedence, built-in evaluation rules, and AORG001-AORG025 static analyzer diagnostic index.
+---
+
+# Expressions, operators, and diagnostic codes
+
+This page specifies the exact expression precedence parsed by `AorgParser.ParseExpr`, runtime evaluation semantics in `ExprEvaluator`, and every static analyzer diagnostic code (`AORG001` through `AORG025`).
+
+---
+
+## Operator precedence and associativity
+
+Listed from **lowest** precedence (binds loosest) to **highest** precedence (binds tightest):
+
+| Level | Operators | Associativity | Operand types | Result type |
+| :---: | :--- | :---: | :--- | :--- |
+| 1 (lowest) | `implies` | Right | `Bool`, `Bool` | `Bool` (`!a \|\| b`) |
+| 2 | `\|\|` | Left | `Bool`, `Bool` | `Bool` (short-circuit) |
+| 3 | `&&` | Left | `Bool`, `Bool` | `Bool` (short-circuit) |
+| 4 | `==`, `!=`, `<`, `<=`, `>`, `>=`, `in`, `subset_of` | Left | Scalars / `Set<T>` | `Bool` |
+| 5 | `+`, `-` | Left | `Int` / `Float` | `Int` (if both `Int`, checked) or `Float` |
+| 6 | `!` | Right (prefix) | `Bool` | `Bool` |
+| 7 | `.` (member access) | Left | Record / `Judgment` / Message | Field value |
+| 8 (highest) | `( ... )`, `{ ... }`, literals, identifiers, calls, `tunable(...)` | Primary | - | Value |
+
+### Equality and set operator semantics
+
+- `==` and `!=`: Compare booleans, numeric values across `Int`/`Float` numerically (`5 == 5.0` is `true`), sets by element equality, and strings/enums by ordinal equality.
+- `in`: `elem in setExpr` returns `true` when `setExpr` is a set containing `elem.ToString()`.
+- `subset_of`: `subSet subset_of superSet` returns `true` when every element of `subSet` is contained in `superSet`.
+- `is_empty(x)` / `non_empty(x)`: Test whether a set has zero (or nonzero) elements, or whether a string is empty (or non-empty).
+- Integer `+` and `-` use checked arithmetic (`OverflowException` on overflow); non-numeric operands to `<`, `<=`, `>`, `>=`, `+`, `-` raise an error.
+
+---
+
+## Static diagnostic code index (`AORG001`-`AORG025`)
+
+All codes below are emitted by `StaticAnalyzer.Analyze` (`src/core/AutoOrg.Core/StaticAnalyzer.cs`) during `aorg verify`, `aorg build`, `aorg diff`, and live in VS Code via `aorg lsp`.
+
+| Code | Severity | Category | Trigger condition | How to fix |
+| :--- | :---: | :--- | :--- | :--- |
+| `AORG001` | ERROR | Policy | An `agent` binds a tool forbidden by `deny agent(*) -> tool(T)`. | Remove `T` from `agent.tools` and route requests through a gating `actor`. |
+| `AORG002` | WARNING | Policy | An `agent` directly binds an `external_irreversible` tool without a policy blocking it. | Interpose a deterministic `actor` gate and add `deny agent(*) -> tool(T)`. |
+| `AORG003` | ERROR | Taint | An `agent` reads memory with a classification blocked by `deny classification(C) ~> external` and emits directly to `External`. | Route the agent's output through a declassifying `actor` or attenuate its `memory_groups`. |
+| `AORG010` | ERROR | Decision | A `first` or `unique` decision table leaves at least one input/tunable combination unmatched. | Add a catch-all `when true => ...` row or cover the counterexample printed in the diagnostic. |
+| `AORG011` | ERROR | Decision | A `unique` decision table has overlapping `when` rows matching the same input/tunable point. | Make conditions mutually exclusive or switch to `by table(first)`. |
+| `AORG012` | ERROR | Two-phase | An `actor` binds a return value (`let r = call T.op(...)`) from an `external_irreversible` tool. | Call `T.op(...)` without `let r =` so it executes in the post-commit durable outbox. |
+| `AORG013` | ERROR | Tooling | An `actor` calls an undeclared operation name on a declared tool. | Declare `op <name>(...)` (or include it in `ops: [...]`) on the `tool`. |
+| `AORG014` | ERROR | Tooling | An `actor` calls a typed tool op with the wrong number of arguments. | Pass the exact parameter count declared on `op <name>(...)`. |
+| `AORG015` | ERROR | Skills | An `agent` references an undeclared skill in `skills: [...]`. | Declare `skill <Name> { source: "..." }` or fix the typo. |
+| `AORG016` | ERROR | Tooling | An `agent` binds an undeclared tool in `tools: [...]`. | Declare `tool <Name> { ... }` or fix the qualified name. |
+| `AORG017` | WARNING | Skills | A resolved skill file contains a suspicious prompt-injection phrase (`ignore previous instructions`, `exfiltrate`, `\| sh`, `\| bash`). | Audit and sanitize the skill markdown before sealing `OrgBundle`. |
+| `AORG018` | ERROR | Learn | A `learn` block has empty `targets` or targets a key that is not a declared `tunable(default, min..max)`. | Reference valid `"<DecisionName>#<idx>"` tunable keys declared in the spec. |
+| `AORG019` | ERROR | Learn | A `learn` evaluator omits `frozen("path")`, uses an empty path, or points to a writable org `memory` store (anti-wireheading). | Set `evaluator: frozen("./eval/golden.jsonl")` pointing to a static dataset file. |
+| `AORG020` | ERROR | Learn | A `learn` block sets `step_size <= 0` or specifies an undeclared `require_approval` role. | Use a positive finite `step_size` and a declared `role` name. |
+| `AORG021` | ERROR | Memory | An `actor` executes `curate <Mem>(...)` without a `curate` permission grant on `<Mem>` in its `memory_groups`. | Grant `<Mem>: read \| curate` in a `memory_group` bound to the actor. |
+| `AORG022` | ERROR | Budget | A `budget` declares no positive cap, a non-positive/non-finite cap, an invalid `on_exceeded` action, or an undeclared escalation role. | Provide at least one positive cap and set `on_exceeded: halt` or `escalate(<DeclaredRole>)`. |
+| `AORG023` | ERROR | Department | A `department` exports/imports an undeclared `msg`, or declares an `assume` tag not guaranteed by any peer department (self-discharge is rejected). | Declare all interface messages and ensure a distinct peer department declares the matching `guarantee`. |
+| `AORG024` | ERROR | Department | A `department` exports an undeclared memory store or exports a `Restricted` memory store across department boundaries. | Keep `Restricted` memory internal to its owning department. |
+| `AORG025` | ERROR | Migration | A `migrate` block has an empty `from` version, references an undeclared actor or state field, duplicates a target field op, or drops a field that still exists in the new actor state. | Align `map`, `init`, and `drop` operations with the exact v1 and v2 actor state declarations. |

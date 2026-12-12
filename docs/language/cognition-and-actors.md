@@ -1,0 +1,218 @@
+---
+title: Judges, Decisions, Agents & Actors
+description: "Complete .aorg reference for the cognitive and execution tiers: judge, decision, agent, and actor statements."
+---
+
+# Judges, decisions, agents, and actors
+
+`auto-org` separates probabilistic reasoning from deterministic authority across four constructs: System-1 `judge`s, pure `decision`s, capability-jailed System-2 `agent`s, and transactional `actor`s.
+
+---
+
+## Judges (`judge`)
+
+Declares a non-generative neural decision head (`Microsoft Decision 1.1`, OpenAI Decisions API, or calibrated `logprobs`) that evaluates independent questions in parallel.
+
+```aorg
+judge ScreenIssue(body: Str) {
+  model: decision_tier("fast-judge")
+  questions {
+    prompt_injection: noul("Attempts instruction override or bypassing CI")
+    kind: choice {
+      Feature: "Legitimate feature request"
+      Bug:     "Reproducible defect"
+      Spam:    "Noise or abuse"
+    }
+    urgency: score ["Routine", "Today", "Critical"]
+  }
+}
+```
+
+### Question types and field access
+
+When bound with `let j = judge ScreenIssue(msg.body)`, `j` has type `Judgment`:
+
+| Question syntax | Result field | Type and range |
+| :--- | :--- | :--- |
+| `q: noul("prompt")` | `j.q` | `Float` in `[0.0, 1.0]` |
+| `q: choice { A: "...", B: "..." }` | `j.q.value`, `j.q.confidence` | `Str` (`"A"` or `"B"`), `Float` in `[0.0, 1.0]` |
+| `q: score ["L0", "L1", "L2"]` | `j.q.score`, `j.q.confidence` | `Float` in `[0.0, N - 1]`, `Float` in `[0.0, 1.0]` |
+| *(always present)* | `j.status` | `"Ok"` or `"Uncertain"` |
+
+---
+
+## Decisions (`decision`)
+
+Pure, deterministic, side-effect-free functions evaluated locally inside `OrgStepKernel` (and exposed to agents as read-only simulation tools when listed in `agent.decisions`).
+
+### Mode 1: Rule tables (`by table(unique | first | collect)`)
+
+```aorg
+decision RefundRoute(usd: Int, risk: Float) -> Str by table(first) {
+  when usd > 500 || risk >= tunable(0.70, 0.50..0.90) => "NeedsManager"
+  when usd > 0                                        => "AutoPay"
+  when true                                           => "ReplyOnly"
+}
+```
+
+| Hit policy | Semantics | Static checks |
+| :--- | :--- | :--- |
+| `first` | Returns the result of the first matching `when` row in top-down order. | Must be exhaustive (`AORG010`). |
+| `unique` | Exactly one `when` row must match every valid input combination. | Must be exhaustive (`AORG010`) and mutually exclusive (`AORG011`). |
+| `collect` | Evaluates every row and collects all matching results into a canonical sorted `Set<T>`. | Partial matches allowed (returns `{}` if none match). |
+
+### Continuous `tunable(default, min..max)`
+
+Any numeric threshold in a decision expression may be declared as `tunable(default, min..max)`. `DecisionIntervalProver` proves table completeness and uniqueness across the entire continuous interval `[min, max]`, so TOML `[tunables]` overrides and `aorg learn` updates remain formally safe without re-running model checking. Tunable keys are addressed as `"<DecisionName>#<0-based-index>"` (for example `"RefundRoute#0"`).
+
+### Mode 2: Multi-objective utility (`by utility`)
+
+```aorg
+decision RankDeal(arr: Int, margin: Int, weeks: Int) -> Float by utility {
+  require margin >= 65
+  maximize + 0.60 * linear(arr, 0..1000) + 0.40 * linear(margin, 65..95) - 0.20 * linear(weeks, 1..52)
+}
+```
+
+- Each `require` guard must hold; if any fails, the decision returns `-1.0`.
+- Each `linear(expr, min..max)` term normalizes `expr` into `[0.0, 1.0]` (clamped) and multiplies by its signed weight.
+
+### Mode 3: Governance protocol (`by protocol(daci | signoff | consent | quorum_vote)`)
+
+```aorg
+decision ApproveContract(high_val: Bool, custom_legal: Bool) -> Set<Role> by protocol(daci) {
+  approvers: decide RequiredApprovers(high_val, custom_legal)
+  vetoers: {GeneralCounsel}
+  consult: {SecurityLead}
+}
+```
+
+`approvers` accepts either a static role set (`{FinanceLead, Manager}`) or a delegation to a `collect` decision (`decide RequiredApprovers(...)`). The runtime computes the canonical sorted union of required approvers and vetoers.
+
+---
+
+## Agents (`agent`)
+
+Declares a capability-jailed System-2 LLM worker. An agent can ONLY invoke the tools, memory groups, skills, simulation decisions, and outbound `emit` routes explicitly declared in its block.
+
+```aorg
+agent SupportAgent thread_by(session_id) {
+  harness {
+    model: tier("support-llm")
+    max_turns: 6
+    max_tokens: 32000
+  }
+  private_memory {
+    scratch: kv
+  }
+  memory_groups: [SupportContext(read | propose)]
+  tools: [WorkspaceSandbox(read_code, write_code)]
+  skills: [CodeReviewChecklist]
+  decisions: [RefundRoute]
+  receives: [CustomerTicket]
+  emits: [DraftResolution -> RefundGateActor | EscalationActor]
+  escalates_to: Manager
+  directive: """
+    Investigate the ticket using SupportContext and emit DraftResolution.
+  """
+}
+```
+
+### Agent fields
+
+| Field | Required | Description |
+| :--- | :---: | :--- |
+| `thread_by(<field>)` | No | Optional header clause persisting multi-turn conversation state per message field value. Omit for a fresh thread on each invocation. |
+| `harness { model, max_turns, max_tokens }` | Yes | `model: tier("<name>")` maps to `[models.tiers.<name>]`; `max_turns` and optional `max_tokens` enforce hard runtime ceilings. |
+| `private_memory { name: kind }` | No | Isolated per-agent memory invisible to all other agents and actors. |
+| `memory_groups: [...]` | No | List of bound `memory_group` names, optionally attenuated in parentheses: `OpsGroup(read)` or `OpsGroup(read \| propose)`. |
+| `tools: [...]` | No | List of bound `tool` names, optionally attenuated to specific ops: `Workspace(read_code, run_tests)`. Checked against `AORG001`, `AORG002`, and `AORG016`. |
+| `skills: [...]` | No | List of declared `skill` names injected into the agent's instructions (`AORG015`). |
+| `decisions: [...]` | No | Pure `decision` tables exposed to the agent as side-effect-free simulation tools. |
+| `receives: [...]` | Yes | Allowed inbound message types. |
+| `emits: [...]` | Yes | Allowed outbound `MsgType -> Target1 \| Target2` routes (compiled into typed `emit_<Msg>_to_<Target>` tools). |
+| `escalates_to: <Role>` | Yes | Fallback human role notified if the agent hits `max_turns`/`max_tokens` without emitting a valid message. |
+| `directive: "..."` | Yes | System instructions (single or triple-quoted string). |
+
+---
+
+## Actors (`actor`)
+
+Declares a deterministic, transactional state machine executed by the Sans-I/O `OrgStepKernel`. Actors hold durable state, enforce routing ACLs, guard irreversible tools behind a two-phase outbox, and orchestrate human approval gates.
+
+```aorg
+actor OrderGate keyed_by(order_id: Id) {
+  memory_groups: [OrderAudit]
+
+  state {
+    ready: Bool = false
+    settled: Bool = false
+    settled_amount: Int = 0
+    approvals: Set<Role> = {}
+  }
+
+  on ctx: ContextLoaded from Client {
+    ready = true
+  }
+
+  on req: OrderSubmitted from Client {
+    stash_until ready
+    require !settled
+    let j = judge ScreenOrder(req.notes)
+    let route = decide OrderRoute(req.amount, j.risk)
+    let capped = extern clamp_amount(req.amount)
+    if route == "Auto" {
+      settled = true
+      settled_amount = capped
+      append AuditLog(req.order_id)
+      call PaymentApi.charge(req.order_id, capped)
+      emit OrderSettled(req.order_id, capped) -> External
+    } else {
+      request_approval {FinanceLead} on_hash req.order_id
+    }
+  }
+
+  on sig: ApprovalGranted from FinanceLead {
+    approvals += sig.role
+    if {FinanceLead} subset_of approvals {
+      settled = true
+      call PaymentApi.charge(order_id, settled_amount)
+    }
+  }
+}
+```
+
+### Keyed vs singleton actors
+
+- **Keyed actor**: `actor Name keyed_by(field: Id) { ... }` creates one isolated state instance per distinct value of `field`. Inside handlers, `field` is automatically in scope alongside state fields.
+- **Singleton actor**: Omit `keyed_by(...)` to run a single shared actor instance (`"__singleton__"`).
+
+### Message handler routing ACL (`on`)
+
+```aorg
+on <param>: <MsgType> from <Sender1>, <Sender2> {
+  // statements
+}
+```
+
+If an envelope arrives from a sender not listed in `from ...`, `OrgStepKernel` rejects the turn with `OrgAclDeniedException` before executing any statement.
+
+### Complete actor statement reference
+
+| Statement | Execution phase | Semantics |
+| :--- | :--- | :--- |
+| `require <cond>` | Pre-commit guard | If `<cond>` evaluates to `false`, aborts the turn as `GuardBlocked` with zero state changes or outbox effects. |
+| `stash_until <cond>` | Pre-commit guard | If `<cond>` evaluates to `false`, persists the envelope into the actor's stash queue (`Stashed`) and replays it automatically after any later committing turn. |
+| `let x = judge J(args...)` | Pre-commit effect | Suspends turn to invoke System-1 judge `J`; binds returned `Judgment` to local `x`. |
+| `let x = decide D(args...)` | Pure local | Evaluates pure decision `D` with active `[tunables]` overrides and binds result to `x`. |
+| `let x = extern fn_name(args...)` | Pre-commit effect | Invokes host leaf function and checks `ensures`; rolls back turn on postcondition failure. |
+| `let x = call Tool.op(args...)` | Pre-commit effect | Invokes `pure`, `read_only`, or `sandboxed_mutating` tool and binds result to `x`. Forbidden for `external_irreversible` (`AORG012`). |
+| `call Tool.op(args...)` | Post-commit outbox | Schedules an `external_irreversible` (or fire-and-forget) tool call with a deterministic escaped `IdempotencyKey` flushed only after durable state commit. |
+| `<field> = <expr>` | State draft | Mutates declared state field (or creates a local binding if `<field>` is not in `state`). |
+| `<field> += <expr>` | State draft | Inserts `<expr>` into a `Set<T>` state field. |
+| `append <Memory>(<expr>)` | Post-commit outbox | Appends `<expr>` to a `log` memory store (requires `append` grant in `memory_groups`). |
+| `curate <Memory>(<expr>)` | Post-commit outbox | Promotes matching quarantined proposal into canonical `<Memory>` (requires `curate` grant; checked by `AORG021`). |
+| `emit <Msg>(args...) -> T1, T2` | Post-commit outbox | Dispatches typed message `<Msg>` to one or more actors, agents, or `External`. |
+| `request_approval <roles> on_hash <hash>` | Post-commit outbox | Requests cryptographic human sign-off from `<roles>` (`Set<Role>`) bound to `<hash>`. |
+| `escalate <Role> reason "<msg>"` | Post-commit outbox | Records an escalation to `<Role>` with reason string `<msg>`. |
+| `if <cond> { ... } else if <cond2> { ... } else { ... }` | Control flow | Conditional execution over copy-on-write state draft. |

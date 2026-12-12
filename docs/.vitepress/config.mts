@@ -82,9 +82,19 @@ export default defineConfig({
         ]
       },
       {
+        text: 'Language',
+        items: [
+          { text: 'Language Reference Index', link: '/language' },
+          { text: 'Lexical Grammar & Reserved Words', link: '/language/lexical-and-keywords' },
+          { text: 'Core Declarations', link: '/language/declarations' },
+          { text: 'Judges, Decisions, Agents & Actors', link: '/language/cognition-and-actors' },
+          { text: 'Verification, Learning & Enterprise', link: '/language/verification-and-enterprise' },
+          { text: 'Expressions & Diagnostics (AORG001-025)', link: '/language/expressions-and-diagnostics' }
+        ]
+      },
+      {
         text: 'Reference',
         items: [
-          { text: 'Language Reference', link: '/language' },
           { text: 'Memory & Bindings', link: '/memory' },
           { text: 'Persistence & Recovery', link: '/persistence' },
           { text: 'OpenTelemetry & Replay', link: '/observability' },
@@ -124,10 +134,21 @@ export default defineConfig({
         ]
       },
       {
+        text: 'Language Reference',
+        collapsed: false,
+        items: [
+          { text: 'Index & Declaration Map', link: '/language' },
+          { text: 'Lexical Grammar & Reserved Words', link: '/language/lexical-and-keywords' },
+          { text: 'Core Declarations', link: '/language/declarations' },
+          { text: 'Judges, Decisions, Agents & Actors', link: '/language/cognition-and-actors' },
+          { text: 'Verification, Learning & Enterprise', link: '/language/verification-and-enterprise' },
+          { text: 'Expressions & Diagnostics', link: '/language/expressions-and-diagnostics' }
+        ]
+      },
+      {
         text: 'Core Concepts',
         collapsed: false,
         items: [
-          { text: 'Language Reference', link: '/language' },
           { text: 'Three-Plane Architecture', link: '/architecture' },
           { text: 'Memory & Bindings', link: '/memory' },
           { text: 'Persistence & Recovery', link: '/persistence' },
