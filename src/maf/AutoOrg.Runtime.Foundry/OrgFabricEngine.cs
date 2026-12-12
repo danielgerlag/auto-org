@@ -182,6 +182,7 @@ public sealed class OrgFabricEngine : IAsyncDisposable
     public OrgBundle ActiveBundle => _bundle;
     public ScopedMemoryBroker Memory { get; }
     public IAgentThreadStore Threads { get; }
+    public IActorStateStore ActorStore { get; }
     public IThreadCompactor? ThreadCompactor { get; set; }
     public event Action<RealtimeOrgSignal>? OnSignal;
     public event Action<ExternalOutputEvent>? OnExternalOutput;
@@ -201,7 +202,8 @@ public sealed class OrgFabricEngine : IAsyncDisposable
         IEnumerable<IOrgToolAdapter> toolAdapters,
         IHumanApprovalHandler approvalHandler,
         IOrgExternDispatcher? externDispatcher = null,
-        TokenCredential? credential = null)
+        TokenCredential? credential = null,
+        IActorStateStore? actorStateStore = null)
     {
         bundle.VerifyIntegrity(proofPolicy);
         _bundle = bundle;
@@ -231,6 +233,7 @@ public sealed class OrgFabricEngine : IAsyncDisposable
         _copilotHost = new CopilotSdkAgentHost(config.CopilotBinding, config.BaseDirectory);
         Memory = new ScopedMemoryBroker(_spec, config.MemoryBindings, config.BaseDirectory, _openAiClient);
         Threads = AgentThreadStoreFactory.Create(config.ThreadBinding, config.BaseDirectory);
+        ActorStore = actorStateStore ?? ActorStateStoreFactory.Create(config.ActorBinding, config.BaseDirectory);
 
         _actors = _spec.Actors.ToDictionary(a => a.Name, StringComparer.Ordinal);
         _agents = _spec.Agents.ToDictionary(a => a.Name, StringComparer.Ordinal);
@@ -240,6 +243,45 @@ public sealed class OrgFabricEngine : IAsyncDisposable
 
         foreach (var actor in _spec.Actors)
             _actorStates[actor.Name] = new ConcurrentDictionary<string, ActorInstanceState>(StringComparer.Ordinal);
+
+        foreach (var entry in ActorStore.LoadAllAsync(_actors).GetAwaiter().GetResult())
+        {
+            if (_actorStates.TryGetValue(entry.ActorName, out var byKey))
+                byKey[entry.Key] = entry.State;
+        }
+    }
+
+    /// <summary>
+    /// Replays any uncommitted post-commit outbox items persisted before a process crash,
+    /// then drains any resulting messages and clears each actor's pending outbox.
+    /// </summary>
+    public async Task<int> RecoverPendingOutboxesAsync(CancellationToken ct = default)
+    {
+        var entries = await ActorStore.LoadAllAsync(_actors, ct).ConfigureAwait(false);
+        int recovered = 0;
+        var corrIdsToDrain = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var entry in entries)
+        {
+            if (entry.PendingOutbox.Count == 0 || !_actors.TryGetValue(entry.ActorName, out var actor)) continue;
+            var lockObj = _actorLocks.GetOrAdd($"{entry.ActorName}::{entry.Key}", _ => new SemaphoreSlim(1, 1));
+            await lockObj.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                _actorStates[entry.ActorName][entry.Key] = entry.State;
+                var corrId = string.IsNullOrEmpty(entry.CorrelationId) ? entry.Key : entry.CorrelationId;
+                await FlushOutboxAsync(corrId, actor, entry.Key, entry.State, entry.PendingOutbox, ct).ConfigureAwait(false);
+                await ActorStore.ClearPendingOutboxAsync(entry.ActorName, entry.Key, entry.State, corrId, ct).ConfigureAwait(false);
+                recovered += entry.PendingOutbox.Count;
+                corrIdsToDrain.Add(corrId);
+            }
+            finally
+            {
+                lockObj.Release();
+            }
+        }
+        foreach (var cid in corrIdsToDrain)
+            await DrainUntilQuiescentAsync(cid, ct).ConfigureAwait(false);
+        return recovered;
     }
 
     public async ValueTask DisposeAsync()
@@ -456,6 +498,7 @@ public sealed class OrgFabricEngine : IAsyncDisposable
 
                 case Stashed stashed:
                     _actorStates[actor.Name][key] = stashed.UpdatedState;
+                    await ActorStore.SaveAsync(actor.Name, key, stashed.UpdatedState, [], corrId, ct);
                     EmitNodeStatus(corrId, actor.Name, "waiting_human", $"stashed {env.MsgType}");
                     RecordFlight(corrId, $"{actor.Name}[{key}]", "ACTOR_STASHED", stashed.Detail, sw.ElapsedMilliseconds);
                     break;
@@ -473,10 +516,14 @@ public sealed class OrgFabricEngine : IAsyncDisposable
                         RecordFlight(corrId, $"Decision:{dt.DecisionName}", "DECISION_EVAL", $"=> {dt.ResultSummary}");
                     }
 
+                    // Phase 2A: persist committed state + pending outbox BEFORE flushing irreversible effects
                     _actorStates[actor.Name][key] = committed.NewState;
+                    await ActorStore.SaveAsync(actor.Name, key, committed.NewState, committed.Outbox, corrId, ct);
                     EmitSignal("actor_state", corrId, new { actorName = actor.Name, key, state = committed.NewState.SnapshotForSerialization() });
 
+                    // Phase 2B: flush post-commit outbox, then clear pending outbox on completion
                     await FlushOutboxAsync(corrId, actor, key, committed.NewState, committed.Outbox, ct);
+                    await ActorStore.ClearPendingOutboxAsync(actor.Name, key, committed.NewState, corrId, ct);
 
                     foreach (var replayEnv in committed.UnstashedToReplay)
                     {

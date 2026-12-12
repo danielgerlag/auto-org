@@ -17,6 +17,7 @@ A single verified `OrgBundle` (`*.orgir.json`) and a declarative `bindings/aorg.
 - **Hard harness ceilings and capability jailing.** Wraps Foundry clients in `OrgHarnessEnforcingChatClient` (enforcing `max_turns` and `max_tokens`) and jails Copilot SDK sessions via `AvailableTools`, fail-closed `OnPermissionRequest`, and `OnPreToolUse` `max_turns` checks.
 - **System-1 `FoundryJudgeDriver`.** Supports both single-pass zero-output-token `Microsoft-Decision-1.1` (`mode = "native_decisions"`) and single-digit calibrated `logprobs` (`mode = "calibrated_logprobs"`).
 - **Plane 2 Roslyn bridge.** Implement the compiler-projected `I*Tool` interface and register it with `TypedContractBridge.AdaptTool<IPaymentApiTool>(impl)`.
+- **Durable actor state and outbox recovery.** Bind `[actors] backend = "json_dir"` (or pass a custom `IActorStateStore`) and call `RecoverPendingOutboxesAsync()` on boot. See [Persistence and crash recovery](/persistence) for the full comparison across MAF, Orleans, and LangGraph.
 
 ### 2. Generic Microsoft Orleans virtual grain (`AutoOrg.Runtime.Orleans`)
 

@@ -5,7 +5,7 @@ description: Private agent memory, shared memory_group compartments, propose qua
 
 # Memory scopes and concrete bindings
 
-Real organizations do not dump every agent into one flat vector database. `auto-org` splits memory along three axes: storage kind, visibility scope, and concrete backend binding.
+Real organizations do not dump every agent into one flat vector database. `auto-org` splits memory along three axes: storage kind, visibility scope, and concrete backend binding. For deterministic actor state, two-phase outbox recovery, and Orleans/LangGraph durability, see [Persistence and crash recovery](/persistence).
 
 ---
 

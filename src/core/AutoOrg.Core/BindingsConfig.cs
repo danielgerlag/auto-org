@@ -12,6 +12,7 @@ public sealed record ModelTierEntry(
 public sealed record DecisionTierEntry(string Deployment, string Mode = "calibrated_logprobs", string Provider = "foundry");
 public sealed record MemoryBindingEntry(string Backend, string? Path = null, string? Deployment = null);
 public sealed record ThreadStoreBindingEntry(string Backend, string? Path = null);
+public sealed record ActorStoreBindingEntry(string Backend, string? Path = null);
 public sealed record CompactionBindingEntry(
     string Strategy = "none",          // "none" | "sliding_window" | "summarize"
     int TriggerTokens = 60_000,
@@ -47,7 +48,8 @@ public sealed record OrgBindingsConfig(
     IReadOnlyDictionary<string, SkillBindingEntry>? Skills = null,
     CopilotBindingEntry? Copilot = null,
     CompactionBindingEntry? ThreadCompaction = null,
-    IReadOnlyDictionary<string, CompactionBindingEntry>? AgentCompactions = null)
+    IReadOnlyDictionary<string, CompactionBindingEntry>? AgentCompactions = null,
+    ActorStoreBindingEntry? Actors = null)
 {
     public IReadOnlyDictionary<string, MemoryBindingEntry> MemoryBindings =>
         Memories ?? new Dictionary<string, MemoryBindingEntry>(StringComparer.Ordinal);
@@ -79,6 +81,7 @@ public static class OrgBindingsLoader
         var skillBindings = new Dictionary<string, SkillBindingEntry>(StringComparer.Ordinal);
         var agentCompactions = new Dictionary<string, CompactionBindingEntry>(StringComparer.Ordinal);
         ThreadStoreBindingEntry? threadBinding = null;
+        ActorStoreBindingEntry? actorBinding = null;
         CompactionBindingEntry? threadCompaction = null;
         CopilotBindingEntry? copilotBinding = null;
         var tunables = new Dictionary<string, double>(StringComparer.Ordinal);
@@ -160,6 +163,16 @@ public static class OrgBindingsLoader
                     Backend: currentProps.GetValueOrDefault("backend", "in_memory"),
                     Path: currentProps.GetValueOrDefault("path"));
             }
+            else if (section == "actors")
+            {
+                var actorBackend = currentProps.GetValueOrDefault("backend", "in_memory").Trim().ToLowerInvariant();
+                if (actorBackend is not ("in_memory" or "json_dir" or "sqlite"))
+                    throw new OrgBindingsValidationException(
+                        $"Invalid actor store backend '{actorBackend}' in [actors]. Expected 'in_memory', 'json_dir', or 'sqlite'.");
+                actorBinding = new ActorStoreBindingEntry(
+                    Backend: actorBackend,
+                    Path: currentProps.GetValueOrDefault("path"));
+            }
             else if (section == "threads.compaction")
             {
                 threadCompaction = ParseCompactionProps(currentProps, section);
@@ -215,7 +228,8 @@ public static class OrgBindingsLoader
         return new OrgBindingsConfig(
             endpoint, modelTiers, decisionTiers, tunables, memoryBindings, threadBinding,
             toolBindings, skillBindings, copilotBinding, threadCompaction,
-            agentCompactions.Count > 0 ? agentCompactions : null);
+            agentCompactions.Count > 0 ? agentCompactions : null,
+            actorBinding);
     }
 
     private static CompactionBindingEntry ParseCompactionProps(Dictionary<string, string> props, string section)

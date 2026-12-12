@@ -1,0 +1,149 @@
+---
+title: Persistence & Crash Recovery
+description: How actor state, two-phase outboxes, agent threads, and organizational memory persist across MAF, Orleans, and LangGraph.
+---
+
+# Persistence and crash recovery
+
+Every `auto-org` deployment manages four distinct kinds of state. Separating them lets you keep `.aorg` specs storage-agnostic and pick the right durability tier per environment in `bindings/aorg.<env>.toml`.
+
+---
+
+## State layers at a glance
+
+| State layer | What lives here | MAF standalone (`.NET 10`) | MAF + Orleans (`.NET 10`) | LangGraph (`Python 3.12`) |
+| :--- | :--- | :--- | :--- | :--- |
+| Deterministic actor state & outbox | Actor fields, processed envelope IDs, stashed envelopes, pending post-commit outbox | `[actors]` (`in_memory` or `json_dir`) or custom `IActorStateStore` | `[PersistentState("orgActor", "AutoOrgStore")]` in Orleans grain storage | `[actors]` (`in_memory`, `json_dir`, or `sqlite`) or custom `ActorStateStore` |
+| Agent conversation threads (`thread_by`) | Serialized multi-turn LLM sessions and compacted history | `[threads]` (`in_memory` or `json_dir`) via `IAgentThreadStore` | Same `IAgentThreadStore` (or custom Azure/DB implementation) | `[threads]` (`in_memory` or `json_dir`) via `ThreadStore` |
+| Shared & private memory (`memory`, `private_memory`) | KV stores, SHA-256 hash-chained logs, content-addressed artifacts, vector embeddings + quarantine | `[memories.*]` via `IMemoryStoreBackend` | Same `IMemoryStoreBackend` | `[memories.*]` via `MemoryBackend` |
+| Human approval pauses & SLA timers | In-flight approval requests and SLA timeouts | In-process `IHumanApprovalHandler` (or `InteractiveApprovalBroker` in `aorg viz`) | Durable Orleans `IRemindable` timers + grain state | LangGraph `interrupt()` persisted via `checkpointer` (`MemorySaver`, `SqliteSaver`, `PostgresSaver`) |
+
+---
+
+## 1. Deterministic actor state and two-phase outbox (`[actors]`)
+
+Every deterministic actor runs inside the pure Sans-I/O kernel (`OrgStepKernel` in .NET, `PythonOrgStepKernel` in Python). Every turn executes in two phases so an actor never fires an irreversible side effect without first recording state:
+
+1. **Phase 1 (Pre-commit).** Evaluate `require` guards, `stash_until`, System-1 `judge` calls, `read_only` tools, and `extern fn` helpers against a cloned draft state. If a guard fails or an exception occurs, the draft is discarded with zero side effects.
+2. **Phase 2A (Durable commit).** Persist the committed actor fields, the envelope's `envelope_id` (for idempotent deduplication), any `stashed` envelopes, and the **pending post-commit outbox** (`InvokeIrreversibleToolOutbox`, `EmitMessageOutbox`, `RequestApprovalOutbox`, `AppendMemoryOutbox`) **before** executing side effects.
+3. **Phase 2B (Outbox flush & clear).** Execute each pending outbox item (passing its deterministic `IdempotencyKey` to `external_irreversible` tools), then clear `PendingOutbox`.
+
+If a process crashes between Phase 2A and Phase 2B, calling recovery on startup replays every uncommitted outbox item safely with the exact same `IdempotencyKey`.
+
+### Standalone MAF (`.NET 10`)
+
+Enable file-backed atomic actor persistence in `bindings/aorg.<env>.toml`:
+
+```toml
+[actors]
+backend = "json_dir"
+path = "../data/actors"
+```
+
+`JsonDirActorStateStore` writes each `<ActorName>/<key>.actor.json` atomically via temp-file plus `File.Move`. On startup, `OrgFabricEngine` hydrates all persisted actor states automatically. Call `RecoverPendingOutboxesAsync()` right after construction to flush any outbox interrupted by a prior crash:
+
+```csharp
+await using var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, foundry, tools, approvalHandler);
+int recovered = await engine.RecoverPendingOutboxesAsync();
+```
+
+For Postgres, SQL Server, Cosmos DB, or Redis in a single-node MAF app without Orleans, implement `IActorStateStore` and pass it into `new OrgFabricEngine(..., actorStateStore: myStore)`.
+
+### MAF + Microsoft Orleans (`.NET 10`)
+
+When you need multi-node scale, single-writer cluster guarantees, and durable human SLA timers, host deterministic actors on `AutoOrg.Runtime.Orleans`.
+
+`OrgActorGrain` is a single generic grain keyed by `"{ActorName}::{EntityKey}"`. It persists `OrleansActorRecord` (`FieldsJson`, `ProcessedEnvelopeIds`, `StashedEnvelopes`, `PendingOutbox`) via `[PersistentState("orgActor", "AutoOrgStore")]`:
+
+```csharp
+siloBuilder
+    .AddAzureTableGrainStorage("AutoOrgStore", opts => { /* or Cosmos / Postgres / ADO.NET */ })
+    .UseAzureTableReminderService(opts => { /* durable SLA timeouts */ });
+```
+
+Because `storage.WriteStateAsync()` runs before `FlushPendingOutboxAsync()`, grain crash recovery replays pending outbox calls automatically and Orleans Reminders fire `on_timeout -> default_reject | escalate` even if the silo restarts while waiting for a human role.
+
+### LangGraph (`Python 3.12`)
+
+`AutoOrgLangGraphEngine` supports three built-in `[actors]` backends with zero extra dependencies (`sqlite` uses Python's stdlib `sqlite3` in WAL mode):
+
+```toml
+[actors]
+backend = "sqlite"     # "in_memory" | "json_dir" | "sqlite"
+path = "../data/actors.db"
+```
+
+On startup, `AutoOrgLangGraphEngine` reloads all saved actor states and dedup sets. Call `recover_pending_outboxes()` to replay any interrupted outbox items, and pass a durable LangGraph `checkpointer` (such as `SqliteSaver` or `PostgresSaver`) so `interrupt()` human approval gates also survive restarts:
+
+```python
+from langgraph.checkpoint.sqlite import SqliteSaver
+from autoorg import AutoOrgLangGraphEngine
+
+with SqliteSaver.from_conn_string("data/checkpoints.db") as checkpointer:
+    engine = AutoOrgLangGraphEngine.from_files(
+        bundle_path="company.orgir.json",
+        bindings_path="bindings/aorg.dev.toml",
+        tools=tools,
+        checkpointer=checkpointer,
+    )
+    engine.recover_pending_outboxes()
+```
+
+---
+
+## 2. Agent conversation threads (`[threads]` and compaction)
+
+Agents marked `thread_by(key_field)` retain multi-turn conversation history across turns and restarts. Bind storage in `bindings/aorg.<env>.toml`:
+
+```toml
+[threads]
+backend = "json_dir"   # "in_memory" | "json_dir"
+path = "../data/threads"
+
+[threads.compaction]
+strategy = "sliding_window"   # "none" | "sliding_window" | "summarize"
+trigger_tokens = 60000
+keep_last_turns = 6
+```
+
+- **MAF Foundry agents** serialize `AgentSession` via `IAgentThreadStore` (`JsonDirAgentThreadStore` writes `<path>/<Agent>/<key>.thread.json`).
+- **MAF Copilot SDK agents** persist their Copilot session ID in `<path>/<Agent>/<key>.session.json` and resume with `ResumeSessionAsync` (with native `InfiniteSessions` compaction).
+- **LangGraph / Deep Agents** persist message history in `JsonDirThreadStore` and compact with `compact_messages` or `SummarizationMiddleware`.
+
+---
+
+## 3. Organizational and private memory (`[memories.*]`)
+
+Shared `memory` stores and per-agent `private_memory` stores are bound independently of actor state:
+
+```toml
+[memories.ProductKnowledge]
+backend = "json_kv"
+path = "../data/product-knowledge.json"
+
+[memories.BrandGuidelines]
+backend = "foundry_embeddings"
+deployment = "text-embedding-3-small"
+path = "../data/brand-guidelines.vectors.json"
+
+[memories.OrgAuditLog]
+backend = "jsonl_hash_log"
+path = "../data/org-audit.jsonl"
+
+[memories."EngineerAgent.dev_notes"]
+backend = "json_kv"
+path = "../data/private/engineer-notes.json"
+```
+
+See [Memory and concrete bindings](/memory) for compartment isolation, `propose` quarantine curation, and `Restricted` taint walls.
+
+---
+
+## Choosing a persistence topology
+
+| Deployment shape | Recommended setup |
+| :--- | :--- |
+| Local dev, CI tests, `aorg viz` | Default `in_memory` actors (or `json_dir`), `json_dir` threads, local `json_kv` / `jsonl_hash_log` memories |
+| Single container / App Service (`.NET` MAF) | `[actors] backend = "json_dir"` (or custom SQL/Cosmos `IActorStateStore`) on mounted volume + `RecoverPendingOutboxesAsync()` on boot |
+| Single container / FastAPI (`Python` LangGraph) | `[actors] backend = "sqlite"` + LangGraph `SqliteSaver` or `PostgresSaver` checkpointer + `recover_pending_outboxes()` on boot |
+| Multi-node `.NET` production cluster | `AutoOrg.Runtime.Orleans` (`OrgActorGrain` + Azure Table/Cosmos/Postgres grain storage + durable Reminders for human SLAs) |

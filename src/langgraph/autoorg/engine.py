@@ -19,6 +19,7 @@ from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 
+from .actor_store import ActorStateStore, create_actor_state_store
 from .bindings import load_bindings, validate_tunables
 from .foundry_drivers import (
     FoundryJudgeDriver,
@@ -51,6 +52,7 @@ class AutoOrgLangGraphEngine:
         on_external_output: Callable[[dict[str, Any]], None] | None = None,
         checkpointer: Any = None,
         compactor: Callable[[str, list[dict[str, Any]], dict[str, Any]], list[dict[str, Any]]] | None = None,
+        actor_store: ActorStateStore | None = None,
     ):
         self.bundle = bundle
         self.ir = bundle["ir"]
@@ -99,6 +101,12 @@ class AutoOrgLangGraphEngine:
         self.external_outputs: list[dict[str, Any]] = []
         self.escalations: list[str] = []
         self.actor_states: dict[str, dict[str, ActorInstanceState]] = {a["name"]: {} for a in self.ir["actors"]}
+        self.actor_store: ActorStateStore = actor_store if actor_store is not None else create_actor_state_store(
+            self.bindings.get("actors"), base_dir
+        )
+        for entry in self.actor_store.load_all():
+            if entry.actor_name in self.actor_states:
+                self.actor_states[entry.actor_name][entry.key] = entry.state
         self._actor_locks: dict[str, threading.Lock] = {}
         self._actor_locks_guard = threading.Lock()
 
@@ -135,6 +143,7 @@ class AutoOrgLangGraphEngine:
         on_external_output: Callable[[dict[str, Any]], None] | None = None,
         checkpointer: Any = None,
         compactor: Callable[[str, list[dict[str, Any]], dict[str, Any]], list[dict[str, Any]]] | None = None,
+        actor_store: ActorStateStore | None = None,
     ) -> AutoOrgLangGraphEngine:
         bundle = json.loads(Path(bundle_path).read_text(encoding="utf-8"))
         return cls(
@@ -146,7 +155,97 @@ class AutoOrgLangGraphEngine:
             on_external_output=on_external_output,
             checkpointer=checkpointer,
             compactor=compactor,
+            actor_store=actor_store,
         )
+
+    def recover_pending_outboxes(self) -> int:
+        """Replay uncommitted post-commit outbox items persisted before a process crash."""
+        recovered = 0
+        for entry in self.actor_store.load_all():
+            if not entry.pending_outbox or entry.actor_name not in self.kernel.actors:
+                continue
+            actor = self.kernel.actors[entry.actor_name]
+            key_field = actor["keyBy"]["name"] if actor.get("keyBy") else None
+            corr_id = entry.correlation_id or entry.key
+            queue: list[dict[str, Any]] = []
+            pending_approvals: list[dict[str, Any]] = []
+            with self._lock_for_actor(entry.actor_name, entry.key):
+                self.actor_states[entry.actor_name][entry.key] = entry.state
+                self._flush_outbox_items(
+                    corr_id, entry.actor_name, actor, entry.key, key_field,
+                    entry.pending_outbox, queue, pending_approvals,
+                )
+                self.actor_store.clear_pending_outbox(entry.actor_name, entry.key, entry.state, corr_id)
+                recovered += len(entry.pending_outbox)
+            if queue or pending_approvals:
+                self._run_graph_with_queue(corr_id, queue, pending_approvals)
+        return recovered
+
+    def _flush_outbox_items(
+        self,
+        corr_id: str,
+        target: str,
+        actor: dict[str, Any],
+        ekey: str,
+        key_field: str | None,
+        outbox: list[dict[str, Any]],
+        queue: list[dict[str, Any]],
+        pending_approvals: list[dict[str, Any]],
+    ) -> None:
+        for ob in outbox:
+            if ob["kind"] == "irreversible_tool":
+                ctx = {"correlation_id": corr_id, "caller_principal": target, "idempotency_key": ob["idempotency_key"]}
+                res = self.tools[ob["tool"]](ob["op"], ctx, ob["args"])
+                self._record_flight(corr_id, f"Tool:{ob['tool']}.{ob['op']}", "OUTBOX_IRREVERSIBLE_CALL", f"idem={ob['idempotency_key']} => {res}")
+            elif ob["kind"] == "append_memory":
+                self.memory.append_direct(target, actor["memoryGroups"], ob["memory"], ob["entry"])
+                self._record_flight(corr_id, f"Memory:{ob['memory']}", "MEMORY_APPEND", ob["entry"])
+            elif ob["kind"] == "emit":
+                queue.append({
+                    "envelope_id": f"lg_act_{corr_id}_{uuid.uuid4().hex[:8]}",
+                    "sender": target,
+                    "target": ob["target"],
+                    "msg_type": ob["msg_type"],
+                    "payload": ob["payload"],
+                })
+            elif ob["kind"] == "escalate":
+                self.escalations.append(f"{ob['role']}:{ekey}:{ob['reason']}")
+                self._record_flight(corr_id, f"Escalate:{ob['role']}", "ESCALATED", ob["reason"])
+            elif ob["kind"] == "request_approval":
+                self._record_flight(corr_id, f"HumanGate:{ob['role']}", "APPROVAL_REQUESTED", f"actor={target}[{ekey}] hash={ob['bound_hash']}")
+                pending_approvals.append({
+                    "correlation_id": corr_id,
+                    "actor": target,
+                    "key": ekey,
+                    "key_field": key_field or "task_id",
+                    "role": ob["role"],
+                    "bound_hash": ob["bound_hash"],
+                })
+
+    def _run_graph_with_queue(
+        self,
+        correlation_id: str,
+        queue: list[dict[str, Any]],
+        pending_approvals: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        config = {"configurable": {"thread_id": correlation_id}}
+        init: _OuterOrgState = {
+            "correlation_id": correlation_id,
+            "queue": queue,
+            "pending_approvals": pending_approvals,
+            "actor_snapshots": {
+                f"{an}::{ak}": self._serialize_actor_state(ast)
+                for an, by_k in self.actor_states.items()
+                for ak, ast in by_k.items()
+            },
+        }
+        result = self._outer_graph.invoke(init, config=config)
+        while "__interrupt__" in result and self.approval_handler is not None:
+            interrupts = result["__interrupt__"]
+            req = interrupts[0].value if hasattr(interrupts[0], "value") else interrupts[0]
+            decision = self.approval_handler(req)
+            result = self._outer_graph.invoke(Command(resume=decision), config=config)
+        return result
 
     def _record_flight(self, corr_id: str, principal: str, kind: str, detail: str) -> None:
         self.flight_log.append({
@@ -288,38 +387,17 @@ class AutoOrgLangGraphEngine:
                             step = sess.resume(step["continuation_id"], val)
 
                         if step["outcome"] == "committed":
+                            # Phase 2A: persist committed state + pending outbox BEFORE flushing effects
                             self.actor_states[target][ekey] = step["state"]
+                            self.actor_store.save(target, ekey, step["state"], list(step["outbox"]), corr_id)
                             actor_snapshots[snap_key] = self._serialize_actor_state(step["state"])
                             self._record_flight(corr_id, f"{target}[{ekey}]", "ACTOR_TURN", f"on {raw['msg_type']} from {raw['sender']}")
-                            for ob in step["outbox"]:
-                                if ob["kind"] == "irreversible_tool":
-                                    ctx = {"correlation_id": corr_id, "caller_principal": target, "idempotency_key": ob["idempotency_key"]}
-                                    res = self.tools[ob["tool"]](ob["op"], ctx, ob["args"])
-                                    self._record_flight(corr_id, f"Tool:{ob['tool']}.{ob['op']}", "OUTBOX_IRREVERSIBLE_CALL", f"idem={ob['idempotency_key']} => {res}")
-                                elif ob["kind"] == "append_memory":
-                                    self.memory.append_direct(target, actor["memoryGroups"], ob["memory"], ob["entry"])
-                                    self._record_flight(corr_id, f"Memory:{ob['memory']}", "MEMORY_APPEND", ob["entry"])
-                                elif ob["kind"] == "emit":
-                                    queue.append({
-                                        "envelope_id": f"lg_act_{corr_id}_{uuid.uuid4().hex[:8]}",
-                                        "sender": target,
-                                        "target": ob["target"],
-                                        "msg_type": ob["msg_type"],
-                                        "payload": ob["payload"],
-                                    })
-                                elif ob["kind"] == "escalate":
-                                    self.escalations.append(f"{ob['role']}:{ekey}:{ob['reason']}")
-                                    self._record_flight(corr_id, f"Escalate:{ob['role']}", "ESCALATED", ob["reason"])
-                                elif ob["kind"] == "request_approval":
-                                    self._record_flight(corr_id, f"HumanGate:{ob['role']}", "APPROVAL_REQUESTED", f"actor={target}[{ekey}] hash={ob['bound_hash']}")
-                                    pending_approvals.append({
-                                        "correlation_id": corr_id,
-                                        "actor": target,
-                                        "key": ekey,
-                                        "key_field": key_field or "task_id",
-                                        "role": ob["role"],
-                                        "bound_hash": ob["bound_hash"],
-                                    })
+                            # Phase 2B: flush outbox, then clear pending outbox on completion
+                            self._flush_outbox_items(
+                                corr_id, target, actor, ekey, key_field,
+                                step["outbox"], queue, pending_approvals,
+                            )
+                            self.actor_store.clear_pending_outbox(target, ekey, step["state"], corr_id)
                             for unstashed in step.get("unstashed", []):
                                 queue.append({
                                     "envelope_id": unstashed.envelope_id,
@@ -332,6 +410,7 @@ class AutoOrgLangGraphEngine:
                                 break
                         elif step["outcome"] == "stashed":
                             self.actor_states[target][ekey] = step["state"]
+                            self.actor_store.save(target, ekey, step["state"], [], corr_id)
                             actor_snapshots[snap_key] = self._serialize_actor_state(step["state"])
                         elif step["outcome"] == "guard_blocked":
                             self._record_flight(corr_id, f"{target}[{ekey}]", "ACTOR_GUARD_BLOCK", f"on {raw['msg_type']}")

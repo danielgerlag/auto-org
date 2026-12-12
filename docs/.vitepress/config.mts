@@ -85,6 +85,7 @@ export default defineConfig({
         items: [
           { text: 'Language Reference', link: '/language' },
           { text: 'Memory & Bindings', link: '/memory' },
+          { text: 'Persistence & Recovery', link: '/persistence' },
           { text: 'Formal Verification', link: '/verification' },
           { text: 'Testing & Simulation', link: '/testing' },
           { text: 'Runtimes Overview', link: '/runtimes' },
@@ -123,6 +124,7 @@ export default defineConfig({
           { text: 'Language Reference', link: '/language' },
           { text: 'Three-Plane Architecture', link: '/architecture' },
           { text: 'Memory & Bindings', link: '/memory' },
+          { text: 'Persistence & Recovery', link: '/persistence' },
           { text: 'Formal Verification', link: '/verification' },
           { text: 'Testing & Simulation', link: '/testing' }
         ]

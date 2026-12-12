@@ -1,3 +1,11 @@
+from .actor_store import (
+    ActorStateStore,
+    InMemoryActorStateStore,
+    JsonDirActorStateStore,
+    PersistedActorEntry,
+    SqliteActorStateStore,
+    create_actor_state_store,
+)
 from .bindings import load_bindings, validate_tunables
 from .engine import AutoOrgLangGraphEngine
 from .foundry_drivers import FoundryJudgeDriver, InMemoryThreadStore, JsonDirThreadStore, LangGraphFoundryAgentRunner
@@ -16,14 +24,17 @@ from .z3_verifier import SmtCheckResult, verify_decision_table_z3
 
 __all__ = [
     "ActorInstanceState",
+    "ActorStateStore",
     "AutoOrgLangGraphEngine",
     "CapabilityStoreProxy",
     "ContentAddressedArtifactBackend",
     "FoundryJudgeDriver",
     "FoundrySemanticMemoryBackend",
     "HashChainedJsonlLogBackend",
+    "InMemoryActorStateStore",
     "InMemoryStoreBackend",
     "InMemoryThreadStore",
+    "JsonDirActorStateStore",
     "JsonDirThreadStore",
     "JsonFileKvMemoryBackend",
     "LangGraphFoundryAgentRunner",
@@ -31,10 +42,13 @@ __all__ = [
     "OrgContractViolationError",
     "OrgEnvelope",
     "OrgSecurityViolationError",
+    "PersistedActorEntry",
     "PythonOrgStepKernel",
     "ScopedMemoryBroker",
     "SmtCheckResult",
+    "SqliteActorStateStore",
     "assert_embedded_graph_safe",
+    "create_actor_state_store",
     "load_bindings",
     "materialize_langgraph_org",
     "validate_tunables",
