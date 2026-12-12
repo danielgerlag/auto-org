@@ -1,0 +1,392 @@
+{
+  "bundleVersion": "1.0",
+  "orgName": "ExternContractGate",
+  "orgVersion": "1.0.0",
+  "contractSha256": "881787512209d5a5b5251f9bce0bc20d2572688c92a8a9315c7c2e46022f9eab",
+  "lawSha256": "967b9b6872dd6d197a41af2f1250376110351bd7fb867c632bc05a9c2264213c",
+  "attestation": {
+    "tier": "dev_bfs",
+    "passed": true,
+    "exploredStates": 7009,
+    "transitionsExplored": 23538,
+    "propertiesProved": [
+      "BoundedRefund"
+    ],
+    "verifierVersion": "aorg/1.0.0"
+  },
+  "ir": {
+    "name": "ExternContractGate",
+    "version": "1.0.0",
+    "enums": [],
+    "messages": [
+      {
+        "name": "RefundRequest",
+        "fields": [
+          {
+            "name": "order_id",
+            "typeName": "Id"
+          },
+          {
+            "name": "captured_usd",
+            "typeName": "Int"
+          },
+          {
+            "name": "days_used",
+            "typeName": "Int"
+          }
+        ]
+      },
+      {
+        "name": "RefundIssued",
+        "fields": [
+          {
+            "name": "order_id",
+            "typeName": "Id"
+          },
+          {
+            "name": "refund_usd",
+            "typeName": "Int"
+          }
+        ]
+      }
+    ],
+    "tools": [
+      {
+        "name": "PaymentApi",
+        "effect": "ExternalIrreversible",
+        "opDecls": [
+          {
+            "name": "issue_refund",
+            "params": [
+              {
+                "name": "order_id",
+                "typeName": "Id"
+              },
+              {
+                "name": "amount_usd",
+                "typeName": "Int"
+              }
+            ],
+            "returnType": "Str"
+          }
+        ],
+        "costUsd": 0
+      }
+    ],
+    "memories": [],
+    "memoryGroups": [],
+    "judges": [],
+    "decisions": [],
+    "roles": [],
+    "actors": [
+      {
+        "name": "RefundDesk",
+        "keyBy": {
+          "name": "order_id",
+          "typeName": "Id"
+        },
+        "stateFields": [
+          {
+            "name": "settled",
+            "typeName": "Bool",
+            "defaultValue": {
+              "$type": "lit",
+              "value": false
+            }
+          },
+          {
+            "name": "captured_usd",
+            "typeName": "Int",
+            "defaultValue": {
+              "$type": "lit",
+              "value": 0
+            }
+          },
+          {
+            "name": "refund_usd",
+            "typeName": "Int",
+            "defaultValue": {
+              "$type": "lit",
+              "value": 0
+            }
+          }
+        ],
+        "memoryGroups": [],
+        "handlers": [
+          {
+            "paramName": "req",
+            "msgType": "RefundRequest",
+            "allowedSources": [
+              "Customer"
+            ],
+            "body": [
+              {
+                "$type": "require",
+                "condition": {
+                  "$type": "unary",
+                  "op": "!",
+                  "operand": {
+                    "$type": "ident",
+                    "name": "settled"
+                  }
+                }
+              },
+              {
+                "$type": "let_extern",
+                "varName": "refund",
+                "externName": "calc_prorated_refund",
+                "args": [
+                  {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "req"
+                    },
+                    "member": "captured_usd"
+                  },
+                  {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "req"
+                    },
+                    "member": "days_used"
+                  }
+                ]
+              },
+              {
+                "$type": "assign",
+                "targetField": "settled",
+                "value": {
+                  "$type": "lit",
+                  "value": true
+                },
+                "setAdd": false
+              },
+              {
+                "$type": "assign",
+                "targetField": "captured_usd",
+                "value": {
+                  "$type": "member",
+                  "target": {
+                    "$type": "ident",
+                    "name": "req"
+                  },
+                  "member": "captured_usd"
+                },
+                "setAdd": false
+              },
+              {
+                "$type": "assign",
+                "targetField": "refund_usd",
+                "value": {
+                  "$type": "ident",
+                  "name": "refund"
+                },
+                "setAdd": false
+              },
+              {
+                "$type": "if",
+                "condition": {
+                  "$type": "binary",
+                  "op": "\u003E",
+                  "left": {
+                    "$type": "ident",
+                    "name": "refund"
+                  },
+                  "right": {
+                    "$type": "lit",
+                    "value": 0
+                  }
+                },
+                "thenBranch": [
+                  {
+                    "$type": "let_call",
+                    "varName": null,
+                    "toolName": "PaymentApi",
+                    "opName": "issue_refund",
+                    "args": [
+                      {
+                        "$type": "member",
+                        "target": {
+                          "$type": "ident",
+                          "name": "req"
+                        },
+                        "member": "order_id"
+                      },
+                      {
+                        "$type": "ident",
+                        "name": "refund"
+                      }
+                    ]
+                  }
+                ],
+                "elseBranch": []
+              },
+              {
+                "$type": "emit",
+                "msgType": "RefundIssued",
+                "args": [
+                  {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "req"
+                    },
+                    "member": "order_id"
+                  },
+                  {
+                    "$type": "ident",
+                    "name": "refund"
+                  }
+                ],
+                "targets": [
+                  "External"
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "agents": [],
+    "policies": [],
+    "verifications": [
+      {
+        "name": "RefundSafety",
+        "bounds": {
+          "Id": [
+            "ORD-1"
+          ],
+          "captured_usd": [
+            100,
+            300
+          ],
+          "days_used": [
+            0,
+            5,
+            30
+          ],
+          "calc_prorated_refund": [
+            0,
+            50,
+            100
+          ],
+          "MaxMailboxes": [
+            3
+          ],
+          "MaxAgentSteps": [
+            1
+          ]
+        },
+        "externalEmits": [
+          {
+            "externalName": "Customer",
+            "msgType": "RefundRequest",
+            "targetActor": "RefundDesk"
+          }
+        ],
+        "invariants": [
+          {
+            "name": "BoundedRefund",
+            "quantifierVar": "r",
+            "targetCollection": "RefundDesk",
+            "predicate": {
+              "$type": "binary",
+              "op": "\u0026\u0026",
+              "left": {
+                "$type": "binary",
+                "op": "\u003E=",
+                "left": {
+                  "$type": "member",
+                  "target": {
+                    "$type": "ident",
+                    "name": "r"
+                  },
+                  "member": "refund_usd"
+                },
+                "right": {
+                  "$type": "lit",
+                  "value": 0
+                }
+              },
+              "right": {
+                "$type": "binary",
+                "op": "\u003C=",
+                "left": {
+                  "$type": "member",
+                  "target": {
+                    "$type": "ident",
+                    "name": "r"
+                  },
+                  "member": "refund_usd"
+                },
+                "right": {
+                  "$type": "member",
+                  "target": {
+                    "$type": "ident",
+                    "name": "r"
+                  },
+                  "member": "captured_usd"
+                }
+              }
+            }
+          }
+        ],
+        "temporals": []
+      }
+    ],
+    "externFns": [
+      {
+        "name": "calc_prorated_refund",
+        "params": [
+          {
+            "name": "captured_usd",
+            "typeName": "Int"
+          },
+          {
+            "name": "days_used",
+            "typeName": "Int"
+          }
+        ],
+        "returnType": "Int",
+        "ensures": {
+          "$type": "binary",
+          "op": "\u0026\u0026",
+          "left": {
+            "$type": "binary",
+            "op": "\u003E=",
+            "left": {
+              "$type": "ident",
+              "name": "result"
+            },
+            "right": {
+              "$type": "lit",
+              "value": 0
+            }
+          },
+          "right": {
+            "$type": "binary",
+            "op": "\u003C=",
+            "left": {
+              "$type": "ident",
+              "name": "result"
+            },
+            "right": {
+              "$type": "ident",
+              "name": "captured_usd"
+            }
+          }
+        }
+      }
+    ],
+    "skills": [],
+    "imports": [],
+    "learnDecls": null,
+    "budgetDecls": null,
+    "domainDecls": null,
+    "worldDecls": null,
+    "migrateDecls": null
+  },
+  "rawSource": "org ExternContractGate version \u00221.0.0\u0022 {\n  msg RefundRequest(order_id: Id, captured_usd: Int, days_used: Int)\n  msg RefundIssued(order_id: Id, refund_usd: Int)\n\n  tool PaymentApi {\n    effect: external_irreversible\n    op issue_refund(order_id: Id, amount_usd: Int) -\u003E Str\n  }\n\n  // Contract-checked host function:\n  // .NET invokes via async IOrgExternDispatcher.InvokeAsync (Task\u003Cobject?\u003E);\n  // Python invokes via sync externs[\u0022calc_prorated_refund\u0022].\n  // If host code violates \u0060ensures\u0060, OrgStepKernel rolls back the turn BEFORE PaymentApi runs!\n  extern fn calc_prorated_refund(captured_usd: Int, days_used: Int) -\u003E Int\n    ensures result \u003E= 0 \u0026\u0026 result \u003C= captured_usd\n\n  actor RefundDesk keyed_by(order_id: Id) {\n    state {\n      settled: Bool = false\n      captured_usd: Int = 0\n      refund_usd: Int = 0\n    }\n\n    on req: RefundRequest from Customer {\n      require !settled\n      let refund = extern calc_prorated_refund(req.captured_usd, req.days_used)\n      settled = true\n      captured_usd = req.captured_usd\n      refund_usd = refund\n      if refund \u003E 0 {\n        call PaymentApi.issue_refund(req.order_id, refund)\n      }\n      emit RefundIssued(req.order_id, refund) -\u003E External\n    }\n  }\n\n  verify RefundSafety {\n    bounds {\n      Id: {\u0022ORD-1\u0022}\n      captured_usd: {100, 300}\n      days_used: {0, 5, 30}\n      calc_prorated_refund: {0, 50, 100}\n      MaxMailboxes: {3}\n      MaxAgentSteps: {1}\n    }\n    world_emit Customer : RefundRequest -\u003E RefundDesk\n    invariant BoundedRefund:\n      always forall r in RefundDesk:\n        r.refund_usd \u003E= 0 \u0026\u0026 r.refund_usd \u003C= r.captured_usd\n  }\n}\n"
+}

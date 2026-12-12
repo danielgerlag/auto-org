@@ -101,16 +101,69 @@ tool ShippingApi {
 
 ## Extern functions (`extern fn`)
 
-Declares a pure host-implemented leaf function with an optional `ensures` postcondition.
+Declares a host-implemented leaf function with an optional `ensures` postcondition:
 
 ```aorg
-extern fn calc_refund(captured: Int, days_used: Int) -> Int
-  ensures result >= 0 && result <= captured
+extern fn calc_prorated_refund(captured_usd: Int, days_used: Int) -> Int
+  ensures result >= 0 && result <= captured_usd
 ```
 
-- Inside `ensures`, `result` refers to the return value and all parameter names are in scope.
-- During verification, `OrgModelChecker` explores candidate return values satisfying `ensures`.
-- At runtime, `OrgStepKernel` evaluates `ensures` after invoking the host function; a violation rolls back the actor's copy-on-write state draft and returns `ContractViolation("ENSURES_VIOLATION")`.
+Called inside an actor handler:
+
+```aorg
+let refund = extern calc_prorated_refund(req.captured_usd, req.days_used)
+```
+
+### Verification and runtime semantics
+
+- **Verification time (`aorg verify`).** The model checker never runs your C# or Python code. Instead, it explores candidate return values that satisfy `ensures` (where `result` binds the return value and all parameters are in scope), proving invariants for any conforming host implementation.
+- **Runtime (`OrgStepKernel`).** The kernel suspends the turn with a pre-commit `InvokeExternFnEffect`, calls your host dispatcher, and evaluates `ensures` on the returned value before resuming. If `ensures` fails, the kernel discards the copy-on-write state draft and returns `ContractViolation("ENSURES_VIOLATION")` with zero state mutated and zero outbox side effects fired.
+- **Bundle hashes.** The signature (name, parameters, return type) is hashed into `contract_sha256`; the `ensures` expression is hashed into `law_sha256`.
+
+### Async I/O and pre-commit rules
+
+| Runtime | Host interface | Async I/O support |
+| :--- | :--- | :--- |
+| `.NET 10` (MAF & Orleans) | `IOrgExternDispatcher.InvokeAsync(...) -> Task<object?>` | Native `async`/`await` supported (awaited before turn commit). |
+| `Python 3.12` (LangGraph) | `externs={"fn_name": Callable[[dict], Any]}` | Synchronous callable inside LangGraph's `dispatch_node` (blocking I/O works; bare `async def` is not awaited). |
+
+Because `extern fn` executes **pre-commit** (before durable actor state or the post-commit outbox is written), a turn that later fails a `require` guard, violates `ensures`, or crashes before commit can be retried. Follow two rules:
+
+1. **Read-only and idempotent only.** Async or sync read-only lookups (exchange rates, pricing tables, policy lookups, parsing, math) are safe. Never perform irreversible mutations inside an `extern fn`.
+2. **Use `tool` when you do not need `ensures`.** Declare `read_only` or `external_irreversible` `tool`s for standard external API calls so they participate in `cost_usd` budget accounting, telemetry spans, declarative TOML/MCP/CLI bindings, and visualizer edges.
+
+### Host wiring snippets
+
+```csharp
+// .NET 10: async read-only lookup behind `extern fn ... ensures`
+sealed class ProrationExternDispatcher : IOrgExternDispatcher
+{
+    public async Task<object?> InvokeAsync(
+        string externName, OrgCallContext ctx,
+        IReadOnlyDictionary<string, object?> args, CancellationToken ct = default)
+    {
+        int captured = Convert.ToInt32(args["captured_usd"]);
+        int daysUsed = Convert.ToInt32(args["days_used"]);
+        await Task.Delay(25, ct); // Simulated async policy/rate lookup
+        return Math.Max(0, captured - daysUsed * 10);
+    }
+}
+```
+
+```python
+# Python 3.12: synchronous callable passed to AutoOrgLangGraphEngine
+def calc_prorated_refund(args: dict) -> int:
+    captured = int(args["captured_usd"])
+    days_used = int(args["days_used"])
+    return max(0, captured - days_used * 10)
+
+engine = AutoOrgLangGraphEngine(
+    bundle, bindings_path,
+    externs={"calc_prorated_refund": calc_prorated_refund},
+)
+```
+
+See the full runnable offline `.NET` and `Python` example in `examples/ExternContractGate/`.
 
 ---
 
