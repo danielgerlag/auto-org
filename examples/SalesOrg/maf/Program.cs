@@ -3,6 +3,10 @@ using AutoOrg.Runtime.Foundry;
 using AutoOrg.Verify;
 using SalesOrg;
 using SalesOrg.Contracts;
+using AutoOrg.Runtime;
+using AutoOrg.Runtime.Maf;
+
+FoundryModelDriver.Register();
 
 var dir = File.Exists(Path.Combine(Directory.GetCurrentDirectory(), "sales-org.aorg"))
     ? Directory.GetCurrentDirectory()
@@ -35,7 +39,7 @@ IOrgToolAdapter[] tools =
     TypedContractBridge.AdaptTool<ILedgerApiTool>(new LedgerApiTool(books))
 ];
 
-var foundry = FoundryRuntimeConfig.FromBindingsFile(Path.Combine(dir, "bindings", "aorg.dev.toml"), spec);
+var foundry = OrgRuntimeConfig.FromBindingsFile(Path.Combine(dir, "bindings", "aorg.dev.toml"), spec);
 var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, foundry, tools, new SalesVpApprovalHandler(), new SalesExterns());
 
 // Seed shared organizational memory

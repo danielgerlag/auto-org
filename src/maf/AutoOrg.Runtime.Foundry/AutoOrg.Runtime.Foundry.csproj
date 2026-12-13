@@ -4,10 +4,10 @@
     <ProjectReference Include="..\..\core\AutoOrg.Core\AutoOrg.Core.csproj" />
     <ProjectReference Include="..\..\core\AutoOrg.Runtime\AutoOrg.Runtime.csproj" />
     <ProjectReference Include="..\..\core\AutoOrg.Verify\AutoOrg.Verify.csproj" />
+    <ProjectReference Include="..\AutoOrg.Runtime.Maf\AutoOrg.Runtime.Maf.csproj" />
   </ItemGroup>
 
   <ItemGroup>
-    <PackageReference Include="AWSSDK.BedrockRuntime" Version="4.1.1.4" />
     <PackageReference Include="Azure.AI.OpenAI" Version="2.9.0-beta.1" />
     <PackageReference Include="Azure.Identity" Version="1.21.0" />
     <PackageReference Include="GitHub.Copilot.SDK" Version="1.0.34" />
@@ -20,7 +20,7 @@
     <TargetFramework>net10.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
-    <Description>Microsoft Agent Framework runtime for auto-org (.aorg) OrgBundles, with Microsoft Foundry, Amazon Bedrock Converse, and GitHub Copilot SDK providers.</Description>
+    <Description>Microsoft Foundry and GitHub Copilot SDK model drivers for auto-org. Does not reference Amazon Bedrock.</Description>
   </PropertyGroup>
 
 </Project>

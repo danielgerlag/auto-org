@@ -12,6 +12,8 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Orleans;
 using Orleans.Hosting;
+using AutoOrg.Runtime;
+using AutoOrg.Runtime.Maf;
 
 namespace AutoOrg.Tests;
 
@@ -284,7 +286,7 @@ public sealed class ActorFeaturesTests
 
         var spyStore = new SpyActorStateStore();
         var barrierTool = new BarrierToolAdapter();
-        var cfg = new FoundryRuntimeConfig("", new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>());
+        var cfg = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>());
         await using var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, cfg, [barrierTool], new AutoApproveHumanHandler(), actorStateStore: spyStore);
 
         // 1. Stateless actor: computes result without actor-store mutations.
@@ -672,7 +674,7 @@ public sealed class ActorFeaturesTests
         var bundle = OrgBundle.Build(spec, longHorizonSpec, new ProofAttestation("dev_bfs", true, rep.ExploredStates, rep.TransitionsExplored, ["NonNeg"], "test"));
 
         var fakeTime = new ManualTimeProvider();
-        var cfg = new FoundryRuntimeConfig("", new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>());
+        var cfg = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>());
         await using (var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, cfg, [], new AutoApproveHumanHandler(), timeProvider: fakeTime))
         {
             await engine.SubmitExternalAsync("H1", "Gateway", "Watch", "Arm", new Dictionary<string, object?> { ["id"] = "H1" }, "e-arm");
@@ -729,8 +731,8 @@ public sealed class ActorFeaturesTests
             var s2 = AorgParser.Parse(shortRemSpec);
             var r2 = OrgModelChecker.Verify(s2, s2.Verifications[0]);
             var b2 = OrgBundle.Build(s2, shortRemSpec, new ProofAttestation("dev_bfs", true, r2.ExploredStates, r2.TransitionsExplored, ["NonNeg"], "test"));
-            var dirCfg = new FoundryRuntimeConfig(
-                "", new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>(),
+            var dirCfg = new OrgRuntimeConfig(
+                new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>(),
                 BaseDirectory: tmpDir,
                 ActorBinding: new ActorStoreBindingEntry("json_dir", "actors"));
 

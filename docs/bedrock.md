@@ -22,7 +22,7 @@ region = "us-east-1"          # or "${AWS_REGION}". Falls back to AWS_REGION, AW
 [models.tiers.writer]
 provider = "bedrock"
 protocol = "converse"         # default when provider is bedrock
-deployment = "us.anthropic.claude-sonnet-4-5-20250929-v1:0"  # model id or inference profile id
+deployment = "us.amazon.nova-lite-v1:0"   # model id or inference profile id
 
 [judges.decision_tiers.risk]
 provider = "bedrock"
@@ -30,7 +30,11 @@ deployment = "us.amazon.nova-lite-v1:0"
 mode = "constrained_token"    # default when provider is bedrock
 ```
 
-`deployment` is the same key Foundry uses for a deployment name. For Bedrock it is the model id or the inference profile id (including cross-region profiles such as `us.anthropic...` and application inference profiles).
+`deployment` is the same key Foundry uses for a deployment name. For Bedrock it is the model id or the inference profile id (including cross-region profiles such as `us.amazon.nova-lite-v1:0` and application inference profiles).
+
+Amazon Nova (`amazon.nova-lite-v1:0`, `amazon.nova-micro-v1:0`, `amazon.nova-pro-v1:0`, and the `us.` / `eu.` inference profiles) can be invoked as soon as the model is enabled. Anthropic Claude requires the one-time use-case form in the Bedrock console before `InvokeModel` succeeds. Dated Claude ids such as `anthropic.claude-sonnet-4-5-20250929-v1:0` are rejected as Legacy; pick a current inference profile from the console instead of copying an old id.
+
+A judge call that fails (legacy model id, missing IAM permission, use-case form not submitted) returns `status = "Uncertain"` with each question's normal shape (`choice` / `score` dictionaries, not a bare `0.5`). The driver logs the Bedrock exception to stderr (`[autoorg.bedrock]`) and to the `autoorg.bedrock` logger, and the same text is included in the judge flight summary.
 
 Per-call output is capped at 4096 tokens unless the harness passes a smaller `max_tokens` remainder. That cap is the Converse `maxTokens` field Claude requires. The `.aorg` `max_tokens` budget is still enforced across the whole turn.
 
@@ -56,7 +60,7 @@ Choice options and score levels must fit a single digit (at most 10).
 [models.tiers.builder]
 provider = "deepagents"
 backend_provider = "bedrock"
-deployment = "us.anthropic.claude-sonnet-4-5-20250929-v1:0"
+deployment = "us.amazon.nova-pro-v1:0"
 ```
 
 ```bash
@@ -134,7 +138,7 @@ Provider, model id, and region live in the bindings file. They are not part of `
 
 ## Packages
 
-The .NET client is `AmazonBedrockRuntimeClient` in `AutoOrg.Runtime.Foundry` (`AWSSDK.BedrockRuntime`). `aorg-server` picks it up from `[bedrock]` plus `provider = "bedrock"` in the bindings you pass to `--bindings`. Python imports boto3 only when a tier or judge uses Bedrock.
+The .NET driver is the `AutoOrg.Runtime.Bedrock` package (`AWSSDK.BedrockRuntime`). It does not reference `AutoOrg.Runtime.Foundry`. The MAF host (`AutoOrg.Runtime.Maf`) only sees `IOrgModelDriver`. `aorg-server` calls `FoundryModelDriver.Register()` and `BedrockModelDriver.Register()`; a Bedrock-only host registers Bedrock alone. `[foundry]` and `[bedrock]` are opaque provider sections on `OrgRuntimeConfig`. Python imports boto3 only when a tier or judge uses Bedrock, and `resolve_model_provider` (in `autoorg-core`) decides which vendor serves a tier: omitted `provider` is Foundry, and `deepagents` uses `backend_provider`.
 
 ```bash
 pip install 'autoorg-langgraph[bedrock]'

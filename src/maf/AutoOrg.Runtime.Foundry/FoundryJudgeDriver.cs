@@ -3,26 +3,21 @@ using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
 using AutoOrg.Core;
+using AutoOrg.Runtime;
 using Azure.Core;
 using Azure.Identity;
+using AutoOrg.Runtime.Maf;
 
 namespace AutoOrg.Runtime.Foundry;
 
-public sealed record JudgeExecutionResult(
-    Dictionary<string, object?> JudgmentValue,
-    long LatencyMs,
-    int InputTokens,
-    int OutputTokens,
-    string RawTelemetrySummary);
-
 public sealed class FoundryJudgeDriver
 {
-    private readonly FoundryRuntimeConfig _config;
+    private readonly OrgRuntimeConfig _config;
     private readonly HttpClient _http;
     private TokenCredential? _credential;
     private AccessToken _cachedToken;
 
-    public FoundryJudgeDriver(FoundryRuntimeConfig config, TokenCredential? credential = null, HttpClient? httpClient = null)
+    public FoundryJudgeDriver(OrgRuntimeConfig config, TokenCredential? credential = null, HttpClient? httpClient = null)
     {
         _config = config;
         _credential = credential;
@@ -30,6 +25,10 @@ public sealed class FoundryJudgeDriver
     }
 
     private TokenCredential Credential => _credential ??= new DefaultAzureCredential();
+
+    private string Endpoint() =>
+        _config.ProviderValue("foundry", "endpoint")
+        ?? throw new InvalidOperationException("A Foundry judge requires [foundry].endpoint.");
 
     private async ValueTask<string> GetTokenAsync(CancellationToken ct)
     {
@@ -101,7 +100,7 @@ public sealed class FoundryJudgeDriver
             };
         }
 
-        var url = $"{_config.Endpoint.TrimEnd('/')}/models/decisions";
+        var url = $"{Endpoint().TrimEnd('/')}/models/decisions";
         var reqObj = new { model = binding.Deployment, state = evidenceText, questions = questionsPayload };
         using var req = new HttpRequestMessage(HttpMethod.Post, url)
         {
@@ -197,7 +196,7 @@ public sealed class FoundryJudgeDriver
                 throw new NotSupportedException($"Unsupported question type: {question.GetType().Name}");
         }
 
-        var url = $"{_config.Endpoint.TrimEnd('/')}/openai/v1/chat/completions";
+        var url = $"{Endpoint().TrimEnd('/')}/openai/v1/chat/completions";
         var reqObj = new
         {
             model = binding.Deployment,

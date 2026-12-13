@@ -4,6 +4,10 @@ using AutoOrg.Runtime.Foundry;
 using AutoOrg.Verify;
 using MiniSoftwareFactory;
 using MiniSoftwareFactory.Contracts;
+using AutoOrg.Runtime;
+using AutoOrg.Runtime.Maf;
+
+FoundryModelDriver.Register();
 
 Console.WriteLine("================================================================================");
 Console.WriteLine("  auto-org PoC — Live Experiment on Microsoft Foundry");
@@ -94,7 +98,7 @@ Console.WriteLine("\n[PHASE 2] Live Foundry Execution");
 var sandboxRoot = Path.Combine(Path.GetTempPath(), "auto-org-poc-sandboxes-" + Guid.NewGuid().ToString("N")[..6]);
 var workspaces = new DotNetWorkspaceManager(sandboxRoot);
 
-var foundryConfig = FoundryRuntimeConfig.FromBindingsFile(Path.Combine(exampleDir, "bindings", "aorg.dev.toml"), spec);
+var foundryConfig = OrgRuntimeConfig.FromBindingsFile(Path.Combine(exampleDir, "bindings", "aorg.dev.toml"), spec);
 
 IOrgToolAdapter[] typedAdapters =
 [

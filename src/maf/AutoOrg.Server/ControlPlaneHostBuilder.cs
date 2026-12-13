@@ -11,6 +11,8 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using AutoOrg.Runtime;
+using AutoOrg.Runtime.Maf;
 
 namespace AutoOrg.Server;
 
@@ -32,7 +34,7 @@ public static class ControlPlaneHostBuilder
         public string Status { get; set; } = "active";
         public required OrgDeploymentRecord Record { get; set; }
         public required OrgFabricEngine Engine { get; init; }
-        public required FoundryRuntimeConfig Config { get; init; }
+        public required OrgRuntimeConfig Config { get; init; }
         public required InteractiveApprovalBroker ApprovalBroker { get; init; }
         public WebhookHumanApprovalBroker? WebhookBroker { get; init; }
         public SignedApprovalVerifier? ApprovalVerifier { get; init; }
@@ -115,10 +117,10 @@ public static class ControlPlaneHostBuilder
 
             var cfg = parsedBindings is not null
                 ? ToFoundryConfig(parsedBindings, bundle.Spec, baseBindingsDir)
-                : new FoundryRuntimeConfig(
-                    Endpoint: Environment.GetEnvironmentVariable("FOUNDRY_ENDPOINT") ?? "",
+                : new OrgRuntimeConfig(
                     ModelTiers: new Dictionary<string, ModelTierBinding>(StringComparer.Ordinal),
                     DecisionTiers: new Dictionary<string, DecisionTierBinding>(StringComparer.Ordinal),
+                    Providers: OrgRuntimeConfig.Section("foundry", ("endpoint", Environment.GetEnvironmentVariable("FOUNDRY_ENDPOINT") ?? "")),
                     BaseDirectory: baseBindingsDir);
 
             var tools = DeclarativeToolFactory.CreateFromBindings(cfg).ToList();
@@ -957,8 +959,8 @@ public static class ControlPlaneHostBuilder
         }
     }
 
-    private static FoundryRuntimeConfig ToFoundryConfig(OrgBindingsConfig parsed, OrgSpec spec, string? baseDir)
-        => FoundryRuntimeConfig.FromParsed(parsed, spec, baseDir);
+    private static OrgRuntimeConfig ToFoundryConfig(OrgBindingsConfig parsed, OrgSpec spec, string? baseDir)
+        => OrgRuntimeConfig.FromParsed(parsed, spec, baseDir);
 
     private const string MultiOrgDashboardHtml = """
         <!doctype html>

@@ -1,7 +1,9 @@
 using System.Diagnostics;
 using AutoOrg.Core;
+using AutoOrg.Runtime;
+using AutoOrg.Runtime.Maf;
 
-namespace AutoOrg.Runtime.Foundry;
+namespace AutoOrg.Runtime.Bedrock;
 
 /// <summary>
 /// System-1 judge over Bedrock Converse. Asks for a single digit and reads that token.
@@ -11,10 +13,10 @@ namespace AutoOrg.Runtime.Foundry;
 /// </summary>
 public sealed class BedrockJudgeDriver
 {
-    private readonly FoundryRuntimeConfig _config;
+    private readonly OrgRuntimeConfig _config;
     private readonly IBedrockConverseClient _client;
 
-    public BedrockJudgeDriver(FoundryRuntimeConfig config, IBedrockConverseClient client)
+    public BedrockJudgeDriver(OrgRuntimeConfig config, IBedrockConverseClient client)
     {
         _config = config;
         _client = client ?? throw new ArgumentNullException(nameof(client));
@@ -30,7 +32,8 @@ public sealed class BedrockJudgeDriver
             throw new InvalidOperationException($"Missing DecisionTier binding for '{judge.DecisionTier}'.");
         if (!BedrockProviders.IsBedrock(binding.Provider))
             throw new InvalidOperationException($"Decision tier '{judge.DecisionTier}' is not a Bedrock tier.");
-        if (!string.Equals(binding.Mode, BedrockProviders.JudgeMode, StringComparison.OrdinalIgnoreCase))
+        var mode = string.IsNullOrWhiteSpace(binding.Mode) ? BedrockProviders.JudgeMode : binding.Mode;
+        if (!string.Equals(mode, BedrockProviders.JudgeMode, StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException(
                 $"Decision tier '{judge.DecisionTier}' uses provider 'bedrock', which only supports mode '{BedrockProviders.JudgeMode}' (got '{binding.Mode}').");
         if (string.IsNullOrWhiteSpace(binding.Deployment))
@@ -79,11 +82,14 @@ public sealed class BedrockJudgeDriver
         }
         catch (BedrockConverseException ex) when (ex.ContentFiltered)
         {
+            LogJudgeFailure(question.Name, ex);
             return FailClosed(question, "guardrail", 0, 0);
         }
-        catch (BedrockConverseException ex)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            return new SingleQuestionResult(question.Name, 0.5, 0, 0, $"{question.Name}=ERR({ex.Code})", true);
+            LogJudgeFailure(question.Name, ex);
+            var code = ex is BedrockConverseException bedrock ? bedrock.Code : ex.GetType().Name;
+            return Uncertain(question, $"{question.Name}=ERR({code}): {OneLine(ex)}", 0, 0);
         }
 
         if (BedrockProviders.IsBlockedStop(response.StopReason))
@@ -91,7 +97,7 @@ public sealed class BedrockJudgeDriver
 
         var digit = FirstLabel(response.Text, labels);
         if (digit is null)
-            return new SingleQuestionResult(question.Name, 0.5, response.InputTokens, response.OutputTokens, $"{question.Name}=UNPARSED", true);
+            return Uncertain(question, $"{question.Name}=UNPARSED", response.InputTokens, response.OutputTokens);
 
         return question switch
         {
@@ -167,6 +173,44 @@ public sealed class BedrockJudgeDriver
         };
         return new SingleQuestionResult(question.Name, value, response.InputTokens, response.OutputTokens, $"{question.Name}(score)={index:F2}[conf=1.000][constrained_token]", false);
     }
+
+    internal static Action<string> WriteError { get; set; } = static line => Console.Error.WriteLine(line);
+
+    private static void LogJudgeFailure(string question, Exception ex)
+    {
+        var inner = ex.InnerException;
+        var detail = inner is null
+            ? ex.Message
+            : $"{ex.Message} | {inner.GetType().Name}: {inner.Message}";
+        var code = ex is BedrockConverseException bedrock ? bedrock.Code : ex.GetType().Name;
+        WriteError($"[autoorg.bedrock] judge '{question}' failed: {code}: {detail}");
+        Activity.Current?.AddException(ex);
+    }
+
+    private static string OneLine(Exception ex)
+    {
+        var text = ex.InnerException?.Message;
+        if (string.IsNullOrWhiteSpace(text)) text = ex.Message;
+        text = text.Replace('\n', ' ').Replace('\r', ' ').Trim();
+        return text.Length <= 240 ? text : text[..240];
+    }
+
+    private static SingleQuestionResult Uncertain(JudgeQuestion question, string summary, int inputTokens, int outputTokens) => question switch
+    {
+        ChoiceQuestion cq => new SingleQuestionResult(
+            cq.Name,
+            new Dictionary<string, object?>(StringComparer.Ordinal)
+            {
+                ["value"] = cq.Options.Keys.FirstOrDefault() ?? "",
+                ["confidence"] = 0.0
+            },
+            inputTokens, outputTokens, summary, true),
+        ScoreQuestion sq => new SingleQuestionResult(
+            sq.Name,
+            new Dictionary<string, object?>(StringComparer.Ordinal) { ["score"] = 0.0, ["confidence"] = 0.0 },
+            inputTokens, outputTokens, summary, true),
+        _ => new SingleQuestionResult(question.Name, 0.5, inputTokens, outputTokens, summary, true)
+    };
 
     private static SingleQuestionResult FailClosed(JudgeQuestion question, string reason, int inputTokens, int outputTokens) => question switch
     {

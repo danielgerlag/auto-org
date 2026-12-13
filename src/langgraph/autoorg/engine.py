@@ -51,6 +51,7 @@ from .bedrock_drivers import (
     create_bedrock_runtime_client,
     require_bedrock_region,
     resolve_bedrock_settings,
+    validate_bedrock_bindings,
 )
 from .foundry_drivers import (
     FoundryJudgeDriver,
@@ -97,6 +98,7 @@ class AutoOrgLangGraphEngine:
         self.bedrock_settings = resolve_bedrock_settings(self.bindings)
         self.bedrock_client: BedrockConverseClient | None = None
         if bindings_use_bedrock(self.bindings):
+            validate_bedrock_bindings(self.bindings)
             require_bedrock_region(self.bedrock_settings)
         if bindings_need_converse_client(self.bindings):
             self.bedrock_client = BedrockConverseClient(

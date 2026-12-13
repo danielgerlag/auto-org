@@ -3,7 +3,7 @@ using System.Text;
 using System.Text.Json;
 using Microsoft.Extensions.AI;
 
-namespace AutoOrg.Runtime.Foundry;
+namespace AutoOrg.Runtime.Bedrock;
 
 public static class BedrockProviders
 {
@@ -16,8 +16,8 @@ public static class BedrockProviders
         => string.Equals(provider, Name, StringComparison.OrdinalIgnoreCase);
 
     public static bool IsConverseProtocol(string? protocol)
-        => string.Equals(protocol, Protocol, StringComparison.OrdinalIgnoreCase)
-           || string.Equals(protocol, "chat_completions", StringComparison.OrdinalIgnoreCase);
+        => string.IsNullOrWhiteSpace(protocol)
+           || string.Equals(protocol, Protocol, StringComparison.OrdinalIgnoreCase);
 
     public static bool IsBlockedStop(string? stopReason)
     {
@@ -347,12 +347,12 @@ public sealed class BedrockConverseChatClient : IChatClient
         {
             using var doc = JsonDocument.Parse(json);
             if (doc.RootElement.ValueKind != JsonValueKind.Object)
-                return new Dictionary<string, object?>(StringComparer.Ordinal);
+                throw new InvalidOperationException("Bedrock tool arguments must be a JSON object.");
             return FromArgumentMap(JsonToDictionary(doc.RootElement));
         }
-        catch (JsonException)
+        catch (JsonException ex)
         {
-            return new Dictionary<string, object?>(StringComparer.Ordinal);
+            throw new InvalidOperationException("Truncated or malformed Bedrock tool arguments.", ex);
         }
     }
 
@@ -364,16 +364,22 @@ public sealed class BedrockConverseChatClient : IChatClient
         return map;
     }
 
-    internal static object? JsonToPlain(JsonElement element) => element.ValueKind switch
+    public static object? JsonToPlain(JsonElement element) => element.ValueKind switch
     {
         JsonValueKind.Object => element.EnumerateObject().ToDictionary(p => p.Name, p => JsonToPlain(p.Value), StringComparer.Ordinal),
         JsonValueKind.Array => element.EnumerateArray().Select(JsonToPlain).ToList(),
         JsonValueKind.String => element.GetString(),
-        JsonValueKind.Number => element.TryGetInt64(out var n) ? n : element.GetDouble(),
+        JsonValueKind.Number => BoxNumber(element),
         JsonValueKind.True => true,
         JsonValueKind.False => false,
         _ => null
     };
+
+    private static object BoxNumber(JsonElement element)
+    {
+        if (element.TryGetInt64(out var n)) return n;
+        return element.GetDouble();
+    }
 
     private static Dictionary<string, object?> FromArgumentMap(IDictionary<string, object?>? arguments)
     {

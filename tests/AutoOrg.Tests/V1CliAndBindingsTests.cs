@@ -39,7 +39,7 @@ public class V1CliAndBindingsTests
             """;
 
         var cfg = OrgBindingsLoader.Parse(validToml);
-        Assert.Equal("https://example-foundry.cognitiveservices.azure.com", cfg.Endpoint);
+        Assert.Equal("https://example-foundry.cognitiveservices.azure.com", cfg.ProviderValue("foundry", "endpoint"));
         Assert.Equal("responses", cfg.ModelTiers["coding-frontier"].Protocol);
         Assert.Equal("native_decisions", cfg.DecisionTiers["fast-judge"].Mode);
         OrgBindingsLoader.ValidateAgainstSpec(cfg, spec); // passes (0.72 in [0.50..0.85])
@@ -60,7 +60,7 @@ public class V1CliAndBindingsTests
             var bFile = Path.Combine(subDir, "aorg.dev.toml");
             File.WriteAllText(bFile, "[foundry]\nendpoint = \"${AUTOORG_TEST_EP}\"\n");
             var loaded = OrgBindingsLoader.LoadFile(bFile);
-            Assert.Equal("https://dotenv-resolved.example.com", loaded.Endpoint);
+            Assert.Equal("https://dotenv-resolved.example.com", loaded.ProviderValue("foundry", "endpoint"));
         }
         finally
         {

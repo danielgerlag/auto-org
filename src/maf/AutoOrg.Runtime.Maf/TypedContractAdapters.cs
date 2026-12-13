@@ -3,7 +3,11 @@ using System.Text.Json;
 using AutoOrg.Core;
 using Microsoft.Extensions.AI;
 
-namespace AutoOrg.Runtime.Foundry;
+using AutoOrg.Runtime;
+using AutoOrg.Runtime.Foundry;
+using AutoOrg.Runtime.Maf;
+
+namespace AutoOrg.Runtime.Maf;
 
 /// <summary>
 /// Attenuated capability handle passed to Plane 3 `external_impl` custom agents.

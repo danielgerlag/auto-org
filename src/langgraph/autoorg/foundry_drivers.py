@@ -837,9 +837,10 @@ class LangGraphFoundryAgentRunner:
         def _make_summarizer() -> Callable[[str, int], str] | None:
             sum_tier_name = (compaction_policy or {}).get("summarizer_tier")
             sum_cfg = self._model_tiers.get(sum_tier_name) if sum_tier_name else tier_cfg
-            effective = sum_cfg or tier_cfg
+            effective = sum_cfg if sum_cfg is not None else tier_cfg
             sum_dep = effective.get("deployment", deployment)
-            sum_provider = str(effective.get("provider") or provider_kind).lower()
+            from autoorg_core.bindings import resolve_model_provider
+            sum_provider = resolve_model_provider(effective)
             if sum_provider == "bedrock":
                 if self._bedrock is None:
                     return None

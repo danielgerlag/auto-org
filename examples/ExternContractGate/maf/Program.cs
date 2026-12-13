@@ -1,6 +1,10 @@
 using AutoOrg.Core;
 using AutoOrg.Runtime.Foundry;
 using AutoOrg.Verify;
+using AutoOrg.Runtime;
+using AutoOrg.Runtime.Maf;
+
+FoundryModelDriver.Register();
 
 // Locate repo-relative spec & bindings (100% offline, zero LLM credentials required)
 var exampleDir = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", ".."));
@@ -15,7 +19,7 @@ if (!proof.Passed)
 
 var bundle = OrgBundle.Build(spec, specSource, new ProofAttestation(
     "dev_bfs", true, proof.ExploredStates, proof.TransitionsExplored, ["BoundedRefund"], "demo"));
-var config = FoundryRuntimeConfig.FromBindingsFile(bindingsPath, spec);
+var config = OrgRuntimeConfig.FromBindingsFile(bindingsPath, spec);
 
 var paymentTool = new RecordingPaymentApi();
 var externDispatcher = new AsyncPricingExternDispatcher();

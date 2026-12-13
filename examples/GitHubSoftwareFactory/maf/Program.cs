@@ -5,6 +5,8 @@ using AutoOrg.Verify;
 using GitHubSoftwareFactory;
 using GitHubSoftwareFactory.Contracts;
 
+FoundryModelDriver.Register();
+
 var dir = File.Exists(Path.Combine(Directory.GetCurrentDirectory(), "github-factory.aorg"))
     ? Directory.GetCurrentDirectory()
     : File.Exists(Path.Combine(Directory.GetCurrentDirectory(), "..", "github-factory.aorg"))
@@ -35,6 +37,8 @@ Console.WriteLine($"Verified `{spec.Name}` ({proof.ExploredStates} states, {proo
 
 // 2. Wire Plane 3 MAF Tool Adapters (implementing Roslyn Plane 2 `I*Tool` interfaces!)
 using var clonePool = new RepoClonePool(repoSlug, "maf");
+using AutoOrg.Runtime;
+using AutoOrg.Runtime.Maf;
 var ghApi = new GitHubApiToolAdapter(clonePool);
 IOrgToolAdapter[] tools =
 [
@@ -43,7 +47,7 @@ IOrgToolAdapter[] tools =
     TypedContractBridge.AdaptTool<IGitHubApiTool>(ghApi)
 ];
 
-var foundry = FoundryRuntimeConfig.FromBindingsFile(bindingsFile, spec);
+var foundry = OrgRuntimeConfig.FromBindingsFile(bindingsFile, spec);
 await using var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, foundry, tools, new AutoApproveHumanHandler());
 Console.WriteLine($"Bindings: {Path.GetFileName(bindingsFile)} (builder-llm={foundry.ModelTiers["builder-llm"].Provider}/{foundry.ModelTiers["builder-llm"].Deployment})");
 

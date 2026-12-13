@@ -1,7 +1,10 @@
 using System.Globalization;
 using System.Text.Json;
 using AutoOrg.Core;
+using AutoOrg.Runtime;
+using AutoOrg.Runtime.Bedrock;
 using AutoOrg.Runtime.Foundry;
+using AutoOrg.Runtime.Maf;
 using AutoOrg.Verify;
 using AutoOrg.Visualizer;
 
@@ -31,6 +34,13 @@ public static class AorgCliRunner
     };
 
     public static async Task<int> RunAsync(string[] args, TextWriter stdout, TextWriter stderr, CancellationToken ct = default)
+    {
+        FoundryModelDriver.Register();
+        BedrockModelDriver.Register();
+        return await RunCoreAsync(args, stdout, stderr, ct).ConfigureAwait(false);
+    }
+
+    private static async Task<int> RunCoreAsync(string[] args, TextWriter stdout, TextWriter stderr, CancellationToken ct = default)
     {
         bool noColorFlag = args.Any(a => a == "--no-color");
         bool jsonFlag = args.Any(a => a == "--json");
@@ -974,15 +984,15 @@ public static class AorgCliRunner
         return dict;
     }
 
-    private static FoundryRuntimeConfig BuildRuntimeConfig(OrgSpec spec, string? bindingsPath)
+    private static OrgRuntimeConfig BuildRuntimeConfig(OrgSpec spec, string? bindingsPath)
     {
         if (bindingsPath is not null)
-            return FoundryRuntimeConfig.FromBindingsFile(bindingsPath, spec);
+            return OrgRuntimeConfig.FromBindingsFile(bindingsPath, spec);
 
-        return new FoundryRuntimeConfig(
-            "https://localhost.invalid",
+        return new OrgRuntimeConfig(
             spec.Agents.Select(a => a.ModelTier).Distinct().ToDictionary(t => t, t => new ModelTierBinding(t)),
-            spec.Judges.Select(j => j.DecisionTier).Distinct().ToDictionary(t => t, t => new DecisionTierBinding(t)));
+            spec.Judges.Select(j => j.DecisionTier).Distinct().ToDictionary(t => t, t => new DecisionTierBinding(t)),
+            OrgRuntimeConfig.Section("foundry", ("endpoint", "https://localhost.invalid")));
     }
 
     private static async Task<int> CmdLspAsync(CancellationToken ct)

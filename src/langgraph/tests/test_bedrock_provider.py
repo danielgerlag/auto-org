@@ -4,6 +4,7 @@ import pytest
 
 from autoorg.bedrock_drivers import (
     BedrockConverseClient,
+    BedrockConverseError,
     BedrockJudgeDriver,
     BedrockSettings,
     RoutingJudgeDriver,
@@ -16,7 +17,9 @@ from autoorg.bedrock_drivers import (
     resolve_bedrock_settings,
     run_converse_turn,
     translate_chat_messages,
+    validate_bedrock_bindings,
 )
+from autoorg_core.bindings import OrgBindingsValidationError
 from autoorg.foundry_drivers import FoundryJudgeDriver
 
 
@@ -174,6 +177,80 @@ def test_judge_constrained_token_and_guardrail_fail_closed():
     }, ["x"])
     assert output["status"] == "Uncertain"
     assert output["injection"] == 0.5
+
+
+def test_truncated_streamed_tool_arguments_raise():
+    with pytest.raises(BedrockConverseError, match="malformed"):
+        aggregate_stream([
+            {"type": "tool_start", "index": 0, "id": "tu-1", "name": "emit_Pong_to_External"},
+            {"type": "tool_delta", "index": 0, "input": "{\"body\":"},
+            {"type": "message_stop", "stop_reason": "tool_use"},
+        ])
+
+
+def test_unparsed_choice_and_score_keep_structured_shape():
+    client = BedrockConverseClient(_FakeRuntime(lambda _request: {
+        "stopReason": "end_turn",
+        "usage": {"inputTokens": 1, "outputTokens": 1},
+        "output": {"message": {"content": [{"text": "maybe"}]}},
+    }))
+    tiers = {"risk": {"provider": "bedrock", "deployment": "amazon.nova-micro-v1:0"}}
+    output, _, _ = BedrockJudgeDriver(client, tiers).evaluate({
+        "name": "Screen",
+        "decisionTier": "risk",
+        "questions": [
+            {"$type": "choice", "name": "kind", "options": {"Travel": "travel", "Spam": "junk"}},
+            {"$type": "score", "name": "severity", "levels": ["low", "high"]},
+        ],
+    }, ["x"])
+    assert output["status"] == "Uncertain"
+    assert output["kind"]["value"] == "Travel"
+    assert output["kind"]["confidence"] == 0.0
+    assert output["severity"] == {"score": 0.0, "confidence": 0.0}
+
+
+def test_judge_error_is_logged_and_keeps_structured_shape(caplog):
+    def _boom(_request):
+        raise BedrockConverseError("ValidationException", "Legacy model id is not supported")
+
+    client = BedrockConverseClient(_FakeRuntime(_boom))
+    tiers = {"risk": {"provider": "bedrock", "deployment": "anthropic.claude-sonnet-4-5-20250929-v1:0"}}
+    with caplog.at_level("ERROR", logger="autoorg.bedrock"):
+        output, summary, _ = BedrockJudgeDriver(client, tiers).evaluate({
+            "name": "Screen",
+            "decisionTier": "risk",
+            "questions": [
+                {"$type": "choice", "name": "kind", "options": {"Travel": "travel", "Spam": "junk"}},
+                {"$type": "score", "name": "severity", "levels": ["low", "high"]},
+            ],
+        }, ["x"])
+    assert output["status"] == "Uncertain"
+    assert output["kind"]["confidence"] == 0.0
+    assert output["severity"]["score"] == 0.0
+    assert "ValidationException" in summary
+    assert "Legacy model id" in summary
+    assert any("Legacy model id" in rec.message for rec in caplog.records)
+
+
+def test_bedrock_driver_rejects_foundry_modes():
+    with pytest.raises(OrgBindingsValidationError, match="converse"):
+        validate_bedrock_bindings({"models": {"tiers": {"writer": {
+            "provider": "bedrock", "deployment": "amazon.nova-lite-v1:0", "protocol": "responses",
+        }}}})
+    with pytest.raises(OrgBindingsValidationError, match="constrained_token"):
+        validate_bedrock_bindings({"judges": {"decision_tiers": {"risk": {
+            "provider": "bedrock", "deployment": "amazon.nova-lite-v1:0", "mode": "native_decisions",
+        }}}})
+
+
+def test_deepagents_bedrock_tier_is_not_routed_to_foundry():
+    from autoorg.deepagents_driver import build_deepagents_model
+    try:
+        build_deepagents_model({"provider": "bedrock", "deployment": "amazon.nova-lite-v1:0"}, "")
+    except ImportError as exc:
+        assert "bedrock" in str(exc).lower()
+    except ValueError as exc:
+        raise AssertionError(f"Bedrock tier was routed to Foundry: {exc}") from exc
 
 
 def test_routing_judge_skips_foundry_when_tier_is_bedrock():

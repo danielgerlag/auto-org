@@ -6,13 +6,11 @@ using Amazon.BedrockRuntime.Model;
 using Amazon.Runtime;
 using Amazon.Runtime.CredentialManagement;
 using Amazon.Runtime.Documents;
-using AutoOrg.Core;
-
-namespace AutoOrg.Runtime.Foundry;
+namespace AutoOrg.Runtime.Bedrock;
 
 /// <summary>
 /// AWS SDK adapter for the Bedrock Converse and ConverseStream APIs.
-/// The client is constructed with the standard credential chain unless <see cref="BedrockBindingEntry.Profile"/> names a shared profile.
+/// The client uses the standard credential chain unless <see cref="BedrockSettings.Profile"/> names a shared profile.
 /// </summary>
 public sealed class AmazonBedrockConverseClient : IBedrockConverseClient, IDisposable
 {
@@ -25,23 +23,28 @@ public sealed class AmazonBedrockConverseClient : IBedrockConverseClient, IDispo
         _ownsInner = ownsInner;
     }
 
-    public static AmazonBedrockConverseClient Create(BedrockBindingEntry? binding)
+    public static AmazonBedrockRuntimeConfig BuildConfig(BedrockSettings settings)
     {
-        var entry = binding ?? new BedrockBindingEntry("");
-        var region = entry.ResolveRegion();
-        if (string.IsNullOrWhiteSpace(region))
+        if (string.IsNullOrWhiteSpace(settings.Region))
             throw new InvalidOperationException(
                 "Bedrock provider is configured but no region was found. Set [bedrock].region or one of AWS_REGION, AWS_DEFAULT_REGION, BEDROCK_REGION.");
 
         var config = new AmazonBedrockRuntimeConfig
         {
-            RegionEndpoint = RegionEndpoint.GetBySystemName(region)
+            RegionEndpoint = RegionEndpoint.GetBySystemName(settings.Region)
         };
-        var endpoint = entry.ResolveEndpointUrl();
-        if (!string.IsNullOrWhiteSpace(endpoint))
-            config.ServiceURL = endpoint;
+        if (!string.IsNullOrWhiteSpace(settings.EndpointUrl))
+        {
+            config.ServiceURL = settings.EndpointUrl;
+            config.AuthenticationRegion = settings.Region;
+        }
+        return config;
+    }
 
-        var profile = entry.ResolveProfile();
+    public static AmazonBedrockConverseClient Create(BedrockSettings settings)
+    {
+        var config = BuildConfig(settings);
+        var profile = settings.Profile;
         IAmazonBedrockRuntime client;
         if (!string.IsNullOrWhiteSpace(profile))
         {

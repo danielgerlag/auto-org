@@ -7,6 +7,10 @@ using AutoOrg.Runtime.Foundry;
 using AutoOrg.Verify;
 using TutorialVideoStudio;
 using TutorialVideoStudio.Contracts;
+using AutoOrg.Runtime;
+using AutoOrg.Runtime.Maf;
+
+FoundryModelDriver.Register();
 
 var exampleDir = File.Exists(Path.Combine(Directory.GetCurrentDirectory(), "video-studio.aorg"))
     ? Directory.GetCurrentDirectory()
@@ -36,7 +40,7 @@ IOrgToolAdapter[] tools =
     TypedContractBridge.AdaptTool<IVideoCompositorTool>(new VideoCompositorTool(mgr))
 ];
 
-var foundry = FoundryRuntimeConfig.FromBindingsFile(Path.Combine(exampleDir, "bindings", "aorg.dev.toml"), spec);
+var foundry = OrgRuntimeConfig.FromBindingsFile(Path.Combine(exampleDir, "bindings", "aorg.dev.toml"), spec);
 var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, foundry, tools, new AutoApproveHumanHandler());
 
 engine.Memory.SeedCanonical(TutorialVideoStudioNames.Memories.StyleGuide,

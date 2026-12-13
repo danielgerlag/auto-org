@@ -1,6 +1,9 @@
 using Microsoft.Extensions.AI;
 
-namespace AutoOrg.Runtime.Foundry;
+using AutoOrg.Runtime;
+using AutoOrg.Runtime.Foundry;
+
+namespace AutoOrg.Runtime.Maf;
 
 public sealed class OrgHarnessBudgetExceededException(string agentName, string reason) : Exception($"Harness ceiling exceeded on '{agentName}': {reason}")
 {

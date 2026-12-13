@@ -3,6 +3,10 @@ using AutoOrg.Core;
 using AutoOrg.Runtime.Foundry;
 using AutoOrg.Verify;
 using RememberingChatBot.Contracts;
+using AutoOrg.Runtime;
+using AutoOrg.Runtime.Maf;
+
+FoundryModelDriver.Register();
 
 var dir = File.Exists(Path.Combine(Directory.GetCurrentDirectory(), "chatbot.aorg"))
     ? Directory.GetCurrentDirectory()
@@ -27,7 +31,7 @@ var bundle = OrgBundle.Build(spec, aorgSource, new ProofAttestation(
 
 OrgFabricEngine CreateEngine()
 {
-    var foundry = FoundryRuntimeConfig.FromBindingsFile(bindingsPath, spec);
+    var foundry = OrgRuntimeConfig.FromBindingsFile(bindingsPath, spec);
     if (Environment.GetEnvironmentVariable("FOUNDRY_ENDPOINT") is { Length: > 0 } envEndpoint)
         foundry = foundry with { Endpoint = envEndpoint };
     return new OrgFabricEngine(bundle, ProofPolicy.DevBfs, foundry, [], new AutoApproveHumanHandler());

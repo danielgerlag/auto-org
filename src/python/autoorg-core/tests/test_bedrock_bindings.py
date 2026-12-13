@@ -1,5 +1,4 @@
-from autoorg_core.bindings import OrgBindingsValidationError, validate_bindings_config
-import pytest
+from autoorg_core.bindings import resolve_model_provider, validate_bindings_config
 
 
 def test_bedrock_tiers_default_converse_and_constrained_token():
@@ -11,24 +10,19 @@ def test_bedrock_tiers_default_converse_and_constrained_token():
     assert validated == {}
 
 
-def test_bedrock_rejects_foundry_protocols_and_modes():
-    with pytest.raises(OrgBindingsValidationError, match="converse"):
-        validate_bindings_config({
-            "models": {"tiers": {"writer": {
-                "provider": "bedrock",
-                "deployment": "amazon.nova-lite-v1:0",
-                "protocol": "responses",
-            }}}
-        })
-    with pytest.raises(OrgBindingsValidationError, match="constrained_token"):
-        validate_bindings_config({
-            "judges": {"decision_tiers": {"risk": {
-                "provider": "bedrock",
-                "deployment": "amazon.nova-lite-v1:0",
-                "mode": "native_decisions",
-            }}}
-        })
-    with pytest.raises(OrgBindingsValidationError, match="model id"):
-        validate_bindings_config({
-            "models": {"tiers": {"writer": {"provider": "bedrock", "deployment": ""}}}
-        })
+def test_resolve_model_provider_defaults_to_foundry_and_honors_explicit_provider():
+    assert resolve_model_provider({"deployment": "gpt-5.4-mini"}) == "foundry"
+    assert resolve_model_provider({"provider": "bedrock", "deployment": "amazon.nova-lite-v1:0"}) == "bedrock"
+    assert resolve_model_provider({"provider": "deepagents"}) == "foundry"
+    assert resolve_model_provider({"provider": "deepagents", "backend_provider": "bedrock", "deployment": "nova"}) == "bedrock"
+
+
+def test_core_loader_does_not_interpret_bedrock_protocol():
+    validated = validate_bindings_config({
+        "models": {"tiers": {"writer": {
+            "provider": "bedrock",
+            "deployment": "amazon.nova-lite-v1:0",
+            "protocol": "responses",
+        }}}
+    })
+    assert validated == {}

@@ -4,6 +4,8 @@ using AutoOrg.Core;
 using AutoOrg.Runtime.Foundry;
 using AutoOrg.Verify;
 using AutoOrg.Visualizer;
+using AutoOrg.Runtime;
+using AutoOrg.Runtime.Maf;
 
 namespace AutoOrg.Cli;
 
@@ -140,7 +142,7 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
         var baseBundle = OrgBundle.FromManifestJson(p["baseBundle"]!.ToJsonString(), policy);
         var nextBundle = OrgBundle.FromManifestJson(p["nextBundle"]!.ToJsonString(), policy);
         var bindingsPath = p["bindingsPath"]!.GetValue<string>();
-        var cfg = FoundryRuntimeConfig.FromBindingsFile(bindingsPath, baseBundle.Spec);
+        var cfg = OrgRuntimeConfig.FromBindingsFile(bindingsPath, baseBundle.Spec);
 
         var ledgerMock = new RecordingMockToolAdapter(baseBundle.Spec.Tools.First(t => t.Name == "LedgerApi"));
         var otherTools = baseBundle.Spec.Tools.Where(t => t.Name != "LedgerApi").Select(t => (IOrgToolAdapter)new RecordingMockToolAdapter(t));
@@ -200,7 +202,7 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
     {
         var bundle = OrgBundle.FromManifestJson(p["bundle"]!.ToJsonString(), ProofPolicy.DevBfs);
         var bindingsPath = p["bindingsPath"]!.GetValue<string>();
-        var cfg = FoundryRuntimeConfig.FromBindingsFile(bindingsPath, bundle.Spec);
+        var cfg = OrgRuntimeConfig.FromBindingsFile(bindingsPath, bundle.Spec);
 
         var ledgerMock = new RecordingMockToolAdapter(bundle.Spec.Tools.First(t => t.Name == "LedgerApi"));
         var otherTools = bundle.Spec.Tools.Where(t => t.Name != "LedgerApi").Select(t => (IOrgToolAdapter)new RecordingMockToolAdapter(t));
@@ -232,7 +234,7 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
     {
         var bundle = OrgBundle.FromManifestJson(p["bundle"]!.ToJsonString(), ProofPolicy.DevBfs);
         var bindingsPath = p["bindingsPath"]!.GetValue<string>();
-        var cfg = FoundryRuntimeConfig.FromBindingsFile(bindingsPath, bundle.Spec);
+        var cfg = OrgRuntimeConfig.FromBindingsFile(bindingsPath, bundle.Spec);
         var broker = new ScopedMemoryBroker(bundle.Spec, cfg.MemoryBindings, cfg.BaseDirectory);
 
         broker.SeedCanonical("SharedPlaybook", "canon-1");
@@ -320,7 +322,7 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
     {
         var bundle = OrgBundle.FromManifestJson(p["bundle"]!.ToJsonString(), ProofPolicy.DevBfs);
         var bindingsPath = p["bindingsPath"]!.GetValue<string>();
-        var cfg = FoundryRuntimeConfig.FromBindingsFile(bindingsPath, bundle.Spec);
+        var cfg = OrgRuntimeConfig.FromBindingsFile(bindingsPath, bundle.Spec);
 
         var ledgerMock = new RecordingMockToolAdapter(bundle.Spec.Tools.First(t => t.Name == "LedgerApi"));
         var otherTools = bundle.Spec.Tools.Where(t => t.Name != "LedgerApi").Select(t => (IOrgToolAdapter)new RecordingMockToolAdapter(t));
@@ -352,7 +354,10 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
     private static TckResponse HandleBuildTopology(JsonObject p)
     {
         var bundle = OrgBundle.FromManifestJson(p["bundle"]!.ToJsonString(), ProofPolicy.DevBfs);
-        var cfg = new FoundryRuntimeConfig("https://localhost.invalid", new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>());
+        var cfg = new OrgRuntimeConfig(
+            new Dictionary<string, ModelTierBinding>(),
+            new Dictionary<string, DecisionTierBinding>(),
+            OrgRuntimeConfig.Section("foundry", ("endpoint", "https://localhost.invalid")));
         var topo = OrgTopologyBuilder.BuildTopology(bundle.Spec, cfg, null);
         var node = JsonSerializer.SerializeToNode(topo, new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase })!.AsObject();
         return new TckResponse(true, node);
@@ -380,7 +385,7 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
     {
         var b1 = OrgBundle.FromManifestJson(p["v1Bundle"]!.ToJsonString(), ProofPolicy.DevBfs);
         var b2 = OrgBundle.FromManifestJson(p["v2Bundle"]!.ToJsonString(), ProofPolicy.DevBfs);
-        var cfg = FoundryRuntimeConfig.FromBindingsFile(p["bindingsPath"]!.GetValue<string>(), b1.Spec);
+        var cfg = OrgRuntimeConfig.FromBindingsFile(p["bindingsPath"]!.GetValue<string>(), b1.Spec);
         var policyStr = p["policy"]?.GetValue<string>() ?? "migrate_in_place";
         var policy = policyStr == "drain_in_flight" ? UpgradePolicy.DrainInFlight : UpgradePolicy.MigrateInPlace;
 
@@ -494,7 +499,7 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
     {
         var bundle = OrgBundle.FromManifestJson(p["bundle"]!.ToJsonString(), ProofPolicy.DevBfs);
         var bindingsPath = p["bindingsPath"]!.GetValue<string>();
-        var cfg = FoundryRuntimeConfig.FromBindingsFile(bindingsPath, bundle.Spec);
+        var cfg = OrgRuntimeConfig.FromBindingsFile(bindingsPath, bundle.Spec);
 
         var barrierTool = new ReentrantBarrierToolAdapter(bundle.Spec.Tools.First(t => t.Name == "SlowApi"));
         var baseStore = ActorStateStoreFactory.Create(cfg.ActorBinding, cfg.BaseDirectory);

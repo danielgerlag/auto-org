@@ -4,6 +4,8 @@ using AutoOrg.Core;
 using AutoOrg.Runtime.Foundry;
 using AutoOrg.Verify;
 using Xunit;
+using AutoOrg.Runtime;
+using AutoOrg.Runtime.Maf;
 
 namespace AutoOrg.Tests;
 
@@ -167,7 +169,7 @@ public sealed class MemoryGraphBackendTests
                 """);
 
             var spec = AorgParser.Parse(GraphSpec);
-            var cfg = FoundryRuntimeConfig.FromBindingsFile(bindingsPath, spec);
+            var cfg = OrgRuntimeConfig.FromBindingsFile(bindingsPath, spec);
             var broker = new ScopedMemoryBroker(spec, cfg.MemoryBindings, cfg.BaseDirectory);
             var mg = Assert.IsType<GitMemoryGraphBackend>(broker.GetSharedBackend("OrgKnowledge"));
 
@@ -254,7 +256,7 @@ public sealed class MemoryGraphBackendTests
             var spec = AorgParser.Parse(GraphSpec);
             var proof = OrgModelChecker.Verify(spec, spec.Verifications[0]);
             var bundle = OrgBundle.Build(spec, GraphSpec, new ProofAttestation("dev_bfs", proof.Passed, proof.ExploredStates, proof.TransitionsExplored, ["NonNegativeCurated"], "test"));
-            var cfg = FoundryRuntimeConfig.FromBindingsFile(bindingsPath, spec);
+            var cfg = OrgRuntimeConfig.FromBindingsFile(bindingsPath, spec);
 
             await using var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, cfg, [], new AutoApproveHumanHandler());
             var mg = Assert.IsType<GitMemoryGraphBackend>(engine.Memory.GetSharedBackend("OrgKnowledge"));
@@ -400,7 +402,7 @@ public sealed class MemoryGraphBackendTests
         var decTiers = new Dictionary<string, DecisionTierBinding>();
 
         // 1. Default in_memory backend opts into NO graph capabilities -> zero graph_* tools exposed
-        var inMemCfg = new FoundryRuntimeConfig("https://localhost.invalid", tiers, decTiers);
+        var inMemCfg = new OrgRuntimeConfig(tiers, decTiers, OrgRuntimeConfig.Section("foundry", ("endpoint", "https://localhost.invalid")));
         await using (var engInMem = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, inMemCfg, [], new AutoApproveHumanHandler()))
         {
             var writerTools = engInMem.GetAgentCapabilityToolNames("WriterAgent");
@@ -417,8 +419,8 @@ public sealed class MemoryGraphBackendTests
 
         // 2. Partial custom backend opting ONLY into IGraphTraversalCapability -> exposes graph_neighbors_, NOT link/unlink/supersede/review
         MemoryBackendFactory.Register("test_traversal_only_graph", (name, _, _, _, _) => new TraversalOnlyGraphBackend(name));
-        var partialCfg = new FoundryRuntimeConfig(
-            "https://localhost.invalid", tiers, decTiers,
+        var partialCfg = new OrgRuntimeConfig(
+            tiers, decTiers,
             MemoryBindings: new Dictionary<string, MemoryBindingEntry> { ["Knowledge"] = new("test_traversal_only_graph") });
         await using (var engPartial = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, partialCfg, [], new AutoApproveHumanHandler()))
         {
@@ -437,8 +439,8 @@ public sealed class MemoryGraphBackendTests
         {
             var dummyScript = Path.Combine(tmp, "mg.py");
             File.WriteAllText(dummyScript, "");
-            var fullCfg = new FoundryRuntimeConfig(
-                "https://localhost.invalid", tiers, decTiers,
+            var fullCfg = new OrgRuntimeConfig(
+                tiers, decTiers,
                 MemoryBindings: new Dictionary<string, MemoryBindingEntry>
                 {
                     ["Knowledge"] = new("git_memory_graph", Path.Combine(tmp, "store"), null,

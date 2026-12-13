@@ -22,7 +22,9 @@
   <ItemGroup>
     <ProjectReference Include="..\..\src\core\AutoOrg.Core\AutoOrg.Core.csproj" />
     <ProjectReference Include="..\..\src\core\AutoOrg.Verify\AutoOrg.Verify.csproj" />
+    <ProjectReference Include="..\..\src\maf\AutoOrg.Runtime.Maf\AutoOrg.Runtime.Maf.csproj" />
     <ProjectReference Include="..\..\src\maf\AutoOrg.Runtime.Foundry\AutoOrg.Runtime.Foundry.csproj" />
+    <ProjectReference Include="..\..\src\maf\AutoOrg.Runtime.Bedrock\AutoOrg.Runtime.Bedrock.csproj" />
     <ProjectReference Include="..\..\src\core\AutoOrg.Visualizer\AutoOrg.Visualizer.csproj" />
     <ProjectReference Include="..\..\src\maf\AutoOrg.Runtime.Orleans\AutoOrg.Runtime.Orleans.csproj" />
     <ProjectReference Include="..\..\src\maf\AutoOrg.Server\AutoOrg.Server.csproj" />

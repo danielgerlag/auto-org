@@ -3,6 +3,10 @@ using AutoOrg.Runtime.Foundry;
 using AutoOrg.Verify;
 using MicroSaaSCompany;
 using MicroSaaSCompany.Contracts;
+using AutoOrg.Runtime;
+using AutoOrg.Runtime.Maf;
+
+FoundryModelDriver.Register();
 
 var dir = File.Exists(Path.Combine(Directory.GetCurrentDirectory(), "company.aorg"))
     ? Directory.GetCurrentDirectory()
@@ -43,7 +47,7 @@ IOrgToolAdapter[] tools =
     TypedContractBridge.AdaptTool<IAdPlatformApiTool>(new AdPlatformApiTool(company))
 ];
 
-var foundry = FoundryRuntimeConfig.FromBindingsFile(Path.Combine(dir, "bindings", "aorg.dev.toml"), spec);
+var foundry = OrgRuntimeConfig.FromBindingsFile(Path.Combine(dir, "bindings", "aorg.dev.toml"), spec);
 var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, foundry, tools, new ExecutiveApprovalHandler());
 
 // Seed compartmentalized company memory

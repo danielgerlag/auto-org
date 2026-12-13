@@ -6,6 +6,8 @@ using AutoOrg.Runtime.Foundry;
 using Azure.Core;
 using Microsoft.Agents.AI;
 using Microsoft.Extensions.AI;
+using AutoOrg.Runtime;
+using AutoOrg.Runtime.Maf;
 
 namespace AutoOrg.Tests;
 
@@ -94,13 +96,13 @@ public class HarnessAndDecision1SpikeTests
     public async Task FoundryJudgeDriver_NativeMicrosoftDecision11_EvaluatesAllQuestionsInSingleZeroOutputTokenPass()
     {
         var handler = new MockDecision1HttpHandler();
-        var cfg = new FoundryRuntimeConfig(
-            Endpoint: "https://example.cognitiveservices.azure.com",
+        var cfg = new OrgRuntimeConfig(
             ModelTiers: new Dictionary<string, ModelTierBinding>(),
             DecisionTiers: new Dictionary<string, DecisionTierBinding>
             {
                 ["native-d11"] = new("microsoft-decision-1-1", Mode: "native_decisions")
-            });
+            },
+            Providers: OrgRuntimeConfig.Section("foundry", ("endpoint", "https://example.cognitiveservices.azure.com")));
 
         var driver = new FoundryJudgeDriver(cfg, new StubTokenCredential(), new HttpClient(handler));
         var judge = new JudgeDecl("Screen", [new FieldDecl("body", "Str")], "native-d11",
@@ -185,8 +187,7 @@ public class HarnessAndDecision1SpikeTests
             Assert.Null(spec.Agents.First(a => a.Name == "StatelessAgent").ThreadByField);
 
             var bundle = OrgBundle.Build(spec, src);
-            var cfg = new FoundryRuntimeConfig(
-                Endpoint: "https://localhost.invalid",
+            var cfg = new OrgRuntimeConfig(
                 ModelTiers: new Dictionary<string, ModelTierBinding> { ["m"] = new("fake") },
                 DecisionTiers: new Dictionary<string, DecisionTierBinding>(),
                 BaseDirectory: tmp,

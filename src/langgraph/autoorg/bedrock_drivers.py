@@ -10,6 +10,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import json
+import logging
 import os
 import time
 from typing import Any, Iterator
@@ -17,6 +18,9 @@ from typing import Any, Iterator
 
 DEFAULT_MAX_TOKENS = 4096
 _BLOCKED_STOPS = {"guardrail_intervened", "content_filtered"}
+
+
+_LOG = logging.getLogger("autoorg.bedrock")
 
 
 class BedrockConverseError(RuntimeError):
@@ -115,6 +119,41 @@ def bindings_need_converse_client(bindings: dict[str, Any] | None) -> bool:
         if isinstance(cfg, dict) and str(cfg.get("provider") or "foundry").lower() == "bedrock":
             return True
     return False
+
+
+def validate_bedrock_bindings(bindings: dict[str, Any]) -> None:
+    """Provider rules live with the Bedrock driver, not the neutral bindings loader."""
+    from autoorg_core.bindings import OrgBindingsValidationError
+
+    tiers = (bindings.get("models") or {}).get("tiers") or {}
+    judges = (bindings.get("judges") or {}).get("decision_tiers") or {}
+    if isinstance(tiers, dict):
+        for name, cfg in tiers.items():
+            if not isinstance(cfg, dict) or str(cfg.get("provider") or "").lower() != "bedrock":
+                continue
+            if not str(cfg.get("deployment") or "").strip():
+                raise OrgBindingsValidationError(
+                    f"[models.tiers.{name}] uses provider 'bedrock' and requires deployment set to a Bedrock model id or inference profile id."
+                )
+            protocol = str(cfg.get("protocol") or "converse").strip().lower()
+            if protocol != "converse":
+                raise OrgBindingsValidationError(
+                    f"[models.tiers.{name}] uses provider 'bedrock', which only supports protocol 'converse' (got '{protocol}')."
+                )
+    if isinstance(judges, dict):
+        for name, cfg in judges.items():
+            if not isinstance(cfg, dict) or str(cfg.get("provider") or "foundry").lower() != "bedrock":
+                continue
+            if not str(cfg.get("deployment") or "").strip():
+                raise OrgBindingsValidationError(
+                    f"[judges.decision_tiers.{name}] uses provider 'bedrock' and requires deployment set to a Bedrock model id or inference profile id."
+                )
+            mode = str(cfg.get("mode") or "constrained_token").strip().lower()
+            if mode != "constrained_token":
+                raise OrgBindingsValidationError(
+                    f"[judges.decision_tiers.{name}] uses provider 'bedrock', which only supports mode 'constrained_token' (got '{mode}'). "
+                    "Foundry modes 'calibrated_logprobs' and 'native_decisions' are not available on Bedrock."
+                )
 
 
 def require_bedrock_region(settings: BedrockSettings) -> str:
@@ -375,10 +414,16 @@ def aggregate_stream(events: Iterator[dict[str, Any]] | list[dict[str, Any]]) ->
         raw_args = slot["arguments"] or "{}"
         try:
             parsed = json.loads(raw_args)
-            if not isinstance(parsed, dict):
-                parsed = {"value": parsed}
-        except json.JSONDecodeError:
-            parsed = {}
+        except json.JSONDecodeError as exc:
+            raise BedrockConverseError(
+                "MalformedToolUse",
+                f"Truncated or malformed Bedrock tool arguments for '{slot.get('name') or slot.get('id')}'.",
+            ) from exc
+        if not isinstance(parsed, dict):
+            raise BedrockConverseError(
+                "MalformedToolUse",
+                f"Bedrock tool arguments for '{slot.get('name') or slot.get('id')}' must be a JSON object.",
+            )
         tool_calls.append({"id": slot["id"], "name": slot["name"], "arguments": json.dumps(parsed)})
     text = "".join(text_parts)
     assistant: dict[str, Any] = {"role": "assistant", "content": text}
@@ -450,6 +495,17 @@ def run_converse_turn(
         temperature=temperature,
     )
     return client.complete(request)
+
+
+def _uncertain(question: dict[str, Any], summary: str) -> tuple[str, Any, str]:
+    kind = question["$type"]
+    name = question["name"]
+    if kind == "choice":
+        keys = list(question["options"].keys())
+        return name, {"value": keys[0] if keys else "", "confidence": 0.0}, summary
+    if kind == "score":
+        return name, {"score": 0.0, "confidence": 0.0}, summary
+    return name, 0.5, summary
 
 
 def _fail_closed(question: dict[str, Any], reason: str) -> tuple[str, Any, str]:
@@ -539,16 +595,27 @@ class BedrockJudgeDriver:
             try:
                 turn = self._client.complete(request)
             except BedrockConverseError as exc:
+                _LOG.error(
+                    "Bedrock judge question %s failed: %s",
+                    question["name"],
+                    exc,
+                    exc_info=exc.__cause__ or exc,
+                )
                 if exc.content_filtered:
                     name, value, summary = _fail_closed(question, "guardrail")
                     return name, value, summary, False
-                return question["name"], 0.5, f"{question['name']}=ERR({exc.code})", True
+                detail = str(exc.__cause__ or exc).replace("\n", " ").strip()
+                if len(detail) > 240:
+                    detail = detail[:240]
+                name, value, summary = _uncertain(question, f"{question['name']}=ERR({exc.code}): {detail}")
+                return name, value, summary, True
             if turn.blocked:
                 name, value, summary = _fail_closed(question, turn.stop_reason)
                 return name, value, summary, False
             digit = _first_label(turn.text, labels)
             if digit is None:
-                return question["name"], 0.5, f"{question['name']}=UNPARSED", True
+                name, value, summary = _uncertain(question, f"{question['name']}=UNPARSED")
+                return name, value, summary, True
             kind = question["$type"]
             name = question["name"]
             if kind == "noul":

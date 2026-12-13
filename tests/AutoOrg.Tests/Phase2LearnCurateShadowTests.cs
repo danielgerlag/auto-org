@@ -5,6 +5,8 @@ using AutoOrg.Core;
 using AutoOrg.Runtime.Foundry;
 using AutoOrg.Verify;
 using Xunit;
+using AutoOrg.Runtime;
+using AutoOrg.Runtime.Maf;
 
 namespace AutoOrg.Tests;
 
@@ -132,7 +134,7 @@ public sealed class Phase2LearnCurateShadowTests
             var verified = OrgModelChecker.Verify(spec, spec.Verifications[0]);
             Assert.True(verified.Passed);
             var bundle = OrgBundle.Build(spec, SpecWithLearnAndCurate, new ProofAttestation("dev_bfs", verified.Passed, verified.ExploredStates, verified.TransitionsExplored, ["AlwaysFinishes"], "test"));
-            var cfg = FoundryRuntimeConfig.FromBindingsFile(bindingsPath, spec);
+            var cfg = OrgRuntimeConfig.FromBindingsFile(bindingsPath, spec);
 
             var engine = new OrgFabricEngine(
                 bundle,
@@ -286,7 +288,7 @@ public sealed class Phase2LearnCurateShadowTests
             ActivitySource.AddActivityListener(listener);
 
             var mockTool = new RecordingMockToolAdapter(spec.Tools[0]);
-            var cfg = FoundryRuntimeConfig.FromBindingsFile(bindingsPath, spec);
+            var cfg = OrgRuntimeConfig.FromBindingsFile(bindingsPath, spec);
             var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, cfg, [mockTool], new AutoApproveHumanHandler());
 
             // Score 0.65: primary (0.80) => Auto + ActionApi.commit_auto; shadow (0.50) => Escalate (diverged!)
@@ -388,7 +390,7 @@ public sealed class Phase2LearnCurateShadowTests
                 outBuf, errBuf);
             Assert.Equal(0, rc);
             var reloaded = OrgBindingsLoader.LoadFile(bindingsPath);
-            Assert.Equal("https://example.invalid", reloaded.Endpoint);
+            Assert.Equal("https://example.invalid", reloaded.ProviderValue("foundry", "endpoint"));
             Assert.InRange(reloaded.Tunables["LimitGate#0"], 1201.0, 1800.0);
 
             // 2. OrgBundle.LawSha256 must cover LearnLoops so tampering with learnDecls fails VerifyIntegrity
@@ -465,7 +467,7 @@ public sealed class Phase2LearnCurateShadowTests
             var bundle = OrgBundle.Build(spec, File.ReadAllText(specPath),
                 new ProofAttestation("dev_bfs", true, proof.ExploredStates, proof.TransitionsExplored, ["HighAmountAlwaysReviewed"], "test"));
 
-            var cfg = FoundryRuntimeConfig.FromBindingsFile(devToml, spec);
+            var cfg = OrgRuntimeConfig.FromBindingsFile(devToml, spec);
             var mockLedger = new RecordingMockToolAdapter(spec.Tools[0]);
             var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, cfg, [mockLedger], new AutoApproveHumanHandler("risk-lead@example.com"));
 
@@ -501,7 +503,7 @@ public sealed class Phase2LearnCurateShadowTests
                 """);
             var shadowLedger = new RecordingMockToolAdapter(spec.Tools[0]);
             var shadowEng = new OrgFabricEngine(bundle, ProofPolicy.DevBfs,
-                FoundryRuntimeConfig.FromBindingsFile(shadowToml, spec), [shadowLedger], new AutoApproveHumanHandler("risk-lead@example.com"));
+                OrgRuntimeConfig.FromBindingsFile(shadowToml, spec), [shadowLedger], new AutoApproveHumanHandler("risk-lead@example.com"));
             foreach (var (id, amt, risk) in batch)
             {
                 await shadowEng.SubmitExternalAsync(id, "PaymentGateway", "FraudGateActor", "TransactionSubmitted",

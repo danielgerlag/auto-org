@@ -70,8 +70,10 @@ def build_deepagents_model(
     auto-refreshing bearer token provider (supporting both `chat_completions` and `responses` protocols).
     Other LangChain providers (e.g. `anthropic`, `google_genai`, `openai`) can be selected via `backend_provider`.
     """
+    from autoorg_core.bindings import resolve_model_provider
+
     deployment = str(tier_cfg.get("deployment") or "")
-    backend_provider = str(tier_cfg.get("backend_provider") or "foundry").lower()
+    backend_provider = resolve_model_provider(tier_cfg)
 
     if backend_provider == "bedrock":
         from .bedrock_drivers import BedrockSettings, build_chat_bedrock, resolve_bedrock_settings
