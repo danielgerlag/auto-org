@@ -1,0 +1,12 @@
+FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
+WORKDIR /src
+COPY src/ src/
+RUN dotnet publish src/maf/AutoOrg.Server/AutoOrg.Server.csproj -c Release -o /app/publish --nologo
+
+FROM mcr.microsoft.com/dotnet/aspnet:10.0-noble-chiseled AS runtime
+WORKDIR /app
+COPY --from=build /app/publish .
+ENV AORG_HOST=0.0.0.0
+ENV AORG_PORT=8080
+EXPOSE 8080 11111 30000
+ENTRYPOINT ["dotnet", "aorg-server.dll"]

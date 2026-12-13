@@ -39,7 +39,7 @@ public sealed class McpToolAdapter(string toolName, ToolBindingEntry binding, st
         try
         {
             return transport == "http"
-                ? await InvokeHttpAsync(remoteName, args, ct).ConfigureAwait(false)
+                ? await InvokeHttpAsync(remoteName, ctx, args, ct).ConfigureAwait(false)
                 : await InvokeStdioAsync(remoteName, args, ct).ConfigureAwait(false);
         }
         finally
@@ -136,7 +136,7 @@ public sealed class McpToolAdapter(string toolName, ToolBindingEntry binding, st
         }
     }
 
-    private async Task<string> InvokeHttpAsync(string remoteName, IReadOnlyDictionary<string, object?> args, CancellationToken ct)
+    private async Task<string> InvokeHttpAsync(string remoteName, OrgCallContext ctx, IReadOnlyDictionary<string, object?> args, CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(binding.Url))
             throw new InvalidOperationException($"MCP http tool '{toolName}' requires 'url' in bindings.");
@@ -157,7 +157,7 @@ public sealed class McpToolAdapter(string toolName, ToolBindingEntry binding, st
                     capabilities = new { },
                     clientInfo = new { name = "auto-org-maf", version = "1.0.0" }
                 }
-            }, ct).ConfigureAwait(false);
+            }, ctx: null, ct).ConfigureAwait(false);
             _initialized = true;
         }
 
@@ -168,17 +168,26 @@ public sealed class McpToolAdapter(string toolName, ToolBindingEntry binding, st
             id,
             method = "tools/call",
             @params = new { name = remoteName, arguments = CleanArgs(args) }
-        }, ct).ConfigureAwait(false);
+        }, ctx, ct).ConfigureAwait(false);
         return ExtractToolResult(resp, remoteName);
     }
 
-    private async Task<JsonElement> SendHttpRpcAsync(object payload, CancellationToken ct)
+    private async Task<JsonElement> SendHttpRpcAsync(object payload, OrgCallContext? ctx, CancellationToken ct)
     {
         using var req = new HttpRequestMessage(HttpMethod.Post, binding.Url);
         req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
         req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("text/event-stream"));
         if (!string.IsNullOrWhiteSpace(_httpSessionId))
             req.Headers.TryAddWithoutValidation("Mcp-Session-Id", _httpSessionId);
+        if (ctx is not null)
+        {
+            req.Headers.TryAddWithoutValidation("X-AutoOrg-Correlation-Id", ctx.CorrelationId);
+            if (!string.IsNullOrWhiteSpace(ctx.IdempotencyKey))
+                req.Headers.TryAddWithoutValidation("Idempotency-Key", ctx.IdempotencyKey);
+        }
+        if (binding.Headers is not null)
+            foreach (var (hk, hv) in binding.Headers)
+                req.Headers.TryAddWithoutValidation(hk, hv);
         req.Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
 
         using var resp = await _http!.SendAsync(req, ct).ConfigureAwait(false);
@@ -383,6 +392,156 @@ public sealed class CliToolAdapter(string toolName, ToolBindingEntry binding, st
     }
 }
 
+/// <summary>
+/// Generic declarative HTTP/REST tool adapter (`backend = "http"` in `[tools.&lt;Name&gt;]`).
+/// Sends POST JSON `{ tool, op, correlationId, caller, idempotencyKey, args }` to `url` (or `url/{mappedOp}`)
+/// with `Idempotency-Key` and `X-AutoOrg-Correlation-Id` headers and extracts JSON `result` scalar or text.
+/// </summary>
+public sealed class HttpToolAdapter(string toolName, ToolBindingEntry binding, HttpClient? httpClient = null)
+    : IOrgToolAdapter, IDisposable
+{
+    public string ToolName => toolName;
+    private readonly HttpClient _http = httpClient ?? new HttpClient { Timeout = TimeSpan.FromSeconds(Math.Max(1, binding.TimeoutSeconds)) };
+    private readonly bool _ownsHttp = httpClient is null;
+
+    public async Task<object?> InvokeAsync(
+        string opName,
+        OrgCallContext ctx,
+        IReadOnlyDictionary<string, object?> args,
+        CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(binding.Url))
+            throw new InvalidOperationException($"HTTP tool '{toolName}' requires 'url' in bindings.");
+
+        var baseUrl = binding.Url.TrimEnd('/');
+        string targetUrl;
+        if (binding.OpMap is not null && binding.OpMap.TryGetValue(opName, out var mapped) && !string.IsNullOrWhiteSpace(mapped))
+            targetUrl = mapped.StartsWith("http://", StringComparison.OrdinalIgnoreCase) || mapped.StartsWith("https://", StringComparison.OrdinalIgnoreCase)
+                ? mapped
+                : $"{baseUrl}/{mapped.TrimStart('/')}";
+        else
+            targetUrl = $"{baseUrl}/{opName}";
+
+        using var req = new HttpRequestMessage(HttpMethod.Post, targetUrl);
+        if (!string.IsNullOrWhiteSpace(ctx.IdempotencyKey))
+            req.Headers.TryAddWithoutValidation("Idempotency-Key", ctx.IdempotencyKey);
+        req.Headers.TryAddWithoutValidation("X-AutoOrg-Correlation-Id", ctx.CorrelationId);
+        req.Headers.TryAddWithoutValidation("X-AutoOrg-Caller", ctx.CallerPrincipal);
+        if (binding.Headers is not null)
+            foreach (var (hk, hv) in binding.Headers)
+                req.Headers.TryAddWithoutValidation(hk, hv);
+
+        var body = JsonSerializer.Serialize(new
+        {
+            tool = toolName,
+            op = opName,
+            correlationId = ctx.CorrelationId,
+            caller = ctx.CallerPrincipal,
+            idempotencyKey = ctx.IdempotencyKey,
+            args
+        });
+        req.Content = new StringContent(body, Encoding.UTF8, "application/json");
+
+        using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+        var text = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+        if (!resp.IsSuccessStatusCode)
+            throw new HttpRequestException($"HTTP tool '{toolName}.{opName}' returned {(int)resp.StatusCode}: {text}");
+
+        return DeclarativeJsonHelpers.ExtractScalarResult(text);
+    }
+
+    public void Dispose()
+    {
+        if (_ownsHttp) _http.Dispose();
+    }
+}
+
+/// <summary>
+/// Declarative HTTP dispatcher for `.aorg` `extern fn` declarations (`[externs.&lt;name&gt;] backend = "http"`).
+/// Preserves typed JSON scalar results (`bool`, `int`, `double`, `string`, `null`) so `.aorg` `ensures`
+/// postconditions still validate and roll back violations cleanly.
+/// </summary>
+public sealed class HttpExternDispatcher(
+    IReadOnlyDictionary<string, ExternBindingEntry> bindings,
+    HttpClient? httpClient = null) : IOrgExternDispatcher, IDisposable
+{
+    private readonly HttpClient _http = httpClient ?? new HttpClient();
+    private readonly bool _ownsHttp = httpClient is null;
+
+    public async Task<object?> InvokeAsync(
+        string externName,
+        OrgCallContext ctx,
+        IReadOnlyDictionary<string, object?> args,
+        CancellationToken ct = default)
+    {
+        if (!bindings.TryGetValue(externName, out var entry))
+            throw new InvalidOperationException($"No [externs.{externName}] binding configured.");
+        if (!string.Equals(entry.Backend, "http", StringComparison.OrdinalIgnoreCase))
+            throw new NotSupportedException($"Unsupported extern backend '{entry.Backend}' for '{externName}'. Expected 'http'.");
+        if (string.IsNullOrWhiteSpace(entry.Url))
+            throw new InvalidOperationException($"HTTP extern '{externName}' requires 'url' in bindings.");
+
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        cts.CancelAfter(TimeSpan.FromSeconds(Math.Max(1, entry.TimeoutSeconds)));
+
+        using var req = new HttpRequestMessage(HttpMethod.Post, entry.Url);
+        req.Headers.TryAddWithoutValidation("X-AutoOrg-Correlation-Id", ctx.CorrelationId);
+        req.Headers.TryAddWithoutValidation("X-AutoOrg-Caller", ctx.CallerPrincipal);
+        if (entry.Headers is not null)
+            foreach (var (hk, hv) in entry.Headers)
+                req.Headers.TryAddWithoutValidation(hk, hv);
+
+        var body = JsonSerializer.Serialize(new
+        {
+            externName,
+            correlationId = ctx.CorrelationId,
+            caller = ctx.CallerPrincipal,
+            args
+        });
+        req.Content = new StringContent(body, Encoding.UTF8, "application/json");
+
+        using var resp = await _http.SendAsync(req, cts.Token).ConfigureAwait(false);
+        var text = await resp.Content.ReadAsStringAsync(cts.Token).ConfigureAwait(false);
+        if (!resp.IsSuccessStatusCode)
+            throw new HttpRequestException($"HTTP extern '{externName}' returned {(int)resp.StatusCode}: {text}");
+
+        return DeclarativeJsonHelpers.ExtractScalarResult(text);
+    }
+
+    public void Dispose()
+    {
+        if (_ownsHttp) _http.Dispose();
+    }
+}
+
+internal static class DeclarativeJsonHelpers
+{
+    public static object? ExtractScalarResult(string text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return "";
+        try
+        {
+            using var doc = JsonDocument.Parse(text);
+            var el = doc.RootElement.ValueKind == JsonValueKind.Object && doc.RootElement.TryGetProperty("result", out var r)
+                ? r
+                : doc.RootElement;
+            return el.ValueKind switch
+            {
+                JsonValueKind.True => true,
+                JsonValueKind.False => false,
+                JsonValueKind.Number => el.TryGetInt32(out var iv) ? iv : el.GetDouble(),
+                JsonValueKind.String => el.GetString(),
+                JsonValueKind.Null => null,
+                _ => el.GetRawText()
+            };
+        }
+        catch (JsonException)
+        {
+            return text;
+        }
+    }
+}
+
 public static class DeclarativeToolFactory
 {
     public static IReadOnlyList<IOrgToolAdapter> CreateFromBindings(FoundryRuntimeConfig config)
@@ -394,7 +553,17 @@ public static class DeclarativeToolFactory
             var kind = (entry.Backend ?? "native").ToLowerInvariant();
             if (kind == "mcp") list.Add(new McpToolAdapter(name, entry, config.BaseDirectory));
             else if (kind == "cli") list.Add(new CliToolAdapter(name, entry, config.BaseDirectory));
+            else if (kind == "http") list.Add(new HttpToolAdapter(name, entry));
         }
         return list;
+    }
+}
+
+public static class DeclarativeExternFactory
+{
+    public static IOrgExternDispatcher? CreateFromBindings(FoundryRuntimeConfig config)
+    {
+        if (config.ExternBindings is null || config.ExternBindings.Count == 0) return null;
+        return new HttpExternDispatcher(config.ExternBindings);
     }
 }

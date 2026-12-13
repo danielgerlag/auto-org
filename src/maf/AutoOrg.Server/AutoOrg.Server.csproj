@@ -1,0 +1,32 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <AssemblyName>aorg-server</AssemblyName>
+    <RootNamespace>AutoOrg.Server</RootNamespace>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <Description>No-code appliance and clustered server host for auto-org (.aorg / .orgir.json) supporting MAF, Rendezvous clustering, Microsoft Orleans 10.4.2, declarative HTTP/MCP/CLI tools, HTTP extern fn, and the live Visualizer UI.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\core\AutoOrg.Core\AutoOrg.Core.csproj" />
+    <ProjectReference Include="..\..\core\AutoOrg.Runtime\AutoOrg.Runtime.csproj" />
+    <ProjectReference Include="..\..\core\AutoOrg.Verify\AutoOrg.Verify.csproj" />
+    <ProjectReference Include="..\..\core\AutoOrg.Visualizer\AutoOrg.Visualizer.csproj" />
+    <ProjectReference Include="..\AutoOrg.Runtime.Foundry\AutoOrg.Runtime.Foundry.csproj" />
+    <ProjectReference Include="..\AutoOrg.Runtime.Orleans\AutoOrg.Runtime.Orleans.csproj" />
+    <ProjectReference Include="..\AutoOrg.Persistence.Postgres\AutoOrg.Persistence.Postgres.csproj" />
+    <ProjectReference Include="..\AutoOrg.Persistence.AzureStorage\AutoOrg.Persistence.AzureStorage.csproj" />
+    <ProjectReference Include="..\AutoOrg.Persistence.Cosmos\AutoOrg.Persistence.Cosmos.csproj" />
+    <ProjectReference Include="..\AutoOrg.Telemetry.Otlp\AutoOrg.Telemetry.Otlp.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Azure.Data.Tables" Version="12.11.0" />
+    <PackageReference Include="Microsoft.Orleans.Clustering.AzureStorage" Version="10.4.2" />
+    <PackageReference Include="Microsoft.Orleans.Persistence.AzureStorage" Version="10.4.2" />
+    <PackageReference Include="Microsoft.Orleans.Reminders.AzureStorage" Version="10.4.2" />
+  </ItemGroup>
+
+</Project>

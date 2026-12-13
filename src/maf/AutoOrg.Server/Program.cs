@@ -1,0 +1,14 @@
+using AutoOrg.Server;
+
+var options = AutoOrgServerOptions.ParseArgs(args);
+if (options.ShowHelp || (string.IsNullOrWhiteSpace(options.SpecPath) && string.IsNullOrWhiteSpace(options.BundlePath)))
+{
+    Console.WriteLine(AutoOrgServerOptions.UsageText);
+    return options.ShowHelp ? 0 : 1;
+}
+
+await using var server = await ApplianceHostBuilder.BuildAsync(options);
+Console.WriteLine($"aorg-server ({options.Mode}, cluster={options.ClusterMode}) listening on http://{options.BindHost}:{options.Port}" +
+                  (options.EnableUi ? $" (UI: http://{options.BindHost}:{options.Port}/ui)" : ""));
+await server.App.RunAsync();
+return 0;

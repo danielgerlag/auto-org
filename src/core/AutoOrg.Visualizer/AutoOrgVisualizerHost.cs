@@ -37,6 +37,12 @@ public static class AutoOrgVisualizerHost
         builder.WebHost.UseUrls($"http://127.0.0.1:{options.Port}");
 
         var app = builder.Build();
+        MapVisualizerEndpoints(app, options, uiPath: "/");
+        return app;
+    }
+
+    public static void MapVisualizerEndpoints(WebApplication app, VisualizerOptions options, string uiPath = "/")
+    {
         var jsonOpts = new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
 
         var sseSubscribers = new ConcurrentDictionary<Guid, Channel<string>>();
@@ -59,14 +65,15 @@ public static class AutoOrgVisualizerHost
         options.ApprovalBroker.OnApprovalResolved += (reqId, dec) => BroadcastSse("approval_resolved", new { requestId = reqId, decision = dec });
 
         var uiHtml = LoadEmbeddedUiHtml();
-        var topology = OrgTopologyBuilder.BuildTopology(options.Spec, options.FoundryConfig, options.VerifyReport);
         var defaultEntry = ResolveDefaultEntry(options.Spec, options.PresetScenarios);
 
-        app.MapGet("/", () => Results.Content(uiHtml, "text/html; charset=utf-8"));
+        app.MapGet(uiPath, () => Results.Content(uiHtml, "text/html; charset=utf-8"));
 
         app.MapGet("/api/bootstrap", () =>
         {
-            var memories = options.Spec.Memories.ToDictionary(
+            var activeSpec = options.Engine.ActiveBundle.Spec;
+            var topology = OrgTopologyBuilder.BuildTopology(activeSpec, options.FoundryConfig, options.VerifyReport);
+            var memories = activeSpec.Memories.ToDictionary(
                 m => m.Name,
                 m => new
                 {
@@ -229,8 +236,6 @@ public static class AutoOrgVisualizerHost
             options.Engine.BroadcastMemorySnapshot(storeName, "curator");
             return Results.Ok(new { action, promoted = count });
         });
-
-        return app;
     }
 
     private sealed record DefaultEntryInfo(

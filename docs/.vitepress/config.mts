@@ -103,6 +103,7 @@ export default defineConfig({
           { text: 'Formal Verification', link: '/verification' },
           { text: 'Testing & Simulation', link: '/testing' },
           { text: 'Runtimes Overview', link: '/runtimes' },
+          { text: 'No-Code Server (aorg-server)', link: '/server' },
           { text: 'Runtime Target Spec', link: '/runtime-target-spec' },
           { text: 'CLI & Authoring Skills', link: '/cli' }
         ]
@@ -164,6 +165,7 @@ export default defineConfig({
         collapsed: false,
         items: [
           { text: 'Runtimes Overview', link: '/runtimes' },
+          { text: 'No-Code Server (aorg-server)', link: '/server' },
           { text: 'Runtime Target Spec', link: '/runtime-target-spec' },
           { text: 'CLI & Authoring Skills', link: '/cli' },
           { text: 'Roadmap', link: '/roadmap' }

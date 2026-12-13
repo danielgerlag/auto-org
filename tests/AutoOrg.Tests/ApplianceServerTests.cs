@@ -1,0 +1,520 @@
+using System.Collections.Concurrent;
+using System.Net;
+using System.Net.Sockets;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using AutoOrg.Core;
+using AutoOrg.Runtime.Foundry;
+using AutoOrg.Server;
+using AutoOrg.Verify;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
+using Xunit;
+
+namespace AutoOrg.Tests;
+
+public sealed class ApplianceServerTests
+{
+    private static int GetFreePort()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        return ((IPEndPoint)listener.LocalEndpoint).Port;
+    }
+
+    private static string ComputeHmac(string body, string secret)
+    {
+        var mac = HMACSHA256.HashData(Encoding.UTF8.GetBytes(secret), Encoding.UTF8.GetBytes(body));
+        return "sha256=" + Convert.ToHexString(mac).ToLowerInvariant();
+    }
+
+    private const string ApplianceSpecV1 = """
+        org ApplianceShop version "1.0.0" {
+          msg PlaceOrder(order_id: Id, amount_usd: Int)
+          msg OrderSettled(order_id: Id, net_usd: Int)
+          msg ApprovalGranted(order_id: Id, role: Str, payload_hash: Hash)
+
+          role FinanceLead {
+            sla: 4h on_timeout -> default_reject
+          }
+
+          tool PayoutApi {
+            effect: external_irreversible
+            op pay(order_id: Id, net_usd: Int) -> Str
+          }
+
+          extern fn calc_discount(amount_usd: Int) -> Int
+            ensures result >= 0 && result <= amount_usd
+
+          memory OrderLog : log {
+            classification: Public
+          }
+
+          memory_group OpsMem {
+            OrderLog: read | append
+          }
+
+          actor CheckoutActor keyed_by(order_id: Id) {
+            memory_groups: [OpsMem]
+            state {
+              settled: Bool = false
+              net_usd: Int = 0
+              awaiting_approval: Bool = false
+              approvals: Set<Role> = {}
+            }
+
+            on o: PlaceOrder from Gateway {
+              require !settled
+              let disc = extern calc_discount(o.amount_usd)
+              let net = o.amount_usd - disc
+              net_usd = net
+              if net > 500 {
+                awaiting_approval = true
+                request_approval {FinanceLead} on_hash o.order_id
+              } else {
+                settled = true
+                call PayoutApi.pay(o.order_id, net)
+                append OrderLog(o.order_id)
+                emit OrderSettled(o.order_id, net) -> External
+              }
+            }
+
+            on a: ApprovalGranted from FinanceLead {
+              require awaiting_approval
+              require !settled
+              approvals += a.role
+              if {FinanceLead} subset_of approvals {
+                awaiting_approval = false
+                settled = true
+                call PayoutApi.pay(a.order_id, net_usd)
+                append OrderLog(a.order_id)
+                emit OrderSettled(a.order_id, net_usd) -> External
+              }
+            }
+          }
+
+          verify CheckoutProof {
+            bounds { Id: {"O1"} amount_usd: {100, 800} calc_discount: {0, 10, 80} MaxMailboxes: {4} MaxAgentSteps: {0} }
+            world_emit Gateway : PlaceOrder -> CheckoutActor
+            invariant NeverNegativeNet:
+              always forall c in CheckoutActor: c.net_usd >= 0
+          }
+        }
+        """;
+
+    [Fact]
+    public async Task ApplianceServer_EndToEnd_HttpTool_HttpExternEnsuresRollback_SignedApprovals_Ui_And_HotSwap()
+    {
+        var tmpDir = Path.Combine(Path.GetTempPath(), $"aorg-srv-e2e-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmpDir);
+        try
+        {
+            // 1. Real downstream HTTP mock microservice (PayoutApi HTTP tool + calc_discount HTTP extern + webhook egress)
+            var extPort = GetFreePort();
+            var payoutCalls = new ConcurrentBag<(string IdempotencyKey, string OrderId, int NetUsd)>();
+            var egressCalls = new ConcurrentBag<string>();
+
+            var extBuilder = WebApplication.CreateBuilder();
+            extBuilder.WebHost.UseUrls($"http://127.0.0.1:{extPort}");
+            await using var extApp = extBuilder.Build();
+
+            extApp.MapPost("/tools/payout/pay", async (HttpContext ctx) =>
+            {
+                var idem = ctx.Request.Headers["Idempotency-Key"].FirstOrDefault() ?? "";
+                using var doc = await JsonDocument.ParseAsync(ctx.Request.Body);
+                var args = doc.RootElement.GetProperty("args");
+                var oid = args.GetProperty("order_id").GetString()!;
+                var net = args.GetProperty("net_usd").GetInt32();
+                payoutCalls.Add((idem, oid, net));
+                return Results.Json(new { result = $"paid:{oid}:{net}" });
+            });
+
+            extApp.MapPost("/externs/calc_discount", async (HttpContext ctx) =>
+            {
+                using var doc = await JsonDocument.ParseAsync(ctx.Request.Body);
+                var amount = doc.RootElement.GetProperty("args").GetProperty("amount_usd").GetInt32();
+                // Amount == 777 triggers an intentional buggy extern returning 9999 (> amount_usd) to test `ensures` rollback!
+                int disc = amount == 777 ? 9999 : amount / 10;
+                return Results.Json(new { result = disc });
+            });
+
+            extApp.MapPost("/egress", async (HttpContext ctx) =>
+            {
+                using var reader = new StreamReader(ctx.Request.Body);
+                egressCalls.Add(await reader.ReadToEndAsync());
+                return Results.Ok();
+            });
+
+            await extApp.StartAsync();
+
+            // 2. Write .aorg spec + declarative TOML bindings (zero C# glue!)
+            var specPath = Path.Combine(tmpDir, "shop.aorg");
+            await File.WriteAllTextAsync(specPath, ApplianceSpecV1);
+
+            const string ingressSecret = "ing-secret-123";
+            const string approvalSecret = "appr-secret-456";
+            var bindingsPath = Path.Combine(tmpDir, "aorg.toml");
+            await File.WriteAllTextAsync(bindingsPath, $"""
+                [actors]
+                backend = "json_dir"
+                path = "actors"
+
+                [memories.OrderLog]
+                backend = "jsonl_hash_log"
+                path = "order-log.jsonl"
+
+                [tools.PayoutApi]
+                backend = "http"
+                url = "http://127.0.0.1:{extPort}/tools/payout"
+
+                [externs.calc_discount]
+                backend = "http"
+                url = "http://127.0.0.1:{extPort}/externs/calc_discount"
+
+                [server]
+                ingress_hmac_secret = "{ingressSecret}"
+                egress_webhook_url = "http://127.0.0.1:{extPort}/egress"
+                approval_mode = "interactive"
+                approval_hmac_secret = "{approvalSecret}"
+                approval_role.FinanceLead = "*@finance.corp"
+                """);
+
+            // 3. Boot aorg-server in Appliance Mode with --ui enabled!
+            var serverPort = GetFreePort();
+            await using var server = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
+            {
+                Mode = "appliance",
+                SpecPath = specPath,
+                BindingsPath = bindingsPath,
+                BindHost = "127.0.0.1",
+                Port = serverPort,
+                EnableUi = true,
+                Watch = false
+            });
+            await server.App.StartAsync();
+
+            using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{serverPort}") };
+
+            // 4. Verify /healthz, embedded Visualizer /ui, and /api/bootstrap
+            var health = JsonDocument.Parse(await http.GetStringAsync("/healthz")).RootElement;
+            Assert.True(health.GetProperty("ok").GetBoolean());
+            Assert.Equal("ApplianceShop", health.GetProperty("org").GetString());
+            var lawV1 = health.GetProperty("lawSha256").GetString()!;
+
+            var uiHtml = await http.GetStringAsync("/ui");
+            Assert.Contains("<html", uiHtml, StringComparison.OrdinalIgnoreCase);
+            var bootJson = JsonDocument.Parse(await http.GetStringAsync("/api/bootstrap")).RootElement;
+            Assert.Equal(lawV1, bootJson.GetProperty("bundle").GetProperty("lawSha256").GetString());
+
+            // 5. Verify unsigned ingress request is rejected with 401
+            var lowBody = JsonSerializer.Serialize(new
+            {
+                correlationId = "ORD-LOW-1",
+                sender = "Gateway",
+                envelopeId = "env-low-1",
+                payload = new { order_id = "ORD-LOW-1", amount_usd = 200 }
+            });
+            var unauthResp = await http.PostAsync("/v1/ingress/CheckoutActor/PlaceOrder", new StringContent(lowBody, Encoding.UTF8, "application/json"));
+            Assert.Equal(HttpStatusCode.Unauthorized, unauthResp.StatusCode);
+
+            // 6. Send HMAC-signed low-value order -> HTTP extern returns 20 discount -> net=180 -> HTTP PayoutApi called with Idempotency-Key!
+            using (var req = new HttpRequestMessage(HttpMethod.Post, "/v1/ingress/CheckoutActor/PlaceOrder"))
+            {
+                req.Headers.Add("X-AutoOrg-Signature", ComputeHmac(lowBody, ingressSecret));
+                req.Content = new StringContent(lowBody, Encoding.UTF8, "application/json");
+                var resp = await http.SendAsync(req);
+                resp.EnsureSuccessStatusCode();
+                var json = JsonDocument.Parse(await resp.Content.ReadAsStringAsync()).RootElement;
+                Assert.True(json.GetProperty("ok").GetBoolean());
+                Assert.Single(json.GetProperty("externalOutputs").EnumerateArray());
+            }
+
+            var paidLow = Assert.Single(payoutCalls);
+            Assert.Equal("ORD-LOW-1", paidLow.OrderId);
+            Assert.Equal(180, paidLow.NetUsd);
+            Assert.False(string.IsNullOrWhiteSpace(paidLow.IdempotencyKey));
+
+            // Check persisted state & hash-chained memory via REST API
+            var lowState = JsonDocument.Parse(await http.GetStringAsync("/v1/state/CheckoutActor/ORD-LOW-1")).RootElement;
+            Assert.True(lowState.GetProperty("fields").GetProperty("settled").GetBoolean());
+            Assert.Equal(180, lowState.GetProperty("fields").GetProperty("net_usd").GetInt32());
+
+            var memResp = JsonDocument.Parse(await http.GetStringAsync("/v1/memories/OrderLog")).RootElement;
+            Assert.Contains(memResp.GetProperty("canonical").EnumerateArray().Select(e => e.GetString() ?? ""), e => e.Contains("ORD-LOW-1"));
+
+            // Wait briefly for async webhook egress delivery
+            for (int i = 0; i < 20 && egressCalls.IsEmpty; i++) await Task.Delay(50);
+            Assert.NotEmpty(egressCalls);
+
+            // 7. Buggy HTTP extern (amount_usd = 777 -> returns 9999 > 777) MUST fail with 422 ENSURES_VIOLATION and ZERO PayoutApi call!
+            var badBody = JsonSerializer.Serialize(new
+            {
+                correlationId = "ORD-BAD-1",
+                sender = "Gateway",
+                envelopeId = "env-bad-1",
+                payload = new { order_id = "ORD-BAD-1", amount_usd = 777 }
+            });
+            using (var req = new HttpRequestMessage(HttpMethod.Post, "/v1/ingress/CheckoutActor/PlaceOrder"))
+            {
+                req.Headers.Add("X-AutoOrg-Signature", ComputeHmac(badBody, ingressSecret));
+                req.Content = new StringContent(badBody, Encoding.UTF8, "application/json");
+                var resp = await http.SendAsync(req);
+                Assert.Equal(HttpStatusCode.UnprocessableEntity, resp.StatusCode);
+                var errText = await resp.Content.ReadAsStringAsync();
+                Assert.Contains("ENSURES_VIOLATION", errText);
+            }
+            Assert.Single(payoutCalls); // Still ONLY ORD-LOW-1!
+
+            // 8. High-value order ($800 -> net=$720 > $500) parks in Interactive Approval Inbox, rejects unauthorized principal, accepts signed FinanceLead!
+            var hiBody = JsonSerializer.Serialize(new
+            {
+                correlationId = "ORD-HI-1",
+                sender = "Gateway",
+                envelopeId = "env-hi-1",
+                payload = new { order_id = "ORD-HI-1", amount_usd = 800 }
+            });
+            var hiTask = Task.Run(async () =>
+            {
+                using var req = new HttpRequestMessage(HttpMethod.Post, "/v1/ingress/CheckoutActor/PlaceOrder");
+                req.Headers.Add("X-AutoOrg-Signature", ComputeHmac(hiBody, ingressSecret));
+                req.Content = new StringContent(hiBody, Encoding.UTF8, "application/json");
+                return await http.SendAsync(req);
+            });
+
+            string? reqId = null;
+            for (int i = 0; i < 40 && reqId is null; i++)
+            {
+                var pend = JsonDocument.Parse(await http.GetStringAsync("/v1/approvals/pending")).RootElement.GetProperty("pending");
+                if (pend.GetArrayLength() > 0)
+                    reqId = pend[0].GetProperty("requestId").GetString();
+                else
+                    await Task.Delay(50);
+            }
+            Assert.NotNull(reqId);
+
+            // Unauthorized principal must fail with 403
+            var verifier = new SignedApprovalVerifier("ApplianceShop", approvalSecret);
+            var badSig = verifier.Sign("ORD-HI-1", "CheckoutActor", "FinanceLead", "ORD-HI-1", "intern@other.org", true);
+            var denyResp = await http.PostAsync($"/v1/approvals/{reqId}/decide", new StringContent(
+                JsonSerializer.Serialize(new { approved = true, principal = "intern@other.org", signatureHex = badSig }),
+                Encoding.UTF8, "application/json"));
+            Assert.Equal(HttpStatusCode.Forbidden, denyResp.StatusCode);
+
+            // Valid signed FinanceLead decision unblocks & settles ORD-HI-1!
+            var goodSig = verifier.Sign("ORD-HI-1", "CheckoutActor", "FinanceLead", "ORD-HI-1", "cfo@finance.corp", true);
+            var okResp = await http.PostAsync($"/v1/approvals/{reqId}/decide", new StringContent(
+                JsonSerializer.Serialize(new { approved = true, principal = "cfo@finance.corp", signatureHex = goodSig }),
+                Encoding.UTF8, "application/json"));
+            okResp.EnsureSuccessStatusCode();
+
+            var hiResult = await hiTask;
+            hiResult.EnsureSuccessStatusCode();
+            Assert.Equal(2, payoutCalls.Count);
+            Assert.Contains(payoutCalls, c => c.OrderId == "ORD-HI-1" && c.NetUsd == 720);
+
+            // 9. Hot-swap law reload: update threshold in .aorg from 500 -> 600 and reload live!
+            await File.WriteAllTextAsync(specPath, ApplianceSpecV1.Replace("if net > 500", "if net > 600"));
+            var (reloaded, detail) = await server.TryReloadSpecAsync!(CancellationToken.None);
+            Assert.True(reloaded, detail);
+
+            var healthAfter = JsonDocument.Parse(await http.GetStringAsync("/healthz")).RootElement;
+            Assert.NotEqual(lawV1, healthAfter.GetProperty("lawSha256").GetString());
+            // Previous state preserved across hot-swap!
+            var lowAfter = JsonDocument.Parse(await http.GetStringAsync("/v1/state/CheckoutActor/ORD-LOW-1")).RootElement;
+            Assert.True(lowAfter.GetProperty("fields").GetProperty("settled").GetBoolean());
+
+            await server.App.StopAsync();
+            await extApp.StopAsync();
+        }
+        finally
+        {
+            try { Directory.Delete(tmpDir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task ApplianceServer_RendezvousCluster_ForwardsAcrossRealHttpNodes_And_OrleansModeRunsSealedBundle()
+    {
+        var tmpDir = Path.Combine(Path.GetTempPath(), $"aorg-srv-cluster-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmpDir);
+        try
+        {
+            const string simpleSpec = """
+                org ClusterEcho version "1.0.0" {
+                  msg Ping(item_id: Id, value: Int)
+                  tool SinkApi {
+                    effect: external_irreversible
+                    op record(item_id: Id, value: Int) -> Str
+                  }
+                  actor ItemActor keyed_by(item_id: Id) {
+                    state { total: Int = 0 }
+                    on p: Ping from Client {
+                      total = total + p.value
+                      call SinkApi.record(p.item_id, p.value)
+                    }
+                  }
+                  verify EchoProof {
+                    bounds { Id: {"I1"} value: {10} MaxMailboxes: {3} MaxAgentSteps: {0} }
+                    world_emit Client : Ping -> ItemActor
+                    invariant NonNeg: always forall i in ItemActor: i.total >= 0
+                  }
+                }
+                """;
+
+            var sinkPort = GetFreePort();
+            var sinkHits = new ConcurrentBag<string>();
+            var sinkBuilder = WebApplication.CreateBuilder();
+            sinkBuilder.WebHost.UseUrls($"http://127.0.0.1:{sinkPort}");
+            await using var sinkApp = sinkBuilder.Build();
+            sinkApp.MapPost("/sink/record", async (HttpContext ctx) =>
+            {
+                using var doc = await JsonDocument.ParseAsync(ctx.Request.Body);
+                sinkHits.Add(doc.RootElement.GetProperty("args").GetProperty("item_id").GetString()!);
+                return Results.Json(new { result = "ok" });
+            });
+            var mcpAuthCalls = new ConcurrentBag<(string ToolName, string Auth, string Idem)>();
+            sinkApp.MapPost("/mcp", async (HttpContext ctx) =>
+            {
+                var auth = ctx.Request.Headers.Authorization.ToString();
+                var idem = ctx.Request.Headers["Idempotency-Key"].ToString();
+                using var doc = await JsonDocument.ParseAsync(ctx.Request.Body);
+                var id = doc.RootElement.GetProperty("id").GetInt32();
+                var method = doc.RootElement.GetProperty("method").GetString();
+                if (method == "initialize")
+                    return Results.Json(new { jsonrpc = "2.0", id, result = new { protocolVersion = "2024-11-05", capabilities = new { } } });
+                var toolCallName = doc.RootElement.GetProperty("params").GetProperty("name").GetString()!;
+                mcpAuthCalls.Add((toolCallName, auth, idem));
+                return Results.Json(new { jsonrpc = "2.0", id, result = new { content = new[] { new { type = "text", text = "mcp-ok" } } } });
+            });
+            await sinkApp.StartAsync();
+
+            // Verify McpToolAdapter forwards header.Authorization, Idempotency-Key, and map.* over Streamable HTTP MCP
+            var mcpAdapter = new McpToolAdapter("SinkApi", new ToolBindingEntry(
+                Backend: "mcp",
+                Transport: "http",
+                Url: $"http://127.0.0.1:{sinkPort}/mcp",
+                OpMap: new Dictionary<string, string> { ["record"] = "mcp_record_item" },
+                Headers: new Dictionary<string, string> { ["Authorization"] = "Bearer mcp-secret-token" }));
+            var mcpRes = await mcpAdapter.InvokeAsync("record", new OrgCallContext("CORR-MCP", "ItemActor", "idem-mcp-1"), new Dictionary<string, object?> { ["item_id"] = "M1", ["value"] = 5 });
+            Assert.Equal("mcp-ok", mcpRes);
+            var mcpHit = Assert.Single(mcpAuthCalls);
+            Assert.Equal("mcp_record_item", mcpHit.ToolName);
+            Assert.Equal("Bearer mcp-secret-token", mcpHit.Auth);
+            Assert.Equal("idem-mcp-1", mcpHit.Idem);
+            mcpAdapter.Dispose();
+
+            var specPath = Path.Combine(tmpDir, "echo.aorg");
+            await File.WriteAllTextAsync(specPath, simpleSpec);
+            var bindingsPath = Path.Combine(tmpDir, "aorg.toml");
+            await File.WriteAllTextAsync(bindingsPath, $"""
+                [tools.SinkApi]
+                backend = "http"
+                url = "http://127.0.0.1:{sinkPort}/sink"
+                """);
+
+            // 1. Two-node Rendezvous cluster over real HTTP (/internal/deliver)
+            var p1 = GetFreePort();
+            var p2 = GetFreePort();
+            var ring = new[]
+            {
+                new ClusterPeer("node-1", $"http://127.0.0.1:{p1}"),
+                new ClusterPeer("node-2", $"http://127.0.0.1:{p2}"),
+            };
+
+            await using var node1 = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
+            {
+                SpecPath = specPath, BindingsPath = bindingsPath, ClusterMode = "rendezvous",
+                BindHost = "127.0.0.1", Port = p1, PodIp = "node-1", PodName = "node-1", StaticPeers = ring
+            });
+            await using var node2 = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
+            {
+                SpecPath = specPath, BindingsPath = bindingsPath, ClusterMode = "rendezvous",
+                BindHost = "127.0.0.1", Port = p2, PodIp = "node-2", PodName = "node-2", StaticPeers = ring
+            });
+            await node1.App.StartAsync();
+            await node2.App.StartAsync();
+
+            // Pick a key guaranteed to be owned by node-2, send it to node-1 -> must forward to node-2!
+            string keyForNode2 = Enumerable.Range(1, 50)
+                .Select(i => $"item-{i}")
+                .First(k => OrgClusterRouter.PickOwner("ItemActor", k, ring).PeerId == "node-2");
+
+            using var http = new HttpClient();
+            var ringJson = JsonDocument.Parse(await http.GetStringAsync($"http://127.0.0.1:{p1}/ring")).RootElement;
+            Assert.Equal(2, ringJson.GetProperty("peers").GetArrayLength());
+
+            var body = JsonSerializer.Serialize(new
+            {
+                correlationId = keyForNode2,
+                sender = "Client",
+                envelopeId = $"env-{keyForNode2}",
+                payload = new { item_id = keyForNode2, value = 42 }
+            });
+            var resp = await http.PostAsync($"http://127.0.0.1:{p1}/v1/ingress/ItemActor/Ping", new StringContent(body, Encoding.UTF8, "application/json"));
+            resp.EnsureSuccessStatusCode();
+
+            // State must live on node-2 (owner), NOT node-1!
+            var n2State = JsonDocument.Parse(await http.GetStringAsync($"http://127.0.0.1:{p2}/v1/state/ItemActor/{keyForNode2}")).RootElement;
+            Assert.Equal(42, n2State.GetProperty("fields").GetProperty("total").GetInt32());
+            var n1StateResp = await http.GetAsync($"http://127.0.0.1:{p1}/v1/state/ItemActor/{keyForNode2}");
+            Assert.Equal(HttpStatusCode.NotFound, n1StateResp.StatusCode);
+
+            await node1.App.StopAsync();
+            await node2.App.StopAsync();
+
+            // 2. Sealed StrictFormal --bundle + Orleans Appliance Mode (--cluster orleans --orleans-localhost)
+            var parsed = AorgParser.Parse(simpleSpec);
+            var devBundle = OrgBundle.Build(parsed, simpleSpec, new ProofAttestation("dev_bfs", true, 5, 5, ["NonNeg"], "test"));
+            var devBundlePath = Path.Combine(tmpDir, "dev.orgir.json");
+            await File.WriteAllTextAsync(devBundlePath, devBundle.ToManifestJson());
+
+            // Default StrictFormal policy MUST reject a dev_bfs bundle!
+            await Assert.ThrowsAsync<OrgBundleIntegrityException>(async () =>
+                await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
+                {
+                    BundlePath = devBundlePath, BindingsPath = bindingsPath, BindHost = "127.0.0.1", Port = GetFreePort()
+                }));
+
+            var strictBundle = OrgBundle.Build(parsed, simpleSpec, new ProofAttestation("strict_formal", true, 5, 5, ["NonNeg"], "TLC"));
+            var strictBundlePath = Path.Combine(tmpDir, "strict.orgir.json");
+            await File.WriteAllTextAsync(strictBundlePath, strictBundle.ToManifestJson());
+
+            var orlPort = GetFreePort();
+            var siloPort = GetFreePort();
+            var gwPort = GetFreePort();
+            await using var orlServer = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
+            {
+                BundlePath = strictBundlePath, BindingsPath = bindingsPath, ClusterMode = "orleans",
+                OrleansUseLocalhost = true, OrleansSiloPort = siloPort, OrleansGatewayPort = gwPort,
+                BindHost = "127.0.0.1", Port = orlPort, PodIp = "127.0.0.1", PodName = "orl-1"
+            });
+            await orlServer.App.StartAsync();
+
+            var orlHealth = JsonDocument.Parse(await http.GetStringAsync($"http://127.0.0.1:{orlPort}/healthz")).RootElement;
+            Assert.Equal("orleans", orlHealth.GetProperty("cluster").GetString());
+
+            var orlBody = JsonSerializer.Serialize(new
+            {
+                correlationId = "ORL-99",
+                sender = "Client",
+                envelopeId = "env-orl-99",
+                payload = new { item_id = "ORL-99", value = 99 }
+            });
+            var orlResp = await http.PostAsync($"http://127.0.0.1:{orlPort}/v1/ingress/ItemActor/Ping", new StringContent(orlBody, Encoding.UTF8, "application/json"));
+            orlResp.EnsureSuccessStatusCode();
+
+            var orlState = JsonDocument.Parse(await http.GetStringAsync($"http://127.0.0.1:{orlPort}/v1/state/ItemActor/ORL-99")).RootElement;
+            Assert.Equal(99, orlState.GetProperty("fields").GetProperty("total").GetInt32());
+            Assert.Contains("ORL-99", sinkHits);
+
+            await orlServer.App.StopAsync();
+            await sinkApp.StopAsync();
+        }
+        finally
+        {
+            try { Directory.Delete(tmpDir, recursive: true); } catch { }
+        }
+    }
+}

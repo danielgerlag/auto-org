@@ -25,6 +25,7 @@
     <Project Path="src/maf/AutoOrg.Persistence.Postgres/AutoOrg.Persistence.Postgres.csproj" />
     <Project Path="src/maf/AutoOrg.Runtime.Foundry/AutoOrg.Runtime.Foundry.csproj" />
     <Project Path="src/maf/AutoOrg.Runtime.Orleans/AutoOrg.Runtime.Orleans.csproj" />
+    <Project Path="src/maf/AutoOrg.Server/AutoOrg.Server.csproj" />
     <Project Path="src/maf/AutoOrg.Telemetry.Otlp/AutoOrg.Telemetry.Otlp.csproj" />
   </Folder>
   <Folder Name="/tests/">

@@ -47,13 +47,13 @@ The goal is straightforward: define an autonomous organization, including its Sy
 
 ---
 
-## Phase 4: v2.1 no-code `aorg-server` host (Planned)
+## Phase 4: v2.1 no-code `aorg-server` host (In Progress)
 
-A single `.NET 10` server binary and chiseled container image (`aorg-server`) that runs any `.aorg` spec or sealed `.orgir.json` `OrgBundle` without writing host code. Reuses the existing `.NET 10` compiler, `OrgFabricEngine`, `AutoOrg.Runtime.Orleans`, `OrgClusterRouter`, declarative `[tools.*]` drivers (`http`, `mcp`, `openapi`, `a2a`), persistence plugins, OTLP telemetry, and embedded Visualizer UI.
+A single `.NET 10` server binary and chiseled container image (`aorg-server`) that runs any `.aorg` spec or sealed `.orgir.json` `OrgBundle` without writing host code. Reuses the existing `.NET 10` compiler, `OrgFabricEngine`, `AutoOrg.Runtime.Orleans`, `OrgClusterRouter`, declarative `[tools.*]` drivers (`http`, `mcp`, `cli`), persistence plugins, OTLP telemetry, and embedded Visualizer UI. See [No-code server (`aorg-server`)](/server).
 
-### Phase 4A: Appliance mode (dev tool and GitOps production host)
+### Phase 4A: Appliance mode (Done)
 
-Immutable single-org server configured statically at startup via `--spec` / `--bundle` and `--bindings`:
+Immutable single-org server (`src/maf/AutoOrg.Server`) configured statically at startup via `--spec` / `--bundle` and `--bindings`:
 
 - **Zero-dependency dev workflow.** `aorg-server --mode appliance --spec company.aorg --bindings aorg.dev.toml --ui --watch` auto-compiles and BFS-verifies on boot, hot-reloads on file edits (via `HotSwapLawBundle` / `UpgradeBundleAsync`), defaults to `in_memory` / `json_dir`, and serves the live Visualizer UI plus an interactive Approval Inbox on one port.
 - **Immutable production container.** `aorg-server --mode appliance --bundle company.orgir.json --bindings aorg.prod.toml` enforces `ProofPolicy.Production` / `StrictFormal`, rejects unverified specs, and binds all `tool` declarations to declarative MCP, HTTP, OpenAPI, or A2A backends in TOML.

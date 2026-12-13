@@ -1,0 +1,145 @@
+using AutoOrg.Core;
+using AutoOrg.Runtime.Foundry;
+
+namespace AutoOrg.Server;
+
+public sealed record AutoOrgServerOptions
+{
+    public string Mode { get; init; } = "appliance";
+    public string? SpecPath { get; init; }
+    public string? BundlePath { get; init; }
+    public string? BindingsPath { get; init; }
+    public ProofPolicy? ProofPolicyOverride { get; init; }
+    public string ClusterMode { get; init; } = "none"; // "none" | "rendezvous" | "orleans"
+    public string BindHost { get; init; } = "0.0.0.0";
+    public int Port { get; init; } = 8080;
+    public bool EnableUi { get; init; }
+    public bool Watch { get; init; }
+    public string? ApprovalModeOverride { get; init; } // "interactive" | "auto" | "deferred" | "webhook"
+
+    // Clustering / K8s options (env-var friendly)
+    public string PodIp { get; init; } = Environment.GetEnvironmentVariable("POD_IP") ?? "127.0.0.1";
+    public string PodName { get; init; } = Environment.GetEnvironmentVariable("POD_NAME") ?? Environment.MachineName;
+    public string? HeadlessDnsHost { get; init; } = Environment.GetEnvironmentVariable("CLUSTER_HEADLESS_HOST");
+    public int? PeerPortOverride { get; init; }
+    public IReadOnlyList<ClusterPeer>? StaticPeers { get; init; }
+    public string? OrleansStorageConn { get; init; } = Environment.GetEnvironmentVariable("ORLEANS_STORAGE_CONN");
+    public string? OrleansTableUri { get; init; } = Environment.GetEnvironmentVariable("ORLEANS_TABLE_URI");
+    public bool OrleansUseLocalhost { get; init; }
+    public int OrleansSiloPort { get; init; } = 11111;
+    public int OrleansGatewayPort { get; init; } = 30000;
+    public bool ShowHelp { get; init; }
+
+    public ProofPolicy EffectiveProofPolicy => ProofPolicyOverride
+        ?? (!string.IsNullOrWhiteSpace(BundlePath) ? ProofPolicy.StrictFormal : ProofPolicy.DevBfs);
+
+    public int EffectivePeerPort => PeerPortOverride
+        ?? (int.TryParse(Environment.GetEnvironmentVariable("CLUSTER_PORT"), out var envPort) ? envPort : Port);
+
+    public static AutoOrgServerOptions ParseArgs(string[] args)
+    {
+        var opts = new AutoOrgServerOptions
+        {
+            Mode = Environment.GetEnvironmentVariable("AORG_MODE") ?? "appliance",
+            SpecPath = Environment.GetEnvironmentVariable("AORG_SPEC"),
+            BundlePath = Environment.GetEnvironmentVariable("AORG_BUNDLE"),
+            BindingsPath = Environment.GetEnvironmentVariable("AORG_BINDINGS"),
+            ClusterMode = Environment.GetEnvironmentVariable("AORG_CLUSTER") ?? "none",
+            BindHost = Environment.GetEnvironmentVariable("AORG_HOST") ?? "0.0.0.0",
+            Port = int.TryParse(Environment.GetEnvironmentVariable("AORG_PORT"), out var ep) ? ep : 8080,
+            EnableUi = string.Equals(Environment.GetEnvironmentVariable("AORG_UI"), "true", StringComparison.OrdinalIgnoreCase),
+            Watch = string.Equals(Environment.GetEnvironmentVariable("AORG_WATCH"), "true", StringComparison.OrdinalIgnoreCase),
+            ApprovalModeOverride = Environment.GetEnvironmentVariable("AORG_APPROVALS"),
+        };
+
+        for (int i = 0; i < args.Length; i++)
+        {
+            string arg = args[i];
+            string NextVal() => i + 1 < args.Length ? args[++i] : throw new ArgumentException($"Missing value for '{arg}'.");
+
+            switch (arg)
+            {
+                case "-h":
+                case "--help":
+                    opts = opts with { ShowHelp = true };
+                    break;
+                case "--mode":
+                    opts = opts with { Mode = NextVal().ToLowerInvariant() };
+                    break;
+                case "--spec":
+                    opts = opts with { SpecPath = NextVal() };
+                    break;
+                case "--bundle":
+                    opts = opts with { BundlePath = NextVal() };
+                    break;
+                case "--bindings":
+                    opts = opts with { BindingsPath = NextVal() };
+                    break;
+                case "--proof-policy":
+                    opts = opts with { ProofPolicyOverride = ParseProofPolicy(NextVal()) };
+                    break;
+                case "--cluster":
+                    opts = opts with { ClusterMode = NextVal().ToLowerInvariant() };
+                    break;
+                case "--host":
+                    opts = opts with { BindHost = NextVal() };
+                    break;
+                case "--port":
+                    opts = opts with { Port = int.Parse(NextVal()) };
+                    break;
+                case "--ui":
+                    opts = opts with { EnableUi = true };
+                    break;
+                case "--watch":
+                    opts = opts with { Watch = true };
+                    break;
+                case "--approvals":
+                    opts = opts with { ApprovalModeOverride = NextVal().ToLowerInvariant() };
+                    break;
+                case "--headless-host":
+                    opts = opts with { HeadlessDnsHost = NextVal() };
+                    break;
+                case "--pod-ip":
+                    opts = opts with { PodIp = NextVal() };
+                    break;
+                case "--orleans-localhost":
+                    opts = opts with { OrleansUseLocalhost = true };
+                    break;
+                default:
+                    throw new ArgumentException($"Unknown option '{arg}'. Run 'aorg-server --help' for usage.");
+            }
+        }
+        return opts;
+    }
+
+    private static ProofPolicy ParseProofPolicy(string raw) => raw.ToLowerInvariant() switch
+    {
+        "unsafe" or "unverified" => ProofPolicy.UnsafeUnverified,
+        "dev" or "dev_bfs" or "devbfs" => ProofPolicy.DevBfs,
+        "prod" or "production" or "strict" or "strict_formal" or "strictformal" => ProofPolicy.StrictFormal,
+        _ => throw new ArgumentException($"Invalid --proof-policy '{raw}'. Expected 'dev', 'strict-formal', or 'unsafe'.")
+    };
+
+    public static string UsageText => """
+        aorg-server — No-code appliance host for auto-org (.aorg / .orgir.json)
+
+        Usage:
+          aorg-server --spec <file.aorg> [--bindings <aorg.toml>] [options]
+          aorg-server --bundle <file.orgir.json> [--bindings <aorg.toml>] [options]
+
+        Options:
+          --mode appliance                      Server mode (default: appliance)
+          --spec <path.aorg>                    Parse, verify (BFS), and run a .aorg source file
+          --bundle <path.orgir.json>            Load a sealed proof-carrying OrgBundle
+          --bindings <path.toml>                Declarative TOML bindings ([actors], [memories.*], [tools.*], [externs.*], [server])
+          --proof-policy dev|production|strict  Bundle proof policy (default: dev for --spec, production for --bundle)
+          --cluster none|rendezvous|orleans     Clustering mode (default: none)
+          --host <ip>                           Bind host (default: 0.0.0.0)
+          --port <port>                         HTTP port (default: 8080)
+          --ui                                  Serve embedded live Visualizer UI at /ui
+          --watch                               Watch --spec for edits and hot-swap/migrate live
+          --approvals interactive|auto|deferred|webhook  Approval handling mode
+          --headless-host <dns>                 K8s headless service DNS name for Rendezvous discovery
+          --orleans-localhost                   Use localhost Orleans clustering + in-memory AutoOrgStore (dev/test)
+        """;
+}

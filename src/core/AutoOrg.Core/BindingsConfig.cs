@@ -62,7 +62,21 @@ public sealed record ToolBindingEntry(
     IReadOnlyDictionary<string, string>? OpMap = null,
     IReadOnlyDictionary<string, string>? Subcommands = null,
     IReadOnlyDictionary<string, string>? Env = null,
-    double CostUsdPerCall = 0.0);
+    double CostUsdPerCall = 0.0,
+    IReadOnlyDictionary<string, string>? Headers = null);
+public sealed record ExternBindingEntry(
+    string Backend,
+    string? Url = null,
+    int TimeoutSeconds = 30,
+    IReadOnlyDictionary<string, string>? Headers = null);
+public sealed record ServerBindingEntry(
+    string? IngressHmacSecret = null,
+    string? EgressWebhookUrl = null,
+    string? EgressHmacSecret = null,
+    string? ApprovalMode = null,
+    string? ApprovalHmacSecret = null,
+    string? ApprovalWebhookUrl = null,
+    IReadOnlyDictionary<string, IReadOnlyList<string>>? ApprovalRolePrincipals = null);
 public sealed record SkillBindingEntry(string SourcePath);
 
 public sealed record OrgBindingsConfig(
@@ -80,12 +94,16 @@ public sealed record OrgBindingsConfig(
     ActorStoreBindingEntry? Actors = null,
     CheckpointerBindingEntry? Checkpointer = null,
     TelemetryBindingEntry? Telemetry = null,
-    ShadowBindingEntry? Shadow = null)
+    ShadowBindingEntry? Shadow = null,
+    IReadOnlyDictionary<string, ExternBindingEntry>? Externs = null,
+    ServerBindingEntry? Server = null)
 {
     public IReadOnlyDictionary<string, MemoryBindingEntry> MemoryBindings =>
         Memories ?? new Dictionary<string, MemoryBindingEntry>(StringComparer.Ordinal);
     public IReadOnlyDictionary<string, ToolBindingEntry> ToolBindings =>
         Tools ?? new Dictionary<string, ToolBindingEntry>(StringComparer.Ordinal);
+    public IReadOnlyDictionary<string, ExternBindingEntry> ExternBindings =>
+        Externs ?? new Dictionary<string, ExternBindingEntry>(StringComparer.Ordinal);
     public IReadOnlyDictionary<string, SkillBindingEntry> SkillBindings =>
         Skills ?? new Dictionary<string, SkillBindingEntry>(StringComparer.Ordinal);
     public IReadOnlyDictionary<string, CompactionBindingEntry> AgentCompactionBindings =>
@@ -114,6 +132,7 @@ public static class OrgBindingsLoader
         var decisionTiers = new Dictionary<string, DecisionTierEntry>(StringComparer.Ordinal);
         var memoryBindings = new Dictionary<string, MemoryBindingEntry>(StringComparer.Ordinal);
         var toolBindings = new Dictionary<string, ToolBindingEntry>(StringComparer.Ordinal);
+        var externBindings = new Dictionary<string, ExternBindingEntry>(StringComparer.Ordinal);
         var skillBindings = new Dictionary<string, SkillBindingEntry>(StringComparer.Ordinal);
         var agentCompactions = new Dictionary<string, CompactionBindingEntry>(StringComparer.Ordinal);
         ThreadStoreBindingEntry? threadBinding = null;
@@ -121,6 +140,7 @@ public static class OrgBindingsLoader
         CheckpointerBindingEntry? checkpointerBinding = null;
         TelemetryBindingEntry? telemetryBinding = null;
         ShadowBindingEntry? shadowBinding = null;
+        ServerBindingEntry? serverBinding = null;
         CompactionBindingEntry? threadCompaction = null;
         CopilotBindingEntry? copilotBinding = null;
         var tunables = new Dictionary<string, double>(StringComparer.Ordinal);
@@ -174,11 +194,13 @@ public static class OrgBindingsLoader
                 var opMap = new Dictionary<string, string>(StringComparer.Ordinal);
                 var subcommands = new Dictionary<string, string>(StringComparer.Ordinal);
                 var env = new Dictionary<string, string>(StringComparer.Ordinal);
+                var headers = new Dictionary<string, string>(StringComparer.Ordinal);
                 foreach (var (pk, pv) in currentProps)
                 {
                     if (pk.StartsWith("map.", StringComparison.Ordinal)) opMap[pk["map.".Length..]] = pv;
                     else if (pk.StartsWith("subcommand.", StringComparison.Ordinal)) subcommands[pk["subcommand.".Length..]] = pv;
                     else if (pk.StartsWith("env.", StringComparison.Ordinal)) env[pk["env.".Length..]] = pv;
+                    else if (pk.StartsWith("header.", StringComparison.Ordinal)) headers[pk["header.".Length..]] = pv;
                 }
                 IReadOnlyList<string>? parsedArgs = currentRawProps.TryGetValue("args", out var rawArgs)
                     ? ParseStringArray(rawArgs, fallbackEnv)
@@ -199,7 +221,44 @@ public static class OrgBindingsLoader
                     OpMap: opMap.Count > 0 ? opMap : null,
                     Subcommands: subcommands.Count > 0 ? subcommands : null,
                     Env: env.Count > 0 ? env : null,
-                    CostUsdPerCall: toolCost);
+                    CostUsdPerCall: toolCost,
+                    Headers: headers.Count > 0 ? headers : null);
+            }
+            else if (section.StartsWith("externs.", StringComparison.Ordinal))
+            {
+                var extKey = Unquote(section["externs.".Length..]);
+                var headers = new Dictionary<string, string>(StringComparer.Ordinal);
+                foreach (var (pk, pv) in currentProps)
+                    if (pk.StartsWith("header.", StringComparison.Ordinal))
+                        headers[pk["header.".Length..]] = pv;
+                int timeout = currentProps.TryGetValue("timeout_sec", out var ts) && int.TryParse(ts, NumberStyles.Integer, CultureInfo.InvariantCulture, out var tval)
+                    ? tval : 30;
+                externBindings[extKey] = new ExternBindingEntry(
+                    Backend: currentProps.GetValueOrDefault("backend", "http"),
+                    Url: currentProps.GetValueOrDefault("url"),
+                    TimeoutSeconds: timeout,
+                    Headers: headers.Count > 0 ? headers : null);
+            }
+            else if (section == "server")
+            {
+                var rolePrincipals = new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
+                foreach (var (pk, pv) in currentProps)
+                {
+                    if (pk.StartsWith("approval_role.", StringComparison.Ordinal))
+                    {
+                        var roleName = pk["approval_role.".Length..];
+                        var items = pv.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+                        if (items.Length > 0) rolePrincipals[roleName] = items;
+                    }
+                }
+                serverBinding = new ServerBindingEntry(
+                    IngressHmacSecret: currentProps.GetValueOrDefault("ingress_hmac_secret"),
+                    EgressWebhookUrl: currentProps.GetValueOrDefault("egress_webhook_url"),
+                    EgressHmacSecret: currentProps.GetValueOrDefault("egress_hmac_secret"),
+                    ApprovalMode: currentProps.GetValueOrDefault("approval_mode"),
+                    ApprovalHmacSecret: currentProps.GetValueOrDefault("approval_hmac_secret"),
+                    ApprovalWebhookUrl: currentProps.GetValueOrDefault("approval_webhook_url"),
+                    ApprovalRolePrincipals: rolePrincipals.Count > 0 ? rolePrincipals : null);
             }
             else if (section.StartsWith("skills.", StringComparison.Ordinal))
             {
@@ -318,7 +377,9 @@ public static class OrgBindingsLoader
             endpoint, modelTiers, decisionTiers, tunables, memoryBindings, threadBinding,
             toolBindings, skillBindings, copilotBinding, threadCompaction,
             agentCompactions.Count > 0 ? agentCompactions : null,
-            actorBinding, checkpointerBinding, telemetryBinding, shadowBinding);
+            actorBinding, checkpointerBinding, telemetryBinding, shadowBinding,
+            externBindings.Count > 0 ? externBindings : null,
+            serverBinding);
     }
 
     private static string ExpandEnvVars(string value, IReadOnlyDictionary<string, string>? fallbackEnv = null)

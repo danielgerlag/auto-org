@@ -28,7 +28,9 @@ public sealed record FoundryRuntimeConfig(
     ActorStoreBindingEntry? ActorBinding = null,
     CheckpointerBindingEntry? CheckpointerBinding = null,
     TelemetryBindingEntry? TelemetryBinding = null,
-    ShadowBindingEntry? ShadowBinding = null)
+    ShadowBindingEntry? ShadowBinding = null,
+    IReadOnlyDictionary<string, ExternBindingEntry>? ExternBindings = null,
+    ServerBindingEntry? ServerBinding = null)
 {
     public CompactionBindingEntry? ResolveCompaction(string agentName)
     {
@@ -68,7 +70,9 @@ public sealed record FoundryRuntimeConfig(
             ActorBinding: parsed.Actors,
             CheckpointerBinding: parsed.Checkpointer,
             TelemetryBinding: parsed.Telemetry,
-            ShadowBinding: parsed.Shadow);
+            ShadowBinding: parsed.Shadow,
+            ExternBindings: parsed.ExternBindings.Count > 0 ? parsed.ExternBindings : null,
+            ServerBinding: parsed.Server);
     }
 }
 
