@@ -1,15 +1,20 @@
+using System.Buffers.Binary;
 using System.Collections.Concurrent;
+using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using AutoOrg.Core;
 
 namespace AutoOrg.Runtime.Foundry;
 
+public sealed record ActorDeliveryEffect(string EffectId, OutboxEffect Effect, OrgEnvelope? Envelope = null);
+public sealed record ActorDeliveryBatch(
+    string BatchId, string InputEnvelopeId, string CorrelationId, DateTimeOffset CreatedAtUtc,
+    string LawSha256, IReadOnlyList<string> MemoryGroups, IReadOnlyDictionary<string, object?> ApprovalFields,
+    IReadOnlyList<ActorDeliveryEffect> Effects, IReadOnlyList<OrgEnvelope> ReplayEnvelopes);
 public sealed record ActorPersistedEntry(
-    string ActorName,
-    string Key,
-    ActorInstanceState State,
-    IReadOnlyList<OutboxEffect> PendingOutbox,
-    string CorrelationId);
+    string ActorName, string Key, ActorInstanceState State, IReadOnlyList<ActorDeliveryBatch> PendingBatches);
 
 public sealed class NoopAsyncDisposable : IAsyncDisposable
 {
@@ -17,666 +22,285 @@ public sealed class NoopAsyncDisposable : IAsyncDisposable
     public ValueTask DisposeAsync() => ValueTask.CompletedTask;
 }
 
-/// <summary>
-/// Pluggable durable actor state + two-phase post-commit outbox store for standalone MAF hosts.
-/// Persists committed actor fields, envelope deduplication IDs, stashed envelopes, and pending outbox items
-/// before side effects flush so a process crash between Phase 2A and Phase 2B can recover safely.
-/// Distributed stores (such as PostgreSQL) also opt into `IsDistributed`, `LoadOneAsync`, and `AcquireDistributedLockAsync`
-/// so multiple pods behind a load balancer share authoritative actor state without stale caches or races.
-/// </summary>
 public interface IActorStateStore
 {
     bool IsDistributed => false;
-
-    Task<IReadOnlyList<ActorPersistedEntry>> LoadAllAsync(
-        IReadOnlyDictionary<string, ActorDecl> actors,
-        CancellationToken ct = default);
-
-    Task<ActorPersistedEntry?> LoadOneAsync(
-        string actorName,
-        string key,
-        ActorDecl actor,
-        CancellationToken ct = default)
-        => Task.FromResult<ActorPersistedEntry?>(null);
-
-    Task<IAsyncDisposable> AcquireDistributedLockAsync(
-        string actorName,
-        string key,
-        CancellationToken ct = default)
+    string Capabilities => "single-writer turns; atomic state/batch mutation; at-least-once delivery";
+    Task<IReadOnlyList<ActorPersistedEntry>> LoadAllAsync(IReadOnlyDictionary<string, ActorDecl> actors, CancellationToken ct = default);
+    Task<ActorPersistedEntry?> LoadOneAsync(string actorName, string key, ActorDecl actor, CancellationToken ct = default);
+    Task<IAsyncDisposable> AcquireDistributedLockAsync(string actorName, string key, CancellationToken ct = default)
         => Task.FromResult<IAsyncDisposable>(NoopAsyncDisposable.Instance);
-
-    Task<IReadOnlyList<ActorPersistedEntry>> LoadStalePendingOutboxesAsync(
-        IReadOnlyDictionary<string, ActorDecl> actors,
-        TimeSpan minAge,
-        CancellationToken ct = default)
-        => Task.FromResult<IReadOnlyList<ActorPersistedEntry>>([]);
-
-    Task SaveAsync(
-        string actorName,
-        string key,
-        ActorInstanceState state,
-        IReadOnlyList<OutboxEffect> pendingOutbox,
-        string correlationId,
-        CancellationToken ct = default);
-
-    Task ClearPendingOutboxAsync(
-        string actorName,
-        string key,
-        ActorInstanceState state,
-        string correlationId,
-        CancellationToken ct = default);
+    async Task<IReadOnlyList<ActorPersistedEntry>> LoadStalePendingOutboxesAsync(
+        IReadOnlyDictionary<string, ActorDecl> actors, TimeSpan minAge, CancellationToken ct = default)
+    {
+        var cutoff = DateTimeOffset.UtcNow - minAge;
+        return (await LoadAllAsync(actors, ct)).Select(e => e with
+        {
+            PendingBatches = e.PendingBatches.Where(b => b.CreatedAtUtc <= cutoff).ToArray()
+        }).Where(e => e.PendingBatches.Count > 0).ToArray();
+    }
+    Task CommitAsync(string actorName, string key, ActorInstanceState state, ActorDeliveryBatch? batch = null, CancellationToken ct = default);
+    Task AcknowledgeAsync(string actorName, string key, string batchId, CancellationToken ct = default);
 }
 
 public sealed class InMemoryActorStateStore : IActorStateStore
 {
-    private readonly ConcurrentDictionary<(string Actor, string Key), ActorPersistedEntry> _store = new();
-
-    public Task<IReadOnlyList<ActorPersistedEntry>> LoadAllAsync(
-        IReadOnlyDictionary<string, ActorDecl> actors,
-        CancellationToken ct = default)
-        => Task.FromResult<IReadOnlyList<ActorPersistedEntry>>(
-            _store.Values.Select(e => e with { State = e.State.Clone() }).ToList());
-
-    public Task SaveAsync(
-        string actorName,
-        string key,
-        ActorInstanceState state,
-        IReadOnlyList<OutboxEffect> pendingOutbox,
-        string correlationId,
-        CancellationToken ct = default)
+    private readonly ConcurrentDictionary<(string, string), string> _store = new();
+    public string Capabilities => "volatile; single-writer turns; atomic state/batch mutation; at-least-once delivery";
+    public Task<IReadOnlyList<ActorPersistedEntry>> LoadAllAsync(IReadOnlyDictionary<string, ActorDecl> actors, CancellationToken ct = default)
+        => Task.FromResult<IReadOnlyList<ActorPersistedEntry>>(_store.Values.Select(s => ActorStateCodec.DeserializeEntry(s))
+            .Where(e => actors.ContainsKey(e.ActorName)).ToArray());
+    public Task<ActorPersistedEntry?> LoadOneAsync(string actorName, string key, ActorDecl actor, CancellationToken ct = default)
+        => Task.FromResult(_store.TryGetValue((actorName, key), out var raw) ? ActorStateCodec.DeserializeEntry(raw) : null);
+    public Task CommitAsync(string actorName, string key, ActorInstanceState state, ActorDeliveryBatch? batch = null, CancellationToken ct = default)
     {
-        _store[(actorName, key)] = new ActorPersistedEntry(
-            actorName, key, state.Clone(), pendingOutbox.ToList(), correlationId);
+        _store.AddOrUpdate((actorName, key),
+            _ => ActorStateCodec.SerializeEntry(new(actorName, key, state, batch is null ? [] : [batch])),
+            (_, raw) => ActorStateCodec.Merge(raw, actorName, key, state, batch));
         return Task.CompletedTask;
     }
-
-    public Task ClearPendingOutboxAsync(
-        string actorName,
-        string key,
-        ActorInstanceState state,
-        string correlationId,
-        CancellationToken ct = default)
+    public Task AcknowledgeAsync(string actorName, string key, string batchId, CancellationToken ct = default)
     {
-        _store[(actorName, key)] = new ActorPersistedEntry(actorName, key, state.Clone(), [], correlationId);
+        while (_store.TryGetValue((actorName, key), out var raw))
+            if (_store.TryUpdate((actorName, key), ActorStateCodec.RemoveBatch(raw, batchId), raw)) break;
         return Task.CompletedTask;
     }
 }
 
-/// <summary>
-/// Zero-dependency crash-safe JSON directory store for standalone MAF deployments (`[actors] backend = "json_dir"`).
-/// Writes atomically via temp file + rename per `<actor>/<key>.actor.json`.
-/// </summary>
 public sealed class JsonDirActorStateStore : IActorStateStore
 {
     private readonly string _rootDir;
-    private readonly ConcurrentDictionary<string, object> _fileLocks = new(StringComparer.Ordinal);
-
-    private static readonly JsonSerializerOptions JsonOpts = new() { WriteIndented = true };
-
+    private static readonly ConcurrentDictionary<string, object> Gates = new(StringComparer.Ordinal);
+    public string Capabilities => "durable atomic file replacement; same-process mutation gates; single-writer turns; at-least-once delivery";
     public JsonDirActorStateStore(string rootDir)
     {
         _rootDir = Path.GetFullPath(rootDir);
         Directory.CreateDirectory(_rootDir);
     }
-
-    public Task<IReadOnlyList<ActorPersistedEntry>> LoadAllAsync(
-        IReadOnlyDictionary<string, ActorDecl> actors,
-        CancellationToken ct = default)
+    public Task<IReadOnlyList<ActorPersistedEntry>> LoadAllAsync(IReadOnlyDictionary<string, ActorDecl> actors, CancellationToken ct = default)
     {
-        var results = new List<ActorPersistedEntry>();
-        if (!Directory.Exists(_rootDir)) return Task.FromResult<IReadOnlyList<ActorPersistedEntry>>(results);
-
-        var bySanitized = new Dictionary<string, (string ActorName, ActorDecl Decl)>(StringComparer.Ordinal);
-        foreach (var (name, decl) in actors)
-            bySanitized[Sanitize(name)] = (name, decl);
-
-        foreach (var actorDir in Directory.GetDirectories(_rootDir))
+        var entries = new List<ActorPersistedEntry>();
+        foreach (var file in Directory.EnumerateFiles(_rootDir, "*.actor.json", SearchOption.AllDirectories))
         {
-            var dirName = Path.GetFileName(actorDir);
-            if (!actors.TryGetValue(dirName, out var decl) &&
-                (!bySanitized.TryGetValue(dirName, out var mapped) || (decl = mapped.Decl) is null))
-                continue;
-
-            foreach (var file in Directory.GetFiles(actorDir, "*.actor.json"))
+            ct.ThrowIfCancellationRequested();
+            lock (Gates.GetOrAdd(file, _ => new()))
             {
-                ct.ThrowIfCancellationRequested();
-                var json = File.ReadAllText(file);
-                var dto = JsonSerializer.Deserialize<PersistedActorFileDto>(json);
-                if (dto is null) continue;
-                var effectiveDecl = actors.TryGetValue(dto.ActorName, out var exactDecl) ? exactDecl : decl;
-                var state = DeserializeState(dto, effectiveDecl);
-                var outbox = dto.PendingOutbox.Select(DeserializeOutbox).Where(o => o is not null).Cast<OutboxEffect>().ToList();
-                results.Add(new ActorPersistedEntry(dto.ActorName, dto.Key, state, outbox, dto.CorrelationId));
+                var entry = ActorStateCodec.DeserializeEntry(File.ReadAllText(file));
+                if (actors.ContainsKey(entry.ActorName)) entries.Add(entry);
             }
         }
-        return Task.FromResult<IReadOnlyList<ActorPersistedEntry>>(results);
+        return Task.FromResult<IReadOnlyList<ActorPersistedEntry>>(entries);
     }
-
-    public Task SaveAsync(
-        string actorName,
-        string key,
-        ActorInstanceState state,
-        IReadOnlyList<OutboxEffect> pendingOutbox,
-        string correlationId,
-        CancellationToken ct = default)
+    public Task<ActorPersistedEntry?> LoadOneAsync(string actorName, string key, ActorDecl actor, CancellationToken ct = default)
     {
-        var target = FilePath(actorName, key);
-        var dto = Serialize(actorName, key, state, pendingOutbox, correlationId);
-        var json = JsonSerializer.Serialize(dto, JsonOpts);
-        var gate = _fileLocks.GetOrAdd(target, _ => new object());
-        lock (gate)
+        var path = FilePath(actorName, key);
+        lock (Gates.GetOrAdd(path, _ => new()))
+            return Task.FromResult(File.Exists(path) ? ActorStateCodec.DeserializeEntry(File.ReadAllText(path)) : null);
+    }
+    public Task CommitAsync(string actorName, string key, ActorInstanceState state, ActorDeliveryBatch? batch = null, CancellationToken ct = default)
+    {
+        var path = FilePath(actorName, key);
+        lock (Gates.GetOrAdd(path, _ => new()))
         {
-            Directory.CreateDirectory(Path.GetDirectoryName(target)!);
-            var tmp = $"{target}.{Guid.NewGuid():N}.tmp";
-            File.WriteAllText(tmp, json);
-            File.Move(tmp, target, overwrite: true);
+            var raw = File.Exists(path) ? File.ReadAllText(path) : null;
+            AtomicFileIO.WriteAllTextAtomic(path, ActorStateCodec.Merge(raw, actorName, key, state, batch));
         }
         return Task.CompletedTask;
     }
-
-    public Task ClearPendingOutboxAsync(
-        string actorName,
-        string key,
-        ActorInstanceState state,
-        string correlationId,
-        CancellationToken ct = default)
-        => SaveAsync(actorName, key, state, [], correlationId, ct);
-
-    private string FilePath(string actorName, string key)
+    public Task AcknowledgeAsync(string actorName, string key, string batchId, CancellationToken ct = default)
     {
-        var safeActor = Sanitize(actorName);
-        var safeKey = Sanitize(key);
-        return Path.Combine(_rootDir, safeActor, $"{safeKey}.actor.json");
+        var path = FilePath(actorName, key);
+        lock (Gates.GetOrAdd(path, _ => new()))
+            if (File.Exists(path)) AtomicFileIO.WriteAllTextAtomic(path, ActorStateCodec.RemoveBatch(File.ReadAllText(path), batchId));
+        return Task.CompletedTask;
     }
-
-    private static string Sanitize(string s)
-        => string.Concat(s.Select(c => char.IsLetterOrDigit(c) || c is '-' or '_' or '.' ? c : '_'));
-
-    private static PersistedActorFileDto Serialize(
-        string actorName,
-        string key,
-        ActorInstanceState state,
-        IReadOnlyList<OutboxEffect> pendingOutbox,
-        string correlationId)
-    {
-        var fields = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
-        foreach (var (k, v) in state.Fields)
-        {
-            object? boxed = v is HashSet<string> hs ? hs.OrderBy(x => x, StringComparer.Ordinal).ToArray() : v;
-            fields[k] = JsonSerializer.SerializeToElement(boxed);
-        }
-
-        var stashed = state.StashedEnvelopes.Select(e => new PersistedEnvelopeDto(
-            e.EnvelopeId,
-            e.CorrelationId,
-            e.Sender,
-            e.Target,
-            e.MsgType,
-            e.Payload.ToDictionary(kv => kv.Key, kv => JsonSerializer.SerializeToElement(kv.Value), StringComparer.Ordinal)
-        )).ToList();
-
-        var outbox = pendingOutbox.Select(SerializeOutbox).ToList();
-
-        return new PersistedActorFileDto(
-            actorName,
-            key,
-            correlationId,
-            fields,
-            state.ProcessedEnvelopeIds.OrderBy(x => x, StringComparer.Ordinal).ToList(),
-            stashed,
-            outbox);
-    }
-
-    private static PersistedOutboxDto SerializeOutbox(OutboxEffect eff) => eff switch
-    {
-        InvokeIrreversibleToolOutbox irr => new PersistedOutboxDto(
-            "irreversible_tool", irr.IdempotencyKey, irr.ToolName, irr.OpName,
-            irr.NamedArgs.ToDictionary(kv => kv.Key, kv => JsonSerializer.SerializeToElement(kv.Value), StringComparer.Ordinal)),
-        EmitMessageOutbox em => new PersistedOutboxDto(
-            "emit_message", null, em.Target, em.MsgType,
-            em.Payload.ToDictionary(kv => kv.Key, kv => JsonSerializer.SerializeToElement(kv.Value), StringComparer.Ordinal)),
-        RequestApprovalOutbox ra => new PersistedOutboxDto(
-            "request_approval", null, ra.RoleName, ra.BoundHash, null),
-        EscalateOutbox esc => new PersistedOutboxDto(
-            "escalate", null, esc.RoleName, esc.Reason, null),
-        AppendMemoryOutbox am => new PersistedOutboxDto(
-            "append_memory", null, am.MemoryName, am.Entry, null),
-        CurateMemoryOutbox cm => new PersistedOutboxDto(
-            "curate_memory", null, cm.MemoryName, cm.Entry, null),
-        ScheduleTimerOutbox st => new PersistedOutboxDto(
-            "schedule_timer", st.EveryDuration, st.TimerName, st.AfterDuration, null),
-        CancelTimerOutbox ctOut => new PersistedOutboxDto(
-            "cancel_timer", null, ctOut.TimerName, "", null),
-        ScheduleReminderOutbox sr => new PersistedOutboxDto(
-            "schedule_reminder", sr.EveryDuration, sr.ReminderName, sr.AfterDuration, null),
-        CancelReminderOutbox crOut => new PersistedOutboxDto(
-            "cancel_reminder", null, crOut.ReminderName, "", null),
-        _ => throw new NotSupportedException($"Unsupported OutboxEffect '{eff.GetType().Name}'")
-    };
-
-    private static OutboxEffect? DeserializeOutbox(PersistedOutboxDto dto) => dto.Kind switch
-    {
-        "irreversible_tool" => new InvokeIrreversibleToolOutbox(
-            dto.IdempotencyKey ?? "",
-            dto.TargetOrTool,
-            dto.OpOrDetail,
-            UnwrapMap(dto.Args)),
-        "emit_message" => new EmitMessageOutbox(
-            dto.TargetOrTool,
-            dto.OpOrDetail,
-            UnwrapMap(dto.Args)),
-        "request_approval" => new RequestApprovalOutbox(dto.TargetOrTool, dto.OpOrDetail),
-        "escalate" => new EscalateOutbox(dto.TargetOrTool, dto.OpOrDetail),
-        "append_memory" => new AppendMemoryOutbox(dto.TargetOrTool, dto.OpOrDetail),
-        "curate_memory" => new CurateMemoryOutbox(dto.TargetOrTool, dto.OpOrDetail),
-        "schedule_timer" => new ScheduleTimerOutbox(dto.TargetOrTool, dto.OpOrDetail, string.IsNullOrWhiteSpace(dto.IdempotencyKey) ? null : dto.IdempotencyKey),
-        "cancel_timer" => new CancelTimerOutbox(dto.TargetOrTool),
-        "schedule_reminder" => new ScheduleReminderOutbox(dto.TargetOrTool, dto.OpOrDetail, string.IsNullOrWhiteSpace(dto.IdempotencyKey) ? null : dto.IdempotencyKey),
-        "cancel_reminder" => new CancelReminderOutbox(dto.TargetOrTool),
-        _ => null
-    };
-
-    private static ActorInstanceState DeserializeState(PersistedActorFileDto dto, ActorDecl decl)
-    {
-        var initial = ActorInstanceState.CreateInitial(decl);
-        var fields = new Dictionary<string, object?>(initial.Fields, StringComparer.Ordinal);
-
-        foreach (var (k, el) in dto.Fields)
-        {
-            if (initial.Fields.TryGetValue(k, out var initVal) && initVal is HashSet<string>)
-            {
-                var set = new HashSet<string>(StringComparer.Ordinal);
-                if (el.ValueKind == JsonValueKind.Array)
-                {
-                    foreach (var item in el.EnumerateArray())
-                        if (item.GetString() is { } s) set.Add(s);
-                }
-                fields[k] = set;
-            }
-            else
-            {
-                fields[k] = UnwrapJsonElement(el);
-            }
-        }
-
-        var stashed = dto.StashedEnvelopes.Select(e => new OrgEnvelope(
-            e.EnvelopeId,
-            e.CorrelationId,
-            e.Sender,
-            e.Target,
-            e.MsgType,
-            UnwrapMap(e.Payload))).ToList();
-
-        return new ActorInstanceState(
-            fields,
-            new HashSet<string>(dto.ProcessedEnvelopeIds, StringComparer.Ordinal),
-            stashed);
-    }
-
-    private static Dictionary<string, object?> UnwrapMap(Dictionary<string, JsonElement>? map)
-    {
-        var res = new Dictionary<string, object?>(StringComparer.Ordinal);
-        if (map is null) return res;
-        foreach (var (k, v) in map) res[k] = UnwrapJsonElement(v);
-        return res;
-    }
-
-    private static object? UnwrapJsonElement(JsonElement el) => el.ValueKind switch
-    {
-        JsonValueKind.String => el.GetString(),
-        JsonValueKind.Number => el.TryGetInt32(out var i) ? i : el.TryGetInt64(out var l) ? l : el.GetDouble(),
-        JsonValueKind.True => true,
-        JsonValueKind.False => false,
-        JsonValueKind.Null or JsonValueKind.Undefined => null,
-        JsonValueKind.Array => el.EnumerateArray().Select(UnwrapJsonElement).ToList(),
-        JsonValueKind.Object => el.EnumerateObject().ToDictionary(p => p.Name, p => UnwrapJsonElement(p.Value), StringComparer.Ordinal),
-        _ => el.GetRawText()
-    };
-
-    private sealed record PersistedEnvelopeDto(
-        string EnvelopeId,
-        string CorrelationId,
-        string Sender,
-        string Target,
-        string MsgType,
-        Dictionary<string, JsonElement> Payload);
-
-    private sealed record PersistedOutboxDto(
-        string Kind,
-        string? IdempotencyKey,
-        string TargetOrTool,
-        string OpOrDetail,
-        Dictionary<string, JsonElement>? Args);
-
-    private sealed record PersistedActorFileDto(
-        string ActorName,
-        string Key,
-        string CorrelationId,
-        Dictionary<string, JsonElement> Fields,
-        List<string> ProcessedEnvelopeIds,
-        List<PersistedEnvelopeDto> StashedEnvelopes,
-        List<PersistedOutboxDto> PendingOutbox);
+    private string FilePath(string actor, string key)
+        => Path.Combine(_rootDir, ActorStateCodec.Digest(actor), ActorStateCodec.Digest(actor, key) + ".actor.json");
 }
 
 public static class ActorStateCodec
 {
-    private static readonly JsonSerializerOptions JsonOpts = new() { WriteIndented = false };
-
-    public static string SerializeEntry(
-        string actorName,
-        string key,
-        ActorInstanceState state,
-        IReadOnlyList<OutboxEffect> pendingOutbox,
-        string correlationId)
+    public static string Digest(params string[] values)
     {
-        var fields = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
-        foreach (var (k, v) in state.Fields)
+        using var stream = new MemoryStream();
+        Span<byte> length = stackalloc byte[4];
+        foreach (var value in values)
         {
-            object? boxed = v is HashSet<string> hs ? hs.OrderBy(x => x, StringComparer.Ordinal).ToArray() : v;
-            fields[k] = JsonSerializer.SerializeToElement(boxed);
+            var bytes = Encoding.UTF8.GetBytes(value);
+            BinaryPrimitives.WriteUInt32BigEndian(length, checked((uint)bytes.Length));
+            stream.Write(length);
+            stream.Write(bytes);
         }
-
-        var stashed = state.StashedEnvelopes.Select(e => new
-        {
-            e.EnvelopeId,
-            e.CorrelationId,
-            e.Sender,
-            e.Target,
-            e.MsgType,
-            Payload = e.Payload.ToDictionary(kv => kv.Key, kv => JsonSerializer.SerializeToElement(kv.Value), StringComparer.Ordinal)
-        }).ToList();
-
-        var outbox = pendingOutbox.Select(SerializeOutbox).ToList();
-
-        return JsonSerializer.Serialize(new
-        {
-            ActorName = actorName,
-            Key = key,
-            CorrelationId = correlationId,
-            Fields = fields,
-            ProcessedEnvelopeIds = state.ProcessedEnvelopeIds.OrderBy(x => x, StringComparer.Ordinal).ToList(),
-            StashedEnvelopes = stashed,
-            PendingOutbox = outbox
-        }, JsonOpts);
+        return Convert.ToHexString(SHA256.HashData(stream.ToArray())).ToLowerInvariant();
     }
-
-    public static ActorPersistedEntry? DeserializeEntry(string json, IReadOnlyDictionary<string, ActorDecl> actors)
+    public static ActorDeliveryBatch Materialize(string orgName, ActorDecl actor, string key, OrgEnvelope input,
+        string lawSha256, IReadOnlyList<string> memoryGroups, ActorInstanceState state,
+        IReadOnlyList<OutboxEffect> effects, IReadOnlyList<OrgEnvelope> replays)
+    {
+        var id = "batch_" + Digest("autoorg.batch.v1", orgName, actor.Name, key, input.EnvelopeId);
+        var materialized = effects.Select((effect, index) =>
+        {
+            var digest = Digest("autoorg.effect.v1", id, index.ToString(CultureInfo.InvariantCulture));
+            var envelope = effect switch
+            {
+                EmitMessageOutbox emit => new OrgEnvelope("emit_" + digest, input.CorrelationId, actor.Name, emit.Target, emit.MsgType, emit.Payload),
+                RequestApprovalOutbox approval => new OrgEnvelope("approval_" + digest, input.CorrelationId, approval.RoleName, actor.Name,
+                    "ApprovalGranted", new Dictionary<string, object?>(StringComparer.Ordinal)
+                    {
+                        [actor.KeyBy?.Name ?? "task_id"] = key, ["role"] = approval.RoleName, ["payload_hash"] = approval.BoundHash
+                    }),
+                _ => null
+            };
+            return new ActorDeliveryEffect("effect_" + digest, effect, envelope);
+        }).ToArray();
+        var batch = new ActorDeliveryBatch(id, input.EnvelopeId, input.CorrelationId, DateTimeOffset.UtcNow, lawSha256,
+            memoryGroups, state.SnapshotForSerialization(), materialized, replays);
+        return DeserializeEntry(SerializeEntry(new(actor.Name, key, state, [batch]))).PendingBatches[0];
+    }
+    public static string Merge(string? current, string actor, string key, ActorInstanceState state, ActorDeliveryBatch? batch)
+    {
+        var pending = current is null ? new List<ActorDeliveryBatch>() : DeserializeEntry(current).PendingBatches.ToList();
+        if (batch is not null && pending.All(b => b.BatchId != batch.BatchId)) pending.Add(batch);
+        return SerializeEntry(new(actor, key, state, pending));
+    }
+    public static string RemoveBatch(string current, string batchId)
+    {
+        var entry = DeserializeEntry(current);
+        return SerializeEntry(entry with { PendingBatches = entry.PendingBatches.Where(b => b.BatchId != batchId).ToArray() });
+    }
+    public static string SerializeEntry(ActorPersistedEntry entry)
+        => JsonSerializer.Serialize(new
+        {
+            schema_version = 1, actor_name = entry.ActorName, key = entry.Key,
+            state = new
+            {
+                fields = entry.State.Fields.ToDictionary(p => p.Key, p => p.Value is HashSet<string> set ? (object)set.Order(StringComparer.Ordinal).ToArray() : p.Value),
+                set_fields = entry.State.Fields.Where(p => p.Value is HashSet<string>).Select(p => p.Key).Order(StringComparer.Ordinal).ToArray(),
+                processed_ids = entry.State.ProcessedEnvelopeIds.Order(StringComparer.Ordinal).ToArray(),
+                stashed_envelopes = entry.State.StashedEnvelopes.Select(EnvelopeWire).ToArray()
+            },
+            pending_batches = entry.PendingBatches.Select(b => new
+            {
+                batch_id = b.BatchId, input_envelope_id = b.InputEnvelopeId, correlation_id = b.CorrelationId,
+                created_at_utc = b.CreatedAtUtc.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture),
+                law_sha256 = b.LawSha256, memory_groups = b.MemoryGroups, approval_fields = b.ApprovalFields,
+                effects = b.Effects.Select(EffectWire).ToArray(), replay_envelopes = b.ReplayEnvelopes.Select(EnvelopeWire).ToArray()
+            }).ToArray()
+        });
+    private static object EnvelopeWire(OrgEnvelope e) => new
+    {
+        envelope_id = e.EnvelopeId, correlation_id = e.CorrelationId, sender = e.Sender, target = e.Target, msg_type = e.MsgType, payload = e.Payload
+    };
+    private static object EffectWire(ActorDeliveryEffect delivery)
+    {
+        var e = new Dictionary<string, object?> { ["effect_id"] = delivery.EffectId };
+        switch (delivery.Effect)
+        {
+            case InvokeIrreversibleToolOutbox tool:
+                e["kind"] = "invoke_tool"; e["idempotency_key"] = tool.IdempotencyKey;
+                e["tool_name"] = tool.ToolName; e["op_name"] = tool.OpName; e["args"] = tool.NamedArgs; break;
+            case EmitMessageOutbox:
+                e["kind"] = "emit"; e["envelope"] = EnvelopeWire(delivery.Envelope ?? throw new JsonException("Missing emit envelope.")); break;
+            case RequestApprovalOutbox approval:
+                e["kind"] = "request_approval"; e["role_name"] = approval.RoleName; e["bound_hash"] = approval.BoundHash;
+                e["approved_envelope"] = EnvelopeWire(delivery.Envelope ?? throw new JsonException("Missing approval envelope.")); break;
+            case EscalateOutbox escalate:
+                e["kind"] = "escalate"; e["role_name"] = escalate.RoleName; e["reason"] = escalate.Reason; break;
+            case AppendMemoryOutbox memory:
+                e["kind"] = "append_memory"; e["memory_name"] = memory.MemoryName; e["entry"] = memory.Entry; break;
+            case CurateMemoryOutbox memory:
+                e["kind"] = "curate_memory"; e["memory_name"] = memory.MemoryName; e["entry"] = memory.Entry; break;
+            case ScheduleTimerOutbox timer:
+                e["kind"] = "schedule_timer"; e["timer_name"] = timer.TimerName;
+                e["after_duration"] = timer.AfterDuration; e["every_duration"] = timer.EveryDuration; break;
+            case CancelTimerOutbox timer:
+                e["kind"] = "cancel_timer"; e["timer_name"] = timer.TimerName; break;
+            case ScheduleReminderOutbox reminder:
+                e["kind"] = "schedule_reminder"; e["reminder_name"] = reminder.ReminderName;
+                e["after_duration"] = reminder.AfterDuration; e["every_duration"] = reminder.EveryDuration; break;
+            case CancelReminderOutbox reminder:
+                e["kind"] = "cancel_reminder"; e["reminder_name"] = reminder.ReminderName; break;
+            default: throw new JsonException("Unknown actor effect.");
+        }
+        return e;
+    }
+    public static ActorPersistedEntry DeserializeEntry(string json)
     {
         using var doc = JsonDocument.Parse(json);
         var root = doc.RootElement;
-        if (!root.TryGetProperty("ActorName", out var anEl) && !root.TryGetProperty("actor_name", out anEl))
-            return null;
-        var actorName = anEl.GetString() ?? "";
-        if (!actors.TryGetValue(actorName, out var decl)) return null;
-        var key = (root.TryGetProperty("Key", out var kEl) ? kEl : root.GetProperty("key")).GetString() ?? "";
-        var corrId = root.TryGetProperty("CorrelationId", out var cEl)
-            ? cEl.GetString() ?? key
-            : (root.TryGetProperty("correlation_id", out var c2El) ? c2El.GetString() ?? key : key);
-
-        var initial = ActorInstanceState.CreateInitial(decl);
-        var fields = new Dictionary<string, object?>(initial.Fields, StringComparer.Ordinal);
-        JsonElement stateContainer = root.TryGetProperty("state", out var pyState) && pyState.ValueKind == JsonValueKind.Object ? pyState : root;
-        if ((stateContainer.TryGetProperty("Fields", out var fieldsEl) || stateContainer.TryGetProperty("fields", out fieldsEl))
-            && fieldsEl.ValueKind == JsonValueKind.Object)
+        if (root.GetProperty("schema_version").GetInt32() != 1) throw new JsonException("Unsupported actor schema version.");
+        var state = root.GetProperty("state");
+        var fields = Map(state.GetProperty("fields"));
+        foreach (var setField in state.GetProperty("set_fields").EnumerateArray())
         {
-            foreach (var prop in fieldsEl.EnumerateObject())
-            {
-                if (initial.Fields.TryGetValue(prop.Name, out var initVal) && initVal is HashSet<string>)
-                {
-                    var set = new HashSet<string>(StringComparer.Ordinal);
-                    JsonElement arr = prop.Value.ValueKind == JsonValueKind.Object && prop.Value.TryGetProperty("__set__", out var pySet)
-                        ? pySet
-                        : prop.Value;
-                    if (arr.ValueKind == JsonValueKind.Array)
-                        foreach (var item in arr.EnumerateArray())
-                            if (item.GetString() is { } s) set.Add(s);
-                    fields[prop.Name] = set;
-                }
-                else
-                {
-                    fields[prop.Name] = Unwrap(prop.Value);
-                }
-            }
+            var name = setField.GetString()!;
+            fields[name] = state.GetProperty("fields").GetProperty(name).EnumerateArray().Select(s => s.GetString() ?? throw new JsonException("Invalid set member."))
+                .ToHashSet(StringComparer.Ordinal);
         }
-
-        var processed = new HashSet<string>(StringComparer.Ordinal);
-        if ((stateContainer.TryGetProperty("ProcessedEnvelopeIds", out var procEl) || stateContainer.TryGetProperty("processed_ids", out procEl))
-            && procEl.ValueKind == JsonValueKind.Array)
-            foreach (var item in procEl.EnumerateArray())
-                if (item.GetString() is { } id) processed.Add(id);
-
-        var stashed = new List<OrgEnvelope>();
-        if ((stateContainer.TryGetProperty("StashedEnvelopes", out var stEl) || stateContainer.TryGetProperty("stashed", out stEl))
-            && stEl.ValueKind == JsonValueKind.Array)
-        {
-            foreach (var e in stEl.EnumerateArray())
-            {
-                stashed.Add(new OrgEnvelope(
-                    GetStringEither(e, "EnvelopeId", "envelope_id"),
-                    GetStringEither(e, "CorrelationId", "correlation_id"),
-                    GetStringEither(e, "Sender", "sender"),
-                    GetStringEither(e, "Target", "target"),
-                    GetStringEither(e, "MsgType", "msg_type"),
-                    e.TryGetProperty("Payload", out var pEl) ? UnwrapObject(pEl)
-                        : (e.TryGetProperty("payload", out var p2El) ? UnwrapObject(p2El) : new Dictionary<string, object?>(StringComparer.Ordinal))));
-            }
-        }
-
-        var outbox = new List<OutboxEffect>();
-        if ((root.TryGetProperty("PendingOutbox", out var obEl) || root.TryGetProperty("pending_outbox", out obEl))
-            && obEl.ValueKind == JsonValueKind.Array)
-        {
-            foreach (var item in obEl.EnumerateArray())
-            {
-                var eff = DeserializeOutbox(item);
-                if (eff is not null) outbox.Add(eff);
-            }
-        }
-
-        return new ActorPersistedEntry(actorName, key, new ActorInstanceState(fields, processed, stashed), outbox, corrId);
+        return new(S(root, "actor_name"), S(root, "key"),
+            new(fields, state.GetProperty("processed_ids").EnumerateArray().Select(s => s.GetString()!).ToHashSet(StringComparer.Ordinal),
+                state.GetProperty("stashed_envelopes").EnumerateArray().Select(Envelope).ToList()),
+            root.GetProperty("pending_batches").EnumerateArray().Select(b => new ActorDeliveryBatch(
+                S(b, "batch_id"), S(b, "input_envelope_id"), S(b, "correlation_id"),
+                DateTimeOffset.Parse(S(b, "created_at_utc"), CultureInfo.InvariantCulture), S(b, "law_sha256"),
+                b.GetProperty("memory_groups").EnumerateArray().Select(s => s.GetString()!).ToArray(),
+                Map(b.GetProperty("approval_fields")), b.GetProperty("effects").EnumerateArray().Select(Effect).ToArray(),
+                b.GetProperty("replay_envelopes").EnumerateArray().Select(Envelope).ToArray())).ToArray());
     }
-
-    private static string GetStringEither(JsonElement el, string pascal, string snake)
-        => el.TryGetProperty(pascal, out var p) && p.ValueKind == JsonValueKind.String
-            ? p.GetString() ?? ""
-            : (el.TryGetProperty(snake, out var s) && s.ValueKind == JsonValueKind.String ? s.GetString() ?? "" : "");
-
-    private static object SerializeOutbox(OutboxEffect eff) => eff switch
+    public static ActorPersistedEntry? DeserializeEntry(string json, IReadOnlyDictionary<string, ActorDecl> actors)
     {
-        InvokeIrreversibleToolOutbox irr => new
-        {
-            Kind = "irreversible_tool",
-            IdempotencyKey = (string?)irr.IdempotencyKey,
-            TargetOrTool = irr.ToolName,
-            OpOrDetail = irr.OpName,
-            Args = (Dictionary<string, JsonElement>?)irr.NamedArgs.ToDictionary(kv => kv.Key, kv => JsonSerializer.SerializeToElement(kv.Value), StringComparer.Ordinal)
-        },
-        EmitMessageOutbox em => new
-        {
-            Kind = "emit_message",
-            IdempotencyKey = (string?)null,
-            TargetOrTool = em.Target,
-            OpOrDetail = em.MsgType,
-            Args = (Dictionary<string, JsonElement>?)em.Payload.ToDictionary(kv => kv.Key, kv => JsonSerializer.SerializeToElement(kv.Value), StringComparer.Ordinal)
-        },
-        RequestApprovalOutbox ra => new
-        {
-            Kind = "request_approval",
-            IdempotencyKey = (string?)null,
-            TargetOrTool = ra.RoleName,
-            OpOrDetail = ra.BoundHash,
-            Args = (Dictionary<string, JsonElement>?)null
-        },
-        EscalateOutbox esc => new
-        {
-            Kind = "escalate",
-            IdempotencyKey = (string?)null,
-            TargetOrTool = esc.RoleName,
-            OpOrDetail = esc.Reason,
-            Args = (Dictionary<string, JsonElement>?)null
-        },
-        AppendMemoryOutbox am => new
-        {
-            Kind = "append_memory",
-            IdempotencyKey = (string?)null,
-            TargetOrTool = am.MemoryName,
-            OpOrDetail = am.Entry,
-            Args = (Dictionary<string, JsonElement>?)null
-        },
-        CurateMemoryOutbox cm => new
-        {
-            Kind = "curate_memory",
-            IdempotencyKey = (string?)null,
-            TargetOrTool = cm.MemoryName,
-            OpOrDetail = cm.Entry,
-            Args = (Dictionary<string, JsonElement>?)null
-        },
-        ScheduleTimerOutbox st => new
-        {
-            Kind = "schedule_timer",
-            IdempotencyKey = st.EveryDuration,
-            TargetOrTool = st.TimerName,
-            OpOrDetail = st.AfterDuration,
-            Args = (Dictionary<string, JsonElement>?)null
-        },
-        CancelTimerOutbox ctOut => new
-        {
-            Kind = "cancel_timer",
-            IdempotencyKey = (string?)null,
-            TargetOrTool = ctOut.TimerName,
-            OpOrDetail = "",
-            Args = (Dictionary<string, JsonElement>?)null
-        },
-        ScheduleReminderOutbox sr => new
-        {
-            Kind = "schedule_reminder",
-            IdempotencyKey = sr.EveryDuration,
-            TargetOrTool = sr.ReminderName,
-            OpOrDetail = sr.AfterDuration,
-            Args = (Dictionary<string, JsonElement>?)null
-        },
-        CancelReminderOutbox crOut => new
-        {
-            Kind = "cancel_reminder",
-            IdempotencyKey = (string?)null,
-            TargetOrTool = crOut.ReminderName,
-            OpOrDetail = "",
-            Args = (Dictionary<string, JsonElement>?)null
-        },
-        _ => throw new NotSupportedException($"Unsupported OutboxEffect '{eff.GetType().Name}'")
-    };
-
-    private static OutboxEffect? DeserializeOutbox(JsonElement el)
+        var entry = DeserializeEntry(json);
+        return actors.ContainsKey(entry.ActorName) ? entry : null;
+    }
+    private static ActorDeliveryEffect Effect(JsonElement e)
     {
-        var kind = GetStringEither(el, "Kind", "kind");
-        if (el.TryGetProperty("TargetOrTool", out _))
+        OrgEnvelope? envelope = null;
+        OutboxEffect effect = S(e, "kind") switch
         {
-            var tgt = el.GetProperty("TargetOrTool").GetString() ?? "";
-            var op = el.GetProperty("OpOrDetail").GetString() ?? "";
-            var idem = el.TryGetProperty("IdempotencyKey", out var idEl) && idEl.ValueKind == JsonValueKind.String ? idEl.GetString() ?? "" : "";
-            var args = el.TryGetProperty("Args", out var aEl) && aEl.ValueKind == JsonValueKind.Object ? UnwrapObject(aEl) : new Dictionary<string, object?>(StringComparer.Ordinal);
-            return kind switch
-            {
-                "irreversible_tool" => new InvokeIrreversibleToolOutbox(idem, tgt, op, args),
-                "emit_message" or "emit" => new EmitMessageOutbox(tgt, op, args),
-                "request_approval" => new RequestApprovalOutbox(tgt, op),
-                "escalate" => new EscalateOutbox(tgt, op),
-                "append_memory" => new AppendMemoryOutbox(tgt, op),
-                "curate_memory" => new CurateMemoryOutbox(tgt, op),
-                "schedule_timer" => new ScheduleTimerOutbox(tgt, op, string.IsNullOrWhiteSpace(idem) ? null : idem),
-                "cancel_timer" => new CancelTimerOutbox(tgt),
-                "schedule_reminder" => new ScheduleReminderOutbox(tgt, op, string.IsNullOrWhiteSpace(idem) ? null : idem),
-                "cancel_reminder" => new CancelReminderOutbox(tgt),
-                _ => null
-            };
-        }
-
-        // Python snake_case outbox format
-        return kind switch
-        {
-            "irreversible_tool" => new InvokeIrreversibleToolOutbox(
-                GetStringEither(el, "IdempotencyKey", "idempotency_key"),
-                GetStringEither(el, "Tool", "tool"),
-                GetStringEither(el, "Op", "op"),
-                el.TryGetProperty("args", out var aEl) && aEl.ValueKind == JsonValueKind.Object ? UnwrapObject(aEl) : new Dictionary<string, object?>(StringComparer.Ordinal)),
-            "emit" or "emit_message" => new EmitMessageOutbox(
-                GetStringEither(el, "Target", "target"),
-                GetStringEither(el, "MsgType", "msg_type"),
-                el.TryGetProperty("payload", out var pEl) && pEl.ValueKind == JsonValueKind.Object ? UnwrapObject(pEl) : new Dictionary<string, object?>(StringComparer.Ordinal)),
-            "request_approval" => new RequestApprovalOutbox(
-                GetStringEither(el, "Role", "role"),
-                GetStringEither(el, "BoundHash", "bound_hash")),
-            "escalate" => new EscalateOutbox(
-                GetStringEither(el, "Role", "role"),
-                GetStringEither(el, "Reason", "reason")),
-            "append_memory" => new AppendMemoryOutbox(
-                GetStringEither(el, "Memory", "memory"),
-                GetStringEither(el, "Entry", "entry")),
-            "curate_memory" => new CurateMemoryOutbox(
-                GetStringEither(el, "Memory", "memory"),
-                GetStringEither(el, "Entry", "entry")),
-            "schedule_timer" => new ScheduleTimerOutbox(
-                GetStringEither(el, "TimerName", "timer_name"),
-                GetStringEither(el, "AfterDuration", "after_duration"),
-                GetStringEither(el, "EveryDuration", "every_duration") is { Length: > 0 } evT ? evT : null),
-            "cancel_timer" => new CancelTimerOutbox(
-                GetStringEither(el, "TimerName", "timer_name")),
-            "schedule_reminder" => new ScheduleReminderOutbox(
-                GetStringEither(el, "ReminderName", "reminder_name"),
-                GetStringEither(el, "AfterDuration", "after_duration"),
-                GetStringEither(el, "EveryDuration", "every_duration") is { Length: > 0 } evR ? evR : null),
-            "cancel_reminder" => new CancelReminderOutbox(
-                GetStringEither(el, "ReminderName", "reminder_name")),
-            _ => null
+            "invoke_tool" => new InvokeIrreversibleToolOutbox(S(e, "idempotency_key"), S(e, "tool_name"), S(e, "op_name"), Map(e.GetProperty("args"))),
+            "emit" => Emit(envelope = Envelope(e.GetProperty("envelope"))),
+            "request_approval" => Approval(e, envelope = Envelope(e.GetProperty("approved_envelope"))),
+            "escalate" => new EscalateOutbox(S(e, "role_name"), S(e, "reason")),
+            "append_memory" => new AppendMemoryOutbox(S(e, "memory_name"), S(e, "entry")),
+            "curate_memory" => new CurateMemoryOutbox(S(e, "memory_name"), S(e, "entry")),
+            "schedule_timer" => new ScheduleTimerOutbox(S(e, "timer_name"), S(e, "after_duration"), OptionalString(e, "every_duration")),
+            "cancel_timer" => new CancelTimerOutbox(S(e, "timer_name")),
+            "schedule_reminder" => new ScheduleReminderOutbox(S(e, "reminder_name"), S(e, "after_duration"), OptionalString(e, "every_duration")),
+            "cancel_reminder" => new CancelReminderOutbox(S(e, "reminder_name")),
+            _ => throw new JsonException("Unknown actor effect kind.")
         };
+        return new(S(e, "effect_id"), effect, envelope);
     }
-
-    private static Dictionary<string, object?> UnwrapObject(JsonElement obj)
+    private static OutboxEffect Emit(OrgEnvelope e) => new EmitMessageOutbox(e.Target, e.MsgType, new(e.Payload, StringComparer.Ordinal));
+    private static OutboxEffect Approval(JsonElement e, OrgEnvelope _) => new RequestApprovalOutbox(S(e, "role_name"), S(e, "bound_hash"));
+    private static string S(JsonElement e, string name) => e.GetProperty(name).GetString() ?? throw new JsonException($"Missing string {name}.");
+    private static string? OptionalString(JsonElement e, string name)
+        => e.GetProperty(name).ValueKind == JsonValueKind.Null ? null : S(e, name);
+    private static OrgEnvelope Envelope(JsonElement e)
+        => new(S(e, "envelope_id"), S(e, "correlation_id"), S(e, "sender"), S(e, "target"), S(e, "msg_type"), Map(e.GetProperty("payload")));
+    private static Dictionary<string, object?> Map(JsonElement e)
+        => e.EnumerateObject().ToDictionary(p => p.Name, p => Value(p.Value), StringComparer.Ordinal);
+    private static object? Value(JsonElement e) => e.ValueKind switch
     {
-        var res = new Dictionary<string, object?>(StringComparer.Ordinal);
-        foreach (var p in obj.EnumerateObject()) res[p.Name] = Unwrap(p.Value);
-        return res;
-    }
-
-    private static object? Unwrap(JsonElement el) => el.ValueKind switch
-    {
-        JsonValueKind.String => el.GetString(),
-        JsonValueKind.Number => el.TryGetInt32(out var i) ? i : el.TryGetInt64(out var l) ? l : el.GetDouble(),
-        JsonValueKind.True => true,
-        JsonValueKind.False => false,
-        JsonValueKind.Null or JsonValueKind.Undefined => null,
-        JsonValueKind.Array => el.EnumerateArray().Select(Unwrap).ToList(),
-        JsonValueKind.Object => UnwrapObject(el),
-        _ => el.GetRawText()
+        JsonValueKind.Object => Map(e), JsonValueKind.Array => e.EnumerateArray().Select(Value).ToList(),
+        JsonValueKind.String => e.GetString(), JsonValueKind.Number => e.TryGetInt32(out var i) ? (object)i : e.TryGetInt64(out var l) ? (object)l : e.GetDouble(),
+        JsonValueKind.True => true, JsonValueKind.False => false, JsonValueKind.Null => null, _ => throw new JsonException("Invalid actor value.")
     };
 }
 
 public static class ActorStateStoreFactory
 {
-    private static readonly ConcurrentDictionary<string, Func<ActorStoreBindingEntry, string?, IActorStateStore>> _registry =
-        new(StringComparer.OrdinalIgnoreCase);
-
-    public static void Register(string backendName, Func<ActorStoreBindingEntry, string?, IActorStateStore> factory)
-        => _registry[backendName] = factory;
-
+    private static readonly ConcurrentDictionary<string, Func<ActorStoreBindingEntry, string?, IActorStateStore>> Registry = new(StringComparer.OrdinalIgnoreCase);
+    public static void Register(string backendName, Func<ActorStoreBindingEntry, string?, IActorStateStore> factory) => Registry[backendName] = factory;
     public static IActorStateStore Create(ActorStoreBindingEntry? binding, string? baseDirectory)
     {
-        if (binding is null || string.Equals(binding.Backend, "in_memory", StringComparison.OrdinalIgnoreCase))
-            return new InMemoryActorStateStore();
-
-        if (_registry.TryGetValue(binding.Backend, out var customFactory))
-            return customFactory(binding, baseDirectory);
-
+        if (binding is null || string.Equals(binding.Backend, "in_memory", StringComparison.OrdinalIgnoreCase)) return new InMemoryActorStateStore();
+        if (Registry.TryGetValue(binding.Backend, out var factory)) return factory(binding, baseDirectory);
         if (string.Equals(binding.Backend, "json_dir", StringComparison.OrdinalIgnoreCase))
         {
-            var rel = string.IsNullOrWhiteSpace(binding.Path) ? "data/actors" : binding.Path;
-            var root = baseDirectory ?? Directory.GetCurrentDirectory();
-            var full = Path.IsPathRooted(rel) ? rel : Path.GetFullPath(Path.Combine(root, rel));
-            return new JsonDirActorStateStore(full);
+            var path = string.IsNullOrWhiteSpace(binding.Path) ? "data/actors" : binding.Path;
+            return new JsonDirActorStateStore(Path.IsPathRooted(path) ? path : Path.Combine(baseDirectory ?? Directory.GetCurrentDirectory(), path));
         }
-
-        throw new NotSupportedException(
-            $"Actor store backend '{binding.Backend}' is not registered. " +
-            "Register a companion persistence package (e.g. AutoOrg.Persistence.Postgres, AutoOrg.Persistence.AzureStorage, or AutoOrg.Persistence.Cosmos), use 'in_memory'/'json_dir', or host on AutoOrg.Runtime.Orleans.");
+        throw new NotSupportedException($"Actor store backend '{binding.Backend}' is not registered.");
     }
 }

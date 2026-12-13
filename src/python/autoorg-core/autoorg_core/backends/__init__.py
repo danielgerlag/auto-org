@@ -66,6 +66,8 @@ def resolve_memory_backend(
     if key == "postgres_pgvector":
         from .postgres import PostgresPgVectorMemoryBackend
         dep = cfg.get("deployment")
+        if dep and embed_factory is None:
+            raise ValueError("An embedding deployment is configured but no embedding provider is available")
         efn = embed_factory(dep) if (embed_factory and dep) else None
         dims = int(cfg.get("dimensions", 1536))
         return PostgresPgVectorMemoryBackend(store_key, str(cfg["connection_string"]), embed_fn=efn, dimensions=dims)

@@ -70,11 +70,14 @@ public sealed class GitMemoryGraphBackend : IMemoryStoreBackend, IGraphTraversal
     private readonly string _nodeKind;
     private readonly bool _autoInit;
     private readonly object _lock = new();
-    private readonly List<(string ProposedBy, string Entry)> _staged = [];
+    private sealed record Proposal(string Id, string ProposedBy, string Entry, string ObservedAt);
+    private readonly List<Proposal> _staged = [];
+    private string _committedStaged = "[]";
     private bool _remoteBootstrapped;
 
     public string StoreName { get; }
     public MemoryKind Kind => MemoryKind.Graph;
+    public string Capabilities => "Git graph operations and lineage; durable quarantined proposals; retry-idempotent operation receipts; single-writer curation";
     public string StoreDirectory => _storeDir;
     public string? LastOperationId { get; private set; }
     public string? LastPublishedRef { get; private set; }
@@ -112,12 +115,14 @@ public sealed class GitMemoryGraphBackend : IMemoryStoreBackend, IGraphTraversal
 
         var parent = Path.GetDirectoryName(_storeDir) ?? Directory.GetCurrentDirectory();
         var dirName = Path.GetFileName(_storeDir);
-        _stagedPath = Path.Combine(parent, $"{dirName}.staged.{Sanitize(storeName)}.json");
+        _stagedPath = Path.Combine(parent, $"{dirName}.staged.{ActorStateCodec.Digest(storeName)}.json");
         (_pythonExe, _scriptPath) = ResolveCliPaths(pythonExe, scriptPath);
         _scope = string.IsNullOrWhiteSpace(scope) ? storeName : scope.Trim();
         _nodeKind = string.IsNullOrWhiteSpace(nodeKind) ? "claim" : nodeKind.Trim();
         _autoInit = autoInit;
-        _staged.AddRange(AtomicFileIO.LoadStagedSidecar(_stagedPath));
+        if (File.Exists(_stagedPath))
+            _staged.AddRange(JsonSerializer.Deserialize<List<Proposal>>(File.ReadAllText(_stagedPath))!);
+        _committedStaged = JsonSerializer.Serialize(_staged);
     }
 
     public static GitMemoryGraphBackend FromBinding(string storeName, MemoryBindingEntry binding, string baseDirectory)
@@ -338,6 +343,7 @@ public sealed class GitMemoryGraphBackend : IMemoryStoreBackend, IGraphTraversal
 
     public IReadOnlyList<string> QueryFiltered(string? queryText, string? kind = null, string? tag = null, int topK = 5)
     {
+        if (topK <= 0) return [];
         bool hasQuery = !string.IsNullOrWhiteSpace(queryText);
         bool hasFilter = !string.IsNullOrWhiteSpace(kind) || !string.IsNullOrWhiteSpace(tag);
         if (!hasQuery && !hasFilter)
@@ -390,11 +396,15 @@ public sealed class GitMemoryGraphBackend : IMemoryStoreBackend, IGraphTraversal
         string author,
         string? kind = null,
         IEnumerable<string>? tags = null)
+        => CreateNodeCore(label, body, author, kind, tags, null, null);
+
+    private (string NodeId, string Commit) CreateNodeCore(string label, string body, string author,
+        string? kind, IEnumerable<string>? tags, string? operationId, string? observedAt)
     {
         lock (_lock)
         {
             EnsureInitializedLocked();
-            var opId = Guid.NewGuid().ToString("D");
+            var opId = operationId ?? Guid.NewGuid().ToString("D");
             var tagArr = new JsonArray("auto-org", StoreName);
             if (tags is not null)
                 foreach (var t in tags)
@@ -412,7 +422,7 @@ public sealed class GitMemoryGraphBackend : IMemoryStoreBackend, IGraphTraversal
                     new JsonObject
                     {
                         ["kind"] = "interaction",
-                        ["observed_at"] = DateTimeOffset.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ"),
+                        ["observed_at"] = observedAt ?? DateTimeOffset.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ"),
                         ["ref"] = $"auto-org:{author}"
                     }
                 }
@@ -597,14 +607,14 @@ public sealed class GitMemoryGraphBackend : IMemoryStoreBackend, IGraphTraversal
     {
         lock (_lock)
         {
-            _staged.Add((author, content));
-            AtomicFileIO.SaveStagedSidecar(_stagedPath, _staged);
+            _staged.Add(new(Guid.NewGuid().ToString("D"), author, content, DateTimeOffset.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ")));
+            SaveStaged();
         }
     }
 
     public IReadOnlyList<(string ProposedBy, string Entry)> PeekStaged()
     {
-        lock (_lock) return _staged.ToList();
+        lock (_lock) return _staged.Select(p => (p.ProposedBy, p.Entry)).ToList();
     }
 
     public void ClearStaged()
@@ -612,7 +622,7 @@ public sealed class GitMemoryGraphBackend : IMemoryStoreBackend, IGraphTraversal
         lock (_lock)
         {
             _staged.Clear();
-            AtomicFileIO.SaveStagedSidecar(_stagedPath, _staged);
+            SaveStaged();
         }
     }
 
@@ -621,16 +631,12 @@ public sealed class GitMemoryGraphBackend : IMemoryStoreBackend, IGraphTraversal
         int promoted = 0;
         lock (_lock)
         {
-            foreach (var (author, entry) in _staged.ToList())
+            foreach (var proposal in _staged.ToArray())
             {
-                if (filter is null || filter(entry))
-                {
-                    CreateNode(DeriveLabel(entry), entry, author);
-                    promoted++;
-                }
+                var accepted = filter is null || filter(proposal.Entry);
+                var index = _staged.IndexOf(proposal);
+                if (index >= 0) promoted += CurateStagedAtIndex(index, accepted);
             }
-            _staged.Clear();
-            AtomicFileIO.SaveStagedSidecar(_stagedPath, _staged);
         }
         return promoted;
     }
@@ -640,11 +646,11 @@ public sealed class GitMemoryGraphBackend : IMemoryStoreBackend, IGraphTraversal
         lock (_lock)
         {
             if (index < 0 || index >= _staged.Count) return 0;
-            var (author, entry) = _staged[index];
+            var proposal = _staged[index];
             if (promote)
-                CreateNode(DeriveLabel(entry), entry, author);
+                CreateNodeCore(DeriveLabel(proposal.Entry), proposal.Entry, proposal.ProposedBy, null, null, proposal.Id, proposal.ObservedAt);
             _staged.RemoveAt(index);
-            AtomicFileIO.SaveStagedSidecar(_stagedPath, _staged);
+            SaveStaged();
             return promote ? 1 : 0;
         }
     }
@@ -655,15 +661,22 @@ public sealed class GitMemoryGraphBackend : IMemoryStoreBackend, IGraphTraversal
         lock (_lock)
         {
             var idx = _staged.FindIndex(s => string.Equals(s.Entry, entry, StringComparison.Ordinal));
-            var author = idx >= 0 ? _staged[idx].ProposedBy : curator;
-            CreateNode(DeriveLabel(entry), entry, author);
-            if (idx >= 0)
-            {
-                _staged.RemoveAt(idx);
-                AtomicFileIO.SaveStagedSidecar(_stagedPath, _staged);
-            }
+            if (idx >= 0) return CurateStagedAtIndex(idx, true);
+            CreateNode(DeriveLabel(entry), entry, curator);
             return 1;
         }
+    }
+    private void SaveStaged()
+    {
+        var next = JsonSerializer.Serialize(_staged);
+        try { AtomicFileIO.WriteAllTextAtomic(_stagedPath, next); }
+        catch
+        {
+            _staged.Clear();
+            _staged.AddRange(JsonSerializer.Deserialize<List<Proposal>>(_committedStaged)!);
+            throw;
+        }
+        _committedStaged = next;
     }
 
     private GitMemoryGraphNodeResult? ShowNodeLocked(string nodeId)

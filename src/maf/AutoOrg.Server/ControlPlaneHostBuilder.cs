@@ -173,12 +173,12 @@ public static class ControlPlaneHostBuilder
             if (router is not null)
             {
                 var orgId = rec.OrgId;
-                engine.ClusterActorForwarder = async (actorName, key, env, forwardCt) =>
+                engine.ClusterActorForwarder = async (actorName, key, env, receiverCommitOnly, forwardCt) =>
                 {
                     var ingress = currentIngressPod.Value ?? options.PodIp;
                     var (forwarded, _) = await router.RouteOrForwardAsync(
                         $"{orgId}::{actorName}", key, env, ingress, forwardCt,
-                        deliverPath: $"/internal/orgs/{Uri.EscapeDataString(orgId)}/deliver").ConfigureAwait(false);
+                        deliverPath: $"/internal/orgs/{Uri.EscapeDataString(orgId)}/deliver", receiverCommitOnly: receiverCommitOnly).ConfigureAwait(false);
                     return forwarded;
                 };
             }
@@ -317,7 +317,7 @@ public static class ControlPlaneHostBuilder
                     await Task.Delay(TimeSpan.FromSeconds(2), app.Lifetime.ApplicationStopping).ConfigureAwait(false);
                     currentIngressPod.Value = options.PodIp;
                     foreach (var m in mounted.Values)
-                        if (m.Engine.ActorStore.IsDistributed)
+                        if (m.Engine.ActorStore.IsDistributed || router is not null)
                             await m.Engine.RecoverStaleDistributedOutboxesAsync(TimeSpan.FromSeconds(3), app.Lifetime.ApplicationStopping).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) { break; }
@@ -595,7 +595,8 @@ public static class ControlPlaneHostBuilder
             var priorOutCount = m.Engine.GetExternalOutputs(corrId).Count;
             try
             {
-                await m.Engine.SubmitExternalAsync(corrId, sender, target, msgType, payload, envId, reqCt);
+                await m.Engine.SubmitExternalAsync(corrId, sender, target, msgType, payload, envId, reqCt,
+                    receiverCommitOnly: obj["receiverCommitOnly"]?.GetValue<bool>() ?? false);
             }
             catch (OrgSecurityViolationException ex)
             {

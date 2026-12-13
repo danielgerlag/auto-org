@@ -1,0 +1,138 @@
+{
+  "schema_version": 1,
+  "actor_name": "Worker",
+  "key": "a/b",
+  "state": {
+    "fields": {
+      "record_count": 9223372036854775806,
+      "labels": ["checked", "ready"],
+      "notes": ["plain", "array"],
+      "metadata": {
+        "__set__": ["ordinary JSON"],
+        "text": "caf\u00e9 / \u6771\u4eac",
+        "enabled": true,
+        "optional": null
+      }
+    },
+    "set_fields": ["labels"],
+    "processed_ids": ["input-0", "input-1"],
+    "stashed_envelopes": [
+      {
+        "envelope_id": "input-blocked",
+        "correlation_id": "corr-blocked",
+        "sender": "Caller",
+        "target": "Worker",
+        "msg_type": "Continue",
+        "payload": {"key": "a/b", "attempt": 2}
+      }
+    ]
+  },
+  "pending_batches": [
+    {
+      "batch_id": "batch_30339b3cf6ef9ea388225a47f24a0714542af02d579bbc33dce1288f8c003a6a",
+      "input_envelope_id": "input-1",
+      "correlation_id": "corr-1",
+      "created_at_utc": "2026-01-02T03:04:05.123456Z",
+      "law_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "memory_groups": ["Shared"],
+      "approval_fields": {
+        "record_count": 1,
+        "labels": ["checked"],
+        "notes": ["original"],
+        "metadata": {"text": "original context"}
+      },
+      "effects": [
+        {
+          "effect_id": "effect_5ff42ec90f0da6c0f6593299ef3b6e013d828a081229ece41f18d74b973ab96d",
+          "kind": "invoke_tool",
+          "idempotency_key": "existing-kernel-tool-key",
+          "tool_name": "SinkTool",
+          "op_name": "apply",
+          "args": {"key": "a/b", "value": 1}
+        },
+        {
+          "effect_id": "effect_db4a4e83c9e0434fd2534fa42d630d7f54451f850c28da910281558f7f067c18",
+          "kind": "emit",
+          "envelope": {
+            "envelope_id": "emit_db4a4e83c9e0434fd2534fa42d630d7f54451f850c28da910281558f7f067c18",
+            "correlation_id": "corr-1",
+            "sender": "Worker",
+            "target": "Receiver",
+            "msg_type": "Ready",
+            "payload": {"key": "a/b", "value": 1}
+          }
+        },
+        {
+          "effect_id": "effect_462f677bf28f5530ba1c786850c89e5379fa2d4a35505daa98287060a4ee93f4",
+          "kind": "request_approval",
+          "role_name": "Reviewer",
+          "bound_hash": "bound-input-hash",
+          "approved_envelope": {
+            "envelope_id": "approval_462f677bf28f5530ba1c786850c89e5379fa2d4a35505daa98287060a4ee93f4",
+            "correlation_id": "corr-1",
+            "sender": "Reviewer",
+            "target": "Worker",
+            "msg_type": "ApprovalGranted",
+            "payload": {
+              "key": "a/b",
+              "role": "Reviewer",
+              "payload_hash": "bound-input-hash"
+            }
+          }
+        },
+        {
+          "effect_id": "effect_1c950ea905b79e25a02c2e316aa3dafcd627e1b3c4aeccba4c2b5194a34cd74a",
+          "kind": "escalate",
+          "role_name": "Reviewer",
+          "reason": "recorded reason"
+        },
+        {
+          "effect_id": "effect_9dbf15f0422ad769e4ef9d24846ddd4a4c34b34c9a7c443fa78a287e8694699b",
+          "kind": "append_memory",
+          "memory_name": "Records",
+          "entry": "recorded append"
+        },
+        {
+          "effect_id": "effect_412dd106f05b168a34099fa5982a5a689173a9a63ee8198c661dbfc1e5da1c09",
+          "kind": "curate_memory",
+          "memory_name": "Records",
+          "entry": "recorded proposal"
+        },
+        {
+          "effect_id": "effect_d08d1a10e5bde64e494840200762fe69da448f0bc4ee2717c31e1a9124b7ab65",
+          "kind": "schedule_timer",
+          "timer_name": "warm",
+          "after_duration": "1h",
+          "every_duration": null
+        },
+        {
+          "effect_id": "effect_90bf7b896f65790fa1146e637bc806cc462cf68e1aed0afea447a4784dbf4cb1",
+          "kind": "cancel_timer",
+          "timer_name": "warm"
+        },
+        {
+          "effect_id": "effect_5d7b28b57ac1e3b3c6355dd327c75901c1bb83435c71e474f6d64977b1982fc9",
+          "kind": "schedule_reminder",
+          "reminder_name": "follow",
+          "after_duration": "1h",
+          "every_duration": "1m"
+        },
+        {
+          "effect_id": "effect_0edaba7cd5729b062de3b9db674e813711fea65b804ce1c51e4bb4d913862c7c",
+          "kind": "cancel_reminder",
+          "reminder_name": "cancelled"
+        }
+      ],
+      "replay_envelopes": [
+        {
+          "envelope_id": "input-unstashed",
+          "correlation_id": "corr-original-stash",
+          "sender": "OriginalCaller",
+          "target": "Worker",
+          "msg_type": "Continue",
+          "payload": {"key": "a/b", "attempt": 1}
+        }
+      ]
+    }
+  ]
+}

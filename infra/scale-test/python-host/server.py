@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import logging
 import os
 from pathlib import Path
 import threading
@@ -24,6 +25,7 @@ HEADLESS_HOST = os.environ.get("CLUSTER_HEADLESS_HOST")
 PEER_PORT = int(os.environ.get("CLUSTER_PORT", "8080"))
 
 _ingress_local = threading.local()
+_logger = logging.getLogger(__name__)
 
 
 def _ensure_tables() -> None:
@@ -185,6 +187,10 @@ class Handler(BaseHTTPRequestHandler):
                 )
                 return
             if path == "/internal/deliver":
+                receiver_commit_only = body.get("receiverCommitOnly", False)
+                if not isinstance(receiver_commit_only, bool):
+                    self._send_json(400, {"error": "receiverCommitOnly must be a boolean"})
+                    return
                 _ingress_local.pod = str(body.get("ingressPod") or POD_IP)
                 engine.submit_external(
                     str(body["correlationId"]),
@@ -193,6 +199,7 @@ class Handler(BaseHTTPRequestHandler):
                     str(body["msgType"]),
                     body.get("payload") or {},
                     envelope_id=str(body["envelopeId"]),
+                    receiver_commit_only=receiver_commit_only,
                 )
                 self._send_json(200, {"ok": True, "executedPod": POD_IP, "executedPodName": POD_NAME}, {"X-AutoOrg-Executed-Pod": POD_IP})
                 return
@@ -208,7 +215,7 @@ def _outbox_reaper_loop() -> None:
             _ingress_local.pod = POD_IP
             engine.recover_stale_distributed_outboxes(min_age_seconds=3.0)
         except Exception:
-            pass
+            _logger.exception("Pending outbox recovery failed")
 
 
 if __name__ == "__main__":

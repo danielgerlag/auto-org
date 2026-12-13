@@ -176,41 +176,21 @@ public sealed class ActorPersistenceTests
     }
 
     [Fact]
-    public void ActorStateCodec_DeserializesPythonSnakeCaseOutboxAndStashedEnvelopes()
+    public void ActorStateCodec_RoundTripsSharedWireContract()
     {
-        var spec = AorgParser.Parse(SpecSource);
-        var actors = spec.Actors.ToDictionary(a => a.Name, StringComparer.Ordinal);
-        const string pyJson = """
-            {
-              "actor_name": "OrderActor",
-              "key": "O-PY",
-              "correlation_id": "O-PY",
-              "state": {
-                "fields": { "paid": true, "amount": 120 },
-                "processed_ids": ["env-py-9"],
-                "stashed": [
-                  { "envelope_id": "e-st", "correlation_id": "O-PY", "sender": "Client", "target": "OrderActor", "msg_type": "PayOrder", "payload": { "order_id": "O-PY", "amount_usd": 120 } }
-                ]
-              },
-              "pending_outbox": [
-                { "kind": "irreversible_tool", "idempotency_key": "k-1", "tool": "PayoutApi", "op": "pay", "args": { "order_id": "O-PY", "amount_usd": 120 } },
-                { "kind": "emit", "target": "External", "msg_type": "Paid", "payload": { "order_id": "O-PY", "amount_usd": 120 } }
-              ]
-            }
-            """;
-
-        var entry = ActorStateCodec.DeserializeEntry(pyJson, actors);
-        Assert.NotNull(entry);
-        Assert.Equal("OrderActor", entry!.ActorName);
+        var root = new DirectoryInfo(AppContext.BaseDirectory);
+        while (root is not null && !File.Exists(Path.Combine(root.FullName, "tests/fixtures/persistence/actor-v1.json"))) root = root.Parent;
+        var raw = File.ReadAllText(Path.Combine(root!.FullName, "tests/fixtures/persistence/actor-v1.json"));
+        var entry = ActorStateCodec.DeserializeEntry(raw);
         Assert.Single(entry.State.StashedEnvelopes);
-        Assert.Equal("e-st", entry.State.StashedEnvelopes[0].EnvelopeId);
-        Assert.Equal(2, entry.PendingOutbox.Count);
-        var irr = Assert.IsType<InvokeIrreversibleToolOutbox>(entry.PendingOutbox[0]);
-        Assert.Equal("k-1", irr.IdempotencyKey);
-        Assert.Equal("PayoutApi", irr.ToolName);
-        var em = Assert.IsType<EmitMessageOutbox>(entry.PendingOutbox[1]);
-        Assert.Equal("External", em.Target);
-        Assert.Equal("Paid", em.MsgType);
+        Assert.Equal(10, Assert.Single(entry.PendingBatches).Effects.Count);
+        Assert.Single(entry.PendingBatches[0].ReplayEnvelopes);
+        var encoded = ActorStateCodec.SerializeEntry(entry);
+        var expected = System.Text.Json.Nodes.JsonNode.Parse(raw)!;
+        var actual = System.Text.Json.Nodes.JsonNode.Parse(encoded)!;
+        expected["pending_batches"]![0]!["created_at_utc"] = actual["pending_batches"]![0]!["created_at_utc"]!.DeepClone();
+        Assert.True(System.Text.Json.Nodes.JsonNode.DeepEquals(
+            expected, actual));
     }
 
     [Fact]
@@ -288,7 +268,7 @@ public sealed class ActorPersistenceTests
         await using var podB = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, cfg, [], new AutoApproveHumanHandler());
         var executed = new List<string>();
 
-        podA.ClusterActorForwarder = async (actorName, _, env, ct) =>
+        podA.ClusterActorForwarder = async (actorName, _, env, _, ct) =>
         {
             if (actorName == "ActorB")
             {
@@ -297,7 +277,7 @@ public sealed class ActorPersistenceTests
             }
             return false;
         };
-        podB.ClusterActorForwarder = async (actorName, _, env, ct) =>
+        podB.ClusterActorForwarder = async (actorName, _, env, _, ct) =>
         {
             if (actorName == "ActorA")
             {

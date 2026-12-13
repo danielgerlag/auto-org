@@ -220,7 +220,7 @@ def handle_tck_request(
             approval_handler=lambda req: {"approved": True, "principal": "tck", "reason": "ok"},
         ) as eng:
             recovered = eng.recover_pending_outboxes()
-            remaining = sum(len(e.pending_outbox) for e in eng.actor_store.load_all())
+            remaining = sum(len(b["effects"]) + len(b["replay_envelopes"]) for e in eng.actor_store.load_all() for b in e.pending_batches)
             return {
                 "recoveredCount": recovered,
                 "toolCalls": calls,
@@ -238,7 +238,7 @@ def handle_tck_request(
 
         propose_quarantined = len(broker.peek_canonical("SharedPlaybook")) == 1 and len(broker.peek_staged("SharedPlaybook")) == 2
         reloaded = ScopedMemoryBroker(bundle, cfg.get("memories") or {}, base_dir=bpath.parent)
-        sidecar_verified = len(reloaded.peek_staged("SharedPlaybook")) == 2
+        quarantine_verified = len(reloaded.peek_staged("SharedPlaybook")) == 2
 
         broker.curate_staged_at_index("SharedPlaybook", 0, promote=True)
         selective_ok = (
@@ -262,7 +262,7 @@ def handle_tck_request(
 
         return {
             "proposeQuarantined": propose_quarantined,
-            "sidecarVerified": sidecar_verified,
+            "quarantineVerified": quarantine_verified,
             "selectiveCurateOk": selective_ok,
             "unauthorizedWriteDenied": unauth_denied,
             "privateMemoryIsolated": priv_isolated,

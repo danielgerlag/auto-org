@@ -237,15 +237,21 @@ public sealed class ActorFeaturesTests
     {
         private readonly InMemoryActorStateStore _inner = new();
         public ConcurrentBag<string> SavedActors { get; } = [];
+        public ConcurrentBag<string> AcknowledgedActors { get; } = [];
         public Task<IReadOnlyList<ActorPersistedEntry>> LoadAllAsync(IReadOnlyDictionary<string, ActorDecl> actors, CancellationToken ct = default)
             => _inner.LoadAllAsync(actors, ct);
-        public Task SaveAsync(string actorName, string key, ActorInstanceState state, IReadOnlyList<OutboxEffect> pendingOutbox, string correlationId, CancellationToken ct = default)
+        public Task CommitAsync(string actorName, string key, ActorInstanceState state, ActorDeliveryBatch? batch = null, CancellationToken ct = default)
         {
             SavedActors.Add(actorName);
-            return _inner.SaveAsync(actorName, key, state, pendingOutbox, correlationId, ct);
+            return _inner.CommitAsync(actorName, key, state, batch, ct);
         }
-        public Task ClearPendingOutboxAsync(string actorName, string key, ActorInstanceState state, string correlationId, CancellationToken ct = default)
-            => _inner.ClearPendingOutboxAsync(actorName, key, state, correlationId, ct);
+        public Task<ActorPersistedEntry?> LoadOneAsync(string actorName, string key, ActorDecl actor, CancellationToken ct = default)
+            => _inner.LoadOneAsync(actorName, key, actor, ct);
+        public Task AcknowledgeAsync(string actorName, string key, string batchId, CancellationToken ct = default)
+        {
+            AcknowledgedActors.Add(actorName);
+            return _inner.AcknowledgeAsync(actorName, key, batchId, ct);
+        }
     }
 
     private sealed class BarrierToolAdapter : IOrgToolAdapter
@@ -281,10 +287,11 @@ public sealed class ActorFeaturesTests
         var cfg = new FoundryRuntimeConfig("", new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>());
         await using var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, cfg, [barrierTool], new AutoApproveHumanHandler(), actorStateStore: spyStore);
 
-        // 1. Stateless actor: computes result with ZERO ActorStore.SaveAsync calls!
+        // 1. Stateless actor: computes result without actor-store mutations.
         await engine.SubmitExternalAsync("P1", "Gateway", "PriceNormalizer", "PriceReq",
             new Dictionary<string, object?> { ["req_id"] = "P1", ["raw_usd"] = 40 }, "e-p1");
         Assert.DoesNotContain("PriceNormalizer", spyStore.SavedActors);
+        Assert.DoesNotContain("PriceNormalizer", spyStore.AcknowledgedActors);
         var pOut = Assert.Single(engine.GetExternalOutputs("P1"));
         Assert.Equal(45, Convert.ToInt32(pOut.Payload["final_usd"]));
 

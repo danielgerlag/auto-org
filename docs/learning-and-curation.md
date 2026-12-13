@@ -17,7 +17,7 @@ Autonomous organizations need to adapt as production traffic shifts, but unrestr
 
 ## Quarantine memory curation
 
-Shared memory stores (`kv`, `semantic`, `artifact`) enforce a strict write separation. Agents with `propose` permission never mutate canonical memory directly; their writes land in a durable staging sidecar (`.staged.json` for local file backends, or the backing cloud store).
+Shared memory stores (`kv`, `semantic`, `artifact`) enforce a strict write separation. Agents with `propose` permission never mutate canonical memory directly; their writes land in durable quarantine (`Staged` in the same atomic JSON document for local file backends, or staging records in the backing cloud store).
 
 ### In-spec curation with `curate`
 

@@ -1,0 +1,329 @@
+using System.Text.Json;
+using AutoOrg.Core;
+using AutoOrg.Runtime.Foundry;
+using Xunit;
+
+namespace AutoOrg.Tests;
+
+public sealed class PersistenceContractTests : IDisposable
+{
+    private readonly string _directory = Path.Combine(Directory.GetCurrentDirectory(), ".test-output", Guid.NewGuid().ToString("N"));
+    internal static readonly ActorDecl Actor = AorgParser.Parse("""
+        org PersistenceContracts version "1.0" {
+          msg Increment(id: Id)
+          actor Counter keyed_by(id: Id) {
+            state { count: Int = 0 }
+            on m: Increment from Caller { count = count + 1 }
+          }
+        }
+        """).Actors[0];
+    internal static ActorInstanceState State(int value) => new(new() { ["count"] = value });
+    internal static ActorDeliveryBatch Batch(string input, int value = 1)
+        => ActorStateCodec.Materialize("PersistenceContracts", Actor, "k",
+            new(input, "original-correlation", "Caller", Actor.Name, "Increment", new Dictionary<string, object?> { ["id"] = "k" }),
+            "original-law", ["original-group"], State(value),
+            [new EmitMessageOutbox("External", "Changed", new() { ["value"] = value })], []);
+
+    internal static async Task AssertActorMutations(IActorStateStore store, string actorName = "Counter")
+    {
+        var a = Batch("a") with { CreatedAtUtc = DateTimeOffset.UtcNow - TimeSpan.FromHours(2) };
+        var b = Batch("b", 2);
+        await store.CommitAsync(actorName, "k", State(1), a);
+        var loadedBeforeAck = (await store.LoadOneAsync(actorName, "k", Actor))!;
+        await store.AcknowledgeAsync(actorName, "k", a.BatchId);
+        loadedBeforeAck.State.Fields["count"] = 2;
+        await store.CommitAsync(actorName, "k", loadedBeforeAck.State, b);
+        var current = (await store.LoadOneAsync(actorName, "k", Actor))!;
+        Assert.Equal(b.BatchId, Assert.Single(current.PendingBatches).BatchId);
+        Assert.Equal(2, current.State.Fields["count"]);
+
+        await store.CommitAsync(actorName, "k", State(3), a);
+        await store.CommitAsync(actorName, "k", State(4));
+        current = (await store.LoadOneAsync(actorName, "k", Actor))!;
+        Assert.Equal(2, current.PendingBatches.Count);
+        Assert.Equal(4, current.State.Fields["count"]);
+        Assert.Equal("original-correlation", current.PendingBatches[0].CorrelationId);
+        Assert.Equal("original-law", current.PendingBatches[0].LawSha256);
+        var stale = await store.LoadStalePendingOutboxesAsync(new Dictionary<string, ActorDecl> { [actorName] = Actor }, TimeSpan.FromHours(1));
+        Assert.Equal(a.BatchId, Assert.Single(Assert.Single(stale).PendingBatches).BatchId);
+
+        await store.AcknowledgeAsync(actorName, "k", b.BatchId);
+        await store.AcknowledgeAsync(actorName, "k", b.BatchId);
+        current = (await store.LoadOneAsync(actorName, "k", Actor))!;
+        Assert.Equal(a.BatchId, Assert.Single(current.PendingBatches).BatchId);
+        Assert.Equal(4, current.State.Fields["count"]);
+        await Task.WhenAll(
+            store.AcknowledgeAsync(actorName, "k", a.BatchId),
+            store.CommitAsync(actorName, "k", State(5), b));
+        current = (await store.LoadOneAsync(actorName, "k", Actor))!;
+        Assert.Equal(b.BatchId, Assert.Single(current.PendingBatches).BatchId);
+        Assert.Equal(5, current.State.Fields["count"]);
+        await store.AcknowledgeAsync(actorName, "k", b.BatchId);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ActorMutationContracts(bool files)
+        => await AssertActorMutations(files ? new JsonDirActorStateStore(_directory) : new InMemoryActorStateStore());
+
+    [Fact]
+    public async Task FileStoresShareMutationGatesAndDoNotAliasNames()
+    {
+        IActorStateStore first = new JsonDirActorStateStore(_directory);
+        IActorStateStore second = new JsonDirActorStateStore(_directory);
+        await first.CommitAsync("a/b", "a/b", State(1), Batch("first"));
+        await second.CommitAsync("a_b", "a_b", State(2));
+        await second.CommitAsync("a/b", "a_b", State(3));
+        var map = new Dictionary<string, ActorDecl> { ["a/b"] = Actor, ["a_b"] = Actor };
+        Assert.Equal(3, (await first.LoadAllAsync(map)).Count);
+        await Task.WhenAll(Enumerable.Range(0, 20).Select(i =>
+            (i % 2 == 0 ? first : second).CommitAsync("a/b", "a/b", State(4), Batch("concurrent-" + i))));
+        Assert.Equal(21, (await second.LoadOneAsync("a/b", "a/b", Actor))!.PendingBatches.Count);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ActorStorageDetachesNestedStateAndDelivery(bool files)
+    {
+        IActorStateStore store = files ? new JsonDirActorStateStore(_directory) : new InMemoryActorStateStore();
+        var nested = new Dictionary<string, object?> { ["n"] = new List<object?> { 1, new Dictionary<string, object?> { ["s"] = "original" } } };
+        var state = State(1);
+        state.Fields["nested"] = nested;
+        state.Fields["array"] = new List<object?> { "a" };
+        state.Fields["set"] = new HashSet<string> { "a", "b" };
+        var envelope = new OrgEnvelope("stash", "original", "Caller", "Counter", "Increment", nested);
+        state.StashedEnvelopes.Add(envelope);
+        state.ProcessedEnvelopeIds.Add("processed");
+        var batch = Batch("batch") with { ReplayEnvelopes = [envelope], ApprovalFields = nested };
+        await store.CommitAsync("Counter", "k", state, batch);
+        nested["n"] = "changed";
+        state.ProcessedEnvelopeIds.Clear();
+        var loaded = (await store.LoadOneAsync("Counter", "k", Actor))!;
+        Assert.IsType<List<object?>>(Assert.IsType<Dictionary<string, object?>>(loaded.State.Fields["nested"])["n"]);
+        Assert.IsType<List<object?>>(loaded.State.Fields["array"]);
+        Assert.IsType<HashSet<string>>(loaded.State.Fields["set"]);
+        Assert.Contains("processed", loaded.State.ProcessedEnvelopeIds);
+        loaded.State.Fields["count"] = 999;
+        Assert.Equal(1, (await store.LoadOneAsync("Counter", "k", Actor))!.State.Fields["count"]);
+        Assert.IsType<List<object?>>(loaded.PendingBatches[0].ApprovalFields["n"]);
+    }
+
+    [Fact]
+    public void MaterializedIdentitiesDistinguishEqualEmitsAndRetainOriginalInput()
+    {
+        var input = new OrgEnvelope("input", "correlation", "Caller", "Counter", "Increment", new Dictionary<string, object?>());
+        var effects = new OutboxEffect[] { new EmitMessageOutbox("External", "Event", new()), new EmitMessageOutbox("External", "Event", new()) };
+        var a = ActorStateCodec.Materialize("org", Actor, "é:/", input, "law", [], State(1), effects, []);
+        var replay = ActorStateCodec.DeserializeEntry(ActorStateCodec.SerializeEntry(new("Counter", "é:/", State(2), [a]))).PendingBatches[0];
+        Assert.NotEqual(a.Effects[0].Envelope!.EnvelopeId, a.Effects[1].Envelope!.EnvelopeId);
+        Assert.Equal(a.Effects[0].Envelope!.EnvelopeId, replay.Effects[0].Envelope!.EnvelopeId);
+        var b = ActorStateCodec.Materialize("org", Actor, "é:/", input with { EnvelopeId = "other" }, "law", [], State(1), effects, []);
+        Assert.NotEqual(a.Effects[0].EffectId, b.Effects[0].EffectId);
+        Assert.NotEqual(ActorStateCodec.Digest("a:b", "c"), ActorStateCodec.Digest("a", "b:c"));
+    }
+
+    [Fact]
+    public void CodecRejectsUnknownSchemaAndUnknownPendingWork()
+    {
+        var wire = ActorStateCodec.SerializeEntry(new("Counter", "k", State(1), [Batch("input")]));
+        Assert.Throws<JsonException>(() => ActorStateCodec.DeserializeEntry(wire.Replace("\"schema_version\":1", "\"schema_version\":2", StringComparison.Ordinal)));
+        Assert.Throws<JsonException>(() => ActorStateCodec.DeserializeEntry(wire.Replace("\"kind\":\"emit\"", "\"kind\":\"future_effect\"", StringComparison.Ordinal)));
+    }
+
+    [Theory]
+    [InlineData("memory")]
+    [InlineData("kv")]
+    [InlineData("semantic")]
+    [InlineData("artifact")]
+    public void CurationRetainsFailedAndConcurrentProposals(string kind)
+    {
+        var backend = CreateMemory(kind);
+        backend.Propose("first", "author");
+        backend.Propose("second", "author");
+        Assert.Throws<IOException>(() => backend.CurateStaged(entry =>
+        {
+            if (entry == "second") throw new IOException("filter failed");
+            backend.Propose("submitted during curation", "other");
+            return true;
+        }));
+        Assert.Single(backend.ReadAll());
+        Assert.Equal(["second", "submitted during curation"], backend.PeekStaged().Select(p => p.Entry));
+        Assert.Equal(0, backend.CurateStaged(_ => false));
+        Assert.Empty(backend.PeekStaged());
+    }
+
+    [Theory]
+    [InlineData("kv")]
+    [InlineData("semantic")]
+    [InlineData("artifact")]
+    public void FailedFilePromotionRetainsDurableProposal(string kind)
+    {
+        var backend = CreateMemory(kind);
+        backend.Propose("proposal", "author");
+        var path = kind == "artifact" ? Path.Combine(_directory, "index.json") : Path.Combine(_directory, "memory.json");
+        File.Move(path, path + ".saved");
+        Directory.CreateDirectory(path);
+        try
+        {
+            Assert.ThrowsAny<IOException>(() => backend.CurateStaged());
+            Assert.Single(backend.PeekStaged());
+            Assert.Empty(backend.ReadAll());
+        }
+        finally { Directory.Delete(path); File.Move(path + ".saved", path); }
+        var reopened = CreateMemory(kind);
+        Assert.Single(reopened.PeekStaged());
+        Assert.Equal(1, reopened.CurateStaged());
+        Assert.Single(CreateMemory(kind).ReadAll());
+        Assert.Empty(CreateMemory(kind).PeekStaged());
+    }
+
+    [Theory]
+    [InlineData("memory")]
+    [InlineData("kv")]
+    [InlineData("semantic")]
+    [InlineData("artifact")]
+    public void RetrievalRanksBeforeTruncationAndHonorsBounds(string kind)
+    {
+        var backend = CreateMemory(kind);
+        backend.WriteOrAppend(null, "unrelated item", "author");
+        backend.WriteOrAppend(null, "wanted_token", "author");
+        Assert.Contains("wanted_token", backend.Query("wanted_token", 5)[0]);
+        Assert.Single(backend.Query("", 1));
+        Assert.Empty(backend.Query("", 0));
+        Assert.Empty(backend.Query("wanted_token", -1));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void KvReplacesExplicitKeysAndPrioritizesExactQuery(bool files)
+    {
+        var backend = files ? CreateMemory("kv") : CreateMemory("memory");
+        backend.WriteOrAppend("key", "old", "author");
+        backend.WriteOrAppend("key", "new", "author");
+        backend.WriteOrAppend("other", "key key key", "author");
+        Assert.Equal(2, backend.ReadAll().Count);
+        Assert.Contains("new", Assert.Single(backend.Query("key", 1)));
+        Assert.Empty(backend.Query("key", 0));
+    }
+
+    [Fact]
+    public void LocalMemorySharedWireFormatRetainsQuarantine()
+    {
+        var root = new DirectoryInfo(AppContext.BaseDirectory);
+        while (root is not null && !File.Exists(Path.Combine(root.FullName, "tests/fixtures/persistence/memory-v1.json"))) root = root.Parent;
+        using var wire = JsonDocument.Parse(File.ReadAllText(Path.Combine(root!.FullName, "tests/fixtures/persistence/memory-v1.json")));
+        foreach (var kind in new[] { "Kv", "Artifact", "Semantic" })
+        {
+            var directory = Path.Combine(_directory, kind);
+            Directory.CreateDirectory(directory);
+            var path = Path.Combine(directory, kind == "Artifact" ? "index.json" : "memory.json");
+            File.WriteAllText(path, wire.RootElement.GetProperty(kind).GetRawText());
+            IMemoryStoreBackend Open() => kind switch
+            {
+                "Kv" => new JsonFileKvMemoryBackend("memory", path),
+                "Artifact" => new ContentAddressedArtifactBackend("memory", directory),
+                _ => new FoundrySemanticMemoryBackend("memory", path)
+            };
+            var backend = Open();
+            Assert.Empty(backend.ReadAll());
+            Assert.Equal(["promote", "discard"], backend.PeekStaged().Select(p => p.Entry));
+            Assert.Equal(1, backend.CurateStagedAtIndex(0, true));
+            backend.Propose("new", "writer");
+            if (kind == "Semantic")
+            {
+                using var saved = JsonDocument.Parse(File.ReadAllText(path));
+                Assert.Equal("proposal-2", saved.RootElement.GetProperty("Staged")[0].GetProperty("Id").GetString());
+            }
+            var reopened = Open();
+            Assert.Contains("promote", Assert.Single(reopened.ReadAll()));
+            Assert.Equal(["discard", "new"], reopened.PeekStaged().Select(p => p.Entry));
+            Assert.Equal(0, reopened.CurateStagedAtIndex(0, false));
+            Assert.Equal("new", Assert.Single(Open().PeekStaged()).Entry);
+        }
+    }
+
+    [Fact]
+    public void FirstSemanticPersistenceFailureRollsBackAndCanBeRetried()
+    {
+        Directory.CreateDirectory(_directory);
+        foreach (var propose in new[] { false, true })
+        {
+            var path = Path.Combine(_directory, propose ? "proposal.json" : "canonical.json");
+            var backend = new FoundrySemanticMemoryBackend("memory", path);
+            void Write()
+            {
+                if (propose) backend.Propose("entry", "author");
+                else backend.WriteOrAppend("key", "entry", "author");
+            }
+            Directory.CreateDirectory(path);
+            try
+            {
+                Assert.ThrowsAny<IOException>(Write);
+                Assert.Empty(backend.ReadAll());
+                Assert.Empty(backend.PeekStaged());
+            }
+            finally { Directory.Delete(path); }
+            Write();
+            Assert.True(File.Exists(path));
+            var reopened = new FoundrySemanticMemoryBackend("memory", path);
+            Assert.Equal(propose ? 0 : 1, reopened.ReadAll().Count);
+            Assert.Equal(propose ? 1 : 0, reopened.PeekStaged().Count);
+        }
+    }
+
+    [Fact]
+    public void EmbeddingFaultsNeverFallBackOrLoseProposals()
+    {
+        Directory.CreateDirectory(_directory);
+        bool fail = false;
+        var backend = new FoundrySemanticMemoryBackend("vectors", Path.Combine(_directory, "memory.json"),
+            (_, _) => fail ? throw new IOException("provider unavailable") : [1, 0], "deployment");
+        backend.Propose("proposal", "author");
+        fail = true;
+        Assert.Throws<IOException>(() => backend.CurateStaged());
+        Assert.Throws<IOException>(() => backend.Query("query"));
+        Assert.Throws<IOException>(() => backend.WriteOrAppend(null, "write", "author"));
+        var reopened = new FoundrySemanticMemoryBackend("vectors", Path.Combine(_directory, "memory.json"));
+        Assert.Empty(reopened.ReadAll());
+        Assert.Single(reopened.PeekStaged());
+        foreach (var invalid in new float[]?[] { null, [], [float.NaN], [float.PositiveInfinity], [0, 0] })
+        {
+            var invalidBackend = new FoundrySemanticMemoryBackend("vectors", Path.Combine(_directory, "invalid.json"), (_, _) => invalid);
+            Assert.Throws<InvalidOperationException>(() => invalidBackend.WriteOrAppend(null, "write", "author"));
+            Assert.False(File.Exists(Path.Combine(_directory, "invalid.json")));
+        }
+    }
+
+    [Fact]
+    public void DedicatedLogRejectsProposalsAndReturnsLatestChronologically()
+    {
+        Directory.CreateDirectory(_directory);
+        var backend = new HashChainedJsonlLogBackend("log", Path.Combine(_directory, "log.jsonl"));
+        backend.WriteOrAppend(null, "first", "author");
+        backend.WriteOrAppend(null, "second", "author");
+        backend.WriteOrAppend(null, "third", "author");
+        Assert.Throws<InvalidOperationException>(() => backend.Propose("not canonical", "author"));
+        Assert.Equal(3, backend.ReadAll().Count);
+        Assert.EndsWith("second", backend.Query("first", 2)[0]);
+        Assert.EndsWith("third", backend.Query("first", 2)[1]);
+        Assert.Empty(backend.Query("", -1));
+        Assert.True(backend.VerifyHashChain());
+    }
+
+    private IMemoryStoreBackend CreateMemory(string kind)
+    {
+        Directory.CreateDirectory(_directory);
+        return kind switch
+        {
+            "memory" => new InMemoryStoreBackend("memory", MemoryKind.Kv),
+            "kv" => new JsonFileKvMemoryBackend("memory", Path.Combine(_directory, "memory.json")),
+            "semantic" => new FoundrySemanticMemoryBackend("memory", Path.Combine(_directory, "memory.json")),
+            "artifact" => new ContentAddressedArtifactBackend("memory", _directory),
+            _ => throw new ArgumentOutOfRangeException(nameof(kind))
+        };
+    }
+    public void Dispose() { if (Directory.Exists(_directory)) Directory.Delete(_directory, true); }
+}

@@ -1,0 +1,188 @@
+#!/usr/bin/env python3
+"""Run required .NET/Python persistence contracts against disposable local services."""
+from __future__ import annotations
+
+import argparse
+from contextlib import ExitStack
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+import uuid
+import xml.etree.ElementTree as ET
+
+
+ROOT = Path(__file__).resolve().parents[1]
+AZURITE_KEY = (
+    "Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/"
+    "K1SZFPTOtr/KBHBeksoGMGw=="
+)
+
+
+def run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(command, cwd=ROOT, text=True, check=True, **kwargs)
+
+
+def stop_container(name: str) -> None:
+    result = subprocess.run(
+        ["docker", "stop", "--time", "5", name],
+        text=True,
+        capture_output=True,
+        timeout=30,
+    )
+    if result.returncode and "No such container" not in result.stderr:
+        raise RuntimeError(f"Could not stop disposable container {name}: {result.stderr.strip()}")
+
+
+def start_container(stack: ExitStack, name: str, arguments: list[str]) -> None:
+    stack.callback(stop_container, name)
+    run(["docker", "run", "--detach", "--rm", "--name", name, *arguments],
+        capture_output=True, timeout=120)
+
+
+def mapped_port(name: str, port: int) -> int:
+    value = run(["docker", "port", name, f"{port}/tcp"], capture_output=True, timeout=15).stdout.strip()
+    host, _, number = value.rpartition(":")
+    if host != "127.0.0.1" or not number.isdigit():
+        raise RuntimeError(f"Expected one loopback-only port for {name}, got {value!r}")
+    return int(number)
+
+
+def wait_for_postgres(name: str) -> None:
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        result = subprocess.run(
+            ["docker", "exec", name, "pg_isready", "-h", "127.0.0.1", "-U", "autoorg", "-d", "autoorg"],
+            text=True, capture_output=True, timeout=10,
+        )
+        if result.returncode == 0:
+            return
+        time.sleep(0.25)
+    raise RuntimeError(f"PostgreSQL container {name} did not become ready: {result.stderr.strip()}")
+
+
+def wait_for_azurite(port: int) -> None:
+    deadline = time.monotonic() + 60
+    url = f"http://127.0.0.1:{port}/devstoreaccount1"
+    while time.monotonic() < deadline:
+        try:
+            with urllib.request.urlopen(url, timeout=2):
+                return
+        except urllib.error.HTTPError as error:
+            if error.code in (400, 401, 403, 404):
+                return
+            raise
+        except (urllib.error.URLError, ConnectionError, TimeoutError):
+            time.sleep(0.25)
+    raise RuntimeError(f"Azurite did not become responsive at {url}")
+
+
+def require_executed_report(path: Path, kind: str) -> int:
+    root = ET.parse(path).getroot()
+    if kind == "dotnet":
+        counters = root.find(".//{*}Counters")
+        if counters is None:
+            raise RuntimeError(f"No .NET test counters in {path}")
+        total = int(counters.get("total", "0"))
+        passed = int(counters.get("passed", "0"))
+        executed = int(counters.get("executed", "0"))
+        if total <= 0 or executed != total or passed != total:
+            raise RuntimeError(f"Required .NET contracts must all execute and pass: {counters.attrib}")
+        return total
+    cases = root.findall(".//{*}testcase")
+    incomplete = [
+        case.get("name", "<unnamed>")
+        for case in cases
+        if any(case.find(f"{{*}}{status}") is not None for status in ("skipped", "failure", "error"))
+    ]
+    if not cases or incomplete:
+        raise RuntimeError(f"Required Python contracts were missing, skipped or failed: {incomplete}")
+    return len(cases)
+
+
+def verify(report_dir: Path, only: str) -> None:
+    report_dir.mkdir(parents=True, exist_ok=True)
+    token = uuid.uuid4().hex[:12]
+    pg_name = f"autoorg-persistence-pg-{token}"
+    az_name = f"autoorg-persistence-az-{token}"
+    with ExitStack() as stack:
+        start_container(stack, pg_name, [
+            "-p", "127.0.0.1::5432",
+            "-e", "POSTGRES_USER=autoorg",
+            "-e", "POSTGRES_PASSWORD=autoorg",
+            "-e", "POSTGRES_DB=autoorg",
+            "docker.io/pgvector/pgvector:pg16",
+        ])
+        start_container(stack, az_name, [
+            "-p", "127.0.0.1::10000", "-p", "127.0.0.1::10002",
+            "mcr.microsoft.com/azure-storage/azurite:latest",
+            "azurite", "--silent", "--skipApiVersionCheck",
+            "--blobHost", "0.0.0.0", "--tableHost", "0.0.0.0",
+        ])
+        pg_port = mapped_port(pg_name, 5432)
+        blob_port = mapped_port(az_name, 10000)
+        table_port = mapped_port(az_name, 10002)
+        wait_for_postgres(pg_name)
+        wait_for_azurite(blob_port)
+        wait_for_azurite(table_port)
+        env = os.environ.copy()
+        env.update({
+            "AUTOORG_RUN_PERSISTENCE": "1",
+            "AUTOORG_PERSISTENCE_POSTGRES": (
+                f"Host=127.0.0.1;Port={pg_port};Database=autoorg;Username=autoorg;Password=autoorg"
+            ),
+            "AUTOORG_PERSISTENCE_POSTGRES_DSN": (
+                f"postgresql://autoorg:autoorg@127.0.0.1:{pg_port}/autoorg"
+            ),
+            "AUTOORG_PERSISTENCE_AZURE": (
+                f"DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;AccountKey={AZURITE_KEY};"
+                f"BlobEndpoint=http://127.0.0.1:{blob_port}/devstoreaccount1;"
+                f"TableEndpoint=http://127.0.0.1:{table_port}/devstoreaccount1;"
+            ),
+        })
+        if only in ("all", "dotnet"):
+            run([
+                "dotnet", "test", "tests/AutoOrg.Tests/AutoOrg.Tests.csproj",
+                "--filter", "FullyQualifiedName~PersistenceProviderContractTests",
+                "--logger", "trx;LogFileName=dotnet-persistence.trx",
+                "--results-directory", str(report_dir), "--verbosity", "quiet", "--nologo",
+            ], env=env, timeout=1200)
+            count = require_executed_report(report_dir / "dotnet-persistence.trx", "dotnet")
+            print(f".NET provider contracts: {count} executed and passed.", flush=True)
+        if only in ("all", "python"):
+            report = report_dir / "python-persistence.xml"
+            run([
+                sys.executable, "-m", "pytest", "-q",
+                "src/python/autoorg-core/tests/test_persistence_provider_contracts.py",
+                "infra/scale-test/python-host/test_server.py",
+                f"--junitxml={report}",
+            ], env=env, timeout=1200)
+            count = require_executed_report(report, "python")
+            print(f"Python provider contracts: {count} executed and passed.", flush=True)
+        if only == "all":
+            run([sys.executable, "scripts/verify_memory_interop.py"], env=env, timeout=1200)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--only", choices=("all", "dotnet", "python"), default="all")
+    parser.add_argument("--report-dir", type=Path)
+    options = parser.parse_args()
+    try:
+        if options.report_dir:
+            verify(options.report_dir.resolve(), options.only)
+        else:
+            with tempfile.TemporaryDirectory(prefix="autoorg-persistence-reports-") as directory:
+                verify(Path(directory), options.only)
+    except (OSError, subprocess.SubprocessError, RuntimeError, ET.ParseError) as error:
+        print(f"Persistence verification failed: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

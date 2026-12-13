@@ -10,7 +10,7 @@ as Microsoft Agent Framework (.NET), orchestrating:
 from __future__ import annotations
 
 from contextlib import nullcontext
-import hashlib
+from copy import deepcopy
 import json
 import os
 from pathlib import Path
@@ -18,11 +18,12 @@ import threading
 import time
 import uuid
 from typing import Any, Callable, TypedDict
-from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 
-from autoorg_core.actor_store import ActorStateStore, create_actor_state_store
+from autoorg_core.actor_store import (
+    ActorStateStore, create_actor_state_store, materialize_batch,
+)
 from autoorg_core.bindings import load_bindings, validate_bindings_config, validate_tunables
 from autoorg_core.budget import BudgetSnapshot, CorrelationBudgetTracker
 from autoorg_core.bundle import OrgBundleIntegrityError, ProofPolicy, can_hot_swap, verify_bundle_integrity
@@ -44,7 +45,7 @@ class _OuterOrgState(TypedDict):
     correlation_id: str
     queue: list[dict[str, Any]]
     pending_approvals: list[dict[str, Any]]
-    actor_snapshots: dict[str, dict[str, Any]]
+    receiver_commit_only: bool
 
 
 class AutoOrgLangGraphEngine:
@@ -77,12 +78,9 @@ class AutoOrgLangGraphEngine:
         def embed_factory(deployment: str):
             def _embed(text: str) -> list[float] | None:
                 if self.openai_client is None:
-                    return None
-                try:
-                    r = self.openai_client.embeddings.create(model=deployment, input=text)
-                    return list(r.data[0].embedding)
-                except Exception:
-                    return None
+                    raise ValueError("An embedding deployment is configured but no Foundry client is available")
+                r = self.openai_client.embeddings.create(model=deployment, input=text)
+                return list(r.data[0].embedding)
             return _embed
 
         self.memory = ScopedMemoryBroker(
@@ -162,7 +160,7 @@ class AutoOrgLangGraphEngine:
         for entry in self.actor_store.load_all():
             if entry.actor_name in self.actor_states:
                 self.actor_states[entry.actor_name][entry.key] = entry.state
-        self._actor_locks: dict[str, threading.Lock] = {}
+        self._actor_locks: dict[tuple[str, str], threading.Lock] = {}
         self._actor_locks_guard = threading.Lock()
 
         model_tiers = self.bindings.get("models", {}).get("tiers", {})
@@ -276,9 +274,6 @@ class AutoOrgLangGraphEngine:
                             self._draining_bundles[ck] = (prev_bundle, prev_kernel)
                             affected += 1
             elif policy == "migrate_in_place":
-                persisted_map = {
-                    f"{e.actor_name}::{e.key}": e for e in self.actor_store.load_all()
-                }
                 next_actors = {a["name"]: a for a in (next_bundle.get("ir") or {}).get("actors") or []}
                 for aname, by_key in self.actor_states.items():
                     next_decl = next_actors.get(aname)
@@ -292,13 +287,11 @@ class AutoOrgLangGraphEngine:
                             else prev_version
                         )
                         mig = find_migration(next_bundle, src_version)
-                        with self._lock_for_actor(aname, akey):
-                            migrated = migrate_actor_state(next_decl, by_key[akey], mig)
+                        with self._lock_for_actor(aname, akey), self.actor_store.acquire_distributed_lock(aname, akey):
+                            fresh = self.actor_store.load_one(aname, akey)
+                            migrated = migrate_actor_state(next_decl, fresh.state if fresh else by_key[akey], mig)
+                            self.actor_store.save_state(aname, akey, migrated)
                             by_key[akey] = migrated
-                            pe = persisted_map.get(ck)
-                            pending_ob = list(pe.pending_outbox) if pe is not None else []
-                            corr_id = pe.correlation_id if (pe is not None and pe.correlation_id) else akey
-                            self.actor_store.save(aname, akey, migrated, pending_ob, corr_id)
                             affected += 1
                 self._draining_bundles.clear()
             else:
@@ -328,55 +321,38 @@ class AutoOrgLangGraphEngine:
             return affected
 
     def recover_pending_outboxes(self) -> int:
-        """Replay uncommitted post-commit outbox items persisted before a process crash."""
+        """Replay materialized batches at least once, without holding source turn locks."""
+        return self._recover_entries(self.actor_store.load_all())
+
+    def _recover_entries(self, entries: list[Any]) -> int:
         recovered = 0
-        for entry in self.actor_store.load_all():
-            if not entry.pending_outbox or entry.actor_name not in self.kernel.actors:
-                continue
-            actor = self.kernel.actors[entry.actor_name]
-            key_field = actor["keyBy"]["name"] if actor.get("keyBy") else None
-            corr_id = entry.correlation_id or entry.key
-            queue: list[dict[str, Any]] = []
-            pending_approvals: list[dict[str, Any]] = []
-            with self._lock_for_actor(entry.actor_name, entry.key):
-                self.actor_states[entry.actor_name][entry.key] = entry.state
-                self._flush_outbox_items(
-                    corr_id, entry.actor_name, actor, entry.key, key_field,
-                    entry.pending_outbox, queue, pending_approvals,
-                )
-                self.actor_store.clear_pending_outbox(entry.actor_name, entry.key, entry.state, corr_id)
-                recovered += len(entry.pending_outbox)
-            if queue or pending_approvals:
-                self._run_graph_with_queue(corr_id, queue, pending_approvals)
+        for entry in entries:
+            for batch in entry.pending_batches:
+                fresh = self.actor_store.load_one(entry.actor_name, entry.key)
+                if fresh is None or not any(b["batch_id"] == batch["batch_id"] for b in fresh.pending_batches):
+                    continue
+                queue: list[dict[str, Any]] = []
+                approvals: list[dict[str, Any]] = []
+                self._flush_batch(entry.actor_name, entry.key, batch, queue, approvals)
+                self._run_graph_with_queue(batch["correlation_id"], queue, approvals)
+                current = self.actor_store.load_one(entry.actor_name, entry.key)
+                if current is not None and not any(b["batch_id"] == batch["batch_id"] for b in current.pending_batches):
+                    recovered += len(batch["effects"]) + len(batch["replay_envelopes"])
         return recovered
 
-    @staticmethod
-    def _compute_emit_envelope_id(
-        sender_actor: str,
-        sender_key: str,
-        corr_id: str,
-        target: str,
-        msg_type: str,
-        payload: dict[str, Any],
-    ) -> str:
-        canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
-        raw = f"{sender_actor}|{sender_key}|{corr_id}|{target}|{msg_type}|{canonical}".encode("utf-8")
-        return f"emit_{hashlib.sha256(raw).hexdigest()[:16]}"
-
-    def _flush_outbox_items(
+    def _flush_batch(
         self,
-        corr_id: str,
         target: str,
-        actor: dict[str, Any],
         ekey: str,
-        key_field: str | None,
-        outbox: list[dict[str, Any]],
+        batch: dict[str, Any],
         queue: list[dict[str, Any]],
         pending_approvals: list[dict[str, Any]],
-        collect_emits: list[dict[str, Any]] | None = None,
     ) -> None:
-        for ob in outbox:
-            if ob["kind"] == "irreversible_tool":
+        corr_id = batch["correlation_id"]
+        actor = self.kernel.actors[target]
+        key_field = actor["keyBy"]["name"] if actor.get("keyBy") else None
+        for ob in batch["effects"]:
+            if ob["kind"] == "invoke_tool":
                 allowed, bsnap = self.budgets.try_authorize_step(corr_id)
                 if not allowed:
                     self._record_flight(corr_id, f"Budget:{bsnap.breached_budget_name}", "BUDGET_EXCEEDED", bsnap.breach_reason or "budget exceeded")
@@ -388,34 +364,26 @@ class AutoOrgLangGraphEngine:
                     "org.correlation_id": corr_id,
                     "org.actor": target,
                     "org.outbox.kind": "irreversible_tool",
-                    "org.tool": f"{ob['tool']}.{ob['op']}",
+                    "org.tool": f"{ob['tool_name']}.{ob['op_name']}",
                     "org.idempotency_key": ob["idempotency_key"],
                 }):
                     ctx = {"correlation_id": corr_id, "caller_principal": target, "idempotency_key": ob["idempotency_key"]}
-                    res = self.tools[ob["tool"]](ob["op"], ctx, ob["args"])
-                    self.budgets.record_tool_call(corr_id, ob["tool"])
-                    self._record_flight(corr_id, f"Tool:{ob['tool']}.{ob['op']}", "OUTBOX_IRREVERSIBLE_CALL", f"idem={ob['idempotency_key']} => {res}")
+                    res = self.tools[ob["tool_name"]](ob["op_name"], ctx, deepcopy(ob["args"]))
+                    self.budgets.record_tool_call(corr_id, ob["tool_name"])
+                    self._record_flight(corr_id, f"Tool:{ob['tool_name']}.{ob['op_name']}", "OUTBOX_IRREVERSIBLE_CALL", f"idem={ob['idempotency_key']} => {res}")
             elif ob["kind"] == "append_memory":
-                self.memory.append_direct(target, actor["memoryGroups"], ob["memory"], ob["entry"])
-                self._record_flight(corr_id, f"Memory:{ob['memory']}", "MEMORY_APPEND", ob["entry"])
+                self.memory.append_direct(target, batch["memory_groups"], ob["memory_name"], ob["entry"])
+                self._record_flight(corr_id, f"Memory:{ob['memory_name']}", "MEMORY_APPEND", ob["entry"])
             elif ob["kind"] == "curate_memory":
-                promoted = self.memory.curate_direct(target, actor["memoryGroups"], ob["memory"], ob["entry"])
-                self._record_flight(corr_id, f"Memory:{ob['memory']}", "MEMORY_CURATED", f"promoted={promoted} entry={ob['entry']}")
+                promoted = self.memory.curate_direct(target, batch["memory_groups"], ob["memory_name"], ob["entry"])
+                self._record_flight(corr_id, f"Memory:{ob['memory_name']}", "MEMORY_CURATED", f"promoted={promoted} entry={ob['entry']}")
             elif ob["kind"] == "emit":
-                emit_env = {
-                    "envelope_id": self._compute_emit_envelope_id(target, ekey, corr_id, ob["target"], ob["msg_type"], ob["payload"]),
-                    "sender": target,
-                    "target": ob["target"],
-                    "msg_type": ob["msg_type"],
-                    "payload": ob["payload"],
-                }
-                if collect_emits is not None:
-                    collect_emits.append(emit_env)
-                else:
-                    queue.append(emit_env)
+                emitted = deepcopy(ob["envelope"])
+                emitted["receiver_commit_only"] = True
+                queue.append(emitted)
             elif ob["kind"] == "escalate":
-                self.escalations.append(f"{ob['role']}:{ekey}:{ob['reason']}")
-                self._record_flight(corr_id, f"Escalate:{ob['role']}", "ESCALATED", ob["reason"])
+                self.escalations.append(f"{ob['role_name']}:{ekey}:{ob['reason']}")
+                self._record_flight(corr_id, f"Escalate:{ob['role_name']}", "ESCALATED", ob["reason"])
             elif ob["kind"] == "schedule_timer":
                 self._schedule_timer(target, ekey, key_field, corr_id, ob["timer_name"], ob["after_duration"], ob.get("every_duration"))
                 self._record_flight(corr_id, f"{target}[{ekey}]", "TIMER_SCHEDULED", ob["timer_name"])
@@ -429,15 +397,24 @@ class AutoOrgLangGraphEngine:
                 self._cancel_reminder(target, ekey, ob["reminder_name"])
                 self._record_flight(corr_id, f"{target}[{ekey}]", "REMINDER_CANCELLED", ob["reminder_name"])
             elif ob["kind"] == "request_approval":
-                self._record_flight(corr_id, f"HumanGate:{ob['role']}", "APPROVAL_REQUESTED", f"actor={target}[{ekey}] hash={ob['bound_hash']}")
+                self._record_flight(corr_id, f"HumanGate:{ob['role_name']}", "APPROVAL_REQUESTED", f"actor={target}[{ekey}] hash={ob['bound_hash']}")
                 pending_approvals.append({
                     "correlation_id": corr_id,
                     "actor": target,
                     "key": ekey,
-                    "key_field": key_field or "task_id",
-                    "role": ob["role"],
+                    "role": ob["role_name"],
                     "bound_hash": ob["bound_hash"],
+                    "approval_fields": deepcopy(batch["approval_fields"]),
+                    "law_sha256": batch["law_sha256"],
+                    "created_at_utc": batch["created_at_utc"],
+                    "approved_envelope": deepcopy(ob["approved_envelope"]),
                 })
+            else:
+                raise ValueError(f"Unknown actor effect {ob['kind']!r}")
+        queue.extend({**deepcopy(envelope), "receiver_commit_only": True} for envelope in batch["replay_envelopes"])
+        # This marker follows receiver commits, but precedes their descendant outboxes.
+        if not actor.get("isStateless"):
+            queue.append({"__ack_batch": True, "actor": target, "key": ekey, "batch_id": batch["batch_id"]})
 
     def _schedule_timer(
         self, actor_name: str, ekey: str, key_field: str | None, corr_id: str,
@@ -533,11 +510,7 @@ class AutoOrgLangGraphEngine:
             "correlation_id": correlation_id,
             "queue": queue,
             "pending_approvals": pending_approvals,
-            "actor_snapshots": {
-                f"{an}::{ak}": self._serialize_actor_state(ast)
-                for an, by_k in self.actor_states.items()
-                for ak, ast in by_k.items()
-            },
+            "receiver_commit_only": False,
         }
         result = self._outer_graph.invoke(init, config=config)
         while "__interrupt__" in result and self.approval_handler is not None:
@@ -573,65 +546,32 @@ class AutoOrgLangGraphEngine:
 
     def get_actor_state(self, actor_name: str, key: str) -> dict[str, Any] | None:
         st = self.actor_states.get(actor_name, {}).get(key)
-        return dict(st.fields) if st is not None else None
+        return deepcopy(st.fields) if st is not None else None
 
     def _lock_for_actor(self, actor_name: str, key: str) -> threading.Lock:
-        lk_key = f"{actor_name}::{key}"
+        lk_key = (actor_name, key)
         with self._actor_locks_guard:
             return self._actor_locks.setdefault(lk_key, threading.Lock())
-
-    @staticmethod
-    def _serialize_actor_state(st: ActorInstanceState) -> dict[str, Any]:
-        fields = {k: ({"__set__": sorted(v)} if isinstance(v, set) else v) for k, v in st.fields.items()}
-        stashed = [
-            {
-                "envelope_id": e.envelope_id,
-                "correlation_id": e.correlation_id,
-                "sender": e.sender,
-                "target": e.target,
-                "msg_type": e.msg_type,
-                "payload": e.payload,
-            }
-            for e in st.stashed_envelopes
-        ]
-        return {
-            "fields": fields,
-            "processed_ids": sorted(st.processed_envelope_ids),
-            "stashed": stashed,
-        }
-
-    @staticmethod
-    def _deserialize_actor_state(snap: dict[str, Any]) -> ActorInstanceState:
-        fields = {
-            k: (set(v["__set__"]) if isinstance(v, dict) and "__set__" in v else v)
-            for k, v in snap.get("fields", {}).items()
-        }
-        stashed = [
-            OrgEnvelope(
-                envelope_id=e["envelope_id"],
-                correlation_id=e["correlation_id"],
-                sender=e["sender"],
-                target=e["target"],
-                msg_type=e["msg_type"],
-                payload=e["payload"],
-            )
-            for e in snap.get("stashed", [])
-        ]
-        return ActorInstanceState(
-            fields=fields,
-            processed_envelope_ids=set(snap.get("processed_ids", [])),
-            stashed_envelopes=stashed,
-        )
 
     def _build_outer_langgraph(self):
         def dispatch_node(state: dict[str, Any]) -> dict[str, Any]:
             corr_id = state["correlation_id"]
             queue = list(state["queue"])
             pending_approvals = list(state.get("pending_approvals") or [])
-            actor_snapshots = dict(state.get("actor_snapshots") or {})
 
             while queue:
+                if pending_approvals and queue[0].get("__ack_batch"):
+                    break
                 raw = queue.pop(0)
+                if raw.get("__ack_batch"):
+                    self.actor_store.acknowledge(raw["actor"], raw["key"], raw["batch_id"])
+                    continue
+                if raw.get("__deliver_batch"):
+                    self._flush_batch(raw["actor"], raw["key"], raw["batch"], queue, pending_approvals)
+                    if pending_approvals:
+                        break
+                    continue
+                corr_id = raw.get("correlation_id", state["correlation_id"])
                 target = raw["target"]
 
                 if target == "External":
@@ -640,6 +580,7 @@ class AutoOrgLangGraphEngine:
                         "sender": raw["sender"],
                         "msg_type": raw["msg_type"],
                         "payload": raw["payload"],
+                        "envelope_id": raw["envelope_id"],
                     }
                     self.external_outputs.append(out_ev)
                     self._record_flight(corr_id, raw["sender"], "EXTERNAL_OUT", f"{raw['msg_type']}({raw['payload']})")
@@ -696,13 +637,13 @@ class AutoOrgLangGraphEngine:
                                 "target": target,
                                 "msg_type": raw["msg_type"],
                                 "payload": raw["payload"],
+                                "receiver_commit_only": raw.get("receiver_commit_only", state.get("receiver_commit_only", False)),
                             },
                         )
                         if forwarded:
                             continue
 
-                    deferred_cluster_emits: list[dict[str, Any]] | None = None
-                    deferred_clear_state: ActorInstanceState | None = None
+                    committed_batch = None
                     local_lock_ctx = nullcontext() if is_stateless else self._lock_for_actor(target, ekey)
                     dist_lock_ctx = nullcontext() if is_stateless else self.actor_store.acquire_distributed_lock(target, ekey)
                     with local_lock_ctx, dist_lock_ctx, self.telemetry.start_span("org.turn", {
@@ -717,16 +658,9 @@ class AutoOrgLangGraphEngine:
                     }) as turn_span:
                         if is_stateless:
                             st = active_kernel.create_initial_state(target)
-                        elif getattr(self.actor_store, "is_distributed", False):
+                        else:
                             fresh = self.actor_store.load_one(target, ekey)
                             st = fresh.state if fresh is not None else active_kernel.create_initial_state(target)
-                            self.actor_states[target][ekey] = st
-                        else:
-                            st = self.actor_states[target].get(ekey)
-                            if st is None and snap_key in actor_snapshots:
-                                st = self._deserialize_actor_state(actor_snapshots[snap_key])
-                            if st is None:
-                                st = active_kernel.create_initial_state(target)
                         pre_turn_snapshot = st.clone() if self.shadow_runner is not None else None
 
                         env = OrgEnvelope(
@@ -776,8 +710,6 @@ class AutoOrgLangGraphEngine:
                             step = sess.resume(step["continuation_id"], val)
 
                         turn_span.set_attribute("org.outcome", step["outcome"])
-                        if self.on_actor_turn_executed is not None:
-                            self.on_actor_turn_executed(corr_id, target, ekey, raw["msg_type"], step["outcome"])
                         if self.replay_recorder is not None:
                             self.replay_recorder.record_actor_turn(
                                 raw["envelope_id"], corr_id, raw["sender"], target, raw["msg_type"], raw["payload"], effect_results
@@ -796,51 +728,18 @@ class AutoOrgLangGraphEngine:
                                 self._record_flight(corr_id, f"Shadow:{target}[{ekey}]", "SHADOW_DIVERGED", f"primary={srec['PrimaryOutcome']} shadow={srec['ShadowOutcome']}")
 
                         if step["outcome"] == "committed":
-                            # Phase 2A: persist committed state + pending outbox BEFORE flushing effects
-                            self.actor_states[target][ekey] = step["state"]
-                            if not active_actor.get("isStateless"):
-                                self.actor_store.save(target, ekey, step["state"], list(step["outbox"]), corr_id)
-                                actor_snapshots[snap_key] = self._serialize_actor_state(step["state"])
-                            self._emit_signal("actor_state", corr_id, {
-                                "actorName": target,
-                                "key": ekey,
-                                "state": {k: (sorted(v) if isinstance(v, set) else v) for k, v in step["state"].fields.items()},
-                            })
-                            self._emit_signal("packet", corr_id, {"from": raw["sender"], "to": target, "label": raw["msg_type"], "category": "message"})
+                            committed_batch = materialize_batch(
+                                active_bundle["orgName"], target, ekey, env, step["state"],
+                                list(step["outbox"]), list(step.get("unstashed", [])),
+                                active_bundle["lawSha256"], list(active_actor["memoryGroups"]), key_field,
+                            )
+                            if not is_stateless:
+                                self.actor_store.commit(target, ekey, step["state"], committed_batch)
+                                self.actor_states[target][ekey] = step["state"]
                             self._record_flight(corr_id, f"{target}[{ekey}]", "ACTOR_TURN", f"on {raw['msg_type']} from {raw['sender']}")
-                            # Phase 2B: flush outbox using active (pinned or current) actor declaration.
-                            # In clustered mode, hold clearing pending_outbox until remote emits succeed (outside lock)
-                            # so a pod SIGKILL mid-emit is safely recovered from Postgres!
-                            has_emits = any(ob.get("kind") == "emit" for ob in step["outbox"])
-                            if not is_stateless and self.cluster_actor_forwarder is not None and has_emits:
-                                deferred_cluster_emits = []
-                                deferred_clear_state = step["state"]
-                                self._flush_outbox_items(
-                                    corr_id, target, active_actor, ekey, key_field,
-                                    step["outbox"], queue, pending_approvals,
-                                    collect_emits=deferred_cluster_emits,
-                                )
-                            else:
-                                self._flush_outbox_items(
-                                    corr_id, target, active_actor, ekey, key_field,
-                                    step["outbox"], queue, pending_approvals,
-                                )
-                                if not is_stateless:
-                                    self.actor_store.clear_pending_outbox(target, ekey, step["state"], corr_id)
-                            for unstashed in step.get("unstashed", []):
-                                queue.append({
-                                    "envelope_id": unstashed.envelope_id,
-                                    "sender": unstashed.sender,
-                                    "target": unstashed.target,
-                                    "msg_type": unstashed.msg_type,
-                                    "payload": unstashed.payload,
-                                })
-                            if pending_approvals:
-                                break
                         elif step["outcome"] == "stashed":
+                            self.actor_store.save_state(target, ekey, step["state"])
                             self.actor_states[target][ekey] = step["state"]
-                            self.actor_store.save(target, ekey, step["state"], [], corr_id)
-                            actor_snapshots[snap_key] = self._serialize_actor_state(step["state"])
                         elif step["outcome"] == "guard_blocked":
                             self._record_flight(corr_id, f"{target}[{ekey}]", "ACTOR_GUARD_BLOCK", f"on {raw['msg_type']}")
                         elif step["outcome"] == "duplicate":
@@ -850,24 +749,29 @@ class AutoOrgLangGraphEngine:
                             self._record_flight(corr_id, f"{target}[{ekey}]", "CONTRACT_VIOLATION", detail)
                             raise RuntimeError(f"Org contract violation on {target}[{ekey}]: {detail}")
 
-                    # Phase 2C (clustered): deliver emitted envelopes OUTSIDE the actor lock, then atomically clear pending_outbox
-                    if deferred_cluster_emits is not None and deferred_clear_state is not None:
-                        for em in deferred_cluster_emits:
-                            em_target = em["target"]
-                            if em_target in self.kernel.actors:
-                                self.submit_external(
-                                    corr_id,
-                                    em["sender"],
-                                    em_target,
-                                    em["msg_type"],
-                                    em["payload"],
-                                    envelope_id=em["envelope_id"],
-                                )
-                            else:
-                                queue.append(em)
-                        self.actor_store.clear_pending_outbox(target, ekey, deferred_clear_state, corr_id)
+                    if self.on_actor_turn_executed is not None:
+                        self.on_actor_turn_executed(corr_id, target, ekey, raw["msg_type"], step["outcome"])
+                    if step["outcome"] == "committed":
+                        self._emit_signal("actor_state", corr_id, {
+                            "actorName": target, "key": ekey,
+                            "state": {k: sorted(v) if isinstance(v, set) else deepcopy(v) for k, v in step["state"].fields.items()},
+                        })
+                        self._emit_signal("packet", corr_id, {"from": raw["sender"], "to": target, "label": raw["msg_type"], "category": "message"})
+                    if committed_batch is not None:
+                        if is_stateless:
+                            immediate: list[dict[str, Any]] = []
+                            self._flush_batch(target, ekey, committed_batch, immediate, pending_approvals)
+                            # Stateless hops have no durable batch to hand off before the source acknowledgement.
+                            queue[0:0] = immediate
+                        else:
+                            queue.append({"__deliver_batch": True, "actor": target, "key": ekey, "batch": committed_batch})
+                    if state.get("receiver_commit_only") and not is_stateless:
+                        queue.clear()
+                        break
+                    continue
+                raise ValueError(f"Unknown delivery target {target!r}")
 
-            return {"queue": queue, "pending_approvals": pending_approvals, "actor_snapshots": actor_snapshots}
+            return {"queue": queue, "pending_approvals": pending_approvals}
 
         def human_gate_node(state: dict[str, Any]) -> dict[str, Any]:
             pending = list(state.get("pending_approvals") or [])
@@ -886,17 +790,7 @@ class AutoOrgLangGraphEngine:
             queue = list(state["queue"])
             if decision.get("approved"):
                 self._record_flight(req["correlation_id"], f"Role:{req['role']}", "APPROVAL_GRANTED", f"by={decision.get('principal', 'human')} reason={decision.get('reason', '')}")
-                queue.append({
-                    "envelope_id": f"lg_apr_{req['role']}_{req['bound_hash']}_{uuid.uuid4().hex[:6]}",
-                    "sender": req["role"],
-                    "target": req["actor"],
-                    "msg_type": "ApprovalGranted",
-                    "payload": {
-                        req["key_field"]: req["key"],
-                        "role": req["role"],
-                        "payload_hash": req["bound_hash"],
-                    },
-                })
+                queue.insert(0, deepcopy(req["approved_envelope"]))
             else:
                 self._record_flight(req["correlation_id"], f"Role:{req['role']}", "APPROVAL_REJECTED", decision.get("reason", "rejected"))
             return {"queue": queue, "pending_approvals": pending}
@@ -911,7 +805,7 @@ class AutoOrgLangGraphEngine:
         gb = StateGraph(_OuterOrgState)
         gb.add_node("dispatch", dispatch_node)
         gb.add_node("human_gate", human_gate_node)
-        gb.add_edge(START, "dispatch")
+        gb.add_conditional_edges(START, route, {"human_gate": "human_gate", "dispatch": "dispatch", "done": END})
         gb.add_conditional_edges("dispatch", route, {"human_gate": "human_gate", "dispatch": "dispatch", "done": END})
         gb.add_edge("human_gate", "dispatch")
         return gb.compile(checkpointer=self._checkpointer)
@@ -929,10 +823,11 @@ class AutoOrgLangGraphEngine:
         msg_type: str,
         payload: dict[str, Any],
         envelope_id: str | None = None,
+        receiver_commit_only: bool = False,
     ) -> dict[str, Any]:
         self._record_flight(correlation_id, f"World:{external_sender}", "EXTERNAL_IN", f"{msg_type} -> {target}")
         env_id = envelope_id or f"ext_{correlation_id}_{uuid.uuid4().hex[:8]}"
-        thread_id = f"{correlation_id}:{env_id}:{uuid.uuid4().hex[:6]}" if self.cluster_actor_forwarder is not None else correlation_id
+        thread_id = f"{correlation_id}:{env_id}:{uuid.uuid4().hex[:6]}" if receiver_commit_only else correlation_id
         cfg = {"configurable": {"thread_id": thread_id}}
         result = self._outer_graph.invoke({
             "correlation_id": correlation_id,
@@ -944,7 +839,7 @@ class AutoOrgLangGraphEngine:
                 "payload": payload,
             }],
             "pending_approvals": [],
-            "actor_snapshots": {},
+            "receiver_commit_only": receiver_commit_only,
         }, config=cfg)
 
         # If paused on a native LangGraph interrupt() and an approval_handler is provided, resolve & resume!
@@ -956,43 +851,5 @@ class AutoOrgLangGraphEngine:
         return result
 
     def recover_stale_distributed_outboxes(self, min_age_seconds: float = 3.0) -> int:
-        """Sweep stale pending outboxes left by a crashed/SIGKILLed pod and re-deliver them idempotently."""
-        if not getattr(self.actor_store, "is_distributed", False):
-            return 0
-        stale = self.actor_store.load_stale_pending_outboxes(min_age_seconds=min_age_seconds)
-        recovered = 0
-        for candidate in stale:
-            actor_name = candidate.actor_name
-            ekey = candidate.key
-            if actor_name not in self.kernel.actors:
-                continue
-            actor = self.kernel.actors[actor_name]
-            key_field = actor["keyBy"]["name"] if actor.get("keyBy") else None
-            emits: list[dict[str, Any]] = []
-            pending_approvals: list[dict[str, Any]] = []
-            fresh = None
-            with self._lock_for_actor(actor_name, ekey), self.actor_store.acquire_distributed_lock(actor_name, ekey):
-                fresh = self.actor_store.load_one(actor_name, ekey)
-                if fresh is None or not fresh.pending_outbox:
-                    continue
-                corr_id = fresh.correlation_id or ekey
-                self._flush_outbox_items(
-                    corr_id, actor_name, actor, ekey, key_field,
-                    list(fresh.pending_outbox), [], pending_approvals,
-                    collect_emits=emits,
-                )
-            if fresh is not None:
-                corr_id = fresh.correlation_id or ekey
-                for em in emits:
-                    if em["target"] in self.kernel.actors:
-                        self.submit_external(
-                            corr_id,
-                            em["sender"],
-                            em["target"],
-                            em["msg_type"],
-                            em["payload"],
-                            envelope_id=em["envelope_id"],
-                        )
-                self.actor_store.clear_pending_outbox(actor_name, ekey, fresh.state, corr_id)
-                recovered += 1
-        return recovered
+        """Recover batches by their original age, including non-actor destinations and approvals."""
+        return self._recover_entries(self.actor_store.load_stale_pending_outboxes(min_age_seconds))
