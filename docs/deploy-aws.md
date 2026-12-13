@@ -27,13 +27,15 @@ The form is enough. No local image build.
 
 | Parameter | Default | What it does |
 | :--- | :--- | :--- |
-| `ImageUri` | `ghcr.io/danielgerlag/aorg-server:latest` | linux/amd64 server image. That GHCR package was not public on 2026-12-13 (anonymous token requests were denied, and Docker Hub has no `danielgerlag/aorg-server`). Publish that tag, or paste another URI, or the tasks fail to pull. |
+| `ImageUri` | `ghcr.io/danielgerlag/aorg-server:latest` | linux/amd64 server image from `src/maf/AutoOrg.Server/Dockerfile`. `.github/workflows/publish-aorg-server-image.yml` pushes this name. |
 | `OrgSource` | `url` | Downloads `OrgSourceUrl`. `image` uses the spec baked into the image. `infra/aws/*/deploy.sh` passes `image`. |
 | `OrgSourceUrl` | Level 01 expense checker | HTTPS or `s3://` URL of a `.aorg` file or a `.orgir.json` bundle. For `s3://`, set `OrgBucketName` so the task or instance role can `s3:GetObject`. |
 | `OrgKind` | `aorg` | `orgir` loads a sealed bundle and sets `AORG_PROOF_POLICY=dev`, so a `dev_bfs` bundle is accepted. |
 | `ModelProvider` | `none` | `bedrock` writes `[bedrock]` bindings and attaches `bedrock:InvokeModel`. `foundry` writes `[foundry]` and injects `FOUNDRY_ENDPOINT` plus `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, and `AZURE_CLIENT_SECRET`. |
 | `AllowedCidr` | required | IPv4 CIDR that may open the ALB (port 80) or the EC2 port 8080. There is no `0.0.0.0/0` default. |
 | `AlbIdleTimeout` | `3600` | ECS only. Keeps a quiet `/api/stream` open. This template does not add an SSE heartbeat. |
+
+**Maintainers.** The GHCR package `ghcr.io/danielgerlag/aorg-server` must be public or Launch Stack cannot pull `ImageUri`. The workflow pushes `linux/amd64` on pushes to `main` (`latest` and `sha-<short>`) and on `v*` tags (the semver tag). `ToolSinkImageUri` defaults to empty, so that workflow does not publish a tool-sink image.
 
 The sample is [`examples/learning-curve/01-hello-actor.aorg`](https://github.com/danielgerlag/auto-org/blob/main/examples/learning-curve/01-hello-actor.aorg). It does not call a model. Actor state is RDS PostgreSQL 16 on ECS, or Postgres 16 in Docker on EC2. There is no RDS Proxy. The generated database password excludes punctuation. The ALB target group checks `GET /healthz`. The chiseled image has no shell, so the task definition has no container health check. Fargate stays on `X86_64`. Anthropic models on Bedrock still need the account use-case form before they answer. `ModelProvider` is applied when `OrgSource=url`. The Bedrock driver itself is a separate change. This template only passes the settings and the IAM actions.
 
