@@ -25,8 +25,12 @@ REGION="$(resolve_region)" || exit 1
 ACCOUNT="$(aws_cli sts get-caller-identity --query Account --output text)"
 REG="${ACCOUNT}.dkr.ecr.${REGION}.amazonaws.com"
 
-require_ecr_image "$SERVER_REPO" "$IMAGE_TAG"
-require_ecr_image "$SINK_REPO" "$IMAGE_TAG"
+if ! parameter_override ImageUri "$@" >/dev/null; then
+  require_ecr_image "$SERVER_REPO" "$IMAGE_TAG"
+fi
+if ! parameter_override ToolSinkImageUri "$@" >/dev/null; then
+  require_ecr_image "$SINK_REPO" "$IMAGE_TAG"
+fi
 
 if [[ -z "${ALLOWED_CIDR:-}" ]]; then
   MYIP="$(curl -fsS https://checkip.amazonaws.com | tr -d '\n')"

@@ -3,11 +3,13 @@
 # Creates billable resources. A NAT Gateway is created only with PrivateTasksWithNat=true.
 # That path was not exercised.
 #
-#   ./deploy.sh
-#   ./deploy.sh DesiredCount=2 AlbIdleTimeout=3600
+#   ALLOWED_CIDR=203.0.113.4/32 ./deploy.sh DesiredCount=2 AlbIdleTimeout=3600
 #
-# STACK (default aorg-ecs), IMAGE_TAG (default v1), SERVER_REPO, SINK_REPO,
-# PROJECT_TAG (default auto-org). AWS_REGION and AWS_PROFILE fall through to the CLI.
+# ALLOWED_CIDR is required unless an AllowedCidr= override is passed.
+# The ALB has no 0.0.0.0/0 default: unsigned POST /v1/ingress is accepted, and
+# admin_api_key does not cover it. The 2026-12-13 run passed 0.0.0.0/0.
+# STACK, IMAGE_TAG, SERVER_REPO, SINK_REPO, PROJECT_TAG.
+# AWS_REGION, then AWS_DEFAULT_REGION, then the CLI config.
 # Push the images first: PUSH=1 ./build.sh
 set -euo pipefail
 
@@ -25,15 +27,20 @@ REGION="$(resolve_region)" || exit 1
 ACCOUNT="$(aws_cli sts get-caller-identity --query Account --output text)"
 REG="${ACCOUNT}.dkr.ecr.${REGION}.amazonaws.com"
 
-SINK_OVERRIDE="__unset__"
-for arg in "$@"; do
-  if [[ "$arg" == ToolSinkImageUri=* ]]; then
-    SINK_OVERRIDE="${arg#ToolSinkImageUri=}"
-  fi
-done
-require_ecr_image "$SERVER_REPO" "$IMAGE_TAG"
-if [[ "$SINK_OVERRIDE" == "__unset__" ]]; then
+EXTRA=()
+if ! parameter_override ImageUri "$@" >/dev/null; then
+  require_ecr_image "$SERVER_REPO" "$IMAGE_TAG"
+fi
+if ! parameter_override ToolSinkImageUri "$@" >/dev/null; then
   require_ecr_image "$SINK_REPO" "$IMAGE_TAG"
+fi
+if ! parameter_override AllowedCidr "$@" >/dev/null; then
+  if [[ -z "${ALLOWED_CIDR:-}" ]]; then
+    echo "Set ALLOWED_CIDR to the client IPv4 CIDR that may reach the ALB (example: 203.0.113.4/32)." >&2
+    echo "There is no 0.0.0.0/0 default. Unsigned POST /v1/ingress is accepted; admin_api_key does not cover it." >&2
+    exit 1
+  fi
+  EXTRA+=("AllowedCidr=${ALLOWED_CIDR}")
 fi
 
 aws_cli cloudformation deploy \
@@ -46,6 +53,7 @@ aws_cli cloudformation deploy \
     "ImageUri=${REG}/${SERVER_REPO}:${IMAGE_TAG}" \
     "ToolSinkImageUri=${REG}/${SINK_REPO}:${IMAGE_TAG}" \
     "ProjectTag=${PROJECT_TAG}" \
+    "${EXTRA[@]}" \
     "$@"
 
 aws_cli cloudformation describe-stacks \

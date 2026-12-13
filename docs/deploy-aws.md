@@ -145,17 +145,19 @@ On an Apple Silicon machine the script still passes `--platform linux/amd64`. An
 ### Deploy
 
 ```bash
-infra/aws/ecs/deploy.sh DesiredCount=2 AlbIdleTimeout=3600
+ALLOWED_CIDR=203.0.113.4/32 infra/aws/ecs/deploy.sh DesiredCount=2 AlbIdleTimeout=3600
 curl "$(aws cloudformation describe-stacks --stack-name aorg-ecs \
   --query "Stacks[0].Outputs[?OutputKey=='AlbUrl'].OutputValue" --output text)/healthz"
 ```
 
-`STACK`, `IMAGE_TAG`, `SERVER_REPO`, `SINK_REPO`, and `PROJECT_TAG` are environment variables. The default tag on resources is `project=auto-org`. Region and credentials are whatever the AWS CLI is already using. The script does not select an account or a profile of its own.
+`ALLOWED_CIDR` is required. `admin_api_key` authenticates admin reads such as `GET /v1/state`. It does not authenticate `POST /v1/ingress`. The checked run left the ALB open (`AllowedCidr=0.0.0.0/0`) and posted unsigned orders. The template no longer defaults to that.
+
+`STACK`, `IMAGE_TAG`, `SERVER_REPO`, `SINK_REPO`, and `PROJECT_TAG` are environment variables. The default tag on resources is `project=auto-org`. Region resolution is `AWS_REGION`, then `AWS_DEFAULT_REGION`, then the AWS CLI config. The script does not select an account or a profile of its own. An `ImageUri=` or `ToolSinkImageUri=` argument skips the preflight for that default repository.
 
 The stack creates:
 
 - A VPC `10.40.0.0/16` with two public subnets (ALB and, by default, the tasks) and two private subnets (RDS)
-- Three security groups: ALB port 80 from `AllowedCidr` (default `0.0.0.0/0`); task port 8080 from the ALB only, plus 8080–8081 and 9000 from the task group itself; RDS port 5432 from the tasks
+- Three security groups: ALB port 80 from the required `AllowedCidr`; task port 8080 from the ALB only, plus 8080–8081 and 9000 from the task group itself; RDS port 5432 from the tasks
 - The three generated secrets, RDS PostgreSQL 16 (`db.t4g.micro`, 20 GB gp3, not public, deletion protection off), and a log group kept for 7 days. The template encrypts the RDS volume with the default AWS-managed key. The run did not record a separate encryption check
 - A Cloud Map private namespace `aorg.local` with `aorg` and `tool-sink` multivalue A records (TTL 10)
 - An internet-facing ALB, an IP-mode target group on port 8080 with `GET /healthz` (10 second interval, 2 healthy / 3 unhealthy, 30 second deregistration delay), and an HTTP listener
@@ -211,7 +213,7 @@ infra/aws/ec2/deploy.sh
 
 When `ALLOWED_CIDR` is unset, `deploy.sh` uses the address returned by `checkip.amazonaws.com`. The checked runner's egress address rotated, the security group did not match the new address, and the public IP was not reached from outside. SSM Run Command on the instance did work.
 
-User data installs Docker, installs the Compose v2.32.4 CLI plugin from the GitHub release (AL2023 has no `docker-compose-plugin` package), logs in to ECR with the instance role, and starts three containers: `public.ecr.aws/docker/library/postgres:16` (so the pull does not depend on Docker Hub), the tool sink, and `aorg-server`. The local Postgres connection string has no `SSL Mode`. The stock image is not serving TLS, and `SSL Mode=Require` against it was not tried. This copy of the user data waits until `http://127.0.0.1:8080/healthz` returns before it prints `AORG_QUICKSTART_READY` (up to five minutes). The checked user data printed that line when `docker compose up -d` returned, and `/healthz` was confirmed afterward over SSM. CloudFormation finishes before user data does.
+User data installs Docker and the Compose v2.32.4 CLI plugin (AL2023 has no `docker-compose-plugin` package), then `cfn-init` writes Compose and starts `public.ecr.aws/docker/library/postgres:16` (so the pull does not depend on Docker Hub), the tool sink, and `aorg-server`. The shell trace is off, so the generated database and admin passwords are not written to the cloud-init log. `.env` is created only when it is missing, mode 600. A later stack update rewrites `compose.yaml` through `cfn-hup` and runs `docker compose up -d`, which keeps `.env` and the `pgdata` volume. That update path was not part of the checked run. The local Postgres connection string has no `SSL Mode`. The stock image is not serving TLS, and `SSL Mode=Require` against it was not tried. User data waits until `http://127.0.0.1:8080/healthz` returns before it prints `AORG_QUICKSTART_READY` (up to five minutes). The checked user data printed that line when `docker compose up -d` returned, and `/healthz` was confirmed afterward over SSM. CloudFormation finishes before user data does.
 
 Checked over SSM, on the instance:
 
@@ -264,7 +266,7 @@ The template has switches for several of these. They were not deployed. Leave th
 
 - ⚠️ **Admin port.** `EnableAdminPort=true` sets `AORG_ADMIN_PORT=8081`. The ALB stays on 8080, and 8081 is only in the task security group. The checked services kept state, the UI, and `/api/stream` on 8080 behind `admin_api_key`. An empty `AORG_ADMIN_PORT` is what the server treats as "no admin port".
 - ⚠️ **Rendezvous.** `ClusterMode=rendezvous` sets `AORG_CLUSTER` and `CLUSTER_HEADLESS_HOST=aorg.<namespace>` (default `aorg.aorg.local`). Cloud Map multivalue records are created either way. The checked tasks reported `podIp` `127.0.0.1`, so this mode was left off. The multi-replica check used `AORG_CLUSTER=none`.
-- ⚠️ **Private tasks, NAT, and VPC endpoints.** `PrivateTasksWithNat=true` puts tasks in the private subnets, turns off the public IP, and adds one NAT Gateway in the first public subnet. It was not created. Interface endpoints (`ecr.api`, `ecr.dkr`, `logs`, `secretsmanager`, `bedrock-runtime`, about $7 per month per endpoint per AZ at list price) plus an S3 gateway endpoint are the other way to pull images without NAT. They are not in the template.
+- ⚠️ **Private tasks, NAT, and VPC endpoints.** `PrivateTasksWithNat=true` puts tasks in the private subnets, turns off the public IP, and adds one NAT Gateway in the first public subnet. The services in that mode wait on the NAT route. It was not created. Interface endpoints (`ecr.api`, `ecr.dkr`, `logs`, `secretsmanager`, `bedrock-runtime`, about $7 per month per endpoint per AZ at list price) plus an S3 gateway endpoint are the other way to pull images without NAT. They are not in the template.
 - ⚠️ **HTTPS.** No domain and no ACM certificate were used. The listener is HTTP on port 80.
 - ⚠️ **`aorg-server --mode api`.** The task runs `AORG_MODE=appliance` on the order-mesh spec. API mode, the org registry, and registry `LISTEN/NOTIFY` were not run. See [No-code server](./server.md).
 - ⚠️ **Idle reminders.** No reminder fired while a task sat idle. Postgres reminder storage was not the subject of the run.

@@ -19,13 +19,31 @@ resolve_region() {
     printf '%s\n' "$AWS_REGION"
     return 0
   fi
+  if [[ -n "${AWS_DEFAULT_REGION:-}" ]]; then
+    printf '%s\n' "$AWS_DEFAULT_REGION"
+    return 0
+  fi
   local region
   region="$(aws_cli configure get region 2>/dev/null || true)"
   if [[ -z "$region" || "$region" == "None" ]]; then
-    echo "Set AWS_REGION or configure a default AWS CLI region." >&2
+    echo "Set AWS_REGION, AWS_DEFAULT_REGION, or configure a default AWS CLI region." >&2
     return 1
   fi
   printf '%s\n' "$region"
+}
+
+# Print the value of a Key=Value CloudFormation override, if one was passed.
+parameter_override() {
+  local key="$1"
+  shift
+  local arg
+  for arg in "$@"; do
+    if [[ "$arg" == "${key}="* ]]; then
+      printf '%s\n' "${arg#"${key}="}"
+      return 0
+    fi
+  done
+  return 1
 }
 
 # Fail when the image tag is missing. An AccessDenied response is a warning:

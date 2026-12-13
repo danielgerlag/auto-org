@@ -113,6 +113,14 @@ Resources:
       ManagedPolicyArns:
         - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
         - arn:aws:iam::aws:policy/AmazonEC2ContainerRegistryReadOnly
+      Policies:
+        - PolicyName: read-own-stack
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: cloudformation:DescribeStackResource
+                Resource: !Sub 'arn:aws:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${AWS::StackName}/*'
       Tags:
         - Key: project
           Value: !Ref ProjectTag
@@ -124,6 +132,108 @@ Resources:
   Instance:
     Type: AWS::EC2::Instance
     DependsOn: DefaultRoute
+    Metadata:
+      AWS::CloudFormation::Init:
+        configSets:
+          default: [app]
+        app:
+          files:
+            /etc/cfn/cfn-hup.conf:
+              mode: "000644"
+              content: !Sub |
+                [main]
+                stack=${AWS::StackName}
+                region=${AWS::Region}
+                interval=1
+            /etc/cfn/hooks.d/aorg.conf:
+              mode: "000644"
+              content: !Sub |
+                [cfn-auto-reloader-hook]
+                triggers=post.update
+                path=Resources.Instance.Metadata.AWS::CloudFormation::Init
+                action=/opt/aws/bin/cfn-init -v --stack ${AWS::StackName} --resource Instance --region ${AWS::Region} --configsets app
+                runas=root
+            /opt/aorg/aorg.toml:
+              mode: "000644"
+              content: |
+                [actors]
+                backend = "postgres"
+                connection_string = "Host=postgres;Port=5432;Database=aorg;Username=aorg;Password=${PG_PASSWORD}"
+
+                [memories.OrderAuditLog]
+                backend = "postgres_log"
+                connection_string = "Host=postgres;Port=5432;Database=aorg;Username=aorg;Password=${PG_PASSWORD}"
+
+                [tools.InventoryApi]
+                backend = "http"
+                url = "http://tool-sink:9000/inventory"
+
+                [tools.PaymentApi]
+                backend = "http"
+                url = "http://tool-sink:9000/payment"
+
+                [server]
+                admin_api_key = "${ADMIN_API_KEY}"
+                approval_mode = "deferred"
+            /opt/aorg/compose.yaml:
+              mode: "000644"
+              content: !Sub |
+                services:
+                  postgres:
+                    image: public.ecr.aws/docker/library/postgres:16
+                    environment:
+                      POSTGRES_USER: aorg
+                      POSTGRES_DB: aorg
+                      POSTGRES_PASSWORD: "${!PG_PASSWORD}"
+                    volumes:
+                      - pgdata:/var/lib/postgresql/data
+                    healthcheck:
+                      test: ["CMD-SHELL", "pg_isready -U aorg"]
+                      interval: 5s
+                      retries: 20
+                    restart: unless-stopped
+                  tool-sink:
+                    image: ${ToolSinkImageUri}
+                    restart: unless-stopped
+                  aorg-server:
+                    image: ${ImageUri}
+                    depends_on:
+                      postgres:
+                        condition: service_healthy
+                      tool-sink:
+                        condition: service_started
+                    environment:
+                      AORG_MODE: appliance
+                      AORG_SPEC: /app/order-mesh.aorg
+                      AORG_BINDINGS: /config/aorg.toml
+                      AORG_APPROVALS: deferred
+                      AORG_UI: "true"
+                      PG_PASSWORD: "${!PG_PASSWORD}"
+                      ADMIN_API_KEY: "${!ADMIN_API_KEY}"
+                    volumes:
+                      - ./aorg.toml:/config/aorg.toml:ro
+                    ports:
+                      - "8080:8080"
+                    restart: unless-stopped
+                volumes:
+                  pgdata: {}
+          commands:
+            01_env:
+              cwd: /opt/aorg
+              test: test ! -s /opt/aorg/.env
+              command: |
+                umask 077
+                PGPASS=$(openssl rand -hex 16)
+                ADMIN=$(openssl rand -hex 20)
+                printf 'PG_PASSWORD=%s\nADMIN_API_KEY=%s\n' "$PGPASS" "$ADMIN" > /opt/aorg/.env
+                chmod 600 /opt/aorg/.env
+            02_up:
+              cwd: /opt/aorg
+              command: !Sub |
+                set -euo pipefail
+                REG=$(echo "${ImageUri}" | cut -d/ -f1)
+                aws ecr get-login-password --region ${AWS::Region} | docker login --username AWS --password-stdin "$REG"
+                docker compose up -d
     Properties:
       ImageId: !Ref LatestAmi
       InstanceType: !Ref InstanceType
@@ -149,84 +259,25 @@ Resources:
       UserData:
         Fn::Base64: !Sub |
           #!/bin/bash
-          set -euxo pipefail
-          dnf install -y docker
+          set -euo pipefail
+          dnf install -y docker aws-cfn-bootstrap
           systemctl enable --now docker
-          # AL2023 has no docker-compose-plugin package. Install the CLI plugin binary.
-          mkdir -p /usr/local/lib/docker/cli-plugins
+          mkdir -p /usr/local/lib/docker/cli-plugins /etc/cfn/hooks.d /opt/aorg
           curl -fsSL "https://github.com/docker/compose/releases/download/${ComposeVersion}/docker-compose-linux-x86_64" -o /usr/local/lib/docker/cli-plugins/docker-compose
           chmod +x /usr/local/lib/docker/cli-plugins/docker-compose
-          REG=$(echo "${ImageUri}" | cut -d/ -f1)
-          aws ecr get-login-password --region ${AWS::Region} | docker login --username AWS --password-stdin "$REG"
-          mkdir -p /opt/aorg
-          cd /opt/aorg
-          PGPASS=$(openssl rand -hex 16)
-          ADMIN=$(openssl rand -hex 20)
-          printf 'PG_PASSWORD=%s\nADMIN_API_KEY=%s\n' "$PGPASS" "$ADMIN" > .env
-          chmod 600 .env
-          cat > aorg.toml <<'EOF'
-          [actors]
-          backend = "postgres"
-          connection_string = "Host=postgres;Port=5432;Database=aorg;Username=aorg;Password=${!PG_PASSWORD}"
-
-          [memories.OrderAuditLog]
-          backend = "postgres_log"
-          connection_string = "Host=postgres;Port=5432;Database=aorg;Username=aorg;Password=${!PG_PASSWORD}"
-
-          [tools.InventoryApi]
-          backend = "http"
-          url = "http://tool-sink:9000/inventory"
-
-          [tools.PaymentApi]
-          backend = "http"
-          url = "http://tool-sink:9000/payment"
-
-          [server]
-          admin_api_key = "${!ADMIN_API_KEY}"
-          approval_mode = "deferred"
+          cat > /etc/systemd/system/cfn-hup.service <<'EOF'
+          [Unit]
+          Description=cfn-hup
+          After=network-online.target
+          [Service]
+          ExecStart=/opt/aws/bin/cfn-hup
+          Restart=on-failure
+          [Install]
+          WantedBy=multi-user.target
           EOF
-          cat > compose.yaml <<'EOF'
-          services:
-            postgres:
-              image: public.ecr.aws/docker/library/postgres:16
-              environment:
-                POSTGRES_USER: aorg
-                POSTGRES_DB: aorg
-                POSTGRES_PASSWORD: "${!PG_PASSWORD}"
-              volumes:
-                - pgdata:/var/lib/postgresql/data
-              healthcheck:
-                test: ["CMD-SHELL", "pg_isready -U aorg"]
-                interval: 5s
-                retries: 20
-              restart: unless-stopped
-            tool-sink:
-              image: ${ToolSinkImageUri}
-              restart: unless-stopped
-            aorg-server:
-              image: ${ImageUri}
-              depends_on:
-                postgres:
-                  condition: service_healthy
-                tool-sink:
-                  condition: service_started
-              environment:
-                AORG_MODE: appliance
-                AORG_SPEC: /app/order-mesh.aorg
-                AORG_BINDINGS: /config/aorg.toml
-                AORG_APPROVALS: deferred
-                AORG_UI: "true"
-                PG_PASSWORD: "${!PG_PASSWORD}"
-                ADMIN_API_KEY: "${!ADMIN_API_KEY}"
-              volumes:
-                - ./aorg.toml:/config/aorg.toml:ro
-              ports:
-                - "8080:8080"
-              restart: unless-stopped
-          volumes:
-            pgdata: {}
-          EOF
-          docker compose up -d
+          systemctl daemon-reload
+          /opt/aws/bin/cfn-init -v --stack ${AWS::StackName} --resource Instance --configsets default --region ${AWS::Region}
+          systemctl enable --now cfn-hup
           for i in $(seq 1 60); do
             if curl -fsS http://127.0.0.1:8080/healthz >/dev/null; then
               echo AORG_QUICKSTART_READY
