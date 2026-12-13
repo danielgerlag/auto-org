@@ -102,7 +102,7 @@ dotnet run --project examples/GitHubSoftwareFactory/maf -- \
 
 # LangGraph (Python 3.12) — uses LangChain Deep Agents (`bindings/aorg.deepagents.toml`) for coding agents
 # + Foundry for System-1 triage & cross-vendor review! (Pass `--bindings bindings/aorg.dev.toml` for standard LangGraph loop.)
-src/langgraph/.venv/bin/python examples/GitHubSoftwareFactory/langgraph/app.py \
+python examples/GitHubSoftwareFactory/langgraph/app.py \
   --repo danielgerlag/auto-org-factory-demo --issue 2 --issue 3
 ```
 

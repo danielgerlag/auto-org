@@ -9,19 +9,26 @@ extern fn calc_prorated_refund(captured_usd: Int, days_used: Int) -> Int
   ensures result >= 0 && result <= captured_usd
 ```
 
-- **Scenario 1 (valid return):** Host code performs a read-only lookup (`await Task.Delay(25, ct)` in `.NET`, sync callable in `Python`), returns `$120` for a `$200` order used 8 days, satisfies `ensures`, commits state, and dispatches `PaymentApi.issue_refund`.
-- **Scenario 2 (buggy return):** Host code returns `$250` for a `$200` order. `OrgStepKernel` / `PythonOrgStepKernel` catches `ENSURES_VIOLATION`, rolls back the actor state draft, and fires zero `PaymentApi` calls.
-
-## Run offline
+## Run offline right away (uses the pre-compiled `refund-calculator.orgir.json` bundle)
 
 ```bash
-# 1. Formally verify and build the portable OrgBundle
+# Python 3.12 (zero .NET or Azure required after `pip install --pre autoorg-langgraph`)
+python examples/ExternContractGate/langgraph/app.py
+
+# .NET 10
+dotnet run --project examples/ExternContractGate/maf
+```
+
+### What you should see
+
+- **Scenario 1 (valid return):** Host code returns `$120` for a `$200` order used 8 days. The postcondition passes, actor state commits (`settled=True, refund_usd=120`), and `PaymentApi.issue_refund` fires once.
+- **Scenario 2 (buggy return):** Host code returns `$250` for a `$200` order. The step kernel raises `ENSURES_VIOLATION`, rolls back `ORD-200` (`state=uncommitted`), and fires **zero** additional `PaymentApi` calls (`total calls still=1`).
+
+## Optional: Edit & recompile `refund-calculator.aorg`
+
+You only need the `.NET 10` `aorg` CLI if you modify `refund-calculator.aorg` and want to re-verify and rebuild `refund-calculator.orgir.json`:
+
+```bash
 aorg verify examples/ExternContractGate/refund-calculator.aorg
 aorg build examples/ExternContractGate/refund-calculator.aorg -o examples/ExternContractGate/refund-calculator.orgir.json
-
-# 2. Run the .NET 10 async extern example
-dotnet run --project examples/ExternContractGate/maf
-
-# 3. Run the Python 3.12 LangGraph example against the exact same bundle
-python examples/ExternContractGate/langgraph/app.py
 ```

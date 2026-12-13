@@ -5,7 +5,9 @@ description: Step-by-step minimal-boilerplate tutorial for building a cross-sess
 
 # Tutorial: Build and deploy a remembering chatbot
 
-This walkthrough runs and deploys `examples/RememberingChatBot`, a web chat app with cross-session memory, disk-persisted conversation threads, and a System-1 secret and injection guard. You can host it on either MAF (`.NET 10`) or LangGraph (`Python 3.12`) with minimal application code.
+This walkthrough runs and deploys `examples/RememberingChatBot`, a web chat app with cross-session memory, disk-persisted conversation threads, and a fast pre-LLM secret and injection guard. You can host it on either MAF (`.NET 10`) or LangGraph (`Python 3.12`) with minimal application code.
+
+> **Prerequisites (live cloud inference):** Although the web server runs locally on `localhost:8080`, `ChatAgent`, `ScreenMessage`, and `EpisodicMemory` call your Microsoft Foundry resource. Before Step 4, configure `.env` (`FOUNDRY_ENDPOINT=...`), run `az login`, and ensure the deployment names in `examples/RememberingChatBot/bindings/aorg.dev.toml` match your Foundry deployments. (For a 100% offline tutorial with zero cloud credentials, see the [Self-learning loop tutorial](/self-learning-tutorial).)
 
 ---
 
@@ -162,14 +164,14 @@ def handle_chat(session_id: str, turn_id: str, text: str) -> dict:
 
 ## Step 4: Run locally and test in your browser
 
-Launch either runtime and open `http://localhost:8080`:
+Make sure `FOUNDRY_ENDPOINT` is set in `.env` (or your shell) and you are signed in with `az login`. For Python, install `pip install --pre autoorg-langgraph` (or activate `src/langgraph/.venv`). Launch either runtime and open `http://localhost:8080`:
 
 ```bash
 # Option A: MAF (.NET 10) Web App
 dotnet run --project examples/RememberingChatBot/maf
 
 # Option B: LangGraph (Python 3.12) Web App
-src/langgraph/.venv/bin/python examples/RememberingChatBot/langgraph/app.py
+python examples/RememberingChatBot/langgraph/app.py
 ```
 
 Try the 4 quick-action buttons in the browser UI:
@@ -180,7 +182,7 @@ Try the 4 quick-action buttons in the browser UI:
 
 ---
 
-## Step 5: Deploy to Azure Container Apps without API keys
+## Step 5: Deploy to Azure Container Apps using Managed Identity (no API keys)
 
 Both `maf/Dockerfile` and `langgraph/Dockerfile` build straight from the repo root.
 

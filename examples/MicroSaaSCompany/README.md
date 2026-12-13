@@ -31,7 +31,7 @@ aorg verify examples/MicroSaaSCompany/company.aorg --backend tlc
 dotnet run --project examples/MicroSaaSCompany/maf
 
 # 3. Run on Python 3.12 LangGraph (same verified company.orgir.json + bindings/aorg.dev.toml)
-src/langgraph/.venv/bin/python examples/MicroSaaSCompany/langgraph/app.py
+python examples/MicroSaaSCompany/langgraph/app.py
 
 # 4. Inspect live in the interactive SVG visualizer
 aorg viz examples/MicroSaaSCompany/company.aorg \

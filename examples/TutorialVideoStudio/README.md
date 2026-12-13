@@ -20,7 +20,7 @@ An interactive web app built on `auto-org` (available on **both MAF `.NET 10` an
 dotnet run --project examples/TutorialVideoStudio/maf
 
 # Or LangGraph (Python 3.12) Web App
-src/langgraph/.venv/bin/python examples/TutorialVideoStudio/langgraph/app.py
+python examples/TutorialVideoStudio/langgraph/app.py
 ```
 
 Open **`http://localhost:8084`**, paste any tutorial/docs URL (e.g. `https://danielgerlag.github.io/auto-org/chatbot-tutorial.html`), set your desired Min/Max duration, answer the Research & Script agents' clarifying questions, approve or revise the scenes, and watch the rendered MP4 right inside the browser!
