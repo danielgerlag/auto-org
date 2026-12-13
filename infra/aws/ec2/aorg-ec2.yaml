@@ -562,6 +562,7 @@ Resources:
                 }
                 login_ecr '${ImageUri}'
                 login_ecr '${ToolSinkImageUri}'
+                docker compose pull
                 docker compose up -d --no-recreate
                 docker compose up -d --force-recreate --no-deps aorg-server
     Properties:

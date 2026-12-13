@@ -8,8 +8,11 @@ aws_cli() {
   if [[ -n "${AWS_PROFILE:-}" ]]; then
     cmd+=(--profile "$AWS_PROFILE")
   fi
+  # Same order as resolve_region, so API calls and the ECR hostname cannot diverge.
   if [[ -n "${AWS_REGION:-}" ]]; then
     cmd+=(--region "$AWS_REGION")
+  elif [[ -n "${AWS_DEFAULT_REGION:-}" ]]; then
+    cmd+=(--region "$AWS_DEFAULT_REGION")
   fi
   "${cmd[@]}" "$@"
 }
