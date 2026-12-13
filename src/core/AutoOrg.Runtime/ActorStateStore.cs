@@ -45,6 +45,12 @@ public interface IActorStateStore
         CancellationToken ct = default)
         => Task.FromResult<IAsyncDisposable>(NoopAsyncDisposable.Instance);
 
+    Task<IReadOnlyList<ActorPersistedEntry>> LoadStalePendingOutboxesAsync(
+        IReadOnlyDictionary<string, ActorDecl> actors,
+        TimeSpan minAge,
+        CancellationToken ct = default)
+        => Task.FromResult<IReadOnlyList<ActorPersistedEntry>>([]);
+
     Task SaveAsync(
         string actorName,
         string key,

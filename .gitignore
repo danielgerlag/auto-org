@@ -16,5 +16,6 @@ docs/.vitepress/dist/
 docs/.vitepress/cache/
 .env
 .env.local
+.azure-env.local
 
 

@@ -162,6 +162,9 @@ class ActorStateStore:
     ) -> None:
         raise NotImplementedError
 
+    def load_stale_pending_outboxes(self, min_age_seconds: float = 3.0) -> list[ActorPersistedEntry]:
+        return []
+
     def clear_pending_outbox(
         self,
         actor_name: str,

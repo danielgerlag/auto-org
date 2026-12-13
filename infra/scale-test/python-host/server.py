@@ -201,7 +201,18 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(500, {"error": f"{type(exc).__name__}: {exc}"})
 
 
+def _outbox_reaper_loop() -> None:
+    while True:
+        time.sleep(2.0)
+        try:
+            _ingress_local.pod = POD_IP
+            engine.recover_stale_distributed_outboxes(min_age_seconds=3.0)
+        except Exception:
+            pass
+
+
 if __name__ == "__main__":
+    threading.Thread(target=_outbox_reaper_loop, daemon=True, name="outbox-reaper").start()
     srv = ThreadingHTTPServer(("0.0.0.0", PEER_PORT), Handler)
     print(f"AutoOrg Python scale host listening on {POD_IP}:{PEER_PORT} ({POD_NAME})", flush=True)
     srv.serve_forever()

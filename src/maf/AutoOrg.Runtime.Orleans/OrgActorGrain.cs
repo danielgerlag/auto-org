@@ -54,6 +54,8 @@ public interface IOrleansEffectHost
     Task<object?> ExecutePreCommitAsync(string correlationId, string actorName, PreCommitEffect effect, CancellationToken ct = default);
     Task DispatchOutboxItemAsync(string correlationId, string actorName, string entityKey, PendingOutboxItemDto item, CancellationToken ct = default);
     Task RecordSlaEscalationAsync(string correlationId, string actorName, string entityKey, string roleName, string outcome, CancellationToken ct = default);
+    Task OnTurnExecutedAsync(string correlationId, string actorName, string entityKey, string msgType, string outcome, CancellationToken ct = default)
+        => Task.CompletedTask;
 }
 
 /// <summary>
@@ -137,6 +139,8 @@ public sealed class OrgActorGrain(
             step = session.Resume(need.ContinuationId, val);
         }
 
+        await effectHost.OnTurnExecutedAsync(dto.CorrelationId, actorName, entityKey, dto.MsgType, step.GetType().Name);
+
         switch (step)
         {
             case DuplicateEnvelopeIgnored:
@@ -165,7 +169,7 @@ public sealed class OrgActorGrain(
                 storage.State.FieldsJson = SerializeFields(committed.NewState.Fields);
                 storage.State.ProcessedEnvelopeIds = committed.NewState.ProcessedEnvelopeIds;
                 storage.State.StashedEnvelopes = committed.NewState.StashedEnvelopes.Select(ToEnvelopeDto).ToList();
-                storage.State.PendingOutbox.AddRange(committed.Outbox.Select(o => ToOutboxDto(o, dto.CorrelationId)));
+                storage.State.PendingOutbox.AddRange(committed.Outbox.Select((o, idx) => ToOutboxDto(o, dto.CorrelationId, dto.EnvelopeId, idx)));
                 await storage.WriteStateAsync();
 
                 // Cancel matching SLA reminder when an ApprovalGranted commits!
@@ -307,7 +311,7 @@ public sealed class OrgActorGrain(
         };
     }
 
-    private static PendingOutboxItemDto ToOutboxDto(OutboxEffect eff, string correlationId) => eff switch
+    private static PendingOutboxItemDto ToOutboxDto(OutboxEffect eff, string correlationId, string sourceEnvelopeId, int ordinal) => eff switch
     {
         InvokeIrreversibleToolOutbox irr => new PendingOutboxItemDto
         {
@@ -321,6 +325,7 @@ public sealed class OrgActorGrain(
         EmitMessageOutbox em => new PendingOutboxItemDto
         {
             Kind = "emit",
+            IdempotencyKey = $"emit:{sourceEnvelopeId}:{ordinal}:{em.Target}:{em.MsgType}",
             TargetOrTool = em.Target,
             OpOrMsgType = em.MsgType,
             ArgsJson = SerializeFields(em.Payload),
@@ -351,7 +356,8 @@ public sealed class OrgActorGrain(
         {
             Kind = "escalate",
             TargetOrTool = esc.RoleName,
-            OpOrMsgType = esc.Reason
+            OpOrMsgType = esc.Reason,
+            CorrelationId = correlationId
         },
         _ => throw new NotSupportedException(eff.GetType().Name)
     };

@@ -89,6 +89,24 @@ class PostgresActorStateStore(ActorStateStore):
         finally:
             conn.close()
 
+    def load_stale_pending_outboxes(self, min_age_seconds: float = 3.0) -> list[ActorPersistedEntry]:
+        entries: list[ActorPersistedEntry] = []
+        with self._psycopg.connect(self._conn_str, autocommit=True) as conn:
+            rows = conn.execute(
+                """
+                SELECT payload_json::text
+                FROM autoorg_actors
+                WHERE jsonb_array_length(COALESCE(payload_json->'pending_outbox', '[]'::jsonb)) > 0
+                  AND updated_at < NOW() - (%s * INTERVAL '1 second')
+                """,
+                (max(0.1, float(min_age_seconds)),),
+            ).fetchall()
+        for (raw,) in rows:
+            entry = deserialize_actor_entry(raw)
+            if entry is not None and entry.pending_outbox:
+                entries.append(entry)
+        return entries
+
     def save(
         self,
         actor_name: str,
@@ -114,6 +132,24 @@ class PostgresActorStateStore(ActorStateStore):
                     updated_at = NOW()
                 """,
                 (actor_name, key, payload),
+            )
+
+    def clear_pending_outbox(
+        self,
+        actor_name: str,
+        key: str,
+        state: ActorInstanceState,
+        correlation_id: str,
+    ) -> None:
+        with self._psycopg.connect(self._conn_str, autocommit=True) as conn:
+            conn.execute(
+                """
+                UPDATE autoorg_actors
+                SET payload_json = jsonb_set(payload_json, '{pending_outbox}', '[]'::jsonb, true),
+                    updated_at = NOW()
+                WHERE actor_name = %s AND actor_key = %s
+                """,
+                (actor_name, key),
             )
 
 

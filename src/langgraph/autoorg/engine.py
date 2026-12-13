@@ -9,6 +9,7 @@ as Microsoft Agent Framework (.NET), orchestrating:
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -334,6 +335,19 @@ class AutoOrgLangGraphEngine:
                 self._run_graph_with_queue(corr_id, queue, pending_approvals)
         return recovered
 
+    @staticmethod
+    def _compute_emit_envelope_id(
+        sender_actor: str,
+        sender_key: str,
+        corr_id: str,
+        target: str,
+        msg_type: str,
+        payload: dict[str, Any],
+    ) -> str:
+        canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+        raw = f"{sender_actor}|{sender_key}|{corr_id}|{target}|{msg_type}|{canonical}".encode("utf-8")
+        return f"emit_{hashlib.sha256(raw).hexdigest()[:16]}"
+
     def _flush_outbox_items(
         self,
         corr_id: str,
@@ -344,6 +358,7 @@ class AutoOrgLangGraphEngine:
         outbox: list[dict[str, Any]],
         queue: list[dict[str, Any]],
         pending_approvals: list[dict[str, Any]],
+        collect_emits: list[dict[str, Any]] | None = None,
     ) -> None:
         for ob in outbox:
             if ob["kind"] == "irreversible_tool":
@@ -372,13 +387,17 @@ class AutoOrgLangGraphEngine:
                 promoted = self.memory.curate_direct(target, actor["memoryGroups"], ob["memory"], ob["entry"])
                 self._record_flight(corr_id, f"Memory:{ob['memory']}", "MEMORY_CURATED", f"promoted={promoted} entry={ob['entry']}")
             elif ob["kind"] == "emit":
-                queue.append({
-                    "envelope_id": f"lg_act_{corr_id}_{uuid.uuid4().hex[:8]}",
+                emit_env = {
+                    "envelope_id": self._compute_emit_envelope_id(target, ekey, corr_id, ob["target"], ob["msg_type"], ob["payload"]),
                     "sender": target,
                     "target": ob["target"],
                     "msg_type": ob["msg_type"],
                     "payload": ob["payload"],
-                })
+                }
+                if collect_emits is not None:
+                    collect_emits.append(emit_env)
+                else:
+                    queue.append(emit_env)
             elif ob["kind"] == "escalate":
                 self.escalations.append(f"{ob['role']}:{ekey}:{ob['reason']}")
                 self._record_flight(corr_id, f"Escalate:{ob['role']}", "ESCALATED", ob["reason"])
@@ -571,6 +590,8 @@ class AutoOrgLangGraphEngine:
                         if forwarded:
                             continue
 
+                    deferred_cluster_emits: list[dict[str, Any]] | None = None
+                    deferred_clear_state: ActorInstanceState | None = None
                     with self._lock_for_actor(target, ekey), self.actor_store.acquire_distributed_lock(target, ekey), self.telemetry.start_span("org.turn", {
                         "org.name": (active_bundle.get("ir") or {}).get("name"),
                         "org.law_sha256": active_bundle.get("lawSha256"),
@@ -671,12 +692,24 @@ class AutoOrgLangGraphEngine:
                             })
                             self._emit_signal("packet", corr_id, {"from": raw["sender"], "to": target, "label": raw["msg_type"], "category": "message"})
                             self._record_flight(corr_id, f"{target}[{ekey}]", "ACTOR_TURN", f"on {raw['msg_type']} from {raw['sender']}")
-                            # Phase 2B: flush outbox using active (pinned or current) actor declaration
-                            self._flush_outbox_items(
-                                corr_id, target, active_actor, ekey, key_field,
-                                step["outbox"], queue, pending_approvals,
-                            )
-                            self.actor_store.clear_pending_outbox(target, ekey, step["state"], corr_id)
+                            # Phase 2B: flush outbox using active (pinned or current) actor declaration.
+                            # In clustered mode, hold clearing pending_outbox until remote emits succeed (outside lock)
+                            # so a pod SIGKILL mid-emit is safely recovered from Postgres!
+                            has_emits = any(ob.get("kind") == "emit" for ob in step["outbox"])
+                            if self.cluster_actor_forwarder is not None and has_emits:
+                                deferred_cluster_emits = []
+                                deferred_clear_state = step["state"]
+                                self._flush_outbox_items(
+                                    corr_id, target, active_actor, ekey, key_field,
+                                    step["outbox"], queue, pending_approvals,
+                                    collect_emits=deferred_cluster_emits,
+                                )
+                            else:
+                                self._flush_outbox_items(
+                                    corr_id, target, active_actor, ekey, key_field,
+                                    step["outbox"], queue, pending_approvals,
+                                )
+                                self.actor_store.clear_pending_outbox(target, ekey, step["state"], corr_id)
                             for unstashed in step.get("unstashed", []):
                                 queue.append({
                                     "envelope_id": unstashed.envelope_id,
@@ -699,6 +732,23 @@ class AutoOrgLangGraphEngine:
                             detail = f"{step.get('code')}: {step.get('detail') or step.get('invariant') or step.get('extern')}"
                             self._record_flight(corr_id, f"{target}[{ekey}]", "CONTRACT_VIOLATION", detail)
                             raise RuntimeError(f"Org contract violation on {target}[{ekey}]: {detail}")
+
+                    # Phase 2C (clustered): deliver emitted envelopes OUTSIDE the actor lock, then atomically clear pending_outbox
+                    if deferred_cluster_emits is not None and deferred_clear_state is not None:
+                        for em in deferred_cluster_emits:
+                            em_target = em["target"]
+                            if em_target in self.kernel.actors:
+                                self.submit_external(
+                                    corr_id,
+                                    em["sender"],
+                                    em_target,
+                                    em["msg_type"],
+                                    em["payload"],
+                                    envelope_id=em["envelope_id"],
+                                )
+                            else:
+                                queue.append(em)
+                        self.actor_store.clear_pending_outbox(target, ekey, deferred_clear_state, corr_id)
 
             return {"queue": queue, "pending_approvals": pending_approvals, "actor_snapshots": actor_snapshots}
 
@@ -787,3 +837,45 @@ class AutoOrgLangGraphEngine:
             result = self._outer_graph.invoke(Command(resume=decision), config=cfg)
 
         return result
+
+    def recover_stale_distributed_outboxes(self, min_age_seconds: float = 3.0) -> int:
+        """Sweep stale pending outboxes left by a crashed/SIGKILLed pod and re-deliver them idempotently."""
+        if not getattr(self.actor_store, "is_distributed", False):
+            return 0
+        stale = self.actor_store.load_stale_pending_outboxes(min_age_seconds=min_age_seconds)
+        recovered = 0
+        for candidate in stale:
+            actor_name = candidate.actor_name
+            ekey = candidate.key
+            if actor_name not in self.kernel.actors:
+                continue
+            actor = self.kernel.actors[actor_name]
+            key_field = actor["keyBy"]["name"] if actor.get("keyBy") else None
+            emits: list[dict[str, Any]] = []
+            pending_approvals: list[dict[str, Any]] = []
+            fresh = None
+            with self._lock_for_actor(actor_name, ekey), self.actor_store.acquire_distributed_lock(actor_name, ekey):
+                fresh = self.actor_store.load_one(actor_name, ekey)
+                if fresh is None or not fresh.pending_outbox:
+                    continue
+                corr_id = fresh.correlation_id or ekey
+                self._flush_outbox_items(
+                    corr_id, actor_name, actor, ekey, key_field,
+                    list(fresh.pending_outbox), [], pending_approvals,
+                    collect_emits=emits,
+                )
+            if fresh is not None:
+                corr_id = fresh.correlation_id or ekey
+                for em in emits:
+                    if em["target"] in self.kernel.actors:
+                        self.submit_external(
+                            corr_id,
+                            em["sender"],
+                            em["target"],
+                            em["msg_type"],
+                            em["payload"],
+                            envelope_id=em["envelope_id"],
+                        )
+                self.actor_store.clear_pending_outbox(actor_name, ekey, fresh.state, corr_id)
+                recovered += 1
+        return recovered

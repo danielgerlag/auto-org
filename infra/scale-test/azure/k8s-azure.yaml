@@ -1,0 +1,259 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: autoorg-scale
+---
+# ==================== .NET 10 Rendezvous Cluster (3 -> 5 -> 2 -> 3) ====================
+apiVersion: v1
+kind: Service
+metadata:
+  name: autoorg-dotnet-headless
+  namespace: autoorg-scale
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: false
+  selector:
+    app: autoorg-dotnet
+  ports:
+    - port: 8080
+      targetPort: 8080
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: autoorg-dotnet-lb
+  namespace: autoorg-scale
+spec:
+  type: LoadBalancer
+  selector:
+    app: autoorg-dotnet
+  ports:
+    - port: 80
+      targetPort: 8080
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: autoorg-dotnet
+  namespace: autoorg-scale
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: autoorg-dotnet
+  template:
+    metadata:
+      labels:
+        app: autoorg-dotnet
+    spec:
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: autoorg-dotnet
+      containers:
+        - name: host
+          image: ${ACR_LOGIN_SERVER}/autoorg-scale-dotnet:${IMAGE_TAG}
+          imagePullPolicy: Always
+          ports:
+            - containerPort: 8080
+          env:
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: CLUSTER_HEADLESS_HOST
+              value: autoorg-dotnet-headless.autoorg-scale.svc.cluster.local
+            - name: CLUSTER_PORT
+              value: "8080"
+            - name: POSTGRES_CONN
+              valueFrom:
+                secretKeyRef:
+                  name: autoorg-secrets
+                  key: DOTNET_POSTGRES_CONN
+          resources:
+            requests:
+              cpu: 150m
+              memory: 256Mi
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 3
+            periodSeconds: 3
+---
+# ==================== .NET 10 Microsoft Orleans 10.4.2 Silo Mesh ====================
+apiVersion: v1
+kind: Service
+metadata:
+  name: autoorg-orleans-lb
+  namespace: autoorg-scale
+spec:
+  type: LoadBalancer
+  selector:
+    app: autoorg-orleans
+  ports:
+    - port: 80
+      targetPort: 8080
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: autoorg-orleans
+  namespace: autoorg-scale
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: autoorg-orleans
+  template:
+    metadata:
+      labels:
+        app: autoorg-orleans
+    spec:
+      terminationGracePeriodSeconds: 30
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: autoorg-orleans
+      containers:
+        - name: host
+          image: ${ACR_LOGIN_SERVER}/autoorg-scale-orleans:${IMAGE_TAG}
+          imagePullPolicy: Always
+          ports:
+            - containerPort: 8080
+              name: http
+            - containerPort: 11111
+              name: orleans-silo
+            - containerPort: 30000
+              name: orleans-gw
+          env:
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POSTGRES_CONN
+              valueFrom:
+                secretKeyRef:
+                  name: autoorg-secrets
+                  key: ORLEANS_POSTGRES_CONN
+            - name: ORLEANS_STORAGE_CONN
+              valueFrom:
+                secretKeyRef:
+                  name: autoorg-secrets
+                  key: ORLEANS_STORAGE_CONN
+                  optional: true
+            - name: ORLEANS_TABLE_URI
+              valueFrom:
+                secretKeyRef:
+                  name: autoorg-secrets
+                  key: ORLEANS_TABLE_URI
+                  optional: true
+          resources:
+            requests:
+              cpu: 200m
+              memory: 384Mi
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 3
+---
+# ==================== Python 3.12 Rendezvous Cluster (3 -> 5 -> 2 -> 3) ====================
+apiVersion: v1
+kind: Service
+metadata:
+  name: autoorg-python-headless
+  namespace: autoorg-scale
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: false
+  selector:
+    app: autoorg-python
+  ports:
+    - port: 8080
+      targetPort: 8080
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: autoorg-python-lb
+  namespace: autoorg-scale
+spec:
+  type: LoadBalancer
+  selector:
+    app: autoorg-python
+  ports:
+    - port: 80
+      targetPort: 8080
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: autoorg-python
+  namespace: autoorg-scale
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: autoorg-python
+  template:
+    metadata:
+      labels:
+        app: autoorg-python
+    spec:
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: autoorg-python
+      containers:
+        - name: host
+          image: ${ACR_LOGIN_SERVER}/autoorg-scale-python:${IMAGE_TAG}
+          imagePullPolicy: Always
+          ports:
+            - containerPort: 8080
+          env:
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: CLUSTER_HEADLESS_HOST
+              value: autoorg-python-headless.autoorg-scale.svc.cluster.local
+            - name: CLUSTER_PORT
+              value: "8080"
+            - name: POSTGRES_CONN
+              valueFrom:
+                secretKeyRef:
+                  name: autoorg-secrets
+                  key: PYTHON_POSTGRES_CONN
+          resources:
+            requests:
+              cpu: 150m
+              memory: 256Mi
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 3
+            periodSeconds: 3

@@ -696,6 +696,31 @@ public sealed class PostgresActorStateStore : IActorStateStore
         return list;
     }
 
+    public async Task<IReadOnlyList<ActorPersistedEntry>> LoadStalePendingOutboxesAsync(
+        IReadOnlyDictionary<string, ActorDecl> actors,
+        TimeSpan minAge,
+        CancellationToken ct = default)
+    {
+        var list = new List<ActorPersistedEntry>();
+        await using var conn = new NpgsqlConnection(_connStr);
+        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var cmd = new NpgsqlCommand("""
+            SELECT payload_json::text
+            FROM autoorg_actors
+            WHERE jsonb_array_length(COALESCE(payload_json->'pending_outbox', '[]'::jsonb)) > 0
+              AND updated_at < NOW() - (@sec * INTERVAL '1 second')
+            """, conn);
+        cmd.Parameters.AddWithValue("sec", Math.Max(0.1, minAge.TotalSeconds));
+        await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        while (await r.ReadAsync(ct).ConfigureAwait(false))
+        {
+            var entry = ActorStateCodec.DeserializeEntry(r.GetString(0), actors);
+            if (entry is not null && entry.PendingOutbox.Count > 0)
+                list.Add(entry);
+        }
+        return list;
+    }
+
     public async Task SaveAsync(
         string actorName,
         string key,
@@ -718,13 +743,25 @@ public sealed class PostgresActorStateStore : IActorStateStore
         await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
     }
 
-    public Task ClearPendingOutboxAsync(
+    public async Task ClearPendingOutboxAsync(
         string actorName,
         string key,
         ActorInstanceState state,
         string correlationId,
         CancellationToken ct = default)
-        => SaveAsync(actorName, key, state, [], correlationId, ct);
+    {
+        await using var conn = new NpgsqlConnection(_connStr);
+        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var cmd = new NpgsqlCommand("""
+            UPDATE autoorg_actors
+            SET payload_json = jsonb_set(payload_json, '{pending_outbox}', '[]'::jsonb, true),
+                updated_at = NOW()
+            WHERE actor_name = @a AND actor_key = @k
+            """, conn);
+        cmd.Parameters.AddWithValue("a", actorName);
+        cmd.Parameters.AddWithValue("k", key);
+        await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+    }
 }
 
 public sealed class PostgresAgentThreadStore : IAgentThreadStore

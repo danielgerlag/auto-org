@@ -157,6 +157,22 @@ app.MapGet("/state/{actor}/{key}", async (string actor, string key, Cancellation
     return Results.Json(new { actor, key, fields = persisted.State.SnapshotForSerialization(), processedCount = persisted.State.ProcessedEnvelopeIds.Count });
 });
 
+// Autonomous background stale-outbox reaper: recovers any outbox abandoned by a SIGKILLed peer pod
+_ = Task.Run(async () =>
+{
+    while (!app.Lifetime.ApplicationStopping.IsCancellationRequested)
+    {
+        try
+        {
+            await Task.Delay(TimeSpan.FromSeconds(2), app.Lifetime.ApplicationStopping);
+            currentIngressPod.Value = podIp;
+            await engine.RecoverStaleDistributedOutboxesAsync(TimeSpan.FromSeconds(3), app.Lifetime.ApplicationStopping);
+        }
+        catch (OperationCanceledException) { break; }
+        catch { /* retry next tick */ }
+    }
+});
+
 app.Run();
 
 static Dictionary<string, object?> ConvertPayload(JsonObject? obj)

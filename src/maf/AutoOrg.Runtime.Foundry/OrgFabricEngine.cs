@@ -554,6 +554,9 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
         }
 
         await EnterTurnReadGateAsync(ct).ConfigureAwait(false);
+        List<OrgEnvelope>? deferredClusterEmits = null;
+        ActorDecl? deferredOutboxActor = null;
+        ActorInstanceState? deferredOutboxState = null;
         try
         {
 
@@ -676,9 +679,21 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
                         await ActorStore.SaveAsync(activeActor.Name, key, committed.NewState, committed.Outbox, corrId, ct);
                         EmitSignal("actor_state", corrId, new { actorName = activeActor.Name, key, state = committed.NewState.SnapshotForSerialization() });
 
-                        // Phase 2B: flush post-commit outbox using the active (pinned or current) actor declaration
-                        await FlushOutboxAsync(corrId, activeActor, key, committed.NewState, committed.Outbox, ct);
-                        await ActorStore.ClearPendingOutboxAsync(activeActor.Name, key, committed.NewState, corrId, ct);
+                        // Phase 2B: flush post-commit outbox using the active (pinned or current) actor declaration.
+                        // In clustered mode, hold clearing pending_outbox until remote peer emits are actually delivered
+                        // (outside the actor lock) so a SIGKILL mid-emit is safely recovered from Postgres!
+                        if (ClusterActorForwarder is not null && committed.Outbox.Any(o => o is EmitMessageOutbox))
+                        {
+                            deferredClusterEmits = [];
+                            deferredOutboxActor = activeActor;
+                            deferredOutboxState = committed.NewState;
+                            await FlushOutboxAsync(corrId, activeActor, key, committed.NewState, committed.Outbox, ct, deferredClusterEmits);
+                        }
+                        else
+                        {
+                            await FlushOutboxAsync(corrId, activeActor, key, committed.NewState, committed.Outbox, ct);
+                            await ActorStore.ClearPendingOutboxAsync(activeActor.Name, key, committed.NewState, corrId, ct);
+                        }
 
                         foreach (var replayEnv in committed.UnstashedToReplay)
                         {
@@ -695,11 +710,64 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
             {
                 lockObj.Release();
             }
+
+            // Phase 2C (clustered): deliver emitted envelopes OUTSIDE the actor lock, then atomically clear pending_outbox
+            if (deferredClusterEmits is not null && deferredOutboxActor is not null && deferredOutboxState is not null)
+            {
+                foreach (var emittedEnv in deferredClusterEmits)
+                {
+                    await DispatchEnvelopeAsync(emittedEnv, ct).ConfigureAwait(false);
+                }
+                await ActorStore.ClearPendingOutboxAsync(deferredOutboxActor.Name, key, deferredOutboxState, corrId, ct).ConfigureAwait(false);
+            }
         }
         finally
         {
             ExitTurnReadGate();
         }
+    }
+
+    /// <summary>
+    /// Sweeps stale pending outboxes left behind by a crashed/SIGKILLed pod in a distributed cluster,
+    /// re-delivers them idempotently (with deterministic emit envelope IDs), and clears them atomically.
+    /// </summary>
+    public async Task<int> RecoverStaleDistributedOutboxesAsync(TimeSpan minAge, CancellationToken ct = default)
+    {
+        if (!ActorStore.IsDistributed) return 0;
+        var stale = await ActorStore.LoadStalePendingOutboxesAsync(_actors, minAge, ct).ConfigureAwait(false);
+        int recovered = 0;
+        foreach (var candidate in stale)
+        {
+            if (!_actors.TryGetValue(candidate.ActorName, out var actorDecl)) continue;
+            List<OrgEnvelope> emitsToDeliver = [];
+            ActorPersistedEntry? fresh;
+            var lockObj = _actorLocks.GetOrAdd($"{candidate.ActorName}:{candidate.Key}", _ => new SemaphoreSlim(1, 1));
+            await lockObj.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                await using var distLock = await ActorStore.AcquireDistributedLockAsync(candidate.ActorName, candidate.Key, ct).ConfigureAwait(false);
+                fresh = await ActorStore.LoadOneAsync(candidate.ActorName, candidate.Key, actorDecl, ct).ConfigureAwait(false);
+                if (fresh is null || fresh.PendingOutbox.Count == 0) continue;
+                var corrId = string.IsNullOrWhiteSpace(fresh.CorrelationId) ? fresh.Key : fresh.CorrelationId;
+                await FlushOutboxAsync(corrId, actorDecl, fresh.Key, fresh.State, fresh.PendingOutbox, ct, emitsToDeliver).ConfigureAwait(false);
+            }
+            finally
+            {
+                lockObj.Release();
+            }
+
+            if (fresh is not null)
+            {
+                var corrId = string.IsNullOrWhiteSpace(fresh.CorrelationId) ? fresh.Key : fresh.CorrelationId;
+                foreach (var em in emitsToDeliver)
+                {
+                    await DispatchEnvelopeAsync(em, ct).ConfigureAwait(false);
+                }
+                await ActorStore.ClearPendingOutboxAsync(fresh.ActorName, fresh.Key, fresh.State, corrId, ct).ConfigureAwait(false);
+                recovered++;
+            }
+        }
+        return recovered;
     }
 
     private async Task<object?> ExecuteJudgeEffectAsync(
@@ -772,13 +840,30 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
         return res;
     }
 
+    private static string ComputeEmitEnvelopeId(
+        string senderActor,
+        string senderKey,
+        string corrId,
+        string target,
+        string msgType,
+        IReadOnlyDictionary<string, object?> payload)
+    {
+        var sorted = new SortedDictionary<string, object?>(StringComparer.Ordinal);
+        foreach (var (k, v) in payload) sorted[k] = v;
+        var canonical = JsonSerializer.Serialize(sorted);
+        var raw = $"{senderActor}|{senderKey}|{corrId}|{target}|{msgType}|{canonical}";
+        var hash = System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(raw));
+        return $"emit_{Convert.ToHexString(hash)[..16].ToLowerInvariant()}";
+    }
+
     private async Task FlushOutboxAsync(
         string corrId,
         ActorDecl actor,
         string key,
         ActorInstanceState committedState,
         IReadOnlyList<OutboxEffect> outbox,
-        CancellationToken ct)
+        CancellationToken ct,
+        List<OrgEnvelope>? collectEmits = null)
     {
         foreach (var eff in outbox)
         {
@@ -837,13 +922,17 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
 
                 case EmitMessageOutbox em:
                     EmitPacket(corrId, actor.Name, em.Target, em.MsgType, "message");
-                    EnqueueForCorrelation(new OrgEnvelope(
-                        EnvelopeId: $"env_{Guid.NewGuid():N}"[..16],
+                    var emitEnv = new OrgEnvelope(
+                        EnvelopeId: ComputeEmitEnvelopeId(actor.Name, key, corrId, em.Target, em.MsgType, em.Payload),
                         CorrelationId: corrId,
                         Sender: actor.Name,
                         Target: em.Target,
                         MsgType: em.MsgType,
-                        Payload: em.Payload));
+                        Payload: em.Payload);
+                    if (collectEmits is not null)
+                        collectEmits.Add(emitEnv);
+                    else
+                        EnqueueForCorrelation(emitEnv);
                     break;
 
                 case RequestApprovalOutbox ra:
