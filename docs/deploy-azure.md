@@ -140,8 +140,8 @@ az containerapp identity assign -g my-rg -n support-desk-maf --system-assigned
 ```
 
 **Orleans clustering and reminders in Azure.**
-- Configure `UseAzureStorageClustering` (or Cosmos DB clustering), `AddAzureTableGrainStorage("org-actors")`, and `UseAzureTableReminderService` so multiple Container App or AKS replicas form one virtual actor mesh with single-writer isolation per `OrgActorGrain`, crash-safe outbox replay, and durable SLA Reminders.
-- Enable Session Affinity and VNet integration for internal Orleans silo-to-silo TCP ports (`11111` and `30000`) on Container Apps Environments or AKS.
+- Configure `UseAzureStorageClustering`, `AddAzureTableGrainStorage("AutoOrgStore")` (matching `OrgActorGrain`'s `[PersistentState("orgActor", "AutoOrgStore")]`), and `UseAzureTableReminderService` so multiple replicas form one virtual actor mesh with single-writer isolation per grain, crash-safe outbox replay, and durable SLA Reminders.
+- For multi-silo networking, AKS is simpler than Container Apps because silos talk directly over pod IPs on TCP ports `11111` (silo-to-silo) and `30000` (gateway). Set `AdvertisedIPAddress` to `status.podIP`.
 
 ---
 
@@ -166,10 +166,61 @@ CMD ["uvicorn", "server:app", "--host", "0.0.0.0", "--port", "8080"]
 1. Point the checkpointer at Azure Database for PostgreSQL Flexible Server (`PostgresSaver`) so parked `interrupt()` human approval gates survive container scale-to-zero and rolling deploys.
 2. Connect Azure Service Bus (or API Management webhooks) to invoke `POST /api/tickets` and resume `POST /api/approvals/{correlation_id}` when a human clicks Approve in Teams or Slack.
 3. Keep `desk.orgir.json` in your release artifact (produced by `aorg build` in CI). Never skip proof attestation, as `ProofPolicy.Production` rejects unverified bundles.
+4. Keep production Python images slim: install `autoorg-core[postgres]` and `autoorg-langgraph`, and omit dev-only verification extras such as `[z3]`.
 
 ---
 
-## 6. Human gates and enterprise AuthZ in Azure
+## 6. Horizontal scaling and production hosting on AKS
+
+When running multiple replicas behind a Kubernetes or Azure Load Balancer, stateless request routing alone is not enough because actors hold mutable state and in-flight outboxes. Choose between AKS and Container Apps based on how replicas route actor turns:
+
+| Hosting pattern | State & locking | Actor routing | Best fit |
+| :--- | :--- | :--- | :--- |
+| **AKS + `.NET 10` Rendezvous** (`OrgFabricEngine` + `OrgClusterRouter`) | Azure Postgres (`pg_advisory_lock` + fresh reload) | Headless Service DNS + SHA-256 Rendezvous hash | Multi-pod `.NET` services without an Orleans dependency |
+| **AKS + `.NET 10` Orleans 10.4.2** (`AutoOrg.Runtime.Orleans`) | Azure Table Storage (membership, `AutoOrgStore`, reminders) | Native Orleans Grain Directory | High-throughput `.NET` actor meshes with durable SLA reminders |
+| **AKS + `Python 3.12` Rendezvous** (`AutoOrgLangGraphEngine` + `OrgClusterRouter`) | Azure Postgres (`pg_advisory_lock` + fresh reload) | Headless Service DNS + SHA-256 Rendezvous hash | Multi-pod Python / LangGraph deployments |
+| **Azure Container Apps** | Azure Postgres or Cosmos DB | No native headless pod DNS A-records; use single-writer DB locking or VNet + Dapr | Scale-to-zero or low-ops PaaS workloads |
+
+### Headless DNS, pod spread, and Orleans silo tuning
+
+- **Headless Service for Rendezvous routing.** Expose a headless Service (`clusterIP: None`, `publishNotReadyAddresses: false`) alongside your LoadBalancer Service so `OrgClusterRouter` discovers only Ready pod IPs. Adding or removing replicas moves only `~K/N` actor keys and never shuffles keys between surviving pods.
+- **Spread pods across VMs.** Add `topologySpreadConstraints` on `kubernetes.io/hostname` (`maxSkew: 1`) so replicas land on distinct AKS nodes instead of co-locating on one VM.
+- **Tune Orleans membership and shutdown for Kubernetes.** Set `terminationGracePeriodSeconds: 30` on your Deployment so scale-down deactivates grains cleanly. Tighten `ClusterMembershipOptions` so an ungracefully killed pod (`SIGKILL` or node eviction) is evicted in ~5 seconds instead of the ~30-second default:
+
+```csharp
+silo.Configure<EndpointOptions>(o =>
+{
+    o.AdvertisedIPAddress = IPAddress.Parse(podIp);
+    o.SiloPort = 11111;
+    o.GatewayPort = 30000;
+});
+silo.Configure<ClusterMembershipOptions>(o =>
+{
+    o.IAmAliveTablePublishTimeout = TimeSpan.FromSeconds(5);
+    o.ProbeTimeout = TimeSpan.FromSeconds(2);
+    o.NumMissedProbesLimit = 2;
+    o.TableRefreshTimeout = TimeSpan.FromSeconds(3);
+});
+```
+
+### Crash recovery under `SIGKILL`, locking rules, and singletons
+
+- **Run a background stale-outbox reaper on every pod.** Startup recovery only helps when the same process restarts. In a multi-node cluster, if a pod is `SIGKILL`ed after committing Phase 2A and before a remote downstream `emit` returns HTTP 200, a surviving pod must finish that outbox. Run `engine.RecoverStaleDistributedOutboxesAsync(TimeSpan.FromSeconds(3))` (`.NET`) or `engine.recover_stale_distributed_outboxes(min_age_seconds=3.0)` (`Python`) on a 2-second background timer. Both engines generate deterministic SHA-256 `emit_*` envelope IDs so replay is idempotent.
+- **Send stable `envelopeId`s from callers and retry transient errors.** External callers behind a load balancer should attach a deterministic `envelopeId` per business event and retry `5xx` or connection resets during pod evictions. Actor deduplication and deterministic tool `IdempotencyKey`s prevent duplicate irreversible effects.
+- **Never hold locks across cross-pod calls.** Both engines release per-actor locks, upgrade locks, and correlation drain locks before forwarding or delivering remote emits. Custom host wrappers should follow the same rule so `Pod A -> Pod B -> Pod A` chains for the same correlation ID cannot self-deadlock.
+- **Keep singleton actors lean.** Actors without `keyed_by(...)` serialize globally on `"__singleton__"` (one owner pod and one advisory lock, or one Orleans grain). Keep singleton handlers to fast state updates (counters, rollups) with no LLM or slow external I/O, or add a partition key when throughput grows.
+
+### Enterprise Azure policies and database hygiene
+
+- **Entra ID on AKS.** Many enterprise Azure subscriptions enforce Entra ID auth on AKS (`--enable-aad --enable-azure-rbac`). Authenticate `kubectl` with `kubelogin convert-kubeconfig -l azurecli`.
+- **Storage shared keys disabled by policy.** If your subscription sets `allowSharedKeyAccess: false`, configure Orleans `TableServiceClient(new Uri("https://<account>.table.core.windows.net/"), new DefaultAzureCredential())` and grant the AKS kubelet or workload identity `Storage Table Data Contributor` on the storage account.
+- **Azure Postgres TLS and cold-start retries.** Azure Database for PostgreSQL Flexible Server requires TLS (`SSL Mode=Require` in Npgsql, `sslmode=require` in psycopg). Retry initial schema/connection checks briefly at container startup so pods do not crash-loop while Postgres or network rules warm up.
+
+A complete runnable AKS harness exercising all three runtimes (`dotnet`, `orleans`, `python`) across `3 -> 5 -> 2 -> 3` scaling and live pod `SIGKILL` injection lives in `infra/scale-test/azure/`.
+
+---
+
+## 7. Human gates and enterprise AuthZ in Azure
 
 For production `role` gates (`Manager`, `TechLead`, `CFO`):
 1. Map each `.aorg` role name to a Microsoft Entra ID security group in your approval service.
@@ -178,7 +229,7 @@ For production `role` gates (`Manager`, `TechLead`, `CFO`):
 
 ---
 
-## 7. CI/CD formal verification gate (GitHub Actions)
+## 8. CI/CD formal verification gate (GitHub Actions)
 
 Gate every PR and release with `aorg verify`, `aorg diff`, and `aorg build`:
 

@@ -106,6 +106,24 @@ with AutoOrgLangGraphEngine.from_files(
 
 For thread expiration, add `ttl_hours = 24` under `[threads]` in both `.NET` and `Python`. For OTLP tracing and `aorg replay`, see [OpenTelemetry and deterministic replay](/observability).
 
+### Multi-node distributed locking and `SIGKILL` outbox recovery
+
+When multiple pods share a `postgres` actor store (`.NET` or `Python`):
+
+1. **Distributed lock and fresh load.** `PostgresActorStateStore` sets `IsDistributed = true` (`is_distributed = True`), acquires a session-level `pg_advisory_lock(hashtext('autoorg:actor:' || actor || ':' || key))` per turn, and reloads the latest row via `LoadOneAsync` / `load_one` so pod-local caches never serve stale state after a scale event.
+2. **Post-delivery outbox clearing.** In clustered mode (`ClusterActorForwarder` / `cluster_actor_forwarder` set), the engine persists `pending_outbox` in Phase 2A, flushes irreversible tools and memory appends, releases the actor lock, delivers remote `emit` envelopes with deterministic SHA-256 `emit_*` IDs, and only then clears `pending_outbox` atomically via `jsonb_set(payload_json, '{pending_outbox}', '[]'::jsonb)`. Clearing via `jsonb_set` never overwrites concurrent state updates on the same actor.
+3. **Periodic stale-outbox reaper.** If a pod is killed with `SIGKILL` after Phase 2A and before remote `emit` delivery finishes, surviving pods recover the abandoned work autonomously by running a background loop (every 2 seconds) that sweeps rows with non-empty `pending_outbox` older than 3 seconds:
+
+```csharp
+// .NET 10 background reaper on every cluster pod
+await engine.RecoverStaleDistributedOutboxesAsync(TimeSpan.FromSeconds(3), stoppingToken);
+```
+
+```python
+# Python 3.12 background reaper on every cluster pod
+engine.recover_stale_distributed_outboxes(min_age_seconds=3.0)
+```
+
 ---
 
 ## 2. Agent conversation threads (`[threads]` and compaction)
@@ -163,4 +181,5 @@ See [Memory and concrete bindings](/memory) for compartment isolation, `propose`
 | Local dev, CI tests, `aorg viz` | Default `in_memory` actors (or `json_dir`), `json_dir` threads, local `json_kv` / `jsonl_hash_log` memories |
 | Single container / App Service (`.NET` MAF) | `[actors] backend = "json_dir"` (or custom SQL/Cosmos `IActorStateStore`) on mounted volume + `RecoverPendingOutboxesAsync()` on boot |
 | Single container / FastAPI (`Python` LangGraph) | `[actors] backend = "sqlite"` + LangGraph `SqliteSaver` or `PostgresSaver` checkpointer + `recover_pending_outboxes()` on boot |
-| Multi-node `.NET` production cluster | `AutoOrg.Runtime.Orleans` (`OrgActorGrain` + Azure Table/Cosmos/Postgres grain storage + durable Reminders for human SLAs) |
+| Multi-node `.NET` or `Python` Rendezvous cluster (AKS) | `[actors] backend = "postgres"` + `OrgClusterRouter` over Kubernetes Headless DNS + 2s background stale-outbox reaper |
+| Multi-node `.NET` Orleans cluster (AKS) | `AutoOrg.Runtime.Orleans` (`OrgActorGrain` + Azure Table `AutoOrgStore` + clustering & durable SLA Reminders) |
