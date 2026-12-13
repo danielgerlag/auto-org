@@ -2,6 +2,8 @@ using AutoOrg.Core;
 using AutoOrg.Runtime.Foundry;
 using AutoOrg.Server;
 using Xunit;
+using AutoOrg.Runtime;
+using AutoOrg.Runtime.Maf;
 
 namespace AutoOrg.Tests;
 
@@ -23,7 +25,7 @@ public sealed class PersistenceLifecycleTests
         """;
     private static OrgBundle Bundle()
         => OrgBundle.Build(AorgParser.Parse(Source), Source, new ProofAttestation("dev_bfs", true, 1, 1, [], "test"));
-    private static FoundryRuntimeConfig Config => new("", new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>());
+    private static OrgRuntimeConfig Config => new(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>());
 
     [Fact]
     public async Task RecoveryReplaysTimerAndReminderEffectsFromSharedBatchFormat()

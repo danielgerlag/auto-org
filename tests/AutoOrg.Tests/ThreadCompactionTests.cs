@@ -2,6 +2,8 @@ using AutoOrg.Core;
 using AutoOrg.Runtime.Foundry;
 using Microsoft.Extensions.AI;
 using Xunit;
+using AutoOrg.Runtime;
+using AutoOrg.Runtime.Maf;
 
 namespace AutoOrg.Tests;
 
@@ -60,8 +62,7 @@ public sealed class ThreadCompactionTests
         Assert.Equal("fast-llm", cfg.ThreadCompaction.SummarizerTier);
         Assert.Equal("none", cfg.AgentCompactionBindings["ComplianceAgent"].Strategy);
 
-        var rtCfg = new FoundryRuntimeConfig(
-            cfg.Endpoint,
+        var rtCfg = new OrgRuntimeConfig(
             new Dictionary<string, ModelTierBinding>(),
             new Dictionary<string, DecisionTierBinding>(),
             ThreadCompaction: cfg.ThreadCompaction,

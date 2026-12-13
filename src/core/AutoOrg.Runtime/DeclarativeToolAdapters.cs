@@ -4,7 +4,7 @@ using System.Text;
 using System.Text.Json;
 using AutoOrg.Core;
 
-namespace AutoOrg.Runtime.Foundry;
+namespace AutoOrg.Runtime;
 
 /// <summary>
 /// Generic declarative MCP (Model Context Protocol) tool adapter supporting stdio and Streamable HTTP JSON-RPC 2.0.
@@ -544,7 +544,7 @@ internal static class DeclarativeJsonHelpers
 
 public static class DeclarativeToolFactory
 {
-    public static IReadOnlyList<IOrgToolAdapter> CreateFromBindings(FoundryRuntimeConfig config)
+    public static IReadOnlyList<IOrgToolAdapter> CreateFromBindings(OrgRuntimeConfig config)
     {
         if (config.ToolBindings is null || config.ToolBindings.Count == 0) return [];
         var list = new List<IOrgToolAdapter>();
@@ -561,7 +561,7 @@ public static class DeclarativeToolFactory
 
 public static class DeclarativeExternFactory
 {
-    public static IOrgExternDispatcher? CreateFromBindings(FoundryRuntimeConfig config)
+    public static IOrgExternDispatcher? CreateFromBindings(OrgRuntimeConfig config)
     {
         if (config.ExternBindings is null || config.ExternBindings.Count == 0) return null;
         return new HttpExternDispatcher(config.ExternBindings);

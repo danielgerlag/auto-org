@@ -2,7 +2,7 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using AutoOrg.Core;
 
-namespace AutoOrg.Runtime.Foundry;
+namespace AutoOrg.Runtime;
 
 public sealed record BudgetSnapshot(
     string CorrelationId,

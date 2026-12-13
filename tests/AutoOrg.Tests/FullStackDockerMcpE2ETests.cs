@@ -9,6 +9,8 @@ using Microsoft.Agents.AI;
 using Microsoft.Extensions.AI;
 using OpenTelemetry.Trace;
 using Xunit;
+using AutoOrg.Runtime;
+using AutoOrg.Runtime.Maf;
 
 namespace AutoOrg.Tests;
 
@@ -103,7 +105,7 @@ public sealed class FullStackDockerMcpE2ETests
                 replay_log = "dotnet-fullstack.jsonl"
                 """);
 
-            var cfg = FoundryRuntimeConfig.FromBindingsFile(tomlPath, bundle.Spec);
+            var cfg = OrgRuntimeConfig.FromBindingsFile(tomlPath, bundle.Spec);
             using var tracerProvider = AutoOrgOtlpTelemetry.StartFromBindings(cfg.TelemetryBinding);
             Assert.NotNull(tracerProvider);
 
@@ -379,7 +381,7 @@ public sealed class FullStackDockerMcpE2ETests
                 replay_log = "maf-agent-fullstack.jsonl"
                 """);
 
-            var cfg = FoundryRuntimeConfig.FromBindingsFile(tomlPath, bundle.Spec);
+            var cfg = OrgRuntimeConfig.FromBindingsFile(tomlPath, bundle.Spec);
             using var tracerProvider = AutoOrgOtlpTelemetry.StartFromBindings(cfg.TelemetryBinding);
             Assert.NotNull(tracerProvider);
 

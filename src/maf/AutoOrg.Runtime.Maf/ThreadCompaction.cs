@@ -4,7 +4,9 @@ using System.Text;
 using AutoOrg.Core;
 using Microsoft.Extensions.AI;
 
-namespace AutoOrg.Runtime.Foundry;
+using AutoOrg.Runtime;
+
+namespace AutoOrg.Runtime.Maf;
 
 /// <summary>
 /// Optional escape hatch for custom domain-specific thread compaction in Plane 3 C# code.

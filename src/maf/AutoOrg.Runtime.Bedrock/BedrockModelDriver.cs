@@ -1,0 +1,127 @@
+using System.Collections.Concurrent;
+using AutoOrg.Core;
+using AutoOrg.Runtime;
+using AutoOrg.Runtime.Maf;
+using Microsoft.Agents.AI;
+using Microsoft.Extensions.AI;
+
+[assembly: OrgModelDriverFactory(typeof(AutoOrg.Runtime.Bedrock.BedrockDriverFactory))]
+
+namespace AutoOrg.Runtime.Bedrock;
+
+public static class BedrockModelDriver
+{
+    public static void Register() => OrgModelDriverRegistry.Register(new BedrockDriverFactory());
+}
+
+public sealed class BedrockDriverFactory : IOrgModelDriverFactory
+{
+    public string Name => BedrockProviders.Name;
+    public IOrgModelDriver Create(OrgRuntimeConfig config) => new BedrockChatDriver(config);
+}
+
+public sealed class BedrockChatDriver : IOrgModelDriver
+{
+    private readonly OrgRuntimeConfig _config;
+    private readonly bool _ownsClient;
+    private readonly Lazy<IBedrockConverseClient?> _client;
+    private readonly Lazy<BedrockJudgeDriver?> _judge;
+    private readonly ConcurrentDictionary<string, IChatClient> _chats = new(StringComparer.Ordinal);
+
+    public BedrockChatDriver(OrgRuntimeConfig config, IBedrockConverseClient? client = null)
+    {
+        _config = config;
+        _ownsClient = client is null;
+        _client = new Lazy<IBedrockConverseClient?>(
+            () => client ?? (UsesBedrock(config) ? AmazonBedrockConverseClient.Create(BedrockSettings.FromConfig(config)) : null),
+            LazyThreadSafetyMode.ExecutionAndPublication);
+        _judge = new Lazy<BedrockJudgeDriver?>(
+            () => _client.Value is { } runtime ? new BedrockJudgeDriver(config, runtime) : null,
+            LazyThreadSafetyMode.ExecutionAndPublication);
+    }
+
+    public string Name => BedrockProviders.Name;
+
+    public void Validate(OrgRuntimeConfig config)
+    {
+        var uses = config.ModelTiers.Values.Any(t => BedrockProviders.IsBedrock(t.Provider))
+                   || config.DecisionTiers.Values.Any(t => BedrockProviders.IsBedrock(t.Provider));
+        if (!uses) return;
+
+        foreach (var (tierName, tier) in config.ModelTiers)
+        {
+            if (!BedrockProviders.IsBedrock(tier.Provider)) continue;
+            if (!BedrockProviders.IsConverseProtocol(tier.Protocol))
+                throw new OrgBindingsValidationException(
+                    $"Model tier '{tierName}' uses provider 'bedrock', which only supports protocol 'converse' (got '{tier.Protocol}').");
+            if (string.IsNullOrWhiteSpace(tier.Deployment))
+                throw new OrgBindingsValidationException(
+                    $"Model tier '{tierName}' uses provider 'bedrock' and requires deployment set to a Bedrock model id or inference profile id.");
+        }
+        foreach (var (tierName, tier) in config.DecisionTiers)
+        {
+            if (!BedrockProviders.IsBedrock(tier.Provider)) continue;
+            var mode = string.IsNullOrWhiteSpace(tier.Mode) ? BedrockProviders.JudgeMode : tier.Mode;
+            if (!string.Equals(mode, BedrockProviders.JudgeMode, StringComparison.OrdinalIgnoreCase))
+                throw new OrgBindingsValidationException(
+                    $"Decision tier '{tierName}' uses provider 'bedrock', which only supports mode '{BedrockProviders.JudgeMode}' (got '{tier.Mode}'). " +
+                    "Foundry modes 'calibrated_logprobs' and 'native_decisions' are not available on Bedrock.");
+            if (string.IsNullOrWhiteSpace(tier.Deployment))
+                throw new OrgBindingsValidationException(
+                    $"Decision tier '{tierName}' uses provider 'bedrock' and requires deployment set to a Bedrock model id or inference profile id.");
+        }
+
+        var settings = BedrockSettings.FromConfig(config);
+        if (string.IsNullOrWhiteSpace(settings.Region))
+            throw new OrgBindingsValidationException(
+                "Bedrock provider is configured but no region was found. Set [bedrock].region or one of AWS_REGION, AWS_DEFAULT_REGION, BEDROCK_REGION.");
+    }
+
+    public IChatClient? TryCreateChatClient(ModelTierBinding tier)
+    {
+        if (!BedrockProviders.IsBedrock(tier.Provider) || string.IsNullOrWhiteSpace(tier.Deployment)) return null;
+        var runtime = _client.Value;
+        if (runtime is null) return null;
+        var region = BedrockSettings.FromConfig(_config).Region;
+        return _chats.GetOrAdd(tier.Deployment, deployment => new BedrockConverseChatClient(deployment, runtime, region));
+    }
+
+    public bool HandlesJudge(DecisionTierBinding tier) => BedrockProviders.IsBedrock(tier.Provider);
+
+    public Task<JudgeExecutionResult> EvaluateJudgeAsync(JudgeDecl judge, IReadOnlyList<object?> evidence, CancellationToken cancellationToken)
+    {
+        var driver = _judge.Value ?? throw new InvalidOperationException(
+            "Judge uses provider 'bedrock' but no Bedrock client is configured. Set [bedrock].region or AWS_REGION.");
+        return driver.EvaluateAsync(judge, evidence, cancellationToken);
+    }
+
+    public Task<PreparedModelAgent> PrepareAgentAsync(ModelAgentRequest request)
+    {
+        if (!BedrockProviders.IsConverseProtocol(request.Tier.Protocol))
+            throw new InvalidOperationException(
+                $"Model tier '{request.Agent.ModelTier}' uses provider 'bedrock', which only supports protocol 'converse' (got '{request.Tier.Protocol}').");
+        var chat = TryCreateChatClient(request.Tier) ?? throw new InvalidOperationException(
+            $"Model tier '{request.Agent.ModelTier}' uses provider 'bedrock' but no Bedrock client is configured. Set [bedrock].region or AWS_REGION.");
+        AIAgent agent = new ChatClientAgent(
+            chatClient: request.Wrap(chat),
+            instructions: request.Instructions,
+            name: request.Agent.Name,
+            description: $"AutoOrg agent {request.Agent.Name}",
+            tools: request.Tools);
+        return Task.FromResult(new PreparedModelAgent { Agent = agent, RunToken = request.CancellationToken });
+    }
+
+    public Func<string, string, float[]?>? TryCreateEmbedder() => null;
+
+    public ValueTask DisposeAsync()
+    {
+        if (_ownsClient && _client.IsValueCreated && _client.Value is IDisposable disposable)
+            disposable.Dispose();
+        return ValueTask.CompletedTask;
+    }
+
+
+    private static bool UsesBedrock(OrgRuntimeConfig config) =>
+        config.ModelTiers.Values.Any(t => BedrockProviders.IsBedrock(t.Provider))
+        || config.DecisionTiers.Values.Any(t => BedrockProviders.IsBedrock(t.Provider));
+}

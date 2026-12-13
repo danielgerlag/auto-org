@@ -2,6 +2,7 @@ using System.Security.Claims;
 using System.Security.Cryptography;
 using System.Text;
 using AutoOrg.Core;
+using AutoOrg.Runtime;
 using AutoOrg.Runtime.Foundry;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Builder;
@@ -163,6 +164,8 @@ public sealed class ServerSecurityPolicy
         if (p.Equals("/v1/flights", StringComparison.OrdinalIgnoreCase)) return true;
         if (p.Equals("/v1/approvals/pending", StringComparison.OrdinalIgnoreCase)) return true;
         if (p.Equals("/ui", StringComparison.OrdinalIgnoreCase) || p.StartsWith("/ui/", StringComparison.OrdinalIgnoreCase)) return true;
+        if (p.Equals("/docs", StringComparison.OrdinalIgnoreCase) || p.StartsWith("/docs/", StringComparison.OrdinalIgnoreCase)) return true;
+        if (p.Equals("/openapi.json", StringComparison.OrdinalIgnoreCase) || p.StartsWith("/openapi/", StringComparison.OrdinalIgnoreCase)) return true;
         if (p.StartsWith("/api/", StringComparison.OrdinalIgnoreCase)) return true;
 
         // Multi-org API mode: keep ONLY exact public data-plane routes on public port:

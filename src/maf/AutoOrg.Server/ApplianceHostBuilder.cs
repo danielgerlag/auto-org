@@ -7,7 +7,10 @@ using AutoOrg.Core;
 using AutoOrg.Persistence.AzureStorage;
 using AutoOrg.Persistence.Cosmos;
 using AutoOrg.Persistence.Postgres;
+using AutoOrg.Runtime;
+using AutoOrg.Runtime.Bedrock;
 using AutoOrg.Runtime.Foundry;
+using AutoOrg.Runtime.Maf;
 using AutoOrg.Runtime.Orleans;
 using AutoOrg.Telemetry.Otlp;
 using AutoOrg.Verify;
@@ -59,6 +62,8 @@ public static class ApplianceHostBuilder
             PostgresPersistence.Register();
             AzureStoragePersistence.Register();
             CosmosPersistence.Register();
+            FoundryModelDriver.Register();
+            BedrockModelDriver.Register();
         }
     }
 
@@ -77,11 +82,11 @@ public static class ApplianceHostBuilder
 
         var (bundle, rawSource, verifyReport) = await LoadInitialBundleAsync(options, ct).ConfigureAwait(false);
         var config = !string.IsNullOrWhiteSpace(options.BindingsPath)
-            ? FoundryRuntimeConfig.FromBindingsFile(options.BindingsPath, bundle.Spec)
-            : new FoundryRuntimeConfig(
-                Endpoint: Environment.GetEnvironmentVariable("FOUNDRY_ENDPOINT") ?? "",
+            ? OrgRuntimeConfig.FromBindingsFile(options.BindingsPath, bundle.Spec)
+            : new OrgRuntimeConfig(
                 ModelTiers: new Dictionary<string, ModelTierBinding>(StringComparer.Ordinal),
-                DecisionTiers: new Dictionary<string, DecisionTierBinding>(StringComparer.Ordinal));
+                DecisionTiers: new Dictionary<string, DecisionTierBinding>(StringComparer.Ordinal),
+                Providers: OrgRuntimeConfig.Section("foundry", ("endpoint", Environment.GetEnvironmentVariable("FOUNDRY_ENDPOINT") ?? "")));
 
         var clusterMode = options.ClusterMode.ToLowerInvariant();
         if (clusterMode is not ("none" or "rendezvous" or "orleans"))
@@ -234,7 +239,7 @@ public static class ApplianceHostBuilder
         OrgBundle bundle,
         string rawSource,
         VerificationReport? verifyReport,
-        FoundryRuntimeConfig config,
+        OrgRuntimeConfig config,
         ServerSecurityPolicy security,
         IReadOnlyList<IOrgToolAdapter> tools,
         IOrgExternDispatcher? externs,
@@ -667,6 +672,20 @@ public static class ApplianceHostBuilder
                 ? Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401)
                 : Results.Json(engine.FlightLog));
 
+        app.MapGet("/openapi.json", (HttpContext ctx) =>
+            !security.AuthorizeRead(ctx)
+                ? Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401)
+                : Results.Content(
+                    ServerOpenApi.BuildApplianceJson(engine.ActiveBundle.Spec, engine.ActiveBundle, options, isOrleans: false),
+                    "application/json; charset=utf-8"));
+
+        app.MapGet("/docs", (HttpContext ctx) =>
+            !security.AuthorizeRead(ctx)
+                ? Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401)
+                : Results.Content(
+                    ServerOpenApi.BuildDocsHtml($"aorg-server — {engine.ActiveBundle.Spec.Name}", "/openapi.json"),
+                    "text/html; charset=utf-8"));
+
         if (options.EnableUi)
         {
             var emittedTla = bundle.Spec.Verifications.Count > 0
@@ -710,7 +729,7 @@ public static class ApplianceHostBuilder
         WebApplicationBuilder builder,
         AutoOrgServerOptions options,
         OrgBundle bundle,
-        FoundryRuntimeConfig config,
+        OrgRuntimeConfig config,
         ServerSecurityPolicy security,
         IReadOnlyList<IOrgToolAdapter> tools,
         IOrgExternDispatcher? externs,
@@ -902,6 +921,20 @@ public static class ApplianceHostBuilder
                     : memory.CurateStagedProposals("ServerCurator", storeName);
             return Results.Json(new { ok = true, storeName, action, promoted = count });
         });
+
+        app.MapGet("/openapi.json", (HttpContext ctx) =>
+            !security.AuthorizeRead(ctx)
+                ? Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401)
+                : Results.Content(
+                    ServerOpenApi.BuildApplianceJson(bundle.Spec, bundle, options, isOrleans: true),
+                    "application/json; charset=utf-8"));
+
+        app.MapGet("/docs", (HttpContext ctx) =>
+            !security.AuthorizeRead(ctx)
+                ? Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401)
+                : Results.Content(
+                    ServerOpenApi.BuildDocsHtml($"aorg-server (Orleans) — {bundle.Spec.Name}", "/openapi.json"),
+                    "text/html; charset=utf-8"));
 
         var built = new BuiltApplianceServer { App = app, Engine = null, ApprovalBroker = approvalBroker };
         foreach (var d in disposables) built.TrackDisposable(d);

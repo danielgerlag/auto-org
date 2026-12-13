@@ -3,10 +3,11 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Threading.Channels;
 using AutoOrg.Core;
-using AutoOrg.Runtime.Foundry;
 using AutoOrg.Verify;
 using TutorialVideoStudio;
 using TutorialVideoStudio.Contracts;
+using AutoOrg.Runtime;
+using AutoOrg.Runtime.Maf;
 
 var exampleDir = File.Exists(Path.Combine(Directory.GetCurrentDirectory(), "video-studio.aorg"))
     ? Directory.GetCurrentDirectory()
@@ -36,8 +37,8 @@ IOrgToolAdapter[] tools =
     TypedContractBridge.AdaptTool<IVideoCompositorTool>(new VideoCompositorTool(mgr))
 ];
 
-var foundry = FoundryRuntimeConfig.FromBindingsFile(Path.Combine(exampleDir, "bindings", "aorg.dev.toml"), spec);
-var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, foundry, tools, new AutoApproveHumanHandler());
+var config = OrgRuntimeConfig.FromBindingsFile(Path.Combine(exampleDir, "bindings", "aorg.dev.toml"), spec);
+var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, config, tools, new AutoApproveHumanHandler());
 
 engine.Memory.SeedCanonical(TutorialVideoStudioNames.Memories.StyleGuide,
     "Visual palette: deep navy #0b101d background, cyan #38bdf8 accents, emerald #34d399 verified badges, purple #a78bfa agent nodes, crisp sans typography.",

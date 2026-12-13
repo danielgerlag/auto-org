@@ -99,7 +99,7 @@ docker build -f src/maf/AutoOrg.Server/Dockerfile -t aorg-server:latest .
 
 ## 3. Declarative TOML bindings (zero host code)
 
-Bind tools, `extern fn`s, storage, ingress security, webhook egress, and human approval rules entirely in `aorg.<env>.toml`:
+Bind tools, `extern fn`s, storage, ingress security, webhook egress, and human approval rules entirely in `aorg.<env>.toml`. Model and judge providers are the same file: `[foundry]` or `[bedrock]` plus `provider` on each tier. A Bedrock-only appliance needs the task role described in [Amazon Bedrock](/bedrock) and does not need `FOUNDRY_ENDPOINT`:
 
 ```toml
 [actors]
@@ -254,21 +254,75 @@ See [Deploying to Azure](/deploy-azure) for AKS setup, Entra ID RBAC, and `Clust
 
 ---
 
-## 5. HTTP API surface
+## 5. HTTP API surface & OpenAPI 3.1
+
+Every `aorg-server` instance serves a live, **spec-aware OpenAPI 3.1.0** document at **`GET /openapi.json`** and an interactive API reference at **`GET /docs`** (admin-port only when `--admin-port` is configured; gated by `admin_api_key` or OIDC JWT when read auth is enabled). In addition to the platform endpoints below, `/openapi.json` dynamically generates typed JSON Schemas (`Msg_<Name>`, `IngressEnvelope_<Name>`) and typed `POST /v1/ingress/{Target}/{MsgType}` routes for every `msg` declared in the active `.aorg` spec, updating automatically after `--watch` hot-reloads.
 
 | Endpoint | Description |
 | :--- | :--- |
+| `GET /openapi.json` | Spec-aware OpenAPI 3.1.0 JSON (platform endpoints + typed schemas for every `.aorg` `msg`) |
+| `GET /docs` | Interactive API reference UI backed by `/openapi.json` (includes offline fallback renderer) |
 | `GET /healthz` | Health, active org name/version, `contractSha256`, `lawSha256`, cluster mode, pod identity |
 | `GET /ring` | Live Rendezvous or Orleans silo membership ring |
-| `POST /v1/ingress/{target}/{msgType}` | Submit external message (`correlationId`, `sender`, `envelopeId`, `payload`). Checks `X-AutoOrg-Signature` HMAC-SHA256 when `[server].ingress_hmac_secret` is set; returns `422` on contract/ACL/`ensures` violation |
-| `POST /internal/deliver` | Internal Rendezvous peer forwarding endpoint (mounted only when `--cluster rendezvous`; authenticated via `X-AutoOrg-Cluster-Secret` when `AORG_CLUSTER_SECRET` or `ingress_hmac_secret` is set) |
+| `POST /v1/ingress/{target}/{msgType}` (alias: `/ingress/{target}/{msgType}`) | Submit an external message envelope (`correlationId`, `sender`, `envelopeId`, `payload`). Accepts `X-Sender`, `X-Correlation-Id`, and `X-Idempotency-Key`/`Idempotency-Key` header fallbacks. Enforces 1 MiB body cap (`413`), `X-AutoOrg-Signature` HMAC (`401`), anti-spoofing (`403`), and contract/ACL/`ensures` (`422`) |
+| `POST /internal/deliver` | Internal Rendezvous peer forwarding endpoint (mounted only when `--cluster rendezvous`; authenticated via `X-AutoOrg-Cluster-Secret` when `--cluster-secret` / `AORG_CLUSTER_SECRET` is set) |
 | `GET /v1/state` / `GET /v1/state/{actor}/{key}` | Inspect persisted actor state (loads fresh state on distributed stores or Orleans grains) |
 | `GET /v1/memories/{storeName}` | Inspect canonical and quarantined staged entries |
 | `POST /v1/memories/{storeName}/curate` | Promote or discard quarantined staged entries (`{ "action": "promote" \| "discard", "index": 0 }`) |
 | `GET /v1/approvals/pending` | List parked `interactive` or `webhook` approval requests |
-| `POST /v1/approvals/{requestId}/decide` / `POST /v1/approvals/callback` | Approve or reject a parked request (verifies `SignedApprovalVerifier` HMAC + role principals when configured) |
+| `POST /v1/approvals/{requestId}/decide` / `POST /v1/approvals/callback` | Approve or reject a parked request (verifies OIDC/JWT role claims or `SignedApprovalVerifier` HMAC) |
 | `GET /v1/flights` | Flight log of recent turns, tool calls, and decisions |
 | `GET /ui` | Embedded live SVG Visualizer UI (when `--ui` is enabled) |
+
+### Request & response examples
+
+**Submit an external ingress message (`POST /v1/ingress/{target}/{msgType}`):**
+
+```bash
+curl -sS -X POST http://127.0.0.1:8080/v1/ingress/ExpenseActor/ClaimSubmitted \
+  -H "Content-Type: application/json" \
+  -H "X-Sender: Employee" \
+  -H "X-Idempotency-Key: claim-42-attempt-1" \
+  -d '{
+    "correlationId": "CLAIM-42",
+    "payload": { "claim_id": "CLAIM-42", "amount_usd": 300 }
+  }'
+```
+
+```json
+{
+  "ok": true,
+  "correlationId": "CLAIM-42",
+  "envelopeId": "claim-42-attempt-1",
+  "ingressPod": "127.0.0.1",
+  "externalOutputs": [
+    { "sender": "ExpenseActor", "msgType": "ClaimDecided", "payload": { "claim_id": "CLAIM-42", "approved": true } }
+  ]
+}
+```
+
+- **Status codes:** `200` accepted; `400` malformed JSON; `401` invalid/missing HMAC signature or stale `X-AutoOrg-Timestamp`; `403` spoofed internal actor/agent/role/`__timer__`/`__reminder__` sender or forbidden `ApprovalGranted`; `413` request body > 1 MiB; `422` schema/ACL/`ensures` violation; `503` org paused (`--mode api`).
+- **Egress webhooks (`[server].egress_webhook_url`):** Dispatched post-commit as canonical snake_case JSON (`{ "org", "correlation_id", "sender", "msg_type", "payload", "timestamp" }`) with `X-AutoOrg-Signature: sha256=<hex>` when `egress_hmac_secret` is set and up to 3 exponential-backoff retries (shared by both Fabric and Orleans modes).
+
+**Decide a parked human approval (`POST /v1/approvals/{requestId}/decide`):**
+
+```bash
+curl -sS -X POST http://127.0.0.1:8080/v1/approvals/req_123/decide \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer $ENTRA_JWT" \
+  -d '{ "approved": true, "reason": "Verified receipt" }'
+# -> { "resolved": true }
+```
+
+**Curate quarantined memory proposals (`POST /v1/memories/{storeName}/curate`):**
+
+```bash
+curl -sS -X POST http://127.0.0.1:8081/v1/memories/FaqLessons/curate \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -d '{ "action": "promote", "index": 0 }'
+# -> { "ok": true, "storeName": "FaqLessons", "action": "promote", "promoted": 1 }
+```
 
 ---
 
@@ -281,10 +335,10 @@ See [Deploying to Azure](/deploy-azure) for AKS setup, Entra ID RBAC, and `Clust
 | Endpoint group | Port (when `--admin-port` set) | Auth enforced by `aorg-server` |
 | :--- | :--- | :--- |
 | `GET /healthz` | Public (`:8080`) & Admin (`:8081`) | None (K8s readiness/liveness probe; returns non-PII org/hash metadata only) |
-| `POST /v1/ingress/{target}/{msgType}` | Public (`:8080`) | `X-AutoOrg-Signature` HMAC-SHA256 (`ingress_hmac_secret`). When `ingress_require_timestamp = true` (or `X-AutoOrg-Timestamp` is sent), verifies method, path, sender, `Idempotency-Key`, body, and `ingress_max_skew_sec` (default 300s) against replay |
+| `POST /v1/ingress/{target}/{msgType}` | Public (`:8080`) | `X-AutoOrg-Signature` HMAC-SHA256 (`ingress_hmac_secret`) + 1 MiB body limit (`413`) + internal principal/timer/`ApprovalGranted` anti-spoofing (`403`). When `ingress_require_timestamp = true` (or `X-AutoOrg-Timestamp` is sent), verifies method, path, sender, `Idempotency-Key`, body, and `ingress_max_skew_sec` (default 300s) against replay |
 | `POST /v1/approvals/{id}/decide`, `POST /v1/approvals/callback` | Public (`:8080`) | Verified **OIDC/Entra JWT** (`roles` claim or `preferred_username`/`upn`/`email` matching `approval_role.<Role>`) **or** `SignedApprovalVerifier` HMAC (`approval_hmac_secret`) |
-| `POST /internal/deliver` | Admin (`:8081`) only | Mounted only with `--cluster rendezvous`; constant-time `X-AutoOrg-Cluster-Secret` (`AORG_CLUSTER_SECRET`, falling back to `ingress_hmac_secret`) |
-| `GET /v1/state*`, `GET /v1/memories/*`, `GET /v1/flights`, `GET /v1/approvals/pending`, `GET /ring`, `GET /ui`, `/api/bootstrap`, `/api/stream` | Admin (`:8081`) only | `admin_api_key` (`Authorization: Bearer <key>` or `X-AutoOrg-Api-Key`) **or** verified OIDC/JWT Bearer token |
+| `POST /internal/deliver` | Admin (`:8081`) only | Mounted only with `--cluster rendezvous`; constant-time `X-AutoOrg-Cluster-Secret` (`--cluster-secret` / `AORG_CLUSTER_SECRET`, decoupled from `ingress_hmac_secret`) |
+| `GET /openapi.json`, `GET /docs`, `GET /v1/orgs/{orgId}/openapi.json`, `GET /v1/orgs/{orgId}/docs`, `GET /v1/state*`, `GET /v1/memories/*`, `GET /v1/flights`, `GET /v1/approvals/pending`, `GET /ring`, `GET /ui`, `/api/bootstrap`, `/api/stream` | Admin (`:8081`) only | `admin_api_key` (`Authorization: Bearer <key>` or `X-AutoOrg-Api-Key`) **or** verified OIDC/JWT Bearer token |
 | `POST /v1/memories/{name}/curate`, `/api/dispatch`, `/api/memory/{name}/curate`, `/api/approvals/mode` | Admin (`:8081`) only | `X-AutoOrg-Signature` HMAC (`ingress_hmac_secret`) **or** verified OIDC/JWT Bearer token |
 
 ### Split public and internal/admin ports (`--admin-port`)
@@ -355,20 +409,37 @@ aorg-server --mode api \
 
 | Endpoint | Plane (with `--admin-port`) | Description |
 | :--- | :--- | :--- |
-| `GET /v1/orgs` | Admin (`:8081`) | List all registered orgs (`orgId`, `status`, `generation`, `specName`, `specVersion`, hashes) |
-| `POST /v1/orgs/{orgId}/deploy` | Admin (`:8081`) | Compile+verify `.aorg` (`{ "aorgSource": "..." }`) or seal `.orgir.json` (`{ "bundleJson": "..." }`) and mount with `{orgId}::` isolation |
-| `POST /v1/orgs/{orgId}/diff` | Admin (`:8081`) | Classify a candidate `.aorg` / bundle against the active version (`HOT_SWAP_SAFE`, `MIGRATION_SAFE`, `REDEPLOY_REQUIRED`) |
-| `POST /v1/orgs/{orgId}/upgrade` | Admin (`:8081`) | Zero-downtime live upgrade (`policy: "migrate_in_place"` or `"drain_in_flight"`), bumping `generation` and notifying peers |
+| `GET /openapi.json` / `GET /docs` | Admin (`:8081`) | Control-plane OpenAPI 3.1.0 JSON and interactive API docs |
+| `GET /v1/orgs/{orgId}/openapi.json` / `/docs` | Admin (`:8081`) | Per-org spec-aware OpenAPI 3.1.0 JSON (typed `.aorg` `msg` schemas) and interactive docs |
+| `GET /v1/orgs` | Admin (`:8081`) | List all registered orgs (`orgId`, `status`, `generation`, `orgName`, `orgVersion`, hashes) |
+| `GET /v1/orgs/{orgId}` | Admin (`:8081`) | Get a single org's current metadata and full deployment history |
+| `POST /v1/orgs/{orgId}/deploy` | Admin (`:8081`) | Compile+verify `.aorg` (`{ "aorgSource": "...", "bindingsToml": "..." }`) or seal `.orgir.json` (`{ "bundleJson": "..." }`) and mount with `{orgId}::` isolation |
+| `POST /v1/orgs/{orgId}/diff` | Admin (`:8081`) | Classify a candidate `.aorg` / bundle against the active version (`NO_SEMANTIC_CHANGE`, `HOT_SWAP_SAFE`, `MIGRATION_SAFE`, `REDEPLOY_REQUIRED`) |
+| `POST /v1/orgs/{orgId}/upgrade` | Admin (`:8081`) | Zero-downtime live upgrade (`policy: "migrate_in_place"` or `"drain_in_flight"`), bumping `generation` and notifying peers (`409` on incompatible contract) |
 | `POST /v1/orgs/{orgId}/pause` / `resume` | Admin (`:8081`) | Pause (`503` on ingress) or resume an org across the cluster |
 | `DELETE /v1/orgs/{orgId}` | Admin (`:8081`) | Unmount and remove an org from the registry |
-| `POST /v1/orgs/{orgId}/ingress/{target}/{msgType}` | Public (`:8080`) | Per-org external ingress with per-turn version fencing and `{orgId}::` Rendezvous forwarding |
+| `POST /v1/orgs/{orgId}/ingress/{target}/{msgType}` | Public (`:8080`) | Per-org external ingress with version fencing, 1 MiB body limit (`413`), anti-spoofing (`403`), and `{orgId}::` Rendezvous forwarding |
 | `POST /internal/orgs/{orgId}/deliver` | Admin (`:8081`) | Internal Rendezvous peer forwarding per org (`X-AutoOrg-Cluster-Secret`) |
 | `GET /v1/orgs/{orgId}/state` / `/state/{actor}/{key}` | Admin (`:8081`) | Inspect namespaced actor state for a single org |
 | `GET /v1/orgs/{orgId}/memories/{storeName}` & `POST .../curate` | Admin (`:8081`) | Inspect and curate quarantined memory entries for an org |
 | `GET /v1/orgs/{orgId}/flights` | Admin (`:8081`) | Per-org flight log |
-| `GET /v1/approvals/pending` | Admin (`:8081`) | Cross-org aggregated Approval Inbox across all mounted orgs |
+| `GET /v1/approvals/pending` / `GET /v1/orgs/{orgId}/approvals/pending` | Admin (`:8081`) | Cross-org aggregated or single-org Approval Inbox |
 | `POST /v1/orgs/{orgId}/approvals/{id}/decide` / `callback` | Public (`:8080`) | Role-verified (JWT or HMAC) human approval decision for a specific org |
-| `GET /ui` | Admin (`:8081`) | Multi-org control-plane dashboard with org selector, live status, and cross-org Approval Inbox |
+| `GET /ui` / `GET /api/orgs/{orgId}/topology` | Admin (`:8081`) | Multi-org control-plane dashboard and live per-org topology/state JSON |
+
+**Deploy & upgrade an org via REST (`--mode api`):**
+
+```bash
+# Deploy a .aorg spec as tenant "acme-support"
+curl -sS -X POST http://127.0.0.1:8081/v1/orgs/acme-support/deploy \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer $ADMIN_API_KEY" \
+  -d "$(jq -Rs '{ aorgSource: . }' examples/learning-curve/01-hello-actor.aorg)"
+
+# Fetch its dynamically generated, message-typed OpenAPI 3.1.0 spec
+curl -sS http://127.0.0.1:8081/v1/orgs/acme-support/openapi.json \
+  -H "Authorization: Bearer $ADMIN_API_KEY" | jq '.paths | keys'
+```
 
 ### Multi-org convergence & tenant isolation
 

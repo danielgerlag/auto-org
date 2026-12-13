@@ -8,7 +8,14 @@ from .actor_store import (
     create_actor_state_store,
 )
 from .backends import register_actor_store, register_memory_backend, register_thread_store
-from .bindings import OrgBindingsValidationError, extract_tunable_bounds, load_bindings, validate_bindings_config, validate_tunables
+from .bindings import (
+    OrgBindingsValidationError,
+    extract_tunable_bounds,
+    load_bindings,
+    resolve_model_provider,
+    validate_bindings_config,
+    validate_tunables,
+)
 from .budget import BudgetSnapshot, CorrelationBudgetTracker
 from .bundle import (
     OrgBundleIntegrityError,
@@ -125,6 +132,7 @@ __all__ = [
     "register_thread_store",
     "rendezvous_score",
     "resolve_compaction",
+    "resolve_model_provider",
     "simulate_world",
     "validate_bindings_config",
     "validate_tunables",

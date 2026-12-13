@@ -4,7 +4,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using AutoOrg.Core;
-using AutoOrg.Runtime.Foundry;
+using AutoOrg.Runtime;
 using Microsoft.Azure.Cosmos;
 
 namespace AutoOrg.Persistence.Cosmos;

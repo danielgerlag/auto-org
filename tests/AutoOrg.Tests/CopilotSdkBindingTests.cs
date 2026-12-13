@@ -4,6 +4,8 @@ using GitHub.Copilot;
 using GitHub.Copilot.Rpc;
 using Microsoft.Extensions.AI;
 using Xunit;
+using AutoOrg.Runtime;
+using AutoOrg.Runtime.Maf;
 
 namespace AutoOrg.Tests;
 
@@ -26,7 +28,7 @@ public sealed class CopilotSdkBindingTests
             """;
 
         var parsed = OrgBindingsLoader.Parse(toml);
-        Assert.Equal("", parsed.Endpoint);
+        Assert.Null(parsed.ProviderValue("foundry", "endpoint"));
         Assert.NotNull(parsed.Copilot);
         Assert.Equal("./workspace", parsed.Copilot!.WorkingDirectory);
         Assert.True(parsed.Copilot.UseLoggedInUser);
@@ -123,8 +125,7 @@ public sealed class CopilotSdkBindingTests
 
         // 2. Pure Copilot SDK OrgFabricEngine boots with NO Foundry endpoint!
         var bundle = OrgBundle.Build(spec, src);
-        var runtimeCfg = new FoundryRuntimeConfig(
-            Endpoint: "",
+        var runtimeCfg = new OrgRuntimeConfig(
             ModelTiers: new Dictionary<string, ModelTierBinding> { ["coder"] = tier },
             DecisionTiers: new Dictionary<string, DecisionTierBinding>());
         await using var engine = new OrgFabricEngine(bundle, ProofPolicy.UnsafeUnverified, runtimeCfg, [], new AutoApproveHumanHandler());

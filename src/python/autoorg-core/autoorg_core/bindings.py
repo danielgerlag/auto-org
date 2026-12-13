@@ -13,6 +13,21 @@ class OrgBindingsValidationError(ValueError):
     pass
 
 
+def resolve_model_provider(tier_cfg: dict[str, Any] | None) -> str:
+    """Which model vendor actually serves a tier.
+
+    An omitted ``provider`` is Foundry. ``provider = "deepagents"`` selects the
+    LangChain harness and uses ``backend_provider`` (also Foundry when omitted).
+    Every other provider name is used as written, so a Bedrock summarizer tier
+    does not inherit the calling agent's provider.
+    """
+    cfg = tier_cfg or {}
+    provider = str(cfg.get("provider") or "foundry").strip().lower() or "foundry"
+    if provider == "deepagents":
+        return str(cfg.get("backend_provider") or "foundry").strip().lower() or "foundry"
+    return provider
+
+
 _ENV_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
 

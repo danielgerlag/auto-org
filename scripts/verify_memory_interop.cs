@@ -3,7 +3,7 @@
 
 using System.Text.Json;
 using AutoOrg.Core;
-using AutoOrg.Runtime.Foundry;
+using AutoOrg.Runtime;
 using AutoOrg.Persistence.AzureStorage;
 using Azure;
 using Azure.Storage.Blobs;

@@ -76,7 +76,7 @@ Click any stage below to inspect the command, artifact, and execution path.
   </a>
   <a class="home-feature-card" href="/auto-org/runtimes">
     <h3>One bundle, five runtimes</h3>
-    <p>Run the exact same compiled OrgBundle (*.orgir.json) on Microsoft Foundry, Copilot SDK, Orleans, LangGraph, or Deep Agents via TOML bindings.</p>
+    <p>Run the exact same compiled OrgBundle (*.orgir.json) on Microsoft Foundry, Amazon Bedrock, Copilot SDK, Orleans, LangGraph, or Deep Agents via TOML bindings.</p>
     <span class="home-feature-link">Compare runtimes →</span>
   </a>
   <a class="home-feature-card" href="/auto-org/memory">

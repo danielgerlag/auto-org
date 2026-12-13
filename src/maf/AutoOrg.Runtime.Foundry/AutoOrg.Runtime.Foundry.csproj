@@ -4,6 +4,7 @@
     <ProjectReference Include="..\..\core\AutoOrg.Core\AutoOrg.Core.csproj" />
     <ProjectReference Include="..\..\core\AutoOrg.Runtime\AutoOrg.Runtime.csproj" />
     <ProjectReference Include="..\..\core\AutoOrg.Verify\AutoOrg.Verify.csproj" />
+    <ProjectReference Include="..\AutoOrg.Runtime.Maf\AutoOrg.Runtime.Maf.csproj" />
   </ItemGroup>
 
   <ItemGroup>
@@ -19,7 +20,7 @@
     <TargetFramework>net10.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
-    <Description>Microsoft Agent Framework, Microsoft Foundry, and GitHub Copilot SDK runtime for auto-org (.aorg) OrgBundles.</Description>
+    <Description>Microsoft Foundry and GitHub Copilot SDK model drivers for auto-org. Does not reference Amazon Bedrock.</Description>
   </PropertyGroup>
 
 </Project>

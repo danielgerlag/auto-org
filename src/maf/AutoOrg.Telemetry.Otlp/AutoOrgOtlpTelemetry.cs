@@ -1,5 +1,5 @@
 using AutoOrg.Core;
-using AutoOrg.Runtime.Foundry;
+using AutoOrg.Runtime;
 using OpenTelemetry;
 using OpenTelemetry.Exporter;
 using OpenTelemetry.Resources;

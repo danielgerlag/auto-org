@@ -193,7 +193,10 @@ actor OrderGate keyed_by(order_id: Id) {
 
 ```aorg
 actor EscalationWatch keyed_by(ticket_id: Id) {
-  state { closed: Bool = false nudges: Int = 0 }
+  state {
+    closed: Bool = false
+    nudges: Int = 0
+  }
 
   on o: TicketOpened from Gateway {
     schedule_timer soft_ping after 5m                 // ephemeral (in-memory)
