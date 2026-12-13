@@ -100,9 +100,18 @@ public sealed record HumanApprovalRequest(
     string ActorName,
     string RoleName,
     string BoundHash,
-    IReadOnlyDictionary<string, object?> ActorStateSnapshot);
+    IReadOnlyDictionary<string, object?> ActorStateSnapshot,
+    string ActorKey = "__singleton__",
+    string? KeyField = null);
 
-public sealed record HumanApprovalDecision(bool Approved, string PrincipalId, string Reason);
+public sealed record HumanApprovalDecision(bool Approved, string PrincipalId, string Reason)
+{
+    /// <summary>
+    /// The gate was recorded for a later signed decision. The actor stays parked;
+    /// this is not a rejection and does not inject <c>ApprovalGranted</c>.
+    /// </summary>
+    public bool Parked { get; init; }
+}
 
 public interface IHumanApprovalHandler
 {

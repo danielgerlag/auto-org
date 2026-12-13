@@ -35,10 +35,19 @@ public sealed record AutoOrgServerOptions
     public bool MockTools { get; init; }
     public string? ApprovalModeOverride { get; init; } = Environment.GetEnvironmentVariable("AORG_APPROVALS"); // "interactive" | "auto" | "deferred" | "webhook"
 
-    // Clustering / K8s / Azure Container Apps options (env-var friendly)
-    public string PodIp { get; init; } = Environment.GetEnvironmentVariable("POD_IP")
-        ?? Environment.GetEnvironmentVariable("CONTAINER_APP_REPLICA_NAME")
-        ?? "127.0.0.1";
+    // Clustering / K8s / Azure Container Apps / ECS options (env-var friendly).
+    // POD_IP is explicit. When it is unset, Program resolves ECS metadata or a routable NIC address.
+    public string PodIp { get; init; } = Environment.GetEnvironmentVariable("POD_IP") is { Length: > 0 } pod
+        ? pod.Trim()
+        : "127.0.0.1";
+    /// <summary>"config", "POD_IP", "ecs-metadata", "interface", or "loopback". Null until startup resolution.</summary>
+    public string? PodIpOrigin { get; init; } = Environment.GetEnvironmentVariable("POD_IP") is { Length: > 0 }
+        ? AdvertisedAddressResolver.PodIpSource
+        : null;
+    public bool Healthcheck { get; init; }
+    public string? HealthcheckUrl { get; init; } = Environment.GetEnvironmentVariable("AORG_HEALTHCHECK_URL");
+    public TimeSpan SseHeartbeatInterval { get; init; } = ParseHeartbeat(
+        Environment.GetEnvironmentVariable("AORG_SSE_HEARTBEAT_SEC"), "AORG_SSE_HEARTBEAT_SEC");
     public string PodName { get; init; } = Environment.GetEnvironmentVariable("POD_NAME")
         ?? Environment.GetEnvironmentVariable("CONTAINER_APP_REPLICA_NAME")
         ?? Environment.MachineName;
@@ -92,6 +101,8 @@ public sealed record AutoOrgServerOptions
             MockTools = string.Equals(Environment.GetEnvironmentVariable("AORG_MOCK_TOOLS"), "true", StringComparison.OrdinalIgnoreCase),
             OrleansUseLocalhost = string.Equals(Environment.GetEnvironmentVariable("AORG_ORLEANS_LOCALHOST"), "true", StringComparison.OrdinalIgnoreCase),
             ApprovalModeOverride = Environment.GetEnvironmentVariable("AORG_APPROVALS"),
+            SseHeartbeatInterval = ParseHeartbeat(Environment.GetEnvironmentVariable("AORG_SSE_HEARTBEAT_SEC"), "AORG_SSE_HEARTBEAT_SEC"),
+            HealthcheckUrl = Environment.GetEnvironmentVariable("AORG_HEALTHCHECK_URL"),
         };
 
         for (int i = 0; i < args.Length; i++)
@@ -155,7 +166,13 @@ public sealed record AutoOrgServerOptions
                     opts = opts with { HeadlessDnsHost = NextVal() };
                     break;
                 case "--pod-ip":
-                    opts = opts with { PodIp = NextVal() };
+                    opts = opts with { PodIp = NextVal(), PodIpOrigin = AdvertisedAddressResolver.ConfigSource };
+                    break;
+                case "--healthcheck":
+                    opts = opts with { Healthcheck = true };
+                    break;
+                case "--sse-heartbeat-sec":
+                    opts = opts with { SseHeartbeatInterval = ParseHeartbeat(NextVal(), "--sse-heartbeat-sec") };
                     break;
                 case "--orleans-localhost":
                     opts = opts with { OrleansUseLocalhost = true };
@@ -171,6 +188,14 @@ public sealed record AutoOrgServerOptions
             }
         }
         return opts;
+    }
+
+    private static TimeSpan ParseHeartbeat(string? raw, string source)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return TimeSpan.FromSeconds(15);
+        if (!int.TryParse(raw, out var seconds) || seconds < 0)
+            throw new ArgumentOutOfRangeException(source, $"Invalid SSE heartbeat '{raw}' for {source}. Expected seconds >= 0 (0 disables).");
+        return TimeSpan.FromSeconds(seconds);
     }
 
     private static int ValidatePort(string raw, string source)
@@ -216,6 +241,13 @@ public sealed record AutoOrgServerOptions
           --mock-tools                          Auto-stub unbound tools and extern fn for local dev/offline demos
           --approvals interactive|auto|deferred|webhook  Approval handling mode
           --headless-host <dns>                 K8s headless service DNS name for Rendezvous discovery
+          --pod-ip <addr>                       Advertised cluster address (overrides POD_IP and ECS/NIC discovery)
+          --sse-heartbeat-sec <seconds>         SSE comment heartbeat on /api/stream (default 15, 0 disables)
+          --healthcheck                         GET local /healthz and exit 0 if it returns 2xx, else 1
           --orleans-localhost                   Use localhost Orleans clustering + in-memory AutoOrgStore (dev/test)
+
+        Environment:
+          AORG_SSE_HEARTBEAT_SEC, AORG_HEALTHCHECK_URL
+          POD_IP, then ECS_CONTAINER_METADATA_URI_V4, then the first routable IPv4
         """;
 }

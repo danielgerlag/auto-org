@@ -19,6 +19,7 @@ import subprocess
 import time
 from typing import Any
 from urllib.error import HTTPError
+from urllib.parse import quote
 from urllib.request import Request, urlopen
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -126,14 +127,37 @@ def send_order(base_url: str, order_id: str, amount: int, out_of_order: bool, or
     return [r1.get("ingressPod", ""), r2.get("ingressPod", "")]
 
 
-def approve_order(base_url: str, order_id: str, org_id: str | None = None) -> str:
+def approve_order(base_url: str, order_id: str, org_id: str | None = None, admin_base: str | None = None) -> str:
+    """Approve a parked FinanceLead gate via the signed approvals endpoint.
+
+    `ApprovalGranted` is rejected on `/v1/ingress`. Deferred mode records the gate in
+    `GET /v1/approvals/pending` (admin auth) and accepts `POST /v1/approvals/{id}/decide`.
+    """
     prefix = f"/v1/orgs/{org_id}" if org_id else "/v1"
-    tag = f"{org_id}-" if org_id else ""
-    r = must_json(
-        f"{base_url}{prefix}/ingress/PaymentActor/ApprovalGranted",
-        {"correlationId": order_id, "sender": "FinanceLead", "envelopeId": f"env-{tag}approve-{order_id}", "payload": {"order_id": order_id, "role": "FinanceLead", "payload_hash": order_id}},
+    admin = admin_base or base_url
+    deadline = time.time() + 20
+    match: dict[str, Any] | None = None
+    while time.time() < deadline:
+        code, data = http_json(f"{admin}{prefix}/approvals/pending", admin=True)
+        if code == 200:
+            match = next(
+                (
+                    p for p in (data.get("pending") or [])
+                    if p.get("correlationId") == order_id and p.get("actorName") == "PaymentActor"
+                ),
+                None,
+            )
+            if match:
+                break
+        time.sleep(0.4)
+    if match is None:
+        raise AssertionError(f"No parked FinanceLead approval for {order_id}")
+    req_id = quote(str(match["requestId"]), safe="")
+    decided = must_json(
+        f"{base_url}{prefix}/approvals/{req_id}/decide",
+        {"approved": True, "principal": "finance-lead@scale-test", "reason": "scale-test approval"},
     )
-    return r.get("ingressPod", "")
+    return decided.get("ingressPod", "")
 
 
 def wait_for_metrics(base_url: str, expected_orders: int, expected_rev: int, org_id: str | None = None, timeout_s: float = 45.0) -> dict[str, Any]:

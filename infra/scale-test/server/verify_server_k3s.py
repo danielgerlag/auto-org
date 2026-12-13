@@ -22,6 +22,7 @@ import sys
 import time
 from typing import Any
 from urllib.error import HTTPError
+from urllib.parse import quote
 from urllib.request import Request, urlopen
 
 NS = "autoorg-server-scale"
@@ -156,14 +157,37 @@ def send_order(pub_base: str, order_id: str, amount: int, out_of_order: bool, or
     return pods
 
 
-def approve_order(pub_base: str, order_id: str, org_id: str | None = None) -> str:
+def approve_order(pub_base: str, order_id: str, org_id: str | None = None, admin_base: str | None = None) -> str:
+    """Approve a parked FinanceLead gate via the signed approvals endpoint.
+
+    Listing is admin-port (`GET /v1/approvals/pending`). The decision is public
+    (`POST /v1/approvals/{id}/decide`). `ApprovalGranted` on `/v1/ingress` is rejected.
+    """
     prefix = f"/v1/orgs/{org_id}" if org_id else "/v1"
-    tag = f"{org_id}-" if org_id else ""
-    r = must_json(
-        f"{pub_base}{prefix}/ingress/PaymentActor/ApprovalGranted",
-        {"correlationId": order_id, "sender": "FinanceLead", "envelopeId": f"env-{tag}approve-{order_id}", "payload": {"order_id": order_id, "role": "FinanceLead", "payload_hash": order_id}},
+    admin = admin_base or pub_base
+    deadline = time.time() + 20
+    match: dict[str, Any] | None = None
+    while time.time() < deadline:
+        code, data = http_json(f"{admin}{prefix}/approvals/pending", admin=True)
+        if code == 200:
+            match = next(
+                (
+                    p for p in (data.get("pending") or [])
+                    if p.get("correlationId") == order_id and p.get("actorName") == "PaymentActor"
+                ),
+                None,
+            )
+            if match:
+                break
+        time.sleep(0.4)
+    if match is None:
+        raise AssertionError(f"No parked FinanceLead approval for {order_id}")
+    req_id = quote(str(match["requestId"]), safe="")
+    decided = must_json(
+        f"{pub_base}{prefix}/approvals/{req_id}/decide",
+        {"approved": True, "principal": "finance-lead@scale-test", "reason": "scale-test approval"},
     )
-    return r.get("ingressPod", "")
+    return decided.get("ingressPod", "")
 
 
 def wait_for_metrics(admin_url: str, expected_orders: int, expected_rev: int, org_id: str | None = None, timeout_s: float = 35.0) -> dict[str, Any]:
@@ -186,7 +210,7 @@ def run_appliance_test(pub_url: str, admin_url: str, sink_url: str) -> None:
     print(" k3s TEST 1: aorg-server --mode appliance (3 -> 5 -> 2+SIGKILL -> 3)")
     print("==================================================================")
     must_json(f"{sink_url}/reset", {})
-    psql("aorg_appliance", "TRUNCATE autoorg_actors, autoorg_audit_log RESTART IDENTITY;")
+    psql("aorg_appliance", "TRUNCATE autoorg_actors, autoorg_audit_log, autoorg_pending_approvals RESTART IDENTITY;")
 
     # Verify --admin-port isolation on public port :8080!
     c_pub, _ = http_json(f"{pub_url}/v1/state")
@@ -212,7 +236,7 @@ def run_appliance_test(pub_url: str, admin_url: str, sink_url: str) -> None:
     # Phase 2: Scale UP 3 -> 5 while 8 orders are parked
     scale_deploy("aorg-appliance", 5, admin_url)
     with ThreadPoolExecutor(max_workers=8) as pool:
-        for f in [pool.submit(approve_order, pub_url, oid) for oid in p1_parked]:
+        for f in [pool.submit(approve_order, pub_url, oid, None, admin_url) for oid in p1_parked]:
             f.result()
     p2 = [(f"ORD-P2-{i:02d}", 750 if i % 3 == 0 else 200, i % 2 == 0) for i in range(1, 21)]
     p2_parked = [oid for oid, amt, _ in p2 if amt > 500]  # 6 parked
@@ -226,7 +250,7 @@ def run_appliance_test(pub_url: str, admin_url: str, sink_url: str) -> None:
     # Phase 3: Scale DOWN 5 -> 2 + live SIGKILL pod kill while orders fly!
     scale_deploy("aorg-appliance", 2, admin_url)
     with ThreadPoolExecutor(max_workers=6) as pool:
-        for f in [pool.submit(approve_order, pub_url, oid) for oid in p2_parked]:
+        for f in [pool.submit(approve_order, pub_url, oid, None, admin_url) for oid in p2_parked]:
             f.result()
     p3 = [(f"ORD-P3-{i:02d}", 750 if i % 3 == 0 else 200, i % 2 == 0) for i in range(1, 13)]
     p3_parked = [oid for oid, amt, _ in p3 if amt > 500]  # 4 parked
@@ -248,7 +272,7 @@ def run_appliance_test(pub_url: str, admin_url: str, sink_url: str) -> None:
         for f in [pool.submit(send_order, pub_url, oid, amt, ooo) for oid, amt, ooo in p3[6:]]:
             f.result()
     with ThreadPoolExecutor(max_workers=4) as pool:
-        for f in [pool.submit(approve_order, pub_url, oid) for oid in p3_parked]:
+        for f in [pool.submit(approve_order, pub_url, oid, None, admin_url) for oid in p3_parked]:
             f.result()
 
     # Phase 4: Scale back 2 -> 3 + replay Phase 1 duplicates!
@@ -256,7 +280,7 @@ def run_appliance_test(pub_url: str, admin_url: str, sink_url: str) -> None:
     for oid, amt, _ in p1[:6]:
         must_json(f"{pub_url}/v1/ingress/OrderIntakeActor/OrderPlaced", {"correlationId": oid, "sender": "Gateway", "envelopeId": f"env-place-{oid}", "payload": {"order_id": oid, "amount_usd": amt, "qty": 2}})
     for oid in p1_parked[:4]:
-        approve_order(pub_url, oid)
+        approve_order(pub_url, oid, admin_base=admin_url)
 
     # Final totals: 56 orders (38 * $200 = $7600 + 18 * $750 = $13500? Wait: 24(8 hv,16 lv) + 20(6 hv,14 lv) + 12(4 hv,8 lv) = 38 lv($7600) + 18 hv($13500) = $21,100? Wait check:
     # 1..24: multiples of 3 = 8 (3,6,9,12,15,18,21,24) -> 8*750=6000, 16*200=3200 => 9200

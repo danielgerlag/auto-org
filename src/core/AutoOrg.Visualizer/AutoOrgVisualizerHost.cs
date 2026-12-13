@@ -29,7 +29,8 @@ public sealed record VisualizerOptions(
     Func<string>? GetRawAorgSource = null,
     Func<HttpContext, string, bool>? AuthorizeWrite = null,
     SignedApprovalVerifier? ApprovalVerifier = null,
-    Func<HttpContext, bool>? AuthorizeRead = null);
+    Func<HttpContext, bool>? AuthorizeRead = null,
+    TimeSpan? SseHeartbeatInterval = null);
 
 public static class AutoOrgVisualizerHost
 {
@@ -125,6 +126,7 @@ public static class AutoOrgVisualizerHost
             ctx.Response.Headers.ContentType = "text/event-stream";
             ctx.Response.Headers.CacheControl = "no-cache";
             ctx.Response.Headers.Connection = "keep-alive";
+            ctx.Response.Headers["X-Accel-Buffering"] = "no";
 
             var id = Guid.NewGuid();
             var ch = Channel.CreateBounded<string>(new BoundedChannelOptions(256)
@@ -135,22 +137,54 @@ public static class AutoOrgVisualizerHost
             sseSubscribers[id] = ch;
             using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ctx.RequestAborted, stoppingToken);
             var ct = linkedCts.Token;
+            var heartbeat = options.SseHeartbeatInterval ?? TimeSpan.FromSeconds(15);
+            var writeGate = new SemaphoreSlim(1, 1);
+
+            async Task WriteFrameAsync(string frame, CancellationToken writeCt)
+            {
+                await writeGate.WaitAsync(writeCt).ConfigureAwait(false);
+                try
+                {
+                    await ctx.Response.WriteAsync(frame, writeCt).ConfigureAwait(false);
+                    await ctx.Response.Body.FlushAsync(writeCt).ConfigureAwait(false);
+                }
+                finally
+                {
+                    writeGate.Release();
+                }
+            }
 
             try
             {
-                await ctx.Response.WriteAsync($"data: {{\"eventType\":\"connected\",\"payload\":{{\"subscriberId\":\"{id}\"}}}}\n\n", ct);
-                await ctx.Response.Body.FlushAsync(ct);
+                await WriteFrameAsync($"data: {{\"eventType\":\"connected\",\"payload\":{{\"subscriberId\":\"{id}\"}}}}\n\n", ct);
 
-                await foreach (var msg in ch.Reader.ReadAllAsync(ct))
+                using var pumpCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                var pump = heartbeat > TimeSpan.Zero
+                    ? Task.Run(async () =>
+                    {
+                        using var timer = new PeriodicTimer(heartbeat);
+                        while (await timer.WaitForNextTickAsync(pumpCts.Token).ConfigureAwait(false))
+                            await WriteFrameAsync(": ping\n\n", pumpCts.Token).ConfigureAwait(false);
+                    }, pumpCts.Token)
+                    : Task.CompletedTask;
+
+                try
                 {
-                    await ctx.Response.WriteAsync($"data: {msg}\n\n", ct);
-                    await ctx.Response.Body.FlushAsync(ct);
+                    await foreach (var msg in ch.Reader.ReadAllAsync(ct))
+                        await WriteFrameAsync($"data: {msg}\n\n", ct);
+                }
+                finally
+                {
+                    pumpCts.Cancel();
+                    try { await pump.ConfigureAwait(false); }
+                    catch (OperationCanceledException) { }
                 }
             }
             catch (OperationCanceledException) { }
             finally
             {
                 sseSubscribers.TryRemove(id, out _);
+                writeGate.Dispose();
             }
         });
 
