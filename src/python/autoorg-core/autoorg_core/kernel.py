@@ -320,7 +320,9 @@ class TurnSession:
         self.env = env
         self.committed = committed
         self.is_duplicate = env.envelope_id in committed.processed_envelope_ids
+        self.is_reentrant = bool(actor.get("isReentrant") or handler.get("isReentrant"))
         self.draft = committed if self.is_duplicate else committed.clone()
+        self._written_fields: set[str] = set()
         self.locals: dict[str, Any] = {}
         self.outbox: list[dict[str, Any]] = []
         self.decisions_evaluated: list[dict[str, Any]] = []
@@ -331,6 +333,22 @@ class TurnSession:
         self.pending_extern: tuple[dict[str, Any], dict[str, Any]] | None = None
         self.outbox_seq = 0
         self.terminal: dict[str, Any] | None = None
+
+    def rebase_state(self, fresh_committed: ActorInstanceState) -> None:
+        """Re-anchors a suspended reentrant turn onto the latest committed state without
+        clobbering interleaved turns' field writes, processed_envelope_ids, or stashed_envelopes."""
+        prev_draft_fields = self.draft.fields
+        self.committed = fresh_committed
+        if self.env.envelope_id in fresh_committed.processed_envelope_ids:
+            self.is_duplicate = True
+            self.draft = fresh_committed
+            self.frames.clear()
+            return
+        rebased = fresh_committed.clone()
+        for fname in self._written_fields:
+            if fname in prev_draft_fields:
+                rebased.fields[fname] = copy.deepcopy(prev_draft_fields[fname])
+        self.draft = rebased
 
     def _eval_env(self) -> dict[str, Any]:
         e = dict(self.draft.fields)
@@ -375,6 +393,7 @@ class TurnSession:
                     val = eval_expr(stmt["value"], ev, self.kernel.tunable_overrides)
                     tgt = stmt["targetField"]
                     if tgt in self.draft.fields:
+                        self._written_fields.add(tgt)
                         if stmt.get("setAdd") and isinstance(self.draft.fields[tgt], set):
                             self.draft.fields[tgt].add(str(val))
                         else:

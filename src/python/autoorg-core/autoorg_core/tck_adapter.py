@@ -74,6 +74,14 @@ def _format_outbox_item(ob: dict[str, Any]) -> dict[str, Any]:
         return {"kind": k, "memory": ob["memory"], "entry": ob["entry"]}
     if k == "escalate":
         return {"kind": k, "role": ob["role"], "reason": ob["reason"]}
+    if k == "schedule_timer":
+        return {"kind": k, "timerName": ob["timer_name"], "afterDuration": ob["after_duration"], "everyDuration": ob.get("every_duration")}
+    if k == "cancel_timer":
+        return {"kind": k, "timerName": ob["timer_name"]}
+    if k == "schedule_reminder":
+        return {"kind": k, "reminderName": ob["reminder_name"], "afterDuration": ob["after_duration"], "everyDuration": ob.get("every_duration")}
+    if k == "cancel_reminder":
+        return {"kind": k, "reminderName": ob["reminder_name"]}
     return ob
 
 
@@ -88,7 +96,7 @@ def handle_tck_request(
         return {
             "runtime": runtime_name,
             "protocolVersion": "1.0",
-            "capabilities": ["bundle", "kernel", "hot_swap", "crash_recovery", "memory", "bindings", "crypto", "shadow", "topology"],
+            "capabilities": ["bundle", "kernel", "hot_swap", "crash_recovery", "memory", "bindings", "crypto", "shadow", "topology", "budget", "migration", "actor_features"],
         }
 
     if op == "verify_bundle":
@@ -387,6 +395,150 @@ def handle_tck_request(
                     "oldKeyRetainedV1Schema": "settled_amount" in st1 and "migrated_amount" not in st1,
                     "newKeyUsedV2Schema": int(st2.get("migrated_amount", -1)) == 450,
                 }
+
+    if op == "actor_features_test":
+        if engine_factory is None:
+            raise RuntimeError("actor_features_test requires an engine_factory")
+        import threading
+        import time
+        from .actor_store import create_actor_state_store
+
+        bundle = p["bundle"]
+        bpath = Path(p["bindingsPath"])
+        cfg = load_bindings(bpath)
+        inner_store = create_actor_state_store(cfg.get("actors") or {}, base_dir=bpath.parent)
+        written_actors: set[str] = set()
+
+        class _SpyStore:
+            is_distributed = getattr(inner_store, "is_distributed", False)
+            capabilities = getattr(inner_store, "capabilities", {})
+            def acquire_distributed_lock(self, actor_name: str, key: str):
+                return inner_store.acquire_distributed_lock(actor_name, key)
+            def load_all(self, *args, **kwargs):
+                return inner_store.load_all(*args, **kwargs)
+            def load_one(self, *args, **kwargs):
+                return inner_store.load_one(*args, **kwargs)
+            def commit(self, actor_name: str, *args, **kwargs):
+                written_actors.add(actor_name)
+                return inner_store.commit(actor_name, *args, **kwargs)
+            def save_state(self, actor_name: str, *args, **kwargs):
+                written_actors.add(actor_name)
+                return inner_store.save_state(actor_name, *args, **kwargs)
+            def acknowledge(self, actor_name: str, *args, **kwargs):
+                written_actors.add(actor_name)
+                return inner_store.acknowledge(actor_name, *args, **kwargs)
+            def load_stale_pending_outboxes(self, *args, **kwargs):
+                return inner_store.load_stale_pending_outboxes(*args, **kwargs)
+
+        slow_started = threading.Event()
+        release_slow = threading.Event()
+        completion_order: list[str] = []
+        order_lock = threading.Lock()
+
+        def slow_api(op_name: str, ctx: dict[str, Any], args: dict[str, Any]) -> str:
+            tag = str(args.get("tag", ""))
+            if tag == "slow":
+                slow_started.set()
+                release_slow.wait(timeout=5.0)
+            with order_lock:
+                completion_order.append(tag)
+            return f"ok:{tag}"
+
+        stateless_val = -1
+        timer_hits = 0
+        reentrant_completed = -1
+        reentrant_dedup = False
+
+        with engine_factory(
+            bundle,
+            bpath,
+            tools={"SlowApi": slow_api},
+            actor_store=_SpyStore(),
+        ) as eng:
+            # 1. Stateless actor: output without persisting state
+            eng.submit_external("E1", "Client", "StatelessEcho", "EchoReq", {"req_id": "E1", "raw_val": 40}, envelope_id="env-echo-1")
+            outs = eng.get_external_outputs("E1")
+            if outs:
+                first_out = outs[0]
+                out_payload = first_out.get("payload", {}) if isinstance(first_out, dict) else getattr(first_out, "payload", {})
+                stateless_val = int(out_payload.get("final_val", -1))
+
+            # 2. Reentrant actor interleaving + RebaseState + processed_envelope_ids preservation
+            slow_exc: list[BaseException] = []
+            def _run_slow() -> None:
+                try:
+                    eng.submit_external("W1-slow", "Client", "ConcurrentAcc", "CheckWork", {"work_id": "W1", "tag": "slow"}, envelope_id="env-w-slow")
+                except BaseException as exc:
+                    slow_exc.append(exc)
+
+            t_slow = threading.Thread(target=_run_slow, daemon=True)
+            t_slow.start()
+            slow_started.wait(timeout=5.0)
+            eng.submit_external("W1-fast", "Client", "ConcurrentAcc", "CheckWork", {"work_id": "W1", "tag": "fast"}, envelope_id="env-w-fast")
+            release_slow.set()
+            t_slow.join(timeout=5.0)
+            if slow_exc:
+                raise slow_exc[0]
+
+            w1 = eng.get_actor_state("ConcurrentAcc", "W1") or {}
+            reentrant_completed = int(w1.get("completed", -1))
+            eng.submit_external("W1-fast", "Client", "ConcurrentAcc", "CheckWork", {"work_id": "W1", "tag": "fast"}, envelope_id="env-w-fast")
+            w1_after = eng.get_actor_state("ConcurrentAcc", "W1") or {}
+            reentrant_dedup = int(w1_after.get("completed", -1)) == 2
+
+            # 3. Timer fires on TK1; cancelled on TK2
+            eng.submit_external("TK1", "Client", "WatchActor", "OpenTicket", {"ticket_id": "TK1"}, envelope_id="env-tk1-open")
+            eng.submit_external("TK2", "Client", "WatchActor", "OpenTicket", {"ticket_id": "TK2"}, envelope_id="env-tk2-open")
+            eng.submit_external("TK2", "Client", "WatchActor", "CloseTicket", {"ticket_id": "TK2"}, envelope_id="env-tk2-close")
+
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                st = eng.get_actor_state("WatchActor", "TK1") or {}
+                if int(st.get("timer_hits", 0)) >= 1:
+                    break
+                time.sleep(0.025)
+            timer_hits = int((eng.get_actor_state("WatchActor", "TK1") or {}).get("timer_hits", 0))
+
+            # Schedule durable reminder on TK3, then close engine before it fires
+            eng.submit_external("TK3", "Client", "WatchActor", "OpenTicket", {"ticket_id": "TK3"}, envelope_id="env-tk3-open")
+
+        # 4. Restart engine against same json_dir -> TK3 reminder survives & fires, then re-schedules cleanly!
+        restarted_rem_hits = 0
+        rescheduled_rem_hits = 0
+        cancelled_timer_hits = 0
+        cancelled_rem_hits = 0
+        with engine_factory(bundle, bpath, tools={"SlowApi": slow_api}) as restarted:
+            deadline2 = time.monotonic() + 5.0
+            while time.monotonic() < deadline2:
+                st3 = restarted.get_actor_state("WatchActor", "TK3") or {}
+                if int(st3.get("reminder_hits", 0)) >= 1:
+                    break
+                time.sleep(0.025)
+            restarted_rem_hits = int((restarted.get_actor_state("WatchActor", "TK3") or {}).get("reminder_hits", 0))
+            cancelled_timer_hits = int((restarted.get_actor_state("WatchActor", "TK2") or {}).get("timer_hits", 0))
+            cancelled_rem_hits = int((restarted.get_actor_state("WatchActor", "TK2") or {}).get("reminder_hits", 0))
+
+            restarted.submit_external("TK3-reopen", "Client", "WatchActor", "OpenTicket", {"ticket_id": "TK3"}, envelope_id="env-tk3-reopen")
+            deadline3 = time.monotonic() + 5.0
+            while time.monotonic() < deadline3:
+                st3 = restarted.get_actor_state("WatchActor", "TK3") or {}
+                if int(st3.get("reminder_hits", 0)) >= 2:
+                    break
+                time.sleep(0.025)
+            rescheduled_rem_hits = int((restarted.get_actor_state("WatchActor", "TK3") or {}).get("reminder_hits", 0))
+
+        return {
+            "statelessPersisted": "StatelessEcho" in written_actors,
+            "statelessOutputVal": stateless_val,
+            "reentrantCompletionOrder": list(completion_order),
+            "reentrantCompleted": reentrant_completed,
+            "reentrantDedupPreserved": reentrant_dedup,
+            "timerHits": timer_hits,
+            "cancelledTimerHits": cancelled_timer_hits,
+            "restartedReminderHits": restarted_rem_hits,
+            "cancelledReminderHits": cancelled_rem_hits,
+            "rescheduledReminderHits": rescheduled_rem_hits,
+        }
 
     raise ValueError(f"Unsupported TCK op '{op}'")
 

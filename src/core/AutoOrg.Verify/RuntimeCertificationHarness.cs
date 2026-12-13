@@ -208,11 +208,67 @@ public sealed class StdioRuntimeTckAdapter : IRuntimeTckAdapter
 }
 
 /// <summary>
-/// Language-agnostic 9-suite Runtime Certification Harness (TCK) verifying any runtime target
+/// Language-agnostic 11-suite Runtime Certification Harness (TCK) verifying any runtime target
 /// against `docs/runtime-target-spec.md`.
 /// </summary>
 public static class RuntimeCertificationHarness
 {
+    private const string TckActorFeaturesSpec = """
+        org TckActorFeaturesOrg version "1.0.0" {
+          msg EchoReq(req_id: Id, raw_val: Int)
+          msg EchoRes(req_id: Id, final_val: Int)
+          msg CheckWork(work_id: Id, tag: Str)
+          msg OpenTicket(ticket_id: Id)
+          msg CloseTicket(ticket_id: Id)
+
+          tool SlowApi {
+            effect: read_only
+            op inspect(work_id: Id, tag: Str) -> Str
+          }
+
+          stateless actor StatelessEcho {
+            on r: EchoReq from Client {
+              emit EchoRes(r.req_id, r.raw_val + 5) -> External
+            }
+          }
+
+          reentrant actor ConcurrentAcc keyed_by(work_id: Id) {
+            state { completed: Int = 0 }
+            on w: CheckWork from Client {
+              let res = call SlowApi.inspect(w.work_id, w.tag)
+              completed = completed + 1
+            }
+          }
+
+          actor WatchActor keyed_by(ticket_id: Id) {
+            state {
+              timer_hits: Int = 0
+              reminder_hits: Int = 0
+            }
+            on o: OpenTicket from Client {
+              schedule_timer fast_tick after 60ms
+              schedule_reminder sla_rem after 80ms
+            }
+            on c: CloseTicket from Client {
+              cancel_timer fast_tick
+              cancel_reminder sla_rem
+            }
+            on timer fast_tick {
+              timer_hits = timer_hits + 1
+            }
+            on reminder sla_rem {
+              reminder_hits = reminder_hits + 1
+            }
+          }
+
+          verify FeaturesProof {
+            bounds { Id: {"T1"} raw_val: {40} tag: {"ok"} inspect: {"OK"} MaxMailboxes: {4} MaxAgentSteps: {1} }
+            world_emit Client : OpenTicket -> WatchActor
+            invariant NonNegHits: always forall w in WatchActor: w.timer_hits >= 0 && w.reminder_hits >= 0
+          }
+        }
+        """;
+
     private const string TckSpecV1 = """
         org TckCertOrg version "1.0.0" {
           msg WorkItem(req_id: Id, amount: Int, score: Float, flags: Str)
@@ -373,6 +429,8 @@ public static class RuntimeCertificationHarness
                 suites.Add(await RunSuite9TopologyAsync(adapter, bundleV1, ct).ConfigureAwait(false));
             if (ShouldRun(10, "budget-migration"))
                 suites.Add(await RunSuite10BudgetAndMigrationAsync(adapter, bundleV1, tmpDir, ct).ConfigureAwait(false));
+            if (ShouldRun(11, "actor-features"))
+                suites.Add(await RunSuite11ActorFeaturesAsync(adapter, tmpDir, ct).ConfigureAwait(false));
 
             sw.Stop();
             int total = suites.Sum(s => s.Checks.Count);
@@ -1063,5 +1121,117 @@ public static class RuntimeCertificationHarness
             drainOk, drainOk ? "oldKey=v1, newKey=v2" : $"{rDrain.ErrorMessage} {rDrain.Result}"));
 
         return new(10, "budget-migration", "Enterprise Budgets & Zero-Downtime State Migration", checks.All(c => c.Passed), checks);
+    }
+
+    private static async Task<CertificationSuiteResult> RunSuite11ActorFeaturesAsync(
+        IRuntimeTckAdapter adapter, string tmpDir, CancellationToken ct)
+    {
+        var checks = new List<CertificationCheckResult>();
+        var fSpec = AorgParser.Parse(TckActorFeaturesSpec);
+        var fBundle = OrgBundle.Build(fSpec, TckActorFeaturesSpec,
+            new ProofAttestation("dev_bfs", true, 12, 16, ["NonNegHits"], "TCK"));
+
+        // 11.1 Kernel emits schedule_timer, schedule_reminder, cancel_timer, cancel_reminder outbox intents
+        var rOpen = await adapter.InvokeAsync("step_turn", new JsonObject
+        {
+            ["bundle"] = ParseBundleObj(fBundle),
+            ["actorName"] = "WatchActor",
+            ["key"] = "TK1",
+            ["envelope"] = new JsonObject
+            {
+                ["envelopeId"] = "env-tck-open",
+                ["correlationId"] = "TK1",
+                ["sender"] = "Client",
+                ["target"] = "WatchActor",
+                ["msgType"] = "OpenTicket",
+                ["payload"] = new JsonObject { ["ticket_id"] = "TK1" }
+            }
+        }, ct);
+        var openOutbox = rOpen.Result?["outbox"]?.AsArray();
+        bool hasSchedTimer = openOutbox?.Any(x => x?["kind"]?.GetValue<string>() == "schedule_timer" && x?["timerName"]?.GetValue<string>() == "fast_tick") ?? false;
+        bool hasSchedRem = openOutbox?.Any(x => x?["kind"]?.GetValue<string>() == "schedule_reminder" && x?["reminderName"]?.GetValue<string>() == "sla_rem") ?? false;
+
+        var rClose = await adapter.InvokeAsync("step_turn", new JsonObject
+        {
+            ["bundle"] = ParseBundleObj(fBundle),
+            ["actorName"] = "WatchActor",
+            ["key"] = "TK1",
+            ["envelope"] = new JsonObject
+            {
+                ["envelopeId"] = "env-tck-close",
+                ["correlationId"] = "TK1",
+                ["sender"] = "Client",
+                ["target"] = "WatchActor",
+                ["msgType"] = "CloseTicket",
+                ["payload"] = new JsonObject { ["ticket_id"] = "TK1" }
+            }
+        }, ct);
+        var closeOutbox = rClose.Result?["outbox"]?.AsArray();
+        bool hasCancelTimer = closeOutbox?.Any(x => x?["kind"]?.GetValue<string>() == "cancel_timer" && x?["timerName"]?.GetValue<string>() == "fast_tick") ?? false;
+        bool hasCancelRem = closeOutbox?.Any(x => x?["kind"]?.GetValue<string>() == "cancel_reminder" && x?["reminderName"]?.GetValue<string>() == "sla_rem") ?? false;
+        bool outboxOk = rOpen.Ok && rClose.Ok && hasSchedTimer && hasSchedRem && hasCancelTimer && hasCancelRem;
+        checks.Add(new("11.1", "Kernel emits schedule/cancel timer & reminder outbox intents", outboxOk,
+            outboxOk ? "schedule_timer, schedule_reminder, cancel_timer, cancel_reminder verified" : $"open={rOpen.Result} close={rClose.Result}"));
+
+        // 11.2-11.5 End-to-end runtime execution of stateless, reentrant (+RebaseState), timers, and durable reminders across restart
+        var actorsDir = Path.Combine(tmpDir, "actor-features-data");
+        Directory.CreateDirectory(actorsDir);
+        var featBindings = Path.Combine(tmpDir, "actor-features.toml");
+        File.WriteAllText(featBindings, $"[actors]\nbackend = \"json_dir\"\npath = \"{actorsDir.Replace("\\", "/")}\"\n");
+
+        var rFeat = await adapter.InvokeAsync("actor_features_test", new JsonObject
+        {
+            ["bundle"] = ParseBundleObj(fBundle),
+            ["bindingsPath"] = featBindings
+        }, ct);
+
+        bool statelessOk = rFeat.Ok
+            && !(rFeat.Result?["statelessPersisted"]?.GetValue<bool>() ?? true)
+            && (rFeat.Result?["statelessOutputVal"]?.GetValue<int>() ?? -1) == 45;
+        checks.Add(new("11.2", "Stateless actor executes lock-free without persisting actor state", statelessOk,
+            statelessOk ? "output=45, persisted=false" : $"{rFeat.ErrorMessage} {rFeat.Result}"));
+
+        var orderArr = rFeat.Result?["reentrantCompletionOrder"]?.AsArray()?.Select(x => x?.GetValue<string>()).ToList() ?? [];
+        bool reentrantOk = rFeat.Ok
+            && orderArr.SequenceEqual(["fast", "slow"])
+            && (rFeat.Result?["reentrantCompleted"]?.GetValue<int>() ?? -1) == 2
+            && (rFeat.Result?["reentrantDedupPreserved"]?.GetValue<bool>() ?? false);
+        checks.Add(new("11.3", "Reentrant actor interleaves turns and rebases state + processedEnvelopeIds", reentrantOk,
+            reentrantOk ? "order=[fast,slow], completed=2, dedup=preserved" : $"{rFeat.ErrorMessage} {rFeat.Result}"));
+
+        bool timerOk = rFeat.Ok
+            && (rFeat.Result?["timerHits"]?.GetValue<int>() ?? 0) >= 1
+            && (rFeat.Result?["cancelledTimerHits"]?.GetValue<int>() ?? -1) == 0;
+        checks.Add(new("11.4", "Ephemeral timer fires on schedule and honors cancel_timer", timerOk,
+            timerOk ? $"hits={rFeat.Result?["timerHits"]}, cancelled=0" : $"{rFeat.ErrorMessage} {rFeat.Result}"));
+
+        bool reminderOk = rFeat.Ok
+            && (rFeat.Result?["restartedReminderHits"]?.GetValue<int>() ?? 0) >= 1
+            && (rFeat.Result?["cancelledReminderHits"]?.GetValue<int>() ?? -1) == 0
+            && (rFeat.Result?["rescheduledReminderHits"]?.GetValue<int>() ?? 0) >= 2;
+        checks.Add(new("11.5", "Durable reminder survives engine restart, honors cancel_reminder, and re-schedules without dedup collision", reminderOk,
+            reminderOk ? $"afterRestart={rFeat.Result?["restartedReminderHits"]}, rescheduled={rFeat.Result?["rescheduledReminderHits"]}, cancelled=0" : $"{rFeat.ErrorMessage} {rFeat.Result}"));
+
+        // 11.6 System-sender anti-spoofing: non-system sender targeting __timer__ / __reminder__ handler must be denied
+        var rSpoof = await adapter.InvokeAsync("step_turn", new JsonObject
+        {
+            ["bundle"] = ParseBundleObj(fBundle),
+            ["actorName"] = "WatchActor",
+            ["key"] = "TK1",
+            ["envelope"] = new JsonObject
+            {
+                ["envelopeId"] = "env-spoof-rem",
+                ["correlationId"] = "TK1",
+                ["sender"] = "Attacker",
+                ["target"] = "WatchActor",
+                ["msgType"] = OrgStepKernel.ReminderMsgType("sla_rem"),
+                ["payload"] = new JsonObject()
+            }
+        }, ct);
+        bool spoofBlocked = rSpoof.Ok && rSpoof.Result?["outcome"]?.GetValue<string>() == "acl_denied";
+        checks.Add(new("11.6", "Rejects external spoofing of system __timer__ / __reminder__ handlers", spoofBlocked,
+            spoofBlocked ? "acl_denied" : $"{rSpoof.ErrorMessage} {rSpoof.Result}"));
+
+        return new(11, "actor-features", "Stateless, Reentrant, Timers & Durable Reminders", checks.All(c => c.Passed), checks);
     }
 }

@@ -16,6 +16,7 @@ Every `auto-org` deployment manages four distinct kinds of state. Separating the
 | Deterministic actor state & outbox | Actor fields, processed envelope IDs, stashed envelopes, pending post-commit outbox | `[actors]` (`in_memory`, `json_dir`, `postgres`, `azure_table`, `cosmos`) or custom `IActorStateStore` | `[PersistentState("orgActor", "AutoOrgStore")]` in Orleans grain storage | `[actors]` (`in_memory`, `json_dir`, `sqlite`, `postgres`, `azure_table`, `cosmos`) |
 | Agent conversation threads (`thread_by`) | Serialized multi-turn LLM sessions, `ttl_hours` expiration, and compacted history | `[threads]` (`in_memory`, `json_dir`, `postgres`, `azure_table`, `cosmos`) via `IAgentThreadStore` | Same `IAgentThreadStore` | `[threads]` (`in_memory`, `json_dir`, `postgres`, `azure_table`, `cosmos`) via `ThreadStore` |
 | Shared & private memory (`memory`, `private_memory`) | KV stores, SHA-256 hash-chained logs, content-addressed artifacts, `pgvector` / Foundry embeddings + quarantine | `[memories.*]` (`json_kv`, `jsonl_hash_log`, `artifact_dir`, `foundry_embeddings`, `postgres_*`, `azure_blob`, `azure_table`, `cosmos_kv`) | Same `IMemoryStoreBackend` | Same `[memories.*]` backends via `MemoryBackendBase` |
+| Durable actor reminders (`schedule_reminder` / `on reminder`) | Crash-safe one-shot & repeating actor reminders with `schedule_id` + `tick_seq` dedup | `[actors]` via `ReminderStoreFactory` (`in_memory`, `json_dir`, `postgres` `LISTEN/NOTIFY`, `azure_table`, `cosmos`) + `ReminderScheduler` | Native Orleans `IRemindable` (`UseAzureTableReminderService` / Postgres / etc.) | `[actors]` via `resolve_reminder_store` (`in_memory`, `json_dir`, `postgres` `LISTEN/NOTIFY`, `azure_table`, `cosmos`) + `ReminderScheduler` |
 | Human approval pauses & SLA timers | In-flight approval requests and SLA timeouts | In-process `IHumanApprovalHandler` (or `InteractiveApprovalBroker` in `aorg viz`) | Durable Orleans `IRemindable` timers + grain state | Declarative `[checkpointer]` (`memory`, `sqlite`, `postgres`) persisting native LangGraph `interrupt()` |
 
 ---
@@ -146,6 +147,20 @@ Scans are discovery, not exclusive delivery leases. A live dispatcher and a reap
 Table/Cosmos conditional record mutations protect batch append/acknowledgement races; they do **not** make concurrent actor execution across pods safe. Check the concrete store's capabilities rather than inferring coordination from shared storage.
 
 Pending batches remain inside the actor document. Azure Table property/entity limits, Cosmos item limits, and local/database capacity therefore bound backlog. Oversize writes fail rather than truncating pending work or splitting an atomic commit across objects. Mounted-volume and database durability still depend on the chosen filesystem/service configuration.
+
+### Durable actor reminders (`IReminderStore` & `ReminderScheduler`)
+
+Actor reminders (`schedule_reminder` / `cancel_reminder` / `on reminder`) automatically follow the `[actors]` backend via `ReminderStoreFactory` (`.NET`) and `resolve_reminder_store` (`Python`) — zero extra infrastructure or separate reminder daemon required. Ephemeral timers (`schedule_timer`) stay in-process inside a single min-heap `ActorTimerScheduler` (`TimeProvider` in `.NET`, `heapq` + `Condition` in `Python`).
+
+`ReminderScheduler` avoids busy-polling: it calls `PeekNextDueAsync()` to sleep until the exact next due timestamp, and wakes immediately when `StartWakeupListenerAsync()` delivers a push wakeup (or after `SafetyReconcileInterval` for stores without server-side push). Multi-org `aorg-server --mode api` isolates each tenant's reminders via `NamespacedReminderStore` (`{orgId}::` prefix).
+
+| Reminder backend | Claim concurrency | Wakeup mechanism | Optional `[actors]` config keys |
+| :--- | :--- | :--- | :--- |
+| `in_memory` | Process-local lock | Immediate in-process callback | — |
+| `json_dir` | Single-writer atomic SHA-256-suffixed files under `<path>/_reminders/` | Immediate in-process callback | `path` |
+| `postgres` | `FOR UPDATE SKIP LOCKED` + `pg_advisory_xact_lock` cold-boot DDL | Shared `LISTEN/NOTIFY autoorg_reminder_changed` fan-out | `connection_string` |
+| `azure_table` | ETag optimistic concurrency (`HTTP 412` retry) + OData `NextDueEpochMs le <ms>L` | Exact-deadline sleep + safety reconcile | `connection_string`, `reminders_table` (default `autoorgreminders`) |
+| `cosmos` | `_etag` optimistic concurrency (`412`) + `nextDueEpochMs` query | Exact-deadline sleep + safety reconcile | `connection_string`, `database`, `reminders_container` (default `reminders`) |
 
 ---
 

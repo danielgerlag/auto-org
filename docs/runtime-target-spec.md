@@ -70,22 +70,27 @@ Given `(actorName, entityKey, committedState, envelope)`:
 - **Irreversible tool idempotency keys.** Never execute `effect: external_irreversible` tools pre-commit. Enqueue them into the post-commit outbox with deterministic escaped key:
   `escape(orgName) + ":" + escape(actorName) + ":" + escape(entityKey) + ":" + escape(envelopeId) + ":" + seq`
   where `escape(s)` replaces `%` with `%25` and `:` with `%3A`.
-- **All outbox kinds.** Every runtime must handle all six outbox intents: `irreversible_tool`, `emit`, `request_approval`, `escalate`, `append_memory`, and `curate_memory`.
+- **All outbox kinds.** Every runtime must handle all 10 post-commit outbox intents: `irreversible_tool`, `emit`, `request_approval`, `escalate`, `append_memory`, `curate_memory`, `schedule_timer`, `cancel_timer`, `schedule_reminder`, and `cancel_reminder`.
+- **Stateless actors (`stateless actor`).** Execute turns without acquiring a per-key persistence lock and without writing to the actor state store. Stateless actors cannot declare `state` fields or schedule timers/reminders (`AORG026`).
+- **Reentrant actors (`reentrant actor` / `reentrant on`).** Release the per-`(actorName, entityKey)` turn lock while awaiting a pre-commit `judge`, non-irreversible `call`, or `extern fn` effect so concurrent envelopes for the same key can interleave. On resume, call `RebaseState(freshCommitted)` to apply pre-yield field mutations onto the latest committed state without clobbering interleaved turns' field writes, `processedEnvelopeIds`, or `stashedEnvelopes`.
+- **Ephemeral timers (`schedule_timer` / `cancel_timer` / `on timer`).** Process-local, in-memory schedules driven by a single min-heap timer (`ActorTimerScheduler` using `TimeProvider` in .NET, `heapq` + `Condition` in Python). Timers are lost on process crash or grain deactivation and dispatch synthetic envelopes from system sender `__timer__` with message type `__timer__:<timer_name>`.
+- **Durable reminders (`schedule_reminder` / `cancel_reminder` / `on reminder`).** Persisted in an `IReminderStore` (`ReminderStore` in Python) resolved by `ReminderStoreFactory` (`in_memory`, `json_dir`, `postgres`, `azure_table`, `cosmos`) or native Orleans `IRemindable`. `ReminderScheduler` sleeps until the exact next deadline (`PeekNextDueAsync`) and wakes early on push notifications (`StartWakeupListenerAsync` — `LISTEN/NOTIFY` on Postgres, in-process callback on local stores). Each reminder fire generates a deterministic envelope ID incorporating `(schedule_id, tick_seq)` so re-scheduling a one-shot reminder never collides with earlier processed IDs, and dispatches from system sender `__reminder__` with message type `__reminder__:<reminder_name>`.
 
 ---
 
 ## 3. Two-phase crash-safe actor persistence
 
-Every actor instance must be serialized by a per-`(actorName, entityKey)` mutex (or single-threaded actor grain/durable object). State commits must follow two-phase outbox durability:
+Every stateful, non-reentrant actor turn must be serialized by a per-`(actorName, entityKey)` lock (distributed `pg_advisory_lock` on Postgres, or single-threaded actor grain/durable object). State commits must follow two-phase identified-batch durability:
 
-1. **Phase 2A (Durable commit).** Atomically persist `(newState, pendingOutbox, correlationId)` to the actor store BEFORE executing any post-commit outbox effect.
-2. **Phase 2B (Outbox flush).** Execute each outbox item in order (passing `idempotencyKey` to irreversible tools).
-3. **Phase 2C (Clear outbox + replay unstashed).** Atomically clear `pendingOutbox` for `(actorName, entityKey)` and enqueue any `unstashed` envelopes.
-4. **Startup crash recovery (`recover_pending_outboxes`).** On boot, load all persisted actor entries with non-empty `pendingOutbox`, flush them idempotently, and clear `pendingOutbox`.
+1. **Phase 2A (Durable commit).** Atomically persist `(newState, batch)` — appending an immutable identified batch (`batchId`, `createdAt`, `correlationId`, `effects`, `replayEnvelopes`) to `pendingBatches` without overwriting older undelivered batches — BEFORE executing any post-commit effect.
+2. **Phase 2B (Outbox flush & stash replay).** Execute each batch effect in order (passing `idempotencyKey` to irreversible tools and stable envelope IDs to emitted messages) and replay `replayEnvelopes`.
+3. **Phase 2C (Batch acknowledgement).** Atomically acknowledge only `batchId` from `pendingBatches` without rewriting newer actor state or dropping sibling batches.
+4. **Startup & distributed stale-batch recovery (`recover_pending_outboxes` / `recover_stale_distributed_outboxes`).** On boot (or on a periodic cluster reaper), load persisted entries with unacknowledged `pendingBatches`, flush them idempotently, and acknowledge each completed batch.
 
-### Cross-runtime actor JSON schema
+### Cross-runtime actor and reminder schemas
 
-To allow `.NET`, `Python`, and future runtimes to share `json_dir`, Postgres, Azure Table, or Cosmos stores, readers must accept both `snake_case` and `PascalCase` keys (`actor_name`/`ActorName`, `pending_outbox`/`PendingOutbox`, `fields`/`Fields`, `processed_envelope_ids`/`ProcessedEnvelopeIds`, `stashed_envelopes`/`StashedEnvelopes`), and normalize outbox kind aliases (`emit` / `emit_message`).
+- **Actor records.** `.NET` and `Python` share the same versioned actor document schema (`fields` with explicit set metadata, `processed_envelope_ids`, `stashed_envelopes`, `pending_batches`). Readers accept both `snake_case` and `PascalCase` keys and normalize outbox kind aliases (`emit` / `emit_message`).
+- **Reminder records.** Cross-runtime cloud reminder stores (`azure_table`, `cosmos`) store due timestamps as integer Unix epoch milliseconds (`NextDueEpochMs` / `nextDueEpochMs`), avoiding IEEE-754 precision loss on 64-bit ticks in JSON/Cosmos, and claim due rows atomically with ETag optimistic concurrency (`HTTP 412` on Azure Table, `_etag` on Cosmos) or `FOR UPDATE SKIP LOCKED` on Postgres.
 
 ---
 
@@ -135,7 +140,7 @@ Runtimes must expand `${ENV_VAR}` references in TOML string values and validate 
 ## 7. Security, observability, replay, and Phase 2 shadow/learn
 
 ### HTTP ingress and human approval brokers
-- **Ingress (`POST /ingress/{actor}/{msg_type}`).** Cap request body at `1 MiB`. Block internal principal spoofing (`sender` in roles/actors/agents) and reject `ApprovalGranted` over public ingress. When HMAC is configured, verify `sha256=` HMAC-SHA256 over `encode_length_prefixed(METHOD, PATH, SENDER, IDEMPOTENCY_KEY, TIMESTAMP) + "\n" + rawBody` (where `encode_length_prefixed` encodes each UTF-8 field as `<byte_len>:<value>` joined by `;`) with a 300-second replay window.
+- **Ingress (`POST /ingress/{actor}/{msg_type}`).** Cap request body at `1 MiB`. Block internal principal spoofing (`sender` in roles/actors/agents or system senders `__timer__`/`__reminder__`) and reject `ApprovalGranted`, `__timer__:*`, and `__reminder__:*` over public ingress (`403`). When HMAC is configured, verify `sha256=` HMAC-SHA256 over `encode_length_prefixed(METHOD, PATH, SENDER, IDEMPOTENCY_KEY, TIMESTAMP) + "\n" + rawBody` (where `encode_length_prefixed` encodes each UTF-8 field as `<byte_len>:<value>` joined by `;`) with a 300-second replay window.
 - **Signed approvals (`POST /approvals/{correlation_id}/decide`).** Fail closed if no `SignedApprovalVerifier` is configured. Compute HMAC-SHA256 over length-prefixed `(orgName, correlationId, actorName, roleName, boundHash, principalId, approved)` and enforce `role_principals` allow-lists when configured.
 - **Outbound approval cards.** Support `generic`, `slack` (Block Kit), and `teams` (Adaptive Card v1.4) webhook formats plus SLA timeout fallback (`default_reject`).
 
@@ -184,23 +189,25 @@ If you are building a Python **Google ADK** target (`src/adk/autoorg_adk/`), ins
 
 ## 9. Runtime target certification checklist
 
-A new runtime target is considered conformant when all nine checks pass:
+A new runtime target is considered conformant when all 11 suites pass:
 
 1. **Golden kernel conformance.** Passes 100% of vectors exported by `aorg conformance` for all example specs.
 2. **Bundle integrity.** Rejects tampered `contractSha256`, malformed `lawSha256`, and `dev_bfs` bundles under `ProofPolicy.STRICT_FORMAL`.
 3. **Hot-swap safety.** Allows `lawSha256`-only hot-swap while preserving live actor states and refuses `contractSha256` mismatches.
-4. **Two-phase crash recovery.** Recovers and idempotently flushes persisted `pendingOutbox` after a simulated mid-flush crash, including cross-runtime `.actor.json` files written by `.NET`.
+4. **Two-phase crash recovery.** Recovers and idempotently flushes persisted `pendingBatches` after a simulated mid-flush crash, including cross-runtime `.actor.json` files written by `.NET`.
 5. **Capability jail & memory walls.** Blocks undeclared agent tools, undeclared emit routes, `Restricted` leaks, cross-agent `private_memory` reads, and ungranted `curate`/`write` calls.
 6. **Durable quarantine curation.** Persists combined local documents (or cloud staging records) readable by `aorg curate`, and promotes/discards single items without dropping concurrent proposals. Backends advertise atomic curation or stable-identity, canonical-first retry semantics explicitly.
-7. **Ingress & approval security.** Passes canonical HMAC verification, blocks spoofed `X-Sender` and `ApprovalGranted`, enforces `1 MiB` cap, and verifies length-prefixed signed approvals.
+7. **Ingress & approval security.** Passes canonical HMAC verification, blocks spoofed `X-Sender`, `ApprovalGranted`, and `__timer__`/`__reminder__` system envelopes, enforces `1 MiB` cap, and verifies length-prefixed signed approvals.
 8. **Cross-runtime telemetry & Phase 2.** Produces `flight.jsonl` accepted by `aorg replay` and `aorg learn`, emits all six `org.*` OTel spans, and produces `shadow-diff.jsonl` accepted by `aorg shadow-report` with zero shadow side effects.
 9. **Visualizer parity.** Serves the shared `ui.html` / `viz_ui.html` over SSE (drop-oldest backpressure) with working dispatch, interactive Approve/Reject, and per-entry memory curation.
+10. **Enterprise budgets & state migration.** Enforces `CorrelationBudgetTracker` USD/token caps (`on_exceeded: escalate | halt`) and executes zero-downtime `migrate_in_place` and `drain_in_flight` upgrades.
+11. **Stateless, reentrant, timers & durable reminders.** Runs `stateless actor` without actor-store writes, interleaves `reentrant` turns with `RebaseState` preserving fields and `processedEnvelopeIds`, fires/cancels ephemeral timers, survives engine restart for durable reminders (including re-scheduling one-shots without dedup collisions), and rejects spoofed `__timer__`/`__reminder__` messages.
 
 ---
 
 ## 10. Automated verification harness (`aorg certify`)
 
-Every runtime target can run the built-in 10-suite, 37-check Technology Compatibility Kit (TCK) directly from the CLI:
+Every runtime target can run the built-in 11-suite, 43-check Technology Compatibility Kit (TCK) directly from the CLI:
 
 ```bash
 # Certify the built-in .NET 10 runtime
@@ -241,7 +248,7 @@ For TypeScript, Go, Rust, or Java targets, implement a small CLI process that re
 {"id": 1, "ok": false, "error": {"code": "OrgBundleIntegrityError", "message": "..."}}
 ```
 
-The 12 protocol operations exercised by `aorg certify` are:
+The 13 protocol operations exercised by `aorg certify` are:
 
 | Operation | Suite(s) | Request `params` and required `result` fields |
 | :--- | :---: | :--- |
@@ -257,4 +264,5 @@ The 12 protocol operations exercised by `aorg certify` are:
 | `build_topology` | 9 | Params: `{bundle}`. Result: `{orgName, nodes: [{id, ...}], edges: [{source, target, label, ...}], domains?: [...]}` including `GateActor`, `SharedPlaybook`, and the `curate` edge. |
 | `budget_test` | 10 | Params: `{bundle, bindingsPath}`. Initialize `CorrelationBudgetTracker`, record one `LedgerApi` tool call exceeding `max_usd_per_correlation`, and return `{breached, totalUsd, onExceededAction, escalateRole}`. |
 | `migrate_test` | 10 | Params: `{v1Bundle, v2Bundle, bindingsPath, policy}` (`migrate_in_place` or `drain_in_flight`). Commit key `"R1"` on `v1Bundle`, upgrade to `v2Bundle`, and return `{migratedAmount, tierLabel}` (`migrate_in_place`) or commit `"R2"` and return `{oldKeyRetainedV1Schema, newKeyUsedV2Schema}` (`drain_in_flight`). |
+| `actor_features_test` | 11 | Params: `{bundle, bindingsPath}`. Against `TckActorFeaturesOrg` with `json_dir` `[actors]`, run `StatelessEcho`, interleave `"fast"` inside blocked `"slow"` on `ConcurrentAcc` (plus duplicate replay check), fire/cancel `fast_tick` timer, schedule `sla_rem` reminder on `"TK3"`, restart a fresh engine against the same `json_dir` to prove reminder survival + one-shot re-schedule without dedup collision, and return `{statelessPersisted, statelessOutputVal, reentrantCompletionOrder, reentrantCompleted, reentrantDedupPreserved, timerHits, cancelledTimerHits, restartedReminderHits, cancelledReminderHits, rescheduledReminderHits}`. |
 

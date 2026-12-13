@@ -23,7 +23,7 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
                 {
                     ["runtime"] = "dotnet-maf-runtime/10.0",
                     ["protocolVersion"] = "1.0",
-                    ["capabilities"] = new JsonArray("bundle", "kernel", "hot_swap", "crash_recovery", "memory", "bindings", "crypto", "shadow", "topology")
+                    ["capabilities"] = new JsonArray("bundle", "kernel", "hot_swap", "crash_recovery", "memory", "bindings", "crypto", "shadow", "topology", "budget", "migration", "actor_features")
                 }),
                 "verify_bundle" => HandleVerifyBundle(p),
                 "step_turn" => HandleStepTurn(p),
@@ -36,6 +36,7 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
                 "build_topology" => HandleBuildTopology(p),
                 "budget_test" => HandleBudgetTest(p),
                 "migrate_test" => await HandleMigrateTestAsync(p, ct).ConfigureAwait(false),
+                "actor_features_test" => await HandleActorFeaturesTestAsync(p, ct).ConfigureAwait(false),
                 _ => new TckResponse(false, null, "UNSUPPORTED_OP", $"Unsupported TCK op '{op}'")
             };
         }
@@ -489,6 +490,163 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
         ["payload"] = JsonSerializer.SerializeToNode(e.Payload)
     };
 
+    private static async Task<TckResponse> HandleActorFeaturesTestAsync(JsonObject p, CancellationToken ct)
+    {
+        var bundle = OrgBundle.FromManifestJson(p["bundle"]!.ToJsonString(), ProofPolicy.DevBfs);
+        var bindingsPath = p["bindingsPath"]!.GetValue<string>();
+        var cfg = FoundryRuntimeConfig.FromBindingsFile(bindingsPath, bundle.Spec);
+
+        var barrierTool = new ReentrantBarrierToolAdapter(bundle.Spec.Tools.First(t => t.Name == "SlowApi"));
+        var baseStore = ActorStateStoreFactory.Create(cfg.ActorBinding, cfg.BaseDirectory);
+        var spyStore = new SpyPersistActorStateStore(baseStore);
+
+        int statelessOutputVal = -1;
+        int timerHits = 0, cancelledTimerHits = 0, cancelledRemHits = 0;
+        int reentrantCompleted = 0;
+        bool reentrantDedupPreserved = false;
+        string[] completionOrder;
+
+        await using (var engine = new OrgFabricEngine(
+            bundle, ProofPolicy.DevBfs, cfg, [barrierTool], new AutoApproveHumanHandler(), actorStateStore: spyStore))
+        {
+            engine.StartReminderScheduler();
+
+            // 1. Stateless actor: computes output without persisting to ActorStore
+            await engine.SubmitExternalAsync("E1", "Client", "StatelessEcho", "EchoReq",
+                new Dictionary<string, object?> { ["req_id"] = "E1", ["raw_val"] = 40 }, "env-echo-1", ct).ConfigureAwait(false);
+            var extOut = engine.GetExternalOutputs("E1").FirstOrDefault();
+            if (extOut is not null && extOut.Payload.TryGetValue("final_val", out var fv) && fv is not null)
+                statelessOutputVal = Convert.ToInt32(fv);
+
+            // 2. Reentrant actor: "fast" interleaves while "slow" is blocked inside SlowApi.inspect
+            var slowTask = engine.SubmitExternalAsync("W1-slow", "Client", "ConcurrentAcc", "CheckWork",
+                new Dictionary<string, object?> { ["work_id"] = "W1", ["tag"] = "slow" }, "env-w-slow", ct);
+            await barrierTool.SlowStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), ct).ConfigureAwait(false);
+
+            await engine.SubmitExternalAsync("W1-fast", "Client", "ConcurrentAcc", "CheckWork",
+                new Dictionary<string, object?> { ["work_id"] = "W1", ["tag"] = "fast" }, "env-w-fast", ct).ConfigureAwait(false);
+
+            barrierTool.ReleaseSlow.TrySetResult();
+            await slowTask.ConfigureAwait(false);
+            completionOrder = barrierTool.CompletionOrder.ToArray();
+            var w1 = engine.GetActorState("ConcurrentAcc", "W1");
+            reentrantCompleted = w1 is not null && w1.TryGetValue("completed", out var c1) ? Convert.ToInt32(c1) : -1;
+
+            // Re-submit env-w-fast -> must still be deduplicated after RebaseState!
+            await engine.SubmitExternalAsync("W1-fast", "Client", "ConcurrentAcc", "CheckWork",
+                new Dictionary<string, object?> { ["work_id"] = "W1", ["tag"] = "fast" }, "env-w-fast", ct).ConfigureAwait(false);
+            var w1After = engine.GetActorState("ConcurrentAcc", "W1");
+            reentrantDedupPreserved = w1After is not null && w1After.TryGetValue("completed", out var c2) && Convert.ToInt32(c2) == 2;
+
+            // 3. Timer fires on TK1; cancelled immediately on TK2
+            await engine.SubmitExternalAsync("TK1", "Client", "WatchActor", "OpenTicket",
+                new Dictionary<string, object?> { ["ticket_id"] = "TK1" }, "env-tk1-open", ct).ConfigureAwait(false);
+            await engine.SubmitExternalAsync("TK2", "Client", "WatchActor", "OpenTicket",
+                new Dictionary<string, object?> { ["ticket_id"] = "TK2" }, "env-tk2-open", ct).ConfigureAwait(false);
+            await engine.SubmitExternalAsync("TK2", "Client", "WatchActor", "CloseTicket",
+                new Dictionary<string, object?> { ["ticket_id"] = "TK2" }, "env-tk2-close", ct).ConfigureAwait(false);
+
+            var deadline = DateTime.UtcNow.AddSeconds(5);
+            while (DateTime.UtcNow < deadline)
+            {
+                var tk1 = engine.GetActorState("WatchActor", "TK1");
+                if (tk1 is not null && Convert.ToInt32(tk1["timer_hits"]) >= 1) break;
+                await Task.Delay(25, ct).ConfigureAwait(false);
+            }
+            timerHits = Convert.ToInt32(engine.GetActorState("WatchActor", "TK1")?["timer_hits"] ?? 0);
+
+            // Schedule durable reminder on TK3, then immediately dispose engine BEFORE it fires!
+            await engine.SubmitExternalAsync("TK3", "Client", "WatchActor", "OpenTicket",
+                new Dictionary<string, object?> { ["ticket_id"] = "TK3" }, "env-tk3-open", ct).ConfigureAwait(false);
+        }
+
+        // 4. Restart a fresh engine against the same json_dir bindings -> TK3's reminder must survive & fire!
+        int restartedRemHits = 0, rescheduledRemHits = 0;
+        await using (var restarted = new OrgFabricEngine(
+            bundle, ProofPolicy.DevBfs, cfg, [barrierTool], new AutoApproveHumanHandler()))
+        {
+            restarted.StartReminderScheduler();
+            var deadline2 = DateTime.UtcNow.AddSeconds(5);
+            while (DateTime.UtcNow < deadline2)
+            {
+                var tk3 = restarted.GetActorState("WatchActor", "TK3");
+                if (tk3 is not null && Convert.ToInt32(tk3["reminder_hits"]) >= 1) break;
+                await Task.Delay(25, ct).ConfigureAwait(false);
+            }
+            restartedRemHits = Convert.ToInt32(restarted.GetActorState("WatchActor", "TK3")?["reminder_hits"] ?? 0);
+            cancelledTimerHits = Convert.ToInt32(restarted.GetActorState("WatchActor", "TK2")?["timer_hits"] ?? 0);
+            cancelledRemHits = Convert.ToInt32(restarted.GetActorState("WatchActor", "TK2")?["reminder_hits"] ?? 0);
+
+            // Re-schedule one-shot reminder on TK3 -> must fire a 2nd time (schedule_id prevents dedup collision!)
+            await restarted.SubmitExternalAsync("TK3-reopen", "Client", "WatchActor", "OpenTicket",
+                new Dictionary<string, object?> { ["ticket_id"] = "TK3" }, "env-tk3-reopen", ct).ConfigureAwait(false);
+            var deadline3 = DateTime.UtcNow.AddSeconds(5);
+            while (DateTime.UtcNow < deadline3)
+            {
+                var tk3 = restarted.GetActorState("WatchActor", "TK3");
+                if (tk3 is not null && Convert.ToInt32(tk3["reminder_hits"]) >= 2) break;
+                await Task.Delay(25, ct).ConfigureAwait(false);
+            }
+            rescheduledRemHits = Convert.ToInt32(restarted.GetActorState("WatchActor", "TK3")?["reminder_hits"] ?? 0);
+        }
+
+        return new TckResponse(true, new JsonObject
+        {
+            ["statelessPersisted"] = spyStore.WrittenActors.Contains("StatelessEcho"),
+            ["statelessOutputVal"] = statelessOutputVal,
+            ["reentrantCompletionOrder"] = new JsonArray(completionOrder.Select(s => (JsonNode)JsonValue.Create(s)!).ToArray()),
+            ["reentrantCompleted"] = reentrantCompleted,
+            ["reentrantDedupPreserved"] = reentrantDedupPreserved,
+            ["timerHits"] = timerHits,
+            ["cancelledTimerHits"] = cancelledTimerHits,
+            ["restartedReminderHits"] = restartedRemHits,
+            ["cancelledReminderHits"] = cancelledRemHits,
+            ["rescheduledReminderHits"] = rescheduledRemHits
+        });
+    }
+
+    private sealed class ReentrantBarrierToolAdapter(ToolDecl decl) : IOrgToolAdapter
+    {
+        public string ToolName => decl.Name;
+        public EffectKind Effect => decl.Effect;
+        public TaskCompletionSource SlowStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource ReleaseSlow { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public System.Collections.Concurrent.ConcurrentQueue<string> CompletionOrder { get; } = new();
+
+        public async Task<object?> InvokeAsync(string opName, OrgCallContext ctx, IReadOnlyDictionary<string, object?> args, CancellationToken ct = default)
+        {
+            var tag = args.TryGetValue("tag", out var tv) ? tv?.ToString() ?? "" : "";
+            if (tag == "slow")
+            {
+                SlowStarted.TrySetResult();
+                await ReleaseSlow.Task.WaitAsync(TimeSpan.FromSeconds(5), ct).ConfigureAwait(false);
+            }
+            CompletionOrder.Enqueue(tag);
+            return $"ok:{tag}";
+        }
+    }
+
+    private sealed class SpyPersistActorStateStore(IActorStateStore inner) : IActorStateStore
+    {
+        public System.Collections.Concurrent.ConcurrentBag<string> WrittenActors { get; } = [];
+        public bool IsDistributed => inner.IsDistributed;
+        public string Capabilities => inner.Capabilities;
+        public Task<IAsyncDisposable> AcquireDistributedLockAsync(string actorName, string key, CancellationToken ct = default) => inner.AcquireDistributedLockAsync(actorName, key, ct);
+        public Task<IReadOnlyList<ActorPersistedEntry>> LoadAllAsync(IReadOnlyDictionary<string, ActorDecl> actors, CancellationToken ct = default) => inner.LoadAllAsync(actors, ct);
+        public Task<ActorPersistedEntry?> LoadOneAsync(string actorName, string key, ActorDecl actor, CancellationToken ct = default) => inner.LoadOneAsync(actorName, key, actor, ct);
+        public Task<IReadOnlyList<ActorPersistedEntry>> LoadStalePendingOutboxesAsync(IReadOnlyDictionary<string, ActorDecl> actors, TimeSpan minAge, CancellationToken ct = default) => inner.LoadStalePendingOutboxesAsync(actors, minAge, ct);
+        public Task CommitAsync(string actorName, string key, ActorInstanceState state, ActorDeliveryBatch? batch = null, CancellationToken ct = default)
+        {
+            WrittenActors.Add(actorName);
+            return inner.CommitAsync(actorName, key, state, batch, ct);
+        }
+        public Task AcknowledgeAsync(string actorName, string key, string batchId, CancellationToken ct = default)
+        {
+            WrittenActors.Add(actorName);
+            return inner.AcknowledgeAsync(actorName, key, batchId, ct);
+        }
+    }
+
     private static JsonNode SerializeOutbox(OutboxEffect eff) => eff switch
     {
         InvokeIrreversibleToolOutbox irr => new JsonObject { ["kind"] = "irreversible_tool", ["tool"] = irr.ToolName, ["op"] = irr.OpName, ["idempotencyKey"] = irr.IdempotencyKey },
@@ -497,6 +655,10 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
         AppendMemoryOutbox am => new JsonObject { ["kind"] = "append_memory", ["memory"] = am.MemoryName, ["entry"] = am.Entry },
         CurateMemoryOutbox cm => new JsonObject { ["kind"] = "curate_memory", ["memory"] = cm.MemoryName, ["entry"] = cm.Entry },
         EscalateOutbox esc => new JsonObject { ["kind"] = "escalate", ["role"] = esc.RoleName, ["reason"] = esc.Reason },
+        ScheduleTimerOutbox st => new JsonObject { ["kind"] = "schedule_timer", ["timerName"] = st.TimerName, ["afterDuration"] = st.AfterDuration, ["everyDuration"] = st.EveryDuration },
+        CancelTimerOutbox ct => new JsonObject { ["kind"] = "cancel_timer", ["timerName"] = ct.TimerName },
+        ScheduleReminderOutbox sr => new JsonObject { ["kind"] = "schedule_reminder", ["reminderName"] = sr.ReminderName, ["afterDuration"] = sr.AfterDuration, ["everyDuration"] = sr.EveryDuration },
+        CancelReminderOutbox cr => new JsonObject { ["kind"] = "cancel_reminder", ["reminderName"] = cr.ReminderName },
         _ => new JsonObject { ["kind"] = eff.GetType().Name }
     };
 
