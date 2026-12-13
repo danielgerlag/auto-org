@@ -6,13 +6,53 @@ namespace AutoOrg.Verify;
 
 /// <summary>
 /// Compiles any `.aorg` specification + `verify` block into a complete, TLC-runnable TLA+ module and `.cfg` file.
-/// Translates `decision` tables (as exact first-match IF/ELSE chains), `judge` equivalence cells,
-/// keyed &amp; singleton `actor` handlers (via continuation-passing `LET` state threading),
-/// demonic nondeterministic `agent` transitions, `world_emit` inputs, human `role` approvals/timeouts,
-/// safety invariants, and temporal liveness properties.
+/// Translates `decision` tables (including tunable ranges and partial tables), `judge` equivalence cells
+/// (using exact milli-unit threshold partitioning across decisions &amp; handlers), keyed &amp; singleton `actor` handlers
+/// (with SSA locals, TLA+ keyword escaping, repeating timers/reminders, and reentrant suspend/resume rebasing),
+/// demonic nondeterministic `agent` transitions (with MaxAgentSteps &amp; budget caps), per-payload `world_emit` inputs,
+/// human `role` approvals/SLA escalation chains, safety invariants, and temporal liveness properties.
 /// </summary>
 public static class TlaEmitter
 {
+    private const int FloatScale = 1000;
+
+    private static readonly HashSet<string> ReservedTlaIds = new(StringComparer.Ordinal)
+    {
+        // TLA+ keywords & built-ins
+        "ASSUME", "ASSUMPTION", "AXIOM", "BOOLEAN", "BY", "CASE", "CHOOSE", "CONSTANT", "CONSTANTS",
+        "COROLLARY", "DEF", "DEFINE", "DEFS", "DOMAIN", "ELSE", "ENABLED", "EXCEPT", "EXTENDS",
+        "FALSE", "HAVE", "HIDE", "IF", "IN", "INSTANCE", "LAMBDA", "LEMMA", "LET", "LOCAL",
+        "MODULE", "NEW", "OBVIOUS", "OMITTED", "ONLY", "OTHER", "PICK", "PROOF", "PROPOSITION",
+        "PROVE", "QED", "RECURSIVE", "SF", "STATE", "STRING", "SUBSET", "SUFFICES", "TAKE",
+        "TEMPORAL", "THEOREM", "THEN", "TRUE", "UNCHANGED", "UNION", "USE", "VARIABLE", "VARIABLES",
+        "WF", "WITH", "WITNESS", "ACTION",
+        // Top-level emitter variables & constants
+        "Init", "Next", "Spec", "vars", "Ids", "Hashes", "MaxAgentSteps", "MaxMailboxes", "MaxRepeatTicks",
+        "mailboxes", "approvals", "escalated", "worldFired", "agentSteps",
+        "correlationCostCents", "correlationTokens", "stepParity", "suspended"
+    };
+
+    private static string SafeId(string name)
+    {
+        var clean = string.Concat(name.Select(c => char.IsLetterOrDigit(c) || c == '_' ? c : '_'));
+        if (string.IsNullOrEmpty(clean) || char.IsDigit(clean[0])) clean = "u_" + clean;
+        if (ReservedTlaIds.Contains(clean) || clean.StartsWith("_ao_", StringComparison.Ordinal))
+            return "u_" + clean;
+        return clean;
+    }
+
+    private sealed record YieldResumeSpec(
+        ActorDecl Actor,
+        int HandlerIdx,
+        int YieldId,
+        string ParamName,
+        IReadOnlyList<ActorStmt> RemainingStmts,
+        ActorStmt YieldStmt,
+        IReadOnlyList<string> CapturedLocals,
+        IReadOnlyList<string> CapturedExternArgNames);
+
+    private sealed record DecisionTunableInfo(IReadOnlyList<TunableExpr> Tunables);
+
     public static string EmitTlaModule(OrgSpec spec, VerifyDecl verify)
     {
         var sb = new StringBuilder();
@@ -23,11 +63,17 @@ public static class TlaEmitter
         var judgeByName = spec.Judges.ToDictionary(j => j.Name, StringComparer.Ordinal);
         var toolByName = spec.Tools.ToDictionary(t => t.Name, StringComparer.Ordinal);
         var externByName = spec.ExternFunctions.ToDictionary(e => e.Name, StringComparer.Ordinal);
+        var decisionByName = spec.Decisions.ToDictionary(d => d.Name, StringComparer.Ordinal);
+        var decisionTunables = spec.Decisions.ToDictionary(d => d.Name, d => new DecisionTunableInfo(CollectDecisionTunables(d)), StringComparer.Ordinal);
 
         int maxAgentSteps = ExtractIntBound(verify, "MaxAgentSteps", 3);
         int maxMailboxes = ExtractIntBound(verify, "MaxMailboxes", 5);
+        int maxRepeatTicks = ExtractIntBound(verify, "MaxRepeatTicks", 2);
         var idValues = ExtractSetValues(verify, "Id", ["\"K1\""]);
         var hashValues = ExtractSetValues(verify, "Hash", ["\"H1\"", "\"H2\""]);
+
+        bool hasReentrant = spec.Actors.Any(a => a.IsReentrant || a.Handlers.Any(h => h.IsReentrant));
+        bool useStepParity = verify.Temporals.Count > 0;
 
         sb.AppendLine($"---- MODULE {spec.Name}_{verify.Name} ----");
         sb.AppendLine("EXTENDS Integers, Sequences, FiniteSets, TLC");
@@ -37,9 +83,12 @@ public static class TlaEmitter
         sb.AppendLine($"Hashes == {{{string.Join(", ", hashValues)}}}");
         sb.AppendLine($"MaxAgentSteps == {maxAgentSteps}");
         sb.AppendLine($"MaxMailboxes == {maxMailboxes}");
+        sb.AppendLine($"MaxRepeatTicks == {maxRepeatTicks}");
         sb.AppendLine();
 
         var vars = new List<string> { "mailboxes", "approvals", "escalated", "worldFired", "agentSteps", "correlationCostCents", "correlationTokens" };
+        if (hasReentrant) vars.Add("suspended");
+        if (useStepParity) vars.Add("stepParity");
         foreach (var a in spec.Actors)
             vars.Add($"actor_{a.Name}");
 
@@ -47,30 +96,66 @@ public static class TlaEmitter
         sb.AppendLine("vars == <<" + string.Join(", ", vars) + ">>");
         sb.AppendLine();
 
-        sb.AppendLine(@"\* --- Pure Deterministic Decision Operators (probabilities scaled 0..100) ---");
+        string parityUpdate = useStepParity ? "/\\ stepParity' = 1 - stepParity" : "";
+        string FormatUnchanged(params string[] omitted)
+        {
+            var omitSet = new HashSet<string>(omitted, StringComparer.Ordinal);
+            if (useStepParity) omitSet.Add("stepParity");
+            var kept = vars.Where(v => !omitSet.Contains(v)).ToList();
+            return kept.Count > 0 ? $"/\\ UNCHANGED <<{string.Join(", ", kept)}>>" : "/\\ TRUE";
+        }
+
+        sb.AppendLine(@"\* --- Pure Deterministic Decision Operators (floats/probabilities scaled *1000) ---");
         foreach (var d in spec.Decisions)
         {
-            var ps = string.Join(", ", d.Params.Select(p => p.Name));
-            var ctx = new ExprRenderContext(roleNames, enumValues, ScaleProbabilities: true);
+            var tunInfo = decisionTunables[d.Name];
+            var paramAliases = d.Params.ToDictionary(p => p.Name, p => SafeId(p.Name), StringComparer.Ordinal);
+            var psList = d.Params.Select(p => SafeId(p.Name)).ToList();
+            for (int ti = 0; ti < tunInfo.Tunables.Count; ti++)
+                psList.Add($"_ao_t{ti}");
+            var ps = string.Join(", ", psList);
+            int tunIdx = 0;
+            var ctx = new ExprRenderContext(roleNames, enumValues, LocalAliases: paramAliases, NextTunableParam: () => $"_ao_t{tunIdx++}");
             sb.AppendLine($"Decision_{d.Name}({ps}) ==");
-            sb.AppendLine(d.Rows.Count == 0 ? "  \"Default\"" : "  " + RenderDecisionRows(d.Rows, 0, ctx));
+            sb.AppendLine(d.Rows.Count == 0 ? "  \"\"" : "  " + RenderDecisionRows(d.Rows, 0, ctx));
             sb.AppendLine();
         }
 
-        sb.AppendLine(@"\* --- Neural Judge Equivalence-Interval Abstractions ---");
+        sb.AppendLine(@"\* --- Neural Judge Equivalence-Interval Abstractions (probabilities scaled 0..1000) ---");
+        var confCuts = OrgModelChecker.PartitionProbabilityThresholds("confidence", spec)
+            .Select(ScaleFloat)
+            .Distinct()
+            .OrderBy(x => x)
+            .ToList();
         foreach (var j in spec.Judges)
         {
             sb.AppendLine($"Judge_{j.Name}_Cells ==");
             var fields = new List<string> { "status: {\"Ok\"}" };
             foreach (var q in j.Questions)
             {
-                fields.Add(q switch
+                var qid = SafeId(q.Name);
+                switch (q)
                 {
-                    NoulQuestion nq => $"{nq.Name}: {{10, 90}}",
-                    ChoiceQuestion cq => $"{cq.Name}: [value: {{{string.Join(", ", cq.Options.Keys.Select(Quote))}}}, confidence: {{30, 90}}]",
-                    ScoreQuestion sq => $"{sq.Name}: 0..{Math.Max(0, sq.Levels.Count - 1)}",
-                    _ => $"{q.Name}: BOOLEAN"
-                });
+                    case NoulQuestion nq:
+                    {
+                        var pts = OrgModelChecker.PartitionProbabilityThresholds(nq.Name, spec)
+                            .Select(ScaleFloat)
+                            .Distinct()
+                            .OrderBy(x => x)
+                            .ToList();
+                        fields.Add($"{qid}: {{{string.Join(", ", pts)}}}");
+                        break;
+                    }
+                    case ChoiceQuestion cq:
+                        fields.Add($"{qid}: [value: {{{string.Join(", ", cq.Options.Keys.Select(Quote))}}}, confidence: {{{string.Join(", ", confCuts)}}}]");
+                        break;
+                    case ScoreQuestion sq:
+                        fields.Add($"{qid}: 0..{Math.Max(0, sq.Levels.Count - 1)}");
+                        break;
+                    default:
+                        fields.Add($"{qid}: BOOLEAN");
+                        break;
+                }
             }
             sb.AppendLine("  [" + string.Join(", ", fields) + "]");
             sb.AppendLine();
@@ -79,66 +164,72 @@ public static class TlaEmitter
         sb.AppendLine(@"\* --- Initial Actor States ---");
         foreach (var a in spec.Actors)
         {
-            var keyDom = a.KeyBy is not null ? "Ids" : "{\"singleton\"}";
+            var keyDom = a.KeyBy is not null
+                ? (verify.Bounds.TryGetValue(a.KeyBy.Name, out var kb) && kb.Count > 0
+                    ? "{" + string.Join(", ", kb.Select(FormatBoundValue)) + "}"
+                    : "Ids")
+                : "{\"singleton\"}";
             sb.AppendLine($"Keys_{a.Name} == {keyDom}");
             var fields = a.StateFields.Count > 0
-                ? string.Join(", ", a.StateFields.Select(sf => $"{sf.Name} |-> {RenderExpr(sf.DefaultValue, new ExprRenderContext(roleNames, enumValues))}"))
+                ? string.Join(", ", a.StateFields.Select(sf => $"{SafeId(sf.Name)} |-> {RenderExpr(sf.DefaultValue, new ExprRenderContext(roleNames, enumValues))}"))
                 : "_dummy |-> TRUE";
             sb.AppendLine($"InitState_{a.Name} == [{fields}]");
         }
         sb.AppendLine();
 
         var nextDisjuncts = new List<string>();
-        sb.AppendLine(@"\* --- World External Input Steps ---");
+        sb.AppendLine(@"\* --- World External Input Steps (one step per bounded payload) ---");
+        int worldInputId = 0;
         for (int wi = 0; wi < verify.ExternalEmits.Count; wi++)
         {
             var we = verify.ExternalEmits[wi];
-            var stepName = $"World_{wi}_{we.ExternalName}_{we.MsgType}_Step";
-            nextDisjuncts.Add(stepName);
-
             var mdecl = msgByName[we.MsgType];
             var targetActor = actorByName.GetValueOrDefault(we.TargetActor);
             var keyField = targetActor?.KeyBy?.Name;
 
-            var quantifiers = new List<string>();
-            var payloadParts = new List<string>();
-            foreach (var f in mdecl.Fields)
+            var payloads = EnumerateTlaPayloads(mdecl, verify, spec, idValues, hashValues);
+            for (int pi = 0; pi < payloads.Count; pi++)
             {
-                var dom = DomainForField(f, verify, spec, idValues, hashValues);
-                if (dom.Count == 1)
+                int wid = worldInputId++;
+                var pl = payloads[pi];
+                var stepName = $"World_{wid}_{SafeId(we.ExternalName)}_{SafeId(we.MsgType)}_Step";
+                nextDisjuncts.Add(stepName);
+
+                string keyExpr;
+                if (keyField is null)
                 {
-                    payloadParts.Add($"{f.Name} |-> {dom[0]}");
+                    keyExpr = "\"singleton\"";
+                }
+                else if (pl.TryGetValue(keyField, out var exactKey))
+                {
+                    keyExpr = exactKey;
                 }
                 else
                 {
-                    quantifiers.Add($"{f.Name} \\in {{{string.Join(", ", dom)}}}");
-                    payloadParts.Add($"{f.Name} |-> {f.Name}");
+                    var idField = mdecl.Fields.FirstOrDefault(f => f.TypeName == "Id") ?? mdecl.Fields.FirstOrDefault();
+                    keyExpr = idField is not null && pl.TryGetValue(idField.Name, out var fk) ? fk : idValues[0];
                 }
+
+                var payloadStr = mdecl.Fields.Count == 0
+                    ? "[_empty |-> TRUE]"
+                    : "[" + string.Join(", ", mdecl.Fields.Select(f => $"{SafeId(f.Name)} |-> {pl[f.Name]}")) + "]";
+
+                sb.AppendLine($"{stepName} ==");
+                sb.AppendLine($"  /\\ {wid} \\notin worldFired");
+                sb.AppendLine("  /\\ Cardinality(mailboxes) < MaxMailboxes");
+                sb.AppendLine($"  /\\ worldFired' = worldFired \\cup {{{wid}}}");
+                sb.AppendLine($"  /\\ mailboxes' = mailboxes \\cup {{[src |-> {Quote(we.ExternalName)}, dst |-> {Quote(we.TargetActor)}, type |-> {Quote(we.MsgType)}, key |-> {keyExpr}, payload |-> {payloadStr}]}}");
+                if (useStepParity) sb.AppendLine($"  {parityUpdate}");
+                sb.AppendLine($"  {FormatUnchanged("worldFired", "mailboxes")}");
+                sb.AppendLine();
             }
-
-            var keyExpr = keyField is not null
-                ? (mdecl.Fields.Any(f => f.Name == keyField)
-                    ? (DomainForField(mdecl.Fields.First(f => f.Name == keyField), verify, spec, idValues, hashValues).Count == 1
-                        ? DomainForField(mdecl.Fields.First(f => f.Name == keyField), verify, spec, idValues, hashValues)[0]
-                        : keyField)
-                    : idValues[0])
-                : "\"singleton\"";
-
-            sb.AppendLine($"{stepName} ==");
-            sb.AppendLine($"  /\\ {wi} \\notin worldFired");
-            sb.AppendLine("  /\\ Cardinality(mailboxes) < MaxMailboxes");
-            if (quantifiers.Count > 0)
-                sb.AppendLine("  /\\ \\E " + string.Join(", ", quantifiers) + " :");
-            var indent = quantifiers.Count > 0 ? "       " : "  ";
-            sb.AppendLine($"{indent}/\\ worldFired' = worldFired \\cup {{{wi}}}");
-            sb.AppendLine($"{indent}/\\ mailboxes' = mailboxes \\cup {{[src |-> {Quote(we.ExternalName)}, dst |-> {Quote(we.TargetActor)}, type |-> {Quote(we.MsgType)}, key |-> {keyExpr}, payload |-> [{string.Join(", ", payloadParts)}]]}}");
-            sb.AppendLine($"{indent}/\\ UNCHANGED <<approvals, escalated, agentSteps, correlationCostCents, correlationTokens{FormatActorVarsSuffix(spec)}>>");
-            sb.AppendLine();
         }
 
         sb.AppendLine(@"\* --- Deterministic Actor Handler Steps ---");
+        var resumeSpecs = new List<YieldResumeSpec>();
         foreach (var a in spec.Actors)
         {
+            var stateFieldSet = a.StateFields.Select(f => f.Name).ToHashSet(StringComparer.Ordinal);
             for (int hi = 0; hi < a.Handlers.Count; hi++)
             {
                 var h = a.Handlers[hi];
@@ -147,52 +238,278 @@ public static class TlaEmitter
                 nextDisjuncts.Add(stepName);
 
                 var sourcesSet = "{" + string.Join(", ", h.AllowedSources.Select(Quote)) + "}";
-                var otherActorVars = spec.Actors.Where(x => x.Name != a.Name).Select(x => $"actor_{x.Name}").ToList();
-                var unchOther = otherActorVars.Count > 0 ? ", " + string.Join(", ", otherActorVars) : "";
+                var paramAlias = $"_ao_p_{SafeId(h.ParamName)}";
 
                 sb.AppendLine($"{stepName} ==");
-                sb.AppendLine("  \\E msg \\in mailboxes :");
-                sb.AppendLine($"    /\\ msg.dst = {Quote(a.Name)}");
-                sb.AppendLine($"    /\\ msg.type = {Quote(h.MsgType)}");
-                sb.AppendLine($"    /\\ msg.src \\in {sourcesSet}");
-                sb.AppendLine($"    /\\ msg.key \\in Keys_{a.Name}");
-                sb.AppendLine($"    /\\ LET key == msg.key");
-                sb.AppendLine($"           {h.ParamName} == msg.payload");
-                sb.AppendLine($"           st0 == actor_{a.Name}[key]");
-                sb.AppendLine($"           mb0 == mailboxes \\ {{msg}}");
-                sb.AppendLine($"           ap0 == approvals");
-                sb.AppendLine($"           es0 == escalated IN");
+                sb.AppendLine("  \\E _ao_msg \\in mailboxes :");
+                sb.AppendLine($"    /\\ _ao_msg.dst = {Quote(a.Name)}");
+                sb.AppendLine($"    /\\ _ao_msg.type = {Quote(h.MsgType)}");
+                sb.AppendLine($"    /\\ _ao_msg.src \\in {sourcesSet}");
+                sb.AppendLine($"    /\\ _ao_msg.key \\in Keys_{a.Name}");
 
-                var stateFieldSet = a.StateFields.Select(f => f.Name).ToHashSet(StringComparer.Ordinal);
-                var localVars = new HashSet<string>(StringComparer.Ordinal) { h.ParamName };
+                // For repeating timers/reminders, pre-enqueue next tick (tick+1 <= MaxRepeatTicks) into _ao_mb0;
+                // cancel_timer/cancel_reminder inside the handler body cleanly removes it!
+                string mb0Expr = "mailboxes \\ {_ao_msg}";
+                if (h.HandlerKind == "reminder")
+                {
+                    mb0Expr = $"IF _ao_msg.payload.rep /\\ _ao_msg.payload.tick < MaxRepeatTicks THEN (mailboxes \\ {{_ao_msg}}) \\cup {{[_ao_msg EXCEPT !.payload.tick = @ + 1]}} ELSE mailboxes \\ {{_ao_msg}}";
+                }
+
+                bool isRepeatingTimerHandler = h.HandlerKind == "timer";
+                var localAliases = new Dictionary<string, string>(StringComparer.Ordinal) { [h.ParamName] = paramAlias };
                 int counter = 0;
-                var bodyTla = RenderHandlerStmts(
-                    spec, verify, a, h.Body, 0,
-                    "st0", "mb0", "ap0", "es0",
-                    stateFieldSet, localVars, roleNames, enumValues,
-                    msgByName, actorByName, judgeByName, toolByName, externByName,
-                    idValues, hashValues, unchOther, ref counter, indent: "       ");
-                sb.AppendLine(bodyTla);
+                bool canYield = hasReentrant && (a.IsReentrant || h.IsReentrant);
+
+                if (isRepeatingTimerHandler)
+                {
+                    // Repeating timer: nondeterministically either queue next tick OR drop next tick!
+                    var mb0Keep = $"IF _ao_msg.payload.rep /\\ _ao_msg.payload.tick < MaxRepeatTicks THEN (mailboxes \\ {{_ao_msg}}) \\cup {{[_ao_msg EXCEPT !.payload.tick = @ + 1]}} ELSE mailboxes \\ {{_ao_msg}}";
+                    var mb0Drop = "mailboxes \\ {_ao_msg}";
+                    var bodyKeep = RenderHandlerStmts(
+                        spec, verify, a, hi, h.ParamName, h.Body, 0,
+                        "_ao_st0", "_ao_st0", "_ao_mb0", "_ao_ap0", "_ao_es0", hasReentrant ? "_ao_su0" : null,
+                        0, stateFieldSet, new Dictionary<string, string>(localAliases, StringComparer.Ordinal),
+                        roleNames, enumValues, msgByName, actorByName, judgeByName, toolByName, externByName,
+                        decisionByName, decisionTunables, idValues, hashValues, vars, useStepParity,
+                        allowYield: canYield, resumeSpecs, ref counter, indent: "           ");
+                    var bodyDrop = RenderHandlerStmts(
+                        spec, verify, a, hi, h.ParamName, h.Body, 0,
+                        "_ao_st0", "_ao_st0", "_ao_mb0", "_ao_ap0", "_ao_es0", hasReentrant ? "_ao_su0" : null,
+                        0, stateFieldSet, new Dictionary<string, string>(localAliases, StringComparer.Ordinal),
+                        roleNames, enumValues, msgByName, actorByName, judgeByName, toolByName, externByName,
+                        decisionByName, decisionTunables, idValues, hashValues, vars, useStepParity,
+                        allowYield: false, resumeSpecs, ref counter, indent: "           ");
+
+                    sb.AppendLine("    /\\ (\\/ (LET _ao_key == _ao_msg.key");
+                    sb.AppendLine($"               {paramAlias} == _ao_msg.payload");
+                    sb.AppendLine($"               _ao_st0 == actor_{a.Name}[_ao_key]");
+                    sb.AppendLine($"               _ao_mb0 == {mb0Keep}");
+                    sb.AppendLine("               _ao_ap0 == approvals");
+                    sb.AppendLine("               _ao_es0 == escalated");
+                    if (hasReentrant) sb.AppendLine("               _ao_su0 == suspended");
+                    sb.AppendLine("           IN");
+                    sb.AppendLine(bodyKeep + ")");
+                    sb.AppendLine("        \\/ (LET _ao_key == _ao_msg.key");
+                    sb.AppendLine($"               {paramAlias} == _ao_msg.payload");
+                    sb.AppendLine($"               _ao_st0 == actor_{a.Name}[_ao_key]");
+                    sb.AppendLine($"               _ao_mb0 == {mb0Drop}");
+                    sb.AppendLine("               _ao_ap0 == approvals");
+                    sb.AppendLine("               _ao_es0 == escalated");
+                    if (hasReentrant) sb.AppendLine("               _ao_su0 == suspended");
+                    sb.AppendLine("           IN");
+                    sb.AppendLine(bodyDrop + "))");
+                    sb.AppendLine();
+                }
+                else
+                {
+                    sb.AppendLine("    /\\ LET _ao_key == _ao_msg.key");
+                    sb.AppendLine($"           {paramAlias} == _ao_msg.payload");
+                    sb.AppendLine($"           _ao_st0 == actor_{a.Name}[_ao_key]");
+                    sb.AppendLine($"           _ao_mb0 == {mb0Expr}");
+                    sb.AppendLine("           _ao_ap0 == approvals");
+                    sb.AppendLine("           _ao_es0 == escalated");
+                    if (hasReentrant) sb.AppendLine("           _ao_su0 == suspended");
+                    sb.AppendLine("       IN");
+
+                    var bodyTla = RenderHandlerStmts(
+                        spec, verify, a, hi, h.ParamName, h.Body, 0,
+                        "_ao_st0", "_ao_st0", "_ao_mb0", "_ao_ap0", "_ao_es0", hasReentrant ? "_ao_su0" : null,
+                        0, stateFieldSet, localAliases, roleNames, enumValues,
+                        msgByName, actorByName, judgeByName, toolByName, externByName,
+                        decisionByName, decisionTunables, idValues, hashValues, vars, useStepParity,
+                        allowYield: canYield, resumeSpecs, ref counter, indent: "       ");
+                    sb.AppendLine(bodyTla);
+                    sb.AppendLine();
+                }
+            }
+        }
+
+        // Emit Reentrant Resume Steps
+        if (resumeSpecs.Count > 0)
+        {
+            sb.AppendLine(@"\* --- Reentrant Actor Turn Resume Steps (with state rebasing) ---");
+            foreach (var rs in resumeSpecs)
+            {
+                var stepName = $"Actor_{rs.Actor.Name}_H{rs.HandlerIdx}_Resume{rs.YieldId}_Step";
+                nextDisjuncts.Add(stepName);
+
+                var stateFieldSet = rs.Actor.StateFields.Select(f => f.Name).ToHashSet(StringComparer.Ordinal);
+                var paramAlias = $"_ao_p_{SafeId(rs.ParamName)}";
+                var localAliases = new Dictionary<string, string>(StringComparer.Ordinal) { [rs.ParamName] = paramAlias };
+                int counter = 0;
+
+                string rebasedSt = rs.Actor.StateFields.Count == 0
+                    ? "_ao_fresh"
+                    : "[" + string.Join(", ", rs.Actor.StateFields.Select(sf =>
+                    {
+                        var fid = SafeId(sf.Name);
+                        return $"{fid} |-> IF _ao_s.preSt.{fid} # _ao_s.origSt.{fid} THEN _ao_s.preSt.{fid} ELSE _ao_fresh.{fid}";
+                    })) + "]";
+
+                sb.AppendLine($"{stepName} ==");
+                sb.AppendLine("  \\E _ao_s \\in suspended :");
+                sb.AppendLine($"    /\\ _ao_s.actor = {Quote(rs.Actor.Name)}");
+                sb.AppendLine($"    /\\ _ao_s.hid = {rs.HandlerIdx}");
+                sb.AppendLine($"    /\\ _ao_s.yid = {rs.YieldId}");
+                sb.AppendLine("    /\\ LET _ao_key == _ao_s.key");
+                sb.AppendLine($"           {paramAlias} == _ao_s.payload");
+                sb.AppendLine($"           _ao_fresh == actor_{rs.Actor.Name}[_ao_key]");
+                sb.AppendLine($"           _ao_st0 == {rebasedSt}");
+                sb.AppendLine("           _ao_mb0 == mailboxes");
+                sb.AppendLine("           _ao_ap0 == approvals");
+                sb.AppendLine("           _ao_es0 == escalated");
+                sb.AppendLine("           _ao_su0 == suspended \\ {_ao_s}");
+                foreach (var locName in rs.CapturedLocals)
+                {
+                    if (locName == rs.ParamName) continue;
+                    var alias = $"_ao_l_{SafeId(locName)}_{++counter}";
+                    localAliases[locName] = alias;
+                    sb.AppendLine($"           {alias} == _ao_s.locals.{SafeId(locName)}");
+                }
+                sb.AppendLine("       IN");
+
+                string resumeBody;
+                switch (rs.YieldStmt)
+                {
+                    case LetCallStmt lc:
+                    {
+                        if (lc.VarName is null)
+                        {
+                            resumeBody = RenderHandlerStmts(
+                                spec, verify, rs.Actor, rs.HandlerIdx, rs.ParamName, rs.RemainingStmts, 0,
+                                "_ao_st0", "_ao_st0", "_ao_mb0", "_ao_ap0", "_ao_es0", "_ao_su0",
+                                0, stateFieldSet, localAliases, roleNames, enumValues,
+                                msgByName, actorByName, judgeByName, toolByName, externByName,
+                                decisionByName, decisionTunables, idValues, hashValues, vars, useStepParity,
+                                allowYield: false, resumeSpecs, ref counter, indent: "       ");
+                        }
+                        else
+                        {
+                            var retType = toolByName.GetValueOrDefault(lc.ToolName)?.OpDecls.FirstOrDefault(o => o.Name == lc.OpName)?.ReturnType ?? "Str";
+                            var dom = DomainForToolReturn(lc.OpName, retType, verify, spec, idValues, hashValues);
+                            var varAlias = $"_ao_l_{SafeId(lc.VarName)}_{++counter}";
+                            localAliases[lc.VarName] = varAlias;
+                            var rest = RenderHandlerStmts(
+                                spec, verify, rs.Actor, rs.HandlerIdx, rs.ParamName, rs.RemainingStmts, 0,
+                                "_ao_st0", "_ao_st0", "_ao_mb0", "_ao_ap0", "_ao_es0", "_ao_su0",
+                                0, stateFieldSet, localAliases, roleNames, enumValues,
+                                msgByName, actorByName, judgeByName, toolByName, externByName,
+                                decisionByName, decisionTunables, idValues, hashValues, vars, useStepParity,
+                                allowYield: false, resumeSpecs, ref counter, indent: "         ");
+                            resumeBody = $"       \\E {varAlias} \\in {{{string.Join(", ", dom)}}} :\n{rest}";
+                        }
+                        break;
+                    }
+                    case LetExternStmt le:
+                    {
+                        var extDecl = externByName.GetValueOrDefault(le.ExternName);
+                        var dom = DomainForExternReturn(le.ExternName, extDecl?.ReturnType ?? "Str", verify, spec, idValues, hashValues);
+                        var varAlias = $"_ao_l_{SafeId(le.VarName)}_{++counter}";
+                        localAliases[le.VarName] = varAlias;
+                        var rest = RenderHandlerStmts(
+                            spec, verify, rs.Actor, rs.HandlerIdx, rs.ParamName, rs.RemainingStmts, 0,
+                            "_ao_st0", "_ao_st0", "_ao_mb0", "_ao_ap0", "_ao_es0", "_ao_su0",
+                            0, stateFieldSet, localAliases, roleNames, enumValues,
+                            msgByName, actorByName, judgeByName, toolByName, externByName,
+                            decisionByName, decisionTunables, idValues, hashValues, vars, useStepParity,
+                            allowYield: false, resumeSpecs, ref counter, indent: "         ");
+                        if (extDecl?.Ensures is not null)
+                        {
+                            var ensAliases = new Dictionary<string, string>(StringComparer.Ordinal) { ["result"] = varAlias };
+                            for (int pi = 0; pi < extDecl.Params.Count && pi < rs.CapturedExternArgNames.Count; pi++)
+                                ensAliases[extDecl.Params[pi].Name] = $"_ao_s.eargs.{SafeId(rs.CapturedExternArgNames[pi])}";
+                            var ensTla = RenderExpr(extDecl.Ensures, new ExprRenderContext(roleNames, enumValues, LocalAliases: ensAliases));
+                            resumeBody = $"       \\E {varAlias} \\in {{{string.Join(", ", dom)}}} :\n         (({ensTla}) /\\\n{rest})";
+                        }
+                        else
+                        {
+                            resumeBody = $"       \\E {varAlias} \\in {{{string.Join(", ", dom)}}} :\n{rest}";
+                        }
+                        break;
+                    }
+                    case LetJudgeStmt lj:
+                    {
+                        var varAlias = $"_ao_l_{SafeId(lj.VarName)}_{++counter}";
+                        localAliases[lj.VarName] = varAlias;
+                        var rest = RenderHandlerStmts(
+                            spec, verify, rs.Actor, rs.HandlerIdx, rs.ParamName, rs.RemainingStmts, 0,
+                            "_ao_st0", "_ao_st0", "_ao_mb0", "_ao_ap0", "_ao_es0", "_ao_su0",
+                            0, stateFieldSet, localAliases, roleNames, enumValues,
+                            msgByName, actorByName, judgeByName, toolByName, externByName,
+                            decisionByName, decisionTunables, idValues, hashValues, vars, useStepParity,
+                            allowYield: false, resumeSpecs, ref counter, indent: "         ");
+                        resumeBody = $"       \\E {varAlias} \\in Judge_{lj.JudgeName}_Cells :\n{rest}";
+                        break;
+                    }
+                    default:
+                        resumeBody = "       FALSE";
+                        break;
+                }
+                sb.AppendLine(resumeBody);
                 sb.AppendLine();
             }
         }
 
         sb.AppendLine(@"\* --- Demonic Nondeterministic Agent Abstractions ---");
+        int agentStepCostCents = verify.Bounds.TryGetValue("AgentStepCostUsd", out var acv) && acv.Count > 0
+            ? (int)Math.Round(Convert.ToDouble(acv[0], CultureInfo.InvariantCulture) * 100.0)
+            : 25;
+        int agentStepTokens = verify.Bounds.TryGetValue("AgentStepTokens", out var atv) && atv.Count > 0
+            ? Convert.ToInt32(atv[0], CultureInfo.InvariantCulture)
+            : 1000;
+
+        var budgetGuards = new List<string>();
+        bool anyBudgetEscalates = false;
+        foreach (var b in spec.Budgets)
+        {
+            if (b.MaxUsdPerCorrelation is double mu)
+                budgetGuards.Add($"(correlationCostCents + {agentStepCostCents} <= {(int)Math.Round(mu * 100.0)})");
+            if (b.MaxTokensPerCorrelation is int mt)
+                budgetGuards.Add($"(correlationTokens + {agentStepTokens} <= {mt})");
+            if (string.Equals(b.OnExceededAction, "escalate", StringComparison.OrdinalIgnoreCase) && b.EscalateRole is not null)
+                anyBudgetEscalates = true;
+        }
+        string budgetOkExpr = budgetGuards.Count > 0 ? string.Join(" /\\ ", budgetGuards) : "TRUE";
+
         foreach (var ag in spec.Agents)
         {
             var stepName = $"Agent_{ag.Name}_Step";
             nextDisjuncts.Add(stepName);
 
             sb.AppendLine($"{stepName} ==");
-            sb.AppendLine("  /\\ agentSteps < MaxAgentSteps");
-            sb.AppendLine("  /\\ \\E msg \\in mailboxes :");
-            sb.AppendLine($"       /\\ msg.dst = {Quote(ag.Name)}");
-            sb.AppendLine("       /\\ agentSteps' = agentSteps + 1");
-            sb.AppendLine("       /\\ correlationCostCents' = correlationCostCents + 25");
-            sb.AppendLine("       /\\ correlationTokens' = correlationTokens + 1000");
-            sb.AppendLine("       /\\ (\\/ (escalated' = escalated \\cup {msg.key}");
-            sb.AppendLine("                /\\ mailboxes' = mailboxes \\ {msg}");
-            sb.AppendLine($"                /\\ UNCHANGED <<approvals, worldFired{FormatActorVarsSuffix(spec)}>>)");
+            sb.AppendLine("  \\E _ao_msg \\in mailboxes :");
+            sb.AppendLine($"    /\\ _ao_msg.dst = {Quote(ag.Name)}");
+            // Disjunct 1: MaxAgentSteps reached -> escalate!
+            sb.AppendLine("    /\\ (\\/ (/\\ agentSteps >= MaxAgentSteps");
+            sb.AppendLine("            /\\ escalated' = escalated \\cup {_ao_msg.key}");
+            sb.AppendLine("            /\\ mailboxes' = mailboxes \\ {_ao_msg}");
+            if (useStepParity) sb.AppendLine($"            {parityUpdate}");
+            sb.AppendLine($"            {FormatUnchanged("escalated", "mailboxes")})");
+
+            // Disjunct 2: Budget cap reached -> escalate or halt!
+            if (budgetGuards.Count > 0)
+            {
+                sb.AppendLine($"        \\/ (/\\ agentSteps < MaxAgentSteps /\\ ~({budgetOkExpr})");
+                sb.AppendLine("            /\\ mailboxes' = mailboxes \\ {_ao_msg}");
+                if (anyBudgetEscalates)
+                {
+                    sb.AppendLine("            /\\ escalated' = escalated \\cup {_ao_msg.key}");
+                    if (useStepParity) sb.AppendLine($"            {parityUpdate}");
+                    sb.AppendLine($"            {FormatUnchanged("escalated", "mailboxes")})");
+                }
+                else
+                {
+                    if (useStepParity) sb.AppendLine($"            {parityUpdate}");
+                    sb.AppendLine($"            {FormatUnchanged("mailboxes")})");
+                }
+            }
+
+            // Disjunct 3: Normal demonic agent step within step & budget caps
+            sb.AppendLine($"        \\/ (/\\ agentSteps < MaxAgentSteps{(budgetGuards.Count > 0 ? $" /\\ {budgetOkExpr}" : "")}");
+            sb.AppendLine("            /\\ (\\/ (/\\ escalated' = escalated \\cup {_ao_msg.key}");
+            sb.AppendLine("                    /\\ mailboxes' = mailboxes \\ {_ao_msg}");
+            if (useStepParity) sb.AppendLine($"                    {parityUpdate}");
+            sb.AppendLine($"                    {FormatUnchanged("escalated", "mailboxes")})");
 
             foreach (var route in ag.Emits)
             {
@@ -201,8 +518,12 @@ public static class TlaEmitter
                 {
                     if (tgt == "External")
                     {
-                        sb.AppendLine("           \\/ (mailboxes' = mailboxes \\ {msg}");
-                        sb.AppendLine($"                /\\ UNCHANGED <<approvals, escalated, worldFired{FormatActorVarsSuffix(spec)}>>)");
+                        sb.AppendLine("                \\/ (/\\ agentSteps' = agentSteps + 1");
+                        sb.AppendLine($"                    /\\ correlationCostCents' = correlationCostCents + {agentStepCostCents}");
+                        sb.AppendLine($"                    /\\ correlationTokens' = correlationTokens + {agentStepTokens}");
+                        sb.AppendLine("                    /\\ mailboxes' = mailboxes \\ {_ao_msg}");
+                        if (useStepParity) sb.AppendLine($"                    {parityUpdate}");
+                        sb.AppendLine($"                    {FormatUnchanged("agentSteps", "correlationCostCents", "correlationTokens", "mailboxes")})");
                         continue;
                     }
 
@@ -215,36 +536,45 @@ public static class TlaEmitter
                         var dom = DomainForField(f, verify, spec, idValues, hashValues);
                         if (f.TypeName == "Id")
                         {
-                            payloadParts.Add($"{f.Name} |-> msg.key");
+                            payloadParts.Add($"{SafeId(f.Name)} |-> _ao_msg.key");
                         }
                         else if (dom.Count == 1)
                         {
-                            payloadParts.Add($"{f.Name} |-> {dom[0]}");
+                            payloadParts.Add($"{SafeId(f.Name)} |-> {dom[0]}");
                         }
                         else
                         {
-                            var qv = $"v_{f.Name}";
+                            var qv = $"_ao_v_{SafeId(f.Name)}";
                             quantifiers.Add($"{qv} \\in {{{string.Join(", ", dom)}}}");
-                            payloadParts.Add($"{f.Name} |-> {qv}");
+                            payloadParts.Add($"{SafeId(f.Name)} |-> {qv}");
                         }
                     }
 
-                    var keyExpr = keyField is not null ? "msg.key" : "\"singleton\"";
-                    var newMsg = $"[src |-> {Quote(ag.Name)}, dst |-> {Quote(tgt)}, type |-> {Quote(route.MsgType)}, key |-> {keyExpr}, payload |-> [{string.Join(", ", payloadParts)}]]";
+                    var keyExpr = keyField is not null ? "_ao_msg.key" : "\"singleton\"";
+                    var pStr = payloadParts.Count == 0 ? "[_empty |-> TRUE]" : "[" + string.Join(", ", payloadParts) + "]";
+                    var newMsg = $"[src |-> {Quote(ag.Name)}, dst |-> {Quote(tgt)}, type |-> {Quote(route.MsgType)}, key |-> {keyExpr}, payload |-> {pStr}]";
                     if (quantifiers.Count > 0)
                     {
-                        sb.AppendLine($"           \\/ (\\E {string.Join(", ", quantifiers)} :");
-                        sb.AppendLine($"                 /\\ mailboxes' = (mailboxes \\ {{msg}}) \\cup {{{newMsg}}}");
-                        sb.AppendLine($"                 /\\ UNCHANGED <<approvals, escalated, worldFired{FormatActorVarsSuffix(spec)}>>)");
+                        sb.AppendLine($"                \\/ (\\E {string.Join(", ", quantifiers)} :");
+                        sb.AppendLine("                      /\\ agentSteps' = agentSteps + 1");
+                        sb.AppendLine($"                      /\\ correlationCostCents' = correlationCostCents + {agentStepCostCents}");
+                        sb.AppendLine($"                      /\\ correlationTokens' = correlationTokens + {agentStepTokens}");
+                        sb.AppendLine($"                      /\\ mailboxes' = (mailboxes \\ {{_ao_msg}}) \\cup {{{newMsg}}}");
+                        if (useStepParity) sb.AppendLine($"                      {parityUpdate}");
+                        sb.AppendLine($"                      {FormatUnchanged("agentSteps", "correlationCostCents", "correlationTokens", "mailboxes")})");
                     }
                     else
                     {
-                        sb.AppendLine($"           \\/ (/\\ mailboxes' = (mailboxes \\ {{msg}}) \\cup {{{newMsg}}}");
-                        sb.AppendLine($"                /\\ UNCHANGED <<approvals, escalated, worldFired{FormatActorVarsSuffix(spec)}>>)");
+                        sb.AppendLine("                \\/ (/\\ agentSteps' = agentSteps + 1");
+                        sb.AppendLine($"                    /\\ correlationCostCents' = correlationCostCents + {agentStepCostCents}");
+                        sb.AppendLine($"                    /\\ correlationTokens' = correlationTokens + {agentStepTokens}");
+                        sb.AppendLine($"                    /\\ mailboxes' = (mailboxes \\ {{_ao_msg}}) \\cup {{{newMsg}}}");
+                        if (useStepParity) sb.AppendLine($"                    {parityUpdate}");
+                        sb.AppendLine($"                    {FormatUnchanged("agentSteps", "correlationCostCents", "correlationTokens", "mailboxes")})");
                     }
                 }
             }
-            sb.AppendLine("          )");
+            sb.AppendLine("               )))");
             sb.AppendLine();
         }
 
@@ -254,19 +584,50 @@ public static class TlaEmitter
             var payloadParts = new List<string>();
             foreach (var f in agMsg.Fields)
             {
-                if (f.TypeName == "Id") payloadParts.Add($"{f.Name} |-> pa.key");
-                else if (f.Name == "role") payloadParts.Add($"{f.Name} |-> pa.role");
-                else if (f.Name == "payload_hash" || f.TypeName == "Hash") payloadParts.Add($"{f.Name} |-> pa.hash");
-                else payloadParts.Add($"{f.Name} |-> \"ok\"");
+                if (f.TypeName == "Id") payloadParts.Add($"{SafeId(f.Name)} |-> _ao_pa.key");
+                else if (f.Name == "role") payloadParts.Add($"{SafeId(f.Name)} |-> _ao_pa.role");
+                else if (f.Name == "payload_hash" || f.TypeName == "Hash") payloadParts.Add($"{SafeId(f.Name)} |-> _ao_pa.hash");
+                else payloadParts.Add($"{SafeId(f.Name)} |-> \"ok\"");
             }
-            sb.AppendLine(@"\* --- Human Role Approval & Timeout Steps ---");
+            var pStr = payloadParts.Count == 0 ? "[_empty |-> TRUE]" : "[" + string.Join(", ", payloadParts) + "]";
+
+            var escalatableRoles = spec.Roles
+                .Where(r => r.TimeoutAction == "escalate" && !string.IsNullOrWhiteSpace(r.EscalateTarget))
+                .ToList();
+
+            sb.AppendLine(@"\* --- Human Role Approval & SLA Timeout/Escalation Steps ---");
             sb.AppendLine("Human_Approval_Step ==");
-            sb.AppendLine("  \\E pa \\in approvals :");
-            sb.AppendLine("    /\\ approvals' = approvals \\ {pa}");
-            sb.AppendLine($"    /\\ (\\/ (/\\ mailboxes' = mailboxes \\cup {{[src |-> pa.role, dst |-> pa.actor, type |-> \"ApprovalGranted\", key |-> pa.key, payload |-> [{string.Join(", ", payloadParts)}]]}}");
-            sb.AppendLine($"            /\\ UNCHANGED <<escalated, worldFired, agentSteps, correlationCostCents, correlationTokens{FormatActorVarsSuffix(spec)}>>)");
-            sb.AppendLine("        \\/ (/\\ escalated' = escalated \\cup {pa.key}");
-            sb.AppendLine($"            /\\ UNCHANGED <<mailboxes, worldFired, agentSteps, correlationCostCents, correlationTokens{FormatActorVarsSuffix(spec)}>>))");
+            sb.AppendLine("  \\E _ao_pa \\in approvals :");
+            sb.AppendLine($"    (\\/ (/\\ approvals' = approvals \\ {{_ao_pa}}");
+            sb.AppendLine($"         /\\ mailboxes' = mailboxes \\cup {{[src |-> _ao_pa.role, dst |-> _ao_pa.actor, type |-> \"ApprovalGranted\", key |-> _ao_pa.key, payload |-> {pStr}]}}");
+            if (useStepParity) sb.AppendLine($"         {parityUpdate}");
+            sb.AppendLine($"         {FormatUnchanged("approvals", "mailboxes")})");
+
+            // Timeout/Reject branch: honor `on_timeout -> escalate(TargetRole)` chains!
+            foreach (var er in escalatableRoles)
+            {
+                sb.AppendLine($"     \\/ (/\\ _ao_pa.role = {Quote(er.Name)}");
+                sb.AppendLine($"         /\\ approvals' = (approvals \\ {{_ao_pa}}) \\cup {{[_ao_pa EXCEPT !.role = {Quote(er.EscalateTarget!)}]}}");
+                if (useStepParity) sb.AppendLine($"         {parityUpdate}");
+                sb.AppendLine($"         {FormatUnchanged("approvals")})");
+            }
+
+            if (escalatableRoles.Count > 0)
+            {
+                var escRoleSet = "{" + string.Join(", ", escalatableRoles.Select(r => Quote(r.Name))) + "}";
+                sb.AppendLine($"     \\/ (/\\ _ao_pa.role \\notin {escRoleSet}");
+                sb.AppendLine("         /\\ approvals' = approvals \\ {_ao_pa}");
+                sb.AppendLine("         /\\ escalated' = escalated \\cup {_ao_pa.key}");
+                if (useStepParity) sb.AppendLine($"         {parityUpdate}");
+                sb.AppendLine($"         {FormatUnchanged("approvals", "escalated")}))");
+            }
+            else
+            {
+                sb.AppendLine("     \\/ (/\\ approvals' = approvals \\ {_ao_pa}");
+                sb.AppendLine("         /\\ escalated' = escalated \\cup {_ao_pa.key}");
+                if (useStepParity) sb.AppendLine($"         {parityUpdate}");
+                sb.AppendLine($"         {FormatUnchanged("approvals", "escalated")}))");
+            }
             sb.AppendLine();
         }
 
@@ -279,8 +640,10 @@ public static class TlaEmitter
         sb.AppendLine("  /\\ agentSteps = 0");
         sb.AppendLine("  /\\ correlationCostCents = 0");
         sb.AppendLine("  /\\ correlationTokens = 0");
+        if (hasReentrant) sb.AppendLine("  /\\ suspended = {}");
+        if (useStepParity) sb.AppendLine("  /\\ stepParity = 0");
         foreach (var a in spec.Actors)
-            sb.AppendLine($"  /\\ actor_{a.Name} = [k \\in Keys_{a.Name} |-> InitState_{a.Name}]");
+            sb.AppendLine($"  /\\ actor_{a.Name} = [_ao_k \\in Keys_{a.Name} |-> InitState_{a.Name}]");
         sb.AppendLine();
 
         sb.AppendLine("Next ==");
@@ -292,36 +655,38 @@ public static class TlaEmitter
         sb.AppendLine(@"\* --- Safety Invariants & Temporal Properties ---");
         foreach (var inv in verify.Invariants)
         {
-            sb.AppendLine($"Inv_{inv.Name} ==");
+            sb.AppendLine($"Inv_{SafeId(inv.Name)} ==");
             if (string.Equals(inv.TargetCollection, "__global__", StringComparison.Ordinal))
             {
-                var gCtx = new ExprRenderContext(roleNames, enumValues, ScaleProbabilities: false, IsGlobalInvariant: true);
+                var gCtx = new ExprRenderContext(roleNames, enumValues, IsGlobalInvariant: true);
                 sb.AppendLine($"  {RenderExpr(inv.Predicate, gCtx)}");
             }
             else
             {
                 var tgtFields = actorByName.GetValueOrDefault(inv.TargetCollection)?.StateFields.Select(f => f.Name).ToHashSet(StringComparer.Ordinal);
-                var invCtx = new ExprRenderContext(roleNames, enumValues, ScaleProbabilities: false, QuantifierVar: inv.QuantifierVar, StateFields: tgtFields);
-                sb.AppendLine($"  \\A k \\in Keys_{inv.TargetCollection} :");
-                sb.AppendLine($"    LET {inv.QuantifierVar} == actor_{inv.TargetCollection}[k] IN {RenderExpr(inv.Predicate, invCtx)}");
+                var qAlias = $"_ao_q_{SafeId(inv.QuantifierVar)}";
+                var invCtx = new ExprRenderContext(roleNames, enumValues, QuantifierVar: inv.QuantifierVar, QuantifierAlias: qAlias, StateFields: tgtFields);
+                sb.AppendLine($"  \\A _ao_k \\in Keys_{inv.TargetCollection} :");
+                sb.AppendLine($"    LET {qAlias} == actor_{inv.TargetCollection}[_ao_k] IN {RenderExpr(inv.Predicate, invCtx)}");
             }
             sb.AppendLine();
         }
 
         foreach (var tmp in verify.Temporals)
         {
-            sb.AppendLine($"Prop_{tmp.Name} ==");
+            sb.AppendLine($"Prop_{SafeId(tmp.Name)} ==");
             if (string.Equals(tmp.TargetCollection, "__global__", StringComparison.Ordinal))
             {
-                var gCtx = new ExprRenderContext(roleNames, enumValues, ScaleProbabilities: false, IsGlobalInvariant: true);
+                var gCtx = new ExprRenderContext(roleNames, enumValues, IsGlobalInvariant: true);
                 sb.AppendLine($"  <>({RenderExpr(tmp.Predicate, gCtx)})");
             }
             else
             {
                 var tgtFields = actorByName.GetValueOrDefault(tmp.TargetCollection)?.StateFields.Select(f => f.Name).ToHashSet(StringComparer.Ordinal);
-                var tmpCtx = new ExprRenderContext(roleNames, enumValues, ScaleProbabilities: false, QuantifierVar: tmp.QuantifierVar, StateFields: tgtFields);
-                sb.AppendLine($"  <>(\\A k \\in Keys_{tmp.TargetCollection} :");
-                sb.AppendLine($"      LET {tmp.QuantifierVar} == actor_{tmp.TargetCollection}[k] IN {RenderExpr(tmp.Predicate, tmpCtx)})");
+                var qAlias = $"_ao_q_{SafeId(tmp.QuantifierVar)}";
+                var tmpCtx = new ExprRenderContext(roleNames, enumValues, QuantifierVar: tmp.QuantifierVar, QuantifierAlias: qAlias, StateFields: tgtFields);
+                sb.AppendLine($"  <>(\\A _ao_k \\in Keys_{tmp.TargetCollection} :");
+                sb.AppendLine($"      LET {qAlias} == actor_{tmp.TargetCollection}[_ao_k] IN {RenderExpr(tmp.Predicate, tmpCtx)})");
             }
             sb.AppendLine();
         }
@@ -335,9 +700,9 @@ public static class TlaEmitter
         var sb = new StringBuilder();
         sb.AppendLine("SPECIFICATION Spec");
         foreach (var inv in verify.Invariants)
-            sb.AppendLine($"INVARIANT Inv_{inv.Name}");
+            sb.AppendLine($"INVARIANT Inv_{SafeId(inv.Name)}");
         foreach (var tmp in verify.Temporals)
-            sb.AppendLine($"PROPERTY Prop_{tmp.Name}");
+            sb.AppendLine($"PROPERTY Prop_{SafeId(tmp.Name)}");
         return sb.ToString();
     }
 
@@ -345,14 +710,19 @@ public static class TlaEmitter
         OrgSpec spec,
         VerifyDecl verify,
         ActorDecl actor,
+        int handlerIdx,
+        string handlerParamName,
         IReadOnlyList<ActorStmt> stmts,
         int index,
+        string origStVar,
         string stVar,
         string mbVar,
         string apVar,
         string esVar,
+        string? suVar,
+        int pathToolCents,
         HashSet<string> stateFields,
-        HashSet<string> localVars,
+        Dictionary<string, string> localAliases,
         HashSet<string> roleNames,
         HashSet<string> enumValues,
         Dictionary<string, MsgDecl> msgByName,
@@ -360,26 +730,84 @@ public static class TlaEmitter
         Dictionary<string, JudgeDecl> judgeByName,
         Dictionary<string, ToolDecl> toolByName,
         Dictionary<string, ExternFnDecl> externByName,
+        Dictionary<string, DecisionDecl> decisionByName,
+        Dictionary<string, DecisionTunableInfo> decisionTunables,
         List<string> idValues,
         List<string> hashValues,
-        string unchOther,
+        List<string> allVars,
+        bool useStepParity,
+        bool allowYield,
+        List<YieldResumeSpec> resumeSpecs,
         ref int counter,
         string indent)
     {
-        var ctx = new ExprRenderContext(roleNames, enumValues, StateVar: stVar, StateFields: stateFields, KeyField: actor.KeyBy?.Name, LocalVars: localVars);
+        var ctx = new ExprRenderContext(roleNames, enumValues, StateVar: stVar, StateFields: stateFields, KeyField: actor.KeyBy?.Name, LocalAliases: localAliases);
+
+        string BuildUnchanged(params string[] modified)
+        {
+            var modSet = new HashSet<string>(modified, StringComparer.Ordinal);
+            if (useStepParity) modSet.Add("stepParity");
+            var kept = allVars.Where(v => !modSet.Contains(v)).ToList();
+            return kept.Count > 0 ? $"/\\ UNCHANGED <<{string.Join(", ", kept)}>>" : "/\\ TRUE";
+        }
 
         if (index >= stmts.Count)
         {
-            int toolCents = stmts.OfType<LetCallStmt>()
-                .Sum(lc => (int)Math.Round((toolByName.GetValueOrDefault(lc.ToolName)?.CostUsd ?? 0.0) * 100.0));
-            return $"{indent}/\\ actor_{actor.Name}' = [actor_{actor.Name} EXCEPT ![key] = {stVar}]\n"
-                 + $"{indent}/\\ mailboxes' = {mbVar}\n"
-                 + $"{indent}/\\ approvals' = {apVar}\n"
-                 + $"{indent}/\\ escalated' = {esVar}\n"
-                 + (toolCents > 0
-                    ? $"{indent}/\\ correlationCostCents' = correlationCostCents + {toolCents}\n"
-                      + $"{indent}/\\ UNCHANGED <<worldFired, agentSteps, correlationTokens{unchOther}>>"
-                    : $"{indent}/\\ UNCHANGED <<worldFired, agentSteps, correlationCostCents, correlationTokens{unchOther}>>");
+            var sbEnd = new StringBuilder();
+            var mod = new List<string> { $"actor_{actor.Name}", "mailboxes", "approvals", "escalated" };
+            sbEnd.AppendLine($"{indent}/\\ actor_{actor.Name}' = [actor_{actor.Name} EXCEPT ![_ao_key] = {stVar}]");
+            sbEnd.AppendLine($"{indent}/\\ mailboxes' = {mbVar}");
+            sbEnd.AppendLine($"{indent}/\\ approvals' = {apVar}");
+            sbEnd.AppendLine($"{indent}/\\ escalated' = {esVar}");
+            if (suVar is not null)
+            {
+                sbEnd.AppendLine($"{indent}/\\ suspended' = {suVar}");
+                mod.Add("suspended");
+            }
+            if (pathToolCents > 0)
+            {
+                sbEnd.AppendLine($"{indent}/\\ correlationCostCents' = correlationCostCents + {pathToolCents}");
+                mod.Add("correlationCostCents");
+            }
+            if (useStepParity)
+                sbEnd.AppendLine($"{indent}/\\ stepParity' = 1 - stepParity");
+            sbEnd.Append($"{indent}{BuildUnchanged(mod.ToArray())}");
+            return sbEnd.ToString();
+        }
+
+        string BuildSuspendDisjunct(ActorStmt yieldStmt, int extraCostCents, IReadOnlyList<string> externArgExprs, IReadOnlyList<string> externArgNames)
+        {
+            int yid = resumeSpecs.Count;
+            var captured = localAliases.Keys.Where(k => k != handlerParamName).OrderBy(k => k, StringComparer.Ordinal).ToList();
+            resumeSpecs.Add(new YieldResumeSpec(
+                actor, handlerIdx, yid, handlerParamName,
+                stmts.Skip(index + 1).ToList(), yieldStmt, captured, externArgNames));
+
+            var localsRec = captured.Count == 0
+                ? "[_empty |-> TRUE]"
+                : "[" + string.Join(", ", captured.Select(k => $"{SafeId(k)} |-> {localAliases[k]}")) + "]";
+            var eargsPart = externArgExprs.Count > 0
+                ? $", eargs |-> [" + string.Join(", ", externArgNames.Zip(externArgExprs, (n, ex) => $"{SafeId(n)} |-> {ex}")) + "]"
+                : "";
+            var suspRec = $"[actor |-> {Quote(actor.Name)}, key |-> _ao_key, hid |-> {handlerIdx}, yid |-> {yid}, payload |-> {localAliases[handlerParamName]}, preSt |-> {stVar}, origSt |-> {origStVar}, locals |-> {localsRec}{eargsPart}]";
+
+            int totalCost = pathToolCents + extraCostCents;
+            var mod = new List<string> { "mailboxes", "approvals", "escalated", "suspended" };
+            var sbS = new StringBuilder();
+            sbS.AppendLine($"{indent}  (/\\ Cardinality({suVar}) < 2");
+            sbS.AppendLine($"{indent}   /\\ suspended' = {suVar} \\cup {{{suspRec}}}");
+            sbS.AppendLine($"{indent}   /\\ mailboxes' = {mbVar}");
+            sbS.AppendLine($"{indent}   /\\ approvals' = {apVar}");
+            sbS.AppendLine($"{indent}   /\\ escalated' = {esVar}");
+            if (totalCost > 0)
+            {
+                sbS.AppendLine($"{indent}   /\\ correlationCostCents' = correlationCostCents + {totalCost}");
+                mod.Add("correlationCostCents");
+            }
+            if (useStepParity)
+                sbS.AppendLine($"{indent}   /\\ stepParity' = 1 - stepParity");
+            sbS.Append($"{indent}   {BuildUnchanged(mod.ToArray())})");
+            return sbS.ToString();
         }
 
         var stmt = stmts[index];
@@ -387,17 +815,19 @@ public static class TlaEmitter
         {
             case RequireStmt req:
             {
-                var rest = RenderHandlerStmts(spec, verify, actor, stmts, index + 1, stVar, mbVar, apVar, esVar,
-                    stateFields, localVars, roleNames, enumValues, msgByName, actorByName, judgeByName, toolByName, externByName,
-                    idValues, hashValues, unchOther, ref counter, indent + "  ");
+                var rest = RenderHandlerStmts(spec, verify, actor, handlerIdx, handlerParamName, stmts, index + 1,
+                    origStVar, stVar, mbVar, apVar, esVar, suVar, pathToolCents, stateFields, localAliases, roleNames, enumValues,
+                    msgByName, actorByName, judgeByName, toolByName, externByName, decisionByName, decisionTunables,
+                    idValues, hashValues, allVars, useStepParity, allowYield, resumeSpecs, ref counter, indent + "  ");
                 return $"{indent}(({RenderExpr(req.Condition, ctx)}) /\\\n{rest})";
             }
 
             case StashUntilStmt su:
             {
-                var rest = RenderHandlerStmts(spec, verify, actor, stmts, index + 1, stVar, mbVar, apVar, esVar,
-                    stateFields, localVars, roleNames, enumValues, msgByName, actorByName, judgeByName, toolByName, externByName,
-                    idValues, hashValues, unchOther, ref counter, indent + "  ");
+                var rest = RenderHandlerStmts(spec, verify, actor, handlerIdx, handlerParamName, stmts, index + 1,
+                    origStVar, stVar, mbVar, apVar, esVar, suVar, pathToolCents, stateFields, localAliases, roleNames, enumValues,
+                    msgByName, actorByName, judgeByName, toolByName, externByName, decisionByName, decisionTunables,
+                    idValues, hashValues, allVars, useStepParity, allowYield, resumeSpecs, ref counter, indent + "  ");
                 return $"{indent}(({RenderExpr(su.Condition, ctx)}) /\\\n{rest})";
             }
 
@@ -405,114 +835,202 @@ public static class TlaEmitter
             {
                 if (stateFields.Contains(a.TargetField))
                 {
-                    var nextSt = $"st{++counter}";
+                    var nextSt = $"_ao_st{++counter}";
                     var rhs = RenderExpr(a.Value, ctx);
+                    var fid = SafeId(a.TargetField);
                     var update = a.SetAdd
-                        ? $"[{stVar} EXCEPT !.{a.TargetField} = @ \\cup {{{rhs}}}]"
-                        : $"[{stVar} EXCEPT !.{a.TargetField} = {rhs}]";
-                    var rest = RenderHandlerStmts(spec, verify, actor, stmts, index + 1, nextSt, mbVar, apVar, esVar,
-                        stateFields, localVars, roleNames, enumValues, msgByName, actorByName, judgeByName, toolByName, externByName,
-                        idValues, hashValues, unchOther, ref counter, indent + "  ");
+                        ? $"[{stVar} EXCEPT !.{fid} = @ \\cup {{{rhs}}}]"
+                        : $"[{stVar} EXCEPT !.{fid} = {rhs}]";
+                    var rest = RenderHandlerStmts(spec, verify, actor, handlerIdx, handlerParamName, stmts, index + 1,
+                        origStVar, nextSt, mbVar, apVar, esVar, suVar, pathToolCents, stateFields, localAliases, roleNames, enumValues,
+                        msgByName, actorByName, judgeByName, toolByName, externByName, decisionByName, decisionTunables,
+                        idValues, hashValues, allVars, useStepParity, allowYield, resumeSpecs, ref counter, indent + "  ");
                     return $"{indent}LET {nextSt} == {update} IN\n{rest}";
                 }
                 else
                 {
-                    var nextLocals = new HashSet<string>(localVars, StringComparer.Ordinal) { a.TargetField };
+                    // SSA-version local variable so reassigning `tmp = tmp + 5` never causes SANY duplicate-operator errors!
+                    var ssaName = $"_ao_l_{SafeId(a.TargetField)}_{++counter}";
                     var rhs = RenderExpr(a.Value, ctx);
-                    var rest = RenderHandlerStmts(spec, verify, actor, stmts, index + 1, stVar, mbVar, apVar, esVar,
-                        stateFields, nextLocals, roleNames, enumValues, msgByName, actorByName, judgeByName, toolByName, externByName,
-                        idValues, hashValues, unchOther, ref counter, indent + "  ");
-                    return $"{indent}LET {a.TargetField} == {rhs} IN\n{rest}";
+                    var nextAliases = new Dictionary<string, string>(localAliases, StringComparer.Ordinal) { [a.TargetField] = ssaName };
+                    var rest = RenderHandlerStmts(spec, verify, actor, handlerIdx, handlerParamName, stmts, index + 1,
+                        origStVar, stVar, mbVar, apVar, esVar, suVar, pathToolCents, stateFields, nextAliases, roleNames, enumValues,
+                        msgByName, actorByName, judgeByName, toolByName, externByName, decisionByName, decisionTunables,
+                        idValues, hashValues, allVars, useStepParity, allowYield, resumeSpecs, ref counter, indent + "  ");
+                    return $"{indent}LET {ssaName} == {rhs} IN\n{rest}";
                 }
             }
 
             case LetJudgeStmt lj:
             {
-                var nextLocals = new HashSet<string>(localVars, StringComparer.Ordinal) { lj.VarName };
-                var rest = RenderHandlerStmts(spec, verify, actor, stmts, index + 1, stVar, mbVar, apVar, esVar,
-                    stateFields, nextLocals, roleNames, enumValues, msgByName, actorByName, judgeByName, toolByName, externByName,
-                    idValues, hashValues, unchOther, ref counter, indent + "  ");
-                return $"{indent}\\E {lj.VarName} \\in Judge_{lj.JudgeName}_Cells :\n{rest}";
+                var ssaName = $"_ao_l_{SafeId(lj.VarName)}_{++counter}";
+                var nextAliases = new Dictionary<string, string>(localAliases, StringComparer.Ordinal) { [lj.VarName] = ssaName };
+                var rest = RenderHandlerStmts(spec, verify, actor, handlerIdx, handlerParamName, stmts, index + 1,
+                    origStVar, stVar, mbVar, apVar, esVar, suVar, pathToolCents, stateFields, nextAliases, roleNames, enumValues,
+                    msgByName, actorByName, judgeByName, toolByName, externByName, decisionByName, decisionTunables,
+                    idValues, hashValues, allVars, useStepParity, allowYield, resumeSpecs, ref counter, indent + "    ");
+                var atomic = $"{indent}  (\\E {ssaName} \\in Judge_{lj.JudgeName}_Cells :\n{rest})";
+                if (allowYield && suVar is not null)
+                {
+                    var susp = BuildSuspendDisjunct(lj, 0, [], []);
+                    return $"{indent}(\\/ {atomic.TrimStart()}\n{indent} \\/ {susp.TrimStart()})";
+                }
+                return $"{indent}\\E {ssaName} \\in Judge_{lj.JudgeName}_Cells :\n{rest}";
             }
 
             case LetDecideStmt ld:
             {
-                var nextLocals = new HashSet<string>(localVars, StringComparer.Ordinal) { ld.VarName };
-                var argsTla = string.Join(", ", ld.Args.Select(arg => RenderExpr(arg, ctx)));
-                var rest = RenderHandlerStmts(spec, verify, actor, stmts, index + 1, stVar, mbVar, apVar, esVar,
-                    stateFields, nextLocals, roleNames, enumValues, msgByName, actorByName, judgeByName, toolByName, externByName,
-                    idValues, hashValues, unchOther, ref counter, indent + "  ");
-                return $"{indent}LET {ld.VarName} == Decision_{ld.DecisionName}({argsTla}) IN\n{rest}";
+                var ssaName = $"_ao_l_{SafeId(ld.VarName)}_{++counter}";
+                var nextAliases = new Dictionary<string, string>(localAliases, StringComparer.Ordinal) { [ld.VarName] = ssaName };
+                var argsList = ld.Args.Select(arg => RenderExpr(arg, ctx)).ToList();
+                var tunInfo = decisionTunables.GetValueOrDefault(ld.DecisionName);
+                if (tunInfo is not null && tunInfo.Tunables.Count > 0)
+                {
+                    var tQuants = new List<string>();
+                    for (int ti = 0; ti < tunInfo.Tunables.Count; ti++)
+                    {
+                        var tv = $"_ao_tv_{++counter}";
+                        var t = tunInfo.Tunables[ti];
+                        var vals = new[] { ScaleFloat(t.MinVal), ScaleFloat(t.DefaultVal), ScaleFloat(t.MaxVal) }.Distinct();
+                        tQuants.Add($"{tv} \\in {{{string.Join(", ", vals)}}}");
+                        argsList.Add(tv);
+                    }
+                    var rest = RenderHandlerStmts(spec, verify, actor, handlerIdx, handlerParamName, stmts, index + 1,
+                        origStVar, stVar, mbVar, apVar, esVar, suVar, pathToolCents, stateFields, nextAliases, roleNames, enumValues,
+                        msgByName, actorByName, judgeByName, toolByName, externByName, decisionByName, decisionTunables,
+                        idValues, hashValues, allVars, useStepParity, allowYield, resumeSpecs, ref counter, indent + "    ");
+                    return $"{indent}\\E {string.Join(", ", tQuants)} :\n{indent}  LET {ssaName} == Decision_{ld.DecisionName}({string.Join(", ", argsList)}) IN\n{rest}";
+                }
+                else
+                {
+                    var rest = RenderHandlerStmts(spec, verify, actor, handlerIdx, handlerParamName, stmts, index + 1,
+                        origStVar, stVar, mbVar, apVar, esVar, suVar, pathToolCents, stateFields, nextAliases, roleNames, enumValues,
+                        msgByName, actorByName, judgeByName, toolByName, externByName, decisionByName, decisionTunables,
+                        idValues, hashValues, allVars, useStepParity, allowYield, resumeSpecs, ref counter, indent + "  ");
+                    return $"{indent}LET {ssaName} == Decision_{ld.DecisionName}({string.Join(", ", argsList)}) IN\n{rest}";
+                }
             }
 
             case LetExternStmt le:
             {
-                var dom = DomainForReturn(le.ExternName, externByName.GetValueOrDefault(le.ExternName)?.ReturnType ?? "Str", verify, spec, idValues, hashValues);
-                var nextLocals = new HashSet<string>(localVars, StringComparer.Ordinal) { le.VarName };
-                var rest = RenderHandlerStmts(spec, verify, actor, stmts, index + 1, stVar, mbVar, apVar, esVar,
-                    stateFields, nextLocals, roleNames, enumValues, msgByName, actorByName, judgeByName, toolByName, externByName,
-                    idValues, hashValues, unchOther, ref counter, indent + "  ");
-                return $"{indent}\\E {le.VarName} \\in {{{string.Join(", ", dom)}}} :\n{rest}";
+                var extDecl = externByName.GetValueOrDefault(le.ExternName);
+                var dom = DomainForExternReturn(le.ExternName, extDecl?.ReturnType ?? "Str", verify, spec, idValues, hashValues);
+                var ssaName = $"_ao_l_{SafeId(le.VarName)}_{++counter}";
+                var nextAliases = new Dictionary<string, string>(localAliases, StringComparer.Ordinal) { [le.VarName] = ssaName };
+                var renderedArgs = le.Args.Select(a => RenderExpr(a, ctx)).ToList();
+                var argParamNames = extDecl is not null
+                    ? extDecl.Params.Take(renderedArgs.Count).Select(p => p.Name).ToList()
+                    : renderedArgs.Select((_, i) => $"arg{i}").ToList();
+
+                var rest = RenderHandlerStmts(spec, verify, actor, handlerIdx, handlerParamName, stmts, index + 1,
+                    origStVar, stVar, mbVar, apVar, esVar, suVar, pathToolCents, stateFields, nextAliases, roleNames, enumValues,
+                    msgByName, actorByName, judgeByName, toolByName, externByName, decisionByName, decisionTunables,
+                    idValues, hashValues, allVars, useStepParity, allowYield, resumeSpecs, ref counter, indent + "    ");
+
+                string atomicBody;
+                if (extDecl?.Ensures is not null)
+                {
+                    var ensAliases = new Dictionary<string, string>(StringComparer.Ordinal) { ["result"] = ssaName };
+                    for (int pi = 0; pi < argParamNames.Count; pi++)
+                        ensAliases[argParamNames[pi]] = renderedArgs[pi];
+                    var ensTla = RenderExpr(extDecl.Ensures, new ExprRenderContext(roleNames, enumValues, LocalAliases: ensAliases));
+                    atomicBody = $"\\E {ssaName} \\in {{{string.Join(", ", dom)}}} :\n{indent}    (({ensTla}) /\\\n{rest})";
+                }
+                else
+                {
+                    atomicBody = $"\\E {ssaName} \\in {{{string.Join(", ", dom)}}} :\n{rest}";
+                }
+
+                if (allowYield && suVar is not null)
+                {
+                    var susp = BuildSuspendDisjunct(le, 0, renderedArgs, argParamNames);
+                    return $"{indent}(\\/ ({atomicBody})\n{indent} \\/ {susp.TrimStart()})";
+                }
+                return $"{indent}{atomicBody}";
             }
 
             case LetCallStmt lc:
             {
+                var toolDecl = toolByName.GetValueOrDefault(lc.ToolName);
+                int callCents = (int)Math.Round((toolDecl?.CostUsd ?? 0.0) * 100.0);
+                bool canYieldHere = allowYield && suVar is not null && toolDecl?.Effect != EffectKind.ExternalIrreversible;
+
                 if (lc.VarName is null)
                 {
-                    return RenderHandlerStmts(spec, verify, actor, stmts, index + 1, stVar, mbVar, apVar, esVar,
-                        stateFields, localVars, roleNames, enumValues, msgByName, actorByName, judgeByName, toolByName, externByName,
-                        idValues, hashValues, unchOther, ref counter, indent);
+                    var rest = RenderHandlerStmts(spec, verify, actor, handlerIdx, handlerParamName, stmts, index + 1,
+                        origStVar, stVar, mbVar, apVar, esVar, suVar, pathToolCents + callCents, stateFields, localAliases, roleNames, enumValues,
+                        msgByName, actorByName, judgeByName, toolByName, externByName, decisionByName, decisionTunables,
+                        idValues, hashValues, allVars, useStepParity, allowYield, resumeSpecs, ref counter, indent + (canYieldHere ? "    " : ""));
+                    if (canYieldHere)
+                    {
+                        var susp = BuildSuspendDisjunct(lc, callCents, [], []);
+                        return $"{indent}(\\/ ({rest.TrimStart()})\n{indent} \\/ {susp.TrimStart()})";
+                    }
+                    return rest;
                 }
-                var retType = toolByName.GetValueOrDefault(lc.ToolName)?.OpDecls.FirstOrDefault(o => o.Name == lc.OpName)?.ReturnType ?? "Str";
-                var dom = DomainForReturn(lc.OpName, retType, verify, spec, idValues, hashValues);
-                var nextLocals = new HashSet<string>(localVars, StringComparer.Ordinal) { lc.VarName };
-                var rest = RenderHandlerStmts(spec, verify, actor, stmts, index + 1, stVar, mbVar, apVar, esVar,
-                    stateFields, nextLocals, roleNames, enumValues, msgByName, actorByName, judgeByName, toolByName, externByName,
-                    idValues, hashValues, unchOther, ref counter, indent + "  ");
-                return $"{indent}\\E {lc.VarName} \\in {{{string.Join(", ", dom)}}} :\n{rest}";
+                var retType = toolDecl?.OpDecls.FirstOrDefault(o => o.Name == lc.OpName)?.ReturnType ?? "Str";
+                var dom = DomainForToolReturn(lc.OpName, retType, verify, spec, idValues, hashValues);
+                var ssaName = $"_ao_l_{SafeId(lc.VarName)}_{++counter}";
+                var nextAliases = new Dictionary<string, string>(localAliases, StringComparer.Ordinal) { [lc.VarName] = ssaName };
+                var restBound = RenderHandlerStmts(spec, verify, actor, handlerIdx, handlerParamName, stmts, index + 1,
+                    origStVar, stVar, mbVar, apVar, esVar, suVar, pathToolCents + callCents, stateFields, nextAliases, roleNames, enumValues,
+                    msgByName, actorByName, judgeByName, toolByName, externByName, decisionByName, decisionTunables,
+                    idValues, hashValues, allVars, useStepParity, allowYield, resumeSpecs, ref counter, indent + "    ");
+                var atomic = $"\\E {ssaName} \\in {{{string.Join(", ", dom)}}} :\n{restBound}";
+                if (canYieldHere)
+                {
+                    var susp = BuildSuspendDisjunct(lc, callCents, [], []);
+                    return $"{indent}(\\/ ({atomic})\n{indent} \\/ {susp.TrimStart()})";
+                }
+                return $"{indent}{atomic}";
             }
 
             case AppendMemoryStmt:
             case CurateMemoryStmt:
-                return RenderHandlerStmts(spec, verify, actor, stmts, index + 1, stVar, mbVar, apVar, esVar,
-                    stateFields, localVars, roleNames, enumValues, msgByName, actorByName, judgeByName, toolByName, externByName,
-                    idValues, hashValues, unchOther, ref counter, indent);
+                return RenderHandlerStmts(spec, verify, actor, handlerIdx, handlerParamName, stmts, index + 1,
+                    origStVar, stVar, mbVar, apVar, esVar, suVar, pathToolCents, stateFields, localAliases, roleNames, enumValues,
+                    msgByName, actorByName, judgeByName, toolByName, externByName, decisionByName, decisionTunables,
+                    idValues, hashValues, allVars, useStepParity, allowYield, resumeSpecs, ref counter, indent);
 
             case EmitStmt em:
             {
                 var internalTargets = em.Targets.Where(t => t != "External").ToList();
                 if (internalTargets.Count == 0)
-                    return RenderHandlerStmts(spec, verify, actor, stmts, index + 1, stVar, mbVar, apVar, esVar,
-                        stateFields, localVars, roleNames, enumValues, msgByName, actorByName, judgeByName, toolByName, externByName,
-                        idValues, hashValues, unchOther, ref counter, indent);
+                    return RenderHandlerStmts(spec, verify, actor, handlerIdx, handlerParamName, stmts, index + 1,
+                        origStVar, stVar, mbVar, apVar, esVar, suVar, pathToolCents, stateFields, localAliases, roleNames, enumValues,
+                        msgByName, actorByName, judgeByName, toolByName, externByName, decisionByName, decisionTunables,
+                        idValues, hashValues, allVars, useStepParity, allowYield, resumeSpecs, ref counter, indent);
 
                 var mdecl = msgByName[em.MsgType];
                 var payloadParts = new List<string>();
                 for (int fi = 0; fi < mdecl.Fields.Count; fi++)
                 {
                     var valExpr = fi < em.Args.Count ? RenderExpr(em.Args[fi], ctx) : "\"\"";
-                    payloadParts.Add($"{mdecl.Fields[fi].Name} |-> {valExpr}");
+                    payloadParts.Add($"{SafeId(mdecl.Fields[fi].Name)} |-> {valExpr}");
                 }
+                var pStr = payloadParts.Count == 0 ? "[_empty |-> TRUE]" : "[" + string.Join(", ", payloadParts) + "]";
                 var addedMsgs = new List<string>();
                 foreach (var tgt in internalTargets)
                 {
                     var tgtActor = actorByName.GetValueOrDefault(tgt);
-                    string kExpr = "key";
+                    string kExpr = "_ao_key";
                     if (tgtActor is not null)
                     {
                         if (tgtActor.KeyBy is null) kExpr = "\"singleton\"";
                         else
                         {
                             var kIdx = mdecl.Fields.ToList().FindIndex(f => f.Name == tgtActor.KeyBy.Name);
+                            if (kIdx < 0) kIdx = mdecl.Fields.ToList().FindIndex(f => f.TypeName == "Id");
                             if (kIdx >= 0 && kIdx < em.Args.Count) kExpr = RenderExpr(em.Args[kIdx], ctx);
                         }
                     }
-                    addedMsgs.Add($"[src |-> {Quote(actor.Name)}, dst |-> {Quote(tgt)}, type |-> {Quote(em.MsgType)}, key |-> {kExpr}, payload |-> [{string.Join(", ", payloadParts)}]]");
+                    addedMsgs.Add($"[src |-> {Quote(actor.Name)}, dst |-> {Quote(tgt)}, type |-> {Quote(em.MsgType)}, key |-> {kExpr}, payload |-> {pStr}]");
                 }
-                var nextMb = $"mb{++counter}";
-                var rest = RenderHandlerStmts(spec, verify, actor, stmts, index + 1, stVar, nextMb, apVar, esVar,
-                    stateFields, localVars, roleNames, enumValues, msgByName, actorByName, judgeByName, toolByName, externByName,
-                    idValues, hashValues, unchOther, ref counter, indent + "  ");
+                var nextMb = $"_ao_mb{++counter}";
+                var rest = RenderHandlerStmts(spec, verify, actor, handlerIdx, handlerParamName, stmts, index + 1,
+                    origStVar, stVar, nextMb, apVar, esVar, suVar, pathToolCents, stateFields, localAliases, roleNames, enumValues,
+                    msgByName, actorByName, judgeByName, toolByName, externByName, decisionByName, decisionTunables,
+                    idValues, hashValues, allVars, useStepParity, allowYield, resumeSpecs, ref counter, indent + "  ");
                 return $"{indent}LET {nextMb} == {mbVar} \\cup {{{string.Join(", ", addedMsgs)}}} IN\n{rest}";
             }
 
@@ -520,63 +1038,72 @@ public static class TlaEmitter
             {
                 var rolesTla = RenderExpr(ra.RolesExpr, ctx);
                 var hashTla = RenderExpr(ra.PayloadHashExpr, ctx);
-                var nextAp = $"ap{++counter}";
-                var rest = RenderHandlerStmts(spec, verify, actor, stmts, index + 1, stVar, mbVar, nextAp, esVar,
-                    stateFields, localVars, roleNames, enumValues, msgByName, actorByName, judgeByName, toolByName, externByName,
-                    idValues, hashValues, unchOther, ref counter, indent + "  ");
-                return $"{indent}LET {nextAp} == {apVar} \\cup {{[actor |-> {Quote(actor.Name)}, key |-> key, role |-> r_ap, hash |-> {hashTla}] : r_ap \\in {rolesTla}}} IN\n{rest}";
+                var nextAp = $"_ao_ap{++counter}";
+                var rest = RenderHandlerStmts(spec, verify, actor, handlerIdx, handlerParamName, stmts, index + 1,
+                    origStVar, stVar, mbVar, nextAp, esVar, suVar, pathToolCents, stateFields, localAliases, roleNames, enumValues,
+                    msgByName, actorByName, judgeByName, toolByName, externByName, decisionByName, decisionTunables,
+                    idValues, hashValues, allVars, useStepParity, allowYield, resumeSpecs, ref counter, indent + "  ");
+                return $"{indent}LET {nextAp} == {apVar} \\cup {{[actor |-> {Quote(actor.Name)}, key |-> _ao_key, role |-> _ao_r_ap, hash |-> {hashTla}] : _ao_r_ap \\in {rolesTla}}} IN\n{rest}";
             }
 
             case EscalateStmt:
             {
-                var nextEs = $"es{++counter}";
-                var rest = RenderHandlerStmts(spec, verify, actor, stmts, index + 1, stVar, mbVar, apVar, nextEs,
-                    stateFields, localVars, roleNames, enumValues, msgByName, actorByName, judgeByName, toolByName, externByName,
-                    idValues, hashValues, unchOther, ref counter, indent + "  ");
-                return $"{indent}LET {nextEs} == {esVar} \\cup {{key}} IN\n{rest}";
+                var nextEs = $"_ao_es{++counter}";
+                var rest = RenderHandlerStmts(spec, verify, actor, handlerIdx, handlerParamName, stmts, index + 1,
+                    origStVar, stVar, mbVar, apVar, nextEs, suVar, pathToolCents, stateFields, localAliases, roleNames, enumValues,
+                    msgByName, actorByName, judgeByName, toolByName, externByName, decisionByName, decisionTunables,
+                    idValues, hashValues, allVars, useStepParity, allowYield, resumeSpecs, ref counter, indent + "  ");
+                return $"{indent}LET {nextEs} == {esVar} \\cup {{_ao_key}} IN\n{rest}";
             }
 
             case ScheduleTimerStmt st:
             {
-                // Ephemeral timer: nondeterministically either queued to fire OR dropped on crash/deactivation!
-                var nextMbFire = $"mb{++counter}";
-                var tickMsg = $"[src |-> {Quote(OrgStepKernel.TimerSender)}, dst |-> {Quote(actor.Name)}, type |-> {Quote(OrgStepKernel.TimerMsgType(st.TimerName))}, key |-> key, payload |-> [tick |-> 1]]";
-                var restFire = RenderHandlerStmts(spec, verify, actor, stmts, index + 1, stVar, nextMbFire, apVar, esVar,
-                    stateFields, localVars, roleNames, enumValues, msgByName, actorByName, judgeByName, toolByName, externByName,
-                    idValues, hashValues, unchOther, ref counter, indent + "    ");
-                var restDrop = RenderHandlerStmts(spec, verify, actor, stmts, index + 1, stVar, mbVar, apVar, esVar,
-                    stateFields, localVars, roleNames, enumValues, msgByName, actorByName, judgeByName, toolByName, externByName,
-                    idValues, hashValues, unchOther, ref counter, indent + "    ");
-                return $"{indent}(\\/ (LET {nextMbFire} == {mbVar} \\cup {{{tickMsg}}} IN\n{restFire})\n{indent} \\/ ({restDrop.TrimStart()}))";
+                var nextMbFire = $"_ao_mb{++counter}";
+                var repBool = st.EveryDuration is not null ? "TRUE" : "FALSE";
+                var tickMsg = $"[src |-> {Quote(OrgStepKernel.TimerSender)}, dst |-> {Quote(actor.Name)}, type |-> {Quote(OrgStepKernel.TimerMsgType(st.TimerName))}, key |-> _ao_key, payload |-> [tick |-> 1, rep |-> {repBool}]]";
+                var stripped = $"{{_ao_m \\in {mbVar} : ~(_ao_m.dst = {Quote(actor.Name)} /\\ _ao_m.key = _ao_key /\\ _ao_m.type = {Quote(OrgStepKernel.TimerMsgType(st.TimerName))})}}";
+                var restFire = RenderHandlerStmts(spec, verify, actor, handlerIdx, handlerParamName, stmts, index + 1,
+                    origStVar, stVar, nextMbFire, apVar, esVar, suVar, pathToolCents, stateFields, localAliases, roleNames, enumValues,
+                    msgByName, actorByName, judgeByName, toolByName, externByName, decisionByName, decisionTunables,
+                    idValues, hashValues, allVars, useStepParity, allowYield, resumeSpecs, ref counter, indent + "    ");
+                var restDrop = RenderHandlerStmts(spec, verify, actor, handlerIdx, handlerParamName, stmts, index + 1,
+                    origStVar, stVar, mbVar, apVar, esVar, suVar, pathToolCents, stateFields, localAliases, roleNames, enumValues,
+                    msgByName, actorByName, judgeByName, toolByName, externByName, decisionByName, decisionTunables,
+                    idValues, hashValues, allVars, useStepParity, allowYield, resumeSpecs, ref counter, indent + "    ");
+                return $"{indent}(\\/ (LET {nextMbFire} == {stripped} \\cup {{{tickMsg}}} IN\n{restFire})\n{indent} \\/ ({restDrop.TrimStart()}))";
             }
 
             case CancelTimerStmt ctStmt:
             {
-                var nextMb = $"mb{++counter}";
-                var rest = RenderHandlerStmts(spec, verify, actor, stmts, index + 1, stVar, nextMb, apVar, esVar,
-                    stateFields, localVars, roleNames, enumValues, msgByName, actorByName, judgeByName, toolByName, externByName,
-                    idValues, hashValues, unchOther, ref counter, indent + "  ");
-                return $"{indent}LET {nextMb} == {{m \\in {mbVar} : ~(m.dst = {Quote(actor.Name)} /\\ m.key = key /\\ m.type = {Quote(OrgStepKernel.TimerMsgType(ctStmt.TimerName))})}} IN\n{rest}";
+                var nextMb = $"_ao_mb{++counter}";
+                var rest = RenderHandlerStmts(spec, verify, actor, handlerIdx, handlerParamName, stmts, index + 1,
+                    origStVar, stVar, nextMb, apVar, esVar, suVar, pathToolCents, stateFields, localAliases, roleNames, enumValues,
+                    msgByName, actorByName, judgeByName, toolByName, externByName, decisionByName, decisionTunables,
+                    idValues, hashValues, allVars, useStepParity, allowYield, resumeSpecs, ref counter, indent + "  ");
+                return $"{indent}LET {nextMb} == {{_ao_m \\in {mbVar} : ~(_ao_m.dst = {Quote(actor.Name)} /\\ _ao_m.key = _ao_key /\\ _ao_m.type = {Quote(OrgStepKernel.TimerMsgType(ctStmt.TimerName))})}} IN\n{rest}";
             }
 
             case ScheduleReminderStmt sr:
             {
-                // Durable reminder: always queued (survives crashes/deactivation)
-                var nextMb = $"mb{++counter}";
-                var tickMsg = $"[src |-> {Quote(OrgStepKernel.ReminderSender)}, dst |-> {Quote(actor.Name)}, type |-> {Quote(OrgStepKernel.ReminderMsgType(sr.ReminderName))}, key |-> key, payload |-> [tick |-> 1]]";
-                var rest = RenderHandlerStmts(spec, verify, actor, stmts, index + 1, stVar, nextMb, apVar, esVar,
-                    stateFields, localVars, roleNames, enumValues, msgByName, actorByName, judgeByName, toolByName, externByName,
-                    idValues, hashValues, unchOther, ref counter, indent + "  ");
-                return $"{indent}LET {nextMb} == {mbVar} \\cup {{{tickMsg}}} IN\n{rest}";
+                var nextMb = $"_ao_mb{++counter}";
+                var repBool = sr.EveryDuration is not null ? "TRUE" : "FALSE";
+                var tickMsg = $"[src |-> {Quote(OrgStepKernel.ReminderSender)}, dst |-> {Quote(actor.Name)}, type |-> {Quote(OrgStepKernel.ReminderMsgType(sr.ReminderName))}, key |-> _ao_key, payload |-> [tick |-> 1, rep |-> {repBool}]]";
+                var stripped = $"{{_ao_m \\in {mbVar} : ~(_ao_m.dst = {Quote(actor.Name)} /\\ _ao_m.key = _ao_key /\\ _ao_m.type = {Quote(OrgStepKernel.ReminderMsgType(sr.ReminderName))})}}";
+                var rest = RenderHandlerStmts(spec, verify, actor, handlerIdx, handlerParamName, stmts, index + 1,
+                    origStVar, stVar, nextMb, apVar, esVar, suVar, pathToolCents, stateFields, localAliases, roleNames, enumValues,
+                    msgByName, actorByName, judgeByName, toolByName, externByName, decisionByName, decisionTunables,
+                    idValues, hashValues, allVars, useStepParity, allowYield, resumeSpecs, ref counter, indent + "  ");
+                return $"{indent}LET {nextMb} == {stripped} \\cup {{{tickMsg}}} IN\n{rest}";
             }
 
             case CancelReminderStmt crStmt:
             {
-                var nextMb = $"mb{++counter}";
-                var rest = RenderHandlerStmts(spec, verify, actor, stmts, index + 1, stVar, nextMb, apVar, esVar,
-                    stateFields, localVars, roleNames, enumValues, msgByName, actorByName, judgeByName, toolByName, externByName,
-                    idValues, hashValues, unchOther, ref counter, indent + "  ");
-                return $"{indent}LET {nextMb} == {{m \\in {mbVar} : ~(m.dst = {Quote(actor.Name)} /\\ m.key = key /\\ m.type = {Quote(OrgStepKernel.ReminderMsgType(crStmt.ReminderName))})}} IN\n{rest}";
+                var nextMb = $"_ao_mb{++counter}";
+                var rest = RenderHandlerStmts(spec, verify, actor, handlerIdx, handlerParamName, stmts, index + 1,
+                    origStVar, stVar, nextMb, apVar, esVar, suVar, pathToolCents, stateFields, localAliases, roleNames, enumValues,
+                    msgByName, actorByName, judgeByName, toolByName, externByName, decisionByName, decisionTunables,
+                    idValues, hashValues, allVars, useStepParity, allowYield, resumeSpecs, ref counter, indent + "  ");
+                return $"{indent}LET {nextMb} == {{_ao_m \\in {mbVar} : ~(_ao_m.dst = {Quote(actor.Name)} /\\ _ao_m.key = _ao_key /\\ _ao_m.type = {Quote(OrgStepKernel.ReminderMsgType(crStmt.ReminderName))})}} IN\n{rest}";
             }
 
             case IfStmt ifs:
@@ -585,28 +1112,56 @@ public static class TlaEmitter
                 var thenCombined = ifs.ThenBranch.Concat(tail).ToList();
                 var elseCombined = ifs.ElseBranch.Concat(tail).ToList();
                 var condTla = RenderExpr(ifs.Condition, ctx);
-                var thenTla = RenderHandlerStmts(spec, verify, actor, thenCombined, 0, stVar, mbVar, apVar, esVar,
-                    stateFields, localVars, roleNames, enumValues, msgByName, actorByName, judgeByName, toolByName, externByName,
-                    idValues, hashValues, unchOther, ref counter, indent + "  ");
-                var elseTla = RenderHandlerStmts(spec, verify, actor, elseCombined, 0, stVar, mbVar, apVar, esVar,
-                    stateFields, localVars, roleNames, enumValues, msgByName, actorByName, judgeByName, toolByName, externByName,
-                    idValues, hashValues, unchOther, ref counter, indent + "  ");
+                var thenTla = RenderHandlerStmts(spec, verify, actor, handlerIdx, handlerParamName, thenCombined, 0,
+                    origStVar, stVar, mbVar, apVar, esVar, suVar, pathToolCents, stateFields, new Dictionary<string, string>(localAliases, StringComparer.Ordinal), roleNames, enumValues,
+                    msgByName, actorByName, judgeByName, toolByName, externByName, decisionByName, decisionTunables,
+                    idValues, hashValues, allVars, useStepParity, allowYield, resumeSpecs, ref counter, indent + "  ");
+                var elseTla = RenderHandlerStmts(spec, verify, actor, handlerIdx, handlerParamName, elseCombined, 0,
+                    origStVar, stVar, mbVar, apVar, esVar, suVar, pathToolCents, stateFields, new Dictionary<string, string>(localAliases, StringComparer.Ordinal), roleNames, enumValues,
+                    msgByName, actorByName, judgeByName, toolByName, externByName, decisionByName, decisionTunables,
+                    idValues, hashValues, allVars, useStepParity, allowYield, resumeSpecs, ref counter, indent + "  ");
                 return $"{indent}IF {condTla} THEN\n{thenTla}\n{indent}ELSE\n{elseTla}";
             }
 
             default:
-                return RenderHandlerStmts(spec, verify, actor, stmts, index + 1, stVar, mbVar, apVar, esVar,
-                    stateFields, localVars, roleNames, enumValues, msgByName, actorByName, judgeByName, toolByName, externByName,
-                    idValues, hashValues, unchOther, ref counter, indent);
+                return RenderHandlerStmts(spec, verify, actor, handlerIdx, handlerParamName, stmts, index + 1,
+                    origStVar, stVar, mbVar, apVar, esVar, suVar, pathToolCents, stateFields, localAliases, roleNames, enumValues,
+                    msgByName, actorByName, judgeByName, toolByName, externByName, decisionByName, decisionTunables,
+                    idValues, hashValues, allVars, useStepParity, allowYield, resumeSpecs, ref counter, indent);
         }
+    }
+
+    private static List<TunableExpr> CollectDecisionTunables(DecisionDecl dec)
+    {
+        var list = new List<TunableExpr>();
+        void Scan(Expr e)
+        {
+            switch (e)
+            {
+                case TunableExpr t: list.Add(t); break;
+                case UnaryExpr u: Scan(u.Operand); break;
+                case BinaryExpr b: Scan(b.Left); Scan(b.Right); break;
+                case CallExpr c: foreach (var a in c.Args) Scan(a); break;
+                case MemberExpr m: Scan(m.Target); break;
+            }
+        }
+        foreach (var r in dec.Rows) { Scan(r.Condition); Scan(r.Result); }
+        return list;
     }
 
     private static string RenderDecisionRows(IReadOnlyList<DecisionRow> rows, int idx, ExprRenderContext ctx)
     {
-        if (idx >= rows.Count - 1)
-            return RenderExpr(rows[^1].Result, ctx);
-        var cond = RenderExpr(rows[idx].Condition, ctx);
-        var res = RenderExpr(rows[idx].Result, ctx);
+        if (idx >= rows.Count) return "\"\"";
+        var row = rows[idx];
+        var res = RenderExpr(row.Result, ctx);
+        if (idx == rows.Count - 1)
+        {
+            if (row.Condition is LiteralExpr { Value: true })
+                return res;
+            var lastCond = RenderExpr(row.Condition, ctx);
+            return $"IF {lastCond} THEN {res} ELSE \"\"";
+        }
+        var cond = RenderExpr(row.Condition, ctx);
         var rest = RenderDecisionRows(rows, idx + 1, ctx);
         return $"IF {cond} THEN {res} ELSE {rest}";
     }
@@ -617,24 +1172,26 @@ public static class TlaEmitter
         string? StateVar = null,
         HashSet<string>? StateFields = null,
         string? KeyField = null,
-        HashSet<string>? LocalVars = null,
-        bool ScaleProbabilities = false,
+        Dictionary<string, string>? LocalAliases = null,
         string? QuantifierVar = null,
-        bool IsGlobalInvariant = false);
+        string? QuantifierAlias = null,
+        bool IsGlobalInvariant = false,
+        Func<string>? NextTunableParam = null);
 
     private static bool IsCorrelationCostIdent(Expr e)
         => e is IdentExpr id && string.Equals(id.Name, "correlation_cost", StringComparison.Ordinal);
 
     private static string RenderExpr(Expr e, ExprRenderContext ctx) => e switch
     {
-        LiteralExpr l => RenderLiteral(l.Value, ctx.ScaleProbabilities),
-        TunableExpr t => FormatScaledNumber(t.DefaultVal),
+        LiteralExpr l => RenderLiteral(l.Value),
+        TunableExpr t => ctx.NextTunableParam is not null ? ctx.NextTunableParam() : ScaleFloat(t.DefaultVal).ToString(CultureInfo.InvariantCulture),
         IdentExpr id when ctx.IsGlobalInvariant && id.Name == "correlation_cost" => "correlationCostCents",
         IdentExpr id when ctx.IsGlobalInvariant && id.Name == "correlation_tokens" => "correlationTokens",
+        IdentExpr id when ctx.IsGlobalInvariant && id.Name == "agent_steps" => "agentSteps",
         IdentExpr id => RenderIdent(id.Name, ctx),
         MemberExpr m when m.Member == "escalated" && m.Target is IdentExpr qid && qid.Name == ctx.QuantifierVar && (ctx.StateFields is null || !ctx.StateFields.Contains("escalated"))
-            => "(k \\in escalated)",
-        MemberExpr m => $"{RenderExpr(m.Target, ctx)}.{m.Member}",
+            => "(_ao_k \\in escalated)",
+        MemberExpr m => $"{RenderExpr(m.Target, ctx)}.{SafeId(m.Member)}",
         SetLiteralExpr s => "{" + string.Join(", ", s.Elements.Select(x => RenderExpr(x, ctx))) + "}",
         UnaryExpr u => u.Op == "-" ? $"(-({RenderExpr(u.Operand, ctx)}))" : $"~({RenderExpr(u.Operand, ctx)})",
         BinaryExpr b when ctx.IsGlobalInvariant && IsCorrelationCostIdent(b.Left) && b.Right is LiteralExpr rl && rl.Value is double or int or long or float
@@ -653,39 +1210,61 @@ public static class TlaEmitter
         {
             "size" or "len" or "count" => $"Cardinality({string.Join(", ", args)})",
             "is_empty" => $"({args[0]} = {{}})",
-            "not_empty" => $"({args[0]} # {{}})",
+            "not_empty" or "non_empty" => $"({args[0]} # {{}})",
             "min" when args.Count == 2 => $"(IF {args[0]} <= {args[1]} THEN {args[0]} ELSE {args[1]})",
             "max" when args.Count == 2 => $"(IF {args[0]} >= {args[1]} THEN {args[0]} ELSE {args[1]})",
-            _ => $"{c.FuncName}({string.Join(", ", args)})"
+            "abs" when args.Count == 1 => $"(IF {args[0]} < 0 THEN -({args[0]}) ELSE {args[0]})",
+            _ => $"{SafeId(c.FuncName)}({string.Join(", ", args)})"
         };
     }
 
     private static string RenderIdent(string name, ExprRenderContext ctx)
     {
-        if (ctx.KeyField is not null && name == ctx.KeyField) return "key";
-        if (ctx.LocalVars is not null && ctx.LocalVars.Contains(name)) return name;
-        if (ctx.StateVar is not null && ctx.StateFields is not null && ctx.StateFields.Contains(name)) return $"{ctx.StateVar}.{name}";
+        if (ctx.QuantifierVar is not null && name == ctx.QuantifierVar) return ctx.QuantifierAlias ?? SafeId(name);
+        if (ctx.KeyField is not null && name == ctx.KeyField) return "_ao_key";
+        if (ctx.LocalAliases is not null && ctx.LocalAliases.TryGetValue(name, out var alias)) return alias;
+        if (ctx.StateVar is not null && ctx.StateFields is not null && ctx.StateFields.Contains(name)) return $"{ctx.StateVar}.{SafeId(name)}";
         if (ctx.RoleNames.Contains(name) || ctx.EnumValues.Contains(name)) return Quote(name);
-        return name;
+        return SafeId(name);
     }
 
-    private static string RenderLiteral(object? value, bool scaleProbabilities) => value switch
+    private static int ScaleFloat(double d) => (int)Math.Round(d * FloatScale);
+
+    private static string RenderLiteral(object? value) => value switch
     {
         null => "\"\"",
         bool b => b ? "TRUE" : "FALSE",
         string s => Quote(s),
         int i => i.ToString(CultureInfo.InvariantCulture),
         long l => l.ToString(CultureInfo.InvariantCulture),
-        double d => scaleProbabilities && d >= 0.0 && d <= 1.0
-            ? ((int)Math.Round(d * 100.0)).ToString(CultureInfo.InvariantCulture)
-            : ((int)Math.Round(d)).ToString(CultureInfo.InvariantCulture),
+        double d => ScaleFloat(d).ToString(CultureInfo.InvariantCulture),
         _ => Quote(value.ToString() ?? "")
     };
 
-    private static string FormatScaledNumber(double d)
-        => d >= 0.0 && d <= 1.0
-            ? ((int)Math.Round(d * 100.0)).ToString(CultureInfo.InvariantCulture)
-            : ((int)Math.Round(d)).ToString(CultureInfo.InvariantCulture);
+    private static List<Dictionary<string, string>> EnumerateTlaPayloads(
+        MsgDecl mdecl,
+        VerifyDecl verify,
+        OrgSpec spec,
+        List<string> idValues,
+        List<string> hashValues)
+    {
+        var list = new List<Dictionary<string, string>> { new(StringComparer.Ordinal) };
+        foreach (var f in mdecl.Fields)
+        {
+            var dom = DomainForField(f, verify, spec, idValues, hashValues);
+            var next = new List<Dictionary<string, string>>();
+            foreach (var partial in list)
+            {
+                foreach (var v in dom)
+                {
+                    var copy = new Dictionary<string, string>(partial, StringComparer.Ordinal) { [f.Name] = v };
+                    next.Add(copy);
+                }
+            }
+            list = next;
+        }
+        return list;
+    }
 
     private static List<string> DomainForField(
         FieldDecl f,
@@ -695,28 +1274,46 @@ public static class TlaEmitter
         List<string> hashValues)
     {
         if (verify.Bounds.TryGetValue(f.Name, out var exact) && exact.Count > 0)
-            return exact.Select(FormatBoundValue).ToList();
+            return exact.Select(v => FormatBoundValueForType(v, f.TypeName)).ToList();
         if (f.TypeName == "Id") return idValues;
         if (f.TypeName == "Hash") return hashValues;
         if (f.TypeName == "Bool") return ["TRUE", "FALSE"];
-        if (f.TypeName is "Int" or "Float") return ["1"];
+        if (f.TypeName == "Int") return ["1"];
+        if (f.TypeName == "Float") return [ScaleFloat(1.0).ToString(CultureInfo.InvariantCulture)];
         var en = spec.Enums.FirstOrDefault(e => e.Name == f.TypeName);
         if (en is not null && en.Values.Count > 0)
             return en.Values.Select(Quote).ToList();
         return ["\"v\""];
     }
 
-    private static List<string> DomainForReturn(
-        string opOrFnName,
+    private static List<string> DomainForToolReturn(
+        string opName,
         string returnType,
         VerifyDecl verify,
         OrgSpec spec,
         List<string> idValues,
         List<string> hashValues)
     {
-        if (verify.Bounds.TryGetValue(opOrFnName, out var exact) && exact.Count > 0)
-            return exact.Select(FormatBoundValue).ToList();
-        return DomainForField(new FieldDecl(opOrFnName, returnType), verify, spec, idValues, hashValues);
+        if (verify.Bounds.TryGetValue(opName, out var exact) && exact.Count > 0)
+            return exact.Select(v => FormatBoundValueForType(v, returnType)).ToList();
+        if (returnType == "Str")
+            return ["\"Passed\"", "\"Failed\""];
+        return DomainForField(new FieldDecl(opName, returnType), verify, spec, idValues, hashValues);
+    }
+
+    private static List<string> DomainForExternReturn(
+        string fnName,
+        string returnType,
+        VerifyDecl verify,
+        OrgSpec spec,
+        List<string> idValues,
+        List<string> hashValues)
+    {
+        if (verify.Bounds.TryGetValue(fnName, out var exact) && exact.Count > 0)
+            return exact.Select(v => FormatBoundValueForType(v, returnType)).ToList();
+        if (returnType == "Str")
+            return ["\"extern_ok\""];
+        return DomainForField(new FieldDecl(fnName, returnType), verify, spec, idValues, hashValues);
     }
 
     private static List<string> ExtractSetValues(VerifyDecl verify, string key, List<string> fallback)
@@ -733,18 +1330,17 @@ public static class TlaEmitter
         return fallback;
     }
 
-    private static string FormatBoundValue(object v) => v switch
+    private static string FormatBoundValueForType(object v, string typeName) => v switch
     {
         bool b => b ? "TRUE" : "FALSE",
-        int i => i.ToString(CultureInfo.InvariantCulture),
-        long l => l.ToString(CultureInfo.InvariantCulture),
-        double d => ((int)Math.Round(d)).ToString(CultureInfo.InvariantCulture),
+        int i => typeName == "Float" ? ScaleFloat(i).ToString(CultureInfo.InvariantCulture) : i.ToString(CultureInfo.InvariantCulture),
+        long l => typeName == "Float" ? ScaleFloat(l).ToString(CultureInfo.InvariantCulture) : l.ToString(CultureInfo.InvariantCulture),
+        double d => ScaleFloat(d).ToString(CultureInfo.InvariantCulture),
         string s => Quote(s),
         _ => Quote(v.ToString() ?? "")
     };
 
-    private static string FormatActorVarsSuffix(OrgSpec spec)
-        => spec.Actors.Count == 0 ? "" : ", " + string.Join(", ", spec.Actors.Select(a => $"actor_{a.Name}"));
+    private static string FormatBoundValue(object v) => FormatBoundValueForType(v, "");
 
     private static string Quote(string s)
     {

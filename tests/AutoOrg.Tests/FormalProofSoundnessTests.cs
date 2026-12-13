@@ -1,0 +1,581 @@
+using AutoOrg.Core;
+using AutoOrg.Verify;
+using Xunit;
+
+namespace AutoOrg.Tests;
+
+/// <summary>
+/// Differential soundness and edge-case regression suite for `OrgModelChecker`, `TlaEmitter` + `TLC`,
+/// `CompositionalVerifier`, `DecisionIntervalProver`, `ExprEvaluator`, `AorgParser`, and `SymbolicBackends`.
+/// Every case below corresponds to a real verifier bug uncovered during the 355-scenario battle test.
+/// </summary>
+public sealed class FormalProofSoundnessTests
+{
+    private static void AssertBfsAndTlc(string source, bool expectedSafe, string? expectedViolation = null)
+    {
+        var spec = AorgParser.Parse(source);
+        var verify = spec.Verifications[0];
+
+        var bfs = OrgModelChecker.Verify(spec, verify);
+        Assert.Equal(expectedSafe, bfs.Passed);
+        if (!expectedSafe && expectedViolation is not null)
+            Assert.Contains(expectedViolation, bfs.ViolatedProperty ?? "", StringComparison.Ordinal);
+
+        if (TlcRunner.IsAvailable())
+        {
+            var tlc = TlcRunner.VerifyOrgSpec(spec, verify, timeoutSeconds: 45);
+            Assert.Equal(expectedSafe, tlc.Passed);
+            if (!expectedSafe && expectedViolation is not null)
+                Assert.Contains(expectedViolation, tlc.ViolatedProperty ?? tlc.RawOutput, StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
+    public void BuiltinFunctions_And_NegativeBounds_WorkInBfsAndTlc()
+    {
+        const string src = """
+            org BuiltinsAndNegBounds version "1.0" {
+              msg Calc(id: Id, x: Int)
+              extern fn clamped(x: Int) -> Int ensures result >= 0
+              actor A keyed_by(id: Id) {
+                state { v: Int = 0 tags: Set<Str> = {} done: Bool = false }
+                on m: Calc from Ext {
+                  let r = extern clamped(m.x)
+                  v = min(max(r, 0), 10)
+                  tags += "ok"
+                  done = true
+                }
+              }
+              verify V {
+                bounds { Id: {"K1"} x: {-5, 5} clamped: {-5, 0, 5} MaxMailboxes: {3} MaxAgentSteps: {1} }
+                world_emit Ext : Calc -> A
+                invariant BoundsAndSet: always forall a in A: a.v >= 0 && a.v <= 10 && size(a.tags) <= 1 && (a.done implies not_empty(a.tags))
+              }
+            }
+            """;
+        AssertBfsAndTlc(src, expectedSafe: true);
+    }
+
+    [Fact]
+    public void ReentrantDoubleSpend_CaughtByBothBfsAndTlc_AndFixedByPostYieldRequire()
+    {
+        const string buggy = """
+            org ReentBug version "1.0" {
+              msg Withdraw(id: Id, amt: Int)
+              tool FraudApi { effect: sandboxed_mutating op check(id: Id) -> Str }
+              reentrant actor Wallet keyed_by(id: Id) {
+                state { bal: Int = 100 }
+                on w: Withdraw from Ext {
+                  require bal >= w.amt
+                  let r = call FraudApi.check(w.id)
+                  bal = bal - w.amt
+                }
+              }
+              verify V {
+                bounds { Id: {"W1"} amt: {60, 70} check: {"OK"} MaxMailboxes: {4} MaxAgentSteps: {1} }
+                world_emit Ext : Withdraw -> Wallet
+                invariant NonNeg: always forall w in Wallet: w.bal >= 0
+              }
+            }
+            """;
+        AssertBfsAndTlc(buggy, expectedSafe: false, expectedViolation: "NonNeg");
+
+        const string fixedSrc = """
+            org ReentFixed version "1.0" {
+              msg Withdraw(id: Id, amt: Int)
+              tool FraudApi { effect: sandboxed_mutating op check(id: Id) -> Str }
+              reentrant actor Wallet keyed_by(id: Id) {
+                state { bal: Int = 100 }
+                on w: Withdraw from Ext {
+                  require bal >= w.amt
+                  let r = call FraudApi.check(w.id)
+                  require bal >= w.amt
+                  bal = bal - w.amt
+                }
+              }
+              verify V {
+                bounds { Id: {"W1"} amt: {60, 70} check: {"OK"} MaxMailboxes: {4} MaxAgentSteps: {1} }
+                world_emit Ext : Withdraw -> Wallet
+                invariant NonNeg: always forall w in Wallet: w.bal >= 0
+              }
+            }
+            """;
+        AssertBfsAndTlc(fixedSrc, expectedSafe: true);
+    }
+
+    [Fact]
+    public void ReentrantPreYieldDraftDoesNotLeak_And_ExternEnsuresRespectedOnResume()
+    {
+        const string src = """
+            org ReentDraftAndExtern version "1.0" {
+              msg Go(id: Id)
+              extern fn pos() -> Int ensures result >= 0
+              reentrant actor A keyed_by(id: Id) {
+                state { dirty: Bool = false v: Int = 0 }
+                on g: Go from Ext {
+                  dirty = true
+                  let r = extern pos()
+                  v = r
+                  require false
+                }
+              }
+              verify V {
+                bounds { Id: {"K1"} pos: {-10, 5} MaxMailboxes: {3} MaxAgentSteps: {1} }
+                world_emit Ext : Go -> A
+                invariant CleanAndNonNeg: always forall a in A: !a.dirty && a.v >= 0
+              }
+            }
+            """;
+        AssertBfsAndTlc(src, expectedSafe: true);
+    }
+
+    [Fact]
+    public void WorldEmitExploresAllPayloadsAndKeys_CatchingMultiKeyBudgetAndRaceBugs()
+    {
+        const string multiKeyCostBug = """
+            org MultiKeyCost version "1.0" {
+              msg Run(id: Id)
+              tool PaidApi { effect: external_irreversible op exec(id: Id) -> Str cost_usd: 0.60 }
+              actor Desk keyed_by(id: Id) {
+                state { ran: Bool = false }
+                on r: Run from Ext { require !ran call PaidApi.exec(r.id) ran = true }
+              }
+              verify V {
+                bounds { Id: {"K1", "K2"} MaxMailboxes: {4} MaxAgentSteps: {1} }
+                world_emit Ext : Run -> Desk
+                invariant Under1: always correlation_cost <= 1.00
+              }
+            }
+            """;
+        AssertBfsAndTlc(multiKeyCostBug, expectedSafe: false, expectedViolation: "Under1");
+
+        const string multiKeyLiveness = """
+            org MultiKeyLive version "1.0" {
+              msg Go(id: Id)
+              actor A keyed_by(id: Id) {
+                state { done: Bool = false }
+                on g: Go from Ext { done = true }
+              }
+              verify V {
+                bounds { Id: {"K1", "K2"} MaxMailboxes: {4} MaxAgentSteps: {1} }
+                world_emit Ext : Go -> A
+                temporal AllDone: eventually forall a in A: a.done
+              }
+            }
+            """;
+        AssertBfsAndTlc(multiKeyLiveness, expectedSafe: true);
+    }
+
+    [Fact]
+    public void InlineJudgeThresholds_ScoreMidLevels_ChoiceConfidence_And_FloatMath_AreSound()
+    {
+        const string inlineJudgeBug = """
+            org InlineJudgeBug version "1.0" {
+              msg Sub(id: Id, txt: Str)
+              judge RiskJ(txt: Str) {
+                model: decision_tier("fast")
+                questions {
+                  risk: noul("risk")
+                  sev: score ["None", "Low", "Med", "High"]
+                  cat: choice { A: "a", B: "b" }
+                }
+              }
+              actor A keyed_by(id: Id) {
+                state { bad: Bool = false }
+                on s: Sub from Ext {
+                  let j = judge RiskJ(s.txt)
+                  if j.risk > 0.95 || j.sev == 2 || (j.cat.value == "B" && j.cat.confidence < 0.40) { bad = true }
+                }
+              }
+              verify V {
+                bounds { Id: {"K1"} MaxMailboxes: {3} MaxAgentSteps: {1} }
+                world_emit Ext : Sub -> A
+                invariant NoBad: always forall a in A: !a.bad
+              }
+            }
+            """;
+        AssertBfsAndTlc(inlineJudgeBug, expectedSafe: false, expectedViolation: "NoBad");
+
+        const string floatArithBug = """
+            org FloatMathBug version "1.0" {
+              msg Step(id: Id)
+              actor A keyed_by(id: Id) {
+                state { score: Float = 0.3 }
+                on s: Step from Ext { score = score + 0.3 }
+              }
+              verify V {
+                bounds { Id: {"K1"} MaxMailboxes: {2} MaxAgentSteps: {1} }
+                world_emit Ext : Step -> A
+                invariant BelowHalf: always forall a in A: a.score <= 0.5
+              }
+            }
+            """;
+        AssertBfsAndTlc(floatArithBug, expectedSafe: false, expectedViolation: "BelowHalf");
+    }
+
+    [Fact]
+    public void TunableEnvelope_And_IncompleteDecisionTable_AreSoundInBothVerifiers()
+    {
+        const string tunableBug = """
+            org TunableBug version "1.0" {
+              msg Check(id: Id, risk: Float)
+              decision GateDec(r: Float) -> Str by table(first) {
+                when r >= tunable(0.50, 0.20..0.90) => "Block"
+                when true => "Allow"
+              }
+              actor Gate keyed_by(id: Id) {
+                state { allowed_risk: Float = 0.0 allowed: Bool = false }
+                on c: Check from Ext {
+                  let d = decide GateDec(c.risk)
+                  if d == "Allow" { allowed = true allowed_risk = c.risk }
+                }
+              }
+              verify V {
+                bounds { Id: {"K1"} risk: {0.30, 0.70} MaxMailboxes: {3} MaxAgentSteps: {1} }
+                world_emit Ext : Check -> Gate
+                invariant MaxRisk: always forall g in Gate: g.allowed implies g.allowed_risk < 0.60
+              }
+            }
+            """;
+        AssertBfsAndTlc(tunableBug, expectedSafe: false, expectedViolation: "MaxRisk");
+
+        const string partialDecisionBug = """
+            org PartialDecBug version "1.0" {
+              msg Go(id: Id, x: Int)
+              decision Partial(x: Int) -> Str by table(first) {
+                when x == 1 => "One"
+              }
+              actor A keyed_by(id: Id) {
+                state { res: Str = "init" }
+                on g: Go from Ext { let r = decide Partial(g.x) res = r }
+              }
+              verify V {
+                bounds { Id: {"K1"} x: {1, 2} MaxMailboxes: {3} MaxAgentSteps: {1} }
+                world_emit Ext : Go -> A
+                invariant AlwaysOne: always forall a in A: a.res == "init" || a.res == "One"
+              }
+            }
+            """;
+        AssertBfsAndTlc(partialDecisionBug, expectedSafe: false, expectedViolation: "AlwaysOne");
+    }
+
+    [Fact]
+    public void LivelockWithEscapeEdge_And_CyclicSlaEscalation_FailLiveness()
+    {
+        const string livelock = """
+            org LivelockEsc version "1.0" {
+              msg Spin(id: Id)
+              tool Coin { effect: sandboxed_mutating op flip(id: Id) -> Str }
+              actor A keyed_by(id: Id) {
+                state { done: Bool = false }
+                on s: Spin from Ext | A {
+                  let r = call Coin.flip(s.id)
+                  if r == "Heads" { done = true } else { emit Spin(s.id) -> A }
+                }
+              }
+              verify V {
+                bounds { Id: {"K1"} flip: {"Heads", "Tails"} MaxMailboxes: {3} MaxAgentSteps: {1} }
+                world_emit Ext : Spin -> A
+                temporal AlwaysDone: eventually forall a in A: a.done
+              }
+            }
+            """;
+        AssertBfsAndTlc(livelock, expectedSafe: false);
+
+        const string cyclicSla = """
+            org CyclicSla version "1.0" {
+              msg Pay(id: Id)
+              msg ApprovalGranted(task_id: Id, role: Str, payload_hash: Hash)
+              role RoleA { sla: 1h on_timeout -> escalate(RoleB) }
+              role RoleB { sla: 1h on_timeout -> escalate(RoleA) }
+              actor Gate keyed_by(id: Id) {
+                state { paid: Bool = false }
+                on p: Pay from Ext { request_approval {RoleA} on_hash "H1" }
+                on ap: ApprovalGranted from RoleA | RoleB { paid = true }
+              }
+              verify V {
+                bounds { Id: {"K1"} MaxMailboxes: {4} MaxAgentSteps: {1} }
+                world_emit Ext : Pay -> Gate
+                temporal Terminates: eventually forall g in Gate: g.paid || g.escalated
+              }
+            }
+            """;
+        AssertBfsAndTlc(cyclicSla, expectedSafe: false);
+    }
+
+    [Fact]
+    public void MultiWorldEmitStashUntil_PreservesMsgTypeSenderAndLiveness()
+    {
+        const string src = """
+            org StashExact version "1.0" {
+              msg Unlock(id: Id)
+              msg Act(id: Id)
+              actor A keyed_by(id: Id) {
+                state { ready: Bool = false adminRan: Bool = false userRan: Bool = false }
+                on m: Unlock from Ext { ready = true }
+                on m: Act from Admin { adminRan = true }
+                on m: Act from User {
+                  stash_until ready
+                  userRan = true
+                }
+              }
+              verify V {
+                bounds { Id: {"K1"} MaxMailboxes: {4} MaxAgentSteps: {1} }
+                world_emit User : Act -> A
+                world_emit Ext : Unlock -> A
+                invariant NoAdminSpoof: always forall a in A: !a.adminRan
+                temporal UserRuns: eventually forall a in A: a.userRan
+              }
+            }
+            """;
+        AssertBfsAndTlc(src, expectedSafe: true);
+    }
+
+    [Fact]
+    public void AgentPreservesTimersAndReminders_And_EnforcesBudgetsAndMaxSteps()
+    {
+        const string agentTimerBug = """
+            org AgentKeepsTimer version "1.0" {
+              msg Start(id: Id)
+              msg Done(id: Id)
+              role Ops { sla: 1h on_timeout -> default_reject }
+              agent Bot {
+                harness { model: tier("m"), max_turns: 2 }
+                tools: []
+                receives: [Start]
+                emits: [Done -> Gate]
+                escalates_to: Ops
+                directive: "work"
+              }
+              actor Gate keyed_by(id: Id) {
+                state { agent_done: Bool = false boom: Bool = false }
+                on s: Start from Ext { schedule_timer late after 1m emit Start(s.id) -> Bot }
+                on d: Done from Bot { agent_done = true }
+                on timer late { if agent_done { boom = true } }
+              }
+              verify V {
+                bounds { Id: {"K1"} MaxMailboxes: {4} MaxAgentSteps: {2} }
+                world_emit Ext : Start -> Gate
+                invariant NoBoom: always forall g in Gate: !g.boom
+              }
+            }
+            """;
+        AssertBfsAndTlc(agentTimerBug, expectedSafe: false, expectedViolation: "NoBoom");
+
+        const string budgetCapSafe = """
+            org BudgetCapTlc version "1.0" {
+              msg Loop(id: Id)
+              role Ops { sla: 1h on_timeout -> default_reject }
+              budget Tight { max_usd_per_correlation: 0.50 on_exceeded: escalate(Ops) }
+              agent Bot {
+                harness { model: tier("m"), max_turns: 5 }
+                tools: []
+                receives: [Loop]
+                emits: [Loop -> Gate]
+                escalates_to: Ops
+                directive: "loop"
+              }
+              actor Gate keyed_by(id: Id) {
+                state { n: Int = 0 }
+                on l: Loop from Ext | Bot { n = n + 1 emit Loop(l.id) -> Bot }
+              }
+              verify V {
+                bounds { Id: {"K1"} MaxMailboxes: {4} MaxAgentSteps: {5} }
+                world_emit Ext : Loop -> Gate
+                invariant UnderCap: always correlation_cost <= 0.50 && agent_steps <= 5
+              }
+            }
+            """;
+        AssertBfsAndTlc(budgetCapSafe, expectedSafe: true);
+    }
+
+    [Fact]
+    public void RepeatingReminders_ExploreMultipleTicks_And_CancelInOnMHandler()
+    {
+        const string twoTickBug = """
+            org Repeat2Bug version "1.0" {
+              msg Open(id: Id)
+              actor A keyed_by(id: Id) {
+                state { ticks: Int = 0 }
+                on m: Open from Ext { schedule_reminder hb after 1m every 1m }
+                on reminder hb { ticks = ticks + 1 }
+              }
+              verify V {
+                bounds { Id: {"K1"} MaxMailboxes: {3} MaxAgentSteps: {1} }
+                world_emit Ext : Open -> A
+                invariant AtMostOne: always forall a in A: a.ticks <= 1
+              }
+            }
+            """;
+        AssertBfsAndTlc(twoTickBug, expectedSafe: false, expectedViolation: "AtMostOne");
+
+        const string cancelOnM = """
+            org CancelOnMSafe version "1.0" {
+              msg Open(id: Id)
+              msg Close(id: Id)
+              actor A keyed_by(id: Id) {
+                state { ticks: Int = 0 closed: Bool = false }
+                on m: Open from Ext { schedule_reminder hb after 1m every 1m }
+                on m: Close from Ext { closed = true cancel_reminder hb }
+                on reminder hb {
+                  ticks = ticks + 1
+                  if ticks >= 2 { cancel_reminder hb }
+                }
+              }
+              verify V {
+                bounds { Id: {"K1"} MaxMailboxes: {4} MaxAgentSteps: {1} }
+                world_emit Ext : Open -> A
+                world_emit Ext : Close -> A
+                temporal Terminates: eventually forall a in A: a.closed || a.ticks == 2
+              }
+            }
+            """;
+        AssertBfsAndTlc(cancelOnM, expectedSafe: true);
+    }
+
+    [Fact]
+    public void TlaEmitter_HandlesKeywords_InternalNames_ZeroFieldMsgs_ReassignedLocals_And_ApalacheTypes()
+    {
+        const string src = """
+            org AdversarialTla version "1.0" {
+              msg Ping()
+              msg Go(id: Id, DOMAIN: Int)
+              actor S {
+                state { hits: Int = 0 }
+                on msg: Ping from Ext { hits = hits + 1 }
+              }
+              actor A keyed_by(id: Id) {
+                state { DOMAIN: Int = 0 }
+                on key: Go from Ext {
+                  tmp = key.DOMAIN
+                  tmp = tmp + 1
+                  DOMAIN = tmp
+                }
+              }
+              verify V {
+                bounds { Id: {"K1"} DOMAIN: {1, 2} MaxMailboxes: {4} MaxAgentSteps: {1} }
+                world_emit Ext : Ping -> S
+                world_emit Ext : Go -> A
+                invariant SafeA: always forall k in A: k.DOMAIN <= 3
+                invariant SafeS: always forall s in S: s.hits <= 1
+              }
+            }
+            """;
+        AssertBfsAndTlc(src, expectedSafe: true);
+
+        var spec = AorgParser.Parse(src);
+        var typed = SymbolicBackends.EmitTypedTlaModule(spec, spec.Verifications[0]);
+        Assert.Contains("@type: Set(Int);", typed);
+        Assert.DoesNotContain("@type: Set(Str);\nVARIABLE worldFired", typed);
+    }
+
+    [Fact]
+    public void MailboxLimitExceeded_And_UninstantiatedKeyedActors_FailClosed()
+    {
+        const string mbOverflow = """
+            org MbOverflow version "1.0" {
+              msg Start(id: Id)
+              msg Bad(id: Id)
+              actor A keyed_by(id: Id) {
+                state { s: Bool = false }
+                on m: Start from Ext { s = true emit Bad(m.id) -> B emit Bad(m.id) -> B }
+              }
+              actor B keyed_by(id: Id) {
+                state { bad: Bool = false }
+                on m: Bad from A { bad = true }
+              }
+              verify V {
+                bounds { Id: {"K1"} MaxMailboxes: {1} MaxAgentSteps: {1} }
+                world_emit Ext : Start -> A
+                invariant NeverBad: always forall b in B: !b.bad
+              }
+            }
+            """;
+        var spec = AorgParser.Parse(mbOverflow);
+        var rep = OrgModelChecker.Verify(spec, spec.Verifications[0]);
+        Assert.False(rep.Passed);
+        Assert.Equal("MailboxLimitExceeded", rep.FailureKind);
+
+        const string dormantBad = """
+            org DormantBad version "1.0" {
+              msg Go(id: Id)
+              actor Active keyed_by(id: Id) { state { ok: Bool = true } on g: Go from Ext { ok = true } }
+              actor Dormant keyed_by(id: Id) { state { bad: Bool = true } on g: Go from Active { bad = false } }
+              verify V {
+                bounds { Id: {"K1"} MaxMailboxes: {2} MaxAgentSteps: {1} }
+                world_emit Ext : Go -> Active
+                invariant DormantClean: always forall d in Dormant: !d.bad
+              }
+            }
+            """;
+        AssertBfsAndTlc(dormantBad, expectedSafe: false, expectedViolation: "DormantClean");
+    }
+
+    [Fact]
+    public void CompositionalVerifier_RejectsCycles_AgentViolations_SplitBudgetBreach_And_OrphanActors()
+    {
+        // 1. Circular assume-guarantee
+        const string circular = """
+            org CompCycle version "1.0" {
+              msg In(id: Id)
+              actor A1 keyed_by(id: Id) { state { x: Int = 0 } on m: In from Ext { x = 1 } }
+              actor A2 keyed_by(id: Id) { state { x: Int = 0 } on m: In from Ext { x = 1 } }
+              domain D1 { actors: [A1] assumes: [G2] guarantees: [G1] }
+              domain D2 { actors: [A2] assumes: [G1] guarantees: [G2] }
+              verify V {
+                bounds { Id: {"K1"} MaxMailboxes: {3} MaxAgentSteps: {1} }
+                world_emit Ext : In -> A1
+                world_emit Ext : In -> A2
+                invariant Ok: always forall a in A1: a.x <= 1
+              }
+            }
+            """;
+        var s1 = AorgParser.Parse(circular);
+        var r1 = CompositionalVerifier.Verify(s1, s1.Verifications[0]);
+        Assert.False(r1.Passed);
+        Assert.Contains(r1.UnmatchedAssumptions, u => u.Contains("Circular", StringComparison.OrdinalIgnoreCase));
+
+        // 2. Cross-domain summed cost exceeds global cap
+        const string splitCost = """
+            org CompSplitCost version "1.0" {
+              msg In(id: Id)
+              msg Mid(id: Id)
+              tool T1 { effect: sandboxed_mutating op a(id: Id) -> Str cost_usd: 0.80 }
+              tool T2 { effect: sandboxed_mutating op b(id: Id) -> Str cost_usd: 0.80 }
+              actor A1 keyed_by(id: Id) { state { d: Bool = false } on m: In from Ext { call T1.a(m.id) d = true emit Mid(m.id) -> A2 } }
+              actor A2 keyed_by(id: Id) { state { d: Bool = false } on m: Mid from A1 { call T2.b(m.id) d = true } }
+              domain D1 { actors: [A1] exports: [Mid] guarantees: [G1] }
+              domain D2 { actors: [A2] imports: [Mid] assumes: [G1] }
+              verify V {
+                bounds { Id: {"K1"} MaxMailboxes: {4} MaxAgentSteps: {1} }
+                world_emit Ext : In -> A1
+                invariant Under1: always correlation_cost <= 1.00
+              }
+            }
+            """;
+        var s2 = AorgParser.Parse(splitCost);
+        var r2 = CompositionalVerifier.Verify(s2, s2.Verifications[0]);
+        Assert.False(r2.Passed);
+        Assert.Contains(r2.UnmatchedAssumptions, u => u.Contains("Under1", StringComparison.Ordinal));
+
+        // 3. Unassigned actor invariant checked via residual pass
+        const string orphan = """
+            org CompOrphan version "1.0" {
+              msg In(id: Id)
+              actor Good keyed_by(id: Id) { state { ok: Bool = true } on m: In from Ext { ok = true } }
+              actor Rogue keyed_by(id: Id) { state { bad: Bool = false } on m: In from Ext { bad = true } }
+              domain D1 { actors: [Good] guarantees: [G1] }
+              verify V {
+                bounds { Id: {"K1"} MaxMailboxes: {3} MaxAgentSteps: {1} }
+                world_emit Ext : In -> Good
+                world_emit Ext : In -> Rogue
+                invariant NoBad: always forall r in Rogue: !r.bad
+              }
+            }
+            """;
+        var s3 = AorgParser.Parse(orphan);
+        var r3 = CompositionalVerifier.Verify(s3, s3.Verifications[0]);
+        Assert.False(r3.Passed);
+        Assert.Contains(r3.Domains, d => d.DomainName == "__unassigned__" && !d.Passed);
+    }
+}

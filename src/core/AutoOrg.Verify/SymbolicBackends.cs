@@ -38,8 +38,9 @@ public static class SymbolicBackends
                 {
                     var snowcatType = v switch
                     {
-                        "agentSteps" or "correlationCostCents" or "correlationTokens" => "Int",
-                        "escalated" or "worldFired" => "Set(Str)",
+                        "agentSteps" or "correlationCostCents" or "correlationTokens" or "stepParity" => "Int",
+                        "worldFired" => "Set(Int)",
+                        "escalated" => "Set(Str)",
                         "approvals" => "Set([actor: Str, key: Str, role: Str, hash: Str])",
                         _ => null
                     };

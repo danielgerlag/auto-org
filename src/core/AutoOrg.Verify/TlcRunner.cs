@@ -87,13 +87,17 @@ public static partial class TlcRunner
             ?? throw new InvalidOperationException("tla2tools.jar not found. Download to ~/.aorg/tools/tla2tools.jar or set TLA2TOOLS_JAR.");
 
         var sw = Stopwatch.StartNew();
+        var workDir = Path.GetDirectoryName(Path.GetFullPath(tlaPath)) ?? Directory.GetCurrentDirectory();
+        var jvmTmpDir = Path.Combine(workDir, $".tlc-tmp-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(jvmTmpDir);
         var psi = new ProcessStartInfo(java)
         {
-            WorkingDirectory = Path.GetDirectoryName(Path.GetFullPath(tlaPath)) ?? Directory.GetCurrentDirectory(),
+            WorkingDirectory = workDir,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
             UseShellExecute = false
         };
+        psi.ArgumentList.Add($"-Djava.io.tmpdir={jvmTmpDir}");
         psi.ArgumentList.Add("-XX:+UseParallelGC");
         psi.ArgumentList.Add("-cp");
         psi.ArgumentList.Add(jar);
@@ -106,36 +110,43 @@ public static partial class TlcRunner
         psi.ArgumentList.Add(Path.GetFileName(cfgPath));
         psi.ArgumentList.Add(Path.GetFileName(tlaPath));
 
-        using var proc = Process.Start(psi) ?? throw new InvalidOperationException("Failed to launch TLC JVM process.");
-        var outTask = proc.StandardOutput.ReadToEndAsync();
-        var errTask = proc.StandardError.ReadToEndAsync();
-        if (!proc.WaitForExit(timeoutSeconds * 1000))
+        try
         {
-            try { proc.Kill(entireProcessTree: true); } catch { }
-            throw new TimeoutException($"TLC timed out after {timeoutSeconds}s verifying '{verifyName}'.");
+            using var proc = Process.Start(psi) ?? throw new InvalidOperationException("Failed to launch TLC JVM process.");
+            var outTask = proc.StandardOutput.ReadToEndAsync();
+            var errTask = proc.StandardError.ReadToEndAsync();
+            if (!proc.WaitForExit(timeoutSeconds * 1000))
+            {
+                try { proc.Kill(entireProcessTree: true); } catch { }
+                throw new TimeoutException($"TLC timed out after {timeoutSeconds}s verifying '{verifyName}'.");
+            }
+            Task.WaitAll(outTask, errTask);
+            sw.Stop();
+
+            var combined = outTask.Result + (string.IsNullOrWhiteSpace(errTask.Result) ? "" : "\n" + errTask.Result);
+            bool passed = proc.ExitCode == 0 && combined.Contains("Model checking completed. No error has been found.", StringComparison.Ordinal);
+
+            int generated = 0, distinct = 0;
+            var sm = StatesRegex().Match(combined);
+            if (sm.Success)
+            {
+                generated = int.Parse(sm.Groups[1].Value, CultureInfo.InvariantCulture);
+                distinct = int.Parse(sm.Groups[2].Value, CultureInfo.InvariantCulture);
+            }
+
+            string? violated = null;
+            if (!passed)
+            {
+                var em = ErrorRegex().Match(combined);
+                violated = em.Success ? em.Value.Trim() : $"TLC exited with code {proc.ExitCode}";
+            }
+
+            return new TlcRunResult(verifyName, passed, generated, distinct, sw.ElapsedMilliseconds, violated, combined);
         }
-        Task.WaitAll(outTask, errTask);
-        sw.Stop();
-
-        var combined = outTask.Result + (string.IsNullOrWhiteSpace(errTask.Result) ? "" : "\n" + errTask.Result);
-        bool passed = proc.ExitCode == 0 && combined.Contains("Model checking completed. No error has been found.", StringComparison.Ordinal);
-
-        int generated = 0, distinct = 0;
-        var sm = StatesRegex().Match(combined);
-        if (sm.Success)
+        finally
         {
-            generated = int.Parse(sm.Groups[1].Value, CultureInfo.InvariantCulture);
-            distinct = int.Parse(sm.Groups[2].Value, CultureInfo.InvariantCulture);
+            try { Directory.Delete(jvmTmpDir, recursive: true); } catch { }
         }
-
-        string? violated = null;
-        if (!passed)
-        {
-            var em = ErrorRegex().Match(combined);
-            violated = em.Success ? em.Value.Trim() : $"TLC exited with code {proc.ExitCode}";
-        }
-
-        return new TlcRunResult(verifyName, passed, generated, distinct, sw.ElapsedMilliseconds, violated, combined);
     }
 
     public static TlcRunResult VerifyOrgSpec(OrgSpec spec, VerifyDecl verify, string? emitDir = null, int timeoutSeconds = 120)

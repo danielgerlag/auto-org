@@ -134,6 +134,8 @@ public static class DecisionIntervalProver
                     pts.Add(t.DefaultVal);
                     pts.Add(t.MaxVal);
                     break;
+                case UnaryExpr { Op: "-", Operand: LiteralExpr { Value: int ni } }: pts.Add(-ni); break;
+                case UnaryExpr { Op: "-", Operand: LiteralExpr { Value: double nd } }: pts.Add(-nd); break;
                 case UnaryExpr u: Scan(u.Operand); break;
                 case BinaryExpr b: Scan(b.Left); Scan(b.Right); break;
             }

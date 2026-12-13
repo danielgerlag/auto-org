@@ -1656,10 +1656,15 @@ public sealed class AorgParser
                     var vals = new List<object>();
                     while (Peek().Text != "}")
                     {
+                        bool neg = Match("-");
                         var t = Next();
-                        if (t.Kind == "NUMBER") vals.Add(int.TryParse(t.Text, out var i) ? i : double.Parse(t.Text, CultureInfo.InvariantCulture));
-                        else if (t.Text is "true" or "false") vals.Add(t.Text == "true");
-                        else vals.Add(t.Text);
+                        if (t.Kind == "NUMBER")
+                        {
+                            if (int.TryParse(t.Text, CultureInfo.InvariantCulture, out var i)) vals.Add(neg ? -i : i);
+                            else vals.Add((neg ? -1.0 : 1.0) * double.Parse(t.Text, CultureInfo.InvariantCulture));
+                        }
+                        else if (!neg && t.Text is "true" or "false") vals.Add(t.Text == "true");
+                        else vals.Add(neg ? "-" + t.Text : t.Text);
                         Match(",");
                     }
                     Expect("}");
@@ -1699,12 +1704,18 @@ public sealed class AorgParser
                 var tname = ExpectIdent();
                 Expect(":");
                 Expect("eventually");
-                Expect("forall");
-                var qvar = ExpectIdent();
-                Expect("in");
-                var col = ExpectIdent();
-                Expect(":");
-                temporals.Add(new NamedAssertion(tname, qvar, col, ParseExpr()));
+                if (Match("forall"))
+                {
+                    var qvar = ExpectIdent();
+                    Expect("in");
+                    var col = ExpectIdent();
+                    Expect(":");
+                    temporals.Add(new NamedAssertion(tname, qvar, col, ParseExpr()));
+                }
+                else
+                {
+                    temporals.Add(new NamedAssertion(tname, "__global__", "__global__", ParseExpr()));
+                }
             }
         }
         Expect("}");
@@ -1760,6 +1771,7 @@ public sealed class AorgParser
     private Expr ParseUnary()
     {
         if (Match("!")) return new UnaryExpr("!", ParseUnary());
+        if (Match("-")) return new UnaryExpr("-", ParseUnary());
         return ParsePostfix();
     }
 

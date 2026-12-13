@@ -148,6 +148,9 @@ def eval_expr(
     if kind == "unary":
         if expr["op"] == "!":
             return not _to_bool(eval_expr(expr["operand"], env, tunable_overrides, tunable_prefix, tunable_counter))
+        if expr["op"] == "-":
+            ov = eval_expr(expr["operand"], env, tunable_overrides, tunable_prefix, tunable_counter)
+            return -ov if isinstance(ov, int) and not isinstance(ov, bool) else -_to_num(ov)
         raise ValueError(f"Unsupported unary op {expr['op']}")
     if kind == "binary":
         op = expr["op"]
@@ -196,9 +199,17 @@ def eval_expr(
         args = [eval_expr(a, env, tunable_overrides, tunable_prefix, tunable_counter) for a in expr["args"]]
         fn = expr["funcName"]
         if fn == "is_empty":
-            return len(args[0]) == 0 if args[0] is not None else True
-        if fn == "non_empty":
-            return len(args[0]) > 0 if args[0] is not None else False
+            return len(args[0]) == 0 if args and args[0] is not None else True
+        if fn in ("non_empty", "not_empty"):
+            return len(args[0]) > 0 if args and args[0] is not None else False
+        if fn in ("size", "len", "count") and len(args) == 1:
+            return len(args[0]) if args[0] is not None else 0
+        if fn == "min" and len(args) == 2:
+            return min(args[0], args[1]) if isinstance(args[0], int) and isinstance(args[1], int) else min(_to_num(args[0]), _to_num(args[1]))
+        if fn == "max" and len(args) == 2:
+            return max(args[0], args[1]) if isinstance(args[0], int) and isinstance(args[1], int) else max(_to_num(args[0]), _to_num(args[1]))
+        if fn == "abs" and len(args) == 1:
+            return abs(args[0]) if isinstance(args[0], int) else abs(_to_num(args[0]))
         return ":".join(str(a) for a in args)
     raise ValueError(f"Unknown expr type {kind}")
 

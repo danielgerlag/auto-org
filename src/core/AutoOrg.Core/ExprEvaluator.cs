@@ -49,6 +49,12 @@ public static class ExprEvaluator
             case UnaryExpr un when un.Op == "!":
                 return !ToBool(Evaluate(un.Operand, env, tunableOverrides, tunableKeyPrefix, nextTunableIndex));
 
+            case UnaryExpr un when un.Op == "-":
+            {
+                var ov = Evaluate(un.Operand, env, tunableOverrides, tunableKeyPrefix, nextTunableIndex);
+                return ov is int oi ? -oi : (object)(-ToDouble(ov));
+            }
+
             case BinaryExpr bin:
                 return EvaluateBinary(bin, env, tunableOverrides, tunableKeyPrefix, nextTunableIndex);
 
@@ -56,8 +62,19 @@ public static class ExprEvaluator
                 var args = call.Args.Select(a => Evaluate(a, env, tunableOverrides, tunableKeyPrefix, nextTunableIndex)).ToList();
                 return call.FuncName switch
                 {
-                    "is_empty" => args[0] is IEnumerable<string> s ? !s.Any() : args[0] is null or "",
-                    "non_empty" => args[0] is IEnumerable<string> s2 ? s2.Any() : args[0] is not (null or ""),
+                    "is_empty" => args.Count > 0 && (args[0] is IEnumerable<string> s ? !s.Any() : args[0] is null or ""),
+                    "non_empty" or "not_empty" => args.Count > 0 && (args[0] is IEnumerable<string> s2 ? s2.Any() : args[0] is not (null or "")),
+                    "size" or "len" or "count" when args.Count == 1 => args[0] switch
+                    {
+                        ICollection<string> c => c.Count,
+                        IEnumerable<string> e => e.Count(),
+                        string str => str.Length,
+                        null => 0,
+                        _ => 0
+                    },
+                    "min" when args.Count == 2 => args[0] is int i0 && args[1] is int i1 ? Math.Min(i0, i1) : (object)Math.Min(ToDouble(args[0]), ToDouble(args[1])),
+                    "max" when args.Count == 2 => args[0] is int i0 && args[1] is int i1 ? Math.Max(i0, i1) : (object)Math.Max(ToDouble(args[0]), ToDouble(args[1])),
+                    "abs" when args.Count == 1 => args[0] is int i0 ? Math.Abs(i0) : (object)Math.Abs(ToDouble(args[0])),
                     _ => string.Join(":", args.Select(a => a?.ToString() ?? ""))
                 };
 
