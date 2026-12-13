@@ -127,7 +127,7 @@ def send_order(base_url: str, order_id: str, amount: int, out_of_order: bool, or
     return [r1.get("ingressPod", ""), r2.get("ingressPod", "")]
 
 
-def approve_order(base_url: str, order_id: str, org_id: str | None = None, admin_base: str | None = None) -> str:
+def approve_order(base_url: str, order_id: str, org_id: str | None = None, admin_base: str | None = None) -> tuple[str, str]:
     """Approve a parked FinanceLead gate via the signed approvals endpoint.
 
     `ApprovalGranted` is rejected on `/v1/ingress`. Deferred mode records the gate in
@@ -157,7 +157,18 @@ def approve_order(base_url: str, order_id: str, org_id: str | None = None, admin
         f"{base_url}{prefix}/approvals/{req_id}/decide",
         {"approved": True, "principal": "finance-lead@scale-test", "reason": "scale-test approval"},
     )
-    return decided.get("ingressPod", "")
+    return decided.get("ingressPod", ""), str(match["requestId"])
+
+
+def replay_resolved_approval(base_url: str, request_id: str, org_id: str | None = None) -> None:
+    """Replay a decide that already removed the gate. The actor committed on the first call."""
+    prefix = f"/v1/orgs/{org_id}" if org_id else "/v1"
+    code, data = http_json(
+        f"{base_url}{prefix}/approvals/{quote(request_id, safe='')}/decide",
+        {"approved": True, "principal": "finance-lead@scale-test", "reason": "scale-test replay"},
+    )
+    if code != 404:
+        raise AssertionError(f"Expected 404 replaying resolved approval {request_id}, got {code}: {data}")
 
 
 def wait_for_metrics(base_url: str, expected_orders: int, expected_rev: int, org_id: str | None = None, timeout_s: float = 45.0) -> dict[str, Any]:
@@ -204,9 +215,14 @@ def run_aca_appliance_test() -> None:
     # Phase 2: Scale UP 3 -> 5 while 8 high-value orders are parked
     scale_aca_app("aorg-appliance", APPLIANCE_URL, 5)
     p2_replicas: set[str] = set()
+    p1_request_ids: dict[str, str] = {}
     with ThreadPoolExecutor(max_workers=8) as pool:
-        for f in as_completed([pool.submit(approve_order, APPLIANCE_URL, oid) for oid in p1_parked]):
-            p2_replicas.add(f.result())
+        futs = {pool.submit(approve_order, APPLIANCE_URL, oid): oid for oid in p1_parked}
+        for f in as_completed(futs):
+            pod, req_id = f.result()
+            if pod:
+                p2_replicas.add(pod)
+            p1_request_ids[futs[f]] = req_id
     p2 = [(f"ORD-P2-{i:02d}", 750 if i % 3 == 0 else 200, i % 2 == 0) for i in range(1, 21)]
     p2_parked = [oid for oid, amt, _ in p2 if amt > 500]
     with ThreadPoolExecutor(max_workers=8) as pool:
@@ -235,7 +251,7 @@ def run_aca_appliance_test() -> None:
     for oid, amt, _ in p1[:6]:
         must_json(f"{APPLIANCE_URL}/v1/ingress/OrderIntakeActor/OrderPlaced", {"correlationId": oid, "sender": "Gateway", "envelopeId": f"env-place-{oid}", "payload": {"order_id": oid, "amount_usd": amt, "qty": 2}})
     for oid in p1_parked[:4]:
-        approve_order(APPLIANCE_URL, oid)
+        replay_resolved_approval(APPLIANCE_URL, p1_request_ids[oid])
 
     m_final = wait_for_metrics(APPLIANCE_URL, 56, 21100)
     stats = must_json(f"{SINK_URL}/stats")

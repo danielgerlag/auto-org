@@ -102,7 +102,8 @@ public sealed record HumanApprovalRequest(
     string BoundHash,
     IReadOnlyDictionary<string, object?> ActorStateSnapshot,
     string ActorKey = "__singleton__",
-    string? KeyField = null);
+    string? KeyField = null,
+    string? EffectId = null);
 
 public sealed record HumanApprovalDecision(bool Approved, string PrincipalId, string Reason)
 {

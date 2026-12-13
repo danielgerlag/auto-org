@@ -97,10 +97,10 @@ public class AwsDeploymentGotchaTests
             await using var body = await resp.Content.ReadAsStreamAsync();
             var buf = new byte[2048];
             var text = new StringBuilder();
-            var deadline = DateTime.UtcNow.AddSeconds(5);
-            while (DateTime.UtcNow < deadline && !text.ToString().Contains(": ping", StringComparison.Ordinal))
+            using var readCts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            while (!text.ToString().Contains(": ping", StringComparison.Ordinal))
             {
-                var n = await body.ReadAsync(buf);
+                var n = await body.ReadAsync(buf, readCts.Token);
                 if (n == 0) break;
                 text.Append(Encoding.UTF8.GetString(buf, 0, n));
             }
@@ -165,8 +165,26 @@ public class AwsDeploymentGotchaTests
             var file = Path.Combine(dir, "password");
             File.WriteAllText(file, "first-secret\n");
             Assert.Equal("first-secret", PostgresConnectionSettings.ReadPasswordFile(file));
-            File.WriteAllText(file, """{"username":"aorgadmin","password":"rotated;secret"}""");
-            Assert.Equal("rotated;secret", PostgresConnectionSettings.ReadPasswordFile(file));
+            File.WriteAllText(file, " secret \n");
+            Assert.Equal(" secret ", PostgresConnectionSettings.ReadPasswordFile(file));
+            File.WriteAllText(file, "{secret;123");
+            Assert.Equal("{secret;123", PostgresConnectionSettings.ReadPasswordFile(file));
+            File.WriteAllText(file, """{"username":"aorgadmin","password":" rotated;secret "}""");
+            Assert.Equal(" rotated;secret ", PostgresConnectionSettings.ReadPasswordFile(file));
+            var spaced = PostgresConnectionSettings.Resolve(new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["host"] = "db.internal",
+                ["database"] = "aorg",
+                ["username"] = "aorgadmin",
+                ["password"] = " secret "
+            }, "actors.postgres", _ => null);
+            Assert.Equal(" secret ", new NpgsqlConnectionStringBuilder(spaced.ToConnectionString()).Password);
+            Assert.NotEqual(
+                DeferredApprovalInbox.RequestIdFor("org", "C1", "Gate", "C1", "FinanceLead", "h1", "effect-a"),
+                DeferredApprovalInbox.RequestIdFor("org", "C1", "Gate", "C1", "FinanceLead", "h2", "effect-a"));
+            Assert.NotEqual(
+                DeferredApprovalInbox.RequestIdFor("org", "C1", "Gate", "C1", "FinanceLead", "h1", "effect-a"),
+                DeferredApprovalInbox.RequestIdFor("org", "C1", "Gate", "C1", "FinanceLead", "h1", "effect-b"));
 
             var fileSettings = PostgresConnectionSettings.Resolve(new Dictionary<string, string>(StringComparer.Ordinal)
             {

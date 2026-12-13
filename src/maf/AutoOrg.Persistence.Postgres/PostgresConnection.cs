@@ -28,21 +28,15 @@ public sealed class PostgresConnectionSettings
         Func<string, string?>? getenv = null)
     {
         getenv ??= Environment.GetEnvironmentVariable;
-        string? Opt(params string[] keys)
-        {
-            if (options is null) return null;
-            foreach (var key in keys)
-                if (options.TryGetValue(key, out var value) && !string.IsNullOrWhiteSpace(value))
-                    return value.Trim();
-            return null;
-        }
+        string? Opt(params string[] keys) => OptRaw(options, keys, trim: true);
+        string? PasswordOpt(params string[] keys) => OptRaw(options, keys, trim: false);
 
         var connectionString = Opt("connection_string");
         var host = Opt("host") ?? (connectionString is null ? Env(getenv, "AORG_PG_HOST", "PG_HOST") : null);
         var portText = Opt("port") ?? (connectionString is null ? Env(getenv, "AORG_PG_PORT", "PG_PORT") : null);
         var database = Opt("database", "db") ?? (connectionString is null ? Env(getenv, "AORG_PG_DATABASE", "PG_DATABASE") : null);
         var username = Opt("username", "user") ?? (connectionString is null ? Env(getenv, "AORG_PG_USER", "PG_USER") : null);
-        var password = Opt("password") ?? (connectionString is null ? Env(getenv, "AORG_PG_PASSWORD", "PG_PASSWORD") : null);
+        var password = PasswordOpt("password") ?? (connectionString is null ? EnvRaw(getenv, "AORG_PG_PASSWORD", "PG_PASSWORD") : null);
         var passwordFile = Opt("password_file") ?? Env(getenv, "AORG_PG_PASSWORD_FILE", "PG_PASSWORD_FILE");
         var sslMode = Opt("ssl_mode") ?? (connectionString is null ? Env(getenv, "AORG_PG_SSL_MODE", "PG_SSL_MODE") : null);
         var trustText = Opt("trust_server_certificate") ?? (connectionString is null ? Env(getenv, "AORG_PG_TRUST_SERVER_CERTIFICATE", "PG_TRUST_SERVER_CERTIFICATE") : null);
@@ -129,37 +123,72 @@ public sealed class PostgresConnectionSettings
     {
         if (!File.Exists(path))
             throw new InvalidOperationException($"PostgreSQL password file '{path}' does not exist.");
-        var text = File.ReadAllText(path).Trim();
+        var text = StripTrailingLineEnding(File.ReadAllText(path));
         if (text.Length == 0)
             throw new InvalidOperationException($"PostgreSQL password file '{path}' is empty.");
-        if (text.StartsWith('{'))
-        {
-            try
-            {
-                using var doc = JsonDocument.Parse(text);
-                if (doc.RootElement.TryGetProperty("password", out var password) && password.ValueKind == JsonValueKind.String)
-                {
-                    var value = password.GetString();
-                    if (!string.IsNullOrEmpty(value)) return value;
-                }
-            }
-            catch (JsonException ex)
-            {
-                throw new InvalidOperationException($"PostgreSQL password file '{path}' is not valid JSON.", ex);
-            }
-            throw new InvalidOperationException($"PostgreSQL password file '{path}' is JSON but has no string 'password' property.");
-        }
+        if (TryReadJsonPassword(text, out var jsonPassword))
+            return jsonPassword;
         return text;
     }
 
+    private static string? OptRaw(IReadOnlyDictionary<string, string>? options, string[] keys, bool trim)
+    {
+        if (options is null) return null;
+        foreach (var key in keys)
+        {
+            if (!options.TryGetValue(key, out var value) || value is null) continue;
+            if (trim) value = value.Trim();
+            if (value.Length > 0) return value;
+        }
+        return null;
+    }
+
     private static string? Env(Func<string, string?> getenv, params string[] names)
+        => EnvRaw(getenv, names, trim: true);
+
+    private static string? EnvRaw(Func<string, string?> getenv, params string[] names)
+        => EnvRaw(getenv, names, trim: false);
+
+    private static string? EnvRaw(Func<string, string?> getenv, string[] names, bool trim)
     {
         foreach (var name in names)
         {
             var value = getenv(name);
-            if (!string.IsNullOrWhiteSpace(value)) return value.Trim();
+            if (value is null) continue;
+            if (trim) value = value.Trim();
+            if (value.Length > 0) return value;
         }
         return null;
+    }
+
+    private static string StripTrailingLineEnding(string text)
+    {
+        if (text.EndsWith("\r\n", StringComparison.Ordinal)) return text[..^2];
+        if (text.EndsWith('\n') || text.EndsWith('\r')) return text[..^1];
+        return text;
+    }
+
+    private static bool TryReadJsonPassword(string text, out string password)
+    {
+        password = "";
+        if (!text.TrimStart().StartsWith('{')) return false;
+        try
+        {
+            using var doc = JsonDocument.Parse(text.TrimStart());
+            if (doc.RootElement.ValueKind == JsonValueKind.Object
+                && doc.RootElement.TryGetProperty("password", out var property)
+                && property.ValueKind == JsonValueKind.String
+                && property.GetString() is { Length: > 0 } value)
+            {
+                password = value;
+                return true;
+            }
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+        return false;
     }
 }
 

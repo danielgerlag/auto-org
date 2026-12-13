@@ -20,7 +20,12 @@ public sealed record DeferredApprovalRecord(
     string RoleName,
     string BoundHash,
     IReadOnlyDictionary<string, object?> ActorStateSnapshot,
-    DateTimeOffset RequestedAt);
+    DateTimeOffset RequestedAt,
+    bool Resolving = false,
+    bool? ClaimedDecision = null)
+{
+    public bool CanClaim(bool approved) => !Resolving || ClaimedDecision == approved;
+}
 
 /// <summary>
 /// Durable out-of-band inbox for <c>--approvals deferred</c>.
@@ -49,7 +54,13 @@ public sealed class DeferredApprovalInbox : IHumanApprovalHandler
         if (string.Equals(backend, "postgres", StringComparison.OrdinalIgnoreCase))
             store = new PostgresDeferredApprovalStore(PostgresConnectionSource.ForBinding(binding!.Options, "approvals.postgres"));
         else if (string.Equals(backend, "json_dir", StringComparison.OrdinalIgnoreCase))
-            store = new JsonFileDeferredApprovalStore(binding?.Path ?? Path.Combine(config.BaseDirectory ?? ".", "actors"));
+        {
+            var path = string.IsNullOrWhiteSpace(binding?.Path) ? "data/actors" : binding!.Path;
+            var dir = Path.IsPathRooted(path)
+                ? path
+                : Path.Combine(config.BaseDirectory ?? Directory.GetCurrentDirectory(), path);
+            store = new JsonFileDeferredApprovalStore(dir);
+        }
         else
         {
             store = new InMemoryDeferredApprovalStore();
@@ -62,7 +73,7 @@ public sealed class DeferredApprovalInbox : IHumanApprovalHandler
     public async Task<HumanApprovalDecision> RequestApprovalAsync(HumanApprovalRequest request, CancellationToken ct = default)
     {
         var record = new DeferredApprovalRecord(
-            RequestIdFor(_scope, request.CorrelationId, request.ActorName, request.ActorKey, request.RoleName),
+            RequestIdFor(_scope, request.CorrelationId, request.ActorName, request.ActorKey, request.RoleName, request.BoundHash, request.EffectId),
             _scope,
             request.CorrelationId,
             request.ActorName,
@@ -115,12 +126,20 @@ public sealed class DeferredApprovalInbox : IHumanApprovalHandler
             return Results.Json(new { resolved = false, error = "Bearer JWT authentication is required to decide approvals." }, statusCode: 401);
         }
 
-        var claimed = await _store.TryRemoveAsync(_scope, requestId, ct).ConfigureAwait(false);
+        var claimed = await _store.TryClaimAsync(_scope, requestId, approved, ct).ConfigureAwait(false);
         if (claimed is null)
-            return Results.Json(new { resolved = false, error = "Pending approval was already resolved." }, statusCode: 409);
+        {
+            var still = await _store.FindAsync(_scope, requestId, ct).ConfigureAwait(false);
+            return still is null
+                ? Results.NotFound(new { resolved = false, error = "Pending approval not found." })
+                : Results.Json(new { resolved = false, error = "Pending approval is already being resolved with a different decision." }, statusCode: 409);
+        }
 
         if (!approved)
+        {
+            await _store.TryRemoveAsync(_scope, requestId, CancellationToken.None).ConfigureAwait(false);
             return Results.Json(new { resolved = true, approved = false, ingressPod });
+        }
 
         var payload = new Dictionary<string, object?>(StringComparer.Ordinal)
         {
@@ -142,20 +161,28 @@ public sealed class DeferredApprovalInbox : IHumanApprovalHandler
         }
         catch (OrgSecurityViolationException ex)
         {
-            await _store.UpsertAsync(claimed, CancellationToken.None).ConfigureAwait(false);
+            await _store.ReleaseClaimAsync(_scope, requestId, CancellationToken.None).ConfigureAwait(false);
             return Results.Json(new { resolved = false, error = ex.Message }, statusCode: 422);
         }
         catch
         {
-            await _store.UpsertAsync(claimed, CancellationToken.None).ConfigureAwait(false);
+            await _store.ReleaseClaimAsync(_scope, requestId, CancellationToken.None).ConfigureAwait(false);
             throw;
         }
+        await _store.TryRemoveAsync(_scope, requestId, CancellationToken.None).ConfigureAwait(false);
         return Results.Json(new { resolved = true, approved = true, ingressPod });
     }
 
-    public static string RequestIdFor(string scope, string correlationId, string actorName, string actorKey, string roleName)
+    public static string RequestIdFor(
+        string scope,
+        string correlationId,
+        string actorName,
+        string actorKey,
+        string roleName,
+        string boundHash,
+        string? effectId)
     {
-        var raw = string.Join("\n", scope, correlationId, actorName, actorKey, roleName);
+        var raw = string.Join("\n", scope, correlationId, actorName, actorKey, roleName, boundHash, effectId ?? "");
         var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(raw))).ToLowerInvariant();
         return "apr_" + hash[..32];
     }
@@ -166,6 +193,12 @@ public interface IDeferredApprovalStore
     Task UpsertAsync(DeferredApprovalRecord record, CancellationToken ct);
     Task<IReadOnlyList<DeferredApprovalRecord>> ListAsync(string scope, CancellationToken ct);
     Task<DeferredApprovalRecord?> FindAsync(string scope, string requestId, CancellationToken ct);
+    /// <summary>
+    /// Marks the gate resolving without deleting it. A later retry of the same decision
+    /// claims the same row so a crash before the actor commit can resubmit the deterministic envelope.
+    /// </summary>
+    Task<DeferredApprovalRecord?> TryClaimAsync(string scope, string requestId, bool approved, CancellationToken ct);
+    Task ReleaseClaimAsync(string scope, string requestId, CancellationToken ct);
     Task<DeferredApprovalRecord?> TryRemoveAsync(string scope, string requestId, CancellationToken ct);
 }
 
@@ -175,7 +208,8 @@ public sealed class InMemoryDeferredApprovalStore : IDeferredApprovalStore
 
     public Task UpsertAsync(DeferredApprovalRecord record, CancellationToken ct)
     {
-        _rows[Key(record.Scope, record.RequestId)] = record;
+        var key = Key(record.Scope, record.RequestId);
+        _rows.AddOrUpdate(key, record, (_, existing) => existing.Resolving ? existing : record);
         return Task.CompletedTask;
     }
 
@@ -193,6 +227,31 @@ public sealed class InMemoryDeferredApprovalStore : IDeferredApprovalStore
     public Task<DeferredApprovalRecord?> FindAsync(string scope, string requestId, CancellationToken ct)
         => Task.FromResult(_rows.TryGetValue(Key(scope, requestId), out var row) ? row : null);
 
+    public Task<DeferredApprovalRecord?> TryClaimAsync(string scope, string requestId, bool approved, CancellationToken ct)
+    {
+        var key = Key(scope, requestId);
+        while (_rows.TryGetValue(key, out var current))
+        {
+            if (!current.CanClaim(approved))
+                return Task.FromResult<DeferredApprovalRecord?>(null);
+            var next = current with { Resolving = true, ClaimedDecision = approved };
+            if (_rows.TryUpdate(key, next, current))
+                return Task.FromResult<DeferredApprovalRecord?>(next);
+        }
+        return Task.FromResult<DeferredApprovalRecord?>(null);
+    }
+
+    public Task ReleaseClaimAsync(string scope, string requestId, CancellationToken ct)
+    {
+        var key = Key(scope, requestId);
+        while (_rows.TryGetValue(key, out var current))
+        {
+            var next = current with { Resolving = false, ClaimedDecision = null };
+            if (_rows.TryUpdate(key, next, current)) break;
+        }
+        return Task.CompletedTask;
+    }
+
     public Task<DeferredApprovalRecord?> TryRemoveAsync(string scope, string requestId, CancellationToken ct)
         => Task.FromResult(_rows.TryRemove(Key(scope, requestId), out var row) ? row : null);
 
@@ -201,13 +260,15 @@ public sealed class InMemoryDeferredApprovalStore : IDeferredApprovalStore
 
 public sealed class JsonFileDeferredApprovalStore : IDeferredApprovalStore
 {
+    private static readonly ConcurrentDictionary<string, object> Gates = new(StringComparer.Ordinal);
     private readonly string _path;
-    private readonly object _gate = new();
+    private readonly object _gate;
 
     public JsonFileDeferredApprovalStore(string directory)
     {
         Directory.CreateDirectory(directory);
-        _path = Path.Combine(directory, "pending-approvals.json");
+        _path = Path.GetFullPath(Path.Combine(directory, "pending-approvals.json"));
+        _gate = Gates.GetOrAdd(_path, _ => new object());
     }
 
     public Task UpsertAsync(DeferredApprovalRecord record, CancellationToken ct)
@@ -215,8 +276,12 @@ public sealed class JsonFileDeferredApprovalStore : IDeferredApprovalStore
         lock (_gate)
         {
             var rows = Read();
-            rows.RemoveAll(r => r.Scope == record.Scope && r.RequestId == record.RequestId);
-            rows.Add(record);
+            var index = rows.FindIndex(r => r.Scope == record.Scope && r.RequestId == record.RequestId);
+            if (index >= 0)
+            {
+                if (!rows[index].Resolving) rows[index] = record;
+            }
+            else rows.Add(record);
             Write(rows);
         }
         return Task.CompletedTask;
@@ -232,6 +297,35 @@ public sealed class JsonFileDeferredApprovalStore : IDeferredApprovalStore
     {
         lock (_gate)
             return Task.FromResult(Read().FirstOrDefault(r => r.Scope == scope && r.RequestId == requestId));
+    }
+
+    public Task<DeferredApprovalRecord?> TryClaimAsync(string scope, string requestId, bool approved, CancellationToken ct)
+    {
+        lock (_gate)
+        {
+            var rows = Read();
+            var index = rows.FindIndex(r => r.Scope == scope && r.RequestId == requestId);
+            if (index < 0 || !rows[index].CanClaim(approved))
+                return Task.FromResult<DeferredApprovalRecord?>(null);
+            rows[index] = rows[index] with { Resolving = true, ClaimedDecision = approved };
+            Write(rows);
+            return Task.FromResult<DeferredApprovalRecord?>(rows[index]);
+        }
+    }
+
+    public Task ReleaseClaimAsync(string scope, string requestId, CancellationToken ct)
+    {
+        lock (_gate)
+        {
+            var rows = Read();
+            var index = rows.FindIndex(r => r.Scope == scope && r.RequestId == requestId);
+            if (index >= 0)
+            {
+                rows[index] = rows[index] with { Resolving = false, ClaimedDecision = null };
+                Write(rows);
+            }
+        }
+        return Task.CompletedTask;
     }
 
     public Task<DeferredApprovalRecord?> TryRemoveAsync(string scope, string requestId, CancellationToken ct)
@@ -256,7 +350,27 @@ public sealed class JsonFileDeferredApprovalStore : IDeferredApprovalStore
     }
 
     private void Write(List<DeferredApprovalRecord> rows)
-        => File.WriteAllText(_path, JsonSerializer.Serialize(rows, JsonOpts));
+    {
+        var full = _path;
+        var dir = Path.GetDirectoryName(full)!;
+        Directory.CreateDirectory(dir);
+        var tmp = Path.Combine(dir, $".{Path.GetFileName(full)}.{Guid.NewGuid():N}.tmp");
+        var json = JsonSerializer.Serialize(rows, JsonOpts);
+        try
+        {
+            using (var stream = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                var bytes = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false).GetBytes(json);
+                stream.Write(bytes);
+                stream.Flush(flushToDisk: true);
+            }
+            File.Move(tmp, full, overwrite: true);
+        }
+        finally
+        {
+            if (File.Exists(tmp)) File.Delete(tmp);
+        }
+    }
 
     private static readonly JsonSerializerOptions JsonOpts = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
 }
@@ -293,6 +407,7 @@ public sealed class PostgresDeferredApprovalStore : IDeferredApprovalStore
             VALUES (@scope, @id, @payload::jsonb, @at)
             ON CONFLICT (scope, request_id) DO UPDATE
               SET payload_json = EXCLUDED.payload_json
+              WHERE COALESCE((autoorg_pending_approvals.payload_json->>'resolving')::boolean, false) = false
             """, conn);
         cmd.Parameters.AddWithValue("scope", record.Scope);
         cmd.Parameters.AddWithValue("id", record.RequestId);
@@ -325,6 +440,53 @@ public sealed class PostgresDeferredApprovalStore : IDeferredApprovalStore
         cmd.Parameters.AddWithValue("id", requestId);
         var raw = await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false) as string;
         return string.IsNullOrWhiteSpace(raw) ? null : JsonSerializer.Deserialize<DeferredApprovalRecord>(raw, JsonOpts);
+    }
+
+    public async Task<DeferredApprovalRecord?> TryClaimAsync(string scope, string requestId, bool approved, CancellationToken ct)
+    {
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+        await using var select = new NpgsqlCommand(
+            "SELECT payload_json::text FROM autoorg_pending_approvals WHERE scope = @scope AND request_id = @id FOR UPDATE", conn, tx);
+        select.Parameters.AddWithValue("scope", scope);
+        select.Parameters.AddWithValue("id", requestId);
+        var raw = await select.ExecuteScalarAsync(ct).ConfigureAwait(false) as string;
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            await tx.CommitAsync(ct).ConfigureAwait(false);
+            return null;
+        }
+        var current = JsonSerializer.Deserialize<DeferredApprovalRecord>(raw, JsonOpts);
+        if (current is null || !current.CanClaim(approved))
+        {
+            await tx.CommitAsync(ct).ConfigureAwait(false);
+            return null;
+        }
+        var next = current with { Resolving = true, ClaimedDecision = approved };
+        await using var update = new NpgsqlCommand(
+            "UPDATE autoorg_pending_approvals SET payload_json = @payload::jsonb WHERE scope = @scope AND request_id = @id", conn, tx);
+        update.Parameters.AddWithValue("payload", JsonSerializer.Serialize(next, JsonOpts));
+        update.Parameters.AddWithValue("scope", scope);
+        update.Parameters.AddWithValue("id", requestId);
+        await update.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        await tx.CommitAsync(ct).ConfigureAwait(false);
+        return next;
+    }
+
+    public async Task ReleaseClaimAsync(string scope, string requestId, CancellationToken ct)
+    {
+        var current = await FindAsync(scope, requestId, ct).ConfigureAwait(false);
+        if (current is null) return;
+        var released = current with { Resolving = false, ClaimedDecision = null };
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var cmd = new NpgsqlCommand(
+            "UPDATE autoorg_pending_approvals SET payload_json = @payload::jsonb WHERE scope = @scope AND request_id = @id", conn);
+        cmd.Parameters.AddWithValue("payload", JsonSerializer.Serialize(released, JsonOpts));
+        cmd.Parameters.AddWithValue("scope", scope);
+        cmd.Parameters.AddWithValue("id", requestId);
+        await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
     }
 
     public async Task<DeferredApprovalRecord?> TryRemoveAsync(string scope, string requestId, CancellationToken ct)

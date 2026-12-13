@@ -157,7 +157,7 @@ def send_order(pub_base: str, order_id: str, amount: int, out_of_order: bool, or
     return pods
 
 
-def approve_order(pub_base: str, order_id: str, org_id: str | None = None, admin_base: str | None = None) -> str:
+def approve_order(pub_base: str, order_id: str, org_id: str | None = None, admin_base: str | None = None) -> tuple[str, str]:
     """Approve a parked FinanceLead gate via the signed approvals endpoint.
 
     Listing is admin-port (`GET /v1/approvals/pending`). The decision is public
@@ -187,7 +187,18 @@ def approve_order(pub_base: str, order_id: str, org_id: str | None = None, admin
         f"{pub_base}{prefix}/approvals/{req_id}/decide",
         {"approved": True, "principal": "finance-lead@scale-test", "reason": "scale-test approval"},
     )
-    return decided.get("ingressPod", "")
+    return decided.get("ingressPod", ""), str(match["requestId"])
+
+
+def replay_resolved_approval(pub_base: str, request_id: str, org_id: str | None = None) -> None:
+    """Replay a decide that already removed the gate. The actor committed on the first call."""
+    prefix = f"/v1/orgs/{org_id}" if org_id else "/v1"
+    code, data = http_json(
+        f"{pub_base}{prefix}/approvals/{quote(request_id, safe='')}/decide",
+        {"approved": True, "principal": "finance-lead@scale-test", "reason": "scale-test replay"},
+    )
+    if code != 404:
+        raise AssertionError(f"Expected 404 replaying resolved approval {request_id}, got {code}: {data}")
 
 
 def wait_for_metrics(admin_url: str, expected_orders: int, expected_rev: int, org_id: str | None = None, timeout_s: float = 35.0) -> dict[str, Any]:
@@ -235,9 +246,12 @@ def run_appliance_test(pub_url: str, admin_url: str, sink_url: str) -> None:
 
     # Phase 2: Scale UP 3 -> 5 while 8 orders are parked
     scale_deploy("aorg-appliance", 5, admin_url)
+    p1_request_ids: dict[str, str] = {}
     with ThreadPoolExecutor(max_workers=8) as pool:
-        for f in [pool.submit(approve_order, pub_url, oid, None, admin_url) for oid in p1_parked]:
-            f.result()
+        futs = {pool.submit(approve_order, pub_url, oid, None, admin_url): oid for oid in p1_parked}
+        for f in as_completed(futs):
+            _, req_id = f.result()
+            p1_request_ids[futs[f]] = req_id
     p2 = [(f"ORD-P2-{i:02d}", 750 if i % 3 == 0 else 200, i % 2 == 0) for i in range(1, 21)]
     p2_parked = [oid for oid, amt, _ in p2 if amt > 500]  # 6 parked
     with ThreadPoolExecutor(max_workers=8) as pool:
@@ -280,7 +294,7 @@ def run_appliance_test(pub_url: str, admin_url: str, sink_url: str) -> None:
     for oid, amt, _ in p1[:6]:
         must_json(f"{pub_url}/v1/ingress/OrderIntakeActor/OrderPlaced", {"correlationId": oid, "sender": "Gateway", "envelopeId": f"env-place-{oid}", "payload": {"order_id": oid, "amount_usd": amt, "qty": 2}})
     for oid in p1_parked[:4]:
-        approve_order(pub_url, oid, admin_base=admin_url)
+        replay_resolved_approval(pub_url, p1_request_ids[oid])
 
     # Final totals: 56 orders (38 * $200 = $7600 + 18 * $750 = $13500? Wait: 24(8 hv,16 lv) + 20(6 hv,14 lv) + 12(4 hv,8 lv) = 38 lv($7600) + 18 hv($13500) = $21,100? Wait check:
     # 1..24: multiples of 3 = 8 (3,6,9,12,15,18,21,24) -> 8*750=6000, 16*200=3200 => 9200

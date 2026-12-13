@@ -1076,7 +1076,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
                         RecordFlight(corrId, $"HumanGate:{ra.RoleName}", "APPROVAL_REQUESTED", $"actor={actor.Name}[{key}] hash={ra.BoundHash}");
 
                         var decision = await _approvalHandler.RequestApprovalAsync(
-                            new HumanApprovalRequest(corrId, actor.Name, ra.RoleName, ra.BoundHash, batch.ApprovalFields, key, actor.KeyBy?.Name), ct);
+                            new HumanApprovalRequest(corrId, actor.Name, ra.RoleName, ra.BoundHash, batch.ApprovalFields, key, actor.KeyBy?.Name, delivery.EffectId), ct);
                         gateActivity?.SetTag("org.approved", decision.Approved);
                         gateActivity?.SetTag("org.parked", decision.Parked);
                         gateActivity?.SetTag("org.principal", decision.PrincipalId);
