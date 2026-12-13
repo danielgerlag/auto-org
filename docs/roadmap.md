@@ -43,11 +43,51 @@ The goal is straightforward: define an autonomous organization, including its Sy
 - **CI formal verification and world simulation.** `aorg verify --backend bfs|tlc|apalache|z3` plus deterministic Monte Carlo `world` simulations (`aorg simulate` and `autoorg.simulate_world`) for latency, SLA, cost, and human-queue forecasting.
 - **Zero-downtime bundle migration.** Declarative `migrate from "<version>"` rules (`AORG025`), `MIGRATION_SAFE` classification in `aorg diff`, and `MigrateInPlace` / `DrainInFlight` upgrades in MAF, Orleans, and LangGraph, certified in TCK Suite 10.
 - **Formally verified cost and token budgets.** First-class `budget` blocks checked by `AORG022`, verified formally via `always correlation_cost <= ...`, and enforced by `CorrelationBudgetTracker` in `.NET` and `Python`. See [Enterprise-scale verification and composition](/enterprise-scale).
+- **Horizontal clustering, `git_memory_graph`, and runtime protocol TLA+ proofs.** Multi-node Rendezvous `OrgClusterRouter`, distributed Postgres `pg_advisory_lock` + `SIGKILL`-safe outbox recovery, AKS + Microsoft Orleans 10.4.2 chaos-verified hosting, native `git_memory_graph` memory backend with GitHub remote sync, and 7 TLC-verified runtime protocol specs (`specs/tla/`).
 
 ---
 
-## Phase 4: v3.0 ecosystem and inter-org protocols (Exploratory)
+## Phase 4: v2.1 no-code `aorg-server` host (Planned)
+
+A single `.NET 10` server binary and chiseled container image (`aorg-server`) that runs any `.aorg` spec or sealed `.orgir.json` `OrgBundle` without writing host code. Reuses the existing `.NET 10` compiler, `OrgFabricEngine`, `AutoOrg.Runtime.Orleans`, `OrgClusterRouter`, declarative `[tools.*]` drivers (`http`, `mcp`, `openapi`, `a2a`), persistence plugins, OTLP telemetry, and embedded Visualizer UI.
+
+### Phase 4A: Appliance mode (dev tool and GitOps production host)
+
+Immutable single-org server configured statically at startup via `--spec` / `--bundle` and `--bindings`:
+
+- **Zero-dependency dev workflow.** `aorg-server --mode appliance --spec company.aorg --bindings aorg.dev.toml --ui --watch` auto-compiles and BFS-verifies on boot, hot-reloads on file edits (via `HotSwapLawBundle` / `UpgradeBundleAsync`), defaults to `in_memory` / `json_dir`, and serves the live Visualizer UI plus an interactive Approval Inbox on one port.
+- **Immutable production container.** `aorg-server --mode appliance --bundle company.orgir.json --bindings aorg.prod.toml` enforces `ProofPolicy.Production` / `StrictFormal`, rejects unverified specs, and binds all `tool` declarations to declarative MCP, HTTP, OpenAPI, or A2A backends in TOML.
+- **Turnkey horizontal scaling.** Supports `--cluster none | rendezvous | orleans`:
+  - `rendezvous`: Kubernetes Headless DNS + `OrgClusterRouter` + `PostgresActorStateStore` (`pg_advisory_lock` + `LoadOneAsync`) + 2-second autonomous stale-outbox reaper.
+  - `orleans`: Native Microsoft Orleans 10.4.2 silo mesh with configurable `"AutoOrgStore"` persistence (Azure Table, Cosmos DB, ADO.NET/Postgres), tuned Kubernetes membership probes, and durable `IRemindable` human SLA timers.
+- **Built-in ingress, egress, and human gates.** Declarative `[ingress]` HTTP webhook endpoints and queue consumers (Azure Service Bus / Kafka), HMAC-signed webhook egress, and built-in Approval Inbox REST/UI + Teams/Slack webhook notifications with Entra ID role checks.
+- **No-code `extern fn` bindings (HTTP).** Bind `.aorg` `extern fn` declarations to external HTTP endpoints (`[externs.<name>] provider = "http"`) while keeping runtime `ensures` postcondition rollback intact.
+
+### Phase 4B: Control-plane / API mode (multi-org managed host)
+
+Shared horizontally scalable server (`--mode api`) that hosts and manages multiple `.aorg` organizations dynamically over REST and UI:
+
+- **Durable multi-org registry.** Persist deployed org metadata, sealed `OrgBundle`s, version history, and encrypted/Key Vault-referenced bindings in PostgreSQL (`autoorg_orgs`, `autoorg_bundles`) so all scaled pods share one authoritative catalog.
+- **Control-plane and data-plane REST API.**
+  - Control plane: `POST /v1/orgs/{orgId}/deploy` (accepts `.aorg` for server-side verify+build or sealed `.orgir.json`), `POST /v1/orgs/{orgId}/upgrade` (`MigrateInPlace` or `DrainInFlight`), `GET /v1/orgs/{orgId}/diff`, pause/drain/delete endpoints.
+  - Data plane: `POST /v1/orgs/{orgId}/ingress/{target}/{msgType}`, `GET /v1/orgs/{orgId}/state/{actor}/{key}`, `/approvals`, `/flight-log`, and `/replay`.
+- **Cluster-wide multi-org isolation and live upgrade fan-out.** Namespace all actor keys, advisory locks, Orleans grain keys, memory stores, and outbox rows by `{orgId}::` (`{orgId}::{ActorName}::{EntityKey}`). Propagate deploy/upgrade events across all replicas via PostgreSQL `LISTEN/NOTIFY` with version-check fencing before each turn, backed by a TLA+ spec extending `LiveBundleUpgrade.tla`.
+- **Sandboxed WASM `extern fn` execution.** Add `[externs.<name>] provider = "wasm"` (via `Wasmtime`) so teams can ship deterministic `extern fn` modules compiled from Rust, Go, or TypeScript without rebuilding `aorg-server` or making network hops.
+- **Multi-org Visualizer UI and RBAC.** Add an org switcher, deployment/version history view, and cross-org Approval Inbox to `AutoOrg.Visualizer`, with separate Entra ID / token roles for Control Plane deployers, Data Plane callers, and Human Approvers.
+- **Distributed budget and `thread_by` hardening.** Implement Postgres atomic budget reservations (from `specs/tla/DistributedBudget.tla`) and distributed `thread_by` serialization / routing (from `specs/tla/ThreadAndQuarantine.tla`) across pods.
+
+---
+
+## Phase 5: v3.0 ecosystem and inter-org protocols (Exploratory)
 
 - **Inter-org federation.** Mutually attested `.aorg` organizations transacting over verified protocol contracts.
 - **Additional Plane 1 targets.** TypeScript / Durable Objects and Temporal runtimes validated against the shared golden conformance suite.
 - **Automated judge calibration.** Calibrate `judge` thresholds (`Microsoft-Decision-1.1`, OpenAI Decisions, local SLMs) against golden eval sets during `aorg verify`.
+
+---
+
+## Guiding principles
+
+1. **Zero logic codegen.** All runtimes execute the verified Plane 1 `OrgBundle` through a conformant Sans-I/O `OrgStepKernel`.
+2. **Domain isolation.** Generic core, runtime, and skill code never hard-codes concrete business domains; every concrete scenario lives under `examples/`.
+3. **Proof before runtime.** Every new language or runtime feature ships with static/formal verification semantics alongside runtime execution.

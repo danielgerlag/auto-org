@@ -170,7 +170,7 @@ Every example shares one verified `.aorg` spec and `bindings/` folder with match
 ## Documentation and development
 
 - **Documentation site:** [danielgerlag.github.io/auto-org](https://danielgerlag.github.io/auto-org/) (or run locally with `cd docs && npm run docs:dev`)
-- **Roadmap:** [`ROADMAP.md`](./ROADMAP.md)
+- **Roadmap:** [`docs/roadmap.md`](./docs/roadmap.md)
 - **Run all tests and TLA+ proofs:**
   ```bash
   # Optional one-time JDK setup for local TLA+ TLC tests
