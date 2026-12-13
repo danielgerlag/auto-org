@@ -38,17 +38,122 @@ def create_foundry_openai_client(endpoint: str) -> OpenAI:
 
 
 class FoundryJudgeDriver:
-    """Evaluates .aorg System-1 `judge` blocks via calibrated single-digit logprobs (parallel per question)."""
+    """Evaluates .aorg System-1 `judge` blocks via native Microsoft Decision 1.1 (`/providers/microsoft/v1/systemone`) or calibrated single-digit logprobs."""
 
-    def __init__(self, client: OpenAI, decision_tiers: dict[str, dict[str, Any]]):
+    def __init__(
+        self,
+        client: OpenAI,
+        decision_tiers: dict[str, dict[str, Any]],
+        foundry_endpoint: str | None = None,
+    ):
         self._client = client
         self._tiers = decision_tiers
+        self._endpoint = (foundry_endpoint or "").rstrip("/")
+        self._token_provider: Callable[[], str] | None = None
+
+    def _get_bearer_token(self) -> str:
+        if self._token_provider is None:
+            self._token_provider = get_bearer_token_provider(
+                DefaultAzureCredential(), "https://cognitiveservices.azure.com/.default"
+            )
+        return self._token_provider()
+
+    def _evaluate_native_decisions(
+        self,
+        tier_cfg: dict[str, Any],
+        judge_ir: dict[str, Any],
+        evidence_text: str,
+        t0: float,
+    ) -> tuple[dict[str, Any], str, int]:
+        import httpx
+
+        endpoint = (tier_cfg.get("endpoint") or self._endpoint or "").rstrip("/")
+        if not endpoint and hasattr(self._client, "base_url"):
+            base = str(self._client.base_url).rstrip("/")
+            if base.endswith("/openai/v1"):
+                endpoint = base[: -len("/openai/v1")]
+            else:
+                endpoint = base
+        if not endpoint:
+            raise ValueError("Missing Foundry endpoint for native_decisions judge tier.")
+
+        questions_payload: dict[str, Any] = {}
+        for q in judge_ir["questions"]:
+            qkind = q["$type"]
+            qname = q["name"]
+            if qkind == "noul":
+                questions_payload[qname] = {"type": "noul", "instructions": q["prompt"]}
+            elif qkind == "choice":
+                questions_payload[qname] = {
+                    "type": "choice",
+                    "instructions": f"Classify {qname}",
+                    "criteria": q["options"],
+                }
+            elif qkind == "score":
+                questions_payload[qname] = {
+                    "type": "score",
+                    "instructions": f"Rate {qname}",
+                    "criteria": q["levels"],
+                }
+            else:
+                raise ValueError(f"Unsupported question kind {qkind}")
+
+        url = f"{endpoint}/providers/microsoft/v1/systemone"
+        token = self._get_bearer_token()
+        resp = httpx.post(
+            url,
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "application/json",
+            },
+            json={
+                "model": tier_cfg["deployment"],
+                "state": evidence_text,
+                "questions": questions_payload,
+            },
+            timeout=30.0,
+        )
+        ms = int((time.monotonic() - t0) * 1000)
+        if resp.status_code >= 400:
+            snippet = resp.text[:200]
+            return {"status": "Uncertain"}, f"NATIVE_ERR({resp.status_code}): {snippet}", ms
+
+        data = resp.json()
+        answers = data.get("answers") or {}
+        output: dict[str, Any] = {"status": "Ok"}
+        summaries: list[str] = []
+
+        for q in judge_ir["questions"]:
+            qkind = q["$type"]
+            qname = q["name"]
+            ans = answers.get(qname)
+            if not isinstance(ans, dict):
+                continue
+            if qkind == "noul":
+                nval = round(float(ans["noul"]), 4)
+                output[qname] = nval
+                summaries.append(f"{qname}(noul)={nval:.3f}")
+            elif qkind == "choice":
+                chosen = str(ans.get("choice") or "")
+                conf = round(float(ans.get("confidence", 1.0)), 4)
+                output[qname] = {"value": chosen, "confidence": conf}
+                summaries.append(f"{qname}(choice)={chosen}[conf={conf:.3f}]")
+            elif qkind == "score":
+                sc = round(float(ans["score"]), 4)
+                sconf = round(float(ans.get("confidence", 1.0)), 4)
+                output[qname] = {"score": sc, "confidence": sconf}
+                summaries.append(f"{qname}(score)={sc:.2f}[conf={sconf:.3f}]")
+
+        return output, "; ".join(summaries), ms
 
     def evaluate(self, judge_ir: dict[str, Any], evidence_values: list[Any]) -> tuple[dict[str, Any], str, int]:
         t0 = time.monotonic()
         tier_cfg = self._tiers[judge_ir["decisionTier"]]
         deployment = tier_cfg["deployment"]
         evidence_text = "\n---\n".join("" if v is None else str(v) for v in evidence_values)
+
+        if str(tier_cfg.get("mode", "")).lower() in ("native_decisions", "systemone"):
+            return self._evaluate_native_decisions(tier_cfg, judge_ir, evidence_text, t0)
 
         output: dict[str, Any] = {"status": "Ok"}
         summaries: list[str] = []

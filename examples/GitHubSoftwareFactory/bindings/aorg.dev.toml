@@ -14,8 +14,8 @@ protocol = "chat_completions"
 
 [judges.decision_tiers."fast-judge"]
 provider = "foundry"
-deployment = "gpt-4.1-nano"
-mode = "calibrated_logprobs"
+deployment = "Decision-1.1"
+mode = "native_decisions"
 
 [tunables]
 "TriageRoute#0" = 0.60

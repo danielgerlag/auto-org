@@ -179,7 +179,7 @@ class AutoOrgLangGraphEngine:
 
         model_tiers = self.bindings.get("models", {}).get("tiers", {})
         decision_tiers = self.bindings.get("judges", {}).get("decision_tiers", {})
-        self.judge_driver = FoundryJudgeDriver(self.openai_client, decision_tiers)
+        self.judge_driver = FoundryJudgeDriver(self.openai_client, decision_tiers, foundry_endpoint=endpoint)
         self.agent_runner = LangGraphFoundryAgentRunner(
             bundle=bundle,
             client=self.openai_client,
