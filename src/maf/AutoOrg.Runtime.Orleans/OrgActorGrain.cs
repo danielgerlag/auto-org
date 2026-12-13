@@ -38,6 +38,7 @@ public sealed class OrleansActorRecord
     [Id(4)] public List<string> Escalations { get; set; } = [];
     [Id(5)] public List<OrleansEnvelopeDto> StashedEnvelopes { get; set; } = [];
     [Id(6)] public string? ActiveBundleJson { get; set; }
+    [Id(7)] public Dictionary<string, string> ResolvedApprovalGates { get; set; } = new(StringComparer.Ordinal);
 }
 
 public interface IOrgActorGrain : IGrainWithStringKey
@@ -129,6 +130,20 @@ public sealed class OrgActorGrain(
             dto.EnvelopeId, dto.CorrelationId, dto.Sender, dto.Target, dto.MsgType,
             dto.PayloadJson.ToDictionary(kv => kv.Key, kv => DeserializeScalar(kv.Value), StringComparer.Ordinal));
 
+        string? approvalGateId = null;
+        if (dto.MsgType == "ApprovalGranted"
+            && env.Payload.TryGetValue("role", out var gateRole) && gateRole is not null
+            && env.Payload.TryGetValue("payload_hash", out var gateHash) && gateHash is not null)
+        {
+            approvalGateId = $"sla:{gateRole}:{dto.CorrelationId}:{gateHash}";
+            if (storage.State.ResolvedApprovalGates.TryGetValue(approvalGateId, out var resolved)
+                && string.Equals(resolved, "TIMED_OUT", StringComparison.Ordinal))
+            {
+                await effectHost.OnTurnExecutedAsync(dto.CorrelationId, actorName, entityKey, dto.MsgType, "ApprovalGateExpired");
+                return "ApprovalGateExpired";
+            }
+        }
+
         var session = _kernel.BeginTurn(decl, entityKey, currentState, env);
         var step = session.Advance();
 
@@ -170,14 +185,14 @@ public sealed class OrgActorGrain(
                 storage.State.ProcessedEnvelopeIds = committed.NewState.ProcessedEnvelopeIds;
                 storage.State.StashedEnvelopes = committed.NewState.StashedEnvelopes.Select(ToEnvelopeDto).ToList();
                 storage.State.PendingOutbox.AddRange(committed.Outbox.Select((o, idx) => ToOutboxDto(o, dto.CorrelationId, dto.EnvelopeId, idx)));
+                if (approvalGateId is not null)
+                    storage.State.ResolvedApprovalGates[approvalGateId] = "APPROVED";
                 await storage.WriteStateAsync();
 
                 // Cancel matching SLA reminder when an ApprovalGranted commits!
-                if (dto.MsgType == "ApprovalGranted"
-                    && env.Payload.TryGetValue("role", out var apprRole) && apprRole is not null
-                    && env.Payload.TryGetValue("payload_hash", out var apprHash) && apprHash is not null)
+                if (approvalGateId is not null)
                 {
-                    var rem = await reminderRegistry.GetReminder(this.GetGrainId(), $"sla:{apprRole}:{dto.CorrelationId}:{apprHash}");
+                    var rem = await reminderRegistry.GetReminder(this.GetGrainId(), approvalGateId);
                     if (rem is not null)
                         await reminderRegistry.UnregisterReminder(this.GetGrainId(), rem);
                 }
@@ -230,6 +245,15 @@ public sealed class OrgActorGrain(
     {
         if (reminderName.StartsWith("sla:", StringComparison.Ordinal))
         {
+            // Mutual exclusion with ApprovalGranted & idempotency across duplicate reminder ticks / silo failover
+            if (storage.State.ResolvedApprovalGates.ContainsKey(reminderName))
+            {
+                var stale = await reminderRegistry.GetReminder(this.GetGrainId(), reminderName);
+                if (stale is not null)
+                    await reminderRegistry.UnregisterReminder(this.GetGrainId(), stale);
+                return;
+            }
+
             var parts = reminderName.Split(':');
             var roleName = parts.Length > 1 ? parts[1] : "UnknownRole";
             var corrId = parts.Length > 2 ? parts[2] : "";
@@ -240,6 +264,7 @@ public sealed class OrgActorGrain(
                 ? $"sla_escalated->{role.EscalateTarget}"
                 : "sla_default_reject";
 
+            storage.State.ResolvedApprovalGates[reminderName] = "TIMED_OUT";
             storage.State.Escalations.Add($"{roleName}:{outcome}");
             await storage.WriteStateAsync();
             await effectHost.RecordSlaEscalationAsync(corrId, actorName, entityKey, roleName, outcome);

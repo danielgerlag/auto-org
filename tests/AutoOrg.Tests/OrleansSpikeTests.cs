@@ -135,6 +135,63 @@ public class OrleansSpikeTests
             var slaEvent = Assert.Single(effectHost.SlaTimeouts);
             Assert.Equal(("Manager", "sla_default_reject"), slaEvent);
 
+            // Duplicate reminder tick after timeout must be idempotent (no second escalation)
+            await grain2.TriggerReminderForTestAsync("sla:Manager:T-SLA:T-SLA");
+            Assert.Single(effectHost.SlaTimeouts);
+
+            // Late human ApprovalGranted after SLA timeout MUST be rejected (mutual exclusion!)
+            var lateApproval = new OrleansEnvelopeDto
+            {
+                EnvelopeId = "env-late-appr",
+                CorrelationId = "T-SLA",
+                Sender = "Manager",
+                Target = "RefundGateActor",
+                MsgType = "ApprovalGranted",
+                PayloadJson = new Dictionary<string, string>
+                {
+                    ["ticket_id"] = JsonSerializer.Serialize("T-SLA"),
+                    ["role"] = JsonSerializer.Serialize("Manager"),
+                    ["payload_hash"] = JsonSerializer.Serialize("T-SLA")
+                }
+            };
+            Assert.Equal("ApprovalGateExpired", await grain2.ReceiveEnvelopeAsync(lateApproval));
+
+            // Conversely: if ApprovalGranted commits FIRST and silo crashes before UnregisterReminder,
+            // a subsequent reminder tick MUST NOT fire SLA timeout escalation!
+            var grain3 = grainFactory.GetGrain<IOrgActorGrain>("RefundGateActor::T-APPR");
+            var envPayAppr = new OrleansEnvelopeDto
+            {
+                EnvelopeId = "env-appr-req",
+                CorrelationId = "T-APPR",
+                Sender = "SupportAgent",
+                Target = "RefundGateActor",
+                MsgType = "DraftResolution",
+                PayloadJson = new Dictionary<string, string>
+                {
+                    ["ticket_id"] = JsonSerializer.Serialize("T-APPR"),
+                    ["reply"] = JsonSerializer.Serialize("Needs Manager"),
+                    ["refund_usd"] = JsonSerializer.Serialize(250)
+                }
+            };
+            Assert.Equal("Committed", await grain3.ReceiveEnvelopeAsync(envPayAppr));
+            var onTimeApproval = new OrleansEnvelopeDto
+            {
+                EnvelopeId = "env-ontime-appr",
+                CorrelationId = "T-APPR",
+                Sender = "Manager",
+                Target = "RefundGateActor",
+                MsgType = "ApprovalGranted",
+                PayloadJson = new Dictionary<string, string>
+                {
+                    ["ticket_id"] = JsonSerializer.Serialize("T-APPR"),
+                    ["role"] = JsonSerializer.Serialize("Manager"),
+                    ["payload_hash"] = JsonSerializer.Serialize("T-APPR")
+                }
+            };
+            Assert.Equal("Committed", await grain3.ReceiveEnvelopeAsync(onTimeApproval));
+            await grain3.TriggerReminderForTestAsync("sla:Manager:T-APPR:T-APPR");
+            Assert.Single(effectHost.SlaTimeouts); // still only T-SLA, NOT T-APPR!
+
             var slaState = await grain2.InspectStateAsync();
             Assert.Contains("Manager:sla_default_reject", slaState.Escalations);
         }

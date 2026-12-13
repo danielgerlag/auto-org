@@ -40,6 +40,22 @@ public sealed class TlaVerificationTests
             "ClusterOutboxProtocol");
         Assert.True(cluster.Passed, cluster.RawOutput);
         Assert.True(cluster.DistinctStates > 1000);
+
+        foreach (var (name, minStates) in new[]
+        {
+            ("LiveBundleUpgrade", 100),
+            ("ApprovalSlaRace", 20),
+            ("DistributedBudget", 100),
+            ("ThreadAndQuarantine", 100),
+        })
+        {
+            var res = TlcRunner.VerifyFile(
+                Path.Combine(root, "specs", "tla", $"{name}.tla"),
+                Path.Combine(root, "specs", "tla", $"{name}.cfg"),
+                name);
+            Assert.True(res.Passed, $"{name} failed TLC:\n{res.RawOutput}");
+            Assert.True(res.DistinctStates >= minStates, $"{name} only explored {res.DistinctStates} distinct states");
+        }
     }
 
     [Fact]
