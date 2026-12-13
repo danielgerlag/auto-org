@@ -84,6 +84,7 @@ public sealed class CosmosKvMemoryBackend : IMemoryStoreBackend
     public string StoreName { get; }
     public MemoryKind Kind { get; }
     public string BackendDescription => $"cosmos_kv ({_container.Id})";
+    public string Capabilities => "durable Cosmos items; quarantined proposals; retry-idempotent canonical-first promotion; single-writer curation";
 
     private sealed class Doc
     {
@@ -104,7 +105,7 @@ public sealed class CosmosKvMemoryBackend : IMemoryStoreBackend
 
     public IReadOnlyList<string> ReadAll()
     {
-        var q = new QueryDefinition("SELECT * FROM c WHERE c.pk = @pk").WithParameter("@pk", StoreName);
+        var q = new QueryDefinition("SELECT * FROM c WHERE c.pk = @pk ORDER BY c.id").WithParameter("@pk", StoreName);
         var results = new List<string>();
         using var iter = _container.GetItemQueryIterator<Doc>(q);
         while (iter.HasMoreResults)
@@ -116,10 +117,19 @@ public sealed class CosmosKvMemoryBackend : IMemoryStoreBackend
     }
 
     public IReadOnlyList<string> Query(string queryText, int topK = 5)
-        => ReadAll()
-            .OrderByDescending(c => queryText.Split(' ', StringSplitOptions.RemoveEmptyEntries).Count(t => c.Contains(t, StringComparison.OrdinalIgnoreCase)))
-            .Take(topK)
-            .ToList();
+    {
+        if (topK <= 0) return [];
+        if (Kind == MemoryKind.Kv && !string.IsNullOrWhiteSpace(queryText))
+        {
+            try
+            {
+                var exact = _container.ReadItemAsync<Doc>(SanitizeId(queryText.Trim()), new PartitionKey(StoreName)).GetAwaiter().GetResult().Resource;
+                return [$"{exact.origKey}={exact.content}"];
+            }
+            catch (CosmosException ex) when (ex.StatusCode == HttpStatusCode.NotFound) { }
+        }
+        return ReadAll().OrderByDescending(c => LexicalSimilarity.Score(queryText, c)).Take(topK).ToList();
+    }
 
     public void WriteOrAppend(string? key, string content, string author)
     {
@@ -172,7 +182,7 @@ public sealed class CosmosKvMemoryBackend : IMemoryStoreBackend
         {
             if (filter is null || filter(d.content))
             {
-                WriteOrAppend(null, d.content, d.author);
+                WriteOrAppend("proposal_" + d.id, d.content, d.author);
                 promoted++;
             }
             _container.DeleteItemAsync<Doc>(d.id, new PartitionKey(pk)).GetAwaiter().GetResult();
@@ -191,7 +201,7 @@ public sealed class CosmosKvMemoryBackend : IMemoryStoreBackend
                 docs.AddRange(iter.ReadNextAsync().GetAwaiter().GetResult());
         if (index >= docs.Count) return 0;
         var target = docs[index];
-        if (promote) WriteOrAppend(null, target.content, target.author);
+        if (promote) WriteOrAppend("proposal_" + target.id, target.content, target.author);
         _container.DeleteItemAsync<Doc>(target.id, new PartitionKey(pk)).GetAwaiter().GetResult();
         return promote ? 1 : 0;
     }
@@ -207,7 +217,7 @@ public sealed class CosmosKvMemoryBackend : IMemoryStoreBackend
         using (var iter = _container.GetItemQueryIterator<Doc>(q))
             while (iter.HasMoreResults && match is null)
                 match = iter.ReadNextAsync().GetAwaiter().GetResult().FirstOrDefault();
-        WriteOrAppend(null, entry, match?.author ?? curator);
+        WriteOrAppend(match is null ? null : "proposal_" + match.id, entry, match?.author ?? curator);
         if (match is not null)
             _container.DeleteItemAsync<Doc>(match.id, new PartitionKey(pk)).GetAwaiter().GetResult();
         return 1;
@@ -215,8 +225,8 @@ public sealed class CosmosKvMemoryBackend : IMemoryStoreBackend
 
     internal static string SanitizeId(string raw)
     {
-        var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(raw)))[..12].ToLowerInvariant();
-        var prefix = new string(raw.Select(c => char.IsLetterOrDigit(c) || c is '-' or '_' ? c : '_').ToArray());
+        var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(raw))).ToLowerInvariant();
+        var prefix = new string(raw.Select(c => c is >= 'a' and <= 'z' or >= 'A' and <= 'Z' or >= '0' and <= '9' or '-' or '_' ? c : '_').ToArray());
         if (prefix.Length > 40) prefix = prefix[..40];
         return $"{prefix}_{hash}";
     }
@@ -225,6 +235,7 @@ public sealed class CosmosKvMemoryBackend : IMemoryStoreBackend
 public sealed class CosmosActorStateStore : IActorStateStore
 {
     private readonly Container _container;
+    public string Capabilities => "durable Cosmos item; conditional atomic record mutation; single-writer turns; at-least-once delivery";
 
     private sealed class ActorDoc
     {
@@ -256,26 +267,54 @@ public sealed class CosmosActorStateStore : IActorStateStore
         return results;
     }
 
-    public async Task SaveAsync(
-        string actorName,
-        string key,
-        ActorInstanceState state,
-        IReadOnlyList<OutboxEffect> pendingOutbox,
-        string correlationId,
-        CancellationToken ct = default)
+    public async Task<ActorPersistedEntry?> LoadOneAsync(string actorName, string key, ActorDecl actor, CancellationToken ct = default)
     {
-        var payload = ActorStateCodec.SerializeEntry(actorName, key, state, pendingOutbox, correlationId);
-        var doc = new ActorDoc { id = CosmosKvMemoryBackend.SanitizeId(key), pk = actorName, payloadJson = payload };
-        await _container.UpsertItemAsync(doc, new PartitionKey(actorName), cancellationToken: ct).ConfigureAwait(false);
+        try
+        {
+            var response = await _container.ReadItemAsync<ActorDoc>(CosmosKvMemoryBackend.SanitizeId(key), new PartitionKey(actorName), cancellationToken: ct);
+            return ActorStateCodec.DeserializeEntry(response.Resource.payloadJson);
+        }
+        catch (CosmosException ex) when (ex.StatusCode == HttpStatusCode.NotFound) { return null; }
     }
 
-    public Task ClearPendingOutboxAsync(
+    public Task CommitAsync(
         string actorName,
         string key,
         ActorInstanceState state,
-        string correlationId,
+        ActorDeliveryBatch? batch = null,
         CancellationToken ct = default)
-        => SaveAsync(actorName, key, state, [], correlationId, ct);
+        => MutateAsync(actorName, key, raw => ActorStateCodec.Merge(raw, actorName, key, state, batch), ct);
+
+    private async Task MutateAsync(string actorName, string key, Func<string?, string?> mutation, CancellationToken ct)
+    {
+        var id = CosmosKvMemoryBackend.SanitizeId(key);
+        while (true)
+        {
+            ItemResponse<ActorDoc>? current = null;
+            try { current = await _container.ReadItemAsync<ActorDoc>(id, new PartitionKey(actorName), cancellationToken: ct); }
+            catch (CosmosException ex) when (ex.StatusCode == HttpStatusCode.NotFound) { }
+            var payload = mutation(current?.Resource.payloadJson);
+            if (payload is null) return;
+            var doc = new ActorDoc { id = id, pk = actorName, payloadJson = payload };
+            try
+            {
+                if (current is null)
+                    await _container.CreateItemAsync(doc, new PartitionKey(actorName), cancellationToken: ct);
+                else
+                    await _container.ReplaceItemAsync(doc, id, new PartitionKey(actorName),
+                        new ItemRequestOptions { IfMatchEtag = current.ETag }, ct);
+                return;
+            }
+            catch (CosmosException ex) when (ex.StatusCode == HttpStatusCode.PreconditionFailed || (current is null && ex.StatusCode == HttpStatusCode.Conflict)) { }
+        }
+    }
+
+    public Task AcknowledgeAsync(
+        string actorName,
+        string key,
+        string batchId,
+        CancellationToken ct = default)
+        => MutateAsync(actorName, key, raw => raw is null ? null : ActorStateCodec.RemoveBatch(raw, batchId), ct);
 }
 
 public sealed class CosmosAgentThreadStore : IAgentThreadStore
@@ -283,6 +322,7 @@ public sealed class CosmosAgentThreadStore : IAgentThreadStore
     private readonly Container _container;
     private readonly TimeSpan? _ttl;
     public string BackendDescription => _ttl is { } t ? $"cosmos ({_container.Id}, ttl={t.TotalHours:0.##}h)" : $"cosmos ({_container.Id})";
+    public string Capabilities => "durable framework-specific session JSON; no distributed turn coordination; item/application TTL";
 
     private sealed class ThreadDoc
     {

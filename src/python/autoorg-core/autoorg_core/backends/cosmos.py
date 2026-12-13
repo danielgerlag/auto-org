@@ -7,10 +7,10 @@ import math
 import uuid
 from typing import Any, Callable
 
-from ..actor_store import ActorStateStore, PersistedActorEntry, _deserialize_entry, _serialize_state
-from ..kernel import ActorInstanceState
+from ..actor_store import ActorStateStore, PersistedActorEntry, _deserialize_entry, serialize_actor_entry
 from ..memory_backends import MemoryBackendBase
 from .azure_storage import encode_azure_key
+from ..thread_store import ThreadStore
 
 _COSMOS_CLIENT_CACHE: dict[tuple[str, bool], Any] = {}
 
@@ -39,6 +39,7 @@ def _cosmos_container(cfg: dict[str, Any], default_container: str, enable_ttl: b
 
 
 class CosmosKvMemoryBackend(MemoryBackendBase):
+    capabilities = {**MemoryBackendBase.capabilities, "durability": "item"}
     def __init__(self, store_name: str, kind: str, cfg: dict[str, Any]) -> None:
         self.store_name = store_name
         self.kind = kind
@@ -51,17 +52,30 @@ class CosmosKvMemoryBackend(MemoryBackendBase):
             parameters=[{"name": "@pk", "value": self.store_name}],
             enable_cross_partition_query=True,
         ))
-        return [f"{i['origKey']}={i['content']}" if self.kind == "Kv" and i.get("origKey") else i["content"] for i in items]
+        return [f"{i['origKey']}={i['content']}" if self.kind == "Kv" and "origKey" in i else i["content"] for i in items]
 
     def write_or_append(self, key: str | None, content: str, author: str) -> None:
-        doc_id = encode_azure_key(key) if key else uuid.uuid4().hex
+        doc_id = encode_azure_key(key) if key is not None else uuid.uuid4().hex
         self._container.upsert_item({
             "id": doc_id,
             "pk": self.store_name,
-            "origKey": key or doc_id,
+            "origKey": key if key is not None else doc_id,
             "content": content,
             "author": author,
         })
+
+    def query(self, query_text: str, top_k: int = 5) -> list[str]:
+        if top_k <= 0:
+            return []
+        if self.kind == "Kv":
+            from azure.cosmos.exceptions import CosmosResourceNotFoundError
+            try:
+                item = self._container.read_item(item=encode_azure_key(query_text.strip()), partition_key=self.store_name)
+            except CosmosResourceNotFoundError:
+                pass
+            else:
+                return [f"{item['origKey']}={item['content']}"]
+        return super().query(query_text, top_k)
 
     def propose(self, content: str, author: str) -> None:
         self._container.upsert_item({
@@ -99,7 +113,7 @@ class CosmosKvMemoryBackend(MemoryBackendBase):
         n = 0
         for i in items:
             if pred is None or pred(i["content"]):
-                self.write_or_append(None, i["content"], i["author"])
+                self.write_or_append("curated_" + i["id"], i["content"], i["author"])
                 n += 1
             self._container.delete_item(item=i["id"], partition_key=pk)
         return n
@@ -117,7 +131,7 @@ class CosmosKvMemoryBackend(MemoryBackendBase):
             return 0
         target = items[index]
         if promote:
-            self.write_or_append(None, target["content"], target["author"])
+            self.write_or_append("curated_" + target["id"], target["content"], target["author"])
         self._container.delete_item(item=target["id"], partition_key=pk)
         return 1 if promote else 0
 
@@ -131,13 +145,15 @@ class CosmosKvMemoryBackend(MemoryBackendBase):
             enable_cross_partition_query=True,
         ))
         match = items[0] if items else None
-        self.write_or_append(None, entry, match["author"] if match is not None else curator)
+        self.write_or_append("curated_" + match["id"] if match else None, entry, match["author"] if match is not None else curator)
         if match is not None:
             self._container.delete_item(item=match["id"], partition_key=pk)
         return 1
 
 
 class CosmosActorStateStore(ActorStateStore):
+    capabilities = {**ActorStateStore.capabilities, "durability": "conditional-item",
+                    "turn_coordination": "single-writer"}
     def __init__(self, cfg: dict[str, Any]) -> None:
         self._container = _cosmos_container(cfg, "autoorg-actors")
 
@@ -145,29 +161,43 @@ class CosmosActorStateStore(ActorStateStore):
         items = list(self._container.query_items(query="SELECT * FROM c", enable_cross_partition_query=True))
         return [_deserialize_entry(json.loads(i["payloadJson"])) for i in items]
 
-    def save(
-        self,
-        actor_name: str,
-        key: str,
-        state: ActorInstanceState,
-        pending_outbox: list[dict[str, Any]],
-        correlation_id: str,
-    ) -> None:
-        payload = json.dumps({
-            "actor_name": actor_name,
-            "key": key,
-            "correlation_id": correlation_id,
-            "state": _serialize_state(state),
-            "pending_outbox": pending_outbox,
-        })
-        self._container.upsert_item({
-            "id": encode_azure_key(key),
-            "pk": actor_name,
-            "payloadJson": payload,
-        })
+    def load_one(self, actor_name: str, key: str) -> PersistedActorEntry | None:
+        from azure.cosmos.exceptions import CosmosResourceNotFoundError
+        try:
+            doc = self._container.read_item(item=encode_azure_key(key), partition_key=actor_name)
+        except CosmosResourceNotFoundError:
+            return None
+        return _deserialize_entry(json.loads(doc["payloadJson"]))
+
+    def _mutate(self, actor_name: str, key: str, mutation: Callable) -> None:
+        from azure.core import MatchConditions
+        from azure.cosmos.exceptions import CosmosResourceNotFoundError, CosmosResourceExistsError, CosmosAccessConditionFailedError
+        doc_id = encode_azure_key(key)
+        for _ in range(32):
+            try:
+                old = self._container.read_item(item=doc_id, partition_key=actor_name)
+            except CosmosResourceNotFoundError:
+                old = None
+            entry = mutation(_deserialize_entry(json.loads(old["payloadJson"])) if old else None)
+            if entry is None:
+                return
+            doc = {"id": doc_id, "pk": actor_name,
+                   "payloadJson": json.dumps(serialize_actor_entry(entry), allow_nan=False)}
+            if len(json.dumps(doc).encode("utf-8")) > 2 * 1024 * 1024:
+                raise ValueError("Actor record exceeds Cosmos DB's 2 MiB item limit")
+            try:
+                if old is None:
+                    self._container.create_item(doc)
+                else:
+                    self._container.replace_item(old, doc, etag=old["_etag"], match_condition=MatchConditions.IfNotModified)
+                return
+            except (CosmosResourceExistsError, CosmosAccessConditionFailedError, CosmosResourceNotFoundError):
+                continue
+        raise RuntimeError("Actor record changed repeatedly during conditional mutation")
 
 
-class CosmosThreadStore:
+class CosmosThreadStore(ThreadStore):
+    capabilities = {**ThreadStore.capabilities, "durability": "item"}
     def __init__(self, cfg: dict[str, Any], ttl_hours: float | None = None) -> None:
         self._ttl = timedelta(hours=ttl_hours) if ttl_hours else None
         self._container = _cosmos_container(cfg, "autoorg-threads", enable_ttl=True)
@@ -198,9 +228,10 @@ class CosmosThreadStore:
         self._container.upsert_item(doc)
 
     def delete(self, agent_name: str, thread_key: str) -> None:
+        from azure.cosmos.exceptions import CosmosResourceNotFoundError
         try:
             self._container.delete_item(item=encode_azure_key(thread_key), partition_key=agent_name)
-        except Exception:
+        except CosmosResourceNotFoundError:
             pass
 
     def list_keys(self, agent_name: str) -> list[str]:

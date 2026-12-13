@@ -42,9 +42,13 @@ Every deterministic actor runs inside the pure Sans-I/O kernel (`OrgStepKernel` 
 
 1. **Phase 1 (Pre-commit).** Evaluate `require` guards, `stash_until`, System-1 `judge` calls, `read_only` tools, and `extern fn` helpers against a cloned draft state. If a guard fails or an exception occurs, the draft is discarded with zero side effects.
 2. **Phase 2A (Durable commit).** Persist the committed actor fields, the envelope's `envelope_id` (for idempotent deduplication), any `stashed` envelopes, and the **pending post-commit outbox** (`InvokeIrreversibleToolOutbox`, `EmitMessageOutbox`, `RequestApprovalOutbox`, `AppendMemoryOutbox`) **before** executing side effects.
-3. **Phase 2B (Outbox flush & clear).** Execute each pending outbox item (passing its deterministic `IdempotencyKey` to `external_irreversible` tools), then clear `PendingOutbox`.
+3. **Phase 2B (Delivery & acknowledgement).** Deliver the committed batch using its recorded identities and context, then acknowledge that batch only. Acknowledgement does not write actor state or remove another turn's work.
 
-If a process crashes between Phase 2A and Phase 2B, calling recovery on startup replays every uncommitted outbox item safely with the exact same `IdempotencyKey`.
+Each turn appends an immutable, identified batch to the actor's `pending_batches` in the same atomic write as the complete state. Later turns, stashed-input saves, and state upgrades preserve older undelivered batches. Batch creation time, correlation, emitted envelope IDs, and approval context do not change when newer state is saved. Unstashed envelopes are recorded for replay in the same commit that removes them from the stash.
+
+Recovery is **at least once**, not exactly once. It reuses recorded envelope IDs and the kernel's existing tool `IdempotencyKey`; receiving actors deduplicate processed input IDs. An external tool without effective idempotency, ordinary memory appends, or a nonpersistent human approval handler can observe retries. Merely enqueueing work in process memory is not durable delivery.
+
+Actor files and database payloads use the same versioned schema in both runtimes, including explicit set-field metadata, processed IDs, stashed envelopes, and pending batches. Unknown schema versions or effect kinds are errors, not empty state. This is an unreleased format: there are no legacy readers or automatic migrations.
 
 ### Standalone MAF (`.NET 10`)
 
@@ -56,14 +60,14 @@ backend = "json_dir"
 path = "../data/actors"
 ```
 
-`JsonDirActorStateStore` writes each `<ActorName>/<key>.actor.json` atomically via temp-file plus `File.Move`. On startup, `OrgFabricEngine` hydrates all persisted actor states automatically. Call `RecoverPendingOutboxesAsync()` right after construction to flush any outbox interrupted by a prior crash:
+`JsonDirActorStateStore` uses hash-qualified actor directories and key filenames, so names such as `a/b` and `a_b` remain distinct. It replaces each actor document atomically through a temporary file in the same directory. File stores require a single writer process; atomic replacement is not distributed turn coordination. On startup, `OrgFabricEngine` hydrates persisted actor states. Call `RecoverPendingOutboxesAsync()` right after construction to deliver batches interrupted by a prior crash:
 
 ```csharp
 await using var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, foundry, tools, approvalHandler);
 int recovered = await engine.RecoverPendingOutboxesAsync();
 ```
 
-For Postgres, SQL Server, Cosmos DB, or Redis in a single-node MAF app without Orleans, implement `IActorStateStore` and pass it into `new OrgFabricEngine(..., actorStateStore: myStore)`.
+Companion packages supply PostgreSQL, Azure Table, and Cosmos actor stores; register the selected package as shown above. A custom store for another service must atomically commit state plus a new batch, preserve existing batches on state-only writes, and acknowledge only the specified batch without rewriting state.
 
 ### MAF + Microsoft Orleans (`.NET 10`)
 
@@ -104,6 +108,8 @@ with AutoOrgLangGraphEngine.from_files(
     engine.recover_pending_outboxes()
 ```
 
+    LangGraph recovery routes pending approval requests through the human gate before dispatching queued acknowledgements. A batch remains pending while any of its approval decisions are outstanding, including batches containing multiple requests.
+
 For thread expiration, add `ttl_hours = 24` under `[threads]` in both `.NET` and `Python`. For OTLP tracing and `aorg replay`, see [OpenTelemetry and deterministic replay](/observability).
 
 ### Multi-node distributed locking and `SIGKILL` outbox recovery
@@ -111,8 +117,8 @@ For thread expiration, add `ttl_hours = 24` under `[threads]` in both `.NET` and
 When multiple pods share a `postgres` actor store (`.NET` or `Python`):
 
 1. **Distributed lock and fresh load.** `PostgresActorStateStore` sets `IsDistributed = true` (`is_distributed = True`), acquires a session-level `pg_advisory_lock(hashtext('autoorg:actor:' || actor || ':' || key))` per turn, and reloads the latest row via `LoadOneAsync` / `load_one` so pod-local caches never serve stale state after a scale event.
-2. **Post-delivery outbox clearing.** In clustered mode (`ClusterActorForwarder` / `cluster_actor_forwarder` set), the engine persists `pending_outbox` in Phase 2A, flushes irreversible tools and memory appends, releases the actor lock, delivers remote `emit` envelopes with deterministic SHA-256 `emit_*` IDs, and only then clears `pending_outbox` atomically via `jsonb_set(payload_json, '{pending_outbox}', '[]'::jsonb)`. Clearing via `jsonb_set` never overwrites concurrent state updates on the same actor.
-3. **Periodic stale-outbox reaper.** If a pod is killed with `SIGKILL` after Phase 2A and before remote `emit` delivery finishes, surviving pods recover the abandoned work autonomously by running a background loop (every 2 seconds) that sweeps rows with non-empty `pending_outbox` older than 3 seconds:
+2. **Batch-specific post-delivery acknowledgement.** Commit appends the batch while preserving older pending work. Delivery happens outside the source actor lock, allowing a remote A → B → A callback. Acknowledgement removes only the delivered batch from the current record, preserving newer state and other batches. Deterministic message identities include the originating input ID and effect ordinal, so two identical emits are distinct while replay remains stable.
+3. **Periodic stale-batch reaper.** If a pod is killed after commit and before delivery finishes, surviving pods can recover its pending batches. Eligibility uses each batch's original creation time, not the actor row's last update; fresh turns cannot hide old work. Run the existing recovery API from a background loop:
 
 ```csharp
 // .NET 10 background reaper on every cluster pod
@@ -123,6 +129,23 @@ await engine.RecoverStaleDistributedOutboxesAsync(TimeSpan.FromSeconds(3), stopp
 # Python 3.12 background reaper on every cluster pod
 engine.recover_stale_distributed_outboxes(min_age_seconds=3.0)
 ```
+
+Scans are discovery, not exclusive delivery leases. A live dispatcher and a reaper can both attempt a batch; their acknowledgements converge, but downstream idempotency still matters.
+
+### Backend guarantees and limits
+
+| Actor backend | Survives process restart | Whole-turn coordination | Recovery scope |
+| :--- | :---: | :--- | :--- |
+| `in_memory` | No | Process-local | Process lifetime only |
+| `json_dir` | Yes, on retained storage | Single writer process | Startup pending batches |
+| `sqlite` (Python only) | Yes, on retained storage | Single writer deployment | Startup pending batches |
+| `postgres` | Yes | Distributed advisory actor locks | Startup and per-batch stale recovery |
+| `azure_table` | Yes | Single writer deployment | Startup pending batches |
+| `cosmos` | Yes | Single writer deployment | Startup pending batches |
+
+Table/Cosmos conditional record mutations protect batch append/acknowledgement races; they do **not** make concurrent actor execution across pods safe. Check the concrete store's capabilities rather than inferring coordination from shared storage.
+
+Pending batches remain inside the actor document. Azure Table property/entity limits, Cosmos item limits, and local/database capacity therefore bound backlog. Oversize writes fail rather than truncating pending work or splitting an atomic commit across objects. Mounted-volume and database durability still depend on the chosen filesystem/service configuration.
 
 ---
 
@@ -144,6 +167,10 @@ keep_last_turns = 6
 - **MAF Foundry agents** serialize `AgentSession` via `IAgentThreadStore` (`JsonDirAgentThreadStore` writes `<path>/<Agent>/<key>.thread.json`).
 - **MAF Copilot SDK agents** persist their Copilot session ID in `<path>/<Agent>/<key>.session.json` and resume with `ResumeSessionAsync` (with native `InfiniteSessions` compaction).
 - **LangGraph / Deep Agents** persist message history in `JsonDirThreadStore` and compact with `compact_messages` or `SummarizationMiddleware`.
+
+PostgreSQL thread stores in both runtimes hold a distributed thread lock across fresh load, compaction, agent/tool execution, and save. Local driver locks alone do not serialize different pods. Other thread backends retain their single-writer coordination scope. In-memory Python threads copy nested messages on both save and load; mutating a returned history does not implicitly save it.
+
+Thread/session payloads remain framework-specific: a portable actor document does not make a MAF `AgentSession`, Copilot session ID, and LangGraph message history interchangeable.
 
 ---
 
@@ -172,6 +199,8 @@ path = "../data/private/engineer-notes.json"
 
 See [Memory and concrete bindings](/memory) for compartment isolation, `propose` quarantine curation, and `Restricted` taint walls.
 
+The local `json_kv`, `artifact_dir`, and `foundry_embeddings` formats share atomic `Canonical`/`Staged` documents across .NET and Python. Azure Blob KV entries share a JSON payload and stable promotion identity. Either runtime can open and curate the other's writes after the writer closes; this does not add multi-process locking or make framework-specific thread payloads portable.
+
 ---
 
 ## Choosing a persistence topology
@@ -179,7 +208,41 @@ See [Memory and concrete bindings](/memory) for compartment isolation, `propose`
 | Deployment shape | Recommended setup |
 | :--- | :--- |
 | Local dev, CI tests, `aorg viz` | Default `in_memory` actors (or `json_dir`), `json_dir` threads, local `json_kv` / `jsonl_hash_log` memories |
-| Single container / App Service (`.NET` MAF) | `[actors] backend = "json_dir"` (or custom SQL/Cosmos `IActorStateStore`) on mounted volume + `RecoverPendingOutboxesAsync()` on boot |
+| Single container / App Service (`.NET` MAF) | `[actors] backend = "json_dir"` on mounted volume, or a companion cloud adapter, plus `RecoverPendingOutboxesAsync()` on boot |
 | Single container / FastAPI (`Python` LangGraph) | `[actors] backend = "sqlite"` + LangGraph `SqliteSaver` or `PostgresSaver` checkpointer + `recover_pending_outboxes()` on boot |
 | Multi-node `.NET` or `Python` Rendezvous cluster (AKS) | `[actors] backend = "postgres"` + `OrgClusterRouter` over Kubernetes Headless DNS + 2s background stale-outbox reaper |
 | Multi-node `.NET` Orleans cluster (AKS) | `AutoOrg.Runtime.Orleans` (`OrgActorGrain` + Azure Table `AutoOrgStore` + clustering & durable SLA Reminders) |
+
+## Verifying persistence contracts
+
+Run the dedicated provider contracts without a live model, Jaeger, or cloud account:
+
+```bash
+python -m pip install -e "src/python/autoorg-core[dev,postgres,azure,cosmos]" -e "src/langgraph[dev,sqlite,postgres,azure]"
+python scripts/verify_persistence.py
+```
+
+The script requires Docker and the .NET 10 SDK. It starts isolated PostgreSQL/pgvector and Azurite containers on random loopback ports, runs the .NET and Python provider suites, verifies that cases actually executed without skips, and stops its own containers. It also runs `scripts/verify_memory_interop.py`: fresh .NET/Python processes alternate writes, reopening and curation for all three local memory formats and live Blob KV, including cross-runtime retries after staging deletion fails. Use `--only dotnet` or `--only python` to select one runtime (omitting the cross-runtime sequence), and `--report-dir <directory>` to retain TRX/JUnit results. CI runs the full sequence in the dedicated `persistence-contracts` job.
+
+Shared actor and memory fixtures live under `tests/fixtures/persistence/`. Local tests cover memory/file stores and Python SQLite; real-provider tests exercise PostgreSQL and Azurite. SDK-boundary tests for Cosmos are not a claim of live Cosmos emulator/service coverage.
+
+### TLA+ protocol verification
+
+```bash
+python scripts/verify_persistence_tla.py --include-existing --report-dir /tmp/autoorg-persistence-tla
+```
+
+Java and `tla2tools.jar` are required; the runner uses `JAVA_HOME`, the repository's mise Java tool, or `PATH`, and `TLA2TOOLS_JAR` or `~/.aorg/tools/tla2tools.jar`. Missing tools, timeouts, parse errors and incomplete explorations fail the command rather than skipping it. Each case retains its TLC log, configuration and source/configuration hashes. CI requires the new models and negative controls; `--include-existing` also runs all existing standalone runtime protocol models.
+
+| Model | Checked behavior | Implementation boundary |
+| :--- | :--- | :--- |
+| `PersistenceBatches` | An acknowledgement between load and commit cannot resurrect old work; acknowledging one batch cannot erase another or roll back state; state-only saves preserve batches and original context; newer row updates cannot hide stale batches | `ActorStateCodec.Merge` / `RemoveBatch`, Python actor-store `_mutate`, provider atomic append/ack mutations and per-batch stale scans |
+| `ReceiverCommitHandoff` | A → B → A callback with two distinct same-payload emits; source acknowledgement requires durable receiver commits, not descendant drain; root handoff completes even with a permanently failed descendant sink | `.NET DeliverBatchAsync` / `DispatchEnvelopeAsync`, Python delivery queue/ack markers, cluster `receiverCommitOnly` |
+| `DurableStashReplay` | Stash removal and replay recording commit together; crash before enqueue or after replay commit loses no input; original envelope identity/context survives retry; acknowledgement follows replay commits | Kernel unstash result, batch `replay_envelopes`, engine replay delivery and batch acknowledgement |
+| `CurationCrashRetry` | Predicate/embedding/write/delete failures and crashes retain proposals; canonical-first retry creates no duplicate promotion; logical stores do not overwrite each other; explicit rejection never promotes | Atomic curation transactions/documents and single-writer, stable-key canonical-first cloud/sidecar curation |
+
+These are exhaustive **finite-state protocol checks**, not a machine-checked refinement proof of either runtime. The new model bounds are two batches, four handoff events across two actors, two stashed inputs, and two proposals in each of two stores; each run permits one crash, and curation additionally permits one transient operation failure. Both healthy/blocked descendant sinks and atomic/non-atomic curation are checked. Liveness assumes fair scheduling/retry, eventual recovery, stable curation decisions during retries and, for full descendant drain only, a healthy sink. At-least-once delivery does not imply exactly-once external side effects.
+
+Terminal-state deadlock reports are disabled because completed and deliberately blocked-sink states are valid outcomes. The named temporal properties check required progress instead, including upstream acknowledgement despite blocked descendants.
+
+The runner also requires counterexamples for deliberately broken append/ack, context, age, emit identity, receiver handoff, replay, namespace and curation variants. Provider atomicity, collision-resistant IDs, JSON/codec conformance, authorization decisions and storage service behavior remain assumptions at this abstraction level; executable contracts above check the implementation side. Existing `ThreadAndQuarantine`, `LiveBundleUpgrade` and other models remain relevant abstractions, not new implementation-refinement proofs.

@@ -8,14 +8,14 @@ import re
 import uuid
 from typing import Any, Callable
 
-from ..actor_store import ActorStateStore, PersistedActorEntry, _deserialize_entry, _serialize_state
-from ..kernel import ActorInstanceState
+from ..actor_store import ActorStateStore, PersistedActorEntry, _deserialize_entry, serialize_actor_entry
 from ..memory_backends import MemoryBackendBase
+from ..thread_store import ThreadStore
 
 
 def encode_azure_key(s: str) -> str:
-    h = hashlib.sha256(s.encode("utf-8")).hexdigest()[:12]
-    prefix = "".join(c if (c.isalnum() or c in "-_") else "_" for c in s)[:40]
+    h = hashlib.sha256(s.encode("utf-8")).hexdigest()
+    prefix = "".join(c if c.isascii() and (c.isalnum() or c in "-_") else "_" for c in s)[:40]
     return f"{prefix}_{h}"
 
 
@@ -35,6 +35,7 @@ def sanitize_azure_table(raw: str) -> str:
 
 
 class AzureBlobMemoryBackend(MemoryBackendBase):
+    capabilities = {**MemoryBackendBase.capabilities, "durability": "blob"}
     def __init__(self, store_name: str, kind: str, connection_string: str, container_name: str) -> None:
         try:
             from azure.storage.blob import BlobServiceClient  # type: ignore[import-not-found]
@@ -42,40 +43,61 @@ class AzureBlobMemoryBackend(MemoryBackendBase):
             raise ImportError("Azure Blob backend requires [azure] extra: pip install 'autoorg-langgraph[azure]'") from exc
         self.store_name = store_name
         self.kind = kind
+        self._prefix = "stores/" + hashlib.sha256(store_name.encode("utf-8")).hexdigest() + "/"
         svc = BlobServiceClient.from_connection_string(connection_string)
         self._container = svc.get_container_client(container_name)
+        from azure.core.exceptions import ResourceExistsError
         try:
             self._container.create_container()
-        except Exception:
+        except ResourceExistsError:
             pass
         self.backend_description = f"azure_blob ({container_name})"
 
     def read_all(self) -> list[str]:
         out: list[str] = []
-        for b in self._container.list_blobs(name_starts_with="entries/"):
+        for b in self._container.list_blobs(name_starts_with=self._prefix + "entries/"):
             txt = self._container.get_blob_client(b.name).download_blob().readall().decode("utf-8")
-            short_name = b.name[len("entries/"):]
+            short_name = b.name[len(self._prefix + "entries/"):]
+            if self.kind == "Kv":
+                item = json.loads(txt)
+                txt = f"{item['key']}={item['content']}"
             out.append(f"[{short_name}] {txt}" if self.kind == "Artifact" else txt)
         return out
 
     def write_or_append(self, key: str | None, content: str, author: str) -> None:
         if self.kind == "Artifact":
             sha = hashlib.sha256(content.encode("utf-8")).hexdigest()[:16]
-            name = f"entries/{sha}.txt"
+            name = f"{self._prefix}entries/{sha}.txt"
         else:
-            safe = encode_azure_key(key) if key else f"entry-{uuid.uuid4().hex}"
-            name = f"entries/{safe}.txt"
+            safe = encode_azure_key(key) if key is not None else f"entry-{uuid.uuid4().hex}"
+            name = f"{self._prefix}entries/{safe}.txt"
+        if self.kind == "Kv":
+            content = json.dumps({"key": key if key is not None else safe, "content": content, "author": author})
         self._container.get_blob_client(name).upload_blob(content.encode("utf-8"), overwrite=True)
 
+    def query(self, query_text: str, top_k: int = 5) -> list[str]:
+        if top_k <= 0:
+            return []
+        if self.kind == "Kv":
+            from azure.core.exceptions import ResourceNotFoundError
+            name = self._prefix + "entries/" + encode_azure_key(query_text.strip()) + ".txt"
+            try:
+                item = json.loads(self._container.get_blob_client(name).download_blob().readall().decode("utf-8"))
+            except ResourceNotFoundError:
+                pass
+            else:
+                return [f"{item['key']}={item['content']}"]
+        return super().query(query_text, top_k)
+
     def propose(self, content: str, author: str) -> None:
-        name = f"staged/{int(datetime.now(timezone.utc).timestamp()*1000)}-{uuid.uuid4().hex}.json"
+        name = f"{self._prefix}staged/{int(datetime.now(timezone.utc).timestamp()*1000)}-{uuid.uuid4().hex}.json"
         self._container.get_blob_client(name).upload_blob(
             json.dumps({"ProposedBy": author, "Entry": content}).encode("utf-8"), overwrite=True
         )
 
     def _list_staged_with_names(self) -> list[tuple[str, str, str]]:
         out: list[tuple[str, str, str]] = []
-        for b in self._container.list_blobs(name_starts_with="staged/"):
+        for b in self._container.list_blobs(name_starts_with=self._prefix + "staged/"):
             raw = json.loads(self._container.get_blob_client(b.name).download_blob().readall().decode("utf-8"))
             author = str(raw.get("ProposedBy") or raw.get("author") or "")
             entry = str(raw.get("Entry") or raw.get("entry") or "")
@@ -86,7 +108,7 @@ class AzureBlobMemoryBackend(MemoryBackendBase):
         return [(a, e) for _, a, e in self._list_staged_with_names()]
 
     def clear_staged(self) -> None:
-        for b in self._container.list_blobs(name_starts_with="staged/"):
+        for b in self._container.list_blobs(name_starts_with=self._prefix + "staged/"):
             self._container.delete_blob(b.name)
 
     def curate_staged(self, pred: Callable[[str], bool] | None = None) -> int:
@@ -94,7 +116,7 @@ class AzureBlobMemoryBackend(MemoryBackendBase):
         n = 0
         for blob_name, author, entry in staged:
             if pred is None or pred(entry):
-                self.write_or_append(None, entry, author)
+                self.write_or_append("curated_" + hashlib.sha256(blob_name.encode("utf-8")).hexdigest(), entry, author)
                 n += 1
             self._container.delete_blob(blob_name)
         return n
@@ -105,7 +127,7 @@ class AzureBlobMemoryBackend(MemoryBackendBase):
             return 0
         blob_name, author, entry = staged[index]
         if promote:
-            self.write_or_append(None, entry, author)
+            self.write_or_append("curated_" + hashlib.sha256(blob_name.encode("utf-8")).hexdigest(), entry, author)
         self._container.delete_blob(blob_name)
         return 1 if promote else 0
 
@@ -114,13 +136,15 @@ class AzureBlobMemoryBackend(MemoryBackendBase):
             return self.curate_staged()
         staged = self._list_staged_with_names()
         match = next(((b, a) for b, a, e in staged if e == entry), None)
-        self.write_or_append(None, entry, match[1] if match is not None else curator)
+        self.write_or_append("curated_" + hashlib.sha256(match[0].encode("utf-8")).hexdigest() if match else None,
+                             entry, match[1] if match is not None else curator)
         if match is not None:
             self._container.delete_blob(match[0])
         return 1
 
 
 class AzureTableMemoryBackend(MemoryBackendBase):
+    capabilities = {**MemoryBackendBase.capabilities, "durability": "entity"}
     def __init__(self, store_name: str, kind: str, connection_string: str, table_name: str) -> None:
         try:
             from azure.data.tables import TableServiceClient  # type: ignore[import-not-found]
@@ -139,18 +163,31 @@ class AzureTableMemoryBackend(MemoryBackendBase):
         for e in rows:
             val = str(e.get("Content", ""))
             ok = e.get("OrigKey")
-            out.append(f"{ok}={val}" if self.kind == "Kv" and ok else val)
+            out.append(f"{ok}={val}" if self.kind == "Kv" and ok is not None else val)
         return out
 
     def write_or_append(self, key: str | None, content: str, author: str) -> None:
-        rk = encode_azure_key(key) if (self.kind == "Kv" and key) else f"{int(datetime.now(timezone.utc).timestamp()*1000):019d}_{uuid.uuid4().hex[:12]}"
+        rk = encode_azure_key(key) if key is not None else f"{int(datetime.now(timezone.utc).timestamp()*1000):019d}_{uuid.uuid4().hex[:12]}"
         self._table.upsert_entity({
             "PartitionKey": self._pk,
             "RowKey": rk,
-            "OrigKey": key or rk,
+            "OrigKey": key if key is not None else rk,
             "Content": content,
             "Author": author,
         })
+
+    def query(self, query_text: str, top_k: int = 5) -> list[str]:
+        if top_k <= 0:
+            return []
+        if self.kind == "Kv":
+            from azure.core.exceptions import ResourceNotFoundError
+            try:
+                item = self._table.get_entity(self._pk, encode_azure_key(query_text.strip()))
+            except ResourceNotFoundError:
+                pass
+            else:
+                return [f"{item['OrigKey']}={item['Content']}"]
+        return super().query(query_text, top_k)
 
     def propose(self, content: str, author: str) -> None:
         self._table.upsert_entity({
@@ -177,7 +214,7 @@ class AzureTableMemoryBackend(MemoryBackendBase):
             author = str(e.get("Author", ""))
             entry = str(e.get("Content", ""))
             if pred is None or pred(entry):
-                self.write_or_append(None, entry, author)
+                self.write_or_append("curated_" + e["RowKey"], entry, author)
                 n += 1
             self._table.delete_entity(e["PartitionKey"], e["RowKey"])
         return n
@@ -188,7 +225,7 @@ class AzureTableMemoryBackend(MemoryBackendBase):
             return 0
         target = rows[index]
         if promote:
-            self.write_or_append(None, str(target.get("Content", "")), str(target.get("Author", "")))
+            self.write_or_append("curated_" + target["RowKey"], str(target.get("Content", "")), str(target.get("Author", "")))
         self._table.delete_entity(target["PartitionKey"], target["RowKey"])
         return 1 if promote else 0
 
@@ -197,13 +234,16 @@ class AzureTableMemoryBackend(MemoryBackendBase):
             return self.curate_staged()
         rows = list(self._table.query_entities("PartitionKey eq @pk", parameters={"pk": f"{self._pk}_staged"}))
         match = next((e for e in rows if str(e.get("Content", "")) == entry), None)
-        self.write_or_append(None, entry, str(match.get("Author", "")) if match is not None else curator)
+        self.write_or_append("curated_" + match["RowKey"] if match else None,
+                             entry, str(match.get("Author", "")) if match is not None else curator)
         if match is not None:
             self._table.delete_entity(match["PartitionKey"], match["RowKey"])
         return 1
 
 
 class AzureTableActorStateStore(ActorStateStore):
+    capabilities = {**ActorStateStore.capabilities, "durability": "conditional-entity",
+                    "turn_coordination": "single-writer"}
     def __init__(self, connection_string: str, table_name: str = "AutoOrgActors") -> None:
         try:
             from azure.data.tables import TableServiceClient  # type: ignore[import-not-found]
@@ -215,29 +255,45 @@ class AzureTableActorStateStore(ActorStateStore):
     def load_all(self) -> list[PersistedActorEntry]:
         return [_deserialize_entry(json.loads(str(e["PayloadJson"]))) for e in self._table.list_entities()]
 
-    def save(
-        self,
-        actor_name: str,
-        key: str,
-        state: ActorInstanceState,
-        pending_outbox: list[dict[str, Any]],
-        correlation_id: str,
-    ) -> None:
-        payload = json.dumps({
-            "actor_name": actor_name,
-            "key": key,
-            "correlation_id": correlation_id,
-            "state": _serialize_state(state),
-            "pending_outbox": pending_outbox,
-        })
-        self._table.upsert_entity({
-            "PartitionKey": encode_azure_key(actor_name),
-            "RowKey": encode_azure_key(key),
-            "PayloadJson": payload,
-        })
+    def load_one(self, actor_name: str, key: str) -> PersistedActorEntry | None:
+        from azure.core.exceptions import ResourceNotFoundError
+        try:
+            entity = self._table.get_entity(encode_azure_key(actor_name), encode_azure_key(key))
+        except ResourceNotFoundError:
+            return None
+        return _deserialize_entry(json.loads(entity["PayloadJson"]))
+
+    def _mutate(self, actor_name: str, key: str, mutation: Callable) -> None:
+        from azure.core import MatchConditions
+        from azure.core.exceptions import ResourceNotFoundError, ResourceExistsError, ResourceModifiedError
+        from azure.data.tables import UpdateMode
+        pk, rk = encode_azure_key(actor_name), encode_azure_key(key)
+        for _ in range(32):
+            try:
+                old = self._table.get_entity(pk, rk)
+            except ResourceNotFoundError:
+                old = None
+            entry = mutation(_deserialize_entry(json.loads(old["PayloadJson"])) if old else None)
+            if entry is None:
+                return
+            payload = json.dumps(serialize_actor_entry(entry), allow_nan=False)
+            if len(payload.encode("utf-16-le")) > 65536:
+                raise ValueError("Actor record exceeds Azure Table's 64 KiB property limit")
+            entity = {"PartitionKey": pk, "RowKey": rk, "PayloadJson": payload}
+            try:
+                if old is None:
+                    self._table.create_entity(entity)
+                else:
+                    self._table.update_entity(entity, mode=UpdateMode.REPLACE,
+                                              etag=old.metadata["etag"], match_condition=MatchConditions.IfNotModified)
+                return
+            except (ResourceExistsError, ResourceModifiedError, ResourceNotFoundError):
+                continue
+        raise RuntimeError("Actor record changed repeatedly during conditional mutation")
 
 
-class AzureTableThreadStore:
+class AzureTableThreadStore(ThreadStore):
+    capabilities = {**ThreadStore.capabilities, "durability": "entity"}
     def __init__(self, connection_string: str, table_name: str = "AutoOrgThreads", ttl_hours: float | None = None) -> None:
         try:
             from azure.data.tables import TableServiceClient  # type: ignore[import-not-found]
@@ -271,9 +327,10 @@ class AzureTableThreadStore:
         })
 
     def delete(self, agent_name: str, thread_key: str) -> None:
+        from azure.core.exceptions import ResourceNotFoundError
         try:
             self._table.delete_entity(encode_azure_key(agent_name), encode_azure_key(thread_key))
-        except Exception:
+        except ResourceNotFoundError:
             pass
 
     def list_keys(self, agent_name: str) -> list[str]:

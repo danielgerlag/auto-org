@@ -302,21 +302,16 @@ class WebhookEgressDispatcher:
             prev = engine.on_external_output
 
             def _wrapped(out_ev: dict[str, Any]) -> None:
-                t = threading.Thread(target=self._dispatch_safe, args=(out_ev,), daemon=True)
-                with self._lock:
-                    self._inflight.append(t)
-                t.start()
+                try:
+                    self(out_ev)
+                except Exception as exc:
+                    with self._lock:
+                        self.errors.append(exc)
+                    raise
                 if prev is not None:
                     prev(out_ev)
 
             engine.on_external_output = _wrapped
-
-    def _dispatch_safe(self, out_ev: dict[str, Any]) -> None:
-        try:
-            self(out_ev)
-        except Exception as exc:
-            with self._lock:
-                self.errors.append(exc)
 
     def flush(self, timeout_sec: float = 30.0) -> None:
         with self._lock:

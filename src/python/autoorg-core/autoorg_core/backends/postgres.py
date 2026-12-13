@@ -10,9 +10,10 @@ import re
 import uuid
 from typing import Any, Callable
 
-from ..actor_store import ActorStateStore, PersistedActorEntry, _deserialize_entry, _serialize_state
+from ..actor_store import ActorStateStore, PersistedActorEntry, _deserialize_entry, serialize_actor_entry
 from ..kernel import ActorInstanceState
-from ..memory_backends import MemoryBackendBase
+from ..memory_backends import MemoryBackendBase, validate_embedding
+from ..thread_store import ThreadStore
 
 
 def _import_psycopg():
@@ -25,7 +26,9 @@ def _import_psycopg():
 
 def _deterministic_local_vector(text: str, dims: int) -> list[float]:
     v = [0.0] * dims
-    for tok in re.findall(r"[a-z0-9]+", text.lower()):
+    if dims <= 0:
+        raise ValueError("Embedding dimensions must be positive")
+    for tok in re.findall(r"[a-z0-9_]+", text.lower()):
         idx = int.from_bytes(hashlib.sha256(tok.encode("utf-8")).digest()[:4], "little") % dims
         v[idx] += 1.0
     norm = math.sqrt(sum(x * x for x in v))
@@ -36,11 +39,13 @@ def _deterministic_local_vector(text: str, dims: int) -> list[float]:
 
 
 def _fmt_vec(vec: list[float]) -> str:
-    return "[" + ",".join(f"{x:.7g}" for x in vec) + "]"
+    return "[" + ",".join(f"{x:.17g}" for x in vec) + "]"
 
 
 class PostgresActorStateStore(ActorStateStore):
     is_distributed: bool = True
+    capabilities = {**ActorStateStore.capabilities, "durability": "transactional",
+                    "turn_coordination": "postgres-advisory-lock"}
 
     def __init__(self, connection_string: str) -> None:
         self._psycopg = _import_psycopg()
@@ -89,71 +94,57 @@ class PostgresActorStateStore(ActorStateStore):
         finally:
             conn.close()
 
-    def load_stale_pending_outboxes(self, min_age_seconds: float = 3.0) -> list[ActorPersistedEntry]:
-        entries: list[ActorPersistedEntry] = []
+    def load_stale_pending_outboxes(self, min_age_seconds: float = 3.0) -> list[PersistedActorEntry]:
+        entries: list[PersistedActorEntry] = []
         with self._psycopg.connect(self._conn_str, autocommit=True) as conn:
             rows = conn.execute(
                 """
-                SELECT payload_json::text
+                SELECT jsonb_set(payload_json, '{pending_batches}',
+                    (SELECT jsonb_agg(b) FROM jsonb_array_elements(payload_json->'pending_batches') b
+                     WHERE (b->>'created_at_utc')::timestamptz <= NOW() - (%s * INTERVAL '1 second')))::text
                 FROM autoorg_actors
-                WHERE jsonb_array_length(COALESCE(payload_json->'pending_outbox', '[]'::jsonb)) > 0
-                  AND updated_at < NOW() - (%s * INTERVAL '1 second')
+                WHERE EXISTS (SELECT 1 FROM jsonb_array_elements(payload_json->'pending_batches') b
+                     WHERE (b->>'created_at_utc')::timestamptz <= NOW() - (%s * INTERVAL '1 second'))
                 """,
-                (max(0.1, float(min_age_seconds)),),
+                (max(0, float(min_age_seconds)), max(0, float(min_age_seconds))),
             ).fetchall()
         for (raw,) in rows:
-            entry = deserialize_actor_entry(raw)
-            if entry is not None and entry.pending_outbox:
-                entries.append(entry)
+            entries.append(_deserialize_entry(json.loads(raw)))
         return entries
 
-    def save(
-        self,
-        actor_name: str,
-        key: str,
-        state: ActorInstanceState,
-        pending_outbox: list[dict[str, Any]],
-        correlation_id: str,
-    ) -> None:
-        payload = json.dumps({
-            "actor_name": actor_name,
-            "key": key,
-            "correlation_id": correlation_id,
-            "state": _serialize_state(state),
-            "pending_outbox": pending_outbox,
-        })
-        with self._psycopg.connect(self._conn_str, autocommit=True) as conn:
+    def commit(self, actor_name: str, key: str, state: ActorInstanceState, batch: dict[str, Any] | None) -> None:
+        payload = serialize_actor_entry(PersistedActorEntry(actor_name, key, state, [batch] if batch else []))
+        with self._psycopg.connect(self._conn_str) as conn:
             conn.execute(
                 """
                 INSERT INTO autoorg_actors (actor_name, actor_key, payload_json, updated_at)
                 VALUES (%s, %s, %s::jsonb, NOW())
                 ON CONFLICT (actor_name, actor_key) DO UPDATE SET
-                    payload_json = EXCLUDED.payload_json,
+                    payload_json = jsonb_set(EXCLUDED.payload_json, '{pending_batches}',
+                        autoorg_actors.payload_json->'pending_batches' ||
+                        (SELECT COALESCE(jsonb_agg(incoming), '[]'::jsonb)
+                         FROM jsonb_array_elements(EXCLUDED.payload_json->'pending_batches') incoming
+                         WHERE NOT EXISTS (
+                             SELECT 1 FROM jsonb_array_elements(autoorg_actors.payload_json->'pending_batches') old
+                             WHERE old->>'batch_id' = incoming->>'batch_id'))),
                     updated_at = NOW()
                 """,
-                (actor_name, key, payload),
+                (actor_name, key, json.dumps(payload, allow_nan=False)),
             )
 
-    def clear_pending_outbox(
-        self,
-        actor_name: str,
-        key: str,
-        state: ActorInstanceState,
-        correlation_id: str,
-    ) -> None:
-        with self._psycopg.connect(self._conn_str, autocommit=True) as conn:
-            conn.execute(
-                """
-                UPDATE autoorg_actors
-                SET payload_json = jsonb_set(payload_json, '{pending_outbox}', '[]'::jsonb, true),
-                    updated_at = NOW()
-                WHERE actor_name = %s AND actor_key = %s
-                """,
-                (actor_name, key),
-            )
+    def acknowledge(self, actor_name: str, key: str, batch_id: str) -> None:
+        with self._psycopg.connect(self._conn_str) as conn:
+            conn.execute("""UPDATE autoorg_actors
+                SET payload_json=jsonb_set(payload_json,'{pending_batches}',
+                    (SELECT COALESCE(jsonb_agg(batch),'[]'::jsonb)
+                     FROM jsonb_array_elements(payload_json->'pending_batches') batch
+                     WHERE batch->>'batch_id' <> %s))
+                WHERE actor_name=%s AND actor_key=%s""", (batch_id, actor_name, key))
 
 
-class PostgresThreadStore:
+class PostgresThreadStore(ThreadStore):
+    capabilities = {**ThreadStore.capabilities, "durability": "transactional",
+                    "turn_coordination": "postgres-advisory-lock"}
     def __init__(self, connection_string: str, ttl_hours: float | None = None) -> None:
         self._psycopg = _import_psycopg()
         self._conn_str = connection_string
@@ -171,6 +162,16 @@ class PostgresThreadStore:
                 )
                 """
             )
+
+    @contextmanager
+    def acquire_distributed_lock(self, agent_name: str, thread_key: str):
+        lock_key = f"autoorg:thread:{agent_name}:{thread_key}"
+        with self._psycopg.connect(self._conn_str, autocommit=True) as conn:
+            conn.execute("SELECT pg_advisory_lock(hashtext(%s))", (lock_key,))
+            try:
+                yield
+            finally:
+                conn.execute("SELECT pg_advisory_unlock(hashtext(%s))", (lock_key,))
 
     def load(self, agent_name: str, thread_key: str) -> list[dict[str, Any]] | None:
         with self._psycopg.connect(self._conn_str, autocommit=True) as conn:
@@ -219,6 +220,7 @@ class PostgresThreadStore:
 
 
 class PostgresKvMemoryBackend(MemoryBackendBase):
+    capabilities = {**MemoryBackendBase.capabilities, "durability": "transactional", "curation": "atomic"}
     def __init__(self, store_name: str, kind: str, connection_string: str) -> None:
         self._psycopg = _import_psycopg()
         self._conn_str = connection_string
@@ -254,8 +256,19 @@ class PostgresKvMemoryBackend(MemoryBackendBase):
             ).fetchall()
         return [f"{k}={c}" if self.kind == "Kv" else c for k, c in rows]
 
+    def query(self, query_text: str, top_k: int = 5) -> list[str]:
+        if top_k <= 0:
+            return []
+        if self.kind == "Kv":
+            with self._psycopg.connect(self._conn_str) as conn:
+                row = conn.execute("SELECT entry_key,content FROM autoorg_memory_kv WHERE store_name=%s AND entry_key=%s",
+                                   (self.store_name, query_text.strip())).fetchone()
+            if row:
+                return [f"{row[0]}={row[1]}"]
+        return super().query(query_text, top_k)
+
     def write_or_append(self, key: str | None, content: str, author: str) -> None:
-        ek = key if key else uuid.uuid4().hex
+        ek = key if key is not None else uuid.uuid4().hex
         with self._psycopg.connect(self._conn_str, autocommit=True) as conn:
             conn.execute(
                 """
@@ -288,18 +301,21 @@ class PostgresKvMemoryBackend(MemoryBackendBase):
 
     def curate_staged(self, pred: Callable[[str], bool] | None = None) -> int:
         with self._psycopg.connect(self._conn_str) as conn:
+            conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"curate:{self.store_name}",))
             rows = conn.execute(
-                "SELECT id, author, content FROM autoorg_memory_staged WHERE store_name = %s ORDER BY id",
+                "SELECT id, author, content FROM autoorg_memory_staged WHERE store_name = %s ORDER BY id FOR UPDATE",
                 (self.store_name,),
             ).fetchall()
-        n = 0
-        for row_id, author, entry in rows:
-            if pred is None or pred(entry):
-                self.write_or_append(None, entry, author)
-                n += 1
-            with self._psycopg.connect(self._conn_str, autocommit=True) as conn:
+            n = 0
+            for row_id, author, entry in rows:
+                if pred is None or pred(entry):
+                    conn.execute("""INSERT INTO autoorg_memory_kv (store_name,entry_key,content,author)
+                        VALUES (%s,%s,%s,%s) ON CONFLICT(store_name,entry_key) DO UPDATE
+                        SET content=excluded.content,author=excluded.author""",
+                                 (self.store_name, f"curated_{row_id}", entry, author))
+                    n += 1
                 conn.execute("DELETE FROM autoorg_memory_staged WHERE id = %s", (row_id,))
-        return n
+            return n
 
     def curate_staged_at_index(self, index: int, promote: bool) -> int:
         if index < 0:
@@ -307,7 +323,7 @@ class PostgresKvMemoryBackend(MemoryBackendBase):
         with self._psycopg.connect(self._conn_str) as conn:
             conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"curate:{self.store_name}",))
             row = conn.execute(
-                "SELECT id, author, content FROM autoorg_memory_staged WHERE store_name = %s ORDER BY id OFFSET %s LIMIT 1",
+                "SELECT id, author, content FROM autoorg_memory_staged WHERE store_name = %s ORDER BY id OFFSET %s LIMIT 1 FOR UPDATE",
                 (self.store_name, index),
             ).fetchone()
             if row is None:
@@ -321,7 +337,7 @@ class PostgresKvMemoryBackend(MemoryBackendBase):
                     ON CONFLICT (store_name, entry_key) DO UPDATE SET
                         content = EXCLUDED.content, author = EXCLUDED.author, updated_at = NOW()
                     """,
-                    (self.store_name, f"curated_{uuid.uuid4().hex}", entry, author),
+                    (self.store_name, f"curated_{row_id}", entry, author),
                 )
             conn.execute("DELETE FROM autoorg_memory_staged WHERE id = %s", (row_id,))
             conn.commit()
@@ -333,7 +349,7 @@ class PostgresKvMemoryBackend(MemoryBackendBase):
         with self._psycopg.connect(self._conn_str) as conn:
             conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"curate:{self.store_name}",))
             row = conn.execute(
-                "SELECT id, author FROM autoorg_memory_staged WHERE store_name = %s AND content = %s ORDER BY id LIMIT 1",
+                "SELECT id, author FROM autoorg_memory_staged WHERE store_name = %s AND content = %s ORDER BY id LIMIT 1 FOR UPDATE",
                 (self.store_name, entry),
             ).fetchone()
             author = row[1] if row is not None else curator
@@ -344,7 +360,7 @@ class PostgresKvMemoryBackend(MemoryBackendBase):
                 ON CONFLICT (store_name, entry_key) DO UPDATE SET
                     content = EXCLUDED.content, author = EXCLUDED.author, updated_at = NOW()
                 """,
-                (self.store_name, f"curated_{uuid.uuid4().hex}", entry, author),
+                (self.store_name, f"curated_{row[0]}" if row else f"curated_{uuid.uuid4().hex}", entry, author),
             )
             if row is not None:
                 conn.execute("DELETE FROM autoorg_memory_staged WHERE id = %s", (row[0],))
@@ -353,6 +369,7 @@ class PostgresKvMemoryBackend(MemoryBackendBase):
 
 
 class PostgresPgVectorMemoryBackend(MemoryBackendBase):
+    capabilities = {**MemoryBackendBase.capabilities, "durability": "transactional", "curation": "atomic"}
     def __init__(
         self,
         store_name: str,
@@ -364,6 +381,8 @@ class PostgresPgVectorMemoryBackend(MemoryBackendBase):
         self._conn_str = connection_string
         self._embed_fn = embed_fn
         self._dims = dimensions
+        if dimensions <= 0:
+            raise ValueError("Embedding dimensions must be positive")
         self.store_name = store_name
         self.kind = "Semantic"
         self.backend_description = f"postgres_pgvector ({store_name}, dims={dimensions})"
@@ -392,9 +411,7 @@ class PostgresPgVectorMemoryBackend(MemoryBackendBase):
 
     def _embed(self, text: str) -> list[float]:
         if self._embed_fn is not None:
-            vec = self._embed_fn(text)
-            if vec is not None:
-                return vec
+            return validate_embedding(self._embed_fn(text), self._dims)
         return _deterministic_local_vector(text, self._dims)
 
     def read_all(self) -> list[str]:
@@ -406,6 +423,8 @@ class PostgresPgVectorMemoryBackend(MemoryBackendBase):
         return [r[0] for r in rows]
 
     def query(self, query_text: str, top_k: int = 5) -> list[str]:
+        if top_k <= 0:
+            return []
         vlit = _fmt_vec(self._embed(query_text))
         with self._psycopg.connect(self._conn_str) as conn:
             rows = conn.execute(
@@ -448,52 +467,63 @@ class PostgresPgVectorMemoryBackend(MemoryBackendBase):
 
     def curate_staged(self, pred: Callable[[str], bool] | None = None) -> int:
         with self._psycopg.connect(self._conn_str) as conn:
+            conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"curate:{self.store_name}",))
             rows = conn.execute(
-                "SELECT id, author, content FROM autoorg_memory_staged WHERE store_name = %s ORDER BY id",
+                "SELECT id, author, content FROM autoorg_memory_staged WHERE store_name = %s ORDER BY id FOR UPDATE",
                 (self.store_name,),
             ).fetchall()
-        n = 0
-        for row_id, author, entry in rows:
-            if pred is None or pred(entry):
-                self.write_or_append(None, entry, author)
-                n += 1
-            with self._psycopg.connect(self._conn_str, autocommit=True) as conn:
+            n = 0
+            for row_id, author, entry in rows:
+                if pred is None or pred(entry):
+                    conn.execute("""INSERT INTO autoorg_memory_vectors
+                        (store_name,entry_key,content,author,embedding) VALUES (%s,%s,%s,%s,%s::vector)
+                        ON CONFLICT(store_name,content) DO NOTHING""",
+                                 (self.store_name, f"curated_{row_id}", entry, author, _fmt_vec(self._embed(entry))))
+                    n += 1
                 conn.execute("DELETE FROM autoorg_memory_staged WHERE id = %s", (row_id,))
-        return n
+            return n
 
     def curate_staged_at_index(self, index: int, promote: bool) -> int:
         if index < 0:
             return 0
         with self._psycopg.connect(self._conn_str) as conn:
+            conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"curate:{self.store_name}",))
             row = conn.execute(
-                "SELECT id, author, content FROM autoorg_memory_staged WHERE store_name = %s ORDER BY id OFFSET %s LIMIT 1",
+                "SELECT id, author, content FROM autoorg_memory_staged WHERE store_name = %s ORDER BY id OFFSET %s LIMIT 1 FOR UPDATE",
                 (self.store_name, index),
             ).fetchone()
-        if row is None:
-            return 0
-        row_id, author, entry = row
-        if promote:
-            self.write_or_append(None, entry, author)
-        with self._psycopg.connect(self._conn_str, autocommit=True) as conn:
+            if row is None:
+                return 0
+            row_id, author, entry = row
+            if promote:
+                conn.execute("""INSERT INTO autoorg_memory_vectors
+                    (store_name,entry_key,content,author,embedding) VALUES (%s,%s,%s,%s,%s::vector)
+                    ON CONFLICT(store_name,content) DO NOTHING""",
+                             (self.store_name, f"curated_{row_id}", entry, author, _fmt_vec(self._embed(entry))))
             conn.execute("DELETE FROM autoorg_memory_staged WHERE id = %s", (row_id,))
-        return 1 if promote else 0
+            return 1 if promote else 0
 
     def curate_matching_staged(self, entry: str, curator: str) -> int:
         if entry == "*":
             return self.curate_staged()
         with self._psycopg.connect(self._conn_str) as conn:
+            conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"curate:{self.store_name}",))
             row = conn.execute(
-                "SELECT id, author FROM autoorg_memory_staged WHERE store_name = %s AND content = %s ORDER BY id LIMIT 1",
+                "SELECT id, author FROM autoorg_memory_staged WHERE store_name = %s AND content = %s ORDER BY id LIMIT 1 FOR UPDATE",
                 (self.store_name, entry),
             ).fetchone()
-        self.write_or_append(None, entry, row[1] if row is not None else curator)
-        if row is not None:
-            with self._psycopg.connect(self._conn_str, autocommit=True) as conn:
+            conn.execute("""INSERT INTO autoorg_memory_vectors
+                (store_name,entry_key,content,author,embedding) VALUES (%s,%s,%s,%s,%s::vector)
+                ON CONFLICT(store_name,content) DO NOTHING""",
+                         (self.store_name, f"curated_{row[0]}" if row else uuid.uuid4().hex,
+                          entry, row[1] if row else curator, _fmt_vec(self._embed(entry))))
+            if row is not None:
                 conn.execute("DELETE FROM autoorg_memory_staged WHERE id = %s", (row[0],))
-        return 1
+            return 1
 
 
 class PostgresHashLogMemoryBackend(MemoryBackendBase):
+    capabilities = {**MemoryBackendBase.capabilities, "durability": "transactional", "proposals": False, "curation": "unsupported"}
     def __init__(self, store_name: str, connection_string: str) -> None:
         self._psycopg = _import_psycopg()
         self._conn_str = connection_string
@@ -521,6 +551,15 @@ class PostgresHashLogMemoryBackend(MemoryBackendBase):
                 "SELECT content FROM autoorg_audit_log WHERE store_name = %s ORDER BY id",
                 (self.store_name,),
             ).fetchall()
+        return [r[0] for r in rows]
+
+    def query(self, query_text: str, top_k: int = 5) -> list[str]:
+        if top_k <= 0:
+            return []
+        with self._psycopg.connect(self._conn_str) as conn:
+            rows = conn.execute("""SELECT content FROM (
+                SELECT id,content FROM autoorg_audit_log WHERE store_name=%s ORDER BY id DESC LIMIT %s
+                ) latest ORDER BY id""", (self.store_name, top_k)).fetchall()
         return [r[0] for r in rows]
 
     def write_or_append(self, key: str | None, content: str, author: str) -> None:
@@ -554,7 +593,7 @@ class PostgresHashLogMemoryBackend(MemoryBackendBase):
         return True
 
     def propose(self, content: str, author: str) -> None:
-        self.write_or_append(None, content, author)
+        raise ValueError("Append-only log does not support staging proposals")
 
     def peek_staged(self) -> list[tuple[str, str]]:
         return []

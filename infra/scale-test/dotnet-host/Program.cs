@@ -74,10 +74,10 @@ var engine = new OrgFabricEngine(
     toolAdapters: [new InventoryTool(), new PostgresPaymentTool(connStr, podIp)],
     approvalHandler: new DeferOutOfBandApprovalHandler());
 
-engine.ClusterActorForwarder = async (actorName, key, env, ct) =>
+engine.ClusterActorForwarder = async (actorName, key, env, receiverCommitOnly, ct) =>
 {
     var ingress = currentIngressPod.Value ?? podIp;
-    var (forwarded, _) = await router.RouteOrForwardAsync(actorName, key, env, ingress, ct);
+    var (forwarded, _) = await router.RouteOrForwardAsync(actorName, key, env, ingress, ct, receiverCommitOnly: receiverCommitOnly);
     return forwarded;
 };
 
@@ -142,7 +142,8 @@ app.MapPost("/internal/deliver", async (HttpContext ctx) =>
     var payload = ConvertPayload(obj["payload"]?.AsObject());
 
     currentIngressPod.Value = ingress;
-    await engine.SubmitExternalAsync(corrId, sender, target, msgType, payload, envId, ctx.RequestAborted);
+    await engine.SubmitExternalAsync(corrId, sender, target, msgType, payload, envId, ctx.RequestAborted,
+        receiverCommitOnly: obj["receiverCommitOnly"]?.GetValue<bool>() ?? false);
 
     ctx.Response.Headers["X-AutoOrg-Executed-Pod"] = podIp;
     return Results.Json(new { ok = true, executedPod = podIp, executedPodName = podName });

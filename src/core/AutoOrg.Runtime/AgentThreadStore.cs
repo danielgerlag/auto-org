@@ -13,6 +13,7 @@ namespace AutoOrg.Runtime.Foundry;
 public interface IAgentThreadStore
 {
     string BackendDescription { get; }
+    string Capabilities => "framework-specific session JSON; no distributed turn coordination";
     Task<JsonElement?> LoadAsync(string agentName, string threadKey, CancellationToken ct = default);
     Task SaveAsync(string agentName, string threadKey, JsonElement serializedSession, CancellationToken ct = default);
     IReadOnlyList<string> ListThreadKeys(string agentName);
@@ -26,6 +27,7 @@ public sealed class InMemoryAgentThreadStore : IAgentThreadStore
     private readonly TimeSpan? _ttl;
     private readonly ConcurrentDictionary<string, (JsonElement Session, DateTimeOffset SavedAt)> _sessions = new(StringComparer.Ordinal);
     public string BackendDescription => _ttl is { } t ? $"in_memory (ttl={t.TotalHours:0.##}h)" : "in_memory";
+    public string Capabilities => "volatile detached session JSON; process-local only; application TTL";
 
     public InMemoryAgentThreadStore(TimeSpan? ttl = null) => _ttl = ttl;
 
@@ -83,6 +85,7 @@ public sealed class JsonDirAgentThreadStore : IAgentThreadStore
     private readonly TimeSpan? _ttl;
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _fileLocks = new(StringComparer.Ordinal);
     public string BackendDescription => _ttl is { } t ? $"json_dir ({_rootDir}, ttl={t.TotalHours:0.##}h)" : $"json_dir ({_rootDir})";
+    public string Capabilities => "durable framework-specific session JSON; atomic file replacement; single-writer; application TTL";
 
     private sealed record PersistedThread(string ThreadKey, JsonElement Session, DateTimeOffset? SavedAtUtc = null);
 

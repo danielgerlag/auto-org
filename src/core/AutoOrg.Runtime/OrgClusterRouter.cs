@@ -147,7 +147,8 @@ public sealed class OrgClusterRouter
         OrgEnvelope envelope,
         string ingressPod,
         CancellationToken ct = default,
-        string deliverPath = "/internal/deliver")
+        string deliverPath = "/internal/deliver",
+        bool receiverCommitOnly = false)
     {
         Exception? lastErr = null;
         for (int attempt = 0; attempt < 4; attempt++)
@@ -166,6 +167,7 @@ public sealed class OrgClusterRouter
                     target = envelope.Target,
                     msgType = envelope.MsgType,
                     payload = envelope.Payload,
+                    receiverCommitOnly,
                     ingressPod,
                     routedBy = _selfPeerId
                 });

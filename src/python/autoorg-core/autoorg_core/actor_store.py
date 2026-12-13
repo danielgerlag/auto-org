@@ -1,321 +1,372 @@
-"""
-Pluggable durable actor state + two-phase post-commit outbox stores for Python LangGraph hosts.
-Supports:
-  - `in_memory` (default ephemeral)
-  - `json_dir`  (atomic temp-file + rename per `<actor>/<key>.actor.json`)
-  - `sqlite`    (built-in stdlib sqlite3 with WAL mode, single database file)
-"""
+"""Canonical actor records and atomic state/batch persistence."""
 from __future__ import annotations
 
 from contextlib import AbstractContextManager, nullcontext
-from dataclasses import dataclass
+from copy import deepcopy
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
 import sqlite3
+import struct
 import threading
 import uuid
-from typing import Any
+from typing import Any, Callable
 
 from .kernel import ActorInstanceState, OrgEnvelope
+
+
+def identity_digest(*parts: str) -> str:
+    digest = hashlib.sha256()
+    for part in parts:
+        encoded = part.encode("utf-8")
+        digest.update(struct.pack(">I", len(encoded)))
+        digest.update(encoded)
+    return digest.hexdigest()
+
+
+def hashed_name(value: str) -> str:
+    readable = "".join(c if c.isascii() and (c.isalnum() or c in "-_") else "_" for c in value)[:24]
+    return f"{readable}_{hashlib.sha256(value.encode('utf-8')).hexdigest()}"
+
+
+def _json_fields(fields: dict[str, Any]) -> dict[str, Any]:
+    return deepcopy({k: sorted(v) if isinstance(v, set) else v for k, v in fields.items()})
+
+
+def _serialize_state(state: ActorInstanceState) -> dict[str, Any]:
+    return {
+        "fields": _json_fields(state.fields),
+        "set_fields": sorted(k for k, v in state.fields.items() if isinstance(v, set)),
+        "processed_ids": sorted(state.processed_envelope_ids),
+        "stashed_envelopes": [asdict(e) for e in state.stashed_envelopes],
+    }
+
+
+def _deserialize_state(raw: dict[str, Any]) -> ActorInstanceState:
+    fields = deepcopy(raw["fields"])
+    if not isinstance(fields, dict):
+        raise ValueError("Actor fields must be an object")
+    for name in ("set_fields", "processed_ids"):
+        if not isinstance(raw[name], list) or not all(isinstance(v, str) for v in raw[name]):
+            raise ValueError(f"Actor {name} must be an array of strings")
+    if not isinstance(raw["stashed_envelopes"], list):
+        raise ValueError("Actor stashed_envelopes must be an array")
+    for name in raw["set_fields"]:
+        values = fields[name]
+        if not isinstance(values, list) or not all(isinstance(v, str) for v in values):
+            raise ValueError("Actor sets must contain strings")
+        fields[name] = set(values)
+    return ActorInstanceState(
+        fields=fields,
+        processed_envelope_ids=set(raw["processed_ids"]),
+        stashed_envelopes=[_decode_envelope(e) for e in raw["stashed_envelopes"]],
+    )
+
+
+def _decode_envelope(raw: dict[str, Any]) -> OrgEnvelope:
+    for name in ("envelope_id", "correlation_id", "sender", "target", "msg_type"):
+        if not isinstance(raw[name], str):
+            raise ValueError(f"Envelope {name} must be a string")
+    if not isinstance(raw["payload"], dict):
+        raise ValueError("Envelope payload must be an object")
+    return OrgEnvelope(**deepcopy(raw))
 
 
 @dataclass
 class PersistedActorEntry:
     actor_name: str
     key: str
-    correlation_id: str
     state: ActorInstanceState
-    pending_outbox: list[dict[str, Any]]
+    pending_batches: list[dict[str, Any]] = field(default_factory=list)
 
 
-def _serialize_state(state: ActorInstanceState) -> dict[str, Any]:
-    return {
-        "fields": {
-            k: ({"__set__": sorted(v)} if isinstance(v, set) else v)
-            for k, v in state.fields.items()
-        },
-        "processed_ids": sorted(state.processed_envelope_ids),
-        "stashed": [
-            {
-                "envelope_id": e.envelope_id,
-                "correlation_id": e.correlation_id,
-                "sender": e.sender,
-                "target": e.target,
-                "msg_type": e.msg_type,
-                "payload": e.payload,
-            }
-            for e in state.stashed_envelopes
-        ],
+_EFFECT_FIELDS = {
+    "invoke_tool": ("idempotency_key", "tool_name", "op_name", "args"),
+    "emit": ("envelope",),
+    "request_approval": ("role_name", "bound_hash", "approved_envelope"),
+    "escalate": ("role_name", "reason"),
+    "append_memory": ("memory_name", "entry"),
+    "curate_memory": ("memory_name", "entry"),
+    "schedule_timer": ("timer_name", "after_duration", "every_duration"),
+    "cancel_timer": ("timer_name",),
+    "schedule_reminder": ("reminder_name", "after_duration", "every_duration"),
+    "cancel_reminder": ("reminder_name",),
+}
+
+
+def _validate_batch(batch: dict[str, Any]) -> None:
+    for name in ("batch_id", "input_envelope_id", "correlation_id", "created_at_utc", "law_sha256"):
+        if not isinstance(batch[name], str):
+            raise ValueError(f"Batch {name} must be a string")
+    created = datetime.fromisoformat(batch["created_at_utc"].replace("Z", "+00:00"))
+    if created.utcoffset() != timedelta(0):
+        raise ValueError("Batch timestamp must be UTC")
+    if not isinstance(batch["approval_fields"], dict):
+        raise ValueError("Batch approval_fields must be an object")
+    if not isinstance(batch["memory_groups"], list) or not all(isinstance(g, str) for g in batch["memory_groups"]):
+        raise ValueError("Batch memory_groups must contain strings")
+    for name in ("effects", "replay_envelopes"):
+        if not isinstance(batch[name], list):
+            raise ValueError(f"Batch {name} must be an array")
+    for envelope in batch["replay_envelopes"]:
+        _decode_envelope(envelope)
+    for effect in batch["effects"]:
+        kind = effect["kind"]
+        if kind not in _EFFECT_FIELDS:
+            raise ValueError(f"Unknown actor effect kind {kind!r}")
+        if not isinstance(effect["effect_id"], str):
+            raise ValueError("Effect identity must be a string")
+        for name in _EFFECT_FIELDS[kind]:
+            value = effect[name]
+            if name in ("envelope", "approved_envelope"):
+                _decode_envelope(value)
+            elif name == "args":
+                if not isinstance(value, dict):
+                    raise ValueError("Tool arguments must be an object")
+            elif name == "every_duration" and value is None:
+                continue
+            elif not isinstance(value, str):
+                raise ValueError(f"Effect {name} must be a string")
+
+
+def serialize_actor_entry(entry: PersistedActorEntry) -> dict[str, Any]:
+    raw = {
+        "schema_version": 1,
+        "actor_name": entry.actor_name,
+        "key": entry.key,
+        "state": _serialize_state(entry.state),
+        "pending_batches": deepcopy(entry.pending_batches),
     }
-
-
-def _deserialize_state(snap: dict[str, Any]) -> ActorInstanceState:
-    fields = {
-        k: (set(v["__set__"]) if isinstance(v, dict) and "__set__" in v else v)
-        for k, v in snap.get("fields", {}).items()
-    }
-    stashed = [
-        OrgEnvelope(
-            envelope_id=e["envelope_id"],
-            correlation_id=e["correlation_id"],
-            sender=e["sender"],
-            target=e["target"],
-            msg_type=e["msg_type"],
-            payload=e["payload"],
-        )
-        for e in snap.get("stashed", [])
-    ]
-    return ActorInstanceState(
-        fields=fields,
-        processed_envelope_ids=set(snap.get("processed_ids", [])),
-        stashed_envelopes=stashed,
-    )
-
-
-def _translate_dotnet_outbox(item: dict[str, Any]) -> dict[str, Any]:
-    if "kind" in item:
-        return item
-    kind = str(item.get("Kind") or "")
-    tgt = str(item.get("TargetOrTool") or "")
-    op = str(item.get("OpOrDetail") or "")
-    idem = str(item.get("IdempotencyKey") or "")
-    args = dict(item.get("Args") or {})
-    if kind == "irreversible_tool":
-        return {"kind": "irreversible_tool", "idempotency_key": idem, "tool": tgt, "op": op, "args": args}
-    if kind in ("emit_message", "emit"):
-        return {"kind": "emit", "target": tgt, "msg_type": op, "payload": args}
-    if kind == "request_approval":
-        return {"kind": "request_approval", "role": tgt, "bound_hash": op}
-    if kind == "escalate":
-        return {"kind": "escalate", "role": tgt, "reason": op}
-    if kind == "append_memory":
-        return {"kind": "append_memory", "memory": tgt, "entry": op}
-    if kind == "curate_memory":
-        return {"kind": "curate_memory", "memory": tgt, "entry": op}
-    return {"kind": kind, "target": tgt, "op": op, "args": args}
+    _deserialize_entry(raw)
+    json.dumps(raw, allow_nan=False)
+    return raw
 
 
 def _deserialize_entry(raw: dict[str, Any]) -> PersistedActorEntry:
-    # Accept both Python snake_case and .NET ActorStateCodec PascalCase payloads for cross-runtime storage sharing
-    if "ActorName" in raw and "actor_name" not in raw:
-        raw_fields = raw.get("Fields") or {}
-        fields = {
-            k: (set(v) if isinstance(v, list) else v)
-            for k, v in raw_fields.items()
-        }
-        stashed = [
-            OrgEnvelope(
-                envelope_id=e.get("EnvelopeId", ""),
-                correlation_id=e.get("CorrelationId", ""),
-                sender=e.get("Sender", ""),
-                target=e.get("Target", ""),
-                msg_type=e.get("MsgType", ""),
-                payload=e.get("Payload") or {},
-            )
-            for e in (raw.get("StashedEnvelopes") or [])
-        ]
-        state = ActorInstanceState(
-            fields=fields,
-            processed_envelope_ids=set(raw.get("ProcessedEnvelopeIds") or []),
-            stashed_envelopes=stashed,
-        )
-        return PersistedActorEntry(
-            actor_name=raw["ActorName"],
-            key=raw["Key"],
-            correlation_id=raw.get("CorrelationId", raw["Key"]),
-            state=state,
-            pending_outbox=[_translate_dotnet_outbox(o) for o in (raw.get("PendingOutbox") or [])],
-        )
-    return PersistedActorEntry(
-        actor_name=raw["actor_name"],
-        key=raw["key"],
-        correlation_id=raw.get("correlation_id", raw["key"]),
-        state=_deserialize_state(raw["state"]),
-        pending_outbox=[_translate_dotnet_outbox(o) for o in (raw.get("pending_outbox") or [])],
-    )
+    if type(raw.get("schema_version")) is not int or raw["schema_version"] != 1:
+        raise ValueError("Unsupported actor schema_version; expected 1")
+    for name in ("actor_name", "key"):
+        if not isinstance(raw[name], str):
+            raise ValueError(f"Actor {name} must be a string")
+    batches = raw["pending_batches"]
+    if not isinstance(batches, list):
+        raise ValueError("Actor pending_batches must be an array")
+    for batch in batches:
+        _validate_batch(batch)
+    json.dumps(raw, allow_nan=False)
+    return PersistedActorEntry(raw["actor_name"], raw["key"], _deserialize_state(raw["state"]), deepcopy(batches))
 
 
-def _sanitize(s: str) -> str:
-    return "".join(c if (c.isalnum() or c in "-_.") else "_" for c in s)
+def materialize_batch(
+    org_name: str, actor_name: str, key: str, envelope: OrgEnvelope,
+    state: ActorInstanceState, outbox: list[dict[str, Any]], replay: list[OrgEnvelope],
+    law_sha256: str, memory_groups: list[str], key_field: str | None,
+) -> dict[str, Any] | None:
+    if not outbox and not replay:
+        return None
+    batch_id = "batch_" + identity_digest("autoorg.batch.v1", org_name, actor_name, key, envelope.envelope_id)
+    effects = []
+    for ordinal, item in enumerate(outbox):
+        effect_id = "effect_" + identity_digest("autoorg.effect.v1", batch_id, str(ordinal))
+        digest = effect_id.removeprefix("effect_")
+        kind = item["kind"]
+        effect: dict[str, Any] = {"effect_id": effect_id, "kind": kind}
+        if kind == "irreversible_tool":
+            effect.update(kind="invoke_tool", idempotency_key=item["idempotency_key"],
+                          tool_name=item["tool"], op_name=item["op"], args=deepcopy(item["args"]))
+        elif kind == "emit":
+            effect["envelope"] = asdict(OrgEnvelope("emit_" + digest, envelope.correlation_id,
+                                                   actor_name, item["target"], item["msg_type"], deepcopy(item["payload"])))
+        elif kind == "request_approval":
+            effect.update(role_name=item["role"], bound_hash=item["bound_hash"],
+                          approved_envelope=asdict(OrgEnvelope(
+                              "approval_" + digest, envelope.correlation_id, item["role"], actor_name,
+                              "ApprovalGranted", {key_field or "task_id": key, "role": item["role"], "payload_hash": item["bound_hash"]})))
+        elif kind == "escalate":
+            effect.update(role_name=item["role"], reason=item["reason"])
+        elif kind in ("append_memory", "curate_memory"):
+            effect.update(memory_name=item["memory"], entry=item["entry"])
+        elif kind in ("schedule_timer", "cancel_timer", "schedule_reminder", "cancel_reminder"):
+            for name in _EFFECT_FIELDS[kind]:
+                effect[name] = item[name]
+        else:
+            raise ValueError(f"Unknown actor effect kind {kind!r}")
+        effects.append(effect)
+    batch = {
+        "batch_id": batch_id, "input_envelope_id": envelope.envelope_id,
+        "correlation_id": envelope.correlation_id,
+        "created_at_utc": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "law_sha256": law_sha256, "memory_groups": list(memory_groups),
+        "approval_fields": _json_fields(state.fields), "effects": effects,
+        "replay_envelopes": [asdict(e) for e in replay],
+    }
+    _validate_batch(batch)
+    return batch
 
 
 class ActorStateStore:
-    is_distributed: bool = False
+    is_distributed = False
+    capabilities = {"durability": "backend-defined", "turn_coordination": "single-writer",
+                    "atomic_batches": True, "delivery": "at-least-once"}
 
     def load_all(self) -> list[PersistedActorEntry]:
         raise NotImplementedError
 
     def load_one(self, actor_name: str, key: str) -> PersistedActorEntry | None:
-        return None
+        raise NotImplementedError
 
     def acquire_distributed_lock(self, actor_name: str, key: str) -> AbstractContextManager[None]:
         return nullcontext()
 
-    def save(
-        self,
-        actor_name: str,
-        key: str,
-        state: ActorInstanceState,
-        pending_outbox: list[dict[str, Any]],
-        correlation_id: str,
-    ) -> None:
+    def _mutate(self, actor_name: str, key: str, mutation: Callable[[PersistedActorEntry | None], PersistedActorEntry | None]) -> None:
         raise NotImplementedError
 
-    def load_stale_pending_outboxes(self, min_age_seconds: float = 3.0) -> list[ActorPersistedEntry]:
-        return []
+    def commit(self, actor_name: str, key: str, state: ActorInstanceState, batch: dict[str, Any] | None) -> None:
+        detached = _deserialize_state(_serialize_state(state))
+        if batch is not None:
+            _validate_batch(batch)
+        def mutate(current: PersistedActorEntry | None) -> PersistedActorEntry:
+            batches = deepcopy(current.pending_batches) if current else []
+            if batch is not None and not any(b["batch_id"] == batch["batch_id"] for b in batches):
+                batches.append(deepcopy(batch))
+            return PersistedActorEntry(actor_name, key, detached, batches)
+        self._mutate(actor_name, key, mutate)
 
-    def clear_pending_outbox(
-        self,
-        actor_name: str,
-        key: str,
-        state: ActorInstanceState,
-        correlation_id: str,
-    ) -> None:
-        self.save(actor_name, key, state, [], correlation_id)
+    def save_state(self, actor_name: str, key: str, state: ActorInstanceState) -> None:
+        self.commit(actor_name, key, state, None)
+
+    def acknowledge(self, actor_name: str, key: str, batch_id: str) -> None:
+        def mutate(current: PersistedActorEntry | None) -> PersistedActorEntry | None:
+            if current is not None:
+                current.pending_batches = [b for b in current.pending_batches if b["batch_id"] != batch_id]
+            return current
+        self._mutate(actor_name, key, mutate)
+
+    def load_stale_pending_outboxes(self, min_age_seconds: float = 3.0) -> list[PersistedActorEntry]:
+        cutoff = datetime.now(timezone.utc) - timedelta(seconds=max(0, min_age_seconds))
+        result = []
+        for entry in self.load_all():
+            entry.pending_batches = [b for b in entry.pending_batches
+                                     if datetime.fromisoformat(b["created_at_utc"].replace("Z", "+00:00")) <= cutoff]
+            if entry.pending_batches:
+                result.append(entry)
+        return result
 
 
 class InMemoryActorStateStore(ActorStateStore):
+    capabilities = {**ActorStateStore.capabilities, "durability": "process"}
+
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._rows: dict[tuple[str, str], PersistedActorEntry] = {}
+        self._rows: dict[tuple[str, str], dict[str, Any]] = {}
 
     def load_all(self) -> list[PersistedActorEntry]:
         with self._lock:
-            return [
-                PersistedActorEntry(
-                    actor_name=e.actor_name,
-                    key=e.key,
-                    correlation_id=e.correlation_id,
-                    state=_deserialize_state(_serialize_state(e.state)),
-                    pending_outbox=list(e.pending_outbox),
-                )
-                for e in self._rows.values()
-            ]
+            return [_deserialize_entry(r) for r in self._rows.values()]
 
-    def save(
-        self,
-        actor_name: str,
-        key: str,
-        state: ActorInstanceState,
-        pending_outbox: list[dict[str, Any]],
-        correlation_id: str,
-    ) -> None:
+    def load_one(self, actor_name: str, key: str) -> PersistedActorEntry | None:
         with self._lock:
-            self._rows[(actor_name, key)] = PersistedActorEntry(
-                actor_name=actor_name,
-                key=key,
-                correlation_id=correlation_id,
-                state=_deserialize_state(_serialize_state(state)),
-                pending_outbox=list(pending_outbox),
-            )
+            row = self._rows.get((actor_name, key))
+            return _deserialize_entry(row) if row is not None else None
+
+    def _mutate(self, actor_name: str, key: str, mutation: Callable) -> None:
+        with self._lock:
+            row = self._rows.get((actor_name, key))
+            entry = mutation(_deserialize_entry(row) if row else None)
+            if entry is not None:
+                self._rows[(actor_name, key)] = serialize_actor_entry(entry)
+
+
+_FILE_GATES: dict[str, threading.RLock] = {}
+_FILE_GATES_LOCK = threading.Lock()
+
+
+def file_gate(path: Path) -> threading.RLock:
+    with _FILE_GATES_LOCK:
+        return _FILE_GATES.setdefault(str(path.resolve()), threading.RLock())
 
 
 class JsonDirActorStateStore(ActorStateStore):
+    capabilities = {**ActorStateStore.capabilities, "durability": "atomic-file"}
+
     def __init__(self, root_dir: str | Path) -> None:
         self.root_dir = Path(root_dir).resolve()
         self.root_dir.mkdir(parents=True, exist_ok=True)
-        self._lock = threading.Lock()
+        self._lock = file_gate(self.root_dir)
+
+    def _path(self, actor_name: str, key: str) -> Path:
+        return self.root_dir / identity_digest(actor_name) / f"{identity_digest(actor_name, key)}.actor.json"
 
     def load_all(self) -> list[PersistedActorEntry]:
-        entries: list[PersistedActorEntry] = []
-        if not self.root_dir.exists():
-            return entries
         with self._lock:
-            for actor_dir in sorted(self.root_dir.iterdir()):
-                if not actor_dir.is_dir():
-                    continue
-                for path in sorted(actor_dir.glob("*.actor.json")):
-                    raw = json.loads(path.read_text(encoding="utf-8"))
-                    entries.append(_deserialize_entry(raw))
-        return entries
+            return [_deserialize_entry(json.loads(p.read_text(encoding="utf-8")))
+                    for p in sorted(self.root_dir.glob("*/*.actor.json"))]
 
-    def save(
-        self,
-        actor_name: str,
-        key: str,
-        state: ActorInstanceState,
-        pending_outbox: list[dict[str, Any]],
-        correlation_id: str,
-    ) -> None:
-        actor_dir = self.root_dir / _sanitize(actor_name)
-        target = actor_dir / f"{_sanitize(key)}.actor.json"
-        payload = {
-            "actor_name": actor_name,
-            "key": key,
-            "correlation_id": correlation_id,
-            "state": _serialize_state(state),
-            "pending_outbox": pending_outbox,
-        }
-        data = json.dumps(payload, indent=2)
+    def load_one(self, actor_name: str, key: str) -> PersistedActorEntry | None:
         with self._lock:
-            actor_dir.mkdir(parents=True, exist_ok=True)
-            tmp = actor_dir / f"{target.name}.{uuid.uuid4().hex}.tmp"
-            tmp.write_text(data, encoding="utf-8")
-            os.replace(tmp, target)
+            path = self._path(actor_name, key)
+            return _deserialize_entry(json.loads(path.read_text(encoding="utf-8"))) if path.exists() else None
+
+    def _mutate(self, actor_name: str, key: str, mutation: Callable) -> None:
+        with self._lock:
+            entry = mutation(self.load_one(actor_name, key))
+            if entry is None:
+                return
+            data = json.dumps(serialize_actor_entry(entry), allow_nan=False)
+            target = self._path(actor_name, key)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            temporary = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
+            try:
+                with temporary.open("w", encoding="utf-8") as handle:
+                    handle.write(data)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(temporary, target)
+                directory = os.open(target.parent, os.O_RDONLY)
+                try:
+                    os.fsync(directory)
+                finally:
+                    os.close(directory)
+            finally:
+                temporary.unlink(missing_ok=True)
 
 
 class SqliteActorStateStore(ActorStateStore):
+    capabilities = {**ActorStateStore.capabilities, "durability": "transactional"}
+
     def __init__(self, db_path: str | Path) -> None:
         self.db_path = Path(db_path).resolve()
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._lock = threading.Lock()
         with self._connect() as conn:
             conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS actor_states (
-                    actor_name TEXT NOT NULL,
-                    actor_key TEXT NOT NULL,
-                    correlation_id TEXT NOT NULL,
-                    state_json TEXT NOT NULL,
-                    pending_outbox_json TEXT NOT NULL,
-                    PRIMARY KEY (actor_name, actor_key)
-                )
-                """
-            )
+            conn.execute("""CREATE TABLE IF NOT EXISTS actor_states (
+                actor_name TEXT NOT NULL, actor_key TEXT NOT NULL, payload_json TEXT NOT NULL,
+                PRIMARY KEY (actor_name, actor_key))""")
 
     def _connect(self) -> sqlite3.Connection:
         return sqlite3.connect(str(self.db_path), timeout=30.0)
 
     def load_all(self) -> list[PersistedActorEntry]:
-        with self._lock, self._connect() as conn:
-            rows = conn.execute(
-                "SELECT actor_name, actor_key, correlation_id, state_json, pending_outbox_json FROM actor_states"
-            ).fetchall()
-        return [
-            PersistedActorEntry(
-                actor_name=r[0],
-                key=r[1],
-                correlation_id=r[2],
-                state=_deserialize_state(json.loads(r[3])),
-                pending_outbox=json.loads(r[4]),
-            )
-            for r in rows
-        ]
+        with self._connect() as conn:
+            return [_deserialize_entry(json.loads(r[0])) for r in conn.execute("SELECT payload_json FROM actor_states")]
 
-    def save(
-        self,
-        actor_name: str,
-        key: str,
-        state: ActorInstanceState,
-        pending_outbox: list[dict[str, Any]],
-        correlation_id: str,
-    ) -> None:
-        state_json = json.dumps(_serialize_state(state))
-        outbox_json = json.dumps(pending_outbox)
-        with self._lock, self._connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO actor_states (actor_name, actor_key, correlation_id, state_json, pending_outbox_json)
-                VALUES (?, ?, ?, ?, ?)
-                ON CONFLICT(actor_name, actor_key) DO UPDATE SET
-                    correlation_id = excluded.correlation_id,
-                    state_json = excluded.state_json,
-                    pending_outbox_json = excluded.pending_outbox_json
-                """,
-                (actor_name, key, correlation_id, state_json, outbox_json),
-            )
+    def load_one(self, actor_name: str, key: str) -> PersistedActorEntry | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT payload_json FROM actor_states WHERE actor_name=? AND actor_key=?", (actor_name, key)).fetchone()
+            return _deserialize_entry(json.loads(row[0])) if row else None
+
+    def _mutate(self, actor_name: str, key: str, mutation: Callable) -> None:
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT payload_json FROM actor_states WHERE actor_name=? AND actor_key=?", (actor_name, key)).fetchone()
+            entry = mutation(_deserialize_entry(json.loads(row[0])) if row else None)
+            if entry is not None:
+                conn.execute("""INSERT INTO actor_states VALUES (?, ?, ?)
+                    ON CONFLICT(actor_name,actor_key) DO UPDATE SET payload_json=excluded.payload_json""",
+                             (actor_name, key, json.dumps(serialize_actor_entry(entry), allow_nan=False)))
 
 
 def create_actor_state_store(cfg: dict[str, Any] | None, base_dir: Path) -> ActorStateStore:
@@ -324,16 +375,12 @@ def create_actor_state_store(cfg: dict[str, Any] | None, base_dir: Path) -> Acto
     backend = str(cfg.get("backend", "in_memory")).strip().lower()
     if backend == "in_memory":
         return InMemoryActorStateStore()
-    if backend == "json_dir":
-        rel = cfg.get("path", "data/actors")
-        p = Path(rel) if Path(rel).is_absolute() else (base_dir / rel).resolve()
-        return JsonDirActorStateStore(p)
-    if backend == "sqlite":
-        rel = cfg.get("path", "data/actors.db")
-        p = Path(rel) if Path(rel).is_absolute() else (base_dir / rel).resolve()
-        return SqliteActorStateStore(p)
+    if backend in ("json_dir", "sqlite"):
+        rel = Path(cfg.get("path", "data/actors" if backend == "json_dir" else "data/actors.db"))
+        path = rel if rel.is_absolute() else (base_dir / rel).resolve()
+        return JsonDirActorStateStore(path) if backend == "json_dir" else SqliteActorStateStore(path)
     from .backends import resolve_actor_store
     resolved = resolve_actor_store(backend, cfg, base_dir)
     if resolved is not None:
         return resolved
-    raise ValueError(f"Unsupported [actors] backend '{backend}'. Expected 'in_memory', 'json_dir', 'sqlite', 'postgres', 'azure_table', 'cosmos', or a registered plugin.")
+    raise ValueError(f"Unsupported [actors] backend '{backend}'")

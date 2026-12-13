@@ -1,0 +1,339 @@
+"""End-to-end host contracts without a live model or telemetry service."""
+from copy import deepcopy
+from pathlib import Path
+import threading
+
+import pytest
+
+from autoorg import AutoOrgLangGraphEngine, compute_contract_sha256
+from autoorg_core.actor_store import InMemoryActorStateStore, JsonDirActorStateStore, materialize_batch
+from autoorg_core.kernel import ActorInstanceState, OrgEnvelope
+from autoorg_core.ingress import WebhookEgressDispatcher
+from test_actor_persistence import _make_minimal_bundle
+
+
+def _seal(bundle):
+    bundle["contractSha256"] = compute_contract_sha256(bundle["ir"])
+    return bundle
+
+
+def _config(tmp_path):
+    path = tmp_path / "bindings.toml"
+    path.write_text("")
+    return path
+
+
+def _receiver_bundle():
+    bundle = _make_minimal_bundle()
+    actor = bundle["ir"]["actors"][0]
+    original = deepcopy(actor["handlers"][0])
+    actor["handlers"][0]["body"] = [original["body"][1], original["body"][2], original["body"][-1]]
+    actor["handlers"][0]["body"][-1]["targets"] = ["Receiver"]
+    receiver = deepcopy(actor)
+    receiver["name"] = "Receiver"
+    receiver["handlers"][0]["msgType"] = "Paid"
+    receiver["handlers"][0]["allowedSources"] = ["OrderActor"]
+    receiver["handlers"][0]["body"] = original["body"][1:4]
+    bundle["ir"]["actors"].append(receiver)
+    return _seal(bundle)
+
+
+def _approval_bundle(count=1):
+    bundle = _make_minimal_bundle()
+    actor = bundle["ir"]["actors"][0]
+    actor["handlers"][0]["body"] = [
+        {"$type": "assign", "targetField": "amount", "value": {"$type": "lit", "value": 7}},
+        *[{"$type": "request_approval", "rolesExpr": {"$type": "lit", "value": "Reviewer"},
+           "payloadHashExpr": {"$type": "lit", "value": f"bound-{i}"}} for i in range(count)],
+    ]
+    actor["handlers"].append({"paramName": "a", "msgType": "ApprovalGranted", "allowedSources": ["Reviewer"],
+                              "body": [{"$type": "assign", "targetField": "paid", "value": {"$type": "lit", "value": True}}]})
+    bundle["ir"]["roles"] = [{"name": "Reviewer"}]
+    bundle["ir"]["messages"].append({"name": "ApprovalGranted", "fields": []})
+    return _seal(bundle)
+
+
+def test_source_ack_follows_receiver_commit_but_precedes_descendant_effect(tmp_path):
+    store = InMemoryActorStateStore()
+    def fail(*args):
+        assert store.load_one("OrderActor", "key").pending_batches == []
+        assert store.load_one("Receiver", "key").state.fields["paid"]
+        raise RuntimeError("descendant fault")
+    engine = AutoOrgLangGraphEngine(_receiver_bundle(), _config(tmp_path), actor_store=store, tools={"PayoutApi": fail})
+    with pytest.raises(RuntimeError, match="descendant fault"):
+        engine.submit_external("corr", "Client", "OrderActor", "PayOrder",
+                               {"order_id": "key", "amount_usd": 3}, envelope_id="input")
+    assert store.load_one("OrderActor", "key").pending_batches == []
+    assert len(store.load_one("Receiver", "key").pending_batches) == 1
+    recovered = []
+    engine.tools["PayoutApi"] = lambda op, ctx, args: recovered.append(args)
+    assert engine.recover_pending_outboxes() == 1
+    assert recovered == [{"order_id": "key", "amount_usd": 3}]
+
+
+def test_stateless_bridge_finishes_handoff_before_source_ack(tmp_path, monkeypatch):
+    bundle = _receiver_bundle()
+    source, receiver = bundle["ir"]["actors"]
+    source["handlers"][0]["body"][-1]["targets"] = ["Bridge"]
+    receiver["handlers"][0]["allowedSources"] = ["Bridge"]
+    bridge = deepcopy(receiver)
+    bridge.update(name="Bridge", isStateless=True, keyBy=None, stateFields=[])
+    bridge["handlers"][0]["allowedSources"] = ["OrderActor"]
+    emit = deepcopy(source["handlers"][0]["body"][-1])
+    emit["targets"] = ["Receiver"]
+    emit["args"][0] = {"$type": "member", "target": {"$type": "ident", "name": "p"}, "member": "order_id"}
+    bridge["handlers"][0]["body"] = [emit]
+    bundle["ir"]["actors"].append(bridge)
+    _seal(bundle)
+    store = JsonDirActorStateStore(tmp_path / "actors")
+    original = store.commit
+    def fail(actor, *args):
+        assert actor != "Bridge"
+        if actor == "Receiver":
+            raise OSError("receiver persistence fault")
+        original(actor, *args)
+    monkeypatch.setattr(store, "commit", fail)
+    with AutoOrgLangGraphEngine(bundle, _config(tmp_path), actor_store=store,
+                               tools={"PayoutApi": lambda *args: None}) as engine:
+        with pytest.raises(OSError, match="receiver persistence fault"):
+            engine.submit_external("corr", "Client", "OrderActor", "PayOrder",
+                                   {"order_id": "key", "amount_usd": 3}, envelope_id="input")
+    assert len(store.load_one("OrderActor", "key").pending_batches) == 1
+    monkeypatch.setattr(store, "commit", original)
+    with AutoOrgLangGraphEngine(bundle, _config(tmp_path), actor_store=store,
+                               tools={"PayoutApi": lambda *args: None}) as restarted:
+        assert restarted.recover_pending_outboxes() == 1
+    assert store.load_one("OrderActor", "key").pending_batches == []
+    assert store.load_one("Bridge", "__singleton__") is None
+    assert store.load_one("Receiver", "key").state.fields["paid"]
+
+
+def test_recovery_replays_timer_and_reminder_batch_effects(tmp_path):
+    bundle = _make_minimal_bundle()
+    store = JsonDirActorStateStore(tmp_path / "actors")
+    effects = [
+        {"kind": "schedule_timer", "timer_name": "warm", "after_duration": "1h", "every_duration": None},
+        {"kind": "cancel_timer", "timer_name": "warm"},
+        {"kind": "schedule_reminder", "reminder_name": "follow", "after_duration": "1h", "every_duration": "1m"},
+        {"kind": "cancel_reminder", "reminder_name": "cancelled"},
+    ]
+    with AutoOrgLangGraphEngine(bundle, _config(tmp_path), actor_store=store) as initial:
+        state = initial.kernel.create_initial_state("OrderActor")
+    batch = materialize_batch(bundle["orgName"], "OrderActor", "key",
+        OrgEnvelope("schedule-input", "original-correlation", "Client", "OrderActor", "PayOrder", {}),
+        state, effects, [], bundle["lawSha256"], [], "order_id")
+    store.commit("OrderActor", "key", state, batch)
+    with AutoOrgLangGraphEngine(bundle, _config(tmp_path), actor_store=store) as restarted:
+        restarted._schedule_reminder("OrderActor", "key", "order_id", "old-correlation", "cancelled", "1h", None)
+        assert restarted.recover_pending_outboxes() == 4
+        assert restarted.timers.active_count == 0
+        active = restarted.reminders.list_active()
+        assert len(active) == 1
+        reminder = active[0]
+        assert (reminder.actor_name, reminder.key, reminder.reminder_name) == ("OrderActor", "key", "follow")
+        assert reminder.correlation_id == "original-correlation"
+        assert reminder.period_sec == 60
+        assert store.load_one("OrderActor", "key").pending_batches == []
+        assert restarted.recover_pending_outboxes() == 0
+
+
+def test_receiver_commit_failure_keeps_source_batch_for_restart(tmp_path, monkeypatch):
+    store = JsonDirActorStateStore(tmp_path / "actors")
+    bundle = _receiver_bundle()
+    original = store.commit
+    def fail(actor, *args):
+        if actor == "Receiver":
+            raise OSError("receiver persistence fault")
+        original(actor, *args)
+    monkeypatch.setattr(store, "commit", fail)
+    engine = AutoOrgLangGraphEngine(bundle, _config(tmp_path), actor_store=store,
+                                    tools={"PayoutApi": lambda *args: None})
+    with pytest.raises(OSError, match="receiver persistence fault"):
+        engine.submit_external("corr", "Client", "OrderActor", "PayOrder",
+                               {"order_id": "key", "amount_usd": 3}, envelope_id="input")
+    assert "key" not in engine.actor_states["Receiver"]
+    assert len(store.load_one("OrderActor", "key").pending_batches) == 1
+    calls = []
+    restarted = AutoOrgLangGraphEngine(bundle, _config(tmp_path),
+        actor_store=JsonDirActorStateStore(tmp_path / "actors"), tools={"PayoutApi": lambda *args: calls.append(args)})
+    assert restarted.recover_pending_outboxes() == 1
+    assert len(calls) == 1
+    assert restarted.actor_store.load_one("OrderActor", "key").pending_batches == []
+
+
+def test_identical_emits_have_distinct_stable_ids_and_original_correlation(tmp_path):
+    bundle = _make_minimal_bundle()
+    body = bundle["ir"]["actors"][0]["handlers"][0]["body"]
+    emit = deepcopy(body[-1])
+    body[:] = [emit, deepcopy(emit)]
+    store = InMemoryActorStateStore()
+    engine = AutoOrgLangGraphEngine(_seal(bundle), _config(tmp_path), actor_store=store)
+    engine.submit_external("first-corr", "Client", "OrderActor", "PayOrder",
+                           {"order_id": "key", "amount_usd": 3}, envelope_id="first")
+    engine.submit_external("second-corr", "Client", "OrderActor", "PayOrder",
+                           {"order_id": "key", "amount_usd": 3}, envelope_id="second")
+    assert len({event["envelope_id"] for event in engine.external_outputs}) == 4
+    assert [event["correlation_id"] for event in engine.external_outputs] == ["first-corr"]*2 + ["second-corr"]*2
+
+
+@pytest.mark.parametrize("recover", [False, True])
+def test_approval_suspension_retains_batch_and_original_fields_after_newer_state(tmp_path, recover):
+    bundle = _approval_bundle()
+    store = InMemoryActorStateStore()
+    engine = AutoOrgLangGraphEngine(_seal(bundle), _config(tmp_path), actor_store=store)
+    engine.cluster_actor_forwarder = lambda *args: False
+    result = engine.submit_external("original-corr", "Client", "OrderActor", "PayOrder",
+                                    {"order_id": "key", "amount_usd": 7}, envelope_id="original")
+    request = result["__interrupt__"][0].value
+    assert request["approval_fields"]["amount"] == 7
+    original_batch = store.load_one("OrderActor", "key").pending_batches[0]
+    current = store.load_one("OrderActor", "key").state
+    current.fields["amount"] = 99
+    store.save_state("OrderActor", "key", current)
+    seen = []
+    if recover:
+        restarted = AutoOrgLangGraphEngine(bundle, _config(tmp_path), actor_store=store,
+            approval_handler=lambda request: (seen.append(request), {"approved": True})[1])
+        assert restarted.recover_pending_outboxes() == 1
+        assert seen[0]["approval_fields"]["amount"] == 7
+        assert seen[0]["correlation_id"] == "original-corr"
+        assert seen[0]["approved_envelope"] == original_batch["effects"][0]["approved_envelope"]
+    else:
+        engine.resume_approval("original-corr", {"approved": True})
+    assert store.load_one("OrderActor", "key").state.fields["amount"] == 99
+    assert store.load_one("OrderActor", "key").pending_batches == []
+    assert store.load_one("OrderActor", "key").state.fields["paid"]
+
+
+@pytest.mark.parametrize("recover,decisions", [
+    (True, [True]), (True, [False, True]),
+    (False, [True, True]), (False, [True, False]),
+])
+def test_approval_batch_survives_until_every_decision_is_handled(tmp_path, recover, decisions):
+    bundle = _approval_bundle(len(decisions))
+    bindings = _config(tmp_path)
+    store = JsonDirActorStateStore(tmp_path / "actors")
+    engine = AutoOrgLangGraphEngine(bundle, bindings, actor_store=store)
+    paused = engine.submit_external("corr", "Client", "OrderActor", "PayOrder",
+                                   {"order_id": "key", "amount_usd": 7}, envelope_id="input")
+    assert "__interrupt__" in paused
+    batch = store.load_one("OrderActor", "key").pending_batches[0]
+    if recover:
+        for _ in range(2):
+            engine.close()
+            engine = AutoOrgLangGraphEngine(bundle, bindings,
+                actor_store=JsonDirActorStateStore(tmp_path / "actors"))
+            assert engine.recover_pending_outboxes() == 0
+            assert len(store.load_one("OrderActor", "key").pending_batches) == 1
+    try:
+        for index, approved in enumerate(decisions):
+            result = engine.resume_approval("corr", {"approved": approved})
+            row = store.load_one("OrderActor", "key")
+            remaining = index < len(decisions) - 1
+            assert bool(row.pending_batches) == remaining
+            assert ("__interrupt__" in result) == remaining
+            envelope_id = batch["effects"][index]["approved_envelope"]["envelope_id"]
+            assert (envelope_id in row.state.processed_envelope_ids) == approved
+    finally:
+        engine.close()
+
+
+def test_unstash_survives_crash_with_original_envelope_and_correlation(tmp_path, monkeypatch):
+    bundle = _make_minimal_bundle()
+    actor = bundle["ir"]["actors"][0]
+    actor["handlers"][0]["body"] = [
+        {"$type": "stash_until", "condition": {"$type": "ident", "name": "paid"}},
+        deepcopy(actor["handlers"][0]["body"][-1]),
+    ]
+    actor["handlers"].append({"paramName": "wake", "msgType": "Wake", "allowedSources": ["Client"],
+                             "body": [{"$type": "assign", "targetField": "paid", "value": {"$type": "lit", "value": True}}]})
+    bundle["ir"]["messages"].append({"name": "Wake", "fields": [{"name": "order_id", "type": {"name": "Id"}}]})
+    bundle = _seal(bundle)
+    store = JsonDirActorStateStore(tmp_path / "actors")
+    engine = AutoOrgLangGraphEngine(bundle, _config(tmp_path), actor_store=store)
+    engine.submit_external("stashed-corr", "Client", "OrderActor", "PayOrder",
+                           {"order_id": "key", "amount_usd": 3}, envelope_id="stashed-id")
+    def fail(*args, **kwargs):
+        raise RuntimeError("crash before replay")
+    monkeypatch.setattr(engine, "_flush_batch", fail)
+    with pytest.raises(RuntimeError, match="crash before replay"):
+        engine.submit_external("wake-corr", "Client", "OrderActor", "Wake", {"order_id": "key"}, envelope_id="wake-id")
+    row = store.load_one("OrderActor", "key")
+    assert row.state.stashed_envelopes == []
+    assert row.pending_batches[0]["effects"] == []
+    assert row.pending_batches[0]["replay_envelopes"][0]["envelope_id"] == "stashed-id"
+    restarted = AutoOrgLangGraphEngine(bundle, _config(tmp_path), actor_store=JsonDirActorStateStore(tmp_path / "actors"))
+    assert restarted.recover_pending_outboxes() == 1
+    assert restarted.external_outputs[0]["correlation_id"] == "stashed-corr"
+    assert "stashed-id" in restarted.actor_store.load_one("OrderActor", "key").state.processed_envelope_ids
+    assert restarted.actor_store.load_one("OrderActor", "key").pending_batches == []
+
+
+def test_local_postcommit_tool_can_reenter_actor_on_another_thread(tmp_path):
+    bundle = _make_minimal_bundle()
+    actor = bundle["ir"]["actors"][0]
+    actor["handlers"].append({"paramName": "ping", "msgType": "Ping", "allowedSources": ["Client"],
+                             "body": [{"$type": "assign", "targetField": "amount", "value": {"$type": "lit", "value": 99}}]})
+    bundle["ir"]["messages"].append({"name": "Ping", "fields": [{"name": "order_id", "type": {"name": "Id"}}]})
+    errors = []
+    engine = None
+    def callback(*args):
+        def reenter():
+            try:
+                engine.submit_external("callback", "Client", "OrderActor", "Ping", {"order_id": "key"}, envelope_id="callback")
+            except BaseException as error:
+                errors.append(error)
+        thread = threading.Thread(target=reenter, daemon=True)
+        thread.start()
+        thread.join(3)
+        assert not thread.is_alive(), "Postcommit delivery still holds source actor lock"
+        assert not errors
+    engine = AutoOrgLangGraphEngine(_seal(bundle), _config(tmp_path), tools={"PayoutApi": callback})
+    engine.submit_external("first", "Client", "OrderActor", "PayOrder",
+                           {"order_id": "key", "amount_usd": 3}, envelope_id="first")
+    assert engine.actor_store.load_one("OrderActor", "key").state.fields["amount"] == 99
+    assert engine.actor_store.load_one("OrderActor", "key").pending_batches == []
+
+
+def test_remote_receiver_commit_only_returns_before_descendants_and_stale_scan_drains(tmp_path):
+    bundle = _receiver_bundle()
+    source = AutoOrgLangGraphEngine(bundle, _config(tmp_path))
+    calls = []
+    receiver = AutoOrgLangGraphEngine(bundle, _config(tmp_path), tools={"PayoutApi": lambda *args: calls.append(args)})
+    def forward(actor, key, envelope):
+        if actor != "Receiver":
+            return False
+        assert envelope["receiver_commit_only"]
+        receiver.submit_external(envelope["correlation_id"], envelope["sender"], envelope["target"],
+                                 envelope["msg_type"], envelope["payload"], envelope_id=envelope["envelope_id"],
+                                 receiver_commit_only=envelope["receiver_commit_only"])
+        assert receiver.actor_store.load_one(actor, key).pending_batches
+        assert calls == []
+        return True
+    source.cluster_actor_forwarder = forward
+    source.submit_external("corr", "Client", "OrderActor", "PayOrder", {"order_id": "key", "amount_usd": 3}, envelope_id="input")
+    assert source.actor_store.load_one("OrderActor", "key").pending_batches == []
+    assert receiver.recover_stale_distributed_outboxes(0) == 1
+    assert len(calls) == 1
+
+
+def test_wired_webhook_must_complete_before_source_ack(tmp_path, monkeypatch):
+    bundle = _make_minimal_bundle()
+    body = bundle["ir"]["actors"][0]["handlers"][0]["body"]
+    body[:] = [deepcopy(body[-1])]
+    engine = AutoOrgLangGraphEngine(_seal(bundle), _config(tmp_path))
+    dispatcher = WebhookEgressDispatcher("https://unused.invalid", engine=engine)
+    delivered = []
+    def fail(self, event):
+        assert engine.actor_store.load_one("OrderActor", "key").pending_batches
+        raise OSError("egress fault")
+    monkeypatch.setattr(WebhookEgressDispatcher, "__call__", fail)
+    with pytest.raises(OSError, match="egress fault"):
+        engine.submit_external("corr", "Client", "OrderActor", "PayOrder",
+                               {"order_id": "key", "amount_usd": 3}, envelope_id="input")
+    assert len(dispatcher.errors) == 1
+    assert engine.actor_store.load_one("OrderActor", "key").pending_batches
+    monkeypatch.setattr(WebhookEgressDispatcher, "__call__", lambda self, event: delivered.append(event))
+    assert engine.recover_pending_outboxes() == 1
+    assert len(delivered) == 1
+    assert engine.actor_store.load_one("OrderActor", "key").pending_batches == []

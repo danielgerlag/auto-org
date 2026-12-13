@@ -6,6 +6,36 @@ on:
   pull_request:
 
 jobs:
+  persistence-contracts:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install persistence contract dependencies
+        run: |
+          python -m pip install -e "src/python/autoorg-core[dev,postgres,azure,cosmos]" -e "src/langgraph[dev,sqlite,postgres,azure]"
+
+      - name: Verify provider harness failure detection
+        run: python -m unittest discover -s scripts -p 'test_verify_persistence.py' -v
+
+      - name: Run required PostgreSQL, pgvector and Azurite contracts
+        run: python scripts/verify_persistence.py --report-dir "$RUNNER_TEMP/persistence-results"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: persistence-contract-results
+          path: ${{ runner.temp }}/persistence-results
+          if-no-files-found: warn
+
   dotnet-and-tla:
     runs-on: ubuntu-latest
     steps:
@@ -28,6 +58,18 @@ jobs:
         run: |
           mkdir -p ~/.aorg/tools
           curl -fsSL https://github.com/tlaplus/tlaplus/releases/latest/download/tla2tools.jar -o ~/.aorg/tools/tla2tools.jar
+
+      - name: Verify persistence TLA+ models and required counterexamples
+        run: |
+          python -m unittest discover -s scripts -p 'test_verify_persistence_tla.py' -v
+          python scripts/verify_persistence_tla.py --report-dir "$RUNNER_TEMP/persistence-tla-results"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: persistence-tla-results
+          path: ${{ runner.temp }}/persistence-tla-results
+          if-no-files-found: warn
 
       - name: Build & test (.NET 10 + TLC proofs)
         run: |

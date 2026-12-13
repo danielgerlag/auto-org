@@ -272,16 +272,15 @@ public static class ApplianceHostBuilder
                 options.StaticPeers,
                 clusterSecret: clusterSecret);
 
-            engine.ClusterActorForwarder = async (actorName, key, env, forwardCt) =>
+            engine.ClusterActorForwarder = async (actorName, key, env, receiverCommitOnly, forwardCt) =>
             {
                 var ingress = currentIngressPod.Value ?? options.PodIp;
-                var (forwarded, _) = await router.RouteOrForwardAsync(actorName, key, env, ingress, forwardCt).ConfigureAwait(false);
+                var (forwarded, _) = await router.RouteOrForwardAsync(actorName, key, env, ingress, forwardCt, receiverCommitOnly: receiverCommitOnly).ConfigureAwait(false);
                 return forwarded;
             };
         }
 
-        // Autonomous background stale-outbox reaper when running against a distributed actor store (e.g. Postgres)
-        if (engine.ActorStore.IsDistributed)
+        if (engine.ActorStore.IsDistributed || rendezvousEnabled)
         {
             _ = Task.Run(async () =>
             {
@@ -498,7 +497,8 @@ public static class ApplianceHostBuilder
                 var payload = ServerJsonHelpers.ConvertPayload(obj["payload"]?.AsObject());
 
                 currentIngressPod.Value = ingress;
-                await engine.SubmitExternalAsync(corrId, sender, target, msgType, payload, envId, ctx.RequestAborted);
+                await engine.SubmitExternalAsync(corrId, sender, target, msgType, payload, envId, ctx.RequestAborted,
+                    receiverCommitOnly: obj["receiverCommitOnly"]?.GetValue<bool>() ?? false);
                 ctx.Response.Headers["X-AutoOrg-Executed-Pod"] = options.PodIp;
                 return Results.Json(new { ok = true, executedPod = options.PodIp, executedPodName = options.PodName });
             });

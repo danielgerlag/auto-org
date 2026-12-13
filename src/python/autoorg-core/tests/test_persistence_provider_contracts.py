@@ -1,0 +1,244 @@
+"""Provider-only contracts; AUTOORG_RUN_PERSISTENCE=1 makes configuration mandatory."""
+from concurrent.futures import ThreadPoolExecutor
+import os
+import threading
+import uuid
+
+import pytest
+
+from test_persistence_contracts import assert_actor_contract, assert_memory_queries, batch_for
+from autoorg_core.kernel import ActorInstanceState
+from autoorg_core.backends.postgres import (
+    PostgresActorStateStore, PostgresThreadStore, PostgresKvMemoryBackend,
+    PostgresPgVectorMemoryBackend, PostgresHashLogMemoryBackend,
+)
+from autoorg_core.backends.azure_storage import (
+    AzureBlobMemoryBackend, AzureTableActorStateStore, AzureTableMemoryBackend,
+)
+
+
+def configured(name):
+    value = os.environ.get(name)
+    if not value:
+        if os.environ.get("AUTOORG_RUN_PERSISTENCE") == "1":
+            pytest.fail(f"{name} must be configured when AUTOORG_RUN_PERSISTENCE=1")
+        pytest.skip(f"Provider not configured: {name}")
+    return value
+
+
+@pytest.fixture
+def postgres():
+    return configured("AUTOORG_PERSISTENCE_POSTGRES_DSN")
+
+
+@pytest.fixture
+def azure():
+    return configured("AUTOORG_PERSISTENCE_AZURE")
+
+
+def test_postgres_actor_current_record_append_ack_and_per_batch_age(postgres):
+    store = PostgresActorStateStore(postgres)
+    actor = "PersistenceContract_" + uuid.uuid4().hex
+    try:
+        assert_actor_contract(store, actor, "a/b")
+        batch = batch_for(actor, "a/b", "overlap")
+        start = threading.Barrier(3)
+        store.commit(actor, "a/b", ActorInstanceState({"count": 1}), batch)
+        def append():
+            start.wait()
+            PostgresActorStateStore(postgres).commit(actor, "a/b", ActorInstanceState({"count": 2}),
+                                                     batch_for(actor, "a/b", "new"))
+        def ack():
+            start.wait()
+            PostgresActorStateStore(postgres).acknowledge(actor, "a/b", batch["batch_id"])
+        with ThreadPoolExecutor(2) as pool:
+            futures = [pool.submit(append), pool.submit(ack)]
+            start.wait(timeout=10)
+            for future in futures:
+                future.result(timeout=15)
+        current = store.load_one(actor, "a/b")
+        assert current.state.fields == {"count": 2}
+        assert [b["input_envelope_id"] for b in current.pending_batches] == ["new"]
+    finally:
+        with store._psycopg.connect(postgres) as conn:
+            conn.execute("DELETE FROM autoorg_actors WHERE actor_name=%s", (actor,))
+
+
+def test_postgres_thread_lock_fresh_load_model_tool_save_and_failure_release(postgres):
+    first, second = PostgresThreadStore(postgres), PostgresThreadStore(postgres)
+    agent = "ThreadContract_" + uuid.uuid4().hex
+    entered, attempted, release = threading.Event(), threading.Event(), threading.Event()
+    observed = []
+    def turn_one():
+        with first.acquire_distributed_lock(agent, "key"):
+            assert first.load(agent, "key") is None
+            entered.set()
+            assert release.wait(5)
+            first.save(agent, "key", [{"role": "user", "content": "first"}])
+    def turn_two():
+        assert entered.wait(5)
+        attempted.set()
+        with second.acquire_distributed_lock(agent, "key"):
+            history = second.load(agent, "key")
+            observed.extend(history)
+            second.save(agent, "key", history + [{"role": "assistant", "content": "second"}])
+    try:
+        with ThreadPoolExecutor(2) as pool:
+            one, two = pool.submit(turn_one), pool.submit(turn_two)
+            assert attempted.wait(5)
+            assert not two.done()
+            release.set()
+            one.result(timeout=10)
+            two.result(timeout=10)
+        assert observed == [{"role": "user", "content": "first"}]
+        assert len(first.load(agent, "key")) == 2
+        with pytest.raises(RuntimeError, match="model fault"):
+            with first.acquire_distributed_lock(agent, "key"):
+                raise RuntimeError("model fault")
+        with ThreadPoolExecutor(1) as pool:
+            def after_fault():
+                with second.acquire_distributed_lock(agent, "key"):
+                    return second.load(agent, "key")
+            assert len(pool.submit(after_fault).result(timeout=5)) == 2
+    finally:
+        release.set()
+        first.delete(agent, "key")
+
+
+def test_postgres_memory_kv_vectors_curation_and_logs(postgres):
+    prefix = "MemoryContract_" + uuid.uuid4().hex
+    kv = PostgresKvMemoryBackend(prefix + "_kv", "Kv", postgres)
+    vectors = PostgresPgVectorMemoryBackend(prefix + "_vectors", postgres, dimensions=1536)
+    log = PostgresHashLogMemoryBackend(prefix + "_log", postgres)
+    try:
+        for store in (kv, vectors):
+            assert_memory_queries(store)
+            store.propose("quarantined", "author")
+            assert not any("quarantined" in entry for entry in store.read_all())
+            assert store.curate_staged() == 1
+            assert store.peek_staged() == []
+            assert store.curate_staged() == 0
+            store.propose("selective", "author")
+            store.propose("rejected", "author")
+            assert store.curate_staged_at_index(1, False) == 0
+            assert store.peek_staged() == [("author", "selective")]
+            assert store.curate_staged_at_index(0, True) == 1
+            store.propose("matching", "author")
+            assert store.curate_matching_staged("matching", "curator") == 1
+            assert store.peek_staged() == []
+        kv.write_or_append("first", "replacement", "author")
+        assert "replacement" in kv.query("first", 1)[0]
+        for value in ("old", "middle", "last"):
+            log.write_or_append(None, value, "author")
+        assert log.query("old", 2) == ["middle", "last"]
+        with pytest.raises(ValueError):
+            log.propose("not canonical", "author")
+        assert log.read_all() == ["old", "middle", "last"]
+        assert log.verify_hash_chain()
+        faulty = PostgresPgVectorMemoryBackend(prefix + "_faulty", postgres, embed_fn=lambda _: None, dimensions=11)
+        faulty.propose("retry me", "author")
+        with pytest.raises(ValueError):
+            faulty.curate_staged()
+        assert faulty.read_all() == []
+        assert faulty.peek_staged() == [("author", "retry me")]
+        rollback = PostgresPgVectorMemoryBackend(prefix + "_rollback", postgres, dimensions=11)
+        rollback.propose("first accepted", "author")
+        rollback.propose("fails", "author")
+        def sometimes_fail(text):
+            if text == "fails":
+                raise RuntimeError("embedding fault")
+            return [1.0] + [0.0]*10
+        rollback._embed_fn = sometimes_fail
+        with pytest.raises(RuntimeError, match="embedding fault"):
+            rollback.curate_staged()
+        assert rollback.read_all() == []
+        assert rollback.peek_staged() == [("author", "first accepted"), ("author", "fails")]
+    finally:
+        with kv._psycopg.connect(postgres) as conn:
+            for table in ("autoorg_memory_kv", "autoorg_memory_vectors", "autoorg_memory_staged", "autoorg_audit_log"):
+                conn.execute(f"DELETE FROM {table} WHERE store_name LIKE %s", (prefix + "%",))
+
+
+def test_azure_table_actor_conditional_append_ack(azure):
+    from azure.data.tables import TableServiceClient
+    table_name = "ActorContract" + uuid.uuid4().hex
+    store = AzureTableActorStateStore(azure, table_name)
+    try:
+        assert_actor_contract(store)
+        old = batch_for(input_id="overlap")
+        store.commit("Worker", "key", ActorInstanceState({"count": 1}), old)
+        start = threading.Barrier(3)
+        def append():
+            start.wait()
+            AzureTableActorStateStore(azure, table_name).commit(
+                "Worker", "key", ActorInstanceState({"count": 2}), batch_for(input_id="new"))
+        def ack():
+            start.wait()
+            AzureTableActorStateStore(azure, table_name).acknowledge("Worker", "key", old["batch_id"])
+        with ThreadPoolExecutor(2) as pool:
+            futures = [pool.submit(append), pool.submit(ack)]
+            start.wait(timeout=10)
+            for future in futures:
+                future.result(timeout=15)
+        current = store.load_one("Worker", "key")
+        assert current.state.fields == {"count": 2}
+        assert [b["input_envelope_id"] for b in current.pending_batches] == ["new"]
+    finally:
+        TableServiceClient.from_connection_string(azure).delete_table(table_name)
+
+
+def test_azure_blob_namespaces_quarantine_and_retry_safe_promotion(azure, monkeypatch):
+    from azure.storage.blob import BlobServiceClient
+    container_name = "persistence-" + uuid.uuid4().hex
+    first = AzureBlobMemoryBackend("a/b", "Kv", azure, container_name)
+    second = AzureBlobMemoryBackend("a_b", "Kv", azure, container_name)
+    try:
+        assert_memory_queries(first)
+        first.write_or_append("first", "replacement", "author")
+        assert len(first.read_all()) == 2
+        assert "replacement" in first.query("first", 1)[0]
+        second.write_or_append("key", "private", "other")
+        first.propose("promote me", "author")
+        second.propose("unrelated", "other")
+        assert not any("promote me" in entry for entry in first.read_all())
+        original = first._container.delete_blob
+        def fail(*args, **kwargs):
+            raise OSError("delete fault")
+        monkeypatch.setattr(first._container, "delete_blob", fail)
+        with pytest.raises(OSError, match="delete fault"):
+            first.curate_staged()
+        assert len(first.read_all()) == 3
+        monkeypatch.setattr(first._container, "delete_blob", original)
+        assert first.curate_staged() == 1
+        assert len(first.read_all()) == 3
+        assert first.peek_staged() == []
+        assert second.read_all() == ["key=private"]
+        assert second.peek_staged() == [("other", "unrelated")]
+        first.clear_staged()
+        assert second.peek_staged() == [("other", "unrelated")]
+    finally:
+        BlobServiceClient.from_connection_string(azure).delete_container(container_name)
+
+
+def test_azure_table_memory_retry_gap_and_kv_query(azure, monkeypatch):
+    from azure.data.tables import TableServiceClient
+    table_name = "MemoryContract" + uuid.uuid4().hex
+    store = AzureTableMemoryBackend("Store", "Kv", azure, table_name)
+    try:
+        assert_memory_queries(store)
+        store.write_or_append("first", "replacement", "author")
+        assert len(store.read_all()) == 2
+        assert "replacement" in store.query("first", 1)[0]
+        store.propose("promote me", "author")
+        original = store._table.delete_entity
+        def fail(*args, **kwargs):
+            raise OSError("delete fault")
+        monkeypatch.setattr(store._table, "delete_entity", fail)
+        with pytest.raises(OSError, match="delete fault"):
+            store.curate_staged()
+        monkeypatch.setattr(store._table, "delete_entity", original)
+        assert store.curate_staged() == 1
+        assert len(store.read_all()) == 3
+        assert store.peek_staged() == []
+    finally:
+        TableServiceClient.from_connection_string(azure).delete_table(table_name)

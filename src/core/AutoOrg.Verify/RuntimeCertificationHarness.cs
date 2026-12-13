@@ -676,28 +676,40 @@ public static class RuntimeCertificationHarness
     {
         var checks = new List<CertificationCheckResult>();
         var actorsDir = Path.Combine(tmpDir, "actors_recovery");
-        var gateDir = Path.Combine(actorsDir, "GateActor");
+        static string PathDigest(params string[] values)
+        {
+            using var stream = new MemoryStream();
+            foreach (var value in values)
+            {
+                var bytes = Encoding.UTF8.GetBytes(value);
+                var length = BitConverter.GetBytes(System.Net.IPAddress.HostToNetworkOrder(bytes.Length));
+                stream.Write(length);
+                stream.Write(bytes);
+            }
+            return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(stream.ToArray())).ToLowerInvariant();
+        }
+        var gateDir = Path.Combine(actorsDir, PathDigest("GateActor"));
         Directory.CreateDirectory(gateDir);
 
-        // Write a .NET-format PascalCase `.actor.json` file with a pending irreversible_tool outbox item
-        var actorFile = Path.Combine(gateDir, "REC-1.actor.json");
+        // Recovery consumes the shared versioned wire format, not a runtime-specific snapshot.
+        var actorFile = Path.Combine(gateDir, PathDigest("GateActor", "REC-1") + ".actor.json");
         File.WriteAllText(actorFile, """
             {
-              "ActorName": "GateActor",
-              "Key": "REC-1",
-              "CorrelationId": "REC-1",
-              "Fields": { "ready": true, "done": true, "settled_amount": 250, "approvals": [] },
-              "ProcessedEnvelopeIds": ["env-precrash-1"],
-              "StashedEnvelopes": [],
-              "PendingOutbox": [
-                {
-                  "Kind": "irreversible_tool",
-                  "IdempotencyKey": "tck-idem-rec-1",
-                  "TargetOrTool": "LedgerApi",
-                  "OpOrDetail": "commit_work",
-                  "Args": { "req_id": "REC-1", "amount": 250 }
-                }
-              ]
+              "schema_version": 1, "actor_name": "GateActor", "key": "REC-1",
+              "state": {
+                "fields": { "ready": true, "done": true, "settled_amount": 250, "approvals": [] },
+                "set_fields": ["approvals"], "processed_ids": ["env-precrash-1"], "stashed_envelopes": []
+              },
+              "pending_batches": [{
+                "batch_id": "batch-recovery", "input_envelope_id": "env-precrash-1", "correlation_id": "REC-1",
+                "created_at_utc": "2026-01-01T00:00:00Z", "law_sha256": "recovery-law",
+                "memory_groups": [], "approval_fields": {"ready": true, "done": true, "settled_amount": 250, "approvals": []},
+                "effects": [{
+                  "effect_id": "effect-recovery", "kind": "invoke_tool",
+                  "idempotency_key": "tck-idem-rec-1", "tool_name": "LedgerApi", "op_name": "commit_work",
+                  "args": { "req_id": "REC-1", "amount": 250 }
+                }], "replay_envelopes": []
+              }]
             }
             """);
 
@@ -722,7 +734,7 @@ public static class RuntimeCertificationHarness
             && c?["idempotencyKey"]?.GetValue<string>() == "tck-idem-rec-1");
         int remaining = r.Result?["remainingPendingOutboxCount"]?.GetValue<int>() ?? -1;
 
-        checks.Add(new("4.1", "Recovers cross-runtime PascalCase .actor.json and flushes pending outbox", r.Ok && recovered == 1 && matchCall,
+        checks.Add(new("4.1", "Recovers cross-runtime versioned .actor.json and flushes pending batches", r.Ok && recovered == 1 && matchCall,
             r.Ok ? $"recovered={recovered}, matchCall={matchCall}" : $"{r.ErrorMessage}"));
         checks.Add(new("4.2", "Clears pending outbox after durable recovery", r.Ok && remaining == 0,
             $"remainingPendingOutboxCount={remaining}"));
@@ -749,21 +761,7 @@ public static class RuntimeCertificationHarness
         }, ct);
 
         bool proposeQuarantined = r.Ok && (r.Result?["proposeQuarantined"]?.GetValue<bool>() ?? false);
-        var sidecarPath = memFile + ".staged.json";
-        bool sidecarJsonValid = false;
-        if (File.Exists(sidecarPath))
-        {
-            try
-            {
-                var arr = JsonNode.Parse(File.ReadAllText(sidecarPath))?.AsArray();
-                sidecarJsonValid = arr is { Count: 1 }
-                    && arr[0]?["Entry"]?.GetValue<string>() == "prop-b";
-            }
-            catch { sidecarJsonValid = false; }
-        }
-        bool sidecarPersisted = r.Ok
-            && (r.Result?["sidecarVerified"]?.GetValue<bool>() ?? false)
-            && sidecarJsonValid;
+        bool quarantinePersisted = r.Ok && (r.Result?["quarantineVerified"]?.GetValue<bool>() ?? false);
         bool selectiveCurateOk = r.Ok && (r.Result?["selectiveCurateOk"]?.GetValue<bool>() ?? false);
         bool aclDenied = r.Ok && (r.Result?["unauthorizedWriteDenied"]?.GetValue<bool>() ?? false);
         bool privateIsolated = r.Ok && (r.Result?["privateMemoryIsolated"]?.GetValue<bool>() ?? false);
@@ -772,7 +770,7 @@ public static class RuntimeCertificationHarness
         checks.Add(new("5.2", "Selective per-entry curation promotes one item and keeps remaining proposals", selectiveCurateOk, $"{r.Result}"));
         checks.Add(new("5.3", "Denies unauthorized memory write/curate grants", aclDenied, $"{r.Result}"));
         checks.Add(new("5.4", "Isolates private_memory from cross-agent reads", privateIsolated, $"{r.Result}"));
-        checks.Add(new("5.5", "Persists cross-runtime .staged.json quarantine sidecar", sidecarPersisted, $"sidecarVerified={sidecarPersisted}"));
+        checks.Add(new("5.5", "Reopening a backend retains durable quarantine", quarantinePersisted, $"quarantineVerified={quarantinePersisted}"));
 
         return new(5, "memory-curation", "Scoped Memory ACLs, Quarantine & Private Isolation", checks.All(c => c.Passed), checks);
     }

@@ -1,0 +1,479 @@
+"""Offline behavioral contracts shared with real persistence adapters."""
+from copy import deepcopy
+from datetime import datetime, timedelta, timezone
+import hashlib
+import json
+from pathlib import Path
+import threading
+import sys
+
+import pytest
+
+from autoorg_core.actor_store import (
+    InMemoryActorStateStore, JsonDirActorStateStore, SqliteActorStateStore,
+    _deserialize_entry, materialize_batch, serialize_actor_entry,
+)
+from autoorg_core.kernel import ActorInstanceState, OrgEnvelope
+from autoorg_core.memory_backends import (
+    InMemoryStoreBackend, JsonFileKvMemoryBackend, ContentAddressedArtifactBackend,
+    FoundrySemanticMemoryBackend, HashChainedJsonlLogBackend,
+)
+from autoorg_core.thread_store import InMemoryThreadStore, JsonDirThreadStore
+from autoorg_core.backends.postgres import _deterministic_local_vector
+
+
+def batch_for(actor="Worker", key="key", input_id="input", correlation="original"):
+    env = OrgEnvelope(input_id, correlation, "Caller", actor, "Start", {"key": key})
+    state = ActorInstanceState({"count": 1, "labels": {"ready"}, "notes": ["ordinary"], "nested": {"value": [1]}})
+    return materialize_batch("Org", actor, key, env, state,
+                             [{"kind": "emit", "target": "External", "msg_type": "Ready", "payload": {"key": key}}],
+                             [], "a" * 64, ["Shared"], "key")
+
+
+def assert_actor_contract(store, actor="Worker", key="key"):
+    first, second, third = (batch_for(actor, key, f"input-{i}", f"corr-{i}") for i in range(3))
+    first["created_at_utc"] = (datetime.now(timezone.utc) - timedelta(minutes=2)).isoformat()
+    original = ActorInstanceState({"count": 1, "nested": {"values": [1]}, "labels": {"x"}, "notes": ["array"]},
+                                 {"seen"}, [OrgEnvelope("stash", "stash-corr", "Caller", actor, "Wait", {"v": [2]})])
+    store.commit(actor, key, original, first)
+    original.fields["nested"]["values"].append(999)
+    original.stashed_envelopes[0].payload["v"].append(999)
+    first["effects"][0]["envelope"]["payload"]["key"] = "mutated"
+    loaded = store.load_one(actor, key)
+    assert loaded.state.fields["nested"]["values"] == [1]
+    assert loaded.state.fields["labels"] == {"x"}
+    assert loaded.state.fields["notes"] == ["array"]
+    assert loaded.state.stashed_envelopes[0].payload["v"] == [2]
+    loaded.pending_batches[0]["effects"][0]["envelope"]["payload"]["key"] = "detached"
+    assert store.load_one(actor, key).pending_batches[0]["effects"][0]["envelope"]["payload"]["key"] == key
+    store.commit(actor, key, ActorInstanceState({"count": 2}), second)
+    stale = store.load_stale_pending_outboxes(30)
+    own = next(e for e in stale if (e.actor_name, e.key) == (actor, key))
+    assert [b["batch_id"] for b in own.pending_batches] == [first["batch_id"]]
+    between = store.load_one(actor, key)
+    store.acknowledge(actor, key, first["batch_id"])
+    between.state.fields["count"] = 3
+    store.commit(actor, key, between.state, third)
+    store.save_state(actor, key, ActorInstanceState({"count": 4}))
+    current = store.load_one(actor, key)
+    assert current.state.fields == {"count": 4}
+    assert [b["batch_id"] for b in current.pending_batches] == [second["batch_id"], third["batch_id"]]
+    for batch in (third, first, third, second, second):
+        store.acknowledge(actor, key, batch["batch_id"])
+    current = store.load_one(actor, key)
+    assert current.pending_batches == []
+    assert current.state.fields == {"count": 4}
+
+
+@pytest.fixture(params=["memory", "json", "sqlite"])
+def actor_store(request, tmp_path):
+    if request.param == "memory":
+        return InMemoryActorStateStore()
+    if request.param == "json":
+        return JsonDirActorStateStore(tmp_path / "actors")
+    return SqliteActorStateStore(tmp_path / "actors.db")
+
+
+def test_actor_atomic_batches_and_current_record_ack(actor_store):
+    assert_actor_contract(actor_store)
+
+
+def test_actor_overlapping_append_ack_and_state_only_save(actor_store):
+    old = batch_for(input_id="old")
+    actor_store.commit("Worker", "key", ActorInstanceState({"count": 0}), old)
+    start = threading.Barrier(3)
+    errors = []
+    def append():
+        try:
+            start.wait()
+            actor_store.commit("Worker", "key", ActorInstanceState({"count": 1}), batch_for(input_id="new"))
+        except BaseException as error:
+            errors.append(error)
+    def ack():
+        try:
+            start.wait()
+            actor_store.acknowledge("Worker", "key", old["batch_id"])
+        except BaseException as error:
+            errors.append(error)
+    threads = [threading.Thread(target=append), threading.Thread(target=ack)]
+    for thread in threads:
+        thread.start()
+    start.wait()
+    for thread in threads:
+        thread.join(5)
+        assert not thread.is_alive()
+    assert not errors
+    current = actor_store.load_one("Worker", "key")
+    assert current.state.fields == {"count": 1}
+    assert [b["input_envelope_id"] for b in current.pending_batches] == ["new"]
+
+
+def test_json_actor_hashed_identity_and_shared_instance_mutations(tmp_path):
+    first, second = JsonDirActorStateStore(tmp_path / "actors"), JsonDirActorStateStore(tmp_path / "actors")
+    for actor, key in [("a/b", "k/x"), ("a_b", "k/x"), ("a/b", "k_x"), ("..", "../escape")]:
+        first.commit(actor, key, ActorInstanceState({"actor": actor, "key": key}), batch_for(actor, key))
+    assert len(first.load_all()) == 4
+    second.acknowledge("a/b", "k/x", batch_for("a/b", "k/x")["batch_id"])
+    first.save_state("a/b", "k/x", ActorInstanceState({"updated": True}))
+    assert second.load_one("a/b", "k/x").pending_batches == []
+    assert second.load_one("a_b", "k/x").pending_batches
+    assert all(p.is_relative_to(tmp_path) for p in tmp_path.rglob("*.actor.json"))
+
+
+def test_shared_actor_codec_fixture_and_strict_unknown_work():
+    fixture = Path(__file__).resolve().parents[4] / "tests/fixtures/persistence/actor-v1.json"
+    raw = json.loads(fixture.read_text())
+    entry = _deserialize_entry(raw)
+    assert entry.state.fields["labels"] == {"checked", "ready"}
+    assert entry.state.fields["notes"] == ["plain", "array"]
+    assert isinstance(entry.state.fields["metadata"]["__set__"], list)
+    assert entry.state.fields["record_count"] == 9223372036854775806
+    assert serialize_actor_entry(entry) == raw
+    invalid = deepcopy(raw)
+    invalid["pending_batches"][0]["effects"][0]["kind"] = "unknown"
+    with pytest.raises(ValueError, match="Unknown actor effect"):
+        _deserialize_entry(invalid)
+    invalid = deepcopy(raw)
+    invalid["schema_version"] = 2
+    with pytest.raises(ValueError, match="schema_version"):
+        _deserialize_entry(invalid)
+
+
+def test_materialized_identity_ordinals_and_replay_context():
+    env = OrgEnvelope("in:東京", "original", "Caller", "Worker", "Start", {})
+    replay = OrgEnvelope("stashed-id", "old-correlation", "OldCaller", "Worker", "Wait", {"v": [1]})
+    state = ActorInstanceState({"count": 1, "labels": {"x"}})
+    emit = {"kind": "emit", "target": "External", "msg_type": "Ready", "payload": {"v": 1}}
+    outbox = [emit, emit, {"kind": "request_approval", "role": "Reviewer", "bound_hash": "hash"}]
+    batch = materialize_batch("Org", "Worker", "a/b", env, state, outbox, [replay], "a"*64, ["Shared"], "key")
+    again = materialize_batch("Org", "Worker", "a/b", env, state, outbox, [replay], "a"*64, ["Shared"], "key")
+    assert batch["effects"] == again["effects"]
+    ids = [item["effect_id"] for item in batch["effects"]]
+    assert len(set(ids)) == 3
+    assert batch["effects"][0]["envelope"]["envelope_id"] != batch["effects"][1]["envelope"]["envelope_id"]
+    parts = ["autoorg.batch.v1", "Org", "Worker", "a/b", "in:東京"]
+    wire = b"".join(len(p.encode()).to_bytes(4, "big") + p.encode() for p in parts)
+    assert batch["batch_id"] == "batch_" + hashlib.sha256(wire).hexdigest()
+    state.fields["count"] = 9
+    replay.payload["v"].append(9)
+    assert batch["approval_fields"] == {"count": 1, "labels": ["x"]}
+    assert batch["replay_envelopes"][0]["correlation_id"] == "old-correlation"
+    assert batch["replay_envelopes"][0]["payload"]["v"] == [1]
+    assert materialize_batch("Org", "Worker", "a/b", env, state, [], [replay], "a"*64, [], "key") is not None
+
+
+def assert_memory_queries(store):
+    store.write_or_append("first", "unrelated text", "author")
+    store.write_or_append("second", "billing invoice", "author")
+    assert len(store.query("", 1)) == 1
+    assert "billing invoice" in store.query("invoice", 9)[0]
+    assert store.query("invoice", 0) == []
+    assert store.query("", -1) == []
+
+
+@pytest.fixture(params=["memory", "json", "artifact", "semantic"])
+def memory_store(request, tmp_path):
+    if request.param == "memory":
+        return InMemoryStoreBackend("Store", "Kv")
+    if request.param == "json":
+        return JsonFileKvMemoryBackend("Store", tmp_path / "kv.json")
+    if request.param == "artifact":
+        return ContentAddressedArtifactBackend("Store", tmp_path / "artifacts")
+    return FoundrySemanticMemoryBackend("Store", tmp_path / "semantic.json")
+
+
+def test_memory_query_bounds_and_rank_before_truncation(memory_store):
+    assert_memory_queries(memory_store)
+
+
+@pytest.mark.parametrize("kind", ["Kv", "Artifact", "Semantic"])
+def test_local_memory_shared_wire_format_retains_quarantine(tmp_path, kind):
+    fixture = Path(__file__).resolve().parents[4] / "tests/fixtures/persistence/memory-v1.json"
+    path = tmp_path / ("index.json" if kind == "Artifact" else "memory.json")
+    path.write_text(json.dumps(json.loads(fixture.read_text())[kind]))
+    def open_store():
+        if kind == "Kv":
+            return JsonFileKvMemoryBackend("Store", path)
+        if kind == "Artifact":
+            return ContentAddressedArtifactBackend("Store", tmp_path)
+        return FoundrySemanticMemoryBackend("Store", path)
+    store = open_store()
+    assert store.read_all() == []
+    assert store.peek_staged() == [("writer", "promote"), ("writer", "discard")]
+    assert store.curate_staged_at_index(0, True) == 1
+    store.propose("new", "writer")
+    if kind == "Semantic":
+        assert json.loads(path.read_text())["Staged"][0]["Id"] == "proposal-2"
+    reopened = open_store()
+    assert len(reopened.read_all()) == 1
+    assert "promote" in reopened.read_all()[0]
+    assert reopened.peek_staged() == [("writer", "discard"), ("writer", "new")]
+    assert reopened.curate_staged_at_index(0, False) == 0
+    assert open_store().peek_staged() == [("writer", "new")]
+
+
+def test_curation_filter_failure_retains_failed_and_unprocessed(memory_store):
+    for entry in ["one", "failed", "later"]:
+        memory_store.propose(entry, "author")
+    def predicate(entry):
+        if entry == "failed":
+            raise RuntimeError("filter fault")
+        return True
+    with pytest.raises(RuntimeError, match="filter fault"):
+        memory_store.curate_staged(predicate)
+    assert memory_store.peek_staged() == [("author", "failed"), ("author", "later")]
+    assert any("one" in item for item in memory_store.read_all())
+    assert memory_store.curate_staged(lambda entry: False) == 0
+    assert memory_store.peek_staged() == []
+
+
+def test_curation_write_fault_retains_proposals(tmp_path, monkeypatch):
+    store = JsonFileKvMemoryBackend("Store", tmp_path / "store.json")
+    store.propose("one", "author")
+    store.propose("later", "author")
+    original = store._add_canonical
+    def fail(*args):
+        raise OSError("write fault")
+    monkeypatch.setattr(store, "_add_canonical", fail)
+    with pytest.raises(OSError, match="write fault"):
+        store.curate_staged()
+    assert len(store.peek_staged()) == 2
+    monkeypatch.setattr(store, "_add_canonical", original)
+    assert store.curate_staged() == 2
+
+
+@pytest.mark.parametrize("kind", ["json", "artifact"])
+def test_curation_atomic_replace_failure_retains_both_sides(tmp_path, monkeypatch, kind):
+    store = (JsonFileKvMemoryBackend("Store", tmp_path / "store.json") if kind == "json"
+             else ContentAddressedArtifactBackend("Store", tmp_path / "artifacts"))
+    store.propose("one", "author")
+    import autoorg_core.memory_backends as module
+    original = module._atomic_write_text
+    path = store.file_path if kind == "json" else store.index_path
+    def fail(target, content):
+        if target == path:
+            raise OSError("replace fault")
+        original(target, content)
+    monkeypatch.setattr(module, "_atomic_write_text", fail)
+    with pytest.raises(OSError, match="replace fault"):
+        store.curate_staged()
+    assert store.read_all() == []
+    assert store.peek_staged() == [("author", "one")]
+    monkeypatch.setattr(module, "_atomic_write_text", original)
+    assert store.curate_staged() == 1
+    assert len(store.read_all()) == 1
+
+
+def test_kv_overwrites_explicit_key_and_exact_key_wins(tmp_path):
+    for store in (InMemoryStoreBackend("Store", "Kv"), JsonFileKvMemoryBackend("Store", tmp_path / "kv.json")):
+        store.write_or_append("id", "old", "author")
+        store.write_or_append("other", "id id id", "author")
+        store.write_or_append("id", "replacement", "author")
+        assert len(store.read_all()) == 2
+        assert "replacement" in store.query("id", 1)[0]
+        store.write_or_append("id: nested", "punctuated", "author")
+        store.write_or_append("id", "still separate", "author")
+        assert len(store.read_all()) == 3
+        assert "punctuated" in store.query("id: nested", 1)[0]
+
+
+def test_hash_log_latest_chronological_and_no_proposals(tmp_path):
+    store = HashChainedJsonlLogBackend("Audit", tmp_path / "audit.jsonl")
+    for content in ("old invoice", "middle", "latest"):
+        store.write_or_append(None, content, "author")
+    assert [item.split("] ", 1)[1] for item in store.query("invoice", 2)] == ["middle", "latest"]
+    with pytest.raises(ValueError, match="Append-only"):
+        store.propose("quarantined", "author")
+    assert len(store.read_all()) == 3
+    assert store.query("", 0) == []
+    assert store.verify_hash_chain()
+
+
+@pytest.mark.parametrize("result", [None, [], [float("nan")], [float("inf")], [1, 2, 3], [0, 0]])
+def test_configured_embedding_invalid_vector_fails_before_persistence(tmp_path, result):
+    store = FoundrySemanticMemoryBackend("Store", tmp_path / "semantic.json", lambda _: result, dimensions=2)
+    store.propose("one", "author")
+    with pytest.raises(ValueError, match="embedding provider"):
+        store.curate_staged()
+    assert store.read_all() == []
+    assert store.peek_staged() == [("author", "one")]
+
+
+def test_configured_embedding_exception_never_becomes_offline_fallback(tmp_path):
+    def fail(_):
+        raise RuntimeError("provider unavailable")
+    store = FoundrySemanticMemoryBackend("Store", tmp_path / "semantic.json", fail)
+    with pytest.raises(RuntimeError, match="provider unavailable"):
+        store.write_or_append(None, "one", "author")
+    assert not store.file_path.exists()
+    offline = FoundrySemanticMemoryBackend("Offline", tmp_path / "offline.json")
+    assert_memory_queries(offline)
+
+
+def test_offline_pgvector_token_boundaries_endianness_and_empty_input():
+    vector = _deterministic_local_vector("INVOICE_ID invoice_id other", 11)
+    expected = [0.0]*11
+    for token in ("invoice_id", "invoice_id", "other"):
+        expected[int.from_bytes(hashlib.sha256(token.encode()).digest()[:4], "little") % 11] += 1
+    norm = sum(x*x for x in expected)**0.5
+    assert vector == pytest.approx([x/norm for x in expected])
+    assert _deterministic_local_vector("!?", 3) == [1, 0, 0]
+
+
+def test_thread_nested_history_is_detached_and_hashed_names(tmp_path):
+    store = InMemoryThreadStore()
+    history = [{"role": "assistant", "tool_calls": [{"function": {"arguments": {"values": [1]}}}]}]
+    store.save("Agent", "key", history)
+    history[0]["tool_calls"][0]["function"]["arguments"]["values"].append(2)
+    loaded = store.load("Agent", "key")
+    loaded[0]["tool_calls"][0]["function"]["arguments"]["values"].append(3)
+    assert store.load("Agent", "key")[0]["tool_calls"][0]["function"]["arguments"]["values"] == [1]
+    files = JsonDirThreadStore(tmp_path / "threads")
+    files.save("a/b", "key", [{"role": "user", "content": "first"}])
+    files.save("a_b", "key", [{"role": "user", "content": "second"}])
+    assert files.load("a/b", "key")[0]["content"] == "first"
+    assert files.load("a_b", "key")[0]["content"] == "second"
+    store.save("a::b", "c", [{"content": "one"}])
+    store.save("a", "b::c", [{"content": "two"}])
+    assert store.load("a::b", "c")[0]["content"] == "one"
+
+
+def test_cloud_expected_exists_and_not_found_only(monkeypatch):
+    pytest.importorskip("azure.storage.blob")
+    from azure.core.exceptions import ResourceExistsError, ResourceNotFoundError
+    from azure.storage.blob import BlobServiceClient
+    from autoorg_core.backends.azure_storage import AzureBlobMemoryBackend, AzureTableThreadStore
+    from types import SimpleNamespace
+    class Container:
+        error = OSError("authentication or transport fault")
+        def create_container(self):
+            raise self.error
+    container = Container()
+    monkeypatch.setattr(BlobServiceClient, "from_connection_string",
+                        lambda _: SimpleNamespace(get_container_client=lambda _: container))
+    with pytest.raises(OSError, match="authentication"):
+        AzureBlobMemoryBackend("Store", "Artifact", "unused", "container")
+    container.error = ResourceExistsError("already exists")
+    AzureBlobMemoryBackend("Store", "Artifact", "unused", "container")
+    class Table:
+        error = OSError("authorization fault")
+        def delete_entity(self, *args):
+            raise self.error
+    store = AzureTableThreadStore.__new__(AzureTableThreadStore)
+    store._table = Table()
+    with pytest.raises(OSError, match="authorization"):
+        store.delete("Agent", "key")
+    store._table.error = ResourceNotFoundError("missing")
+    store.delete("Agent", "key")
+
+
+def test_cosmos_thread_delete_propagates_unexpected_failures():
+    pytest.importorskip("azure.cosmos")
+    from azure.cosmos.exceptions import CosmosResourceNotFoundError
+    from autoorg_core.backends.cosmos import CosmosThreadStore
+    class Container:
+        error = OSError("transport fault")
+        def delete_item(self, **kwargs):
+            raise self.error
+    store = CosmosThreadStore.__new__(CosmosThreadStore)
+    store._container = Container()
+    with pytest.raises(OSError, match="transport"):
+        store.delete("Agent", "key")
+    store._container.error = CosmosResourceNotFoundError(message="missing", status_code=404)
+    store.delete("Agent", "key")
+
+
+def test_table_conditional_ack_reloads_current_record_on_conflict():
+    pytest.importorskip("azure.data.tables")
+    from azure.core.exceptions import ResourceModifiedError
+    from autoorg_core.backends.azure_storage import AzureTableActorStateStore
+    first, second = batch_for(input_id="first"), batch_for(input_id="second")
+    old = serialize_actor_entry(_deserialize_entry({
+        "schema_version": 1, "actor_name": "Worker", "key": "key",
+        "state": {"fields": {"count": 1}, "set_fields": [], "processed_ids": [], "stashed_envelopes": []},
+        "pending_batches": [first],
+    }))
+    newer = deepcopy(old)
+    newer["state"]["fields"]["count"] = 2
+    newer["pending_batches"].append(second)
+    class Entity(dict):
+        metadata = {"etag": "etag"}
+    class Table:
+        raw = old
+        conflicted = False
+        def get_entity(self, *args):
+            return Entity(PayloadJson=json.dumps(self.raw))
+        def update_entity(self, entity, **kwargs):
+            if not self.conflicted:
+                self.conflicted = True
+                self.raw = newer
+                raise ResourceModifiedError("concurrent commit")
+            self.raw = json.loads(entity["PayloadJson"])
+    store = AzureTableActorStateStore.__new__(AzureTableActorStateStore)
+    store._table = Table()
+    store.acknowledge("Worker", "key", first["batch_id"])
+    entry = _deserialize_entry(store._table.raw)
+    assert entry.state.fields == {"count": 2}
+    assert [b["batch_id"] for b in entry.pending_batches] == [second["batch_id"]]
+
+
+def test_cosmos_conditional_ack_reloads_current_record_on_conflict():
+    pytest.importorskip("azure.cosmos")
+    from azure.cosmos.exceptions import CosmosAccessConditionFailedError
+    from autoorg_core.backends.cosmos import CosmosActorStateStore
+    from autoorg_core.actor_store import PersistedActorEntry
+    first, second = batch_for(input_id="first"), batch_for(input_id="second")
+    old = serialize_actor_entry(PersistedActorEntry("Worker", "key", ActorInstanceState({"count": 1}), [first]))
+    newer = serialize_actor_entry(PersistedActorEntry("Worker", "key", ActorInstanceState({"count": 2}), [first, second]))
+    class Container:
+        raw = old
+        conflicted = False
+        def read_item(self, **kwargs):
+            return {"id": "key", "pk": "Worker", "payloadJson": json.dumps(self.raw), "_etag": "etag"}
+        def replace_item(self, old, doc, **kwargs):
+            if not self.conflicted:
+                self.conflicted = True
+                self.raw = newer
+                raise CosmosAccessConditionFailedError(message="concurrent commit", status_code=412)
+            self.raw = json.loads(doc["payloadJson"])
+    store = CosmosActorStateStore.__new__(CosmosActorStateStore)
+    store._container = Container()
+    store.acknowledge("Worker", "key", first["batch_id"])
+    entry = _deserialize_entry(store._container.raw)
+    assert entry.state.fields == {"count": 2}
+    assert [b["batch_id"] for b in entry.pending_batches] == [second["batch_id"]]
+
+
+def test_graph_promotion_retry_reuses_operation_and_original_payload(tmp_path, monkeypatch):
+    from autoorg_core.memory_graph_backend import GitMemoryGraphBackend
+    import autoorg_core.memory_graph_backend as module
+    root = tmp_path / "graph"
+    store = GitMemoryGraphBackend("Store", root, python_exe=sys.executable, script_path="unused")
+    store.propose("a durable claim", "author")
+    operations = {}
+    calls = []
+    def cli(args, payload=None):
+        operation = args[args.index("--operation")+1]
+        if operation in operations:
+            assert operations[operation] == payload
+        operations[operation] = deepcopy(payload)
+        calls.append(operation)
+        return {"state": "committed", "receipt": {"node_ids": [operation]}, "commit": "a"*40}
+    monkeypatch.setattr(store, "_ensure_initialized_locked", lambda: None)
+    monkeypatch.setattr(store, "_run_cli", cli)
+    save = module._save_staged_sidecar
+    def fail(*args):
+        raise OSError("delete fault")
+    monkeypatch.setattr(module, "_save_staged_sidecar", fail)
+    with pytest.raises(OSError, match="delete fault"):
+        store.curate_staged()
+    monkeypatch.setattr(module, "_save_staged_sidecar", save)
+    restarted = GitMemoryGraphBackend("Store", root, python_exe=sys.executable, script_path="unused")
+    monkeypatch.setattr(restarted, "_ensure_initialized_locked", lambda: None)
+    monkeypatch.setattr(restarted, "_run_cli", cli)
+    assert restarted.curate_staged() == 1
+    assert restarted.peek_staged() == []
+    assert len(operations) == 1
+    assert len(calls) == 2
+    assert calls[0] == calls[1]
+    assert restarted.query("", -1) == []

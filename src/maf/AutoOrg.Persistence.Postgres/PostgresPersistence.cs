@@ -1,7 +1,9 @@
 using System.Globalization;
+using System.Buffers.Binary;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using AutoOrg.Core;
 using AutoOrg.Runtime.Foundry;
 using Npgsql;
@@ -61,6 +63,7 @@ public sealed class PostgresKvMemoryBackend : IMemoryStoreBackend
     public string StoreName { get; }
     public MemoryKind Kind { get; }
     public string BackendDescription => $"postgres_kv ({StoreName})";
+    public string Capabilities => "durable PostgreSQL; quarantined proposals; atomic transactional curation";
 
     public PostgresKvMemoryBackend(string storeName, MemoryKind kind, string connectionString)
     {
@@ -109,10 +112,18 @@ public sealed class PostgresKvMemoryBackend : IMemoryStoreBackend
     }
 
     public IReadOnlyList<string> Query(string queryText, int topK = 5)
-        => ReadAll()
-            .OrderByDescending(c => queryText.Split(' ', StringSplitOptions.RemoveEmptyEntries).Count(t => c.Contains(t, StringComparison.OrdinalIgnoreCase)))
-            .Take(topK)
-            .ToList();
+    {
+        if (topK <= 0) return [];
+        if (Kind == MemoryKind.Kv)
+        {
+            using var conn = new NpgsqlConnection(_connStr);
+            conn.Open();
+            using var cmd = new NpgsqlCommand("SELECT content FROM autoorg_memory_kv WHERE store_name=@s AND entry_key=@k", conn);
+            cmd.Parameters.AddWithValue("s", StoreName); cmd.Parameters.AddWithValue("k", queryText.Trim());
+            if (cmd.ExecuteScalar() is string content) return [$"{queryText.Trim()}={content}"];
+        }
+        return ReadAll().OrderByDescending(c => LexicalSimilarity.Score(queryText, c)).Take(topK).ToList();
+    }
 
     public void WriteOrAppend(string? key, string content, string author)
     {
@@ -176,18 +187,39 @@ public sealed class PostgresKvMemoryBackend : IMemoryStoreBackend
         int promoted = 0;
         foreach (var (id, author, entry) in staged)
         {
-            if (filter is null || filter(entry))
-            {
-                WriteOrAppend(null, entry, author);
-                promoted++;
-            }
-            using var delConn = new NpgsqlConnection(_connStr);
-            delConn.Open();
-            using var del = new NpgsqlCommand("DELETE FROM autoorg_memory_staged WHERE id = @id", delConn);
-            del.Parameters.AddWithValue("id", id);
-            del.ExecuteNonQuery();
+            var accepted = filter is null || filter(entry);
+            promoted += CurateProposal(id, accepted);
         }
         return promoted;
+    }
+
+    private int CurateProposal(long id, bool promote)
+    {
+        using var conn = new NpgsqlConnection(_connStr);
+        conn.Open();
+        using var tx = conn.BeginTransaction();
+        using var select = new NpgsqlCommand("SELECT author,content FROM autoorg_memory_staged WHERE store_name=@s AND id=@id FOR UPDATE", conn, tx);
+        select.Parameters.AddWithValue("s", StoreName); select.Parameters.AddWithValue("id", id);
+        string author, entry;
+        using (var reader = select.ExecuteReader())
+        {
+            if (!reader.Read()) return 0;
+            author = reader.GetString(0); entry = reader.GetString(1);
+        }
+        if (promote)
+        {
+            using var insert = new NpgsqlCommand("""
+                INSERT INTO autoorg_memory_kv(store_name,entry_key,content,author) VALUES(@s,@k,@c,@a)
+                ON CONFLICT(store_name,entry_key) DO UPDATE SET content=EXCLUDED.content,author=EXCLUDED.author
+                """, conn, tx);
+            insert.Parameters.AddWithValue("s", StoreName); insert.Parameters.AddWithValue("k", $"proposal_{id}");
+            insert.Parameters.AddWithValue("c", entry); insert.Parameters.AddWithValue("a", author);
+            insert.ExecuteNonQuery();
+        }
+        using var delete = new NpgsqlCommand("DELETE FROM autoorg_memory_staged WHERE id=@id", conn, tx);
+        delete.Parameters.AddWithValue("id", id); delete.ExecuteNonQuery();
+        tx.Commit();
+        return promote ? 1 : 0;
     }
 
     public int CurateStagedAtIndex(int index, bool promote)
@@ -195,42 +227,15 @@ public sealed class PostgresKvMemoryBackend : IMemoryStoreBackend
         if (index < 0) return 0;
         using var conn = new NpgsqlConnection(_connStr);
         conn.Open();
-        using var tx = conn.BeginTransaction();
-        using (var lk = new NpgsqlCommand("SELECT pg_advisory_xact_lock(hashtext(@s))", conn, tx))
-        {
-            lk.Parameters.AddWithValue("s", $"curate:{StoreName}");
-            lk.ExecuteNonQuery();
-        }
         long? rowId = null;
-        string author = "", entry = "";
-        using (var sel = new NpgsqlCommand("SELECT id, author, content FROM autoorg_memory_staged WHERE store_name = @s ORDER BY id OFFSET @off LIMIT 1", conn, tx))
+        using (var sel = new NpgsqlCommand("SELECT id FROM autoorg_memory_staged WHERE store_name = @s ORDER BY id OFFSET @off LIMIT 1", conn))
         {
             sel.Parameters.AddWithValue("s", StoreName);
             sel.Parameters.AddWithValue("off", index);
             using var r = sel.ExecuteReader();
-            if (r.Read()) { rowId = r.GetInt64(0); author = r.GetString(1); entry = r.GetString(2); }
+            if (r.Read()) rowId = r.GetInt64(0);
         }
-        if (rowId is null) return 0;
-        if (promote)
-        {
-            using var ins = new NpgsqlCommand("""
-                INSERT INTO autoorg_memory_kv (store_name, entry_key, content, author, updated_at)
-                VALUES (@s, @k, @c, @a, NOW())
-                ON CONFLICT (store_name, entry_key) DO UPDATE SET content = EXCLUDED.content, author = EXCLUDED.author, updated_at = NOW()
-                """, conn, tx);
-            ins.Parameters.AddWithValue("s", StoreName);
-            ins.Parameters.AddWithValue("k", $"curated_{Guid.NewGuid():N}");
-            ins.Parameters.AddWithValue("c", entry);
-            ins.Parameters.AddWithValue("a", author);
-            ins.ExecuteNonQuery();
-        }
-        using (var del = new NpgsqlCommand("DELETE FROM autoorg_memory_staged WHERE id = @id", conn, tx))
-        {
-            del.Parameters.AddWithValue("id", rowId.Value);
-            del.ExecuteNonQuery();
-        }
-        tx.Commit();
-        return promote ? 1 : 0;
+        return rowId is null ? 0 : CurateProposal(rowId.Value, promote);
     }
 
     public int CurateMatchingStaged(string entry, string curator)
@@ -238,40 +243,16 @@ public sealed class PostgresKvMemoryBackend : IMemoryStoreBackend
         if (string.Equals(entry, "*", StringComparison.Ordinal)) return CurateStaged();
         using var conn = new NpgsqlConnection(_connStr);
         conn.Open();
-        using var tx = conn.BeginTransaction();
-        using (var lk = new NpgsqlCommand("SELECT pg_advisory_xact_lock(hashtext(@s))", conn, tx))
-        {
-            lk.Parameters.AddWithValue("s", $"curate:{StoreName}");
-            lk.ExecuteNonQuery();
-        }
         long? rowId = null;
-        string author = curator;
-        using (var sel = new NpgsqlCommand("SELECT id, author FROM autoorg_memory_staged WHERE store_name = @s AND content = @c ORDER BY id LIMIT 1", conn, tx))
+        using (var sel = new NpgsqlCommand("SELECT id FROM autoorg_memory_staged WHERE store_name = @s AND content = @c ORDER BY id LIMIT 1", conn))
         {
             sel.Parameters.AddWithValue("s", StoreName);
             sel.Parameters.AddWithValue("c", entry);
             using var r = sel.ExecuteReader();
-            if (r.Read()) { rowId = r.GetInt64(0); author = r.GetString(1); }
+            if (r.Read()) rowId = r.GetInt64(0);
         }
-        using (var ins = new NpgsqlCommand("""
-            INSERT INTO autoorg_memory_kv (store_name, entry_key, content, author, updated_at)
-            VALUES (@s, @k, @c, @a, NOW())
-            ON CONFLICT (store_name, entry_key) DO UPDATE SET content = EXCLUDED.content, author = EXCLUDED.author, updated_at = NOW()
-            """, conn, tx))
-        {
-            ins.Parameters.AddWithValue("s", StoreName);
-            ins.Parameters.AddWithValue("k", $"curated_{Guid.NewGuid():N}");
-            ins.Parameters.AddWithValue("c", entry);
-            ins.Parameters.AddWithValue("a", author);
-            ins.ExecuteNonQuery();
-        }
-        if (rowId is not null)
-        {
-            using var del = new NpgsqlCommand("DELETE FROM autoorg_memory_staged WHERE id = @id", conn, tx);
-            del.Parameters.AddWithValue("id", rowId.Value);
-            del.ExecuteNonQuery();
-        }
-        tx.Commit();
+        if (rowId is not null) return CurateProposal(rowId.Value, true);
+        WriteOrAppend(null, entry, curator);
         return 1;
     }
 }
@@ -282,6 +263,7 @@ public sealed class PostgresHashLogMemoryBackend : IMemoryStoreBackend
     public string StoreName { get; }
     public MemoryKind Kind => MemoryKind.Log;
     public string BackendDescription => $"postgres_log ({StoreName})";
+    public string Capabilities => "durable append-only hash log; no proposals; latest-N chronological retrieval";
 
     public PostgresHashLogMemoryBackend(string storeName, string connectionString)
     {
@@ -317,7 +299,7 @@ public sealed class PostgresHashLogMemoryBackend : IMemoryStoreBackend
     }
 
     public IReadOnlyList<string> Query(string queryText, int topK = 5)
-        => ReadAll().Where(c => c.Contains(queryText, StringComparison.OrdinalIgnoreCase)).Take(topK).ToList();
+        => topK <= 0 ? [] : ReadAll().TakeLast(topK).ToList();
 
     public void WriteOrAppend(string? key, string content, string author)
     {
@@ -370,7 +352,7 @@ public sealed class PostgresHashLogMemoryBackend : IMemoryStoreBackend
         return true;
     }
 
-    public void Propose(string content, string author) => WriteOrAppend(null, content, author);
+    public void Propose(string content, string author) => throw new InvalidOperationException("Append-only log does not support staging proposals.");
     public IReadOnlyList<(string ProposedBy, string Entry)> PeekStaged() => [];
     public void ClearStaged() { }
     public int CurateStaged(Func<string, bool>? filter = null) => 0;
@@ -386,6 +368,7 @@ public sealed class PostgresPgVectorMemoryBackend : IMemoryStoreBackend
     public string StoreName { get; }
     public MemoryKind Kind => MemoryKind.Semantic;
     public string BackendDescription => $"postgres_pgvector ({StoreName}, dims={_dims})";
+    public string Capabilities => "durable pgvector; quarantined proposals; atomic transactional curation; configured embedding failures raise; deterministic offline vectors";
 
     public PostgresPgVectorMemoryBackend(string storeName, string connectionString, Func<string, string, float[]?>? embedder = null, string? deployment = null, int dimensions = 1536)
     {
@@ -393,6 +376,7 @@ public sealed class PostgresPgVectorMemoryBackend : IMemoryStoreBackend
         _connStr = connectionString;
         _embedder = embedder;
         _deployment = deployment;
+        if (dimensions <= 0) throw new ArgumentOutOfRangeException(nameof(dimensions), "Embedding dimensions must be positive.");
         _dims = dimensions;
         EnsureSchema();
     }
@@ -438,12 +422,13 @@ public sealed class PostgresPgVectorMemoryBackend : IMemoryStoreBackend
 
     public IReadOnlyList<string> Query(string queryText, int topK = 5)
     {
+        if (topK <= 0) return [];
         var vec = TryEmbed(queryText) ?? DeterministicLocalVector(queryText, _dims);
         var vecLit = FormatVector(vec);
         using var conn = new NpgsqlConnection(_connStr);
         conn.Open();
         using var cmd = new NpgsqlCommand(
-            "SELECT content FROM autoorg_memory_vectors WHERE store_name = @s AND embedding IS NOT NULL ORDER BY embedding <=> @v::vector LIMIT @k",
+            "SELECT content FROM autoorg_memory_vectors WHERE store_name = @s AND embedding IS NOT NULL ORDER BY embedding <=> @v::vector, id LIMIT @k",
             conn);
         cmd.Parameters.AddWithValue("s", StoreName);
         cmd.Parameters.AddWithValue("v", vecLit);
@@ -518,16 +503,8 @@ public sealed class PostgresPgVectorMemoryBackend : IMemoryStoreBackend
         int promoted = 0;
         foreach (var (id, author, entry) in staged)
         {
-            if (filter is null || filter(entry))
-            {
-                WriteOrAppend(null, entry, author);
-                promoted++;
-            }
-            using var delConn = new NpgsqlConnection(_connStr);
-            delConn.Open();
-            using var del = new NpgsqlCommand("DELETE FROM autoorg_memory_staged WHERE id = @id", delConn);
-            del.Parameters.AddWithValue("id", id);
-            del.ExecuteNonQuery();
+            var accepted = filter is null || filter(entry);
+            promoted += CurateProposal(id, accepted);
         }
         return promoted;
     }
@@ -546,16 +523,7 @@ public sealed class PostgresPgVectorMemoryBackend : IMemoryStoreBackend
             using var r = sel.ExecuteReader();
             if (r.Read()) { rowId = r.GetInt64(0); author = r.GetString(1); entry = r.GetString(2); }
         }
-        if (rowId is null) return 0;
-        if (promote) WriteOrAppend(null, entry, author);
-        using (var delConn = new NpgsqlConnection(_connStr))
-        {
-            delConn.Open();
-            using var del = new NpgsqlCommand("DELETE FROM autoorg_memory_staged WHERE id = @id", delConn);
-            del.Parameters.AddWithValue("id", rowId.Value);
-            del.ExecuteNonQuery();
-        }
-        return promote ? 1 : 0;
+        return rowId is null ? 0 : CurateProposal(rowId.Value, promote);
     }
 
     public int CurateMatchingStaged(string entry, string curator)
@@ -572,36 +540,56 @@ public sealed class PostgresPgVectorMemoryBackend : IMemoryStoreBackend
             using var r = sel.ExecuteReader();
             if (r.Read()) { rowId = r.GetInt64(0); author = r.GetString(1); }
         }
-        WriteOrAppend(null, entry, author);
         if (rowId is not null)
-        {
-            using var delConn = new NpgsqlConnection(_connStr);
-            delConn.Open();
-            using var del = new NpgsqlCommand("DELETE FROM autoorg_memory_staged WHERE id = @id", delConn);
-            del.Parameters.AddWithValue("id", rowId.Value);
-            del.ExecuteNonQuery();
-        }
+            return CurateProposal(rowId.Value, true);
+        WriteOrAppend(null, entry, author);
         return 1;
+    }
+
+    private int CurateProposal(long id, bool promote)
+    {
+        using var conn = new NpgsqlConnection(_connStr);
+        conn.Open();
+        using var tx = conn.BeginTransaction();
+        using var select = new NpgsqlCommand("SELECT author,content FROM autoorg_memory_staged WHERE store_name=@s AND id=@id FOR UPDATE", conn, tx);
+        select.Parameters.AddWithValue("s", StoreName); select.Parameters.AddWithValue("id", id);
+        string author, entry;
+        using (var reader = select.ExecuteReader())
+        {
+            if (!reader.Read()) return 0;
+            author = reader.GetString(0); entry = reader.GetString(1);
+        }
+        if (promote)
+        {
+            var vector = TryEmbed(entry) ?? DeterministicLocalVector(entry, _dims);
+            using var insert = new NpgsqlCommand("""
+                INSERT INTO autoorg_memory_vectors(store_name,entry_key,content,author,embedding) VALUES(@s,@k,@c,@a,@v::vector)
+                ON CONFLICT(store_name,content) DO NOTHING
+                """, conn, tx);
+            insert.Parameters.AddWithValue("s", StoreName); insert.Parameters.AddWithValue("k", $"proposal_{id}");
+            insert.Parameters.AddWithValue("c", entry); insert.Parameters.AddWithValue("a", author); insert.Parameters.AddWithValue("v", FormatVector(vector));
+            insert.ExecuteNonQuery();
+        }
+        using var delete = new NpgsqlCommand("DELETE FROM autoorg_memory_staged WHERE id=@id", conn, tx);
+        delete.Parameters.AddWithValue("id", id); delete.ExecuteNonQuery();
+        tx.Commit();
+        return promote ? 1 : 0;
     }
 
     private float[]? TryEmbed(string text)
     {
-        if (_embedder is null || string.IsNullOrWhiteSpace(_deployment)) return null;
-        try
-        {
-            return _embedder(_deployment, text);
-        }
-        catch { return null; }
+        if (_embedder is null) return null;
+        return EmbeddingPolicy.Validate(_embedder(_deployment ?? "", text), _dims);
     }
 
     // Deterministic hashed bag-of-tokens embedding fallback when no live Foundry endpoint is configured (e.g. offline emulator tests).
     private static float[] DeterministicLocalVector(string text, int dims)
     {
         var v = new float[dims];
-        foreach (var tok in text.ToLowerInvariant().Split([' ', '\t', '\n', ',', '.', ':', ';', '!', '?', '-', '_'], StringSplitOptions.RemoveEmptyEntries))
+        foreach (var tok in Regex.Matches(text.ToLowerInvariant(), "[a-z0-9_]+").Select(m => m.Value))
         {
             var h = SHA256.HashData(Encoding.UTF8.GetBytes(tok));
-            var idx = (int)(BitConverter.ToUInt32(h, 0) % (uint)dims);
+            var idx = (int)(BinaryPrimitives.ReadUInt32LittleEndian(h) % (uint)dims);
             v[idx] += 1f;
         }
         float norm = MathF.Sqrt(v.Sum(x => x * x));
@@ -618,6 +606,7 @@ public sealed class PostgresActorStateStore : IActorStateStore
 {
     private readonly string _connStr;
     public bool IsDistributed => true;
+    public string Capabilities => "durable PostgreSQL; advisory-locked turns; atomic current-record append/ack; at-least-once delivery";
 
     public PostgresActorStateStore(string connectionString)
     {
@@ -647,8 +636,7 @@ public sealed class PostgresActorStateStore : IActorStateStore
         cmd.Parameters.AddWithValue("k", key);
         var raw = await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false) as string;
         if (string.IsNullOrWhiteSpace(raw)) return null;
-        var map = new Dictionary<string, ActorDecl>(StringComparer.Ordinal) { [actorName] = actor, [actor.Name] = actor };
-        return ActorStateCodec.DeserializeEntry(raw, map);
+        return ActorStateCodec.DeserializeEntry(raw);
     }
 
     public async Task<IAsyncDisposable> AcquireDistributedLockAsync(
@@ -719,35 +707,41 @@ public sealed class PostgresActorStateStore : IActorStateStore
         await using var cmd = new NpgsqlCommand("""
             SELECT payload_json::text
             FROM autoorg_actors
-            WHERE jsonb_array_length(COALESCE(payload_json->'PendingOutbox', payload_json->'pending_outbox', '[]'::jsonb)) > 0
-              AND updated_at < NOW() - (@sec * INTERVAL '1 second')
+            WHERE EXISTS (
+                SELECT 1 FROM jsonb_array_elements(payload_json->'pending_batches') batch
+                WHERE (batch->>'created_at_utc')::timestamptz <= NOW() - (@sec * INTERVAL '1 second'))
             """, conn);
-        cmd.Parameters.AddWithValue("sec", Math.Max(0.1, minAge.TotalSeconds));
+        cmd.Parameters.AddWithValue("sec", Math.Max(0, minAge.TotalSeconds));
         await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
         while (await r.ReadAsync(ct).ConfigureAwait(false))
         {
             var entry = ActorStateCodec.DeserializeEntry(r.GetString(0), actors);
-            if (entry is not null && entry.PendingOutbox.Count > 0)
-                list.Add(entry);
+            if (entry is not null)
+                list.Add(entry with { PendingBatches = entry.PendingBatches.Where(b => b.CreatedAtUtc <= DateTimeOffset.UtcNow - minAge).ToArray() });
         }
         return list;
     }
 
-    public async Task SaveAsync(
+    public async Task CommitAsync(
         string actorName,
         string key,
         ActorInstanceState state,
-        IReadOnlyList<OutboxEffect> pendingOutbox,
-        string correlationId,
+        ActorDeliveryBatch? batch = null,
         CancellationToken ct = default)
     {
-        var payload = ActorStateCodec.SerializeEntry(actorName, key, state, pendingOutbox, correlationId);
+        var payload = ActorStateCodec.SerializeEntry(new(actorName, key, state, batch is null ? [] : [batch]));
         await using var conn = new NpgsqlConnection(_connStr);
         await conn.OpenAsync(ct).ConfigureAwait(false);
         await using var cmd = new NpgsqlCommand("""
             INSERT INTO autoorg_actors (actor_name, actor_key, payload_json, updated_at)
             VALUES (@a, @k, @p::jsonb, NOW())
-            ON CONFLICT (actor_name, actor_key) DO UPDATE SET payload_json = EXCLUDED.payload_json, updated_at = NOW()
+            ON CONFLICT (actor_name, actor_key) DO UPDATE SET payload_json =
+                jsonb_set(EXCLUDED.payload_json, '{pending_batches}',
+                    autoorg_actors.payload_json->'pending_batches' ||
+                    COALESCE((SELECT jsonb_agg(b) FROM jsonb_array_elements(EXCLUDED.payload_json->'pending_batches') b
+                        WHERE NOT EXISTS (SELECT 1 FROM jsonb_array_elements(autoorg_actors.payload_json->'pending_batches') old
+                            WHERE old->>'batch_id' = b->>'batch_id')), '[]'::jsonb)),
+                updated_at = NOW()
             """, conn);
         cmd.Parameters.AddWithValue("a", actorName);
         cmd.Parameters.AddWithValue("k", key);
@@ -755,23 +749,24 @@ public sealed class PostgresActorStateStore : IActorStateStore
         await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
     }
 
-    public async Task ClearPendingOutboxAsync(
+    public async Task AcknowledgeAsync(
         string actorName,
         string key,
-        ActorInstanceState state,
-        string correlationId,
+        string batchId,
         CancellationToken ct = default)
     {
         await using var conn = new NpgsqlConnection(_connStr);
         await conn.OpenAsync(ct).ConfigureAwait(false);
         await using var cmd = new NpgsqlCommand("""
             UPDATE autoorg_actors
-            SET payload_json = jsonb_set(payload_json, '{PendingOutbox}', '[]'::jsonb, true),
-                updated_at = NOW()
+            SET payload_json = jsonb_set(payload_json, '{pending_batches}',
+                COALESCE((SELECT jsonb_agg(b) FROM jsonb_array_elements(payload_json->'pending_batches') b
+                    WHERE b->>'batch_id' <> @id), '[]'::jsonb))
             WHERE actor_name = @a AND actor_key = @k
             """, conn);
         cmd.Parameters.AddWithValue("a", actorName);
         cmd.Parameters.AddWithValue("k", key);
+        cmd.Parameters.AddWithValue("id", batchId);
         await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
     }
 }
@@ -781,6 +776,7 @@ public sealed class PostgresAgentThreadStore : IAgentThreadStore
     private readonly string _connStr;
     private readonly TimeSpan? _ttl;
     public string BackendDescription => _ttl is { } t ? $"postgres (ttl={t.TotalHours:0.##}h)" : "postgres";
+    public string Capabilities => "durable framework-specific session JSON; advisory-locked thread turns; application TTL";
 
     public PostgresAgentThreadStore(string connectionString, TimeSpan? ttl = null)
     {

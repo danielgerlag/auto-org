@@ -210,7 +210,7 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
         int recovered = await engine.RecoverPendingOutboxesAsync(ct).ConfigureAwait(false);
         var actorsMap = bundle.Spec.Actors.ToDictionary(a => a.Name, StringComparer.Ordinal);
         var entriesAfter = await engine.ActorStore.LoadAllAsync(actorsMap, ct).ConfigureAwait(false);
-        int remaining = entriesAfter.Sum(e => e.PendingOutbox.Count);
+        int remaining = entriesAfter.Sum(e => e.PendingBatches.Sum(b => b.Effects.Count + b.ReplayEnvelopes.Count));
 
         var callsArr = new JsonArray(ledgerMock.Calls.Select(c => (JsonNode)new JsonObject
         {
@@ -240,7 +240,7 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
 
         bool proposeQuarantined = broker.PeekCanonical("SharedPlaybook").Count == 1
                                   && broker.PeekStaged("SharedPlaybook").Count == 2;
-        bool sidecarVerified = new ScopedMemoryBroker(bundle.Spec, cfg.MemoryBindings, cfg.BaseDirectory)
+        bool quarantineVerified = new ScopedMemoryBroker(bundle.Spec, cfg.MemoryBindings, cfg.BaseDirectory)
             .PeekStaged("SharedPlaybook").Count == 2;
 
         broker.CurateStagedAtIndex("RiskLead", "SharedPlaybook", 0, promote: true);
@@ -260,7 +260,7 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
         return new TckResponse(true, new JsonObject
         {
             ["proposeQuarantined"] = proposeQuarantined,
-            ["sidecarVerified"] = sidecarVerified,
+            ["quarantineVerified"] = quarantineVerified,
             ["selectiveCurateOk"] = selectiveCurateOk,
             ["unauthorizedWriteDenied"] = unauthorizedDenied,
             ["privateMemoryIsolated"] = privateIsolated

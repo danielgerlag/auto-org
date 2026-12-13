@@ -1,0 +1,23 @@
+{
+  "Kv": {
+    "Canonical": {},
+    "Staged": [
+      {"ProposedBy": "writer", "Entry": "promote"},
+      {"ProposedBy": "writer", "Entry": "discard"}
+    ]
+  },
+  "Artifact": {
+    "Canonical": [],
+    "Staged": [
+      {"ProposedBy": "writer", "Entry": "promote"},
+      {"ProposedBy": "writer", "Entry": "discard"}
+    ]
+  },
+  "Semantic": {
+    "Canonical": [],
+    "Staged": [
+      {"Id": "proposal-1", "ProposedBy": "writer", "Entry": "promote"},
+      {"Id": "proposal-2", "ProposedBy": "writer", "Entry": "discard"}
+    ]
+  }
+}
