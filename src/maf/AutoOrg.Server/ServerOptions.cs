@@ -13,6 +13,7 @@ public sealed record AutoOrgServerOptions
     public string ClusterMode { get; init; } = "none"; // "none" | "rendezvous" | "orleans"
     public string BindHost { get; init; } = "0.0.0.0";
     public int Port { get; init; } = 8080;
+    public int? AdminPort { get; init; }
     public bool EnableUi { get; init; }
     public bool Watch { get; init; }
     public bool MockTools { get; init; }
@@ -36,7 +37,7 @@ public sealed record AutoOrgServerOptions
         ?? (!string.IsNullOrWhiteSpace(BundlePath) ? ProofPolicy.StrictFormal : ProofPolicy.DevBfs);
 
     public int EffectivePeerPort => PeerPortOverride
-        ?? (int.TryParse(Environment.GetEnvironmentVariable("CLUSTER_PORT"), out var envPort) ? envPort : Port);
+        ?? (int.TryParse(Environment.GetEnvironmentVariable("CLUSTER_PORT"), out var envPort) ? envPort : (AdminPort ?? Port));
 
     public static AutoOrgServerOptions ParseArgs(string[] args)
     {
@@ -45,6 +46,8 @@ public sealed record AutoOrgServerOptions
         int defaultPort = 8080;
         if (!string.IsNullOrWhiteSpace(envPortRaw))
             defaultPort = ValidatePort(envPortRaw, "AORG_PORT");
+        var envAdminPortRaw = Environment.GetEnvironmentVariable("AORG_ADMIN_PORT");
+        int? defaultAdminPort = string.IsNullOrWhiteSpace(envAdminPortRaw) ? null : ValidatePort(envAdminPortRaw, "AORG_ADMIN_PORT");
 
         var opts = new AutoOrgServerOptions
         {
@@ -57,6 +60,7 @@ public sealed record AutoOrgServerOptions
             ClusterSecret = Environment.GetEnvironmentVariable("AORG_CLUSTER_SECRET"),
             BindHost = Environment.GetEnvironmentVariable("AORG_HOST") ?? "0.0.0.0",
             Port = defaultPort,
+            AdminPort = defaultAdminPort,
             EnableUi = string.Equals(Environment.GetEnvironmentVariable("AORG_UI"), "true", StringComparison.OrdinalIgnoreCase),
             Watch = string.Equals(Environment.GetEnvironmentVariable("AORG_WATCH"), "true", StringComparison.OrdinalIgnoreCase),
             MockTools = string.Equals(Environment.GetEnvironmentVariable("AORG_MOCK_TOOLS"), "true", StringComparison.OrdinalIgnoreCase),
@@ -98,6 +102,9 @@ public sealed record AutoOrgServerOptions
                     break;
                 case "--port":
                     opts = opts with { Port = ValidatePort(NextVal(), "--port") };
+                    break;
+                case "--admin-port":
+                    opts = opts with { AdminPort = ValidatePort(NextVal(), "--admin-port") };
                     break;
                 case "--cluster-secret":
                     opts = opts with { ClusterSecret = NextVal() };
@@ -160,7 +167,9 @@ public sealed record AutoOrgServerOptions
           --proof-policy dev|production|strict  Bundle proof policy (default: dev for --spec, production for --bundle)
           --cluster none|rendezvous|orleans     Clustering mode (default: none)
           --host <ip>                           Bind host (default: 0.0.0.0)
-          --port <port>                         HTTP port (default: 8080)
+          --port <port>                         Public data-plane HTTP port (default: 8080)
+          --admin-port <port>                   Optional separate internal/admin port (/internal/deliver, /v1/state, /v1/memories, /v1/flights, /ring, /ui)
+          --cluster-secret <secret>             Shared secret header (X-AutoOrg-Cluster-Secret) for /internal/deliver
           --ui                                  Serve embedded live Visualizer UI at /ui
           --watch                               Watch --spec for edits and hot-swap/migrate live
           --mock-tools                          Auto-stub unbound tools and extern fn for local dev/offline demos

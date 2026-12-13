@@ -144,9 +144,12 @@ public static class ApplianceHostBuilder
 
         if (options.Port < 1 || options.Port > 65535)
             throw new ArgumentOutOfRangeException(nameof(options.Port), $"Invalid port {options.Port}. Expected 1..65535.");
+        if (options.AdminPort is { } ap && (ap < 1 || ap > 65535))
+            throw new ArgumentOutOfRangeException(nameof(options.AdminPort), $"Invalid admin port {ap}. Expected 1..65535.");
 
+        var security = new ServerSecurityPolicy(serverCfg);
         var builder = WebApplication.CreateBuilder();
-        builder.WebHost.UseUrls($"http://{options.BindHost}:{options.Port}");
+        ServerSecurityPolicy.ConfigureBuilder(builder, options, serverCfg);
         builder.Services.Configure<HostOptions>(o => o.ShutdownTimeout = TimeSpan.FromSeconds(5));
 
         var disposables = new List<IDisposable>();
@@ -163,11 +166,11 @@ public static class ApplianceHostBuilder
 
         if (clusterMode == "orleans")
         {
-            return BuildOrleansAppliance(builder, options, bundle, config, tools, externs, approvalBroker, disposables);
+            return BuildOrleansAppliance(builder, options, bundle, config, security, tools, externs, approvalBroker, disposables);
         }
 
         return await BuildFabricApplianceAsync(
-            builder, options, bundle, rawSource, verifyReport, config, tools, externs,
+            builder, options, bundle, rawSource, verifyReport, config, security, tools, externs,
             approvalBroker, webhookBroker, approvalHandler, approvalVerifier, clusterMode == "rendezvous", disposables, ct).ConfigureAwait(false);
     }
 
@@ -229,6 +232,7 @@ public static class ApplianceHostBuilder
         string rawSource,
         VerificationReport? verifyReport,
         FoundryRuntimeConfig config,
+        ServerSecurityPolicy security,
         IReadOnlyList<IOrgToolAdapter> tools,
         IOrgExternDispatcher? externs,
         InteractiveApprovalBroker approvalBroker,
@@ -240,6 +244,7 @@ public static class ApplianceHostBuilder
         CancellationToken ct)
     {
         var app = builder.Build();
+        security.ConfigureMiddleware(app, options);
         var engine = new OrgFabricEngine(bundle, options.EffectiveProofPolicy, config, tools, approvalHandler, externs);
         await engine.RecoverPendingOutboxesAsync(ct).ConfigureAwait(false);
 
@@ -385,8 +390,7 @@ public static class ApplianceHostBuilder
         }
 
         bool IsAuthorizedWrite(HttpContext ctx, string rawBody)
-            => string.IsNullOrWhiteSpace(ingressSecret)
-               || VerifyHmacSha256(rawBody, ingressSecret, ctx.Request.Headers["X-AutoOrg-Signature"].FirstOrDefault());
+            => security.VerifyRawWrite(ctx, rawBody);
 
         // ==================== UNIFIED HTTP API ====================
         app.MapGet("/healthz", () => Results.Json(new
@@ -402,8 +406,10 @@ public static class ApplianceHostBuilder
             podName = options.PodName
         }));
 
-        app.MapGet("/ring", async (CancellationToken reqCt) =>
+        app.MapGet("/ring", async (HttpContext ctx, CancellationToken reqCt) =>
         {
+            if (!security.AuthorizeRead(ctx))
+                return Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401);
             var peers = router is not null
                 ? (await router.GetLivePeersAsync(forceRefresh: true, reqCt)).Select(p => p.PeerId).ToArray()
                 : new[] { options.PodIp };
@@ -415,15 +421,21 @@ public static class ApplianceHostBuilder
             using var reader = new StreamReader(ctx.Request.Body, Encoding.UTF8);
             var rawBody = await reader.ReadToEndAsync(ctx.RequestAborted);
 
-            if (!IsAuthorizedWrite(ctx, rawBody))
-                return Results.Json(new { ok = false, error = "Invalid or missing X-AutoOrg-Signature." }, statusCode: 401);
-
             if (!ServerJsonHelpers.TryParseJsonObject(rawBody, out var obj, out var parseErr))
+            {
+                // Still check auth first when ingress secret is set so unauthenticated junk gets 401
+                if (!security.VerifyIngress(ctx, rawBody, "External", null, out var authErr))
+                    return Results.Json(new { ok = false, error = authErr }, statusCode: 401);
                 return Results.Json(new { ok = false, error = parseErr }, statusCode: 400);
+            }
 
             var corrId = obj!["correlationId"]?.GetValue<string>() ?? $"corr_{Guid.NewGuid():N}"[..16];
             var sender = obj["sender"]?.GetValue<string>() ?? "External";
             var envId = obj["envelopeId"]?.GetValue<string>() ?? $"env_{Guid.NewGuid():N}"[..16];
+
+            if (!security.VerifyIngress(ctx, rawBody, sender, envId, out var ingErr))
+                return Results.Json(new { ok = false, error = ingErr }, statusCode: 401);
+
             var payload = ServerJsonHelpers.ConvertPayload(obj["payload"]?.AsObject());
 
             currentIngressPod.Value = options.PodIp;
@@ -487,10 +499,15 @@ public static class ApplianceHostBuilder
             });
         }
 
-        app.MapGet("/v1/state", () => Results.Json(engine.GetAllActorStates()));
+        app.MapGet("/v1/state", (HttpContext ctx) =>
+            !security.AuthorizeRead(ctx)
+                ? Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401)
+                : Results.Json(engine.GetAllActorStates()));
 
-        app.MapGet("/v1/state/{actor}/{key}", async (string actor, string key, CancellationToken reqCt) =>
+        app.MapGet("/v1/state/{actor}/{key}", async (string actor, string key, HttpContext ctx, CancellationToken reqCt) =>
         {
+            if (!security.AuthorizeRead(ctx))
+                return Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401);
             var decl = engine.ActiveBundle.Spec.Actors.FirstOrDefault(a => a.Name == actor);
             if (decl is null) return Results.NotFound(new { error = $"Unknown actor '{actor}'." });
             if (engine.ActorStore.IsDistributed)
@@ -503,8 +520,10 @@ public static class ApplianceHostBuilder
             return st is null ? Results.NotFound(new { error = $"No state for {actor}::{key}." }) : Results.Json(new { actor, key, fields = st });
         });
 
-        app.MapGet("/v1/memories/{storeName}", (string storeName) =>
+        app.MapGet("/v1/memories/{storeName}", (string storeName, HttpContext ctx) =>
         {
+            if (!security.AuthorizeRead(ctx))
+                return Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401);
             if (!engine.ActiveBundle.Spec.Memories.Any(m => m.Name == storeName))
                 return Results.NotFound(new { error = $"Unknown memory store '{storeName}'." });
             return Results.Json(new
@@ -537,8 +556,10 @@ public static class ApplianceHostBuilder
             return Results.Json(new { ok = true, storeName, action, promoted = count });
         });
 
-        app.MapGet("/v1/approvals/pending", () =>
+        app.MapGet("/v1/approvals/pending", (HttpContext ctx) =>
         {
+            if (!security.AuthorizeRead(ctx))
+                return Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401);
             if (webhookBroker is not null)
             {
                 return Results.Json(new
@@ -595,15 +616,27 @@ public static class ApplianceHostBuilder
             if (string.IsNullOrWhiteSpace(requestId))
                 return Results.Json(new { resolved = false, error = "Missing requestId." }, statusCode: 400);
 
-            if (approvalVerifier is not null)
+            var pendingUi = approvalBroker.GetPending().FirstOrDefault(x => x.RequestId == requestId);
+            if (pendingUi is null) return Results.NotFound(new { resolved = false, error = "Pending approval not found." });
+
+            // Allow verified OIDC/Entra JWT callers to approve directly via JWT role/principal claims!
+            if (security.JwtEnabled && ctx.User.Identity?.IsAuthenticated == true && string.IsNullOrWhiteSpace(sig))
             {
-                var pending = approvalBroker.GetPending().FirstOrDefault(x => x.RequestId == requestId);
-                if (pending is null) return Results.NotFound(new { resolved = false, error = "Pending approval not found." });
+                if (!security.TryAuthorizeJwtApproval(ctx, pendingUi.RoleName, out var jwtPrincipal, out var jwtErr))
+                    return Results.Json(new { resolved = false, error = jwtErr }, statusCode: 403);
+                principal = jwtPrincipal;
+            }
+            else if (approvalVerifier is not null)
+            {
                 var decision = new SignedApprovalDecision(
-                    pending.CorrelationId, pending.ActorName, pending.RoleName,
-                    pending.BoundHash, principal, approved, reason, sig);
+                    pendingUi.CorrelationId, pendingUi.ActorName, pendingUi.RoleName,
+                    pendingUi.BoundHash, principal, approved, reason, sig);
                 if (!approvalVerifier.TryVerify(decision, out var err))
                     return Results.Json(new { resolved = false, error = err }, statusCode: 403);
+            }
+            else if (security.JwtEnabled)
+            {
+                return Results.Json(new { resolved = false, error = "Bearer JWT authentication is required to decide approvals." }, statusCode: 401);
             }
 
             bool ok = approvalBroker.TryResolve(requestId, approved, principal, reason);
@@ -613,7 +646,10 @@ public static class ApplianceHostBuilder
         app.MapPost("/v1/approvals/{requestId}/decide", (string requestId, HttpContext ctx) => HandleApprovalDecisionAsync(requestId, ctx));
         app.MapPost("/v1/approvals/callback", (Delegate)((HttpContext ctx) => HandleApprovalDecisionAsync(null, ctx)));
 
-        app.MapGet("/v1/flights", () => Results.Json(engine.FlightLog));
+        app.MapGet("/v1/flights", (HttpContext ctx) =>
+            !security.AuthorizeRead(ctx)
+                ? Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401)
+                : Results.Json(engine.FlightLog));
 
         if (options.EnableUi)
         {
@@ -632,10 +668,14 @@ public static class ApplianceHostBuilder
                 PresetScenarios: [],
                 Port: options.Port,
                 GetRawAorgSource: () => Volatile.Read(ref latestRawSource),
-                AuthorizeWrite: string.IsNullOrWhiteSpace(ingressSecret) ? null : IsAuthorizedWrite,
-                ApprovalVerifier: approvalVerifier);
+                AuthorizeWrite: security.IngressAuthRequired ? IsAuthorizedWrite : null,
+                ApprovalVerifier: approvalVerifier,
+                AuthorizeRead: security.ReadAuthRequired ? security.AuthorizeRead : null);
             AutoOrgVisualizerHost.MapVisualizerEndpoints(app, vizOpts, uiPath: "/ui");
-            app.MapGet("/", () => Results.Redirect("/ui"));
+            app.MapGet("/", (HttpContext ctx) =>
+                security.ReadAuthRequired && !security.AuthorizeRead(ctx)
+                    ? Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401)
+                    : Results.Redirect("/ui"));
         }
 
         var built = new BuiltApplianceServer
@@ -655,6 +695,7 @@ public static class ApplianceHostBuilder
         AutoOrgServerOptions options,
         OrgBundle bundle,
         FoundryRuntimeConfig config,
+        ServerSecurityPolicy security,
         IReadOnlyList<IOrgToolAdapter> tools,
         IOrgExternDispatcher? externs,
         InteractiveApprovalBroker approvalBroker,
@@ -717,7 +758,7 @@ public static class ApplianceHostBuilder
         });
 
         var app = builder.Build();
-        var ingressSecret = config.ServerBinding?.IngressHmacSecret;
+        security.ConfigureMiddleware(app, options);
 
         app.MapGet("/healthz", () => Results.Json(new
         {
@@ -732,8 +773,10 @@ public static class ApplianceHostBuilder
             podName = options.PodName
         }));
 
-        app.MapGet("/ring", async (IGrainFactory grains) =>
+        app.MapGet("/ring", async (HttpContext ctx, IGrainFactory grains) =>
         {
+            if (!security.AuthorizeRead(ctx))
+                return Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401);
             var mgmt = grains.GetGrain<IManagementGrain>(0);
             var hosts = await mgmt.GetDetailedHosts(onlyActive: true);
             var peers = hosts.Where(h => h.Status == SiloStatus.Active)
@@ -746,15 +789,19 @@ public static class ApplianceHostBuilder
         {
             using var reader = new StreamReader(ctx.Request.Body, Encoding.UTF8);
             var rawBody = await reader.ReadToEndAsync(ctx.RequestAborted);
-            if (!string.IsNullOrWhiteSpace(ingressSecret) && !VerifyHmacSha256(rawBody, ingressSecret, ctx.Request.Headers["X-AutoOrg-Signature"].FirstOrDefault()))
-                return Results.Json(new { ok = false, error = "Invalid or missing X-AutoOrg-Signature." }, statusCode: 401);
-
             if (!ServerJsonHelpers.TryParseJsonObject(rawBody, out var obj, out var parseErr))
+            {
+                if (!security.VerifyIngress(ctx, rawBody, "External", null, out var authErr))
+                    return Results.Json(new { ok = false, error = authErr }, statusCode: 401);
                 return Results.Json(new { ok = false, error = parseErr }, statusCode: 400);
+            }
 
             var corrId = obj!["correlationId"]?.GetValue<string>() ?? $"corr_{Guid.NewGuid():N}"[..16];
             var sender = obj["sender"]?.GetValue<string>() ?? "External";
             var envId = obj["envelopeId"]?.GetValue<string>() ?? $"env_{Guid.NewGuid():N}"[..16];
+            if (!security.VerifyIngress(ctx, rawBody, sender, envId, out var ingErr))
+                return Results.Json(new { ok = false, error = ingErr }, statusCode: 401);
+
             var payload = ServerJsonHelpers.ConvertPayload(obj["payload"]?.AsObject());
 
             var actor = bundle.Spec.Actors.FirstOrDefault(a => a.Name == target);
@@ -785,8 +832,10 @@ public static class ApplianceHostBuilder
         app.MapPost("/v1/ingress/{target}/{msgType}", HandleOrleansIngressAsync);
         app.MapPost("/ingress/{target}/{msgType}", HandleOrleansIngressAsync);
 
-        app.MapGet("/v1/state/{actor}/{key}", async (string actor, string key, IGrainFactory grains) =>
+        app.MapGet("/v1/state/{actor}/{key}", async (string actor, string key, HttpContext ctx, IGrainFactory grains) =>
         {
+            if (!security.AuthorizeRead(ctx))
+                return Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401);
             if (!bundle.Spec.Actors.Any(a => a.Name == actor)) return Results.NotFound(new { error = $"Unknown actor '{actor}'." });
             var rec = await grains.GetGrain<IOrgActorGrain>($"{actor}::{key}").InspectStateAsync();
             if (!rec.Initialized) return Results.NotFound(new { error = $"No state for {actor}::{key}." });
@@ -794,8 +843,10 @@ public static class ApplianceHostBuilder
             return Results.Json(new { actor, key, fields, processedCount = rec.ProcessedEnvelopeIds.Count });
         });
 
-        app.MapGet("/v1/memories/{storeName}", (string storeName) =>
+        app.MapGet("/v1/memories/{storeName}", (string storeName, HttpContext ctx) =>
         {
+            if (!security.AuthorizeRead(ctx))
+                return Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401);
             if (!bundle.Spec.Memories.Any(m => m.Name == storeName)) return Results.NotFound(new { error = $"Unknown memory '{storeName}'." });
             return Results.Json(new { storeName, canonical = memory.PeekCanonical(storeName), staged = memory.PeekStaged(storeName).Select(s => new { s.ProposedBy, s.Entry }) });
         });
@@ -804,7 +855,7 @@ public static class ApplianceHostBuilder
         {
             using var reader = new StreamReader(ctx.Request.Body, Encoding.UTF8);
             var rawBody = await reader.ReadToEndAsync(ctx.RequestAborted);
-            if (!string.IsNullOrWhiteSpace(ingressSecret) && !VerifyHmacSha256(rawBody, ingressSecret, ctx.Request.Headers["X-AutoOrg-Signature"].FirstOrDefault()))
+            if (!security.VerifyRawWrite(ctx, rawBody))
                 return Results.Json(new { ok = false, error = "Invalid or missing X-AutoOrg-Signature." }, statusCode: 401);
             if (!bundle.Spec.Memories.Any(m => m.Name == storeName))
                 return Results.NotFound(new { error = $"Unknown memory store '{storeName}'." });

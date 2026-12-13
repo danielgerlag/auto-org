@@ -9,6 +9,7 @@ if (options.ShowHelp || (string.IsNullOrWhiteSpace(options.SpecPath) && string.I
 
 await using var server = await ApplianceHostBuilder.BuildAsync(options);
 Console.WriteLine($"aorg-server ({options.Mode}, cluster={options.ClusterMode}) listening on http://{options.BindHost}:{options.Port}" +
-                  (options.EnableUi ? $" (UI: http://{options.BindHost}:{options.Port}/ui)" : ""));
+                  (options.AdminPort is { } ap && ap != options.Port ? $" (admin/internal: http://{options.BindHost}:{ap})" : "") +
+                  (options.EnableUi ? $" (UI: http://{options.BindHost}:{options.AdminPort ?? options.Port}/ui)" : ""));
 await server.App.RunAsync();
 return 0;

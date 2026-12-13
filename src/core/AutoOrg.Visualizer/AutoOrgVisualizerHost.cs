@@ -28,7 +28,8 @@ public sealed record VisualizerOptions(
     Func<string, Dictionary<string, object?>, CancellationToken, Task<Dictionary<string, object?>>>? PrepareInboundPayload = null,
     Func<string>? GetRawAorgSource = null,
     Func<HttpContext, string, bool>? AuthorizeWrite = null,
-    SignedApprovalVerifier? ApprovalVerifier = null);
+    SignedApprovalVerifier? ApprovalVerifier = null,
+    Func<HttpContext, bool>? AuthorizeRead = null);
 
 public static class AutoOrgVisualizerHost
 {
@@ -70,10 +71,15 @@ public static class AutoOrgVisualizerHost
         var uiHtml = LoadEmbeddedUiHtml();
         var defaultEntry = ResolveDefaultEntry(options.Spec, options.PresetScenarios);
 
-        app.MapGet(uiPath, () => Results.Content(uiHtml, "text/html; charset=utf-8"));
+        app.MapGet(uiPath, (HttpContext ctx) =>
+            options.AuthorizeRead is not null && !options.AuthorizeRead(ctx)
+                ? Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401)
+                : Results.Content(uiHtml, "text/html; charset=utf-8"));
 
-        app.MapGet("/api/bootstrap", () =>
+        app.MapGet("/api/bootstrap", (HttpContext ctx) =>
         {
+            if (options.AuthorizeRead is not null && !options.AuthorizeRead(ctx))
+                return Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401);
             var activeSpec = options.Engine.ActiveBundle.Spec;
             var topology = OrgTopologyBuilder.BuildTopology(activeSpec, options.FoundryConfig, options.VerifyReport);
             var memories = activeSpec.Memories.ToDictionary(
@@ -111,6 +117,11 @@ public static class AutoOrgVisualizerHost
 
         app.MapGet("/api/stream", async (HttpContext ctx) =>
         {
+            if (options.AuthorizeRead is not null && !options.AuthorizeRead(ctx))
+            {
+                ctx.Response.StatusCode = 401;
+                return;
+            }
             ctx.Response.Headers.ContentType = "text/event-stream";
             ctx.Response.Headers.CacheControl = "no-cache";
             ctx.Response.Headers.Connection = "keep-alive";

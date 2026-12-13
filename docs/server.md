@@ -59,7 +59,7 @@ aorg-server \
 ```
 
 - `--bundle` defaults to `--proof-policy strict-formal`, rejecting unverified or dev-only bundles at boot (pass `--proof-policy dev` only for staging/dev bundles).
-- All CLI options also accept environment variables (`AORG_MODE`, `AORG_SPEC`, `AORG_BUNDLE`, `AORG_BINDINGS`, `AORG_PROOF_POLICY`, `AORG_CLUSTER`, `AORG_CLUSTER_SECRET`, `AORG_HOST`, `AORG_PORT`, `AORG_UI`, `AORG_WATCH`, `AORG_MOCK_TOOLS`, `AORG_APPROVALS`, `AORG_ORLEANS_LOCALHOST`, `POD_IP`, `POD_NAME`, `CLUSTER_HEADLESS_HOST`, `ORLEANS_STORAGE_CONN`, `ORLEANS_TABLE_URI`).
+- All CLI options also accept environment variables (`AORG_MODE`, `AORG_SPEC`, `AORG_BUNDLE`, `AORG_BINDINGS`, `AORG_PROOF_POLICY`, `AORG_CLUSTER`, `AORG_CLUSTER_SECRET`, `AORG_HOST`, `AORG_PORT`, `AORG_ADMIN_PORT`, `AORG_UI`, `AORG_WATCH`, `AORG_MOCK_TOOLS`, `AORG_APPROVALS`, `AORG_ORLEANS_LOCALHOST`, `POD_IP`, `POD_NAME`, `CLUSTER_HEADLESS_HOST`, `ORLEANS_STORAGE_CONN`, `ORLEANS_TABLE_URI`).
 
 ### Minimal container image
 
@@ -108,10 +108,26 @@ url = "https://pricing.internal/externs/calc_discount"
 timeout_sec = 10
 
 [server]
+# 1. Data-plane ingress HMAC (with optional 300s replay-window timestamp enforcement)
 ingress_hmac_secret = "${INGRESS_HMAC_SECRET}"
+ingress_require_timestamp = true       # require X-AutoOrg-Timestamp + method/path/sender-bound HMAC
+ingress_max_skew_sec = 300
+
+# 2. Signed webhook egress
 egress_webhook_url = "https://webhooks.internal/autoorg-events"
 egress_hmac_secret = "${EGRESS_HMAC_SECRET}"
-approval_mode = "interactive"          # "interactive" | "auto" | "deferred" | "webhook"
+
+# 3. Read/admin endpoint auth (Bearer API key and/or Microsoft Entra ID OIDC JWT)
+admin_api_key = "${ADMIN_API_KEY}"
+oidc_authority = "https://login.microsoftonline.com/${AZURE_TENANT_ID}/v2.0"
+oidc_audience = "api://${AUTOORG_APP_ID}"
+# Or for self-hosted HS256 JWTs:
+# jwt_hmac_secret = "${JWT_HMAC_SECRET}"
+# jwt_issuer = "https://idp.internal"
+# jwt_audience = "api://aorg-server"
+
+# 4. Human role approvals (Entra JWT role/principal claims OR HMAC-signed webhook callbacks)
+approval_mode = "deferred"             # "interactive" | "auto" | "deferred" | "webhook"
 approval_hmac_secret = "${APPROVAL_HMAC_SECRET}"
 approval_role.FinanceLead = "*@finance.corp"
 ```
@@ -227,3 +243,63 @@ See [Deploying to Azure](/deploy-azure) for full AKS setup, Entra ID RBAC, and `
 | `POST /v1/approvals/{requestId}/decide` / `POST /v1/approvals/callback` | Approve or reject a parked request (verifies `SignedApprovalVerifier` HMAC + role principals when configured) |
 | `GET /v1/flights` | Flight log of recent turns, tool calls, and decisions |
 | `GET /ui` | Embedded live SVG Visualizer UI (when `--ui` is enabled) |
+
+---
+
+## 6. Securing network endpoints in production
+
+`aorg-server` supports defense-in-depth across four layers: port isolation, cryptographic ingress signing, Bearer/OIDC authentication, and Kubernetes network policies.
+
+### Endpoint security matrix
+
+| Endpoint group | Port (when `--admin-port` set) | Auth enforced by `aorg-server` |
+| :--- | :--- | :--- |
+| `GET /healthz` | Public (`:8080`) & Admin (`:8081`) | None (K8s readiness/liveness probe; returns non-PII org/hash metadata only) |
+| `POST /v1/ingress/{target}/{msgType}` | Public (`:8080`) | `X-AutoOrg-Signature` HMAC-SHA256 (`ingress_hmac_secret`). When `ingress_require_timestamp = true` (or `X-AutoOrg-Timestamp` is sent), verifies method, path, sender, `Idempotency-Key`, body, and `ingress_max_skew_sec` (default 300s) against replay |
+| `POST /v1/approvals/{id}/decide`, `POST /v1/approvals/callback` | Public (`:8080`) | Verified **OIDC/Entra JWT** (`roles` claim or `preferred_username`/`upn`/`email` matching `approval_role.<Role>`) **or** `SignedApprovalVerifier` HMAC (`approval_hmac_secret`) |
+| `POST /internal/deliver` | Admin (`:8081`) only | Mounted only with `--cluster rendezvous`; constant-time `X-AutoOrg-Cluster-Secret` (`AORG_CLUSTER_SECRET`, falling back to `ingress_hmac_secret`) |
+| `GET /v1/state*`, `GET /v1/memories/*`, `GET /v1/flights`, `GET /v1/approvals/pending`, `GET /ring`, `GET /ui`, `/api/bootstrap`, `/api/stream` | Admin (`:8081`) only | `admin_api_key` (`Authorization: Bearer <key>` or `X-AutoOrg-Api-Key`) **or** verified OIDC/JWT Bearer token |
+| `POST /v1/memories/{name}/curate`, `/api/dispatch`, `/api/memory/{name}/curate`, `/api/approvals/mode` | Admin (`:8081`) only | `X-AutoOrg-Signature` HMAC (`ingress_hmac_secret`) **or** verified OIDC/JWT Bearer token |
+
+### Split public and internal/admin ports (`--admin-port`)
+
+Pass `--admin-port 8081` (or `AORG_ADMIN_PORT=8081`) in production so Kestrel listens on two ports:
+- **`:8080` (public data plane):** accepts only `/v1/ingress/*`, `/v1/approvals/{id}/decide`, `/v1/approvals/callback`, and `/healthz`. Requests to `/internal/deliver`, `/v1/state*`, `/v1/memories/*`, `/v1/flights`, `/ring`, `/v1/approvals/pending`, `/ui`, or `/api/*` on `:8080` return `404 Not Found`.
+- **`:8081` (private admin/cluster plane):** serves peer-to-peer Rendezvous forwarding (`OrgClusterRouter` automatically targets `AdminPort` when set), state/memory inspection, curation, and the optional Visualizer UI. Point your external LoadBalancer/Ingress only at `:8080`, and point your headless peer Service (`myorg-headless`) at `:8081`.
+
+### Kubernetes `NetworkPolicy` and TLS termination
+
+Terminate TLS at your Ingress controller, Azure Application Gateway, or Azure API Management in front of `:8080`, and lock down internal peer ports (`8081`, Orleans `11111`/`30000`) to same-deployment pods:
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: myorg-cluster-isolation
+spec:
+  podSelector:
+    matchLabels:
+      app: myorg
+  policyTypes: [Ingress]
+  ingress:
+    # Public data-plane port from your ingress controller / gateway namespace only
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ingress-nginx
+      ports:
+        - protocol: TCP
+          port: 8080
+    # Internal Rendezvous (/internal/deliver) and Orleans silo ports from peer pods only
+    - from:
+        - podSelector:
+            matchLabels:
+              app: myorg
+      ports:
+        - protocol: TCP
+          port: 8081
+        - protocol: TCP
+          port: 11111
+        - protocol: TCP
+          port: 30000
+```

@@ -1,6 +1,9 @@
 using System.Collections.Concurrent;
+using System.IdentityModel.Tokens.Jwt;
 using System.Net;
+using System.Net.Http.Headers;
 using System.Net.Sockets;
+using System.Security.Claims;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -11,6 +14,7 @@ using AutoOrg.Verify;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
+using Microsoft.IdentityModel.Tokens;
 using Xunit;
 
 namespace AutoOrg.Tests;
@@ -747,6 +751,189 @@ public sealed class ApplianceServerTests
             await extSrv.App.StopAsync();
 
             await whApp.StopAsync();
+        }
+        finally
+        {
+            try { Directory.Delete(tmpDir, recursive: true); } catch { }
+        }
+    }
+
+    private static string CreateTestJwt(string secret, string issuer, string audience, string username, string? role = null)
+    {
+        var key = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(secret));
+        var creds = new SigningCredentials(key, SecurityAlgorithms.HmacSha256);
+        var claims = new List<Claim> { new("preferred_username", username), new("sub", username) };
+        if (!string.IsNullOrWhiteSpace(role)) claims.Add(new Claim("roles", role));
+        var token = new JwtSecurityToken(issuer, audience, claims, expires: DateTime.UtcNow.AddMinutes(10), signingCredentials: creds);
+        return new JwtSecurityTokenHandler().WriteToken(token);
+    }
+
+    [Fact]
+    public async Task ApplianceServer_AdminPortIsolation_TimestampedIngress_ApiKey_And_JwtApprovals()
+    {
+        var tmpDir = Path.Combine(Path.GetTempPath(), $"aorg-srv-sec-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmpDir);
+        try
+        {
+            var specPath = Path.Combine(tmpDir, "shop.aorg");
+            await File.WriteAllTextAsync(specPath, ApplianceSpecV1);
+
+            const string ingSecret = "timestamped-ingress-secret";
+            const string adminKey = "super-admin-api-key-123";
+            const string jwtSecret = "super-long-hs256-jwt-signing-secret-for-tests-32+bytes";
+            const string jwtIssuer = "https://idp.autoorg.test";
+            const string jwtAud = "api://autoorg-server";
+
+            var bindingsPath = Path.Combine(tmpDir, "aorg.prod.toml");
+            await File.WriteAllTextAsync(bindingsPath, $"""
+                [server]
+                ingress_hmac_secret = "{ingSecret}"
+                ingress_require_timestamp = true
+                ingress_max_skew_sec = 300
+                admin_api_key = "{adminKey}"
+                jwt_hmac_secret = "{jwtSecret}"
+                jwt_issuer = "{jwtIssuer}"
+                jwt_audience = "{jwtAud}"
+                approval_mode = "interactive"
+                approval_role.FinanceLead = "*@finance.corp"
+                """);
+
+            var pubPort = GetFreePort();
+            var adminPort = GetFreePort();
+            await using var server = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
+            {
+                SpecPath = specPath,
+                BindingsPath = bindingsPath,
+                MockTools = true,
+                ClusterMode = "rendezvous",
+                ClusterSecret = "internal-cluster-secret",
+                BindHost = "127.0.0.1",
+                Port = pubPort,
+                AdminPort = adminPort,
+                PodIp = "127.0.0.1",
+                StaticPeers = [new ClusterPeer("127.0.0.1", $"http://127.0.0.1:{adminPort}")],
+                EnableUi = true
+            });
+            await server.App.StartAsync();
+
+            using var pubHttp = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{pubPort}") };
+            using var adminHttp = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{adminPort}") };
+
+            // 1. /healthz works on both ports; admin/internal endpoints MUST return 404 on the public port!
+            Assert.Equal(HttpStatusCode.OK, (await pubHttp.GetAsync("/healthz")).StatusCode);
+            Assert.Equal(HttpStatusCode.OK, (await adminHttp.GetAsync("/healthz")).StatusCode);
+            foreach (var adminPath in new[] { "/v1/state", "/v1/flights", "/ring", "/v1/approvals/pending", "/ui", "/api/bootstrap" })
+                Assert.Equal(HttpStatusCode.NotFound, (await pubHttp.GetAsync(adminPath)).StatusCode);
+            Assert.Equal(HttpStatusCode.NotFound, (await pubHttp.PostAsync("/internal/deliver", new StringContent("{}", Encoding.UTF8, "application/json"))).StatusCode);
+
+            // 2. Admin port MUST require admin_api_key OR valid Bearer JWT for read/UI endpoints!
+            Assert.Equal(HttpStatusCode.Unauthorized, (await adminHttp.GetAsync("/v1/state")).StatusCode);
+            Assert.Equal(HttpStatusCode.Unauthorized, (await adminHttp.GetAsync("/ui")).StatusCode);
+            Assert.Equal(HttpStatusCode.Unauthorized, (await adminHttp.GetAsync("/api/bootstrap")).StatusCode);
+
+            using (var keyReq = new HttpRequestMessage(HttpMethod.Get, "/v1/state"))
+            {
+                keyReq.Headers.Add("X-AutoOrg-Api-Key", adminKey);
+                Assert.Equal(HttpStatusCode.OK, (await adminHttp.SendAsync(keyReq)).StatusCode);
+            }
+            using (var bearerKeyReq = new HttpRequestMessage(HttpMethod.Get, "/ui"))
+            {
+                bearerKeyReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", adminKey);
+                Assert.Equal(HttpStatusCode.OK, (await adminHttp.SendAsync(bearerKeyReq)).StatusCode);
+            }
+
+            // 3. Timestamped replay-protected ingress signatures (`ingress_require_timestamp = true`)
+            var orderBody = JsonSerializer.Serialize(new
+            {
+                correlationId = "TS-ORD-1",
+                sender = "Gateway",
+                envelopeId = "env-ts-1",
+                payload = new { order_id = "TS-ORD-1", amount_usd = 800 }
+            });
+            var orderBytes = Encoding.UTF8.GetBytes(orderBody);
+
+            // 3a. Raw-body HMAC without X-AutoOrg-Timestamp MUST fail with 401
+            using (var noTsReq = new HttpRequestMessage(HttpMethod.Post, "/v1/ingress/CheckoutActor/PlaceOrder"))
+            {
+                noTsReq.Headers.Add("X-AutoOrg-Signature", ComputeHmac(orderBody, ingSecret));
+                noTsReq.Content = new StringContent(orderBody, Encoding.UTF8, "application/json");
+                Assert.Equal(HttpStatusCode.Unauthorized, (await pubHttp.SendAsync(noTsReq)).StatusCode);
+            }
+
+            // 3b. Stale timestamp (10 min ago) MUST fail with 401 (replay protection!)
+            var staleTs = (DateTimeOffset.UtcNow.ToUnixTimeSeconds() - 600).ToString();
+            var staleSig = SignedApprovalVerifier.ComputeIngressSignature(ingSecret, "POST", "/v1/ingress/CheckoutActor/PlaceOrder", "Gateway", "env-ts-1", staleTs, orderBytes);
+            using (var staleReq = new HttpRequestMessage(HttpMethod.Post, "/v1/ingress/CheckoutActor/PlaceOrder"))
+            {
+                staleReq.Headers.Add("X-AutoOrg-Timestamp", staleTs);
+                staleReq.Headers.Add("X-AutoOrg-Signature", staleSig);
+                staleReq.Content = new StringContent(orderBody, Encoding.UTF8, "application/json");
+                Assert.Equal(HttpStatusCode.Unauthorized, (await pubHttp.SendAsync(staleReq)).StatusCode);
+            }
+
+            // 3c. Fresh timestamped signature succeeds and parks high-value order on FinanceLead gate!
+            var freshTs = DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString();
+            var freshSig = SignedApprovalVerifier.ComputeIngressSignature(ingSecret, "POST", "/v1/ingress/CheckoutActor/PlaceOrder", "Gateway", "env-ts-1", freshTs, orderBytes);
+            var ingressTask = Task.Run(async () =>
+            {
+                using var freshReq = new HttpRequestMessage(HttpMethod.Post, "/v1/ingress/CheckoutActor/PlaceOrder");
+                freshReq.Headers.Add("X-AutoOrg-Timestamp", freshTs);
+                freshReq.Headers.Add("X-AutoOrg-Signature", freshSig);
+                freshReq.Content = new StringContent(orderBody, Encoding.UTF8, "application/json");
+                return await pubHttp.SendAsync(freshReq);
+            });
+
+            // 4. JWT Bearer auth on admin read + JWT-backed human role approval (zero HMAC needed!)
+            var cfoJwt = CreateTestJwt(jwtSecret, jwtIssuer, jwtAud, "cfo@finance.corp", role: "FinanceLead");
+            var internJwt = CreateTestJwt(jwtSecret, jwtIssuer, jwtAud, "intern@other.org", role: "Intern");
+
+            string? reqId = null;
+            for (int i = 0; i < 40 && reqId is null; i++)
+            {
+                using var pendReq = new HttpRequestMessage(HttpMethod.Get, "/v1/approvals/pending");
+                pendReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", cfoJwt);
+                var pResp = await adminHttp.SendAsync(pendReq);
+                pResp.EnsureSuccessStatusCode();
+                var pend = JsonDocument.Parse(await pResp.Content.ReadAsStringAsync()).RootElement.GetProperty("pending");
+                if (pend.GetArrayLength() > 0) reqId = pend[0].GetProperty("requestId").GetString();
+                else await Task.Delay(50);
+            }
+            Assert.NotNull(reqId);
+
+            // 4a. Unauthenticated approval decision -> 401
+            Assert.Equal(HttpStatusCode.Unauthorized, (await pubHttp.PostAsync($"/v1/approvals/{reqId}/decide",
+                new StringContent("""{"approved":true}""", Encoding.UTF8, "application/json"))).StatusCode);
+
+            // 4b. Authenticated Intern JWT (wrong role & domain) -> 403
+            using (var denyReq = new HttpRequestMessage(HttpMethod.Post, $"/v1/approvals/{reqId}/decide"))
+            {
+                denyReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", internJwt);
+                denyReq.Content = new StringContent("""{"approved":true}""", Encoding.UTF8, "application/json");
+                Assert.Equal(HttpStatusCode.Forbidden, (await pubHttp.SendAsync(denyReq)).StatusCode);
+            }
+
+            // 4c. Authenticated FinanceLead JWT approves cleanly -> settles TS-ORD-1!
+            using (var allowReq = new HttpRequestMessage(HttpMethod.Post, $"/v1/approvals/{reqId}/decide"))
+            {
+                allowReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", cfoJwt);
+                allowReq.Content = new StringContent("""{"approved":true,"reason":"Approved via Entra JWT"}""", Encoding.UTF8, "application/json");
+                var allowResp = await pubHttp.SendAsync(allowReq);
+                allowResp.EnsureSuccessStatusCode();
+            }
+
+            var finalIngress = await ingressTask;
+            finalIngress.EnsureSuccessStatusCode();
+
+            using (var stateReq = new HttpRequestMessage(HttpMethod.Get, "/v1/state/CheckoutActor/TS-ORD-1"))
+            {
+                stateReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", cfoJwt);
+                var stResp = await adminHttp.SendAsync(stateReq);
+                stResp.EnsureSuccessStatusCode();
+                var stJson = JsonDocument.Parse(await stResp.Content.ReadAsStringAsync()).RootElement;
+                Assert.True(stJson.GetProperty("fields").GetProperty("settled").GetBoolean());
+            }
+
+            await server.App.StopAsync();
         }
         finally
         {

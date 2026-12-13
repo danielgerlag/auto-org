@@ -76,7 +76,15 @@ public sealed record ServerBindingEntry(
     string? ApprovalMode = null,
     string? ApprovalHmacSecret = null,
     string? ApprovalWebhookUrl = null,
-    IReadOnlyDictionary<string, IReadOnlyList<string>>? ApprovalRolePrincipals = null);
+    IReadOnlyDictionary<string, IReadOnlyList<string>>? ApprovalRolePrincipals = null,
+    string? AdminApiKey = null,
+    string? OidcAuthority = null,
+    string? OidcAudience = null,
+    string? JwtHmacSecret = null,
+    string? JwtIssuer = null,
+    string? JwtAudience = null,
+    bool IngressRequireTimestamp = false,
+    int IngressMaxSkewSeconds = 300);
 public sealed record SkillBindingEntry(string SourcePath);
 
 public sealed record OrgBindingsConfig(
@@ -251,6 +259,10 @@ public static class OrgBindingsLoader
                         if (items.Length > 0) rolePrincipals[roleName] = items;
                     }
                 }
+                bool reqTs = currentProps.TryGetValue("ingress_require_timestamp", out var rts)
+                    && string.Equals(rts, "true", StringComparison.OrdinalIgnoreCase);
+                int maxSkew = currentProps.TryGetValue("ingress_max_skew_sec", out var msk) && int.TryParse(msk, NumberStyles.Integer, CultureInfo.InvariantCulture, out var msv) && msv > 0
+                    ? msv : 300;
                 serverBinding = new ServerBindingEntry(
                     IngressHmacSecret: currentProps.GetValueOrDefault("ingress_hmac_secret"),
                     EgressWebhookUrl: currentProps.GetValueOrDefault("egress_webhook_url"),
@@ -258,7 +270,15 @@ public static class OrgBindingsLoader
                     ApprovalMode: currentProps.GetValueOrDefault("approval_mode"),
                     ApprovalHmacSecret: currentProps.GetValueOrDefault("approval_hmac_secret"),
                     ApprovalWebhookUrl: currentProps.GetValueOrDefault("approval_webhook_url"),
-                    ApprovalRolePrincipals: rolePrincipals.Count > 0 ? rolePrincipals : null);
+                    ApprovalRolePrincipals: rolePrincipals.Count > 0 ? rolePrincipals : null,
+                    AdminApiKey: currentProps.GetValueOrDefault("admin_api_key"),
+                    OidcAuthority: currentProps.GetValueOrDefault("oidc_authority"),
+                    OidcAudience: currentProps.GetValueOrDefault("oidc_audience"),
+                    JwtHmacSecret: currentProps.GetValueOrDefault("jwt_hmac_secret"),
+                    JwtIssuer: currentProps.GetValueOrDefault("jwt_issuer"),
+                    JwtAudience: currentProps.GetValueOrDefault("jwt_audience"),
+                    IngressRequireTimestamp: reqTs,
+                    IngressMaxSkewSeconds: maxSkew);
             }
             else if (section.StartsWith("skills.", StringComparison.Ordinal))
             {

@@ -8,5 +8,5 @@ WORKDIR /app
 COPY --from=build /app/publish .
 ENV AORG_HOST=0.0.0.0
 ENV AORG_PORT=8080
-EXPOSE 8080 11111 30000
+EXPOSE 8080 8081 11111 30000
 ENTRYPOINT ["dotnet", "aorg-server.dll"]

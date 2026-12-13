@@ -1,0 +1,250 @@
+using System.Security.Claims;
+using System.Security.Cryptography;
+using System.Text;
+using AutoOrg.Core;
+using AutoOrg.Runtime.Foundry;
+using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.IdentityModel.Tokens;
+
+namespace AutoOrg.Server;
+
+public sealed class ServerSecurityPolicy
+{
+    private readonly string? _adminApiKey;
+    private readonly bool _jwtEnabled;
+    private readonly string? _ingressSecret;
+    private readonly bool _ingressRequireTimestamp;
+    private readonly int _ingressMaxSkewSeconds;
+    private readonly IReadOnlyDictionary<string, IReadOnlyList<string>>? _rolePrincipals;
+
+    public bool JwtEnabled => _jwtEnabled;
+    public bool ReadAuthRequired => !string.IsNullOrWhiteSpace(_adminApiKey) || _jwtEnabled;
+    public bool IngressAuthRequired => !string.IsNullOrWhiteSpace(_ingressSecret);
+
+    public ServerSecurityPolicy(ServerBindingEntry? cfg)
+    {
+        _adminApiKey = string.IsNullOrWhiteSpace(cfg?.AdminApiKey) ? null : cfg.AdminApiKey;
+        _jwtEnabled = !string.IsNullOrWhiteSpace(cfg?.OidcAuthority) || !string.IsNullOrWhiteSpace(cfg?.JwtHmacSecret);
+        _ingressSecret = string.IsNullOrWhiteSpace(cfg?.IngressHmacSecret) ? null : cfg.IngressHmacSecret;
+        _ingressRequireTimestamp = cfg?.IngressRequireTimestamp ?? false;
+        _ingressMaxSkewSeconds = cfg is { IngressMaxSkewSeconds: > 0 } ? cfg.IngressMaxSkewSeconds : 300;
+        _rolePrincipals = cfg?.ApprovalRolePrincipals;
+    }
+
+    public static void ConfigureBuilder(WebApplicationBuilder builder, AutoOrgServerOptions options, ServerBindingEntry? cfg)
+    {
+        var urls = new List<string> { $"http://{options.BindHost}:{options.Port}" };
+        if (options.AdminPort is { } adminPort && adminPort != options.Port)
+            urls.Add($"http://{options.BindHost}:{adminPort}");
+        builder.WebHost.UseUrls(urls.ToArray());
+
+        bool hasOidc = !string.IsNullOrWhiteSpace(cfg?.OidcAuthority);
+        bool hasHmacJwt = !string.IsNullOrWhiteSpace(cfg?.JwtHmacSecret);
+        if (hasOidc || hasHmacJwt)
+        {
+            builder.Services
+                .AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
+                .AddJwtBearer(o =>
+                {
+                    o.MapInboundClaims = false;
+                    if (hasOidc)
+                    {
+                        o.Authority = cfg!.OidcAuthority;
+                        o.Audience = cfg.OidcAudience;
+                        o.RequireHttpsMetadata = !cfg.OidcAuthority!.StartsWith("http://127.0.0.1", StringComparison.OrdinalIgnoreCase)
+                                                 && !cfg.OidcAuthority.StartsWith("http://localhost", StringComparison.OrdinalIgnoreCase);
+                    }
+                    else
+                    {
+                        var keyBytes = Encoding.UTF8.GetBytes(cfg!.JwtHmacSecret!);
+                        o.TokenValidationParameters = new TokenValidationParameters
+                        {
+                            ValidateIssuerSigningKey = true,
+                            IssuerSigningKey = new SymmetricSecurityKey(keyBytes),
+                            ValidateIssuer = !string.IsNullOrWhiteSpace(cfg.JwtIssuer),
+                            ValidIssuer = cfg.JwtIssuer,
+                            ValidateAudience = !string.IsNullOrWhiteSpace(cfg.JwtAudience),
+                            ValidAudience = cfg.JwtAudience,
+                            ValidateLifetime = true,
+                            ClockSkew = TimeSpan.FromSeconds(30)
+                        };
+                    }
+                });
+        }
+    }
+
+    public void ConfigureMiddleware(WebApplication app, AutoOrgServerOptions options)
+    {
+        if (options.AdminPort is { } adminPort && adminPort != options.Port)
+        {
+            // Enforce strict Kestrel port isolation: admin/internal endpoints are unreachable on the public data-plane port
+            app.Use(async (ctx, next) =>
+            {
+                if (ctx.Connection.LocalPort == options.Port && IsAdminOrInternalPath(ctx.Request.Path))
+                {
+                    ctx.Response.StatusCode = 404;
+                    await ctx.Response.WriteAsJsonAsync(new { ok = false, error = "Not found on public port." });
+                    return;
+                }
+                await next();
+            });
+        }
+
+        if (_jwtEnabled)
+            app.UseAuthentication();
+    }
+
+    public static bool IsAdminOrInternalPath(PathString path)
+    {
+        var p = path.Value ?? "";
+        return p.StartsWith("/internal/", StringComparison.OrdinalIgnoreCase)
+            || p.Equals("/ring", StringComparison.OrdinalIgnoreCase)
+            || p.Equals("/v1/state", StringComparison.OrdinalIgnoreCase)
+            || p.StartsWith("/v1/state/", StringComparison.OrdinalIgnoreCase)
+            || p.StartsWith("/v1/memories/", StringComparison.OrdinalIgnoreCase)
+            || p.Equals("/v1/flights", StringComparison.OrdinalIgnoreCase)
+            || p.Equals("/v1/approvals/pending", StringComparison.OrdinalIgnoreCase)
+            || p.Equals("/ui", StringComparison.OrdinalIgnoreCase)
+            || p.StartsWith("/ui/", StringComparison.OrdinalIgnoreCase)
+            || p.StartsWith("/api/", StringComparison.OrdinalIgnoreCase);
+    }
+
+    public bool AuthorizeRead(HttpContext ctx)
+    {
+        if (!ReadAuthRequired) return true;
+        if (_jwtEnabled && ctx.User.Identity?.IsAuthenticated == true) return true;
+
+        if (_adminApiKey is not null)
+        {
+            var apiKeyHeader = ctx.Request.Headers["X-AutoOrg-Api-Key"].FirstOrDefault();
+            if (FixedTimeEquals(apiKeyHeader, _adminApiKey)) return true;
+
+            var auth = ctx.Request.Headers.Authorization.FirstOrDefault();
+            if (!string.IsNullOrWhiteSpace(auth) && auth.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
+            {
+                var token = auth["Bearer ".Length..].Trim();
+                if (FixedTimeEquals(token, _adminApiKey)) return true;
+            }
+        }
+        return false;
+    }
+
+    public bool VerifyRawWrite(HttpContext ctx, string rawBody)
+    {
+        if (string.IsNullOrWhiteSpace(_ingressSecret)) return true;
+        if (_jwtEnabled && ctx.User.Identity?.IsAuthenticated == true) return true;
+        var sig = ctx.Request.Headers["X-AutoOrg-Signature"].FirstOrDefault();
+        return SignedApprovalVerifier.VerifyWebhookSignature(_ingressSecret, Encoding.UTF8.GetBytes(rawBody), sig);
+    }
+
+    public bool VerifyIngress(
+        HttpContext ctx,
+        string rawBody,
+        string sender,
+        string? envelopeId,
+        out string error)
+    {
+        error = "";
+        if (string.IsNullOrWhiteSpace(_ingressSecret)) return true;
+
+        var sigHeader = ctx.Request.Headers["X-AutoOrg-Signature"].FirstOrDefault();
+        var tsHeader = ctx.Request.Headers["X-AutoOrg-Timestamp"].FirstOrDefault();
+        var rawBytes = Encoding.UTF8.GetBytes(rawBody);
+
+        if (_ingressRequireTimestamp || !string.IsNullOrWhiteSpace(tsHeader))
+        {
+            if (string.IsNullOrWhiteSpace(tsHeader))
+            {
+                error = "Missing required X-AutoOrg-Timestamp header.";
+                return false;
+            }
+            var idemHeader = ctx.Request.Headers["Idempotency-Key"].FirstOrDefault() ?? envelopeId;
+            var ok = SignedApprovalVerifier.VerifyIngressSignature(
+                _ingressSecret,
+                ctx.Request.Method,
+                ctx.Request.Path.Value ?? "/",
+                sender,
+                idemHeader,
+                tsHeader,
+                rawBytes,
+                sigHeader,
+                _ingressMaxSkewSeconds);
+            if (!ok)
+                error = "Invalid or expired timestamped X-AutoOrg-Signature.";
+            return ok;
+        }
+
+        if (!SignedApprovalVerifier.VerifyWebhookSignature(_ingressSecret, rawBytes, sigHeader))
+        {
+            error = "Invalid or missing X-AutoOrg-Signature.";
+            return false;
+        }
+        return true;
+    }
+
+    public bool TryAuthorizeJwtApproval(HttpContext ctx, string roleName, out string principalId, out string error)
+    {
+        principalId = "";
+        error = "";
+        if (!_jwtEnabled || ctx.User.Identity?.IsAuthenticated != true)
+            return false;
+
+        principalId = ctx.User.FindFirst("preferred_username")?.Value
+            ?? ctx.User.FindFirst("upn")?.Value
+            ?? ctx.User.FindFirst("email")?.Value
+            ?? ctx.User.FindFirst(ClaimTypes.Email)?.Value
+            ?? ctx.User.FindFirst(ClaimTypes.Name)?.Value
+            ?? ctx.User.FindFirst("sub")?.Value
+            ?? "jwt-principal";
+
+        var jwtRoles = ctx.User.FindAll("roles")
+            .Concat(ctx.User.FindAll(ClaimTypes.Role))
+            .Concat(ctx.User.FindAll("role"))
+            .Select(c => c.Value)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        if (jwtRoles.Contains(roleName))
+            return true;
+
+        if (_rolePrincipals is not null && _rolePrincipals.TryGetValue(roleName, out var allowed))
+        {
+            foreach (var pattern in allowed)
+            {
+                if (MatchesPrincipalPattern(pattern, principalId))
+                    return true;
+            }
+            error = $"JWT principal '{principalId}' is not authorized for role '{roleName}'.";
+            return false;
+        }
+
+        // If no role mapping is configured at all, require explicit role claim match on JWT
+        error = $"JWT principal '{principalId}' lacks role claim '{roleName}'.";
+        return false;
+    }
+
+    private static bool MatchesPrincipalPattern(string pattern, string principalId)
+    {
+        if (string.IsNullOrWhiteSpace(principalId)) return false;
+        if (pattern == "*") return true;
+        if (string.Equals(pattern, principalId, StringComparison.OrdinalIgnoreCase)) return true;
+        if (pattern.StartsWith("*@", StringComparison.Ordinal))
+        {
+            var at = principalId.IndexOf('@');
+            if (at <= 0 || at != principalId.LastIndexOf('@')) return false;
+            return string.Equals(principalId[(at + 1)..], pattern[2..], StringComparison.OrdinalIgnoreCase);
+        }
+        return false;
+    }
+
+    public static bool FixedTimeEquals(string? a, string b)
+    {
+        if (string.IsNullOrEmpty(a)) return false;
+        var ba = Encoding.UTF8.GetBytes(a);
+        var bb = Encoding.UTF8.GetBytes(b);
+        return ba.Length == bb.Length && CryptographicOperations.FixedTimeEquals(ba, bb);
+    }
+}
