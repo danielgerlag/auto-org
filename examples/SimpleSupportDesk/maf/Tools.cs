@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using AutoOrg.Core;
+using AutoOrg.Runtime;
 using AutoOrg.Runtime.Foundry;
 using SimpleSupportDesk.Contracts;
 

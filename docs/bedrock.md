@@ -138,7 +138,9 @@ Provider, model id, and region live in the bindings file. They are not part of `
 
 ## Packages
 
-The .NET driver is the `AutoOrg.Runtime.Bedrock` package (`AWSSDK.BedrockRuntime`). It does not reference `AutoOrg.Runtime.Foundry`. The MAF host (`AutoOrg.Runtime.Maf`) only sees `IOrgModelDriver`. `aorg-server` calls `FoundryModelDriver.Register()` and `BedrockModelDriver.Register()`; a Bedrock-only host registers Bedrock alone. `[foundry]` and `[bedrock]` are opaque provider sections on `OrgRuntimeConfig`. Python imports boto3 only when a tier or judge uses Bedrock, and `resolve_model_provider` (in `autoorg-core`) decides which vendor serves a tier: omitted `provider` is Foundry, and `deepagents` uses `backend_provider`.
+The .NET driver is the `AutoOrg.Runtime.Bedrock` package (`AWSSDK.BedrockRuntime`). It does not reference `AutoOrg.Runtime.Foundry`. Provider-neutral types (`OrgRuntimeConfig`, stores, ingress, tools) live in `AutoOrg.Runtime` under `namespace AutoOrg.Runtime`. The MAF host (`AutoOrg.Runtime.Maf`) only sees `IOrgModelDriver`. `aorg-server` calls `FoundryModelDriver.Register()` and `BedrockModelDriver.Register()`; a Bedrock-only host registers Bedrock alone. `[foundry]` and `[bedrock]` are opaque provider sections on `OrgRuntimeConfig`.
+
+On Python, `autoorg.agent_runner.LangGraphAgentRunner` owns the LangGraph loop and compaction routing. `foundry_drivers` and `bedrock_drivers` do not import each other. `resolve_model_provider` (in `autoorg-core`) decides which vendor serves a tier: omitted `provider` is Foundry, and `deepagents` uses `backend_provider`. boto3 is imported only when a tier or judge uses Bedrock.
 
 ```bash
 pip install 'autoorg-langgraph[bedrock]'

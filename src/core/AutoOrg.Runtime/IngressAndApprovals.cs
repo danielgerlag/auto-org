@@ -4,9 +4,8 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using AutoOrg.Core;
-using AutoOrg.Runtime;
 
-namespace AutoOrg.Runtime.Foundry;
+namespace AutoOrg.Runtime;
 
 public sealed record SignedApprovalDecision(
     string CorrelationId,

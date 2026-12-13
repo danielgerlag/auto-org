@@ -3,9 +3,8 @@ using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
 using AutoOrg.Core;
-using AutoOrg.Runtime;
 
-namespace AutoOrg.Runtime.Foundry;
+namespace AutoOrg.Runtime;
 
 /// <summary>
 /// Generic declarative MCP (Model Context Protocol) tool adapter supporting stdio and Streamable HTTP JSON-RPC 2.0.

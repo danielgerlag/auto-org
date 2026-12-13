@@ -53,9 +53,9 @@ from .bedrock_drivers import (
     resolve_bedrock_settings,
     validate_bedrock_bindings,
 )
+from .agent_runner import LangGraphAgentRunner
 from .foundry_drivers import (
     FoundryJudgeDriver,
-    LangGraphFoundryAgentRunner,
     create_foundry_openai_client,
 )
 
@@ -203,7 +203,7 @@ class AutoOrgLangGraphEngine:
         foundry_judge = FoundryJudgeDriver(self.openai_client, decision_tiers, foundry_endpoint=endpoint) if self.openai_client is not None else None
         bedrock_judge = BedrockJudgeDriver(self.bedrock_client, decision_tiers) if self.bedrock_client is not None else None
         self.judge_driver = RoutingJudgeDriver(decision_tiers, foundry_judge, bedrock_judge)
-        self.agent_runner = LangGraphFoundryAgentRunner(
+        self.agent_runner = LangGraphAgentRunner(
             bundle=bundle,
             client=self.openai_client,
             model_tiers=model_tiers,

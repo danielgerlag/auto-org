@@ -1,6 +1,8 @@
 using System.Text.Json;
 using AutoOrg.Core;
+using AutoOrg.Runtime;
 using AutoOrg.Runtime.Foundry;
+using AutoOrg.Runtime.Maf;
 using AutoOrg.Verify;
 using GitHubSoftwareFactory;
 using GitHubSoftwareFactory.Contracts;
@@ -37,8 +39,6 @@ Console.WriteLine($"Verified `{spec.Name}` ({proof.ExploredStates} states, {proo
 
 // 2. Wire Plane 3 MAF Tool Adapters (implementing Roslyn Plane 2 `I*Tool` interfaces!)
 using var clonePool = new RepoClonePool(repoSlug, "maf");
-using AutoOrg.Runtime;
-using AutoOrg.Runtime.Maf;
 var ghApi = new GitHubApiToolAdapter(clonePool);
 IOrgToolAdapter[] tools =
 [

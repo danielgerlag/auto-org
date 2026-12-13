@@ -153,7 +153,7 @@ def test_concrete_memory_backends_isolation_hash_chain_and_thread_store(tmp_path
         JsonFileKvMemoryBackend,
         ScopedMemoryBroker,
     )
-    from autoorg.foundry_drivers import JsonDirThreadStore
+    from autoorg_core.thread_store import JsonDirThreadStore
 
     # 1. JSON KV persists across fresh backend instances
     kv_path = tmp_path / "facts.json"
@@ -218,7 +218,7 @@ def test_all_example_langgraph_bundles_load_in_python_kernel(rel_bundle):
 
 
 def test_review_regressions_pending_effect_nan_tunables_idem_escape_and_thread_keys(tmp_path):
-    from autoorg.foundry_drivers import JsonDirThreadStore
+    from autoorg_core.thread_store import JsonDirThreadStore
 
     # 1. NaN / Inf tunables are rejected by validate_tunables
     bundle = load_bundle()

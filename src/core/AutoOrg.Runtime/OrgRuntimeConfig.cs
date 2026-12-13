@@ -1,5 +1,4 @@
 using AutoOrg.Core;
-using AutoOrg.Runtime;
 
 namespace AutoOrg.Runtime;
 
@@ -53,6 +52,17 @@ public sealed record OrgRuntimeConfig(
             && !value.Contains("${", StringComparison.Ordinal))
             return value;
         return null;
+    }
+
+    public OrgRuntimeConfig WithProviderValue(string provider, string key, string value)
+    {
+        var providers = new Dictionary<string, IReadOnlyDictionary<string, string>>(ProviderSettings, StringComparer.OrdinalIgnoreCase);
+        var section = providers.TryGetValue(provider, out var existing)
+            ? new Dictionary<string, string>(existing, StringComparer.Ordinal)
+            : new Dictionary<string, string>(StringComparer.Ordinal);
+        section[key] = value;
+        providers[provider] = section;
+        return this with { Providers = providers };
     }
 
     public static IReadOnlyDictionary<string, IReadOnlyDictionary<string, string>> Section(

@@ -1,6 +1,6 @@
 using AutoOrg.Core;
 
-namespace AutoOrg.Runtime.Foundry;
+namespace AutoOrg.Runtime;
 
 public interface IOrgExternDispatcher
 {

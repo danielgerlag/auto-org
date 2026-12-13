@@ -39,7 +39,7 @@ OrgFabricEngine CreateEngine()
 {
     var foundry = OrgRuntimeConfig.FromBindingsFile(bindingsPath, spec);
     if (Environment.GetEnvironmentVariable("FOUNDRY_ENDPOINT") is { Length: > 0 } envEndpoint)
-        foundry = foundry with { Endpoint = envEndpoint };
+        foundry = foundry.WithProviderValue("foundry", "endpoint", envEndpoint);
     return new OrgFabricEngine(
         bundle, ProofPolicy.DevBfs, foundry, [],
         new AutoApproveHumanHandler(),
