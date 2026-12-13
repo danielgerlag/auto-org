@@ -68,7 +68,13 @@ To decide the approval interactively yourself, open the browser visualizer (stil
 aorg viz examples/learning-curve/02-human-gate.aorg --mock-tools --port 5180
 ```
 
-Open `http://127.0.0.1:5180` and trigger the `$300` scenario. Execution pauses on the gold `FinanceLead` gate—click **Reject** to watch the payout stay blocked, or **Approve** to watch the post-commit payout fire.
+Or run the same spec as a live no-code HTTP server with the embedded Visualizer UI and `--watch` hot-reload via [`aorg-server`](/server):
+
+```bash
+aorg-server --spec examples/learning-curve/02-human-gate.aorg --mock-tools --port 8080 --ui --watch
+```
+
+Open `http://127.0.0.1:5180` (or `http://127.0.0.1:8080/ui` with `aorg-server`) and trigger the `$300` scenario. Execution pauses on the gold `FinanceLead` gate—click **Reject** to watch the payout stay blocked, or **Approve** to watch the post-commit payout fire.
 
 > **Want to keep climbing offline?** All 6 specs in [Progressive examples](/examples) **verify** offline, and Levels 01, 02, and 05 also **run** completely offline (Levels 03, 04, and 06 call Foundry for live LLM judges/agents). For a deeper offline app, try the [Self-learning loop tutorial](/self-learning-tutorial).
 

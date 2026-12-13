@@ -84,8 +84,19 @@ public static class ApplianceHostBuilder
         if (clusterMode is not ("none" or "rendezvous" or "orleans"))
             throw new ArgumentException($"Unsupported --cluster '{options.ClusterMode}'. Expected 'none', 'rendezvous', or 'orleans'.");
 
-        var tools = DeclarativeToolFactory.CreateFromBindings(config);
+        var tools = DeclarativeToolFactory.CreateFromBindings(config).ToList();
         var externs = DeclarativeExternFactory.CreateFromBindings(config);
+
+        if (options.MockTools)
+        {
+            var boundTools = tools.Select(t => t.ToolName).ToHashSet(StringComparer.Ordinal);
+            foreach (var decl in bundle.Spec.Tools)
+                if (!boundTools.Contains(decl.Name))
+                    tools.Add(new MockToolAdapter(decl.Name));
+
+            if (bundle.Spec.ExternFunctions.Count > 0)
+                externs = new MockExternFallbackDispatcher(externs, bundle.Spec.ExternFunctions);
+        }
 
         var serverCfg = config.ServerBinding;
         var approvalMode = (options.ApprovalModeOverride
@@ -688,6 +699,38 @@ internal sealed class DeferredApprovalHandler : IHumanApprovalHandler
 {
     public Task<HumanApprovalDecision> RequestApprovalAsync(HumanApprovalRequest request, CancellationToken ct = default)
         => Task.FromResult(new HumanApprovalDecision(false, "deferred", "DEFERRED_OUT_OF_BAND"));
+}
+
+internal sealed class MockToolAdapter(string toolName) : IOrgToolAdapter
+{
+    public string ToolName => toolName;
+    public Task<object?> InvokeAsync(string opName, OrgCallContext ctx, IReadOnlyDictionary<string, object?> args, CancellationToken ct = default)
+        => Task.FromResult<object?>($"MOCK_OK:{toolName}.{opName}(idem={ctx.IdempotencyKey ?? "none"})");
+}
+
+internal sealed class MockExternFallbackDispatcher(
+    IOrgExternDispatcher? inner,
+    IReadOnlyList<ExternFnDecl> externDecls) : IOrgExternDispatcher
+{
+    private readonly Dictionary<string, ExternFnDecl> _decls = externDecls.ToDictionary(e => e.Name, StringComparer.Ordinal);
+
+    public async Task<object?> InvokeAsync(string externName, OrgCallContext ctx, IReadOnlyDictionary<string, object?> args, CancellationToken ct = default)
+    {
+        if (inner is not null)
+        {
+            try { return await inner.InvokeAsync(externName, ctx, args, ct).ConfigureAwait(false); }
+            catch (InvalidOperationException) { /* fall back to mock */ }
+        }
+        if (!_decls.TryGetValue(externName, out var decl))
+            return 0;
+        return decl.ReturnType switch
+        {
+            "Bool" => true,
+            "Int" => 0,
+            "Float" => 0.0,
+            _ => $"mock:{externName}"
+        };
+    }
 }
 
 internal sealed class DeclarativeOrleansEffectHost(

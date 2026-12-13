@@ -11,12 +11,14 @@ Each spec adds 1 or 2 new `.aorg` concepts on top of the previous level. Every l
 
 | Level | Spec | Mode (`run` / `viz`) | New concepts introduced | Try it |
 | :---: | :--- | :---: | :--- | :--- |
-| 01 | `examples/learning-curve/01-hello-actor.aorg` | Offline | `enum`, `msg`, `decision by table(unique)`, deterministic `actor`, safety `invariant` (zero LLMs) | `aorg verify examples/learning-curve/01-hello-actor.aorg` |
-| 02 | `examples/learning-curve/02-human-gate.aorg` | Offline | Human `role` and `sla on_timeout`, `request_approval`, `ApprovalGranted`, `tool(external_irreversible)` post-commit outbox | `aorg viz examples/learning-curve/02-human-gate.aorg --mock-tools` |
+| 01 | `examples/learning-curve/01-hello-actor.aorg` | Offline | `enum`, `msg`, `decision by table(unique)`, deterministic `actor`, safety `invariant` (zero LLMs) | `aorg-server --spec examples/learning-curve/01-hello-actor.aorg --ui --watch` |
+| 02 | `examples/learning-curve/02-human-gate.aorg` | Offline | Human `role` and `sla on_timeout`, `request_approval`, `ApprovalGranted`, `tool(external_irreversible)` post-commit outbox | `aorg-server --spec examples/learning-curve/02-human-gate.aorg --mock-tools --ui --watch` |
 | 03 | `examples/learning-curve/03-add-an-agent.aorg` | Foundry | Generative `agent` harness, `memory` and `memory_group` (`read \| propose` quarantine), `policy` firewall, adversarial-agent check | `aorg verify examples/learning-curve/03-add-an-agent.aorg` |
 | 04 | `examples/learning-curve/04-system1-judge.aorg` | Foundry | Fast non-generative `judge` (`noul` and `choice`), `tunable(default, min..max)` continuous interval proofs, pre-LLM prompt-injection drop | `aorg verify examples/learning-curve/04-system1-judge.aorg` |
-| 05 | `examples/learning-curve/05-concurrency-and-extern.aorg` | Offline | Parallel actor fan-out, `stash_until`, `extern fn ... ensures` postcondition rollback, `temporal` liveness check | `aorg run examples/learning-curve/05-concurrency-and-extern.aorg --mock-tools` |
+| 05 | `examples/learning-curve/05-concurrency-and-extern.aorg` | Offline | Parallel actor fan-out, `stash_until`, `extern fn ... ensures` postcondition rollback, `temporal` liveness check | `aorg-server --spec examples/learning-curve/05-concurrency-and-extern.aorg --mock-tools --ui --watch` |
 | 06 | `examples/learning-curve/06-multi-agent-decisions.aorg` | Foundry | `by utility` scoring, `table(collect)`, `by protocol(daci)` multi-role quorum, `Restricted` memory taint wall | `aorg verify examples/learning-curve/06-multi-agent-decisions.aorg` |
+
+> **Installed `aorg-server` binary:** Install `AutoOrg.Server` as a global `.NET` tool (see [No-code server (`aorg-server`)](/server)) to run any offline spec as a live HTTP API + Visualizer UI (`http://127.0.0.1:8080/ui`) with `--watch` hot-reload, or use `aorg viz` / `aorg run` from `AutoOrg.Cli`.
 
 ---
 

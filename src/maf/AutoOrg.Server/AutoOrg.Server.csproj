@@ -2,8 +2,16 @@
 
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Exe</OutputType>
     <AssemblyName>aorg-server</AssemblyName>
+    <ToolCommandName>aorg-server</ToolCommandName>
+    <IsPackable>true</IsPackable>
+    <PackAsTool>true</PackAsTool>
+    <PackageId>AutoOrg.Server</PackageId>
+    <IncludeSymbols>false</IncludeSymbols>
+    <CopilotSkipCliDownload>true</CopilotSkipCliDownload>
     <RootNamespace>AutoOrg.Server</RootNamespace>
+    <RunWorkingDirectory>$(MSBuildStartupDirectory)</RunWorkingDirectory>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <Description>No-code appliance and clustered server host for auto-org (.aorg / .orgir.json) supporting MAF, Rendezvous clustering, Microsoft Orleans 10.4.2, declarative HTTP/MCP/CLI tools, HTTP extern fn, and the live Visualizer UI.</Description>

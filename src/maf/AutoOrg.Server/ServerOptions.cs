@@ -15,6 +15,7 @@ public sealed record AutoOrgServerOptions
     public int Port { get; init; } = 8080;
     public bool EnableUi { get; init; }
     public bool Watch { get; init; }
+    public bool MockTools { get; init; }
     public string? ApprovalModeOverride { get; init; } // "interactive" | "auto" | "deferred" | "webhook"
 
     // Clustering / K8s options (env-var friendly)
@@ -93,6 +94,9 @@ public sealed record AutoOrgServerOptions
                 case "--watch":
                     opts = opts with { Watch = true };
                     break;
+                case "--mock-tools":
+                    opts = opts with { MockTools = true };
+                    break;
                 case "--approvals":
                     opts = opts with { ApprovalModeOverride = NextVal().ToLowerInvariant() };
                     break;
@@ -138,6 +142,7 @@ public sealed record AutoOrgServerOptions
           --port <port>                         HTTP port (default: 8080)
           --ui                                  Serve embedded live Visualizer UI at /ui
           --watch                               Watch --spec for edits and hot-swap/migrate live
+          --mock-tools                          Auto-stub unbound tools and extern fn for local dev/offline demos
           --approvals interactive|auto|deferred|webhook  Approval handling mode
           --headless-host <dns>                 K8s headless service DNS name for Rendezvous discovery
           --orleans-localhost                   Use localhost Orleans clustering + in-memory AutoOrgStore (dev/test)

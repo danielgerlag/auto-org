@@ -11,17 +11,32 @@ It bundles the `.aorg` compiler and verifier, `OrgFabricEngine`, Microsoft Orlea
 
 ---
 
-## 1. Quick start: local dev with live UI and hot reload
+## 1. Install `aorg-server` and run locally with live UI
 
-Point `aorg-server` at a `.aorg` file with `--ui` and `--watch`:
+Install `aorg-server` once as a global `.NET 10` tool:
 
 ```bash
-dotnet run --project src/maf/AutoOrg.Server -- \
-  --spec examples/ExternContractGate/refund-calculator.aorg \
-  --bindings aorg.dev.toml \
-  --port 8080 \
-  --ui \
-  --watch
+# From NuGet (once published)
+dotnet tool install -g AutoOrg.Server --prerelease
+
+# Or install directly from a local clone of this repo
+dotnet pack src/maf/AutoOrg.Server/AutoOrg.Server.csproj -c Release -o /tmp/aorg-nupkg
+dotnet tool install -g --add-source /tmp/aorg-nupkg AutoOrg.Server --prerelease
+```
+
+*(Prefer not to install globally? Replace `aorg-server` in any command below with `dotnet run --project src/maf/AutoOrg.Server --`.)*
+
+Run any offline learning-curve spec right away with `--ui` and `--watch` (add `--mock-tools` for specs that declare `tool` or `extern fn` without external bindings):
+
+```bash
+# Level 01: pure decision table + actor (zero config)
+aorg-server --spec examples/learning-curve/01-hello-actor.aorg --port 8080 --ui --watch
+
+# Level 02: interactive FinanceLead human gate + irreversible payout outbox
+aorg-server --spec examples/learning-curve/02-human-gate.aorg --mock-tools --port 8080 --ui --watch
+
+# Level 05: parallel fan-out (stash_until) + extern fn ensures
+aorg-server --spec examples/learning-curve/05-concurrency-and-extern.aorg --mock-tools --port 8080 --ui --watch
 ```
 
 - On startup, `aorg-server` parses, statically analyzes, and BFS-verifies the `.aorg` spec.
@@ -111,7 +126,89 @@ approval_role.FinanceLead = "*@finance.corp"
 | **Rendezvous cluster** | `--cluster rendezvous` | Kubernetes Headless Service DNS (`CLUSTER_HEADLESS_HOST`) + `OrgClusterRouter` (`POST /internal/deliver`) + Postgres `pg_advisory_lock` + 2-second autonomous stale-outbox reaper |
 | **Microsoft Orleans** | `--cluster orleans` | Real Microsoft Orleans 10.4.2 silo mesh (`OrgActorGrain` + `"AutoOrgStore"` Azure Table persistence/clustering/reminders + `DeclarativeOrleansEffectHost`). Pass `--orleans-localhost` for single-node dev/test |
 
-See [Deploying to Azure](/deploy-azure) for AKS deployment manifests, `topologySpreadConstraints`, and `ClusterMembershipOptions` details.
+> **Approvals in multi-node clusters:** Use `--approvals deferred` (or `webhook`) when running multiple replicas. In-process `interactive` mode holds an awaiting HTTP call in one pod's memory, whereas `deferred` parks actor state durably in Postgres or Azure Table Storage and lets any pod accept the later `POST /v1/ingress/{ActorName}/ApprovalGranted` and route it to the current owner pod, even after scale-up or scale-down.
+
+### Kubernetes 3-node Appliance Deployment (Rendezvous or Orleans)
+
+```yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: myorg-headless
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: false
+  selector:
+    app: myorg
+  ports:
+    - port: 8080
+      targetPort: 8080
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: myorg-lb
+spec:
+  type: LoadBalancer
+  selector:
+    app: myorg
+  ports:
+    - port: 80
+      targetPort: 8080
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: myorg
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: myorg
+  template:
+    metadata:
+      labels:
+        app: myorg
+    spec:
+      terminationGracePeriodSeconds: 30
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: myorg
+      containers:
+        - name: aorg-server
+          image: myacr.azurecr.io/aorg-server:latest
+          ports:
+            - containerPort: 8080
+            - containerPort: 11111   # Orleans silo-to-silo (when AORG_CLUSTER=orleans)
+            - containerPort: 30000   # Orleans gateway (when AORG_CLUSTER=orleans)
+          env:
+            - name: AORG_BUNDLE
+              value: /app/org.orgir.json
+            - name: AORG_BINDINGS
+              value: /app/aorg.prod.toml
+            - name: AORG_CLUSTER
+              value: rendezvous      # or "orleans" (add ORLEANS_STORAGE_CONN or ORLEANS_TABLE_URI)
+            - name: AORG_APPROVALS
+              value: deferred
+            - name: CLUSTER_HEADLESS_HOST
+              value: myorg-headless.default.svc.cluster.local
+            - name: POD_IP
+              valueFrom: { fieldRef: { fieldPath: status.podIP } }
+            - name: POD_NAME
+              valueFrom: { fieldRef: { fieldPath: metadata.name } }
+            - name: POSTGRES_CONN
+              valueFrom: { secretKeyRef: { name: myorg-secrets, key: POSTGRES_CONN } }
+          readinessProbe:
+            httpGet: { path: /healthz, port: 8080 }
+            initialDelaySeconds: 3
+            periodSeconds: 3
+```
+
+See [Deploying to Azure](/deploy-azure) for full AKS setup, Entra ID RBAC, and `ClusterMembershipOptions` details.
 
 ---
 
