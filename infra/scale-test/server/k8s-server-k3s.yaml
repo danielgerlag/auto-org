@@ -207,6 +207,13 @@ spec:
               port: 8080
             initialDelaySeconds: 2
             periodSeconds: 2
+          livenessProbe:
+            exec:
+              command: ["dotnet", "aorg-server.dll", "--healthcheck", "--port", "8080"]
+            initialDelaySeconds: 15
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 3
       volumes:
         - name: cfg
           configMap:
@@ -314,6 +321,13 @@ spec:
               port: 8080
             initialDelaySeconds: 2
             periodSeconds: 2
+          livenessProbe:
+            exec:
+              command: ["dotnet", "aorg-server.dll", "--healthcheck", "--port", "8080"]
+            initialDelaySeconds: 15
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 3
       volumes:
         - name: cfg
           configMap:

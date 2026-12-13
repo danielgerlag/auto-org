@@ -35,7 +35,7 @@ The form is enough. No local image build.
 | `ModelProvider` | `none` | `bedrock` writes `[bedrock]` bindings and attaches `bedrock:InvokeModel`. `aorg-server` registers the Bedrock driver. `foundry` writes `[foundry]` and injects `FOUNDRY_ENDPOINT` plus `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, and `AZURE_CLIENT_SECRET`. The same model id is written for every tier name the shipped examples use. |
 | `DesiredCount` | `1` | ECS task count. With `ClusterMode=none`, `GET /v1/state` is the replica that handled the request. |
 | `AllowedCidr` | required | IPv4 CIDR that may open the ALB (port 80) or the EC2 port 8080. There is no `0.0.0.0/0` default. |
-| `AlbIdleTimeout` | `3600` | ECS only. Keeps a quiet `/api/stream` open. This template does not add an SSE heartbeat. |
+| `AlbIdleTimeout` | `3600` | ECS only. Keeps a quiet `/api/stream` open. The server also sends an SSE comment about every 15 seconds. |
 
 **Maintainers.** The GHCR package `ghcr.io/danielgerlag/aorg-server` must be public or Launch Stack cannot pull `ImageUri`. The workflow pushes `linux/amd64` on pushes to `main` (`latest` and `sha-<short>`) and on `v*` tags (the semver tag). `ToolSinkImageUri` defaults to empty, so that workflow does not publish a tool-sink image.
 
@@ -94,7 +94,7 @@ aorg undeploy aws --region us-west-2
 
 ```text
 Internet ──► Application Load Balancer :80
-             idle timeout 60s by default; 3600s keeps a quiet /api/stream open
+             idle timeout 60s by default; the server sends an SSE comment about every 15s
              target group: IP mode, port 8080, health check GET /healthz
                          │
                          ▼
@@ -133,7 +133,7 @@ Task definitions in the reference stack contain no database password and no admi
 | `<stack>/admin-api-key` | plaintext | `ADMIN_API_KEY` |
 | `<stack>/cluster-secret` | plaintext | `AORG_CLUSTER_SECRET` |
 
-The password generator sets `ExcludePunctuation: true`. A `;`, `'`, or `=` inside the password would break the Npgsql connection string the bindings assemble. The stack does not enable RDS managed master passwords. That feature rotates the secret about every 7 days, and a running task keeps the previous password until it is replaced.
+The password generator sets `ExcludePunctuation: true` because `infra/aws/ecs/aorg.aws.toml` still interpolates `PG_PASSWORD` into one Npgsql connection string. The server can instead take `host`, `database`, `username`, and `password` separately, and re-read `password_file` for new connections. The stack does not enable RDS managed master passwords. That feature rotates the secret about every 7 days. A password injected only as an environment variable stays fixed until the task is replaced.
 
 Bindings expand `${VAR}` anywhere in a value. The checked file is `infra/aws/ecs/aorg.aws.toml`. Several variables in one connection string expanded correctly, and `SSL Mode=Require;Trust Server Certificate=true` connected to RDS PostgreSQL 16. Verifying the RDS certificate against a CA bundle was not tried.
 
@@ -197,7 +197,7 @@ A CLI `aws bedrock-runtime converse` probe also succeeded for the in-region id `
 
 ⚠️ **Not checked:** a private subnet without NAT (the interface endpoint is `com.amazonaws.<region>.bedrock-runtime`; set the provider endpoint only when private DNS is off), and calling Foundry from AWS with a service principal in Secrets Manager.
 
-ALB idle timeout was 60 s and later 3600 s. Both are far above these turn latencies. The timeout still matters for `/api/stream`, which is a separate gotcha below.
+ALB idle timeout was 60 s and later 3600 s. Both are far above these turn latencies. The server now sends an SSE comment about every 15 seconds, so the default 60 second timeout no longer closes an idle `/api/stream`. This run measured the stream before that heartbeat.
 
 ---
 
@@ -240,11 +240,11 @@ The stack creates:
 - An internet-facing ALB, an IP-mode target group on port 8080 with `GET /healthz` (10 second interval, 2 healthy / 3 unhealthy, 30 second deregistration delay), and an HTTP listener
 - Fargate services `tool-sink` (0.25 vCPU, 0.5 GB) and `aorg-server` (0.5 vCPU, 1 GB, `X86_64`, circuit breaker with rollback, 300 second health-check grace so a cold public-image pull can pass `/healthz`)
 
-There is no container `healthCheck` and ECS Exec is left off. Both need a shell, and the chiseled image does not have one. The ALB target-group check on `/healthz` is the health check the run used. Both targets were healthy when the stack reached `CREATE_COMPLETE`.
+The task definition leaves the container `healthCheck` off. ECS Exec is left off because the chiseled image has no shell. The image can probe itself with `aorg-server --healthcheck` (no shell). This template does not set that check. The ALB target-group check on `/healthz` is the health check the run used. Both targets were healthy when the stack reached `CREATE_COMPLETE`.
 
 ### What the run checked
 
-`/healthz` through the ALB returned 200. The body included `"mode":"appliance"`, `"cluster":"none"`, `"org":"ScaleOrderMesh"`, `"podIp":"127.0.0.1"`, and a `podName` equal to the task hostname (`ip-10-40-…`). Unauthenticated `GET /v1/state` returned 401.
+`/healthz` through the ALB returned 200. The body included `"mode":"appliance"`, `"cluster":"none"`, `"org":"ScaleOrderMesh"`, `"podIp":"127.0.0.1"`, and a `podName` equal to the task hostname (`ip-10-40-…`). That loopback address is what this run measured before the server learned to read the ECS task address when `POD_IP` is unset. Unauthenticated `GET /v1/state` returned 401.
 
 `infra/aws/ecs/verify_ecs.py` is that scale check. It does not grant FinanceLead approvals: `ApprovalGranted` on `/v1/ingress` is rejected (see [Human gates](#8-human-gates)). Orders over $500 stay parked, and the totals below are the auto-captured $200 orders only.
 
@@ -254,7 +254,7 @@ There is no container `healthCheck` and ECS Exec is left off. Both need a shell,
 | Scale to 3, 12 more orders | `24` and `4800`. Stable in about 64 seconds |
 | `aws ecs stop-task` on one task, then replay 6 duplicate `OrderPlaced` envelopes, then scale to 2 | Same totals. 24 `OrderAuditLog` rows, no duplicates. A task-definition rollout in the same session took 170–262 seconds, mostly the 30 second deregistration delay plus image pull and health checks |
 | Secrets, TLS, logs | Password arrived from the JSON key. RDS accepted `SSL Mode=Require`. The awslogs driver wrote both services |
-| `GET /api/stream` | Cut at 60 seconds on the default ALB idle timeout, after the 99-byte `connected` event (`curl` exit 18). With `idle_timeout.timeout_seconds` of 3600, an idle stream stayed open for a 100 second client window (`curl` exit 28, the client timer) |
+| `GET /api/stream` | This run, before the SSE heartbeat, was cut at 60 seconds on the default ALB idle timeout after the 99-byte `connected` event (`curl` exit 18). With `idle_timeout.timeout_seconds` of 3600, an idle stream stayed open for a 100 second client window (`curl` exit 28, the client timer). The server now sends an SSE comment about every 15 seconds |
 
 Auto-captured orders completed, which means `PaymentApi` and `InventoryApi` reached the tool sink at `tool-sink.aorg.local`. The `aorg` Cloud Map record was not used for rendezvous.
 
@@ -313,27 +313,17 @@ aws ssm start-session --target <instance-id> \
 
 ## 6. Gotchas from the run
 
-The table is hosting behavior. [Known issues](#known-issues) is current `main` behavior in the server. Delete that subsection when those server changes are merged. The table and the rest of this page stay.
+The table is hosting behavior from the 2026-12-13 run. The server issues measured that day (loopback `podIp`, idle `/api/stream`, no `--healthcheck`, a single Postgres connection string, and an empty `/v1/approvals/pending`) are fixed in the server and are not repeated here.
 
 | Gotcha | What the run showed | What to do |
 | :--- | :--- | :--- |
-| Chiseled image | `ls` is not in the image. ECS Exec and a `CMD-SHELL` health check cannot run | Use the ALB check on `GET /healthz`. Leave `healthCheck` off the container definition |
+| Chiseled image | `ls` is not in the image. ECS Exec and a `CMD-SHELL` health check cannot run | Use `aorg-server --healthcheck`, or the ALB check on `GET /healthz`. ECS Exec still cannot run |
 | AL2023 and Compose | The AMI has no `docker-compose-plugin` package | The EC2 user data installs the `v2.32.4` plugin binary under `/usr/local/lib/docker/cli-plugins` |
 | Image architecture | The run built `linux/amd64` on an x86 machine and pinned the task to `X86_64`. An architecture mismatch was not produced | Keep `--platform linux/amd64`, or build `linux/arm64` and set `CpuArchitecture=ARM64`. ⚠️ ARM64 was not deployed |
 | Anthropic on Bedrock | Haiku 4.5 worked once, then the use-case form error. The Sonnet 4.5 example id was rejected as Legacy. The blocked judge surfaced as `EVAL_ERROR` / `Invalid numeric operand: 'null'` with no Bedrock line in CloudWatch | Submit the Bedrock use-case form before Anthropic calls. Probe with `aws bedrock-runtime converse` before you point a judge at a model. Nova Lite did not need the form |
 | Target deregistration | The AWS default delay is 300 seconds. The template sets 30. A fresh task-definition deploy still took about 3–4 minutes | Leave the 30 second delay. The rest of the time was image pull and health checks |
 | Secret names after delete | CloudFormation's secret delete enters a 7 day recovery window and is not billed. The same name cannot be created again until the window ends or the secret is force-deleted | `teardown.sh` force-deletes `<stack>/db`, `<stack>/admin-api-key`, and `<stack>/cluster-secret` after the stack is gone |
 | EC2 client address | `checkip.amazonaws.com` returned three different addresses in three calls from the runner. The security group stayed on the first one, and the public IP was not reached | Set `ALLOWED_CIDR` to an address you control, or use SSM. Run Command itself was checked |
-
-### Known issues
-
-True on current `main`, and what the 2026-12-13 run measured. A separate change is fixing these in the server. Delete this subsection when that change is merged.
-
-- **ECS advertised address.** With `POD_IP` unset, `/healthz` and ingress reported `podIp` and `ingressPod` as `127.0.0.1`. `podName` fell back to the task hostname (`ip-10-40-…`). ECS has no downward API. `OrgClusterRouter` uses `PodIp` as its ring id, so `AORG_CLUSTER=rendezvous` would add a phantom `127.0.0.1` member. The checked run used `AORG_CLUSTER=none`. The server change reads the task address from `ECS_CONTAINER_METADATA_URI_V4` (`Networks[0].IPv4Addresses[0]`), or the first non-loopback IPv4.
-- **`/api/stream` has no heartbeat.** The server wrote a 99-byte `connected` event and then nothing. The ALB's default 60 second idle timeout closed the stream (`curl` exit 18). With `idle_timeout.timeout_seconds` of 3600, the same idle stream stayed open for a 100 second client window (`curl` exit 28). The template default is now 3600, because this branch does not add an SSE heartbeat. The first check measured 60.
-- **No `aorg-server --healthcheck`.** The chiseled image has no shell, so an ECS or Docker `CMD-SHELL` check cannot run. The ALB check on `GET /healthz` is what the run used. The server change is a `--healthcheck` that GETs `http://127.0.0.1:$PORT/healthz` and exits with that status.
-- **Postgres password is one connection-string field.** Bindings assemble a single Npgsql string, so `;`, `'`, and `=` in the password break it. RDS managed master-password rotation (about every 7 days) leaves running tasks on the previous password until they are replaced. The template generates the password with `ExcludePunctuation: true` and does not set `ManageMasterUserPassword`. The server change is separate host, user, password, and TLS settings, and picking up a rotated secret without relying on those constraints.
-- **`/v1/approvals/pending` was empty while orders were parked.** The endpoint returned `[]` for order-mesh orders over $500 and for the Level 04 receipt at `pending_usd: 412`. `ApprovalGranted` on `/v1/ingress` is rejected ("use the signed approvals endpoint"), so `verify_ecs.py` does not approve those orders, and `infra/scale-test/server/aca/verify_server_aca.py` still posts `ApprovalGranted` to ingress. The AWS run did not call `POST /v1/approvals/{id}/decide`.
 
 ---
 
@@ -342,7 +332,7 @@ True on current `main`, and what the 2026-12-13 run measured. A separate change 
 The template has switches for several of these. They were not deployed. Leave them off unless you are prepared to test them.
 
 - ⚠️ **Admin port.** `EnableAdminPort=true` sets `AORG_ADMIN_PORT=8081`. The ALB stays on 8080, and 8081 is only in the task security group. The checked services kept state, the UI, and `/api/stream` on 8080 behind `admin_api_key`. An empty `AORG_ADMIN_PORT` is what the server treats as "no admin port".
-- ⚠️ **Rendezvous.** `ClusterMode=rendezvous` sets `AORG_CLUSTER` and `CLUSTER_HEADLESS_HOST=aorg.<namespace>` (default `aorg.aorg.local`). Cloud Map multivalue records are created either way. The checked tasks reported `podIp` `127.0.0.1`, so this mode was left off. The multi-replica check used `AORG_CLUSTER=none`.
+- ⚠️ **Rendezvous.** `ClusterMode=rendezvous` sets `AORG_CLUSTER` and `CLUSTER_HEADLESS_HOST=aorg.<namespace>` (default `aorg.aorg.local`). Cloud Map multivalue records are created either way. This mode was not deployed. The multi-replica check used `AORG_CLUSTER=none`. The server now advertises the ECS task address when `POD_IP` is unset; that path was not re-run after the fix.
 - ⚠️ **Private tasks, NAT, and VPC endpoints.** `PrivateTasksWithNat=true` puts tasks in the private subnets, turns off the public IP, and adds one NAT Gateway in the first public subnet. The services in that mode wait on the NAT route. It was not created. Interface endpoints (`ecr.api`, `ecr.dkr`, `logs`, `secretsmanager`, `bedrock-runtime`, about $7 per month per endpoint per AZ at list price) plus an S3 gateway endpoint are the other way to pull images without NAT. They are not in the template.
 - ⚠️ **HTTPS.** No domain and no ACM certificate were used. The listener is HTTP on port 80.
 - ⚠️ **`aorg-server --mode api`.** The task runs `AORG_MODE=appliance` on the order-mesh spec. API mode, the org registry, and registry `LISTEN/NOTIFY` were not run. See [No-code server](./server.md).
@@ -361,7 +351,7 @@ Orleans clustering is a separate limit. `AutoOrg.Runtime.Orleans` in this repo s
 
 ⚠️ The AWS run did not call the approval endpoints.
 
-Posting `ApprovalGranted` to `/v1/ingress` returns an error telling the caller to use the signed approvals endpoint. `infra/aws/ecs/verify_ecs.py` leaves every order over $500 parked and checks the auto-captured totals only. During the run, `GET /v1/approvals/pending` returned `[]` while those orders were parked.
+Posting `ApprovalGranted` to `/v1/ingress` returns an error telling the caller to use the signed approvals endpoint. `infra/aws/ecs/verify_ecs.py` leaves every order over $500 parked and checks the auto-captured totals only. Deferred mode now lists those gates on `GET /v1/approvals/pending` and accepts `POST /v1/approvals/{id}/decide`. The AWS run did not call decide.
 
 `POST /v1/approvals/{id}/decide` and the HMAC callback are the product path. `oidc_authority` is generic OIDC discovery, so a Cognito user pool or an Entra ID tenant can be the issuer. Neither was configured in the run. The Azure guide's Entra ID steps are in [Human gates and enterprise AuthZ in Azure](./deploy-azure.md#7-human-gates-and-enterprise-authz-in-azure).
 

@@ -92,7 +92,7 @@ Parameters:
     MaxValue: 4000
     Description: >
       ALB idle timeout in seconds. 3600 keeps a quiet /api/stream open. The first check measured
-      the AWS default of 60, which cut the stream. This template does not add an SSE heartbeat.
+      the AWS default of 60, which cut the stream. The server also sends an SSE comment about every 15 seconds.
   ClusterMode:
     Type: String
     Default: none

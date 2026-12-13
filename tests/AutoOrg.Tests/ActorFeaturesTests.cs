@@ -718,7 +718,7 @@ public sealed class ActorFeaturesTests
                   msg Start(id: Id)
                   actor Watch keyed_by(id: Id) {
                     state { fired: Int = 0 }
-                    on s: Start from Gateway { schedule_reminder wake after 180ms }
+                    on s: Start from Gateway { schedule_reminder wake after 3s }
                     on reminder wake { fired = fired + 1 }
                   }
                   verify V {
@@ -736,7 +736,7 @@ public sealed class ActorFeaturesTests
                 BaseDirectory: tmpDir,
                 ActorBinding: new ActorStoreBindingEntry("json_dir", "actors"));
 
-            // Engine #1 schedules reminder and immediately shuts down BEFORE 180ms elapses!
+            // Engine #1 schedules reminder and shuts down before the 3s deadline.
             await using (var eng1 = new OrgFabricEngine(b2, ProofPolicy.DevBfs, dirCfg, [], new AutoApproveHumanHandler()))
             {
                 await eng1.SubmitExternalAsync("R1", "Gateway", "Watch", "Start", new Dictionary<string, object?> { ["id"] = "R1" }, "e-r1");
@@ -750,7 +750,7 @@ public sealed class ActorFeaturesTests
                 {
                     var st = eng2.GetActorState("Watch", "R1");
                     return st is not null && Convert.ToInt32(st["fired"]) == 1;
-                }, timeoutMs: 4000);
+                }, timeoutMs: 8000);
                 Assert.Empty(await eng2.Reminders.ListActiveAsync());
             }
 
