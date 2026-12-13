@@ -136,27 +136,37 @@ for ev in engine.get_external_outputs("T-250"):
 
 In a web API where a human manager approves hours later instead of synchronously in-process, omit `approval_handler` (or use `materialize_langgraph_org` with a persistent checkpointer like `PostgresSaver`). The graph returns `__interrupt__` right away and resumes on a later HTTP request:
 
+Install `fastapi`, `uvicorn`, and `autoorg-langgraph[postgres]`. Add this to `bindings/aorg.prod.toml` and set `POSTGRES_URL` to your PostgreSQL connection string:
+
+```toml
+[checkpointer]
+backend = "postgres"
+connection_string = "${POSTGRES_URL}"
+```
+
+Let the engine create, initialize, and close its checkpointer from those bindings. `PostgresSaver.from_conn_string(...)` returns a context manager, not a checkpointer you can pass directly to the engine.
+
 ```python
+from contextlib import asynccontextmanager
 from fastapi import FastAPI
-from langgraph.checkpoint.postgres import PostgresSaver
-from langgraph.types import Command
 from autoorg import AutoOrgLangGraphEngine
 
-app = FastAPI()
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    with AutoOrgLangGraphEngine.from_files(
+        bundle_path="desk.orgir.json",
+        bindings_path="../bindings/aorg.prod.toml",
+        tools={"PaymentApi": payment_api_tool},
+        approval_handler=None,
+    ) as engine:
+        app.state.engine = engine
+        yield
 
-# Swap MemorySaver for PostgresSaver so parked human gates survive container restarts!
-checkpointer = PostgresSaver.from_conn_string(os.environ["POSTGRES_URL"])
-
-engine = AutoOrgLangGraphEngine.from_files(
-    bundle_path="desk.orgir.json",
-    bindings_path="../bindings/aorg.prod.toml",
-    tools={"PaymentApi": payment_api_tool},
-    approval_handler=None,        # Return __interrupt__ to caller instead of blocking!
-    checkpointer=checkpointer,    # Durable Postgres checkpointer for parked human gates!
-)
+app = FastAPI(lifespan=lifespan)
 
 @app.post("/api/tickets")
 def submit_ticket(ticket_id: str, body: str):
+    engine = app.state.engine
     result = engine.submit_external(
         ticket_id, "Customer", "RefundGateActor", "CustomerTicket",
         {"ticket_id": ticket_id, "body": body},
@@ -167,9 +177,12 @@ def submit_ticket(ticket_id: str, body: str):
 
 @app.post("/api/approvals/{ticket_id}")
 def approve_ticket(ticket_id: str, approved: bool, principal: str, reason: str = ""):
+    engine = app.state.engine
     engine.resume_approval(ticket_id, {"approved": approved, "principal": principal, "reason": reason})
     return {"status": "resumed", "outputs": engine.get_external_outputs(ticket_id)}
 ```
+
+The approval endpoint above shows the resume mechanism only. Before exposing it, authenticate the caller and authorize `principal` for the pending role; never trust a public query parameter as proof of approval.
 
 ---
 

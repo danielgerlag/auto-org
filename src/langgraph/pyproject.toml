@@ -23,7 +23,7 @@ Documentation = "https://danielgerlag.github.io/auto-org/langgraph-guide"
 Repository = "https://github.com/danielgerlag/auto-org"
 
 [project.optional-dependencies]
-dev = ["pytest>=8.0", "build>=1.2", "twine>=5.0", "z3-solver>=4.12"]
+dev = ["pytest>=8.0", "build>=1.2", "twine>=5.0", "z3-solver>=4.12", "fastapi>=0.115"]
 z3 = ["autoorg-core[z3]"]
 deepagents = ["deepagents>=0.7", "langchain-openai>=0.3"]
 sqlite = ["langgraph-checkpoint-sqlite>=2.0"]

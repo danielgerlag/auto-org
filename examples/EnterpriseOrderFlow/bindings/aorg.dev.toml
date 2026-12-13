@@ -1,6 +1,3 @@
-[foundry]
-endpoint = "${FOUNDRY_ENDPOINT}"
-
 [models.tiers.standard]
 deployment = "gpt-5.4-mini"
 input_usd_per_1m = 0.40

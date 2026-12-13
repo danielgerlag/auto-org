@@ -300,5 +300,57 @@ public sealed class LibrarySkillAndDeclarativeToolTests
         }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task FetchLockedSkill_RestoresPinnedContentWithoutResolvingMovingRef(bool corruptCache)
+    {
+        var tmp = Path.Combine(Path.GetTempPath(), $"aorg-restore-test-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            const string uri = "github:acme/skills/check/SKILL.md@main";
+            const string commit = "1111111111222222222233333333334444444444";
+            const string content = "# Pinned checklist\n";
+            var rawUrl = $"https://raw.githubusercontent.com/acme/skills/{commit}/check/SKILL.md";
+            var apiUrl = "https://api.github.com/repos/acme/skills/commits/main";
+            var responses = new Dictionary<string, string>
+            {
+                [apiUrl] = $"{{\"sha\":\"{commit}\"}}",
+                [rawUrl] = content
+            };
+            var handler = new FakeRemoteHttpHandler(responses);
+            using var http = new HttpClient(handler);
+            var orgPath = WriteFile(Path.Combine(tmp, "org.aorg"),
+                $$"""org Restore { skill Check { source: "{{uri}}" } }""");
+            await RemoteSourceResolver.FetchAllForSpecAsync(orgPath, httpClient: http);
+            var original = RemoteSourceResolver.LoadLockfile(tmp).Entries[uri];
+            var cachePath = Path.Combine(tmp, original.CacheFile);
+            if (corruptCache)
+                File.WriteAllText(cachePath, "corrupt");
+            else
+                File.Delete(cachePath);
+
+            responses.Remove(apiUrl);
+            handler.RequestedUrls.Clear();
+            await RemoteSourceResolver.FetchAllForSpecAsync(orgPath, httpClient: http);
+
+            Assert.Equal([rawUrl], handler.RequestedUrls);
+            Assert.Equal(content, File.ReadAllText(cachePath));
+            Assert.Equal(original, RemoteSourceResolver.LoadLockfile(tmp).Entries[uri]);
+
+            File.Delete(cachePath);
+            responses[rawUrl] = "changed upstream content";
+            await Assert.ThrowsAsync<OrgBundleIntegrityException>(() =>
+                RemoteSourceResolver.FetchAllForSpecAsync(orgPath, httpClient: http));
+            Assert.False(File.Exists(cachePath));
+            Assert.Equal(original, RemoteSourceResolver.LoadLockfile(tmp).Entries[uri]);
+        }
+        finally
+        {
+            Directory.Delete(tmp, recursive: true);
+        }
+    }
+
     private static string WriteFile(string path, string content) { File.WriteAllText(path, content); return path; }
 }

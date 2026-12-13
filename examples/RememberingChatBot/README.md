@@ -29,11 +29,17 @@ aorg viz examples/RememberingChatBot/chatbot.aorg \
 
 ## Deploy to Azure Container Apps
 
+Use an existing Azure Container Registry and replace the resource names below. These commands incur Azure charges; see the tutorial for identity and registry access setup.
+
 ```bash
 # MAF (.NET 10) — or use examples/RememberingChatBot/langgraph/Dockerfile for Python
+az acr build --registry myregistry --image remembering-chatbot:latest \
+  --file examples/RememberingChatBot/maf/Dockerfile .
+
 az containerapp up \
   --name remembering-chatbot --resource-group my-rg --location westus \
-  --source . --dockerfile examples/RememberingChatBot/maf/Dockerfile \
+  --image myregistry.azurecr.io/remembering-chatbot:latest \
+  --registry-server myregistry.azurecr.io \
   --ingress external --target-port 8080 \
   --env-vars FOUNDRY_ENDPOINT=https://my-foundry.cognitiveservices.azure.com
 ```

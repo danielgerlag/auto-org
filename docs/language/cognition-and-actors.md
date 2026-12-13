@@ -83,7 +83,7 @@ decision RankDeal(arr: Int, margin: Int, weeks: Int) -> Float by utility {
 decision ApproveContract(high_val: Bool, custom_legal: Bool) -> Set<Role> by protocol(daci) {
   approvers: decide RequiredApprovers(high_val, custom_legal)
   vetoers: {GeneralCounsel}
-  consult: {SecurityLead}
+  consult: [SecurityLead]
 }
 ```
 
