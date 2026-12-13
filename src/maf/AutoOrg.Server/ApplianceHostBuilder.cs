@@ -64,13 +64,16 @@ public static class ApplianceHostBuilder
 
     public static async Task<BuiltApplianceServer> BuildAsync(AutoOrgServerOptions options, CancellationToken ct = default)
     {
+        EnsurePluginsRegistered();
+
+        if (string.Equals(options.Mode, "api", StringComparison.OrdinalIgnoreCase))
+            return await ControlPlaneHostBuilder.BuildAsync(options, ct).ConfigureAwait(false);
+
         if (!string.Equals(options.Mode, "appliance", StringComparison.OrdinalIgnoreCase))
-            throw new NotSupportedException($"Mode '{options.Mode}' is not supported yet. Use '--mode appliance' (Phase 4B adds '--mode api').");
+            throw new NotSupportedException($"Mode '{options.Mode}' is not supported. Use '--mode appliance' or '--mode api'.");
 
         if (string.IsNullOrWhiteSpace(options.SpecPath) && string.IsNullOrWhiteSpace(options.BundlePath))
             throw new ArgumentException("Either --spec <path.aorg> or --bundle <path.orgir.json> is required.");
-
-        EnsurePluginsRegistered();
 
         var (bundle, rawSource, verifyReport) = await LoadInitialBundleAsync(options, ct).ConfigureAwait(false);
         var config = !string.IsNullOrWhiteSpace(options.BindingsPath)
@@ -85,7 +88,7 @@ public static class ApplianceHostBuilder
             throw new ArgumentException($"Unsupported --cluster '{options.ClusterMode}'. Expected 'none', 'rendezvous', or 'orleans'.");
 
         var tools = DeclarativeToolFactory.CreateFromBindings(config).ToList();
-        var externs = DeclarativeExternFactory.CreateFromBindings(config);
+        var externs = CompositeExternDispatcher.CreateFromBindings(config, bundle.Spec);
 
         if (options.MockTools)
         {

@@ -17,6 +17,8 @@ public interface IAgentThreadStore
     Task SaveAsync(string agentName, string threadKey, JsonElement serializedSession, CancellationToken ct = default);
     IReadOnlyList<string> ListThreadKeys(string agentName);
     Task DeleteAsync(string agentName, string threadKey, CancellationToken ct = default);
+    Task<IAsyncDisposable> AcquireDistributedLockAsync(string agentName, string threadKey, CancellationToken ct = default)
+        => Task.FromResult<IAsyncDisposable>(NoopAsyncDisposable.Instance);
 }
 
 public sealed class InMemoryAgentThreadStore : IAgentThreadStore

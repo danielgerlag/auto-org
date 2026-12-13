@@ -31,6 +31,11 @@ public sealed record AutoOrgServerOptions
     public bool OrleansUseLocalhost { get; init; }
     public int OrleansSiloPort { get; init; } = 11111;
     public int OrleansGatewayPort { get; init; } = 30000;
+
+    // Phase 4B Control-Plane (--mode api) registry options
+    public string? RegistryDir { get; init; } = Environment.GetEnvironmentVariable("AORG_REGISTRY_DIR");
+    public string? RegistryPostgresConn { get; init; } = Environment.GetEnvironmentVariable("AORG_REGISTRY_POSTGRES");
+    public IOrgRegistryStore? RegistryStoreOverride { get; init; }
     public bool ShowHelp { get; init; }
 
     public ProofPolicy EffectiveProofPolicy => ProofPolicyOverride
@@ -130,6 +135,12 @@ public sealed record AutoOrgServerOptions
                 case "--orleans-localhost":
                     opts = opts with { OrleansUseLocalhost = true };
                     break;
+                case "--registry-dir":
+                    opts = opts with { RegistryDir = NextVal() };
+                    break;
+                case "--registry-postgres":
+                    opts = opts with { RegistryPostgresConn = NextVal() };
+                    break;
                 default:
                     throw new ArgumentException($"Unknown option '{arg}'. Run 'aorg-server --help' for usage.");
             }
@@ -158,12 +169,15 @@ public sealed record AutoOrgServerOptions
         Usage:
           aorg-server --spec <file.aorg> [--bindings <aorg.toml>] [options]
           aorg-server --bundle <file.orgir.json> [--bindings <aorg.toml>] [options]
+          aorg-server --mode api [--bindings <server.toml>] [--registry-dir <dir> | --registry-postgres <conn>] [options]
 
         Options:
-          --mode appliance                      Server mode (default: appliance)
-          --spec <path.aorg>                    Parse, verify (BFS), and run a .aorg source file
-          --bundle <path.orgir.json>            Load a sealed proof-carrying OrgBundle
+          --mode appliance|api                  Server mode: single-org appliance (default) or multi-org control-plane API
+          --spec <path.aorg>                    Parse, verify (BFS), and run a .aorg source file (appliance mode)
+          --bundle <path.orgir.json>            Load a sealed proof-carrying OrgBundle (appliance mode)
           --bindings <path.toml>                Declarative TOML bindings ([actors], [memories.*], [tools.*], [externs.*], [server])
+          --registry-dir <dir>                  File-backed multi-org registry directory (api mode)
+          --registry-postgres <conn>            PostgreSQL multi-org registry with LISTEN/NOTIFY fan-out (api mode)
           --proof-policy dev|production|strict  Bundle proof policy (default: dev for --spec, production for --bundle)
           --cluster none|rendezvous|orleans     Clustering mode (default: none)
           --host <ip>                           Bind host (default: 0.0.0.0)

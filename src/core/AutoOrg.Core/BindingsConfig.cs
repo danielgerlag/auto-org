@@ -68,7 +68,10 @@ public sealed record ExternBindingEntry(
     string Backend,
     string? Url = null,
     int TimeoutSeconds = 30,
-    IReadOnlyDictionary<string, string>? Headers = null);
+    IReadOnlyDictionary<string, string>? Headers = null,
+    string? ModulePath = null,
+    string? ExportName = null,
+    long FuelLimit = 1_000_000);
 public sealed record ServerBindingEntry(
     string? IngressHmacSecret = null,
     string? EgressWebhookUrl = null,
@@ -241,11 +244,16 @@ public static class OrgBindingsLoader
                         headers[pk["header.".Length..]] = pv;
                 int timeout = currentProps.TryGetValue("timeout_sec", out var ts) && int.TryParse(ts, NumberStyles.Integer, CultureInfo.InvariantCulture, out var tval)
                     ? tval : 30;
+                long fuel = currentProps.TryGetValue("fuel", out var fs) && long.TryParse(fs, NumberStyles.Integer, CultureInfo.InvariantCulture, out var fval) && fval > 0
+                    ? fval : 1_000_000;
                 externBindings[extKey] = new ExternBindingEntry(
                     Backend: currentProps.GetValueOrDefault("backend", "http"),
                     Url: currentProps.GetValueOrDefault("url"),
                     TimeoutSeconds: timeout,
-                    Headers: headers.Count > 0 ? headers : null);
+                    Headers: headers.Count > 0 ? headers : null,
+                    ModulePath: currentProps.GetValueOrDefault("module"),
+                    ExportName: currentProps.GetValueOrDefault("export"),
+                    FuelLimit: fuel);
             }
             else if (section == "server")
             {

@@ -126,10 +126,16 @@ public sealed class JsonDirActorStateStore : IActorStateStore
         var results = new List<ActorPersistedEntry>();
         if (!Directory.Exists(_rootDir)) return Task.FromResult<IReadOnlyList<ActorPersistedEntry>>(results);
 
+        var bySanitized = new Dictionary<string, (string ActorName, ActorDecl Decl)>(StringComparer.Ordinal);
+        foreach (var (name, decl) in actors)
+            bySanitized[Sanitize(name)] = (name, decl);
+
         foreach (var actorDir in Directory.GetDirectories(_rootDir))
         {
-            var actorName = Path.GetFileName(actorDir);
-            if (!actors.TryGetValue(actorName, out var decl)) continue;
+            var dirName = Path.GetFileName(actorDir);
+            if (!actors.TryGetValue(dirName, out var decl) &&
+                (!bySanitized.TryGetValue(dirName, out var mapped) || (decl = mapped.Decl) is null))
+                continue;
 
             foreach (var file in Directory.GetFiles(actorDir, "*.actor.json"))
             {
@@ -137,7 +143,8 @@ public sealed class JsonDirActorStateStore : IActorStateStore
                 var json = File.ReadAllText(file);
                 var dto = JsonSerializer.Deserialize<PersistedActorFileDto>(json);
                 if (dto is null) continue;
-                var state = DeserializeState(dto, decl);
+                var effectiveDecl = actors.TryGetValue(dto.ActorName, out var exactDecl) ? exactDecl : decl;
+                var state = DeserializeState(dto, effectiveDecl);
                 var outbox = dto.PendingOutbox.Select(DeserializeOutbox).Where(o => o is not null).Cast<OutboxEffect>().ToList();
                 results.Add(new ActorPersistedEntry(dto.ActorName, dto.Key, state, outbox, dto.CorrelationId));
             }

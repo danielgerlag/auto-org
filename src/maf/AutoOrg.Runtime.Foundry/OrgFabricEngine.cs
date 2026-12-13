@@ -68,6 +68,13 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
     public JsonlReplayRecorder? ReplayRecorder { get; }
     public ShadowEvaluationRunner? ShadowRunner { get; }
     public CorrelationBudgetTracker Budgets { get; private set; }
+    /// <summary>
+    /// Optional multi-pod distributed budget ledger (`specs/tla/DistributedBudget.tla`) for cross-replica
+    /// atomic cost reservation and post-turn reconciliation.
+    /// </summary>
+    public IDistributedBudgetLedger? DistributedBudgetLedger { get; set; }
+    public long DistributedBudgetReserveCents { get; set; } = 100;
+    public TimeSpan DistributedBudgetLeaseDuration { get; set; } = TimeSpan.FromMinutes(2);
     public IThreadCompactor? ThreadCompactor { get; set; }
     /// <summary>
     /// Optional cluster routing hook for multi-node deployments: invoked before executing an actor turn locally.
@@ -1023,6 +1030,30 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
             return;
         }
 
+        // Cross-pod atomic reservation when a distributed budget ledger is attached (`specs/tla/DistributedBudget.tla`)
+        string? distReservationId = null;
+        bool usageRecorded = false;
+        double costBeforeUsd = Budgets.GetSnapshot(corrId).TotalUsd;
+        if (DistributedBudgetLedger is not null)
+        {
+            var costCapBudget = _spec.Budgets.FirstOrDefault(b => b.MaxUsdPerCorrelation is > 0);
+            if (costCapBudget is { MaxUsdPerCorrelation: { } maxUsd })
+            {
+                long maxCents = Math.Max(1, (long)Math.Round(maxUsd * 100.0));
+                long reserveCents = Math.Clamp(DistributedBudgetReserveCents, 1, maxCents);
+                var res = await DistributedBudgetLedger.TryReserveAsync(corrId, reserveCents, maxCents, DistributedBudgetLeaseDuration, ct).ConfigureAwait(false);
+                if (!res.Allowed)
+                {
+                    EmitNodeStatus(corrId, agent.Name, "blocked", "budget-exceeded");
+                    RecordFlight(corrId, $"Budget:{costCapBudget.Name}", "BUDGET_EXCEEDED", res.Reason ?? "distributed budget ceiling exceeded");
+                    if (string.Equals(costCapBudget.OnExceededAction, "escalate", StringComparison.OrdinalIgnoreCase) && costCapBudget.EscalateRole is string escRole)
+                        lock (_escalations) _escalations.Add($"{escRole}:{corrId}:BudgetExceeded");
+                    return;
+                }
+                distReservationId = res.ReservationId;
+            }
+        }
+
         if (!_config.ModelTiers.TryGetValue(agent.ModelTier, out var tierBinding))
             throw new InvalidOperationException($"Missing ModelTier binding for '{agent.ModelTier}'.");
         var deployment = tierBinding.Deployment;
@@ -1165,6 +1196,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
         //   - `thread_by(field)`  -> loads & resumes persisted MAF `AgentSession` keyed by `(agent.Name, payload[field])`!
         string? threadKey = null;
         SemaphoreSlim? threadLock = null;
+        IAsyncDisposable? distThreadLock = null;
         if (!string.IsNullOrWhiteSpace(agent.ThreadByField))
         {
             threadKey = payload.TryGetValue(agent.ThreadByField, out var tv) && tv is not null && !string.IsNullOrWhiteSpace(tv.ToString())
@@ -1172,6 +1204,15 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
                 : corrId;
             threadLock = _threadLocks.GetOrAdd($"{agent.Name}::{threadKey}", _ => new SemaphoreSlim(1, 1));
             await threadLock.WaitAsync(ct);
+            try
+            {
+                distThreadLock = await Threads.AcquireDistributedLockAsync(agent.Name, threadKey, ct).ConfigureAwait(false);
+            }
+            catch
+            {
+                threadLock.Release();
+                throw;
+            }
         }
 
         string threadNote = "fresh";
@@ -1246,10 +1287,25 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
             {
                 try { await asyncDisposableAgent.DisposeAsync().ConfigureAwait(false); } catch { }
             }
+            if (distThreadLock is not null)
+            {
+                try { await distThreadLock.DisposeAsync().ConfigureAwait(false); } catch { }
+            }
             threadLock?.Release();
+            if (DistributedBudgetLedger is not null && distReservationId is not null)
+            {
+                var snapAfter = Budgets.RecordModelUsage(corrId, agent.ModelTier, inTokens, outTokens);
+                usageRecorded = true;
+                double deltaUsd = Math.Max(0.0, snapAfter.Snapshot.TotalUsd - costBeforeUsd);
+                long actualCents = (long)Math.Ceiling(deltaUsd * 100.0);
+                try { await DistributedBudgetLedger.ReconcileAsync(corrId, distReservationId, actualCents, CancellationToken.None).ConfigureAwait(false); } catch { }
+                distReservationId = null;
+            }
         }
         sw.Stop();
-        var afterBudget = Budgets.RecordModelUsage(corrId, agent.ModelTier, inTokens, outTokens);
+        var afterBudget = usageRecorded
+            ? Budgets.TryAuthorizeStep(corrId)
+            : Budgets.RecordModelUsage(corrId, agent.ModelTier, inTokens, outTokens);
         if (!afterBudget.Allowed)
         {
             RecordFlight(corrId, $"Budget:{afterBudget.Snapshot.BreachedBudgetName}", "BUDGET_EXCEEDED",

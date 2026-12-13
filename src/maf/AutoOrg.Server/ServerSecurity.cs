@@ -101,16 +101,42 @@ public sealed class ServerSecurityPolicy
     public static bool IsAdminOrInternalPath(PathString path)
     {
         var p = path.Value ?? "";
-        return p.StartsWith("/internal/", StringComparison.OrdinalIgnoreCase)
-            || p.Equals("/ring", StringComparison.OrdinalIgnoreCase)
-            || p.Equals("/v1/state", StringComparison.OrdinalIgnoreCase)
-            || p.StartsWith("/v1/state/", StringComparison.OrdinalIgnoreCase)
-            || p.StartsWith("/v1/memories/", StringComparison.OrdinalIgnoreCase)
-            || p.Equals("/v1/flights", StringComparison.OrdinalIgnoreCase)
-            || p.Equals("/v1/approvals/pending", StringComparison.OrdinalIgnoreCase)
-            || p.Equals("/ui", StringComparison.OrdinalIgnoreCase)
-            || p.StartsWith("/ui/", StringComparison.OrdinalIgnoreCase)
-            || p.StartsWith("/api/", StringComparison.OrdinalIgnoreCase);
+        if (p.StartsWith("/internal/", StringComparison.OrdinalIgnoreCase)) return true;
+        if (p.Equals("/ring", StringComparison.OrdinalIgnoreCase)) return true;
+        if (p.Equals("/v1/state", StringComparison.OrdinalIgnoreCase) || p.StartsWith("/v1/state/", StringComparison.OrdinalIgnoreCase)) return true;
+        if (p.StartsWith("/v1/memories/", StringComparison.OrdinalIgnoreCase)) return true;
+        if (p.Equals("/v1/flights", StringComparison.OrdinalIgnoreCase)) return true;
+        if (p.Equals("/v1/approvals/pending", StringComparison.OrdinalIgnoreCase)) return true;
+        if (p.Equals("/ui", StringComparison.OrdinalIgnoreCase) || p.StartsWith("/ui/", StringComparison.OrdinalIgnoreCase)) return true;
+        if (p.StartsWith("/api/", StringComparison.OrdinalIgnoreCase)) return true;
+
+        // Multi-org API mode: keep ONLY exact public data-plane routes on public port:
+        //   /v1/orgs/{orgId}/ingress/{target}/{msgType}
+        //   /v1/orgs/{orgId}/approvals/{requestId}/decide
+        //   /v1/orgs/{orgId}/approvals/callback
+        // Everything else under /v1/orgs (deploy/diff/upgrade/pause/resume/delete/state/memories/flights/pending) is admin-only!
+        if (p.Equals("/v1/orgs", StringComparison.OrdinalIgnoreCase)) return true;
+        if (p.StartsWith("/v1/orgs/", StringComparison.OrdinalIgnoreCase))
+        {
+            var segs = p.Split('/', StringSplitOptions.RemoveEmptyEntries);
+            if (segs.Length == 6 && segs[3].Equals("ingress", StringComparison.OrdinalIgnoreCase))
+                return false;
+            if (segs.Length == 6 && segs[3].Equals("approvals", StringComparison.OrdinalIgnoreCase) && segs[5].Equals("decide", StringComparison.OrdinalIgnoreCase))
+                return false;
+            if (segs.Length == 5 && segs[3].Equals("approvals", StringComparison.OrdinalIgnoreCase) && segs[4].Equals("callback", StringComparison.OrdinalIgnoreCase))
+                return false;
+            return true;
+        }
+        return false;
+    }
+
+    public bool AuthorizeControlPlaneMutation(HttpContext ctx, string? rawBody = null)
+    {
+        if (ReadAuthRequired)
+            return AuthorizeRead(ctx);
+        if (!string.IsNullOrWhiteSpace(_ingressSecret))
+            return VerifyRawWrite(ctx, rawBody ?? "");
+        return true;
     }
 
     public bool AuthorizeRead(HttpContext ctx)

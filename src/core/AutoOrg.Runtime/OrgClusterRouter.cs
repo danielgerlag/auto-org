@@ -146,7 +146,8 @@ public sealed class OrgClusterRouter
         string entityKey,
         OrgEnvelope envelope,
         string ingressPod,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        string deliverPath = "/internal/deliver")
     {
         Exception? lastErr = null;
         for (int attempt = 0; attempt < 4; attempt++)
@@ -168,7 +169,7 @@ public sealed class OrgClusterRouter
                     ingressPod,
                     routedBy = _selfPeerId
                 });
-                using var req = new HttpRequestMessage(HttpMethod.Post, $"{owner.BaseUrl}/internal/deliver")
+                using var req = new HttpRequestMessage(HttpMethod.Post, $"{owner.BaseUrl}{deliverPath}")
                 {
                     Content = new StringContent(body, Encoding.UTF8, "application/json")
                 };

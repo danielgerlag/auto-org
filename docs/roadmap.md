@@ -47,7 +47,7 @@ The goal is straightforward: define an autonomous organization, including its Sy
 
 ---
 
-## Phase 4: v2.1 no-code `aorg-server` host (In Progress)
+## Phase 4: v2.1 no-code `aorg-server` host (Done)
 
 A single `.NET 10` server binary and chiseled container image (`aorg-server`) that runs any `.aorg` spec or sealed `.orgir.json` `OrgBundle` without writing host code. Reuses the existing `.NET 10` compiler, `OrgFabricEngine`, `AutoOrg.Runtime.Orleans`, `OrgClusterRouter`, declarative `[tools.*]` drivers (`http`, `mcp`, `cli`), persistence plugins, OTLP telemetry, and embedded Visualizer UI. See [No-code server (`aorg-server`)](/server).
 
@@ -61,20 +61,20 @@ Immutable single-org server (`src/maf/AutoOrg.Server`) configured statically at 
   - `rendezvous`: Kubernetes Headless DNS + `OrgClusterRouter` + `PostgresActorStateStore` (`pg_advisory_lock` + `LoadOneAsync`) + 2-second autonomous stale-outbox reaper.
   - `orleans`: Native Microsoft Orleans 10.4.2 silo mesh with configurable `"AutoOrgStore"` persistence (Azure Table, Cosmos DB, ADO.NET/Postgres), tuned Kubernetes membership probes, and durable `IRemindable` human SLA timers.
 - **Built-in ingress, egress, and human gates.** Declarative `[ingress]` HTTP webhook endpoints and queue consumers (Azure Service Bus / Kafka), HMAC-signed webhook egress, and built-in Approval Inbox REST/UI + Teams/Slack webhook notifications with Entra ID role checks.
-- **No-code `extern fn` bindings (HTTP).** Bind `.aorg` `extern fn` declarations to external HTTP endpoints (`[externs.<name>] provider = "http"`) while keeping runtime `ensures` postcondition rollback intact.
+- **No-code `extern fn` bindings (HTTP).** Bind `.aorg` `extern fn` declarations to external HTTP endpoints (`[externs.<name>] backend = "http"`) while keeping runtime `ensures` postcondition rollback intact.
 
-### Phase 4B: Control-plane / API mode (multi-org managed host)
+### Phase 4B: Control-plane / API mode (Done)
 
 Shared horizontally scalable server (`--mode api`) that hosts and manages multiple `.aorg` organizations dynamically over REST and UI:
 
-- **Durable multi-org registry.** Persist deployed org metadata, sealed `OrgBundle`s, version history, and encrypted/Key Vault-referenced bindings in PostgreSQL (`autoorg_orgs`, `autoorg_bundles`) so all scaled pods share one authoritative catalog.
-- **Control-plane and data-plane REST API.**
-  - Control plane: `POST /v1/orgs/{orgId}/deploy` (accepts `.aorg` for server-side verify+build or sealed `.orgir.json`), `POST /v1/orgs/{orgId}/upgrade` (`MigrateInPlace` or `DrainInFlight`), `GET /v1/orgs/{orgId}/diff`, pause/drain/delete endpoints.
-  - Data plane: `POST /v1/orgs/{orgId}/ingress/{target}/{msgType}`, `GET /v1/orgs/{orgId}/state/{actor}/{key}`, `/approvals`, `/flight-log`, and `/replay`.
-- **Cluster-wide multi-org isolation and live upgrade fan-out.** Namespace all actor keys, advisory locks, Orleans grain keys, memory stores, and outbox rows by `{orgId}::` (`{orgId}::{ActorName}::{EntityKey}`). Propagate deploy/upgrade events across all replicas via PostgreSQL `LISTEN/NOTIFY` with version-check fencing before each turn, backed by a TLA+ spec extending `LiveBundleUpgrade.tla`.
-- **Sandboxed WASM `extern fn` execution.** Add `[externs.<name>] provider = "wasm"` (via `Wasmtime`) so teams can ship deterministic `extern fn` modules compiled from Rust, Go, or TypeScript without rebuilding `aorg-server` or making network hops.
-- **Multi-org Visualizer UI and RBAC.** Add an org switcher, deployment/version history view, and cross-org Approval Inbox to `AutoOrg.Visualizer`, with separate Entra ID / token roles for Control Plane deployers, Data Plane callers, and Human Approvers.
-- **Distributed budget and `thread_by` hardening.** Implement Postgres atomic budget reservations (from `specs/tla/DistributedBudget.tla`) and distributed `thread_by` serialization / routing (from `specs/tla/ThreadAndQuarantine.tla`) across pods.
+- **Durable multi-org registry (`OrgRegistryStore.cs`).** Persists deployed org metadata, sealed `OrgBundle`s, and monotonic generations across `InMemoryOrgRegistryStore`, `JsonDirOrgRegistryStore` (`--registry-dir`), and `PostgresOrgRegistryStore` (`--registry-postgres`, `autoorg_orgs` + `LISTEN/NOTIFY`).
+- **Control-plane and data-plane REST API (`ControlPlaneHostBuilder.cs`).**
+  - Control plane (isolated to `--admin-port` when set): `GET /v1/orgs`, `POST /v1/orgs/{orgId}/deploy`, `POST /v1/orgs/{orgId}/diff`, `POST /v1/orgs/{orgId}/upgrade` (`migrate_in_place` or `drain_in_flight`), `POST /v1/orgs/{orgId}/pause|resume`, `DELETE /v1/orgs/{orgId}`.
+  - Data plane: `POST /v1/orgs/{orgId}/ingress/{target}/{msgType}`, `POST /internal/orgs/{orgId}/deliver`, `GET /v1/orgs/{orgId}/state*`, `/memories/*`, `/flights`, `/approvals/*`, and cross-org `GET /v1/approvals/pending`.
+- **Cluster-wide multi-org isolation and live upgrade fan-out.** `NamespacedActorStateStore` prefixes all actor keys, directories, `pg_advisory_lock` keys, and Rendezvous consistent-hash keys by `{orgId}::`. Propagates deploy/upgrade/pause/delete events across pods via Postgres `LISTEN/NOTIFY` + 5-second background reconciliation + pre-turn `generation` fencing, exhaustively proved in `specs/tla/MultiOrgControlPlane.tla`.
+- **Sandboxed WASM `extern fn` execution (`WasmExternDispatcher.cs`).** `[externs.<name>] backend = "wasm"` executes deterministic WebAssembly modules in a zero-capability, fuel-limited `Wasmtime` sandbox while preserving `.aorg` `ensures` rollback.
+- **Multi-org Visualizer UI & admin-port isolation.** Embedded `/ui` multi-org dashboard with live org selector, status/generation view, and cross-org Approval Inbox, isolated on `--admin-port` alongside Bearer/OIDC JWT auth.
+- **Distributed budget and `thread_by` hardening.** `PostgresDistributedBudgetLedger` (`autoorg_budget_ledger` + `autoorg_budget_reservations` `SELECT ... FOR UPDATE`, matching `specs/tla/DistributedBudget.tla`) and `IAgentThreadStore.AcquireDistributedLockAsync` (`pg_advisory_lock` on `autoorg:thread:<agent>:<key>`, matching `specs/tla/ThreadAndQuarantine.tla`).
 
 ---
 

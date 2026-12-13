@@ -853,4 +853,218 @@ public sealed class PostgresAgentThreadStore : IAgentThreadStore
         cmd.Parameters.AddWithValue("k", threadKey);
         await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
     }
+
+    public async Task<IAsyncDisposable> AcquireDistributedLockAsync(string agentName, string threadKey, CancellationToken ct = default)
+    {
+        var lockKey = $"autoorg:thread:{agentName}:{threadKey}";
+        var conn = new NpgsqlConnection(_connStr);
+        try
+        {
+            await conn.OpenAsync(ct).ConfigureAwait(false);
+            await using var cmd = new NpgsqlCommand("SELECT pg_advisory_lock(hashtext(@k))", conn);
+            cmd.Parameters.AddWithValue("k", lockKey);
+            await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            return new PgThreadAdvisoryLockHandle(conn, lockKey);
+        }
+        catch
+        {
+            await conn.DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
+    }
+
+    private sealed class PgThreadAdvisoryLockHandle(NpgsqlConnection conn, string lockKey) : IAsyncDisposable
+    {
+        public async ValueTask DisposeAsync()
+        {
+            try
+            {
+                await using var cmd = new NpgsqlCommand("SELECT pg_advisory_unlock(hashtext(@k))", conn);
+                cmd.Parameters.AddWithValue("k", lockKey);
+                await cmd.ExecuteNonQueryAsync().ConfigureAwait(false);
+            }
+            catch { /* connection close releases session advisory lock automatically */ }
+            finally
+            {
+                await conn.DisposeAsync().ConfigureAwait(false);
+            }
+        }
+    }
+}
+
+/// <summary>
+/// PostgreSQL implementation of `IDistributedBudgetLedger` (`specs/tla/DistributedBudget.tla`):
+/// atomic `SELECT ... FOR UPDATE` pre-call reservation + post-call reconciliation + conservative lease reaping.
+/// </summary>
+public sealed class PostgresDistributedBudgetLedger : IDistributedBudgetLedger
+{
+    private readonly string _connStr;
+
+    public PostgresDistributedBudgetLedger(string connectionString)
+    {
+        _connStr = connectionString;
+        using var conn = new NpgsqlConnection(_connStr);
+        conn.Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            CREATE TABLE IF NOT EXISTS autoorg_budget_ledger (
+                correlation_id TEXT PRIMARY KEY,
+                spent_cents BIGINT NOT NULL DEFAULT 0,
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            );
+            CREATE TABLE IF NOT EXISTS autoorg_budget_reservations (
+                reservation_id TEXT PRIMARY KEY,
+                correlation_id TEXT NOT NULL REFERENCES autoorg_budget_ledger(correlation_id) ON DELETE CASCADE,
+                reserved_cents BIGINT NOT NULL,
+                expires_at TIMESTAMPTZ NOT NULL
+            );
+            """;
+        cmd.ExecuteNonQuery();
+    }
+
+    public async Task<BudgetReservationResult> TryReserveAsync(string correlationId, long reserveCents, long maxCents, TimeSpan leaseDuration, CancellationToken ct = default)
+    {
+        if (reserveCents < 0 || maxCents < 0)
+            throw new ArgumentOutOfRangeException(nameof(reserveCents), "Budget amounts must be non-negative.");
+        await using var conn = new NpgsqlConnection(_connStr);
+        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+
+        await using (var ins = new NpgsqlCommand("INSERT INTO autoorg_budget_ledger (correlation_id, spent_cents) VALUES (@c, 0) ON CONFLICT DO NOTHING", conn, tx))
+        {
+            ins.Parameters.AddWithValue("c", correlationId);
+            await ins.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        }
+
+        long spent;
+        await using (var sel = new NpgsqlCommand("SELECT spent_cents FROM autoorg_budget_ledger WHERE correlation_id = @c FOR UPDATE", conn, tx))
+        {
+            sel.Parameters.AddWithValue("c", correlationId);
+            spent = Convert.ToInt64(await sel.ExecuteScalarAsync(ct).ConfigureAwait(false));
+        }
+
+        long totalReserved;
+        await using (var sum = new NpgsqlCommand("SELECT COALESCE(SUM(reserved_cents), 0) FROM autoorg_budget_reservations WHERE correlation_id = @c", conn, tx))
+        {
+            sum.Parameters.AddWithValue("c", correlationId);
+            totalReserved = Convert.ToInt64(await sum.ExecuteScalarAsync(ct).ConfigureAwait(false));
+        }
+
+        if (spent + totalReserved + reserveCents > maxCents)
+        {
+            await tx.CommitAsync(ct).ConfigureAwait(false);
+            return new BudgetReservationResult(false, null, spent, totalReserved, $"Budget ceiling {maxCents}c exceeded.");
+        }
+
+        var resId = $"res_{Guid.NewGuid():N}"[..16];
+        await using (var rIns = new NpgsqlCommand("""
+            INSERT INTO autoorg_budget_reservations (reservation_id, correlation_id, reserved_cents, expires_at)
+            VALUES (@id, @c, @amt, NOW() + (@sec * INTERVAL '1 second'))
+            """, conn, tx))
+        {
+            rIns.Parameters.AddWithValue("id", resId);
+            rIns.Parameters.AddWithValue("c", correlationId);
+            rIns.Parameters.AddWithValue("amt", reserveCents);
+            rIns.Parameters.AddWithValue("sec", Math.Max(1.0, leaseDuration.TotalSeconds));
+            await rIns.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        }
+
+        await tx.CommitAsync(ct).ConfigureAwait(false);
+        return new BudgetReservationResult(true, resId, spent, totalReserved + reserveCents);
+    }
+
+    public async Task ReconcileAsync(string correlationId, string reservationId, long actualCents, CancellationToken ct = default)
+    {
+        if (actualCents < 0)
+            throw new ArgumentOutOfRangeException(nameof(actualCents), "Actual cents must be non-negative.");
+        await using var conn = new NpgsqlConnection(_connStr);
+        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+
+        // Lock parent ledger row FIRST (same lock order as TryReserveAsync: ledger -> reservations) to avoid PG 40P01 deadlocks!
+        await using (var lockParent = new NpgsqlCommand("SELECT 1 FROM autoorg_budget_ledger WHERE correlation_id = @c FOR UPDATE", conn, tx))
+        {
+            lockParent.Parameters.AddWithValue("c", correlationId);
+            await lockParent.ExecuteScalarAsync(ct).ConfigureAwait(false);
+        }
+
+        long? reserved = null;
+        await using (var del = new NpgsqlCommand("DELETE FROM autoorg_budget_reservations WHERE reservation_id = @id AND correlation_id = @c RETURNING reserved_cents", conn, tx))
+        {
+            del.Parameters.AddWithValue("id", reservationId);
+            del.Parameters.AddWithValue("c", correlationId);
+            var raw = await del.ExecuteScalarAsync(ct).ConfigureAwait(false);
+            if (raw is not null && raw is not DBNull) reserved = Convert.ToInt64(raw);
+        }
+
+        if (reserved is { } r)
+        {
+            var settled = Math.Clamp(actualCents, 0, r);
+            await using var upd = new NpgsqlCommand("UPDATE autoorg_budget_ledger SET spent_cents = spent_cents + @s, updated_at = NOW() WHERE correlation_id = @c", conn, tx);
+            upd.Parameters.AddWithValue("s", settled);
+            upd.Parameters.AddWithValue("c", correlationId);
+            await upd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        }
+        await tx.CommitAsync(ct).ConfigureAwait(false);
+    }
+
+    public async Task<int> ReapExpiredReservationsAsync(CancellationToken ct = default)
+    {
+        await using var conn = new NpgsqlConnection(_connStr);
+        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+
+        // Lock affected ledger rows in deterministic correlation_id order FIRST (ledger -> reservations) to prevent 40P01 deadlocks!
+        var corrIds = new List<string>();
+        await using (var lockParents = new NpgsqlCommand("""
+            SELECT correlation_id FROM autoorg_budget_ledger
+            WHERE correlation_id IN (SELECT DISTINCT correlation_id FROM autoorg_budget_reservations WHERE expires_at <= NOW())
+            ORDER BY correlation_id
+            FOR UPDATE
+            """, conn, tx))
+        await using (var pr = await lockParents.ExecuteReaderAsync(ct).ConfigureAwait(false))
+        {
+            while (await pr.ReadAsync(ct).ConfigureAwait(false))
+                corrIds.Add(pr.GetString(0));
+        }
+        if (corrIds.Count == 0)
+        {
+            await tx.CommitAsync(ct).ConfigureAwait(false);
+            return 0;
+        }
+
+        var expired = new List<(string CorrId, long Cents)>();
+        await using (var del = new NpgsqlCommand(
+            "DELETE FROM autoorg_budget_reservations WHERE correlation_id = ANY(@ids) AND expires_at <= NOW() RETURNING correlation_id, reserved_cents",
+            conn, tx))
+        {
+            del.Parameters.AddWithValue("ids", corrIds.ToArray());
+            await using var r = await del.ExecuteReaderAsync(ct).ConfigureAwait(false);
+            while (await r.ReadAsync(ct).ConfigureAwait(false))
+                expired.Add((r.GetString(0), r.GetInt64(1)));
+        }
+
+        foreach (var grp in expired.GroupBy(e => e.CorrId, StringComparer.Ordinal).OrderBy(g => g.Key, StringComparer.Ordinal))
+        {
+            await using var upd = new NpgsqlCommand("UPDATE autoorg_budget_ledger SET spent_cents = spent_cents + @s, updated_at = NOW() WHERE correlation_id = @c", conn, tx);
+            upd.Parameters.AddWithValue("s", grp.Sum(x => x.Cents));
+            upd.Parameters.AddWithValue("c", grp.Key);
+            await upd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        }
+        await tx.CommitAsync(ct).ConfigureAwait(false);
+        return expired.Count;
+    }
+
+    public async Task<(long SpentCents, long ReservedCents)> GetTotalsAsync(string correlationId, CancellationToken ct = default)
+    {
+        await using var conn = new NpgsqlConnection(_connStr);
+        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var cmd = new NpgsqlCommand("""
+            SELECT COALESCE((SELECT spent_cents FROM autoorg_budget_ledger WHERE correlation_id = @c), 0),
+                   COALESCE((SELECT SUM(reserved_cents) FROM autoorg_budget_reservations WHERE correlation_id = @c), 0)
+            """, conn);
+        cmd.Parameters.AddWithValue("c", correlationId);
+        await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        return await r.ReadAsync(ct).ConfigureAwait(false) ? (r.GetInt64(0), r.GetInt64(1)) : (0L, 0L);
+    }
 }

@@ -303,3 +303,66 @@ spec:
         - protocol: TCP
           port: 30000
 ```
+
+---
+
+## 7. Multi-org control-plane mode (`--mode api`)
+
+Run one shared horizontally scalable `aorg-server` deployment that dynamically hosts and upgrades multiple `.aorg` organizations over REST and UI:
+
+```bash
+# Local file-backed multi-org control plane with live dashboard
+aorg-server --mode api \
+  --registry-dir ./org-registry \
+  --bindings aorg.server.toml \
+  --port 8080 --admin-port 8081 --ui
+
+# Production clustered multi-org control plane backed by PostgreSQL + Rendezvous
+aorg-server --mode api \
+  --registry-postgres "$POSTGRES_CONN" \
+  --bindings aorg.prod.toml \
+  --cluster rendezvous \
+  --port 8080 --admin-port 8081 --ui
+```
+
+### Multi-org control-plane & data-plane endpoints
+
+| Endpoint | Plane (with `--admin-port`) | Description |
+| :--- | :--- | :--- |
+| `GET /v1/orgs` | Admin (`:8081`) | List all registered orgs (`orgId`, `status`, `generation`, `specName`, `specVersion`, hashes) |
+| `POST /v1/orgs/{orgId}/deploy` | Admin (`:8081`) | Compile+verify `.aorg` (`{ "aorgSource": "..." }`) or seal `.orgir.json` (`{ "bundleJson": "..." }`) and mount with `{orgId}::` isolation |
+| `POST /v1/orgs/{orgId}/diff` | Admin (`:8081`) | Classify a candidate `.aorg` / bundle against the active version (`HOT_SWAP_SAFE`, `MIGRATION_SAFE`, `REDEPLOY_REQUIRED`) |
+| `POST /v1/orgs/{orgId}/upgrade` | Admin (`:8081`) | Zero-downtime live upgrade (`policy: "migrate_in_place"` or `"drain_in_flight"`), bumping `generation` and notifying peers |
+| `POST /v1/orgs/{orgId}/pause` / `resume` | Admin (`:8081`) | Pause (`503` on ingress) or resume an org across the cluster |
+| `DELETE /v1/orgs/{orgId}` | Admin (`:8081`) | Unmount and remove an org from the registry |
+| `POST /v1/orgs/{orgId}/ingress/{target}/{msgType}` | Public (`:8080`) | Per-org external ingress with per-turn version fencing and `{orgId}::` Rendezvous forwarding |
+| `POST /internal/orgs/{orgId}/deliver` | Admin (`:8081`) | Internal Rendezvous peer forwarding per org (`X-AutoOrg-Cluster-Secret`) |
+| `GET /v1/orgs/{orgId}/state` / `/state/{actor}/{key}` | Admin (`:8081`) | Inspect namespaced actor state for a single org |
+| `GET /v1/orgs/{orgId}/memories/{storeName}` & `POST .../curate` | Admin (`:8081`) | Inspect and curate quarantined memory entries for an org |
+| `GET /v1/orgs/{orgId}/flights` | Admin (`:8081`) | Per-org flight log |
+| `GET /v1/approvals/pending` | Admin (`:8081`) | Cross-org aggregated Approval Inbox across all mounted orgs |
+| `POST /v1/orgs/{orgId}/approvals/{id}/decide` / `callback` | Public (`:8080`) | Role-verified (JWT or HMAC) human approval decision for a specific org |
+| `GET /ui` | Admin (`:8081`) | Multi-org control-plane dashboard with org selector, live status, and cross-org Approval Inbox |
+
+### Multi-org convergence & tenant isolation
+
+- **Strict tenant isolation (`NamespacedActorStateStore`).** Every org's actor rows, `json_dir` folders, `pg_advisory_lock` keys, and Rendezvous consistent-hash keys are prefixed with `{orgId}::`, so identical actor names and entity IDs across tenants never collide.
+- **Zero-downtime cluster convergence (`specs/tla/MultiOrgControlPlane.tla`).** `PostgresOrgRegistryStore` persists bundles in `autoorg_orgs` and broadcasts changes via PostgreSQL `LISTEN/NOTIFY` (`autoorg_registry_events`), paired with a 5-second background poll reconciliation loop and pre-turn `generation` fencing (`EnsureOrgFreshAsync`) so dropped notifications never leave a replica on a stale bundle.
+- **Distributed budget & thread serialization.** `PostgresDistributedBudgetLedger` (`autoorg_budget_ledger` + `autoorg_budget_reservations` `SELECT ... FOR UPDATE`) enforces cross-pod cost ceilings with conservative lease expiry (`specs/tla/DistributedBudget.tla`), and `IAgentThreadStore.AcquireDistributedLockAsync` acquires a Postgres `pg_advisory_lock` (`autoorg:thread:<agent>:<key>`) before mutating shared `thread_by` history (`specs/tla/ThreadAndQuarantine.tla`).
+
+---
+
+## 8. Sandboxed WebAssembly `extern fn` (`backend = "wasm"`)
+
+Bind `.aorg` `extern fn` declarations to deterministic WebAssembly modules executed in-process inside a zero-capability, fuel-limited `Wasmtime` sandbox — no network hop, no filesystem/socket access, and full `.aorg` `ensures` postcondition rollback:
+
+```toml
+[externs.calc_discount]
+backend = "wasm"
+module = "./wasm/discount.wasm"
+export = "calc_discount"   # optional; defaults to the extern fn name
+fuel = 50000               # instruction fuel ceiling (aborts infinite loops cleanly)
+```
+
+Each invocation runs in a fresh `Wasmtime.Store` with zero WASI/host imports and strict fuel metering. If the WASM export returns a value that violates the `.aorg` `ensures` clause, `OrgStepKernel` rolls back the actor turn and returns `422 ENSURES_VIOLATION` with zero side effects.
+

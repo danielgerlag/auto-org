@@ -49,6 +49,7 @@ public sealed class TlaVerificationTests
             ("ThreadAndQuarantine", 100),
             ("ServerEndpointSecurity", 100),
             ("ApprovalBrokerProtocol", 10),
+            ("MultiOrgControlPlane", 500),
         })
         {
             var res = TlcRunner.VerifyFile(

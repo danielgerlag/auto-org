@@ -1,0 +1,546 @@
+using System.Collections.Concurrent;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using AutoOrg.Core;
+using AutoOrg.Runtime.Foundry;
+using Npgsql;
+
+namespace AutoOrg.Server;
+
+public static partial class OrgIdValidator
+{
+    [GeneratedRegex(@"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")]
+    private static partial Regex ValidOrgIdRegex();
+
+    public static bool IsValid(string? orgId)
+        => !string.IsNullOrWhiteSpace(orgId) && ValidOrgIdRegex().IsMatch(orgId);
+
+    public static void ThrowIfInvalid(string? orgId)
+    {
+        if (!IsValid(orgId))
+            throw new ArgumentException(
+                $"Invalid orgId '{orgId}'. Must match ^[A-Za-z0-9][A-Za-z0-9_-]{{0,63}}$ (no slashes, dots, or colons).");
+    }
+}
+
+public sealed record OrgDeploymentRecord(
+    string OrgId,
+    long Generation,
+    string Status, // "active" | "paused"
+    string OrgName,
+    string OrgVersion,
+    string ContractSha256,
+    string LawSha256,
+    string BundleJson,
+    string RawAorgSource,
+    string? BindingsToml,
+    DateTimeOffset UpdatedAt,
+    string UpgradePolicyName = "MigrateInPlace");
+
+public sealed record OrgDeploymentHistoryEntry(
+    long Generation,
+    string OrgVersion,
+    string ContractSha256,
+    string LawSha256,
+    string Action,
+    DateTimeOffset Timestamp);
+
+/// <summary>
+/// Durable multi-org registry powering `aorg-server --mode api` across horizontally scaled pods.
+/// Implements the authoritative registry side of `specs/tla/MultiOrgControlPlane.tla`.
+/// </summary>
+public interface IOrgRegistryStore : IDisposable
+{
+    string BackendDescription { get; }
+    Task<IReadOnlyList<OrgDeploymentRecord>> ListAsync(CancellationToken ct = default);
+    Task<OrgDeploymentRecord?> GetAsync(string orgId, CancellationToken ct = default);
+    Task<IReadOnlyList<OrgDeploymentHistoryEntry>> GetHistoryAsync(string orgId, CancellationToken ct = default);
+    Task<OrgDeploymentRecord> SaveAsync(OrgDeploymentRecord record, string action, CancellationToken ct = default);
+    Task<bool> DeleteAsync(string orgId, CancellationToken ct = default);
+    Task StartChangeListenerAsync(Func<string, long, Task> onOrgChanged, CancellationToken ct = default) => Task.CompletedTask;
+}
+
+public sealed class InMemoryOrgRegistryStore : IOrgRegistryStore
+{
+    private readonly object _lock = new();
+    private readonly Dictionary<string, OrgDeploymentRecord> _orgs = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, List<OrgDeploymentHistoryEntry>> _history = new(StringComparer.Ordinal);
+    private readonly List<Func<string, long, Task>> _listeners = [];
+
+    public string BackendDescription => "in_memory";
+
+    public Task<IReadOnlyList<OrgDeploymentRecord>> ListAsync(CancellationToken ct = default)
+    {
+        lock (_lock) return Task.FromResult<IReadOnlyList<OrgDeploymentRecord>>(_orgs.Values.OrderBy(o => o.OrgId, StringComparer.Ordinal).ToList());
+    }
+
+    public Task<OrgDeploymentRecord?> GetAsync(string orgId, CancellationToken ct = default)
+    {
+        lock (_lock) return Task.FromResult(_orgs.TryGetValue(orgId, out var r) ? r : null);
+    }
+
+    public Task<IReadOnlyList<OrgDeploymentHistoryEntry>> GetHistoryAsync(string orgId, CancellationToken ct = default)
+    {
+        lock (_lock) return Task.FromResult<IReadOnlyList<OrgDeploymentHistoryEntry>>(
+            _history.TryGetValue(orgId, out var list) ? list.ToList() : []);
+    }
+
+    public async Task<OrgDeploymentRecord> SaveAsync(OrgDeploymentRecord record, string action, CancellationToken ct = default)
+    {
+        OrgIdValidator.ThrowIfInvalid(record.OrgId);
+        OrgDeploymentRecord saved;
+        List<Func<string, long, Task>> listeners;
+        lock (_lock)
+        {
+            long nextGen = _orgs.TryGetValue(record.OrgId, out var existing) ? existing.Generation + 1 : 1;
+            saved = record with { Generation = nextGen, UpdatedAt = DateTimeOffset.UtcNow };
+            _orgs[record.OrgId] = saved;
+            if (!_history.TryGetValue(record.OrgId, out var hist))
+                hist = _history[record.OrgId] = [];
+            hist.Add(new OrgDeploymentHistoryEntry(saved.Generation, saved.OrgVersion, saved.ContractSha256, saved.LawSha256, action, saved.UpdatedAt));
+            listeners = _listeners.ToList();
+        }
+        foreach (var l in listeners)
+        {
+            try { await l(saved.OrgId, saved.Generation).ConfigureAwait(false); } catch { }
+        }
+        return saved;
+    }
+
+    public async Task<bool> DeleteAsync(string orgId, CancellationToken ct = default)
+    {
+        bool removed;
+        List<Func<string, long, Task>> listeners;
+        lock (_lock)
+        {
+            removed = _orgs.Remove(orgId);
+            _history.Remove(orgId);
+            listeners = _listeners.ToList();
+        }
+        if (removed)
+        {
+            foreach (var l in listeners)
+            {
+                try { await l(orgId, -1).ConfigureAwait(false); } catch { }
+            }
+        }
+        return removed;
+    }
+
+    public Task StartChangeListenerAsync(Func<string, long, Task> onOrgChanged, CancellationToken ct = default)
+    {
+        lock (_lock) _listeners.Add(onOrgChanged);
+        return Task.CompletedTask;
+    }
+
+    public void Dispose() { }
+}
+
+public sealed class JsonDirOrgRegistryStore : IOrgRegistryStore
+{
+    private sealed record PersistedEnvelope(OrgDeploymentRecord Current, List<OrgDeploymentHistoryEntry> History);
+    private readonly string _dir;
+    private readonly SemaphoreSlim _gate = new(1, 1);
+
+    public string BackendDescription => $"json_dir ({_dir})";
+
+    public JsonDirOrgRegistryStore(string directory)
+    {
+        _dir = Path.GetFullPath(directory);
+        Directory.CreateDirectory(_dir);
+    }
+
+    private string FileFor(string orgId)
+    {
+        OrgIdValidator.ThrowIfInvalid(orgId);
+        return Path.Combine(_dir, $"{orgId}.org.json");
+    }
+
+    public async Task<IReadOnlyList<OrgDeploymentRecord>> ListAsync(CancellationToken ct = default)
+    {
+        await _gate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            var list = new List<OrgDeploymentRecord>();
+            foreach (var path in Directory.EnumerateFiles(_dir, "*.org.json"))
+            {
+                var env = JsonSerializer.Deserialize<PersistedEnvelope>(await File.ReadAllTextAsync(path, ct).ConfigureAwait(false));
+                if (env is not null) list.Add(env.Current);
+            }
+            return list.OrderBy(o => o.OrgId, StringComparer.Ordinal).ToList();
+        }
+        finally { _gate.Release(); }
+    }
+
+    public async Task<OrgDeploymentRecord?> GetAsync(string orgId, CancellationToken ct = default)
+    {
+        await _gate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            var path = FileFor(orgId);
+            if (!File.Exists(path)) return null;
+            var env = JsonSerializer.Deserialize<PersistedEnvelope>(await File.ReadAllTextAsync(path, ct).ConfigureAwait(false));
+            return env?.Current;
+        }
+        finally { _gate.Release(); }
+    }
+
+    public async Task<IReadOnlyList<OrgDeploymentHistoryEntry>> GetHistoryAsync(string orgId, CancellationToken ct = default)
+    {
+        await _gate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            var path = FileFor(orgId);
+            if (!File.Exists(path)) return [];
+            var env = JsonSerializer.Deserialize<PersistedEnvelope>(await File.ReadAllTextAsync(path, ct).ConfigureAwait(false));
+            return env?.History ?? [];
+        }
+        finally { _gate.Release(); }
+    }
+
+    public async Task<OrgDeploymentRecord> SaveAsync(OrgDeploymentRecord record, string action, CancellationToken ct = default)
+    {
+        await _gate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            var path = FileFor(record.OrgId);
+            PersistedEnvelope? existing = File.Exists(path)
+                ? JsonSerializer.Deserialize<PersistedEnvelope>(await File.ReadAllTextAsync(path, ct).ConfigureAwait(false))
+                : null;
+            long nextGen = existing is not null ? existing.Current.Generation + 1 : 1;
+            var saved = record with { Generation = nextGen, UpdatedAt = DateTimeOffset.UtcNow };
+            var hist = existing?.History ?? [];
+            hist.Add(new OrgDeploymentHistoryEntry(saved.Generation, saved.OrgVersion, saved.ContractSha256, saved.LawSha256, action, saved.UpdatedAt));
+            var tmp = $"{path}.{Guid.NewGuid():N}.tmp";
+            await File.WriteAllTextAsync(tmp, JsonSerializer.Serialize(new PersistedEnvelope(saved, hist)), ct).ConfigureAwait(false);
+            File.Move(tmp, path, overwrite: true);
+            return saved;
+        }
+        finally { _gate.Release(); }
+    }
+
+    public async Task<bool> DeleteAsync(string orgId, CancellationToken ct = default)
+    {
+        await _gate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            var path = FileFor(orgId);
+            if (!File.Exists(path)) return false;
+            File.Delete(path);
+            return true;
+        }
+        finally { _gate.Release(); }
+    }
+
+    public void Dispose() => _gate.Dispose();
+}
+
+/// <summary>
+/// PostgreSQL multi-org registry with `NOTIFY autoorg_org_changed` fan-out and `LISTEN` subscriber.
+/// Paired with periodic polling and per-turn version fencing per `specs/tla/MultiOrgControlPlane.tla`.
+/// </summary>
+public sealed class PostgresOrgRegistryStore : IOrgRegistryStore
+{
+    private const string NotifyChannel = "autoorg_org_changed";
+    private readonly string _connStr;
+    private CancellationTokenSource? _listenCts;
+
+    public string BackendDescription => "postgres (LISTEN/NOTIFY)";
+
+    public PostgresOrgRegistryStore(string connectionString)
+    {
+        _connStr = connectionString;
+        using var conn = new NpgsqlConnection(_connStr);
+        conn.Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            CREATE TABLE IF NOT EXISTS autoorg_orgs (
+                org_id TEXT PRIMARY KEY,
+                generation BIGINT NOT NULL DEFAULT 1,
+                status TEXT NOT NULL DEFAULT 'active',
+                org_name TEXT NOT NULL,
+                org_version TEXT NOT NULL,
+                contract_sha256 TEXT NOT NULL,
+                law_sha256 TEXT NOT NULL,
+                bundle_json TEXT NOT NULL,
+                raw_aorg_source TEXT NOT NULL DEFAULT '',
+                bindings_toml TEXT NULL,
+                upgrade_policy TEXT NOT NULL DEFAULT 'MigrateInPlace',
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            );
+            ALTER TABLE autoorg_orgs ADD COLUMN IF NOT EXISTS upgrade_policy TEXT NOT NULL DEFAULT 'MigrateInPlace';
+            CREATE TABLE IF NOT EXISTS autoorg_org_history (
+                id BIGSERIAL PRIMARY KEY,
+                org_id TEXT NOT NULL,
+                generation BIGINT NOT NULL,
+                org_version TEXT NOT NULL,
+                contract_sha256 TEXT NOT NULL,
+                law_sha256 TEXT NOT NULL,
+                action TEXT NOT NULL,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            );
+            """;
+        cmd.ExecuteNonQuery();
+    }
+
+    public async Task<IReadOnlyList<OrgDeploymentRecord>> ListAsync(CancellationToken ct = default)
+    {
+        var list = new List<OrgDeploymentRecord>();
+        await using var conn = new NpgsqlConnection(_connStr);
+        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var cmd = new NpgsqlCommand(
+            "SELECT org_id, generation, status, org_name, org_version, contract_sha256, law_sha256, bundle_json, raw_aorg_source, bindings_toml, updated_at, upgrade_policy FROM autoorg_orgs ORDER BY org_id",
+            conn);
+        await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        while (await r.ReadAsync(ct).ConfigureAwait(false))
+            list.Add(ReadRecord(r));
+        return list;
+    }
+
+    public async Task<OrgDeploymentRecord?> GetAsync(string orgId, CancellationToken ct = default)
+    {
+        await using var conn = new NpgsqlConnection(_connStr);
+        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var cmd = new NpgsqlCommand(
+            "SELECT org_id, generation, status, org_name, org_version, contract_sha256, law_sha256, bundle_json, raw_aorg_source, bindings_toml, updated_at, upgrade_policy FROM autoorg_orgs WHERE org_id = @id",
+            conn);
+        cmd.Parameters.AddWithValue("id", orgId);
+        await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        return await r.ReadAsync(ct).ConfigureAwait(false) ? ReadRecord(r) : null;
+    }
+
+    public async Task<IReadOnlyList<OrgDeploymentHistoryEntry>> GetHistoryAsync(string orgId, CancellationToken ct = default)
+    {
+        var list = new List<OrgDeploymentHistoryEntry>();
+        await using var conn = new NpgsqlConnection(_connStr);
+        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var cmd = new NpgsqlCommand(
+            "SELECT generation, org_version, contract_sha256, law_sha256, action, created_at FROM autoorg_org_history WHERE org_id = @id ORDER BY id",
+            conn);
+        cmd.Parameters.AddWithValue("id", orgId);
+        await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        while (await r.ReadAsync(ct).ConfigureAwait(false))
+            list.Add(new OrgDeploymentHistoryEntry(r.GetInt64(0), r.GetString(1), r.GetString(2), r.GetString(3), r.GetString(4), r.GetFieldValue<DateTimeOffset>(5)));
+        return list;
+    }
+
+    public async Task<OrgDeploymentRecord> SaveAsync(OrgDeploymentRecord record, string action, CancellationToken ct = default)
+    {
+        OrgIdValidator.ThrowIfInvalid(record.OrgId);
+        await using var conn = new NpgsqlConnection(_connStr);
+        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+
+        long nextGen;
+        await using (var cmd = new NpgsqlCommand("""
+            INSERT INTO autoorg_orgs (org_id, generation, status, org_name, org_version, contract_sha256, law_sha256, bundle_json, raw_aorg_source, bindings_toml, upgrade_policy, updated_at)
+            VALUES (@id, 1, @st, @name, @ver, @csha, @lsha, @bjson, @raw, @btoml, @upol, NOW())
+            ON CONFLICT (org_id) DO UPDATE SET
+                generation = autoorg_orgs.generation + 1,
+                status = EXCLUDED.status,
+                org_name = EXCLUDED.org_name,
+                org_version = EXCLUDED.org_version,
+                contract_sha256 = EXCLUDED.contract_sha256,
+                law_sha256 = EXCLUDED.law_sha256,
+                bundle_json = EXCLUDED.bundle_json,
+                raw_aorg_source = EXCLUDED.raw_aorg_source,
+                bindings_toml = EXCLUDED.bindings_toml,
+                upgrade_policy = EXCLUDED.upgrade_policy,
+                updated_at = NOW()
+            RETURNING generation
+            """, conn, tx))
+        {
+            cmd.Parameters.AddWithValue("id", record.OrgId);
+            cmd.Parameters.AddWithValue("st", record.Status);
+            cmd.Parameters.AddWithValue("name", record.OrgName);
+            cmd.Parameters.AddWithValue("ver", record.OrgVersion);
+            cmd.Parameters.AddWithValue("csha", record.ContractSha256);
+            cmd.Parameters.AddWithValue("lsha", record.LawSha256);
+            cmd.Parameters.AddWithValue("bjson", record.BundleJson);
+            cmd.Parameters.AddWithValue("raw", record.RawAorgSource);
+            cmd.Parameters.AddWithValue("btoml", (object?)record.BindingsToml ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("upol", string.IsNullOrWhiteSpace(record.UpgradePolicyName) ? "MigrateInPlace" : record.UpgradePolicyName);
+            nextGen = Convert.ToInt64(await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false));
+        }
+
+        await using (var hCmd = new NpgsqlCommand("""
+            INSERT INTO autoorg_org_history (org_id, generation, org_version, contract_sha256, law_sha256, action)
+            VALUES (@id, @gen, @ver, @csha, @lsha, @act)
+            """, conn, tx))
+        {
+            hCmd.Parameters.AddWithValue("id", record.OrgId);
+            hCmd.Parameters.AddWithValue("gen", nextGen);
+            hCmd.Parameters.AddWithValue("ver", record.OrgVersion);
+            hCmd.Parameters.AddWithValue("csha", record.ContractSha256);
+            hCmd.Parameters.AddWithValue("lsha", record.LawSha256);
+            hCmd.Parameters.AddWithValue("act", action);
+            await hCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        }
+
+        await using (var nCmd = new NpgsqlCommand("SELECT pg_notify(@ch, @payload)", conn, tx))
+        {
+            nCmd.Parameters.AddWithValue("ch", NotifyChannel);
+            nCmd.Parameters.AddWithValue("payload", $"{record.OrgId}:{nextGen}");
+            await nCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        }
+
+        await tx.CommitAsync(ct).ConfigureAwait(false);
+        return record with { Generation = nextGen, UpdatedAt = DateTimeOffset.UtcNow };
+    }
+
+    public async Task<bool> DeleteAsync(string orgId, CancellationToken ct = default)
+    {
+        OrgIdValidator.ThrowIfInvalid(orgId);
+        await using var conn = new NpgsqlConnection(_connStr);
+        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+
+        long deletedGen = 0;
+        string deletedVer = "", deletedC = "", deletedL = "";
+        await using (var cmd = new NpgsqlCommand(
+            "DELETE FROM autoorg_orgs WHERE org_id = @id RETURNING generation, org_version, contract_sha256, law_sha256",
+            conn, tx))
+        {
+            cmd.Parameters.AddWithValue("id", orgId);
+            await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+            if (!await r.ReadAsync(ct).ConfigureAwait(false))
+            {
+                await tx.RollbackAsync(ct).ConfigureAwait(false);
+                return false;
+            }
+            deletedGen = r.GetInt64(0);
+            deletedVer = r.GetString(1);
+            deletedC = r.GetString(2);
+            deletedL = r.GetString(3);
+        }
+
+        await using (var hCmd = new NpgsqlCommand("""
+            INSERT INTO autoorg_org_history (org_id, generation, org_version, contract_sha256, law_sha256, action)
+            VALUES (@id, @gen, @ver, @csha, @lsha, 'delete')
+            """, conn, tx))
+        {
+            hCmd.Parameters.AddWithValue("id", orgId);
+            hCmd.Parameters.AddWithValue("gen", deletedGen);
+            hCmd.Parameters.AddWithValue("ver", deletedVer);
+            hCmd.Parameters.AddWithValue("csha", deletedC);
+            hCmd.Parameters.AddWithValue("lsha", deletedL);
+            await hCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        }
+
+        await using (var nCmd = new NpgsqlCommand("SELECT pg_notify(@ch, @payload)", conn, tx))
+        {
+            nCmd.Parameters.AddWithValue("ch", NotifyChannel);
+            nCmd.Parameters.AddWithValue("payload", $"{orgId}:-1");
+            await nCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        }
+
+        await tx.CommitAsync(ct).ConfigureAwait(false);
+        return true;
+    }
+
+    public Task StartChangeListenerAsync(Func<string, long, Task> onOrgChanged, CancellationToken ct = default)
+    {
+        _listenCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var token = _listenCts.Token;
+        _ = Task.Run(async () =>
+        {
+            while (!token.IsCancellationRequested)
+            {
+                try
+                {
+                    await using var conn = new NpgsqlConnection(_connStr);
+                    await conn.OpenAsync(token).ConfigureAwait(false);
+                    conn.Notification += (_, e) =>
+                    {
+                        var sep = e.Payload.LastIndexOf(':');
+                        if (sep > 0 && long.TryParse(e.Payload[(sep + 1)..], out var gen))
+                            _ = Task.Run(() => onOrgChanged(e.Payload[..sep], gen));
+                    };
+                    await using (var listen = new NpgsqlCommand($"LISTEN {NotifyChannel}", conn))
+                        await listen.ExecuteNonQueryAsync(token).ConfigureAwait(false);
+                    while (!token.IsCancellationRequested)
+                        await conn.WaitAsync(token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) { break; }
+                catch
+                {
+                    try { await Task.Delay(TimeSpan.FromSeconds(2), token).ConfigureAwait(false); }
+                    catch (OperationCanceledException) { break; }
+                }
+            }
+        }, token);
+        return Task.CompletedTask;
+    }
+
+    private static OrgDeploymentRecord ReadRecord(NpgsqlDataReader r) => new(
+        OrgId: r.GetString(0),
+        Generation: r.GetInt64(1),
+        Status: r.GetString(2),
+        OrgName: r.GetString(3),
+        OrgVersion: r.GetString(4),
+        ContractSha256: r.GetString(5),
+        LawSha256: r.GetString(6),
+        BundleJson: r.GetString(7),
+        RawAorgSource: r.GetString(8),
+        BindingsToml: r.IsDBNull(9) ? null : r.GetString(9),
+        UpdatedAt: r.GetFieldValue<DateTimeOffset>(10),
+        UpgradePolicyName: r.IsDBNull(11) ? "MigrateInPlace" : r.GetString(11));
+
+    public void Dispose()
+    {
+        try { _listenCts?.Cancel(); } catch { }
+        _listenCts?.Dispose();
+    }
+}
+
+/// <summary>
+/// Strict multi-tenant `{orgId}::` namespacing wrapper over any `IActorStateStore`
+/// (isolating actor rows, `pg_advisory_lock` keys, and stale-outbox recovery across orgs).
+/// </summary>
+public sealed class NamespacedActorStateStore(string orgId, IActorStateStore inner) : IActorStateStore
+{
+    private readonly string _prefix = $"{orgId}::";
+    public bool IsDistributed => inner.IsDistributed;
+
+    private string Prefix(string actorName) => $"{_prefix}{actorName}";
+
+    private IReadOnlyDictionary<string, ActorDecl> PrefixMap(IReadOnlyDictionary<string, ActorDecl> actors)
+    {
+        var map = new Dictionary<string, ActorDecl>(StringComparer.Ordinal);
+        foreach (var (name, decl) in actors)
+            map[Prefix(name)] = decl;
+        return map;
+    }
+
+    private ActorPersistedEntry Unprefix(ActorPersistedEntry entry)
+        => entry.ActorName.StartsWith(_prefix, StringComparison.Ordinal)
+            ? entry with { ActorName = entry.ActorName[_prefix.Length..] }
+            : entry;
+
+    public async Task<IReadOnlyList<ActorPersistedEntry>> LoadAllAsync(IReadOnlyDictionary<string, ActorDecl> actors, CancellationToken ct = default)
+    {
+        var all = await inner.LoadAllAsync(PrefixMap(actors), ct).ConfigureAwait(false);
+        return all.Where(e => e.ActorName.StartsWith(_prefix, StringComparison.Ordinal)).Select(Unprefix).ToList();
+    }
+
+    public async Task<ActorPersistedEntry?> LoadOneAsync(string actorName, string key, ActorDecl actor, CancellationToken ct = default)
+    {
+        var entry = await inner.LoadOneAsync(Prefix(actorName), key, actor, ct).ConfigureAwait(false);
+        return entry is null ? null : Unprefix(entry);
+    }
+
+    public Task<IAsyncDisposable> AcquireDistributedLockAsync(string actorName, string key, CancellationToken ct = default)
+        => inner.AcquireDistributedLockAsync(Prefix(actorName), key, ct);
+
+    public async Task<IReadOnlyList<ActorPersistedEntry>> LoadStalePendingOutboxesAsync(IReadOnlyDictionary<string, ActorDecl> actors, TimeSpan minAge, CancellationToken ct = default)
+    {
+        var all = await inner.LoadStalePendingOutboxesAsync(PrefixMap(actors), minAge, ct).ConfigureAwait(false);
+        return all.Where(e => e.ActorName.StartsWith(_prefix, StringComparison.Ordinal)).Select(Unprefix).ToList();
+    }
+
+    public Task SaveAsync(string actorName, string key, ActorInstanceState state, IReadOnlyList<OutboxEffect> pendingOutbox, string correlationId, CancellationToken ct = default)
+        => inner.SaveAsync(Prefix(actorName), key, state, pendingOutbox, correlationId, ct);
+
+    public Task ClearPendingOutboxAsync(string actorName, string key, ActorInstanceState state, string correlationId, CancellationToken ct = default)
+        => inner.ClearPendingOutboxAsync(Prefix(actorName), key, state, correlationId, ct);
+}

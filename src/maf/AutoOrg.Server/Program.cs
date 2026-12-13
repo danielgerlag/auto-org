@@ -1,7 +1,8 @@
 using AutoOrg.Server;
 
 var options = AutoOrgServerOptions.ParseArgs(args);
-if (options.ShowHelp || (string.IsNullOrWhiteSpace(options.SpecPath) && string.IsNullOrWhiteSpace(options.BundlePath)))
+bool isApiMode = string.Equals(options.Mode, "api", StringComparison.OrdinalIgnoreCase);
+if (options.ShowHelp || (!isApiMode && string.IsNullOrWhiteSpace(options.SpecPath) && string.IsNullOrWhiteSpace(options.BundlePath)))
 {
     Console.WriteLine(AutoOrgServerOptions.UsageText);
     return options.ShowHelp ? 0 : 1;

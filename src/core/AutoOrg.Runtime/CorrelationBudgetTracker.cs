@@ -161,3 +161,90 @@ public sealed class CorrelationBudgetTracker
         l.EscalateRole,
         l.BreachReason);
 }
+
+public sealed record BudgetReservationResult(bool Allowed, string? ReservationId, long SpentCents, long ReservedCents, string? Reason = null);
+
+/// <summary>
+/// Multi-pod distributed correlation budget ledger implementing `specs/tla/DistributedBudget.tla`:
+/// atomic pre-call reservations (`spent + totalReserved + reserveCents <= maxCents`),
+/// post-call reconciliation (refund unused reserve), and conservative lease expiry reaping on pod SIGKILL.
+/// </summary>
+public interface IDistributedBudgetLedger
+{
+    Task<BudgetReservationResult> TryReserveAsync(string correlationId, long reserveCents, long maxCents, TimeSpan leaseDuration, CancellationToken ct = default);
+    Task ReconcileAsync(string correlationId, string reservationId, long actualCents, CancellationToken ct = default);
+    Task<int> ReapExpiredReservationsAsync(CancellationToken ct = default);
+    Task<(long SpentCents, long ReservedCents)> GetTotalsAsync(string correlationId, CancellationToken ct = default);
+}
+
+public sealed class InMemoryDistributedBudgetLedger : IDistributedBudgetLedger
+{
+    private sealed class CorrRow
+    {
+        public long SpentCents;
+        public Dictionary<string, (long ReservedCents, DateTimeOffset ExpiresAt)> Reservations { get; } = new(StringComparer.Ordinal);
+    }
+
+    private readonly object _lock = new();
+    private readonly Dictionary<string, CorrRow> _rows = new(StringComparer.Ordinal);
+
+    public Task<BudgetReservationResult> TryReserveAsync(string correlationId, long reserveCents, long maxCents, TimeSpan leaseDuration, CancellationToken ct = default)
+    {
+        if (reserveCents < 0 || maxCents < 0)
+            throw new ArgumentOutOfRangeException(nameof(reserveCents), "Budget amounts must be non-negative.");
+        lock (_lock)
+        {
+            if (!_rows.TryGetValue(correlationId, out var row))
+                row = _rows[correlationId] = new CorrRow();
+            var totalReserved = row.Reservations.Values.Sum(v => v.ReservedCents);
+            if (row.SpentCents + totalReserved + reserveCents > maxCents)
+                return Task.FromResult(new BudgetReservationResult(false, null, row.SpentCents, totalReserved, $"Budget ceiling {maxCents}c exceeded."));
+
+            var resId = $"res_{Guid.NewGuid():N}"[..16];
+            row.Reservations[resId] = (reserveCents, DateTimeOffset.UtcNow + leaseDuration);
+            return Task.FromResult(new BudgetReservationResult(true, resId, row.SpentCents, totalReserved + reserveCents));
+        }
+    }
+
+    public Task ReconcileAsync(string correlationId, string reservationId, long actualCents, CancellationToken ct = default)
+    {
+        lock (_lock)
+        {
+            if (!_rows.TryGetValue(correlationId, out var row)) return Task.CompletedTask;
+            if (!row.Reservations.Remove(reservationId, out var entry)) return Task.CompletedTask;
+            var settled = Math.Clamp(actualCents, 0, entry.ReservedCents);
+            row.SpentCents += settled;
+        }
+        return Task.CompletedTask;
+    }
+
+    public Task<int> ReapExpiredReservationsAsync(CancellationToken ct = default)
+    {
+        int reaped = 0;
+        var now = DateTimeOffset.UtcNow;
+        lock (_lock)
+        {
+            foreach (var row in _rows.Values)
+            {
+                var expired = row.Reservations.Where(kv => kv.Value.ExpiresAt <= now).ToList();
+                foreach (var (id, entry) in expired)
+                {
+                    row.Reservations.Remove(id);
+                    // Conservative settlement (matches DistributedBudget.tla ReapExpiredReservation)
+                    row.SpentCents += entry.ReservedCents;
+                    reaped++;
+                }
+            }
+        }
+        return Task.FromResult(reaped);
+    }
+
+    public Task<(long SpentCents, long ReservedCents)> GetTotalsAsync(string correlationId, CancellationToken ct = default)
+    {
+        lock (_lock)
+        {
+            if (!_rows.TryGetValue(correlationId, out var row)) return Task.FromResult((0L, 0L));
+            return Task.FromResult((row.SpentCents, row.Reservations.Values.Sum(v => v.ReservedCents)));
+        }
+    }
+}

@@ -1,0 +1,1096 @@
+using System.Collections.Concurrent;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using AutoOrg.Core;
+using AutoOrg.Runtime.Foundry;
+using AutoOrg.Verify;
+using AutoOrg.Visualizer;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+
+namespace AutoOrg.Server;
+
+/// <summary>
+/// Phase 4B Multi-Org Control-Plane / API Mode host (`aorg-server --mode api`).
+/// Implements the TLC-verified protocol in `specs/tla/MultiOrgControlPlane.tla`:
+///   - Authoritative org registry (`InMemory`, `JsonDir`, or `Postgres` with `LISTEN/NOTIFY`)
+///   - Periodic 5s background registry reconciliation + per-turn version fencing
+///   - Strict `{orgId}::` namespacing across actor state, advisory locks, and Rendezvous routing
+///   - Control-plane REST API (`/v1/orgs/*`), data-plane REST API (`/v1/orgs/{orgId}/ingress/*`),
+///     cross-org Approval Inbox, and multi-org Visualizer dashboard (`/ui`).
+/// </summary>
+public static class ControlPlaneHostBuilder
+{
+    private sealed class MountedOrg : IAsyncDisposable
+    {
+        public required string OrgId { get; init; }
+        public long Generation { get; set; }
+        public string Status { get; set; } = "active";
+        public required OrgDeploymentRecord Record { get; set; }
+        public required OrgFabricEngine Engine { get; init; }
+        public required FoundryRuntimeConfig Config { get; init; }
+        public required InteractiveApprovalBroker ApprovalBroker { get; init; }
+        public WebhookHumanApprovalBroker? WebhookBroker { get; init; }
+        public SignedApprovalVerifier? ApprovalVerifier { get; init; }
+        public required ServerSecurityPolicy OrgSecurity { get; init; }
+        public List<IDisposable> Disposables { get; } = [];
+
+        public async ValueTask DisposeAsync()
+        {
+            foreach (var d in Disposables)
+            {
+                try { d.Dispose(); } catch { }
+            }
+            await Engine.DisposeAsync();
+        }
+    }
+
+    public static async Task<BuiltApplianceServer> BuildAsync(AutoOrgServerOptions options, CancellationToken ct = default)
+    {
+        if (options.Port < 1 || options.Port > 65535)
+            throw new ArgumentOutOfRangeException(nameof(options.Port), $"Invalid port {options.Port}. Expected 1..65535.");
+        if (options.AdminPort is { } ap && (ap < 1 || ap > 65535))
+            throw new ArgumentOutOfRangeException(nameof(options.AdminPort), $"Invalid admin port {ap}. Expected 1..65535.");
+
+        var clusterMode = options.ClusterMode.ToLowerInvariant();
+        if (clusterMode is not ("none" or "rendezvous"))
+            throw new ArgumentException($"API mode supports --cluster none|rendezvous (got '{options.ClusterMode}').");
+
+        // Optional base server bindings (for [server] admin_api_key, oidc_*, jwt_*, ingress_hmac_secret, [actors])
+        OrgBindingsConfig? baseBindings = !string.IsNullOrWhiteSpace(options.BindingsPath)
+            ? OrgBindingsLoader.LoadFile(options.BindingsPath)
+            : null;
+        string? baseBindingsDir = !string.IsNullOrWhiteSpace(options.BindingsPath)
+            ? Path.GetDirectoryName(Path.GetFullPath(options.BindingsPath))
+            : Directory.GetCurrentDirectory();
+
+        var serverSecurity = new ServerSecurityPolicy(baseBindings?.Server);
+        var clusterSecret = !string.IsNullOrWhiteSpace(options.ClusterSecret)
+            ? options.ClusterSecret
+            : baseBindings?.Server?.IngressHmacSecret;
+
+        IOrgRegistryStore registry = options.RegistryStoreOverride
+            ?? (!string.IsNullOrWhiteSpace(options.RegistryPostgresConn)
+                ? new PostgresOrgRegistryStore(options.RegistryPostgresConn)
+                : !string.IsNullOrWhiteSpace(options.RegistryDir)
+                    ? new JsonDirOrgRegistryStore(options.RegistryDir)
+                    : new InMemoryOrgRegistryStore());
+
+        var builder = WebApplication.CreateBuilder();
+        ServerSecurityPolicy.ConfigureBuilder(builder, options, baseBindings?.Server);
+        builder.Services.Configure<HostOptions>(o => o.ShutdownTimeout = TimeSpan.FromSeconds(5));
+        var app = builder.Build();
+        serverSecurity.ConfigureMiddleware(app, options);
+
+        var disposables = new List<IDisposable>();
+        if (options.RegistryStoreOverride is null) disposables.Add(registry);
+
+        var mounted = new ConcurrentDictionary<string, MountedOrg>(StringComparer.Ordinal);
+        var mountLocks = new ConcurrentDictionary<string, SemaphoreSlim>(StringComparer.Ordinal);
+        var currentIngressPod = new AsyncLocal<string>();
+
+        OrgClusterRouter? router = null;
+        if (clusterMode == "rendezvous")
+        {
+            router = new OrgClusterRouter(
+                options.PodIp,
+                $"http://{options.PodIp}:{options.EffectivePeerPort}",
+                options.HeadlessDnsHost,
+                options.EffectivePeerPort,
+                options.StaticPeers,
+                clusterSecret: clusterSecret);
+        }
+
+        MountedOrg BuildMountedOrg(OrgDeploymentRecord rec)
+        {
+            var policy = options.EffectiveProofPolicy;
+            var bundle = OrgBundle.FromManifestJson(rec.BundleJson, policy);
+            var parsedBindings = !string.IsNullOrWhiteSpace(rec.BindingsToml)
+                ? OrgBindingsLoader.Parse(rec.BindingsToml)
+                : baseBindings;
+
+            var cfg = parsedBindings is not null
+                ? ToFoundryConfig(parsedBindings, bundle.Spec, baseBindingsDir)
+                : new FoundryRuntimeConfig(
+                    Endpoint: Environment.GetEnvironmentVariable("FOUNDRY_ENDPOINT") ?? "",
+                    ModelTiers: new Dictionary<string, ModelTierBinding>(StringComparer.Ordinal),
+                    DecisionTiers: new Dictionary<string, DecisionTierBinding>(StringComparer.Ordinal),
+                    BaseDirectory: baseBindingsDir);
+
+            var tools = DeclarativeToolFactory.CreateFromBindings(cfg).ToList();
+            var externs = CompositeExternDispatcher.CreateFromBindings(cfg, bundle.Spec, restrictWasmToBaseDir: true);
+            if (options.MockTools)
+            {
+                var boundTools = tools.Select(t => t.ToolName).ToHashSet(StringComparer.Ordinal);
+                foreach (var decl in bundle.Spec.Tools)
+                    if (!boundTools.Contains(decl.Name))
+                        tools.Add(new MockToolAdapter(decl.Name));
+                if (bundle.Spec.ExternFunctions.Count > 0)
+                {
+                    var boundExt = cfg.ExternBindings?.Keys.ToHashSet(StringComparer.Ordinal) ?? [];
+                    externs = new MockExternFallbackDispatcher(externs, boundExt, bundle.Spec.ExternFunctions);
+                }
+            }
+
+            var srvCfg = cfg.ServerBinding ?? baseBindings?.Server;
+            var approvalMode = (options.ApprovalModeOverride ?? srvCfg?.ApprovalMode ?? (options.EnableUi ? "interactive" : "deferred")).ToLowerInvariant();
+            SignedApprovalVerifier? verifier = !string.IsNullOrWhiteSpace(srvCfg?.ApprovalHmacSecret)
+                ? new SignedApprovalVerifier(
+                    bundle.Spec.Name,
+                    srvCfg.ApprovalHmacSecret,
+                    srvCfg.ApprovalRolePrincipals?.ToDictionary(kv => kv.Key, kv => (IEnumerable<string>)kv.Value, StringComparer.Ordinal))
+                : null;
+
+            var broker = new InteractiveApprovalBroker { InteractiveMode = approvalMode == "interactive" };
+            WebhookHumanApprovalBroker? whBroker = null;
+            IHumanApprovalHandler handler = approvalMode switch
+            {
+                "auto" => new AutoApproveHumanHandler(),
+                "interactive" => broker,
+                "deferred" => new DeferredApprovalHandler(),
+                "webhook" when !string.IsNullOrWhiteSpace(srvCfg?.ApprovalWebhookUrl) && verifier is not null =>
+                    whBroker = new WebhookHumanApprovalBroker(verifier, srvCfg.ApprovalWebhookUrl, timeout: TimeSpan.FromMinutes(10)),
+                _ => new DeferredApprovalHandler()
+            };
+
+            // Strict multi-tenant `{orgId}::` namespacing over actor state & distributed locks!
+            var baseActorStore = ActorStateStoreFactory.Create(cfg.ActorBinding, cfg.BaseDirectory);
+            var nsActorStore = new NamespacedActorStateStore(rec.OrgId, baseActorStore);
+
+            var engine = new OrgFabricEngine(bundle, policy, cfg, tools, handler, externs, actorStateStore: nsActorStore);
+            if (router is not null)
+            {
+                var orgId = rec.OrgId;
+                engine.ClusterActorForwarder = async (actorName, key, env, forwardCt) =>
+                {
+                    var ingress = currentIngressPod.Value ?? options.PodIp;
+                    var (forwarded, _) = await router.RouteOrForwardAsync(
+                        $"{orgId}::{actorName}", key, env, ingress, forwardCt,
+                        deliverPath: $"/internal/orgs/{Uri.EscapeDataString(orgId)}/deliver").ConfigureAwait(false);
+                    return forwarded;
+                };
+            }
+
+            var m = new MountedOrg
+            {
+                OrgId = rec.OrgId,
+                Generation = rec.Generation,
+                Status = rec.Status,
+                Record = rec,
+                Engine = engine,
+                Config = cfg,
+                ApprovalBroker = broker,
+                WebhookBroker = whBroker,
+                ApprovalVerifier = verifier,
+                OrgSecurity = new ServerSecurityPolicy(srvCfg)
+            };
+            foreach (var t in tools) if (t is IDisposable d) m.Disposables.Add(d);
+            if (externs is IDisposable ed) m.Disposables.Add(ed);
+            if (whBroker is not null) m.Disposables.Add(whBroker);
+            if (srvCfg is not null && !string.IsNullOrWhiteSpace(srvCfg.EgressWebhookUrl))
+                m.Disposables.Add(new WebhookEgressDispatcher(engine, srvCfg.EgressWebhookUrl, srvCfg.EgressHmacSecret));
+            return m;
+        }
+
+        // Version-fenced sync (matches ExecuteFencedTurn + PollRegistry + ReceiveNotify in MultiOrgControlPlane.tla!)
+        async Task<MountedOrg?> EnsureOrgUpToDateAsync(string orgId, CancellationToken syncCt)
+        {
+            var rec = await registry.GetAsync(orgId, syncCt).ConfigureAwait(false);
+            if (rec is null)
+            {
+                if (mounted.TryRemove(orgId, out var old))
+                    await old.DisposeAsync().ConfigureAwait(false);
+                return null;
+            }
+
+            if (mounted.TryGetValue(orgId, out var existing) && existing.Generation >= rec.Generation && existing.Status == rec.Status)
+                return existing;
+
+            var gate = mountLocks.GetOrAdd(orgId, _ => new SemaphoreSlim(1, 1));
+            await gate.WaitAsync(syncCt).ConfigureAwait(false);
+            try
+            {
+                rec = await registry.GetAsync(orgId, syncCt).ConfigureAwait(false);
+                if (rec is null)
+                {
+                    if (mounted.TryRemove(orgId, out var removed))
+                        await removed.DisposeAsync().ConfigureAwait(false);
+                    return null;
+                }
+
+                if (mounted.TryGetValue(orgId, out existing))
+                {
+                    if (existing.Generation >= rec.Generation)
+                    {
+                        existing.Status = rec.Status;
+                        existing.Record = rec;
+                        return existing;
+                    }
+
+                    // Try zero-downtime in-place upgrade when bundle is compatible & bindings unchanged!
+                    var policy = options.EffectiveProofPolicy;
+                    var nextBundle = OrgBundle.FromManifestJson(rec.BundleJson, policy);
+                    var upgPolicy = string.Equals(rec.UpgradePolicyName, nameof(UpgradePolicy.DrainInFlight), StringComparison.OrdinalIgnoreCase)
+                        ? UpgradePolicy.DrainInFlight
+                        : UpgradePolicy.MigrateInPlace;
+                    if (string.Equals(existing.Record.BindingsToml, rec.BindingsToml, StringComparison.Ordinal)
+                        && nextBundle.CanHotSwapFrom(existing.Engine.ActiveBundle, policy, out _))
+                    {
+                        await existing.Engine.UpgradeBundleAsync(nextBundle, upgPolicy, syncCt).ConfigureAwait(false);
+                        existing.Generation = rec.Generation;
+                        existing.Status = rec.Status;
+                        existing.Record = rec;
+                        return existing;
+                    }
+
+                    // Otherwise remount cleanly with new bindings/bundle
+                    var replacement = BuildMountedOrg(rec);
+                    await replacement.Engine.RecoverPendingOutboxesAsync(syncCt).ConfigureAwait(false);
+                    mounted[orgId] = replacement;
+                    await existing.DisposeAsync().ConfigureAwait(false);
+                    return replacement;
+                }
+
+                var created = BuildMountedOrg(rec);
+                await created.Engine.RecoverPendingOutboxesAsync(syncCt).ConfigureAwait(false);
+                mounted[orgId] = created;
+                return created;
+            }
+            finally
+            {
+                gate.Release();
+            }
+        }
+
+        // Hydrate all previously deployed orgs on startup
+        foreach (var rec in await registry.ListAsync(ct).ConfigureAwait(false))
+            await EnsureOrgUpToDateAsync(rec.OrgId, ct).ConfigureAwait(false);
+
+        // Fast path: Postgres LISTEN/NOTIFY (or in-memory listener)
+        await registry.StartChangeListenerAsync(async (orgId, _) =>
+        {
+            try { await EnsureOrgUpToDateAsync(orgId, app.Lifetime.ApplicationStopping).ConfigureAwait(false); }
+            catch { /* periodic reconciliation catches any transient failure */ }
+        }, app.Lifetime.ApplicationStopping).ConfigureAwait(false);
+
+        // Reliable path (`PollRegistry` in MultiOrgControlPlane.tla): 5s periodic reconciliation + 2s outbox reaper
+        _ = Task.Run(async () =>
+        {
+            while (!app.Lifetime.ApplicationStopping.IsCancellationRequested)
+            {
+                try
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(5), app.Lifetime.ApplicationStopping).ConfigureAwait(false);
+                    var all = await registry.ListAsync(app.Lifetime.ApplicationStopping).ConfigureAwait(false);
+                    var liveIds = all.Select(r => r.OrgId).ToHashSet(StringComparer.Ordinal);
+                    foreach (var rec in all)
+                        await EnsureOrgUpToDateAsync(rec.OrgId, app.Lifetime.ApplicationStopping).ConfigureAwait(false);
+                    foreach (var staleId in mounted.Keys.Where(id => !liveIds.Contains(id)).ToList())
+                    {
+                        if (mounted.TryRemove(staleId, out var removed))
+                            await removed.DisposeAsync().ConfigureAwait(false);
+                    }
+                }
+                catch (OperationCanceledException) { break; }
+                catch { }
+            }
+        });
+
+        _ = Task.Run(async () =>
+        {
+            while (!app.Lifetime.ApplicationStopping.IsCancellationRequested)
+            {
+                try
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(2), app.Lifetime.ApplicationStopping).ConfigureAwait(false);
+                    currentIngressPod.Value = options.PodIp;
+                    foreach (var m in mounted.Values)
+                        if (m.Engine.ActorStore.IsDistributed)
+                            await m.Engine.RecoverStaleDistributedOutboxesAsync(TimeSpan.FromSeconds(3), app.Lifetime.ApplicationStopping).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) { break; }
+                catch { }
+            }
+        });
+
+        // ==================== HEALTH & RING ====================
+        app.MapGet("/healthz", () => Results.Json(new
+        {
+            ok = true,
+            mode = "api",
+            cluster = options.ClusterMode,
+            registry = registry.BackendDescription,
+            mountedOrgs = mounted.Count,
+            podIp = options.PodIp,
+            podName = options.PodName
+        }));
+
+        app.MapGet("/ring", async (HttpContext ctx, CancellationToken reqCt) =>
+        {
+            if (!serverSecurity.AuthorizeRead(ctx))
+                return Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401);
+            var peers = router is not null
+                ? (await router.GetLivePeersAsync(forceRefresh: true, reqCt)).Select(p => p.PeerId).ToArray()
+                : new[] { options.PodIp };
+            return Results.Json(new { mode = "api", cluster = options.ClusterMode, self = options.PodIp, podName = options.PodName, peers });
+        });
+
+        // ==================== CONTROL PLANE API (/v1/orgs/*) ====================
+        app.MapGet("/v1/orgs", async (HttpContext ctx, CancellationToken reqCt) =>
+        {
+            if (!serverSecurity.AuthorizeRead(ctx))
+                return Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401);
+            var orgs = await registry.ListAsync(reqCt);
+            return Results.Json(new
+            {
+                orgs = orgs.Select(o => new
+                {
+                    o.OrgId, o.Generation, o.Status, o.OrgName, o.OrgVersion,
+                    o.ContractSha256, o.LawSha256, o.UpdatedAt
+                })
+            });
+        });
+
+        app.MapGet("/v1/orgs/{orgId}", async (string orgId, HttpContext ctx, CancellationToken reqCt) =>
+        {
+            if (!serverSecurity.AuthorizeRead(ctx))
+                return Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401);
+            if (!OrgIdValidator.IsValid(orgId))
+                return Results.Json(new { ok = false, error = $"Invalid orgId '{orgId}'." }, statusCode: 400);
+            var rec = await registry.GetAsync(orgId, reqCt);
+            if (rec is null) return Results.NotFound(new { error = $"Org '{orgId}' not found." });
+            var history = await registry.GetHistoryAsync(orgId, reqCt);
+            return Results.Json(new
+            {
+                rec.OrgId, rec.Generation, rec.Status, rec.OrgName, rec.OrgVersion,
+                rec.ContractSha256, rec.LawSha256, rec.UpdatedAt, history
+            });
+        });
+
+        app.MapPost("/v1/orgs/{orgId}/deploy", async (string orgId, HttpContext ctx, CancellationToken reqCt) =>
+        {
+            using var reader = new StreamReader(ctx.Request.Body, Encoding.UTF8);
+            var rawBody = await reader.ReadToEndAsync(reqCt);
+            if (!serverSecurity.AuthorizeControlPlaneMutation(ctx, rawBody))
+                return Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401);
+            if (!OrgIdValidator.IsValid(orgId))
+                return Results.Json(new { ok = false, error = $"Invalid orgId '{orgId}'." }, statusCode: 400);
+            if (!ServerJsonHelpers.TryParseJsonObject(rawBody, out var obj, out var parseErr))
+                return Results.Json(new { ok = false, error = parseErr }, statusCode: 400);
+
+            try
+            {
+                var (bundle, rawAorg) = ParseBundleFromRequest(obj!, options.EffectiveProofPolicy);
+                var bindingsToml = obj!["bindingsToml"]?.GetValue<string>();
+                if (!string.IsNullOrWhiteSpace(bindingsToml))
+                {
+                    var parsedBindings = OrgBindingsLoader.Parse(bindingsToml);
+                    OrgBindingsLoader.ValidateAgainstSpec(parsedBindings, bundle.Spec);
+                    ValidateApiModeBindings(parsedBindings, baseBindingsDir);
+                }
+
+                var saved = await registry.SaveAsync(new OrgDeploymentRecord(
+                    OrgId: orgId,
+                    Generation: 0,
+                    Status: "active",
+                    OrgName: bundle.Spec.Name,
+                    OrgVersion: bundle.Spec.Version,
+                    ContractSha256: bundle.ContractSha256,
+                    LawSha256: bundle.LawSha256,
+                    BundleJson: bundle.ToManifestJson(),
+                    RawAorgSource: rawAorg,
+                    BindingsToml: bindingsToml,
+                    UpdatedAt: DateTimeOffset.UtcNow), "deploy", reqCt);
+
+                await EnsureOrgUpToDateAsync(orgId, reqCt);
+                return Results.Json(new
+                {
+                    ok = true, saved.OrgId, saved.Generation, saved.Status,
+                    saved.OrgName, saved.OrgVersion, saved.ContractSha256, saved.LawSha256
+                });
+            }
+            catch (Exception ex) when (ex is FormatException or InvalidOperationException or OrgBundleIntegrityException or OrgBindingsValidationException or ArgumentException or UnauthorizedAccessException)
+            {
+                return Results.Json(new { ok = false, error = ex.Message }, statusCode: 422);
+            }
+        });
+
+        app.MapPost("/v1/orgs/{orgId}/diff", async (string orgId, HttpContext ctx, CancellationToken reqCt) =>
+        {
+            if (!serverSecurity.AuthorizeRead(ctx))
+                return Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401);
+            if (!OrgIdValidator.IsValid(orgId))
+                return Results.Json(new { ok = false, error = $"Invalid orgId '{orgId}'." }, statusCode: 400);
+            var existing = await EnsureOrgUpToDateAsync(orgId, reqCt);
+            if (existing is null) return Results.NotFound(new { error = $"Org '{orgId}' not found." });
+
+            using var reader = new StreamReader(ctx.Request.Body, Encoding.UTF8);
+            var rawBody = await reader.ReadToEndAsync(reqCt);
+            if (!ServerJsonHelpers.TryParseJsonObject(rawBody, out var obj, out var parseErr))
+                return Results.Json(new { ok = false, error = parseErr }, statusCode: 400);
+
+            try
+            {
+                var (candidate, _) = ParseBundleFromRequest(obj!, options.EffectiveProofPolicy);
+                var current = existing.Engine.ActiveBundle;
+                var diff = StateMigrator.ClassifyUpgrade(current.Spec, candidate.Spec);
+                return Results.Json(new
+                {
+                    orgId,
+                    currentVersion = current.Spec.Version,
+                    candidateVersion = candidate.Spec.Version,
+                    currentContractSha256 = current.ContractSha256,
+                    candidateContractSha256 = candidate.ContractSha256,
+                    currentLawSha256 = current.LawSha256,
+                    candidateLawSha256 = candidate.LawSha256,
+                    classification = diff.Classification,
+                    canHotSwap = diff.Classification is "NO_SEMANTIC_CHANGE" or "HOT_SWAP_SAFE" or "MIGRATION_SAFE",
+                    detail = diff.Detail
+                });
+            }
+            catch (Exception ex)
+            {
+                return Results.Json(new { ok = false, error = ex.Message }, statusCode: 422);
+            }
+        });
+
+        app.MapPost("/v1/orgs/{orgId}/upgrade", async (string orgId, HttpContext ctx, CancellationToken reqCt) =>
+        {
+            using var reader = new StreamReader(ctx.Request.Body, Encoding.UTF8);
+            var rawBody = await reader.ReadToEndAsync(reqCt);
+            if (!serverSecurity.AuthorizeControlPlaneMutation(ctx, rawBody))
+                return Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401);
+            if (!OrgIdValidator.IsValid(orgId))
+                return Results.Json(new { ok = false, error = $"Invalid orgId '{orgId}'." }, statusCode: 400);
+            var existing = await EnsureOrgUpToDateAsync(orgId, reqCt);
+            if (existing is null) return Results.NotFound(new { error = $"Org '{orgId}' not found." });
+
+            if (!ServerJsonHelpers.TryParseJsonObject(rawBody, out var obj, out var parseErr))
+                return Results.Json(new { ok = false, error = parseErr }, statusCode: 400);
+
+            try
+            {
+                var policy = options.EffectiveProofPolicy;
+                var (nextBundle, rawAorg) = ParseBundleFromRequest(obj!, policy);
+                var current = existing.Engine.ActiveBundle;
+                if (!nextBundle.CanHotSwapFrom(current, policy, out var reason))
+                    return Results.Json(new { ok = false, error = $"Upgrade rejected: {reason}" }, statusCode: 409);
+
+                var policyRaw = (obj!["policy"]?.GetValue<string>() ?? "migrate_in_place").ToLowerInvariant();
+                var upgPolicy = policyRaw is "drain" or "drain_in_flight" ? UpgradePolicy.DrainInFlight : UpgradePolicy.MigrateInPlace;
+                var bindingsToml = obj["bindingsToml"]?.GetValue<string>() ?? existing.Record.BindingsToml;
+                if (!string.IsNullOrWhiteSpace(bindingsToml))
+                {
+                    var parsedBindings = OrgBindingsLoader.Parse(bindingsToml);
+                    OrgBindingsLoader.ValidateAgainstSpec(parsedBindings, nextBundle.Spec);
+                    ValidateApiModeBindings(parsedBindings, baseBindingsDir);
+                }
+
+                // Persist to authoritative registry FIRST, then synchronize locally under mountLocks[orgId]
+                // so registry and mounted runtime never diverge on failure and bindings changes remount cleanly.
+                var saved = await registry.SaveAsync(existing.Record with
+                {
+                    OrgName = nextBundle.Spec.Name,
+                    OrgVersion = nextBundle.Spec.Version,
+                    ContractSha256 = nextBundle.ContractSha256,
+                    LawSha256 = nextBundle.LawSha256,
+                    BundleJson = nextBundle.ToManifestJson(),
+                    RawAorgSource = string.IsNullOrEmpty(rawAorg) ? existing.Record.RawAorgSource : rawAorg,
+                    BindingsToml = bindingsToml,
+                    UpgradePolicyName = upgPolicy.ToString()
+                }, $"upgrade:{upgPolicy}", reqCt);
+
+                await EnsureOrgUpToDateAsync(orgId, reqCt);
+                return Results.Json(new
+                {
+                    ok = true, saved.OrgId, saved.Generation, saved.OrgVersion,
+                    saved.ContractSha256, saved.LawSha256, policy = upgPolicy.ToString()
+                });
+            }
+            catch (Exception ex) when (ex is FormatException or InvalidOperationException or OrgBundleIntegrityException or OrgBindingsValidationException or ArgumentException or UnauthorizedAccessException)
+            {
+                return Results.Json(new { ok = false, error = ex.Message }, statusCode: 422);
+            }
+        });
+
+        app.MapPost("/v1/orgs/{orgId}/pause", async (string orgId, HttpContext ctx, CancellationToken reqCt) =>
+        {
+            if (!serverSecurity.AuthorizeControlPlaneMutation(ctx))
+                return Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401);
+            if (!OrgIdValidator.IsValid(orgId))
+                return Results.Json(new { ok = false, error = $"Invalid orgId '{orgId}'." }, statusCode: 400);
+            var rec = await registry.GetAsync(orgId, reqCt);
+            if (rec is null) return Results.NotFound(new { error = $"Org '{orgId}' not found." });
+            var saved = await registry.SaveAsync(rec with { Status = "paused" }, "pause", reqCt);
+            await EnsureOrgUpToDateAsync(orgId, reqCt);
+            return Results.Json(new { ok = true, saved.OrgId, saved.Generation, saved.Status });
+        });
+
+        app.MapPost("/v1/orgs/{orgId}/resume", async (string orgId, HttpContext ctx, CancellationToken reqCt) =>
+        {
+            if (!serverSecurity.AuthorizeControlPlaneMutation(ctx))
+                return Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401);
+            if (!OrgIdValidator.IsValid(orgId))
+                return Results.Json(new { ok = false, error = $"Invalid orgId '{orgId}'." }, statusCode: 400);
+            var rec = await registry.GetAsync(orgId, reqCt);
+            if (rec is null) return Results.NotFound(new { error = $"Org '{orgId}' not found." });
+            var saved = await registry.SaveAsync(rec with { Status = "active" }, "resume", reqCt);
+            await EnsureOrgUpToDateAsync(orgId, reqCt);
+            return Results.Json(new { ok = true, saved.OrgId, saved.Generation, saved.Status });
+        });
+
+        app.MapDelete("/v1/orgs/{orgId}", async (string orgId, HttpContext ctx, CancellationToken reqCt) =>
+        {
+            if (!serverSecurity.AuthorizeControlPlaneMutation(ctx))
+                return Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401);
+            if (!OrgIdValidator.IsValid(orgId))
+                return Results.Json(new { ok = false, error = $"Invalid orgId '{orgId}'." }, statusCode: 400);
+            bool deleted = await registry.DeleteAsync(orgId, reqCt);
+            if (mounted.TryRemove(orgId, out var old))
+                await old.DisposeAsync();
+            return deleted ? Results.Json(new { ok = true, deleted = orgId }) : Results.NotFound(new { error = $"Org '{orgId}' not found." });
+        });
+
+        // ==================== DATA PLANE API (/v1/orgs/{orgId}/*) ====================
+        app.MapPost("/v1/orgs/{orgId}/ingress/{target}/{msgType}", async (string orgId, string target, string msgType, HttpContext ctx, CancellationToken reqCt) =>
+        {
+            if (!OrgIdValidator.IsValid(orgId))
+                return Results.Json(new { ok = false, error = $"Invalid orgId '{orgId}'." }, statusCode: 400);
+            var m = await EnsureOrgUpToDateAsync(orgId, reqCt);
+            if (m is null) return Results.NotFound(new { ok = false, error = $"Org '{orgId}' not found." });
+            if (!string.Equals(m.Status, "active", StringComparison.OrdinalIgnoreCase))
+                return Results.Json(new { ok = false, error = $"Org '{orgId}' is currently {m.Status}." }, statusCode: 503);
+
+            using var reader = new StreamReader(ctx.Request.Body, Encoding.UTF8);
+            var rawBody = await reader.ReadToEndAsync(reqCt);
+            if (!ServerJsonHelpers.TryParseJsonObject(rawBody, out var obj, out var parseErr))
+            {
+                if (!m.OrgSecurity.VerifyIngress(ctx, rawBody, "External", null, out var authErr))
+                    return Results.Json(new { ok = false, error = authErr }, statusCode: 401);
+                return Results.Json(new { ok = false, error = parseErr }, statusCode: 400);
+            }
+
+            var corrId = obj!["correlationId"]?.GetValue<string>() ?? $"corr_{Guid.NewGuid():N}"[..16];
+            var sender = obj["sender"]?.GetValue<string>() ?? "External";
+            var envId = obj["envelopeId"]?.GetValue<string>() ?? $"env_{Guid.NewGuid():N}"[..16];
+            if (!m.OrgSecurity.VerifyIngress(ctx, rawBody, sender, envId, out var ingErr))
+                return Results.Json(new { ok = false, error = ingErr }, statusCode: 401);
+
+            var payload = ServerJsonHelpers.ConvertPayload(obj["payload"]?.AsObject());
+            currentIngressPod.Value = options.PodIp;
+            var priorOutCount = m.Engine.GetExternalOutputs(corrId).Count;
+            try
+            {
+                await m.Engine.SubmitExternalAsync(corrId, sender, target, msgType, payload, envId, reqCt);
+            }
+            catch (OrgSecurityViolationException ex)
+            {
+                return Results.Json(new { ok = false, error = ex.Message }, statusCode: 422);
+            }
+
+            var outs = m.Engine.GetExternalOutputs(corrId).Skip(priorOutCount).ToList();
+            ctx.Response.Headers["X-AutoOrg-Ingress-Pod"] = options.PodIp;
+            return Results.Json(new
+            {
+                ok = true, orgId, generation = m.Generation, correlationId = corrId, envelopeId = envId,
+                ingressPod = options.PodIp,
+                externalOutputs = outs.Select(o => new { o.Sender, o.MsgType, o.Payload })
+            });
+        });
+
+        if (clusterMode == "rendezvous")
+        {
+            app.MapPost("/internal/orgs/{orgId}/deliver", async (string orgId, HttpContext ctx, CancellationToken reqCt) =>
+            {
+                if (!string.IsNullOrWhiteSpace(clusterSecret))
+                {
+                    var provided = ctx.Request.Headers["X-AutoOrg-Cluster-Secret"].FirstOrDefault();
+                    if (!ServerSecurityPolicy.FixedTimeEquals(provided, clusterSecret))
+                        return Results.Json(new { ok = false, error = "Invalid or missing X-AutoOrg-Cluster-Secret." }, statusCode: 401);
+                }
+                if (!OrgIdValidator.IsValid(orgId))
+                    return Results.Json(new { ok = false, error = $"Invalid orgId '{orgId}'." }, statusCode: 400);
+
+                var m = await EnsureOrgUpToDateAsync(orgId, reqCt);
+                if (m is null) return Results.NotFound(new { ok = false, error = $"Org '{orgId}' not found." });
+                if (!string.Equals(m.Status, "active", StringComparison.OrdinalIgnoreCase))
+                    return Results.Json(new { ok = false, error = $"Org '{orgId}' is currently {m.Status}." }, statusCode: 503);
+
+                using var reader = new StreamReader(ctx.Request.Body, Encoding.UTF8);
+                var rawBody = await reader.ReadToEndAsync(reqCt);
+                if (!ServerJsonHelpers.TryParseJsonObject(rawBody, out var obj, out var parseErr))
+                    return Results.Json(new { ok = false, error = parseErr }, statusCode: 400);
+
+                var envId = obj!["envelopeId"]?.GetValue<string>();
+                var corrId = obj["correlationId"]?.GetValue<string>();
+                var sender = obj["sender"]?.GetValue<string>();
+                var target = obj["target"]?.GetValue<string>();
+                var msgType = obj["msgType"]?.GetValue<string>();
+                if (string.IsNullOrWhiteSpace(envId) || string.IsNullOrWhiteSpace(corrId) || string.IsNullOrWhiteSpace(sender)
+                    || string.IsNullOrWhiteSpace(target) || string.IsNullOrWhiteSpace(msgType))
+                    return Results.Json(new { ok = false, error = "Missing required envelope fields." }, statusCode: 400);
+
+                var ingress = obj["ingressPod"]?.GetValue<string>() ?? options.PodIp;
+                var payload = ServerJsonHelpers.ConvertPayload(obj["payload"]?.AsObject());
+                currentIngressPod.Value = ingress;
+                try
+                {
+                    await m.Engine.SubmitExternalAsync(corrId, sender, target, msgType, payload, envId, reqCt);
+                }
+                catch (OrgSecurityViolationException ex)
+                {
+                    return Results.Json(new { ok = false, error = ex.Message }, statusCode: 422);
+                }
+                ctx.Response.Headers["X-AutoOrg-Executed-Pod"] = options.PodIp;
+                return Results.Json(new { ok = true, orgId, executedPod = options.PodIp, executedPodName = options.PodName });
+            });
+        }
+
+        app.MapGet("/v1/orgs/{orgId}/state", async (string orgId, HttpContext ctx, CancellationToken reqCt) =>
+        {
+            if (!serverSecurity.AuthorizeRead(ctx))
+                return Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401);
+            if (!OrgIdValidator.IsValid(orgId))
+                return Results.Json(new { ok = false, error = $"Invalid orgId '{orgId}'." }, statusCode: 400);
+            var m = await EnsureOrgUpToDateAsync(orgId, reqCt);
+            return m is null ? Results.NotFound(new { error = $"Org '{orgId}' not found." }) : Results.Json(m.Engine.GetAllActorStates());
+        });
+
+        app.MapGet("/v1/orgs/{orgId}/state/{actor}/{key}", async (string orgId, string actor, string key, HttpContext ctx, CancellationToken reqCt) =>
+        {
+            if (!serverSecurity.AuthorizeRead(ctx))
+                return Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401);
+            if (!OrgIdValidator.IsValid(orgId))
+                return Results.Json(new { ok = false, error = $"Invalid orgId '{orgId}'." }, statusCode: 400);
+            var m = await EnsureOrgUpToDateAsync(orgId, reqCt);
+            if (m is null) return Results.NotFound(new { error = $"Org '{orgId}' not found." });
+            var decl = m.Engine.ActiveBundle.Spec.Actors.FirstOrDefault(a => a.Name == actor);
+            if (decl is null) return Results.NotFound(new { error = $"Unknown actor '{actor}'." });
+            if (m.Engine.ActorStore.IsDistributed)
+            {
+                var persisted = await m.Engine.ActorStore.LoadOneAsync(actor, key, decl, reqCt);
+                if (persisted is null) return Results.NotFound(new { error = $"No state for {actor}::{key}." });
+                return Results.Json(new { orgId, actor, key, fields = persisted.State.SnapshotForSerialization(), processedCount = persisted.State.ProcessedEnvelopeIds.Count });
+            }
+            var st = m.Engine.GetActorState(actor, key);
+            return st is null ? Results.NotFound(new { error = $"No state for {actor}::{key}." }) : Results.Json(new { orgId, actor, key, fields = st });
+        });
+
+        app.MapGet("/v1/orgs/{orgId}/memories/{storeName}", async (string orgId, string storeName, HttpContext ctx, CancellationToken reqCt) =>
+        {
+            if (!serverSecurity.AuthorizeRead(ctx))
+                return Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401);
+            if (!OrgIdValidator.IsValid(orgId))
+                return Results.Json(new { ok = false, error = $"Invalid orgId '{orgId}'." }, statusCode: 400);
+            var m = await EnsureOrgUpToDateAsync(orgId, reqCt);
+            if (m is null) return Results.NotFound(new { error = $"Org '{orgId}' not found." });
+            if (!m.Engine.ActiveBundle.Spec.Memories.Any(mem => mem.Name == storeName))
+                return Results.NotFound(new { error = $"Unknown memory store '{storeName}'." });
+            return Results.Json(new
+            {
+                orgId, storeName,
+                canonical = m.Engine.Memory.PeekCanonical(storeName),
+                staged = m.Engine.Memory.PeekStaged(storeName).Select(s => new { s.ProposedBy, s.Entry })
+            });
+        });
+
+        app.MapPost("/v1/orgs/{orgId}/memories/{storeName}/curate", async (string orgId, string storeName, HttpContext ctx, CancellationToken reqCt) =>
+        {
+            using var reader = new StreamReader(ctx.Request.Body, Encoding.UTF8);
+            var rawBody = await reader.ReadToEndAsync(reqCt);
+            if (!serverSecurity.AuthorizeControlPlaneMutation(ctx, rawBody))
+                return Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401);
+            if (!OrgIdValidator.IsValid(orgId))
+                return Results.Json(new { ok = false, error = $"Invalid orgId '{orgId}'." }, statusCode: 400);
+            var m = await EnsureOrgUpToDateAsync(orgId, reqCt);
+            if (m is null) return Results.NotFound(new { error = $"Org '{orgId}' not found." });
+            if (!m.Engine.ActiveBundle.Spec.Memories.Any(mem => mem.Name == storeName))
+                return Results.NotFound(new { error = $"Unknown memory store '{storeName}'." });
+            if (!ServerJsonHelpers.TryParseJsonObject(rawBody, out var obj, out var parseErr))
+                return Results.Json(new { ok = false, error = parseErr }, statusCode: 400);
+
+            var action = (obj!["action"]?.GetValue<string>() ?? "promote").ToLowerInvariant();
+            int? idx = obj["index"] is JsonValue jv && jv.TryGetValue<int>(out var parsedIdx) ? parsedIdx : null;
+            int count;
+            if (idx is { } index)
+                count = m.Engine.Memory.CurateStagedAtIndex("ServerCurator", storeName, index, promote: action != "discard");
+            else if (action == "discard")
+            {
+                m.Engine.Memory.ClearStaged(storeName);
+                count = 0;
+            }
+            else
+                count = m.Engine.Memory.CurateStagedProposals("ServerCurator", storeName);
+            m.Engine.BroadcastMemorySnapshot(storeName, "curator");
+            return Results.Json(new { ok = true, orgId, storeName, action, promoted = count });
+        });
+
+        app.MapGet("/v1/orgs/{orgId}/flights", async (string orgId, HttpContext ctx, CancellationToken reqCt) =>
+        {
+            if (!serverSecurity.AuthorizeRead(ctx))
+                return Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401);
+            if (!OrgIdValidator.IsValid(orgId))
+                return Results.Json(new { ok = false, error = $"Invalid orgId '{orgId}'." }, statusCode: 400);
+            var m = await EnsureOrgUpToDateAsync(orgId, reqCt);
+            return m is null ? Results.NotFound(new { error = $"Org '{orgId}' not found." }) : Results.Json(m.Engine.FlightLog);
+        });
+
+        // Cross-org & per-org Approval Inbox
+        app.MapGet("/v1/approvals/pending", (HttpContext ctx) =>
+        {
+            if (!serverSecurity.AuthorizeRead(ctx))
+                return Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401);
+            var allPending = mounted.Values.SelectMany(m =>
+                m.ApprovalBroker.GetPending().Select(p => new
+                {
+                    orgId = m.OrgId, p.RequestId, p.CorrelationId, p.ActorName, p.RoleName, p.BoundHash, p.ActorStateSnapshot
+                })).ToList();
+            return Results.Json(new { pending = allPending });
+        });
+
+        app.MapGet("/v1/orgs/{orgId}/approvals/pending", async (string orgId, HttpContext ctx, CancellationToken reqCt) =>
+        {
+            if (!serverSecurity.AuthorizeRead(ctx))
+                return Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401);
+            if (!OrgIdValidator.IsValid(orgId))
+                return Results.Json(new { ok = false, error = $"Invalid orgId '{orgId}'." }, statusCode: 400);
+            var m = await EnsureOrgUpToDateAsync(orgId, reqCt);
+            if (m is null) return Results.NotFound(new { error = $"Org '{orgId}' not found." });
+            return Results.Json(new { orgId, pending = m.ApprovalBroker.GetPending() });
+        });
+
+        app.MapPost("/v1/orgs/{orgId}/approvals/{requestId}/decide", async (string orgId, string requestId, HttpContext ctx, CancellationToken reqCt) =>
+        {
+            if (!OrgIdValidator.IsValid(orgId))
+                return Results.Json(new { resolved = false, error = $"Invalid orgId '{orgId}'." }, statusCode: 400);
+            var m = await EnsureOrgUpToDateAsync(orgId, reqCt);
+            if (m is null) return Results.NotFound(new { error = $"Org '{orgId}' not found." });
+
+            using var reader = new StreamReader(ctx.Request.Body, Encoding.UTF8);
+            var rawBody = await reader.ReadToEndAsync(reqCt);
+            if (!ServerJsonHelpers.TryParseJsonObject(rawBody, out var obj, out var parseErr))
+                return Results.Json(new { resolved = false, error = parseErr }, statusCode: 400);
+
+            bool approved = obj!["approved"] is null || obj["approved"]!.GetValue<bool>();
+            string principal = obj["principal"]?.GetValue<string>() is { Length: > 0 } p ? p : "operator@local";
+            string reason = obj["reason"]?.GetValue<string>() is { Length: > 0 } r ? r : (approved ? "Approved via aorg-server API" : "Rejected via aorg-server API");
+            string sig = obj["signatureHex"]?.GetValue<string>() ?? "";
+
+            var pendingUi = m.ApprovalBroker.GetPending().FirstOrDefault(x => x.RequestId == requestId);
+            if (pendingUi is null) return Results.NotFound(new { resolved = false, error = "Pending approval not found." });
+
+            var sec = m.OrgSecurity.JwtEnabled ? m.OrgSecurity : serverSecurity;
+            if (sec.JwtEnabled && ctx.User.Identity?.IsAuthenticated == true && string.IsNullOrWhiteSpace(sig))
+            {
+                if (!sec.TryAuthorizeJwtApproval(ctx, pendingUi.RoleName, out var jwtPrincipal, out var jwtErr))
+                    return Results.Json(new { resolved = false, error = jwtErr }, statusCode: 403);
+                principal = jwtPrincipal;
+            }
+            else if (m.ApprovalVerifier is not null)
+            {
+                var dec = new SignedApprovalDecision(pendingUi.CorrelationId, pendingUi.ActorName, pendingUi.RoleName, pendingUi.BoundHash, principal, approved, reason, sig);
+                if (!m.ApprovalVerifier.TryVerify(dec, out var err))
+                    return Results.Json(new { resolved = false, error = err }, statusCode: 403);
+            }
+            else if (sec.JwtEnabled)
+            {
+                return Results.Json(new { resolved = false, error = "Bearer JWT authentication is required." }, statusCode: 401);
+            }
+
+            bool ok = m.ApprovalBroker.TryResolve(requestId, approved, principal, reason);
+            return ok ? Results.Json(new { resolved = true }) : Results.NotFound(new { resolved = false });
+        });
+
+        app.MapPost("/v1/orgs/{orgId}/approvals/callback", async (string orgId, HttpContext ctx, CancellationToken reqCt) =>
+        {
+            if (!OrgIdValidator.IsValid(orgId))
+                return Results.Json(new { resolved = false, error = $"Invalid orgId '{orgId}'." }, statusCode: 400);
+            var m = await EnsureOrgUpToDateAsync(orgId, reqCt);
+            if (m is null) return Results.NotFound(new { resolved = false, error = $"Org '{orgId}' not found." });
+            if (m.WebhookBroker is null)
+                return Results.Json(new { resolved = false, error = "Webhook approval broker is not enabled for this org." }, statusCode: 400);
+
+            using var reader = new StreamReader(ctx.Request.Body, Encoding.UTF8);
+            var rawBody = await reader.ReadToEndAsync(reqCt);
+            SignedApprovalDecision? decision;
+            try { decision = JsonSerializer.Deserialize<SignedApprovalDecision>(rawBody, new JsonSerializerOptions { PropertyNameCaseInsensitive = true }); }
+            catch (JsonException) { return Results.Json(new { resolved = false, error = "Invalid JSON payload." }, statusCode: 400); }
+            if (decision is null) return Results.Json(new { resolved = false, error = "Empty decision payload." }, statusCode: 400);
+
+            if (!m.WebhookBroker.TrySubmitSignedDecision(decision, out var err, out var conflict))
+                return Results.Json(new { resolved = false, error = err }, statusCode: conflict ? 409 : 403);
+            return Results.Json(new { resolved = true });
+        });
+
+        // ==================== MULTI-ORG VISUALIZER DASHBOARD (/ui) ====================
+        if (options.EnableUi)
+        {
+            app.MapGet("/ui", (HttpContext ctx) =>
+                serverSecurity.ReadAuthRequired && !serverSecurity.AuthorizeRead(ctx)
+                    ? Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401)
+                    : Results.Content(MultiOrgDashboardHtml, "text/html; charset=utf-8"));
+
+            app.MapGet("/api/orgs/{orgId}/topology", async (string orgId, HttpContext ctx, CancellationToken reqCt) =>
+            {
+                if (!serverSecurity.AuthorizeRead(ctx))
+                    return Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401);
+                var m = await EnsureOrgUpToDateAsync(orgId, reqCt);
+                if (m is null) return Results.NotFound(new { error = $"Org '{orgId}' not found." });
+                var topology = OrgTopologyBuilder.BuildTopology(m.Engine.ActiveBundle.Spec, m.Config, null);
+                return Results.Json(new
+                {
+                    orgId, m.Generation, m.Status, topology,
+                    actorStates = m.Engine.GetAllActorStates(),
+                    pendingApprovals = m.ApprovalBroker.GetPending(),
+                    flights = m.Engine.FlightLog.TakeLast(50)
+                });
+            });
+
+            app.MapGet("/", (HttpContext ctx) =>
+                serverSecurity.ReadAuthRequired && !serverSecurity.AuthorizeRead(ctx)
+                    ? Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401)
+                    : Results.Redirect("/ui"));
+        }
+
+        disposables.Add(new ActionDisposable(() =>
+        {
+            foreach (var m in mounted.Values)
+            {
+                try { m.DisposeAsync().AsTask().GetAwaiter().GetResult(); } catch { }
+            }
+            foreach (var g in mountLocks.Values) g.Dispose();
+        }));
+
+        var built = new BuiltApplianceServer
+        {
+            App = app,
+            Engine = null,
+            ApprovalBroker = new InteractiveApprovalBroker { InteractiveMode = false },
+            Router = router
+        };
+        foreach (var d in disposables) built.TrackDisposable(d);
+        return built;
+    }
+
+    private static (OrgBundle Bundle, string RawAorg) ParseBundleFromRequest(JsonObject obj, ProofPolicy serverMinPolicy)
+    {
+        var policyRaw = obj["proofPolicy"]?.GetValue<string>();
+        var requested = policyRaw?.ToLowerInvariant() switch
+        {
+            "unsafe" => ProofPolicy.UnsafeUnverified,
+            "dev" or "dev_bfs" => ProofPolicy.DevBfs,
+            "strict" or "strict_formal" or "production" => ProofPolicy.StrictFormal,
+            _ => serverMinPolicy
+        };
+        // Never allow a caller to weaken the server's configured --proof-policy!
+        var policy = (ProofPolicy)Math.Max((int)serverMinPolicy, (int)requested);
+
+        var bundleJson = obj["bundleJson"]?.GetValue<string>();
+        if (!string.IsNullOrWhiteSpace(bundleJson))
+        {
+            var b = OrgBundle.FromManifestJson(bundleJson, policy);
+            return (b, obj["aorgSource"]?.GetValue<string>() ?? "");
+        }
+
+        if (policy >= ProofPolicy.StrictFormal)
+            throw new InvalidOperationException(
+                "Server is running with strict/production proof policy: deploy a pre-sealed 'bundleJson' attested by 'aorg build --backend tlc' instead of raw 'aorgSource'.");
+
+        var aorgSource = obj["aorgSource"]?.GetValue<string>();
+        if (string.IsNullOrWhiteSpace(aorgSource))
+            throw new ArgumentException("Request must provide either 'aorgSource' or 'bundleJson'.");
+
+        var spec = AorgParser.Parse(aorgSource);
+        var diags = StaticAnalyzer.Analyze(spec);
+        var errors = diags.Where(d => string.Equals(d.Severity, "Error", StringComparison.OrdinalIgnoreCase)).ToList();
+        if (errors.Count > 0)
+            throw new InvalidOperationException("Static analysis failed:\n" + string.Join("\n", errors.Select(e => $"  {e.Code}: {e.Message}")));
+
+        var verifiedProps = new List<string>();
+        int totalStates = 0, totalTransitions = 0;
+        foreach (var v in spec.Verifications)
+        {
+            var rep = OrgModelChecker.Verify(spec, v);
+            if (!rep.Passed)
+                throw new InvalidOperationException($"Verification '{v.Name}' failed: {rep.ViolatedProperty ?? "invariant violated"}");
+            totalStates += rep.ExploredStates;
+            totalTransitions += rep.TransitionsExplored;
+            verifiedProps.AddRange(v.Invariants.Select(i => i.Name));
+        }
+
+        var attest = new ProofAttestation("dev_bfs", true, Math.Max(1, totalStates), Math.Max(1, totalTransitions), verifiedProps, "aorg-server/2.1-api");
+        return (OrgBundle.Build(spec, aorgSource, attest), aorgSource);
+    }
+
+    private static void ValidateApiModeBindings(OrgBindingsConfig parsed, string? baseDir)
+    {
+        var baseRoot = Path.GetFullPath(baseDir ?? Directory.GetCurrentDirectory());
+        var rootWithSep = baseRoot.EndsWith(Path.DirectorySeparatorChar) ? baseRoot : baseRoot + Path.DirectorySeparatorChar;
+        foreach (var (name, ext) in parsed.ExternBindings)
+        {
+            if (!string.Equals(ext.Backend, "wasm", StringComparison.OrdinalIgnoreCase)) continue;
+            if (string.IsNullOrWhiteSpace(ext.ModulePath))
+                throw new OrgBindingsValidationException($"[externs.{name}] wasm backend requires 'module'.");
+            if (Path.IsPathRooted(ext.ModulePath))
+                throw new UnauthorizedAccessException($"[externs.{name}] wasm module path cannot be absolute in API mode.");
+            var full = Path.GetFullPath(Path.Combine(baseRoot, ext.ModulePath));
+            if (!full.StartsWith(rootWithSep, StringComparison.Ordinal))
+                throw new UnauthorizedAccessException($"[externs.{name}] wasm module path escapes server base directory.");
+        }
+    }
+
+    private static FoundryRuntimeConfig ToFoundryConfig(OrgBindingsConfig parsed, OrgSpec spec, string? baseDir)
+    {
+        OrgBindingsLoader.ValidateAgainstSpec(parsed, spec);
+        return new FoundryRuntimeConfig(
+            Endpoint: parsed.Endpoint,
+            ModelTiers: parsed.ModelTiers.ToDictionary(
+                kv => kv.Key,
+                kv => new ModelTierBinding(kv.Value.Deployment, kv.Value.Protocol, kv.Value.Provider, kv.Value.ReasoningEffort, kv.Value.AllowBuiltinTools, kv.Value.SystemMessageMode, kv.Value.InputUsdPer1M, kv.Value.OutputUsdPer1M),
+                StringComparer.Ordinal),
+            DecisionTiers: parsed.DecisionTiers.ToDictionary(kv => kv.Key, kv => new DecisionTierBinding(kv.Value.Deployment, kv.Value.Mode), StringComparer.Ordinal),
+            TunableOverrides: parsed.Tunables.Count > 0 ? parsed.Tunables : null,
+            MemoryBindings: parsed.MemoryBindings.Count > 0 ? parsed.MemoryBindings : null,
+            BaseDirectory: baseDir,
+            ThreadBinding: parsed.Threads,
+            ToolBindings: parsed.ToolBindings.Count > 0 ? parsed.ToolBindings : null,
+            SkillBindings: parsed.SkillBindings.Count > 0 ? parsed.SkillBindings : null,
+            CopilotBinding: parsed.Copilot,
+            ThreadCompaction: parsed.ThreadCompaction,
+            AgentCompactions: parsed.AgentCompactionBindings.Count > 0 ? parsed.AgentCompactionBindings : null,
+            ActorBinding: parsed.Actors,
+            CheckpointerBinding: parsed.Checkpointer,
+            TelemetryBinding: parsed.Telemetry,
+            ShadowBinding: parsed.Shadow,
+            ExternBindings: parsed.ExternBindings.Count > 0 ? parsed.ExternBindings : null,
+            ServerBinding: parsed.Server);
+    }
+
+    private const string MultiOrgDashboardHtml = """
+        <!doctype html>
+        <html lang="en">
+        <head>
+          <meta charset="utf-8" />
+          <title>aorg-server · Multi-Org Control Plane</title>
+          <style>
+            body { font-family: ui-sans-serif, system-ui, sans-serif; background: #0b1020; color: #e2e8f0; margin: 0; padding: 24px; }
+            h1 { margin: 0 0 8px; font-size: 22px; }
+            .sub { color: #94a3b8; margin-bottom: 20px; font-size: 13px; }
+            .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+            .card { background: #131b31; border: 1px solid #24304f; border-radius: 10px; padding: 16px; }
+            table { width: 100%; border-collapse: collapse; font-size: 13px; }
+            th, td { text-align: left; padding: 8px; border-bottom: 1px solid #1e293b; }
+            .badge { padding: 2px 8px; border-radius: 999px; font-size: 11px; background: #1e3a5f; color: #7dd3fc; }
+            .paused { background: #4c1d24; color: #fca5a5; }
+            button { background: #2563eb; color: #fff; border: 0; border-radius: 6px; padding: 5px 10px; cursor: pointer; font-size: 12px; margin-right: 4px; }
+            button.sec { background: #334155; }
+            pre { background: #090e1a; padding: 12px; border-radius: 8px; overflow: auto; max-height: 360px; font-size: 12px; }
+          </style>
+        </head>
+        <body>
+          <h1>aorg-server · Multi-Org Control Plane</h1>
+          <div class="sub">Deployed organizations, live generation fencing, and cross-org human approval inbox</div>
+          <div class="grid">
+            <div class="card">
+              <h3>Deployed Organizations <button class="sec" onclick="refresh()">Refresh</button></h3>
+              <table><thead><tr><th>Org ID</th><th>Name / Ver</th><th>Gen</th><th>Status</th><th>Actions</th></tr></thead><tbody id="orgs"></tbody></table>
+            </div>
+            <div class="card">
+              <h3>Cross-Org Approval Inbox</h3>
+              <table><thead><tr><th>Org</th><th>Actor / Role</th><th>Correlation</th><th>Decide</th></tr></thead><tbody id="approvals"></tbody></table>
+            </div>
+          </div>
+          <div class="card" style="margin-top:16px">
+            <h3 id="inspectTitle">Organization Inspector</h3>
+            <pre id="inspect">Select an organization above to inspect topology, actor state, and flights.</pre>
+          </div>
+          <script>
+            function tdText(text, bold) {
+              const td = document.createElement('td');
+              if (bold) { const b = document.createElement('b'); b.textContent = text; td.appendChild(b); }
+              else td.textContent = text;
+              return td;
+            }
+            function mkBtn(label, cls, fn) {
+              const b = document.createElement('button');
+              if (cls) b.className = cls;
+              b.textContent = label;
+              b.addEventListener('click', fn);
+              return b;
+            }
+            async function refresh() {
+              const oRes = await fetch('/v1/orgs'); const oData = await oRes.json();
+              const orgsBody = document.getElementById('orgs');
+              orgsBody.replaceChildren();
+              const orgList = oData.orgs || [];
+              if (orgList.length === 0) {
+                const tr = document.createElement('tr');
+                const td = document.createElement('td'); td.colSpan = 5;
+                td.textContent = 'No organizations deployed yet. POST /v1/orgs/{orgId}/deploy';
+                tr.appendChild(td); orgsBody.appendChild(tr);
+              } else {
+                for (const o of orgList) {
+                  const tr = document.createElement('tr');
+                  tr.appendChild(tdText(String(o.orgId), true));
+                  tr.appendChild(tdText(`${o.orgName} v${o.orgVersion}`));
+                  tr.appendChild(tdText(`#${o.generation}`));
+                  const stTd = document.createElement('td');
+                  const badge = document.createElement('span');
+                  badge.className = 'badge' + (o.status === 'paused' ? ' paused' : '');
+                  badge.textContent = String(o.status);
+                  stTd.appendChild(badge); tr.appendChild(stTd);
+                  const actTd = document.createElement('td');
+                  actTd.appendChild(mkBtn('Inspect', 'sec', () => inspectOrg(o.orgId)));
+                  actTd.appendChild(mkBtn(o.status === 'paused' ? 'Resume' : 'Pause', 'sec', () => toggle(o.orgId, o.status)));
+                  tr.appendChild(actTd);
+                  orgsBody.appendChild(tr);
+                }
+              }
+
+              const aRes = await fetch('/v1/approvals/pending'); const aData = await aRes.json();
+              const appBody = document.getElementById('approvals');
+              appBody.replaceChildren();
+              const pend = aData.pending || [];
+              if (pend.length === 0) {
+                const tr = document.createElement('tr');
+                const td = document.createElement('td'); td.colSpan = 4;
+                td.textContent = 'No pending approvals.';
+                tr.appendChild(td); appBody.appendChild(tr);
+              } else {
+                for (const p of pend) {
+                  const tr = document.createElement('tr');
+                  tr.appendChild(tdText(String(p.orgId)));
+                  tr.appendChild(tdText(`${p.actorName} (${p.roleName})`));
+                  tr.appendChild(tdText(String(p.correlationId)));
+                  const decTd = document.createElement('td');
+                  decTd.appendChild(mkBtn('Approve', '', () => decide(p.orgId, p.requestId, true)));
+                  decTd.appendChild(mkBtn('Reject', 'sec', () => decide(p.orgId, p.requestId, false)));
+                  tr.appendChild(decTd);
+                  appBody.appendChild(tr);
+                }
+              }
+            }
+            async function inspectOrg(id) {
+              document.getElementById('inspectTitle').textContent = 'Inspector: ' + id;
+              const r = await fetch('/api/orgs/' + encodeURIComponent(id) + '/topology');
+              document.getElementById('inspect').textContent = JSON.stringify(await r.json(), null, 2);
+            }
+            async function toggle(id, status) {
+              await fetch('/v1/orgs/' + encodeURIComponent(id) + '/' + (status === 'paused' ? 'resume' : 'pause'), { method: 'POST' });
+              refresh();
+            }
+            async function decide(orgId, reqId, approved) {
+              await fetch('/v1/orgs/' + encodeURIComponent(orgId) + '/approvals/' + encodeURIComponent(reqId) + '/decide', {
+                method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ approved })
+              });
+              refresh();
+            }
+            refresh(); setInterval(refresh, 4000);
+          </script>
+        </body>
+        </html>
+        """;
+}
