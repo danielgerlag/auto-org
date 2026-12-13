@@ -7,13 +7,43 @@ description: Complete aorg CLI reference and AI agent authoring/implementation s
 
 ## `aorg` CLI commands (`AutoOrg.Cli`)
 
-Install globally from NuGet.org:
+### Install
+
+**Option 1: Prebuilt standalone binary (no `.NET SDK` required)**
+
+Download the archive for your platform (`linux-x64`, `linux-arm64`, `osx-arm64`, `osx-x64`, or `win-x64`) and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/danielgerlag/auto-org/releases) (or the `binaries-<rid>` workflow artifact on [CI runs](https://github.com/danielgerlag/auto-org/actions/workflows/ci.yml)):
+
+```bash
+# macOS / Linux (set RID to osx-arm64, osx-x64, linux-x64, or linux-arm64)
+VERSION="v0.1.0-preview.4"
+RID="osx-arm64"
+mkdir -p ~/.local/bin
+curl -fsSL "https://github.com/danielgerlag/auto-org/releases/download/${VERSION}/aorg-${RID}.tar.gz" \
+  | tar -xz -C ~/.local/bin
+chmod +x ~/.local/bin/aorg
+# macOS only (if Gatekeeper blocks the unsigned binary):
+# xattr -d com.apple.quarantine ~/.local/bin/aorg
+```
+
+```powershell
+# Windows (PowerShell, win-x64)
+$Version = "v0.1.0-preview.4"
+New-Item -ItemType Directory -Force "$HOME\.local\bin" | Out-Null
+Invoke-WebRequest "https://github.com/danielgerlag/auto-org/releases/download/$Version/aorg-win-x64.zip" -OutFile aorg.zip
+Expand-Archive aorg.zip -DestinationPath "$HOME\.local\bin" -Force
+```
+
+Verify checksums against `SHA256SUMS.txt` using `sha256sum -c` (Linux) or `shasum -a 256 -c` (macOS). For stable (non-prerelease) releases you can also use `/releases/latest/download/aorg-<rid>.tar.gz`.
+
+**Option 2: `.NET 10` global tool (NuGet.org)**
 
 ```bash
 dotnet tool install -g AutoOrg.Cli --prerelease
 ```
 
 Or run from source with `dotnet run --project src/core/AutoOrg.Cli -- <command>`.
+
+### Commands
 
 | Command | Purpose |
 | :--- | :--- |
@@ -29,7 +59,7 @@ Or run from source with `dotnet run --project src/core/AutoOrg.Cli -- <command>`
 | `aorg curate <spec.aorg> [--bindings <file.toml>] [--store <Mem>] [--list \| --approve <idx\|all> \| --reject <idx\|all>]` | Inspects quarantine-staged memory proposals with closest-canonical diff previews and promotes or discards entries. |
 | `aorg learn <spec.aorg> --trace <flight.jsonl> --labels <eval.jsonl> [--learn <Name>] [--bindings <file.toml>] [--out <candidate.toml>] [--apply] [--approved-by <Role>]` | Runs bounded counterfactual replay optimization strictly inside proven tunable `[min..max]` intervals against a frozen evaluator, enforcing `require_approval` before promotion. |
 | `aorg shadow-report <shadow-diff.jsonl> [--json]` | Summarizes primary vs shadow turn divergence counts, rate, decision deltas, and outbox intent diffs from `.NET` or `Python` shadow logs. |
-| `aorg certify (--builtin dotnet \| --adapter "<cmd>") [--suite <1-10\|id>] [--json]` | Runs the 10-suite, 37-check language-agnostic Runtime Certification Harness (TCK) against `.NET`, `Python`, or any third-party runtime adapter over JSON-lines stdio. |
+| `aorg certify (--builtin dotnet \| --adapter "<cmd>") [--suite <1-11\|id>] [--json]` | Runs the 11-suite, 43-check language-agnostic Runtime Certification Harness (TCK) against `.NET`, `Python`, or any third-party runtime adapter over JSON-lines stdio. |
 | `aorg run <spec.aorg> [--bindings <file.toml>] [--tools-assembly <path.dll>] [--opt k=v] [--mock-tools] [--auto-approve]` | Executes scenarios in the terminal using either a compiled `.NET` tool plugin (`--tools-assembly`) or recording stubs for `tool` and `extern fn` calls (`--mock-tools`). Note: `--mock-tools` stubs tools/externs only; specs containing LLM `judge` or `agent` blocks still call the provider in `--bindings`. |
 | `aorg viz <spec.aorg> [--port 5179] [--bindings <file.toml>] [--tools-assembly <path.dll>] [--opt k=v] [--mock-tools]` | Launches the interactive real-time SVG network visualizer, wired either to real tools via `--tools-assembly` or to dry-run tool stubs via `--mock-tools`. *(Python equivalent: `python -m autoorg.visualizer <bundle.orgir.json> --bindings <file.toml>`.)* |
 | `aorg lsp` | Starts the stdio JSON-RPC 2.0 Language Server used by `editors/vscode-aorg` for live static/SMT diagnostics, go-to-definition, hover cards, document outline, and completions. |

@@ -1,4 +1,4 @@
-name: Release Packages (NuGet & PyPI)
+name: Release (NuGet, PyPI & GitHub Binaries)
 
 on:
   push:
@@ -7,11 +7,11 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version without leading 'v' (e.g. 0.1.0-preview.1 or 0.1.0)"
+        description: "Release version without leading 'v' (e.g. 0.1.0-preview.4 or 0.1.0)"
         required: true
         type: string
       dry_run:
-        description: "Build & validate packages without publishing"
+        description: "Build & validate packages and binaries without publishing"
         required: false
         default: true
         type: boolean
@@ -82,7 +82,8 @@ jobs:
             src/maf/AutoOrg.Persistence.Postgres/AutoOrg.Persistence.Postgres.csproj \
             src/maf/AutoOrg.Persistence.Cosmos/AutoOrg.Persistence.Cosmos.csproj \
             src/maf/AutoOrg.Telemetry.Otlp/AutoOrg.Telemetry.Otlp.csproj \
-            src/core/AutoOrg.Cli/AutoOrg.Cli.csproj; do
+            src/core/AutoOrg.Cli/AutoOrg.Cli.csproj \
+            src/maf/AutoOrg.Server/AutoOrg.Server.csproj; do
             dotnet pack "$proj" -c Release -p:Version="${{ steps.ver.outputs.version }}" -o dist-nuget
           done
           ls -la dist-nuget
@@ -157,3 +158,113 @@ jobs:
         with:
           packages-dir: dist-py-langgraph/
           skip-existing: true
+
+  build-binaries:
+    needs: verify
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - rid: linux-x64
+            os: ubuntu-latest
+            smoke: "true"
+          - rid: linux-arm64
+            os: ubuntu-latest
+            smoke: "false"
+          - rid: osx-arm64
+            os: macos-latest
+            smoke: "true"
+          - rid: osx-x64
+            os: macos-latest
+            smoke: "false"
+          - rid: win-x64
+            os: windows-latest
+            smoke: "true"
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Resolve release version
+        id: ver
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "version=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build standalone aorg & aorg-server binaries (${{ matrix.rid }})
+        shell: bash
+        run: |
+          SMOKE_ARG=""
+          if [ "${{ matrix.smoke }}" = "true" ]; then SMOKE_ARG="--smoke-test"; fi
+          bash scripts/publish_binaries.sh "${{ matrix.rid }}" "${{ steps.ver.outputs.version }}" dist-binaries $SMOKE_ARG
+
+      - name: Upload platform binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: binaries-${{ matrix.rid }}
+          path: dist-binaries/*
+          if-no-files-found: error
+
+  publish-github-release:
+    needs: build-binaries
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve release version and tag
+        id: ver
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            VER="${{ inputs.version }}"
+          else
+            VER="${GITHUB_REF_NAME#v}"
+          fi
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "tag=v$VER" >> "$GITHUB_OUTPUT"
+
+      - name: Download all platform binaries
+        uses: actions/download-artifact@v4
+        with:
+          pattern: binaries-*
+          path: dist-release
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          cd dist-release
+          sha256sum aorg-* | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload combined release binaries artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-binaries-${{ steps.ver.outputs.tag }}
+          path: dist-release/*
+          if-no-files-found: error
+
+      - name: Publish binaries to GitHub Release
+        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.ver.outputs.tag }}
+          VER: ${{ steps.ver.outputs.version }}
+        shell: bash
+        run: |
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            PRERELEASE_FLAG=""
+            if [[ "$VER" == *-* ]]; then
+              PRERELEASE_FLAG="--prerelease"
+            fi
+            gh release create "$TAG" --title "$TAG" --generate-notes $PRERELEASE_FLAG
+          fi
+          gh release upload "$TAG" dist-release/* --clobber

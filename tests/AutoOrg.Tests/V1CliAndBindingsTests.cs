@@ -201,6 +201,49 @@ public class V1CliAndBindingsTests
         Assert.Contains("MOCK_OK(RefundApi.refund_card", out5);
     }
 
+    [Fact]
+    public async Task Cli_Version_PerCommandHelp_TypoSuggestion_And_ParseErrorContext()
+    {
+        // 1. Dynamic --version / -V matches assembly version (NOT hardcoded 1.0.0)
+        var (vCode, vOut, _) = await RunCliAsync(["--version"]);
+        Assert.Equal(0, vCode);
+        Assert.StartsWith("aorg 0.1.0-preview.", vOut.Trim());
+
+        var (vShortCode, vShortOut, _) = await RunCliAsync(["-V"]);
+        Assert.Equal(0, vShortCode);
+        Assert.Equal(vOut.Trim(), vShortOut.Trim());
+
+        // 2. Per-command --help prints focused command usage without treating --help as a file
+        var (hCode, hOut, _) = await RunCliAsync(["verify", "--help"]);
+        Assert.Equal(0, hCode);
+        Assert.Contains("aorg verify <spec.aorg>", hOut);
+
+        // 3. Unknown command suggests closest valid command
+        var (tCode, _, tErr) = await RunCliAsync(["verfy"]);
+        Assert.Equal(1, tCode);
+        Assert.Contains("Did you mean 'verify'", tErr);
+
+        // 4. Parse error includes source line context from the .aorg file
+        var tmp = Path.Combine(Path.GetTempPath(), $"aorg-bad-syntax-{Guid.NewGuid():N}.aorg");
+        try
+        {
+            await File.WriteAllTextAsync(tmp, "org Bad version \"1.0\" {\n  msg Broken(id: Id\n}\n");
+            var (pCode, _, pErr) = await RunCliAsync(["verify", tmp]);
+            Assert.Equal(1, pCode);
+            Assert.Contains("-->", pErr);
+            Assert.Contains("msg Broken", pErr);
+        }
+        finally
+        {
+            try { File.Delete(tmp); } catch { }
+        }
+
+        // 5. Server --version flag parses cleanly and exposes non-1.0.0 assembly version
+        var srvOpts = AutoOrg.Server.AutoOrgServerOptions.ParseArgs(["--version"]);
+        Assert.True(srvOpts.ShowVersion);
+        Assert.StartsWith("0.1.0-preview.", AutoOrg.Server.AutoOrgServerOptions.ServerVersion);
+    }
+
     private static async Task<(int Code, string Stdout, string Stderr)> RunCliAsync(string[] args)
     {
         var swOut = new StringWriter();

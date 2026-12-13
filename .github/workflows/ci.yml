@@ -107,7 +107,8 @@ jobs:
             src/maf/AutoOrg.Persistence.Postgres/AutoOrg.Persistence.Postgres.csproj \
             src/maf/AutoOrg.Persistence.Cosmos/AutoOrg.Persistence.Cosmos.csproj \
             src/maf/AutoOrg.Telemetry.Otlp/AutoOrg.Telemetry.Otlp.csproj \
-            src/core/AutoOrg.Cli/AutoOrg.Cli.csproj; do
+            src/core/AutoOrg.Cli/AutoOrg.Cli.csproj \
+            src/maf/AutoOrg.Server/AutoOrg.Server.csproj; do
             dotnet pack "$proj" -c Release -o dist-nuget
           done
           ls -la dist-nuget
@@ -159,3 +160,46 @@ jobs:
           python -m build --outdir dist-py src/python/autoorg-core
           python -m build --outdir dist-py src/langgraph
           twine check dist-py/*
+
+  build-binaries:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - rid: linux-x64
+            os: ubuntu-latest
+            smoke: "true"
+          - rid: linux-arm64
+            os: ubuntu-latest
+            smoke: "false"
+          - rid: osx-arm64
+            os: macos-latest
+            smoke: "true"
+          - rid: osx-x64
+            os: macos-latest
+            smoke: "false"
+          - rid: win-x64
+            os: windows-latest
+            smoke: "true"
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Build & smoke-test standalone binaries (${{ matrix.rid }})
+        shell: bash
+        run: |
+          BASE_VER="$(dotnet msbuild src/core/AutoOrg.Cli/AutoOrg.Cli.csproj -getProperty:Version -nologo | tr -d '\r\n')"
+          SMOKE_ARG=""
+          if [ "${{ matrix.smoke }}" = "true" ]; then SMOKE_ARG="--smoke-test"; fi
+          bash scripts/publish_binaries.sh "${{ matrix.rid }}" "$BASE_VER" dist-binaries $SMOKE_ARG
+
+      - name: Upload CI binary artifacts (${{ matrix.rid }})
+        uses: actions/upload-artifact@v4
+        with:
+          name: binaries-${{ matrix.rid }}
+          path: dist-binaries/*
+          retention-days: 14
+          if-no-files-found: error

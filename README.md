@@ -25,12 +25,16 @@ CustomerTicket ─► ScreenTicket (fast classifier) ─► SupportAgent (LLM �
 
 ## Try it offline in 2 minutes (no Azure, no API keys)
 
-**Prerequisites:** [`.NET 10 SDK`](https://dotnet.microsoft.com/download) (2 minutes once the SDK is installed—no Azure, no Python, no Java).
+**Prerequisites:** Download a standalone `aorg` binary from [GitHub Releases](https://github.com/danielgerlag/auto-org/releases) (no `.NET SDK` required), or install via the [`.NET 10 SDK`](https://dotnet.microsoft.com/download). No Azure, Python, or Java needed.
 
 ```bash
-# 1. Clone the repo and install the `aorg` CLI (prerelease)
+# 1. Clone the repo and install the `aorg` CLI
 git clone https://github.com/danielgerlag/auto-org.git
 cd auto-org
+
+# Option A: Standalone binary (macOS/Linux; set RID to osx-arm64, osx-x64, linux-x64, or linux-arm64)
+# curl -fsSL "https://github.com/danielgerlag/auto-org/releases/download/v0.1.0-preview.4/aorg-osx-arm64.tar.gz" | tar -xz -C ~/.local/bin
+# Option B: .NET 10 global tool (NuGet.org)
 dotnet tool install -g AutoOrg.Cli --prerelease
 # (Or skip global install and replace `aorg` with `dotnet run --project src/core/AutoOrg.Cli --`)
 

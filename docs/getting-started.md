@@ -9,7 +9,7 @@ Pick your starting track—both offline tracks need **zero Azure accounts and ze
 
 | Track | What you need | Jump to |
 | :--- | :--- | :--- |
-| **Track A: Verify & edit `.aorg` rules offline** | [`.NET 10 SDK`](https://dotnet.microsoft.com/download) + git clone (2 minutes once the SDK is installed) | [Step 1](#step-1-clone-install-aorg-and-verify-level-01-offline) |
+| **Track A: Verify & edit `.aorg` rules offline** | Prebuilt `aorg` binary (or [`.NET 10 SDK`](https://dotnet.microsoft.com/download)) + git clone | [Step 1](#step-1-clone-install-aorg-and-verify-level-01-offline) |
 | **Track B: Run a shipped bundle in Python 3.12** | `Python 3.12+` + git clone (zero `.NET` needed until you edit `.aorg`) | [Step 4 (Python)](#python-312-langgraph) |
 | **Track C: Live AI agent & judge (`SimpleSupportDesk`)** | Microsoft Foundry resource + `az login` + `.env` | [Step 3](#step-3-optional-add-a-live-judge-and-ai-agent-simplesupportdesk) |
 
@@ -17,13 +17,42 @@ Pick your starting track—both offline tracks need **zero Azure accounts and ze
 
 ## Step 1: Clone, install `aorg`, and verify Level 01 (offline)
 
-Clone the repository so you have the learning-curve specs locally, then install the `aorg` CLI:
+Clone the repository so you have the learning-curve specs locally, then install `aorg` using either a prebuilt standalone binary (no `.NET SDK` required) or the `.NET` global tool:
 
 ```bash
 git clone https://github.com/danielgerlag/auto-org.git
 cd auto-org
+```
 
-# Install the global `aorg` CLI from NuGet.org
+**Option A: Prebuilt standalone binary (no `.NET SDK` required)**
+
+Each [GitHub Release](https://github.com/danielgerlag/auto-org/releases) publishes self-contained single-file binaries for `linux-x64`, `linux-arm64`, `osx-arm64`, `osx-x64`, and `win-x64` alongside `SHA256SUMS.txt`.
+
+```bash
+# macOS / Linux (set RID to osx-arm64, osx-x64, linux-x64, or linux-arm64; replace VERSION with the release tag)
+VERSION="v0.1.0-preview.4"
+RID="osx-arm64"
+mkdir -p ~/.local/bin
+curl -fsSL "https://github.com/danielgerlag/auto-org/releases/download/${VERSION}/aorg-${RID}.tar.gz" \
+  | tar -xz -C ~/.local/bin
+chmod +x ~/.local/bin/aorg
+# On macOS, clear Gatekeeper quarantine on unsigned downloads:
+# xattr -d com.apple.quarantine ~/.local/bin/aorg
+```
+
+```powershell
+# Windows (PowerShell, win-x64)
+$Version = "v0.1.0-preview.4"
+Invoke-WebRequest "https://github.com/danielgerlag/auto-org/releases/download/$Version/aorg-win-x64.zip" -OutFile aorg.zip
+Expand-Archive aorg.zip -DestinationPath "$HOME\.local\bin" -Force
+# Add $HOME\.local\bin to your PATH, then run: aorg --version
+```
+
+You can verify any download against the release checksums with `sha256sum -c SHA256SUMS.txt --ignore-missing` (or `shasum -a 256 -c` on macOS). To grab binaries from an unpublished CI run on `main`, download the `binaries-<rid>` artifact from [GitHub Actions](https://github.com/danielgerlag/auto-org/actions/workflows/ci.yml).
+
+**Option B: .NET 10 global tool (NuGet.org)**
+
+```bash
 dotnet tool install -g AutoOrg.Cli --prerelease
 ```
 

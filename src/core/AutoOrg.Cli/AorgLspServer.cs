@@ -85,7 +85,7 @@ public sealed class AorgLspServer(Stream input, Stream output)
                                 documentSymbolProvider = true,
                                 completionProvider = new { triggerCharacters = new[] { ".", ":" } }
                             },
-                            serverInfo = new { name = "aorg-lsp", version = "1.0.0" }
+                            serverInfo = new { name = "aorg-lsp", version = CliTheme.Version }
                         }, ct).ConfigureAwait(false);
                         continue;
                     }

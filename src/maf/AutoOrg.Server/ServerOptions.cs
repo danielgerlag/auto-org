@@ -1,3 +1,4 @@
+using System.Reflection;
 using AutoOrg.Core;
 using AutoOrg.Runtime.Foundry;
 
@@ -5,6 +6,21 @@ namespace AutoOrg.Server;
 
 public sealed record AutoOrgServerOptions
 {
+    public static string ServerVersion
+    {
+        get
+        {
+            var asm = typeof(AutoOrgServerOptions).Assembly;
+            var info = asm.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
+            if (!string.IsNullOrWhiteSpace(info))
+            {
+                var plus = info.IndexOf('+');
+                return plus > 0 ? info[..plus] : info;
+            }
+            return asm.GetName().Version?.ToString(3) ?? "0.0.0-dev";
+        }
+    }
+
     public string Mode { get; init; } = Environment.GetEnvironmentVariable("AORG_MODE") ?? "appliance";
     public string? SpecPath { get; init; } = Environment.GetEnvironmentVariable("AORG_SPEC");
     public string? BundlePath { get; init; } = Environment.GetEnvironmentVariable("AORG_BUNDLE");
@@ -41,6 +57,7 @@ public sealed record AutoOrgServerOptions
     public string? RegistryPostgresConn { get; init; } = Environment.GetEnvironmentVariable("AORG_REGISTRY_POSTGRES");
     public IOrgRegistryStore? RegistryStoreOverride { get; init; }
     public bool ShowHelp { get; init; }
+    public bool ShowVersion { get; init; }
 
     public ProofPolicy EffectiveProofPolicy => ProofPolicyOverride
         ?? (!string.IsNullOrWhiteSpace(BundlePath) ? ProofPolicy.StrictFormal : ProofPolicy.DevBfs);
@@ -87,6 +104,10 @@ public sealed record AutoOrgServerOptions
                 case "-h":
                 case "--help":
                     opts = opts with { ShowHelp = true };
+                    break;
+                case "-V":
+                case "--version":
+                    opts = opts with { ShowVersion = true };
                     break;
                 case "--mode":
                     opts = opts with { Mode = NextVal().ToLowerInvariant() };
@@ -167,8 +188,8 @@ public sealed record AutoOrgServerOptions
         _ => throw new ArgumentException($"Invalid --proof-policy '{raw}'. Expected 'dev', 'strict-formal', or 'unsafe'.")
     };
 
-    public static string UsageText => """
-        aorg-server — No-code appliance host for auto-org (.aorg / .orgir.json)
+    public static string UsageText => $"""
+        aorg-server {ServerVersion} — No-code appliance & control-plane host for auto-org (.aorg / .orgir.json)
 
         Usage:
           aorg-server --spec <file.aorg> [--bindings <aorg.toml>] [options]
@@ -176,6 +197,8 @@ public sealed record AutoOrgServerOptions
           aorg-server --mode api [--bindings <server.toml>] [--registry-dir <dir> | --registry-postgres <conn>] [options]
 
         Options:
+          -V, --version                         Print version and exit
+          -h, --help                            Show this help text
           --mode appliance|api                  Server mode: single-org appliance (default) or multi-org control-plane API
           --spec <path.aorg>                    Parse, verify (BFS), and run a .aorg source file (appliance mode)
           --bundle <path.orgir.json>            Load a sealed proof-carrying OrgBundle (appliance mode)
