@@ -242,6 +242,128 @@ public class V1CliAndBindingsTests
         var srvOpts = AutoOrg.Server.AutoOrgServerOptions.ParseArgs(["--version"]);
         Assert.True(srvOpts.ShowVersion);
         Assert.StartsWith("0.1.0-preview.", AutoOrg.Server.AutoOrgServerOptions.ServerVersion);
+
+        // 6. aorg upgrade --help works cleanly
+        var (uCode, uOut, _) = await RunCliAsync(["upgrade", "--help"]);
+        Assert.Equal(0, uCode);
+        Assert.Contains("aorg upgrade [--check]", uOut);
+    }
+
+    [Fact]
+    public async Task SelfUpdater_SemVer_InstallDetection_VerifiedAtomicUpgrade_And_ChecksumFailClosed()
+    {
+        // 1. SemVer comparison (numeric prerelease identifiers + prerelease < stable)
+        Assert.True(AutoOrg.Runtime.AutoOrgSelfUpdater.IsNewerVersion("0.1.0-preview.4", "0.1.0-preview.10"));
+        Assert.True(AutoOrg.Runtime.AutoOrgSelfUpdater.IsNewerVersion("0.1.0-preview.10", "0.1.0"));
+        Assert.False(AutoOrg.Runtime.AutoOrgSelfUpdater.IsNewerVersion("0.1.0", "0.1.0-preview.9"));
+        Assert.False(AutoOrg.Runtime.AutoOrgSelfUpdater.IsNewerVersion("v0.1.0-preview.4+abc123", "0.1.0-preview.4"));
+
+        // 2. Install-method detection
+        Assert.Equal(AutoOrg.Runtime.AutoOrgInstallMethod.DotNetHostOrSource,
+            AutoOrg.Runtime.AutoOrgSelfUpdater.DetectInstallMethod("/usr/local/share/dotnet/dotnet"));
+        Assert.Equal(AutoOrg.Runtime.AutoOrgInstallMethod.DotNetGlobalTool,
+            AutoOrg.Runtime.AutoOrgSelfUpdater.DetectInstallMethod("/Users/dev/.dotnet/tools/aorg"));
+        Assert.Equal(AutoOrg.Runtime.AutoOrgInstallMethod.ReadOnlyStandalone,
+            AutoOrg.Runtime.AutoOrgSelfUpdater.DetectInstallMethod("/opt/ro/aorg", _ => false));
+
+        // 3. End-to-end verified standalone upgrade + fail-closed SHA-256 mismatch
+        var rid = AutoOrg.Runtime.AutoOrgSelfUpdater.ResolveCurrentRid();
+        Assert.NotNull(rid);
+        if (OperatingSystem.IsWindows()) return; // POSIX shell script smoke binary tested on macOS/Linux
+
+        var tmpDir = Path.Combine(Path.GetTempPath(), $"aorg-selfupdate-test-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmpDir);
+        try
+        {
+            var fakeExe = Path.Combine(tmpDir, "aorg");
+            await File.WriteAllTextAsync(fakeExe, "#!/bin/sh\necho 'aorg 0.1.0-preview.3'\n");
+            File.SetUnixFileMode(fakeExe, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+
+            // Build a valid .tar.gz containing the upgraded fake binary
+            var newScriptBytes = System.Text.Encoding.UTF8.GetBytes("#!/bin/sh\necho 'aorg 9.9.9'\n");
+            byte[] tarGzBytes;
+            using (var ms = new MemoryStream())
+            {
+                using (var gz = new System.IO.Compression.GZipStream(ms, System.IO.Compression.CompressionMode.Compress, leaveOpen: true))
+                using (var tar = new System.Formats.Tar.TarWriter(gz, leaveOpen: true))
+                {
+                    var entry = new System.Formats.Tar.PaxTarEntry(System.Formats.Tar.TarEntryType.RegularFile, "aorg")
+                    {
+                        DataStream = new MemoryStream(newScriptBytes)
+                    };
+                    tar.WriteEntry(entry);
+                }
+                tarGzBytes = ms.ToArray();
+            }
+
+            string assetName = $"aorg-{rid}.tar.gz";
+            string goodSha = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(tarGzBytes)).ToLowerInvariant();
+            string goodSums = $"{goodSha}  {assetName}\n";
+            string badSums = $"{new string('0', 64)}  {assetName}\n";
+
+            string releaseJson = System.Text.Json.JsonSerializer.Serialize(new[]
+            {
+                new
+                {
+                    tag_name = "v9.9.9",
+                    prerelease = false,
+                    draft = false,
+                    html_url = "https://github.com/danielgerlag/auto-org/releases/tag/v9.9.9",
+                    assets = new[]
+                    {
+                        new { name = assetName, browser_download_url = $"https://dl.test/{assetName}" },
+                        new { name = "SHA256SUMS.txt", browser_download_url = "https://dl.test/SHA256SUMS.txt" }
+                    }
+                }
+            });
+
+            // 3a. Fail-closed on bad checksum (must NOT overwrite fakeExe)
+            using (var badHttp = new HttpClient(new StubReleaseHttpHandler(releaseJson, assetName, tarGzBytes, badSums)))
+            {
+                var swOut = new StringWriter();
+                var swErr = new StringWriter();
+                var badRes = await AutoOrg.Runtime.AutoOrgSelfUpdater.RunAsync(
+                    new AutoOrg.Runtime.SelfUpdateOptions("aorg", "AutoOrg.Cli", "0.1.0-preview.3", ProcessPathOverride: fakeExe),
+                    swOut, swErr, badHttp);
+                Assert.Equal(1, badRes.ExitCode);
+                Assert.False(badRes.Updated);
+                Assert.Contains("SHA-256 checksum mismatch", swErr.ToString());
+                Assert.Contains("0.1.0-preview.3", await File.ReadAllTextAsync(fakeExe));
+            }
+
+            // 3b. Valid checksum -> extracts, smoke-tests --version, and atomically replaces fakeExe
+            using (var goodHttp = new HttpClient(new StubReleaseHttpHandler(releaseJson, assetName, tarGzBytes, goodSums)))
+            {
+                var swOut = new StringWriter();
+                var swErr = new StringWriter();
+                var okRes = await AutoOrg.Runtime.AutoOrgSelfUpdater.RunAsync(
+                    new AutoOrg.Runtime.SelfUpdateOptions("aorg", "AutoOrg.Cli", "0.1.0-preview.3", ProcessPathOverride: fakeExe),
+                    swOut, swErr, goodHttp);
+                Assert.Equal(0, okRes.ExitCode);
+                Assert.True(okRes.Updated);
+                Assert.Contains("Upgraded aorg: 0.1.0-preview.3 -> 9.9.9", swOut.ToString());
+                Assert.Contains("aorg 9.9.9", await File.ReadAllTextAsync(fakeExe));
+            }
+        }
+        finally
+        {
+            try { Directory.Delete(tmpDir, recursive: true); } catch { }
+        }
+    }
+
+    private sealed class StubReleaseHttpHandler(string releaseJson, string assetName, byte[] archiveBytes, string sumsText) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var url = request.RequestUri?.ToString() ?? "";
+            if (url.Contains("/releases"))
+                return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK) { Content = new StringContent(releaseJson) });
+            if (url.EndsWith(assetName, StringComparison.Ordinal))
+                return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK) { Content = new ByteArrayContent(archiveBytes) });
+            if (url.EndsWith("SHA256SUMS.txt", StringComparison.Ordinal))
+                return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK) { Content = new StringContent(sumsText) });
+            return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.NotFound));
+        }
     }
 
     private static async Task<(int Code, string Stdout, string Stderr)> RunCliAsync(string[] args)

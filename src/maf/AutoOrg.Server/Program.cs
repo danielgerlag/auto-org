@@ -1,4 +1,34 @@
+using AutoOrg.Runtime;
 using AutoOrg.Server;
+
+AutoOrgSelfUpdater.CleanupStaleBackup();
+
+if (args.Length > 0 && args[0] is "upgrade" or "update" or "--upgrade")
+{
+    var rest = args[1..];
+    if (!AutoOrgSelfUpdater.ParseUpgradeArgs(rest, out var checkOnly, out var targetVersion, out var includePre, out var showHelp, out var err))
+    {
+        Console.Error.WriteLine($"error: {err}");
+        return 1;
+    }
+    if (showHelp)
+    {
+        Console.WriteLine("aorg-server upgrade [--check] [--version <tag>] [--prerelease | --stable]");
+        Console.WriteLine("  Check for or install a newer `aorg-server` release (verifies SHA256SUMS.txt for standalone binaries or runs `dotnet tool update` for global tools).");
+        return 0;
+    }
+    var updateRes = await AutoOrgSelfUpdater.RunAsync(
+        new SelfUpdateOptions(
+            ToolName: "aorg-server",
+            NuGetPackageId: "AutoOrg.Server",
+            CurrentVersion: AutoOrgServerOptions.ServerVersion,
+            TargetVersion: targetVersion,
+            IncludePrerelease: includePre,
+            CheckOnly: checkOnly),
+        Console.Out,
+        Console.Error);
+    return updateRes.ExitCode;
+}
 
 var options = AutoOrgServerOptions.ParseArgs(args);
 if (options.ShowVersion)

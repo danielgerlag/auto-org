@@ -50,6 +50,8 @@ dotnet tool install -g --add-source /tmp/aorg-nupkg AutoOrg.Server --prerelease
 
 *(Prefer not to install globally? Replace `aorg-server` in any command below with `dotnet run --project src/maf/AutoOrg.Server --`.)*
 
+To check for or install newer releases later, run `aorg-server upgrade --check` or `aorg-server upgrade` (verifies `SHA256SUMS.txt` before atomically swapping standalone binaries, or runs `dotnet tool update -g AutoOrg.Server` for `.NET` global tools).
+
 Run any offline learning-curve spec right away with `--ui` and `--watch` (add `--mock-tools` for specs that declare `tool` or `extern fn` without external bindings):
 
 ```bash

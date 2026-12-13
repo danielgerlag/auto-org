@@ -63,6 +63,7 @@ Or run from source with `dotnet run --project src/core/AutoOrg.Cli -- <command>`
 | `aorg run <spec.aorg> [--bindings <file.toml>] [--tools-assembly <path.dll>] [--opt k=v] [--mock-tools] [--auto-approve]` | Executes scenarios in the terminal using either a compiled `.NET` tool plugin (`--tools-assembly`) or recording stubs for `tool` and `extern fn` calls (`--mock-tools`). Note: `--mock-tools` stubs tools/externs only; specs containing LLM `judge` or `agent` blocks still call the provider in `--bindings`. |
 | `aorg viz <spec.aorg> [--port 5179] [--bindings <file.toml>] [--tools-assembly <path.dll>] [--opt k=v] [--mock-tools]` | Launches the interactive real-time SVG network visualizer, wired either to real tools via `--tools-assembly` or to dry-run tool stubs via `--mock-tools`. *(Python equivalent: `python -m autoorg.visualizer <bundle.orgir.json> --bindings <file.toml>`.)* |
 | `aorg lsp` | Starts the stdio JSON-RPC 2.0 Language Server used by `editors/vscode-aorg` for live static/SMT diagnostics, go-to-definition, hover cards, document outline, and completions. |
+| `aorg upgrade [--check] [--version <tag>] [--prerelease \| --stable]` | Checks GitHub Releases and upgrades `aorg` in place (verifies `SHA256SUMS.txt` + pre-swap `--version` smoke test for standalone binaries, or delegates to `dotnet tool update -g AutoOrg.Cli` for global tools). |
 | `aorg init <dir> --target foundry\|langgraph` | Scaffolds a starter autonomous organization repo (`specs/org.aorg`, `bindings/aorg.dev.toml`, and `contracts.py` for LangGraph). |
 
 ---

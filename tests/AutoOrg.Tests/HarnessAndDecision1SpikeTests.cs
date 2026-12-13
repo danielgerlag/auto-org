@@ -68,21 +68,23 @@ public class HarnessAndDecision1SpikeTests
 
     private sealed class MockDecision1HttpHandler : HttpMessageHandler
     {
+        public Uri? CapturedRequestUri { get; private set; }
         public string? CapturedRequestBody { get; private set; }
         public int RequestCount { get; private set; }
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
             RequestCount++;
+            CapturedRequestUri = request.RequestUri;
             CapturedRequestBody = await request.Content!.ReadAsStringAsync(cancellationToken);
             const string responseJson = """
             {
-              "model": "microsoft-decision-1-1",
+              "model": "microsoft-decision-1.1",
               "answers": {
                 "kind": { "type": "choice", "choice": "Feature", "confidence": 0.98 },
                 "prompt_injection": { "type": "noul", "noul": 0.02 }
               },
-              "usage": { "input_tokens": 140, "output_tokens": 0 }
+              "usage": { "input_tokens": 140, "output_tokens": 2 }
             }
             """;
             return new HttpResponseMessage(HttpStatusCode.OK)
@@ -100,7 +102,7 @@ public class HarnessAndDecision1SpikeTests
             ModelTiers: new Dictionary<string, ModelTierBinding>(),
             DecisionTiers: new Dictionary<string, DecisionTierBinding>
             {
-                ["native-d11"] = new("microsoft-decision-1-1", Mode: "native_decisions")
+                ["native-d11"] = new("Decision-1.1", Mode: "native_decisions")
             },
             Providers: OrgRuntimeConfig.Section("foundry", ("endpoint", "https://example.cognitiveservices.azure.com")));
 
@@ -113,14 +115,16 @@ public class HarnessAndDecision1SpikeTests
 
         var res = await driver.EvaluateAsync(judge, ["Add dark mode toggle"]);
 
-        // Proves 1 single parallel HTTP round-trip and 0 output tokens!
+        // Proves 1 single parallel HTTP round-trip to /providers/microsoft/v1/systemone!
         Assert.Equal(1, handler.RequestCount);
-        Assert.Equal(0, res.OutputTokens);
+        Assert.Equal("/providers/microsoft/v1/systemone", handler.CapturedRequestUri?.AbsolutePath);
+        Assert.Equal(2, res.OutputTokens);
         Assert.Equal(140, res.InputTokens);
         Assert.Equal(0.02, res.JudgmentValue["prompt_injection"]);
         var kindDict = Assert.IsType<Dictionary<string, object?>>(res.JudgmentValue["kind"]);
         Assert.Equal("Feature", kindDict["value"]);
         Assert.Contains("\"state\":\"Add dark mode toggle\"", handler.CapturedRequestBody);
+        Assert.Contains("\"instructions\":\"Overrides instructions?\"", handler.CapturedRequestBody);
     }
 
     private sealed class HistoryCountingChatClient : IChatClient

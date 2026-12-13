@@ -200,7 +200,7 @@ class AutoOrgLangGraphEngine:
 
         model_tiers = self.bindings.get("models", {}).get("tiers", {})
         decision_tiers = self.bindings.get("judges", {}).get("decision_tiers", {})
-        foundry_judge = FoundryJudgeDriver(self.openai_client, decision_tiers) if self.openai_client is not None else None
+        foundry_judge = FoundryJudgeDriver(self.openai_client, decision_tiers, foundry_endpoint=endpoint) if self.openai_client is not None else None
         bedrock_judge = BedrockJudgeDriver(self.bedrock_client, decision_tiers) if self.bedrock_client is not None else None
         self.judge_driver = RoutingJudgeDriver(decision_tiers, foundry_judge, bedrock_judge)
         self.agent_runner = LangGraphFoundryAgentRunner(
