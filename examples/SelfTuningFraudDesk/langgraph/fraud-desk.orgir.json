@@ -3,7 +3,7 @@
   "orgName": "SelfTuningFraudDesk",
   "orgVersion": "1.0.0",
   "contractSha256": "e7d7af11ae82e9ef5c62d8111f6916ee4a0e57f4654c11b62307f77f63f4dad1",
-  "lawSha256": "400975b340e6db61e4a817c662537862d24655e1eebfc3785c644842c58a671d",
+  "lawSha256": "7a684d9b7799b813c856b8a8db382b6dd744c4cfc52d02cfed0d2648005887bb",
   "attestation": {
     "tier": "dev_bfs",
     "passed": true,
@@ -103,7 +103,8 @@
             ],
             "returnType": "Str"
           }
-        ]
+        ],
+        "costUsd": 0
       }
     ],
     "memories": [
@@ -404,7 +405,9 @@
                   }
                 ]
               }
-            ]
+            ],
+            "handlerKind": "message",
+            "isReentrant": false
           },
           {
             "paramName": "sig",
@@ -508,7 +511,9 @@
                   "External"
                 ]
               }
-            ]
+            ],
+            "handlerKind": "message",
+            "isReentrant": false
           },
           {
             "paramName": "c",
@@ -529,9 +534,13 @@
                   "member": "rule_note"
                 }
               }
-            ]
+            ],
+            "handlerKind": "message",
+            "isReentrant": false
           }
-        ]
+        ],
+        "isStateless": false,
+        "isReentrant": false
       }
     ],
     "agents": [],
@@ -638,7 +647,11 @@
         "stepSize": 0.05,
         "requireApprovalRole": "RiskLead"
       }
-    ]
+    ],
+    "budgetDecls": null,
+    "domainDecls": null,
+    "worldDecls": null,
+    "migrateDecls": null
   },
   "rawSource": "org SelfTuningFraudDesk version \u00221.0.0\u0022 {\n  msg TransactionSubmitted(tx_id: Id, amount_usd: Int, risk_score: Float)\n  msg ApprovalGranted(tx_id: Id, role: Str, payload_hash: Hash)\n  msg CurationApproved(tx_id: Id, rule_note: Str)\n  msg TransactionSettled(tx_id: Id, status: Str, amount_usd: Int)\n\n  tool CardLedgerApi {\n    effect: external_irreversible\n    op settle_charge(tx_id: Id, amount_usd: Int) -\u003E Str\n  }\n\n  memory FraudPlaybook : kv { classification: Internal }\n  memory_group DeskOps { FraudPlaybook: read | propose | curate }\n\n  // Regulatory ceiling ($5,000) is fixed law. Risk threshold is tunable inside proven [0.45..0.90].\n  decision FraudRoute(amount_usd: Int, risk_score: Float) -\u003E Str by table(first) {\n    when amount_usd \u003E 5000                         =\u003E \u0022HumanReview\u0022\n    when risk_score \u003E= tunable(0.85, 0.45..0.90)   =\u003E \u0022HumanReview\u0022\n    when true                                      =\u003E \u0022AutoApprove\u0022\n  }\n\n  role RiskLead { sla: 1h on_timeout -\u003E default_reject }\n\n  actor FraudGateActor keyed_by(tx_id: Id) {\n    memory_groups: [DeskOps]\n    state {\n      settled: Bool = false\n      settled_amount: Int = 0\n      pending_amount: Int = 0\n      approvals: Set\u003CRole\u003E = {}\n    }\n\n    on tx: TransactionSubmitted from PaymentGateway {\n      require !settled\n      let route = decide FraudRoute(tx.amount_usd, tx.risk_score)\n      if route == \u0022AutoApprove\u0022 {\n        settled = true\n        settled_amount = tx.amount_usd\n        call CardLedgerApi.settle_charge(tx_id, tx.amount_usd)\n        emit TransactionSettled(tx_id, \u0022AutoApprove\u0022, tx.amount_usd) -\u003E External\n      } else {\n        pending_amount = tx.amount_usd\n        request_approval {RiskLead} on_hash tx_id\n      }\n    }\n\n    on sig: ApprovalGranted from RiskLead {\n      require !settled \u0026\u0026 pending_amount \u003E 0\n      approvals \u002B= sig.role\n      settled = true\n      settled_amount = pending_amount\n      call CardLedgerApi.settle_charge(tx_id, pending_amount)\n      emit TransactionSettled(tx_id, \u0022RiskLeadApproved\u0022, pending_amount) -\u003E External\n    }\n\n    on c: CurationApproved from RiskLead {\n      curate FraudPlaybook(c.rule_note)\n    }\n  }\n\n  learn TuneFraudRisk {\n    targets: [FraudRoute#0]\n    evaluator: frozen(\u0022eval/golden-labels.jsonl\u0022)\n    metric: accuracy\n    step_size: 0.05\n    require_approval: RiskLead\n  }\n\n  verify FraudSafetyProof {\n    bounds {\n      Id: {\u0022TX1\u0022}\n      amount_usd: {100, 7500}\n      risk_score: {0.20, 0.92}\n      MaxMailboxes: {3}\n      MaxAgentSteps: {1}\n    }\n    world_emit PaymentGateway : TransactionSubmitted -\u003E FraudGateActor\n    invariant HighAmountAlwaysReviewed:\n      always forall g in FraudGateActor:\n        (g.settled \u0026\u0026 g.settled_amount \u003E 5000) implies (RiskLead in g.approvals)\n  }\n}\n"
 }

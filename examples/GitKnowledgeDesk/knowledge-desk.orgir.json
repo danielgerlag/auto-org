@@ -3,7 +3,7 @@
   "orgName": "GitKnowledgeDesk",
   "orgVersion": "1.0.0",
   "contractSha256": "3cae62f56c0159fda0a8eec1220e76c17d04bb96abcd2ccf2e76a6b7cf318e27",
-  "lawSha256": "a801266a99cd937eed4866b4f6436075c39075cb237face520f7974137923e85",
+  "lawSha256": "78f9bd4eef4b7a42898b7bacb22481bc338a07d84663a6ba0c061f36848756d9",
   "attestation": {
     "tier": "dev_bfs",
     "passed": true,
@@ -181,9 +181,13 @@
                   "External"
                 ]
               }
-            ]
+            ],
+            "handlerKind": "message",
+            "isReentrant": false
           }
-        ]
+        ],
+        "isStateless": false,
+        "isReentrant": false
       }
     ],
     "agents": [

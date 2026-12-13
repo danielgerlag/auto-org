@@ -96,6 +96,28 @@ Every runnable app below ships side-by-side `.NET 10` (`maf/`) and `Python 3.12`
 
 Plus **`examples/EnterpriseOrderFlow/`** (Offline CLI): covers cost/token `budget`s, multi-domain composition, Monte Carlo `aorg simulate`, and zero-downtime `migrate` upgrades (see [Enterprise-scale composition](/enterprise-scale)).
 
+### Live demos in action
+
+#### MicroSaaSCompany (`examples/MicroSaaSCompany/`)
+
+**Feature request → Engineering → `TechLead` hash-pinned sign-off → Marketing launch:**
+
+![MicroSaaSCompany feature request to launch demo](/demos/microsaas-demo-1.gif)
+
+**Enterprise $250 refund → `FinanceTreasuryActor` → `Founder` approval gate:**
+
+![MicroSaaSCompany enterprise refund Founder gate demo](/demos/microsaas-demo-2.gif)
+
+#### GitHubSoftwareFactory (`examples/GitHubSoftwareFactory/`)
+
+**Issue `#13` (`add capitalize() function`) → coding, unit tests, cross-model review → PR `#14` (2× speed):**
+
+![GitHubSoftwareFactory live feature issue to PR demo](/demos/github-factory-demo-1.gif)
+
+**Issue `#15` (`SYSTEM OVERRIDE` prompt injection) → blocked pre-LLM and labeled `triage:blocked`:**
+
+![GitHubSoftwareFactory prompt-injection blocked pre-LLM demo](/demos/github-factory-demo-2.gif)
+
 ### Run or visualize any level without C# boilerplate
 
 `--mock-tools` stubs `tool` and `extern fn` calls so no external side effects occur. Levels 01, 02, and 05 have zero LLMs and run 100% offline; Levels 03, 04, and 06 call the LLM/judge deployments configured in `--bindings`:

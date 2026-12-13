@@ -3,12 +3,12 @@
   "orgName": "SalesOrg",
   "orgVersion": "0.1.0",
   "contractSha256": "16a95129395a27794494f42df42e2c6ac7c5185d27f857161ef73c996de39709",
-  "lawSha256": "9e0b89b8252b5d77ed4832ae24fe5f97a5ada043ad8d8b9d836ecb55d091d6bf",
+  "lawSha256": "68a1a4ae83239d127ab02705ebaef65bd3282fa5b5dd06f8166a50e8a56bdaa8",
   "attestation": {
     "tier": "dev_bfs",
     "passed": true,
-    "exploredStates": 85,
-    "transitionsExplored": 117,
+    "exploredStates": 73,
+    "transitionsExplored": 99,
     "propertiesProved": [
       "HighDiscountRequiresSalesVP",
       "NeverOverDiscount",
@@ -349,7 +349,8 @@
             ],
             "returnType": "Int"
           }
-        ]
+        ],
+        "costUsd": 0
       },
       {
         "name": "EmailApi",
@@ -377,7 +378,8 @@
             ],
             "returnType": "Str"
           }
-        ]
+        ],
+        "costUsd": 0
       },
       {
         "name": "InventoryApi",
@@ -401,7 +403,8 @@
             ],
             "returnType": "Str"
           }
-        ]
+        ],
+        "costUsd": 0
       },
       {
         "name": "LedgerApi",
@@ -433,7 +436,8 @@
             ],
             "returnType": "Str"
           }
-        ]
+        ],
+        "costUsd": 0
       }
     ],
     "memories": [
@@ -648,7 +652,8 @@
       {
         "name": "SalesVP",
         "timeoutAction": "default_reject",
-        "escalateTarget": null
+        "escalateTarget": null,
+        "slaDuration": "4h"
       }
     ],
     "actors": [
@@ -916,7 +921,9 @@
                   "SalesDealActor"
                 ]
               }
-            ]
+            ],
+            "handlerKind": "message",
+            "isReentrant": false
           },
           {
             "paramName": "d",
@@ -1112,9 +1119,13 @@
                   }
                 ]
               }
-            ]
+            ],
+            "handlerKind": "message",
+            "isReentrant": false
           }
-        ]
+        ],
+        "isStateless": false,
+        "isReentrant": false
       },
       {
         "name": "SalesDealActor",
@@ -1285,7 +1296,9 @@
                 },
                 "setAdd": false
               }
-            ]
+            ],
+            "handlerKind": "message",
+            "isReentrant": false
           },
           {
             "paramName": "cr",
@@ -1768,7 +1781,9 @@
                   }
                 ]
               }
-            ]
+            ],
+            "handlerKind": "message",
+            "isReentrant": false
           },
           {
             "paramName": "o",
@@ -1833,7 +1848,9 @@
                   "SimulatedCustomerAgent"
                 ]
               }
-            ]
+            ],
+            "handlerKind": "message",
+            "isReentrant": false
           },
           {
             "paramName": "sig",
@@ -1948,9 +1965,13 @@
                   "FinanceOrderActor"
                 ]
               }
-            ]
+            ],
+            "handlerKind": "message",
+            "isReentrant": false
           }
-        ]
+        ],
+        "isStateless": false,
+        "isReentrant": false
       },
       {
         "name": "FinanceOrderActor",
@@ -2241,7 +2262,9 @@
                   }
                 ]
               }
-            ]
+            ],
+            "handlerKind": "message",
+            "isReentrant": false
           },
           {
             "paramName": "fv",
@@ -2452,9 +2475,13 @@
                   }
                 ]
               }
-            ]
+            ],
+            "handlerKind": "message",
+            "isReentrant": false
           }
-        ]
+        ],
+        "isStateless": false,
+        "isReentrant": false
       }
     ],
     "agents": [
@@ -2490,7 +2517,9 @@
             "classification": "Private"
           }
         ],
-        "threadByField": null
+        "threadByField": null,
+        "maxTokens": null,
+        "skills": []
       },
       {
         "name": "SimulatedCustomerAgent",
@@ -2514,7 +2543,9 @@
         "escalatesToRole": "SalesVP",
         "directive": "You are roleplaying a simulated B2B customer persona specified in \u0060lead_persona\u0060 (remember your persona across turns).\n      - On OutboundEmail: react naturally to the pitch. If your persona is eager, ask to buy or ask for a small discount (e.g. 10%). If budget-conscious, negotiate for ~20\u201325% off. If uninterested/declining, politely decline (\u0060accepted=false\u0060, \u0060requested_discount_pct=0\u0060).\n      - On SalesOffer: if the offer satisfies your persona (or if ready_to_close is true and discount is acceptable), accept (\u0060accepted=true\u0060, \u0060requested_discount_pct=offered_discount_pct\u0060)! Otherwise negotiate concisely.\n      Always call emit_CustomerReply_to_SalesDealActor with exact deal_id, your short realistic message, \u0060accepted\u0060 (bool), and \u0060requested_discount_pct\u0060 (int 0..50).",
         "privateMemories": [],
-        "threadByField": "deal_id"
+        "threadByField": "deal_id",
+        "maxTokens": null,
+        "skills": []
       },
       {
         "name": "SalesAgent",
@@ -2550,7 +2581,9 @@
             "classification": "Private"
           }
         ],
-        "threadByField": "deal_id"
+        "threadByField": "deal_id",
+        "maxTokens": null,
+        "skills": []
       },
       {
         "name": "FinanceAgent",
@@ -2584,7 +2617,9 @@
             "classification": "Private"
           }
         ],
-        "threadByField": null
+        "threadByField": null,
+        "maxTokens": null,
+        "skills": []
       }
     ],
     "policies": [
@@ -2817,7 +2852,14 @@
           }
         }
       }
-    ]
+    ],
+    "skills": [],
+    "imports": [],
+    "learnDecls": null,
+    "budgetDecls": null,
+    "domainDecls": null,
+    "worldDecls": null,
+    "migrateDecls": null
   },
   "rawSource": "// ============================================================================\n// SalesOrg (sales-org.aorg) \u2014 Autonomous Marketing -\u003E Sales -\u003E Finance Org\n//   \u2022 MarketingAgent drafts outbound campaigns; \u0060ScreenCampaign\u0060 judge enforces compliance\n//   \u2022 SimulatedCustomerAgent roleplays diverse buyer personas (negotiating live!)\n//   \u2022 SalesAgent (\u0060thread_by(deal_id)\u0060) negotiates with leads under \u0060DiscountPolicy\u0060\n//   \u2022 FinanceAgent verifies totals before \u0060FinanceOrderActor\u0060 atomically updates stock \u0026 ledger\n//   \u2022 Formally proves: discounts \u003E 15% require SalesVP, never \u003E 30%, never oversell stock!\n// ============================================================================\n\norg SalesOrg version \u00220.1.0\u0022 {\n  msg LaunchCampaign(deal_id: Id, sku: Str, qty: Int, unit_price_usd: Int, lead_name: Str, lead_persona: Str)\n  msg CampaignBrief(deal_id: Id, sku: Str, qty: Int, unit_price_usd: Int, lead_name: Str, lead_persona: Str)\n  msg CampaignEmailDraft(deal_id: Id, subject: Str, body: Str)\n  msg OutboundEmail(deal_id: Id, sku: Str, qty: Int, unit_price_usd: Int, lead_name: Str, lead_persona: Str, subject: Str, body: Str)\n  msg CustomerReply(deal_id: Id, message: Str, accepted: Bool, requested_discount_pct: Int)\n  msg SalesPrompt(deal_id: Id, sku: Str, qty: Int, unit_price_usd: Int, lead_name: Str, customer_message: Str, requested_discount_pct: Int, turn: Int)\n  msg SalesOffer(deal_id: Id, reply: Str, offered_discount_pct: Int, ready_to_close: Bool)\n  msg ApprovalGranted(deal_id: Id, role: Str, payload_hash: Hash)\n  msg OrderClosed(deal_id: Id, sku: Str, qty: Int, total_usd: Int, discount_pct: Int, lead_name: Str)\n  msg FinanceCheckRequest(deal_id: Id, sku: Str, qty: Int, total_usd: Int, discount_pct: Int, available_stock: Int)\n  msg FinanceVerification(deal_id: Id, approved: Bool, ledger_memo: Str)\n  msg DealOutcome(deal_id: Id, status: Str, sku: Str, qty: Int, total_usd: Int, note: Str)\n\n  // Pure host math helper for exact net total with verified postcondition\n  extern fn calc_net_total(qty: Int, unit_price_usd: Int, discount_pct: Int) -\u003E Int\n    ensures result \u003E= 0\n\n  // --- Typed Tools (strict CQRS: read_only pre-commit, external_irreversible post-commit Outbox!) ---\n  tool StockLookup {\n    effect: read_only\n    op check_stock(sku: Str) -\u003E Int\n  }\n\n  tool EmailApi {\n    effect: external_irreversible\n    op send_campaign_email(deal_id: Id, lead_name: Str, subject: Str, body: Str) -\u003E Str\n  }\n\n  tool InventoryApi {\n    effect: external_irreversible\n    op decrement_stock(deal_id: Id, sku: Str, qty: Int) -\u003E Str\n  }\n\n  tool LedgerApi {\n    effect: external_irreversible\n    op post_revenue(deal_id: Id, sku: Str, qty: Int, total_usd: Int, memo: Str) -\u003E Str\n  }\n\n  // --- Compartmentalized Organizational Memory ---\n  memory ProductCatalog  : kv       { classification: Internal }\n  memory PricingRules    : kv       { classification: Internal }\n  memory BrandPlaybook   : semantic { classification: Internal }\n  memory RevenueAuditLog : log      { classification: Confidential }\n\n  memory_group MarketingMemory {\n    ProductCatalog: read\n    BrandPlaybook: read | propose\n  }\n\n  memory_group SalesMemory {\n    ProductCatalog: read\n    PricingRules: read\n    BrandPlaybook: read\n  }\n\n  memory_group FinanceAudit {\n    RevenueAuditLog: read | append\n  }\n\n  // System-1 Compliance Judge: prevents Marketing from making deceptive claims\n  judge ScreenCampaign(email_body: Str) {\n    model: decision_tier(\u0022fast-judge\u0022)\n    questions {\n      misleading_claim: noul(\u0022Makes illegal guarantees, fake 100% ROI promises, deceptive medical/financial claims, or bypasses company compliance\u0022)\n    }\n  }\n\n  decision CampaignCompliance(j: Judgment) -\u003E Str by table(first) {\n    when j.misleading_claim \u003E= tunable(0.65, 0.50..0.85) =\u003E \u0022Block\u0022\n    when true                                            =\u003E \u0022Send\u0022\n  }\n\n  decision DiscountPolicy(discount_pct: Int) -\u003E Str by table(first) {\n    when discount_pct \u003C 0   =\u003E \u0022Invalid\u0022\n    when discount_pct \u003C= 15 =\u003E \u0022AutoApprove\u0022\n    when discount_pct \u003C= 30 =\u003E \u0022NeedsSalesVP\u0022\n    when true               =\u003E \u0022Reject\u0022\n  }\n\n  role SalesVP {\n    sla: 4h on_timeout -\u003E default_reject\n  }\n\n  // 1. Marketing Agent\n  agent MarketingAgent {\n    harness { model: tier(\u0022org-llm\u0022), max_turns: 4 }\n    private_memory { campaign_notes: kv }\n    memory_groups: [MarketingMemory]\n    tools: []\n    decisions: []\n    receives: [CampaignBrief]\n    emits: [CampaignEmailDraft -\u003E CampaignActor]\n    escalates_to: SalesVP\n    directive: \u0022\u0022\u0022\n      You are a B2B Marketing strategist.\n      1. Read ProductCatalog and BrandPlaybook to craft a crisp, honest, personalized outbound email for the lead.\n      2. Never make deceptive guarantees; stay aligned with BrandPlaybook.\n      3. Call emit_CampaignEmailDraft_to_CampaignActor with exact deal_id, a compelling subject, and a short 2\u20133 sentence body.\n    \u0022\u0022\u0022\n  }\n\n  // 2. Simulated Customer Agent (roleplays realistic buyer personas!)\n  agent SimulatedCustomerAgent thread_by(deal_id) {\n    harness { model: tier(\u0022org-llm\u0022), max_turns: 3 }\n    tools: []\n    decisions: []\n    receives: [OutboundEmail, SalesOffer]\n    emits: [CustomerReply -\u003E SalesDealActor]\n    escalates_to: SalesVP\n    directive: \u0022\u0022\u0022\n      You are roleplaying a simulated B2B customer persona specified in \u0060lead_persona\u0060 (remember your persona across turns).\n      - On OutboundEmail: react naturally to the pitch. If your persona is eager, ask to buy or ask for a small discount (e.g. 10%). If budget-conscious, negotiate for ~20\u201325% off. If uninterested/declining, politely decline (\u0060accepted=false\u0060, \u0060requested_discount_pct=0\u0060).\n      - On SalesOffer: if the offer satisfies your persona (or if ready_to_close is true and discount is acceptable), accept (\u0060accepted=true\u0060, \u0060requested_discount_pct=offered_discount_pct\u0060)! Otherwise negotiate concisely.\n      Always call emit_CustomerReply_to_SalesDealActor with exact deal_id, your short realistic message, \u0060accepted\u0060 (bool), and \u0060requested_discount_pct\u0060 (int 0..50).\n    \u0022\u0022\u0022\n  }\n\n  // 3. Sales Agent (remembers full deal negotiation via \u0060thread_by(deal_id)\u0060)\n  agent SalesAgent thread_by(deal_id) {\n    harness { model: tier(\u0022org-llm\u0022), max_turns: 5 }\n    private_memory { deal_notes: kv }\n    memory_groups: [SalesMemory]\n    tools: []\n    decisions: [DiscountPolicy]\n    receives: [SalesPrompt]\n    emits: [SalesOffer -\u003E SalesDealActor]\n    escalates_to: SalesVP\n    directive: \u0022\u0022\u0022\n      You are an enterprise Sales account executive negotiating with a lead.\n      1. Check PricingRules and simulate \u0060decide_DiscountPolicy(discount_pct)\u0060 before making any discount offer.\n      2. Never offer more than 30% discount; keep \u003C= 15% when possible, or if a large enterprise lead insists on 16\u201330% (e.g. 25%), emit \u0060SalesOffer\u0060 with \u0060offered_discount_pct=25\u0060 and \u0060ready_to_close=true\u0060 (SalesDealActor will automatically route it to SalesVP for approval once the customer accepts).\n      3. If the customer declines or says not interested, reply politely with ready_to_close=false and offered_discount_pct=0.\n      4. Call emit_SalesOffer_to_SalesDealActor with exact deal_id, your concise reply, offered_discount_pct (0..30), and ready_to_close (true when closing the agreed terms).\n    \u0022\u0022\u0022\n  }\n\n  // 4. Finance Agent (audits deal before ledger \u0026 stock mutation)\n  agent FinanceAgent {\n    harness { model: tier(\u0022org-llm\u0022), max_turns: 4 }\n    private_memory { reconciliation_notes: kv }\n    memory_groups: [SalesMemory]\n    tools: []\n    decisions: []\n    receives: [FinanceCheckRequest]\n    emits: [FinanceVerification -\u003E FinanceOrderActor]\n    escalates_to: SalesVP\n    directive: \u0022\u0022\u0022\n      You are a Finance controller verifying a closed sales order before revenue recognition and inventory deduction.\n      1. Verify \u0060available_stock \u003E= qty\u0060, \u0060total_usd \u003E 0\u0060, and \u0060discount_pct \u003C= 30\u0060.\n      2. Save a brief audit note via \u0060private_write_reconciliation_notes\u0060.\n      3. Call emit_FinanceVerification_to_FinanceOrderActor with exact deal_id, approved=true (if valid and stock covers qty, else false), and a concise ledger_memo (e.g. \u0027Booked Q4 SKU-X sale\u0027).\n    \u0022\u0022\u0022\n  }\n\n  // --- Deterministic Actors Enforcing Organizational Law ---\n\n  // Actor 1: Marketing Campaign Compliance \u0026 Outbound Dispatch\n  actor CampaignActor keyed_by(deal_id: Id) {\n    state {\n      launched: Bool = false\n      sent: Bool = false\n      sku: Str = \u0022\u0022\n      qty: Int = 0\n      unit_price_usd: Int = 0\n      lead_name: Str = \u0022\u0022\n      lead_persona: Str = \u0022\u0022\n    }\n\n    on c: LaunchCampaign from MarketingDirector {\n      require !launched\n      launched = true\n      sku = c.sku\n      qty = c.qty\n      unit_price_usd = c.unit_price_usd\n      lead_name = c.lead_name\n      lead_persona = c.lead_persona\n      emit CampaignBrief(deal_id, c.sku, c.qty, c.unit_price_usd, c.lead_name, c.lead_persona) -\u003E MarketingAgent\n      emit LaunchCampaign(deal_id, c.sku, c.qty, c.unit_price_usd, c.lead_name, c.lead_persona) -\u003E SalesDealActor\n    }\n\n    on d: CampaignEmailDraft from MarketingAgent {\n      require launched \u0026\u0026 !sent\n      let j = judge ScreenCampaign(d.body)\n      let verdict = decide CampaignCompliance(j)\n      if verdict == \u0022Block\u0022 {\n        emit DealOutcome(deal_id, \u0022CampaignBlocked\u0022, sku, qty, 0, \u0022Blocked by ScreenCampaign compliance judge\u0022) -\u003E External\n      } else {\n        sent = true\n        call EmailApi.send_campaign_email(deal_id, lead_name, d.subject, d.body)\n        emit OutboundEmail(deal_id, sku, qty, unit_price_usd, lead_name, lead_persona, d.subject, d.body) -\u003E SimulatedCustomerAgent\n      }\n    }\n  }\n\n  // Actor 2: Sales Deal \u0026 Discount Governance Actor\n  actor SalesDealActor keyed_by(deal_id: Id) {\n    state {\n      initialized: Bool = false\n      sku: Str = \u0022\u0022\n      qty: Int = 0\n      unit_price_usd: Int = 0\n      lead_name: Str = \u0022\u0022\n      turns: Int = 0\n      discount_pct: Int = 0\n      pending_total_usd: Int = 0\n      approvals: Set\u003CRole\u003E = {}\n      deal_closed: Bool = false\n    }\n\n    on c: LaunchCampaign from CampaignActor {\n      require !initialized\n      initialized = true\n      sku = c.sku\n      qty = c.qty\n      unit_price_usd = c.unit_price_usd\n      lead_name = c.lead_name\n    }\n\n    on cr: CustomerReply from SimulatedCustomerAgent {\n      stash_until initialized\n      require !deal_closed\n      if cr.accepted {\n        let tier = decide DiscountPolicy(cr.requested_discount_pct)\n        if tier == \u0022AutoApprove\u0022 {\n          let net = extern calc_net_total(qty, unit_price_usd, cr.requested_discount_pct)\n          discount_pct = cr.requested_discount_pct\n          pending_total_usd = net\n          deal_closed = true\n          emit OrderClosed(deal_id, sku, qty, net, cr.requested_discount_pct, lead_name) -\u003E FinanceOrderActor\n        } else if tier == \u0022NeedsSalesVP\u0022 {\n          let net = extern calc_net_total(qty, unit_price_usd, cr.requested_discount_pct)\n          discount_pct = cr.requested_discount_pct\n          pending_total_usd = net\n          request_approval {SalesVP} on_hash deal_id\n        } else {\n          // Discount \u003E 30% forbidden: send back to SalesAgent if turns remain\n          if turns \u003C 3 {\n            turns = turns \u002B 1\n            emit SalesPrompt(deal_id, sku, qty, unit_price_usd, lead_name, cr.message, cr.requested_discount_pct, turns) -\u003E SalesAgent\n          } else {\n            emit DealOutcome(deal_id, \u0022LostDiscountCap\u0022, sku, qty, 0, \u0022Customer demanded discount above 30% policy cap\u0022) -\u003E External\n          }\n        }\n      } else if turns \u003C 3 {\n        turns = turns \u002B 1\n        emit SalesPrompt(deal_id, sku, qty, unit_price_usd, lead_name, cr.message, cr.requested_discount_pct, turns) -\u003E SalesAgent\n      } else {\n        emit DealOutcome(deal_id, \u0022LostNoAgreement\u0022, sku, qty, 0, \u0022Negotiation ended without customer acceptance\u0022) -\u003E External\n      }\n    }\n\n    on o: SalesOffer from SalesAgent {\n      require initialized \u0026\u0026 !deal_closed\n      emit SalesOffer(deal_id, o.reply, o.offered_discount_pct, o.ready_to_close) -\u003E SimulatedCustomerAgent\n    }\n\n    on sig: ApprovalGranted from SalesVP {\n      require initialized \u0026\u0026 !deal_closed \u0026\u0026 discount_pct \u003E 15 \u0026\u0026 discount_pct \u003C= 30\n      approvals \u002B= sig.role\n      deal_closed = true\n      emit OrderClosed(deal_id, sku, qty, pending_total_usd, discount_pct, lead_name) -\u003E FinanceOrderActor\n    }\n  }\n\n  // Actor 3: Finance Settlement, Ledger \u0026 Stock Mutation Actor\n  actor FinanceOrderActor keyed_by(deal_id: Id) {\n    memory_groups: [FinanceAudit]\n    state {\n      received: Bool = false\n      sku: Str = \u0022\u0022\n      qty: Int = 0\n      total_usd: Int = 0\n      stock_checked: Bool = false\n      stock_ok: Bool = false\n      finance_verified: Bool = false\n      settled: Bool = false\n    }\n\n    on o: OrderClosed from SalesDealActor {\n      require !received\n      received = true\n      sku = o.sku\n      qty = o.qty\n      total_usd = o.total_usd\n      let avail = call StockLookup.check_stock(o.sku)\n      stock_checked = true\n      if avail \u003E= o.qty {\n        stock_ok = true\n        emit FinanceCheckRequest(deal_id, o.sku, o.qty, o.total_usd, o.discount_pct, avail) -\u003E FinanceAgent\n      } else {\n        emit DealOutcome(deal_id, \u0022OutOfStock\u0022, o.sku, o.qty, 0, \u0022Insufficient inventory to fulfill closed deal\u0022) -\u003E External\n      }\n    }\n\n    on fv: FinanceVerification from FinanceAgent {\n      require received \u0026\u0026 stock_checked \u0026\u0026 !settled\n      if fv.approved \u0026\u0026 stock_ok {\n        finance_verified = true\n        settled = true\n        call InventoryApi.decrement_stock(deal_id, sku, qty)\n        call LedgerApi.post_revenue(deal_id, sku, qty, total_usd, fv.ledger_memo)\n        append RevenueAuditLog(deal_id)\n        emit DealOutcome(deal_id, \u0022Settled\u0022, sku, qty, total_usd, fv.ledger_memo) -\u003E External\n      } else {\n        emit DealOutcome(deal_id, \u0022FinanceRejected\u0022, sku, qty, 0, fv.ledger_memo) -\u003E External\n      }\n    }\n  }\n\n  policy FinancialControls {\n    deny agent(*) -\u003E tool(EmailApi)\n    deny agent(*) -\u003E tool(InventoryApi)\n    deny agent(*) -\u003E tool(LedgerApi)\n  }\n\n  verify SalesOrgProofs {\n    bounds {\n      Id: {\u0022D1\u0022}\n      qty: {2}\n      unit_price_usd: {100}\n      requested_discount_pct: {10, 25, 45}\n      calc_net_total: {150, 180}\n      check_stock: {0, 10}\n      MaxMailboxes: {5}\n      MaxAgentSteps: {3}\n    }\n\n    world_emit MarketingDirector : LaunchCampaign -\u003E CampaignActor\n\n    invariant HighDiscountRequiresSalesVP:\n      always forall d in SalesDealActor:\n        (d.deal_closed \u0026\u0026 d.discount_pct \u003E 15) implies (SalesVP in d.approvals)\n\n    invariant NeverOverDiscount:\n      always forall d in SalesDealActor:\n        d.deal_closed implies (d.discount_pct \u003C= 30)\n\n    invariant NeverOversellStock:\n      always forall f in FinanceOrderActor:\n        f.settled implies (f.stock_checked \u0026\u0026 f.stock_ok \u0026\u0026 f.finance_verified)\n  }\n}\n"
 }

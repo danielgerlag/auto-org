@@ -9,6 +9,16 @@ A 5-department autonomous SaaS company in a single formally verified `.aorg` spe
 - **Growth Marketing (`MarketingAgent` + `CampaignGateActor`)**: Only receives `FeatureShipped` after Engineering deploys. Has zero access to `CustomerPiiStore`. Screens launch copy with `ScreenLaunchCopy` and requests budget from Finance before launching ads.
 - **Finance & Treasury (`FinanceTreasuryActor`)**: Single source of truth for cash balance and approval thresholds. Auto-approves refunds up to `$100` and ad campaigns up to `$500`; pauses for `Founder` approval above those caps and never exceeds available treasury balance.
 
+## Live demos
+
+**Feature request → Engineering → `TechLead` hash-pinned sign-off → Marketing launch:**
+
+![MicroSaaSCompany feature request to launch demo](../../docs/public/demos/microsaas-demo-1.gif)
+
+**Enterprise $250 refund → `FinanceTreasuryActor` → `Founder` approval gate:**
+
+![MicroSaaSCompany enterprise refund Founder gate demo](../../docs/public/demos/microsaas-demo-2.gif)
+
 ## Proved company laws
 
 Verified offline via static taint analysis, Z3 SMT, built-in BFS, and external TLA+ TLC:

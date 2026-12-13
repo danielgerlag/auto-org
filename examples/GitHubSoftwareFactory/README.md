@@ -7,6 +7,16 @@ Connects an `auto-org` organization to a **real GitHub repository** (`--repo own
 3. **Cross-Vendor Adversarial Review (`ReviewerAgent` on `DeepSeek-V4-Flash`)**: Audits `git diff` with **read-only** `GitWorkspace(read_file, git_diff, compute_diff_hash)` permissions.
 4. **Formally Verified PR Gate**: `policy { deny agent(*) -> tool(GitHubApi) }` blocks every agent from touching GitHub. Only `PRGateActor` can push a branch and open a PR—and only after `tests_ok && review_ok` on the **exact same `diff_hash`**.
 
+## Live Demos
+
+**End-to-end feature issue to verified PR (2× speed):**
+
+![GitHubSoftwareFactory live feature issue to PR demo](../../docs/public/demos/github-factory-demo-1.gif)
+
+**Prompt-injection issue blocked pre-LLM (`triage:blocked`):**
+
+![GitHubSoftwareFactory prompt-injection blocked pre-LLM demo](../../docs/public/demos/github-factory-demo-2.gif)
+
 ---
 
 ## How `.aorg` Tools Map to MAF (`.NET`) and LangGraph (`Python`)

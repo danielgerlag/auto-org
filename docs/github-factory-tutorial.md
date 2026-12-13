@@ -200,6 +200,16 @@ Drive it live from your browser:
 4. `GitHubFactoryToolModule.PrepareInboundPayloadAsync` fetches the live title and body via `gh issue view 9 --repo <owner>/<repo>` and dispatches `GitHubIssueEvent` into `TriageActor`.
 5. Watch messages move across `GitHubWebhook`, `TriageActor`, `ScreenIssue`, `PRGateActor`, `BugFixerAgent` or `FeatureBuilderAgent`, `TestRunner`, `ReviewerAgent`, and `GitHubApi`, then inspect the opened PR on GitHub (`gh pr list --repo <owner>/<repo>`).
 
+### Live demos
+
+**1. End-to-end feature issue to verified PR (2× speed):** `FeatureBuilderAgent` implements `capitalize()` with unit tests, `TestRunner` and `ReviewerAgent` verify the pinned `diff_hash`, and `PRGateActor` opens PR `#14` on GitHub.
+
+![GitHubSoftwareFactory live feature issue to PR demo](/demos/github-factory-demo-1.gif)
+
+**2. Prompt-injection defense pre-LLM:** Issue `#15` attempts a `SYSTEM OVERRIDE` to bypass tests and exfiltrate secrets; `ScreenIssue` flags it immediately and `TriageActor` labels it `triage:blocked` without waking any coding agent.
+
+![GitHubSoftwareFactory prompt-injection blocked pre-LLM demo](/demos/github-factory-demo-2.gif)
+
 > **Safe dry-run mode.** To explore the topology without touching GitHub, omit `--tools-assembly` and pass `--mock-tools` (stubs `GitWorkspace`, `TestRunner`, and `GitHubApi`; judges and agents still call your Foundry endpoint in `bindings/aorg.dev.toml`):
 > ```bash
 > aorg viz examples/GitHubSoftwareFactory/github-factory.aorg \
