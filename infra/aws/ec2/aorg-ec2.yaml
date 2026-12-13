@@ -123,12 +123,16 @@ Parameters:
     NoEcho: true
     Default: ''
     Description: >
-      AZURE_CLIENT_SECRET written to /opt/aorg/.env (mode 600) on the quick-start path.
-      Avoid quote characters. The ECS stack stores this in Secrets Manager instead.
+      AZURE_CLIENT_SECRET. Stored in Secrets Manager as <stack>/azure-client-secret when set.
+      User data only names that secret. The instance reads it at init into /opt/aorg/.env (mode 600).
 
 Conditions:
   UseBedrock: !Equals [!Ref ModelProvider, bedrock]
   HasOrgBucket: !Not [!Equals [!Ref OrgBucketName, '']]
+  FoundryProvider: !Equals [!Ref ModelProvider, foundry]
+  InjectAzureSecret: !And
+    - !Condition FoundryProvider
+    - !Not [!Equals [!Ref AzureClientSecret, '']]
 
 Resources:
   Vpc:
@@ -245,6 +249,27 @@ Resources:
                   Action: s3:GetObject
                   Resource: !Sub 'arn:aws:s3:::${OrgBucketName}/*'
           - !Ref AWS::NoValue
+        - !If
+          - InjectAzureSecret
+          - PolicyName: read-azure-client-secret
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Sid: ReadAzureClientSecret
+                  Effect: Allow
+                  Action: secretsmanager:GetSecretValue
+                  Resource: !Ref AzureClientSecretResource
+          - !Ref AWS::NoValue
+      Tags:
+        - Key: project
+          Value: !Ref ProjectTag
+  AzureClientSecretResource:
+    Type: AWS::SecretsManager::Secret
+    Condition: InjectAzureSecret
+    Properties:
+      Name: !Sub '${AWS::StackName}/azure-client-secret'
+      Description: AZURE_CLIENT_SECRET for the EC2 quick start. Not written into user data.
+      SecretString: !Ref AzureClientSecret
       Tags:
         - Key: project
           Value: !Ref ProjectTag
@@ -355,8 +380,9 @@ Resources:
                   printf 'FOUNDRY_ENDPOINT=%s\n' '${FoundryEndpoint}'
                   printf 'AZURE_TENANT_ID=%s\n' '${AzureTenantId}'
                   printf 'AZURE_CLIENT_ID=%s\n' '${AzureClientId}'
-                  if [ -s /opt/aorg/.azure-client-secret ]; then
-                    printf 'AZURE_CLIENT_SECRET=%s\n' "$(cat /opt/aorg/.azure-client-secret)"
+                  secret="$(aws secretsmanager get-secret-value --secret-id '${AWS::StackName}/azure-client-secret' --query SecretString --output text 2>/dev/null || true)"
+                  if [ -n "$secret" ] && [ "$secret" != "None" ]; then
+                    printf 'AZURE_CLIENT_SECRET=%s\n' "$secret"
                   fi
                 } > /opt/aorg/.env
                 chmod 600 /opt/aorg/.env
@@ -364,6 +390,7 @@ Resources:
               cwd: /opt/aorg
               command: !Sub |
                 set -euo pipefail
+                umask 022
                 if [ "${OrgSource}" != "url" ]; then
                   exit 0
                 fi
@@ -507,6 +534,7 @@ Resources:
                   pgdata: {}
                 EOF
                 fi
+                chmod -R a+rX /opt/aorg/config /opt/aorg/compose.yaml
             03_up:
               cwd: /opt/aorg
               command: !Sub |
@@ -522,7 +550,8 @@ Resources:
                 }
                 login_ecr '${ImageUri}'
                 login_ecr '${ToolSinkImageUri}'
-                docker compose up -d
+                docker compose up -d --no-recreate
+                docker compose up -d --force-recreate --no-deps aorg-server
     Properties:
       ImageId: !Ref LatestAmi
       InstanceType: !Ref InstanceType
@@ -552,11 +581,6 @@ Resources:
           dnf install -y docker aws-cfn-bootstrap
           systemctl enable --now docker
           mkdir -p /usr/local/lib/docker/cli-plugins /etc/cfn/hooks.d /opt/aorg
-          if [ -n '${AzureClientSecret}' ]; then
-            umask 077
-            printf '%s\n' '${AzureClientSecret}' > /opt/aorg/.azure-client-secret
-            chmod 600 /opt/aorg/.azure-client-secret
-          fi
           curl -fsSL "https://github.com/docker/compose/releases/download/${ComposeVersion}/docker-compose-linux-x86_64" -o /usr/local/lib/docker/cli-plugins/docker-compose
           chmod +x /usr/local/lib/docker/cli-plugins/docker-compose
           cat > /etc/systemd/system/cfn-hup.service <<'EOF'

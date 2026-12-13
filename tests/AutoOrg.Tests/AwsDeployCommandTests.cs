@@ -173,7 +173,11 @@ public class AwsDeployCommandTests
     public void Names_BucketKeyAndTemplateLimit()
     {
         Assert.Equal("auto-org-deploy-123456789012-us-west-2", AwsDeploy.DefaultBucket("123456789012", "us-west-2"));
-        Assert.Equal("auto-org/org.orgir.json", AwsDeploy.OrgObjectKey("auto-org"));
+        Assert.Equal("auto-org/org-" + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData([1, 2, 3])).ToLowerInvariant() + ".orgir.json", AwsDeploy.OrgObjectKey("auto-org", [1, 2, 3]));
+        Assert.NotEqual(AwsDeploy.OrgObjectKey("auto-org", [1]), AwsDeploy.OrgObjectKey("auto-org", [2]));
+        Assert.Equal("prod", AwsDeploy.RegionProfileName(null, "prod"));
+        Assert.Equal("dev", AwsDeploy.RegionProfileName("dev", "prod"));
+        Assert.Equal("default", AwsDeploy.RegionProfileName(null, " "));
         Assert.Equal(
             ["auto-org/db", "auto-org/admin-api-key", "auto-org/cluster-secret", "auto-org/azure-client-secret"],
             AwsDeploy.SecretIds("auto-org"));
@@ -245,7 +249,7 @@ public class AwsDeployCommandTests
 
         Assert.Equal(0, code);
         var upload = Assert.Single(cloud.Uploads);
-        Assert.Equal("auto-org/org.orgir.json", upload.Key);
+        Assert.Equal(AwsDeploy.OrgObjectKey("auto-org", upload.Body), upload.Key);
         var json = System.Text.Encoding.UTF8.GetString(upload.Body);
         Assert.Contains("Level01ExpenseCheck", json);
         Assert.True(cloud.Executed);
@@ -291,6 +295,33 @@ public class AwsDeployCommandTests
         Assert.Contains("dry-run: stack was not deleted.", stdout.ToString());
     }
 
+    [Fact]
+    public async Task Execute_DryRun_RejectsAnOversizedTemplateBeforeAnyChangeSet()
+    {
+        var path = Path.Combine(Path.GetTempPath(), $"aorg-big-{Guid.NewGuid():N}.yaml");
+        await File.WriteAllTextAsync(path, new string('a', AwsDeploy.TemplateBodyLimit + 1));
+        try
+        {
+            var cloud = new FakeCloud();
+            var stderr = new StringWriter();
+            var code = await AwsDeployRunner.ExecuteAsync(
+                SampleOptions() with { DryRun = true, Template = path },
+                "us-west-2",
+                cloud,
+                new StringWriter(),
+                stderr,
+                CancellationToken.None);
+
+            Assert.Equal(1, code);
+            Assert.Contains("51200", stderr.ToString());
+            Assert.Equal(0, cloud.ApplyCalls);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
     private static AwsDeployOptions SampleOptions() => new(
         Destroy: false,
         DryRun: false,
@@ -327,6 +358,7 @@ public class AwsDeployCommandTests
     private sealed class FakeCloud : IAwsCloud
     {
         public List<(string Bucket, string Key, byte[] Body)> Uploads { get; } = [];
+        public int ApplyCalls { get; private set; }
         public bool Executed { get; private set; }
         public bool Deleted { get; private set; }
         public IReadOnlyList<string> DeletedSecrets { get; private set; } = [];
@@ -344,6 +376,7 @@ public class AwsDeployCommandTests
 
         public Task<AwsPreview> ApplyAsync(AwsStackRequest request, bool execute, CancellationToken ct)
         {
+            ApplyCalls++;
             Executed = execute;
             return Task.FromResult(new AwsPreview([new AwsChange("Add", "AWS::EC2::VPC", "Vpc")], null));
         }

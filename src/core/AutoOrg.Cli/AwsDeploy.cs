@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Security.Cryptography;
 using System.Text;
 
 namespace AutoOrg.Cli;
@@ -64,7 +65,20 @@ public static class AwsDeploy
         return name;
     }
 
-    public static string OrgObjectKey(string stack) => $"{stack}/org.orgir.json";
+    public static string OrgObjectKey(string stack, byte[] body)
+    {
+        var hash = Convert.ToHexString(SHA256.HashData(body)).ToLowerInvariant();
+        return $"{stack}/org-{hash}.orgir.json";
+    }
+
+    public static string RegionProfileName(string? profileFlag, string? awsProfile)
+    {
+        if (!string.IsNullOrWhiteSpace(profileFlag))
+            return profileFlag.Trim();
+        if (!string.IsNullOrWhiteSpace(awsProfile))
+            return awsProfile.Trim();
+        return "default";
+    }
 
     public static string TemplateObjectKey(string stack) => $"{stack}/aorg-ecs.yaml";
 

@@ -59,7 +59,7 @@ public static class AwsDeployRunner
                     options.Region,
                     Environment.GetEnvironmentVariable("AWS_REGION"),
                     Environment.GetEnvironmentVariable("AWS_DEFAULT_REGION"),
-                    ReadProfileRegion(options.Profile));
+                    ReadProfileRegion(options.Profile, Environment.GetEnvironmentVariable("AWS_PROFILE")));
                 if (region is null)
                 {
                     stderr.WriteLine("error: Set --region or AWS_REGION.");
@@ -105,7 +105,7 @@ public static class AwsDeployRunner
         if (orgBytes is not null)
         {
             bucket ??= AwsDeploy.DefaultBucket(await cloud.GetAccountIdAsync(ct).ConfigureAwait(false), region);
-            orgUrl = $"s3://{bucket}/{AwsDeploy.OrgObjectKey(options.StackName)}";
+            orgUrl = $"s3://{bucket}/{AwsDeploy.OrgObjectKey(options.StackName, orgBytes)}";
         }
 
         var templateUrl = template.Url;
@@ -113,14 +113,16 @@ public static class AwsDeployRunner
         var templateLabel = template.Label;
         if (templateBody is not null && AwsDeploy.NeedsTemplateUpload(templateBody))
         {
+            if (options.DryRun)
+            {
+                stderr.WriteLine("error: This template is larger than 51200 bytes. --dry-run does not upload it, so it cannot preview a change set from an S3 URL that does not exist yet. Omit --dry-run, or pass --template with an https URL.");
+                return 1;
+            }
             bucket ??= AwsDeploy.DefaultBucket(await cloud.GetAccountIdAsync(ct).ConfigureAwait(false), region);
             var key = AwsDeploy.TemplateObjectKey(options.StackName);
             templateLabel = $"{template.Label}; body is {Encoding.UTF8.GetByteCount(templateBody)} bytes and will be uploaded to s3://{bucket}/{key}";
-            if (!options.DryRun)
-            {
-                await cloud.EnsureBucketAsync(bucket, ct).ConfigureAwait(false);
-                await cloud.UploadAsync(bucket, key, Encoding.UTF8.GetBytes(templateBody), "text/yaml", ct).ConfigureAwait(false);
-            }
+            await cloud.EnsureBucketAsync(bucket, ct).ConfigureAwait(false);
+            await cloud.UploadAsync(bucket, key, Encoding.UTF8.GetBytes(templateBody), "text/yaml", ct).ConfigureAwait(false);
             templateUrl = AwsDeploy.PublicObjectUrl(bucket, region, key);
             templateBody = null;
         }
@@ -130,7 +132,7 @@ public static class AwsDeployRunner
             await cloud.EnsureBucketAsync(bucket!, ct).ConfigureAwait(false);
             await cloud.UploadAsync(
                 bucket!,
-                AwsDeploy.OrgObjectKey(options.StackName),
+                AwsDeploy.OrgObjectKey(options.StackName, orgBytes),
                 orgBytes,
                 "application/json",
                 ct).ConfigureAwait(false);
@@ -237,12 +239,12 @@ public static class AwsDeployRunner
         AzureClientSecret = options.AzureClientSecret ?? Environment.GetEnvironmentVariable("AZURE_CLIENT_SECRET")
     };
 
-    internal static string? ReadProfileRegion(string? profile)
+    internal static string? ReadProfileRegion(string? profile, string? awsProfile = null)
     {
         try
         {
             var chain = new CredentialProfileStoreChain();
-            var name = string.IsNullOrWhiteSpace(profile) ? "default" : profile;
+            var name = AwsDeploy.RegionProfileName(profile, awsProfile);
             if (chain.TryGetProfile(name, out var stored) && !string.IsNullOrWhiteSpace(stored.Region?.SystemName))
                 return stored.Region.SystemName;
         }
