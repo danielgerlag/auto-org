@@ -7,7 +7,7 @@ description: Build, verify, curate, optimize, shadow-test, and promote a self-tu
 
 This tutorial walks through `examples/SelfTuningFraudDesk/`, a complete autonomous card-transaction triage desk that adapts its risk threshold and playbook without breaking its formal safety guarantees. It runs completely offline in both `.NET 10` (MAF) and `Python 3.12` (LangGraph) with zero cloud credentials required.
 
-By the end of this walkthrough, you will have run every stage of the Phase 2 (v1.2) lifecycle:
+By the end of this walkthrough, you will have run every stage of the bounded self-learning lifecycle:
 
 1. Verify a `.aorg` spec with a hard regulatory invariant and a continuous `tunable(default, min..max)` threshold.
 2. Run baseline traffic to record `flight.jsonl` and stage analyst playbook updates into quarantine.
@@ -71,7 +71,7 @@ Expected output:
 
 `bindings/aorg.dev.toml` starts with a permissive baseline threshold (`"FraudRoute#0" = 0.85`), persists `FraudPlaybook` to `data/fraud-playbook.json`, and turns on `replay_log = "../data/flight.jsonl"`.
 
-Run the `.NET` app (or substitute the Python runner `src/langgraph/.venv/bin/python examples/SelfTuningFraudDesk/langgraph/app.py`):
+Run the `.NET` app (or run the Python equivalent with `python examples/SelfTuningFraudDesk/langgraph/app.py` after `pip install --pre autoorg-langgraph` or activating `src/langgraph/.venv`):
 
 ```bash
 dotnet run --project examples/SelfTuningFraudDesk/maf/SelfTuningFraudDesk.csproj
@@ -184,7 +184,7 @@ dotnet run --project examples/SelfTuningFraudDesk/maf/SelfTuningFraudDesk.csproj
   --bindings examples/SelfTuningFraudDesk/bindings/aorg.shadow.toml
 
 # Or Python LangGraph (same bundle, same shadow-diff.jsonl schema)
-src/langgraph/.venv/bin/python examples/SelfTuningFraudDesk/langgraph/app.py \
+python examples/SelfTuningFraudDesk/langgraph/app.py \
   --bindings examples/SelfTuningFraudDesk/bindings/aorg.shadow.toml
 ```
 

@@ -56,7 +56,7 @@ Single-character delimiters and operators: `{`, `}`, `(`, `)`, `[`, `]`, `,`, `:
 
 `.aorg` uses a recursive-descent parser where some words are strictly reserved in expression or top-level positions, while section/field keywords are contextual inside their parent block. Avoid using any word below as a user-defined identifier (`org`, `actor`, `msg`, field, or variable name) so specs stay unambiguous and highlight cleanly in VS Code.
 
-### Top-level declaration keywords (21)
+### Top-level declaration keywords (23)
 
 | Keyword | Introduces | Reference |
 | :--- | :--- | :--- |

@@ -66,7 +66,7 @@ path = "../data/private/TriageAgent-notes.json"
 dotnet run --project examples/MemoryCompartments/maf
 
 # LangGraph (Python 3.12)
-src/langgraph/.venv/bin/python examples/MemoryCompartments/langgraph/app.py
+python examples/MemoryCompartments/langgraph/app.py
 
 # Interactive topology visualizer via `aorg viz` (http://127.0.0.1:5182)
 aorg viz examples/MemoryCompartments/memory-demo.aorg \

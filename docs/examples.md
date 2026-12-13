@@ -1,22 +1,22 @@
 ---
 title: Progressive Examples
-description: Learn auto-org step by step from a 40-line deterministic actor to a multi-model autonomous software factory.
+description: Learn auto-org step by step from a 45-line zero-LLM actor to 12 dual-runtime apps.
 ---
 
 # Progressive examples and live apps
 
 ## Part 1: 6-level learning curve (`examples/learning-curve/`)
 
-Each spec adds 1 or 2 new `.aorg` concepts on top of the previous level and runs right away with `aorg verify`, `aorg run`, and `aorg viz`.
+Each spec adds 1 or 2 new `.aorg` concepts on top of the previous level. Every level verifies offline with `aorg verify`; Levels 01, 02, and 05 also run and visualize completely offline with zero LLM credentials.
 
-| Level | Spec | New concepts introduced | Try it |
-| :---: | :--- | :--- | :--- |
-| 01 | `examples/learning-curve/01-hello-actor.aorg` | `enum`, `msg`, `decision by table(unique)`, deterministic `actor`, safety `invariant` (zero LLMs) | `aorg verify examples/learning-curve/01-hello-actor.aorg` |
-| 02 | `examples/learning-curve/02-human-gate.aorg` | Human `role` and `sla on_timeout`, `request_approval`, `ApprovalGranted`, `tool(external_irreversible)` post-commit outbox | `aorg verify examples/learning-curve/02-human-gate.aorg` |
-| 03 | `examples/learning-curve/03-add-an-agent.aorg` | Generative `agent` harness, `memory` and `memory_group` (`read \| propose` quarantine), `policy` firewall, demonic-agent proof | `aorg verify examples/learning-curve/03-add-an-agent.aorg` |
-| 04 | `examples/learning-curve/04-system1-judge.aorg` | System-1 `judge` (`noul` and `choice`), `tunable(default, min..max)` continuous interval proofs, zero-LLM prompt-injection drop | `aorg verify examples/learning-curve/04-system1-judge.aorg` |
-| 05 | `examples/learning-curve/05-concurrency-and-extern.aorg` | Parallel actor fan-out, `stash_until`, `extern fn ... ensures` postcondition rollback, `temporal` liveness proof | `aorg verify examples/learning-curve/05-concurrency-and-extern.aorg` |
-| 06 | `examples/learning-curve/06-multi-agent-decisions.aorg` | `by utility` scoring, `table(collect)`, `by protocol(daci)` multi-role quorum, `Restricted` memory taint wall | `aorg verify examples/learning-curve/06-multi-agent-decisions.aorg` |
+| Level | Spec | Mode (`run` / `viz`) | New concepts introduced | Try it |
+| :---: | :--- | :---: | :--- | :--- |
+| 01 | `examples/learning-curve/01-hello-actor.aorg` | Offline | `enum`, `msg`, `decision by table(unique)`, deterministic `actor`, safety `invariant` (zero LLMs) | `aorg verify examples/learning-curve/01-hello-actor.aorg` |
+| 02 | `examples/learning-curve/02-human-gate.aorg` | Offline | Human `role` and `sla on_timeout`, `request_approval`, `ApprovalGranted`, `tool(external_irreversible)` post-commit outbox | `aorg viz examples/learning-curve/02-human-gate.aorg --mock-tools` |
+| 03 | `examples/learning-curve/03-add-an-agent.aorg` | Foundry | Generative `agent` harness, `memory` and `memory_group` (`read \| propose` quarantine), `policy` firewall, adversarial-agent check | `aorg verify examples/learning-curve/03-add-an-agent.aorg` |
+| 04 | `examples/learning-curve/04-system1-judge.aorg` | Foundry | Fast non-generative `judge` (`noul` and `choice`), `tunable(default, min..max)` continuous interval proofs, pre-LLM prompt-injection drop | `aorg verify examples/learning-curve/04-system1-judge.aorg` |
+| 05 | `examples/learning-curve/05-concurrency-and-extern.aorg` | Offline | Parallel actor fan-out, `stash_until`, `extern fn ... ensures` postcondition rollback, `temporal` liveness check | `aorg run examples/learning-curve/05-concurrency-and-extern.aorg --mock-tools` |
+| 06 | `examples/learning-curve/06-multi-agent-decisions.aorg` | Foundry | `by utility` scoring, `table(collect)`, `by protocol(daci)` multi-role quorum, `Restricted` memory taint wall | `aorg verify examples/learning-curve/06-multi-agent-decisions.aorg` |
 
 ---
 
@@ -31,29 +31,29 @@ decision CheckLimit(amount_usd: Int) -> Verdict by table(unique) {
   when amount_usd <= 0 || amount_usd > 50 => Deny
 }
 ```
-> **Try breaking it.** Change `<= 50` to `< 50` on row 1 and run `aorg verify`. `DecisionIntervalProver` catches the uncovered gap at `amount_usd=50`.
+> **Try breaking it.** Change `<= 50` to `< 50` on row 1 and run `aorg verify`. The SMT decision prover catches the uncovered gap at `amount_usd = 50`.
 
 ---
 
 ### Level 02: Human role gate and irreversible tool outbox (`02-human-gate.aorg`)
-Adds a money transfer (`effect: external_irreversible`) and a human `FinanceLead` role for claims over `$50`. `OrgStepKernel` commits actor state first, then flushes `PayoutApi.transfer` from the durable outbox with a deterministic `IdempotencyKey`.
+Adds a money transfer (`effect: external_irreversible`) and a human `FinanceLead` role for claims over `$50`. The runtime step kernel commits actor state first, then flushes `PayoutApi.transfer` from the durable outbox with a deterministic `IdempotencyKey`.
 
 ```aorg
 role FinanceLead { sla: 8h on_timeout -> default_reject }
 ```
-> **Try breaking it.** Change `call PayoutApi.transfer(...)` to `let r = call PayoutApi.transfer(...)`. `StaticAnalyzer` blocks it (`AORG012`) because irreversible side effects cannot run pre-commit.
+> **Try breaking it.** Change `call PayoutApi.transfer(...)` to `let r = call PayoutApi.transfer(...)`. Static analysis blocks it (`AORG012`) because irreversible side effects cannot run before state commits.
 
 ---
 
 ### Level 03: Capability-jailed AI agent and quarantined memory (`03-add-an-agent.aorg`)
 Real receipts are messy text, so this level adds `ReceiptAnalystAgent`. `policy PayoutControls { deny agent(*) -> tool(PayoutApi) }` keeps the agent away from payouts, and `VendorPatterns: read | propose` holds learned patterns in quarantine until reviewed.
 
-Even though the verifier assumes `ReceiptAnalystAgent` is 100% prompt-injected (demonic non-determinism), `Over50StillRequiresFinanceLead` still holds mathematically.
+Even though the verifier assumes `ReceiptAnalystAgent` can emit any valid message allowed by its schema (as if prompt-injected), `Over50StillRequiresFinanceLead` still holds.
 
 ---
 
-### Level 04: System-1 neural judge and tunable thresholds (`04-system1-judge.aorg`)
-Puts a fast (~120 ms, zero-text-output) `ScreenReceipt` `judge` in front of the generative agent to drop spam and prompt injections cheaply. Using `tunable(0.65, 0.50..0.85)` lets `aorg.prod.toml` or offline tuning adjust sensitivity without breaking formal proofs.
+### Level 04: Fast pre-LLM judge and tunable thresholds (`04-system1-judge.aorg`)
+Puts a fast (~120 ms, zero-text-output) `ScreenReceipt` `judge` in front of the generative agent to drop spam and prompt injections cheaply. Using `tunable(0.65, 0.50..0.85)` lets `aorg.prod.toml` or offline tuning adjust sensitivity without breaking verification.
 
 ---
 
@@ -69,34 +69,48 @@ Combines all three `decision` forms (`ScoreDeal` `by utility`, `RequiredRoles` `
 
 ---
 
-## Part 2: 10 dual-runtime live apps (MAF `.NET 10` and LangGraph `Python 3.12`)
-Every runnable example ships side-by-side Microsoft Agent Framework (`.NET 10`) and LangGraph (`Python 3.12`) implementations sharing the same `.aorg` spec, verified Plane 1 `OrgBundle`, and `bindings/aorg.dev.toml`:
+## Part 2: 12 dual-runtime apps (`.NET 10` MAF and `Python 3.12` LangGraph)
 
-| # | Example | What it covers | MAF (`.NET 10`) | LangGraph (`Python 3.12`) |
-| :---: | :--- | :--- | :--- | :--- |
-| 1 | SimpleSupportDesk | Starter org: 1 judge, 2 decisions, 1 agent, 1 actor, Manager gate, outbox payout | `dotnet run --project examples/SimpleSupportDesk/maf` | `src/langgraph/.venv/bin/python examples/SimpleSupportDesk/langgraph/app.py` |
-| 2 | SelfTuningFraudDesk | Offline closed-loop v1.2 example: quarantine `aorg curate` + in-spec `curate`, bounded `aorg learn`, `[shadow]` + `aorg shadow-report` ([Tutorial](/self-learning-tutorial)) | `dotnet run --project examples/SelfTuningFraudDesk/maf` | `src/langgraph/.venv/bin/python examples/SelfTuningFraudDesk/langgraph/app.py` |
-| 3 | RememberingChatBot | Azure-deployable web chat app, cross-session KV + Foundry vectors, `thread_by`, secret guard | `dotnet run --project examples/RememberingChatBot/maf` (`:8080`) | `src/langgraph/.venv/bin/python examples/RememberingChatBot/langgraph/app.py` (`:8080`) |
-| 4 | MemoryCompartments | `private_memory`, overlapping groups, `Restricted` wall, SHA-256 artifacts, hash-chained log | `dotnet run --project examples/MemoryCompartments/maf` | `src/langgraph/.venv/bin/python examples/MemoryCompartments/langgraph/app.py` |
-| 5 | SocialGraph | Live SVG web app of 4 persona agents chatting randomly with proven `hops <= 4` termination | `dotnet run --project examples/SocialGraph/maf` (`:8082`) | `src/langgraph/.venv/bin/python examples/SocialGraph/langgraph/app.py` (`:8082`) |
-| 6 | MiniSoftwareFactory | Multi-vendor (`gpt-6.2-sol` + `DeepSeek-V4-Flash`), real `.NET 10` CI, hash-pinned `TechLead` gate | `dotnet run --project examples/MiniSoftwareFactory/maf` | `src/langgraph/.venv/bin/python examples/MiniSoftwareFactory/langgraph/app.py` |
-| 7 | GitHubSoftwareFactory | Connected to a real GitHub repo: issue triage -> bug/feature agents -> `unittest` -> review -> PR | `dotnet run --project examples/GitHubSoftwareFactory/maf -- --repo owner/repo --issue 1` | `src/langgraph/.venv/bin/python examples/GitHubSoftwareFactory/langgraph/app.py --repo owner/repo --issue 2` |
-| 8 | SalesOrg | Marketing -> simulated customer -> sales negotiation (`SalesVP` gate) -> finance ledger and stock | `dotnet run --project examples/SalesOrg/maf` | `src/langgraph/.venv/bin/python examples/SalesOrg/langgraph/app.py` |
-| 9 | MicroSaaSCompany | Full 5-department SaaS company: Support (PII wall) -> Engineering (CI + `TechLead` gate) -> Marketing -> Finance (`Founder` gate + cash cap) | `dotnet run --project examples/MicroSaaSCompany/maf` | `src/langgraph/.venv/bin/python examples/MicroSaaSCompany/langgraph/app.py` |
-| 10 | TutorialVideoStudio | Storyboard -> script + Producer gate -> voiceover + animated SVG diagrams + live Playwright recording -> QA -> `ffmpeg` MP4 | `dotnet run --project examples/TutorialVideoStudio/maf` | `src/langgraph/.venv/bin/python examples/TutorialVideoStudio/langgraph/app.py` |
+Every runnable app below ships side-by-side `.NET 10` (`maf/`) and `Python 3.12` (`langgraph/`) implementations sharing the same `.aorg` spec, compiled `*.orgir.json` bundle, and `bindings/aorg.dev.toml`.
+
+> **Python setup:** Install `pip install --pre autoorg-langgraph` (or create a local clone venv with `cd src/langgraph && python3.12 -m venv .venv && .venv/bin/pip install -e ".[dev,deepagents]" && source .venv/bin/activate && cd ../..`), then run any `python examples/...` command below.
+>
+> **Foundry apps:** Apps marked **Foundry** read `FOUNDRY_ENDPOINT` from `.env` (or your shell) and authenticate via `az login`. Deployment names in `bindings/aorg.dev.toml` are configurable examples—edit them to match your resource's deployments.
+
+| # | Example | Mode | What it covers | MAF (`.NET 10`) | LangGraph (`Python 3.12`) |
+| :---: | :--- | :---: | :--- | :--- | :--- |
+| 1 | `ExternContractGate` | Offline | Host-code `extern fn ... ensures` postcondition checks and automatic rollback | `dotnet run --project examples/ExternContractGate/maf` | `python examples/ExternContractGate/langgraph/app.py` |
+| 2 | `SelfTuningFraudDesk` | Offline | Quarantine `aorg curate` + in-spec `curate`, offline `aorg learn`, `[shadow]` + `aorg shadow-report` ([Tutorial](/self-learning-tutorial)) | `dotnet run --project examples/SelfTuningFraudDesk/maf` | `python examples/SelfTuningFraudDesk/langgraph/app.py` |
+| 3 | `SimpleSupportDesk` | Foundry | Starter org: 1 judge, 2 decisions, 1 agent, 1 actor, `Manager` gate, outbox payout | `dotnet run --project examples/SimpleSupportDesk/maf` | `python examples/SimpleSupportDesk/langgraph/app.py` |
+| 4 | `RememberingChatBot` | Foundry | Azure-deployable web chat app, cross-session KV + vector memory, `thread_by`, secret guard ([Tutorial](/chatbot-tutorial)) | `dotnet run --project examples/RememberingChatBot/maf` (`:8080`) | `python examples/RememberingChatBot/langgraph/app.py` (`:8080`) |
+| 5 | `MemoryCompartments` | Foundry | `private_memory`, overlapping groups, `Restricted` wall, SHA-256 artifacts, hash-chained log | `dotnet run --project examples/MemoryCompartments/maf` | `python examples/MemoryCompartments/langgraph/app.py` |
+| 6 | `SocialGraph` | Foundry | Live SVG web app of 4 persona agents chatting randomly with proven `hops <= 4` termination | `dotnet run --project examples/SocialGraph/maf` (`:8082`) | `python examples/SocialGraph/langgraph/app.py` (`:8082`) |
+| 7 | `MiniSoftwareFactory` | Foundry | Multi-model coding & review (configurable in TOML), real `.NET 10` CI, hash-pinned `TechLead` gate | `dotnet run --project examples/MiniSoftwareFactory/maf` | `python examples/MiniSoftwareFactory/langgraph/app.py` |
+| 8 | `GitHubSoftwareFactory` | Foundry + GitHub | Connected to a real GitHub repo: issue triage -> bug/feature agents -> `unittest` -> review -> PR ([Tutorial](/github-factory-tutorial)) | `dotnet run --project examples/GitHubSoftwareFactory/maf -- --repo owner/repo --issue 1` | `python examples/GitHubSoftwareFactory/langgraph/app.py --repo owner/repo --issue 2` |
+| 9 | `GitKnowledgeDesk` | Foundry + GitHub | Git-backed `memory-graph` remote sync with quarantined knowledge proposals | `dotnet run --project examples/GitKnowledgeDesk/maf` | `python examples/GitKnowledgeDesk/langgraph/app.py` |
+| 10 | `SalesOrg` | Foundry | Marketing -> simulated customer -> sales negotiation (`SalesVP` gate) -> finance ledger and stock | `dotnet run --project examples/SalesOrg/maf` | `python examples/SalesOrg/langgraph/app.py` |
+| 11 | `MicroSaaSCompany` | Foundry | Full 5-department SaaS company: Support (PII wall) -> Engineering (CI + `TechLead` gate) -> Marketing -> Finance (`Founder` gate + cash cap) | `dotnet run --project examples/MicroSaaSCompany/maf` | `python examples/MicroSaaSCompany/langgraph/app.py` |
+| 12 | `TutorialVideoStudio` | Foundry | Storyboard -> script + Producer gate -> voiceover + animated SVG diagrams + live Playwright recording -> QA -> `ffmpeg` MP4 | `dotnet run --project examples/TutorialVideoStudio/maf` | `python examples/TutorialVideoStudio/langgraph/app.py` |
+
+Plus **`examples/EnterpriseOrderFlow/`** (Offline CLI): covers cost/token `budget`s, multi-domain composition, Monte Carlo `aorg simulate`, and zero-downtime `migrate` upgrades (see [Enterprise-scale composition](/enterprise-scale)).
 
 ### Run or visualize any level without C# boilerplate
 
+`--mock-tools` stubs `tool` and `extern fn` calls so no external side effects occur. Levels 01, 02, and 05 have zero LLMs and run 100% offline; Levels 03, 04, and 06 call the LLM/judge deployments configured in `--bindings`:
+
 ```bash
-# Run Levels 01, 02, and 05 completely offline in the terminal with auto-stubbed tools & externs:
+# Run Levels 01, 02, and 05 completely offline in the terminal:
 aorg run examples/learning-curve/02-human-gate.aorg --mock-tools --auto-approve
 aorg run examples/learning-curve/05-concurrency-and-extern.aorg --mock-tools
 
-# Run Levels 03, 04, and 06 live against Foundry using the shared bindings file:
+# Open Level 02 in the interactive browser visualizer completely offline:
+aorg viz examples/learning-curve/02-human-gate.aorg --mock-tools --port 5180
+
+# Run Levels 03, 04, and 06 against your Foundry endpoint using the shared bindings file:
 aorg run examples/learning-curve/04-system1-judge.aorg \
   --bindings examples/learning-curve/aorg.dev.toml --mock-tools --auto-approve
 
-# Open ANY level in the interactive browser visualizer (with auto-derived scenario buttons & live Approve/Reject):
+# Open Level 06 in the interactive browser visualizer (requires Foundry for judges/agents):
 aorg viz examples/learning-curve/06-multi-agent-decisions.aorg \
   --bindings examples/learning-curve/aorg.dev.toml --mock-tools --port 5181
 ```

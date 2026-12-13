@@ -14,9 +14,9 @@ A live interactive web app (available on **both MAF `.NET 10` and LangGraph `Pyt
 dotnet run --project examples/SocialGraph/maf
 
 # LangGraph (Python 3.12) Web App
-src/langgraph/.venv/bin/python examples/SocialGraph/langgraph/app.py
+python examples/SocialGraph/langgraph/app.py
 
 # Scripted 1-round CLI demo (both runtimes)
 dotnet run --project examples/SocialGraph/maf -- --demo
-src/langgraph/.venv/bin/python examples/SocialGraph/langgraph/app.py --demo
+python examples/SocialGraph/langgraph/app.py --demo
 ```

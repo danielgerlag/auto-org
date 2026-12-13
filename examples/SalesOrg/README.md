@@ -20,7 +20,7 @@ An end-to-end autonomous B2B sales organization with **simulated customer person
 dotnet run --project examples/SalesOrg/maf
 
 # LangGraph (Python 3.12)
-src/langgraph/.venv/bin/python examples/SalesOrg/langgraph/app.py
+python examples/SalesOrg/langgraph/app.py
 
 # Visualize live via `aorg viz` (plugged into SalesOrgToolModule — zero viz code in Program.cs!)
 dotnet build examples/SalesOrg/maf/SalesOrg.csproj

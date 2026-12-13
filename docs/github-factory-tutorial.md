@@ -5,27 +5,29 @@ description: Build a formally verified autonomous GitHub issue-to-PR software fa
 
 # Tutorial: GitHub software factory
 
-This tutorial walks through `examples/GitHubSoftwareFactory`, an autonomous software factory wired to a real GitHub repository. It triages incoming issues, routes bugs and features to separate agents, runs unit tests, enforces cross-vendor code review, and opens verified pull requests on both MAF (`.NET 10`) and LangGraph (`Python 3.12`).
+This tutorial walks through `examples/GitHubSoftwareFactory`, an autonomous software factory wired to a real GitHub repository. It triages incoming issues, routes bugs and features to separate agents, runs unit tests, enforces cross-model code review, and opens verified pull requests on both MAF (`.NET 10`) and LangGraph (`Python 3.12`).
+
+> **Prerequisites:** This is an advanced live integration tutorial. You need `FOUNDRY_ENDPOINT` in `.env`, `az login`, and an authenticated `gh` CLI with write access to a test GitHub repository. Model deployment names shown below (configured in `examples/GitHubSoftwareFactory/bindings/aorg.dev.toml`) are example bindings—swap them for whichever coding, review, and judge deployments you have provisioned.
 
 ---
 
 ## Architecture at a glance
 
 ```text
-  GitHub Issue ──► TriageActor ──► ScreenIssue (gpt-4.1-nano Judge)
+  GitHub Issue ──► TriageActor ──► ScreenIssue (fast-judge)
                       │
         ┌─────────────┼─────────────────┐
         ▼             ▼                 ▼
    triage:blocked  triage:bug      triage:feature
    (stop & comment)   │                 │
                       ▼                 ▼
-                BugFixerAgent   FeatureBuilderAgent   (gpt-6.2-sol · GitWorkspace R/W)
+                BugFixerAgent   FeatureBuilderAgent   (builder-llm · GitWorkspace R/W)
                       └────────┬────────┘
                                ▼
                          PRGateActor ──► TestRunner.run_tests(diff_hash)
                                │ (Passed)
                                ▼
-                        ReviewerAgent  (DeepSeek-V4-Flash · GitWorkspace Read-Only)
+                        ReviewerAgent  (reviewer-llm · GitWorkspace Read-Only)
                                │ (approved on exact diff_hash)
                                ▼
                   GitHubApi.push_branch_and_open_pr()  (Post-Commit Outbox Only!)
@@ -161,12 +163,12 @@ engine.submit_external("GH-2", "GitHubWebhook", GitHubSoftwareFactoryNames.Actor
 Point either runtime at any GitHub repository where your `gh` CLI can push branches and create PRs, such as a test repo with a bug issue, a feature issue, and a prompt-injection issue:
 
 ```bash
-# Run MAF (.NET 10) on Issue #1 (Bug -> BugFixerAgent -> unittest -> DeepSeek review -> PR)
+# Run MAF (.NET 10) on Issue #1 (Bug -> BugFixerAgent -> unittest -> ReviewerAgent -> PR)
 dotnet run --project examples/GitHubSoftwareFactory/maf -- \
   --repo <owner>/<repo> --issue 1
 
-# Run LangGraph (Python 3.12) on Issue #2 (Feature -> FeatureBuilderAgent -> PR) & Issue #3 (Injection -> Blocked)
-src/langgraph/.venv/bin/python examples/GitHubSoftwareFactory/langgraph/app.py \
+# Run LangGraph (Python 3.12, after `pip install --pre autoorg-langgraph` or activating `src/langgraph/.venv`)
+python examples/GitHubSoftwareFactory/langgraph/app.py \
   --repo <owner>/<repo> --issue 2 --issue 3
 
 # Inspect the real PRs and triage labels created on GitHub
@@ -198,7 +200,7 @@ Drive it live from your browser:
 4. `GitHubFactoryToolModule.PrepareInboundPayloadAsync` fetches the live title and body via `gh issue view 9 --repo <owner>/<repo>` and dispatches `GitHubIssueEvent` into `TriageActor`.
 5. Watch messages move across `GitHubWebhook`, `TriageActor`, `ScreenIssue`, `PRGateActor`, `BugFixerAgent` or `FeatureBuilderAgent`, `TestRunner`, `ReviewerAgent`, and `GitHubApi`, then inspect the opened PR on GitHub (`gh pr list --repo <owner>/<repo>`).
 
-> **Safe dry-run mode.** To explore the topology without touching GitHub, omit `--tools-assembly` and pass `--mock-tools`:
+> **Safe dry-run mode.** To explore the topology without touching GitHub, omit `--tools-assembly` and pass `--mock-tools` (stubs `GitWorkspace`, `TestRunner`, and `GitHubApi`; judges and agents still call your Foundry endpoint in `bindings/aorg.dev.toml`):
 > ```bash
 > aorg viz examples/GitHubSoftwareFactory/github-factory.aorg \
 >   --bindings examples/GitHubSoftwareFactory/bindings/aorg.dev.toml --mock-tools --port 5186

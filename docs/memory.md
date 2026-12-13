@@ -117,6 +117,6 @@ dotnet run --project examples/MemoryCompartments/maf
 aorg viz examples/MemoryCompartments/memory-demo.aorg \
   --bindings examples/MemoryCompartments/bindings/aorg.dev.toml --mock-tools --port 5182
 
-# LangGraph (Python 3.12)
-src/langgraph/.venv/bin/python examples/MemoryCompartments/langgraph/app.py
+# LangGraph (Python 3.12, after `pip install --pre autoorg-langgraph` or activating `src/langgraph/.venv`)
+python examples/MemoryCompartments/langgraph/app.py
 ```
