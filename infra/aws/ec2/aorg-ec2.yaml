@@ -233,6 +233,7 @@ Resources:
                 set -euo pipefail
                 REG=$(echo "${ImageUri}" | cut -d/ -f1)
                 aws ecr get-login-password --region ${AWS::Region} | docker login --username AWS --password-stdin "$REG"
+                docker compose pull
                 docker compose up -d
     Properties:
       ImageId: !Ref LatestAmi
