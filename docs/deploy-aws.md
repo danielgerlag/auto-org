@@ -234,18 +234,27 @@ aws ssm start-session --target <instance-id> \
 
 ## 6. Gotchas from the run
 
+The table is hosting behavior. [Known issues](#known-issues) is current `main` behavior in the server. Delete that subsection when those server changes are merged. The table and the rest of this page stay.
+
 | Gotcha | What the run showed | What to do |
 | :--- | :--- | :--- |
-| ALB idle timeout and `/api/stream` | The server sent a `connected` event and then nothing. The default 60 second idle timeout closed the stream (`curl` exit 18). At 3600 seconds the same idle stream stayed up for a 100 second client window | Pass `AlbIdleTimeout=3600`, and treat a server-side SSE heartbeat as follow-up work. The template default is still 60, which is what the first check measured |
-| Chiseled image | `ls` is not in the image. A shell health check and ECS Exec cannot run | Keep `healthCheck` off the container definition. Use the ALB check on `GET /healthz`, which does not require a key |
-| `podIp` is `127.0.0.1` | `/healthz` and ingress responses reported `podIp` / `ingressPod` of `127.0.0.1`. `podName` fell back to the hostname, which is fine. ECS has no downward API, so `POD_IP` is unset and the server uses `127.0.0.1` | Run `AORG_CLUSTER=none`, which is what the multi-replica check used. `OrgClusterRouter` treats `PodIp` as its own id, so rendezvous would add a phantom `127.0.0.1` member. That mode was not run. Deriving the address from `ECS_CONTAINER_METADATA_URI_V4` is follow-up work |
+| Chiseled image | `ls` is not in the image. ECS Exec and a `CMD-SHELL` health check cannot run | Use the ALB check on `GET /healthz`. Leave `healthCheck` off the container definition |
 | AL2023 and Compose | The AMI has no `docker-compose-plugin` package | The EC2 user data installs the `v2.32.4` plugin binary under `/usr/local/lib/docker/cli-plugins` |
-| Database password | A generated password with punctuation would break the Npgsql string. An RDS-managed password would rotate under running tasks | `ExcludePunctuation: true` on the generated secret. The template does not set `ManageMasterUserPassword` |
 | Image architecture | The run built `linux/amd64` on an x86 machine and pinned the task to `X86_64`. An architecture mismatch was not produced | Keep `--platform linux/amd64`, or build `linux/arm64` and set `CpuArchitecture=ARM64`. ⚠️ ARM64 was not deployed |
-| Anthropic on Bedrock | Haiku 4.5 worked once, then the use-case form error. The Sonnet 4.5 example id was rejected as Legacy. The blocked judge surfaced as `EVAL_ERROR` / `Invalid numeric operand: 'null'` with no Bedrock line in CloudWatch | Submit the Bedrock use-case form before Anthropic calls. Probe with `aws bedrock-runtime converse` before you point a judge at a model. Nova Lite did not need the form. The judge error shape is a provider bug, not an IAM miss |
+| Anthropic on Bedrock | Haiku 4.5 worked once, then the use-case form error. The Sonnet 4.5 example id was rejected as Legacy. The blocked judge surfaced as `EVAL_ERROR` / `Invalid numeric operand: 'null'` with no Bedrock line in CloudWatch | Submit the Bedrock use-case form before Anthropic calls. Probe with `aws bedrock-runtime converse` before you point a judge at a model. Nova Lite did not need the form |
 | Target deregistration | The AWS default delay is 300 seconds. The template sets 30. A fresh task-definition deploy still took about 3–4 minutes | Leave the 30 second delay. The rest of the time was image pull and health checks |
 | Secret names after delete | CloudFormation's secret delete enters a 7 day recovery window and is not billed. The same name cannot be created again until the window ends or the secret is force-deleted | `teardown.sh` force-deletes `<stack>/db`, `<stack>/admin-api-key`, and `<stack>/cluster-secret` after the stack is gone |
 | EC2 client address | `checkip.amazonaws.com` returned three different addresses in three calls from the runner. The security group stayed on the first one, and the public IP was not reached | Set `ALLOWED_CIDR` to an address you control, or use SSM. Run Command itself was checked |
+
+### Known issues
+
+True on current `main`, and what the 2026-12-13 run measured. A separate change is fixing these in the server. Delete this subsection when that change is merged.
+
+- **ECS advertised address.** With `POD_IP` unset, `/healthz` and ingress reported `podIp` and `ingressPod` as `127.0.0.1`. `podName` fell back to the task hostname (`ip-10-40-…`). ECS has no downward API. `OrgClusterRouter` uses `PodIp` as its ring id, so `AORG_CLUSTER=rendezvous` would add a phantom `127.0.0.1` member. The checked run used `AORG_CLUSTER=none`. The server change reads the task address from `ECS_CONTAINER_METADATA_URI_V4` (`Networks[0].IPv4Addresses[0]`), or the first non-loopback IPv4.
+- **`/api/stream` has no heartbeat.** The server wrote a 99-byte `connected` event and then nothing. The ALB's default 60 second idle timeout closed the stream (`curl` exit 18). With `idle_timeout.timeout_seconds` of 3600, the same idle stream stayed open for a 100 second client window (`curl` exit 28). Pass `AlbIdleTimeout=3600` until the server sends an SSE comment on a timer. The template default is still 60, which is what the first check measured.
+- **No `aorg-server --healthcheck`.** The chiseled image has no shell, so an ECS or Docker `CMD-SHELL` check cannot run. The ALB check on `GET /healthz` is what the run used. The server change is a `--healthcheck` that GETs `http://127.0.0.1:$PORT/healthz` and exits with that status.
+- **Postgres password is one connection-string field.** Bindings assemble a single Npgsql string, so `;`, `'`, and `=` in the password break it. RDS managed master-password rotation (about every 7 days) leaves running tasks on the previous password until they are replaced. The template generates the password with `ExcludePunctuation: true` and does not set `ManageMasterUserPassword`. The server change is separate host, user, password, and TLS settings, and picking up a rotated secret without relying on those constraints.
+- **`/v1/approvals/pending` was empty while orders were parked.** The endpoint returned `[]` for order-mesh orders over $500 and for the Level 04 receipt at `pending_usd: 412`. `ApprovalGranted` on `/v1/ingress` is rejected ("use the signed approvals endpoint"), so `verify_ecs.py` does not approve those orders, and `infra/scale-test/server/aca/verify_server_aca.py` still posts `ApprovalGranted` to ingress. The AWS run did not call `POST /v1/approvals/{id}/decide`.
 
 ---
 
@@ -254,7 +263,7 @@ aws ssm start-session --target <instance-id> \
 The template has switches for several of these. They were not deployed. Leave them off unless you are prepared to test them.
 
 - ⚠️ **Admin port.** `EnableAdminPort=true` sets `AORG_ADMIN_PORT=8081`. The ALB stays on 8080, and 8081 is only in the task security group. The checked services kept state, the UI, and `/api/stream` on 8080 behind `admin_api_key`. An empty `AORG_ADMIN_PORT` is what the server treats as "no admin port".
-- ⚠️ **Rendezvous.** `ClusterMode=rendezvous` sets `AORG_CLUSTER` and `CLUSTER_HEADLESS_HOST=aorg.<namespace>` (default `aorg.aorg.local`). Cloud Map multivalue records are created either way. Combined with `podIp` `127.0.0.1`, the ring would not match the task ENIs. Use `none` until the server learns its ECS address.
+- ⚠️ **Rendezvous.** `ClusterMode=rendezvous` sets `AORG_CLUSTER` and `CLUSTER_HEADLESS_HOST=aorg.<namespace>` (default `aorg.aorg.local`). Cloud Map multivalue records are created either way. The checked tasks reported `podIp` `127.0.0.1`, so this mode was left off. The multi-replica check used `AORG_CLUSTER=none`.
 - ⚠️ **Private tasks, NAT, and VPC endpoints.** `PrivateTasksWithNat=true` puts tasks in the private subnets, turns off the public IP, and adds one NAT Gateway in the first public subnet. It was not created. Interface endpoints (`ecr.api`, `ecr.dkr`, `logs`, `secretsmanager`, `bedrock-runtime`, about $7 per month per endpoint per AZ at list price) plus an S3 gateway endpoint are the other way to pull images without NAT. They are not in the template.
 - ⚠️ **HTTPS.** No domain and no ACM certificate were used. The listener is HTTP on port 80.
 - ⚠️ **`aorg-server --mode api`.** The task runs `AORG_MODE=appliance` on the order-mesh spec. API mode, the org registry, and registry `LISTEN/NOTIFY` were not run. See [No-code server](./server.md).
@@ -273,11 +282,9 @@ Orleans clustering is a separate limit. `AutoOrg.Runtime.Orleans` in this repo s
 
 ⚠️ The AWS run did not call the approval endpoints.
 
-Since `80cf2b5`, posting `ApprovalGranted` to `/v1/ingress` returns an error telling the caller to use the signed approvals endpoint. The ECS harness in `infra/aws/ecs/verify_ecs.py` leaves every order over $500 parked and checks the auto-captured totals only. `GET /v1/approvals/pending` returned `[]` while those orders were parked (the $750 order-mesh orders, and the Level 04 receipt sitting at `pending_usd: 412`). That may be how actor-level `request_approval` is listed. It was not resolved.
+Posting `ApprovalGranted` to `/v1/ingress` returns an error telling the caller to use the signed approvals endpoint. `infra/aws/ecs/verify_ecs.py` leaves every order over $500 parked and checks the auto-captured totals only. During the run, `GET /v1/approvals/pending` returned `[]` while those orders were parked.
 
 `POST /v1/approvals/{id}/decide` and the HMAC callback are the product path. `oidc_authority` is generic OIDC discovery, so a Cognito user pool or an Entra ID tenant can be the issuer. Neither was configured in the run. The Azure guide's Entra ID steps are in [Human gates and enterprise AuthZ in Azure](./deploy-azure.md#7-human-gates-and-enterprise-authz-in-azure).
-
-The Container Apps verifier `infra/scale-test/server/aca/verify_server_aca.py` still posts `ApprovalGranted` to ingress. Updating it is follow-up work, not part of this page.
 
 ---
 
