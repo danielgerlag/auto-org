@@ -47,6 +47,8 @@ public sealed class TlaVerificationTests
             ("ApprovalSlaRace", 20),
             ("DistributedBudget", 100),
             ("ThreadAndQuarantine", 100),
+            ("ServerEndpointSecurity", 100),
+            ("ApprovalBrokerProtocol", 10),
         })
         {
             var res = TlcRunner.VerifyFile(
