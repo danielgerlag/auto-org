@@ -69,9 +69,9 @@ public static class ControlPlaneHostBuilder
             : Directory.GetCurrentDirectory();
 
         var serverSecurity = new ServerSecurityPolicy(baseBindings?.Server);
-        var clusterSecret = !string.IsNullOrWhiteSpace(options.ClusterSecret)
-            ? options.ClusterSecret
-            : baseBindings?.Server?.IngressHmacSecret;
+        var clusterSecret = !string.IsNullOrWhiteSpace(options.ClusterSecret) ? options.ClusterSecret : null;
+        if (clusterMode == "rendezvous" && string.IsNullOrWhiteSpace(clusterSecret))
+            Console.Error.WriteLine("[aorg-server] WARNING: --cluster rendezvous enabled without --cluster-secret / AORG_CLUSTER_SECRET; /internal/orgs/*/deliver is unauthenticated.");
 
         IOrgRegistryStore registry = options.RegistryStoreOverride
             ?? (!string.IsNullOrWhiteSpace(options.RegistryPostgresConn)
@@ -568,8 +568,9 @@ public static class ControlPlaneHostBuilder
             if (!string.Equals(m.Status, "active", StringComparison.OrdinalIgnoreCase))
                 return Results.Json(new { ok = false, error = $"Org '{orgId}' is currently {m.Status}." }, statusCode: 503);
 
-            using var reader = new StreamReader(ctx.Request.Body, Encoding.UTF8);
-            var rawBody = await reader.ReadToEndAsync(reqCt);
+            var (tooLarge, rawBody) = await ServerSecurityPolicy.TryReadBoundedBodyAsync(ctx, reqCt);
+            if (tooLarge)
+                return Results.Json(new { ok = false, error = $"Request body exceeds maximum size ({ServerSecurityPolicy.MaxIngressBodyBytes} bytes)." }, statusCode: 413);
             if (!ServerJsonHelpers.TryParseJsonObject(rawBody, out var obj, out var parseErr))
             {
                 if (!m.OrgSecurity.VerifyIngress(ctx, rawBody, "External", null, out var authErr))
@@ -577,13 +578,20 @@ public static class ControlPlaneHostBuilder
                 return Results.Json(new { ok = false, error = parseErr }, statusCode: 400);
             }
 
-            var corrId = obj!["correlationId"]?.GetValue<string>() ?? $"corr_{Guid.NewGuid():N}"[..16];
-            var sender = obj["sender"]?.GetValue<string>() ?? "External";
-            var envId = obj["envelopeId"]?.GetValue<string>() ?? $"env_{Guid.NewGuid():N}"[..16];
+            var corrId = obj!["correlationId"]?.GetValue<string>()
+                ?? ctx.Request.Headers["X-Correlation-Id"].FirstOrDefault()
+                ?? $"corr_{Guid.NewGuid():N}"[..16];
+            var sender = obj["sender"]?.GetValue<string>()
+                ?? ctx.Request.Headers["X-Sender"].FirstOrDefault()
+                ?? "External";
+            var envId = obj["envelopeId"]?.GetValue<string>()
+                ?? ctx.Request.Headers["X-Idempotency-Key"].FirstOrDefault()
+                ?? ctx.Request.Headers["Idempotency-Key"].FirstOrDefault()
+                ?? $"env_{Guid.NewGuid():N}"[..16];
             if (!m.OrgSecurity.VerifyIngress(ctx, rawBody, sender, envId, out var ingErr))
                 return Results.Json(new { ok = false, error = ingErr }, statusCode: 401);
-            if (ServerSecurityPolicy.IsReservedInternalEnvelope(sender, msgType))
-                return Results.Json(new { ok = false, error = "Reserved internal timer/reminder envelopes cannot be submitted via external ingress." }, statusCode: 403);
+            if (!ServerSecurityPolicy.ValidateExternalIngressEnvelope(m.Engine.ActiveBundle.Spec, sender, msgType, out var spoofErr))
+                return Results.Json(new { ok = false, error = spoofErr }, statusCode: 403);
 
             var payload = ServerJsonHelpers.ConvertPayload(obj["payload"]?.AsObject());
             currentIngressPod.Value = options.PodIp;

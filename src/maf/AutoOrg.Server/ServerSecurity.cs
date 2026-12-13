@@ -98,11 +98,60 @@ public sealed class ServerSecurityPolicy
             app.UseAuthentication();
     }
 
+    public const int MaxIngressBodyBytes = 1_048_576;
+
+    public static async Task<(bool TooLarge, string Body)> TryReadBoundedBodyAsync(
+        HttpContext ctx,
+        CancellationToken ct,
+        int maxBytes = MaxIngressBodyBytes)
+    {
+        if (ctx.Request.ContentLength is { } len && len > maxBytes)
+            return (true, "");
+
+        using var ms = new MemoryStream();
+        var buf = new byte[16 * 1024];
+        int total = 0;
+        while (true)
+        {
+            int read = await ctx.Request.Body.ReadAsync(buf.AsMemory(0, Math.Min(buf.Length, maxBytes - total + 1)), ct).ConfigureAwait(false);
+            if (read == 0) break;
+            total += read;
+            if (total > maxBytes)
+                return (true, "");
+            ms.Write(buf, 0, read);
+        }
+        return (false, Encoding.UTF8.GetString(ms.GetBuffer(), 0, (int)ms.Length));
+    }
+
     public static bool IsReservedInternalEnvelope(string? sender, string? msgType)
         => string.Equals(sender, OrgStepKernel.TimerSender, StringComparison.Ordinal)
             || string.Equals(sender, OrgStepKernel.ReminderSender, StringComparison.Ordinal)
             || (msgType is not null && (msgType.StartsWith("__timer__:", StringComparison.Ordinal)
                 || msgType.StartsWith("__reminder__:", StringComparison.Ordinal)));
+
+    public static bool ValidateExternalIngressEnvelope(OrgSpec spec, string? sender, string? msgType, out string error)
+    {
+        if (IsReservedInternalEnvelope(sender, msgType))
+        {
+            error = "Reserved internal timer/reminder envelopes cannot be submitted via external ingress.";
+            return false;
+        }
+        if (string.Equals(msgType, "ApprovalGranted", StringComparison.Ordinal))
+        {
+            error = "ApprovalGranted cannot be submitted via external ingress; use the signed approvals endpoint.";
+            return false;
+        }
+        if (!string.IsNullOrEmpty(sender) && (
+            spec.Roles.Any(r => string.Equals(r.Name, sender, StringComparison.Ordinal))
+            || spec.Actors.Any(a => string.Equals(a.Name, sender, StringComparison.Ordinal))
+            || spec.Agents.Any(ag => string.Equals(ag.Name, sender, StringComparison.Ordinal))))
+        {
+            error = $"Internal principal '{sender}' cannot be spoofed via external ingress.";
+            return false;
+        }
+        error = "";
+        return true;
+    }
 
     public static bool IsAdminOrInternalPath(PathString path)
     {
@@ -194,7 +243,9 @@ public sealed class ServerSecurityPolicy
                 error = "Missing required X-AutoOrg-Timestamp header.";
                 return false;
             }
-            var idemHeader = ctx.Request.Headers["Idempotency-Key"].FirstOrDefault() ?? envelopeId;
+            var idemHeader = ctx.Request.Headers["X-Idempotency-Key"].FirstOrDefault()
+                ?? ctx.Request.Headers["Idempotency-Key"].FirstOrDefault()
+                ?? envelopeId;
             var ok = SignedApprovalVerifier.VerifyIngressSignature(
                 _ingressSecret,
                 ctx.Request.Method,

@@ -725,7 +725,12 @@ public sealed class ApplianceServerTests
                 }), Encoding.UTF8, "application/json"));
             orlIng.EnsureSuccessStatusCode();
             Assert.True(whEgress.Count > beforeEgress);
-            Assert.Contains(whEgress, e => e.Body.Contains("ORL-EG-1") && !string.IsNullOrWhiteSpace(e.Sig));
+            Assert.Contains(whEgress, e =>
+                e.Body.Contains("\"correlation_id\":\"ORL-EG-1\"", StringComparison.Ordinal)
+                && e.Body.Contains("\"envelope_id\":", StringComparison.Ordinal)
+                && e.Body.Contains("\"msg_type\":\"OrderSettled\"", StringComparison.Ordinal)
+                && e.Body.Contains("\"timestamp\":", StringComparison.Ordinal)
+                && !string.IsNullOrWhiteSpace(e.Sig));
             await orlSrv.App.StopAsync();
 
             // 6. Bound misconfigured extern (missing url) MUST throw even when --mock-tools is enabled!
@@ -750,6 +755,118 @@ public sealed class ApplianceServerTests
             Assert.Equal(HttpStatusCode.InternalServerError, badExtResp.StatusCode);
             await extSrv.App.StopAsync();
 
+            await whApp.StopAsync();
+        }
+        finally
+        {
+            try { Directory.Delete(tmpDir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task ApplianceIngressHardening_BodyCap_AntiSpoofing_And_StartupRecoveryEgress()
+    {
+        var tmpDir = Path.Combine(Path.GetTempPath(), $"aorg-srv-hardening-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmpDir);
+        try
+        {
+            var specPath = Path.Combine(tmpDir, "shop.aorg");
+            await File.WriteAllTextAsync(specPath, ApplianceSpecV1);
+
+            // Seed a persisted actor state + unacknowledged External emit outbox batch BEFORE booting ApplianceHostBuilder
+            var actorsDir = Path.Combine(tmpDir, "actors");
+            var spec = AorgParser.Parse(ApplianceSpecV1);
+            var actor = spec.Actors.First(a => a.Name == "CheckoutActor");
+            var state = ActorInstanceState.CreateInitial(actor);
+            state.Fields["settled"] = true;
+            state.Fields["net_usd"] = 90;
+            var batch = ActorStateCodec.Materialize(
+                spec.Name, actor, "REC-EG-1",
+                new OrgEnvelope("env-rec-1", "REC-EG-1", "Gateway", "CheckoutActor", "PlaceOrder", new Dictionary<string, object?> { ["order_id"] = "REC-EG-1", ["amount_usd"] = 100 }),
+                "law-hash", [], state,
+                [new EmitMessageOutbox("External", "OrderDone", new Dictionary<string, object?> { ["order_id"] = "REC-EG-1", ["net_usd"] = 90 })],
+                []);
+            var jStore = new JsonDirActorStateStore(actorsDir);
+            await jStore.CommitAsync("CheckoutActor", "REC-EG-1", state, batch);
+
+            // Start an egress webhook receiver that fails once (500) then succeeds (200) to also test retry!
+            var whPort = GetFreePort();
+            var egressCalls = new ConcurrentBag<(string Body, string? Sig)>();
+            int attemptCount = 0;
+            var whBuilder = WebApplication.CreateBuilder();
+            whBuilder.WebHost.UseUrls($"http://127.0.0.1:{whPort}");
+            var whApp = whBuilder.Build();
+            whApp.MapPost("/egress", async (HttpContext ctx) =>
+            {
+                using var r = new StreamReader(ctx.Request.Body);
+                var body = await r.ReadToEndAsync();
+                if (Interlocked.Increment(ref attemptCount) == 1)
+                    return Results.StatusCode(500);
+                egressCalls.Add((body, ctx.Request.Headers["X-AutoOrg-Signature"].FirstOrDefault()));
+                return Results.Ok();
+            });
+            await whApp.StartAsync();
+
+            var egSecret = "recover-egress-secret";
+            var tomlPath = Path.Combine(tmpDir, "aorg.toml");
+            await File.WriteAllTextAsync(tomlPath, $"""
+                [actors]
+                backend = "json_dir"
+                path = "{actorsDir.Replace("\\", "/")}"
+
+                [server]
+                egress_webhook_url = "http://127.0.0.1:{whPort}/egress"
+                egress_hmac_secret = "{egSecret}"
+                """);
+
+            var srvPort = GetFreePort();
+            await using var srv = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
+            {
+                SpecPath = specPath, BindingsPath = tomlPath, MockTools = true,
+                BindHost = "127.0.0.1", Port = srvPort
+            });
+            await srv.App.StartAsync();
+
+            // 1. Startup recovery MUST have dispatched the pending External emit to WebhookEgressDispatcher (with retry!)
+            Assert.True(attemptCount >= 2, $"Expected transient 500 retry on startup recovery egress, attempts={attemptCount}");
+            Assert.Contains(egressCalls, c => c.Body.Contains("\"correlation_id\":\"REC-EG-1\"", StringComparison.Ordinal) && !string.IsNullOrWhiteSpace(c.Sig));
+            Assert.Empty((await jStore.LoadOneAsync("CheckoutActor", "REC-EG-1", actor))!.PendingBatches);
+
+            using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{srvPort}") };
+
+            // 2. Oversized ingress body (> 1 MiB) MUST return 413 Payload Too Large!
+            var hugeBody = "{\"payload\":{\"blob\":\"" + new string('x', ServerSecurityPolicy.MaxIngressBodyBytes + 64) + "\"}}";
+            var resp413 = await http.PostAsync("/v1/ingress/CheckoutActor/PlaceOrder", new StringContent(hugeBody, Encoding.UTF8, "application/json"));
+            Assert.Equal(HttpStatusCode.RequestEntityTooLarge, resp413.StatusCode);
+
+            // 3. Anti-spoofing: ApprovalGranted and internal Role/Actor senders MUST return 403 Forbidden!
+            var spoofAppr = await http.PostAsync("/v1/ingress/CheckoutActor/ApprovalGranted",
+                new StringContent("""{"correlationId":"S1","sender":"Gateway","payload":{"order_id":"S1","role":"FinanceLead","payload_hash":"H1"}}""", Encoding.UTF8, "application/json"));
+            Assert.Equal(HttpStatusCode.Forbidden, spoofAppr.StatusCode);
+
+            var spoofRole = await http.PostAsync("/v1/ingress/CheckoutActor/PlaceOrder",
+                new StringContent("""{"correlationId":"S2","sender":"FinanceLead","payload":{"order_id":"S2","amount_usd":10}}""", Encoding.UTF8, "application/json"));
+            Assert.Equal(HttpStatusCode.Forbidden, spoofRole.StatusCode);
+
+            var spoofActor = await http.PostAsync("/v1/ingress/CheckoutActor/PlaceOrder",
+                new StringContent("""{"correlationId":"S3","sender":"CheckoutActor","payload":{"order_id":"S3","amount_usd":10}}""", Encoding.UTF8, "application/json"));
+            Assert.Equal(HttpStatusCode.Forbidden, spoofActor.StatusCode);
+
+            // 4. Header fallbacks (X-Sender, X-Correlation-Id, X-Idempotency-Key) work when omitted from JSON body!
+            using (var hdrReq = new HttpRequestMessage(HttpMethod.Post, "/v1/ingress/CheckoutActor/PlaceOrder"))
+            {
+                hdrReq.Headers.Add("X-Sender", "Gateway");
+                hdrReq.Headers.Add("X-Correlation-Id", "HDR-ORD-1");
+                hdrReq.Headers.Add("X-Idempotency-Key", "env-hdr-1");
+                hdrReq.Content = new StringContent("""{"payload":{"order_id":"HDR-ORD-1","amount_usd":50}}""", Encoding.UTF8, "application/json");
+                var hdrResp = await http.SendAsync(hdrReq);
+                hdrResp.EnsureSuccessStatusCode();
+                var doc = JsonDocument.Parse(await hdrResp.Content.ReadAsStringAsync()).RootElement;
+                Assert.Equal("HDR-ORD-1", doc.GetProperty("correlationId").GetString());
+                Assert.Equal("env-hdr-1", doc.GetProperty("envelopeId").GetString());
+            }
+
+            await srv.App.StopAsync();
             await whApp.StopAsync();
         }
         finally

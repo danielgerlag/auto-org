@@ -249,7 +249,6 @@ public static class ApplianceHostBuilder
         var app = builder.Build();
         security.ConfigureMiddleware(app, options);
         var engine = new OrgFabricEngine(bundle, options.EffectiveProofPolicy, config, tools, approvalHandler, externs);
-        await engine.RecoverPendingOutboxesAsync(ct).ConfigureAwait(false);
 
         if (config.ServerBinding is { } srvCfg && !string.IsNullOrWhiteSpace(srvCfg.EgressWebhookUrl))
         {
@@ -257,8 +256,9 @@ public static class ApplianceHostBuilder
             disposables.Add(egress);
         }
 
-        var ingressSecret = config.ServerBinding?.IngressHmacSecret;
-        var clusterSecret = !string.IsNullOrWhiteSpace(options.ClusterSecret) ? options.ClusterSecret : ingressSecret;
+        var clusterSecret = !string.IsNullOrWhiteSpace(options.ClusterSecret) ? options.ClusterSecret : null;
+        if (rendezvousEnabled && string.IsNullOrWhiteSpace(clusterSecret))
+            Console.Error.WriteLine("[aorg-server] WARNING: --cluster rendezvous enabled without --cluster-secret / AORG_CLUSTER_SECRET; /internal/deliver is unauthenticated.");
 
         OrgClusterRouter? router = null;
         var currentIngressPod = new AsyncLocal<string>();
@@ -279,6 +279,9 @@ public static class ApplianceHostBuilder
                 return forwarded;
             };
         }
+
+        // Recover pending outboxes AFTER wiring egress webhooks and cluster forwarding so recovered batches deliver cleanly!
+        await engine.RecoverPendingOutboxesAsync(ct).ConfigureAwait(false);
 
         if (engine.ActorStore.IsDistributed || rendezvousEnabled)
         {
@@ -420,8 +423,9 @@ public static class ApplianceHostBuilder
 
         async Task<IResult> HandleIngressAsync(string target, string msgType, HttpContext ctx)
         {
-            using var reader = new StreamReader(ctx.Request.Body, Encoding.UTF8);
-            var rawBody = await reader.ReadToEndAsync(ctx.RequestAborted);
+            var (tooLarge, rawBody) = await ServerSecurityPolicy.TryReadBoundedBodyAsync(ctx, ctx.RequestAborted);
+            if (tooLarge)
+                return Results.Json(new { ok = false, error = $"Request body exceeds maximum size ({ServerSecurityPolicy.MaxIngressBodyBytes} bytes)." }, statusCode: 413);
 
             if (!ServerJsonHelpers.TryParseJsonObject(rawBody, out var obj, out var parseErr))
             {
@@ -431,14 +435,21 @@ public static class ApplianceHostBuilder
                 return Results.Json(new { ok = false, error = parseErr }, statusCode: 400);
             }
 
-            var corrId = obj!["correlationId"]?.GetValue<string>() ?? $"corr_{Guid.NewGuid():N}"[..16];
-            var sender = obj["sender"]?.GetValue<string>() ?? "External";
-            var envId = obj["envelopeId"]?.GetValue<string>() ?? $"env_{Guid.NewGuid():N}"[..16];
+            var corrId = obj!["correlationId"]?.GetValue<string>()
+                ?? ctx.Request.Headers["X-Correlation-Id"].FirstOrDefault()
+                ?? $"corr_{Guid.NewGuid():N}"[..16];
+            var sender = obj["sender"]?.GetValue<string>()
+                ?? ctx.Request.Headers["X-Sender"].FirstOrDefault()
+                ?? "External";
+            var envId = obj["envelopeId"]?.GetValue<string>()
+                ?? ctx.Request.Headers["X-Idempotency-Key"].FirstOrDefault()
+                ?? ctx.Request.Headers["Idempotency-Key"].FirstOrDefault()
+                ?? $"env_{Guid.NewGuid():N}"[..16];
 
             if (!security.VerifyIngress(ctx, rawBody, sender, envId, out var ingErr))
                 return Results.Json(new { ok = false, error = ingErr }, statusCode: 401);
-            if (ServerSecurityPolicy.IsReservedInternalEnvelope(sender, msgType))
-                return Results.Json(new { ok = false, error = "Reserved internal timer/reminder envelopes cannot be submitted via external ingress." }, statusCode: 403);
+            if (!ServerSecurityPolicy.ValidateExternalIngressEnvelope(engine.ActiveBundle.Spec, sender, msgType, out var spoofErr))
+                return Results.Json(new { ok = false, error = spoofErr }, statusCode: 403);
 
             var payload = ServerJsonHelpers.ConvertPayload(obj["payload"]?.AsObject());
 
@@ -792,8 +803,9 @@ public static class ApplianceHostBuilder
 
         async Task<IResult> HandleOrleansIngressAsync(string target, string msgType, HttpContext ctx, IGrainFactory grains)
         {
-            using var reader = new StreamReader(ctx.Request.Body, Encoding.UTF8);
-            var rawBody = await reader.ReadToEndAsync(ctx.RequestAborted);
+            var (tooLarge, rawBody) = await ServerSecurityPolicy.TryReadBoundedBodyAsync(ctx, ctx.RequestAborted);
+            if (tooLarge)
+                return Results.Json(new { ok = false, error = $"Request body exceeds maximum size ({ServerSecurityPolicy.MaxIngressBodyBytes} bytes)." }, statusCode: 413);
             if (!ServerJsonHelpers.TryParseJsonObject(rawBody, out var obj, out var parseErr))
             {
                 if (!security.VerifyIngress(ctx, rawBody, "External", null, out var authErr))
@@ -801,13 +813,20 @@ public static class ApplianceHostBuilder
                 return Results.Json(new { ok = false, error = parseErr }, statusCode: 400);
             }
 
-            var corrId = obj!["correlationId"]?.GetValue<string>() ?? $"corr_{Guid.NewGuid():N}"[..16];
-            var sender = obj["sender"]?.GetValue<string>() ?? "External";
-            var envId = obj["envelopeId"]?.GetValue<string>() ?? $"env_{Guid.NewGuid():N}"[..16];
+            var corrId = obj!["correlationId"]?.GetValue<string>()
+                ?? ctx.Request.Headers["X-Correlation-Id"].FirstOrDefault()
+                ?? $"corr_{Guid.NewGuid():N}"[..16];
+            var sender = obj["sender"]?.GetValue<string>()
+                ?? ctx.Request.Headers["X-Sender"].FirstOrDefault()
+                ?? "External";
+            var envId = obj["envelopeId"]?.GetValue<string>()
+                ?? ctx.Request.Headers["X-Idempotency-Key"].FirstOrDefault()
+                ?? ctx.Request.Headers["Idempotency-Key"].FirstOrDefault()
+                ?? $"env_{Guid.NewGuid():N}"[..16];
             if (!security.VerifyIngress(ctx, rawBody, sender, envId, out var ingErr))
                 return Results.Json(new { ok = false, error = ingErr }, statusCode: 401);
-            if (ServerSecurityPolicy.IsReservedInternalEnvelope(sender, msgType))
-                return Results.Json(new { ok = false, error = "Reserved internal timer/reminder envelopes cannot be submitted via external ingress." }, statusCode: 403);
+            if (!ServerSecurityPolicy.ValidateExternalIngressEnvelope(bundle.Spec, sender, msgType, out var spoofErr))
+                return Results.Json(new { ok = false, error = spoofErr }, statusCode: 403);
 
             var payload = ServerJsonHelpers.ConvertPayload(obj["payload"]?.AsObject());
 
@@ -1028,23 +1047,14 @@ internal sealed class DeclarativeOrleansEffectHost(
                         && egressHttp is not null)
                     {
                         var payloadMap = item.ArgsJson.ToDictionary(kv => kv.Key, kv => ServerJsonHelpers.DeserializeScalar(kv.Value), StringComparer.Ordinal);
-                        var json = JsonSerializer.Serialize(new
-                        {
-                            envelopeId = item.IdempotencyKey,
+                        var ev = new ExternalOutputEvent(
+                            DateTimeOffset.UtcNow,
+                            string.IsNullOrWhiteSpace(item.IdempotencyKey) ? $"em_{Guid.NewGuid():N}"[..16] : item.IdempotencyKey,
                             correlationId,
-                            sender = actorName,
-                            msgType = item.OpOrMsgType,
-                            payload = payloadMap
-                        });
-                        using var req = new HttpRequestMessage(HttpMethod.Post, egressUrl)
-                        {
-                            Content = new StringContent(json, Encoding.UTF8, "application/json")
-                        };
-                        if (!string.IsNullOrWhiteSpace(egressSecret))
-                            req.Headers.TryAddWithoutValidation("X-AutoOrg-Signature",
-                                SignedApprovalVerifier.ComputeWebhookSignature(egressSecret, Encoding.UTF8.GetBytes(json)));
-                        using var resp = await egressHttp.SendAsync(req, ct).ConfigureAwait(false);
-                        resp.EnsureSuccessStatusCode();
+                            actorName,
+                            item.OpOrMsgType,
+                            payloadMap);
+                        await WebhookEgressDispatcher.PostAsync(egressHttp, egressUrl, egressSecret, ev, maxRetries: 3, ct).ConfigureAwait(false);
                     }
                     return;
                 }

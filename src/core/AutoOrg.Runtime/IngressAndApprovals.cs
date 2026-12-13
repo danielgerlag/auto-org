@@ -331,8 +331,18 @@ public sealed class WebhookEgressDispatcher : IDisposable
         _engine.DeliverExternalOutput += DeliverAsync;
     }
 
-    private async Task DeliverAsync(ExternalOutputEvent ev, CancellationToken ct)
+    private Task DeliverAsync(ExternalOutputEvent ev, CancellationToken ct)
+        => PostAsync(_http, _egressUrl, _hmacSecret, ev, _maxRetries, ct);
+
+    public static async Task PostAsync(
+        HttpClient http,
+        string egressUrl,
+        string? hmacSecret,
+        ExternalOutputEvent ev,
+        int maxRetries = 3,
+        CancellationToken ct = default)
     {
+        var retries = Math.Max(1, maxRetries);
         var json = JsonSerializer.Serialize(new
         {
             envelope_id = ev.EnvelopeId,
@@ -344,23 +354,23 @@ public sealed class WebhookEgressDispatcher : IDisposable
         });
         var raw = Encoding.UTF8.GetBytes(json);
 
-        for (int attempt = 1; attempt <= _maxRetries; attempt++)
+        for (int attempt = 1; attempt <= retries; attempt++)
         {
             try
             {
-                using var req = new HttpRequestMessage(HttpMethod.Post, _egressUrl)
+                using var req = new HttpRequestMessage(HttpMethod.Post, egressUrl)
                 {
                     Content = new ByteArrayContent(raw)
                 };
                 req.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/json");
-                if (!string.IsNullOrWhiteSpace(_hmacSecret))
-                    req.Headers.Add("X-AutoOrg-Signature", SignedApprovalVerifier.ComputeWebhookSignature(_hmacSecret, raw));
-                using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+                if (!string.IsNullOrWhiteSpace(hmacSecret))
+                    req.Headers.Add("X-AutoOrg-Signature", SignedApprovalVerifier.ComputeWebhookSignature(hmacSecret, raw));
+                using var resp = await http.SendAsync(req, ct).ConfigureAwait(false);
                 resp.EnsureSuccessStatusCode();
                 return;
             }
-            catch (Exception ex) when ((ex is HttpRequestException or TaskCanceledException) && attempt < _maxRetries && !ct.IsCancellationRequested) { }
-            if (attempt < _maxRetries)
+            catch (Exception ex) when ((ex is HttpRequestException or TaskCanceledException) && attempt < retries && !ct.IsCancellationRequested) { }
+            if (attempt < retries)
                 await Task.Delay(100 * attempt, ct).ConfigureAwait(false);
         }
     }
