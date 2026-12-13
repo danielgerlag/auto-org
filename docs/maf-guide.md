@@ -302,23 +302,92 @@ path = "../data/threads"
 
 ---
 
-## 7. Production durability with Microsoft Orleans (`AutoOrg.Runtime.Orleans`)
+## 7. Multi-node hosting: `OrgFabricEngine` vs. Microsoft Orleans
 
-For multi-replica scale, crash-safe outbox replay, and multi-day human SLA timers (`sla: 8h on_timeout -> default_reject`), host actors on the domain-agnostic `OrgActorGrain`:
+Every `.NET 10` host executes the same verified `.orgir.json` `OrgBundle` through the same pure `OrgStepKernel`. Choose the hosting model that matches your scale and timer requirements:
+
+| Hosting option | Deterministic actors | AI agents, judges & memory | State & clustering |
+| :--- | :--- | :--- | :--- |
+| **`OrgFabricEngine` (single-node)** | Local in-process (`in_memory` or `json_dir`) | Auto-wired (`Foundry`, Copilot SDK, `ScopedMemoryBroker`, budgets) | Single replica |
+| **`OrgFabricEngine` + `OrgClusterRouter`** | Routed by SHA-256 Rendezvous hash over Kubernetes Headless DNS | Auto-wired on calling pod (`[threads]` and `[memories.*]` in shared DB) | `PostgresActorStateStore` (`pg_advisory_lock` + `LoadOneAsync`) + 2s stale-outbox reaper |
+| **`AutoOrg.Runtime.Orleans` (`OrgActorGrain`)** | Native Orleans virtual grains (`{ActorName}::{EntityKey}`) + durable `IRemindable` SLA timers | Bridged via your `IOrleansEffectHost` implementation | Any Orleans persistence provider (`"AutoOrgStore"`) + Orleans clustering (Azure Table, Cosmos, ADO.NET) |
+
+### Option A: Multi-node `OrgFabricEngine` with `OrgClusterRouter`
+
+Wire `PostgresPersistence.Register()`, point `[actors]` at Postgres, attach `OrgClusterRouter` to `engine.ClusterActorForwarder`, expose `POST /internal/deliver`, and run a 2-second background reaper to recover outboxes if a peer pod is `SIGKILL`ed:
+
+```csharp
+PostgresPersistence.Register();
+var router = new OrgClusterRouter(podIp, $"http://{podIp}:8080", headlessDnsHost, peerPort: 8080);
+
+engine.ClusterActorForwarder = async (actorName, key, env, ct) =>
+{
+    var (forwarded, _) = await router.RouteOrForwardAsync(actorName, key, env, ingressPod, ct);
+    return forwarded;
+};
+
+// Background reaper: finishes any pending_outbox abandoned by a SIGKILLed peer pod
+_ = Task.Run(async () =>
+{
+    while (!stoppingToken.IsCancellationRequested)
+    {
+        await Task.Delay(TimeSpan.FromSeconds(2), stoppingToken);
+        await engine.RecoverStaleDistributedOutboxesAsync(TimeSpan.FromSeconds(3), stoppingToken);
+    }
+});
+```
+
+When replicas scale up or down, headless DNS updates the peer ring. Rendezvous hashing reassigns only `~K/N` keys, and the new owner pod acquires a `pg_advisory_lock`, reloads fresh state from Postgres via `LoadOneAsync`, executes, delivers remote emits outside the lock, and clears `pending_outbox` atomically via `jsonb_set`. See `infra/scale-test/dotnet-host/Program.cs` for a complete working host.
+
+### Option B: Microsoft Orleans (`AutoOrg.Runtime.Orleans`)
+
+For native virtual-actor placement, single-activation cluster guarantees without DB row locks, and multi-day human SLA timers (`sla: 8h on_timeout -> default_reject`), host deterministic actors on the generic `OrgActorGrain`.
+
+`OrgActorGrain` binds to `[PersistentState("orgActor", "AutoOrgStore")] IPersistentState<OrleansActorRecord>`, so **any** official Orleans persistence provider works with zero grain code changes (`AddAzureTableGrainStorage`, `AddAzureBlobGrainStorage`, `AddCosmosGrainStorage`, `AddAdoNetGrainStorage`, or `AddMemoryGrainStorage`):
 
 ```csharp
 builder.UseOrleans(silo =>
 {
-    silo.UseAzureStorageClustering(...)
-        .AddAzureTableGrainStorage("org-actors", ...)
-        .UseAzureTableReminderService(...);
+    silo.UseAzureStorageClustering(o => o.TableServiceClient = tableClient)
+        .AddAzureTableGrainStorage("AutoOrgStore", o => o.TableServiceClient = tableClient)
+        .UseAzureTableReminderService(o => o.TableServiceClient = tableClient);
 });
 
 builder.Services.AddSingleton(bundle);
-builder.Services.AddSingleton<IOrleansEffectHost, FoundryOrleansEffectHost>();
+builder.Services.AddSingleton<IOrleansEffectHost, MyOrleansEffectHost>();
 ```
 
-Every keyed `.aorg` actor maps to grain key `"{ActorName}::{EntityKey}"` (for example, `RefundGateActor::T-250`):
-1. `OrgActorGrain` runs `OrgStepKernel` in memory, writes `{FieldsJson, ProcessedEnvelopeIds, PendingOutbox}` atomically via `WriteStateAsync()`, and only then flushes irreversible tool calls.
-2. If the pod crashes mid-outbox, the next activation resumes pending outbox items with the exact same `IdempotencyKey`.
-3. `request_approval` registers an Orleans Reminder for the role's `sla` duration so `on_timeout` fires reliably across restarts.
+Implement `IOrleansEffectHost` to bridge pre-commit effects, post-commit outbox dispatch (tools, memories, emits to downstream `IOrgActorGrain`s or AI agents), and SLA escalations:
+
+```csharp
+public sealed class MyOrleansEffectHost(
+    OrgBundle bundle,
+    IGrainFactory grains,
+    IMemoryStoreBackend auditLog) : IOrleansEffectHost
+{
+    public Task<object?> ExecutePreCommitAsync(string corrId, string actor, PreCommitEffect effect, CancellationToken ct = default)
+        => /* invoke read-only tools, extern fn, or judge driver */;
+
+    public async Task DispatchOutboxItemAsync(string corrId, string actor, string key, PendingOutboxItemDto item, CancellationToken ct = default)
+    {
+        // Switch on item.Kind: "irreversible_tool", "append_memory", "emit", "request_approval"
+        // For "emit" targeting another actor, call grains.GetGrain<IOrgActorGrain>($"{target}::{targetKey}").ReceiveEnvelopeAsync(...)
+    }
+
+    public Task RecordSlaEscalationAsync(string corrId, string actor, string key, string role, string outcome, CancellationToken ct = default)
+        => /* notify escalation channel */;
+}
+```
+
+Every keyed `.aorg` actor maps to grain key `"{ActorName}::{EntityKey}"` (for example, `RefundGateActor::T-250`, or `MetricsActor::__singleton__` for unkeyed actors):
+1. `OrgActorGrain` runs `OrgStepKernel` in memory, writes `{FieldsJson, ProcessedEnvelopeIds, StashedEnvelopes, PendingOutbox}` atomically via `storage.WriteStateAsync()`, and only then flushes irreversible tool calls and downstream emits.
+2. Shared/private `[memories.*]` and AI agent `[threads]` stay on `auto-org`'s own `IMemoryStoreBackend` / `IAgentThreadStore` backends; `"AutoOrgStore"` stores only per-actor grain state.
+3. `request_approval` registers an Orleans Reminder for the role's `sla` duration so `on_timeout` fires reliably across restarts and silo migrations.
+
+See `infra/scale-test/orleans-host/Program.cs` for a complete clustered AKS host.
+
+### How AI agents behave across multiple nodes
+
+- **Stateless agents** (no `thread_by`) have no per-instance state and run on whichever pod handles the turn, reading and writing shared `[memories.*]`.
+- **Stateful agents (`thread_by(key_field)`)** load and save conversation history in `[threads]` (`PostgresAgentThreadStore`, `AzureTable`, or `Cosmos`) on every turn, so subsequent turns move freely across pods.
+- **Concurrent same-key caveat:** `ClusterActorForwarder` routes deterministic actors, while AI agent turns execute locally on the calling pod (with process-local `_threadLocks`). If two requests for the exact same `(AgentName, threadKey)` arrive simultaneously on different pods, route `thread_by` agent traffic through `OrgClusterRouter` or serialize on a shared lock to prevent concurrent thread overwrites.

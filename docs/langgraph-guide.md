@@ -220,6 +220,47 @@ protocol = "responses"
 
 ---
 
-## 8. Multi-replica and singleton actor safety
+## 8. Multi-replica clustering, routing, and AI agent state
 
-LangGraph's `thread_id` isolates execution per correlation ID (`ticket_id`, `task_id`, `session_id`). If your `.aorg` spec contains a singleton actor shared across different correlation IDs (such as a global budget ledger), `assert_embedded_graph_safe(bundle)` flags it at startup so you route that actor to a serialized actor backend (Orleans, Dapr Actors, or a Postgres-locked worker) instead of running unserialized copies inside concurrent LangGraph threads.
+In a single-process deployment, LangGraph's `thread_id` isolates execution per correlation ID (`ticket_id`, `task_id`, `session_id`). If your `.aorg` spec contains a singleton actor shared across different correlation IDs (such as a global metrics or budget ledger), `assert_embedded_graph_safe(bundle)` flags it at startup so you back it with a distributed store rather than unserialized in-memory state.
+
+### Multi-pod clustering with `OrgClusterRouter` + PostgreSQL
+
+To scale `AutoOrgLangGraphEngine` horizontally across multiple Kubernetes pods behind a load balancer:
+
+1. Bind `[actors]` to `postgres` (`PostgresActorStateStore` sets `is_distributed = True`, acquires a session `pg_advisory_lock` per `(actor, key)`, and reloads fresh state via `load_one` on every turn).
+2. Attach `OrgClusterRouter` to `engine.cluster_actor_forwarder` so every `(actor, key)` (including `__singleton__` actors) routes deterministically via SHA-256 Rendezvous hashing over a Kubernetes Headless Service (`POST /internal/deliver`).
+3. Run a 2-second background daemon thread calling `engine.recover_stale_distributed_outboxes(min_age_seconds=3.0)` so any outbox interrupted by a pod `SIGKILL` is completed idempotently by a surviving pod.
+
+```python
+import threading, time
+from autoorg import AutoOrgLangGraphEngine, OrgClusterRouter
+
+router = OrgClusterRouter(
+    self_peer_id=pod_ip,
+    self_base_url=f"http://{pod_ip}:8080",
+    headless_dns_host="autoorg-python-headless.autoorg-scale.svc.cluster.local",
+    peer_port=8080,
+)
+
+def forward_actor(actor_name: str, key: str, env: dict) -> bool:
+    forwarded, _ = router.route_or_forward(actor_name, key, env, ingress_pod=current_ingress_pod)
+    return forwarded
+
+engine.cluster_actor_forwarder = forward_actor
+
+def outbox_reaper() -> None:
+    while True:
+        time.sleep(2.0)
+        engine.recover_stale_distributed_outboxes(min_age_seconds=3.0)
+
+threading.Thread(target=outbox_reaper, daemon=True).start()
+```
+
+When `cluster_actor_forwarder` is set, `AutoOrgLangGraphEngine` releases `_upgrade_lock` before network forwarding, scopes LangGraph's in-memory checkpointer `thread_id` per envelope so re-entrant `Pod A -> Pod B -> Pod A` hops never collide, and holds clearing `pending_outbox` (atomically via `jsonb_set`) until remote `emit` calls succeed. See `infra/scale-test/python-host/server.py` for a complete clustered host.
+
+### How AI agents move across pods
+
+- **Stateless agents** (no `thread_by`) execute on whichever pod dispatches the turn, sharing `[memories.*]` through Postgres, Cosmos DB, Foundry, or `git_memory_graph`.
+- **Stateful agents (`thread_by(key_field)`)** persist conversation history externally via `[threads]` (`postgres`, `azure_table`, or `cosmos`), so subsequent turns transparently resume on whichever pod handles them.
+- **Concurrent same-key caveat:** `cluster_actor_forwarder` routes deterministic actors only; AI agent turns execute locally on the calling pod. If two requests for the same `(AgentName, threadKey)` can arrive concurrently on different pods, route `thread_by` agent traffic through `OrgClusterRouter` or add a distributed lock around thread load/save.
