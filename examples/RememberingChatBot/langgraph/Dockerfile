@@ -2,8 +2,9 @@
 #   docker build -f examples/RememberingChatBot/langgraph/Dockerfile -t remembering-chatbot-langgraph .
 FROM python:3.12-slim
 WORKDIR /app
+COPY src/python/autoorg-core /app/src/python/autoorg-core
 COPY src/langgraph /app/src/langgraph
-RUN pip install --no-cache-dir /app/src/langgraph
+RUN pip install --no-cache-dir /app/src/python/autoorg-core /app/src/langgraph
 COPY examples/RememberingChatBot/bindings /app/bindings
 COPY examples/RememberingChatBot/web /app/web
 COPY examples/RememberingChatBot/langgraph /app/langgraph

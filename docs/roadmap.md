@@ -55,7 +55,7 @@ A single `.NET 10` server binary and chiseled container image (`aorg-server`) th
 
 Immutable single-org server configured statically at startup via `--spec` / `--bundle` and `--bindings`:
 
-- **Zero-dependency dev workflow.** `aorg-server --mode appliance --spec company.aorg --bindings aorg.dev.toml --ui --watch` auto-compiles and BFS-verifies on boot, hot-reloads on file edits (via `HotSwapLawBundle` / `UpgradeBundleAsync`), defaults to `in_memory` / `json_dir`, and serves the live Visualizer UI plus an interactive Approval Inbox on one port.
+- **Zero-dependency dev workflow.** `aorg-server --mode appliance --spec company.aorg --bindings aorg.dev.toml --ui --watch` auto-compiles and BFS-verifies on boot, hot-reloads on file edits (via `HotSwapBundle` / `UpgradeBundleAsync`), defaults to `in_memory` / `json_dir`, and serves the live Visualizer UI plus an interactive Approval Inbox on one port.
 - **Immutable production container.** `aorg-server --mode appliance --bundle company.orgir.json --bindings aorg.prod.toml` enforces `ProofPolicy.Production` / `StrictFormal`, rejects unverified specs, and binds all `tool` declarations to declarative MCP, HTTP, OpenAPI, or A2A backends in TOML.
 - **Turnkey horizontal scaling.** Supports `--cluster none | rendezvous | orleans`:
   - `rendezvous`: Kubernetes Headless DNS + `OrgClusterRouter` + `PostgresActorStateStore` (`pg_advisory_lock` + `LoadOneAsync`) + 2-second autonomous stale-outbox reaper.

@@ -15,7 +15,14 @@ An interactive web app built on `auto-org` (available on **both MAF `.NET 10` an
 
 ## Run the Interactive Studio Web App (`http://localhost:8084`)
 
+Configure `FOUNDRY_ENDPOINT`, sign in with `az login`, and match the model deployments in `bindings/aorg.dev.toml` to your Foundry resource. Rendering also needs `ffmpeg`, `ffprobe`, and Playwright's browser dependencies. Configure the TTS endpoint/deployment or use the macOS `say` fallback.
+
+On a fresh clone, restore the pinned Playwright skill before verifying or starting the MAF app:
+
 ```bash
+aorg fetch examples/TutorialVideoStudio/video-studio.aorg
+aorg verify examples/TutorialVideoStudio/video-studio.aorg
+
 # MAF (.NET 10) Web App
 dotnet run --project examples/TutorialVideoStudio/maf
 

@@ -183,6 +183,14 @@ public static partial class RemoteSourceResolver
                 if (string.Equals(Sha256Hex(cachedContent), existing.ContentSha256, StringComparison.OrdinalIgnoreCase))
                     return new RemoteFetchResult(uri, kind, existing.ResolvedCommit, existing.ContentSha256, FromCache: true);
             }
+            var restoredContent = await DownloadStringAsync(client, existing.ResolvedUrl, ct).ConfigureAwait(false);
+            if (!string.Equals(Sha256Hex(restoredContent), existing.ContentSha256, StringComparison.OrdinalIgnoreCase))
+                throw new OrgBundleIntegrityException(
+                    $"Integrity check FAILED for remote {kind} '{uri}': downloaded content does not match aorg.lock. " +
+                    "Use `aorg fetch --update` only when intentionally updating the pinned dependency.");
+            Directory.CreateDirectory(Path.GetDirectoryName(existingCache)!);
+            await File.WriteAllTextAsync(existingCache, restoredContent, new UTF8Encoding(false), ct).ConfigureAwait(false);
+            return new RemoteFetchResult(uri, kind, existing.ResolvedCommit, existing.ContentSha256, FromCache: false);
         }
 
         string resolvedUrl;

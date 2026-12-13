@@ -18,6 +18,27 @@ Because `auto-org` separates deterministic law (`OrgBundle` and the Sans-I/O `Or
 | 3. Trace replay and conformance | None | None | `aorg replay`, `aorg conformance`, `aorg diff` | Production incident regressions, .NET and Python parity drift, breaking contract changes |
 | 4. Dry-runs and simulated worlds | Foundry LLMs (optional for 0-LLM specs) | None (mocked / in-memory) | `aorg run --mock-tools`, `aorg viz --mock-tools`, simulated world agents | Prompt quality, multi-turn negotiation behavior, human-gate UX, end-to-end tool schemas |
 
+## Check the shipped examples
+
+From the repository root, use Python 3.12 and the .NET 10 SDK:
+
+```bash
+python3.12 -m venv .venv
+.venv/bin/python -m pip install -e "src/python/autoorg-core" -e "src/langgraph[dev,sqlite]"
+
+# One-time network preparation: restore the public skill pinned in aorg.lock.
+# This does not update the dependency or require a Foundry account.
+dotnet run --project src/core/AutoOrg.Cli -- fetch examples/TutorialVideoStudio/video-studio.aorg
+
+.venv/bin/python scripts/verify_examples.py --report /tmp/autoorg-examples.json
+```
+
+The runner verifies every shipped spec (including the deliberately failing factory), compares shipped bundle hashes, builds every .NET example, and runs the offline examples in both runtimes. It exercises learning-curve mutations, curation, tuning, shadow evaluation, replay, scaffolding, conformance export, and .NET certification in temporary directories without changing example bindings or data. It also compiles and exercises the C# adapter snippets, executes the kernel/approval snippets below, and tests the FastAPI guide with a real local engine, SQLite, and fake judge/agent/tool adapters.
+
+Use `--group dotnet`, `--group python`, or `--group snippets` for a smaller run, or `--group inventory` to list documentation blocks without executing examples. `--python /path/to/python` selects the interpreter containing the Python dependencies; otherwise the root `.venv` is preferred. Each child command has a 180-second timeout, adjustable with `--timeout`.
+
+The JSON report distinguishes **executed**, **syntax-only**, **parse-only**, and **needs-context-verification** blocks. Parsing a language fragment is not semantic verification. Live apps, model calls, remote mutations, PostgreSQL, container builds, and Azure deployment are not exercised by this offline runner; they remain explicitly unverified. A zero exit code means no attempted check failed, not that those blocked paths passed. CI runs the same offline groups and retains their reports.
+
 ---
 
 ## 1. Zero-LLM formal verification (`aorg verify`)
@@ -45,36 +66,41 @@ Because `OrgModelChecker` treats every AI `agent` as adversarially prompt-inject
 
 ### C# (xUnit): testing `ensures` rollback and outbox idempotency
 
-```csharp
-var spec = AorgParser.Parse(File.ReadAllText("sales-org.aorg"));
-var kernel = new OrgStepKernel(spec);
-var actor = spec.Actors.First(a => a.Name == "PayoutActor");
-var initial = kernel.CreateInitialState(actor);
+Run this test from the repository root with `AutoOrg.Core`, `AutoOrg.Runtime`, and xUnit imported:
 
-var env = new OrgEnvelope("env-1", "TX1", "Customer", "PayoutActor", "PayoutReq",
-    new Dictionary<string, object?> { ["tx_id"] = "TX1", ["captured"] = 100, ["days_used"] = 5 });
+```csharp
+var spec = AorgParser.Parse(File.ReadAllText("examples/ExternContractGate/refund-calculator.aorg"));
+var kernel = new OrgStepKernel(spec);
+var actor = spec.Actors.First(a => a.Name == "RefundDesk");
+var initial = ActorInstanceState.CreateInitial(actor);
+
+var env = new OrgEnvelope("env-1", "TX1", "Customer", "RefundDesk", "RefundRequest",
+    new Dictionary<string, object?> { ["order_id"] = "TX1", ["captured_usd"] = 100, ["days_used"] = 5 });
 
 // 1. Faulty extern fn returns 150 (> captured=100) -> kernel rolls back before touching Outbox
 var bad = kernel.BeginTurn(actor, "TX1", initial, env);
 var need = Assert.IsType<NeedPreCommitEffect>(bad.Advance());
 var violated = Assert.IsType<ContractViolation>(bad.Resume(need.ContinuationId, 150));
 Assert.Equal("ENSURES_VIOLATION", violated.Code);
-Assert.Equal(false, initial.Fields["paid"]);
+Assert.Equal(false, initial.Fields["settled"]);
 
 // 2. Valid extern fn returns 80 -> commits state + emits deterministic IdempotencyKey
 var good = kernel.BeginTurn(actor, "TX1", initial, env);
 var need2 = Assert.IsType<NeedPreCommitEffect>(good.Advance());
 var committed = Assert.IsType<Committed>(good.Resume(need2.ContinuationId, 80));
-var outbox = Assert.IsType<InvokeIrreversibleToolOutbox>(Assert.Single(committed.Outbox));
-Assert.Equal("TwoPhaseOrg:PayoutActor:TX1:env-1:1", outbox.IdempotencyKey);
+var outbox = Assert.Single(committed.Outbox.OfType<InvokeIrreversibleToolOutbox>());
+Assert.Equal("ExternContractGate:RefundDesk:TX1:env-1:1", outbox.IdempotencyKey);
 ```
 
 ### Python (pytest): testing LangGraph `interrupt()` offline with a fake judge and agent
 
 ```python
+import json
+from pathlib import Path
 from langgraph.types import Command
 from autoorg import materialize_langgraph_org
 
+bundle = json.loads(Path("examples/SimpleSupportDesk/langgraph/desk.orgir.json").read_text())
 payouts = []
 graph, mem_proxy, _ = materialize_langgraph_org(
     bundle,
@@ -88,6 +114,18 @@ graph, mem_proxy, _ = materialize_langgraph_org(
 )
 
 cfg = {"configurable": {"thread_id": "T-250"}}
+initial_state = {
+    "correlation_id": "T-250",
+    "queue": [{
+        "envelope_id": "ticket-250", "sender": "Customer", "target": "RefundGateActor",
+        "msg_type": "CustomerTicket",
+        "payload": {"ticket_id": "T-250", "body": "3-day outage, refund $250"},
+    }],
+    "actor_states": {},
+    "processed_ids": {},
+    "external_outputs": [],
+    "pending_approval": None,
+}
 paused = graph.invoke(initial_state, config=cfg)
 assert "__interrupt__" in paused and len(payouts) == 0  # Paused on Manager gate
 
