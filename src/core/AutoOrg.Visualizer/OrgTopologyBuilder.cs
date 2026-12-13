@@ -1,6 +1,8 @@
 using AutoOrg.Core;
 using AutoOrg.Runtime.Foundry;
 using AutoOrg.Verify;
+using AutoOrg.Runtime;
+using AutoOrg.Runtime.Maf;
 
 namespace AutoOrg.Visualizer;
 
@@ -33,7 +35,7 @@ public static class OrgTopologyBuilder
 {
     public static object BuildTopology(
         OrgSpec spec,
-        FoundryRuntimeConfig config,
+        OrgRuntimeConfig config,
         VerificationReport? verifyReport)
     {
         var nodes = new List<GraphNode>();

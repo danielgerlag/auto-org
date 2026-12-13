@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
 using AutoOrg.Core;
+using AutoOrg.Runtime;
 using AutoOrg.Runtime.Foundry;
 using GitHubSoftwareFactory.Contracts;
 
@@ -203,9 +204,9 @@ public sealed class GitHubFactoryToolModule : IOrgToolModule
         AppDomain.CurrentDomain.ProcessExit += (_, _) => pool.Dispose();
         return
         [
-            AutoOrg.Runtime.Foundry.TypedContractBridge.AdaptTool<IGitWorkspaceTool>(new GitWorkspaceToolAdapter(pool)),
-            AutoOrg.Runtime.Foundry.TypedContractBridge.AdaptTool<ITestRunnerTool>(new TestRunnerToolAdapter(pool)),
-            AutoOrg.Runtime.Foundry.TypedContractBridge.AdaptTool<IGitHubApiTool>(new GitHubApiToolAdapter(pool))
+            AutoOrg.Runtime.Maf.TypedContractBridge.AdaptTool<IGitWorkspaceTool>(new GitWorkspaceToolAdapter(pool)),
+            AutoOrg.Runtime.Maf.TypedContractBridge.AdaptTool<ITestRunnerTool>(new TestRunnerToolAdapter(pool)),
+            AutoOrg.Runtime.Maf.TypedContractBridge.AdaptTool<IGitHubApiTool>(new GitHubApiToolAdapter(pool))
         ];
     }
 

@@ -20,6 +20,11 @@ export default defineConfig({
   appearance: 'dark',
   lastUpdated: true,
   cleanUrls: true,
+  // docs/bedrock.md lands with the Bedrock provider PR. The AWS guide links to it
+  // before that file is on this branch.
+  ignoreDeadLinks: [
+    /bedrock/
+  ],
 
   head: [
     ['link', { rel: 'icon', type: 'image/svg+xml', href: '/auto-org/logo.svg' }],
@@ -78,7 +83,8 @@ export default defineConfig({
           { text: 'Self-Learning Loop Tutorial', link: '/self-learning-tutorial' },
           { text: 'MAF (.NET) Integration', link: '/maf-guide' },
           { text: 'LangGraph (Python) Integration', link: '/langgraph-guide' },
-          { text: 'Deploying to Azure', link: '/deploy-azure' }
+          { text: 'Deploying to Azure', link: '/deploy-azure' },
+          { text: 'Deploying to AWS', link: '/deploy-aws' }
         ]
       },
       {
@@ -103,6 +109,7 @@ export default defineConfig({
           { text: 'Formal Verification', link: '/verification' },
           { text: 'Testing & Simulation', link: '/testing' },
           { text: 'Runtimes Overview', link: '/runtimes' },
+          { text: 'Amazon Bedrock', link: '/bedrock' },
           { text: 'No-Code Server (aorg-server)', link: '/server' },
           { text: 'Runtime Target Spec', link: '/runtime-target-spec' },
           { text: 'CLI & Authoring Skills', link: '/cli' }
@@ -131,7 +138,8 @@ export default defineConfig({
           { text: 'Self-Learning Loop Tutorial', link: '/self-learning-tutorial' },
           { text: 'MAF (.NET) Integration', link: '/maf-guide' },
           { text: 'LangGraph (Python) Integration', link: '/langgraph-guide' },
-          { text: 'Deploying to Azure', link: '/deploy-azure' }
+          { text: 'Deploying to Azure', link: '/deploy-azure' },
+          { text: 'Deploying to AWS', link: '/deploy-aws' }
         ]
       },
       {
@@ -165,6 +173,7 @@ export default defineConfig({
         collapsed: false,
         items: [
           { text: 'Runtimes Overview', link: '/runtimes' },
+          { text: 'Amazon Bedrock', link: '/bedrock' },
           { text: 'No-Code Server (aorg-server)', link: '/server' },
           { text: 'Runtime Target Spec', link: '/runtime-target-spec' },
           { text: 'CLI & Authoring Skills', link: '/cli' },

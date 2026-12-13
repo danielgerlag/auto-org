@@ -11,6 +11,8 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using AutoOrg.Runtime;
+using AutoOrg.Runtime.Maf;
 
 namespace AutoOrg.Visualizer;
 
@@ -21,7 +23,7 @@ public sealed record VisualizerOptions(
     VerificationReport? VerifyReport,
     VerificationReport? CounterexampleDemoReport,
     OrgFabricEngine Engine,
-    FoundryRuntimeConfig FoundryConfig,
+    OrgRuntimeConfig FoundryConfig,
     InteractiveApprovalBroker ApprovalBroker,
     IReadOnlyList<VisualizerScenario> PresetScenarios,
     int Port = 5179,

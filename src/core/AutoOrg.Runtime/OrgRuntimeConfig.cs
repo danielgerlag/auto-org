@@ -1,0 +1,137 @@
+using AutoOrg.Core;
+
+namespace AutoOrg.Runtime;
+
+public sealed record ModelTierBinding(
+    string Deployment,
+    string Protocol = "",
+    string Provider = "foundry",
+    string? ReasoningEffort = null,
+    IReadOnlyList<string>? AllowBuiltinTools = null,
+    string? SystemMessageMode = null,
+    double InputUsdPer1M = 0.0,
+    double OutputUsdPer1M = 0.0);
+
+public sealed record DecisionTierBinding(
+    string Deployment,
+    string Mode = "",
+    string Provider = "foundry");
+
+/// <summary>
+/// Provider-neutral runtime bindings. Model vendors read their own section from <see cref="Providers"/>
+/// (<c>foundry</c>, <c>bedrock</c>, …). This type does not know what those keys mean.
+/// </summary>
+public sealed record OrgRuntimeConfig(
+    IReadOnlyDictionary<string, ModelTierBinding> ModelTiers,
+    IReadOnlyDictionary<string, DecisionTierBinding> DecisionTiers,
+    IReadOnlyDictionary<string, IReadOnlyDictionary<string, string>>? Providers = null,
+    IReadOnlyDictionary<string, double>? TunableOverrides = null,
+    IReadOnlyDictionary<string, MemoryBindingEntry>? MemoryBindings = null,
+    string? BaseDirectory = null,
+    ThreadStoreBindingEntry? ThreadBinding = null,
+    IReadOnlyDictionary<string, ToolBindingEntry>? ToolBindings = null,
+    IReadOnlyDictionary<string, SkillBindingEntry>? SkillBindings = null,
+    CopilotBindingEntry? CopilotBinding = null,
+    CompactionBindingEntry? ThreadCompaction = null,
+    IReadOnlyDictionary<string, CompactionBindingEntry>? AgentCompactions = null,
+    ActorStoreBindingEntry? ActorBinding = null,
+    CheckpointerBindingEntry? CheckpointerBinding = null,
+    TelemetryBindingEntry? TelemetryBinding = null,
+    ShadowBindingEntry? ShadowBinding = null,
+    IReadOnlyDictionary<string, ExternBindingEntry>? ExternBindings = null,
+    ServerBindingEntry? ServerBinding = null)
+{
+    public IReadOnlyDictionary<string, IReadOnlyDictionary<string, string>> ProviderSettings =>
+        Providers ?? new Dictionary<string, IReadOnlyDictionary<string, string>>(StringComparer.OrdinalIgnoreCase);
+
+    public string? ProviderValue(string provider, string key)
+    {
+        if (ProviderSettings.TryGetValue(provider, out var section)
+            && section.TryGetValue(key, out var value)
+            && !string.IsNullOrWhiteSpace(value)
+            && !value.Contains("${", StringComparison.Ordinal))
+            return value;
+        return null;
+    }
+
+    public OrgRuntimeConfig WithProviderValue(string provider, string key, string value)
+    {
+        var providers = new Dictionary<string, IReadOnlyDictionary<string, string>>(ProviderSettings, StringComparer.OrdinalIgnoreCase);
+        var section = providers.TryGetValue(provider, out var existing)
+            ? new Dictionary<string, string>(existing, StringComparer.Ordinal)
+            : new Dictionary<string, string>(StringComparer.Ordinal);
+        section[key] = value;
+        providers[provider] = section;
+        return this with { Providers = providers };
+    }
+
+    public static IReadOnlyDictionary<string, IReadOnlyDictionary<string, string>> Section(
+        string provider, params (string Key, string Value)[] pairs)
+    {
+        var section = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var (key, value) in pairs)
+            section[key] = value;
+        return new Dictionary<string, IReadOnlyDictionary<string, string>>(StringComparer.OrdinalIgnoreCase)
+        {
+            [provider] = section
+        };
+    }
+
+    public CompactionBindingEntry? ResolveCompaction(string agentName)
+    {
+        if (AgentCompactions is not null && AgentCompactions.TryGetValue(agentName, out var perAgent))
+            return perAgent;
+        return ThreadCompaction;
+    }
+
+    public static OrgRuntimeConfig FromBindingsFile(string tomlPath, OrgSpec spec)
+    {
+        var parsed = OrgBindingsLoader.LoadFile(tomlPath);
+        return FromParsed(parsed, spec, Path.GetDirectoryName(Path.GetFullPath(tomlPath)));
+    }
+
+    public static OrgRuntimeConfig FromParsed(OrgBindingsConfig parsed, OrgSpec spec, string? baseDirectory)
+    {
+        OrgBindingsLoader.ValidateAgainstSpec(parsed, spec);
+        return new OrgRuntimeConfig(
+            ModelTiers: parsed.ModelTiers.ToDictionary(
+                kv => kv.Key,
+                kv => new ModelTierBinding(
+                    kv.Value.Deployment,
+                    kv.Value.Protocol,
+                    kv.Value.Provider,
+                    kv.Value.ReasoningEffort,
+                    kv.Value.AllowBuiltinTools,
+                    kv.Value.SystemMessageMode,
+                    kv.Value.InputUsdPer1M,
+                    kv.Value.OutputUsdPer1M),
+                StringComparer.Ordinal),
+            DecisionTiers: parsed.DecisionTiers.ToDictionary(
+                kv => kv.Key,
+                kv => new DecisionTierBinding(kv.Value.Deployment, kv.Value.Mode, kv.Value.Provider),
+                StringComparer.Ordinal),
+            Providers: parsed.Providers,
+            TunableOverrides: parsed.Tunables.Count > 0 ? parsed.Tunables : null,
+            MemoryBindings: parsed.MemoryBindings.Count > 0 ? parsed.MemoryBindings : null,
+            BaseDirectory: baseDirectory,
+            ThreadBinding: parsed.Threads,
+            ToolBindings: parsed.ToolBindings.Count > 0 ? parsed.ToolBindings : null,
+            SkillBindings: parsed.SkillBindings.Count > 0 ? parsed.SkillBindings : null,
+            CopilotBinding: parsed.Copilot,
+            ThreadCompaction: parsed.ThreadCompaction,
+            AgentCompactions: parsed.AgentCompactionBindings.Count > 0 ? parsed.AgentCompactionBindings : null,
+            ActorBinding: parsed.Actors,
+            CheckpointerBinding: parsed.Checkpointer,
+            TelemetryBinding: parsed.Telemetry,
+            ShadowBinding: parsed.Shadow,
+            ExternBindings: parsed.ExternBindings.Count > 0 ? parsed.ExternBindings : null,
+            ServerBinding: parsed.Server);
+    }
+}
+
+public sealed record JudgeExecutionResult(
+    Dictionary<string, object?> JudgmentValue,
+    long LatencyMs,
+    int InputTokens,
+    int OutputTokens,
+    string RawTelemetrySummary);

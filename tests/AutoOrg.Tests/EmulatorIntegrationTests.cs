@@ -9,6 +9,8 @@ using AutoOrg.Telemetry.Otlp;
 using AutoOrg.Verify;
 using OpenTelemetry.Trace;
 using Xunit;
+using AutoOrg.Runtime;
+using AutoOrg.Runtime.Maf;
 
 namespace AutoOrg.Tests;
 
@@ -142,7 +144,7 @@ public sealed class EmulatorIntegrationTests
 
                 var bundle = BuildBundle();
                 await File.WriteAllTextAsync(bundlePath, bundle.ToManifestJson());
-                var cfg = FoundryRuntimeConfig.FromBindingsFile(tomlPath, bundle.Spec);
+                var cfg = OrgRuntimeConfig.FromBindingsFile(tomlPath, bundle.Spec);
                 Assert.Equal("unit-replay-svc", cfg.TelemetryBinding?.ServiceName);
 
                 var payout = new RecordingPayoutTool();
@@ -229,7 +231,7 @@ public sealed class EmulatorIntegrationTests
                 table = "Audit{runId}"
                 """);
 
-            var azCfg = FoundryRuntimeConfig.FromBindingsFile(azToml, bundle.Spec);
+            var azCfg = OrgRuntimeConfig.FromBindingsFile(azToml, bundle.Spec);
             var flakyAz = new RecordingPayoutTool(failOnce: true);
             await using (var eng1 = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, azCfg, [flakyAz], new AutoApproveHumanHandler()))
             {
@@ -292,7 +294,7 @@ public sealed class EmulatorIntegrationTests
                 replay_log = "pg-flight.jsonl"
                 """);
 
-            var pgCfg = FoundryRuntimeConfig.FromBindingsFile(pgToml, bundle.Spec);
+            var pgCfg = OrgRuntimeConfig.FromBindingsFile(pgToml, bundle.Spec);
             using var tracerProvider = AutoOrgOtlpTelemetry.StartFromBindings(pgCfg.TelemetryBinding);
             Assert.NotNull(tracerProvider);
 
@@ -393,7 +395,7 @@ public sealed class EmulatorIntegrationTests
                 disable_ssl_verify = "true"
                 """);
 
-            var cfg = FoundryRuntimeConfig.FromBindingsFile(toml, bundle.Spec);
+            var cfg = OrgRuntimeConfig.FromBindingsFile(toml, bundle.Spec);
             var payout = new RecordingPayoutTool();
             await using var eng = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, cfg, [payout], new AutoApproveHumanHandler());
             eng.Memory.SeedKeyValue("Notes", $"c-{runId}", "cosmos-ok");

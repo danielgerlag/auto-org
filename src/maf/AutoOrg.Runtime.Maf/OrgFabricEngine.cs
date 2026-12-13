@@ -1,17 +1,12 @@
-using System.ClientModel.Primitives;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Text.Json;
 using AutoOrg.Core;
-using Azure.Core;
-using Azure.Identity;
+using AutoOrg.Runtime;
 using Microsoft.Agents.AI;
 using Microsoft.Extensions.AI;
-using OpenAI;
-using OpenAI.Chat;
-using OpenAI.Responses;
 
-namespace AutoOrg.Runtime.Foundry;
+namespace AutoOrg.Runtime.Maf;
 
 /// <summary>
 /// Plane 1 Target Runtime for Microsoft Agent Framework / Microsoft Foundry.
@@ -24,10 +19,8 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
     private OrgSpec _spec;
     private OrgStepKernel _kernel;
     private readonly ProofPolicy _proofPolicy;
-    private readonly FoundryRuntimeConfig _config;
-    private readonly OpenAIClient? _openAiClient;
-    private readonly FoundryJudgeDriver _judgeDriver;
-    private readonly CopilotSdkAgentHost _copilotHost;
+    private readonly OrgRuntimeConfig _config;
+    private readonly List<IOrgModelDriver> _drivers;
     private readonly Dictionary<string, IOrgToolAdapter> _tools;
     private readonly IHumanApprovalHandler _approvalHandler;
     private readonly IOrgExternDispatcher? _externDispatcher;
@@ -103,14 +96,14 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
     public OrgFabricEngine(
         OrgBundle bundle,
         ProofPolicy proofPolicy,
-        FoundryRuntimeConfig config,
+        OrgRuntimeConfig config,
         IEnumerable<IOrgToolAdapter> toolAdapters,
         IHumanApprovalHandler approvalHandler,
         IOrgExternDispatcher? externDispatcher = null,
-        TokenCredential? credential = null,
         IActorStateStore? actorStateStore = null,
         IReminderStore? reminderStore = null,
-        TimeProvider? timeProvider = null)
+        TimeProvider? timeProvider = null,
+        IEnumerable<IOrgModelDriver>? modelDrivers = null)
     {
         bundle.VerifyIntegrity(proofPolicy);
         _bundle = bundle;
@@ -125,23 +118,16 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
         _externDispatcher = externDispatcher;
         _kernel = new OrgStepKernel(_spec, config.TunableOverrides);
 
-        var cred = credential ?? new DefaultAzureCredential();
-        if (!string.IsNullOrWhiteSpace(config.Endpoint))
+        _drivers = (modelDrivers ?? OrgModelDriverRegistry.CreateAll(config)).ToList();
+        foreach (var driver in _drivers)
+            driver.Validate(config);
+        RequireDriversForSpec(_spec, config);
+        Func<string, string, float[]?>? embedder = null;
+        foreach (var driver in _drivers)
         {
-            var authPolicy = new BearerTokenPolicy(cred, "https://cognitiveservices.azure.com/.default");
-#pragma warning disable OPENAI001
-            _openAiClient = new OpenAIClient(authPolicy, new OpenAIClientOptions
-            {
-                Endpoint = new Uri($"{config.Endpoint.TrimEnd('/')}/openai/v1")
-            });
-#pragma warning restore OPENAI001
+            embedder = driver.TryCreateEmbedder();
+            if (embedder is not null) break;
         }
-
-        _judgeDriver = new FoundryJudgeDriver(config, cred);
-        _copilotHost = new CopilotSdkAgentHost(config.CopilotBinding, config.BaseDirectory);
-        Func<string, string, float[]?>? embedder = _openAiClient is not null
-            ? (dep, text) => _openAiClient.GetEmbeddingClient(dep).GenerateEmbedding(text).Value.ToFloats().ToArray()
-            : null;
         Memory = new ScopedMemoryBroker(_spec, config.MemoryBindings, config.BaseDirectory, embedder);
         Threads = AgentThreadStoreFactory.Create(config.ThreadBinding, config.BaseDirectory);
         ActorStore = actorStateStore ?? ActorStateStoreFactory.Create(config.ActorBinding, config.BaseDirectory);
@@ -225,7 +211,10 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
         {
             try { dispRem.Dispose(); } catch { }
         }
-        await _copilotHost.DisposeAsync().ConfigureAwait(false);
+        foreach (var driver in _drivers)
+        {
+            try { await driver.DisposeAsync().ConfigureAwait(false); } catch { }
+        }
         foreach (var tool in _tools.Values)
             if (tool is IDisposable d) d.Dispose();
     }
@@ -245,7 +234,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
         => UpgradeBundleAsync(nextBundle, UpgradePolicy.MigrateInPlace).GetAwaiter().GetResult();
 
     private static (Dictionary<string, (double InputPer1M, double OutputPer1M)> TierPricing, Dictionary<string, double> ToolPricing)
-        BuildPricingMaps(OrgSpec spec, FoundryRuntimeConfig config)
+        BuildPricingMaps(OrgSpec spec, OrgRuntimeConfig config)
     {
         var tierPricing = new Dictionary<string, (double, double)>(StringComparer.Ordinal);
         foreach (var (name, tier) in config.ModelTiers)
@@ -885,8 +874,14 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
         activity?.SetTag("org.actor", actorName);
         activity?.SetTag("org.judge", jdecl.Name);
         EmitPacket(corrId, actorName, jdecl.Name, "judge", "judge");
-        EmitNodeStatus(corrId, jdecl.Name, "active", "evaluating logprobs...");
-        var jRes = await _judgeDriver.EvaluateAsync(jdecl, je.Evidence, ct);
+        if (!_config.DecisionTiers.TryGetValue(jdecl.DecisionTier, out var judgeTier))
+            throw new InvalidOperationException($"Missing DecisionTier binding for '{jdecl.DecisionTier}'.");
+        var judgeDriver = FindJudgeDriver(judgeTier);
+        var judgeProvider = judgeDriver.Name;
+        activity?.SetTag("org.provider", judgeProvider);
+        activity?.SetTag("org.model", judgeTier.Deployment);
+        EmitNodeStatus(corrId, jdecl.Name, "active", $"evaluating {judgeProvider}...");
+        var jRes = await judgeDriver.EvaluateJudgeAsync(jdecl, je.Evidence, ct);
         Budgets.RecordModelUsage(corrId, jdecl.DecisionTier, jRes.InputTokens, jRes.OutputTokens);
         activity?.SetTag("org.latency_ms", jRes.LatencyMs);
         activity?.SetTag("org.summary", jRes.RawTelemetrySummary);
@@ -1229,8 +1224,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
 
         var maxTotalTokens = agent.MaxTokens ?? 250_000;
         var compactionPolicy = _config.ResolveCompaction(agent.Name);
-        using var copilotBudgetCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        CopilotSessionBudgetTracker? copilotBudget = null;
+        PreparedModelAgent? prepared = null;
 
         IChatClient WrapWithCompaction(IChatClient client)
         {
@@ -1239,10 +1233,9 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
 
             IChatClient? summarizerClient = null;
             if (!string.IsNullOrWhiteSpace(compactionPolicy.SummarizerTier)
-                && _openAiClient is not null
                 && _config.ModelTiers.TryGetValue(compactionPolicy.SummarizerTier, out var sumTier))
             {
-                summarizerClient = _openAiClient.GetChatClient(sumTier.Deployment).AsIChatClient();
+                summarizerClient = TryCreateChatClient(sumTier);
             }
 
             return new CompactingChatClient(
@@ -1257,43 +1250,32 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
         AIAgent mafAgent;
         if (_externalAgents.TryGetValue(agent.Name, out var customFactory))
         {
-            IChatClient? guardedClient = _openAiClient is not null
-                ? WrapWithCompaction(new OrgHarnessEnforcingChatClient(_openAiClient.GetChatClient(deployment).AsIChatClient(), agent.Name, agent.MaxTurns, maxTotalTokens))
+            var customChat = TryCreateChatClient(tierBinding);
+            IChatClient? guardedClient = customChat is not null
+                ? WrapWithCompaction(new OrgHarnessEnforcingChatClient(customChat, agent.Name, agent.MaxTurns, maxTotalTokens))
                 : null;
             var shell = new AgentCapabilityShell(
                 agent.Name, corrId, agent.MaxTurns, agent.EscalatesToRole, instructions,
                 aiTools, guardedClient);
             mafAgent = customFactory(shell);
         }
-        else if (string.Equals(tierBinding.Provider, "copilot_sdk", StringComparison.OrdinalIgnoreCase))
-        {
-            (mafAgent, copilotBudget) = await _copilotHost.CreateAgentAsync(
-                agent, tierBinding, instructions, aiTools, maxTotalTokens, copilotBudgetCts, compactionPolicy, ct).ConfigureAwait(false);
-        }
-        else if (string.Equals(tierBinding.Protocol, "responses", StringComparison.OrdinalIgnoreCase))
-        {
-            var client = _openAiClient ?? throw new InvalidOperationException($"Model tier '{agent.ModelTier}' uses Foundry responses protocol but [foundry].endpoint is empty.");
-#pragma warning disable OPENAI001
-            mafAgent = client.GetResponsesClient().AsAIAgent(
-                instructions: instructions,
-                name: agent.Name,
-                description: $"AutoOrg agent {agent.Name}",
-                model: deployment,
-                tools: aiTools,
-                clientFactory: inner => WrapWithCompaction(new OrgHarnessEnforcingChatClient(inner, agent.Name, agent.MaxTurns, maxTotalTokens)));
-#pragma warning restore OPENAI001
-        }
         else
         {
-            var client = _openAiClient ?? throw new InvalidOperationException($"Model tier '{agent.ModelTier}' uses Foundry chat_completions protocol but [foundry].endpoint is empty.");
-            IChatClient guardedChatClient = WrapWithCompaction(new OrgHarnessEnforcingChatClient(
-                client.GetChatClient(deployment).AsIChatClient(), agent.Name, agent.MaxTurns, maxTotalTokens));
-            mafAgent = new ChatClientAgent(
-                chatClient: guardedChatClient,
-                instructions: instructions,
-                name: agent.Name,
-                description: $"AutoOrg agent {agent.Name}",
-                tools: aiTools);
+            var driver = FindDriver(EffectiveProvider(tierBinding.Provider));
+            prepared = await driver.PrepareAgentAsync(new ModelAgentRequest
+            {
+                Agent = agent,
+                Tier = tierBinding,
+                Instructions = instructions,
+                Tools = aiTools,
+                MaxTurns = agent.MaxTurns,
+                MaxTotalTokens = maxTotalTokens,
+                Compaction = compactionPolicy,
+                Config = _config,
+                CancellationToken = ct,
+                Wrap = inner => WrapWithCompaction(new OrgHarnessEnforcingChatClient(inner, agent.Name, agent.MaxTurns, maxTotalTokens))
+            }).ConfigureAwait(false);
+            mafAgent = prepared.Agent;
         }
 
         string userPrompt = $"Inbound Message `{msgType}` from `{sender}`:\n{JsonSerializer.Serialize(payload, new JsonSerializerOptions { WriteIndented = true })}";
@@ -1362,14 +1344,15 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
                 }
             }
 
-            var runCt = copilotBudget is not null ? copilotBudgetCts.Token : ct;
+            var runCt = prepared?.RunToken ?? ct;
             var response = session is not null
                 ? await mafAgent.RunAsync(userPrompt, session, cancellationToken: runCt)
                 : await mafAgent.RunAsync(userPrompt, cancellationToken: runCt);
 
-            inTokens = (int)(response.Usage?.InputTokenCount ?? copilotBudget?.InputTokens ?? 0);
-            outTokens = (int)(response.Usage?.OutputTokenCount ?? copilotBudget?.OutputTokens ?? 0);
-            if (copilotBudget?.ExceededReason is string exceededAfterRun)
+            var harnessBudget = prepared?.ReadBudget() ?? default;
+            inTokens = (int)(response.Usage?.InputTokenCount ?? harnessBudget.InputTokens);
+            outTokens = (int)(response.Usage?.OutputTokenCount ?? harnessBudget.OutputTokens);
+            if (harnessBudget.ExceededReason is string exceededAfterRun)
                 harnessCeilReason = exceededAfterRun;
 
             if (threadKey is not null && session is not null)
@@ -1382,17 +1365,22 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
         {
             harnessCeilReason = hex.Reason;
         }
-        catch (OperationCanceledException) when (!ct.IsCancellationRequested && copilotBudget?.ExceededReason is string exceededCancel)
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested && prepared?.ReadBudget().ExceededReason is string exceededCancel)
         {
             harnessCeilReason = exceededCancel;
-            inTokens = (int)copilotBudget.InputTokens;
-            outTokens = (int)copilotBudget.OutputTokens;
+            var snap = prepared.ReadBudget();
+            inTokens = (int)snap.InputTokens;
+            outTokens = (int)snap.OutputTokens;
         }
         finally
         {
             if (mafAgent is IAsyncDisposable asyncDisposableAgent)
             {
                 try { await asyncDisposableAgent.DisposeAsync().ConfigureAwait(false); } catch { }
+            }
+            if (prepared?.Release is { } release)
+            {
+                try { await release().ConfigureAwait(false); } catch { }
             }
             if (distThreadLock is not null)
             {
@@ -1439,6 +1427,46 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
                 $"Deterministic harness escalation ({reasonTag}) -> {agent.EscalatesToRole}");
         }
     }
+
+    private IOrgModelDriver FindDriver(string provider)
+        => TryFindDriver(provider) ?? throw MissingDriver($"provider '{provider}'");
+
+    private IOrgModelDriver? TryFindDriver(string provider)
+        => _drivers.FirstOrDefault(d => string.Equals(d.Name, provider, StringComparison.OrdinalIgnoreCase));
+
+    private IOrgModelDriver FindJudgeDriver(DecisionTierBinding tier)
+        => _drivers.FirstOrDefault(d => d.HandlesJudge(tier))
+           ?? throw MissingDriver($"judge provider '{EffectiveProvider(tier.Provider)}'");
+
+    private static string EffectiveProvider(string? provider)
+        => string.IsNullOrWhiteSpace(provider) ? "foundry" : provider;
+
+    private static InvalidOperationException MissingDriver(string what) => new(
+        $"No model driver is registered for {what}. " +
+        "Reference the provider package and call its Register() before starting the host " +
+        "(FoundryModelDriver.Register() or BedrockModelDriver.Register()).");
+
+    /// <summary>
+    /// Fails at construction, not at the first turn, when a tier the bundle uses has no registered driver.
+    /// </summary>
+    private void RequireDriversForSpec(OrgSpec spec, OrgRuntimeConfig config)
+    {
+        foreach (var agent in spec.Agents)
+        {
+            if (string.IsNullOrWhiteSpace(agent.ModelTier) || !config.ModelTiers.TryGetValue(agent.ModelTier, out var tier)) continue;
+            if (TryFindDriver(EffectiveProvider(tier.Provider)) is null)
+                throw MissingDriver($"provider '{EffectiveProvider(tier.Provider)}' (model tier '{agent.ModelTier}', agent '{agent.Name}')");
+        }
+        foreach (var judge in spec.Judges)
+        {
+            if (!config.DecisionTiers.TryGetValue(judge.DecisionTier, out var tier)) continue;
+            if (!_drivers.Any(d => d.HandlesJudge(tier)))
+                throw MissingDriver($"judge provider '{EffectiveProvider(tier.Provider)}' (decision tier '{judge.DecisionTier}', judge '{judge.Name}')");
+        }
+    }
+
+    private IChatClient? TryCreateChatClient(ModelTierBinding tier)
+        => TryFindDriver(EffectiveProvider(tier.Provider))?.TryCreateChatClient(tier);
 
     private IList<AITool> BuildAgentCapabilityTools(
         string corrId,

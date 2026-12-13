@@ -1,7 +1,8 @@
 using AutoOrg.Core;
-using AutoOrg.Runtime.Foundry;
 using AutoOrg.Verify;
 using SelfTuningFraudDesk.Contracts;
+using AutoOrg.Runtime;
+using AutoOrg.Runtime.Maf;
 
 var exampleDir = File.Exists(Path.Combine(Directory.GetCurrentDirectory(), "fraud-desk.aorg"))
     ? Directory.GetCurrentDirectory()
@@ -27,7 +28,7 @@ var bundle = OrgBundle.Build(spec, aorgSource, new ProofAttestation(
 Console.WriteLine($"Verified `{spec.Name}` ({proof.ExploredStates} states) | law={bundle.LawSha256[..12]}");
 
 // 2. Boot OrgFabricEngine using the selected bindings (dev or shadow)
-var config = FoundryRuntimeConfig.FromBindingsFile(bindingsArg, spec);
+var config = OrgRuntimeConfig.FromBindingsFile(bindingsArg, spec);
 var ledger = new CardLedgerTool();
 var engine = new OrgFabricEngine(
     bundle,

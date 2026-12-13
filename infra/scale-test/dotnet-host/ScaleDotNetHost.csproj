@@ -3,6 +3,7 @@
   <ItemGroup>
     <ProjectReference Include="..\..\..\src\core\AutoOrg.Core\AutoOrg.Core.csproj" />
     <ProjectReference Include="..\..\..\src\core\AutoOrg.Runtime\AutoOrg.Runtime.csproj" />
+    <ProjectReference Include="..\..\..\src\maf\AutoOrg.Runtime.Maf\AutoOrg.Runtime.Maf.csproj" />
     <ProjectReference Include="..\..\..\src\maf\AutoOrg.Runtime.Foundry\AutoOrg.Runtime.Foundry.csproj" />
     <ProjectReference Include="..\..\..\src\maf\AutoOrg.Persistence.Postgres\AutoOrg.Persistence.Postgres.csproj" />
   </ItemGroup>

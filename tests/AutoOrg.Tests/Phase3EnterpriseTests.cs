@@ -9,6 +9,8 @@ using Orleans;
 using Orleans.Runtime;
 using Orleans.Timers;
 using Xunit;
+using AutoOrg.Runtime;
+using AutoOrg.Runtime.Maf;
 
 namespace AutoOrg.Tests;
 
@@ -169,7 +171,7 @@ public class Phase3EnterpriseTests
 
         // 5. Visualizer topology exposes department clusters
         var spec = AorgParser.ParseFile(v1Path);
-        var topoJson = JsonSerializer.Serialize(OrgTopologyBuilder.BuildTopology(spec, new FoundryRuntimeConfig("https://localhost.invalid", new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>()), null));
+        var topoJson = JsonSerializer.Serialize(OrgTopologyBuilder.BuildTopology(spec, new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>(), OrgRuntimeConfig.Section("foundry", ("endpoint", "https://localhost.invalid"))), null));
         Assert.Contains("Intake", topoJson);
         Assert.Contains("Fulfillment", topoJson);
     }
@@ -225,7 +227,7 @@ public class Phase3EnterpriseTests
         var s2 = AorgParser.ParseFile(v2Path);
         var b1 = OrgBundle.Build(s1, await File.ReadAllTextAsync(v1Path), new ProofAttestation("dev_bfs", true, 10, 10, ["NonNegativeShipped"], "test"));
         var b2 = OrgBundle.Build(s2, await File.ReadAllTextAsync(v2Path), new ProofAttestation("dev_bfs", true, 10, 10, ["NonNegativeShipped"], "test"));
-        var cfg = FoundryRuntimeConfig.FromBindingsFile(bindingsPath, s1);
+        var cfg = OrgRuntimeConfig.FromBindingsFile(bindingsPath, s1);
 
         var shippingTool = new RecordingMockToolAdapter(s1.Tools.First(t => t.Name == "ShippingApi"));
         await using var engine = new OrgFabricEngine(b1, ProofPolicy.DevBfs, cfg, [shippingTool], new AutoApproveHumanHandler());
@@ -416,7 +418,7 @@ public class Phase3EnterpriseTests
         var b1 = OrgBundle.Build(s1, await File.ReadAllTextAsync(v1Path), new ProofAttestation("dev_bfs", true, 10, 10, ["NonNegativeShipped"], "test"));
         var b2 = OrgBundle.Build(s2, await File.ReadAllTextAsync(v2Path), new ProofAttestation("dev_bfs", true, 10, 10, ["NonNegativeShipped"], "test"));
         var b3 = OrgBundle.Build(s3, v3Src, new ProofAttestation("dev_bfs", true, 10, 10, ["NonNegativeShipped"], "test"));
-        var cfg = FoundryRuntimeConfig.FromBindingsFile(bindingsPath, s1);
+        var cfg = OrgRuntimeConfig.FromBindingsFile(bindingsPath, s1);
 
         var shippingTool = new RecordingMockToolAdapter(s1.Tools.First(t => t.Name == "ShippingApi"));
         await using var engine = new OrgFabricEngine(b1, ProofPolicy.DevBfs, cfg, [shippingTool], new AutoApproveHumanHandler());

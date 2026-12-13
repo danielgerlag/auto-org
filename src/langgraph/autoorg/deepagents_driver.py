@@ -59,15 +59,27 @@ def _import_deepagents() -> tuple[Any, ...]:
     )
 
 
-def build_deepagents_model(tier_cfg: dict[str, Any], foundry_endpoint: str) -> Any:
+def build_deepagents_model(
+    tier_cfg: dict[str, Any],
+    foundry_endpoint: str,
+    bedrock_settings: Any = None,
+) -> Any:
     """
     Creates the underlying LangChain `BaseChatModel` (or model string) for `create_deep_agent`.
     Defaults to reusing the org's Entra ID `[foundry]` endpoint via `ChatOpenAI` with a cached,
     auto-refreshing bearer token provider (supporting both `chat_completions` and `responses` protocols).
     Other LangChain providers (e.g. `anthropic`, `google_genai`, `openai`) can be selected via `backend_provider`.
     """
+    from autoorg_core.bindings import resolve_model_provider
+
     deployment = str(tier_cfg.get("deployment") or "")
-    backend_provider = str(tier_cfg.get("backend_provider") or "foundry").lower()
+    backend_provider = resolve_model_provider(tier_cfg)
+
+    if backend_provider == "bedrock":
+        from .bedrock_drivers import BedrockSettings, build_chat_bedrock, resolve_bedrock_settings
+
+        settings = bedrock_settings if isinstance(bedrock_settings, BedrockSettings) else resolve_bedrock_settings({})
+        return build_chat_bedrock(tier_cfg, settings)
 
     if backend_provider != "foundry":
         return f"{backend_provider}:{deployment}" if ":" not in deployment else deployment
@@ -264,6 +276,7 @@ def run_deep_agent(
     agent_name: str,
     tier_cfg: dict[str, Any],
     foundry_endpoint: str,
+    bedrock_settings: Any = None,
     instructions: str,
     prior_history: list[dict[str, Any]],
     user_prompt: str,
@@ -279,9 +292,9 @@ def run_deep_agent(
     Runs a capability-jailed LangGraph Deep Agent for one `.aorg` activation.
     Returns `(escalated, escalation_reason, turns_used, last_assistant_text)`.
     """
-    model = model_override if model_override is not None else build_deepagents_model(tier_cfg, foundry_endpoint)
+    model = model_override if model_override is not None else build_deepagents_model(tier_cfg, foundry_endpoint, bedrock_settings)
     sum_model = (
-        build_deepagents_model(summarizer_tier_cfg, foundry_endpoint)
+        build_deepagents_model(summarizer_tier_cfg, foundry_endpoint, bedrock_settings)
         if (summarizer_tier_cfg is not None and model_override is None)
         else None
     )

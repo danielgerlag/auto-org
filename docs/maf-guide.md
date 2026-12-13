@@ -282,6 +282,18 @@ provider = "foundry"
 deployment = "gpt-4.1-nano"
 mode = "calibrated_logprobs"
 
+# Amazon Bedrock alternative (no Foundry endpoint, AWS credential chain). See /bedrock.
+# [bedrock]
+# region = "us-east-1"
+# [models.tiers."support-llm"]
+# provider = "bedrock"
+# deployment = "us.amazon.nova-lite-v1:0"
+# protocol = "converse"
+# [judges.decision_tiers."fast-judge"]
+# provider = "bedrock"
+# deployment = "us.amazon.nova-lite-v1:0"
+# mode = "constrained_token"
+
 # Validated at boot against proven .aorg tunable(default, min..max) intervals!
 [tunables]
 "ScreenRoute#0" = 0.65

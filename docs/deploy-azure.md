@@ -7,6 +7,8 @@ description: Reference architecture, Managed Identity setup, Azure memory plane 
 
 Because `auto-org` separates verified law (`.aorg` compiled to `OrgBundle`), environment bindings (`bindings/aorg.prod.toml`), and leaf adapters, moving from local dev (`az login` and local disk files) to production Azure requires zero changes to your `.aorg` spec.
 
+The same split is what you change on AWS. See [Deploying to AWS](./deploy-aws.md) for the ECS Fargate and single-EC2 paths checked in `us-west-2`.
+
 ---
 
 ## 1. Azure reference architecture

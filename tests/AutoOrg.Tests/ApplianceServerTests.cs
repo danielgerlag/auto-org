@@ -8,6 +8,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using AutoOrg.Core;
+using AutoOrg.Runtime;
 using AutoOrg.Runtime.Foundry;
 using AutoOrg.Server;
 using AutoOrg.Verify;
@@ -939,14 +940,16 @@ public sealed class ApplianceServerTests
             // 1. /healthz works on both ports; admin/internal endpoints MUST return 404 on the public port!
             Assert.Equal(HttpStatusCode.OK, (await pubHttp.GetAsync("/healthz")).StatusCode);
             Assert.Equal(HttpStatusCode.OK, (await adminHttp.GetAsync("/healthz")).StatusCode);
-            foreach (var adminPath in new[] { "/v1/state", "/v1/flights", "/ring", "/v1/approvals/pending", "/ui", "/api/bootstrap" })
+            foreach (var adminPath in new[] { "/v1/state", "/v1/flights", "/ring", "/v1/approvals/pending", "/ui", "/api/bootstrap", "/openapi.json", "/docs" })
                 Assert.Equal(HttpStatusCode.NotFound, (await pubHttp.GetAsync(adminPath)).StatusCode);
             Assert.Equal(HttpStatusCode.NotFound, (await pubHttp.PostAsync("/internal/deliver", new StringContent("{}", Encoding.UTF8, "application/json"))).StatusCode);
 
-            // 2. Admin port MUST require admin_api_key OR valid Bearer JWT for read/UI endpoints!
+            // 2. Admin port MUST require admin_api_key OR valid Bearer JWT for read/UI/OpenAPI endpoints!
             Assert.Equal(HttpStatusCode.Unauthorized, (await adminHttp.GetAsync("/v1/state")).StatusCode);
             Assert.Equal(HttpStatusCode.Unauthorized, (await adminHttp.GetAsync("/ui")).StatusCode);
             Assert.Equal(HttpStatusCode.Unauthorized, (await adminHttp.GetAsync("/api/bootstrap")).StatusCode);
+            Assert.Equal(HttpStatusCode.Unauthorized, (await adminHttp.GetAsync("/openapi.json")).StatusCode);
+            Assert.Equal(HttpStatusCode.Unauthorized, (await adminHttp.GetAsync("/docs")).StatusCode);
 
             using (var keyReq = new HttpRequestMessage(HttpMethod.Get, "/v1/state"))
             {
@@ -1051,6 +1054,81 @@ public sealed class ApplianceServerTests
             }
 
             await server.App.StopAsync();
+        }
+        finally
+        {
+            try { Directory.Delete(tmpDir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task ServerOpenApi_ApplianceAndControlPlane_GenerateSpecAwareSchemasAndDocs()
+    {
+        var tmpDir = Path.Combine(Path.GetTempPath(), $"aorg-openapi-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmpDir);
+        try
+        {
+            var specPath = Path.Combine(tmpDir, "shop.aorg");
+            await File.WriteAllTextAsync(specPath, ApplianceSpecV1);
+
+            // 1. Appliance mode: /openapi.json contains typed Msg_PlaceOrder schema & /v1/ingress/CheckoutActor/PlaceOrder route
+            var appPort = GetFreePort();
+            await using var appSrv = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
+            {
+                SpecPath = specPath, MockTools = true, BindHost = "127.0.0.1", Port = appPort
+            });
+            await appSrv.App.StartAsync();
+
+            using (var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{appPort}") })
+            {
+                var openApiJson = await http.GetStringAsync("/openapi.json");
+                using var doc = JsonDocument.Parse(openApiJson);
+                var root = doc.RootElement;
+                Assert.Equal("3.1.0", root.GetProperty("openapi").GetString());
+                Assert.Contains("ApplianceShop", root.GetProperty("info").GetProperty("title").GetString());
+                var paths = root.GetProperty("paths");
+                Assert.True(paths.TryGetProperty("/v1/ingress/CheckoutActor/PlaceOrder", out _));
+                Assert.True(paths.TryGetProperty("/v1/ingress/{target}/{msgType}", out _));
+                Assert.True(paths.TryGetProperty("/healthz", out _));
+                var schemas = root.GetProperty("components").GetProperty("schemas");
+                Assert.True(schemas.TryGetProperty("Msg_PlaceOrder", out var placeOrderSchema));
+                Assert.Equal("integer", placeOrderSchema.GetProperty("properties").GetProperty("amount_usd").GetProperty("type").GetString());
+
+                var docsHtml = await http.GetStringAsync("/docs");
+                Assert.Contains("/openapi.json", docsHtml);
+                Assert.Contains("ApplianceShop", docsHtml);
+            }
+            await appSrv.App.StopAsync();
+
+            // 2. Control-Plane mode (--mode api): root /openapi.json + per-org /v1/orgs/{orgId}/openapi.json & /docs
+            var cpPort = GetFreePort();
+            var regDir = Path.Combine(tmpDir, "registry");
+            await using var cpSrv = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
+            {
+                Mode = "api", RegistryDir = regDir, MockTools = true, BindHost = "127.0.0.1", Port = cpPort
+            });
+            await cpSrv.App.StartAsync();
+
+            using (var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{cpPort}") })
+            {
+                var cpDoc = JsonDocument.Parse(await http.GetStringAsync("/openapi.json")).RootElement;
+                Assert.Equal("3.1.0", cpDoc.GetProperty("openapi").GetString());
+                Assert.True(cpDoc.GetProperty("paths").TryGetProperty("/v1/orgs/{orgId}/deploy", out _));
+                Assert.True(cpDoc.GetProperty("paths").TryGetProperty("/v1/orgs/{orgId}/openapi.json", out _));
+
+                var deployResp = await http.PostAsync("/v1/orgs/acme/deploy",
+                    new StringContent(JsonSerializer.Serialize(new { aorgSource = ApplianceSpecV1 }), Encoding.UTF8, "application/json"));
+                deployResp.EnsureSuccessStatusCode();
+
+                var orgDoc = JsonDocument.Parse(await http.GetStringAsync("/v1/orgs/acme/openapi.json")).RootElement;
+                Assert.Equal("3.1.0", orgDoc.GetProperty("openapi").GetString());
+                Assert.True(orgDoc.GetProperty("paths").TryGetProperty("/v1/orgs/acme/ingress/CheckoutActor/PlaceOrder", out _));
+                Assert.True(orgDoc.GetProperty("components").GetProperty("schemas").TryGetProperty("Msg_PlaceOrder", out _));
+
+                var orgDocsHtml = await http.GetStringAsync("/v1/orgs/acme/docs");
+                Assert.Contains("/v1/orgs/acme/openapi.json", orgDocsHtml);
+            }
+            await cpSrv.App.StopAsync();
         }
         finally
         {

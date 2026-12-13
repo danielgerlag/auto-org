@@ -51,6 +51,7 @@ public sealed record CopilotBindingEntry(
     string? GitHubToken = null,
     bool UseLoggedInUser = true,
     string? CliPath = null);
+
 public sealed record ToolBindingEntry(
     string Backend,
     string? Transport = null,
@@ -91,7 +92,7 @@ public sealed record ServerBindingEntry(
 public sealed record SkillBindingEntry(string SourcePath);
 
 public sealed record OrgBindingsConfig(
-    string Endpoint,
+    IReadOnlyDictionary<string, IReadOnlyDictionary<string, string>> Providers,
     IReadOnlyDictionary<string, ModelTierEntry> ModelTiers,
     IReadOnlyDictionary<string, DecisionTierEntry> DecisionTiers,
     IReadOnlyDictionary<string, double> Tunables,
@@ -109,6 +110,16 @@ public sealed record OrgBindingsConfig(
     IReadOnlyDictionary<string, ExternBindingEntry>? Externs = null,
     ServerBindingEntry? Server = null)
 {
+    public string? ProviderValue(string provider, string key)
+    {
+        if (Providers.TryGetValue(provider, out var section)
+            && section.TryGetValue(key, out var value)
+            && !string.IsNullOrWhiteSpace(value)
+            && !value.Contains("${", StringComparison.Ordinal))
+            return value;
+        return null;
+    }
+
     public IReadOnlyDictionary<string, MemoryBindingEntry> MemoryBindings =>
         Memories ?? new Dictionary<string, MemoryBindingEntry>(StringComparer.Ordinal);
     public IReadOnlyDictionary<string, ToolBindingEntry> ToolBindings =>
@@ -138,7 +149,7 @@ public static class OrgBindingsLoader
 
     public static OrgBindingsConfig Parse(string toml, IReadOnlyDictionary<string, string>? fallbackEnv = null)
     {
-        string endpoint = "";
+        var providerSections = new Dictionary<string, Dictionary<string, string>>(StringComparer.OrdinalIgnoreCase);
         var modelTiers = new Dictionary<string, ModelTierEntry>(StringComparer.Ordinal);
         var decisionTiers = new Dictionary<string, DecisionTierEntry>(StringComparer.Ordinal);
         var memoryBindings = new Dictionary<string, MemoryBindingEntry>(StringComparer.Ordinal);
@@ -174,7 +185,7 @@ public static class OrgBindingsLoader
                     throw new OrgBindingsValidationException($"Pricing in [models.tiers.\"{tierName}\"] must be finite and >= 0.");
                 modelTiers[tierName] = new ModelTierEntry(
                     Deployment: currentProps.GetValueOrDefault("deployment", ""),
-                    Protocol: currentProps.GetValueOrDefault("protocol", "chat_completions"),
+                    Protocol: currentProps.GetValueOrDefault("protocol", ""),
                     Provider: currentProps.GetValueOrDefault("provider", "foundry"),
                     ReasoningEffort: currentProps.GetValueOrDefault("reasoning_effort"),
                     AllowBuiltinTools: allowBuiltin,
@@ -187,7 +198,7 @@ public static class OrgBindingsLoader
                 var tierName = Unquote(section["judges.decision_tiers.".Length..]);
                 decisionTiers[tierName] = new DecisionTierEntry(
                     Deployment: currentProps.GetValueOrDefault("deployment", ""),
-                    Mode: currentProps.GetValueOrDefault("mode", "calibrated_logprobs"),
+                    Mode: currentProps.GetValueOrDefault("mode", ""),
                     Provider: currentProps.GetValueOrDefault("provider", "foundry"));
             }
             else if (section.StartsWith("memories.", StringComparison.Ordinal))
@@ -389,8 +400,15 @@ public static class OrgBindingsLoader
             var key = Unquote(line[..eq].Trim());
             var val = line[(eq + 1)..].Trim();
 
-            if (section == "foundry" && key == "endpoint")
-                endpoint = ExpandEnvVars(Unquote(val), fallbackEnv);
+            if (IsProviderSection(section))
+            {
+                if (!providerSections.TryGetValue(section, out var bag))
+                {
+                    bag = new Dictionary<string, string>(StringComparer.Ordinal);
+                    providerSections[section] = bag;
+                }
+                bag[key] = ExpandEnvVars(Unquote(val), fallbackEnv);
+            }
             else if (section == "tunables")
                 tunables[key] = double.Parse(val, CultureInfo.InvariantCulture);
             else
@@ -401,14 +419,27 @@ public static class OrgBindingsLoader
         }
         FlushSection();
 
+        var providers = new Dictionary<string, IReadOnlyDictionary<string, string>>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (name, bag) in providerSections)
+            providers[name] = bag;
+
         return new OrgBindingsConfig(
-            endpoint, modelTiers, decisionTiers, tunables, memoryBindings, threadBinding,
+            providers, modelTiers, decisionTiers, tunables, memoryBindings, threadBinding,
             toolBindings, skillBindings, copilotBinding, threadCompaction,
             agentCompactions.Count > 0 ? agentCompactions : null,
             actorBinding, checkpointerBinding, telemetryBinding, shadowBinding,
             externBindings.Count > 0 ? externBindings : null,
             serverBinding);
     }
+
+    /// <summary>
+    /// A single-segment section that is not a structural binding (`threads`, `server`, …) is a model-provider bag.
+    /// The loader stores its keys and does not interpret them.
+    /// </summary>
+    private static bool IsProviderSection(string section) =>
+        section.Length > 0
+        && !section.Contains('.', StringComparison.Ordinal)
+        && section is not ("tunables" or "threads" or "actors" or "checkpointer" or "telemetry" or "shadow" or "copilot" or "server");
 
     private static string ExpandEnvVars(string value, IReadOnlyDictionary<string, string>? fallbackEnv = null)
     {

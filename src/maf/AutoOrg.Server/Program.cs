@@ -1,4 +1,34 @@
+using AutoOrg.Runtime;
 using AutoOrg.Server;
+
+AutoOrgSelfUpdater.CleanupStaleBackup();
+
+if (args.Length > 0 && args[0] is "upgrade" or "update" or "--upgrade")
+{
+    var rest = args[1..];
+    if (!AutoOrgSelfUpdater.ParseUpgradeArgs(rest, out var checkOnly, out var targetVersion, out var includePre, out var showHelp, out var err))
+    {
+        Console.Error.WriteLine($"error: {err}");
+        return 1;
+    }
+    if (showHelp)
+    {
+        Console.WriteLine("aorg-server upgrade [--check] [--version <tag>] [--prerelease | --stable]");
+        Console.WriteLine("  Check for or install a newer `aorg-server` release (verifies SHA256SUMS.txt for standalone binaries or runs `dotnet tool update` for global tools).");
+        return 0;
+    }
+    var updateRes = await AutoOrgSelfUpdater.RunAsync(
+        new SelfUpdateOptions(
+            ToolName: "aorg-server",
+            NuGetPackageId: "AutoOrg.Server",
+            CurrentVersion: AutoOrgServerOptions.ServerVersion,
+            TargetVersion: targetVersion,
+            IncludePrerelease: includePre,
+            CheckOnly: checkOnly),
+        Console.Out,
+        Console.Error);
+    return updateRes.ExitCode;
+}
 
 var options = AutoOrgServerOptions.ParseArgs(args);
 if (options.Healthcheck)
@@ -35,11 +65,13 @@ Console.WriteLine($"[aorg-server] advertised address {options.PodIp} ({options.P
 
 await using var server = await ApplianceHostBuilder.BuildAsync(options);
 var displayHost = options.BindHost == "0.0.0.0" ? "127.0.0.1" : options.BindHost;
+var adminOrPort = options.AdminPort ?? options.Port;
 Console.WriteLine(
     $"{C("1;36", "aorg-server")} {C("2", $"v{AutoOrgServerOptions.ServerVersion}")} " +
     $"({C("1", options.Mode)}, cluster={options.ClusterMode}) " +
     $"listening on {C("1;32", $"http://{options.BindHost}:{options.Port}")}" +
     (options.AdminPort is { } ap && ap != options.Port ? $"  {C("33", $"admin: http://{displayHost}:{ap}")}" : "") +
-    (options.EnableUi ? $"  {C("36", $"UI: http://{displayHost}:{options.AdminPort ?? options.Port}/ui")}" : ""));
+    $"  {C("36", $"Docs: http://{displayHost}:{adminOrPort}/docs")}" +
+    (options.EnableUi ? $"  {C("36", $"UI: http://{displayHost}:{adminOrPort}/ui")}" : ""));
 await server.App.RunAsync();
 return 0;

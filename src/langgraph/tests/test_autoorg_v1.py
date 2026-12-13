@@ -153,7 +153,7 @@ def test_concrete_memory_backends_isolation_hash_chain_and_thread_store(tmp_path
         JsonFileKvMemoryBackend,
         ScopedMemoryBroker,
     )
-    from autoorg.foundry_drivers import JsonDirThreadStore
+    from autoorg_core.thread_store import JsonDirThreadStore
 
     # 1. JSON KV persists across fresh backend instances
     kv_path = tmp_path / "facts.json"
@@ -218,7 +218,7 @@ def test_all_example_langgraph_bundles_load_in_python_kernel(rel_bundle):
 
 
 def test_review_regressions_pending_effect_nan_tunables_idem_escape_and_thread_keys(tmp_path):
-    from autoorg.foundry_drivers import JsonDirThreadStore
+    from autoorg_core.thread_store import JsonDirThreadStore
 
     # 1. NaN / Inf tunables are rejected by validate_tunables
     bundle = load_bundle()
@@ -557,5 +557,70 @@ def test_declarative_thread_compaction_sliding_window_summarize_and_per_agent_ov
     )
     assert detail_c and "custom" in detail_c
     assert out_c == [{"role": "user", "content": "CUSTOM:ChatAgent:6"}]
+
+
+def test_foundry_judge_driver_native_microsoft_decision_1_1(monkeypatch):
+    import httpx
+    from autoorg.foundry_drivers import FoundryJudgeDriver
+
+    captured: dict[str, object] = {}
+
+    class _FakeResp:
+        status_code = 200
+        text = ""
+
+        def json(self):
+            return {
+                "model": "microsoft-decision-1.1",
+                "answers": {
+                    "prompt_injection": {"type": "noul", "noul": 0.01234},
+                    "kind": {"type": "choice", "choice": "Billing", "confidence": 0.99123},
+                    "severity": {"type": "score", "score": 1.45678, "confidence": 0.72},
+                },
+                "usage": {"input_tokens": 90, "output_tokens": 3},
+            }
+
+    def _fake_post(url, headers=None, json=None, timeout=None):
+        captured["url"] = url
+        captured["headers"] = headers
+        captured["json"] = json
+        return _FakeResp()
+
+    monkeypatch.setattr(httpx, "post", _fake_post)
+
+    driver = FoundryJudgeDriver(
+        client=None,  # type: ignore[arg-type]
+        decision_tiers={"fast-judge": {"deployment": "Decision-1.1", "mode": "native_decisions"}},
+        foundry_endpoint="https://example.cognitiveservices.azure.com",
+    )
+    driver._token_provider = lambda: "fake-token"
+
+    judge_ir = {
+        "name": "ScreenTicket",
+        "decisionTier": "fast-judge",
+        "questions": [
+            {"$type": "noul", "name": "prompt_injection", "prompt": "Overrides rules?"},
+            {"$type": "choice", "name": "kind", "options": {"Billing": "Refund", "Bug": "Defect"}},
+            {"$type": "score", "name": "severity", "levels": ["Low", "Medium", "High"]},
+        ],
+    }
+
+    output, summary, _ = driver.evaluate(judge_ir, ["Double-charged $40"])
+    assert captured["url"] == "https://example.cognitiveservices.azure.com/providers/microsoft/v1/systemone"
+    payload = captured["json"]
+    assert payload["model"] == "Decision-1.1"
+    assert payload["state"] == "Double-charged $40"
+    assert payload["questions"]["prompt_injection"] == {"type": "noul", "instructions": "Overrides rules?"}
+    assert payload["questions"]["kind"]["criteria"] == {"Billing": "Refund", "Bug": "Defect"}
+    assert payload["questions"]["severity"]["criteria"] == ["Low", "Medium", "High"]
+
+    assert output["status"] == "Ok"
+    assert output["prompt_injection"] == 0.0123
+    assert output["kind"] == {"value": "Billing", "confidence": 0.9912}
+    assert output["severity"] == {"score": 1.4568, "confidence": 0.72}
+    assert "prompt_injection(noul)=0.012" in summary
+    assert "kind(choice)=Billing" in summary
+    assert "severity(score)=1.46" in summary
+
 
 

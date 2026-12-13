@@ -119,7 +119,7 @@ When dispatching a message to an `agent` declared in `ir.agents`, the host frame
 
 ### System-1 neural judges (`judge`)
 
-Judges run pre-commit, return typed structured verdicts (`noul`, `predicate`, `choice`, `score`), and must **fail closed**: if the LLM provider returns a content-filter rejection (`finish_reason == "content_filter"` or HTTP 400 content-policy block), return maximum risk (`1.0` for `noul`, `true` for risk `predicate`, or the fail-safe choice) rather than passing untrusted input through.
+Judges run pre-commit, return typed structured verdicts (`noul`, `predicate`, `choice`, `score`), and must **fail closed**: if the LLM provider returns a content-filter rejection (`finish_reason == "content_filter"`, a Bedrock `guardrail_intervened` / `content_filtered` stop, or HTTP 400 content-policy block), return maximum risk (`1.0` for `noul`, `true` for risk `predicate`, or the fail-safe choice) rather than passing untrusted input through. Bedrock's `constrained_token` mode satisfies this with a hard digit readout. Foundry `calibrated_logprobs` and `native_decisions` stay Foundry-only.
 
 ---
 
@@ -134,6 +134,9 @@ Runtimes must expand `${ENV_VAR}` references in TOML string values and validate 
 | `[shadow]` | `sample_rate` must be finite and in `[0.0, 1.0]`. Candidate `bundle` (if set) must pass `verify_bundle_integrity` under the engine's active `ProofPolicy`. |
 | `[actors]` | `backend` must match a built-in or registered plugin store; unknown backends must fail closed. |
 | `[memories.*]` | Support local backends (`in_memory`, `json_kv`, `jsonl_hash_log`, `artifact_dir`, `foundry_embeddings`) and pluggable cloud registries. |
+| `[bedrock]` | `region` (or `AWS_REGION` / `AWS_DEFAULT_REGION` / `BEDROCK_REGION`), optional `profile`, optional `endpoint_url`. Required when any model or judge tier sets `provider = "bedrock"`. |
+| `[models.tiers.*]` | `provider = "bedrock"` allows only `protocol = "converse"` and requires `deployment` (model id or inference profile id). |
+| `[judges.decision_tiers.*]` | `provider = "bedrock"` allows only `mode = "constrained_token"` and requires `deployment`. |
 
 ---
 

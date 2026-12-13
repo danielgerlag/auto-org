@@ -165,7 +165,7 @@ dotnet add package AutoOrg.Runtime.Orleans --prerelease   # optional, for Orlean
 
 ## Supported runtimes & starter examples
 
-The same verified `*.orgir.json` bundle runs across **Microsoft Agent Framework + Foundry** (`.NET 10`), **GitHub Copilot SDK** (`.NET 10`), **Microsoft Orleans** (`.NET 10`), **LangGraph** (`Python 3.12`), and **LangChain Deep Agents** (`Python 3.12`) by swapping `bindings/aorg.<env>.toml`.
+The same verified `*.orgir.json` bundle runs across **Microsoft Agent Framework + Foundry** (`.NET 10`), **Amazon Bedrock Converse** (`.NET 10` and `Python 3.12`), **GitHub Copilot SDK** (`.NET 10`), **Microsoft Orleans** (`.NET 10`), **LangGraph** (`Python 3.12`), and **LangChain Deep Agents** (`Python 3.12`) by swapping `bindings/aorg.<env>.toml`. Bedrock uses the AWS credential chain (an ECS task role, no Azure identity); see [`docs/bedrock.md`](./docs/bedrock.md).
 
 Start here, or browse the full [6-level learning curve and 12 dual-runtime apps](./docs/examples.md):
 
@@ -181,7 +181,7 @@ Start here, or browse the full [6-level learning curve and 12 dual-runtime apps]
 ## Documentation and development
 
 - **Docs site:** [danielgerlag.github.io/auto-org](https://danielgerlag.github.io/auto-org/) (local preview: `cd docs && npm install && npm run docs:dev`)
-- **Key pages:** [Getting Started](./docs/getting-started.md) · [Overview](./docs/overview.md) · [Progressive Examples](./docs/examples.md) · [CLI Reference](./docs/cli.md) · [Language Reference](./docs/language.md) · [Verification](./docs/verification.md) · [Roadmap](./docs/roadmap.md)
+- **Key pages:** [Getting Started](./docs/getting-started.md) · [Overview](./docs/overview.md) · [Progressive Examples](./docs/examples.md) · [CLI Reference](./docs/cli.md) · [Language Reference](./docs/language.md) · [Verification](./docs/verification.md) · [Deploying to Azure](./docs/deploy-azure.md) · [Deploying to AWS](./docs/deploy-aws.md) · [Roadmap](./docs/roadmap.md)
 - **Check the examples:** [Repeatable offline verification](./docs/testing.md#check-the-shipped-examples) builds every .NET example, exercises both offline runtimes, and reports documentation snippet coverage.
 - **Run tests:**
   ```bash

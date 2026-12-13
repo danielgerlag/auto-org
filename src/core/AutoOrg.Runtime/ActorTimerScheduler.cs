@@ -1,6 +1,6 @@
 using System.Threading.Channels;
 
-namespace AutoOrg.Runtime.Foundry;
+namespace AutoOrg.Runtime;
 
 public sealed record ScheduledTimerFire(
     string ActorName,

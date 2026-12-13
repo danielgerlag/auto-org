@@ -3,37 +3,38 @@ using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
 using AutoOrg.Core;
+using AutoOrg.Runtime;
 using Azure.Core;
 using Azure.Identity;
+using AutoOrg.Runtime.Maf;
 
 namespace AutoOrg.Runtime.Foundry;
 
-public sealed record JudgeExecutionResult(
-    Dictionary<string, object?> JudgmentValue,
-    long LatencyMs,
-    int InputTokens,
-    int OutputTokens,
-    string RawTelemetrySummary);
-
 public sealed class FoundryJudgeDriver
 {
-    private readonly FoundryRuntimeConfig _config;
-    private readonly TokenCredential _credential;
+    private readonly OrgRuntimeConfig _config;
     private readonly HttpClient _http;
+    private TokenCredential? _credential;
     private AccessToken _cachedToken;
 
-    public FoundryJudgeDriver(FoundryRuntimeConfig config, TokenCredential? credential = null, HttpClient? httpClient = null)
+    public FoundryJudgeDriver(OrgRuntimeConfig config, TokenCredential? credential = null, HttpClient? httpClient = null)
     {
         _config = config;
-        _credential = credential ?? new DefaultAzureCredential();
+        _credential = credential;
         _http = httpClient ?? new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
     }
+
+    private TokenCredential Credential => _credential ??= new DefaultAzureCredential();
+
+    private string Endpoint() =>
+        _config.ProviderValue("foundry", "endpoint")
+        ?? throw new InvalidOperationException("A Foundry judge requires [foundry].endpoint.");
 
     private async ValueTask<string> GetTokenAsync(CancellationToken ct)
     {
         if (_cachedToken.ExpiresOn <= DateTimeOffset.UtcNow.AddMinutes(2))
         {
-            _cachedToken = await _credential.GetTokenAsync(
+            _cachedToken = await Credential.GetTokenAsync(
                 new TokenRequestContext(["https://cognitiveservices.azure.com/.default"]), ct);
         }
         return _cachedToken.Token;
@@ -51,7 +52,8 @@ public sealed class FoundryJudgeDriver
         var evidenceText = string.Join("\n---\n", evidenceValues.Select(v => v?.ToString() ?? ""));
         var token = await GetTokenAsync(ct);
 
-        if (string.Equals(binding.Mode, "native_decisions", StringComparison.OrdinalIgnoreCase))
+        if (string.Equals(binding.Mode, "native_decisions", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(binding.Mode, "systemone", StringComparison.OrdinalIgnoreCase))
             return await EvaluateNativeMicrosoftDecisionAsync(binding, token, judge, evidenceText, sw, ct);
 
         var output = new Dictionary<string, object?>(StringComparer.Ordinal) { ["status"] = "Ok" };
@@ -76,8 +78,8 @@ public sealed class FoundryJudgeDriver
     }
 
     /// <summary>
-    /// Single-pass native Microsoft Foundry Decision 1.1 (`microsoft-decision-1-1`) driver:
-    /// sends ALL questions against shared `state` in ONE parallel forward pass with ZERO generated output tokens!
+    /// Single-pass native Microsoft Foundry Decision 1.1 (`Microsoft-Decision-1.1`) driver:
+    /// sends ALL questions against shared `state` to `/providers/microsoft/v1/systemone` in ONE parallel forward pass.
     /// </summary>
     private async Task<JudgeExecutionResult> EvaluateNativeMicrosoftDecisionAsync(
         DecisionTierBinding binding,
@@ -92,14 +94,14 @@ public sealed class FoundryJudgeDriver
         {
             questionsPayload[q.Name] = q switch
             {
-                NoulQuestion nq => new { type = "noul", question = nq.Prompt },
-                ChoiceQuestion cq => new { type = "choice", question = $"Classify {cq.Name}", criteria = cq.Options },
-                ScoreQuestion sq => new { type = "score", question = $"Rate {sq.Name}", criteria = sq.Levels },
+                NoulQuestion nq => new { type = "noul", instructions = nq.Prompt },
+                ChoiceQuestion cq => new { type = "choice", instructions = $"Classify {cq.Name}", criteria = cq.Options },
+                ScoreQuestion sq => new { type = "score", instructions = $"Rate {sq.Name}", criteria = sq.Levels },
                 _ => throw new NotSupportedException(q.GetType().Name)
             };
         }
 
-        var url = $"{_config.Endpoint.TrimEnd('/')}/models/decisions";
+        var url = $"{Endpoint().TrimEnd('/')}/providers/microsoft/v1/systemone";
         var reqObj = new { model = binding.Deployment, state = evidenceText, questions = questionsPayload };
         using var req = new HttpRequestMessage(HttpMethod.Post, url)
         {
@@ -113,11 +115,15 @@ public sealed class FoundryJudgeDriver
 
         var output = new Dictionary<string, object?>(StringComparer.Ordinal) { ["status"] = resp.IsSuccessStatusCode ? "Ok" : "Uncertain" };
         if (!resp.IsSuccessStatusCode)
-            return new JudgeExecutionResult(output, sw.ElapsedMilliseconds, 0, 0, $"NATIVE_ERR({(int)resp.StatusCode})");
+        {
+            var snippet = body.Length > 200 ? body[..200] : body;
+            return new JudgeExecutionResult(output, sw.ElapsedMilliseconds, 0, 0, $"NATIVE_ERR({(int)resp.StatusCode}): {snippet}");
+        }
 
         using var doc = JsonDocument.Parse(body);
         var root = doc.RootElement;
         int inTok = root.TryGetProperty("usage", out var u) && u.TryGetProperty("input_tokens", out var pt) ? pt.GetInt32() : 0;
+        int outTok = root.TryGetProperty("usage", out var u2) && u2.TryGetProperty("output_tokens", out var ot) ? ot.GetInt32() : 0;
         var answers = root.GetProperty("answers");
         var summaries = new List<string>();
 
@@ -133,20 +139,20 @@ public sealed class FoundryJudgeDriver
                     break;
                 case ChoiceQuestion cq:
                     var choice = ans.GetProperty("choice").GetString() ?? "";
-                    var conf = ans.TryGetProperty("confidence", out var cf) ? cf.GetDouble() : 1.0;
+                    var conf = ans.TryGetProperty("confidence", out var cf) ? Math.Round(cf.GetDouble(), 4) : 1.0;
                     output[cq.Name] = new Dictionary<string, object?>(StringComparer.Ordinal) { ["value"] = choice, ["confidence"] = conf };
                     summaries.Add($"{cq.Name}(choice)={choice}[conf={conf:F3}]");
                     break;
                 case ScoreQuestion sq:
-                    var sc = ans.GetProperty("score").GetDouble();
-                    var sconf = ans.TryGetProperty("confidence", out var scf) ? scf.GetDouble() : 1.0;
+                    var sc = Math.Round(ans.GetProperty("score").GetDouble(), 4);
+                    var sconf = ans.TryGetProperty("confidence", out var scf) ? Math.Round(scf.GetDouble(), 4) : 1.0;
                     output[sq.Name] = new Dictionary<string, object?>(StringComparer.Ordinal) { ["score"] = sc, ["confidence"] = sconf };
                     summaries.Add($"{sq.Name}(score)={sc:F2}[conf={sconf:F3}]");
                     break;
             }
         }
 
-        return new JudgeExecutionResult(output, sw.ElapsedMilliseconds, inTok, 0, string.Join("; ", summaries));
+        return new JudgeExecutionResult(output, sw.ElapsedMilliseconds, inTok, outTok, string.Join("; ", summaries));
     }
 
     private sealed record SingleQuestionResult(string Name, object? Value, int InputTokens, int OutputTokens, string Summary, bool Uncertain);
@@ -195,7 +201,7 @@ public sealed class FoundryJudgeDriver
                 throw new NotSupportedException($"Unsupported question type: {question.GetType().Name}");
         }
 
-        var url = $"{_config.Endpoint.TrimEnd('/')}/openai/v1/chat/completions";
+        var url = $"{Endpoint().TrimEnd('/')}/openai/v1/chat/completions";
         var reqObj = new
         {
             model = binding.Deployment,

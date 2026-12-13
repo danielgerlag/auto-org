@@ -4,7 +4,8 @@ using System.Text;
 using System.Text.Json;
 using AutoOrg.Core;
 using AutoOrg.Persistence.Postgres;
-using AutoOrg.Runtime.Foundry;
+using AutoOrg.Runtime;
+using AutoOrg.Runtime.Maf;
 using Microsoft.AspNetCore.Http;
 using Npgsql;
 
@@ -46,7 +47,7 @@ public sealed class DeferredApprovalInbox : IHumanApprovalHandler
         _scope = scope;
     }
 
-    public static DeferredApprovalInbox Create(FoundryRuntimeConfig config, string scope)
+    public static DeferredApprovalInbox Create(OrgRuntimeConfig config, string scope)
     {
         var binding = config.ActorBinding;
         var backend = binding?.Backend ?? "in_memory";
