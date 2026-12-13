@@ -186,18 +186,21 @@ Try the 4 quick-action buttons in the browser UI:
 
 Both `maf/Dockerfile` and `langgraph/Dockerfile` build straight from the repo root.
 
-Prerequisites: sign in to Azure (`az login`), install the Container Apps extension (`az extension add --name containerapp --upgrade`), and have a resource group and Microsoft Foundry account ready (`az group create -n my-rg -l westus`).
+Prerequisites: sign in to Azure (`az login`), install the Container Apps extension (`az extension add --name containerapp --upgrade`), and have a resource group, Azure Container Registry, and Microsoft Foundry account ready. Replace the resource names below. Building and deploying in Azure incurs charges.
 
 ### 1. Build and deploy the container app
 
 ```bash
-# Deploy the MAF (.NET 10) container (or swap Dockerfile path to .../langgraph/Dockerfile)
+# Build the MAF image (or select .../langgraph/Dockerfile for Python)
+az acr build --registry myregistry --image remembering-chatbot:latest \
+  --file examples/RememberingChatBot/maf/Dockerfile .
+
 az containerapp up \
   --name remembering-chatbot \
   --resource-group my-rg \
   --location westus \
-  --source . \
-  --dockerfile examples/RememberingChatBot/maf/Dockerfile \
+  --image myregistry.azurecr.io/remembering-chatbot:latest \
+  --registry-server myregistry.azurecr.io \
   --ingress external \
   --target-port 8080 \
   --env-vars FOUNDRY_ENDPOINT=https://my-foundry.cognitiveservices.azure.com

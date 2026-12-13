@@ -105,39 +105,49 @@ mode = "native_decisions"
 
 ## 4. Option A: Deploy MAF (`.NET 10`) and Orleans on Azure Container Apps
 
-### Dockerfile (MAF web and Orleans silo)
+### Dockerfile (MAF web app)
+
+Use the shipped RememberingChatBot web app, not the SimpleSupportDesk console runner. Build from the repository root with `examples/RememberingChatBot/maf/Dockerfile`:
 
 ```dockerfile
 FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
 WORKDIR /src
 COPY . .
-RUN dotnet publish examples/SimpleSupportDesk/maf/SimpleSupportDesk.csproj -c Release -o /app/publish
+RUN dotnet publish examples/RememberingChatBot/maf/RememberingChatBot.csproj -c Release -o /app/publish
 
 FROM mcr.microsoft.com/dotnet/aspnet:10.0
 WORKDIR /app
 COPY --from=build /app/publish .
-COPY examples/SimpleSupportDesk/desk.aorg /app/desk.aorg
-COPY examples/SimpleSupportDesk/bindings/aorg.prod.toml /app/bindings/aorg.prod.toml
-ENV ASPNETCORE_URLS=http://+:8080
+COPY examples/RememberingChatBot/chatbot.aorg /app/chatbot.aorg
+COPY examples/RememberingChatBot/bindings /app/bindings
+COPY examples/RememberingChatBot/web /app/web
+ENV PORT=8080
 EXPOSE 8080
-ENTRYPOINT ["dotnet", "SimpleSupportDesk.dll"]
+ENTRYPOINT ["dotnet", "RememberingChatBot.dll"]
 ```
 
 ### Deploy to Azure Container Apps
 
-> **Prerequisites.** Run `az login`, install the Container Apps extension (`az extension add --name containerapp --upgrade`), and create or pick a resource group (`az group create -n my-rg -l westus`).
+> **Prerequisites.** Run `az login`, install the Container Apps extension (`az extension add --name containerapp --upgrade`), and create or pick a resource group and Azure Container Registry. Replace `my-rg`, `myregistry`, and the Foundry endpoint below. These commands create billable resources. The demo reads `bindings/aorg.dev.toml`; configure that file's deployment names before building. For a production host, explicitly select your production bindings and durable stores.
 
 ```bash
+az acr build --registry myregistry --image remembering-chatbot-maf:latest \
+  --file examples/RememberingChatBot/maf/Dockerfile .
+
 az containerapp up \
-  --name support-desk-maf \
+  --name remembering-chatbot-maf \
   --resource-group my-rg \
   --location westus \
-  --source . \
+  --image myregistry.azurecr.io/remembering-chatbot-maf:latest \
+  --registry-server myregistry.azurecr.io \
   --ingress external \
-  --target-port 8080
+  --target-port 8080 \
+  --env-vars FOUNDRY_ENDPOINT=https://my-foundry.cognitiveservices.azure.com
 
-az containerapp identity assign -g my-rg -n support-desk-maf --system-assigned
+az containerapp identity assign -g my-rg -n remembering-chatbot-maf --system-assigned
 ```
+
+Grant that identity Foundry access using Section 2 with the actual app/resource names. If registry pulls use managed identity, grant `AcrPull` and configure the app's registry identity before disabling other registry authentication.
 
 **Orleans clustering and reminders in Azure.**
 - Configure `UseAzureStorageClustering`, `AddAzureTableGrainStorage("AutoOrgStore")` (matching `OrgActorGrain`'s `[PersistentState("orgActor", "AutoOrgStore")]`), and `UseAzureTableReminderService` so multiple replicas form one virtual actor mesh with single-writer isolation per grain, crash-safe outbox replay, and durable SLA Reminders.
@@ -147,20 +157,25 @@ az containerapp identity assign -g my-rg -n support-desk-maf --system-assigned
 
 ## 5. Option B: Deploy LangGraph (`Python 3.12`) on Azure Container Apps
 
-### Dockerfile (LangGraph and FastAPI)
+### Dockerfile (LangGraph web app)
+
+The shipped `examples/RememberingChatBot/langgraph/Dockerfile` runs its stdlib HTTP server; it does not depend on a nonexistent `server:app` module:
 
 ```dockerfile
 FROM python:3.12-slim
 WORKDIR /app
+COPY src/python/autoorg-core /app/src/python/autoorg-core
 COPY src/langgraph /app/src/langgraph
-RUN pip install --no-cache-dir /app/src/langgraph fastapi uvicorn langgraph-checkpoint-postgres psycopg[binary]
-
-COPY examples/SimpleSupportDesk/langgraph /app/service
-COPY examples/SimpleSupportDesk/bindings/aorg.prod.toml /app/bindings/aorg.prod.toml
-WORKDIR /app/service
+RUN pip install --no-cache-dir /app/src/python/autoorg-core /app/src/langgraph
+COPY examples/RememberingChatBot/bindings /app/bindings
+COPY examples/RememberingChatBot/web /app/web
+COPY examples/RememberingChatBot/langgraph /app/langgraph
+ENV PORT=8080
 EXPOSE 8080
-CMD ["uvicorn", "server:app", "--host", "0.0.0.0", "--port", "8080"]
+CMD ["python", "/app/langgraph/app.py"]
 ```
+
+Use the same image-build/deploy commands from Section 4 with `--file examples/RememberingChatBot/langgraph/Dockerfile` and a distinct image/app name.
 
 **Production checklist for LangGraph on Azure.**
 1. Point the checkpointer at Azure Database for PostgreSQL Flexible Server (`PostgresSaver`) so parked `interrupt()` human approval gates survive container scale-to-zero and rolling deploys.
@@ -252,11 +267,11 @@ jobs:
       # 2. Seal proof-carrying OrgBundle for both MAF & LangGraph deployments
       - run: aorg build examples/SimpleSupportDesk/desk.aorg -o dist/desk.orgir.json
 
-      # 3. Classify deployment impact (safe law_sha256 hot-swap vs contract_sha256 redeploy)
-      - run: aorg diff main-desk.aorg examples/SimpleSupportDesk/desk.aorg || true
+      # 3. Classify the shipped upgrade example; substitute your actual old/new specs.
+      - run: aorg diff examples/EnterpriseOrderFlow/order-flow.aorg examples/EnterpriseOrderFlow/order-flow-v2.aorg
 
-      # 4. Run full .NET + Python golden conformance & Z3 SMT test suites
+      # 4. Run .NET tests; the repository CI also has a Python conformance job.
       - run: dotnet test AutoOrg.slnx
 ```
 
-> **Hot-swap without rebuild.** If `aorg diff` reports `contract_sha256` unchanged and only `law_sha256` changed (such as a new rule row, prompt directive, or `tunable` adjustment), your existing tool adapters remain binary-compatible. MAF can hot-swap the verified bundle via `OrgFabricEngine.HotSwapLawBundle(nextBundle)` without recompiling adapters.
+> **Hot-swap without rebuild.** If `aorg diff` reports `contract_sha256` unchanged and only `law_sha256` changed (such as a new rule row, prompt directive, or `tunable` adjustment), your existing tool adapters remain binary-compatible. MAF can hot-swap the verified bundle via `OrgFabricEngine.HotSwapBundle(nextBundle)` without recompiling adapters.

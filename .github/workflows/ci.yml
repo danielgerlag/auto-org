@@ -15,6 +15,10 @@ jobs:
         with:
           dotnet-version: "10.0.x"
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -30,6 +34,21 @@ jobs:
           dotnet build AutoOrg.slnx -c Release
           dotnet test AutoOrg.slnx -c Release --no-build --verbosity normal
           dotnet run --no-build -c Release --project src/core/AutoOrg.Cli -- certify --builtin dotnet
+
+      - name: Restore locked public example skill
+        run: dotnet run --no-build -c Release --project src/core/AutoOrg.Cli -- fetch examples/TutorialVideoStudio/video-studio.aorg
+
+      - name: Verify specifications and offline .NET examples
+        run: |
+          python -m unittest discover -s scripts -p 'test_verify_examples.py' -v
+          python scripts/verify_examples.py --group dotnet --report "$RUNNER_TEMP/dotnet-examples.json"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dotnet-example-results
+          path: ${{ runner.temp }}/dotnet-examples.json
+          if-no-files-found: ignore
 
       - name: Dry-run NuGet pack
         run: |
@@ -78,6 +97,20 @@ jobs:
           pip install -e "src/langgraph[dev,deepagents,sqlite,otel]"
           (cd src/langgraph && pytest -v)
           dotnet run --no-build --project src/core/AutoOrg.Cli -- certify --adapter "python -m autoorg.tck_adapter"
+
+      - name: Verify offline Python examples and documentation snippets
+        run: |
+          python scripts/verify_examples.py --group python --report "$RUNNER_TEMP/python-examples.json"
+          python scripts/verify_examples.py --group snippets --report "$RUNNER_TEMP/documentation-examples.json"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: python-and-documentation-example-results
+          path: |
+            ${{ runner.temp }}/python-examples.json
+            ${{ runner.temp }}/documentation-examples.json
+          if-no-files-found: ignore
 
       - name: Dry-run PyPI wheel & sdist build
         run: |

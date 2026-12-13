@@ -2,8 +2,9 @@
 #   docker build -f examples/SocialGraph/langgraph/Dockerfile -t social-graph-langgraph .
 FROM python:3.12-slim
 WORKDIR /app
+COPY src/python/autoorg-core /app/src/python/autoorg-core
 COPY src/langgraph /app/src/langgraph
-RUN pip install --no-cache-dir /app/src/langgraph
+RUN pip install --no-cache-dir /app/src/python/autoorg-core /app/src/langgraph
 COPY examples/SocialGraph/bindings /app/bindings
 COPY examples/SocialGraph/web /app/web
 COPY examples/SocialGraph/langgraph /app/langgraph
