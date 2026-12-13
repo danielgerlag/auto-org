@@ -195,6 +195,7 @@ public sealed record AutoOrgServerOptions
           aorg-server --spec <file.aorg> [--bindings <aorg.toml>] [options]
           aorg-server --bundle <file.orgir.json> [--bindings <aorg.toml>] [options]
           aorg-server --mode api [--bindings <server.toml>] [--registry-dir <dir> | --registry-postgres <conn>] [options]
+          aorg-server upgrade [--check] [--version <tag>] [--prerelease | --stable]
 
         Options:
           -V, --version                         Print version and exit

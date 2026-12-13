@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text.Json;
 using AutoOrg.Core;
+using AutoOrg.Runtime;
 using AutoOrg.Runtime.Foundry;
 using AutoOrg.Verify;
 using AutoOrg.Visualizer;
@@ -27,11 +28,13 @@ public static class AorgCliRunner
         ["init"] = "aorg init <dir> --target <foundry|langgraph>\n  Scaffold a clean starter autonomous organization project.",
         ["run"] = "aorg run <spec.aorg> [--bindings <aorg.dev.toml>] [--tools-assembly <path.dll>] [--opt k=v] [--mock-tools] [--auto-approve]\n  Execute scenarios for any .aorg spec in the terminal.",
         ["viz"] = "aorg viz <spec.aorg> [--port 5179] [--bindings <aorg.dev.toml>] [--tools-assembly <path.dll>] [--opt k=v] [--mock-tools]\n  Launch the interactive real-time SVG network visualizer.",
-        ["lsp"] = "aorg lsp\n  Start the stdio JSON-RPC 2.0 Language Server for VS Code."
+        ["lsp"] = "aorg lsp\n  Start the stdio JSON-RPC 2.0 Language Server for VS Code.",
+        ["upgrade"] = "aorg upgrade [--check] [--version <tag>] [--prerelease | --stable]\n  Check for or install a newer `aorg` release (verifies SHA256SUMS.txt for standalone binaries or runs `dotnet tool update` for global tools)."
     };
 
     public static async Task<int> RunAsync(string[] args, TextWriter stdout, TextWriter stderr, CancellationToken ct = default)
     {
+        AutoOrgSelfUpdater.CleanupStaleBackup();
         bool noColorFlag = args.Any(a => a == "--no-color");
         bool jsonFlag = args.Any(a => a == "--json");
         var filteredArgs = noColorFlag ? args.Where(a => a != "--no-color").ToArray() : args;
@@ -70,7 +73,7 @@ public static class AorgCliRunner
                 return 0;
             }
 
-            return cmd switch
+            int exitCode = cmd switch
             {
                 "verify" => await CmdVerifyAsync(rest, stdout, stderr, theme, errTheme),
                 "build" => await CmdBuildAsync(rest, stdout, stderr, theme, errTheme),
@@ -89,8 +92,17 @@ public static class AorgCliRunner
                 "run" => await CmdRunAsync(rest, stdout, stderr, ct),
                 "viz" => await CmdVizAsync(rest, stdout, stderr, ct),
                 "lsp" => await CmdLspAsync(ct),
+                "upgrade" or "update" => await CmdUpgradeAsync(rest, stdout, stderr, theme, ct),
                 _ => UnknownCommand(cmd, stderr, errTheme)
             };
+
+            if (exitCode == 0 && theme.Enabled && !jsonFlag && cmd is not ("lsp" or "upgrade" or "update"))
+            {
+                var notice = AutoOrgSelfUpdater.CheckCachedUpdateNotice("aorg", CliTheme.Version);
+                if (!string.IsNullOrWhiteSpace(notice))
+                    stdout.WriteLine(theme.Dim(notice));
+            }
+            return exitCode;
         }
         catch (OperationCanceledException)
         {
@@ -167,8 +179,35 @@ public static class AorgCliRunner
         w.WriteLine("      Fetch and pin a single remote skill into `aorg.lock`.");
         w.WriteLine(Cmd("lsp", ""));
         w.WriteLine("      Start the stdio JSON-RPC 2.0 Language Server for VS Code.");
+        w.WriteLine(Cmd("upgrade", "[--check] [--version <tag>] [--prerelease | --stable]"));
+        w.WriteLine("      Check for or install a newer `aorg` release (SHA-256 verified).");
         w.WriteLine();
         w.WriteLine($"{t.Bold("Global Options:")} {t.Dim("-V, --version  |  -h, --help  |  --no-color  |  Run `aorg <command> --help` for details")}");
+    }
+
+    private static async Task<int> CmdUpgradeAsync(string[] args, TextWriter stdout, TextWriter stderr, CliTheme t, CancellationToken ct)
+    {
+        if (!AutoOrgSelfUpdater.ParseUpgradeArgs(args, out var checkOnly, out var targetVersion, out var includePre, out var showHelp, out var err))
+        {
+            stderr.WriteLine($"error: {err}");
+            return 1;
+        }
+        if (showHelp)
+        {
+            stdout.WriteLine(CommandUsage["upgrade"]);
+            return 0;
+        }
+
+        var opts = new SelfUpdateOptions(
+            ToolName: "aorg",
+            NuGetPackageId: "AutoOrg.Cli",
+            CurrentVersion: CliTheme.Version,
+            TargetVersion: targetVersion,
+            IncludePrerelease: includePre,
+            CheckOnly: checkOnly);
+
+        var res = await AutoOrgSelfUpdater.RunAsync(opts, stdout, stderr, ct: ct);
+        return res.ExitCode;
     }
 
     private static async Task<int> CmdFetchAsync(string[] args, TextWriter stdout, TextWriter stderr, CliTheme t, CancellationToken ct)
