@@ -25,6 +25,7 @@ from autoorg_core.compaction import compact_messages, resolve_compaction
 from autoorg_core.kernel import eval_decision
 from autoorg_core.memory_backends import ScopedMemoryBroker
 from autoorg_core.thread_store import InMemoryThreadStore, JsonDirThreadStore, ThreadStore
+from .bedrock_drivers import BedrockConverseClient, BedrockConverseError, BedrockSettings, run_converse_turn
 
 
 def create_foundry_openai_client(endpoint: str) -> OpenAI:
@@ -188,6 +189,8 @@ class LangGraphFoundryAgentRunner:
         bindings: dict[str, Any] | None = None,
         custom_compactor: Callable[[str, list[dict[str, Any]], dict[str, Any]], list[dict[str, Any]]] | None = None,
         budgets: Any = None,
+        bedrock: BedrockConverseClient | None = None,
+        bedrock_settings: BedrockSettings | None = None,
     ):
         self._bundle = bundle
         self._ir = bundle["ir"]
@@ -201,6 +204,8 @@ class LangGraphFoundryAgentRunner:
         self._skill_overrides = skill_overrides or {}
         self._base_dir = base_dir
         self._foundry_endpoint = foundry_endpoint
+        self._bedrock = bedrock
+        self._bedrock_settings = bedrock_settings
         self._bindings = bindings or {}
         self._custom_compactor = custom_compactor
         self._budgets = budgets
@@ -478,7 +483,17 @@ class LangGraphFoundryAgentRunner:
         agent_name = agent_ir["name"]
         tier_cfg = self._model_tiers[agent_ir["modelTier"]]
         deployment = tier_cfg["deployment"]
-        protocol = tier_cfg.get("protocol", "chat_completions").lower()
+        provider_kind = str(tier_cfg.get("provider") or "foundry").lower()
+        protocol = str(tier_cfg.get("protocol") or ("converse" if provider_kind == "bedrock" else "chat_completions")).lower()
+        if provider_kind == "bedrock" and protocol != "converse":
+            raise ValueError(
+                f"Agent '{agent_ir['name']}' uses provider 'bedrock', which only supports protocol 'converse' (got '{protocol}')."
+            )
+        if provider_kind == "bedrock" and self._bedrock is None:
+            raise RuntimeError(
+                f"Agent '{agent_ir['name']}' uses provider 'bedrock' but no Bedrock client is configured. "
+                "Set [bedrock].region or AWS_REGION."
+            )
         max_turns = int(agent_ir["maxTurns"])
         max_tokens = int(agent_ir.get("maxTokens") or 250_000)
 
@@ -687,6 +702,47 @@ class LangGraphFoundryAgentRunner:
             if st["tokens_used"] >= max_tokens:
                 return {"escalated": True, "escalation_reason": f"exceeded hard token budget={max_tokens} (used={st['tokens_used']})", "pending_tool_calls": []}
 
+            if protocol == "converse":
+                assert self._bedrock is not None
+                try:
+                    turn = run_converse_turn(
+                        self._bedrock,
+                        model_id=deployment,
+                        instructions=instructions,
+                        messages=st["messages"],
+                        tool_schemas=tool_schemas,
+                        max_tokens=min(4096, max(1, max_tokens - st["tokens_used"])),
+                    )
+                except BedrockConverseError as exc:
+                    if not exc.content_filtered:
+                        raise
+                    return {
+                        "escalated": True,
+                        "escalation_reason": f"bedrock content filter: {exc.code}",
+                        "pending_tool_calls": [],
+                        "turns_used": st["turns_used"] + 1,
+                    }
+                new_tokens = st["tokens_used"] + _record_llm_usage(turn.usage_response)
+                if turn.blocked or new_tokens > max_tokens:
+                    reason = (
+                        f"bedrock {turn.stop_reason}"
+                        if turn.blocked
+                        else f"exceeded hard token budget={max_tokens} (used={new_tokens})"
+                    )
+                    return {
+                        "tokens_used": new_tokens,
+                        "turns_used": st["turns_used"] + 1,
+                        "escalated": True,
+                        "escalation_reason": reason,
+                        "pending_tool_calls": [],
+                    }
+                return {
+                    "messages": st["messages"] + [turn.assistant_message],
+                    "turns_used": st["turns_used"] + 1,
+                    "tokens_used": new_tokens,
+                    "pending_tool_calls": turn.tool_calls,
+                }
+
             if protocol == "responses":
                 resp_tools = [{"type": "function", "name": t["name"], "description": t["description"], "parameters": t["parameters"]} for t in tool_schemas]
                 resp = self._client.responses.create(
@@ -776,15 +832,36 @@ class LangGraphFoundryAgentRunner:
         gb.add_edge("escalate", END)
         compiled_agent_graph = gb.compile()
 
-        provider_kind = str(tier_cfg.get("provider", "foundry")).lower()
         compaction_policy = resolve_compaction(self._bindings, agent_name)
 
         def _make_summarizer() -> Callable[[str, int], str] | None:
-            if self._client is None:
-                return None
             sum_tier_name = (compaction_policy or {}).get("summarizer_tier")
             sum_cfg = self._model_tiers.get(sum_tier_name) if sum_tier_name else tier_cfg
-            sum_dep = (sum_cfg or tier_cfg).get("deployment", deployment)
+            effective = sum_cfg or tier_cfg
+            sum_dep = effective.get("deployment", deployment)
+            sum_provider = str(effective.get("provider") or provider_kind).lower()
+            if sum_provider == "bedrock":
+                if self._bedrock is None:
+                    return None
+
+                def _summarize_bedrock(transcript: str, msg_count: int) -> str:
+                    turn = run_converse_turn(
+                        self._bedrock,
+                        model_id=str(sum_dep),
+                        instructions=(
+                            "You are a precise conversation compactor. Summarize earlier messages concisely, "
+                            "preserving goals, decisions, verified hashes/IDs, tool outcomes, and open tasks."
+                        ),
+                        messages=[{"role": "user", "content": f"Summarize these {msg_count} earlier messages:\n\n{transcript}"}],
+                        tool_schemas=[],
+                        max_tokens=1024,
+                        temperature=0,
+                    )
+                    return turn.text
+
+                return _summarize_bedrock
+            if self._client is None:
+                return None
 
             def _summarize(transcript: str, msg_count: int) -> str:
                 r = self._client.chat.completions.create(
@@ -829,6 +906,7 @@ class LangGraphFoundryAgentRunner:
                     agent_name=agent_name,
                     tier_cfg=tier_cfg,
                     foundry_endpoint=self._foundry_endpoint,
+                    bedrock_settings=self._bedrock_settings,
                     instructions=instructions,
                     prior_history=list(loaded_prior or []),
                     user_prompt=user_prompt,

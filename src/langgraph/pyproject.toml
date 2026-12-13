@@ -31,6 +31,7 @@ postgres = ["autoorg-core[postgres]", "langgraph-checkpoint-postgres>=2.0"]
 azure = ["autoorg-core[azure]"]
 cosmos = ["autoorg-core[cosmos]"]
 otel = ["autoorg-core[otel]"]
+bedrock = ["boto3>=1.35", "langchain-aws>=0.2"]
 
 [tool.setuptools.packages.find]
 where = ["."]

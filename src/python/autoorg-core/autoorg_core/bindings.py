@@ -151,6 +151,12 @@ def validate_bindings_config(bindings: dict[str, Any], bundle: dict[str, Any] | 
                     pval = float(tcfg[pkey])
                     if not math.isfinite(pval) or pval < 0.0:
                         raise OrgBindingsValidationError(f"[models.tiers.{tname}].{pkey} must be a finite number >= 0 (got {pval}).")
+            _validate_bedrock_tier(f"models.tiers.{tname}", tcfg, kind="model")
+    judges = (bindings.get("judges") or {}).get("decision_tiers") or {}
+    if isinstance(judges, dict):
+        for tname, tcfg in judges.items():
+            if isinstance(tcfg, dict):
+                _validate_bedrock_tier(f"judges.decision_tiers.{tname}", tcfg, kind="judge")
     tools_cfg = bindings.get("tools") or {}
     if isinstance(tools_cfg, dict):
         for tname, tcfg in tools_cfg.items():
@@ -160,6 +166,30 @@ def validate_bindings_config(bindings: dict[str, Any], bundle: dict[str, Any] | 
                     raise OrgBindingsValidationError(f"[tools.{tname}].cost_usd_per_call must be a finite number >= 0 (got {cval}).")
 
     return validate_tunables(bindings, bundle) if bundle is not None else {}
+
+
+def _validate_bedrock_tier(section: str, cfg: dict[str, Any], *, kind: str) -> None:
+    provider = str(cfg.get("provider") or "foundry").strip().lower()
+    if provider != "bedrock":
+        return
+    deployment = str(cfg.get("deployment") or "").strip()
+    if not deployment:
+        raise OrgBindingsValidationError(
+            f"[{section}] uses provider 'bedrock' and requires deployment set to a Bedrock model id or inference profile id."
+        )
+    if kind == "model":
+        protocol = str(cfg.get("protocol") or "converse").strip().lower()
+        if protocol != "converse":
+            raise OrgBindingsValidationError(
+                f"[{section}] uses provider 'bedrock', which only supports protocol 'converse' (got '{protocol}')."
+            )
+    else:
+        mode = str(cfg.get("mode") or "constrained_token").strip().lower()
+        if mode != "constrained_token":
+            raise OrgBindingsValidationError(
+                f"[{section}] uses provider 'bedrock', which only supports mode 'constrained_token' (got '{mode}'). "
+                "Foundry modes 'calibrated_logprobs' and 'native_decisions' are not available on Bedrock."
+            )
 
 
 def _iter_compaction_sections(bindings: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:

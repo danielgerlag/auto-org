@@ -97,7 +97,7 @@ docker build -f src/maf/AutoOrg.Server/Dockerfile -t aorg-server:latest .
 
 ## 3. Declarative TOML bindings (zero host code)
 
-Bind tools, `extern fn`s, storage, ingress security, webhook egress, and human approval rules entirely in `aorg.<env>.toml`:
+Bind tools, `extern fn`s, storage, ingress security, webhook egress, and human approval rules entirely in `aorg.<env>.toml`. Model and judge providers are the same file: `[foundry]` or `[bedrock]` plus `provider` on each tier. A Bedrock-only appliance needs the task role described in [Amazon Bedrock](/bedrock) and does not need `FOUNDRY_ENDPOINT`:
 
 ```toml
 [actors]

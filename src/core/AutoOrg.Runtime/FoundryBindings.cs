@@ -30,7 +30,8 @@ public sealed record FoundryRuntimeConfig(
     TelemetryBindingEntry? TelemetryBinding = null,
     ShadowBindingEntry? ShadowBinding = null,
     IReadOnlyDictionary<string, ExternBindingEntry>? ExternBindings = null,
-    ServerBindingEntry? ServerBinding = null)
+    ServerBindingEntry? ServerBinding = null,
+    BedrockBindingEntry? Bedrock = null)
 {
     public CompactionBindingEntry? ResolveCompaction(string agentName)
     {
@@ -42,6 +43,11 @@ public sealed record FoundryRuntimeConfig(
     public static FoundryRuntimeConfig FromBindingsFile(string tomlPath, OrgSpec spec)
     {
         var parsed = OrgBindingsLoader.LoadFile(tomlPath);
+        return FromParsed(parsed, spec, Path.GetDirectoryName(Path.GetFullPath(tomlPath)));
+    }
+
+    public static FoundryRuntimeConfig FromParsed(OrgBindingsConfig parsed, OrgSpec spec, string? baseDirectory)
+    {
         OrgBindingsLoader.ValidateAgainstSpec(parsed, spec);
         return new FoundryRuntimeConfig(
             Endpoint: parsed.Endpoint,
@@ -57,10 +63,13 @@ public sealed record FoundryRuntimeConfig(
                     kv.Value.InputUsdPer1M,
                     kv.Value.OutputUsdPer1M),
                 StringComparer.Ordinal),
-            DecisionTiers: parsed.DecisionTiers.ToDictionary(kv => kv.Key, kv => new DecisionTierBinding(kv.Value.Deployment, kv.Value.Mode), StringComparer.Ordinal),
+            DecisionTiers: parsed.DecisionTiers.ToDictionary(
+                kv => kv.Key,
+                kv => new DecisionTierBinding(kv.Value.Deployment, kv.Value.Mode, kv.Value.Provider),
+                StringComparer.Ordinal),
             TunableOverrides: parsed.Tunables.Count > 0 ? parsed.Tunables : null,
             MemoryBindings: parsed.MemoryBindings.Count > 0 ? parsed.MemoryBindings : null,
-            BaseDirectory: Path.GetDirectoryName(Path.GetFullPath(tomlPath)),
+            BaseDirectory: baseDirectory,
             ThreadBinding: parsed.Threads,
             ToolBindings: parsed.ToolBindings.Count > 0 ? parsed.ToolBindings : null,
             SkillBindings: parsed.SkillBindings.Count > 0 ? parsed.SkillBindings : null,
@@ -72,13 +81,15 @@ public sealed record FoundryRuntimeConfig(
             TelemetryBinding: parsed.Telemetry,
             ShadowBinding: parsed.Shadow,
             ExternBindings: parsed.ExternBindings.Count > 0 ? parsed.ExternBindings : null,
-            ServerBinding: parsed.Server);
+            ServerBinding: parsed.Server,
+            Bedrock: parsed.Bedrock);
     }
 }
 
 public sealed record DecisionTierBinding(
     string Deployment,
-    string Mode = "calibrated_logprobs"); // "calibrated_logprobs" | "native_decisions"
+    string Mode = "calibrated_logprobs", // "calibrated_logprobs" | "native_decisions" | "constrained_token"
+    string Provider = "foundry");        // "foundry" | "bedrock"
 
 public interface IOrgExternDispatcher
 {

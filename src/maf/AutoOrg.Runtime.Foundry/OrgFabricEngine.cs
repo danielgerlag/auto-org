@@ -27,6 +27,11 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
     private readonly FoundryRuntimeConfig _config;
     private readonly OpenAIClient? _openAiClient;
     private readonly FoundryJudgeDriver _judgeDriver;
+    private readonly IBedrockConverseClient? _bedrock;
+    private readonly BedrockJudgeDriver? _bedrockJudge;
+    private readonly bool _ownsBedrock;
+    private readonly string _bedrockRegion = "";
+    private readonly ConcurrentDictionary<string, IChatClient> _bedrockChats = new(StringComparer.Ordinal);
     private readonly CopilotSdkAgentHost _copilotHost;
     private readonly Dictionary<string, IOrgToolAdapter> _tools;
     private readonly IHumanApprovalHandler _approvalHandler;
@@ -110,7 +115,8 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
         TokenCredential? credential = null,
         IActorStateStore? actorStateStore = null,
         IReminderStore? reminderStore = null,
-        TimeProvider? timeProvider = null)
+        TimeProvider? timeProvider = null,
+        IBedrockConverseClient? bedrockClient = null)
     {
         bundle.VerifyIntegrity(proofPolicy);
         _bundle = bundle;
@@ -125,16 +131,42 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
         _externDispatcher = externDispatcher;
         _kernel = new OrgStepKernel(_spec, config.TunableOverrides);
 
-        var cred = credential ?? new DefaultAzureCredential();
+        TokenCredential? cred = credential;
+        if (cred is null && !string.IsNullOrWhiteSpace(config.Endpoint))
+            cred = new DefaultAzureCredential();
         if (!string.IsNullOrWhiteSpace(config.Endpoint))
         {
-            var authPolicy = new BearerTokenPolicy(cred, "https://cognitiveservices.azure.com/.default");
+            var authPolicy = new BearerTokenPolicy(cred!, "https://cognitiveservices.azure.com/.default");
 #pragma warning disable OPENAI001
             _openAiClient = new OpenAIClient(authPolicy, new OpenAIClientOptions
             {
                 Endpoint = new Uri($"{config.Endpoint.TrimEnd('/')}/openai/v1")
             });
 #pragma warning restore OPENAI001
+        }
+
+        var usesBedrock = config.ModelTiers.Values.Any(t => BedrockProviders.IsBedrock(t.Provider))
+                          || config.DecisionTiers.Values.Any(t => BedrockProviders.IsBedrock(t.Provider));
+        if (usesBedrock)
+        {
+            if (bedrockClient is not null)
+            {
+                _bedrock = bedrockClient;
+                _ownsBedrock = false;
+            }
+            else
+            {
+                _bedrock = AmazonBedrockConverseClient.Create(config.Bedrock);
+                _ownsBedrock = true;
+            }
+            _bedrockRegion = config.Bedrock?.ResolveRegion() ?? "";
+            _bedrockJudge = new BedrockJudgeDriver(config, _bedrock);
+        }
+        else
+        {
+            _bedrock = null;
+            _bedrockJudge = null;
+            _ownsBedrock = false;
         }
 
         _judgeDriver = new FoundryJudgeDriver(config, cred);
@@ -226,6 +258,10 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
             try { dispRem.Dispose(); } catch { }
         }
         await _copilotHost.DisposeAsync().ConfigureAwait(false);
+        if (_ownsBedrock && _bedrock is IDisposable bedrockDisposable)
+        {
+            try { bedrockDisposable.Dispose(); } catch { }
+        }
         foreach (var tool in _tools.Values)
             if (tool is IDisposable d) d.Dispose();
     }
@@ -885,8 +921,15 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
         activity?.SetTag("org.actor", actorName);
         activity?.SetTag("org.judge", jdecl.Name);
         EmitPacket(corrId, actorName, jdecl.Name, "judge", "judge");
-        EmitNodeStatus(corrId, jdecl.Name, "active", "evaluating logprobs...");
-        var jRes = await _judgeDriver.EvaluateAsync(jdecl, je.Evidence, ct);
+        var judgeProvider = _config.DecisionTiers.TryGetValue(jdecl.DecisionTier, out var judgeTier) ? judgeTier.Provider : "foundry";
+        activity?.SetTag("org.provider", judgeProvider);
+        activity?.SetTag("org.model", judgeTier?.Deployment);
+        EmitNodeStatus(corrId, jdecl.Name, "active",
+            BedrockProviders.IsBedrock(judgeProvider) ? "evaluating constrained token..." : "evaluating logprobs...");
+        var jRes = BedrockProviders.IsBedrock(judgeProvider)
+            ? await (_bedrockJudge ?? throw new InvalidOperationException(
+                $"Judge '{jdecl.Name}' uses provider 'bedrock' but no Bedrock client is configured. Set [bedrock].region or AWS_REGION.")).EvaluateAsync(jdecl, je.Evidence, ct)
+            : await _judgeDriver.EvaluateAsync(jdecl, je.Evidence, ct);
         Budgets.RecordModelUsage(corrId, jdecl.DecisionTier, jRes.InputTokens, jRes.OutputTokens);
         activity?.SetTag("org.latency_ms", jRes.LatencyMs);
         activity?.SetTag("org.summary", jRes.RawTelemetrySummary);
@@ -1231,10 +1274,9 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
 
             IChatClient? summarizerClient = null;
             if (!string.IsNullOrWhiteSpace(compactionPolicy.SummarizerTier)
-                && _openAiClient is not null
                 && _config.ModelTiers.TryGetValue(compactionPolicy.SummarizerTier, out var sumTier))
             {
-                summarizerClient = _openAiClient.GetChatClient(sumTier.Deployment).AsIChatClient();
+                summarizerClient = TryCreateChatClient(sumTier);
             }
 
             return new CompactingChatClient(
@@ -1249,8 +1291,9 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
         AIAgent mafAgent;
         if (_externalAgents.TryGetValue(agent.Name, out var customFactory))
         {
-            IChatClient? guardedClient = _openAiClient is not null
-                ? WrapWithCompaction(new OrgHarnessEnforcingChatClient(_openAiClient.GetChatClient(deployment).AsIChatClient(), agent.Name, agent.MaxTurns, maxTotalTokens))
+            var customChat = TryCreateChatClient(tierBinding);
+            IChatClient? guardedClient = customChat is not null
+                ? WrapWithCompaction(new OrgHarnessEnforcingChatClient(customChat, agent.Name, agent.MaxTurns, maxTotalTokens))
                 : null;
             var shell = new AgentCapabilityShell(
                 agent.Name, corrId, agent.MaxTurns, agent.EscalatesToRole, instructions,
@@ -1261,6 +1304,23 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
         {
             (mafAgent, copilotBudget) = await _copilotHost.CreateAgentAsync(
                 agent, tierBinding, instructions, aiTools, maxTotalTokens, copilotBudgetCts, compactionPolicy, ct).ConfigureAwait(false);
+        }
+        else if (BedrockProviders.IsBedrock(tierBinding.Provider))
+        {
+            if (!BedrockProviders.IsConverseProtocol(tierBinding.Protocol))
+                throw new InvalidOperationException(
+                    $"Model tier '{agent.ModelTier}' uses provider 'bedrock', which only supports protocol 'converse' (got '{tierBinding.Protocol}').");
+            var raw = TryCreateChatClient(tierBinding)
+                ?? throw new InvalidOperationException(
+                    $"Model tier '{agent.ModelTier}' uses provider 'bedrock' but no Bedrock client is configured. Set [bedrock].region or AWS_REGION.");
+            IChatClient guardedChatClient = WrapWithCompaction(new OrgHarnessEnforcingChatClient(
+                raw, agent.Name, agent.MaxTurns, maxTotalTokens));
+            mafAgent = new ChatClientAgent(
+                chatClient: guardedChatClient,
+                instructions: instructions,
+                name: agent.Name,
+                description: $"AutoOrg agent {agent.Name}",
+                tools: aiTools);
         }
         else if (string.Equals(tierBinding.Protocol, "responses", StringComparison.OrdinalIgnoreCase))
         {
@@ -1430,6 +1490,17 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
             RecordFlight(corrId, $"Harness:{agent.Name}", "MAX_TURNS_ESCALATE",
                 $"Deterministic harness escalation ({reasonTag}) -> {agent.EscalatesToRole}");
         }
+    }
+
+    private IChatClient? TryCreateChatClient(ModelTierBinding tier)
+    {
+        if (BedrockProviders.IsBedrock(tier.Provider))
+        {
+            if (_bedrock is null || string.IsNullOrWhiteSpace(tier.Deployment)) return null;
+            return _bedrockChats.GetOrAdd(tier.Deployment, id => new BedrockConverseChatClient(id, _bedrock, _bedrockRegion));
+        }
+        if (_openAiClient is null || string.IsNullOrWhiteSpace(tier.Deployment)) return null;
+        return _openAiClient.GetChatClient(tier.Deployment).AsIChatClient();
     }
 
     private IList<AITool> BuildAgentCapabilityTools(

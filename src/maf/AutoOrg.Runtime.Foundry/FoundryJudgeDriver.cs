@@ -18,22 +18,24 @@ public sealed record JudgeExecutionResult(
 public sealed class FoundryJudgeDriver
 {
     private readonly FoundryRuntimeConfig _config;
-    private readonly TokenCredential _credential;
     private readonly HttpClient _http;
+    private TokenCredential? _credential;
     private AccessToken _cachedToken;
 
     public FoundryJudgeDriver(FoundryRuntimeConfig config, TokenCredential? credential = null, HttpClient? httpClient = null)
     {
         _config = config;
-        _credential = credential ?? new DefaultAzureCredential();
+        _credential = credential;
         _http = httpClient ?? new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
     }
+
+    private TokenCredential Credential => _credential ??= new DefaultAzureCredential();
 
     private async ValueTask<string> GetTokenAsync(CancellationToken ct)
     {
         if (_cachedToken.ExpiresOn <= DateTimeOffset.UtcNow.AddMinutes(2))
         {
-            _cachedToken = await _credential.GetTokenAsync(
+            _cachedToken = await Credential.GetTokenAsync(
                 new TokenRequestContext(["https://cognitiveservices.azure.com/.default"]), ct);
         }
         return _cachedToken.Token;

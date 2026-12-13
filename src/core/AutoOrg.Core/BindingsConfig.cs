@@ -51,6 +51,50 @@ public sealed record CopilotBindingEntry(
     string? GitHubToken = null,
     bool UseLoggedInUser = true,
     string? CliPath = null);
+
+/// <summary>
+/// Amazon Bedrock runtime settings. Credentials are not stored here: the AWS SDK default chain
+/// (environment variables, shared profile, ECS task role, EC2 instance profile) resolves them.
+/// <see cref="Region"/> may be empty when <c>AWS_REGION</c>, <c>AWS_DEFAULT_REGION</c>, or <c>BEDROCK_REGION</c> is set.
+/// </summary>
+public sealed record BedrockBindingEntry(
+    string Region,
+    string? Profile = null,
+    string? EndpointUrl = null)
+{
+    public string ResolveRegion()
+    {
+        var region = Clean(Region);
+        if (region.Length > 0) return region;
+        foreach (var key in new[] { "AWS_REGION", "AWS_DEFAULT_REGION", "BEDROCK_REGION" })
+        {
+            var env = Clean(Environment.GetEnvironmentVariable(key));
+            if (env.Length > 0) return env;
+        }
+        return "";
+    }
+
+    public string? ResolveProfile()
+    {
+        var profile = Clean(Profile);
+        return profile.Length > 0 ? profile : null;
+    }
+
+    public string? ResolveEndpointUrl()
+    {
+        var endpoint = Clean(EndpointUrl);
+        if (endpoint.Length > 0) return endpoint;
+        var env = Clean(Environment.GetEnvironmentVariable("BEDROCK_ENDPOINT_URL"));
+        return env.Length > 0 ? env : null;
+    }
+
+    private static string Clean(string? value)
+    {
+        var text = (value ?? "").Trim();
+        if (text.Length == 0 || text.Contains("${", StringComparison.Ordinal)) return "";
+        return text;
+    }
+}
 public sealed record ToolBindingEntry(
     string Backend,
     string? Transport = null,
@@ -107,7 +151,8 @@ public sealed record OrgBindingsConfig(
     TelemetryBindingEntry? Telemetry = null,
     ShadowBindingEntry? Shadow = null,
     IReadOnlyDictionary<string, ExternBindingEntry>? Externs = null,
-    ServerBindingEntry? Server = null)
+    ServerBindingEntry? Server = null,
+    BedrockBindingEntry? Bedrock = null)
 {
     public IReadOnlyDictionary<string, MemoryBindingEntry> MemoryBindings =>
         Memories ?? new Dictionary<string, MemoryBindingEntry>(StringComparer.Ordinal);
@@ -139,6 +184,10 @@ public static class OrgBindingsLoader
     public static OrgBindingsConfig Parse(string toml, IReadOnlyDictionary<string, string>? fallbackEnv = null)
     {
         string endpoint = "";
+        string? bedrockRegion = null;
+        string? bedrockProfile = null;
+        string? bedrockEndpoint = null;
+        bool sawBedrock = false;
         var modelTiers = new Dictionary<string, ModelTierEntry>(StringComparer.Ordinal);
         var decisionTiers = new Dictionary<string, DecisionTierEntry>(StringComparer.Ordinal);
         var memoryBindings = new Dictionary<string, MemoryBindingEntry>(StringComparer.Ordinal);
@@ -172,10 +221,19 @@ public static class OrgBindingsLoader
                 double outUsd = currentProps.TryGetValue("output_usd_per_1m", out var ou) && double.TryParse(ou, CultureInfo.InvariantCulture, out var ouv) ? ouv : 0.0;
                 if (!double.IsFinite(inUsd) || inUsd < 0 || !double.IsFinite(outUsd) || outUsd < 0)
                     throw new OrgBindingsValidationException($"Pricing in [models.tiers.\"{tierName}\"] must be finite and >= 0.");
+                var tierProvider = currentProps.GetValueOrDefault("provider", "foundry");
+                var bedrockTier = string.Equals(tierProvider, "bedrock", StringComparison.OrdinalIgnoreCase);
+                var tierProtocol = currentProps.GetValueOrDefault("protocol", bedrockTier ? "converse" : "chat_completions");
+                if (bedrockTier && !string.Equals(tierProtocol, "converse", StringComparison.OrdinalIgnoreCase))
+                    throw new OrgBindingsValidationException(
+                        $"Model tier '{tierName}' uses provider 'bedrock', which only supports protocol 'converse' (got '{tierProtocol}').");
+                if (bedrockTier && string.IsNullOrWhiteSpace(currentProps.GetValueOrDefault("deployment")))
+                    throw new OrgBindingsValidationException(
+                        $"Model tier '{tierName}' uses provider 'bedrock' and requires deployment set to a Bedrock model id or inference profile id.");
                 modelTiers[tierName] = new ModelTierEntry(
                     Deployment: currentProps.GetValueOrDefault("deployment", ""),
-                    Protocol: currentProps.GetValueOrDefault("protocol", "chat_completions"),
-                    Provider: currentProps.GetValueOrDefault("provider", "foundry"),
+                    Protocol: tierProtocol,
+                    Provider: tierProvider,
                     ReasoningEffort: currentProps.GetValueOrDefault("reasoning_effort"),
                     AllowBuiltinTools: allowBuiltin,
                     SystemMessageMode: currentProps.GetValueOrDefault("system_message_mode"),
@@ -185,10 +243,20 @@ public static class OrgBindingsLoader
             else if (section.StartsWith("judges.decision_tiers.", StringComparison.Ordinal))
             {
                 var tierName = Unquote(section["judges.decision_tiers.".Length..]);
+                var judgeProvider = currentProps.GetValueOrDefault("provider", "foundry");
+                var bedrockJudge = string.Equals(judgeProvider, "bedrock", StringComparison.OrdinalIgnoreCase);
+                var judgeMode = currentProps.GetValueOrDefault("mode", bedrockJudge ? "constrained_token" : "calibrated_logprobs");
+                if (bedrockJudge && !string.Equals(judgeMode, "constrained_token", StringComparison.OrdinalIgnoreCase))
+                    throw new OrgBindingsValidationException(
+                        $"Decision tier '{tierName}' uses provider 'bedrock', which only supports mode 'constrained_token' (got '{judgeMode}'). " +
+                        "Foundry modes 'calibrated_logprobs' and 'native_decisions' are not available on Bedrock.");
+                if (bedrockJudge && string.IsNullOrWhiteSpace(currentProps.GetValueOrDefault("deployment")))
+                    throw new OrgBindingsValidationException(
+                        $"Decision tier '{tierName}' uses provider 'bedrock' and requires deployment set to a Bedrock model id or inference profile id.");
                 decisionTiers[tierName] = new DecisionTierEntry(
                     Deployment: currentProps.GetValueOrDefault("deployment", ""),
-                    Mode: currentProps.GetValueOrDefault("mode", "calibrated_logprobs"),
-                    Provider: currentProps.GetValueOrDefault("provider", "foundry"));
+                    Mode: judgeMode,
+                    Provider: judgeProvider);
             }
             else if (section.StartsWith("memories.", StringComparison.Ordinal))
             {
@@ -391,6 +459,17 @@ public static class OrgBindingsLoader
 
             if (section == "foundry" && key == "endpoint")
                 endpoint = ExpandEnvVars(Unquote(val), fallbackEnv);
+            else if (section == "bedrock")
+            {
+                sawBedrock = true;
+                var expanded = ExpandEnvVars(Unquote(val), fallbackEnv);
+                switch (key)
+                {
+                    case "region": bedrockRegion = expanded; break;
+                    case "profile": bedrockProfile = expanded; break;
+                    case "endpoint_url": bedrockEndpoint = expanded; break;
+                }
+            }
             else if (section == "tunables")
                 tunables[key] = double.Parse(val, CultureInfo.InvariantCulture);
             else
@@ -401,13 +480,21 @@ public static class OrgBindingsLoader
         }
         FlushSection();
 
+        BedrockBindingEntry? bedrock = sawBedrock
+            ? new BedrockBindingEntry(
+                bedrockRegion ?? "",
+                string.IsNullOrWhiteSpace(bedrockProfile) ? null : bedrockProfile,
+                string.IsNullOrWhiteSpace(bedrockEndpoint) ? null : bedrockEndpoint)
+            : null;
+
         return new OrgBindingsConfig(
             endpoint, modelTiers, decisionTiers, tunables, memoryBindings, threadBinding,
             toolBindings, skillBindings, copilotBinding, threadCompaction,
             agentCompactions.Count > 0 ? agentCompactions : null,
             actorBinding, checkpointerBinding, telemetryBinding, shadowBinding,
             externBindings.Count > 0 ? externBindings : null,
-            serverBinding);
+            serverBinding,
+            bedrock);
     }
 
     private static string ExpandEnvVars(string value, IReadOnlyDictionary<string, string>? fallbackEnv = null)

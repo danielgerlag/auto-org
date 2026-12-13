@@ -60,6 +60,7 @@ from autoorg_core import (
 )
 from autoorg_core.z3_verifier import SmtCheckResult, verify_decision_table_z3
 from .engine import AutoOrgLangGraphEngine
+from .bedrock_drivers import BedrockConverseClient, BedrockJudgeDriver, RoutingJudgeDriver
 from .foundry_drivers import FoundryJudgeDriver, LangGraphFoundryAgentRunner
 from .langgraph_runtime import CapabilityStoreProxy, assert_embedded_graph_safe, materialize_langgraph_org
 
@@ -73,6 +74,9 @@ __all__ = [
     "ClusterPeer",
     "ContentAddressedArtifactBackend",
     "CorrelationBudgetTracker",
+    "BedrockConverseClient",
+    "BedrockJudgeDriver",
+    "RoutingJudgeDriver",
     "FoundryJudgeDriver",
     "FoundrySemanticMemoryBackend",
     "GitMemoryGraphBackend",

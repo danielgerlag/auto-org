@@ -958,31 +958,7 @@ public static class ControlPlaneHostBuilder
     }
 
     private static FoundryRuntimeConfig ToFoundryConfig(OrgBindingsConfig parsed, OrgSpec spec, string? baseDir)
-    {
-        OrgBindingsLoader.ValidateAgainstSpec(parsed, spec);
-        return new FoundryRuntimeConfig(
-            Endpoint: parsed.Endpoint,
-            ModelTiers: parsed.ModelTiers.ToDictionary(
-                kv => kv.Key,
-                kv => new ModelTierBinding(kv.Value.Deployment, kv.Value.Protocol, kv.Value.Provider, kv.Value.ReasoningEffort, kv.Value.AllowBuiltinTools, kv.Value.SystemMessageMode, kv.Value.InputUsdPer1M, kv.Value.OutputUsdPer1M),
-                StringComparer.Ordinal),
-            DecisionTiers: parsed.DecisionTiers.ToDictionary(kv => kv.Key, kv => new DecisionTierBinding(kv.Value.Deployment, kv.Value.Mode), StringComparer.Ordinal),
-            TunableOverrides: parsed.Tunables.Count > 0 ? parsed.Tunables : null,
-            MemoryBindings: parsed.MemoryBindings.Count > 0 ? parsed.MemoryBindings : null,
-            BaseDirectory: baseDir,
-            ThreadBinding: parsed.Threads,
-            ToolBindings: parsed.ToolBindings.Count > 0 ? parsed.ToolBindings : null,
-            SkillBindings: parsed.SkillBindings.Count > 0 ? parsed.SkillBindings : null,
-            CopilotBinding: parsed.Copilot,
-            ThreadCompaction: parsed.ThreadCompaction,
-            AgentCompactions: parsed.AgentCompactionBindings.Count > 0 ? parsed.AgentCompactionBindings : null,
-            ActorBinding: parsed.Actors,
-            CheckpointerBinding: parsed.Checkpointer,
-            TelemetryBinding: parsed.Telemetry,
-            ShadowBinding: parsed.Shadow,
-            ExternBindings: parsed.ExternBindings.Count > 0 ? parsed.ExternBindings : null,
-            ServerBinding: parsed.Server);
-    }
+        => FoundryRuntimeConfig.FromParsed(parsed, spec, baseDir);
 
     private const string MultiOrgDashboardHtml = """
         <!doctype html>
