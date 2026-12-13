@@ -24,6 +24,7 @@ public sealed class OrgClusterRouter
     private readonly IReadOnlyList<ClusterPeer>? _staticPeers;
     private readonly HttpClient _http;
     private readonly TimeSpan _dnsCacheTtl;
+    private readonly string? _clusterSecret;
     private readonly object _cacheLock = new();
     private DateTimeOffset _cachedAt = DateTimeOffset.MinValue;
     private IReadOnlyList<ClusterPeer> _cachedPeers = [];
@@ -38,7 +39,8 @@ public sealed class OrgClusterRouter
         int peerPort = 8080,
         IReadOnlyList<ClusterPeer>? staticPeers = null,
         HttpClient? httpClient = null,
-        TimeSpan? dnsCacheTtl = null)
+        TimeSpan? dnsCacheTtl = null,
+        string? clusterSecret = null)
     {
         _selfPeerId = selfPeerId;
         _selfBaseUrl = selfBaseUrl.TrimEnd('/');
@@ -47,6 +49,7 @@ public sealed class OrgClusterRouter
         _staticPeers = staticPeers;
         _http = httpClient ?? new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
         _dnsCacheTtl = dnsCacheTtl ?? TimeSpan.FromMilliseconds(500);
+        _clusterSecret = string.IsNullOrWhiteSpace(clusterSecret) ? null : clusterSecret;
     }
 
     public static ulong RendezvousScore(string resourceKey, string peerId)
@@ -169,6 +172,8 @@ public sealed class OrgClusterRouter
                 {
                     Content = new StringContent(body, Encoding.UTF8, "application/json")
                 };
+                if (_clusterSecret is not null)
+                    req.Headers.TryAddWithoutValidation("X-AutoOrg-Cluster-Secret", _clusterSecret);
                 using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
                 if (resp.IsSuccessStatusCode)
                 {

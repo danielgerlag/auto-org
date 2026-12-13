@@ -517,4 +517,240 @@ public sealed class ApplianceServerTests
             try { Directory.Delete(tmpDir, recursive: true); } catch { }
         }
     }
+
+    [Fact]
+    public async Task ApplianceServer_SecurityAndReliabilityRegressions_AllNineFixesVerified()
+    {
+        var tmpDir = Path.Combine(Path.GetTempPath(), $"aorg-srv-reg-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmpDir);
+        try
+        {
+            // 1. ServerOptions port validation + env vars
+            Assert.Throws<ArgumentOutOfRangeException>(() => AutoOrgServerOptions.ParseArgs(["--port", "0"]));
+            Assert.Throws<ArgumentOutOfRangeException>(() => AutoOrgServerOptions.ParseArgs(["--port", "70000"]));
+            var parsedOpts = AutoOrgServerOptions.ParseArgs(["--cluster-secret", "sec-1", "--mock-tools", "--proof-policy", "dev"]);
+            Assert.Equal("sec-1", parsedOpts.ClusterSecret);
+            Assert.True(parsedOpts.MockTools);
+            Assert.Equal(ProofPolicy.DevBfs, parsedOpts.ProofPolicyOverride);
+
+            var specPath = Path.Combine(tmpDir, "shop.aorg");
+            await File.WriteAllTextAsync(specPath, ApplianceSpecV1);
+
+            // 2. Webhook approval mode without approval_hmac_secret MUST fail fast (no hardcoded dev secret!)
+            var badWebhookToml = Path.Combine(tmpDir, "bad-webhook.toml");
+            await File.WriteAllTextAsync(badWebhookToml, """
+                [server]
+                approval_mode = "webhook"
+                approval_webhook_url = "http://127.0.0.1:9999/notify"
+                """);
+            await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+                await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
+                {
+                    SpecPath = specPath, BindingsPath = badWebhookToml, MockTools = true, Port = GetFreePort()
+                }));
+
+            // 3. Real webhook server + Webhook approval mode end-to-end + /internal/deliver disabled on --cluster none + UI auth + 400 validation + hot-swap UI source
+            var whPort = GetFreePort();
+            var whNotifications = new ConcurrentBag<string>();
+            var whEgress = new ConcurrentBag<(string Body, string Sig)>();
+            var whBuilder = WebApplication.CreateBuilder();
+            whBuilder.WebHost.UseUrls($"http://127.0.0.1:{whPort}");
+            await using var whApp = whBuilder.Build();
+            whApp.MapPost("/approve-notify", async (HttpContext ctx) =>
+            {
+                using var r = new StreamReader(ctx.Request.Body);
+                whNotifications.Add(await r.ReadToEndAsync());
+                return Results.Ok();
+            });
+            whApp.MapPost("/egress", async (HttpContext ctx) =>
+            {
+                var sig = ctx.Request.Headers["X-AutoOrg-Signature"].FirstOrDefault() ?? "";
+                using var r = new StreamReader(ctx.Request.Body);
+                whEgress.Add((await r.ReadToEndAsync(), sig));
+                return Results.Ok();
+            });
+            await whApp.StartAsync();
+
+            const string ingSecret = "ing-sec-999";
+            const string apprSecret = "appr-sec-999";
+            const string egSecret = "eg-sec-999";
+            var whToml = Path.Combine(tmpDir, "wh.toml");
+            await File.WriteAllTextAsync(whToml, $"""
+                [server]
+                ingress_hmac_secret = "{ingSecret}"
+                egress_webhook_url = "http://127.0.0.1:{whPort}/egress"
+                egress_hmac_secret = "{egSecret}"
+                approval_mode = "webhook"
+                approval_webhook_url = "http://127.0.0.1:{whPort}/approve-notify"
+                approval_hmac_secret = "{apprSecret}"
+                approval_role.FinanceLead = "*@finance.corp"
+                """);
+
+            var srvPort = GetFreePort();
+            await using var srv = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
+            {
+                SpecPath = specPath, BindingsPath = whToml, MockTools = true, EnableUi = true,
+                BindHost = "127.0.0.1", Port = srvPort
+            });
+            await srv.App.StartAsync();
+            using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{srvPort}") };
+
+            // 3a. /internal/deliver MUST NOT be mapped when --cluster none (404)
+            var intResp = await http.PostAsync("/internal/deliver", new StringContent("{}", Encoding.UTF8, "application/json"));
+            Assert.Equal(HttpStatusCode.NotFound, intResp.StatusCode);
+
+            // 3b. --ui write endpoints MUST enforce ingress_hmac_secret (no auth bypass!)
+            var uiDispatchUnauth = await http.PostAsync("/api/dispatch", new StringContent("{}", Encoding.UTF8, "application/json"));
+            Assert.Equal(HttpStatusCode.Unauthorized, uiDispatchUnauth.StatusCode);
+            var uiCurateUnauth = await http.PostAsync("/api/memory/OrderLog/curate", new StringContent("{}", Encoding.UTF8, "application/json"));
+            Assert.Equal(HttpStatusCode.Unauthorized, uiCurateUnauth.StatusCode);
+            var v1CurateUnauth = await http.PostAsync("/v1/memories/OrderLog/curate", new StringContent("{}", Encoding.UTF8, "application/json"));
+            Assert.Equal(HttpStatusCode.Unauthorized, v1CurateUnauth.StatusCode);
+
+            // 3c. Unknown store curate with valid HMAC MUST return 404 (not 500!)
+            var curateBody = "{}";
+            using (var req = new HttpRequestMessage(HttpMethod.Post, "/v1/memories/DoesNotExist/curate"))
+            {
+                req.Headers.Add("X-AutoOrg-Signature", ComputeHmac(curateBody, ingSecret));
+                req.Content = new StringContent(curateBody, Encoding.UTF8, "application/json");
+                var resp = await http.SendAsync(req);
+                Assert.Equal(HttpStatusCode.NotFound, resp.StatusCode);
+            }
+
+            // 3d. Malformed JSON on signed ingress MUST return 400 Bad Request (not 500!)
+            var badJson = "{not-valid-json";
+            using (var req = new HttpRequestMessage(HttpMethod.Post, "/v1/ingress/CheckoutActor/PlaceOrder"))
+            {
+                req.Headers.Add("X-AutoOrg-Signature", ComputeHmac(badJson, ingSecret));
+                req.Content = new StringContent(badJson, Encoding.UTF8, "application/json");
+                var resp = await http.SendAsync(req);
+                Assert.Equal(HttpStatusCode.BadRequest, resp.StatusCode);
+            }
+
+            // 3e. Webhook approval end-to-end: send $800 order -> notifies webhook -> lists in /v1/approvals/pending -> resolves via /v1/approvals/callback!
+            var hiBody = JsonSerializer.Serialize(new
+            {
+                correlationId = "WH-ORD-1",
+                sender = "Gateway",
+                envelopeId = "env-wh-1",
+                payload = new { order_id = "WH-ORD-1", amount_usd = 800 }
+            });
+            var hiTask = Task.Run(async () =>
+            {
+                using var req = new HttpRequestMessage(HttpMethod.Post, "/v1/ingress/CheckoutActor/PlaceOrder");
+                req.Headers.Add("X-AutoOrg-Signature", ComputeHmac(hiBody, ingSecret));
+                req.Content = new StringContent(hiBody, Encoding.UTF8, "application/json");
+                return await http.SendAsync(req);
+            });
+
+            bool seenPending = false;
+            for (int i = 0; i < 40 && !seenPending; i++)
+            {
+                var pDoc = JsonDocument.Parse(await http.GetStringAsync("/v1/approvals/pending")).RootElement;
+                if (pDoc.GetProperty("pending").GetArrayLength() > 0) seenPending = true;
+                else await Task.Delay(50);
+            }
+            Assert.True(seenPending);
+            Assert.NotEmpty(whNotifications);
+
+            var verifier = new SignedApprovalVerifier("ApplianceShop", apprSecret);
+            var badCbResp = await http.PostAsync("/v1/approvals/callback", new StringContent(
+                JsonSerializer.Serialize(new { correlationId = "WH-ORD-1", approved = true, principal = "cfo@finance.corp", signatureHex = "deadbeef" }),
+                Encoding.UTF8, "application/json"));
+            Assert.Equal(HttpStatusCode.Forbidden, badCbResp.StatusCode);
+
+            var validSig = verifier.Sign("WH-ORD-1", "CheckoutActor", "FinanceLead", "WH-ORD-1", "cfo@finance.corp", true);
+            var cbResp = await http.PostAsync("/v1/approvals/callback", new StringContent(
+                JsonSerializer.Serialize(new { correlationId = "WH-ORD-1", approved = true, principal = "cfo@finance.corp", signatureHex = validSig }),
+                Encoding.UTF8, "application/json"));
+            cbResp.EnsureSuccessStatusCode();
+
+            var hiResp = await hiTask;
+            hiResp.EnsureSuccessStatusCode();
+
+            // 3f. Hot-swap MUST refresh aorgSource in /api/bootstrap!
+            await File.WriteAllTextAsync(specPath, ApplianceSpecV1.Replace("if net > 500", "if net > 650"));
+            var (reloaded, _) = await srv.TryReloadSpecAsync!(CancellationToken.None);
+            Assert.True(reloaded);
+            var bootAfter = JsonDocument.Parse(await http.GetStringAsync("/api/bootstrap")).RootElement;
+            Assert.Contains("if net > 650", bootAfter.GetProperty("aorgSource").GetString());
+
+            await srv.App.StopAsync();
+
+            // 4. Rendezvous /internal/deliver MUST require X-AutoOrg-Cluster-Secret when clusterSecret is set!
+            var rPort = GetFreePort();
+            await using var rSrv = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
+            {
+                SpecPath = specPath, MockTools = true, ClusterMode = "rendezvous", ClusterSecret = "cluster-key-xyz",
+                BindHost = "127.0.0.1", Port = rPort, PodIp = "127.0.0.1",
+                StaticPeers = [new ClusterPeer("127.0.0.1", $"http://127.0.0.1:{rPort}")]
+            });
+            await rSrv.App.StartAsync();
+            var unauthDeliver = await new HttpClient().PostAsync($"http://127.0.0.1:{rPort}/internal/deliver",
+                new StringContent("{}", Encoding.UTF8, "application/json"));
+            Assert.Equal(HttpStatusCode.Unauthorized, unauthDeliver.StatusCode);
+            await rSrv.App.StopAsync();
+
+            // 5. Orleans mode MUST fail fast on --ui / --watch AND dispatch signed webhook egress on External emits!
+            await Assert.ThrowsAsync<NotSupportedException>(async () =>
+                await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
+                {
+                    SpecPath = specPath, ClusterMode = "orleans", OrleansUseLocalhost = true, EnableUi = true, Port = GetFreePort()
+                }));
+
+            var orlToml = Path.Combine(tmpDir, "orl-egress.toml");
+            await File.WriteAllTextAsync(orlToml, $"""
+                [server]
+                egress_webhook_url = "http://127.0.0.1:{whPort}/egress"
+                egress_hmac_secret = "{egSecret}"
+                """);
+            var orlPort = GetFreePort();
+            await using var orlSrv = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
+            {
+                SpecPath = specPath, BindingsPath = orlToml, MockTools = true, ClusterMode = "orleans",
+                OrleansUseLocalhost = true, OrleansSiloPort = GetFreePort(), OrleansGatewayPort = GetFreePort(),
+                BindHost = "127.0.0.1", Port = orlPort
+            });
+            await orlSrv.App.StartAsync();
+            int beforeEgress = whEgress.Count;
+            var orlIng = await new HttpClient().PostAsync($"http://127.0.0.1:{orlPort}/v1/ingress/CheckoutActor/PlaceOrder",
+                new StringContent(JsonSerializer.Serialize(new
+                {
+                    correlationId = "ORL-EG-1", sender = "Gateway", envelopeId = "env-orl-eg-1",
+                    payload = new { order_id = "ORL-EG-1", amount_usd = 100 }
+                }), Encoding.UTF8, "application/json"));
+            orlIng.EnsureSuccessStatusCode();
+            Assert.True(whEgress.Count > beforeEgress);
+            Assert.Contains(whEgress, e => e.Body.Contains("ORL-EG-1") && !string.IsNullOrWhiteSpace(e.Sig));
+            await orlSrv.App.StopAsync();
+
+            // 6. Bound misconfigured extern (missing url) MUST throw even when --mock-tools is enabled!
+            var badExtToml = Path.Combine(tmpDir, "bad-ext.toml");
+            await File.WriteAllTextAsync(badExtToml, """
+                [externs.calc_discount]
+                backend = "http"
+                """);
+            var extSrvPort = GetFreePort();
+            await using var extSrv = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
+            {
+                SpecPath = specPath, BindingsPath = badExtToml, MockTools = true,
+                BindHost = "127.0.0.1", Port = extSrvPort
+            });
+            await extSrv.App.StartAsync();
+            var badExtResp = await new HttpClient().PostAsync($"http://127.0.0.1:{extSrvPort}/v1/ingress/CheckoutActor/PlaceOrder",
+                new StringContent(JsonSerializer.Serialize(new
+                {
+                    correlationId = "BAD-EXT-1", sender = "Gateway", envelopeId = "env-bad-ext-1",
+                    payload = new { order_id = "BAD-EXT-1", amount_usd = 100 }
+                }), Encoding.UTF8, "application/json"));
+            Assert.Equal(HttpStatusCode.InternalServerError, badExtResp.StatusCode);
+            await extSrv.App.StopAsync();
+
+            await whApp.StopAsync();
+        }
+        finally
+        {
+            try { Directory.Delete(tmpDir, recursive: true); } catch { }
+        }
+    }
 }

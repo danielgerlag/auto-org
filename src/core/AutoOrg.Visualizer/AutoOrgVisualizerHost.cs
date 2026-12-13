@@ -25,7 +25,10 @@ public sealed record VisualizerOptions(
     InteractiveApprovalBroker ApprovalBroker,
     IReadOnlyList<VisualizerScenario> PresetScenarios,
     int Port = 5179,
-    Func<string, Dictionary<string, object?>, CancellationToken, Task<Dictionary<string, object?>>>? PrepareInboundPayload = null);
+    Func<string, Dictionary<string, object?>, CancellationToken, Task<Dictionary<string, object?>>>? PrepareInboundPayload = null,
+    Func<string>? GetRawAorgSource = null,
+    Func<HttpContext, string, bool>? AuthorizeWrite = null,
+    SignedApprovalVerifier? ApprovalVerifier = null);
 
 public static class AutoOrgVisualizerHost
 {
@@ -94,7 +97,7 @@ public static class AutoOrgVisualizerHost
                     lawSha256 = options.Engine.ActiveBundle.LawSha256,
                     attestation = options.Engine.ActiveBundle.Attestation
                 },
-                aorgSource = options.RawAorgSource,
+                aorgSource = options.GetRawAorgSource?.Invoke() ?? options.RawAorgSource,
                 tlaSource = options.EmittedTlaSource,
                 counterexampleDemo = options.CounterexampleDemoReport,
                 scenarios = options.PresetScenarios,
@@ -142,7 +145,11 @@ public static class AutoOrgVisualizerHost
 
         app.MapPost("/api/dispatch", async (HttpContext ctx) =>
         {
-            using var doc = await JsonDocument.ParseAsync(ctx.Request.Body);
+            using var reader = new StreamReader(ctx.Request.Body);
+            var rawBody = await reader.ReadToEndAsync(ctx.RequestAborted);
+            if (options.AuthorizeWrite is not null && !options.AuthorizeWrite(ctx, rawBody))
+                return Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401);
+            using var doc = JsonDocument.Parse(rawBody);
             var root = doc.RootElement;
 
             var corrId = root.TryGetProperty("correlationId", out var cid) && cid.GetString() is { Length: > 0 } sCid
@@ -203,13 +210,29 @@ public static class AutoOrgVisualizerHost
             string principal = root.TryGetProperty("principal", out var pr) && pr.GetString() is { Length: > 0 } p ? p : "human.operator@local";
             string reason = root.TryGetProperty("reason", out var rs) && rs.GetString() is { Length: > 0 } r ? r : (approved ? "Approved in Live Visualizer" : "Rejected in Live Visualizer");
 
+            if (options.ApprovalVerifier is not null)
+            {
+                var pending = options.ApprovalBroker.GetPending().FirstOrDefault(x => x.RequestId == requestId);
+                if (pending is null) return Results.NotFound(new { resolved = false });
+                var sig = root.TryGetProperty("signatureHex", out var sh) ? sh.GetString() ?? "" : "";
+                var decision = new SignedApprovalDecision(
+                    pending.CorrelationId, pending.ActorName, pending.RoleName,
+                    pending.BoundHash, principal, approved, reason, sig);
+                if (!options.ApprovalVerifier.TryVerify(decision, out var err))
+                    return Results.Json(new { resolved = false, error = err }, statusCode: 403);
+            }
+
             bool resolved = options.ApprovalBroker.TryResolve(requestId, approved, principal, reason);
             return resolved ? Results.Ok(new { resolved = true }) : Results.NotFound(new { resolved = false });
         });
 
         app.MapPost("/api/approvals/mode", async (HttpContext ctx) =>
         {
-            using var doc = await JsonDocument.ParseAsync(ctx.Request.Body);
+            using var reader = new StreamReader(ctx.Request.Body);
+            var rawBody = await reader.ReadToEndAsync(ctx.RequestAborted);
+            if (options.AuthorizeWrite is not null && !options.AuthorizeWrite(ctx, rawBody))
+                return Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401);
+            using var doc = JsonDocument.Parse(rawBody);
             bool interactive = doc.RootElement.GetProperty("interactive").GetBoolean();
             options.ApprovalBroker.InteractiveMode = interactive;
             BroadcastSse("approval_mode", new { interactive });
@@ -218,7 +241,13 @@ public static class AutoOrgVisualizerHost
 
         app.MapPost("/api/memory/{storeName}/curate", async (string storeName, HttpContext ctx) =>
         {
-            using var doc = await JsonDocument.ParseAsync(ctx.Request.Body);
+            using var reader = new StreamReader(ctx.Request.Body);
+            var rawBody = await reader.ReadToEndAsync(ctx.RequestAborted);
+            if (options.AuthorizeWrite is not null && !options.AuthorizeWrite(ctx, rawBody))
+                return Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401);
+            if (!options.Engine.ActiveBundle.Spec.Memories.Any(m => m.Name == storeName))
+                return Results.NotFound(new { error = $"Unknown memory store '{storeName}'." });
+            using var doc = JsonDocument.Parse(rawBody);
             var action = doc.RootElement.TryGetProperty("action", out var act) ? act.GetString() : "promote";
             int? index = doc.RootElement.TryGetProperty("index", out var idxEl) && idxEl.ValueKind == JsonValueKind.Number
                 ? idxEl.GetInt32()

@@ -95,7 +95,10 @@ public static class ApplianceHostBuilder
                     tools.Add(new MockToolAdapter(decl.Name));
 
             if (bundle.Spec.ExternFunctions.Count > 0)
-                externs = new MockExternFallbackDispatcher(externs, bundle.Spec.ExternFunctions);
+            {
+                var boundExterns = config.ExternBindings?.Keys.ToHashSet(StringComparer.Ordinal) ?? [];
+                externs = new MockExternFallbackDispatcher(externs, boundExterns, bundle.Spec.ExternFunctions);
+            }
         }
 
         var serverCfg = config.ServerBinding;
@@ -111,19 +114,36 @@ public static class ApplianceHostBuilder
             : null;
 
         var approvalBroker = new InteractiveApprovalBroker { InteractiveMode = approvalMode == "interactive" };
-        IHumanApprovalHandler approvalHandler = approvalMode switch
+        WebhookHumanApprovalBroker? webhookBroker = null;
+        IHumanApprovalHandler approvalHandler;
+        switch (approvalMode)
         {
-            "auto" => new AutoApproveHumanHandler(),
-            "interactive" => approvalBroker,
-            "deferred" => new DeferredApprovalHandler(),
-            "webhook" when !string.IsNullOrWhiteSpace(serverCfg?.ApprovalWebhookUrl) =>
-                new WebhookHumanApprovalBroker(
-                    approvalVerifier ?? new SignedApprovalVerifier(bundle.Spec.Name, "dev-approval-secret"),
+            case "auto":
+                approvalHandler = new AutoApproveHumanHandler();
+                break;
+            case "interactive":
+                approvalHandler = approvalBroker;
+                break;
+            case "deferred":
+                approvalHandler = new DeferredApprovalHandler();
+                break;
+            case "webhook":
+                if (string.IsNullOrWhiteSpace(serverCfg?.ApprovalWebhookUrl))
+                    throw new InvalidOperationException("--approvals webhook requires [server].approval_webhook_url in bindings.");
+                if (approvalVerifier is null)
+                    throw new InvalidOperationException("--approvals webhook requires [server].approval_hmac_secret in bindings.");
+                webhookBroker = new WebhookHumanApprovalBroker(
+                    approvalVerifier,
                     serverCfg.ApprovalWebhookUrl,
-                    timeout: TimeSpan.FromMinutes(10)),
-            "webhook" => throw new InvalidOperationException("--approvals webhook requires [server].approval_webhook_url in bindings."),
-            _ => throw new ArgumentException($"Unsupported --approvals '{approvalMode}'. Expected interactive|auto|deferred|webhook.")
-        };
+                    timeout: TimeSpan.FromMinutes(10));
+                approvalHandler = webhookBroker;
+                break;
+            default:
+                throw new ArgumentException($"Unsupported --approvals '{approvalMode}'. Expected interactive|auto|deferred|webhook.");
+        }
+
+        if (options.Port < 1 || options.Port > 65535)
+            throw new ArgumentOutOfRangeException(nameof(options.Port), $"Invalid port {options.Port}. Expected 1..65535.");
 
         var builder = WebApplication.CreateBuilder();
         builder.WebHost.UseUrls($"http://{options.BindHost}:{options.Port}");
@@ -143,12 +163,12 @@ public static class ApplianceHostBuilder
 
         if (clusterMode == "orleans")
         {
-            return BuildOrleansAppliance(builder, options, bundle, config, tools, externs, approvalBroker, approvalVerifier, disposables);
+            return BuildOrleansAppliance(builder, options, bundle, config, tools, externs, approvalBroker, disposables);
         }
 
         return await BuildFabricApplianceAsync(
             builder, options, bundle, rawSource, verifyReport, config, tools, externs,
-            approvalBroker, approvalHandler, approvalVerifier, clusterMode == "rendezvous", disposables, ct).ConfigureAwait(false);
+            approvalBroker, webhookBroker, approvalHandler, approvalVerifier, clusterMode == "rendezvous", disposables, ct).ConfigureAwait(false);
     }
 
     private static async Task<(OrgBundle Bundle, string RawSource, VerificationReport? Report)> LoadInitialBundleAsync(
@@ -212,6 +232,7 @@ public static class ApplianceHostBuilder
         IReadOnlyList<IOrgToolAdapter> tools,
         IOrgExternDispatcher? externs,
         InteractiveApprovalBroker approvalBroker,
+        WebhookHumanApprovalBroker? webhookBroker,
         IHumanApprovalHandler approvalHandler,
         SignedApprovalVerifier? approvalVerifier,
         bool rendezvousEnabled,
@@ -228,6 +249,9 @@ public static class ApplianceHostBuilder
             disposables.Add(egress);
         }
 
+        var ingressSecret = config.ServerBinding?.IngressHmacSecret;
+        var clusterSecret = !string.IsNullOrWhiteSpace(options.ClusterSecret) ? options.ClusterSecret : ingressSecret;
+
         OrgClusterRouter? router = null;
         var currentIngressPod = new AsyncLocal<string>();
         if (rendezvousEnabled)
@@ -237,7 +261,8 @@ public static class ApplianceHostBuilder
                 $"http://{options.PodIp}:{options.EffectivePeerPort}",
                 options.HeadlessDnsHost,
                 options.EffectivePeerPort,
-                options.StaticPeers);
+                options.StaticPeers,
+                clusterSecret: clusterSecret);
 
             engine.ClusterActorForwarder = async (actorName, key, env, forwardCt) =>
             {
@@ -267,7 +292,9 @@ public static class ApplianceHostBuilder
         }
 
         // Hot-reload watcher for dev `--spec ... --watch`
+        var latestRawSource = rawSource;
         var reloadLock = new SemaphoreSlim(1, 1);
+        disposables.Add(reloadLock);
         async Task<(bool Reloaded, string Detail)> TryReloadSpecAsync(CancellationToken reloadCt)
         {
             if (string.IsNullOrWhiteSpace(options.SpecPath))
@@ -275,7 +302,7 @@ public static class ApplianceHostBuilder
             await reloadLock.WaitAsync(reloadCt).ConfigureAwait(false);
             try
             {
-                var (nextBundle, _, _) = await CompileAndVerifySpecAsync(options.SpecPath, reloadCt).ConfigureAwait(false);
+                var (nextBundle, nextRaw, _) = await CompileAndVerifySpecAsync(options.SpecPath, reloadCt).ConfigureAwait(false);
                 var current = engine.ActiveBundle;
                 if (nextBundle.LawSha256 == current.LawSha256 && nextBundle.ContractSha256 == current.ContractSha256)
                     return (false, "No changes detected.");
@@ -283,11 +310,13 @@ public static class ApplianceHostBuilder
                 if (nextBundle.ContractSha256 == current.ContractSha256)
                 {
                     engine.HotSwapBundle(nextBundle);
+                    Volatile.Write(ref latestRawSource, nextRaw);
                     return (true, $"Hot-swapped law {current.LawSha256[..8]} -> {nextBundle.LawSha256[..8]}");
                 }
                 if (nextBundle.CanHotSwapFrom(current, ProofPolicy.DevBfs, out var reason))
                 {
                     await engine.UpgradeBundleAsync(nextBundle, UpgradePolicy.MigrateInPlace, reloadCt).ConfigureAwait(false);
+                    Volatile.Write(ref latestRawSource, nextRaw);
                     return (true, $"Migrated in-place to v{nextBundle.Spec.Version} ({nextBundle.LawSha256[..8]})");
                 }
                 return (false, $"Reload rejected (breaking contract change): {reason}");
@@ -312,12 +341,21 @@ public static class ApplianceHostBuilder
                 NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.Size | NotifyFilters.FileName,
                 EnableRaisingEvents = true
             };
+            var debounceLock = new object();
             CancellationTokenSource? debounceCts = null;
             void OnChanged(object? _, FileSystemEventArgs __)
             {
-                debounceCts?.Cancel();
-                debounceCts = new CancellationTokenSource();
-                var token = debounceCts.Token;
+                CancellationToken token;
+                lock (debounceLock)
+                {
+                    if (debounceCts is not null)
+                    {
+                        try { debounceCts.Cancel(); } catch { }
+                        debounceCts.Dispose();
+                    }
+                    debounceCts = new CancellationTokenSource();
+                    token = debounceCts.Token;
+                }
                 _ = Task.Run(async () =>
                 {
                     try
@@ -332,9 +370,23 @@ public static class ApplianceHostBuilder
             watcher.Changed += OnChanged;
             watcher.Renamed += (_, e) => OnChanged(null, e);
             disposables.Add(watcher);
+            disposables.Add(new ActionDisposable(() =>
+            {
+                lock (debounceLock)
+                {
+                    if (debounceCts is not null)
+                    {
+                        try { debounceCts.Cancel(); } catch { }
+                        debounceCts.Dispose();
+                        debounceCts = null;
+                    }
+                }
+            }));
         }
 
-        var ingressSecret = config.ServerBinding?.IngressHmacSecret;
+        bool IsAuthorizedWrite(HttpContext ctx, string rawBody)
+            => string.IsNullOrWhiteSpace(ingressSecret)
+               || VerifyHmacSha256(rawBody, ingressSecret, ctx.Request.Headers["X-AutoOrg-Signature"].FirstOrDefault());
 
         // ==================== UNIFIED HTTP API ====================
         app.MapGet("/healthz", () => Results.Json(new
@@ -363,21 +415,19 @@ public static class ApplianceHostBuilder
             using var reader = new StreamReader(ctx.Request.Body, Encoding.UTF8);
             var rawBody = await reader.ReadToEndAsync(ctx.RequestAborted);
 
-            if (!string.IsNullOrWhiteSpace(ingressSecret))
-            {
-                var sigHeader = ctx.Request.Headers["X-AutoOrg-Signature"].FirstOrDefault();
-                if (!VerifyHmacSha256(rawBody, ingressSecret, sigHeader))
-                    return Results.Json(new { ok = false, error = "Invalid or missing X-AutoOrg-Signature." }, statusCode: 401);
-            }
+            if (!IsAuthorizedWrite(ctx, rawBody))
+                return Results.Json(new { ok = false, error = "Invalid or missing X-AutoOrg-Signature." }, statusCode: 401);
 
-            var obj = JsonNode.Parse(rawBody)?.AsObject()
-                ?? throw new ArgumentException("Request body must be a JSON object.");
-            var corrId = obj["correlationId"]?.GetValue<string>() ?? $"corr_{Guid.NewGuid():N}"[..16];
+            if (!ServerJsonHelpers.TryParseJsonObject(rawBody, out var obj, out var parseErr))
+                return Results.Json(new { ok = false, error = parseErr }, statusCode: 400);
+
+            var corrId = obj!["correlationId"]?.GetValue<string>() ?? $"corr_{Guid.NewGuid():N}"[..16];
             var sender = obj["sender"]?.GetValue<string>() ?? "External";
             var envId = obj["envelopeId"]?.GetValue<string>() ?? $"env_{Guid.NewGuid():N}"[..16];
             var payload = ServerJsonHelpers.ConvertPayload(obj["payload"]?.AsObject());
 
             currentIngressPod.Value = options.PodIp;
+            var priorOutputCount = engine.GetExternalOutputs(corrId).Count;
             try
             {
                 await engine.SubmitExternalAsync(corrId, sender, target, msgType, payload, envId, ctx.RequestAborted);
@@ -387,7 +437,7 @@ public static class ApplianceHostBuilder
                 return Results.Json(new { ok = false, error = ex.Message }, statusCode: 422);
             }
 
-            var outs = engine.GetExternalOutputs(corrId);
+            var outs = engine.GetExternalOutputs(corrId).Skip(priorOutputCount).ToList();
             ctx.Response.Headers["X-AutoOrg-Ingress-Pod"] = options.PodIp;
             return Results.Json(new
             {
@@ -402,23 +452,40 @@ public static class ApplianceHostBuilder
         app.MapPost("/v1/ingress/{target}/{msgType}", HandleIngressAsync);
         app.MapPost("/ingress/{target}/{msgType}", HandleIngressAsync);
 
-        app.MapPost("/internal/deliver", async (HttpContext ctx) =>
+        if (rendezvousEnabled)
         {
-            var doc = await JsonNode.ParseAsync(ctx.Request.Body, cancellationToken: ctx.RequestAborted);
-            var obj = doc!.AsObject();
-            var envId = obj["envelopeId"]!.GetValue<string>();
-            var corrId = obj["correlationId"]!.GetValue<string>();
-            var sender = obj["sender"]!.GetValue<string>();
-            var target = obj["target"]!.GetValue<string>();
-            var msgType = obj["msgType"]!.GetValue<string>();
-            var ingress = obj["ingressPod"]?.GetValue<string>() ?? options.PodIp;
-            var payload = ServerJsonHelpers.ConvertPayload(obj["payload"]?.AsObject());
+            app.MapPost("/internal/deliver", async (HttpContext ctx) =>
+            {
+                if (!string.IsNullOrWhiteSpace(clusterSecret))
+                {
+                    var provided = ctx.Request.Headers["X-AutoOrg-Cluster-Secret"].FirstOrDefault();
+                    if (!FixedTimeStringEquals(provided, clusterSecret))
+                        return Results.Json(new { ok = false, error = "Invalid or missing X-AutoOrg-Cluster-Secret." }, statusCode: 401);
+                }
 
-            currentIngressPod.Value = ingress;
-            await engine.SubmitExternalAsync(corrId, sender, target, msgType, payload, envId, ctx.RequestAborted);
-            ctx.Response.Headers["X-AutoOrg-Executed-Pod"] = options.PodIp;
-            return Results.Json(new { ok = true, executedPod = options.PodIp, executedPodName = options.PodName });
-        });
+                using var reader = new StreamReader(ctx.Request.Body, Encoding.UTF8);
+                var rawBody = await reader.ReadToEndAsync(ctx.RequestAborted);
+                if (!ServerJsonHelpers.TryParseJsonObject(rawBody, out var obj, out var parseErr))
+                    return Results.Json(new { ok = false, error = parseErr }, statusCode: 400);
+
+                var envId = obj!["envelopeId"]?.GetValue<string>();
+                var corrId = obj["correlationId"]?.GetValue<string>();
+                var sender = obj["sender"]?.GetValue<string>();
+                var target = obj["target"]?.GetValue<string>();
+                var msgType = obj["msgType"]?.GetValue<string>();
+                if (string.IsNullOrWhiteSpace(envId) || string.IsNullOrWhiteSpace(corrId) || string.IsNullOrWhiteSpace(sender)
+                    || string.IsNullOrWhiteSpace(target) || string.IsNullOrWhiteSpace(msgType))
+                    return Results.Json(new { ok = false, error = "Missing required envelope fields." }, statusCode: 400);
+
+                var ingress = obj["ingressPod"]?.GetValue<string>() ?? options.PodIp;
+                var payload = ServerJsonHelpers.ConvertPayload(obj["payload"]?.AsObject());
+
+                currentIngressPod.Value = ingress;
+                await engine.SubmitExternalAsync(corrId, sender, target, msgType, payload, envId, ctx.RequestAborted);
+                ctx.Response.Headers["X-AutoOrg-Executed-Pod"] = options.PodIp;
+                return Results.Json(new { ok = true, executedPod = options.PodIp, executedPodName = options.PodName });
+            });
+        }
 
         app.MapGet("/v1/state", () => Results.Json(engine.GetAllActorStates()));
 
@@ -450,9 +517,17 @@ public static class ApplianceHostBuilder
 
         app.MapPost("/v1/memories/{storeName}/curate", async (string storeName, HttpContext ctx) =>
         {
-            using var doc = await JsonDocument.ParseAsync(ctx.Request.Body, cancellationToken: ctx.RequestAborted);
-            var action = doc.RootElement.TryGetProperty("action", out var a) ? a.GetString() : "promote";
-            int? idx = doc.RootElement.TryGetProperty("index", out var i) && i.ValueKind == JsonValueKind.Number ? i.GetInt32() : null;
+            using var reader = new StreamReader(ctx.Request.Body, Encoding.UTF8);
+            var rawBody = await reader.ReadToEndAsync(ctx.RequestAborted);
+            if (!IsAuthorizedWrite(ctx, rawBody))
+                return Results.Json(new { ok = false, error = "Invalid or missing X-AutoOrg-Signature." }, statusCode: 401);
+            if (!engine.ActiveBundle.Spec.Memories.Any(m => m.Name == storeName))
+                return Results.NotFound(new { error = $"Unknown memory store '{storeName}'." });
+            if (!ServerJsonHelpers.TryParseJsonObject(rawBody, out var obj, out var parseErr))
+                return Results.Json(new { ok = false, error = parseErr }, statusCode: 400);
+
+            var action = obj!["action"]?.GetValue<string>() ?? "promote";
+            int? idx = obj["index"] is JsonValue jv && jv.TryGetValue<int>(out var parsedIdx) ? parsedIdx : null;
             int count = idx is { } index
                 ? engine.Memory.CurateStagedAtIndex("ServerCurator", storeName, index, promote: action != "discard")
                 : action == "discard"
@@ -462,25 +537,68 @@ public static class ApplianceHostBuilder
             return Results.Json(new { ok = true, storeName, action, promoted = count });
         });
 
-        app.MapGet("/v1/approvals/pending", () => Results.Json(new
+        app.MapGet("/v1/approvals/pending", () =>
         {
-            interactive = approvalBroker.InteractiveMode,
-            pending = approvalBroker.GetPending()
-        }));
+            if (webhookBroker is not null)
+            {
+                return Results.Json(new
+                {
+                    mode = "webhook",
+                    pending = webhookBroker.ListPending().Select(r => new
+                    {
+                        requestId = r.CorrelationId,
+                        correlationId = r.CorrelationId,
+                        actorName = r.ActorName,
+                        roleName = r.RoleName,
+                        boundHash = r.BoundHash,
+                        actorStateSnapshot = r.ActorStateSnapshot
+                    })
+                });
+            }
+            return Results.Json(new
+            {
+                mode = approvalBroker.InteractiveMode ? "interactive" : "deferred",
+                interactive = approvalBroker.InteractiveMode,
+                pending = approvalBroker.GetPending()
+            });
+        });
 
-        app.MapPost("/v1/approvals/{requestId}/decide", async (string requestId, HttpContext ctx) =>
+        async Task<IResult> HandleApprovalDecisionAsync(string? requestId, HttpContext ctx)
         {
-            using var doc = await JsonDocument.ParseAsync(ctx.Request.Body, cancellationToken: ctx.RequestAborted);
-            var root = doc.RootElement;
-            bool approved = !root.TryGetProperty("approved", out var ap) || ap.GetBoolean();
-            string principal = root.TryGetProperty("principal", out var pr) && pr.GetString() is { Length: > 0 } p ? p : "operator@local";
-            string reason = root.TryGetProperty("reason", out var rs) && rs.GetString() is { Length: > 0 } r ? r : (approved ? "Approved via aorg-server" : "Rejected via aorg-server");
+            using var reader = new StreamReader(ctx.Request.Body, Encoding.UTF8);
+            var rawBody = await reader.ReadToEndAsync(ctx.RequestAborted);
+            if (!ServerJsonHelpers.TryParseJsonObject(rawBody, out var obj, out var parseErr))
+                return Results.Json(new { resolved = false, error = parseErr }, statusCode: 400);
+
+            bool approved = obj!["approved"] is null || obj["approved"]!.GetValue<bool>();
+            string principal = obj["principal"]?.GetValue<string>() is { Length: > 0 } p ? p : "operator@local";
+            string reason = obj["reason"]?.GetValue<string>() is { Length: > 0 } r ? r : (approved ? "Approved via aorg-server" : "Rejected via aorg-server");
+            string sig = obj["signatureHex"]?.GetValue<string>() ?? "";
+
+            if (webhookBroker is not null)
+            {
+                var corrId = requestId ?? obj["correlationId"]?.GetValue<string>() ?? "";
+                var pending = webhookBroker.ListPending().FirstOrDefault(x => x.CorrelationId == corrId);
+                if (pending is null) return Results.NotFound(new { resolved = false, error = $"No pending webhook approval for '{corrId}'." });
+
+                var decision = new SignedApprovalDecision(
+                    pending.CorrelationId,
+                    obj["actorName"]?.GetValue<string>() ?? pending.ActorName,
+                    obj["roleName"]?.GetValue<string>() ?? pending.RoleName,
+                    obj["boundHash"]?.GetValue<string>() ?? pending.BoundHash,
+                    principal, approved, reason, sig);
+                if (!webhookBroker.TrySubmitSignedDecision(decision, out var err, out var conflict))
+                    return Results.Json(new { resolved = false, error = err }, statusCode: conflict ? 409 : 403);
+                return Results.Json(new { resolved = true });
+            }
+
+            if (string.IsNullOrWhiteSpace(requestId))
+                return Results.Json(new { resolved = false, error = "Missing requestId." }, statusCode: 400);
 
             if (approvalVerifier is not null)
             {
                 var pending = approvalBroker.GetPending().FirstOrDefault(x => x.RequestId == requestId);
                 if (pending is null) return Results.NotFound(new { resolved = false, error = "Pending approval not found." });
-                var sig = root.TryGetProperty("signatureHex", out var sh) ? sh.GetString() ?? "" : "";
                 var decision = new SignedApprovalDecision(
                     pending.CorrelationId, pending.ActorName, pending.RoleName,
                     pending.BoundHash, principal, approved, reason, sig);
@@ -490,7 +608,10 @@ public static class ApplianceHostBuilder
 
             bool ok = approvalBroker.TryResolve(requestId, approved, principal, reason);
             return ok ? Results.Json(new { resolved = true }) : Results.NotFound(new { resolved = false });
-        });
+        }
+
+        app.MapPost("/v1/approvals/{requestId}/decide", (string requestId, HttpContext ctx) => HandleApprovalDecisionAsync(requestId, ctx));
+        app.MapPost("/v1/approvals/callback", (Delegate)((HttpContext ctx) => HandleApprovalDecisionAsync(null, ctx)));
 
         app.MapGet("/v1/flights", () => Results.Json(engine.FlightLog));
 
@@ -509,7 +630,10 @@ public static class ApplianceHostBuilder
                 FoundryConfig: config,
                 ApprovalBroker: approvalBroker,
                 PresetScenarios: [],
-                Port: options.Port);
+                Port: options.Port,
+                GetRawAorgSource: () => Volatile.Read(ref latestRawSource),
+                AuthorizeWrite: string.IsNullOrWhiteSpace(ingressSecret) ? null : IsAuthorizedWrite,
+                ApprovalVerifier: approvalVerifier);
             AutoOrgVisualizerHost.MapVisualizerEndpoints(app, vizOpts, uiPath: "/ui");
             app.MapGet("/", () => Results.Redirect("/ui"));
         }
@@ -534,14 +658,23 @@ public static class ApplianceHostBuilder
         IReadOnlyList<IOrgToolAdapter> tools,
         IOrgExternDispatcher? externs,
         InteractiveApprovalBroker approvalBroker,
-        SignedApprovalVerifier? approvalVerifier,
         List<IDisposable> disposables)
     {
+        if (options.EnableUi)
+            throw new NotSupportedException("--ui is not supported with --cluster orleans (use --cluster none or --cluster rendezvous for embedded Visualizer UI).");
+        if (options.Watch)
+            throw new NotSupportedException("--watch is not supported with --cluster orleans (use rolling deploys or OrgActorGrain.MigrateStateAsync).");
+
         var memory = new ScopedMemoryBroker(bundle.Spec, config.MemoryBindings, config.BaseDirectory);
+        var egressUrl = config.ServerBinding?.EgressWebhookUrl;
+        var egressSecret = config.ServerBinding?.EgressHmacSecret;
+        HttpClient? egressHttp = !string.IsNullOrWhiteSpace(egressUrl) ? new HttpClient { Timeout = TimeSpan.FromSeconds(15) } : null;
+        if (egressHttp is not null) disposables.Add(egressHttp);
+
         builder.Services.AddSingleton(bundle);
         builder.Services.AddSingleton(memory);
         builder.Services.AddSingleton<IOrleansEffectHost>(sp =>
-            new DeclarativeOrleansEffectHost(bundle, sp.GetRequiredService<IGrainFactory>(), tools, externs, memory));
+            new DeclarativeOrleansEffectHost(bundle, sp.GetRequiredService<IGrainFactory>(), tools, externs, memory, egressUrl, egressSecret, egressHttp));
 
         builder.UseOrleans(silo =>
         {
@@ -616,8 +749,10 @@ public static class ApplianceHostBuilder
             if (!string.IsNullOrWhiteSpace(ingressSecret) && !VerifyHmacSha256(rawBody, ingressSecret, ctx.Request.Headers["X-AutoOrg-Signature"].FirstOrDefault()))
                 return Results.Json(new { ok = false, error = "Invalid or missing X-AutoOrg-Signature." }, statusCode: 401);
 
-            var obj = JsonNode.Parse(rawBody)!.AsObject();
-            var corrId = obj["correlationId"]?.GetValue<string>() ?? $"corr_{Guid.NewGuid():N}"[..16];
+            if (!ServerJsonHelpers.TryParseJsonObject(rawBody, out var obj, out var parseErr))
+                return Results.Json(new { ok = false, error = parseErr }, statusCode: 400);
+
+            var corrId = obj!["correlationId"]?.GetValue<string>() ?? $"corr_{Guid.NewGuid():N}"[..16];
             var sender = obj["sender"]?.GetValue<string>() ?? "External";
             var envId = obj["envelopeId"]?.GetValue<string>() ?? $"env_{Guid.NewGuid():N}"[..16];
             var payload = ServerJsonHelpers.ConvertPayload(obj["payload"]?.AsObject());
@@ -665,9 +800,38 @@ public static class ApplianceHostBuilder
             return Results.Json(new { storeName, canonical = memory.PeekCanonical(storeName), staged = memory.PeekStaged(storeName).Select(s => new { s.ProposedBy, s.Entry }) });
         });
 
+        app.MapPost("/v1/memories/{storeName}/curate", async (string storeName, HttpContext ctx) =>
+        {
+            using var reader = new StreamReader(ctx.Request.Body, Encoding.UTF8);
+            var rawBody = await reader.ReadToEndAsync(ctx.RequestAborted);
+            if (!string.IsNullOrWhiteSpace(ingressSecret) && !VerifyHmacSha256(rawBody, ingressSecret, ctx.Request.Headers["X-AutoOrg-Signature"].FirstOrDefault()))
+                return Results.Json(new { ok = false, error = "Invalid or missing X-AutoOrg-Signature." }, statusCode: 401);
+            if (!bundle.Spec.Memories.Any(m => m.Name == storeName))
+                return Results.NotFound(new { error = $"Unknown memory store '{storeName}'." });
+            if (!ServerJsonHelpers.TryParseJsonObject(rawBody, out var obj, out var parseErr))
+                return Results.Json(new { ok = false, error = parseErr }, statusCode: 400);
+
+            var action = obj!["action"]?.GetValue<string>() ?? "promote";
+            int? idx = obj["index"] is JsonValue jv && jv.TryGetValue<int>(out var parsedIdx) ? parsedIdx : null;
+            int count = idx is { } index
+                ? memory.CurateStagedAtIndex("ServerCurator", storeName, index, promote: action != "discard")
+                : action == "discard"
+                    ? ClearAndZero(memory, storeName)
+                    : memory.CurateStagedProposals("ServerCurator", storeName);
+            return Results.Json(new { ok = true, storeName, action, promoted = count });
+        });
+
         var built = new BuiltApplianceServer { App = app, Engine = null, ApprovalBroker = approvalBroker };
         foreach (var d in disposables) built.TrackDisposable(d);
         return built;
+    }
+
+    private static bool FixedTimeStringEquals(string? a, string b)
+    {
+        if (string.IsNullOrEmpty(a)) return false;
+        var ba = Encoding.UTF8.GetBytes(a);
+        var bb = Encoding.UTF8.GetBytes(b);
+        return ba.Length == bb.Length && CryptographicOperations.FixedTimeEquals(ba, bb);
     }
 
     private static int ClearAndZero(ScopedMemoryBroker mem, string storeName)
@@ -708,19 +872,28 @@ internal sealed class MockToolAdapter(string toolName) : IOrgToolAdapter
         => Task.FromResult<object?>($"MOCK_OK:{toolName}.{opName}(idem={ctx.IdempotencyKey ?? "none"})");
 }
 
+internal sealed class ActionDisposable(Action onDispose) : IDisposable
+{
+    private int _disposed;
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) == 0)
+            onDispose();
+    }
+}
+
 internal sealed class MockExternFallbackDispatcher(
     IOrgExternDispatcher? inner,
+    IReadOnlySet<string> boundExternNames,
     IReadOnlyList<ExternFnDecl> externDecls) : IOrgExternDispatcher
 {
     private readonly Dictionary<string, ExternFnDecl> _decls = externDecls.ToDictionary(e => e.Name, StringComparer.Ordinal);
 
     public async Task<object?> InvokeAsync(string externName, OrgCallContext ctx, IReadOnlyDictionary<string, object?> args, CancellationToken ct = default)
     {
-        if (inner is not null)
-        {
-            try { return await inner.InvokeAsync(externName, ctx, args, ct).ConfigureAwait(false); }
-            catch (InvalidOperationException) { /* fall back to mock */ }
-        }
+        if (inner is not null && boundExternNames.Contains(externName))
+            return await inner.InvokeAsync(externName, ctx, args, ct).ConfigureAwait(false);
+
         if (!_decls.TryGetValue(externName, out var decl))
             return 0;
         return decl.ReturnType switch
@@ -738,7 +911,10 @@ internal sealed class DeclarativeOrleansEffectHost(
     IGrainFactory grains,
     IReadOnlyList<IOrgToolAdapter> tools,
     IOrgExternDispatcher? externs,
-    ScopedMemoryBroker memory) : IOrleansEffectHost
+    ScopedMemoryBroker memory,
+    string? egressUrl = null,
+    string? egressSecret = null,
+    HttpClient? egressHttp = null) : IOrleansEffectHost
 {
     private readonly Dictionary<string, IOrgToolAdapter> _tools = tools.ToDictionary(t => t.ToolName, StringComparer.Ordinal);
     private readonly Dictionary<string, ActorDecl> _actors = bundle.Spec.Actors.ToDictionary(a => a.Name, StringComparer.Ordinal);
@@ -782,7 +958,33 @@ internal sealed class DeclarativeOrleansEffectHost(
                 break;
 
             case "emit":
-                if (!_actors.TryGetValue(item.TargetOrTool, out var targetActor)) return;
+                if (!_actors.TryGetValue(item.TargetOrTool, out var targetActor))
+                {
+                    if (string.Equals(item.TargetOrTool, "External", StringComparison.Ordinal)
+                        && !string.IsNullOrWhiteSpace(egressUrl)
+                        && egressHttp is not null)
+                    {
+                        var payloadMap = item.ArgsJson.ToDictionary(kv => kv.Key, kv => ServerJsonHelpers.DeserializeScalar(kv.Value), StringComparer.Ordinal);
+                        var json = JsonSerializer.Serialize(new
+                        {
+                            envelopeId = item.IdempotencyKey,
+                            correlationId,
+                            sender = actorName,
+                            msgType = item.OpOrMsgType,
+                            payload = payloadMap
+                        });
+                        using var req = new HttpRequestMessage(HttpMethod.Post, egressUrl)
+                        {
+                            Content = new StringContent(json, Encoding.UTF8, "application/json")
+                        };
+                        if (!string.IsNullOrWhiteSpace(egressSecret))
+                            req.Headers.TryAddWithoutValidation("X-AutoOrg-Signature",
+                                SignedApprovalVerifier.ComputeWebhookSignature(egressSecret, Encoding.UTF8.GetBytes(json)));
+                        using var resp = await egressHttp.SendAsync(req, ct).ConfigureAwait(false);
+                        resp.EnsureSuccessStatusCode();
+                    }
+                    return;
+                }
                 string targetKey = "__singleton__";
                 if (targetActor.KeyBy is not null && item.ArgsJson.TryGetValue(targetActor.KeyBy.Name, out var kj))
                     targetKey = ServerJsonHelpers.DeserializeScalar(kj)?.ToString() ?? "__singleton__";
@@ -806,6 +1008,32 @@ internal sealed class DeclarativeOrleansEffectHost(
 
 internal static class ServerJsonHelpers
 {
+    public static bool TryParseJsonObject(string rawBody, out JsonObject? obj, out string error)
+    {
+        obj = null;
+        if (string.IsNullOrWhiteSpace(rawBody))
+        {
+            error = "Request body must be a non-empty JSON object.";
+            return false;
+        }
+        try
+        {
+            if (JsonNode.Parse(rawBody) is JsonObject parsed)
+            {
+                obj = parsed;
+                error = "";
+                return true;
+            }
+            error = "Request body must be a JSON object.";
+            return false;
+        }
+        catch (JsonException ex)
+        {
+            error = $"Invalid JSON body: {ex.Message}";
+            return false;
+        }
+    }
+
     public static Dictionary<string, object?> ConvertPayload(JsonObject? obj)
     {
         var d = new Dictionary<string, object?>(StringComparer.Ordinal);
@@ -819,7 +1047,7 @@ internal static class ServerJsonHelpers
                 JsonValueKind.String => je.GetString(),
                 JsonValueKind.True => true,
                 JsonValueKind.False => false,
-                JsonValueKind.Number => je.TryGetInt32(out var iv) ? iv : je.GetDouble(),
+                JsonValueKind.Number => je.TryGetInt32(out var iv) ? iv : je.TryGetInt64(out var lv) ? lv : je.GetDouble(),
                 _ => je.ToString()
             };
         }
@@ -833,7 +1061,7 @@ internal static class ServerJsonHelpers
         {
             JsonValueKind.True => true,
             JsonValueKind.False => false,
-            JsonValueKind.Number => doc.RootElement.TryGetInt32(out var iv) ? iv : doc.RootElement.GetDouble(),
+            JsonValueKind.Number => doc.RootElement.TryGetInt32(out var iv) ? iv : doc.RootElement.TryGetInt64(out var lv) ? lv : doc.RootElement.GetDouble(),
             JsonValueKind.Array => doc.RootElement.EnumerateArray().Select(e => e.GetString()!).ToArray(),
             JsonValueKind.Null => null,
             _ => doc.RootElement.GetString()

@@ -424,11 +424,17 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
         return res;
     }
 
+    private const int MaxInMemoryLogEntries = 10_000;
+
     private void RecordFlight(string corrId, string principal, string kind, string detail, long ms = 0, int inTok = 0, int outTok = 0)
     {
         var ev = new FlightEvent(DateTimeOffset.UtcNow, corrId, principal, kind, detail, ms, inTok, outTok);
         lock (_flightLog)
+        {
+            if (_flightLog.Count >= MaxInMemoryLogEntries)
+                _flightLog.RemoveRange(0, _flightLog.Count - MaxInMemoryLogEntries + 1);
             _flightLog.Add(ev);
+        }
         EmitSignal("flight", corrId, ev);
     }
 
@@ -512,7 +518,11 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
                 env.MsgType,
                 new Dictionary<string, object?>(env.Payload, StringComparer.Ordinal));
             lock (_externalOutputs)
+            {
+                if (_externalOutputs.Count >= MaxInMemoryLogEntries)
+                    _externalOutputs.RemoveRange(0, _externalOutputs.Count - MaxInMemoryLogEntries + 1);
                 _externalOutputs.Add(extOut);
+            }
             try { OnExternalOutput?.Invoke(extOut); } catch { /* observer exceptions never disrupt runtime */ }
 
             EmitNodeStatus(env.CorrelationId, "External", "success", env.MsgType);

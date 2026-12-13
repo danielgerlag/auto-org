@@ -59,7 +59,7 @@ aorg-server \
 ```
 
 - `--bundle` defaults to `--proof-policy strict-formal`, rejecting unverified or dev-only bundles at boot (pass `--proof-policy dev` only for staging/dev bundles).
-- All CLI options also accept environment variables (`AORG_MODE`, `AORG_SPEC`, `AORG_BUNDLE`, `AORG_BINDINGS`, `AORG_CLUSTER`, `AORG_HOST`, `AORG_PORT`, `AORG_UI`, `AORG_WATCH`, `AORG_APPROVALS`, `POD_IP`, `POD_NAME`, `CLUSTER_HEADLESS_HOST`, `ORLEANS_STORAGE_CONN`, `ORLEANS_TABLE_URI`).
+- All CLI options also accept environment variables (`AORG_MODE`, `AORG_SPEC`, `AORG_BUNDLE`, `AORG_BINDINGS`, `AORG_PROOF_POLICY`, `AORG_CLUSTER`, `AORG_CLUSTER_SECRET`, `AORG_HOST`, `AORG_PORT`, `AORG_UI`, `AORG_WATCH`, `AORG_MOCK_TOOLS`, `AORG_APPROVALS`, `AORG_ORLEANS_LOCALHOST`, `POD_IP`, `POD_NAME`, `CLUSTER_HEADLESS_HOST`, `ORLEANS_STORAGE_CONN`, `ORLEANS_TABLE_URI`).
 
 ### Minimal container image
 
@@ -219,11 +219,11 @@ See [Deploying to Azure](/deploy-azure) for full AKS setup, Entra ID RBAC, and `
 | `GET /healthz` | Health, active org name/version, `contractSha256`, `lawSha256`, cluster mode, pod identity |
 | `GET /ring` | Live Rendezvous or Orleans silo membership ring |
 | `POST /v1/ingress/{target}/{msgType}` | Submit external message (`correlationId`, `sender`, `envelopeId`, `payload`). Checks `X-AutoOrg-Signature` HMAC-SHA256 when `[server].ingress_hmac_secret` is set; returns `422` on contract/ACL/`ensures` violation |
-| `POST /internal/deliver` | Internal Rendezvous peer forwarding endpoint |
+| `POST /internal/deliver` | Internal Rendezvous peer forwarding endpoint (mounted only when `--cluster rendezvous`; authenticated via `X-AutoOrg-Cluster-Secret` when `AORG_CLUSTER_SECRET` or `ingress_hmac_secret` is set) |
 | `GET /v1/state` / `GET /v1/state/{actor}/{key}` | Inspect persisted actor state (loads fresh state on distributed stores or Orleans grains) |
 | `GET /v1/memories/{storeName}` | Inspect canonical and quarantined staged entries |
 | `POST /v1/memories/{storeName}/curate` | Promote or discard quarantined staged entries (`{ "action": "promote" \| "discard", "index": 0 }`) |
-| `GET /v1/approvals/pending` | List parked interactive approval requests |
-| `POST /v1/approvals/{requestId}/decide` | Approve or reject a parked request (verifies `SignedApprovalVerifier` HMAC + role principals when configured) |
+| `GET /v1/approvals/pending` | List parked `interactive` or `webhook` approval requests |
+| `POST /v1/approvals/{requestId}/decide` / `POST /v1/approvals/callback` | Approve or reject a parked request (verifies `SignedApprovalVerifier` HMAC + role principals when configured) |
 | `GET /v1/flights` | Flight log of recent turns, tool calls, and decisions |
 | `GET /ui` | Embedded live SVG Visualizer UI (when `--ui` is enabled) |

@@ -22,6 +22,7 @@ public sealed record AutoOrgServerOptions
     public string PodIp { get; init; } = Environment.GetEnvironmentVariable("POD_IP") ?? "127.0.0.1";
     public string PodName { get; init; } = Environment.GetEnvironmentVariable("POD_NAME") ?? Environment.MachineName;
     public string? HeadlessDnsHost { get; init; } = Environment.GetEnvironmentVariable("CLUSTER_HEADLESS_HOST");
+    public string? ClusterSecret { get; init; } = Environment.GetEnvironmentVariable("AORG_CLUSTER_SECRET");
     public int? PeerPortOverride { get; init; }
     public IReadOnlyList<ClusterPeer>? StaticPeers { get; init; }
     public string? OrleansStorageConn { get; init; } = Environment.GetEnvironmentVariable("ORLEANS_STORAGE_CONN");
@@ -39,17 +40,27 @@ public sealed record AutoOrgServerOptions
 
     public static AutoOrgServerOptions ParseArgs(string[] args)
     {
+        var envProof = Environment.GetEnvironmentVariable("AORG_PROOF_POLICY");
+        var envPortRaw = Environment.GetEnvironmentVariable("AORG_PORT");
+        int defaultPort = 8080;
+        if (!string.IsNullOrWhiteSpace(envPortRaw))
+            defaultPort = ValidatePort(envPortRaw, "AORG_PORT");
+
         var opts = new AutoOrgServerOptions
         {
             Mode = Environment.GetEnvironmentVariable("AORG_MODE") ?? "appliance",
             SpecPath = Environment.GetEnvironmentVariable("AORG_SPEC"),
             BundlePath = Environment.GetEnvironmentVariable("AORG_BUNDLE"),
             BindingsPath = Environment.GetEnvironmentVariable("AORG_BINDINGS"),
+            ProofPolicyOverride = string.IsNullOrWhiteSpace(envProof) ? null : ParseProofPolicy(envProof),
             ClusterMode = Environment.GetEnvironmentVariable("AORG_CLUSTER") ?? "none",
+            ClusterSecret = Environment.GetEnvironmentVariable("AORG_CLUSTER_SECRET"),
             BindHost = Environment.GetEnvironmentVariable("AORG_HOST") ?? "0.0.0.0",
-            Port = int.TryParse(Environment.GetEnvironmentVariable("AORG_PORT"), out var ep) ? ep : 8080,
+            Port = defaultPort,
             EnableUi = string.Equals(Environment.GetEnvironmentVariable("AORG_UI"), "true", StringComparison.OrdinalIgnoreCase),
             Watch = string.Equals(Environment.GetEnvironmentVariable("AORG_WATCH"), "true", StringComparison.OrdinalIgnoreCase),
+            MockTools = string.Equals(Environment.GetEnvironmentVariable("AORG_MOCK_TOOLS"), "true", StringComparison.OrdinalIgnoreCase),
+            OrleansUseLocalhost = string.Equals(Environment.GetEnvironmentVariable("AORG_ORLEANS_LOCALHOST"), "true", StringComparison.OrdinalIgnoreCase),
             ApprovalModeOverride = Environment.GetEnvironmentVariable("AORG_APPROVALS"),
         };
 
@@ -86,7 +97,10 @@ public sealed record AutoOrgServerOptions
                     opts = opts with { BindHost = NextVal() };
                     break;
                 case "--port":
-                    opts = opts with { Port = int.Parse(NextVal()) };
+                    opts = opts with { Port = ValidatePort(NextVal(), "--port") };
+                    break;
+                case "--cluster-secret":
+                    opts = opts with { ClusterSecret = NextVal() };
                     break;
                 case "--ui":
                     opts = opts with { EnableUi = true };
@@ -114,6 +128,13 @@ public sealed record AutoOrgServerOptions
             }
         }
         return opts;
+    }
+
+    private static int ValidatePort(string raw, string source)
+    {
+        if (!int.TryParse(raw, out var port) || port < 1 || port > 65535)
+            throw new ArgumentOutOfRangeException(source, $"Invalid port '{raw}' for {source}. Expected integer in 1..65535.");
+        return port;
     }
 
     private static ProofPolicy ParseProofPolicy(string raw) => raw.ToLowerInvariant() switch
