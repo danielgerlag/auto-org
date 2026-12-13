@@ -181,7 +181,7 @@ Start here, or browse the full [6-level learning curve and 12 dual-runtime apps]
 ## Documentation and development
 
 - **Docs site:** [danielgerlag.github.io/auto-org](https://danielgerlag.github.io/auto-org/) (local preview: `cd docs && npm install && npm run docs:dev`)
-- **Key pages:** [Getting Started](./docs/getting-started.md) · [Overview](./docs/overview.md) · [Progressive Examples](./docs/examples.md) · [CLI Reference](./docs/cli.md) · [Language Reference](./docs/language.md) · [Verification](./docs/verification.md) · [Roadmap](./docs/roadmap.md)
+- **Key pages:** [Getting Started](./docs/getting-started.md) · [Overview](./docs/overview.md) · [Progressive Examples](./docs/examples.md) · [CLI Reference](./docs/cli.md) · [Language Reference](./docs/language.md) · [Verification](./docs/verification.md) · [Deploying to Azure](./docs/deploy-azure.md) · [Deploying to AWS](./docs/deploy-aws.md) · [Roadmap](./docs/roadmap.md)
 - **Check the examples:** [Repeatable offline verification](./docs/testing.md#check-the-shipped-examples) builds every .NET example, exercises both offline runtimes, and reports documentation snippet coverage.
 - **Run tests:**
   ```bash

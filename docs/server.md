@@ -250,7 +250,7 @@ spec:
             periodSeconds: 3
 ```
 
-See [Deploying to Azure](/deploy-azure) for full AKS setup, Entra ID RBAC, and `ClusterMembershipOptions` details.
+See [Deploying to Azure](/deploy-azure) for AKS setup, Entra ID RBAC, and `ClusterMembershipOptions`, and [Deploying to AWS](/deploy-aws) for ECS Fargate, RDS PostgreSQL, and the single-EC2 quick start.
 
 ---
 
