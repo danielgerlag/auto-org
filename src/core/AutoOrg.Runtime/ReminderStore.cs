@@ -301,6 +301,41 @@ public sealed class JsonDirReminderStore : IReminderStore
         return Task.CompletedTask;
     }
 
+    private static ReminderFileDto? ParseReminderFile(string json)
+    {
+        using var doc = JsonDocument.Parse(json);
+        var root = doc.RootElement;
+        static string? Str(JsonElement el, string a, string b)
+            => el.TryGetProperty(a, out var v) ? v.GetString() : (el.TryGetProperty(b, out var v2) ? v2.GetString() : null);
+        var actor = Str(root, "ActorName", "actor_name");
+        var key = Str(root, "Key", "key");
+        var name = Str(root, "ReminderName", "reminder_name");
+        var corr = Str(root, "CorrelationId", "correlation_id");
+        if (actor is null || key is null || name is null || corr is null) return null;
+        var schedId = Str(root, "ScheduleId", "schedule_id") ?? "";
+
+        DateTimeOffset nextDue;
+        if (root.TryGetProperty("NextDueAt", out var nd) || root.TryGetProperty("next_due_at", out nd))
+        {
+            nextDue = nd.ValueKind == JsonValueKind.Number
+                ? DateTimeOffset.FromUnixTimeMilliseconds((long)Math.Round(nd.GetDouble() * 1000.0))
+                : nd.GetDateTimeOffset();
+        }
+        else return null;
+
+        long? periodMs = null;
+        if ((root.TryGetProperty("PeriodMs", out var pm) || root.TryGetProperty("period_ms", out pm)) && pm.ValueKind == JsonValueKind.Number)
+            periodMs = pm.GetInt64();
+        else if (root.TryGetProperty("period_sec", out var ps) && ps.ValueKind == JsonValueKind.Number)
+            periodMs = (long)Math.Round(ps.GetDouble() * 1000.0);
+
+        long tickSeq = 0;
+        if ((root.TryGetProperty("TickSeq", out var ts) || root.TryGetProperty("tick_seq", out ts)) && ts.ValueKind == JsonValueKind.Number)
+            tickSeq = ts.GetInt64();
+
+        return new ReminderFileDto(actor, key, name, corr, schedId, nextDue, periodMs, tickSeq);
+    }
+
     public Task<DateTimeOffset?> PeekNextDueAsync(string? actorPrefix = null, CancellationToken ct = default)
     {
         lock (_lock)
@@ -309,7 +344,7 @@ public sealed class JsonDirReminderStore : IReminderStore
             if (!Directory.Exists(_rootDir)) return Task.FromResult<DateTimeOffset?>(null);
             foreach (var file in Directory.EnumerateFiles(_rootDir, "*.reminder.json"))
             {
-                var dto = JsonSerializer.Deserialize<ReminderFileDto>(File.ReadAllText(file));
+                var dto = ParseReminderFile(File.ReadAllText(file));
                 if (dto is null) continue;
                 if (actorPrefix is not null && !dto.ActorName.StartsWith(actorPrefix, StringComparison.Ordinal)) continue;
                 if (earliest is null || dto.NextDueAt < earliest.Value)
@@ -328,7 +363,7 @@ public sealed class JsonDirReminderStore : IReminderStore
             if (!Directory.Exists(_rootDir)) return Task.FromResult<IReadOnlyList<DueReminderTick>>(due);
             foreach (var file in Directory.GetFiles(_rootDir, "*.reminder.json"))
             {
-                var dto = JsonSerializer.Deserialize<ReminderFileDto>(File.ReadAllText(file));
+                var dto = ParseReminderFile(File.ReadAllText(file));
                 if (dto is null) continue;
                 if (actorPrefix is not null && !dto.ActorName.StartsWith(actorPrefix, StringComparison.Ordinal)) continue;
                 if (dto.NextDueAt > now) continue;
@@ -359,7 +394,7 @@ public sealed class JsonDirReminderStore : IReminderStore
             if (!Directory.Exists(_rootDir)) return Task.FromResult<IReadOnlyList<ScheduledReminderInfo>>(list);
             foreach (var file in Directory.EnumerateFiles(_rootDir, "*.reminder.json"))
             {
-                var dto = JsonSerializer.Deserialize<ReminderFileDto>(File.ReadAllText(file));
+                var dto = ParseReminderFile(File.ReadAllText(file));
                 if (dto is null) continue;
                 if (actorPrefix is not null && !dto.ActorName.StartsWith(actorPrefix, StringComparison.Ordinal)) continue;
                 list.Add(new ScheduledReminderInfo(
@@ -433,19 +468,19 @@ public sealed class ReminderScheduler : IAsyncDisposable
         catch (OperationCanceledException) { return; }
         catch { /* safety reconcile still runs if listener fails transiently */ }
 
-        while (!token.IsCancellationRequested)
+        while (Volatile.Read(ref _disposed) == 0 && !token.IsCancellationRequested)
         {
             try
             {
                 Interlocked.Increment(ref _cycleCount);
                 var due = await _store.ClaimDueAsync(ct: token).ConfigureAwait(false);
+                // Always finish dispatching every already-claimed tick before honoring shutdown so claimed reminders are never dropped!
                 foreach (var tick in due)
                 {
-                    if (token.IsCancellationRequested) break;
-                    try { await _onDue(tick, token).ConfigureAwait(false); }
-                    catch (OperationCanceledException) { break; }
+                    try { await _onDue(tick, CancellationToken.None).ConfigureAwait(false); }
                     catch { /* individual tick errors don't kill scheduler */ }
                 }
+                if (Volatile.Read(ref _disposed) != 0 || token.IsCancellationRequested) break;
 
                 var nextDue = await _store.PeekNextDueAsync(ct: token).ConfigureAwait(false);
                 var safety = _store.SafetyReconcileInterval;
@@ -473,6 +508,7 @@ public sealed class ReminderScheduler : IAsyncDisposable
                 if (sleep != Timeout.InfiniteTimeSpan && sleep > TimeSpan.FromDays(24))
                     sleep = TimeSpan.FromDays(24);
 
+                if (Volatile.Read(ref _disposed) != 0) break;
                 _wakeTimer.Change(sleep, Timeout.InfiniteTimeSpan);
                 await _signal.WaitAsync(token).ConfigureAwait(false);
                 _wakeTimer.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
@@ -480,6 +516,7 @@ public sealed class ReminderScheduler : IAsyncDisposable
             catch (OperationCanceledException) { break; }
             catch
             {
+                if (Volatile.Read(ref _disposed) != 0) break;
                 // Transient DB error: back off briefly then retry
                 try
                 {
@@ -495,8 +532,22 @@ public sealed class ReminderScheduler : IAsyncDisposable
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         try { await _wakeTimer.DisposeAsync().ConfigureAwait(false); } catch { }
-        try { _cts.Cancel(); } catch { }
-        try { await _loopTask.ConfigureAwait(false); } catch { }
+        // Wake the sleep wait without aborting already-claimed ticks in flight
+        try { if (_signal.CurrentCount == 0) _signal.Release(); } catch { }
+        try
+        {
+            var finished = await Task.WhenAny(_loopTask, Task.Delay(TimeSpan.FromSeconds(5))).ConfigureAwait(false);
+            if (finished != _loopTask)
+            {
+                try { _cts.Cancel(); } catch { }
+                try { await _loopTask.ConfigureAwait(false); } catch { }
+            }
+            else
+            {
+                try { _cts.Cancel(); } catch { }
+            }
+        }
+        catch { }
         _signal.Dispose();
         _cts.Dispose();
     }

@@ -53,8 +53,31 @@ public static class PostgresPersistence
 
     private static string RequireConn(IReadOnlyDictionary<string, string>? options, string ctx)
         => options is not null && options.TryGetValue("connection_string", out var v) && !string.IsNullOrWhiteSpace(v)
-            ? v
+            ? NormalizeConnectionString(v)
             : throw new InvalidOperationException($"Missing required 'connection_string' option for {ctx} backend.");
+
+    public static string NormalizeConnectionString(string raw)
+    {
+        var trimmed = raw.Trim();
+        if (!trimmed.StartsWith("postgresql://", StringComparison.OrdinalIgnoreCase)
+            && !trimmed.StartsWith("postgres://", StringComparison.OrdinalIgnoreCase))
+            return trimmed;
+
+        var uri = new Uri(trimmed);
+        var b = new NpgsqlConnectionStringBuilder
+        {
+            Host = uri.Host,
+            Port = uri.Port > 0 ? uri.Port : 5432,
+            Database = Uri.UnescapeDataString(uri.AbsolutePath.TrimStart('/'))
+        };
+        if (!string.IsNullOrEmpty(uri.UserInfo))
+        {
+            var parts = uri.UserInfo.Split(':', 2);
+            b.Username = Uri.UnescapeDataString(parts[0]);
+            if (parts.Length > 1) b.Password = Uri.UnescapeDataString(parts[1]);
+        }
+        return b.ConnectionString;
+    }
 }
 
 public sealed class PostgresKvMemoryBackend : IMemoryStoreBackend

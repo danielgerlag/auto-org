@@ -348,15 +348,16 @@ class AzureTableThreadStore(ThreadStore):
 class AzureTableReminderStore:
     """Azure Table Storage durable reminder store with ETag optimistic-concurrency claims."""
 
-    safety_reconcile_sec: float | None = 15.0
+    safety_reconcile_sec: float | None = 2.0
 
     def __init__(self, connection_string: str, table_name: str = "AutoOrgReminders") -> None:
         try:
-            from azure.data.tables import TableClient  # type: ignore[import-not-found]
+            from azure.data.tables import EdmType, TableClient  # type: ignore[import-not-found]
             from azure.core import MatchConditions  # type: ignore[import-not-found]
         except ImportError as exc:
             raise ImportError("Azure Table backend requires [azure] extra: pip install 'autoorg-langgraph[azure]'") from exc
         import threading
+        self._edm_int64 = EdmType.INT64
         self._match_conditions = MatchConditions
         self._table = TableClient.from_connection_string(connection_string, table_name=table_name)
         try:
@@ -369,6 +370,14 @@ class AzureTableReminderStore:
     @staticmethod
     def _rk(key: str, reminder_name: str) -> str:
         return encode_azure_key(f"{key}\x1f{reminder_name}")
+
+    @staticmethod
+    def _edm_int(val: Any) -> int:
+        if val is None:
+            return 0
+        if hasattr(val, "value"):
+            val = val.value
+        return int(val) if val is not None else 0
 
     def schedule(
         self, actor_name: str, key: str, reminder_name: str,
@@ -384,9 +393,9 @@ class AzureTableReminderStore:
             "ReminderName": reminder_name,
             "CorrelationId": correlation_id,
             "ScheduleId": uuid.uuid4().hex[:8],
-            "NextDueEpochMs": int(due_at * 1000),
-            "PeriodMs": int(every_sec * 1000) if (every_sec and every_sec > 0) else 0,
-            "TickSeq": 0,
+            "NextDueEpochMs": (int(due_at * 1000), self._edm_int64),
+            "PeriodMs": (int(every_sec * 1000) if (every_sec and every_sec > 0) else 0, self._edm_int64),
+            "TickSeq": (0, self._edm_int64),
         })
         with self._lock:
             listeners = list(self._listeners)
@@ -408,7 +417,7 @@ class AzureTableReminderStore:
             an = str(e.get("ActorName") or "")
             if actor_prefix is not None and not an.startswith(actor_prefix):
                 continue
-            ms = int(e.get("NextDueEpochMs") or 0)
+            ms = self._edm_int(e.get("NextDueEpochMs"))
             if ms > 0:
                 due = ms / 1000.0
                 if earliest is None or due < earliest:
@@ -420,18 +429,28 @@ class AzureTableReminderStore:
         from ..schedulers import DueReminderTick
         now_ms = int(time.time() * 1000)
         claimed: list[DueReminderTick] = []
-        for e in self._table.query_entities("NextDueEpochMs le @now", parameters={"now": now_ms}):
+        for e in self._table.query_entities(f"NextDueEpochMs le {now_ms}L"):
             an = str(e.get("ActorName") or "")
             if actor_prefix is not None and not an.startswith(actor_prefix):
                 continue
             etag = e.metadata.get("etag") if hasattr(e, "metadata") else None
-            next_seq = int(e.get("TickSeq") or 0) + 1
-            period_ms = int(e.get("PeriodMs") or 0)
+            next_seq = self._edm_int(e.get("TickSeq")) + 1
+            period_ms = self._edm_int(e.get("PeriodMs"))
             try:
                 if period_ms > 0:
-                    e["TickSeq"] = next_seq
-                    e["NextDueEpochMs"] = now_ms + period_ms
-                    self._table.update_entity(e, etag=etag, match_condition=self._match_conditions.IfNotModified)
+                    updated = {
+                        "PartitionKey": e["PartitionKey"],
+                        "RowKey": e["RowKey"],
+                        "ActorName": an,
+                        "ActorKey": str(e.get("ActorKey") or ""),
+                        "ReminderName": str(e.get("ReminderName") or ""),
+                        "CorrelationId": str(e.get("CorrelationId") or ""),
+                        "ScheduleId": str(e.get("ScheduleId") or ""),
+                        "NextDueEpochMs": (now_ms + period_ms, self._edm_int64),
+                        "PeriodMs": (period_ms, self._edm_int64),
+                        "TickSeq": (next_seq, self._edm_int64),
+                    }
+                    self._table.update_entity(updated, etag=etag, match_condition=self._match_conditions.IfNotModified)
                 else:
                     self._table.delete_entity(e["PartitionKey"], e["RowKey"], etag=etag, match_condition=self._match_conditions.IfNotModified)
                 claimed.append(DueReminderTick(
@@ -449,11 +468,11 @@ class AzureTableReminderStore:
             an = str(e.get("ActorName") or "")
             if actor_prefix is not None and not an.startswith(actor_prefix):
                 continue
-            pms = int(e.get("PeriodMs") or 0)
+            pms = self._edm_int(e.get("PeriodMs"))
             out.append(ScheduledReminderInfo(
                 an, str(e.get("ActorKey") or ""), str(e.get("ReminderName") or ""),
-                str(e.get("CorrelationId") or ""), int(e.get("NextDueEpochMs") or 0) / 1000.0,
-                pms / 1000.0 if pms > 0 else None, int(e.get("TickSeq") or 0),
+                str(e.get("CorrelationId") or ""), self._edm_int(e.get("NextDueEpochMs")) / 1000.0,
+                pms / 1000.0 if pms > 0 else None, self._edm_int(e.get("TickSeq")),
             ))
         return sorted(out, key=lambda x: x.next_due_at)
 

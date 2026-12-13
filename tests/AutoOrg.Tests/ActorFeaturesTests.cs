@@ -766,6 +766,42 @@ public sealed class ActorFeaturesTests
                 // With 25ms backoff, 120ms yields <= 10 cycles (without the guard it would spin >10,000 cycles!)
                 Assert.True(sched.CycleCount <= 15, $"Clock-skew spin detected: {sched.CycleCount} cycles in 120ms!");
             }
+
+            // 5. JsonDirReminderStore cross-runtime schema parity: reads snake_case + numeric epoch files written by older/Python tools
+            var interopDir = Path.Combine(tmpDir, "interop-rem");
+            Directory.CreateDirectory(interopDir);
+            var pastEpoch = DateTimeOffset.UtcNow.AddSeconds(-2).ToUnixTimeMilliseconds() / 1000.0;
+            File.WriteAllText(Path.Combine(interopDir, "legacy.reminder.json"),
+                $$"""{"actor_name":"Watch","key":"K9","reminder_name":"r_py","correlation_id":"C9","schedule_id":"ab12","next_due_at":{{pastEpoch.ToString(System.Globalization.CultureInfo.InvariantCulture)}},"period_sec":null,"tick_seq":0}""");
+            var interopStore = new JsonDirReminderStore(interopDir);
+            var claimed = await interopStore.ClaimDueAsync();
+            var tick = Assert.Single(claimed);
+            Assert.Equal("Watch", tick.ActorName);
+            Assert.Equal("K9", tick.Key);
+            Assert.Equal("ab12", tick.ScheduleId);
+
+            // 6. Graceful shutdown drain regression: DisposeAsync must finish dispatching all already-claimed ticks!
+            var drainStore = new InMemoryReminderStore();
+            await drainStore.ScheduleAsync("Watch", "D1", "r1", "C1", TimeSpan.Zero);
+            await drainStore.ScheduleAsync("Watch", "D2", "r1", "C2", TimeSpan.Zero);
+            await drainStore.ScheduleAsync("Watch", "D3", "r1", "C3", TimeSpan.Zero);
+            var firstStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            int dispatched = 0;
+            var drainSched = new ReminderScheduler(drainStore, async (_, _) =>
+            {
+                firstStarted.TrySetResult();
+                await Task.Delay(30);
+                Interlocked.Increment(ref dispatched);
+            });
+            await firstStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            await drainSched.DisposeAsync();
+            Assert.Equal(3, dispatched);
+
+            // 7. Postgres URI normalization regression: postgresql:// URI accepted alongside Host=...
+            var normalized = AutoOrg.Persistence.Postgres.PostgresPersistence.NormalizeConnectionString("postgresql://aorg:secret@127.0.0.1:5439/aorgdb");
+            Assert.Contains("Host=127.0.0.1", normalized, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("Port=5439", normalized, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("Database=aorgdb", normalized, StringComparison.OrdinalIgnoreCase);
         }
         finally
         {

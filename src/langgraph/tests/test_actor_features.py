@@ -177,3 +177,48 @@ org PyRestartRem version "1.0.0" {
         assert rs.cycle_count <= 15
     finally:
         rs.close()
+
+    # SqliteReminderStore durability across restart + already-due reminder on boot (no __init__ race!)
+    sq_toml = tmp_path / "sqlite.toml"
+    sq_toml.write_text('[actors]\nbackend = "sqlite"\npath = "actors.db"\n', encoding="utf-8")
+    with AutoOrgLangGraphEngine(bundle, sq_toml) as sq1:
+        sq1.submit_external("SQ1", "Gateway", "Watch", "Start", {"tid": "SQ1"}, "e-sq1")
+    time.sleep(0.25)  # Ensure reminder is ALREADY past-due before eng2 boots (catches __init__ race!)
+    with AutoOrgLangGraphEngine(bundle, sq_toml) as sq2:
+        deadline = time.time() + 4.0
+        while time.time() < deadline:
+            st = sq2.actor_states["Watch"].get("SQ1")
+            if st is not None and st.fields["rem_hits"] == 1:
+                break
+            time.sleep(0.03)
+        assert sq2.actor_states["Watch"]["SQ1"].fields["rem_hits"] == 1
+
+    # JsonDirReminderStore cross-runtime schema parity: reads .NET PascalCase ISO-8601 file
+    dn_dir = tmp_path / "dn_rem"
+    dn_dir.mkdir()
+    (dn_dir / "dotnet.reminder.json").write_text(
+        json.dumps({
+            "ActorName": "Watch", "Key": "DN1", "ReminderName": "sla", "CorrelationId": "C1",
+            "ScheduleId": "dn99", "NextDueAt": "2020-01-01T00:00:00+00:00", "PeriodMs": None, "TickSeq": 0,
+        }),
+        encoding="utf-8",
+    )
+    dn_claimed = JsonDirReminderStore(dn_dir).claim_due()
+    assert len(dn_claimed) == 1 and dn_claimed[0].key == "DN1" and dn_claimed[0].schedule_id == "dn99"
+
+    # Graceful shutdown drain: close() finishes dispatching all already-claimed ticks!
+    from autoorg_core.schedulers import InMemoryReminderStore
+    import threading
+    drain_store = InMemoryReminderStore()
+    for k in ("D1", "D2", "D3"):
+        drain_store.schedule("Watch", k, "r", "C", 0.0)
+    started = threading.Event()
+    dispatched = []
+    def _on_drain(t):
+        started.set()
+        time.sleep(0.03)
+        dispatched.append(t.key)
+    dsched = ReminderScheduler(drain_store, _on_drain)
+    assert started.wait(timeout=2.0)
+    dsched.close()
+    assert len(dispatched) == 3

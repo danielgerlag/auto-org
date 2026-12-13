@@ -246,8 +246,8 @@ public static class RuntimeCertificationHarness
               reminder_hits: Int = 0
             }
             on o: OpenTicket from Client {
-              schedule_timer fast_tick after 60ms
-              schedule_reminder sla_rem after 80ms
+              schedule_timer fast_tick after 150ms
+              schedule_reminder sla_rem after 180ms
             }
             on c: CloseTicket from Client {
               cancel_timer fast_tick

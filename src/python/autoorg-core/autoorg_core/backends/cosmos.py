@@ -253,7 +253,7 @@ class CosmosThreadStore(ThreadStore):
 class CosmosReminderStore:
     """Azure Cosmos DB durable reminder store with optimistic `_etag` claims."""
 
-    safety_reconcile_sec: float | None = 15.0
+    safety_reconcile_sec: float | None = 2.0
 
     def __init__(self, cfg: dict[str, Any]) -> None:
         import threading

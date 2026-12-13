@@ -504,7 +504,7 @@ public sealed class AzureTableReminderStore : IReminderStore
     private readonly object _lock = new();
     private readonly List<Action<DateTimeOffset?>> _wakeupListeners = [];
 
-    public TimeSpan SafetyReconcileInterval => TimeSpan.FromSeconds(15);
+    public TimeSpan SafetyReconcileInterval => TimeSpan.FromSeconds(2);
 
     public AzureTableReminderStore(string connectionString, string tableName = "AutoOrgReminders")
     {

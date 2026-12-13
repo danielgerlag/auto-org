@@ -139,12 +139,6 @@ class AutoOrgLangGraphEngine:
         self.timers = ActorTimerScheduler(self._dispatch_timer_fire, clock=self._clock)
         self.reminder_dispatcher: ReminderScheduler | None = None
         self._reminder_sched_lock = threading.Lock()
-        if any(
-            h.get("handlerKind") == "reminder"
-            for a in self.ir.get("actors", [])
-            for h in a.get("handlers", [])
-        ):
-            self.start_reminder_scheduler()
 
         shadow_cfg = self.bindings.get("shadow") or {}
         if shadow_cfg.get("bundle") or shadow_cfg.get("tunables_file"):
@@ -209,6 +203,12 @@ class AutoOrgLangGraphEngine:
         else:
             self._checkpointer, self._close_checkpointer = create_checkpointer(self.bindings.get("checkpointer"), base_dir)
         self._outer_graph = self._build_outer_langgraph()
+        if any(
+            h.get("handlerKind") == "reminder"
+            for a in self.ir.get("actors", [])
+            for h in a.get("handlers", [])
+        ):
+            self.start_reminder_scheduler()
 
     def start_reminder_scheduler(self) -> None:
         with self._reminder_sched_lock:

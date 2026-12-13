@@ -379,21 +379,63 @@ class JsonDirReminderStore(ReminderStore):
         tmp.write_text(json.dumps(data), encoding="utf-8")
         os.replace(tmp, target)
 
+    @staticmethod
+    def _parse_doc(d: dict[str, Any]) -> dict[str, Any]:
+        from datetime import datetime, timezone
+        actor = d.get("ActorName") if "ActorName" in d else d["actor_name"]
+        key = d.get("Key") if "Key" in d else d["key"]
+        name = d.get("ReminderName") if "ReminderName" in d else d["reminder_name"]
+        corr = d.get("CorrelationId") if "CorrelationId" in d else d["correlation_id"]
+        sched_id = d.get("ScheduleId") if "ScheduleId" in d else d.get("schedule_id", "")
+        raw_due = d.get("NextDueAt") if "NextDueAt" in d else d.get("next_due_at")
+        if isinstance(raw_due, str):
+            dt = datetime.fromisoformat(raw_due.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            due_sec = dt.timestamp()
+        else:
+            due_sec = float(raw_due)
+        period_ms = d.get("PeriodMs") if "PeriodMs" in d else d.get("period_ms")
+        if period_ms is not None:
+            period_sec: float | None = float(period_ms) / 1000.0 if float(period_ms) > 0 else None
+        else:
+            raw_psec = d.get("period_sec")
+            period_sec = float(raw_psec) if (raw_psec is not None and float(raw_psec) > 0) else None
+        tick_seq = int(d.get("TickSeq") if "TickSeq" in d else d.get("tick_seq", 0))
+        return {
+            "actor_name": str(actor),
+            "key": str(key),
+            "reminder_name": str(name),
+            "correlation_id": str(corr),
+            "schedule_id": str(sched_id or ""),
+            "next_due_sec": due_sec,
+            "period_sec": period_sec,
+            "tick_seq": tick_seq,
+        }
+
+    @staticmethod
+    def _format_doc(actor: str, key: str, name: str, corr: str, sched_id: str, due_sec: float, period_sec: float | None, tick_seq: int) -> dict[str, Any]:
+        from datetime import datetime, timezone
+        due_iso = datetime.fromtimestamp(due_sec, tz=timezone.utc).isoformat()
+        period_ms = int(round(period_sec * 1000.0)) if (period_sec is not None and period_sec > 0) else None
+        return {
+            "ActorName": actor,
+            "Key": key,
+            "ReminderName": name,
+            "CorrelationId": corr,
+            "ScheduleId": sched_id,
+            "NextDueAt": due_iso,
+            "PeriodMs": period_ms,
+            "TickSeq": tick_seq,
+        }
+
     def schedule(
         self, actor_name: str, key: str, reminder_name: str,
         correlation_id: str, after_sec: float, every_sec: float | None = None,
     ) -> None:
         due_at = self._clock() + max(0.0, after_sec)
-        data = {
-            "actor_name": actor_name,
-            "key": key,
-            "reminder_name": reminder_name,
-            "correlation_id": correlation_id,
-            "schedule_id": uuid.uuid4().hex[:8],
-            "next_due_at": due_at,
-            "period_sec": every_sec if (every_sec is not None and every_sec > 0) else None,
-            "tick_seq": 0,
-        }
+        period = every_sec if (every_sec is not None and every_sec > 0) else None
+        data = self._format_doc(actor_name, key, reminder_name, correlation_id, uuid.uuid4().hex[:8], due_at, period, 0)
         with self._lock:
             self._atomic_write(self._path(actor_name, key, reminder_name), data)
             listeners = list(self._listeners)
@@ -415,10 +457,10 @@ class JsonDirReminderStore(ReminderStore):
             if not self._dir.exists():
                 return None
             for p in self._dir.glob("*.reminder.json"):
-                d = json.loads(p.read_text(encoding="utf-8"))
-                if actor_prefix is not None and not d["actor_name"].startswith(actor_prefix):
+                rec = self._parse_doc(json.loads(p.read_text(encoding="utf-8")))
+                if actor_prefix is not None and not rec["actor_name"].startswith(actor_prefix):
                     continue
-                due = float(d["next_due_at"])
+                due = rec["next_due_sec"]
                 if earliest is None or due < earliest:
                     earliest = due
             return earliest
@@ -430,21 +472,23 @@ class JsonDirReminderStore(ReminderStore):
             if not self._dir.exists():
                 return claimed
             for p in list(self._dir.glob("*.reminder.json")):
-                d = json.loads(p.read_text(encoding="utf-8"))
-                if actor_prefix is not None and not d["actor_name"].startswith(actor_prefix):
+                rec = self._parse_doc(json.loads(p.read_text(encoding="utf-8")))
+                if actor_prefix is not None and not rec["actor_name"].startswith(actor_prefix):
                     continue
-                if float(d["next_due_at"]) > now:
+                if rec["next_due_sec"] > now:
                     continue
-                next_seq = int(d.get("tick_seq", 0)) + 1
+                next_seq = rec["tick_seq"] + 1
                 claimed.append(DueReminderTick(
-                    d["actor_name"], d["key"], d["reminder_name"],
-                    d["correlation_id"], next_seq, d.get("schedule_id", ""),
+                    rec["actor_name"], rec["key"], rec["reminder_name"],
+                    rec["correlation_id"], next_seq, rec["schedule_id"],
                 ))
-                period = d.get("period_sec")
-                if period and float(period) > 0:
-                    d["tick_seq"] = next_seq
-                    d["next_due_at"] = now + float(period)
-                    self._atomic_write(p, d)
+                period = rec["period_sec"]
+                if period and period > 0:
+                    updated = self._format_doc(
+                        rec["actor_name"], rec["key"], rec["reminder_name"], rec["correlation_id"],
+                        rec["schedule_id"], now + period, period, next_seq,
+                    )
+                    self._atomic_write(p, updated)
                 else:
                     p.unlink(missing_ok=True)
         return claimed
@@ -454,14 +498,185 @@ class JsonDirReminderStore(ReminderStore):
         with self._lock:
             if self._dir.exists():
                 for p in self._dir.glob("*.reminder.json"):
-                    d = json.loads(p.read_text(encoding="utf-8"))
-                    if actor_prefix is not None and not d["actor_name"].startswith(actor_prefix):
+                    rec = self._parse_doc(json.loads(p.read_text(encoding="utf-8")))
+                    if actor_prefix is not None and not rec["actor_name"].startswith(actor_prefix):
                         continue
                     out.append(ScheduledReminderInfo(
-                        d["actor_name"], d["key"], d["reminder_name"], d["correlation_id"],
-                        float(d["next_due_at"]), d.get("period_sec"), int(d.get("tick_seq", 0)),
+                        rec["actor_name"], rec["key"], rec["reminder_name"], rec["correlation_id"],
+                        rec["next_due_sec"], rec["period_sec"], rec["tick_seq"],
                     ))
         return sorted(out, key=lambda x: x.next_due_at)
+
+    def start_wakeup_listener(self, on_earlier_due: Callable[[], None]) -> Callable[[], None]:
+        with self._lock:
+            self._listeners.append(on_earlier_due)
+
+        def _unsub() -> None:
+            with self._lock:
+                try:
+                    self._listeners.remove(on_earlier_due)
+                except ValueError:
+                    pass
+
+        return _unsub
+
+
+class SqliteReminderStore(ReminderStore):
+    """Durable SQLite reminder store (`[actors] backend = "sqlite"`) with WAL mode and zero busy-polling."""
+
+    safety_reconcile_sec: float | None = None
+
+    def __init__(self, db_path: str | Path, clock: Callable[[], float] | None = None) -> None:
+        import sqlite3
+        self._sqlite3 = sqlite3
+        self._path = Path(db_path).resolve()
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        self._clock = clock or time.time
+        self._lock = threading.Lock()
+        self._listeners: list[Callable[[], None]] = []
+        with self._connect() as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS autoorg_reminders (
+                    actor_name TEXT NOT NULL,
+                    actor_key TEXT NOT NULL,
+                    reminder_name TEXT NOT NULL,
+                    correlation_id TEXT NOT NULL,
+                    schedule_id TEXT NOT NULL DEFAULT '',
+                    next_due_epoch_ms INTEGER NOT NULL,
+                    period_ms INTEGER NULL,
+                    tick_seq INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (actor_name, actor_key, reminder_name)
+                )
+                """
+            )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_autoorg_reminders_due ON autoorg_reminders (next_due_epoch_ms)")
+            conn.commit()
+
+    def _connect(self):
+        conn = self._sqlite3.connect(str(self._path), timeout=30.0)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=30000")
+        return conn
+
+    def schedule(
+        self, actor_name: str, key: str, reminder_name: str,
+        correlation_id: str, after_sec: float, every_sec: float | None = None,
+    ) -> None:
+        due_ms = int(round((self._clock() + max(0.0, after_sec)) * 1000.0))
+        period_ms = int(round(every_sec * 1000.0)) if (every_sec is not None and every_sec > 0) else None
+        sched_id = uuid.uuid4().hex[:8]
+        with self._lock:
+            with self._connect() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO autoorg_reminders
+                        (actor_name, actor_key, reminder_name, correlation_id, schedule_id, next_due_epoch_ms, period_ms, tick_seq)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, 0)
+                    ON CONFLICT (actor_name, actor_key, reminder_name) DO UPDATE SET
+                        correlation_id = excluded.correlation_id,
+                        schedule_id = excluded.schedule_id,
+                        next_due_epoch_ms = excluded.next_due_epoch_ms,
+                        period_ms = excluded.period_ms,
+                        tick_seq = 0
+                    """,
+                    (actor_name, key, reminder_name, correlation_id, sched_id, due_ms, period_ms),
+                )
+                conn.commit()
+            listeners = list(self._listeners)
+        for cb in listeners:
+            try:
+                cb()
+            except Exception:
+                pass
+
+    def cancel(self, actor_name: str, key: str, reminder_name: str) -> None:
+        with self._lock:
+            with self._connect() as conn:
+                conn.execute(
+                    "DELETE FROM autoorg_reminders WHERE actor_name = ? AND actor_key = ? AND reminder_name = ?",
+                    (actor_name, key, reminder_name),
+                )
+                conn.commit()
+
+    def peek_next_due(self, actor_prefix: str | None = None) -> float | None:
+        with self._lock:
+            with self._connect() as conn:
+                if actor_prefix is None:
+                    row = conn.execute("SELECT MIN(next_due_epoch_ms) FROM autoorg_reminders").fetchone()
+                else:
+                    row = conn.execute(
+                        "SELECT MIN(next_due_epoch_ms) FROM autoorg_reminders WHERE substr(actor_name, 1, ?) = ?",
+                        (len(actor_prefix), actor_prefix),
+                    ).fetchone()
+        if row and row[0] is not None:
+            return float(row[0]) / 1000.0
+        return None
+
+    def claim_due(self, actor_prefix: str | None = None) -> list[DueReminderTick]:
+        now_ms = int(round(self._clock() * 1000.0))
+        claimed: list[DueReminderTick] = []
+        with self._lock:
+            with self._connect() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                if actor_prefix is None:
+                    rows = conn.execute(
+                        """
+                        SELECT actor_name, actor_key, reminder_name, correlation_id, schedule_id, period_ms, tick_seq
+                        FROM autoorg_reminders
+                        WHERE next_due_epoch_ms <= ?
+                        ORDER BY next_due_epoch_ms
+                        LIMIT 64
+                        """,
+                        (now_ms,),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        """
+                        SELECT actor_name, actor_key, reminder_name, correlation_id, schedule_id, period_ms, tick_seq
+                        FROM autoorg_reminders
+                        WHERE next_due_epoch_ms <= ? AND substr(actor_name, 1, ?) = ?
+                        ORDER BY next_due_epoch_ms
+                        LIMIT 64
+                        """,
+                        (now_ms, len(actor_prefix), actor_prefix),
+                    ).fetchall()
+                for an, ak, rn, corr, sid, pms, seq in rows:
+                    next_seq = int(seq) + 1
+                    if pms is not None and int(pms) > 0:
+                        conn.execute(
+                            """
+                            UPDATE autoorg_reminders
+                            SET tick_seq = ?, next_due_epoch_ms = ?
+                            WHERE actor_name = ? AND actor_key = ? AND reminder_name = ?
+                            """,
+                            (next_seq, now_ms + int(pms), an, ak, rn),
+                        )
+                    else:
+                        conn.execute(
+                            "DELETE FROM autoorg_reminders WHERE actor_name = ? AND actor_key = ? AND reminder_name = ?",
+                            (an, ak, rn),
+                        )
+                    claimed.append(DueReminderTick(an, ak, rn, corr, next_seq, sid or ""))
+                conn.commit()
+        return claimed
+
+    def list_active(self, actor_prefix: str | None = None) -> list[ScheduledReminderInfo]:
+        with self._lock:
+            with self._connect() as conn:
+                if actor_prefix is None:
+                    rows = conn.execute(
+                        "SELECT actor_name, actor_key, reminder_name, correlation_id, next_due_epoch_ms, period_ms, tick_seq FROM autoorg_reminders ORDER BY next_due_epoch_ms"
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        "SELECT actor_name, actor_key, reminder_name, correlation_id, next_due_epoch_ms, period_ms, tick_seq FROM autoorg_reminders WHERE substr(actor_name, 1, ?) = ? ORDER BY next_due_epoch_ms",
+                        (len(actor_prefix), actor_prefix),
+                    ).fetchall()
+        return [
+            ScheduledReminderInfo(an, ak, rn, corr, float(due_ms) / 1000.0, float(pms) / 1000.0 if (pms and pms > 0) else None, int(seq))
+            for an, ak, rn, corr, due_ms, pms, seq in rows
+        ]
 
     def start_wakeup_listener(self, on_earlier_due: Callable[[], None]) -> Callable[[], None]:
         with self._lock:
@@ -490,6 +705,10 @@ def create_reminder_store(
         rel = cfg.get("path", "data/actors")
         adir = Path(rel) if Path(rel).is_absolute() else (base_dir / rel).resolve()
         return JsonDirReminderStore(adir / "_reminders", clock=clock)
+    if backend == "sqlite":
+        rel = cfg.get("path", "data/actors.db")
+        db_path = Path(rel) if Path(rel).is_absolute() else (base_dir / rel).resolve()
+        return SqliteReminderStore(db_path, clock=clock)
     from .backends import resolve_reminder_store
     resolved = resolve_reminder_store(backend, cfg, base_dir)
     return resolved if resolved is not None else InMemoryReminderStore(clock=clock)
@@ -537,13 +756,15 @@ class ReminderScheduler:
             try:
                 self.cycle_count += 1
                 due = self._store.claim_due()
+                # Always finish dispatching every already-claimed tick before exiting on shutdown!
                 for tick in due:
-                    if self._closed:
-                        return
                     try:
                         self._on_due(tick)
                     except Exception:
                         pass
+                with self._cond:
+                    if self._closed:
+                        return
 
                 next_due = self._store.peek_next_due()
                 safety = self._store.safety_reconcile_sec
