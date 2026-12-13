@@ -286,3 +286,132 @@ class AzureTableThreadStore:
                     continue
             out.append(str(e.get("ThreadKey") or e["RowKey"]))
         return sorted(out)
+
+
+class AzureTableReminderStore:
+    """Azure Table Storage durable reminder store with ETag optimistic-concurrency claims."""
+
+    safety_reconcile_sec: float | None = 15.0
+
+    def __init__(self, connection_string: str, table_name: str = "AutoOrgReminders") -> None:
+        try:
+            from azure.data.tables import TableClient  # type: ignore[import-not-found]
+            from azure.core import MatchConditions  # type: ignore[import-not-found]
+        except ImportError as exc:
+            raise ImportError("Azure Table backend requires [azure] extra: pip install 'autoorg-langgraph[azure]'") from exc
+        import threading
+        self._match_conditions = MatchConditions
+        self._table = TableClient.from_connection_string(connection_string, table_name=table_name)
+        try:
+            self._table.create_table()
+        except Exception:
+            pass
+        self._lock = threading.Lock()
+        self._listeners: list[Callable[[], None]] = []
+
+    @staticmethod
+    def _rk(key: str, reminder_name: str) -> str:
+        return encode_azure_key(f"{key}\x1f{reminder_name}")
+
+    def schedule(
+        self, actor_name: str, key: str, reminder_name: str,
+        correlation_id: str, after_sec: float, every_sec: float | None = None,
+    ) -> None:
+        import time
+        due_at = time.time() + max(0.0, after_sec)
+        self._table.upsert_entity({
+            "PartitionKey": encode_azure_key(actor_name),
+            "RowKey": self._rk(key, reminder_name),
+            "ActorName": actor_name,
+            "ActorKey": key,
+            "ReminderName": reminder_name,
+            "CorrelationId": correlation_id,
+            "ScheduleId": uuid.uuid4().hex[:8],
+            "NextDueEpochMs": int(due_at * 1000),
+            "PeriodMs": int(every_sec * 1000) if (every_sec and every_sec > 0) else 0,
+            "TickSeq": 0,
+        })
+        with self._lock:
+            listeners = list(self._listeners)
+        for cb in listeners:
+            try:
+                cb()
+            except Exception:
+                pass
+
+    def cancel(self, actor_name: str, key: str, reminder_name: str) -> None:
+        try:
+            self._table.delete_entity(encode_azure_key(actor_name), self._rk(key, reminder_name))
+        except Exception:
+            pass
+
+    def peek_next_due(self, actor_prefix: str | None = None) -> float | None:
+        earliest: float | None = None
+        for e in self._table.list_entities():
+            an = str(e.get("ActorName") or "")
+            if actor_prefix is not None and not an.startswith(actor_prefix):
+                continue
+            ms = int(e.get("NextDueEpochMs") or 0)
+            if ms > 0:
+                due = ms / 1000.0
+                if earliest is None or due < earliest:
+                    earliest = due
+        return earliest
+
+    def claim_due(self, actor_prefix: str | None = None) -> list[Any]:
+        import time
+        from ..schedulers import DueReminderTick
+        now_ms = int(time.time() * 1000)
+        claimed: list[DueReminderTick] = []
+        for e in self._table.query_entities("NextDueEpochMs le @now", parameters={"now": now_ms}):
+            an = str(e.get("ActorName") or "")
+            if actor_prefix is not None and not an.startswith(actor_prefix):
+                continue
+            etag = e.metadata.get("etag") if hasattr(e, "metadata") else None
+            next_seq = int(e.get("TickSeq") or 0) + 1
+            period_ms = int(e.get("PeriodMs") or 0)
+            try:
+                if period_ms > 0:
+                    e["TickSeq"] = next_seq
+                    e["NextDueEpochMs"] = now_ms + period_ms
+                    self._table.update_entity(e, etag=etag, match_condition=self._match_conditions.IfNotModified)
+                else:
+                    self._table.delete_entity(e["PartitionKey"], e["RowKey"], etag=etag, match_condition=self._match_conditions.IfNotModified)
+                claimed.append(DueReminderTick(
+                    an, str(e.get("ActorKey") or ""), str(e.get("ReminderName") or ""),
+                    str(e.get("CorrelationId") or ""), next_seq, str(e.get("ScheduleId") or ""),
+                ))
+            except Exception:
+                continue
+        return claimed
+
+    def list_active(self, actor_prefix: str | None = None) -> list[Any]:
+        from ..schedulers import ScheduledReminderInfo
+        out: list[ScheduledReminderInfo] = []
+        for e in self._table.list_entities():
+            an = str(e.get("ActorName") or "")
+            if actor_prefix is not None and not an.startswith(actor_prefix):
+                continue
+            pms = int(e.get("PeriodMs") or 0)
+            out.append(ScheduledReminderInfo(
+                an, str(e.get("ActorKey") or ""), str(e.get("ReminderName") or ""),
+                str(e.get("CorrelationId") or ""), int(e.get("NextDueEpochMs") or 0) / 1000.0,
+                pms / 1000.0 if pms > 0 else None, int(e.get("TickSeq") or 0),
+            ))
+        return sorted(out, key=lambda x: x.next_due_at)
+
+    def start_wakeup_listener(self, on_earlier_due: Callable[[], None]) -> Callable[[], None]:
+        with self._lock:
+            self._listeners.append(on_earlier_due)
+
+        def _unsub() -> None:
+            with self._lock:
+                try:
+                    self._listeners.remove(on_earlier_due)
+                except ValueError:
+                    pass
+
+        return _unsub
+
+    def close(self) -> None:
+        return

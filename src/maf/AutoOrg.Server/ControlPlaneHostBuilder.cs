@@ -157,19 +157,13 @@ public static class ControlPlaneHostBuilder
                 _ => new DeferredApprovalHandler()
             };
 
-            // Strict multi-tenant `{orgId}::` namespacing over actor state & distributed locks!
+            // Strict multi-tenant `{orgId}::` namespacing over actor state, reminders, and distributed locks (backend-agnostic)!
             var baseActorStore = ActorStateStoreFactory.Create(cfg.ActorBinding, cfg.BaseDirectory);
             var nsActorStore = new NamespacedActorStateStore(rec.OrgId, baseActorStore);
+            var baseReminderStore = ReminderStoreFactory.Create(cfg.ActorBinding, cfg.BaseDirectory);
+            var nsReminderStore = new NamespacedReminderStore(rec.OrgId, baseReminderStore);
 
-            var engine = new OrgFabricEngine(bundle, policy, cfg, tools, handler, externs, actorStateStore: nsActorStore);
-            if (cfg.ActorBinding is { Backend: var ab, Options: var opts }
-                && string.Equals(ab, "postgres", StringComparison.OrdinalIgnoreCase)
-                && opts is not null && opts.TryGetValue("connection_string", out var acs)
-                && !string.IsNullOrWhiteSpace(acs))
-            {
-                engine.Reminders = new NamespacedReminderStore(rec.OrgId, new PostgresReminderStore(acs));
-                engine.StartReminderPoller();
-            }
+            var engine = new OrgFabricEngine(bundle, policy, cfg, tools, handler, externs, actorStateStore: nsActorStore, reminderStore: nsReminderStore);
             if (router is not null)
             {
                 var orgId = rec.OrgId;
@@ -199,6 +193,7 @@ public static class ControlPlaneHostBuilder
             foreach (var t in tools) if (t is IDisposable d) m.Disposables.Add(d);
             if (externs is IDisposable ed) m.Disposables.Add(ed);
             if (whBroker is not null) m.Disposables.Add(whBroker);
+            if (baseReminderStore is IDisposable dispBaseRem) m.Disposables.Add(dispBaseRem);
             if (srvCfg is not null && !string.IsNullOrWhiteSpace(srvCfg.EgressWebhookUrl))
                 m.Disposables.Add(new WebhookEgressDispatcher(engine, srvCfg.EgressWebhookUrl, srvCfg.EgressHmacSecret));
             return m;

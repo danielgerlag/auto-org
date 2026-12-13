@@ -249,14 +249,6 @@ public static class ApplianceHostBuilder
         var app = builder.Build();
         security.ConfigureMiddleware(app, options);
         var engine = new OrgFabricEngine(bundle, options.EffectiveProofPolicy, config, tools, approvalHandler, externs);
-        if (config.ActorBinding is { Backend: var ab, Options: var opts }
-            && string.Equals(ab, "postgres", StringComparison.OrdinalIgnoreCase)
-            && opts is not null && opts.TryGetValue("connection_string", out var acs)
-            && !string.IsNullOrWhiteSpace(acs))
-        {
-            engine.Reminders = new PostgresReminderStore(acs);
-            engine.StartReminderPoller();
-        }
         await engine.RecoverPendingOutboxesAsync(ct).ConfigureAwait(false);
 
         if (config.ServerBinding is { } srvCfg && !string.IsNullOrWhiteSpace(srvCfg.EgressWebhookUrl))

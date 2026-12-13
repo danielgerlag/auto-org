@@ -217,3 +217,137 @@ class CosmosThreadStore:
                     continue
             out.append(str(i["threadKey"]))
         return sorted(out)
+
+
+class CosmosReminderStore:
+    """Azure Cosmos DB durable reminder store with optimistic `_etag` claims."""
+
+    safety_reconcile_sec: float | None = 15.0
+
+    def __init__(self, cfg: dict[str, Any]) -> None:
+        import threading
+        from azure.core import MatchConditions  # type: ignore[import-not-found]
+        rem_cfg = dict(cfg)
+        if "reminders_container" in cfg:
+            rem_cfg["container"] = cfg["reminders_container"]
+        elif "container" in rem_cfg:
+            rem_cfg.pop("container")
+        self._container = _cosmos_container(rem_cfg, "autoorg-reminders")
+        self._match_conditions = MatchConditions
+        self._lock = threading.Lock()
+        self._listeners: list[Callable[[], None]] = []
+
+    @staticmethod
+    def _doc_id(key: str, reminder_name: str) -> str:
+        return encode_azure_key(f"{key}__{reminder_name}")
+
+    def schedule(
+        self, actor_name: str, key: str, reminder_name: str,
+        correlation_id: str, after_sec: float, every_sec: float | None = None,
+    ) -> None:
+        import time
+        due_at = time.time() + max(0.0, after_sec)
+        self._container.upsert_item({
+            "id": self._doc_id(key, reminder_name),
+            "pk": actor_name,
+            "actorName": actor_name,
+            "actorKey": key,
+            "reminderName": reminder_name,
+            "correlationId": correlation_id,
+            "scheduleId": uuid.uuid4().hex[:8],
+            "nextDueEpochMs": int(due_at * 1000),
+            "periodMs": int(every_sec * 1000) if (every_sec and every_sec > 0) else None,
+            "tickSeq": 0,
+        })
+        with self._lock:
+            listeners = list(self._listeners)
+        for cb in listeners:
+            try:
+                cb()
+            except Exception:
+                pass
+
+    def cancel(self, actor_name: str, key: str, reminder_name: str) -> None:
+        try:
+            self._container.delete_item(item=self._doc_id(key, reminder_name), partition_key=actor_name)
+        except Exception:
+            pass
+
+    def peek_next_due(self, actor_prefix: str | None = None) -> float | None:
+        q = (
+            "SELECT VALUE MIN(c.nextDueEpochMs) FROM c"
+            if actor_prefix is None
+            else "SELECT VALUE MIN(c.nextDueEpochMs) FROM c WHERE STARTSWITH(c.actorName, @pfx)"
+        )
+        params = [] if actor_prefix is None else [{"name": "@pfx", "value": actor_prefix}]
+        vals = list(self._container.query_items(query=q, parameters=params, enable_cross_partition_query=True))
+        if vals and vals[0]:
+            return int(vals[0]) / 1000.0
+        return None
+
+    def claim_due(self, actor_prefix: str | None = None) -> list[Any]:
+        import time
+        from ..schedulers import DueReminderTick
+        now_ms = int(time.time() * 1000)
+        q = (
+            "SELECT * FROM c WHERE c.nextDueEpochMs <= @now"
+            if actor_prefix is None
+            else "SELECT * FROM c WHERE c.nextDueEpochMs <= @now AND STARTSWITH(c.actorName, @pfx)"
+        )
+        params: list[dict[str, Any]] = [{"name": "@now", "value": now_ms}]
+        if actor_prefix is not None:
+            params.append({"name": "@pfx", "value": actor_prefix})
+        claimed: list[DueReminderTick] = []
+        for doc in list(self._container.query_items(query=q, parameters=params, enable_cross_partition_query=True)):
+            etag = doc.get("_etag")
+            next_seq = int(doc.get("tickSeq") or 0) + 1
+            pms = doc.get("periodMs")
+            try:
+                if pms and int(pms) > 0:
+                    doc["tickSeq"] = next_seq
+                    doc["nextDueEpochMs"] = now_ms + int(pms)
+                    self._container.replace_item(item=doc["id"], body=doc, etag=etag, match_condition=self._match_conditions.IfNotModified)
+                else:
+                    self._container.delete_item(item=doc["id"], partition_key=doc["pk"], etag=etag, match_condition=self._match_conditions.IfNotModified)
+                claimed.append(DueReminderTick(
+                    doc["actorName"], doc["actorKey"], doc["reminderName"],
+                    doc["correlationId"], next_seq, str(doc.get("scheduleId") or ""),
+                ))
+            except Exception:
+                continue
+        return claimed
+
+    def list_active(self, actor_prefix: str | None = None) -> list[Any]:
+        from ..schedulers import ScheduledReminderInfo
+        q = (
+            "SELECT * FROM c"
+            if actor_prefix is None
+            else "SELECT * FROM c WHERE STARTSWITH(c.actorName, @pfx)"
+        )
+        params = [] if actor_prefix is None else [{"name": "@pfx", "value": actor_prefix}]
+        out = [
+            ScheduledReminderInfo(
+                d["actorName"], d["actorKey"], d["reminderName"], d["correlationId"],
+                int(d.get("nextDueEpochMs") or 0) / 1000.0,
+                int(d["periodMs"]) / 1000.0 if d.get("periodMs") else None,
+                int(d.get("tickSeq") or 0),
+            )
+            for d in self._container.query_items(query=q, parameters=params, enable_cross_partition_query=True)
+        ]
+        return sorted(out, key=lambda x: x.next_due_at)
+
+    def start_wakeup_listener(self, on_earlier_due: Callable[[], None]) -> Callable[[], None]:
+        with self._lock:
+            self._listeners.append(on_earlier_due)
+
+        def _unsub() -> None:
+            with self._lock:
+                try:
+                    self._listeners.remove(on_earlier_due)
+                except ValueError:
+                    pass
+
+        return _unsub
+
+    def close(self) -> None:
+        return

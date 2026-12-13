@@ -28,6 +28,14 @@ from autoorg_core.budget import BudgetSnapshot, CorrelationBudgetTracker
 from autoorg_core.bundle import OrgBundleIntegrityError, ProofPolicy, can_hot_swap, verify_bundle_integrity
 from autoorg_core.kernel import ActorInstanceState, OrgEnvelope, PythonOrgStepKernel
 from autoorg_core.memory_backends import ScopedMemoryBroker
+from autoorg_core.schedulers import (
+    ActorTimerScheduler,
+    DueReminderTick,
+    ReminderScheduler,
+    ReminderStore,
+    ScheduledTimerFire,
+    create_reminder_store,
+)
 from autoorg_core.migration import find_migration, migrate_actor_state
 from autoorg_core.telemetry import JsonlReplayRecorder, OrgTelemetry
 from autoorg_core.thread_store import InMemoryThreadStore, JsonDirThreadStore, ThreadStore
@@ -60,6 +68,8 @@ class AutoOrgLangGraphEngine:
         compactor: Callable[[str, list[dict[str, Any]], dict[str, Any]], list[dict[str, Any]]] | None = None,
         actor_store: ActorStateStore | None = None,
         on_signal: Callable[[str, str, dict[str, Any]], None] | None = None,
+        reminder_store: ReminderStore | None = None,
+        clock: Callable[[], float] | None = None,
         proof_policy: ProofPolicy | str = ProofPolicy.DEV_BFS,
     ):
         verify_bundle_integrity(bundle, proof_policy)
@@ -123,10 +133,20 @@ class AutoOrgLangGraphEngine:
         else:
             self.replay_recorder = None
 
-        self._timers: dict[str, threading.Timer] = {}
-        self._timer_lock = threading.Lock()
-        self._reminders: dict[tuple[str, str, str], dict[str, Any]] = {}
-        self._reminder_lock = threading.Lock()
+        self._clock = clock or time.time
+        self._owns_reminder_store = reminder_store is None
+        self.reminders: ReminderStore = reminder_store if reminder_store is not None else create_reminder_store(
+            self.bindings.get("actors"), base_dir, clock=self._clock
+        )
+        self.timers = ActorTimerScheduler(self._dispatch_timer_fire, clock=self._clock)
+        self.reminder_dispatcher: ReminderScheduler | None = None
+        self._reminder_sched_lock = threading.Lock()
+        if any(
+            h.get("handlerKind") == "reminder"
+            for a in self.ir.get("actors", [])
+            for h in a.get("handlers", [])
+        ):
+            self.start_reminder_scheduler()
 
         shadow_cfg = self.bindings.get("shadow") or {}
         if shadow_cfg.get("bundle") or shadow_cfg.get("tunables_file"):
@@ -192,13 +212,23 @@ class AutoOrgLangGraphEngine:
             self._checkpointer, self._close_checkpointer = create_checkpointer(self.bindings.get("checkpointer"), base_dir)
         self._outer_graph = self._build_outer_langgraph()
 
+    def start_reminder_scheduler(self) -> None:
+        with self._reminder_sched_lock:
+            if self.reminder_dispatcher is None:
+                self.reminder_dispatcher = ReminderScheduler(
+                    self.reminders, self._dispatch_reminder_tick, clock=self._clock
+                )
+
     def close(self) -> None:
-        with self._timer_lock:
-            timers = list(self._timers.values())
-            self._timers.clear()
-        for t in timers:
+        self.timers.close()
+        with self._reminder_sched_lock:
+            disp = self.reminder_dispatcher
+            self.reminder_dispatcher = None
+        if disp is not None:
+            disp.close()
+        if self._owns_reminder_store:
             try:
-                t.cancel()
+                self.reminders.close()
             except Exception:
                 pass
         self.telemetry.flush_and_close()
@@ -439,87 +469,54 @@ class AutoOrgLangGraphEngine:
                     "bound_hash": ob["bound_hash"],
                 })
 
+    def _dispatch_timer_fire(self, fire: ScheduledTimerFire) -> None:
+        from autoorg_core.kernel import TIMER_SENDER, timer_msg_type
+        actor = self.kernel.actors.get(fire.actor_name)
+        key_field = actor["keyBy"]["name"] if (actor and actor.get("keyBy")) else None
+        payload = {key_field: fire.key} if key_field else {}
+        env_id = f"tmr_{fire.actor_name}_{fire.key}_{fire.timer_name}_{fire.schedule_id}_{fire.tick_seq}"
+        self.submit_external(fire.correlation_id, TIMER_SENDER, fire.actor_name, timer_msg_type(fire.timer_name), payload, env_id)
+
+    def _dispatch_reminder_tick(self, tick: DueReminderTick) -> None:
+        from autoorg_core.kernel import REMINDER_SENDER, reminder_msg_type
+        actor = self.kernel.actors.get(tick.actor_name)
+        key_field = actor["keyBy"]["name"] if (actor and actor.get("keyBy")) else None
+        payload = {key_field: tick.key} if key_field else {}
+        sched_tag = f"{tick.schedule_id}_" if tick.schedule_id else ""
+        env_id = f"rem_{tick.actor_name}_{tick.key}_{tick.reminder_name}_{sched_tag}{tick.tick_seq}"
+        self.submit_external(tick.correlation_id, REMINDER_SENDER, tick.actor_name, reminder_msg_type(tick.reminder_name), payload, env_id)
+
     def _schedule_timer(
         self, actor_name: str, ekey: str, key_field: str | None, corr_id: str,
         timer_name: str, after_dur: str, every_dur: str | None,
     ) -> None:
-        from autoorg_core.kernel import TIMER_SENDER, parse_duration_seconds, timer_msg_type
-        tkey = f"{actor_name}::{ekey}::{timer_name}"
-        self._cancel_timer(actor_name, ekey, timer_name)
+        from autoorg_core.kernel import parse_duration_seconds
         delay = parse_duration_seconds(after_dur)
         period = parse_duration_seconds(every_dur) if every_dur else None
-        sched_id = uuid.uuid4().hex[:8]
-
-        def _fire(seq: int = 1) -> None:
-            payload = {key_field: ekey} if key_field else {}
-            try:
-                self.submit_external(corr_id, TIMER_SENDER, actor_name, timer_msg_type(timer_name), payload, f"tmr_{actor_name}_{ekey}_{timer_name}_{sched_id}_{seq}")
-            except Exception:
-                pass
-            if period is not None:
-                with self._timer_lock:
-                    if tkey in self._timers:
-                        nxt = threading.Timer(period, _fire, args=(seq + 1,))
-                        nxt.daemon = True
-                        self._timers[tkey] = nxt
-                        nxt.start()
-
-        t = threading.Timer(delay, _fire)
-        t.daemon = True
-        with self._timer_lock:
-            self._timers[tkey] = t
-        t.start()
+        self.timers.schedule(actor_name, ekey, timer_name, corr_id, delay, period)
 
     def _cancel_timer(self, actor_name: str, ekey: str, timer_name: str) -> None:
-        tkey = f"{actor_name}::{ekey}::{timer_name}"
-        with self._timer_lock:
-            old = self._timers.pop(tkey, None)
-        if old is not None:
-            old.cancel()
+        self.timers.cancel(actor_name, ekey, timer_name)
 
     def _schedule_reminder(
         self, actor_name: str, ekey: str, key_field: str | None, corr_id: str,
         reminder_name: str, after_dur: str, every_dur: str | None,
     ) -> None:
         from autoorg_core.kernel import parse_duration_seconds
-        now = time.time()
         delay = parse_duration_seconds(after_dur)
         period = parse_duration_seconds(every_dur) if every_dur else None
-        sched_id = uuid.uuid4().hex[:8]
-        with self._reminder_lock:
-            self._reminders[(actor_name, ekey, reminder_name)] = {
-                "actor": actor_name, "key": ekey, "key_field": key_field,
-                "corr_id": corr_id, "name": reminder_name, "sched_id": sched_id,
-                "next_due": now + delay, "period": period, "seq": 0,
-            }
+        self.reminders.schedule(actor_name, ekey, reminder_name, corr_id, delay, period)
+        self.start_reminder_scheduler()
+        if self.reminder_dispatcher is not None:
+            self.reminder_dispatcher.signal_wakeup()
 
     def _cancel_reminder(self, actor_name: str, ekey: str, reminder_name: str) -> None:
-        with self._reminder_lock:
-            self._reminders.pop((actor_name, ekey, reminder_name), None)
+        self.reminders.cancel(actor_name, ekey, reminder_name)
 
     def poll_due_reminders(self) -> int:
-        from autoorg_core.kernel import REMINDER_SENDER, reminder_msg_type
-        now = time.time()
-        due: list[dict[str, Any]] = []
-        with self._reminder_lock:
-            to_del = []
-            for k, entry in self._reminders.items():
-                if entry["next_due"] <= now:
-                    entry["seq"] += 1
-                    due.append(dict(entry))
-                    if entry["period"]:
-                        entry["next_due"] = now + entry["period"]
-                    else:
-                        to_del.append(k)
-            for k in to_del:
-                self._reminders.pop(k, None)
-        for item in due:
-            payload = {item["key_field"]: item["key"]} if item.get("key_field") else {}
-            self.submit_external(
-                item["corr_id"], REMINDER_SENDER, item["actor"],
-                reminder_msg_type(item["name"]), payload,
-                f"rem_{item['actor']}_{item['key']}_{item['name']}_{item.get('sched_id', '')}_{item['seq']}",
-            )
+        due = self.reminders.claim_due()
+        for tick in due:
+            self._dispatch_reminder_tick(tick)
         return len(due)
 
     def _run_graph_with_queue(

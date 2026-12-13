@@ -564,3 +564,206 @@ class PostgresHashLogMemoryBackend(MemoryBackendBase):
 
     def curate_staged(self, pred: Callable[[str], bool] | None = None) -> int:
         return 0
+
+
+class PostgresReminderStore:
+    """
+    PostgreSQL durable reminder store matching `.NET` `PostgresReminderStore`:
+    `SELECT ... FOR UPDATE SKIP LOCKED`, O(1) `SELECT MIN(next_due_at)`, and `LISTEN/NOTIFY autoorg_reminder_changed`.
+    """
+
+    NOTIFY_CHANNEL = "autoorg_reminder_changed"
+    safety_reconcile_sec: float | None = 60.0
+
+    def __init__(self, connection_string: str) -> None:
+        import threading
+        self._psycopg = _import_psycopg()
+        self._conn_str = connection_string
+        self._stop_evt = threading.Event()
+        self._listen_lock = threading.Lock()
+        self._listeners: list[Callable[[], None]] = []
+        self._listen_thread: threading.Thread | None = None
+        with self._psycopg.connect(self._conn_str) as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT pg_advisory_xact_lock(hashtext('autoorg:schema_ddl'))")
+                cur.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS autoorg_reminders (
+                        actor_name TEXT NOT NULL,
+                        actor_key TEXT NOT NULL,
+                        reminder_name TEXT NOT NULL,
+                        correlation_id TEXT NOT NULL,
+                        schedule_id TEXT NOT NULL DEFAULT '',
+                        next_due_at TIMESTAMPTZ NOT NULL,
+                        period_ms BIGINT NULL,
+                        tick_seq BIGINT NOT NULL DEFAULT 0,
+                        PRIMARY KEY (actor_name, actor_key, reminder_name)
+                    );
+                    ALTER TABLE autoorg_reminders ADD COLUMN IF NOT EXISTS schedule_id TEXT NOT NULL DEFAULT '';
+                    CREATE INDEX IF NOT EXISTS idx_autoorg_reminders_due ON autoorg_reminders (next_due_at);
+                    """
+                )
+            conn.commit()
+
+    def schedule(
+        self, actor_name: str, key: str, reminder_name: str,
+        correlation_id: str, after_sec: float, every_sec: float | None = None,
+    ) -> None:
+        sched_id = uuid.uuid4().hex[:8]
+        after_ms = max(0.0, after_sec * 1000.0)
+        period_ms = int(every_sec * 1000.0) if (every_sec and every_sec > 0) else None
+        with self._psycopg.connect(self._conn_str) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO autoorg_reminders (actor_name, actor_key, reminder_name, correlation_id, schedule_id, next_due_at, period_ms, tick_seq)
+                    VALUES (%s, %s, %s, %s, %s, NOW() + (%s * INTERVAL '1 millisecond'), %s, 0)
+                    ON CONFLICT (actor_name, actor_key, reminder_name) DO UPDATE SET
+                        correlation_id = EXCLUDED.correlation_id,
+                        schedule_id = EXCLUDED.schedule_id,
+                        next_due_at = EXCLUDED.next_due_at,
+                        period_ms = EXCLUDED.period_ms,
+                        tick_seq = 0
+                    """,
+                    (actor_name, key, reminder_name, correlation_id, sched_id, after_ms, period_ms),
+                )
+                cur.execute("SELECT pg_notify(%s, %s)", (self.NOTIFY_CHANNEL, actor_name))
+            conn.commit()
+
+    def cancel(self, actor_name: str, key: str, reminder_name: str) -> None:
+        with self._psycopg.connect(self._conn_str, autocommit=True) as conn:
+            conn.execute(
+                "DELETE FROM autoorg_reminders WHERE actor_name = %s AND actor_key = %s AND reminder_name = %s",
+                (actor_name, key, reminder_name),
+            )
+
+    def peek_next_due(self, actor_prefix: str | None = None) -> float | None:
+        with self._psycopg.connect(self._conn_str) as conn:
+            if actor_prefix is None:
+                row = conn.execute("SELECT MIN(next_due_at) FROM autoorg_reminders").fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT MIN(next_due_at) FROM autoorg_reminders WHERE STARTS_WITH(actor_name, %s)",
+                    (actor_prefix,),
+                ).fetchone()
+        if row and row[0] is not None:
+            dt: datetime = row[0]
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.timestamp()
+        return None
+
+    def claim_due(self, actor_prefix: str | None = None) -> list[Any]:
+        from ..schedulers import DueReminderTick
+        claimed: list[DueReminderTick] = []
+        with self._psycopg.connect(self._conn_str) as conn:
+            with conn.cursor() as cur:
+                if actor_prefix is None:
+                    cur.execute(
+                        """
+                        SELECT actor_name, actor_key, reminder_name, correlation_id, schedule_id, period_ms, tick_seq
+                        FROM autoorg_reminders
+                        WHERE next_due_at <= NOW()
+                        ORDER BY next_due_at
+                        LIMIT 64
+                        FOR UPDATE SKIP LOCKED
+                        """
+                    )
+                else:
+                    cur.execute(
+                        """
+                        SELECT actor_name, actor_key, reminder_name, correlation_id, schedule_id, period_ms, tick_seq
+                        FROM autoorg_reminders
+                        WHERE next_due_at <= NOW() AND STARTS_WITH(actor_name, %s)
+                        ORDER BY next_due_at
+                        LIMIT 64
+                        FOR UPDATE SKIP LOCKED
+                        """,
+                        (actor_prefix,),
+                    )
+                rows = cur.fetchall()
+                for an, ak, rn, corr, sid, pms, seq in rows:
+                    next_seq = int(seq) + 1
+                    if pms is not None and int(pms) > 0:
+                        cur.execute(
+                            """
+                            UPDATE autoorg_reminders
+                            SET tick_seq = %s, next_due_at = NOW() + (%s * INTERVAL '1 millisecond')
+                            WHERE actor_name = %s AND actor_key = %s AND reminder_name = %s
+                            """,
+                            (next_seq, int(pms), an, ak, rn),
+                        )
+                    else:
+                        cur.execute(
+                            "DELETE FROM autoorg_reminders WHERE actor_name = %s AND actor_key = %s AND reminder_name = %s",
+                            (an, ak, rn),
+                        )
+                    claimed.append(DueReminderTick(an, ak, rn, corr, next_seq, sid or ""))
+            conn.commit()
+        return claimed
+
+    def list_active(self, actor_prefix: str | None = None) -> list[Any]:
+        from ..schedulers import ScheduledReminderInfo
+        with self._psycopg.connect(self._conn_str) as conn:
+            if actor_prefix is None:
+                rows = conn.execute(
+                    "SELECT actor_name, actor_key, reminder_name, correlation_id, next_due_at, period_ms, tick_seq FROM autoorg_reminders ORDER BY next_due_at"
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT actor_name, actor_key, reminder_name, correlation_id, next_due_at, period_ms, tick_seq FROM autoorg_reminders WHERE STARTS_WITH(actor_name, %s) ORDER BY next_due_at",
+                    (actor_prefix,),
+                ).fetchall()
+        out = []
+        for an, ak, rn, corr, due_dt, pms, seq in rows:
+            if due_dt.tzinfo is None:
+                due_dt = due_dt.replace(tzinfo=timezone.utc)
+            out.append(ScheduledReminderInfo(an, ak, rn, corr, due_dt.timestamp(), int(pms) / 1000.0 if pms else None, int(seq)))
+        return out
+
+    def start_wakeup_listener(self, on_earlier_due: Callable[[], None]) -> Callable[[], None]:
+        import threading
+        import time as _time
+
+        def _fanout() -> None:
+            with self._listen_lock:
+                snap = list(self._listeners)
+            for cb in snap:
+                try:
+                    cb()
+                except Exception:
+                    pass
+
+        def _unsub() -> None:
+            with self._listen_lock:
+                try:
+                    self._listeners.remove(on_earlier_due)
+                except ValueError:
+                    pass
+
+        with self._listen_lock:
+            self._listeners.append(on_earlier_due)
+            if self._listen_thread is not None:
+                return _unsub
+
+            def _listen() -> None:
+                while not self._stop_evt.is_set():
+                    try:
+                        with self._psycopg.connect(self._conn_str, autocommit=True) as conn:
+                            conn.execute(f"LISTEN {self.NOTIFY_CHANNEL}")
+                            _fanout()
+                            for _ in conn.notifies(timeout=2.0):
+                                if self._stop_evt.is_set():
+                                    return
+                                _fanout()
+                    except Exception:
+                        _time.sleep(2.0)
+
+            self._listen_thread = threading.Thread(target=_listen, name="aorg-pg-reminder-listen", daemon=True)
+            self._listen_thread.start()
+        return _unsub
+
+    def close(self) -> None:
+        self._stop_evt.set()
+        if self._listen_thread is not None:
+            self._listen_thread.join(timeout=2.5)

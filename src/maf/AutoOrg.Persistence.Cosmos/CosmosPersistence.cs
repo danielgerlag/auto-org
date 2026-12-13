@@ -26,6 +26,19 @@ public static class CosmosPersistence
             return new CosmosActorStateStore(client, db, container);
         });
 
+        ReminderStoreFactory.Register("cosmos", (binding, _) =>
+        {
+            var remOpts = binding.Options is not null
+                ? new Dictionary<string, string>(binding.Options, StringComparer.OrdinalIgnoreCase)
+                : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            if (remOpts.TryGetValue("reminders_container", out var rc) && !string.IsNullOrWhiteSpace(rc))
+                remOpts["container"] = rc;
+            else
+                remOpts.Remove("container");
+            var (client, db, container) = BuildClient(remOpts, "autoorg-reminders");
+            return new CosmosReminderStore(client, db, container);
+        });
+
         AgentThreadStoreFactory.Register("cosmos", (binding, _) =>
         {
             var (client, db, container) = BuildClient(binding.Options, "autoorg-threads");
@@ -349,5 +362,168 @@ public sealed class CosmosAgentThreadStore : IAgentThreadStore
                 CosmosKvMemoryBackend.SanitizeId(threadKey), new PartitionKey(agentName), cancellationToken: ct).ConfigureAwait(false);
         }
         catch (CosmosException ex) when (ex.StatusCode == HttpStatusCode.NotFound) { }
+    }
+}
+
+/// <summary>
+/// Azure Cosmos DB durable reminder store with optimistic `_etag` (`IfMatchEtag`) claims preventing double-fire
+/// across pods, exact-deadline `PeekNextDueAsync`, and instant local wakeup on `ScheduleAsync`.
+/// </summary>
+public sealed class CosmosReminderStore : IReminderStore
+{
+    private sealed class ReminderDoc
+    {
+        public string id { get; set; } = "";
+        public string pk { get; set; } = "";
+        public string actorName { get; set; } = "";
+        public string actorKey { get; set; } = "";
+        public string reminderName { get; set; } = "";
+        public string correlationId { get; set; } = "";
+        public string scheduleId { get; set; } = "";
+        public long nextDueEpochMs { get; set; }
+        public long? periodMs { get; set; }
+        public long tickSeq { get; set; }
+        public string? _etag { get; set; }
+    }
+
+    private readonly Container _container;
+    private readonly object _lock = new();
+    private readonly List<Action<DateTimeOffset?>> _wakeupListeners = [];
+
+    public TimeSpan SafetyReconcileInterval => TimeSpan.FromSeconds(15);
+
+    public CosmosReminderStore(CosmosClient client, string databaseName, string containerName = "autoorg-reminders")
+    {
+        var db = client.CreateDatabaseIfNotExistsAsync(databaseName).GetAwaiter().GetResult().Database;
+        _container = db.CreateContainerIfNotExistsAsync(new ContainerProperties(containerName, "/pk")).GetAwaiter().GetResult().Container;
+    }
+
+    private static string DocId(string key, string reminderName)
+        => CosmosKvMemoryBackend.SanitizeId($"{key}__{reminderName}");
+
+    public async Task ScheduleAsync(
+        string actorName,
+        string key,
+        string reminderName,
+        string correlationId,
+        TimeSpan after,
+        TimeSpan? every = null,
+        CancellationToken ct = default)
+    {
+        var dueAt = DateTimeOffset.UtcNow + (after < TimeSpan.Zero ? TimeSpan.Zero : after);
+        var doc = new ReminderDoc
+        {
+            id = DocId(key, reminderName),
+            pk = actorName,
+            actorName = actorName,
+            actorKey = key,
+            reminderName = reminderName,
+            correlationId = correlationId,
+            scheduleId = Guid.NewGuid().ToString("N")[..8],
+            nextDueEpochMs = dueAt.ToUnixTimeMilliseconds(),
+            periodMs = every is { } ev && ev > TimeSpan.Zero ? (long)ev.TotalMilliseconds : null,
+            tickSeq = 0
+        };
+        await _container.UpsertItemAsync(doc, new PartitionKey(actorName), cancellationToken: ct).ConfigureAwait(false);
+        List<Action<DateTimeOffset?>> listeners;
+        lock (_lock) listeners = _wakeupListeners.ToList();
+        foreach (var cb in listeners)
+        {
+            try { cb(dueAt); } catch { }
+        }
+    }
+
+    public async Task CancelAsync(string actorName, string key, string reminderName, CancellationToken ct = default)
+    {
+        try
+        {
+            await _container.DeleteItemAsync<ReminderDoc>(DocId(key, reminderName), new PartitionKey(actorName), cancellationToken: ct).ConfigureAwait(false);
+        }
+        catch (CosmosException ex) when (ex.StatusCode == HttpStatusCode.NotFound) { }
+    }
+
+    public async Task<DateTimeOffset?> PeekNextDueAsync(string? actorPrefix = null, CancellationToken ct = default)
+    {
+        var q = actorPrefix is null
+            ? new QueryDefinition("SELECT VALUE MIN(c.nextDueEpochMs) FROM c")
+            : new QueryDefinition("SELECT VALUE MIN(c.nextDueEpochMs) FROM c WHERE STARTSWITH(c.actorName, @pfx)").WithParameter("@pfx", actorPrefix);
+        using var iter = _container.GetItemQueryIterator<long?>(q);
+        while (iter.HasMoreResults)
+        {
+            var resp = await iter.ReadNextAsync(ct).ConfigureAwait(false);
+            foreach (var v in resp)
+                if (v is { } ms and > 0)
+                    return DateTimeOffset.FromUnixTimeMilliseconds(ms);
+        }
+        return null;
+    }
+
+    public async Task<IReadOnlyList<DueReminderTick>> ClaimDueAsync(string? actorPrefix = null, CancellationToken ct = default)
+    {
+        var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        var q = actorPrefix is null
+            ? new QueryDefinition("SELECT * FROM c WHERE c.nextDueEpochMs <= @now").WithParameter("@now", nowMs)
+            : new QueryDefinition("SELECT * FROM c WHERE c.nextDueEpochMs <= @now AND STARTSWITH(c.actorName, @pfx)")
+                .WithParameter("@now", nowMs)
+                .WithParameter("@pfx", actorPrefix);
+
+        var claimed = new List<DueReminderTick>();
+        using var iter = _container.GetItemQueryIterator<ReminderDoc>(q);
+        while (iter.HasMoreResults)
+        {
+            foreach (var doc in await iter.ReadNextAsync(ct).ConfigureAwait(false))
+            {
+                long nextSeq = doc.tickSeq + 1;
+                var opts = new ItemRequestOptions { IfMatchEtag = doc._etag };
+                try
+                {
+                    if (doc.periodMs is { } pms and > 0)
+                    {
+                        doc.tickSeq = nextSeq;
+                        doc.nextDueEpochMs = nowMs + pms;
+                        await _container.ReplaceItemAsync(doc, doc.id, new PartitionKey(doc.pk), opts, ct).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        await _container.DeleteItemAsync<ReminderDoc>(doc.id, new PartitionKey(doc.pk), opts, ct).ConfigureAwait(false);
+                    }
+                    claimed.Add(new DueReminderTick(doc.actorName, doc.actorKey, doc.reminderName, doc.correlationId, nextSeq, doc.scheduleId));
+                }
+                catch (CosmosException ex) when (ex.StatusCode is HttpStatusCode.PreconditionFailed or HttpStatusCode.NotFound)
+                {
+                    // Another pod won the optimistic _etag claim — skip cleanly
+                }
+            }
+        }
+        return claimed;
+    }
+
+    public async Task<IReadOnlyList<ScheduledReminderInfo>> ListActiveAsync(string? actorPrefix = null, CancellationToken ct = default)
+    {
+        var q = actorPrefix is null
+            ? new QueryDefinition("SELECT * FROM c")
+            : new QueryDefinition("SELECT * FROM c WHERE STARTSWITH(c.actorName, @pfx)").WithParameter("@pfx", actorPrefix);
+        var list = new List<ScheduledReminderInfo>();
+        using var iter = _container.GetItemQueryIterator<ReminderDoc>(q);
+        while (iter.HasMoreResults)
+        {
+            foreach (var d in await iter.ReadNextAsync(ct).ConfigureAwait(false))
+            {
+                list.Add(new ScheduledReminderInfo(
+                    d.actorName, d.actorKey, d.reminderName, d.correlationId,
+                    DateTimeOffset.FromUnixTimeMilliseconds(d.nextDueEpochMs),
+                    d.periodMs is { } pms ? TimeSpan.FromMilliseconds(pms) : null,
+                    d.tickSeq));
+            }
+        }
+        return list.OrderBy(x => x.NextDueAt).ToList();
+    }
+
+    public Task StartWakeupListenerAsync(Action<DateTimeOffset?> onEarlierDue, CancellationToken ct = default)
+    {
+        lock (_lock) _wakeupListeners.Add(onEarlierDue);
+        if (ct.CanBeCanceled)
+            ct.Register(() => { lock (_lock) _wakeupListeners.Remove(onEarlierDue); });
+        return Task.CompletedTask;
     }
 }

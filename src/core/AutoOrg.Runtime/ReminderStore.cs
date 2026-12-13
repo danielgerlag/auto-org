@@ -1,4 +1,8 @@
 using System.Collections.Concurrent;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using AutoOrg.Core;
 
 namespace AutoOrg.Runtime.Foundry;
 
@@ -20,11 +24,20 @@ public sealed record ScheduledReminderInfo(
     long TickSeq);
 
 /// <summary>
-/// Durable reminder persistence store powering `.aorg` `schedule_reminder` / `cancel_reminder` / `on reminder`.
-/// Survives process crashes and scales horizontally across pods (Postgres uses `FOR UPDATE SKIP LOCKED`).
+/// Backend-agnostic durable reminder store powering `.aorg` `schedule_reminder` / `cancel_reminder` / `on reminder`.
+/// Survives process crashes and scales horizontally across pods without coupling `OrgFabricEngine` to any specific DB:
+///   - `PeekNextDueAsync`: lets `ReminderScheduler` sleep until the exact earliest deadline (0 idle QPS!)
+///   - `StartWakeupListenerAsync`: lets push-capable backends (InMemory, JsonDir, Postgres LISTEN/NOTIFY, Cosmos Change Feed)
+///     wake the scheduler immediately when an earlier reminder is scheduled on any pod.
 /// </summary>
 public interface IReminderStore
 {
+    /// <summary>
+    /// Optional fallback reconcile interval in case a cross-pod wakeup notification is missed (or for stores
+    /// without push wakeup like Azure Table). Return `Timeout.InfiniteTimeSpan` when local push is authoritative.
+    /// </summary>
+    TimeSpan SafetyReconcileInterval => TimeSpan.FromSeconds(60);
+
     Task ScheduleAsync(
         string actorName,
         string key,
@@ -40,12 +53,47 @@ public interface IReminderStore
         string reminderName,
         CancellationToken ct = default);
 
+    Task<DateTimeOffset?> PeekNextDueAsync(string? actorPrefix = null, CancellationToken ct = default);
+
     Task<IReadOnlyList<DueReminderTick>> ClaimDueAsync(string? actorPrefix = null, CancellationToken ct = default);
 
     Task<IReadOnlyList<ScheduledReminderInfo>> ListActiveAsync(string? actorPrefix = null, CancellationToken ct = default);
+
+    Task StartWakeupListenerAsync(Action<DateTimeOffset?> onEarlierDue, CancellationToken ct = default)
+        => Task.CompletedTask;
 }
 
-public sealed class InMemoryReminderStore : IReminderStore
+public static class ReminderStoreFactory
+{
+    private static readonly ConcurrentDictionary<string, Func<ActorStoreBindingEntry, string?, IReminderStore>> _registry =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    public static void Register(string backendName, Func<ActorStoreBindingEntry, string?, IReminderStore> factory)
+        => _registry[backendName] = factory;
+
+    public static IReminderStore Create(ActorStoreBindingEntry? binding, string? baseDirectory, TimeProvider? timeProvider = null)
+    {
+        if (binding is null || string.Equals(binding.Backend, "in_memory", StringComparison.OrdinalIgnoreCase))
+            return new InMemoryReminderStore(timeProvider);
+
+        if (_registry.TryGetValue(binding.Backend, out var customFactory))
+            return customFactory(binding, baseDirectory);
+
+        if (string.Equals(binding.Backend, "json_dir", StringComparison.OrdinalIgnoreCase))
+        {
+            var rel = string.IsNullOrWhiteSpace(binding.Path) ? "data/actors" : binding.Path;
+            var root = baseDirectory ?? Directory.GetCurrentDirectory();
+            var actorDir = Path.IsPathRooted(rel) ? rel : Path.GetFullPath(Path.Combine(root, rel));
+            var remDir = Path.Combine(actorDir, "_reminders");
+            return new JsonDirReminderStore(remDir, timeProvider);
+        }
+
+        // Fallback gracefully to in-memory if a custom actor backend didn't register a reminder plugin
+        return new InMemoryReminderStore(timeProvider);
+    }
+}
+
+public sealed class InMemoryReminderStore(TimeProvider? timeProvider = null) : IReminderStore
 {
     private sealed class Entry
     {
@@ -59,8 +107,12 @@ public sealed class InMemoryReminderStore : IReminderStore
         public long TickSeq { get; set; }
     }
 
+    private readonly TimeProvider _time = timeProvider ?? TimeProvider.System;
     private readonly object _lock = new();
     private readonly Dictionary<string, Entry> _entries = new(StringComparer.Ordinal);
+    private readonly List<Action<DateTimeOffset?>> _wakeupListeners = [];
+
+    public TimeSpan SafetyReconcileInterval => Timeout.InfiniteTimeSpan;
 
     private static string CompositeKey(string actorName, string key, string reminderName)
         => $"{actorName}\x1F{key}\x1F{reminderName}";
@@ -75,8 +127,9 @@ public sealed class InMemoryReminderStore : IReminderStore
         CancellationToken ct = default)
     {
         var ck = CompositeKey(actorName, key, reminderName);
-        var dueAt = DateTimeOffset.UtcNow + (after < TimeSpan.Zero ? TimeSpan.Zero : after);
+        var dueAt = _time.GetUtcNow() + (after < TimeSpan.Zero ? TimeSpan.Zero : after);
         var schedId = Guid.NewGuid().ToString("N")[..8];
+        List<Action<DateTimeOffset?>> listeners;
         lock (_lock)
         {
             _entries[ck] = new Entry
@@ -90,6 +143,11 @@ public sealed class InMemoryReminderStore : IReminderStore
                 Period = every,
                 TickSeq = 0
             };
+            listeners = _wakeupListeners.ToList();
+        }
+        foreach (var cb in listeners)
+        {
+            try { cb(dueAt); } catch { }
         }
         return Task.CompletedTask;
     }
@@ -100,9 +158,24 @@ public sealed class InMemoryReminderStore : IReminderStore
         return Task.CompletedTask;
     }
 
+    public Task<DateTimeOffset?> PeekNextDueAsync(string? actorPrefix = null, CancellationToken ct = default)
+    {
+        lock (_lock)
+        {
+            DateTimeOffset? earliest = null;
+            foreach (var e in _entries.Values)
+            {
+                if (actorPrefix is not null && !e.ActorName.StartsWith(actorPrefix, StringComparison.Ordinal)) continue;
+                if (earliest is null || e.NextDueAt < earliest.Value)
+                    earliest = e.NextDueAt;
+            }
+            return Task.FromResult(earliest);
+        }
+    }
+
     public Task<IReadOnlyList<DueReminderTick>> ClaimDueAsync(string? actorPrefix = null, CancellationToken ct = default)
     {
-        var now = DateTimeOffset.UtcNow;
+        var now = _time.GetUtcNow();
         var due = new List<DueReminderTick>();
         lock (_lock)
         {
@@ -133,5 +206,298 @@ public sealed class InMemoryReminderStore : IReminderStore
                     .Select(e => new ScheduledReminderInfo(
                         e.ActorName, e.Key, e.ReminderName, e.CorrelationId, e.NextDueAt, e.Period, e.TickSeq)).ToList());
         }
+    }
+
+    public Task StartWakeupListenerAsync(Action<DateTimeOffset?> onEarlierDue, CancellationToken ct = default)
+    {
+        lock (_lock) _wakeupListeners.Add(onEarlierDue);
+        if (ct.CanBeCanceled)
+            ct.Register(() => { lock (_lock) _wakeupListeners.Remove(onEarlierDue); });
+        return Task.CompletedTask;
+    }
+}
+
+/// <summary>
+/// File-backed durable reminder store (`[actors] backend = "json_dir"`) with atomic temp-file writes
+/// and instant in-process wakeup notifications (zero busy-polling).
+/// </summary>
+public sealed class JsonDirReminderStore : IReminderStore
+{
+    private sealed record ReminderFileDto(
+        string ActorName,
+        string Key,
+        string ReminderName,
+        string CorrelationId,
+        string ScheduleId,
+        DateTimeOffset NextDueAt,
+        long? PeriodMs,
+        long TickSeq);
+
+    private readonly string _rootDir;
+    private readonly TimeProvider _time;
+    private readonly object _lock = new();
+    private readonly List<Action<DateTimeOffset?>> _wakeupListeners = [];
+
+    public TimeSpan SafetyReconcileInterval => Timeout.InfiniteTimeSpan;
+
+    public JsonDirReminderStore(string rootDir, TimeProvider? timeProvider = null)
+    {
+        _rootDir = Path.GetFullPath(rootDir);
+        _time = timeProvider ?? TimeProvider.System;
+        Directory.CreateDirectory(_rootDir);
+    }
+
+    private static string Sanitize(string s)
+        => string.Concat(s.Select(c => char.IsLetterOrDigit(c) || c is '-' or '_' ? c : '_'));
+
+    private string PathFor(string actorName, string key, string reminderName)
+    {
+        var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes($"{actorName}\x1F{key}\x1F{reminderName}")))[..12].ToLowerInvariant();
+        var prefix = $"{Sanitize(actorName)}__{Sanitize(key)}__{Sanitize(reminderName)}";
+        if (prefix.Length > 80) prefix = prefix[..80];
+        return Path.Combine(_rootDir, $"{prefix}__{hash}.reminder.json");
+    }
+
+    public Task ScheduleAsync(
+        string actorName,
+        string key,
+        string reminderName,
+        string correlationId,
+        TimeSpan after,
+        TimeSpan? every = null,
+        CancellationToken ct = default)
+    {
+        var dueAt = _time.GetUtcNow() + (after < TimeSpan.Zero ? TimeSpan.Zero : after);
+        var dto = new ReminderFileDto(
+            actorName, key, reminderName, correlationId,
+            Guid.NewGuid().ToString("N")[..8],
+            dueAt,
+            every is { } ev && ev > TimeSpan.Zero ? (long)ev.TotalMilliseconds : null,
+            0);
+        List<Action<DateTimeOffset?>> listeners;
+        lock (_lock)
+        {
+            Directory.CreateDirectory(_rootDir);
+            var target = PathFor(actorName, key, reminderName);
+            var tmp = $"{target}.{Guid.NewGuid():N}.tmp";
+            File.WriteAllText(tmp, JsonSerializer.Serialize(dto));
+            File.Move(tmp, target, overwrite: true);
+            listeners = _wakeupListeners.ToList();
+        }
+        foreach (var cb in listeners)
+        {
+            try { cb(dueAt); } catch { }
+        }
+        return Task.CompletedTask;
+    }
+
+    public Task CancelAsync(string actorName, string key, string reminderName, CancellationToken ct = default)
+    {
+        lock (_lock)
+        {
+            var target = PathFor(actorName, key, reminderName);
+            if (File.Exists(target)) File.Delete(target);
+        }
+        return Task.CompletedTask;
+    }
+
+    public Task<DateTimeOffset?> PeekNextDueAsync(string? actorPrefix = null, CancellationToken ct = default)
+    {
+        lock (_lock)
+        {
+            DateTimeOffset? earliest = null;
+            if (!Directory.Exists(_rootDir)) return Task.FromResult<DateTimeOffset?>(null);
+            foreach (var file in Directory.EnumerateFiles(_rootDir, "*.reminder.json"))
+            {
+                var dto = JsonSerializer.Deserialize<ReminderFileDto>(File.ReadAllText(file));
+                if (dto is null) continue;
+                if (actorPrefix is not null && !dto.ActorName.StartsWith(actorPrefix, StringComparison.Ordinal)) continue;
+                if (earliest is null || dto.NextDueAt < earliest.Value)
+                    earliest = dto.NextDueAt;
+            }
+            return Task.FromResult(earliest);
+        }
+    }
+
+    public Task<IReadOnlyList<DueReminderTick>> ClaimDueAsync(string? actorPrefix = null, CancellationToken ct = default)
+    {
+        var now = _time.GetUtcNow();
+        var due = new List<DueReminderTick>();
+        lock (_lock)
+        {
+            if (!Directory.Exists(_rootDir)) return Task.FromResult<IReadOnlyList<DueReminderTick>>(due);
+            foreach (var file in Directory.GetFiles(_rootDir, "*.reminder.json"))
+            {
+                var dto = JsonSerializer.Deserialize<ReminderFileDto>(File.ReadAllText(file));
+                if (dto is null) continue;
+                if (actorPrefix is not null && !dto.ActorName.StartsWith(actorPrefix, StringComparison.Ordinal)) continue;
+                if (dto.NextDueAt > now) continue;
+
+                long nextSeq = dto.TickSeq + 1;
+                due.Add(new DueReminderTick(dto.ActorName, dto.Key, dto.ReminderName, dto.CorrelationId, nextSeq, dto.ScheduleId));
+                if (dto.PeriodMs is { } pms and > 0)
+                {
+                    var updated = dto with { TickSeq = nextSeq, NextDueAt = now + TimeSpan.FromMilliseconds(pms) };
+                    var tmp = $"{file}.{Guid.NewGuid():N}.tmp";
+                    File.WriteAllText(tmp, JsonSerializer.Serialize(updated));
+                    File.Move(tmp, file, overwrite: true);
+                }
+                else
+                {
+                    File.Delete(file);
+                }
+            }
+        }
+        return Task.FromResult<IReadOnlyList<DueReminderTick>>(due);
+    }
+
+    public Task<IReadOnlyList<ScheduledReminderInfo>> ListActiveAsync(string? actorPrefix = null, CancellationToken ct = default)
+    {
+        var list = new List<ScheduledReminderInfo>();
+        lock (_lock)
+        {
+            if (!Directory.Exists(_rootDir)) return Task.FromResult<IReadOnlyList<ScheduledReminderInfo>>(list);
+            foreach (var file in Directory.EnumerateFiles(_rootDir, "*.reminder.json"))
+            {
+                var dto = JsonSerializer.Deserialize<ReminderFileDto>(File.ReadAllText(file));
+                if (dto is null) continue;
+                if (actorPrefix is not null && !dto.ActorName.StartsWith(actorPrefix, StringComparison.Ordinal)) continue;
+                list.Add(new ScheduledReminderInfo(
+                    dto.ActorName, dto.Key, dto.ReminderName, dto.CorrelationId,
+                    dto.NextDueAt, dto.PeriodMs is { } pms ? TimeSpan.FromMilliseconds(pms) : null, dto.TickSeq));
+            }
+        }
+        return Task.FromResult<IReadOnlyList<ScheduledReminderInfo>>(list.OrderBy(x => x.NextDueAt).ToList());
+    }
+
+    public Task StartWakeupListenerAsync(Action<DateTimeOffset?> onEarlierDue, CancellationToken ct = default)
+    {
+        lock (_lock) _wakeupListeners.Add(onEarlierDue);
+        if (ct.CanBeCanceled)
+            ct.Register(() => { lock (_lock) _wakeupListeners.Remove(onEarlierDue); });
+        return Task.CompletedTask;
+    }
+}
+
+/// <summary>
+/// Event-driven, exact-deadline durable reminder dispatcher (ZERO fixed-interval busy polling!).
+/// Sleeps on a single `TimeProvider` `ITimer` until `PeekNextDueAsync()` — or indefinitely if no
+/// reminders exist — waking immediately on `StartWakeupListenerAsync` (e.g., Postgres `LISTEN/NOTIFY`
+/// or local `ScheduleAsync`) plus an optional low-frequency safety reconcile for distributed stores.
+/// </summary>
+public sealed class ReminderScheduler : IAsyncDisposable
+{
+    private readonly IReminderStore _store;
+    private readonly Func<DueReminderTick, CancellationToken, Task> _onDue;
+    private readonly TimeProvider _time;
+    private readonly SemaphoreSlim _signal = new(0, 1);
+    private readonly ITimer _wakeTimer;
+    private readonly CancellationTokenSource _cts = new();
+    private readonly Task _loopTask;
+    private long _cycleCount;
+    private int _disposed;
+
+    public long CycleCount => Interlocked.Read(ref _cycleCount);
+
+    public ReminderScheduler(
+        IReminderStore store,
+        Func<DueReminderTick, CancellationToken, Task> onDue,
+        TimeProvider? timeProvider = null)
+    {
+        _store = store;
+        _onDue = onDue;
+        _time = timeProvider ?? TimeProvider.System;
+        _wakeTimer = _time.CreateTimer(_ => SignalWakeup(), null, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+        _loopTask = Task.Run(RunLoopAsync);
+    }
+
+    public void SignalWakeup()
+    {
+        if (Volatile.Read(ref _disposed) != 0) return;
+        try
+        {
+            if (_signal.CurrentCount == 0)
+                _signal.Release();
+        }
+        catch (ObjectDisposedException) { }
+        catch (SemaphoreFullException) { }
+    }
+
+    private async Task RunLoopAsync()
+    {
+        var token = _cts.Token;
+        try
+        {
+            await _store.StartWakeupListenerAsync(_ => SignalWakeup(), token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) { return; }
+        catch { /* safety reconcile still runs if listener fails transiently */ }
+
+        while (!token.IsCancellationRequested)
+        {
+            try
+            {
+                Interlocked.Increment(ref _cycleCount);
+                var due = await _store.ClaimDueAsync(ct: token).ConfigureAwait(false);
+                foreach (var tick in due)
+                {
+                    if (token.IsCancellationRequested) break;
+                    try { await _onDue(tick, token).ConfigureAwait(false); }
+                    catch (OperationCanceledException) { break; }
+                    catch { /* individual tick errors don't kill scheduler */ }
+                }
+
+                var nextDue = await _store.PeekNextDueAsync(ct: token).ConfigureAwait(false);
+                var safety = _store.SafetyReconcileInterval;
+                TimeSpan sleep = Timeout.InfiniteTimeSpan;
+
+                if (nextDue is { } nd)
+                {
+                    var delta = nd - _time.GetUtcNow();
+                    if (delta <= TimeSpan.Zero)
+                    {
+                        if (due.Count > 0) continue; // full batch claimed; drain remaining due rows immediately
+                        // Clock-skew guard: ClaimDueAsync returned 0 rows (DB clock behind pod clock) — avoid tight spin!
+                        sleep = TimeSpan.FromMilliseconds(25);
+                    }
+                    else
+                    {
+                        sleep = delta;
+                    }
+                }
+                if (safety != Timeout.InfiniteTimeSpan && safety > TimeSpan.Zero)
+                {
+                    if (sleep == Timeout.InfiniteTimeSpan || safety < sleep)
+                        sleep = safety;
+                }
+                if (sleep != Timeout.InfiniteTimeSpan && sleep > TimeSpan.FromDays(24))
+                    sleep = TimeSpan.FromDays(24);
+
+                _wakeTimer.Change(sleep, Timeout.InfiniteTimeSpan);
+                await _signal.WaitAsync(token).ConfigureAwait(false);
+                _wakeTimer.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+            }
+            catch (OperationCanceledException) { break; }
+            catch
+            {
+                // Transient DB error: back off briefly then retry
+                try
+                {
+                    _wakeTimer.Change(TimeSpan.FromSeconds(2), Timeout.InfiniteTimeSpan);
+                    await _signal.WaitAsync(token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) { break; }
+            }
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        try { await _wakeTimer.DisposeAsync().ConfigureAwait(false); } catch { }
+        try { _cts.Cancel(); } catch { }
+        try { await _loopTask.ConfigureAwait(false); } catch { }
+        _signal.Dispose();
+        _cts.Dispose();
     }
 }

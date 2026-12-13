@@ -68,10 +68,12 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
     public JsonlReplayRecorder? ReplayRecorder { get; }
     public ShadowEvaluationRunner? ShadowRunner { get; }
     public CorrelationBudgetTracker Budgets { get; private set; }
-    public IReminderStore Reminders { get; set; } = new InMemoryReminderStore();
-    private readonly ConcurrentDictionary<string, CancellationTokenSource> _activeTimers = new(StringComparer.Ordinal);
-    private readonly CancellationTokenSource _engineCts = new();
-    private int _reminderPollerStarted;
+    public TimeProvider TimeProvider { get; }
+    public ActorTimerScheduler Timers { get; }
+    public IReminderStore Reminders { get; }
+    public ReminderScheduler? ReminderDispatcher { get; private set; }
+    private readonly bool _ownsReminderStore;
+    private readonly object _reminderSchedulerLock = new();
     /// <summary>
     /// Optional multi-pod distributed budget ledger (`specs/tla/DistributedBudget.tla`) for cross-replica
     /// atomic cost reservation and post-turn reconciliation.
@@ -106,13 +108,16 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
         IHumanApprovalHandler approvalHandler,
         IOrgExternDispatcher? externDispatcher = null,
         TokenCredential? credential = null,
-        IActorStateStore? actorStateStore = null)
+        IActorStateStore? actorStateStore = null,
+        IReminderStore? reminderStore = null,
+        TimeProvider? timeProvider = null)
     {
         bundle.VerifyIntegrity(proofPolicy);
         _bundle = bundle;
         _spec = bundle.Spec;
         _proofPolicy = proofPolicy;
         _config = config;
+        TimeProvider = timeProvider ?? TimeProvider.System;
         _tools = toolAdapters.ToDictionary(t => t.ToolName, StringComparer.Ordinal);
         foreach (var declTool in DeclarativeToolFactory.CreateFromBindings(config))
             _tools.TryAdd(declTool.ToolName, declTool);
@@ -140,6 +145,9 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
         Memory = new ScopedMemoryBroker(_spec, config.MemoryBindings, config.BaseDirectory, embedder);
         Threads = AgentThreadStoreFactory.Create(config.ThreadBinding, config.BaseDirectory);
         ActorStore = actorStateStore ?? ActorStateStoreFactory.Create(config.ActorBinding, config.BaseDirectory);
+        _ownsReminderStore = reminderStore is null;
+        Reminders = reminderStore ?? ReminderStoreFactory.Create(config.ActorBinding, config.BaseDirectory, TimeProvider);
+        Timers = new ActorTimerScheduler(DispatchTimerFireAsync, TimeProvider);
         if (!string.IsNullOrWhiteSpace(config.TelemetryBinding?.ReplayLogPath))
         {
             var rel = config.TelemetryBinding.ReplayLogPath!;
@@ -171,10 +179,16 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
                 byKey[entry.Key] = entry.State;
         }
         if (_spec.Actors.Any(a => a.Handlers.Any(h => string.Equals(h.HandlerKind, "reminder", StringComparison.Ordinal))))
-            EnsureReminderPollerStarted();
+            StartReminderScheduler();
     }
 
-    public void StartReminderPoller() => EnsureReminderPollerStarted();
+    public void StartReminderScheduler()
+    {
+        lock (_reminderSchedulerLock)
+        {
+            ReminderDispatcher ??= new ReminderScheduler(Reminders, DispatchReminderTickAsync, TimeProvider);
+        }
+    }
 
     /// <summary>
     /// Replays any uncommitted post-commit outbox items persisted before a process crash,
@@ -211,13 +225,19 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
-        try { _engineCts.Cancel(); } catch { }
-        foreach (var (_, tcts) in _activeTimers)
+        await Timers.DisposeAsync().ConfigureAwait(false);
+        ReminderScheduler? remDisp;
+        lock (_reminderSchedulerLock)
         {
-            try { tcts.Cancel(); tcts.Dispose(); } catch { }
+            remDisp = ReminderDispatcher;
+            ReminderDispatcher = null;
         }
-        _activeTimers.Clear();
-        _engineCts.Dispose();
+        if (remDisp is not null)
+            await remDisp.DisposeAsync().ConfigureAwait(false);
+        if (_ownsReminderStore && Reminders is IDisposable dispRem)
+        {
+            try { dispRem.Dispose(); } catch { }
+        }
         await _copilotHost.DisposeAsync().ConfigureAwait(false);
         foreach (var tool in _tools.Values)
             if (tool is IDisposable d) d.Dispose();
@@ -855,101 +875,54 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
     {
         var due = await Reminders.ClaimDueAsync(ct: ct).ConfigureAwait(false);
         foreach (var tick in due)
-        {
-            var payload = new Dictionary<string, object?>(StringComparer.Ordinal);
-            if (_actors.TryGetValue(tick.ActorName, out var decl) && decl.KeyBy is not null)
-                payload[decl.KeyBy.Name] = tick.Key;
-            var schedTag = string.IsNullOrEmpty(tick.ScheduleId) ? "" : $"{tick.ScheduleId}_";
-            var envId = $"rem_{tick.ActorName}_{tick.Key}_{tick.ReminderName}_{schedTag}{tick.TickSeq}";
-            await SubmitExternalAsync(
-                tick.CorrelationId,
-                OrgStepKernel.ReminderSender,
-                tick.ActorName,
-                OrgStepKernel.ReminderMsgType(tick.ReminderName),
-                payload,
-                envId,
-                ct).ConfigureAwait(false);
-        }
+            await DispatchReminderTickAsync(tick, ct).ConfigureAwait(false);
         return due.Count;
     }
 
-    private void EnsureReminderPollerStarted()
+    private Task DispatchReminderTickAsync(DueReminderTick tick, CancellationToken ct)
     {
-        if (Interlocked.Exchange(ref _reminderPollerStarted, 1) != 0) return;
-        var token = _engineCts.Token;
-        _ = Task.Run(async () =>
-        {
-            while (!token.IsCancellationRequested)
-            {
-                try
-                {
-                    await Task.Delay(TimeSpan.FromMilliseconds(200), token).ConfigureAwait(false);
-                    await PollDueRemindersAsync(token).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException) { break; }
-                catch { /* retry next tick */ }
-            }
-        }, token);
+        var payload = new Dictionary<string, object?>(StringComparer.Ordinal);
+        if (_actors.TryGetValue(tick.ActorName, out var decl) && decl.KeyBy is not null)
+            payload[decl.KeyBy.Name] = tick.Key;
+        var schedTag = string.IsNullOrEmpty(tick.ScheduleId) ? "" : $"{tick.ScheduleId}_";
+        var envId = $"rem_{tick.ActorName}_{tick.Key}_{tick.ReminderName}_{schedTag}{tick.TickSeq}";
+        return SubmitExternalAsync(
+            tick.CorrelationId,
+            OrgStepKernel.ReminderSender,
+            tick.ActorName,
+            OrgStepKernel.ReminderMsgType(tick.ReminderName),
+            payload,
+            envId,
+            ct);
+    }
+
+    private Task DispatchTimerFireAsync(ScheduledTimerFire fire, CancellationToken ct)
+    {
+        var payload = new Dictionary<string, object?>(StringComparer.Ordinal);
+        if (_actors.TryGetValue(fire.ActorName, out var decl) && decl.KeyBy is not null)
+            payload[decl.KeyBy.Name] = fire.Key;
+        var envId = $"tmr_{fire.ActorName}_{fire.Key}_{fire.TimerName}_{fire.ScheduleId}_{fire.TickSeq}";
+        return SubmitExternalAsync(
+            fire.CorrelationId,
+            OrgStepKernel.TimerSender,
+            fire.ActorName,
+            OrgStepKernel.TimerMsgType(fire.TimerName),
+            payload,
+            envId,
+            ct);
     }
 
     private void ScheduleInMemoryTimer(ActorDecl actor, string key, string corrId, ScheduleTimerOutbox st)
-    {
-        var timerKey = $"{actor.Name}::{key}::{st.TimerName}";
-        CancelInMemoryTimer(actor.Name, key, st.TimerName);
-        var linked = CancellationTokenSource.CreateLinkedTokenSource(_engineCts.Token);
-        _activeTimers[timerKey] = linked;
-        var after = DurationParser.Parse(st.AfterDuration);
-        TimeSpan? every = st.EveryDuration is not null ? DurationParser.Parse(st.EveryDuration) : null;
-        var token = linked.Token;
-
-        _ = Task.Run(async () =>
-        {
-            long seq = 0;
-            try
-            {
-                await Task.Delay(after, token).ConfigureAwait(false);
-                while (!token.IsCancellationRequested)
-                {
-                    seq++;
-                    var payload = new Dictionary<string, object?>(StringComparer.Ordinal);
-                    if (actor.KeyBy is not null) payload[actor.KeyBy.Name] = key;
-                    var envId = $"tmr_{actor.Name}_{key}_{st.TimerName}_{seq}_{Guid.NewGuid():N}"[..32];
-                    try
-                    {
-                        await SubmitExternalAsync(
-                            corrId,
-                            OrgStepKernel.TimerSender,
-                            actor.Name,
-                            OrgStepKernel.TimerMsgType(st.TimerName),
-                            payload,
-                            envId,
-                            token).ConfigureAwait(false);
-                    }
-                    catch (OperationCanceledException) { break; }
-                    catch { }
-
-                    if (every is null || every <= TimeSpan.Zero) break;
-                    await Task.Delay(every.Value, token).ConfigureAwait(false);
-                }
-            }
-            catch (OperationCanceledException) { }
-            finally
-            {
-                if (_activeTimers.TryGetValue(timerKey, out var cur) && ReferenceEquals(cur, linked))
-                    _activeTimers.TryRemove(timerKey, out _);
-                linked.Dispose();
-            }
-        }, token);
-    }
+        => Timers.Schedule(
+            actor.Name,
+            key,
+            st.TimerName,
+            corrId,
+            DurationParser.Parse(st.AfterDuration),
+            st.EveryDuration is not null ? DurationParser.Parse(st.EveryDuration) : null);
 
     private void CancelInMemoryTimer(string actorName, string key, string timerName)
-    {
-        var timerKey = $"{actorName}::{key}::{timerName}";
-        if (_activeTimers.TryRemove(timerKey, out var old))
-        {
-            try { old.Cancel(); } catch { }
-        }
-    }
+        => Timers.Cancel(actorName, key, timerName);
 
     /// <summary>
     /// Sweeps stale pending outboxes left behind by a crashed/SIGKILLed pod in a distributed cluster,
@@ -1164,7 +1137,8 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
                         DurationParser.Parse(sr.AfterDuration),
                         sr.EveryDuration is not null ? DurationParser.Parse(sr.EveryDuration) : null,
                         ct).ConfigureAwait(false);
-                    EnsureReminderPollerStarted();
+                    StartReminderScheduler();
+                    ReminderDispatcher?.SignalWakeup();
                     RecordFlight(corrId, $"{actor.Name}[{key}]", "REMINDER_SCHEDULED",
                         $"{sr.ReminderName} after {sr.AfterDuration}{(sr.EveryDuration is not null ? $" every {sr.EveryDuration}" : "")}");
                     break;

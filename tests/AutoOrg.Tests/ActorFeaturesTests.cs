@@ -550,4 +550,240 @@ public sealed class ActorFeaturesTests
             try { Directory.Delete(tmpDir, recursive: true); } catch { }
         }
     }
+
+    private sealed class ManualTimeProvider : TimeProvider
+    {
+        private sealed class ManualTimer : ITimer
+        {
+            private readonly ManualTimeProvider _owner;
+            private readonly TimerCallback _callback;
+            private readonly object? _state;
+            public long? FireAtTicks;
+            public long? PeriodTicks;
+            public bool Disposed;
+
+            public ManualTimer(ManualTimeProvider owner, TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+            {
+                _owner = owner;
+                _callback = callback;
+                _state = state;
+                Change(dueTime, period);
+            }
+
+            public bool Change(TimeSpan dueTime, TimeSpan period)
+            {
+                lock (_owner._lock)
+                {
+                    if (Disposed) return false;
+                    FireAtTicks = dueTime == Timeout.InfiniteTimeSpan ? null : _owner._utcNow.UtcTicks + Math.Max(0, dueTime.Ticks);
+                    PeriodTicks = period == Timeout.InfiniteTimeSpan || period <= TimeSpan.Zero ? null : period.Ticks;
+                    return true;
+                }
+            }
+
+            public void Fire() => _callback(_state);
+            public void Dispose() { lock (_owner._lock) { Disposed = true; FireAtTicks = null; } }
+            public ValueTask DisposeAsync() { Dispose(); return ValueTask.CompletedTask; }
+        }
+
+        private readonly object _lock = new();
+        private DateTimeOffset _utcNow = new(2026, 12, 13, 0, 0, 0, TimeSpan.Zero);
+        private readonly List<ManualTimer> _timers = [];
+
+        public override DateTimeOffset GetUtcNow() { lock (_lock) return _utcNow; }
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            var t = new ManualTimer(this, callback, state, dueTime, period);
+            lock (_lock) _timers.Add(t);
+            return t;
+        }
+
+        public void Advance(TimeSpan delta)
+        {
+            List<ManualTimer> ready = [];
+            lock (_lock)
+            {
+                _utcNow += delta;
+                long now = _utcNow.UtcTicks;
+                foreach (var t in _timers)
+                {
+                    if (!t.Disposed && t.FireAtTicks is { } due && due <= now)
+                    {
+                        ready.Add(t);
+                        t.FireAtTicks = t.PeriodTicks is { } p ? now + p : null;
+                    }
+                }
+            }
+            foreach (var t in ready) t.Fire();
+        }
+    }
+
+    [Fact]
+    public async Task MinHeapTimers_And_ZeroPollReminderScheduler_WorkWithVirtualTime_And_SurviveJsonDirRestart()
+    {
+        // 1. Virtual TimeProvider test: 24h reminder + 4h repeating timer advance instantaneously with ZERO busy polling!
+        const string longHorizonSpec = """
+            org LongHorizonOrg version "1.0.0" {
+              msg Arm(id: Id)
+              msg ArmEarly(id: Id)
+              msg Disarm(id: Id)
+              actor Watch keyed_by(id: Id) {
+                state {
+                  pings: Int = 0
+                  breaches: Int = 0
+                }
+                on a: Arm from Gateway {
+                  schedule_timer heartbeat after 4h every 4h
+                  schedule_reminder sla_24h after 24h
+                }
+                on ae: ArmEarly from Gateway {
+                  schedule_reminder sla_24h after 1h
+                }
+                on timer heartbeat {
+                  pings = pings + 1
+                }
+                on reminder sla_24h {
+                  breaches = breaches + 1
+                }
+                on d: Disarm from Gateway {
+                  cancel_timer heartbeat
+                  cancel_reminder sla_24h
+                }
+              }
+              verify V {
+                bounds { Id: {"H1"} MaxMailboxes: {4} MaxAgentSteps: {0} }
+                world_emit Gateway : Arm -> Watch
+                invariant NonNeg: always forall w in Watch: w.pings >= 0 && w.breaches >= 0
+              }
+            }
+            """;
+
+        var spec = AorgParser.Parse(longHorizonSpec);
+        var rep = OrgModelChecker.Verify(spec, spec.Verifications[0]);
+        Assert.True(rep.Passed);
+        var bundle = OrgBundle.Build(spec, longHorizonSpec, new ProofAttestation("dev_bfs", true, rep.ExploredStates, rep.TransitionsExplored, ["NonNeg"], "test"));
+
+        var fakeTime = new ManualTimeProvider();
+        var cfg = new FoundryRuntimeConfig("", new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>());
+        await using (var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, cfg, [], new AutoApproveHumanHandler(), timeProvider: fakeTime))
+        {
+            await engine.SubmitExternalAsync("H1", "Gateway", "Watch", "Arm", new Dictionary<string, object?> { ["id"] = "H1" }, "e-arm");
+            Assert.Equal(1, engine.Timers.ActiveCount);
+
+            // Advance 4h -> heartbeat fires once; 24h reminder has NOT fired yet
+            await Task.Delay(30); // let ReminderScheduler sleep on 24h timer
+            fakeTime.Advance(TimeSpan.FromHours(4));
+            await WaitUntilAsync(() => Convert.ToInt32(engine.GetActorState("Watch", "H1")!["pings"]) == 1);
+            Assert.Equal(0, Convert.ToInt32(engine.GetActorState("Watch", "H1")!["breaches"]));
+
+            // Advance another 4h -> heartbeat fires twice (drift-free repeating!)
+            fakeTime.Advance(TimeSpan.FromHours(4));
+            await WaitUntilAsync(() => Convert.ToInt32(engine.GetActorState("Watch", "H1")!["pings"]) == 2);
+
+            // Schedule an earlier 1h reminder on H2 while scheduler is sleeping for remaining 16h -> wakeup re-arms!
+            await engine.SubmitExternalAsync("H2", "Gateway", "Watch", "ArmEarly", new Dictionary<string, object?> { ["id"] = "H2" }, "e-arm2");
+            await Task.Delay(30);
+            fakeTime.Advance(TimeSpan.FromHours(1));
+            await WaitUntilAsync(() => Convert.ToInt32(engine.GetActorState("Watch", "H2")!["breaches"]) == 1);
+
+            // Advance remaining 15h -> H1's 24h reminder fires!
+            fakeTime.Advance(TimeSpan.FromHours(15));
+            await WaitUntilAsync(() => Convert.ToInt32(engine.GetActorState("Watch", "H1")!["breaches"]) == 1);
+
+            // Proves ZERO fixed-interval busy polling: fewer than 10 total wake cycles across 24 virtual hours!
+            Assert.True(engine.ReminderDispatcher!.CycleCount <= 10, $"Expected <= 10 reminder cycles, got {engine.ReminderDispatcher.CycleCount}");
+
+            // Cancel timer -> ActiveCount drops to 0 cleanly
+            await engine.SubmitExternalAsync("H1", "Gateway", "Watch", "Disarm", new Dictionary<string, object?> { ["id"] = "H1" }, "e-disarm");
+            Assert.Equal(0, engine.Timers.ActiveCount);
+        }
+
+        // 2. JsonDirReminderStore E2E crash/restart durability: schedule on engine #1, dispose BEFORE due, boot engine #2 -> auto-fires!
+        var tmpDir = Path.Combine(Path.GetTempPath(), $"aorg-jdir-rem-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmpDir);
+        try
+        {
+            const string shortRemSpec = """
+                org RestartRemOrg version "1.0.0" {
+                  msg Start(id: Id)
+                  actor Watch keyed_by(id: Id) {
+                    state { fired: Int = 0 }
+                    on s: Start from Gateway { schedule_reminder wake after 180ms }
+                    on reminder wake { fired = fired + 1 }
+                  }
+                  verify V {
+                    bounds { Id: {"R1"} MaxMailboxes: {3} MaxAgentSteps: {0} }
+                    world_emit Gateway : Start -> Watch
+                    invariant NonNeg: always forall w in Watch: w.fired >= 0
+                  }
+                }
+                """;
+            var s2 = AorgParser.Parse(shortRemSpec);
+            var r2 = OrgModelChecker.Verify(s2, s2.Verifications[0]);
+            var b2 = OrgBundle.Build(s2, shortRemSpec, new ProofAttestation("dev_bfs", true, r2.ExploredStates, r2.TransitionsExplored, ["NonNeg"], "test"));
+            var dirCfg = new FoundryRuntimeConfig(
+                "", new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>(),
+                BaseDirectory: tmpDir,
+                ActorBinding: new ActorStoreBindingEntry("json_dir", "actors"));
+
+            // Engine #1 schedules reminder and immediately shuts down BEFORE 180ms elapses!
+            await using (var eng1 = new OrgFabricEngine(b2, ProofPolicy.DevBfs, dirCfg, [], new AutoApproveHumanHandler()))
+            {
+                await eng1.SubmitExternalAsync("R1", "Gateway", "Watch", "Start", new Dictionary<string, object?> { ["id"] = "R1" }, "e-r1");
+                Assert.Single(await eng1.Reminders.ListActiveAsync());
+            }
+
+            // Engine #2 boots fresh from disk — must pick up the persisted JsonDirReminderStore row and auto-fire!
+            await using (var eng2 = new OrgFabricEngine(b2, ProofPolicy.DevBfs, dirCfg, [], new AutoApproveHumanHandler()))
+            {
+                await WaitUntilAsync(() =>
+                {
+                    var st = eng2.GetActorState("Watch", "R1");
+                    return st is not null && Convert.ToInt32(st["fired"]) == 1;
+                }, timeoutMs: 4000);
+                Assert.Empty(await eng2.Reminders.ListActiveAsync());
+            }
+
+            // 3. JsonDirReminderStore filename collision regression: org-a::Watch/K:1 vs org-a__Watch/K_1 stay isolated!
+            var jStore = new JsonDirReminderStore(Path.Combine(tmpDir, "coll-rem"));
+            await jStore.ScheduleAsync("org-a::Watch", "K:1", "r1", "C1", TimeSpan.FromMinutes(1));
+            await jStore.ScheduleAsync("org-a__Watch", "K_1", "r1", "C2", TimeSpan.FromMinutes(1));
+            Assert.Equal(2, (await jStore.ListActiveAsync()).Count);
+
+            // 4. Clock-skew guard regression: PeekNextDueAsync < UtcNow while ClaimDueAsync returns 0 must NOT tight-spin!
+            var skewedStore = new SkewedReminderStore();
+            await using (var sched = new ReminderScheduler(skewedStore, (_, _) => Task.CompletedTask))
+            {
+                await Task.Delay(120);
+                // With 25ms backoff, 120ms yields <= 10 cycles (without the guard it would spin >10,000 cycles!)
+                Assert.True(sched.CycleCount <= 15, $"Clock-skew spin detected: {sched.CycleCount} cycles in 120ms!");
+            }
+        }
+        finally
+        {
+            try { Directory.Delete(tmpDir, recursive: true); } catch { }
+        }
+    }
+
+    private sealed class SkewedReminderStore : IReminderStore
+    {
+        public TimeSpan SafetyReconcileInterval => Timeout.InfiniteTimeSpan;
+        public Task ScheduleAsync(string a, string k, string r, string c, TimeSpan after, TimeSpan? every = null, CancellationToken ct = default) => Task.CompletedTask;
+        public Task CancelAsync(string a, string k, string r, CancellationToken ct = default) => Task.CompletedTask;
+        public Task<DateTimeOffset?> PeekNextDueAsync(string? actorPrefix = null, CancellationToken ct = default) => Task.FromResult<DateTimeOffset?>(DateTimeOffset.UtcNow.AddSeconds(-1));
+        public Task<IReadOnlyList<DueReminderTick>> ClaimDueAsync(string? actorPrefix = null, CancellationToken ct = default) => Task.FromResult<IReadOnlyList<DueReminderTick>>([]);
+        public Task<IReadOnlyList<ScheduledReminderInfo>> ListActiveAsync(string? actorPrefix = null, CancellationToken ct = default) => Task.FromResult<IReadOnlyList<ScheduledReminderInfo>>([]);
+    }
+
+    private static async Task WaitUntilAsync(Func<bool> predicate, int timeoutMs = 3000)
+    {
+        var deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
+        while (DateTime.UtcNow < deadline)
+        {
+            if (predicate()) return;
+            await Task.Delay(25);
+        }
+        Assert.True(predicate(), $"Condition was not met within {timeoutMs}ms.");
+    }
 }

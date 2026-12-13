@@ -16,6 +16,7 @@ from typing import Any, Callable
 _MEMORY_REGISTRY: dict[str, Callable[..., Any]] = {}
 _ACTOR_REGISTRY: dict[str, Callable[..., Any]] = {}
 _THREAD_REGISTRY: dict[str, Callable[..., Any]] = {}
+_REMINDER_REGISTRY: dict[str, Callable[..., Any]] = {}
 _ENTRY_POINTS_LOADED = False
 
 
@@ -32,6 +33,11 @@ def register_actor_store(name: str, factory: Callable[..., Any]) -> None:
 def register_thread_store(name: str, factory: Callable[..., Any]) -> None:
     """Register a custom thread store factory: `(cfg, base_dir, ttl_hours) -> ThreadStore`."""
     _THREAD_REGISTRY[name.strip().lower()] = factory
+
+
+def register_reminder_store(name: str, factory: Callable[..., Any]) -> None:
+    """Register a custom reminder store factory: `(cfg, base_dir) -> ReminderStore`."""
+    _REMINDER_REGISTRY[name.strip().lower()] = factory
 
 
 def _ensure_entry_points_loaded() -> None:
@@ -119,11 +125,30 @@ def resolve_thread_store(backend_name: str, cfg: dict[str, Any], base_dir: Path,
     return None
 
 
+def resolve_reminder_store(backend_name: str, cfg: dict[str, Any], base_dir: Path) -> Any | None:
+    _ensure_entry_points_loaded()
+    key = backend_name.strip().lower()
+    if key in _REMINDER_REGISTRY:
+        return _REMINDER_REGISTRY[key](cfg, base_dir)
+    if key == "postgres":
+        from .postgres import PostgresReminderStore
+        return PostgresReminderStore(str(cfg["connection_string"]))
+    if key == "azure_table":
+        from .azure_storage import AzureTableReminderStore
+        return AzureTableReminderStore(str(cfg["connection_string"]), str(cfg.get("reminders_table", "AutoOrgReminders")))
+    if key == "cosmos":
+        from .cosmos import CosmosReminderStore
+        return CosmosReminderStore(cfg)
+    return None
+
+
 __all__ = [
     "register_actor_store",
     "register_memory_backend",
+    "register_reminder_store",
     "register_thread_store",
     "resolve_actor_store",
     "resolve_memory_backend",
+    "resolve_reminder_store",
     "resolve_thread_store",
 ]

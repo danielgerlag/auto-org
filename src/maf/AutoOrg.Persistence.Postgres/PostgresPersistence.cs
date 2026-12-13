@@ -27,11 +27,26 @@ public static class PostgresPersistence
         ActorStateStoreFactory.Register("postgres", (binding, _) =>
             new PostgresActorStateStore(RequireConn(binding.Options, "actors.postgres")));
 
+        ReminderStoreFactory.Register("postgres", (binding, _) =>
+            new PostgresReminderStore(RequireConn(binding.Options, "reminders.postgres")));
+
         AgentThreadStoreFactory.Register("postgres", (binding, _) =>
         {
             var ttl = binding.TtlHours is { } h ? TimeSpan.FromHours(h) : (TimeSpan?)null;
             return new PostgresAgentThreadStore(RequireConn(binding.Options, "threads.postgres"), ttl);
         });
+    }
+
+    internal static void ExecuteSchemaDdl(string connStr, string ddl)
+    {
+        using var conn = new NpgsqlConnection(connStr);
+        conn.Open();
+        using var tx = conn.BeginTransaction();
+        using (var lockCmd = new NpgsqlCommand("SELECT pg_advisory_xact_lock(hashtext('autoorg:schema_ddl'))", conn, tx))
+            lockCmd.ExecuteNonQuery();
+        using (var cmd = new NpgsqlCommand(ddl, conn, tx))
+            cmd.ExecuteNonQuery();
+        tx.Commit();
     }
 
     private static string RequireConn(IReadOnlyDictionary<string, string>? options, string ctx)
@@ -607,10 +622,7 @@ public sealed class PostgresActorStateStore : IActorStateStore
     public PostgresActorStateStore(string connectionString)
     {
         _connStr = connectionString;
-        using var conn = new NpgsqlConnection(_connStr);
-        conn.Open();
-        using var cmd = conn.CreateCommand();
-        cmd.CommandText = """
+        PostgresPersistence.ExecuteSchemaDdl(_connStr, """
             CREATE TABLE IF NOT EXISTS autoorg_actors (
                 actor_name TEXT NOT NULL,
                 actor_key TEXT NOT NULL,
@@ -618,8 +630,7 @@ public sealed class PostgresActorStateStore : IActorStateStore
                 updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
                 PRIMARY KEY (actor_name, actor_key)
             );
-            """;
-        cmd.ExecuteNonQuery();
+            """);
     }
 
     public async Task<ActorPersistedEntry?> LoadOneAsync(
@@ -1072,19 +1083,24 @@ public sealed class PostgresDistributedBudgetLedger : IDistributedBudgetLedger
 
 /// <summary>
 /// PostgreSQL durable reminder store for `.aorg` `schedule_reminder` / `cancel_reminder` / `on reminder`.
-/// Uses `SELECT ... FOR UPDATE SKIP LOCKED` so horizontally scaled pods fire each due reminder tick once.
+/// Uses `SELECT ... FOR UPDATE SKIP LOCKED` for multi-pod once-only claim, O(1) B-tree `MIN(next_due_at)`
+/// for exact-deadline sleep (0 idle QPS), and `LISTEN/NOTIFY autoorg_reminder_changed` for instant cross-pod wakeup.
 /// </summary>
-public sealed class PostgresReminderStore : IReminderStore
+public sealed class PostgresReminderStore : IReminderStore, IDisposable
 {
+    private const string NotifyChannel = "autoorg_reminder_changed";
     private readonly string _connStr;
+    private readonly object _listenLock = new();
+    private readonly List<Action<DateTimeOffset?>> _wakeupListeners = [];
+    private CancellationTokenSource? _listenCts;
+    private bool _listenStarted;
+
+    public TimeSpan SafetyReconcileInterval => TimeSpan.FromSeconds(60);
 
     public PostgresReminderStore(string connectionString)
     {
         _connStr = connectionString;
-        using var conn = new NpgsqlConnection(_connStr);
-        conn.Open();
-        using var cmd = conn.CreateCommand();
-        cmd.CommandText = """
+        PostgresPersistence.ExecuteSchemaDdl(_connStr, """
             CREATE TABLE IF NOT EXISTS autoorg_reminders (
                 actor_name TEXT NOT NULL,
                 actor_key TEXT NOT NULL,
@@ -1098,8 +1114,7 @@ public sealed class PostgresReminderStore : IReminderStore
             );
             ALTER TABLE autoorg_reminders ADD COLUMN IF NOT EXISTS schedule_id TEXT NOT NULL DEFAULT '';
             CREATE INDEX IF NOT EXISTS idx_autoorg_reminders_due ON autoorg_reminders (next_due_at);
-            """;
-        cmd.ExecuteNonQuery();
+            """);
     }
 
     public async Task ScheduleAsync(
@@ -1114,7 +1129,9 @@ public sealed class PostgresReminderStore : IReminderStore
         var schedId = Guid.NewGuid().ToString("N")[..8];
         await using var conn = new NpgsqlConnection(_connStr);
         await conn.OpenAsync(ct).ConfigureAwait(false);
-        await using var cmd = new NpgsqlCommand("""
+        await using var tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+
+        await using (var cmd = new NpgsqlCommand("""
             INSERT INTO autoorg_reminders (actor_name, actor_key, reminder_name, correlation_id, schedule_id, next_due_at, period_ms, tick_seq)
             VALUES (@a, @k, @r, @c, @sid, NOW() + (@afterMs * INTERVAL '1 millisecond'), @periodMs, 0)
             ON CONFLICT (actor_name, actor_key, reminder_name) DO UPDATE SET
@@ -1123,15 +1140,26 @@ public sealed class PostgresReminderStore : IReminderStore
                 next_due_at = EXCLUDED.next_due_at,
                 period_ms = EXCLUDED.period_ms,
                 tick_seq = 0
-            """, conn);
-        cmd.Parameters.AddWithValue("a", actorName);
-        cmd.Parameters.AddWithValue("k", key);
-        cmd.Parameters.AddWithValue("r", reminderName);
-        cmd.Parameters.AddWithValue("c", correlationId);
-        cmd.Parameters.AddWithValue("sid", schedId);
-        cmd.Parameters.AddWithValue("afterMs", Math.Max(0.0, after.TotalMilliseconds));
-        cmd.Parameters.AddWithValue("periodMs", every is { } ev && ev > TimeSpan.Zero ? (object)(long)ev.TotalMilliseconds : DBNull.Value);
-        await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            """, conn, tx))
+        {
+            cmd.Parameters.AddWithValue("a", actorName);
+            cmd.Parameters.AddWithValue("k", key);
+            cmd.Parameters.AddWithValue("r", reminderName);
+            cmd.Parameters.AddWithValue("c", correlationId);
+            cmd.Parameters.AddWithValue("sid", schedId);
+            cmd.Parameters.AddWithValue("afterMs", Math.Max(0.0, after.TotalMilliseconds));
+            cmd.Parameters.AddWithValue("periodMs", every is { } ev && ev > TimeSpan.Zero ? (object)(long)ev.TotalMilliseconds : DBNull.Value);
+            await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        }
+
+        await using (var nCmd = new NpgsqlCommand("SELECT pg_notify(@ch, @payload)", conn, tx))
+        {
+            nCmd.Parameters.AddWithValue("ch", NotifyChannel);
+            nCmd.Parameters.AddWithValue("payload", actorName);
+            await nCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        }
+
+        await tx.CommitAsync(ct).ConfigureAwait(false);
     }
 
     public async Task CancelAsync(string actorName, string key, string reminderName, CancellationToken ct = default)
@@ -1144,6 +1172,88 @@ public sealed class PostgresReminderStore : IReminderStore
         cmd.Parameters.AddWithValue("k", key);
         cmd.Parameters.AddWithValue("r", reminderName);
         await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+    }
+
+    public async Task<DateTimeOffset?> PeekNextDueAsync(string? actorPrefix = null, CancellationToken ct = default)
+    {
+        await using var conn = new NpgsqlConnection(_connStr);
+        await conn.OpenAsync(ct).ConfigureAwait(false);
+        var sql = actorPrefix is null
+            ? "SELECT MIN(next_due_at) FROM autoorg_reminders"
+            : "SELECT MIN(next_due_at) FROM autoorg_reminders WHERE STARTS_WITH(actor_name, @pfx)";
+        await using var cmd = new NpgsqlCommand(sql, conn);
+        if (actorPrefix is not null) cmd.Parameters.AddWithValue("pfx", actorPrefix);
+        var raw = await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
+        return raw is DateTimeOffset dto ? dto : (raw is DateTime dt ? new DateTimeOffset(DateTime.SpecifyKind(dt, DateTimeKind.Utc)) : null);
+    }
+
+    public Task StartWakeupListenerAsync(Action<DateTimeOffset?> onEarlierDue, CancellationToken ct = default)
+    {
+        bool shouldStart = false;
+        CancellationToken listenToken = default;
+        lock (_listenLock)
+        {
+            _wakeupListeners.Add(onEarlierDue);
+            if (!_listenStarted)
+            {
+                _listenStarted = true;
+                _listenCts = new CancellationTokenSource();
+                listenToken = _listenCts.Token;
+                shouldStart = true;
+            }
+        }
+        if (ct.CanBeCanceled)
+            ct.Register(() => { lock (_listenLock) _wakeupListeners.Remove(onEarlierDue); });
+
+        if (!shouldStart)
+            return Task.CompletedTask;
+
+        void FanOut()
+        {
+            List<Action<DateTimeOffset?>> snap;
+            lock (_listenLock) snap = _wakeupListeners.ToList();
+            foreach (var cb in snap)
+            {
+                try { cb(null); } catch { }
+            }
+        }
+
+        _ = Task.Run(async () =>
+        {
+            while (!listenToken.IsCancellationRequested)
+            {
+                try
+                {
+                    await using var conn = new NpgsqlConnection(_connStr);
+                    await conn.OpenAsync(listenToken).ConfigureAwait(false);
+                    conn.Notification += (_, _) => FanOut();
+                    await using (var listen = new NpgsqlCommand($"LISTEN {NotifyChannel}", conn))
+                        await listen.ExecuteNonQueryAsync(listenToken).ConfigureAwait(false);
+                    // Trigger one wakeup right after (re)subscribing so any notify missed during reconnect is caught
+                    FanOut();
+                    while (!listenToken.IsCancellationRequested)
+                        await conn.WaitAsync(listenToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) { break; }
+                catch
+                {
+                    try { await Task.Delay(TimeSpan.FromSeconds(2), listenToken).ConfigureAwait(false); }
+                    catch (OperationCanceledException) { break; }
+                }
+            }
+        }, listenToken);
+        return Task.CompletedTask;
+    }
+
+    public void Dispose()
+    {
+        lock (_listenLock)
+        {
+            _wakeupListeners.Clear();
+            try { _listenCts?.Cancel(); } catch { }
+            _listenCts?.Dispose();
+            _listenCts = null;
+        }
     }
 
     public async Task<IReadOnlyList<DueReminderTick>> ClaimDueAsync(string? actorPrefix = null, CancellationToken ct = default)
@@ -1165,14 +1275,14 @@ public sealed class PostgresReminderStore : IReminderStore
             : """
               SELECT actor_name, actor_key, reminder_name, correlation_id, schedule_id, period_ms, tick_seq
               FROM autoorg_reminders
-              WHERE next_due_at <= NOW() AND actor_name LIKE @pfx
+              WHERE next_due_at <= NOW() AND STARTS_WITH(actor_name, @pfx)
               ORDER BY next_due_at
               LIMIT 64
               FOR UPDATE SKIP LOCKED
               """;
         await using (var sel = new NpgsqlCommand(sql, conn, tx))
         {
-            if (actorPrefix is not null) sel.Parameters.AddWithValue("pfx", actorPrefix + "%");
+            if (actorPrefix is not null) sel.Parameters.AddWithValue("pfx", actorPrefix);
             await using var r = await sel.ExecuteReaderAsync(ct).ConfigureAwait(false);
             while (await r.ReadAsync(ct).ConfigureAwait(false))
             {
@@ -1226,9 +1336,9 @@ public sealed class PostgresReminderStore : IReminderStore
         await conn.OpenAsync(ct).ConfigureAwait(false);
         var sql = actorPrefix is null
             ? "SELECT actor_name, actor_key, reminder_name, correlation_id, next_due_at, period_ms, tick_seq FROM autoorg_reminders ORDER BY next_due_at"
-            : "SELECT actor_name, actor_key, reminder_name, correlation_id, next_due_at, period_ms, tick_seq FROM autoorg_reminders WHERE actor_name LIKE @pfx ORDER BY next_due_at";
+            : "SELECT actor_name, actor_key, reminder_name, correlation_id, next_due_at, period_ms, tick_seq FROM autoorg_reminders WHERE STARTS_WITH(actor_name, @pfx) ORDER BY next_due_at";
         await using var cmd = new NpgsqlCommand(sql, conn);
-        if (actorPrefix is not null) cmd.Parameters.AddWithValue("pfx", actorPrefix + "%");
+        if (actorPrefix is not null) cmd.Parameters.AddWithValue("pfx", actorPrefix);
         await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
         while (await r.ReadAsync(ct).ConfigureAwait(false))
         {

@@ -549,12 +549,16 @@ public sealed class NamespacedReminderStore(string orgId, IReminderStore inner) 
 {
     private readonly string _prefix = $"{orgId}::";
     private string Prefix(string actorName) => $"{_prefix}{actorName}";
+    public TimeSpan SafetyReconcileInterval => inner.SafetyReconcileInterval;
 
     public Task ScheduleAsync(string actorName, string key, string reminderName, string correlationId, TimeSpan after, TimeSpan? every = null, CancellationToken ct = default)
         => inner.ScheduleAsync(Prefix(actorName), key, reminderName, correlationId, after, every, ct);
 
     public Task CancelAsync(string actorName, string key, string reminderName, CancellationToken ct = default)
         => inner.CancelAsync(Prefix(actorName), key, reminderName, ct);
+
+    public Task<DateTimeOffset?> PeekNextDueAsync(string? actorPrefix = null, CancellationToken ct = default)
+        => inner.PeekNextDueAsync(actorPrefix is null ? _prefix : $"{_prefix}{actorPrefix}", ct);
 
     public async Task<IReadOnlyList<DueReminderTick>> ClaimDueAsync(string? actorPrefix = null, CancellationToken ct = default)
     {
@@ -573,4 +577,7 @@ public sealed class NamespacedReminderStore(string orgId, IReminderStore inner) 
             .Select(t => t with { ActorName = t.ActorName[_prefix.Length..] })
             .ToList();
     }
+
+    public Task StartWakeupListenerAsync(Action<DateTimeOffset?> onEarlierDue, CancellationToken ct = default)
+        => inner.StartWakeupListenerAsync(onEarlierDue, ct);
 }
