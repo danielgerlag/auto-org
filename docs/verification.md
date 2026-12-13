@@ -15,6 +15,8 @@ Instead of trying to model billions of floating-point neural weights, `auto-org`
 
 If a safety `invariant` holds under demonic exploration, no prompt injection, jailbreak, hallucination, or model upgrade within the agent's declared capabilities can violate it. Enforcement lives in deterministic actor topology and `OrgFabric` gates, not in prompt wording.
 
+The model provider is not part of that proof. `contract_sha256` and `law_sha256` hash the `.aorg` spec (including the tier *name* an agent declares). `provider`, `deployment`, region, and judge `mode` live in `bindings/aorg.<env>.toml`. Switching a tier from Foundry to Bedrock does not change the sealed bundle and does not require a new attestation. Bedrock's `constrained_token` judge returns values inside the domain the checker already quantifies over: noul `0` or `1`, one declared choice, or one score index.
+
 ---
 
 ## Three verification layers

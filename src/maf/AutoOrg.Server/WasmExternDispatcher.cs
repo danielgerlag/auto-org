@@ -3,6 +3,8 @@ using System.Globalization;
 using AutoOrg.Core;
 using AutoOrg.Runtime.Foundry;
 using Wasmtime;
+using AutoOrg.Runtime;
+using AutoOrg.Runtime.Maf;
 
 namespace AutoOrg.Server;
 
@@ -150,7 +152,7 @@ public sealed class CompositeExternDispatcher : IOrgExternDispatcher, IDisposabl
     private readonly Dictionary<string, IOrgExternDispatcher> _routes = new(StringComparer.Ordinal);
     private readonly List<IDisposable> _owned = [];
 
-    public static IOrgExternDispatcher? CreateFromBindings(FoundryRuntimeConfig config, OrgSpec spec, bool restrictWasmToBaseDir = false)
+    public static IOrgExternDispatcher? CreateFromBindings(OrgRuntimeConfig config, OrgSpec spec, bool restrictWasmToBaseDir = false)
     {
         if (config.ExternBindings is null || config.ExternBindings.Count == 0) return null;
         var httpBindings = new Dictionary<string, ExternBindingEntry>(StringComparer.Ordinal);

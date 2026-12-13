@@ -11,6 +11,8 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using AutoOrg.Runtime;
+using AutoOrg.Runtime.Maf;
 
 namespace AutoOrg.Server;
 
@@ -32,7 +34,7 @@ public static class ControlPlaneHostBuilder
         public string Status { get; set; } = "active";
         public required OrgDeploymentRecord Record { get; set; }
         public required OrgFabricEngine Engine { get; init; }
-        public required FoundryRuntimeConfig Config { get; init; }
+        public required OrgRuntimeConfig Config { get; init; }
         public required InteractiveApprovalBroker ApprovalBroker { get; init; }
         public WebhookHumanApprovalBroker? WebhookBroker { get; init; }
         public SignedApprovalVerifier? ApprovalVerifier { get; init; }
@@ -115,10 +117,10 @@ public static class ControlPlaneHostBuilder
 
             var cfg = parsedBindings is not null
                 ? ToFoundryConfig(parsedBindings, bundle.Spec, baseBindingsDir)
-                : new FoundryRuntimeConfig(
-                    Endpoint: Environment.GetEnvironmentVariable("FOUNDRY_ENDPOINT") ?? "",
+                : new OrgRuntimeConfig(
                     ModelTiers: new Dictionary<string, ModelTierBinding>(StringComparer.Ordinal),
                     DecisionTiers: new Dictionary<string, DecisionTierBinding>(StringComparer.Ordinal),
+                    Providers: OrgRuntimeConfig.Section("foundry", ("endpoint", Environment.GetEnvironmentVariable("FOUNDRY_ENDPOINT") ?? "")),
                     BaseDirectory: baseBindingsDir);
 
             var tools = DeclarativeToolFactory.CreateFromBindings(cfg).ToList();
@@ -1001,32 +1003,8 @@ public static class ControlPlaneHostBuilder
         }
     }
 
-    private static FoundryRuntimeConfig ToFoundryConfig(OrgBindingsConfig parsed, OrgSpec spec, string? baseDir)
-    {
-        OrgBindingsLoader.ValidateAgainstSpec(parsed, spec);
-        return new FoundryRuntimeConfig(
-            Endpoint: parsed.Endpoint,
-            ModelTiers: parsed.ModelTiers.ToDictionary(
-                kv => kv.Key,
-                kv => new ModelTierBinding(kv.Value.Deployment, kv.Value.Protocol, kv.Value.Provider, kv.Value.ReasoningEffort, kv.Value.AllowBuiltinTools, kv.Value.SystemMessageMode, kv.Value.InputUsdPer1M, kv.Value.OutputUsdPer1M),
-                StringComparer.Ordinal),
-            DecisionTiers: parsed.DecisionTiers.ToDictionary(kv => kv.Key, kv => new DecisionTierBinding(kv.Value.Deployment, kv.Value.Mode), StringComparer.Ordinal),
-            TunableOverrides: parsed.Tunables.Count > 0 ? parsed.Tunables : null,
-            MemoryBindings: parsed.MemoryBindings.Count > 0 ? parsed.MemoryBindings : null,
-            BaseDirectory: baseDir,
-            ThreadBinding: parsed.Threads,
-            ToolBindings: parsed.ToolBindings.Count > 0 ? parsed.ToolBindings : null,
-            SkillBindings: parsed.SkillBindings.Count > 0 ? parsed.SkillBindings : null,
-            CopilotBinding: parsed.Copilot,
-            ThreadCompaction: parsed.ThreadCompaction,
-            AgentCompactions: parsed.AgentCompactionBindings.Count > 0 ? parsed.AgentCompactionBindings : null,
-            ActorBinding: parsed.Actors,
-            CheckpointerBinding: parsed.Checkpointer,
-            TelemetryBinding: parsed.Telemetry,
-            ShadowBinding: parsed.Shadow,
-            ExternBindings: parsed.ExternBindings.Count > 0 ? parsed.ExternBindings : null,
-            ServerBinding: parsed.Server);
-    }
+    private static OrgRuntimeConfig ToFoundryConfig(OrgBindingsConfig parsed, OrgSpec spec, string? baseDir)
+        => OrgRuntimeConfig.FromParsed(parsed, spec, baseDir);
 
     private const string MultiOrgDashboardHtml = """
         <!doctype html>

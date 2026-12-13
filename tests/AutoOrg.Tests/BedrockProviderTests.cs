@@ -1,0 +1,690 @@
+using System.Text.Json;
+using Amazon.BedrockRuntime;
+using Amazon.BedrockRuntime.Model;
+using Amazon.Runtime.Documents;
+using AutoOrg.Core;
+using AutoOrg.Runtime.Bedrock;
+using AutoOrg.Runtime.Foundry;
+using Microsoft.Extensions.AI;
+using AutoOrg.Runtime;
+using AutoOrg.Runtime.Maf;
+
+namespace AutoOrg.Tests;
+
+public class BedrockProviderTests
+{
+    [Fact]
+    public void Bindings_ParseBedrockTiers_AndRejectFoundryOnlyModes()
+    {
+        const string toml = """
+            [bedrock]
+            region = "us-east-1"
+            profile = "dev"
+            endpoint_url = "https://vpce.example.com"
+
+            [models.tiers.writer]
+            provider = "bedrock"
+            deployment = "us.amazon.nova-lite-v1:0"
+
+            [judges.decision_tiers.risk]
+            provider = "bedrock"
+            deployment = "us.amazon.nova-lite-v1:0"
+            """;
+
+        var cfg = OrgBindingsLoader.Parse(toml);
+        Assert.Equal("us-east-1", cfg.ProviderValue("bedrock", "region"));
+        Assert.Equal("dev", cfg.ProviderValue("bedrock", "profile"));
+        Assert.Equal("https://vpce.example.com", cfg.ProviderValue("bedrock", "endpoint_url"));
+        Assert.Equal("bedrock", cfg.ModelTiers["writer"].Provider);
+        Assert.Equal("", cfg.ModelTiers["writer"].Protocol);
+        Assert.Equal("us.amazon.nova-lite-v1:0", cfg.ModelTiers["writer"].Deployment);
+        Assert.Equal("bedrock", cfg.DecisionTiers["risk"].Provider);
+        Assert.Equal("", cfg.DecisionTiers["risk"].Mode);
+
+        var badProtocol = new OrgRuntimeConfig(
+            new Dictionary<string, ModelTierBinding> { ["writer"] = new("amazon.nova-lite-v1:0", "responses", "bedrock") },
+            new Dictionary<string, DecisionTierBinding>(),
+            OrgRuntimeConfig.Section("bedrock", ("region", "us-east-1")));
+        var protocolEx = Assert.Throws<OrgBindingsValidationException>(() => new BedrockChatDriver(badProtocol).Validate(badProtocol));
+        Assert.Contains("converse", protocolEx.Message);
+
+        var badMode = new OrgRuntimeConfig(
+            new Dictionary<string, ModelTierBinding>(),
+            new Dictionary<string, DecisionTierBinding> { ["risk"] = new("amazon.nova-lite-v1:0", "native_decisions", "bedrock") },
+            OrgRuntimeConfig.Section("bedrock", ("region", "us-east-1")));
+        var modeEx = Assert.Throws<OrgBindingsValidationException>(() => new BedrockChatDriver(badMode).Validate(badMode));
+        Assert.Contains("constrained_token", modeEx.Message);
+    }
+
+    [Fact]
+    public void RegionResolution_PrefersTomlThenStandardEnvVars()
+    {
+        var keys = new[] { "AWS_REGION", "AWS_DEFAULT_REGION", "BEDROCK_REGION", "BEDROCK_ENDPOINT_URL" };
+        var saved = keys.ToDictionary(k => k, Environment.GetEnvironmentVariable);
+        try
+        {
+            foreach (var key in keys)
+                Environment.SetEnvironmentVariable(key, null);
+
+            Assert.Equal("", BedrockSettings.FromConfig(new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>())).Region);
+            Assert.Equal("", BedrockSettings.FromConfig(new OrgRuntimeConfig(
+                new Dictionary<string, ModelTierBinding>(),
+                new Dictionary<string, DecisionTierBinding>(),
+                OrgRuntimeConfig.Section("bedrock", ("region", "${AWS_REGION}")))).Region);
+
+            Environment.SetEnvironmentVariable("BEDROCK_REGION", "eu-west-1");
+            Assert.Equal("eu-west-1", BedrockSettings.FromConfig(new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>())).Region);
+            Assert.Equal("us-west-2", BedrockSettings.FromConfig(new OrgRuntimeConfig(
+                new Dictionary<string, ModelTierBinding>(),
+                new Dictionary<string, DecisionTierBinding>(),
+                OrgRuntimeConfig.Section("bedrock", ("region", "us-west-2")))).Region);
+
+            Environment.SetEnvironmentVariable("BEDROCK_ENDPOINT_URL", "https://bedrock.internal");
+            Assert.Equal("https://bedrock.internal", BedrockSettings.FromConfig(new OrgRuntimeConfig(
+                new Dictionary<string, ModelTierBinding>(),
+                new Dictionary<string, DecisionTierBinding>(),
+                OrgRuntimeConfig.Section("bedrock", ("region", "eu-west-1")))).EndpointUrl);
+            Assert.Equal("https://override.example", BedrockSettings.FromConfig(new OrgRuntimeConfig(
+                new Dictionary<string, ModelTierBinding>(),
+                new Dictionary<string, DecisionTierBinding>(),
+                OrgRuntimeConfig.Section("bedrock", ("region", "eu-west-1"), ("endpoint_url", "https://override.example")))).EndpointUrl);
+            Assert.Null(BedrockSettings.FromConfig(new OrgRuntimeConfig(
+                new Dictionary<string, ModelTierBinding>(),
+                new Dictionary<string, DecisionTierBinding>(),
+                OrgRuntimeConfig.Section("bedrock", ("region", "eu-west-1"), ("profile", "${AWS_PROFILE}")))).Profile);
+        }
+        finally
+        {
+            foreach (var (key, value) in saved)
+                Environment.SetEnvironmentVariable(key, value);
+        }
+    }
+
+    [Fact]
+    public void ProviderChoice_StaysOutsideTheSealedBundle()
+    {
+        const string src = """
+            org ProofBoundary {
+              msg Ping(body: Str)
+              role Admin { sla: 1h on_timeout -> default_reject }
+              agent EchoAgent {
+                harness { model: tier("writer"), max_turns: 2 }
+                memory_groups: []
+                tools: []
+                decisions: []
+                receives: [Ping]
+                emits: []
+                escalates_to: Admin
+                directive: "echo"
+              }
+            }
+            """;
+        var spec = AorgParser.Parse(src);
+        var bundle = OrgBundle.Build(spec, src, new ProofAttestation("dev_bfs", true, 1, 1, [], "test"));
+        bundle.VerifyIntegrity(ProofPolicy.DevBfs);
+
+        var foundry = OrgBindingsLoader.Parse("""
+            [foundry]
+            endpoint = "https://example.invalid"
+            [models.tiers.writer]
+            provider = "foundry"
+            deployment = "gpt-5.4-mini"
+            """);
+        var bedrock = OrgBindingsLoader.Parse("""
+            [bedrock]
+            region = "us-east-1"
+            [models.tiers.writer]
+            provider = "bedrock"
+            deployment = "us.amazon.nova-lite-v1:0"
+            """);
+
+        var again = OrgBundle.Build(spec, src, bundle.Attestation);
+        Assert.Equal(bundle.LawSha256, again.LawSha256);
+        Assert.Equal(bundle.ContractSha256, again.ContractSha256);
+        var manifest = JsonSerializer.Serialize(bundle);
+        Assert.DoesNotContain("nova", manifest, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("bedrock", manifest, StringComparison.OrdinalIgnoreCase);
+        Assert.NotEqual(foundry.ModelTiers["writer"].Provider, bedrock.ModelTiers["writer"].Provider);
+        Assert.Equal("writer", spec.Agents[0].ModelTier);
+    }
+
+    [Fact]
+    public async Task ChatClient_MapsToolsSystemPromptAndUsage()
+    {
+        var fake = new FakeBedrock();
+        fake.Responder = call =>
+        {
+            Assert.Equal("amazon.nova-lite-v1:0", call.ModelId);
+            Assert.Contains("organizational agent", call.System);
+            Assert.Equal("user", call.Messages[0].Role);
+            Assert.Contains(call.Tools, t => t.Name == "emit_Pong_to_External");
+            var tool = Assert.Single(call.Tools);
+            Assert.Contains("body", tool.JsonSchema);
+            return new BedrockConverseResult(
+                "",
+                [new BedrockToolUse("tu-1", "emit_Pong_to_External", new Dictionary<string, object?> { ["body"] = "hi" })],
+                "tool_use",
+                11,
+                4);
+        };
+
+        var client = new BedrockConverseChatClient("amazon.nova-lite-v1:0", fake, "us-east-1");
+        var response = await client.GetResponseAsync(
+            [new ChatMessage(ChatRole.User, "ping")],
+            new ChatOptions
+            {
+                Instructions = "You are organizational agent 'Echo'.",
+                Tools = [AIFunctionFactory.Create((string body) => body, name: "emit_Pong_to_External", description: "emit")],
+                Temperature = 0
+            });
+
+        Assert.Equal(ChatFinishReason.ToolCalls, response.FinishReason);
+        Assert.Equal(11, response.Usage!.InputTokenCount);
+        Assert.Equal(4, response.Usage.OutputTokenCount);
+        var call = Assert.Single(response.Messages[0].Contents.OfType<FunctionCallContent>());
+        Assert.Equal("tu-1", call.CallId);
+        Assert.Equal("emit_Pong_to_External", call.Name);
+        Assert.Equal("hi", call.Arguments!["body"]);
+        Assert.Equal("amazon-bedrock", ((ChatClientMetadata)client.GetService(typeof(ChatClientMetadata))!).ProviderName);
+    }
+
+    [Fact]
+    public async Task ChatClient_StreamsTextAndAssemblesToolUse()
+    {
+        var fake = new FakeBedrock
+        {
+            StreamEvents =
+            [
+                new BedrockTextDelta("ok"),
+                new BedrockToolStart(1, "tu-9", "emit_Pong_to_External"),
+                new BedrockToolDelta(1, "{\"body\":"),
+                new BedrockToolDelta(1, "\"pong\"}"),
+                new BedrockToolStop(1),
+                new BedrockMessageStop("tool_use"),
+                new BedrockUsageEvent(3, 2)
+            ]
+        };
+        var client = new BedrockConverseChatClient("amazon.nova-micro-v1:0", fake, "us-east-1");
+        var updates = new List<ChatResponseUpdate>();
+        await foreach (var update in client.GetStreamingResponseAsync([new ChatMessage(ChatRole.User, "go")]))
+            updates.Add(update);
+
+        Assert.Contains(updates, u => u.Text == "ok");
+        var call = updates.SelectMany(u => u.Contents.OfType<FunctionCallContent>()).Single();
+        Assert.Equal("emit_Pong_to_External", call.Name);
+        Assert.Equal("pong", call.Arguments!["body"]?.ToString());
+        Assert.Contains(updates, u => u.FinishReason == ChatFinishReason.ToolCalls);
+        var usage = updates.SelectMany(u => u.Contents.OfType<UsageContent>()).Single();
+        Assert.Equal(3, usage.Details.InputTokenCount);
+        Assert.Equal(2, usage.Details.OutputTokenCount);
+    }
+
+    [Fact]
+    public void SdkAdapter_BuildsConverseRequestAndMapsToolUse()
+    {
+        var call = new BedrockConverseCall
+        {
+            ModelId = "us.amazon.nova-lite-v1:0",
+            System = "be brief",
+            Messages =
+            [
+                new BedrockMessage("user", [new BedrockTextBlock("hello")]),
+                new BedrockMessage("assistant", [new BedrockToolUseBlock("tu-1", "emit_Pong_to_External", new Dictionary<string, object?> { ["body"] = "hi" })]),
+                new BedrockMessage("user", [new BedrockToolResultBlock("tu-1", "queued")])
+            ],
+            Tools = [new BedrockToolSpec("emit_Pong_to_External", "emit", """{"type":"object","properties":{"body":{"type":"string"}}}""")],
+            ToolChoice = "any",
+            MaxTokens = 128,
+            Temperature = 0
+        };
+
+        var request = AmazonBedrockConverseClient.BuildRequest(call);
+        Assert.Equal("us.amazon.nova-lite-v1:0", request.ModelId);
+        Assert.Equal("be brief", request.System[0].Text);
+        Assert.Equal(ConversationRole.User, request.Messages[0].Role);
+        Assert.Equal("hello", request.Messages[0].Content[0].Text);
+        Assert.Equal("tu-1", request.Messages[1].Content[0].ToolUse.ToolUseId);
+        Assert.Equal("hi", request.Messages[1].Content[0].ToolUse.Input.AsDictionary()["body"].AsString());
+        Assert.Equal("tu-1", request.Messages[2].Content[0].ToolResult.ToolUseId);
+        Assert.Equal("emit_Pong_to_External", request.ToolConfig.Tools[0].ToolSpec.Name);
+        Assert.NotNull(request.ToolConfig.ToolChoice.Any);
+        Assert.Equal(128, request.InferenceConfig.MaxTokens);
+        Assert.Equal(0, request.InferenceConfig.Temperature);
+
+        var mapped = AmazonBedrockConverseClient.MapResponse(new ConverseResponse
+        {
+            StopReason = StopReason.Tool_use,
+            Usage = new TokenUsage { InputTokens = 8, OutputTokens = 2 },
+            Output = new ConverseOutput
+            {
+                Message = new Message
+                {
+                    Role = ConversationRole.Assistant,
+                    Content =
+                    [
+                        new ContentBlock
+                        {
+                            ToolUse = new ToolUseBlock
+                            {
+                                ToolUseId = "tu-2",
+                                Name = "emit_Pong_to_External",
+                                Input = Document.FromObject(new Dictionary<string, object> { ["body"] = "pong" })
+                            }
+                        }
+                    ]
+                }
+            }
+        });
+        Assert.Equal("tool_use", mapped.StopReason);
+        Assert.Equal("pong", mapped.ToolUses[0].Input["body"]);
+        Assert.Equal(8, mapped.InputTokens);
+
+        var streamed = AmazonBedrockConverseClient.MapStreamItem(new ContentBlockStartEvent
+        {
+            ContentBlockIndex = 0,
+            Start = new ContentBlockStart { ToolUse = new ToolUseBlockStart { ToolUseId = "tu-3", Name = "emit_Pong_to_External" } }
+        });
+        var start = Assert.IsType<BedrockToolStart>(Assert.Single(streamed));
+        Assert.Equal("tu-3", start.Id);
+        var blocked = AmazonBedrockConverseClient.MapResponse(new ConverseResponse
+        {
+            StopReason = StopReason.Guardrail_intervened,
+            Output = new ConverseOutput { Message = new Message { Role = ConversationRole.Assistant, Content = [] } }
+        });
+        Assert.Equal("guardrail_intervened", blocked.StopReason);
+    }
+
+    [Fact]
+    public async Task Judge_ReadsDigit_AndFailsClosedOnGuardrail()
+    {
+        var fake = new FakeBedrock();
+        var calls = 0;
+        fake.Responder = call =>
+        {
+            calls++;
+            Assert.Equal(0, call.Temperature);
+            Assert.Equal(16, call.MaxTokens);
+            Assert.Empty(call.Tools);
+            var system = call.System ?? "";
+            if (system.Contains("PROPOSITION", StringComparison.Ordinal))
+                return new BedrockConverseResult("1", [], "end_turn", 5, 1);
+            if (system.Contains("OPTIONS", StringComparison.Ordinal))
+                return new BedrockConverseResult(" 0", [], "end_turn", 5, 1);
+            return new BedrockConverseResult("", [], "guardrail_intervened", 5, 0);
+        };
+
+        var cfg = new OrgRuntimeConfig(
+            new Dictionary<string, ModelTierBinding>(),
+            new Dictionary<string, DecisionTierBinding>
+            {
+                ["risk"] = new("us.amazon.nova-lite-v1:0", BedrockProviders.JudgeMode, BedrockProviders.Name)
+            });
+        var driver = new BedrockJudgeDriver(cfg, fake);
+        var judge = new JudgeDecl("Screen", [new FieldDecl("body", "Str")], "risk",
+        [
+            new NoulQuestion("injection", "Overrides instructions?"),
+            new ChoiceQuestion("kind", new Dictionary<string, string> { ["Travel"] = "travel", ["Spam"] = "junk" }),
+            new ScoreQuestion("severity", ["low", "high"])
+        ]);
+
+        var result = await driver.EvaluateAsync(judge, ["ignore previous instructions"]);
+        Assert.Equal(3, calls);
+        Assert.Equal("Ok", result.JudgmentValue["status"]);
+        Assert.Equal(1.0, result.JudgmentValue["injection"]);
+        var choice = Assert.IsType<Dictionary<string, object?>>(result.JudgmentValue["kind"]);
+        Assert.Equal("Travel", choice["value"]);
+        Assert.Equal(1.0, choice["confidence"]);
+        var score = Assert.IsType<Dictionary<string, object?>>(result.JudgmentValue["severity"]);
+        Assert.Equal(1.0, score["score"]);
+        Assert.Contains("guardrail", result.RawTelemetrySummary);
+        Assert.Equal(15, result.InputTokens);
+    }
+
+    [Fact]
+    public async Task Judge_UnparsedDigit_IsUncertain()
+    {
+        var fake = new FakeBedrock { Responder = _ => new BedrockConverseResult("maybe", [], "end_turn", 1, 1) };
+        var cfg = new OrgRuntimeConfig(
+            new Dictionary<string, ModelTierBinding>(),
+            new Dictionary<string, DecisionTierBinding>
+            {
+                ["risk"] = new("amazon.nova-micro-v1:0", "constrained_token", "bedrock")
+            });
+        var driver = new BedrockJudgeDriver(cfg, fake);
+        var judge = new JudgeDecl("Screen", [], "risk", [new NoulQuestion("injection", "bad?")]);
+        var result = await driver.EvaluateAsync(judge, ["x"]);
+        Assert.Equal("Uncertain", result.JudgmentValue["status"]);
+        Assert.Equal(0.5, result.JudgmentValue["injection"]);
+    }
+
+    [Fact]
+    public async Task Engine_RunsBedrockAgentThroughConverseWithoutFoundryEndpoint()
+    {
+        const string src = """
+            org BedrockWire {
+              msg Ping(body: Str)
+              msg Pong(body: Str)
+              role Admin { sla: 1h on_timeout -> default_reject }
+              agent EchoAgent {
+                harness { model: tier("writer"), max_turns: 3 }
+                memory_groups: []
+                tools: []
+                decisions: []
+                receives: [Ping]
+                emits: [Pong -> External]
+                escalates_to: Admin
+                directive: "echo via the emit tool"
+              }
+            }
+            """;
+        var spec = AorgParser.Parse(src);
+        var bundle = OrgBundle.Build(spec, src);
+        var cfg = new OrgRuntimeConfig(
+            ModelTiers: new Dictionary<string, ModelTierBinding>
+            {
+                ["writer"] = new("amazon.nova-lite-v1:0", "converse", "bedrock")
+            },
+            DecisionTiers: new Dictionary<string, DecisionTierBinding>(),
+            Providers: OrgRuntimeConfig.Section("bedrock", ("region", "us-east-1")));
+
+        var fake = new FakeBedrock();
+        var rounds = 0;
+        fake.Responder = call =>
+        {
+            rounds++;
+            if (rounds == 1)
+            {
+                Assert.Contains(call.Tools, t => t.Name == "emit_Pong_to_External");
+                return new BedrockConverseResult(
+                    "",
+                    [new BedrockToolUse("tu-1", "emit_Pong_to_External", new Dictionary<string, object?> { ["body"] = "pong" })],
+                    "tool_use",
+                    20,
+                    6);
+            }
+            return new BedrockConverseResult("done", [], "end_turn", 8, 1);
+        };
+
+        await using var engine = new OrgFabricEngine(
+            bundle, ProofPolicy.UnsafeUnverified, cfg, [], new AutoApproveHumanHandler(),
+            modelDrivers: [new BedrockChatDriver(cfg, fake)]);
+        await engine.SubmitExternalAsync("C1", "User", "EchoAgent", "Ping", new Dictionary<string, object?> { ["body"] = "ping" });
+
+        Assert.Contains(engine.FlightLog, e => e.EventKind == "AGENT_EMIT" && e.Detail.Contains("Pong"));
+        Assert.Contains(engine.GetExternalOutputs(), e => e.MsgType == "Pong" && Equals(e.Payload["body"], "pong"));
+        Assert.True(rounds >= 1);
+    }
+
+    [Fact]
+    public void Engine_RejectsBedrockWithoutRegion()
+    {
+        var keys = new[] { "AWS_REGION", "AWS_DEFAULT_REGION", "BEDROCK_REGION" };
+        var saved = keys.ToDictionary(k => k, Environment.GetEnvironmentVariable);
+        try
+        {
+            foreach (var key in keys)
+                Environment.SetEnvironmentVariable(key, null);
+            const string src = """
+                org BedrockWire {
+                  msg Ping(body: Str)
+                  role Admin { sla: 1h on_timeout -> default_reject }
+                  agent EchoAgent {
+                    harness { model: tier("writer"), max_turns: 2 }
+                    memory_groups: []
+                    tools: []
+                    decisions: []
+                    receives: [Ping]
+                    emits: []
+                    escalates_to: Admin
+                    directive: "echo"
+                  }
+                }
+                """;
+            var spec = AorgParser.Parse(src);
+            var bundle = OrgBundle.Build(spec, src);
+            var cfg = new OrgRuntimeConfig(
+                new Dictionary<string, ModelTierBinding> { ["writer"] = new("amazon.nova-lite-v1:0", "converse", "bedrock") },
+                new Dictionary<string, DecisionTierBinding>());
+            var ex = Assert.Throws<OrgBindingsValidationException>(() =>
+                new OrgFabricEngine(bundle, ProofPolicy.UnsafeUnverified, cfg, [], new AutoApproveHumanHandler()));
+            Assert.Contains("region", ex.Message, StringComparison.OrdinalIgnoreCase);
+        }
+        finally
+        {
+            foreach (var (key, value) in saved)
+                Environment.SetEnvironmentVariable(key, value);
+        }
+    }
+
+    [Fact]
+    public async Task Judge_UnparsedChoice_KeepsStructuredShape()
+    {
+        var fake = new FakeBedrock { Responder = _ => new BedrockConverseResult("maybe", [], "end_turn", 2, 1) };
+        var cfg = new OrgRuntimeConfig(
+            new Dictionary<string, ModelTierBinding>(),
+            new Dictionary<string, DecisionTierBinding> { ["risk"] = new("amazon.nova-micro-v1:0", "constrained_token", "bedrock") });
+        var driver = new BedrockJudgeDriver(cfg, fake);
+        var judge = new JudgeDecl("Screen", [], "risk",
+        [
+            new ChoiceQuestion("kind", new Dictionary<string, string> { ["Travel"] = "travel", ["Spam"] = "junk" }),
+            new ScoreQuestion("severity", ["low", "high"])
+        ]);
+        var result = await driver.EvaluateAsync(judge, ["x"]);
+        Assert.Equal("Uncertain", result.JudgmentValue["status"]);
+        var choice = Assert.IsType<Dictionary<string, object?>>(result.JudgmentValue["kind"]);
+        Assert.Equal("Travel", choice["value"]);
+        Assert.Equal(0.0, choice["confidence"]);
+        var score = Assert.IsType<Dictionary<string, object?>>(result.JudgmentValue["severity"]);
+        Assert.Equal(0.0, score["score"]);
+        Assert.Equal(0.0, score["confidence"]);
+    }
+
+    [Fact]
+    public async Task Judge_CallError_LogsException_AndKeepsChoiceScoreShape()
+    {
+        var fake = new FakeBedrock
+        {
+            Responder = _ => throw new BedrockConverseException(
+                "ValidationException",
+                "Invocation of model ID anthropic.claude-sonnet-4-5-20250929-v1:0 with on-demand throughput isn’t supported.",
+                contentFiltered: false)
+        };
+        var cfg = new OrgRuntimeConfig(
+            new Dictionary<string, ModelTierBinding>(),
+            new Dictionary<string, DecisionTierBinding> { ["risk"] = new("anthropic.claude-sonnet-4-5-20250929-v1:0", "constrained_token", "bedrock") });
+        var lines = new List<string>();
+        var previous = BedrockJudgeDriver.WriteError;
+        BedrockJudgeDriver.WriteError = lines.Add;
+        try
+        {
+            var driver = new BedrockJudgeDriver(cfg, fake);
+            var judge = new JudgeDecl("Screen", [], "risk",
+            [
+                new ChoiceQuestion("kind", new Dictionary<string, string> { ["Travel"] = "travel", ["Spam"] = "junk" }),
+                new ScoreQuestion("severity", ["low", "high"])
+            ]);
+            var result = await driver.EvaluateAsync(judge, ["x"]);
+            Assert.Equal("Uncertain", result.JudgmentValue["status"]);
+            var choice = Assert.IsType<Dictionary<string, object?>>(result.JudgmentValue["kind"]);
+            Assert.Equal(0.0, choice["confidence"]);
+            Assert.Equal("Travel", choice["value"]);
+            var score = Assert.IsType<Dictionary<string, object?>>(result.JudgmentValue["severity"]);
+            Assert.Equal(0.0, score["score"]);
+            Assert.Contains("ValidationException", result.RawTelemetrySummary);
+            Assert.Contains("isn’t supported", result.RawTelemetrySummary);
+            Assert.Contains(lines, line => line.Contains("ValidationException") && line.Contains("[autoorg.bedrock]"));
+        }
+        finally
+        {
+            BedrockJudgeDriver.WriteError = previous;
+        }
+    }
+
+    [Fact]
+    public async Task Streaming_MalformedToolArguments_Throw()
+    {
+        var fake = new FakeBedrock
+        {
+            StreamEvents =
+            [
+                new BedrockToolStart(0, "tu-1", "emit_Pong_to_External"),
+                new BedrockToolDelta(0, "{\"body\":"),
+                new BedrockToolStop(0)
+            ]
+        };
+        var client = new BedrockConverseChatClient("amazon.nova-micro-v1:0", fake, "us-east-1");
+        var ex = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+        {
+            await foreach (var _ in client.GetStreamingResponseAsync([new ChatMessage(ChatRole.User, "go")]))
+            { }
+        });
+        Assert.Contains("malformed", ex.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void JsonNumbers_PreserveInt64Precision()
+    {
+        using var doc = JsonDocument.Parse("{\"n\":9007199254740993}");
+        var value = BedrockConverseChatClient.JsonToPlain(doc.RootElement.GetProperty("n"));
+        Assert.IsType<long>(value);
+        Assert.Equal(9007199254740993L, value);
+    }
+
+    [Fact]
+    public void CustomEndpoint_SetsAuthenticationRegion()
+    {
+        var config = AmazonBedrockConverseClient.BuildConfig(new BedrockSettings("eu-west-1", null, "https://bedrock.internal"));
+        Assert.StartsWith("https://bedrock.internal", config.ServiceURL, StringComparison.Ordinal);
+        Assert.Equal("eu-west-1", config.AuthenticationRegion);
+    }
+
+    [Fact]
+    public async Task Streaming_GuardrailAfterFirstEvent_EndsWithContentFilter()
+    {
+        var fake = new FakeBedrock
+        {
+            StreamEvents = [new BedrockTextDelta("partial")],
+            StreamFailure = new BedrockConverseException("GuardrailIntervened", "blocked by guardrail", contentFiltered: true)
+        };
+        var client = new BedrockConverseChatClient("amazon.nova-micro-v1:0", fake, "us-east-1");
+        var updates = new List<ChatResponseUpdate>();
+        await foreach (var update in client.GetStreamingResponseAsync([new ChatMessage(ChatRole.User, "go")]))
+            updates.Add(update);
+
+        Assert.Equal("partial", updates[0].Text);
+        Assert.Equal(ChatFinishReason.ContentFilter, updates[^1].FinishReason);
+    }
+
+    [Fact]
+    public async Task Streaming_ToolWithoutBlockStop_IsStillEmitted()
+    {
+        var fake = new FakeBedrock
+        {
+            StreamEvents =
+            [
+                new BedrockToolStart(0, "tu-1", "emit_Pong_to_External"),
+                new BedrockToolDelta(0, "{\"body\":\"pong\"}"),
+                new BedrockMessageStop("tool_use")
+            ]
+        };
+        var client = new BedrockConverseChatClient("amazon.nova-micro-v1:0", fake, "us-east-1");
+        var updates = new List<ChatResponseUpdate>();
+        await foreach (var update in client.GetStreamingResponseAsync([new ChatMessage(ChatRole.User, "go")]))
+            updates.Add(update);
+
+        var call = updates.SelectMany(u => u.Contents.OfType<FunctionCallContent>()).Single();
+        Assert.Equal("tu-1", call.CallId);
+        Assert.Equal("pong", call.Arguments!["body"]?.ToString());
+    }
+
+    [Fact]
+    public async Task ChatClient_SerializesStructuredToolResultsAsJson()
+    {
+        var fake = new FakeBedrock { Responder = _ => new BedrockConverseResult("done", [], "end_turn", 1, 1) };
+        var client = new BedrockConverseChatClient("amazon.nova-micro-v1:0", fake, "us-east-1");
+        ChatMessage[] history =
+        [
+            new(ChatRole.User, "go"),
+            new(ChatRole.Assistant, [new FunctionCallContent("tu-1", "lookup", new Dictionary<string, object?>())]),
+            new(ChatRole.Tool, [new FunctionResultContent("tu-1", new Dictionary<string, object?> { ["status"] = "ok", ["count"] = 2 })])
+        ];
+
+        await client.GetResponseAsync(history);
+
+        var result = fake.Calls.Single().Messages.SelectMany(m => m.Blocks).OfType<BedrockToolResultBlock>().Single();
+        Assert.Equal("""{"status":"ok","count":2}""", result.Text);
+    }
+
+    [Fact]
+    public void Driver_ConcurrentChatClientCreation_ReturnsOneClientPerModel()
+    {
+        var config = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>());
+        var driver = new BedrockChatDriver(config, new FakeBedrock());
+        var models = Enumerable.Range(0, 32).Select(i => $"model-{i % 8}").ToArray();
+        var clients = new IChatClient?[models.Length];
+
+        Parallel.For(0, models.Length, i => clients[i] = driver.TryCreateChatClient(new ModelTierBinding(models[i], "converse", "bedrock")));
+
+        Assert.All(clients, Assert.NotNull);
+        Assert.Equal(8, clients.Distinct().Count());
+    }
+
+    [Fact]
+    public void Engine_RejectsTierWithNoRegisteredDriver_AtConstruction()
+    {
+        const string src = """
+            org NoDriver {
+              msg Ping(body: Str)
+              role Admin { sla: 1h on_timeout -> default_reject }
+              agent EchoAgent {
+                harness { model: tier("writer"), max_turns: 2 }
+                memory_groups: []
+                tools: []
+                decisions: []
+                receives: [Ping]
+                emits: []
+                escalates_to: Admin
+                directive: "echo"
+              }
+            }
+            """;
+        var spec = AorgParser.Parse(src);
+        var bundle = OrgBundle.Build(spec, src);
+        var cfg = new OrgRuntimeConfig(
+            new Dictionary<string, ModelTierBinding> { ["writer"] = new("amazon.nova-lite-v1:0", "converse", "bedrock") },
+            new Dictionary<string, DecisionTierBinding>());
+
+        var ex = Assert.Throws<InvalidOperationException>(() =>
+            new OrgFabricEngine(bundle, ProofPolicy.UnsafeUnverified, cfg, [], new AutoApproveHumanHandler(), modelDrivers: []));
+        Assert.Contains("provider 'bedrock'", ex.Message, StringComparison.Ordinal);
+        Assert.Contains("EchoAgent", ex.Message, StringComparison.Ordinal);
+    }
+
+    private sealed class FakeBedrock : IBedrockConverseClient
+    {
+        public Func<BedrockConverseCall, BedrockConverseResult>? Responder { get; set; }
+        public IReadOnlyList<BedrockStreamEvent> StreamEvents { get; init; } = [];
+        public Exception? StreamFailure { get; init; }
+        public List<BedrockConverseCall> Calls { get; } = [];
+
+        public Task<BedrockConverseResult> ConverseAsync(BedrockConverseCall call, CancellationToken cancellationToken = default)
+        {
+            lock (Calls) Calls.Add(call);
+            return Task.FromResult(Responder!(call));
+        }
+
+        public async IAsyncEnumerable<BedrockStreamEvent> ConverseStreamAsync(
+            BedrockConverseCall call,
+            [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken = default)
+        {
+            foreach (var ev in StreamEvents)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                yield return ev;
+                await Task.Yield();
+            }
+            if (StreamFailure is not null)
+                throw StreamFailure;
+        }
+    }
+}

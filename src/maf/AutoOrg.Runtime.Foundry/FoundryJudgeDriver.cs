@@ -3,37 +3,38 @@ using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
 using AutoOrg.Core;
+using AutoOrg.Runtime;
 using Azure.Core;
 using Azure.Identity;
+using AutoOrg.Runtime.Maf;
 
 namespace AutoOrg.Runtime.Foundry;
 
-public sealed record JudgeExecutionResult(
-    Dictionary<string, object?> JudgmentValue,
-    long LatencyMs,
-    int InputTokens,
-    int OutputTokens,
-    string RawTelemetrySummary);
-
 public sealed class FoundryJudgeDriver
 {
-    private readonly FoundryRuntimeConfig _config;
-    private readonly TokenCredential _credential;
+    private readonly OrgRuntimeConfig _config;
     private readonly HttpClient _http;
+    private TokenCredential? _credential;
     private AccessToken _cachedToken;
 
-    public FoundryJudgeDriver(FoundryRuntimeConfig config, TokenCredential? credential = null, HttpClient? httpClient = null)
+    public FoundryJudgeDriver(OrgRuntimeConfig config, TokenCredential? credential = null, HttpClient? httpClient = null)
     {
         _config = config;
-        _credential = credential ?? new DefaultAzureCredential();
+        _credential = credential;
         _http = httpClient ?? new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
     }
+
+    private TokenCredential Credential => _credential ??= new DefaultAzureCredential();
+
+    private string Endpoint() =>
+        _config.ProviderValue("foundry", "endpoint")
+        ?? throw new InvalidOperationException("A Foundry judge requires [foundry].endpoint.");
 
     private async ValueTask<string> GetTokenAsync(CancellationToken ct)
     {
         if (_cachedToken.ExpiresOn <= DateTimeOffset.UtcNow.AddMinutes(2))
         {
-            _cachedToken = await _credential.GetTokenAsync(
+            _cachedToken = await Credential.GetTokenAsync(
                 new TokenRequestContext(["https://cognitiveservices.azure.com/.default"]), ct);
         }
         return _cachedToken.Token;
@@ -100,7 +101,7 @@ public sealed class FoundryJudgeDriver
             };
         }
 
-        var url = $"{_config.Endpoint.TrimEnd('/')}/providers/microsoft/v1/systemone";
+        var url = $"{Endpoint().TrimEnd('/')}/providers/microsoft/v1/systemone";
         var reqObj = new { model = binding.Deployment, state = evidenceText, questions = questionsPayload };
         using var req = new HttpRequestMessage(HttpMethod.Post, url)
         {
@@ -200,7 +201,7 @@ public sealed class FoundryJudgeDriver
                 throw new NotSupportedException($"Unsupported question type: {question.GetType().Name}");
         }
 
-        var url = $"{_config.Endpoint.TrimEnd('/')}/openai/v1/chat/completions";
+        var url = $"{Endpoint().TrimEnd('/')}/openai/v1/chat/completions";
         var reqObj = new
         {
             model = binding.Deployment,

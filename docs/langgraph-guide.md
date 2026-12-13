@@ -222,7 +222,7 @@ endpoint = "${FOUNDRY_ENDPOINT}"
 
 [models.tiers."builder-llm"]
 provider = "deepagents"          # executes via LangGraph `create_deep_agent(...)`
-backend_provider = "foundry"     # reuses Entra ID [foundry] endpoint (or set "anthropic" / "google_genai")
+backend_provider = "foundry"     # reuses Entra ID [foundry] endpoint (or "bedrock", "anthropic", "google_genai")
 deployment = "gpt-6.2-sol"       # replace with your deployed reasoning/chat model name
 protocol = "responses"
 # reasoning_effort = "medium"
@@ -234,6 +234,8 @@ protocol = "responses"
 > - Filters the model's visible tool list in `AgentMiddleware.wrap_model_call` and re-checks every call in `wrap_tool_call`, exposing only the agent's `.aorg`-bound tools, typed `emit_*` routes, and `allow_builtin_tools`.
 > - Enforces `.aorg` `max_turns` and `max_tokens` inside `wrap_model_call`, escalating deterministically to `escalates_to` on exhaustion.
 > - Injects `.aorg`'s `aorg.lock`-pinned `SKILL.md` skills and scoped memories into `system_prompt`.
+
+For Bedrock on the normal LangGraph loop, set `provider = "bedrock"` and `protocol = "converse"` instead of `deepagents`. Judges use `mode = "constrained_token"`. Install `autoorg-langgraph[bedrock]` and see [Amazon Bedrock](/bedrock) for region, credential chain, and IAM.
 
 ---
 

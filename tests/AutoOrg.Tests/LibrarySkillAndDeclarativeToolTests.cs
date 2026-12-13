@@ -1,6 +1,8 @@
 using AutoOrg.Core;
 using AutoOrg.Runtime.Foundry;
 using Xunit;
+using AutoOrg.Runtime;
+using AutoOrg.Runtime.Maf;
 
 namespace AutoOrg.Tests;
 
@@ -154,8 +156,7 @@ public sealed class LibrarySkillAndDeclarativeToolTests
         Assert.Equal("mcp", parsed.ToolBindings["demo.EchoMcp"].Backend);
         Assert.Equal("remote_ping", parsed.ToolBindings["demo.EchoMcp"].OpMap!["ping"]);
 
-        var cfg = new FoundryRuntimeConfig(
-            parsed.Endpoint,
+        var cfg = new OrgRuntimeConfig(
             new Dictionary<string, ModelTierBinding>(),
             new Dictionary<string, DecisionTierBinding>(),
             ToolBindings: parsed.ToolBindings);

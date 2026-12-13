@@ -1,9 +1,10 @@
 using System.Diagnostics;
 using AutoOrg.Core;
-using AutoOrg.Runtime.Foundry;
 using AutoOrg.Verify;
 using MiniSoftwareFactory;
 using MiniSoftwareFactory.Contracts;
+using AutoOrg.Runtime;
+using AutoOrg.Runtime.Maf;
 
 Console.WriteLine("================================================================================");
 Console.WriteLine("  auto-org PoC — Live Experiment on Microsoft Foundry");
@@ -94,7 +95,7 @@ Console.WriteLine("\n[PHASE 2] Live Foundry Execution");
 var sandboxRoot = Path.Combine(Path.GetTempPath(), "auto-org-poc-sandboxes-" + Guid.NewGuid().ToString("N")[..6]);
 var workspaces = new DotNetWorkspaceManager(sandboxRoot);
 
-var foundryConfig = FoundryRuntimeConfig.FromBindingsFile(Path.Combine(exampleDir, "bindings", "aorg.dev.toml"), spec);
+var config = OrgRuntimeConfig.FromBindingsFile(Path.Combine(exampleDir, "bindings", "aorg.dev.toml"), spec);
 
 IOrgToolAdapter[] typedAdapters =
 [
@@ -106,7 +107,7 @@ IOrgToolAdapter[] typedAdapters =
 var engine = new OrgFabricEngine(
     verifiedBundle,
     ProofPolicy.DevBfs,
-    foundryConfig,
+    config,
     toolAdapters: typedAdapters,
     approvalHandler: new SimulatedTechLeadHandler(workspaces));
 
@@ -164,7 +165,7 @@ PrintCorrelationSummary(engine, "TASK-HMAC-03", swC.ElapsedMilliseconds);
 
 // --- Scenario D: Fast Small Coder (`gpt-4.1-nano`) vs Cross-Vendor Reviewer (`DeepSeek-V4-Flash`) -> Tests Retry & Memory Distillation! ---
 Console.WriteLine("\n  --- Scenario D: Small Coder (`gpt-4.1-nano`) vs `DeepSeek-V4-Flash` Reviewer (Overflow-Safe Interval Length Sum) ---");
-var fastCoderConfig = foundryConfig with
+var fastCoderConfig = config with
 {
     ModelTiers = new Dictionary<string, ModelTierBinding>
     {

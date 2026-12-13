@@ -1,0 +1,185 @@
+using AutoOrg.Core;
+using AutoOrg.Runtime;
+using AutoOrg.Runtime.Maf;
+using Azure.Core;
+using Azure.Identity;
+using Microsoft.Agents.AI;
+using Microsoft.Agents.AI.OpenAI;
+using Microsoft.Extensions.AI;
+using OpenAI;
+using OpenAI.Responses;
+using System.ClientModel.Primitives;
+
+[assembly: OrgModelDriverFactory(typeof(AutoOrg.Runtime.Foundry.FoundryChatDriverFactory))]
+[assembly: OrgModelDriverFactory(typeof(AutoOrg.Runtime.Foundry.CopilotSdkDriverFactory))]
+
+namespace AutoOrg.Runtime.Foundry;
+
+public static class FoundryModelDriver
+{
+    public static void Register()
+    {
+        OrgModelDriverRegistry.Register(new FoundryChatDriverFactory());
+        OrgModelDriverRegistry.Register(new CopilotSdkDriverFactory());
+    }
+}
+
+public sealed class FoundryChatDriverFactory : IOrgModelDriverFactory
+{
+    public string Name => "foundry";
+    public IOrgModelDriver Create(OrgRuntimeConfig config) => new FoundryChatDriver(config);
+}
+
+public sealed class CopilotSdkDriverFactory : IOrgModelDriverFactory
+{
+    public string Name => "copilot_sdk";
+    public IOrgModelDriver Create(OrgRuntimeConfig config) => new CopilotSdkDriver(config);
+}
+
+public sealed class FoundryChatDriver : IOrgModelDriver
+{
+    private readonly FoundryJudgeDriver _judge;
+    private readonly Lazy<OpenAIClient?> _client;
+
+    public FoundryChatDriver(OrgRuntimeConfig config, TokenCredential? credential = null)
+    {
+        _judge = new FoundryJudgeDriver(config, credential);
+        _client = new Lazy<OpenAIClient?>(() => CreateClient(config, credential), LazyThreadSafetyMode.ExecutionAndPublication);
+    }
+
+    public string Name => "foundry";
+
+    public void Validate(OrgRuntimeConfig config)
+    {
+        foreach (var (tierName, tier) in config.ModelTiers)
+        {
+            if (!IsFoundry(tier.Provider)) continue;
+            var protocol = EffectiveProtocol(tier.Protocol);
+            if (protocol is not ("chat_completions" or "responses"))
+                throw new OrgBindingsValidationException(
+                    $"Model tier '{tierName}' uses provider 'foundry', which supports protocol 'chat_completions' or 'responses' (got '{tier.Protocol}').");
+        }
+    }
+
+    public IChatClient? TryCreateChatClient(ModelTierBinding tier)
+    {
+        if (!IsFoundry(tier.Provider) || string.IsNullOrWhiteSpace(tier.Deployment)) return null;
+        var client = _client.Value;
+        return client is null ? null : client.GetChatClient(tier.Deployment).AsIChatClient();
+    }
+
+    public bool HandlesJudge(DecisionTierBinding tier) => IsFoundry(tier.Provider);
+
+    public Task<JudgeExecutionResult> EvaluateJudgeAsync(JudgeDecl judge, IReadOnlyList<object?> evidence, CancellationToken cancellationToken)
+        => _judge.EvaluateAsync(judge, evidence, cancellationToken);
+
+    public async Task<PreparedModelAgent> PrepareAgentAsync(ModelAgentRequest request)
+    {
+        var client = _client.Value ?? throw new InvalidOperationException(
+            $"Model tier '{request.Agent.ModelTier}' uses provider 'foundry' but [foundry].endpoint is empty.");
+        var deployment = request.Tier.Deployment;
+        AIAgent agent;
+        if (EffectiveProtocol(request.Tier.Protocol) == "responses")
+        {
+#pragma warning disable OPENAI001
+            agent = client.GetResponsesClient().AsAIAgent(
+                instructions: request.Instructions,
+                name: request.Agent.Name,
+                description: $"AutoOrg agent {request.Agent.Name}",
+                model: deployment,
+                tools: request.Tools,
+                clientFactory: inner => request.Wrap(inner));
+#pragma warning restore OPENAI001
+        }
+        else
+        {
+            agent = new ChatClientAgent(
+                chatClient: request.Wrap(client.GetChatClient(deployment).AsIChatClient()),
+                instructions: request.Instructions,
+                name: request.Agent.Name,
+                description: $"AutoOrg agent {request.Agent.Name}",
+                tools: request.Tools);
+        }
+        return new PreparedModelAgent { Agent = agent, RunToken = request.CancellationToken };
+    }
+
+    public Func<string, string, float[]?>? TryCreateEmbedder()
+    {
+        var client = _client.Value;
+        if (client is null) return null;
+        return (deployment, text) => client.GetEmbeddingClient(deployment).GenerateEmbedding(text).Value.ToFloats().ToArray();
+    }
+
+    public ValueTask DisposeAsync()
+    {
+        if (_client.IsValueCreated)
+            (_client.Value as IDisposable)?.Dispose();
+        return ValueTask.CompletedTask;
+    }
+
+    private static OpenAIClient? CreateClient(OrgRuntimeConfig config, TokenCredential? credential)
+    {
+        var endpoint = config.ProviderValue("foundry", "endpoint");
+        if (string.IsNullOrWhiteSpace(endpoint)) return null;
+        var auth = new BearerTokenPolicy(credential ?? new DefaultAzureCredential(), "https://cognitiveservices.azure.com/.default");
+#pragma warning disable OPENAI001
+        return new OpenAIClient(auth, new OpenAIClientOptions
+        {
+            Endpoint = new Uri($"{endpoint.TrimEnd('/')}/openai/v1")
+        });
+#pragma warning restore OPENAI001
+    }
+
+    private static bool IsFoundry(string? provider)
+        => string.IsNullOrWhiteSpace(provider) || string.Equals(provider, "foundry", StringComparison.OrdinalIgnoreCase);
+
+    internal static string EffectiveProtocol(string? protocol)
+        => string.IsNullOrWhiteSpace(protocol) || string.Equals(protocol, "chat_completions", StringComparison.OrdinalIgnoreCase)
+            ? "chat_completions"
+            : protocol.Trim().ToLowerInvariant();
+}
+
+public sealed class CopilotSdkDriver : IOrgModelDriver
+{
+    private readonly CopilotSdkAgentHost _host;
+
+    public CopilotSdkDriver(OrgRuntimeConfig config)
+    {
+        _host = new CopilotSdkAgentHost(config.CopilotBinding, config.BaseDirectory);
+    }
+
+    public string Name => "copilot_sdk";
+    public void Validate(OrgRuntimeConfig config) { }
+    public IChatClient? TryCreateChatClient(ModelTierBinding tier) => null;
+    public bool HandlesJudge(DecisionTierBinding tier) => false;
+    public Task<JudgeExecutionResult> EvaluateJudgeAsync(JudgeDecl judge, IReadOnlyList<object?> evidence, CancellationToken cancellationToken)
+        => throw new InvalidOperationException("The Copilot SDK driver does not evaluate judges.");
+    public Func<string, string, float[]?>? TryCreateEmbedder() => null;
+
+    public async Task<PreparedModelAgent> PrepareAgentAsync(ModelAgentRequest request)
+    {
+        var budgetCts = CancellationTokenSource.CreateLinkedTokenSource(request.CancellationToken);
+        var (agent, budget) = await _host.CreateAgentAsync(
+            request.Agent,
+            request.Tier,
+            request.Instructions,
+            request.Tools,
+            request.MaxTotalTokens,
+            budgetCts,
+            request.Compaction,
+            request.CancellationToken).ConfigureAwait(false);
+        return new PreparedModelAgent
+        {
+            Agent = agent,
+            RunToken = budgetCts.Token,
+            ReadBudget = () => new HarnessBudgetSnapshot(budget.InputTokens, budget.OutputTokens, budget.ExceededReason),
+            Release = () =>
+            {
+                budgetCts.Dispose();
+                return ValueTask.CompletedTask;
+            }
+        };
+    }
+
+    public ValueTask DisposeAsync() => _host.DisposeAsync();
+}

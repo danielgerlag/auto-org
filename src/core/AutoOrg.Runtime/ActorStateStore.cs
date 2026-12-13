@@ -6,7 +6,7 @@ using System.Text;
 using System.Text.Json;
 using AutoOrg.Core;
 
-namespace AutoOrg.Runtime.Foundry;
+namespace AutoOrg.Runtime;
 
 public sealed record ActorDeliveryEffect(string EffectId, OutboxEffect Effect, OrgEnvelope? Envelope = null);
 public sealed record ActorDeliveryBatch(

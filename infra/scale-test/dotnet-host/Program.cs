@@ -4,6 +4,10 @@ using AutoOrg.Core;
 using AutoOrg.Persistence.Postgres;
 using AutoOrg.Runtime.Foundry;
 using Npgsql;
+using AutoOrg.Runtime;
+using AutoOrg.Runtime.Maf;
+
+FoundryModelDriver.Register();
 
 PostgresPersistence.Register();
 
@@ -63,7 +67,7 @@ for (int attempt = 1; attempt <= 60; attempt++)
 }
 
 var bundle = OrgBundle.FromManifestJson(await File.ReadAllTextAsync(bundlePath), ProofPolicy.DevBfs);
-var config = FoundryRuntimeConfig.FromBindingsFile(bindingsPath, bundle.Spec);
+var config = OrgRuntimeConfig.FromBindingsFile(bindingsPath, bundle.Spec);
 var router = new OrgClusterRouter(podIp, $"http://{podIp}:{peerPort}", headlessHost, peerPort);
 var currentIngressPod = new AsyncLocal<string>();
 

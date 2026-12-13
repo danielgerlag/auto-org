@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from autoorg.foundry_drivers import LangGraphFoundryAgentRunner
+from autoorg.agent_runner import LangGraphAgentRunner
 from autoorg_core.memory_backends import ScopedMemoryBroker
 from autoorg_core.thread_store import InMemoryThreadStore
 
@@ -63,7 +63,7 @@ def test_thread_context_covers_fresh_load_compaction_model_tools_and_save():
                      "tools": [{"name": "Probe", "opDecls": [{"name": "apply", "params": [], "returnType": "Str"}]}]}}
     client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
     def runner():
-        return LangGraphFoundryAgentRunner(bundle, client, {"tier": {"deployment": "fake"}},
+        return LangGraphAgentRunner(bundle, client, {"tier": {"deployment": "fake"}},
             ScopedMemoryBroker(bundle), store, {"Probe": tool}, None, lambda *args: None,
             bindings={"threads": {"compaction": {"strategy": "sliding_window", "trigger_tokens": 1}}},
             custom_compactor=compact)

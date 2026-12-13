@@ -1,8 +1,9 @@
 using AutoOrg.Core;
-using AutoOrg.Runtime.Foundry;
 using AutoOrg.Verify;
 using SalesOrg;
 using SalesOrg.Contracts;
+using AutoOrg.Runtime;
+using AutoOrg.Runtime.Maf;
 
 var dir = File.Exists(Path.Combine(Directory.GetCurrentDirectory(), "sales-org.aorg"))
     ? Directory.GetCurrentDirectory()
@@ -35,8 +36,8 @@ IOrgToolAdapter[] tools =
     TypedContractBridge.AdaptTool<ILedgerApiTool>(new LedgerApiTool(books))
 ];
 
-var foundry = FoundryRuntimeConfig.FromBindingsFile(Path.Combine(dir, "bindings", "aorg.dev.toml"), spec);
-var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, foundry, tools, new SalesVpApprovalHandler(), new SalesExterns());
+var config = OrgRuntimeConfig.FromBindingsFile(Path.Combine(dir, "bindings", "aorg.dev.toml"), spec);
+var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, config, tools, new SalesVpApprovalHandler(), new SalesExterns());
 
 // Seed shared organizational memory
 engine.Memory.SeedKeyValue(SalesOrgNames.Memories.ProductCatalog, "CLOUD-PRO", "Cloud Pro Analytics Seat — $500/unit, instant provisioning, 99.9% SLA.");

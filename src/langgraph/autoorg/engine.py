@@ -42,9 +42,20 @@ from autoorg_core.telemetry import JsonlReplayRecorder, OrgTelemetry
 from autoorg_core.thread_store import InMemoryThreadStore, JsonDirThreadStore, ThreadStore
 from autoorg_core.tool_drivers import build_declarative_tools
 from .checkpointer import create_checkpointer
+from .bedrock_drivers import (
+    BedrockConverseClient,
+    BedrockJudgeDriver,
+    RoutingJudgeDriver,
+    bindings_need_converse_client,
+    bindings_use_bedrock,
+    create_bedrock_runtime_client,
+    require_bedrock_region,
+    resolve_bedrock_settings,
+    validate_bedrock_bindings,
+)
+from .agent_runner import LangGraphAgentRunner
 from .foundry_drivers import (
     FoundryJudgeDriver,
-    LangGraphFoundryAgentRunner,
     create_foundry_openai_client,
 )
 
@@ -84,6 +95,16 @@ class AutoOrgLangGraphEngine:
 
         endpoint = os.environ.get("FOUNDRY_ENDPOINT") or self.bindings.get("foundry", {}).get("endpoint", "")
         self.openai_client = create_foundry_openai_client(endpoint) if endpoint else None
+        self.bedrock_settings = resolve_bedrock_settings(self.bindings)
+        self.bedrock_client: BedrockConverseClient | None = None
+        if bindings_use_bedrock(self.bindings):
+            validate_bedrock_bindings(self.bindings)
+            require_bedrock_region(self.bedrock_settings)
+        if bindings_need_converse_client(self.bindings):
+            self.bedrock_client = BedrockConverseClient(
+                create_bedrock_runtime_client(self.bedrock_settings),
+                region=self.bedrock_settings.region,
+            )
 
         def embed_factory(deployment: str):
             def _embed(text: str) -> list[float] | None:
@@ -179,8 +200,10 @@ class AutoOrgLangGraphEngine:
 
         model_tiers = self.bindings.get("models", {}).get("tiers", {})
         decision_tiers = self.bindings.get("judges", {}).get("decision_tiers", {})
-        self.judge_driver = FoundryJudgeDriver(self.openai_client, decision_tiers, foundry_endpoint=endpoint)
-        self.agent_runner = LangGraphFoundryAgentRunner(
+        foundry_judge = FoundryJudgeDriver(self.openai_client, decision_tiers, foundry_endpoint=endpoint) if self.openai_client is not None else None
+        bedrock_judge = BedrockJudgeDriver(self.bedrock_client, decision_tiers) if self.bedrock_client is not None else None
+        self.judge_driver = RoutingJudgeDriver(decision_tiers, foundry_judge, bedrock_judge)
+        self.agent_runner = LangGraphAgentRunner(
             bundle=bundle,
             client=self.openai_client,
             model_tiers=model_tiers,
@@ -195,6 +218,8 @@ class AutoOrgLangGraphEngine:
             bindings=self.bindings,
             custom_compactor=compactor,
             budgets=self.budgets,
+            bedrock=self.bedrock_client,
+            bedrock_settings=self.bedrock_settings,
         )
 
         if checkpointer is not None:

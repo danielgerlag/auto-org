@@ -6,6 +6,8 @@ using AutoOrg.Core;
 using AutoOrg.Runtime.Foundry;
 using AutoOrg.Verify;
 using Xunit;
+using AutoOrg.Runtime;
+using AutoOrg.Runtime.Maf;
 
 namespace AutoOrg.Tests;
 
@@ -124,7 +126,7 @@ public sealed class IngressAndSignedApprovalTests
         });
         using var broker = new WebhookHumanApprovalBroker(verifier, $"http://127.0.0.1:{receiverPort}/notify", cardFormat: "slack", timeout: TimeSpan.FromSeconds(10));
         var payout = new MemPayoutTool();
-        var cfg = new FoundryRuntimeConfig("", new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>());
+        var cfg = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>());
         await using var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, cfg, [payout], broker);
         using var egress = new WebhookEgressDispatcher(engine, $"http://127.0.0.1:{receiverPort}/egress", egressSecret);
 

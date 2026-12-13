@@ -15,9 +15,9 @@ Building a new execution target such as Google ADK, Temporal, or TypeScript Dura
 
 ### 1. Microsoft Agent Framework, Foundry, and GitHub Copilot SDK (`AutoOrg.Runtime.Foundry`)
 
-- **Multi-protocol and multi-harness support.** Binds `/openai/v1/responses` (`GetResponsesClient().AsAIAgent(...)`), `/openai/v1/chat/completions` (`ChatClientAgent`), and the GitHub Copilot SDK (`provider = "copilot_sdk"` via `Microsoft.Agents.AI.GitHub.Copilot`) per model tier in `bindings/aorg.<env>.toml`. Switching tiers or harnesses requires no `.aorg` edits.
+- **Multi-protocol and multi-harness support.** Binds `/openai/v1/responses` (`GetResponsesClient().AsAIAgent(...)`), `/openai/v1/chat/completions` (`ChatClientAgent`), Amazon Bedrock Converse (`provider = "bedrock"`), and the GitHub Copilot SDK (`provider = "copilot_sdk"` via `Microsoft.Agents.AI.GitHub.Copilot`) per model tier in `bindings/aorg.<env>.toml`. Switching tiers or harnesses requires no `.aorg` edits. Bedrock uses the AWS SDK credential chain (task role on ECS, no API key). See [Amazon Bedrock](/bedrock).
 - **Hard harness ceilings and capability jailing.** Wraps Foundry clients in `OrgHarnessEnforcingChatClient` (enforcing `max_turns` and `max_tokens`) and jails Copilot SDK sessions via `AvailableTools`, fail-closed `OnPermissionRequest`, and `OnPreToolUse` `max_turns` checks.
-- **System-1 `FoundryJudgeDriver`.** Supports both single-pass zero-output-token `Microsoft-Decision-1.1` (`mode = "native_decisions"`) and single-digit calibrated `logprobs` (`mode = "calibrated_logprobs"`).
+- **System-1 judges.** `FoundryJudgeDriver` supports single-pass zero-output-token `Microsoft-Decision-1.1` (`mode = "native_decisions"`) and single-digit calibrated `logprobs` (`mode = "calibrated_logprobs"`). `BedrockJudgeDriver` (`provider = "bedrock"`, `mode = "constrained_token"`) reads one digit from Converse and fails closed on guardrail stops.
 - **Plane 2 Roslyn bridge.** Implement the compiler-projected `I*Tool` interface and register it with `TypedContractBridge.AdaptTool<IPaymentApiTool>(impl)`.
 - **Durable actor state and outbox recovery.** Bind `[actors] backend = "json_dir"` (or pass a custom `IActorStateStore`) and call `RecoverPendingOutboxesAsync()` on boot. See [Persistence and crash recovery](/persistence) for the full comparison across MAF, Orleans, and LangGraph.
 
@@ -56,7 +56,7 @@ done = graph.invoke(Command(resume={"approved": True, "principal": "manager@exam
 ```
 
 - **`CapabilityStoreProxy`.** Wraps LangGraph's native `BaseStore`, routing `propose` writes into `("staging", store_name)` until curated.
-- **Declarative Deep Agents (`provider = "deepagents"`).** Install `autoorg-langgraph[deepagents]` and set `provider = "deepagents"` on any model tier in `bindings/aorg.<env>.toml`. The runtime executes that agent on `create_deep_agent(...)` with `.aorg` tool filtering (`AgentMiddleware`), an ephemeral `StateBackend`, and hard `max_turns`/`max_tokens` ceilings, without changing the `.aorg` file.
+- **Declarative Deep Agents (`provider = "deepagents"`).** Install `autoorg-langgraph[deepagents]` and set `provider = "deepagents"` on any model tier in `bindings/aorg.<env>.toml`. The runtime executes that agent on `create_deep_agent(...)` with `.aorg` tool filtering (`AgentMiddleware`), an ephemeral `StateBackend`, and hard `max_turns`/`max_tokens` ceilings, without changing the `.aorg` file. Set `backend_provider = "bedrock"` (and install `autoorg-langgraph[bedrock]`) to run that harness on Bedrock Converse instead of Foundry.
 - **Cross-correlation guard.** `assert_embedded_graph_safe(bundle)` statically rejects single-thread LangGraph embedding if an org contains singleton actors, which require Ray or Dapr actor backends instead.
 
 ---

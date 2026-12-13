@@ -3,6 +3,8 @@
   <ItemGroup>
     <ProjectReference Include="..\..\..\src\core\AutoOrg.Core\AutoOrg.Core.csproj" />
     <ProjectReference Include="..\..\..\src\core\AutoOrg.Verify\AutoOrg.Verify.csproj" />
+    <ProjectReference Include="..\..\..\src\maf\AutoOrg.Runtime.Maf\AutoOrg.Runtime.Maf.csproj" />
+    <ProjectReference Include="..\..\..\src\core\AutoOrg.Runtime\AutoOrg.Runtime.csproj" />
     <ProjectReference Include="..\..\..\src\maf\AutoOrg.Runtime.Foundry\AutoOrg.Runtime.Foundry.csproj" />
     <!-- Plane 2: Roslyn Incremental Source Generator emitting pure zero-logic DTOs & I*Tool interfaces -->
     <ProjectReference Include="..\..\..\src\maf\AutoOrg.Contracts.Generator\AutoOrg.Contracts.Generator.csproj"

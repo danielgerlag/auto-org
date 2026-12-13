@@ -2,6 +2,8 @@ using AutoOrg.Core;
 using AutoOrg.Runtime.Foundry;
 using AutoOrg.Verify;
 using AutoOrg.Visualizer;
+using AutoOrg.Runtime;
+using AutoOrg.Runtime.Maf;
 
 namespace AutoOrg.Tests;
 
@@ -112,7 +114,7 @@ public class AutoOrgTests
     {
         var repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));
         var spec = AorgParser.Parse(File.ReadAllText(Path.Combine(repoRoot, "examples", "MiniSoftwareFactory", "factory.aorg")));
-        var cfg = new FoundryRuntimeConfig("https://example.invalid",
+        var cfg = new OrgRuntimeConfig(
             new Dictionary<string, ModelTierBinding>
             {
                 ["coding-frontier"] = new("gpt-6.2-sol", "responses"),
@@ -452,7 +454,7 @@ public class AutoOrgTests
         var proof = OrgModelChecker.Verify(spec, spec.Verifications[0]);
         var bundle = OrgBundle.Build(spec, src, new ProofAttestation("dev_bfs", proof.Passed, proof.ExploredStates, proof.TransitionsExplored, ["NeverAutoApproveOver50"], "test"));
 
-        var cfg = new FoundryRuntimeConfig("https://localhost.invalid",
+        var cfg = new OrgRuntimeConfig(
             new Dictionary<string, ModelTierBinding>(),
             new Dictionary<string, DecisionTierBinding>());
         var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, cfg, [], new NoopApprovalHandler());

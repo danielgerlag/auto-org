@@ -2,7 +2,7 @@ using System.Diagnostics;
 using System.Text.Json;
 using AutoOrg.Core;
 
-namespace AutoOrg.Runtime.Foundry;
+namespace AutoOrg.Runtime;
 
 /// <summary>
 /// Built-in zero-dependency W3C OpenTelemetry ActivitySource for auto-org runtime spans:

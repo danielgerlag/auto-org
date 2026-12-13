@@ -4,7 +4,7 @@ using System.Text;
 using System.Text.Json;
 using AutoOrg.Core;
 
-namespace AutoOrg.Runtime.Foundry;
+namespace AutoOrg.Runtime;
 
 public sealed record DueReminderTick(
     string ActorName,

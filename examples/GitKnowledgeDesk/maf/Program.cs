@@ -1,6 +1,7 @@
 using AutoOrg.Core;
-using AutoOrg.Runtime.Foundry;
 using AutoOrg.Verify;
+using AutoOrg.Runtime;
+using AutoOrg.Runtime.Maf;
 
 var exampleDir = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", ".."));
 var specPath = Path.Combine(exampleDir, "knowledge-desk.aorg");
@@ -14,7 +15,7 @@ if (!proof.Passed)
 
 var bundle = OrgBundle.Build(spec, specSource, new ProofAttestation(
     "dev_bfs", true, proof.ExploredStates, proof.TransitionsExplored, ["NonNegativePublished"], "demo"));
-var config = FoundryRuntimeConfig.FromBindingsFile(bindingsPath, spec);
+var config = OrgRuntimeConfig.FromBindingsFile(bindingsPath, spec);
 
 await using var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, config, [], new AutoApproveHumanHandler());
 var mg = (GitMemoryGraphBackend)engine.Memory.GetSharedBackend("OrgKnowledge");

@@ -271,6 +271,7 @@ class Verifier:
 using AutoOrg.Core;
 using AutoOrg.Runtime;
 using AutoOrg.Runtime.Foundry;
+using AutoOrg.Runtime.Maf;
 using SimpleSupportDesk.Contracts;
 using System.Net;
 using System.Net.Http.Json;

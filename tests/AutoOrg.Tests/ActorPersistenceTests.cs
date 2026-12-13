@@ -2,6 +2,8 @@ using AutoOrg.Core;
 using AutoOrg.Runtime.Foundry;
 using AutoOrg.Verify;
 using Xunit;
+using AutoOrg.Runtime;
+using AutoOrg.Runtime.Maf;
 
 namespace AutoOrg.Tests;
 
@@ -84,7 +86,7 @@ public sealed class ActorPersistenceTests
                 """);
 
             var bundle = BuildVerifiedBundle();
-            var cfg = FoundryRuntimeConfig.FromBindingsFile(bindingsPath, bundle.Spec);
+            var cfg = OrgRuntimeConfig.FromBindingsFile(bindingsPath, bundle.Spec);
 
             var tool1 = new FlakyPayoutTool(failFirst: false);
             await using (var engine1 = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, cfg, [tool1], new AutoApproveHumanHandler()))
@@ -124,7 +126,7 @@ public sealed class ActorPersistenceTests
         try
         {
             var bundle = BuildVerifiedBundle();
-            var cfg = new FoundryRuntimeConfig("", new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>(),
+            var cfg = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>(),
                 BaseDirectory: tmpDir, ActorBinding: new ActorStoreBindingEntry("json_dir", "actors"));
 
             // Engine 1 crashes during Phase 2B after Phase 2A already durably persisted state + pending outbox
@@ -260,8 +262,7 @@ public sealed class ActorPersistenceTests
         Assert.True(rep.Passed);
         var bundle = OrgBundle.Build(spec, chainSpec, new ProofAttestation(
             "dev_bfs", true, rep.ExploredStates, rep.TransitionsExplored, ["BoundedHops"], "test"));
-        var cfg = new FoundryRuntimeConfig(
-            "http://localhost",
+        var cfg = new OrgRuntimeConfig(
             new Dictionary<string, ModelTierBinding>(),
             new Dictionary<string, DecisionTierBinding>());
         await using var podA = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, cfg, [], new AutoApproveHumanHandler());

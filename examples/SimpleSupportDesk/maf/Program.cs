@@ -1,8 +1,9 @@
 using AutoOrg.Core;
-using AutoOrg.Runtime.Foundry;
 using AutoOrg.Verify;
 using SimpleSupportDesk;
 using SimpleSupportDesk.Contracts;
+using AutoOrg.Runtime;
+using AutoOrg.Runtime.Maf;
 
 // 1. Parse, formally verify, and seal a Proof-Carrying OrgBundle (Plane 1)
 var deskDir = File.Exists(Path.Combine(Directory.GetCurrentDirectory(), "desk.aorg"))
@@ -33,14 +34,14 @@ for (int i = 0; i < args.Length - 1; i++)
 }
 
 // 2. Load declarative `bindings/aorg.dev.toml` (validates [tunables] against proven .aorg bounds!)
-var foundry = FoundryRuntimeConfig.FromBindingsFile(Path.Combine(deskDir, "bindings", "aorg.dev.toml"), spec);
+var config = OrgRuntimeConfig.FromBindingsFile(Path.Combine(deskDir, "bindings", "aorg.dev.toml"), spec);
 
 var payments = new PaymentApiTool();
 
 var engine = new OrgFabricEngine(
     bundle,
     ProofPolicy.DevBfs,
-    foundry,
+    config,
     toolAdapters: [TypedContractBridge.AdaptTool<IPaymentApiTool>(payments)],
     approvalHandler: new AutoManagerApproval());
 
