@@ -5,23 +5,27 @@ namespace AutoOrg.Server;
 
 public sealed record AutoOrgServerOptions
 {
-    public string Mode { get; init; } = "appliance";
-    public string? SpecPath { get; init; }
-    public string? BundlePath { get; init; }
-    public string? BindingsPath { get; init; }
+    public string Mode { get; init; } = Environment.GetEnvironmentVariable("AORG_MODE") ?? "appliance";
+    public string? SpecPath { get; init; } = Environment.GetEnvironmentVariable("AORG_SPEC");
+    public string? BundlePath { get; init; } = Environment.GetEnvironmentVariable("AORG_BUNDLE");
+    public string? BindingsPath { get; init; } = Environment.GetEnvironmentVariable("AORG_BINDINGS");
     public ProofPolicy? ProofPolicyOverride { get; init; }
-    public string ClusterMode { get; init; } = "none"; // "none" | "rendezvous" | "orleans"
+    public string ClusterMode { get; init; } = Environment.GetEnvironmentVariable("AORG_CLUSTER") ?? "none"; // "none" | "rendezvous" | "orleans"
     public string BindHost { get; init; } = "0.0.0.0";
     public int Port { get; init; } = 8080;
     public int? AdminPort { get; init; }
     public bool EnableUi { get; init; }
     public bool Watch { get; init; }
     public bool MockTools { get; init; }
-    public string? ApprovalModeOverride { get; init; } // "interactive" | "auto" | "deferred" | "webhook"
+    public string? ApprovalModeOverride { get; init; } = Environment.GetEnvironmentVariable("AORG_APPROVALS"); // "interactive" | "auto" | "deferred" | "webhook"
 
-    // Clustering / K8s options (env-var friendly)
-    public string PodIp { get; init; } = Environment.GetEnvironmentVariable("POD_IP") ?? "127.0.0.1";
-    public string PodName { get; init; } = Environment.GetEnvironmentVariable("POD_NAME") ?? Environment.MachineName;
+    // Clustering / K8s / Azure Container Apps options (env-var friendly)
+    public string PodIp { get; init; } = Environment.GetEnvironmentVariable("POD_IP")
+        ?? Environment.GetEnvironmentVariable("CONTAINER_APP_REPLICA_NAME")
+        ?? "127.0.0.1";
+    public string PodName { get; init; } = Environment.GetEnvironmentVariable("POD_NAME")
+        ?? Environment.GetEnvironmentVariable("CONTAINER_APP_REPLICA_NAME")
+        ?? Environment.MachineName;
     public string? HeadlessDnsHost { get; init; } = Environment.GetEnvironmentVariable("CLUSTER_HEADLESS_HOST");
     public string? ClusterSecret { get; init; } = Environment.GetEnvironmentVariable("AORG_CLUSTER_SECRET");
     public int? PeerPortOverride { get; init; }

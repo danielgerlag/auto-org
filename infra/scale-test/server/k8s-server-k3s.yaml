@@ -1,0 +1,360 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: autoorg-server-scale
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: aorg-server-configs
+  namespace: autoorg-server-scale
+data:
+  aorg.appliance.toml: |
+    [actors]
+    backend = "postgres"
+    connection_string = "Host=postgres;Port=5432;Database=aorg_appliance;Username=autoorg;Password=autoorg"
+
+    [memories.OrderAuditLog]
+    backend = "postgres_log"
+    connection_string = "Host=postgres;Port=5432;Database=aorg_appliance;Username=autoorg;Password=autoorg"
+
+    [tools.InventoryApi]
+    backend = "http"
+    url = "http://tool-sink:9000/inventory"
+    timeout_seconds = 15
+
+    [tools.PaymentApi]
+    backend = "http"
+    url = "http://tool-sink:9000/payment"
+    timeout_seconds = 15
+
+    [server]
+    admin_api_key = "k3s-scale-admin-key"
+    approval_mode = "deferred"
+
+  aorg.api.toml: |
+    [actors]
+    backend = "postgres"
+    connection_string = "Host=postgres;Port=5432;Database=aorg_api;Username=autoorg;Password=autoorg"
+
+    [memories.OrderAuditLog]
+    backend = "postgres_log"
+    connection_string = "Host=postgres;Port=5432;Database=aorg_api;Username=autoorg;Password=autoorg"
+
+    [tools.InventoryApi]
+    backend = "http"
+    url = "http://tool-sink:9000/inventory"
+    timeout_seconds = 15
+
+    [tools.PaymentApi]
+    backend = "http"
+    url = "http://tool-sink:9000/payment"
+    timeout_seconds = 15
+
+    [server]
+    admin_api_key = "k3s-scale-admin-key"
+    approval_mode = "deferred"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: postgres
+  namespace: autoorg-server-scale
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: postgres
+  template:
+    metadata:
+      labels:
+        app: postgres
+    spec:
+      containers:
+        - name: postgres
+          image: postgres:16-alpine
+          env:
+            - name: POSTGRES_USER
+              value: autoorg
+            - name: POSTGRES_PASSWORD
+              value: autoorg
+            - name: POSTGRES_DB
+              value: aorg_appliance
+          ports:
+            - containerPort: 5432
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-U", "autoorg"]
+            initialDelaySeconds: 2
+            periodSeconds: 2
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+  namespace: autoorg-server-scale
+spec:
+  selector:
+    app: postgres
+  ports:
+    - port: 5432
+      targetPort: 5432
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: tool-sink
+  namespace: autoorg-server-scale
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: tool-sink
+  template:
+    metadata:
+      labels:
+        app: tool-sink
+    spec:
+      containers:
+        - name: tool-sink
+          image: autoorg-tool-sink:local
+          imagePullPolicy: Never
+          ports:
+            - containerPort: 9000
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 9000
+            initialDelaySeconds: 1
+            periodSeconds: 2
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: tool-sink
+  namespace: autoorg-server-scale
+spec:
+  type: LoadBalancer
+  selector:
+    app: tool-sink
+  ports:
+    - name: internal
+      port: 9000
+      targetPort: 9000
+    - name: external
+      port: 19000
+      targetPort: 9000
+---
+# 1. aorg-server Appliance Mode (--mode appliance --cluster rendezvous --port 8080 --admin-port 8081)
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: aorg-appliance
+  namespace: autoorg-server-scale
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: aorg-appliance
+  template:
+    metadata:
+      labels:
+        app: aorg-appliance
+    spec:
+      containers:
+        - name: aorg-server
+          image: autoorg-server:local
+          imagePullPolicy: Never
+          args:
+            - "--mode"
+            - "appliance"
+            - "--spec"
+            - "/app/order-mesh.aorg"
+            - "--bindings"
+            - "/config/aorg.appliance.toml"
+            - "--cluster"
+            - "rendezvous"
+            - "--port"
+            - "8080"
+            - "--admin-port"
+            - "8081"
+            - "--approvals"
+            - "deferred"
+          env:
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: CLUSTER_HEADLESS_HOST
+              value: aorg-appliance-headless
+            - name: AORG_CLUSTER_SECRET
+              value: k3s-cluster-secret-42
+          ports:
+            - name: public
+              containerPort: 8080
+            - name: admin
+              containerPort: 8081
+          volumeMounts:
+            - name: cfg
+              mountPath: /config
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 2
+            periodSeconds: 2
+      volumes:
+        - name: cfg
+          configMap:
+            name: aorg-server-configs
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: aorg-appliance-headless
+  namespace: autoorg-server-scale
+spec:
+  clusterIP: None
+  selector:
+    app: aorg-appliance
+  ports:
+    - name: admin
+      port: 8081
+      targetPort: 8081
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: aorg-appliance-pub
+  namespace: autoorg-server-scale
+spec:
+  type: LoadBalancer
+  selector:
+    app: aorg-appliance
+  ports:
+    - port: 18080
+      targetPort: 8080
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: aorg-appliance-admin
+  namespace: autoorg-server-scale
+spec:
+  type: LoadBalancer
+  selector:
+    app: aorg-appliance
+  ports:
+    - port: 18081
+      targetPort: 8081
+---
+# 2. aorg-server Multi-Org API Mode (--mode api --cluster rendezvous --registry-postgres ... --port 8080 --admin-port 8081)
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: aorg-api
+  namespace: autoorg-server-scale
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: aorg-api
+  template:
+    metadata:
+      labels:
+        app: aorg-api
+    spec:
+      containers:
+        - name: aorg-server
+          image: autoorg-server:local
+          imagePullPolicy: Never
+          args:
+            - "--mode"
+            - "api"
+            - "--bindings"
+            - "/config/aorg.api.toml"
+            - "--registry-postgres"
+            - "Host=postgres;Port=5432;Database=aorg_api;Username=autoorg;Password=autoorg"
+            - "--cluster"
+            - "rendezvous"
+            - "--port"
+            - "8080"
+            - "--admin-port"
+            - "8081"
+            - "--approvals"
+            - "deferred"
+          env:
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: CLUSTER_HEADLESS_HOST
+              value: aorg-api-headless
+            - name: AORG_CLUSTER_SECRET
+              value: k3s-cluster-secret-42
+          ports:
+            - name: public
+              containerPort: 8080
+            - name: admin
+              containerPort: 8081
+          volumeMounts:
+            - name: cfg
+              mountPath: /config
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 2
+            periodSeconds: 2
+      volumes:
+        - name: cfg
+          configMap:
+            name: aorg-server-configs
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: aorg-api-headless
+  namespace: autoorg-server-scale
+spec:
+  clusterIP: None
+  selector:
+    app: aorg-api
+  ports:
+    - name: admin
+      port: 8081
+      targetPort: 8081
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: aorg-api-pub
+  namespace: autoorg-server-scale
+spec:
+  type: LoadBalancer
+  selector:
+    app: aorg-api
+  ports:
+    - port: 18090
+      targetPort: 8080
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: aorg-api-admin
+  namespace: autoorg-server-scale
+spec:
+  type: LoadBalancer
+  selector:
+    app: aorg-api
+  ports:
+    - port: 18091
+      targetPort: 8081

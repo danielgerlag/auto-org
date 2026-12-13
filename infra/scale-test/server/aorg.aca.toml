@@ -1,0 +1,21 @@
+[actors]
+backend = "postgres"
+connection_string = "${POSTGRES_CONN}"
+
+[memories.OrderAuditLog]
+backend = "postgres_log"
+connection_string = "${POSTGRES_CONN}"
+
+[tools.InventoryApi]
+backend = "http"
+url = "${TOOL_SINK_URL}/inventory"
+timeout_seconds = 20
+
+[tools.PaymentApi]
+backend = "http"
+url = "${TOOL_SINK_URL}/payment"
+timeout_seconds = 20
+
+[server]
+admin_api_key = "${ADMIN_API_KEY}"
+approval_mode = "deferred"

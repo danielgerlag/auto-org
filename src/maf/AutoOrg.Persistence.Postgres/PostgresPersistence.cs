@@ -636,7 +636,8 @@ public sealed class PostgresActorStateStore : IActorStateStore
         cmd.Parameters.AddWithValue("k", key);
         var raw = await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false) as string;
         if (string.IsNullOrWhiteSpace(raw)) return null;
-        return ActorStateCodec.DeserializeEntry(raw, new Dictionary<string, ActorDecl>(StringComparer.Ordinal) { [actor.Name] = actor });
+        var map = new Dictionary<string, ActorDecl>(StringComparer.Ordinal) { [actorName] = actor, [actor.Name] = actor };
+        return ActorStateCodec.DeserializeEntry(raw, map);
     }
 
     public async Task<IAsyncDisposable> AcquireDistributedLockAsync(
@@ -707,7 +708,7 @@ public sealed class PostgresActorStateStore : IActorStateStore
         await using var cmd = new NpgsqlCommand("""
             SELECT payload_json::text
             FROM autoorg_actors
-            WHERE jsonb_array_length(COALESCE(payload_json->'pending_outbox', '[]'::jsonb)) > 0
+            WHERE jsonb_array_length(COALESCE(payload_json->'PendingOutbox', payload_json->'pending_outbox', '[]'::jsonb)) > 0
               AND updated_at < NOW() - (@sec * INTERVAL '1 second')
             """, conn);
         cmd.Parameters.AddWithValue("sec", Math.Max(0.1, minAge.TotalSeconds));
@@ -754,7 +755,7 @@ public sealed class PostgresActorStateStore : IActorStateStore
         await conn.OpenAsync(ct).ConfigureAwait(false);
         await using var cmd = new NpgsqlCommand("""
             UPDATE autoorg_actors
-            SET payload_json = jsonb_set(payload_json, '{pending_outbox}', '[]'::jsonb, true),
+            SET payload_json = jsonb_set(payload_json, '{PendingOutbox}', '[]'::jsonb, true),
                 updated_at = NOW()
             WHERE actor_name = @a AND actor_key = @k
             """, conn);
