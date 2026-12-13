@@ -33,6 +33,13 @@ public sealed class TlaVerificationTests
             "StashAndApprovalGate");
         Assert.True(stash.Passed, stash.RawOutput);
         Assert.True(stash.DistinctStates > 10);
+
+        var cluster = TlcRunner.VerifyFile(
+            Path.Combine(root, "specs", "tla", "ClusterOutboxProtocol.tla"),
+            Path.Combine(root, "specs", "tla", "ClusterOutboxProtocol.cfg"),
+            "ClusterOutboxProtocol");
+        Assert.True(cluster.Passed, cluster.RawOutput);
+        Assert.True(cluster.DistinctStates > 1000);
     }
 
     [Fact]
