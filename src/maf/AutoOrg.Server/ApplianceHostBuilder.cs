@@ -667,6 +667,20 @@ public static class ApplianceHostBuilder
                 ? Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401)
                 : Results.Json(engine.FlightLog));
 
+        app.MapGet("/openapi.json", (HttpContext ctx) =>
+            !security.AuthorizeRead(ctx)
+                ? Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401)
+                : Results.Content(
+                    ServerOpenApi.BuildApplianceJson(engine.ActiveBundle.Spec, engine.ActiveBundle, options, isOrleans: false),
+                    "application/json; charset=utf-8"));
+
+        app.MapGet("/docs", (HttpContext ctx) =>
+            !security.AuthorizeRead(ctx)
+                ? Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401)
+                : Results.Content(
+                    ServerOpenApi.BuildDocsHtml($"aorg-server — {engine.ActiveBundle.Spec.Name}", "/openapi.json"),
+                    "text/html; charset=utf-8"));
+
         if (options.EnableUi)
         {
             var emittedTla = bundle.Spec.Verifications.Count > 0
@@ -902,6 +916,20 @@ public static class ApplianceHostBuilder
                     : memory.CurateStagedProposals("ServerCurator", storeName);
             return Results.Json(new { ok = true, storeName, action, promoted = count });
         });
+
+        app.MapGet("/openapi.json", (HttpContext ctx) =>
+            !security.AuthorizeRead(ctx)
+                ? Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401)
+                : Results.Content(
+                    ServerOpenApi.BuildApplianceJson(bundle.Spec, bundle, options, isOrleans: true),
+                    "application/json; charset=utf-8"));
+
+        app.MapGet("/docs", (HttpContext ctx) =>
+            !security.AuthorizeRead(ctx)
+                ? Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401)
+                : Results.Content(
+                    ServerOpenApi.BuildDocsHtml($"aorg-server (Orleans) — {bundle.Spec.Name}", "/openapi.json"),
+                    "text/html; charset=utf-8"));
 
         var built = new BuiltApplianceServer { App = app, Engine = null, ApprovalBroker = approvalBroker };
         foreach (var d in disposables) built.TrackDisposable(d);

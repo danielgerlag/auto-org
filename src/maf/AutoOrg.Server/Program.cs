@@ -51,11 +51,13 @@ bool color = !Console.IsOutputRedirected
 string C(string code, string s) => color ? $"\x1b[{code}m{s}\x1b[0m" : s;
 
 var displayHost = options.BindHost == "0.0.0.0" ? "127.0.0.1" : options.BindHost;
+var adminOrPort = options.AdminPort ?? options.Port;
 Console.WriteLine(
     $"{C("1;36", "aorg-server")} {C("2", $"v{AutoOrgServerOptions.ServerVersion}")} " +
     $"({C("1", options.Mode)}, cluster={options.ClusterMode}) " +
     $"listening on {C("1;32", $"http://{options.BindHost}:{options.Port}")}" +
     (options.AdminPort is { } ap && ap != options.Port ? $"  {C("33", $"admin: http://{displayHost}:{ap}")}" : "") +
-    (options.EnableUi ? $"  {C("36", $"UI: http://{displayHost}:{options.AdminPort ?? options.Port}/ui")}" : ""));
+    $"  {C("36", $"Docs: http://{displayHost}:{adminOrPort}/docs")}" +
+    (options.EnableUi ? $"  {C("36", $"UI: http://{displayHost}:{adminOrPort}/ui")}" : ""));
 await server.App.RunAsync();
 return 0;

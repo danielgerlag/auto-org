@@ -840,6 +840,50 @@ public static class ControlPlaneHostBuilder
             return Results.Json(new { resolved = true });
         });
 
+        // ==================== OPENAPI 3.1.0 & INTERACTIVE DOCS ====================
+        app.MapGet("/openapi.json", async (HttpContext ctx, CancellationToken reqCt) =>
+        {
+            if (!serverSecurity.AuthorizeRead(ctx))
+                return Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401);
+            var orgs = await registry.ListAsync(reqCt);
+            return Results.Content(
+                ServerOpenApi.BuildControlPlaneJson(options, orgs),
+                "application/json; charset=utf-8");
+        });
+
+        app.MapGet("/docs", (HttpContext ctx) =>
+            !serverSecurity.AuthorizeRead(ctx)
+                ? Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401)
+                : Results.Content(
+                    ServerOpenApi.BuildDocsHtml("aorg-server — Multi-Org Control Plane", "/openapi.json"),
+                    "text/html; charset=utf-8"));
+
+        app.MapGet("/v1/orgs/{orgId}/openapi.json", async (string orgId, HttpContext ctx, CancellationToken reqCt) =>
+        {
+            if (!serverSecurity.AuthorizeRead(ctx))
+                return Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401);
+            if (!OrgIdValidator.IsValid(orgId))
+                return Results.Json(new { ok = false, error = $"Invalid orgId '{orgId}'." }, statusCode: 400);
+            var m = await EnsureOrgUpToDateAsync(orgId, reqCt);
+            if (m is null) return Results.NotFound(new { error = $"Org '{orgId}' not found." });
+            return Results.Content(
+                ServerOpenApi.BuildApplianceJson(m.Engine.ActiveBundle.Spec, m.Engine.ActiveBundle, options, isOrleans: false, orgIdPrefix: orgId),
+                "application/json; charset=utf-8");
+        });
+
+        app.MapGet("/v1/orgs/{orgId}/docs", async (string orgId, HttpContext ctx, CancellationToken reqCt) =>
+        {
+            if (!serverSecurity.AuthorizeRead(ctx))
+                return Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401);
+            if (!OrgIdValidator.IsValid(orgId))
+                return Results.Json(new { ok = false, error = $"Invalid orgId '{orgId}'." }, statusCode: 400);
+            var m = await EnsureOrgUpToDateAsync(orgId, reqCt);
+            if (m is null) return Results.NotFound(new { error = $"Org '{orgId}' not found." });
+            return Results.Content(
+                ServerOpenApi.BuildDocsHtml($"aorg-server — {m.Engine.ActiveBundle.Spec.Name} ({orgId})", $"/v1/orgs/{Uri.EscapeDataString(orgId)}/openapi.json"),
+                "text/html; charset=utf-8");
+        });
+
         // ==================== MULTI-ORG VISUALIZER DASHBOARD (/ui) ====================
         if (options.EnableUi)
         {

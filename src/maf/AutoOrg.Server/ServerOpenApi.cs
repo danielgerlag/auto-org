@@ -1,0 +1,945 @@
+using System.Net;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using AutoOrg.Core;
+
+namespace AutoOrg.Server;
+
+/// <summary>
+/// Generates spec-aware OpenAPI 3.1.0 documents and an interactive HTML reference page
+/// for both Appliance mode (Fabric / Orleans) and Multi-Org Control-Plane mode (`--mode api`).
+/// </summary>
+public static class ServerOpenApi
+{
+    private static readonly JsonSerializerOptions PrettyJson = new() { WriteIndented = true };
+
+    public static string BuildApplianceJson(
+        OrgSpec spec,
+        OrgBundle bundle,
+        AutoOrgServerOptions options,
+        bool isOrleans = false,
+        string? orgIdPrefix = null)
+    {
+        var doc = BuildApplianceDocument(spec, bundle, options, isOrleans, orgIdPrefix);
+        return doc.ToJsonString(PrettyJson);
+    }
+
+    public static JsonObject BuildApplianceDocument(
+        OrgSpec spec,
+        OrgBundle bundle,
+        AutoOrgServerOptions options,
+        bool isOrleans = false,
+        string? orgIdPrefix = null)
+    {
+        string prefix = string.IsNullOrEmpty(orgIdPrefix) ? "/v1" : $"/v1/orgs/{Uri.EscapeDataString(orgIdPrefix)}";
+        string title = string.IsNullOrEmpty(orgIdPrefix)
+            ? $"aorg-server — {spec.Name}"
+            : $"aorg-server — {spec.Name} ({orgIdPrefix})";
+
+        var schemas = BuildSharedSchemas();
+        var enumMap = spec.Enums.ToDictionary(e => e.Name, e => e.Values, StringComparer.Ordinal);
+        foreach (var msg in spec.Messages)
+        {
+            var msgSchema = BuildMessageSchema(msg, enumMap);
+            schemas[$"Msg_{msg.Name}"] = msgSchema;
+            schemas[$"IngressEnvelope_{msg.Name}"] = BuildTypedIngressEnvelopeSchema(msg.Name);
+        }
+
+        var paths = new JsonObject();
+
+        // Health & Ring
+        paths["/healthz"] = new JsonObject
+        {
+            ["get"] = Op(
+                summary: "Liveness and readiness probe",
+                description: "Returns active org metadata, contract/law SHA-256 hashes, cluster mode, and pod identity.",
+                tag: "Health & Cluster",
+                responses: new JsonObject { ["200"] = JsonResp("Server health status", Ref("HealthResponse")) })
+        };
+
+        paths["/ring"] = new JsonObject
+        {
+            ["get"] = Op(
+                summary: "Live cluster membership ring",
+                description: "Returns the active Rendezvous peer list or Orleans silo ring.",
+                tag: "Health & Cluster",
+                security: ReadAuthSecurity(),
+                responses: new JsonObject
+                {
+                    ["200"] = JsonResp("Membership ring", Ref("RingResponse")),
+                    ["401"] = JsonResp("Unauthorized", Ref("ErrorResponse"))
+                })
+        };
+
+        // Spec-aware typed ingress routes for external world handlers
+        var internalPrincipals = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var a in spec.Actors) internalPrincipals.Add(a.Name);
+        foreach (var ag in spec.Agents) internalPrincipals.Add(ag.Name);
+        foreach (var r in spec.Roles) internalPrincipals.Add(r.Name);
+
+        var typedRoutes = new Dictionary<(string Target, string MsgType), HashSet<string>>();
+        foreach (var actor in spec.Actors)
+        {
+            foreach (var h in actor.Handlers)
+            {
+                if (!string.Equals(h.HandlerKind, "message", StringComparison.Ordinal) || h.MsgType == "ApprovalGranted") continue;
+                var extSources = h.AllowedSources.Where(s => !internalPrincipals.Contains(s)).ToList();
+                if (extSources.Count == 0 && h.AllowedSources.Count > 0) continue;
+                var key = (actor.Name, h.MsgType);
+                if (!typedRoutes.TryGetValue(key, out var senders))
+                    typedRoutes[key] = senders = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var src in extSources.Count > 0 ? extSources : ["External"])
+                    senders.Add(src);
+            }
+        }
+        foreach (var agent in spec.Agents)
+        {
+            foreach (var msgType in agent.Receives)
+            {
+                if (msgType == "ApprovalGranted") continue;
+                var key = (agent.Name, msgType);
+                if (!typedRoutes.TryGetValue(key, out var senders))
+                    typedRoutes[key] = senders = new HashSet<string>(StringComparer.Ordinal);
+                senders.Add("External");
+            }
+        }
+
+        foreach (var ((target, msgType), senders) in typedRoutes.OrderBy(kv => kv.Key.Target).ThenBy(kv => kv.Key.MsgType))
+        {
+            string route = $"{prefix}/ingress/{target}/{msgType}";
+            string senderHint = string.Join(", ", senders.OrderBy(s => s));
+            bool hasTyped = schemas.ContainsKey($"IngressEnvelope_{msgType}");
+            paths[route] = new JsonObject
+            {
+                ["post"] = Op(
+                    summary: $"Submit {msgType} to {target}",
+                    description: $"External ingress for `{msgType}` targeting `{target}`. Declared external sender(s): {senderHint}. " +
+                                 "Enforces 1 MiB body limit (413), HMAC signature when configured (401), and internal principal/timer anti-spoofing (403).",
+                    tag: "Ingress (Spec-Typed)",
+                    security: IngressAuthSecurity(),
+                    parameters: IngressHeaderParameters(),
+                    requestBody: JsonBody(hasTyped ? Ref($"IngressEnvelope_{msgType}") : Ref("IngressEnvelope"), required: true),
+                    responses: IngressResponses())
+            };
+        }
+
+        // Generic ingress route
+        paths[$"{prefix}/ingress/{{target}}/{{msgType}}"] = new JsonObject
+        {
+            ["post"] = Op(
+                summary: "Submit an external message envelope",
+                description: "Generic external ingress endpoint. Accepts optional `X-Sender`, `X-Correlation-Id`, and `X-Idempotency-Key` / `Idempotency-Key` header fallbacks when omitted from the JSON body. " +
+                             "Rejects bodies > 1 MiB (413), spoofed internal actors/agents/roles/timers or `ApprovalGranted` (403), and contract/ACL/`ensures` violations (422).",
+                tag: "Ingress",
+                security: IngressAuthSecurity(),
+                parameters: MergeParams(
+                    PathParam("target", "Target actor or agent name declared in the .aorg spec"),
+                    PathParam("msgType", "Message type declared in the .aorg spec"),
+                    IngressHeaderParameters()),
+                requestBody: JsonBody(Ref("IngressEnvelope"), required: true),
+                responses: IngressResponses())
+        };
+
+        if (string.Equals(options.ClusterMode, "rendezvous", StringComparison.OrdinalIgnoreCase))
+        {
+            string deliverRoute = string.IsNullOrEmpty(orgIdPrefix)
+                ? "/internal/deliver"
+                : $"/internal/orgs/{Uri.EscapeDataString(orgIdPrefix)}/deliver";
+            paths[deliverRoute] = new JsonObject
+            {
+                ["post"] = Op(
+                    summary: "Internal Rendezvous peer forwarding",
+                    description: "Mounted only with `--cluster rendezvous`. Authenticated via `X-AutoOrg-Cluster-Secret` when `--cluster-secret` / `AORG_CLUSTER_SECRET` is configured. Admin port only when `--admin-port` is set.",
+                    tag: "Health & Cluster",
+                    security: ClusterSecretSecurity(),
+                    requestBody: JsonBody(Ref("InternalDeliverRequest"), required: true),
+                    responses: new JsonObject
+                    {
+                        ["200"] = JsonResp("Forwarded envelope executed", Obj(
+                            ("ok", BoolProp()), ("executedPod", StrProp()), ("executedPodName", StrProp()))),
+                        ["400"] = JsonResp("Malformed envelope", Ref("ErrorResponse")),
+                        ["401"] = JsonResp("Invalid or missing X-AutoOrg-Cluster-Secret", Ref("ErrorResponse"))
+                    })
+            };
+        }
+
+        // State endpoints
+        if (!isOrleans)
+        {
+            paths[$"{prefix}/state"] = new JsonObject
+            {
+                ["get"] = Op(
+                    summary: "List all in-memory actor states",
+                    description: "Returns a map of actor name -> entity key -> current state fields.",
+                    tag: "State & Observability",
+                    security: ReadAuthSecurity(),
+                    responses: new JsonObject
+                    {
+                        ["200"] = JsonResp("All actor states", new JsonObject { ["type"] = "object", ["additionalProperties"] = true }),
+                        ["401"] = JsonResp("Unauthorized", Ref("ErrorResponse"))
+                    })
+            };
+        }
+
+        paths[$"{prefix}/state/{{actor}}/{{key}}"] = new JsonObject
+        {
+            ["get"] = Op(
+                summary: "Inspect a single actor instance's state",
+                description: "Loads fresh persisted state on distributed stores or Microsoft Orleans grains.",
+                tag: "State & Observability",
+                security: ReadAuthSecurity(),
+                parameters: new JsonArray(
+                    PathParam("actor", "Actor name declared in the .aorg spec"),
+                    PathParam("key", "Actor entity key (use `__singleton__` for singleton actors)")),
+                responses: new JsonObject
+                {
+                    ["200"] = JsonResp("Actor instance state", Obj(
+                        ("actor", StrProp()), ("key", StrProp()),
+                        ("fields", new JsonObject { ["type"] = "object", ["additionalProperties"] = true }))),
+                    ["401"] = JsonResp("Unauthorized", Ref("ErrorResponse")),
+                    ["404"] = JsonResp("Unknown actor or no state for key", Ref("ErrorResponse"))
+                })
+        };
+
+        // Memory endpoints
+        paths[$"{prefix}/memories/{{storeName}}"] = new JsonObject
+        {
+            ["get"] = Op(
+                summary: "Inspect canonical and quarantined memory entries",
+                description: "Returns committed canonical entries and pending `propose`-staged entries awaiting curation.",
+                tag: "Memory & Curation",
+                security: ReadAuthSecurity(),
+                parameters: new JsonArray(PathParam("storeName", "Memory store name declared in the .aorg spec")),
+                responses: new JsonObject
+                {
+                    ["200"] = JsonResp("Memory snapshot", Obj(
+                        ("storeName", StrProp()),
+                        ("canonical", new JsonObject { ["type"] = "array", ["items"] = new JsonObject() }),
+                        ("staged", new JsonObject { ["type"] = "array", ["items"] = new JsonObject() }))),
+                    ["401"] = JsonResp("Unauthorized", Ref("ErrorResponse")),
+                    ["404"] = JsonResp("Unknown memory store", Ref("ErrorResponse"))
+                })
+        };
+
+        paths[$"{prefix}/memories/{{storeName}}/curate"] = new JsonObject
+        {
+            ["post"] = Op(
+                summary: "Promote or discard quarantined memory proposals",
+                description: "Promotes or discards a specific staged entry (`index`) or all staged entries in the store.",
+                tag: "Memory & Curation",
+                security: WriteAuthSecurity(),
+                parameters: new JsonArray(PathParam("storeName", "Memory store name")),
+                requestBody: JsonBody(Ref("CurateRequest"), required: true),
+                responses: new JsonObject
+                {
+                    ["200"] = JsonResp("Curation applied", Ref("CurateResponse")),
+                    ["400"] = JsonResp("Invalid JSON body", Ref("ErrorResponse")),
+                    ["401"] = JsonResp("Unauthorized", Ref("ErrorResponse")),
+                    ["404"] = JsonResp("Unknown memory store", Ref("ErrorResponse"))
+                })
+        };
+
+        if (!isOrleans)
+        {
+            paths[$"{prefix}/approvals/pending"] = new JsonObject
+            {
+                ["get"] = Op(
+                    summary: "List pending human approval requests",
+                    description: "Lists parked approval gates waiting on a human role decision.",
+                    tag: "Human Approvals",
+                    security: ReadAuthSecurity(),
+                    responses: new JsonObject
+                    {
+                        ["200"] = JsonResp("Pending approvals", new JsonObject { ["type"] = "object", ["additionalProperties"] = true }),
+                        ["401"] = JsonResp("Unauthorized", Ref("ErrorResponse"))
+                    })
+            };
+
+            paths[$"{prefix}/approvals/{{requestId}}/decide"] = new JsonObject
+            {
+                ["post"] = Op(
+                    summary: "Approve or reject a parked approval gate",
+                    description: "Verifies OIDC/Entra JWT role claims or `SignedApprovalVerifier` HMAC (`signatureHex`) before resuming the actor turn.",
+                    tag: "Human Approvals",
+                    security: ApprovalAuthSecurity(),
+                    parameters: new JsonArray(PathParam("requestId", "Pending approval request ID (or correlationId in webhook mode)")),
+                    requestBody: JsonBody(Ref("ApprovalDecisionRequest"), required: true),
+                    responses: ApprovalResponses())
+            };
+
+            paths[$"{prefix}/approvals/callback"] = new JsonObject
+            {
+                ["post"] = Op(
+                    summary: "Signed webhook approval callback",
+                    description: "Receives signed out-of-band human approval decisions keyed by `correlationId`.",
+                    tag: "Human Approvals",
+                    security: ApprovalAuthSecurity(),
+                    requestBody: JsonBody(Ref("ApprovalDecisionRequest"), required: true),
+                    responses: ApprovalResponses())
+            };
+
+            paths[$"{prefix}/flights"] = new JsonObject
+            {
+                ["get"] = Op(
+                    summary: "Inspect flight log",
+                    description: "Returns recorded turn execution events, judge evaluations, tool calls, and decisions.",
+                    tag: "State & Observability",
+                    security: ReadAuthSecurity(),
+                    responses: new JsonObject
+                    {
+                        ["200"] = JsonResp("Flight log entries", new JsonObject { ["type"] = "array", ["items"] = new JsonObject() }),
+                        ["401"] = JsonResp("Unauthorized", Ref("ErrorResponse"))
+                    })
+            };
+        }
+
+        string openApiRoute = string.IsNullOrEmpty(orgIdPrefix) ? "/openapi.json" : $"{prefix}/openapi.json";
+        paths[openApiRoute] = new JsonObject
+        {
+            ["get"] = Op(
+                summary: "OpenAPI 3.1.0 specification",
+                description: "Returns this spec-aware OpenAPI 3.1.0 JSON document including typed schemas for all `.aorg` messages.",
+                tag: "Documentation",
+                security: ReadAuthSecurity(),
+                responses: new JsonObject
+                {
+                    ["200"] = JsonResp("OpenAPI 3.1.0 JSON", new JsonObject { ["type"] = "object" }),
+                    ["401"] = JsonResp("Unauthorized", Ref("ErrorResponse"))
+                })
+        };
+
+        return new JsonObject
+        {
+            ["openapi"] = "3.1.0",
+            ["info"] = new JsonObject
+            {
+                ["title"] = title,
+                ["version"] = spec.Version,
+                ["description"] =
+                    $"Auto-generated OpenAPI 3.1.0 specification for `{spec.Name}` hosted on `aorg-server` v{AutoOrgServerOptions.ServerVersion}.\n\n" +
+                    $"- **Contract SHA-256:** `{bundle.ContractSha256}`\n" +
+                    $"- **Law SHA-256:** `{bundle.LawSha256}`\n" +
+                    $"- **Mode:** `{options.Mode}` (`cluster={options.ClusterMode}`)"
+            },
+            ["paths"] = paths,
+            ["components"] = new JsonObject
+            {
+                ["securitySchemes"] = BuildSecuritySchemes(),
+                ["schemas"] = schemas
+            }
+        };
+    }
+
+    public static string BuildControlPlaneJson(AutoOrgServerOptions options, IReadOnlyList<OrgDeploymentRecord> orgs)
+    {
+        var doc = BuildControlPlaneDocument(options, orgs);
+        return doc.ToJsonString(PrettyJson);
+    }
+
+    public static JsonObject BuildControlPlaneDocument(AutoOrgServerOptions options, IReadOnlyList<OrgDeploymentRecord> orgs)
+    {
+        var schemas = BuildSharedSchemas();
+        schemas["DeployOrgRequest"] = Obj(
+            ("aorgSource", StrProp("Raw `.aorg` source code (supply either `aorgSource` or `bundleJson`)")),
+            ("bundleJson", StrProp("Sealed `.orgir.json` OrgBundle JSON string (supply either `bundleJson` or `aorgSource`)")),
+            ("bindingsToml", StrProp("Optional per-org declarative TOML bindings overlay")));
+        schemas["UpgradeOrgRequest"] = Obj(
+            ("aorgSource", StrProp("Candidate `.aorg` source code")),
+            ("bundleJson", StrProp("Candidate sealed `.orgir.json` OrgBundle JSON")),
+            ("bindingsToml", StrProp("Optional updated TOML bindings")),
+            ("policy", new JsonObject
+            {
+                ["type"] = "string",
+                ["enum"] = new JsonArray("migrate_in_place", "drain_in_flight"),
+                ["default"] = "migrate_in_place",
+                ["description"] = "Zero-downtime state upgrade strategy"
+            }));
+        schemas["OrgSummary"] = Obj(
+            ("orgId", StrProp()), ("generation", IntProp()), ("status", StrProp("active | paused")),
+            ("orgName", StrProp()), ("orgVersion", StrProp()),
+            ("contractSha256", StrProp()), ("lawSha256", StrProp()), ("updatedAt", StrProp()));
+        schemas["DiffOrgResponse"] = Obj(
+            ("orgId", StrProp()), ("currentVersion", StrProp()), ("candidateVersion", StrProp()),
+            ("currentContractSha256", StrProp()), ("candidateContractSha256", StrProp()),
+            ("currentLawSha256", StrProp()), ("candidateLawSha256", StrProp()),
+            ("classification", StrProp("NO_SEMANTIC_CHANGE | HOT_SWAP_SAFE | MIGRATION_SAFE | REDEPLOY_REQUIRED")),
+            ("canHotSwap", BoolProp()), ("detail", StrProp()));
+
+        var paths = new JsonObject
+        {
+            ["/healthz"] = new JsonObject
+            {
+                ["get"] = Op("Liveness and readiness probe", "Returns control-plane health, registry backend, and mounted org count.", "Health & Cluster",
+                    responses: new JsonObject { ["200"] = JsonResp("Health status", new JsonObject { ["type"] = "object" }) })
+            },
+            ["/ring"] = new JsonObject
+            {
+                ["get"] = Op("Cluster membership ring", "Returns live Rendezvous peer nodes.", "Health & Cluster",
+                    security: ReadAuthSecurity(),
+                    responses: new JsonObject
+                    {
+                        ["200"] = JsonResp("Ring state", Ref("RingResponse")),
+                        ["401"] = JsonResp("Unauthorized", Ref("ErrorResponse"))
+                    })
+            },
+            ["/v1/orgs"] = new JsonObject
+            {
+                ["get"] = Op("List deployed organizations", "Lists all orgs registered in the control-plane registry.", "Control Plane",
+                    security: ReadAuthSecurity(),
+                    responses: new JsonObject
+                    {
+                        ["200"] = JsonResp("Registered orgs", Obj(("orgs", new JsonObject { ["type"] = "array", ["items"] = Ref("OrgSummary") }))),
+                        ["401"] = JsonResp("Unauthorized", Ref("ErrorResponse"))
+                    })
+            },
+            ["/v1/orgs/{orgId}"] = new JsonObject
+            {
+                ["get"] = Op("Get organization details & deployment history", "Returns current org metadata and generation history.", "Control Plane",
+                    security: ReadAuthSecurity(),
+                    parameters: new JsonArray(PathParam("orgId", "Tenant organization ID (`[A-Za-z0-9][A-Za-z0-9_-]{0,63}`)")),
+                    responses: new JsonObject
+                    {
+                        ["200"] = JsonResp("Org record with history", Ref("OrgSummary")),
+                        ["400"] = JsonResp("Invalid orgId", Ref("ErrorResponse")),
+                        ["401"] = JsonResp("Unauthorized", Ref("ErrorResponse")),
+                        ["404"] = JsonResp("Org not found", Ref("ErrorResponse"))
+                    }),
+                ["delete"] = Op("Delete and unmount organization", "Removes an org from the registry and unmounts it across peers.", "Control Plane",
+                    security: WriteAuthSecurity(),
+                    parameters: new JsonArray(PathParam("orgId", "Tenant organization ID")),
+                    responses: new JsonObject
+                    {
+                        ["200"] = JsonResp("Org deleted", Obj(("ok", BoolProp()), ("deleted", StrProp()))),
+                        ["401"] = JsonResp("Unauthorized", Ref("ErrorResponse")),
+                        ["404"] = JsonResp("Org not found", Ref("ErrorResponse"))
+                    })
+            },
+            ["/v1/orgs/{orgId}/deploy"] = new JsonObject
+            {
+                ["post"] = Op("Deploy or replace an organization", "Compiles+verifies `.aorg` source or validates a sealed `.orgir.json` bundle and mounts it with `{orgId}::` tenant isolation.", "Control Plane",
+                    security: WriteAuthSecurity(),
+                    parameters: new JsonArray(PathParam("orgId", "Tenant organization ID")),
+                    requestBody: JsonBody(Ref("DeployOrgRequest"), required: true),
+                    responses: new JsonObject
+                    {
+                        ["200"] = JsonResp("Org deployed", Ref("OrgSummary")),
+                        ["400"] = JsonResp("Invalid request or orgId", Ref("ErrorResponse")),
+                        ["401"] = JsonResp("Unauthorized", Ref("ErrorResponse")),
+                        ["422"] = JsonResp("Verification, integrity, or bindings validation error", Ref("ErrorResponse"))
+                    })
+            },
+            ["/v1/orgs/{orgId}/diff"] = new JsonObject
+            {
+                ["post"] = Op("Classify candidate upgrade compatibility", "Diffs a candidate `.aorg` or bundle against the active org (`NO_SEMANTIC_CHANGE`, `HOT_SWAP_SAFE`, `MIGRATION_SAFE`, or `REDEPLOY_REQUIRED`).", "Control Plane",
+                    security: ReadAuthSecurity(),
+                    parameters: new JsonArray(PathParam("orgId", "Tenant organization ID")),
+                    requestBody: JsonBody(Ref("DeployOrgRequest"), required: true),
+                    responses: new JsonObject
+                    {
+                        ["200"] = JsonResp("Upgrade classification", Ref("DiffOrgResponse")),
+                        ["401"] = JsonResp("Unauthorized", Ref("ErrorResponse")),
+                        ["404"] = JsonResp("Org not found", Ref("ErrorResponse")),
+                        ["422"] = JsonResp("Parse/verification error", Ref("ErrorResponse"))
+                    })
+            },
+            ["/v1/orgs/{orgId}/upgrade"] = new JsonObject
+            {
+                ["post"] = Op("Zero-downtime live org upgrade", "Upgrades an org (`migrate_in_place` or `drain_in_flight`), increments `generation`, and notifies cluster peers.", "Control Plane",
+                    security: WriteAuthSecurity(),
+                    parameters: new JsonArray(PathParam("orgId", "Tenant organization ID")),
+                    requestBody: JsonBody(Ref("UpgradeOrgRequest"), required: true),
+                    responses: new JsonObject
+                    {
+                        ["200"] = JsonResp("Org upgraded", Ref("OrgSummary")),
+                        ["401"] = JsonResp("Unauthorized", Ref("ErrorResponse")),
+                        ["404"] = JsonResp("Org not found", Ref("ErrorResponse")),
+                        ["409"] = JsonResp("Incompatible upgrade rejected", Ref("ErrorResponse")),
+                        ["422"] = JsonResp("Verification or bindings error", Ref("ErrorResponse"))
+                    })
+            },
+            ["/v1/orgs/{orgId}/pause"] = new JsonObject
+            {
+                ["post"] = Op("Pause organization ingress", "Marks the org paused so public ingress returns `503 Service Unavailable`.", "Control Plane",
+                    security: WriteAuthSecurity(),
+                    parameters: new JsonArray(PathParam("orgId", "Tenant organization ID")),
+                    responses: new JsonObject
+                    {
+                        ["200"] = JsonResp("Org paused", Obj(("ok", BoolProp()), ("orgId", StrProp()), ("generation", IntProp()), ("status", StrProp()))),
+                        ["401"] = JsonResp("Unauthorized", Ref("ErrorResponse")),
+                        ["404"] = JsonResp("Org not found", Ref("ErrorResponse"))
+                    })
+            },
+            ["/v1/orgs/{orgId}/resume"] = new JsonObject
+            {
+                ["post"] = Op("Resume organization ingress", "Restores a paused org to `active` status across the cluster.", "Control Plane",
+                    security: WriteAuthSecurity(),
+                    parameters: new JsonArray(PathParam("orgId", "Tenant organization ID")),
+                    responses: new JsonObject
+                    {
+                        ["200"] = JsonResp("Org resumed", Obj(("ok", BoolProp()), ("orgId", StrProp()), ("generation", IntProp()), ("status", StrProp()))),
+                        ["401"] = JsonResp("Unauthorized", Ref("ErrorResponse")),
+                        ["404"] = JsonResp("Org not found", Ref("ErrorResponse"))
+                    })
+            },
+            ["/v1/orgs/{orgId}/ingress/{target}/{msgType}"] = new JsonObject
+            {
+                ["post"] = Op("Submit external message to a deployed org", "Per-org data-plane ingress with version fencing, 1 MiB body limit (413), HMAC auth (401), anti-spoofing (403), and paused check (503).", "Data Plane",
+                    security: IngressAuthSecurity(),
+                    parameters: MergeParams(
+                        PathParam("orgId", "Tenant organization ID"),
+                        PathParam("target", "Target actor or agent name"),
+                        PathParam("msgType", "Message type name"),
+                        IngressHeaderParameters()),
+                    requestBody: JsonBody(Ref("IngressEnvelope"), required: true),
+                    responses: IngressResponses(includePaused: true))
+            },
+            ["/v1/orgs/{orgId}/state"] = new JsonObject
+            {
+                ["get"] = Op("List org actor states", "Returns all namespaced actor states for the org.", "State & Observability",
+                    security: ReadAuthSecurity(),
+                    parameters: new JsonArray(PathParam("orgId", "Tenant organization ID")),
+                    responses: new JsonObject { ["200"] = JsonResp("Actor states", new JsonObject { ["type"] = "object" }), ["401"] = JsonResp("Unauthorized", Ref("ErrorResponse")), ["404"] = JsonResp("Org not found", Ref("ErrorResponse")) })
+            },
+            ["/v1/orgs/{orgId}/state/{actor}/{key}"] = new JsonObject
+            {
+                ["get"] = Op("Inspect org actor instance state", "Returns persisted state for a specific actor key inside `{orgId}`.", "State & Observability",
+                    security: ReadAuthSecurity(),
+                    parameters: new JsonArray(PathParam("orgId", "Tenant organization ID"), PathParam("actor", "Actor name"), PathParam("key", "Entity key")),
+                    responses: new JsonObject { ["200"] = JsonResp("Actor state", new JsonObject { ["type"] = "object" }), ["401"] = JsonResp("Unauthorized", Ref("ErrorResponse")), ["404"] = JsonResp("Not found", Ref("ErrorResponse")) })
+            },
+            ["/v1/orgs/{orgId}/memories/{storeName}"] = new JsonObject
+            {
+                ["get"] = Op("Inspect org memory store", "Returns canonical and quarantined staged entries.", "Memory & Curation",
+                    security: ReadAuthSecurity(),
+                    parameters: new JsonArray(PathParam("orgId", "Tenant organization ID"), PathParam("storeName", "Memory store name")),
+                    responses: new JsonObject { ["200"] = JsonResp("Memory entries", new JsonObject { ["type"] = "object" }), ["401"] = JsonResp("Unauthorized", Ref("ErrorResponse")), ["404"] = JsonResp("Not found", Ref("ErrorResponse")) })
+            },
+            ["/v1/orgs/{orgId}/memories/{storeName}/curate"] = new JsonObject
+            {
+                ["post"] = Op("Curate org memory proposals", "Promotes or discards staged memory entries.", "Memory & Curation",
+                    security: WriteAuthSecurity(),
+                    parameters: new JsonArray(PathParam("orgId", "Tenant organization ID"), PathParam("storeName", "Memory store name")),
+                    requestBody: JsonBody(Ref("CurateRequest"), required: true),
+                    responses: new JsonObject { ["200"] = JsonResp("Curation applied", Ref("CurateResponse")), ["401"] = JsonResp("Unauthorized", Ref("ErrorResponse")), ["404"] = JsonResp("Not found", Ref("ErrorResponse")) })
+            },
+            ["/v1/orgs/{orgId}/flights"] = new JsonObject
+            {
+                ["get"] = Op("Inspect org flight log", "Returns recorded execution events for the org.", "State & Observability",
+                    security: ReadAuthSecurity(),
+                    parameters: new JsonArray(PathParam("orgId", "Tenant organization ID")),
+                    responses: new JsonObject { ["200"] = JsonResp("Flight log", new JsonObject { ["type"] = "array", ["items"] = new JsonObject() }), ["401"] = JsonResp("Unauthorized", Ref("ErrorResponse")), ["404"] = JsonResp("Not found", Ref("ErrorResponse")) })
+            },
+            ["/v1/approvals/pending"] = new JsonObject
+            {
+                ["get"] = Op("Aggregated cross-org approval inbox", "Lists pending human approvals across all mounted organizations.", "Human Approvals",
+                    security: ReadAuthSecurity(),
+                    responses: new JsonObject { ["200"] = JsonResp("Aggregated pending approvals", new JsonObject { ["type"] = "object" }), ["401"] = JsonResp("Unauthorized", Ref("ErrorResponse")) })
+            },
+            ["/v1/orgs/{orgId}/approvals/pending"] = new JsonObject
+            {
+                ["get"] = Op("List pending approvals for one org", "Lists parked approval gates for `{orgId}`.", "Human Approvals",
+                    security: ReadAuthSecurity(),
+                    parameters: new JsonArray(PathParam("orgId", "Tenant organization ID")),
+                    responses: new JsonObject { ["200"] = JsonResp("Pending approvals", new JsonObject { ["type"] = "object" }), ["401"] = JsonResp("Unauthorized", Ref("ErrorResponse")), ["404"] = JsonResp("Not found", Ref("ErrorResponse")) })
+            },
+            ["/v1/orgs/{orgId}/approvals/{requestId}/decide"] = new JsonObject
+            {
+                ["post"] = Op("Decide org approval gate", "Approve or reject a parked request via JWT role claims or signed HMAC.", "Human Approvals",
+                    security: ApprovalAuthSecurity(),
+                    parameters: new JsonArray(PathParam("orgId", "Tenant organization ID"), PathParam("requestId", "Pending approval request ID")),
+                    requestBody: JsonBody(Ref("ApprovalDecisionRequest"), required: true),
+                    responses: ApprovalResponses())
+            },
+            ["/v1/orgs/{orgId}/approvals/callback"] = new JsonObject
+            {
+                ["post"] = Op("Signed webhook approval callback for org", "Receives signed approval callback keyed by `correlationId`.", "Human Approvals",
+                    security: ApprovalAuthSecurity(),
+                    parameters: new JsonArray(PathParam("orgId", "Tenant organization ID")),
+                    requestBody: JsonBody(Ref("ApprovalDecisionRequest"), required: true),
+                    responses: ApprovalResponses())
+            },
+            ["/v1/orgs/{orgId}/openapi.json"] = new JsonObject
+            {
+                ["get"] = Op("Spec-aware OpenAPI 3.1.0 for a single deployed org", "Generates typed `.aorg` message schemas and ingress endpoints for `{orgId}`.", "Documentation",
+                    security: ReadAuthSecurity(),
+                    parameters: new JsonArray(PathParam("orgId", "Tenant organization ID")),
+                    responses: new JsonObject { ["200"] = JsonResp("Per-org OpenAPI 3.1.0 JSON", new JsonObject { ["type"] = "object" }), ["401"] = JsonResp("Unauthorized", Ref("ErrorResponse")), ["404"] = JsonResp("Not found", Ref("ErrorResponse")) })
+            },
+            ["/openapi.json"] = new JsonObject
+            {
+                ["get"] = Op("Control-plane OpenAPI 3.1.0 specification", "Returns the multi-org control-plane OpenAPI 3.1.0 JSON document.", "Documentation",
+                    security: ReadAuthSecurity(),
+                    responses: new JsonObject { ["200"] = JsonResp("OpenAPI 3.1.0 JSON", new JsonObject { ["type"] = "object" }), ["401"] = JsonResp("Unauthorized", Ref("ErrorResponse")) })
+            }
+        };
+
+        if (string.Equals(options.ClusterMode, "rendezvous", StringComparison.OrdinalIgnoreCase))
+        {
+            paths["/internal/orgs/{orgId}/deliver"] = new JsonObject
+            {
+                ["post"] = Op("Internal per-org Rendezvous peer forwarding", "Mounted with `--cluster rendezvous`. Authenticated via `X-AutoOrg-Cluster-Secret`.", "Health & Cluster",
+                    security: ClusterSecretSecurity(),
+                    parameters: new JsonArray(PathParam("orgId", "Tenant organization ID")),
+                    requestBody: JsonBody(Ref("InternalDeliverRequest"), required: true),
+                    responses: new JsonObject { ["200"] = JsonResp("Executed", new JsonObject { ["type"] = "object" }), ["401"] = JsonResp("Unauthorized", Ref("ErrorResponse")) })
+            };
+        }
+
+        string orgSummary = orgs.Count == 0
+            ? "No organizations currently mounted — deploy one via `POST /v1/orgs/{orgId}/deploy`."
+            : "Mounted orgs: " + string.Join(", ", orgs.Select(o => $"`{o.OrgId}` (`GET /v1/orgs/{o.OrgId}/openapi.json`)"));
+
+        return new JsonObject
+        {
+            ["openapi"] = "3.1.0",
+            ["info"] = new JsonObject
+            {
+                ["title"] = "aorg-server — Multi-Org Control Plane",
+                ["version"] = AutoOrgServerOptions.ServerVersion,
+                ["description"] =
+                    $"OpenAPI 3.1.0 specification for `aorg-server --mode api` (`cluster={options.ClusterMode}`).\n\n{orgSummary}"
+            },
+            ["paths"] = paths,
+            ["components"] = new JsonObject
+            {
+                ["securitySchemes"] = BuildSecuritySchemes(),
+                ["schemas"] = schemas
+            }
+        };
+    }
+
+    public static string BuildDocsHtml(string title, string specUrl)
+    {
+        var safeTitle = WebUtility.HtmlEncode(title);
+        var safeSpecUrl = WebUtility.HtmlEncode(specUrl);
+        return $$"""
+            <!doctype html>
+            <html lang="en">
+            <head>
+              <meta charset="utf-8" />
+              <meta name="viewport" content="width=device-width, initial-scale=1" />
+              <title>{{safeTitle}} — API Docs</title>
+              <style>
+                :root { color-scheme: dark; }
+                body { margin: 0; font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; background: #0b1120; color: #e2e8f0; }
+                #fallback { max-width: 980px; margin: 0 auto; padding: 28px 20px 64px; display: none; }
+                .hdr { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; border-bottom: 1px solid #1e293b; padding-bottom: 14px; margin-bottom: 20px; }
+                .hdr h1 { margin: 0; font-size: 1.4rem; color: #38bdf8; }
+                .hdr a { color: #94a3b8; font-size: 0.9rem; }
+                .ep { border: 1px solid #1e293b; background: #111827; border-radius: 8px; padding: 12px 14px; margin-bottom: 10px; }
+                .m { display: inline-block; font-weight: 700; font-size: 0.78rem; padding: 2px 8px; border-radius: 4px; margin-right: 8px; text-transform: uppercase; }
+                .m-get { background: #0c4a6e; color: #7dd3fc; }
+                .m-post { background: #14532d; color: #86efac; }
+                .m-delete { background: #7f1d1d; color: #fca5a5; }
+                .p { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.92rem; color: #f8fafc; }
+                .s { color: #94a3b8; font-size: 0.88rem; margin-top: 6px; }
+              </style>
+            </head>
+            <body>
+              <script id="api-reference" data-url="{{safeSpecUrl}}"></script>
+              <div id="fallback">
+                <div class="hdr">
+                  <h1>{{safeTitle}}</h1>
+                  <a href="{{safeSpecUrl}}">Download OpenAPI 3.1 JSON</a>
+                </div>
+                <div id="fallback-body">Loading {{safeSpecUrl}}...</div>
+              </div>
+              <script>
+                async function renderFallback() {
+                  const box = document.getElementById('fallback');
+                  const body = document.getElementById('fallback-body');
+                  box.style.display = 'block';
+                  try {
+                    const res = await fetch('{{safeSpecUrl}}');
+                    const doc = await res.json();
+                    const items = [];
+                    for (const [path, ops] of Object.entries(doc.paths || {})) {
+                      for (const [method, op] of Object.entries(ops)) {
+                        items.push(`<div class="ep"><span class="m m-${method}">${method}</span><span class="p">${path}</span><div class="s">${op.summary || ''}</div></div>`);
+                      }
+                    }
+                    body.innerHTML = items.join('') || '<p>No paths found.</p>';
+                  } catch (e) {
+                    body.textContent = 'Failed to load OpenAPI spec: ' + e;
+                  }
+                }
+              </script>
+              <script src="https://cdn.jsdelivr.net/npm/@scalar/api-reference" onerror="renderFallback()"></script>
+            </body>
+            </html>
+            """;
+    }
+
+    private static JsonObject BuildMessageSchema(MsgDecl msg, IReadOnlyDictionary<string, IReadOnlyList<string>> enums)
+    {
+        var props = new JsonObject();
+        var req = new JsonArray();
+        foreach (var f in msg.Fields)
+        {
+            var (schema, nullable) = MapAorgTypeToJsonSchema(f.TypeName, enums);
+            props[f.Name] = schema;
+            if (!nullable) req.Add(f.Name);
+        }
+        var obj = new JsonObject
+        {
+            ["type"] = "object",
+            ["properties"] = props,
+            ["additionalProperties"] = false
+        };
+        if (req.Count > 0) obj["required"] = req;
+        return obj;
+    }
+
+    private static (JsonObject Schema, bool Nullable) MapAorgTypeToJsonSchema(string rawType, IReadOnlyDictionary<string, IReadOnlyList<string>> enums)
+    {
+        var t = rawType.Trim();
+        bool nullable = t.EndsWith('?');
+        if (nullable) t = t[..^1].Trim();
+
+        JsonObject schema;
+        if (t is "Int" or "Int64")
+            schema = new JsonObject { ["type"] = nullable ? new JsonArray("integer", "null") : "integer" };
+        else if (t is "Float" or "Double" or "Decimal")
+            schema = new JsonObject { ["type"] = nullable ? new JsonArray("number", "null") : "number" };
+        else if (t == "Bool")
+            schema = new JsonObject { ["type"] = nullable ? new JsonArray("boolean", "null") : "boolean" };
+        else if (t.StartsWith("List<", StringComparison.Ordinal) && t.EndsWith('>'))
+        {
+            var (inner, _) = MapAorgTypeToJsonSchema(t[5..^1], enums);
+            schema = new JsonObject { ["type"] = nullable ? new JsonArray("array", "null") : "array", ["items"] = inner };
+        }
+        else if (t.StartsWith("Map<", StringComparison.Ordinal) && t.EndsWith('>'))
+        {
+            schema = new JsonObject { ["type"] = nullable ? new JsonArray("object", "null") : "object", ["additionalProperties"] = true };
+        }
+        else if (enums.TryGetValue(t, out var values))
+        {
+            var arr = new JsonArray();
+            foreach (var v in values) arr.Add(v);
+            if (nullable) arr.Add(null);
+            schema = new JsonObject { ["type"] = nullable ? new JsonArray("string", "null") : "string", ["enum"] = arr };
+        }
+        else
+        {
+            schema = new JsonObject { ["type"] = nullable ? new JsonArray("string", "null") : "string" };
+            if (t == "Timestamp") schema["format"] = "date-time";
+        }
+        return (schema, nullable);
+    }
+
+    private static JsonObject BuildTypedIngressEnvelopeSchema(string msgName) => new()
+    {
+        ["type"] = "object",
+        ["properties"] = new JsonObject
+        {
+            ["correlationId"] = StrProp("Workflow/entity correlation ID (falls back to `X-Correlation-Id` header or auto-generated)"),
+            ["sender"] = StrProp("External world sender principal (falls back to `X-Sender` header or `External`)"),
+            ["envelopeId"] = StrProp("Idempotent envelope ID (falls back to `X-Idempotency-Key` / `Idempotency-Key` header or auto-generated)"),
+            ["payload"] = Ref($"Msg_{msgName}")
+        },
+        ["required"] = new JsonArray("payload")
+    };
+
+    private static JsonObject BuildSecuritySchemes() => new()
+    {
+        ["BearerAuth"] = new JsonObject
+        {
+            ["type"] = "http",
+            ["scheme"] = "bearer",
+            ["bearerFormat"] = "JWT or Admin API Key",
+            ["description"] = "OIDC/Entra ID JWT (`[server].oidc_authority`), HS256 JWT (`jwt_hmac_secret`), or `admin_api_key`."
+        },
+        ["ApiKeyAuth"] = new JsonObject
+        {
+            ["type"] = "apiKey",
+            ["in"] = "header",
+            ["name"] = "X-AutoOrg-Api-Key",
+            ["description"] = "Static admin API key configured in `[server].admin_api_key`."
+        },
+        ["HmacSignature"] = new JsonObject
+        {
+            ["type"] = "apiKey",
+            ["in"] = "header",
+            ["name"] = "X-AutoOrg-Signature",
+            ["description"] = "HMAC-SHA256 hex signature (`sha256=<hex>`) signed with `[server].ingress_hmac_secret`."
+        },
+        ["ClusterSecret"] = new JsonObject
+        {
+            ["type"] = "apiKey",
+            ["in"] = "header",
+            ["name"] = "X-AutoOrg-Cluster-Secret",
+            ["description"] = "Shared secret for internal Rendezvous peer forwarding (`--cluster-secret` / `AORG_CLUSTER_SECRET`)."
+        }
+    };
+
+    private static JsonObject BuildSharedSchemas() => new()
+    {
+        ["ErrorResponse"] = Obj(("ok", BoolProp()), ("error", StrProp())),
+        ["HealthResponse"] = Obj(
+            ("ok", BoolProp()), ("mode", StrProp()), ("cluster", StrProp()),
+            ("org", StrProp()), ("version", StrProp()),
+            ("contractSha256", StrProp()), ("lawSha256", StrProp()),
+            ("podIp", StrProp()), ("podName", StrProp())),
+        ["RingResponse"] = Obj(
+            ("cluster", StrProp()), ("self", StrProp()), ("podName", StrProp()),
+            ("peers", new JsonObject { ["type"] = "array", ["items"] = StrProp() })),
+        ["IngressEnvelope"] = Obj(
+            ("correlationId", StrProp("Correlation ID (optional; falls back to `X-Correlation-Id`)")),
+            ("sender", StrProp("External sender principal (optional; falls back to `X-Sender` or `External`)")),
+            ("envelopeId", StrProp("Idempotency envelope ID (optional; falls back to `X-Idempotency-Key` / `Idempotency-Key`)")),
+            ("payload", new JsonObject { ["type"] = "object", ["additionalProperties"] = true, ["description"] = "Message fields declared in the `.aorg` `msg` definition" })),
+        ["ExternalOutput"] = Obj(
+            ("sender", StrProp()), ("msgType", StrProp()),
+            ("payload", new JsonObject { ["type"] = "object", ["additionalProperties"] = true })),
+        ["IngressResponse"] = Obj(
+            ("ok", BoolProp()), ("correlationId", StrProp()), ("envelopeId", StrProp()),
+            ("ingressPod", StrProp()),
+            ("externalOutputs", new JsonObject { ["type"] = "array", ["items"] = Ref("ExternalOutput") })),
+        ["InternalDeliverRequest"] = Obj(
+            ("envelopeId", StrProp()), ("correlationId", StrProp()),
+            ("sender", StrProp()), ("target", StrProp()), ("msgType", StrProp()),
+            ("ingressPod", StrProp()), ("receiverCommitOnly", BoolProp()),
+            ("payload", new JsonObject { ["type"] = "object", ["additionalProperties"] = true })),
+        ["CurateRequest"] = Obj(
+            ("action", new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("promote", "discard"), ["default"] = "promote" }),
+            ("index", IntProp("Optional 0-based staged entry index; omit to apply to all staged entries"))),
+        ["CurateResponse"] = Obj(
+            ("ok", BoolProp()), ("storeName", StrProp()), ("action", StrProp()), ("promoted", IntProp())),
+        ["ApprovalDecisionRequest"] = Obj(
+            ("approved", BoolProp("true to approve, false to reject (default true)")),
+            ("principal", StrProp("Approving human principal (derived from JWT claims when authenticated via OIDC/JWT)")),
+            ("reason", StrProp("Audit reason for approval/rejection")),
+            ("signatureHex", StrProp("HMAC-SHA256 hex signature when using `SignedApprovalVerifier`")),
+            ("correlationId", StrProp("Required for `/approvals/callback`")),
+            ("actorName", StrProp()), ("roleName", StrProp()), ("boundHash", StrProp())),
+        ["ApprovalDecisionResponse"] = Obj(("resolved", BoolProp()), ("error", StrProp()))
+    };
+
+    private static JsonObject Op(
+        string summary,
+        string description,
+        string tag,
+        JsonArray? security = null,
+        JsonArray? parameters = null,
+        JsonObject? requestBody = null,
+        JsonObject? responses = null)
+    {
+        var op = new JsonObject
+        {
+            ["tags"] = new JsonArray(tag),
+            ["summary"] = summary,
+            ["description"] = description
+        };
+        if (security is not null) op["security"] = security;
+        if (parameters is not null) op["parameters"] = parameters;
+        if (requestBody is not null) op["requestBody"] = requestBody;
+        op["responses"] = responses ?? new JsonObject { ["200"] = JsonResp("OK", new JsonObject { ["type"] = "object" }) };
+        return op;
+    }
+
+    private static JsonObject IngressResponses(bool includePaused = false)
+    {
+        var r = new JsonObject
+        {
+            ["200"] = JsonResp("Message accepted and processed", Ref("IngressResponse")),
+            ["400"] = JsonResp("Malformed JSON payload", Ref("ErrorResponse")),
+            ["401"] = JsonResp("Invalid or missing HMAC signature / stale timestamp", Ref("ErrorResponse")),
+            ["403"] = JsonResp("Spoofed internal actor/agent/role/timer principal or forbidden ApprovalGranted", Ref("ErrorResponse")),
+            ["413"] = JsonResp("Request body exceeds 1 MiB limit", Ref("ErrorResponse")),
+            ["422"] = JsonResp("Contract, ACL, or extern `ensures` violation", Ref("ErrorResponse"))
+        };
+        if (includePaused)
+        {
+            r["404"] = JsonResp("Unknown orgId", Ref("ErrorResponse"));
+            r["503"] = JsonResp("Organization is paused", Ref("ErrorResponse"));
+        }
+        return r;
+    }
+
+    private static JsonObject ApprovalResponses() => new()
+    {
+        ["200"] = JsonResp("Approval decision recorded and actor resumed", Ref("ApprovalDecisionResponse")),
+        ["400"] = JsonResp("Malformed JSON or missing requestId", Ref("ErrorResponse")),
+        ["401"] = JsonResp("Bearer JWT required", Ref("ErrorResponse")),
+        ["403"] = JsonResp("Invalid signature or unauthorized role principal", Ref("ErrorResponse")),
+        ["404"] = JsonResp("Pending approval not found", Ref("ErrorResponse")),
+        ["409"] = JsonResp("Approval already decided", Ref("ErrorResponse"))
+    };
+
+    private static JsonArray IngressHeaderParameters() => new(
+        HeaderParam("X-Sender", "Fallback external sender principal if omitted from JSON body"),
+        HeaderParam("X-Correlation-Id", "Fallback correlation ID if omitted from JSON body"),
+        HeaderParam("X-Idempotency-Key", "Fallback envelope ID for idempotent retries (`Idempotency-Key` also accepted)"),
+        HeaderParam("X-AutoOrg-Signature", "HMAC-SHA256 signature (`sha256=<hex>`) when `[server].ingress_hmac_secret` is configured"),
+        HeaderParam("X-AutoOrg-Timestamp", "Unix epoch seconds timestamp for replay protection when `ingress_require_timestamp = true`"));
+
+    private static JsonArray MergeParams(params JsonNode[] items)
+    {
+        var arr = new JsonArray();
+        foreach (var item in items)
+        {
+            if (item is JsonArray sub)
+            {
+                foreach (var x in sub) arr.Add(x?.DeepClone());
+            }
+            else
+            {
+                arr.Add(item.DeepClone());
+            }
+        }
+        return arr;
+    }
+
+    private static JsonObject PathParam(string name, string desc) => new()
+    {
+        ["name"] = name, ["in"] = "path", ["required"] = true, ["description"] = desc, ["schema"] = new JsonObject { ["type"] = "string" }
+    };
+
+    private static JsonObject HeaderParam(string name, string desc) => new()
+    {
+        ["name"] = name, ["in"] = "header", ["required"] = false, ["description"] = desc, ["schema"] = new JsonObject { ["type"] = "string" }
+    };
+
+    private static JsonObject JsonBody(JsonObject schema, bool required) => new()
+    {
+        ["required"] = required,
+        ["content"] = new JsonObject { ["application/json"] = new JsonObject { ["schema"] = schema } }
+    };
+
+    private static JsonObject JsonResp(string desc, JsonObject schema) => new()
+    {
+        ["description"] = desc,
+        ["content"] = new JsonObject { ["application/json"] = new JsonObject { ["schema"] = schema } }
+    };
+
+    private static JsonObject Ref(string name) => new() { ["$ref"] = $"#/components/schemas/{name}" };
+    private static JsonObject StrProp(string? desc = null) => desc is null ? new() { ["type"] = "string" } : new() { ["type"] = "string", ["description"] = desc };
+    private static JsonObject IntProp(string? desc = null) => desc is null ? new() { ["type"] = "integer" } : new() { ["type"] = "integer", ["description"] = desc };
+    private static JsonObject BoolProp(string? desc = null) => desc is null ? new() { ["type"] = "boolean" } : new() { ["type"] = "boolean", ["description"] = desc };
+
+    private static JsonObject Obj(params (string Name, JsonObject Schema)[] props)
+    {
+        var p = new JsonObject();
+        foreach (var (name, schema) in props) p[name] = schema;
+        return new JsonObject { ["type"] = "object", ["properties"] = p };
+    }
+
+    private static JsonArray ReadAuthSecurity() => new(
+        new JsonObject { ["BearerAuth"] = new JsonArray() },
+        new JsonObject { ["ApiKeyAuth"] = new JsonArray() });
+
+    private static JsonArray IngressAuthSecurity() => new(
+        new JsonObject { ["HmacSignature"] = new JsonArray() });
+
+    private static JsonArray WriteAuthSecurity() => new(
+        new JsonObject { ["HmacSignature"] = new JsonArray() },
+        new JsonObject { ["BearerAuth"] = new JsonArray() },
+        new JsonObject { ["ApiKeyAuth"] = new JsonArray() });
+
+    private static JsonArray ApprovalAuthSecurity() => new(
+        new JsonObject { ["BearerAuth"] = new JsonArray() },
+        new JsonObject { ["HmacSignature"] = new JsonArray() });
+
+    private static JsonArray ClusterSecretSecurity() => new(
+        new JsonObject { ["ClusterSecret"] = new JsonArray() });
+}
