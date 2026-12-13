@@ -36,6 +36,7 @@ public static class ControlPlaneHostBuilder
         public required OrgFabricEngine Engine { get; init; }
         public required OrgRuntimeConfig Config { get; init; }
         public required InteractiveApprovalBroker ApprovalBroker { get; init; }
+        public DeferredApprovalInbox? DeferredInbox { get; init; }
         public WebhookHumanApprovalBroker? WebhookBroker { get; init; }
         public SignedApprovalVerifier? ApprovalVerifier { get; init; }
         public required ServerSecurityPolicy OrgSecurity { get; init; }
@@ -149,14 +150,14 @@ public static class ControlPlaneHostBuilder
 
             var broker = new InteractiveApprovalBroker { InteractiveMode = approvalMode == "interactive" };
             WebhookHumanApprovalBroker? whBroker = null;
+            DeferredApprovalInbox? deferredInbox = null;
             IHumanApprovalHandler handler = approvalMode switch
             {
                 "auto" => new AutoApproveHumanHandler(),
                 "interactive" => broker,
-                "deferred" => new DeferredApprovalHandler(),
                 "webhook" when !string.IsNullOrWhiteSpace(srvCfg?.ApprovalWebhookUrl) && verifier is not null =>
                     whBroker = new WebhookHumanApprovalBroker(verifier, srvCfg.ApprovalWebhookUrl, timeout: TimeSpan.FromMinutes(10)),
-                _ => new DeferredApprovalHandler()
+                _ => deferredInbox = DeferredApprovalInbox.Create(cfg, rec.OrgId)
             };
 
             // Strict multi-tenant `{orgId}::` namespacing over actor state, reminders, and distributed locks (backend-agnostic)!
@@ -188,6 +189,7 @@ public static class ControlPlaneHostBuilder
                 Engine = engine,
                 Config = cfg,
                 ApprovalBroker = broker,
+                DeferredInbox = deferredInbox,
                 WebhookBroker = whBroker,
                 ApprovalVerifier = verifier,
                 OrgSecurity = new ServerSecurityPolicy(srvCfg)
@@ -756,15 +758,21 @@ public static class ControlPlaneHostBuilder
         });
 
         // Cross-org & per-org Approval Inbox
-        app.MapGet("/v1/approvals/pending", (HttpContext ctx) =>
+        app.MapGet("/v1/approvals/pending", async (HttpContext ctx, CancellationToken reqCt) =>
         {
             if (!serverSecurity.AuthorizeRead(ctx))
                 return Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401);
-            var allPending = mounted.Values.SelectMany(m =>
-                m.ApprovalBroker.GetPending().Select(p => new
+            var allPending = new List<object>();
+            foreach (var m in mounted.Values)
+            {
+                foreach (var p in m.ApprovalBroker.GetPending())
+                    allPending.Add(new { orgId = m.OrgId, p.RequestId, p.CorrelationId, p.ActorName, p.RoleName, p.BoundHash, p.ActorStateSnapshot });
+                if (m.DeferredInbox is not null)
                 {
-                    orgId = m.OrgId, p.RequestId, p.CorrelationId, p.ActorName, p.RoleName, p.BoundHash, p.ActorStateSnapshot
-                })).ToList();
+                    foreach (var p in await m.DeferredInbox.ListAsync(reqCt).ConfigureAwait(false))
+                        allPending.Add(new { orgId = m.OrgId, p.RequestId, p.CorrelationId, p.ActorName, p.ActorKey, p.RoleName, p.BoundHash, p.ActorStateSnapshot });
+                }
+            }
             return Results.Json(new { pending = allPending });
         });
 
@@ -776,6 +784,19 @@ public static class ControlPlaneHostBuilder
                 return Results.Json(new { ok = false, error = $"Invalid orgId '{orgId}'." }, statusCode: 400);
             var m = await EnsureOrgUpToDateAsync(orgId, reqCt);
             if (m is null) return Results.NotFound(new { error = $"Org '{orgId}' not found." });
+            if (m.DeferredInbox is not null)
+            {
+                var parked = await m.DeferredInbox.ListAsync(reqCt).ConfigureAwait(false);
+                return Results.Json(new
+                {
+                    orgId,
+                    mode = "deferred",
+                    pending = parked.Select(p => new
+                    {
+                        p.RequestId, p.CorrelationId, p.ActorName, p.ActorKey, p.RoleName, p.BoundHash, p.ActorStateSnapshot, p.RequestedAt
+                    })
+                });
+            }
             return Results.Json(new { orgId, pending = m.ApprovalBroker.GetPending() });
         });
 
@@ -795,11 +816,16 @@ public static class ControlPlaneHostBuilder
             string principal = obj["principal"]?.GetValue<string>() is { Length: > 0 } p ? p : "operator@local";
             string reason = obj["reason"]?.GetValue<string>() is { Length: > 0 } r ? r : (approved ? "Approved via aorg-server API" : "Rejected via aorg-server API");
             string sig = obj["signatureHex"]?.GetValue<string>() ?? "";
+            var sec = m.OrgSecurity.JwtEnabled ? m.OrgSecurity : serverSecurity;
+
+            if (m.DeferredInbox is not null && m.ApprovalBroker.GetPending().All(x => x.RequestId != requestId))
+            {
+                return await m.DeferredInbox.DecideAsync(
+                    m.Engine, requestId, approved, principal, reason, sig, m.ApprovalVerifier, sec, ctx, options.PodIp, reqCt);
+            }
 
             var pendingUi = m.ApprovalBroker.GetPending().FirstOrDefault(x => x.RequestId == requestId);
             if (pendingUi is null) return Results.NotFound(new { resolved = false, error = "Pending approval not found." });
-
-            var sec = m.OrgSecurity.JwtEnabled ? m.OrgSecurity : serverSecurity;
             if (sec.JwtEnabled && ctx.User.Identity?.IsAuthenticated == true && string.IsNullOrWhiteSpace(sig))
             {
                 if (!sec.TryAuthorizeJwtApproval(ctx, pendingUi.RoleName, out var jwtPrincipal, out var jwtErr))
