@@ -22,9 +22,9 @@ public interface IAwsCloud
     Task<bool> StackExistsAsync(string stackName, CancellationToken ct);
     Task EnsureBucketAsync(string bucket, CancellationToken ct);
     Task UploadAsync(string bucket, string key, byte[] body, string contentType, CancellationToken ct);
-    Task<AwsPreview> ApplyAsync(AwsStackRequest request, bool execute, CancellationToken ct);
+    Task<AwsPreview> ApplyAsync(AwsStackRequest request, bool execute, TextWriter progress, CancellationToken ct);
     Task<string?> FindOutputAsync(string stackName, IReadOnlyList<string> keys, CancellationToken ct);
-    Task DeleteAsync(string stackName, IReadOnlyList<string> secretIds, string? bucket, CancellationToken ct);
+    Task DeleteAsync(string stackName, IReadOnlyList<string> secretIds, string? bucket, TextWriter progress, CancellationToken ct);
 }
 
 public sealed record AwsPreview(IReadOnlyList<AwsChange> Changes, string? Note);
@@ -34,7 +34,8 @@ public sealed record AwsStackRequest(
     string? TemplateUrl,
     string? TemplateBody,
     IReadOnlyList<AwsParameter> Parameters,
-    bool StackExists);
+    bool StackExists,
+    IReadOnlyList<AwsTag> Tags);
 
 public static class AwsDeployRunner
 {
@@ -151,7 +152,7 @@ public static class AwsDeployRunner
                 stdout.WriteLine("dry-run: stack was not deleted.");
                 return 0;
             }
-            await cloud.DeleteAsync(options.StackName, AwsDeploy.SecretIds(options.StackName), bucket, ct).ConfigureAwait(false);
+            await cloud.DeleteAsync(options.StackName, AwsDeploy.SecretIds(options.StackName), bucket, stdout, ct).ConfigureAwait(false);
             stdout.WriteLine($"Deleted stack {options.StackName}.");
             return 0;
         }
@@ -175,8 +176,8 @@ public static class AwsDeployRunner
             templateBody);
         stdout.Write(AwsDeployPlanner.Format(plan));
 
-        var request = new AwsStackRequest(plan.StackName, plan.TemplateUrl, plan.TemplateBody, plan.Parameters, exists);
-        var preview = await cloud.ApplyAsync(request, execute: !options.DryRun, ct).ConfigureAwait(false);
+        var request = new AwsStackRequest(plan.StackName, plan.TemplateUrl, plan.TemplateBody, plan.Parameters, exists, options.Tags);
+        var preview = await cloud.ApplyAsync(request, execute: !options.DryRun, stdout, ct).ConfigureAwait(false);
         stdout.Write(AwsDeployPlanner.FormatChanges(preview.Changes, preview.Note));
         if (options.DryRun)
         {
@@ -361,7 +362,7 @@ public sealed class AwsSdkCloud : IAwsCloud
         }, ct).ConfigureAwait(false);
     }
 
-    public async Task<AwsPreview> ApplyAsync(AwsStackRequest request, bool execute, CancellationToken ct)
+    public async Task<AwsPreview> ApplyAsync(AwsStackRequest request, bool execute, TextWriter progress, CancellationToken ct)
     {
         var changeSetName = "aorg-preview-" + DateTime.UtcNow.ToString("yyyyMMddHHmmss", CultureInfo.InvariantCulture);
         var create = new CreateChangeSetRequest
@@ -371,18 +372,19 @@ public sealed class AwsSdkCloud : IAwsCloud
             ChangeSetType = request.StackExists ? ChangeSetType.UPDATE : ChangeSetType.CREATE,
             Capabilities = ["CAPABILITY_IAM"],
             Parameters = request.Parameters.Select(ToParameter).ToList(),
-            Tags = [new Amazon.CloudFormation.Model.Tag { Key = "project", Value = "auto-org" }]
+            Tags = request.Tags.Select(tag => new Amazon.CloudFormation.Model.Tag { Key = tag.Key, Value = tag.Value }).ToList()
         };
         if (!string.IsNullOrWhiteSpace(request.TemplateUrl))
             create.TemplateURL = request.TemplateUrl;
         else
             create.TemplateBody = request.TemplateBody;
 
+        progress.WriteLine($"Creating change set {changeSetName}.");
         await _cfn.CreateChangeSetAsync(create, ct).ConfigureAwait(false);
         DescribeChangeSetResponse described;
         try
         {
-            described = await WaitForChangeSetAsync(request.StackName, changeSetName, ct).ConfigureAwait(false);
+            described = await WaitForChangeSetAsync(request.StackName, changeSetName, progress, ct).ConfigureAwait(false);
         }
         catch
         {
@@ -413,6 +415,7 @@ public sealed class AwsSdkCloud : IAwsCloud
             return new AwsPreview(changes, null);
         }
 
+        progress.WriteLine($"Executing change set {changeSetName}.");
         await _cfn.ExecuteChangeSetAsync(new ExecuteChangeSetRequest
         {
             StackName = request.StackName,
@@ -421,6 +424,7 @@ public sealed class AwsSdkCloud : IAwsCloud
         await WaitForStackAsync(
             request.StackName,
             request.StackExists ? StackStatus.UPDATE_COMPLETE : StackStatus.CREATE_COMPLETE,
+            progress,
             ct).ConfigureAwait(false);
         return new AwsPreview(changes, null);
     }
@@ -438,12 +442,13 @@ public sealed class AwsSdkCloud : IAwsCloud
         return null;
     }
 
-    public async Task DeleteAsync(string stackName, IReadOnlyList<string> secretIds, string? bucket, CancellationToken ct)
+    public async Task DeleteAsync(string stackName, IReadOnlyList<string> secretIds, string? bucket, TextWriter progress, CancellationToken ct)
     {
         if (await StackExistsAsync(stackName, ct).ConfigureAwait(false))
         {
+            progress.WriteLine($"Deleting stack {stackName}.");
             await _cfn.DeleteStackAsync(new DeleteStackRequest { StackName = stackName }, ct).ConfigureAwait(false);
-            await WaitForStackGoneAsync(stackName, ct).ConfigureAwait(false);
+            await WaitForStackGoneAsync(stackName, progress, ct).ConfigureAwait(false);
         }
 
         foreach (var secretId in secretIds)
@@ -478,7 +483,9 @@ public sealed class AwsSdkCloud : IAwsCloud
         }
     }
 
-    private async Task<DescribeChangeSetResponse> WaitForChangeSetAsync(string stackName, string changeSetName, CancellationToken ct)
+    private readonly HashSet<string> _printedEvents = new(StringComparer.Ordinal);
+
+    private async Task<DescribeChangeSetResponse> WaitForChangeSetAsync(string stackName, string changeSetName, TextWriter progress, CancellationToken ct)
     {
         for (var attempt = 0; attempt < 60; attempt++)
         {
@@ -489,27 +496,32 @@ public sealed class AwsSdkCloud : IAwsCloud
             }, ct).ConfigureAwait(false);
             if (described.Status == ChangeSetStatus.CREATE_COMPLETE || described.Status == ChangeSetStatus.FAILED)
                 return described;
+            if (attempt % 5 == 0)
+                progress.WriteLine($"{DateTime.UtcNow:HH:mm:ss}Z change set {changeSetName} is {described.Status.Value}.");
             await Task.Delay(TimeSpan.FromSeconds(2), ct).ConfigureAwait(false);
         }
         throw new System.InvalidOperationException($"Timed out waiting for change set {changeSetName}.");
     }
 
-    private async Task WaitForStackAsync(string stackName, StackStatus success, CancellationToken ct)
+    private async Task WaitForStackAsync(string stackName, StackStatus success, TextWriter progress, CancellationToken ct)
     {
         for (var attempt = 0; attempt < 120; attempt++)
         {
             var response = await _cfn.DescribeStacksAsync(new DescribeStacksRequest { StackName = stackName }, ct).ConfigureAwait(false);
             var status = response.Stacks[0].StackStatus;
+            var printed = await PrintNewStackEventsAsync(stackName, progress, ct).ConfigureAwait(false);
             if (status == success)
                 return;
             if (IsFailed(status))
                 throw new System.InvalidOperationException(await FailureMessageAsync(stackName, status, ct).ConfigureAwait(false));
+            if (!printed)
+                progress.WriteLine($"{DateTime.UtcNow:HH:mm:ss}Z still {status.Value}.");
             await Task.Delay(TimeSpan.FromSeconds(15), ct).ConfigureAwait(false);
         }
         throw new System.InvalidOperationException($"Timed out waiting for stack {stackName} to reach {success.Value}.");
     }
 
-    private async Task WaitForStackGoneAsync(string stackName, CancellationToken ct)
+    private async Task WaitForStackGoneAsync(string stackName, TextWriter progress, CancellationToken ct)
     {
         for (var attempt = 0; attempt < 120; attempt++)
         {
@@ -517,10 +529,13 @@ public sealed class AwsSdkCloud : IAwsCloud
             {
                 var response = await _cfn.DescribeStacksAsync(new DescribeStacksRequest { StackName = stackName }, ct).ConfigureAwait(false);
                 var status = response.Stacks[0].StackStatus;
+                var printed = await PrintNewStackEventsAsync(stackName, progress, ct).ConfigureAwait(false);
                 if (status == StackStatus.DELETE_COMPLETE)
                     return;
                 if (status == StackStatus.DELETE_FAILED)
                     throw new System.InvalidOperationException(await FailureMessageAsync(stackName, status, ct).ConfigureAwait(false));
+                if (!printed)
+                    progress.WriteLine($"{DateTime.UtcNow:HH:mm:ss}Z still {status.Value}.");
             }
             catch (AmazonServiceException ex) when (IsMissingStack(ex))
             {
@@ -529,6 +544,30 @@ public sealed class AwsSdkCloud : IAwsCloud
             await Task.Delay(TimeSpan.FromSeconds(15), ct).ConfigureAwait(false);
         }
         throw new System.InvalidOperationException($"Timed out waiting for stack {stackName} to delete.");
+    }
+
+    private async Task<bool> PrintNewStackEventsAsync(string stackName, TextWriter progress, CancellationToken ct)
+    {
+        DescribeStackEventsResponse events;
+        try
+        {
+            events = await _cfn.DescribeStackEventsAsync(new DescribeStackEventsRequest { StackName = stackName }, ct).ConfigureAwait(false);
+        }
+        catch (AmazonServiceException)
+        {
+            return false;
+        }
+        var fresh = false;
+        foreach (var item in events.StackEvents.OrderBy(e => e.Timestamp))
+        {
+            var id = item.EventId ?? $"{item.Timestamp:o}|{item.LogicalResourceId}|{item.ResourceStatus.Value}";
+            if (!_printedEvents.Add(id))
+                continue;
+            fresh = true;
+            var reason = string.IsNullOrWhiteSpace(item.ResourceStatusReason) ? "" : " " + item.ResourceStatusReason;
+            progress.WriteLine($"{item.Timestamp:HH:mm:ss}Z {item.ResourceStatus.Value} {item.LogicalResourceId}{reason}");
+        }
+        return fresh;
     }
 
     private async Task<string> FailureMessageAsync(string stackName, StackStatus status, CancellationToken ct)

@@ -45,6 +45,7 @@ public static class AwsDeploy
                                          On update, omit it to keep the previous value.
           --desired-count <n>            ECS desired count
           --parameter Key=Value          Extra CloudFormation parameter. Repeatable
+          --tag key=value                Stack tag. Repeatable. Default is project=auto-org
           --dry-run                      Print parameters and the change set. Does not execute it or upload the bundle
           --destroy                      Delete the stack
 
@@ -190,6 +191,7 @@ public static class AwsDeploy
         int? desiredCount = null;
         string? orgPath = null;
         var extra = new Dictionary<string, string>(StringComparer.Ordinal);
+        var tags = new Dictionary<string, string>(StringComparer.Ordinal) { ["project"] = "auto-org" };
 
         try
         {
@@ -263,6 +265,13 @@ public static class AwsDeploy
                             return new AwsDeployParseResult.Error($"--parameter expects Key=Value, got '{pair}'.");
                         extra[pair[..eq]] = pair[(eq + 1)..];
                         break;
+                    case "--tag":
+                        var tag = Next(arg);
+                        var tagEq = tag.IndexOf('=');
+                        if (tagEq <= 0)
+                            return new AwsDeployParseResult.Error($"--tag expects key=value, got '{tag}'.");
+                        tags[tag[..tagEq]] = tag[(tagEq + 1)..];
+                        break;
                     case "-h":
                     case "--help":
                         return new AwsDeployParseResult.Help();
@@ -314,7 +323,8 @@ public static class AwsDeploy
             AllowedCidr: allowedCidr,
             DesiredCount: desiredCount,
             OrgPath: orgPath,
-            ExtraParameters: extra));
+            ExtraParameters: extra,
+            Tags: tags.Select(kv => new AwsTag(kv.Key, kv.Value)).ToArray()));
     }
 }
 
@@ -343,7 +353,10 @@ public sealed record AwsDeployOptions(
     string? AllowedCidr,
     int? DesiredCount,
     string? OrgPath,
-    IReadOnlyDictionary<string, string> ExtraParameters);
+    IReadOnlyDictionary<string, string> ExtraParameters,
+    IReadOnlyList<AwsTag> Tags);
+
+public sealed record AwsTag(string Key, string Value);
 
 public sealed record AwsParameter(string Key, string? Value, bool UsePreviousValue);
 
@@ -377,7 +390,8 @@ public static class AwsDeployPlanner
         "AzureClientId",
         "AzureClientSecret",
         "DesiredCount",
-        "AllowedCidr"
+        "AllowedCidr",
+        "ExampleOrg"
     ];
 
     public static AwsDeployPlan Build(
@@ -402,6 +416,7 @@ public static class AwsDeployPlanner
             ["OrgSourceUrl"] = orgUrl ?? AwsDeploy.DefaultSampleUrl,
             ["OrgKind"] = orgUrl is null ? "aorg" : "orgir",
             ["OrgBucketName"] = orgBucket ?? "",
+            ["ExampleOrg"] = "url",
             ["ModelProvider"] = options.ModelProvider,
             ["ModelId"] = options.ModelId ?? "",
             ["FoundryEndpoint"] = options.FoundryEndpoint ?? "",
@@ -485,13 +500,14 @@ public static class AwsDeployPlanner
 
     public static string Redact(string key, string? value)
     {
-        if (value is null)
-            return "";
-        if (key.Contains("secret", StringComparison.OrdinalIgnoreCase)
-            || key.Contains("password", StringComparison.OrdinalIgnoreCase)
-            || key.Contains("apikey", StringComparison.OrdinalIgnoreCase)
-            || key.Contains("api-key", StringComparison.OrdinalIgnoreCase))
-            return value.Length == 0 ? "" : "***";
-        return value;
+        if (IsSecretParameter(key))
+            return "***";
+        return value ?? "";
     }
+
+    public static bool IsSecretParameter(string key) =>
+        key.Contains("secret", StringComparison.OrdinalIgnoreCase)
+        || key.Contains("password", StringComparison.OrdinalIgnoreCase)
+        || key.Contains("apikey", StringComparison.OrdinalIgnoreCase)
+        || key.Contains("api-key", StringComparison.OrdinalIgnoreCase);
 }

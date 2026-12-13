@@ -29,6 +29,8 @@ public class AwsDeployCommandTests
             Type: String
           AzureClientSecret:
             Type: String
+          ExampleOrg:
+            Type: String
           AllowedCidr:
             Type: String
           DesiredCount:
@@ -59,6 +61,22 @@ public class AwsDeployCommandTests
         Assert.Equal(2, ok.Options.DesiredCount);
         Assert.Null(ok.Options.AllowedCidr);
         Assert.Equal("org.aorg", ok.Options.OrgPath);
+        Assert.Equal("auto-org", Assert.Single(ok.Options.Tags).Value);
+    }
+
+    [Fact]
+    public void Parse_Tags_OverrideTheProjectDefault()
+    {
+        var parsed = AwsDeploy.Parse(
+            ["aws", "--tag", "env=prod", "--tag", "project=orders"],
+            forceDestroy: false);
+        var tags = Assert.IsType<AwsDeployParseResult.Ok>(parsed).Options.Tags;
+        Assert.Contains(tags, tag => tag.Key == "env" && tag.Value == "prod");
+        Assert.Contains(tags, tag => tag.Key == "project" && tag.Value == "orders");
+        Assert.Single(tags, tag => tag.Key == "project");
+
+        var bad = AwsDeploy.Parse(["aws", "--tag", "notag"], forceDestroy: false);
+        Assert.IsType<AwsDeployParseResult.Error>(bad);
     }
 
     [Fact]
@@ -134,6 +152,9 @@ public class AwsDeployCommandTests
         Assert.DoesNotContain("super-secret", text);
         Assert.Contains("AzureClientSecret=***", text);
         Assert.Contains("DbInstanceClass=(previous value)", text);
+        Assert.Equal("***", AwsDeployPlanner.Redact("AzureClientSecret", ""));
+        Assert.Equal("***", AwsDeployPlanner.Redact("AzureClientSecret", null));
+        Assert.Equal("url", plan.Parameters.Single(parameter => parameter.Key == "ExampleOrg").Value);
     }
 
     [Fact]
@@ -227,6 +248,19 @@ public class AwsDeployCommandTests
         Assert.Contains("ImageUri=" + AwsDeploy.DefaultImage, text);
         Assert.Contains("AzureClientSecret=***", text);
         Assert.DoesNotContain("super-secret", text);
+        Assert.Contains("change set ready", text);
+
+        var empty = new StringWriter();
+        var emptyCode = await AwsDeployRunner.ExecuteAsync(
+            SampleOptions() with { DryRun = true },
+            "us-west-2",
+            new FakeCloud(),
+            empty,
+            new StringWriter(),
+            CancellationToken.None);
+        Assert.Equal(0, emptyCode);
+        Assert.Contains("AzureClientSecret=***", empty.ToString());
+        Assert.DoesNotContain("AzureClientSecret=\n", empty.ToString().Replace("\r\n", "\n"));
         Assert.Contains("Add AWS::EC2::VPC Vpc", text);
         Assert.Contains("dry-run: change set was not executed.", text);
         Assert.Empty(cloud.Uploads);
@@ -340,7 +374,8 @@ public class AwsDeployCommandTests
         AllowedCidr: "203.0.113.4/32",
         DesiredCount: null,
         OrgPath: null,
-        ExtraParameters: new Dictionary<string, string>());
+        ExtraParameters: new Dictionary<string, string>(),
+        Tags: [new AwsTag("project", "auto-org")]);
 
     private static string RepoFile(string relative)
     {
@@ -374,17 +409,18 @@ public class AwsDeployCommandTests
             return Task.CompletedTask;
         }
 
-        public Task<AwsPreview> ApplyAsync(AwsStackRequest request, bool execute, CancellationToken ct)
+        public Task<AwsPreview> ApplyAsync(AwsStackRequest request, bool execute, TextWriter progress, CancellationToken ct)
         {
             ApplyCalls++;
             Executed = execute;
+            progress.WriteLine("change set ready");
             return Task.FromResult(new AwsPreview([new AwsChange("Add", "AWS::EC2::VPC", "Vpc")], null));
         }
 
         public Task<string?> FindOutputAsync(string stackName, IReadOnlyList<string> keys, CancellationToken ct) =>
             Task.FromResult<string?>("http://example");
 
-        public Task DeleteAsync(string stackName, IReadOnlyList<string> secretIds, string? bucket, CancellationToken ct)
+        public Task DeleteAsync(string stackName, IReadOnlyList<string> secretIds, string? bucket, TextWriter progress, CancellationToken ct)
         {
             Deleted = true;
             DeletedSecrets = secretIds;

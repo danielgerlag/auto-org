@@ -705,12 +705,21 @@ public static class ApplianceHostBuilder
                 GetRawAorgSource: () => Volatile.Read(ref latestRawSource),
                 AuthorizeWrite: security.IngressAuthRequired ? IsAuthorizedWrite : null,
                 ApprovalVerifier: approvalVerifier,
-                AuthorizeRead: security.ReadAuthRequired ? security.AuthorizeRead : null);
+                AuthorizeRead: security.ReadAuthRequired ? security.AuthorizeRead : null,
+                LoginPath: security.HasAdminApiKey ? "/ui/login" : null);
+            security.MapUiLogin(app);
             AutoOrgVisualizerHost.MapVisualizerEndpoints(app, vizOpts, uiPath: "/ui");
             app.MapGet("/", (HttpContext ctx) =>
-                security.ReadAuthRequired && !security.AuthorizeRead(ctx)
-                    ? Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401)
-                    : Results.Redirect("/ui"));
+            {
+                if (security.ReadAuthRequired && !security.AuthorizeRead(ctx))
+                {
+                    if (security.HasAdminApiKey
+                        && ctx.Request.Headers.Accept.ToString().Contains("text/html", StringComparison.OrdinalIgnoreCase))
+                        return Results.Redirect("/ui/login");
+                    return Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401);
+                }
+                return Results.Redirect("/ui");
+            });
         }
 
         var built = new BuiltApplianceServer

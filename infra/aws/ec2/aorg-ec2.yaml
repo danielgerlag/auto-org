@@ -14,6 +14,7 @@ Metadata:
           - ImageUri
           - OrgSource
           - OrgSourceUrl
+          - ExampleOrg
           - OrgKind
           - OrgBucketName
           - ModelProvider
@@ -80,6 +81,14 @@ Parameters:
     Description: >
       HTTPS or s3:// URL of a .aorg file or a .orgir.json bundle. Used when OrgSource=url.
       The default is the zero-LLM Level 01 expense checker.
+      Ignored when ExampleOrg is level01 or level03.
+  ExampleOrg:
+    Type: String
+    Default: level01
+    AllowedValues: [level01, level03, url]
+    Description: >
+      level01 is the zero-LLM expense checker. level03 is 03-add-an-agent.aorg, which calls tier("fast-llm").
+      url uses OrgSourceUrl. The CLI passes url.
   OrgKind:
     Type: String
     Default: aorg
@@ -96,8 +105,10 @@ Parameters:
     AllowedValues: [none, bedrock, foundry]
     Description: >
       none does not call a model. bedrock attaches bedrock:InvokeModel to the instance role.
-      Anthropic on Bedrock needs the use-case form. foundry writes the endpoint and Azure service-principal
-      variables into /opt/aorg/.env. ModelProvider applies when OrgSource=url. The Bedrock driver is a separate change.
+      aorg-server registers the Bedrock driver. Anthropic on Bedrock needs the use-case form.
+      foundry writes the endpoint and Azure service-principal variables into /opt/aorg/.env.
+      The same model id is written for every tier name the shipped examples use.
+      ModelProvider applies when OrgSource=url.
   ModelId:
     Type: String
     Default: ''
@@ -395,8 +406,12 @@ Resources:
                   exit 0
                 fi
                 mkdir -p /opt/aorg/config
-                ORG_URL='${OrgSourceUrl}'
-                if [ "${OrgKind}" = "orgir" ]; then
+                case '${ExampleOrg}' in
+                  level03) ORG_URL='https://raw.githubusercontent.com/danielgerlag/auto-org/main/examples/learning-curve/03-add-an-agent.aorg' ;;
+                  url) ORG_URL='${OrgSourceUrl}' ;;
+                  *) ORG_URL='https://raw.githubusercontent.com/danielgerlag/auto-org/main/examples/learning-curve/01-hello-actor.aorg' ;;
+                esac
+                if [ '${ExampleOrg}' = "url" ] && [ "${OrgKind}" = "orgir" ]; then
                   orgfile=/opt/aorg/config/org.orgir.json
                 else
                   orgfile=/opt/aorg/config/org.aorg
@@ -415,32 +430,29 @@ Resources:
                 admin_api_key = "${!ADMIN_API_KEY}"
                 approval_mode = "deferred"
                 EOF
+                write_tiers() {
+                  local provider="$1" protocol="$2" judge="$3" id="$4" name
+                  for name in fast-llm sales-llm legal-llm default-llm support-llm org-llm chat-llm ops-llm builder-llm reviewer-llm coding-frontier adversarial-alt-family writer-llm director-llm qa-llm triage-llm village-llm standard; do
+                    printf '\n[models.tiers."%s"]\n' "$name"
+                    printf 'provider = "%s"\n' "$provider"
+                    printf 'protocol = "%s"\n' "$protocol"
+                    printf 'deployment = "%s"\n' "$id"
+                  done
+                  printf '\n[judges.decision_tiers."fast-judge"]\n'
+                  printf 'provider = "%s"\n' "$provider"
+                  printf 'mode = "%s"\n' "$judge"
+                  printf 'deployment = "%s"\n' "$id"
+                }
                 if [ "${ModelProvider}" = "bedrock" ]; then
                   id='${ModelId}'
                   if [ -z "$id" ]; then id="us.amazon.nova-lite-v1:0"; fi
-                  cat >> /opt/aorg/config/aorg.toml <<EOF
-
-                [bedrock]
-                region = "${AWS::Region}"
-
-                [models.tiers."default-llm"]
-                provider = "bedrock"
-                protocol = "converse"
-                deployment = "$id"
-                EOF
+                  printf '\n[bedrock]\nregion = "%s"\n' "${AWS::Region}" >> /opt/aorg/config/aorg.toml
+                  write_tiers bedrock converse constrained_token "$id" >> /opt/aorg/config/aorg.toml
                 elif [ "${ModelProvider}" = "foundry" ]; then
                   id='${ModelId}'
                   if [ -z "$id" ]; then id="gpt-5.4-mini"; fi
-                  cat >> /opt/aorg/config/aorg.toml <<'EOF'
-
-                [foundry]
-                endpoint = "${!FOUNDRY_ENDPOINT}"
-
-                [models.tiers."default-llm"]
-                provider = "foundry"
-                protocol = "chat_completions"
-                EOF
-                  printf 'deployment = "%s"\n' "$id" >> /opt/aorg/config/aorg.toml
+                  printf '\n[foundry]\nendpoint = "%s"\n' '${!FOUNDRY_ENDPOINT}' >> /opt/aorg/config/aorg.toml
+                  write_tiers foundry chat_completions native_decisions "$id" >> /opt/aorg/config/aorg.toml
                 fi
                 if [ "${OrgKind}" = "orgir" ]; then
                   cat > /opt/aorg/compose.yaml <<'EOF'

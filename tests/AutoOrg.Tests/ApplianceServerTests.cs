@@ -887,6 +887,70 @@ public sealed class ApplianceServerTests
     }
 
     [Fact]
+    public async Task ApplianceServer_UiLogin_CookieOpensTheVisualizer()
+    {
+        var tmpDir = Path.Combine(Path.GetTempPath(), $"aorg-srv-login-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmpDir);
+        try
+        {
+            var specPath = Path.Combine(tmpDir, "shop.aorg");
+            await File.WriteAllTextAsync(specPath, ApplianceSpecV1);
+            var bindingsPath = Path.Combine(tmpDir, "aorg.toml");
+            const string adminKey = "browser-admin-key";
+            await File.WriteAllTextAsync(bindingsPath, $"""
+                [server]
+                admin_api_key = "{adminKey}"
+                """);
+
+            var port = GetFreePort();
+            await using var server = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
+            {
+                Mode = "appliance",
+                SpecPath = specPath,
+                BindingsPath = bindingsPath,
+                BindHost = "127.0.0.1",
+                Port = port,
+                EnableUi = true
+            });
+            await server.App.StartAsync();
+
+            using var handler = new HttpClientHandler { AllowAutoRedirect = false, CookieContainer = new System.Net.CookieContainer() };
+            using var http = new HttpClient(handler) { BaseAddress = new Uri($"http://127.0.0.1:{port}") };
+
+            using (var browser = new HttpRequestMessage(HttpMethod.Get, "/"))
+            {
+                browser.Headers.Accept.ParseAdd("text/html");
+                var home = await http.SendAsync(browser);
+                Assert.Equal(HttpStatusCode.Redirect, home.StatusCode);
+                Assert.Equal("/ui/login", home.Headers.Location?.OriginalString);
+            }
+
+            using (var api = new HttpRequestMessage(HttpMethod.Get, "/ui"))
+            {
+                Assert.Equal(HttpStatusCode.Unauthorized, (await http.SendAsync(api)).StatusCode);
+            }
+
+            var rejected = await http.PostAsync("/ui/login", new FormUrlEncodedContent(new Dictionary<string, string> { ["key"] = "nope" }));
+            var rejectedBody = await rejected.Content.ReadAsStringAsync();
+            Assert.Equal(HttpStatusCode.OK, rejected.StatusCode);
+            Assert.Contains("not accepted", rejectedBody);
+            Assert.DoesNotContain(adminKey, rejectedBody);
+
+            var posted = await http.PostAsync("/ui/login", new FormUrlEncodedContent(new Dictionary<string, string> { ["key"] = adminKey }));
+            Assert.Equal(HttpStatusCode.Redirect, posted.StatusCode);
+            Assert.Equal("/ui", posted.Headers.Location?.OriginalString);
+
+            var ui = await http.GetAsync("/ui");
+            Assert.Equal(HttpStatusCode.OK, ui.StatusCode);
+            Assert.Contains("<html", await ui.Content.ReadAsStringAsync(), StringComparison.OrdinalIgnoreCase);
+        }
+        finally
+        {
+            Directory.Delete(tmpDir, recursive: true);
+        }
+    }
+
+    [Fact]
     public async Task ApplianceServer_AdminPortIsolation_TimestampedIngress_ApiKey_And_JwtApprovals()
     {
         var tmpDir = Path.Combine(Path.GetTempPath(), $"aorg-srv-sec-{Guid.NewGuid():N}");
