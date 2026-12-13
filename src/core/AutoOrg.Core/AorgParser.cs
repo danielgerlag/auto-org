@@ -330,6 +330,8 @@ public sealed class AorgParser
                 case "judge": judges.Add(ParseJudge()); break;
                 case "decision": decisions.Add(ParseDecision()); break;
                 case "role": roles.Add(ParseRole()); break;
+                case "stateless":
+                case "reentrant":
                 case "actor": actors.Add(ParseActor()); break;
                 case "agent": agents.Add(ParseAgent()); break;
                 case "policy": policies.Add(ParsePolicy()); break;
@@ -769,8 +771,26 @@ public sealed class AorgParser
         }
     }
 
+    private string ParseDurationLiteral()
+    {
+        var numTok = Next().Text;
+        if (!int.TryParse(numTok, out var n) || n <= 0)
+            throw new FormatException($"Line {Peek().Line}: Expected positive integer duration, got '{numTok}'.");
+        var unitTok = (Peek().Kind == "IDENT" && Peek().Text is "ms" or "s" or "m" or "h" or "d")
+            ? Next().Text
+            : throw new FormatException($"Line {Peek().Line}: Expected duration unit (ms|s|m|h|d) after '{numTok}', got '{Peek().Text}'.");
+        return numTok + unitTok;
+    }
+
     private ActorDecl ParseActor()
     {
+        bool isStateless = false;
+        bool isReentrant = false;
+        while (Peek().Text is "stateless" or "reentrant")
+        {
+            if (Match("stateless")) isStateless = true;
+            else if (Match("reentrant")) isReentrant = true;
+        }
         Expect("actor");
         var name = ExpectIdent();
         FieldDecl? keyBy = null;
@@ -807,18 +827,57 @@ public sealed class AorgParser
                 while (Peek().Text != "]") { memGroups.Add(ExpectIdent()); Match(","); }
                 Expect("]");
             }
-            else if (Match("on"))
+            else if (Peek().Text is "reentrant" or "on")
             {
-                var pName = ExpectIdent();
-                Expect(":");
-                var msgType = ExpectIdent();
-                Expect("from");
-                var sources = new List<string> { ExpectIdent() };
-                while (Match("|")) sources.Add(ExpectIdent());
-                Expect("{");
-                var body = ParseActorStmts();
-                Expect("}");
-                handlers.Add(new ActorHandler(pName, msgType, sources, body));
+                bool handlerReentrant = Match("reentrant");
+                Expect("on");
+                if (Match("timer"))
+                {
+                    var timerName = ExpectIdent();
+                    Expect("{");
+                    var body = ParseActorStmts();
+                    Expect("}");
+                    handlers.Add(new ActorHandler(
+                        "_tick",
+                        OrgStepKernel.TimerMsgType(timerName),
+                        [OrgStepKernel.TimerSender],
+                        body,
+                        HandlerKind: "timer",
+                        IsReentrant: handlerReentrant || isReentrant));
+                }
+                else if (Match("reminder"))
+                {
+                    var reminderName = ExpectIdent();
+                    Expect("{");
+                    var body = ParseActorStmts();
+                    Expect("}");
+                    handlers.Add(new ActorHandler(
+                        "_tick",
+                        OrgStepKernel.ReminderMsgType(reminderName),
+                        [OrgStepKernel.ReminderSender],
+                        body,
+                        HandlerKind: "reminder",
+                        IsReentrant: handlerReentrant || isReentrant));
+                }
+                else
+                {
+                    var pName = ExpectIdent();
+                    Expect(":");
+                    var msgType = ExpectIdent();
+                    Expect("from");
+                    var sources = new List<string> { ExpectIdent() };
+                    while (Match("|")) sources.Add(ExpectIdent());
+                    Expect("{");
+                    var body = ParseActorStmts();
+                    Expect("}");
+                    handlers.Add(new ActorHandler(
+                        pName,
+                        msgType,
+                        sources,
+                        body,
+                        HandlerKind: "message",
+                        IsReentrant: handlerReentrant || isReentrant));
+                }
             }
             else
             {
@@ -826,7 +885,7 @@ public sealed class AorgParser
             }
         }
         Expect("}");
-        return new ActorDecl(name, keyBy, stateFields, memGroups, handlers);
+        return new ActorDecl(name, keyBy, stateFields, memGroups, handlers, isStateless, isReentrant);
     }
 
     private List<ActorStmt> ParseActorStmts()
@@ -899,6 +958,30 @@ public sealed class AorgParser
                 var entry = ParseExpr();
                 Expect(")");
                 list.Add(new CurateMemoryStmt(mem, entry));
+            }
+            else if (Match("schedule_timer"))
+            {
+                var tname = ExpectIdent();
+                Expect("after");
+                var afterDur = ParseDurationLiteral();
+                string? everyDur = Match("every") ? ParseDurationLiteral() : null;
+                list.Add(new ScheduleTimerStmt(tname, afterDur, everyDur));
+            }
+            else if (Match("cancel_timer"))
+            {
+                list.Add(new CancelTimerStmt(ExpectIdent()));
+            }
+            else if (Match("schedule_reminder"))
+            {
+                var rname = ExpectIdent();
+                Expect("after");
+                var afterDur = ParseDurationLiteral();
+                string? everyDur = Match("every") ? ParseDurationLiteral() : null;
+                list.Add(new ScheduleReminderStmt(rname, afterDur, everyDur));
+            }
+            else if (Match("cancel_reminder"))
+            {
+                list.Add(new CancelReminderStmt(ExpectIdent()));
             }
             else if (Match("emit"))
             {

@@ -9,11 +9,13 @@ as Microsoft Agent Framework (.NET), orchestrating:
 """
 from __future__ import annotations
 
+from contextlib import nullcontext
 import hashlib
 import json
 import os
 from pathlib import Path
 import threading
+import time
 import uuid
 from typing import Any, Callable, TypedDict
 from langgraph.checkpoint.memory import MemorySaver
@@ -121,6 +123,11 @@ class AutoOrgLangGraphEngine:
         else:
             self.replay_recorder = None
 
+        self._timers: dict[str, threading.Timer] = {}
+        self._timer_lock = threading.Lock()
+        self._reminders: dict[tuple[str, str, str], dict[str, Any]] = {}
+        self._reminder_lock = threading.Lock()
+
         shadow_cfg = self.bindings.get("shadow") or {}
         if shadow_cfg.get("bundle") or shadow_cfg.get("tunables_file"):
             from autoorg_core.shadow import ShadowEvaluationRunner
@@ -186,6 +193,14 @@ class AutoOrgLangGraphEngine:
         self._outer_graph = self._build_outer_langgraph()
 
     def close(self) -> None:
+        with self._timer_lock:
+            timers = list(self._timers.values())
+            self._timers.clear()
+        for t in timers:
+            try:
+                t.cancel()
+            except Exception:
+                pass
         self.telemetry.flush_and_close()
         self._close_checkpointer()
 
@@ -401,6 +416,18 @@ class AutoOrgLangGraphEngine:
             elif ob["kind"] == "escalate":
                 self.escalations.append(f"{ob['role']}:{ekey}:{ob['reason']}")
                 self._record_flight(corr_id, f"Escalate:{ob['role']}", "ESCALATED", ob["reason"])
+            elif ob["kind"] == "schedule_timer":
+                self._schedule_timer(target, ekey, key_field, corr_id, ob["timer_name"], ob["after_duration"], ob.get("every_duration"))
+                self._record_flight(corr_id, f"{target}[{ekey}]", "TIMER_SCHEDULED", ob["timer_name"])
+            elif ob["kind"] == "cancel_timer":
+                self._cancel_timer(target, ekey, ob["timer_name"])
+                self._record_flight(corr_id, f"{target}[{ekey}]", "TIMER_CANCELLED", ob["timer_name"])
+            elif ob["kind"] == "schedule_reminder":
+                self._schedule_reminder(target, ekey, key_field, corr_id, ob["reminder_name"], ob["after_duration"], ob.get("every_duration"))
+                self._record_flight(corr_id, f"{target}[{ekey}]", "REMINDER_SCHEDULED", ob["reminder_name"])
+            elif ob["kind"] == "cancel_reminder":
+                self._cancel_reminder(target, ekey, ob["reminder_name"])
+                self._record_flight(corr_id, f"{target}[{ekey}]", "REMINDER_CANCELLED", ob["reminder_name"])
             elif ob["kind"] == "request_approval":
                 self._record_flight(corr_id, f"HumanGate:{ob['role']}", "APPROVAL_REQUESTED", f"actor={target}[{ekey}] hash={ob['bound_hash']}")
                 pending_approvals.append({
@@ -411,6 +438,89 @@ class AutoOrgLangGraphEngine:
                     "role": ob["role"],
                     "bound_hash": ob["bound_hash"],
                 })
+
+    def _schedule_timer(
+        self, actor_name: str, ekey: str, key_field: str | None, corr_id: str,
+        timer_name: str, after_dur: str, every_dur: str | None,
+    ) -> None:
+        from autoorg_core.kernel import TIMER_SENDER, parse_duration_seconds, timer_msg_type
+        tkey = f"{actor_name}::{ekey}::{timer_name}"
+        self._cancel_timer(actor_name, ekey, timer_name)
+        delay = parse_duration_seconds(after_dur)
+        period = parse_duration_seconds(every_dur) if every_dur else None
+        sched_id = uuid.uuid4().hex[:8]
+
+        def _fire(seq: int = 1) -> None:
+            payload = {key_field: ekey} if key_field else {}
+            try:
+                self.submit_external(corr_id, TIMER_SENDER, actor_name, timer_msg_type(timer_name), payload, f"tmr_{actor_name}_{ekey}_{timer_name}_{sched_id}_{seq}")
+            except Exception:
+                pass
+            if period is not None:
+                with self._timer_lock:
+                    if tkey in self._timers:
+                        nxt = threading.Timer(period, _fire, args=(seq + 1,))
+                        nxt.daemon = True
+                        self._timers[tkey] = nxt
+                        nxt.start()
+
+        t = threading.Timer(delay, _fire)
+        t.daemon = True
+        with self._timer_lock:
+            self._timers[tkey] = t
+        t.start()
+
+    def _cancel_timer(self, actor_name: str, ekey: str, timer_name: str) -> None:
+        tkey = f"{actor_name}::{ekey}::{timer_name}"
+        with self._timer_lock:
+            old = self._timers.pop(tkey, None)
+        if old is not None:
+            old.cancel()
+
+    def _schedule_reminder(
+        self, actor_name: str, ekey: str, key_field: str | None, corr_id: str,
+        reminder_name: str, after_dur: str, every_dur: str | None,
+    ) -> None:
+        from autoorg_core.kernel import parse_duration_seconds
+        now = time.time()
+        delay = parse_duration_seconds(after_dur)
+        period = parse_duration_seconds(every_dur) if every_dur else None
+        sched_id = uuid.uuid4().hex[:8]
+        with self._reminder_lock:
+            self._reminders[(actor_name, ekey, reminder_name)] = {
+                "actor": actor_name, "key": ekey, "key_field": key_field,
+                "corr_id": corr_id, "name": reminder_name, "sched_id": sched_id,
+                "next_due": now + delay, "period": period, "seq": 0,
+            }
+
+    def _cancel_reminder(self, actor_name: str, ekey: str, reminder_name: str) -> None:
+        with self._reminder_lock:
+            self._reminders.pop((actor_name, ekey, reminder_name), None)
+
+    def poll_due_reminders(self) -> int:
+        from autoorg_core.kernel import REMINDER_SENDER, reminder_msg_type
+        now = time.time()
+        due: list[dict[str, Any]] = []
+        with self._reminder_lock:
+            to_del = []
+            for k, entry in self._reminders.items():
+                if entry["next_due"] <= now:
+                    entry["seq"] += 1
+                    due.append(dict(entry))
+                    if entry["period"]:
+                        entry["next_due"] = now + entry["period"]
+                    else:
+                        to_del.append(k)
+            for k in to_del:
+                self._reminders.pop(k, None)
+        for item in due:
+            payload = {item["key_field"]: item["key"]} if item.get("key_field") else {}
+            self.submit_external(
+                item["corr_id"], REMINDER_SENDER, item["actor"],
+                reminder_msg_type(item["name"]), payload,
+                f"rem_{item['actor']}_{item['key']}_{item['name']}_{item.get('sched_id', '')}_{item['seq']}",
+            )
+        return len(due)
 
     def _run_graph_with_queue(
         self,
@@ -573,8 +683,9 @@ class AutoOrgLangGraphEngine:
                         active_actor = active_kernel.actors[target]
                         key_field = active_actor["keyBy"]["name"] if active_actor.get("keyBy") else None
 
-                    # In multi-node cluster mode, forward actor turn to its deterministic owner pod (outside _upgrade_lock!)
-                    if self.cluster_actor_forwarder is not None:
+                    is_stateless = bool(active_actor.get("isStateless"))
+                    # In multi-node cluster mode, forward stateful actor turn to its deterministic owner pod (stateless runs locally!)
+                    if not is_stateless and self.cluster_actor_forwarder is not None:
                         forwarded = self.cluster_actor_forwarder(
                             target,
                             ekey,
@@ -592,7 +703,9 @@ class AutoOrgLangGraphEngine:
 
                     deferred_cluster_emits: list[dict[str, Any]] | None = None
                     deferred_clear_state: ActorInstanceState | None = None
-                    with self._lock_for_actor(target, ekey), self.actor_store.acquire_distributed_lock(target, ekey), self.telemetry.start_span("org.turn", {
+                    local_lock_ctx = nullcontext() if is_stateless else self._lock_for_actor(target, ekey)
+                    dist_lock_ctx = nullcontext() if is_stateless else self.actor_store.acquire_distributed_lock(target, ekey)
+                    with local_lock_ctx, dist_lock_ctx, self.telemetry.start_span("org.turn", {
                         "org.name": (active_bundle.get("ir") or {}).get("name"),
                         "org.law_sha256": active_bundle.get("lawSha256"),
                         "org.actor": target,
@@ -602,7 +715,9 @@ class AutoOrgLangGraphEngine:
                         "org.msg_type": raw["msg_type"],
                         "org.sender": raw["sender"],
                     }) as turn_span:
-                        if getattr(self.actor_store, "is_distributed", False):
+                        if is_stateless:
+                            st = active_kernel.create_initial_state(target)
+                        elif getattr(self.actor_store, "is_distributed", False):
                             fresh = self.actor_store.load_one(target, ekey)
                             st = fresh.state if fresh is not None else active_kernel.create_initial_state(target)
                             self.actor_states[target][ekey] = st
@@ -683,8 +798,9 @@ class AutoOrgLangGraphEngine:
                         if step["outcome"] == "committed":
                             # Phase 2A: persist committed state + pending outbox BEFORE flushing effects
                             self.actor_states[target][ekey] = step["state"]
-                            self.actor_store.save(target, ekey, step["state"], list(step["outbox"]), corr_id)
-                            actor_snapshots[snap_key] = self._serialize_actor_state(step["state"])
+                            if not active_actor.get("isStateless"):
+                                self.actor_store.save(target, ekey, step["state"], list(step["outbox"]), corr_id)
+                                actor_snapshots[snap_key] = self._serialize_actor_state(step["state"])
                             self._emit_signal("actor_state", corr_id, {
                                 "actorName": target,
                                 "key": ekey,
@@ -696,7 +812,7 @@ class AutoOrgLangGraphEngine:
                             # In clustered mode, hold clearing pending_outbox until remote emits succeed (outside lock)
                             # so a pod SIGKILL mid-emit is safely recovered from Postgres!
                             has_emits = any(ob.get("kind") == "emit" for ob in step["outbox"])
-                            if self.cluster_actor_forwarder is not None and has_emits:
+                            if not is_stateless and self.cluster_actor_forwarder is not None and has_emits:
                                 deferred_cluster_emits = []
                                 deferred_clear_state = step["state"]
                                 self._flush_outbox_items(
@@ -709,7 +825,8 @@ class AutoOrgLangGraphEngine:
                                     corr_id, target, active_actor, ekey, key_field,
                                     step["outbox"], queue, pending_approvals,
                                 )
-                                self.actor_store.clear_pending_outbox(target, ekey, step["state"], corr_id)
+                                if not is_stateless:
+                                    self.actor_store.clear_pending_outbox(target, ekey, step["state"], corr_id)
                             for unstashed in step.get("unstashed", []):
                                 queue.append({
                                     "envelope_id": unstashed.envelope_id,

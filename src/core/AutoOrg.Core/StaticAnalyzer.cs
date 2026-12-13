@@ -282,6 +282,90 @@ public static class StaticAnalyzer
             }
         }
 
+        // AORG026-029: Deterministic actor modifiers (stateless, reentrant) and timers / reminders
+        foreach (var actor in spec.Actors)
+        {
+            var timerHandlers = actor.Handlers
+                .Where(h => string.Equals(h.HandlerKind, "timer", StringComparison.Ordinal))
+                .Select(h => h.MsgType.StartsWith("__timer__:", StringComparison.Ordinal) ? h.MsgType["__timer__:".Length..] : h.MsgType)
+                .ToHashSet(StringComparer.Ordinal);
+            var reminderHandlers = actor.Handlers
+                .Where(h => string.Equals(h.HandlerKind, "reminder", StringComparison.Ordinal))
+                .Select(h => h.MsgType.StartsWith("__reminder__:", StringComparison.Ordinal) ? h.MsgType["__reminder__:".Length..] : h.MsgType)
+                .ToHashSet(StringComparer.Ordinal);
+
+            if (actor.IsStateless)
+            {
+                if (actor.StateFields.Count > 0)
+                    diags.Add(new StaticDiagnostic("ERROR", "AORG026",
+                        $"stateless actor '{actor.Name}' cannot declare mutable 'state' fields."));
+                if (actor.KeyBy is not null)
+                    diags.Add(new StaticDiagnostic("ERROR", "AORG026",
+                        $"stateless actor '{actor.Name}' cannot declare 'keyed_by' (stateless workers have no keyed entity identity)."));
+                if (timerHandlers.Count > 0)
+                    diags.Add(new StaticDiagnostic("ERROR", "AORG026",
+                        $"stateless actor '{actor.Name}' cannot declare 'on timer' handlers."));
+                if (reminderHandlers.Count > 0)
+                    diags.Add(new StaticDiagnostic("ERROR", "AORG026",
+                        $"stateless actor '{actor.Name}' cannot declare durable 'on reminder' handlers."));
+            }
+
+            foreach (var h in actor.Handlers)
+            {
+                bool isTickHandler = h.HandlerKind is "timer" or "reminder";
+                foreach (var stmt in FlattenStmts(h.Body))
+                {
+                    if (actor.IsStateless && stmt is StashUntilStmt)
+                        diags.Add(new StaticDiagnostic("ERROR", "AORG026",
+                            $"stateless actor '{actor.Name}' cannot use 'stash_until'."));
+                    if (actor.IsStateless && stmt is ScheduleTimerStmt or CancelTimerStmt)
+                        diags.Add(new StaticDiagnostic("ERROR", "AORG026",
+                            $"stateless actor '{actor.Name}' cannot schedule or cancel timers."));
+                    if (actor.IsStateless && stmt is ScheduleReminderStmt or CancelReminderStmt)
+                        diags.Add(new StaticDiagnostic("ERROR", "AORG026",
+                            $"stateless actor '{actor.Name}' cannot schedule or cancel durable reminders."));
+                    if (isTickHandler && stmt is StashUntilStmt)
+                        diags.Add(new StaticDiagnostic("ERROR", "AORG029",
+                            $"Actor '{actor.Name}' {h.HandlerKind} handler '{h.MsgType}' cannot use 'stash_until'."));
+
+                    if (stmt is ScheduleTimerStmt st)
+                    {
+                        if (!timerHandlers.Contains(st.TimerName))
+                            diags.Add(new StaticDiagnostic("ERROR", "AORG027",
+                                $"Actor '{actor.Name}' schedules unknown timer '{st.TimerName}' (missing 'on timer {st.TimerName}')."));
+                        if (!DurationParser.TryParse(st.AfterDuration, out _))
+                            diags.Add(new StaticDiagnostic("ERROR", "AORG027",
+                                $"Actor '{actor.Name}' timer '{st.TimerName}' has invalid 'after' duration '{st.AfterDuration}'."));
+                        if (st.EveryDuration is not null && !DurationParser.TryParse(st.EveryDuration, out _))
+                            diags.Add(new StaticDiagnostic("ERROR", "AORG027",
+                                $"Actor '{actor.Name}' timer '{st.TimerName}' has invalid 'every' duration '{st.EveryDuration}'."));
+                    }
+                    else if (stmt is CancelTimerStmt ctStmt && !timerHandlers.Contains(ctStmt.TimerName))
+                    {
+                        diags.Add(new StaticDiagnostic("ERROR", "AORG027",
+                            $"Actor '{actor.Name}' cancels unknown timer '{ctStmt.TimerName}' (missing 'on timer {ctStmt.TimerName}')."));
+                    }
+                    else if (stmt is ScheduleReminderStmt sr)
+                    {
+                        if (!reminderHandlers.Contains(sr.ReminderName))
+                            diags.Add(new StaticDiagnostic("ERROR", "AORG028",
+                                $"Actor '{actor.Name}' schedules unknown reminder '{sr.ReminderName}' (missing 'on reminder {sr.ReminderName}')."));
+                        if (!DurationParser.TryParse(sr.AfterDuration, out _))
+                            diags.Add(new StaticDiagnostic("ERROR", "AORG028",
+                                $"Actor '{actor.Name}' reminder '{sr.ReminderName}' has invalid 'after' duration '{sr.AfterDuration}'."));
+                        if (sr.EveryDuration is not null && !DurationParser.TryParse(sr.EveryDuration, out _))
+                            diags.Add(new StaticDiagnostic("ERROR", "AORG028",
+                                $"Actor '{actor.Name}' reminder '{sr.ReminderName}' has invalid 'every' duration '{sr.EveryDuration}'."));
+                    }
+                    else if (stmt is CancelReminderStmt crStmt && !reminderHandlers.Contains(crStmt.ReminderName))
+                    {
+                        diags.Add(new StaticDiagnostic("ERROR", "AORG028",
+                            $"Actor '{actor.Name}' cancels unknown reminder '{crStmt.ReminderName}' (missing 'on reminder {crStmt.ReminderName}')."));
+                    }
+                }
+            }
+        }
+
         return diags;
     }
 

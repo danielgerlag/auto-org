@@ -142,7 +142,8 @@ public static class TlaEmitter
             for (int hi = 0; hi < a.Handlers.Count; hi++)
             {
                 var h = a.Handlers[hi];
-                var stepName = $"Actor_{a.Name}_H{hi}_{h.MsgType}_Step";
+                var safeMsgId = string.Concat(h.MsgType.Select(c => char.IsLetterOrDigit(c) || c == '_' ? c : '_'));
+                var stepName = $"Actor_{a.Name}_H{hi}_{safeMsgId}_Step";
                 nextDisjuncts.Add(stepName);
 
                 var sourcesSet = "{" + string.Join(", ", h.AllowedSources.Select(Quote)) + "}";
@@ -533,6 +534,49 @@ public static class TlaEmitter
                     stateFields, localVars, roleNames, enumValues, msgByName, actorByName, judgeByName, toolByName, externByName,
                     idValues, hashValues, unchOther, ref counter, indent + "  ");
                 return $"{indent}LET {nextEs} == {esVar} \\cup {{key}} IN\n{rest}";
+            }
+
+            case ScheduleTimerStmt st:
+            {
+                // Ephemeral timer: nondeterministically either queued to fire OR dropped on crash/deactivation!
+                var nextMbFire = $"mb{++counter}";
+                var tickMsg = $"[src |-> {Quote(OrgStepKernel.TimerSender)}, dst |-> {Quote(actor.Name)}, type |-> {Quote(OrgStepKernel.TimerMsgType(st.TimerName))}, key |-> key, payload |-> [tick |-> 1]]";
+                var restFire = RenderHandlerStmts(spec, verify, actor, stmts, index + 1, stVar, nextMbFire, apVar, esVar,
+                    stateFields, localVars, roleNames, enumValues, msgByName, actorByName, judgeByName, toolByName, externByName,
+                    idValues, hashValues, unchOther, ref counter, indent + "    ");
+                var restDrop = RenderHandlerStmts(spec, verify, actor, stmts, index + 1, stVar, mbVar, apVar, esVar,
+                    stateFields, localVars, roleNames, enumValues, msgByName, actorByName, judgeByName, toolByName, externByName,
+                    idValues, hashValues, unchOther, ref counter, indent + "    ");
+                return $"{indent}(\\/ (LET {nextMbFire} == {mbVar} \\cup {{{tickMsg}}} IN\n{restFire})\n{indent} \\/ ({restDrop.TrimStart()}))";
+            }
+
+            case CancelTimerStmt ctStmt:
+            {
+                var nextMb = $"mb{++counter}";
+                var rest = RenderHandlerStmts(spec, verify, actor, stmts, index + 1, stVar, nextMb, apVar, esVar,
+                    stateFields, localVars, roleNames, enumValues, msgByName, actorByName, judgeByName, toolByName, externByName,
+                    idValues, hashValues, unchOther, ref counter, indent + "  ");
+                return $"{indent}LET {nextMb} == {{m \\in {mbVar} : ~(m.dst = {Quote(actor.Name)} /\\ m.key = key /\\ m.type = {Quote(OrgStepKernel.TimerMsgType(ctStmt.TimerName))})}} IN\n{rest}";
+            }
+
+            case ScheduleReminderStmt sr:
+            {
+                // Durable reminder: always queued (survives crashes/deactivation)
+                var nextMb = $"mb{++counter}";
+                var tickMsg = $"[src |-> {Quote(OrgStepKernel.ReminderSender)}, dst |-> {Quote(actor.Name)}, type |-> {Quote(OrgStepKernel.ReminderMsgType(sr.ReminderName))}, key |-> key, payload |-> [tick |-> 1]]";
+                var rest = RenderHandlerStmts(spec, verify, actor, stmts, index + 1, stVar, nextMb, apVar, esVar,
+                    stateFields, localVars, roleNames, enumValues, msgByName, actorByName, judgeByName, toolByName, externByName,
+                    idValues, hashValues, unchOther, ref counter, indent + "  ");
+                return $"{indent}LET {nextMb} == {mbVar} \\cup {{{tickMsg}}} IN\n{rest}";
+            }
+
+            case CancelReminderStmt crStmt:
+            {
+                var nextMb = $"mb{++counter}";
+                var rest = RenderHandlerStmts(spec, verify, actor, stmts, index + 1, stVar, nextMb, apVar, esVar,
+                    stateFields, localVars, roleNames, enumValues, msgByName, actorByName, judgeByName, toolByName, externByName,
+                    idValues, hashValues, unchOther, ref counter, indent + "  ");
+                return $"{indent}LET {nextMb} == {{m \\in {mbVar} : ~(m.dst = {Quote(actor.Name)} /\\ m.key = key /\\ m.type = {Quote(OrgStepKernel.ReminderMsgType(crStmt.ReminderName))})}} IN\n{rest}";
             }
 
             case IfStmt ifs:

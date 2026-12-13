@@ -243,6 +243,14 @@ public sealed class JsonDirActorStateStore : IActorStateStore
             "append_memory", null, am.MemoryName, am.Entry, null),
         CurateMemoryOutbox cm => new PersistedOutboxDto(
             "curate_memory", null, cm.MemoryName, cm.Entry, null),
+        ScheduleTimerOutbox st => new PersistedOutboxDto(
+            "schedule_timer", st.EveryDuration, st.TimerName, st.AfterDuration, null),
+        CancelTimerOutbox ctOut => new PersistedOutboxDto(
+            "cancel_timer", null, ctOut.TimerName, "", null),
+        ScheduleReminderOutbox sr => new PersistedOutboxDto(
+            "schedule_reminder", sr.EveryDuration, sr.ReminderName, sr.AfterDuration, null),
+        CancelReminderOutbox crOut => new PersistedOutboxDto(
+            "cancel_reminder", null, crOut.ReminderName, "", null),
         _ => throw new NotSupportedException($"Unsupported OutboxEffect '{eff.GetType().Name}'")
     };
 
@@ -261,6 +269,10 @@ public sealed class JsonDirActorStateStore : IActorStateStore
         "escalate" => new EscalateOutbox(dto.TargetOrTool, dto.OpOrDetail),
         "append_memory" => new AppendMemoryOutbox(dto.TargetOrTool, dto.OpOrDetail),
         "curate_memory" => new CurateMemoryOutbox(dto.TargetOrTool, dto.OpOrDetail),
+        "schedule_timer" => new ScheduleTimerOutbox(dto.TargetOrTool, dto.OpOrDetail, string.IsNullOrWhiteSpace(dto.IdempotencyKey) ? null : dto.IdempotencyKey),
+        "cancel_timer" => new CancelTimerOutbox(dto.TargetOrTool),
+        "schedule_reminder" => new ScheduleReminderOutbox(dto.TargetOrTool, dto.OpOrDetail, string.IsNullOrWhiteSpace(dto.IdempotencyKey) ? null : dto.IdempotencyKey),
+        "cancel_reminder" => new CancelReminderOutbox(dto.TargetOrTool),
         _ => null
     };
 
@@ -519,6 +531,38 @@ public static class ActorStateCodec
             OpOrDetail = cm.Entry,
             Args = (Dictionary<string, JsonElement>?)null
         },
+        ScheduleTimerOutbox st => new
+        {
+            Kind = "schedule_timer",
+            IdempotencyKey = st.EveryDuration,
+            TargetOrTool = st.TimerName,
+            OpOrDetail = st.AfterDuration,
+            Args = (Dictionary<string, JsonElement>?)null
+        },
+        CancelTimerOutbox ctOut => new
+        {
+            Kind = "cancel_timer",
+            IdempotencyKey = (string?)null,
+            TargetOrTool = ctOut.TimerName,
+            OpOrDetail = "",
+            Args = (Dictionary<string, JsonElement>?)null
+        },
+        ScheduleReminderOutbox sr => new
+        {
+            Kind = "schedule_reminder",
+            IdempotencyKey = sr.EveryDuration,
+            TargetOrTool = sr.ReminderName,
+            OpOrDetail = sr.AfterDuration,
+            Args = (Dictionary<string, JsonElement>?)null
+        },
+        CancelReminderOutbox crOut => new
+        {
+            Kind = "cancel_reminder",
+            IdempotencyKey = (string?)null,
+            TargetOrTool = crOut.ReminderName,
+            OpOrDetail = "",
+            Args = (Dictionary<string, JsonElement>?)null
+        },
         _ => throw new NotSupportedException($"Unsupported OutboxEffect '{eff.GetType().Name}'")
     };
 
@@ -539,6 +583,10 @@ public static class ActorStateCodec
                 "escalate" => new EscalateOutbox(tgt, op),
                 "append_memory" => new AppendMemoryOutbox(tgt, op),
                 "curate_memory" => new CurateMemoryOutbox(tgt, op),
+                "schedule_timer" => new ScheduleTimerOutbox(tgt, op, string.IsNullOrWhiteSpace(idem) ? null : idem),
+                "cancel_timer" => new CancelTimerOutbox(tgt),
+                "schedule_reminder" => new ScheduleReminderOutbox(tgt, op, string.IsNullOrWhiteSpace(idem) ? null : idem),
+                "cancel_reminder" => new CancelReminderOutbox(tgt),
                 _ => null
             };
         }
@@ -567,6 +615,18 @@ public static class ActorStateCodec
             "curate_memory" => new CurateMemoryOutbox(
                 GetStringEither(el, "Memory", "memory"),
                 GetStringEither(el, "Entry", "entry")),
+            "schedule_timer" => new ScheduleTimerOutbox(
+                GetStringEither(el, "TimerName", "timer_name"),
+                GetStringEither(el, "AfterDuration", "after_duration"),
+                GetStringEither(el, "EveryDuration", "every_duration") is { Length: > 0 } evT ? evT : null),
+            "cancel_timer" => new CancelTimerOutbox(
+                GetStringEither(el, "TimerName", "timer_name")),
+            "schedule_reminder" => new ScheduleReminderOutbox(
+                GetStringEither(el, "ReminderName", "reminder_name"),
+                GetStringEither(el, "AfterDuration", "after_duration"),
+                GetStringEither(el, "EveryDuration", "every_duration") is { Length: > 0 } evR ? evR : null),
+            "cancel_reminder" => new CancelReminderOutbox(
+                GetStringEither(el, "ReminderName", "reminder_name")),
             _ => null
         };
     }

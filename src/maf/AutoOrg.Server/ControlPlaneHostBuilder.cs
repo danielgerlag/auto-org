@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using AutoOrg.Core;
+using AutoOrg.Persistence.Postgres;
 using AutoOrg.Runtime.Foundry;
 using AutoOrg.Verify;
 using AutoOrg.Visualizer;
@@ -161,6 +162,14 @@ public static class ControlPlaneHostBuilder
             var nsActorStore = new NamespacedActorStateStore(rec.OrgId, baseActorStore);
 
             var engine = new OrgFabricEngine(bundle, policy, cfg, tools, handler, externs, actorStateStore: nsActorStore);
+            if (cfg.ActorBinding is { Backend: var ab, Options: var opts }
+                && string.Equals(ab, "postgres", StringComparison.OrdinalIgnoreCase)
+                && opts is not null && opts.TryGetValue("connection_string", out var acs)
+                && !string.IsNullOrWhiteSpace(acs))
+            {
+                engine.Reminders = new NamespacedReminderStore(rec.OrgId, new PostgresReminderStore(acs));
+                engine.StartReminderPoller();
+            }
             if (router is not null)
             {
                 var orgId = rec.OrgId;
@@ -578,6 +587,8 @@ public static class ControlPlaneHostBuilder
             var envId = obj["envelopeId"]?.GetValue<string>() ?? $"env_{Guid.NewGuid():N}"[..16];
             if (!m.OrgSecurity.VerifyIngress(ctx, rawBody, sender, envId, out var ingErr))
                 return Results.Json(new { ok = false, error = ingErr }, statusCode: 401);
+            if (ServerSecurityPolicy.IsReservedInternalEnvelope(sender, msgType))
+                return Results.Json(new { ok = false, error = "Reserved internal timer/reminder envelopes cannot be submitted via external ingress." }, statusCode: 403);
 
             var payload = ServerJsonHelpers.ConvertPayload(obj["payload"]?.AsObject());
             currentIngressPod.Value = options.PodIp;

@@ -249,6 +249,14 @@ public static class ApplianceHostBuilder
         var app = builder.Build();
         security.ConfigureMiddleware(app, options);
         var engine = new OrgFabricEngine(bundle, options.EffectiveProofPolicy, config, tools, approvalHandler, externs);
+        if (config.ActorBinding is { Backend: var ab, Options: var opts }
+            && string.Equals(ab, "postgres", StringComparison.OrdinalIgnoreCase)
+            && opts is not null && opts.TryGetValue("connection_string", out var acs)
+            && !string.IsNullOrWhiteSpace(acs))
+        {
+            engine.Reminders = new PostgresReminderStore(acs);
+            engine.StartReminderPoller();
+        }
         await engine.RecoverPendingOutboxesAsync(ct).ConfigureAwait(false);
 
         if (config.ServerBinding is { } srvCfg && !string.IsNullOrWhiteSpace(srvCfg.EgressWebhookUrl))
@@ -438,6 +446,8 @@ public static class ApplianceHostBuilder
 
             if (!security.VerifyIngress(ctx, rawBody, sender, envId, out var ingErr))
                 return Results.Json(new { ok = false, error = ingErr }, statusCode: 401);
+            if (ServerSecurityPolicy.IsReservedInternalEnvelope(sender, msgType))
+                return Results.Json(new { ok = false, error = "Reserved internal timer/reminder envelopes cannot be submitted via external ingress." }, statusCode: 403);
 
             var payload = ServerJsonHelpers.ConvertPayload(obj["payload"]?.AsObject());
 
@@ -804,6 +814,8 @@ public static class ApplianceHostBuilder
             var envId = obj["envelopeId"]?.GetValue<string>() ?? $"env_{Guid.NewGuid():N}"[..16];
             if (!security.VerifyIngress(ctx, rawBody, sender, envId, out var ingErr))
                 return Results.Json(new { ok = false, error = ingErr }, statusCode: 401);
+            if (ServerSecurityPolicy.IsReservedInternalEnvelope(sender, msgType))
+                return Results.Json(new { ok = false, error = "Reserved internal timer/reminder envelopes cannot be submitted via external ingress." }, statusCode: 403);
 
             var payload = ServerJsonHelpers.ConvertPayload(obj["payload"]?.AsObject());
 
@@ -823,7 +835,7 @@ public static class ApplianceHostBuilder
             };
             try
             {
-                var outcome = await grains.GetGrain<IOrgActorGrain>($"{target}::{key}").ReceiveEnvelopeAsync(dto);
+                var outcome = await OrleansOrgRouter.DeliverAsync(grains, actor, key, dto);
                 return Results.Json(new { ok = true, outcome, correlationId = corrId, envelopeId = envId, ingressPod = options.PodIp });
             }
             catch (OrgSecurityViolationException ex)
@@ -839,8 +851,13 @@ public static class ApplianceHostBuilder
         {
             if (!security.AuthorizeRead(ctx))
                 return Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401);
-            if (!bundle.Spec.Actors.Any(a => a.Name == actor)) return Results.NotFound(new { error = $"Unknown actor '{actor}'." });
-            var rec = await grains.GetGrain<IOrgActorGrain>($"{actor}::{key}").InspectStateAsync();
+            var actorDecl = bundle.Spec.Actors.FirstOrDefault(a => a.Name == actor);
+            if (actorDecl is null) return Results.NotFound(new { error = $"Unknown actor '{actor}'." });
+            if (actorDecl.IsStateless) return Results.NotFound(new { error = $"Actor '{actor}' is stateless and holds no persisted state." });
+            IOrgActorGrain grain = actorDecl.IsReentrant
+                ? grains.GetGrain<IOrgReentrantActorGrain>($"{actor}::{key}")
+                : grains.GetGrain<IOrgActorGrain>($"{actor}::{key}");
+            var rec = await grain.InspectStateAsync();
             if (!rec.Initialized) return Results.NotFound(new { error = $"No state for {actor}::{key}." });
             var fields = rec.FieldsJson.ToDictionary(kv => kv.Key, kv => ServerJsonHelpers.DeserializeScalar(kv.Value), StringComparer.Ordinal);
             return Results.Json(new { actor, key, fields, processedCount = rec.ProcessedEnvelopeIds.Count });
@@ -1051,7 +1068,7 @@ internal sealed class DeclarativeOrleansEffectHost(
                     MsgType = item.OpOrMsgType,
                     PayloadJson = new Dictionary<string, string>(item.ArgsJson, StringComparer.Ordinal)
                 };
-                await grains.GetGrain<IOrgActorGrain>($"{item.TargetOrTool}::{targetKey}").ReceiveEnvelopeAsync(nextDto).ConfigureAwait(false);
+                await OrleansOrgRouter.DeliverAsync(grains, targetActor, targetKey, nextDto).ConfigureAwait(false);
                 break;
         }
     }

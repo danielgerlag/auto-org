@@ -1,0 +1,553 @@
+using System.Collections.Concurrent;
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using System.Text.Json;
+using AutoOrg.Core;
+using AutoOrg.Runtime.Foundry;
+using AutoOrg.Runtime.Orleans;
+using AutoOrg.Server;
+using AutoOrg.Verify;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Orleans;
+using Orleans.Hosting;
+
+namespace AutoOrg.Tests;
+
+public sealed class ActorFeaturesTests
+{
+    private const string FullActorFeaturesSpec = """
+        org ActorFeaturesOrg version "1.0.0" {
+          msg PriceReq(req_id: Id, raw_usd: Int)
+          msg PriceNormalized(req_id: Id, final_usd: Int)
+          msg OpenTicket(ticket_id: Id)
+          msg CloseTicket(ticket_id: Id)
+          msg NudgeSent(ticket_id: Id, kind: Str)
+          msg CheckWork(work_id: Id, tag: Str)
+          msg WorkDone(work_id: Id, tag: Str)
+
+          tool SlowApi {
+            effect: read_only
+            op inspect(tag: Str) -> Str
+          }
+
+          stateless actor PriceNormalizer {
+            on p: PriceReq from Gateway {
+              let adjusted = p.raw_usd + 5
+              emit PriceNormalized(p.req_id, adjusted) -> External
+            }
+          }
+
+          actor EscalationWatch keyed_by(ticket_id: Id) {
+            state {
+              closed: Bool = false
+              timer_hits: Int = 0
+              reminder_hits: Int = 0
+            }
+
+            on o: OpenTicket from Gateway {
+              schedule_timer soft_ping after 80ms
+              schedule_reminder sla_breach after 120ms
+            }
+
+            on timer soft_ping {
+              require !closed
+              timer_hits = timer_hits + 1
+              emit NudgeSent(ticket_id, "timer") -> External
+            }
+
+            on reminder sla_breach {
+              require !closed
+              reminder_hits = reminder_hits + 1
+              emit NudgeSent(ticket_id, "reminder") -> External
+            }
+
+            on c: CloseTicket from Gateway {
+              closed = true
+              cancel_timer soft_ping
+              cancel_reminder sla_breach
+            }
+          }
+
+          reentrant actor ConcurrentInspector keyed_by(work_id: Id) {
+            state {
+              completed: Int = 0
+            }
+
+            on w: CheckWork from Gateway {
+              let res = call SlowApi.inspect(w.tag)
+              completed = completed + 1
+              emit WorkDone(w.work_id, w.tag) -> External
+            }
+          }
+
+          verify SafetyCheck {
+            bounds { Id: {"T1"} raw_usd: {100} tag: {"a"} inspect: {"OK"} MaxMailboxes: {6} MaxAgentSteps: {0} }
+            world_emit Gateway : OpenTicket -> EscalationWatch
+            invariant NonNegHits: always forall e in EscalationWatch: e.reminder_hits >= 0 && e.timer_hits >= 0
+            temporal ReminderEventuallyFires: eventually forall e in EscalationWatch: e.reminder_hits >= 1 || e.closed
+          }
+        }
+        """;
+
+    [Fact]
+    public void ParserAndStaticAnalyzer_AcceptValidFeatures_And_RejectAorg026To029Violations()
+    {
+        var spec = AorgParser.Parse(FullActorFeaturesSpec);
+        var diags = StaticAnalyzer.Analyze(spec).Where(d => d.Severity == "ERROR").ToList();
+        Assert.Empty(diags);
+
+        var stateless = spec.Actors.First(a => a.Name == "PriceNormalizer");
+        Assert.True(stateless.IsStateless);
+        Assert.False(stateless.IsReentrant);
+
+        var reentrant = spec.Actors.First(a => a.Name == "ConcurrentInspector");
+        Assert.True(reentrant.IsReentrant);
+        Assert.All(reentrant.Handlers, h => Assert.True(h.IsReentrant));
+
+        // AORG026: stateless actor cannot have state, keyed_by, stash_until, timers, or reminders
+        const string badStateless = """
+            org BadStateless version "1.0.0" {
+              msg Go(id: Id)
+              stateless actor Bad keyed_by(id: Id) {
+                state { x: Int = 0 }
+                on g: Go from Gateway {
+                  stash_until x > 0
+                  schedule_timer t1 after 10s
+                  schedule_reminder r1 after 10s
+                }
+                on timer t1 { x = 1 }
+                on reminder r1 { x = 1 }
+              }
+            }
+            """;
+        var badStatelessDiags = StaticAnalyzer.Analyze(AorgParser.Parse(badStateless));
+        Assert.Contains(badStatelessDiags, d => d.Code == "AORG026" && d.Message.Contains("state"));
+        Assert.Contains(badStatelessDiags, d => d.Code == "AORG026" && d.Message.Contains("keyed_by"));
+        Assert.Contains(badStatelessDiags, d => d.Code == "AORG026" && d.Message.Contains("stash_until"));
+        Assert.Contains(badStatelessDiags, d => d.Code == "AORG026" && d.Message.Contains("timer"));
+        Assert.Contains(badStatelessDiags, d => d.Code == "AORG026" && d.Message.Contains("reminder"));
+
+        // AORG027 & AORG028 & AORG029: unknown timer/reminder + stash_until inside tick handler
+        const string badTicks = """
+            org BadTicks version "1.0.0" {
+              msg Go(id: Id)
+              actor A keyed_by(id: Id) {
+                state { ready: Bool = false }
+                on g: Go from Gateway {
+                  schedule_timer missing_timer after 5s
+                  schedule_reminder missing_rem after 5s
+                }
+                on timer existing_timer {
+                  stash_until ready
+                }
+              }
+            }
+            """;
+        var tickDiags = StaticAnalyzer.Analyze(AorgParser.Parse(badTicks));
+        Assert.Contains(tickDiags, d => d.Code == "AORG027");
+        Assert.Contains(tickDiags, d => d.Code == "AORG028");
+        Assert.Contains(tickDiags, d => d.Code == "AORG029");
+    }
+
+    [Fact]
+    public void ModelChecker_DistinguishesEphemeralTimerVsDurableReminder_And_CatchesReentrantToctouRace()
+    {
+        // 1. Ephemeral timer CANNOT guarantee liveness (BFS explores timer loss on crash/deactivation -> FAILS!)
+        const string timerLivenessSpec = """
+            org TimerLiveness version "1.0.0" {
+              msg Start(id: Id)
+              actor Watch keyed_by(id: Id) {
+                state { done: Bool = false }
+                on s: Start from Gateway { schedule_timer t1 after 5s }
+                on timer t1 { done = true }
+              }
+              verify CheckTimer {
+                bounds { Id: {"K1"} MaxMailboxes: {4} MaxAgentSteps: {0} }
+                world_emit Gateway : Start -> Watch
+                temporal MustFinish: eventually forall w in Watch: w.done
+              }
+            }
+            """;
+        var timerSpec = AorgParser.Parse(timerLivenessSpec);
+        var timerRep = OrgModelChecker.Verify(timerSpec, timerSpec.Verifications[0]);
+        Assert.False(timerRep.Passed);
+        Assert.Equal("TemporalLiveness", timerRep.FailureKind);
+
+        // 2. Durable reminder DOES guarantee liveness (survives crash -> PASSES!)
+        const string reminderLivenessSpec = """
+            org ReminderLiveness version "1.0.0" {
+              msg Start(id: Id)
+              actor Watch keyed_by(id: Id) {
+                state { done: Bool = false }
+                on s: Start from Gateway { schedule_reminder r1 after 5s }
+                on reminder r1 { done = true }
+              }
+              verify CheckReminder {
+                bounds { Id: {"K1"} MaxMailboxes: {4} MaxAgentSteps: {0} }
+                world_emit Gateway : Start -> Watch
+                temporal MustFinish: eventually forall w in Watch: w.done
+              }
+            }
+            """;
+        var remSpec = AorgParser.Parse(reminderLivenessSpec);
+        var remRep = OrgModelChecker.Verify(remSpec, remSpec.Verifications[0]);
+        Assert.True(remRep.Passed);
+        var tla = TlaEmitter.EmitTlaModule(remSpec, remSpec.Verifications[0]);
+        Assert.Contains("__reminder__:r1", tla);
+        Assert.DoesNotContain("___reminder__:r1_Step", tla); // Valid TLA+ identifier (no ':' in operator name!)
+        Assert.Contains("Actor_Watch_H1___reminder___r1_Step ==", tla);
+
+        // 3. Reentrancy TOCTOU check: non-reentrant Wallet PASSES, reentrant Wallet FAILS balance >= 0!
+        const string walletTemplate = """
+            org WalletOrg version "1.0.0" {
+              msg Withdraw(acct: Id, amount: Int)
+              tool FraudApi {
+                effect: read_only
+                op check(amount: Int) -> Str
+              }
+              {MOD}actor Wallet keyed_by(acct: Id) {
+                state { balance: Int = 100 }
+                on w: Withdraw from Client {
+                  require balance >= w.amount
+                  let ok = call FraudApi.check(w.amount)
+                  balance = balance - w.amount
+                }
+              }
+              verify WalletSafety {
+                bounds { Id: {"A1"} amount: {60, 70} check: {"OK"} MaxMailboxes: {6} MaxAgentSteps: {0} }
+                world_emit Client : Withdraw -> Wallet
+                invariant NonNegativeBalance: always forall w in Wallet: w.balance >= 0
+              }
+            }
+            """;
+
+        var safeSpec = AorgParser.Parse(walletTemplate.Replace("{MOD}", ""));
+        Assert.True(OrgModelChecker.Verify(safeSpec, safeSpec.Verifications[0]).Passed);
+
+        var reentrantSpec = AorgParser.Parse(walletTemplate.Replace("{MOD}", "reentrant "));
+        var reentrantRep = OrgModelChecker.Verify(reentrantSpec, reentrantSpec.Verifications[0]);
+        Assert.False(reentrantRep.Passed);
+        Assert.Equal("SafetyInvariant", reentrantRep.FailureKind);
+        Assert.Equal("NonNegativeBalance", reentrantRep.ViolatedProperty);
+    }
+
+    private sealed class SpyActorStateStore : IActorStateStore
+    {
+        private readonly InMemoryActorStateStore _inner = new();
+        public ConcurrentBag<string> SavedActors { get; } = [];
+        public Task<IReadOnlyList<ActorPersistedEntry>> LoadAllAsync(IReadOnlyDictionary<string, ActorDecl> actors, CancellationToken ct = default)
+            => _inner.LoadAllAsync(actors, ct);
+        public Task SaveAsync(string actorName, string key, ActorInstanceState state, IReadOnlyList<OutboxEffect> pendingOutbox, string correlationId, CancellationToken ct = default)
+        {
+            SavedActors.Add(actorName);
+            return _inner.SaveAsync(actorName, key, state, pendingOutbox, correlationId, ct);
+        }
+        public Task ClearPendingOutboxAsync(string actorName, string key, ActorInstanceState state, string correlationId, CancellationToken ct = default)
+            => _inner.ClearPendingOutboxAsync(actorName, key, state, correlationId, ct);
+    }
+
+    private sealed class BarrierToolAdapter : IOrgToolAdapter
+    {
+        public string ToolName => "SlowApi";
+        public TaskCompletionSource SlowStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource ReleaseSlow { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public ConcurrentQueue<string> CompletionOrder { get; } = new();
+
+        public async Task<object?> InvokeAsync(string opName, OrgCallContext ctx, IReadOnlyDictionary<string, object?> args, CancellationToken ct = default)
+        {
+            var tag = args["tag"]?.ToString() ?? "";
+            if (tag == "slow")
+            {
+                SlowStarted.TrySetResult();
+                await ReleaseSlow.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
+            }
+            CompletionOrder.Enqueue(tag);
+            return "OK";
+        }
+    }
+
+    [Fact]
+    public async Task FoundryEngine_ExecutesStatelessZeroPersist_ReentrantInterleaving_LiveTimers_And_LiveReminders()
+    {
+        var spec = AorgParser.Parse(FullActorFeaturesSpec);
+        var rep = OrgModelChecker.Verify(spec, spec.Verifications[0]);
+        Assert.True(rep.Passed);
+        var bundle = OrgBundle.Build(spec, FullActorFeaturesSpec, new ProofAttestation("dev_bfs", true, rep.ExploredStates, rep.TransitionsExplored, ["NonNegHits"], "test"));
+
+        var spyStore = new SpyActorStateStore();
+        var barrierTool = new BarrierToolAdapter();
+        var cfg = new FoundryRuntimeConfig("", new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>());
+        await using var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, cfg, [barrierTool], new AutoApproveHumanHandler(), actorStateStore: spyStore);
+
+        // 1. Stateless actor: computes result with ZERO ActorStore.SaveAsync calls!
+        await engine.SubmitExternalAsync("P1", "Gateway", "PriceNormalizer", "PriceReq",
+            new Dictionary<string, object?> { ["req_id"] = "P1", ["raw_usd"] = 40 }, "e-p1");
+        Assert.DoesNotContain("PriceNormalizer", spyStore.SavedActors);
+        var pOut = Assert.Single(engine.GetExternalOutputs("P1"));
+        Assert.Equal(45, Convert.ToInt32(pOut.Payload["final_usd"]));
+
+        // 2. Reentrant actor: "fast" completes WHILE "slow" is blocked inside SlowApi.inspect on the SAME key W1!
+        var slowTask = engine.SubmitExternalAsync("W1-slow", "Gateway", "ConcurrentInspector", "CheckWork",
+            new Dictionary<string, object?> { ["work_id"] = "W1", ["tag"] = "slow" }, "e-w-slow");
+        await barrierTool.SlowStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        await engine.SubmitExternalAsync("W1-fast", "Gateway", "ConcurrentInspector", "CheckWork",
+            new Dictionary<string, object?> { ["work_id"] = "W1", ["tag"] = "fast" }, "e-w-fast");
+
+        barrierTool.ReleaseSlow.TrySetResult();
+        await slowTask;
+
+        var order = barrierTool.CompletionOrder.ToArray();
+        Assert.Equal(["fast", "slow"], order); // Proves genuine reentrant interleaving!
+        // Rebase check: Turn A ("slow") must NOT clobber Turn B ("fast")'s increment or ProcessedEnvelopeIds!
+        var w1State = engine.GetActorState("ConcurrentInspector", "W1")!;
+        Assert.Equal(2, Convert.ToInt32(w1State["completed"]));
+        // Re-sending e-w-fast must STILL be deduplicated (ProcessedEnvelopeIds was preserved across rebase!)
+        await engine.SubmitExternalAsync("W1-fast", "Gateway", "ConcurrentInspector", "CheckWork",
+            new Dictionary<string, object?> { ["work_id"] = "W1", ["tag"] = "fast" }, "e-w-fast");
+        Assert.Equal(2, Convert.ToInt32(engine.GetActorState("ConcurrentInspector", "W1")!["completed"]));
+
+        // 3. Live Timer (80ms) + Live Durable Reminder (120ms) fire automatically on EscalationWatch::TK1
+        await engine.SubmitExternalAsync("TK1", "Gateway", "EscalationWatch", "OpenTicket",
+            new Dictionary<string, object?> { ["ticket_id"] = "TK1" }, "e-tk1");
+
+        // Also open TK2 and immediately cancel both timer and reminder before they fire!
+        await engine.SubmitExternalAsync("TK2", "Gateway", "EscalationWatch", "OpenTicket",
+            new Dictionary<string, object?> { ["ticket_id"] = "TK2" }, "e-tk2-open");
+        await engine.SubmitExternalAsync("TK2", "Gateway", "EscalationWatch", "CloseTicket",
+            new Dictionary<string, object?> { ["ticket_id"] = "TK2" }, "e-tk2-close");
+
+        var deadline = DateTime.UtcNow.AddSeconds(5);
+        while (DateTime.UtcNow < deadline)
+        {
+            var st = engine.GetActorState("EscalationWatch", "TK1");
+            if (st is not null && Convert.ToInt32(st["timer_hits"]) >= 1 && Convert.ToInt32(st["reminder_hits"]) >= 1)
+                break;
+            await Task.Delay(50);
+        }
+
+        var tk1 = engine.GetActorState("EscalationWatch", "TK1")!;
+        Assert.Equal(1, Convert.ToInt32(tk1["timer_hits"]));
+        Assert.Equal(1, Convert.ToInt32(tk1["reminder_hits"]));
+
+        // TK2 was cancelled immediately -> 0 timer hits and 0 reminder hits!
+        var tk2 = engine.GetActorState("EscalationWatch", "TK2")!;
+        Assert.Equal(0, Convert.ToInt32(tk2["timer_hits"]));
+        Assert.Equal(0, Convert.ToInt32(tk2["reminder_hits"]));
+
+        // 4. Re-scheduling a one-shot reminder on TK1 must NOT be dropped as a duplicate!
+        await engine.SubmitExternalAsync("TK1-reopen", "Gateway", "EscalationWatch", "OpenTicket",
+            new Dictionary<string, object?> { ["ticket_id"] = "TK1" }, "e-tk1-reopen");
+        var deadline2 = DateTime.UtcNow.AddSeconds(5);
+        while (DateTime.UtcNow < deadline2)
+        {
+            var st = engine.GetActorState("EscalationWatch", "TK1")!;
+            if (Convert.ToInt32(st["reminder_hits"]) >= 2) break;
+            await Task.Delay(50);
+        }
+        Assert.Equal(2, Convert.ToInt32(engine.GetActorState("EscalationWatch", "TK1")!["reminder_hits"]));
+    }
+
+    private sealed class RecordingOrleansHost(BarrierToolAdapter? tool = null) : IOrleansEffectHost
+    {
+        public ConcurrentBag<(string Target, string MsgType, Dictionary<string, string> Args)> Emits { get; } = [];
+
+        public Task<object?> ExecutePreCommitAsync(string correlationId, string actorName, PreCommitEffect effect, CancellationToken ct = default)
+        {
+            if (tool is not null && effect is InvokePreCommitToolEffect te)
+                return tool.InvokeAsync(te.OpName, new OrgCallContext(correlationId, actorName), te.NamedArgs, ct);
+            return Task.FromResult<object?>("OK");
+        }
+
+        public Task DispatchOutboxItemAsync(string correlationId, string actorName, string entityKey, PendingOutboxItemDto item, CancellationToken ct = default)
+        {
+            if (item.Kind == "emit") Emits.Add((item.TargetOrTool, item.OpOrMsgType, item.ArgsJson));
+            return Task.CompletedTask;
+        }
+
+        public Task RecordSlaEscalationAsync(string correlationId, string actorName, string entityKey, string roleName, string outcome, CancellationToken ct = default)
+            => Task.CompletedTask;
+    }
+
+    [Fact]
+    public async Task OrleansRuntime_RoutesStatelessWorker_ReentrantGrain_GrainTimer_And_DurableReminder()
+    {
+        var spec = AorgParser.Parse(FullActorFeaturesSpec);
+        var rep = OrgModelChecker.Verify(spec, spec.Verifications[0]);
+        var bundle = OrgBundle.Build(spec, FullActorFeaturesSpec, new ProofAttestation("dev_bfs", true, rep.ExploredStates, rep.TransitionsExplored, ["NonNegHits"], "test"));
+
+        var barrierTool = new BarrierToolAdapter();
+        var effectHost = new RecordingOrleansHost(barrierTool);
+
+        using var host = Host.CreateDefaultBuilder()
+            .UseOrleans(silo =>
+            {
+                silo.UseLocalhostClustering(siloPort: 11129, gatewayPort: 30029)
+                    .AddMemoryGrainStorage("AutoOrgStore")
+                    .UseInMemoryReminderService();
+            })
+            .ConfigureServices(services =>
+            {
+                services.AddSingleton(bundle);
+                services.AddSingleton<IOrleansEffectHost>(effectHost);
+            })
+            .Build();
+
+        await host.StartAsync();
+        try
+        {
+            var grains = host.Services.GetRequiredService<IGrainFactory>();
+
+            // 1. [StatelessWorker] grain routing via OrleansOrgRouter
+            var statelessActor = spec.Actors.First(a => a.Name == "PriceNormalizer");
+            var res1 = await OrleansOrgRouter.DeliverAsync(grains, statelessActor, "__singleton__", new OrleansEnvelopeDto
+            {
+                EnvelopeId = "o-p1", CorrelationId = "OP1", Sender = "Gateway", Target = "PriceNormalizer", MsgType = "PriceReq",
+                PayloadJson = new Dictionary<string, string> { ["req_id"] = "\"OP1\"", ["raw_usd"] = "50" }
+            });
+            Assert.Equal("Committed", res1);
+            Assert.Contains(effectHost.Emits, e => e.MsgType == "PriceNormalized" && e.Args["final_usd"] == "55");
+
+            // 2. [Reentrant] grain interleaving on ConcurrentInspector::OW1
+            var reentrantActor = spec.Actors.First(a => a.Name == "ConcurrentInspector");
+            var slowTask = OrleansOrgRouter.DeliverAsync(grains, reentrantActor, "OW1", new OrleansEnvelopeDto
+            {
+                EnvelopeId = "o-w-slow", CorrelationId = "OW1", Sender = "Gateway", Target = "ConcurrentInspector", MsgType = "CheckWork",
+                PayloadJson = new Dictionary<string, string> { ["work_id"] = "\"OW1\"", ["tag"] = "\"slow\"" }
+            });
+            await barrierTool.SlowStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            var fastRes = await OrleansOrgRouter.DeliverAsync(grains, reentrantActor, "OW1", new OrleansEnvelopeDto
+            {
+                EnvelopeId = "o-w-fast", CorrelationId = "OW1", Sender = "Gateway", Target = "ConcurrentInspector", MsgType = "CheckWork",
+                PayloadJson = new Dictionary<string, string> { ["work_id"] = "\"OW1\"", ["tag"] = "\"fast\"" }
+            });
+            Assert.Equal("Committed", fastRes);
+            barrierTool.ReleaseSlow.TrySetResult();
+            Assert.Equal("Committed", await slowTask);
+            Assert.Equal(["fast", "slow"], barrierTool.CompletionOrder.ToArray());
+            // Reentrant grain rebase check: completed == 2 and both envelope IDs preserved!
+            var ow1Snap = await grains.GetGrain<IOrgReentrantActorGrain>("ConcurrentInspector::OW1").InspectStateAsync();
+            Assert.Equal("2", ow1Snap.FieldsJson["completed"]);
+            Assert.Contains("o-w-fast", ow1Snap.ProcessedEnvelopeIds);
+            Assert.Contains("o-w-slow", ow1Snap.ProcessedEnvelopeIds);
+
+            // 3. Orleans RegisterGrainTimer (80ms) + IRemindable durable reminder (correlation-independent!) on EscalationWatch::OT1
+            var watchActor = spec.Actors.First(a => a.Name == "EscalationWatch");
+            await OrleansOrgRouter.DeliverAsync(grains, watchActor, "OT1", new OrleansEnvelopeDto
+            {
+                EnvelopeId = "o-ot1", CorrelationId = "OT1", Sender = "Gateway", Target = "EscalationWatch", MsgType = "OpenTicket",
+                PayloadJson = new Dictionary<string, string> { ["ticket_id"] = "\"OT1\"" }
+            });
+
+            var watchGrain = grains.GetGrain<IOrgActorGrain>("EscalationWatch::OT1");
+            // Wait for 80ms RegisterGrainTimer to fire natively in Orleans!
+            var deadline = DateTime.UtcNow.AddSeconds(5);
+            while (DateTime.UtcNow < deadline)
+            {
+                var snap = await watchGrain.InspectStateAsync();
+                if (snap.FieldsJson.TryGetValue("timer_hits", out var th) && th == "1")
+                    break;
+                await Task.Delay(50);
+            }
+            // Trigger durable Orleans reminder tick (correlation-independent name aorg1:sla_breach)
+            await watchGrain.TriggerReminderForTestAsync("aorg1:sla_breach");
+            var finalSnap = await watchGrain.InspectStateAsync();
+            Assert.Equal("1", finalSnap.FieldsJson["timer_hits"]);
+            Assert.Equal("1", finalSnap.FieldsJson["reminder_hits"]);
+
+            // Trigger a second reminder tick after re-opening -> persisted ReminderTickSeq ensures no dedup collision!
+            await watchGrain.TriggerReminderForTestAsync("aorg1:sla_breach");
+            var finalSnap2 = await watchGrain.InspectStateAsync();
+            Assert.Equal("2", finalSnap2.FieldsJson["reminder_hits"]);
+        }
+        finally
+        {
+            await host.StopAsync();
+        }
+    }
+
+    [Fact]
+    public async Task ApplianceServer_BlocksExternalSpoofingOfTimerAndReminderEnvelopes_And_TlcVerifiesReminderSpec()
+    {
+        var tmpDir = Path.Combine(Path.GetTempPath(), $"aorg-spoof-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmpDir);
+        try
+        {
+            var specPath = Path.Combine(tmpDir, "features.aorg");
+            await File.WriteAllTextAsync(specPath, FullActorFeaturesSpec);
+
+            using var l = new TcpListener(IPAddress.Loopback, 0);
+            l.Start();
+            int port = ((IPEndPoint)l.LocalEndpoint).Port;
+            l.Stop();
+
+            await using var srv = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
+            {
+                SpecPath = specPath, BindHost = "127.0.0.1", Port = port, MockTools = true
+            });
+            await srv.App.StartAsync();
+            using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}") };
+
+            // Spoofing __reminder__ sender or __reminder__:sla_breach msgType on external ingress MUST return 403!
+            var spoof1 = await http.PostAsync("/v1/ingress/EscalationWatch/__reminder__:sla_breach", new StringContent(
+                JsonSerializer.Serialize(new { correlationId = "S1", sender = "__reminder__", envelopeId = "es1", payload = new { ticket_id = "S1" } }),
+                Encoding.UTF8, "application/json"));
+            Assert.Equal(HttpStatusCode.Forbidden, spoof1.StatusCode);
+
+            var spoof2 = await http.PostAsync("/v1/ingress/EscalationWatch/__timer__:soft_ping", new StringContent(
+                JsonSerializer.Serialize(new { correlationId = "S2", sender = "__timer__", envelopeId = "es2", payload = new { ticket_id = "S2" } }),
+                Encoding.UTF8, "application/json"));
+            Assert.Equal(HttpStatusCode.Forbidden, spoof2.StatusCode);
+
+            await srv.App.StopAsync();
+
+            // Also prove TlaEmitter output for a timer/reminder spec parses & passes real TLC if available!
+            var remSpec = AorgParser.Parse("""
+                org TlcRemOrg version "1.0.0" {
+                  msg Start(id: Id)
+                  actor Watch keyed_by(id: Id) {
+                    state { done: Bool = false }
+                    on s: Start from Gateway { schedule_reminder r1 after 5s }
+                    on reminder r1 { done = true }
+                  }
+                  verify CheckRem {
+                    bounds { Id: {"K1"} MaxMailboxes: {4} MaxAgentSteps: {0} }
+                    world_emit Gateway : Start -> Watch
+                    invariant Ok: always forall w in Watch: w.done || !w.done
+                  }
+                }
+                """);
+            var tlaText = TlaEmitter.EmitTlaModule(remSpec, remSpec.Verifications[0]);
+            var cfgText = TlaEmitter.EmitTlcConfig(remSpec, remSpec.Verifications[0]);
+            var tlaPath = Path.Combine(tmpDir, "TlcRemOrg_CheckRem.tla");
+            var cfgPath = Path.Combine(tmpDir, "TlcRemOrg_CheckRem.cfg");
+            await File.WriteAllTextAsync(tlaPath, tlaText);
+            await File.WriteAllTextAsync(cfgPath, cfgText);
+
+            var jarPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".aorg", "tools", "tla2tools.jar");
+            if (File.Exists(jarPath))
+            {
+                var javaExe = Environment.GetEnvironmentVariable("JAVA_HOME") is { Length: > 0 } jh
+                    ? Path.Combine(jh, "bin", "java")
+                    : "/Users/danielgerlag/.local/share/mise/installs/java/temurin-21.0.13.1+2.0.LTS/bin/java";
+                if (!File.Exists(javaExe)) javaExe = "java";
+                var psi = new System.Diagnostics.ProcessStartInfo(javaExe, $"-cp \"{jarPath}\" tlc2.TLC -workers 1 -cleanup -deadlock -config \"{cfgPath}\" \"{tlaPath}\"")
+                {
+                    RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, WorkingDirectory = tmpDir
+                };
+                using var proc = System.Diagnostics.Process.Start(psi)!;
+                var stdout = await proc.StandardOutput.ReadToEndAsync();
+                var stderr = await proc.StandardError.ReadToEndAsync();
+                await proc.WaitForExitAsync();
+                Assert.True(proc.ExitCode == 0, $"TLC failed on emitted reminder TLA+:\n{stdout}\n{stderr}");
+            }
+        }
+        finally
+        {
+            try { Directory.Delete(tmpDir, recursive: true); } catch { }
+        }
+    }
+}

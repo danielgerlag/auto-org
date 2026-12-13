@@ -76,8 +76,9 @@ public sealed record OrgBundle(
             lawCanonical.Append("ROLE:").Append(r.Name).Append(':').Append(r.TimeoutAction).Append(':').AppendLine(r.EscalateTarget ?? "");
         foreach (var a in spec.Actors.OrderBy(x => x.Name, StringComparer.Ordinal))
             lawCanonical.Append("ACTOR:").Append(a.Name).Append(':').Append(a.KeyBy?.ToString() ?? "")
+                .Append(a.IsStateless ? ":stateless" : "").Append(a.IsReentrant ? ":reentrant" : "")
                 .Append(':').Append(string.Join(",", a.StateFields.Select(sf => sf.ToString())))
-                .Append(':').AppendLine(string.Join(";", a.Handlers.Select(h => $"{h.MsgType}<-{string.Join("|", h.AllowedSources)}:{string.Join(",", h.Body)}")));
+                .Append(':').AppendLine(string.Join(";", a.Handlers.Select(h => $"{(h.IsReentrant ? "reentrant:" : "")}{h.HandlerKind}:{h.MsgType}<-{string.Join("|", h.AllowedSources)}:{string.Join(",", h.Body)}")));
         foreach (var ag in spec.Agents.OrderBy(x => x.Name, StringComparer.Ordinal))
         {
             lawCanonical.Append("AGENT:").Append(ag.Name).Append(':').Append(ag.ModelTier).Append(':').Append(ag.MaxTurns);

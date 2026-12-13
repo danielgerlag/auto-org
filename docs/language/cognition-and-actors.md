@@ -182,10 +182,45 @@ actor OrderGate keyed_by(order_id: Id) {
 }
 ```
 
-### Keyed vs singleton actors
+### Keyed vs singleton vs stateless vs reentrant actors
 
 - **Keyed actor**: `actor Name keyed_by(field: Id) { ... }` creates one isolated state instance per distinct value of `field`. Inside handlers, `field` is automatically in scope alongside state fields.
 - **Singleton actor**: Omit `keyed_by(...)` to run a single shared actor instance (`"__singleton__"`).
+- **Stateless worker actor (`stateless actor`)**: `stateless actor PriceNormalizer { ... }` declares a pure, horizontally parallel worker with zero persisted state (`AORG026` forbids `state {}`, `keyed_by`, `stash_until`, and durable reminders). Maps to `[StatelessWorker]` in Microsoft Orleans and executes locally with zero locks or database writes in Foundry/`aorg-server` and LangGraph.
+- **Reentrant actor / handler (`reentrant actor` or `reentrant on ...`)**: Releases the per-actor lock while awaiting external pre-commit `call`/`judge`/`extern` effects so concurrent messages on the same key can interleave (mapping to `[Reentrant]` `OrgReentrantActorGrain` in Orleans). `OrgModelChecker` explicitly models interleaving across suspension points so `aorg verify` catches reentrancy TOCTOU races automatically.
+
+### Ephemeral timers (`timer`) vs durable reminders (`reminder`)
+
+```aorg
+actor EscalationWatch keyed_by(ticket_id: Id) {
+  state { closed: Bool = false; nudges: Int = 0 }
+
+  on o: TicketOpened from Gateway {
+    schedule_timer soft_ping after 5m                 // ephemeral (in-memory)
+    schedule_reminder sla_breach after 24h every 4h   // durable (survives crash/deactivation)
+  }
+
+  on timer soft_ping {
+    require !closed
+    emit PingOwner(ticket_id) -> Notifier
+  }
+
+  on reminder sla_breach {
+    require !closed
+    nudges = nudges + 1
+    emit EscalateTicket(ticket_id, nudges) -> OpsLead
+  }
+
+  on c: TicketClosed from Gateway {
+    closed = true
+    cancel_timer soft_ping
+    cancel_reminder sla_breach
+  }
+}
+```
+
+- **Timers (`schedule_timer` / `cancel_timer` / `on timer`)** are ephemeral in-memory callbacks (`RegisterGrainTimer` in Orleans, background task in Foundry/LangGraph). In `aorg verify`, active timers may fire **or be silently dropped** on crash/deactivation, so `temporal` liveness proofs cannot rely on ephemeral timers.
+- **Reminders (`schedule_reminder` / `cancel_reminder` / `on reminder`)** are durable and survive crashes/restarts (`IRemindable` in Orleans, `PostgresReminderStore` with `FOR UPDATE SKIP LOCKED` in Foundry/`aorg-server`). In `aorg verify`, active reminders are never lost and fire with fairness so `temporal` (`eventually`) liveness proofs succeed.
 
 ### Message handler routing ACL (`on`)
 
@@ -215,4 +250,8 @@ If an envelope arrives from a sender not listed in `from ...`, `OrgStepKernel` r
 | `emit <Msg>(args...) -> T1, T2` | Post-commit outbox | Dispatches typed message `<Msg>` to one or more actors, agents, or `External`. |
 | `request_approval <roles> on_hash <hash>` | Post-commit outbox | Requests cryptographic human sign-off from `<roles>` (`Set<Role>`) bound to `<hash>`. |
 | `escalate <Role> reason "<msg>"` | Post-commit outbox | Records an escalation to `<Role>` with reason string `<msg>`. |
+| `schedule_timer <name> after <dur> [every <dur>]` | Post-commit outbox | Schedules an ephemeral timer targeting `on timer <name>` (durations: `ms`, `s`, `m`, `h`, `d`; checked by `AORG027`). |
+| `cancel_timer <name>` | Post-commit outbox | Cancels an active ephemeral timer `<name>` (checked by `AORG027`). |
+| `schedule_reminder <name> after <dur> [every <dur>]` | Post-commit outbox | Schedules a durable crash-surviving reminder targeting `on reminder <name>` (checked by `AORG028`). |
+| `cancel_reminder <name>` | Post-commit outbox | Cancels a durable reminder `<name>` (checked by `AORG028`). |
 | `if <cond> { ... } else if <cond2> { ... } else { ... }` | Control flow | Conditional execution over copy-on-write state draft. |

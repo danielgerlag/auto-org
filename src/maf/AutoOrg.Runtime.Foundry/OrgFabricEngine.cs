@@ -68,6 +68,10 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
     public JsonlReplayRecorder? ReplayRecorder { get; }
     public ShadowEvaluationRunner? ShadowRunner { get; }
     public CorrelationBudgetTracker Budgets { get; private set; }
+    public IReminderStore Reminders { get; set; } = new InMemoryReminderStore();
+    private readonly ConcurrentDictionary<string, CancellationTokenSource> _activeTimers = new(StringComparer.Ordinal);
+    private readonly CancellationTokenSource _engineCts = new();
+    private int _reminderPollerStarted;
     /// <summary>
     /// Optional multi-pod distributed budget ledger (`specs/tla/DistributedBudget.tla`) for cross-replica
     /// atomic cost reservation and post-turn reconciliation.
@@ -166,7 +170,11 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
             if (_actorStates.TryGetValue(entry.ActorName, out var byKey))
                 byKey[entry.Key] = entry.State;
         }
+        if (_spec.Actors.Any(a => a.Handlers.Any(h => string.Equals(h.HandlerKind, "reminder", StringComparison.Ordinal))))
+            EnsureReminderPollerStarted();
     }
+
+    public void StartReminderPoller() => EnsureReminderPollerStarted();
 
     /// <summary>
     /// Replays any uncommitted post-commit outbox items persisted before a process crash,
@@ -203,6 +211,13 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
+        try { _engineCts.Cancel(); } catch { }
+        foreach (var (_, tcts) in _activeTimers)
+        {
+            try { tcts.Cancel(); tcts.Dispose(); } catch { }
+        }
+        _activeTimers.Clear();
+        _engineCts.Dispose();
         await _copilotHost.DisposeAsync().ConfigureAwait(false);
         foreach (var tool in _tools.Values)
             if (tool is IDisposable d) d.Dispose();
@@ -562,6 +577,13 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
             ? kv.ToString()!
             : "__singleton__";
 
+        // Stateless actors execute locally on the ingress pod with zero cluster forwarding, zero locks, and zero persistence!
+        if (actor.IsStateless)
+        {
+            await ExecuteStatelessActorTurnAsync(actor, env, ct).ConfigureAwait(false);
+            return;
+        }
+
         // In multi-node cluster mode, forward actor turns to their deterministic owner pod before entering local gates
         if (ClusterActorForwarder is not null)
         {
@@ -576,12 +598,17 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
         ActorInstanceState? deferredOutboxState = null;
         try
         {
-
             var lockObj = _actorLocks.GetOrAdd($"{actor.Name}:{key}", _ => new SemaphoreSlim(1, 1));
+            var candidateHandler = actor.Handlers.FirstOrDefault(h =>
+                h.MsgType == env.MsgType && (h.AllowedSources.Contains(env.Sender) || h.AllowedSources.Contains("*")));
+            bool isReentrantTurn = actor.IsReentrant || (candidateHandler?.IsReentrant ?? false);
+
             await lockObj.WaitAsync(ct);
+            bool lockHeld = true;
+            IAsyncDisposable? distLock = null;
             try
             {
-                await using var distLock = await ActorStore.AcquireDistributedLockAsync(actor.Name, key, ct).ConfigureAwait(false);
+                distLock = await ActorStore.AcquireDistributedLockAsync(actor.Name, key, ct).ConfigureAwait(false);
 
                 var activeBundle = _bundle;
                 var activeKernel = _kernel;
@@ -637,6 +664,14 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
 
                 while (step is NeedPreCommitEffect need)
                 {
+                    // Reentrant turns release the actor lock across external pre-commit awaits so other messages can interleave!
+                    if (isReentrantTurn && lockHeld)
+                    {
+                        if (distLock is not null) { await distLock.DisposeAsync().ConfigureAwait(false); distLock = null; }
+                        lockObj.Release();
+                        lockHeld = false;
+                    }
+
                     object? effectResult = need.Effect switch
                     {
                         EvalJudgeEffect je => await ExecuteJudgeEffectAsync(corrId, activeActor.Name, je, activeJudges, ct),
@@ -645,6 +680,26 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
                         _ => throw new NotSupportedException($"Unknown pre-commit effect: {need.Effect}")
                     };
                     effectResults.Add(effectResult);
+
+                    if (isReentrantTurn && !lockHeld)
+                    {
+                        await lockObj.WaitAsync(ct);
+                        lockHeld = true;
+                        distLock = await ActorStore.AcquireDistributedLockAsync(actor.Name, key, ct).ConfigureAwait(false);
+                        // Rebase onto latest committed state so interleaved turns' field writes, ProcessedEnvelopeIds, and StashedEnvelopes are never lost!
+                        ActorInstanceState rebasedState;
+                        if (ActorStore.IsDistributed)
+                        {
+                            var reloaded = await ActorStore.LoadOneAsync(activeActor.Name, key, activeActor, ct).ConfigureAwait(false);
+                            rebasedState = reloaded?.State ?? ActorInstanceState.CreateInitial(activeActor);
+                            _actorStates[activeActor.Name][key] = rebasedState;
+                        }
+                        else
+                        {
+                            rebasedState = _actorStates[activeActor.Name].GetOrAdd(key, _ => ActorInstanceState.CreateInitial(activeActor));
+                        }
+                        session.RebaseState(rebasedState);
+                    }
                     step = session.Resume(need.ContinuationId, effectResult);
                 }
 
@@ -725,7 +780,11 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
             }
             finally
             {
-                lockObj.Release();
+                if (distLock is not null)
+                {
+                    try { await distLock.DisposeAsync().ConfigureAwait(false); } catch { }
+                }
+                if (lockHeld) lockObj.Release();
             }
 
             // Phase 2C (clustered): deliver emitted envelopes OUTSIDE the actor lock, then atomically clear pending_outbox
@@ -741,6 +800,154 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
         finally
         {
             ExitTurnReadGate();
+        }
+    }
+
+    private async Task ExecuteStatelessActorTurnAsync(ActorDecl actor, OrgEnvelope env, CancellationToken ct)
+    {
+        string corrId = env.CorrelationId;
+        var activeKernel = _kernel;
+        var activeJudges = _judges;
+        var emptyState = ActorInstanceState.CreateInitial(actor);
+        var sw = Stopwatch.StartNew();
+
+        OrgStepKernel.TurnSession session;
+        try
+        {
+            session = activeKernel.BeginTurn(actor, "__stateless__", emptyState, env);
+        }
+        catch (OrgAclDeniedException ex)
+        {
+            throw new OrgSecurityViolationException(ex.Message);
+        }
+
+        var step = session.Advance();
+        while (step is NeedPreCommitEffect need)
+        {
+            object? effectResult = need.Effect switch
+            {
+                EvalJudgeEffect je => await ExecuteJudgeEffectAsync(corrId, actor.Name, je, activeJudges, ct),
+                InvokePreCommitToolEffect te => await ExecutePreCommitToolAsync(corrId, actor.Name, te, ct),
+                InvokeExternFnEffect ee => await ExecuteExternFnAsync(corrId, actor.Name, ee, ct),
+                _ => throw new NotSupportedException($"Unknown pre-commit effect: {need.Effect}")
+            };
+            step = session.Resume(need.ContinuationId, effectResult);
+        }
+
+        sw.Stop();
+        OnActorTurnExecuted?.Invoke(corrId, actor.Name, "__stateless__", env.MsgType, step.GetType().Name);
+        switch (step)
+        {
+            case GuardBlocked gb:
+                RecordFlight(corrId, $"{actor.Name}[stateless]", "ACTOR_GUARD_BLOCK", gb.Detail, sw.ElapsedMilliseconds);
+                break;
+            case ContractViolation cv:
+                RecordFlight(corrId, $"{actor.Name}[stateless]", "CONTRACT_VIOLATION", $"{cv.Code}: {cv.Detail}", sw.ElapsedMilliseconds);
+                throw new OrgSecurityViolationException($"{cv.Code}: {cv.Detail}");
+            case Committed committed:
+                await FlushOutboxAsync(corrId, actor, "__stateless__", committed.NewState, committed.Outbox, ct).ConfigureAwait(false);
+                RecordFlight(corrId, $"{actor.Name}[stateless]", "ACTOR_TURN", $"on {env.MsgType} from {env.Sender}", sw.ElapsedMilliseconds);
+                break;
+        }
+    }
+
+    public async Task<int> PollDueRemindersAsync(CancellationToken ct = default)
+    {
+        var due = await Reminders.ClaimDueAsync(ct: ct).ConfigureAwait(false);
+        foreach (var tick in due)
+        {
+            var payload = new Dictionary<string, object?>(StringComparer.Ordinal);
+            if (_actors.TryGetValue(tick.ActorName, out var decl) && decl.KeyBy is not null)
+                payload[decl.KeyBy.Name] = tick.Key;
+            var schedTag = string.IsNullOrEmpty(tick.ScheduleId) ? "" : $"{tick.ScheduleId}_";
+            var envId = $"rem_{tick.ActorName}_{tick.Key}_{tick.ReminderName}_{schedTag}{tick.TickSeq}";
+            await SubmitExternalAsync(
+                tick.CorrelationId,
+                OrgStepKernel.ReminderSender,
+                tick.ActorName,
+                OrgStepKernel.ReminderMsgType(tick.ReminderName),
+                payload,
+                envId,
+                ct).ConfigureAwait(false);
+        }
+        return due.Count;
+    }
+
+    private void EnsureReminderPollerStarted()
+    {
+        if (Interlocked.Exchange(ref _reminderPollerStarted, 1) != 0) return;
+        var token = _engineCts.Token;
+        _ = Task.Run(async () =>
+        {
+            while (!token.IsCancellationRequested)
+            {
+                try
+                {
+                    await Task.Delay(TimeSpan.FromMilliseconds(200), token).ConfigureAwait(false);
+                    await PollDueRemindersAsync(token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) { break; }
+                catch { /* retry next tick */ }
+            }
+        }, token);
+    }
+
+    private void ScheduleInMemoryTimer(ActorDecl actor, string key, string corrId, ScheduleTimerOutbox st)
+    {
+        var timerKey = $"{actor.Name}::{key}::{st.TimerName}";
+        CancelInMemoryTimer(actor.Name, key, st.TimerName);
+        var linked = CancellationTokenSource.CreateLinkedTokenSource(_engineCts.Token);
+        _activeTimers[timerKey] = linked;
+        var after = DurationParser.Parse(st.AfterDuration);
+        TimeSpan? every = st.EveryDuration is not null ? DurationParser.Parse(st.EveryDuration) : null;
+        var token = linked.Token;
+
+        _ = Task.Run(async () =>
+        {
+            long seq = 0;
+            try
+            {
+                await Task.Delay(after, token).ConfigureAwait(false);
+                while (!token.IsCancellationRequested)
+                {
+                    seq++;
+                    var payload = new Dictionary<string, object?>(StringComparer.Ordinal);
+                    if (actor.KeyBy is not null) payload[actor.KeyBy.Name] = key;
+                    var envId = $"tmr_{actor.Name}_{key}_{st.TimerName}_{seq}_{Guid.NewGuid():N}"[..32];
+                    try
+                    {
+                        await SubmitExternalAsync(
+                            corrId,
+                            OrgStepKernel.TimerSender,
+                            actor.Name,
+                            OrgStepKernel.TimerMsgType(st.TimerName),
+                            payload,
+                            envId,
+                            token).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) { break; }
+                    catch { }
+
+                    if (every is null || every <= TimeSpan.Zero) break;
+                    await Task.Delay(every.Value, token).ConfigureAwait(false);
+                }
+            }
+            catch (OperationCanceledException) { }
+            finally
+            {
+                if (_activeTimers.TryGetValue(timerKey, out var cur) && ReferenceEquals(cur, linked))
+                    _activeTimers.TryRemove(timerKey, out _);
+                linked.Dispose();
+            }
+        }, token);
+    }
+
+    private void CancelInMemoryTimer(string actorName, string key, string timerName)
+    {
+        var timerKey = $"{actorName}::{key}::{timerName}";
+        if (_activeTimers.TryRemove(timerKey, out var old))
+        {
+            try { old.Cancel(); } catch { }
         }
     }
 
@@ -935,6 +1142,36 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
                     BroadcastMemorySnapshot(cm.MemoryName, corrId);
                     EmitNodeStatus(corrId, cm.MemoryName, "success", $"curated ({promoted})");
                     RecordFlight(corrId, $"Memory:{cm.MemoryName}", "MEMORY_CURATED", $"promoted={promoted} entry={cm.Entry}");
+                    break;
+
+                case ScheduleTimerOutbox st:
+                    ScheduleInMemoryTimer(actor, key, corrId, st);
+                    RecordFlight(corrId, $"{actor.Name}[{key}]", "TIMER_SCHEDULED",
+                        $"{st.TimerName} after {st.AfterDuration}{(st.EveryDuration is not null ? $" every {st.EveryDuration}" : "")}");
+                    break;
+
+                case CancelTimerOutbox ctOut:
+                    CancelInMemoryTimer(actor.Name, key, ctOut.TimerName);
+                    RecordFlight(corrId, $"{actor.Name}[{key}]", "TIMER_CANCELLED", ctOut.TimerName);
+                    break;
+
+                case ScheduleReminderOutbox sr:
+                    await Reminders.ScheduleAsync(
+                        actor.Name,
+                        key,
+                        sr.ReminderName,
+                        corrId,
+                        DurationParser.Parse(sr.AfterDuration),
+                        sr.EveryDuration is not null ? DurationParser.Parse(sr.EveryDuration) : null,
+                        ct).ConfigureAwait(false);
+                    EnsureReminderPollerStarted();
+                    RecordFlight(corrId, $"{actor.Name}[{key}]", "REMINDER_SCHEDULED",
+                        $"{sr.ReminderName} after {sr.AfterDuration}{(sr.EveryDuration is not null ? $" every {sr.EveryDuration}" : "")}");
+                    break;
+
+                case CancelReminderOutbox crOut:
+                    await Reminders.CancelAsync(actor.Name, key, crOut.ReminderName, ct).ConfigureAwait(false);
+                    RecordFlight(corrId, $"{actor.Name}[{key}]", "REMINDER_CANCELLED", crOut.ReminderName);
                     break;
 
                 case EmitMessageOutbox em:

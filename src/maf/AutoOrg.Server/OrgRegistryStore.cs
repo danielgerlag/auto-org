@@ -544,3 +544,33 @@ public sealed class NamespacedActorStateStore(string orgId, IActorStateStore inn
     public Task ClearPendingOutboxAsync(string actorName, string key, ActorInstanceState state, string correlationId, CancellationToken ct = default)
         => inner.ClearPendingOutboxAsync(Prefix(actorName), key, state, correlationId, ct);
 }
+
+public sealed class NamespacedReminderStore(string orgId, IReminderStore inner) : IReminderStore
+{
+    private readonly string _prefix = $"{orgId}::";
+    private string Prefix(string actorName) => $"{_prefix}{actorName}";
+
+    public Task ScheduleAsync(string actorName, string key, string reminderName, string correlationId, TimeSpan after, TimeSpan? every = null, CancellationToken ct = default)
+        => inner.ScheduleAsync(Prefix(actorName), key, reminderName, correlationId, after, every, ct);
+
+    public Task CancelAsync(string actorName, string key, string reminderName, CancellationToken ct = default)
+        => inner.CancelAsync(Prefix(actorName), key, reminderName, ct);
+
+    public async Task<IReadOnlyList<DueReminderTick>> ClaimDueAsync(string? actorPrefix = null, CancellationToken ct = default)
+    {
+        var effectivePrefix = actorPrefix is null ? _prefix : $"{_prefix}{actorPrefix}";
+        var all = await inner.ClaimDueAsync(effectivePrefix, ct).ConfigureAwait(false);
+        return all.Where(t => t.ActorName.StartsWith(_prefix, StringComparison.Ordinal))
+            .Select(t => t with { ActorName = t.ActorName[_prefix.Length..] })
+            .ToList();
+    }
+
+    public async Task<IReadOnlyList<ScheduledReminderInfo>> ListActiveAsync(string? actorPrefix = null, CancellationToken ct = default)
+    {
+        var effectivePrefix = actorPrefix is null ? _prefix : $"{_prefix}{actorPrefix}";
+        var all = await inner.ListActiveAsync(effectivePrefix, ct).ConfigureAwait(false);
+        return all.Where(t => t.ActorName.StartsWith(_prefix, StringComparison.Ordinal))
+            .Select(t => t with { ActorName = t.ActorName[_prefix.Length..] })
+            .ToList();
+    }
+}

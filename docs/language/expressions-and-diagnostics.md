@@ -1,11 +1,11 @@
 ---
 title: Expressions, Operators & Diagnostics
-description: Complete .aorg expression precedence, built-in evaluation rules, and AORG001-AORG025 static analyzer diagnostic index.
+description: Complete .aorg expression precedence, built-in evaluation rules, and AORG001-AORG029 static analyzer diagnostic index.
 ---
 
 # Expressions, operators, and diagnostic codes
 
-This page specifies the exact expression precedence parsed by `AorgParser.ParseExpr`, runtime evaluation semantics in `ExprEvaluator`, and every static analyzer diagnostic code (`AORG001` through `AORG025`).
+This page specifies the exact expression precedence parsed by `AorgParser.ParseExpr`, runtime evaluation semantics in `ExprEvaluator`, and every static analyzer diagnostic code (`AORG001` through `AORG029`).
 
 ---
 
@@ -34,7 +34,7 @@ Listed from **lowest** precedence (binds loosest) to **highest** precedence (bin
 
 ---
 
-## Static diagnostic code index (`AORG001`-`AORG025`)
+## Static diagnostic code index (`AORG001`-`AORG029`)
 
 All codes below are emitted by `StaticAnalyzer.Analyze` (`src/core/AutoOrg.Core/StaticAnalyzer.cs`) during `aorg verify`, `aorg build`, `aorg diff`, and live in VS Code via `aorg lsp`.
 
@@ -59,3 +59,7 @@ All codes below are emitted by `StaticAnalyzer.Analyze` (`src/core/AutoOrg.Core/
 | `AORG023` | ERROR | Domain | A `domain` exports/imports an undeclared `msg`, or declares an `assume` tag not guaranteed by any peer domain (self-discharge is rejected). | Declare all interface messages and ensure a distinct peer domain declares the matching `guarantee`. |
 | `AORG024` | ERROR | Domain | A `domain` exports an undeclared memory store or exports a `Restricted` memory store across domain boundaries. | Keep `Restricted` memory internal to its owning domain. |
 | `AORG025` | ERROR | Migration | A `migrate` block has an empty `from` version, references an undeclared actor or state field, duplicates a target field op, or drops a field that still exists in the new actor state. | Align `map`, `init`, and `drop` operations with the exact v1 and v2 actor state declarations. |
+| `AORG026` | ERROR | Actor | A `stateless actor` declares mutable `state` fields, `keyed_by`, `stash_until`, timers (`schedule_timer` / `cancel_timer` / `on timer`), or durable reminders (`schedule_reminder` / `cancel_reminder` / `on reminder`). | Remove stateful/keyed/timer/reminder constructs or drop the `stateless` modifier. |
+| `AORG027` | ERROR | Timer | `schedule_timer` or `cancel_timer` references an undeclared `on timer <name>` handler, or specifies an invalid duration literal. | Declare `on timer <name> { ... }` on the actor and use a valid duration (`ms`, `s`, `m`, `h`, `d`). |
+| `AORG028` | ERROR | Reminder | `schedule_reminder` or `cancel_reminder` references an undeclared `on reminder <name>` handler, or specifies an invalid duration literal. | Declare `on reminder <name> { ... }` on the actor and use a valid duration (`ms`, `s`, `m`, `h`, `d`). |
+| `AORG029` | ERROR | Timer/Reminder | An `on timer` or `on reminder` handler uses `stash_until`. | Replace `stash_until` with a `require` guard inside timer and reminder tick handlers. |

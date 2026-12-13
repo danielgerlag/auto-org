@@ -68,6 +68,10 @@ public sealed record RequestApprovalOutbox(string RoleName, string BoundHash) : 
 public sealed record EscalateOutbox(string RoleName, string Reason) : OutboxEffect;
 public sealed record AppendMemoryOutbox(string MemoryName, string Entry) : OutboxEffect;
 public sealed record CurateMemoryOutbox(string MemoryName, string Entry) : OutboxEffect;
+public sealed record ScheduleTimerOutbox(string TimerName, string AfterDuration, string? EveryDuration = null) : OutboxEffect;
+public sealed record CancelTimerOutbox(string TimerName) : OutboxEffect;
+public sealed record ScheduleReminderOutbox(string ReminderName, string AfterDuration, string? EveryDuration = null) : OutboxEffect;
+public sealed record CancelReminderOutbox(string ReminderName) : OutboxEffect;
 
 public sealed record KernelDecisionTrace(string DecisionName, string ResultSummary);
 
@@ -92,6 +96,11 @@ public sealed class OrgAclDeniedException(string message) : Exception(message);
 /// </summary>
 public sealed class OrgStepKernel
 {
+    public const string TimerSender = "__timer__";
+    public const string ReminderSender = "__reminder__";
+    public static string TimerMsgType(string timerName) => $"__timer__:{timerName}";
+    public static string ReminderMsgType(string reminderName) => $"__reminder__:{reminderName}";
+
     private readonly OrgSpec _spec;
     private readonly Dictionary<string, ToolDecl> _tools;
     private readonly Dictionary<string, ExternFnDecl> _externs;
@@ -150,15 +159,17 @@ public sealed class OrgStepKernel
         private readonly string _entityKey;
         private readonly ActorHandler _handler;
         private readonly OrgEnvelope _env;
-        private readonly ActorInstanceState _committedSnapshot;
-        private readonly ActorInstanceState _draft;
+        private ActorInstanceState _committedSnapshot;
+        private ActorInstanceState _draft;
         private Dictionary<string, object?> _committedFieldsSnapshot() => _committedSnapshot.Clone().Fields;
         private readonly Dictionary<string, object?> _locals = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, object?> _preSuspendFieldWrites = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, HashSet<string>> _preSuspendSetAdds = new(StringComparer.Ordinal);
         private readonly List<OutboxEffect> _outbox = [];
         private readonly List<KernelDecisionTrace> _decisionTraces = [];
         private readonly Stack<(IReadOnlyList<ActorStmt> Stmts, int Index)> _frames = new();
 
-        private readonly bool _isDuplicate;
+        private bool _isDuplicate;
         private int _continuationSeq;
         private int? _pendingContinuationId;
         private string? _pendingTargetVar;
@@ -166,6 +177,36 @@ public sealed class OrgStepKernel
         private IReadOnlyDictionary<string, object?>? _pendingExternArgs;
         private int _outboxOpSeq;
         private StepOutcome? _terminalOutcome;
+
+        /// <summary>
+        /// Rebases a suspended reentrant turn onto the latest committed actor state after re-acquiring
+        /// the actor lock, preserving interleaved turns' field writes, ProcessedEnvelopeIds, and StashedEnvelopes.
+        /// </summary>
+        public void RebaseState(ActorInstanceState freshCommitted)
+        {
+            _committedSnapshot = freshCommitted;
+            if (freshCommitted.ProcessedEnvelopeIds.Contains(_env.EnvelopeId))
+            {
+                _isDuplicate = true;
+                _draft = freshCommitted;
+                return;
+            }
+
+            var rebased = freshCommitted.Clone();
+            foreach (var (field, value) in _preSuspendFieldWrites)
+            {
+                if (rebased.Fields.ContainsKey(field))
+                    rebased.Fields[field] = value is HashSet<string> hs ? new HashSet<string>(hs, StringComparer.Ordinal) : value;
+            }
+            foreach (var (field, added) in _preSuspendSetAdds)
+            {
+                if (rebased.Fields.TryGetValue(field, out var existing) && existing is HashSet<string> hs)
+                {
+                    foreach (var elem in added) hs.Add(elem);
+                }
+            }
+            _draft = rebased;
+        }
 
         internal TurnSession(
             OrgStepKernel kernel,
@@ -243,9 +284,22 @@ public sealed class OrgStepKernel
                         if (_draft.Fields.ContainsKey(assign.TargetField))
                         {
                             if (assign.SetAdd && _draft.Fields[assign.TargetField] is HashSet<string> hs && val is not null)
-                                hs.Add(val.ToString()!);
+                            {
+                                var item = val.ToString()!;
+                                hs.Add(item);
+                                if (!_preSuspendSetAdds.TryGetValue(assign.TargetField, out var trackedSet))
+                                    _preSuspendSetAdds[assign.TargetField] = trackedSet = new HashSet<string>(StringComparer.Ordinal);
+                                trackedSet.Add(item);
+                            }
                             else
-                                _draft.Fields[assign.TargetField] = val is HashSet<string> s ? new HashSet<string>(s, StringComparer.Ordinal) : val;
+                            {
+                                var stored = val is HashSet<string> s ? new HashSet<string>(s, StringComparer.Ordinal) : val;
+                                _draft.Fields[assign.TargetField] = stored;
+                                _preSuspendFieldWrites[assign.TargetField] = stored is HashSet<string> hsCopy
+                                    ? new HashSet<string>(hsCopy, StringComparer.Ordinal)
+                                    : stored;
+                                _preSuspendSetAdds.Remove(assign.TargetField);
+                            }
                         }
                         else
                         {
@@ -336,6 +390,22 @@ public sealed class OrgStepKernel
 
                     case EscalateStmt esc:
                         _outbox.Add(new EscalateOutbox(esc.RoleName, esc.Reason));
+                        break;
+
+                    case ScheduleTimerStmt st:
+                        _outbox.Add(new ScheduleTimerOutbox(st.TimerName, st.AfterDuration, st.EveryDuration));
+                        break;
+
+                    case CancelTimerStmt ctStmt:
+                        _outbox.Add(new CancelTimerOutbox(ctStmt.TimerName));
+                        break;
+
+                    case ScheduleReminderStmt sr:
+                        _outbox.Add(new ScheduleReminderOutbox(sr.ReminderName, sr.AfterDuration, sr.EveryDuration));
+                        break;
+
+                    case CancelReminderStmt crStmt:
+                        _outbox.Add(new CancelReminderOutbox(crStmt.ReminderName));
                         break;
 
                     case IfStmt ifs:

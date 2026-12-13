@@ -98,6 +98,12 @@ public sealed class ServerSecurityPolicy
             app.UseAuthentication();
     }
 
+    public static bool IsReservedInternalEnvelope(string? sender, string? msgType)
+        => string.Equals(sender, OrgStepKernel.TimerSender, StringComparison.Ordinal)
+            || string.Equals(sender, OrgStepKernel.ReminderSender, StringComparison.Ordinal)
+            || (msgType is not null && (msgType.StartsWith("__timer__:", StringComparison.Ordinal)
+                || msgType.StartsWith("__reminder__:", StringComparison.Ordinal)));
+
     public static bool IsAdminOrInternalPath(PathString path)
     {
         var p = path.Value ?? "";

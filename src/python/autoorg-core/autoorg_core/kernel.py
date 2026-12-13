@@ -9,6 +9,30 @@ from dataclasses import dataclass, field
 from typing import Any
 
 
+TIMER_SENDER = "__timer__"
+REMINDER_SENDER = "__reminder__"
+
+
+def timer_msg_type(name: str) -> str:
+    return f"__timer__:{name}"
+
+
+def reminder_msg_type(name: str) -> str:
+    return f"__reminder__:{name}"
+
+
+def parse_duration_seconds(raw: str) -> float:
+    s = raw.strip().lower()
+    if s.endswith("ms"):
+        return max(0.001, float(s[:-2]) / 1000.0)
+    unit = s[-1]
+    val = float(s[:-1])
+    mult = {"s": 1.0, "m": 60.0, "h": 3600.0, "d": 86400.0}.get(unit)
+    if mult is None or val <= 0:
+        raise ValueError(f"Invalid duration literal '{raw}'")
+    return val * mult
+
+
 class OrgAclDeniedError(Exception):
     pass
 
@@ -403,6 +427,24 @@ class TurnSession:
                         self.outbox.append({"kind": "request_approval", "role": str(r), "bound_hash": bhash})
                 elif kind == "escalate":
                     self.outbox.append({"kind": "escalate", "role": stmt["roleName"], "reason": stmt["reason"]})
+                elif kind == "schedule_timer":
+                    self.outbox.append({
+                        "kind": "schedule_timer",
+                        "timer_name": stmt["timerName"],
+                        "after_duration": stmt["afterDuration"],
+                        "every_duration": stmt.get("everyDuration"),
+                    })
+                elif kind == "cancel_timer":
+                    self.outbox.append({"kind": "cancel_timer", "timer_name": stmt["timerName"]})
+                elif kind == "schedule_reminder":
+                    self.outbox.append({
+                        "kind": "schedule_reminder",
+                        "reminder_name": stmt["reminderName"],
+                        "after_duration": stmt["afterDuration"],
+                        "every_duration": stmt.get("everyDuration"),
+                    })
+                elif kind == "cancel_reminder":
+                    self.outbox.append({"kind": "cancel_reminder", "reminder_name": stmt["reminderName"]})
                 elif kind == "if":
                     branch = stmt["thenBranch"] if _to_bool(eval_expr(stmt["condition"], ev, self.kernel.tunable_overrides)) else stmt["elseBranch"]
                     if branch:

@@ -79,6 +79,10 @@ public sealed record StateFieldDecl(string Name, string TypeName, Expr DefaultVa
 [JsonDerivedType(typeof(RequestApprovalStmt), "request_approval")]
 [JsonDerivedType(typeof(EscalateStmt), "escalate")]
 [JsonDerivedType(typeof(IfStmt), "if")]
+[JsonDerivedType(typeof(ScheduleTimerStmt), "schedule_timer")]
+[JsonDerivedType(typeof(CancelTimerStmt), "cancel_timer")]
+[JsonDerivedType(typeof(ScheduleReminderStmt), "schedule_reminder")]
+[JsonDerivedType(typeof(CancelReminderStmt), "cancel_reminder")]
 public abstract record ActorStmt;
 public sealed record RequireStmt(Expr Condition) : ActorStmt;
 public sealed record StashUntilStmt(Expr Condition) : ActorStmt;
@@ -93,19 +97,60 @@ public sealed record EmitStmt(string MsgType, IReadOnlyList<Expr> Args, IReadOnl
 public sealed record RequestApprovalStmt(Expr RolesExpr, Expr PayloadHashExpr) : ActorStmt;
 public sealed record EscalateStmt(string RoleName, string Reason) : ActorStmt;
 public sealed record IfStmt(Expr Condition, IReadOnlyList<ActorStmt> ThenBranch, IReadOnlyList<ActorStmt> ElseBranch) : ActorStmt;
+public sealed record ScheduleTimerStmt(string TimerName, string AfterDuration, string? EveryDuration = null) : ActorStmt;
+public sealed record CancelTimerStmt(string TimerName) : ActorStmt;
+public sealed record ScheduleReminderStmt(string ReminderName, string AfterDuration, string? EveryDuration = null) : ActorStmt;
+public sealed record CancelReminderStmt(string ReminderName) : ActorStmt;
 
 public sealed record ActorHandler(
     string ParamName,
     string MsgType,
     IReadOnlyList<string> AllowedSources,
-    IReadOnlyList<ActorStmt> Body);
+    IReadOnlyList<ActorStmt> Body,
+    string HandlerKind = "message", // "message" | "timer" | "reminder"
+    bool IsReentrant = false);
 
 public sealed record ActorDecl(
     string Name,
     FieldDecl? KeyBy,
     IReadOnlyList<StateFieldDecl> StateFields,
     IReadOnlyList<string> MemoryGroups,
-    IReadOnlyList<ActorHandler> Handlers);
+    IReadOnlyList<ActorHandler> Handlers,
+    bool IsStateless = false,
+    bool IsReentrant = false);
+
+public static class DurationParser
+{
+    public static bool TryParse(string? raw, out TimeSpan result)
+    {
+        result = TimeSpan.Zero;
+        if (string.IsNullOrWhiteSpace(raw)) return false;
+        var s = raw.Trim();
+        if (s.EndsWith("ms", StringComparison.OrdinalIgnoreCase))
+        {
+            if (int.TryParse(s[..^2], out var ms) && ms > 0)
+            {
+                result = TimeSpan.FromMilliseconds(ms);
+                return true;
+            }
+            return false;
+        }
+        if (s.Length < 2) return false;
+        char unit = char.ToLowerInvariant(s[^1]);
+        if (!int.TryParse(s[..^1], out var n) || n <= 0) return false;
+        switch (unit)
+        {
+            case 's': result = TimeSpan.FromSeconds(n); return true;
+            case 'm': result = TimeSpan.FromMinutes(n); return true;
+            case 'h': result = TimeSpan.FromHours(n); return true;
+            case 'd': result = TimeSpan.FromDays(n); return true;
+            default: return false;
+        }
+    }
+
+    public static TimeSpan Parse(string raw)
+        => TryParse(raw, out var ts) ? ts : throw new FormatException($"Invalid duration literal '{raw}'. Expected e.g. 500ms, 5s, 10m, 24h, 7d.");
+}
 
 public sealed record ToolBinding(string ToolName, IReadOnlyList<string>? AllowedOps);
 public sealed record MemoryGroupBinding(string GroupName, IReadOnlyList<string>? AttenuatedPerms);
