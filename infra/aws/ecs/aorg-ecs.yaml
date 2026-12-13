@@ -1,0 +1,710 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  aorg-server on ECS Fargate behind an internet-facing ALB, with RDS PostgreSQL 16.
+  Creates billable resources. The 2026-12-13 us-west-2 run used public subnets,
+  AORG_CLUSTER=none, and HTTP on port 80.
+
+# Checked VPC layout: 10.40.0.0/16, public 10.40.0.0/24 and 10.40.1.0/24,
+# private 10.40.10.0/24 and 10.40.11.0/24. Change the four subnet CIDRs together
+# with the VPC CIDR if you peer this VPC. Peering was not tested.
+
+Parameters:
+  ImageUri:
+    Type: String
+    Description: ECR image URI for aorg-server, including the tag. The image must contain SpecPath and BindingsPath.
+  ToolSinkImageUri:
+    Type: String
+    Default: ''
+    Description: ECR image URI for the order-mesh tool sink. Leave empty to skip that service. The reference bindings call it.
+  DesiredCount:
+    Type: Number
+    Default: 2
+    MinValue: 1
+    MaxValue: 20
+    Description: aorg-server task count. The checked run started at 2 and scaled to 3.
+  AllowedCidr:
+    Type: String
+    Default: 0.0.0.0/0
+    AllowedPattern: '^(([0-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])\.){3}([0-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])/([0-9]|[1-2][0-9]|3[0-2])$'
+    Description: IPv4 CIDR allowed to reach the ALB on port 80. The checked run left this open.
+  AlbIdleTimeout:
+    Type: Number
+    Default: 60
+    MinValue: 1
+    MaxValue: 4000
+    Description: ALB idle timeout in seconds. 60 cuts a quiet /api/stream. The SSE check used 3600.
+  ClusterMode:
+    Type: String
+    Default: none
+    AllowedValues: [none, rendezvous]
+    Description: AORG_CLUSTER. none was checked. rendezvous is wired and was not run.
+  EnableAdminPort:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: Set AORG_ADMIN_PORT=8081. The ALB stays on 8080. This split was not deployed.
+  PrivateTasksWithNat:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: Place tasks in the private subnets and add one NAT Gateway. That path was not deployed.
+  DbInstanceClass:
+    Type: String
+    Default: db.t4g.micro
+    AllowedPattern: '^db\.[a-z0-9]+\.[a-z0-9]+$'
+    Description: RDS instance class. The checked run used db.t4g.micro.
+  DbName:
+    Type: String
+    Default: aorg
+    AllowedPattern: '^[A-Za-z][A-Za-z0-9_]{0,62}$'
+    Description: Postgres database name, injected as PG_DATABASE.
+  DbMasterUsername:
+    Type: String
+    Default: aorgadmin
+    AllowedPattern: '^[A-Za-z][A-Za-z0-9_]{0,62}$'
+    Description: Postgres user, injected as PG_USER. The generated password excludes punctuation.
+  ProjectTag:
+    Type: String
+    Default: auto-org
+    AllowedPattern: '^[A-Za-z0-9_.:/=+\-@]+$'
+    Description: Value of the project tag on stack resources.
+  CpuArchitecture:
+    Type: String
+    Default: X86_64
+    AllowedValues: [X86_64, ARM64]
+    Description: Fargate CPU architecture. X86_64 was checked. ARM64 was not deployed.
+  SpecPath:
+    Type: String
+    Default: /app/order-mesh.aorg
+    Description: AORG_SPEC inside the image. The reference image bakes the scale-test order mesh here.
+  BindingsPath:
+    Type: String
+    Default: /app/aorg.aws.toml
+    Description: AORG_BINDINGS inside the image. The reference image bakes infra/aws/ecs/aorg.aws.toml here.
+  NamespaceName:
+    Type: String
+    Default: aorg.local
+    AllowedPattern: '^[A-Za-z0-9.-]+$'
+    Description: Cloud Map private DNS namespace. Tool-sink DNS was used. Rendezvous DNS was not.
+  EnableBedrock:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: >
+      Attach a task role that can call bedrock:InvokeModel and bedrock:InvokeModelWithResponseStream.
+      The Nova Lite check used this policy on a task role created beside the stack. Default false matches
+      the order-mesh stack that was deployed.
+  DbDeletionProtection:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: RDS deletion protection. The checked stack used false and deleted the database with the stack.
+
+Conditions:
+  AdminPort: !Equals [!Ref EnableAdminPort, 'true']
+  UseNat: !Equals [!Ref PrivateTasksWithNat, 'true']
+  HasSink: !Not [!Equals [!Ref ToolSinkImageUri, '']]
+  UseBedrock: !Equals [!Ref EnableBedrock, 'true']
+  ProtectDb: !Equals [!Ref DbDeletionProtection, 'true']
+
+Resources:
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.40.0.0/16
+      EnableDnsHostnames: true
+      EnableDnsSupport: true
+      Tags:
+        - Key: project
+          Value: !Ref ProjectTag
+        - Key: Name
+          Value: aorg-vpc
+  Igw:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - Key: project
+          Value: !Ref ProjectTag
+  IgwAttach:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref Vpc
+      InternetGatewayId: !Ref Igw
+  PublicA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.40.0.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      Tags:
+        - Key: project
+          Value: !Ref ProjectTag
+        - Key: Name
+          Value: aorg-public-a
+  PublicB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.40.1.0/24
+      AvailabilityZone: !Select [1, !GetAZs '']
+      Tags:
+        - Key: project
+          Value: !Ref ProjectTag
+        - Key: Name
+          Value: aorg-public-b
+  PrivateA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.40.10.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      Tags:
+        - Key: project
+          Value: !Ref ProjectTag
+        - Key: Name
+          Value: aorg-private-a
+  PrivateB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.40.11.0/24
+      AvailabilityZone: !Select [1, !GetAZs '']
+      Tags:
+        - Key: project
+          Value: !Ref ProjectTag
+        - Key: Name
+          Value: aorg-private-b
+  PublicRt:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags:
+        - Key: project
+          Value: !Ref ProjectTag
+  PublicDefault:
+    Type: AWS::EC2::Route
+    DependsOn: IgwAttach
+    Properties:
+      RouteTableId: !Ref PublicRt
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref Igw
+  PublicARt:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicA
+      RouteTableId: !Ref PublicRt
+  PublicBRt:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicB
+      RouteTableId: !Ref PublicRt
+  PrivateRt:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags:
+        - Key: project
+          Value: !Ref ProjectTag
+  PrivateARt:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateA
+      RouteTableId: !Ref PrivateRt
+  PrivateBRt:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateB
+      RouteTableId: !Ref PrivateRt
+  NatEip:
+    Type: AWS::EC2::EIP
+    Condition: UseNat
+    Properties:
+      Domain: vpc
+      Tags:
+        - Key: project
+          Value: !Ref ProjectTag
+  Nat:
+    Type: AWS::EC2::NatGateway
+    Condition: UseNat
+    Properties:
+      SubnetId: !Ref PublicA
+      AllocationId: !GetAtt NatEip.AllocationId
+      Tags:
+        - Key: project
+          Value: !Ref ProjectTag
+  # Not created in the checked run. Tasks in private subnets need this route
+  # before they can pull images. DependsOn cannot point at a conditional route
+  # from the always-created service, so this path is ordered by the NAT itself.
+  PrivateDefault:
+    Type: AWS::EC2::Route
+    Condition: UseNat
+    Properties:
+      RouteTableId: !Ref PrivateRt
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !Ref Nat
+  AlbSg:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: aorg ALB
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: !Ref AllowedCidr
+      Tags:
+        - Key: project
+          Value: !Ref ProjectTag
+  TaskSg:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: aorg tasks. 8080 from the ALB only.
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 8080
+          ToPort: 8080
+          SourceSecurityGroupId: !Ref AlbSg
+      Tags:
+        - Key: project
+          Value: !Ref ProjectTag
+  TaskSelf8080:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref TaskSg
+      IpProtocol: tcp
+      FromPort: 8080
+      ToPort: 8081
+      SourceSecurityGroupId: !Ref TaskSg
+  TaskSelf9000:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref TaskSg
+      IpProtocol: tcp
+      FromPort: 9000
+      ToPort: 9000
+      SourceSecurityGroupId: !Ref TaskSg
+  DbSg:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: aorg RDS. 5432 from the tasks.
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 5432
+          ToPort: 5432
+          SourceSecurityGroupId: !Ref TaskSg
+      Tags:
+        - Key: project
+          Value: !Ref ProjectTag
+  DbSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub '${AWS::StackName}/db'
+      Description: aorg RDS username and generated password. Punctuation is excluded so the Npgsql connection string stays intact.
+      GenerateSecretString:
+        SecretStringTemplate: !Sub '{"username":"${DbMasterUsername}"}'
+        GenerateStringKey: password
+        PasswordLength: 32
+        ExcludePunctuation: true
+      Tags:
+        - Key: project
+          Value: !Ref ProjectTag
+  AdminKeySecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub '${AWS::StackName}/admin-api-key'
+      Description: aorg-server admin API key.
+      GenerateSecretString:
+        PasswordLength: 40
+        ExcludePunctuation: true
+      Tags:
+        - Key: project
+          Value: !Ref ProjectTag
+  ClusterSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub '${AWS::StackName}/cluster-secret'
+      Description: AORG_CLUSTER_SECRET. Generated even when cluster mode is none.
+      GenerateSecretString:
+        PasswordLength: 40
+        ExcludePunctuation: true
+      Tags:
+        - Key: project
+          Value: !Ref ProjectTag
+  DbSubnets:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: aorg
+      SubnetIds:
+        - !Ref PrivateA
+        - !Ref PrivateB
+      Tags:
+        - Key: project
+          Value: !Ref ProjectTag
+  Db:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      Engine: postgres
+      EngineVersion: '16'
+      DBInstanceClass: !Ref DbInstanceClass
+      AllocatedStorage: 20
+      StorageType: gp3
+      StorageEncrypted: true
+      DBName: !Ref DbName
+      MasterUsername: !Ref DbMasterUsername
+      # !Sub references DbSecret, so the secret is created first.
+      # Managed master-user password rotation is intentionally not used.
+      MasterUserPassword: !Sub '{{resolve:secretsmanager:${DbSecret}:SecretString:password}}'
+      DBSubnetGroupName: !Ref DbSubnets
+      VPCSecurityGroups:
+        - !Ref DbSg
+      PubliclyAccessible: false
+      MultiAZ: false
+      BackupRetentionPeriod: 1
+      DeletionProtection: !If [ProtectDb, true, false]
+      Tags:
+        - Key: project
+          Value: !Ref ProjectTag
+  LogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/ecs/${AWS::StackName}'
+      RetentionInDays: 7
+      Tags:
+        - Key: project
+          Value: !Ref ProjectTag
+  ExecRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+      Policies:
+        - PolicyName: read-aorg-secrets
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource:
+                  - !Ref DbSecret
+                  - !Ref AdminKeySecret
+                  - !Ref ClusterSecret
+      Tags:
+        - Key: project
+          Value: !Ref ProjectTag
+  TaskRole:
+    Type: AWS::IAM::Role
+    Condition: UseBedrock
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: bedrock-invoke
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: BedrockConverse
+                Effect: Allow
+                Action:
+                  - bedrock:InvokeModel
+                  - bedrock:InvokeModelWithResponseStream
+                Resource:
+                  # Region is * because a cross-region inference profile can call foundation models in other regions.
+                  - arn:aws:bedrock:*::foundation-model/*
+                  - !Sub 'arn:aws:bedrock:*:${AWS::AccountId}:inference-profile/*'
+                  - !Sub 'arn:aws:bedrock:*:${AWS::AccountId}:application-inference-profile/*'
+      Tags:
+        - Key: project
+          Value: !Ref ProjectTag
+  Cluster:
+    Type: AWS::ECS::Cluster
+    Properties:
+      ClusterName: !Ref AWS::StackName
+      Tags:
+        - Key: project
+          Value: !Ref ProjectTag
+  Namespace:
+    Type: AWS::ServiceDiscovery::PrivateDnsNamespace
+    Properties:
+      Name: !Ref NamespaceName
+      Vpc: !Ref Vpc
+      Tags:
+        - Key: project
+          Value: !Ref ProjectTag
+  AorgDiscovery:
+    Type: AWS::ServiceDiscovery::Service
+    Properties:
+      Name: aorg
+      NamespaceId: !Ref Namespace
+      DnsConfig:
+        RoutingPolicy: MULTIVALUE
+        DnsRecords:
+          - Type: A
+            TTL: 10
+      HealthCheckCustomConfig:
+        FailureThreshold: 1
+      Tags:
+        - Key: project
+          Value: !Ref ProjectTag
+  SinkDiscovery:
+    Type: AWS::ServiceDiscovery::Service
+    Condition: HasSink
+    Properties:
+      Name: tool-sink
+      NamespaceId: !Ref Namespace
+      DnsConfig:
+        RoutingPolicy: MULTIVALUE
+        DnsRecords:
+          - Type: A
+            TTL: 10
+      HealthCheckCustomConfig:
+        FailureThreshold: 1
+      Tags:
+        - Key: project
+          Value: !Ref ProjectTag
+  Alb:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    DependsOn: PublicDefault
+    Properties:
+      Scheme: internet-facing
+      Subnets:
+        - !Ref PublicA
+        - !Ref PublicB
+      SecurityGroups:
+        - !Ref AlbSg
+      LoadBalancerAttributes:
+        - Key: idle_timeout.timeout_seconds
+          Value: !Sub '${AlbIdleTimeout}'
+      Tags:
+        - Key: project
+          Value: !Ref ProjectTag
+  Tg:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      VpcId: !Ref Vpc
+      TargetType: ip
+      Protocol: HTTP
+      Port: 8080
+      HealthCheckPath: /healthz
+      HealthCheckIntervalSeconds: 10
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      TargetGroupAttributes:
+        - Key: deregistration_delay.timeout_seconds
+          Value: '30'
+      Tags:
+        - Key: project
+          Value: !Ref ProjectTag
+  Listener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref Alb
+      Port: 80
+      Protocol: HTTP
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref Tg
+  SinkTask:
+    Type: AWS::ECS::TaskDefinition
+    Condition: HasSink
+    Properties:
+      Family: !Sub '${AWS::StackName}-tool-sink'
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: '256'
+      Memory: '512'
+      RuntimePlatform:
+        CpuArchitecture: !Ref CpuArchitecture
+        OperatingSystemFamily: LINUX
+      ExecutionRoleArn: !GetAtt ExecRole.Arn
+      ContainerDefinitions:
+        - Name: tool-sink
+          Image: !Ref ToolSinkImageUri
+          Essential: true
+          PortMappings:
+            - ContainerPort: 9000
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref LogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: tool-sink
+      Tags:
+        - Key: project
+          Value: !Ref ProjectTag
+  SinkService:
+    Type: AWS::ECS::Service
+    Condition: HasSink
+    DependsOn: PublicDefault
+    Properties:
+      Cluster: !Ref Cluster
+      LaunchType: FARGATE
+      DesiredCount: 1
+      TaskDefinition: !Ref SinkTask
+      ServiceRegistries:
+        - RegistryArn: !GetAtt SinkDiscovery.Arn
+      DeploymentConfiguration:
+        MinimumHealthyPercent: 100
+        MaximumPercent: 200
+        DeploymentCircuitBreaker:
+          Enable: true
+          Rollback: true
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: !If [UseNat, DISABLED, ENABLED]
+          Subnets: !If [UseNat, [!Ref PrivateA, !Ref PrivateB], [!Ref PublicA, !Ref PublicB]]
+          SecurityGroups:
+            - !Ref TaskSg
+      PropagateTags: SERVICE
+      Tags:
+        - Key: project
+          Value: !Ref ProjectTag
+  AorgTask:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub '${AWS::StackName}-aorg-server'
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: '512'
+      Memory: '1024'
+      RuntimePlatform:
+        CpuArchitecture: !Ref CpuArchitecture
+        OperatingSystemFamily: LINUX
+      ExecutionRoleArn: !GetAtt ExecRole.Arn
+      TaskRoleArn: !If [UseBedrock, !GetAtt TaskRole.Arn, !Ref AWS::NoValue]
+      ContainerDefinitions:
+        - Name: aorg-server
+          Image: !Ref ImageUri
+          Essential: true
+          PortMappings:
+            - ContainerPort: 8080
+            - ContainerPort: 8081
+          StopTimeout: 30
+          Environment:
+            - Name: AORG_MODE
+              Value: appliance
+            - Name: AORG_SPEC
+              Value: !Ref SpecPath
+            - Name: AORG_BINDINGS
+              Value: !Ref BindingsPath
+            - Name: AORG_CLUSTER
+              Value: !Ref ClusterMode
+            - Name: AORG_APPROVALS
+              Value: deferred
+            - Name: AORG_UI
+              Value: 'true'
+            - Name: AORG_ADMIN_PORT
+              Value: !If [AdminPort, '8081', '']
+            - Name: AWS_REGION
+              Value: !Ref AWS::Region
+            - Name: CLUSTER_HEADLESS_HOST
+              Value: !Sub 'aorg.${NamespaceName}'
+            - Name: PG_HOST
+              Value: !GetAtt Db.Endpoint.Address
+            - Name: PG_DATABASE
+              Value: !Ref DbName
+            - Name: PG_USER
+              Value: !Ref DbMasterUsername
+            - Name: TOOL_SINK_URL
+              Value: !Sub 'http://tool-sink.${NamespaceName}:9000'
+          Secrets:
+            - Name: PG_PASSWORD
+              ValueFrom: !Sub '${DbSecret}:password::'
+            - Name: ADMIN_API_KEY
+              ValueFrom: !Ref AdminKeySecret
+            - Name: AORG_CLUSTER_SECRET
+              ValueFrom: !Ref ClusterSecret
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref LogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: aorg
+      Tags:
+        - Key: project
+          Value: !Ref ProjectTag
+  AorgService:
+    Type: AWS::ECS::Service
+    DependsOn:
+      - Listener
+      - PublicDefault
+    Properties:
+      ServiceName: aorg-server
+      Cluster: !Ref Cluster
+      LaunchType: FARGATE
+      DesiredCount: !Ref DesiredCount
+      TaskDefinition: !Ref AorgTask
+      HealthCheckGracePeriodSeconds: 120
+      DeploymentConfiguration:
+        MinimumHealthyPercent: 100
+        MaximumPercent: 200
+        DeploymentCircuitBreaker:
+          Enable: true
+          Rollback: true
+      LoadBalancers:
+        - ContainerName: aorg-server
+          ContainerPort: 8080
+          TargetGroupArn: !Ref Tg
+      ServiceRegistries:
+        - RegistryArn: !GetAtt AorgDiscovery.Arn
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: !If [UseNat, DISABLED, ENABLED]
+          Subnets: !If [UseNat, [!Ref PrivateA, !Ref PrivateB], [!Ref PublicA, !Ref PublicB]]
+          SecurityGroups:
+            - !Ref TaskSg
+      PropagateTags: SERVICE
+      Tags:
+        - Key: project
+          Value: !Ref ProjectTag
+
+Outputs:
+  AlbUrl:
+    Description: ALB URL. The checked listener is HTTP on port 80.
+    Value: !Sub 'http://${Alb.DNSName}'
+  ClusterName:
+    Description: ECS cluster name.
+    Value: !Ref Cluster
+  ServiceName:
+    Description: ECS service name.
+    Value: aorg-server
+  AdminApiKeySecretName:
+    Description: Secrets Manager name of the admin API key.
+    Value: !Sub '${AWS::StackName}/admin-api-key'
+  DbSecretName:
+    Description: Secrets Manager name of the RDS username and password JSON.
+    Value: !Sub '${AWS::StackName}/db'
+  DbEndpoint:
+    Description: RDS endpoint hostname.
+    Value: !GetAtt Db.Endpoint.Address
+  LogGroup:
+    Description: CloudWatch log group. Stream prefixes are aorg/ and tool-sink/.
+    Value: !Ref LogGroup
+  TaskSecurityGroup:
+    Description: Security group attached to the tasks.
+    Value: !Ref TaskSg
+  PublicSubnets:
+    Description: Public subnet ids.
+    Value: !Join [',', [!Ref PublicA, !Ref PublicB]]
+  ExecRoleArn:
+    Description: ECS execution role. It pulls the image and reads the three secrets.
+    Value: !GetAtt ExecRole.Arn
+  TaskRoleArn:
+    Condition: UseBedrock
+    Description: ECS task role allowed to call Bedrock.
+    Value: !GetAtt TaskRole.Arn

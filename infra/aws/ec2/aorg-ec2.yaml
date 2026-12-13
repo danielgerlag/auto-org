@@ -1,0 +1,246 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Single EC2 quick start for aorg-server, Postgres 16, and the tool sink via docker compose.
+  SSM only, no SSH key. Creates billable resources. VPC 10.41.0.0/16.
+
+Parameters:
+  AllowedCidr:
+    Type: String
+    AllowedPattern: '^(([0-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])\.){3}([0-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])/([0-9]|[1-2][0-9]|3[0-2])$'
+    Description: IPv4 CIDR allowed to reach port 8080. deploy.sh fills this from checkip.amazonaws.com unless ALLOWED_CIDR is set.
+  InstanceType:
+    Type: String
+    Default: t3.small
+    Description: x86 instance type. The AMI below is Amazon Linux 2023 x86_64. Graviton was not tested. The checked run used t3.small.
+  ImageUri:
+    Type: String
+    Description: ECR image URI for aorg-server, including the tag. The reference image contains /app/order-mesh.aorg.
+  ToolSinkImageUri:
+    Type: String
+    Description: ECR image URI for the tool sink, including the tag.
+  ComposeVersion:
+    Type: String
+    Default: v2.32.4
+    AllowedPattern: '^v[0-9]+\.[0-9]+\.[0-9]+$'
+    Description: docker compose CLI plugin version. AL2023 has no docker-compose-plugin package. v2.32.4 is the binary the checked user data installed.
+  LatestAmi:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+    Description: Amazon Linux 2023 x86_64 AMI id, read from the public SSM parameter.
+  ProjectTag:
+    Type: String
+    Default: auto-org
+    AllowedPattern: '^[A-Za-z0-9_.:/=+\-@]+$'
+    Description: Value of the project tag on stack resources.
+
+Resources:
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.41.0.0/16
+      EnableDnsHostnames: true
+      EnableDnsSupport: true
+      Tags:
+        - Key: project
+          Value: !Ref ProjectTag
+        - Key: Name
+          Value: aorg-ec2-vpc
+  Igw:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - Key: project
+          Value: !Ref ProjectTag
+  IgwAttach:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref Vpc
+      InternetGatewayId: !Ref Igw
+  Subnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.41.0.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: project
+          Value: !Ref ProjectTag
+        - Key: Name
+          Value: aorg-ec2-public
+  Rt:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags:
+        - Key: project
+          Value: !Ref ProjectTag
+  DefaultRoute:
+    Type: AWS::EC2::Route
+    DependsOn: IgwAttach
+    Properties:
+      RouteTableId: !Ref Rt
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref Igw
+  RtAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref Subnet
+      RouteTableId: !Ref Rt
+  Sg:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: aorg quick start. Port 8080 from AllowedCidr. No SSH; use SSM.
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 8080
+          ToPort: 8080
+          CidrIp: !Ref AllowedCidr
+      Tags:
+        - Key: project
+          Value: !Ref ProjectTag
+  Role:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+        - arn:aws:iam::aws:policy/AmazonEC2ContainerRegistryReadOnly
+      Tags:
+        - Key: project
+          Value: !Ref ProjectTag
+  Profile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles:
+        - !Ref Role
+  Instance:
+    Type: AWS::EC2::Instance
+    DependsOn: DefaultRoute
+    Properties:
+      ImageId: !Ref LatestAmi
+      InstanceType: !Ref InstanceType
+      SubnetId: !Ref Subnet
+      SecurityGroupIds:
+        - !Ref Sg
+      IamInstanceProfile: !Ref Profile
+      MetadataOptions:
+        HttpTokens: required
+        HttpPutResponseHopLimit: 2
+      BlockDeviceMappings:
+        - DeviceName: /dev/xvda
+          Ebs:
+            VolumeSize: 20
+            VolumeType: gp3
+            Encrypted: true
+            DeleteOnTermination: true
+      Tags:
+        - Key: project
+          Value: !Ref ProjectTag
+        - Key: Name
+          Value: aorg-quickstart
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          set -euxo pipefail
+          dnf install -y docker
+          systemctl enable --now docker
+          # AL2023 has no docker-compose-plugin package. Install the CLI plugin binary.
+          mkdir -p /usr/local/lib/docker/cli-plugins
+          curl -fsSL "https://github.com/docker/compose/releases/download/${ComposeVersion}/docker-compose-linux-x86_64" -o /usr/local/lib/docker/cli-plugins/docker-compose
+          chmod +x /usr/local/lib/docker/cli-plugins/docker-compose
+          REG=$(echo "${ImageUri}" | cut -d/ -f1)
+          aws ecr get-login-password --region ${AWS::Region} | docker login --username AWS --password-stdin "$REG"
+          mkdir -p /opt/aorg
+          cd /opt/aorg
+          PGPASS=$(openssl rand -hex 16)
+          ADMIN=$(openssl rand -hex 20)
+          printf 'PG_PASSWORD=%s\nADMIN_API_KEY=%s\n' "$PGPASS" "$ADMIN" > .env
+          chmod 600 .env
+          cat > aorg.toml <<'EOF'
+          [actors]
+          backend = "postgres"
+          connection_string = "Host=postgres;Port=5432;Database=aorg;Username=aorg;Password=${!PG_PASSWORD}"
+
+          [memories.OrderAuditLog]
+          backend = "postgres_log"
+          connection_string = "Host=postgres;Port=5432;Database=aorg;Username=aorg;Password=${!PG_PASSWORD}"
+
+          [tools.InventoryApi]
+          backend = "http"
+          url = "http://tool-sink:9000/inventory"
+
+          [tools.PaymentApi]
+          backend = "http"
+          url = "http://tool-sink:9000/payment"
+
+          [server]
+          admin_api_key = "${!ADMIN_API_KEY}"
+          approval_mode = "deferred"
+          EOF
+          cat > compose.yaml <<'EOF'
+          services:
+            postgres:
+              image: public.ecr.aws/docker/library/postgres:16
+              environment:
+                POSTGRES_USER: aorg
+                POSTGRES_DB: aorg
+                POSTGRES_PASSWORD: "${!PG_PASSWORD}"
+              volumes:
+                - pgdata:/var/lib/postgresql/data
+              healthcheck:
+                test: ["CMD-SHELL", "pg_isready -U aorg"]
+                interval: 5s
+                retries: 20
+              restart: unless-stopped
+            tool-sink:
+              image: ${ToolSinkImageUri}
+              restart: unless-stopped
+            aorg-server:
+              image: ${ImageUri}
+              depends_on:
+                postgres:
+                  condition: service_healthy
+                tool-sink:
+                  condition: service_started
+              environment:
+                AORG_MODE: appliance
+                AORG_SPEC: /app/order-mesh.aorg
+                AORG_BINDINGS: /config/aorg.toml
+                AORG_APPROVALS: deferred
+                AORG_UI: "true"
+                PG_PASSWORD: "${!PG_PASSWORD}"
+                ADMIN_API_KEY: "${!ADMIN_API_KEY}"
+              volumes:
+                - ./aorg.toml:/config/aorg.toml:ro
+              ports:
+                - "8080:8080"
+              restart: unless-stopped
+          volumes:
+            pgdata: {}
+          EOF
+          docker compose up -d
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:8080/healthz >/dev/null; then
+              echo AORG_QUICKSTART_READY
+              exit 0
+            fi
+            sleep 5
+          done
+          echo AORG_QUICKSTART_NOT_READY >&2
+          exit 1
+
+Outputs:
+  InstanceId:
+    Description: SSM Run Command and port-forwarding target.
+    Value: !Ref Instance
+  PublicIp:
+    Description: Public IPv4. Port 8080 accepts only AllowedCidr.
+    Value: !GetAtt Instance.PublicIp
