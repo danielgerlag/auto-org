@@ -4,6 +4,11 @@ A ready-to-deploy web chat app built on `auto-org` (available on **both MAF `.NE
 
 > Full step-by-step walkthrough: [`docs/chatbot-tutorial.md`](../../docs/chatbot-tutorial.md)
 
+## Prerequisites
+
+- **Foundry endpoint + Azure login:** Set `FOUNDRY_ENDPOINT` in `.env` (or your shell) and run `az login`. Update deployment names in `examples/RememberingChatBot/bindings/aorg.dev.toml` if your Foundry deployments use different names.
+- **Python runtime (optional):** Install `pip install --pre autoorg-langgraph` (or activate `src/langgraph/.venv` when running from a clone).
+
 ## Run Locally (Opens Web UI at `http://localhost:8080`)
 
 ```bash
@@ -11,13 +16,13 @@ A ready-to-deploy web chat app built on `auto-org` (available on **both MAF `.NE
 dotnet run --project examples/RememberingChatBot/maf
 
 # LangGraph (Python 3.12) Web App
-src/langgraph/.venv/bin/python examples/RememberingChatBot/langgraph/app.py
+python examples/RememberingChatBot/langgraph/app.py
 
 # Scripted 2-session + thread-resume CLI proof (--demo)
 dotnet run --project examples/RememberingChatBot/maf -- --demo
-src/langgraph/.venv/bin/python examples/RememberingChatBot/langgraph/app.py --demo
+python examples/RememberingChatBot/langgraph/app.py --demo
 
-# Interactive topology visualizer via `aorg viz` (http://127.0.0.1:5183)
+# Interactive topology visualizer via `aorg viz` (http://127.0.0.1:5183; calls Foundry for judge/agent)
 aorg viz examples/RememberingChatBot/chatbot.aorg \
   --bindings examples/RememberingChatBot/bindings/aorg.dev.toml --mock-tools --port 5183
 ```

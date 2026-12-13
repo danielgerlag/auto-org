@@ -5,7 +5,9 @@ description: Complete .aorg language specification index covering lexical gramma
 
 # `.aorg` language reference
 
-This section specifies the complete `.aorg` v2.0 language grammar, reserved words, type system, execution semantics, and static diagnostics enforced by `AutoOrg.Core`.
+> **New to `.aorg`?** This section is the complete formal reference. If you want a gentler introduction first, start with the [plain-English overview](/overview) and the [6-level learning curve](/examples) (`01-hello-actor.aorg` introduces the core syntax in 45 lines with zero LLMs).
+
+This section specifies the complete `.aorg` v2.0 language grammar, reserved words, type system, execution semantics, and static diagnostics enforced by the compiler and verifier.
 
 Every `.aorg` source file is either an organization specification (`org`) or a reusable library (`lib`), optionally preceded by one or more `import` directives. Semicolons are not used; blocks and set literals use `{ ... }`.
 

@@ -1,12 +1,18 @@
-# SimpleSupportDesk — 5-Minute `auto-org` Explorer Demo
+# SimpleSupportDesk — Starter `auto-org` Explorer Demo
 
-A minimal, low-boilerplate example showing **every core `auto-org` concept** in one ~95-line `.aorg` file and ~60 lines of C#:
+A minimal, low-boilerplate example showing **every core `auto-org` concept** in one 158-line `.aorg` file and ~60 lines of C# (or Python):
 
-- **System-1 `judge` (`ScreenTicket`)**: Drops prompt injections in ~150 ms (`gpt-4.1-nano` logprobs) before waking the LLM.
+- **Fast pre-LLM `judge` (`ScreenTicket`)**: Drops prompt injections in ~150 ms before waking the generative LLM.
 - **Deterministic `decision` (`ScreenRoute` & `RefundTier`)**: Clean rule tables with `tunable` thresholds and a hard `$100` cap.
 - **Capability-Jailed `agent` (`SupportAgent`)**: Reads `SupportPolicy`, can `propose` FAQ lessons to quarantine, and drafts replies—**statically blocked by `policy` from touching `PaymentApi`**.
 - **Deterministic `actor` (`RefundGateActor`) + Human `role` (`Manager`)**: Enforces the `$100` cap, pauses for `Manager` sign-off on `$250`, and executes `PaymentApi.issue_refund` in the **post-commit idempotent Outbox**.
-- **Formal Proof (`verify`)**: Mathematically proves `HighRefundRequiresManager` across all reachable states before boot.
+- **Formal Proof (`verify`)**: Checks `HighRefundRequiresManager` across reachable interleavings before boot.
+
+## Prerequisites
+
+- **Verify offline (`aorg verify`):** `.NET 10 SDK` only (zero cloud credentials).
+- **Run live or visualize (`dotnet run`, `python`, or `aorg viz`):** `FOUNDRY_ENDPOINT` in `.env` + `az login` (needed for `ScreenTicket` judge and `SupportAgent`; update deployment names in `bindings/aorg.dev.toml` if yours differ). Passing `--mock-tools` stubs `PaymentApi` locally so no real refund is sent.
+- **Python runtime:** `pip install --pre autoorg-langgraph` (or activate `src/langgraph/.venv` when working from a clone).
 
 ## Core `.aorg` Spec (`desk.aorg`)
 
@@ -33,17 +39,17 @@ verify SupportGuarantees {
 }
 ```
 
-## Wiring Snippet (`Program.cs` + Plane 2 Roslyn Interface)
+## Wiring Snippet (`Program.cs` + Generated Tool Interface)
 
 ```csharp
-// Plane 3 adapter implements the Roslyn-generated Plane 2 `IPaymentApiTool` (zero logic codegen!)
+// Leaf tool adapter implements the compiler-generated `IPaymentApiTool` interface
 public sealed class PaymentApiTool : IPaymentApiTool
 {
     public Task<string> IssueRefundAsync(OrgCallContext ctx, string ticketId, int amountUsd, CancellationToken ct = default)
         => Task.FromResult($"Refunded ${amountUsd} for {ticketId} (idempotencyKey={ctx.IdempotencyKey})");
 }
 
-// Plane 1 runtime boots from the proof-carrying OrgBundle
+// Runtime engine boots from the verified OrgBundle
 var engine = new OrgFabricEngine(
     bundle, ProofPolicy.DevBfs, foundryConfig,
     toolAdapters: [TypedContractBridge.AdaptTool<IPaymentApiTool>(new PaymentApiTool())],
@@ -53,13 +59,16 @@ var engine = new OrgFabricEngine(
 ## Run It
 
 ```bash
+# Offline verification (no Azure or LLM required)
+aorg verify examples/SimpleSupportDesk/desk.aorg
+
 # MAF (.NET 10) — 3-scenario live Foundry run (Injection, $40 AutoPay, $250 Manager Gate)
 dotnet run --project examples/SimpleSupportDesk/maf
 
 # LangGraph (Python 3.12) — runs the exact same verified OrgBundle & bindings/aorg.dev.toml
-src/langgraph/.venv/bin/python examples/SimpleSupportDesk/langgraph/app.py
+python examples/SimpleSupportDesk/langgraph/app.py
 
-# Interactive browser visualizer via `aorg viz` (http://127.0.0.1:5180)
+# Interactive browser visualizer via `aorg viz` (http://127.0.0.1:5180; --mock-tools stubs PaymentApi only)
 aorg viz examples/SimpleSupportDesk/desk.aorg \
   --bindings examples/SimpleSupportDesk/bindings/aorg.dev.toml --mock-tools --port 5180
 ```

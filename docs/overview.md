@@ -93,6 +93,6 @@ Once the org is running, you can change how it behaves without redeploying from 
 
 ## Where to go next
 
-- **[Getting started](/getting-started):** Verify, build, and launch the live visualizer on `SimpleSupportDesk` in 5 minutes.
-- **[Progressive examples](/examples):** Walk from a 40-line zero-LLM actor up to a multi-model software factory and multi-domain order flow.
+- **[Getting started](/getting-started):** Verify Level 01 offline in 2 minutes, launch an interactive approval gate with zero LLMs, then connect Foundry or Python.
+- **[Progressive examples](/examples):** Walk from a 45-line zero-LLM actor (`examples/learning-curve/01-hello-actor.aorg`) up to 12 dual-runtime apps and multi-domain order flows.
 - **[Language reference](/language):** Full grammar, reserved words, declarations, expressions, and diagnostic codes (`AORG001`-`AORG025`).

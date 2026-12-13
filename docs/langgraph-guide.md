@@ -5,15 +5,19 @@ description: Step-by-step tutorial for compiling OrgBundles, wiring Python tools
 
 # LangGraph (`Python 3.12`) integration guide
 
-This guide walks through running a `.aorg` organization in Python 3.12 and LangGraph (`src/langgraph/`) using the exact same verified Plane 1 `OrgBundle` and `bindings/aorg.<env>.toml` as the `.NET` runtime.
+This guide walks through running a `.aorg` organization in Python 3.12 and LangGraph (`src/langgraph/`) using the exact same verified `OrgBundle` (`*.orgir.json`) and `bindings/aorg.<env>.toml` as the `.NET` runtime.
 
-> **Working reference apps.** `examples/SimpleSupportDesk/langgraph`, `examples/RememberingChatBot/langgraph`, `examples/MemoryCompartments/langgraph`, and `examples/MiniSoftwareFactory/langgraph`.
+> **Do I need `.NET 10` to use `autoorg-langgraph`?**
+> - **To run a pre-compiled `*.orgir.json` bundle** (including every example in `examples/*/langgraph/`): **No**—Python 3.12 and `pip install --pre autoorg-langgraph` are all you need.
+> - **To edit `.aorg` specs and recompile bundles** (`aorg verify` / `aorg build` / `aorg contracts`): **Yes**—the `aorg` compiler CLI is a `.NET 10` tool (`dotnet tool install -g AutoOrg.Cli --prerelease`). Python never parses `.aorg` syntax directly.
+
+> **Working reference apps.** Start offline with `examples/ExternContractGate/langgraph` or `examples/SelfTuningFraudDesk/langgraph`, or try live Foundry apps like `examples/SimpleSupportDesk/langgraph`, `examples/RememberingChatBot/langgraph`, `examples/MemoryCompartments/langgraph`, and `examples/MiniSoftwareFactory/langgraph`.
 
 ---
 
-## 1. Compile the verified `OrgBundle` and Python Plane 2 contracts
+## 1. Compile the verified `OrgBundle` and Python contracts (when authoring `.aorg`)
 
-The `aorg` CLI (`dotnet tool install -g AutoOrg.Cli --prerelease`) verifies your `.aorg` file once and emits a self-contained `*.orgir.json` bundle plus optional typed Python contracts (`contracts.py`). Python never parses `.aorg` syntax:
+Skip this step if you are running a shipped `*.orgir.json` bundle. When you write or edit a `.aorg` file, the `aorg` CLI (`dotnet tool install -g AutoOrg.Cli --prerelease`) verifies it once and emits a self-contained `*.orgir.json` bundle plus optional typed Python contracts (`contracts.py`):
 
 ```bash
 # 1. Verify & build the proof-carrying Plane 1 OrgBundle
@@ -84,7 +88,7 @@ def payment_api_tool(op: str, ctx: dict, args: dict) -> str:
 `AutoOrgLangGraphEngine` connects five components:
 1. `PythonOrgStepKernel`, matching `.NET` state transitions, `stash_until`, `ensures`, and outbox semantics.
 2. An outer LangGraph `StateGraph` (`dispatch` and `human_gate`) using native `interrupt()` and `Command(resume=...)`.
-3. An inner `LangGraphFoundryAgentRunner` compiling each `.aorg` agent as a LangGraph `StateGraph` supporting both Foundry `/chat/completions` and `/openai/v1/responses` (for `gpt-6.2-sol`).
+3. An inner `LangGraphFoundryAgentRunner` compiling each `.aorg` agent as a LangGraph `StateGraph` supporting both Foundry `/chat/completions` and `/openai/v1/responses` (for reasoning/Responses-API deployments).
 4. `FoundryJudgeDriver` (`calibrated_logprobs` or `native_decisions`) via `DefaultAzureCredential`.
 5. `ScopedMemoryBroker` and `JsonDirThreadStore`, reading the same `bindings/aorg.<env>.toml`.
 
@@ -206,7 +210,7 @@ endpoint = "${FOUNDRY_ENDPOINT}"
 [models.tiers."builder-llm"]
 provider = "deepagents"          # executes via LangGraph `create_deep_agent(...)`
 backend_provider = "foundry"     # reuses Entra ID [foundry] endpoint (or set "anthropic" / "google_genai")
-deployment = "gpt-6.2-sol"
+deployment = "gpt-6.2-sol"       # replace with your deployed reasoning/chat model name
 protocol = "responses"
 # reasoning_effort = "medium"
 # allow_builtin_tools = ["write_todos"]  # default: planning scratchpad only; host FS/shell/subagent tools are denied!
