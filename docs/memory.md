@@ -31,6 +31,16 @@ Not every `graph` backend supports every advanced operation. Backends opt into g
 
 `git_memory_graph` opts into all three. `InMemoryStoreBackend` opts into none, so agents bound to an in-memory `graph` store never see unsupported graph tools.
 
+### Consistent retrieval and failure behavior
+
+KV stores replace an existing explicit key rather than appending another value for that key. Queries always honor `topK` / `top_k`, including blank queries and small stores; a nonpositive limit returns no results. KV exact-key lookup takes priority where supported, while other lexical queries rank before truncation. Semantic and graph backends retain their own retrieval algorithms.
+
+The dedicated `jsonl_hash_log` and `postgres_log` backends return the latest N records in chronological order, independent of query text. They reject proposals: `propose` permission must never bypass canonical append permission.
+
+With no embedding provider configured, local semantic retrieval and deterministic offline pgvector embeddings remain available. Once a provider is configured, its errors or invalid vectors fail the operation; the backend does not silently mix fallback vectors into that provider's vector space.
+
+Cloud initialization/deletion suppresses only expected already-exists/not-found conditions. Authentication, connectivity, throttling, and unrelated service errors remain visible.
+
 ---
 
 ## 2. Three visibility scopes
@@ -41,6 +51,18 @@ Not every `graph` backend supports every advanced operation. Backends opt into g
    Groups shared `memory` stores with per-store capabilities (`read`, `write`, `append`, `propose`, `curate`), optionally narrowed per agent (`OpsShared(read)`). Calls with `propose` write to a staging quarantine that stays invisible to `read` and `query` consumers until explicitly curated, stopping hallucinated lessons from poisoning shared memory.
 3. **Confidentiality taint walls (`classification: Restricted`).**
    `policy { deny classification(Restricted) ~> external }` statically blocks any agent that reads `Restricted` memory from emitting directly to `External`.
+
+### Curation and storage isolation
+
+Curation never deletes the staging queue before processing it. Failed filtering, embedding, or persistence leaves failed/unprocessed proposals retryable. A false filter result remains an intentional rejection, not an error.
+
+Where canonical content and staging share an atomic document or transaction, promotion and removal commit together. Otherwise promotion writes canonical content first under a stable proposal-derived identity and removes only that proposal afterwards. A crash or failed deletion may leave the proposal visible in staging temporarily; retrying it must not create another canonical promotion. Backend capabilities distinguish atomic curation from retry-idempotent promotion rather than calling every multi-write operation atomic.
+
+In both runtimes, `json_kv`, `artifact_dir/index.json`, and `foundry_embeddings` use a single JSON document with `Canonical` and `Staged` fields. Proposals contain `ProposedBy` and `Entry`; semantic proposals also retain their `Id` while embedding runs. Local promotion and removal use one atomic replacement, including rollback of in-memory changes on a failed replacement. Artifact payloads are written before publishing their index entry.
+
+Azure Blob bindings include the logical store identity in **every** canonical and staging prefix. Different stores may share a configured container without reading, overwriting, curating, or clearing each other's data. The layout is `stores/<store-name SHA-256>/entries/` and `stores/<store-name SHA-256>/staged/`; there is no fallback to container-global `entries/` or `staged/`.
+
+Blob KV entries use the same JSON `{key, content, author}` wire payload in .NET and Python; reads render `key=content`. Promotion uses `curated_<SHA-256 of the full staged blob name>` as the logical key, so either runtime can retry a canonical-write/staging-delete gap without creating another entry. These shared formats support sequential cross-runtime reopening, not concurrent writer coordination. No legacy formats or migrations are supported.
 
 ---
 

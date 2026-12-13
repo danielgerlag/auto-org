@@ -25,7 +25,9 @@ from .memory_backends import (
     MemoryBackendBase,
     _load_staged_sidecar,
     _save_staged_sidecar,
+    _Proposal,
 )
+from .actor_store import file_gate, hashed_name
 
 
 @dataclass
@@ -119,6 +121,7 @@ def _resolve_cli_paths(explicit_python: str | None, explicit_script: str | None)
 
 
 class GitMemoryGraphBackend(MemoryBackendBase):
+    capabilities = {**MemoryBackendBase.capabilities, "durability": "git-commit", "curation": "retry-idempotent"}
     def __init__(
         self,
         store_name: str,
@@ -150,7 +153,7 @@ class GitMemoryGraphBackend(MemoryBackendBase):
         self.last_operation_id: str | None = None
         self.last_published_ref: str | None = None
 
-        self._staged_path = self.store_dir.parent / f"{self.store_dir.name}.staged.{_sanitize(store_name)}.json"
+        self._staged_path = self.store_dir.parent / f"{self.store_dir.name}.staged.{hashed_name(store_name)}.json"
         self._python_exe, self._script_path = _resolve_cli_paths(python_exe, script_path)
         self._scope = (scope.strip() if isinstance(scope, str) and scope.strip() else store_name)
         self._node_kind = (node_kind.strip() if isinstance(node_kind, str) and node_kind.strip() else "claim")
@@ -161,7 +164,7 @@ class GitMemoryGraphBackend(MemoryBackendBase):
             self.backend_description = f"git_memory_graph ({self.store_dir} -> {self._remote_url} [{self._remote_mode}], scope={self._scope})"
         else:
             self.backend_description = f"git_memory_graph ({self.store_dir}, scope={self._scope})"
-        self._lock = threading.RLock()
+        self._lock = file_gate(self.store_dir)
         self._staged: list[tuple[str, str]] = _load_staged_sidecar(self._staged_path)
 
     @classmethod
@@ -413,6 +416,8 @@ class GitMemoryGraphBackend(MemoryBackendBase):
         tag: str | None = None,
         top_k: int = 5,
     ) -> list[str]:
+        if top_k <= 0:
+            return []
         has_q = bool(query_text and query_text.strip())
         has_f = bool((kind and kind.strip()) or (tag and tag.strip()))
         if not has_q and not has_f:
@@ -458,10 +463,12 @@ class GitMemoryGraphBackend(MemoryBackendBase):
         author: str,
         kind: str | None = None,
         tags: list[str] | None = None,
+        operation_id: str | None = None,
+        observed_at: str | None = None,
     ) -> tuple[str, str]:
         with self._lock:
             self._ensure_initialized_locked()
-            op_id = str(uuid.uuid4())
+            op_id = operation_id or str(uuid.uuid4())
             all_tags = ["auto-org", self.store_name] + [t for t in (tags or []) if t]
             payload: dict[str, Any] = {
                 "label": label,
@@ -472,7 +479,7 @@ class GitMemoryGraphBackend(MemoryBackendBase):
                 "sources": [
                     {
                         "kind": "interaction",
-                        "observed_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        "observed_at": observed_at or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                         "ref": f"auto-org:{author}",
                     }
                 ],
@@ -611,48 +618,52 @@ class GitMemoryGraphBackend(MemoryBackendBase):
 
     def propose(self, content: str, author: str) -> None:
         with self._lock:
-            self._staged.append((author, content))
-            _save_staged_sidecar(self._staged_path, self._staged)
+            staged = _load_staged_sidecar(self._staged_path) + [_Proposal(author, content)]
+            _save_staged_sidecar(self._staged_path, staged)
+            self._staged = staged
 
     def peek_staged(self) -> list[tuple[str, str]]:
         with self._lock:
+            self._staged = _load_staged_sidecar(self._staged_path)
             return list(self._staged)
 
     def clear_staged(self) -> None:
         with self._lock:
+            _save_staged_sidecar(self._staged_path, [])
             self._staged.clear()
-            _save_staged_sidecar(self._staged_path, self._staged)
 
     def curate_staged(self, pred: Callable[[str], bool] | None = None) -> int:
         promoted = 0
         with self._lock:
-            for author, entry in list(self._staged):
-                if pred is None or pred(entry):
-                    self.create_node(_derive_label(entry), entry, author)
-                    promoted += 1
-            self._staged.clear()
-            _save_staged_sidecar(self._staged_path, self._staged)
+            self._staged = _load_staged_sidecar(self._staged_path)
+            while self._staged:
+                promote = pred is None or pred(self._staged[0][1])
+                promoted += self.curate_staged_at_index(0, promote)
         return promoted
 
     def curate_staged_at_index(self, index: int, promote: bool) -> int:
         with self._lock:
+            self._staged = _load_staged_sidecar(self._staged_path)
             if index < 0 or index >= len(self._staged):
                 return 0
-            author, entry = self._staged[index]
+            proposal = self._staged[index]
+            author, entry = proposal
             if promote:
-                self.create_node(_derive_label(entry), entry, author)
-            del self._staged[index]
-            _save_staged_sidecar(self._staged_path, self._staged)
+                self.create_node(_derive_label(entry), entry, author,
+                                 operation_id=str(uuid.UUID(proposal.proposal_id)), observed_at=proposal.created_at)
+            remaining = list(self._staged)
+            del remaining[index]
+            _save_staged_sidecar(self._staged_path, remaining)
+            self._staged = remaining
             return 1 if promote else 0
 
     def curate_matching_staged(self, entry: str, curator: str) -> int:
         if entry == "*":
             return self.curate_staged()
         with self._lock:
+            self._staged = _load_staged_sidecar(self._staged_path)
             idx = next((i for i, (_a, e) in enumerate(self._staged) if e == entry), -1)
-            author = self._staged[idx][0] if idx >= 0 else curator
-            self.create_node(_derive_label(entry), entry, author)
             if idx >= 0:
-                del self._staged[idx]
-                _save_staged_sidecar(self._staged_path, self._staged)
+                return self.curate_staged_at_index(idx, True)
+            self.create_node(_derive_label(entry), entry, curator)
             return 1

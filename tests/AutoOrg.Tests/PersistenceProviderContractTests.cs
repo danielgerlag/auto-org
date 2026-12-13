@@ -1,0 +1,208 @@
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.RegularExpressions;
+using AutoOrg.Core;
+using AutoOrg.Persistence.AzureStorage;
+using AutoOrg.Persistence.Postgres;
+using AutoOrg.Runtime.Foundry;
+using Azure;
+using Azure.Data.Tables;
+using Azure.Storage.Blobs;
+using Azure.Storage.Blobs.Specialized;
+using Npgsql;
+using Xunit;
+
+namespace AutoOrg.Tests;
+
+public sealed class PersistenceProviderFactAttribute : FactAttribute
+{
+    public PersistenceProviderFactAttribute()
+    {
+        if (Environment.GetEnvironmentVariable("AUTOORG_RUN_PERSISTENCE") != "1")
+            Skip = "Provider contracts require AUTOORG_RUN_PERSISTENCE=1 and disposable PostgreSQL/Azurite services.";
+    }
+}
+
+public sealed class PersistenceProviderContractTests
+{
+    private static string Required(string name)
+        => Environment.GetEnvironmentVariable(name) is { Length: > 0 } value
+            ? value : throw new InvalidOperationException($"Required provider configuration {name} is unavailable.");
+
+    [PersistenceProviderFact]
+    public async Task PostgresAtomicActorAcknowledgementsAndAdvisoryLocks()
+    {
+        var connection = Required("AUTOORG_PERSISTENCE_POSTGRES");
+        var actor = "contracts_" + Guid.NewGuid().ToString("N");
+        var first = new PostgresActorStateStore(connection);
+        var second = new PostgresActorStateStore(connection);
+        try
+        {
+            await PersistenceContractTests.AssertActorMutations(first, actor);
+            var held = await first.AcquireDistributedLockAsync(actor, "key");
+            var waiting = second.AcquireDistributedLockAsync(actor, "key");
+            try
+            {
+                await Task.Delay(100);
+                Assert.False(waiting.IsCompleted);
+            }
+            finally { await held.DisposeAsync(); }
+            await using var acquired = await waiting.WaitAsync(TimeSpan.FromSeconds(5));
+            var threads = new PostgresAgentThreadStore(connection);
+            var heldThread = await threads.AcquireDistributedLockAsync(actor, "thread");
+            var waitingThread = new PostgresAgentThreadStore(connection).AcquireDistributedLockAsync(actor, "thread");
+            try
+            {
+                await Task.Delay(100);
+                Assert.False(waitingThread.IsCompleted);
+            }
+            finally { await heldThread.DisposeAsync(); }
+            await using var released = await waitingThread.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+        finally
+        {
+            await using var conn = new NpgsqlConnection(connection);
+            await conn.OpenAsync();
+            await using var cleanup = new NpgsqlCommand("DELETE FROM autoorg_actors WHERE actor_name=@a", conn);
+            cleanup.Parameters.AddWithValue("a", actor); await cleanup.ExecuteNonQueryAsync();
+        }
+    }
+
+    [PersistenceProviderFact]
+    public void PostgresMemoryQueriesQuarantineAndEmbeddingFailures()
+    {
+        var connection = Required("AUTOORG_PERSISTENCE_POSTGRES");
+        var name = "contracts_" + Guid.NewGuid().ToString("N");
+        var kv = new PostgresKvMemoryBackend(name, MemoryKind.Kv, connection);
+        var log = new PostgresHashLogMemoryBackend(name, connection);
+        var vectors = new PostgresPgVectorMemoryBackend(name, connection, dimensions: 8);
+        try
+        {
+            kv.WriteOrAppend("key", "old", "author");
+            kv.WriteOrAppend("key", "new", "author");
+            kv.WriteOrAppend("other", "key key key", "author");
+            Assert.Equal(2, kv.ReadAll().Count);
+            Assert.Equal("key=new", Assert.Single(kv.Query("key", 1)));
+            Assert.Empty(kv.Query("key", 0));
+            Assert.Single(kv.Query("", 1));
+            kv.Propose("first", "author"); kv.Propose("second", "author");
+            Assert.Throws<IOException>(() => kv.CurateStaged(e => e == "second" ? throw new IOException("filter failed") : true));
+            Assert.Single(kv.PeekStaged());
+            Assert.Equal(0, kv.CurateStaged(_ => false));
+            log.WriteOrAppend(null, "one", "author");
+            log.WriteOrAppend(null, "two", "author");
+            log.WriteOrAppend(null, "three", "author");
+            Assert.Throws<InvalidOperationException>(() => log.Propose("unauthorized proposal", "author"));
+            Assert.Equal(["two", "three"], log.Query("one", 2));
+            Assert.True(log.VerifyHashChain());
+            Assert.Empty(log.Query("", -1));
+
+            vectors.WriteOrAppend(null, "alpha_token", "author");
+            vectors.WriteOrAppend(null, "different subject", "author");
+            Assert.Equal("alpha_token", vectors.Query("ALPHA_TOKEN", 1)[0]);
+            Assert.Empty(vectors.Query("alpha", -1));
+            var failing = new PostgresPgVectorMemoryBackend(name, connection, (_, _) => throw new IOException("provider failed"), "deployment", 8);
+            failing.Propose("pending vector", "author");
+            Assert.Throws<IOException>(() => failing.CurateStaged());
+            Assert.Single(failing.PeekStaged());
+            Assert.Equal(2, failing.ReadAll().Count);
+            foreach (var invalid in new float[]?[] { null, [], [1, 0], [float.NaN, 0, 0, 0, 0, 0, 0, 0] })
+            {
+                var invalidBackend = new PostgresPgVectorMemoryBackend(name, connection, (_, _) => invalid, "deployment", 8);
+                Assert.Throws<InvalidOperationException>(() => invalidBackend.WriteOrAppend(null, "invalid vector", "author"));
+            }
+            Assert.Equal(1, vectors.CurateStaged());
+            Assert.Empty(vectors.PeekStaged());
+        }
+        finally
+        {
+            using var conn = new NpgsqlConnection(connection);
+            conn.Open();
+            using var cleanup = new NpgsqlCommand("""
+                DELETE FROM autoorg_memory_kv WHERE store_name=@s;
+                DELETE FROM autoorg_memory_vectors WHERE store_name=@s;
+                DELETE FROM autoorg_memory_staged WHERE store_name=@s;
+                DELETE FROM autoorg_audit_log WHERE store_name=@s;
+                """, conn);
+            cleanup.Parameters.AddWithValue("s", name); cleanup.ExecuteNonQuery();
+        }
+    }
+
+    [PersistenceProviderFact]
+    public async Task AzureTableConditionalActorAcknowledgementsAndKvIsolation()
+    {
+        var connection = Required("AUTOORG_PERSISTENCE_AZURE");
+        var table = "Contracts" + Guid.NewGuid().ToString("N");
+        try
+        {
+            var actorStore = new AzureTableActorStateStore(connection, table);
+            await PersistenceContractTests.AssertActorMutations(actorStore);
+            var kv = new AzureTableMemoryBackend("a/b", MemoryKind.Kv, connection, table);
+            var other = new AzureTableMemoryBackend("a_b", MemoryKind.Kv, connection, table);
+            kv.WriteOrAppend("key", "old", "author");
+            kv.WriteOrAppend("key", "new", "author");
+            Assert.Contains("new", Assert.Single(kv.Query("key", 1)));
+            Assert.Single(kv.ReadAll());
+            Assert.Empty(other.ReadAll());
+            kv.Propose("first", "author"); kv.Propose("second", "author");
+            Assert.Throws<IOException>(() => kv.CurateStaged(e => e == "second" ? throw new IOException("filter failed") : true));
+            Assert.Single(kv.PeekStaged());
+            Assert.Equal(0, other.CurateStaged());
+            Assert.Single(kv.PeekStaged());
+            Assert.Empty(kv.Query("key", 0));
+        }
+        finally { await new TableClient(connection, table).DeleteAsync(); }
+    }
+
+    [PersistenceProviderFact]
+    public void AzureBlobNamespacesAndDeleteGapRetryDoNotDuplicatePromotion()
+    {
+        var connection = Required("AUTOORG_PERSISTENCE_AZURE");
+        var containerName = "contracts-" + Guid.NewGuid().ToString("N");
+        var container = new BlobContainerClient(connection, containerName);
+        try
+        {
+            var first = new AzureBlobMemoryBackend("a/b", MemoryKind.Kv, connection, containerName);
+            var second = new AzureBlobMemoryBackend("a_b", MemoryKind.Kv, connection, containerName);
+            first.WriteOrAppend("key", "first", "author");
+            second.WriteOrAppend("key", "second", "author");
+            Assert.Equal("key=first", Assert.Single(first.ReadAll()));
+            Assert.Equal("key=second", Assert.Single(second.ReadAll()));
+            first.Propose("proposal", "author");
+            second.ClearStaged();
+            Assert.Single(first.PeekStaged());
+            Assert.Empty(second.PeekStaged());
+            var digest = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes("a/b"))).ToLowerInvariant();
+            var stagedBlob = Assert.Single(container.GetBlobs(Azure.Storage.Blobs.Models.BlobTraits.None,
+                Azure.Storage.Blobs.Models.BlobStates.None, prefix: $"stores/{digest}/staged/", cancellationToken: default));
+            var lease = container.GetBlobClient(stagedBlob.Name).GetBlobLeaseClient();
+            lease.Acquire(TimeSpan.FromSeconds(15));
+            try
+            {
+                Assert.Throws<RequestFailedException>(() => first.CurateStaged());
+                Assert.Single(first.PeekStaged());
+                Assert.Equal(2, first.ReadAll().Count);
+            }
+            finally { lease.Release(); }
+            Assert.Equal(1, first.CurateStaged());
+            Assert.Equal(2, first.ReadAll().Count);
+            Assert.Empty(first.PeekStaged());
+            Assert.Equal("key=first", Assert.Single(first.Query("key", 1)));
+            Assert.Empty(first.Query("", 0));
+            Assert.Single(first.Query("", 1));
+        }
+        finally { container.DeleteIfExists(); }
+    }
+
+    [PersistenceProviderFact]
+    public void AzureAuthenticationErrorsAreNotTreatedAsMissingResources()
+    {
+        var connection = Required("AUTOORG_PERSISTENCE_AZURE");
+        var bad = Regex.Replace(connection, "AccountKey=[^;]+", "AccountKey=" + Convert.ToBase64String(new byte[64]));
+        Assert.NotEqual(connection, bad);
+        var blobError = Assert.Throws<RequestFailedException>(() => new AzureBlobMemoryBackend("bad", MemoryKind.Kv, bad, "must-not-create"));
+        Assert.Equal(403, blobError.Status);
+        var tableError = Assert.Throws<RequestFailedException>(() => new AzureTableActorStateStore(bad, "MustNotCreate"));
+        Assert.Equal(403, tableError.Status);
+    }
+}

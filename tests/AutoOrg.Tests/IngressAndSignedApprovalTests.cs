@@ -212,7 +212,6 @@ public sealed class IngressAndSignedApprovalTests
         Assert.Equal(HttpStatusCode.OK, respOk.StatusCode);
 
         for (int i = 0; i < 30 && receivedEgress.Count == 0; i++) await Task.Delay(50);
-        await egress.FlushAsync();
 
         Assert.Equal([250], payout.Paid);
         Assert.Single(receivedEgress);

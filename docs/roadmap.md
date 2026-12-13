@@ -31,7 +31,7 @@ The goal is straightforward: define an autonomous organization, including its Sy
 
 ## Phase 2: v1.2 closed-loop `learn` and quarantine curation (Completed)
 
-- **Quarantine curation (`aorg curate` and in-spec `curate`).** In-spec `curate <Memory>(<entry>)` actor statement checked by `AORG021`, durable `.staged.json` sidecars across `.NET` and `Python`, `aorg curate` CLI with closest-canonical diff previews, and per-entry Promote/Discard controls in both visualizers.
+- **Quarantine curation (`aorg curate` and in-spec `curate`).** In-spec `curate <Memory>(<entry>)` actor statement checked by `AORG021`, durable atomic local quarantine documents across `.NET` and `Python`, `aorg curate` CLI with closest-canonical diff previews, and per-entry Promote/Discard controls in both visualizers.
 - **Bounded `learn` loops.** Declarative `learn` blocks with anti-wireheading rules (`AORG018`-`AORG020`), offline counterfactual replay inside formally proven `[min..max]` intervals (`aorg learn` and `autoorg.optimize_tunables`), and approval-gated `[tunables]` promotion.
 - **Shadow and canary bundles.** `[shadow]` evaluation in both `.NET` and `Python` reusing pre-commit `effectResults` with zero extra LLM calls and zero shadow side effects, `org.shadow` OpenTelemetry spans, and `aorg shadow-report`. See [Learning, curation, and shadow mode](/learning-and-curation).
 

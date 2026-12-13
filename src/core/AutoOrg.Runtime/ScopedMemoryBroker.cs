@@ -12,6 +12,8 @@ public interface IOrgIngressEngine
 {
     OrgBundle ActiveBundle { get; }
     event Action<ExternalOutputEvent>? OnExternalOutput;
+    /// <summary>Awaited delivery handlers; failures keep the source batch pending. Observers belong on OnExternalOutput.</summary>
+    event Func<ExternalOutputEvent, CancellationToken, Task>? DeliverExternalOutput;
     Task SubmitExternalAsync(
         string correlationId,
         string externalSender,
@@ -19,7 +21,8 @@ public interface IOrgIngressEngine
         string msgType,
         Dictionary<string, object?> payload,
         string? envelopeId = null,
-        CancellationToken ct = default);
+        CancellationToken ct = default,
+        bool receiverCommitOnly = false);
 }
 
 public sealed class ScopedMemoryBroker

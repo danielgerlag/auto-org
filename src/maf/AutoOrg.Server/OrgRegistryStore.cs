@@ -538,11 +538,12 @@ public sealed class NamespacedActorStateStore(string orgId, IActorStateStore inn
         return all.Where(e => e.ActorName.StartsWith(_prefix, StringComparison.Ordinal)).Select(Unprefix).ToList();
     }
 
-    public Task SaveAsync(string actorName, string key, ActorInstanceState state, IReadOnlyList<OutboxEffect> pendingOutbox, string correlationId, CancellationToken ct = default)
-        => inner.SaveAsync(Prefix(actorName), key, state, pendingOutbox, correlationId, ct);
+    public string Capabilities => inner.Capabilities;
+    public Task CommitAsync(string actorName, string key, ActorInstanceState state, ActorDeliveryBatch? batch = null, CancellationToken ct = default)
+        => inner.CommitAsync(Prefix(actorName), key, state, batch, ct);
 
-    public Task ClearPendingOutboxAsync(string actorName, string key, ActorInstanceState state, string correlationId, CancellationToken ct = default)
-        => inner.ClearPendingOutboxAsync(Prefix(actorName), key, state, correlationId, ct);
+    public Task AcknowledgeAsync(string actorName, string key, string batchId, CancellationToken ct = default)
+        => inner.AcknowledgeAsync(Prefix(actorName), key, batchId, ct);
 }
 
 public sealed class NamespacedReminderStore(string orgId, IReminderStore inner) : IReminderStore

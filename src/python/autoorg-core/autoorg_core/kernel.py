@@ -61,7 +61,7 @@ class ActorInstanceState:
         return ActorInstanceState(
             fields=copy.deepcopy(self.fields),
             processed_envelope_ids=set(self.processed_envelope_ids),
-            stashed_envelopes=list(self.stashed_envelopes),
+            stashed_envelopes=copy.deepcopy(self.stashed_envelopes),
         )
 
 

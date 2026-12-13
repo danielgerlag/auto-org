@@ -117,6 +117,7 @@ class OrgClusterRouter:
                 "target": envelope["target"],
                 "msgType": envelope["msg_type"],
                 "payload": envelope["payload"],
+                "receiverCommitOnly": bool(envelope.get("receiver_commit_only", False)),
                 "ingressPod": ingress_pod,
                 "routedBy": self.self_peer_id,
             }).encode("utf-8")

@@ -107,28 +107,30 @@ def test_python_bundle_integrity_proof_policy_and_hot_swap(tmp_path: Path) -> No
             eng.hot_swap_bundle(v3_bundle)
 
 
-def test_python_json_dir_recovers_dotnet_pascalcase_actor_file(tmp_path: Path) -> None:
+def test_python_json_dir_recovers_canonical_actor_file(tmp_path: Path) -> None:
+    from autoorg_core.actor_store import identity_digest
     bundle = _load_fraud_bundle()
-    actors_dir = tmp_path / "actors" / "FraudGateActor"
+    actors_dir = tmp_path / "actors" / identity_digest("FraudGateActor")
     actors_dir.mkdir(parents=True, exist_ok=True)
-    # Write a .NET-format PascalCase `.actor.json` with a pending irreversible_tool outbox item
-    dotnet_file = actors_dir / "TX-NET_0123456789ab.actor.json"
+    dotnet_file = actors_dir / f"{identity_digest('FraudGateActor', 'TX-NET')}.actor.json"
     dotnet_file.write_text(json.dumps({
-        "ActorName": "FraudGateActor",
-        "Key": "TX-NET",
-        "CorrelationId": "TX-NET",
-        "Fields": {"settled": True, "settled_amount": 250, "pending_amount": 0, "approvals": []},
-        "ProcessedEnvelopeIds": ["env-dotnet-1"],
-        "StashedEnvelopes": [],
-        "PendingOutbox": [
-            {
-                "Kind": "irreversible_tool",
-                "IdempotencyKey": "dotnet-idem-tx-net",
-                "TargetOrTool": "CardLedgerApi",
-                "OpOrDetail": "settle_charge",
-                "Args": {"tx_id": "TX-NET", "amount_usd": 250},
-            }
-        ],
+        "schema_version": 1,
+        "actor_name": "FraudGateActor",
+        "key": "TX-NET",
+        "state": {
+            "fields": {"settled": True, "settled_amount": 250, "pending_amount": 0, "approvals": []},
+            "set_fields": ["approvals"], "processed_ids": ["env-dotnet-1"], "stashed_envelopes": [],
+        },
+        "pending_batches": [{
+            "batch_id": "batch_external", "input_envelope_id": "env-dotnet-1", "correlation_id": "TX-NET",
+            "created_at_utc": "2026-01-02T03:04:05Z", "law_sha256": bundle["lawSha256"],
+            "memory_groups": [], "approval_fields": {"settled": True}, "replay_envelopes": [],
+            "effects": [{
+                "effect_id": "effect_external", "kind": "invoke_tool",
+                "idempotency_key": "dotnet-idem-tx-net", "tool_name": "CardLedgerApi",
+                "op_name": "settle_charge", "args": {"tx_id": "TX-NET", "amount_usd": 250},
+            }],
+        }],
     }), encoding="utf-8")
 
     toml_path = tmp_path / "aorg.toml"
@@ -241,12 +243,15 @@ def test_slack_teams_webhook_approval_broker_and_auto_wired_egress(tmp_path: Pat
         srv.server_close()
 
 
-def test_semantic_embedding_fallback_thread_delete_and_sse_drop_oldest(tmp_path: Path) -> None:
-    # 1. FoundrySemanticMemoryBackend catches embedding exceptions and falls back to lexical similarity
+def test_semantic_embedding_failure_offline_fallback_thread_delete_and_sse_drop_oldest(tmp_path: Path) -> None:
     def broken_embed(_text: str) -> list[float]:
         raise RuntimeError("embedding service 503")
 
     sem = FoundrySemanticMemoryBackend("KB", tmp_path / "kb.json", embed_fn=broken_embed, deployment="embed-3")
+    with pytest.raises(RuntimeError, match="embedding service 503"):
+        sem.write_or_append(None, "kubernetes pod crashloop recovery runbook", "ops")
+    assert sem.read_all() == []
+    sem = FoundrySemanticMemoryBackend("KB", tmp_path / "offline-kb.json")
     sem.write_or_append(None, "kubernetes pod crashloop recovery runbook", "ops")
     sem.write_or_append(None, "quarterly tax ledger reconciliation", "fin")
     hits = sem.query("kubernetes crashloop", top_k=1)

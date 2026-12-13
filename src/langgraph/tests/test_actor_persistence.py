@@ -130,27 +130,7 @@ def test_actor_store_persists_state_and_recovers_outbox(tmp_path: Path, backend:
     assert any(fl["event_kind"] == "DUPLICATE_IGNORED" for fl in eng2.flight_log)
 
 
-def test_deserialize_dotnet_pascalcase_outbox_and_unknown_thread_backend(tmp_path: Path) -> None:
-    from autoorg.actor_store import _deserialize_entry
-
-    dotnet_payload = {
-        "ActorName": "OrderActor",
-        "Key": "O-NET",
-        "CorrelationId": "O-NET",
-        "Fields": {"paid": True, "amount": 95},
-        "ProcessedEnvelopeIds": ["env-net-1"],
-        "StashedEnvelopes": [],
-        "PendingOutbox": [
-            {"Kind": "irreversible_tool", "IdempotencyKey": "net-k-1", "TargetOrTool": "PayoutApi", "OpOrDetail": "pay", "Args": {"order_id": "O-NET", "amount_usd": 95}},
-            {"Kind": "emit_message", "IdempotencyKey": None, "TargetOrTool": "External", "OpOrDetail": "Paid", "Args": {"order_id": "O-NET", "amount_usd": 95}},
-        ],
-    }
-    entry = _deserialize_entry(dotnet_payload)
-    assert entry.actor_name == "OrderActor"
-    assert len(entry.pending_outbox) == 2
-    assert entry.pending_outbox[0] == {"kind": "irreversible_tool", "idempotency_key": "net-k-1", "tool": "PayoutApi", "op": "pay", "args": {"order_id": "O-NET", "amount_usd": 95}}
-    assert entry.pending_outbox[1] == {"kind": "emit", "target": "External", "msg_type": "Paid", "payload": {"order_id": "O-NET", "amount_usd": 95}}
-
+def test_unknown_thread_backend_and_registered_stores(tmp_path: Path) -> None:
     bad_toml = tmp_path / "bad.toml"
     bad_toml.write_text('[threads]\nbackend = "postgress_typo"\n', encoding="utf-8")
     with pytest.raises(ValueError, match="Unsupported \\[threads\\] backend"):

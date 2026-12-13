@@ -312,7 +312,7 @@ public sealed class WebhookHumanApprovalBroker : IHumanApprovalHandler, IDisposa
 }
 
 /// <summary>
-/// Subscribes to `OrgFabricEngine.OnExternalOutput` and delivers HMAC-signed JSON webhooks with retry.
+/// Delivers HMAC-signed JSON webhooks before the source outbox is acknowledged.
 /// </summary>
 public sealed class WebhookEgressDispatcher : IDisposable
 {
@@ -321,8 +321,6 @@ public sealed class WebhookEgressDispatcher : IDisposable
     private readonly string? _hmacSecret;
     private readonly int _maxRetries;
     private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(15) };
-    private readonly ConcurrentDictionary<long, Task> _inflight = new();
-    private long _seq;
 
     public WebhookEgressDispatcher(IOrgIngressEngine engine, string egressUrl, string? hmacSecret = null, int maxRetries = 3)
     {
@@ -330,23 +328,10 @@ public sealed class WebhookEgressDispatcher : IDisposable
         _egressUrl = egressUrl;
         _hmacSecret = hmacSecret;
         _maxRetries = Math.Max(1, maxRetries);
-        _engine.OnExternalOutput += HandleOutput;
+        _engine.DeliverExternalOutput += DeliverAsync;
     }
 
-    private void HandleOutput(ExternalOutputEvent ev)
-    {
-        var id = Interlocked.Increment(ref _seq);
-        var task = Task.Run(async () =>
-        {
-            try { await DeliverAsync(ev).ConfigureAwait(false); }
-            finally { _inflight.TryRemove(id, out _); }
-        });
-        _inflight[id] = task;
-    }
-
-    public Task FlushAsync() => Task.WhenAll(_inflight.Values.ToArray());
-
-    private async Task DeliverAsync(ExternalOutputEvent ev)
+    private async Task DeliverAsync(ExternalOutputEvent ev, CancellationToken ct)
     {
         var json = JsonSerializer.Serialize(new
         {
@@ -370,19 +355,19 @@ public sealed class WebhookEgressDispatcher : IDisposable
                 req.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/json");
                 if (!string.IsNullOrWhiteSpace(_hmacSecret))
                     req.Headers.Add("X-AutoOrg-Signature", SignedApprovalVerifier.ComputeWebhookSignature(_hmacSecret, raw));
-                using var resp = await _http.SendAsync(req).ConfigureAwait(false);
-                if (resp.IsSuccessStatusCode) return;
+                using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+                resp.EnsureSuccessStatusCode();
+                return;
             }
-            catch when (attempt < _maxRetries) { }
+            catch (Exception ex) when ((ex is HttpRequestException or TaskCanceledException) && attempt < _maxRetries && !ct.IsCancellationRequested) { }
             if (attempt < _maxRetries)
-                await Task.Delay(100 * attempt).ConfigureAwait(false);
+                await Task.Delay(100 * attempt, ct).ConfigureAwait(false);
         }
     }
 
     public void Dispose()
     {
-        _engine.OnExternalOutput -= HandleOutput;
-        try { FlushAsync().Wait(TimeSpan.FromSeconds(5)); } catch { }
+        _engine.DeliverExternalOutput -= DeliverAsync;
         _http.Dispose();
     }
 }

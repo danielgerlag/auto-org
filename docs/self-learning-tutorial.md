@@ -92,7 +92,7 @@ Charges settled (primary only): 6 | Quarantine staged: 2
 
 Notice two things:
 - Because the baseline threshold is `0.85`, medium-high risk transactions `TX-103` (`0.58`) and `TX-104` (`0.72`) slipped through as `AutoApprove`.
-- Two analyst playbook updates were staged in quarantine (`data/fraud-playbook.json.staged.json`) without mutating canonical memory.
+- Two analyst playbook updates were staged in the `Staged` field of `data/fraud-playbook.json` without mutating canonical memory.
 
 ---
 

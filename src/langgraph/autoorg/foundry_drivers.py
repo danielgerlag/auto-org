@@ -657,12 +657,7 @@ class LangGraphFoundryAgentRunner:
         thread_note = "fresh"
         if thread_by:
             thread_key = str(payload.get(thread_by) or corr_id)
-            loaded = self._threads.load(agent_name, thread_key)
-            if loaded is not None:
-                prior_history = loaded
-                thread_note = f"resumed:{thread_key}"
-            else:
-                thread_note = f"new:{thread_key}"
+            thread_note = f"thread:{thread_key}"
 
         user_prompt = f"Inbound Message `{msg_type}` from `{sender}`:\n{json.dumps(payload, indent=2)}"
         initial_msgs = list(prior_history) + [{"role": "user", "content": user_prompt}]
@@ -896,7 +891,7 @@ class LangGraphFoundryAgentRunner:
             lk_key = f"{agent_name}::{thread_key}"
             with self._thread_locks_guard:
                 tlk = self._thread_locks.setdefault(lk_key, threading.Lock())
-            with tlk:
+            with tlk, self._threads.acquire_distributed_lock(agent_name, thread_key):
                 final_st, ms = _invoke_and_persist()
         else:
             final_st, ms = _invoke_and_persist()
