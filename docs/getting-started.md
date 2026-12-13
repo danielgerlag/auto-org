@@ -5,15 +5,13 @@ description: Verify your first .aorg spec offline in 2 minutes, run an interacti
 
 # Getting started
 
-Start completely offline with zero cloud accounts, zero Python, and zero LLM calls. Once the core loop clicks, you can optionally connect a live Microsoft Foundry endpoint or switch to Python / LangGraph.
+Pick your starting track—both offline tracks need **zero Azure accounts and zero API keys**:
 
-## Prerequisites by track
-
-| Track | What you need |
-| :--- | :--- |
-| **Steps 1–2 (Offline CLI & visualizer)** | [`.NET 10 SDK`](https://dotnet.microsoft.com/download) only — no Azure, no Python, no Java |
-| **Step 3 (Live LLM example)** | Microsoft Foundry resource + `az login` + `.env` (`FOUNDRY_ENDPOINT`) |
-| **Step 4 (Python / LangGraph)** | `Python 3.12+` (`pip install --pre autoorg-langgraph`). `.NET 10` is only needed when editing `.aorg` specs—Python runs pre-compiled `*.orgir.json` bundles directly. |
+| Track | What you need | Jump to |
+| :--- | :--- | :--- |
+| **Track A: Verify & edit `.aorg` rules offline** | [`.NET 10 SDK`](https://dotnet.microsoft.com/download) + git clone (2 minutes once the SDK is installed) | [Step 1](#step-1-clone-install-aorg-and-verify-level-01-offline) |
+| **Track B: Run a shipped bundle in Python 3.12** | `Python 3.12+` + git clone (zero `.NET` needed until you edit `.aorg`) | [Step 4 (Python)](#python-312-langgraph) |
+| **Track C: Live AI agent & judge (`SimpleSupportDesk`)** | Microsoft Foundry resource + `az login` + `.env` | [Step 3](#step-3-optional-add-a-live-judge-and-ai-agent-simplesupportdesk) |
 
 ---
 
@@ -43,7 +41,11 @@ $ aorg verify examples/learning-curve/01-hello-actor.aorg
 [OK]     All verification checks passed.
 ```
 
-> **Try breaking it (instant "aha!"):** Open `examples/learning-curve/01-hello-actor.aorg`, change `<= 50` to `< 50` in `CheckLimit`, and run `aorg verify` again. The verifier immediately reports an uncovered gap at `amount_usd = 50`. Revert the line before continuing.
+> **Try breaking it (instant "aha!"):** Open `examples/learning-curve/01-hello-actor.aorg`, change `<= 50` to `< 50` in `CheckLimit`, and run `aorg verify` again. The verifier immediately fails with the exact uncovered value:
+> ```text
+> [SMT]    CheckLimit.UniversalCompleteness: COUNTEREXAMPLE (amount_usd=50)
+> ```
+> Revert the line before continuing.
 
 ---
 
@@ -52,23 +54,23 @@ $ aorg verify examples/learning-curve/01-hello-actor.aorg
 Level 02 (`examples/learning-curve/02-human-gate.aorg`, 66 lines, zero LLMs) adds an irreversible payout tool (`PayoutApi.transfer`) and a `FinanceLead` human approval gate for expenses over `$50`:
 
 ```bash
-# Run in the terminal (`--mock-tools` stubs PayoutApi safely with no external calls)
+# Terminal run: `--mock-tools` stubs PayoutApi safely, and `--auto-approve` simulates FinanceLead approving
 aorg run examples/learning-curve/02-human-gate.aorg --mock-tools --auto-approve
 ```
 
-You will see two scenarios run in milliseconds:
+You will see two scenarios complete in milliseconds:
 - **`$25` claim:** `ApprovalTier` returns `Auto` and `PayoutApi.transfer` fires with a deterministic `IdempotencyKey`.
-- **`$300` claim:** `ApprovalTier` returns `NeedsFinanceLead`, execution pauses for `FinanceLead` approval, and `PayoutApi.transfer` runs only after approval is granted.
+- **`$300` claim:** `ApprovalTier` returns `NeedsFinanceLead`, emits `APPROVAL_REQUESTED` for `FinanceLead`, `--auto-approve` simulates the approval, and `PayoutApi.transfer` fires afterward.
 
-Now open the interactive SVG visualizer in your browser (still offline, zero Azure required):
+To decide the approval interactively yourself, open the browser visualizer (still 100% offline, zero Azure required):
 
 ```bash
 aorg viz examples/learning-curve/02-human-gate.aorg --mock-tools --port 5180
 ```
 
-Open `http://127.0.0.1:5180`, trigger the `$300` scenario, watch the flow pause on the gold `FinanceLead` gate, and click **Approve** or **Reject** to watch the post-commit payout fire (or stay blocked).
+Open `http://127.0.0.1:5180` and trigger the `$300` scenario. Execution pauses on the gold `FinanceLead` gate—click **Reject** to watch the payout stay blocked, or **Approve** to watch the post-commit payout fire.
 
-> **Want to keep climbing offline?** Work through all 6 levels in [Progressive examples](/examples) or try the offline [Self-learning loop tutorial](/self-learning-tutorial).
+> **Want to keep climbing offline?** All 6 specs in [Progressive examples](/examples) **verify** offline, and Levels 01, 02, and 05 also **run** completely offline (Levels 03, 04, and 06 call Foundry for live LLM judges/agents). For a deeper offline app, try the [Self-learning loop tutorial](/self-learning-tutorial).
 
 ---
 
@@ -88,7 +90,7 @@ CustomerTicket ─► ScreenTicket (judge) ─► SupportAgent (LLM, blocked fro
 1. **Verify and build the portable bundle (offline):**
    ```bash
    aorg verify examples/SimpleSupportDesk/desk.aorg
-   aorg build examples/SimpleSupportDesk/desk.aorg -o /tmp/desk.orgir.json
+   aorg build examples/SimpleSupportDesk/desk.aorg -o ./desk.orgir.json
    ```
 2. **Configure your Microsoft Foundry endpoint** (required because `ScreenTicket` and `SupportAgent` call the LLM deployments in `examples/SimpleSupportDesk/bindings/aorg.dev.toml`—edit the deployment names there if yours differ):
    ```bash

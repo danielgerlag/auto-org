@@ -1,12 +1,12 @@
-# SimpleSupportDesk — Starter `auto-org` Explorer Demo
+# SimpleSupportDesk — Starter Support Desk Demo
 
-A minimal, low-boilerplate example showing **every core `auto-org` concept** in one 158-line `.aorg` file and ~60 lines of C# (or Python):
+A self-contained dual-runtime example showing every core `auto-org` primitive in one 158-line `.aorg` spec (`desk.aorg`) and ~60 lines of C# or Python wiring:
 
-- **Fast pre-LLM `judge` (`ScreenTicket`)**: Drops prompt injections in ~150 ms before waking the generative LLM.
-- **Deterministic `decision` (`ScreenRoute` & `RefundTier`)**: Clean rule tables with `tunable` thresholds and a hard `$100` cap.
-- **Capability-Jailed `agent` (`SupportAgent`)**: Reads `SupportPolicy`, can `propose` FAQ lessons to quarantine, and drafts replies—**statically blocked by `policy` from touching `PaymentApi`**.
-- **Deterministic `actor` (`RefundGateActor`) + Human `role` (`Manager`)**: Enforces the `$100` cap, pauses for `Manager` sign-off on `$250`, and executes `PaymentApi.issue_refund` in the **post-commit idempotent Outbox**.
-- **Formal Proof (`verify`)**: Checks `HighRefundRequiresManager` across reachable interleavings before boot.
+- **Pre-LLM `judge` (`ScreenTicket`)**: Drops prompt injections in ~150 ms before waking the generative LLM.
+- **Deterministic `decision` (`ScreenRoute` & `RefundTier`)**: Pure rule tables with `tunable` thresholds and a hard `$100` cap.
+- **Permission-scoped `agent` (`SupportAgent`)**: Reads `SupportPolicy`, can `propose` FAQ lessons to quarantine, and drafts replies—**statically blocked by `policy` from touching `PaymentApi`**.
+- **Deterministic `actor` (`RefundGateActor`) + Human `role` (`Manager`)**: Enforces the `$100` cap, pauses for `Manager` sign-off on `$250`, and executes `PaymentApi.issue_refund` in the **post-commit idempotent outbox**.
+- **Offline verification (`verify`)**: Checks `HighRefundRequiresManager` across reachable interleavings before boot.
 
 ## Prerequisites
 
