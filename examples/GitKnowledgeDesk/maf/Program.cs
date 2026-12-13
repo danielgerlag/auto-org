@@ -1,10 +1,7 @@
 using AutoOrg.Core;
-using AutoOrg.Runtime.Foundry;
 using AutoOrg.Verify;
 using AutoOrg.Runtime;
 using AutoOrg.Runtime.Maf;
-
-FoundryModelDriver.Register();
 
 var exampleDir = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", ".."));
 var specPath = Path.Combine(exampleDir, "knowledge-desk.aorg");

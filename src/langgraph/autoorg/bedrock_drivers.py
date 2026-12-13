@@ -218,9 +218,9 @@ def _parse_args(raw: Any) -> dict[str, Any]:
     if raw is None or raw == "":
         return {}
     parsed = json.loads(raw)
-    if isinstance(parsed, dict):
-        return parsed
-    return {"value": parsed}
+    if not isinstance(parsed, dict):
+        raise BedrockConverseError("MalformedToolUse", "Bedrock tool arguments must be a JSON object.")
+    return parsed
 
 
 def translate_chat_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -594,20 +594,21 @@ class BedrockJudgeDriver:
             )
             try:
                 turn = self._client.complete(request)
-            except BedrockConverseError as exc:
+            except Exception as exc:  # noqa: BLE001 - any call failure (credentials, network, throttling) is Uncertain, matching .NET.
                 _LOG.error(
                     "Bedrock judge question %s failed: %s",
                     question["name"],
                     exc,
                     exc_info=exc.__cause__ or exc,
                 )
-                if exc.content_filtered:
+                if isinstance(exc, BedrockConverseError) and exc.content_filtered:
                     name, value, summary = _fail_closed(question, "guardrail")
                     return name, value, summary, False
+                code = exc.code if isinstance(exc, BedrockConverseError) else type(exc).__name__
                 detail = str(exc.__cause__ or exc).replace("\n", " ").strip()
                 if len(detail) > 240:
                     detail = detail[:240]
-                name, value, summary = _uncertain(question, f"{question['name']}=ERR({exc.code}): {detail}")
+                name, value, summary = _uncertain(question, f"{question['name']}=ERR({code}): {detail}")
                 return name, value, summary, True
             if turn.blocked:
                 name, value, summary = _fail_closed(question, turn.stop_reason)

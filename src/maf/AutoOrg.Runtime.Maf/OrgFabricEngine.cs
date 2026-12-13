@@ -5,7 +5,6 @@ using AutoOrg.Core;
 using AutoOrg.Runtime;
 using Microsoft.Agents.AI;
 using Microsoft.Extensions.AI;
-using AutoOrg.Runtime.Maf;
 
 namespace AutoOrg.Runtime.Maf;
 
@@ -122,6 +121,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
         _drivers = (modelDrivers ?? OrgModelDriverRegistry.CreateAll(config)).ToList();
         foreach (var driver in _drivers)
             driver.Validate(config);
+        RequireDriversForSpec(_spec, config);
         Func<string, string, float[]?>? embedder = null;
         foreach (var driver in _drivers)
         {
@@ -876,10 +876,10 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
         EmitPacket(corrId, actorName, jdecl.Name, "judge", "judge");
         if (!_config.DecisionTiers.TryGetValue(jdecl.DecisionTier, out var judgeTier))
             throw new InvalidOperationException($"Missing DecisionTier binding for '{jdecl.DecisionTier}'.");
-        var judgeProvider = string.IsNullOrWhiteSpace(judgeTier.Provider) ? "foundry" : judgeTier.Provider;
+        var judgeDriver = FindJudgeDriver(judgeTier);
+        var judgeProvider = judgeDriver.Name;
         activity?.SetTag("org.provider", judgeProvider);
         activity?.SetTag("org.model", judgeTier.Deployment);
-        var judgeDriver = FindDriver(judgeProvider);
         EmitNodeStatus(corrId, jdecl.Name, "active", $"evaluating {judgeProvider}...");
         var jRes = await judgeDriver.EvaluateJudgeAsync(jdecl, je.Evidence, ct);
         Budgets.RecordModelUsage(corrId, jdecl.DecisionTier, jRes.InputTokens, jRes.OutputTokens);
@@ -1253,8 +1253,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
         }
         else
         {
-            var providerName = string.IsNullOrWhiteSpace(tierBinding.Provider) ? "foundry" : tierBinding.Provider;
-            var driver = FindDriver(providerName);
+            var driver = FindDriver(EffectiveProvider(tierBinding.Provider));
             prepared = await driver.PrepareAgentAsync(new ModelAgentRequest
             {
                 Agent = agent,
@@ -1422,28 +1421,44 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
     }
 
     private IOrgModelDriver FindDriver(string provider)
+        => TryFindDriver(provider) ?? throw MissingDriver($"provider '{provider}'");
+
+    private IOrgModelDriver? TryFindDriver(string provider)
+        => _drivers.FirstOrDefault(d => string.Equals(d.Name, provider, StringComparison.OrdinalIgnoreCase));
+
+    private IOrgModelDriver FindJudgeDriver(DecisionTierBinding tier)
+        => _drivers.FirstOrDefault(d => d.HandlesJudge(tier))
+           ?? throw MissingDriver($"judge provider '{EffectiveProvider(tier.Provider)}'");
+
+    private static string EffectiveProvider(string? provider)
+        => string.IsNullOrWhiteSpace(provider) ? "foundry" : provider;
+
+    private static InvalidOperationException MissingDriver(string what) => new(
+        $"No model driver is registered for {what}. " +
+        "Reference the provider package and call its Register() before starting the host " +
+        "(FoundryModelDriver.Register() or BedrockModelDriver.Register()).");
+
+    /// <summary>
+    /// Fails at construction, not at the first turn, when a tier the bundle uses has no registered driver.
+    /// </summary>
+    private void RequireDriversForSpec(OrgSpec spec, OrgRuntimeConfig config)
     {
-        foreach (var driver in _drivers)
+        foreach (var agent in spec.Agents)
         {
-            if (!string.Equals(driver.Name, provider, StringComparison.OrdinalIgnoreCase)) continue;
-            return driver;
+            if (string.IsNullOrWhiteSpace(agent.ModelTier) || !config.ModelTiers.TryGetValue(agent.ModelTier, out var tier)) continue;
+            if (TryFindDriver(EffectiveProvider(tier.Provider)) is null)
+                throw MissingDriver($"provider '{EffectiveProvider(tier.Provider)}' (model tier '{agent.ModelTier}', agent '{agent.Name}')");
         }
-        throw new InvalidOperationException(
-            $"No model driver is registered for provider '{provider}'. " +
-            "Reference the provider package and call its Register() before starting the host " +
-            "(FoundryModelDriver.Register() or BedrockModelDriver.Register()).");
+        foreach (var judge in spec.Judges)
+        {
+            if (!config.DecisionTiers.TryGetValue(judge.DecisionTier, out var tier)) continue;
+            if (!_drivers.Any(d => d.HandlesJudge(tier)))
+                throw MissingDriver($"judge provider '{EffectiveProvider(tier.Provider)}' (decision tier '{judge.DecisionTier}', judge '{judge.Name}')");
+        }
     }
 
     private IChatClient? TryCreateChatClient(ModelTierBinding tier)
-    {
-        var provider = string.IsNullOrWhiteSpace(tier.Provider) ? "foundry" : tier.Provider;
-        foreach (var driver in _drivers)
-        {
-            if (!string.Equals(driver.Name, provider, StringComparison.OrdinalIgnoreCase)) continue;
-            return driver.TryCreateChatClient(tier);
-        }
-        return null;
-    }
+        => TryFindDriver(EffectiveProvider(tier.Provider))?.TryCreateChatClient(tier);
 
     private IList<AITool> BuildAgentCapabilityTools(
         string corrId,

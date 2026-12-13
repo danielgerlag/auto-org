@@ -1,10 +1,7 @@
 using AutoOrg.Core;
-using AutoOrg.Runtime.Foundry;
 using AutoOrg.Verify;
 using AutoOrg.Runtime;
 using AutoOrg.Runtime.Maf;
-
-FoundryModelDriver.Register();
 
 // Locate repo-relative spec & bindings (100% offline, zero LLM credentials required)
 var exampleDir = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", ".."));

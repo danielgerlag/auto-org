@@ -91,11 +91,25 @@ public sealed class AmazonBedrockConverseClient : IBedrockConverseClient, IDispo
 
         using (response)
         {
-            await foreach (var item in response.Stream.WithCancellation(cancellationToken).ConfigureAwait(false))
+            await using var events = response.Stream.WithCancellation(cancellationToken).ConfigureAwait(false).GetAsyncEnumerator();
+            while (await MoveNextWrappedAsync(events).ConfigureAwait(false))
             {
-                foreach (var ev in MapStreamItem(item))
+                foreach (var ev in MapStreamItem(events.Current))
                     yield return ev;
             }
+        }
+    }
+
+    // Guardrail and throttling errors can arrive inside the event stream, after the initial response.
+    private static async Task<bool> MoveNextWrappedAsync<T>(ConfiguredCancelableAsyncEnumerable<T>.Enumerator events)
+    {
+        try
+        {
+            return await events.MoveNextAsync();
+        }
+        catch (AmazonServiceException ex)
+        {
+            throw Wrap(ex);
         }
     }
 

@@ -1,8 +1,11 @@
+using System.Collections.Concurrent;
 using AutoOrg.Core;
 using AutoOrg.Runtime;
 using AutoOrg.Runtime.Maf;
 using Microsoft.Agents.AI;
 using Microsoft.Extensions.AI;
+
+[assembly: OrgModelDriverFactory(typeof(AutoOrg.Runtime.Bedrock.BedrockDriverFactory))]
 
 namespace AutoOrg.Runtime.Bedrock;
 
@@ -20,17 +23,21 @@ public sealed class BedrockDriverFactory : IOrgModelDriverFactory
 public sealed class BedrockChatDriver : IOrgModelDriver
 {
     private readonly OrgRuntimeConfig _config;
-    private readonly IBedrockConverseClient? _injected;
     private readonly bool _ownsClient;
-    private IBedrockConverseClient? _client;
-    private BedrockJudgeDriver? _judge;
-    private readonly Dictionary<string, IChatClient> _chats = new(StringComparer.Ordinal);
+    private readonly Lazy<IBedrockConverseClient?> _client;
+    private readonly Lazy<BedrockJudgeDriver?> _judge;
+    private readonly ConcurrentDictionary<string, IChatClient> _chats = new(StringComparer.Ordinal);
 
     public BedrockChatDriver(OrgRuntimeConfig config, IBedrockConverseClient? client = null)
     {
         _config = config;
-        _injected = client;
         _ownsClient = client is null;
+        _client = new Lazy<IBedrockConverseClient?>(
+            () => client ?? (UsesBedrock(config) ? AmazonBedrockConverseClient.Create(BedrockSettings.FromConfig(config)) : null),
+            LazyThreadSafetyMode.ExecutionAndPublication);
+        _judge = new Lazy<BedrockJudgeDriver?>(
+            () => _client.Value is { } runtime ? new BedrockJudgeDriver(config, runtime) : null,
+            LazyThreadSafetyMode.ExecutionAndPublication);
     }
 
     public string Name => BedrockProviders.Name;
@@ -66,29 +73,26 @@ public sealed class BedrockChatDriver : IOrgModelDriver
 
         var settings = BedrockSettings.FromConfig(config);
         if (string.IsNullOrWhiteSpace(settings.Region))
-            throw new InvalidOperationException(
+            throw new OrgBindingsValidationException(
                 "Bedrock provider is configured but no region was found. Set [bedrock].region or one of AWS_REGION, AWS_DEFAULT_REGION, BEDROCK_REGION.");
     }
 
     public IChatClient? TryCreateChatClient(ModelTierBinding tier)
     {
         if (!BedrockProviders.IsBedrock(tier.Provider) || string.IsNullOrWhiteSpace(tier.Deployment)) return null;
-        var runtime = Client();
+        var runtime = _client.Value;
         if (runtime is null) return null;
-        if (_chats.TryGetValue(tier.Deployment, out var existing)) return existing;
-        var created = new BedrockConverseChatClient(tier.Deployment, runtime, BedrockSettings.FromConfig(_config).Region);
-        _chats[tier.Deployment] = created;
-        return created;
+        var region = BedrockSettings.FromConfig(_config).Region;
+        return _chats.GetOrAdd(tier.Deployment, deployment => new BedrockConverseChatClient(deployment, runtime, region));
     }
 
     public bool HandlesJudge(DecisionTierBinding tier) => BedrockProviders.IsBedrock(tier.Provider);
 
     public Task<JudgeExecutionResult> EvaluateJudgeAsync(JudgeDecl judge, IReadOnlyList<object?> evidence, CancellationToken cancellationToken)
     {
-        var runtime = Client() ?? throw new InvalidOperationException(
+        var driver = _judge.Value ?? throw new InvalidOperationException(
             "Judge uses provider 'bedrock' but no Bedrock client is configured. Set [bedrock].region or AWS_REGION.");
-        _judge ??= new BedrockJudgeDriver(_config, runtime);
-        return _judge.EvaluateAsync(judge, evidence, cancellationToken);
+        return driver.EvaluateAsync(judge, evidence, cancellationToken);
     }
 
     public Task<PreparedModelAgent> PrepareAgentAsync(ModelAgentRequest request)
@@ -111,19 +115,11 @@ public sealed class BedrockChatDriver : IOrgModelDriver
 
     public ValueTask DisposeAsync()
     {
-        if (_ownsClient && _client is IDisposable disposable)
+        if (_ownsClient && _client.IsValueCreated && _client.Value is IDisposable disposable)
             disposable.Dispose();
         return ValueTask.CompletedTask;
     }
 
-    private IBedrockConverseClient? Client()
-    {
-        if (_injected is not null) return _injected;
-        if (_client is not null) return _client;
-        if (!UsesBedrock(_config)) return null;
-        _client = AmazonBedrockConverseClient.Create(BedrockSettings.FromConfig(_config));
-        return _client;
-    }
 
     private static bool UsesBedrock(OrgRuntimeConfig config) =>
         config.ModelTiers.Values.Any(t => BedrockProviders.IsBedrock(t.Provider))

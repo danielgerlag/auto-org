@@ -445,7 +445,7 @@ public class BedrockProviderTests
             var cfg = new OrgRuntimeConfig(
                 new Dictionary<string, ModelTierBinding> { ["writer"] = new("amazon.nova-lite-v1:0", "converse", "bedrock") },
                 new Dictionary<string, DecisionTierBinding>());
-            var ex = Assert.Throws<InvalidOperationException>(() =>
+            var ex = Assert.Throws<OrgBindingsValidationException>(() =>
                 new OrgFabricEngine(bundle, ProofPolicy.UnsafeUnverified, cfg, [], new AutoApproveHumanHandler()));
             Assert.Contains("region", ex.Message, StringComparison.OrdinalIgnoreCase);
         }
@@ -558,13 +558,120 @@ public class BedrockProviderTests
         Assert.Equal("eu-west-1", config.AuthenticationRegion);
     }
 
+    [Fact]
+    public async Task Streaming_GuardrailAfterFirstEvent_EndsWithContentFilter()
+    {
+        var fake = new FakeBedrock
+        {
+            StreamEvents = [new BedrockTextDelta("partial")],
+            StreamFailure = new BedrockConverseException("GuardrailIntervened", "blocked by guardrail", contentFiltered: true)
+        };
+        var client = new BedrockConverseChatClient("amazon.nova-micro-v1:0", fake, "us-east-1");
+        var updates = new List<ChatResponseUpdate>();
+        await foreach (var update in client.GetStreamingResponseAsync([new ChatMessage(ChatRole.User, "go")]))
+            updates.Add(update);
+
+        Assert.Equal("partial", updates[0].Text);
+        Assert.Equal(ChatFinishReason.ContentFilter, updates[^1].FinishReason);
+    }
+
+    [Fact]
+    public async Task Streaming_ToolWithoutBlockStop_IsStillEmitted()
+    {
+        var fake = new FakeBedrock
+        {
+            StreamEvents =
+            [
+                new BedrockToolStart(0, "tu-1", "emit_Pong_to_External"),
+                new BedrockToolDelta(0, "{\"body\":\"pong\"}"),
+                new BedrockMessageStop("tool_use")
+            ]
+        };
+        var client = new BedrockConverseChatClient("amazon.nova-micro-v1:0", fake, "us-east-1");
+        var updates = new List<ChatResponseUpdate>();
+        await foreach (var update in client.GetStreamingResponseAsync([new ChatMessage(ChatRole.User, "go")]))
+            updates.Add(update);
+
+        var call = updates.SelectMany(u => u.Contents.OfType<FunctionCallContent>()).Single();
+        Assert.Equal("tu-1", call.CallId);
+        Assert.Equal("pong", call.Arguments!["body"]?.ToString());
+    }
+
+    [Fact]
+    public async Task ChatClient_SerializesStructuredToolResultsAsJson()
+    {
+        var fake = new FakeBedrock { Responder = _ => new BedrockConverseResult("done", [], "end_turn", 1, 1) };
+        var client = new BedrockConverseChatClient("amazon.nova-micro-v1:0", fake, "us-east-1");
+        ChatMessage[] history =
+        [
+            new(ChatRole.User, "go"),
+            new(ChatRole.Assistant, [new FunctionCallContent("tu-1", "lookup", new Dictionary<string, object?>())]),
+            new(ChatRole.Tool, [new FunctionResultContent("tu-1", new Dictionary<string, object?> { ["status"] = "ok", ["count"] = 2 })])
+        ];
+
+        await client.GetResponseAsync(history);
+
+        var result = fake.Calls.Single().Messages.SelectMany(m => m.Blocks).OfType<BedrockToolResultBlock>().Single();
+        Assert.Equal("""{"status":"ok","count":2}""", result.Text);
+    }
+
+    [Fact]
+    public void Driver_ConcurrentChatClientCreation_ReturnsOneClientPerModel()
+    {
+        var config = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>());
+        var driver = new BedrockChatDriver(config, new FakeBedrock());
+        var models = Enumerable.Range(0, 32).Select(i => $"model-{i % 8}").ToArray();
+        var clients = new IChatClient?[models.Length];
+
+        Parallel.For(0, models.Length, i => clients[i] = driver.TryCreateChatClient(new ModelTierBinding(models[i], "converse", "bedrock")));
+
+        Assert.All(clients, Assert.NotNull);
+        Assert.Equal(8, clients.Distinct().Count());
+    }
+
+    [Fact]
+    public void Engine_RejectsTierWithNoRegisteredDriver_AtConstruction()
+    {
+        const string src = """
+            org NoDriver {
+              msg Ping(body: Str)
+              role Admin { sla: 1h on_timeout -> default_reject }
+              agent EchoAgent {
+                harness { model: tier("writer"), max_turns: 2 }
+                memory_groups: []
+                tools: []
+                decisions: []
+                receives: [Ping]
+                emits: []
+                escalates_to: Admin
+                directive: "echo"
+              }
+            }
+            """;
+        var spec = AorgParser.Parse(src);
+        var bundle = OrgBundle.Build(spec, src);
+        var cfg = new OrgRuntimeConfig(
+            new Dictionary<string, ModelTierBinding> { ["writer"] = new("amazon.nova-lite-v1:0", "converse", "bedrock") },
+            new Dictionary<string, DecisionTierBinding>());
+
+        var ex = Assert.Throws<InvalidOperationException>(() =>
+            new OrgFabricEngine(bundle, ProofPolicy.UnsafeUnverified, cfg, [], new AutoApproveHumanHandler(), modelDrivers: []));
+        Assert.Contains("provider 'bedrock'", ex.Message, StringComparison.Ordinal);
+        Assert.Contains("EchoAgent", ex.Message, StringComparison.Ordinal);
+    }
+
     private sealed class FakeBedrock : IBedrockConverseClient
     {
         public Func<BedrockConverseCall, BedrockConverseResult>? Responder { get; set; }
         public IReadOnlyList<BedrockStreamEvent> StreamEvents { get; init; } = [];
+        public Exception? StreamFailure { get; init; }
+        public List<BedrockConverseCall> Calls { get; } = [];
 
         public Task<BedrockConverseResult> ConverseAsync(BedrockConverseCall call, CancellationToken cancellationToken = default)
-            => Task.FromResult(Responder!(call));
+        {
+            lock (Calls) Calls.Add(call);
+            return Task.FromResult(Responder!(call));
+        }
 
         public async IAsyncEnumerable<BedrockStreamEvent> ConverseStreamAsync(
             BedrockConverseCall call,
@@ -576,6 +683,8 @@ public class BedrockProviderTests
                 yield return ev;
                 await Task.Yield();
             }
+            if (StreamFailure is not null)
+                throw StreamFailure;
         }
     }
 }

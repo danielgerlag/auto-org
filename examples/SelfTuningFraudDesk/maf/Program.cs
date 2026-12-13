@@ -1,11 +1,8 @@
 using AutoOrg.Core;
-using AutoOrg.Runtime.Foundry;
 using AutoOrg.Verify;
 using SelfTuningFraudDesk.Contracts;
 using AutoOrg.Runtime;
 using AutoOrg.Runtime.Maf;
-
-FoundryModelDriver.Register();
 
 var exampleDir = File.Exists(Path.Combine(Directory.GetCurrentDirectory(), "fraud-desk.aorg"))
     ? Directory.GetCurrentDirectory()

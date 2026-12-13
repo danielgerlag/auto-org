@@ -232,6 +232,35 @@ def test_judge_error_is_logged_and_keeps_structured_shape(caplog):
     assert any("Legacy model id" in rec.message for rec in caplog.records)
 
 
+def test_judge_non_service_error_is_uncertain():
+    class NoCredentialsError(Exception):
+        pass
+
+    def _no_creds(_request):
+        raise NoCredentialsError("Unable to locate credentials")
+
+    client = BedrockConverseClient(_FakeRuntime(_no_creds))
+    tiers = {"risk": {"provider": "bedrock", "deployment": "amazon.nova-lite-v1:0"}}
+    output, summary, _ = BedrockJudgeDriver(client, tiers).evaluate({
+        "name": "Screen",
+        "decisionTier": "risk",
+        "questions": [{"$type": "noul", "name": "risky", "prompt": "Is it risky?"}],
+    }, ["x"])
+    assert output["status"] == "Uncertain"
+    assert output["risky"] == 0.5
+    assert "ERR(NoCredentialsError)" in summary
+
+
+def test_non_object_tool_arguments_are_rejected():
+    with pytest.raises(BedrockConverseError, match="JSON object"):
+        translate_chat_messages([
+            {"role": "user", "content": "go"},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "tu-1", "function": {"name": "lookup", "arguments": "[1, 2]"}},
+            ]},
+        ])
+
+
 def test_bedrock_driver_rejects_foundry_modes():
     with pytest.raises(OrgBindingsValidationError, match="converse"):
         validate_bedrock_bindings({"models": {"tiers": {"writer": {

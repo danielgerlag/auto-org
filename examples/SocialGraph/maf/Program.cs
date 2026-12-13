@@ -3,13 +3,10 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Threading.Channels;
 using AutoOrg.Core;
-using AutoOrg.Runtime.Foundry;
 using AutoOrg.Verify;
 using SocialGraph.Contracts;
 using AutoOrg.Runtime;
 using AutoOrg.Runtime.Maf;
-
-FoundryModelDriver.Register();
 
 var dir = File.Exists(Path.Combine(Directory.GetCurrentDirectory(), "social.aorg"))
     ? Directory.GetCurrentDirectory()
@@ -37,11 +34,11 @@ var externs = new SocialGraphExterns();
 
 OrgFabricEngine CreateEngine()
 {
-    var foundry = OrgRuntimeConfig.FromBindingsFile(bindingsPath, spec);
+    var config = OrgRuntimeConfig.FromBindingsFile(bindingsPath, spec);
     if (Environment.GetEnvironmentVariable("FOUNDRY_ENDPOINT") is { Length: > 0 } envEndpoint)
-        foundry = foundry.WithProviderValue("foundry", "endpoint", envEndpoint);
+        config = config.WithProviderValue("foundry", "endpoint", envEndpoint);
     return new OrgFabricEngine(
-        bundle, ProofPolicy.DevBfs, foundry, [],
+        bundle, ProofPolicy.DevBfs, config, [],
         new AutoApproveHumanHandler(),
         externDispatcher: externs);
 }

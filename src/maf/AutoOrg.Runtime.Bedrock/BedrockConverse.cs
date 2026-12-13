@@ -129,28 +129,18 @@ public sealed class BedrockConverseChatClient : IChatClient
 
         await using var enumerator = _client.ConverseStreamAsync(call, cancellationToken)
             .GetAsyncEnumerator(cancellationToken);
-        BedrockConverseException? blocked = null;
-        var hasEvent = false;
-        try
+        while (true)
         {
-            hasEvent = await enumerator.MoveNextAsync().ConfigureAwait(false);
-        }
-        catch (BedrockConverseException ex) when (ex.ContentFiltered)
-        {
-            blocked = ex;
-        }
+            var (hasEvent, blocked) = await TryMoveNextAsync(enumerator).ConfigureAwait(false);
+            if (blocked is not null)
+            {
+                yield return new ChatResponseUpdate(ChatRole.Assistant, blocked.Message) { FinishReason = ChatFinishReason.ContentFilter, ModelId = call.ModelId };
+                yield break;
+            }
+            if (!hasEvent) break;
 
-        if (blocked is not null)
-        {
-            yield return new ChatResponseUpdate(ChatRole.Assistant, blocked.Message) { FinishReason = ChatFinishReason.ContentFilter, ModelId = call.ModelId };
-            yield break;
-        }
-
-        while (hasEvent)
-        {
             streamed = true;
-            var ev = enumerator.Current;
-            switch (ev)
+            switch (enumerator.Current)
             {
                 case BedrockTextDelta text when text.Text.Length > 0:
                     yield return new ChatResponseUpdate(ChatRole.Assistant, text.Text) { ModelId = call.ModelId };
@@ -162,11 +152,8 @@ public sealed class BedrockConverseChatClient : IChatClient
                     if (tools.TryGetValue(delta.Index, out var partial))
                         partial.Input.Append(delta.InputFragment);
                     break;
-                case BedrockToolStop stopEv when tools.TryGetValue(stopEv.Index, out var done):
-                    yield return new ChatResponseUpdate(
-                        ChatRole.Assistant,
-                        [new FunctionCallContent(done.Id, done.Name, ParseArguments(done.Input.ToString()))])
-                    { ModelId = call.ModelId };
+                case BedrockToolStop stopEv when tools.Remove(stopEv.Index, out var done):
+                    yield return ToolCallUpdate(done, call.ModelId);
                     break;
                 case BedrockMessageStop messageStop:
                     stop = messageStop.StopReason;
@@ -176,8 +163,11 @@ public sealed class BedrockConverseChatClient : IChatClient
                     outputTokens = usage.OutputTokens;
                     break;
             }
-            hasEvent = await enumerator.MoveNextAsync().ConfigureAwait(false);
         }
+
+        // A tool block with no contentBlockStop still surfaces; truncated arguments fail in ParseArguments.
+        foreach (var index in tools.Keys.Order().ToList())
+            yield return ToolCallUpdate(tools[index], call.ModelId);
 
         if (!streamed && stop is null)
             yield break;
@@ -194,6 +184,24 @@ public sealed class BedrockConverseChatClient : IChatClient
             ModelId = call.ModelId
         };
     }
+
+    private static async ValueTask<(bool HasEvent, BedrockConverseException? Blocked)> TryMoveNextAsync(IAsyncEnumerator<BedrockStreamEvent> enumerator)
+    {
+        try
+        {
+            return (await enumerator.MoveNextAsync().ConfigureAwait(false), null);
+        }
+        catch (BedrockConverseException ex) when (ex.ContentFiltered)
+        {
+            return (false, ex);
+        }
+    }
+
+    private static ChatResponseUpdate ToolCallUpdate((string Id, string Name, StringBuilder Input) tool, string modelId)
+        => new(ChatRole.Assistant, [new FunctionCallContent(tool.Id, tool.Name, ParseArguments(tool.Input.ToString()))])
+        {
+            ModelId = modelId
+        };
 
     public object? GetService(Type serviceType, object? serviceKey = null)
     {
@@ -308,7 +316,7 @@ public sealed class BedrockConverseChatClient : IChatClient
                     break;
                 case FunctionResultContent result:
                     var failed = result.Exception is not null;
-                    blocks.Add(new BedrockToolResultBlock(result.CallId, result.Result?.ToString() ?? result.Exception?.Message ?? "", failed));
+                    blocks.Add(new BedrockToolResultBlock(result.CallId, ToolResultText(result), failed));
                     break;
             }
         }
@@ -321,6 +329,17 @@ public sealed class BedrockConverseChatClient : IChatClient
         }
         return blocks;
     }
+
+    internal static string ToolResultText(FunctionResultContent result) => result.Result switch
+    {
+        null => result.Exception?.Message ?? "",
+        string text => text,
+        JsonElement { ValueKind: JsonValueKind.String } element => element.GetString() ?? "",
+        JsonElement element => element.GetRawText(),
+        var value => JsonSerializer.Serialize(value, CompactJson)
+    };
+
+    private static readonly JsonSerializerOptions CompactJson = new(AIJsonUtilities.DefaultOptions) { WriteIndented = false };
 
     private static string ReadText(ChatMessage message)
     {

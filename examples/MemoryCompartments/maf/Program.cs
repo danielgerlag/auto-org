@@ -1,11 +1,8 @@
 using AutoOrg.Core;
-using AutoOrg.Runtime.Foundry;
 using AutoOrg.Verify;
 using MemoryCompartments.Contracts;
 using AutoOrg.Runtime;
 using AutoOrg.Runtime.Maf;
-
-FoundryModelDriver.Register();
 
 var dir = File.Exists(Path.Combine(Directory.GetCurrentDirectory(), "memory-demo.aorg"))
     ? Directory.GetCurrentDirectory()
@@ -27,8 +24,8 @@ var bundle = OrgBundle.Build(spec, aorgSource, new ProofAttestation(
     ["SuspectedExploitAlwaysCheckedBySecurity"], "AutoOrg.Verify/1.0"));
 
 // 2. Load declarative `bindings/aorg.dev.toml` -> wires ALL 7 concrete memory backends automatically!
-var foundry = OrgRuntimeConfig.FromBindingsFile(Path.Combine(dir, "bindings", "aorg.dev.toml"), spec);
-var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, foundry, [], new AutoApproveHumanHandler());
+var config = OrgRuntimeConfig.FromBindingsFile(Path.Combine(dir, "bindings", "aorg.dev.toml"), spec);
+var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, config, [], new AutoApproveHumanHandler());
 
 Console.WriteLine($"Verified `{spec.Name}` ({proof.ExploredStates} states, {proof.ElapsedMs}ms)");
 Console.WriteLine("Concrete Memory Bindings Loaded:");

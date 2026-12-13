@@ -1,8 +1,8 @@
+using System.Reflection;
 using AutoOrg.Core;
 using AutoOrg.Runtime;
 using Microsoft.Agents.AI;
 using Microsoft.Extensions.AI;
-using AutoOrg.Runtime.Maf;
 
 namespace AutoOrg.Runtime.Maf;
 
@@ -51,8 +51,18 @@ public interface IOrgModelDriverFactory
     IOrgModelDriver Create(OrgRuntimeConfig config);
 }
 
+/// <summary>
+/// Marks a provider assembly's driver factories so hosts that never call <c>Register()</c> still find them.
+/// </summary>
+[AttributeUsage(AttributeTargets.Assembly, AllowMultiple = true)]
+public sealed class OrgModelDriverFactoryAttribute(Type factoryType) : Attribute
+{
+    public Type FactoryType { get; } = factoryType;
+}
+
 public static class OrgModelDriverRegistry
 {
+    private const string ProviderAssemblyPattern = "AutoOrg.Runtime.*.dll";
     private static readonly List<IOrgModelDriverFactory> Factories = [];
     private static readonly object Gate = new();
 
@@ -65,9 +75,40 @@ public static class OrgModelDriverRegistry
         }
     }
 
+    /// <summary>
+    /// Creates one driver per registered factory. When nothing is registered, factories are discovered from
+    /// provider assemblies next to the application that carry <see cref="OrgModelDriverFactoryAttribute"/>.
+    /// Explicit registration wins, so a Bedrock-only host that registers Bedrock alone never loads Foundry.
+    /// </summary>
     public static IReadOnlyList<IOrgModelDriver> CreateAll(OrgRuntimeConfig config)
     {
         lock (Gate)
+        {
+            if (Factories.Count == 0)
+                Factories.AddRange(Discover());
             return Factories.Select(f => f.Create(config)).ToArray();
+        }
+    }
+
+    private static IEnumerable<IOrgModelDriverFactory> Discover()
+    {
+        var assemblies = AppDomain.CurrentDomain.GetAssemblies().ToDictionary(a => a.GetName().Name ?? "", StringComparer.OrdinalIgnoreCase);
+        foreach (var path in Directory.EnumerateFiles(AppContext.BaseDirectory, ProviderAssemblyPattern))
+        {
+            var name = Path.GetFileNameWithoutExtension(path);
+            if (assemblies.ContainsKey(name)) continue;
+            try { assemblies[name] = Assembly.Load(new AssemblyName(name)); }
+            catch (Exception ex) when (ex is FileNotFoundException or FileLoadException or BadImageFormatException) { }
+        }
+
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var assembly in assemblies.Values)
+        {
+            foreach (var attribute in assembly.GetCustomAttributes<OrgModelDriverFactoryAttribute>())
+            {
+                if (Activator.CreateInstance(attribute.FactoryType) is IOrgModelDriverFactory factory && seen.Add(factory.Name))
+                    yield return factory;
+            }
+        }
     }
 }

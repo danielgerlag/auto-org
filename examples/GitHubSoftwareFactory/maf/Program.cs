@@ -1,13 +1,10 @@
 using System.Text.Json;
 using AutoOrg.Core;
 using AutoOrg.Runtime;
-using AutoOrg.Runtime.Foundry;
 using AutoOrg.Runtime.Maf;
 using AutoOrg.Verify;
 using GitHubSoftwareFactory;
 using GitHubSoftwareFactory.Contracts;
-
-FoundryModelDriver.Register();
 
 var dir = File.Exists(Path.Combine(Directory.GetCurrentDirectory(), "github-factory.aorg"))
     ? Directory.GetCurrentDirectory()
@@ -47,9 +44,9 @@ IOrgToolAdapter[] tools =
     TypedContractBridge.AdaptTool<IGitHubApiTool>(ghApi)
 ];
 
-var foundry = OrgRuntimeConfig.FromBindingsFile(bindingsFile, spec);
-await using var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, foundry, tools, new AutoApproveHumanHandler());
-Console.WriteLine($"Bindings: {Path.GetFileName(bindingsFile)} (builder-llm={foundry.ModelTiers["builder-llm"].Provider}/{foundry.ModelTiers["builder-llm"].Deployment})");
+var config = OrgRuntimeConfig.FromBindingsFile(bindingsFile, spec);
+await using var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, config, tools, new AutoApproveHumanHandler());
+Console.WriteLine($"Bindings: {Path.GetFileName(bindingsFile)} (builder-llm={config.ModelTiers["builder-llm"].Provider}/{config.ModelTiers["builder-llm"].Deployment})");
 
 // 3. Fetch real GitHub issues via `gh` CLI (either requested --issue numbers or all open issues)
 var issues = FetchGitHubIssues(repoSlug, issueNumbers);

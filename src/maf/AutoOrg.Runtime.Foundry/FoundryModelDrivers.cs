@@ -10,6 +10,9 @@ using OpenAI;
 using OpenAI.Responses;
 using System.ClientModel.Primitives;
 
+[assembly: OrgModelDriverFactory(typeof(AutoOrg.Runtime.Foundry.FoundryChatDriverFactory))]
+[assembly: OrgModelDriverFactory(typeof(AutoOrg.Runtime.Foundry.CopilotSdkDriverFactory))]
+
 namespace AutoOrg.Runtime.Foundry;
 
 public static class FoundryModelDriver
@@ -35,14 +38,13 @@ public sealed class CopilotSdkDriverFactory : IOrgModelDriverFactory
 
 public sealed class FoundryChatDriver : IOrgModelDriver
 {
-    private readonly OrgRuntimeConfig _config;
     private readonly FoundryJudgeDriver _judge;
-    private OpenAIClient? _client;
+    private readonly Lazy<OpenAIClient?> _client;
 
     public FoundryChatDriver(OrgRuntimeConfig config, TokenCredential? credential = null)
     {
-        _config = config;
         _judge = new FoundryJudgeDriver(config, credential);
+        _client = new Lazy<OpenAIClient?>(() => CreateClient(config, credential), LazyThreadSafetyMode.ExecutionAndPublication);
     }
 
     public string Name => "foundry";
@@ -62,7 +64,7 @@ public sealed class FoundryChatDriver : IOrgModelDriver
     public IChatClient? TryCreateChatClient(ModelTierBinding tier)
     {
         if (!IsFoundry(tier.Provider) || string.IsNullOrWhiteSpace(tier.Deployment)) return null;
-        var client = Client();
+        var client = _client.Value;
         return client is null ? null : client.GetChatClient(tier.Deployment).AsIChatClient();
     }
 
@@ -73,7 +75,7 @@ public sealed class FoundryChatDriver : IOrgModelDriver
 
     public async Task<PreparedModelAgent> PrepareAgentAsync(ModelAgentRequest request)
     {
-        var client = Client() ?? throw new InvalidOperationException(
+        var client = _client.Value ?? throw new InvalidOperationException(
             $"Model tier '{request.Agent.ModelTier}' uses provider 'foundry' but [foundry].endpoint is empty.");
         var deployment = request.Tier.Deployment;
         AIAgent agent;
@@ -103,30 +105,29 @@ public sealed class FoundryChatDriver : IOrgModelDriver
 
     public Func<string, string, float[]?>? TryCreateEmbedder()
     {
-        var client = Client();
+        var client = _client.Value;
         if (client is null) return null;
         return (deployment, text) => client.GetEmbeddingClient(deployment).GenerateEmbedding(text).Value.ToFloats().ToArray();
     }
 
     public ValueTask DisposeAsync()
     {
-        (_client as IDisposable)?.Dispose();
+        if (_client.IsValueCreated)
+            (_client.Value as IDisposable)?.Dispose();
         return ValueTask.CompletedTask;
     }
 
-    private OpenAIClient? Client()
+    private static OpenAIClient? CreateClient(OrgRuntimeConfig config, TokenCredential? credential)
     {
-        if (_client is not null) return _client;
-        var endpoint = _config.ProviderValue("foundry", "endpoint");
+        var endpoint = config.ProviderValue("foundry", "endpoint");
         if (string.IsNullOrWhiteSpace(endpoint)) return null;
-        var auth = new BearerTokenPolicy(new DefaultAzureCredential(), "https://cognitiveservices.azure.com/.default");
+        var auth = new BearerTokenPolicy(credential ?? new DefaultAzureCredential(), "https://cognitiveservices.azure.com/.default");
 #pragma warning disable OPENAI001
-        _client = new OpenAIClient(auth, new OpenAIClientOptions
+        return new OpenAIClient(auth, new OpenAIClientOptions
         {
             Endpoint = new Uri($"{endpoint.TrimEnd('/')}/openai/v1")
         });
 #pragma warning restore OPENAI001
-        return _client;
     }
 
     private static bool IsFoundry(string? provider)
