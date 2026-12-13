@@ -11,6 +11,77 @@ Because `auto-org` separates verified law (`.aorg` compiled to `OrgBundle`), env
 
 Reference templates and scripts live next to the Azure scale harness, under `infra/aws/ecs/` (ECS Fargate, an Application Load Balancer, and RDS PostgreSQL 16) and `infra/aws/ec2/` (one EC2 instance and Docker Compose).
 
+## Launch Stack
+
+Both templates can be created from the CloudFormation console. Publish them first with `scripts/publish-aws-templates.sh` (the keys are below). The buttons open the quick-create form in `us-west-2` with `stackName` filled in.
+
+**ECS Fargate, an ALB, and RDS PostgreSQL 16**
+
+[![Launch Stack](https://s3.amazonaws.com/cloudformation-examples/cloudformation-launch-stack.png)](https://console.aws.amazon.com/cloudformation/home?region=us-west-2#/stacks/quickcreate?templateURL=https%3A%2F%2Fauto-org-templates.s3.us-west-2.amazonaws.com%2Faws%2Fecs%2Flatest%2Faorg-ecs.yaml&stackName=auto-org)
+
+**One EC2 instance and Docker Compose**
+
+[![Launch Stack](https://s3.amazonaws.com/cloudformation-examples/cloudformation-launch-stack.png)](https://console.aws.amazon.com/cloudformation/home?region=us-west-2#/stacks/quickcreate?templateURL=https%3A%2F%2Fauto-org-templates.s3.us-west-2.amazonaws.com%2Faws%2Fec2%2Flatest%2Faorg-ec2.yaml&stackName=auto-org-ec2)
+
+The form is enough. No local image build.
+
+| Parameter | Default | What it does |
+| :--- | :--- | :--- |
+| `ImageUri` | `ghcr.io/danielgerlag/aorg-server:latest` | linux/amd64 server image. That GHCR package was not public on 2026-12-13 (anonymous token requests were denied, and Docker Hub has no `danielgerlag/aorg-server`). Publish that tag, or paste another URI, or the tasks fail to pull. |
+| `OrgSource` | `url` | Downloads `OrgSourceUrl`. `image` uses the spec baked into the image. `infra/aws/*/deploy.sh` passes `image`. |
+| `OrgSourceUrl` | Level 01 expense checker | HTTPS or `s3://` URL of a `.aorg` file or a `.orgir.json` bundle. For `s3://`, set `OrgBucketName` so the task or instance role can `s3:GetObject`. |
+| `OrgKind` | `aorg` | `orgir` loads a sealed bundle and sets `AORG_PROOF_POLICY=dev`, so a `dev_bfs` bundle is accepted. |
+| `ModelProvider` | `none` | `bedrock` writes `[bedrock]` bindings and attaches `bedrock:InvokeModel`. `foundry` writes `[foundry]` and injects `FOUNDRY_ENDPOINT` plus `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, and `AZURE_CLIENT_SECRET`. |
+| `AllowedCidr` | required | IPv4 CIDR that may open the ALB (port 80) or the EC2 port 8080. There is no `0.0.0.0/0` default. |
+| `AlbIdleTimeout` | `3600` | ECS only. Keeps a quiet `/api/stream` open. This template does not add an SSE heartbeat. |
+
+The sample is [`examples/learning-curve/01-hello-actor.aorg`](https://github.com/danielgerlag/auto-org/blob/main/examples/learning-curve/01-hello-actor.aorg). It does not call a model. Actor state is RDS PostgreSQL 16 on ECS, or Postgres 16 in Docker on EC2. There is no RDS Proxy. The generated database password excludes punctuation. The ALB target group checks `GET /healthz`. The chiseled image has no shell, so the task definition has no container health check. Fargate stays on `X86_64`. Anthropic models on Bedrock still need the account use-case form before they answer. `ModelProvider` is applied when `OrgSource=url`. The Bedrock driver itself is a separate change. This template only passes the settings and the IAM actions.
+
+On ECS, an Amazon Linux container downloads the org and writes `/config/aorg.toml`, then `aorg-server` starts with that volume mounted read-only. `AppUrl` is `http://<alb-dns>`. The admin API key is Secrets Manager `<stack>/admin-api-key`. That key authenticates admin reads such as `GET /v1/state`. It does not authenticate `POST /v1/ingress`, so `AllowedCidr` is required on both templates and the console form does not fill in `0.0.0.0/0`. `aorg deploy aws` uses the caller's public IPv4 `/32` when `--allowed-cidr` is omitted on create, and keeps the previous value on update. EC2 user data installs Docker and `cfn-init`. The shell trace is off. `.env` is created only when it is missing, mode 600, and a later stack update rewrites Compose through `cfn-hup` without resetting that file or the Postgres volume. CloudFormation finishes before user data does. The EC2 `AppUrl` output is `http://<public-ip>:8080`. A Foundry client secret on the EC2 path is written into `.env` when that file is first created. The ECS path stores it in Secrets Manager and does not put it in the task definition.
+
+`scripts/publish-aws-templates.sh` uploads the two templates with the AWS CLI. `BUCKET` defaults to `auto-org-templates`, `PREFIX` to `aws`, and the region to `AWS_REGION` or `us-west-2`. A `VERSION` value, or an exact git tag on HEAD, also writes versioned keys.
+
+```bash
+AWS_REGION=us-west-2 scripts/publish-aws-templates.sh
+```
+
+| Local file | S3 key |
+| :--- | :--- |
+| `infra/aws/ecs/aorg-ecs.yaml` | `aws/ecs/latest/aorg-ecs.yaml` |
+| `infra/aws/ec2/aorg-ec2.yaml` | `aws/ec2/latest/aorg-ec2.yaml` |
+
+The bucket policy has to allow public reads, and Block Public Access has to allow that policy. CloudFormation fetches the template URL. This script does not publish the container image.
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "PublicReadTemplates",
+      "Effect": "Allow",
+      "Principal": "*",
+      "Action": "s3:GetObject",
+      "Resource": "arn:aws:s3:::auto-org-templates/aws/*"
+    }
+  ]
+}
+```
+
+`.github/workflows/publish-aws-templates.yml` runs that script on a GitHub release. It assumes `secrets.AWS_ROLE_ARN` with OIDC. When the secret is empty, the job logs that and exits successfully.
+
+## Deploy with the CLI
+
+`aorg deploy aws` creates or updates the ECS stack from the same template, embedded in the `aorg` binary. Pass `--template` with a path or with the published URL to use a different copy. The CLI is C# and calls the AWS SDK for .NET (`CloudFormation`, `S3`, `Secrets Manager`, and `STS`). That is the standard credential chain, including `--profile` and `--region`, and it does not shell out to the `aws` CLI.
+
+```bash
+aorg deploy aws --region us-west-2 --dry-run
+aorg deploy aws examples/learning-curve/01-hello-actor.aorg --region us-west-2
+aorg deploy aws path/to/org.orgir.json --model-provider bedrock --model-id us.amazon.nova-lite-v1:0 --region us-west-2
+aorg undeploy aws --region us-west-2
+```
+
+`--dry-run` prints the parameters and the change set, then deletes the change set. It does not upload a bundle or execute the change set. `--allowed-cidr` sets `AllowedCidr`. When it is omitted on create, the CLI uses the address from `https://checkip.amazonaws.com` with a `/32` prefix. `POST /v1/ingress` is not covered by `admin_api_key`. A `.aorg` argument is verified with `aorg build` and uploaded to `s3://auto-org-deploy-<account>-<region>/<stack>/org.orgir.json`. A `.orgir.json` argument is uploaded as-is. With no path, the stack uses the sample URL. `--destroy` and `aorg undeploy aws` delete the stack and force-delete `<stack>/db`, `<stack>/admin-api-key`, `<stack>/cluster-secret`, and `<stack>/azure-client-secret`. Foundry values can be flags or `FOUNDRY_ENDPOINT`, `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, and `AZURE_CLIENT_SECRET`. The command was not run against a live account.
+
 ---
 
 ## 1. AWS reference architecture
@@ -126,7 +197,7 @@ ALB idle timeout was 60 s and later 3600 s. Both are far above these turn latenc
 
 ## 4. Option A: ECS Fargate, an ALB, and RDS PostgreSQL
 
-> **Prerequisites.** AWS CLI credentials that can create the stack, Docker, and the two images in ECR. `infra/aws/ecs/deploy.sh` creates billable resources (Fargate, an ALB, RDS, three secrets, and a public IPv4 per task). A NAT Gateway is created only if you pass `PrivateTasksWithNat=true`, which was not deployed. The checked create took **643 seconds**, mostly RDS.
+> **Prerequisites.** AWS CLI credentials that can create the stack, Docker, and the two images in ECR. The console [Launch Stack](#launch-stack) path and `aorg deploy aws` do not use this build. They pull `ImageUri` and download the org. `infra/aws/ecs/deploy.sh` creates billable resources (Fargate, an ALB, RDS, three secrets, and a public IPv4 per task) and passes `OrgSource=image`, so the image must contain `SpecPath` and `BindingsPath`. A NAT Gateway is created only if you pass `PrivateTasksWithNat=true`, which was not deployed. The checked create took **643 seconds**, mostly RDS.
 
 ### Image
 
@@ -161,7 +232,7 @@ The stack creates:
 - The three generated secrets, RDS PostgreSQL 16 (`db.t4g.micro`, 20 GB gp3, not public, deletion protection off), and a log group kept for 7 days. The template encrypts the RDS volume with the default AWS-managed key. The run did not record a separate encryption check
 - A Cloud Map private namespace `aorg.local` with `aorg` and `tool-sink` multivalue A records (TTL 10)
 - An internet-facing ALB, an IP-mode target group on port 8080 with `GET /healthz` (10 second interval, 2 healthy / 3 unhealthy, 30 second deregistration delay), and an HTTP listener
-- Fargate services `tool-sink` (0.25 vCPU, 0.5 GB) and `aorg-server` (0.5 vCPU, 1 GB, `X86_64`, circuit breaker with rollback, 120 second health-check grace)
+- Fargate services `tool-sink` (0.25 vCPU, 0.5 GB) and `aorg-server` (0.5 vCPU, 1 GB, `X86_64`, circuit breaker with rollback, 300 second health-check grace so a cold public-image pull can pass `/healthz`)
 
 There is no container `healthCheck` and ECS Exec is left off. Both need a shell, and the chiseled image does not have one. The ALB target-group check on `/healthz` is the health check the run used. Both targets were healthy when the stack reached `CREATE_COMPLETE`.
 
@@ -253,7 +324,7 @@ The table is hosting behavior. [Known issues](#known-issues) is current `main` b
 True on current `main`, and what the 2026-12-13 run measured. A separate change is fixing these in the server. Delete this subsection when that change is merged.
 
 - **ECS advertised address.** With `POD_IP` unset, `/healthz` and ingress reported `podIp` and `ingressPod` as `127.0.0.1`. `podName` fell back to the task hostname (`ip-10-40-…`). ECS has no downward API. `OrgClusterRouter` uses `PodIp` as its ring id, so `AORG_CLUSTER=rendezvous` would add a phantom `127.0.0.1` member. The checked run used `AORG_CLUSTER=none`. The server change reads the task address from `ECS_CONTAINER_METADATA_URI_V4` (`Networks[0].IPv4Addresses[0]`), or the first non-loopback IPv4.
-- **`/api/stream` has no heartbeat.** The server wrote a 99-byte `connected` event and then nothing. The ALB's default 60 second idle timeout closed the stream (`curl` exit 18). With `idle_timeout.timeout_seconds` of 3600, the same idle stream stayed open for a 100 second client window (`curl` exit 28). Pass `AlbIdleTimeout=3600` until the server sends an SSE comment on a timer. The template default is still 60, which is what the first check measured.
+- **`/api/stream` has no heartbeat.** The server wrote a 99-byte `connected` event and then nothing. The ALB's default 60 second idle timeout closed the stream (`curl` exit 18). With `idle_timeout.timeout_seconds` of 3600, the same idle stream stayed open for a 100 second client window (`curl` exit 28). The template default is now 3600, because this branch does not add an SSE heartbeat. The first check measured 60.
 - **No `aorg-server --healthcheck`.** The chiseled image has no shell, so an ECS or Docker `CMD-SHELL` check cannot run. The ALB check on `GET /healthz` is what the run used. The server change is a `--healthcheck` that GETs `http://127.0.0.1:$PORT/healthz` and exits with that status.
 - **Postgres password is one connection-string field.** Bindings assemble a single Npgsql string, so `;`, `'`, and `=` in the password break it. RDS managed master-password rotation (about every 7 days) leaves running tasks on the previous password until they are replaced. The template generates the password with `ExcludePunctuation: true` and does not set `ManageMasterUserPassword`. The server change is separate host, user, password, and TLS settings, and picking up a rotated secret without relying on those constraints.
 - **`/v1/approvals/pending` was empty while orders were parked.** The endpoint returned `[]` for order-mesh orders over $500 and for the Level 04 receipt at `pending_usd: 412`. `ApprovalGranted` on `/v1/ingress` is rejected ("use the signed approvals endpoint"), so `verify_ecs.py` does not approve those orders, and `infra/scale-test/server/aca/verify_server_aca.py` still posts `ApprovalGranted` to ingress. The AWS run did not call `POST /v1/approvals/{id}/decide`.

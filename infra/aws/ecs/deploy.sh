@@ -52,6 +52,7 @@ aws_cli cloudformation deploy \
   --parameter-overrides \
     "ImageUri=${REG}/${SERVER_REPO}:${IMAGE_TAG}" \
     "ToolSinkImageUri=${REG}/${SINK_REPO}:${IMAGE_TAG}" \
+    "OrgSource=image" \
     "ProjectTag=${PROJECT_TAG}" \
     "${EXTRA[@]}" \
     "$@"

@@ -1,17 +1,71 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Description: >
   aorg-server on ECS Fargate behind an internet-facing ALB, with RDS PostgreSQL 16.
-  Creates billable resources. The 2026-12-13 us-west-2 run used public subnets,
-  AORG_CLUSTER=none, and HTTP on port 80.
+  Creates billable resources. Console launch needs no local build: OrgSource=url downloads
+  the org, and ImageUri defaults to the public GHCR image. There is no RDS Proxy.
+  The 2026-12-13 us-west-2 run used public subnets, AORG_CLUSTER=none, and HTTP on port 80.
 
 # Checked VPC layout: 10.40.0.0/16, public 10.40.0.0/24 and 10.40.1.0/24,
 # private 10.40.10.0/24 and 10.40.11.0/24. Change the four subnet CIDRs together
 # with the VPC CIDR if you peer this VPC. Peering was not tested.
 
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label:
+          default: Application
+        Parameters:
+          - ImageUri
+          - OrgSource
+          - OrgSourceUrl
+          - OrgKind
+          - OrgBucketName
+          - ModelProvider
+          - ModelId
+          - FoundryEndpoint
+          - AzureTenantId
+          - AzureClientId
+          - AzureClientSecret
+          - ToolSinkImageUri
+          - SpecPath
+          - BindingsPath
+          - EnableBedrock
+      - Label:
+          default: Network, database, and size
+        Parameters:
+          - DesiredCount
+          - AllowedCidr
+          - AlbIdleTimeout
+          - CpuArchitecture
+          - ClusterMode
+          - EnableAdminPort
+          - PrivateTasksWithNat
+          - DbInstanceClass
+          - DbName
+          - DbMasterUsername
+          - DbDeletionProtection
+          - NamespaceName
+          - ProjectTag
+    ParameterLabels:
+      ImageUri:
+        default: aorg-server image
+      OrgSourceUrl:
+        default: Org URL (.aorg or .orgir.json)
+      ModelProvider:
+        default: Model provider
+      AzureClientSecret:
+        default: Azure client secret
+      AlbIdleTimeout:
+        default: ALB idle timeout (seconds)
+
 Parameters:
   ImageUri:
     Type: String
-    Description: ECR image URI for aorg-server, including the tag. The image must contain SpecPath and BindingsPath.
+    Default: ghcr.io/danielgerlag/aorg-server:latest
+    Description: >
+      aorg-server image, including the tag. linux/amd64 when CpuArchitecture is X86_64.
+      The default ghcr.io/danielgerlag/aorg-server:latest was not a public package on 2026-12-13.
+      OrgSource=url does not need a spec baked into the image. OrgSource=image does (SpecPath and BindingsPath).
   ToolSinkImageUri:
     Type: String
     Default: ''
@@ -30,10 +84,12 @@ Parameters:
       authenticate POST /v1/ingress. The checked run passed 0.0.0.0/0.
   AlbIdleTimeout:
     Type: Number
-    Default: 60
+    Default: 3600
     MinValue: 1
     MaxValue: 4000
-    Description: ALB idle timeout in seconds. 60 cuts a quiet /api/stream. The SSE check used 3600.
+    Description: >
+      ALB idle timeout in seconds. 3600 keeps a quiet /api/stream open. The first check measured
+      the AWS default of 60, which cut the stream. This template does not add an SSE heartbeat.
   ClusterMode:
     Type: String
     Default: none
@@ -100,6 +156,72 @@ Parameters:
     Default: 'false'
     AllowedValues: ['true', 'false']
     Description: RDS deletion protection. The checked stack used false and deleted the database with the stack.
+  OrgSource:
+    Type: String
+    Default: url
+    AllowedValues: [url, image]
+    Description: >
+      url downloads OrgSourceUrl onto a shared volume before aorg-server starts. image uses SpecPath
+      and BindingsPath baked into ImageUri and does not start that downloader. deploy.sh passes image.
+  OrgSourceUrl:
+    Type: String
+    Default: https://raw.githubusercontent.com/danielgerlag/auto-org/main/examples/learning-curve/01-hello-actor.aorg
+    Description: >
+      HTTPS or s3:// URL of a .aorg source file or a .orgir.json bundle. Used when OrgSource=url.
+      The default is the zero-LLM Level 01 expense checker. Set OrgKind=orgir for a bundle.
+      For s3://, set OrgBucketName so the task role can read the object. Console values are limited to 4096 characters.
+  OrgKind:
+    Type: String
+    Default: aorg
+    AllowedValues: [aorg, orgir]
+    Description: >
+      aorg compiles the downloaded source on boot (dev BFS). orgir loads a sealed bundle and sets
+      AORG_PROOF_POLICY=dev so a dev_bfs bundle is accepted. Ignored when OrgSource=image.
+  OrgBucketName:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$'
+    Description: >
+      Bucket the task may s3:GetObject from, when OrgSourceUrl is s3://. Leave empty for an HTTPS URL.
+  ModelProvider:
+    Type: String
+    Default: none
+    AllowedValues: [none, bedrock, foundry]
+    Description: >
+      none does not call a model (the sample org). bedrock writes [bedrock] bindings and attaches
+      bedrock:InvokeModel to the task role. Anthropic models also need the one-time Bedrock use-case form.
+      foundry writes [foundry] bindings and injects FOUNDRY_ENDPOINT plus optional Azure service-principal
+      variables for DefaultAzureCredential. The Bedrock driver is a separate change; this template only
+      passes the settings. Ignored when OrgSource=image, which uses the bindings file in the image.
+  ModelId:
+    Type: String
+    Default: ''
+    AllowedPattern: '^[A-Za-z0-9._:/-]*$'
+    Description: >
+      Model or deployment id. Empty uses us.amazon.nova-lite-v1:0 for bedrock and gpt-5.4-mini for foundry.
+      Ignored when ModelProvider=none.
+  FoundryEndpoint:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^https://.+'
+    Description: Foundry resource endpoint. Set this when ModelProvider=foundry.
+  AzureTenantId:
+    Type: String
+    Default: ''
+    AllowedPattern: '^[A-Za-z0-9-]*$'
+    Description: AZURE_TENANT_ID for DefaultAzureCredential when ModelProvider=foundry. Not a secret.
+  AzureClientId:
+    Type: String
+    Default: ''
+    AllowedPattern: '^[A-Za-z0-9-]*$'
+    Description: AZURE_CLIENT_ID for DefaultAzureCredential when ModelProvider=foundry. Not a secret.
+  AzureClientSecret:
+    Type: String
+    NoEcho: true
+    Default: ''
+    Description: >
+      AZURE_CLIENT_SECRET. Stored in Secrets Manager as <stack>/azure-client-secret and injected into the
+      task. Leave empty to skip that secret. Not written into the task definition.
 
 Conditions:
   AdminPort: !Equals [!Ref EnableAdminPort, 'true']
@@ -108,8 +230,23 @@ Conditions:
   HasSink: !Not [!Equals [!Ref ToolSinkImageUri, '']]
   SinkPublic: !And [!Condition HasSink, !Condition NoNat]
   SinkPrivate: !And [!Condition HasSink, !Condition UseNat]
-  UseBedrock: !Equals [!Ref EnableBedrock, 'true']
+  UseBedrock: !Or
+    - !Equals [!Ref EnableBedrock, 'true']
+    - !Equals [!Ref ModelProvider, bedrock]
   ProtectDb: !Equals [!Ref DbDeletionProtection, 'true']
+  UseImageOrg: !Equals [!Ref OrgSource, image]
+  UseLaunchOrg: !Not [!Condition UseImageOrg]
+  UseBundle: !And
+    - !Condition UseLaunchOrg
+    - !Equals [!Ref OrgKind, orgir]
+  HasOrgBucket: !Not [!Equals [!Ref OrgBucketName, '']]
+  NeedTaskRole: !Or
+    - !Condition UseBedrock
+    - !Condition HasOrgBucket
+  FoundryProvider: !Equals [!Ref ModelProvider, foundry]
+  InjectAzureSecret: !And
+    - !Condition FoundryProvider
+    - !Not [!Equals [!Ref AzureClientSecret, '']]
 
 Resources:
   Vpc:
@@ -336,6 +473,16 @@ Resources:
       Tags:
         - Key: project
           Value: !Ref ProjectTag
+  AzureClientSecretResource:
+    Type: AWS::SecretsManager::Secret
+    Condition: InjectAzureSecret
+    Properties:
+      Name: !Sub '${AWS::StackName}/azure-client-secret'
+      Description: AZURE_CLIENT_SECRET for DefaultAzureCredential. Not injected when ModelProvider is not foundry.
+      SecretString: !Ref AzureClientSecret
+      Tags:
+        - Key: project
+          Value: !Ref ProjectTag
   DbSubnets:
     Type: AWS::RDS::DBSubnetGroup
     Properties:
@@ -403,12 +550,13 @@ Resources:
                   - !Ref DbSecret
                   - !Ref AdminKeySecret
                   - !Ref ClusterSecret
+                  - !If [InjectAzureSecret, !Ref AzureClientSecretResource, !Ref AWS::NoValue]
       Tags:
         - Key: project
           Value: !Ref ProjectTag
   TaskRole:
     Type: AWS::IAM::Role
-    Condition: UseBedrock
+    Condition: NeedTaskRole
     Properties:
       AssumeRolePolicyDocument:
         Version: '2012-10-17'
@@ -418,20 +566,34 @@ Resources:
               Service: ecs-tasks.amazonaws.com
             Action: sts:AssumeRole
       Policies:
-        - PolicyName: bedrock-invoke
-          PolicyDocument:
-            Version: '2012-10-17'
-            Statement:
-              - Sid: BedrockConverse
-                Effect: Allow
-                Action:
-                  - bedrock:InvokeModel
-                  - bedrock:InvokeModelWithResponseStream
-                Resource:
-                  # Region is * because a cross-region inference profile can call foundation models in other regions.
-                  - arn:aws:bedrock:*::foundation-model/*
-                  - !Sub 'arn:aws:bedrock:*:${AWS::AccountId}:inference-profile/*'
-                  - !Sub 'arn:aws:bedrock:*:${AWS::AccountId}:application-inference-profile/*'
+        - !If
+          - UseBedrock
+          - PolicyName: bedrock-invoke
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Sid: BedrockConverse
+                  Effect: Allow
+                  Action:
+                    - bedrock:InvokeModel
+                    - bedrock:InvokeModelWithResponseStream
+                  Resource:
+                    # Region is * because a cross-region inference profile can call foundation models in other regions.
+                    - arn:aws:bedrock:*::foundation-model/*
+                    - !Sub 'arn:aws:bedrock:*:${AWS::AccountId}:inference-profile/*'
+                    - !Sub 'arn:aws:bedrock:*:${AWS::AccountId}:application-inference-profile/*'
+          - !Ref AWS::NoValue
+        - !If
+          - HasOrgBucket
+          - PolicyName: read-org-bucket
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Sid: ReadOrgBundle
+                  Effect: Allow
+                  Action: s3:GetObject
+                  Resource: !Sub 'arn:aws:s3:::${OrgBucketName}/*'
+          - !Ref AWS::NoValue
       Tags:
         - Key: project
           Value: !Ref ProjectTag
@@ -611,6 +773,7 @@ Resources:
           Value: !Ref ProjectTag
   AorgTask:
     Type: AWS::ECS::TaskDefinition
+    Condition: UseImageOrg
     Properties:
       Family: !Sub '${AWS::StackName}-aorg-server'
       RequiresCompatibilities: [FARGATE]
@@ -673,6 +836,202 @@ Resources:
       Tags:
         - Key: project
           Value: !Ref ProjectTag
+  AorgLaunchTask:
+    Type: AWS::ECS::TaskDefinition
+    Condition: UseLaunchOrg
+    Properties:
+      Family: !Sub '${AWS::StackName}-aorg-server'
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: '512'
+      Memory: '1024'
+      RuntimePlatform:
+        CpuArchitecture: !Ref CpuArchitecture
+        OperatingSystemFamily: LINUX
+      ExecutionRoleArn: !GetAtt ExecRole.Arn
+      TaskRoleArn: !If [NeedTaskRole, !GetAtt TaskRole.Arn, !Ref AWS::NoValue]
+      Volumes:
+        - Name: config
+      ContainerDefinitions:
+        - Name: bootstrap
+          Image: public.ecr.aws/amazonlinux/amazonlinux:2023
+          Essential: false
+          EntryPoint:
+            - /bin/bash
+            - -c
+          Command:
+            - !Sub |
+                set -eu
+                # stack ${AWS::StackName}
+                mkdir -p /config
+                if [ "$ORG_KIND" = "orgir" ]; then
+                  dest=/config/org.orgir.json
+                else
+                  dest=/config/org.aorg
+                fi
+                if [ -z "$ORG_SOURCE_URL" ]; then
+                  echo "OrgSourceUrl is empty." >&2
+                  exit 1
+                fi
+                case "$ORG_SOURCE_URL" in
+                  s3://*)
+                    if ! command -v aws >/dev/null 2>&1; then
+                      dnf install -y awscli
+                    fi
+                    aws s3 cp "$ORG_SOURCE_URL" "$dest"
+                    ;;
+                  *)
+                    if ! command -v curl >/dev/null 2>&1; then
+                      dnf install -y curl
+                    fi
+                    curl -fsSL "$ORG_SOURCE_URL" -o "$dest"
+                    ;;
+                esac
+                test -s "$dest"
+                {
+                  printf '%s\n' '[actors]'
+                  printf '%s\n' 'backend = "postgres"'
+                  printf '%s\n' 'connection_string = "Host=${!PG_HOST};Port=5432;Database=${!PG_DATABASE};Username=${!PG_USER};Password=${!PG_PASSWORD};SSL Mode=Require;Trust Server Certificate=true"'
+                  printf '%s\n' ''
+                  printf '%s\n' '[server]'
+                  printf '%s\n' 'admin_api_key = "${!ADMIN_API_KEY}"'
+                  printf '%s\n' 'approval_mode = "deferred"'
+                } > /config/aorg.toml
+                if [ "$MODEL_PROVIDER" = "bedrock" ]; then
+                  id="$MODEL_ID"
+                  if [ -z "$id" ]; then id="us.amazon.nova-lite-v1:0"; fi
+                  {
+                    printf '%s\n' ''
+                    printf '%s\n' '[bedrock]'
+                    printf '%s\n' 'region = "${!AWS_REGION}"'
+                    printf '%s\n' ''
+                    printf '%s\n' '[models.tiers."default-llm"]'
+                    printf '%s\n' 'provider = "bedrock"'
+                    printf '%s\n' 'protocol = "converse"'
+                    printf 'deployment = "%s"\n' "$id"
+                  } >> /config/aorg.toml
+                elif [ "$MODEL_PROVIDER" = "foundry" ]; then
+                  id="$MODEL_ID"
+                  if [ -z "$id" ]; then id="gpt-5.4-mini"; fi
+                  {
+                    printf '%s\n' ''
+                    printf '%s\n' '[foundry]'
+                    printf '%s\n' 'endpoint = "${!FOUNDRY_ENDPOINT}"'
+                    printf '%s\n' ''
+                    printf '%s\n' '[models.tiers."default-llm"]'
+                    printf '%s\n' 'provider = "foundry"'
+                    printf '%s\n' 'protocol = "chat_completions"'
+                    printf 'deployment = "%s"\n' "$id"
+                  } >> /config/aorg.toml
+                fi
+                chmod 644 /config/aorg.toml "$dest"
+          Environment:
+            - Name: ORG_SOURCE_URL
+              Value: !Ref OrgSourceUrl
+            - Name: ORG_KIND
+              Value: !Ref OrgKind
+            - Name: MODEL_PROVIDER
+              Value: !Ref ModelProvider
+            - Name: MODEL_ID
+              Value: !Ref ModelId
+            - Name: AWS_REGION
+              Value: !Ref AWS::Region
+            - Name: AWS_DEFAULT_REGION
+              Value: !Ref AWS::Region
+          MountPoints:
+            - SourceVolume: config
+              ContainerPath: /config
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref LogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: bootstrap
+        - Name: aorg-server
+          Image: !Ref ImageUri
+          Essential: true
+          DependsOn:
+            - ContainerName: bootstrap
+              Condition: SUCCESS
+          PortMappings:
+            - ContainerPort: 8080
+            - ContainerPort: 8081
+          StopTimeout: 30
+          MountPoints:
+            - SourceVolume: config
+              ContainerPath: /config
+              ReadOnly: true
+          Environment:
+            - Name: AORG_MODE
+              Value: appliance
+            - Name: AORG_SPEC
+              Value: !If [UseBundle, '', '/config/org.aorg']
+            - Name: AORG_BUNDLE
+              Value: !If [UseBundle, '/config/org.orgir.json', '']
+            - Name: AORG_BINDINGS
+              Value: /config/aorg.toml
+            - Name: AORG_PROOF_POLICY
+              Value: !If [UseBundle, dev, '']
+            - Name: AORG_MOCK_TOOLS
+              Value: 'true'
+            - Name: AORG_CLUSTER
+              Value: !Ref ClusterMode
+            - Name: AORG_APPROVALS
+              Value: deferred
+            - Name: AORG_UI
+              Value: 'true'
+            - Name: AORG_ADMIN_PORT
+              Value: !If [AdminPort, '8081', '']
+            - Name: AWS_REGION
+              Value: !Ref AWS::Region
+            - Name: AWS_DEFAULT_REGION
+              Value: !Ref AWS::Region
+            - Name: CLUSTER_HEADLESS_HOST
+              Value: !Sub 'aorg.${NamespaceName}'
+            - Name: PG_HOST
+              Value: !GetAtt Db.Endpoint.Address
+            - Name: PG_DATABASE
+              Value: !Ref DbName
+            - Name: PG_USER
+              Value: !Ref DbMasterUsername
+            - Name: TOOL_SINK_URL
+              Value: !Sub 'http://tool-sink.${NamespaceName}:9000'
+            - !If
+              - FoundryProvider
+              - Name: FOUNDRY_ENDPOINT
+                Value: !Ref FoundryEndpoint
+              - !Ref AWS::NoValue
+            - !If
+              - FoundryProvider
+              - Name: AZURE_TENANT_ID
+                Value: !Ref AzureTenantId
+              - !Ref AWS::NoValue
+            - !If
+              - FoundryProvider
+              - Name: AZURE_CLIENT_ID
+                Value: !Ref AzureClientId
+              - !Ref AWS::NoValue
+          Secrets:
+            - Name: PG_PASSWORD
+              ValueFrom: !Sub '${DbSecret}:password::'
+            - Name: ADMIN_API_KEY
+              ValueFrom: !Ref AdminKeySecret
+            - Name: AORG_CLUSTER_SECRET
+              ValueFrom: !Ref ClusterSecret
+            - !If
+              - InjectAzureSecret
+              - Name: AZURE_CLIENT_SECRET
+                ValueFrom: !Ref AzureClientSecretResource
+              - !Ref AWS::NoValue
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref LogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: aorg
+      Tags:
+        - Key: project
+          Value: !Ref ProjectTag
   AorgServicePublic:
     Type: AWS::ECS::Service
     Condition: NoNat
@@ -684,8 +1043,8 @@ Resources:
       Cluster: !Ref Cluster
       LaunchType: FARGATE
       DesiredCount: !Ref DesiredCount
-      TaskDefinition: !Ref AorgTask
-      HealthCheckGracePeriodSeconds: 120
+      TaskDefinition: !If [UseImageOrg, !Ref AorgTask, !Ref AorgLaunchTask]
+      HealthCheckGracePeriodSeconds: 300
       DeploymentConfiguration:
         MinimumHealthyPercent: 100
         MaximumPercent: 200
@@ -721,8 +1080,8 @@ Resources:
       Cluster: !Ref Cluster
       LaunchType: FARGATE
       DesiredCount: !Ref DesiredCount
-      TaskDefinition: !Ref AorgTask
-      HealthCheckGracePeriodSeconds: 120
+      TaskDefinition: !If [UseImageOrg, !Ref AorgTask, !Ref AorgLaunchTask]
+      HealthCheckGracePeriodSeconds: 300
       DeploymentConfiguration:
         MinimumHealthyPercent: 100
         MaximumPercent: 200
@@ -749,8 +1108,11 @@ Resources:
           Value: !Ref ProjectTag
 
 Outputs:
+  AppUrl:
+    Description: Application URL. HTTP on port 80. /healthz is the ALB health check.
+    Value: !Sub 'http://${Alb.DNSName}'
   AlbUrl:
-    Description: ALB URL. The checked listener is HTTP on port 80.
+    Description: ALB URL. Same value as AppUrl. The checked listener is HTTP on port 80.
     Value: !Sub 'http://${Alb.DNSName}'
   ClusterName:
     Description: ECS cluster name.
@@ -777,9 +1139,9 @@ Outputs:
     Description: Public subnet ids.
     Value: !Join [',', [!Ref PublicA, !Ref PublicB]]
   ExecRoleArn:
-    Description: ECS execution role. It pulls the image and reads the three secrets.
+    Description: ECS execution role. It pulls the image and reads the generated secrets.
     Value: !GetAtt ExecRole.Arn
   TaskRoleArn:
-    Condition: UseBedrock
-    Description: ECS task role allowed to call Bedrock.
+    Condition: NeedTaskRole
+    Description: ECS task role. Bedrock actions when ModelProvider=bedrock or EnableBedrock=true. s3:GetObject when OrgBucketName is set.
     Value: !GetAtt TaskRole.Arn

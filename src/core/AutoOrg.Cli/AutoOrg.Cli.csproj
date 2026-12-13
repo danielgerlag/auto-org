@@ -7,6 +7,20 @@
     <ProjectReference Include="..\AutoOrg.Visualizer\AutoOrg.Visualizer.csproj" />
   </ItemGroup>
 
+  <!-- Publish dates are on or before 2026-12-04. Do not bump to a NuGet version newer than 7 days. -->
+  <ItemGroup>
+    <PackageReference Include="AWSSDK.Core" Version="4.1.1.3" />
+    <PackageReference Include="AWSSDK.Extensions.Numerics" Version="4.1.0" />
+    <PackageReference Include="AWSSDK.CloudFormation" Version="4.1.4.1" />
+    <PackageReference Include="AWSSDK.S3" Version="4.1.4" />
+    <PackageReference Include="AWSSDK.SecretsManager" Version="4.1.1.3" />
+    <PackageReference Include="AWSSDK.SecurityToken" Version="4.1.2" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="..\..\..\infra\aws\ecs\aorg-ecs.yaml" LogicalName="aorg-ecs.yaml" />
+  </ItemGroup>
+
   <PropertyGroup>
     <OutputType>Exe</OutputType>
     <AssemblyName>aorg</AssemblyName>

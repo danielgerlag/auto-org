@@ -1,0 +1,361 @@
+using AutoOrg.Cli;
+
+namespace AutoOrg.Tests;
+
+public class AwsDeployCommandTests
+{
+    private const string TinyTemplate = """
+        AWSTemplateFormatVersion: '2010-09-09'
+        Parameters:
+          ImageUri:
+            Type: String
+          OrgSource:
+            Type: String
+          OrgSourceUrl:
+            Type: String
+          OrgKind:
+            Type: String
+          OrgBucketName:
+            Type: String
+          ModelProvider:
+            Type: String
+          ModelId:
+            Type: String
+          FoundryEndpoint:
+            Type: String
+          AzureTenantId:
+            Type: String
+          AzureClientId:
+            Type: String
+          AzureClientSecret:
+            Type: String
+          AllowedCidr:
+            Type: String
+          DesiredCount:
+            Type: Number
+          DbInstanceClass:
+            Type: String
+            Default: db.t4g.micro
+        Conditions:
+          UseImageOrg: !Equals [!Ref OrgSource, image]
+        Resources:
+          Placeholder:
+            Type: AWS::CloudFormation::WaitConditionHandle
+        """;
+
+    [Fact]
+    public void Parse_DryRun_ReadsFlags()
+    {
+        var parsed = AwsDeploy.Parse(
+            ["aws", "org.aorg", "--dry-run", "--region", "us-west-2", "--profile", "dev", "--stack", "auto-org", "--model-provider", "Bedrock", "--desired-count", "2"],
+            forceDestroy: false);
+
+        var ok = Assert.IsType<AwsDeployParseResult.Ok>(parsed);
+        Assert.True(ok.Options.DryRun);
+        Assert.False(ok.Options.Destroy);
+        Assert.Equal("us-west-2", ok.Options.Region);
+        Assert.Equal("dev", ok.Options.Profile);
+        Assert.Equal("bedrock", ok.Options.ModelProvider);
+        Assert.Equal(2, ok.Options.DesiredCount);
+        Assert.Null(ok.Options.AllowedCidr);
+        Assert.Equal("org.aorg", ok.Options.OrgPath);
+    }
+
+    [Fact]
+    public void Parse_DestroyAndUndeploy_DoNotTakeAnOrgPath()
+    {
+        var deploy = AwsDeploy.Parse(["aws", "--destroy", "--stack", "auto-org"], forceDestroy: false);
+        Assert.True(Assert.IsType<AwsDeployParseResult.Ok>(deploy).Options.Destroy);
+
+        var undeploy = AwsDeploy.Parse(["aws", "--region", "eu-west-1"], forceDestroy: true);
+        var ok = Assert.IsType<AwsDeployParseResult.Ok>(undeploy);
+        Assert.True(ok.Options.Destroy);
+        Assert.Equal("eu-west-1", ok.Options.Region);
+
+        var rejected = AwsDeploy.Parse(["aws", "--destroy", "org.aorg"], forceDestroy: false);
+        Assert.IsType<AwsDeployParseResult.Error>(rejected);
+    }
+
+    [Fact]
+    public void Parse_RejectsUnknownProvider()
+    {
+        var parsed = AwsDeploy.Parse(["aws", "--model-provider", "openai"], forceDestroy: false);
+        var error = Assert.IsType<AwsDeployParseResult.Error>(parsed);
+        Assert.Contains("model-provider", error.Message);
+    }
+
+    [Fact]
+    public void Parse_AllowedCidr_RejectsAHostWithoutAPrefix()
+    {
+        var parsed = AwsDeploy.Parse(["aws", "--allowed-cidr", "203.0.113.4"], forceDestroy: false);
+        Assert.IsType<AwsDeployParseResult.Error>(parsed);
+        Assert.Equal("203.0.113.4/32", Assert.IsType<AwsDeployParseResult.Ok>(
+            AwsDeploy.Parse(["aws", "--allowed-cidr", "203.0.113.4/32"], forceDestroy: false)).Options.AllowedCidr);
+        Assert.Equal("198.51.100.20/32", AwsDeploy.CidrFromCheckIpBody("198.51.100.20\n"));
+    }
+
+    [Fact]
+    public void ResolveRegion_PrefersFlagThenEnvironmentThenProfile()
+    {
+        Assert.Equal("us-west-2", AwsDeploy.ResolveRegion("us-west-2", "eu-west-1", "ap-southeast-2", "us-east-1"));
+        Assert.Equal("eu-west-1", AwsDeploy.ResolveRegion(null, "eu-west-1", "ap-southeast-2", "us-east-1"));
+        Assert.Equal("ap-southeast-2", AwsDeploy.ResolveRegion("  ", null, "ap-southeast-2", "us-east-1"));
+        Assert.Equal("us-east-1", AwsDeploy.ResolveRegion(null, null, null, "us-east-1"));
+        Assert.Null(AwsDeploy.ResolveRegion(null, null, null, null));
+    }
+
+    [Fact]
+    public void Planner_RedactsSecretsAndKeepsPreviousParameters()
+    {
+        var options = SampleOptions() with
+        {
+            AzureClientSecret = "super-secret",
+            ModelProvider = "foundry",
+            ExtraParameters = new Dictionary<string, string> { ["ImageUri"] = "example.com/aorg:1" }
+        };
+        var plan = AwsDeployPlanner.Build(
+            options,
+            "us-west-2",
+            TinyTemplate,
+            "embedded",
+            stackExists: true,
+            orgUrl: "s3://auto-org-deploy-123/auto-org/org.orgir.json",
+            orgBucket: "auto-org-deploy-123",
+            templateUrl: null,
+            templateBody: TinyTemplate);
+
+        var secret = Assert.Single(plan.Parameters, parameter => parameter.Key == "AzureClientSecret");
+        Assert.Equal("***", AwsDeployPlanner.Redact(secret.Key, secret.Value));
+        Assert.Equal("example.com/aorg:1", plan.Parameters.Single(parameter => parameter.Key == "ImageUri").Value);
+        Assert.Equal("orgir", plan.Parameters.Single(parameter => parameter.Key == "OrgKind").Value);
+        Assert.True(plan.Parameters.Single(parameter => parameter.Key == "DbInstanceClass").UsePreviousValue);
+
+        var text = AwsDeployPlanner.Format(plan);
+        Assert.DoesNotContain("super-secret", text);
+        Assert.Contains("AzureClientSecret=***", text);
+        Assert.Contains("DbInstanceClass=(previous value)", text);
+    }
+
+    [Fact]
+    public void Planner_SampleOrg_UsesThePublicSpecUrl()
+    {
+        var plan = AwsDeployPlanner.Build(
+            SampleOptions(),
+            "us-west-2",
+            TinyTemplate,
+            "embedded",
+            stackExists: false,
+            orgUrl: null,
+            orgBucket: null,
+            templateUrl: null,
+            templateBody: TinyTemplate);
+
+        Assert.Equal(AwsDeploy.DefaultSampleUrl, plan.Parameters.Single(parameter => parameter.Key == "OrgSourceUrl").Value);
+        Assert.Equal("aorg", plan.Parameters.Single(parameter => parameter.Key == "OrgKind").Value);
+        Assert.Equal(AwsDeploy.DefaultImage, plan.Parameters.Single(parameter => parameter.Key == "ImageUri").Value);
+        Assert.Equal("203.0.113.4/32", plan.Parameters.Single(parameter => parameter.Key == "AllowedCidr").Value);
+        Assert.DoesNotContain(plan.Parameters, parameter => parameter.UsePreviousValue);
+
+        var update = AwsDeployPlanner.Build(
+            SampleOptions() with { AllowedCidr = null },
+            "us-west-2",
+            TinyTemplate,
+            "embedded",
+            stackExists: true,
+            orgUrl: null,
+            orgBucket: null,
+            templateUrl: null,
+            templateBody: TinyTemplate);
+        Assert.True(update.Parameters.Single(parameter => parameter.Key == "AllowedCidr").UsePreviousValue);
+    }
+
+    [Fact]
+    public void Names_BucketKeyAndTemplateLimit()
+    {
+        Assert.Equal("auto-org-deploy-123456789012-us-west-2", AwsDeploy.DefaultBucket("123456789012", "us-west-2"));
+        Assert.Equal("auto-org/org.orgir.json", AwsDeploy.OrgObjectKey("auto-org"));
+        Assert.Equal(
+            ["auto-org/db", "auto-org/admin-api-key", "auto-org/cluster-secret", "auto-org/azure-client-secret"],
+            AwsDeploy.SecretIds("auto-org"));
+        Assert.False(AwsDeploy.NeedsTemplateUpload(new string('a', 100)));
+        Assert.True(AwsDeploy.NeedsTemplateUpload(new string('a', AwsDeploy.TemplateBodyLimit + 1)));
+        Assert.Equal(
+            "https://bucket.s3.us-west-2.amazonaws.com/auto-org/aorg-ecs.yaml",
+            AwsDeploy.PublicObjectUrl("bucket", "us-west-2", "auto-org/aorg-ecs.yaml"));
+    }
+
+    [Fact]
+    public void EmbeddedTemplate_MatchesTheRepoFileAndConsoleDefaults()
+    {
+        var embedded = AwsDeploy.ReadEmbeddedTemplate();
+        var file = File.ReadAllText(RepoFile("infra/aws/ecs/aorg-ecs.yaml"));
+        Assert.Equal(file, embedded);
+        Assert.False(AwsDeploy.NeedsTemplateUpload(embedded));
+        Assert.Contains("ghcr.io/danielgerlag/aorg-server:latest", embedded);
+        Assert.Contains("Default: 3600", embedded);
+        Assert.Contains("HealthCheckPath: /healthz", embedded);
+        Assert.Contains("ExcludePunctuation: true", embedded);
+        Assert.Contains("CpuArchitecture", embedded);
+        Assert.Contains("X86_64", embedded);
+        Assert.DoesNotContain("AWS::RDS::DBProxy", embedded);
+        Assert.Contains("AppUrl:", embedded);
+        Assert.Equal(
+            "https://raw.githubusercontent.com/danielgerlag/auto-org/main/examples/learning-curve/01-hello-actor.aorg",
+            AwsDeploy.DefaultSampleUrl);
+        Assert.Contains(AwsDeploy.DefaultSampleUrl, embedded);
+    }
+
+    [Fact]
+    public async Task Execute_DryRun_PrintsParametersAndChangeSetWithoutUploading()
+    {
+        var cloud = new FakeCloud();
+        var stdout = new StringWriter();
+        var code = await AwsDeployRunner.ExecuteAsync(
+            SampleOptions() with { DryRun = true, AzureClientSecret = "super-secret", ModelProvider = "bedrock" },
+            "us-west-2",
+            cloud,
+            stdout,
+            new StringWriter(),
+            CancellationToken.None);
+
+        Assert.Equal(0, code);
+        var text = stdout.ToString();
+        Assert.Contains("ImageUri=" + AwsDeploy.DefaultImage, text);
+        Assert.Contains("AzureClientSecret=***", text);
+        Assert.DoesNotContain("super-secret", text);
+        Assert.Contains("Add AWS::EC2::VPC Vpc", text);
+        Assert.Contains("dry-run: change set was not executed.", text);
+        Assert.Empty(cloud.Uploads);
+        Assert.False(cloud.Executed);
+        Assert.False(cloud.Deleted);
+    }
+
+    [Fact]
+    public async Task Execute_CompilesAorgAndUploadsTheBundle()
+    {
+        var cloud = new FakeCloud();
+        var stdout = new StringWriter();
+        var code = await AwsDeployRunner.ExecuteAsync(
+            SampleOptions() with { OrgPath = RepoFile("examples/learning-curve/01-hello-actor.aorg") },
+            "us-west-2",
+            cloud,
+            stdout,
+            new StringWriter(),
+            CancellationToken.None);
+
+        Assert.Equal(0, code);
+        var upload = Assert.Single(cloud.Uploads);
+        Assert.Equal("auto-org/org.orgir.json", upload.Key);
+        var json = System.Text.Encoding.UTF8.GetString(upload.Body);
+        Assert.Contains("Level01ExpenseCheck", json);
+        Assert.True(cloud.Executed);
+        Assert.Contains("OrgKind=orgir", stdout.ToString());
+        Assert.Contains("App URL: http://example", stdout.ToString());
+    }
+
+    [Fact]
+    public async Task Execute_Destroy_DeletesTheStackAndSecrets()
+    {
+        var cloud = new FakeCloud();
+        var stdout = new StringWriter();
+        var code = await AwsDeployRunner.ExecuteAsync(
+            SampleOptions() with { Destroy = true },
+            "us-west-2",
+            cloud,
+            stdout,
+            new StringWriter(),
+            CancellationToken.None);
+
+        Assert.Equal(0, code);
+        Assert.True(cloud.Deleted);
+        Assert.Equal(AwsDeploy.SecretIds("auto-org"), cloud.DeletedSecrets);
+        Assert.False(cloud.Executed);
+    }
+
+    [Fact]
+    public async Task Execute_DestroyDryRun_DoesNotDelete()
+    {
+        var cloud = new FakeCloud();
+        var stdout = new StringWriter();
+        var code = await AwsDeployRunner.ExecuteAsync(
+            SampleOptions() with { Destroy = true, DryRun = true },
+            "us-west-2",
+            cloud,
+            stdout,
+            new StringWriter(),
+            CancellationToken.None);
+
+        Assert.Equal(0, code);
+        Assert.False(cloud.Deleted);
+        Assert.Contains("auto-org/db", stdout.ToString());
+        Assert.Contains("dry-run: stack was not deleted.", stdout.ToString());
+    }
+
+    private static AwsDeployOptions SampleOptions() => new(
+        Destroy: false,
+        DryRun: false,
+        StackName: "auto-org",
+        Region: "us-west-2",
+        Profile: null,
+        Template: null,
+        Image: null,
+        ModelProvider: "none",
+        ModelId: null,
+        FoundryEndpoint: null,
+        AzureTenantId: null,
+        AzureClientId: null,
+        AzureClientSecret: null,
+        Bucket: "auto-org-deploy-123",
+        AllowedCidr: "203.0.113.4/32",
+        DesiredCount: null,
+        OrgPath: null,
+        ExtraParameters: new Dictionary<string, string>());
+
+    private static string RepoFile(string relative)
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (dir is not null)
+        {
+            var candidate = Path.Combine(dir.FullName, relative);
+            if (File.Exists(candidate))
+                return candidate;
+            dir = dir.Parent;
+        }
+        throw new FileNotFoundException(relative);
+    }
+
+    private sealed class FakeCloud : IAwsCloud
+    {
+        public List<(string Bucket, string Key, byte[] Body)> Uploads { get; } = [];
+        public bool Executed { get; private set; }
+        public bool Deleted { get; private set; }
+        public IReadOnlyList<string> DeletedSecrets { get; private set; } = [];
+        public string Region => "us-west-2";
+
+        public Task<string> GetAccountIdAsync(CancellationToken ct) => Task.FromResult("123456789012");
+        public Task<bool> StackExistsAsync(string stackName, CancellationToken ct) => Task.FromResult(false);
+        public Task EnsureBucketAsync(string bucket, CancellationToken ct) => Task.CompletedTask;
+
+        public Task UploadAsync(string bucket, string key, byte[] body, string contentType, CancellationToken ct)
+        {
+            Uploads.Add((bucket, key, body));
+            return Task.CompletedTask;
+        }
+
+        public Task<AwsPreview> ApplyAsync(AwsStackRequest request, bool execute, CancellationToken ct)
+        {
+            Executed = execute;
+            return Task.FromResult(new AwsPreview([new AwsChange("Add", "AWS::EC2::VPC", "Vpc")], null));
+        }
+
+        public Task<string?> FindOutputAsync(string stackName, IReadOnlyList<string> keys, CancellationToken ct) =>
+            Task.FromResult<string?>("http://example");
+
+        public Task DeleteAsync(string stackName, IReadOnlyList<string> secretIds, string? bucket, CancellationToken ct)
+        {
+            Deleted = true;
+            DeletedSecrets = secretIds;
+            return Task.CompletedTask;
+        }
+    }
+}

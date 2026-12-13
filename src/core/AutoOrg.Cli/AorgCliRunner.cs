@@ -29,7 +29,9 @@ public static class AorgCliRunner
         ["run"] = "aorg run <spec.aorg> [--bindings <aorg.dev.toml>] [--tools-assembly <path.dll>] [--opt k=v] [--mock-tools] [--auto-approve]\n  Execute scenarios for any .aorg spec in the terminal.",
         ["viz"] = "aorg viz <spec.aorg> [--port 5179] [--bindings <aorg.dev.toml>] [--tools-assembly <path.dll>] [--opt k=v] [--mock-tools]\n  Launch the interactive real-time SVG network visualizer.",
         ["lsp"] = "aorg lsp\n  Start the stdio JSON-RPC 2.0 Language Server for VS Code.",
-        ["upgrade"] = "aorg upgrade [--check] [--version <tag>] [--prerelease | --stable]\n  Check for or install a newer `aorg` release (verifies SHA256SUMS.txt for standalone binaries or runs `dotnet tool update` for global tools)."
+        ["upgrade"] = "aorg upgrade [--check] [--version <tag>] [--prerelease | --stable]\n  Check for or install a newer `aorg` release (verifies SHA256SUMS.txt for standalone binaries or runs `dotnet tool update` for global tools).",
+        ["deploy"] = AwsDeploy.Usage,
+        ["undeploy"] = "aorg undeploy aws [--stack auto-org] [--region <region>] [--profile <name>]\n  Delete the ECS stack created by `aorg deploy aws` and force-delete its Secrets Manager secrets."
     };
 
     public static async Task<int> RunAsync(string[] args, TextWriter stdout, TextWriter stderr, CancellationToken ct = default)
@@ -93,6 +95,8 @@ public static class AorgCliRunner
                 "viz" => await CmdVizAsync(rest, stdout, stderr, ct),
                 "lsp" => await CmdLspAsync(ct),
                 "upgrade" or "update" => await CmdUpgradeAsync(rest, stdout, stderr, theme, ct),
+                "deploy" => await AwsDeployRunner.RunAsync(rest, forceDestroy: false, stdout, stderr, ct),
+                "undeploy" => await AwsDeployRunner.RunAsync(rest, forceDestroy: true, stdout, stderr, ct),
                 _ => UnknownCommand(cmd, stderr, errTheme)
             };
 
@@ -181,6 +185,13 @@ public static class AorgCliRunner
         w.WriteLine("      Start the stdio JSON-RPC 2.0 Language Server for VS Code.");
         w.WriteLine(Cmd("upgrade", "[--check] [--version <tag>] [--prerelease | --stable]"));
         w.WriteLine("      Check for or install a newer `aorg` release (SHA-256 verified).");
+        w.WriteLine();
+        w.WriteLine(t.Bold("Deploy"));
+        w.WriteLine(Cmd("deploy", "aws [spec.aorg|bundle.orgir.json] [--stack auto-org] [--region R] [--profile P] [--dry-run]"));
+        w.WriteLine("      Create or update the ECS Fargate stack and print its URL.");
+        w.WriteLine(Cmd("deploy", "aws --destroy [--stack auto-org]"));
+        w.WriteLine(Cmd("undeploy", "aws [--stack auto-org] [--region R] [--profile P]"));
+        w.WriteLine("      Delete that stack and force-delete its generated secrets.");
         w.WriteLine();
         w.WriteLine($"{t.Bold("Global Options:")} {t.Dim("-V, --version  |  -h, --help  |  --no-color  |  Run `aorg <command> --help` for details")}");
     }
