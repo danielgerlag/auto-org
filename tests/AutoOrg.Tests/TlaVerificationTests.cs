@@ -115,4 +115,207 @@ public sealed class TlaVerificationTests
         Assert.False(tlcFail.Passed);
         Assert.Contains("MustHaveManagerOver100", tlcFail.ViolatedProperty ?? tlcFail.RawOutput);
     }
+
+    [Fact]
+    public void MultisetMailbox_CatchesDuplicateInFlightDelivery()
+    {
+        // A emits the same Hit twice: two identical records in flight, which a set-valued mailbox would collapse into one.
+        const string src = """
+            org DupDelivery version "1.0" {
+              msg Start(id: Id)
+              msg Hit(id: Id)
+              actor A keyed_by(id: Id) {
+                state { started: Bool = false }
+                on m: Start from Ext {
+                  started = true
+                  emit Hit(m.id) -> B
+                  emit Hit(m.id) -> B
+                }
+              }
+              actor B keyed_by(id: Id) {
+                state { hits: Int = 0 }
+                on h: Hit from A { hits = hits + 1 }
+              }
+              verify V {
+                bounds { Id: {"K1"} MaxMailboxes: {4} MaxAgentSteps: {1} }
+                world_emit Ext : Start -> A
+                invariant AtMostOnce: always forall b in B: b.hits <= 1
+              }
+            }
+            """;
+        var spec = AorgParser.Parse(src);
+        var bfs = OrgModelChecker.Verify(spec, spec.Verifications[0]);
+        Assert.False(bfs.Passed);
+        Assert.Contains("AtMostOnce", bfs.ViolatedProperty ?? "");
+
+        if (!TlcRunner.IsAvailable()) return;
+        var tlc = TlcRunner.VerifyOrgSpec(spec, spec.Verifications[0]);
+        Assert.False(tlc.Passed, tlc.RawOutput);
+        Assert.Contains("Inv_AtMostOnce", tlc.ViolatedProperty ?? tlc.RawOutput);
+    }
+
+    [Fact]
+    public void ActorOutputOverflowingTheMailbox_FailsTlcWithMailboxLimitExceeded()
+    {
+        if (!TlcRunner.IsAvailable()) return;
+        const string src = """
+            org MbOverflow version "1.0" {
+              msg Start(id: Id)
+              msg Bad(id: Id)
+              actor A keyed_by(id: Id) {
+                state { s: Bool = false }
+                on m: Start from Ext { s = true emit Bad(m.id) -> B emit Bad(m.id) -> B }
+              }
+              actor B keyed_by(id: Id) {
+                state { seen: Int = 0 }
+                on m: Bad from A { seen = seen + 1 }
+              }
+              verify V {
+                bounds { Id: {"K1"} MaxMailboxes: {1} MaxAgentSteps: {1} }
+                world_emit Ext : Start -> A
+                invariant Fine: always forall b in B: b.seen <= 2
+              }
+            }
+            """;
+        var spec = AorgParser.Parse(src);
+        var tlc = TlcRunner.VerifyOrgSpec(spec, spec.Verifications[0]);
+        Assert.False(tlc.Passed, tlc.RawOutput);
+        Assert.Contains("Inv_MailboxLimitExceeded", tlc.ViolatedProperty ?? tlc.RawOutput);
+    }
+
+    [Fact]
+    public void PerHandlerWeakFairness_PreventsStarvationByAnotherHandlersLoop()
+    {
+        if (!TlcRunner.IsAvailable()) return;
+
+        // Toggler loops forever; Target's Finish is only delivered because handler(Target, 0) is weakly fair.
+        const string src = """
+            org FairToggle version "1.0" {
+              msg Start(id: Id)
+              msg Flip(id: Id)
+              msg Finish(id: Id)
+              actor Kicker keyed_by(id: Id) {
+                state { kicked: Bool = false }
+                on m: Start from Ext {
+                  kicked = true
+                  emit Flip(m.id) -> Toggler
+                  emit Finish(m.id) -> Target
+                }
+              }
+              actor Toggler keyed_by(id: Id) {
+                state { lit: Bool = false }
+                on f: Flip from Kicker | Toggler {
+                  lit = !lit
+                  emit Flip(f.id) -> Toggler
+                }
+              }
+              actor Target keyed_by(id: Id) {
+                state { done: Bool = false }
+                on f: Finish from Kicker { done = true }
+              }
+              verify V {
+                bounds { Id: {"K1"} MaxMailboxes: {4} MaxAgentSteps: {1} }
+                world_emit Ext : Start -> Kicker
+                temporal Finishes: eventually forall t in Target: t.done
+              }
+            }
+            """;
+        var spec = AorgParser.Parse(src);
+        var verify = spec.Verifications[0];
+
+        var tla = TlaEmitter.EmitTlaModule(spec, verify);
+        Assert.Contains("WF_vars(Actor_Target_H0_Finish_Step)", tla);
+        Assert.Contains("Spec == Init /\\ [][Next]_vars /\\ Fairness", tla);
+
+        var fair = TlcRunner.VerifyOrgSpec(spec, verify);
+        Assert.True(fair.Passed, fair.RawOutput);
+
+        // The same model with only whole-system weak fairness lets the Toggler loop starve Target forever.
+        var dir = Path.Combine(AppContext.BaseDirectory, $"tlc-fairness-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(dir);
+        try
+        {
+            var modName = $"{spec.Name}_{verify.Name}";
+            var tlaPath = Path.Combine(dir, $"{modName}.tla");
+            var cfgPath = Path.Combine(dir, $"{modName}.cfg");
+            File.WriteAllText(tlaPath, tla.Replace("Spec == Init /\\ [][Next]_vars /\\ Fairness", "Spec == Init /\\ [][Next]_vars /\\ WF_vars(Next)"));
+            File.WriteAllText(cfgPath, TlaEmitter.EmitTlcConfig(spec, verify));
+            var unfair = TlcRunner.VerifyFile(tlaPath, cfgPath, verify.Name);
+            Assert.False(unfair.Passed, unfair.RawOutput);
+            Assert.Contains("Temporal properties were violated", unfair.RawOutput);
+        }
+        finally
+        {
+            try { Directory.Delete(dir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void ApprovalsUseRuntimePayload_AndUnhandledMessagesAreDroppedFairly()
+    {
+        if (!TlcRunner.IsAvailable()) return;
+
+        // No `msg ApprovalGranted` is declared: the approval still carries [order_id, role, payload_hash] back to the
+        // requesting instance. Rogue's Order is not accepted by Gate; until it is dropped it fills the one mailbox slot.
+        const string src = """
+            org UndeclaredApproval version "1.0" {
+              msg Order(order_id: Id)
+              role Manager { sla: 1h on_timeout -> default_reject }
+              actor Gate keyed_by(order_id: Id) {
+                state { approved: Bool = false approver: Str = "" routed: Bool = true }
+                on o: Order from Ext { request_approval {Manager} on_hash "H1" }
+                on sig: ApprovalGranted from Manager {
+                  approved = true
+                  approver = sig.role
+                  routed = sig.payload_hash == "H1" && sig.order_id == order_id
+                }
+              }
+              verify V {
+                bounds { Id: {"K1"} MaxMailboxes: {1} MaxAgentSteps: {1} }
+                world_emit Rogue : Order -> Gate
+                world_emit Ext : Order -> Gate
+                invariant RoutedBack: always forall g in Gate: g.routed && (g.approved implies g.approver == "Manager")
+                temporal Resolved: eventually forall g in Gate: g.approved || g.escalated
+              }
+            }
+            """;
+        var spec = AorgParser.Parse(src);
+        var verify = spec.Verifications[0];
+        var tla = TlaEmitter.EmitTlaModule(spec, verify);
+        Assert.Contains("payload |-> [order_id |-> _ao_pa.key, role |-> _ao_pa.role, payload_hash |-> _ao_pa.hash]", tla);
+        Assert.Contains("WF_vars(Actor_Gate_Drop_Step)", tla);
+
+        var tlc = TlcRunner.VerifyOrgSpec(spec, verify);
+        Assert.True(tlc.Passed, tlc.RawOutput);
+    }
+
+    [Theory]
+    [InlineData("timer", false)]
+    [InlineData("reminder", true)]
+    public void LosingAnEphemeralTimerIsUnfair_DurableReminderIsNot(string kind, bool expectedPass)
+    {
+        if (!TlcRunner.IsAvailable()) return;
+
+        // Every class is weakly fair except losing an ephemeral timer, so only the reminder guarantees completion.
+        var src = $$"""
+            org TickDone version "1.0" {
+              msg Start(id: Id)
+              actor A keyed_by(id: Id) {
+                state { done: Bool = false }
+                on m: Start from Ext { schedule_{{kind}} t after 10s }
+                on {{kind}} t { done = true }
+              }
+              verify V {
+                bounds { Id: {"K1"} MaxMailboxes: {4} MaxAgentSteps: {1} }
+                world_emit Ext : Start -> A
+                temporal Finishes: eventually forall a in A: a.done
+              }
+            }
+            """;
+        var spec = AorgParser.Parse(src);
+        var tlc = TlcRunner.VerifyOrgSpec(spec, spec.Verifications[0]);
+        Assert.Equal(expectedPass, tlc.Passed);
+        if (!expectedPass)
+            Assert.Contains("Temporal properties", tlc.ViolatedProperty ?? tlc.RawOutput);
+    }
 }
