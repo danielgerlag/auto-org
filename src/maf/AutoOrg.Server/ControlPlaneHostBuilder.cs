@@ -131,16 +131,17 @@ public static class ControlPlaneHostBuilder
 
             var tools = DeclarativeToolFactory.CreateFromBindings(cfg).ToList();
             var externs = CompositeExternDispatcher.CreateFromBindings(cfg, bundle.Spec, restrictWasmToBaseDir: true);
+            var mockSpecSource = new EngineActiveSpecSource(bundle.Spec);
             if (options.MockTools)
             {
                 var boundTools = tools.Select(t => t.ToolName).ToHashSet(StringComparer.Ordinal);
                 foreach (var decl in bundle.Spec.Tools)
                     if (!boundTools.Contains(decl.Name))
-                        tools.Add(new RecordingMockToolAdapter(decl));
+                        tools.Add(new RecordingMockToolAdapter(decl, recordCalls: false));
                 if (bundle.Spec.ExternFunctions.Count > 0)
                 {
                     var boundExt = cfg.ExternBindings?.Keys.ToHashSet(StringComparer.Ordinal) ?? [];
-                    externs = new MockExternFallbackDispatcher(externs, boundExt, bundle.Spec);
+                    externs = new MockExternFallbackDispatcher(externs, boundExt, mockSpecSource);
                 }
             }
 
@@ -173,6 +174,7 @@ public static class ControlPlaneHostBuilder
             var nsReminderStore = new NamespacedReminderStore(rec.OrgId, baseReminderStore);
 
             var engine = new OrgFabricEngine(bundle, policy, cfg, tools, handler, externs, actorStateStore: nsActorStore, reminderStore: nsReminderStore);
+            mockSpecSource.Attach(engine);
             if (router is not null)
             {
                 var orgId = rec.OrgId;

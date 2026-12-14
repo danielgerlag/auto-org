@@ -8,10 +8,14 @@ namespace AutoOrg.Runtime;
 /// <summary>
 /// Domain-agnostic recording stub for any `.aorg` `tool` declaration (`--mock-tools`).
 /// Logs every invocation (including post-commit Outbox `IdempotencyKey`) and returns a typed default.
+/// Call recording can be disabled for long-running hosts that never inspect <see cref="Calls"/>.
 /// </summary>
-public sealed class RecordingMockToolAdapter(ToolDecl toolDecl) : IOrgToolAdapter
+public sealed class RecordingMockToolAdapter(ToolDecl toolDecl, bool recordCalls = true) : IOrgToolAdapter
 {
     public string ToolName => toolDecl.Name;
+
+    /// <summary>Whether each invocation is retained in <see cref="Calls"/>.</summary>
+    public bool RecordsCalls => recordCalls;
     public ConcurrentBag<(string Op, OrgCallContext Ctx, IReadOnlyDictionary<string, object?> Args)> Calls { get; } = [];
 
     public Task<object?> InvokeAsync(
@@ -20,7 +24,8 @@ public sealed class RecordingMockToolAdapter(ToolDecl toolDecl) : IOrgToolAdapte
         IReadOnlyDictionary<string, object?> args,
         CancellationToken ct = default)
     {
-        Calls.Add((opName, ctx, args));
+        if (recordCalls)
+            Calls.Add((opName, ctx, args));
         var op = toolDecl.OpDecls.FirstOrDefault(o => o.Name == opName);
         var argsText = string.Join(", ", args.Select(kv => $"{kv.Key}={kv.Value}"));
         var idemSuffix = ctx.IdempotencyKey is not null ? $", idem={ctx.IdempotencyKey}" : "";
@@ -38,14 +43,37 @@ public sealed class RecordingMockToolAdapter(ToolDecl toolDecl) : IOrgToolAdapte
 }
 
 /// <summary>
+/// Resolves the <see cref="OrgSpec"/> a mock consults. Hosts that upgrade bundles in place
+/// supply the engine's active spec so mocks follow reloads and upgrades.
+/// </summary>
+public interface IOrgSpecSource
+{
+    OrgSpec CurrentSpec { get; }
+}
+
+internal sealed class FixedOrgSpecSource(OrgSpec spec) : IOrgSpecSource
+{
+    public OrgSpec CurrentSpec => spec;
+}
+
+/// <summary>
 /// Domain-agnostic mock dispatcher for `.aorg` `extern fn ... ensures` hooks (`--mock-tools`).
 /// Picks a deterministic candidate value from `verify.bounds` or scalar defaults that satisfies `ensures`.
+/// Declarations and bounds are read from the spec source on every invocation, so in-place bundle
+/// upgrades that change `ensures` or `verify.bounds` take effect immediately.
 /// </summary>
-public sealed class ContractSatisfyingMockExternDispatcher(OrgSpec spec) : IOrgExternDispatcher
+public sealed class ContractSatisfyingMockExternDispatcher : IOrgExternDispatcher
 {
-    private readonly Dictionary<string, ExternFnDecl> _externs = spec.ExternFunctions.ToDictionary(f => f.Name, StringComparer.Ordinal);
-    private readonly IReadOnlyDictionary<string, IReadOnlyList<object>> _bounds =
-        spec.Verifications.FirstOrDefault()?.Bounds ?? new Dictionary<string, IReadOnlyList<object>>(StringComparer.Ordinal);
+    private readonly IOrgSpecSource _specSource;
+
+    public ContractSatisfyingMockExternDispatcher(OrgSpec spec) : this(new FixedOrgSpecSource(spec))
+    {
+    }
+
+    public ContractSatisfyingMockExternDispatcher(IOrgSpecSource specSource)
+    {
+        _specSource = specSource ?? throw new ArgumentNullException(nameof(specSource));
+    }
 
     public Task<object?> InvokeAsync(
         string externName,
@@ -53,11 +81,13 @@ public sealed class ContractSatisfyingMockExternDispatcher(OrgSpec spec) : IOrgE
         IReadOnlyDictionary<string, object?> args,
         CancellationToken ct = default)
     {
-        if (!_externs.TryGetValue(externName, out var decl))
-            throw new InvalidOperationException($"Undeclared extern fn '{externName}'.");
+        var spec = _specSource.CurrentSpec;
+        var decl = spec.ExternFunctions.FirstOrDefault(f => string.Equals(f.Name, externName, StringComparison.Ordinal))
+            ?? throw new InvalidOperationException($"Undeclared extern fn '{externName}'.");
+        var bounds = spec.Verifications.FirstOrDefault()?.Bounds;
 
         var candidates = new List<object?>();
-        if (_bounds.TryGetValue(externName, out var bvals))
+        if (bounds is not null && bounds.TryGetValue(externName, out var bvals))
             candidates.AddRange(bvals);
 
         candidates.AddRange(decl.ReturnType switch
