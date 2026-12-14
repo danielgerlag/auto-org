@@ -67,6 +67,16 @@ from .openrouter_drivers import (
     resolve_openrouter_settings,
     validate_openrouter_bindings,
 )
+from .vertex_drivers import (
+    VertexGenerateClient,
+    VertexJudgeDriver,
+    bindings_need_vertex_client,
+    bindings_use_vertex,
+    create_vertex_client,
+    require_vertex_project,
+    resolve_vertex_settings,
+    validate_vertex_bindings,
+)
 
 
 class _OuterOrgState(TypedDict):
@@ -123,6 +133,18 @@ class AutoOrgLangGraphEngine:
         if bindings_need_openrouter_client(self.bindings):
             self.openrouter_client = create_openrouter_openai_client(self.openrouter_settings)
 
+        self.vertex_settings = resolve_vertex_settings(self.bindings)
+        self.vertex_client: VertexGenerateClient | None = None
+        if bindings_use_vertex(self.bindings):
+            validate_vertex_bindings(self.bindings)
+            require_vertex_project(self.vertex_settings)
+        if bindings_need_vertex_client(self.bindings):
+            self.vertex_client = VertexGenerateClient(
+                create_vertex_client(self.vertex_settings),
+                project=self.vertex_settings.project,
+                location=self.vertex_settings.location,
+            )
+
         has_explicit_foundry = bool((self.bindings.get("foundry") or {}).get("endpoint"))
 
         def embed_factory(deployment: str):
@@ -131,10 +153,12 @@ class AutoOrgLangGraphEngine:
                     embed_client = self.openai_client
                 elif self.openrouter_client is not None:
                     embed_client = self.openrouter_client
+                elif self.vertex_client is not None:
+                    return self.vertex_client.embed(model=deployment, text=text)
                 else:
                     embed_client = self.openai_client
                 if embed_client is None:
-                    raise ValueError("An embedding deployment is configured but no Foundry or OpenRouter client is available")
+                    raise ValueError("An embedding deployment is configured but no Foundry, OpenRouter, or Vertex AI client is available")
                 r = embed_client.embeddings.create(model=deployment, input=text)
                 return list(r.data[0].embedding)
             return _embed
@@ -228,7 +252,10 @@ class AutoOrgLangGraphEngine:
         foundry_judge = FoundryJudgeDriver(self.openai_client, decision_tiers, foundry_endpoint=endpoint) if self.openai_client is not None else None
         bedrock_judge = BedrockJudgeDriver(self.bedrock_client, decision_tiers) if self.bedrock_client is not None else None
         openrouter_judge = OpenRouterJudgeDriver(self.openrouter_client, decision_tiers) if self.openrouter_client is not None else None
-        self.judge_driver = RoutingJudgeDriver(decision_tiers, foundry_judge, bedrock_judge, openrouter_judge)
+        vertex_judge = VertexJudgeDriver(self.vertex_client, decision_tiers) if self.vertex_client is not None else None
+        self.judge_driver = RoutingJudgeDriver(
+            decision_tiers, foundry_judge, bedrock_judge, openrouter_judge, providers={"vertex": vertex_judge}
+        )
         self.agent_runner = LangGraphAgentRunner(
             bundle=bundle,
             client=self.openai_client,
@@ -248,6 +275,8 @@ class AutoOrgLangGraphEngine:
             bedrock_settings=self.bedrock_settings,
             openrouter=self.openrouter_client,
             openrouter_settings=self.openrouter_settings,
+            vertex=self.vertex_client,
+            vertex_settings=self.vertex_settings,
         )
 
         if checkpointer is not None:

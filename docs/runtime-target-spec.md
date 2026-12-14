@@ -137,6 +137,9 @@ Runtimes must expand `${ENV_VAR}` references in TOML string values and validate 
 | `[bedrock]` | `region` (or `AWS_REGION` / `AWS_DEFAULT_REGION` / `BEDROCK_REGION`), optional `profile`, optional `endpoint_url`. Required when any model or judge tier sets `provider = "bedrock"`. |
 | `[models.tiers.*]` | `provider = "bedrock"` allows only `protocol = "converse"` and requires `deployment` (model id or inference profile id). |
 | `[judges.decision_tiers.*]` | `provider = "bedrock"` allows only `mode = "constrained_token"` and requires `deployment`. |
+| `[vertex]` | `project` (or `GOOGLE_CLOUD_PROJECT` / `GCLOUD_PROJECT`), optional `location` (or `GOOGLE_CLOUD_LOCATION`, default `global`), optional `endpoint` (or `VERTEX_ENDPOINT`). A project is required when any model or judge tier sets `provider = "vertex"`. |
+| `[models.tiers.*]` | `provider = "vertex"` allows only `protocol = "generate_content"` and requires `deployment` (Vertex AI model id). |
+| `[judges.decision_tiers.*]` | `provider = "vertex"` allows only `mode = "constrained_token"` and requires `deployment`. |
 
 ---
 

@@ -69,6 +69,13 @@ from .openrouter_drivers import (
     create_openrouter_openai_client,
     resolve_openrouter_settings,
 )
+from .vertex_drivers import (
+    VertexGenerateClient,
+    VertexJudgeDriver,
+    VertexSettings,
+    create_vertex_client,
+    resolve_vertex_settings,
+)
 from .langgraph_runtime import CapabilityStoreProxy, assert_embedded_graph_safe, materialize_langgraph_org
 
 __all__ = [
@@ -86,6 +93,11 @@ __all__ = [
     "OpenRouterJudgeDriver",
     "OpenRouterSettings",
     "RoutingJudgeDriver",
+    "VertexGenerateClient",
+    "VertexJudgeDriver",
+    "VertexSettings",
+    "create_vertex_client",
+    "resolve_vertex_settings",
     "create_openrouter_openai_client",
     "resolve_openrouter_settings",
     "FoundryJudgeDriver",

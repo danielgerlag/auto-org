@@ -294,6 +294,18 @@ mode = "calibrated_logprobs"
 # deployment = "us.amazon.nova-lite-v1:0"
 # mode = "constrained_token"
 
+# Google Vertex AI alternative (Gemini, Application Default Credentials, no API key). See /vertex.
+# [vertex]
+# project = "my-gcp-project"
+# location = "global"
+# [models.tiers."support-llm"]
+# provider = "vertex"
+# deployment = "gemini-3.5-flash"
+# [judges.decision_tiers."fast-judge"]
+# provider = "vertex"
+# deployment = "gemini-3.5-flash-lite"
+# mode = "constrained_token"
+
 # Validated at boot against proven .aorg tunable(default, min..max) intervals!
 [tunables]
 "ScreenRoute#0" = 0.65

@@ -64,12 +64,13 @@ def build_deepagents_model(
     foundry_endpoint: str,
     bedrock_settings: Any = None,
     openrouter_settings: Any = None,
+    vertex_settings: Any = None,
 ) -> Any:
     """
     Creates the underlying LangChain `BaseChatModel` (or model string) for `create_deep_agent`.
     Defaults to reusing the org's Entra ID `[foundry]` endpoint via `ChatOpenAI` with a cached,
     auto-refreshing bearer token provider (supporting both `chat_completions` and `responses` protocols).
-    Supports `bedrock` and `openrouter` natively, plus LangChain model strings via `backend_provider`.
+    Supports `bedrock`, `openrouter`, and `vertex` natively, plus LangChain model strings via `backend_provider`.
     """
     from autoorg_core.bindings import resolve_model_provider
 
@@ -87,6 +88,12 @@ def build_deepagents_model(
 
         settings = openrouter_settings if isinstance(openrouter_settings, OpenRouterSettings) else resolve_openrouter_settings({})
         return build_chat_openrouter(tier_cfg, settings)
+
+    if backend_provider == "vertex":
+        from .vertex_drivers import VertexSettings, build_chat_vertex, resolve_vertex_settings
+
+        settings = vertex_settings if isinstance(vertex_settings, VertexSettings) else resolve_vertex_settings({})
+        return build_chat_vertex(tier_cfg, settings)
 
     if backend_provider != "foundry":
         return f"{backend_provider}:{deployment}" if ":" not in deployment else deployment
@@ -285,6 +292,7 @@ def run_deep_agent(
     foundry_endpoint: str,
     bedrock_settings: Any = None,
     openrouter_settings: Any = None,
+    vertex_settings: Any = None,
     instructions: str,
     prior_history: list[dict[str, Any]],
     user_prompt: str,
@@ -303,10 +311,10 @@ def run_deep_agent(
     model = (
         model_override
         if model_override is not None
-        else build_deepagents_model(tier_cfg, foundry_endpoint, bedrock_settings, openrouter_settings)
+        else build_deepagents_model(tier_cfg, foundry_endpoint, bedrock_settings, openrouter_settings, vertex_settings)
     )
     sum_model = (
-        build_deepagents_model(summarizer_tier_cfg, foundry_endpoint, bedrock_settings, openrouter_settings)
+        build_deepagents_model(summarizer_tier_cfg, foundry_endpoint, bedrock_settings, openrouter_settings, vertex_settings)
         if (summarizer_tier_cfg is not None and model_override is None)
         else None
     )
