@@ -200,22 +200,6 @@ public sealed class PersistenceProviderContractTests
         finally { await new TableClient(connection, table).DeleteAsync(); }
     }
 
-    [CosmosProviderFact]
-    public async Task CosmosConditionalActorAcknowledgementsAndBatchLeases()
-    {
-        var connection = Required("AUTOORG_PERSISTENCE_COSMOS");
-        using var client = new CosmosClient(connection, new CosmosClientOptions { ConnectionMode = ConnectionMode.Gateway, LimitToEndpoint = true });
-        const string database = "autoorg";
-        var container = "contracts-" + Guid.NewGuid().ToString("N");
-        try
-        {
-            var store = new CosmosActorStateStore(client, database, container);
-            await PersistenceContractTests.AssertActorMutations(store);
-            await PersistenceContractTests.AssertCrossProcessBatchLeases(store, new CosmosActorStateStore(client, database, container), "Leases");
-        }
-        finally { await client.GetDatabase(database).GetContainer(container).DeleteContainerAsync(); }
-    }
-
     [PersistenceProviderFact]
     public void AzureBlobNamespacesAndDeleteGapRetryDoNotDuplicatePromotion()
     {
@@ -266,5 +250,26 @@ public sealed class PersistenceProviderContractTests
         Assert.Equal(403, blobError.Status);
         var tableError = Assert.Throws<RequestFailedException>(() => new AzureTableActorStateStore(bad, "MustNotCreate"));
         Assert.Equal(403, tableError.Status);
+    }
+}
+
+// Opt-in: CI does not provision a Cosmos emulator, so this stays outside the required
+// PersistenceProviderContractTests set that scripts/verify_persistence.py demands all execute.
+public sealed class CosmosProviderContractTests
+{
+    [CosmosProviderFact]
+    public async Task CosmosConditionalActorAcknowledgementsAndBatchLeases()
+    {
+        var connection = Environment.GetEnvironmentVariable("AUTOORG_PERSISTENCE_COSMOS")!;
+        using var client = new CosmosClient(connection, new CosmosClientOptions { ConnectionMode = ConnectionMode.Gateway, LimitToEndpoint = true });
+        const string database = "autoorg";
+        var container = "contracts-" + Guid.NewGuid().ToString("N");
+        try
+        {
+            var store = new CosmosActorStateStore(client, database, container);
+            await PersistenceContractTests.AssertActorMutations(store);
+            await PersistenceContractTests.AssertCrossProcessBatchLeases(store, new CosmosActorStateStore(client, database, container), "Leases");
+        }
+        finally { await client.GetDatabase(database).GetContainer(container).DeleteContainerAsync(); }
     }
 }
