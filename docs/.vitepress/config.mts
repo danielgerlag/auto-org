@@ -20,11 +20,6 @@ export default defineConfig({
   appearance: 'dark',
   lastUpdated: true,
   cleanUrls: true,
-  // docs/bedrock.md lands with the Bedrock provider PR. The AWS guide links to it
-  // before that file is on this branch.
-  ignoreDeadLinks: [
-    /bedrock/
-  ],
 
   head: [
     ['link', { rel: 'icon', type: 'image/svg+xml', href: '/auto-org/logo.svg' }],
