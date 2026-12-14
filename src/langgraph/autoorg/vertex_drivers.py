@@ -2,15 +2,18 @@
 Google Vertex AI (Gemini) provider for autoorg-langgraph.
 
 Peer of `foundry_drivers`, `bedrock_drivers`, and `openrouter_drivers`. Model, judge, and embedding calls use
-the Google Gen AI SDK (`google-genai`) in Vertex AI mode. Credentials come from Google Application Default
-Credentials: the attached service account on Cloud Run, GKE, or Compute Engine, `GOOGLE_APPLICATION_CREDENTIALS`,
-or `gcloud auth application-default login`. No API key is read by auto-org.
+the Google Gen AI SDK (`google-genai`) in Vertex AI mode.
+
+Authentication precedence: `[vertex].api_key`, then `VERTEX_API_KEY` (a Vertex AI API key, express mode, which uses
+the global endpoint and no project or location), then Google Application Default Credentials: the attached service
+account on Cloud Run, GKE, or Compute Engine, `GOOGLE_APPLICATION_CREDENTIALS`, or
+`gcloud auth application-default login`.
 """
 from __future__ import annotations
 
 import base64
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 import logging
 import os
@@ -56,11 +59,33 @@ class VertexError(RuntimeError):
         self.content_filtered = content_filtered
 
 
+VERTEX_API_KEY_ENV = "VERTEX_API_KEY"
+_MISSING_AUTH = (
+    "Vertex AI provider is configured but no project or API key was found. Set [vertex].project or "
+    "GOOGLE_CLOUD_PROJECT to use Application Default Credentials, or set [vertex].api_key or VERTEX_API_KEY "
+    "to use an API key."
+)
+
+
 @dataclass(frozen=True)
 class VertexSettings:
     project: str
     location: str = VERTEX_DEFAULT_LOCATION
     endpoint: str | None = None
+    api_key: str | None = field(default=None, repr=False)
+
+    @property
+    def auth_method(self) -> str:
+        """`api_key` for express mode with an API key, else `adc` (Application Default Credentials)."""
+        return "api_key" if self.api_key else "adc"
+
+    def __repr__(self) -> str:
+        return (
+            f"VertexSettings(project={self.project!r}, location={self.location!r}, endpoint={self.endpoint!r}, "
+            f"auth_method={self.auth_method!r}, api_key={'***' if self.api_key else None!r})"
+        )
+
+    __str__ = __repr__
 
 
 @dataclass(frozen=True)
@@ -111,7 +136,8 @@ def resolve_vertex_settings(bindings: dict[str, Any] | None) -> VertexSettings:
     project = _first(sec.get("project"), os.environ.get("GOOGLE_CLOUD_PROJECT"), os.environ.get("GCLOUD_PROJECT"))
     location = _first(sec.get("location"), os.environ.get("GOOGLE_CLOUD_LOCATION"), VERTEX_DEFAULT_LOCATION)
     endpoint = _first(sec.get("endpoint"), os.environ.get("VERTEX_ENDPOINT"))
-    return VertexSettings(project=project, location=location, endpoint=endpoint or None)
+    api_key = _first(sec.get("api_key"), os.environ.get(VERTEX_API_KEY_ENV))
+    return VertexSettings(project=project, location=location, endpoint=endpoint or None, api_key=api_key or None)
 
 
 def _tier_maps(bindings: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -184,10 +210,9 @@ def validate_vertex_bindings(bindings: dict[str, Any] | None) -> None:
 
 
 def require_vertex_project(settings: VertexSettings) -> str:
-    if not settings.project:
-        raise OrgBindingsValidationError(
-            "Vertex AI provider is configured but no project was found. Set [vertex].project or GOOGLE_CLOUD_PROJECT."
-        )
+    """The project for Application Default Credentials. API key (express mode) settings need no project."""
+    if not settings.project and not settings.api_key:
+        raise OrgBindingsValidationError(_MISSING_AUTH)
     return settings.project
 
 
@@ -202,10 +227,15 @@ def _import_genai() -> Any:
 
 
 def create_vertex_client(settings: VertexSettings) -> Any:
-    """A `google.genai.Client` in Vertex AI mode that authenticates with Application Default Credentials."""
+    """A `google.genai.Client` in Vertex AI mode: express mode with an API key, else Application Default Credentials."""
     require_vertex_project(settings)
     genai = _import_genai()
-    kwargs: dict[str, Any] = {"vertexai": True, "project": settings.project, "location": settings.location}
+    kwargs: dict[str, Any] = {"vertexai": True}
+    if settings.api_key:
+        kwargs["api_key"] = settings.api_key
+    else:
+        kwargs["project"] = settings.project
+        kwargs["location"] = settings.location
     if settings.endpoint:
         from google.genai import types
 
@@ -640,6 +670,14 @@ def build_chat_vertex(tier_cfg: dict[str, Any], settings: VertexSettings) -> Any
             "Deep Agents backend_provider 'vertex' requires langchain-google-genai. "
             "Install with: pip install 'autoorg-langgraph[vertex,deepagents]'"
         ) from exc
+    if settings.api_key:
+        # LangChain lets GOOGLE_CLOUD_PROJECT or GOOGLE_API_KEY from the environment override an explicit Vertex AI
+        # API key, so the model gets the express-mode client built here instead.
+        from pydantic import SecretStr
+
+        chat = ChatGoogleGenerativeAI(model=deployment, vertexai=True, api_key=SecretStr(settings.api_key))
+        chat.client = create_vertex_client(settings)
+        return chat
     kwargs: dict[str, Any] = {
         "model": deployment,
         "vertexai": True,

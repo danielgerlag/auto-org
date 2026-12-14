@@ -23,6 +23,8 @@ Metadata:
           - AzureTenantId
           - AzureClientId
           - AzureClientSecret
+          - BedrockApiKey
+          - BedrockApiKeyRevision
           - ToolSinkImageUri
       - Label:
           default: Instance
@@ -146,6 +148,19 @@ Parameters:
     Description: >
       AZURE_CLIENT_SECRET. Stored in Secrets Manager as <stack>/azure-client-secret when set.
       User data only names that secret. The instance reads it at init into /opt/aorg/.env (mode 600).
+  BedrockApiKey:
+    Type: String
+    NoEcho: true
+    Default: ''
+    Description: >
+      Amazon Bedrock API key, set as AWS_BEARER_TOKEN_BEDROCK and used instead of the instance role for Bedrock.
+      Stored in Secrets Manager as <stack>/bedrock-api-key when set and read into /opt/aorg/.env.
+  BedrockApiKeyRevision:
+    Type: String
+    Default: ''
+    Description: >
+      Non-secret token that changes whenever the Bedrock key changes. On a change the instance re-reads
+      the key and recreates aorg-server. The CLI sets it from the key.
 
 Conditions:
   IsArm64: !Equals [!Ref Architecture, arm64]
@@ -155,6 +170,7 @@ Conditions:
   InjectAzureSecret: !And
     - !Condition FoundryProvider
     - !Not [!Equals [!Ref AzureClientSecret, '']]
+  InjectBedrockKey: !Not [!Equals [!Ref BedrockApiKey, '']]
 
 Resources:
   Vpc:
@@ -282,6 +298,17 @@ Resources:
                   Action: secretsmanager:GetSecretValue
                   Resource: !Ref AzureClientSecretResource
           - !Ref AWS::NoValue
+        - !If
+          - InjectBedrockKey
+          - PolicyName: read-bedrock-api-key
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Sid: ReadBedrockApiKey
+                  Effect: Allow
+                  Action: secretsmanager:GetSecretValue
+                  Resource: !Ref BedrockKeySecret
+          - !Ref AWS::NoValue
       Tags:
         - Key: project
           Value: !Ref ProjectTag
@@ -292,6 +319,16 @@ Resources:
       Name: !Sub '${AWS::StackName}/azure-client-secret'
       Description: AZURE_CLIENT_SECRET for the EC2 quick start. Not written into user data.
       SecretString: !Ref AzureClientSecret
+      Tags:
+        - Key: project
+          Value: !Ref ProjectTag
+  BedrockKeySecret:
+    Type: AWS::SecretsManager::Secret
+    Condition: InjectBedrockKey
+    Properties:
+      Name: !Sub '${AWS::StackName}/bedrock-api-key'
+      Description: AWS_BEARER_TOKEN_BEDROCK for the EC2 quick start. Not written into user data.
+      SecretString: !Ref BedrockApiKey
       Tags:
         - Key: project
           Value: !Ref ProjectTag
@@ -324,6 +361,9 @@ Resources:
                 path=Resources.Instance.Metadata.AWS::CloudFormation::Init
                 action=/opt/aws/bin/cfn-init -v --stack ${AWS::StackName} --resource Instance --region ${AWS::Region} --configsets default
                 runas=root
+            /opt/aorg/bedrock-key.revision:
+              mode: "000644"
+              content: !If [InjectBedrockKey, !Sub '${BedrockApiKeyRevision}:${BedrockKeySecret}', none]
             /opt/aorg/aorg.toml:
               mode: "000644"
               content: |
@@ -382,6 +422,7 @@ Resources:
                       AORG_UI: "true"
                       PG_PASSWORD: "${!PG_PASSWORD}"
                       ADMIN_API_KEY: "${!ADMIN_API_KEY}"
+                      AWS_BEARER_TOKEN_BEDROCK: "${!AWS_BEARER_TOKEN_BEDROCK}"
                     volumes:
                       - ./aorg.toml:/config/aorg.toml:ro
                     ports:
@@ -409,6 +450,22 @@ Resources:
                   fi
                 } > /opt/aorg/.env
                 chmod 600 /opt/aorg/.env
+            02_key:
+              cwd: /opt/aorg
+              command: !Sub
+                - |
+                  set -euo pipefail
+                  umask 077
+                  tmp="$(mktemp /opt/aorg/.env.XXXXXX)"
+                  trap 'rm -f "$tmp"' EXIT
+                  grep -v '^AWS_BEARER_TOKEN_BEDROCK=' /opt/aorg/.env > "$tmp" || true
+                  if [ "${Inject}" = "true" ]; then
+                    key="$(aws secretsmanager get-secret-value --secret-id '${AWS::StackName}/bedrock-api-key' --query SecretString --output text)"
+                    printf 'AWS_BEARER_TOKEN_BEDROCK=%s\n' "$key" >> "$tmp"
+                  fi
+                  chmod 600 "$tmp"
+                  mv "$tmp" /opt/aorg/.env
+                - Inject: !If [InjectBedrockKey, 'true', 'false']
             02_org:
               cwd: /opt/aorg
               command: !Sub |
@@ -521,6 +578,7 @@ Resources:
                       AZURE_TENANT_ID: "${!AZURE_TENANT_ID}"
                       AZURE_CLIENT_ID: "${!AZURE_CLIENT_ID}"
                       AZURE_CLIENT_SECRET: "${!AZURE_CLIENT_SECRET}"
+                      AWS_BEARER_TOKEN_BEDROCK: "${!AWS_BEARER_TOKEN_BEDROCK}"
                     volumes:
                       - ./config/aorg.toml:/config/aorg.toml:ro
                 EOF

@@ -14,7 +14,7 @@ public static class AwsDeploy
         "https://auto-org-templates.s3.us-west-2.amazonaws.com/aws/ec2/latest/aorg-ec2.yaml";
     public const int TemplateBodyLimit = 51200;
 
-    public static readonly string[] SecretSuffixes = ["db", "admin-api-key", "cluster-secret", "azure-client-secret", "orleans-conn", "redis-auth"];
+    public static readonly string[] SecretSuffixes = ["db", "admin-api-key", "cluster-secret", "azure-client-secret", "bedrock-api-key", "orleans-conn", "redis-auth"];
 
     public const string Usage =
         """
@@ -39,6 +39,10 @@ public static class AwsDeploy
           --azure-tenant-id <id>         Else AZURE_TENANT_ID
           --azure-client-id <id>         Else AZURE_CLIENT_ID
           --azure-client-secret <secret> Else AZURE_CLIENT_SECRET. Printed as ***
+          --bedrock-api-key <key>        Amazon Bedrock API key, stored in Secrets Manager and set as
+                                         AWS_BEARER_TOKEN_BEDROCK. Bedrock then uses it instead of the task
+                                         or instance role. Never read from your environment. Printed as ***.
+                                         On update, omit it to keep the previous key
           --bucket <name>                Bucket for the compiled bundle. Default auto-org-deploy-<account>-<region>
           --allowed-cidr <cidr>          Client IPv4 CIDR for the ALB or EC2 port. Required in the template.
                                          On create, the default is this machine's public IPv4 /32 when four checks agree.
@@ -202,6 +206,7 @@ public static class AwsDeploy
         string? azureTenantId = null;
         string? azureClientId = null;
         string? azureClientSecret = null;
+        string? bedrockApiKey = null;
         string? bucket = null;
         string? allowedCidr = null;
         int? desiredCount = null;
@@ -264,6 +269,9 @@ public static class AwsDeploy
                         break;
                     case "--azure-client-secret":
                         azureClientSecret = Next(arg);
+                        break;
+                    case "--bedrock-api-key":
+                        bedrockApiKey = Next(arg);
                         break;
                     case "--bucket":
                         bucket = Next(arg);
@@ -349,7 +357,8 @@ public static class AwsDeploy
             ExtraParameters: extra,
             Tags: tags.Select(kv => new AwsTag(kv.Key, kv.Value)).ToArray())
         {
-            Target = target
+            Target = target,
+            BedrockApiKey = string.IsNullOrWhiteSpace(bedrockApiKey) ? null : bedrockApiKey.Trim()
         });
     }
 }
@@ -384,6 +393,18 @@ public sealed record AwsDeployOptions(
 {
     /// <summary>ecs (Fargate, ALB, RDS) or ec2 (one instance with Docker Compose).</summary>
     public string Target { get; init; } = "ecs";
+
+    /// <summary>Amazon Bedrock API key for the BedrockApiKey parameter. Null keeps the previous value on update.</summary>
+    public string? BedrockApiKey { get; init; }
+
+    /// <summary>Keeps secrets out of logs and diagnostics.</summary>
+    private bool PrintMembers(StringBuilder builder)
+    {
+        builder.Append("StackName = ").Append(StackName).Append(", Target = ").Append(Target)
+            .Append(", AzureClientSecret = ").Append(AzureClientSecret is null ? "" : "***")
+            .Append(", BedrockApiKey = ").Append(BedrockApiKey is null ? "" : "***");
+        return true;
+    }
 }
 
 public sealed record AwsTag(string Key, string Value);
@@ -418,9 +439,14 @@ public static class AwsDeployPlanner
         "AzureTenantId",
         "AzureClientId",
         "AzureClientSecret",
+        "BedrockApiKeyRevision",
         "DesiredCount",
         "AllowedCidr"
     ];
+
+    /// <summary>A short non-secret token that changes when the key changes, so a rotation restarts the workload.</summary>
+    internal static string KeyRevision(string key) =>
+        Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(key)))[..12].ToLowerInvariant();
 
     public static AwsDeployPlan Build(
         AwsDeployOptions options,
@@ -459,6 +485,14 @@ public static class AwsDeployPlanner
                 && options.OrgPath.EndsWith(".aorg", StringComparison.OrdinalIgnoreCase)
                 ? "dev"
                 : "";
+        }
+        if (options.BedrockApiKey is { } bedrockApiKey)
+        {
+            if (!names.Contains("BedrockApiKey", StringComparer.Ordinal))
+                throw new InvalidOperationException("This template has no BedrockApiKey parameter, so --bedrock-api-key cannot be used with it.");
+            values["BedrockApiKey"] = bedrockApiKey;
+            if (names.Contains("BedrockApiKeyRevision", StringComparer.Ordinal))
+                values["BedrockApiKeyRevision"] = KeyRevision(bedrockApiKey);
         }
         if (options.DesiredCount is int count)
             values["DesiredCount"] = count.ToString(CultureInfo.InvariantCulture);
@@ -542,8 +576,9 @@ public static class AwsDeployPlanner
     }
 
     public static bool IsSecretParameter(string key) =>
-        key.Contains("secret", StringComparison.OrdinalIgnoreCase)
+        !key.EndsWith("Revision", StringComparison.Ordinal)
+        && (key.Contains("secret", StringComparison.OrdinalIgnoreCase)
         || key.Contains("password", StringComparison.OrdinalIgnoreCase)
         || key.Contains("apikey", StringComparison.OrdinalIgnoreCase)
-        || key.Contains("api-key", StringComparison.OrdinalIgnoreCase);
+        || key.Contains("api-key", StringComparison.OrdinalIgnoreCase));
 }

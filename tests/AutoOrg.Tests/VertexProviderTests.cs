@@ -9,7 +9,7 @@ namespace AutoOrg.Tests;
 
 public class VertexProviderTests
 {
-    private static readonly string[] EnvKeys = ["GOOGLE_CLOUD_PROJECT", "GCLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION", "VERTEX_ENDPOINT"];
+    private static readonly string[] EnvKeys = ["GOOGLE_CLOUD_PROJECT", "GCLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION", "VERTEX_ENDPOINT", "VERTEX_API_KEY"];
 
     [Fact]
     public void Bindings_ParseVertexTiers_AndRejectUnsupportedProtocolAndMode()
@@ -132,6 +132,97 @@ public class VertexProviderTests
         {
             foreach (var (key, value) in saved)
                 Environment.SetEnvironmentVariable(key, value);
+        }
+    }
+
+    private static OrgRuntimeConfig VertexConfig(params (string Key, string Value)[] pairs) => new(
+        new Dictionary<string, ModelTierBinding> { ["writer"] = new("gemini-2.5-flash", "", "vertex") },
+        new Dictionary<string, DecisionTierBinding>(),
+        OrgRuntimeConfig.Section("vertex", pairs));
+
+    private static void WithCleanVertexEnv(Action body)
+    {
+        var saved = EnvKeys.ToDictionary(k => k, Environment.GetEnvironmentVariable);
+        try
+        {
+            foreach (var key in EnvKeys)
+                Environment.SetEnvironmentVariable(key, null);
+            body();
+        }
+        finally
+        {
+            foreach (var (key, value) in saved)
+                Environment.SetEnvironmentVariable(key, value);
+        }
+    }
+
+    [Fact]
+    public void ApiKey_PrefersTomlThenVertexApiKeyEnvVar_ThenAdc()
+    {
+        WithCleanVertexEnv(() =>
+        {
+            var adc = VertexSettings.FromConfig(VertexConfig(("project", "acme")));
+            Assert.Null(adc.ApiKey);
+            Assert.Equal(VertexAuthMethod.ApplicationDefaultCredentials, adc.AuthMethod);
+            Assert.Null(VertexSettings.FromConfig(VertexConfig(("api_key", "${MISSING_KEY}"))).ApiKey);
+
+            Environment.SetEnvironmentVariable("VERTEX_API_KEY", "env-key");
+            var fromEnv = VertexSettings.FromConfig(VertexConfig(("project", "acme")));
+            Assert.Equal("env-key", fromEnv.ApiKey);
+            Assert.Equal(VertexAuthMethod.ApiKey, fromEnv.AuthMethod);
+
+            Assert.Equal("toml-key", VertexSettings.FromConfig(VertexConfig(("api_key", "toml-key"))).ApiKey);
+        });
+    }
+
+    [Fact]
+    public void Validate_AcceptsApiKeyWithoutProject_AndExplainsBothOptionsWhenNeitherIsSet()
+    {
+        WithCleanVertexEnv(() =>
+        {
+            var keyed = VertexConfig(("api_key", "k"));
+            new VertexChatDriver(keyed).Validate(keyed);
+
+            var empty = VertexConfig();
+            var ex = Assert.Throws<OrgBindingsValidationException>(() => new VertexChatDriver(empty).Validate(empty));
+            Assert.Contains("GOOGLE_CLOUD_PROJECT", ex.Message);
+            Assert.Contains("VERTEX_API_KEY", ex.Message);
+        });
+    }
+
+    [Fact]
+    public void ApiKey_IsRedactedFromSettingsText()
+    {
+        var text = new VertexSettings("acme", "global", null, "super-secret-vertex-key").ToString();
+        Assert.DoesNotContain("super-secret-vertex-key", text);
+        Assert.Contains("ApiKey = ***", text);
+    }
+
+    [Fact]
+    public async Task ApiKey_UsesExpressModeWithoutProject_AndAuthErrorsSurface()
+    {
+        using var server = new RequestCaptureServer(
+            400,
+            """{"error":{"code":400,"message":"API key not valid. Please pass a valid API key.","status":"INVALID_ARGUMENT"}}""");
+        string? savedProject = Environment.GetEnvironmentVariable("GOOGLE_CLOUD_PROJECT");
+        Environment.SetEnvironmentVariable("GOOGLE_CLOUD_PROJECT", "ignored-project");
+        try
+        {
+            var client = new GoogleGenAIGenerateClient(VertexClientFactory.Create(new VertexSettings("ignored-project", "us-central1", server.Url, "test-vertex-key")));
+            var ex = await Assert.ThrowsAsync<VertexApiException>(() =>
+                client.GenerateAsync(new VertexGenerateRequest("gemini-2.5-flash", "sys", "hi", 16, null, false)));
+            Assert.Equal(400, ex.StatusCode);
+            Assert.Contains("API key not valid", ex.Message);
+            Assert.DoesNotContain("test-vertex-key", ex.Message);
+
+            var request = await server.Request.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.Equal("test-vertex-key", request.Headers["x-goog-api-key"]);
+            Assert.DoesNotContain("projects/", request.PathAndQuery);
+            Assert.Contains("publishers/google/models/gemini-2.5-flash", request.PathAndQuery);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("GOOGLE_CLOUD_PROJECT", savedProject);
         }
     }
 

@@ -1,3 +1,4 @@
+using System.Net;
 using System.Text.Json;
 using Amazon.BedrockRuntime;
 using Amazon.BedrockRuntime.Model;
@@ -413,6 +414,132 @@ public class BedrockProviderTests
         Assert.Contains(engine.FlightLog, e => e.EventKind == "AGENT_EMIT" && e.Detail.Contains("Pong"));
         Assert.Contains(engine.GetExternalOutputs(), e => e.MsgType == "Pong" && Equals(e.Payload["body"], "pong"));
         Assert.True(rounds >= 1);
+    }
+
+    private static readonly string[] BedrockAuthEnvKeys = ["AWS_BEARER_TOKEN_BEDROCK", "AWS_REGION", "AWS_DEFAULT_REGION", "BEDROCK_REGION", "BEDROCK_ENDPOINT_URL"];
+
+    private static OrgRuntimeConfig BedrockConfig(params (string Key, string Value)[] pairs) => new(
+        new Dictionary<string, ModelTierBinding>(),
+        new Dictionary<string, DecisionTierBinding>(),
+        OrgRuntimeConfig.Section("bedrock", pairs));
+
+    private static void WithCleanBedrockEnv(Action body)
+    {
+        var saved = BedrockAuthEnvKeys.ToDictionary(k => k, Environment.GetEnvironmentVariable);
+        try
+        {
+            foreach (var key in BedrockAuthEnvKeys)
+                Environment.SetEnvironmentVariable(key, null);
+            body();
+        }
+        finally
+        {
+            foreach (var (key, value) in saved)
+                Environment.SetEnvironmentVariable(key, value);
+        }
+    }
+
+    [Fact]
+    public void ApiKey_PrefersTomlThenAwsBearerTokenEnvVar_ThenSigV4()
+    {
+        WithCleanBedrockEnv(() =>
+        {
+            var none = BedrockSettings.FromConfig(BedrockConfig(("region", "us-west-2"), ("profile", "dev")));
+            Assert.Null(none.ApiKey);
+            Assert.Equal(BedrockAuthMethod.SigV4, none.AuthMethod);
+
+            Assert.Null(BedrockSettings.FromConfig(BedrockConfig(("api_key", "${MISSING_KEY}"))).ApiKey);
+
+            Environment.SetEnvironmentVariable("AWS_BEARER_TOKEN_BEDROCK", "env-key");
+            var fromEnv = BedrockSettings.FromConfig(BedrockConfig(("region", "us-west-2"), ("profile", "dev")));
+            Assert.Equal("env-key", fromEnv.ApiKey);
+            Assert.Equal(BedrockAuthMethod.ApiKey, fromEnv.AuthMethod);
+            Assert.Equal("dev", fromEnv.Profile);
+
+            var fromToml = BedrockSettings.FromConfig(BedrockConfig(("api_key", " toml-key ")));
+            Assert.Equal("toml-key", fromToml.ApiKey);
+        });
+    }
+
+    [Fact]
+    public void ApiKey_ConfiguresBearerAuthOnTheSdkClient()
+    {
+        var keyed = AmazonBedrockConverseClient.BuildConfig(new BedrockSettings("us-west-2", null, null, "secret-key"));
+        Assert.NotNull(keyed.AWSTokenProvider);
+        Assert.Equal([AmazonBedrockConverseClient.BearerAuthScheme], keyed.AuthSchemePreference);
+
+        var signed = AmazonBedrockConverseClient.BuildConfig(new BedrockSettings("us-west-2", null, null));
+        Assert.Null(signed.AWSTokenProvider);
+    }
+
+    [Fact]
+    public void ApiKey_IsRedactedFromSettingsText()
+    {
+        var text = new BedrockSettings("us-west-2", "dev", null, "super-secret-bedrock-key").ToString();
+        Assert.DoesNotContain("super-secret-bedrock-key", text);
+        Assert.Contains("ApiKey = ***", text);
+        Assert.Contains("AuthMethod = ApiKey", text);
+    }
+
+    [Fact]
+    public async Task ApiKey_IsSentAsBearerToken_AndAuthErrorsSurface()
+    {
+        var handler = new CaptureHandler(HttpStatusCode.Forbidden,
+            """{"Message":"Authentication failed: Please make sure your API Key is valid."}""",
+            "AccessDeniedException");
+        var config = AmazonBedrockConverseClient.BuildConfig(new BedrockSettings("us-west-2", null, "https://bedrock-runtime.test.invalid", "test-bedrock-key"));
+        config.HttpClientFactory = new CaptureHttpClientFactory(handler);
+        config.MaxErrorRetry = 0;
+        using var client = new AmazonBedrockConverseClient(new AmazonBedrockRuntimeClient(config), ownsInner: true);
+        var call = new BedrockConverseCall
+        {
+            ModelId = "amazon.nova-lite-v1:0",
+            Messages = [new BedrockMessage("user", [new BedrockTextBlock("hi")])],
+            MaxTokens = 16
+        };
+
+        var ex = await Assert.ThrowsAsync<BedrockConverseException>(() => client.ConverseAsync(call));
+        Assert.Contains("AccessDenied", ex.Code);
+        Assert.Contains("API Key", ex.Message);
+        Assert.DoesNotContain("test-bedrock-key", ex.Message);
+        Assert.Equal("Bearer test-bedrock-key", handler.Authorization);
+    }
+
+    [Fact]
+    public void ApiKey_ReplacesTheProfile_AndRequiresHttpsEndpoints()
+    {
+        WithCleanBedrockEnv(() =>
+        {
+            // A profile that does not exist is not read when an API key is set.
+            using var client = AmazonBedrockConverseClient.Create(new BedrockSettings("us-west-2", "no-such-profile", null, "k"));
+            Assert.Throws<InvalidOperationException>(() => AmazonBedrockConverseClient.Create(new BedrockSettings("us-west-2", "no-such-profile", null)));
+
+            var cfg = new OrgRuntimeConfig(
+                new Dictionary<string, ModelTierBinding> { ["writer"] = new("amazon.nova-lite-v1:0", "converse", "bedrock") },
+                new Dictionary<string, DecisionTierBinding>(),
+                OrgRuntimeConfig.Section("bedrock", ("region", "us-west-2"), ("api_key", "k"), ("endpoint_url", "http://localhost:4566")));
+            var ex = Assert.Throws<OrgBindingsValidationException>(() => new BedrockChatDriver(cfg).Validate(cfg));
+            Assert.Contains("https://", ex.Message);
+            Assert.DoesNotContain("\"k\"", ex.Message);
+        });
+    }
+
+    private sealed class CaptureHandler(HttpStatusCode status, string body, string errorType) : HttpMessageHandler
+    {
+        public string? Authorization { get; private set; }
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Authorization = request.Headers.Authorization?.ToString();
+            var response = new HttpResponseMessage(status) { Content = new StringContent(body, System.Text.Encoding.UTF8, "application/json") };
+            response.Headers.TryAddWithoutValidation("x-amzn-ErrorType", errorType);
+            return Task.FromResult(response);
+        }
+    }
+
+    private sealed class CaptureHttpClientFactory(HttpMessageHandler handler) : Amazon.Runtime.HttpClientFactory
+    {
+        public override HttpClient CreateHttpClient(Amazon.Runtime.IClientConfig clientConfig) => new(handler, disposeHandler: false);
     }
 
     [Fact]

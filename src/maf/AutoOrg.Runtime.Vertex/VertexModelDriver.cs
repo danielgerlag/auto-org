@@ -85,9 +85,8 @@ public sealed class VertexChatDriver : IOrgModelDriver
         }
 
         var settings = VertexSettings.FromConfig(config);
-        if (string.IsNullOrWhiteSpace(settings.Project))
-            throw new OrgBindingsValidationException(
-                "Vertex AI provider is configured but no project was found. Set [vertex].project or GOOGLE_CLOUD_PROJECT.");
+        if (settings.AuthMethod == VertexAuthMethod.ApplicationDefaultCredentials && string.IsNullOrWhiteSpace(settings.Project))
+            throw new OrgBindingsValidationException(VertexClientFactory.MissingAuthMessage);
         if (settings.Endpoint is { } endpoint
             && (!Uri.TryCreate(endpoint, UriKind.Absolute, out var uri) || (uri.Scheme != Uri.UriSchemeHttps && uri.Scheme != Uri.UriSchemeHttp)))
             throw new OrgBindingsValidationException(
@@ -108,7 +107,7 @@ public sealed class VertexChatDriver : IOrgModelDriver
     public Task<JudgeExecutionResult> EvaluateJudgeAsync(JudgeDecl judge, IReadOnlyList<object?> evidence, CancellationToken cancellationToken)
     {
         var driver = _judge.Value ?? throw new InvalidOperationException(
-            "Judge uses provider 'vertex' but no Vertex AI client is configured. Set [vertex].project or GOOGLE_CLOUD_PROJECT.");
+            "Judge uses provider 'vertex' but no Vertex AI client is configured. Set [vertex].project or GOOGLE_CLOUD_PROJECT, or [vertex].api_key or VERTEX_API_KEY.");
         return driver.EvaluateAsync(judge, evidence, cancellationToken);
     }
 
@@ -118,7 +117,7 @@ public sealed class VertexChatDriver : IOrgModelDriver
             throw new InvalidOperationException(
                 $"Model tier '{request.Agent.ModelTier}' uses provider 'vertex', which only supports protocol '{VertexProviders.Protocol}' (got '{request.Tier.Protocol}').");
         var chat = TryCreateChatClient(request.Tier) ?? throw new InvalidOperationException(
-            $"Model tier '{request.Agent.ModelTier}' uses provider 'vertex' but no Vertex AI client is configured. Set [vertex].project or GOOGLE_CLOUD_PROJECT.");
+            $"Model tier '{request.Agent.ModelTier}' uses provider 'vertex' but no Vertex AI client is configured. Set [vertex].project or GOOGLE_CLOUD_PROJECT, or [vertex].api_key or VERTEX_API_KEY.");
         AIAgent agent = new ChatClientAgent(
             chatClient: request.Wrap(chat),
             instructions: request.Instructions,

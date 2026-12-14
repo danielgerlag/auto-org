@@ -167,6 +167,7 @@ Internet ──► global external Application Load Balancer :80 (and :443 with 
 | `enable_admin_port` | `false` | Sets `AORG_ADMIN_PORT=8081`. The load balancer stays on 8080 |
 | `model_provider` | `none` | `foundry` writes `[foundry]` bindings for every tier name the shipped examples use |
 | `model_id`, `foundry_endpoint`, `azure_tenant_id`, `azure_client_id`, `azure_client_secret` | empty | Foundry settings. The client secret is stored in Secret Manager as `<name>-azure-client-secret` |
+| `vertex_api_key`, `bedrock_api_key` | empty | Model provider API keys for orgs that use Vertex AI or Amazon Bedrock tiers. Stored in Secret Manager as `<name>-vertex-api-key` and `<name>-bedrock-api-key`, and set as `VERTEX_API_KEY` and `AWS_BEARER_TOKEN_BEDROCK` |
 
 The module rejects combinations that cannot work: Orleans on Cloud Run, `server_mode = "api"` with an Orleans provider, `state_store = "gcs"` on VMs or with `server_mode = "api"`, a `domain` without the load balancer, and ARM64 on Cloud Run.
 
@@ -299,6 +300,7 @@ aorg undeploy gcp --project my-project
 | `--platform` | `cloudrun` | `compute` for VMs. `--orleans-provider` alone selects `compute` |
 | `--orleans-provider`, `--instance-count`, `--server-mode`, `--image`, `--domain` | | The matching Terraform variables |
 | `--model-provider`, `--model-id`, `--foundry-endpoint`, `--azure-tenant-id`, `--azure-client-id`, `--azure-client-secret` | | Foundry settings. The Foundry values also come from `FOUNDRY_ENDPOINT`, `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, and `AZURE_CLIENT_SECRET` |
+| `--vertex-api-key`, `--bedrock-api-key` | | A [Vertex AI](./vertex.md#api-keys) or [Amazon Bedrock](./bedrock.md#api-keys) API key. Passed to Terraform in the environment, never saved with the stack variables, never read from your environment, and printed as `***`. Pass them on every deploy that should keep them |
 | `--allowed-cidr` | see below | `allowed_cidr` |
 | `--var key=value` | | Any other variable, such as `--var vpc_egress=all-traffic` or `--var zones=us-central1-a,us-central1-b`. Repeatable |
 | `--label key=value` | `project=auto-org` | Labels. Repeatable. `project` sets `project_label` |
@@ -331,6 +333,8 @@ Neither the Cloud Run service definition nor the VM metadata contains a password
 | `<name>-db-password` | `PG_PASSWORD` |
 | `<name>-orleans-conn` | `ORLEANS_STORAGE_CONN` |
 | `<name>-azure-client-secret` | `AZURE_CLIENT_SECRET` |
+| `<name>-vertex-api-key` | `VERTEX_API_KEY` |
+| `<name>-bedrock-api-key` | `AWS_BEARER_TOKEN_BEDROCK` |
 
 The generated `aorg.toml` uses `${VAR}` expansion:
 

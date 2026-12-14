@@ -496,6 +496,39 @@ public class GcpDeployCommandTests
         }
     }
 
+    [Fact]
+    public async Task ProcessTerraform_OmittedProviderKeyFlags_OverrideKeysInheritedFromTheCallersEnvironment()
+    {
+        if (OperatingSystem.IsWindows())
+            return;
+        var dir = Directory.CreateTempSubdirectory("aorg-tf-").FullName;
+        var saved = new[] { "TF_VAR_vertex_api_key", "TF_VAR_bedrock_api_key" }
+            .ToDictionary(name => name, Environment.GetEnvironmentVariable);
+        try
+        {
+            Environment.SetEnvironmentVariable("TF_VAR_vertex_api_key", "inherited-vertex");
+            Environment.SetEnvironmentVariable("TF_VAR_bedrock_api_key", "inherited-bedrock");
+            var script = WriteScript(dir, "echo \"vertex=[$TF_VAR_vertex_api_key] bedrock=[$TF_VAR_bedrock_api_key]\"");
+            var stdout = new StringWriter();
+            var env = GcpDeployRunner.TerraformEnvironment("p1", null, new Dictionary<string, string>());
+
+            await new ProcessTerraform(script).RunAsync(dir, ["apply"], env, stdout, new StringWriter(), CancellationToken.None);
+
+            Assert.Contains("vertex=[] bedrock=[]", stdout.ToString());
+
+            var supplied = GcpDeployRunner.TerraformEnvironment("p1", null, new Dictionary<string, string> { ["vertex_api_key"] = "from-flag" });
+            stdout = new StringWriter();
+            await new ProcessTerraform(script).RunAsync(dir, ["apply"], supplied, stdout, new StringWriter(), CancellationToken.None);
+            Assert.Contains("vertex=[from-flag] bedrock=[]", stdout.ToString());
+        }
+        finally
+        {
+            foreach (var (name, value) in saved)
+                Environment.SetEnvironmentVariable(name, value);
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
     private static string WriteScript(string dir, string body)
     {
         var path = Path.Combine(dir, "terraform.sh");
