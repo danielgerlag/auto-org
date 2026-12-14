@@ -160,8 +160,8 @@ public static class OrgModelChecker
         private static string FormatValue(object? v) => v switch
         {
             null => "null",
-            string str => str,
-            IEnumerable<string> set => "[" + string.Join(",", set.OrderBy(x => x, StringComparer.Ordinal)) + "]",
+            string str => QuoteString(str),
+            IEnumerable<string> set => "[" + string.Join(",", set.OrderBy(x => x, StringComparer.Ordinal).Select(QuoteString)) + "]",
             IReadOnlyDictionary<string, object?> dict => "{" + string.Join(",", dict.OrderBy(kv => kv.Key, StringComparer.Ordinal)
                 .Select(kv => $"{kv.Key}={FormatValue(kv.Value)}")) + "}",
             IDictionary<string, object?> dict => "{" + string.Join(",", dict.OrderBy(kv => kv.Key, StringComparer.Ordinal)
@@ -172,6 +172,8 @@ public static class OrgModelChecker
             System.Collections.IEnumerable seq => "<" + string.Join(",", seq.Cast<object?>().Select(FormatValue)) + ">",
             _ => v.ToString() ?? "null"
         };
+
+        private static string QuoteString(string s) => System.Text.Json.JsonSerializer.Serialize(s);
 
         public string Summarize()
         {

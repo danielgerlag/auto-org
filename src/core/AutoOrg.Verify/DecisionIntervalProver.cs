@@ -34,13 +34,13 @@ public static class DecisionIntervalProver
     {
         var results = new List<DecisionProofResult>();
 
-        // Structured Judgment<J> tables are verified via OrgModelChecker threshold cells
-        if (dec.Params.Any(p => IsJudgmentType(p.TypeName)))
-            return results;
-
         if (HasCompoundArithmetic(dec))
             return Unprovable(dec,
                 "Compound arithmetic (+ / -) in condition requires symbolic SMT verification (run Python Z3 verifier)");
+
+        // Structured Judgment<J> tables are verified via OrgModelChecker threshold cells
+        if (dec.Params.Any(p => IsJudgmentType(p.TypeName)))
+            return results;
 
         var paramKinds = new Dictionary<string, ParamKind>(StringComparer.Ordinal);
         foreach (var p in dec.Params)

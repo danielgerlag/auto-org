@@ -113,6 +113,19 @@ public class V1CliAndBindingsTests
     }
 
     [Fact]
+    public void DecisionIntervalProver_RejectsArithmeticEvenWithJudgmentParam()
+    {
+        var spec = AorgParser.Parse("""
+            org JudgmentArith {
+              enum Verdict { Ok, Bad }
+              decision D(j: Judgment<Verdict>, x: Float) -> Str by table(unique) { when x + x < 0 => "A" }
+            }
+            """);
+        var proofs = DecisionIntervalProver.VerifyAll(spec);
+        Assert.Contains(proofs, p => p.PropertyName == "UniversalCompleteness" && !p.Proved);
+    }
+
+    [Fact]
     public void DecisionIntervalProver_NumbersResultTunablesLikeRuntime()
     {
         var spec = AorgParser.Parse("""

@@ -279,6 +279,39 @@ public sealed class FormalProofSoundnessTests
     }
 
     [Fact]
+    public void SetPayloadsWithCommaElements_AreNotMergedByFingerprint()
+    {
+        const string src = """
+            org CommaSetFingerprint version "1.0" {
+              msg Go(id: Id)
+              msg Snap(id: Id, tags: Set<Str>)
+              tool Oracle { effect: pure op pick(id: Id) -> Str }
+              actor A keyed_by(id: Id) {
+                state { done: Bool = false }
+                on g: Go from Ext {
+                  let r = call Oracle.pick(g.id)
+                  if r == "a" { emit Snap(g.id, {r, "b"}) -> B } else { emit Snap(g.id, {r}) -> B }
+                  done = true
+                }
+              }
+              actor B keyed_by(id: Id) {
+                state { bad: Bool = false }
+                on s: Snap from A { bad = size(s.tags) == 1 }
+              }
+              verify V {
+                bounds { Id: {"K1"} pick: {"a", "a,b"} MaxMailboxes: {4} MaxAgentSteps: {1} }
+                world_emit Ext : Go -> A
+                invariant NeverSingleton: always forall b in B: !b.bad
+              }
+            }
+            """;
+        var spec = AorgParser.Parse(src);
+        var report = OrgModelChecker.Verify(spec, spec.Verifications[0]);
+        Assert.False(report.Passed);
+        Assert.Contains("NeverSingleton", report.ViolatedProperty ?? "");
+    }
+
+    [Fact]
     public void TunableEnvelope_And_IncompleteDecisionTable_AreSoundInBothVerifiers()
     {
         const string tunableBug = """
