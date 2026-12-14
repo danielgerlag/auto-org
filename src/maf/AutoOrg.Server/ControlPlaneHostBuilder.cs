@@ -136,11 +136,11 @@ public static class ControlPlaneHostBuilder
                 var boundTools = tools.Select(t => t.ToolName).ToHashSet(StringComparer.Ordinal);
                 foreach (var decl in bundle.Spec.Tools)
                     if (!boundTools.Contains(decl.Name))
-                        tools.Add(new MockToolAdapter(decl.Name));
+                        tools.Add(new RecordingMockToolAdapter(decl));
                 if (bundle.Spec.ExternFunctions.Count > 0)
                 {
                     var boundExt = cfg.ExternBindings?.Keys.ToHashSet(StringComparer.Ordinal) ?? [];
-                    externs = new MockExternFallbackDispatcher(externs, boundExt, bundle.Spec.ExternFunctions);
+                    externs = new MockExternFallbackDispatcher(externs, boundExt, bundle.Spec);
                 }
             }
 

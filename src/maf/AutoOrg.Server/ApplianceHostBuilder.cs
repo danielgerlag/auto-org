@@ -109,12 +109,12 @@ public static class ApplianceHostBuilder
             var boundTools = tools.Select(t => t.ToolName).ToHashSet(StringComparer.Ordinal);
             foreach (var decl in bundle.Spec.Tools)
                 if (!boundTools.Contains(decl.Name))
-                    tools.Add(new MockToolAdapter(decl.Name));
+                    tools.Add(new RecordingMockToolAdapter(decl));
 
             if (bundle.Spec.ExternFunctions.Count > 0)
             {
                 var boundExterns = config.ExternBindings?.Keys.ToHashSet(StringComparer.Ordinal) ?? [];
-                externs = new MockExternFallbackDispatcher(externs, boundExterns, bundle.Spec.ExternFunctions);
+                externs = new MockExternFallbackDispatcher(externs, boundExterns, bundle.Spec);
             }
         }
 
@@ -1094,13 +1094,6 @@ public static class ApplianceHostBuilder
     }
 }
 
-internal sealed class MockToolAdapter(string toolName) : IOrgToolAdapter
-{
-    public string ToolName => toolName;
-    public Task<object?> InvokeAsync(string opName, OrgCallContext ctx, IReadOnlyDictionary<string, object?> args, CancellationToken ct = default)
-        => Task.FromResult<object?>($"MOCK_OK:{toolName}.{opName}(idem={ctx.IdempotencyKey ?? "none"})");
-}
-
 internal sealed class ActionDisposable(Action onDispose) : IDisposable
 {
     private int _disposed;
@@ -1114,24 +1107,15 @@ internal sealed class ActionDisposable(Action onDispose) : IDisposable
 internal sealed class MockExternFallbackDispatcher(
     IOrgExternDispatcher? inner,
     IReadOnlySet<string> boundExternNames,
-    IReadOnlyList<ExternFnDecl> externDecls) : IOrgExternDispatcher
+    OrgSpec spec) : IOrgExternDispatcher
 {
-    private readonly Dictionary<string, ExternFnDecl> _decls = externDecls.ToDictionary(e => e.Name, StringComparer.Ordinal);
+    private readonly ContractSatisfyingMockExternDispatcher _mock = new(spec);
 
     public async Task<object?> InvokeAsync(string externName, OrgCallContext ctx, IReadOnlyDictionary<string, object?> args, CancellationToken ct = default)
     {
         if (inner is not null && boundExternNames.Contains(externName))
             return await inner.InvokeAsync(externName, ctx, args, ct).ConfigureAwait(false);
-
-        if (!_decls.TryGetValue(externName, out var decl))
-            return 0;
-        return decl.ReturnType switch
-        {
-            "Bool" => true,
-            "Int" => 0,
-            "Float" => 0.0,
-            _ => $"mock:{externName}"
-        };
+        return await _mock.InvokeAsync(externName, ctx, args, ct).ConfigureAwait(false);
     }
 }
 
