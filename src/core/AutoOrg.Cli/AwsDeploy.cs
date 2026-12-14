@@ -431,7 +431,8 @@ public static class AwsDeployPlanner
         string? orgUrl,
         string? orgBucket,
         string? templateUrl,
-        string? templateBody)
+        string? templateBody,
+        IReadOnlySet<string>? existingParameterKeys = null)
     {
         var names = AwsDeploy.ReadParameterNames(templateYaml);
         if (names.Count == 0)
@@ -452,11 +453,12 @@ public static class AwsDeployPlanner
         };
         if (names.Contains("OrgKind", StringComparer.Ordinal))
             values["OrgKind"] = orgUrl is not null && orgUrl.Split('?')[0].EndsWith(".orgir.json", StringComparison.OrdinalIgnoreCase) ? "orgir" : "aorg";
-        if (names.Contains("ProofPolicy", StringComparer.Ordinal)
-            && options.OrgPath is not null
-            && options.OrgPath.EndsWith(".aorg", StringComparison.OrdinalIgnoreCase))
+        if (names.Contains("ProofPolicy", StringComparer.Ordinal))
         {
-            values["ProofPolicy"] = "dev";
+            values["ProofPolicy"] = options.OrgPath is not null
+                && options.OrgPath.EndsWith(".aorg", StringComparison.OrdinalIgnoreCase)
+                ? "dev"
+                : "";
         }
         if (options.DesiredCount is int count)
             values["DesiredCount"] = count.ToString(CultureInfo.InvariantCulture);
@@ -477,7 +479,7 @@ public static class AwsDeployPlanner
         {
             if (values.TryGetValue(name, out var value))
                 parameters.Add(new AwsParameter(name, value, UsePreviousValue: false));
-            else if (stackExists)
+            else if (stackExists && (existingParameterKeys is null || existingParameterKeys.Contains(name)))
                 parameters.Add(new AwsParameter(name, null, UsePreviousValue: true));
         }
 

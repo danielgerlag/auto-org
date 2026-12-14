@@ -257,6 +257,30 @@ public class GcpDeployCommandTests
     }
 
     [Fact]
+    public async Task Execute_AutomaticAorgProofPolicy_IsNotPersistedToSavedVars_WhileExplicitOverrideIs()
+    {
+        var specPath = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "examples/learning-curve/01-hello-actor.aorg"));
+        var cloud = new FakeCloud();
+        var tf1 = new FakeTerraform();
+        var code1 = await GcpDeployRunner.ExecuteAsync(
+            Options() with { OrgPath = specPath, AllowedCidr = "203.0.113.4/32" },
+            "p1", "us-central1", cloud, tf1, new StringWriter(), new StringWriter(), CancellationToken.None);
+        Assert.Equal(0, code1);
+        Assert.Contains("\"proof_policy\": \"dev\"", tf1.TfVars);
+        var saved1 = JsonNode.Parse(cloud.Objects["p1-aorg-tfstate/auto-org/aorg.tfvars.json"])!;
+        Assert.Null(saved1["proof_policy"]);
+
+        // Explicit --var proof_policy=dev IS persisted across deploys
+        var tf2 = new FakeTerraform();
+        var code2 = await GcpDeployRunner.ExecuteAsync(
+            Options() with { ExtraVariables = new Dictionary<string, JsonNode> { ["proof_policy"] = JsonValue.Create("dev")! } },
+            "p1", "us-central1", cloud, tf2, new StringWriter(), new StringWriter(), CancellationToken.None);
+        Assert.Equal(0, code2);
+        var saved2 = JsonNode.Parse(cloud.Objects["p1-aorg-tfstate/auto-org/aorg.tfvars.json"])!;
+        Assert.Equal("dev", (string?)saved2["proof_policy"]);
+    }
+
+    [Fact]
     public void Parse_RejectsApiModeWithAnOrleansProvider()
     {
         var error = Assert.IsType<GcpDeployParseResult.Error>(GcpDeploy.Parse(["gcp", "--server-mode", "api", "--orleans-provider", "postgres"], forceDestroy: false));

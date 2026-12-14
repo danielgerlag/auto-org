@@ -225,8 +225,11 @@ public static class GcpDeployRunner
                 return code;
 
             // Save before applying so a partly applied change can still be repaired or destroyed with these variables.
+            // Keep automatic .aorg proof_policy fallbacks out of saved variables; only persist explicit overrides.
             var persisted = (JsonObject)vars.DeepClone();
             persisted["org_file"] = "";
+            if (!options.ExtraVariables.ContainsKey("proof_policy") && previous?["proof_policy"] is null)
+                persisted.Remove("proof_policy");
             await cloud.WriteObjectAsync(bucket, varsKey, persisted.ToJsonString(new JsonSerializerOptions { WriteIndented = true }), ct).ConfigureAwait(false);
 
             code = await terraform.RunAsync(workDir, ["apply", "-input=false", "-no-color", planFile], env, stdout, stderr, ct).ConfigureAwait(false);

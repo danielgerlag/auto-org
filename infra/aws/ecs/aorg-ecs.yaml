@@ -274,6 +274,13 @@ Rules:
     Assertions:
       - Assert: !Not [!Equals [!Ref TaskNetwork, endpoints]]
         AssertDescription: OrleansProvider=postgres needs internet; use TaskNetwork nat/public or redis.
+  OrleansNotInApiMode:
+    RuleCondition: !And
+      - !Not [!Equals [!Ref OrleansProvider, none]]
+      - !Equals [!Ref OrgSource, url]
+    Assertions:
+      - Assert: !Not [!Equals [!Ref OrgSourceUrl, '']]
+        AssertDescription: OrleansProvider requires appliance mode (set OrgSourceUrl or OrgSource=image).
 
 Conditions:
   AdminPort: !Equals [!Ref EnableAdminPort, 'true']
@@ -293,6 +300,9 @@ Conditions:
   ApiMode: !And
     - !Condition UseLaunchOrg
     - !Equals [!Ref OrgSourceUrl, '']
+  UseEfsApiRegistry: !And
+    - !Condition ApiMode
+    - !Condition UseEfs
   UseBundle: !And
     - !Condition UseLaunchOrg
     - !Not [!Condition ApiMode]
@@ -1371,6 +1381,11 @@ Resources:
               Value: !If [ApiMode, '', !If [UseBundle, '/config/org.orgir.json', '']]
             - Name: AORG_BINDINGS
               Value: /config/aorg.toml
+            - !If
+              - UseEfsApiRegistry
+              - Name: AORG_REGISTRY_DIR
+                Value: /state/registry
+              - !Ref AWS::NoValue
             - Name: AORG_PROOF_POLICY
               Value: !Ref ProofPolicy
             - Name: AORG_MOCK_TOOLS

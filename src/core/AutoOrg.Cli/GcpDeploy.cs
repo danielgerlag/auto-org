@@ -345,8 +345,12 @@ public static class GcpDeployPlanner
         if (options.InstanceCount is int count)
             vars["instance_count"] = count;
         vars["org_file"] = orgFile ?? "";
-        if (options.OrgPath is not null && options.OrgPath.EndsWith(".aorg", StringComparison.OrdinalIgnoreCase))
+        if (vars["proof_policy"] is null
+            && options.OrgPath is not null
+            && options.OrgPath.EndsWith(".aorg", StringComparison.OrdinalIgnoreCase))
+        {
             vars["proof_policy"] = "dev";
+        }
 
         if (previous is null || options.LabelsSet)
         {

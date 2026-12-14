@@ -271,12 +271,51 @@ public class AwsDeployCommandTests
         Assert.DoesNotContain("ExampleOrg:", embedded);
         Assert.DoesNotContain("01-hello-actor.aorg", embedded);
         Assert.DoesNotContain("03-add-an-agent.aorg", embedded);
+        Assert.Contains("OrleansNotInApiMode:", embedded);
+        Assert.Contains("AORG_REGISTRY_DIR", embedded);
+        Assert.Contains("/state/registry", embedded);
 
         var ec2 = AwsDeploy.ReadEmbeddedTemplate("ec2");
         Assert.DoesNotContain("ExampleOrg:", ec2);
         Assert.DoesNotContain("OrgKind:", ec2);
         Assert.DoesNotContain("01-hello-actor.aorg", ec2);
         Assert.DoesNotContain("03-add-an-agent.aorg", ec2);
+    }
+
+    [Fact]
+    public void Planner_RecomputesProofPolicy_AndOmitsUsePreviousValueForNewTemplateParameters()
+    {
+        var aorgPlan = AwsDeployPlanner.Build(
+            SampleOptions() with { OrgPath = "desk.aorg" },
+            "us-west-2",
+            TinyTemplate,
+            "embedded",
+            stackExists: true,
+            orgUrl: "s3://b/org.orgir.json",
+            orgBucket: "b",
+            templateUrl: null,
+            templateBody: TinyTemplate);
+        var aorgPolicy = aorgPlan.Parameters.Single(p => p.Key == "ProofPolicy");
+        Assert.False(aorgPolicy.UsePreviousValue);
+        Assert.Equal("dev", aorgPolicy.Value);
+
+        // Deploying a pre-sealed .orgir.json after a .aorg clears ProofPolicy back to "" instead of UsePreviousValue=true
+        var bundlePlan = AwsDeployPlanner.Build(
+            SampleOptions() with { OrgPath = "desk.orgir.json" },
+            "us-west-2",
+            TinyTemplate,
+            "embedded",
+            stackExists: true,
+            orgUrl: "s3://b/org.orgir.json",
+            orgBucket: "b",
+            templateUrl: null,
+            templateBody: TinyTemplate,
+            existingParameterKeys: new HashSet<string>(StringComparer.Ordinal) { "ImageUri", "AllowedCidr" });
+        var bundlePolicy = bundlePlan.Parameters.Single(p => p.Key == "ProofPolicy");
+        Assert.False(bundlePolicy.UsePreviousValue);
+        Assert.Equal("", bundlePolicy.Value);
+        // DbInstanceClass is absent from existingParameterKeys, so it must NOT be sent with UsePreviousValue=true
+        Assert.DoesNotContain(bundlePlan.Parameters, p => p.Key == "DbInstanceClass");
     }
 
     [Fact]
