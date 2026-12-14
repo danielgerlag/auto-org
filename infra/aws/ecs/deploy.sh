@@ -53,7 +53,7 @@ aws_cli cloudformation deploy \
     "ToolSinkImageUri=${REG}/${SINK_REPO}:${IMAGE_TAG}" \
     "OrgSource=image" \
     "ProjectTag=${PROJECT_TAG}" \
-    "${EXTRA[@]}" \
+    ${EXTRA[@]+"${EXTRA[@]}"} \
     "$@"
 
 aws_cli cloudformation describe-stacks \

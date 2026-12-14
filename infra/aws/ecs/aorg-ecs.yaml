@@ -96,7 +96,7 @@ Parameters:
     Type: String
     Default: none
     AllowedValues: [none, postgres, redis]
-    Description: none, postgres, or redis. postgres and redis set AORG_CLUSTER=orleans. postgres uses RDS. redis adds ElastiCache.
+    Description: none, postgres, or redis. postgres and redis set AORG_CLUSTER=orleans. postgres uses RDS and needs internet (not TaskNetwork=endpoints). redis adds ElastiCache.
   RedisNodeType:
     Type: String
     Default: cache.t4g.micro
@@ -121,7 +121,7 @@ Parameters:
     Type: String
     Default: postgres
     AllowedValues: [postgres, efs]
-    Description: postgres stores actors in RDS. efs stores json_dir on EFS; keep DesiredCount at 1.
+    Description: postgres stores actors in RDS. efs stores json_dir on EFS; DesiredCount must be 1 and deploys stop the old task first.
   BootstrapImageUri:
     Type: String
     Default: public.ecr.aws/amazonlinux/amazonlinux:2023
@@ -192,7 +192,7 @@ Parameters:
     Type: String
     Default: aorg
     AllowedValues: [aorg, orgir]
-    Description: aorg compiles source on boot. orgir loads a sealed bundle and sets AORG_PROOF_POLICY=dev.
+    Description: aorg compiles source on boot. orgir loads a sealed bundle and sets AORG_PROOF_POLICY=dev; it applies only when ExampleOrg=url.
   OrgBucketName:
     Type: String
     Default: ''
@@ -263,6 +263,21 @@ Mappings:
         \endif
         COMMIT;
         E
+Rules:
+  EfsSingleTask:
+    RuleCondition: !Equals [!Ref StateStore, efs]
+    Assertions:
+      - Assert: !Equals [!Ref DesiredCount, '1']
+        AssertDescription: StateStore=efs keeps json_dir on one EFS volume with a single writer; DesiredCount must be 1.
+  OrleansSchemaNeedsInternet:
+    RuleCondition: !Equals [!Ref OrleansProvider, postgres]
+    Assertions:
+      - Assert: !Not [!Equals [!Ref TaskNetwork, endpoints]]
+        AssertDescription: >
+          OrleansProvider=postgres runs an orleans-schema init container that pulls from public.ecr.aws and
+          downloads the Orleans SQL scripts from GitHub. TaskNetwork=endpoints has no internet path; use nat or
+          public, or OrleansProvider=redis.
+
 Conditions:
   AdminPort: !Equals [!Ref EnableAdminPort, 'true']
   HasCert: !Not [!Equals [!Ref CertificateArn, '']]
@@ -281,6 +296,7 @@ Conditions:
   UseLaunchOrg: !Not [!Condition UseImageOrg]
   UseBundle: !And
     - !Condition UseLaunchOrg
+    - !Equals [!Ref ExampleOrg, url]
     - !Equals [!Ref OrgKind, orgir]
   HasOrgBucket: !Not [!Equals [!Ref OrgBucketName, '']]
   NeedTaskRole: !Or
@@ -968,8 +984,18 @@ Resources:
       Port: 80
       Protocol: HTTP
       DefaultActions:
-        - Type: forward
-          TargetGroupArn: !Ref Tg
+        - !If
+          - HasCert
+          - Type: redirect
+            RedirectConfig:
+              Protocol: HTTPS
+              Port: '443'
+              Host: '#{host}'
+              Path: '/#{path}'
+              Query: '#{query}'
+              StatusCode: HTTP_301
+          - Type: forward
+            TargetGroupArn: !Ref Tg
   HttpsListener:
     Type: AWS::ElasticLoadBalancingV2::Listener
     Condition: HasCert
@@ -1455,8 +1481,9 @@ Resources:
       TaskDefinition: !If [UseImageOrg, !Ref AorgTask, !Ref AorgLaunchTask]
       HealthCheckGracePeriodSeconds: 300
       DeploymentConfiguration:
-        MinimumHealthyPercent: 100
-        MaximumPercent: 200
+        # json_dir on EFS has a single writer: stop the old task before starting the new one.
+        MinimumHealthyPercent: !If [UseEfs, 0, 100]
+        MaximumPercent: !If [UseEfs, 100, 200]
         DeploymentCircuitBreaker:
           Enable: true
           Rollback: true
