@@ -87,6 +87,11 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
     /// The boolean requests receiver-commit completion only; descendants remain durable for the existing recovery sweep.
     /// </summary>
     public Func<string, string, OrgEnvelope, bool, CancellationToken, Task<bool>>? ClusterActorForwarder { get; set; }
+    /// <summary>
+    /// When true and <see cref="ClusterActorForwarder"/> is set, stateless actors are also forwarded
+    /// instead of executing locally (used by Orleans to route stateless actors to <c>IOrgStatelessWorkerGrain</c>).
+    /// </summary>
+    public bool ForwardStatelessActors { get; set; }
     /// <summary>Optional hook invoked after an actor turn executes locally (actorName, key, msgType, outcome).</summary>
     public Action<string, string, string, string, string>? OnActorTurnExecuted { get; set; }
     public event Action<RealtimeOrgSignal>? OnSignal;
@@ -540,8 +545,8 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
             ? kv.ToString()!
             : "__singleton__";
 
-        // Stateless actors execute locally on the ingress pod with zero cluster forwarding, zero locks, and zero persistence!
-        if (actor.IsStateless)
+        // Stateless actors execute locally on the ingress pod unless the host explicitly forwards them (e.g. Orleans stateless worker grains)
+        if (actor.IsStateless && !(ForwardStatelessActors && ClusterActorForwarder is not null))
         {
             await ExecuteStatelessActorTurnAsync(actor, env, ct).ConfigureAwait(false);
             return;

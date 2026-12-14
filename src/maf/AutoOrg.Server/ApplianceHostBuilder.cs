@@ -834,11 +834,25 @@ public static class ApplianceHostBuilder
         if (approvalMode == "webhook" && HasApprovalGates(bundle.Spec))
             throw new NotSupportedException("--approvals webhook is not supported with --cluster orleans; use --approvals deferred (GET /v1/approvals/pending, POST /v1/approvals/{requestId}/decide).");
 
-        var memory = new ScopedMemoryBroker(bundle.Spec, config.MemoryBindings, config.BaseDirectory);
+        var engine = new OrgFabricEngine(
+            bundle,
+            options.EffectiveProofPolicy,
+            config,
+            tools,
+            approvalBroker,
+            externs,
+            actorStateStore: new InMemoryActorStateStore(),
+            reminderStore: new InMemoryReminderStore());
+        var memory = engine.Memory;
         var egressUrl = config.ServerBinding?.EgressWebhookUrl;
         var egressSecret = config.ServerBinding?.EgressHmacSecret;
         HttpClient? egressHttp = !string.IsNullOrWhiteSpace(egressUrl) ? new HttpClient { Timeout = TimeSpan.FromSeconds(15) } : null;
         if (egressHttp is not null) disposables.Add(egressHttp);
+        if (!string.IsNullOrWhiteSpace(egressUrl))
+        {
+            var egress = new WebhookEgressDispatcher(engine, egressUrl, egressSecret);
+            disposables.Add(egress);
+        }
 
         builder.Services.AddSingleton(bundle);
         builder.Services.AddSingleton(memory);
@@ -846,7 +860,7 @@ public static class ApplianceHostBuilder
             new OrleansApprovalGateway(bundle, sp.GetRequiredService<IGrainFactory>(), config, autoApprove: approvalMode == "auto"));
         builder.Services.AddSingleton<IOrleansEffectHost>(sp =>
             new DeclarativeOrleansEffectHost(bundle, sp.GetRequiredService<IGrainFactory>(), tools, externs, memory, egressUrl, egressSecret, egressHttp,
-                sp.GetRequiredService<OrleansApprovalGateway>()));
+                sp.GetRequiredService<OrleansApprovalGateway>(), engine));
 
         builder.UseOrleans(silo =>
         {
@@ -907,6 +921,36 @@ public static class ApplianceHostBuilder
         var app = builder.Build();
         security.ConfigureMiddleware(app, options);
 
+        var orleansGrains = app.Services.GetRequiredService<IGrainFactory>();
+        var actorDecls = bundle.Spec.Actors.ToDictionary(a => a.Name, StringComparer.Ordinal);
+        engine.ForwardStatelessActors = true;
+        engine.ClusterActorForwarder = async (actorName, key, env, _, _) =>
+        {
+            if (!actorDecls.TryGetValue(actorName, out var actorDecl))
+                return false;
+            var dto = new OrleansEnvelopeDto
+            {
+                EnvelopeId = env.EnvelopeId,
+                CorrelationId = env.CorrelationId,
+                Sender = env.Sender,
+                Target = env.Target,
+                MsgType = env.MsgType,
+                PayloadJson = env.Payload.ToDictionary(
+                    k => k.Key,
+                    k => JsonSerializer.Serialize(k.Value is IEnumerable<string> set ? set.ToArray() : k.Value),
+                    StringComparer.Ordinal)
+            };
+            try
+            {
+                await OrleansOrgRouter.DeliverAsync(orleansGrains, actorDecl, key, dto).ConfigureAwait(false);
+            }
+            catch (OrgAclDeniedException ex)
+            {
+                throw new OrgSecurityViolationException(ex.Message);
+            }
+            return true;
+        };
+
         app.MapGet("/healthz", () => Results.Json(new
         {
             ok = true,
@@ -962,23 +1006,42 @@ public static class ApplianceHostBuilder
             var payload = ServerJsonHelpers.ConvertPayload(obj["payload"]?.AsObject());
 
             var actor = bundle.Spec.Actors.FirstOrDefault(a => a.Name == target);
-            if (actor is null) return Results.NotFound(new { error = $"Unknown actor '{target}'." });
-            var key = actor.KeyBy is not null && payload.TryGetValue(actor.KeyBy.Name, out var kv) && kv is not null
-                ? kv.ToString()! : "__singleton__";
+            var isAgent = actor is null && bundle.Spec.Agents.Any(a => a.Name == target);
+            if (actor is null && !isAgent)
+                return Results.NotFound(new { error = $"Unknown actor or agent '{target}'." });
 
-            var dto = new OrleansEnvelopeDto
-            {
-                EnvelopeId = envId,
-                CorrelationId = corrId,
-                Sender = sender,
-                Target = target,
-                MsgType = msgType,
-                PayloadJson = payload.ToDictionary(k => k.Key, k => JsonSerializer.Serialize(k.Value), StringComparer.Ordinal)
-            };
             try
             {
-                var outcome = await OrleansOrgRouter.DeliverAsync(grains, actor, key, dto);
-                return Results.Json(new { ok = true, outcome, correlationId = corrId, envelopeId = envId, ingressPod = options.PodIp });
+                if (actor is not null)
+                {
+                    var key = actor.KeyBy is not null && payload.TryGetValue(actor.KeyBy.Name, out var kv) && kv is not null
+                        ? kv.ToString()! : "__singleton__";
+
+                    var dto = new OrleansEnvelopeDto
+                    {
+                        EnvelopeId = envId,
+                        CorrelationId = corrId,
+                        Sender = sender,
+                        Target = target,
+                        MsgType = msgType,
+                        PayloadJson = payload.ToDictionary(k => k.Key, k => JsonSerializer.Serialize(k.Value), StringComparer.Ordinal)
+                    };
+                    var outcome = await OrleansOrgRouter.DeliverAsync(grains, actor, key, dto);
+                    return Results.Json(new { ok = true, outcome, correlationId = corrId, envelopeId = envId, ingressPod = options.PodIp });
+                }
+
+                var priorOutputCount = engine.GetExternalOutputs(corrId).Count;
+                await engine.SubmitExternalAsync(corrId, sender, target, msgType, payload, envId, ctx.RequestAborted);
+                var outs = engine.GetExternalOutputs(corrId).Skip(priorOutputCount).ToList();
+                return Results.Json(new
+                {
+                    ok = true,
+                    outcome = "Dispatched",
+                    correlationId = corrId,
+                    envelopeId = envId,
+                    ingressPod = options.PodIp,
+                    externalOutputs = outs.Select(o => new { o.Sender, o.MsgType, o.Payload })
+                });
             }
             catch (OrgSecurityViolationException ex)
             {
@@ -1101,7 +1164,7 @@ public static class ApplianceHostBuilder
                     ServerOpenApi.BuildDocsHtml($"aorg-server (Orleans) — {bundle.Spec.Name}", "/openapi.json"),
                     "text/html; charset=utf-8"));
 
-        var built = new BuiltApplianceServer { App = app, Engine = null, ApprovalBroker = approvalBroker };
+        var built = new BuiltApplianceServer { App = app, Engine = engine, ApprovalBroker = approvalBroker };
         foreach (var d in disposables) built.TrackDisposable(d);
         return built;
     }
@@ -1204,10 +1267,12 @@ internal sealed class DeclarativeOrleansEffectHost(
     string? egressUrl = null,
     string? egressSecret = null,
     HttpClient? egressHttp = null,
-    OrleansApprovalGateway? approvals = null) : IOrleansEffectHost
+    OrleansApprovalGateway? approvals = null,
+    OrgFabricEngine? agentEngine = null) : IOrleansEffectHost
 {
     private readonly Dictionary<string, IOrgToolAdapter> _tools = tools.ToDictionary(t => t.ToolName, StringComparer.Ordinal);
     private readonly Dictionary<string, ActorDecl> _actors = bundle.Spec.Actors.ToDictionary(a => a.Name, StringComparer.Ordinal);
+    private readonly Dictionary<string, AgentDecl> _agents = bundle.Spec.Agents.ToDictionary(a => a.Name, StringComparer.Ordinal);
 
     public async Task<object?> ExecutePreCommitAsync(string correlationId, string actorName, PreCommitEffect effect, CancellationToken ct = default)
     {
@@ -1248,38 +1313,48 @@ internal sealed class DeclarativeOrleansEffectHost(
                 break;
 
             case "emit":
-                if (!_actors.TryGetValue(item.TargetOrTool, out var targetActor))
+                if (_actors.TryGetValue(item.TargetOrTool, out var targetActor))
                 {
-                    if (string.Equals(item.TargetOrTool, "External", StringComparison.Ordinal)
-                        && !string.IsNullOrWhiteSpace(egressUrl)
-                        && egressHttp is not null)
+                    string targetKey = "__singleton__";
+                    if (targetActor.KeyBy is not null && item.ArgsJson.TryGetValue(targetActor.KeyBy.Name, out var kj))
+                        targetKey = ServerJsonHelpers.DeserializeScalar(kj)?.ToString() ?? "__singleton__";
+                    var nextDto = new OrleansEnvelopeDto
                     {
-                        var payloadMap = item.ArgsJson.ToDictionary(kv => kv.Key, kv => ServerJsonHelpers.DeserializeScalar(kv.Value), StringComparer.Ordinal);
-                        var ev = new ExternalOutputEvent(
-                            DateTimeOffset.UtcNow,
-                            string.IsNullOrWhiteSpace(item.IdempotencyKey) ? $"em_{Guid.NewGuid():N}"[..16] : item.IdempotencyKey,
-                            correlationId,
-                            actorName,
-                            item.OpOrMsgType,
-                            payloadMap);
-                        await WebhookEgressDispatcher.PostAsync(egressHttp, egressUrl, egressSecret, ev, maxRetries: 3, ct).ConfigureAwait(false);
+                        EnvelopeId = string.IsNullOrWhiteSpace(item.IdempotencyKey) ? $"em_{Guid.NewGuid():N}"[..16] : item.IdempotencyKey,
+                        CorrelationId = correlationId,
+                        Sender = actorName,
+                        Target = item.TargetOrTool,
+                        MsgType = item.OpOrMsgType,
+                        PayloadJson = new Dictionary<string, string>(item.ArgsJson, StringComparer.Ordinal)
+                    };
+                    await OrleansOrgRouter.DeliverAsync(grains, targetActor, targetKey, nextDto).ConfigureAwait(false);
+                    return;
+                }
+                if (_agents.ContainsKey(item.TargetOrTool) && agentEngine is not null)
+                {
+                    var payloadMap = item.ArgsJson.ToDictionary(kv => kv.Key, kv => ServerJsonHelpers.DeserializeScalar(kv.Value), StringComparer.Ordinal);
+                    var envId = string.IsNullOrWhiteSpace(item.IdempotencyKey) ? $"em_{Guid.NewGuid():N}"[..16] : item.IdempotencyKey;
+                    using (RequestContext.AllowCallChainReentrancy())
+                    {
+                        await agentEngine.SubmitExternalAsync(correlationId, actorName, item.TargetOrTool, item.OpOrMsgType, payloadMap, envId, ct).ConfigureAwait(false);
                     }
                     return;
                 }
-                string targetKey = "__singleton__";
-                if (targetActor.KeyBy is not null && item.ArgsJson.TryGetValue(targetActor.KeyBy.Name, out var kj))
-                    targetKey = ServerJsonHelpers.DeserializeScalar(kj)?.ToString() ?? "__singleton__";
-                var nextDto = new OrleansEnvelopeDto
+                if (string.Equals(item.TargetOrTool, "External", StringComparison.Ordinal)
+                    && !string.IsNullOrWhiteSpace(egressUrl)
+                    && egressHttp is not null)
                 {
-                    EnvelopeId = string.IsNullOrWhiteSpace(item.IdempotencyKey) ? $"em_{Guid.NewGuid():N}"[..16] : item.IdempotencyKey,
-                    CorrelationId = correlationId,
-                    Sender = actorName,
-                    Target = item.TargetOrTool,
-                    MsgType = item.OpOrMsgType,
-                    PayloadJson = new Dictionary<string, string>(item.ArgsJson, StringComparer.Ordinal)
-                };
-                await OrleansOrgRouter.DeliverAsync(grains, targetActor, targetKey, nextDto).ConfigureAwait(false);
-                break;
+                    var payloadMap = item.ArgsJson.ToDictionary(kv => kv.Key, kv => ServerJsonHelpers.DeserializeScalar(kv.Value), StringComparer.Ordinal);
+                    var ev = new ExternalOutputEvent(
+                        DateTimeOffset.UtcNow,
+                        string.IsNullOrWhiteSpace(item.IdempotencyKey) ? $"em_{Guid.NewGuid():N}"[..16] : item.IdempotencyKey,
+                        correlationId,
+                        actorName,
+                        item.OpOrMsgType,
+                        payloadMap);
+                    await WebhookEgressDispatcher.PostAsync(egressHttp, egressUrl, egressSecret, ev, maxRetries: 3, ct).ConfigureAwait(false);
+                }
+                return;
 
             case "request_approval":
                 if (approvals is null)
