@@ -50,6 +50,7 @@
     }
     .pill.ok { border-color: rgba(16,185,129,0.45); color: #34d399; background: rgba(16,185,129,0.1); }
     .pill.live { border-color: rgba(34,211,238,0.45); color: var(--cyan); background: rgba(34,211,238,0.1); }
+    .pill.fail { border-color: rgba(251,113,133,0.55); color: var(--rose); background: rgba(251,113,133,0.12); }
     .header-controls { display: flex; align-items: center; gap: 12px; font-size: 12px; }
     .toggle-label { display: flex; align-items: center; gap: 6px; cursor: pointer; color: var(--muted); user-select: none; }
     .btn {
@@ -171,6 +172,8 @@
       color: var(--muted); cursor: pointer; border-bottom: 2px solid transparent; white-space: nowrap;
     }
     .tab.active { color: var(--cyan); border-bottom-color: var(--cyan); background: var(--panel); }
+    .tab.cx-tab { color: var(--rose); overflow: hidden; text-overflow: ellipsis; }
+    .tab.cx-tab.active { color: var(--rose); border-bottom-color: var(--rose); }
     .panel-collapse-btn {
       background: transparent; border: none; border-left: 1px solid var(--border);
       color: var(--muted); padding: 0 10px; font-size: 13px; cursor: pointer;
@@ -199,6 +202,52 @@
       color: #cbd5e1; white-space: pre-wrap; word-break: break-word; line-height: 1.42;
       background: #090d16; padding: 9px; border-radius: 6px; border: 1px solid var(--border);
     }
+
+    /* Counterexample trace player */
+    .cx-meta { color: var(--muted); font-size: 11px; margin-bottom: 6px; line-height: 1.45; }
+    .cx-mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .cx-expr {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; color: #fecdd3;
+      background: #090d16; border: 1px solid rgba(251,113,133,0.35); border-radius: 6px; padding: 6px 8px;
+      white-space: pre-wrap; word-break: break-word; margin: 4px 0 6px;
+    }
+    .cx-chip {
+      display: inline-block; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10.5px;
+      padding: 1px 6px; margin: 2px 4px 2px 0; border-radius: 5px; background: #090d16; border: 1px solid var(--border); color: #cbd5e1;
+    }
+    .cx-controls { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .cx-controls .btn { padding: 4px 9px; }
+    .cx-controls input[type=range] { flex: 1; min-width: 90px; accent-color: var(--rose); }
+    .cx-counter { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; color: var(--text); min-width: 48px; text-align: right; }
+    .cx-steps { max-height: 190px; overflow-y: auto; }
+    .cx-step {
+      display: flex; gap: 6px; padding: 4px 6px; border-radius: 5px; cursor: pointer; font-size: 11px;
+      border: 1px solid transparent; line-height: 1.35;
+    }
+    .cx-step:hover { background: rgba(255,255,255,0.04); }
+    .cx-step.active { background: rgba(251,113,133,0.12); border-color: rgba(251,113,133,0.45); }
+    .cx-step .cx-idx { color: var(--muted); font-family: ui-monospace, monospace; min-width: 22px; }
+    .cx-step .cx-principal { color: var(--cyan); font-weight: 700; white-space: nowrap; }
+    .cx-step .cx-action { color: #cbd5e1; word-break: break-word; }
+    .cx-step.in-loop .cx-idx { color: var(--amber, #fbbf24); }
+    .cx-loop { color: var(--amber, #fbbf24); font-size: 11px; padding: 2px 8px; font-family: ui-monospace, monospace; }
+    .cx-guard { padding: 5px 7px; border-radius: 6px; margin-bottom: 5px; background: #090d16; border: 1px solid var(--border); }
+    .cx-guard.pass { border-left: 3px solid var(--emerald); }
+    .cx-guard.fail { border-left: 3px solid var(--rose); }
+    .cx-guard .cx-verdict { font-weight: 700; margin-right: 6px; }
+    .cx-guard.pass .cx-verdict { color: #34d399; }
+    .cx-guard.fail .cx-verdict { color: var(--rose); }
+    .cx-diff { width: 100%; border-collapse: collapse; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10.5px; }
+    .cx-diff td { padding: 3px 5px; border-top: 1px solid rgba(255,255,255,0.05); vertical-align: top; word-break: break-word; }
+    .cx-diff td.cx-path { color: #e2e8f0; width: 38%; }
+    .cx-diff tr.added td.cx-val { color: #34d399; }
+    .cx-diff tr.removed td.cx-val { color: var(--rose); }
+    .cx-diff tr.changed td.cx-val { color: var(--amber); }
+    .cx-diff .cx-before { color: var(--muted); text-decoration: line-through; }
+    .cx-msg { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10.5px; color: #cbd5e1; margin: 2px 0; word-break: break-word; }
+    .cx-section { font-size: 10px; font-weight: 800; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); margin: 9px 0 5px; }
+    details.cx-full summary { cursor: pointer; color: var(--muted); font-size: 11px; margin-top: 8px; }
+    details.cx-full pre { margin-top: 6px; }
 
     footer {
       background: var(--panel);
@@ -279,6 +328,7 @@
 
     <aside id="right-panel">
       <div class="tabs">
+        <div class="tab cx-tab" data-tab="counterexample" id="cx-tab" style="display:none" title="Counterexample trace player">Counterexample</div>
         <div class="tab active" data-tab="flights">Live Stream</div>
         <div class="tab" data-tab="inspector">Inspector</div>
         <div class="tab" data-tab="states">Actors &amp; Mem</div>
@@ -291,6 +341,7 @@
       </div>
       <div class="tab-pane" id="pane-states"></div>
       <div class="tab-pane" id="pane-spec"></div>
+      <div class="tab-pane" id="pane-counterexample"></div>
     </aside>
   </main>
 
@@ -815,14 +866,279 @@
       return String(s ?? '').replace(/[&<>"']/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
     }
 
+    // ── Counterexample trace player ─────────────────────────────────────────────
+    // Steps through a failing verification trace: frame 0 is the initial state, frame k (1..n) is the state after step k.
+    const CX_STEP_MS = 1600;
+    const cx = { report: null, steps: [], initial: null, violation: null, loop: null, idx: 0, timer: null, litNodes: new Set() };
+
+    function cxFormatMsg(m) {
+      if (!m) return '';
+      const payload = Object.entries(m.payload || {}).map(([k, v]) => `${k}=${v}`).join(', ');
+      return `${m.sender ?? '?'} → ${m.target ?? '?'}: ${m.type ?? '?'}(${payload})`;
+    }
+
+    function cxFormatLoc(loc) {
+      if (!loc || !loc.line) return '';
+      const file = loc.file ? String(loc.file).split(/[\\/]/).pop() + ':' : 'line ';
+      return `${file}${loc.line}`;
+    }
+
+    function cxBindingsHtml(bindings) {
+      const entries = Object.entries(bindings || {});
+      return entries.map(([k, v]) => `<span class="cx-chip">${escapeHtml(k)} = ${escapeHtml(v)}</span>`).join('');
+    }
+
+    function cxFormatState(st) {
+      if (!st) return '(state unavailable)';
+      const lines = [];
+      for (const [actor, instances] of Object.entries(st.actors || {})) {
+        for (const [key, fields] of Object.entries(instances || {})) {
+          lines.push(`${actor}[${key}]`);
+          for (const [f, v] of Object.entries(fields || {})) lines.push(`  ${f} = ${v}`);
+        }
+      }
+      if (lines.length === 0) lines.push('(no actor instances)');
+      const mailbox = st.mailbox || [];
+      lines.push('', `mailbox (${mailbox.length})`);
+      for (const m of mailbox) lines.push('  ' + cxFormatMsg(m));
+      const EMPTY = new Set(['', '{}', '[]', '0', '0.0', '""', '<<>>']);
+      const globals = Object.entries(st.globals || {}).filter(([, v]) => !EMPTY.has(String(v ?? '').trim()));
+      if (globals.length > 0) {
+        lines.push('', 'globals');
+        for (const [g, v] of globals) lines.push(`  ${g} = ${v}`);
+      }
+      return lines.join('\n');
+    }
+
+    function cxProperty() {
+      const r = cx.report || {};
+      return (cx.violation && cx.violation.property) || r.violatedProperty || r.failureKind || 'property';
+    }
+
+    function cxViolatingNode() {
+      const inst = cx.violation && cx.violation.instance;
+      if (inst) return String(inst).split('[')[0];
+      const last = cx.steps[cx.steps.length - 1];
+      return last ? last.node : null;
+    }
+
+    function cxClearGraph() {
+      for (const id of cx.litNodes) setNodeStatus(id, 'idle');
+      cx.litNodes.clear();
+    }
+
+    function cxAnimateGraph(k) {
+      cxClearGraph();
+      if (k <= 0) return;
+      const step = cx.steps[k - 1] || {};
+      const node = step.node;
+      if (node && state.nodes.has(node)) {
+        setNodeStatus(node, 'active', `step ${k}`);
+        cx.litNodes.add(node);
+      }
+      const c = step.consumed;
+      if (c) {
+        const to = node && state.nodes.has(node) ? node : c.target;
+        animatePacket(c.sender, to, c.type || 'msg', 'message');
+      }
+      (step.sent || []).forEach((m, i) => {
+        const from = state.nodes.has(m.sender) ? m.sender : node;
+        setTimeout(() => animatePacket(from, m.target, m.type || 'msg', 'message'), (c ? 420 : 0) + i * 160);
+      });
+      if (k === cx.steps.length) {
+        const bad = cxViolatingNode();
+        if (bad && state.nodes.has(bad)) {
+          setNodeStatus(bad, 'error', 'violates ' + cxProperty());
+          cx.litNodes.add(bad);
+        }
+      }
+    }
+
+    function cxRenderDetail(k) {
+      const el = document.getElementById('cx-detail');
+      if (!el) return;
+      const n = cx.steps.length;
+      if (k === 0) {
+        el.innerHTML = `
+          <div class="card-box">
+            <h4><span>Initial state</span><span class="pill">step 0 / ${n}</span></h4>
+            <p class="cx-meta">Before any transition. Press ▶ Play or ⏭ Next to step through the counterexample.</p>
+            <pre class="code-view">${escapeHtml(cxFormatState(cx.initial))}</pre>
+          </div>`;
+        return;
+      }
+      const step = cx.steps[k - 1] || {};
+      const isLast = k === n;
+      const guards = step.guards || [];
+      const guardsHtml = guards.length === 0
+        ? '<p class="cx-meta">no guards (unconditional handler)</p>'
+        : guards.map(g => {
+            const verdict = g.kind === 'if'
+              ? (g.passed ? '✓ then-branch' : '✗ else-branch')
+              : (g.passed ? '✓ passed' : '✗ blocked');
+            const loc = cxFormatLoc(g.location);
+            return `<div class="cx-guard ${g.passed ? 'pass' : 'fail'}">
+                <div><span class="cx-verdict">${escapeHtml(verdict)}</span><span class="cx-mono">${escapeHtml(g.kind)} ${escapeHtml(g.expression)}</span>${loc ? ` <span class="cx-meta">· ${escapeHtml(loc)}</span>` : ''}</div>
+                ${Object.keys(g.bindings || {}).length ? `<div style="margin-top:3px;">${cxBindingsHtml(g.bindings)}</div>` : ''}
+              </div>`;
+          }).join('');
+      const changes = step.changes || [];
+      const diffHtml = changes.length === 0
+        ? '<p class="cx-meta">(no state change)</p>'
+        : `<table class="cx-diff">${changes.map(ch => {
+            const kind = ch.kind || (ch.before == null ? 'added' : ch.after == null ? 'removed' : 'changed');
+            const val = kind === 'added' ? `+ ${escapeHtml(ch.after)}`
+              : kind === 'removed' ? `− <span class="cx-before">${escapeHtml(ch.before)}</span>`
+              : `<span class="cx-before">${escapeHtml(ch.before)}</span> → ${escapeHtml(ch.after)}`;
+            return `<tr class="${escapeHtml(kind)}"><td class="cx-path">${escapeHtml(ch.path)}</td><td class="cx-val">${val}</td></tr>`;
+          }).join('')}</table>`;
+      const msgs = [];
+      if (step.consumed) msgs.push(`<div class="cx-msg">⇢ consumed ${escapeHtml(cxFormatMsg(step.consumed))}</div>`);
+      for (const m of (step.sent || [])) msgs.push(`<div class="cx-msg">⇠ sent ${escapeHtml(cxFormatMsg(m))}</div>`);
+      const loc = cxFormatLoc(step.location);
+      el.innerHTML = `
+        <div class="card-box"${isLast ? ' style="border-color:rgba(251,113,133,0.55)"' : ''}>
+          <h4><span>Step ${k}: <span style="color:var(--cyan)">${escapeHtml(step.principal)}</span></span><span class="pill${isLast ? ' fail' : ''}">${k} / ${n}</span></h4>
+          <div class="cx-mono" style="font-size:11px; color:#e2e8f0; word-break:break-word;">${escapeHtml(step.action)}</div>
+          ${loc || step.node ? `<p class="cx-meta" style="margin-top:4px;">${step.node ? `node ${escapeHtml(step.node)}` : ''}${loc && step.node ? ' · ' : ''}${loc ? `.aorg ${escapeHtml(loc)}` : ''}</p>` : ''}
+          ${msgs.join('')}
+          ${isLast ? `<p class="cx-meta" style="color:var(--rose); margin-top:6px;">✕ ${escapeHtml(cxLastStepNote())}</p>` : ''}
+          <div class="cx-section">Why it was allowed</div>
+          ${guardsHtml}
+          <div class="cx-section">State diff</div>
+          ${diffHtml}
+          <details class="cx-full"><summary>Full state after step ${k}</summary>
+            <pre class="code-view">${escapeHtml(step.state ? cxFormatState(step.state) : (step.stateSummary || '(state unavailable)'))}</pre>
+          </details>
+        </div>`;
+    }
+
+    function cxLastStepNote() {
+      const prop = cxProperty();
+      if ((cx.report || {}).failureKind !== 'TemporalLiveness') return `After this step ${prop} no longer holds.`;
+      if (cx.loop !== null) return `This step returns to the state before step ${cx.loop + 1}: steps ${cx.loop + 1}–${cx.steps.length} repeat forever and ${prop} never holds.`;
+      return `The run may stop here: ${prop} never holds.`;
+    }
+
+    function cxGoTo(k, animate = true) {
+      const n = cx.steps.length;
+      cx.idx = Math.max(0, Math.min(n, Number(k) || 0));
+      const scrub = document.getElementById('cx-scrub');
+      if (scrub) scrub.value = String(cx.idx);
+      const counter = document.getElementById('cx-counter');
+      if (counter) counter.textContent = `${cx.idx} / ${n}`;
+      document.querySelectorAll('#cx-steps .cx-step').forEach(row => {
+        const active = Number(row.dataset.k) === cx.idx;
+        row.classList.toggle('active', active);
+        if (active && row.scrollIntoView) row.scrollIntoView({ block: 'nearest' });
+      });
+      cxRenderDetail(cx.idx);
+      if (animate) cxAnimateGraph(cx.idx);
+      if (cx.idx >= n) cxPause();
+    }
+
+    function cxPause() {
+      if (cx.timer) { clearInterval(cx.timer); cx.timer = null; }
+      const b = document.getElementById('cx-play');
+      if (b) b.textContent = '▶ Play';
+    }
+
+    function cxPlay() {
+      if (cx.timer || cx.steps.length === 0) return;
+      if (cx.idx >= cx.steps.length) cxGoTo(0);
+      const b = document.getElementById('cx-play');
+      if (b) b.textContent = '⏸ Pause';
+      cx.timer = setInterval(() => {
+        if (cx.idx >= cx.steps.length) cxPause();
+        else cxGoTo(cx.idx + 1);
+      }, CX_STEP_MS);
+      cxGoTo(cx.idx + 1);
+    }
+
+    function cxTogglePlay() { if (cx.timer) cxPause(); else cxPlay(); }
+
+    function renderCounterexamplePlayer(payload) {
+      const pane = document.getElementById('pane-counterexample');
+      cx.report = payload.report || {};
+      cx.steps = cx.report.counterexampleTrace || [];
+      cx.initial = payload.initialState || null;
+      cx.violation = payload.violation || null;
+      const n = cx.steps.length;
+      cx.loop = Number.isInteger(cx.report.loopStartIndex) && cx.report.loopStartIndex < n ? cx.report.loopStartIndex : null;
+      const r = cx.report;
+      const v = cx.violation;
+      const explanation = v
+        ? `<div class="cx-meta">${v.instance ? `Instance <strong style="color:var(--text)">${escapeHtml(v.instance)}</strong> violates` : 'Violated'} <strong style="color:var(--text)">${escapeHtml(v.property)}</strong>${cxFormatLoc(v.location) ? ` · .aorg ${escapeHtml(cxFormatLoc(v.location))}` : ''}</div>
+           <div class="cx-expr">${escapeHtml(v.expression)}</div>
+           ${Object.keys(v.bindings || {}).length ? `<div>${cxBindingsHtml(v.bindings)}</div>` : ''}`
+        : `<div class="cx-meta">${escapeHtml(r.failureKind || 'Verification failed')}${r.violatedProperty ? ': ' + escapeHtml(r.violatedProperty) : ''}</div>`;
+      const stepsHtml = [`<div class="cx-step" data-k="0"><span class="cx-idx">0</span><span class="cx-action" style="color:var(--muted)">initial state</span></div>`]
+        .concat(cx.steps.map((s, i) => `
+          ${i === cx.loop ? `<div class="cx-loop">↻ loop: steps ${i + 1}–${n} repeat forever</div>` : ''}
+          <div class="cx-step${cx.loop !== null && i >= cx.loop ? ' in-loop' : ''}" data-k="${i + 1}">
+            <span class="cx-idx">${i + 1}</span>
+            <span><span class="cx-principal">${escapeHtml(s.principal)}</span> <span class="cx-action">${escapeHtml(s.action)}</span></span>
+          </div>`))
+        .concat(cx.loop !== null ? [`<div class="cx-loop">↺ back to the state before step ${cx.loop + 1}</div>`] : []).join('');
+      pane.innerHTML = `
+        <div class="card-box" style="border-color:rgba(251,113,133,0.55)">
+          <h4><span style="color:var(--rose)">✕ ${escapeHtml(cxProperty())} violated</span><span class="pill fail">${escapeHtml(r.failureKind || 'failed')}</span></h4>
+          <p class="cx-meta">verify ${escapeHtml(r.verifyName)} · ${escapeHtml(n)}-step counterexample${cx.loop !== null ? ` (lasso: steps ${cx.loop + 1}–${n} repeat forever)` : ''} · ${escapeHtml(r.exploredStates)} states explored</p>
+          ${explanation}
+        </div>
+        <div class="card-box">
+          <div class="cx-controls">
+            <button class="btn" id="cx-prev" title="Previous step (←)">⏮ Prev</button>
+            <button class="btn primary" id="cx-play" title="Play / pause">▶ Play</button>
+            <button class="btn" id="cx-next" title="Next step (→)">⏭ Next</button>
+            <button class="btn" id="cx-restart" title="Restart from the initial state">Restart</button>
+          </div>
+          <div class="cx-controls" style="margin-top:8px;">
+            <input type="range" id="cx-scrub" min="0" max="${n}" step="1" value="0" aria-label="Counterexample step" />
+            <span class="cx-counter" id="cx-counter">0 / ${n}</span>
+          </div>
+        </div>
+        <div class="card-box"><h4>Trace steps</h4><div class="cx-steps" id="cx-steps">${stepsHtml}</div></div>
+        <div id="cx-detail"></div>`;
+      document.getElementById('cx-prev').onclick = () => { cxPause(); cxGoTo(cx.idx - 1); };
+      document.getElementById('cx-next').onclick = () => { cxPause(); cxGoTo(cx.idx + 1); };
+      document.getElementById('cx-play').onclick = cxTogglePlay;
+      document.getElementById('cx-restart').onclick = () => { cxPause(); cxGoTo(0); cxPlay(); };
+      document.getElementById('cx-scrub').oninput = e => { cxPause(); cxGoTo(e.target.value); };
+      document.querySelectorAll('#cx-steps .cx-step').forEach(row => {
+        row.onclick = () => { cxPause(); cxGoTo(row.dataset.k); };
+      });
+      cxGoTo(0, false);
+    }
+
+    window.addEventListener('keydown', e => {
+      if (!cx.report) return;
+      const pane = document.getElementById('pane-counterexample');
+      if (!pane || !pane.classList.contains('active')) return;
+      const tag = (e.target && e.target.tagName) || '';
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || (e.target && e.target.isContentEditable)) return;
+      if (e.key === 'ArrowRight') { e.preventDefault(); cxPause(); cxGoTo(cx.idx + 1); }
+      else if (e.key === 'ArrowLeft') { e.preventDefault(); cxPause(); cxGoTo(cx.idx - 1); }
+    });
+
     async function init() {
       const res = await fetch('/api/bootstrap');
       const data = await res.json();
 
       document.getElementById('org-title').textContent = `${data.topology.orgName} v${data.topology.version}`;
-      if (data.topology.verification) {
-        const v = data.topology.verification;
-        document.getElementById('verify-pill').textContent =
+      const cxPayload = data.counterexample && data.counterexample.report ? data.counterexample : null;
+      const verification = data.topology.verification;
+      const verifyPill = document.getElementById('verify-pill');
+      if ((verification && verification.passed === false) || cxPayload) {
+        const r = (cxPayload && cxPayload.report) || {};
+        const prop = (verification && (verification.violatedProperty || verification.failureKind))
+          || r.violatedProperty || r.failureKind || 'property';
+        verifyPill.textContent = `✕ ${prop} violated`;
+        verifyPill.className = 'pill fail';
+        verifyPill.title = `verify ${(verification && verification.verifyName) || r.verifyName || ''} failed (${(verification && verification.failureKind) || r.failureKind || 'counterexample'})`;
+      } else if (verification) {
+        const v = verification;
+        verifyPill.textContent =
           `Verified: ${v.exploredStates} states · ${v.transitionsExplored} edges · ${v.elapsedMs}ms`;
       }
       document.getElementById('interactive-toggle').checked = data.interactiveApprovals;
@@ -849,7 +1165,13 @@
 
       // Spec & Counterexample Tab
       const ce = data.counterexampleDemo;
-      const ceHtml = ce && !ce.passed
+      const ceHtml = cxPayload
+        ? `<div class="card-box" style="border-color:rgba(251,113,133,0.55)">
+             <h4><span style="color:var(--rose)">✕ ${escapeHtml(cxPayload.report.violatedProperty || cxPayload.report.failureKind)} violated</span><span class="pill fail">${escapeHtml((cxPayload.report.counterexampleTrace || []).length)}-step trace</span></h4>
+             <p class="cx-meta">Step through the counterexample with per-step state diffs and the guards that let each step through.</p>
+             <button class="btn" id="cx-open-btn">Open counterexample player</button>
+           </div>`
+        : ce && !ce.passed
         ? `<div class="card-box">
              <h4><span>Caught Flawed Spec Bug (${escapeHtml(ce.violatedProperty)})</span><span class="pill" style="color:var(--rose)">5-Step Trace</span></h4>
              <pre class="code-view">${escapeHtml((ce.counterexampleTrace || []).map((s, i) => `${i+1}. [${s.principal}] ${s.action}\n   => ${s.stateSummary}`).join('\n'))}</pre>
@@ -859,6 +1181,16 @@
         <div class="card-box"><h4>Active .aorg Specification</h4><pre class="code-view">${escapeHtml(data.aorgSource)}</pre></div>
         <div class="card-box"><h4>Emitted TLA+ Module</h4><pre class="code-view">${escapeHtml(data.tlaSource)}</pre></div>
       `;
+
+      if (cxPayload) {
+        const cxTab = document.getElementById('cx-tab');
+        cxTab.style.display = '';
+        try { renderCounterexamplePlayer(cxPayload); } catch (err) { console.error('counterexample player failed', err); }
+        const openBtn = document.getElementById('cx-open-btn');
+        if (openBtn) openBtn.onclick = () => cxTab.click();
+        cxTab.click();
+        setTimeout(() => { if (cx.idx === 0 && !cx.timer) cxPlay(); }, 900);
+      }
 
       // Scenario Preset Buttons
       const strip = document.getElementById('scenario-buttons');

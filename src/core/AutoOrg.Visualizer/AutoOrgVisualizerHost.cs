@@ -51,6 +51,39 @@ public static class AutoOrgVisualizerHost
         return app;
     }
 
+    /// <summary>
+    /// Builds the <c>counterexample</c> bootstrap payload driving the UI trace player: the failing report (whose steps
+    /// carry structured state, diffs, guards and node ids), the initial state (frame 0) and the violation explanation.
+    /// Returns null when there is no failed report with a trace. Never throws.
+    /// </summary>
+    public static object? BuildCounterexamplePayload(OrgSpec spec, VerificationReport? verifyReport, VerificationReport? demoReport)
+    {
+        var report = verifyReport is { Passed: false, CounterexampleTrace: not null } ? verifyReport
+            : demoReport is { Passed: false, CounterexampleTrace: not null } ? demoReport
+            : null;
+        if (report is null) return null;
+        try
+        {
+            // Materialize the lazily computed step enrichment here so serialization of the bootstrap response cannot fail on it.
+            foreach (var step in report.CounterexampleTrace!)
+                _ = (step.State, step.Changes, step.Consumed, step.Sent, step.Guards, step.Node, step.Location);
+
+            TraceState? initialState = null;
+            ViolationExplanation? violation = null;
+            var verifyDecl = spec.Verifications.FirstOrDefault(v => v.Name == report.VerifyName);
+            if (verifyDecl is not null)
+            {
+                try { initialState = OrgModelChecker.InitialTraceState(spec, verifyDecl); } catch { }
+                try { violation = OrgModelChecker.ExplainViolation(spec, verifyDecl, report); } catch { }
+            }
+            return new { report, initialState, violation };
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     public static void MapVisualizerEndpoints(WebApplication app, VisualizerOptions options, string uiPath = "/")
     {
         var jsonOpts = new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
@@ -119,6 +152,7 @@ public static class AutoOrgVisualizerHost
                 aorgSource = options.GetRawAorgSource?.Invoke() ?? options.RawAorgSource,
                 tlaSource = options.EmittedTlaSource,
                 counterexampleDemo = options.CounterexampleDemoReport,
+                counterexample = BuildCounterexamplePayload(activeSpec, options.VerifyReport, options.CounterexampleDemoReport),
                 scenarios = options.PresetScenarios,
                 interactiveApprovals = options.ApprovalBroker.InteractiveMode,
                 pendingApprovals = options.ApprovalBroker.GetPending(),

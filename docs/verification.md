@@ -217,6 +217,55 @@ What it can't reproduce, and reports as a divergence or an inconclusive result:
 
 ---
 
+## Reading a counterexample
+
+Every counterexample step is mapped back to the `.aorg` source. For each step `aorg verify` prints the handler's file and line, the guards it evaluated (`require`, `stash_until`, `if`) with the concrete values that satisfied them, and the state diff:
+
+```text
+VIOLATION: [SafetyInvariant] ManagerOver100
+  PayActor[T1] violates (p.paid && p.amount > 100) implies (Manager in p.approvals)  [p.paid=true, p.amount=250, p.approvals={}]  (demo.aorg:15)
+  Step 1: [World:Customer] emit Pay(id=T1, amount=250) -> PayActor  (demo.aorg:14)
+      + mailbox = Customer -> PayActor: Pay(id="T1", amount=250)
+  Step 2: [PayActor[T1]] on Pay from Customer  (demo.aorg:6)
+      ✓ require ev.amount <= 500  [ev.amount=250]  (demo.aorg:7)
+      ~ PayActor[T1].amount: 0 -> 250
+      ~ PayActor[T1].paid: false -> true
+      - mailbox = Customer -> PayActor: Pay(id="T1", amount=250)
+```
+
+Read it bottom-up: the guard on line 7 is the one that let the bad payment through, so either tighten it or add the missing `request_approval`. A `✗ ... BLOCKED` guard explains steps that consumed a message without effect, which is often the cause of a `temporal` (liveness) violation.
+
+- `--trace-json <file>` writes the same trace as JSON (`counterexampleTrace[*].state`, `changes`, `guards`, `consumed`, `sent`, `node`, `location`, plus `initialState` and `violation`) for CI artifacts and tools.
+- `aorg viz <spec.aorg>` on a failing spec opens a **Counterexample** tab that animates the trace on the organization graph. Each step lights up the acting node, animates the consumed and sent messages, and shows the guards and state diff. The violating actor turns red on the final step.
+- The VS Code extension (`aorg lsp`) model-checks every `verify` block when a file is opened or saved. The violated invariant gets an error squiggle with every step attached as related information. The guards that let the final step through get an information squiggle showing their values. The editor run is capped at 20,000 states; a larger space gets a warning to run `aorg verify`.
+- With `--backend tlc`, TLC's error trace is parsed and mapped to the same `.aorg`-level steps: `World_*`, `Actor_*_H*`, `Agent_*`, and `Human_Approval_Step` actions become principals and actions, `actor_*` and `mailboxes` become structured state, and `Inv_X` becomes invariant `X`. Pass `--verbose` to also print TLC's raw output. TLC traces carry state diffs and source lines but no guard values, because TLC does not report which guard was evaluated.
+
+---
+
+## Spec mutation testing: do your invariants have teeth?
+
+A passing proof only means something if the properties would fail for a wrong implementation. `aorg mutate` checks this by making small, plausible bugs in the spec's *implementation*: actor handler bodies and decision-table rows. `verify` blocks, bounds, and properties are never mutated. Each mutant goes through the same pipeline as `aorg verify`: static analysis, decision proofs, domain composition, and model checking.
+
+```bash
+aorg mutate examples/SimpleSupportDesk/desk.aorg
+aorg mutate my-org.aorg --operators drop-require,drop-request-approval --json
+aorg verify my-org.aorg --mutate --allow-survivors   # report only, exit 0
+```
+
+| Operator | Mutation |
+| :--- | :--- |
+| `drop-require`, `drop-stash-until` | Remove a guard. |
+| `drop-request-approval`, `drop-emit`, `drop-escalate`, `drop-assign` | Remove a governance or effect statement. |
+| `negate-if` | `if c` → `if !(c)`. |
+| `relational-boundary` | `<` ↔ `<=`, `>` ↔ `>=`. |
+| `relational-invert` | `<=` → `>=`, `<` → `>`, `==` ↔ `!=`. |
+| `swap-logical` | `&&` ↔ `\|\|`. |
+| `off-by-one` | Integer literal `n` → `n+1` and `n-1`. |
+
+A mutant is **killed** when any check fails (for example `by V.ManagerOver100`). It **survived** when everything still passes: no property can tell the mutated behavior apart from the original. Each survivor comes with a hint. For example, a surviving `relational-boundary` or `off-by-one` mutant usually means the `bounds` never exercise the boundary value, and a surviving `drop-require` means no invariant depends on that guard. Mutants that exhaust the state budget are reported as **inconclusive**. The score is killed / (killed + survived). The command exits 1 when any mutant survives, so it can run in CI; pass `--allow-survivors` to only report.
+
+---
+
 ## Cross-language golden conformance
 
 To keep the .NET and Python runtimes bit-for-bit identical without maintaining two compilers:

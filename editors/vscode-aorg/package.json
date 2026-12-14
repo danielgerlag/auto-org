@@ -53,6 +53,11 @@
           "items": { "type": "string" },
           "default": ["lsp"],
           "description": "Arguments passed to `aorg.lsp.command`."
+        },
+        "aorg.lsp.verifyOnSave": {
+          "type": "boolean",
+          "default": true,
+          "description": "Model-check `verify` blocks when a .aorg file is opened or saved: violated invariants are underlined with the full counterexample attached, and the guards that let it through are highlighted."
         }
       }
     }

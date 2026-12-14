@@ -36,6 +36,10 @@ public static partial class OrgModelChecker
         public Dictionary<string, List<Dictionary<string, object?>>> AgentPayloads { get; } = new(StringComparer.Ordinal);
         /// <summary>Null while replaying a trace, so reconstruction doesn't count as coverage.</summary>
         public CoverageTracker? Cov { get; set; }
+        /// <summary>Set while replaying a trace: turns then record the guards they evaluate (see <see cref="Successor.Guards"/>).</summary>
+        public bool RecordGuards { get; set; }
+        /// <summary>Where the kernel's condition observer appends guards for the kernel call currently running.</summary>
+        public List<GuardEvaluation>? GuardSink { get; set; }
 
         public int BlockId(IReadOnlyList<ActorStmt> block)
         {
@@ -107,6 +111,8 @@ public static partial class OrgModelChecker
         /// <summary>A failure detected while taking this transition (the run stops with this step as the last one).</summary>
         public string? Failure { get; init; }
         public string? FailureKind { get; init; }
+        /// <summary>Guards the turn evaluated on the way to this successor; only recorded while replaying a trace.</summary>
+        public IReadOnlyList<GuardEvaluation>? Guards { get; init; }
     }
 
     private static CheckerContext BuildContext(OrgSpec spec, VerifyDecl verify)
@@ -267,11 +273,21 @@ public static partial class OrgModelChecker
     {
         var committed = new ActorInstanceState(run.PreTurn.ActorStates[run.Actor.Name][run.Key].Fields);
         var session = ctx.Kernel.BeginTurn(run.Actor, run.Key, committed, run.Envelope);
-        session.ConditionObserver = (stmt, held) =>
+        session.ConditionObserver = (stmt, held, env) =>
         {
             if (stmt is IfStmt ifs) ctx.Cov?.Branch(ifs, held);
+            ctx.GuardSink?.Add(DescribeGuard(stmt, held, env));
         };
-        Drive(ctx, run, session, session.Advance(), 0.0, [], "", successors);
+        var guards = ctx.RecordGuards ? new List<GuardEvaluation>() : null;
+        Drive(ctx, run, session, Observe(ctx, guards, session.Advance), 0.0, [], "", guards, successors);
+    }
+
+    /// <summary>Runs one kernel call with <paramref name="guards"/> as the guard sink (forks share one observer delegate).</summary>
+    private static StepOutcome Observe(CheckerContext ctx, List<GuardEvaluation>? guards, Func<StepOutcome> call)
+    {
+        ctx.GuardSink = guards;
+        try { return call(); }
+        finally { ctx.GuardSink = null; }
     }
 
     /// <summary>
@@ -286,6 +302,7 @@ public static partial class OrgModelChecker
         double extraCost,
         List<EffectResult> effects,
         string desc,
+        List<GuardEvaluation>? guards,
         List<Successor> successors)
     {
         switch (step)
@@ -298,14 +315,15 @@ public static partial class OrgModelChecker
                     var parked = run.PreTurn.Clone();
                     parked.CorrelationCostUsd = Math.Round(parked.CorrelationCostUsd + extraCost + cost, 6);
                     parked.SuspendedTurns = parked.SuspendedTurns.Add(new SuspendedTurn(session.Fork(), need, kind, name));
-                    Emit(ctx, run, parked, $"{desc} [reentrant-yield {yieldTag}]", effects, TurnOutcome.Suspended, successors);
+                    Emit(ctx, run, parked, $"{desc} [reentrant-yield {yieldTag}]", effects, TurnOutcome.Suspended, guards, successors);
                 }
                 foreach (var (value, label, tunables) in candidates)
                 {
                     var fork = session.Fork();
-                    var next = fork.Resume(need.ContinuationId, value);
+                    var forkGuards = guards is null ? null : new List<GuardEvaluation>(guards);
+                    var next = Observe(ctx, forkGuards, () => fork.Resume(need.ContinuationId, value));
                     var nextEffects = new List<EffectResult>(effects) { new(kind, name, value, tunables) };
-                    Drive(ctx, run, fork, next, extraCost + cost, nextEffects, desc + label, successors);
+                    Drive(ctx, run, fork, next, extraCost + cost, nextEffects, desc + label, forkGuards, successors);
                 }
                 break;
             }
@@ -314,7 +332,7 @@ public static partial class OrgModelChecker
             {
                 var blocked = run.PreTurn.Clone();
                 blocked.CorrelationCostUsd = Math.Round(blocked.CorrelationCostUsd + extraCost, 6);
-                Emit(ctx, run, blocked, $"{desc} [guard-blocked]", effects, TurnOutcome.GuardBlocked, successors);
+                Emit(ctx, run, blocked, $"{desc} [guard-blocked]", effects, TurnOutcome.GuardBlocked, guards, successors);
                 break;
             }
 
@@ -333,7 +351,8 @@ public static partial class OrgModelChecker
                     FairClass = ctx.Fairness.Handler[run.Handler],
                     Component = run.Key,
                     Failure = $"{cv.Code}: {cv.Detail}",
-                    FailureKind = "ContractViolation"
+                    FailureKind = "ContractViolation",
+                    Guards = guards
                 });
                 break;
 
@@ -344,7 +363,7 @@ public static partial class OrgModelChecker
                 next.ActorStates[run.Actor.Name][run.Key] = new Instance(c.NewState.Fields);
                 ApplyOutbox(ctx, next, run.Actor, run.Key, c.Outbox, ref cost);
                 next.CorrelationCostUsd = Math.Round(next.CorrelationCostUsd + cost, 6);
-                Emit(ctx, run, next, desc, effects, TurnOutcome.Committed, successors);
+                Emit(ctx, run, next, desc, effects, TurnOutcome.Committed, guards, successors);
                 break;
             }
         }
@@ -391,7 +410,7 @@ public static partial class OrgModelChecker
         }
     }
 
-    private static void Emit(CheckerContext ctx, TurnRun run, WorldState next, string desc, List<EffectResult> effects, TurnOutcome outcome, List<Successor> successors)
+    private static void Emit(CheckerContext ctx, TurnRun run, WorldState next, string desc, List<EffectResult> effects, TurnOutcome outcome, List<GuardEvaluation>? guards, List<Successor> successors)
     {
         ctx.Cov?.HandlerOutcome(run.Handler, outcome);
         string? failure = next.PendingCount > ctx.MaxMailbox
@@ -406,7 +425,8 @@ public static partial class OrgModelChecker
             FairClass = ctx.Fairness.Handler[run.Handler],
             Component = run.Key,
             Failure = failure,
-            FailureKind = failure is null ? null : "MailboxLimitExceeded"
+            FailureKind = failure is null ? null : "MailboxLimitExceeded",
+            Guards = guards
         });
     }
 
@@ -763,7 +783,9 @@ public static partial class OrgModelChecker
                     Envelope = session0.Envelope,
                     AllowYield = (actor.IsReentrant || handler.IsReentrant) && resumed.SuspendedTurns.Count < 2
                 };
-                Drive(ctx, run, session, session.Resume(susp.Pending.ContinuationId, value), 0.0, [new EffectResult(kind, name, value, tunables)], "", successors);
+                var guards = ctx.RecordGuards ? new List<GuardEvaluation>() : null;
+                var first = Observe(ctx, guards, () => session.Resume(susp.Pending.ContinuationId, value));
+                Drive(ctx, run, session, first, 0.0, [new EffectResult(kind, name, value, tunables)], "", guards, successors);
             }
         }
     }

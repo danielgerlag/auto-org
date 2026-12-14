@@ -8,14 +8,18 @@ namespace AutoOrg.Cli;
 
 /// <summary>
 /// Zero-dependency LSP 3.17 stdio Language Server for `.aorg` specifications (`aorg lsp`).
-/// Provides live diagnostics (`AorgParser` + `StaticAnalyzer` + `DecisionIntervalProver`),
-/// go-to-definition, hover type/capability cards, document outline symbols, and completions.
+/// Provides live diagnostics (`AorgParser` + `StaticAnalyzer` + `DecisionIntervalProver`, plus `OrgModelChecker`
+/// counterexamples on open/save), go-to-definition, hover type/capability cards, document outline symbols, and completions.
 /// </summary>
 public sealed class AorgLspServer(Stream input, Stream output)
 {
     private readonly Dictionary<string, DocumentState> _docs = new(StringComparer.Ordinal);
     private readonly SemaphoreSlim _writeLock = new(1, 1);
     private bool _shutdownRequested;
+    private bool _verifyOnSave = true;
+
+    /// <summary>State budget for on-open/on-save model checking so the editor stays responsive.</summary>
+    internal const int EditorMaxStates = 20_000;
 
     private static readonly string[] Keywords =
     [
@@ -75,6 +79,10 @@ public sealed class AorgLspServer(Stream input, Stream output)
                 {
                     if (method == "initialize" && idCopy is not null)
                     {
+                        if (hasParams && pEl.ValueKind == JsonValueKind.Object
+                            && pEl.TryGetProperty("initializationOptions", out var initOpts) && initOpts.ValueKind == JsonValueKind.Object
+                            && initOpts.TryGetProperty("verifyOnSave", out var vos) && vos.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                            _verifyOnSave = vos.GetBoolean();
                         await SendResponseAsync(idCopy.Value, new
                         {
                             capabilities = new
@@ -111,7 +119,7 @@ public sealed class AorgLspServer(Stream input, Stream output)
                             var td = pEl.GetProperty("textDocument");
                             var uri = td.GetProperty("uri").GetString() ?? "";
                             var text = td.GetProperty("text").GetString() ?? "";
-                            await AnalyzeAndPublishAsync(uri, text, ct).ConfigureAwait(false);
+                            await AnalyzeAndPublishAsync(uri, text, ct, runModelCheck: _verifyOnSave).ConfigureAwait(false);
                             break;
                         }
                         case "textDocument/didChange" when hasParams:
@@ -129,9 +137,9 @@ public sealed class AorgLspServer(Stream input, Stream output)
                         {
                             var uri = pEl.GetProperty("textDocument").GetProperty("uri").GetString() ?? "";
                             if (pEl.TryGetProperty("text", out var tEl) && tEl.ValueKind == JsonValueKind.String)
-                                await AnalyzeAndPublishAsync(uri, tEl.GetString() ?? "", ct).ConfigureAwait(false);
+                                await AnalyzeAndPublishAsync(uri, tEl.GetString() ?? "", ct, runModelCheck: _verifyOnSave).ConfigureAwait(false);
                             else if (_docs.TryGetValue(uri, out var existing))
-                                await AnalyzeAndPublishAsync(uri, existing.Text, ct).ConfigureAwait(false);
+                                await AnalyzeAndPublishAsync(uri, existing.Text, ct, runModelCheck: _verifyOnSave).ConfigureAwait(false);
                             break;
                         }
                         case "textDocument/didClose" when hasParams:
@@ -186,7 +194,7 @@ public sealed class AorgLspServer(Stream input, Stream output)
         }
     }
 
-    private async Task AnalyzeAndPublishAsync(string uri, string text, CancellationToken ct)
+    private async Task AnalyzeAndPublishAsync(string uri, string text, CancellationToken ct, bool runModelCheck = false)
     {
         var diagnostics = new List<object>();
         OrgSpec? spec = null;
@@ -201,22 +209,31 @@ public sealed class AorgLspServer(Stream input, Stream output)
 
             symbols = IndexSymbols(spec, lines);
 
-            foreach (var d in StaticAnalyzer.Analyze(spec))
+            var staticDiags = StaticAnalyzer.Analyze(spec);
+            foreach (var d in staticDiags)
             {
                 var lineIdx = FindBestLineForDiagnostic(d.Message, lines, symbols);
                 diagnostics.Add(MakeDiagnostic(lineIdx, 0, Math.Max(1, lines[Math.Min(lineIdx, lines.Length - 1)].TrimEnd('\r').Length),
                     d.Severity == "ERROR" ? 1 : 2, d.Code, d.Message));
             }
 
+            bool decisionsProved = true;
             foreach (var dp in DecisionIntervalProver.VerifyAll(spec))
             {
                 if (!dp.Proved)
                 {
+                    decisionsProved = false;
                     var sym = symbols.FirstOrDefault(s => s.Name == dp.DecisionName);
                     int lineIdx = sym?.Line ?? 0;
                     diagnostics.Add(MakeDiagnostic(lineIdx, sym?.Col ?? 0, sym?.EndCol ?? 20, 1, "AORG_SMT",
                         $"Decision '{dp.DecisionName}' failed {dp.PropertyName}: {dp.Counterexample}"));
                 }
+            }
+
+            if (runModelCheck && decisionsProved && !staticDiags.Any(d => d.Severity == "ERROR"))
+            {
+                foreach (var v in spec.Verifications)
+                    diagnostics.AddRange(BuildVerificationDiagnostics(uri, lines, spec, v, OrgModelChecker.Verify(spec, v, EditorMaxStates)));
             }
         }
         catch (Exception ex)
@@ -433,6 +450,80 @@ public sealed class AorgLspServer(Stream input, Stream output)
         "agent" or "actor" => 7,
         _ => 6
     };
+
+    /// <summary>LSP range for a span in this document (null for spans from imported files). Multi-line spans squiggle their first line.</summary>
+    private static object? SpanRange(SourceSpan? span, string[] lines)
+    {
+        if (span is null || span.File is not null || span.Line < 1 || span.Line > lines.Length) return null;
+        int line = span.Line - 1;
+        int start = Math.Max(0, span.Column - 1);
+        int end = span.EndLine == span.Line ? span.EndColumn - 1 : lines[line].TrimEnd('\r').Length;
+        return new { start = new { line, character = start }, end = new { line, character = Math.Max(start + 1, end) } };
+    }
+
+    /// <summary>
+    /// Model-checking diagnostics: the violated property gets an error with the whole counterexample attached as related
+    /// information (one entry per step at its handler), and the guards that let the final actor step through get an
+    /// information squiggle with the concrete values that satisfied them.
+    /// </summary>
+    internal static List<object> BuildVerificationDiagnostics(string uri, string[] lines, OrgSpec spec, VerifyDecl verify, VerificationReport rep)
+    {
+        var result = new List<object>();
+        if (rep.Passed) return result;
+        var verifyRange = SpanRange(AorgSourceMap.Get(verify), lines) ?? SpanRange(new SourceSpan(1, 1, 1, 2), lines);
+
+        if (rep.FailureKind == "StateLimitExceeded")
+        {
+            result.Add(Diag(verifyRange!, 2, "AORG_VERIFY_LIMIT",
+                $"verify {verify.Name}: state space not exhausted in the editor budget ({rep.ViolatedProperty}). Run `aorg verify` for a full check.", null));
+            return result;
+        }
+
+        var trace = rep.CounterexampleTrace ?? [];
+        var why = OrgModelChecker.ExplainViolation(spec, verify, rep);
+        var related = new List<object>();
+        for (int i = 0; i < trace.Count; i++)
+        {
+            var r = SpanRange(trace[i].Location, lines);
+            if (r is not null)
+                related.Add(new { location = new { uri, range = r }, message = $"Step {i + 1}: [{trace[i].Principal}] {trace[i].Action}" });
+        }
+
+        var steps = trace.Count == 0 ? "in the initial state" : $"after {trace.Count} step(s): " +
+            string.Join(" → ", trace.Select(s => $"[{s.Principal}] {s.Action}"));
+        string message;
+        if (why is not null)
+        {
+            var binds = why.Bindings.Count == 0 ? "" : $" [{string.Join(", ", why.Bindings.Select(kv => $"{kv.Key}={kv.Value}"))}]";
+            message = $"verify {verify.Name}: {rep.FailureKind} '{why.Property}' violated{(why.Instance is null ? "" : $" by {why.Instance}")}{binds} {steps}";
+        }
+        else
+        {
+            message = $"verify {verify.Name}: {rep.FailureKind} {rep.ViolatedProperty} {steps}";
+        }
+        var propRange = SpanRange(why?.Location, lines) ?? verifyRange!;
+        result.Add(Diag(propRange, 1, "AORG_VERIFY", message, related));
+
+        var lastActorStep = trace.LastOrDefault(s => s.Guards is { Count: > 0 });
+        if (lastActorStep is not null)
+        {
+            int stepNo = trace.ToList().IndexOf(lastActorStep) + 1;
+            foreach (var g in lastActorStep.Guards!)
+            {
+                var gr = SpanRange(g.Location, lines);
+                if (gr is null) continue;
+                var binds = g.Bindings.Count == 0 ? "" : $" with {string.Join(", ", g.Bindings.Select(kv => $"{kv.Key}={kv.Value}"))}";
+                var verdict = g.Kind == "if" ? (g.Passed ? "took the then-branch" : "took the else-branch") : g.Passed ? "let the counterexample through" : "blocked the message";
+                result.Add(Diag(gr, 3, "AORG_VERIFY_GUARD",
+                    $"`{g.Kind} {g.Expression}` {verdict}{binds} (step {stepNo} of the {rep.ViolatedProperty} counterexample)", null));
+            }
+        }
+        return result;
+    }
+
+    private static object Diag(object range, int severity, string code, string message, List<object>? related) => related is { Count: > 0 }
+        ? new { range, severity, code, source = "aorg", message, relatedInformation = related }
+        : new { range, severity, code, source = "aorg", message };
 
     private static object MakeDiagnostic(int line, int startCol, int endCol, int severity, string code, string message) => new
     {

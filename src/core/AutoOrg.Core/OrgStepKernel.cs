@@ -205,10 +205,11 @@ public sealed class OrgStepKernel
         private StepOutcome? _terminalOutcome;
 
         /// <summary>
-        /// Called with every `require`, `stash_until` and `if` statement and whether its condition held. Lets model
-        /// checkers record branch coverage and guard explanations without a second interpreter.
+        /// Called with every `require`, `stash_until` and `if` statement, whether its condition held, and the environment
+        /// it was evaluated in (state fields, message parameter, key and locals; values may be live, so copy what you keep).
+        /// Lets model checkers record branch coverage and guard explanations without a second interpreter.
         /// </summary>
-        public Action<ActorStmt, bool>? ConditionObserver { get; set; }
+        public Action<ActorStmt, bool, IReadOnlyDictionary<string, object?>>? ConditionObserver { get; set; }
 
         public ActorDecl Actor => _actor;
         public ActorHandler Handler => _handler;
@@ -374,7 +375,7 @@ public sealed class OrgStepKernel
                     case RequireStmt req:
                     {
                         bool held = ExprEvaluator.ToBool(ExprEvaluator.Evaluate(req.Condition, evalEnv, _kernel._tunableOverrides));
-                        ConditionObserver?.Invoke(req, held);
+                        ConditionObserver?.Invoke(req, held, evalEnv);
                         if (!held)
                             return _terminalOutcome = new GuardBlocked($"require failed in {_actor.Name}[{_entityKey}] on {_env.MsgType}");
                         break;
@@ -383,7 +384,7 @@ public sealed class OrgStepKernel
                     case StashUntilStmt su:
                     {
                         bool ready = ExprEvaluator.ToBool(ExprEvaluator.Evaluate(su.Condition, evalEnv, _kernel._tunableOverrides));
-                        ConditionObserver?.Invoke(su, ready);
+                        ConditionObserver?.Invoke(su, ready, evalEnv);
                         if (!ready)
                         {
                             // Preserve original committed fields (undo any mutations before stash_until) and queue envelope
@@ -532,7 +533,7 @@ public sealed class OrgStepKernel
 
                     case IfStmt ifs:
                         bool taken = ExprEvaluator.ToBool(ExprEvaluator.Evaluate(ifs.Condition, evalEnv, _kernel._tunableOverrides));
-                        ConditionObserver?.Invoke(ifs, taken);
+                        ConditionObserver?.Invoke(ifs, taken, evalEnv);
                         var branch = taken ? ifs.ThenBranch : ifs.ElseBranch;
                         if (branch.Count > 0)
                             _frames.Push((branch, 0));

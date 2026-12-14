@@ -397,6 +397,7 @@ public static partial class OrgModelChecker
     {
         var saved = ctx.Cov;
         ctx.Cov = null;
+        ctx.RecordGuards = true;
         try
         {
             var sb = new StringBuilder(1024);
@@ -407,7 +408,7 @@ public static partial class OrgModelChecker
                 var target = g.Fp[to];
                 var match = Expand(ctx, cur).FirstOrDefault(s => s.Failure is null && s.FairClass == cls && Fingerprint(ctx, plan, s.Next, sb) == target)
                     ?? throw new InvalidOperationException("Counterexample reconstruction diverged from the explored state graph.");
-                steps.Add(MakeStep(match));
+                steps.Add(AttachTraceContext(MakeStep(match), cur, match.Next, match.Guards, ctx.Spec, ctx.Verify));
                 cur = match.Next;
             }
             if (failing is not null)
@@ -416,13 +417,14 @@ public static partial class OrgModelChecker
                 var target = Fingerprint(ctx, plan, failing.Next, sb);
                 var match = Expand(ctx, cur).FirstOrDefault(s => s.FailureKind == failing.FailureKind && Fingerprint(ctx, plan, s.Next, sb) == target)
                     ?? throw new InvalidOperationException("Counterexample reconstruction diverged from the explored state graph.");
-                steps.Add(MakeStep(match));
+                steps.Add(AttachTraceContext(MakeStep(match), cur, match.Next, match.Guards, ctx.Spec, ctx.Verify));
             }
             return steps;
         }
         finally
         {
             ctx.Cov = saved;
+            ctx.RecordGuards = false;
         }
     }
 }

@@ -12,7 +12,11 @@ public sealed record TlcRunResult(
     int DistinctStates,
     long ElapsedMs,
     string? ViolatedProperty,
-    string RawOutput);
+    string RawOutput)
+{
+    /// <summary>TLC error trace mapped back to `.aorg` steps (null when TLC passed or printed no trace).</summary>
+    public TlcCounterexample? Counterexample { get; init; }
+}
 
 /// <summary>
 /// Executes the real external TLA+ TLC model checker (`tlc2.TLC` from `tla2tools.jar`)
@@ -146,7 +150,10 @@ public static partial class TlcRunner
                 violated = em.Success ? em.Value.Trim() : $"TLC exited with code {proc.ExitCode}";
             }
 
-            return new TlcRunResult(verifyName, passed, generated, distinct, sw.ElapsedMilliseconds, violated, combined);
+            return new TlcRunResult(verifyName, passed, generated, distinct, sw.ElapsedMilliseconds, violated, combined)
+            {
+                Counterexample = passed ? null : TlcTraceParser.TryParse(combined)
+            };
         }
         finally
         {
@@ -168,7 +175,8 @@ public static partial class TlcRunner
             var cfgPath = Path.Combine(dir, $"{modName}.cfg");
             File.WriteAllText(tlaPath, TlaEmitter.EmitTlaModule(spec, verify));
             File.WriteAllText(cfgPath, TlaEmitter.EmitTlcConfig(spec, verify));
-            return VerifyFile(tlaPath, cfgPath, verify.Name, timeoutSeconds, workers);
+            var result = VerifyFile(tlaPath, cfgPath, verify.Name, timeoutSeconds, workers);
+            return result.Passed ? result : result with { Counterexample = TlcTraceParser.TryParse(result.RawOutput, spec, verify) };
         }
         finally
         {

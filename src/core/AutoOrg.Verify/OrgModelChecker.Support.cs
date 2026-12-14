@@ -197,29 +197,35 @@ public static partial class OrgModelChecker
     private static string? CheckAssertions(WorldState state, IReadOnlyList<NamedAssertion> assertions)
     {
         foreach (var a in assertions)
+            if (FindAssertionViolation(state, a) is not null) return a.Name;
+        return null;
+    }
+
+    /// <summary>
+    /// The first place <paramref name="a"/> fails in <paramref name="state"/>: the violating instance key (null for a
+    /// global assertion) and the environment the predicate was evaluated in; null when it holds.
+    /// </summary>
+    private static (string? Key, Dictionary<string, object?> Env)? FindAssertionViolation(WorldState state, NamedAssertion a)
+    {
+        if (a.TargetCollection == "__global__")
         {
-            if (a.TargetCollection == "__global__")
+            var gEnv = new Dictionary<string, object?>(StringComparer.Ordinal)
             {
-                var gEnv = new Dictionary<string, object?>(StringComparer.Ordinal)
-                {
-                    ["correlation_cost"] = state.CorrelationCostUsd,
-                    ["correlation_tokens"] = state.CorrelationTokens,
-                    ["agent_steps"] = state.AgentStepCount
-                };
-                if (!ExprEvaluator.ToBool(ExprEvaluator.Evaluate(a.Predicate, gEnv)))
-                    return a.Name;
-                continue;
-            }
-            if (!state.ActorStates.TryGetValue(a.TargetCollection, out var instances)) continue;
-            foreach (var (key, fields) in instances)
-            {
-                var instanceView = new Dictionary<string, object?>(fields.Fields, StringComparer.Ordinal);
-                if (!instanceView.ContainsKey("escalated"))
-                    instanceView["escalated"] = state.IsEscalated(key);
-                var env = new Dictionary<string, object?>(StringComparer.Ordinal) { [a.QuantifierVar] = instanceView };
-                if (!ExprEvaluator.ToBool(ExprEvaluator.Evaluate(a.Predicate, env)))
-                    return a.Name;
-            }
+                ["correlation_cost"] = state.CorrelationCostUsd,
+                ["correlation_tokens"] = state.CorrelationTokens,
+                ["agent_steps"] = state.AgentStepCount
+            };
+            return ExprEvaluator.ToBool(ExprEvaluator.Evaluate(a.Predicate, gEnv)) ? null : (null, gEnv);
+        }
+        if (!state.ActorStates.TryGetValue(a.TargetCollection, out var instances)) return null;
+        foreach (var (key, fields) in instances)
+        {
+            var instanceView = new Dictionary<string, object?>(fields.Fields, StringComparer.Ordinal);
+            if (!instanceView.ContainsKey("escalated"))
+                instanceView["escalated"] = state.IsEscalated(key);
+            var env = new Dictionary<string, object?>(StringComparer.Ordinal) { [a.QuantifierVar] = instanceView };
+            if (!ExprEvaluator.ToBool(ExprEvaluator.Evaluate(a.Predicate, env)))
+                return (key, env);
         }
         return null;
     }
