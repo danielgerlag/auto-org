@@ -243,6 +243,15 @@ public class AwsDeployCommandTests
     }
 
     [Fact]
+    public void CallerCidr_RejectsRotatingEgress()
+    {
+        Assert.Equal("203.0.113.4/32", AwsDeploy.CidrFromCheckIpBodies(["203.0.113.4\n", "203.0.113.4"]));
+        var ex = Assert.Throws<InvalidOperationException>(() => AwsDeploy.CidrFromCheckIpBodies(["203.0.113.4", "198.51.100.7"]));
+        Assert.Contains("--allowed-cidr", ex.Message);
+        Assert.Contains("198.51.100.7/32", ex.Message);
+    }
+
+    [Fact]
     public void EmbeddedTemplate_MatchesTheRepoFileAndConsoleDefaults()
     {
         var embedded = AwsDeploy.ReadEmbeddedTemplate();

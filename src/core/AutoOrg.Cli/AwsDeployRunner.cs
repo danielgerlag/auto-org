@@ -227,9 +227,14 @@ public static class AwsDeployRunner
 
     internal static async Task<string> DefaultCallerCidrAsync(CancellationToken ct)
     {
-        using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
-        var body = await http.GetStringAsync("https://checkip.amazonaws.com", ct).ConfigureAwait(false);
-        return AwsDeploy.CidrFromCheckIpBody(body);
+        // Separate connections, because NAT pools can pick a different egress address per connection.
+        var bodies = new List<string>();
+        for (var i = 0; i < 4; i++)
+        {
+            using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
+            bodies.Add(await http.GetStringAsync("https://checkip.amazonaws.com", ct).ConfigureAwait(false));
+        }
+        return AwsDeploy.CidrFromCheckIpBodies(bodies);
     }
 
     internal static AwsDeployOptions ApplyEnvironment(AwsDeployOptions options) => options with
