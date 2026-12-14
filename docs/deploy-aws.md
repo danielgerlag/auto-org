@@ -113,7 +113,7 @@ Internet ──► Application Load Balancer :80
 | Log Analytics | CloudWatch Logs (`/ecs/<stack>`, prefixes `aorg/` and `tool-sink/`) | awslogs driver on both services |
 | Managed Identity to Foundry | ECS task role to Bedrock | See [Models on Amazon Bedrock](#3-models-on-amazon-bedrock) |
 | AKS headless Service | Cloud Map private DNS | The tool sink registers as `tool-sink.<namespace>`. Rendezvous on the `aorg` record is not covered by this guide. |
-| Azure Table (Orleans) | No AWS Orleans provider in this repo | `--cluster orleans` needs Azure Table today. Use `AORG_CLUSTER=none` on AWS |
+| Azure Table (Orleans) | PostgreSQL (RDS/Aurora) or Redis (ElastiCache/MemoryDB, with suitable durability) | Set `AORG_CLUSTER=orleans`, `ORLEANS_PROVIDER=postgres` or `redis`, and `ORLEANS_STORAGE_CONN`; see [Orleans setup](server.md#orleans-storage-providers) |
 
 Actors, the audit log, and multi-replica correctness use RDS. Fargate disk is ephemeral. `json_dir` and the other file backends are not covered by this guide.
 
@@ -312,7 +312,7 @@ The template has switches for several of these. Leave them off unless you are pr
 - **EFS and file state.** Use RDS. Fargate disk is ephemeral.
 - **GitHub OIDC deploy role.** See [CI](#9-ci).
 
-Orleans clustering is a separate limit. `AutoOrg.Runtime.Orleans` in this repo stores membership, actor state, and reminders in Azure Table. On AWS, use `AORG_CLUSTER=none` and Postgres.
+For Orleans clustering, `aorg-server` supports PostgreSQL or Redis for membership, actor state, and reminders without Azure Tables. See [Orleans storage providers](server.md#orleans-storage-providers) for configuration and PostgreSQL schema setup. The AWS templates in this guide default to `AORG_CLUSTER=none`; selecting Orleans also requires configuring silo networking.
 
 ---
 
