@@ -134,6 +134,12 @@ def net_str(v: Any) -> str:
     return str(v)
 
 
+def _snapshot(v: Any) -> Any:
+    """Values escaping into locals, effects, or the outbox must not alias a live set in actor state,
+    or a later `field += x` would mutate them (mirrors .NET `SnapshotValue`)."""
+    return set(v) if isinstance(v, set) else v
+
+
 def _is_str_collection(v: Any) -> bool:
     return isinstance(v, (set, frozenset, list, tuple))
 
@@ -461,7 +467,7 @@ class TurnSession:
 
     def _bind_named_args(self, param_decls: list[dict[str, Any]], arg_exprs: list[dict[str, Any]], ev: dict[str, Any]) -> dict[str, Any]:
         return {
-            (param_decls[i]["name"] if i < len(param_decls) else f"arg{i}"): eval_expr(arg_exprs[i], ev, self.kernel.tunable_overrides)
+            (param_decls[i]["name"] if i < len(param_decls) else f"arg{i}"): _snapshot(eval_expr(arg_exprs[i], ev, self.kernel.tunable_overrides))
             for i in range(len(arg_exprs))
         }
 
@@ -517,18 +523,18 @@ class TurnSession:
                             self._pre_suspend_field_writes[tgt] = copy.deepcopy(val)
                             self._pre_suspend_set_adds.pop(tgt, None)
                     else:
-                        self.locals[tgt] = val
+                        self.locals[tgt] = _snapshot(val)
                 elif kind == "let_judge":
-                    evidence = [eval_expr(a, ev, self.kernel.tunable_overrides) for a in stmt["args"]]
+                    evidence = [_snapshot(eval_expr(a, ev, self.kernel.tunable_overrides)) for a in stmt["args"]]
                     self.cont_seq += 1
                     self.pending_cont_id = self.cont_seq
                     self.pending_var = stmt["varName"]
                     return {"outcome": "need_effect", "continuation_id": self.cont_seq, "effect": {"kind": "judge", "judgeName": stmt["judgeName"], "evidence": evidence}}
                 elif kind == "let_decide":
                     dec = self.kernel.decisions[stmt["decisionName"]]
-                    d_env = {dec["params"][i]["name"]: eval_expr(stmt["args"][i], ev, self.kernel.tunable_overrides) for i in range(min(len(dec["params"]), len(stmt["args"])))}
+                    d_env = {dec["params"][i]["name"]: _snapshot(eval_expr(stmt["args"][i], ev, self.kernel.tunable_overrides)) for i in range(min(len(dec["params"]), len(stmt["args"])))}
                     d_res = eval_decision(dec, d_env, self.kernel.decisions, self.kernel.tunable_overrides)
-                    self.locals[stmt["varName"]] = d_res
+                    self.locals[stmt["varName"]] = _snapshot(d_res)
                     if d_res is None:
                         summary = "null"
                     elif isinstance(d_res, (set, frozenset, list, tuple)):

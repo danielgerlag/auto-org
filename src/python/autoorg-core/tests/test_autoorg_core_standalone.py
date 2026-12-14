@@ -177,3 +177,16 @@ def test_kernel_reentrant_rebase_merges_set_adds_with_intervening_turns() -> Non
     assert done["outcome"] == "committed"
     assert done["state"].fields["tags"] == {"theirs", "mine"}
     assert done["state"].fields["note"] == "kept"
+
+
+def test_kernel_values_escaping_state_do_not_alias_live_sets() -> None:
+    tool = {"name": "Lookup", "effect": "ReadOnly", "opDecls": [{"name": "get", "params": [{"name": "tags", "typeName": "Set<Str>"}], "returnType": "Str"}]}
+    fields = [{"name": "tags", "typeName": "Set<Str>", "defaultValue": {"$type": "set", "elements": [_lit("a")]}}]
+    body = [
+        {"$type": "assign", "targetField": "snap", "value": _ident("tags"), "setAdd": False},
+        {"$type": "assign", "targetField": "tags", "value": _lit("b"), "setAdd": True},
+        {"$type": "let_call", "varName": "v", "toolName": "Lookup", "opName": "get", "args": [_ident("snap")]},
+    ]
+    step = _run(_synthetic_bundle(body, fields, tools=[tool]), {})
+    assert step["outcome"] == "need_effect"
+    assert step["effect"]["args"] == {"tags": {"a"}}
