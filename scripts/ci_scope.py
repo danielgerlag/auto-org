@@ -1,0 +1,113 @@
+#!/usr/bin/env python3
+"""Select PR checks from changed paths, or validate the final CI gate."""
+from __future__ import annotations
+
+import argparse
+from fnmatch import fnmatchcase
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+
+JOBS = {
+    "helm": "helm-chart",
+    "orleans": "orleans-providers",
+    "persistence": "persistence-contracts",
+    "dotnet": "dotnet-and-tla",
+    "python": "python-langgraph",
+    "binaries": "build-binaries",
+}
+DOTNET = {"dotnet", "orleans", "persistence", "binaries"}
+RULES = (
+    (("src/core/*",), DOTNET | {"python"}),
+    (("src/maf/*",), DOTNET),
+    (("src/python/*",), {"python", "persistence", "dotnet"}),
+    (("src/langgraph/*",), {"python", "persistence"}),
+    (("tests/*",), {"dotnet", "orleans", "persistence", "python"}),
+    (("examples/*", "specs/*"), {"dotnet", "python"}),
+    (("infra/kubernetes/*",), {"helm", "dotnet", "binaries"}),
+    (("infra/scale-test/*",), {"dotnet", "python", "persistence"}),
+    (("infra/*",), {"dotnet", "binaries"}),
+    (("scripts/verify_orleans.sh",), {"orleans"}),
+    (("scripts/*verify_persistence.py", "scripts/verify_memory_interop.*"),
+     {"persistence"}),
+    (("scripts/*verify_persistence_tla.py",), {"dotnet"}),
+    (("scripts/*verify_examples.py",), {"dotnet", "python"}),
+    (("scripts/publish_binaries.sh",), {"binaries"}),
+)
+
+
+def select_jobs(paths: list[str]) -> set[str]:
+    selected: set[str] = set()
+    for path in paths:
+        if path == ".github/workflows/ci.yml" or path in (
+            "scripts/ci_scope.py", "scripts/test_ci_scope.py",
+        ):
+            return set(JOBS)
+        if path.endswith(".md"):
+            selected.add("python")
+            continue
+        if path.startswith("docs/"):
+            continue
+        # First match wins: specific infrastructure rules precede the general one.
+        for patterns, jobs in RULES:
+            if any(fnmatchcase(path, pattern) for pattern in patterns):
+                selected.update(jobs)
+                break
+        else:
+            # New or unclassified inputs must not silently lose coverage.
+            return set(JOBS)
+    return selected
+
+
+def gate_errors(needs: dict) -> list[str]:
+    changes = needs["changes"]
+    if changes["result"] != "success":
+        return [f"Change detection: {changes['result']}"]
+    errors = []
+    for key, job in JOBS.items():
+        selection = changes["outputs"].get(key)
+        result = needs[job]["result"]
+        allowed = {"success"} if selection == "true" else {"success", "skipped"}
+        if selection not in ("true", "false") or result not in allowed:
+            errors.append(f"{job}: selected={selection}, result={result}")
+    return errors
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--all", action="store_true")
+    mode.add_argument("--base")
+    mode.add_argument("--check-results", action="store_true")
+    parser.add_argument("--head")
+    args = parser.parse_args()
+    if args.check_results:
+        errors = gate_errors(json.loads(os.environ["NEEDS_JSON"]))
+        if errors:
+            print("\n".join(errors), file=sys.stderr)
+            return 1
+        print("All required CI jobs passed; unaffected jobs were skipped.")
+        return 0
+    if args.all:
+        selected = set(JOBS)
+    else:
+        if not args.head:
+            parser.error("--base requires --head")
+        changed = subprocess.check_output([
+            "git", "diff", "--name-only", "--no-renames", "-z",
+            f"{args.base}...{args.head}", "--",
+        ])
+        selected = select_jobs(os.fsdecode(changed).split("\0")[:-1])
+    output = "".join(f"{key}={str(key in selected).lower()}\n" for key in JOBS)
+    print(output, end="")
+    if destination := os.environ.get("GITHUB_OUTPUT"):
+        with Path(destination).open("a") as stream:
+            stream.write(output)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
