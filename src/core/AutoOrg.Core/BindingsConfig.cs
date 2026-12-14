@@ -92,10 +92,38 @@ public sealed record ServerBindingEntry(
     string? AdminRole = null,
     double? ClusterForwardTimeoutSeconds = null,
     double? OrleansResponseTimeoutSeconds = null);
-/// <summary>`[ingress]` admission limits for the synchronous ingress path. 0 means unbounded.</summary>
+/// <summary>
+/// `[ingress]`: synchronous-path admission limits (`max_inflight`, `max_waiters_per_key`; 0 means unbounded) and the
+/// durable inbox (`inbox = "off" | "on" | "auto"`). The inbox keys only take effect when <see cref="InboxEnabled"/>.
+/// </summary>
 public sealed record IngressBindingEntry(
     int MaxInflight = 0,
-    int MaxWaitersPerKey = 0);
+    int MaxWaitersPerKey = 0,
+    string Inbox = "off",
+    string Mode = "sync",
+    double SyncWaitSeconds = 0,
+    double MaxPreferWaitSeconds = 60,
+    string LaneRelease = "handoff",
+    int MaxLaneDepth = 1000,
+    int MaxDepth = 100_000,
+    int DispatchConcurrency = 16,
+    int CascadeConcurrency = 64,
+    double LeaseSeconds = 30,
+    int MaxAttempts = 8,
+    double RetryBackoffMinSeconds = 1,
+    double RetryBackoffMaxSeconds = 300,
+    string OnPoison = "skip",
+    double DedupRetentionHours = 24,
+    double DeadRetentionHours = 168,
+    bool RequireIdempotencyKey = false,
+    bool AcceptWhilePaused = false,
+    IReadOnlyDictionary<string, IngressTargetEntry>? Targets = null)
+{
+    public bool InboxEnabled => Inbox is "on" or "auto";
+}
+
+/// <summary>`[ingress.targets.&lt;Target&gt;]`: per-target dispatch overrides for the durable inbox.</summary>
+public sealed record IngressTargetEntry(int MaxConcurrency = 0, int LaneConcurrency = 1);
 public sealed record SkillBindingEntry(string SourcePath);
 
 public sealed record OrgBindingsConfig(
@@ -172,6 +200,7 @@ public static class OrgBindingsLoader
         ShadowBindingEntry? shadowBinding = null;
         ServerBindingEntry? serverBinding = null;
         IngressBindingEntry? ingressBinding = null;
+        var ingressTargets = new Dictionary<string, IngressTargetEntry>(StringComparer.Ordinal);
         CompactionBindingEntry? threadCompaction = null;
         CopilotBindingEntry? copilotBinding = null;
         var tunables = new Dictionary<string, double>(StringComparer.Ordinal);
@@ -320,19 +349,12 @@ public static class OrgBindingsLoader
             }
             else if (section == "ingress")
             {
-                foreach (var pk in currentRawProps.Keys)
-                    if (pk is not ("max_inflight" or "max_waiters_per_key"))
-                        throw new OrgBindingsValidationException($"Unknown key '{pk}' in [ingress]. Expected 'max_inflight' or 'max_waiters_per_key'.");
-                int NonNegativeInt(string key)
-                {
-                    if (!currentRawProps.TryGetValue(key, out var raw)) return 0;
-                    if (!int.TryParse(raw, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var v) || v < 0)
-                        throw new OrgBindingsValidationException($"[ingress].{key} must be an integer >= 0 (got '{raw}').");
-                    return v;
-                }
-                ingressBinding = new IngressBindingEntry(
-                    MaxInflight: NonNegativeInt("max_inflight"),
-                    MaxWaitersPerKey: NonNegativeInt("max_waiters_per_key"));
+                ingressBinding = ParseIngressSection(currentRawProps, currentProps);
+            }
+            else if (section.StartsWith("ingress.targets.", StringComparison.Ordinal))
+            {
+                var targetName = Unquote(section["ingress.targets.".Length..]);
+                ingressTargets[targetName] = ParseIngressTargetSection(targetName, currentRawProps);
             }
             else if (section.StartsWith("skills.", StringComparison.Ordinal))
             {
@@ -453,6 +475,8 @@ public static class OrgBindingsLoader
             }
         }
         FlushSection();
+        if (ingressTargets.Count > 0)
+            ingressBinding = (ingressBinding ?? new IngressBindingEntry()) with { Targets = ingressTargets };
 
         var providers = new Dictionary<string, IReadOnlyDictionary<string, string>>(StringComparer.OrdinalIgnoreCase);
         foreach (var (name, bag) in providerSections)
@@ -466,6 +490,105 @@ public static class OrgBindingsLoader
             externBindings.Count > 0 ? externBindings : null,
             serverBinding,
             ingressBinding);
+    }
+
+    private static readonly string[] IngressKeys =
+    [
+        "max_inflight", "max_waiters_per_key", "inbox", "mode", "sync_wait_sec", "max_prefer_wait_sec", "lane_release",
+        "max_lane_depth", "max_depth", "dispatch_concurrency", "cascade_concurrency", "lease_sec", "max_attempts",
+        "retry_backoff_sec", "on_poison", "dedup_retention_hours", "dead_retention_hours", "require_idempotency_key",
+        "accept_while_paused"
+    ];
+
+    private static IngressBindingEntry ParseIngressSection(Dictionary<string, string> raw, Dictionary<string, string> expanded)
+    {
+        foreach (var pk in raw.Keys)
+            if (!IngressKeys.Contains(pk, StringComparer.Ordinal))
+                throw new OrgBindingsValidationException($"Unknown key '{pk}' in [ingress]. Expected one of: {string.Join(", ", IngressKeys)}.");
+
+        int Int(string key, int fallback, int min)
+        {
+            if (!raw.TryGetValue(key, out var v)) return fallback;
+            if (!int.TryParse(v, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var n) || n < min)
+                throw new OrgBindingsValidationException($"[ingress].{key} must be an integer >= {min} (got '{v}').");
+            return n;
+        }
+        double Seconds(string key, double fallback, bool positive)
+        {
+            if (!raw.TryGetValue(key, out var v)) return fallback;
+            if (!double.TryParse(v, NumberStyles.Float, CultureInfo.InvariantCulture, out var n) || !double.IsFinite(n) || n < 0 || (positive && n == 0))
+                throw new OrgBindingsValidationException($"[ingress].{key} must be a finite number {(positive ? ">" : ">=")} 0 (got '{v}').");
+            return n;
+        }
+        string Choice(string key, string fallback, params string[] allowed)
+        {
+            if (!raw.TryGetValue(key, out var v)) return fallback;
+            var s = expanded[key].Trim();
+            if (!(v.StartsWith('"') || v.StartsWith('\'')) || !allowed.Contains(s, StringComparer.Ordinal))
+                throw new OrgBindingsValidationException($"[ingress].{key} must be one of {string.Join(", ", allowed.Select(a => $"\"{a}\""))} (got {v}).");
+            return s;
+        }
+        bool Bool(string key)
+        {
+            if (!raw.TryGetValue(key, out var v)) return false;
+            return v switch
+            {
+                "true" => true,
+                "false" => false,
+                _ => throw new OrgBindingsValidationException($"[ingress].{key} must be true or false (got '{v}').")
+            };
+        }
+
+        double backoffMin = 1, backoffMax = 300;
+        if (raw.TryGetValue("retry_backoff_sec", out var rawBackoff))
+        {
+            var parts = rawBackoff.Trim().TrimStart('[').TrimEnd(']').Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+            if (!rawBackoff.TrimStart().StartsWith('[') || parts.Length != 2
+                || !double.TryParse(parts[0], NumberStyles.Float, CultureInfo.InvariantCulture, out backoffMin)
+                || !double.TryParse(parts[1], NumberStyles.Float, CultureInfo.InvariantCulture, out backoffMax)
+                || !double.IsFinite(backoffMin) || !double.IsFinite(backoffMax) || backoffMin < 0 || backoffMax < backoffMin)
+                throw new OrgBindingsValidationException($"[ingress].retry_backoff_sec must be [min, max] seconds with 0 <= min <= max (got '{rawBackoff}').");
+        }
+
+        return new IngressBindingEntry(
+            MaxInflight: Int("max_inflight", 0, 0),
+            MaxWaitersPerKey: Int("max_waiters_per_key", 0, 0),
+            Inbox: Choice("inbox", "off", "off", "on", "auto"),
+            Mode: Choice("mode", "sync", "sync", "async"),
+            SyncWaitSeconds: Seconds("sync_wait_sec", 0, positive: false),
+            MaxPreferWaitSeconds: Seconds("max_prefer_wait_sec", 60, positive: false),
+            LaneRelease: Choice("lane_release", "handoff", "handoff", "completed"),
+            MaxLaneDepth: Int("max_lane_depth", 1000, 1),
+            MaxDepth: Int("max_depth", 100_000, 1),
+            DispatchConcurrency: Int("dispatch_concurrency", 16, 1),
+            CascadeConcurrency: Int("cascade_concurrency", 64, 1),
+            LeaseSeconds: Seconds("lease_sec", 30, positive: true),
+            MaxAttempts: Int("max_attempts", 8, 1),
+            RetryBackoffMinSeconds: backoffMin,
+            RetryBackoffMaxSeconds: backoffMax,
+            OnPoison: Choice("on_poison", "skip", "skip", "block_lane"),
+            DedupRetentionHours: Seconds("dedup_retention_hours", 24, positive: true),
+            DeadRetentionHours: Seconds("dead_retention_hours", 168, positive: true),
+            RequireIdempotencyKey: Bool("require_idempotency_key"),
+            AcceptWhilePaused: Bool("accept_while_paused"));
+    }
+
+    private static IngressTargetEntry ParseIngressTargetSection(string target, Dictionary<string, string> raw)
+    {
+        foreach (var pk in raw.Keys)
+            if (pk is not ("max_concurrency" or "lane_concurrency"))
+                throw new OrgBindingsValidationException($"Unknown key '{pk}' in [ingress.targets.{target}]. Expected 'max_concurrency' or 'lane_concurrency'.");
+        int Int(string key, int fallback, int min)
+        {
+            if (!raw.TryGetValue(key, out var v)) return fallback;
+            if (!int.TryParse(v, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var n) || n < min)
+                throw new OrgBindingsValidationException($"[ingress.targets.{target}].{key} must be an integer >= {min} (got '{v}').");
+            return n;
+        }
+        var laneConcurrency = Int("lane_concurrency", 1, 1);
+        if (laneConcurrency != 1)
+            throw new OrgBindingsValidationException($"[ingress.targets.{target}].lane_concurrency > 1 is not supported yet; lanes run one entry at a time.");
+        return new IngressTargetEntry(MaxConcurrency: Int("max_concurrency", 0, 0), LaneConcurrency: laneConcurrency);
     }
 
     /// <summary>

@@ -32,6 +32,24 @@ Both runtimes publish ingress admission metrics on a meter named `AutoOrg.Runtim
 | `aorg.ingress.inflight` | up-down counter | | Public ingress requests currently executing |
 | `aorg.ingress.sync_waiters` | observable gauge | | Ingress requests queued behind a busy actor key or `thread_by` thread |
 
+With the durable inbox on (`[ingress] inbox`), the same meter also publishes:
+
+| Instrument | Type | Extra tags | Meaning |
+| :--- | :--- | :--- | :--- |
+| `aorg.ingress.admitted` | counter | `decision` = `admitted` \| `duplicate` | Entries written to the inbox, or matched to an existing entry |
+| `aorg.ingress.rejected` | counter | `reason` = `lane_full` \| `scope_full` \| `conflict` \| `inbox_unavailable` \| `shutting_down` | Submissions refused with `429`/`503`/`409` |
+| `aorg.ingress.depth` | observable gauge | | Queued and leased entries per org (refreshed about once a second) |
+| `aorg.ingress.oldest_age_seconds` | observable gauge | | Age of the oldest open entry: the best saturation alarm |
+| `aorg.ingress.queue_wait` | histogram (s) | | Admission to first claim |
+| `aorg.ingress.handoff_latency` | histogram (s) | | Claim to the durable receiver point |
+| `aorg.ingress.end_to_end` | histogram (s) | | Admission to completed |
+| `aorg.ingress.attempts` | counter | | Dispatch attempts (claims) |
+| `aorg.ingress.dead_lettered` | counter | | Entries dead-lettered after `max_attempts` |
+| `aorg.ingress.lease_lost` | counter | | Lane leases taken over by another dispatcher |
+| `aorg.ingress.inflight` | up-down counter | | Inbox entries currently dispatching |
+
+Inbox spans: `org.ingress.admit` (`org.lane`, `org.ingress.decision` = `admitted|duplicate|conflict|throttled`, `org.ingress.depth`; its `traceparent` is stored in the entry) and `org.ingress.dispatch` (`org.ingress.attempt`, `org.ingress.queue_ms`, `org.outcome`, `org.ingress.executed_pod`; parented to the admit span for synchronous requests and linked to it for asynchronous ones). Flight events: `INGRESS_QUEUED`, `INGRESS_DEDUP`, `INGRESS_REJECTED`, `INGRESS_HANDOFF`, `INGRESS_RETRY`, `INGRESS_FAILED`, `INGRESS_DEAD`, `INGRESS_LEASE_LOST`, `INGRESS_CASCADE_DEFERRED`. Suggested alerts: `oldest_age_seconds` well above the p99 handoff latency, any `dead_lettered`, and the `rejected{reason=lane_full}` rate. Readiness should never depend on depth; shed with `429` instead.
+
 See `docs/server.md` ("Ingress admission control") for the limits behind these metrics.
 
 ---

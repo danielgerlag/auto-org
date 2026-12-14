@@ -168,6 +168,36 @@ In Python, `claim_due()` leases a due reminder (default 60 s) instead of consumi
 | `azure_table` | ETag optimistic concurrency (`HTTP 412` retry) + OData `NextDueEpochMs le <ms>L` | Exact-deadline sleep + safety reconcile | `connection_string`, `reminders_table` (default `autoorgreminders`) |
 | `cosmos` | `_etag` optimistic concurrency (`412`) + `nextDueEpochMs` query | Exact-deadline sleep + safety reconcile | `connection_string`, `database`, `reminders_container` (default `reminders`) |
 
+### Durable ingress inbox (`IInboxStore`)
+
+With `[ingress] inbox = "on"` (`docs/server.md`, "Durable ingress inbox") admitted external envelopes are stored before any actor runs. The store follows `[actors]` through `InboxStoreFactory`, like reminders. The contract is receiver-centric: entries are keyed by `(scope, envelopeId)` and ordered in *lanes* keyed by the receiver's serialization key, so a later internal mailbox can reuse it; ingress is its first producer. Every backend is lease-then-complete: a claim never deletes an entry, every transition after a claim is fenced on the lane's `(owner, epoch)`, and only the lane head can be claimed.
+
+| Inbox backend | Admission and claim | FIFO | Wakeup | Durability |
+| :--- | :--- | :--- | :--- | :--- |
+| `in_memory` | One process lock | Strict | In-process callback | Process lifetime |
+| `json_dir` | One process lock; one atomically written file per entry, lane, output, and scope secret under `<path>/_inbox/`; lanes are rebuilt from entries on startup | Strict | In-process callback | Durable, single writer (like `json_dir` actors) |
+| `postgres` | Lane row `FOR UPDATE` on admit (exact lane depth); claim `FOR UPDATE SKIP LOCKED` over ready lanes; scope depth is a count cached for 1 s (soft) | Strict | `LISTEN/NOTIFY autoorg_inbox_ready` + 1 s reconcile | Durable, multi-writer |
+| `cosmos`, `azure_table` | Not yet supported: startup fails with the inbox enabled | | | |
+
+**Entry format** `autoorg.ingress.v1` (fixture `tests/fixtures/persistence/ingress-v1.json`): `scope`, `envelope { envelopeId, correlationId, sender, target, msgType, payload }`, `lane { key, seq }`, `admission { admittedAtUtc, ingressPod, bodySha256, lawSha256, contractSha256, generation, traceparent, authenticated, responseMode }`, `receiptIdSha256`, `status` (`queued`, `leased`, `handed_off`, `completed`, `failed`, `dead`, `cancelled`), `attempts`, `nextAttemptAtUtc`, `outcome`, `lastError`, `executedPod`, `outputsComplete`, `handedOffAtUtc`, `completedAtUtc`, `expiresAtUtc`. Timestamps are UTC with millisecond precision (`2026-12-14T10:00:00.123Z`). Payload numbers keep their type: integers stay integers, floating-point values always carry a fraction or exponent. An unknown `schema` is an error.
+
+**PostgreSQL schema** (created with `IF NOT EXISTS` at startup; the table prefix is `autoorg_inbox_`):
+
+```sql
+autoorg_inbox_entries (scope, envelope_id PK, lane_key, lane_seq, target, correlation_id, receipt_sha256, body_sha256,
+                       status, attempts, next_attempt_at, entry_json JSONB, admitted_at, handed_off_at, completed_at, expires_at;
+                       UNIQUE (scope, lane_key, lane_seq), UNIQUE (scope, receipt_sha256))
+autoorg_inbox_lanes   (scope, lane_key PK, head_seq, tail_seq, ready_at, blocked, claimed_by, claimed_until, epoch)
+autoorg_inbox_outputs (scope, envelope_id PK, correlation_id, output_json JSONB, emitted_at)
+autoorg_inbox_scopes  (scope PK, secret BYTEA)            -- per-scope receipt secret
+```
+
+`entry_json` is the full canonical document; the other entry columns mirror it for queries. `ready_at` is null when a lane is empty or blocked, so claiming is an index scan over ready lanes. `autoorg_inbox_lanes_depth (scope, (tail_seq - head_seq + 1) DESC, lane_key)` serves the deepest-lanes query of `GET /v1/inbox/stats`.
+
+**Lane records are garbage-collected** in every store. The transition that empties a lane (head past tail, not leased, not blocked) deletes its record in the same atomic step, so free lanes (one per stateless-actor or plain-agent envelope) do not accumulate and dispatchers scan only live lanes. The next admission to that lane recreates it after the highest `lane_seq` its retained terminal entries still use, so `UNIQUE (scope, lane_key, lane_seq)`, FIFO order, and envelope-id dedup survive recreation; its lease epoch restarts, and fencing also checks the leased head sequence and envelope id. On Postgres an admission locks the lane row with `INSERT … ON CONFLICT DO NOTHING` then `SELECT … FOR UPDATE`, and retries when a concurrent transition deleted the row in between. `json_dir` deletes the lane file and rebuilds missing or stale lane files from the entries on startup. `GET /v1/inbox/stats` reports the live lane count as `lanes`.
+
+**Retention.** Terminal entries keep their row until `expires_at`: `dedup_retention_hours` after completion (so client retries still dedupe), `dead_retention_hours` for dead entries. A dead entry that blocks its lane (`on_poison = "block_lane"`) is never purged automatically. Output-log rows are purged after `dedup_retention_hours`. Each dispatcher sweeps every 30 s; entries stuck in `handed_off` (their dispatcher crashed mid-cascade) are completed with `outputsComplete = false`, and the stale-batch reaper delivers their batches. This bounded ledger complements the unbounded per-actor `ProcessedEnvelopeIds`.
+
 ---
 
 ## 2. Agent conversation threads (`[threads]` and compaction)
@@ -261,6 +291,7 @@ Java and `tla2tools.jar` are required; the runner uses `JAVA_HOME`, the reposito
 | `ReceiverCommitHandoff` | A → B → A callback with two distinct same-payload emits; source acknowledgement requires durable receiver commits, not descendant drain; root handoff completes even with a permanently failed descendant sink | `.NET DeliverBatchAsync` / `DispatchEnvelopeAsync`, Python delivery queue/ack markers, cluster `receiverCommitOnly` |
 | `DurableStashReplay` | Stash removal and replay recording commit together; crash before enqueue or after replay commit loses no input; original envelope identity/context survives retry; acknowledgement follows replay commits | Kernel unstash result, batch `replay_envelopes`, engine replay delivery and batch acknowledgement |
 | `CurationCrashRetry` | Predicate/embedding/write/delete failures and crashes retain proposals; canonical-first retry creates no duplicate promotion; logical stores do not overwrite each other; explicit rejection never promotes | Atomic curation transactions/documents and single-writer, stable-key canonical-first cloud/sidecar curation |
+| `IngressInbox` | Every 2xx is durable; one entry per envelope id and no conflicting body accepted; admitted entries are never lost; the lane is released only at the durable receiver point; one head in flight per lane, handoffs in lane order; only the current-epoch holder transitions; the actor applies each entry once across crash, lease expiry, and redelivery; bounded lane depth; empty lanes are deleted and recreated without reusing a retained sequence number or stranding a waiting entry; every admitted entry eventually completes or dead-letters. Counterexamples: `ack_before_persist`, `no_admission_dedup`, `delete_on_claim`, `release_before_commit`, `claim_non_head`, `no_fencing`, `fresh_id_on_retry`, `reset_seq_on_recreate`, `delete_nonempty_lane` | `IInboxStore` backends, `IngressDispatcher`, `OrgFabricEngine.SubmitExternalWithHandoffAsync` |
 
 These are exhaustive **finite-state protocol checks**, not a machine-checked refinement proof of either runtime. The new model bounds are two batches, four handoff events across two actors, two stashed inputs, and two proposals in each of two stores; each run permits one crash, and curation additionally permits one transient operation failure. Both healthy/blocked descendant sinks and atomic/non-atomic curation are checked. Liveness assumes fair scheduling/retry, eventual recovery, stable curation decisions during retries and, for full descendant drain only, a healthy sink. At-least-once delivery does not imply exactly-once external side effects.
 

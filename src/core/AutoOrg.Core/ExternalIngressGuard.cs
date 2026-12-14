@@ -49,6 +49,32 @@ public static class ExternalIngressGuard
         return true;
     }
 
+    /// <summary>
+    /// Route preflight for a declared target, mirroring the engine's own checks: an actor needs a handler for
+    /// <paramref name="msgType"/> that admits <paramref name="sender"/> (<see cref="OrgStepKernel.AuthorizeInboundRoute"/>),
+    /// an agent must list <paramref name="msgType"/> in <c>receives</c>. Hosts map a failure to <c>422</c>.
+    /// </summary>
+    public static bool ValidateRoute(OrgSpec spec, string target, string sender, string msgType, out string error)
+    {
+        var actor = spec.Actors.FirstOrDefault(a => string.Equals(a.Name, target, StringComparison.Ordinal));
+        if (actor is not null)
+        {
+            if (!actor.Handlers.Any(h => h.MsgType == msgType && (h.AllowedSources.Contains(sender) || h.AllowedSources.Contains("*"))))
+            {
+                error = $"OrgFabric Routing ACL Deny: '{sender}' is not permitted to send '{msgType}' to actor '{target}'.";
+                return false;
+            }
+        }
+        else if (spec.Agents.FirstOrDefault(a => string.Equals(a.Name, target, StringComparison.Ordinal)) is { } agent
+            && !agent.Receives.Contains(msgType))
+        {
+            error = $"OrgFabric Routing ACL Deny: Agent '{target}' does not accept message '{msgType}'.";
+            return false;
+        }
+        error = "";
+        return true;
+    }
+
     public static bool Validate(OrgSpec spec, string? sender, string? msgType, out string error)
     {
         if (IsReservedInternalEnvelope(sender, msgType))

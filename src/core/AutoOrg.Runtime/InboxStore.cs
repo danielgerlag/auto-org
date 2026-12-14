@@ -1,0 +1,411 @@
+using System.Collections.Concurrent;
+using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using AutoOrg.Core;
+
+namespace AutoOrg.Runtime;
+
+/// <summary>Inbox entry statuses (`autoorg.ingress.v1` <c>status</c>).</summary>
+public static class InboxStatus
+{
+    public const string Queued = "queued";
+    public const string Leased = "leased";
+    public const string HandedOff = "handed_off";
+    public const string Completed = "completed";
+    public const string Failed = "failed";
+    public const string Dead = "dead";
+    public const string Cancelled = "cancelled";
+
+    public static readonly IReadOnlyList<string> All = [Queued, Leased, HandedOff, Completed, Failed, Dead, Cancelled];
+
+    /// <summary>Waiting for, or holding, its lane.</summary>
+    public static bool IsOpen(string status) => status is Queued or Leased;
+    /// <summary>No further transition happens without an admin action.</summary>
+    public static bool IsTerminal(string status) => status is Completed or Failed or Dead or Cancelled;
+}
+
+/// <summary>Shared outcome vocabulary for inbox entries, identical in every runtime and host.</summary>
+public static class InboxOutcome
+{
+    public const string Committed = "committed";
+    public const string DuplicateIgnored = "duplicate_ignored";
+    public const string GuardBlocked = "guard_blocked";
+    public const string Stashed = "stashed";
+    public const string AgentCompleted = "agent_completed";
+    public const string StatelessCompleted = "stateless_completed";
+    public const string AclDenied = "acl_denied";
+    public const string ContractViolation = "contract_violation";
+    public const string EnsuresViolation = "ensures_violation";
+    public const string BudgetExceeded = "budget_exceeded";
+    public const string TargetRemoved = "target_removed";
+    public const string InternalError = "internal_error";
+}
+
+/// <summary>Admission context captured with an entry; the raw request is gone once it is admitted.</summary>
+public sealed record InboxAdmissionInfo(
+    DateTimeOffset AdmittedAtUtc,
+    string IngressPod,
+    string BodySha256,
+    string LawSha256 = "",
+    string ContractSha256 = "",
+    long Generation = 0,
+    string? Traceparent = null,
+    string Authenticated = "none",
+    string ResponseMode = "sync");
+
+/// <summary>
+/// One admitted envelope waiting for, or delivered to, its receiver. The store contract is receiver-centric: entries are
+/// keyed by <c>(Scope, EnvelopeId)</c> and ordered within a receiver lane (<see cref="IngressLane"/>) by <see cref="LaneSeq"/>.
+/// Canonical wire format: <see cref="InboxEntryCodec"/> (<c>autoorg.ingress.v1</c>).
+/// </summary>
+public sealed record InboxEntry(
+    string Scope,
+    OrgEnvelope Envelope,
+    string LaneKey,
+    long LaneSeq,
+    InboxAdmissionInfo Admission,
+    string ReceiptIdSha256,
+    string Status = InboxStatus.Queued,
+    int Attempts = 0,
+    DateTimeOffset? NextAttemptAtUtc = null,
+    string? Outcome = null,
+    string? LastError = null,
+    string? ExecutedPod = null,
+    bool OutputsComplete = true,
+    DateTimeOffset? HandedOffAtUtc = null,
+    DateTimeOffset? CompletedAtUtc = null,
+    DateTimeOffset? ExpiresAtUtc = null)
+{
+    public string EnvelopeId => Envelope.EnvelopeId;
+}
+
+/// <summary>One org output (`emit … -> External`) recorded for receipts and synchronous responses.</summary>
+public sealed record InboxOutput(
+    string EnvelopeId,
+    string CorrelationId,
+    string Sender,
+    string MsgType,
+    IReadOnlyDictionary<string, object?> Payload,
+    DateTimeOffset EmittedAtUtc)
+{
+    public static InboxOutput From(ExternalOutputEvent ev) => new(
+        ev.EnvelopeId, ev.CorrelationId, ev.Sender, ev.MsgType, ev.Payload, InboxEntryCodec.Truncate(ev.Timestamp));
+}
+
+public sealed record InboxLimits(int MaxLaneDepth, int MaxDepth);
+
+public enum InboxAdmitDecision { Admitted, Duplicate, Conflict, LaneFull, ScopeFull }
+
+/// <summary>Result of <see cref="IInboxStore.TryAdmitAsync"/>. <see cref="Entry"/> is the stored entry for Admitted/Duplicate/Conflict.</summary>
+public sealed record InboxAdmitResult(InboxAdmitDecision Decision, InboxEntry? Entry, long LanePosition, long LaneDepth, long ScopeDepth);
+
+/// <summary>A lease on the head of one lane. Every later transition is fenced on <c>(Owner, Epoch)</c>.</summary>
+public sealed record InboxClaim(string Scope, string LaneKey, long Seq, string Owner, long Epoch, InboxEntry Entry);
+
+/// <summary>Fenced transitions of a leased lane head (<see cref="IInboxStore.TransitionAsync"/>).</summary>
+public abstract record InboxTransition
+{
+    /// <summary>Durable receiver point reached: the lane advances, the cascade continues outside the lane.</summary>
+    public sealed record HandOff(string Outcome, string ExecutedPod) : InboxTransition;
+    /// <summary>`lane_release = "completed"`: the whole cascade finished while the lane was held.</summary>
+    public sealed record Complete(string Outcome, string ExecutedPod, TimeSpan Retention) : InboxTransition;
+    /// <summary>Non-retryable failure; the lane advances.</summary>
+    public sealed record Fail(string Outcome, string Error, TimeSpan Retention) : InboxTransition;
+    /// <summary>Retryable failure; the head stays and keeps blocking its lane until <paramref name="NextAttemptAtUtc"/>.</summary>
+    public sealed record Retry(DateTimeOffset NextAttemptAtUtc, string Error) : InboxTransition;
+    /// <summary>Attempts exhausted. <paramref name="BlockLane"/> parks the lane until an admin requeues or deletes the entry.</summary>
+    public sealed record Dead(string Error, bool BlockLane, TimeSpan Retention) : InboxTransition;
+}
+
+public sealed record InboxLaneDepth(string LaneKey, long Depth);
+
+/// <summary><see cref="Lanes"/> counts stored lane records: non-empty lanes plus lanes parked behind a blocking dead head.</summary>
+public sealed record InboxStats(long Depth, double OldestAgeSeconds, long HandedOff, long Dead, IReadOnlyList<InboxLaneDepth> TopLanes, long Lanes)
+{
+    public static readonly InboxStats Empty = new(0, 0, 0, 0, [], 0);
+}
+
+public sealed record InboxPage(IReadOnlyList<InboxEntry> Entries, string? NextCursor);
+
+/// <summary>
+/// Durable, receiver-centric inbox: admitted envelopes wait in FIFO lanes keyed by the receiver's serialization key,
+/// and leased dispatchers take only the head of a lane. Ingress is the first producer; nothing in the contract is
+/// ingress-specific. Lease-then-complete in every backend (an entry is never deleted on claim).
+/// Store-specific details: <c>docs/persistence.md</c>, "Inbox store".
+/// </summary>
+public interface IInboxStore
+{
+    /// <summary>For example <c>"durable;multi-writer;push-wakeup;fifo:strict"</c>.</summary>
+    string Capabilities { get; }
+    /// <summary>How often a dispatcher re-scans for ready lanes when no wakeup arrives (retry deadlines, missed notifies).</summary>
+    TimeSpan SafetyReconcileInterval { get; }
+
+    /// <summary>Atomic dedup by <c>(scope, envelopeId)</c> and body hash, exact lane depth, soft scope depth, then append to the lane tail.</summary>
+    Task<InboxAdmitResult> TryAdmitAsync(InboxEntry entry, InboxLimits limits, CancellationToken ct = default);
+    /// <summary>Leases up to <paramref name="max"/> ready lane heads, oldest-ready first, skipping heads addressed to <paramref name="excludedTargets"/>.</summary>
+    Task<IReadOnlyList<InboxClaim>> ClaimLaneHeadsAsync(string scope, string owner, int max, TimeSpan lease,
+        IReadOnlyCollection<string>? excludedTargets = null, CancellationToken ct = default);
+    /// <summary>Leases the head of one lane if it is ready and free (inline fast path).</summary>
+    Task<InboxClaim?> TryClaimLaneAsync(string scope, string laneKey, string owner, TimeSpan lease, CancellationToken ct = default);
+    Task<bool> RenewAsync(InboxClaim claim, TimeSpan lease, CancellationToken ct = default);
+    /// <summary>Applies <paramref name="transition"/> only while <paramref name="claim"/> still holds the lane (owner and epoch).</summary>
+    Task<bool> TransitionAsync(InboxClaim claim, InboxTransition transition, CancellationToken ct = default);
+    /// <summary>Returns a still-held head to <c>queued</c> so another dispatcher can take it immediately (graceful shutdown).</summary>
+    Task ReleaseAsync(InboxClaim claim, CancellationToken ct = default);
+    /// <summary>Idempotent <c>handed_off → completed</c> once the cascade drained (or a sweep gave up waiting).</summary>
+    Task<bool> CompleteAsync(string scope, string envelopeId, bool outputsComplete, TimeSpan retention, CancellationToken ct = default);
+
+    Task<InboxEntry?> GetAsync(string scope, string envelopeId, CancellationToken ct = default);
+    Task<InboxEntry?> FindByReceiptAsync(string scope, string receiptIdSha256, CancellationToken ct = default);
+    /// <summary>Zero-based position of an open entry in its lane (0 = head), or null when it is not open.</summary>
+    Task<long?> LanePositionAsync(string scope, string envelopeId, CancellationToken ct = default);
+    Task<InboxStats> StatsAsync(string scope, int topLanes = 10, CancellationToken ct = default);
+    Task<InboxPage> ListAsync(string scope, string? status, string? cursor, int limit, CancellationToken ct = default);
+
+    /// <summary>Admin: <c>dead → queued</c>. A blocking head is retried in place; any other dead entry re-joins its lane's tail.</summary>
+    Task<bool> RequeueAsync(string scope, string envelopeId, CancellationToken ct = default);
+    /// <summary>Admin: <c>queued → cancelled</c>; only while queued.</summary>
+    Task<bool> CancelAsync(string scope, string envelopeId, TimeSpan retention, CancellationToken ct = default);
+    /// <summary>Admin: purges a terminal entry (unblocking its lane when it was the blocking head).</summary>
+    Task<bool> DeleteAsync(string scope, string envelopeId, CancellationToken ct = default);
+
+    /// <summary>Idempotent on <c>(scope, output.EnvelopeId)</c>.</summary>
+    Task AppendOutputAsync(string scope, InboxOutput output, CancellationToken ct = default);
+    Task<IReadOnlyList<InboxOutput>> ListOutputsAsync(string scope, string correlationId, DateTimeOffset since, CancellationToken ct = default);
+
+    /// <summary>Marks entries stuck in <c>handed_off</c> longer than <paramref name="olderThan"/> completed with <c>outputsComplete = false</c>.</summary>
+    Task<int> SweepHandedOffAsync(string scope, TimeSpan olderThan, TimeSpan retention, CancellationToken ct = default);
+    /// <summary>Removes terminal entries past <c>expiresAt</c> (never a lane-blocking head) and outputs older than <paramref name="outputRetention"/>.</summary>
+    Task<int> PurgeExpiredAsync(TimeSpan outputRetention, int max, CancellationToken ct = default);
+
+    /// <summary>Per-scope random secret used to derive receipt capabilities; created once and shared by every replica.</summary>
+    Task<byte[]> GetScopeSecretAsync(string scope, CancellationToken ct = default);
+
+    /// <summary>Invokes <paramref name="onReady"/> with a scope whenever a lane in it may have become claimable.</summary>
+    Task StartWakeupListenerAsync(Action<string> onReady, CancellationToken ct = default);
+}
+
+/// <summary>Resolves the inbox store that follows `[actors]`, the same way <see cref="ReminderStoreFactory"/> does.</summary>
+public static class InboxStoreFactory
+{
+    private static readonly ConcurrentDictionary<string, Func<ActorStoreBindingEntry, string?, IInboxStore>> Registry =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    public static void Register(string backendName, Func<ActorStoreBindingEntry, string?, IInboxStore> factory)
+        => Registry[backendName] = factory;
+
+    public static IInboxStore Create(ActorStoreBindingEntry? binding, string? baseDirectory, TimeProvider? timeProvider = null)
+    {
+        EnsureSupported(binding);
+        if (binding is null || string.Equals(binding.Backend, "in_memory", StringComparison.OrdinalIgnoreCase))
+            return new InMemoryInboxStore(timeProvider);
+        if (Registry.TryGetValue(binding.Backend, out var factory))
+            return factory(binding, baseDirectory);
+        var rel = string.IsNullOrWhiteSpace(binding.Path) ? "data/actors" : binding.Path;
+        var root = baseDirectory ?? Directory.GetCurrentDirectory();
+        var actorDir = Path.IsPathRooted(rel) ? rel : Path.GetFullPath(Path.Combine(root, rel));
+        return new JsonDirInboxStore(Path.Combine(actorDir, "_inbox"), timeProvider);
+    }
+
+    /// <summary>Fails fast, before any store is opened, when `[actors]` names a backend without an inbox store.</summary>
+    public static void EnsureSupported(ActorStoreBindingEntry? binding)
+    {
+        if (binding is null
+            || string.Equals(binding.Backend, "in_memory", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(binding.Backend, "json_dir", StringComparison.OrdinalIgnoreCase)
+            || Registry.ContainsKey(binding.Backend))
+            return;
+        throw new NotSupportedException(
+            $"[ingress] inbox is not supported yet with [actors] backend '{binding.Backend}'. " +
+            "Supported backends: in_memory, json_dir, postgres. Set [ingress] inbox = \"off\" to use the synchronous path.");
+    }
+}
+
+/// <summary>Canonical <c>autoorg.ingress.v1</c> JSON for <see cref="InboxEntry"/>. An unknown schema version is an error.</summary>
+public static class InboxEntryCodec
+{
+    public const string Schema = "autoorg.ingress.v1";
+    private const string TimestampFormat = "yyyy-MM-dd'T'HH:mm:ss.fff'Z'";
+
+    /// <summary>Inbox timestamps carry millisecond precision in every runtime.</summary>
+    public static DateTimeOffset Truncate(DateTimeOffset t)
+    {
+        var utc = t.ToUniversalTime();
+        return new DateTimeOffset(utc.Ticks - utc.Ticks % TimeSpan.TicksPerMillisecond, TimeSpan.Zero);
+    }
+
+    public static string FormatTimestamp(DateTimeOffset t) => Truncate(t).UtcDateTime.ToString(TimestampFormat, CultureInfo.InvariantCulture);
+
+    public static DateTimeOffset ParseTimestamp(string s)
+        => Truncate(DateTimeOffset.Parse(s, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal));
+
+    public static string Serialize(InboxEntry e) => ToJson(e).ToJsonString();
+
+    public static JsonObject ToJson(InboxEntry e) => new()
+    {
+        ["schema"] = Schema,
+        ["scope"] = e.Scope,
+        ["envelope"] = new JsonObject
+        {
+            ["envelopeId"] = e.Envelope.EnvelopeId,
+            ["correlationId"] = e.Envelope.CorrelationId,
+            ["sender"] = e.Envelope.Sender,
+            ["target"] = e.Envelope.Target,
+            ["msgType"] = e.Envelope.MsgType,
+            ["payload"] = PayloadToJson(e.Envelope.Payload)
+        },
+        ["lane"] = new JsonObject { ["key"] = e.LaneKey, ["seq"] = e.LaneSeq },
+        ["admission"] = new JsonObject
+        {
+            ["admittedAtUtc"] = FormatTimestamp(e.Admission.AdmittedAtUtc),
+            ["ingressPod"] = e.Admission.IngressPod,
+            ["bodySha256"] = e.Admission.BodySha256,
+            ["lawSha256"] = e.Admission.LawSha256,
+            ["contractSha256"] = e.Admission.ContractSha256,
+            ["generation"] = e.Admission.Generation,
+            ["traceparent"] = e.Admission.Traceparent,
+            ["authenticated"] = e.Admission.Authenticated,
+            ["responseMode"] = e.Admission.ResponseMode
+        },
+        ["receiptIdSha256"] = e.ReceiptIdSha256,
+        ["status"] = e.Status,
+        ["attempts"] = e.Attempts,
+        ["nextAttemptAtUtc"] = Ts(e.NextAttemptAtUtc),
+        ["outcome"] = e.Outcome,
+        ["lastError"] = e.LastError,
+        ["executedPod"] = e.ExecutedPod,
+        ["outputsComplete"] = e.OutputsComplete,
+        ["handedOffAtUtc"] = Ts(e.HandedOffAtUtc),
+        ["completedAtUtc"] = Ts(e.CompletedAtUtc),
+        ["expiresAtUtc"] = Ts(e.ExpiresAtUtc)
+    };
+
+    private static string? Ts(DateTimeOffset? t) => t is { } v ? FormatTimestamp(v) : null;
+
+    public static InboxEntry Parse(string json)
+    {
+        using var doc = JsonDocument.Parse(json);
+        return Parse(doc.RootElement);
+    }
+
+    public static InboxEntry Parse(JsonElement root)
+    {
+        var schema = root.TryGetProperty("schema", out var s) ? s.GetString() : null;
+        if (!string.Equals(schema, Schema, StringComparison.Ordinal))
+            throw new InvalidDataException($"Unsupported inbox entry schema '{schema}'. Expected '{Schema}'.");
+        var env = root.GetProperty("envelope");
+        var lane = root.GetProperty("lane");
+        var adm = root.GetProperty("admission");
+        var payload = env.TryGetProperty("payload", out var p) && p.ValueKind == JsonValueKind.Object
+            ? p.EnumerateObject().ToDictionary(x => x.Name, x => UnwrapValue(x.Value), StringComparer.Ordinal)
+            : new Dictionary<string, object?>(StringComparer.Ordinal);
+        return new InboxEntry(
+            Scope: root.GetProperty("scope").GetString()!,
+            Envelope: new OrgEnvelope(
+                Str(env, "envelopeId")!, Str(env, "correlationId")!, Str(env, "sender")!, Str(env, "target")!, Str(env, "msgType")!, payload),
+            LaneKey: lane.GetProperty("key").GetString()!,
+            LaneSeq: lane.GetProperty("seq").GetInt64(),
+            Admission: new InboxAdmissionInfo(
+                AdmittedAtUtc: ParseTimestamp(Str(adm, "admittedAtUtc")!),
+                IngressPod: Str(adm, "ingressPod") ?? "",
+                BodySha256: Str(adm, "bodySha256") ?? "",
+                LawSha256: Str(adm, "lawSha256") ?? "",
+                ContractSha256: Str(adm, "contractSha256") ?? "",
+                Generation: adm.TryGetProperty("generation", out var g) && g.ValueKind == JsonValueKind.Number ? g.GetInt64() : 0,
+                Traceparent: Str(adm, "traceparent"),
+                Authenticated: Str(adm, "authenticated") ?? "none",
+                ResponseMode: Str(adm, "responseMode") ?? "sync"),
+            ReceiptIdSha256: Str(root, "receiptIdSha256") ?? "",
+            Status: Str(root, "status") ?? InboxStatus.Queued,
+            Attempts: root.TryGetProperty("attempts", out var a) && a.ValueKind == JsonValueKind.Number ? a.GetInt32() : 0,
+            NextAttemptAtUtc: OptTs(root, "nextAttemptAtUtc"),
+            Outcome: Str(root, "outcome"),
+            LastError: Str(root, "lastError"),
+            ExecutedPod: Str(root, "executedPod"),
+            OutputsComplete: !root.TryGetProperty("outputsComplete", out var oc) || oc.ValueKind != JsonValueKind.False,
+            HandedOffAtUtc: OptTs(root, "handedOffAtUtc"),
+            CompletedAtUtc: OptTs(root, "completedAtUtc"),
+            ExpiresAtUtc: OptTs(root, "expiresAtUtc"));
+    }
+
+    private static string? Str(JsonElement el, string name)
+        => el.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+
+    private static DateTimeOffset? OptTs(JsonElement el, string name)
+        => Str(el, name) is { } s ? ParseTimestamp(s) : null;
+
+    /// <summary>
+    /// Payload values keep their JSON type: integers stay integers and floating-point values always carry a fraction or
+    /// exponent (<c>1.0</c>, not <c>1</c>), so a stored payload reads back with the same CLR types the host admitted.
+    /// </summary>
+    public static JsonObject PayloadToJson(IReadOnlyDictionary<string, object?> payload)
+    {
+        var o = new JsonObject();
+        foreach (var (k, v) in payload) o[k] = ValueToJson(v);
+        return o;
+    }
+
+    private static JsonNode? ValueToJson(object? v) => v switch
+    {
+        null => null,
+        string s => JsonValue.Create(s),
+        bool b => JsonValue.Create(b),
+        int i => JsonValue.Create(i),
+        long l => JsonValue.Create(l),
+        double d => FloatNode(d),
+        float f => FloatNode(f),
+        decimal m => FloatNode((double)m),
+        JsonElement je => JsonNode.Parse(je.GetRawText()),
+        JsonNode n => n.DeepClone(),
+        IReadOnlyDictionary<string, object?> map => PayloadToJson(map),
+        IDictionary<string, object?> dict => PayloadToJson(dict.ToDictionary(kv => kv.Key, kv => kv.Value, StringComparer.Ordinal)),
+        System.Collections.IEnumerable seq => new JsonArray(seq.Cast<object?>().Select(ValueToJson).ToArray()),
+        _ => JsonSerializer.SerializeToNode(v)
+    };
+
+    private static JsonNode FloatNode(double d)
+    {
+        if (!double.IsFinite(d)) return JsonValue.Create(d.ToString("R", CultureInfo.InvariantCulture));
+        var text = d.ToString("R", CultureInfo.InvariantCulture);
+        if (!text.Contains('.') && !text.Contains('E')) text += ".0";
+        return JsonNode.Parse(text)!;
+    }
+
+    public static object? UnwrapValue(JsonElement el) => el.ValueKind switch
+    {
+        JsonValueKind.String => el.GetString(),
+        JsonValueKind.Number => el.TryGetInt32(out var i) ? i : el.TryGetInt64(out var l) ? (object)l : el.GetDouble(),
+        JsonValueKind.True => true,
+        JsonValueKind.False => false,
+        JsonValueKind.Null or JsonValueKind.Undefined => null,
+        JsonValueKind.Array => el.EnumerateArray().Select(UnwrapValue).ToList(),
+        JsonValueKind.Object => el.EnumerateObject().ToDictionary(p => p.Name, p => UnwrapValue(p.Value), StringComparer.Ordinal),
+        _ => el.GetRawText()
+    };
+
+    public static string SerializeOutput(InboxOutput o) => new JsonObject
+    {
+        ["envelopeId"] = o.EnvelopeId,
+        ["correlationId"] = o.CorrelationId,
+        ["sender"] = o.Sender,
+        ["msgType"] = o.MsgType,
+        ["payload"] = PayloadToJson(o.Payload),
+        ["emittedAtUtc"] = FormatTimestamp(o.EmittedAtUtc)
+    }.ToJsonString();
+
+    public static InboxOutput ParseOutput(string json)
+    {
+        using var doc = JsonDocument.Parse(json);
+        var r = doc.RootElement;
+        return new InboxOutput(
+            Str(r, "envelopeId")!, Str(r, "correlationId")!, Str(r, "sender")!, Str(r, "msgType")!,
+            r.GetProperty("payload").EnumerateObject().ToDictionary(x => x.Name, x => UnwrapValue(x.Value), StringComparer.Ordinal),
+            ParseTimestamp(Str(r, "emittedAtUtc")!));
+    }
+
+    public static string Sha256Hex(string s) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(s))).ToLowerInvariant();
+    public static string Sha256Hex(ReadOnlySpan<byte> b) => Convert.ToHexString(SHA256.HashData(b)).ToLowerInvariant();
+}

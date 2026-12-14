@@ -50,6 +50,7 @@ public sealed class TlaVerificationTests
             ("ServerEndpointSecurity", 100),
             ("ApprovalBrokerProtocol", 10),
             ("MultiOrgControlPlane", 500),
+            ("IngressInbox", 10_000),
         })
         {
             var res = TlcRunner.VerifyFile(

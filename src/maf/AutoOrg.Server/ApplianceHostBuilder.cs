@@ -40,6 +40,8 @@ public sealed class BuiltApplianceServer : IAsyncDisposable
     public required InteractiveApprovalBroker ApprovalBroker { get; init; }
     public OrgClusterRouter? Router { get; init; }
     public Func<CancellationToken, Task<(bool Reloaded, string Detail)>>? TryReloadSpecAsync { get; init; }
+    /// <summary>The durable ingress inbox when `[ingress] inbox` is enabled (fabric appliance only).</summary>
+    public IngressInbox? Inbox { get; init; }
 
     private readonly List<IDisposable> _disposables = [];
     internal void TrackDisposable(IDisposable d) => _disposables.Add(d);
@@ -272,7 +274,20 @@ public static class ApplianceHostBuilder
     {
         var app = builder.Build();
         security.ConfigureMiddleware(app, options);
+        if (config.IngressBinding?.InboxEnabled == true)
+            InboxStoreFactory.EnsureSupported(config.ActorBinding);
         var engine = new OrgFabricEngine(bundle, options.EffectiveProofPolicy, config, tools, approvalHandler, externs);
+
+        IngressInbox? inbox = null;
+        if (config.IngressBinding is { InboxEnabled: true } inboxBinding)
+        {
+            var inboxStore = InboxStoreFactory.Create(config.ActorBinding, config.BaseDirectory);
+            inbox = new IngressInbox(engine, inboxStore, inboxBinding, scope: bundle.Spec.Name, podId: options.PodIp, ownsStore: true);
+            disposables.Add(new ActionDisposable(() => inbox.DisposeAsync().AsTask().GetAwaiter().GetResult()));
+        }
+        // Owner-side pool for batches handed off by `/internal/deliver` (receiver-commit forwards), delivered right after the reply.
+        var ownerCascade = new SemaphoreSlim(config.IngressBinding?.CascadeConcurrency ?? 64);
+        disposables.Add(ownerCascade);
 
         if (config.ServerBinding is { } srvCfg && !string.IsNullOrWhiteSpace(srvCfg.EgressWebhookUrl))
         {
@@ -299,9 +314,14 @@ public static class ApplianceHostBuilder
             engine.ClusterActorForwarder = async (actorName, key, env, receiverCommitOnly, forwardCt) =>
             {
                 var ingressRoot = engine.IsForwardingIngressRoot;
+                var inboxRoot = engine.IsForwardingInboxRoot;
+                var awaitCascade = engine.IsAwaitingForwardedCascade;
                 var ingress = currentIngressPod.Value ?? options.PodIp;
-                var (forwarded, _) = await router.RouteOrForwardAsync(actorName, key, env, ingress, forwardCt,
-                    receiverCommitOnly: receiverCommitOnly, ingressRoot: ingressRoot).ConfigureAwait(false);
+                var (forwarded, executedOn) = await router.RouteOrForwardAsync(actorName, key, env, ingress, forwardCt,
+                    receiverCommitOnly: receiverCommitOnly, ingressRoot: ingressRoot,
+                    onOutcome: outcome => engine.ReportForwardedOutcome(env.EnvelopeId, outcome, null),
+                    awaitCascade: awaitCascade, inboxRoot: inboxRoot).ConfigureAwait(false);
+                if (forwarded) engine.ReportForwardedOutcome(env.EnvelopeId, null, executedOn);
                 return forwarded;
             };
         }
@@ -309,7 +329,14 @@ public static class ApplianceHostBuilder
         // Recover pending outboxes AFTER wiring egress webhooks and cluster forwarding so recovered batches deliver cleanly!
         await engine.RecoverPendingOutboxesAsync(ct).ConfigureAwait(false);
 
-        if (engine.ActorStore.IsDistributed || rendezvousEnabled)
+        if (inbox is not null)
+        {
+            inbox.Start();
+            app.Lifetime.ApplicationStopping.Register(() => inbox.StopAsync(TimeSpan.FromSeconds(3)).GetAwaiter().GetResult());
+        }
+
+        // The reaper finishes batches whose deliverer crashed; the inbox relies on it after every handoff.
+        if (engine.ActorStore.IsDistributed || rendezvousEnabled || inbox is not null)
         {
             _ = Task.Run(async () =>
             {
@@ -435,7 +462,7 @@ public static class ApplianceHostBuilder
             lawSha256 = engine.ActiveBundle.LawSha256,
             podIp = options.PodIp,
             podName = options.PodName,
-            ingress = ServerJsonHelpers.IngressHealth(engine.IngressAdmission)
+            ingress = ServerJsonHelpers.IngressHealth(engine.IngressAdmission, inbox)
         }));
 
         app.MapGet("/ring", async (HttpContext ctx, CancellationToken reqCt) =>
@@ -481,6 +508,15 @@ public static class ApplianceHostBuilder
                 return Results.Json(new { ok = false, error = targetErr }, statusCode: 404);
 
             var payload = ServerJsonHelpers.ConvertPayload(obj["payload"]?.AsObject());
+
+            if (inbox is not null)
+            {
+                var explicitId = obj["envelopeId"] is not null
+                    || !string.IsNullOrEmpty(ctx.Request.Headers["X-Idempotency-Key"].FirstOrDefault())
+                    || !string.IsNullOrEmpty(ctx.Request.Headers["Idempotency-Key"].FirstOrDefault());
+                return await InboxHttp.SubmitAsync(ctx, inbox, new OrgEnvelope(envId, corrId, sender, target, msgType, payload),
+                    rawBody, explicitId, security.HasIngressSecret ? "hmac" : "none", options.PodIp);
+            }
 
             IDisposable admission;
             try { admission = engine.IngressAdmission.Admit(); }
@@ -531,6 +567,8 @@ public static class ApplianceHostBuilder
 
         app.MapPost("/v1/ingress/{target}/{msgType}", HandleIngressAsync);
         app.MapPost("/ingress/{target}/{msgType}", HandleIngressAsync);
+        if (inbox is not null)
+            InboxHttp.MapEndpoints(app, inbox, security);
 
         if (rendezvousEnabled)
         {
@@ -561,11 +599,51 @@ public static class ApplianceHostBuilder
                 var payload = ServerJsonHelpers.ConvertPayload(obj["payload"]?.AsObject());
 
                 currentIngressPod.Value = ingress;
+                var receiverCommitOnly = obj["receiverCommitOnly"]?.GetValue<bool>() ?? false;
+                var forwardedIngressRoot = obj["ingressRoot"]?.GetValue<bool>() ?? false;
+                var awaitCascade = obj["awaitCascade"]?.GetValue<bool>() ?? false;
+                var inboxRoot = obj["inboxRoot"]?.GetValue<bool>() ?? false;
                 try
                 {
-                    await engine.SubmitExternalAsync(corrId, sender, target, msgType, payload, envId, ctx.RequestAborted,
-                        receiverCommitOnly: obj["receiverCommitOnly"]?.GetValue<bool>() ?? false,
-                        ingressRoot: obj["ingressRoot"]?.GetValue<bool>() ?? false);
+                    if (awaitCascade && !forwardedIngressRoot)
+                    {
+                        // A durable inbox waits for this hop's whole cascade, including hops this pod forwards on.
+                        var handoff = await engine.SubmitExternalWithHandoffAsync(
+                            new OrgEnvelope(envId, corrId, sender, target, msgType, payload), ctx.RequestAborted, awaitForwardedCascade: true);
+                        ctx.Response.Headers["X-AutoOrg-Outcome"] = handoff.Outcome;
+                        await engine.DeliverPendingAsync(handoff, ctx.RequestAborted, awaitForwardedCascade: true);
+                    }
+                    else if (receiverCommitOnly && !forwardedIngressRoot)
+                    {
+                        // Return at the owner's commit and deliver its batch right away instead of leaving it to the reaper.
+                        var handoff = await engine.SubmitExternalWithHandoffAsync(
+                            new OrgEnvelope(envId, corrId, sender, target, msgType, payload), ctx.RequestAborted);
+                        ctx.Response.Headers["X-AutoOrg-Outcome"] = handoff.Outcome;
+                        // A forwarded inbox root is completed here, once its cascade really drained (the shared store's
+                        // handed-off sweep covers a crash). A duplicate's cascade belongs to the delivery that committed it.
+                        var completeInboxEntry = inboxRoot && inbox is not null && handoff.Outcome != InboxOutcome.DuplicateIgnored;
+                        if (handoff.Pending.Count > 0 || completeInboxEntry)
+                            _ = Task.Run(async () =>
+                            {
+                                var stopping = app.Lifetime.ApplicationStopping;
+                                try
+                                {
+                                    await ownerCascade.WaitAsync(stopping).ConfigureAwait(false);
+                                    try { await engine.DeliverPendingAsync(handoff, stopping, awaitForwardedCascade: inboxRoot).ConfigureAwait(false); }
+                                    finally { ownerCascade.Release(); }
+                                    if (completeInboxEntry)
+                                        await inbox!.CompleteForwardedRootAsync(envId, stopping).ConfigureAwait(false);
+                                }
+                                catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException) { }
+                                catch (Exception ex)
+                                {
+                                    app.Logger.LogWarning(ex, "Deferred owner cascade for envelopeId={EnvelopeId} to the stale-batch reaper", envId);
+                                }
+                            });
+                    }
+                    else
+                        await engine.SubmitExternalAsync(corrId, sender, target, msgType, payload, envId, ctx.RequestAborted,
+                            receiverCommitOnly: receiverCommitOnly, ingressRoot: forwardedIngressRoot);
                 }
                 catch (IngressBackpressureException ex)
                 {
@@ -775,7 +853,7 @@ public static class ApplianceHostBuilder
             !security.AuthorizeRead(ctx)
                 ? Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401)
                 : Results.Content(
-                    ServerOpenApi.BuildApplianceJson(engine.ActiveBundle.Spec, engine.ActiveBundle, options, isOrleans: false),
+                    ServerOpenApi.BuildApplianceJson(engine.ActiveBundle.Spec, engine.ActiveBundle, options, isOrleans: false, inboxEnabled: inbox is not null),
                     "application/json; charset=utf-8"));
 
         app.MapGet("/docs", (HttpContext ctx) =>
@@ -829,7 +907,8 @@ public static class ApplianceHostBuilder
             Engine = engine,
             ApprovalBroker = approvalBroker,
             Router = router,
-            TryReloadSpecAsync = TryReloadSpecAsync
+            TryReloadSpecAsync = TryReloadSpecAsync,
+            Inbox = inbox
         };
         foreach (var d in disposables) built.TrackDisposable(d);
         return built;
@@ -850,6 +929,8 @@ public static class ApplianceHostBuilder
     {
         if (options.EnableUi)
             throw new NotSupportedException("--ui is not supported with --cluster orleans (use --cluster none or --cluster rendezvous for embedded Visualizer UI).");
+        if (config.IngressBinding?.InboxEnabled == true)
+            throw new NotSupportedException("[ingress] inbox is not supported yet with --cluster orleans. Set [ingress] inbox = \"off\", or use --cluster none or --cluster rendezvous.");
         if (options.Watch)
             throw new NotSupportedException("--watch is not supported with --cluster orleans (use rolling deploys or OrgActorGrain.MigrateStateAsync).");
         if (approvalMode == "webhook" && HasApprovalGates(bundle.Spec))
@@ -1471,11 +1552,12 @@ internal static class ServerJsonHelpers
         };
     }
 
-    public static object IngressHealth(IngressAdmissionController admission) => new
+    public static object IngressHealth(IngressAdmissionController admission, IngressInbox? inbox = null) => new
     {
         inflight = admission.Inflight,
         maxInflight = admission.MaxInflight,
-        maxWaitersPerKey = admission.MaxWaitersPerKey
+        maxWaitersPerKey = admission.MaxWaitersPerKey,
+        inbox = InboxHttp.Health(inbox)
     };
 
     /// <summary>`429` + `Retry-After` for a request shed by `[ingress]` admission control.</summary>

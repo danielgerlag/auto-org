@@ -195,7 +195,7 @@ public sealed class IngressAdmissionTests
         Assert.Null(OrgBindingsLoader.Parse("[server]\nadmin_role = \"ops\"").Ingress);
         Assert.Equal(new IngressBindingEntry(), OrgBindingsLoader.Parse("[ingress]").Ingress);
 
-        foreach (var bad in new[] { "max_inflight = -1", "max_inflight = 1.5", "max_inflight = \"2\"", "max_waiters_per_key = -3", "inbox = \"on\"" })
+        foreach (var bad in new[] { "max_inflight = -1", "max_inflight = 1.5", "max_inflight = \"2\"", "max_waiters_per_key = -3", "inbox = \"sometimes\"" })
             Assert.Throws<OrgBindingsValidationException>(() => OrgBindingsLoader.Parse($"[ingress]\n{bad}"));
     }
 

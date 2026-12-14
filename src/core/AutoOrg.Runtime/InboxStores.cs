@@ -1,0 +1,618 @@
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+
+namespace AutoOrg.Runtime;
+
+/// <summary>
+/// Single-process inbox core shared by <see cref="InMemoryInboxStore"/> and <see cref="JsonDirInboxStore"/>. One lock
+/// makes every operation atomic; subclasses persist the entries, lanes, outputs, and secrets each operation touched.
+/// A lane record exists only while it holds open entries or a blocking dead head: the transition that empties it
+/// deletes it, and the next admission recreates it after every sequence number its retained entries still use.
+/// </summary>
+public abstract class LocalInboxStore : IInboxStore
+{
+    protected sealed class Lane
+    {
+        public required string Scope { get; init; }
+        public required string Key { get; init; }
+        public long Head { get; set; } = 1;
+        public long Tail { get; set; }
+        public string? ClaimedBy { get; set; }
+        public DateTimeOffset? ClaimedUntil { get; set; }
+        public long Epoch { get; set; }
+        public bool Blocked { get; set; }
+        public long Depth => Head <= Tail ? Tail - Head + 1 : 0;
+    }
+
+    private readonly object _gate = new();
+    private readonly Dictionary<(string Scope, string EnvelopeId), InboxEntry> _entries = [];
+    private readonly Dictionary<(string Scope, string Receipt), string> _receipts = [];
+    private readonly Dictionary<(string Scope, string LaneKey), Lane> _lanes = [];
+    // Lane sequence numbers still used by stored entries (open or retained terminal), so a recreated lane never reuses one.
+    private readonly Dictionary<(string Scope, string LaneKey), SortedDictionary<long, string>> _seqs = [];
+    private readonly Dictionary<(string Scope, string EnvelopeId), InboxOutput> _outputs = [];
+    private readonly Dictionary<string, byte[]> _secrets = new(StringComparer.Ordinal);
+    private readonly List<Action<string>> _listeners = [];
+    protected readonly TimeProvider Time;
+
+    protected LocalInboxStore(TimeProvider? timeProvider) => Time = timeProvider ?? TimeProvider.System;
+
+    public abstract string Capabilities { get; }
+    public TimeSpan SafetyReconcileInterval => TimeSpan.FromMilliseconds(250);
+
+    protected virtual void PersistEntry(InboxEntry entry) { }
+    protected virtual void DeleteEntryFile(string scope, string envelopeId) { }
+    protected virtual void PersistLane(string scope, string laneKey, long head, long tail, long epoch, bool blocked) { }
+    protected virtual void DeleteLaneFile(string scope, string laneKey) { }
+    protected virtual void PersistOutput(string scope, InboxOutput output) { }
+    protected virtual void DeleteOutputFile(string scope, string envelopeId) { }
+    protected virtual void PersistSecret(string scope, byte[] secret) { }
+
+    private DateTimeOffset Now => InboxEntryCodec.Truncate(Time.GetUtcNow());
+
+    /// <summary>Rebuilds the in-memory index from persisted state (json_dir startup). Claims never survive a restart.</summary>
+    protected void Restore(IEnumerable<InboxEntry> entries, IEnumerable<(string Scope, string LaneKey, long Head, long Tail, long Epoch, bool Blocked)> lanes,
+        IEnumerable<(string Scope, InboxOutput Output)> outputs, IEnumerable<(string Scope, byte[] Secret)> secrets)
+    {
+        lock (_gate)
+        {
+            foreach (var (scope, key, head, tail, epoch, blocked) in lanes)
+                _lanes[(scope, key)] = new Lane { Scope = scope, Key = key, Head = head, Tail = tail, Epoch = epoch, Blocked = blocked };
+            var all = entries.ToList();
+            foreach (var e in all)
+            {
+                _entries[(e.Scope, e.EnvelopeId)] = e;
+                _receipts[(e.Scope, e.ReceiptIdSha256)] = e.EnvelopeId;
+                AddSeq(e);
+            }
+            // A crash between an admission's entry write and its lane write leaves an open entry without a lane record.
+            foreach (var e in all.Where(e => InboxStatus.IsOpen(e.Status)).OrderBy(e => e.LaneSeq))
+                if (!_lanes.ContainsKey((e.Scope, e.LaneKey)))
+                    _lanes[(e.Scope, e.LaneKey)] = new Lane { Scope = e.Scope, Key = e.LaneKey, Head = e.LaneSeq };
+            foreach (var lane in _lanes.Values.ToList())
+            {
+                lane.Tail = Math.Max(lane.Tail, MaxSeq(lane.Scope, lane.Key));
+                while (!lane.Blocked && lane.Head <= lane.Tail && !(HeadEntry(lane) is { } head && InboxStatus.IsOpen(head.Status)))
+                    lane.Head++;
+                DropIfEmpty(lane);
+            }
+            foreach (var (scope, output) in outputs) _outputs[(scope, output.EnvelopeId)] = output;
+            foreach (var (scope, secret) in secrets) _secrets[scope] = secret;
+        }
+    }
+
+    private void AddSeq(InboxEntry e)
+    {
+        if (!_seqs.TryGetValue((e.Scope, e.LaneKey), out var seqs)) _seqs[(e.Scope, e.LaneKey)] = seqs = [];
+        seqs[e.LaneSeq] = e.EnvelopeId;
+    }
+
+    private void RemoveSeq(InboxEntry e)
+    {
+        if (!_seqs.TryGetValue((e.Scope, e.LaneKey), out var seqs) || !seqs.TryGetValue(e.LaneSeq, out var id) || id != e.EnvelopeId) return;
+        seqs.Remove(e.LaneSeq);
+        if (seqs.Count == 0) _seqs.Remove((e.Scope, e.LaneKey));
+    }
+
+    private long MaxSeq(string scope, string key) => _seqs.TryGetValue((scope, key), out var seqs) && seqs.Count > 0 ? seqs.Keys.Max() : 0;
+
+    /// <summary>The lane record, recreated after every sequence number a retained entry still uses when it was deleted.</summary>
+    private Lane LaneFor(string scope, string key)
+    {
+        if (!_lanes.TryGetValue((scope, key), out var lane))
+        {
+            var tail = MaxSeq(scope, key);
+            _lanes[(scope, key)] = lane = new Lane { Scope = scope, Key = key, Head = tail + 1, Tail = tail };
+        }
+        return lane;
+    }
+
+    private InboxEntry? HeadEntry(Lane lane)
+        => _seqs.TryGetValue((lane.Scope, lane.Key), out var seqs) && seqs.TryGetValue(lane.Head, out var id)
+            && _entries.TryGetValue((lane.Scope, id), out var e) && e.LaneKey == lane.Key ? e : null;
+
+    private void Put(InboxEntry e)
+    {
+        _entries[(e.Scope, e.EnvelopeId)] = e;
+        PersistEntry(e);
+    }
+
+    private void SaveLane(Lane lane) => PersistLane(lane.Scope, lane.Key, lane.Head, lane.Tail, lane.Epoch, lane.Blocked);
+
+    /// <summary>Deletes a lane that holds nothing (head past tail), is not blocked, and is not leased.</summary>
+    private bool DropIfEmpty(Lane lane)
+    {
+        if (lane.Head <= lane.Tail || lane.Blocked || lane.ClaimedBy is not null) return false;
+        _lanes.Remove((lane.Scope, lane.Key));
+        DeleteLaneFile(lane.Scope, lane.Key);
+        return true;
+    }
+
+    /// <summary>Moves the head past every entry that no longer waits for the lane.</summary>
+    private void SkipPassed(Lane lane)
+    {
+        while (lane.Head <= lane.Tail)
+        {
+            var e = HeadEntry(lane);
+            if (e is not null && e.Status == InboxStatus.Queued) break;
+            lane.Head++;
+        }
+    }
+
+    private void Advance(Lane lane)
+    {
+        lane.Head++;
+        SkipPassed(lane);
+        lane.ClaimedBy = null;
+        lane.ClaimedUntil = null;
+        if (!DropIfEmpty(lane)) SaveLane(lane);
+    }
+
+    private long OpenInScope(string scope) => _entries.Values.Count(e => e.Scope == scope && InboxStatus.IsOpen(e.Status));
+
+    public Task<InboxAdmitResult> TryAdmitAsync(InboxEntry entry, InboxLimits limits, CancellationToken ct = default)
+    {
+        InboxAdmitResult result;
+        lock (_gate)
+        {
+            var scopeDepth = OpenInScope(entry.Scope);
+            if (_entries.TryGetValue((entry.Scope, entry.EnvelopeId), out var existing))
+            {
+                var decision = existing.Admission.BodySha256 == entry.Admission.BodySha256 ? InboxAdmitDecision.Duplicate : InboxAdmitDecision.Conflict;
+                _lanes.TryGetValue((existing.Scope, existing.LaneKey), out var existingLane);
+                return Task.FromResult(new InboxAdmitResult(decision, existing,
+                    InboxStatus.IsOpen(existing.Status) && existingLane is not null ? existing.LaneSeq - existingLane.Head : -1,
+                    existingLane?.Depth ?? 0, scopeDepth));
+            }
+            var laneDepth = _lanes.TryGetValue((entry.Scope, entry.LaneKey), out var current) ? current.Depth : 0;
+            if (laneDepth >= limits.MaxLaneDepth)
+                return Task.FromResult(new InboxAdmitResult(InboxAdmitDecision.LaneFull, null, -1, laneDepth, scopeDepth));
+            if (scopeDepth >= limits.MaxDepth)
+                return Task.FromResult(new InboxAdmitResult(InboxAdmitDecision.ScopeFull, null, -1, laneDepth, scopeDepth));
+
+            var lane = LaneFor(entry.Scope, entry.LaneKey);
+            if (lane.Head > lane.Tail) lane.Head = lane.Tail + 1;
+            var stored = entry with { LaneSeq = lane.Tail + 1, Status = InboxStatus.Queued, Attempts = 0 };
+            Put(stored);
+            _receipts[(stored.Scope, stored.ReceiptIdSha256)] = stored.EnvelopeId;
+            lane.Tail = stored.LaneSeq;
+            AddSeq(stored);
+            SaveLane(lane);
+            result = new InboxAdmitResult(InboxAdmitDecision.Admitted, stored, stored.LaneSeq - lane.Head, lane.Depth, scopeDepth + 1);
+        }
+        Notify(entry.Scope);
+        return Task.FromResult(result);
+    }
+
+    private InboxClaim? ClaimLocked(Lane lane, string owner, TimeSpan lease, DateTimeOffset now)
+    {
+        if (lane.Blocked || lane.Head > lane.Tail) return null;
+        if (lane.ClaimedBy is not null && lane.ClaimedUntil > now) return null;
+        var head = HeadEntry(lane);
+        if (head is null || !InboxStatus.IsOpen(head.Status) || head.NextAttemptAtUtc > now) return null;
+        lane.Epoch++;
+        lane.ClaimedBy = owner;
+        lane.ClaimedUntil = now + lease;
+        var leased = head with { Status = InboxStatus.Leased, Attempts = head.Attempts + 1, NextAttemptAtUtc = null };
+        Put(leased);
+        SaveLane(lane);
+        return new InboxClaim(lane.Scope, lane.Key, lane.Head, owner, lane.Epoch, leased);
+    }
+
+    public Task<IReadOnlyList<InboxClaim>> ClaimLaneHeadsAsync(string scope, string owner, int max, TimeSpan lease,
+        IReadOnlyCollection<string>? excludedTargets = null, CancellationToken ct = default)
+    {
+        var claims = new List<InboxClaim>();
+        if (max <= 0) return Task.FromResult<IReadOnlyList<InboxClaim>>(claims);
+        lock (_gate)
+        {
+            var now = Now;
+            var ready = _lanes.Values
+                .Where(l => l.Scope == scope && !l.Blocked && l.Head <= l.Tail && (l.ClaimedBy is null || l.ClaimedUntil <= now))
+                .Select(l => (Lane: l, Head: HeadEntry(l)))
+                .Where(x => x.Head is not null && InboxStatus.IsOpen(x.Head.Status) && !(x.Head.NextAttemptAtUtc > now)
+                    && (excludedTargets is null || !excludedTargets.Contains(x.Head.Envelope.Target)))
+                .OrderBy(x => x.Head!.NextAttemptAtUtc ?? x.Head.Admission.AdmittedAtUtc)
+                .ThenBy(x => x.Head!.Admission.AdmittedAtUtc)
+                .Take(max)
+                .ToList();
+            foreach (var (lane, _) in ready)
+                if (ClaimLocked(lane, owner, lease, now) is { } c) claims.Add(c);
+        }
+        return Task.FromResult<IReadOnlyList<InboxClaim>>(claims);
+    }
+
+    public Task<InboxClaim?> TryClaimLaneAsync(string scope, string laneKey, string owner, TimeSpan lease, CancellationToken ct = default)
+    {
+        lock (_gate)
+            return Task.FromResult(_lanes.TryGetValue((scope, laneKey), out var lane) ? ClaimLocked(lane, owner, lease, Now) : null);
+    }
+
+    private bool Holds(InboxClaim claim, out Lane lane, out InboxEntry head)
+    {
+        head = null!;
+        if (!_lanes.TryGetValue((claim.Scope, claim.LaneKey), out lane!)) return false;
+        if (lane.ClaimedBy != claim.Owner || lane.Epoch != claim.Epoch || lane.Head != claim.Seq) return false;
+        var h = HeadEntry(lane);
+        if (h is null || h.EnvelopeId != claim.Entry.EnvelopeId || h.Status != InboxStatus.Leased) return false;
+        head = h;
+        return true;
+    }
+
+    public Task<bool> RenewAsync(InboxClaim claim, TimeSpan lease, CancellationToken ct = default)
+    {
+        lock (_gate)
+        {
+            if (!Holds(claim, out var lane, out _)) return Task.FromResult(false);
+            lane.ClaimedUntil = Now + lease;
+            return Task.FromResult(true);
+        }
+    }
+
+    public Task<bool> TransitionAsync(InboxClaim claim, InboxTransition transition, CancellationToken ct = default)
+    {
+        lock (_gate)
+        {
+            if (!Holds(claim, out var lane, out var head)) return Task.FromResult(false);
+            var now = Now;
+            switch (transition)
+            {
+                case InboxTransition.HandOff h:
+                    Put(head with { Status = InboxStatus.HandedOff, Outcome = h.Outcome, ExecutedPod = h.ExecutedPod, HandedOffAtUtc = now, LastError = null });
+                    Advance(lane);
+                    break;
+                case InboxTransition.Complete c:
+                    Put(head with { Status = InboxStatus.Completed, Outcome = c.Outcome, ExecutedPod = c.ExecutedPod, HandedOffAtUtc = now,
+                        CompletedAtUtc = now, ExpiresAtUtc = now + c.Retention, LastError = null });
+                    Advance(lane);
+                    break;
+                case InboxTransition.Fail f:
+                    Put(head with { Status = InboxStatus.Failed, Outcome = f.Outcome, LastError = f.Error, CompletedAtUtc = now, ExpiresAtUtc = now + f.Retention });
+                    Advance(lane);
+                    break;
+                case InboxTransition.Retry r:
+                    Put(head with { Status = InboxStatus.Queued, NextAttemptAtUtc = InboxEntryCodec.Truncate(r.NextAttemptAtUtc), LastError = r.Error });
+                    lane.ClaimedBy = null;
+                    lane.ClaimedUntil = null;
+                    SaveLane(lane);
+                    break;
+                case InboxTransition.Dead d:
+                    Put(head with { Status = InboxStatus.Dead, Outcome = InboxOutcome.InternalError, LastError = d.Error, CompletedAtUtc = now, ExpiresAtUtc = now + d.Retention });
+                    if (d.BlockLane)
+                    {
+                        lane.Blocked = true;
+                        lane.ClaimedBy = null;
+                        lane.ClaimedUntil = null;
+                        SaveLane(lane);
+                    }
+                    else Advance(lane);
+                    break;
+                default:
+                    throw new ArgumentOutOfRangeException(nameof(transition));
+            }
+        }
+        Notify(claim.Scope);
+        return Task.FromResult(true);
+    }
+
+    public Task ReleaseAsync(InboxClaim claim, CancellationToken ct = default)
+    {
+        lock (_gate)
+        {
+            if (!Holds(claim, out var lane, out var head)) return Task.CompletedTask;
+            Put(head with { Status = InboxStatus.Queued });
+            lane.ClaimedBy = null;
+            lane.ClaimedUntil = null;
+            SaveLane(lane);
+        }
+        Notify(claim.Scope);
+        return Task.CompletedTask;
+    }
+
+    public Task<bool> CompleteAsync(string scope, string envelopeId, bool outputsComplete, TimeSpan retention, CancellationToken ct = default)
+    {
+        lock (_gate)
+        {
+            if (!_entries.TryGetValue((scope, envelopeId), out var e) || e.Status != InboxStatus.HandedOff) return Task.FromResult(false);
+            var now = Now;
+            Put(e with { Status = InboxStatus.Completed, OutputsComplete = outputsComplete, CompletedAtUtc = now, ExpiresAtUtc = now + retention });
+            return Task.FromResult(true);
+        }
+    }
+
+    public Task<InboxEntry?> GetAsync(string scope, string envelopeId, CancellationToken ct = default)
+    {
+        lock (_gate) return Task.FromResult(_entries.GetValueOrDefault((scope, envelopeId)));
+    }
+
+    public Task<InboxEntry?> FindByReceiptAsync(string scope, string receiptIdSha256, CancellationToken ct = default)
+    {
+        lock (_gate)
+            return Task.FromResult(_receipts.TryGetValue((scope, receiptIdSha256), out var id) ? _entries.GetValueOrDefault((scope, id)) : null);
+    }
+
+    public Task<long?> LanePositionAsync(string scope, string envelopeId, CancellationToken ct = default)
+    {
+        lock (_gate)
+        {
+            if (!_entries.TryGetValue((scope, envelopeId), out var e) || !InboxStatus.IsOpen(e.Status)
+                || !_lanes.TryGetValue((scope, e.LaneKey), out var lane)) return Task.FromResult<long?>(null);
+            return Task.FromResult<long?>(e.LaneSeq - lane.Head);
+        }
+    }
+
+    public Task<InboxStats> StatsAsync(string scope, int topLanes = 10, CancellationToken ct = default)
+    {
+        lock (_gate)
+        {
+            var now = Now;
+            var inScope = _entries.Values.Where(e => e.Scope == scope).ToList();
+            var open = inScope.Where(e => InboxStatus.IsOpen(e.Status)).ToList();
+            var oldest = open.Count == 0 ? 0 : Math.Max(0, (now - open.Min(e => e.Admission.AdmittedAtUtc)).TotalSeconds);
+            var top = _lanes.Values.Where(l => l.Scope == scope && l.Depth > 0)
+                .OrderByDescending(l => l.Depth).ThenBy(l => l.Key, StringComparer.Ordinal).Take(topLanes)
+                .Select(l => new InboxLaneDepth(l.Key, l.Depth)).ToList();
+            return Task.FromResult(new InboxStats(open.Count, oldest,
+                inScope.Count(e => e.Status == InboxStatus.HandedOff), inScope.Count(e => e.Status == InboxStatus.Dead), top,
+                _lanes.Keys.Count(k => k.Scope == scope)));
+        }
+    }
+
+    public Task<InboxPage> ListAsync(string scope, string? status, string? cursor, int limit, CancellationToken ct = default)
+    {
+        lock (_gate)
+        {
+            var page = _entries.Values
+                .Where(e => e.Scope == scope && (status is null || e.Status == status)
+                    && (cursor is null || string.CompareOrdinal(e.EnvelopeId, cursor) > 0))
+                .OrderBy(e => e.EnvelopeId, StringComparer.Ordinal)
+                .Take(limit + 1)
+                .ToList();
+            var next = page.Count > limit ? page[limit - 1].EnvelopeId : null;
+            return Task.FromResult(new InboxPage(page.Take(limit).ToList(), next));
+        }
+    }
+
+    public Task<bool> RequeueAsync(string scope, string envelopeId, CancellationToken ct = default)
+    {
+        lock (_gate)
+        {
+            if (!_entries.TryGetValue((scope, envelopeId), out var e) || e.Status != InboxStatus.Dead) return Task.FromResult(false);
+            var lane = LaneFor(scope, e.LaneKey);
+            if (lane.Blocked && lane.Head == e.LaneSeq)
+            {
+                lane.Blocked = false;
+                Put(e with { Status = InboxStatus.Queued, Attempts = 0, NextAttemptAtUtc = null, Outcome = null, CompletedAtUtc = null, ExpiresAtUtc = null });
+            }
+            else
+            {
+                RemoveSeq(e);
+                if (lane.Head > lane.Tail) lane.Head = lane.Tail + 1;
+                lane.Tail++;
+                var requeued = e with { LaneSeq = lane.Tail, Status = InboxStatus.Queued, Attempts = 0, NextAttemptAtUtc = null, Outcome = null, CompletedAtUtc = null, ExpiresAtUtc = null };
+                Put(requeued);
+                AddSeq(requeued);
+            }
+            SaveLane(lane);
+        }
+        Notify(scope);
+        return Task.FromResult(true);
+    }
+
+    public Task<bool> CancelAsync(string scope, string envelopeId, TimeSpan retention, CancellationToken ct = default)
+    {
+        lock (_gate)
+        {
+            if (!_entries.TryGetValue((scope, envelopeId), out var e) || e.Status != InboxStatus.Queued) return Task.FromResult(false);
+            var lane = LaneFor(scope, e.LaneKey);
+            if (lane.Head == e.LaneSeq && lane.ClaimedBy is not null && lane.ClaimedUntil > Now) return Task.FromResult(false);
+            var now = Now;
+            Put(e with { Status = InboxStatus.Cancelled, CompletedAtUtc = now, ExpiresAtUtc = now + retention });
+            if (lane.Head == e.LaneSeq) Advance(lane);
+        }
+        Notify(scope);
+        return Task.FromResult(true);
+    }
+
+    public Task<bool> DeleteAsync(string scope, string envelopeId, CancellationToken ct = default)
+    {
+        lock (_gate)
+        {
+            if (!_entries.TryGetValue((scope, envelopeId), out var e) || !InboxStatus.IsTerminal(e.Status)) return Task.FromResult(false);
+            RemoveLocked(e);
+            if (_lanes.TryGetValue((scope, e.LaneKey), out var lane) && lane.Blocked && lane.Head == e.LaneSeq)
+            {
+                lane.Blocked = false;
+                Advance(lane);
+            }
+        }
+        Notify(scope);
+        return Task.FromResult(true);
+    }
+
+    private void RemoveLocked(InboxEntry e)
+    {
+        _entries.Remove((e.Scope, e.EnvelopeId));
+        _receipts.Remove((e.Scope, e.ReceiptIdSha256));
+        RemoveSeq(e);
+        DeleteEntryFile(e.Scope, e.EnvelopeId);
+    }
+
+    public Task AppendOutputAsync(string scope, InboxOutput output, CancellationToken ct = default)
+    {
+        lock (_gate)
+        {
+            if (_outputs.ContainsKey((scope, output.EnvelopeId))) return Task.CompletedTask;
+            _outputs[(scope, output.EnvelopeId)] = output;
+            PersistOutput(scope, output);
+        }
+        return Task.CompletedTask;
+    }
+
+    public Task<IReadOnlyList<InboxOutput>> ListOutputsAsync(string scope, string correlationId, DateTimeOffset since, CancellationToken ct = default)
+    {
+        var from = InboxEntryCodec.Truncate(since);
+        lock (_gate)
+            return Task.FromResult<IReadOnlyList<InboxOutput>>(_outputs
+                .Where(kv => kv.Key.Scope == scope && kv.Value.CorrelationId == correlationId && kv.Value.EmittedAtUtc >= from)
+                .Select(kv => kv.Value)
+                .OrderBy(o => o.EmittedAtUtc).ThenBy(o => o.EnvelopeId, StringComparer.Ordinal)
+                .ToList());
+    }
+
+    public Task<int> SweepHandedOffAsync(string scope, TimeSpan olderThan, TimeSpan retention, CancellationToken ct = default)
+    {
+        lock (_gate)
+        {
+            var now = Now;
+            var stuck = _entries.Values.Where(e => e.Scope == scope && e.Status == InboxStatus.HandedOff && e.HandedOffAtUtc <= now - olderThan).ToList();
+            foreach (var e in stuck)
+                Put(e with { Status = InboxStatus.Completed, OutputsComplete = false, CompletedAtUtc = now, ExpiresAtUtc = now + retention });
+            return Task.FromResult(stuck.Count);
+        }
+    }
+
+    public Task<int> PurgeExpiredAsync(TimeSpan outputRetention, int max, CancellationToken ct = default)
+    {
+        lock (_gate)
+        {
+            var now = Now;
+            var expired = _entries.Values
+                .Where(e => InboxStatus.IsTerminal(e.Status) && e.ExpiresAtUtc <= now
+                    && !(e.Status == InboxStatus.Dead && _lanes.TryGetValue((e.Scope, e.LaneKey), out var l) && l.Blocked && l.Head == e.LaneSeq))
+                .Take(max).ToList();
+            foreach (var e in expired) RemoveLocked(e);
+            var oldOutputs = _outputs.Where(kv => kv.Value.EmittedAtUtc <= now - outputRetention).Take(Math.Max(0, max - expired.Count)).ToList();
+            foreach (var (key, _) in oldOutputs)
+            {
+                _outputs.Remove(key);
+                DeleteOutputFile(key.Scope, key.EnvelopeId);
+            }
+            return Task.FromResult(expired.Count + oldOutputs.Count);
+        }
+    }
+
+    public Task<byte[]> GetScopeSecretAsync(string scope, CancellationToken ct = default)
+    {
+        lock (_gate)
+        {
+            if (!_secrets.TryGetValue(scope, out var secret))
+            {
+                _secrets[scope] = secret = RandomNumberGenerator.GetBytes(32);
+                PersistSecret(scope, secret);
+            }
+            return Task.FromResult(secret);
+        }
+    }
+
+    public Task StartWakeupListenerAsync(Action<string> onReady, CancellationToken ct = default)
+    {
+        lock (_listeners) _listeners.Add(onReady);
+        if (ct.CanBeCanceled) ct.Register(() => { lock (_listeners) _listeners.Remove(onReady); });
+        return Task.CompletedTask;
+    }
+
+    private void Notify(string scope)
+    {
+        Action<string>[] snapshot;
+        lock (_listeners) snapshot = [.. _listeners];
+        foreach (var cb in snapshot)
+        {
+            try { cb(scope); } catch { }
+        }
+    }
+}
+
+/// <summary>Process-local inbox (`[actors] backend = "in_memory"`): strict FIFO lanes, not durable across restarts.</summary>
+public sealed class InMemoryInboxStore(TimeProvider? timeProvider = null) : LocalInboxStore(timeProvider)
+{
+    public override string Capabilities => "single-process;push-wakeup;fifo:strict";
+}
+
+/// <summary>
+/// Single-writer durable inbox under <c>&lt;actors path&gt;/_inbox/</c> (`[actors] backend = "json_dir"`). Each entry,
+/// lane, output, and scope secret is one file written atomically (temp file + rename); lanes are reconciled from the
+/// entries on startup, so a crash between an entry write and its lane write loses nothing.
+/// </summary>
+public sealed class JsonDirInboxStore : LocalInboxStore
+{
+    private readonly string _root;
+
+    public override string Capabilities => "durable;single-writer;push-wakeup;fifo:strict";
+
+    public JsonDirInboxStore(string directory, TimeProvider? timeProvider = null) : base(timeProvider)
+    {
+        _root = Path.GetFullPath(directory);
+        foreach (var sub in new[] { "entries", "lanes", "outputs", "secrets" })
+            Directory.CreateDirectory(Path.Combine(_root, sub));
+
+        var entries = Directory.EnumerateFiles(Path.Combine(_root, "entries"), "*.json")
+            .Select(f => InboxEntryCodec.Parse(File.ReadAllText(f))).ToList();
+        var lanes = Directory.EnumerateFiles(Path.Combine(_root, "lanes"), "*.json").Select(f =>
+        {
+            using var doc = JsonDocument.Parse(File.ReadAllText(f));
+            var r = doc.RootElement;
+            return (r.GetProperty("scope").GetString()!, r.GetProperty("laneKey").GetString()!, r.GetProperty("head").GetInt64(),
+                r.GetProperty("tail").GetInt64(), r.GetProperty("epoch").GetInt64(), r.GetProperty("blocked").GetBoolean());
+        }).ToList();
+        var outputs = Directory.EnumerateFiles(Path.Combine(_root, "outputs"), "*.json").Select(f =>
+        {
+            using var doc = JsonDocument.Parse(File.ReadAllText(f));
+            return (doc.RootElement.GetProperty("scope").GetString()!, InboxEntryCodec.ParseOutput(doc.RootElement.GetProperty("output").GetRawText()));
+        }).ToList();
+        var secrets = Directory.EnumerateFiles(Path.Combine(_root, "secrets"), "*.json").Select(f =>
+        {
+            using var doc = JsonDocument.Parse(File.ReadAllText(f));
+            return (doc.RootElement.GetProperty("scope").GetString()!, Convert.FromBase64String(doc.RootElement.GetProperty("secret").GetString()!));
+        }).ToList();
+        Restore(entries, lanes, outputs, secrets);
+    }
+
+    private string FileFor(string kind, params string[] identity)
+        => Path.Combine(_root, kind, InboxEntryCodec.Sha256Hex(Core.IngressLane.EncodeLengthPrefixed(identity))[..40] + ".json");
+
+    private static void WriteAtomic(string path, string json)
+    {
+        var tmp = path + $".{Guid.NewGuid():N}.tmp";
+        File.WriteAllText(tmp, json);
+        File.Move(tmp, path, overwrite: true);
+    }
+
+    protected override void PersistEntry(InboxEntry entry)
+        => WriteAtomic(FileFor("entries", entry.Scope, entry.EnvelopeId), InboxEntryCodec.Serialize(entry));
+
+    protected override void DeleteEntryFile(string scope, string envelopeId)
+    {
+        try { File.Delete(FileFor("entries", scope, envelopeId)); } catch (IOException) { }
+    }
+
+    protected override void PersistLane(string scope, string laneKey, long head, long tail, long epoch, bool blocked)
+        => WriteAtomic(FileFor("lanes", scope, laneKey), new JsonObject
+        {
+            ["scope"] = scope, ["laneKey"] = laneKey, ["head"] = head, ["tail"] = tail, ["epoch"] = epoch, ["blocked"] = blocked
+        }.ToJsonString());
+
+    protected override void DeleteLaneFile(string scope, string laneKey)
+    {
+        try { File.Delete(FileFor("lanes", scope, laneKey)); } catch (IOException) { }
+    }
+
+    protected override void PersistOutput(string scope, InboxOutput output)
+        => WriteAtomic(FileFor("outputs", scope, output.EnvelopeId), new JsonObject
+        {
+            ["scope"] = scope, ["output"] = JsonNode.Parse(InboxEntryCodec.SerializeOutput(output))
+        }.ToJsonString());
+
+    protected override void DeleteOutputFile(string scope, string envelopeId)
+    {
+        try { File.Delete(FileFor("outputs", scope, envelopeId)); } catch (IOException) { }
+    }
+
+    protected override void PersistSecret(string scope, byte[] secret)
+        => WriteAtomic(FileFor("secrets", scope), new JsonObject
+        {
+            ["scope"] = scope, ["secret"] = Convert.ToBase64String(secret)
+        }.ToJsonString());
+}

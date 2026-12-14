@@ -84,6 +84,38 @@ public sealed class PersistenceProviderContractTests
     }
 
     [PersistenceProviderFact]
+    public async Task PostgresInboxStorePassesTheInboxContractAcrossReplicas()
+    {
+        var connection = Required("AUTOORG_PERSISTENCE_POSTGRES");
+        var scope = "contracts_" + Guid.NewGuid().ToString("N");
+        using var replicaA = new PostgresInboxStore(connection);
+        using var replicaB = new PostgresInboxStore(connection);
+        try
+        {
+            await InboxStoreContract.AssertAll(replicaA, replicaB, scope);
+
+            var woken = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+            await replicaB.StartWakeupListenerAsync(s => { if (s == scope + "-wake") woken.TrySetResult(s); });
+            await Task.Delay(500);
+            await replicaA.TryAdmitAsync(InboxStoreContract.Entry(scope + "-wake", "w1", "W"), new InboxLimits(10, 10));
+            Assert.Equal(scope + "-wake", await woken.Task.WaitAsync(TimeSpan.FromSeconds(10)));
+        }
+        finally
+        {
+            await using var conn = new NpgsqlConnection(connection);
+            await conn.OpenAsync();
+            await using var cleanup = new NpgsqlCommand("""
+                DELETE FROM autoorg_inbox_entries WHERE scope LIKE @s;
+                DELETE FROM autoorg_inbox_lanes WHERE scope LIKE @s;
+                DELETE FROM autoorg_inbox_outputs WHERE scope LIKE @s;
+                DELETE FROM autoorg_inbox_scopes WHERE scope LIKE @s;
+                """, conn);
+            cleanup.Parameters.AddWithValue("s", scope + "%");
+            await cleanup.ExecuteNonQueryAsync();
+        }
+    }
+
+    [PersistenceProviderFact]
     public void PostgresApprovalSignatureLedgerIsSharedAndExpires()
     {
         var connection = Required("AUTOORG_PERSISTENCE_POSTGRES");

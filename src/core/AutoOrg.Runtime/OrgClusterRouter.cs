@@ -152,7 +152,10 @@ public sealed class OrgClusterRouter
         CancellationToken ct = default,
         string deliverPath = "/internal/deliver",
         bool receiverCommitOnly = false,
-        bool ingressRoot = false)
+        bool ingressRoot = false,
+        Action<string?>? onOutcome = null,
+        bool awaitCascade = false,
+        bool inboxRoot = false)
     {
         Exception? lastErr = null;
         for (int attempt = 0; attempt < 4; attempt++)
@@ -173,6 +176,8 @@ public sealed class OrgClusterRouter
                     payload = envelope.Payload,
                     receiverCommitOnly,
                     ingressRoot,
+                    awaitCascade,
+                    inboxRoot,
                     ingressPod,
                     routedBy = _selfPeerId
                 });
@@ -188,6 +193,7 @@ public sealed class OrgClusterRouter
                     var execPeer = resp.Headers.TryGetValues("X-AutoOrg-Executed-Pod", out var vals)
                         ? vals.FirstOrDefault() ?? owner.PeerId
                         : owner.PeerId;
+                    onOutcome?.Invoke(resp.Headers.TryGetValues("X-AutoOrg-Outcome", out var outcomes) ? outcomes.FirstOrDefault() : null);
                     return (true, execPeer);
                 }
                 if (resp.StatusCode == HttpStatusCode.TooManyRequests)

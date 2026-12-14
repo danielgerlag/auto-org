@@ -158,6 +158,7 @@ Emit W3C OpenTelemetry spans under instrumentation scope `AutoOrg.Runtime`:
 - `org.agent` (`org.agent`, `org.msg_type`)
 - `org.outbox` (`org.outbox.kind`, `org.tool`, `org.idempotency_key`)
 - `org.human_gate` (`org.role`, `org.bound_hash`, `org.approved`)
+- `org.ingress.admit` and `org.ingress.dispatch` when the durable ingress inbox is on (`org.lane`, `org.ingress.decision`, `org.ingress.attempt`, `org.ingress.queue_ms`, `org.outcome`; .NET only until the Python inbox ships)
 - `org.shadow` (`org.shadow.diverged`, `org.shadow.primary_law`, `org.shadow.candidate_law`, `org.shadow.primary_outcome`, `org.shadow.candidate_outcome`)
 
 Record pre-commit `effectResults` per actor turn to `[telemetry].replay_log` as JSONL compatible with `aorg replay` and `aorg learn`:

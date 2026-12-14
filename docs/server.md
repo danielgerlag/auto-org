@@ -200,6 +200,8 @@ cluster_forward_timeout_sec = 15       # rendezvous peer forward HTTP timeout (d
 [ingress]
 max_inflight = 0                       # public ingress requests executing at once, per org per process
 max_waiters_per_key = 0                # ingress requests queued behind one busy actor key or thread_by agent thread
+# Durable inbox (off by default in this release). See "Durable ingress inbox" in section 5.
+# inbox = "on"                         # "off" | "on" | "auto"; the store follows [actors]
 ```
 
 ---
@@ -366,7 +368,7 @@ Every `aorg-server` instance serves a live, **spec-aware OpenAPI 3.1.0** documen
 | :--- | :--- |
 | `GET /openapi.json` | Spec-aware OpenAPI 3.1.0 JSON (platform endpoints + typed schemas for every `.aorg` `msg`) |
 | `GET /docs` | Interactive API reference UI backed by `/openapi.json` (includes offline fallback renderer) |
-| `GET /healthz` | Health, active org name/version, `contractSha256`, `lawSha256`, cluster mode, pod identity, and `ingress: { inflight, maxInflight, maxWaitersPerKey }` |
+| `GET /healthz` | Health, active org name/version, `contractSha256`, `lawSha256`, cluster mode, pod identity, and `ingress: { inflight, maxInflight, maxWaitersPerKey, inbox: { enabled, depth, oldestAgeSec, dead, handedOff, dispatcherRunning, dispatching, cascading } }` (the inbox fields only when it is on) |
 | `GET /ring` | Live Rendezvous or Orleans silo membership ring |
 | `POST /v1/ingress/{target}/{msgType}` (alias: `/ingress/{target}/{msgType}`) | Submit an external message envelope (`correlationId`, `sender`, `envelopeId`, `payload`). Accepts `X-Sender`, `X-Correlation-Id`, and `X-Idempotency-Key`/`Idempotency-Key` header fallbacks. Enforces 1 MiB body cap (`413`), `X-AutoOrg-Signature` HMAC (`401`), anti-spoofing (`403`), target must be a declared actor or agent and not `External` (`404`), `[ingress]` admission control (`429`), and contract/ACL/`ensures` (`422`) |
 | `POST /internal/deliver` | Internal Rendezvous peer forwarding endpoint (mounted only when `--cluster rendezvous`; authenticated via `X-AutoOrg-Cluster-Secret`). `--cluster rendezvous` refuses to start without `--cluster-secret` / `AORG_CLUSTER_SECRET` unless the server is bound to `127.0.0.1`, `::1`, or `localhost` |
@@ -377,6 +379,8 @@ Every `aorg-server` instance serves a live, **spec-aware OpenAPI 3.1.0** documen
 | `POST /v1/approvals/{requestId}/decide` | Approve or reject a parked request. Requires `signatureHex` when `approval_hmac_secret` is set, a verified JWT for the gate's role when an OIDC issuer or `jwt_hmac_secret` is set, or `admin_api_key` when neither is set. With none of those configured, the call is accepted only when every listener is bound to localhost; otherwise it returns 401. `deferred` decide submits `ApprovalGranted` to the actor. |
 | `POST /v1/approvals/callback` | Webhook approval callback. Requires a valid approval HMAC signature in the body. |
 | `GET /v1/flights` | Flight log of recent turns, tool calls, and decisions |
+| `GET /v1/inbox/{receiptId}` | Inbox receipt (only with `[ingress] inbox` on). See "Durable ingress inbox" |
+| `GET /v1/inbox`, `GET /v1/inbox/stats`, `POST /v1/inbox/{envelopeId}/requeue`, `POST /v1/inbox/{envelopeId}/cancel`, `DELETE /v1/inbox/{envelopeId}` | Inbox administration (admin credential, admin port) |
 | `GET /ui` | Embedded live SVG Visualizer UI (when `--ui` is enabled) |
 
 ### Ingress request signing
@@ -426,6 +430,78 @@ An ingress request runs its target's turn, and usually the synchronous cascade b
 - **Orleans:** grain mailboxes are not observable, so `--cluster orleans` applies only `max_inflight`.
 - **API mode:** set `[ingress]` in the server's `--bindings` file. Each mounted org gets its own counters with those limits; deployed bindings that contain `[ingress]` are rejected. `/healthz` reports `inflight` summed across mounted orgs.
 - The standalone hosts apply the same limits from the engine's bindings. `OrgHttpIngressHost` holds the in-flight slot until the submit finishes, even after its `202`.
+- With the durable inbox on, these two keys no longer apply to ingress; the inbox's lane and scope depth limits do.
+
+### Durable ingress inbox (`[ingress] inbox`)
+
+With `inbox = "on"` (or `"auto"`) every public ingress request is first written to a durable, per-org inbox and then run by a leased dispatcher. The default is `"off"` in this release; it becomes `"auto"` once every `[actors]` backend and host supports it. The inbox store follows `[actors]`: `in_memory`, `json_dir` (under `<path>/_inbox/`), or `postgres`. Supported hosts: the fabric appliance (`--cluster none` and `rendezvous`) and the standalone `OrgHttpIngressHost`. `--cluster orleans`, `--mode api`, and `[actors]` backends `cosmos` and `azure_table` refuse to start with the inbox enabled.
+
+**How an entry flows.**
+1. **Admit.** The usual checks run first (size, HMAC, anti-spoofing, target `404`), then route preflight (`422` when the sender may not send that message to that target). The entry is written to a *lane*, the engine's own serialization key: `actor` + key for a stateful actor, `thread` + thread key for a `thread_by` agent, and a lane of its own for stateless actors and other agents. The lane function and its golden vectors are in `tests/fixtures/ingress/lane-vectors.json`.
+2. **Dispatch.** Any pod leases the *head* of a lane, never a later entry, so each key runs one entry at a time in admission order while different keys run in parallel. Work runs on a lease-linked token, never the HTTP request, so a client disconnect does not cancel it.
+3. **Hand off.** The lane is released at the durable receiver point: a stateful actor's commit (or a duplicate/guard/stash outcome), or, for agents and stateless actors, the end of the local cascade. The committed batch is then delivered on a cascade pool; the stale-batch reaper (always running with the inbox) finishes it after a crash. `lane_release = "completed"` holds the lane until the whole cascade drains.
+4. **Retry.** Retryable failures re-queue the head with full-jitter exponential backoff (`retry_backoff_sec`), keeping the lane blocked. After `max_attempts` the entry is dead-lettered: `on_poison = "skip"` lets the lane continue, `"block_lane"` parks it until an admin requeues or deletes the entry. Route, contract, `ensures`, and budget violations fail at once without retry. Redelivery always reuses the envelope id, so a stateful actor returns `duplicate_ignored`; agents are at-least-once under lease takeover.
+5. **Shutdown.** The dispatcher stops claiming, lets running entries finish for a few seconds, then releases their leases so another pod can take them immediately.
+
+**Responses** (`POST /v1/ingress/{target}/{msgType}`, request format unchanged):
+
+| Situation | Status | Body / headers |
+| :--- | :--- | :--- |
+| Finished within the wait | `200` | Today's body (`ok, correlationId, envelopeId, ingressPod, externalOutputs`) plus `receiptId`, `status`, `outcome` |
+| Admitted, not finished (async, or the wait expired) | `202` | `{ ok, accepted, receiptId, status, correlationId, envelopeId, lanePosition }` + `Location: /v1/inbox/{receiptId}` + `Retry-After` |
+| Same envelope id, same body | `200`/`202` by status | Same receipt, `X-AutoOrg-Idempotent-Replay: true` |
+| Same envelope id, different body | `409` | `code: "idempotency_conflict"` |
+| Lane full (`max_lane_depth`, exact) | `429` | `code: "lane_full"`, `Retry-After` |
+| Inbox full (`max_depth`, soft), store unavailable, shutting down | `503` | `code: "scope_full" \| "inbox_unavailable" \| "shutting_down"`, `Retry-After` |
+| Finished `failed` within the wait | `422` (ACL, contract, `ensures`, budget), `404` (target removed by an upgrade) | `{ ok: false, code: <outcome>, error, receiptId, status, outcome }` |
+| Dead-lettered within the wait | `500` | Same shape, `code: "internal_error"` |
+
+The wait: `mode = "sync"` with `sync_wait_sec = 0` (the defaults) waits until the entry completes, so existing clients keep getting `200`. A positive `sync_wait_sec` caps the wait; set it below your load balancer's idle timeout to get `202` instead of a gateway timeout. `mode = "async"` answers `202` right after the durable write. Per request, `Prefer: respond-async` answers at once and `Prefer: wait=N` waits up to `N` seconds (capped at `max_prefer_wait_sec`); the response carries `Preference-Applied`. `Prefer` is not signed: it changes only response timing.
+
+`require_idempotency_key = true` returns `400 idempotency_key_required` when a request has no `envelopeId`/`Idempotency-Key`.
+
+**Receipts.** `GET /v1/inbox/{receiptId}` returns `{ receiptId, status, outcome, correlationId, envelopeId, target, msgType, attempts, admittedAt, handedOffAt, completedAt, lastError, lanePosition, externalOutputs, outputsComplete }`. `Prefer: wait=N` long-polls while the entry is open; open receipts carry `Retry-After`.
+- The receipt id (`rcpt_` + 32 hex chars) is the capability. It is 128 bits of `HMAC-SHA256(scope secret, LP("autoorg.inbox_receipt.v1", scope, envelopeId))`, so it is unguessable yet stable: a duplicate submission gets the same receipt. Only its SHA-256 is stored. The scope secret is random and kept by the inbox store.
+- With `ingress_hmac_secret` set the GET must also be signed like an ingress request, over `(GET, path, sender, correlationId, idempotencyKey, timestamp)` with an empty body, or carry the read credential (`admin_api_key` or a JWT). Unknown or expired receipts return `404`.
+- `externalOutputs` come from a durable output log fed by the awaited `DeliverExternalOutput` hook, so they are complete across rendezvous pods. They are correlation-scoped (every output with the entry's `correlationId` emitted since admission); use a unique `correlationId` per request for exact results. `outputsComplete` is `false` when a sweep completed the entry after a crash (entries stuck in `handed_off` longer than `max(5 min, 10 × lease_sec)`).
+
+**Admin endpoints** (admin credential; admin port only): `GET /v1/inbox?status=&cursor=&limit=`, `GET /v1/inbox/stats` (depth, oldest age, dead and handed-off counts, deepest lanes, live lane count, dispatcher state), `POST /v1/inbox/{envelopeId}/requeue` (dead only; a lane-blocking head retries in place, others re-join the lane tail), `POST /v1/inbox/{envelopeId}/cancel` (queued only), `DELETE /v1/inbox/{envelopeId}` (terminal only; unblocks a `block_lane` lane).
+
+**Configuration** (all optional; validated at startup):
+
+```toml
+[ingress]
+inbox = "on"                     # "off" (default) | "on" | "auto"
+mode = "sync"                    # "sync" | "async"
+sync_wait_sec = 0                # 0 = wait until completed
+max_prefer_wait_sec = 60
+lane_release = "handoff"         # "handoff" | "completed"
+max_lane_depth = 1000            # exact, per lane -> 429
+max_depth = 100000               # per org, soft (Postgres: cached count) -> 503
+dispatch_concurrency = 16        # lane heads in flight per pod
+cascade_concurrency = 64         # post-handoff cascades per pod; claiming pauses while full
+lease_sec = 30                   # renewed every lease_sec / 3
+max_attempts = 8
+retry_backoff_sec = [1, 300]     # [min, max], exponential with full jitter
+on_poison = "skip"               # "skip" | "block_lane"
+dedup_retention_hours = 24       # terminal entries keep deduping for this long
+dead_retention_hours = 168
+require_idempotency_key = false
+accept_while_paused = false      # API mode (not yet supported)
+
+[ingress.targets.SomeTarget]     # optional per-target override
+max_concurrency = 4              # claims skip this target while 4 of its entries run on this pod
+```
+
+`lane_concurrency` is reserved; values above `1` are rejected. The standalone `OrgHttpIngressHost` takes the same binding (`inboxBinding:`) and an optional store; without one it uses a bounded in-memory inbox. It answers `202` with `Location: /inbox/{receiptId}` unless the client sends `Prefer: wait=N`, and serves `GET /inbox/{receiptId}`.
+
+**Rendezvous.** Any pod dispatches any lane; actor turns are forwarded to the key's owner as before. Forwarded deliveries that only need the owner's commit (`receiverCommitOnly`) now return at that commit, report the outcome in `X-AutoOrg-Outcome`, and the owner delivers its own committed batch right away on its cascade pool instead of leaving it to the reaper. An entry is completed only once its cascade really drained, on whichever pod runs it:
+- **`lane_release = "completed"`:** the root and every cascade hop are forwarded with `awaitCascade: true`, so each owner answers only after its own cascade (including hops it forwards on) drained. The lane is held, and the next entry waits, until then.
+- **`lane_release = "handoff"` with a shared (`postgres`) inbox store:** a root owned by another pod is forwarded at receiver commit with `inboxRoot: true`, so the lane is released at the owner's commit. The ingress pod leaves the entry `handed_off`; the owner drains the cascade and then completes the shared entry with `outputsComplete = true`. A sync request keeps waiting for that completion. If the owner crashes, the handed-off sweep completes the entry with `outputsComplete = false`.
+- **`lane_release = "handoff"` with a per-pod store (`in_memory`, `json_dir`):** the owner cannot reach the ingress pod's entries, so a forwarded root is awaited like `"completed"` (the lane is held until the owner's cascade drained).
+- A local root's cascade is delivered with `awaitCascade: true` too, so hops forwarded to other pods finish before the entry completes.
+
+Awaited forwards are bounded by `cluster_forward_timeout_sec`; set it above your longest cascade when the inbox runs on a rendezvous cluster. Outputs emitted on other pods reach a receipt only through a shared store, so use `postgres` for clustered inboxes.
 
 ### Request & response examples
 
@@ -510,6 +586,8 @@ curl -sS -X POST http://127.0.0.1:8081/v1/memories/FaqLessons/curate \
 | `POST /v1/approvals/{id}/decide` | Public (`:8080`) and Admin | `signatureHex` HMAC when `approval_hmac_secret` is set. Otherwise a verified OIDC/JWT (`roles` claim, or `preferred_username`/`upn`/`email` matching `approval_role.<Role>`) when an issuer or `jwt_hmac_secret` is set. When neither is set, `admin_api_key` (`Authorization: Bearer`, `X-AutoOrg-Api-Key`, or the `aorg_admin_session` cookie). With none of those configured, accepted only when every listener is bound to `127.0.0.1`, `::1`, or `localhost`. A bind of `0.0.0.0`, `::`, or any other address returns 401 naming `admin_api_key`, `approval_hmac_secret`, an OIDC/JWT issuer, or a localhost bind. The same handler serves both ports |
 | `POST /v1/approvals/callback` | Public (`:8080`) and Admin | Approval HMAC signature over the decision body. Used by `--approvals webhook` |
 | `POST /internal/deliver` | Admin (`:8081`) only | Mounted only with `--cluster rendezvous`; constant-time `X-AutoOrg-Cluster-Secret` (`--cluster-secret` / `AORG_CLUSTER_SECRET`, decoupled from `ingress_hmac_secret`). The server refuses to start rendezvous mode without the secret unless it is bound to loopback. Peers that hold the secret are trusted to forward envelopes from any sender, including actor-to-actor messages and `ApprovalGranted` |
+| `GET /v1/inbox/{receiptId}` | Public (`:8080`) and Admin; only `GET` and only `rcpt_…` ids are public | The receipt id is the capability. With `ingress_hmac_secret`, also a signed GET (empty body) or the read credential |
+| `GET /v1/inbox`, `GET /v1/inbox/stats`, `POST /v1/inbox/{id}/requeue`, `POST /v1/inbox/{id}/cancel`, `DELETE /v1/inbox/{id}` | Admin (`:8081`) only | Admin credential (`admin_api_key` or a JWT with `admin_role`); with neither configured, loopback binds only |
 | `GET /openapi.json`, `GET /docs`, `GET /v1/orgs/{orgId}/openapi.json`, `GET /v1/orgs/{orgId}/docs`, `GET /v1/state*`, `GET /v1/memories/*`, `GET /v1/flights`, `GET /v1/approvals/pending`, `GET /ring`, `GET /ui`, `/ui/login`, `/api/bootstrap`, `/api/stream` | Admin (`:8081`) when `--admin-port` is set; otherwise the public port (401, not 404) | `admin_api_key` (`Authorization: Bearer <key>`, `X-AutoOrg-Api-Key`, or the cookie from `POST /ui/login`) **or** verified OIDC/JWT Bearer token |
 | `POST /api/approvals/{requestId}/resolve` | Admin (`:8081`) when `--admin-port` is set; otherwise the public port | Visualizer decision for in-process `interactive` gates. Requires the admin write credential below, then the same credential rule as `decide`. Deferred inbox gates are completed with `POST /v1/approvals/{id}/decide` |
 | `POST /v1/memories/{name}/curate`, `/api/dispatch`, `/api/memory/{name}/curate`, `/api/approvals/mode` | Admin (`:8081`) only | Admin write credential: `admin_api_key` (`Authorization: Bearer`, `X-AutoOrg-Api-Key`, or the `aorg_admin_session` cookie) **or** a verified JWT whose `roles`/`role` claim contains `admin_role` (default `aorg-admin`). The ingress HMAC is not accepted. With no admin key and no JWT issuer, writes are accepted only when every listener is bound to loopback. `/api/dispatch` applies the same anti-spoofing as ingress (`403` for internal roles/actors/agents, `__timer__`/`__reminder__`, and `ApprovalGranted`) |
@@ -519,7 +597,7 @@ All visualizer `POST /api/*` endpoints also require `Content-Type: application/j
 ### Split public and internal/admin ports (`--admin-port`)
 
 Pass `--admin-port 8081` (or `AORG_ADMIN_PORT=8081`) in production so Kestrel listens on two ports:
-- **`:8080` (public data plane):** accepts only `/healthz`, `/v1/ingress/{target}/{msgType}`, `/ingress/{target}/{msgType}`, `/v1/approvals/{id}/decide`, `/v1/approvals/callback`, and the `/v1/orgs/{orgId}/` forms of ingress, decide, and callback. Every other path returns `404 Not Found` on `:8080` **only when `--admin-port` is set**. The check is deny-by-default and runs on the normalized path (case-insensitive, empty `//` segments and a trailing `/` ignored), so `/v1/flights/` or `//ring` are refused like `/v1/flights` and `/ring`. Without `--admin-port`, those routes stay on `:8080` and return 401 until the caller sends the admin key. A browser `Accept: text/html` request to `/` or `/ui` is redirected to `/ui/login`. `POST /ui/login` checks the admin API key and sets `aorg_admin_session`, an HttpOnly, SameSite=Lax cookie for 12 hours. The cookie is not marked Secure, because the Launch Stack ALB is HTTP. Clients that do not send `text/html` still receive 401 JSON. `GET /v1/state` is the actors of the replica that handled the request when the process is not in a cluster.
+- **`:8080` (public data plane):** accepts only `/healthz`, `/v1/ingress/{target}/{msgType}`, `/ingress/{target}/{msgType}`, `GET /v1/inbox/rcpt_…` (receipt reads), `/v1/approvals/{id}/decide`, `/v1/approvals/callback`, and the `/v1/orgs/{orgId}/` forms of ingress, decide, and callback. Every other path returns `404 Not Found` on `:8080` **only when `--admin-port` is set**. The check is deny-by-default and runs on the normalized path (case-insensitive, empty `//` segments and a trailing `/` ignored), so `/v1/flights/` or `//ring` are refused like `/v1/flights` and `/ring`. Without `--admin-port`, those routes stay on `:8080` and return 401 until the caller sends the admin key. A browser `Accept: text/html` request to `/` or `/ui` is redirected to `/ui/login`. `POST /ui/login` checks the admin API key and sets `aorg_admin_session`, an HttpOnly, SameSite=Lax cookie for 12 hours. The cookie is not marked Secure, because the Launch Stack ALB is HTTP. Clients that do not send `text/html` still receive 401 JSON. `GET /v1/state` is the actors of the replica that handled the request when the process is not in a cluster.
 - **`:8081` (private admin/cluster plane):** serves peer-to-peer Rendezvous forwarding (`OrgClusterRouter` automatically targets `AdminPort` when set), state/memory inspection, curation, and the optional Visualizer UI. Point your external LoadBalancer/Ingress only at `:8080`, and point your headless peer Service (`myorg-headless`) at `:8081`.
 
 ### Kubernetes `NetworkPolicy` and TLS termination

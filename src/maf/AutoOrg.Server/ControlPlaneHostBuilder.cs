@@ -71,6 +71,8 @@ public static class ControlPlaneHostBuilder
         string? baseBindingsDir = !string.IsNullOrWhiteSpace(options.BindingsPath)
             ? Path.GetDirectoryName(Path.GetFullPath(options.BindingsPath))
             : Directory.GetCurrentDirectory();
+        if (baseBindings?.Ingress?.InboxEnabled == true)
+            throw new NotSupportedException("[ingress] inbox is not supported yet with --mode api. Set [ingress] inbox = \"off\" in the server bindings.");
 
         var serverSecurity = new ServerSecurityPolicy(baseBindings?.Server);
         serverSecurity.UseListenerBind(options.BindHost);

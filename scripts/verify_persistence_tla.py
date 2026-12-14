@@ -46,6 +46,17 @@ MODELS = {
         "fresh_identity": "NoDuplicatePromotion",
         "shared_namespace": "StoreIsolation",
     },
+    "IngressInbox": {
+        "ack_before_persist": "AckImpliesPersisted",
+        "no_admission_dedup": "AdmissionIdempotent",
+        "delete_on_claim": "NoAcceptedLost",
+        "release_before_commit": "AckRequiresDurableReceiver",
+        "claim_non_head": "LaneFifo",
+        "no_fencing": "FencedTransitions",
+        "fresh_id_on_retry": "NoDoubleApply",
+        "reset_seq_on_recreate": "SeqUnique",
+        "delete_nonempty_lane": "OpenEntriesHaveLane",
+    },
 }
 EXISTING = (
     "TwoPhaseOutbox", "StashAndApprovalGate", "ClusterOutboxProtocol",

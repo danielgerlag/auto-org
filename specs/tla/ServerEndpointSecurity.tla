@@ -8,6 +8,9 @@
 \*   - Constant-time `X-AutoOrg-Cluster-Secret` authentication on `/internal/deliver`
 \*   - Bearer `admin_api_key` / OIDC JWT authentication on read/admin/UI endpoints
 \*   - Role-bound JWT / HMAC authorization on human approval decisions
+\*   - Durable inbox receipts: `GET /v1/inbox/{receiptId}` is the only public inbox path; the random receipt id is the
+\*     capability and, with `ingress_hmac_secret`, the GET must also be signed (or carry the read credential). The admin
+\*     inbox endpoints (list, stats, requeue, cancel, delete) are admin-port only (`IsPublicDataPlanePath(method, path)`).
 EXTENDS Integers, FiniteSets
 
 CONSTANTS
@@ -16,7 +19,10 @@ CONSTANTS
   MaxSkew     \* Replay window bound, e.g. 1
 
 Ports == {"PUBLIC", "ADMIN"}
-AdminPaths == {"/internal/deliver", "/v1/state", "/v1/memories/curate", "/ui"}
+AdminPaths == {"/internal/deliver", "/v1/state", "/v1/memories/curate", "/ui",
+               "GET /v1/inbox", "GET /v1/inbox/stats", "POST /v1/inbox/{id}/requeue",
+               "POST /v1/inbox/{id}/cancel", "DELETE /v1/inbox/{id}"}
+ReceiptPath == "GET /v1/inbox/{receiptId}"
 ValidRoles == {"FinanceLead"}
 BadRoles == {"Intern", "Anonymous"}
 
@@ -29,10 +35,12 @@ VARIABLES
   approvalResolvedBy, \* "NONE" | "FinanceLead" | "ATTACKER"
   adminExposedPublic, \* Safety latch: TRUE if any admin/internal endpoint ever succeeded on PUBLIC port
   unauthSucceeded,    \* Safety latch: TRUE if any unauthenticated/forged/tampered call ever succeeded
-  expiredAccepted     \* Safety latch: TRUE if any expired timestamped ingress ever succeeded
+  expiredAccepted,    \* Safety latch: TRUE if any expired timestamped ingress ever succeeded
+  receiptRead,        \* TRUE once the legitimate client read its own receipt on the PUBLIC port
+  receiptExposed      \* Safety latch: TRUE if a receipt was read without the capability or without a signature
 
 vars == <<now, captured, processedEnvs, appliedCount, approvalPending,
-          approvalResolvedBy, adminExposedPublic, unauthSucceeded, expiredAccepted>>
+          approvalResolvedBy, adminExposedPublic, unauthSucceeded, expiredAccepted, receiptRead, receiptExposed>>
 
 Init ==
   /\ now = 0
@@ -44,10 +52,18 @@ Init ==
   /\ adminExposedPublic = FALSE
   /\ unauthSucceeded = FALSE
   /\ expiredAccepted = FALSE
+  /\ receiptRead = FALSE
+  /\ receiptExposed = FALSE
 
 \* Helper: `ServerSecurityPolicy` port-isolation check (admin/internal paths 404 on PUBLIC port!)
 PortAllows(port, path) ==
   ~(port = "PUBLIC" /\ path \in AdminPaths)
+
+\* Helper: receipt read authorization with `ingress_hmac_secret` set: the capability AND (a signature OR the read credential).
+ReceiptReadAllowed(hasCapability, signedOrReadCredential) ==
+  /\ PortAllows("PUBLIC", ReceiptPath)
+  /\ hasCapability
+  /\ signedOrReadCredential
 
 \* Helper: timestamped ingress HMAC verification (`VerifyIngressSignature` skew check)
 ValidTimestampedIngress(msg) ==
@@ -69,14 +85,14 @@ LegitIngressSubmit(e) ==
           /\ appliedCount' = appliedCount + 1
         ELSE
           /\ UNCHANGED <<processedEnvs, appliedCount>>
-  /\ UNCHANGED <<now, approvalPending, approvalResolvedBy, adminExposedPublic, unauthSucceeded, expiredAccepted>>
+  /\ UNCHANGED <<now, approvalPending, approvalResolvedBy, adminExposedPublic, unauthSucceeded, expiredAccepted, receiptRead, receiptExposed>>
 
 \* Legitimate FinanceLead (with valid Entra JWT or SignedApprovalVerifier HMAC) resolves approval
 LegitApprove ==
   /\ approvalPending
   /\ approvalPending' = FALSE
   /\ approvalResolvedBy' = "FinanceLead"
-  /\ UNCHANGED <<now, captured, processedEnvs, appliedCount, adminExposedPublic, unauthSucceeded, expiredAccepted>>
+  /\ UNCHANGED <<now, captured, processedEnvs, appliedCount, adminExposedPublic, unauthSucceeded, expiredAccepted, receiptRead, receiptExposed>>
 
 \* Legitimate peer pod forwards to `/internal/deliver` on ADMIN port with valid cluster secret
 LegitPeerDeliver(e) ==
@@ -87,14 +103,14 @@ LegitPeerDeliver(e) ==
        /\ appliedCount' = appliedCount + 1
      ELSE
        /\ UNCHANGED <<processedEnvs, appliedCount>>
-  /\ UNCHANGED <<now, captured, approvalPending, approvalResolvedBy, adminExposedPublic, unauthSucceeded, expiredAccepted>>
+  /\ UNCHANGED <<now, captured, approvalPending, approvalResolvedBy, adminExposedPublic, unauthSucceeded, expiredAccepted, receiptRead, receiptExposed>>
 
 \* Logical clock advances (allowing captured signed messages to age past MaxSkew)
 AdvanceClock ==
   /\ now < MaxTime
   /\ now' = now + 1
   /\ UNCHANGED <<captured, processedEnvs, appliedCount, approvalPending,
-                 approvalResolvedBy, adminExposedPublic, unauthSucceeded, expiredAccepted>>
+                 approvalResolvedBy, adminExposedPublic, unauthSucceeded, expiredAccepted, receiptRead, receiptExposed>>
 
 \* ==================== ADVERSARIAL ATTACKER ACTIONS ====================
 
@@ -106,7 +122,7 @@ AttackerProbeAdminOnPublic(path) ==
      ELSE
        /\ UNCHANGED adminExposedPublic
   /\ UNCHANGED <<now, captured, processedEnvs, appliedCount, approvalPending,
-                 approvalResolvedBy, unauthSucceeded, expiredAccepted>>
+                 approvalResolvedBy, unauthSucceeded, expiredAccepted, receiptRead, receiptExposed>>
 
 \* Attacker sends tampered / unsigned ingress or `/internal/deliver` without valid secret -> MUST return 401!
 AttackerSendTamperedOrUnauth(e) ==
@@ -118,7 +134,7 @@ AttackerSendTamperedOrUnauth(e) ==
      ELSE
        /\ UNCHANGED <<unauthSucceeded, appliedCount>>
   /\ UNCHANGED <<now, captured, processedEnvs, approvalPending,
-                 approvalResolvedBy, adminExposedPublic, expiredAccepted>>
+                 approvalResolvedBy, adminExposedPublic, expiredAccepted, receiptRead, receiptExposed>>
 
 \* Attacker replays ANY previously captured signed ingress request (either in-window or expired!):
 \*   - Past MaxSkew: VerifyIngressSignature MUST reject with 401 (expiredAccepted stays FALSE!)
@@ -136,7 +152,7 @@ AttackerReplayCaptured(msg) ==
      ELSE
        \* Rejected with 401!
        /\ UNCHANGED <<processedEnvs, appliedCount, expiredAccepted>>
-  /\ UNCHANGED <<now, captured, approvalPending, approvalResolvedBy, adminExposedPublic, unauthSucceeded>>
+  /\ UNCHANGED <<now, captured, approvalPending, approvalResolvedBy, adminExposedPublic, unauthSucceeded, receiptRead, receiptExposed>>
 
 \* Attacker attempts to resolve approval gate with wrong JWT role or bad HMAC -> MUST return 403/401!
 AttackerUnauthorizedApproval(role) ==
@@ -148,7 +164,26 @@ AttackerUnauthorizedApproval(role) ==
        /\ unauthSucceeded' = TRUE
      ELSE
        /\ UNCHANGED <<approvalPending, approvalResolvedBy, unauthSucceeded>>
-  /\ UNCHANGED <<now, captured, processedEnvs, appliedCount, adminExposedPublic, expiredAccepted>>
+  /\ UNCHANGED <<now, captured, processedEnvs, appliedCount, adminExposedPublic, expiredAccepted, receiptRead, receiptExposed>>
+
+\* The client that submitted an envelope reads its receipt on the PUBLIC port with the capability and a signed GET.
+LegitReadReceipt ==
+  /\ processedEnvs # {}
+  /\ ~receiptRead
+  /\ ReceiptReadAllowed(TRUE, TRUE)
+  /\ receiptRead' = TRUE
+  /\ UNCHANGED <<now, captured, processedEnvs, appliedCount, approvalPending, approvalResolvedBy,
+                 adminExposedPublic, unauthSucceeded, expiredAccepted, receiptExposed>>
+
+\* Attacker reads `GET /v1/inbox/{receiptId}` on the PUBLIC port: a guessed receipt id (no capability), or a leaked
+\* receipt id without a signature or read credential -> MUST return 404 / 401.
+AttackerReadReceipt(hasCapability, signedOrReadCredential) ==
+  /\ ~(hasCapability /\ signedOrReadCredential)
+  /\ IF ReceiptReadAllowed(hasCapability, signedOrReadCredential)
+       THEN receiptExposed' = TRUE
+       ELSE UNCHANGED receiptExposed
+  /\ UNCHANGED <<now, captured, processedEnvs, appliedCount, approvalPending, approvalResolvedBy,
+                 adminExposedPublic, unauthSucceeded, expiredAccepted, receiptRead>>
 
 Next ==
   \/ \E e \in Envelopes : LegitIngressSubmit(e)
@@ -159,6 +194,8 @@ Next ==
   \/ \E e \in Envelopes : AttackerSendTamperedOrUnauth(e)
   \/ \E m \in captured : AttackerReplayCaptured(m)
   \/ \E r \in BadRoles : AttackerUnauthorizedApproval(r)
+  \/ LegitReadReceipt
+  \/ \E cap \in BOOLEAN, signed \in BOOLEAN : AttackerReadReceipt(cap, signed)
 
 Fairness ==
   /\ \A e \in Envelopes : WF_vars(LegitIngressSubmit(e))
@@ -186,6 +223,12 @@ NoDoubleApplyUnderReplay ==
 
 NoUnauthorizedApproval ==
   approvalResolvedBy /= "ATTACKER"
+
+\* A receipt is only readable with its capability and (with an ingress secret) a signature or the read credential.
+NoReceiptReadWithoutCapability == ~receiptExposed
+
+\* The public receipt route is not an admin path, so legitimate clients can poll it on the data-plane port.
+ReceiptReadableOnPublicPort == PortAllows("PUBLIC", ReceiptPath)
 
 \* ==================== TEMPORAL LIVENESS ====================
 

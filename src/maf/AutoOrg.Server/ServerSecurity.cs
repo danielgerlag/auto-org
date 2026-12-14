@@ -25,6 +25,7 @@ public sealed class ServerSecurityPolicy
 
     public bool JwtEnabled => _jwtEnabled;
     public bool HasAdminApiKey => _adminApiKey is not null;
+    public bool HasIngressSecret => _ingressSecret is not null;
     public bool ReadAuthRequired => !string.IsNullOrWhiteSpace(_adminApiKey) || _jwtEnabled;
     public bool IngressAuthRequired => !string.IsNullOrWhiteSpace(_ingressSecret);
 
@@ -90,7 +91,7 @@ public sealed class ServerSecurityPolicy
             // Enforce strict Kestrel port isolation: admin/internal endpoints are unreachable on the public data-plane port
             app.Use(async (ctx, next) =>
             {
-                if (ctx.Connection.LocalPort == options.Port && IsAdminOrInternalPath(ctx.Request.Path))
+                if (ctx.Connection.LocalPort == options.Port && IsAdminOrInternalPath(ctx.Request.Method, ctx.Request.Path))
                 {
                     ctx.Response.StatusCode = 404;
                     await ctx.Response.WriteAsJsonAsync(new { ok = false, error = "Not found on public port." });
@@ -139,11 +140,17 @@ public sealed class ServerSecurityPolicy
     /// Deny-by-default classification for the public data-plane port when <c>--admin-port</c> is set.
     /// Only the public routes below are reachable there; every other path is admin-only. The path is
     /// normalized first (empty segments from <c>//</c> and a trailing <c>/</c> are dropped, case-insensitive)
-    /// so <c>/v1/flights/</c> or <c>//ring</c> cannot slip past the check.
+    /// so <c>/v1/flights/</c> or <c>//ring</c> cannot slip past the check. Receipt reads
+    /// (<c>GET /v1/inbox/rcpt_…</c>) are public only for <c>GET</c>; the admin inbox endpoints (<c>GET /v1/inbox</c>,
+    /// <c>/v1/inbox/stats</c>, requeue, cancel, delete) never are. Without a method, receipt paths are not public.
     /// </summary>
     public static bool IsAdminOrInternalPath(PathString path) => !IsPublicDataPlanePath(path);
 
-    public static bool IsPublicDataPlanePath(PathString path)
+    public static bool IsAdminOrInternalPath(string? method, PathString path) => !IsPublicDataPlanePath(method, path);
+
+    public static bool IsPublicDataPlanePath(PathString path) => IsPublicDataPlanePath(null, path);
+
+    public static bool IsPublicDataPlanePath(string? method, PathString path)
     {
         var segs = (path.Value ?? "").Split('/', StringSplitOptions.RemoveEmptyEntries);
         bool Is(int i, string value) => segs[i].Equals(value, StringComparison.OrdinalIgnoreCase);
@@ -154,8 +161,10 @@ public sealed class ServerSecurityPolicy
                 // GET /healthz
                 return Is(0, "healthz");
             case 3:
-                // POST /ingress/{target}/{msgType}, POST /v1/approvals/callback
-                return Is(0, "ingress") || (Is(0, "v1") && Is(1, "approvals") && Is(2, "callback"));
+                // POST /ingress/{target}/{msgType}, POST /v1/approvals/callback, GET /v1/inbox/{receiptId}
+                return Is(0, "ingress") || (Is(0, "v1") && Is(1, "approvals") && Is(2, "callback"))
+                    || (HttpMethods.IsGet(method ?? "") && Is(0, "v1") && Is(1, "inbox")
+                        && segs[2].StartsWith(IngressInbox.ReceiptPrefix, StringComparison.Ordinal));
             case 4:
                 // POST /v1/ingress/{target}/{msgType}, POST /v1/approvals/{requestId}/decide
                 return Is(0, "v1") && (Is(1, "ingress") || (Is(1, "approvals") && Is(3, "decide")));

@@ -19,3 +19,6 @@ docs/.vitepress/cache/
 .azure-env.local
 
 
+
+# TLC model-checker state directories
+specs/tla/states/
