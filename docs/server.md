@@ -88,7 +88,7 @@ aorg-server \
 ```
 
 - `--bundle` defaults to `--proof-policy strict-formal`, rejecting unverified or dev-only bundles at boot (pass `--proof-policy dev` only for staging/dev bundles).
-- All CLI options also accept environment variables (`AORG_MODE`, `AORG_SPEC`, `AORG_BUNDLE`, `AORG_BINDINGS`, `AORG_PROOF_POLICY`, `AORG_CLUSTER`, `AORG_CLUSTER_SECRET`, `AORG_HOST`, `AORG_PORT`, `AORG_ADMIN_PORT`, `AORG_UI`, `AORG_WATCH`, `AORG_MOCK_TOOLS`, `AORG_APPROVALS`, `AORG_ORLEANS_LOCALHOST`, `AORG_SSE_HEARTBEAT_SEC`, `AORG_HEALTHCHECK_URL`, `POD_IP`, `POD_NAME`, `CLUSTER_HEADLESS_HOST`, `ECS_CONTAINER_METADATA_URI_V4`, `ORLEANS_PROVIDER`, `ORLEANS_STORAGE_CONN`, `ORLEANS_TABLE_URI`).
+- All CLI options also accept environment variables (`AORG_MODE`, `AORG_SPEC`, `AORG_BUNDLE`, `AORG_BINDINGS`, `AORG_PROOF_POLICY`, `AORG_CLUSTER`, `AORG_CLUSTER_SECRET`, `AORG_HOST`, `AORG_PORT`, `AORG_ADMIN_PORT`, `AORG_UI`, `AORG_WATCH`, `AORG_MOCK_TOOLS`, `AORG_APPROVALS`, `AORG_ORLEANS_LOCALHOST`, `AORG_SSE_HEARTBEAT_SEC`, `AORG_HEALTHCHECK_URL`, `POD_IP`, `POD_NAME`, `CLUSTER_HEADLESS_HOST`, `ECS_CONTAINER_METADATA_URI_V4`, `ORLEANS_PROVIDER`, `ORLEANS_STORAGE_CONN`, `ORLEANS_TABLE_URI`, `ORLEANS_SILO_PORT`, `ORLEANS_GATEWAY_PORT`).
 - Startup logs the advertised cluster address and where it came from: `--pod-ip`, then `POD_IP`, then the ECS container metadata endpoint `ECS_CONTAINER_METADATA_URI_V4` (`Networks[0].IPv4Addresses[0]`), then the first routable IPv4 on the host. The last resort is `127.0.0.1`. Set `--pod-ip` or `POD_IP` when the automatic choice is not the address peers should dial.
 
 ### Minimal container image
@@ -209,6 +209,10 @@ Select one backend for membership, grain state, and durable reminders with
 `--orleans-provider azure|postgres|redis|memory` or `ORLEANS_PROVIDER`.
 Set `ORLEANS_STORAGE_CONN` to that provider's connection string.
 Azure also supports `ORLEANS_TABLE_URI` with `DefaultAzureCredential`.
+
+Silos listen on port 11111 for silo-to-silo traffic and 30000 for the gateway. Change them with
+`--orleans-silo-port` and `--orleans-gateway-port` (or `ORLEANS_SILO_PORT` and `ORLEANS_GATEWAY_PORT`).
+Every silo in a cluster must use the same ports.
 
 ```bash
 ORLEANS_STORAGE_CONN='Host=localhost;Port=5432;Database=orleans;Username=aorg;Password=...' \
@@ -341,7 +345,7 @@ spec:
             timeoutSeconds: 5
 ```
 
-See [Deploying to Azure](/deploy-azure) for AKS setup, Entra ID RBAC, and `ClusterMembershipOptions`, and [Deploying to AWS](/deploy-aws) for ECS Fargate, RDS PostgreSQL, and the single-EC2 quick start, and [Deploying to Google Cloud](/deploy-gcp) for Cloud Run, Cloud SQL, and an Orleans silo mesh on Compute Engine.
+See [Deploying to Azure](/deploy-azure) for AKS setup, Entra ID RBAC, and `ClusterMembershipOptions`, [Deploying to AWS](/deploy-aws) for ECS Fargate, RDS PostgreSQL, and the single-EC2 quick start, [Deploying to Google Cloud](/deploy-gcp) for Cloud Run, Cloud SQL, and an Orleans silo mesh on Compute Engine, and [Deploying to Kubernetes](/deploy-kubernetes) for the Helm chart and `aorg deploy kubernetes` on any cluster.
 
 ---
 

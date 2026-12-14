@@ -1,0 +1,9 @@
+replicaCount: 3
+state:
+  store: memory
+cluster:
+  mode: orleans
+  orleans:
+    provider: redis
+redis:
+  bundled: true
