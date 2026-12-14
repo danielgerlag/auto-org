@@ -1,0 +1,151 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Small EKS cluster for aorg-server: a VPC with two public subnets, an EKS control plane,
+  and one managed node group. Creates billable resources (the EKS control plane is billed hourly).
+
+Parameters:
+  NodeInstanceType:
+    Type: String
+    Default: t3.medium
+    Description: Instance type of the managed node group.
+  NodeCount:
+    Type: Number
+    Default: 2
+    MinValue: 1
+    MaxValue: 10
+    Description: Number of nodes.
+  KubernetesVersion:
+    Type: String
+    Default: ''
+    Description: EKS Kubernetes version. Empty uses the EKS default.
+  ProjectTag:
+    Type: String
+    Default: auto-org
+    Description: Value of the project tag on stack resources.
+
+Conditions:
+  HasVersion: !Not [!Equals [!Ref KubernetesVersion, '']]
+
+Resources:
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.50.0.0/16
+      EnableDnsHostnames: true
+      EnableDnsSupport: true
+      Tags:
+        - { Key: Name, Value: !Ref AWS::StackName }
+        - { Key: project, Value: !Ref ProjectTag }
+  Igw:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - { Key: project, Value: !Ref ProjectTag }
+  IgwAttach:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref Vpc
+      InternetGatewayId: !Ref Igw
+  SubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.50.0.0/20
+      AvailabilityZone: !Select [0, !GetAZs '']
+      MapPublicIpOnLaunch: true
+      Tags:
+        - { Key: kubernetes.io/role/elb, Value: '1' }
+        - { Key: project, Value: !Ref ProjectTag }
+  SubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.50.16.0/20
+      AvailabilityZone: !Select [1, !GetAZs '']
+      MapPublicIpOnLaunch: true
+      Tags:
+        - { Key: kubernetes.io/role/elb, Value: '1' }
+        - { Key: project, Value: !Ref ProjectTag }
+  Rt:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags:
+        - { Key: project, Value: !Ref ProjectTag }
+  DefaultRoute:
+    Type: AWS::EC2::Route
+    DependsOn: IgwAttach
+    Properties:
+      RouteTableId: !Ref Rt
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref Igw
+  RtA:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: { SubnetId: !Ref SubnetA, RouteTableId: !Ref Rt }
+  RtB:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: { SubnetId: !Ref SubnetB, RouteTableId: !Ref Rt }
+  ClusterRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: eks.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonEKSClusterPolicy
+      Tags:
+        - { Key: project, Value: !Ref ProjectTag }
+  NodeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ec2.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonEKSWorkerNodePolicy
+        - arn:aws:iam::aws:policy/AmazonEKS_CNI_Policy
+        - arn:aws:iam::aws:policy/AmazonEC2ContainerRegistryReadOnly
+      Tags:
+        - { Key: project, Value: !Ref ProjectTag }
+  Cluster:
+    Type: AWS::EKS::Cluster
+    Properties:
+      Name: !Ref AWS::StackName
+      Version: !If [HasVersion, !Ref KubernetesVersion, !Ref AWS::NoValue]
+      RoleArn: !GetAtt ClusterRole.Arn
+      AccessConfig:
+        AuthenticationMode: API
+        BootstrapClusterCreatorAdminPermissions: true
+      ResourcesVpcConfig:
+        SubnetIds: [!Ref SubnetA, !Ref SubnetB]
+        EndpointPublicAccess: true
+        EndpointPrivateAccess: true
+      Tags:
+        - { Key: project, Value: !Ref ProjectTag }
+  Nodes:
+    Type: AWS::EKS::Nodegroup
+    DependsOn: DefaultRoute
+    Properties:
+      ClusterName: !Ref Cluster
+      NodeRole: !GetAtt NodeRole.Arn
+      Subnets: [!Ref SubnetA, !Ref SubnetB]
+      AmiType: AL2023_x86_64_STANDARD
+      InstanceTypes: [!Ref NodeInstanceType]
+      ScalingConfig:
+        MinSize: !Ref NodeCount
+        DesiredSize: !Ref NodeCount
+        MaxSize: !Ref NodeCount
+      Tags:
+        project: !Ref ProjectTag
+
+Outputs:
+  ClusterName:
+    Value: !Ref Cluster
+  NodeRoleArn:
+    Value: !GetAtt NodeRole.Arn
