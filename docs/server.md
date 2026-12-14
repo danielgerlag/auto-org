@@ -85,7 +85,8 @@ aorg-server \
 ```
 
 - `--bundle` defaults to `--proof-policy strict-formal`, rejecting unverified or dev-only bundles at boot (pass `--proof-policy dev` only for staging/dev bundles).
-- All CLI options also accept environment variables (`AORG_MODE`, `AORG_SPEC`, `AORG_BUNDLE`, `AORG_BINDINGS`, `AORG_PROOF_POLICY`, `AORG_CLUSTER`, `AORG_CLUSTER_SECRET`, `AORG_HOST`, `AORG_PORT`, `AORG_ADMIN_PORT`, `AORG_UI`, `AORG_WATCH`, `AORG_MOCK_TOOLS`, `AORG_APPROVALS`, `AORG_ORLEANS_LOCALHOST`, `POD_IP`, `POD_NAME`, `CLUSTER_HEADLESS_HOST`, `ORLEANS_STORAGE_CONN`, `ORLEANS_TABLE_URI`).
+- All CLI options also accept environment variables (`AORG_MODE`, `AORG_SPEC`, `AORG_BUNDLE`, `AORG_BINDINGS`, `AORG_PROOF_POLICY`, `AORG_CLUSTER`, `AORG_CLUSTER_SECRET`, `AORG_HOST`, `AORG_PORT`, `AORG_ADMIN_PORT`, `AORG_UI`, `AORG_WATCH`, `AORG_MOCK_TOOLS`, `AORG_APPROVALS`, `AORG_ORLEANS_LOCALHOST`, `AORG_SSE_HEARTBEAT_SEC`, `AORG_HEALTHCHECK_URL`, `POD_IP`, `POD_NAME`, `CLUSTER_HEADLESS_HOST`, `ECS_CONTAINER_METADATA_URI_V4`, `ORLEANS_STORAGE_CONN`, `ORLEANS_TABLE_URI`).
+- Startup logs the advertised cluster address and where it came from: `--pod-ip`, then `POD_IP`, then the ECS container metadata endpoint `ECS_CONTAINER_METADATA_URI_V4` (`Networks[0].IPv4Addresses[0]`), then the first routable IPv4 on the host. The last resort is `127.0.0.1`. Set `--pod-ip` or `POD_IP` when the automatic choice is not the address peers should dial.
 
 ### Minimal container image
 
@@ -94,6 +95,17 @@ Build the multi-stage chiseled Linux image from the repository root:
 ```bash
 docker build -f src/maf/AutoOrg.Server/Dockerfile -t aorg-server:latest .
 ```
+
+The image is chiseled: it has no shell and no `curl`. Container health checks use the server itself:
+
+```bash
+aorg-server --healthcheck          # GET http://127.0.0.1:$AORG_PORT/healthz, exit 0 on 2xx
+dotnet aorg-server.dll --healthcheck --port 8080
+```
+
+The Dockerfile `HEALTHCHECK` runs that command, so Compose uses it unless a service overrides `healthcheck`. Override the URL with `AORG_HEALTHCHECK_URL` when `/healthz` is not on `127.0.0.1:$AORG_PORT`.
+
+`GET /api/stream` writes an SSE comment (`: ping`) every `AORG_SSE_HEARTBEAT_SEC` seconds (default 15, `0` disables, or `--sse-heartbeat-sec`). That keeps idle streams alive through load balancers whose idle timeout is about 60 seconds.
 
 ---
 
@@ -104,11 +116,25 @@ Bind tools, `extern fn`s, storage, ingress security, webhook egress, and human a
 ```toml
 [actors]
 backend = "postgres"
-connection_string = "${POSTGRES_CONN}"
+# Prefer separate fields when the password may contain ';' or '='.
+# NpgsqlConnectionStringBuilder quotes them. A full connection_string still works.
+host = "${PG_HOST}"
+port = 5432
+database = "${PG_DATABASE}"
+username = "${PG_USER}"
+password = "${PG_PASSWORD}"
+# password_file = "/var/run/secrets/db/password"   # re-read for new connections
+# password_refresh_sec = 60
+ssl_mode = "Require"
+trust_server_certificate = true
+# connection_string = "${POSTGRES_CONN}"          # alternative: one Npgsql/libpq string or URI
 
 [memories.OrderLog]
 backend = "postgres_log"
-connection_string = "${POSTGRES_CONN}"
+host = "${PG_HOST}"
+database = "${PG_DATABASE}"
+username = "${PG_USER}"
+password = "${PG_PASSWORD}"
 
 # Declarative HTTP tool (also supports backend = "mcp" and backend = "cli")
 # Sends POST JSON with Idempotency-Key and X-AutoOrg-Correlation-Id headers
@@ -168,7 +194,7 @@ approval_role.FinanceLead = "*@finance.corp"
 | **Rendezvous cluster** | `--cluster rendezvous` | Kubernetes Headless Service DNS (`CLUSTER_HEADLESS_HOST`) + `OrgClusterRouter` (`POST /internal/deliver`) + Postgres `pg_advisory_lock` + 2-second autonomous stale-outbox reaper |
 | **Microsoft Orleans** | `--cluster orleans` | Real Microsoft Orleans 10.4.2 silo mesh (`OrgActorGrain` + `"AutoOrgStore"` Azure Table persistence/clustering/reminders + `DeclarativeOrleansEffectHost`). Pass `--orleans-localhost` for single-node dev/test |
 
-> **Approvals in multi-node clusters:** Use `--approvals deferred` (or `webhook`) when running multiple replicas. In-process `interactive` mode holds an awaiting HTTP call in one pod's memory, whereas `deferred` parks actor state durably in Postgres or Azure Table Storage and lets any pod accept the later `POST /v1/ingress/{ActorName}/ApprovalGranted` and route it to the current owner pod, even after scale-up or scale-down.
+> **Approvals in multi-node clusters:** Use `--approvals deferred` (or `webhook`) when running multiple replicas. In-process `interactive` mode holds an awaiting HTTP call in one pod's memory. `deferred` commits the actor (so fields such as `pending_amount` stay set) and records the gate in the approval inbox. `GET /v1/approvals/pending` lists those gates. `POST /v1/approvals/{requestId}/decide` verifies the signed decision (or a configured JWT) and submits `ApprovalGranted` inside the process, which rendezvous still routes to the owner. `ApprovalGranted` is rejected on `/v1/ingress`. With `[actors] backend = "postgres"` the inbox is the shared `autoorg_pending_approvals` table, so any replica can list and decide. `json_dir` keeps a `pending-approvals.json` file beside the actor state. Other actor backends keep the inbox in the process; use postgres when more than one replica must see the same parked gates.
 
 ### Kubernetes 3-node Appliance Deployment (Rendezvous or Orleans)
 
@@ -242,15 +268,24 @@ spec:
               valueFrom: { fieldRef: { fieldPath: status.podIP } }
             - name: POD_NAME
               valueFrom: { fieldRef: { fieldPath: metadata.name } }
+            - name: AORG_SSE_HEARTBEAT_SEC
+              value: "15"
             - name: POSTGRES_CONN
               valueFrom: { secretKeyRef: { name: myorg-secrets, key: POSTGRES_CONN } }
           readinessProbe:
             httpGet: { path: /healthz, port: 8080 }
             initialDelaySeconds: 3
             periodSeconds: 3
+          # Chiseled image: no shell or curl. Probe from inside the container with the server binary.
+          livenessProbe:
+            exec:
+              command: ["dotnet", "aorg-server.dll", "--healthcheck", "--port", "8080"]
+            initialDelaySeconds: 15
+            periodSeconds: 20
+            timeoutSeconds: 5
 ```
 
-See [Deploying to Azure](/deploy-azure) for full AKS setup, Entra ID RBAC, and `ClusterMembershipOptions` details.
+See [Deploying to Azure](/deploy-azure) for AKS setup, Entra ID RBAC, and `ClusterMembershipOptions`, and [Deploying to AWS](/deploy-aws) for ECS Fargate, RDS PostgreSQL, and the single-EC2 quick start.
 
 ---
 
@@ -269,8 +304,8 @@ Every `aorg-server` instance serves a live, **spec-aware OpenAPI 3.1.0** documen
 | `GET /v1/state` / `GET /v1/state/{actor}/{key}` | Inspect persisted actor state (loads fresh state on distributed stores or Orleans grains) |
 | `GET /v1/memories/{storeName}` | Inspect canonical and quarantined staged entries |
 | `POST /v1/memories/{storeName}/curate` | Promote or discard quarantined staged entries (`{ "action": "promote" \| "discard", "index": 0 }`) |
-| `GET /v1/approvals/pending` | List parked `interactive` or `webhook` approval requests |
-| `POST /v1/approvals/{requestId}/decide` / `POST /v1/approvals/callback` | Approve or reject a parked request (verifies OIDC/JWT role claims or `SignedApprovalVerifier` HMAC) |
+| `GET /v1/approvals/pending` | List parked `interactive`, `webhook`, or `deferred` approval requests |
+| `POST /v1/approvals/{requestId}/decide` / `POST /v1/approvals/callback` | Approve or reject a parked request (verifies OIDC/JWT role claims or `SignedApprovalVerifier` HMAC). `deferred` decide submits `ApprovalGranted` to the actor. |
 | `GET /v1/flights` | Flight log of recent turns, tool calls, and decisions |
 | `GET /ui` | Embedded live SVG Visualizer UI (when `--ui` is enabled) |
 
@@ -338,13 +373,13 @@ curl -sS -X POST http://127.0.0.1:8081/v1/memories/FaqLessons/curate \
 | `POST /v1/ingress/{target}/{msgType}` | Public (`:8080`) | `X-AutoOrg-Signature` HMAC-SHA256 (`ingress_hmac_secret`) + 1 MiB body limit (`413`) + internal principal/timer/`ApprovalGranted` anti-spoofing (`403`). When `ingress_require_timestamp = true` (or `X-AutoOrg-Timestamp` is sent), verifies method, path, sender, `Idempotency-Key`, body, and `ingress_max_skew_sec` (default 300s) against replay |
 | `POST /v1/approvals/{id}/decide`, `POST /v1/approvals/callback` | Public (`:8080`) | Verified **OIDC/Entra JWT** (`roles` claim or `preferred_username`/`upn`/`email` matching `approval_role.<Role>`) **or** `SignedApprovalVerifier` HMAC (`approval_hmac_secret`) |
 | `POST /internal/deliver` | Admin (`:8081`) only | Mounted only with `--cluster rendezvous`; constant-time `X-AutoOrg-Cluster-Secret` (`--cluster-secret` / `AORG_CLUSTER_SECRET`, decoupled from `ingress_hmac_secret`) |
-| `GET /openapi.json`, `GET /docs`, `GET /v1/orgs/{orgId}/openapi.json`, `GET /v1/orgs/{orgId}/docs`, `GET /v1/state*`, `GET /v1/memories/*`, `GET /v1/flights`, `GET /v1/approvals/pending`, `GET /ring`, `GET /ui`, `/api/bootstrap`, `/api/stream` | Admin (`:8081`) only | `admin_api_key` (`Authorization: Bearer <key>` or `X-AutoOrg-Api-Key`) **or** verified OIDC/JWT Bearer token |
+| `GET /openapi.json`, `GET /docs`, `GET /v1/orgs/{orgId}/openapi.json`, `GET /v1/orgs/{orgId}/docs`, `GET /v1/state*`, `GET /v1/memories/*`, `GET /v1/flights`, `GET /v1/approvals/pending`, `GET /ring`, `GET /ui`, `/ui/login`, `/api/bootstrap`, `/api/stream` | Admin (`:8081`) when `--admin-port` is set; otherwise the public port (401, not 404) | `admin_api_key` (`Authorization: Bearer <key>`, `X-AutoOrg-Api-Key`, or the cookie from `POST /ui/login`) **or** verified OIDC/JWT Bearer token |
 | `POST /v1/memories/{name}/curate`, `/api/dispatch`, `/api/memory/{name}/curate`, `/api/approvals/mode` | Admin (`:8081`) only | `X-AutoOrg-Signature` HMAC (`ingress_hmac_secret`) **or** verified OIDC/JWT Bearer token |
 
 ### Split public and internal/admin ports (`--admin-port`)
 
 Pass `--admin-port 8081` (or `AORG_ADMIN_PORT=8081`) in production so Kestrel listens on two ports:
-- **`:8080` (public data plane):** accepts only `/v1/ingress/*`, `/v1/approvals/{id}/decide`, `/v1/approvals/callback`, and `/healthz`. Requests to `/internal/deliver`, `/v1/state*`, `/v1/memories/*`, `/v1/flights`, `/ring`, `/v1/approvals/pending`, `/ui`, or `/api/*` on `:8080` return `404 Not Found`.
+- **`:8080` (public data plane):** accepts `/v1/ingress/*`, `/v1/approvals/{id}/decide`, `/v1/approvals/callback`, and `/healthz`. Requests to `/internal/deliver`, `/v1/state*`, `/v1/memories/*`, `/v1/flights`, `/ring`, `/v1/approvals/pending`, `/ui`, or `/api/*` on `:8080` return `404 Not Found` **only when `--admin-port` is set**. Without `--admin-port`, those routes stay on `:8080` and return 401 until the caller sends the admin key. A browser `Accept: text/html` request to `/` or `/ui` is redirected to `/ui/login`. `POST /ui/login` checks the admin API key and sets `aorg_admin_session`, an HttpOnly, SameSite=Lax cookie for 12 hours. The cookie is not marked Secure, because the Launch Stack ALB is HTTP. Clients that do not send `text/html` still receive 401 JSON. `GET /v1/state` is the actors of the replica that handled the request when the process is not in a cluster.
 - **`:8081` (private admin/cluster plane):** serves peer-to-peer Rendezvous forwarding (`OrgClusterRouter` automatically targets `AdminPort` when set), state/memory inspection, curation, and the optional Visualizer UI. Point your external LoadBalancer/Ingress only at `:8080`, and point your headless peer Service (`myorg-headless`) at `:8081`.
 
 ### Kubernetes `NetworkPolicy` and TLS termination

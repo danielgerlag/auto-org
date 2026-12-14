@@ -2,8 +2,8 @@ using System.Collections.Concurrent;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using AutoOrg.Core;
+using AutoOrg.Persistence.Postgres;
 using AutoOrg.Runtime;
-using AutoOrg.Runtime.Foundry;
 using Npgsql;
 
 namespace AutoOrg.Server;
@@ -243,15 +243,18 @@ public sealed class JsonDirOrgRegistryStore : IOrgRegistryStore
 public sealed class PostgresOrgRegistryStore : IOrgRegistryStore
 {
     private const string NotifyChannel = "autoorg_org_changed";
-    private readonly string _connStr;
+    private readonly PostgresConnectionSource _db;
     private CancellationTokenSource? _listenCts;
 
     public string BackendDescription => "postgres (LISTEN/NOTIFY)";
 
     public PostgresOrgRegistryStore(string connectionString)
+        : this(PostgresConnectionSource.ForConnectionString(connectionString)) { }
+
+    public PostgresOrgRegistryStore(PostgresConnectionSource db)
     {
-        _connStr = connectionString;
-        using var conn = new NpgsqlConnection(_connStr);
+        _db = db;
+        using var conn = _db.CreateConnection();
         conn.Open();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = """
@@ -287,7 +290,7 @@ public sealed class PostgresOrgRegistryStore : IOrgRegistryStore
     public async Task<IReadOnlyList<OrgDeploymentRecord>> ListAsync(CancellationToken ct = default)
     {
         var list = new List<OrgDeploymentRecord>();
-        await using var conn = new NpgsqlConnection(_connStr);
+        await using var conn = _db.CreateConnection();
         await conn.OpenAsync(ct).ConfigureAwait(false);
         await using var cmd = new NpgsqlCommand(
             "SELECT org_id, generation, status, org_name, org_version, contract_sha256, law_sha256, bundle_json, raw_aorg_source, bindings_toml, updated_at, upgrade_policy FROM autoorg_orgs ORDER BY org_id",
@@ -300,7 +303,7 @@ public sealed class PostgresOrgRegistryStore : IOrgRegistryStore
 
     public async Task<OrgDeploymentRecord?> GetAsync(string orgId, CancellationToken ct = default)
     {
-        await using var conn = new NpgsqlConnection(_connStr);
+        await using var conn = _db.CreateConnection();
         await conn.OpenAsync(ct).ConfigureAwait(false);
         await using var cmd = new NpgsqlCommand(
             "SELECT org_id, generation, status, org_name, org_version, contract_sha256, law_sha256, bundle_json, raw_aorg_source, bindings_toml, updated_at, upgrade_policy FROM autoorg_orgs WHERE org_id = @id",
@@ -313,7 +316,7 @@ public sealed class PostgresOrgRegistryStore : IOrgRegistryStore
     public async Task<IReadOnlyList<OrgDeploymentHistoryEntry>> GetHistoryAsync(string orgId, CancellationToken ct = default)
     {
         var list = new List<OrgDeploymentHistoryEntry>();
-        await using var conn = new NpgsqlConnection(_connStr);
+        await using var conn = _db.CreateConnection();
         await conn.OpenAsync(ct).ConfigureAwait(false);
         await using var cmd = new NpgsqlCommand(
             "SELECT generation, org_version, contract_sha256, law_sha256, action, created_at FROM autoorg_org_history WHERE org_id = @id ORDER BY id",
@@ -328,7 +331,7 @@ public sealed class PostgresOrgRegistryStore : IOrgRegistryStore
     public async Task<OrgDeploymentRecord> SaveAsync(OrgDeploymentRecord record, string action, CancellationToken ct = default)
     {
         OrgIdValidator.ThrowIfInvalid(record.OrgId);
-        await using var conn = new NpgsqlConnection(_connStr);
+        await using var conn = _db.CreateConnection();
         await conn.OpenAsync(ct).ConfigureAwait(false);
         await using var tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
 
@@ -392,7 +395,7 @@ public sealed class PostgresOrgRegistryStore : IOrgRegistryStore
     public async Task<bool> DeleteAsync(string orgId, CancellationToken ct = default)
     {
         OrgIdValidator.ThrowIfInvalid(orgId);
-        await using var conn = new NpgsqlConnection(_connStr);
+        await using var conn = _db.CreateConnection();
         await conn.OpenAsync(ct).ConfigureAwait(false);
         await using var tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
 
@@ -449,7 +452,7 @@ public sealed class PostgresOrgRegistryStore : IOrgRegistryStore
             {
                 try
                 {
-                    await using var conn = new NpgsqlConnection(_connStr);
+                    await using var conn = _db.CreateConnection();
                     await conn.OpenAsync(token).ConfigureAwait(false);
                     conn.Notification += (_, e) =>
                     {

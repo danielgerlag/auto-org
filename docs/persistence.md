@@ -98,6 +98,10 @@ backend = "postgres"     # "memory" | "sqlite" | "postgres"
 connection_string = "${POSTGRES_CONN}"
 ```
 
+On .NET, a password that contains `;`, `=`, quotes, or spaces must not be interpolated into `connection_string`. Set `host`, `port`, `database`, `username`, and `password` (or `password_file`) instead. The server builds the Npgsql string with `NpgsqlConnectionStringBuilder`. The same keys work on `[actors]`, `[threads]`, `[memories.*]` postgres backends, and reminder stores. When those keys are omitted and `connection_string` is also omitted, the server fills them from `AORG_PG_HOST`, `AORG_PG_PORT`, `AORG_PG_DATABASE`, `AORG_PG_USER`, `AORG_PG_PASSWORD` (then the `PG_*` names). `ssl_mode` sets Npgsql's `SSL Mode` (`Require` encrypts without verifying the server certificate; `VerifyFull` checks the CA and hostname). `trust_server_certificate = true` with no `ssl_mode` selects `Require`. `trust_server_certificate = false` with no `ssl_mode` selects `VerifyFull`. Npgsql 9 ignores the old `Trust Server Certificate` keyword.
+
+`password_file` (or `AORG_PG_PASSWORD_FILE` / `PG_PASSWORD_FILE`) is re-read for every new physical connection. The file is either the raw password or a JSON object with a `password` string (the RDS / Secrets Manager shape). `password_refresh_sec` (default 60, minimum 1) is how long Npgsql keeps the last password before reading the file again. A rotated password therefore applies to new connections without a process restart. Connections that are already open, including a Postgres `LISTEN` socket, keep their login until that session ends and reconnects. A password injected only as an environment variable is fixed for the life of the process; point `password_file` at a file that a secret mount refreshes. When the file is set, it replaces any password embedded in `connection_string`.
+
 On startup, `AutoOrgLangGraphEngine` reloads all saved actor states and dedup sets. Call `recover_pending_outboxes()` to replay any interrupted outbox items, and use a context manager (`with AutoOrgLangGraphEngine.from_files(...) as engine:`) so checkpointer and OTLP connections flush cleanly on exit:
 
 ```python

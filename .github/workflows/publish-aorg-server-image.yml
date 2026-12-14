@@ -1,0 +1,71 @@
+name: Publish aorg-server image
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  # Must match the ImageUri default in infra/aws/ecs/aorg-ecs.yaml and infra/aws/ec2/aorg-ec2.yaml.
+  IMAGE: ghcr.io/danielgerlag/aorg-server
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Image name matches the Launch Stack default
+        run: |
+          for f in infra/aws/ecs/aorg-ecs.yaml infra/aws/ec2/aorg-ec2.yaml; do
+            grep -q "Default: ${IMAGE}:latest" "$f"
+          done
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Image tags
+        id: meta
+        run: |
+          short="$(git rev-parse --short=12 HEAD)"
+          {
+            echo "tags<<EOF"
+            if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+              echo "${IMAGE}:${GITHUB_REF_NAME}"
+            elif [[ "${GITHUB_REF}" == refs/heads/main ]]; then
+              echo "${IMAGE}:latest"
+              echo "${IMAGE}:sha-${short}"
+            else
+              echo "${IMAGE}:sha-${short}"
+            fi
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      # linux/amd64 only. The Dockerfile is framework-dependent and the base images
+      # are multi-arch, but an arm64 build was not verified, so it is not published.
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: src/maf/AutoOrg.Server/Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.url=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.title=aorg-server
+            org.opencontainers.image.description=auto-org no-code server
+            org.opencontainers.image.licenses=MIT
+          provenance: false
+          sbom: false

@@ -125,6 +125,7 @@ public static class ApplianceHostBuilder
 
         var approvalBroker = new InteractiveApprovalBroker { InteractiveMode = approvalMode == "interactive" };
         WebhookHumanApprovalBroker? webhookBroker = null;
+        DeferredApprovalInbox? deferredInbox = null;
         IHumanApprovalHandler approvalHandler;
         switch (approvalMode)
         {
@@ -135,7 +136,8 @@ public static class ApplianceHostBuilder
                 approvalHandler = approvalBroker;
                 break;
             case "deferred":
-                approvalHandler = new DeferredApprovalHandler();
+                deferredInbox = DeferredApprovalInbox.Create(config, bundle.Spec.Name);
+                approvalHandler = deferredInbox;
                 break;
             case "webhook":
                 if (string.IsNullOrWhiteSpace(serverCfg?.ApprovalWebhookUrl))
@@ -181,7 +183,7 @@ public static class ApplianceHostBuilder
 
         return await BuildFabricApplianceAsync(
             builder, options, bundle, rawSource, verifyReport, config, security, tools, externs,
-            approvalBroker, webhookBroker, approvalHandler, approvalVerifier, clusterMode == "rendezvous", disposables, ct).ConfigureAwait(false);
+            approvalBroker, webhookBroker, deferredInbox, approvalHandler, approvalVerifier, clusterMode == "rendezvous", disposables, ct).ConfigureAwait(false);
     }
 
     private static async Task<(OrgBundle Bundle, string RawSource, VerificationReport? Report)> LoadInitialBundleAsync(
@@ -247,6 +249,7 @@ public static class ApplianceHostBuilder
         IOrgExternDispatcher? externs,
         InteractiveApprovalBroker approvalBroker,
         WebhookHumanApprovalBroker? webhookBroker,
+        DeferredApprovalInbox? deferredInbox,
         IHumanApprovalHandler approvalHandler,
         SignedApprovalVerifier? approvalVerifier,
         bool rendezvousEnabled,
@@ -579,7 +582,7 @@ public static class ApplianceHostBuilder
             return Results.Json(new { ok = true, storeName, action, promoted = count });
         });
 
-        app.MapGet("/v1/approvals/pending", (HttpContext ctx) =>
+        app.MapGet("/v1/approvals/pending", async (HttpContext ctx, CancellationToken reqCt) =>
         {
             if (!security.AuthorizeRead(ctx))
                 return Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401);
@@ -596,6 +599,26 @@ public static class ApplianceHostBuilder
                         roleName = r.RoleName,
                         boundHash = r.BoundHash,
                         actorStateSnapshot = r.ActorStateSnapshot
+                    })
+                });
+            }
+            if (deferredInbox is not null)
+            {
+                var parked = await deferredInbox.ListAsync(reqCt).ConfigureAwait(false);
+                return Results.Json(new
+                {
+                    mode = "deferred",
+                    interactive = false,
+                    pending = parked.Select(r => new
+                    {
+                        r.RequestId,
+                        r.CorrelationId,
+                        r.ActorName,
+                        r.ActorKey,
+                        r.RoleName,
+                        r.BoundHash,
+                        r.ActorStateSnapshot,
+                        r.RequestedAt
                     })
                 });
             }
@@ -639,6 +662,12 @@ public static class ApplianceHostBuilder
             if (string.IsNullOrWhiteSpace(requestId))
                 return Results.Json(new { resolved = false, error = "Missing requestId." }, statusCode: 400);
 
+            if (deferredInbox is not null && approvalBroker.GetPending().All(x => x.RequestId != requestId))
+            {
+                return await deferredInbox.DecideAsync(
+                    engine, requestId, approved, principal, reason, sig, approvalVerifier, security, ctx, options.PodIp, ctx.RequestAborted);
+            }
+
             var pendingUi = approvalBroker.GetPending().FirstOrDefault(x => x.RequestId == requestId);
             if (pendingUi is null) return Results.NotFound(new { resolved = false, error = "Pending approval not found." });
 
@@ -663,7 +692,9 @@ public static class ApplianceHostBuilder
             }
 
             bool ok = approvalBroker.TryResolve(requestId, approved, principal, reason);
-            return ok ? Results.Json(new { resolved = true }) : Results.NotFound(new { resolved = false });
+            return ok
+                ? Results.Json(new { resolved = true, ingressPod = options.PodIp })
+                : Results.NotFound(new { resolved = false });
         }
 
         app.MapPost("/v1/approvals/{requestId}/decide", (string requestId, HttpContext ctx) => HandleApprovalDecisionAsync(requestId, ctx));
@@ -707,12 +738,22 @@ public static class ApplianceHostBuilder
                 GetRawAorgSource: () => Volatile.Read(ref latestRawSource),
                 AuthorizeWrite: security.IngressAuthRequired ? IsAuthorizedWrite : null,
                 ApprovalVerifier: approvalVerifier,
-                AuthorizeRead: security.ReadAuthRequired ? security.AuthorizeRead : null);
+                AuthorizeRead: security.ReadAuthRequired ? security.AuthorizeRead : null,
+                LoginPath: security.HasAdminApiKey ? "/ui/login" : null,
+                SseHeartbeatInterval: options.SseHeartbeatInterval);
+            security.MapUiLogin(app);
             AutoOrgVisualizerHost.MapVisualizerEndpoints(app, vizOpts, uiPath: "/ui");
             app.MapGet("/", (HttpContext ctx) =>
-                security.ReadAuthRequired && !security.AuthorizeRead(ctx)
-                    ? Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401)
-                    : Results.Redirect("/ui"));
+            {
+                if (security.ReadAuthRequired && !security.AuthorizeRead(ctx))
+                {
+                    if (security.HasAdminApiKey
+                        && ctx.Request.Headers.Accept.ToString().Contains("text/html", StringComparison.OrdinalIgnoreCase))
+                        return Results.Redirect("/ui/login");
+                    return Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401);
+                }
+                return Results.Redirect("/ui");
+            });
         }
 
         var built = new BuiltApplianceServer
@@ -974,12 +1015,6 @@ public static class ApplianceHostBuilder
             return false;
         }
     }
-}
-
-internal sealed class DeferredApprovalHandler : IHumanApprovalHandler
-{
-    public Task<HumanApprovalDecision> RequestApprovalAsync(HumanApprovalRequest request, CancellationToken ct = default)
-        => Task.FromResult(new HumanApprovalDecision(false, "deferred", "DEFERRED_OUT_OF_BAND"));
 }
 
 internal sealed class MockToolAdapter(string toolName) : IOrgToolAdapter
