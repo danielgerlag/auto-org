@@ -66,6 +66,18 @@ public interface IOrgStatelessWorkerGrain : IGrainWithStringKey
     Task<string> ReceiveEnvelopeAsync(OrleansEnvelopeDto envelope);
 }
 
+/// <summary>Decodes the per-field JSON Orleans persists for payloads and state, restoring declared field types.</summary>
+public static class OrleansWire
+{
+    public static Dictionary<string, object?> Decode(Dictionary<string, string> fieldsJson)
+        => fieldsJson.ToDictionary(kv => kv.Key, kv => OrgValueTypes.FromJson(kv.Value, null), StringComparer.Ordinal);
+
+    public static Dictionary<string, object?> DecodePayload(OrgSpec spec, string msgType, Dictionary<string, string> payloadJson)
+        => spec.Messages.FirstOrDefault(m => m.Name == msgType) is { } msg
+            ? OrgValueTypes.CoerceFields(Decode(payloadJson), msg.Fields)
+            : Decode(payloadJson);
+}
+
 public static class OrleansOrgRouter
 {
     public static Task<string> DeliverAsync(IGrainFactory grains, ActorDecl actor, string entityKey, OrleansEnvelopeDto dto)
@@ -168,7 +180,7 @@ public abstract class OrgActorGrainBase(
 
         var env = new OrgEnvelope(
             dto.EnvelopeId, dto.CorrelationId, dto.Sender, dto.Target, dto.MsgType,
-            dto.PayloadJson.ToDictionary(kv => kv.Key, kv => DeserializeScalar(kv.Value), StringComparer.Ordinal));
+            OrleansWire.DecodePayload(_activeBundle.Spec, dto.MsgType, dto.PayloadJson));
 
         string? approvalGateId = null;
         if (dto.MsgType == "ApprovalGranted"
@@ -445,10 +457,10 @@ public abstract class OrgActorGrainBase(
     {
         if (!storage.State.Initialized)
             return ActorInstanceState.CreateInitial(decl);
-        var fields = storage.State.FieldsJson.ToDictionary(kv => kv.Key, kv => DeserializeScalar(kv.Value), StringComparer.Ordinal);
+        var fields = OrgValueTypes.CoerceFields(OrleansWire.Decode(storage.State.FieldsJson), decl.StateFields);
         var stashed = storage.State.StashedEnvelopes.Select(d => new OrgEnvelope(
             d.EnvelopeId, d.CorrelationId, d.Sender, d.Target, d.MsgType,
-            d.PayloadJson.ToDictionary(kv => kv.Key, kv => DeserializeScalar(kv.Value), StringComparer.Ordinal))).ToList();
+            OrleansWire.DecodePayload(_activeBundle.Spec, d.MsgType, d.PayloadJson))).ToList();
         return new ActorInstanceState(fields, new HashSet<string>(storage.State.ProcessedEnvelopeIds, StringComparer.Ordinal), stashed);
     }
 
@@ -484,20 +496,6 @@ public abstract class OrgActorGrainBase(
             kv => kv.Key,
             kv => System.Text.Json.JsonSerializer.Serialize(kv.Value is IEnumerable<string> set ? set.ToArray() : kv.Value),
             StringComparer.Ordinal);
-
-    private static object? DeserializeScalar(string json)
-    {
-        using var doc = System.Text.Json.JsonDocument.Parse(json);
-        return doc.RootElement.ValueKind switch
-        {
-            System.Text.Json.JsonValueKind.True => true,
-            System.Text.Json.JsonValueKind.False => false,
-            System.Text.Json.JsonValueKind.Number => doc.RootElement.TryGetInt32(out var iv) ? iv : doc.RootElement.GetDouble(),
-            System.Text.Json.JsonValueKind.Array => doc.RootElement.EnumerateArray().Select(e => e.GetString()!).ToHashSet(StringComparer.Ordinal),
-            System.Text.Json.JsonValueKind.Null => null,
-            _ => doc.RootElement.GetString()
-        };
-    }
 
     private static PendingOutboxItemDto ToOutboxDto(
         OutboxEffect eff, string correlationId, string sourceEnvelopeId, int ordinal, Dictionary<string, object?> stateFields) => eff switch
@@ -616,7 +614,7 @@ public sealed class OrgStatelessWorkerGrain(
         var emptyState = ActorInstanceState.CreateInitial(decl);
         var env = new OrgEnvelope(
             dto.EnvelopeId, dto.CorrelationId, dto.Sender, dto.Target, dto.MsgType,
-            dto.PayloadJson.ToDictionary(kv => kv.Key, kv => DeserializeScalar(kv.Value), StringComparer.Ordinal));
+            OrleansWire.DecodePayload(bundle.Spec, dto.MsgType, dto.PayloadJson));
 
         var session = _kernel.BeginTurn(decl, "__stateless__", emptyState, env);
         var step = session.Advance();
@@ -646,20 +644,6 @@ public sealed class OrgStatelessWorkerGrain(
             default:
                 return step.GetType().Name;
         }
-    }
-
-    private static object? DeserializeScalar(string json)
-    {
-        using var doc = System.Text.Json.JsonDocument.Parse(json);
-        return doc.RootElement.ValueKind switch
-        {
-            System.Text.Json.JsonValueKind.True => true,
-            System.Text.Json.JsonValueKind.False => false,
-            System.Text.Json.JsonValueKind.Number => doc.RootElement.TryGetInt32(out var iv) ? iv : doc.RootElement.GetDouble(),
-            System.Text.Json.JsonValueKind.Array => doc.RootElement.EnumerateArray().Select(e => e.GetString()!).ToHashSet(StringComparer.Ordinal),
-            System.Text.Json.JsonValueKind.Null => null,
-            _ => doc.RootElement.GetString()
-        };
     }
 
     private static PendingOutboxItemDto ToStatelessOutboxDto(OutboxEffect eff, string correlationId, string sourceEnvelopeId, int ordinal) => eff switch

@@ -232,15 +232,7 @@ public static class AutoOrgVisualizerHost
             if (root.TryGetProperty("payload", out var pEl) && pEl.ValueKind == JsonValueKind.Object)
             {
                 foreach (var prop in pEl.EnumerateObject())
-                {
-                    payload[prop.Name] = prop.Value.ValueKind switch
-                    {
-                        JsonValueKind.Number => prop.Value.TryGetInt32(out var iv) ? iv : prop.Value.GetDouble(),
-                        JsonValueKind.True => true,
-                        JsonValueKind.False => false,
-                        _ => prop.Value.GetString() ?? prop.Value.GetRawText()
-                    };
-                }
+                    payload[prop.Name] = OrgValueTypes.FromJson(prop.Value);
             }
             if (options.PrepareInboundPayload is not null)
                 payload = await options.PrepareInboundPayload(msgType, payload, stoppingToken);

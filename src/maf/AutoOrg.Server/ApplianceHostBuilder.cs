@@ -1300,7 +1300,8 @@ internal sealed class DeclarativeOrleansEffectHost(
             case "irreversible_tool":
                 if (!_tools.TryGetValue(item.TargetOrTool, out var tool))
                     throw new InvalidOperationException($"No declarative tool binding configured for '{item.TargetOrTool}'.");
-                var args = item.ArgsJson.ToDictionary(kv => kv.Key, kv => ServerJsonHelpers.DeserializeScalar(kv.Value), StringComparer.Ordinal);
+                var args = OrgValueTypes.CoerceToolArgs(bundle.Spec, item.TargetOrTool, item.OpOrMsgType,
+                    item.ArgsJson.ToDictionary(kv => kv.Key, kv => ServerJsonHelpers.DeserializeScalar(kv.Value), StringComparer.Ordinal));
                 await tool.InvokeAsync(item.OpOrMsgType, new OrgCallContext(correlationId, actorName, item.IdempotencyKey), args, ct).ConfigureAwait(false);
                 break;
 
@@ -1404,37 +1405,15 @@ internal static class ServerJsonHelpers
         }
     }
 
+    /// <summary>Shape-only decode of an ingress payload; the engine restores declared field types on delivery.</summary>
     public static Dictionary<string, object?> ConvertPayload(JsonObject? obj)
     {
         var d = new Dictionary<string, object?>(StringComparer.Ordinal);
         if (obj is null) return d;
         foreach (var (k, v) in obj)
-        {
-            if (v is null) { d[k] = null; continue; }
-            var je = v.GetValue<JsonElement>();
-            d[k] = je.ValueKind switch
-            {
-                JsonValueKind.String => je.GetString(),
-                JsonValueKind.True => true,
-                JsonValueKind.False => false,
-                JsonValueKind.Number => je.TryGetInt32(out var iv) ? iv : je.TryGetInt64(out var lv) ? lv : je.GetDouble(),
-                _ => je.ToString()
-            };
-        }
+            d[k] = v is null ? null : OrgValueTypes.FromJson(v.GetValue<JsonElement>());
         return d;
     }
 
-    public static object? DeserializeScalar(string json)
-    {
-        using var doc = JsonDocument.Parse(json);
-        return doc.RootElement.ValueKind switch
-        {
-            JsonValueKind.True => true,
-            JsonValueKind.False => false,
-            JsonValueKind.Number => doc.RootElement.TryGetInt32(out var iv) ? iv : doc.RootElement.TryGetInt64(out var lv) ? lv : doc.RootElement.GetDouble(),
-            JsonValueKind.Array => doc.RootElement.EnumerateArray().Select(e => e.GetString()!).ToArray(),
-            JsonValueKind.Null => null,
-            _ => doc.RootElement.GetString()
-        };
-    }
+    public static object? DeserializeScalar(string json) => OrgValueTypes.FromJson(json, null);
 }

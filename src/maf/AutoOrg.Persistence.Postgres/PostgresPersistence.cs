@@ -674,7 +674,7 @@ public sealed class PostgresActorStateStore : IActorStateStore
         cmd.Parameters.AddWithValue("k", key);
         var raw = await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false) as string;
         if (string.IsNullOrWhiteSpace(raw)) return null;
-        return ActorStateCodec.DeserializeEntry(raw);
+        return ActorStateCodec.DeserializeEntry(raw, actor);
     }
 
     public async Task<IAsyncDisposable> AcquireDistributedLockAsync(

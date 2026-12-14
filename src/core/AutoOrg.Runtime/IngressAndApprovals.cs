@@ -882,17 +882,7 @@ public sealed class OrgHttpIngressHost : IAsyncDisposable
         }
     }
 
-    private static object? Unwrap(JsonElement el) => el.ValueKind switch
-    {
-        JsonValueKind.String => el.GetString(),
-        JsonValueKind.Number => el.TryGetInt32(out var i) ? i : el.TryGetInt64(out var l) ? l : el.GetDouble(),
-        JsonValueKind.True => true,
-        JsonValueKind.False => false,
-        JsonValueKind.Null or JsonValueKind.Undefined => null,
-        JsonValueKind.Array => el.EnumerateArray().Select(Unwrap).ToList(),
-        JsonValueKind.Object => el.EnumerateObject().ToDictionary(p => p.Name, p => Unwrap(p.Value), StringComparer.Ordinal),
-        _ => el.GetRawText()
-    };
+    private static object? Unwrap(JsonElement el) => OrgValueTypes.FromJson(el);
 
     private static async Task WriteJsonAsync(HttpListenerResponse resp, int status, object body)
     {
