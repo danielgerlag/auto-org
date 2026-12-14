@@ -196,6 +196,13 @@ public class GcpDeployCommandTests
         Assert.Matches("version\\s*=\\s*\"\\d+\\.\\d+\\.\\d+\"", files["versions.tf"]);
         Assert.DoesNotContain("backend \"", files["versions.tf"]);
 
+        // Cloud Run must not run two revisions against one json_dir bucket, secret rotation must roll the servers,
+        // and api mode cannot join an Orleans mesh.
+        Assert.Contains("replace_triggered_by", files["cloudrun.tf"]);
+        Assert.Contains("secret_versions", files["compute.tf"]);
+        Assert.Contains("azure_client_secret[*].name", files["compute.tf"]);
+        Assert.Contains("!local.api_mode || !local.use_orleans", files["main.tf"]);
+
         var declared = System.Text.RegularExpressions.Regex.Matches(files["variables.tf"], "variable \"([a-z_0-9]+)\"")
             .Select(m => m.Groups[1].Value)
             .ToHashSet();
@@ -205,7 +212,7 @@ public class GcpDeployCommandTests
             Platform = "compute",
             Image = "img",
             ServerMode = "api",
-            OrleansProvider = "redis",
+            OrleansProvider = "none",
             ModelProvider = "foundry",
             ModelId = "m",
             FoundryEndpoint = "https://f",
@@ -234,7 +241,7 @@ public class GcpDeployCommandTests
         Assert.Equal(0, code);
         Assert.Equal(1, calls);
         Assert.Contains("p1-aorg-tfstate", cloud.Buckets);
-        Assert.Equal(["init", "apply"], terraform.Commands);
+        Assert.Equal(["init", "plan", "apply"], terraform.Commands);
         Assert.True(terraform.SawBackend);
         Assert.Contains("-backend-config=prefix=auto-org", terraform.InitArgs);
         Assert.Equal("s3cret", terraform.Env["TF_VAR_azure_client_secret"]);
@@ -246,6 +253,241 @@ public class GcpDeployCommandTests
         Assert.Null(saved["azure_client_secret"]);
         Assert.Contains("App URL: http://203.0.113.10", stdout.ToString());
         Assert.Contains("Secret Manager auto-org-admin-api-key", stdout.ToString());
+    }
+
+    [Fact]
+    public void Parse_RejectsApiModeWithAnOrleansProvider()
+    {
+        var error = Assert.IsType<GcpDeployParseResult.Error>(GcpDeploy.Parse(["gcp", "--server-mode", "api", "--orleans-provider", "postgres"], forceDestroy: false));
+        Assert.Contains("api", error.Message);
+        Assert.IsType<GcpDeployParseResult.Ok>(GcpDeploy.Parse(["gcp", "--server-mode", "api"], forceDestroy: false));
+    }
+
+    [Theory]
+    [InlineData("postgres")]
+    [InlineData("redis")]
+    public void Planner_RejectsApiModeWithAnOrleansProviderFromSavedOrExtraVariables(string provider)
+    {
+        var previous = new JsonObject { ["project_id"] = "p1", ["allowed_cidr"] = "198.51.100.0/24", ["platform"] = "compute", ["orleans_provider"] = provider };
+        var apiOnUpdate = Options() with { ServerMode = "api" };
+        Assert.Throws<InvalidOperationException>(() => GcpDeployPlanner.Build(apiOnUpdate, "p1", "us-central1", previous, orgFile: null));
+
+        var savedApi = new JsonObject { ["project_id"] = "p1", ["allowed_cidr"] = "198.51.100.0/24", ["server_mode"] = "api" };
+        var viaVar = Options() with { ExtraVariables = new Dictionary<string, JsonNode> { ["orleans_provider"] = provider } };
+        Assert.Throws<InvalidOperationException>(() => GcpDeployPlanner.Build(viaVar, "p1", "us-central1", savedApi, orgFile: null));
+    }
+
+    [Fact]
+    public async Task Execute_ApiModeWithOrleansInSavedVariables_StopsBeforeTerraform()
+    {
+        var cloud = new FakeCloud();
+        cloud.Buckets.Add("p1-aorg-tfstate");
+        cloud.Objects["p1-aorg-tfstate/auto-org/aorg.tfvars.json"] = """{"project_id":"p1","allowed_cidr":"198.51.100.0/24","platform":"compute","orleans_provider":"redis"}""";
+        var terraform = new FakeTerraform();
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => GcpDeployRunner.ExecuteAsync(
+            Options() with { ServerMode = "api" }, "p1", null, cloud, terraform, new StringWriter(), new StringWriter(), CancellationToken.None));
+
+        Assert.Empty(terraform.Commands);
+        Assert.Contains("\"orleans_provider\":\"redis\"", cloud.Objects["p1-aorg-tfstate/auto-org/aorg.tfvars.json"]);
+    }
+
+    [Fact]
+    public async Task Execute_UpdateWithoutRegion_KeepsTheSavedRegion()
+    {
+        var cloud = new FakeCloud();
+        cloud.Buckets.Add("p1-aorg-tfstate");
+        cloud.Objects["p1-aorg-tfstate/auto-org/aorg.tfvars.json"] = """{"project_id":"p1","region":"europe-west1","allowed_cidr":"198.51.100.0/24"}""";
+        var terraform = new FakeTerraform();
+
+        var code = await GcpDeployRunner.ExecuteAsync(Options() with { InstanceCount = 3 }, "p1", null, cloud, terraform, new StringWriter(), new StringWriter(), CancellationToken.None,
+            defaultRegion: "us-west1");
+
+        Assert.Equal(0, code);
+        Assert.Contains("\"region\": \"europe-west1\"", terraform.TfVars);
+        Assert.Contains("\"region\": \"europe-west1\"", cloud.Objects["p1-aorg-tfstate/auto-org/aorg.tfvars.json"]);
+    }
+
+    [Fact]
+    public async Task Execute_Region_ExplicitWinsAndCreateFallsBackToTheDefault()
+    {
+        var saved = new FakeCloud();
+        saved.Buckets.Add("p1-aorg-tfstate");
+        saved.Objects["p1-aorg-tfstate/auto-org/aorg.tfvars.json"] = """{"project_id":"p1","region":"europe-west1","allowed_cidr":"198.51.100.0/24"}""";
+        var explicitRun = new FakeTerraform();
+        await GcpDeployRunner.ExecuteAsync(Options(), "p1", "asia-east1", saved, explicitRun, new StringWriter(), new StringWriter(), CancellationToken.None);
+        Assert.Contains("\"region\": \"asia-east1\"", explicitRun.TfVars);
+
+        var created = new FakeTerraform();
+        await GcpDeployRunner.ExecuteAsync(Options() with { AllowedCidr = "203.0.113.4/32" }, "p1", null, new FakeCloud(), created, new StringWriter(), new StringWriter(), CancellationToken.None,
+            defaultRegion: "us-west1");
+        Assert.Contains("\"region\": \"us-west1\"", created.TfVars);
+
+        var fallback = new FakeTerraform();
+        await GcpDeployRunner.ExecuteAsync(Options() with { AllowedCidr = "203.0.113.4/32" }, "p1", null, new FakeCloud(), fallback, new StringWriter(), new StringWriter(), CancellationToken.None);
+        Assert.Contains("\"region\": \"us-central1\"", fallback.TfVars);
+    }
+
+    [Fact]
+    public async Task Execute_ExplicitAllowedCidrVariable_SkipsTheCallerLookup()
+    {
+        var terraform = new FakeTerraform();
+        var options = Options() with { ExtraVariables = new Dictionary<string, JsonNode> { ["allowed_cidr"] = JsonValue.Create("203.0.113.0/24")! } };
+
+        var code = await GcpDeployRunner.ExecuteAsync(options, "p1", null, new FakeCloud(), terraform, new StringWriter(), new StringWriter(), CancellationToken.None,
+            _ => throw new InvalidOperationException("caller CIDR should not be checked"));
+
+        Assert.Equal(0, code);
+        Assert.Contains("\"allowed_cidr\": \"203.0.113.0/24\"", terraform.TfVars);
+    }
+
+    [Fact]
+    public async Task Execute_RejectedPlan_LeavesTheSavedVariablesAlone()
+    {
+        var cloud = new FakeCloud();
+        cloud.Buckets.Add("p1-aorg-tfstate");
+        const string saved = """{"project_id":"p1","allowed_cidr":"198.51.100.0/24","platform":"cloudrun"}""";
+        cloud.Objects["p1-aorg-tfstate/auto-org/aorg.tfvars.json"] = saved;
+        var terraform = new FakeTerraform { FailCommand = "plan" };
+        var options = Options() with { ExtraVariables = new Dictionary<string, JsonNode> { ["platform"] = JsonValue.Create("gke")! } };
+
+        var code = await GcpDeployRunner.ExecuteAsync(options, "p1", null, cloud, terraform, new StringWriter(), new StringWriter(), CancellationToken.None);
+
+        Assert.NotEqual(0, code);
+        Assert.Equal(["init", "plan"], terraform.Commands);
+        Assert.Equal(saved, cloud.Objects["p1-aorg-tfstate/auto-org/aorg.tfvars.json"]);
+    }
+
+    [Fact]
+    public async Task Execute_SavesTheVariablesAfterThePlanAndBeforeApplyingIt()
+    {
+        var cloud = new FakeCloud();
+        var terraform = new FakeTerraform { FailCommand = "apply" };
+        string? savedAtPlan = null, savedAtApply = null;
+        terraform.Before = args =>
+        {
+            var key = "p1-aorg-tfstate/auto-org/aorg.tfvars.json";
+            if (args[0] == "plan")
+                savedAtPlan = cloud.Objects.GetValueOrDefault(key);
+            if (args[0] == "apply")
+            {
+                savedAtApply = cloud.Objects.GetValueOrDefault(key);
+                Assert.Contains("aorg.tfplan", args);
+                Assert.Contains("-out=aorg.tfplan", terraform.PlanArgs);
+            }
+        };
+
+        var code = await GcpDeployRunner.ExecuteAsync(Options() with { AllowedCidr = "203.0.113.4/32" }, "p1", null, cloud, terraform, new StringWriter(), new StringWriter(), CancellationToken.None);
+
+        Assert.NotEqual(0, code);
+        Assert.Null(savedAtPlan);
+        Assert.Contains("203.0.113.4/32", savedAtApply);
+        Assert.Contains("203.0.113.4/32", cloud.Objects["p1-aorg-tfstate/auto-org/aorg.tfvars.json"]);
+    }
+
+    [Fact]
+    public async Task Execute_Cancellation_KeepsTheWorkingDirectoryUntilTerraformReturns()
+    {
+        var terraform = new FakeTerraform();
+        string? workDir = null;
+        using var cts = new CancellationTokenSource();
+        terraform.Before = args =>
+        {
+            if (args[0] != "apply")
+                return;
+            workDir = terraform.LastWorkDir;
+            cts.Cancel();
+        };
+        terraform.AfterCancel = () => Assert.True(Directory.Exists(workDir));
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => GcpDeployRunner.ExecuteAsync(
+            Options() with { AllowedCidr = "203.0.113.4/32" }, "p1", null, new FakeCloud(), terraform, new StringWriter(), new StringWriter(), cts.Token));
+        Assert.False(Directory.Exists(workDir));
+    }
+
+    [Fact]
+    public async Task ProcessTerraform_Cancellation_InterruptsAndWaitsForTheProcessToExit()
+    {
+        if (OperatingSystem.IsWindows())
+            return;
+        var dir = Directory.CreateTempSubdirectory("aorg-tf-").FullName;
+        try
+        {
+            var marker = Path.Combine(dir, "interrupted");
+            var script = WriteScript(dir, $"""
+                trap 'sleep 1; echo done > "{marker}"; exit 130' INT
+                if [ -z "$(trap)" ]; then echo ignored; exit 0; fi
+                echo started
+                while true; do sleep 0.1; done
+                """);
+            using var cts = new CancellationTokenSource();
+            var stdout = new SignallingWriter("started", cts);
+            var terraform = new ProcessTerraform(script, TimeSpan.FromSeconds(30), interruptOnCancel: true);
+
+            try
+            {
+                await terraform.RunAsync(dir, ["apply"], new Dictionary<string, string>(), stdout, new StringWriter(), cts.Token);
+                Assert.Contains("ignored", stdout.ToString()); // the test runner started with SIGINT ignored, so it cannot be trapped
+                return;
+            }
+            catch (OperationCanceledException)
+            {
+            }
+
+            Assert.True(File.Exists(marker), "terraform must have finished its shutdown before the call returned");
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task ProcessTerraform_Cancellation_KillsAProcessThatIgnoresTheInterruptAfterTheTimeout()
+    {
+        if (OperatingSystem.IsWindows())
+            return;
+        var dir = Directory.CreateTempSubdirectory("aorg-tf-").FullName;
+        try
+        {
+            var script = WriteScript(dir, """
+                trap '' INT
+                echo started
+                while true; do sleep 0.1; done
+                """);
+            using var cts = new CancellationTokenSource();
+            var stdout = new SignallingWriter("started", cts);
+            var terraform = new ProcessTerraform(script, TimeSpan.FromMilliseconds(500), interruptOnCancel: true);
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                terraform.RunAsync(dir, ["apply"], new Dictionary<string, string>(), stdout, new StringWriter(), cts.Token));
+
+            Assert.InRange(watch.Elapsed, TimeSpan.FromMilliseconds(400), TimeSpan.FromSeconds(20));
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    private static string WriteScript(string dir, string body)
+    {
+        var path = Path.Combine(dir, "terraform.sh");
+        File.WriteAllText(path, "#!/bin/sh\n" + body.Replace("\r\n", "\n") + "\n");
+        if (!OperatingSystem.IsWindows())
+            File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        return path;
+    }
+
+    private sealed class SignallingWriter(string trigger, CancellationTokenSource cts) : StringWriter
+    {
+        public override void WriteLine(string? value)
+        {
+            base.WriteLine(value);
+            if (value == trigger)
+                cts.Cancel();
+        }
     }
 
     [Fact]
@@ -356,17 +598,33 @@ public class GcpDeployCommandTests
         public bool SawBackend { get; private set; }
         public string TfVars { get; private set; } = "";
         public IReadOnlyDictionary<string, string> Env { get; private set; } = new Dictionary<string, string>();
+        public string? FailCommand { get; init; }
+        public Action<IReadOnlyList<string>>? Before { get; set; }
+        public Action? AfterCancel { get; set; }
+        public List<string> PlanArgs { get; } = [];
+        public string? LastWorkDir { get; private set; }
 
-        public Task<int> RunAsync(string workDir, IReadOnlyList<string> args, IReadOnlyDictionary<string, string> env, TextWriter stdout, TextWriter stderr, CancellationToken ct)
+        public async Task<int> RunAsync(string workDir, IReadOnlyList<string> args, IReadOnlyDictionary<string, string> env, TextWriter stdout, TextWriter stderr, CancellationToken ct)
         {
             Commands.Add(args[0]);
+            LastWorkDir = workDir;
             if (args[0] == "init")
                 InitArgs.AddRange(args);
+            if (args[0] == "plan")
+                PlanArgs.AddRange(args);
+            Before?.Invoke(args);
             SawBackend = File.Exists(Path.Combine(workDir, "aorg_backend.tf"));
             Assert.True(File.Exists(Path.Combine(workDir, "main.tf")));
             TfVars = File.ReadAllText(Path.Combine(workDir, "terraform.tfvars.json"));
             Env = env;
-            return Task.FromResult(0);
+            if (ct.IsCancellationRequested)
+            {
+                // Like ProcessTerraform: the call returns only after the process has stopped, then reports the cancellation.
+                await Task.Delay(50);
+                AfterCancel?.Invoke();
+                throw new OperationCanceledException(ct);
+            }
+            return args[0] == FailCommand ? 1 : 0;
         }
 
         public Task<string> OutputJsonAsync(string workDir, IReadOnlyDictionary<string, string> env, CancellationToken ct) =>
