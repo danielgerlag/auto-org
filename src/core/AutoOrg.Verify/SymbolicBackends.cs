@@ -207,16 +207,27 @@ public static class SymbolicBackends
                 "  from autoorg_core.z3_verifier import verify_decision_table_z3\n" +
                 "except Exception:\n" +
                 "  sys.exit(42)\n" +
-                "b = json.load(open(sys.argv[1]))\n" +
+                "b = json.load(open(sys.argv[1], encoding='utf-8'))\n" +
+                "ir = b['ir']\n" +
+                "enums = {e['name']: [str(v) for v in (e.get('values') or [])] for e in ir.get('enums') or []}\n" +
                 "checked = 0\n" +
-                "for d in b['ir'].get('decisions') or []:\n" +
-                "  if d.get('hitPolicy') in ('unique', 'first'):\n" +
-                "    r = verify_decision_table_z3(d)\n" +
-                "    checked += 1\n" +
+                "skipped = 0\n" +
+                "for d in ir.get('decisions') or []:\n" +
+                "  if d.get('hitPolicy') not in ('unique', 'first'):\n" +
+                "    continue\n" +
+                "  try:\n" +
+                "    results = verify_decision_table_z3(d, enums)\n" +
+                "  except (KeyError, ValueError, z3.Z3Exception):\n" +
+                "    skipped += 1\n" +
+                "    continue\n" +
+                "  checked += 1\n" +
+                "  for r in results:\n" +
                 "    if not r.proved:\n" +
-                "      print(f'{d[\"name\"]}: {r.counterexample}')\n" +
+                "      print(f'{r.property_name}: {r.counterexample}')\n" +
                 "      sys.exit(2)\n" +
-                "print(f'{checked} decision(s) proved')\n";
+                "if checked == 0:\n" +
+                "  sys.exit(43)\n" +
+                "print(f'{checked} decision(s) proved' + (f', {skipped} skipped (unsupported SMT encoding)' if skipped else ''))\n";
 
             var psi = new ProcessStartInfo(pyExe)
             {
@@ -240,6 +251,7 @@ public static class SymbolicBackends
             var outTxt = outTask.GetAwaiter().GetResult().Trim();
             var errTxt = errTask.GetAwaiter().GetResult().Trim();
             if (proc.ExitCode == 42) return false; // z3 / autoorg_core not installed in system python
+            if (proc.ExitCode == 43) return false; // no decision table expressible in the SMT encoding
             if (proc.ExitCode != 0)
             {
                 failed = true;
@@ -262,10 +274,15 @@ public static class SymbolicBackends
     private static string? FindOnPath(string exe)
     {
         var pathEnv = Environment.GetEnvironmentVariable("PATH") ?? "";
+        var names = OperatingSystem.IsWindows() ? new[] { exe + ".exe", exe } : new[] { exe };
         foreach (var dir in pathEnv.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
         {
-            var candidate = Path.Combine(dir, exe);
-            if (File.Exists(candidate)) return candidate;
+            foreach (var name in names)
+            {
+                var candidate = Path.Combine(dir, name);
+                // Zero-byte files are Windows Store app-execution aliases, not real interpreters.
+                if (File.Exists(candidate) && new FileInfo(candidate).Length > 0) return candidate;
+            }
         }
         return null;
     }

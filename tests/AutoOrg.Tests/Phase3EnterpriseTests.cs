@@ -14,6 +14,15 @@ using AutoOrg.Runtime.Maf;
 
 namespace AutoOrg.Tests;
 
+public sealed class ExternalZ3FactAttribute : FactAttribute
+{
+    public ExternalZ3FactAttribute()
+    {
+        if (Environment.GetEnvironmentVariable("AUTOORG_RUN_Z3") != "1")
+            Skip = "External Z3 checks require AUTOORG_RUN_Z3=1 and a python on PATH with autoorg-core[z3] installed.";
+    }
+}
+
 public class Phase3EnterpriseTests
 {
     private static string RepoRoot()
@@ -123,6 +132,17 @@ public class Phase3EnterpriseTests
         var diags = StaticAnalyzer.Analyze(spec);
         Assert.Contains(diags, d => d.Code == "AORG023" && d.Message.Contains("UnmetGuarantee"));
         Assert.Contains(diags, d => d.Code == "AORG024" && d.Message.Contains("SecretVault"));
+    }
+
+    [ExternalZ3Fact]
+    public void Z3Backend_Discharges_Enum_Decision_Tables_With_External_Solver()
+    {
+        var spec = AorgParser.ParseFile(Path.Combine(RepoRoot(), "examples", "MiniSoftwareFactory", "factory.aorg"));
+        var result = SymbolicBackends.RunZ3Symbolic(spec, spec.Verifications[0]);
+        Assert.True(result.Passed, result.Summary);
+        Assert.True(result.UsedExternalSolver, result.Summary);
+        // RequiredSignoffs (enum-typed) is proved; TriageRoute's nested judgment members are skipped.
+        Assert.Contains("1 decision(s) proved, 1 skipped", result.Summary);
     }
 
     [Fact]

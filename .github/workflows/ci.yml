@@ -81,7 +81,12 @@ jobs:
           path: ${{ runner.temp }}/persistence-tla-results
           if-no-files-found: warn
 
+      - name: Install autoorg-core with Z3 for the external SMT backend
+        run: python -m pip install -e "src/python/autoorg-core[z3]"
+
       - name: Build & test (.NET 10 + TLC proofs)
+        env:
+          AUTOORG_RUN_Z3: "1"
         run: |
           dotnet build AutoOrg.slnx -c Release
           dotnet test AutoOrg.slnx -c Release --no-build --verbosity normal
