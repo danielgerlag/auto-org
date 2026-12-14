@@ -43,13 +43,13 @@ Parameters:
   InstanceType:
     Type: String
     Default: t3.small
-    Description: x86 instance type. The AMI below is Amazon Linux 2023 x86_64. Graviton was not tested. The checked run used t3.small.
+    Description: x86 instance type. The AMI is Amazon Linux 2023 x86_64. A Graviton instance type does not match this AMI. Default t3.small.
   ImageUri:
     Type: String
     Default: ghcr.io/danielgerlag/aorg-server:latest
     Description: >
-      aorg-server image, including the tag. linux/amd64. The default ghcr.io/danielgerlag/aorg-server:latest
-      was not a public package on 2026-12-13. OrgSource=image expects /app/order-mesh.aorg in the image.
+      aorg-server image, including the tag. linux/amd64. The GHCR package must be public for a console launch to pull the default.
+      OrgSource=image expects /app/order-mesh.aorg in the image.
   ToolSinkImageUri:
     Type: String
     Default: ''
@@ -58,7 +58,7 @@ Parameters:
     Type: String
     Default: v2.32.4
     AllowedPattern: '^v[0-9]+\.[0-9]+\.[0-9]+$'
-    Description: docker compose CLI plugin version. AL2023 has no docker-compose-plugin package. v2.32.4 is the binary the checked user data installed.
+    Description: docker compose CLI plugin version. AL2023 has no docker-compose-plugin package, so user data installs this binary. Default v2.32.4.
   LatestAmi:
     Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
     Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64

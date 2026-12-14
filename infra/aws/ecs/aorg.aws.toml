@@ -1,8 +1,8 @@
 # Bindings for the ECS reference stack.
 # ECS injects PG_HOST, PG_DATABASE, and PG_USER as plain environment variables.
 # PG_PASSWORD and ADMIN_API_KEY come from Secrets Manager.
-# SSL Mode=Require against RDS PostgreSQL 16 was checked with Trust Server Certificate=true.
-# Certificate authority verification was not checked.
+# RDS PostgreSQL 16 accepts SSL Mode=Require with Trust Server Certificate=true.
+# Verifying the server certificate against a CA bundle is not covered here.
 [actors]
 backend = "postgres"
 connection_string = "Host=${PG_HOST};Port=5432;Database=${PG_DATABASE};Username=${PG_USER};Password=${PG_PASSWORD};SSL Mode=Require;Trust Server Certificate=true"

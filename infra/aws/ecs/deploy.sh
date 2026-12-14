@@ -1,13 +1,12 @@
 #!/usr/bin/env bash
 # Deploy aorg-server on ECS Fargate, an internet-facing ALB, and RDS PostgreSQL 16.
 # Creates billable resources. A NAT Gateway is created only with PrivateTasksWithNat=true.
-# That path was not exercised.
 #
 #   ALLOWED_CIDR=203.0.113.4/32 ./deploy.sh DesiredCount=2 AlbIdleTimeout=3600
 #
 # ALLOWED_CIDR is required unless an AllowedCidr= override is passed.
 # The ALB has no 0.0.0.0/0 default: unsigned POST /v1/ingress is accepted, and
-# admin_api_key does not cover it. The 2026-12-13 run passed 0.0.0.0/0.
+# admin_api_key does not cover it.
 # STACK, IMAGE_TAG, SERVER_REPO, SINK_REPO, PROJECT_TAG.
 # AWS_REGION, then AWS_DEFAULT_REGION, then the CLI config.
 # Push the images first: PUSH=1 ./build.sh

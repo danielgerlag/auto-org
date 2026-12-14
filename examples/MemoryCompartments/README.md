@@ -62,7 +62,7 @@ path = "../data/private/TriageAgent-notes.json"
 ## Run It
 
 ```bash
-# MAF (.NET 10) — live run on Foundry
+# MAF (.NET 10) on Foundry
 dotnet run --project examples/MemoryCompartments/maf
 
 # LangGraph (Python 3.12)

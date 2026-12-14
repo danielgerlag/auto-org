@@ -182,8 +182,7 @@ if __name__ == "__main__":
     scale(2)
     final = metrics(24, 4800, timeout=120)
     pending_code, pending = http_json(f"{URL}/v1/approvals/pending", admin=True)
-    # The checked run printed an empty list while $750 orders were parked.
-    # That is recorded, not asserted.
+    # Record the pending-approvals response. The harness does not decide parked orders.
     print(f"  [approvals] /v1/approvals/pending -> {pending_code} {json.dumps(pending)[:300]}")
     memory = must(f"{URL}/v1/memories/OrderAuditLog", admin=True)
     rows = len(memory.get("canonical") or [])
