@@ -377,6 +377,9 @@ public sealed class InductiveProofTests
         var reloaded = OrgBundle.FromManifestJson(bundle.ToManifestJson(), ProofPolicy.DevBfs);
         Assert.Equal(AorgExprPrinter.Print(g.Predicate),
             AorgExprPrinter.Print(reloaded.Spec.Domains.Single(d => d.Name == "Front").ContractList.Single().Predicate));
+        // Int literals must stay ints after a bundle round-trip (they used to come back as doubles).
+        var lit = Assert.IsType<LiteralExpr>(((BinaryExpr)reloaded.Spec.Domains.Single(d => d.Name == "Front").ContractList.Single().Predicate).Right);
+        Assert.IsType<int>(lit.Value);
     }
 
     [Fact]

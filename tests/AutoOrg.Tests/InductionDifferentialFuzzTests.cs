@@ -1,0 +1,69 @@
+using AutoOrg.Tests.Fuzz;
+using AutoOrg.Verify.Induction;
+using Xunit;
+using Xunit.Abstractions;
+
+namespace AutoOrg.Tests;
+
+/// <summary>Runs only when an SMT solver is available (z3/cvc5 on PATH, Python z3-solver, or AORG_SMT_SOLVER).</summary>
+public sealed class SmtSolverFactAttribute : FactAttribute
+{
+    private static readonly Lazy<SmtSolverInfo?> Solver = new(() => SmtSolverLocator.Locate(out _));
+
+    public SmtSolverFactAttribute()
+    {
+        if (Solver.Value is null)
+            Skip = "No SMT solver available (install z3/cvc5, or `pip install z3-solver`, or set AORG_SMT_SOLVER).";
+    }
+
+    internal static SmtSolverInfo Info => Solver.Value!;
+}
+
+/// <summary>
+/// Differential soundness fuzzing of `aorg prove`: random specs are proved, and every PROVED invariant, suggested lemma
+/// and guarantee is checked against random concrete executions of the real <see cref="AutoOrg.Core.OrgStepKernel"/>.
+/// Any break is a false proof; it is shrunk and printed with its runtime trace.
+/// <para>
+/// Budget (environment): AORG_FUZZ_SPECS (default 24), AORG_FUZZ_SEED (default 1), AORG_FUZZ_RUNS executions per spec
+/// (default 150), AORG_FUZZ_STEPS messages per execution (default 14), AORG_FUZZ_PARALLEL (default: half the processors),
+/// AORG_FUZZ_REPORT (optional file for the full report). Large opt-in run: AORG_FUZZ_SPECS=2000.
+/// </para>
+/// </summary>
+/// <summary>Runs alone so its solver processes do not starve timing-sensitive tests.</summary>
+[CollectionDefinition(nameof(InductionDifferentialFuzzCollection), DisableParallelization = true)]
+public sealed class InductionDifferentialFuzzCollection;
+
+[Collection(nameof(InductionDifferentialFuzzCollection))]
+public sealed class InductionDifferentialFuzzTests(ITestOutputHelper output)
+{
+    private static int Env(string name, int fallback)
+        => int.TryParse(Environment.GetEnvironmentVariable(name), out var v) && v > 0 ? v : fallback;
+
+    [SmtSolverFact]
+    public void ProvedClaims_NeverBreak_OnTheRuntimeKernel()
+    {
+        int specs = Env("AORG_FUZZ_SPECS", 24);
+        int seed = Env("AORG_FUZZ_SEED", 1);
+        int runs = Env("AORG_FUZZ_RUNS", 150);
+        int steps = Env("AORG_FUZZ_STEPS", 14);
+        int parallel = Env("AORG_FUZZ_PARALLEL", Math.Max(1, Environment.ProcessorCount / 2));
+        var log = new System.Collections.Concurrent.ConcurrentQueue<string>();
+
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var (stats, failures) = InductionFuzzer.Run(SmtSolverFactAttribute.Info, seed, specs, runs, steps, parallel, log.Enqueue);
+        sw.Stop();
+
+        var report = new System.Text.StringBuilder();
+        report.AppendLine($"seed={seed} {stats} elapsed={sw.Elapsed.TotalSeconds:F0}s");
+        foreach (var l in log) report.AppendLine(l);
+        foreach (var f in failures.OrderBy(f => f.Seed)) report.AppendLine(InductionFuzzer.Report(f));
+        output.WriteLine(report.ToString());
+        if (Environment.GetEnvironmentVariable("AORG_FUZZ_REPORT") is { Length: > 0 } path)
+            File.WriteAllText(path, report.ToString());
+
+        Assert.True(stats.HarnessErrors == 0, "fuzz harness errors:\n" + report);
+        Assert.True(stats.ParseErrors == 0, "generator produced unparsable specs:\n" + report);
+        Assert.True(stats.ProvedInvariants + stats.ProvedGuarantees > 0, "fuzzing proved nothing, so it checked nothing:\n" + report);
+        Assert.True(failures.Count == 0, $"{failures.Count} false proof(s):\n{report}");
+    }
+}

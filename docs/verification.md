@@ -62,11 +62,12 @@ Step 2 is checked by an SMT solver over a symbolic pre-state and a symbolic mess
 | `extern fn` | Any result satisfying `ensures` (a failed `ensures` rolls the turn back). |
 | `call Tool.op` | Any result. |
 | `tunable(default, min..max)` inside decisions | The default or any value in `[min, max]` (proofs hold for every tuning `aorg learn` may apply). |
+| `decision ... by utility` | The score is any double (or `-1` when a hard constraint fails); exact IEEE multiplication and division would make queries intractable. |
 | `decision ... by table(first)` without a `when true` row | A run where no row matches yields `null`, which is not modelled: such runs are treated as potential violations, so nothing is claimed about them. |
 | `require` / `stash_until` / evaluation errors | Rolled-back turns leave the state unchanged, so only committed turns are checked. |
 | `reentrant` actors/handlers | The turn is split at every suspension point (`judge`, `extern`, pre-commit `call`) and resumed on an **arbitrary invariant-satisfying state** with the turn's pending writes re-applied, exactly like the kernel's rebase. |
 
-Numbers follow the runtime's types exactly: `Int` values are 32-bit integers (`int + int` is checked, and an overflow rolls the turn back), `Float`, judge and tunable values are IEEE-754 doubles with round-to-nearest-even arithmetic, and mixed arithmetic happens in doubles; numeric `==` uses the runtime's `1e-9` tolerance. Strings are compared only for equality (string contents produced by other functions are arbitrary).
+Numbers follow the runtime's types exactly: `Int` values are 32-bit two's-complement bit-vectors (`int + int` is checked, and an overflow rolls the turn back; only subexpressions the runtime actually evaluates count, so `||`, `&&`, `implies` and decision rows short-circuit as at runtime), `Float`, judge and tunable values are IEEE-754 doubles with round-to-nearest-even arithmetic, and mixed arithmetic happens in doubles; numeric `==` uses the runtime's `1e-9` tolerance. Strings are compared only for equality (string contents produced by other functions are arbitrary).
 
 Trust assumptions, stated explicitly:
 
@@ -140,6 +141,21 @@ Legacy tag-only `assumes: [X]` / `guarantees: [X]` keep working for `aorg verify
 ### Solver
 
 The .NET verifier has no native dependency: it emits SMT-LIB2 and drives a solver process. It uses, in order, `AORG_SMT_SOLVER` (path to `z3`, `cvc5` or a Python with `z3-solver`; `none` disables), `z3` on `PATH`, `cvc5` on `PATH`, then a Python on `PATH` with `pip install z3-solver`. Without a solver `aorg prove` fails with an explicit `UNAVAILABLE` result — it never reports a pass.
+
+### How the prover itself is tested
+
+`tests/AutoOrg.Tests/InductionDifferentialFuzzTests.cs` checks the prover against the real runtime kernel:
+
+1. It generates random specs: keyed and reentrant actors, guards, `Int` arithmetic at the int32 edges, `Float` arithmetic, first/unique/utility decisions with tunables, judges, externs with `ensures`, pre-commit and irreversible tool calls, `stash_until`, approvals and guarded emits.
+2. It runs `aorg prove` on each spec.
+3. Every invariant, suggested lemma and guarantee reported as proven is checked against many random executions of `OrgStepKernel`. These use demonic payloads, judge, extern and tool results, random tunable overrides, stash replays, duplicate envelopes, Floats delivered as ints, and reentrant interleavings rebased exactly as the engine does. The kernel runs without its own invariant rollback, so proofs cannot lean on it.
+4. A break is a false proof. It is shrunk to a minimal spec and printed with the runtime trace.
+
+The test runs whenever a solver is available. The budget is set with `AORG_FUZZ_SPECS` (default 24), `AORG_FUZZ_SEED`, `AORG_FUZZ_RUNS` (executions per spec, default 150), `AORG_FUZZ_STEPS`, `AORG_FUZZ_PARALLEL` and `AORG_FUZZ_REPORT`:
+
+```bash
+AORG_FUZZ_SPECS=2000 AORG_FUZZ_SEED=11 dotnet test tests/AutoOrg.Tests --filter InductionDifferentialFuzz
+```
 
 ---
 

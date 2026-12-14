@@ -464,6 +464,9 @@ public sealed class SExpr
     public string Render()
     {
         if (Items is null) return IsString ? "\"" + Atom + "\"" : FormatAtom(Atom!);
+        if (Items is [{ Atom: "_" }, { Atom: { } bv }, { Atom: "32" }] && bv.StartsWith("bv", StringComparison.Ordinal)
+            && uint.TryParse(bv[2..], NumberStyles.Integer, CultureInfo.InvariantCulture, out var u))
+            return ((int)u).ToString(CultureInfo.InvariantCulture);
         if (TryEvalDouble(this, out var dbl))
         {
             if (double.IsNaN(dbl)) return "NaN";
@@ -514,7 +517,15 @@ public sealed class SExpr
     }
 
     private static string FormatAtom(string atom)
-        => decimal.TryParse(atom, NumberStyles.Float, CultureInfo.InvariantCulture, out var d) ? FormatNumber(d) : atom;
+    {
+        // 32-bit bit-vector literals are runtime ints (two's complement).
+        if (atom.StartsWith("#x", StringComparison.Ordinal) && atom.Length == 10
+            && uint.TryParse(atom[2..], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var hex))
+            return ((int)hex).ToString(CultureInfo.InvariantCulture);
+        if (atom.StartsWith("#b", StringComparison.Ordinal) && atom.Length == 34)
+            return ((int)Convert.ToUInt32(atom[2..], 2)).ToString(CultureInfo.InvariantCulture);
+        return decimal.TryParse(atom, NumberStyles.Float, CultureInfo.InvariantCulture, out var d) ? FormatNumber(d) : atom;
+    }
 
     private static string FormatNumber(decimal d)
     {

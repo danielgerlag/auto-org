@@ -216,7 +216,7 @@ public sealed record OrgBundle(
             JsonValueKind.True => true,
             JsonValueKind.False => false,
             JsonValueKind.Null or JsonValueKind.Undefined => null,
-            JsonValueKind.Number => je.TryGetInt32(out var i) ? i : je.GetDouble(),
+            JsonValueKind.Number => je.TryGetInt32(out var i) ? (object)i : je.GetDouble(),
             _ => je.ToString()
         } : v;
 

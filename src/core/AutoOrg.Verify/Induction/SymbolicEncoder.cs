@@ -5,6 +5,7 @@ using AutoOrg.Core;
 namespace AutoOrg.Verify.Induction;
 
 /// <summary>`Real` is an IEEE-754 double (runtime `double`); `Int` a 32-bit runtime `int`.</summary>
+/// <remarks>`Int` values are 32-bit two's-complement bit-vectors; `Real` values are IEEE-754 doubles.</remarks>
 internal enum SSort { Bool, Int, Real, Str, Set, Record, Unsupported }
 
 /// <summary>A symbolic `.aorg` runtime value: an SMT term plus its sort (sets carry a cardinality term).</summary>
@@ -49,7 +50,7 @@ internal static class Smt
     public static string SortName(SSort s) => s switch
     {
         SSort.Bool => "Bool",
-        SSort.Int => "Int",
+        SSort.Int => Bv,
         SSort.Real => Fp,
         SSort.Str => StrSort,
         SSort.Set => "(Array AStr Bool)",
@@ -69,10 +70,15 @@ internal static class Smt
         return $"(fp #b{sign} #b{exp} #b{sig})";
     }
 
-    public static string Int(long v) => v < 0 ? $"(- {-(System.Numerics.BigInteger)v})" : v.ToString(CultureInfo.InvariantCulture);
+    public static string Int(long v) => $"(_ bv{(uint)(int)v} 32)";
 
     /// <summary>An int converted to double (exact for 32-bit ints).</summary>
-    public static string IntToFp(string intTerm) => $"((_ to_fp 11 53) RNE (to_real {intTerm}))";
+    /// <summary>An int converted to double: exact, since a signed 32-bit value always fits in a double.</summary>
+    public static string IntToFp(string intTerm) => $"((_ to_fp 11 53) RNE {intTerm})";
+
+    public const string Bv = "(_ BitVec 32)";
+    public static readonly string Zero = Int(0);
+    public static string Sign(string t) => $"((_ extract 31 31) {t})";
 
     public static string And(params string[] xs)
     {
@@ -244,8 +250,12 @@ internal sealed class SymbolicEncoder
     private readonly Dictionary<string, ToolDecl> _tools;
     private readonly Dictionary<string, MsgDecl> _messages;
 
-    public SymbolicEncoder(OrgSpec spec, SmtScript script)
+    /// <summary>Use z3's `(_ map and)` array extension instead of a quantifier for `subset_of`.</summary>
+    private readonly bool _arrayMaps;
+
+    public SymbolicEncoder(OrgSpec spec, SmtScript script, bool arrayMaps = true)
     {
+        _arrayMaps = arrayMaps;
         _spec = spec;
         _s = script;
         _decisions = spec.Decisions.ToDictionary(d => d.Name, StringComparer.Ordinal);
@@ -281,7 +291,6 @@ internal sealed class SymbolicEncoder
     private const long IntMin = int.MinValue;
     private const long IntMax = int.MaxValue;
 
-    private static string IntInRange(string t) => $"(and (>= {t} {Smt.Int(IntMin)}) (<= {t} {IntMax}))";
 
     public SVal Fresh(SSort sort, string hint)
     {
@@ -289,16 +298,14 @@ internal sealed class SymbolicEncoder
         {
             case SSort.Set:
                 var arr = _s.Fresh(hint, Smt.SortName(SSort.Set));
-                var card = _s.Fresh(hint + ".card", "Int");
-                _s.Assert($"(>= {card} 0)");
-                _s.Assert($"(=> (= {arr} {Smt.EmptySet}) (= {card} 0))");
+                var card = _s.Fresh(hint + ".card", Smt.Bv);
+                _s.Assert($"(bvsge {card} {Smt.Zero})");
+                _s.Assert($"(=> (= {arr} {Smt.EmptySet}) (= {card} {Smt.Zero}))");
                 return SVal.Set(arr, card);
             case SSort.Record:
                 throw new EncodingUnsupportedException($"cannot create an unconstrained record for '{hint}'");
             case SSort.Int:
-                var i = _s.Fresh(hint, "Int");
-                _s.Assert(IntInRange(i));
-                return SVal.Int(i);
+                return SVal.Int(_s.Fresh(hint, Smt.Bv));
             default:
                 var name = _s.Fresh(hint, Smt.SortName(sort));
                 return sort switch { SSort.Bool => SVal.Bool(name), SSort.Real => SVal.Real(name), _ => SVal.Str(name) };
@@ -430,8 +437,12 @@ internal sealed class SymbolicEncoder
     {
         if (l.Sort == SSort.Int && r.Sort == SSort.Int)
         {
-            var t = _s.Define("int" + (op == "+" ? "add" : "sub"), "Int", $"({op} {l.Term} {r.Term})");
-            AbortsWhen(Smt.Not(IntInRange(t)));
+            // `checked` int arithmetic: overflow throws and rolls the turn back.
+            var t = _s.Define("int" + (op == "+" ? "add" : "sub"), Smt.Bv, $"({(op == "+" ? "bvadd" : "bvsub")} {l.Term} {r.Term})");
+            var (sa, sb, st) = (Smt.Sign(l.Term), Smt.Sign(r.Term), Smt.Sign(t));
+            AbortsWhen(op == "+"
+                ? $"(and (= {sa} {sb}) (not (= {sa} {st})))"
+                : $"(and (not (= {sa} {sb})) (not (= {sa} {st})))");
             return SVal.Int(t);
         }
         return SVal.Real($"({(op == "+" ? "fp.add" : "fp.sub")} RNE {ToDouble(l)} {ToDouble(r)})");
@@ -439,7 +450,11 @@ internal sealed class SymbolicEncoder
 
     private SVal Compare(string op, SVal l, SVal r)
     {
-        if (l.Sort == SSort.Int && r.Sort == SSort.Int) return SVal.Bool($"({op} {l.Term} {r.Term})");
+        if (l.Sort == SSort.Int && r.Sort == SSort.Int)
+        {
+            var bop = op switch { "<" => "bvslt", "<=" => "bvsle", ">" => "bvsgt", _ => "bvsge" };
+            return SVal.Bool($"({bop} {l.Term} {r.Term})");
+        }
         var fop = op switch { "<" => "fp.lt", "<=" => "fp.leq", ">" => "fp.gt", _ => "fp.geq" };
         return SVal.Bool($"({fop} {ToDouble(l)} {ToDouble(r)})");
     }
@@ -494,7 +509,7 @@ internal sealed class SymbolicEncoder
                 var v = Encode(un.Operand, lookup, tunables);
                 // `-oi` is unchecked in C#: -int.MinValue == int.MinValue.
                 if (v.Sort == SSort.Int)
-                    return SVal.Int($"(ite (= {v.Term} {Smt.Int(IntMin)}) {v.Term} (- {v.Term}))");
+                    return SVal.Int($"(bvneg {v.Term})");
                 // A whole-number Float can be delivered as an int (JSON decoding), and -int.MinValue == int.MinValue.
                 var d = ToDouble(v);
                 var neg = Fresh(SSort.Real, "neg").Term;
@@ -520,9 +535,9 @@ internal sealed class SymbolicEncoder
         for (int i = 0; i < elems.Count; i++)
         {
             var distinctFromPrev = Smt.And(Enumerable.Range(0, i).Select(j => $"(not (= {elems[i]} {elems[j]}))").ToArray());
-            cardTerms.Add(Smt.Ite(distinctFromPrev, "1", "0"));
+            cardTerms.Add(Smt.Ite(distinctFromPrev, Smt.Int(1), Smt.Zero));
         }
-        var card = cardTerms.Count == 0 ? "0" : cardTerms.Count == 1 ? cardTerms[0] : $"(+ {string.Join(" ", cardTerms)})";
+        var card = cardTerms.Count == 0 ? Smt.Zero : cardTerms.Aggregate((a, b) => $"(bvadd {a} {b})");
         return SVal.Set(arr, card);
     }
 
@@ -553,7 +568,10 @@ internal sealed class SymbolicEncoder
                 return SVal.Bool(rv.Sort == SSort.Set ? $"(select {rv.Term} {ToStr(lv)})" : "false");
             case "subset_of":
                 if (lv.Sort != SSort.Set || rv.Sort != SSort.Set) return SVal.Bool("false");
-                return SVal.Bool($"(forall ((x!s AStr)) (=> (select {lv.Term} x!s) (select {rv.Term} x!s)))");
+                // Quantifier-free where the solver allows it: quantifiers alongside FP make z3 give up.
+                return SVal.Bool(_arrayMaps
+                    ? $"(= ((_ map and) {lv.Term} {rv.Term}) {lv.Term})"
+                    : $"(forall ((x!s AStr)) (=> (select {lv.Term} x!s) (select {rv.Term} x!s)))");
             default:
                 throw new EncodingUnsupportedException($"binary operator '{bin.Op}'");
         }
@@ -586,7 +604,7 @@ internal sealed class SymbolicEncoder
                     case SSort.Set: return SVal.Int(args[0].Card!);
                     case SSort.Str:
                         var n = Fresh(SSort.Int, "len"); // string contents are not modelled
-                        _s.Assert($"(>= {n.Term} 0)");
+                        _s.Assert($"(bvsge {n.Term} {Smt.Zero})");
                         return n;
                     default: return SVal.Int("0");
                 }
@@ -594,7 +612,7 @@ internal sealed class SymbolicEncoder
             {
                 var (a, b) = (args[0], args[1]);
                 if (a.Sort == SSort.Int && b.Sort == SSort.Int)
-                    return SVal.Int($"(ite ({(call.FuncName == "min" ? "<=" : ">=")} {a.Term} {b.Term}) {a.Term} {b.Term})");
+                    return SVal.Int($"(ite ({(call.FuncName == "min" ? "bvsle" : "bvsge")} {a.Term} {b.Term}) {a.Term} {b.Term})");
                 var (da, db) = (ToDouble(a), ToDouble(b));
                 return SVal.Real($"(ite ({(call.FuncName == "min" ? "fp.leq" : "fp.geq")} {da} {db}) {da} {db})");
             }
@@ -604,7 +622,7 @@ internal sealed class SymbolicEncoder
                 if (a.Sort == SSort.Int)
                 {
                     AbortsWhen($"(= {a.Term} {Smt.Int(IntMin)})"); // Math.Abs(int.MinValue) throws
-                    return SVal.Int($"(ite (< {a.Term} 0) (- {a.Term}) {a.Term})");
+                    return SVal.Int($"(ite (bvslt {a.Term} {Smt.Zero}) (bvneg {a.Term}) {a.Term})");
                 }
                 return SVal.Real($"(fp.abs {ToDouble(a)})");
             }
@@ -698,27 +716,12 @@ internal sealed class SymbolicEncoder
                 var ok = Under(hard, () => ToBool(Encode(h, Lookup, tun)));
                 hard = _s.Define($"{dec.Name}.hard", "Bool", Smt.And(hard, ok));
             }
-            // score = 0.0; score += w * clamp((raw - min) / span, 0, 1) — in doubles, in declaration order.
-            var score = Smt.Num(0);
+            // score = Math.Round(Σ w * clamp((raw - min) / span, 0, 1), 6). Exact IEEE multiplication/division would make
+            // queries intractable, so the score is over-approximated as an arbitrary double; the terms are still encoded
+            // because evaluating them can abort the turn (e.g. int overflow).
             foreach (var term in dec.Utility.Terms)
-            {
-                var raw = Under(hard, () => ToDouble(Encode(term.ValueExpr, Lookup, tun)));
-                double span = term.MaxVal - term.MinVal;
-                string norm;
-                if (span <= 0) norm = Smt.Num(0);
-                else
-                {
-                    var q = _s.Define($"{dec.Name}.norm", Smt.Fp, $"(fp.div RNE (fp.sub RNE {raw} {Smt.Num(term.MinVal)}) {Smt.Num(span)})");
-                    norm = $"(ite (fp.lt {q} {Smt.Num(0)}) {Smt.Num(0)} (ite (fp.gt {q} {Smt.Num(1)}) {Smt.Num(1)} {q}))";
-                }
-                score = _s.Define($"{dec.Name}.score", Smt.Fp, $"(fp.add RNE {score} (fp.mul RNE {Smt.Num(term.Weight)} {norm}))");
-            }
-            // Math.Round(score, 6) scales by 1e6, rounds and divides. For |score| <= 1e6 the result is within
-            // 0.5e-6 + float error (< 1e-6) of score; beyond that the scaling error grows, so it is left unconstrained.
-            var rounded = Fresh(SSort.Real, $"{dec.Name}.rounded").Term;
-            _s.Assert(Smt.Implies(
-                Smt.And(_reach, _evalGuard, hard, $"(fp.leq (fp.abs {score}) {Smt.Num(1e6)})"),
-                $"(fp.leq (fp.abs (fp.sub RNE {rounded} {score})) {Smt.Num(1e-6)})"));
+                Under(hard, () => ToDouble(Encode(term.ValueExpr, Lookup, tun)));
+            var rounded = Fresh(SSort.Real, $"{dec.Name}.score").Term;
             return SVal.Real(Smt.Ite(hard, rounded, Smt.Num(-1.0)));
         }
 
@@ -744,8 +747,8 @@ internal sealed class SymbolicEncoder
                     arr = $"(store {arr} {e} (or (select {arr} {e}) {c}))";
             }
             var named = _s.Define($"{dec.Name}.collect", Smt.SortName(SSort.Set), arr);
-            var card = _s.Fresh($"{dec.Name}.card", "Int");
-            _s.Assert($"(>= {card} 0)");
+            var card = _s.Fresh($"{dec.Name}.card", Smt.Bv);
+            _s.Assert($"(bvsge {card} {Smt.Zero})");
             return SVal.Set(named, card);
         }
 
@@ -821,7 +824,7 @@ internal sealed class SymbolicEncoder
             case SSort.Set:
                 return SVal.Set(
                     _s.Define(hint, Smt.SortName(SSort.Set), Smt.Ite(c, a.Term, b.Term)),
-                    _s.Define(hint + ".card", "Int", Smt.Ite(c, a.Card!, b.Card!)));
+                    _s.Define(hint + ".card", Smt.Bv, Smt.Ite(c, a.Card!, b.Card!)));
             case SSort.Record:
                 if (!a.Fields!.Keys.OrderBy(k => k).SequenceEqual(b.Fields!.Keys.OrderBy(k => k)))
                     throw new EncodingUnsupportedException($"'{hint}' holds differently-shaped records on different paths");
@@ -984,7 +987,7 @@ internal sealed class SymbolicEncoder
                     {
                         var elem = _s.Define($"{ctx.Prefix}.{asg.TargetField}.elem", Smt.StrSort, ToStr(v));
                         var arr = _s.Define($"{ctx.Prefix}.{asg.TargetField}", Smt.SortName(SSort.Set), $"(store {current.Term} {elem} true)");
-                        var card = _s.Define($"{ctx.Prefix}.{asg.TargetField}.card", "Int", $"(+ {current.Card} (ite (select {current.Term} {elem}) 0 1))");
+                        var card = _s.Define($"{ctx.Prefix}.{asg.TargetField}.card", Smt.Bv, $"(bvadd {current.Card} (ite (select {current.Term} {elem}) {Smt.Zero} {Smt.Int(1)}))");
                         next.Fields[asg.TargetField] = SVal.Set(arr, card);
                         if (next.Adds.TryGetValue(asg.TargetField, out var adds)) adds.Add(new SetAdd(elem, "true"));
                     }
@@ -1137,8 +1140,8 @@ internal sealed class SymbolicEncoder
             {
                 var arr = st.Adds[name].Aggregate(basis.Term, (acc, a) => $"(store {acc} {a.Element} (or (select {acc} {a.Element}) {a.Condition}))");
                 var namedArr = _s.Define($"{ctx.Prefix}.rebase.{name}", Smt.SortName(SSort.Set), arr);
-                var card = _s.Fresh($"{ctx.Prefix}.rebase.{name}.card", "Int");
-                _s.Assert($"(>= {card} 0)");
+                var card = _s.Fresh($"{ctx.Prefix}.rebase.{name}.card", Smt.Bv);
+                _s.Assert($"(bvsge {card} {Smt.Zero})");
                 basis = SVal.Set(namedArr, card);
             }
             next.Fields[name] = basis;

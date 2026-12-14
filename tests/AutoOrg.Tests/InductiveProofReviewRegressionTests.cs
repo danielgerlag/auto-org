@@ -209,6 +209,23 @@ public sealed class InductiveProofReviewRegressionTests
             }
             """
         },
+        {
+            // Found by the differential fuzzer (with lazy-evaluation guards disabled): an overflow in the unevaluated
+            // consequent of I1 must not make I1 (a hypothesis for I2) stronger than it is.
+            "overflow in an unevaluated invariant consequent", "A.I2", """
+            org LazyInvariant version "1.0.0" {
+              msg In(id: Id)
+              actor A keyed_by(id: Id) {
+                state { x: Int = 0 y: Int = 0 b: Bool = false s: Str = "A" tags: Set<Str> = {} }
+                on m: In from Ext { tags += s }
+              }
+              verify V {
+                invariant I1: always forall a in A: (max(a.x, a.y) == 2) implies ((size(a.tags) + 1) >= (51 - (0 - 2147483647 - 1)))
+                invariant I2: always forall a in A: ("A" in a.tags) implies a.b
+              }
+            }
+            """
+        },
     };
 
     [ExternalZ3Theory]
@@ -219,6 +236,23 @@ public sealed class InductiveProofReviewRegressionTests
         var ob = Assert.Single(report.Obligations, o => o.Subject == subject);
         Assert.False(ob.Holds, $"{scenario}: {ob.Status} {ob.Detail}");
         Assert.False(report.Passed, scenario);
+    }
+
+    [Theory]
+    [InlineData(1e16)]
+    [InlineData(100.0)]
+    [InlineData(1e-9)]
+    [InlineData(-2147483648.0)]
+    [InlineData(1.5e-300)]
+    [InlineData(1.7976931348623157e308)]
+    public void SuggestedLemmaLiterals_ParseBackToTheSameDouble(double value)
+    {
+        // Found by the differential fuzzer: lemmas printed `1E+16`, which .aorg cannot parse, and whole doubles
+        // printed without a '.', which re-parse as Int literals with different (checked int) semantics.
+        var printed = AorgExprPrinter.Print(new BinaryExpr(">=", new IdentExpr("v"), new LiteralExpr(value)));
+        var parsed = Assert.IsType<BinaryExpr>(AorgParser.ParseExpression(printed));
+        var lit = parsed.Right is UnaryExpr { Op: "-", Operand: LiteralExpr inner } ? -(double)inner.Value! : (double)((LiteralExpr)parsed.Right).Value!;
+        Assert.Equal(value, lit);
     }
 
     [ExternalZ3Fact]

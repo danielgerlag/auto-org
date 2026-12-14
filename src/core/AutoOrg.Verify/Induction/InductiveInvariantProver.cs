@@ -9,6 +9,32 @@ public static class AorgExprPrinter
 {
     public static string Print(Expr e) => Print(e, 0);
 
+    /// <summary>
+    /// A double as an `.aorg` literal that parses back to the same value and type: plain decimal notation (the grammar
+    /// has no exponents) that always contains a `.` (otherwise it would re-parse as an Int). Negative values are
+    /// printed as unary minus.
+    /// </summary>
+    public static string FormatDouble(double d)
+    {
+        if (double.IsNaN(d) || double.IsInfinity(d)) throw new ArgumentOutOfRangeException(nameof(d), "non-finite literal");
+        var neg = d < 0 || (d == 0 && double.IsNegative(d));
+        var s = Math.Abs(d).ToString("R", CultureInfo.InvariantCulture);
+        int e = s.IndexOfAny(['E', 'e']);
+        if (e >= 0)
+        {
+            var mantissa = s[..e].Replace(".", "");
+            int exp = int.Parse(s[(e + 1)..], CultureInfo.InvariantCulture);
+            int point = (s.IndexOf('.') is var p and >= 0 && p < e ? p : e) + exp;
+            s = point <= 0
+                ? "0." + new string('0', -point) + mantissa
+                : point >= mantissa.Length
+                    ? mantissa + new string('0', point - mantissa.Length)
+                    : mantissa[..point] + "." + mantissa[point..];
+        }
+        if (!s.Contains('.')) s += ".0";
+        return neg ? "-" + s : s;
+    }
+
     private static int Prec(string op) => op switch
     {
         "implies" => 1,
@@ -27,9 +53,10 @@ public static class AorgExprPrinter
             case LiteralExpr { Value: string s }: return "\"" + s.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\"";
             case LiteralExpr { Value: bool b }: return b ? "true" : "false";
             case LiteralExpr { Value: null }: return "null";
+            case LiteralExpr { Value: double d }: return FormatDouble(d);
             case LiteralExpr l: return Convert.ToString(l.Value, CultureInfo.InvariantCulture) ?? "";
             case TunableExpr t:
-                return FormattableString.Invariant($"tunable({t.DefaultVal}, {t.MinVal}..{t.MaxVal})");
+                return $"tunable({FormatDouble(t.DefaultVal)}, {FormatDouble(t.MinVal)}..{FormatDouble(t.MaxVal)})";
             case IdentExpr i: return i.Name;
             case MemberExpr m: return Print(m.Target, 8) + "." + m.Member;
             case SetLiteralExpr s: return "{" + string.Join(", ", s.Elements.Select(x => Print(x, 0))) + "}";
@@ -347,7 +374,7 @@ public static class InductiveInvariantProver
             foreach (var actor in spec.Actors)
             {
                 var script = new SmtScript();
-                var enc = new SymbolicEncoder(spec, script);
+                var enc = new SymbolicEncoder(spec, script, solver.Kind != "cvc5");
                 foreach (var h in actor.Handlers)
                 {
                     try
@@ -463,7 +490,7 @@ public static class InductiveInvariantProver
         {
             Session.Reset();
             var script = new SmtScript();
-            var enc = new SymbolicEncoder(spec, script);
+            var enc = new SymbolicEncoder(spec, script, solver.Kind != "cvc5");
             var pre = enc.FreshState(actor, "pre");
             var key = enc.Fresh(SSort.Str, "key");
 
@@ -693,19 +720,32 @@ public static class InductiveInvariantProver
                 Dictionary<string, List<string>> lemmasFor = new(StringComparer.Ordinal);
                 if (options.Strengthen)
                 {
-                    var candidates = GenerateCandidates(actor, quantVar, supported, ctis.Values.FirstOrDefault(c => c is not null), initial);
-                    var strong = Houdini(actor, supported.Concat(candidates).ToList());
-                    if (!strong.Unknown && strong.Error is null)
+                    try
                     {
-                        survivors = strong.Survivors;
-                        _strengthenedSets[actor.Name] = survivors;
-                        var nowProved = failing.Where(f => survivors.Any(s => s.Name == f.Name)).ToList();
-                        if (nowProved.Count > 0)
+                        var candidates = GenerateCandidates(actor, quantVar, supported, ctis.Values.FirstOrDefault(c => c is not null), initial);
+                        var strong = Houdini(actor, supported.Concat(candidates).ToList());
+                        if (strong.Unknown || strong.Error is not null)
+                            Notes.Add($"{actor.Name}: lemma search inconclusive ({strong.Error ?? "solver returned unknown"})");
+                        if (!strong.Unknown && strong.Error is null)
                         {
-                            var enc = EncodeActor(actor, survivors, []);
-                            foreach (var f in nowProved)
-                                lemmasFor[f.Name] = LemmaClosure(actor, enc, survivors, f);
+                            survivors = strong.Survivors;
+                            _strengthenedSets[actor.Name] = survivors;
+                            var nowProved = failing.Where(f => survivors.Any(s => s.Name == f.Name)).ToList();
+                            if (nowProved.Count > 0)
+                            {
+                                var enc = EncodeActor(actor, survivors, []);
+                                foreach (var f in nowProved)
+                                    lemmasFor[f.Name] = LemmaClosure(actor, enc, survivors, f);
+                            }
                         }
+                    }
+                    catch (SmtSolverException ex)
+                    {
+                        // Strengthening is best-effort: on a solver timeout, fall back to the unstrengthened result.
+                        RestartSession();
+                        lemmasFor.Clear();
+                        _strengthenedSets.Remove(actor.Name);
+                        Notes.Add($"{actor.Name}: lemma search abandoned ({ex.Message})");
                     }
                 }
 
@@ -904,7 +944,7 @@ public static class InductiveInvariantProver
             {
                 Session.Reset();
                 var script = new SmtScript();
-                var enc = new SymbolicEncoder(spec, script);
+                var enc = new SymbolicEncoder(spec, script, solver.Kind != "cvc5");
                 var key = enc.Fresh(SSort.Str, "key");
                 var states = new List<Dictionary<string, SVal>> { enc.InitialState(actor) };
                 var stepInfo = new List<(string Sel, List<(HandlerEnc Enc, string Guard)> Runs)>();
@@ -944,7 +984,12 @@ public static class InductiveInvariantProver
                 if (r == SmtSat.Unsat) return null;
 
                 var violVals = Session.GetValues(viol);
-                int firstViol = Enumerable.Range(0, depth).First(i => violVals[i].TryGetBool(out var b) && b) + 1;
+                int firstViol = Enumerable.Range(0, depth).FirstOrDefault(i => violVals[i].TryGetBool(out var b) && b, -1) + 1;
+                if (firstViol == 0)
+                {
+                    note = "Bounded search from the initial state was inconclusive (no violating step in the solver model).";
+                    return null;
+                }
                 var sels = Session.GetValues(stepInfo.Select(s => s.Sel).ToList());
                 var universe = Universe(actor);
                 var trace = new List<CounterexampleStep>();
@@ -1144,9 +1189,17 @@ public static class InductiveInvariantProver
                         var strong = StrengthenedSet(actor);
                         if (strong.Count > proven.Count)
                         {
-                            r = CheckEmits(actor, g, strong, out var cti2, out _, out var lemmas);
-                            if (r == SmtSat.Unsat) usedLemmas.AddRange(lemmas);
-                            else cti = cti2 ?? cti;
+                            try
+                            {
+                                var r2 = CheckEmits(actor, g, strong, out var cti2, out _, out var lemmas);
+                                if (r2 == SmtSat.Unsat) { r = r2; usedLemmas.AddRange(lemmas); }
+                                else cti = cti2 ?? cti;
+                            }
+                            catch (SmtSolverException)
+                            {
+                                // Best-effort: keep the counterexample from the unstrengthened check.
+                                RestartSession();
+                            }
                         }
                     }
                     if (r == SmtSat.Unknown)
@@ -1183,8 +1236,17 @@ public static class InductiveInvariantProver
             var proven = _inductiveSets.GetValueOrDefault(actor.Name) ?? [];
             var quantVar = proven.FirstOrDefault()?.QuantVar ?? "x";
             var cands = GenerateCandidates(actor, quantVar, proven, null, initial);
-            var h = Houdini(actor, proven.Concat(cands).ToList());
-            var result = h.Unknown || h.Error is not null ? proven : h.Survivors;
+            List<Pred> result;
+            try
+            {
+                var h = Houdini(actor, proven.Concat(cands).ToList());
+                result = h.Unknown || h.Error is not null ? proven : h.Survivors;
+            }
+            catch (SmtSolverException)
+            {
+                RestartSession();
+                result = proven;
+            }
             _strengthenedSets[actor.Name] = result;
             return result;
         }
@@ -1258,7 +1320,7 @@ public static class InductiveInvariantProver
 
                     Session.Reset();
                     var script = new SmtScript();
-                    var enc = new SymbolicEncoder(spec, script);
+                    var enc = new SymbolicEncoder(spec, script, solver.Kind != "cvc5");
                     var msg = enc.FreshPayload(_messages.GetValueOrDefault(m), "m");
                     foreach (var g in gs) script.Assert(enc.EncodeMessagePredicate(g.Contract.Predicate, g.Contract.QuantifierVar, msg));
                     script.Assert(Smt.Not(enc.EncodeMessagePredicate(a.Contract.Predicate, a.Contract.QuantifierVar, msg)));
