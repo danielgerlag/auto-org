@@ -25,7 +25,16 @@ public sealed record HumanApprovalRequest(
     IReadOnlyDictionary<string, object?> ActorStateSnapshot,
     string ActorKey = "__singleton__",
     string? KeyField = null,
-    string? EffectId = null);
+    string? EffectId = null)
+{
+    /// <summary>
+    /// Stable identity of this gate: the outbox effect id when known, otherwise a digest of the gate tuple.
+    /// Redelivery of the same outbox effect yields the same id.
+    /// </summary>
+    public string GateId => !string.IsNullOrWhiteSpace(EffectId)
+        ? EffectId
+        : "gate_" + ActorStateCodec.Digest("autoorg.gate.v1", CorrelationId, ActorName, ActorKey, RoleName, BoundHash)[..32];
+}
 
 public sealed record HumanApprovalDecision(bool Approved, string PrincipalId, string Reason)
 {

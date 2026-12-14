@@ -650,6 +650,10 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
             WrittenActors.Add(actorName);
             return inner.AcknowledgeAsync(actorName, key, batchId, ct);
         }
+        public Task<bool> TryClaimBatchAsync(string actorName, string key, string batchId, string owner, TimeSpan lease, CancellationToken ct = default)
+            => inner.TryClaimBatchAsync(actorName, key, batchId, owner, lease, ct);
+        public Task ReleaseBatchClaimAsync(string actorName, string key, string batchId, string owner, CancellationToken ct = default)
+            => inner.ReleaseBatchClaimAsync(actorName, key, batchId, owner, ct);
     }
 
     private static JsonNode SerializeOutbox(OutboxEffect eff) => eff switch

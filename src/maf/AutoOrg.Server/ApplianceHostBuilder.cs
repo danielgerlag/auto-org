@@ -182,7 +182,7 @@ public static class ApplianceHostBuilder
 
         if (clusterMode == "orleans")
         {
-            return BuildOrleansAppliance(builder, options, bundle, config, security, tools, externs, approvalBroker, disposables);
+            return BuildOrleansAppliance(builder, options, bundle, config, security, tools, externs, approvalBroker, approvalMode, approvalVerifier, disposables);
         }
 
         return await BuildFabricApplianceAsync(
@@ -597,9 +597,10 @@ public static class ApplianceHostBuilder
                     mode = "webhook",
                     pending = webhookBroker.ListPending().Select(r => new
                     {
-                        requestId = r.CorrelationId,
+                        requestId = r.GateId,
                         correlationId = r.CorrelationId,
                         actorName = r.ActorName,
+                        actorKey = r.ActorKey,
                         roleName = r.RoleName,
                         boundHash = r.BoundHash,
                         actorStateSnapshot = r.ActorStateSnapshot
@@ -647,21 +648,7 @@ public static class ApplianceHostBuilder
             string sig = obj["signatureHex"]?.GetValue<string>() ?? "";
 
             if (webhookBroker is not null)
-            {
-                var corrId = requestId ?? obj["correlationId"]?.GetValue<string>() ?? "";
-                var pending = webhookBroker.ListPending().FirstOrDefault(x => x.CorrelationId == corrId);
-                if (pending is null) return Results.NotFound(new { resolved = false, error = $"No pending webhook approval for '{corrId}'." });
-
-                var decision = new SignedApprovalDecision(
-                    pending.CorrelationId,
-                    obj["actorName"]?.GetValue<string>() ?? pending.ActorName,
-                    obj["roleName"]?.GetValue<string>() ?? pending.RoleName,
-                    obj["boundHash"]?.GetValue<string>() ?? pending.BoundHash,
-                    principal, approved, reason, sig);
-                if (!webhookBroker.TrySubmitSignedDecision(decision, out var err, out var conflict))
-                    return Results.Json(new { resolved = false, error = err }, statusCode: conflict ? 409 : 403);
-                return Results.Json(new { resolved = true });
-            }
+                return ApprovalDecisionBinding.SubmitWebhookDecision(webhookBroker, requestId, obj, principal, approved, reason, sig);
 
             if (string.IsNullOrWhiteSpace(requestId))
                 return Results.Json(new { resolved = false, error = "Missing requestId." }, statusCode: 400);
@@ -676,7 +663,8 @@ public static class ApplianceHostBuilder
             if (deferredInbox is not null && approvalBroker.GetPending().All(x => x.RequestId != requestId))
             {
                 return await deferredInbox.DecideAsync(
-                    engine, requestId, approved, principal, reason, sig, approvalVerifier, security, ctx, options.PodIp, ctx.RequestAborted);
+                    engine, requestId, approved, principal, reason, sig, approvalVerifier, security, ctx, options.PodIp, ctx.RequestAborted,
+                    ApprovalDecisionBinding.ExpiresAt(obj));
             }
 
             var pendingUi = approvalBroker.GetPending().FirstOrDefault(x => x.RequestId == requestId);
@@ -691,11 +679,13 @@ public static class ApplianceHostBuilder
             }
             else if (approvalVerifier is not null)
             {
-                var decision = new SignedApprovalDecision(
+                var decision = ApprovalDecisionBinding.Bind(new SignedApprovalDecision(
                     pendingUi.CorrelationId, pendingUi.ActorName, pendingUi.RoleName,
-                    pendingUi.BoundHash, principal, approved, reason, sig);
+                    pendingUi.BoundHash, principal, approved, reason, sig), obj, requestId, pendingUi.ActorKey);
                 if (!approvalVerifier.TryVerify(decision, out var err))
                     return Results.Json(new { resolved = false, error = err }, statusCode: 403);
+                if (!approvalVerifier.TryConsume(decision, out err))
+                    return Results.Json(new { resolved = false, error = err }, statusCode: 409);
             }
             else if (security.JwtEnabled)
             {
@@ -789,12 +779,16 @@ public static class ApplianceHostBuilder
         IReadOnlyList<IOrgToolAdapter> tools,
         IOrgExternDispatcher? externs,
         InteractiveApprovalBroker approvalBroker,
+        string approvalMode,
+        SignedApprovalVerifier? approvalVerifier,
         List<IDisposable> disposables)
     {
         if (options.EnableUi)
             throw new NotSupportedException("--ui is not supported with --cluster orleans (use --cluster none or --cluster rendezvous for embedded Visualizer UI).");
         if (options.Watch)
             throw new NotSupportedException("--watch is not supported with --cluster orleans (use rolling deploys or OrgActorGrain.MigrateStateAsync).");
+        if (approvalMode == "webhook" && HasApprovalGates(bundle.Spec))
+            throw new NotSupportedException("--approvals webhook is not supported with --cluster orleans; use --approvals deferred (GET /v1/approvals/pending, POST /v1/approvals/{requestId}/decide).");
 
         var memory = new ScopedMemoryBroker(bundle.Spec, config.MemoryBindings, config.BaseDirectory);
         var egressUrl = config.ServerBinding?.EgressWebhookUrl;
@@ -804,8 +798,11 @@ public static class ApplianceHostBuilder
 
         builder.Services.AddSingleton(bundle);
         builder.Services.AddSingleton(memory);
+        builder.Services.AddSingleton(sp =>
+            new OrleansApprovalGateway(bundle, sp.GetRequiredService<IGrainFactory>(), config, autoApprove: approvalMode == "auto"));
         builder.Services.AddSingleton<IOrleansEffectHost>(sp =>
-            new DeclarativeOrleansEffectHost(bundle, sp.GetRequiredService<IGrainFactory>(), tools, externs, memory, egressUrl, egressSecret, egressHttp));
+            new DeclarativeOrleansEffectHost(bundle, sp.GetRequiredService<IGrainFactory>(), tools, externs, memory, egressUrl, egressSecret, egressHttp,
+                sp.GetRequiredService<OrleansApprovalGateway>()));
 
         builder.UseOrleans(silo =>
         {
@@ -993,6 +990,45 @@ public static class ApplianceHostBuilder
             return Results.Json(new { ok = true, storeName, action, promoted = count });
         });
 
+        var approvalGateway = app.Services.GetRequiredService<OrleansApprovalGateway>();
+        app.MapGet("/v1/approvals/pending", async (HttpContext ctx, CancellationToken reqCt) =>
+        {
+            if (!security.AuthorizeRead(ctx))
+                return Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401);
+            var parked = await approvalGateway.Inbox.ListAsync(reqCt).ConfigureAwait(false);
+            return Results.Json(new
+            {
+                mode = "deferred",
+                interactive = false,
+                pending = parked.Select(r => new
+                {
+                    r.RequestId, r.CorrelationId, r.ActorName, r.ActorKey, r.RoleName, r.BoundHash, r.ActorStateSnapshot, r.RequestedAt
+                })
+            });
+        });
+
+        app.MapPost("/v1/approvals/{requestId}/decide", async (string requestId, HttpContext ctx) =>
+        {
+            using var reader = new StreamReader(ctx.Request.Body, Encoding.UTF8);
+            var rawBody = await reader.ReadToEndAsync(ctx.RequestAborted);
+            if (!ServerJsonHelpers.TryParseJsonObject(rawBody, out var obj, out var parseErr))
+                return Results.Json(new { resolved = false, error = parseErr }, statusCode: 400);
+
+            bool approved = obj!["approved"] is null || obj["approved"]!.GetValue<bool>();
+            string principal = obj["principal"]?.GetValue<string>() is { Length: > 0 } p ? p : "operator@local";
+            string reason = obj["reason"]?.GetValue<string>() is { Length: > 0 } r ? r : (approved ? "Approved via aorg-server" : "Rejected via aorg-server");
+            string sig = obj["signatureHex"]?.GetValue<string>() ?? "";
+            if (approvalVerifier is null)
+            {
+                var denied = security.UnsignedApprovalFailure(ctx);
+                if (denied is not null)
+                    return denied;
+            }
+            return await approvalGateway.Inbox.DecideAsync(
+                approvalGateway.SubmitGrantedAsync, requestId, approved, principal, reason, sig, approvalVerifier, security, ctx,
+                options.PodIp, ctx.RequestAborted, ApprovalDecisionBinding.ExpiresAt(obj));
+        });
+
         app.MapGet("/openapi.json", (HttpContext ctx) =>
             !security.AuthorizeRead(ctx)
                 ? Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401)
@@ -1010,6 +1046,17 @@ public static class ApplianceHostBuilder
         var built = new BuiltApplianceServer { App = app, Engine = null, ApprovalBroker = approvalBroker };
         foreach (var d in disposables) built.TrackDisposable(d);
         return built;
+    }
+
+    private static bool HasApprovalGates(OrgSpec spec)
+    {
+        static bool Any(IEnumerable<ActorStmt> body) => body.Any(stmt => stmt switch
+        {
+            RequestApprovalStmt => true,
+            IfStmt branch => Any(branch.ThenBranch) || Any(branch.ElseBranch),
+            _ => false
+        });
+        return spec.Actors.Any(a => a.Handlers.Any(h => Any(h.Body)));
     }
 
     private static bool FixedTimeStringEquals(string? a, string b)
@@ -1094,7 +1141,8 @@ internal sealed class DeclarativeOrleansEffectHost(
     ScopedMemoryBroker memory,
     string? egressUrl = null,
     string? egressSecret = null,
-    HttpClient? egressHttp = null) : IOrleansEffectHost
+    HttpClient? egressHttp = null,
+    OrleansApprovalGateway? approvals = null) : IOrleansEffectHost
 {
     private readonly Dictionary<string, IOrgToolAdapter> _tools = tools.ToDictionary(t => t.ToolName, StringComparer.Ordinal);
     private readonly Dictionary<string, ActorDecl> _actors = bundle.Spec.Actors.ToDictionary(a => a.Name, StringComparer.Ordinal);
@@ -1169,6 +1217,20 @@ internal sealed class DeclarativeOrleansEffectHost(
                     PayloadJson = new Dictionary<string, string>(item.ArgsJson, StringComparer.Ordinal)
                 };
                 await OrleansOrgRouter.DeliverAsync(grains, targetActor, targetKey, nextDto).ConfigureAwait(false);
+                break;
+
+            case "request_approval":
+                if (approvals is null)
+                    throw new InvalidOperationException($"No approval inbox is configured for '{item.TargetOrTool}' gate on {actorName}[{entityKey}].");
+                await approvals.ParkAsync(new HumanApprovalRequest(
+                    correlationId,
+                    actorName,
+                    item.TargetOrTool,
+                    item.OpOrMsgType,
+                    item.ArgsJson.ToDictionary(kv => kv.Key, kv => ServerJsonHelpers.DeserializeScalar(kv.Value), StringComparer.Ordinal),
+                    entityKey,
+                    _actors.TryGetValue(actorName, out var gated) ? gated.KeyBy?.Name : null,
+                    string.IsNullOrWhiteSpace(item.IdempotencyKey) ? null : item.IdempotencyKey), ct).ConfigureAwait(false);
                 break;
         }
     }

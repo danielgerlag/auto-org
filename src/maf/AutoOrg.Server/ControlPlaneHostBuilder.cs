@@ -834,7 +834,8 @@ public static class ControlPlaneHostBuilder
             if (m.DeferredInbox is not null && m.ApprovalBroker.GetPending().All(x => x.RequestId != requestId))
             {
                 return await m.DeferredInbox.DecideAsync(
-                    m.Engine, requestId, approved, principal, reason, sig, m.ApprovalVerifier, sec, ctx, options.PodIp, reqCt);
+                    m.Engine, requestId, approved, principal, reason, sig, m.ApprovalVerifier, sec, ctx, options.PodIp, reqCt,
+                    ApprovalDecisionBinding.ExpiresAt(obj));
             }
 
             var pendingUi = m.ApprovalBroker.GetPending().FirstOrDefault(x => x.RequestId == requestId);
@@ -847,9 +848,13 @@ public static class ControlPlaneHostBuilder
             }
             else if (m.ApprovalVerifier is not null)
             {
-                var dec = new SignedApprovalDecision(pendingUi.CorrelationId, pendingUi.ActorName, pendingUi.RoleName, pendingUi.BoundHash, principal, approved, reason, sig);
+                var dec = ApprovalDecisionBinding.Bind(
+                    new SignedApprovalDecision(pendingUi.CorrelationId, pendingUi.ActorName, pendingUi.RoleName, pendingUi.BoundHash, principal, approved, reason, sig),
+                    obj, requestId, pendingUi.ActorKey);
                 if (!m.ApprovalVerifier.TryVerify(dec, out var err))
                     return Results.Json(new { resolved = false, error = err }, statusCode: 403);
+                if (!m.ApprovalVerifier.TryConsume(dec, out err))
+                    return Results.Json(new { resolved = false, error = err }, statusCode: 409);
             }
             else if (sec.JwtEnabled)
             {

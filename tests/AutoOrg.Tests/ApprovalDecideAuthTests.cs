@@ -524,6 +524,75 @@ public sealed class ApprovalDecideAuthTests
         return await WaitForRequestId(http, "/v1/approvals/pending", adminKey);
     }
 
+    [Fact]
+    public async Task OrleansDecide_ListsParkedGateAndDeliversSignedApprovalToTheGrain()
+    {
+        var tmp = NewDir();
+        try
+        {
+            var spec = await WriteSpec(tmp);
+            const string secret = "approval-secret-for-orleans";
+            var bindings = Path.Combine(tmp, "orl.toml");
+            await File.WriteAllTextAsync(bindings, $"""
+                [server]
+                approval_hmac_secret = "{secret}"
+                approval_role.FinanceLead = "*@finance.corp"
+                """);
+
+            var webhookBindings = Path.Combine(tmp, "orl-webhook.toml");
+            await File.WriteAllTextAsync(webhookBindings, $"""
+                [server]
+                approval_hmac_secret = "{secret}"
+                approval_webhook_url = "http://127.0.0.1:9/notify"
+                """);
+            await Assert.ThrowsAsync<NotSupportedException>(async () => await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
+            {
+                SpecPath = spec, BindingsPath = webhookBindings, MockTools = true, ApprovalModeOverride = "webhook",
+                ClusterMode = "orleans", OrleansUseLocalhost = true, Port = FreePort()
+            }));
+
+            var port = FreePort();
+            await using var server = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
+            {
+                SpecPath = spec, BindingsPath = bindings, MockTools = true, ApprovalModeOverride = "deferred",
+                ClusterMode = "orleans", OrleansUseLocalhost = true,
+                OrleansSiloPort = FreePort(), OrleansGatewayPort = FreePort(),
+                BindHost = "127.0.0.1", Port = port, PodIp = "127.0.0.1",
+                PodIpOrigin = AdvertisedAddressResolver.ConfigSource
+            });
+            await server.App.StartAsync();
+            using var http = Client(port);
+            await PostClaim(http, "/v1/ingress/Gate/Claim", "C-ORL", 300);
+            var requestId = await WaitForRequestId(http, "/v1/approvals/pending");
+            Assert.False(await Paid(http, "/v1/state/Gate/C-ORL"));
+
+            var unsigned = await PostDecide(http, $"/v1/approvals/{requestId}/decide");
+            Assert.Equal(HttpStatusCode.Forbidden, unsigned.Status);
+
+            var verifier = new SignedApprovalVerifier("DeferredGate", secret);
+            var expiresAt = DateTimeOffset.UtcNow.AddMinutes(5).ToUnixTimeSeconds();
+            var body = JsonSerializer.Serialize(new
+            {
+                approved = true,
+                principal = "cfo@finance.corp",
+                expiresAt,
+                signatureHex = verifier.SignGate("C-ORL", "Gate", "C-ORL", "FinanceLead", "C-ORL", requestId, "cfo@finance.corp", true, expiresAt)
+            });
+            var ok = await PostDecide(http, $"/v1/approvals/{requestId}/decide", body: body);
+            Assert.Equal(HttpStatusCode.OK, ok.Status);
+            Assert.True(await Paid(http, "/v1/state/Gate/C-ORL"));
+            Assert.Equal(0, await PendingCount(http, "/v1/approvals/pending", null));
+
+            var replay = await PostDecide(http, $"/v1/approvals/{requestId}/decide", body: body);
+            Assert.Equal(HttpStatusCode.NotFound, replay.Status);
+            await server.App.StopAsync();
+        }
+        finally
+        {
+            TryDelete(tmp);
+        }
+    }
+
     private static string? ErrorOf(string body)
         => JsonDocument.Parse(body).RootElement.TryGetProperty("error", out var error) ? error.GetString() : null;
 
