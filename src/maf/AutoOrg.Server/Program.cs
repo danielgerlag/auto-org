@@ -63,7 +63,8 @@ string C(string code, string s) => color ? $"\x1b[{code}m{s}\x1b[0m" : s;
 
 Console.WriteLine($"[aorg-server] advertised address {options.PodIp} ({options.PodIpOrigin})");
 
-await using var server = await ApplianceHostBuilder.BuildAsync(options);
+var startupBudget = StartupRetry.BudgetFromEnvironment(Environment.GetEnvironmentVariable("AORG_STARTUP_RETRY_SEC"));
+await using var server = await StartupRetry.RunAsync(ct => ApplianceHostBuilder.BuildAsync(options, ct), startupBudget, Console.Error);
 var displayHost = options.BindHost == "0.0.0.0" ? "127.0.0.1" : options.BindHost;
 var adminOrPort = options.AdminPort ?? options.Port;
 Console.WriteLine(
