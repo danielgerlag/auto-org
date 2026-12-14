@@ -43,6 +43,9 @@ pip install --pre autoorg-langgraph
 pip install --pre "autoorg-langgraph[deepagents]"
 ```
 
+To use Claude or GPT models through your Copilot account, see
+[GitHub Copilot models](/copilot). No extra Python package is required.
+
 Or install from source when working inside this repository:
 
 ```bash

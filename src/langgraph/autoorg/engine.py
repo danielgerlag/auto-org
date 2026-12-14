@@ -115,6 +115,17 @@ class AutoOrgLangGraphEngine:
                 region=self.bedrock_settings.region,
             )
 
+        from .github_copilot_drivers import (
+            create_github_copilot_openai_client,
+            resolve_github_copilot_settings,
+            validate_github_copilot_bindings,
+        )
+        self.github_copilot_settings = resolve_github_copilot_settings(self.bindings)
+        self.github_copilot_client = (
+            create_github_copilot_openai_client(self.github_copilot_settings)
+            if validate_github_copilot_bindings(self.bindings) else None
+        )
+
         self.openrouter_settings = resolve_openrouter_settings(self.bindings)
         self.openrouter_client: Any = None
         if bindings_use_openrouter(self.bindings):
@@ -248,6 +259,8 @@ class AutoOrgLangGraphEngine:
             bedrock_settings=self.bedrock_settings,
             openrouter=self.openrouter_client,
             openrouter_settings=self.openrouter_settings,
+            github_copilot=self.github_copilot_client,
+            github_copilot_settings=self.github_copilot_settings,
         )
 
         if checkpointer is not None:
@@ -284,6 +297,8 @@ class AutoOrgLangGraphEngine:
                 pass
         self.telemetry.flush_and_close()
         self._close_checkpointer()
+        if self.github_copilot_client is not None:
+            self.github_copilot_client.close()
 
     def __enter__(self) -> AutoOrgLangGraphEngine:
         return self

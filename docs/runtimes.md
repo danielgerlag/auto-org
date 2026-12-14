@@ -56,6 +56,7 @@ done = graph.invoke(Command(resume={"approved": True, "principal": "manager@exam
 ```
 
 - **`CapabilityStoreProxy`.** Wraps LangGraph's native `BaseStore`, routing `propose` writes into `("staging", store_name)` until curated.
+- **GitHub Copilot models.** Use `provider = "github_copilot"` for Claude or GPT models through your Copilot account. See [setup instructions](/copilot).
 - **Declarative Deep Agents (`provider = "deepagents"`).** Install `autoorg-langgraph[deepagents]` and set `provider = "deepagents"` on any model tier in `bindings/aorg.<env>.toml`. The runtime executes that agent on `create_deep_agent(...)` with `.aorg` tool filtering (`AgentMiddleware`), an ephemeral `StateBackend`, and hard `max_turns`/`max_tokens` ceilings, without changing the `.aorg` file. Set `backend_provider = "bedrock"` or `backend_provider = "openrouter"` to run that harness on Bedrock Converse or OpenRouter instead of Foundry.
 - **Cross-correlation guard.** `assert_embedded_graph_safe(bundle)` statically rejects single-thread LangGraph embedding if an org contains singleton actors, which require Ray or Dapr actor backends instead.
 
