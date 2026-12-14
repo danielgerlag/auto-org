@@ -3,7 +3,7 @@
   "orgName": "TutorialVideoStudio",
   "orgVersion": "0.3.0",
   "contractSha256": "47b731352db486d21ead483917a68b9bf2c270ac2dbb4fd93aca740917ca81c2",
-  "lawSha256": "f3117051ba80d5821e4ec14cd9f29299377fa4f36739216c58fa734f97791e43",
+  "lawSha256": "3033fdc38f985903eed1cc96431e880db7e83d2045c8e5e1968467cdcd20dfee",
   "attestation": {
     "tier": "dev_bfs",
     "passed": true,
@@ -12,7 +12,7 @@
     "propertiesProved": [
       "NeverPublishWithoutProducerAndQA"
     ],
-    "verifierVersion": "aorg/1.0.0"
+    "verifierVersion": "aorg/0.1.0-preview.5"
   },
   "ir": {
     "name": "TutorialVideoStudio",

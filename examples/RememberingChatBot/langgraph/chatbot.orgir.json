@@ -3,7 +3,7 @@
   "orgName": "RememberingChatBot",
   "orgVersion": "0.1.0",
   "contractSha256": "6986c7fccf332abfd73a95cdc82f692b4c00d787e23fb1ab9d777253b159786d",
-  "lawSha256": "c266da5c2f963a2f2f2c5a1f51e4e24814a16df94e3349755a79d90c5402f0f4",
+  "lawSha256": "2a9c237d47a90100c38afbaec14b6ba57884cd72674ae48faa46e32528ca3087",
   "attestation": {
     "tier": "dev_bfs",
     "passed": true,
@@ -12,7 +12,7 @@
     "propertiesProved": [
       "BlockedNeverLeaksUnblockedReply"
     ],
-    "verifierVersion": "aorg/1.0.0"
+    "verifierVersion": "aorg/0.1.0-preview.5"
   },
   "ir": {
     "name": "RememberingChatBot",

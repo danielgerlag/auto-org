@@ -3,7 +3,7 @@
   "orgName": "SimpleSupportDesk",
   "orgVersion": "0.1.0",
   "contractSha256": "6db36aafff9753a595d3288f7e0d7897fb4dfcc8dbb086bb27ea338fd2414ae8",
-  "lawSha256": "c46420b105e1a8a54e6f199ce32bc3d13facd00227a4788be766c1c5cb78b4d9",
+  "lawSha256": "bee7814be1895ab8131881451ef6700fb48077f585c8e5e6b2764740f805545d",
   "attestation": {
     "tier": "dev_bfs",
     "passed": true,
@@ -12,7 +12,7 @@
     "propertiesProved": [
       "HighRefundRequiresManager"
     ],
-    "verifierVersion": "aorg/1.0.0"
+    "verifierVersion": "aorg/0.1.0-preview.5"
   },
   "ir": {
     "name": "SimpleSupportDesk",
