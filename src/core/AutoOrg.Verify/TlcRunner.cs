@@ -79,7 +79,8 @@ public static partial class TlcRunner
 
     public static bool IsAvailable() => FindJavaBinary() is not null && FindTla2ToolsJar() is not null;
 
-    public static TlcRunResult VerifyFile(string tlaPath, string cfgPath, string verifyName, int timeoutSeconds = 120)
+    /// <param name="workers">TLC worker threads (default `auto`). Only a single worker guarantees a shortest counterexample.</param>
+    public static TlcRunResult VerifyFile(string tlaPath, string cfgPath, string verifyName, int timeoutSeconds = 120, int? workers = null)
     {
         var java = FindJavaBinary()
             ?? throw new InvalidOperationException("Java runtime not found. Install Temurin 21 via `mise install` (mise.toml) or set JAVA_HOME.");
@@ -103,7 +104,11 @@ public static partial class TlcRunner
         psi.ArgumentList.Add(jar);
         psi.ArgumentList.Add("tlc2.TLC");
         psi.ArgumentList.Add("-workers");
-        psi.ArgumentList.Add("auto");
+        psi.ArgumentList.Add(workers is int w ? w.ToString(CultureInfo.InvariantCulture) : "auto");
+        // Check liveness once the state space is complete, like the BFS checker: a reachable safety violation is
+        // always reported before a temporal one (TLC's periodic liveness checks could otherwise report the latter first).
+        psi.ArgumentList.Add("-lncheck");
+        psi.ArgumentList.Add("final");
         psi.ArgumentList.Add("-cleanup");
         psi.ArgumentList.Add("-deadlock");
         psi.ArgumentList.Add("-config");
@@ -149,7 +154,7 @@ public static partial class TlcRunner
         }
     }
 
-    public static TlcRunResult VerifyOrgSpec(OrgSpec spec, VerifyDecl verify, string? emitDir = null, int timeoutSeconds = 120)
+    public static TlcRunResult VerifyOrgSpec(OrgSpec spec, VerifyDecl verify, string? emitDir = null, int timeoutSeconds = 120, int? workers = null)
     {
         bool temp = string.IsNullOrWhiteSpace(emitDir);
         var dir = temp
@@ -163,7 +168,7 @@ public static partial class TlcRunner
             var cfgPath = Path.Combine(dir, $"{modName}.cfg");
             File.WriteAllText(tlaPath, TlaEmitter.EmitTlaModule(spec, verify));
             File.WriteAllText(cfgPath, TlaEmitter.EmitTlcConfig(spec, verify));
-            return VerifyFile(tlaPath, cfgPath, verify.Name, timeoutSeconds);
+            return VerifyFile(tlaPath, cfgPath, verify.Name, timeoutSeconds, workers);
         }
         finally
         {
