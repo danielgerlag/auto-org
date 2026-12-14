@@ -463,7 +463,8 @@ public static class AorgCliRunner
         }
 
         int totalStates = 0, totalTrans = 0;
-        bool externalFormalVerified = backend == "tlc";
+        // strict_formal requires an external checker to have passed every verification block.
+        bool externalFormalVerified = backend != "bfs" && spec.Verifications.Count > 0;
         var provedProps = new List<string>();
         foreach (var v in spec.Verifications)
         {
@@ -501,7 +502,7 @@ public static class AorgCliRunner
                     stderr.WriteLine($"{et.Fail("[APALACHE FAIL]")} {v.Name}: {apa.Summary}");
                     return 1;
                 }
-                externalFormalVerified = apa.UsedExternalSolver;
+                externalFormalVerified &= apa.UsedExternalSolver;
                 totalStates += rep.ExploredStates;
                 totalTrans += rep.TransitionsExplored;
             }
@@ -513,7 +514,7 @@ public static class AorgCliRunner
                     stderr.WriteLine($"{et.Fail("[Z3 FAIL]")} {v.Name}: {z3.Summary}");
                     return 1;
                 }
-                externalFormalVerified = z3.UsedExternalSolver;
+                externalFormalVerified &= z3.UsedExternalSolver;
                 totalStates += rep.ExploredStates;
                 totalTrans += rep.TransitionsExplored;
             }
@@ -527,11 +528,11 @@ public static class AorgCliRunner
         }
 
         var tier = externalFormalVerified ? "strict_formal" : "dev_bfs";
-        var prover = backend switch
+        var prover = (backend, externalFormalVerified) switch
         {
-            "tlc" => $"aorg/{CliTheme.Version}+TLC",
-            "apalache" => $"aorg/{CliTheme.Version}+Apalache",
-            "z3" when externalFormalVerified => $"aorg/{CliTheme.Version}+Z3",
+            ("tlc", true) => $"aorg/{CliTheme.Version}+TLC",
+            ("apalache", true) => $"aorg/{CliTheme.Version}+Apalache",
+            ("z3", true) => $"aorg/{CliTheme.Version}+Z3",
             _ => $"aorg/{CliTheme.Version}"
         };
         var attest = new ProofAttestation(tier, true, totalStates, totalTrans, provedProps, prover);
