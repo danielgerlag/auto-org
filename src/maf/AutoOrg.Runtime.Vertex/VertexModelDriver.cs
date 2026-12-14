@@ -131,10 +131,13 @@ public sealed class VertexChatDriver : IOrgModelDriver
     /// <summary>Embeds memory text with a Vertex AI embedding model such as <c>gemini-embedding-001</c>.</summary>
     public Func<string, string, float[]?>? TryCreateEmbedder()
     {
-        var client = _client.Value;
-        if (client is null) return null;
+        // The engine asks every driver for an embedder at startup. Resolve credentials only when
+        // a memory store actually embeds text, so startup does not depend on them.
+        if (!UsesVertex(_config)) return null;
         return (model, text) =>
         {
+            var client = _client.Value;
+            if (client is null) return null;
             var generator = _embedders.GetOrAdd(model, m => client.AsIEmbeddingGenerator(m));
             var embedding = generator.GenerateAsync([text]).GetAwaiter().GetResult();
             return embedding.Count == 0 ? null : embedding[0].Vector.ToArray();
