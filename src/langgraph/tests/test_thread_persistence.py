@@ -121,7 +121,11 @@ def test_bad_tool_calls_return_errors_and_emit_ids_derive_from_inbound_envelope(
     emitted, escalated = run("env-7")
     assert not escalated
     assert [e["payload"] for e in emitted] == [{"n": 1, "score": 2.5}, {"n": 2, "score": 0.5}]
-    assert [e["envelope_id"] for e in emitted] == ["lg_ag_Agent_env-7_1", "lg_ag_Agent_env-7_2"]
+    from autoorg.agent_runner import agent_emit_envelope_id
+    assert [e["envelope_id"] for e in emitted] == [agent_emit_envelope_id("Agent", "env-7", i) for i in (1, 2)]
+    assert agent_emit_envelope_id("Agent", "env-7", 1) == "agt_" + __import__("hashlib").sha256(
+        b"".join(len(p).to_bytes(4, "big") + p for p in (b"autoorg.agent_emit.v1", b"Agent", b"env-7", b"1"))
+    ).hexdigest()[:32]
     assert all(f.startswith("ERROR:") for f in tool_feedback[:5]) and tool_feedback[5].startswith("Queued")
     assert "unknown tool" in tool_feedback[0] and "not valid JSON" in tool_feedback[1]
     assert "missing required" in tool_feedback[2] and "Non-finite" in tool_feedback[4]

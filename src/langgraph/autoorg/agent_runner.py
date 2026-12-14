@@ -17,6 +17,7 @@ import uuid
 from langgraph.graph import END, START, StateGraph
 from openai import OpenAI
 
+from autoorg_core.actor_store import identity_digest
 from autoorg_core.bindings import resolve_model_provider
 from autoorg_core.compaction import compact_messages, resolve_compaction
 from autoorg_core.kernel import OrgContractViolationError, eval_decision
@@ -51,6 +52,11 @@ def _coerce_value(val: Any, aorg_type: str) -> Any:
             raise ValueError(f"Non-finite Float value {val!r} is not allowed.")
         return f
     return str(val)
+
+
+def agent_emit_envelope_id(agent_name: str, inbound_envelope_id: str, ordinal: int) -> str:
+    """Matches .NET `OrgFabricEngine.AgentEmitEnvelopeId`, so both runtimes dedup a redelivered activation."""
+    return "agt_" + identity_digest("autoorg.agent_emit.v1", agent_name, inbound_envelope_id, str(ordinal))[:32]
 
 
 class _ToolCallError(Exception):
@@ -443,7 +449,7 @@ class LangGraphAgentRunner:
             with emit_ordinal_lock:
                 emit_ordinal[0] += 1
                 ordinal = emit_ordinal[0]
-            return f"lg_ag_{agent_name}_{inbound_envelope_id}_{ordinal}"
+            return agent_emit_envelope_id(agent_name, inbound_envelope_id, ordinal)
 
         # 1A. Typed `emit_<Msg>_to_<Target>` tools
         for route in agent_ir["emits"]:
