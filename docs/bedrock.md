@@ -1,6 +1,6 @@
 ---
 title: Amazon Bedrock provider
-description: Run auto-org model and judge calls on Amazon Bedrock with the standard AWS credential chain and no Azure identity.
+description: Run auto-org model and judge calls on Amazon Bedrock with an Amazon Bedrock API key or the standard AWS credential chain, and no Azure identity.
 ---
 
 # Amazon Bedrock provider
@@ -16,6 +16,7 @@ Foundry embeddings (`backend = "foundry_embeddings"`) are unchanged and still ne
 ```toml
 [bedrock]
 region = "us-east-1"          # or "${AWS_REGION}". Falls back to AWS_REGION, AWS_DEFAULT_REGION, BEDROCK_REGION.
+# api_key = "${BEDROCK_KEY}"  # optional Amazon Bedrock API key. Or set AWS_BEARER_TOKEN_BEDROCK. See Credentials.
 # profile = "dev"             # optional shared-credentials profile. Omit on ECS so the task role is used.
 # endpoint_url = "https://vpce-....amazonaws.com"  # optional interface endpoint. Or set BEDROCK_ENDPOINT_URL.
 
@@ -71,7 +72,49 @@ pip install 'autoorg-langgraph[bedrock,deepagents]'
 
 ## Credentials
 
-auto-org does not read an API key. The AWS SDK default chain is used:
+Bedrock calls authenticate in this order. The first one found is used:
+
+1. `[bedrock].api_key`, an Amazon Bedrock API key
+2. `AWS_BEARER_TOKEN_BEDROCK`, the standard environment variable for an Amazon Bedrock API key
+3. AWS Signature Version 4 with `[bedrock].profile`, or the AWS SDK default chain when no profile is set
+
+When an API key is found, the key is sent as a bearer token and `[bedrock].profile` and the credential chain are not read, even if they are set. Both runtimes behave the same way, and Deep Agents tiers with `backend_provider = "bedrock"` use the same key.
+
+### API keys
+
+An Amazon Bedrock API key authenticates only to Bedrock, so it is a simple way to call Bedrock from a host that has no AWS identity, such as a laptop, a CI job, or a server running in another cloud.
+
+```bash
+export AWS_BEARER_TOKEN_BEDROCK="<your key>"
+export AWS_REGION=us-west-2
+```
+
+Or reference any environment variable from the bindings file. Values in the bindings file expand `${VAR}` from the environment and from a `.env` file next to it, so the key itself never has to be written into the file:
+
+```toml
+[bedrock]
+region = "us-west-2"
+api_key = "${BEDROCK_KEY}"
+```
+
+An unset variable leaves `api_key` empty, and auto-org falls back to the next source in the list above.
+
+Create a key in one of these ways:
+
+- **Short-term key (recommended).** In the Bedrock console, open **API keys** and generate a short-term key, or generate one in code from your current AWS credentials with the `aws-bedrock-token-generator` package (Python, Java, and JavaScript). A short-term key lasts up to 12 hours, or less if the credentials that signed it expire sooner, and it carries the permissions of the identity that created it. That identity needs `bedrock:CallWithBearerToken` in addition to the Bedrock actions under IAM.
+- **Long-term key.** In the Bedrock console, generate a long-term key, or create one for an IAM user with `aws iam create-service-specific-credential --user-name <user> --service-name bedrock.amazonaws.com`. The key carries that user's permissions. Give the user only the Bedrock policy under IAM, set an expiry, and rotate the key.
+
+Security notes:
+
+- Treat the key like a password. Pass it through an environment variable or a secret store, and do not commit it to a bindings file.
+- auto-org does not log the key. Settings and deploy plans show it as `***`.
+- The key is only sent over HTTPS. A key with an `http://` `[bedrock].endpoint_url` fails validation.
+- Prefer roles where you have them. On ECS, EC2, and EKS, the task or instance role needs no key at all.
+- A rejected key fails the call with Bedrock's `AccessDeniedException` (for example, `Authentication failed: Please make sure your API Key is valid.`). Agent turns escalate with that error, and judges return `Uncertain` with the same message in the flight summary.
+
+### AWS credential chain
+
+Without an API key, the AWS SDK default chain is used:
 
 1. `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and optional `AWS_SESSION_TOKEN`
 2. the shared credentials file (`~/.aws/credentials`), optionally selected with `[bedrock].profile` or, when profile is omitted, `AWS_PROFILE`
@@ -82,6 +125,7 @@ On ECS, set the task role and the region. Do not put access keys in the task def
 
 | Variable | When |
 | :--- | :--- |
+| `AWS_BEARER_TOKEN_BEDROCK` | Amazon Bedrock API key, if `[bedrock].api_key` is omitted |
 | `AWS_REGION` or `AWS_DEFAULT_REGION` or `BEDROCK_REGION` | Region, if `[bedrock].region` is omitted |
 | `AWS_PROFILE` | Named profile when `[bedrock].profile` is omitted. Leave unset on ECS |
 | `BEDROCK_ENDPOINT_URL` | Custom or VPC endpoint, if `[bedrock].endpoint_url` is omitted |
@@ -89,9 +133,21 @@ On ECS, set the task role and the region. Do not put access keys in the task def
 
 `[foundry].endpoint` and `az login` are not required when every model tier and judge tier is `bedrock` and no memory uses `foundry_embeddings`.
 
+### Deployed servers
+
+`aorg deploy` stores a key in the target cloud's secret store and sets `AWS_BEARER_TOKEN_BEDROCK` on the server:
+
+| Target | Flag | Stored as |
+| :--- | :--- | :--- |
+| AWS (ECS or EC2) | `--bedrock-api-key <key>` | Secrets Manager `<stack>/bedrock-api-key` (CloudFormation parameter `BedrockApiKey`). An update without the flag keeps the previous key |
+| Google Cloud | `--bedrock-api-key <key>` | Secret Manager `<stack>-bedrock-api-key` (Terraform variable `bedrock_api_key`) |
+| Kubernetes | `--bedrock-api-key <key>` | The chart Secret, or your own Secret through `secrets.envFromSecrets` |
+
+Deploys never read the key from your shell environment, so a short-term key you use locally is not shipped by accident. Use a long-term key for a long-running server, or prefer the task or instance role on AWS. See [AWS](./deploy-aws.md), [Google Cloud](./deploy-gcp.md), and [Kubernetes](./deploy-kubernetes.md).
+
 ## IAM
 
-Attach this policy to the ECS task role (or the instance profile). Converse is authorized as `bedrock:InvokeModel`. ConverseStream is `bedrock:InvokeModelWithResponseStream`.
+Attach this policy to the ECS task role (or the instance profile), or to the IAM identity behind an API key. Converse is authorized as `bedrock:InvokeModel`. ConverseStream is `bedrock:InvokeModelWithResponseStream`.
 
 ```json
 {

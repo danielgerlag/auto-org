@@ -297,7 +297,7 @@ mode = "calibrated_logprobs"
 # deployment = "us.amazon.nova-lite-v1:0"
 # mode = "constrained_token"
 
-# Google Vertex AI alternative (Gemini, Application Default Credentials, no API key). See /vertex.
+# Google Vertex AI alternative (Gemini, Application Default Credentials or a Vertex AI API key). See /vertex.
 # [vertex]
 # project = "my-gcp-project"
 # location = "global"
