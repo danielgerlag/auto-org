@@ -7,8 +7,8 @@
   "attestation": {
     "tier": "dev_bfs",
     "passed": true,
-    "exploredStates": 355,
-    "transitionsExplored": 763,
+    "exploredStates": 455,
+    "transitionsExplored": 1015,
     "propertiesProved": [
       "BoundedChatterStorm",
       "NeverTalksToSelf"

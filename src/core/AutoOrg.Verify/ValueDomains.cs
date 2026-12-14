@@ -276,10 +276,22 @@ public sealed class ValueDomains
         var consts = ConstsOf(key).Strs;
         var set = new SortedSet<string>(consts, StringComparer.Ordinal);
         foreach (var u in user) set.Add(u.ToString() ?? "");
-        // Always keep one value that no comparison in the spec singles out ("any other string").
-        if (set.All(consts.Contains)) set.Add(otherValue);
+        if (_relational.Contains(Find(key)))
+        {
+            // Values compared with each other need shared "other" values so both equal and unequal pairs exist.
+            set.Add(SharedOtherA);
+            set.Add(SharedOtherB);
+        }
+        else if (set.All(consts.Contains))
+        {
+            // Always keep one value that no comparison in the spec singles out ("any other string").
+            set.Add(otherValue);
+        }
         return set.Cast<object>().ToList();
     }
+
+    private const string SharedOtherA = "str_a";
+    private const string SharedOtherB = "str_b";
 
     private static long ClampToInt(double d) => (long)Math.Clamp(d, int.MinValue + 1.0, int.MaxValue - 1.0);
 
@@ -337,6 +349,13 @@ public sealed class ValueDomains
         }
     }
 
+    /// <summary>Records the class value at which `info` (a signed, offset view of the class) equals the constant `k`.</summary>
+    private void AddSolved(string cls, object k, Info info, double offset)
+    {
+        if (ExprEvaluator.IsNumeric(k)) AddConst(cls, info.Solve(ExprEvaluator.ToDouble(k), offset));
+        else AddConst(cls, k);
+    }
+
     private void AddConst(string cls, object? value, double offset = 0.0, bool flow = false)
     {
         var root = Find(cls);
@@ -383,8 +402,13 @@ public sealed class ValueDomains
     {
         public List<string> Classes { get; } = [];
         public List<object> Consts { get; } = [];
+        // The expression's value is `(Negated ? -c : c) + offset` for a class value `c`.
         public List<double> Offsets { get; set; } = [0.0];
+        public bool Negated { get; set; }
         public bool Approx { get; set; }
+
+        /// <summary>Class value at which this expression equals <paramref name="k"/>.</summary>
+        public double Solve(double k, double offset) => Negated ? offset - k : k - offset;
     }
 
     private void Analyze()
@@ -392,8 +416,8 @@ public sealed class ValueDomains
         foreach (var actor in _spec.Actors)
         {
             foreach (var sf in actor.StateFields)
-                if (sf.DefaultValue is LiteralExpr lit)
-                    AddConst($"state:{actor.Name}.{sf.Name}", lit.Value, flow: true);
+                foreach (var k in Collect(sf.DefaultValue, new Ctx()).Consts)
+                    AddConst($"state:{actor.Name}.{sf.Name}", k, flow: true);
 
             for (int hi = 0; hi < actor.Handlers.Count; hi++)
             {
@@ -555,7 +579,7 @@ public sealed class ValueDomains
         foreach (var cls in value.Classes) Union(target, cls);
         if (value.Classes.Count == 0)
             foreach (var k in value.Consts) AddConst(target, k, flow: true);
-        if (value.Approx || value.Offsets.Any(o => o != 0.0)) _approx.Add(Find(target));
+        if (value.Approx || value.Negated || value.Offsets.Any(o => o != 0.0)) _approx.Add(Find(target));
     }
 
     private List<string> Resolve(Expr e, Ctx c)
@@ -628,7 +652,9 @@ public sealed class ValueDomains
                 var inner = Collect(neg.Operand, c);
                 info.Classes.AddRange(inner.Classes);
                 info.Consts.AddRange(inner.Consts.Select(k => ExprEvaluator.IsNumeric(k) ? -ExprEvaluator.ToDouble(k) : k));
-                info.Approx = inner.Classes.Count > 0 || inner.Approx;
+                info.Negated = !inner.Negated;
+                info.Offsets = inner.Offsets.Select(o => -o).ToList();
+                info.Approx = inner.Approx;
                 break;
             }
             case UnaryExpr u:
@@ -645,14 +671,22 @@ public sealed class ValueDomains
                 var rNums = r.Consts.Where(ExprEvaluator.IsNumeric).Select(ExprEvaluator.ToDouble).ToList();
                 double sign = b.Op == "+" ? 1.0 : -1.0;
                 if (l.Classes.Count > 0 && r.Classes.Count == 0 && rNums.Count > 0)
+                {
+                    // (±x + o) ± k
+                    info.Negated = l.Negated;
                     info.Offsets = l.Offsets.SelectMany(o => rNums.Select(k => o + sign * k)).Distinct().ToList();
-                else if (r.Classes.Count > 0 && l.Classes.Count == 0 && lNums.Count > 0 && b.Op == "+")
-                    info.Offsets = r.Offsets.SelectMany(o => lNums.Select(k => o + k)).Distinct().ToList();
+                }
+                else if (r.Classes.Count > 0 && l.Classes.Count == 0 && lNums.Count > 0)
+                {
+                    // k + (±x + o)  or  k - (±x + o)
+                    info.Negated = b.Op == "+" ? r.Negated : !r.Negated;
+                    info.Offsets = r.Offsets.SelectMany(o => lNums.Select(k => k + sign * o)).Distinct().ToList();
+                }
                 else if (l.Classes.Count == 0 && r.Classes.Count == 0)
                     info.Consts.AddRange(lNums.SelectMany(x => rNums.Select(y => (object)(x + sign * y))));
                 else
                     info.Approx = true;
-                info.Approx |= l.Approx || r.Approx || (b.Op == "-" && r.Classes.Count > 0);
+                info.Approx |= l.Approx || r.Approx;
                 break;
             }
             case BinaryExpr b:
@@ -706,18 +740,20 @@ public sealed class ValueDomains
                 if (l.Classes.Count > 0 && r.Classes.Count > 0) _relational.Add(Find(l.Classes[0]));
                 foreach (var cls in l.Classes)
                     foreach (var k in r.Consts)
-                        foreach (var o in l.Offsets) AddConst(cls, k, o);
+                        foreach (var o in l.Offsets) AddSolved(cls, k, l, o);
                 foreach (var cls in r.Classes)
                     foreach (var k in l.Consts)
-                        foreach (var o in r.Offsets) AddConst(cls, k, o);
+                        foreach (var o in r.Offsets) AddSolved(cls, k, r, o);
                 if ((l.Approx || r.Approx) && l.Classes.Concat(r.Classes).FirstOrDefault() is { } any)
                     _approx.Add(Find(any));
                 break;
             }
-            case BinaryExpr { Op: "in" } b:
+            case BinaryExpr { Op: "in" or "subset_of" } b:
             {
                 var l = Collect(b.Left, c);
                 var r = Collect(b.Right, c);
+                // Element and collection values share a domain: literals added to the set must be tried as elements.
+                UnionAll(l.Classes.Concat(r.Classes));
                 if (l.Classes.Count > 0 && r.Classes.Count > 0) _relational.Add(Find(l.Classes[0]));
                 foreach (var cls in l.Classes)
                     foreach (var k in r.Consts) AddConst(cls, k);

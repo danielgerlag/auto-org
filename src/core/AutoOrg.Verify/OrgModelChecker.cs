@@ -74,6 +74,9 @@ public static class OrgModelChecker
         public double CorrelationCostUsd { get; set; }
         public int CorrelationTokens { get; set; }
 
+        /// <summary>Messages waiting to be processed; an agent activation that is still emitting is not one of them.</summary>
+        public int PendingCount => Mailbox.Count(m => m.AgentTurn == 0);
+
         public WorldState Clone()
         {
             var actorsCopy = new Dictionary<string, Dictionary<string, Dictionary<string, object?>>>(StringComparer.Ordinal);
@@ -334,7 +337,7 @@ public static class OrgModelChecker
             var successors = new List<(WorldState Next, VerificationStep Step)>();
 
             // 2. External world stimuli (each derived payload fired at most once; at most `MaxWorldInputsPerKey` per key)
-            if (curr.Mailbox.Count < maxMailbox)
+            if (curr.PendingCount < maxMailbox)
             {
                 foreach (var ext in verify.ExternalEmits)
                 {
@@ -395,11 +398,11 @@ public static class OrgModelChecker
                         sender: env.Sender))
                     {
                         s_cov?.HandlerOutcome(handler, desc);
-                        if (afterActor.Mailbox.Count > maxMailbox)
+                        if (afterActor.PendingCount > maxMailbox)
                         {
                             sw.Stop();
                             return new VerificationReport(verify.Name, false, visited.Count, transitions, sw.ElapsedMilliseconds,
-                                $"MailboxLimitExceeded (maxMailboxes={maxMailbox}, produced={afterActor.Mailbox.Count})",
+                                $"MailboxLimitExceeded (maxMailboxes={maxMailbox}, produced={afterActor.PendingCount})",
                                 "MailboxLimitExceeded", trace, maxObservedCost, maxObservedTokens, maxObservedAgentSteps);
                         }
                         successors.Add((afterActor, new VerificationStep(
@@ -484,11 +487,11 @@ public static class OrgModelChecker
                                 ns.CorrelationTokens = nextTokens;
                                 if (tgt != "External")
                                     ns.Mailbox.Add(new(agent.Name, tgt, route.MsgType, outPayload));
-                                if (ns.Mailbox.Count > maxMailbox)
+                                if (ns.PendingCount > maxMailbox)
                                 {
                                     sw.Stop();
                                     return new VerificationReport(verify.Name, false, visited.Count, transitions, sw.ElapsedMilliseconds,
-                                        $"MailboxLimitExceeded (maxMailboxes={maxMailbox}, produced={ns.Mailbox.Count})",
+                                        $"MailboxLimitExceeded (maxMailboxes={maxMailbox}, produced={ns.PendingCount})",
                                         "MailboxLimitExceeded", trace, maxObservedCost, maxObservedTokens, maxObservedAgentSteps);
                                 }
                                 successors.Add((ns, new VerificationStep(
@@ -520,7 +523,7 @@ public static class OrgModelChecker
                 var pending = curr.Approvals[ai];
 
                 // Choice 1: Role approves on bound hash
-                if (curr.Mailbox.Count < maxMailbox)
+                if (curr.PendingCount < maxMailbox)
                 {
                     var approveState = curr.Clone();
                     approveState.Approvals.RemoveAt(ai);
@@ -584,11 +587,11 @@ public static class OrgModelChecker
                         sender: OrgStepKernel.TimerSender))
                     {
                         s_cov?.HandlerOutcome(tHandler, desc);
-                        if (afterTick.Mailbox.Count > maxMailbox)
+                        if (afterTick.PendingCount > maxMailbox)
                         {
                             sw.Stop();
                             return new VerificationReport(verify.Name, false, visited.Count, transitions, sw.ElapsedMilliseconds,
-                                $"MailboxLimitExceeded (maxMailboxes={maxMailbox}, produced={afterTick.Mailbox.Count})",
+                                $"MailboxLimitExceeded (maxMailboxes={maxMailbox}, produced={afterTick.PendingCount})",
                                 "MailboxLimitExceeded", trace, maxObservedCost, maxObservedTokens, maxObservedAgentSteps);
                         }
                         successors.Add((afterTick, new VerificationStep($"{tm.ActorName}[{tm.Key}]", $"on timer {tm.Name}{desc}", afterTick.Summarize())));
@@ -629,11 +632,11 @@ public static class OrgModelChecker
                     sender: OrgStepKernel.ReminderSender))
                 {
                     s_cov?.HandlerOutcome(rHandler, desc);
-                    if (afterTick.Mailbox.Count > maxMailbox)
+                    if (afterTick.PendingCount > maxMailbox)
                     {
                         sw.Stop();
                         return new VerificationReport(verify.Name, false, visited.Count, transitions, sw.ElapsedMilliseconds,
-                            $"MailboxLimitExceeded (maxMailboxes={maxMailbox}, produced={afterTick.Mailbox.Count})",
+                            $"MailboxLimitExceeded (maxMailboxes={maxMailbox}, produced={afterTick.PendingCount})",
                             "MailboxLimitExceeded", trace, maxObservedCost, maxObservedTokens, maxObservedAgentSteps);
                     }
                     successors.Add((afterTick, new VerificationStep($"{rm.ActorName}[{rm.Key}]", $"on reminder {rm.Name}{desc}", afterTick.Summarize())));
@@ -704,11 +707,11 @@ public static class OrgModelChecker
                     {
                         if (sActor.Handlers.FirstOrDefault(h => h.MsgType == susp.MsgType) is { } resumedHandler)
                             s_cov?.HandlerOutcome(resumedHandler, desc);
-                        if (afterResume.Mailbox.Count > maxMailbox)
+                        if (afterResume.PendingCount > maxMailbox)
                         {
                             sw.Stop();
                             return new VerificationReport(verify.Name, false, visited.Count, transitions, sw.ElapsedMilliseconds,
-                                $"MailboxLimitExceeded (maxMailboxes={maxMailbox}, produced={afterResume.Mailbox.Count})",
+                                $"MailboxLimitExceeded (maxMailboxes={maxMailbox}, produced={afterResume.PendingCount})",
                                 "MailboxLimitExceeded", trace, maxObservedCost, maxObservedTokens, maxObservedAgentSteps);
                         }
                         successors.Add((afterResume, new VerificationStep(

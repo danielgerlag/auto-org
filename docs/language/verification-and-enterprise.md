@@ -41,7 +41,7 @@ verify EnterpriseSafety {
 
 You don't have to list values for `Int`, `Float`, or `Str` fields. The checker derives each domain from the spec: it follows dataflow through assignments, `emit` arguments, `decide` arguments, judge outputs, and locals, collects every literal and `tunable` endpoint the value is compared against (guards, `if`s, decision rows, invariants, extern `ensures`), and tries one representative per region plus each boundary. For example, if `p.amount_usd <= 100` gates a payment and an invariant talks about `paid_usd > 50`, the domain includes `51` and `101` even if you never wrote them.
 
-Values you list for a message field are **added** to the derived domain; they can't remove derived representatives. A `Str` field always gets one value that no comparison singles out. Bounds on a tool op or extern function name are used exactly, because they state the external system's contract (like `ensures`).
+Values you list for a message field are **added** to the derived domain; they can't remove derived representatives. A `Str` field always gets a value that no comparison singles out, and fields compared with each other share two such values so both the equal and unequal cases are tried. Bounds on a tool op or extern function name are used exactly, because they state the external system's contract (like `ensures`).
 
 | Bound key | Default | Meaning |
 | :--- | :--- | :--- |

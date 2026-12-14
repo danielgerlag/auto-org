@@ -223,7 +223,8 @@ public static class TlaEmitter
                 sb.AppendLine($"  /\\ {wid} \\notin worldFired");
                 if (groupIds.Count > maxWorldPerKey)
                     sb.AppendLine($"  /\\ Cardinality(worldFired \\cap {{{string.Join(", ", groupIds)}}}) < {maxWorldPerKey}");
-                sb.AppendLine("  /\\ Cardinality(mailboxes) < MaxMailboxes");
+                // In-progress agent activations (tagged `_ao_turn`) are not pending messages, matching the BFS checker.
+                sb.AppendLine("  /\\ Cardinality({_ao_m \\in mailboxes : \"_ao_turn\" \\notin DOMAIN _ao_m.payload}) < MaxMailboxes");
                 sb.AppendLine($"  /\\ worldFired' = worldFired \\cup {{{wid}}}");
                 sb.AppendLine($"  /\\ mailboxes' = mailboxes \\cup {{[src |-> {Quote(we.ExternalName)}, dst |-> {Quote(we.TargetActor)}, type |-> {Quote(we.MsgType)}, key |-> {keyExpr}, payload |-> {payloadStr}]}}");
                 if (useStepParity) sb.AppendLine($"  {parityUpdate}");
@@ -554,7 +555,7 @@ public static class TlaEmitter
                             if (f.TypeName == "Id" && pinKeys)
                             {
                                 // Correlation-key pinning: a same-named inbound field fixes the value; otherwise it is free.
-                                quantifiers.Add($"{qv} \\in (IF \"{sid}\" \\in DOMAIN _ao_msg.payload THEN {{_ao_msg.payload.{sid}}} ELSE {{{string.Join(", ", dom)}}})");
+                                quantifiers.Add($"{qv} \\in (IF \"{sid}\" \\in DOMAIN _ao_msg.payload /\\ _ao_msg.payload.{sid} # \"\" THEN {{_ao_msg.payload.{sid}}} ELSE {{{string.Join(", ", dom)}}})");
                                 fieldExprs.Add((f.Name, qv));
                             }
                             else if (dom.Count == 1)

@@ -974,4 +974,93 @@ public sealed class FormalProofSoundnessTests
         Assert.Contains(rep.Coverage!.Findings, f => f.Contains("Tier row 2", StringComparison.Ordinal));
         Assert.DoesNotContain(rep.Coverage.Findings, f => f.Contains("Tier row 1", StringComparison.Ordinal) || f.Contains("Tier row 3", StringComparison.Ordinal));
     }
+
+    [Theory]
+    // Two Str fields compared with each other must be able to be equal (shared "other" values).
+    [InlineData("""
+        msg Claim(id: Id, claimant: Str)
+        msg Release(id: Id, releaser: Str)
+        actor A keyed_by(id: Id) {
+          state { owner: Str = ""  hit: Bool = false }
+          on c: Claim from Ext { require c.claimant != "" owner = c.claimant }
+          on r: Release from Ext { require owner != "" require owner == r.releaser hit = true }
+        }
+        """, "Claim", "Release")]
+    // Literals added to a set must be tried as `in` elements.
+    [InlineData("""
+        msg Invite(id: Id)
+        msg Post(id: Id, author: Str)
+        actor A keyed_by(id: Id) {
+          state { members: Set<Str> = {}  hit: Bool = false }
+          on i: Invite from Ext { members += "alice" }
+          on p: Post from Ext { require p.author in members hit = true }
+        }
+        """, "Invite", "Post")]
+    // Non-literal (negative) state defaults are boundaries too.
+    [InlineData("""
+        msg M(id: Id, x: Int)
+        msg N(id: Id)
+        actor A keyed_by(id: Id) {
+          state { floor: Int = -5  hit: Bool = false }
+          on m: M from Ext { require m.x <= floor hit = true }
+          on n: N from Ext { hit = hit }
+        }
+        """, "M", "N")]
+    // `k - field` thresholds map to the opposite region of the field.
+    [InlineData("""
+        msg M(id: Id, x: Int)
+        msg N(id: Id)
+        actor A keyed_by(id: Id) {
+          state { hit: Bool = false }
+          on m: M from Ext { require 10 - m.x < 3 hit = true }
+          on n: N from Ext { hit = hit }
+        }
+        """, "M", "N")]
+    public void DerivedDomains_ReachEveryRegionTheSpecDistinguishes(string body, string msg1, string msg2)
+    {
+        var src = $$"""
+            org Regions version "0.1.0" {
+              {{body}}
+              verify V {
+                bounds { Id: {"K1"} MaxMailboxes: {3} MaxAgentSteps: {1} }
+                world_emit Ext : {{msg1}} -> A
+                world_emit Ext : {{msg2}} -> A
+                invariant NeverHit: always forall a in A: !a.hit
+              }
+            }
+            """;
+        AssertBfsAndTlc(src, expectedSafe: false, expectedViolation: "NeverHit");
+    }
+
+    [Fact]
+    public void ContinuingAgentActivation_DoesNotCountAgainstMailboxLimit()
+    {
+        const string src = """
+            org BusyWorker version "0.1.0" {
+              msg Task(id: Id)
+              msg Done(id: Id)
+              role Lead { sla: 8h on_timeout -> default_reject }
+              agent Worker {
+                harness { model: tier("fast-llm"), max_turns: 3 }
+                memory_groups: []
+                tools: []
+                decisions: []
+                receives: [Task]
+                emits: [Done -> Sink]
+                escalates_to: Lead
+                directive: "x"
+              }
+              actor Sink keyed_by(id: Id) {
+                state { done: Int = 0 }
+                on d: Done from Worker { done = done + 1 }
+              }
+              verify V {
+                bounds { Id: {"K1", "K2"} MaxMailboxes: {3} MaxAgentSteps: {3} }
+                world_emit Client : Task -> Worker
+                invariant Bounded: always forall s in Sink: s.done <= 3
+              }
+            }
+            """;
+        AssertBfsAndTlc(src, expectedSafe: true);
+    }
 }
