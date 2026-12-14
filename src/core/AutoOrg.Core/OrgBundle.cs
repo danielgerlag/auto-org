@@ -59,7 +59,30 @@ public sealed record OrgBundle(
     string LawSha256,
     ProofAttestation? Attestation)
 {
-    private static readonly JsonSerializerOptions ManifestJsonOptions = new() { WriteIndented = true, PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
+    private static readonly JsonSerializerOptions ManifestJsonOptions = new()
+    {
+        WriteIndented = true,
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        Converters = { new FloatPreservingDoubleConverter() }
+    };
+
+    /// <summary>
+    /// Writes every double with a fractional part or exponent (<c>2.0</c>, never <c>2</c>), so a `Float` literal reads back
+    /// as a double in both runtimes (.NET <see cref="NormalizeSpec"/> and Python <c>json.loads</c> tell numbers apart by
+    /// spelling). Without it `total: Float = 0.0` would start life as int 0 in a bundle-loaded runtime.
+    /// </summary>
+    private sealed class FloatPreservingDoubleConverter : JsonConverter<double>
+    {
+        public override double Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options) => reader.GetDouble();
+
+        public override void Write(Utf8JsonWriter writer, double value, JsonSerializerOptions options)
+        {
+            if (!double.IsFinite(value)) throw new JsonException("Non-finite numbers cannot be written to an OrgBundle manifest.");
+            var text = value.ToString("R", CultureInfo.InvariantCulture);
+            if (text.IndexOfAny(['.', 'E', 'e']) < 0) text += ".0";
+            writer.WriteRawValue(text, skipInputValidation: true);
+        }
+    }
 
     // Digests of the exact `ir` JSON a manifest carried, keyed by the OrgSpec instance parsed from it.
     private sealed record ManifestDigests(string Ir, string Abstraction);
@@ -385,6 +408,8 @@ public sealed record OrgBundle(
         }
     }
 
+    private static bool IsFloatSpelling(string raw) => raw.IndexOfAny(['.', 'e', 'E']) >= 0;
+
     private static OrgSpec NormalizeSpec(OrgSpec s)
     {
         static object? Unwrap(object? v) => v is JsonElement je ? je.ValueKind switch
@@ -393,9 +418,11 @@ public sealed record OrgBundle(
             JsonValueKind.True => true,
             JsonValueKind.False => false,
             JsonValueKind.Null or JsonValueKind.Undefined => null,
-            // Integral numbers become Int32 whatever their spelling (5000, 5000.0, 5e3), matching the canonical IR hash.
-            JsonValueKind.Number => je.TryGetInt32(out var i) ? (object)i
-                : je.GetDouble() is var d && d == Math.Floor(d) && d >= int.MinValue && d <= int.MaxValue ? (object)(int)d : je.GetDouble(),
+            // The spelling carries the literal's type, exactly as Python's json.loads reads it: `2` is an Int, `2.0` / `2e0`
+            // a Float (the manifest writer always spells doubles with a fraction or exponent). CanonicalJson and the law
+            // hash keep the two apart too, so flipping one into the other is caught by the proof certificate binding.
+            JsonValueKind.Number => IsFloatSpelling(je.GetRawText()) ? je.GetDouble()
+                : je.TryGetInt32(out var i) ? (object)i : je.GetDouble(),
             _ => je.ToString()
         } : v;
 
@@ -546,15 +573,15 @@ public sealed record OrgBundle(
 
         private static string Str(string? s) => s is null ? "null" : JsonSerializer.Serialize(s);
 
-        // Integral and floating values render identically when numerically equal (e.g. 5 and 5.0), because a manifest
-        // JSON round-trip may turn one into the other.
+        // Ints and Floats are different literals (int32 vs double arithmetic), so a whole-number Float renders with a
+        // fraction (`5.0`) and never collides with the Int `5`. Manifests preserve the distinction (see NormalizeSpec).
         private static string Value(object? v) => v switch
         {
             null => "null",
             bool b => b ? "true" : "false",
             string s => Str(s),
-            double d => Num(d),
-            float f => Num(f),
+            double d => FloatLiteral(d),
+            float f => FloatLiteral(f),
             decimal m => m.ToString(CultureInfo.InvariantCulture),
             IConvertible c when IsInteger(c) => c.ToString(CultureInfo.InvariantCulture),
             _ => throw new NotSupportedException($"No canonical law encoding for literal type '{v.GetType().Name}'.")
@@ -564,5 +591,11 @@ public sealed record OrgBundle(
             or TypeCode.UInt16 or TypeCode.Int32 or TypeCode.UInt32 or TypeCode.Int64 or TypeCode.UInt64;
 
         private static string Num(double d) => d.ToString("R", CultureInfo.InvariantCulture);
+
+        private static string FloatLiteral(double d)
+        {
+            var text = Num(d);
+            return text.IndexOfAny(['.', 'E', 'e']) < 0 ? text + ".0" : text;
+        }
     }
 }

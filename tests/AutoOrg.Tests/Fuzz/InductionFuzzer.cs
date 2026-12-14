@@ -500,9 +500,9 @@ internal sealed class FuzzExecutor
         {
             case "Int": return r.NextDouble() < 0.8 ? Pick(r, IntPool) : r.Next(-300, 300);
             case "Float":
-                var d = Pick(r, FloatPool);
-                // The JSON delivery layer turns whole-number Floats into ints.
-                return d == Math.Floor(d) && d >= int.MinValue && d <= int.MaxValue && r.NextDouble() < 0.3 ? (int)d : d;
+                // The runtime decodes payloads by declared type (OrgValueTypes.CoerceEnvelope before dispatch), so a
+                // Float field always reaches the kernel as a double, whole-number values included.
+                return Pick(r, FloatPool);
             case "Bool": return r.NextDouble() < 0.5;
             case "Id": return r.NextDouble() < 0.7 ? key : Pick(r, StrPool);
             default: return Pick(r, StrPool);

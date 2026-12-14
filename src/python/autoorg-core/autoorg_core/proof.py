@@ -29,8 +29,6 @@ TRUSTED_KEYS_ENV = "AORG_PROOF_TRUSTED_KEYS"
 TIER_DEV_BFS = "dev_bfs"
 TIER_STRICT_FORMAL = "strict_formal"
 
-_TWO_POW_53 = 2 ** 53
-
 
 # --------------------------------------------------------------------------------------------------------------------
 # Canonical JSON
@@ -64,8 +62,8 @@ def _canon_str(s: str) -> str:
 def _canon_float(f: float) -> str:
     if not math.isfinite(f):
         raise ValueError("Non-finite numbers are not allowed in a proof-bound document.")
-    if f.is_integer() and abs(f) < _TWO_POW_53:
-        return str(int(f))
+    if f == 0:
+        return "0e0"
     r = repr(abs(f))
     exp = 0
     mant = r

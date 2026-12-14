@@ -1178,6 +1178,28 @@ public sealed class ApplianceServerTests
     }
 
     [Fact]
+    public void ServerOpenApi_MapsSetFields_ToUniqueItemArrays()
+    {
+        const string src = """
+            org Tags version "1.0.0" {
+              msg Tagged(id: Id, tags: Set<Str>)
+              actor T keyed_by(id: Id) {
+                state { n: Int = 0 }
+                on m: Tagged from Client { n = 1 }
+              }
+            }
+            """;
+        var spec = AorgParser.Parse(src);
+        var bundle = OrgBundle.Build(spec, src);
+        var doc = ServerOpenApi.BuildApplianceDocument(spec, bundle, new AutoOrgServerOptions());
+        var props = doc["components"]!["schemas"]!["Msg_Tagged"]!["properties"]!;
+
+        Assert.Equal("array", props["tags"]!["type"]!.GetValue<string>());
+        Assert.True(props["tags"]!["uniqueItems"]!.GetValue<bool>());
+        Assert.Equal("string", props["tags"]!["items"]!["type"]!.GetValue<string>());
+    }
+
+    [Fact]
     public async Task ServerOpenApi_ApplianceAndControlPlane_GenerateSpecAwareSchemasAndDocs()
     {
         var tmpDir = Path.Combine(Path.GetTempPath(), $"aorg-openapi-{Guid.NewGuid():N}");

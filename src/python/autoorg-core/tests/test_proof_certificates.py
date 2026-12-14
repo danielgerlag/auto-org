@@ -41,8 +41,14 @@ def _signed_cert(bundle: dict) -> dict:
 def test_canonical_json_matches_dotnet_golden_vector() -> None:
     # Same vector is asserted by tests/AutoOrg.Tests/ProofCertificateTests.cs.
     doc = json.loads('{"b":[1,1.0,0.1,-2.5e-7,1E2,1e20,12345678901234567890],"a":"\\u00e9\\n\\"x\\u0001","c":{"z":null,"y":true}}')
-    assert canonical_json(doc) == '{"a":"\u00e9\\n\\"x\\u0001","b":[1,1,1e-1,-25e-8,100,1e20,12345678901234567890],"c":{"y":true,"z":null}}'
-    assert canonical_sha256(doc) == "cd8cc69e50ebbbe65f5372bd8b0f82e604634c6ea4f12276072a31722d8f91e9"
+    assert canonical_json(doc) == '{"a":"\u00e9\\n\\"x\\u0001","b":[1,1e0,1e-1,-25e-8,1e2,1e20,12345678901234567890],"c":{"y":true,"z":null}}'
+    assert canonical_sha256(doc) == "4ed51cfa9b943d592900bd8a57c6d1fc51869c6ea3fe44fded3887a1b9fe968d"
+
+
+def test_whole_number_floats_canonicalize_apart_from_ints() -> None:
+    # A manifest spells Float literals with a fraction (`2.0`), which json.loads keeps as float; the canonical form must
+    # keep it apart from the Int `2` so a flipped literal type changes irSha256 (mirrors ProofCertificateTests).
+    assert canonical_json([0.0, -0.0, 2.0, 2, 100.0]) == "[0e0,0e0,2e0,2,1e2]"
 
 
 def test_dotnet_signed_strict_bundle_is_accepted_only_with_trusted_key() -> None:

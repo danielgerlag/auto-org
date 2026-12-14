@@ -284,14 +284,51 @@ public sealed class ProofCertificateTests
         Assert.Throws<OrgBundleIntegrityException>(() => stale.VerifyIntegrity(ProofPolicy.DevBfs));
     }
 
+    private const string FloatSpec = """
+        org Floaty version "1.0.0" {
+          msg Add(id: Id, v: Int)
+          actor Acc keyed_by(id: Id) {
+            state { total: Float = 0.0  n: Int = 0 }
+            on a: Add from Client {
+              total = total + 2.0
+              n = n + 1
+            }
+          }
+        }
+        """;
+
+    [Fact]
+    public void WholeNumberFloatLiterals_SurviveTheManifestAsDoubles_AndTheirTypeIsHashBound()
+    {
+        var spec = AorgParser.Parse(FloatSpec);
+        var json = OrgBundle.Build(spec, FloatSpec).ToManifestJson();
+        Assert.Contains("\"value\": 0.0", json);
+        Assert.Contains("\"value\": 2.0", json);
+
+        var loaded = OrgBundle.FromManifestJson(json, ProofPolicy.UnsafeUnverified).Spec;
+        var acc = loaded.Actors.Single();
+        object? Default(string field) => ExprEvaluator.Evaluate(acc.StateFields.Single(f => f.Name == field).DefaultValue, new Dictionary<string, object?>());
+        Assert.IsType<double>(Default("total"));
+        Assert.IsType<int>(Default("n"));
+        var assign = Assert.IsType<AssignStmt>(acc.Handlers[0].Body[0]);
+        Assert.IsType<double>(Assert.IsType<LiteralExpr>(Assert.IsType<BinaryExpr>(assign.Value).Right).Value);
+        Assert.Equal(OrgBundle.ComputeHashes(spec), OrgBundle.ComputeHashes(loaded));
+        Assert.Equal(OrgBundle.ComputeIrSha256(spec), OrgBundle.ComputeIrSha256(loaded));
+
+        // An Int literal where the source had a Float is a different law and a different IR.
+        var asInt = AorgParser.Parse(FloatSpec.Replace("total: Float = 0.0", "total: Float = 0"));
+        Assert.NotEqual(OrgBundle.ComputeHashes(spec).LawSha256, OrgBundle.ComputeHashes(asInt).LawSha256);
+        Assert.NotEqual(OrgBundle.ComputeIrSha256(spec), OrgBundle.ComputeIrSha256(asInt));
+    }
+
     [Fact]
     public void CanonicalJson_MatchesCrossRuntimeGoldenVector()
     {
         // Same vector is asserted by src/python/autoorg-core/tests/test_proof_certificates.py.
         const string doc = """{"b":[1,1.0,0.1,-2.5e-7,1E2,1e20,12345678901234567890],"a":"\u00e9\n\"x\u0001","c":{"z":null,"y":true}}""";
         using var parsed = JsonDocument.Parse(doc);
-        Assert.Equal("""{"a":"é\n\"x\u0001","b":[1,1,1e-1,-25e-8,100,1e20,12345678901234567890],"c":{"y":true,"z":null}}""", CanonicalJson.Serialize(parsed.RootElement));
-        Assert.Equal("cd8cc69e50ebbbe65f5372bd8b0f82e604634c6ea4f12276072a31722d8f91e9", CanonicalJson.Sha256(parsed.RootElement));
+        Assert.Equal("""{"a":"é\n\"x\u0001","b":[1,1e0,1e-1,-25e-8,1e2,1e20,12345678901234567890],"c":{"y":true,"z":null}}""", CanonicalJson.Serialize(parsed.RootElement));
+        Assert.Equal("4ed51cfa9b943d592900bd8a57c6d1fc51869c6ea3fe44fded3887a1b9fe968d", CanonicalJson.Sha256(parsed.RootElement));
 
         using var dup = JsonDocument.Parse("""{"a":1,"a":2}""");
         Assert.Throws<FormatException>(() => CanonicalJson.Sha256(dup.RootElement));

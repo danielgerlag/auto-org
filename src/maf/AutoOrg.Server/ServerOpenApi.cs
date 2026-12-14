@@ -710,6 +710,11 @@ public static class ServerOpenApi
             var (inner, _) = MapAorgTypeToJsonSchema(t[5..^1], enums);
             schema = new JsonObject { ["type"] = nullable ? new JsonArray("array", "null") : "array", ["items"] = inner };
         }
+        else if (t.StartsWith("Set<", StringComparison.Ordinal) && t.EndsWith('>'))
+        {
+            var (inner, _) = MapAorgTypeToJsonSchema(t[4..^1], enums);
+            schema = new JsonObject { ["type"] = nullable ? new JsonArray("array", "null") : "array", ["items"] = inner, ["uniqueItems"] = true };
+        }
         else if (t.StartsWith("Map<", StringComparison.Ordinal) && t.EndsWith('>'))
         {
             schema = new JsonObject { ["type"] = nullable ? new JsonArray("object", "null") : "object", ["additionalProperties"] = true };

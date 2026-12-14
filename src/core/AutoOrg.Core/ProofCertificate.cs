@@ -385,13 +385,12 @@ public static class ProofSigning
 /// <summary>
 /// Deterministic JSON canonicalization used for <c>irSha256</c> / <c>abstractionSha256</c>. Mirrors
 /// <c>autoorg_core.proof.canonical_json</c>: object keys sorted by UTF-16 code units, duplicate keys rejected, minimal
-/// string escaping, integers (and integral doubles below 2^53) as plain integers, other numbers as
-/// <c>&lt;digits&gt;e&lt;exponent&gt;</c> using the shortest round-trip digits.
+/// string escaping, integer literals as plain integers, and every other number (including whole-number floats such as
+/// <c>2.0</c>, which runtimes read as Floats) as <c>&lt;digits&gt;e&lt;exponent&gt;</c> using the shortest round-trip digits.
 /// </summary>
 public static class CanonicalJson
 {
     private static readonly UTF8Encoding StrictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
-    private const double TwoPow53 = 9007199254740992d;
 
     public static string Sha256(JsonElement element)
         => Convert.ToHexString(SHA256.HashData(StrictUtf8.GetBytes(Serialize(element)))).ToLowerInvariant();
@@ -493,8 +492,7 @@ public static class CanonicalJson
     public static string Double(double d)
     {
         if (!double.IsFinite(d)) throw new FormatException("Non-finite numbers are not allowed in a proof-bound document.");
-        if (d == Math.Floor(d) && Math.Abs(d) < TwoPow53)
-            return ((long)d).ToString(CultureInfo.InvariantCulture);
+        if (d == 0) return "0e0";
 
         var r = Math.Abs(d).ToString("R", CultureInfo.InvariantCulture);
         bool neg = d < 0;
