@@ -779,6 +779,15 @@ public sealed class ApplianceServerTests
                     payload = new { order_id = "BAD-EXT-1", amount_usd = 100 }
                 }), Encoding.UTF8, "application/json"));
             Assert.Equal(HttpStatusCode.InternalServerError, badExtResp.StatusCode);
+            var badExtBody = await badExtResp.Content.ReadAsStringAsync();
+            Assert.False(string.IsNullOrWhiteSpace(badExtBody));
+            using (var badExtDoc = JsonDocument.Parse(badExtBody))
+            {
+                Assert.False(badExtDoc.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal("internal_error", badExtDoc.RootElement.GetProperty("code").GetString());
+                Assert.Equal("BAD-EXT-1", badExtDoc.RootElement.GetProperty("correlationId").GetString());
+                Assert.Equal("Internal server error.", badExtDoc.RootElement.GetProperty("error").GetString());
+            }
             await extSrv.App.StopAsync();
 
             await whApp.StopAsync();

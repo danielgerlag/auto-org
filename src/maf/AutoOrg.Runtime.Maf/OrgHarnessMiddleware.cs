@@ -23,9 +23,13 @@ public sealed class OrgHarnessEnforcingChatClient(
 {
     private int _turnsUsed;
     private long _tokensUsed;
+    private long _inputTokens;
+    private long _outputTokens;
 
     public int TurnsUsed => _turnsUsed;
-    public long TokensUsed => _tokensUsed;
+    public long TokensUsed => Interlocked.Read(ref _tokensUsed);
+    public long InputTokens => Interlocked.Read(ref _inputTokens);
+    public long OutputTokens => Interlocked.Read(ref _outputTokens);
 
     public override async Task<ChatResponse> GetResponseAsync(
         IEnumerable<ChatMessage> messages,
@@ -40,7 +44,11 @@ public sealed class OrgHarnessEnforcingChatClient(
 
         var response = await base.GetResponseAsync(messages, options, cancellationToken).ConfigureAwait(false);
 
-        long delta = (response.Usage?.InputTokenCount ?? 0) + (response.Usage?.OutputTokenCount ?? 0);
+        long inDelta = response.Usage?.InputTokenCount ?? 0;
+        long outDelta = response.Usage?.OutputTokenCount ?? 0;
+        if (inDelta > 0) Interlocked.Add(ref _inputTokens, inDelta);
+        if (outDelta > 0) Interlocked.Add(ref _outputTokens, outDelta);
+        long delta = inDelta + outDelta;
         if (Interlocked.Add(ref _tokensUsed, delta) > maxTotalTokens)
             throw new OrgHarnessBudgetExceededException(agentName, $"exceeded hard token budget={maxTotalTokens} (used={_tokensUsed})");
 

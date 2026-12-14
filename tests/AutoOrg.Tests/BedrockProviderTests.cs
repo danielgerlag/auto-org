@@ -559,6 +559,219 @@ public class BedrockProviderTests
     }
 
     [Fact]
+    public async Task Engine_BedrockModelError_RecordsFlightAndEscalatesWithoutEscaping()
+    {
+        const string src = """
+            org BedrockFailureOrg {
+              msg IssueIn(issue_id: Id, body: Str)
+              msg TaskAssigned(issue_id: Id, body: Str)
+              msg PatchDone(issue_id: Id, summary: Str)
+              role Maintainer { sla: 1h on_timeout -> default_reject }
+
+              actor TriageActor keyed_by(issue_id: Id) {
+                state { triaged: Bool = false }
+                on ev: IssueIn from External {
+                  require !triaged
+                  triaged = true
+                  emit TaskAssigned(issue_id, ev.body) -> FixerAgent
+                }
+              }
+
+              agent FixerAgent {
+                harness { model: tier("writer"), max_turns: 2 }
+                memory_groups: []
+                tools: []
+                decisions: []
+                receives: [TaskAssigned]
+                emits: [PatchDone -> External]
+                escalates_to: Maintainer
+                directive: "fix the issue"
+              }
+            }
+            """;
+        var spec = AorgParser.Parse(src);
+        var bundle = OrgBundle.Build(spec, src);
+        var cfg = new OrgRuntimeConfig(
+            ModelTiers: new Dictionary<string, ModelTierBinding>
+            {
+                ["writer"] = new("amazon.nova-lite-v1:0", "converse", "bedrock")
+            },
+            DecisionTiers: new Dictionary<string, DecisionTierBinding>(),
+            Providers: OrgRuntimeConfig.Section("bedrock", ("region", "us-east-1")));
+
+        var fake = new FakeBedrock();
+        var shouldFail = true;
+        var emitted = false;
+        fake.Responder = _ =>
+        {
+            if (shouldFail)
+                throw new BedrockConverseException(
+                    "ModelErrorException",
+                    "Model produced invalid sequence as part of ToolUse",
+                    contentFiltered: false);
+            if (!emitted)
+            {
+                emitted = true;
+                return new BedrockConverseResult(
+                    "",
+                    [new BedrockToolUse("tu-1", "emit_PatchDone_to_External",
+                        new Dictionary<string, object?> { ["issue_id"] = "iss-2", ["summary"] = "fixed" })],
+                    "tool_use", 15, 5);
+            }
+            return new BedrockConverseResult("done", [], "end_turn", 5, 1);
+        };
+
+        await using var engine = new OrgFabricEngine(
+            bundle, ProofPolicy.UnsafeUnverified, cfg, [], new AutoApproveHumanHandler(),
+            modelDrivers: [new BedrockChatDriver(cfg, fake)]);
+
+        // 1. Failing turn: must not escape, must record AGENT_ERROR + AGENT_ERROR_ESCALATE, and escalate to Maintainer.
+        await engine.SubmitExternalAsync("C-ERR", "External", "TriageActor", "IssueIn",
+            new Dictionary<string, object?> { ["issue_id"] = "iss-1", ["body"] = "boom" });
+
+        Assert.Contains(engine.FlightLog, e =>
+            e.CorrelationId == "C-ERR"
+            && e.EventKind == "AGENT_ERROR"
+            && e.Detail.Contains("Model produced invalid sequence as part of ToolUse"));
+        Assert.Contains(engine.FlightLog, e =>
+            e.CorrelationId == "C-ERR"
+            && e.EventKind == "AGENT_ERROR_ESCALATE"
+            && e.Detail.Contains("Maintainer"));
+        Assert.Contains("Maintainer:C-ERR:ModelError:BedrockConverseException", engine.Escalations);
+
+        // 2. Subsequent turn on the same engine succeeds cleanly (tenant stays healthy).
+        shouldFail = false;
+        await engine.SubmitExternalAsync("C-OK", "External", "TriageActor", "IssueIn",
+            new Dictionary<string, object?> { ["issue_id"] = "iss-2", ["body"] = "ok" });
+
+        Assert.Contains(engine.GetExternalOutputs("C-OK"), e => e.MsgType == "PatchDone" && Equals(e.Payload["summary"], "fixed"));
+    }
+
+    [Fact]
+    public async Task Engine_AgentCallerCancellation_StillPropagates()
+    {
+        const string src = """
+            org BedrockCancelOrg {
+              msg Ping(body: Str)
+              role Admin { sla: 1h on_timeout -> default_reject }
+              agent EchoAgent {
+                harness { model: tier("writer"), max_turns: 2 }
+                memory_groups: []
+                tools: []
+                decisions: []
+                receives: [Ping]
+                emits: []
+                escalates_to: Admin
+                directive: "echo"
+              }
+            }
+            """;
+        var spec = AorgParser.Parse(src);
+        var bundle = OrgBundle.Build(spec, src);
+        var cfg = new OrgRuntimeConfig(
+            ModelTiers: new Dictionary<string, ModelTierBinding>
+            {
+                ["writer"] = new("amazon.nova-lite-v1:0", "converse", "bedrock")
+            },
+            DecisionTiers: new Dictionary<string, DecisionTierBinding>(),
+            Providers: OrgRuntimeConfig.Section("bedrock", ("region", "us-east-1")));
+
+        using var cts = new CancellationTokenSource();
+        var fake = new FakeBedrock
+        {
+            Responder = _ =>
+            {
+                cts.Cancel();
+                throw new OperationCanceledException(cts.Token);
+            }
+        };
+
+        await using var engine = new OrgFabricEngine(
+            bundle, ProofPolicy.UnsafeUnverified, cfg, [], new AutoApproveHumanHandler(),
+            modelDrivers: [new BedrockChatDriver(cfg, fake)]);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            engine.SubmitExternalAsync("C-CANCEL", "External", "EchoAgent", "Ping",
+                new Dictionary<string, object?> { ["body"] = "ping" }, ct: cts.Token));
+        Assert.DoesNotContain(engine.FlightLog, e => e.EventKind == "AGENT_ERROR");
+    }
+
+    [Fact]
+    public async Task Engine_BedrockSuccessThenError_RecordsCumulativeTokensAndReconcilesBudget()
+    {
+        const string src = """
+            org BedrockPartialUsageOrg {
+              msg Ping(body: Str)
+              msg Pong(body: Str)
+              role Admin { sla: 1h on_timeout -> default_reject }
+              budget RunCap {
+                max_usd_per_correlation: 5.00
+                on_exceeded: escalate Admin
+              }
+              agent EchoAgent {
+                harness { model: tier("writer"), max_turns: 4 }
+                memory_groups: []
+                tools: []
+                decisions: []
+                receives: [Ping]
+                emits: [Pong -> External]
+                escalates_to: Admin
+                directive: "echo via the emit tool"
+              }
+            }
+            """;
+        var spec = AorgParser.Parse(src);
+        var bundle = OrgBundle.Build(spec, src);
+        var cfg = new OrgRuntimeConfig(
+            ModelTiers: new Dictionary<string, ModelTierBinding>
+            {
+                ["writer"] = new("amazon.nova-lite-v1:0", "converse", "bedrock", InputUsdPer1M: 100.0, OutputUsdPer1M: 100.0)
+            },
+            DecisionTiers: new Dictionary<string, DecisionTierBinding>(),
+            Providers: OrgRuntimeConfig.Section("bedrock", ("region", "us-east-1")));
+
+        var fake = new FakeBedrock();
+        var rounds = 0;
+        fake.Responder = _ =>
+        {
+            rounds++;
+            if (rounds == 1)
+            {
+                // First call succeeds with billable tokens and invokes a tool so the agent loops to a second model call.
+                return new BedrockConverseResult(
+                    "",
+                    [new BedrockToolUse("tu-1", "emit_Pong_to_External", new Dictionary<string, object?> { ["body"] = "pong" })],
+                    "tool_use",
+                    InputTokens: 1000,
+                    OutputTokens: 500);
+            }
+            throw new BedrockConverseException(
+                "ModelErrorException",
+                "Model produced invalid sequence as part of ToolUse",
+                contentFiltered: false);
+        };
+
+        var ledger = new InMemoryDistributedBudgetLedger();
+        await using var engine = new OrgFabricEngine(
+            bundle, ProofPolicy.UnsafeUnverified, cfg, [], new AutoApproveHumanHandler(),
+            modelDrivers: [new BedrockChatDriver(cfg, fake)])
+        {
+            DistributedBudgetLedger = ledger
+        };
+
+        await engine.SubmitExternalAsync("C-PARTIAL", "External", "EchoAgent", "Ping",
+            new Dictionary<string, object?> { ["body"] = "ping" });
+
+        var errFlight = Assert.Single(engine.FlightLog, e => e.CorrelationId == "C-PARTIAL" && e.EventKind == "AGENT_ERROR");
+        Assert.Equal(1000, errFlight.InputTokens);
+        Assert.Equal(500, errFlight.OutputTokens);
+
+        var (spentCents, reservedCents) = await ledger.GetTotalsAsync("C-PARTIAL");
+        Assert.Equal(0, reservedCents);
+        Assert.True(spentCents > 0, $"Expected non-zero reconciled spend after partial model usage, got {spentCents}c.");
+    }
+
+    [Fact]
     public async Task Streaming_GuardrailAfterFirstEvent_EndsWithContentFilter()
     {
         var fake = new FakeBedrock

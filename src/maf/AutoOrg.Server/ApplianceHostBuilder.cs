@@ -23,6 +23,7 @@ using Azure.Identity;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Orleans;
@@ -483,7 +484,22 @@ public static class ApplianceHostBuilder
             }
             catch (OrgSecurityViolationException ex)
             {
-                return Results.Json(new { ok = false, error = ex.Message }, statusCode: 422);
+                return Results.Json(new { ok = false, error = ex.Message, correlationId = corrId }, statusCode: 422);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException || !ctx.RequestAborted.IsCancellationRequested)
+            {
+                app.Logger.LogError(ex, "Unhandled ingress error for correlationId={CorrelationId} envelopeId={EnvelopeId} target={Target} msgType={MsgType}",
+                    corrId, envId, target, msgType);
+                ctx.Response.Headers["X-AutoOrg-Ingress-Pod"] = options.PodIp;
+                return Results.Json(new
+                {
+                    ok = false,
+                    code = "internal_error",
+                    error = "Internal server error.",
+                    correlationId = corrId,
+                    envelopeId = envId,
+                    ingressPod = options.PodIp
+                }, statusCode: 500);
             }
 
             var outs = engine.GetExternalOutputs(corrId).Skip(priorOutputCount).ToList();
@@ -530,8 +546,30 @@ public static class ApplianceHostBuilder
                 var payload = ServerJsonHelpers.ConvertPayload(obj["payload"]?.AsObject());
 
                 currentIngressPod.Value = ingress;
-                await engine.SubmitExternalAsync(corrId, sender, target, msgType, payload, envId, ctx.RequestAborted,
-                    receiverCommitOnly: obj["receiverCommitOnly"]?.GetValue<bool>() ?? false);
+                try
+                {
+                    await engine.SubmitExternalAsync(corrId, sender, target, msgType, payload, envId, ctx.RequestAborted,
+                        receiverCommitOnly: obj["receiverCommitOnly"]?.GetValue<bool>() ?? false);
+                }
+                catch (OrgSecurityViolationException ex)
+                {
+                    return Results.Json(new { ok = false, error = ex.Message, correlationId = corrId }, statusCode: 422);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException || !ctx.RequestAborted.IsCancellationRequested)
+                {
+                    app.Logger.LogError(ex, "Unhandled internal delivery error for correlationId={CorrelationId} envelopeId={EnvelopeId} target={Target} msgType={MsgType}",
+                        corrId, envId, target, msgType);
+                    ctx.Response.Headers["X-AutoOrg-Executed-Pod"] = options.PodIp;
+                    return Results.Json(new
+                    {
+                        ok = false,
+                        code = "internal_error",
+                        error = "Internal server error.",
+                        correlationId = corrId,
+                        envelopeId = envId,
+                        executedPod = options.PodIp
+                    }, statusCode: 500);
+                }
                 ctx.Response.Headers["X-AutoOrg-Executed-Pod"] = options.PodIp;
                 return Results.Json(new { ok = true, executedPod = options.PodIp, executedPodName = options.PodName });
             });
@@ -944,7 +982,21 @@ public static class ApplianceHostBuilder
             }
             catch (OrgSecurityViolationException ex)
             {
-                return Results.Json(new { ok = false, error = ex.Message }, statusCode: 422);
+                return Results.Json(new { ok = false, error = ex.Message, correlationId = corrId }, statusCode: 422);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException || !ctx.RequestAborted.IsCancellationRequested)
+            {
+                app.Logger.LogError(ex, "Unhandled Orleans ingress error for correlationId={CorrelationId} envelopeId={EnvelopeId} target={Target} msgType={MsgType}",
+                    corrId, envId, target, msgType);
+                return Results.Json(new
+                {
+                    ok = false,
+                    code = "internal_error",
+                    error = "Internal server error.",
+                    correlationId = corrId,
+                    envelopeId = envId,
+                    ingressPod = options.PodIp
+                }, statusCode: 500);
             }
         }
 

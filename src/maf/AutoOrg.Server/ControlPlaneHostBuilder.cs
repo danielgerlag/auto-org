@@ -11,6 +11,7 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 using AutoOrg.Runtime;
 using AutoOrg.Runtime.Maf;
 
@@ -615,7 +616,23 @@ public static class ControlPlaneHostBuilder
             }
             catch (OrgSecurityViolationException ex)
             {
-                return Results.Json(new { ok = false, error = ex.Message }, statusCode: 422);
+                return Results.Json(new { ok = false, error = ex.Message, orgId, correlationId = corrId }, statusCode: 422);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException || !reqCt.IsCancellationRequested)
+            {
+                app.Logger.LogError(ex, "Unhandled ingress error for orgId={OrgId} correlationId={CorrelationId} envelopeId={EnvelopeId} target={Target} msgType={MsgType}",
+                    orgId, corrId, envId, target, msgType);
+                ctx.Response.Headers["X-AutoOrg-Ingress-Pod"] = options.PodIp;
+                return Results.Json(new
+                {
+                    ok = false,
+                    code = "internal_error",
+                    error = "Internal server error.",
+                    orgId,
+                    correlationId = corrId,
+                    envelopeId = envId,
+                    ingressPod = options.PodIp
+                }, statusCode: 500);
             }
 
             var outs = m.Engine.GetExternalOutputs(corrId).Skip(priorOutCount).ToList();
@@ -669,7 +686,23 @@ public static class ControlPlaneHostBuilder
                 }
                 catch (OrgSecurityViolationException ex)
                 {
-                    return Results.Json(new { ok = false, error = ex.Message }, statusCode: 422);
+                    return Results.Json(new { ok = false, error = ex.Message, orgId, correlationId = corrId }, statusCode: 422);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException || !reqCt.IsCancellationRequested)
+                {
+                    app.Logger.LogError(ex, "Unhandled internal delivery error for orgId={OrgId} correlationId={CorrelationId} envelopeId={EnvelopeId} target={Target} msgType={MsgType}",
+                        orgId, corrId, envId, target, msgType);
+                    ctx.Response.Headers["X-AutoOrg-Executed-Pod"] = options.PodIp;
+                    return Results.Json(new
+                    {
+                        ok = false,
+                        code = "internal_error",
+                        error = "Internal server error.",
+                        orgId,
+                        correlationId = corrId,
+                        envelopeId = envId,
+                        executedPod = options.PodIp
+                    }, statusCode: 500);
                 }
                 ctx.Response.Headers["X-AutoOrg-Executed-Pod"] = options.PodIp;
                 return Results.Json(new { ok = true, orgId, executedPod = options.PodIp, executedPodName = options.PodName });
