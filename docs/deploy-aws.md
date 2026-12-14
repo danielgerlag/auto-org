@@ -81,8 +81,11 @@ The bucket policy has to allow public reads, and Block Public Access has to allo
 aorg deploy aws --region us-west-2 --dry-run
 aorg deploy aws examples/learning-curve/01-hello-actor.aorg --region us-west-2
 aorg deploy aws path/to/org.orgir.json --model-provider bedrock --model-id us.amazon.nova-lite-v1:0 --region us-west-2
+aorg deploy aws examples/learning-curve/01-hello-actor.aorg --target ec2 --region us-west-2
 aorg undeploy aws --region us-west-2
 ```
+
+`--target ec2` deploys the single-instance template from [Option B](#5-option-b-one-ec2-instance-and-docker-compose) instead of ECS. It takes the same org, model, and CIDR flags and rejects `--desired-count`.
 
 `--dry-run` prints the parameters and the change set, then deletes the change set. It does not upload a bundle or execute the change set. Secret parameters, including an empty `AzureClientSecret`, are printed as `***` on both the dry run and a real deploy. The value is never printed. While the stack is creating or deleting, the CLI prints new CloudFormation events and a `still <status>` line when a poll has nothing new. `--tag key=value` is repeatable. The default tag is `project=auto-org`, and a later `--tag project=...` replaces it. `--allowed-cidr` sets `AllowedCidr`. When it is omitted on create, the CLI uses the address from `https://checkip.amazonaws.com` with a `/32` prefix. That default is the egress of the machine running the CLI. Behind a proxy, a VPN, or NAT with rotating egress it often is not the address your browser uses, and the ALB then returns nothing useful. Pass `--allowed-cidr` with a prefix you control. On update, an omitted `--allowed-cidr` keeps the previous value. `POST /v1/ingress` is not covered by `admin_api_key`. A `.aorg` argument is verified with `aorg build` and uploaded to `s3://auto-org-deploy-<account>-<region>/<stack>/org-<sha256>.orgir.json`. A `.orgir.json` argument is uploaded the same way. The object key includes the content hash, so a changed bundle changes `OrgSourceUrl` and replaces the task. The CLI sets `ExampleOrg=url` so that upload is the org the task runs. On EC2, `cfn-hup` rewrites the org files and recreates only the `aorg-server` container, leaving Postgres data in place. With no path, the stack uses the sample URL. `--destroy` and `aorg undeploy aws` delete the stack and force-delete `<stack>/db`, `<stack>/admin-api-key`, `<stack>/cluster-secret`, and `<stack>/azure-client-secret`. Foundry values can be flags or `FOUNDRY_ENDPOINT`, `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, and `AZURE_CLIENT_SECRET`.
 
@@ -117,7 +120,7 @@ Internet ──► Application Load Balancer :80
 
 Actors, the audit log, and multi-replica correctness use RDS. Fargate disk is ephemeral. `json_dir` and the other file backends are not covered by this guide.
 
-At list price, the default layout for about an hour is well under $1. Cost Explorer lags about a day, so estimate from list price times runtime. A public IPv4 is about $3.60 per month. The default layout gives one to each task and two to the ALB. A NAT Gateway is about $33 per month plus $0.045 per GB, and is created only when `PrivateTasksWithNat=true`.
+At list price, the default layout for about an hour is well under $1. Cost Explorer lags about a day, so estimate from list price times runtime. A public IPv4 is about $3.60 per month. The default layout gives one to each task and two to the ALB. A NAT Gateway is about $33 per month plus $0.045 per GB, and is created only when `TaskNetwork=nat`. `TaskNetwork=endpoints` instead adds five interface endpoints (about $7 per month each per AZ) and a free S3 gateway endpoint.
 
 ---
 
@@ -187,7 +190,7 @@ A private subnet without NAT needs the interface endpoint `com.amazonaws.<region
 
 ## 4. Option A: ECS Fargate, an ALB, and RDS PostgreSQL
 
-> **Prerequisites.** AWS CLI credentials that can create the stack, Docker, and the two images in ECR. The console [Launch Stack](#launch-stack) path and `aorg deploy aws` do not use this build. They pull `ImageUri` and download the org. `infra/aws/ecs/deploy.sh` creates billable resources (Fargate, an ALB, RDS, three secrets, and a public IPv4 per task) and passes `OrgSource=image`, so the image must contain `SpecPath` and `BindingsPath`. A NAT Gateway is created only if you pass `PrivateTasksWithNat=true`. That layout is not covered by this guide. Creating the stack takes about 10 minutes, mostly RDS.
+> **Prerequisites.** AWS CLI credentials that can create the stack, Docker, and the two images in ECR. The console [Launch Stack](#launch-stack) path and `aorg deploy aws` do not use this build. They pull `ImageUri` and download the org. `infra/aws/ecs/deploy.sh` creates billable resources (Fargate, an ALB, RDS, three secrets, and a public IPv4 per task) and passes `OrgSource=image`, so the image must contain `SpecPath` and `BindingsPath`. A NAT Gateway is created only if you pass `TaskNetwork=nat`. See [Private tasks](#private-tasks). Creating the stack takes about 10 minutes, mostly RDS.
 
 ### Image
 
@@ -230,7 +233,7 @@ The task definition leaves the container `healthCheck` off. ECS Exec does not wo
 
 `/healthz` through the ALB returns 200 in appliance mode. The body includes `mode`, `cluster`, `org`, `podIp`, and `podName`. On ECS, when `POD_IP` is unset, `podIp` is the task address from `ECS_CONTAINER_METADATA_URI_V4`, then a routable interface address. `podName` is the task hostname. Unauthenticated `GET /v1/state` returns 401.
 
-`infra/aws/ecs/verify_ecs.py` places orders through the ALB, scales the service from 2 to 3 and back to 2, stops one task, and replays duplicate envelopes. It does not grant FinanceLead approvals: `ApprovalGranted` on `/v1/ingress` is rejected (see [Human gates](#8-human-gates)). Orders over $500 stay parked. The expected totals are the auto-captured $200 orders only: 16 completed and $3200 after the first 24 orders, then 24 and $4800 after 12 more, with 24 `OrderAuditLog` rows and no duplicates after the replay. A task-definition rollout waits on the 30 second deregistration delay plus image pull and health checks, so plan on a few minutes. `GET /api/stream` stays open while the client is connected: the server sends an SSE comment about every 15 seconds, and `AlbIdleTimeout` defaults to 3600 seconds.
+`infra/aws/ecs/verify_ecs.py` places orders through the ALB, scales the service from 2 to 3 and back to 2, stops one task, and replays duplicate envelopes. Posting `ApprovalGranted` on `/v1/ingress` is rejected, so the script lists the 12 parked FinanceLead gates on `GET /v1/approvals/pending`, checks that a decide without credentials returns 401, and decides each gate with the admin API key (see [Human gates](#9-human-gates)). The expected end state is 36 completed orders and $13800, with 36 `OrderAuditLog` rows and no duplicates after the replay. A task-definition rollout waits on the 30 second deregistration delay plus image pull and health checks, so plan on a few minutes. `GET /api/stream` stays open while the client is connected: the server sends an SSE comment about every 15 seconds, and `AlbIdleTimeout` defaults to 3600 seconds.
 
 Completed auto-captured orders mean `PaymentApi` and `InventoryApi` reached the tool sink at `tool-sink.aorg.local`. The `aorg` Cloud Map record is for rendezvous, which this guide does not cover.
 
@@ -288,37 +291,59 @@ aws ssm start-session --target <instance-id> \
 | :--- | :--- | :--- |
 | Chiseled image | The image has no shell. ECS Exec does not work, and a `CMD-SHELL` health check cannot run | Use `aorg-server --healthcheck`, or the ALB check on `GET /healthz` |
 | AL2023 and Compose | The AMI has no `docker-compose-plugin` package | User data installs the `v2.32.4` plugin binary under `/usr/local/lib/docker/cli-plugins` |
-| Image architecture | The default task is `X86_64`. An arm64 image will not start on it | Keep `--platform linux/amd64`, or build `linux/arm64` and set `CpuArchitecture=ARM64`. ARM64 is not covered by this guide |
+| Image architecture | The default task is `X86_64`. An arm64 image will not start on it | The published `aorg-server` image is multi-arch (`linux/amd64` and `linux/arm64`). For your own build, use `docker buildx build --platform linux/amd64,linux/arm64`, then set `CpuArchitecture=ARM64` for Graviton |
 | Anthropic on Bedrock | Without the use-case form, `InvokeModel` returns `ResourceNotFoundException` about model use case details. Dated Claude ids are rejected as Legacy. A failed judge returns `status = "Uncertain"` and logs the Bedrock error | Submit the Bedrock use-case form before Anthropic calls. Probe with `aws bedrock-runtime converse`. Amazon Nova does not need the form. See [Amazon Bedrock](./bedrock.md) |
 | Target deregistration | The AWS default delay is 300 seconds. The template sets 30. A new task definition still waits on image pull and health checks, so a rollout is often a few minutes | Leave the 30 second delay |
 | Secret names after delete | CloudFormation's secret delete enters a 7 day recovery window and is not billed. The same name cannot be created again until the window ends or the secret is force-deleted | `teardown.sh` force-deletes the stack secrets after the stack is gone |
+| Postgres not reachable at boot | The server retries transient database errors (connection refused, DNS, timeouts) with backoff for 120 seconds before exiting | Set `AORG_STARTUP_RETRY_SEC` to change the budget. Configuration errors such as a bad password fail at once |
 | EC2 client address | `checkip.amazonaws.com` is the script host's egress. A rotating address will not match the security group, and port 8080 will not be reachable | Set `ALLOWED_CIDR` to an address you control, or use SSM |
 
 ---
 
-## 7. Not covered by this guide
+## 7. Private tasks and reminders
+
+<a id="private-tasks"></a>`TaskNetwork` chooses how the tasks reach AWS APIs and the internet. It can be changed on an existing stack.
+
+| Value | Tasks run in | Outbound path | Requirements |
+| :--- | :--- | :--- | :--- |
+| `public` (default) | Public subnets, public IP | Internet gateway | None |
+| `nat` | Private subnets, no public IP | One NAT Gateway in the first public subnet | None |
+| `endpoints` | Private subnets, no public IP | Interface endpoints for `ecr.api`, `ecr.dkr`, `logs`, `secretsmanager`, and `bedrock-runtime`, plus an S3 gateway endpoint. No internet | `ImageUri` and `BootstrapImageUri` in ECR, and `OrgSourceUrl` an `s3://` URL with `OrgBucketName` set |
+
+With `endpoints`, the bootstrap container signs the S3 request (SigV4) with the task role's credentials, so it needs only `bash` and `curl`. Copy the default bootstrap image into your own ECR repository, or add an ECR pull-through cache rule for ECR Public:
+
+```bash
+aws ecr create-repository --repository-name aorg-bootstrap
+docker pull public.ecr.aws/amazonlinux/amazonlinux:2023
+docker tag public.ecr.aws/amazonlinux/amazonlinux:2023 <account>.dkr.ecr.<region>.amazonaws.com/aorg-bootstrap:al2023
+docker push <account>.dkr.ecr.<region>.amazonaws.com/aorg-bootstrap:al2023
+```
+
+The task role can read only the object path in `OrgBucketName`, and S3 answers 403 rather than 404 for a missing key. Check the key first if the bootstrap container exits with `curl: (22) ... 403`. A model provider other than Bedrock, and tool calls to outside hosts, need `nat`.
+
+**Reminders.** Reminders are rows in Postgres, so a `schedule_reminder ... every 1m` keeps firing while no requests arrive and continues after the task is replaced. Fargate does not throttle CPU between requests.
+
+## 8. Not covered by this guide
 
 The template has switches for several of these. Leave them off unless you are prepared to operate them yourself.
 
 - **Admin port.** `EnableAdminPort=true` sets `AORG_ADMIN_PORT=8081`. The ALB stays on 8080, and 8081 is only in the task security group. The default keeps state, the UI, and `/api/stream` on 8080 behind `admin_api_key`. An empty `AORG_ADMIN_PORT` means no admin port.
 - **Rendezvous.** `ClusterMode=rendezvous` sets `AORG_CLUSTER` and `CLUSTER_HEADLESS_HOST=aorg.<namespace>` (default `aorg.aorg.local`). Cloud Map multivalue records are created either way. When `POD_IP` is unset, the server advertises the ECS task address from task metadata. The layout this guide describes uses `AORG_CLUSTER=none`.
-- **Private tasks, NAT, and VPC endpoints.** `PrivateTasksWithNat=true` puts tasks in the private subnets, turns off the public IP, and adds one NAT Gateway in the first public subnet. The services in that mode wait on the NAT route. Interface endpoints (`ecr.api`, `ecr.dkr`, `logs`, `secretsmanager`, `bedrock-runtime`, about $7 per month per endpoint per AZ at list price) plus an S3 gateway endpoint are the other way to pull images without NAT. They are not in the template.
-- **HTTPS.** The listener is HTTP on port 80. A domain and an ACM certificate are not in the template.
+- **HTTPS.** Pass `CertificateArn` (an ACM certificate in the stack's region) to add an HTTPS listener on port 443 with the `ELBSecurityPolicy-TLS13-1-2-2021-06` policy. Port 80 stays open. `AppUrl` then reports the `https://` address. Point a DNS name that matches the certificate at the ALB.
 - **`aorg-server --mode api`.** The task runs `AORG_MODE=appliance`. API mode, the org registry, and registry `LISTEN/NOTIFY` are described in [No-code server](./server.md).
-- **Idle reminders.** Postgres stores reminders. This guide does not walk through a reminder firing on an idle task.
-- **ARM64 / Graviton.** `CpuArchitecture=ARM64` is accepted. The reference image and the EC2 AMI are x86_64. A Graviton instance type does not match that AMI.
+- **ARM64 / Graviton on EC2.** `CpuArchitecture=ARM64` runs the Fargate tasks on Graviton. The EC2 template's AMI is x86_64, so a Graviton instance type does not match it.
 - **App Runner.** It publishes one port, so the admin/public split has nowhere to go, and it throttles CPU between requests, which stalls reminders, the stale-outbox reaper, and registry polling.
 - **EKS.** The AKS rendezvous layout in [Deploying to Azure](./deploy-azure.md) is the shape to follow: a headless Service and `POD_IP` from the downward API, which ECS does not provide.
 - **EFS and file state.** Use RDS. Fargate disk is ephemeral.
-- **GitHub OIDC deploy role.** See [CI](#9-ci).
+- **GitHub OIDC deploy role.** See [CI](#10-ci).
 
 For Orleans clustering, `aorg-server` supports PostgreSQL or Redis for membership, actor state, and reminders without Azure Tables. See [Orleans storage providers](server.md#orleans-storage-providers) for configuration and PostgreSQL schema setup. The AWS templates in this guide default to `AORG_CLUSTER=none`; selecting Orleans also requires configuring silo networking.
 
 ---
 
-## 8. Human gates
+## 9. Human gates
 
-Posting `ApprovalGranted` to `/v1/ingress` returns an error telling the caller to use the signed approvals endpoint. `infra/aws/ecs/verify_ecs.py` leaves every order over $500 parked and checks the auto-captured totals only.
+Posting `ApprovalGranted` to `/v1/ingress` returns an error telling the caller to use the signed approvals endpoint. `infra/aws/ecs/verify_ecs.py` lists the gates parked for orders over $500, decides them with the admin API key, and checks the totals including the approved orders.
 
 Deferred mode lists those gates on `GET /v1/approvals/pending` and accepts `POST /v1/approvals/{id}/decide`.
 
@@ -330,8 +355,8 @@ Setting `approval_hmac_secret` switches decide to an HMAC `signatureHex` in the 
 
 ---
 
-## 9. CI
+## 10. CI
 
 The repository's verify and build gate is cloud-neutral. [The Azure guide's GitHub Actions sample](./deploy-azure.md#8-cicd-formal-verification-gate-github-actions) is that gate: `aorg verify`, `aorg build`, and the test suite. It does not deploy anywhere.
 
-A role that pushes to ECR and calls `ecs:UpdateService` is not covered by this guide. When you add one, use GitHub's OIDC provider and a role trust limited to this repository, and keep long-lived AWS keys out of the workflow.
+`infra/aws/github-oidc/github-oidc-role.yaml` creates a role that GitHub Actions assumes through OIDC, with no long-lived keys. The trust is limited to one repository, its `main` branch, and release tags. Set `CreateOidcProvider=false` if the account already has the `token.actions.githubusercontent.com` provider.
