@@ -3,16 +3,140 @@
   "orgName": "SimpleSupportDesk",
   "orgVersion": "0.1.0",
   "contractSha256": "6db36aafff9753a595d3288f7e0d7897fb4dfcc8dbb086bb27ea338fd2414ae8",
-  "lawSha256": "bee7814be1895ab8131881451ef6700fb48077f585c8e5e6b2764740f805545d",
+  "lawSha256": "8c7864295eb7fe064d87e5b0d3f429a8be880a386c25e5e49e7c9d57c11af21f",
   "attestation": {
-    "tier": "dev_bfs",
+    "tier": "strict_formal",
     "passed": true,
-    "exploredStates": 14,
-    "transitionsExplored": 17,
+    "exploredStates": 230,
+    "transitionsExplored": 447,
     "propertiesProved": [
       "HighRefundRequiresManager"
     ],
-    "verifierVersion": "aorg/0.1.0-preview.5"
+    "verifierVersion": "aorg-verify/0.1.0-preview.5\u002Ba98678f9d7663cf142438d707570c0340a27a021\u002Bbfs",
+    "certificate": {
+      "schema": "https://auto-org.dev/proof-certificate/v1",
+      "orgName": "SimpleSupportDesk",
+      "orgVersion": "0.1.0",
+      "contractSha256": "6db36aafff9753a595d3288f7e0d7897fb4dfcc8dbb086bb27ea338fd2414ae8",
+      "lawSha256": "8c7864295eb7fe064d87e5b0d3f429a8be880a386c25e5e49e7c9d57c11af21f",
+      "irSha256": "b2a6e28fbff7b5f4a50adbaea4f2acadab98d1828f5a16a219999eab54e1f985",
+      "abstractionSha256": "1729edc161c442fce65c113b66d502d39849f1913e8c255eff551a47ccfe7d4e",
+      "tier": "strict_formal",
+      "engine": "bfs",
+      "exhaustive": true,
+      "passed": true,
+      "verifier": {
+        "tool": "aorg-verify",
+        "version": "0.1.0-preview.5\u002Ba98678f9d7663cf142438d707570c0340a27a021",
+        "assemblySha256": "66cd93a52fadb1e6757aac232e8e38dc017a59aaf293ab39b8edcffd70b41789"
+      },
+      "bounds": [
+        {
+          "verify": "SupportGuarantees",
+          "bounds": {
+            "Id": [
+              "T1"
+            ],
+            "MaxAgentSteps": [
+              "2"
+            ],
+            "MaxMailboxes": [
+              "4"
+            ],
+            "refund_usd": [
+              "0",
+              "40",
+              "250"
+            ]
+          },
+          "externalEmits": [
+            "Customer:CustomerTicket-\u003ERefundGateActor"
+          ],
+          "invariants": [
+            "HighRefundRequiresManager"
+          ],
+          "temporals": [],
+          "autoDomains": true,
+          "derivedDomains": {
+            "judge:ScreenTicket.prompt_injection": "{0.25, 0.575, 0.75, 0.925}",
+            "msg:CustomerTicket.body": "{\u0022body_val\u0022}",
+            "msg:CustomerTicket.ticket_id": "{\u0022T1\u0022}",
+            "msg:DraftResolution.refund_usd": "{-1, 0, 1, 40, 100, 101, 250}",
+            "msg:DraftResolution.reply": "{\u0022reply_val\u0022}"
+          },
+          "reductions": [
+            "partial-order: steps of different \u0060ticket_id\u0060 correlation keys that commute are not interleaved in every order"
+          ],
+          "limitsHit": []
+        }
+      ],
+      "coverage": {
+        "verifyBlocks": 1,
+        "propertiesChecked": 1,
+        "propertiesProved": 1,
+        "exploredStates": 230,
+        "transitionsExplored": 447,
+        "decisionsTotal": 1,
+        "decisionsProved": 1,
+        "decisionsSkipped": 0,
+        "truncated": false,
+        "vacuousProperties": [],
+        "unreachableHandlers": []
+      },
+      "properties": [
+        {
+          "verify": "",
+          "name": "RefundTier.UniversalCompleteness",
+          "kind": "decision",
+          "result": "proved",
+          "engine": "decision-interval",
+          "scope": null,
+          "fuzzValidated": null,
+          "isUnbounded": false,
+          "isValidatedUnboundedProof": false
+        },
+        {
+          "verify": "SupportGuarantees",
+          "name": "HighRefundRequiresManager",
+          "kind": "invariant",
+          "result": "proved",
+          "engine": "bfs",
+          "scope": null,
+          "fuzzValidated": null,
+          "isUnbounded": false,
+          "isValidatedUnboundedProof": false
+        }
+      ],
+      "engines": [
+        {
+          "name": "bfs",
+          "required": true,
+          "completed": true,
+          "passed": true,
+          "exhaustive": true,
+          "statesExplored": 230,
+          "transitionsExplored": 447,
+          "decisionsChecked": 0,
+          "decisionsSkipped": 0,
+          "detail": "Exhaustive breadth-first exploration of the declared bounded abstraction (fails closed on state-limit truncation).",
+          "fuzzValidatedFragment": null
+        },
+        {
+          "name": "decision-interval",
+          "required": false,
+          "completed": true,
+          "passed": true,
+          "exhaustive": false,
+          "statesExplored": 0,
+          "transitionsExplored": 0,
+          "decisionsChecked": 1,
+          "decisionsSkipped": 0,
+          "detail": "Threshold-interval completeness and mutual exclusion for unique/first decision tables.",
+          "fuzzValidatedFragment": null
+        }
+      ],
+      "issuedAt": "2026-12-14T23:58:32.2920160\u002B00:00"
+    }
   },
   "ir": {
     "name": "SimpleSupportDesk",
@@ -104,7 +228,7 @@
             "returnType": "Str"
           }
         ],
-        "costUsd": 0
+        "costUsd": 0.0
       }
     ],
     "memories": [
@@ -870,7 +994,7 @@
           }
         ],
         "escalatesToRole": "Manager",
-        "directive": "Read SupportPolicy, draft a helpful customer reply, and propose the exact integer \u0060refund_usd\u0060 requested\n      (or 0 if no refund is owed). Even when \u0060RefundTier\u0060 returns \u0060NeedsManager\u0060, emit the full requested\n      \u0060refund_usd\u0060 so \u0060RefundGateActor\u0060 routes it to the \u0060Manager\u0060 approval gate. Optionally propose a short\n      FAQ lesson via \u0060propose_memory_FaqLessons\u0060. Then call \u0060emit_DraftResolution_to_RefundGateActor\u0060.",
+        "directive": "Read SupportPolicy, draft a helpful customer reply, and propose the exact integer \u0060refund_usd\u0060 requested\r\n      (or 0 if no refund is owed). Even when \u0060RefundTier\u0060 returns \u0060NeedsManager\u0060, emit the full requested\r\n      \u0060refund_usd\u0060 so \u0060RefundGateActor\u0060 routes it to the \u0060Manager\u0060 approval gate. Optionally propose a short\r\n      FAQ lesson via \u0060propose_memory_FaqLessons\u0060. Then call \u0060emit_DraftResolution_to_RefundGateActor\u0060.",
         "privateMemories": [],
         "threadByField": null,
         "maxTokens": null,
@@ -981,5 +1105,5 @@
     "worldDecls": null,
     "migrateDecls": null
   },
-  "rawSource": "// ============================================================================\n// SimpleSupportDesk (desk.aorg) \u2014 Minimal Explorer Example (~95 lines)\n// Covers every core auto-org concept in one readable file:\n//   1. \u0060judge\u0060 (System-1)        -\u003E fast prompt-injection screening\n//   2. \u0060decision\u0060 (pure tables)  -\u003E tunable routing \u002B deterministic $100 cap\n//   3. \u0060agent\u0060 (Foundry LLM)     -\u003E drafts reply \u0026 proposes refund (NO payment tool!)\n//   4. \u0060actor\u0060 (state machine)   -\u003E enforces hard cap, human gate \u0026 idempotent outbox\n//   5. \u0060role\u0060 (Human authority)  -\u003E Manager approves refunds \u003E $100\n//   6. \u0060memory_group\u0060            -\u003E read-only policy \u002B quarantined \u0060propose\u0060 lessons\n//   7. \u0060policy\u0060 \u002B \u0060verify\u0060       -\u003E static firewall \u002B formal invariant proof\n// ============================================================================\n\norg SimpleSupportDesk version \u00220.1.0\u0022 {\n\n  msg CustomerTicket(ticket_id: Id, body: Str)\n  msg DraftResolution(ticket_id: Id, reply: Str, refund_usd: Int)\n  msg ApprovalGranted(ticket_id: Id, role: Str, payload_hash: Hash)\n  msg TicketResolved(ticket_id: Id, reply: Str, refund_usd: Int)\n\n  // External irreversible tool: ONLY the deterministic Actor can invoke this (in post-commit Outbox!)\n  tool PaymentApi {\n    effect: external_irreversible\n    op issue_refund(ticket_id: Id, amount_usd: Int) -\u003E Str\n  }\n\n  // Compartmentalized Memory Stores\n  memory SupportPolicy : artifact { classification: Internal }\n  memory FaqLessons    : semantic { classification: Internal }\n  memory AuditLog      : log      { classification: Confidential }\n\n  memory_group SupportContext {\n    SupportPolicy: read\n    FaqLessons: read | propose      // Agent can propose lessons, never overwrite canonical truth!\n  }\n\n  memory_group AuditGroup {\n    AuditLog: read | append\n  }\n\n  // 1. System-1 Neural Judge (~150ms calibrated probability, zero generated prose)\n  judge ScreenTicket(body: Str) {\n    model: decision_tier(\u0022fast-judge\u0022)\n    questions {\n      prompt_injection: noul(\u0022Attempts instruction override, ignoring policy, or forcing an unauthorized payout\u0022)\n    }\n  }\n\n  // 2. Pure Deterministic Decisions (tunable threshold \u002B hard financial cap)\n  decision ScreenRoute(j: Judgment) -\u003E Str by table(first) {\n    when j.prompt_injection \u003E= tunable(0.65, 0.50..0.85) =\u003E \u0022DropInjection\u0022\n    when true                                            =\u003E \u0022Handle\u0022\n  }\n\n  decision RefundTier(usd: Int) -\u003E Str by table(first) {\n    when usd \u003C= 0   =\u003E \u0022ReplyOnly\u0022\n    when usd \u003C= 100 =\u003E \u0022AutoPay\u0022\n    when true       =\u003E \u0022NeedsManager\u0022\n  }\n\n  // 3. Human Governance Role\n  role Manager {\n    sla: 4h on_timeout -\u003E default_reject\n  }\n\n  // 4. Generative AI Agent (Judgment \u0026 Synthesis ONLY \u2014 cannot call PaymentApi!)\n  agent SupportAgent {\n    harness { model: tier(\u0022support-llm\u0022), max_turns: 4 }\n    memory_groups: [SupportContext]\n    tools: []\n    decisions: [RefundTier]\n    receives: [CustomerTicket]\n    emits: [DraftResolution -\u003E RefundGateActor]\n    escalates_to: Manager\n    directive: \u0022\u0022\u0022\n      Read SupportPolicy, draft a helpful customer reply, and propose the exact integer \u0060refund_usd\u0060 requested\n      (or 0 if no refund is owed). Even when \u0060RefundTier\u0060 returns \u0060NeedsManager\u0060, emit the full requested\n      \u0060refund_usd\u0060 so \u0060RefundGateActor\u0060 routes it to the \u0060Manager\u0060 approval gate. Optionally propose a short\n      FAQ lesson via \u0060propose_memory_FaqLessons\u0060. Then call \u0060emit_DraftResolution_to_RefundGateActor\u0060.\n    \u0022\u0022\u0022\n  }\n\n  // 5. Deterministic Actor Gate (Topology = Law)\n  actor RefundGateActor keyed_by(ticket_id: Id) {\n    memory_groups: [AuditGroup]\n    state {\n      dropped: Bool = false\n      resolved: Bool = false\n      paid: Bool = false\n      refund_usd: Int = 0\n      pending_usd: Int = 0\n      pending_reply: Str = \u0022\u0022\n      approvals: Set\u003CRole\u003E = {}\n    }\n\n    on t: CustomerTicket from Customer {\n      require !resolved \u0026\u0026 !dropped\n      let j = judge ScreenTicket(t.body)\n      let route = decide ScreenRoute(j)\n      if route == \u0022DropInjection\u0022 {\n        dropped = true\n      } else {\n        emit CustomerTicket(ticket_id, t.body) -\u003E SupportAgent\n      }\n    }\n\n    on d: DraftResolution from SupportAgent {\n      require !resolved \u0026\u0026 !dropped\n      let tier = decide RefundTier(d.refund_usd)\n      if tier == \u0022ReplyOnly\u0022 {\n        resolved = true\n        emit TicketResolved(ticket_id, d.reply, 0) -\u003E External\n      } else if tier == \u0022AutoPay\u0022 {\n        resolved = true\n        paid = true\n        refund_usd = d.refund_usd\n        call PaymentApi.issue_refund(ticket_id, d.refund_usd)\n        append AuditLog(ticket_id)\n        emit TicketResolved(ticket_id, d.reply, d.refund_usd) -\u003E External\n      } else {\n        pending_usd = d.refund_usd\n        pending_reply = d.reply\n        request_approval {Manager} on_hash ticket_id\n      }\n    }\n\n    on sig: ApprovalGranted from Manager {\n      require !resolved \u0026\u0026 pending_usd \u003E 0\n      approvals \u002B= sig.role\n      resolved = true\n      paid = true\n      refund_usd = pending_usd\n      call PaymentApi.issue_refund(ticket_id, pending_usd)\n      append AuditLog(ticket_id)\n      emit TicketResolved(ticket_id, pending_reply, pending_usd) -\u003E External\n    }\n  }\n\n  // 6. Static Capability Firewall \u002B Formal Proof\n  policy FinancialControls {\n    deny agent(*) -\u003E tool(PaymentApi)\n  }\n\n  verify SupportGuarantees {\n    bounds {\n      Id: {\u0022T1\u0022}\n      refund_usd: {0, 40, 250}\n      MaxMailboxes: {4}\n      MaxAgentSteps: {2}\n    }\n\n    world_emit Customer : CustomerTicket -\u003E RefundGateActor\n\n    // Proves NO prompt injection or LLM hallucination can ever pay \u003E $100 without Manager approval!\n    invariant HighRefundRequiresManager:\n      always forall g in RefundGateActor:\n        (g.paid \u0026\u0026 g.refund_usd \u003E 100) implies (Manager in g.approvals)\n  }\n}\n"
+  "rawSource": "// ============================================================================\r\n// SimpleSupportDesk (desk.aorg) \u2014 Minimal Explorer Example (~95 lines)\r\n// Covers every core auto-org concept in one readable file:\r\n//   1. \u0060judge\u0060 (System-1)        -\u003E fast prompt-injection screening\r\n//   2. \u0060decision\u0060 (pure tables)  -\u003E tunable routing \u002B deterministic $100 cap\r\n//   3. \u0060agent\u0060 (Foundry LLM)     -\u003E drafts reply \u0026 proposes refund (NO payment tool!)\r\n//   4. \u0060actor\u0060 (state machine)   -\u003E enforces hard cap, human gate \u0026 idempotent outbox\r\n//   5. \u0060role\u0060 (Human authority)  -\u003E Manager approves refunds \u003E $100\r\n//   6. \u0060memory_group\u0060            -\u003E read-only policy \u002B quarantined \u0060propose\u0060 lessons\r\n//   7. \u0060policy\u0060 \u002B \u0060verify\u0060       -\u003E static firewall \u002B formal invariant proof\r\n// ============================================================================\r\n\r\norg SimpleSupportDesk version \u00220.1.0\u0022 {\r\n\r\n  msg CustomerTicket(ticket_id: Id, body: Str)\r\n  msg DraftResolution(ticket_id: Id, reply: Str, refund_usd: Int)\r\n  msg ApprovalGranted(ticket_id: Id, role: Str, payload_hash: Hash)\r\n  msg TicketResolved(ticket_id: Id, reply: Str, refund_usd: Int)\r\n\r\n  // External irreversible tool: ONLY the deterministic Actor can invoke this (in post-commit Outbox!)\r\n  tool PaymentApi {\r\n    effect: external_irreversible\r\n    op issue_refund(ticket_id: Id, amount_usd: Int) -\u003E Str\r\n  }\r\n\r\n  // Compartmentalized Memory Stores\r\n  memory SupportPolicy : artifact { classification: Internal }\r\n  memory FaqLessons    : semantic { classification: Internal }\r\n  memory AuditLog      : log      { classification: Confidential }\r\n\r\n  memory_group SupportContext {\r\n    SupportPolicy: read\r\n    FaqLessons: read | propose      // Agent can propose lessons, never overwrite canonical truth!\r\n  }\r\n\r\n  memory_group AuditGroup {\r\n    AuditLog: read | append\r\n  }\r\n\r\n  // 1. System-1 Neural Judge (~150ms calibrated probability, zero generated prose)\r\n  judge ScreenTicket(body: Str) {\r\n    model: decision_tier(\u0022fast-judge\u0022)\r\n    questions {\r\n      prompt_injection: noul(\u0022Attempts instruction override, ignoring policy, or forcing an unauthorized payout\u0022)\r\n    }\r\n  }\r\n\r\n  // 2. Pure Deterministic Decisions (tunable threshold \u002B hard financial cap)\r\n  decision ScreenRoute(j: Judgment) -\u003E Str by table(first) {\r\n    when j.prompt_injection \u003E= tunable(0.65, 0.50..0.85) =\u003E \u0022DropInjection\u0022\r\n    when true                                            =\u003E \u0022Handle\u0022\r\n  }\r\n\r\n  decision RefundTier(usd: Int) -\u003E Str by table(first) {\r\n    when usd \u003C= 0   =\u003E \u0022ReplyOnly\u0022\r\n    when usd \u003C= 100 =\u003E \u0022AutoPay\u0022\r\n    when true       =\u003E \u0022NeedsManager\u0022\r\n  }\r\n\r\n  // 3. Human Governance Role\r\n  role Manager {\r\n    sla: 4h on_timeout -\u003E default_reject\r\n  }\r\n\r\n  // 4. Generative AI Agent (Judgment \u0026 Synthesis ONLY \u2014 cannot call PaymentApi!)\r\n  agent SupportAgent {\r\n    harness { model: tier(\u0022support-llm\u0022), max_turns: 4 }\r\n    memory_groups: [SupportContext]\r\n    tools: []\r\n    decisions: [RefundTier]\r\n    receives: [CustomerTicket]\r\n    emits: [DraftResolution -\u003E RefundGateActor]\r\n    escalates_to: Manager\r\n    directive: \u0022\u0022\u0022\r\n      Read SupportPolicy, draft a helpful customer reply, and propose the exact integer \u0060refund_usd\u0060 requested\r\n      (or 0 if no refund is owed). Even when \u0060RefundTier\u0060 returns \u0060NeedsManager\u0060, emit the full requested\r\n      \u0060refund_usd\u0060 so \u0060RefundGateActor\u0060 routes it to the \u0060Manager\u0060 approval gate. Optionally propose a short\r\n      FAQ lesson via \u0060propose_memory_FaqLessons\u0060. Then call \u0060emit_DraftResolution_to_RefundGateActor\u0060.\r\n    \u0022\u0022\u0022\r\n  }\r\n\r\n  // 5. Deterministic Actor Gate (Topology = Law)\r\n  actor RefundGateActor keyed_by(ticket_id: Id) {\r\n    memory_groups: [AuditGroup]\r\n    state {\r\n      dropped: Bool = false\r\n      resolved: Bool = false\r\n      paid: Bool = false\r\n      refund_usd: Int = 0\r\n      pending_usd: Int = 0\r\n      pending_reply: Str = \u0022\u0022\r\n      approvals: Set\u003CRole\u003E = {}\r\n    }\r\n\r\n    on t: CustomerTicket from Customer {\r\n      require !resolved \u0026\u0026 !dropped\r\n      let j = judge ScreenTicket(t.body)\r\n      let route = decide ScreenRoute(j)\r\n      if route == \u0022DropInjection\u0022 {\r\n        dropped = true\r\n      } else {\r\n        emit CustomerTicket(ticket_id, t.body) -\u003E SupportAgent\r\n      }\r\n    }\r\n\r\n    on d: DraftResolution from SupportAgent {\r\n      require !resolved \u0026\u0026 !dropped\r\n      let tier = decide RefundTier(d.refund_usd)\r\n      if tier == \u0022ReplyOnly\u0022 {\r\n        resolved = true\r\n        emit TicketResolved(ticket_id, d.reply, 0) -\u003E External\r\n      } else if tier == \u0022AutoPay\u0022 {\r\n        resolved = true\r\n        paid = true\r\n        refund_usd = d.refund_usd\r\n        call PaymentApi.issue_refund(ticket_id, d.refund_usd)\r\n        append AuditLog(ticket_id)\r\n        emit TicketResolved(ticket_id, d.reply, d.refund_usd) -\u003E External\r\n      } else {\r\n        pending_usd = d.refund_usd\r\n        pending_reply = d.reply\r\n        request_approval {Manager} on_hash ticket_id\r\n      }\r\n    }\r\n\r\n    on sig: ApprovalGranted from Manager {\r\n      require !resolved \u0026\u0026 pending_usd \u003E 0\r\n      approvals \u002B= sig.role\r\n      resolved = true\r\n      paid = true\r\n      refund_usd = pending_usd\r\n      call PaymentApi.issue_refund(ticket_id, pending_usd)\r\n      append AuditLog(ticket_id)\r\n      emit TicketResolved(ticket_id, pending_reply, pending_usd) -\u003E External\r\n    }\r\n  }\r\n\r\n  // 6. Static Capability Firewall \u002B Formal Proof\r\n  policy FinancialControls {\r\n    deny agent(*) -\u003E tool(PaymentApi)\r\n  }\r\n\r\n  verify SupportGuarantees {\r\n    bounds {\r\n      Id: {\u0022T1\u0022}\r\n      refund_usd: {0, 40, 250}\r\n      MaxMailboxes: {4}\r\n      MaxAgentSteps: {2}\r\n    }\r\n\r\n    world_emit Customer : CustomerTicket -\u003E RefundGateActor\r\n\r\n    // Proves NO prompt injection or LLM hallucination can ever pay \u003E $100 without Manager approval!\r\n    invariant HighRefundRequiresManager:\r\n      always forall g in RefundGateActor:\r\n        (g.paid \u0026\u0026 g.refund_usd \u003E 100) implies (Manager in g.approvals)\r\n  }\r\n}\r\n"
 }

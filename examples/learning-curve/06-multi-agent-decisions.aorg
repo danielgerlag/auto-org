@@ -123,5 +123,13 @@ org Level06DealDesk version "0.1.0" {
     invariant LargeOrHighDiscountHasCFO:
       always forall d in DealDeskActor:
         (d.closed && (d.annual_usd > 100000 || d.discount_pct > 20)) implies (CFO in d.approvals)
+
+    // Lemmas that make `aorg prove` self-contained: the approval set recorded at proposal time covers each rule.
+    invariant CustomLegalRequiresGC:
+      always forall d in DealDeskActor:
+        d.custom_legal implies (GeneralCounsel in d.required_roles)
+    invariant LargeOrHighDiscountRequiresCFO:
+      always forall d in DealDeskActor:
+        (d.annual_usd > 100000 || d.discount_pct > 20) implies (CFO in d.required_roles)
   }
 }

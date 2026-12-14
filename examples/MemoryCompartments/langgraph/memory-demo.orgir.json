@@ -2,17 +2,130 @@
   "bundleVersion": "1.0",
   "orgName": "MemoryCompartments",
   "orgVersion": "0.1.0",
-  "contractSha256": "c82a7ce9773aac1c4218ba2621eeb4963a313b7c74a41c11bda6440f2cc723ef",
-  "lawSha256": "965e896b9394eea61c2ddc4b50cb12d082cf988e198bd3f1b533e2ce4a882db9",
+  "contractSha256": "c4a34702ed238da66f8fcfc02d173913edd8692d3b8443b7c8e90bedb61ee579",
+  "lawSha256": "b3a60b5296d9ae00eefcbc83a8b7fc0c40c073019cd755cfa4718f447a506160",
   "attestation": {
-    "tier": "dev_bfs",
+    "tier": "strict_formal",
     "passed": true,
     "exploredStates": 94,
     "transitionsExplored": 207,
     "propertiesProved": [
       "SuspectedExploitAlwaysCheckedBySecurity"
     ],
-    "verifierVersion": "aorg/0.1.0-preview.5"
+    "verifierVersion": "aorg-verify/0.1.0-preview.5\u002Ba98678f9d7663cf142438d707570c0340a27a021\u002Bbfs",
+    "certificate": {
+      "schema": "https://auto-org.dev/proof-certificate/v1",
+      "orgName": "MemoryCompartments",
+      "orgVersion": "0.1.0",
+      "contractSha256": "c4a34702ed238da66f8fcfc02d173913edd8692d3b8443b7c8e90bedb61ee579",
+      "lawSha256": "b3a60b5296d9ae00eefcbc83a8b7fc0c40c073019cd755cfa4718f447a506160",
+      "irSha256": "224769ef5730c5d8ed084135fb1c658df1bdbf90a4f7c2ef9055048654f97492",
+      "abstractionSha256": "ea2635364e4f728f59c7b108ac1705f7042f27509b01ba2e90db74b78cdf2f16",
+      "tier": "strict_formal",
+      "engine": "bfs",
+      "exhaustive": true,
+      "passed": true,
+      "verifier": {
+        "tool": "aorg-verify",
+        "version": "0.1.0-preview.5\u002Ba98678f9d7663cf142438d707570c0340a27a021",
+        "assemblySha256": "66cd93a52fadb1e6757aac232e8e38dc017a59aaf293ab39b8edcffd70b41789"
+      },
+      "bounds": [
+        {
+          "verify": "CompartmentProof",
+          "bounds": {
+            "Id": [
+              "INC1"
+            ],
+            "MaxAgentSteps": [
+              "3"
+            ],
+            "MaxMailboxes": [
+              "5"
+            ]
+          },
+          "externalEmits": [
+            "Monitoring:AlertEvent-\u003EIncidentGateActor"
+          ],
+          "invariants": [
+            "SuspectedExploitAlwaysCheckedBySecurity"
+          ],
+          "temporals": [],
+          "autoDomains": true,
+          "derivedDomains": {
+            "msg:AlertEvent.alert_id": "{\u0022INC1\u0022}",
+            "msg:AlertEvent.service": "{\u0022service_val\u0022}",
+            "msg:AlertEvent.summary": "{\u0022summary_val\u0022}",
+            "msg:SecurityAssessment.confirmed_threat": "{False, True}",
+            "msg:SecurityAssessment.mitigation": "{\u0022mitigation_val\u0022}",
+            "msg:TriageReport.action_plan": "{\u0022action_plan_val\u0022}",
+            "msg:TriageReport.service": "{\u0022service_val\u0022}",
+            "msg:TriageReport.suspected_exploit": "{False, True}"
+          },
+          "reductions": [
+            "partial-order: steps of different \u0060alert_id\u0060 correlation keys that commute are not interleaved in every order"
+          ],
+          "limitsHit": [
+            "Agent activations were limited to 2 emits each; raise \u0060MaxAgentEmitsPerActivation\u0060 (runtime limit: the agent\u0027s max_turns) to explore longer emit sequences."
+          ]
+        }
+      ],
+      "coverage": {
+        "verifyBlocks": 1,
+        "propertiesChecked": 1,
+        "propertiesProved": 1,
+        "exploredStates": 94,
+        "transitionsExplored": 207,
+        "decisionsTotal": 0,
+        "decisionsProved": 0,
+        "decisionsSkipped": 0,
+        "truncated": false,
+        "vacuousProperties": [],
+        "unreachableHandlers": []
+      },
+      "properties": [
+        {
+          "verify": "CompartmentProof",
+          "name": "SuspectedExploitAlwaysCheckedBySecurity",
+          "kind": "invariant",
+          "result": "proved",
+          "engine": "bfs",
+          "scope": null,
+          "fuzzValidated": null,
+          "isUnbounded": false,
+          "isValidatedUnboundedProof": false
+        }
+      ],
+      "engines": [
+        {
+          "name": "bfs",
+          "required": true,
+          "completed": true,
+          "passed": true,
+          "exhaustive": true,
+          "statesExplored": 94,
+          "transitionsExplored": 207,
+          "decisionsChecked": 0,
+          "decisionsSkipped": 0,
+          "detail": "Exhaustive breadth-first exploration of the declared bounded abstraction (fails closed on state-limit truncation).",
+          "fuzzValidatedFragment": null
+        },
+        {
+          "name": "decision-interval",
+          "required": false,
+          "completed": true,
+          "passed": true,
+          "exhaustive": false,
+          "statesExplored": 0,
+          "transitionsExplored": 0,
+          "decisionsChecked": 0,
+          "decisionsSkipped": 0,
+          "detail": "Threshold-interval completeness and mutual exclusion for unique/first decision tables.",
+          "fuzzValidatedFragment": null
+        }
+      ],
+      "issuedAt": "2026-12-14T23:57:48.5220920\u002B00:00"
+    }
   },
   "ir": {
     "name": "MemoryCompartments",
@@ -486,7 +599,7 @@
           }
         ],
         "escalatesToRole": "IncidentCommander",
-        "directive": "1. Search IncidentKnowledge via \u0060query_memory_IncidentKnowledge\u0060 for similar past outages.\n      2. Save a brief private hypothesis in your isolated \u0060private_write_triage_notes\u0060.\n      3. Record the service\u0027s latest status in shared \u0060write_memory_ServiceCatalog\u0060.\n      4. Propose one concise postmortem tip via \u0060propose_memory_IncidentKnowledge\u0060 (goes to staging quarantine).\n      5. Emit \u0060TriageReport\u0060 to \u0060IncidentGateActor\u0060 (set suspected_exploit=true if auth/credential/token abuse is mentioned).",
+        "directive": "1. Search IncidentKnowledge via \u0060query_memory_IncidentKnowledge\u0060 for similar past outages.\r\n      2. Save a brief private hypothesis in your isolated \u0060private_write_triage_notes\u0060.\r\n      3. Record the service\u0027s latest status in shared \u0060write_memory_ServiceCatalog\u0060.\r\n      4. Propose one concise postmortem tip via \u0060propose_memory_IncidentKnowledge\u0060 (goes to staging quarantine).\r\n      5. Emit \u0060TriageReport\u0060 to \u0060IncidentGateActor\u0060 (set suspected_exploit=true if auth/credential/token abuse is mentioned).",
         "privateMemories": [
           {
             "name": "triage_notes",
@@ -528,7 +641,7 @@
           }
         ],
         "escalatesToRole": "IncidentCommander",
-        "directive": "1. Search Restricted \u0060ThreatIntelVault\u0060 via \u0060query_memory_ThreatIntelVault\u0060 for matching attack signatures.\n      2. Save a private IOC note via \u0060private_write_threat_scratch\u0060.\n      3. Emit \u0060SecurityAssessment\u0060 to \u0060IncidentGateActor\u0060 with a sanitized mitigation summary (never quote secret vault indicators verbatim).",
+        "directive": "1. Search Restricted \u0060ThreatIntelVault\u0060 via \u0060query_memory_ThreatIntelVault\u0060 for matching attack signatures.\r\n      2. Save a private IOC note via \u0060private_write_threat_scratch\u0060.\r\n      3. Emit \u0060SecurityAssessment\u0060 to \u0060IncidentGateActor\u0060 with a sanitized mitigation summary (never quote secret vault indicators verbatim).",
         "privateMemories": [
           {
             "name": "threat_scratch",
@@ -624,5 +737,5 @@
     "worldDecls": null,
     "migrateDecls": null
   },
-  "rawSource": "// ============================================================================\n// MemoryCompartments (memory-demo.aorg)\n// Demonstrates ALL memory scopes \u0026 modalities bound to real concrete backends:\n//   \u2022 private_memory (\u0060kv\u0060)       -\u003E per-agent isolated JSON files (invisible to sibling agents!)\n//   \u2022 ServiceCatalog (\u0060kv\u0060)       -\u003E shared JSON key-value file\n//   \u2022 RunbookArtifacts (\u0060artifact\u0060)-\u003E content-addressed SHA-256 directory\n//   \u2022 IncidentKnowledge (\u0060semantic\u0060)-\u003E Foundry \u0060text-embedding-3-small\u0060 vector store \u002B \u0060propose\u0060 quarantine\n//   \u2022 ThreatIntelVault (\u0060semantic\u0060, Restricted) -\u003E SecurityAgent ONLY (Chinese Wall!)\n//   \u2022 IncidentAuditLog (\u0060log\u0060)    -\u003E tamper-evident SHA-256 hash-chained JSONL file\n// ============================================================================\n\norg MemoryCompartments version \u00220.1.0\u0022 {\n  msg AlertEvent(alert_id: Id, service: Str, summary: Str)\n  msg TriageReport(alert_id: Id, service: Str, suspected_exploit: Bool, action_plan: Str)\n  msg SecurityAssessment(alert_id: Id, confirmed_threat: Bool, mitigation: Str)\n  msg IncidentClosed(alert_id: Id, outcome: Str)\n\n  // --- Shared Memory Stores (each bound to a distinct concrete backend in bindings/aorg.dev.toml!) ---\n  memory ServiceCatalog    : kv       { classification: Internal }\n  memory RunbookArtifacts  : artifact { classification: Internal }\n  memory IncidentKnowledge : semantic { classification: Internal }\n  memory ThreatIntelVault  : semantic { classification: Restricted }\n  memory IncidentAuditLog  : log      { classification: Confidential }\n\n  // --- Compartmentalized Memory Groups (Subsets of Agents \u0026 Actors) ---\n  memory_group OpsShared {\n    ServiceCatalog: read | write\n    RunbookArtifacts: read\n    IncidentKnowledge: read | propose    // Workers can PROPOSE lessons to quarantine, never raw-write!\n  }\n\n  memory_group SecurityCompartment {\n    ThreatIntelVault: read | write       // Exclusive to SecurityAgent \u2014 TriageAgent cannot see it!\n  }\n\n  memory_group AuditGroup {\n    IncidentAuditLog: read | append\n  }\n\n  role IncidentCommander {\n    sla: 4h on_timeout -\u003E default_reject\n  }\n\n  // Agent 1: Sees OpsShared \u002B its own PRIVATE \u0060triage_notes\u0060 (cannot see ThreatIntelVault or SecurityAgent\u0027s private memory!)\n  agent TriageAgent {\n    harness { model: tier(\u0022ops-llm\u0022), max_turns: 6 }\n    private_memory {\n      triage_notes: kv\n    }\n    memory_groups: [OpsShared]\n    tools: []\n    decisions: []\n    receives: [AlertEvent]\n    emits: [TriageReport -\u003E IncidentGateActor]\n    escalates_to: IncidentCommander\n    directive: \u0022\u0022\u0022\n      1. Search IncidentKnowledge via \u0060query_memory_IncidentKnowledge\u0060 for similar past outages.\n      2. Save a brief private hypothesis in your isolated \u0060private_write_triage_notes\u0060.\n      3. Record the service\u0027s latest status in shared \u0060write_memory_ServiceCatalog\u0060.\n      4. Propose one concise postmortem tip via \u0060propose_memory_IncidentKnowledge\u0060 (goes to staging quarantine).\n      5. Emit \u0060TriageReport\u0060 to \u0060IncidentGateActor\u0060 (set suspected_exploit=true if auth/credential/token abuse is mentioned).\n    \u0022\u0022\u0022\n  }\n\n  // Agent 2: Sees OpsShared (read-only!) \u002B Restricted ThreatIntelVault \u002B its own PRIVATE \u0060threat_scratch\u0060\n  // Cannot emit to External (enforced statically by \u0060deny classification(Restricted) ~\u003E external\u0060)!\n  agent SecurityAgent {\n    harness { model: tier(\u0022ops-llm\u0022), max_turns: 6 }\n    private_memory {\n      threat_scratch: kv\n    }\n    memory_groups: [OpsShared(read), SecurityCompartment]\n    tools: []\n    decisions: []\n    receives: [TriageReport]\n    emits: [SecurityAssessment -\u003E IncidentGateActor]\n    escalates_to: IncidentCommander\n    directive: \u0022\u0022\u0022\n      1. Search Restricted \u0060ThreatIntelVault\u0060 via \u0060query_memory_ThreatIntelVault\u0060 for matching attack signatures.\n      2. Save a private IOC note via \u0060private_write_threat_scratch\u0060.\n      3. Emit \u0060SecurityAssessment\u0060 to \u0060IncidentGateActor\u0060 with a sanitized mitigation summary (never quote secret vault indicators verbatim).\n    \u0022\u0022\u0022\n  }\n\n  // Deterministic Gatekeeper Actor owning the append-only SHA-256 hash-chained AuditLog\n  actor IncidentGateActor keyed_by(alert_id: Id) {\n    memory_groups: [AuditGroup]\n    state {\n      closed: Bool = false\n      needs_security: Bool = false\n      security_checked: Bool = false\n    }\n\n    on a: AlertEvent from Monitoring {\n      require !closed\n      emit AlertEvent(alert_id, a.service, a.summary) -\u003E TriageAgent\n    }\n\n    on r: TriageReport from TriageAgent {\n      require !closed \u0026\u0026 !needs_security\n      if r.suspected_exploit {\n        needs_security = true\n        emit TriageReport(alert_id, r.service, true, r.action_plan) -\u003E SecurityAgent\n      } else {\n        closed = true\n        append IncidentAuditLog(alert_id)\n        emit IncidentClosed(alert_id, r.action_plan) -\u003E External\n      }\n    }\n\n    on s: SecurityAssessment from SecurityAgent {\n      require !closed \u0026\u0026 needs_security\n      security_checked = true\n      closed = true\n      append IncidentAuditLog(alert_id)\n      emit IncidentClosed(alert_id, s.mitigation) -\u003E External\n    }\n  }\n\n  policy MemoryFirewalls {\n    deny classification(Restricted) ~\u003E external\n  }\n\n  verify CompartmentProof {\n    bounds { Id: {\u0022INC1\u0022} MaxMailboxes: {5} MaxAgentSteps: {3} }\n    world_emit Monitoring : AlertEvent -\u003E IncidentGateActor\n\n    invariant SuspectedExploitAlwaysCheckedBySecurity:\n      always forall g in IncidentGateActor:\n        (g.closed \u0026\u0026 g.needs_security) implies g.security_checked\n  }\n}\n"
+  "rawSource": "// ============================================================================\r\n// MemoryCompartments (memory-demo.aorg)\r\n// Demonstrates ALL memory scopes \u0026 modalities bound to real concrete backends:\r\n//   \u2022 private_memory (\u0060kv\u0060)       -\u003E per-agent isolated JSON files (invisible to sibling agents!)\r\n//   \u2022 ServiceCatalog (\u0060kv\u0060)       -\u003E shared JSON key-value file\r\n//   \u2022 RunbookArtifacts (\u0060artifact\u0060)-\u003E content-addressed SHA-256 directory\r\n//   \u2022 IncidentKnowledge (\u0060semantic\u0060)-\u003E Foundry \u0060text-embedding-3-small\u0060 vector store \u002B \u0060propose\u0060 quarantine\r\n//   \u2022 ThreatIntelVault (\u0060semantic\u0060, Restricted) -\u003E SecurityAgent ONLY (Chinese Wall!)\r\n//   \u2022 IncidentAuditLog (\u0060log\u0060)    -\u003E tamper-evident SHA-256 hash-chained JSONL file\r\n// ============================================================================\r\n\r\norg MemoryCompartments version \u00220.1.0\u0022 {\r\n  msg AlertEvent(alert_id: Id, service: Str, summary: Str)\r\n  msg TriageReport(alert_id: Id, service: Str, suspected_exploit: Bool, action_plan: Str)\r\n  msg SecurityAssessment(alert_id: Id, confirmed_threat: Bool, mitigation: Str)\r\n  msg IncidentClosed(alert_id: Id, outcome: Str)\r\n\r\n  // --- Shared Memory Stores (each bound to a distinct concrete backend in bindings/aorg.dev.toml!) ---\r\n  memory ServiceCatalog    : kv       { classification: Internal }\r\n  memory RunbookArtifacts  : artifact { classification: Internal }\r\n  memory IncidentKnowledge : semantic { classification: Internal }\r\n  memory ThreatIntelVault  : semantic { classification: Restricted }\r\n  memory IncidentAuditLog  : log      { classification: Confidential }\r\n\r\n  // --- Compartmentalized Memory Groups (Subsets of Agents \u0026 Actors) ---\r\n  memory_group OpsShared {\r\n    ServiceCatalog: read | write\r\n    RunbookArtifacts: read\r\n    IncidentKnowledge: read | propose    // Workers can PROPOSE lessons to quarantine, never raw-write!\r\n  }\r\n\r\n  memory_group SecurityCompartment {\r\n    ThreatIntelVault: read | write       // Exclusive to SecurityAgent \u2014 TriageAgent cannot see it!\r\n  }\r\n\r\n  memory_group AuditGroup {\r\n    IncidentAuditLog: read | append\r\n  }\r\n\r\n  role IncidentCommander {\r\n    sla: 4h on_timeout -\u003E default_reject\r\n  }\r\n\r\n  // Agent 1: Sees OpsShared \u002B its own PRIVATE \u0060triage_notes\u0060 (cannot see ThreatIntelVault or SecurityAgent\u0027s private memory!)\r\n  agent TriageAgent {\r\n    harness { model: tier(\u0022ops-llm\u0022), max_turns: 6 }\r\n    private_memory {\r\n      triage_notes: kv\r\n    }\r\n    memory_groups: [OpsShared]\r\n    tools: []\r\n    decisions: []\r\n    receives: [AlertEvent]\r\n    emits: [TriageReport -\u003E IncidentGateActor]\r\n    escalates_to: IncidentCommander\r\n    directive: \u0022\u0022\u0022\r\n      1. Search IncidentKnowledge via \u0060query_memory_IncidentKnowledge\u0060 for similar past outages.\r\n      2. Save a brief private hypothesis in your isolated \u0060private_write_triage_notes\u0060.\r\n      3. Record the service\u0027s latest status in shared \u0060write_memory_ServiceCatalog\u0060.\r\n      4. Propose one concise postmortem tip via \u0060propose_memory_IncidentKnowledge\u0060 (goes to staging quarantine).\r\n      5. Emit \u0060TriageReport\u0060 to \u0060IncidentGateActor\u0060 (set suspected_exploit=true if auth/credential/token abuse is mentioned).\r\n    \u0022\u0022\u0022\r\n  }\r\n\r\n  // Agent 2: Sees OpsShared (read-only!) \u002B Restricted ThreatIntelVault \u002B its own PRIVATE \u0060threat_scratch\u0060\r\n  // Cannot emit to External (enforced statically by \u0060deny classification(Restricted) ~\u003E external\u0060)!\r\n  agent SecurityAgent {\r\n    harness { model: tier(\u0022ops-llm\u0022), max_turns: 6 }\r\n    private_memory {\r\n      threat_scratch: kv\r\n    }\r\n    memory_groups: [OpsShared(read), SecurityCompartment]\r\n    tools: []\r\n    decisions: []\r\n    receives: [TriageReport]\r\n    emits: [SecurityAssessment -\u003E IncidentGateActor]\r\n    escalates_to: IncidentCommander\r\n    directive: \u0022\u0022\u0022\r\n      1. Search Restricted \u0060ThreatIntelVault\u0060 via \u0060query_memory_ThreatIntelVault\u0060 for matching attack signatures.\r\n      2. Save a private IOC note via \u0060private_write_threat_scratch\u0060.\r\n      3. Emit \u0060SecurityAssessment\u0060 to \u0060IncidentGateActor\u0060 with a sanitized mitigation summary (never quote secret vault indicators verbatim).\r\n    \u0022\u0022\u0022\r\n  }\r\n\r\n  // Deterministic Gatekeeper Actor owning the append-only SHA-256 hash-chained AuditLog\r\n  actor IncidentGateActor keyed_by(alert_id: Id) {\r\n    memory_groups: [AuditGroup]\r\n    state {\r\n      closed: Bool = false\r\n      needs_security: Bool = false\r\n      security_checked: Bool = false\r\n    }\r\n\r\n    on a: AlertEvent from Monitoring {\r\n      require !closed\r\n      emit AlertEvent(alert_id, a.service, a.summary) -\u003E TriageAgent\r\n    }\r\n\r\n    on r: TriageReport from TriageAgent {\r\n      require !closed \u0026\u0026 !needs_security\r\n      if r.suspected_exploit {\r\n        needs_security = true\r\n        emit TriageReport(alert_id, r.service, true, r.action_plan) -\u003E SecurityAgent\r\n      } else {\r\n        closed = true\r\n        append IncidentAuditLog(alert_id)\r\n        emit IncidentClosed(alert_id, r.action_plan) -\u003E External\r\n      }\r\n    }\r\n\r\n    on s: SecurityAssessment from SecurityAgent {\r\n      require !closed \u0026\u0026 needs_security\r\n      security_checked = true\r\n      closed = true\r\n      append IncidentAuditLog(alert_id)\r\n      emit IncidentClosed(alert_id, s.mitigation) -\u003E External\r\n    }\r\n  }\r\n\r\n  policy MemoryFirewalls {\r\n    deny classification(Restricted) ~\u003E external\r\n  }\r\n\r\n  verify CompartmentProof {\r\n    bounds { Id: {\u0022INC1\u0022} MaxMailboxes: {5} MaxAgentSteps: {3} }\r\n    world_emit Monitoring : AlertEvent -\u003E IncidentGateActor\r\n\r\n    invariant SuspectedExploitAlwaysCheckedBySecurity:\r\n      always forall g in IncidentGateActor:\r\n        (g.closed \u0026\u0026 g.needs_security) implies g.security_checked\r\n  }\r\n}\r\n"
 }

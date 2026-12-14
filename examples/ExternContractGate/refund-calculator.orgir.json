@@ -5,14 +5,137 @@
   "contractSha256": "881787512209d5a5b5251f9bce0bc20d2572688c92a8a9315c7c2e46022f9eab",
   "lawSha256": "a56378a483a15c07e7056db0f52cd82f0026394fc2243b8de82e699396f5e6fe",
   "attestation": {
-    "tier": "dev_bfs",
+    "tier": "strict_formal",
     "passed": true,
-    "exploredStates": 7009,
-    "transitionsExplored": 23538,
+    "exploredStates": 1411,
+    "transitionsExplored": 2256,
     "propertiesProved": [
       "BoundedRefund"
     ],
-    "verifierVersion": "aorg/0.1.0-preview.5"
+    "verifierVersion": "aorg-verify/0.1.0-preview.5\u002Ba98678f9d7663cf142438d707570c0340a27a021\u002Bbfs",
+    "certificate": {
+      "schema": "https://auto-org.dev/proof-certificate/v1",
+      "orgName": "ExternContractGate",
+      "orgVersion": "1.0.0",
+      "contractSha256": "881787512209d5a5b5251f9bce0bc20d2572688c92a8a9315c7c2e46022f9eab",
+      "lawSha256": "a56378a483a15c07e7056db0f52cd82f0026394fc2243b8de82e699396f5e6fe",
+      "irSha256": "575244078994560b26772fec330172dbbddf44dbf3526059eeac69043dafd4e7",
+      "abstractionSha256": "56fa48fe2e31ff444a28251761c77f42ab5ad4ebd5234f350ab12fddaf43e0cc",
+      "tier": "strict_formal",
+      "engine": "bfs",
+      "exhaustive": true,
+      "passed": true,
+      "verifier": {
+        "tool": "aorg-verify",
+        "version": "0.1.0-preview.5\u002Ba98678f9d7663cf142438d707570c0340a27a021",
+        "assemblySha256": "66cd93a52fadb1e6757aac232e8e38dc017a59aaf293ab39b8edcffd70b41789"
+      },
+      "bounds": [
+        {
+          "verify": "RefundSafety",
+          "bounds": {
+            "Id": [
+              "ORD-1"
+            ],
+            "MaxAgentSteps": [
+              "1"
+            ],
+            "MaxMailboxes": [
+              "3"
+            ],
+            "calc_prorated_refund": [
+              "0",
+              "50",
+              "100"
+            ],
+            "captured_usd": [
+              "100",
+              "300"
+            ],
+            "days_used": [
+              "0",
+              "5",
+              "30"
+            ]
+          },
+          "externalEmits": [
+            "Customer:RefundRequest-\u003ERefundDesk"
+          ],
+          "invariants": [
+            "BoundedRefund"
+          ],
+          "temporals": [],
+          "autoDomains": true,
+          "derivedDomains": {
+            "extret:calc_prorated_refund": "{0, 50, 100}",
+            "msg:RefundRequest.captured_usd": "{-1, 0, 1, 100, 300}",
+            "msg:RefundRequest.days_used": "{0, 1, 5, 30}",
+            "msg:RefundRequest.order_id": "{\u0022ORD-1\u0022}"
+          },
+          "reductions": [
+            "partial-order: steps of different \u0060order_id\u0060 correlation keys that commute are not interleaved in every order"
+          ],
+          "limitsHit": [
+            "World inputs were limited to 2 per key for \u0060world_emit Customer : RefundRequest -\u003E RefundDesk\u0060; raise \u0060MaxWorldInputsPerKey\u0060 to explore longer input sequences."
+          ]
+        }
+      ],
+      "coverage": {
+        "verifyBlocks": 1,
+        "propertiesChecked": 1,
+        "propertiesProved": 1,
+        "exploredStates": 1411,
+        "transitionsExplored": 2256,
+        "decisionsTotal": 0,
+        "decisionsProved": 0,
+        "decisionsSkipped": 0,
+        "truncated": false,
+        "vacuousProperties": [],
+        "unreachableHandlers": []
+      },
+      "properties": [
+        {
+          "verify": "RefundSafety",
+          "name": "BoundedRefund",
+          "kind": "invariant",
+          "result": "proved",
+          "engine": "bfs",
+          "scope": null,
+          "fuzzValidated": null,
+          "isUnbounded": false,
+          "isValidatedUnboundedProof": false
+        }
+      ],
+      "engines": [
+        {
+          "name": "bfs",
+          "required": true,
+          "completed": true,
+          "passed": true,
+          "exhaustive": true,
+          "statesExplored": 1411,
+          "transitionsExplored": 2256,
+          "decisionsChecked": 0,
+          "decisionsSkipped": 0,
+          "detail": "Exhaustive breadth-first exploration of the declared bounded abstraction (fails closed on state-limit truncation).",
+          "fuzzValidatedFragment": null
+        },
+        {
+          "name": "decision-interval",
+          "required": false,
+          "completed": true,
+          "passed": true,
+          "exhaustive": false,
+          "statesExplored": 0,
+          "transitionsExplored": 0,
+          "decisionsChecked": 0,
+          "decisionsSkipped": 0,
+          "detail": "Threshold-interval completeness and mutual exclusion for unique/first decision tables.",
+          "fuzzValidatedFragment": null
+        }
+      ],
+      "issuedAt": "2026-12-14T23:57:24.8740283\u002B00:00"
+    }
   },
   "ir": {
     "name": "ExternContractGate",
@@ -70,7 +193,7 @@
             "returnType": "Str"
           }
         ],
-        "costUsd": 0
+        "costUsd": 0.0
       }
     ],
     "memories": [],
@@ -392,5 +515,5 @@
     "worldDecls": null,
     "migrateDecls": null
   },
-  "rawSource": "org ExternContractGate version \u00221.0.0\u0022 {\n  msg RefundRequest(order_id: Id, captured_usd: Int, days_used: Int)\n  msg RefundIssued(order_id: Id, refund_usd: Int)\n\n  tool PaymentApi {\n    effect: external_irreversible\n    op issue_refund(order_id: Id, amount_usd: Int) -\u003E Str\n  }\n\n  // Contract-checked host function:\n  // .NET invokes via async IOrgExternDispatcher.InvokeAsync (Task\u003Cobject?\u003E);\n  // Python invokes via sync externs[\u0022calc_prorated_refund\u0022].\n  // If host code violates \u0060ensures\u0060, OrgStepKernel rolls back the turn BEFORE PaymentApi runs!\n  extern fn calc_prorated_refund(captured_usd: Int, days_used: Int) -\u003E Int\n    ensures result \u003E= 0 \u0026\u0026 result \u003C= captured_usd\n\n  actor RefundDesk keyed_by(order_id: Id) {\n    state {\n      settled: Bool = false\n      captured_usd: Int = 0\n      refund_usd: Int = 0\n    }\n\n    on req: RefundRequest from Customer {\n      require !settled\n      let refund = extern calc_prorated_refund(req.captured_usd, req.days_used)\n      settled = true\n      captured_usd = req.captured_usd\n      refund_usd = refund\n      if refund \u003E 0 {\n        call PaymentApi.issue_refund(req.order_id, refund)\n      }\n      emit RefundIssued(req.order_id, refund) -\u003E External\n    }\n  }\n\n  verify RefundSafety {\n    bounds {\n      Id: {\u0022ORD-1\u0022}\n      captured_usd: {100, 300}\n      days_used: {0, 5, 30}\n      calc_prorated_refund: {0, 50, 100}\n      MaxMailboxes: {3}\n      MaxAgentSteps: {1}\n    }\n    world_emit Customer : RefundRequest -\u003E RefundDesk\n    invariant BoundedRefund:\n      always forall r in RefundDesk:\n        r.refund_usd \u003E= 0 \u0026\u0026 r.refund_usd \u003C= r.captured_usd\n  }\n}\n"
+  "rawSource": "org ExternContractGate version \u00221.0.0\u0022 {\r\n  msg RefundRequest(order_id: Id, captured_usd: Int, days_used: Int)\r\n  msg RefundIssued(order_id: Id, refund_usd: Int)\r\n\r\n  tool PaymentApi {\r\n    effect: external_irreversible\r\n    op issue_refund(order_id: Id, amount_usd: Int) -\u003E Str\r\n  }\r\n\r\n  // Contract-checked host function:\r\n  // .NET invokes via async IOrgExternDispatcher.InvokeAsync (Task\u003Cobject?\u003E);\r\n  // Python invokes via sync externs[\u0022calc_prorated_refund\u0022].\r\n  // If host code violates \u0060ensures\u0060, OrgStepKernel rolls back the turn BEFORE PaymentApi runs!\r\n  extern fn calc_prorated_refund(captured_usd: Int, days_used: Int) -\u003E Int\r\n    ensures result \u003E= 0 \u0026\u0026 result \u003C= captured_usd\r\n\r\n  actor RefundDesk keyed_by(order_id: Id) {\r\n    state {\r\n      settled: Bool = false\r\n      captured_usd: Int = 0\r\n      refund_usd: Int = 0\r\n    }\r\n\r\n    on req: RefundRequest from Customer {\r\n      require !settled\r\n      let refund = extern calc_prorated_refund(req.captured_usd, req.days_used)\r\n      settled = true\r\n      captured_usd = req.captured_usd\r\n      refund_usd = refund\r\n      if refund \u003E 0 {\r\n        call PaymentApi.issue_refund(req.order_id, refund)\r\n      }\r\n      emit RefundIssued(req.order_id, refund) -\u003E External\r\n    }\r\n  }\r\n\r\n  verify RefundSafety {\r\n    bounds {\r\n      Id: {\u0022ORD-1\u0022}\r\n      captured_usd: {100, 300}\r\n      days_used: {0, 5, 30}\r\n      calc_prorated_refund: {0, 50, 100}\r\n      MaxMailboxes: {3}\r\n      MaxAgentSteps: {1}\r\n    }\r\n    world_emit Customer : RefundRequest -\u003E RefundDesk\r\n    invariant BoundedRefund:\r\n      always forall r in RefundDesk:\r\n        r.refund_usd \u003E= 0 \u0026\u0026 r.refund_usd \u003C= r.captured_usd\r\n  }\r\n}\r\n"
 }

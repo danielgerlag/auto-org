@@ -151,7 +151,7 @@ org SocialGraph version "0.1.0" {
   verify SocialGraphGuarantees {
     bounds {
       Id: {"E1"}
-      pick_next_friend: {"Alice", "Bob"}
+      pick_next_friend: {"Alice", "Bob", "Cara", "Dan"}
       MaxMailboxes: {5}
       MaxAgentSteps: {4}
       // Scope bound: each agent activation is modeled as emitting one reply (runtime agents may emit more).
