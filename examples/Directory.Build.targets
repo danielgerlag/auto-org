@@ -1,0 +1,9 @@
+<Project>
+  <!-- The example hosts ship every model provider package, so the bindings file alone picks the provider. -->
+  <ItemGroup Condition="'$(MSBuildProjectExtension)' == '.csproj'">
+    <ProjectReference Include="$(MSBuildThisFileDirectory)../src/maf/AutoOrg.Runtime.Bedrock/AutoOrg.Runtime.Bedrock.csproj" />
+    <ProjectReference Include="$(MSBuildThisFileDirectory)../src/maf/AutoOrg.Runtime.OpenRouter/AutoOrg.Runtime.OpenRouter.csproj" />
+    <ProjectReference Include="$(MSBuildThisFileDirectory)../src/maf/AutoOrg.Runtime.Vertex/AutoOrg.Runtime.Vertex.csproj" />
+    <ProjectReference Include="$(MSBuildThisFileDirectory)../src/maf/AutoOrg.Runtime.GitHubCopilot/AutoOrg.Runtime.GitHubCopilot.csproj" />
+  </ItemGroup>
+</Project>

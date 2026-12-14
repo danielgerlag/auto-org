@@ -964,6 +964,10 @@ class LangGraphAgentRunner:
             if provider_kind == "deepagents":
                 from .deepagents_driver import run_deep_agent
 
+                def _on_deep_tool_error(name: str, exc: Exception) -> None:
+                    _log.warning("Agent %s tool call %s failed: %s", agent_name, name, exc)
+                    self._record_flight(corr_id, f"Agent:{agent_name}", "AGENT_TOOL_ERROR", f"{name}: {exc}")
+
                 sum_tier_name = (compaction_policy or {}).get("summarizer_tier")
                 sum_tier_cfg = self._model_tiers.get(sum_tier_name) if sum_tier_name else None
                 esc, esc_reason, turns_used, last_asst = run_deep_agent(
@@ -979,6 +983,7 @@ class LangGraphAgentRunner:
                     user_prompt=user_prompt,
                     tool_schemas=tool_schemas,
                     tool_handlers=tool_handlers,
+                    on_tool_error=_on_deep_tool_error,
                     max_turns=max_turns,
                     max_tokens=max_tokens,
                     compaction_policy=compaction_policy,

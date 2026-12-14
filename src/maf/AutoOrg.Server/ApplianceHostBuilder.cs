@@ -103,18 +103,19 @@ public static class ApplianceHostBuilder
 
         var tools = DeclarativeToolFactory.CreateFromBindings(config).ToList();
         var externs = CompositeExternDispatcher.CreateFromBindings(config, bundle.Spec);
+        var mockSpecSource = new EngineActiveSpecSource(bundle.Spec);
 
         if (options.MockTools)
         {
             var boundTools = tools.Select(t => t.ToolName).ToHashSet(StringComparer.Ordinal);
             foreach (var decl in bundle.Spec.Tools)
                 if (!boundTools.Contains(decl.Name))
-                    tools.Add(new MockToolAdapter(decl.Name));
+                    tools.Add(new RecordingMockToolAdapter(decl, recordCalls: false));
 
             if (bundle.Spec.ExternFunctions.Count > 0)
             {
                 var boundExterns = config.ExternBindings?.Keys.ToHashSet(StringComparer.Ordinal) ?? [];
-                externs = new MockExternFallbackDispatcher(externs, boundExterns, bundle.Spec.ExternFunctions);
+                externs = new MockExternFallbackDispatcher(externs, boundExterns, mockSpecSource);
             }
         }
 
@@ -190,9 +191,12 @@ public static class ApplianceHostBuilder
             return BuildOrleansAppliance(builder, options, bundle, config, security, tools, externs, approvalBroker, approvalMode, approvalVerifier, disposables);
         }
 
-        return await BuildFabricApplianceAsync(
+        var fabric = await BuildFabricApplianceAsync(
             builder, options, bundle, rawSource, verifyReport, config, security, tools, externs,
             approvalBroker, webhookBroker, deferredInbox, approvalHandler, approvalVerifier, clusterMode == "rendezvous", disposables, ct).ConfigureAwait(false);
+        if (fabric.Engine is not null)
+            mockSpecSource.Attach(fabric.Engine);
+        return fabric;
     }
 
     private static async Task<(OrgBundle Bundle, string RawSource, VerificationReport? Report)> LoadInitialBundleAsync(
@@ -1094,13 +1098,6 @@ public static class ApplianceHostBuilder
     }
 }
 
-internal sealed class MockToolAdapter(string toolName) : IOrgToolAdapter
-{
-    public string ToolName => toolName;
-    public Task<object?> InvokeAsync(string opName, OrgCallContext ctx, IReadOnlyDictionary<string, object?> args, CancellationToken ct = default)
-        => Task.FromResult<object?>($"MOCK_OK:{toolName}.{opName}(idem={ctx.IdempotencyKey ?? "none"})");
-}
-
 internal sealed class ActionDisposable(Action onDispose) : IDisposable
 {
     private int _disposed;
@@ -1114,24 +1111,35 @@ internal sealed class ActionDisposable(Action onDispose) : IDisposable
 internal sealed class MockExternFallbackDispatcher(
     IOrgExternDispatcher? inner,
     IReadOnlySet<string> boundExternNames,
-    IReadOnlyList<ExternFnDecl> externDecls) : IOrgExternDispatcher
+    IOrgSpecSource specSource) : IOrgExternDispatcher
 {
-    private readonly Dictionary<string, ExternFnDecl> _decls = externDecls.ToDictionary(e => e.Name, StringComparer.Ordinal);
+    private readonly ContractSatisfyingMockExternDispatcher _mock = new(specSource);
 
     public async Task<object?> InvokeAsync(string externName, OrgCallContext ctx, IReadOnlyDictionary<string, object?> args, CancellationToken ct = default)
     {
         if (inner is not null && boundExternNames.Contains(externName))
             return await inner.InvokeAsync(externName, ctx, args, ct).ConfigureAwait(false);
+        return await _mock.InvokeAsync(externName, ctx, args, ct).ConfigureAwait(false);
+    }
+}
 
-        if (!_decls.TryGetValue(externName, out var decl))
-            return 0;
-        return decl.ReturnType switch
+/// <summary>
+/// Spec source for server mock externs. Once attached to the engine, it always reports the engine's
+/// active spec, so appliance reloads and in-place upgrades are reflected on the next mock call.
+/// </summary>
+internal sealed class EngineActiveSpecSource(OrgSpec initial) : IOrgSpecSource
+{
+    private OrgFabricEngine? _engine;
+
+    public void Attach(OrgFabricEngine engine) => Volatile.Write(ref _engine, engine);
+
+    public OrgSpec CurrentSpec
+    {
+        get
         {
-            "Bool" => true,
-            "Int" => 0,
-            "Float" => 0.0,
-            _ => $"mock:{externName}"
-        };
+            var engine = Volatile.Read(ref _engine);
+            return engine is null ? initial : engine.ActiveBundle.Spec;
+        }
     }
 }
 
