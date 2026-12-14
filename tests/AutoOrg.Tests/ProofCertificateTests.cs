@@ -322,6 +322,36 @@ public sealed class ProofCertificateTests
     }
 
     [Fact]
+    public void BundleHashes_UseLfLines_OnEveryOs_AndLegacyCrlfBundlesStillLoadAndHotSwap()
+    {
+        const string src = """
+            org Tiny version "1.0.0" {
+              msg Ping(id: Id)
+              actor A keyed_by(id: Id) {
+                state { n: Int = 0 }
+                on p: Ping from Client { n = 1 }
+              }
+            }
+            """;
+        var spec = AorgParser.Parse(src);
+        var (contract, law) = OrgBundle.ComputeHashes(spec);
+        var expected = Convert.ToHexString(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes("ORG:Tiny\nMSG:Ping(id:Id)\n"))).ToLowerInvariant();
+        Assert.Equal(expected, contract);
+
+        // A bundle built on Windows before the fix carries CRLF-canonical hashes; it still loads and hot-swaps with LF ones.
+        var legacy = ((string, string))typeof(OrgBundle).GetMethod("ComputeLegacyCrlfHashes", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!
+            .Invoke(null, [spec])!;
+        Assert.NotEqual(contract, legacy.Item1);
+        Assert.NotEqual(law, legacy.Item2);
+        var lf = OrgBundle.Build(spec, src);
+        var legacyJson = lf.ToManifestJson().Replace(contract, legacy.Item1).Replace(law, legacy.Item2);
+        var legacyBundle = OrgBundle.FromManifestJson(legacyJson, ProofPolicy.UnsafeUnverified);
+        Assert.True(lf.CanHotSwapFrom(legacyBundle, ProofPolicy.UnsafeUnverified, out var reason), reason);
+        Assert.Throws<OrgBundleIntegrityException>(() => OrgBundle.FromManifestJson(
+            lf.ToManifestJson().Replace(law, legacy.Item2), ProofPolicy.UnsafeUnverified));
+    }
+
+    [Fact]
     public void CanonicalJson_MatchesCrossRuntimeGoldenVector()
     {
         // Same vector is asserted by src/python/autoorg-core/tests/test_proof_certificates.py.

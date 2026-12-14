@@ -62,6 +62,7 @@ public sealed record OrgBundle(
     private static readonly JsonSerializerOptions ManifestJsonOptions = new()
     {
         WriteIndented = true,
+        NewLine = "\n", // identical manifests from Windows and Linux builds
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
         Converters = { new FloatPreservingDoubleConverter() }
     };
@@ -94,15 +95,27 @@ public sealed record OrgBundle(
         return new OrgBundle(spec, rawSource, contractHash, lawHash, attestation);
     }
 
-    public static (string ContractSha256, string LawSha256) ComputeHashes(OrgSpec spec)
+    /// <summary>
+    /// Contract and law hashes of <paramref name="spec"/>. Canonical lines always end in <c>\n</c>, whatever the OS, so
+    /// bundles built on Windows and Linux agree (and hot-swap) for the same spec.
+    /// </summary>
+    public static (string ContractSha256, string LawSha256) ComputeHashes(OrgSpec spec) => ComputeHashes(spec, "\n");
+
+    /// <summary>
+    /// Hashes as `aorg build` on Windows wrote them before canonical lines were pinned to <c>\n</c>; still accepted when
+    /// loading such a bundle (Python accepts the same legacy form for contract hashes).
+    /// </summary>
+    internal static (string ContractSha256, string LawSha256) ComputeLegacyCrlfHashes(OrgSpec spec) => ComputeHashes(spec, "\r\n");
+
+    private static (string ContractSha256, string LawSha256) ComputeHashes(OrgSpec spec, string newline)
     {
         var contractCanonical = new StringBuilder();
-        contractCanonical.Append("ORG:").AppendLine(spec.Name);
+        contractCanonical.Append("ORG:").Append(spec.Name).Append(newline);
         foreach (var e in spec.Enums.OrderBy(x => x.Name, StringComparer.Ordinal))
-            contractCanonical.Append("ENUM:").Append(e.Name).Append('=').AppendLine(string.Join(",", e.Values));
+            contractCanonical.Append("ENUM:").Append(e.Name).Append('=').Append(string.Join(",", e.Values)).Append(newline);
         foreach (var m in spec.Messages.OrderBy(x => x.Name, StringComparer.Ordinal))
             contractCanonical.Append("MSG:").Append(m.Name).Append('(')
-                .Append(string.Join(",", m.Fields.Select(f => $"{f.Name}:{f.TypeName}"))).AppendLine(")");
+                .Append(string.Join(",", m.Fields.Select(f => $"{f.Name}:{f.TypeName}"))).Append(")").Append(newline);
         foreach (var t in spec.Tools.OrderBy(x => x.Name, StringComparer.Ordinal))
         {
             contractCanonical.Append("TOOL:").Append(t.Name).Append(':').Append(t.Effect).Append('{');
@@ -110,35 +123,35 @@ public sealed record OrgBundle(
                 contractCanonical.Append(op.Name).Append('(')
                     .Append(string.Join(",", op.Params.Select(p => $"{p.Name}:{p.TypeName}")))
                     .Append(")->").Append(op.ReturnType).Append(';');
-            contractCanonical.AppendLine("}");
+            contractCanonical.Append("}").Append(newline);
         }
         foreach (var fn in spec.ExternFunctions.OrderBy(x => x.Name, StringComparer.Ordinal))
             contractCanonical.Append("EXTERN:").Append(fn.Name).Append('(')
                 .Append(string.Join(",", fn.Params.Select(p => $"{p.Name}:{p.TypeName}")))
-                .Append(")->").AppendLine(fn.ReturnType);
+                .Append(")->").Append(fn.ReturnType).Append(newline);
 
         var lawCanonical = new StringBuilder();
-        lawCanonical.Append("VERSION:").AppendLine(spec.Version);
+        lawCanonical.Append("VERSION:").Append(spec.Version).Append(newline);
         foreach (var m in spec.Memories.OrderBy(x => x.Name, StringComparer.Ordinal))
-            lawCanonical.Append("MEM:").Append(m.Name).Append(':').Append(m.Kind).Append(':').AppendLine(m.Classification);
+            lawCanonical.Append("MEM:").Append(m.Name).Append(':').Append(m.Kind).Append(':').Append(m.Classification).Append(newline);
         foreach (var g in spec.MemoryGroups.OrderBy(x => x.Name, StringComparer.Ordinal))
             lawCanonical.Append("MGRP:").Append(g.Name).Append('{')
                 .Append(string.Join(";", g.Grants.OrderBy(kv => kv.Key, StringComparer.Ordinal)
                     .Select(kv => $"{kv.Key}:{string.Join("|", kv.Value.OrderBy(p => p, StringComparer.Ordinal))}")))
-                .AppendLine("}");
+                .Append("}").Append(newline);
         foreach (var j in spec.Judges.OrderBy(x => x.Name, StringComparer.Ordinal))
             lawCanonical.Append("JUDGE:").Append(j.Name).Append(':').Append(j.DecisionTier).Append(':')
-                .AppendLine(string.Join(",", j.Questions.Select(LawCanonical.Question)));
+                .Append(string.Join(",", j.Questions.Select(LawCanonical.Question))).Append(newline);
         foreach (var d in spec.Decisions.OrderBy(x => x.Name, StringComparer.Ordinal))
             lawCanonical.Append("DEC:").Append(d.Name).Append(':').Append(d.HitPolicy).Append(':')
-                .AppendLine(string.Join(";", d.Rows.Select(r => $"{LawCanonical.Expr(r.Condition)}=>{LawCanonical.Expr(r.Result)}")));
+                .Append(string.Join(";", d.Rows.Select(r => $"{LawCanonical.Expr(r.Condition)}=>{LawCanonical.Expr(r.Result)}"))).Append(newline);
         foreach (var r in spec.Roles.OrderBy(x => x.Name, StringComparer.Ordinal))
-            lawCanonical.Append("ROLE:").Append(r.Name).Append(':').Append(r.TimeoutAction).Append(':').AppendLine(r.EscalateTarget ?? "");
+            lawCanonical.Append("ROLE:").Append(r.Name).Append(':').Append(r.TimeoutAction).Append(':').Append(r.EscalateTarget ?? "").Append(newline);
         foreach (var a in spec.Actors.OrderBy(x => x.Name, StringComparer.Ordinal))
             lawCanonical.Append("ACTOR:").Append(a.Name).Append(':').Append(a.KeyBy is null ? "" : LawCanonical.Field(a.KeyBy))
                 .Append(a.IsStateless ? ":stateless" : "").Append(a.IsReentrant ? ":reentrant" : "")
                 .Append(':').Append(string.Join(",", a.StateFields.Select(LawCanonical.StateField)))
-                .Append(':').AppendLine(string.Join(";", a.Handlers.Select(h => $"{(h.IsReentrant ? "reentrant:" : "")}{h.HandlerKind}:{h.MsgType}<-{string.Join("|", h.AllowedSources)}:{LawCanonical.Stmts(h.Body)}")));
+                .Append(':').Append(string.Join(";", a.Handlers.Select(h => $"{(h.IsReentrant ? "reentrant:" : "")}{h.HandlerKind}:{h.MsgType}<-{string.Join("|", h.AllowedSources)}:{LawCanonical.Stmts(h.Body)}"))).Append(newline);
         foreach (var ag in spec.Agents.OrderBy(x => x.Name, StringComparer.Ordinal))
         {
             lawCanonical.Append("AGENT:").Append(ag.Name).Append(':').Append(ag.ModelTier).Append(':').Append(ag.MaxTurns.ToString(CultureInfo.InvariantCulture));
@@ -148,18 +161,18 @@ public sealed record OrgBundle(
             if (ag.SkillNames.Count > 0)
                 lawCanonical.Append(":skills=").Append(string.Join(",", ag.SkillNames.OrderBy(s => s, StringComparer.Ordinal)));
             lawCanonical.Append(':').Append(string.Join(",", ag.Emits.Select(e => $"{e.MsgType}->{string.Join("|", e.Targets)}")))
-                .Append(':').AppendLine(ag.Directive);
+                .Append(':').Append(ag.Directive).Append(newline);
         }
         foreach (var sk in spec.SkillDecls.OrderBy(x => x.Name, StringComparer.Ordinal))
-            lawCanonical.Append("SKILL:").Append(sk.Name).Append(':').AppendLine(sk.ContentSha256 ?? sk.SourcePath);
+            lawCanonical.Append("SKILL:").Append(sk.Name).Append(':').Append(sk.ContentSha256 ?? sk.SourcePath).Append(newline);
         foreach (var p in spec.Policies.OrderBy(x => x.Name, StringComparer.Ordinal))
-            lawCanonical.Append("POL:").Append(p.Name).Append(':').AppendLine(string.Join(",", p.Rules.Select(LawCanonical.PolicyRule)));
+            lawCanonical.Append("POL:").Append(p.Name).Append(':').Append(string.Join(",", p.Rules.Select(LawCanonical.PolicyRule))).Append(newline);
         foreach (var fn in spec.ExternFunctions.OrderBy(x => x.Name, StringComparer.Ordinal))
-            lawCanonical.Append("ENSURES:").Append(fn.Name).Append(':').AppendLine(fn.Ensures is null ? "" : LawCanonical.Expr(fn.Ensures));
+            lawCanonical.Append("ENSURES:").Append(fn.Name).Append(':').Append(fn.Ensures is null ? "" : LawCanonical.Expr(fn.Ensures)).Append(newline);
         foreach (var v in spec.Verifications.OrderBy(x => x.Name, StringComparer.Ordinal))
             lawCanonical.Append("VER:").Append(v.Name).Append(':')
                 .Append(string.Join(";", v.Invariants.Select(i => $"{i.Name}:{LawCanonical.Expr(i.Predicate)}")))
-                .Append('|').AppendLine(string.Join(";", v.Temporals.Select(t => $"{t.Name}:{LawCanonical.Expr(t.Predicate)}")));
+                .Append('|').Append(string.Join(";", v.Temporals.Select(t => $"{t.Name}:{LawCanonical.Expr(t.Predicate)}"))).Append(newline);
         foreach (var l in spec.LearnLoops.OrderBy(x => x.Name, StringComparer.Ordinal))
             lawCanonical.Append("LEARN:").Append(l.Name).Append(':')
                 .Append(string.Join(",", l.Targets)).Append(':')
@@ -167,27 +180,27 @@ public sealed record OrgBundle(
                 .Append(l.FrozenEvaluatorPath).Append(':')
                 .Append(l.Metric).Append(':')
                 .Append(l.StepSize.ToString("R", CultureInfo.InvariantCulture)).Append(':')
-                .AppendLine(l.RequireApprovalRole ?? "");
+                .Append(l.RequireApprovalRole ?? "").Append(newline);
         foreach (var b in spec.Budgets.OrderBy(x => x.Name, StringComparer.Ordinal))
             lawCanonical.Append("BUDGET:").Append(b.Name).Append(':')
                 .Append(b.MaxUsdPerCorrelation?.ToString("R", CultureInfo.InvariantCulture) ?? "").Append(':')
                 .Append(b.MaxTokensPerCorrelation?.ToString(CultureInfo.InvariantCulture) ?? "").Append(':')
                 .Append(b.MaxLatencyMs?.ToString(CultureInfo.InvariantCulture) ?? "").Append(':')
                 .Append(b.OnExceededAction).Append(':')
-                .AppendLine(b.EscalateRole ?? "");
+                .Append(b.EscalateRole ?? "").Append(newline);
         foreach (var d in spec.Domains.OrderBy(x => x.Name, StringComparer.Ordinal))
             lawCanonical.Append("DOM:").Append(d.Name).Append(':')
                 .Append(string.Join(",", d.ExportsMsgs.OrderBy(x => x, StringComparer.Ordinal))).Append('|')
                 .Append(string.Join(",", d.ImportsMsgs.OrderBy(x => x, StringComparer.Ordinal))).Append('|')
                 .Append(string.Join(",", d.Assumes.OrderBy(x => x, StringComparer.Ordinal))).Append('|')
                 .Append(string.Join(",", d.Guarantees.OrderBy(x => x, StringComparer.Ordinal)))
-                .AppendLine(d.ContractList.Count == 0 ? "" : "|" + string.Join(";", d.ContractList
+                .Append(d.ContractList.Count == 0 ? "" : "|" + string.Join(";", d.ContractList
                     .OrderBy(c => c.Kind, StringComparer.Ordinal).ThenBy(c => c.Name, StringComparer.Ordinal)
-                    .Select(c => $"{c.Kind}:{c.Name}:{c.QuantifierVar}:{c.MsgType}:{LawCanonical.Expr(c.Predicate)}")));
+                    .Select(c => $"{c.Kind}:{c.Name}:{c.QuantifierVar}:{c.MsgType}:{LawCanonical.Expr(c.Predicate)}"))).Append(newline);
         foreach (var m in spec.Migrations.OrderBy(x => x.FromVersion, StringComparer.Ordinal))
             lawCanonical.Append("MIG:").Append(m.FromVersion).Append(':')
-                .AppendLine(string.Join(";", m.ActorRules.OrderBy(r => r.ActorName, StringComparer.Ordinal)
-                    .Select(r => $"{r.ActorName}({string.Join(",", r.Ops.Select(o => $"{o.Kind}:{o.SourceField}->{o.TargetField}={(o.InitExpr is null ? "" : LawCanonical.Expr(o.InitExpr))}"))})")));
+                .Append(string.Join(";", m.ActorRules.OrderBy(r => r.ActorName, StringComparer.Ordinal)
+                    .Select(r => $"{r.ActorName}({string.Join(",", r.Ops.Select(o => $"{o.Kind}:{o.SourceField}->{o.TargetField}={(o.InitExpr is null ? "" : LawCanonical.Expr(o.InitExpr))}"))})"))).Append(newline);
 
         return (Sha256Hex(contractCanonical.ToString()), Sha256Hex(lawCanonical.ToString()));
     }
@@ -219,6 +232,12 @@ public sealed record OrgBundle(
     public void VerifyIntegrity(ProofPolicy policy, ProofTrustOptions? trust)
     {
         var (expectedContract, expectedLaw) = ComputeHashes(Spec);
+        if (!string.Equals(ContractSha256, expectedContract, StringComparison.Ordinal) || !string.Equals(LawSha256, expectedLaw, StringComparison.Ordinal))
+        {
+            var (legacyContract, legacyLaw) = ComputeLegacyCrlfHashes(Spec);
+            if (string.Equals(ContractSha256, legacyContract, StringComparison.Ordinal) && string.Equals(LawSha256, legacyLaw, StringComparison.Ordinal))
+                (expectedContract, expectedLaw) = (legacyContract, legacyLaw);
+        }
         if (!string.Equals(ContractSha256, expectedContract, StringComparison.Ordinal))
             throw new OrgBundleIntegrityException(
                 $"OrgBundle contract_sha256 mismatch for '{Spec.Name}': expected {expectedContract}, got {ContractSha256}.");
@@ -327,7 +346,9 @@ public sealed record OrgBundle(
             return false;
         }
 
-        if (!string.Equals(ContractSha256, current.ContractSha256, StringComparison.Ordinal))
+        // Compare canonical (newline-independent) hashes: both bundles' claimed hashes were just checked against their IR,
+        // but a bundle built on Windows before hashes were pinned to `\n` claims the legacy CRLF form.
+        if (!string.Equals(ComputeHashes(Spec).ContractSha256, ComputeHashes(current.Spec).ContractSha256, StringComparison.Ordinal))
         {
             reason = $"Hot-swap rejected: contract_sha256 changed ({current.ContractSha256[..12]} -> {ContractSha256[..12]}). Redeploy Plane 3 adapters.";
             return false;
