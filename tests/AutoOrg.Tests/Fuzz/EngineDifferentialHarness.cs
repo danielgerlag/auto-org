@@ -71,6 +71,7 @@ public static class EngineDifferentialHarness
     private static readonly (string Pattern, string Reason)[] AcceptedReplayDifferences =
     [
         ("raised an ACL deny that abandoned the rest of the cascade", "acl-deny-stops-cascade"),
+        ("OrgFabric Routing ACL Deny", "acl-deny-stops-cascade"),
         ("escalates after emitting", "agent-escalates-after-emit"),
     ];
 
@@ -134,10 +135,9 @@ public static class EngineDifferentialHarness
             {
                 var accepted = AcceptedReplayDifferences.FirstOrDefault(d => result.Divergences.Any(x => x.Contains(d.Pattern, StringComparison.Ordinal)));
                 // "Inside each cascade the runtime picks its own delivery order": the runtime delivered messages of one
-                // cascade out of trace order. World inputs and ticks are submitted in trace order, so they never count.
-                var steps = result.Log.Where(e => e.TraceStep is not null).ToList();
-                if (accepted.Reason is null && steps.Zip(steps.Skip(1)).Any(p => p.Second.TraceStep < p.First.TraceStep
-                        && p.First.Kind is not ("world" or "tick") && p.Second.Kind is not ("world" or "tick")))
+                // cascade out of trace order. Only deliveries count: inputs are submitted in trace order.
+                var steps = result.Log.Where(e => e.TraceStep is not null && e.Kind is "actor" or "agent" or "approval").ToList();
+                if (accepted.Reason is null && steps.Zip(steps.Skip(1)).Any(p => p.Second.TraceStep < p.First.TraceStep))
                     accepted.Reason = "runtime-delivery-order";
                 if (accepted.Reason is not null)
                 {

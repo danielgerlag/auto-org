@@ -13,9 +13,9 @@ namespace AutoOrg.Tests;
 /// </summary>
 public sealed class EngineDifferentialFuzzTests
 {
-    // 1-30 plus 66 cover every generator feature; the rest once exposed a divergence (see the regression tests), and 651
-    // only reproduces on the runtime up to its delivery order.
-    private static readonly int[] FixedSeeds = [.. Enumerable.Range(1, 30), 36, 66, 86, 368, 651, 2284];
+    // 1-30 plus 66 cover every generator feature; the rest once exposed a divergence (see the regression tests). 651 and
+    // 2307 don't reproduce on the runtime because of its delivery order and an ACL deny that stops a cascade.
+    private static readonly int[] FixedSeeds = [.. Enumerable.Range(1, 30), 36, 66, 86, 368, 651, 1713, 2284, 2307, 2668];
 
     private static string WorkDir()
     {
