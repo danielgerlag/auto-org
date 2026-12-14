@@ -32,7 +32,8 @@ public static partial class KubernetesDeploy
           -n, --namespace <name>          Namespace (default auto-org). Created and labeled when missing
           --context <name>                kubeconfig context. Default is the current context
           --kubeconfig <path>             kubeconfig file. Default is KUBECONFIG or ~/.kube/config
-          --image <repo[:tag]>            aorg-server image (default ghcr.io/danielgerlag/aorg-server:latest)
+          --image <ref>                   aorg-server image: repo, repo:tag, or either with @sha256:<digest>
+                                          (default ghcr.io/danielgerlag/aorg-server:latest)
           --replicas <n>                  Server pods, 1 to 20. Orleans defaults to 2 on install
           --state-store <name>            file (default), postgres, or memory
           --orleans-provider <name>       none, postgres, or redis. Selects cluster.mode=orleans
@@ -54,11 +55,12 @@ public static partial class KubernetesDeploy
           -f, --values <file>             Helm values file. Repeatable
           --set key=value                 Helm value. Repeatable
           --chart <dir>                   Chart directory. Default is the chart embedded in this CLI
-          --helm <path>                   Helm 3.14 or later (default helm on PATH)
+          --helm <path>                   Helm 3.15 or later (default helm on PATH)
           --kubectl <path>                kubectl (default kubectl on PATH)
           --timeout <duration>            Wait for the rollout this long (default 10m)
           --no-verify                     Skip the health check after the rollout
-          --keep-volumes                  On destroy, keep the persistent volume claims
+          --keep-volumes                  On destroy, keep the persistent volume claims and the bundled PostgreSQL
+                                          password, so a reinstall of the same release can open the retained data
           --dry-run                       Render with helm --dry-run and print the manifests with Secrets hidden
           --destroy                       Uninstall the release
 
@@ -79,12 +81,19 @@ public static partial class KubernetesDeploy
 
     public static bool IsDnsLabel(string value, int max) => value.Length <= max && DnsLabel().IsMatch(value);
 
+    /// <summary>
+    /// The longest base resource name. Derived names add up to 15 characters (such as "-orleans-schema"), so a
+    /// base of 48 keeps every name and label value within the 63 characters Kubernetes allows.
+    /// </summary>
+    public const int MaxFullNameLength = 48;
+
+    /// <summary>The longest release name the CLI accepts: it plus "-auto-org" still fits in <see cref="MaxFullNameLength"/>.</summary>
+    public const int MaxReleaseLength = MaxFullNameLength - 9;
+
     /// <summary>The resource name the chart gives the release, matching the chart's aorg.fullname helper.</summary>
-    public static string FullName(string release)
-    {
-        var name = release.Contains("auto-org", StringComparison.Ordinal) ? release : $"{release}-auto-org";
-        return name.Length > 63 ? name[..63].TrimEnd('-') : name;
-    }
+    public static string FullName(string release) => CapFullName(release.Contains("auto-org", StringComparison.Ordinal) ? release : $"{release}-auto-org");
+
+    public static string CapFullName(string name) => name.Length > MaxFullNameLength ? name[..MaxFullNameLength].TrimEnd('-') : name;
 
     public static bool IsTarget(string value) =>
         value.Equals("kubernetes", StringComparison.OrdinalIgnoreCase) || value.Equals("k8s", StringComparison.OrdinalIgnoreCase);
@@ -183,8 +192,10 @@ public static partial class KubernetesDeploy
             return new KubernetesDeployParseResult.Error(ex.Message);
         }
 
-        if (!IsDnsLabel(release, 53))
-            return new KubernetesDeployParseResult.Error($"Release name '{release}' must be a DNS label of at most 53 characters: lowercase letters, digits, and hyphens.");
+        if (!IsDnsLabel(release, MaxReleaseLength))
+            return new KubernetesDeployParseResult.Error($"Release name '{release}' must be a DNS label of at most {MaxReleaseLength} characters: lowercase letters, digits, and hyphens. The chart derives other resource names from it.");
+        if (image is not null && !IsImageReference(image))
+            return new KubernetesDeployParseResult.Error($"--image must be repo, repo:tag, or either followed by @sha256:<64 hex characters>, got '{image}'.");
         if (!IsDnsLabel(ns, 63))
             return new KubernetesDeployParseResult.Error($"Namespace '{ns}' must be a DNS label: lowercase letters, digits, and hyphens.");
         if (stateStore is not (null or "file" or "postgres" or "memory"))
@@ -239,15 +250,26 @@ public static partial class KubernetesDeploy
             NoVerify: noVerify, KeepVolumes: keepVolumes, OrgPath: orgPath));
     }
 
-    /// <summary>Parses "repo:tag" into its parts. A colon inside the registry host (a port) is not a tag separator.</summary>
-    public static (string Repository, string? Tag) SplitImage(string image)
+    [GeneratedRegex(@"^[^\s@]+(@sha256:[a-f0-9]{64})?$")]
+    private static partial Regex ImageReference();
+
+    public static bool IsImageReference(string image) => ImageReference().IsMatch(image) && !image.StartsWith('@');
+
+    /// <summary>
+    /// Parses "repo[:tag][@sha256:digest]" into its parts. A colon inside the registry host (a port) is not a tag separator.
+    /// </summary>
+    public static (string Repository, string? Tag, string? Digest) SplitImage(string image)
     {
+        string? digest = null;
         var at = image.IndexOf('@');
         if (at >= 0)
-            return (image[..at], null);
+        {
+            digest = image[(at + 1)..];
+            image = image[..at];
+        }
         var slash = image.LastIndexOf('/');
         var colon = image.LastIndexOf(':');
-        return colon > slash ? (image[..colon], image[(colon + 1)..]) : (image, null);
+        return colon > slash ? (image[..colon], image[(colon + 1)..], digest) : (image, null, digest);
     }
 }
 
@@ -359,9 +381,10 @@ public static class KubernetesDeployPlanner
 
         if (options.Image is not null)
         {
-            var (repository, tag) = KubernetesDeploy.SplitImage(options.Image);
+            var (repository, tag, digest) = KubernetesDeploy.SplitImage(options.Image);
             Set(flags, "image.repository", repository);
-            Set(flags, "image.tag", tag ?? "latest");
+            Set(flags, "image.tag", tag ?? (digest is null ? "latest" : ""));
+            Set(flags, "image.digest", digest ?? "");
         }
 
         if (options.ModelProvider is not null)
@@ -504,10 +527,46 @@ public static class KubernetesDeployPlanner
             || leaf.Contains("token", StringComparison.Ordinal);
     }
 
-    public static string RedactSet(string pair)
+    /// <summary>
+    /// Redacts a --set argument. Helm accepts several comma-separated assignments in one argument, so each one is
+    /// checked by its own key. A fragment with no key is masked, because it may continue a value.
+    /// </summary>
+    public static string RedactSet(string arg)
     {
-        var eq = pair.IndexOf('=');
-        return IsSecretKey(pair[..eq]) ? $"{pair[..eq]}=***" : pair;
+        var pieces = new List<string>();
+        foreach (var assignment in SplitAssignments(arg))
+        {
+            var eq = assignment.IndexOf('=');
+            pieces.Add(eq <= 0 ? "***" : IsSecretKey(assignment[..eq]) ? $"{assignment[..eq]}=***" : assignment);
+        }
+        return string.Join(',', pieces);
+    }
+
+    /// <summary>Splits on commas that are not escaped with a backslash and are not inside a {list} value.</summary>
+    private static IEnumerable<string> SplitAssignments(string arg)
+    {
+        var start = 0;
+        var depth = 0;
+        for (var i = 0; i < arg.Length; i++)
+        {
+            switch (arg[i])
+            {
+                case '\\':
+                    i++;
+                    break;
+                case '{':
+                    depth++;
+                    break;
+                case '}':
+                    if (depth > 0) depth--;
+                    break;
+                case ',' when depth == 0:
+                    yield return arg[start..i];
+                    start = i + 1;
+                    break;
+            }
+        }
+        yield return arg[start..];
     }
 
     private static IEnumerable<string> Flatten(JsonObject node, string prefix)
