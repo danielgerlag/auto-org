@@ -17,7 +17,8 @@ public static class AorgCliRunner
 {
     private static readonly Dictionary<string, string> CommandUsage = new(StringComparer.OrdinalIgnoreCase)
     {
-        ["verify"] = "aorg verify <spec.aorg> [--emit-tla <dir>] [--backend bfs|tlc|apalache|z3]\n  Run static/taint analysis, tunable interval proofs, assume-guarantee domain composition, and model checking.",
+        ["verify"] = "aorg verify <spec.aorg> [--emit-tla <dir>] [--backend bfs|tlc|apalache|z3] [--trace-json <file>] [--mutate]\n  Run static/taint analysis, tunable interval proofs, assume-guarantee domain composition, and model checking.\n  Counterexamples show each step's guards, state diff, and `.aorg` source line; `--mutate` runs `aorg mutate`.",
+        ["mutate"] = "aorg mutate <spec.aorg> [--verify <Name>] [--operators <op,op,...>] [--max-mutants N] [--max-states N] [--json] [--allow-survivors]\n  Spec mutation testing: mutate guards/statements (drop `require`, flip `<=`, off-by-one, ...) and check verification fails for each mutant.\n  Surviving mutants reveal invariants or bounds without teeth. Exits 1 when mutants survive (unless --allow-survivors).",
         ["build"] = "aorg build <spec.aorg> [-o <bundle.orgir.json>] [--backend bfs|tlc|apalache|z3]\n  Verify spec and emit a proof-carrying Plane 1 OrgBundle (`dev_bfs` or `strict_formal`).",
         ["simulate"] = "aorg simulate <spec.aorg> [--world <Name>] [--runs N] [--seed N] [--bindings <aorg.dev.toml>] [--json]\n  Run deterministic seeded Monte Carlo world simulation against OrgStepKernel.",
         ["fetch"] = "aorg fetch <spec.aorg> [--update]\n  Resolve remote `github:` / `https:` imports and skills, pin digests in `aorg.lock`, and populate `.aorg/cache/`.",
@@ -93,6 +94,7 @@ public static class AorgCliRunner
             int exitCode = cmd switch
             {
                 "verify" => await CmdVerifyAsync(rest, stdout, stderr, theme, errTheme),
+                "mutate" => AorgMutateCommand.Run(rest, stdout, stderr, theme, errTheme),
                 "build" => await CmdBuildAsync(rest, stdout, stderr, theme, errTheme),
                 "fetch" => await CmdFetchAsync(rest, stdout, stderr, theme, ct),
                 "skill" => await CmdSkillAsync(rest, stdout, stderr, ct),
@@ -158,7 +160,8 @@ public static class AorgCliRunner
         w.WriteLine($"{t.BoldCyan("aorg")} {t.Bold(CliTheme.Version)} {t.Dim("— Autonomous Organization Language CLI (Three-Plane Architecture)")}");
         w.WriteLine();
         w.WriteLine(t.Bold("Verify & Build"));
-        w.WriteLine(Cmd("verify", "<spec.aorg> [--emit-tla <dir>] [--backend bfs|tlc|apalache|z3]"));
+        w.WriteLine(Cmd("verify", "<spec.aorg> [--emit-tla <dir>] [--backend bfs|tlc|apalache|z3] [--trace-json <file>] [--mutate]"));
+        w.WriteLine(Cmd("mutate", "<spec.aorg> [--verify <Name>] [--operators <ops>] [--json] [--allow-survivors]"));
         w.WriteLine("      Static/taint checks, tunable interval proofs, domain composition, and model checking.");
         w.WriteLine(Cmd("build", "<spec.aorg> [-o <bundle.orgir.json>] [--backend bfs|tlc|apalache|z3]"));
         w.WriteLine("      Verify spec and emit a proof-carrying Plane 1 OrgBundle (`dev_bfs` or `strict_formal`).");
@@ -330,9 +333,12 @@ public static class AorgCliRunner
 
     private static async Task<int> CmdVerifyAsync(string[] args, TextWriter stdout, TextWriter stderr, CliTheme t, CliTheme et)
     {
-        if (args.Length < 1) { stderr.WriteLine("Usage: aorg verify <spec.aorg> [--emit-tla <dir>] [--backend bfs|tlc|apalache|z3]"); return 1; }
+        if (args.Length < 1) { stderr.WriteLine("Usage: aorg verify <spec.aorg> [--emit-tla <dir>] [--backend bfs|tlc|apalache|z3] [--trace-json <file>] [--mutate]"); return 1; }
+        if (args.Contains("--mutate"))
+            return AorgMutateCommand.Run(args.Where(a => a != "--mutate").ToArray(), stdout, stderr, t, et);
         var specPath = args[0];
         var emitTlaDir = GetOption(args, "--emit-tla");
+        var traceJsonPath = GetOption(args, "--trace-json");
         var backend = (GetOption(args, "--backend") ?? "bfs").ToLowerInvariant();
         if (backend is not ("bfs" or "tlc" or "apalache" or "z3"))
         {
@@ -401,10 +407,13 @@ public static class AorgCliRunner
             if (!rep.Passed)
             {
                 stderr.WriteLine($"{et.Fail("VIOLATION:")} [{rep.FailureKind}] {et.Bold(rep.ViolatedProperty ?? "")}");
+                var why = OrgModelChecker.ExplainViolation(spec, v, rep);
                 if (rep.CounterexampleTrace is not null)
+                    CounterexampleRenderer.Render(stderr, et, rep.CounterexampleTrace, why);
+                if (traceJsonPath is not null)
                 {
-                    for (int i = 0; i < rep.CounterexampleTrace.Count; i++)
-                        stderr.WriteLine($"  {et.Dim($"Step {i + 1}:")} [{et.Yellow(rep.CounterexampleTrace[i].Principal)}] {rep.CounterexampleTrace[i].Action}");
+                    CounterexampleRenderer.WriteTraceJson(traceJsonPath, rep, why, OrgModelChecker.InitialTraceState(spec, v));
+                    stderr.WriteLine(et.Dim($"  counterexample written to {traceJsonPath} (open the spec with `aorg viz` to animate it)"));
                 }
                 return 1;
             }
@@ -414,7 +423,19 @@ public static class AorgCliRunner
                 stdout.WriteLine($"{t.Cyan("[TLC]")}    {v.Name}: {(tlc.Passed ? t.Pass() : t.Fail())} {t.Dim($"(generated={tlc.StatesGenerated}, distinct={tlc.DistinctStates}, {tlc.ElapsedMs}ms)")}");
                 if (!tlc.Passed)
                 {
-                    stderr.WriteLine($"{et.Fail("TLC VIOLATION:")} {tlc.ViolatedProperty}\n{tlc.RawOutput}");
+                    if (tlc.Counterexample is { } cx)
+                    {
+                        var prop = cx.AorgProperty ?? tlc.ViolatedProperty;
+                        stderr.WriteLine($"{et.Fail("TLC VIOLATION:")} [{cx.FailureKind}] {et.Bold(prop ?? "")}");
+                        var loc = TraceLocator.LocateProperty(v, cx.AorgProperty);
+                        if (loc is not null) stderr.WriteLine(et.Dim($"  property declared at {CounterexampleRenderer.Where(loc)}"));
+                        CounterexampleRenderer.Render(stderr, et, cx.Steps, null);
+                        if (args.Contains("--verbose")) stderr.WriteLine(tlc.RawOutput);
+                    }
+                    else
+                    {
+                        stderr.WriteLine($"{et.Fail("TLC VIOLATION:")} {tlc.ViolatedProperty}\n{tlc.RawOutput}");
+                    }
                     return 1;
                 }
             }
@@ -992,11 +1013,15 @@ public static class AorgCliRunner
         var attest = new ProofAttestation("dev_bfs", proof?.Passed ?? true, proof?.ExploredStates ?? 0, proof?.TransitionsExplored ?? 0, [], $"aorg/{CliTheme.Version}");
         var bundle = OrgBundle.Build(spec, src, attest);
         var foundryConfig = BuildRuntimeConfig(spec, bindingsPath);
+        // A failing proof still opens the visualizer (unverified dev mode) so its counterexample can be animated.
+        var vizPolicy = proof is { Passed: false } ? ProofPolicy.UnsafeUnverified : ProofPolicy.DevBfs;
+        if (proof is { Passed: false })
+            stderr.WriteLine($"[MODEL] {proof.VerifyName}: FAIL ({proof.ViolatedProperty}) — opening the counterexample player in unverified dev mode.");
 
         var (module, toolAdapters, externs, moduleApproval, modulePresets) = LoadToolModule(spec, toolsAssembly, moduleOpts, mockTools);
 
         var broker = new InteractiveApprovalBroker(moduleApproval ?? new AutoApproveHandler(), interactiveByDefault: true);
-        await using var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, foundryConfig, toolAdapters, broker, externs);
+        await using var engine = new OrgFabricEngine(bundle, vizPolicy, foundryConfig, toolAdapters, broker, externs);
         var tla = spec.Verifications.Count > 0 ? TlaEmitter.EmitTlaModule(spec, spec.Verifications[0]) : "";
         var scenarios = module is not null ? modulePresets : WorldScenarioDeriver.DeriveFromSpec(spec);
 

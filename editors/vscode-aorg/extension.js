@@ -3,11 +3,12 @@ const vscode = require('vscode');
 const { spawn } = require('child_process');
 
 class StdioLspClient {
-  constructor(command, args, diagnostics, outputChannel) {
+  constructor(command, args, diagnostics, outputChannel, initializationOptions) {
     this.command = command;
     this.args = args;
     this.diagnostics = diagnostics;
     this.output = outputChannel;
+    this.initializationOptions = initializationOptions || {};
     this.proc = null;
     this.nextId = 1;
     this.pending = new Map();
@@ -35,7 +36,8 @@ class StdioLspClient {
     return this.request('initialize', {
       processId: process.pid,
       rootUri: vscode.workspace.workspaceFolders?.[0]?.uri.toString() ?? null,
-      capabilities: {}
+      capabilities: {},
+      initializationOptions: this.initializationOptions
     }).then(() => {
       this.notify('initialized', {});
       this.ready = true;
@@ -107,10 +109,25 @@ class StdioLspClient {
           d.range.start.line, d.range.start.character,
           d.range.end.line, d.range.end.character
         );
-        const sev = d.severity === 1 ? vscode.DiagnosticSeverity.Error : vscode.DiagnosticSeverity.Warning;
+        const sev = d.severity === 1 ? vscode.DiagnosticSeverity.Error
+          : d.severity === 3 ? vscode.DiagnosticSeverity.Information
+          : d.severity === 4 ? vscode.DiagnosticSeverity.Hint
+          : vscode.DiagnosticSeverity.Warning;
         const diag = new vscode.Diagnostic(range, d.message, sev);
         diag.code = d.code;
         diag.source = d.source || 'aorg';
+        if (Array.isArray(d.relatedInformation)) {
+          diag.relatedInformation = d.relatedInformation.map((ri) => new vscode.DiagnosticRelatedInformation(
+            new vscode.Location(
+              vscode.Uri.parse(ri.location.uri),
+              new vscode.Range(
+                ri.location.range.start.line, ri.location.range.start.character,
+                ri.location.range.end.line, ri.location.range.end.character
+              )
+            ),
+            ri.message
+          ));
+        }
         return diag;
       });
       this.diagnostics.set(uri, diags);
@@ -128,7 +145,8 @@ async function activate(context) {
   const diagnostics = vscode.languages.createDiagnosticCollection('aorg');
   context.subscriptions.push(output, diagnostics);
 
-  client = new StdioLspClient(cfg.get('command', 'aorg'), cfg.get('args', ['lsp']), diagnostics, output);
+  client = new StdioLspClient(cfg.get('command', 'aorg'), cfg.get('args', ['lsp']), diagnostics, output,
+    { verifyOnSave: cfg.get('verifyOnSave', true) });
   try {
     await client.start();
   } catch (err) {

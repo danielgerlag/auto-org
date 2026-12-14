@@ -3,7 +3,7 @@ using AutoOrg.Core;
 
 namespace AutoOrg.Verify;
 
-public sealed record VerificationStep(string Principal, string Action, string StateSummary);
+public sealed partial record VerificationStep(string Principal, string Action, string StateSummary);
 
 public sealed record VerificationReport(
     string VerifyName,
@@ -18,7 +18,7 @@ public sealed record VerificationReport(
     int MaxObservedTokens = 0,
     int MaxObservedAgentSteps = 0);
 
-public static class OrgModelChecker
+public static partial class OrgModelChecker
 {
     private sealed record MsgEnvelope(string Sender, string Target, string MsgType, Dictionary<string, object?> Payload);
     private sealed record PendingApproval(string ActorName, string Key, string RoleName, string BoundHash);
@@ -40,7 +40,7 @@ public static class OrgModelChecker
         Dictionary<string, object?> PreYieldFieldWrites,
         IReadOnlyList<object?> PendingExternArgs);
 
-    private sealed class WorldState
+    private sealed partial class WorldState
     {
         // ActorName -> Key -> Field -> Value
         public Dictionary<string, Dictionary<string, Dictionary<string, object?>>> ActorStates { get; init; } = new(StringComparer.Ordinal);
@@ -84,7 +84,8 @@ public static class OrgModelChecker
                 EscalatedKeys = new HashSet<string>(EscalatedKeys, StringComparer.Ordinal),
                 AgentStepCount = AgentStepCount,
                 CorrelationCostUsd = CorrelationCostUsd,
-                CorrelationTokens = CorrelationTokens
+                CorrelationTokens = CorrelationTokens,
+                GuardLog = GuardLog
             };
         }
 
@@ -614,7 +615,7 @@ public static class OrgModelChecker
                 outs.Add(fp);
                 if (visited.Add(fp))
                 {
-                    var nextTrace = new List<VerificationStep>(trace) { step };
+                    var nextTrace = new List<VerificationStep>(trace) { AttachTraceContext(step, curr, ns, spec, verify) };
                     stateByFp[fp] = (ns, nextTrace);
                     queue.Enqueue((ns, nextTrace));
                 }
@@ -804,15 +805,21 @@ public static class OrgModelChecker
         switch (stmt)
         {
             case RequireStmt req:
-                if (!ExprEvaluator.ToBool(ExprEvaluator.Evaluate(req.Condition, evalEnv)))
+            {
+                bool reqOk = ExprEvaluator.ToBool(ExprEvaluator.Evaluate(req.Condition, evalEnv));
+                state.GuardLog = new GuardLogEntry(req, req.Condition, "require", reqOk, evalEnv, state.GuardLog);
+                if (!reqOk)
                 {
                     // Transactional rollback: discard any draft mutations made before failed `require`!
-                    yield return (rollbackState.Clone(), " [guard-blocked]");
+                    var blocked = rollbackState.Clone();
+                    blocked.GuardLog = state.GuardLog;
+                    yield return (blocked, " [guard-blocked]");
                     yield break;
                 }
                 foreach (var r in ExecuteActorStatements(state, rollbackState, actor, key, msgParamName, msgPayload, stmts, idx + 1, locals, spec, verify, decisions, judges, enums, allowReentrantYield, msgType, sender))
                     yield return r;
                 break;
+            }
 
             case StashUntilStmt su:
                 if (!ExprEvaluator.ToBool(ExprEvaluator.Evaluate(su.Condition, evalEnv)))
@@ -820,6 +827,7 @@ public static class OrgModelChecker
                     // Guard not yet satisfied: leave message stashed in mailbox (no state mutation, no self-loop spin)
                     yield break;
                 }
+                state.GuardLog = new GuardLogEntry(su, su.Condition, "stash_until", true, evalEnv, state.GuardLog);
                 foreach (var r in ExecuteActorStatements(state, rollbackState, actor, key, msgParamName, msgPayload, stmts, idx + 1, locals, spec, verify, decisions, judges, enums, allowReentrantYield, msgType, sender))
                     yield return r;
                 break;
@@ -1039,7 +1047,9 @@ public static class OrgModelChecker
                 break;
 
             case IfStmt ifs:
-                var branch = ExprEvaluator.ToBool(ExprEvaluator.Evaluate(ifs.Condition, evalEnv)) ? ifs.ThenBranch : ifs.ElseBranch;
+                bool ifTaken = ExprEvaluator.ToBool(ExprEvaluator.Evaluate(ifs.Condition, evalEnv));
+                state.GuardLog = new GuardLogEntry(ifs, ifs.Condition, "if", ifTaken, evalEnv, state.GuardLog);
+                var branch = ifTaken ? ifs.ThenBranch : ifs.ElseBranch;
                 var combined = new List<ActorStmt>(branch);
                 combined.AddRange(stmts.Skip(idx + 1));
                 foreach (var r in ExecuteActorStatements(state, rollbackState, actor, key, msgParamName, msgPayload, combined, 0, locals, spec, verify, decisions, judges, enums, allowReentrantYield, msgType, sender))
