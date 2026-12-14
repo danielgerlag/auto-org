@@ -881,6 +881,7 @@ public static class ApplianceHostBuilder
 
         var orleansGrains = app.Services.GetRequiredService<IGrainFactory>();
         var actorDecls = bundle.Spec.Actors.ToDictionary(a => a.Name, StringComparer.Ordinal);
+        engine.ForwardStatelessActors = true;
         engine.ClusterActorForwarder = async (actorName, key, env, _, _) =>
         {
             if (!actorDecls.TryGetValue(actorName, out var actorDecl))
@@ -897,7 +898,14 @@ public static class ApplianceHostBuilder
                     k => JsonSerializer.Serialize(k.Value is IEnumerable<string> set ? set.ToArray() : k.Value),
                     StringComparer.Ordinal)
             };
-            await OrleansOrgRouter.DeliverAsync(orleansGrains, actorDecl, key, dto).ConfigureAwait(false);
+            try
+            {
+                await OrleansOrgRouter.DeliverAsync(orleansGrains, actorDecl, key, dto).ConfigureAwait(false);
+            }
+            catch (OrgAclDeniedException ex)
+            {
+                throw new OrgSecurityViolationException(ex.Message);
+            }
             return true;
         };
 
@@ -1275,7 +1283,10 @@ internal sealed class DeclarativeOrleansEffectHost(
                 {
                     var payloadMap = item.ArgsJson.ToDictionary(kv => kv.Key, kv => ServerJsonHelpers.DeserializeScalar(kv.Value), StringComparer.Ordinal);
                     var envId = string.IsNullOrWhiteSpace(item.IdempotencyKey) ? $"em_{Guid.NewGuid():N}"[..16] : item.IdempotencyKey;
-                    await agentEngine.SubmitExternalAsync(correlationId, actorName, item.TargetOrTool, item.OpOrMsgType, payloadMap, envId, ct).ConfigureAwait(false);
+                    using (RequestContext.AllowCallChainReentrancy())
+                    {
+                        await agentEngine.SubmitExternalAsync(correlationId, actorName, item.TargetOrTool, item.OpOrMsgType, payloadMap, envId, ct).ConfigureAwait(false);
+                    }
                     return;
                 }
                 if (string.Equals(item.TargetOrTool, "External", StringComparison.Ordinal)

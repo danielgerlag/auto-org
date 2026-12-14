@@ -460,4 +460,235 @@ public sealed class OrleansProviderTests
         }
         finally { Directory.Delete(directory, recursive: true); }
     }
+
+    [Fact]
+    public async Task OrleansAppliance_ActorToAgentSameKeyCallback_DoesNotDeadlock_AndFlushesCallbackOutbox()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), $"aorg-orleans-callback-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(directory);
+        var specPath = Path.Combine(directory, "callback.aorg");
+        await File.WriteAllTextAsync(specPath, """
+            org SameKeyCallback version "1.0.0" {
+              msg Start(id: Id)
+              msg Analyze(id: Id)
+              msg Analyzed(id: Id, score: Int)
+              msg Finished(id: Id, score: Int)
+              role OpsLead { sla: 1h on_timeout -> default_reject }
+
+              actor Coordinator keyed_by(id: Id) {
+                state { started: Bool = false score: Int = 0 }
+                on s: Start from Client {
+                  started = true
+                  emit Analyze(s.id) -> AnalystAgent
+                }
+                on a: Analyzed from AnalystAgent {
+                  score = a.score
+                  emit Finished(a.id, a.score) -> SinkActor
+                }
+              }
+
+              agent AnalystAgent {
+                harness { model: tier("fast-llm"), max_turns: 2 }
+                tools: []
+                decisions: []
+                receives: [Analyze]
+                emits: [Analyzed -> Coordinator]
+                escalates_to: OpsLead
+                directive: "Analyze and emit Analyzed back to Coordinator."
+              }
+
+              actor SinkActor keyed_by(id: Id) {
+                state { final_score: Int = 0 }
+                on f: Finished from Coordinator {
+                  final_score = f.score
+                }
+              }
+            }
+            """);
+        var bindingsPath = Path.Combine(directory, "bindings.toml");
+        await File.WriteAllTextAsync(bindingsPath, """
+            [models.tiers."fast-llm"]
+            provider = "foundry"
+            deployment = "mock-fast"
+            """);
+
+        try
+        {
+            await using var server = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
+            {
+                SpecPath = specPath,
+                BindingsPath = bindingsPath,
+                ProofPolicyOverride = ProofPolicy.UnsafeUnverified,
+                ClusterMode = "orleans",
+                OrleansUseLocalhost = true,
+                Port = FreePort(),
+                BindHost = "127.0.0.1",
+                PodIp = "127.0.0.1",
+                OrleansSiloPort = FreePort(),
+                OrleansGatewayPort = FreePort()
+            });
+
+            server.Engine!.RegisterExternalAgent("AnalystAgent", shell =>
+            {
+                var client = new DelegatingFakeChatClient(messages =>
+                    messages.Any(m => m.Contents.OfType<FunctionResultContent>().Any())
+                        ? new ChatMessage(ChatRole.Assistant, "done")
+                        : new ChatMessage(ChatRole.Assistant,
+                        [
+                            new FunctionCallContent("call_1", "emit_Analyzed_to_Coordinator", new Dictionary<string, object?>
+                            {
+                                ["id"] = "CB-1",
+                                ["score"] = 99
+                            })
+                        ]));
+                return new ChatClientAgent(client, instructions: shell.CompiledInstructions, name: shell.AgentName, tools: shell.BoundTools);
+            });
+
+            await server.App.StartAsync();
+            try
+            {
+                using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
+                string Url(string path) => server.App.Urls.Single() + path;
+
+                using var resp = await http.PostAsJsonAsync(Url("/v1/ingress/Coordinator/Start"), new
+                {
+                    sender = "Client",
+                    correlationId = "CB-1",
+                    envelopeId = "env-cb-1",
+                    payload = new { id = "CB-1" }
+                });
+                resp.EnsureSuccessStatusCode();
+
+                using var coordDoc = JsonDocument.Parse(await http.GetStringAsync(Url("/v1/state/Coordinator/CB-1")));
+                Assert.True(coordDoc.RootElement.GetProperty("fields").GetProperty("started").GetBoolean());
+                Assert.Equal(99, coordDoc.RootElement.GetProperty("fields").GetProperty("score").GetInt32());
+
+                using var sinkDoc = JsonDocument.Parse(await http.GetStringAsync(Url("/v1/state/SinkActor/CB-1")));
+                Assert.Equal(99, sinkDoc.RootElement.GetProperty("fields").GetProperty("final_score").GetInt32());
+            }
+            finally { await server.App.StopAsync(); }
+        }
+        finally { Directory.Delete(directory, recursive: true); }
+    }
+
+    [Fact]
+    public async Task OrleansAppliance_AgentEmitToStatelessActor_RoutesThroughOrleans_AndNormalizesAclDenialTo422()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), $"aorg-orleans-stateless-acl-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(directory);
+        var specPath = Path.Combine(directory, "stateless_acl.aorg");
+        await File.WriteAllTextAsync(specPath, """
+            org StatelessAndAcl version "1.0.0" {
+              msg Trigger(id: Id)
+              msg CheckApproval(id: Id)
+              msg Restricted(id: Id)
+              role Reviewer { sla: 1h on_timeout -> default_reject }
+
+              agent IntakeAgent {
+                harness { model: tier("fast-llm"), max_turns: 2 }
+                tools: []
+                decisions: []
+                receives: [Trigger]
+                emits: [CheckApproval -> GateWorker, Restricted -> StrictActor]
+                escalates_to: Reviewer
+                directive: "Forward to stateless gate or strict actor."
+              }
+
+              stateless actor GateWorker {
+                on c: CheckApproval from IntakeAgent {
+                  request_approval {Reviewer} on_hash c.id
+                }
+              }
+
+              actor StrictActor keyed_by(id: Id) {
+                state { count: Int = 0 }
+                on r: Restricted from TrustedCaller {
+                  count = count + 1
+                }
+              }
+            }
+            """);
+        var bindingsPath = Path.Combine(directory, "bindings.toml");
+        await File.WriteAllTextAsync(bindingsPath, """
+            [models.tiers."fast-llm"]
+            provider = "foundry"
+            deployment = "mock-fast"
+            """);
+
+        try
+        {
+            await using var server = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
+            {
+                SpecPath = specPath,
+                BindingsPath = bindingsPath,
+                ApprovalModeOverride = "deferred",
+                ProofPolicyOverride = ProofPolicy.UnsafeUnverified,
+                ClusterMode = "orleans",
+                OrleansUseLocalhost = true,
+                Port = FreePort(),
+                BindHost = "127.0.0.1",
+                PodIp = "127.0.0.1",
+                OrleansSiloPort = FreePort(),
+                OrleansGatewayPort = FreePort()
+            });
+
+            server.Engine!.RegisterExternalAgent("IntakeAgent", shell =>
+            {
+                var client = new DelegatingFakeChatClient(messages =>
+                {
+                    if (messages.Any(m => m.Contents.OfType<FunctionResultContent>().Any()))
+                        return new ChatMessage(ChatRole.Assistant, "done");
+                    var prompt = messages.Last(m => m.Role == ChatRole.User).Text ?? "";
+                    var emitRestricted = prompt.Contains("DENY-1", StringComparison.Ordinal);
+                    return new ChatMessage(ChatRole.Assistant,
+                    [
+                        new FunctionCallContent("call_1",
+                            emitRestricted ? "emit_Restricted_to_StrictActor" : "emit_CheckApproval_to_GateWorker",
+                            new Dictionary<string, object?> { ["id"] = emitRestricted ? "DENY-1" : "STATELESS-1" })
+                    ]);
+                });
+                return new ChatClientAgent(client, instructions: shell.CompiledInstructions, name: shell.AgentName, tools: shell.BoundTools);
+            });
+
+            await server.App.StartAsync();
+            try
+            {
+                using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
+                string Url(string path) => server.App.Urls.Single() + path;
+
+                // 1. Agent emit to stateless actor must route through Orleans and park in Orleans deferred inbox
+                using (var resp = await http.PostAsJsonAsync(Url("/v1/ingress/IntakeAgent/Trigger"), new
+                {
+                    sender = "Client",
+                    correlationId = "STATELESS-1",
+                    envelopeId = "env-sl-1",
+                    payload = new { id = "STATELESS-1" }
+                }))
+                {
+                    resp.EnsureSuccessStatusCode();
+                }
+
+                using (var pendingDoc = JsonDocument.Parse(await http.GetStringAsync(Url("/v1/approvals/pending"))))
+                {
+                    var gate = Assert.Single(pendingDoc.RootElement.GetProperty("pending").EnumerateArray());
+                    Assert.Equal("GateWorker", gate.GetProperty("actorName").GetString());
+                    Assert.Equal("Reviewer", gate.GetProperty("roleName").GetString());
+                }
+
+                // 2. Agent emit to actor denying that agent as a source must return 422, not 500
+                using (var aclResp = await http.PostAsJsonAsync(Url("/v1/ingress/IntakeAgent/Trigger"), new
+                {
+                    sender = "Client",
+                    correlationId = "DENY-1",
+                    envelopeId = "env-deny-1",
+                    payload = new { id = "DENY-1" }
+                }))
+                {
+                    Assert.Equal(HttpStatusCode.UnprocessableEntity, aclResp.StatusCode);
+                }
+            }
+            finally { await server.App.StopAsync(); }
+        }
+        finally { Directory.Delete(directory, recursive: true); }
+    }
 }
