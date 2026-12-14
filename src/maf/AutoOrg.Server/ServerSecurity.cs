@@ -230,13 +230,11 @@ public sealed class ServerSecurityPolicy
     }
 
     /// <summary>
-    /// Refuses an unsigned decide when no approval HMAC verifier is in use and the caller
-    /// is not authorized. JWT-enabled servers return null here so the existing JWT branches run.
+    /// Refuses an unsigned decide before the gate is loaded. An anonymous JWT caller is refused
+    /// here. An authenticated JWT caller is allowed through so the role check can run against the loaded gate.
     /// </summary>
     public IResult? UnsignedApprovalFailure(HttpContext ctx)
     {
-        if (_jwtEnabled)
-            return null;
         var auth = AuthorizeUnsignedApproval(ctx, null);
         if (auth.Allowed)
             return null;

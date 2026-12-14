@@ -49,7 +49,7 @@ public sealed class DeferredApprovalInbox : IHumanApprovalHandler
         _idKey = string.IsNullOrWhiteSpace(idKey) ? null : idKey;
     }
 
-    public static DeferredApprovalInbox Create(OrgRuntimeConfig config, string scope)
+    public static DeferredApprovalInbox Create(OrgRuntimeConfig config, string scope, string? idKey = null)
     {
         var binding = config.ActorBinding;
         var backend = binding?.Backend ?? "in_memory";
@@ -70,7 +70,7 @@ public sealed class DeferredApprovalInbox : IHumanApprovalHandler
             if (!string.Equals(backend, "in_memory", StringComparison.OrdinalIgnoreCase))
                 Console.Error.WriteLine($"[aorg-server] WARNING: deferred approval inbox is process-local for actor backend '{backend}'. Use postgres so every replica lists the same parked approvals.");
         }
-        return new DeferredApprovalInbox(store, scope, IdKeyFrom(config.ServerBinding));
+        return new DeferredApprovalInbox(store, scope, idKey ?? IdKeyFrom(config.ServerBinding));
     }
 
     /// <summary>

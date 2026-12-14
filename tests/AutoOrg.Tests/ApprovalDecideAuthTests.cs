@@ -228,6 +228,61 @@ public sealed class ApprovalDecideAuthTests
     }
 
     [Fact]
+    public async Task ControlPlaneDecide_OrgAdminKey_WorksWhenTheHostHasNoKey()
+    {
+        var tmp = NewDir();
+        try
+        {
+            var spec = await WriteSpec(tmp);
+            var pub = FreePort();
+            var admin = FreePort();
+            await using var server = await StartApi(bindings: null, pub, admin);
+            using var pubHttp = Client(pub);
+            using var adminHttp = Client(admin);
+            const string orgKey = "org-only-decide-key";
+            await Deploy(adminHttp, spec, bindingsToml: $"""
+                [server]
+                admin_api_key = "{orgKey}"
+                """);
+            await PostClaim(pubHttp, "/v1/orgs/acme/ingress/Gate/Claim", "C-ORG", 300);
+            var requestId = await WaitForRequestId(adminHttp, "/v1/orgs/acme/approvals/pending", apiKey: null);
+
+            Assert.Equal(HttpStatusCode.Unauthorized, (await PostDecide(pubHttp, $"/v1/orgs/acme/approvals/{requestId}/decide")).Status);
+            Assert.Equal(HttpStatusCode.Unauthorized, (await PostDecide(pubHttp, $"/v1/orgs/acme/approvals/{requestId}/decide", apiKey: "other-key")).Status);
+            var ok = await PostDecide(pubHttp, $"/v1/orgs/acme/approvals/{requestId}/decide", apiKey: orgKey);
+            Assert.Equal(HttpStatusCode.OK, ok.Status);
+            Assert.True(await Paid(adminHttp, "/v1/orgs/acme/state/Gate/C-ORG", apiKey: null));
+        }
+        finally
+        {
+            TryDelete(tmp);
+        }
+    }
+
+    [Fact]
+    public async Task ControlPlaneRequestId_UsesHostSecretWhenOrgBindingsOmitServer()
+    {
+        var tmp = NewDir();
+        try
+        {
+            var spec = await WriteSpec(tmp);
+            const string orgBindings = """
+                [actors]
+                backend = "in_memory"
+                """;
+            var shared = await ParkedOrgRequestId(tmp, spec, "shared-host-key", orgBindings, "C-INH");
+            var sharedAgain = await ParkedOrgRequestId(tmp, spec, "shared-host-key", orgBindings, "C-INH");
+            var open = await ParkedOrgRequestId(tmp, spec, adminKey: null, orgBindings, "C-INH");
+            Assert.Equal(shared, sharedAgain);
+            Assert.NotEqual(shared, open);
+        }
+        finally
+        {
+            TryDelete(tmp);
+        }
+    }
+
+    [Fact]
     public async Task DeferredDecide_HmacStillRequiresSignature_AndDoesNotUseTheAdminKey()
     {
         var tmp = NewDir();
@@ -303,6 +358,10 @@ public sealed class ApprovalDecideAuthTests
             await PostClaim(http, "/v1/ingress/Gate/Claim", "C-JWT", 300);
             var requestId = await WaitForRequestId(http, "/v1/approvals/pending", bearer: CreateJwt(jwtSecret, issuer, audience, "cfo@finance.corp", "FinanceLead"));
 
+            var unknown = await PostDecide(http, "/v1/approvals/apr_unknown/decide");
+            Assert.Equal(HttpStatusCode.Unauthorized, unknown.Status);
+            Assert.Contains("Bearer JWT", unknown.Body, StringComparison.Ordinal);
+
             var anon = await PostDecide(http, $"/v1/approvals/{requestId}/decide");
             Assert.Equal(HttpStatusCode.Unauthorized, anon.Status);
             Assert.Contains("Bearer JWT", anon.Body, StringComparison.Ordinal);
@@ -366,6 +425,27 @@ public sealed class ApprovalDecideAuthTests
         }
     }
 
+    private static async Task<string> ParkedOrgRequestId(string tmp, string spec, string? adminKey, string orgBindings, string claimId)
+    {
+        string? hostBindings = null;
+        if (adminKey is not null)
+        {
+            hostBindings = Path.Combine(tmp, $"host-{adminKey}.toml");
+            await File.WriteAllTextAsync(hostBindings, $"""
+                [server]
+                admin_api_key = "{adminKey}"
+                """);
+        }
+        var pub = FreePort();
+        var admin = FreePort();
+        await using var server = await StartApi(hostBindings, pub, admin);
+        using var pubHttp = Client(pub);
+        using var adminHttp = Client(admin);
+        await Deploy(adminHttp, spec, adminKey, orgBindings);
+        await PostClaim(pubHttp, "/v1/orgs/acme/ingress/Gate/Claim", claimId, 300);
+        return await WaitForRequestId(adminHttp, "/v1/orgs/acme/approvals/pending", adminKey);
+    }
+
     private static async Task<string> ParkedRequestId(string tmp, string spec, string? adminKey, string claimId)
     {
         string? bindings = null;
@@ -421,13 +501,16 @@ public sealed class ApprovalDecideAuthTests
         return server;
     }
 
-    private static async Task Deploy(HttpClient adminHttp, string specPath, string? apiKey = null)
+    private static async Task Deploy(HttpClient adminHttp, string specPath, string? apiKey = null, string? bindingsToml = null)
     {
         var source = await File.ReadAllTextAsync(specPath);
+        var payload = new Dictionary<string, string> { ["aorgSource"] = source };
+        if (bindingsToml is not null)
+            payload["bindingsToml"] = bindingsToml;
         using var req = new HttpRequestMessage(HttpMethod.Post, "/v1/orgs/acme/deploy");
         if (apiKey is not null)
             req.Headers.Add("X-AutoOrg-Api-Key", apiKey);
-        req.Content = new StringContent(JsonSerializer.Serialize(new { aorgSource = source }), Encoding.UTF8, "application/json");
+        req.Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
         using var resp = await adminHttp.SendAsync(req);
         var body = await resp.Content.ReadAsStringAsync();
         Assert.True(resp.IsSuccessStatusCode, body);

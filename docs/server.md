@@ -479,7 +479,7 @@ aorg-server --mode api \
 | `GET /v1/orgs/{orgId}/memories/{storeName}` & `POST .../curate` | Admin (`:8081`) | Inspect and curate quarantined memory entries for an org |
 | `GET /v1/orgs/{orgId}/flights` | Admin (`:8081`) | Per-org flight log |
 | `GET /v1/approvals/pending` / `GET /v1/orgs/{orgId}/approvals/pending` | Admin (`:8081`) | Cross-org aggregated or single-org Approval Inbox |
-| `POST /v1/orgs/{orgId}/approvals/{id}/decide` | Public (`:8080`) and Admin | Same credential rule as appliance `decide`: approval HMAC, a verified JWT for the role, or `admin_api_key` when neither a signing secret nor a JWT issuer is configured. Returns 401 when none of those is configured |
+| `POST /v1/orgs/{orgId}/approvals/{id}/decide` | Public (`:8080`) and Admin | Same credential rule as appliance `decide`: approval HMAC, a verified JWT for the role, or `admin_api_key` when neither a signing secret nor a JWT issuer is configured. Returns 401 when none of those is configured. A deployment `[server]` block supplies that credential when it sets one; otherwise the host block does. The deferred request id uses that same effective secret |
 | `POST /v1/orgs/{orgId}/approvals/callback` | Public (`:8080`) and Admin | Webhook callback for one org. Requires a valid approval HMAC signature |
 | `GET /ui` / `GET /api/orgs/{orgId}/topology` | Admin (`:8081`) | Multi-org control-plane dashboard and live per-org topology/state JSON |
 
