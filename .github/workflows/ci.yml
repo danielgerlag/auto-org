@@ -6,6 +6,26 @@ on:
   pull_request:
 
 jobs:
+  helm-chart:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.22.1
+      - name: Lint and render the Kubernetes chart for every topology
+        run: |
+          chart=infra/kubernetes/helm/auto-org
+          helm lint --strict "$chart"
+          for values in "$chart"/ci/*.yaml; do
+            echo "== $values"
+            helm lint --strict "$chart" --values "$values"
+            helm template ci "$chart" --values "$values" > /dev/null
+          done
+          if helm template ci "$chart" --set replicaCount=2 > /dev/null 2>&1; then
+            echo "expected a file store with two replicas to be rejected"; exit 1
+          fi
+
   orleans-providers:
     runs-on: ubuntu-latest
     steps:
