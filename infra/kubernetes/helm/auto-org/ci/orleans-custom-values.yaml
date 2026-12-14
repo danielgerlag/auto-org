@@ -1,0 +1,21 @@
+# Orleans on a managed PostgreSQL, addressed by its own connection string, with custom silo and gateway
+# ports, a separate admin listener, and an image pinned by digest.
+replicaCount: 2
+image:
+  tag: ""
+  digest: sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+state:
+  store: memory
+server:
+  adminPort:
+    enabled: true
+    port: 8081
+cluster:
+  mode: orleans
+  orleans:
+    provider: postgres
+    siloPort: 12111
+    gatewayPort: 31000
+    connectionString: Host=db.example.internal;Port=5432;Database=orleans;Username=aorg;Password=secret;SSL Mode=VerifyFull
+networkPolicy:
+  enabled: true

@@ -2,20 +2,25 @@
 {{- default .Chart.Name .Values.nameOverride | trunc 63 | trimSuffix "-" }}
 {{- end }}
 
+{{/*
+The base name of every resource in the release. Derived names append up to 15 characters
+("-orleans-schema", "-generated", "-postgresql-0"), so this is capped at 48 to keep each one within
+the 63 characters Kubernetes allows for a name or label value. The aorg CLI applies the same rule.
+*/}}
 {{- define "aorg.fullname" -}}
 {{- if .Values.fullnameOverride }}
-{{- .Values.fullnameOverride | trunc 63 | trimSuffix "-" }}
+{{- .Values.fullnameOverride | trunc 48 | trimSuffix "-" }}
 {{- else if contains (include "aorg.name" .) .Release.Name }}
-{{- .Release.Name | trunc 63 | trimSuffix "-" }}
+{{- .Release.Name | trunc 48 | trimSuffix "-" }}
 {{- else }}
-{{- printf "%s-%s" .Release.Name (include "aorg.name" .) | trunc 63 | trimSuffix "-" }}
+{{- printf "%s-%s" .Release.Name (include "aorg.name" .) | trunc 48 | trimSuffix "-" }}
 {{- end }}
 {{- end }}
 
 {{- define "aorg.labels" -}}
 helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" }}
 {{ include "aorg.selectorLabels" . }}
-app.kubernetes.io/version: {{ .Values.image.tag | default .Chart.AppVersion | quote }}
+app.kubernetes.io/version: {{ include "aorg.imageVersion" . | quote }}
 app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- end }}
 
@@ -43,6 +48,11 @@ app.kubernetes.io/component: server
 
 {{- define "aorg.generatedSecretName" -}}
 {{- printf "%s-generated" (include "aorg.fullname" .) | trunc 63 | trimSuffix "-" }}
+{{- end }}
+
+{{/* The bundled PostgreSQL password. Kept on uninstall together with the data volume it belongs to. */}}
+{{- define "aorg.dbSecretName" -}}
+{{- printf "%s-db-auth" (include "aorg.fullname" .) }}
 {{- end }}
 
 {{- define "aorg.orleans" -}}
@@ -83,7 +93,9 @@ app.kubernetes.io/component: server
 
 {{/* Secret and key that hold the PostgreSQL password. */}}
 {{- define "aorg.postgresPasswordSecret" -}}
-{{- if and (not .Values.postgresql.bundled) .Values.postgresql.external.existingSecret }}{{ .Values.postgresql.external.existingSecret }}{{ else }}{{ include "aorg.generatedSecretName" . }}{{ end }}
+{{- if .Values.postgresql.bundled }}{{ include "aorg.dbSecretName" . }}
+{{- else if .Values.postgresql.external.existingSecret }}{{ .Values.postgresql.external.existingSecret }}
+{{- else }}{{ include "aorg.generatedSecretName" . }}{{ end }}
 {{- end }}
 {{- define "aorg.postgresPasswordKey" -}}
 {{- if and (not .Values.postgresql.bundled) .Values.postgresql.external.existingSecret }}{{ .Values.postgresql.external.existingSecretPasswordKey }}{{ else }}postgres-password{{ end }}
@@ -125,8 +137,21 @@ app.kubernetes.io/component: server
 {{- if .Values.org.content }}{{ .Values.org.fileName }}{{ else if .Values.org.existingConfigMap }}{{ .Values.org.fileName }}{{ else }}org.aorg{{ end }}
 {{- end }}
 
+{{/* The image reference. A digest pins the image: repository@digest, or repository:tag@digest when a tag is also set. */}}
+{{- define "aorg.image" -}}
+{{- if .Values.image.digest }}{{ if .Values.image.tag }}{{ printf "%s:%s@%s" .Values.image.repository (toString .Values.image.tag) .Values.image.digest }}{{ else }}{{ printf "%s@%s" .Values.image.repository .Values.image.digest }}{{ end }}
+{{- else }}{{ printf "%s:%s" .Values.image.repository (toString (.Values.image.tag | default .Chart.AppVersion)) }}{{ end }}
+{{- end }}
+
+{{/* A label-safe version for app.kubernetes.io/version: the tag, else the start of the digest, else the chart app version. */}}
+{{- define "aorg.imageVersion" -}}
+{{- if .Values.image.tag }}{{ .Values.image.tag }}
+{{- else if .Values.image.digest }}{{ .Values.image.digest | trimPrefix "sha256:" | trunc 12 }}
+{{- else }}{{ .Chart.AppVersion }}{{ end }}
+{{- end }}
+
 {{- define "aorg.imagePullPolicy" -}}
-{{- if .Values.image.pullPolicy }}{{ .Values.image.pullPolicy }}{{ else if eq (toString .Values.image.tag) "latest" }}Always{{ else }}IfNotPresent{{ end }}
+{{- if .Values.image.pullPolicy }}{{ .Values.image.pullPolicy }}{{ else if .Values.image.digest }}IfNotPresent{{ else if eq (toString .Values.image.tag) "latest" }}Always{{ else }}IfNotPresent{{ end }}
 {{- end }}
 
 {{/* Returns an existing Secret value, or a new random one. Keeps generated values stable across upgrades. */}}
@@ -141,6 +166,8 @@ app.kubernetes.io/component: server
 
 {{- define "aorg.validate" -}}
 {{- $v := .Values -}}
+{{- if and $v.image.digest (not (regexMatch "^sha256:[a-f0-9]{64}$" (toString $v.image.digest))) }}{{ fail "image.digest must look like sha256:<64 hex characters>." }}{{ end }}
+{{- if eq (int $v.cluster.orleans.siloPort) (int $v.cluster.orleans.gatewayPort) }}{{ fail "cluster.orleans.siloPort and gatewayPort must differ." }}{{ end }}
 {{- if not (has $v.server.mode (list "appliance" "api")) }}{{ fail "server.mode must be appliance or api." }}{{ end }}
 {{- if not (has $v.state.store (list "file" "postgres" "memory")) }}{{ fail "state.store must be file, postgres, or memory." }}{{ end }}
 {{- if not (has $v.cluster.mode (list "none" "orleans")) }}{{ fail "cluster.mode must be none or orleans." }}{{ end }}

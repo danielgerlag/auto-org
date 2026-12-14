@@ -3,6 +3,9 @@
 image:
   repository: ghcr.io/danielgerlag/aorg-server
   tag: latest
+  # Pin the image by digest, such as sha256:<64 hex characters>. The reference becomes repository@digest,
+  # or repository:tag@digest when tag is set. The tag is then informational only; set it to "" to omit it.
+  digest: ""
   # Defaults to Always for the latest tag and IfNotPresent otherwise.
   pullPolicy: ""
 imagePullSecrets: []

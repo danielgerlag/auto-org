@@ -22,6 +22,9 @@ jobs:
             helm lint --strict "$chart" --values "$values"
             helm template ci "$chart" --values "$values" > /dev/null
           done
+          # Derived resource names must stay within 63 characters, even for the longest release name.
+          helm template aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa "$chart" --values "$chart/ci/orleans-postgres-values.yaml" \
+            | awk '/^  (name|serviceName):/ { if (length($2) > 63) { print "name too long: " $2; bad = 1 } } END { exit bad }'
           if helm template ci "$chart" --set replicaCount=2 > /dev/null 2>&1; then
             echo "expected a file store with two replicas to be rejected"; exit 1
           fi

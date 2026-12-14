@@ -63,7 +63,13 @@ spec:
           imagePullPolicy: IfNotPresent
           command: ["sh", "/schema/orleans-postgres-schema.sh"]
           env:
-            {{- if $pgParts }}
+            {{- if include "aorg.orleansConnFromSecret" . }}
+            - name: ORLEANS_STORAGE_CONN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "aorg.orleansConnSecret" . }}
+                  key: {{ include "aorg.orleansConnKey" . }}
+            {{- else }}
             - name: PGHOST
               value: {{ include "aorg.postgresHost" . | quote }}
             - name: PGPORT
@@ -78,7 +84,7 @@ spec:
                   name: {{ include "aorg.postgresPasswordSecret" . }}
                   key: {{ include "aorg.postgresPasswordKey" . }}
             - name: PGSSLMODE
-              value: {{ include "aorg.postgresSslMode" . | lower | quote }}
+              value: {{ include "aorg.postgresSslMode" . | quote }}
             {{- end }}
           securityContext:
             {{- toYaml .Values.securityContext | nindent 12 }}
@@ -91,7 +97,7 @@ spec:
       {{- end }}
       containers:
         - name: aorg-server
-          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          image: {{ include "aorg.image" . | quote }}
           imagePullPolicy: {{ include "aorg.imagePullPolicy" . }}
           ports:
             - name: http
@@ -176,6 +182,10 @@ spec:
             {{- if $orleans }}
             - name: ORLEANS_PROVIDER
               value: {{ $provider | quote }}
+            - name: ORLEANS_SILO_PORT
+              value: {{ .Values.cluster.orleans.siloPort | quote }}
+            - name: ORLEANS_GATEWAY_PORT
+              value: {{ .Values.cluster.orleans.gatewayPort | quote }}
             {{- if include "aorg.orleansConnFromSecret" . }}
             - name: ORLEANS_STORAGE_CONN
               valueFrom:
