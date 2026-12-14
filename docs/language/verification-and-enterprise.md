@@ -35,7 +35,19 @@ verify EnterpriseSafety {
 - **`world_emit <ExternalName> : <MsgType> -> <TargetActor>`**: Declares an external stimulus injected by the environment during state-space exploration.
 - **`invariant <Name>: always forall <var> in <Actor>: <expr>`**: Safety invariant checked across every reachable state for every instance of `<Actor>`. Inside `<expr>`, `<var>.escalated` checks whether that instance's key has been escalated.
 - **`invariant <Name>: always <expr>`**: Global safety invariant without an actor quantifier, typically over `correlation_cost` or `correlation_tokens`.
-- **`temporal <Name>: eventually forall <var> in <Actor>: <expr>`**: Liveness property checked on terminal states and strongly connected cycles (with weak fairness).
+- **`temporal <Name>: eventually forall <var> in <Actor>: <expr>`**: Liveness property checked on terminal states and strongly connected cycles, under weak fairness per class (below).
+
+#### Fairness
+
+Both the BFS checker and the TLA+ emitter assume weak fairness for the same classes: a step that stays enabled is eventually taken.
+
+- `handler(A, i)`: handler `i` of actor `A` (message, timer and reminder handlers), including resuming its suspended reentrant turns.
+- `drop(A)`: discarding a message addressed to `A` that none of its handlers accept.
+- `agent(G)`: a step of agent `G`.
+- `role(R)`: resolving (approve, reject or SLA-escalate) a pending approval assigned to role `R`.
+- `world(i)`: the inputs of the `i`-th `world_emit` declaration; the per-key caps keep them finite.
+
+Losing an ephemeral timer is not fair, so a property that needs a timer to fire can fail. Use a reminder when it must fire.
 
 ### Bounds and auto-derived domains
 
@@ -48,7 +60,7 @@ Values you list for a message field are **added** to the derived domain; they ca
 | `Id`, `Hash` | `{"K1"}`, `{"H1", "H2"}` | Correlation keys and payload hashes. |
 | `<field>` / `<TypeName>` | derived | Extra values for a message field (merged with the derived domain). |
 | `<tool op>` / `<extern fn>` | derived | Exact return values for that tool op or extern function. |
-| `MaxMailboxes` | `4` | In-flight messages; exceeding it fails with `MailboxLimitExceeded`. |
+| `MaxMailboxes` | `4` | Pending messages (a multiset: identical messages count separately). World inputs and approvals wait while it's full; an actor, timer, reminder or agent step that exceeds it fails with `MailboxLimitExceeded`. |
 | `MaxAgentSteps` | `4` | Agent steps per correlation before the harness escalates. |
 | `MaxWorldInputsPerKey` | `2` | `world_emit` inputs one correlation key can receive per `world_emit`. |
 | `MaxAgentEmitsPerActivation` | `2` | Messages one agent activation may emit before it finishes. |

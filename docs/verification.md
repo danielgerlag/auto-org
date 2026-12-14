@@ -20,7 +20,7 @@ If a safety `invariant` holds under this exploration, no prompt injection, jailb
 - Value domains are auto-derived from the constants your spec compares against, so `bounds` can't hide a boundary (for example `amount_usd: {25, 500}` no longer skips the `(50, 100]` region). See [Bounds and auto-derived domains](/language/verification-and-enterprise#bounds-and-auto-derived-domains). Arithmetic on derived values (sums, differences) is tracked approximately and reported as a warning.
 - The result is bounded: longer input sequences, more agent steps, or more keys than the declared scope aren't explored.
 - A property can pass vacuously. `aorg verify` reports handlers, branches, and decision rows that were never exercised, and invariants whose `implies` antecedent never held. Use `--fail-on-vacuity` in CI.
-- The built-in BFS checker and the TLA+ emitter share the same domains and agent model, but the BFS checker has the coverage report.
+- The built-in BFS checker and the TLA+ emitter share the same domains, agent model, bound defaults, message routing (the runtime's `keyed_by` rule) and [fairness classes](/language/verification-and-enterprise#fairness), but the BFS checker has the coverage report.
 
 The model provider is not part of that proof. `contract_sha256` and `law_sha256` hash the `.aorg` spec (including the tier *name* an agent declares). `provider`, `deployment`, region, and judge `mode` live in `bindings/aorg.<env>.toml`. Switching a tier from Foundry to Bedrock does not change the sealed bundle and does not require a new attestation. Bedrock's `constrained_token` judge returns values inside the domain the checker already quantifies over: noul `0` or `1`, one declared choice, or one score index.
 
@@ -67,7 +67,9 @@ cd src/langgraph && .venv/bin/pytest -v
 
 ## External TLA+ and TLC verification (`--backend tlc`)
 
-The repository pins Temurin 21 in `mise.toml` so you can run the official TLA+ TLC model checker locally or in CI:
+The repository pins Temurin 21 in `mise.toml` so you can run the official TLA+ TLC model checker locally or in CI.
+
+For `--backend tlc`, `TlaEmitter` compiles the spec to a module in which `mailboxes` is a bag (`Bags` module) of `[src, dst, type, key, payload]` records. `key` follows the runtime's routing rule: the payload's `keyed_by` field, or `"__singleton__"`. `Spec == Init /\ [][Next]_vars /\ Fairness`, where `Fairness` is weak fairness per class (see [Fairness](/language/verification-and-enterprise#fairness)). The `.cfg` always checks `Inv_MailboxLimitExceeded`, which is the TLC counterpart of the BFS checker's `MailboxLimitExceeded`.
 
 ```bash
 # 1. Install the pinned JDK (one-time) and download tla2tools.jar
