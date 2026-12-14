@@ -32,6 +32,37 @@ public class DeployProviderApiKeyTests
         Assert.Contains("bedrock-api-key", AwsDeploy.SecretSuffixes);
     }
 
+    [Theory]
+    [InlineData("ecs")]
+    [InlineData("ec2")]
+    public void Aws_BedrockApiKeyRotation_ChangesTheNonSecretRevision(string target)
+    {
+        var template = AwsDeploy.ReadEmbeddedTemplate(target);
+        Assert.Contains("BedrockApiKeyRevision", AwsDeploy.ReadParameterNames(template));
+
+        AwsDeployPlan Plan(string? key, bool exists = true)
+        {
+            var args = new List<string> { "aws", "--target", target, "--allowed-cidr", "203.0.113.4/32" };
+            if (key is not null)
+                args.AddRange(["--bedrock-api-key", key]);
+            var options = Assert.IsType<AwsDeployParseResult.Ok>(AwsDeploy.Parse(args.ToArray(), forceDestroy: false)).Options;
+            return AwsDeployPlanner.Build(options, "us-west-2", template, "embedded", stackExists: exists, null, null, null, template);
+        }
+
+        var first = Plan(BedrockKey).Parameters.Single(p => p.Key == "BedrockApiKeyRevision");
+        var same = Plan(BedrockKey).Parameters.Single(p => p.Key == "BedrockApiKeyRevision");
+        var rotated = Plan(BedrockKey + "-rotated").Parameters.Single(p => p.Key == "BedrockApiKeyRevision");
+        var omitted = Plan(null).Parameters.Single(p => p.Key == "BedrockApiKeyRevision");
+
+        Assert.False(string.IsNullOrEmpty(first.Value));
+        Assert.Equal(first.Value, same.Value);
+        Assert.NotEqual(first.Value, rotated.Value);
+        Assert.DoesNotContain(BedrockKey, first.Value);
+        Assert.DoesNotContain(BedrockKey, rotated.Value);
+        Assert.True(omitted.UsePreviousValue);
+        Assert.Contains(first.Value!, AwsDeployPlanner.Format(Plan(BedrockKey)));
+    }
+
     [Fact]
     public void Aws_BedrockApiKey_RequiresATemplateThatDeclaresIt()
     {
@@ -64,6 +95,10 @@ public class DeployProviderApiKeyTests
         var env = GcpDeployRunner.TerraformEnvironment("p1", null, options.ProviderApiKeys());
         Assert.Equal(VertexKey, env["TF_VAR_vertex_api_key"]);
         Assert.Equal(BedrockKey, env["TF_VAR_bedrock_api_key"]);
+
+        var none = GcpDeployRunner.TerraformEnvironment("p1", null, new Dictionary<string, string>());
+        Assert.Equal("", none["TF_VAR_vertex_api_key"]);
+        Assert.Equal("", none["TF_VAR_bedrock_api_key"]);
 
         var text = GcpDeployPlanner.Format("auto-org", "p1", "us-central1", "state", "module", vars, secretSet: false, options.ProviderApiKeys().Keys);
         Assert.DoesNotContain(VertexKey, text);

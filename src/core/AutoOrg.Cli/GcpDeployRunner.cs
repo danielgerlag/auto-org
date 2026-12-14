@@ -281,6 +281,8 @@ public static class GcpDeployRunner
         }
         if (!string.IsNullOrEmpty(azureClientSecret))
             env["TF_VAR_azure_client_secret"] = azureClientSecret;
+        foreach (var name in GcpDeployOptions.ProviderApiKeyVariables)
+            env[$"TF_VAR_{name}"] = "";
         foreach (var (name, value) in secretVariables ?? new Dictionary<string, string>())
             env[$"TF_VAR_{name}"] = value;
         return env;

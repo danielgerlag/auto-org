@@ -69,37 +69,56 @@ def test_bedrock_api_key_is_redacted():
         assert "api_key='***'" in text
 
 
-def test_bedrock_api_key_is_sent_as_bearer_token_without_aws_credentials(clean_env):
-    pytest.importorskip("boto3", reason="Bedrock transport test requires the bedrock extra")
-    settings = BedrockSettings(
-        region="us-west-2",
-        profile="no-such-profile",
-        endpoint_url="https://bedrock-runtime.test.invalid",
-        api_key="test-bedrock-key",
-    )
-    client = create_bedrock_runtime_client(settings)
-    seen: dict[str, str] = {}
+def _authorization_sent_by(client) -> str | None:
+    seen: dict[str, str | None] = {}
 
     def capture(request, **_):
-        seen["authorization"] = request.headers.get("Authorization").decode() if isinstance(
-            request.headers.get("Authorization"), bytes
-        ) else request.headers.get("Authorization")
+        value = request.headers.get("Authorization")
+        seen["authorization"] = value.decode() if isinstance(value, bytes) else value
         raise _Sent()
 
     client.meta.events.register("before-send.bedrock-runtime.Converse", capture)
     with pytest.raises(_Sent):
         client.converse(modelId="amazon.nova-lite-v1:0", messages=[{"role": "user", "content": [{"text": "hi"}]}])
-    assert seen["authorization"] == "Bearer test-bedrock-key"
+    return seen["authorization"]
 
 
-def test_bedrock_deep_agents_model_uses_api_key_instead_of_profile():
-    kwargs = bedrock_model_settings(
-        {"deployment": "amazon.nova-pro-v1:0"},
-        BedrockSettings(region="us-west-2", profile="dev", api_key="k"),
+def _bearer_settings() -> BedrockSettings:
+    return BedrockSettings(
+        region="us-west-2",
+        profile="no-such-profile",
+        endpoint_url="https://bedrock-runtime.test.invalid",
+        api_key="test-bedrock-key",
     )
+
+
+def test_bedrock_api_key_is_sent_as_bearer_token_without_aws_credentials(clean_env):
+    pytest.importorskip("boto3", reason="Bedrock transport test requires the bedrock extra")
+    assert _authorization_sent_by(create_bedrock_runtime_client(_bearer_settings())) == "Bearer test-bedrock-key"
+
+
+@pytest.mark.parametrize(
+    "partial_env",
+    [
+        {"AWS_ACCESS_KEY_ID": "AKIAEXAMPLEONLY"},
+        {"AWS_SECRET_ACCESS_KEY": "secret-without-an-access-key"},
+        {"AWS_SESSION_TOKEN": "token-only"},
+    ],
+)
+def test_bedrock_api_key_ignores_partial_aws_credentials_in_the_environment(clean_env, partial_env):
+    pytest.importorskip("boto3", reason="Bedrock transport test requires the bedrock extra")
+    for name, value in partial_env.items():
+        clean_env.setenv(name, value)
+    assert _authorization_sent_by(create_bedrock_runtime_client(_bearer_settings())) == "Bearer test-bedrock-key"
+
+
+def test_bedrock_deep_agents_model_uses_api_key_instead_of_profile(clean_env):
+    pytest.importorskip("boto3", reason="Bedrock transport test requires the bedrock extra")
+    clean_env.setenv("AWS_ACCESS_KEY_ID", "AKIAEXAMPLEONLY")
+    kwargs = bedrock_model_settings({"deployment": "amazon.nova-pro-v1:0"}, _bearer_settings())
     assert "credentials_profile_name" not in kwargs
-    assert kwargs["api_key"].get_secret_value() == "k"
-    assert "k" not in repr(kwargs["api_key"])
+    assert "api_key" not in kwargs
+    assert _authorization_sent_by(kwargs["client"]) == "Bearer test-bedrock-key"
 
 
 def test_vertex_api_key_prefers_toml_then_env_then_adc(clean_env):

@@ -203,6 +203,10 @@ def require_bedrock_region(settings: BedrockSettings) -> str:
 
 
 def create_bedrock_runtime_client(settings: BedrockSettings) -> Any:
+    return _create_bedrock_client(settings, "bedrock-runtime")
+
+
+def _create_bedrock_client(settings: BedrockSettings, service_name: str) -> Any:
     require_bedrock_region(settings)
     try:
         import boto3
@@ -210,15 +214,18 @@ def create_bedrock_runtime_client(settings: BedrockSettings) -> Any:
         raise ImportError(
             "Amazon Bedrock requires boto3. Install with: pip install 'autoorg-langgraph[bedrock]'"
         ) from exc
-    kwargs: dict[str, Any] = {"service_name": "bedrock-runtime", "region_name": settings.region}
-    if settings.endpoint_url:
+    kwargs: dict[str, Any] = {"service_name": service_name, "region_name": settings.region}
+    if settings.endpoint_url and service_name == "bedrock-runtime":
         kwargs["endpoint_url"] = settings.endpoint_url
     if settings.api_key:
-        # The API key replaces the credential chain; the profile is not read.
+        # The API key replaces the credential chain: the profile is not read and partial or
+        # invalid AWS credentials in the environment cannot break client creation.
         import botocore.session
         from botocore.config import Config
+        from botocore.credentials import CredentialResolver
 
         core = botocore.session.get_session()
+        core.register_component("credential_provider", CredentialResolver(providers=[]))
         core.register_component("token_provider", _StaticBedrockToken(settings.api_key))
         kwargs["config"] = Config(auth_scheme_preference=BEARER_AUTH_SCHEME)
         return boto3.Session(botocore_session=core).client(**kwargs)
@@ -234,9 +241,9 @@ def bedrock_model_settings(tier_cfg: dict[str, Any], settings: BedrockSettings) 
     region = require_bedrock_region(settings)
     kwargs: dict[str, Any] = {"model": deployment, "region_name": region}
     if settings.api_key:
-        from pydantic import SecretStr
-
-        kwargs["api_key"] = SecretStr(settings.api_key)
+        # Both clients come from the driver so credential resolution is bypassed in bearer mode.
+        kwargs["client"] = _create_bedrock_client(settings, "bedrock-runtime")
+        kwargs["bedrock_client"] = _create_bedrock_client(settings, "bedrock")
     elif settings.profile:
         kwargs["credentials_profile_name"] = settings.profile
     if settings.endpoint_url:

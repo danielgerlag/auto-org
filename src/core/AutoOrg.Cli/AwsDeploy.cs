@@ -439,9 +439,14 @@ public static class AwsDeployPlanner
         "AzureTenantId",
         "AzureClientId",
         "AzureClientSecret",
+        "BedrockApiKeyRevision",
         "DesiredCount",
         "AllowedCidr"
     ];
+
+    /// <summary>A short non-secret token that changes when the key changes, so a rotation restarts the workload.</summary>
+    internal static string KeyRevision(string key) =>
+        Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(key)))[..12].ToLowerInvariant();
 
     public static AwsDeployPlan Build(
         AwsDeployOptions options,
@@ -486,6 +491,8 @@ public static class AwsDeployPlanner
             if (!names.Contains("BedrockApiKey", StringComparer.Ordinal))
                 throw new InvalidOperationException("This template has no BedrockApiKey parameter, so --bedrock-api-key cannot be used with it.");
             values["BedrockApiKey"] = bedrockApiKey;
+            if (names.Contains("BedrockApiKeyRevision", StringComparer.Ordinal))
+                values["BedrockApiKeyRevision"] = KeyRevision(bedrockApiKey);
         }
         if (options.DesiredCount is int count)
             values["DesiredCount"] = count.ToString(CultureInfo.InvariantCulture);
@@ -569,8 +576,9 @@ public static class AwsDeployPlanner
     }
 
     public static bool IsSecretParameter(string key) =>
-        key.Contains("secret", StringComparison.OrdinalIgnoreCase)
+        !key.EndsWith("Revision", StringComparison.Ordinal)
+        && (key.Contains("secret", StringComparison.OrdinalIgnoreCase)
         || key.Contains("password", StringComparison.OrdinalIgnoreCase)
         || key.Contains("apikey", StringComparison.OrdinalIgnoreCase)
-        || key.Contains("api-key", StringComparison.OrdinalIgnoreCase);
+        || key.Contains("api-key", StringComparison.OrdinalIgnoreCase));
 }

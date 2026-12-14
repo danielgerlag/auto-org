@@ -139,7 +139,7 @@ On ECS, set the task role and the region. Do not put access keys in the task def
 
 | Target | Flag | Stored as |
 | :--- | :--- | :--- |
-| AWS (ECS or EC2) | `--bedrock-api-key <key>` | Secrets Manager `<stack>/bedrock-api-key` (CloudFormation parameter `BedrockApiKey`). An update without the flag keeps the previous key |
+| AWS (ECS or EC2) | `--bedrock-api-key <key>` | Secrets Manager `<stack>/bedrock-api-key` (CloudFormation parameter `BedrockApiKey`). An update without the flag keeps the previous key. Passing a different key restarts the ECS tasks, or recreates the EC2 container, so the new key takes effect (see [rotating the key](./deploy-aws.md#rotating-the-bedrock-api-key)) |
 | Google Cloud | `--bedrock-api-key <key>` | Secret Manager `<stack>-bedrock-api-key` (Terraform variable `bedrock_api_key`) |
 | Kubernetes | `--bedrock-api-key <key>` | The chart Secret, or your own Secret through `secrets.envFromSecrets` |
 

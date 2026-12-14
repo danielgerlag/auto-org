@@ -328,6 +328,9 @@ public sealed record GcpDeployOptions(
     /// <summary>Amazon Bedrock API key for the bedrock_api_key variable. Passed to Terraform in the environment only.</summary>
     public string? BedrockApiKey { get; init; }
 
+    /// <summary>Terraform variables that carry model provider API keys. Only the flags may set them.</summary>
+    public static readonly string[] ProviderApiKeyVariables = ["vertex_api_key", "bedrock_api_key"];
+
     /// <summary>Terraform variable name => value for the model provider API keys that are set.</summary>
     public IReadOnlyDictionary<string, string> ProviderApiKeys()
     {
