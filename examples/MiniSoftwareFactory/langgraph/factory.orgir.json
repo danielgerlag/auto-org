@@ -3,7 +3,7 @@
   "orgName": "MiniSoftwareFactory",
   "orgVersion": "0.1.0",
   "contractSha256": "67526d9c5878191fa32d0c32a4be6734e2e731e3ed891ec9bd4382209885c647",
-  "lawSha256": "e5301b797da44f598663197e5431f25a29974069447db54998f75c34bf5dce33",
+  "lawSha256": "b6190e9930c0eb71b4b1083cdaf43897b439cdac30209afd3e6f8d2d080d12a3",
   "attestation": {
     "tier": "dev_bfs",
     "passed": true,
@@ -14,7 +14,7 @@
       "HighRiskRequiresTechLeadOnExactHash",
       "NoTaskWedgedSilently"
     ],
-    "verifierVersion": "aorg/1.0.0"
+    "verifierVersion": "aorg/0.1.0-preview.5"
   },
   "ir": {
     "name": "MiniSoftwareFactory",

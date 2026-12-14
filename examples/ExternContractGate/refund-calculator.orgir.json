@@ -3,7 +3,7 @@
   "orgName": "ExternContractGate",
   "orgVersion": "1.0.0",
   "contractSha256": "881787512209d5a5b5251f9bce0bc20d2572688c92a8a9315c7c2e46022f9eab",
-  "lawSha256": "4f9610c96e1cb4c26900858698a98a627fed47ee121a9c7eaa02634745d4d28c",
+  "lawSha256": "a56378a483a15c07e7056db0f52cd82f0026394fc2243b8de82e699396f5e6fe",
   "attestation": {
     "tier": "dev_bfs",
     "passed": true,
@@ -12,7 +12,7 @@
     "propertiesProved": [
       "BoundedRefund"
     ],
-    "verifierVersion": "aorg/1.0.0"
+    "verifierVersion": "aorg/0.1.0-preview.5"
   },
   "ir": {
     "name": "ExternContractGate",

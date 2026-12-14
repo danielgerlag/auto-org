@@ -3,7 +3,7 @@
   "orgName": "MemoryCompartments",
   "orgVersion": "0.1.0",
   "contractSha256": "c4a34702ed238da66f8fcfc02d173913edd8692d3b8443b7c8e90bedb61ee579",
-  "lawSha256": "5b787670451adc6c2c1288a376d1d30719a202b06cf6d775005f5b5027dc3b66",
+  "lawSha256": "4514dd42a873cb7addae72427c5c2b9158f155515cca3da8ce5cfe7e031b0714",
   "attestation": {
     "tier": "dev_bfs",
     "passed": true,
@@ -12,7 +12,7 @@
     "propertiesProved": [
       "SuspectedExploitAlwaysCheckedBySecurity"
     ],
-    "verifierVersion": "aorg/1.0.0"
+    "verifierVersion": "aorg/0.1.0-preview.5"
   },
   "ir": {
     "name": "MemoryCompartments",
