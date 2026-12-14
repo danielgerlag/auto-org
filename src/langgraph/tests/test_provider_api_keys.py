@@ -70,6 +70,7 @@ def test_bedrock_api_key_is_redacted():
 
 
 def test_bedrock_api_key_is_sent_as_bearer_token_without_aws_credentials(clean_env):
+    pytest.importorskip("boto3", reason="Bedrock transport test requires the bedrock extra")
     settings = BedrockSettings(
         region="us-west-2",
         profile="no-such-profile",
