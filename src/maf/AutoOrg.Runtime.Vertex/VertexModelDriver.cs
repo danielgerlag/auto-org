@@ -97,10 +97,10 @@ public sealed class VertexChatDriver : IOrgModelDriver
     public IChatClient? TryCreateChatClient(ModelTierBinding tier)
     {
         if (!VertexProviders.IsVertex(tier.Provider) || string.IsNullOrWhiteSpace(tier.Deployment)) return null;
-        if (_chatFactory is not null) return _chats.GetOrAdd(tier.Deployment, _chatFactory);
+        if (_chatFactory is not null) return _chats.GetOrAdd(tier.Deployment, model => new VertexUsageChatClient(_chatFactory(model)));
         var client = _client.Value;
         if (client is null) return null;
-        return _chats.GetOrAdd(tier.Deployment, model => client.AsIChatClient(model));
+        return _chats.GetOrAdd(tier.Deployment, model => new VertexUsageChatClient(client.AsIChatClient(model)));
     }
 
     public bool HandlesJudge(DecisionTierBinding tier) => VertexProviders.IsVertex(tier.Provider);

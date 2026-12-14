@@ -319,6 +319,48 @@ public class VertexProviderTests
         Assert.Contains(engine.GetExternalOutputs(), e => e.MsgType == "Pong" && Equals(e.Payload["body"], "pong"));
     }
 
+    private sealed class UsageChatClient(long input, long output, long? reasoning) : IChatClient
+    {
+        private UsageDetails Usage() => new() { InputTokenCount = input, OutputTokenCount = output, ReasoningTokenCount = reasoning };
+
+        public Task<ChatResponse> GetResponseAsync(IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
+            => Task.FromResult(new ChatResponse(new ChatMessage(ChatRole.Assistant, "ok")) { Usage = Usage() });
+
+        public async IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(IEnumerable<ChatMessage> messages, ChatOptions? options = null, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken = default)
+        {
+            yield return new ChatResponseUpdate(ChatRole.Assistant, "ok");
+            yield return new ChatResponseUpdate(ChatRole.Assistant, [new UsageContent(Usage())]);
+            await Task.CompletedTask;
+        }
+
+        public object? GetService(Type serviceType, object? serviceKey = null) => null;
+        public void Dispose() { }
+    }
+
+    [Fact]
+    public async Task ChatClient_CountsThinkingTokensAsOutput_Once()
+    {
+        var config = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>());
+        var driver = new VertexChatDriver(config, judgeClient: null, chatFactory: _ => new UsageChatClient(30, 5, 70));
+        var chat = driver.TryCreateChatClient(new ModelTierBinding("gemini-3.5-flash", "", "vertex"))!;
+
+        var response = await chat.GetResponseAsync([new ChatMessage(ChatRole.User, "hi")]);
+        Assert.Equal(30, response.Usage!.InputTokenCount);
+        Assert.Equal(75, response.Usage.OutputTokenCount);
+        Assert.Null(response.Usage.ReasoningTokenCount);
+
+        long? streamedOutput = null;
+        await foreach (var update in chat.GetStreamingResponseAsync([new ChatMessage(ChatRole.User, "hi")]))
+            foreach (var content in update.Contents)
+                if (content is UsageContent usage) streamedOutput = usage.Details.OutputTokenCount;
+        Assert.Equal(75, streamedOutput);
+
+        var noReasoning = new VertexChatDriver(config, judgeClient: null, chatFactory: _ => new UsageChatClient(30, 5, null));
+        var plain = await noReasoning.TryCreateChatClient(new ModelTierBinding("gemini-3.5-flash", "", "vertex"))!
+            .GetResponseAsync([new ChatMessage(ChatRole.User, "hi")]);
+        Assert.Equal(5, plain.Usage!.OutputTokenCount);
+    }
+
     [Fact]
     public void Driver_ReturnsOneChatClientPerModel_AndIgnoresOtherProviders()
     {

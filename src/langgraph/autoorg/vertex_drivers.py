@@ -267,7 +267,11 @@ def translate_chat_messages(messages: list[dict[str, Any]]) -> list[dict[str, An
             parts: list[dict[str, Any]] = []
             text = message.get("content")
             if isinstance(text, str) and text:
-                parts.append({"text": text})
+                text_part: dict[str, Any] = {"text": text}
+                # Gemini may attach the thought signature to the final text part of a turn.
+                if message.get("thought_signature"):
+                    text_part["thought_signature"] = _signature_bytes(message.get("thought_signature"))
+                parts.append(text_part)
             for index, call in enumerate(message.get("tool_calls") or []):
                 fn = call.get("function") or {}
                 call_id = str(call.get("id") or "")
@@ -352,6 +356,7 @@ def parse_generate_response(response: Any) -> VertexTurn:
     text_parts: list[str] = []
     tool_calls: list[dict[str, str]] = []
     signatures: dict[str, str] = {}
+    text_signature: str | None = None
     for index, part in enumerate(_get(content, "parts") or []):
         if _get(part, "thought"):
             continue
@@ -367,6 +372,9 @@ def parse_generate_response(response: Any) -> VertexTurn:
         text = _get(part, "text")
         if text:
             text_parts.append(str(text))
+        signature = _get(part, "thought_signature")
+        if signature and text is not None and not fc:
+            text_signature = base64.b64encode(bytes(signature)).decode("ascii")
 
     usage = _get(response, "usage_metadata")
     input_tokens = int(_get(usage, "prompt_token_count") or 0)
@@ -379,6 +387,8 @@ def parse_generate_response(response: Any) -> VertexTurn:
 
     text = "\n".join(text_parts)
     assistant: dict[str, Any] = {"role": "assistant", "content": text}
+    if text_signature and not tool_calls:
+        assistant["thought_signature"] = text_signature
     if tool_calls:
         assistant["tool_calls"] = []
         for call in tool_calls:

@@ -398,6 +398,56 @@ def test_engine_routes_memory_embeddings_to_vertex(tmp_path: Path, monkeypatch):
     assert fake.models.embed_calls == [{"model": "gemini-embedding-2", "contents": "refund policy"}]
 
 
+def test_engine_creates_vertex_client_for_embeddings_with_only_deepagents_vertex_tiers(tmp_path: Path, monkeypatch):
+    monkeypatch.delenv("FOUNDRY_ENDPOINT", raising=False)
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    for key in _ENV:
+        monkeypatch.delenv(key, raising=False)
+    bpath = tmp_path / "aorg.vertex-deep-embed.toml"
+    bpath.write_text(
+        "[vertex]\n"
+        'project = "acme-prod"\n'
+        "\n"
+        '[models.tiers."support-llm"]\n'
+        'provider = "deepagents"\n'
+        'backend_provider = "vertex"\n'
+        'deployment = "gemini-3.5-flash"\n'
+        "\n"
+        "[memories.FaqLessons]\n"
+        'backend = "foundry_embeddings"\n'
+        'deployment = "gemini-embedding-2"\n'
+        f'path = "{(tmp_path / "faq.vectors.json").as_posix()}"\n',
+        encoding="utf-8",
+    )
+    fake = _FakeGenAIClient(lambda _kw: _response([_text("0")]))
+    monkeypatch.setattr("autoorg.engine.create_vertex_client", lambda _s: fake)
+
+    eng = AutoOrgLangGraphEngine(_load_desk_bundle(), bpath)
+    assert eng.vertex_client is not None
+    eng.memory.propose("SupportAgent", [{"groupName": "SupportContext"}], "FaqLessons", "refund policy")
+    eng.memory.curate_staged("FaqLessons")
+    assert fake.models.embed_calls == [{"model": "gemini-embedding-2", "contents": "refund policy"}]
+
+
+def test_text_part_thought_signature_is_kept_and_replayed():
+    signed = _text("The order shipped yesterday.")
+    signed.thought_signature = b"text-sig"
+    turn = parse_generate_response(_response([signed]))
+    assert turn.assistant_message["thought_signature"] == base64.b64encode(b"text-sig").decode()
+
+    contents = translate_chat_messages([
+        {"role": "user", "content": "Where is A-17?"},
+        turn.assistant_message,
+        {"role": "user", "content": "Thanks, and B-22?"},
+    ])
+    assert contents[1]["parts"] == [{"text": "The order shipped yesterday.", "thought_signature": b"text-sig"}]
+
+    unsigned = parse_generate_response(_response([_text("plain")]))
+    assert "thought_signature" not in unsigned.assistant_message
+    with_call = parse_generate_response(_response([signed, _call("c1", "lookup", {}, signature=b"fc-sig")]))
+    assert "thought_signature" not in with_call.assistant_message
+
+
 def test_engine_rejects_vertex_without_project(tmp_path: Path, monkeypatch):
     for key in _ENV:
         monkeypatch.delenv(key, raising=False)

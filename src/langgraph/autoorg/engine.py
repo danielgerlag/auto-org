@@ -79,6 +79,15 @@ from .vertex_drivers import (
 )
 
 
+
+def _has_embedding_memory(bindings: dict[str, Any] | None) -> bool:
+    """True when a memory store embeds text with a model deployment."""
+    memories = (bindings or {}).get("memories") or {}
+    return any(
+        isinstance(m, dict) and str(m.get("backend") or "").strip().lower() == "foundry_embeddings" and m.get("deployment")
+        for m in memories.values()
+    )
+
 class _OuterOrgState(TypedDict):
     correlation_id: str
     queue: list[dict[str, Any]]
@@ -138,7 +147,19 @@ class AutoOrgLangGraphEngine:
         if bindings_use_vertex(self.bindings):
             validate_vertex_bindings(self.bindings)
             require_vertex_project(self.vertex_settings)
-        if bindings_need_vertex_client(self.bindings):
+        # Memory embeddings fall back to Vertex AI when no Foundry endpoint or OpenRouter client is
+        # configured, including when Vertex AI is only used as a Deep Agents backend.
+        needs_vertex_client = bindings_need_vertex_client(self.bindings)
+        has_foundry_endpoint = bool((self.bindings.get("foundry") or {}).get("endpoint"))
+        if (
+            not needs_vertex_client
+            and bindings_use_vertex(self.bindings)
+            and not has_foundry_endpoint
+            and self.openrouter_client is None
+            and _has_embedding_memory(self.bindings)
+        ):
+            needs_vertex_client = True
+        if needs_vertex_client:
             self.vertex_client = VertexGenerateClient(
                 create_vertex_client(self.vertex_settings),
                 project=self.vertex_settings.project,
