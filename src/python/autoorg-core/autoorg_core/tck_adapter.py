@@ -291,6 +291,7 @@ def handle_tck_request(
                 method=p["method"],
                 path=p["path"],
                 sender=p["sender"],
+                correlation_id=p.get("correlationId"),
                 idempotency_key=p["idempotencyKey"],
                 timestamp=p["timestamp"],
                 raw_body=p["rawBody"].encode("utf-8"),

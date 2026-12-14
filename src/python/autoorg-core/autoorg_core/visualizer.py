@@ -22,6 +22,8 @@ from typing import Any
 from urllib.parse import unquote
 import uuid
 
+from .ingress import validate_external_ingress
+
 MAX_VIZ_BODY_BYTES = 1024 * 1024  # 1 MiB
 
 
@@ -439,6 +441,10 @@ class AutoOrgVisualizerServer:
                         target = body.get("targetActor") or parent._default_entry["targetActor"]
                         msg_type = body.get("msgType") or parent._default_entry["msgType"]
                         payload = dict(body.get("payload") or {})
+                        spoof_err = validate_external_ingress(parent.engine.ir, sender, msg_type)
+                        if spoof_err is not None:
+                            self._json(403, {"error": spoof_err})
+                            return
 
                         mdecl = next((m for m in (parent.engine.ir.get("messages") or []) if m["name"] == msg_type), None)
                         id_field = None

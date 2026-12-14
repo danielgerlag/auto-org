@@ -11,6 +11,7 @@ import hashlib
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import re
 import threading
 import time
 from typing import Any
@@ -25,6 +26,42 @@ MAX_BODY_BYTES = 1024 * 1024  # 1 MiB
 
 def _encode_length_prefixed(*fields: str) -> str:
     return ";".join(f"{len(f.encode('utf-8'))}:{f}" for f in fields)
+
+
+# Mirrors .NET long.TryParse(NumberStyles.AllowLeadingSign, InvariantCulture).
+_UNIX_SECONDS_RE = re.compile(r"[+-]?[0-9]+")
+
+
+def ingress_canonical_bytes(
+    method: str,
+    path: str,
+    sender: str,
+    correlation_id: str | None,
+    idempotency_key: str | None,
+    timestamp: str,
+    raw_body: bytes,
+) -> bytes:
+    prefix = _encode_length_prefixed(method.upper(), path, sender, correlation_id or "", idempotency_key or "", timestamp) + "\n"
+    return prefix.encode("utf-8") + raw_body
+
+
+def validate_external_ingress(ir: dict[str, Any], sender: str | None, msg_type: str | None) -> str | None:
+    """Mirrors .NET `ExternalIngressGuard.Validate`; returns an error when an external caller tries to
+    submit a reserved timer/reminder envelope, `ApprovalGranted`, or to impersonate an internal principal."""
+    if sender in (TIMER_SENDER, REMINDER_SENDER) or (
+        msg_type is not None and msg_type.startswith((timer_msg_type(""), reminder_msg_type("")))
+    ):
+        return "Reserved internal timer/reminder envelopes cannot be submitted via external ingress."
+    if msg_type == "ApprovalGranted":
+        return "ApprovalGranted cannot be submitted via external ingress; use the signed approvals endpoint."
+    internal = (
+        {r["name"] for r in ir.get("roles") or []}
+        | {a["name"] for a in ir.get("actors") or []}
+        | {ag["name"] for ag in ir.get("agents") or []}
+    )
+    if sender and sender in internal:
+        return f"External ingress cannot spoof internal principal '{sender}'."
+    return None
 
 
 def _matches_principal(pattern: str, principal_id: str) -> bool:
@@ -116,14 +153,16 @@ class SignedApprovalVerifier:
         method: str,
         path: str,
         sender: str,
+        correlation_id: str | None,
         idempotency_key: str | None,
-        timestamp: str | None,
+        timestamp: str,
         raw_body: bytes,
     ) -> str:
-        prefix = (
-            _encode_length_prefixed(method.upper(), path, sender, idempotency_key or "", timestamp or "") + "\n"
-        ).encode("utf-8")
-        return SignedApprovalVerifier.compute_webhook_signature(secret, prefix + raw_body)
+        """Canonical ingress signature shared with .NET `SignedApprovalVerifier.ComputeIngressSignature`:
+        `"sha256=" + lowerhex(HMAC-SHA256(secret, LP(METHOD, path, sender, correlationId, idempotencyKey, timestamp) + "\n" + rawBody))`."""
+        return SignedApprovalVerifier.compute_webhook_signature(
+            secret, ingress_canonical_bytes(method, path, sender, correlation_id, idempotency_key, timestamp, raw_body)
+        )
 
     @staticmethod
     def verify_ingress_signature(
@@ -131,24 +170,23 @@ class SignedApprovalVerifier:
         method: str,
         path: str,
         sender: str,
+        correlation_id: str | None,
         idempotency_key: str | None,
         timestamp: str | None,
         raw_body: bytes,
         header_value: str | None,
         max_skew_seconds: int = 300,
     ) -> bool:
-        """Verifies the timestamped canonical ingress HMAC. The timestamp is mandatory: without it a
-        captured signature would be replayable forever."""
-        if not header_value or not timestamp or not timestamp.strip():
+        """The timestamp is mandatory and must be Unix seconds within `max_skew_seconds` of now, so a
+        captured request cannot be replayed later."""
+        if not header_value or not header_value.strip() or not timestamp or not timestamp.strip():
             return False
-        try:
-            unix_sec = int(timestamp.strip())
-        except ValueError:
+        if not _UNIX_SECONDS_RE.fullmatch(timestamp):
             return False
-        if abs(int(time.time()) - unix_sec) > max_skew_seconds:
+        if abs(int(time.time()) - int(timestamp)) > max_skew_seconds:
             return False
         expected = SignedApprovalVerifier.compute_ingress_signature(
-            secret, method, path, sender, idempotency_key, timestamp, raw_body
+            secret, method, path, sender, correlation_id, idempotency_key, timestamp, raw_body
         )
         return hmac.compare_digest(expected, header_value.strip().lower())
 
@@ -359,20 +397,15 @@ class OrgHttpIngressServer:
         notify_webhook_url: str | None = None,
         allowed_external_senders: list[str] | None = None,
         card_format: str = "generic",
+        ingress_max_skew_sec: int = 300,
     ) -> None:
         self.engine = engine
         self.ingress_hmac_secret = ingress_hmac_secret
+        self.ingress_max_skew_sec = ingress_max_skew_sec
         self.approval_verifier = approval_verifier
         self.notify_webhook_url = notify_webhook_url
         self.card_format = card_format
         self._allowed_senders = set(allowed_external_senders) if allowed_external_senders is not None else None
-        ir = engine.ir
-        self._internal_principals: set[str] = (
-            {r["name"] for r in ir.get("roles") or []}
-            | {a["name"] for a in ir.get("actors") or []}
-            | {ag["name"] for ag in ir.get("agents") or []}
-            | {TIMER_SENDER, REMINDER_SENDER}
-        )
         # Keyed by (correlation, actor, role, bound_hash): one correlation may park several gates.
         self._pending: dict[tuple[str, str, str, str], dict[str, Any]] = {}
         self._lock = threading.Lock()
@@ -456,7 +489,8 @@ class OrgHttpIngressServer:
 
             def do_POST(self) -> None:
                 try:
-                    path = self.path.split("?", 1)[0].rstrip("/")
+                    request_path = self.path.split("?", 1)[0]
+                    path = request_path.rstrip("/")
                     raw, err_status = self._read_bounded_body()
                     if err_status is not None or raw is None:
                         self._json(err_status or 400, {"error": "Invalid or oversized request body"})
@@ -523,21 +557,20 @@ class OrgHttpIngressServer:
                         actor, msg_type = unquote(parts[0]), unquote(parts[1])
                         sender = self.headers.get("X-Sender") or "External"
                         env_id = self.headers.get("X-Idempotency-Key") or self.headers.get("Idempotency-Key")
+                        header_corr_id = self.headers.get("X-Correlation-Id")
                         ts = self.headers.get("X-AutoOrg-Timestamp")
 
-                        if (
-                            msg_type == "ApprovalGranted"
-                            or msg_type.startswith((timer_msg_type(""), reminder_msg_type("")))
-                            or sender in parent._internal_principals
-                        ):
-                            self._json(403, {"error": f"Ingress cannot spoof internal principal '{sender}' or governance message '{msg_type}'."})
+                        spoof_err = validate_external_ingress(parent.engine.ir, sender, msg_type)
+                        if spoof_err is not None:
+                            self._json(403, {"error": spoof_err})
                             return
                         if parent._allowed_senders is not None and sender not in parent._allowed_senders:
                             self._json(403, {"error": f"External sender '{sender}' is not allow-listed for ingress."})
                             return
 
                         if parent.ingress_hmac_secret and not SignedApprovalVerifier.verify_ingress_signature(
-                            parent.ingress_hmac_secret, "POST", path, sender, env_id, ts, raw, self.headers.get("X-AutoOrg-Signature")
+                            parent.ingress_hmac_secret, "POST", request_path, sender, header_corr_id, env_id, ts, raw,
+                            self.headers.get("X-AutoOrg-Signature"), parent.ingress_max_skew_sec,
                         ):
                             self._json(401, {"error": "Invalid webhook signature"})
                             return
@@ -551,7 +584,7 @@ class OrgHttpIngressServer:
                             self._json(400, {"error": "Payload must be a JSON object"})
                             return
 
-                        corr_id = self.headers.get("X-Correlation-Id") or uuid.uuid4().hex[:12]
+                        corr_id = header_corr_id or uuid.uuid4().hex[:12]
                         res = parent.engine.submit_external(corr_id, sender, actor, msg_type, payload, envelope_id=env_id)
                         parent._register_interrupt_if_any(corr_id, res)
                         self._json(202, {"accepted": True, "correlationId": corr_id, "actor": actor, "msgType": msg_type})
