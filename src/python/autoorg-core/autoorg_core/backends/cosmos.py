@@ -4,10 +4,11 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 import json
 import math
+import time
 import uuid
 from typing import Any, Callable
 
-from ..actor_store import ActorStateStore, PersistedActorEntry, _deserialize_entry, serialize_actor_entry
+from ..actor_store import ActorStateStore, LeaseLock, PersistedActorEntry, _deserialize_entry, serialize_actor_entry
 from ..memory_backends import MemoryBackendBase
 from .azure_storage import encode_azure_key
 from ..thread_store import ThreadStore
@@ -152,14 +153,61 @@ class CosmosKvMemoryBackend(MemoryBackendBase):
 
 
 class CosmosActorStateStore(ActorStateStore):
+    is_distributed = True
     capabilities = {**ActorStateStore.capabilities, "durability": "conditional-item",
-                    "turn_coordination": "single-writer"}
+                    "turn_coordination": "lease-lock"}
+    lock_ttl_sec = 30.0
+    lock_wait_sec = 120.0
+
     def __init__(self, cfg: dict[str, Any]) -> None:
         self._container = _cosmos_container(cfg, "autoorg-actors")
 
     def load_all(self) -> list[PersistedActorEntry]:
-        items = list(self._container.query_items(query="SELECT * FROM c", enable_cross_partition_query=True))
+        items = list(self._container.query_items(
+            query="SELECT * FROM c WHERE IS_DEFINED(c.payloadJson)", enable_cross_partition_query=True))
         return [_deserialize_entry(json.loads(i["payloadJson"])) for i in items]
+
+    def acquire_distributed_lock(self, actor_name: str, key: str):
+        from azure.core import MatchConditions
+        from azure.cosmos.exceptions import (
+            CosmosAccessConditionFailedError, CosmosResourceExistsError, CosmosResourceNotFoundError,
+        )
+        lock_id = encode_azure_key(f"\x1flock\x1f{key}")
+        lost = (CosmosAccessConditionFailedError, CosmosResourceExistsError, CosmosResourceNotFoundError)
+
+        def doc(owner: str, expires_at: float) -> dict[str, Any]:
+            return {"id": lock_id, "pk": actor_name, "kind": "actor_lock", "owner": owner, "expiresAtMs": int(expires_at * 1000)}
+
+        def try_acquire(owner: str, expires_at: float) -> Any:
+            try:
+                cur = self._container.read_item(item=lock_id, partition_key=actor_name)
+            except CosmosResourceNotFoundError:
+                cur = None
+            try:
+                if cur is None:
+                    return self._container.create_item(doc(owner, expires_at))["_etag"]
+                if int(cur.get("expiresAtMs") or 0) > int(time.time() * 1000):
+                    return None
+                return self._container.replace_item(item=lock_id, body=doc(owner, expires_at), etag=cur["_etag"],
+                                                    match_condition=MatchConditions.IfNotModified)["_etag"]
+            except lost:
+                return None
+
+        def renew(etag: Any, owner: str, expires_at: float) -> Any:
+            try:
+                return self._container.replace_item(item=lock_id, body=doc(owner, expires_at), etag=etag,
+                                                    match_condition=MatchConditions.IfNotModified)["_etag"]
+            except lost:
+                return None
+
+        def release(etag: Any, owner: str) -> None:
+            try:
+                self._container.delete_item(item=lock_id, partition_key=actor_name, etag=etag,
+                                            match_condition=MatchConditions.IfNotModified)
+            except lost:
+                pass
+
+        return LeaseLock(f"{actor_name}/{key}", try_acquire, renew, release, self.lock_ttl_sec, self.lock_wait_sec)
 
     def load_one(self, actor_name: str, key: str) -> PersistedActorEntry | None:
         from azure.cosmos.exceptions import CosmosResourceNotFoundError

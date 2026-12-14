@@ -533,3 +533,71 @@ def test_cosmos_reminder_doc_ids_are_unambiguous_and_legacy_docs_still_cancel():
     assert legacy in store._container.docs
     store.cancel("Actor", "a__b", "c")
     assert store._container.docs == {}
+
+
+def test_cosmos_actor_lock_is_an_exclusive_expiring_lease():
+    pytest.importorskip("azure.cosmos")
+    import itertools
+    import time as _time
+    from azure.cosmos.exceptions import (
+        CosmosAccessConditionFailedError, CosmosResourceExistsError, CosmosResourceNotFoundError,
+    )
+    from autoorg_core.backends.cosmos import CosmosActorStateStore
+
+    class Container:
+        def __init__(self):
+            self.docs, self.etags, self.guard = {}, itertools.count(), threading.Lock()
+        def _store(self, body):
+            body = {**body, "_etag": str(next(self.etags))}
+            self.docs[body["id"]] = body
+            return dict(body)
+        def read_item(self, item, partition_key):
+            with self.guard:
+                if item not in self.docs:
+                    raise CosmosResourceNotFoundError(message="missing", status_code=404)
+                return dict(self.docs[item])
+        def create_item(self, body):
+            with self.guard:
+                if body["id"] in self.docs:
+                    raise CosmosResourceExistsError(message="exists", status_code=409)
+                return self._store(body)
+        def replace_item(self, item, body, etag, match_condition):
+            with self.guard:
+                if item not in self.docs or self.docs[item]["_etag"] != etag:
+                    raise CosmosAccessConditionFailedError(message="etag", status_code=412)
+                return self._store(body)
+        def delete_item(self, item, partition_key, etag=None, match_condition=None):
+            with self.guard:
+                if item not in self.docs or (etag is not None and self.docs[item]["_etag"] != etag):
+                    raise CosmosAccessConditionFailedError(message="etag", status_code=412)
+                del self.docs[item]
+
+    store = CosmosActorStateStore.__new__(CosmosActorStateStore)
+    store._container = Container()
+    store.lock_ttl_sec, store.lock_wait_sec = 0.3, 0.2
+    order = []
+    with store.acquire_distributed_lock("Actor", "k"):
+        with pytest.raises(TimeoutError):
+            with store.acquire_distributed_lock("Actor", "k"):
+                pass
+        _time.sleep(0.4)  # heartbeat keeps the lease alive past its ttl
+        with pytest.raises(TimeoutError):
+            with store.acquire_distributed_lock("Actor", "k"):
+                pass
+        with store.acquire_distributed_lock("Actor", "other-key"):
+            order.append("independent")
+    with store.acquire_distributed_lock("Actor", "k"):
+        order.append("reacquired")
+    assert order == ["independent", "reacquired"]
+    assert store._container.docs == {}
+
+    stale = CosmosActorStateStore.__new__(CosmosActorStateStore)
+    stale._container = store._container
+    stale.lock_ttl_sec, stale.lock_wait_sec = 0.05, 1.0
+    abandoned = stale.acquire_distributed_lock("Actor", "k")
+    abandoned.__enter__()
+    abandoned._stop.set()  # simulate a crashed holder that stops renewing
+    _time.sleep(0.1)
+    with stale.acquire_distributed_lock("Actor", "k"):
+        order.append("took-over-expired")
+    assert order[-1] == "took-over-expired"

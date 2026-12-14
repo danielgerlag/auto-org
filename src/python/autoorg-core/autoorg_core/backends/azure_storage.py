@@ -5,10 +5,11 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import re
+import time
 import uuid
 from typing import Any, Callable
 
-from ..actor_store import ActorStateStore, PersistedActorEntry, _deserialize_entry, serialize_actor_entry
+from ..actor_store import ActorStateStore, LeaseLock, PersistedActorEntry, _deserialize_entry, serialize_actor_entry
 from ..memory_backends import MemoryBackendBase
 from ..thread_store import ThreadStore
 
@@ -242,8 +243,11 @@ class AzureTableMemoryBackend(MemoryBackendBase):
 
 
 class AzureTableActorStateStore(ActorStateStore):
+    is_distributed = True
     capabilities = {**ActorStateStore.capabilities, "durability": "conditional-entity",
-                    "turn_coordination": "single-writer"}
+                    "turn_coordination": "lease-lock"}
+    lock_ttl_sec = 30.0
+    lock_wait_sec = 120.0
     def __init__(self, connection_string: str, table_name: str = "AutoOrgActors") -> None:
         try:
             from azure.data.tables import TableServiceClient  # type: ignore[import-not-found]
@@ -253,7 +257,48 @@ class AzureTableActorStateStore(ActorStateStore):
         self._table = svc.create_table_if_not_exists(table_name)
 
     def load_all(self) -> list[PersistedActorEntry]:
-        return [_deserialize_entry(json.loads(str(e["PayloadJson"]))) for e in self._table.list_entities()]
+        return [_deserialize_entry(json.loads(str(e["PayloadJson"])))
+                for e in self._table.list_entities() if "PayloadJson" in e]
+
+    def acquire_distributed_lock(self, actor_name: str, key: str):
+        from azure.core import MatchConditions
+        from azure.core.exceptions import ResourceExistsError, ResourceModifiedError, ResourceNotFoundError
+        from azure.data.tables import UpdateMode
+        pk, rk = encode_azure_key(actor_name), encode_azure_key(f"\x1flock\x1f{key}")
+        lost = (ResourceExistsError, ResourceModifiedError, ResourceNotFoundError)
+
+        def entity(owner: str, expires_at: float) -> dict[str, Any]:
+            return {"PartitionKey": pk, "RowKey": rk, "LockOwner": owner, "ExpiresAtMs": str(int(expires_at * 1000))}
+
+        def try_acquire(owner: str, expires_at: float) -> Any:
+            try:
+                cur = self._table.get_entity(pk, rk)
+            except ResourceNotFoundError:
+                cur = None
+            try:
+                if cur is None:
+                    return self._table.create_entity(entity(owner, expires_at))["etag"]
+                if int(cur.get("ExpiresAtMs") or 0) > int(time.time() * 1000):
+                    return None
+                return self._table.update_entity(entity(owner, expires_at), mode=UpdateMode.REPLACE,
+                                                 etag=cur.metadata["etag"], match_condition=MatchConditions.IfNotModified)["etag"]
+            except lost:
+                return None
+
+        def renew(etag: Any, owner: str, expires_at: float) -> Any:
+            try:
+                return self._table.update_entity(entity(owner, expires_at), mode=UpdateMode.REPLACE,
+                                                 etag=etag, match_condition=MatchConditions.IfNotModified)["etag"]
+            except lost:
+                return None
+
+        def release(etag: Any, owner: str) -> None:
+            try:
+                self._table.delete_entity(pk, rk, etag=etag, match_condition=MatchConditions.IfNotModified)
+            except lost:
+                pass
+
+        return LeaseLock(f"{actor_name}/{key}", try_acquire, renew, release, self.lock_ttl_sec, self.lock_wait_sec)
 
     def load_one(self, actor_name: str, key: str) -> PersistedActorEntry | None:
         from azure.core.exceptions import ResourceNotFoundError

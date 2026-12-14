@@ -7,12 +7,15 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import sqlite3
 import struct
 import threading
+import time
 import uuid
+import warnings
 from typing import Any, Callable
 
 from .kernel import ActorInstanceState, OrgEnvelope
@@ -207,6 +210,71 @@ def materialize_batch(
     return batch
 
 
+_log = logging.getLogger(__name__)
+
+
+class LeaseLock(AbstractContextManager[None]):
+    """Renewable lease lock over a conditional-write store (Cosmos `_etag`, Azure Table ETag).
+
+    `try_acquire(owner, expires_at)` returns a version handle or None while another live lease
+    exists; `renew(handle, owner, expires_at)` returns a new handle or None if the lease was lost;
+    `release(handle, owner)` drops it. A heartbeat renews the lease so long turns keep it."""
+
+    def __init__(
+        self,
+        name: str,
+        try_acquire: Callable[[str, float], Any],
+        renew: Callable[[Any, str, float], Any],
+        release: Callable[[Any, str], None],
+        ttl_sec: float = 30.0,
+        wait_sec: float = 120.0,
+    ) -> None:
+        self._name = name
+        self._try_acquire, self._renew, self._release = try_acquire, renew, release
+        self._ttl, self._wait = ttl_sec, wait_sec
+        self._owner = uuid.uuid4().hex
+        self._handle: Any = None
+        self._stop = threading.Event()
+        self._heartbeat: threading.Thread | None = None
+
+    def __enter__(self) -> None:
+        deadline = time.time() + self._wait
+        delay = 0.02
+        while True:
+            self._handle = self._try_acquire(self._owner, time.time() + self._ttl)
+            if self._handle is not None:
+                break
+            if time.time() >= deadline:
+                raise TimeoutError(f"Timed out waiting for distributed actor lock '{self._name}'")
+            time.sleep(delay)
+            delay = min(delay * 2, 0.5)
+        self._heartbeat = threading.Thread(target=self._renew_loop, name="aorg-actor-lease", daemon=True)
+        self._heartbeat.start()
+        return None
+
+    def _renew_loop(self) -> None:
+        while not self._stop.wait(self._ttl / 3):
+            try:
+                handle = self._renew(self._handle, self._owner, time.time() + self._ttl)
+            except Exception:
+                _log.exception("Renewing distributed actor lock '%s' failed", self._name)
+                continue
+            if handle is None:
+                _log.error("Distributed actor lock '%s' was lost before the turn finished", self._name)
+                return
+            self._handle = handle
+
+    def __exit__(self, *exc: Any) -> None:
+        self._stop.set()
+        if self._heartbeat is not None:
+            self._heartbeat.join()
+        try:
+            self._release(self._handle, self._owner)
+        except Exception:
+            _log.exception("Releasing distributed actor lock '%s' failed; it expires after its lease", self._name)
+        return None
+
+
 class ActorStateStore:
     is_distributed = False
     capabilities = {"durability": "backend-defined", "turn_coordination": "single-writer",
@@ -382,5 +450,12 @@ def create_actor_state_store(cfg: dict[str, Any] | None, base_dir: Path) -> Acto
     from .backends import resolve_actor_store
     resolved = resolve_actor_store(backend, cfg, base_dir)
     if resolved is not None:
+        if type(resolved).acquire_distributed_lock is ActorStateStore.acquire_distributed_lock:
+            warnings.warn(
+                f"[actors] backend '{backend}' has no distributed actor lock: running several replicas against it "
+                "can lose concurrent turn updates. Run one replica or route turns with OrgClusterRouter.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
         return resolved
     raise ValueError(f"Unsupported [actors] backend '{backend}'")
