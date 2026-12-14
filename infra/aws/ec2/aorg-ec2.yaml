@@ -1,23 +1,59 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Description: >
-  Single EC2 quick start for aorg-server, Postgres 16, and the tool sink via docker compose.
+  Single EC2 quick start for aorg-server and Postgres 16 via docker compose.
+  OrgSource=url downloads the org. OrgSource=image also starts the tool sink.
   SSM only, no SSH key. Creates billable resources. VPC 10.41.0.0/16.
+  The instance is x86_64. There is no RDS Proxy; Postgres runs in Docker.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label:
+          default: Application
+        Parameters:
+          - ImageUri
+          - OrgSource
+          - OrgSourceUrl
+          - ExampleOrg
+          - OrgKind
+          - OrgBucketName
+          - ModelProvider
+          - ModelId
+          - FoundryEndpoint
+          - AzureTenantId
+          - AzureClientId
+          - AzureClientSecret
+          - ToolSinkImageUri
+      - Label:
+          default: Instance
+        Parameters:
+          - AllowedCidr
+          - InstanceType
+          - ComposeVersion
+          - LatestAmi
+          - ProjectTag
 
 Parameters:
   AllowedCidr:
     Type: String
     AllowedPattern: '^(([0-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])\.){3}([0-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])/([0-9]|[1-2][0-9]|3[0-2])$'
-    Description: IPv4 CIDR allowed to reach port 8080. deploy.sh fills this from checkip.amazonaws.com unless ALLOWED_CIDR is set.
+    Description: >
+      IPv4 CIDR allowed to reach port 8080. Required. admin_api_key does not authenticate
+      POST /v1/ingress. deploy.sh fills this from checkip.amazonaws.com when ALLOWED_CIDR is unset.
   InstanceType:
     Type: String
     Default: t3.small
     Description: x86 instance type. The AMI below is Amazon Linux 2023 x86_64. Graviton was not tested. The checked run used t3.small.
   ImageUri:
     Type: String
-    Description: ECR image URI for aorg-server, including the tag. The reference image contains /app/order-mesh.aorg.
+    Default: ghcr.io/danielgerlag/aorg-server:latest
+    Description: >
+      aorg-server image, including the tag. linux/amd64. The default ghcr.io/danielgerlag/aorg-server:latest
+      was not a public package on 2026-12-13. OrgSource=image expects /app/order-mesh.aorg in the image.
   ToolSinkImageUri:
     Type: String
-    Description: ECR image URI for the tool sink, including the tag.
+    Default: ''
+    Description: Tool sink image. Required when OrgSource=image. Leave empty for the sample org.
   ComposeVersion:
     Type: String
     Default: v2.32.4
@@ -32,6 +68,82 @@ Parameters:
     Default: auto-org
     AllowedPattern: '^[A-Za-z0-9_.:/=+\-@]+$'
     Description: Value of the project tag on stack resources.
+  OrgSource:
+    Type: String
+    Default: url
+    AllowedValues: [url, image]
+    Description: >
+      url downloads OrgSourceUrl and does not start the tool sink. image uses /app/order-mesh.aorg
+      from ImageUri and starts ToolSinkImageUri. deploy.sh passes image.
+  OrgSourceUrl:
+    Type: String
+    Default: https://raw.githubusercontent.com/danielgerlag/auto-org/main/examples/learning-curve/01-hello-actor.aorg
+    Description: >
+      HTTPS or s3:// URL of a .aorg file or a .orgir.json bundle. Used when OrgSource=url.
+      The default is the zero-LLM Level 01 expense checker.
+      Ignored when ExampleOrg is level01 or level03.
+  ExampleOrg:
+    Type: String
+    Default: level01
+    AllowedValues: [level01, level03, url]
+    Description: >
+      level01 is the zero-LLM expense checker. level03 is 03-add-an-agent.aorg, which calls tier("fast-llm").
+      url uses OrgSourceUrl. The CLI passes url.
+  OrgKind:
+    Type: String
+    Default: aorg
+    AllowedValues: [aorg, orgir]
+    Description: aorg compiles the download on boot. orgir loads a sealed bundle with AORG_PROOF_POLICY=dev.
+  OrgBucketName:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$'
+    Description: When OrgSourceUrl is s3://, the instance role may s3:GetObject on this bucket.
+  ModelProvider:
+    Type: String
+    Default: none
+    AllowedValues: [none, bedrock, foundry]
+    Description: >
+      none does not call a model. bedrock attaches bedrock:InvokeModel to the instance role.
+      aorg-server registers the Bedrock driver. Anthropic on Bedrock needs the use-case form.
+      foundry writes the endpoint and Azure service-principal variables into /opt/aorg/.env.
+      The same model id is written for every tier name the shipped examples use.
+      ModelProvider applies when OrgSource=url.
+  ModelId:
+    Type: String
+    Default: ''
+    AllowedPattern: '^[A-Za-z0-9._:/-]*$'
+    Description: Model id. Empty uses us.amazon.nova-lite-v1:0 for bedrock and gpt-5.4-mini for foundry.
+  FoundryEndpoint:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^https://.+'
+    Description: Foundry endpoint. Set this when ModelProvider=foundry.
+  AzureTenantId:
+    Type: String
+    Default: ''
+    AllowedPattern: '^[A-Za-z0-9-]*$'
+    Description: AZURE_TENANT_ID written to /opt/aorg/.env when ModelProvider=foundry.
+  AzureClientId:
+    Type: String
+    Default: ''
+    AllowedPattern: '^[A-Za-z0-9-]*$'
+    Description: AZURE_CLIENT_ID written to /opt/aorg/.env when ModelProvider=foundry.
+  AzureClientSecret:
+    Type: String
+    NoEcho: true
+    Default: ''
+    Description: >
+      AZURE_CLIENT_SECRET. Stored in Secrets Manager as <stack>/azure-client-secret when set.
+      User data only names that secret. The instance reads it at init into /opt/aorg/.env (mode 600).
+
+Conditions:
+  UseBedrock: !Equals [!Ref ModelProvider, bedrock]
+  HasOrgBucket: !Not [!Equals [!Ref OrgBucketName, '']]
+  FoundryProvider: !Equals [!Ref ModelProvider, foundry]
+  InjectAzureSecret: !And
+    - !Condition FoundryProvider
+    - !Not [!Equals [!Ref AzureClientSecret, '']]
 
 Resources:
   Vpc:
@@ -121,6 +233,54 @@ Resources:
               - Effect: Allow
                 Action: cloudformation:DescribeStackResource
                 Resource: !Sub 'arn:aws:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${AWS::StackName}/*'
+        - !If
+          - UseBedrock
+          - PolicyName: bedrock-invoke
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Sid: BedrockConverse
+                  Effect: Allow
+                  Action:
+                    - bedrock:InvokeModel
+                    - bedrock:InvokeModelWithResponseStream
+                  Resource:
+                    - arn:aws:bedrock:*::foundation-model/*
+                    - !Sub 'arn:aws:bedrock:*:${AWS::AccountId}:inference-profile/*'
+                    - !Sub 'arn:aws:bedrock:*:${AWS::AccountId}:application-inference-profile/*'
+          - !Ref AWS::NoValue
+        - !If
+          - HasOrgBucket
+          - PolicyName: read-org-bucket
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Sid: ReadOrgBundle
+                  Effect: Allow
+                  Action: s3:GetObject
+                  Resource: !Sub 'arn:aws:s3:::${OrgBucketName}/*'
+          - !Ref AWS::NoValue
+        - !If
+          - InjectAzureSecret
+          - PolicyName: read-azure-client-secret
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Sid: ReadAzureClientSecret
+                  Effect: Allow
+                  Action: secretsmanager:GetSecretValue
+                  Resource: !Ref AzureClientSecretResource
+          - !Ref AWS::NoValue
+      Tags:
+        - Key: project
+          Value: !Ref ProjectTag
+  AzureClientSecretResource:
+    Type: AWS::SecretsManager::Secret
+    Condition: InjectAzureSecret
+    Properties:
+      Name: !Sub '${AWS::StackName}/azure-client-secret'
+      Description: AZURE_CLIENT_SECRET for the EC2 quick start. Not written into user data.
+      SecretString: !Ref AzureClientSecret
       Tags:
         - Key: project
           Value: !Ref ProjectTag
@@ -221,20 +381,190 @@ Resources:
             01_env:
               cwd: /opt/aorg
               test: test ! -s /opt/aorg/.env
-              command: |
+              command: !Sub |
                 umask 077
                 PGPASS=$(openssl rand -hex 16)
                 ADMIN=$(openssl rand -hex 20)
-                printf 'PG_PASSWORD=%s\nADMIN_API_KEY=%s\n' "$PGPASS" "$ADMIN" > /opt/aorg/.env
+                {
+                  printf 'PG_PASSWORD=%s\n' "$PGPASS"
+                  printf 'ADMIN_API_KEY=%s\n' "$ADMIN"
+                  printf 'FOUNDRY_ENDPOINT=%s\n' '${FoundryEndpoint}'
+                  printf 'AZURE_TENANT_ID=%s\n' '${AzureTenantId}'
+                  printf 'AZURE_CLIENT_ID=%s\n' '${AzureClientId}'
+                  secret="$(aws secretsmanager get-secret-value --secret-id '${AWS::StackName}/azure-client-secret' --query SecretString --output text 2>/dev/null || true)"
+                  if [ -n "$secret" ] && [ "$secret" != "None" ]; then
+                    printf 'AZURE_CLIENT_SECRET=%s\n' "$secret"
+                  fi
+                } > /opt/aorg/.env
                 chmod 600 /opt/aorg/.env
-            02_up:
+            02_org:
               cwd: /opt/aorg
               command: !Sub |
                 set -euo pipefail
-                REG=$(echo "${ImageUri}" | cut -d/ -f1)
-                aws ecr get-login-password --region ${AWS::Region} | docker login --username AWS --password-stdin "$REG"
+                umask 022
+                if [ "${OrgSource}" != "url" ]; then
+                  exit 0
+                fi
+                mkdir -p /opt/aorg/config
+                case '${ExampleOrg}' in
+                  level03) ORG_URL='https://raw.githubusercontent.com/danielgerlag/auto-org/main/examples/learning-curve/03-add-an-agent.aorg' ;;
+                  url) ORG_URL='${OrgSourceUrl}' ;;
+                  *) ORG_URL='https://raw.githubusercontent.com/danielgerlag/auto-org/main/examples/learning-curve/01-hello-actor.aorg' ;;
+                esac
+                if [ '${ExampleOrg}' = "url" ] && [ "${OrgKind}" = "orgir" ]; then
+                  orgfile=/opt/aorg/config/org.orgir.json
+                else
+                  orgfile=/opt/aorg/config/org.aorg
+                fi
+                case "$ORG_URL" in
+                  s3://*) aws s3 cp "$ORG_URL" "$orgfile" ;;
+                  *) curl -fsSL "$ORG_URL" -o "$orgfile" ;;
+                esac
+                test -s "$orgfile"
+                cat > /opt/aorg/config/aorg.toml <<'EOF'
+                [actors]
+                backend = "postgres"
+                connection_string = "Host=postgres;Port=5432;Database=aorg;Username=aorg;Password=${!PG_PASSWORD}"
+
+                [server]
+                admin_api_key = "${!ADMIN_API_KEY}"
+                approval_mode = "deferred"
+                EOF
+                write_tiers() {
+                  local provider="$1" protocol="$2" judge="$3" id="$4" name
+                  for name in fast-llm sales-llm legal-llm default-llm support-llm org-llm chat-llm ops-llm builder-llm reviewer-llm coding-frontier adversarial-alt-family writer-llm director-llm qa-llm triage-llm village-llm standard; do
+                    printf '\n[models.tiers."%s"]\n' "$name"
+                    printf 'provider = "%s"\n' "$provider"
+                    printf 'protocol = "%s"\n' "$protocol"
+                    printf 'deployment = "%s"\n' "$id"
+                  done
+                  printf '\n[judges.decision_tiers."fast-judge"]\n'
+                  printf 'provider = "%s"\n' "$provider"
+                  printf 'mode = "%s"\n' "$judge"
+                  printf 'deployment = "%s"\n' "$id"
+                }
+                if [ "${ModelProvider}" = "bedrock" ]; then
+                  id='${ModelId}'
+                  if [ -z "$id" ]; then id="us.amazon.nova-lite-v1:0"; fi
+                  printf '\n[bedrock]\nregion = "%s"\n' "${AWS::Region}" >> /opt/aorg/config/aorg.toml
+                  write_tiers bedrock converse constrained_token "$id" >> /opt/aorg/config/aorg.toml
+                elif [ "${ModelProvider}" = "foundry" ]; then
+                  id='${ModelId}'
+                  if [ -z "$id" ]; then id="gpt-5.4-mini"; fi
+                  printf '\n[foundry]\nendpoint = "%s"\n' '${!FOUNDRY_ENDPOINT}' >> /opt/aorg/config/aorg.toml
+                  write_tiers foundry chat_completions native_decisions "$id" >> /opt/aorg/config/aorg.toml
+                fi
+                if [ "${OrgKind}" = "orgir" ]; then
+                  cat > /opt/aorg/compose.yaml <<'EOF'
+                services:
+                  postgres:
+                    image: public.ecr.aws/docker/library/postgres:16
+                    environment:
+                      POSTGRES_USER: aorg
+                      POSTGRES_DB: aorg
+                      POSTGRES_PASSWORD: "${!PG_PASSWORD}"
+                    volumes:
+                      - pgdata:/var/lib/postgresql/data
+                    healthcheck:
+                      test: ["CMD-SHELL", "pg_isready -U aorg"]
+                      interval: 5s
+                      retries: 20
+                    restart: unless-stopped
+                  aorg-server:
+                    image: ${ImageUri}
+                    depends_on:
+                      postgres:
+                        condition: service_healthy
+                    environment:
+                      AORG_MODE: appliance
+                      AORG_BUNDLE: /config/org.orgir.json
+                      AORG_BINDINGS: /config/aorg.toml
+                      AORG_PROOF_POLICY: dev
+                      AORG_MOCK_TOOLS: "true"
+                      AORG_APPROVALS: deferred
+                      AORG_UI: "true"
+                      AWS_REGION: "${AWS::Region}"
+                      AWS_DEFAULT_REGION: "${AWS::Region}"
+                      PG_PASSWORD: "${!PG_PASSWORD}"
+                      ADMIN_API_KEY: "${!ADMIN_API_KEY}"
+                      FOUNDRY_ENDPOINT: "${!FOUNDRY_ENDPOINT}"
+                      AZURE_TENANT_ID: "${!AZURE_TENANT_ID}"
+                      AZURE_CLIENT_ID: "${!AZURE_CLIENT_ID}"
+                      AZURE_CLIENT_SECRET: "${!AZURE_CLIENT_SECRET}"
+                    volumes:
+                      - ./config/aorg.toml:/config/aorg.toml:ro
+                      - ./config/org.orgir.json:/config/org.orgir.json:ro
+                    ports:
+                      - "8080:8080"
+                    restart: unless-stopped
+                volumes:
+                  pgdata: {}
+                EOF
+                else
+                  cat > /opt/aorg/compose.yaml <<'EOF'
+                services:
+                  postgres:
+                    image: public.ecr.aws/docker/library/postgres:16
+                    environment:
+                      POSTGRES_USER: aorg
+                      POSTGRES_DB: aorg
+                      POSTGRES_PASSWORD: "${!PG_PASSWORD}"
+                    volumes:
+                      - pgdata:/var/lib/postgresql/data
+                    healthcheck:
+                      test: ["CMD-SHELL", "pg_isready -U aorg"]
+                      interval: 5s
+                      retries: 20
+                    restart: unless-stopped
+                  aorg-server:
+                    image: ${ImageUri}
+                    depends_on:
+                      postgres:
+                        condition: service_healthy
+                    environment:
+                      AORG_MODE: appliance
+                      AORG_SPEC: /config/org.aorg
+                      AORG_BINDINGS: /config/aorg.toml
+                      AORG_MOCK_TOOLS: "true"
+                      AORG_APPROVALS: deferred
+                      AORG_UI: "true"
+                      AWS_REGION: "${AWS::Region}"
+                      AWS_DEFAULT_REGION: "${AWS::Region}"
+                      PG_PASSWORD: "${!PG_PASSWORD}"
+                      ADMIN_API_KEY: "${!ADMIN_API_KEY}"
+                      FOUNDRY_ENDPOINT: "${!FOUNDRY_ENDPOINT}"
+                      AZURE_TENANT_ID: "${!AZURE_TENANT_ID}"
+                      AZURE_CLIENT_ID: "${!AZURE_CLIENT_ID}"
+                      AZURE_CLIENT_SECRET: "${!AZURE_CLIENT_SECRET}"
+                    volumes:
+                      - ./config/aorg.toml:/config/aorg.toml:ro
+                      - ./config/org.aorg:/config/org.aorg:ro
+                    ports:
+                      - "8080:8080"
+                    restart: unless-stopped
+                volumes:
+                  pgdata: {}
+                EOF
+                fi
+                chmod -R a+rX /opt/aorg/config /opt/aorg/compose.yaml
+            03_up:
+              cwd: /opt/aorg
+              command: !Sub |
+                set -euo pipefail
+                login_ecr() {
+                  case "$1" in
+                    *.dkr.ecr.*.amazonaws.com/*)
+                      local reg
+                      reg=$(printf '%s' "$1" | cut -d/ -f1)
+                      aws ecr get-login-password --region ${AWS::Region} | docker login --username AWS --password-stdin "$reg"
+                      ;;
+                  esac
+                }
+                login_ecr '${ImageUri}'
+                login_ecr '${ToolSinkImageUri}'
                 docker compose pull
-                docker compose up -d
+                docker compose up -d --no-recreate
+                docker compose up -d --force-recreate --no-deps aorg-server
     Properties:
       ImageId: !Ref LatestAmi
       InstanceType: !Ref InstanceType
@@ -290,6 +620,9 @@ Resources:
           exit 1
 
 Outputs:
+  AppUrl:
+    Description: Application URL. CloudFormation finishes before user data does. Port 8080 accepts only AllowedCidr.
+    Value: !Join ['', ['http://', !GetAtt Instance.PublicIp, ':8080']]
   InstanceId:
     Description: SSM Run Command and port-forwarding target.
     Value: !Ref Instance

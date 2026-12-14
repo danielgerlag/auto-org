@@ -1,0 +1,513 @@
+using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
+
+namespace AutoOrg.Cli;
+
+public static class AwsDeploy
+{
+    public const string DefaultImage = "ghcr.io/danielgerlag/aorg-server:latest";
+    public const string DefaultStack = "auto-org";
+    public const string DefaultSampleUrl =
+        "https://raw.githubusercontent.com/danielgerlag/auto-org/main/examples/learning-curve/01-hello-actor.aorg";
+    public const string PublishedEcsTemplateUrl =
+        "https://auto-org-templates.s3.us-west-2.amazonaws.com/aws/ecs/latest/aorg-ecs.yaml";
+    public const string PublishedEc2TemplateUrl =
+        "https://auto-org-templates.s3.us-west-2.amazonaws.com/aws/ec2/latest/aorg-ec2.yaml";
+    public const int TemplateBodyLimit = 51200;
+
+    public static readonly string[] SecretSuffixes = ["db", "admin-api-key", "cluster-secret", "azure-client-secret"];
+
+    public const string Usage =
+        """
+        aorg deploy aws [spec.aorg|bundle.orgir.json] [options]
+          Create or update the ECS Fargate stack from infra/aws/ecs/aorg-ecs.yaml and print the app URL.
+
+        aorg deploy aws --destroy [options]
+        aorg undeploy aws [options]
+          Delete that stack and force-delete its Secrets Manager secrets.
+
+        Options:
+          --stack <name>                 Stack name (default auto-org)
+          --region <region>              AWS region. Else AWS_REGION, AWS_DEFAULT_REGION, or the profile region
+          --profile <name>               Shared config profile. Else the standard credential chain
+          --template <path|url>          Template file or URL. Default is the template embedded in this CLI
+          --image <uri>                  aorg-server image (default ghcr.io/danielgerlag/aorg-server:latest)
+          --model-provider <name>        none, bedrock, or foundry (default none)
+          --model-id <id>                Bedrock model id or Foundry deployment
+          --foundry-endpoint <url>       Foundry endpoint. Else FOUNDRY_ENDPOINT
+          --azure-tenant-id <id>         Else AZURE_TENANT_ID
+          --azure-client-id <id>         Else AZURE_CLIENT_ID
+          --azure-client-secret <secret> Else AZURE_CLIENT_SECRET. Printed as ***
+          --bucket <name>                Bucket for the compiled bundle. Default auto-org-deploy-<account>-<region>
+          --allowed-cidr <cidr>          Client IPv4 CIDR for the ALB or EC2 port. Required in the template.
+                                         On create, the default is this machine's public IPv4 /32.
+                                         On update, omit it to keep the previous value.
+          --desired-count <n>            ECS desired count
+          --parameter Key=Value          Extra CloudFormation parameter. Repeatable
+          --tag key=value                Stack tag. Repeatable. Default is project=auto-org
+          --dry-run                      Print parameters and the change set. Does not execute it or upload the bundle
+          --destroy                      Delete the stack
+
+        A .aorg path is verified and uploaded as a .orgir.json bundle. With no path, the stack runs the
+        sample Level 01 expense checker. admin_api_key does not authenticate POST /v1/ingress, so the
+        template requires AllowedCidr and does not default it to 0.0.0.0/0. Credentials are the AWS SDK
+        default chain, not the aws CLI.
+        """;
+
+    public static IReadOnlyList<string> SecretIds(string stack) =>
+        SecretSuffixes.Select(suffix => $"{stack}/{suffix}").ToArray();
+
+    public static string DefaultBucket(string accountId, string region)
+    {
+        var name = $"auto-org-deploy-{accountId}-{region}".ToLowerInvariant();
+        if (name.Length > 63)
+            name = name[..63].TrimEnd('-', '.');
+        return name;
+    }
+
+    public static string OrgObjectKey(string stack, byte[] body)
+    {
+        var hash = Convert.ToHexString(SHA256.HashData(body)).ToLowerInvariant();
+        return $"{stack}/org-{hash}.orgir.json";
+    }
+
+    public static string RegionProfileName(string? profileFlag, string? awsProfile)
+    {
+        if (!string.IsNullOrWhiteSpace(profileFlag))
+            return profileFlag.Trim();
+        if (!string.IsNullOrWhiteSpace(awsProfile))
+            return awsProfile.Trim();
+        return "default";
+    }
+
+    public static string TemplateObjectKey(string stack) => $"{stack}/aorg-ecs.yaml";
+
+    public static string? ResolveRegion(string? flag, string? awsRegion, string? awsDefaultRegion, string? profileRegion)
+    {
+        foreach (var candidate in new[] { flag, awsRegion, awsDefaultRegion, profileRegion })
+        {
+            if (!string.IsNullOrWhiteSpace(candidate))
+                return candidate.Trim();
+        }
+        return null;
+    }
+
+    public static string ReadEmbeddedTemplate()
+    {
+        var asm = typeof(AwsDeploy).Assembly;
+        using var stream = asm.GetManifestResourceStream("aorg-ecs.yaml")
+            ?? throw new InvalidOperationException("Embedded ECS template aorg-ecs.yaml was not found.");
+        using var reader = new StreamReader(stream);
+        return reader.ReadToEnd();
+    }
+
+    public static IReadOnlyList<string> ReadParameterNames(string yaml)
+    {
+        var names = new List<string>();
+        var inParameters = false;
+        foreach (var raw in yaml.Split('\n'))
+        {
+            var line = raw.TrimEnd('\r');
+            if (!inParameters)
+            {
+                if (line == "Parameters:")
+                    inParameters = true;
+                continue;
+            }
+
+            if (line.Length > 0 && line[0] != ' ' && line[0] != '\t' && !line.StartsWith('#'))
+                break;
+
+            if (line.StartsWith("  ", StringComparison.Ordinal)
+                && !line.StartsWith("   ", StringComparison.Ordinal)
+                && !line.TrimStart().StartsWith('#')
+                && line.TrimEnd().EndsWith(':'))
+            {
+                var name = line.Trim();
+                name = name[..^1];
+                if (name.Length > 0 && !name.Contains(' '))
+                    names.Add(name);
+            }
+        }
+        return names;
+    }
+
+    public static bool NeedsTemplateUpload(string templateBody) =>
+        Encoding.UTF8.GetByteCount(templateBody) > TemplateBodyLimit;
+
+    public static bool IsIpv4Cidr(string value)
+    {
+        var slash = value.IndexOf('/');
+        if (slash <= 0 || slash == value.Length - 1)
+            return false;
+        if (!int.TryParse(value[(slash + 1)..], NumberStyles.None, CultureInfo.InvariantCulture, out var prefix)
+            || prefix < 0 || prefix > 32)
+            return false;
+        var ip = value[..slash];
+        if (!System.Net.IPAddress.TryParse(ip, out var address) || address.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork)
+            return false;
+        return address.ToString() == ip;
+    }
+
+    public static string CidrFromCheckIpBody(string body)
+    {
+        var ip = body.Trim();
+        if (!System.Net.IPAddress.TryParse(ip, out var address) || address.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork)
+            throw new InvalidOperationException($"checkip.amazonaws.com returned '{ip}', expected an IPv4 address.");
+        return address + "/32";
+    }
+
+    public static string PublicObjectUrl(string bucket, string region, string key)
+    {
+        var host = string.Equals(region, "us-east-1", StringComparison.OrdinalIgnoreCase)
+            ? $"{bucket}.s3.amazonaws.com"
+            : $"{bucket}.s3.{region}.amazonaws.com";
+        return $"https://{host}/{key}";
+    }
+
+    public static AwsDeployParseResult Parse(IReadOnlyList<string> args, bool forceDestroy)
+    {
+        if (args.Count == 0 || args[0] is "-h" or "--help" or "help")
+            return new AwsDeployParseResult.Help();
+        if (!args[0].Equals("aws", StringComparison.OrdinalIgnoreCase))
+            return new AwsDeployParseResult.Error("The only deploy target is aws. Run `aorg deploy aws --help`.");
+
+        var destroy = forceDestroy;
+        var dryRun = false;
+        var stack = DefaultStack;
+        string? region = null;
+        string? profile = null;
+        string? template = null;
+        string? image = null;
+        var modelProvider = "none";
+        string? modelId = null;
+        string? foundryEndpoint = null;
+        string? azureTenantId = null;
+        string? azureClientId = null;
+        string? azureClientSecret = null;
+        string? bucket = null;
+        string? allowedCidr = null;
+        int? desiredCount = null;
+        string? orgPath = null;
+        var extra = new Dictionary<string, string>(StringComparer.Ordinal);
+        var tags = new Dictionary<string, string>(StringComparer.Ordinal) { ["project"] = "auto-org" };
+
+        try
+        {
+            for (var i = 1; i < args.Count; i++)
+            {
+                var arg = args[i];
+                string Next(string flag)
+                {
+                    if (i + 1 >= args.Count)
+                        throw new ArgumentException($"Missing value for {flag}.");
+                    return args[++i];
+                }
+
+                switch (arg)
+                {
+                    case "--destroy":
+                        destroy = true;
+                        break;
+                    case "--dry-run":
+                        dryRun = true;
+                        break;
+                    case "--stack":
+                        stack = Next(arg);
+                        break;
+                    case "--region":
+                        region = Next(arg);
+                        break;
+                    case "--profile":
+                        profile = Next(arg);
+                        break;
+                    case "--template":
+                        template = Next(arg);
+                        break;
+                    case "--image":
+                        image = Next(arg);
+                        break;
+                    case "--model-provider":
+                        modelProvider = Next(arg).ToLowerInvariant();
+                        break;
+                    case "--model-id":
+                        modelId = Next(arg);
+                        break;
+                    case "--foundry-endpoint":
+                        foundryEndpoint = Next(arg);
+                        break;
+                    case "--azure-tenant-id":
+                        azureTenantId = Next(arg);
+                        break;
+                    case "--azure-client-id":
+                        azureClientId = Next(arg);
+                        break;
+                    case "--azure-client-secret":
+                        azureClientSecret = Next(arg);
+                        break;
+                    case "--bucket":
+                        bucket = Next(arg);
+                        break;
+                    case "--allowed-cidr":
+                        allowedCidr = Next(arg);
+                        break;
+                    case "--desired-count":
+                        var rawCount = Next(arg);
+                        if (!int.TryParse(rawCount, NumberStyles.None, CultureInfo.InvariantCulture, out var count) || count < 1)
+                            return new AwsDeployParseResult.Error($"--desired-count must be a positive integer, got '{rawCount}'.");
+                        desiredCount = count;
+                        break;
+                    case "--parameter":
+                        var pair = Next(arg);
+                        var eq = pair.IndexOf('=');
+                        if (eq <= 0)
+                            return new AwsDeployParseResult.Error($"--parameter expects Key=Value, got '{pair}'.");
+                        extra[pair[..eq]] = pair[(eq + 1)..];
+                        break;
+                    case "--tag":
+                        var tag = Next(arg);
+                        var tagEq = tag.IndexOf('=');
+                        if (tagEq <= 0)
+                            return new AwsDeployParseResult.Error($"--tag expects key=value, got '{tag}'.");
+                        tags[tag[..tagEq]] = tag[(tagEq + 1)..];
+                        break;
+                    case "-h":
+                    case "--help":
+                        return new AwsDeployParseResult.Help();
+                    default:
+                        if (arg.StartsWith('-'))
+                            return new AwsDeployParseResult.Error($"Unknown option '{arg}'. Run `aorg deploy aws --help`.");
+                        if (orgPath is not null)
+                            return new AwsDeployParseResult.Error("Pass one spec or bundle path.");
+                        orgPath = arg;
+                        break;
+                }
+            }
+        }
+        catch (ArgumentException ex)
+        {
+            return new AwsDeployParseResult.Error(ex.Message);
+        }
+
+        if (modelProvider is not ("none" or "bedrock" or "foundry"))
+            return new AwsDeployParseResult.Error("--model-provider must be none, bedrock, or foundry.");
+        if (string.IsNullOrWhiteSpace(stack) || stack.Length > 128
+            || !char.IsLetter(stack[0])
+            || stack.Any(ch => !char.IsLetterOrDigit(ch) && ch != '-'))
+            return new AwsDeployParseResult.Error($"Stack name '{stack}' must start with a letter and contain only letters, digits, and hyphens.");
+        if (destroy && orgPath is not null)
+            return new AwsDeployParseResult.Error("Destroy does not take a spec or bundle path.");
+        if (orgPath is not null
+            && !orgPath.EndsWith(".aorg", StringComparison.OrdinalIgnoreCase)
+            && !orgPath.EndsWith(".orgir.json", StringComparison.OrdinalIgnoreCase))
+            return new AwsDeployParseResult.Error("The org path must be a .aorg file or a .orgir.json bundle.");
+        if (allowedCidr is not null && !IsIpv4Cidr(allowedCidr))
+            return new AwsDeployParseResult.Error($"--allowed-cidr must be an IPv4 CIDR, got '{allowedCidr}'.");
+
+        return new AwsDeployParseResult.Ok(new AwsDeployOptions(
+            Destroy: destroy,
+            DryRun: dryRun,
+            StackName: stack,
+            Region: region,
+            Profile: profile,
+            Template: template,
+            Image: image,
+            ModelProvider: modelProvider,
+            ModelId: modelId,
+            FoundryEndpoint: foundryEndpoint,
+            AzureTenantId: azureTenantId,
+            AzureClientId: azureClientId,
+            AzureClientSecret: azureClientSecret,
+            Bucket: bucket,
+            AllowedCidr: allowedCidr,
+            DesiredCount: desiredCount,
+            OrgPath: orgPath,
+            ExtraParameters: extra,
+            Tags: tags.Select(kv => new AwsTag(kv.Key, kv.Value)).ToArray()));
+    }
+}
+
+public abstract record AwsDeployParseResult
+{
+    public sealed record Ok(AwsDeployOptions Options) : AwsDeployParseResult;
+    public sealed record Help : AwsDeployParseResult;
+    public sealed record Error(string Message) : AwsDeployParseResult;
+}
+
+public sealed record AwsDeployOptions(
+    bool Destroy,
+    bool DryRun,
+    string StackName,
+    string? Region,
+    string? Profile,
+    string? Template,
+    string? Image,
+    string ModelProvider,
+    string? ModelId,
+    string? FoundryEndpoint,
+    string? AzureTenantId,
+    string? AzureClientId,
+    string? AzureClientSecret,
+    string? Bucket,
+    string? AllowedCidr,
+    int? DesiredCount,
+    string? OrgPath,
+    IReadOnlyDictionary<string, string> ExtraParameters,
+    IReadOnlyList<AwsTag> Tags);
+
+public sealed record AwsTag(string Key, string Value);
+
+public sealed record AwsParameter(string Key, string? Value, bool UsePreviousValue);
+
+public sealed record AwsChange(string Action, string ResourceType, string LogicalId);
+
+public sealed record AwsDeployPlan(
+    string StackName,
+    string Region,
+    string? Profile,
+    string TemplateLabel,
+    string? TemplateUrl,
+    string? TemplateBody,
+    IReadOnlyList<AwsParameter> Parameters)
+{
+    public bool StackExists { get; init; }
+}
+
+public static class AwsDeployPlanner
+{
+    private static readonly string[] ManagedKeys =
+    [
+        "ImageUri",
+        "OrgSource",
+        "OrgSourceUrl",
+        "OrgKind",
+        "OrgBucketName",
+        "ModelProvider",
+        "ModelId",
+        "FoundryEndpoint",
+        "AzureTenantId",
+        "AzureClientId",
+        "AzureClientSecret",
+        "DesiredCount",
+        "AllowedCidr",
+        "ExampleOrg"
+    ];
+
+    public static AwsDeployPlan Build(
+        AwsDeployOptions options,
+        string region,
+        string templateYaml,
+        string templateLabel,
+        bool stackExists,
+        string? orgUrl,
+        string? orgBucket,
+        string? templateUrl,
+        string? templateBody)
+    {
+        var names = AwsDeploy.ReadParameterNames(templateYaml);
+        if (names.Count == 0)
+            throw new InvalidOperationException("The template has no Parameters section.");
+
+        var values = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["ImageUri"] = options.Image ?? AwsDeploy.DefaultImage,
+            ["OrgSource"] = "url",
+            ["OrgSourceUrl"] = orgUrl ?? AwsDeploy.DefaultSampleUrl,
+            ["OrgKind"] = orgUrl is null ? "aorg" : "orgir",
+            ["OrgBucketName"] = orgBucket ?? "",
+            ["ExampleOrg"] = "url",
+            ["ModelProvider"] = options.ModelProvider,
+            ["ModelId"] = options.ModelId ?? "",
+            ["FoundryEndpoint"] = options.FoundryEndpoint ?? "",
+            ["AzureTenantId"] = options.AzureTenantId ?? "",
+            ["AzureClientId"] = options.AzureClientId ?? "",
+            ["AzureClientSecret"] = options.AzureClientSecret ?? ""
+        };
+        if (options.DesiredCount is int count)
+            values["DesiredCount"] = count.ToString(CultureInfo.InvariantCulture);
+        if (!string.IsNullOrWhiteSpace(options.AllowedCidr))
+            values["AllowedCidr"] = options.AllowedCidr;
+        else if (!stackExists)
+            throw new InvalidOperationException("AllowedCidr is required when creating a stack.");
+
+        foreach (var (key, value) in options.ExtraParameters)
+        {
+            if (!names.Contains(key, StringComparer.Ordinal))
+                throw new InvalidOperationException($"Template has no parameter '{key}'.");
+            values[key] = value;
+        }
+
+        var parameters = new List<AwsParameter>();
+        foreach (var name in names)
+        {
+            if (values.TryGetValue(name, out var value))
+                parameters.Add(new AwsParameter(name, value, UsePreviousValue: false));
+            else if (stackExists)
+                parameters.Add(new AwsParameter(name, null, UsePreviousValue: true));
+        }
+
+        foreach (var key in values.Keys)
+        {
+            if (!names.Contains(key, StringComparer.Ordinal) && ManagedKeys.Contains(key, StringComparer.Ordinal))
+                throw new InvalidOperationException($"Embedded template is missing parameter '{key}'.");
+        }
+
+        return new AwsDeployPlan(
+            options.StackName,
+            region,
+            options.Profile,
+            templateLabel,
+            templateUrl,
+            templateBody,
+            parameters)
+        {
+            StackExists = stackExists
+        };
+    }
+
+    public static string Format(AwsDeployPlan plan)
+    {
+        var sb = new StringBuilder();
+        sb.Append("stack: ").AppendLine(plan.StackName);
+        sb.Append("region: ").AppendLine(plan.Region);
+        sb.Append("profile: ").AppendLine(string.IsNullOrWhiteSpace(plan.Profile) ? "(default credential chain)" : plan.Profile);
+        sb.Append("template: ").AppendLine(plan.TemplateLabel);
+        sb.AppendLine("parameters:");
+        foreach (var parameter in plan.Parameters)
+        {
+            sb.Append("  ").Append(parameter.Key).Append('=');
+            if (parameter.UsePreviousValue)
+                sb.AppendLine("(previous value)");
+            else
+                sb.AppendLine(Redact(parameter.Key, parameter.Value));
+        }
+        return sb.ToString();
+    }
+
+    public static string FormatChanges(IReadOnlyList<AwsChange> changes, string? note)
+    {
+        var sb = new StringBuilder();
+        sb.AppendLine("changeset:");
+        if (!string.IsNullOrWhiteSpace(note))
+            sb.Append("  ").AppendLine(note);
+        if (changes.Count == 0 && string.IsNullOrWhiteSpace(note))
+            sb.AppendLine("  (empty)");
+        foreach (var change in changes)
+            sb.Append("  ").Append(change.Action).Append(' ').Append(change.ResourceType).Append(' ').AppendLine(change.LogicalId);
+        return sb.ToString();
+    }
+
+    public static string Redact(string key, string? value)
+    {
+        if (IsSecretParameter(key))
+            return "***";
+        return value ?? "";
+    }
+
+    public static bool IsSecretParameter(string key) =>
+        key.Contains("secret", StringComparison.OrdinalIgnoreCase)
+        || key.Contains("password", StringComparison.OrdinalIgnoreCase)
+        || key.Contains("apikey", StringComparison.OrdinalIgnoreCase)
+        || key.Contains("api-key", StringComparison.OrdinalIgnoreCase);
+}

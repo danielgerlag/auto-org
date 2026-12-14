@@ -12,4 +12,7 @@ source "$SCRIPT_DIR/../lib.sh"
 STACK="${STACK:-aorg-ec2}"
 aws_cli cloudformation delete-stack --stack-name "$STACK"
 aws_cli cloudformation wait stack-delete-complete --stack-name "$STACK"
+aws_cli secretsmanager delete-secret \
+  --secret-id "${STACK}/azure-client-secret" \
+  --force-delete-without-recovery >/dev/null 2>&1 || true
 echo "Stack ${STACK} deleted. ECR repositories were not part of the stack and were left in place."

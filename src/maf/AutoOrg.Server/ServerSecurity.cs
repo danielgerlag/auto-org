@@ -23,6 +23,7 @@ public sealed class ServerSecurityPolicy
     private readonly IReadOnlyDictionary<string, IReadOnlyList<string>>? _rolePrincipals;
 
     public bool JwtEnabled => _jwtEnabled;
+    public bool HasAdminApiKey => _adminApiKey is not null;
     public bool ReadAuthRequired => !string.IsNullOrWhiteSpace(_adminApiKey) || _jwtEnabled;
     public bool IngressAuthRequired => !string.IsNullOrWhiteSpace(_ingressSecret);
 
@@ -213,8 +214,83 @@ public sealed class ServerSecurityPolicy
                 var token = auth["Bearer ".Length..].Trim();
                 if (FixedTimeEquals(token, _adminApiKey)) return true;
             }
+
+            if (ctx.Request.Cookies.TryGetValue(SessionCookieName, out var cookie) && SessionCookieAuthorizes(cookie))
+                return true;
         }
         return false;
+    }
+
+    public const string SessionCookieName = "aorg_admin_session";
+
+    public string? CreateSessionCookie(string? presented)
+    {
+        if (_adminApiKey is null || !FixedTimeEquals(presented, _adminApiKey))
+            return null;
+        var exp = DateTimeOffset.UtcNow.AddHours(12).ToUnixTimeSeconds();
+        return $"{exp}.{SessionMac(exp)}";
+    }
+
+    public bool SessionCookieAuthorizes(string? raw)
+    {
+        if (_adminApiKey is null || string.IsNullOrWhiteSpace(raw))
+            return false;
+        var dot = raw.LastIndexOf('.');
+        if (dot <= 0)
+            return false;
+        if (!long.TryParse(raw[..dot], System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var exp))
+            return false;
+        if (exp < DateTimeOffset.UtcNow.ToUnixTimeSeconds())
+            return false;
+        return FixedTimeEquals(raw[(dot + 1)..], SessionMac(exp));
+    }
+
+    public void MapUiLogin(WebApplication app)
+    {
+        if (_adminApiKey is null)
+            return;
+        app.MapGet("/ui/login", (HttpContext ctx) =>
+            AuthorizeRead(ctx)
+                ? Results.Redirect("/ui")
+                : Results.Content(LoginPage(null), "text/html; charset=utf-8"));
+        app.MapPost("/ui/login", async (HttpContext ctx) =>
+        {
+            var form = await ctx.Request.ReadFormAsync().ConfigureAwait(false);
+            var cookie = CreateSessionCookie(form["key"].ToString());
+            if (cookie is null)
+                return Results.Content(LoginPage("That key was not accepted."), "text/html; charset=utf-8");
+            ctx.Response.Cookies.Append(SessionCookieName, cookie, new CookieOptions
+            {
+                HttpOnly = true,
+                SameSite = SameSiteMode.Lax,
+                Path = "/",
+                MaxAge = TimeSpan.FromHours(12),
+                IsEssential = true
+            });
+            return Results.Redirect("/ui");
+        });
+    }
+
+    private static string LoginPage(string? error) => $$"""
+        <!DOCTYPE html>
+        <html lang="en">
+        <head><meta charset="utf-8"><title>auto-org</title></head>
+        <body>
+        <h1>auto-org</h1>
+        <p>The visualizer needs the admin API key. On AWS it is the Secrets Manager secret <code>&lt;stack&gt;/admin-api-key</code>.</p>
+        {{(error is null ? "" : "<p>" + System.Net.WebUtility.HtmlEncode(error) + "</p>")}}
+        <form method="post" action="/ui/login">
+          <label>Admin API key <input type="password" name="key" autocomplete="current-password" required></label>
+          <button type="submit">Open UI</button>
+        </form>
+        </body>
+        </html>
+        """;
+
+    private string SessionMac(long exp)
+    {
+        using var hmac = new HMACSHA256(Encoding.UTF8.GetBytes(_adminApiKey!));
+        return Convert.ToHexString(hmac.ComputeHash(Encoding.UTF8.GetBytes($"aorg-ui|{exp}")));
     }
 
     public bool VerifyRawWrite(HttpContext ctx, string rawBody)

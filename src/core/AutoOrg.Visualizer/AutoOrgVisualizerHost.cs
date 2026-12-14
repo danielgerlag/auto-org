@@ -32,6 +32,7 @@ public sealed record VisualizerOptions(
     Func<HttpContext, string, bool>? AuthorizeWrite = null,
     SignedApprovalVerifier? ApprovalVerifier = null,
     Func<HttpContext, bool>? AuthorizeRead = null,
+    string? LoginPath = null,
     TimeSpan? SseHeartbeatInterval = null);
 
 public static class AutoOrgVisualizerHost
@@ -75,9 +76,16 @@ public static class AutoOrgVisualizerHost
         var defaultEntry = ResolveDefaultEntry(options.Spec, options.PresetScenarios);
 
         app.MapGet(uiPath, (HttpContext ctx) =>
-            options.AuthorizeRead is not null && !options.AuthorizeRead(ctx)
-                ? Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401)
-                : Results.Content(uiHtml, "text/html; charset=utf-8"));
+        {
+            if (options.AuthorizeRead is not null && !options.AuthorizeRead(ctx))
+            {
+                if (options.LoginPath is not null
+                    && ctx.Request.Headers.Accept.ToString().Contains("text/html", StringComparison.OrdinalIgnoreCase))
+                    return Results.Redirect(options.LoginPath);
+                return Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401);
+            }
+            return Results.Content(uiHtml, "text/html; charset=utf-8");
+        });
 
         app.MapGet("/api/bootstrap", (HttpContext ctx) =>
         {

@@ -178,6 +178,22 @@ Start here, or browse the full [6-level learning curve and 12 dual-runtime apps]
 
 ---
 
+## Deploy on AWS
+
+The CloudFormation console can create the ECS stack (Fargate, an ALB, and RDS PostgreSQL 16) or the single-EC2 quick start. Parameters, the sample org, and `aorg deploy aws` are in [Deploying to AWS](./docs/deploy-aws.md).
+
+**ECS Fargate + ALB + RDS**
+
+[![Launch Stack](https://s3.amazonaws.com/cloudformation-examples/cloudformation-launch-stack.png)](https://console.aws.amazon.com/cloudformation/home?region=us-west-2#/stacks/quickcreate?templateURL=https%3A%2F%2Fauto-org-templates.s3.us-west-2.amazonaws.com%2Faws%2Fecs%2Flatest%2Faorg-ecs.yaml&stackName=auto-org)
+
+**EC2 quick start**
+
+[![Launch Stack](https://s3.amazonaws.com/cloudformation-examples/cloudformation-launch-stack.png)](https://console.aws.amazon.com/cloudformation/home?region=us-west-2#/stacks/quickcreate?templateURL=https%3A%2F%2Fauto-org-templates.s3.us-west-2.amazonaws.com%2Faws%2Fec2%2Flatest%2Faorg-ec2.yaml&stackName=auto-org-ec2)
+
+```bash
+aorg deploy aws --region us-west-2 --dry-run
+```
+
 ## Documentation and development
 
 - **Docs site:** [danielgerlag.github.io/auto-org](https://danielgerlag.github.io/auto-org/) (local preview: `cd docs && npm install && npm run docs:dev`)
