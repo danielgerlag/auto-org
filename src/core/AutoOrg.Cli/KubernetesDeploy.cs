@@ -491,15 +491,17 @@ public static class KubernetesDeployPlanner
     public static bool IsSecretKey(string key)
     {
         var lower = key.ToLowerInvariant();
+        if (lower.StartsWith("secrets.env.", StringComparison.Ordinal))
+            return true;
         var leaf = lower[(lower.LastIndexOf('.') + 1)..];
-        if (leaf is "existingsecret" or "secretname" || leaf.EndsWith("key", StringComparison.Ordinal) && leaf != "apikey" && leaf != "adminapikey")
+        if (leaf is "secretname" or "adminapikeykey" or "clustersecretkey" || leaf.StartsWith("existingsecret", StringComparison.Ordinal))
             return false;
         return leaf.Contains("secret", StringComparison.Ordinal)
             || leaf.Contains("password", StringComparison.Ordinal)
             || leaf.Contains("connectionstring", StringComparison.Ordinal)
             || leaf.Contains("apikey", StringComparison.Ordinal)
-            || leaf.Contains("token", StringComparison.Ordinal)
-            || lower.StartsWith("secrets.env.", StringComparison.Ordinal);
+            || leaf.Contains("api_key", StringComparison.Ordinal)
+            || leaf.Contains("token", StringComparison.Ordinal);
     }
 
     public static string RedactSet(string pair)
