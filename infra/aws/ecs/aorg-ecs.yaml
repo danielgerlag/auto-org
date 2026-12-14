@@ -15,6 +15,8 @@ Metadata:
           default: Application
         Parameters:
           - ImageUri
+          - ServerMode
+          - BootstrapImageUri
           - OrgSource
           - OrgSourceUrl
           - ExampleOrg
@@ -40,7 +42,7 @@ Metadata:
           - CpuArchitecture
           - ClusterMode
           - EnableAdminPort
-          - PrivateTasksWithNat
+          - TaskNetwork
           - DbInstanceClass
           - DbName
           - DbMasterUsername
@@ -108,11 +110,28 @@ Parameters:
     Default: 'false'
     AllowedValues: ['true', 'false']
     Description: Set AORG_ADMIN_PORT=8081. The ALB stays on 8080; state, UI, and /api/stream move to 8081 inside the VPC.
-  PrivateTasksWithNat:
+  TaskNetwork:
     Type: String
-    Default: 'false'
-    AllowedValues: ['true', 'false']
-    Description: Place tasks in the private subnets and add one NAT Gateway. Set at create time; changing it later replaces the named ECS service and fails.
+    Default: public
+    AllowedValues: [public, nat, endpoints]
+    Description: >
+      public runs tasks in the public subnets with public IPs. nat runs them in the private subnets
+      behind one NAT Gateway. endpoints runs them in the private subnets with VPC endpoints and no
+      internet path: ImageUri and BootstrapImageUri must be in ECR and OrgSourceUrl must be s3://.
+      Can be changed on an existing stack.
+  ServerMode:
+    Type: String
+    Default: appliance
+    AllowedValues: [appliance, api]
+    Description: >
+      appliance runs one org from OrgSource. api runs the multi-org control plane with the org
+      registry in the stack's PostgreSQL database; deploy orgs with POST /v1/orgs/{orgId}/deploy.
+  BootstrapImageUri:
+    Type: String
+    Default: public.ecr.aws/amazonlinux/amazonlinux:2023
+    Description: >
+      Image of the container that fetches the org and writes the bindings. It needs bash and curl.
+      With TaskNetwork=endpoints, use an ECR copy or an ECR pull-through cache of this image.
   DbInstanceClass:
     Type: String
     Default: db.t4g.micro
@@ -242,14 +261,15 @@ Parameters:
 Conditions:
   AdminPort: !Equals [!Ref EnableAdminPort, 'true']
   HasCert: !Not [!Equals [!Ref CertificateArn, '']]
-  UseNat: !Equals [!Ref PrivateTasksWithNat, 'true']
-  NoNat: !Not [!Condition UseNat]
+  UseNat: !Equals [!Ref TaskNetwork, nat]
+  UseEndpoints: !Equals [!Ref TaskNetwork, endpoints]
+  PrivateTasks: !Or [!Condition UseNat, !Condition UseEndpoints]
+  ApiMode: !Equals [!Ref ServerMode, api]
   HasSink: !Not [!Equals [!Ref ToolSinkImageUri, '']]
-  SinkPublic: !And [!Condition HasSink, !Condition NoNat]
-  SinkPrivate: !And [!Condition HasSink, !Condition UseNat]
   UseBedrock: !Or
     - !Equals [!Ref EnableBedrock, 'true']
     - !Equals [!Ref ModelProvider, bedrock]
+  EndpointsBedrock: !And [!Condition UseEndpoints, !Condition UseBedrock]
   ProtectDb: !Equals [!Ref DbDeletionProtection, 'true']
   UseImageOrg: !Equals [!Ref OrgSource, image]
   UseLaunchOrg: !Not [!Condition UseImageOrg]
@@ -400,6 +420,89 @@ Resources:
       RouteTableId: !Ref PrivateRt
       DestinationCidrBlock: 0.0.0.0/0
       NatGatewayId: !Ref Nat
+  EndpointSg:
+    Type: AWS::EC2::SecurityGroup
+    Condition: UseEndpoints
+    Properties:
+      GroupDescription: aorg VPC interface endpoints. 443 from the tasks.
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          SourceSecurityGroupId: !Ref TaskSg
+      Tags:
+        - Key: project
+          Value: !Ref ProjectTag
+  VpceS3:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: UseEndpoints
+    Properties:
+      VpcEndpointType: Gateway
+      VpcId: !Ref Vpc
+      ServiceName: !Sub 'com.amazonaws.${AWS::Region}.s3'
+      RouteTableIds: [!Ref PrivateRt]
+  VpceEcrApi:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: UseEndpoints
+    Properties:
+      VpcEndpointType: Interface
+      VpcId: !Ref Vpc
+      ServiceName: !Sub 'com.amazonaws.${AWS::Region}.ecr.api'
+      PrivateDnsEnabled: true
+      SubnetIds: [!Ref PrivateA, !Ref PrivateB]
+      SecurityGroupIds: [!Ref EndpointSg]
+  VpceEcrDkr:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: UseEndpoints
+    Properties:
+      VpcEndpointType: Interface
+      VpcId: !Ref Vpc
+      ServiceName: !Sub 'com.amazonaws.${AWS::Region}.ecr.dkr'
+      PrivateDnsEnabled: true
+      SubnetIds: [!Ref PrivateA, !Ref PrivateB]
+      SecurityGroupIds: [!Ref EndpointSg]
+  VpceLogs:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: UseEndpoints
+    Properties:
+      VpcEndpointType: Interface
+      VpcId: !Ref Vpc
+      ServiceName: !Sub 'com.amazonaws.${AWS::Region}.logs'
+      PrivateDnsEnabled: true
+      SubnetIds: [!Ref PrivateA, !Ref PrivateB]
+      SecurityGroupIds: [!Ref EndpointSg]
+  VpceSecrets:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: UseEndpoints
+    Properties:
+      VpcEndpointType: Interface
+      VpcId: !Ref Vpc
+      ServiceName: !Sub 'com.amazonaws.${AWS::Region}.secretsmanager'
+      PrivateDnsEnabled: true
+      SubnetIds: [!Ref PrivateA, !Ref PrivateB]
+      SecurityGroupIds: [!Ref EndpointSg]
+  VpceBedrock:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: EndpointsBedrock
+    Properties:
+      VpcEndpointType: Interface
+      VpcId: !Ref Vpc
+      ServiceName: !Sub 'com.amazonaws.${AWS::Region}.bedrock-runtime'
+      PrivateDnsEnabled: true
+      SubnetIds: [!Ref PrivateA, !Ref PrivateB]
+      SecurityGroupIds: [!Ref EndpointSg]
+  # Orders the services after the private network path for the selected TaskNetwork.
+  NetworkReady:
+    Type: AWS::CloudFormation::WaitConditionHandle
+    Metadata:
+      NatRoute: !If [UseNat, !Ref PrivateDefault, none]
+      S3Endpoint: !If [UseEndpoints, !Ref VpceS3, none]
+      EcrApi: !If [UseEndpoints, !Ref VpceEcrApi, none]
+      EcrDkr: !If [UseEndpoints, !Ref VpceEcrDkr, none]
+      Logs: !If [UseEndpoints, !Ref VpceLogs, none]
+      Secrets: !If [UseEndpoints, !Ref VpceSecrets, none]
+      Bedrock: !If [EndpointsBedrock, !Ref VpceBedrock, none]
   AlbSg:
     Type: AWS::EC2::SecurityGroup
     Properties:
@@ -750,10 +853,12 @@ Resources:
       Tags:
         - Key: project
           Value: !Ref ProjectTag
-  SinkServicePublic:
+  SinkService:
     Type: AWS::ECS::Service
-    Condition: SinkPublic
-    DependsOn: PublicDefault
+    Condition: HasSink
+    DependsOn:
+      - PublicDefault
+      - NetworkReady
     Properties:
       Cluster: !Ref Cluster
       LaunchType: FARGATE
@@ -769,39 +874,11 @@ Resources:
           Rollback: true
       NetworkConfiguration:
         AwsvpcConfiguration:
-          AssignPublicIp: ENABLED
-          Subnets:
-            - !Ref PublicA
-            - !Ref PublicB
-          SecurityGroups:
-            - !Ref TaskSg
-      PropagateTags: SERVICE
-      Tags:
-        - Key: project
-          Value: !Ref ProjectTag
-  SinkServicePrivate:
-    Type: AWS::ECS::Service
-    Condition: SinkPrivate
-    DependsOn: PrivateDefault
-    Properties:
-      Cluster: !Ref Cluster
-      LaunchType: FARGATE
-      DesiredCount: 1
-      TaskDefinition: !Ref SinkTask
-      ServiceRegistries:
-        - RegistryArn: !GetAtt SinkDiscovery.Arn
-      DeploymentConfiguration:
-        MinimumHealthyPercent: 100
-        MaximumPercent: 200
-        DeploymentCircuitBreaker:
-          Enable: true
-          Rollback: true
-      NetworkConfiguration:
-        AwsvpcConfiguration:
-          AssignPublicIp: DISABLED
-          Subnets:
-            - !Ref PrivateA
-            - !Ref PrivateB
+          AssignPublicIp: !If [PrivateTasks, DISABLED, ENABLED]
+          Subnets: !If
+            - PrivateTasks
+            - [!Ref PrivateA, !Ref PrivateB]
+            - [!Ref PublicA, !Ref PublicB]
           SecurityGroups:
             - !Ref TaskSg
       PropagateTags: SERVICE
@@ -893,7 +970,7 @@ Resources:
         - Name: config
       ContainerDefinitions:
         - Name: bootstrap
-          Image: public.ecr.aws/amazonlinux/amazonlinux:2023
+          Image: !Ref BootstrapImageUri
           Essential: false
           EntryPoint:
             - /bin/bash
@@ -924,21 +1001,35 @@ Resources:
                   echo "OrgSourceUrl is empty." >&2
                   exit 1
                 fi
+                if ! command -v curl >/dev/null 2>&1; then
+                  echo "BootstrapImageUri needs curl." >&2
+                  exit 1
+                fi
+                if [ "$SERVER_MODE" = "api" ]; then
+                  echo "ServerMode=api: no org to fetch."
+                else
                 case "$ORG_SOURCE_URL" in
                   s3://*)
-                    if ! command -v aws >/dev/null 2>&1; then
-                      dnf install -y awscli
+                    # SigV4 with the task role. No AWS CLI, no package install, no internet path.
+                    if [ -z "${!AWS_CONTAINER_CREDENTIALS_RELATIVE_URI:-}" ]; then
+                      echo "s3:// needs a task role. Set OrgBucketName." >&2
+                      exit 1
                     fi
-                    aws s3 cp "$ORG_SOURCE_URL" "$dest"
+                    rest="${!ORG_SOURCE_URL#s3://}"
+                    bucket="${!rest%%/*}"
+                    key="${!rest#*/}"
+                    creds="$(curl -fsS "http://169.254.170.2$AWS_CONTAINER_CREDENTIALS_RELATIVE_URI")"
+                    field() { printf '%s' "$creds" | sed -n "s/.*\"$1\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p"; }
+                    curl -fsS --aws-sigv4 "aws:amz:$AWS_REGION:s3" --user "$(field AccessKeyId):$(field SecretAccessKey)" \
+                      -H "x-amz-security-token: $(field Token)" \
+                      "https://s3.$AWS_REGION.amazonaws.com/$bucket/$key" -o "$dest"
                     ;;
                   *)
-                    if ! command -v curl >/dev/null 2>&1; then
-                      dnf install -y curl
-                    fi
                     curl -fsSL "$ORG_SOURCE_URL" -o "$dest"
                     ;;
                 esac
                 test -s "$dest"
+                fi
                 {
                   printf '%s\n' '[actors]'
                   printf '%s\n' 'backend = "postgres"'
@@ -972,12 +1063,15 @@ Resources:
                   printf '\n[foundry]\nendpoint = "%s"\n' '${!FOUNDRY_ENDPOINT}' >> /config/aorg.toml
                   write_tiers foundry chat_completions native_decisions "$id" >> /config/aorg.toml
                 fi
-                chmod 644 /config/aorg.toml "$dest"
+                chmod 644 /config/aorg.toml
+                if [ -f "$dest" ]; then chmod 644 "$dest"; fi
           Environment:
             - Name: ORG_SOURCE_URL
               Value: !Ref OrgSourceUrl
             - Name: EXAMPLE_ORG
               Value: !Ref ExampleOrg
+            - Name: SERVER_MODE
+              Value: !Ref ServerMode
             - Name: ORG_KIND
               Value: !Ref OrgKind
             - Name: MODEL_PROVIDER
@@ -1015,11 +1109,11 @@ Resources:
             - Name: AORG_HOST
               Value: 0.0.0.0
             - Name: AORG_MODE
-              Value: appliance
+              Value: !Ref ServerMode
             - Name: AORG_SPEC
-              Value: !If [UseBundle, '', '/config/org.aorg']
+              Value: !If [ApiMode, '', !If [UseBundle, '', '/config/org.aorg']]
             - Name: AORG_BUNDLE
-              Value: !If [UseBundle, '/config/org.orgir.json', '']
+              Value: !If [ApiMode, '', !If [UseBundle, '/config/org.orgir.json', '']]
             - Name: AORG_BINDINGS
               Value: /config/aorg.toml
             - Name: AORG_PROOF_POLICY
@@ -1084,12 +1178,12 @@ Resources:
       Tags:
         - Key: project
           Value: !Ref ProjectTag
-  AorgServicePublic:
+  AorgService:
     Type: AWS::ECS::Service
-    Condition: NoNat
     DependsOn:
       - Listener
       - PublicDefault
+      - NetworkReady
     Properties:
       ServiceName: aorg-server
       Cluster: !Ref Cluster
@@ -1111,47 +1205,11 @@ Resources:
         - RegistryArn: !GetAtt AorgDiscovery.Arn
       NetworkConfiguration:
         AwsvpcConfiguration:
-          AssignPublicIp: ENABLED
-          Subnets:
-            - !Ref PublicA
-            - !Ref PublicB
-          SecurityGroups:
-            - !Ref TaskSg
-      PropagateTags: SERVICE
-      Tags:
-        - Key: project
-          Value: !Ref ProjectTag
-  AorgServicePrivate:
-    Type: AWS::ECS::Service
-    Condition: UseNat
-    DependsOn:
-      - Listener
-      - PrivateDefault
-    Properties:
-      ServiceName: aorg-server
-      Cluster: !Ref Cluster
-      LaunchType: FARGATE
-      DesiredCount: !Ref DesiredCount
-      TaskDefinition: !If [UseImageOrg, !Ref AorgTask, !Ref AorgLaunchTask]
-      HealthCheckGracePeriodSeconds: 300
-      DeploymentConfiguration:
-        MinimumHealthyPercent: 100
-        MaximumPercent: 200
-        DeploymentCircuitBreaker:
-          Enable: true
-          Rollback: true
-      LoadBalancers:
-        - ContainerName: aorg-server
-          ContainerPort: 8080
-          TargetGroupArn: !Ref Tg
-      ServiceRegistries:
-        - RegistryArn: !GetAtt AorgDiscovery.Arn
-      NetworkConfiguration:
-        AwsvpcConfiguration:
-          AssignPublicIp: DISABLED
-          Subnets:
-            - !Ref PrivateA
-            - !Ref PrivateB
+          AssignPublicIp: !If [PrivateTasks, DISABLED, ENABLED]
+          Subnets: !If
+            - PrivateTasks
+            - [!Ref PrivateA, !Ref PrivateB]
+            - [!Ref PublicA, !Ref PublicB]
           SecurityGroups:
             - !Ref TaskSg
       PropagateTags: SERVICE
