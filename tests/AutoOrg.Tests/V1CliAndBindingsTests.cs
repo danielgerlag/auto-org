@@ -410,6 +410,36 @@ public class V1CliAndBindingsTests
         }
     }
 
+    [Fact]
+    public async Task AorgCli_BuildWithTlcBackend_DoesNotAttestStrictFormalWithoutVerifyBlocks()
+    {
+        var tmp = Path.Combine(Path.GetTempPath(), $"aorg-tlc-noverify-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            var specFile = Path.Combine(tmp, "org.aorg");
+            var bundleFile = Path.Combine(tmp, "org.orgir.json");
+            await File.WriteAllTextAsync(specFile, """
+                org NoVerify version "1.0" {
+                  msg Ping(id: Id)
+                  actor A keyed_by(id: Id) {
+                    state { n: Int = 0 }
+                    on p: Ping from Ext { n = 1 }
+                  }
+                }
+                """);
+            var (rc, _, err) = await RunCliAsync(["build", specFile, "-o", bundleFile, "--backend", "tlc"]);
+            Assert.True(rc == 0, err);
+            var manifest = await File.ReadAllTextAsync(bundleFile);
+            Assert.DoesNotContain("strict_formal", manifest);
+            Assert.Contains("dev_bfs", manifest);
+        }
+        finally
+        {
+            try { Directory.Delete(tmp, recursive: true); } catch { }
+        }
+    }
+
     private static async Task<(int Code, string Stdout, string Stderr)> RunCliAsync(string[] args)
     {
         var swOut = new StringWriter();
