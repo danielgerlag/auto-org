@@ -20,7 +20,7 @@
     <TargetFramework>net10.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
-    <Description>Amazon Bedrock Converse driver for auto-org. Uses the AWS SDK credential chain and does not reference Microsoft Foundry.</Description>
+    <Description>Amazon Bedrock Converse driver for auto-org. Authenticates with an Amazon Bedrock API key or the AWS SDK credential chain, and does not reference Microsoft Foundry.</Description>
   </PropertyGroup>
 
 </Project>

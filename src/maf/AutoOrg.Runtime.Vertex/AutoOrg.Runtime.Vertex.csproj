@@ -20,7 +20,7 @@
     <TargetFramework>net10.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
-    <Description>Google Vertex AI (Gemini) model and judge driver for auto-org. Uses Application Default Credentials and does not reference Microsoft Foundry, Amazon Bedrock, or OpenRouter.</Description>
+    <Description>Google Vertex AI (Gemini) model and judge driver for auto-org. Authenticates with Application Default Credentials or a Vertex AI API key, and does not reference Microsoft Foundry, Amazon Bedrock, or OpenRouter.</Description>
   </PropertyGroup>
 
 </Project>
