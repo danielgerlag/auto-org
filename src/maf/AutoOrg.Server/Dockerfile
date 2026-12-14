@@ -6,6 +6,7 @@ RUN dotnet publish src/maf/AutoOrg.Server/AutoOrg.Server.csproj -c Release -o /a
 FROM mcr.microsoft.com/dotnet/aspnet:10.0-noble-chiseled AS runtime
 WORKDIR /app
 COPY --from=build /app/publish .
+# The binary listens on 127.0.0.1 unless AORG_HOST is set. This image is the published server, so both ports listen on every interface.
 ENV AORG_HOST=0.0.0.0
 ENV AORG_PORT=8080
 EXPOSE 8080 8081 11111 30000

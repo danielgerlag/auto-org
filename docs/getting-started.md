@@ -100,7 +100,7 @@ aorg viz examples/learning-curve/02-human-gate.aorg --mock-tools --port 5180
 Or run the same spec as a live no-code HTTP server with the embedded Visualizer UI and `--watch` hot-reload via [`aorg-server`](/server):
 
 ```bash
-aorg-server --spec examples/learning-curve/02-human-gate.aorg --mock-tools --host 127.0.0.1 --port 8080 --ui --watch
+aorg-server --spec examples/learning-curve/02-human-gate.aorg --mock-tools --port 8080 --ui --watch
 ```
 
 Open `http://127.0.0.1:5180` (or `http://127.0.0.1:8080/ui` with `aorg-server`) and trigger the `$300` scenario. Execution pauses on the gold `FinanceLead` gate—click **Reject** to watch the payout stay blocked, or **Approve** to watch the post-commit payout fire.

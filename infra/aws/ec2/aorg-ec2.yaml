@@ -363,6 +363,7 @@ Resources:
                       tool-sink:
                         condition: service_started
                     environment:
+                      AORG_HOST: "0.0.0.0"
                       AORG_MODE: appliance
                       AORG_SPEC: /app/order-mesh.aorg
                       AORG_BINDINGS: /config/aorg.toml
@@ -476,6 +477,7 @@ Resources:
                       postgres:
                         condition: service_healthy
                     environment:
+                      AORG_HOST: "0.0.0.0"
                       AORG_MODE: appliance
                       AORG_BUNDLE: /config/org.orgir.json
                       AORG_BINDINGS: /config/aorg.toml
@@ -522,6 +524,7 @@ Resources:
                       postgres:
                         condition: service_healthy
                     environment:
+                      AORG_HOST: "0.0.0.0"
                       AORG_MODE: appliance
                       AORG_SPEC: /config/org.aorg
                       AORG_BINDINGS: /config/aorg.toml

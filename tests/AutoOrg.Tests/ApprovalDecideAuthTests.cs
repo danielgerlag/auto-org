@@ -153,6 +153,20 @@ public sealed class ApprovalDecideAuthTests
     }
 
     [Fact]
+    public void DefaultBindHost_IsLoopback_AndHostFlagOverridesIt()
+    {
+        Assert.Equal("127.0.0.1", AutoOrgServerOptions.DefaultBindHost);
+        var envHost = Environment.GetEnvironmentVariable("AORG_HOST");
+        if (string.IsNullOrWhiteSpace(envHost))
+            Assert.Equal(AutoOrgServerOptions.DefaultBindHost, AutoOrgServerOptions.ParseArgs(["--port", "8080"]).BindHost);
+        var wide = AutoOrgServerOptions.ParseArgs(["--host", "0.0.0.0", "--admin-port", "8081"]);
+        Assert.Equal("0.0.0.0", wide.BindHost);
+        Assert.Equal(8081, wide.AdminPort);
+        Assert.False(ServerSecurityPolicy.IsLoopbackHost(wide.BindHost));
+        Assert.True(ServerSecurityPolicy.IsLoopbackHost(AutoOrgServerOptions.DefaultBindHost));
+    }
+
+    [Fact]
     public void ListenerBind_TreatsOnlyLoopbackHostsAsLocal()
     {
         Assert.True(ServerSecurityPolicy.IsLoopbackHost("127.0.0.1"));

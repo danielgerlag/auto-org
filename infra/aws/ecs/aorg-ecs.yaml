@@ -804,6 +804,8 @@ Resources:
             - ContainerPort: 8081
           StopTimeout: 30
           Environment:
+            - Name: AORG_HOST
+              Value: 0.0.0.0
             - Name: AORG_MODE
               Value: appliance
             - Name: AORG_SPEC
@@ -983,6 +985,8 @@ Resources:
               ContainerPath: /config
               ReadOnly: true
           Environment:
+            - Name: AORG_HOST
+              Value: 0.0.0.0
             - Name: AORG_MODE
               Value: appliance
             - Name: AORG_SPEC

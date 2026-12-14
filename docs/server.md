@@ -68,6 +68,7 @@ aorg-server --spec examples/learning-curve/05-concurrency-and-extern.aorg --mock
 - On startup, `aorg-server` parses, statically analyzes, and BFS-verifies the `.aorg` spec.
 - Editing the `.aorg` file triggers debounced re-verification and live hot-swap (`HotSwapBundle` for law-only changes or `UpgradeBundleAsync(MigrateInPlace)` for compatible schema migrations) without dropping in-memory or persisted actor state.
 - Open `http://127.0.0.1:8080/ui` for the live SVG topology, SSE packet stream, quarantine curation buttons, and interactive Approval Inbox.
+- The public port and the admin port listen on `127.0.0.1` unless you set `--host` or `AORG_HOST`. A plain local run can decide an approval with no credential. A container, a cluster, or any other machine that must connect sets `AORG_HOST=0.0.0.0` (or `--host 0.0.0.0`). Both ports use that one address.
 
 ---
 
@@ -81,6 +82,7 @@ aorg-server \
   --bundle /app/org.orgir.json \
   --bindings /app/aorg.prod.toml \
   --cluster rendezvous \
+  --host 0.0.0.0 \
   --port 8080
 ```
 
@@ -257,6 +259,8 @@ spec:
             - containerPort: 11111   # Orleans silo-to-silo (when AORG_CLUSTER=orleans)
             - containerPort: 30000   # Orleans gateway (when AORG_CLUSTER=orleans)
           env:
+            - name: AORG_HOST
+              value: 0.0.0.0
             - name: AORG_BUNDLE
               value: /app/org.orgir.json
             - name: AORG_BINDINGS
@@ -457,6 +461,7 @@ aorg-server --mode api \
   --registry-postgres "$POSTGRES_CONN" \
   --bindings aorg.prod.toml \
   --cluster rendezvous \
+  --host 0.0.0.0 \
   --port 8080 --admin-port 8081 --ui
 ```
 
