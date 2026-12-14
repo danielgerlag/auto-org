@@ -58,6 +58,96 @@ cd src/langgraph && .venv/bin/pytest -v
 
 ---
 
+## Proof-carrying bundles: certificates and trust
+
+`aorg build` seals a **proof certificate** into every `OrgBundle`. Under `ProofPolicy.StrictFormal` a runtime never trusts an unsigned tier claim: it accepts a bundle only when either
+
+1. the attestation's DSSE envelope is signed by a **trusted key** and the signed certificate proves *this exact bundle*, or
+2. the runtime **re-verifies on load**: it re-runs the exhaustive BFS model checker on the spec (milliseconds for typical specs) and gets a certificate with zero strict-formal blockers.
+
+`ProofPolicy.DevBfs` still accepts the unsigned summary (`tier`, `passed`) for local development. If an unsigned certificate is present, it must name the bundle's own `contractSha256`/`lawSha256`.
+
+### When is a proof `strict_formal`?
+
+The tier is derived, never chosen. A certificate is `strict_formal` only when every rule below holds. Runtimes re-check these rules from the signed fields, so a trusted signer can't sign its way past them:
+
+| Rule | Why |
+| :--- | :--- |
+| `passed` and `exhaustive` are true. | Every `verify` block was explored to a fixpoint by an exhaustive engine. The BFS checker fails closed when it hits its state limit, so a truncated run never passes. |
+| `coverage.verifyBlocks > 0` and `coverage.propertiesChecked > 0` | A spec with no `verify` block, or no `invariant`/`temporal`, is a **vacuous** proof. It still builds, but only as `dev_bfs`. |
+| `coverage.truncated == false`, `coverage.vacuousProperties == []` | No partial exploration and no property that holds only vacuously. |
+| `coverage.decisionsSkipped == 0` and no engine has `decisionsSkipped > 0` | `--backend z3` reports every decision table it couldn't encode. A skipped table blocks `strict_formal`. |
+| Every `properties[].result == "proved"`, one result per checked invariant/temporal | Per-property results are recorded. |
+| Every requested engine (`engines[].required`) completed and passed. | `--backend z3` without an installed solver, or with nothing it could check, doesn't count as having run. |
+
+`--backend apalache` runs `apalache-mc check` with its default bounded length. It's recorded as a non-exhaustive cross-check (`engines[].exhaustive = false`). A strict tier comes from the exhaustive BFS run, not from Apalache. `--backend tlc` adds an exhaustive TLC run.
+
+### Certificate format
+
+The certificate is a JSON object (`predicateType` `https://auto-org.dev/proof-certificate/v1`):
+
+```json
+{
+  "schema": "https://auto-org.dev/proof-certificate/v1",
+  "orgName": "CertDesk", "orgVersion": "1.0.0",
+  "contractSha256": "…", "lawSha256": "…",
+  "irSha256": "…",            // canonical hash of the whole `ir` object
+  "abstractionSha256": "…",   // canonical hash of `ir.verifications` (bounds, world_emits, properties)
+  "tier": "strict_formal", "engine": "bfs+tlc", "exhaustive": true, "passed": true,
+  "verifier": { "tool": "aorg-verify", "version": "0.1.0+<commit>", "assemblySha256": "…" },
+  "bounds": [ { "verify": "PayProof", "bounds": { "amount": ["10", "200"], "MaxMailboxes": ["3"] },
+                "externalEmits": ["Client:Pay->PayActor"], "invariants": ["NonNeg"], "temporals": [] } ],
+  "coverage": { "verifyBlocks": 1, "propertiesChecked": 1, "propertiesProved": 1, "exploredStates": 10,
+                "transitionsExplored": 14, "decisionsTotal": 1, "decisionsProved": 1, "decisionsSkipped": 0,
+                "truncated": false, "vacuousProperties": [], "unreachableHandlers": [] },
+  "properties": [ { "verify": "PayProof", "name": "NonNeg", "kind": "invariant", "result": "proved", "engine": "bfs" },
+                  { "verify": "", "name": "Route.UniversalCompleteness", "kind": "decision", "result": "proved", "engine": "decision-interval" } ],
+  "engines": [ { "name": "bfs", "required": true, "completed": true, "passed": true, "exhaustive": true,
+                 "statesExplored": 10, "transitionsExplored": 14, "decisionsChecked": 0, "decisionsSkipped": 0, "detail": "…" } ],
+  "issuedAt": "2026-12-14T19:00:00.0000000+00:00"
+}
+```
+
+The manifest carries it as `attestation.certificate`, an unsigned, readable copy that `StrictFormal` ignores. It also carries `attestation.envelope`, a [DSSE](https://github.com/secure-systems-lab/dsse) envelope (`payloadType: application/vnd.in-toto+json`) whose payload is an [in-toto Statement v1](https://github.com/in-toto/attestation). The statement's subjects are `<org>@<version>/ir`, `/contract`, and `/law` with their SHA-256 digests, and its `predicate` is the certificate. Signatures are ECDSA P-256 over SHA-256 of the DSSE pre-authentication encoding, DER-encoded. `keyid` is the SHA-256 of the signer's DER SubjectPublicKeyInfo.
+
+### What a runtime checks under `StrictFormal`
+
+1. Recompute `contractSha256` (and, in `.NET`, `lawSha256`) from the IR.
+2. Verify a DSSE signature against a trusted key, then read only the signed payload.
+3. Require the signed certificate's `contractSha256`, `lawSha256`, `irSha256`, and `abstractionSha256` to match the bundle. `irSha256` covers everything the runtime executes, so editing the IR and recomputing `contractSha256`/`lawSha256` still fails. `abstractionSha256` covers the `verify` bounds, which `law_sha256` intentionally excludes. Widening or narrowing a bound invalidates the certificate without changing the law hash used for hot-swap.
+4. Require `tier == "strict_formal"` and zero blockers (table above).
+
+`irSha256` and `abstractionSha256` use a canonical JSON form that both runtimes compute identically:
+
+- Object keys are sorted by UTF-16 code units, and duplicate keys are rejected.
+- Strings use minimal escaping (`\" \\ \b \f \n \r \t`, other control characters as `\u00xx`).
+- Integers, and integral doubles below 2^53, are written as plain integers.
+- Every other number is written as `<shortest-round-trip digits>e<exponent>`, for example `0.1` → `1e-1`.
+
+A manifest with duplicate top-level properties is rejected so the hashed `ir` is the executed `ir`.
+
+### Signing and trusting keys
+
+```bash
+aorg keygen -o ci/aorg-proof                 # ci/aorg-proof.key.pem (keep secret), ci/aorg-proof.pub.pem
+aorg build org.aorg --sign-key ci/aorg-proof.key.pem --strict    # or AORG_PROOF_SIGNING_KEY=...
+aorg verify-bundle org.orgir.json --trusted-key ci/aorg-proof.pub.pem
+```
+
+`--strict` fails the build unless the certificate is `strict_formal`, and prints the blockers if it isn't.
+
+Runtimes trust public keys from `AORG_PROOF_TRUSTED_KEYS`, a path-separator-delimited list of PEM files or directories of `*.pem`. You can also pass them explicitly:
+
+| Runtime | Trusted keys | Re-verify on load |
+| :--- | :--- | :--- |
+| `aorg-server` | `--trusted-key <pem\|dir>` (repeatable) or `AORG_PROOF_TRUSTED_KEYS` | On by default. Disable with `--no-proof-reverify` or `AORG_PROOF_REVERIFY=false`. |
+| `.NET` library | `OrgBundle.FromManifestJson(json, ProofPolicy.StrictFormal, new ProofTrustOptions { TrustedKeys = … })`, `OrgFabricEngine(..., proofTrust: …)` | `ProofTrustOptions.None.WithReverification()` (`AutoOrg.Verify`) |
+| Python | `verify_bundle_integrity(bundle, "strict_formal", trusted_keys=[pem, …])`, `AutoOrgLangGraphEngine(..., proof_trusted_keys=[…])` | Not available. Python runtimes need a signed certificate. |
+
+In tests, build a strict bundle with `ProofCertifier.Seal(spec, src, ProofCertifier.Certify(spec).Certificate!, testKey)` and trust `testKey`'s public key. Don't hand-construct `ProofAttestation("strict_formal", …)`, because `StrictFormal` ignores it.
+
+---
+
 ## External TLA+ and TLC verification (`--backend tlc`)
 
 The repository pins Temurin 21 in `mise.toml` so you can run the official TLA+ TLC model checker locally or in CI:

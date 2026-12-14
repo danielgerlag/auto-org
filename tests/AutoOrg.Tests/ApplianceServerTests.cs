@@ -495,14 +495,30 @@ public sealed class ApplianceServerTests
             var devBundlePath = Path.Combine(tmpDir, "dev.orgir.json");
             await File.WriteAllTextAsync(devBundlePath, devBundle.ToManifestJson());
 
-            // Default StrictFormal policy MUST reject a dev_bfs bundle!
+            // StrictFormal MUST reject an unsigned bundle when on-load re-verification is disabled and no key is trusted!
             await Assert.ThrowsAsync<OrgBundleIntegrityException>(async () =>
                 await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
                 {
-                    BundlePath = devBundlePath, BindingsPath = bindingsPath, BindHost = "127.0.0.1", Port = GetFreePort()
+                    BundlePath = devBundlePath, BindingsPath = bindingsPath, BindHost = "127.0.0.1", Port = GetFreePort(),
+                    ProofReverify = false, ProofTrustedKeyPaths = []
                 }));
 
-            var strictBundle = OrgBundle.Build(parsed, simpleSpec, new ProofAttestation("strict_formal", true, 5, 5, ["NonNeg"], "TLC"));
+            // A forged unsigned "strict_formal" tier claim is not trusted either.
+            var forgedBundlePath = Path.Combine(tmpDir, "forged.orgir.json");
+            await File.WriteAllTextAsync(forgedBundlePath, OrgBundle.Build(parsed, simpleSpec,
+                new ProofAttestation("strict_formal", true, 5, 5, ["NonNeg"], "TLC")).ToManifestJson());
+            await Assert.ThrowsAsync<OrgBundleIntegrityException>(async () =>
+                await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
+                {
+                    BundlePath = forgedBundlePath, BindingsPath = bindingsPath, BindHost = "127.0.0.1", Port = GetFreePort(),
+                    ProofReverify = false, ProofTrustedKeyPaths = []
+                }));
+
+            using var signingKey = System.Security.Cryptography.ECDsa.Create(System.Security.Cryptography.ECCurve.NamedCurves.nistP256);
+            var trustedKeyPath = Path.Combine(tmpDir, "proof.pub.pem");
+            await File.WriteAllTextAsync(trustedKeyPath, signingKey.ExportSubjectPublicKeyInfoPem());
+            var strictBundle = ProofCertifier.Seal(parsed, simpleSpec, ProofCertifier.Certify(parsed).Certificate!, signingKey);
+            Assert.Equal(ProofTiers.StrictFormal, strictBundle.Attestation!.Tier);
             var strictBundlePath = Path.Combine(tmpDir, "strict.orgir.json");
             await File.WriteAllTextAsync(strictBundlePath, strictBundle.ToManifestJson());
 
@@ -512,6 +528,7 @@ public sealed class ApplianceServerTests
             await using var orlServer = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
             {
                 BundlePath = strictBundlePath, BindingsPath = bindingsPath, ClusterMode = "orleans",
+                ProofReverify = false, ProofTrustedKeyPaths = [trustedKeyPath],
                 OrleansUseLocalhost = true, OrleansSiloPort = siloPort, OrleansGatewayPort = gwPort,
                 BindHost = "127.0.0.1", Port = orlPort, PodIp = "127.0.0.1", PodName = "orl-1"
             });

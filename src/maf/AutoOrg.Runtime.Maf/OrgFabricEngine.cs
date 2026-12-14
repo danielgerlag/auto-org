@@ -19,6 +19,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
     private OrgSpec _spec;
     private OrgStepKernel _kernel;
     private readonly ProofPolicy _proofPolicy;
+    private readonly ProofTrustOptions? _proofTrust;
     private readonly OrgRuntimeConfig _config;
     private readonly List<IOrgModelDriver> _drivers;
     private readonly Dictionary<string, IOrgToolAdapter> _tools;
@@ -116,12 +117,14 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
         IActorStateStore? actorStateStore = null,
         IReminderStore? reminderStore = null,
         TimeProvider? timeProvider = null,
-        IEnumerable<IOrgModelDriver>? modelDrivers = null)
+        IEnumerable<IOrgModelDriver>? modelDrivers = null,
+        ProofTrustOptions? proofTrust = null)
     {
-        bundle.VerifyIntegrity(proofPolicy);
+        bundle.VerifyIntegrity(proofPolicy, proofTrust);
         _bundle = bundle;
         _spec = bundle.Spec;
         _proofPolicy = proofPolicy;
+        _proofTrust = proofTrust;
         _config = config;
         TimeProvider = timeProvider ?? TimeProvider.System;
         _tools = toolAdapters.ToDictionary(t => t.ToolName, StringComparer.Ordinal);
@@ -158,7 +161,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
             && (!string.IsNullOrWhiteSpace(config.ShadowBinding.BundlePath)
                 || !string.IsNullOrWhiteSpace(config.ShadowBinding.TunablesFile)))
         {
-            ShadowRunner = new ShadowEvaluationRunner(_bundle, config.ShadowBinding, config.BaseDirectory, _proofPolicy);
+            ShadowRunner = new ShadowEvaluationRunner(_bundle, config.ShadowBinding, config.BaseDirectory, _proofPolicy, _proofTrust);
         }
         var (tierPricing, toolPricing) = BuildPricingMaps(_spec, config);
         Budgets = new CorrelationBudgetTracker(_spec.Budgets, tierPricing: tierPricing, toolCallPricing: toolPricing);
@@ -318,7 +321,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
             if (drainWait is not null)
                 await drainWait.WaitAsync(ct).ConfigureAwait(false);
 
-            if (!nextBundle.CanHotSwapFrom(_bundle, _proofPolicy, out var reason))
+            if (!nextBundle.CanHotSwapFrom(_bundle, _proofPolicy, _proofTrust, out var reason))
                 throw new OrgBundleIntegrityException(reason);
 
             var prevBundle = _bundle;

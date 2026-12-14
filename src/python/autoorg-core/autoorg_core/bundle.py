@@ -4,6 +4,8 @@ Mirrors `.NET` `AutoOrg.Core.OrgBundle.VerifyIntegrity` and `CanHotSwapFrom`:
   1. Recomputes canonical `contractSha256` directly from `bundle["ir"]` and rejects tampering.
   2. Validates `lawSha256` format (64-char lowercase hex SHA-256).
   3. Enforces `ProofPolicy` (`unsafe_unverified`, `dev_bfs`, `strict_formal`) on `bundle["attestation"]`.
+     `strict_formal` trusts only a DSSE-signed proof certificate from a trusted key that binds this exact contract,
+     law, IR (`irSha256`), and bounded abstraction (`abstractionSha256`) with zero strict-formal blockers.
   4. Validates `can_hot_swap(current, candidate)` (`contractSha256` match + candidate integrity).
 """
 from __future__ import annotations
@@ -11,7 +13,14 @@ from __future__ import annotations
 from enum import Enum
 import hashlib
 import re
-from typing import Any
+from typing import Any, Iterable
+
+from .proof import (
+    TrustedProofKey,
+    certificate_binding_errors,
+    coerce_trusted_keys,
+    open_envelope,
+)
 
 
 class ProofPolicy(str, Enum):
@@ -82,13 +91,16 @@ def _normalize_policy(policy: ProofPolicy | str) -> ProofPolicy:
 def verify_bundle_integrity(
     bundle: dict[str, Any],
     proof_policy: ProofPolicy | str = ProofPolicy.DEV_BFS,
+    trusted_keys: Iterable[TrustedProofKey | str] | None = None,
 ) -> None:
     """
     Verify Plane 1 OrgBundle integrity before execution or hot-swap:
       - `contractSha256` must match recomputed canonical IR contract hash (Unix LF or Windows CRLF).
       - `lawSha256` must be a valid 64-char hex SHA-256 digest.
-      - `attestation` must satisfy `proof_policy` (`dev_bfs` requires `dev_bfs|strict_formal` + `passed=True`;
-        `strict_formal` requires `strict_formal` + `passed=True`).
+      - `dev_bfs` requires an attestation with `passed=True` and tier `dev_bfs|strict_formal` (an unsigned claim).
+      - `strict_formal` requires `attestation.envelope` signed by one of `trusted_keys` (PEM strings or
+        `TrustedProofKey`; default `AORG_PROOF_TRUSTED_KEYS`) whose certificate binds this bundle and has no
+        strict-formal blockers. Unsigned tier fields are ignored.
     """
     policy = _normalize_policy(proof_policy)
     ir = bundle.get("ir")
@@ -114,19 +126,51 @@ def verify_bundle_integrity(
         return
 
     att = bundle.get("attestation")
+
+    if policy == ProofPolicy.STRICT_FORMAL:
+        try:
+            keys = coerce_trusted_keys(trusted_keys)
+        except (OSError, ValueError) as exc:
+            raise OrgBundleIntegrityError(
+                f"OrgBundle for '{name}' rejected under ProofPolicy 'strict_formal': cannot load trusted proof keys: {exc}"
+            ) from exc
+        envelope = att.get("envelope") if isinstance(att, dict) else None
+        cert, err = open_envelope(envelope, keys)
+        if cert is None:
+            reason = f"signature: {err}"
+        else:
+            errors = certificate_binding_errors(
+                cert,
+                org_name=name,
+                contract_sha256=claimed_contract,
+                law_sha256=claimed_law,
+                ir=ir,
+            )
+            if not errors:
+                return
+            reason = "signed certificate: " + "; ".join(errors)
+        raise OrgBundleIntegrityError(
+            f"OrgBundle for '{name}' rejected under ProofPolicy 'strict_formal': {reason}. "
+            "Unsigned tier claims are never trusted; sign with `aorg build --sign-key` and trust the public key."
+        )
+
     if not isinstance(att, dict) or not bool(att.get("passed")):
         raise OrgBundleIntegrityError(
             f"OrgBundle for '{name}' failed ProofPolicy '{policy.value}': missing or failed proof attestation."
         )
 
     tier = str(att.get("tier") or "").strip().lower()
-    if policy == ProofPolicy.DEV_BFS and tier not in ("dev_bfs", "strict_formal"):
+    if tier not in ("dev_bfs", "strict_formal"):
         raise OrgBundleIntegrityError(
             f"OrgBundle for '{name}' has attestation tier '{tier}', which does not satisfy ProofPolicy 'dev_bfs'."
         )
-    if policy == ProofPolicy.STRICT_FORMAL and tier != "strict_formal":
+    cert = att.get("certificate")
+    if isinstance(cert, dict) and (
+        str(cert.get("contractSha256") or "").lower() != claimed_contract
+        or str(cert.get("lawSha256") or "").lower() != claimed_law
+    ):
         raise OrgBundleIntegrityError(
-            f"OrgBundle for '{name}' has attestation tier '{tier}', which does not satisfy ProofPolicy 'strict_formal' (re-build with `aorg build --backend tlc`)."
+            f"OrgBundle for '{name}' rejected under ProofPolicy 'dev_bfs': the attestation certificate was issued for a different contract/law."
         )
 
 
@@ -134,10 +178,11 @@ def can_hot_swap(
     current_bundle: dict[str, Any],
     candidate_bundle: dict[str, Any],
     proof_policy: ProofPolicy | str = ProofPolicy.DEV_BFS,
+    trusted_keys: Iterable[TrustedProofKey | str] | None = None,
 ) -> tuple[bool, str]:
     """Check whether `candidate_bundle` can safely hot-swap over `current_bundle` without redeploy."""
     try:
-        verify_bundle_integrity(candidate_bundle, proof_policy)
+        verify_bundle_integrity(candidate_bundle, proof_policy, trusted_keys)
     except OrgBundleIntegrityError as exc:
         return False, str(exc)
 

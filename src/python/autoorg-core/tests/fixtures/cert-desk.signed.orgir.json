@@ -1,0 +1,316 @@
+{
+  "bundleVersion": "1.0",
+  "orgName": "CertDesk",
+  "orgVersion": "1.0.0",
+  "contractSha256": "8add59c441ea502ba18eafbda7e55245463025cf405e4fdc336f6aaa66d3cb9c",
+  "lawSha256": "3b04aff22d9b5b5f82ff66aa8b6216217f61eb7ee8134955a3b157dce8480658",
+  "attestation": {
+    "tier": "strict_formal",
+    "passed": true,
+    "exploredStates": 10,
+    "transitionsExplored": 14,
+    "propertiesProved": [
+      "NonNeg"
+    ],
+    "verifierVersion": "aorg-verify/0.1.0-preview.5\u002Bfd595f3c3510bd2499b96a90703120f33a43d6ab\u002Bbfs",
+    "certificate": {
+      "schema": "https://auto-org.dev/proof-certificate/v1",
+      "orgName": "CertDesk",
+      "orgVersion": "1.0.0",
+      "contractSha256": "8add59c441ea502ba18eafbda7e55245463025cf405e4fdc336f6aaa66d3cb9c",
+      "lawSha256": "3b04aff22d9b5b5f82ff66aa8b6216217f61eb7ee8134955a3b157dce8480658",
+      "irSha256": "35a4b3722990d890140ddca01e80b807487fac7c952966618d613e70de148c39",
+      "abstractionSha256": "37e33eb6619c6e113dc8086bf02c05f73129e6b6103633b837df69229618a172",
+      "tier": "strict_formal",
+      "engine": "bfs",
+      "exhaustive": true,
+      "passed": true,
+      "verifier": {
+        "tool": "aorg-verify",
+        "version": "0.1.0-preview.5\u002Bfd595f3c3510bd2499b96a90703120f33a43d6ab",
+        "assemblySha256": "cd0f733cd76281b0041ac2c6338b5c3c68eddb97099efc1ed9a4500ea02c7814"
+      },
+      "bounds": [
+        {
+          "verify": "PayProof",
+          "bounds": {
+            "Id": [
+              "P1"
+            ],
+            "MaxAgentSteps": [
+              "0"
+            ],
+            "MaxMailboxes": [
+              "3"
+            ],
+            "amount": [
+              "10",
+              "200"
+            ]
+          },
+          "externalEmits": [
+            "Client:Pay-\u003EPayActor"
+          ],
+          "invariants": [
+            "NonNeg"
+          ],
+          "temporals": []
+        }
+      ],
+      "coverage": {
+        "verifyBlocks": 1,
+        "propertiesChecked": 1,
+        "propertiesProved": 1,
+        "exploredStates": 10,
+        "transitionsExplored": 14,
+        "decisionsTotal": 1,
+        "decisionsProved": 1,
+        "decisionsSkipped": 0,
+        "truncated": false,
+        "vacuousProperties": [],
+        "unreachableHandlers": []
+      },
+      "properties": [
+        {
+          "verify": "",
+          "name": "Route.UniversalCompleteness",
+          "kind": "decision",
+          "result": "proved",
+          "engine": "decision-interval"
+        },
+        {
+          "verify": "PayProof",
+          "name": "NonNeg",
+          "kind": "invariant",
+          "result": "proved",
+          "engine": "bfs"
+        }
+      ],
+      "engines": [
+        {
+          "name": "bfs",
+          "required": true,
+          "completed": true,
+          "passed": true,
+          "exhaustive": true,
+          "statesExplored": 10,
+          "transitionsExplored": 14,
+          "decisionsChecked": 0,
+          "decisionsSkipped": 0,
+          "detail": "Exhaustive breadth-first exploration of the declared bounded abstraction (fails closed on state-limit truncation)."
+        },
+        {
+          "name": "decision-interval",
+          "required": false,
+          "completed": true,
+          "passed": true,
+          "exhaustive": false,
+          "statesExplored": 0,
+          "transitionsExplored": 0,
+          "decisionsChecked": 1,
+          "decisionsSkipped": 0,
+          "detail": "Threshold-interval completeness and mutual exclusion for unique/first decision tables."
+        }
+      ],
+      "issuedAt": "2026-12-14T19:47:04.5442496\u002B00:00"
+    },
+    "envelope": {
+      "payloadType": "application/vnd.in-toto\u002Bjson",
+      "payload": "eyJfdHlwZSI6Imh0dHBzOi8vaW4tdG90by5pby9TdGF0ZW1lbnQvdjEiLCJzdWJqZWN0IjpbeyJuYW1lIjoiQ2VydERlc2tAMS4wLjAvaXIiLCJkaWdlc3QiOnsic2hhMjU2IjoiMzVhNGIzNzIyOTkwZDg5MDE0MGRkY2EwMWU4MGI4MDc0ODdmYWM3Yzk1Mjk2NjYxOGQ2MTNlNzBkZTE0OGMzOSJ9fSx7Im5hbWUiOiJDZXJ0RGVza0AxLjAuMC9jb250cmFjdCIsImRpZ2VzdCI6eyJzaGEyNTYiOiI4YWRkNTljNDQxZWE1MDJiYTE4ZWFmYmRhN2U1NTI0NTQ2MzAyNWNmNDA1ZTRmZGMzMzZmNmFhYTY2ZDNjYjljIn19LHsibmFtZSI6IkNlcnREZXNrQDEuMC4wL2xhdyIsImRpZ2VzdCI6eyJzaGEyNTYiOiIzYjA0YWZmMjJkOWI1YjVmODJmZjY2YWE4YjYyMTYyMTdmNjFlYjdlZTgxMzQ5NTVhM2IxNTdkY2U4NDgwNjU4In19XSwicHJlZGljYXRlVHlwZSI6Imh0dHBzOi8vYXV0by1vcmcuZGV2L3Byb29mLWNlcnRpZmljYXRlL3YxIiwicHJlZGljYXRlIjp7InNjaGVtYSI6Imh0dHBzOi8vYXV0by1vcmcuZGV2L3Byb29mLWNlcnRpZmljYXRlL3YxIiwib3JnTmFtZSI6IkNlcnREZXNrIiwib3JnVmVyc2lvbiI6IjEuMC4wIiwiY29udHJhY3RTaGEyNTYiOiI4YWRkNTljNDQxZWE1MDJiYTE4ZWFmYmRhN2U1NTI0NTQ2MzAyNWNmNDA1ZTRmZGMzMzZmNmFhYTY2ZDNjYjljIiwibGF3U2hhMjU2IjoiM2IwNGFmZjIyZDliNWI1ZjgyZmY2NmFhOGI2MjE2MjE3ZjYxZWI3ZWU4MTM0OTU1YTNiMTU3ZGNlODQ4MDY1OCIsImlyU2hhMjU2IjoiMzVhNGIzNzIyOTkwZDg5MDE0MGRkY2EwMWU4MGI4MDc0ODdmYWM3Yzk1Mjk2NjYxOGQ2MTNlNzBkZTE0OGMzOSIsImFic3RyYWN0aW9uU2hhMjU2IjoiMzdlMzNlYjY2MTljNmUxMTNkYzgwODZiZjAyYzA1ZjczMTI5ZTZiNjEwMzYzM2I4MzdkZjY5MjI5NjE4YTE3MiIsInRpZXIiOiJzdHJpY3RfZm9ybWFsIiwiZW5naW5lIjoiYmZzIiwiZXhoYXVzdGl2ZSI6dHJ1ZSwicGFzc2VkIjp0cnVlLCJ2ZXJpZmllciI6eyJ0b29sIjoiYW9yZy12ZXJpZnkiLCJ2ZXJzaW9uIjoiMC4xLjAtcHJldmlldy41XHUwMDJCZmQ1OTVmM2MzNTEwYmQyNDk5Yjk2YTkwNzAzMTIwZjMzYTQzZDZhYiIsImFzc2VtYmx5U2hhMjU2IjoiY2QwZjczM2NkNzYyODFiMDA0MWFjMmM2MzM4YjVjM2M2OGVkZGI5NzA5OWVmYzFlZDlhNDUwMGVhMDJjNzgxNCJ9LCJib3VuZHMiOlt7InZlcmlmeSI6IlBheVByb29mIiwiYm91bmRzIjp7IklkIjpbIlAxIl0sIk1heEFnZW50U3RlcHMiOlsiMCJdLCJNYXhNYWlsYm94ZXMiOlsiMyJdLCJhbW91bnQiOlsiMTAiLCIyMDAiXX0sImV4dGVybmFsRW1pdHMiOlsiQ2xpZW50OlBheS1cdTAwM0VQYXlBY3RvciJdLCJpbnZhcmlhbnRzIjpbIk5vbk5lZyJdLCJ0ZW1wb3JhbHMiOltdfV0sImNvdmVyYWdlIjp7InZlcmlmeUJsb2NrcyI6MSwicHJvcGVydGllc0NoZWNrZWQiOjEsInByb3BlcnRpZXNQcm92ZWQiOjEsImV4cGxvcmVkU3RhdGVzIjoxMCwidHJhbnNpdGlvbnNFeHBsb3JlZCI6MTQsImRlY2lzaW9uc1RvdGFsIjoxLCJkZWNpc2lvbnNQcm92ZWQiOjEsImRlY2lzaW9uc1NraXBwZWQiOjAsInRydW5jYXRlZCI6ZmFsc2UsInZhY3VvdXNQcm9wZXJ0aWVzIjpbXSwidW5yZWFjaGFibGVIYW5kbGVycyI6W119LCJwcm9wZXJ0aWVzIjpbeyJ2ZXJpZnkiOiIiLCJuYW1lIjoiUm91dGUuVW5pdmVyc2FsQ29tcGxldGVuZXNzIiwia2luZCI6ImRlY2lzaW9uIiwicmVzdWx0IjoicHJvdmVkIiwiZW5naW5lIjoiZGVjaXNpb24taW50ZXJ2YWwifSx7InZlcmlmeSI6IlBheVByb29mIiwibmFtZSI6Ik5vbk5lZyIsImtpbmQiOiJpbnZhcmlhbnQiLCJyZXN1bHQiOiJwcm92ZWQiLCJlbmdpbmUiOiJiZnMifV0sImVuZ2luZXMiOlt7Im5hbWUiOiJiZnMiLCJyZXF1aXJlZCI6dHJ1ZSwiY29tcGxldGVkIjp0cnVlLCJwYXNzZWQiOnRydWUsImV4aGF1c3RpdmUiOnRydWUsInN0YXRlc0V4cGxvcmVkIjoxMCwidHJhbnNpdGlvbnNFeHBsb3JlZCI6MTQsImRlY2lzaW9uc0NoZWNrZWQiOjAsImRlY2lzaW9uc1NraXBwZWQiOjAsImRldGFpbCI6IkV4aGF1c3RpdmUgYnJlYWR0aC1maXJzdCBleHBsb3JhdGlvbiBvZiB0aGUgZGVjbGFyZWQgYm91bmRlZCBhYnN0cmFjdGlvbiAoZmFpbHMgY2xvc2VkIG9uIHN0YXRlLWxpbWl0IHRydW5jYXRpb24pLiJ9LHsibmFtZSI6ImRlY2lzaW9uLWludGVydmFsIiwicmVxdWlyZWQiOmZhbHNlLCJjb21wbGV0ZWQiOnRydWUsInBhc3NlZCI6dHJ1ZSwiZXhoYXVzdGl2ZSI6ZmFsc2UsInN0YXRlc0V4cGxvcmVkIjowLCJ0cmFuc2l0aW9uc0V4cGxvcmVkIjowLCJkZWNpc2lvbnNDaGVja2VkIjoxLCJkZWNpc2lvbnNTa2lwcGVkIjowLCJkZXRhaWwiOiJUaHJlc2hvbGQtaW50ZXJ2YWwgY29tcGxldGVuZXNzIGFuZCBtdXR1YWwgZXhjbHVzaW9uIGZvciB1bmlxdWUvZmlyc3QgZGVjaXNpb24gdGFibGVzLiJ9XSwiaXNzdWVkQXQiOiIyMDI2LTEyLTE0VDE5OjQ3OjA0LjU0NDI0OTZcdTAwMkIwMDowMCJ9fQ==",
+      "signatures": [
+        {
+          "keyid": "cb25ac1eaef20e777db1de443546250334bcf51ec4e8c5ea38fdf874bcbb1137",
+          "sig": "MEUCIHJ4Uo3\u002Ba\u002BKg0nzoAv\u002BzFR7jTq/V5vFaBk59cVl8ZgKyAiEAnhQExayzj1y6YVrtqH2tqrlTQf/nN2dxdruMusq/ylY="
+        }
+      ]
+    }
+  },
+  "ir": {
+    "name": "CertDesk",
+    "version": "1.0.0",
+    "enums": [],
+    "messages": [
+      {
+        "name": "Pay",
+        "fields": [
+          {
+            "name": "id",
+            "typeName": "Id"
+          },
+          {
+            "name": "amount",
+            "typeName": "Int"
+          }
+        ]
+      }
+    ],
+    "tools": [],
+    "memories": [],
+    "memoryGroups": [],
+    "judges": [],
+    "decisions": [
+      {
+        "name": "Route",
+        "params": [
+          {
+            "name": "amount",
+            "typeName": "Int"
+          }
+        ],
+        "returnType": "Str",
+        "hitPolicy": "first",
+        "rows": [
+          {
+            "condition": {
+              "$type": "binary",
+              "op": "\u003E",
+              "left": {
+                "$type": "ident",
+                "name": "amount"
+              },
+              "right": {
+                "$type": "lit",
+                "value": 100
+              }
+            },
+            "result": {
+              "$type": "lit",
+              "value": "Review"
+            }
+          },
+          {
+            "condition": {
+              "$type": "lit",
+              "value": true
+            },
+            "result": {
+              "$type": "lit",
+              "value": "Auto"
+            }
+          }
+        ],
+        "utility": null,
+        "protocol": null
+      }
+    ],
+    "roles": [],
+    "actors": [
+      {
+        "name": "PayActor",
+        "keyBy": {
+          "name": "id",
+          "typeName": "Id"
+        },
+        "stateFields": [
+          {
+            "name": "total",
+            "typeName": "Int",
+            "defaultValue": {
+              "$type": "lit",
+              "value": 0
+            }
+          }
+        ],
+        "memoryGroups": [],
+        "handlers": [
+          {
+            "paramName": "p",
+            "msgType": "Pay",
+            "allowedSources": [
+              "Client"
+            ],
+            "body": [
+              {
+                "$type": "assign",
+                "targetField": "total",
+                "value": {
+                  "$type": "binary",
+                  "op": "\u002B",
+                  "left": {
+                    "$type": "ident",
+                    "name": "total"
+                  },
+                  "right": {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "p"
+                    },
+                    "member": "amount"
+                  }
+                },
+                "setAdd": false
+              }
+            ],
+            "handlerKind": "message",
+            "isReentrant": false
+          }
+        ],
+        "isStateless": false,
+        "isReentrant": false
+      }
+    ],
+    "agents": [],
+    "policies": [],
+    "verifications": [
+      {
+        "name": "PayProof",
+        "bounds": {
+          "Id": [
+            "P1"
+          ],
+          "amount": [
+            10,
+            200
+          ],
+          "MaxMailboxes": [
+            3
+          ],
+          "MaxAgentSteps": [
+            0
+          ]
+        },
+        "externalEmits": [
+          {
+            "externalName": "Client",
+            "msgType": "Pay",
+            "targetActor": "PayActor"
+          }
+        ],
+        "invariants": [
+          {
+            "name": "NonNeg",
+            "quantifierVar": "a",
+            "targetCollection": "PayActor",
+            "predicate": {
+              "$type": "binary",
+              "op": "\u003E=",
+              "left": {
+                "$type": "member",
+                "target": {
+                  "$type": "ident",
+                  "name": "a"
+                },
+                "member": "total"
+              },
+              "right": {
+                "$type": "lit",
+                "value": 0
+              }
+            }
+          }
+        ],
+        "temporals": []
+      }
+    ],
+    "externFns": [],
+    "skills": [],
+    "imports": [],
+    "learnDecls": null,
+    "budgetDecls": null,
+    "domainDecls": null,
+    "worldDecls": null,
+    "migrateDecls": null
+  },
+  "rawSource": "org CertDesk version \u00221.0.0\u0022 {\n  msg Pay(id: Id, amount: Int)\n  decision Route(amount: Int) -\u003E Str by table(first) {\n    when amount \u003E 100 =\u003E \u0022Review\u0022\n    when true         =\u003E \u0022Auto\u0022\n  }\n  actor PayActor keyed_by(id: Id) {\n    state { total: Int = 0 }\n    on p: Pay from Client {\n      total = total \u002B p.amount\n    }\n  }\n  verify PayProof {\n    bounds { Id: {\u0022P1\u0022} amount: {10, 200} MaxMailboxes: {3} MaxAgentSteps: {0} }\n    world_emit Client : Pay -\u003E PayActor\n    invariant NonNeg: always forall a in PayActor: a.total \u003E= 0\n  }\n}\r\n"
+}

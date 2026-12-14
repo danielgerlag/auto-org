@@ -9,13 +9,13 @@ namespace AutoOrg.Tests;
 public sealed class RuntimeCertificationTests
 {
     [Fact]
-    public async Task AorgCertify_Certifies_Builtin_DotNet_Runtime_44_Of_44()
+    public async Task AorgCertify_Certifies_Builtin_DotNet_Runtime_50_Of_50()
     {
         var outBuf = new StringWriter();
         var errBuf = new StringWriter();
         int rc = await AorgCliRunner.RunAsync(["certify", "--builtin", "dotnet"], outBuf, errBuf);
         Assert.Equal(0, rc);
-        Assert.Contains("CERTIFIED (44/44 checks passed", outBuf.ToString());
+        Assert.Contains("CERTIFIED (50/50 checks passed", outBuf.ToString());
 
         // Also verify --json machine-readable certification report
         var jsonOut = new StringWriter();
@@ -23,8 +23,8 @@ public sealed class RuntimeCertificationTests
         Assert.Equal(0, jrc);
         using var doc = JsonDocument.Parse(jsonOut.ToString());
         Assert.True(doc.RootElement.GetProperty("passed").GetBoolean());
-        Assert.Equal(44, doc.RootElement.GetProperty("passedChecks").GetInt32());
-        Assert.Equal(44, doc.RootElement.GetProperty("totalChecks").GetInt32());
+        Assert.Equal(50, doc.RootElement.GetProperty("passedChecks").GetInt32());
+        Assert.Equal(50, doc.RootElement.GetProperty("totalChecks").GetInt32());
     }
 
     [Fact]
@@ -42,7 +42,7 @@ public sealed class RuntimeCertificationTests
             outBuf, errBuf);
         Assert.Equal(0, rc);
         Assert.Contains("autoorg-langgraph/python", outBuf.ToString());
-        Assert.Contains("CERTIFIED (44/44 checks passed", outBuf.ToString());
+        Assert.Contains("CERTIFIED (50/50 checks passed", outBuf.ToString());
     }
 
     [Fact]
