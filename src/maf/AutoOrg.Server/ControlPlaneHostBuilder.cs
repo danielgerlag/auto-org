@@ -82,7 +82,12 @@ public static class ControlPlaneHostBuilder
                 ? new PostgresOrgRegistryStore(options.RegistryPostgresConn)
                 : !string.IsNullOrWhiteSpace(options.RegistryDir)
                     ? new JsonDirOrgRegistryStore(options.RegistryDir)
-                    : new InMemoryOrgRegistryStore());
+                    : baseBindings?.Actors is { } actorsBinding
+                      && string.Equals(actorsBinding.Backend, "postgres", StringComparison.OrdinalIgnoreCase)
+                        // No explicit registry: share the [actors] PostgreSQL database so every replica sees one registry.
+                        ? new PostgresOrgRegistryStore(PostgresConnectionSource.ForBinding(actorsBinding.Options, "org registry ([actors] postgres)"))
+                        : new InMemoryOrgRegistryStore());
+        Console.WriteLine($"[aorg-server] org registry: {registry.BackendDescription}");
 
         var builder = WebApplication.CreateBuilder();
         ServerSecurityPolicy.ConfigureBuilder(builder, options, baseBindings?.Server);
