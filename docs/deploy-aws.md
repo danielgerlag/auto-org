@@ -115,10 +115,10 @@ Internet ──► Application Load Balancer :80
 | Key Vault / Container Apps secrets | Secrets Manager, injected by the task definition | JSON key `password` plus plaintext secrets |
 | Log Analytics | CloudWatch Logs (`/ecs/<stack>`, prefixes `aorg/` and `tool-sink/`) | awslogs driver on both services |
 | Managed Identity to Foundry | ECS task role to Bedrock | See [Models on Amazon Bedrock](#3-models-on-amazon-bedrock) |
-| AKS headless Service | Cloud Map private DNS | The tool sink registers as `tool-sink.<namespace>`. Rendezvous on the `aorg` record is not covered by this guide. |
+| AKS headless Service | Cloud Map private DNS | The tool sink registers as `tool-sink.<namespace>`. `ClusterMode=rendezvous` uses the `aorg` record; see [Other options](#8-other-options-and-platforms). |
 | Azure Table (Orleans) | PostgreSQL (RDS/Aurora) or Redis (ElastiCache/MemoryDB, with suitable durability) | Set `AORG_CLUSTER=orleans`, `ORLEANS_PROVIDER=postgres` or `redis`, and `ORLEANS_STORAGE_CONN`; see [Orleans setup](server.md#orleans-storage-providers) |
 
-Actors, the audit log, and multi-replica correctness use RDS. Fargate disk is ephemeral. `json_dir` and the other file backends are not covered by this guide.
+Actors, the audit log, and multi-replica correctness use RDS. Fargate disk is ephemeral. Single-replica `json_dir` state on encrypted EFS is in [State on EFS](#state-on-efs). The other file backends are not covered by this guide.
 
 At list price, the default layout for about an hour is well under $1. Cost Explorer lags about a day, so estimate from list price times runtime. A public IPv4 is about $3.60 per month. The default layout gives one to each task and two to the ALB. A NAT Gateway is about $33 per month plus $0.045 per GB, and is created only when `TaskNetwork=nat`. `TaskNetwork=endpoints` instead adds five interface endpoints (about $7 per month each per AZ) and a free S3 gateway endpoint.
 
@@ -182,7 +182,7 @@ Amazon Nova can be invoked once the model is enabled in the task's region. Anthr
 }
 ```
 
-A private subnet without NAT needs the interface endpoint `com.amazonaws.<region>.bedrock-runtime`. Set the provider endpoint only when private DNS is off. That layout, and calling Foundry from a private subnet, are not covered by this guide. `ModelProvider=foundry` stores the client secret in Secrets Manager `<stack>/azure-client-secret` and injects `FOUNDRY_ENDPOINT`, `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, and `AZURE_CLIENT_SECRET`.
+`TaskNetwork=endpoints` creates the interface endpoint `com.amazonaws.<region>.bedrock-runtime` (see [Private tasks](#private-tasks)). Set the provider endpoint only when private DNS is off. Calling Foundry from a private subnet is not covered by this guide. `ModelProvider=foundry` stores the client secret in Secrets Manager `<stack>/azure-client-secret` and injects `FOUNDRY_ENDPOINT`, `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, and `AZURE_CLIENT_SECRET`.
 
 `AlbIdleTimeout` defaults to 3600 seconds. The server sends an SSE comment about every 15 seconds (`AORG_SSE_HEARTBEAT_SEC`, `0` disables), so a quiet `/api/stream` stays open through the default timeout. A 60 second idle timeout closes that stream.
 
