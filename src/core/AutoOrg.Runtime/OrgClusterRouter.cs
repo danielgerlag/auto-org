@@ -32,6 +32,8 @@ public sealed class OrgClusterRouter
     public string SelfPeerId => _selfPeerId;
     public string SelfBaseUrl => _selfBaseUrl;
 
+    public const int DefaultForwardTimeoutSeconds = 15;
+
     public OrgClusterRouter(
         string selfPeerId,
         string selfBaseUrl,
@@ -40,14 +42,15 @@ public sealed class OrgClusterRouter
         IReadOnlyList<ClusterPeer>? staticPeers = null,
         HttpClient? httpClient = null,
         TimeSpan? dnsCacheTtl = null,
-        string? clusterSecret = null)
+        string? clusterSecret = null,
+        TimeSpan? forwardTimeout = null)
     {
         _selfPeerId = selfPeerId;
         _selfBaseUrl = selfBaseUrl.TrimEnd('/');
         _headlessDnsHost = string.IsNullOrWhiteSpace(headlessDnsHost) ? null : headlessDnsHost.Trim();
         _peerPort = peerPort;
         _staticPeers = staticPeers;
-        _http = httpClient ?? new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
+        _http = httpClient ?? new HttpClient { Timeout = forwardTimeout ?? TimeSpan.FromSeconds(DefaultForwardTimeoutSeconds) };
         _dnsCacheTtl = dnsCacheTtl ?? TimeSpan.FromMilliseconds(500);
         _clusterSecret = string.IsNullOrWhiteSpace(clusterSecret) ? null : clusterSecret;
     }

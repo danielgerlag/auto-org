@@ -311,6 +311,30 @@ public sealed class SignedApprovalVerifier
         var actual = Encoding.ASCII.GetBytes(headerValue.Trim().ToLowerInvariant());
         return expected.Length == actual.Length && CryptographicOperations.FixedTimeEquals(expected, actual);
     }
+
+    public const string IngressEnvelopeIdDomain = "autoorg.ingress_env.v1";
+
+    /// <summary>
+    /// Envelope id for a verified signed ingress request that carries no envelope id or idempotency key:
+    /// <c>"ing_" + lowerhex(SHA256(LP(domain, scope, METHOD, path, sender, correlationId, timestamp, lowerhex(SHA256(rawBody)))))[..32]</c>.
+    /// A replay inside the skew window then resolves to the same id and dedups at the receiver.
+    /// <paramref name="scope"/> is the org name (appliance) or orgId (control plane); <paramref name="path"/> and
+    /// <paramref name="correlationId"/> are the values that were signed (empty when the caller sent none).
+    /// </summary>
+    public static string DeriveIngressEnvelopeId(
+        string scope,
+        string method,
+        string path,
+        string sender,
+        string? correlationId,
+        string timestamp,
+        ReadOnlySpan<byte> rawBody)
+    {
+        var bodyHex = Convert.ToHexString(SHA256.HashData(rawBody)).ToLowerInvariant();
+        var canonical = EncodeLengthPrefixed(IngressEnvelopeIdDomain, scope, method.ToUpperInvariant(), path, sender,
+            correlationId ?? "", timestamp, bodyHex);
+        return "ing_" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(canonical))).ToLowerInvariant()[..32];
+    }
 }
 
 /// <summary>Record of approval signatures that already resolved a gate.</summary>
@@ -833,6 +857,15 @@ public sealed class OrgHttpIngressHost : IAsyncDisposable
                     await WriteJsonAsync(ctx.Response, 401, new { error = "Invalid webhook signature" }).ConfigureAwait(false);
                     return;
                 }
+
+                if (!ExternalIngressGuard.ValidateTarget(_engine.ActiveBundle.Spec, actorName, out var targetErr))
+                {
+                    await WriteJsonAsync(ctx.Response, 404, new { ok = false, error = targetErr }).ConfigureAwait(false);
+                    return;
+                }
+                if (string.IsNullOrEmpty(envId) && !string.IsNullOrWhiteSpace(_ingressHmacSecret))
+                    envId = SignedApprovalVerifier.DeriveIngressEnvelopeId(
+                        _engine.ActiveBundle.Spec.Name, method, path, sender, ctx.Request.Headers["X-Correlation-Id"], ts!, rawBody!);
 
                 var payload = new Dictionary<string, object?>(StringComparer.Ordinal);
                 try

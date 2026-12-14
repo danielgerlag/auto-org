@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from .bindings import extract_tunable_bounds
-from .kernel import OrgEnvelope, PythonOrgStepKernel
+from .kernel import OrgEnvelope, PythonOrgStepKernel, actor_instance_key
 
 
 @dataclass
@@ -71,12 +71,7 @@ def _evaluate_profile(
         if env.target not in kernel.actors:
             continue
         actor = kernel.actors[env.target]
-        key_field = actor["keyBy"]["name"] if actor.get("keyBy") else None
-        if key_field is not None:
-            raw_kv = env.payload.get(key_field)
-            ekey = str(raw_kv) if raw_kv is not None else env.correlation_id
-        else:
-            ekey = "__singleton__"
+        ekey = actor_instance_key(actor, env.payload)
         skey = f"{env.target}::{ekey}"
         st = states.get(skey) or kernel.create_initial_state(env.target)
         sess = kernel.begin_turn(env.target, ekey, st, env)

@@ -174,7 +174,28 @@ def validate_bindings_config(bindings: dict[str, Any], bundle: dict[str, Any] | 
                 if not math.isfinite(cval) or cval < 0.0:
                     raise OrgBindingsValidationError(f"[tools.{tname}].cost_usd_per_call must be a finite number >= 0 (got {cval}).")
 
+    for key in SERVER_TIMEOUT_KEYS:
+        server_timeout_sec(bindings, key)
+
     return validate_tunables(bindings, bundle) if bundle is not None else {}
+
+
+SERVER_TIMEOUT_KEYS = ("cluster_forward_timeout_sec", "orleans_response_timeout_sec")
+
+
+def server_timeout_sec(bindings: dict[str, Any], key: str, default: float | None = None) -> float | None:
+    """A validated `[server]` timeout in seconds, matching .NET `ServerBindingEntry` parsing: absent returns
+    `default`; present must be a finite number > 0."""
+    raw = (bindings.get("server") or {}).get(key)
+    if raw is None:
+        return default
+    try:
+        value = float(raw) if not isinstance(raw, bool) else math.nan
+    except (TypeError, ValueError):
+        value = math.nan
+    if not math.isfinite(value) or value <= 0.0:
+        raise OrgBindingsValidationError(f"[server].{key} must be a finite number > 0 (got '{raw}').")
+    return value
 
 
 def _iter_compaction_sections(bindings: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:

@@ -89,7 +89,9 @@ public sealed record ServerBindingEntry(
     string? JwtAudience = null,
     bool IngressRequireTimestamp = false,
     int IngressMaxSkewSeconds = 300,
-    string? AdminRole = null);
+    string? AdminRole = null,
+    double? ClusterForwardTimeoutSeconds = null,
+    double? OrleansResponseTimeoutSeconds = null);
 public sealed record SkillBindingEntry(string SourcePath);
 
 public sealed record OrgBindingsConfig(
@@ -283,6 +285,13 @@ public static class OrgBindingsLoader
                     && string.Equals(rts, "true", StringComparison.OrdinalIgnoreCase);
                 int maxSkew = currentProps.TryGetValue("ingress_max_skew_sec", out var msk) && int.TryParse(msk, NumberStyles.Integer, CultureInfo.InvariantCulture, out var msv) && msv > 0
                     ? msv : 300;
+                double? PositiveSeconds(string key)
+                {
+                    if (!currentProps.TryGetValue(key, out var raw)) return null;
+                    if (!double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out var v) || !double.IsFinite(v) || v <= 0)
+                        throw new OrgBindingsValidationException($"[server].{key} must be a finite number > 0 (got '{raw}').");
+                    return v;
+                }
                 serverBinding = new ServerBindingEntry(
                     IngressHmacSecret: currentProps.GetValueOrDefault("ingress_hmac_secret"),
                     EgressWebhookUrl: currentProps.GetValueOrDefault("egress_webhook_url"),
@@ -299,7 +308,9 @@ public static class OrgBindingsLoader
                     JwtAudience: currentProps.GetValueOrDefault("jwt_audience"),
                     IngressRequireTimestamp: reqTs,
                     IngressMaxSkewSeconds: maxSkew,
-                    AdminRole: currentProps.GetValueOrDefault("admin_role"));
+                    AdminRole: currentProps.GetValueOrDefault("admin_role"),
+                    ClusterForwardTimeoutSeconds: PositiveSeconds("cluster_forward_timeout_sec"),
+                    OrleansResponseTimeoutSeconds: PositiveSeconds("orleans_response_timeout_sec"));
             }
             else if (section.StartsWith("skills.", StringComparison.Ordinal))
             {

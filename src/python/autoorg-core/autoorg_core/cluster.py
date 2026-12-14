@@ -44,6 +44,9 @@ def pick_owner(actor_name: str, entity_key: str, peers: list[ClusterPeer]) -> Cl
     return best
 
 
+DEFAULT_FORWARD_TIMEOUT_SEC = 15.0
+
+
 class OrgClusterRouter:
     def __init__(
         self,
@@ -53,6 +56,8 @@ class OrgClusterRouter:
         peer_port: int = 8080,
         static_peers: list[ClusterPeer] | None = None,
         dns_cache_ttl_sec: float = 0.5,
+        cluster_secret: str | None = None,
+        forward_timeout_sec: float | None = None,
     ) -> None:
         self.self_peer_id = self_peer_id
         self.self_base_url = self_base_url.rstrip("/")
@@ -60,6 +65,8 @@ class OrgClusterRouter:
         self._peer_port = int(peer_port)
         self._static_peers = list(static_peers) if static_peers is not None else None
         self._ttl = float(dns_cache_ttl_sec)
+        self._cluster_secret = cluster_secret if cluster_secret and cluster_secret.strip() else None
+        self._forward_timeout = float(forward_timeout_sec) if forward_timeout_sec is not None else DEFAULT_FORWARD_TIMEOUT_SEC
         self._lock = threading.Lock()
         self._cached_at = 0.0
         self._cached_peers: list[ClusterPeer] = []
@@ -121,14 +128,17 @@ class OrgClusterRouter:
                 "ingressPod": ingress_pod,
                 "routedBy": self.self_peer_id,
             }).encode("utf-8")
+            headers = {"Content-Type": "application/json"}
+            if self._cluster_secret is not None:
+                headers["X-AutoOrg-Cluster-Secret"] = self._cluster_secret
             req = Request(
                 f"{owner.base_url}/internal/deliver",
                 data=body,
-                headers={"Content-Type": "application/json"},
+                headers=headers,
                 method="POST",
             )
             try:
-                with urlopen(req, timeout=15) as resp:
+                with urlopen(req, timeout=self._forward_timeout) as resp:
                     exec_pod = resp.headers.get("X-AutoOrg-Executed-Pod") or owner.peer_id
                     return (True, exec_pod)
             except HTTPError as exc:

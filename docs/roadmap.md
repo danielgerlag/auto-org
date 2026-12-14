@@ -60,7 +60,7 @@ Immutable single-org server (`src/maf/AutoOrg.Server`) configured statically at 
 - **Turnkey horizontal scaling.** Supports `--cluster none | rendezvous | orleans`:
   - `rendezvous`: Kubernetes Headless DNS + `OrgClusterRouter` + `PostgresActorStateStore` (`pg_advisory_lock` + `LoadOneAsync`) + 2-second autonomous stale-outbox reaper.
   - `orleans`: Native Microsoft Orleans 10.4.2 silo mesh with configurable `"AutoOrgStore"` persistence (Azure Table, Cosmos DB, ADO.NET/Postgres), tuned Kubernetes membership probes, and durable `IRemindable` human SLA timers.
-- **Built-in ingress, egress, and human gates.** Declarative `[ingress]` HTTP webhook endpoints and queue consumers (Azure Service Bus / Kafka), HMAC-signed webhook egress, and built-in Approval Inbox REST/UI + Teams/Slack webhook notifications with Entra ID role checks.
+- **Built-in ingress, egress, and human gates.** HTTP ingress (`POST /v1/ingress/{target}/{msgType}`), HMAC-signed webhook egress, and built-in Approval Inbox REST/UI + Teams/Slack webhook notifications with Entra ID role checks. Declarative `[ingress]` webhook endpoints and queue consumers (Azure Service Bus / Kafka) are planned, not implemented.
 - **No-code `extern fn` bindings (HTTP).** Bind `.aorg` `extern fn` declarations to external HTTP endpoints (`[externs.<name>] backend = "http"`) while keeping runtime `ensures` postcondition rollback intact.
 
 ### Phase 4B: Control-plane / API mode (Done)

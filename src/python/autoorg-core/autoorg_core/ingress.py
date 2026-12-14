@@ -65,6 +65,38 @@ def validate_external_ingress(ir: dict[str, Any], sender: str | None, msg_type: 
     return None
 
 
+def validate_external_ingress_target(ir: dict[str, Any], target: str | None) -> str | None:
+    """Mirrors .NET `ExternalIngressGuard.ValidateTarget`: public ingress may only address a declared actor
+    or agent, never the `External` output channel. Hosts answer an error with 404."""
+    if target == "External":
+        return "Target 'External' is the org output channel and cannot be addressed via external ingress."
+    declared = {a["name"] for a in ir.get("actors") or []} | {ag["name"] for ag in ir.get("agents") or []}
+    if not target or target not in declared:
+        return f"Unknown actor or agent '{target}'."
+    return None
+
+
+INGRESS_ENVELOPE_ID_DOMAIN = "autoorg.ingress_env.v1"
+
+
+def derive_ingress_envelope_id(
+    scope: str,
+    method: str,
+    path: str,
+    sender: str,
+    correlation_id: str | None,
+    timestamp: str,
+    raw_body: bytes,
+) -> str:
+    """Mirrors .NET `SignedApprovalVerifier.DeriveIngressEnvelopeId`: the envelope id of a verified signed
+    ingress request that carries no idempotency key, so an in-window replay dedups at the receiver."""
+    canonical = _encode_length_prefixed(
+        INGRESS_ENVELOPE_ID_DOMAIN, scope, method.upper(), path, sender, correlation_id or "", timestamp,
+        hashlib.sha256(raw_body).hexdigest(),
+    )
+    return "ing_" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:32]
+
+
 _GATE_BOUND_DOMAIN = "autoorg.approval.v2"
 _LEGACY_CONSUMED_RETENTION_SEC = 30 * 24 * 3600
 _MAX_CONSUMED_ENTRIES = 100_000
@@ -729,6 +761,16 @@ class OrgHttpIngressServer:
                         ):
                             self._json(401, {"error": "Invalid webhook signature"})
                             return
+
+                        target_err = validate_external_ingress_target(parent.engine.ir, actor)
+                        if target_err is not None:
+                            self._json(404, {"ok": False, "error": target_err})
+                            return
+                        if not env_id and parent.ingress_hmac_secret:
+                            env_id = derive_ingress_envelope_id(
+                                parent.engine.bundle.get("orgName") or parent.engine.ir.get("name") or "",
+                                "POST", request_path, sender, header_corr_id, ts or "", raw,
+                            )
 
                         try:
                             payload = json.loads(raw.decode("utf-8"))

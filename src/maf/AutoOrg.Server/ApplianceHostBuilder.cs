@@ -293,7 +293,8 @@ public static class ApplianceHostBuilder
                 options.HeadlessDnsHost,
                 options.EffectivePeerPort,
                 options.StaticPeers,
-                clusterSecret: clusterSecret);
+                clusterSecret: clusterSecret,
+                forwardTimeout: config.ServerBinding?.ClusterForwardTimeoutSeconds is { } fwdSec ? TimeSpan.FromSeconds(fwdSec) : null);
 
             engine.ClusterActorForwarder = async (actorName, key, env, receiverCommitOnly, forwardCt) =>
             {
@@ -467,12 +468,14 @@ public static class ApplianceHostBuilder
             var envId = obj["envelopeId"]?.GetValue<string>()
                 ?? ctx.Request.Headers["X-Idempotency-Key"].FirstOrDefault()
                 ?? ctx.Request.Headers["Idempotency-Key"].FirstOrDefault()
-                ?? $"env_{Guid.NewGuid():N}"[..16];
+                ?? security.KeylessIngressEnvelopeId(ctx, rawBody, engine.ActiveBundle.Spec.Name);
 
             if (!security.VerifyIngress(ctx, rawBody, out var ingErr))
                 return Results.Json(new { ok = false, error = ingErr }, statusCode: 401);
             if (!ServerSecurityPolicy.ValidateExternalIngressEnvelope(engine.ActiveBundle.Spec, sender, msgType, out var spoofErr))
                 return Results.Json(new { ok = false, error = spoofErr }, statusCode: 403);
+            if (!ExternalIngressGuard.ValidateTarget(engine.ActiveBundle.Spec, target, out var targetErr))
+                return Results.Json(new { ok = false, error = targetErr }, statusCode: 404);
 
             var payload = ServerJsonHelpers.ConvertPayload(obj["payload"]?.AsObject());
 
@@ -869,6 +872,12 @@ public static class ApplianceHostBuilder
                 o.ClusterId = $"autoorg-{bundle.Spec.Name.ToLowerInvariant()}";
                 o.ServiceId = $"autoorg-{bundle.Spec.Name.ToLowerInvariant()}";
             });
+            if (config.ServerBinding?.OrleansResponseTimeoutSeconds is { } responseTimeoutSec)
+            {
+                var responseTimeout = TimeSpan.FromSeconds(responseTimeoutSec);
+                silo.Configure<SiloMessagingOptions>(o => o.ResponseTimeout = responseTimeout);
+                silo.Configure<ClientMessagingOptions>(o => o.ResponseTimeout = responseTimeout);
+            }
             var provider = options.EffectiveOrleansProvider;
             if (provider == "memory")
             {
@@ -997,18 +1006,17 @@ public static class ApplianceHostBuilder
             var envId = obj["envelopeId"]?.GetValue<string>()
                 ?? ctx.Request.Headers["X-Idempotency-Key"].FirstOrDefault()
                 ?? ctx.Request.Headers["Idempotency-Key"].FirstOrDefault()
-                ?? $"env_{Guid.NewGuid():N}"[..16];
+                ?? security.KeylessIngressEnvelopeId(ctx, rawBody, bundle.Spec.Name);
             if (!security.VerifyIngress(ctx, rawBody, sender, envId, out var ingErr))
                 return Results.Json(new { ok = false, error = ingErr }, statusCode: 401);
             if (!ServerSecurityPolicy.ValidateExternalIngressEnvelope(bundle.Spec, sender, msgType, out var spoofErr))
                 return Results.Json(new { ok = false, error = spoofErr }, statusCode: 403);
+            if (!ExternalIngressGuard.ValidateTarget(bundle.Spec, target, out var targetErr))
+                return Results.Json(new { ok = false, error = targetErr }, statusCode: 404);
 
             var payload = ServerJsonHelpers.ConvertPayload(obj["payload"]?.AsObject());
 
             var actor = bundle.Spec.Actors.FirstOrDefault(a => a.Name == target);
-            var isAgent = actor is null && bundle.Spec.Agents.Any(a => a.Name == target);
-            if (actor is null && !isAgent)
-                return Results.NotFound(new { error = $"Unknown actor or agent '{target}'." });
 
             try
             {

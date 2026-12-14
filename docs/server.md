@@ -191,6 +191,10 @@ oidc_audience = "api://${AUTOORG_APP_ID}"
 approval_mode = "deferred"             # "interactive" | "auto" | "deferred" | "webhook"
 approval_hmac_secret = "${APPROVAL_HMAC_SECRET}"
 approval_role.FinanceLead = "*@finance.corp"
+
+# 5. Cluster timeouts (optional; each must be > 0)
+cluster_forward_timeout_sec = 15       # rendezvous peer forward HTTP timeout (default 15; API mode reads the host --bindings)
+# orleans_response_timeout_sec = 30    # Orleans grain call ResponseTimeout; unset keeps the Orleans default
 ```
 
 ---
@@ -359,7 +363,7 @@ Every `aorg-server` instance serves a live, **spec-aware OpenAPI 3.1.0** documen
 | `GET /docs` | Interactive API reference UI backed by `/openapi.json` (includes offline fallback renderer) |
 | `GET /healthz` | Health, active org name/version, `contractSha256`, `lawSha256`, cluster mode, pod identity |
 | `GET /ring` | Live Rendezvous or Orleans silo membership ring |
-| `POST /v1/ingress/{target}/{msgType}` (alias: `/ingress/{target}/{msgType}`) | Submit an external message envelope (`correlationId`, `sender`, `envelopeId`, `payload`). Accepts `X-Sender`, `X-Correlation-Id`, and `X-Idempotency-Key`/`Idempotency-Key` header fallbacks. Enforces 1 MiB body cap (`413`), `X-AutoOrg-Signature` HMAC (`401`), anti-spoofing (`403`), and contract/ACL/`ensures` (`422`) |
+| `POST /v1/ingress/{target}/{msgType}` (alias: `/ingress/{target}/{msgType}`) | Submit an external message envelope (`correlationId`, `sender`, `envelopeId`, `payload`). Accepts `X-Sender`, `X-Correlation-Id`, and `X-Idempotency-Key`/`Idempotency-Key` header fallbacks. Enforces 1 MiB body cap (`413`), `X-AutoOrg-Signature` HMAC (`401`), anti-spoofing (`403`), target must be a declared actor or agent and not `External` (`404`), and contract/ACL/`ensures` (`422`) |
 | `POST /internal/deliver` | Internal Rendezvous peer forwarding endpoint (mounted only when `--cluster rendezvous`; authenticated via `X-AutoOrg-Cluster-Secret`). `--cluster rendezvous` refuses to start without `--cluster-secret` / `AORG_CLUSTER_SECRET` unless the server is bound to `127.0.0.1`, `::1`, or `localhost` |
 | `GET /v1/state` / `GET /v1/state/{actor}/{key}` | Inspect persisted actor state (loads fresh state on distributed stores or Orleans grains) |
 | `GET /v1/memories/{storeName}` | Inspect canonical and quarantined staged entries |
@@ -392,6 +396,14 @@ X-AutoOrg-Signature = "sha256=" + lowercase_hex( HMAC-SHA256( UTF8(ingress_hmac_
 | `rawBody` | The exact request body bytes |
 
 Example: `POST /v1/ingress/Gate/Claim`, sender `Employee`, correlation `corr-1`, idempotency key `idem1`, timestamp `1700000000`, body `{"x":1}` signs the bytes `4:POST;22:/v1/ingress/Gate/Claim;8:Employee;6:corr-1;5:idem1;10:1700000000` + newline + `{"x":1}`. `ingress_require_timestamp` is accepted for compatibility and no longer changes anything, because the timestamp is always required.
+
+**Envelope id of a keyless signed request.** When the request carries no `envelopeId`, `X-Idempotency-Key`, or `Idempotency-Key`, the server derives the envelope id from the signed fields, so a replay inside the skew window is applied once:
+
+```
+envelopeId = "ing_" + first 32 chars of lowercase_hex( SHA-256( UTF8( LP("autoorg.ingress_env.v1", scope, METHOD, path, sender, correlationId, timestamp, lowercase_hex(SHA-256(rawBody))) ) ) )
+```
+
+`scope` is the org name in appliance mode and the `orgId` in API mode; `correlationId` is the signed value (empty when the caller sent none, even though the server then mints one). Two deliberate identical requests in the same second therefore count as one; send an idempotency key to tell them apart. Without `ingress_hmac_secret` the server mints a random id. The standalone hosts (`OrgHttpIngressHost`, Python `OrgHttpIngressServer`) apply the same rule with the org name as `scope`.
 
 ### Request & response examples
 

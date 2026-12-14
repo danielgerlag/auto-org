@@ -111,7 +111,8 @@ public static class ControlPlaneHostBuilder
                 options.HeadlessDnsHost,
                 options.EffectivePeerPort,
                 options.StaticPeers,
-                clusterSecret: clusterSecret);
+                clusterSecret: clusterSecret,
+                forwardTimeout: baseBindings?.Server?.ClusterForwardTimeoutSeconds is { } fwdSec ? TimeSpan.FromSeconds(fwdSec) : null);
         }
 
         MountedOrg BuildMountedOrg(OrgDeploymentRecord rec)
@@ -600,19 +601,20 @@ public static class ControlPlaneHostBuilder
             var envId = obj["envelopeId"]?.GetValue<string>()
                 ?? ctx.Request.Headers["X-Idempotency-Key"].FirstOrDefault()
                 ?? ctx.Request.Headers["Idempotency-Key"].FirstOrDefault()
-                ?? $"env_{Guid.NewGuid():N}"[..16];
+                ?? m.OrgSecurity.KeylessIngressEnvelopeId(ctx, rawBody, orgId);
             if (!m.OrgSecurity.VerifyIngress(ctx, rawBody, out var ingErr))
                 return Results.Json(new { ok = false, error = ingErr }, statusCode: 401);
             if (!ServerSecurityPolicy.ValidateExternalIngressEnvelope(m.Engine.ActiveBundle.Spec, sender, msgType, out var spoofErr))
                 return Results.Json(new { ok = false, error = spoofErr }, statusCode: 403);
+            if (!ExternalIngressGuard.ValidateTarget(m.Engine.ActiveBundle.Spec, target, out var targetErr))
+                return Results.Json(new { ok = false, error = targetErr, orgId }, statusCode: 404);
 
             var payload = ServerJsonHelpers.ConvertPayload(obj["payload"]?.AsObject());
             currentIngressPod.Value = options.PodIp;
             var priorOutCount = m.Engine.GetExternalOutputs(corrId).Count;
             try
             {
-                await m.Engine.SubmitExternalAsync(corrId, sender, target, msgType, payload, envId, reqCt,
-                    receiverCommitOnly: obj["receiverCommitOnly"]?.GetValue<bool>() ?? false);
+                await m.Engine.SubmitExternalAsync(corrId, sender, target, msgType, payload, envId, reqCt);
             }
             catch (OrgSecurityViolationException ex)
             {
@@ -682,7 +684,8 @@ public static class ControlPlaneHostBuilder
                 currentIngressPod.Value = ingress;
                 try
                 {
-                    await m.Engine.SubmitExternalAsync(corrId, sender, target, msgType, payload, envId, reqCt);
+                    await m.Engine.SubmitExternalAsync(corrId, sender, target, msgType, payload, envId, reqCt,
+                        receiverCommitOnly: obj["receiverCommitOnly"]?.GetValue<bool>() ?? false);
                 }
                 catch (OrgSecurityViolationException ex)
                 {

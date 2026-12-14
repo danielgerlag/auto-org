@@ -1,6 +1,7 @@
 """Multi-node clustered Python/LangGraph host for Kubernetes horizontal scale testing."""
 from __future__ import annotations
 
+import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import logging
@@ -15,6 +16,7 @@ import uuid
 import psycopg
 
 from autoorg import AutoOrgLangGraphEngine, OrgClusterRouter, ProofPolicy
+from autoorg_core.bindings import server_timeout_sec
 
 BUNDLE_PATH = Path(os.environ.get("BUNDLE_PATH", "/app/order-mesh.orgir.json"))
 BINDINGS_PATH = Path(os.environ.get("BINDINGS_PATH", "/app/aorg.k8s.toml"))
@@ -23,6 +25,7 @@ POD_IP = os.environ.get("POD_IP", "127.0.0.1")
 POD_NAME = os.environ.get("POD_NAME", os.uname().nodename)
 HEADLESS_HOST = os.environ.get("CLUSTER_HEADLESS_HOST")
 PEER_PORT = int(os.environ.get("CLUSTER_PORT", "8080"))
+CLUSTER_SECRET = os.environ.get("AORG_CLUSTER_SECRET") or None
 
 _ingress_local = threading.local()
 _logger = logging.getLogger(__name__)
@@ -67,7 +70,6 @@ def _ensure_tables() -> None:
 
 
 _ensure_tables()
-router = OrgClusterRouter(POD_IP, f"http://{POD_IP}:{PEER_PORT}", headless_dns_host=HEADLESS_HOST, peer_port=PEER_PORT)
 bundle = json.loads(BUNDLE_PATH.read_text(encoding="utf-8"))
 
 
@@ -97,6 +99,11 @@ engine = AutoOrgLangGraphEngine(
     tools={"InventoryApi": _inventory_tool, "PaymentApi": _payment_tool},
     approval_handler=None,  # Park high-value orders cleanly for explicit out-of-band ApprovalGranted!
     proof_policy=ProofPolicy.DEV_BFS,
+)
+router = OrgClusterRouter(
+    POD_IP, f"http://{POD_IP}:{PEER_PORT}", headless_dns_host=HEADLESS_HOST, peer_port=PEER_PORT,
+    cluster_secret=CLUSTER_SECRET,
+    forward_timeout_sec=server_timeout_sec(engine.bindings, "cluster_forward_timeout_sec"),
 )
 
 
@@ -187,6 +194,9 @@ class Handler(BaseHTTPRequestHandler):
                 )
                 return
             if path == "/internal/deliver":
+                if CLUSTER_SECRET and not hmac.compare_digest(self.headers.get("X-AutoOrg-Cluster-Secret") or "", CLUSTER_SECRET):
+                    self._send_json(401, {"error": "Invalid or missing X-AutoOrg-Cluster-Secret."})
+                    return
                 receiver_commit_only = body.get("receiverCommitOnly", False)
                 if not isinstance(receiver_commit_only, bool):
                     self._send_json(400, {"error": "receiverCommitOnly must be a boolean"})

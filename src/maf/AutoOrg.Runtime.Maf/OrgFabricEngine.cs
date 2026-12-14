@@ -49,6 +49,8 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _threadLocks = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, byte> _deliveringBatches = new(StringComparer.Ordinal);
     private readonly AsyncLocal<Queue<Func<Task>>?> _activeLocalQueue = new();
+    // Agent emits made while a persisted batch flushes; drained before that batch is acknowledged.
+    private readonly AsyncLocal<Queue<OrgEnvelope>?> _batchAgentEmits = new();
     private readonly List<FlightEvent> _flightLog = [];
     private readonly List<ExternalOutputEvent> _externalOutputs = [];
     private readonly HashSet<string> _escalations = new(StringComparer.Ordinal);
@@ -463,7 +465,12 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
     }
 
     private void EnqueueForCorrelation(OrgEnvelope env, CancellationToken ct)
-        => _activeLocalQueue.Value!.Enqueue(() => DispatchEnvelopeAsync(env, ct));
+    {
+        if (_batchAgentEmits.Value is { } batchEmits)
+            batchEmits.Enqueue(env);
+        else
+            _activeLocalQueue.Value!.Enqueue(() => DispatchEnvelopeAsync(env, ct));
+    }
 
     public async Task SubmitExternalAsync(
         string correlationId,
@@ -490,14 +497,20 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
 
         // Each call owns its drain so callbacks never wait on their caller's correlation lock.
         var prev = _activeLocalQueue.Value;
+        var prevBatchEmits = _batchAgentEmits.Value;
         var local = new Queue<Func<Task>>();
         local.Enqueue(() => DispatchEnvelopeAsync(env, ct, receiverCommitOnly ? [] : null));
         _activeLocalQueue.Value = local;
+        _batchAgentEmits.Value = null;
         try
         {
             while (local.TryDequeue(out var next)) await next().ConfigureAwait(false);
         }
-        finally { _activeLocalQueue.Value = prev; }
+        finally
+        {
+            _activeLocalQueue.Value = prev;
+            _batchAgentEmits.Value = prevBatchEmits;
+        }
     }
 
     private async Task DispatchEnvelopeAsync(OrgEnvelope env, CancellationToken ct,
@@ -967,19 +980,29 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
             {
                 await using var lease = await TryLeaseBatchAsync(actor, key, batch, ct).ConfigureAwait(false);
                 if (lease is null) return;
+                var outerBatchEmits = _batchAgentEmits.Value;
                 try
                 {
                     // Losing the lease cancels this token: the new holder owns the remaining effects and the ack.
                     var leaseCt = lease.Token;
+                    var agentEmits = new Queue<OrgEnvelope>();
+                    _batchAgentEmits.Value = agentEmits;
                     await FlushOutboxAsync(batch.CorrelationId, actor, key, batch, leaseCt, descendants).ConfigureAwait(false);
                     foreach (var envelope in batch.ReplayEnvelopes)
                         await DispatchEnvelopeAsync(envelope, leaseCt, descendants).ConfigureAwait(false);
+                    // Agent emits live only in memory, so hand each to its receiver before the ack makes the batch unrecoverable.
+                    while (agentEmits.TryDequeue(out var emitted))
+                        await DispatchEnvelopeAsync(emitted, leaseCt, descendants).ConfigureAwait(false);
                     await ActorStore.AcknowledgeAsync(actor.Name, key, batch.BatchId, leaseCt).ConfigureAwait(false);
                     lease.MarkAcknowledged();
                 }
                 catch (OperationCanceledException) when (lease.Lost && !ct.IsCancellationRequested)
                 {
                     return;
+                }
+                finally
+                {
+                    _batchAgentEmits.Value = outerBatchEmits;
                 }
             }
             foreach (var child in descendants)

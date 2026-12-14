@@ -30,7 +30,7 @@ from autoorg_core.actor_store import (
 from autoorg_core.bindings import load_bindings, validate_bindings_config, validate_tunables
 from autoorg_core.budget import BudgetSnapshot, CorrelationBudgetTracker
 from autoorg_core.bundle import OrgBundleIntegrityError, ProofPolicy, can_hot_swap, verify_bundle_integrity
-from autoorg_core.kernel import ActorInstanceState, OrgEnvelope, PythonOrgStepKernel
+from autoorg_core.kernel import ActorInstanceState, OrgEnvelope, PythonOrgStepKernel, actor_instance_key
 from autoorg_core.memory_backends import ScopedMemoryBroker
 from autoorg_core.schedulers import (
     ActorTimerScheduler,
@@ -971,15 +971,19 @@ class AutoOrgLangGraphEngine:
                         )
                     if escalated and not emitted:
                         self.escalations.append(f"{ag['escalatesToRole']}:{corr_id}:AgentEscalated")
-                    for em in emitted:
-                        queue.append(em)
+                    if source is None:
+                        queue.extend(emitted)
+                    else:
+                        # These emits exist only in this in-memory queue, so they go ahead of the source batch's ack.
+                        at = next((i for i, item in enumerate(queue) if item.get("__ack_batch") and all(
+                            item.get(k) == source[k] for k in ("actor", "key", "batch_id"))), len(queue))
+                        queue[at:at] = [{**em, "receiver_commit_only": True, "__batch": dict(source)} for em in emitted]
                     continue
 
                 if target in self.kernel.actors:
                     with self._upgrade_lock:
                         actor_default = self.kernel.actors[target]
-                        key_field_default = actor_default["keyBy"]["name"] if actor_default.get("keyBy") else None
-                        ekey = str(raw["payload"].get(key_field_default, corr_id)) if key_field_default else "__singleton__"
+                        ekey = actor_instance_key(actor_default, raw["payload"])
                         snap_key = f"{target}::{ekey}"
                         pinned = self._draining_bundles.get(snap_key)
                         active_bundle = pinned[0] if pinned is not None else self.bundle

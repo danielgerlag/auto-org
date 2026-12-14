@@ -432,6 +432,26 @@ public sealed class ServerSecurityPolicy
         => VerifyIngress(ctx, rawBody, out error);
 
     /// <summary>
+    /// Envelope id for a keyless ingress request. With <c>ingress_hmac_secret</c> set (the request is then only
+    /// accepted once verified), the id is derived from the signed fields so an in-window replay dedups (see
+    /// <see cref="SignedApprovalVerifier.DeriveIngressEnvelopeId"/>); without it a random id is minted as before.
+    /// </summary>
+    public string KeylessIngressEnvelopeId(HttpContext ctx, string rawBody, string scope)
+    {
+        if (string.IsNullOrWhiteSpace(_ingressSecret))
+            return $"env_{Guid.NewGuid():N}"[..16];
+        var (sender, correlationId, _) = ResolveSignedIngressFields(ctx, rawBody);
+        return SignedApprovalVerifier.DeriveIngressEnvelopeId(
+            scope,
+            ctx.Request.Method,
+            ctx.Request.Path.Value ?? "/",
+            sender,
+            correlationId,
+            ctx.Request.Headers["X-AutoOrg-Timestamp"].FirstOrDefault() ?? "",
+            Encoding.UTF8.GetBytes(rawBody));
+    }
+
+    /// <summary>
     /// Resolves the signed ingress fields: body <c>sender</c>, else <c>X-Sender</c>, else <c>External</c>;
     /// body <c>correlationId</c>, else <c>X-Correlation-Id</c>, else empty; body <c>envelopeId</c>, else
     /// <c>X-Idempotency-Key</c>, else <c>Idempotency-Key</c>, else empty.

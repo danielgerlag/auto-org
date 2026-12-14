@@ -3,7 +3,8 @@
 \* (modeling `ServerSecurityPolicy` in `src/maf/AutoOrg.Server/ServerSecurity.cs`):
 \*   - Split public (`:8080`) vs. admin/internal (`:8081`) Kestrel port isolation
 \*   - Timestamped replay-protected ingress HMAC (`ingress_require_timestamp`, `MaxSkew`)
-\*   - Idempotent `envelopeId` deduplication for in-window captured replays
+\*   - Idempotent `envelopeId` deduplication for in-window captured replays (a keyless signed request's
+\*     `envelopeId` is derived from its signed fields, `DeriveIngressEnvelopeId`, so a replay carries the same `env`)
 \*   - Constant-time `X-AutoOrg-Cluster-Secret` authentication on `/internal/deliver`
 \*   - Bearer `admin_api_key` / OIDC JWT authentication on read/admin/UI endpoints
 \*   - Role-bound JWT / HMAC authorization on human approval decisions

@@ -257,14 +257,17 @@ To scale `AutoOrgLangGraphEngine` horizontally across multiple Kubernetes pods b
 3. Run a 2-second background daemon thread calling `engine.recover_stale_distributed_outboxes(min_age_seconds=3.0)` so any outbox interrupted by a pod `SIGKILL` is completed idempotently by a surviving pod.
 
 ```python
-import threading, time
+import os, threading, time
 from autoorg import AutoOrgLangGraphEngine, OrgClusterRouter
+from autoorg_core.bindings import server_timeout_sec
 
 router = OrgClusterRouter(
     self_peer_id=pod_ip,
     self_base_url=f"http://{pod_ip}:8080",
     headless_dns_host="autoorg-python-headless.autoorg-scale.svc.cluster.local",
     peer_port=8080,
+    cluster_secret=os.environ.get("AORG_CLUSTER_SECRET"),  # sent as X-AutoOrg-Cluster-Secret, like .NET
+    forward_timeout_sec=server_timeout_sec(engine.bindings, "cluster_forward_timeout_sec"),  # default 15
 )
 
 def forward_actor(actor_name: str, key: str, env: dict) -> bool:

@@ -15,6 +15,15 @@ from typing import Any
 
 TIMER_SENDER = "__timer__"
 REMINDER_SENDER = "__reminder__"
+SINGLETON_KEY = "__singleton__"
+
+
+def actor_instance_key(actor: dict[str, Any], payload: dict[str, Any]) -> str:
+    """Instance key for an envelope addressed to `actor`. Unkeyed actors, and keyed actors whose key
+    field is missing or null, use `SINGLETON_KEY`, matching .NET `OrgFabricEngine`."""
+    key_by = actor.get("keyBy")
+    value = payload.get(key_by["name"]) if key_by else None
+    return SINGLETON_KEY if value is None else str(value)
 
 
 def timer_msg_type(name: str) -> str:
