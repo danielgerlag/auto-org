@@ -79,7 +79,8 @@ export default defineConfig({
           { text: 'MAF (.NET) Integration', link: '/maf-guide' },
           { text: 'LangGraph (Python) Integration', link: '/langgraph-guide' },
           { text: 'Deploying to Azure', link: '/deploy-azure' },
-          { text: 'Deploying to AWS', link: '/deploy-aws' }
+          { text: 'Deploying to AWS', link: '/deploy-aws' },
+          { text: 'Deploying to Google Cloud', link: '/deploy-gcp' }
         ]
       },
       {
@@ -137,7 +138,8 @@ export default defineConfig({
           { text: 'MAF (.NET) Integration', link: '/maf-guide' },
           { text: 'LangGraph (Python) Integration', link: '/langgraph-guide' },
           { text: 'Deploying to Azure', link: '/deploy-azure' },
-          { text: 'Deploying to AWS', link: '/deploy-aws' }
+          { text: 'Deploying to AWS', link: '/deploy-aws' },
+          { text: 'Deploying to Google Cloud', link: '/deploy-gcp' }
         ]
       },
       {

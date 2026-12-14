@@ -1,0 +1,177 @@
+locals {
+  labels = merge({ project = var.project_label }, var.labels)
+
+  is_run       = var.platform == "cloudrun"
+  is_vm        = var.platform == "compute"
+  api_mode     = var.server_mode == "api"
+  use_orleans  = var.orleans_provider != "none"
+  use_redis    = var.orleans_provider == "redis"
+  need_sql     = var.state_store == "postgres" || var.orleans_provider == "postgres" || local.api_mode
+  use_nat      = local.is_vm || var.vpc_egress == "all-traffic"
+  use_https    = var.load_balancer && var.domain != ""
+  foundry      = var.model_provider == "foundry"
+  azure_secret = local.foundry && nonsensitive(var.azure_client_secret != "")
+
+  ghcr  = startswith(var.image, "ghcr.io/")
+  image = local.ghcr ? "${var.region}-docker.pkg.dev/${var.project_id}/${google_artifact_registry_repository.ghcr[0].repository_id}/${trimprefix(var.image, "ghcr.io/")}" : var.image
+
+  org_source  = var.org_file != "" ? var.org_file : var.org_url
+  org_bundle  = endswith(lower(local.org_source), ".orgir.json")
+  org_object  = local.org_bundle ? "org.orgir.json" : "org.aorg"
+  org_content = var.org_file != "" ? file(var.org_file) : try(data.http.org[0].response_body, "")
+
+  model_id = var.model_id != "" ? var.model_id : "gpt-5.4-mini"
+  tiers = [
+    "fast-llm", "sales-llm", "legal-llm", "default-llm", "support-llm", "org-llm", "chat-llm", "ops-llm",
+    "builder-llm", "reviewer-llm", "coding-frontier", "adversarial-alt-family", "writer-llm", "director-llm",
+    "qa-llm", "triage-llm", "village-llm", "standard",
+  ]
+
+  bindings = templatefile("${path.module}/templates/aorg.toml.tftpl", {
+    state_store    = var.state_store
+    model_provider = var.model_provider
+    model_id       = local.model_id
+    tiers          = local.tiers
+  })
+
+  # Environment shared by both platforms. Secret values are added per platform.
+  server_env = merge(
+    {
+      AORG_HOST       = "0.0.0.0"
+      AORG_MODE       = var.server_mode
+      AORG_BINDINGS   = "/config/aorg.toml"
+      AORG_APPROVALS  = "deferred"
+      AORG_CLUSTER    = local.use_orleans ? "orleans" : "none"
+      AORG_UI         = local.use_orleans ? "false" : "true"
+      AORG_ADMIN_PORT = var.enable_admin_port ? "8081" : ""
+    },
+    local.api_mode ? {} : (local.org_bundle ? {
+      AORG_BUNDLE       = "/config/org.orgir.json"
+      AORG_PROOF_POLICY = "dev"
+      } : {
+      AORG_SPEC = "/config/org.aorg"
+    }),
+    local.need_sql ? {
+      PG_HOST     = google_sql_database_instance.db[0].private_ip_address
+      PG_DATABASE = var.db_name
+      PG_USER     = var.db_user
+    } : {},
+    local.use_orleans ? { ORLEANS_PROVIDER = var.orleans_provider } : {},
+    local.foundry ? {
+      FOUNDRY_ENDPOINT = var.foundry_endpoint
+      AZURE_TENANT_ID  = var.azure_tenant_id
+      AZURE_CLIENT_ID  = var.azure_client_id
+    } : {},
+  )
+
+  # Environment variable name => Secret Manager secret id.
+  server_secrets = merge(
+    {
+      ADMIN_API_KEY       = google_secret_manager_secret.admin_api_key.secret_id
+      AORG_CLUSTER_SECRET = google_secret_manager_secret.cluster_secret.secret_id
+    },
+    local.need_sql ? { PG_PASSWORD = google_secret_manager_secret.db_password[0].secret_id } : {},
+    local.use_orleans ? { ORLEANS_STORAGE_CONN = google_secret_manager_secret.orleans_conn[0].secret_id } : {},
+    local.azure_secret ? { AZURE_CLIENT_SECRET = google_secret_manager_secret.azure_client_secret[0].secret_id } : {},
+  )
+}
+
+resource "terraform_data" "checks" {
+  input = var.platform
+
+  lifecycle {
+    precondition {
+      condition     = !local.use_orleans || local.is_vm
+      error_message = "orleans_provider needs platform=compute. Cloud Run instances do not accept connections from each other, so silos cannot form a mesh."
+    }
+    precondition {
+      condition     = !local.api_mode || !local.use_orleans
+      error_message = "server_mode=api does not support Orleans clustering. Use orleans_provider=none; the control plane scales across instances through PostgreSQL."
+    }
+    precondition {
+      condition     = var.state_store != "gcs" || local.is_run
+      error_message = "state_store=gcs needs platform=cloudrun."
+    }
+    precondition {
+      condition     = var.state_store != "gcs" || !local.api_mode
+      error_message = "server_mode=api keeps the org registry in PostgreSQL. Use state_store=postgres."
+    }
+    precondition {
+      condition     = var.state_store != "gcs" || !local.use_orleans
+      error_message = "state_store=gcs is a single-writer file store and cannot back an Orleans mesh."
+    }
+    precondition {
+      condition     = var.load_balancer || (local.is_run && var.allowed_cidr == "0.0.0.0/0")
+      error_message = "load_balancer=false exposes the run.app URL to every address. It needs platform=cloudrun and allowed_cidr=0.0.0.0/0."
+    }
+    precondition {
+      condition     = var.domain == "" || var.load_balancer
+      error_message = "domain needs load_balancer=true."
+    }
+    precondition {
+      condition     = !(local.is_run && var.cpu_architecture == "ARM64")
+      error_message = "Cloud Run runs x86_64 only. Use platform=compute for ARM64."
+    }
+  }
+}
+
+resource "random_id" "suffix" {
+  byte_length = 3
+}
+
+resource "google_project_service" "apis" {
+  for_each = toset(concat(
+    [
+      "compute.googleapis.com",
+      "secretmanager.googleapis.com",
+      "storage.googleapis.com",
+      "artifactregistry.googleapis.com",
+      "iam.googleapis.com",
+    ],
+    local.is_run ? ["run.googleapis.com"] : ["logging.googleapis.com"],
+    local.need_sql ? ["sqladmin.googleapis.com", "servicenetworking.googleapis.com"] : [],
+    local.use_redis ? ["redis.googleapis.com", "servicenetworking.googleapis.com"] : [],
+  ))
+  service            = each.value
+  disable_on_destroy = false
+}
+
+data "http" "org" {
+  count = var.org_file == "" && !local.api_mode ? 1 : 0
+  url   = var.org_url
+
+  lifecycle {
+    postcondition {
+      condition     = self.status_code == 200 && length(self.response_body) > 0
+      error_message = "org_url did not return a file."
+    }
+  }
+}
+
+# Cloud Run pulls only from Artifact Registry, Container Registry, and Docker Hub.
+# A remote repository proxies ghcr.io so the published image works unchanged.
+resource "google_artifact_registry_repository" "ghcr" {
+  count         = local.ghcr ? 1 : 0
+  location      = var.region
+  repository_id = "${var.name}-ghcr"
+  description   = "Pull-through cache for ghcr.io."
+  format        = "DOCKER"
+  mode          = "REMOTE_REPOSITORY"
+
+  remote_repository_config {
+    description = "ghcr.io"
+    docker_repository {
+      custom_repository {
+        uri = "https://ghcr.io"
+      }
+    }
+  }
+
+  depends_on = [google_project_service.apis]
+}
+
+resource "google_service_account" "runtime" {
+  account_id   = "${var.name}-run"
+  display_name = "aorg-server runtime (${var.name})"
+  depends_on   = [google_project_service.apis]
+}
