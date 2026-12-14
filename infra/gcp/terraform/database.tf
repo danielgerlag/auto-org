@@ -44,6 +44,10 @@ resource "google_sql_user" "aorg" {
   name     = var.db_user
   instance = google_sql_database_instance.db[0].name
   password = random_password.db[0].result
+
+  # The server's tables belong to this role, so PostgreSQL refuses to drop it while the database
+  # exists. Deleting the instance removes it.
+  deletion_policy = "ABANDON"
 }
 
 resource "google_redis_instance" "orleans" {
