@@ -42,7 +42,7 @@ org EnterpriseOrderFlow version "2.0.0" {
     }
 
     on req: OrderSubmitted from Customer {
-      require !approved
+      require !approved && req.amount >= 0
       let gate = decide OrderGate(req.amount, req.risk)
       if gate == "AutoApprove" {
         approved = true

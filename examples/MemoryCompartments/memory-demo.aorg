@@ -97,7 +97,7 @@ org MemoryCompartments version "0.1.0" {
     }
 
     on r: TriageReport from TriageAgent {
-      require !closed
+      require !closed && !needs_security
       if r.suspected_exploit {
         needs_security = true
         emit TriageReport(alert_id, r.service, true, r.action_plan) -> SecurityAgent
