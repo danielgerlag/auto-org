@@ -1,22 +1,23 @@
 locals {
   labels = merge({ project = var.project_label }, var.labels)
 
-  is_run       = var.platform == "cloudrun"
-  is_vm        = var.platform == "compute"
-  api_mode     = var.server_mode == "api"
-  use_orleans  = var.orleans_provider != "none"
-  use_redis    = var.orleans_provider == "redis"
-  need_sql     = var.state_store == "postgres" || var.orleans_provider == "postgres" || local.api_mode
-  use_nat      = local.is_vm || var.vpc_egress == "all-traffic"
-  use_https    = var.load_balancer && var.domain != ""
-  foundry      = var.model_provider == "foundry"
+  is_run      = var.platform == "cloudrun"
+  is_vm       = var.platform == "compute"
+  org_source  = var.org_file != "" ? var.org_file : var.org_url
+  server_mode = var.server_mode != "" ? var.server_mode : (local.org_source == "" ? "api" : "appliance")
+  api_mode    = local.server_mode == "api"
+  use_orleans = var.orleans_provider != "none"
+  use_redis   = var.orleans_provider == "redis"
+  need_sql    = var.state_store == "postgres" || var.orleans_provider == "postgres" || local.api_mode
+  use_nat     = local.is_vm || var.vpc_egress == "all-traffic"
+  use_https   = var.load_balancer && var.domain != ""
+  foundry     = var.model_provider == "foundry"
   azure_secret = local.foundry && nonsensitive(var.azure_client_secret != "")
 
   ghcr  = startswith(var.image, "ghcr.io/")
   image = local.ghcr ? "${var.region}-docker.pkg.dev/${var.project_id}/${google_artifact_registry_repository.ghcr[0].repository_id}/${trimprefix(var.image, "ghcr.io/")}" : var.image
 
-  org_source  = var.org_file != "" ? var.org_file : var.org_url
-  org_bundle  = endswith(lower(local.org_source), ".orgir.json")
+  org_bundle  = endswith(lower(split("?", local.org_source)[0]), ".orgir.json")
   org_object  = local.org_bundle ? "org.orgir.json" : "org.aorg"
   org_content = var.org_file != "" ? file(var.org_file) : try(data.http.org[0].response_body, "")
 
@@ -38,7 +39,7 @@ locals {
   server_env = merge(
     {
       AORG_HOST       = "0.0.0.0"
-      AORG_MODE       = var.server_mode
+      AORG_MODE       = local.server_mode
       AORG_BINDINGS   = "/config/aorg.toml"
       AORG_APPROVALS  = "deferred"
       AORG_CLUSTER    = local.use_orleans ? "orleans" : "none"
@@ -46,11 +47,11 @@ locals {
       AORG_ADMIN_PORT = var.enable_admin_port ? "8081" : ""
     },
     local.api_mode ? {} : (local.org_bundle ? {
-      AORG_BUNDLE       = "/config/org.orgir.json"
-      AORG_PROOF_POLICY = "dev"
+      AORG_BUNDLE = "/config/org.orgir.json"
       } : {
       AORG_SPEC = "/config/org.aorg"
     }),
+    var.proof_policy != "" ? { AORG_PROOF_POLICY = var.proof_policy } : {},
     local.need_sql ? {
       PG_HOST     = google_sql_database_instance.db[0].private_ip_address
       PG_DATABASE = var.db_name
@@ -80,6 +81,10 @@ resource "terraform_data" "checks" {
   input = var.platform
 
   lifecycle {
+    precondition {
+      condition     = local.api_mode || local.org_source != ""
+      error_message = "server_mode=appliance requires org_file or org_url."
+    }
     precondition {
       condition     = !local.use_orleans || local.is_vm
       error_message = "orleans_provider needs platform=compute. Cloud Run instances do not accept connections from each other, so silos cannot form a mesh."

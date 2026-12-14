@@ -20,6 +20,7 @@ public interface IAwsCloud
     string Region { get; }
     Task<string> GetAccountIdAsync(CancellationToken ct);
     Task<bool> StackExistsAsync(string stackName, CancellationToken ct);
+    Task<IReadOnlySet<string>?> GetStackParameterKeysAsync(string stackName, CancellationToken ct) => Task.FromResult<IReadOnlySet<string>?>(null);
     Task EnsureBucketAsync(string bucket, CancellationToken ct);
     Task UploadAsync(string bucket, string key, byte[] body, string contentType, CancellationToken ct);
     Task<AwsPreview> ApplyAsync(AwsStackRequest request, bool execute, TextWriter progress, CancellationToken ct);
@@ -158,6 +159,9 @@ public static class AwsDeployRunner
         }
 
         var exists = await cloud.StackExistsAsync(options.StackName, ct).ConfigureAwait(false);
+        var existingKeys = exists
+            ? await cloud.GetStackParameterKeysAsync(options.StackName, ct).ConfigureAwait(false)
+            : null;
         if (string.IsNullOrWhiteSpace(options.AllowedCidr) && !exists)
         {
             var resolve = callerCidr ?? DefaultCallerCidrAsync;
@@ -173,7 +177,8 @@ public static class AwsDeployRunner
             orgUrl,
             orgUrl is null ? null : bucket,
             templateUrl,
-            templateBody);
+            templateBody,
+            existingKeys);
         stdout.Write(AwsDeployPlanner.Format(plan));
 
         var request = new AwsStackRequest(plan.StackName, plan.TemplateUrl, plan.TemplateBody, plan.Parameters, exists, options.Tags);
@@ -339,6 +344,24 @@ public sealed class AwsSdkCloud : IAwsCloud
         catch (AmazonServiceException ex) when (IsMissingStack(ex))
         {
             return false;
+        }
+    }
+
+    public async Task<IReadOnlySet<string>?> GetStackParameterKeysAsync(string stackName, CancellationToken ct)
+    {
+        try
+        {
+            var response = await _cfn.DescribeStacksAsync(new DescribeStacksRequest { StackName = stackName }, ct).ConfigureAwait(false);
+            if (response.Stacks.Count == 0)
+                return null;
+            return response.Stacks[0].Parameters
+                .Select(p => p.ParameterKey)
+                .Where(k => !string.IsNullOrWhiteSpace(k))
+                .ToHashSet(StringComparer.Ordinal);
+        }
+        catch (AmazonServiceException ex) when (IsMissingStack(ex))
+        {
+            return null;
         }
     }
 
