@@ -67,7 +67,8 @@ public static partial class OrgModelChecker
         var ids = raw.Select(v => v as string).Distinct(StringComparer.Ordinal).ToList();
         if (ids.Count < 2 || ids.Count > MaxSymmetricIds || ids.Any(i => i is null or "")) return null;
         var idSet = new HashSet<string>(ids!, StringComparer.Ordinal);
-        if (ids.Any(i => double.TryParse(i, NumberStyles.Float, CultureInfo.InvariantCulture, out _))) return null;
+        // Coercions the evaluator applies to strings (numbers, booleans) must not tell the values apart.
+        if (ids.Any(i => double.TryParse(i, NumberStyles.Float, CultureInfo.InvariantCulture, out _) || bool.TryParse(i, out _))) return null;
         if (ids.Select(i => i!.Length).Distinct().Count() != 1) return null;
 
         bool Partial(IEnumerable<object?> values)
@@ -94,6 +95,7 @@ public static partial class OrgModelChecker
         names.UnionWith(ctx.Spec.Roles.Select(r => r.Name));
         names.UnionWith(ctx.Spec.Judges.SelectMany(j => j.Questions.OfType<ChoiceQuestion>().SelectMany(q => q.Options.Keys)));
         names.UnionWith(ctx.Spec.Decisions.Where(d => d.Protocol is not null).SelectMany(d => d.Protocol!.StaticApprovers));
+        names.UnionWith(JudgeStatuses);
         bool unsafeExpr = false;
         foreach (var e in AllExpressions(ctx.Spec, ctx.Verify))
         {
@@ -104,7 +106,7 @@ public static partial class OrgModelChecker
                     case LiteralExpr { Value: string s }: names.Add(s); break;
                     case IdentExpr id: names.Add(id.Name); break;
                     case MemberExpr mem: names.Add(mem.Member); break;
-                    case CallExpr c when c.FuncName is not ("is_empty" or "non_empty" or "not_empty" or "size" or "len" or "count" or "min" or "max" or "abs"):
+                    case CallExpr c when !IsValuePreservingBuiltin(c):
                         unsafeExpr = true;
                         break;
                 }
@@ -113,6 +115,15 @@ public static partial class OrgModelChecker
         if (unsafeExpr || names.Overlaps(idSet)) return null;
         return ids!;
     }
+
+    /// <summary>Builtins that only compute a number or boolean; any other call reaches the evaluator's string-joining fallback.</summary>
+    private static bool IsValuePreservingBuiltin(CallExpr c) => (c.FuncName, c.Args.Count) switch
+    {
+        ("is_empty" or "non_empty" or "not_empty", _) => true,
+        ("size" or "len" or "count" or "abs", 1) => true,
+        ("min" or "max", 2) => true,
+        _ => false
+    };
 
     private static void Walk(Expr e, Action<Expr> visit)
     {
@@ -209,6 +220,8 @@ public static partial class OrgModelChecker
             {
                 foreach (var h in actor.Handlers)
                 {
+                    // The key copies below are only checked syntactically, so neither name may be rebound in the handler.
+                    if (Bindings(h.Body).Any(b => b == key || b == h.ParamName)) return null;
                     foreach (var em in Emits(h.Body))
                     {
                         if (em.Targets.All(t => t == "External")) continue;
@@ -226,6 +239,25 @@ public static partial class OrgModelChecker
                 }
             }
             return new PartialOrderReduction { KeyField = key };
+        }
+
+        private static IEnumerable<string> Bindings(IReadOnlyList<ActorStmt> stmts)
+        {
+            foreach (var s in stmts)
+            {
+                switch (s)
+                {
+                    case AssignStmt a: yield return a.TargetField; break;
+                    case LetJudgeStmt lj: yield return lj.VarName; break;
+                    case LetDecideStmt ld: yield return ld.VarName; break;
+                    case LetExternStmt le: yield return le.VarName; break;
+                    case LetCallStmt { VarName: { } v }: yield return v; break;
+                    case IfStmt ifs:
+                        foreach (var x in Bindings(ifs.ThenBranch)) yield return x;
+                        foreach (var x in Bindings(ifs.ElseBranch)) yield return x;
+                        break;
+                }
+            }
         }
 
         private static IEnumerable<EmitStmt> Emits(IReadOnlyList<ActorStmt> stmts)

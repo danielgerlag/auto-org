@@ -353,8 +353,12 @@ public static partial class OrgModelChecker
             case null: sb.Append("null"); break;
             case string str: AppendString(sb, str, map); break;
             case bool b: sb.Append(b ? "true" : "false"); break;
-            case double d: sb.Append(d.ToString("R", System.Globalization.CultureInfo.InvariantCulture)); break;
-            case float f: sb.Append(f.ToString("R", System.Globalization.CultureInfo.InvariantCulture)); break;
+            // Runtime numeric types behave differently (int arithmetic is checked, double isn't), so they render apart.
+            case int i: sb.Append(i.ToString(System.Globalization.CultureInfo.InvariantCulture)); break;
+            case double d: sb.Append(d.ToString("R", System.Globalization.CultureInfo.InvariantCulture)).Append('d'); break;
+            case float f: sb.Append(f.ToString("R", System.Globalization.CultureInfo.InvariantCulture)).Append('f'); break;
+            case long l: sb.Append(l.ToString(System.Globalization.CultureInfo.InvariantCulture)).Append('L'); break;
+            case decimal m: sb.Append(m.ToString(System.Globalization.CultureInfo.InvariantCulture)).Append('m'); break;
             case IEnumerable<string> set:
             {
                 var items = set.Select(x => map is null ? x : map(x)).ToList();

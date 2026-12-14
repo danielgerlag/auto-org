@@ -239,4 +239,105 @@ public sealed class ModelCheckerKernelTests
         rep = OrgModelChecker.Verify(spec, spec.Verifications[0]);
         Assert.True(rep.Passed, $"{rep.FailureKind}: {rep.ViolatedProperty}");
     }
+
+    private static VerificationReport VerifySource(string src)
+    {
+        var spec = Parse(src);
+        return OrgModelChecker.Verify(spec, spec.Verifications[0]);
+    }
+
+    private const string SingletonProbe = """
+        org Probe version "0.1.0" {
+          __DECLS__
+          msg Go(id: Id)
+          actor P {
+            state { bad: Bool = false }
+            on g: Go from Client {
+              __BODY__
+            }
+          }
+          verify V {
+            bounds { Id: {__IDS__} MaxWorldInputsPerKey: {1} }
+            world_emit Client : Go -> P
+            invariant NeverBad: always forall p in P: !p.bad
+          }
+        }
+        """;
+
+    [Theory]
+    [InlineData("\"b:a\", \"a:b\"", "", "if g.id == size(\"a\", \"b\") { bad = true }")]
+    [InlineData("\"zz\", \"Ok\"", "judge Screen(x: Str) {\n model: decision_tier(\"fast\")\n questions { risky: noul(\"risky\") }\n }",
+        "let j = judge Screen(g.id)\n if g.id == j.status { bad = true }")]
+    [InlineData("\"nope\", \"TRUE\"", "", "if g.id { bad = true }")]
+    public void SymmetryReduction_IsOff_WhenTheEvaluatorCanTellIdsApart(string ids, string decls, string body)
+    {
+        var src = SingletonProbe.Replace("__IDS__", ids).Replace("__DECLS__", decls).Replace("__BODY__", body);
+        var rep = VerifySource(src);
+        Assert.False(rep.Passed);
+        Assert.Equal("NeverBad", rep.ViolatedProperty);
+        Assert.Empty(rep.Reductions ?? []);
+    }
+
+    [Fact]
+    public void PartialOrderReduction_IsOff_WhenAHandlerRebindsTheKey()
+    {
+        const string src = """
+            org Rebind version "0.1.0" {
+              msg Boot(id: Id)
+              msg Check(id: Id)
+              msg Start(id: Id)
+              msg Set(id: Id)
+              msg Hold(id: Id)
+              actor Worker keyed_by(id: Id) {
+                state { flag: Bool = false  bad: Bool = false }
+                on g: Boot from Client {
+                  emit Check(g.id) -> Worker
+                  id = "B"
+                  emit Start(id) -> Worker
+                }
+                on s: Start from Worker {
+                  id = "A"
+                  emit Set(id) -> Worker
+                }
+                on s: Set from Worker { flag = true }
+                on c: Check from Worker {
+                  bad = flag
+                  emit Hold(c.id) -> Worker
+                }
+              }
+              verify V {
+                bounds { Id: {"A", "B"} MaxWorldInputsPerKey: {1} SymmetryReduction: {false} }
+                world_emit Client : Boot -> Worker
+                invariant NeverBad: always forall w in Worker: !w.bad
+              }
+            }
+            """;
+        var rep = VerifySource(src);
+        Assert.False(rep.Passed);
+        Assert.Equal("NeverBad", rep.ViolatedProperty);
+        Assert.Empty(rep.Reductions ?? []);
+    }
+
+    [Fact]
+    public void Fingerprints_KeepIntAndDoubleValuesApart()
+    {
+        // `int.MaxValue + 1` overflows while `2147483647.0 + 1` doesn't; the two payloads must not merge.
+        const string src = """
+            org NumericKinds version "0.1.0" {
+              msg Go(x: Float)
+              actor P {
+                state { result: Float = 0 }
+                on g: Go from Client { result = g.x + 1 }
+              }
+              verify V {
+                bounds { x: {2147483647.0, 2147483647} AutoDomains: {false} MaxWorldInputsPerKey: {1} }
+                world_emit Client : Go -> P
+                invariant NonNegative: always forall p in P: p.result >= 0
+              }
+            }
+            """;
+        var rep = VerifySource(src);
+        Assert.False(rep.Passed);
+        Assert.Equal("ContractViolation", rep.FailureKind);
+    }
 }
