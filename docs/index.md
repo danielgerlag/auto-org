@@ -42,9 +42,9 @@ Choose the track that matches your machine—the first two need **zero Azure acc
 | **3. Run live AI agents & judges** | Microsoft Foundry + `az login` + `.env` | `aorg viz examples/SimpleSupportDesk/desk.aorg --bindings examples/SimpleSupportDesk/bindings/aorg.dev.toml --mock-tools --port 5180` |
 
 <div class="home-cta-row">
-  <a class="home-cta-link" href="/auto-org/getting-started">Follow Getting Started →</a>
-  <a class="home-cta-link" href="/auto-org/overview">Read Plain-English Overview →</a>
-  <a class="home-cta-link" href="/auto-org/examples">Browse 6 Levels & 12 Apps →</a>
+  <a class="home-cta-link" href="/getting-started">Follow Getting Started →</a>
+  <a class="home-cta-link" href="/overview">Read Plain-English Overview →</a>
+  <a class="home-cta-link" href="/examples">Browse 6 Levels & 12 Apps →</a>
 </div>
 </div>
 
@@ -59,32 +59,32 @@ Click any stage below to inspect the command, artifact, and execution path.
 </div>
 
 <div class="home-features-grid">
-  <a class="home-feature-card" href="/auto-org/getting-started">
+  <a class="home-feature-card" href="/getting-started">
     <h3>2-minute offline quickstart</h3>
     <p>Verify a 45-line zero-LLM expense checker, break a rule to watch the prover catch the gap, and approve or reject a $300 claim in the browser visualizer.</p>
     <span class="home-feature-link">Get started →</span>
   </a>
-  <a class="home-feature-card" href="/auto-org/examples">
+  <a class="home-feature-card" href="/examples">
     <h3>6-level ladder & 12 dual-runtime apps</h3>
     <p>Climb from a zero-LLM actor to human gates, jailed agents, fast judges, concurrency, and full dual-runtime .NET + Python applications.</p>
     <span class="home-feature-link">Explore examples →</span>
   </a>
-  <a class="home-feature-card" href="/auto-org/verification">
+  <a class="home-feature-card" href="/verification">
     <h3>Verification: static, SMT, and model checking</h3>
     <p>Treat AI agents as adversarial. Check tool policies statically, prove decision tables across infinite integers, and exhaustively test interleavings.</p>
     <span class="home-feature-link">Verification guide →</span>
   </a>
-  <a class="home-feature-card" href="/auto-org/runtimes">
+  <a class="home-feature-card" href="/runtimes">
     <h3>One bundle, five runtimes</h3>
     <p>Run the exact same compiled OrgBundle (*.orgir.json) on Microsoft Foundry, Amazon Bedrock, Copilot SDK, Orleans, LangGraph, or Deep Agents via TOML bindings.</p>
     <span class="home-feature-link">Compare runtimes →</span>
   </a>
-  <a class="home-feature-card" href="/auto-org/memory">
+  <a class="home-feature-card" href="/memory">
     <h3>Compartmentalized memory & compaction</h3>
     <p>Enforce private agent scratchpads, scoped memory_groups, propose quarantine queues, Restricted taint walls, and declarative context compaction.</p>
     <span class="home-feature-link">Memory & bindings →</span>
   </a>
-  <a class="home-feature-card" href="/auto-org/language">
+  <a class="home-feature-card" href="/language">
     <h3>`.aorg` language reference</h3>
     <p>Complete grammar, declaration index, actor handler statements, diagnostic codes (AORG001–AORG025), and reusable libraries and pinned skills.</p>
     <span class="home-feature-link">Language reference →</span>
