@@ -188,10 +188,26 @@ def test_python_webhook_ingress_hmac_egress_and_signed_approvals(tmp_path: Path)
             egr_raw, egr_hdr = egress_events[0]
             assert SignedApprovalVerifier.verify_webhook_signature("egr-sec", egr_raw, egr_hdr)
 
-            # 5. A decision for a gate the engine no longer has parked is not acknowledged as applied
-            srv._pending[("PY-250", "OrderActor", "Manager", "PY-250")] = {"actor": "OrderActor", "role": "Manager", "bound_hash": "PY-250"}
+            # 5. Replaying a consumed signature is refused
             try:
                 urlopen(Request(f"{srv.base_url}/approvals/PY-250/decide", data=ok_body, method="POST"), timeout=5)
+                assert False, "Expected 409 for a reused signature"
+            except HTTPError as e:
+                assert e.code == 409
+
+            # 6. A gate-bound (v2) decision for a gate the engine no longer has parked is not acknowledged as applied
+            srv._pending["gate-lost"] = {"correlation_id": "PY-250", "actor": "OrderActor", "role": "Manager",
+                                         "bound_hash": "PY-250", "key": "PY-250", "request_id": "gate-lost"}
+            exp = int(time.time()) + 300
+            v2_body = json.dumps({
+                "correlationId": "PY-250", "actorName": "OrderActor", "actorKey": "PY-250", "roleName": "Manager",
+                "boundHash": "PY-250", "requestId": "gate-lost", "principalId": "alice@mgr.test", "approved": True,
+                "expiresAt": exp,
+                "signatureHex": verifier.sign_gate("PY-250", "OrderActor", "PY-250", "Manager", "PY-250", "gate-lost",
+                                                   "alice@mgr.test", True, exp),
+            }).encode("utf-8")
+            try:
+                urlopen(Request(f"{srv.base_url}/approvals/gate-lost/decide", data=v2_body, method="POST"), timeout=5)
                 assert False, "Expected 409 for a lost gate"
             except HTTPError as e:
                 assert e.code == 409
@@ -223,6 +239,43 @@ def test_ingress_signature_known_answer_matches_dotnet_canonical_format() -> Non
     stale = str(int(time.time()) - 900)
     stale_sig = SignedApprovalVerifier.compute_ingress_signature("s3cret", "POST", "/p", "S", "c", "k", stale, b"{}")
     assert not SignedApprovalVerifier.verify_ingress_signature("s3cret", "POST", "/p", "S", "c", "k", stale, b"{}", stale_sig)
+
+
+def test_gate_bound_approval_signature_known_answer_expiry_and_single_use() -> None:
+    import hashlib
+    import hmac as _hmac
+    from autoorg_core.ingress import select_pending_gate
+
+    now = [1_700_000_000.0]
+    verifier = SignedApprovalVerifier("Org", "apr-sec", clock=lambda: now[0])
+    canonical = ("19:autoorg.approval.v2;3:Org;6:corr-1;9:GateActor;2:k1;8:RiskLead;2:h1;6:gate-1;"
+                 "16:lead@example.com;4:true;10:1700000300")
+    sig = verifier.sign_gate("corr-1", "GateActor", "k1", "RiskLead", "h1", "gate-1", "lead@example.com", True, 1_700_000_300)
+    assert sig == _hmac.new(b"apr-sec", canonical.encode(), hashlib.sha256).hexdigest()
+    assert sig == "0d9140c49e9459289ec03ee09933c7dd60ee6f7e3144e90e4c03b0153fbe741e"
+
+    decision = {"correlationId": "corr-1", "actorName": "GateActor", "actorKey": "k1", "roleName": "RiskLead",
+                "boundHash": "h1", "requestId": "gate-1", "principalId": "lead@example.com", "approved": True,
+                "expiresAt": 1_700_000_300, "signatureHex": sig}
+    assert verifier.verify(decision) == (True, "")
+    assert not verifier.verify({**decision, "requestId": "gate-2"})[0]
+    assert not verifier.verify({**decision, "actorKey": "k2"})[0]
+    assert verifier.try_consume(decision) == (True, "")
+    assert verifier.try_consume(decision)[0] is False
+    now[0] += 301
+    assert verifier.verify(decision) == (False, "Approval decision has expired.")
+
+    legacy = {k: v for k, v in decision.items() if k not in ("expiresAt", "requestId", "actorKey")}
+    legacy["signatureHex"] = verifier.sign("corr-1", "GateActor", "RiskLead", "h1", "lead@example.com", True)
+    assert verifier.verify(legacy) == (True, "")
+    strict = SignedApprovalVerifier("Org", "apr-sec", require_gate_bound=True)
+    assert not strict.verify(legacy)[0]
+
+    gate = {"correlation_id": "corr-1", "actor": "GateActor", "role": "RiskLead", "bound_hash": "h1"}
+    pending = {"g1": {**gate, "key": "k1"}, "g2": {**gate, "key": "k2"}}
+    assert select_pending_gate(pending, legacy)[2] is True
+    assert select_pending_gate(pending, {**legacy, "actorKey": "k2"})[0] == "g2"
+    assert select_pending_gate(pending, {**legacy, "requestId": "g1"})[0] == "g1"
 
 
 def test_python_langgraph_visualizer_sse_and_interactive_approval(tmp_path: Path) -> None:

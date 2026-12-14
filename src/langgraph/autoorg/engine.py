@@ -495,6 +495,7 @@ class AutoOrgLangGraphEngine:
             elif ob["kind"] == "request_approval":
                 self._record_flight(corr_id, f"HumanGate:{ob['role_name']}", "APPROVAL_REQUESTED", f"actor={target}[{ekey}] hash={ob['bound_hash']}")
                 pending_approvals.append({
+                    "request_id": ob["effect_id"],
                     "correlation_id": corr_id,
                     "actor": target,
                     "key": ekey,

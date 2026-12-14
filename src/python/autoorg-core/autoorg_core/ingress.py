@@ -14,11 +14,12 @@ import json
 import re
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import unquote
 from urllib.request import Request, urlopen
 import uuid
 
+from .actor_store import identity_digest
 from .kernel import REMINDER_SENDER, TIMER_SENDER, OrgAclDeniedError, reminder_msg_type, timer_msg_type
 
 MAX_BODY_BYTES = 1024 * 1024  # 1 MiB
@@ -64,6 +65,43 @@ def validate_external_ingress(ir: dict[str, Any], sender: str | None, msg_type: 
     return None
 
 
+_GATE_BOUND_DOMAIN = "autoorg.approval.v2"
+_LEGACY_CONSUMED_RETENTION_SEC = 30 * 24 * 3600
+_MAX_CONSUMED_ENTRIES = 100_000
+
+
+def approval_gate_id(req: dict[str, Any]) -> str:
+    """Stable gate identity matching .NET `HumanApprovalRequest.GateId`: the outbox effect id when
+    known, otherwise a digest of the gate tuple."""
+    rid = req.get("request_id") or req.get("requestId")
+    if rid:
+        return str(rid)
+    return "gate_" + identity_digest(
+        "autoorg.gate.v1",
+        str(req.get("correlation_id") or ""),
+        str(req.get("actor") or req.get("actor_name") or ""),
+        str(req.get("key") or req.get("actor_key") or "__singleton__"),
+        str(req.get("role") or req.get("role_name") or ""),
+        str(req.get("bound_hash") or ""),
+    )[:32]
+
+
+def _decision_str(decision: dict[str, Any], *names: str) -> str:
+    for n in names:
+        v = decision.get(n)
+        if v is not None and v != "":
+            return str(v)
+    return ""
+
+
+def _decision_expires_at(decision: dict[str, Any]) -> int | None:
+    for n in ("expiresAt", "expires_at", "expiresAtUnix"):
+        v = decision.get(n)
+        if isinstance(v, int) and not isinstance(v, bool):
+            return v
+    return None
+
+
 def _matches_principal(pattern: str, principal_id: str) -> bool:
     if not principal_id or not principal_id.strip():
         return False
@@ -86,11 +124,21 @@ class SignedApprovalVerifier:
         org_name: str,
         hmac_secret: str,
         role_principals: dict[str, list[str]] | None = None,
+        require_gate_bound: bool = False,
+        clock: Callable[[], float] | None = None,
     ) -> None:
+        """Gate-bound (v2) decisions carry `requestId`, `actorKey` and `expiresAt` and sign
+        `("autoorg.approval.v2", org, correlation, actor, actorKey, role, boundHash, requestId, principal,
+        approved, expiresAt)`; legacy (v1) decisions sign `(org, correlation, actor, role, boundHash,
+        principal, approved)` and are accepted unless `require_gate_bound`. Both match .NET bit-for-bit."""
         if not hmac_secret:
             raise ValueError("hmac_secret must not be empty")
         self.org_name = org_name
         self._secret = hmac_secret.encode("utf-8")
+        self._require_gate_bound = require_gate_bound
+        self._clock = clock or time.time
+        self._consumed: dict[str, float] = {}
+        self._consumed_lock = threading.Lock()
         self._enforce_role_policy = role_principals is not None
         self._role_principals = {
             r: [p.lower() for p in ps] for r, ps in (role_principals or {}).items()
@@ -116,6 +164,52 @@ class SignedApprovalVerifier:
         )
         return hmac.new(self._secret, canonical.encode("utf-8"), hashlib.sha256).hexdigest()
 
+    def sign_gate(
+        self,
+        correlation_id: str,
+        actor_name: str,
+        actor_key: str,
+        role_name: str,
+        bound_hash: str,
+        request_id: str,
+        principal_id: str,
+        approved: bool,
+        expires_at_unix: int,
+    ) -> str:
+        """Signs a gate-bound (v2) decision for one pending gate."""
+        canonical = _encode_length_prefixed(
+            _GATE_BOUND_DOMAIN, self.org_name, correlation_id, actor_name, actor_key, role_name, bound_hash,
+            request_id, principal_id, "true" if approved else "false", str(int(expires_at_unix)),
+        )
+        return hmac.new(self._secret, canonical.encode("utf-8"), hashlib.sha256).hexdigest()
+
+    @staticmethod
+    def _signature_id(decision: dict[str, Any]) -> str:
+        return _decision_str(decision, "signatureHex", "signature_hex").strip().lower()
+
+    def try_consume(self, decision: dict[str, Any]) -> tuple[bool, str]:
+        """Records a verified decision as used; False when its signature already resolved a gate."""
+        now = self._clock()
+        expires_at = _decision_expires_at(decision)
+        retain_until = float(expires_at) if expires_at is not None else now + _LEGACY_CONSUMED_RETENTION_SEC
+        sig = self._signature_id(decision)
+        with self._consumed_lock:
+            until = self._consumed.get(sig)
+            if until is not None and until > now:
+                return False, "Approval decision signature was already used."
+            if len(self._consumed) >= _MAX_CONSUMED_ENTRIES:
+                for stale in [k for k, v in self._consumed.items() if v <= now]:
+                    del self._consumed[stale]
+                if len(self._consumed) >= _MAX_CONSUMED_ENTRIES:
+                    del self._consumed[min(self._consumed, key=self._consumed.__getitem__)]
+            self._consumed[sig] = retain_until
+        return True, ""
+
+    def is_consumed(self, decision: dict[str, Any]) -> bool:
+        with self._consumed_lock:
+            until = self._consumed.get(self._signature_id(decision))
+            return until is not None and until > self._clock()
+
     def verify(self, decision: dict[str, Any]) -> tuple[bool, str]:
         corr_id = str(decision.get("correlationId") or decision.get("correlation_id") or "")
         actor = str(decision.get("actorName") or decision.get("actor_name") or "")
@@ -131,7 +225,20 @@ class SignedApprovalVerifier:
             if not allowed or not any(_matches_principal(pat, principal) for pat in allowed):
                 return False, f"Principal '{principal}' is not authorized for role '{role}'."
 
-        expected = self.sign(corr_id, actor, role, bhash, principal, bool(decision.get("approved")))
+        approved = bool(decision.get("approved"))
+        expires_at = _decision_expires_at(decision)
+        if expires_at is not None:
+            request_id = _decision_str(decision, "requestId", "request_id")
+            actor_key = _decision_str(decision, "actorKey", "actor_key")
+            if not request_id.strip() or not actor_key.strip():
+                return False, "Gate-bound approval decisions require requestId and actorKey."
+            if int(self._clock()) > expires_at:
+                return False, "Approval decision has expired."
+            expected = self.sign_gate(corr_id, actor, actor_key, role, bhash, request_id, principal, approved, expires_at)
+        elif self._require_gate_bound:
+            return False, "Approval decisions must be gate-bound (requestId, actorKey, expiresAt)."
+        else:
+            expected = self.sign(corr_id, actor, role, bhash, principal, approved)
         if not hmac.compare_digest(expected, provided):
             return False, "Cryptographic approval signature verification failed."
         return True, ""
@@ -198,15 +305,18 @@ def format_approval_card(req: dict[str, Any], card_format: str = "generic") -> d
     actor = str(req.get("actor") or req.get("actor_name") or "")
     corr = str(req.get("correlation_id") or "")
     bhash = str(req.get("bound_hash") or "")
+    actor_key = str(req.get("key") or req.get("actor_key") or "__singleton__")
+    gate_id = approval_gate_id(req)
     if fmt == "slack":
         return {
             "text": f"Approval required from {role} for {actor}[{corr}] (hash={bhash})",
+            "request_id": gate_id,
             "blocks": [
                 {
                     "type": "section",
                     "text": {
                         "type": "mrkdwn",
-                        "text": f"*auto-org Governance Gate*\nRole: `{role}` | Actor: `{actor}` | Correlation: `{corr}` | Hash: `{bhash}`",
+                        "text": f"*auto-org Governance Gate*\nRole: `{role}` | Actor: `{actor}[{actor_key}]` | Correlation: `{corr}` | Hash: `{bhash}` | Request: `{gate_id}`",
                     },
                 }
             ],
@@ -222,7 +332,7 @@ def format_approval_card(req: dict[str, Any], card_format: str = "generic") -> d
                         "version": "1.4",
                         "body": [
                             {"type": "TextBlock", "text": f"auto-org Approval Required ({role})", "weight": "Bolder"},
-                            {"type": "TextBlock", "text": f"Actor: {actor} | Correlation: {corr} | Hash: {bhash}"},
+                            {"type": "TextBlock", "text": f"Actor: {actor}[{actor_key}] | Correlation: {corr} | Hash: {bhash} | Request: {gate_id}"},
                         ],
                     },
                 }
@@ -230,6 +340,8 @@ def format_approval_card(req: dict[str, Any], card_format: str = "generic") -> d
         }
     return {
         "event_type": "approval_requested",
+        "request_id": gate_id,
+        "actor_key": actor_key,
         "correlation_id": corr,
         "actor": actor,
         "role": role,
@@ -267,13 +379,18 @@ class WebhookApprovalBroker:
         return self.request_approval(req)
 
     def request_approval(self, req: dict[str, Any]) -> dict[str, Any]:
-        corr_id = str(req["correlation_id"])
+        gate_id = approval_gate_id(req)
         ev = threading.Event()
         result_box: dict[str, Any] = {}
         with self._lock:
-            if corr_id in self._pending:
-                raise RuntimeError(f"An approval request is already pending for correlation '{corr_id}'.")
-            self._pending[corr_id] = (dict(req), ev, result_box)
+            existing = self._pending.get(gate_id)
+            if existing is None:
+                self._pending[gate_id] = (dict(req), ev, result_box)
+        if existing is not None:
+            # A redelivered outbox effect asks for the same gate again: wait on the existing request.
+            _, ev, result_box = existing
+            ev.wait(timeout=self._timeout_sec)
+            return result_box.get("decision") or {"approved": False, "principal": "sla-timeout", "reason": "SLA timeout expired (default_reject)"}
 
         try:
             if self._notify_url:
@@ -289,38 +406,69 @@ class WebhookApprovalBroker:
             return result_box["decision"]
         finally:
             with self._lock:
-                self._pending.pop(corr_id, None)
+                if self._pending.get(gate_id, (None, None))[1] is ev:
+                    self._pending.pop(gate_id, None)
 
     def submit_signed_decision(self, decision: dict[str, Any]) -> tuple[bool, str]:
-        corr_id = str(decision.get("correlationId") or decision.get("correlation_id") or "")
-        with self._lock:
-            entry = self._pending.get(corr_id)
-        if entry is None:
-            return False, f"No pending approval found for correlation '{corr_id}'."
-        req, ev, result_box = entry
-        expected_actor = str(req.get("actor") or req.get("actor_name") or "")
-        expected_role = str(req.get("role") or req.get("role_name") or "")
-        expected_hash = str(req.get("bound_hash") or req.get("boundHash") or "")
-        dec_actor = str(decision.get("actorName") or decision.get("actor_name") or "")
-        dec_role = str(decision.get("roleName") or decision.get("role_name") or "")
-        dec_hash = str(decision.get("boundHash") or decision.get("bound_hash") or "")
-        if expected_actor and dec_actor != expected_actor:
-            return False, f"Actor mismatch: expected '{expected_actor}', got '{dec_actor}'."
-        if expected_role and dec_role != expected_role:
-            return False, f"Role mismatch: expected '{expected_role}', got '{dec_role}'."
-        if expected_hash and dec_hash != expected_hash:
-            return False, f"Hash mismatch: expected '{expected_hash}', got '{dec_hash}'."
+        ok, err, _ = self.try_submit_signed_decision(decision)
+        return ok, err
+
+    def try_submit_signed_decision(self, decision: dict[str, Any]) -> tuple[bool, str, bool]:
+        """Resolves one pending gate; returns `(ok, error, conflict)` like .NET `TrySubmitSignedDecision`."""
         ok, err = self._verifier.verify(decision)
         if not ok:
-            return False, err
-        principal = str(decision.get("principalId") or decision.get("principal_id") or "")
+            return False, err, False
+        with self._lock:
+            gate_id, err, conflict = select_pending_gate({k: v[0] for k, v in self._pending.items()}, decision)
+            if gate_id is None:
+                return False, err, conflict
+            ok, err = self._verifier.try_consume(decision)
+            if not ok:
+                return False, err, True
+            _, ev, result_box = self._pending.pop(gate_id)
         result_box["decision"] = {
-            "approved": bool(decision["approved"]),
-            "principal": principal,
+            "approved": bool(decision.get("approved")),
+            "principal": _decision_str(decision, "principalId", "principal_id"),
             "reason": str(decision.get("reason") or "signed-webhook-approval"),
         }
         ev.set()
-        return True, ""
+        return True, "", False
+
+
+def select_pending_gate(pending: dict[str, dict[str, Any]], decision: dict[str, Any]) -> tuple[str | None, str, bool]:
+    """Picks the gate a decision answers: by `requestId` when given, otherwise the single gate in the
+    correlation matching actor/role/bound hash (and actor key when given). Returns `(gate_id, error,
+    conflict)`; conflict is set when a legacy decision matches several gates."""
+    corr = _decision_str(decision, "correlationId", "correlation_id")
+    actor = _decision_str(decision, "actorName", "actor_name")
+    role = _decision_str(decision, "roleName", "role_name")
+    bhash = _decision_str(decision, "boundHash", "bound_hash")
+    actor_key = _decision_str(decision, "actorKey", "actor_key") or None
+    request_id = _decision_str(decision, "requestId", "request_id")
+
+    def matches(req: dict[str, Any]) -> bool:
+        return (str(req.get("correlation_id") or "") == corr
+                and str(req.get("actor") or "") == actor
+                and str(req.get("role") or "") == role
+                and str(req.get("bound_hash") or "") == bhash
+                and (actor_key is None or str(req.get("key") or "__singleton__") == actor_key))
+
+    if request_id:
+        req = pending.get(request_id)
+        if req is None:
+            return None, f"No pending approval '{request_id}'.", False
+        if not matches(req):
+            return None, "Decision correlation, role, actor, actor key, or bound hash does not match pending approval request.", False
+        return request_id, "", False
+    found = [gid for gid, req in pending.items() if matches(req)]
+    if not found:
+        if any(str(req.get("correlation_id") or "") == corr for req in pending.values()):
+            return None, "Decision role, actor, or bound hash does not match pending approval request.", False
+        return None, f"No pending approval for correlation '{corr}'.", False
+    if len(found) > 1:
+        return None, (f"Several approvals are pending for correlation '{corr}' with this role and bound hash; "
+                      "address one by requestId."), True
+    return found[0], "", False
 
 
 class WebhookEgressDispatcher:
@@ -406,8 +554,8 @@ class OrgHttpIngressServer:
         self.notify_webhook_url = notify_webhook_url
         self.card_format = card_format
         self._allowed_senders = set(allowed_external_senders) if allowed_external_senders is not None else None
-        # Keyed by (correlation, actor, role, bound_hash): one correlation may park several gates.
-        self._pending: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+        # Keyed by gate id (`approval_gate_id`): one correlation may park several gates.
+        self._pending: dict[str, dict[str, Any]] = {}
         self._lock = threading.Lock()
         self._server = ThreadingHTTPServer((host, port), self._make_handler())
         self.port = self._server.server_address[1]
@@ -438,16 +586,15 @@ class OrgHttpIngressServer:
         with urlopen(r, timeout=15):
             pass
 
-    @staticmethod
-    def _pending_key(corr_id: str, actor: str, role: str, bound_hash: str) -> tuple[str, str, str, str]:
-        return (corr_id, actor, role, bound_hash)
-
     def _register_interrupt_if_any(self, corr_id: str, res: dict[str, Any]) -> None:
         if "__interrupt__" in res:
             intr = res["__interrupt__"][0]
-            req = intr.value if hasattr(intr, "value") else intr
+            req = dict(intr.value if hasattr(intr, "value") else intr)
+            gate_id = approval_gate_id(req)
+            req.setdefault("requestId", gate_id)
+            req.setdefault("actorKey", str(req.get("key") or "__singleton__"))
             with self._lock:
-                self._pending[self._pending_key(corr_id, req["actor"], req["role"], req["bound_hash"])] = req
+                self._pending[gate_id] = req
             self._notify_approval(req)
 
     def _make_handler(self):
@@ -502,9 +649,9 @@ class OrgHttpIngressServer:
                             return
                         inner = path[len("/approvals/"):-len("/decide")]
                         if not inner or "/" in inner:
-                            self._json(400, {"error": "Expected /approvals/{correlation_id}/decide"})
+                            self._json(400, {"error": "Expected /approvals/{correlationId|requestId}/decide"})
                             return
-                        path_corr_id = unquote(inner)
+                        path_id = unquote(inner)
                         try:
                             decision = json.loads(raw.decode("utf-8"))
                         except Exception:
@@ -513,9 +660,10 @@ class OrgHttpIngressServer:
                         if not isinstance(decision, dict):
                             self._json(400, {"error": "Decision body must be a JSON object"})
                             return
-                        corr_id = str(decision.get("correlationId") or decision.get("correlation_id") or "")
-                        if corr_id != path_corr_id:
-                            self._json(400, {"error": "URL correlation_id does not match body correlationId"})
+                        corr_id = _decision_str(decision, "correlationId", "correlation_id")
+                        request_id = _decision_str(decision, "requestId", "request_id")
+                        if path_id != corr_id and path_id != request_id:
+                            self._json(400, {"error": "URL id does not match body correlationId or requestId"})
                             return
 
                         ok, err = parent.approval_verifier.verify(decision)
@@ -523,25 +671,32 @@ class OrgHttpIngressServer:
                             self._json(403, {"error": err})
                             return
 
-                        role = str(decision.get("roleName") or decision.get("role_name") or "")
-                        bhash = str(decision.get("boundHash") or decision.get("bound_hash") or "")
-                        actor = str(decision.get("actorName") or decision.get("actor_name") or "")
-                        pkey = parent._pending_key(corr_id, actor, role, bhash)
                         with parent._lock:
-                            if not any(k[0] == corr_id for k in parent._pending):
-                                self._json(409, {"error": f"No pending approval for '{corr_id}'"})
+                            if request_id not in parent._pending and not any(
+                                r.get("correlation_id") == corr_id for r in parent._pending.values()
+                            ):
+                                self._json(409, {"error": f"No pending approval for '{request_id or corr_id}'"})
                                 return
-                            if pkey not in parent._pending:
-                                self._json(403, {"error": "Decision metadata does not match pending approval"})
+                            gate_id, err, conflict = select_pending_gate(parent._pending, decision)
+                            if gate_id is None:
+                                self._json(409 if conflict else 403, {"error": err})
                                 return
-                            parent._pending.pop(pkey, None)
+                            ok, err = parent.approval_verifier.try_consume(decision)
+                            if not ok:
+                                self._json(409, {"error": err})
+                                return
+                            gate = parent._pending.pop(gate_id)
 
+                        match = {"actor": gate["actor"], "role": gate["role"], "bound_hash": gate["bound_hash"],
+                                 "key": gate.get("key")}
+                        if gate.get("request_id"):
+                            match["request_id"] = gate["request_id"]
                         try:
                             next_res = parent.engine.resume_approval(corr_id, {
                                 "approved": bool(decision.get("approved")),
-                                "principal": str(decision.get("principalId") or decision.get("principal_id") or "human"),
+                                "principal": _decision_str(decision, "principalId", "principal_id") or "human",
                                 "reason": str(decision.get("reason") or ""),
-                            }, match={"actor": actor, "role": role, "bound_hash": bhash})
+                            }, match=match)
                         except LookupError as exc:
                             self._json(409, {"error": str(exc)})
                             return
