@@ -545,6 +545,7 @@ public sealed class FormalProofSoundnessTests
               actor A keyed_by(id: Id) {
                 state { DOMAIN: Int = 0 }
                 on key: Go from Ext {
+                  require key.DOMAIN <= 2
                   tmp = key.DOMAIN
                   tmp = tmp + 1
                   DOMAIN = tmp
@@ -675,5 +676,302 @@ public sealed class FormalProofSoundnessTests
         var r3 = CompositionalVerifier.Verify(s3, s3.Verifications[0]);
         Assert.False(r3.Passed);
         Assert.Contains(r3.Domains, d => d.DomainName == "__unassigned__" && !d.Passed);
+    }
+
+    // ---- Tier 0: fail closed (auto-derived domains, judge dataflow + status, agent model, coverage/vacuity) ----
+
+    private const string ExpenseGateTemplate = """
+        org ExpenseGate version "0.1.0" {
+          msg ReceiptParsed(claim_id: Id, amount_usd: Int)
+          msg ApprovalGranted(claim_id: Id, role: Str, payload_hash: Hash)
+          role FinanceLead { sla: 8h on_timeout -> default_reject }
+          agent A {
+            harness { model: tier("fast-llm"), max_turns: 4 }
+            memory_groups: []
+            tools: []
+            decisions: []
+            receives: [ReceiptParsed]
+            emits: [ReceiptParsed -> Gate]
+            escalates_to: FinanceLead
+            directive: "x"
+          }
+          actor Gate keyed_by(claim_id: Id) {
+            state { paid: Bool = false  paid_usd: Int = 0  pending_usd: Int = 0  approvals: Set<Role> = {} }
+            on p: ReceiptParsed from A {
+              require !paid && p.amount_usd > 0
+              if p.amount_usd <= 100 {
+                paid = true
+                paid_usd = p.amount_usd
+              } else {
+                pending_usd = p.amount_usd
+                request_approval {FinanceLead} on_hash claim_id
+              }
+            }
+            on sig: ApprovalGranted from FinanceLead {
+              require !paid && pending_usd > 0
+              approvals += sig.role
+              paid = true
+              paid_usd = pending_usd
+            }
+          }
+          verify V {
+            bounds { Id: {"C1"} __BOUNDS__ MaxMailboxes: {4} MaxAgentSteps: {2} }
+            world_emit Employee : ReceiptParsed -> A
+            invariant Over50NeedsLead: always forall e in Gate: (e.paid && e.paid_usd > 50) implies (FinanceLead in e.approvals)
+          }
+        }
+        """;
+
+    [Fact]
+    public void BoundsCannotHideBoundaryValues_DomainsAreDerivedFromComparedConstants()
+    {
+        // `amount_usd: {25, 500}` skips the (50, 100] region where the gate pays without approval ($75 bug).
+        AssertBfsAndTlc(ExpenseGateTemplate.Replace("__BOUNDS__", "amount_usd: {25, 500}"), expectedSafe: false, expectedViolation: "Over50NeedsLead");
+
+        var spec = AorgParser.Parse(ExpenseGateTemplate.Replace("__BOUNDS__", "amount_usd: {25, 500}"));
+        var rep = OrgModelChecker.Verify(spec, spec.Verifications[0]);
+        Assert.Contains("51", rep.DerivedDomains!["msg:ReceiptParsed.amount_usd"], StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void UnboundedNumericField_GetsDerivedDomain_InsteadOfCrashing()
+    {
+        AssertBfsAndTlc(ExpenseGateTemplate.Replace("__BOUNDS__", ""), expectedSafe: false, expectedViolation: "Over50NeedsLead");
+    }
+
+    [Fact]
+    public void AutoDomainsFalse_RestoresBoundsOnlyDomains_AndSaysSo()
+    {
+        var spec = AorgParser.Parse(ExpenseGateTemplate.Replace("__BOUNDS__", "amount_usd: {25, 500} AutoDomains: {false}"));
+        var rep = OrgModelChecker.Verify(spec, spec.Verifications[0]);
+        Assert.True(rep.Passed);
+        Assert.Contains(rep.Warnings!, w => w.Contains("AutoDomains disabled", StringComparison.Ordinal));
+    }
+
+    private const string JudgeTemplate = """
+        org JudgeFlow version "0.1.0" {
+          msg Doc(doc_id: Id, body: Str)
+          role Lead { sla: 8h on_timeout -> default_reject }
+          judge Screen(body: Str) {
+            model: decision_tier("fast-judge")
+            questions { risk: noul("is risky") }
+          }
+          decision Route(r: Float) -> Str by table(first) {
+            when r > 0.99 => "Block"
+            when true => "Allow"
+          }
+          actor Gate keyed_by(doc_id: Id) {
+            state { blocked: Bool = false  allowed: Bool = false  uncertain_allowed: Bool = false }
+            on d: Doc from World {
+              require !blocked && !allowed
+              let j = judge Screen(d.body)
+              __BODY__
+            }
+          }
+          verify V {
+            bounds { Id: {"D1"} MaxMailboxes: {2} }
+            world_emit World : Doc -> Gate
+            invariant NeverBlocked: always forall g in Gate: !g.blocked
+            invariant NeverUncertainAllow: always forall g in Gate: !g.uncertain_allowed
+          }
+        }
+        """;
+
+    [Fact]
+    public void JudgeThreshold_ReachedThroughDecisionParam_IsPartitioned()
+    {
+        // The `r > 0.99` row only sees the judge output via `decide Route(j.risk)`, not a `.risk` member comparison.
+        var src = JudgeTemplate.Replace("__BODY__", """
+              let route = decide Route(j.risk)
+              if route == "Block" { blocked = true } else { allowed = true }
+            """);
+        AssertBfsAndTlc(src, expectedSafe: false, expectedViolation: "NeverBlocked");
+    }
+
+    [Fact]
+    public void JudgeUncertainStatus_IsExploredLikeRuntimeDrivers()
+    {
+        var src = JudgeTemplate.Replace("__BODY__", """
+              if j.status == "Uncertain" { uncertain_allowed = true } else { allowed = true }
+            """);
+        AssertBfsAndTlc(src, expectedSafe: false, expectedViolation: "NeverUncertainAllow");
+    }
+
+    private const string TriageTemplate = """
+        org TriageMultiEmit version "0.1.0" {
+          msg Alert(alert_id: Id)
+          msg Report(alert_id: Id, exploit: Bool)
+          role Commander { sla: 4h on_timeout -> default_reject }
+          agent Triage {
+            harness { model: tier("ops-llm"), max_turns: 6 }
+            memory_groups: []
+            tools: []
+            decisions: []
+            receives: [Alert]
+            emits: [Report -> Gate]
+            escalates_to: Commander
+            directive: "x"
+          }
+          actor Gate keyed_by(alert_id: Id) {
+            state { closed: Bool = false  needs_security: Bool = false }
+            on a: Alert from Monitoring { require !closed emit Alert(alert_id) -> Triage }
+            on r: Report from Triage {
+              require !closed
+              if r.exploit { needs_security = true } else { closed = true }
+            }
+          }
+          verify V {
+            bounds { Id: {"I1"} MaxMailboxes: {5} MaxAgentSteps: {3} __BOUNDS__ }
+            world_emit Monitoring : Alert -> Gate
+            invariant NeverClosedWhileSecurityPending: always forall g in Gate: g.closed implies !g.needs_security
+          }
+        }
+        """;
+
+    [Fact]
+    public void AgentActivation_MayEmitSeveralMessages_LikeTheRuntime()
+    {
+        // An exploit report followed by a benign report from the SAME activation closes the incident unchecked.
+        AssertBfsAndTlc(TriageTemplate.Replace("__BOUNDS__", ""), expectedSafe: false, expectedViolation: "NeverClosedWhileSecurityPending");
+        // The single-emit scope bound is explicit and reported, never silent.
+        var spec = AorgParser.Parse(TriageTemplate.Replace("__BOUNDS__", "MaxAgentEmitsPerActivation: {1}"));
+        Assert.True(OrgModelChecker.Verify(spec, spec.Verifications[0]).Passed);
+    }
+
+    private const string KeyPinTemplate = """
+        org KeyPinning version "0.1.0" {
+          msg Req(id: Id)
+          msg Done(id: Id)
+          role Lead { sla: 8h on_timeout -> default_reject }
+          agent Worker {
+            harness { model: tier("fast-llm"), max_turns: 3 }
+            memory_groups: []
+            tools: []
+            decisions: []
+            receives: [Req]
+            emits: [Done -> Gate]
+            escalates_to: Lead
+            directive: "x"
+          }
+          actor Gate keyed_by(id: Id) {
+            state { requested: Bool = false  done: Bool = false }
+            on r: Req from World { require !requested requested = true emit Req(id) -> Worker }
+            on d: Done from Worker { done = true }
+          }
+          verify V {
+            bounds { Id: {"K1", "K2"} MaxMailboxes: {4} MaxAgentSteps: {1} __BOUNDS__ }
+            world_emit World : Req -> Gate
+            invariant OnlyRequestedWorkIsDone: always forall g in Gate: g.done implies g.requested
+          }
+        }
+        """;
+
+    [Fact]
+    public void AgentCorrelationKeys_ArePinnedByDefault_AndFreeWhenRuntimePinningIsOff()
+    {
+        AssertBfsAndTlc(KeyPinTemplate.Replace("__BOUNDS__", ""), expectedSafe: true);
+        AssertBfsAndTlc(KeyPinTemplate.Replace("__BOUNDS__", "AgentKeyPinning: {false}"), expectedSafe: false, expectedViolation: "OnlyRequestedWorkIsDone");
+    }
+
+    [Fact]
+    public void AgentPricedToolCalls_CountAgainstCorrelationCost()
+    {
+        const string src = """
+            org AgentToolSpend version "0.1.0" {
+              msg Task(id: Id)
+              msg Result(id: Id)
+              tool Search { effect: read_only op query(q: Str) -> Str cost_usd: 0.30 }
+              role Lead { sla: 8h on_timeout -> default_reject }
+              agent Researcher {
+                harness { model: tier("fast-llm"), max_turns: 3 }
+                memory_groups: []
+                tools: [Search]
+                decisions: []
+                receives: [Task]
+                emits: [Result -> External]
+                escalates_to: Lead
+                directive: "x"
+              }
+              verify V {
+                bounds { Id: {"K1"} MaxMailboxes: {2} MaxAgentSteps: {1} AgentStepCostUsd: {0.10} }
+                world_emit Client : Task -> Researcher
+                invariant CheapCorrelation: always correlation_cost <= 0.5
+              }
+            }
+            """;
+        // One activation may call Search twice (max_turns - 1) before emitting: 0.10 + 2 * 0.30 > 0.5.
+        AssertBfsAndTlc(src, expectedSafe: false, expectedViolation: "CheapCorrelation");
+    }
+
+    [Fact]
+    public void CoverageReport_FlagsVacuousInvariants_UnexercisedHandlers_AndUntakenBranches()
+    {
+        const string src = """
+            org Vacuous version "0.1.0" {
+              msg Pay(id: Id, usd: Int)
+              msg Refund(id: Id)
+              actor Gate keyed_by(id: Id) {
+                state { paid: Bool = false  paid_usd: Int = 0  refunded: Bool = false }
+                on p: Pay from Ext {
+                  require !paid && p.usd > 0 && p.usd <= 50
+                  if p.usd > 100 { refunded = true }
+                  paid = true
+                  paid_usd = p.usd
+                }
+                on r: Refund from Bank { refunded = true }
+              }
+              verify V {
+                bounds { Id: {"K1"} MaxMailboxes: {2} }
+                world_emit Ext : Pay -> Gate
+                invariant BigPaymentsAudited: always forall g in Gate: (g.paid && g.paid_usd > 100) implies g.refunded
+              }
+            }
+            """;
+        var spec = AorgParser.Parse(src);
+        var rep = OrgModelChecker.Verify(spec, spec.Verifications[0]);
+        Assert.True(rep.Passed);
+        var cov = rep.Coverage!;
+        Assert.Contains(cov.VacuousInvariants, v => v.StartsWith("BigPaymentsAudited", StringComparison.Ordinal));
+        Assert.Contains(cov.Findings, f => f.Contains("handler never exercised: Gate.on Refund", StringComparison.Ordinal));
+        Assert.Contains(cov.Findings, f => f.Contains("`if p.usd > 100` was never true", StringComparison.Ordinal));
+        Assert.Equal(1, cov.HandlersCompleted);
+
+        var strict = OrgModelChecker.Verify(spec, spec.Verifications[0], failOnVacuity: true);
+        Assert.False(strict.Passed);
+        Assert.Equal("Vacuity", strict.FailureKind);
+        Assert.StartsWith("BigPaymentsAudited", strict.ViolatedProperty, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void CoverageReport_FlagsDecisionRowsNeverSelected()
+    {
+        const string src = """
+            org DeadRow version "0.1.0" {
+              msg Req(id: Id, usd: Int)
+              decision Tier(usd: Int) -> Str by table(first) {
+                when usd <= 1000 => "Auto"
+                when usd > 5000 => "Board"
+                when true => "Manager"
+              }
+              actor Gate keyed_by(id: Id) {
+                state { tier: Str = "" }
+                on r: Req from Ext {
+                  require r.usd >= 0 && r.usd <= 2000
+                  let t = decide Tier(r.usd)
+                  tier = t
+                }
+              }
+              verify V {
+                bounds { Id: {"K1"} MaxMailboxes: {2} }
+                world_emit Ext : Req -> Gate
+                invariant Known: always forall g in Gate: g.tier != "Unknown"
+              }
+            }
+            """;
+        var spec = AorgParser.Parse(src);
+        var rep = OrgModelChecker.Verify(spec, spec.Verifications[0]);
+        Assert.True(rep.Passed);
+        Assert.Contains(rep.Coverage!.Findings, f => f.Contains("Tier row 2", StringComparison.Ordinal));
+        Assert.DoesNotContain(rep.Coverage.Findings, f => f.Contains("Tier row 1", StringComparison.Ordinal) || f.Contains("Tier row 3", StringComparison.Ordinal));
     }
 }

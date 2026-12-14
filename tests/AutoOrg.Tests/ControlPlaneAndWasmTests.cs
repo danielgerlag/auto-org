@@ -197,6 +197,7 @@ public sealed class ControlPlaneAndWasmTests
                   actor AccountActor keyed_by(acct_id: Id) {
                     state { balance_usd: Int = 0 }
                     on c: Credit from Gateway {
+                      require c.amount_usd >= 0
                       balance_usd = balance_usd + c.amount_usd
                       emit Credited(c.acct_id, balance_usd) -> External
                     }

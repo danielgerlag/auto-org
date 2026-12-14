@@ -330,9 +330,11 @@ public static class AorgCliRunner
 
     private static async Task<int> CmdVerifyAsync(string[] args, TextWriter stdout, TextWriter stderr, CliTheme t, CliTheme et)
     {
-        if (args.Length < 1) { stderr.WriteLine("Usage: aorg verify <spec.aorg> [--emit-tla <dir>] [--backend bfs|tlc|apalache|z3]"); return 1; }
+        if (args.Length < 1) { stderr.WriteLine("Usage: aorg verify <spec.aorg> [--emit-tla <dir>] [--backend bfs|tlc|apalache|z3] [--fail-on-vacuity] [--show-domains]"); return 1; }
         var specPath = args[0];
         var emitTlaDir = GetOption(args, "--emit-tla");
+        var failOnVacuity = args.Contains("--fail-on-vacuity");
+        var showDomains = args.Contains("--show-domains");
         var backend = (GetOption(args, "--backend") ?? "bfs").ToLowerInvariant();
         if (backend is not ("bfs" or "tlc" or "apalache" or "z3"))
         {
@@ -384,8 +386,19 @@ public static class AorgCliRunner
                 stdout.WriteLine($"{t.Cyan("[COMP]")}   {t.Pass()} {t.Dim($"({comp.Domains.Count} domains, total_states={comp.TotalExploredStates}, {comp.ElapsedMs}ms)")}");
             }
 
-            var rep = OrgModelChecker.Verify(spec, v);
+            var rep = OrgModelChecker.Verify(spec, v, failOnVacuity: failOnVacuity);
             stdout.WriteLine($"{t.Cyan("[MODEL]")}  {v.Name}: {(rep.Passed ? t.Pass() : t.Fail())} {t.Dim($"(states={rep.ExploredStates}, transitions={rep.TransitionsExplored}, {rep.ElapsedMs}ms)")}");
+            if (rep.Coverage is { } cov)
+            {
+                stdout.WriteLine($"{t.Cyan("[COVER]")}  handlers={cov.HandlersCompleted}/{cov.HandlersTotal} branches={cov.BranchesTaken}/{cov.BranchesTotal} decision_rows={cov.DecisionRowsHit}/{cov.DecisionRowsTotal} vacuous_invariants={cov.VacuousInvariants.Count}");
+            }
+            foreach (var w in rep.Warnings ?? [])
+                stdout.WriteLine($"  [{t.Warn("WARN")}] {w}");
+            if (showDomains && rep.DerivedDomains is { } dd)
+            {
+                foreach (var (k, dv) in dd.OrderBy(kv => kv.Key, StringComparer.Ordinal))
+                    stdout.WriteLine($"  {t.Dim("[DOMAIN]")} {k} = {dv}");
+            }
             if (emitTlaDir is not null)
             {
                 Directory.CreateDirectory(emitTlaDir);

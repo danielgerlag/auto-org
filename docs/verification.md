@@ -7,13 +7,20 @@ description: How auto-org proves safety and liveness across LLM agents, judges, 
 
 ## How do you formally verify an LLM organization?
 
-Instead of trying to model billions of floating-point neural weights, `auto-org` models every `agent` as a bounded demonic non-deterministic process:
+Instead of trying to model billions of floating-point neural weights, `auto-org` models every `agent` as a bounded demonic non-deterministic process, matching what the runtime lets it do:
 
-- An `agent` may emit any value in its declared `emits` schemas, invoke any allowed tool op, or hit `max_turns` and escalate to `escalates_to`.
-- A `judge` may return any symbolic threshold-interval cell (`Low` or `High` probability, any `choice` option, low `confidence`, or `Uncertain`).
+- An `agent` activation may emit one or more messages from its declared `emits` routes, with any payload value from the derived domains, or escalate to `escalates_to` (which is also what the runtime does when an agent ends without emitting). Correlation `Id` fields that match a field of the inbound message are pinned to it, because the runtime rejects emits that change them (the `PinAgentCorrelationKeys` / `pin_agent_correlation_keys` runtime option, on by default; model the opt-out with `AgentKeyPinning: {false}`). Before its final emit, an activation may also spend up to `max_turns - 1` calls on its priced tools.
+- A `judge` may return any symbolic threshold-interval cell: every threshold its outputs reach (directly, through locals, or through `decide` parameters) splits the probability range, every `choice` option and `confidence` region is tried, and `status` may be `Ok` or `Uncertain`, which every runtime judge driver returns on provider errors.
 - A human `role` may `approve`, `reject`, or hit its `sla` `on_timeout`.
 
-If a safety `invariant` holds under demonic exploration, no prompt injection, jailbreak, hallucination, or model upgrade within the agent's declared capabilities can violate it. Enforcement lives in deterministic actor topology and `OrgFabric` gates, not in prompt wording.
+If a safety `invariant` holds under this exploration, no prompt injection, jailbreak, hallucination, or model upgrade within the agent's declared capabilities can violate it **within the verified scope**: the derived value domains plus the count bounds (`MaxAgentSteps`, `MaxWorldInputsPerKey`, `MaxAgentEmitsPerActivation`, `MaxMailboxes`, keys in `Id`). Scope limits that actually cut exploration short are printed as `Bound:` warnings. Enforcement lives in deterministic actor topology and `OrgFabric` gates, not in prompt wording.
+
+### What a PASS does and doesn't mean
+
+- Value domains are auto-derived from the constants your spec compares against, so `bounds` can't hide a boundary (for example `amount_usd: {25, 500}` no longer skips the `(50, 100]` region). See [Bounds and auto-derived domains](/language/verification-and-enterprise#bounds-and-auto-derived-domains). Arithmetic on derived values (sums, differences) is tracked approximately and reported as a warning.
+- The result is bounded: longer input sequences, more agent steps, or more keys than the declared scope aren't explored.
+- A property can pass vacuously. `aorg verify` reports handlers, branches, and decision rows that were never exercised, and invariants whose `implies` antecedent never held. Use `--fail-on-vacuity` in CI.
+- The built-in BFS checker and the TLA+ emitter share the same domains and agent model, but the BFS checker has the coverage report.
 
 The model provider is not part of that proof. `contract_sha256` and `law_sha256` hash the `.aorg` spec (including the tier *name* an agent declares). `provider`, `deployment`, region, and judge `mode` live in `bindings/aorg.<env>.toml`. Switching a tier from Foundry to Bedrock does not change the sealed bundle and does not require a new attestation. Bedrock's `constrained_token` judge returns values inside the domain the checker already quantifies over: noul `0` or `1`, one declared choice, or one score index.
 
@@ -25,7 +32,7 @@ The model provider is not part of that proof. `contract_sha256` and `law_sha256`
 | :--- | :--- | :--- |
 | 1. Static and taint analysis | `AutoOrg.Core.StaticAnalyzer` | Policy tool firewalls (`AORG001`), `Restricted` memory non-interference (`AORG003`), two-phase irreversible return bans (`AORG012`), and tool op arity checks (`AORG013`/`AORG014`). |
 | 2. Continuous `tunable` and SMT proofs | `DecisionIntervalProver` (C#) and Z3 SMT (`autoorg.z3_verifier`) | Universal completeness and mutual exclusion across every real value inside `tunable(default, min..max)`, plus unbounded integer monotonicity and symbolic BMC over `(-∞, +∞)`. |
-| 3. Exhaustive state-space model checking | `AutoOrg.Verify.OrgModelChecker` (BFS) and `TlaEmitter` (`.tla` + `.cfg`) | Safety (`invariant`), progress (`temporal`), race conditions, TOCTOU stale-approval slips, and causal `stash_until` ordering, emitting minimal step-by-step counterexample traces. |
+| 3. Bounded state-space model checking | `AutoOrg.Verify.OrgModelChecker` (BFS) and `TlaEmitter` (`.tla` + `.cfg`) | Safety (`invariant`), progress (`temporal`), race conditions, TOCTOU stale-approval slips, and causal `stash_until` ordering within the verified scope, emitting minimal step-by-step counterexample traces plus a coverage and vacuity report. |
 
 ---
 

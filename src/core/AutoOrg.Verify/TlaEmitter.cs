@@ -106,7 +106,8 @@ public static class TlaEmitter
         }
 
         sb.AppendLine(@"\* --- Pure Deterministic Decision Operators (floats/probabilities scaled *1000) ---");
-        foreach (var d in spec.Decisions)
+        // `protocol` decisions call their approver decision, which TLA+ requires to be defined first.
+        foreach (var d in spec.Decisions.OrderBy(x => x.HitPolicy == "protocol" ? 1 : 0))
         {
             var tunInfo = decisionTunables[d.Name];
             var paramAliases = d.Params.ToDictionary(p => p.Name, p => SafeId(p.Name), StringComparer.Ordinal);
@@ -117,20 +118,18 @@ public static class TlaEmitter
             int tunIdx = 0;
             var ctx = new ExprRenderContext(roleNames, enumValues, LocalAliases: paramAliases, NextTunableParam: () => $"_ao_t{tunIdx++}");
             sb.AppendLine($"Decision_{d.Name}({ps}) ==");
-            sb.AppendLine(d.Rows.Count == 0 ? "  \"\"" : "  " + RenderDecisionRows(d.Rows, 0, ctx));
+            sb.AppendLine("  " + RenderDecisionBody(d, ctx, decisionByName, decisionTunables));
             sb.AppendLine();
         }
 
         sb.AppendLine(@"\* --- Neural Judge Equivalence-Interval Abstractions (probabilities scaled 0..1000) ---");
-        var confCuts = OrgModelChecker.PartitionProbabilityThresholds("confidence", spec)
-            .Select(ScaleFloat)
-            .Distinct()
-            .OrderBy(x => x)
-            .ToList();
+        var valueDomains = ValueDomains.For(spec, verify);
+        List<int> ScaledSamples(string judgeName, string path, string legacy) =>
+            valueDomains.JudgeProbabilitySamples(judgeName, path, legacy).Select(ScaleFloat).Distinct().OrderBy(x => x).ToList();
         foreach (var j in spec.Judges)
         {
             sb.AppendLine($"Judge_{j.Name}_Cells ==");
-            var fields = new List<string> { "status: {\"Ok\"}" };
+            var fields = new List<string> { $"status: {{{string.Join(", ", OrgModelChecker.JudgeStatusesFor(spec, verify).Select(Quote))}}}" };
             foreach (var q in j.Questions)
             {
                 var qid = SafeId(q.Name);
@@ -138,15 +137,12 @@ public static class TlaEmitter
                 {
                     case NoulQuestion nq:
                     {
-                        var pts = OrgModelChecker.PartitionProbabilityThresholds(nq.Name, spec)
-                            .Select(ScaleFloat)
-                            .Distinct()
-                            .OrderBy(x => x)
-                            .ToList();
+                        var pts = ScaledSamples(j.Name, nq.Name, nq.Name);
                         fields.Add($"{qid}: {{{string.Join(", ", pts)}}}");
                         break;
                     }
                     case ChoiceQuestion cq:
+                        var confCuts = ScaledSamples(j.Name, $"{cq.Name}.confidence", "confidence");
                         fields.Add($"{qid}: [value: {{{string.Join(", ", cq.Options.Keys.Select(Quote))}}}, confidence: {{{string.Join(", ", confCuts)}}}]");
                         break;
                     case ScoreQuestion sq:
@@ -178,7 +174,8 @@ public static class TlaEmitter
         sb.AppendLine();
 
         var nextDisjuncts = new List<string>();
-        sb.AppendLine(@"\* --- World External Input Steps (one step per bounded payload) ---");
+        sb.AppendLine(@"\* --- World External Input Steps (one step per derived payload, at most MaxWorldInputsPerKey per key) ---");
+        int maxWorldPerKey = OrgModelChecker.IntBound(verify, OrgModelChecker.MaxWorldInputsPerKeyBound, OrgModelChecker.DefaultMaxWorldInputsPerKey);
         int worldInputId = 0;
         for (int wi = 0; wi < verify.ExternalEmits.Count; wi++)
         {
@@ -188,13 +185,9 @@ public static class TlaEmitter
             var keyField = targetActor?.KeyBy?.Name;
 
             var payloads = EnumerateTlaPayloads(mdecl, verify, spec, idValues, hashValues);
-            for (int pi = 0; pi < payloads.Count; pi++)
+            var steps = new List<(int Wid, string KeyExpr, string Group, Dictionary<string, string> Payload)>();
+            foreach (var pl in payloads)
             {
-                int wid = worldInputId++;
-                var pl = payloads[pi];
-                var stepName = $"World_{wid}_{SafeId(we.ExternalName)}_{SafeId(we.MsgType)}_Step";
-                nextDisjuncts.Add(stepName);
-
                 string keyExpr;
                 if (keyField is null)
                 {
@@ -209,6 +202,18 @@ public static class TlaEmitter
                     var idField = mdecl.Fields.FirstOrDefault(f => f.TypeName == "Id") ?? mdecl.Fields.FirstOrDefault();
                     keyExpr = idField is not null && pl.TryGetValue(idField.Name, out var fk) ? fk : idValues[0];
                 }
+                // Same grouping as the BFS checker: the target actor's key, else the payload's Id fields.
+                var group = targetActor is not null
+                    ? keyExpr
+                    : string.Join(",", mdecl.Fields.Where(f => f.TypeName == "Id").Select(f => pl[f.Name]));
+                steps.Add((worldInputId++, keyExpr, group, pl));
+            }
+
+            foreach (var (wid, keyExpr, group, pl) in steps)
+            {
+                var stepName = $"World_{wid}_{SafeId(we.ExternalName)}_{SafeId(we.MsgType)}_Step";
+                nextDisjuncts.Add(stepName);
+                var groupIds = steps.Where(s => s.Group == group).Select(s => s.Wid).ToList();
 
                 var payloadStr = mdecl.Fields.Count == 0
                     ? "[_empty |-> TRUE]"
@@ -216,6 +221,8 @@ public static class TlaEmitter
 
                 sb.AppendLine($"{stepName} ==");
                 sb.AppendLine($"  /\\ {wid} \\notin worldFired");
+                if (groupIds.Count > maxWorldPerKey)
+                    sb.AppendLine($"  /\\ Cardinality(worldFired \\cap {{{string.Join(", ", groupIds)}}}) < {maxWorldPerKey}");
                 sb.AppendLine("  /\\ Cardinality(mailboxes) < MaxMailboxes");
                 sb.AppendLine($"  /\\ worldFired' = worldFired \\cup {{{wid}}}");
                 sb.AppendLine($"  /\\ mailboxes' = mailboxes \\cup {{[src |-> {Quote(we.ExternalName)}, dst |-> {Quote(we.TargetActor)}, type |-> {Quote(we.MsgType)}, key |-> {keyExpr}, payload |-> {payloadStr}]}}");
@@ -386,7 +393,7 @@ public static class TlaEmitter
                         else
                         {
                             var retType = toolByName.GetValueOrDefault(lc.ToolName)?.OpDecls.FirstOrDefault(o => o.Name == lc.OpName)?.ReturnType ?? "Str";
-                            var dom = DomainForToolReturn(lc.OpName, retType, verify, spec, idValues, hashValues);
+                            var dom = DomainForToolReturn(lc.ToolName, lc.OpName, retType, verify, spec, idValues, hashValues);
                             var varAlias = $"_ao_l_{SafeId(lc.VarName)}_{++counter}";
                             localAliases[lc.VarName] = varAlias;
                             var rest = RenderHandlerStmts(
@@ -403,7 +410,7 @@ public static class TlaEmitter
                     case LetExternStmt le:
                     {
                         var extDecl = externByName.GetValueOrDefault(le.ExternName);
-                        var dom = DomainForExternReturn(le.ExternName, extDecl?.ReturnType ?? "Str", verify, spec, idValues, hashValues);
+                        var dom = DomainForExternReturn(extDecl, le.ExternName, extDecl?.ReturnType ?? "Str", verify, spec, idValues, hashValues);
                         var varAlias = $"_ao_l_{SafeId(le.VarName)}_{++counter}";
                         localAliases[le.VarName] = varAlias;
                         var rest = RenderHandlerStmts(
@@ -511,67 +518,74 @@ public static class TlaEmitter
             if (useStepParity) sb.AppendLine($"                    {parityUpdate}");
             sb.AppendLine($"                    {FormatUnchanged("escalated", "mailboxes")})");
 
+            bool pinKeys = !(verify.Bounds.TryGetValue(OrgModelChecker.AgentKeyPinningBound, out var pk) && pk.Count > 0 && !ExprEvaluator.ToBool(pk[0]));
+            int toolSpendCents = (int)Math.Round(OrgModelChecker.AgentMaxToolSpendUsd(ag, spec) * 100.0);
+            int maxEmits = OrgModelChecker.IntBound(verify, OrgModelChecker.MaxAgentEmitsPerActivationBound, OrgModelChecker.DefaultMaxAgentEmitsPerActivation);
+            // A continuing activation keeps its inbound message, tagged with how many emits it has made so far.
+            const string turnExpr = "(IF \"_ao_turn\" \\in DOMAIN _ao_msg.payload THEN _ao_msg.payload[\"_ao_turn\"] ELSE 0)";
+            string continued = $"[_ao_msg EXCEPT !.payload = (\"_ao_turn\" :> {turnExpr} + 1) @@ _ao_msg.payload]";
             foreach (var route in ag.Emits)
             {
                 var mdecl = msgByName[route.MsgType];
                 foreach (var tgt in route.Targets)
                 {
+                    // Same choices as the BFS checker: optional priced tool spend, and whether the activation keeps going
+                    // after this emit (`_ao_cont`, only while another agent step remains).
+                    var quantifiers = new List<string>();
+                    if (toolSpendCents > 0) quantifiers.Add($"_ao_tc \\in {{0, {toolSpendCents}}}");
+                    quantifiers.Add("_ao_cont \\in BOOLEAN");
+                    string remaining = $"(IF _ao_cont THEN (mailboxes \\ {{_ao_msg}}) \\cup {{{continued}}} ELSE mailboxes \\ {{_ao_msg}})";
+                    string mailboxUpdate;
+
                     if (tgt == "External")
                     {
-                        sb.AppendLine("                \\/ (/\\ agentSteps' = agentSteps + 1");
-                        sb.AppendLine($"                    /\\ correlationCostCents' = correlationCostCents + {agentStepCostCents}");
-                        sb.AppendLine($"                    /\\ correlationTokens' = correlationTokens + {agentStepTokens}");
-                        sb.AppendLine("                    /\\ mailboxes' = mailboxes \\ {_ao_msg}");
-                        if (useStepParity) sb.AppendLine($"                    {parityUpdate}");
-                        sb.AppendLine($"                    {FormatUnchanged("agentSteps", "correlationCostCents", "correlationTokens", "mailboxes")})");
-                        continue;
-                    }
-
-                    var tgtActor = actorByName.GetValueOrDefault(tgt);
-                    var keyField = tgtActor?.KeyBy?.Name;
-                    var quantifiers = new List<string>();
-                    var payloadParts = new List<string>();
-                    foreach (var f in mdecl.Fields)
-                    {
-                        var dom = DomainForField(f, verify, spec, idValues, hashValues);
-                        if (f.TypeName == "Id")
-                        {
-                            payloadParts.Add($"{SafeId(f.Name)} |-> _ao_msg.key");
-                        }
-                        else if (dom.Count == 1)
-                        {
-                            payloadParts.Add($"{SafeId(f.Name)} |-> {dom[0]}");
-                        }
-                        else
-                        {
-                            var qv = $"_ao_v_{SafeId(f.Name)}";
-                            quantifiers.Add($"{qv} \\in {{{string.Join(", ", dom)}}}");
-                            payloadParts.Add($"{SafeId(f.Name)} |-> {qv}");
-                        }
-                    }
-
-                    var keyExpr = keyField is not null ? "_ao_msg.key" : "\"singleton\"";
-                    var pStr = payloadParts.Count == 0 ? "[_empty |-> TRUE]" : "[" + string.Join(", ", payloadParts) + "]";
-                    var newMsg = $"[src |-> {Quote(ag.Name)}, dst |-> {Quote(tgt)}, type |-> {Quote(route.MsgType)}, key |-> {keyExpr}, payload |-> {pStr}]";
-                    if (quantifiers.Count > 0)
-                    {
-                        sb.AppendLine($"                \\/ (\\E {string.Join(", ", quantifiers)} :");
-                        sb.AppendLine("                      /\\ agentSteps' = agentSteps + 1");
-                        sb.AppendLine($"                      /\\ correlationCostCents' = correlationCostCents + {agentStepCostCents}");
-                        sb.AppendLine($"                      /\\ correlationTokens' = correlationTokens + {agentStepTokens}");
-                        sb.AppendLine($"                      /\\ mailboxes' = (mailboxes \\ {{_ao_msg}}) \\cup {{{newMsg}}}");
-                        if (useStepParity) sb.AppendLine($"                      {parityUpdate}");
-                        sb.AppendLine($"                      {FormatUnchanged("agentSteps", "correlationCostCents", "correlationTokens", "mailboxes")})");
+                        mailboxUpdate = remaining;
                     }
                     else
                     {
-                        sb.AppendLine("                \\/ (/\\ agentSteps' = agentSteps + 1");
-                        sb.AppendLine($"                    /\\ correlationCostCents' = correlationCostCents + {agentStepCostCents}");
-                        sb.AppendLine($"                    /\\ correlationTokens' = correlationTokens + {agentStepTokens}");
-                        sb.AppendLine($"                    /\\ mailboxes' = (mailboxes \\ {{_ao_msg}}) \\cup {{{newMsg}}}");
-                        if (useStepParity) sb.AppendLine($"                    {parityUpdate}");
-                        sb.AppendLine($"                    {FormatUnchanged("agentSteps", "correlationCostCents", "correlationTokens", "mailboxes")})");
+                        var tgtActor = actorByName.GetValueOrDefault(tgt);
+                        var keyField = tgtActor?.KeyBy?.Name;
+                        var fieldExprs = new List<(string Name, string Expr)>();
+                        foreach (var f in mdecl.Fields)
+                        {
+                            var dom = DomainForField(mdecl, f, verify, spec, idValues, hashValues);
+                            var sid = SafeId(f.Name);
+                            var qv = $"_ao_v_{sid}";
+                            if (f.TypeName == "Id" && pinKeys)
+                            {
+                                // Correlation-key pinning: a same-named inbound field fixes the value; otherwise it is free.
+                                quantifiers.Add($"{qv} \\in (IF \"{sid}\" \\in DOMAIN _ao_msg.payload THEN {{_ao_msg.payload.{sid}}} ELSE {{{string.Join(", ", dom)}}})");
+                                fieldExprs.Add((f.Name, qv));
+                            }
+                            else if (dom.Count == 1)
+                            {
+                                fieldExprs.Add((f.Name, dom[0]));
+                            }
+                            else
+                            {
+                                quantifiers.Add($"{qv} \\in {{{string.Join(", ", dom)}}}");
+                                fieldExprs.Add((f.Name, qv));
+                            }
+                        }
+
+                        // Route to the instance named by the emitted payload (BFS: payload[key_by] else first field).
+                        string keyExpr = keyField is null
+                            ? "\"singleton\""
+                            : fieldExprs.FirstOrDefault(fe => fe.Name == keyField).Expr
+                              ?? (fieldExprs.Count > 0 ? fieldExprs[0].Expr : "_ao_msg.key");
+                        var pStr = fieldExprs.Count == 0 ? "[_empty |-> TRUE]" : "[" + string.Join(", ", fieldExprs.Select(fe => $"{SafeId(fe.Name)} |-> {fe.Expr}")) + "]";
+                        var newMsg = $"[src |-> {Quote(ag.Name)}, dst |-> {Quote(tgt)}, type |-> {Quote(route.MsgType)}, key |-> {keyExpr}, payload |-> {pStr}]";
+                        mailboxUpdate = $"{remaining} \\cup {{{newMsg}}}";
                     }
+
+                    sb.AppendLine($"                \\/ (\\E {string.Join(", ", quantifiers)} :");
+                    sb.AppendLine($"                      /\\ (_ao_cont => (agentSteps + 1 < MaxAgentSteps /\\ {turnExpr} + 1 < {maxEmits}))");
+                    sb.AppendLine("                      /\\ agentSteps' = agentSteps + 1");
+                    sb.AppendLine($"                      /\\ correlationCostCents' = correlationCostCents + {agentStepCostCents}{(toolSpendCents > 0 ? " + _ao_tc" : "")}");
+                    sb.AppendLine($"                      /\\ correlationTokens' = correlationTokens + {agentStepTokens}");
+                    sb.AppendLine($"                      /\\ mailboxes' = {mailboxUpdate}");
+                    if (useStepParity) sb.AppendLine($"                      {parityUpdate}");
+                    sb.AppendLine($"                      {FormatUnchanged("agentSteps", "correlationCostCents", "correlationTokens", "mailboxes")})");
                 }
             }
             sb.AppendLine("               )))");
@@ -914,7 +928,7 @@ public static class TlaEmitter
             case LetExternStmt le:
             {
                 var extDecl = externByName.GetValueOrDefault(le.ExternName);
-                var dom = DomainForExternReturn(le.ExternName, extDecl?.ReturnType ?? "Str", verify, spec, idValues, hashValues);
+                var dom = DomainForExternReturn(extDecl, le.ExternName, extDecl?.ReturnType ?? "Str", verify, spec, idValues, hashValues);
                 var ssaName = $"_ao_l_{SafeId(le.VarName)}_{++counter}";
                 var nextAliases = new Dictionary<string, string>(localAliases, StringComparer.Ordinal) { [le.VarName] = ssaName };
                 var renderedArgs = le.Args.Select(a => RenderExpr(a, ctx)).ToList();
@@ -969,7 +983,7 @@ public static class TlaEmitter
                     return rest;
                 }
                 var retType = toolDecl?.OpDecls.FirstOrDefault(o => o.Name == lc.OpName)?.ReturnType ?? "Str";
-                var dom = DomainForToolReturn(lc.OpName, retType, verify, spec, idValues, hashValues);
+                var dom = DomainForToolReturn(lc.ToolName, lc.OpName, retType, verify, spec, idValues, hashValues);
                 var ssaName = $"_ao_l_{SafeId(lc.VarName)}_{++counter}";
                 var nextAliases = new Dictionary<string, string>(localAliases, StringComparer.Ordinal) { [lc.VarName] = ssaName };
                 var restBound = RenderHandlerStmts(spec, verify, actor, handlerIdx, handlerParamName, stmts, index + 1,
@@ -1149,6 +1163,38 @@ public static class TlaEmitter
         return list;
     }
 
+    /// <summary>Decision body matching <see cref="ExprEvaluator.EvaluateDecision"/> for table, collect and protocol policies.</summary>
+    private static string RenderDecisionBody(
+        DecisionDecl d,
+        ExprRenderContext ctx,
+        Dictionary<string, DecisionDecl> decisionByName,
+        Dictionary<string, DecisionTunableInfo> decisionTunables)
+    {
+        if (d.HitPolicy == "collect")
+        {
+            if (d.Rows.Count == 0) return "{}";
+            return string.Join(" \\cup ", d.Rows.Select(r =>
+            {
+                var cond = RenderExpr(r.Condition, ctx);
+                var res = RenderExpr(r.Result, ctx);
+                var asSet = r.Result is SetLiteralExpr ? res : $"{{{res}}}";
+                return $"(IF {cond} THEN {asSet} ELSE {{}})";
+            }));
+        }
+        if (d.HitPolicy == "protocol" && d.Protocol is not null)
+        {
+            if (d.Protocol.ApproversDecisionName is { } innerName && decisionByName.TryGetValue(innerName, out var inner))
+            {
+                // The runtime evaluates the approver decision with the same named arguments and default tunables.
+                var args = inner.Params.Select(p => d.Params.Any(op => op.Name == p.Name) ? SafeId(p.Name) : "\"\"")
+                    .Concat(decisionTunables[inner.Name].Tunables.Select(t => ScaleFloat(t.DefaultVal).ToString(CultureInfo.InvariantCulture)));
+                return $"Decision_{inner.Name}({string.Join(", ", args)})";
+            }
+            return "{" + string.Join(", ", d.Protocol.StaticApprovers.Select(Quote)) + "}";
+        }
+        return d.Rows.Count == 0 ? "\"\"" : RenderDecisionRows(d.Rows, 0, ctx);
+    }
+
     private static string RenderDecisionRows(IReadOnlyList<DecisionRow> rows, int idx, ExprRenderContext ctx)
     {
         if (idx >= rows.Count) return "\"\"";
@@ -1251,7 +1297,7 @@ public static class TlaEmitter
         var list = new List<Dictionary<string, string>> { new(StringComparer.Ordinal) };
         foreach (var f in mdecl.Fields)
         {
-            var dom = DomainForField(f, verify, spec, idValues, hashValues);
+            var dom = DomainForField(mdecl, f, verify, spec, idValues, hashValues);
             var next = new List<Dictionary<string, string>>();
             foreach (var partial in list)
             {
@@ -1266,13 +1312,19 @@ public static class TlaEmitter
         return list;
     }
 
+    private static bool IsDerivedType(string typeName) => typeName is "Int" or "Float" or "Str" or "Bool";
+
+    /// <summary>Payload field domain; Int/Float/Str fields use the same auto-derived domains as the BFS checker.</summary>
     private static List<string> DomainForField(
+        MsgDecl? msg,
         FieldDecl f,
         VerifyDecl verify,
         OrgSpec spec,
         List<string> idValues,
         List<string> hashValues)
     {
+        if (msg is not null && f.TypeName is "Int" or "Float" or "Str")
+            return ValueDomains.For(spec, verify).MessageFieldDomain(msg, f).Select(v => FormatBoundValueForType(v, f.TypeName)).ToList();
         if (verify.Bounds.TryGetValue(f.Name, out var exact) && exact.Count > 0)
             return exact.Select(v => FormatBoundValueForType(v, f.TypeName)).ToList();
         if (f.TypeName == "Id") return idValues;
@@ -1287,6 +1339,7 @@ public static class TlaEmitter
     }
 
     private static List<string> DomainForToolReturn(
+        string toolName,
         string opName,
         string returnType,
         VerifyDecl verify,
@@ -1294,14 +1347,15 @@ public static class TlaEmitter
         List<string> idValues,
         List<string> hashValues)
     {
+        if (IsDerivedType(returnType))
+            return ValueDomains.For(spec, verify).ToolReturnDomain(toolName, opName, returnType).Select(v => FormatBoundValueForType(v, returnType)).ToList();
         if (verify.Bounds.TryGetValue(opName, out var exact) && exact.Count > 0)
             return exact.Select(v => FormatBoundValueForType(v, returnType)).ToList();
-        if (returnType == "Str")
-            return ["\"Passed\"", "\"Failed\""];
-        return DomainForField(new FieldDecl(opName, returnType), verify, spec, idValues, hashValues);
+        return DomainForField(null, new FieldDecl(opName, returnType), verify, spec, idValues, hashValues);
     }
 
     private static List<string> DomainForExternReturn(
+        ExternFnDecl? extDecl,
         string fnName,
         string returnType,
         VerifyDecl verify,
@@ -1309,11 +1363,11 @@ public static class TlaEmitter
         List<string> idValues,
         List<string> hashValues)
     {
+        if (IsDerivedType(returnType))
+            return ValueDomains.For(spec, verify).ExternReturnDomain(extDecl, fnName).Select(v => FormatBoundValueForType(v, returnType)).ToList();
         if (verify.Bounds.TryGetValue(fnName, out var exact) && exact.Count > 0)
             return exact.Select(v => FormatBoundValueForType(v, returnType)).ToList();
-        if (returnType == "Str")
-            return ["\"extern_ok\""];
-        return DomainForField(new FieldDecl(fnName, returnType), verify, spec, idValues, hashValues);
+        return DomainForField(null, new FieldDecl(fnName, returnType), verify, spec, idValues, hashValues);
     }
 
     private static List<string> ExtractSetValues(VerifyDecl verify, string key, List<string> fallback)

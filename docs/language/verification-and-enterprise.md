@@ -31,11 +31,39 @@ verify EnterpriseSafety {
 
 ### Clauses inside `verify`
 
-- **`bounds { <Name>: { v1, v2, ... } }`**: Finite exploration domains for message fields, `Id`, `Hash`, tool return outcomes, `MaxMailboxes`, `MaxAgentSteps`, `AgentStepCostUsd`, and `AgentStepTokens`.
+- **`bounds { <Name>: { v1, v2, ... } }`**: Exploration scope. See [Bounds and auto-derived domains](#bounds-and-auto-derived-domains).
 - **`world_emit <ExternalName> : <MsgType> -> <TargetActor>`**: Declares an external stimulus injected by the environment during state-space exploration.
 - **`invariant <Name>: always forall <var> in <Actor>: <expr>`**: Safety invariant checked across every reachable state for every instance of `<Actor>`. Inside `<expr>`, `<var>.escalated` checks whether that instance's key has been escalated.
 - **`invariant <Name>: always <expr>`**: Global safety invariant without an actor quantifier, typically over `correlation_cost` or `correlation_tokens`.
 - **`temporal <Name>: eventually forall <var> in <Actor>: <expr>`**: Liveness property checked on terminal states and strongly connected cycles (with weak fairness).
+
+### Bounds and auto-derived domains
+
+You don't have to list values for `Int`, `Float`, or `Str` fields. The checker derives each domain from the spec: it follows dataflow through assignments, `emit` arguments, `decide` arguments, judge outputs, and locals, collects every literal and `tunable` endpoint the value is compared against (guards, `if`s, decision rows, invariants, extern `ensures`), and tries one representative per region plus each boundary. For example, if `p.amount_usd <= 100` gates a payment and an invariant talks about `paid_usd > 50`, the domain includes `51` and `101` even if you never wrote them.
+
+Values you list for a message field are **added** to the derived domain; they can't remove derived representatives. A `Str` field always gets one value that no comparison singles out. Bounds on a tool op or extern function name are used exactly, because they state the external system's contract (like `ensures`).
+
+| Bound key | Default | Meaning |
+| :--- | :--- | :--- |
+| `Id`, `Hash` | `{"K1"}`, `{"H1", "H2"}` | Correlation keys and payload hashes. |
+| `<field>` / `<TypeName>` | derived | Extra values for a message field (merged with the derived domain). |
+| `<tool op>` / `<extern fn>` | derived | Exact return values for that tool op or extern function. |
+| `MaxMailboxes` | `4` | In-flight messages; exceeding it fails with `MailboxLimitExceeded`. |
+| `MaxAgentSteps` | `4` | Agent steps per correlation before the harness escalates. |
+| `MaxWorldInputsPerKey` | `2` | `world_emit` inputs one correlation key can receive per `world_emit`. |
+| `MaxAgentEmitsPerActivation` | `2` | Messages one agent activation may emit before it finishes. |
+| `AgentKeyPinning` | `true` | Set `{false}` if your runtime disables correlation-key pinning; agents may then emit any `Id`. |
+| `AgentStepCostUsd`, `AgentStepTokens` | `0.25`, `1000` | Cost of one agent step. |
+| `MaxRepeatTicks` | `2` | Repeating timer/reminder firings. |
+| `MaxStates` | `200000` | State budget; exhausting it fails with `StateLimitExceeded`. |
+| `AutoDomains` | `true` | `{false}` uses only listed bounds for bounded fields. The result then only holds for those values, and `aorg verify` says so. |
+| `FailOnVacuity` | `false` | `{true}` fails verification when an invariant is vacuous (same as `--fail-on-vacuity`). |
+
+Count bounds (`MaxWorldInputsPerKey`, `MaxAgentEmitsPerActivation`, `MaxAgentSteps`, ...) are scope limits. When one actually cuts off exploration, `aorg verify` prints a `Bound:` warning so it's never silent.
+
+### Coverage and vacuity
+
+After a complete exploration, `aorg verify` prints a `[COVER]` line and a warning for each handler that never ran or never got past its guards, each `if` branch never taken, each decision row never selected, and each invariant whose `implies` antecedent never held in any reachable state. A vacuous invariant passes trivially, so treat it as a missing test. Use `--fail-on-vacuity` or `FailOnVacuity: {true}` to make it a failure.
 
 ---
 

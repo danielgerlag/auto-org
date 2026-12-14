@@ -26,7 +26,7 @@ public sealed class ActorPersistenceTests
             }
 
             on p: PayOrder from Client {
-              require !paid
+              require !paid && p.amount_usd > 0
               paid = true
               amount = p.amount_usd
               call PayoutApi.pay(order_id, p.amount_usd)

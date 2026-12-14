@@ -27,7 +27,7 @@ public sealed record CompositionalVerificationReport(
 /// </summary>
 public static class CompositionalVerifier
 {
-    public static CompositionalVerificationReport Verify(OrgSpec spec, VerifyDecl verify, int maxStatesPerDomain = 15_000)
+    public static CompositionalVerificationReport Verify(OrgSpec spec, VerifyDecl verify, int maxStatesPerDomain = 100_000)
     {
         var sw = Stopwatch.StartNew();
         if (spec.Domains.Count == 0)

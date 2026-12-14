@@ -376,6 +376,7 @@ public sealed class ApplianceServerTests
                   actor ItemActor keyed_by(item_id: Id) {
                     state { total: Int = 0 }
                     on p: Ping from Client {
+                      require p.value >= 0
                       total = total + p.value
                       call SinkApi.record(p.item_id, p.value)
                     }
