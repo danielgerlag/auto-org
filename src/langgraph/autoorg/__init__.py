@@ -63,6 +63,11 @@ from .engine import AutoOrgLangGraphEngine
 from .bedrock_drivers import BedrockConverseClient, BedrockJudgeDriver, RoutingJudgeDriver
 from .agent_runner import LangGraphAgentRunner
 from .foundry_drivers import FoundryJudgeDriver
+from .github_copilot_drivers import (
+    GitHubCopilotSettings,
+    create_github_copilot_openai_client,
+    resolve_github_copilot_settings,
+)
 from .openrouter_drivers import (
     OpenRouterJudgeDriver,
     OpenRouterSettings,
@@ -101,6 +106,9 @@ __all__ = [
     "create_openrouter_openai_client",
     "resolve_openrouter_settings",
     "FoundryJudgeDriver",
+    "GitHubCopilotSettings",
+    "create_github_copilot_openai_client",
+    "resolve_github_copilot_settings",
     "FoundrySemanticMemoryBackend",
     "GitMemoryGraphBackend",
     "GitMemoryGraphNode",

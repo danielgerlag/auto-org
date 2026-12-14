@@ -10,6 +10,7 @@ using AutoOrg.Persistence.Postgres;
 using AutoOrg.Runtime;
 using AutoOrg.Runtime.Bedrock;
 using AutoOrg.Runtime.Foundry;
+using AutoOrg.Runtime.GitHubCopilot;
 using AutoOrg.Runtime.Maf;
 using AutoOrg.Runtime.OpenRouter;
 using AutoOrg.Runtime.Orleans;
@@ -69,6 +70,7 @@ public static class ApplianceHostBuilder
             BedrockModelDriver.Register();
             OpenRouterModelDriver.Register();
             VertexModelDriver.Register();
+            GitHubCopilotModelDriver.Register();
         }
     }
 

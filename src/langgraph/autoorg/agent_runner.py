@@ -78,6 +78,8 @@ class LangGraphAgentRunner:
         openrouter_settings: Any = None,
         vertex: VertexGenerateClient | None = None,
         vertex_settings: Any = None,
+        github_copilot: OpenAI | None = None,
+        github_copilot_settings: Any = None,
     ):
         self._bundle = bundle
         self._ir = bundle["ir"]
@@ -97,6 +99,8 @@ class LangGraphAgentRunner:
         self._openrouter_settings = openrouter_settings
         self._vertex = vertex
         self._vertex_settings = vertex_settings
+        self._github_copilot = github_copilot
+        self._github_copilot_settings = github_copilot_settings
         self._bindings = bindings or {}
         self._custom_compactor = custom_compactor
         self._budgets = budgets
@@ -374,9 +378,9 @@ class LangGraphAgentRunner:
         agent_name = agent_ir["name"]
         tier_cfg = self._model_tiers[agent_ir["modelTier"]]
         deployment = tier_cfg["deployment"]
-        provider_kind = str(tier_cfg.get("provider") or "foundry").lower()
+        provider_kind = str(tier_cfg.get("provider") or "foundry").strip().lower()
         default_protocol = {"bedrock": "converse", "vertex": "generate_content"}.get(provider_kind, "chat_completions")
-        protocol = str(tier_cfg.get("protocol") or default_protocol).lower()
+        protocol = str(tier_cfg.get("protocol") or default_protocol).strip().lower()
         if provider_kind == "bedrock" and protocol != "converse":
             raise ValueError(
                 f"Agent '{agent_ir['name']}' uses provider 'bedrock', which only supports protocol 'converse' (got '{protocol}')."
@@ -405,6 +409,12 @@ class LangGraphAgentRunner:
                 "Set [vertex].project or GOOGLE_CLOUD_PROJECT."
             )
         active_openai_client = self._openrouter if provider_kind == "openrouter" else self._client
+        if provider_kind == "github_copilot":
+            if self._github_copilot is None:
+                raise RuntimeError("GitHub Copilot model provider has no configured client.")
+            if protocol not in ("chat_completions", "responses"):
+                raise ValueError(f"Unsupported GitHub Copilot protocol '{protocol}'.")
+            active_openai_client = self._github_copilot
         max_turns = int(agent_ir["maxTurns"])
         max_tokens = int(agent_ir.get("maxTokens") or 250_000)
 
@@ -697,11 +707,17 @@ class LangGraphAgentRunner:
 
             if protocol == "responses":
                 resp_tools = [{"type": "function", "name": t["name"], "description": t["description"], "parameters": t["parameters"]} for t in tool_schemas]
-                resp = self._client.responses.create(
+                response_options: dict[str, Any] = {}
+                if provider_kind == "github_copilot":
+                    response_options.update(store=False, include=["reasoning.encrypted_content"])
+                    if tier_cfg.get("reasoning_effort"):
+                        response_options["reasoning"] = {"effort": tier_cfg["reasoning_effort"]}
+                resp = active_openai_client.responses.create(
                     model=deployment,
                     instructions=instructions,
                     input=st["messages"],
                     tools=resp_tools if resp_tools else None,
+                    **response_options,
                 )
                 new_tokens = st["tokens_used"] + _record_llm_usage(resp)
                 if new_tokens > max_tokens:
@@ -714,6 +730,8 @@ class LangGraphAgentRunner:
                     if itype == "function_call":
                         calls.append({"id": item.call_id, "name": item.name, "arguments": item.arguments})
                         new_msgs.append({"type": "function_call", "call_id": item.call_id, "name": item.name, "arguments": item.arguments})
+                    elif itype == "reasoning" and provider_kind == "github_copilot":
+                        new_msgs.append(item.model_dump(exclude_none=True))
                     elif itype == "message":
                         for c in getattr(item, "content", []):
                             if getattr(c, "text", None):
@@ -728,6 +746,8 @@ class LangGraphAgentRunner:
             kwargs: dict[str, Any] = {"model": deployment, "messages": req_msgs}
             if chat_tools:
                 kwargs["tools"] = chat_tools
+            if provider_kind == "github_copilot" and tier_cfg.get("reasoning_effort"):
+                kwargs["reasoning_effort"] = tier_cfg["reasoning_effort"]
             resp = active_openai_client.chat.completions.create(**kwargs)
             new_tokens = st["tokens_used"] + _record_llm_usage(resp)
             if new_tokens > max_tokens:
@@ -834,10 +854,21 @@ class LangGraphAgentRunner:
 
                 return _summarize_vertex
             sum_client = self._openrouter if sum_provider == "openrouter" else self._client
+            if sum_provider == "github_copilot":
+                sum_client = self._github_copilot
             if sum_client is None:
                 return None
 
             def _summarize(transcript: str, msg_count: int) -> str:
+                if sum_provider == "github_copilot" and str(effective.get("protocol") or "").strip().lower() == "responses":
+                    r = sum_client.responses.create(
+                        model=sum_dep,
+                        instructions="Summarize earlier messages, preserving goals, decisions, tool outcomes, and open tasks.",
+                        input=f"Summarize these {msg_count} earlier messages:\n\n{transcript}",
+                        store=False,
+                        include=["reasoning.encrypted_content"],
+                    )
+                    return r.output_text
                 r = sum_client.chat.completions.create(
                     model=sum_dep,
                     messages=[
@@ -883,6 +914,7 @@ class LangGraphAgentRunner:
                     bedrock_settings=self._bedrock_settings,
                     openrouter_settings=self._openrouter_settings,
                     vertex_settings=self._vertex_settings,
+                    github_copilot_settings=self._github_copilot_settings,
                     instructions=instructions,
                     prior_history=list(loaded_prior or []),
                     user_prompt=user_prompt,

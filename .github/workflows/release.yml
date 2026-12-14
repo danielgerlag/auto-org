@@ -81,6 +81,7 @@ jobs:
             src/maf/AutoOrg.Runtime.Bedrock/AutoOrg.Runtime.Bedrock.csproj \
             src/maf/AutoOrg.Runtime.OpenRouter/AutoOrg.Runtime.OpenRouter.csproj \
             src/maf/AutoOrg.Runtime.Vertex/AutoOrg.Runtime.Vertex.csproj \
+            src/maf/AutoOrg.Runtime.GitHubCopilot/AutoOrg.Runtime.GitHubCopilot.csproj \
             src/maf/AutoOrg.Runtime.Orleans/AutoOrg.Runtime.Orleans.csproj \
             src/maf/AutoOrg.Persistence.AzureStorage/AutoOrg.Persistence.AzureStorage.csproj \
             src/maf/AutoOrg.Persistence.Postgres/AutoOrg.Persistence.Postgres.csproj \
