@@ -20,6 +20,7 @@ public sealed class ProofCertificateTests
           actor PayActor keyed_by(id: Id) {
             state { total: Int = 0 }
             on p: Pay from Client {
+              require p.amount >= 0
               total = total + p.amount
             }
           }
@@ -176,6 +177,89 @@ public sealed class ProofCertificateTests
         Assert.NotEmpty((cert with { Coverage = cert.Coverage with { VacuousProperties = ["PayProof.NonNeg"] } }).StrictFormalBlockers());
         Assert.NotEmpty((cert with { Engines = [.. cert.Engines, new ProofEngineRun("z3", true, true, true, false, 0, 0, 1, 1, "1 skipped")] }).StrictFormalBlockers());
         Assert.NotEmpty((cert with { Engines = [.. cert.Engines, new ProofEngineRun("z3", true, false, false, false, 0, 0, 0, 0, "z3 not installed")] }).StrictFormalBlockers());
+    }
+
+    [Fact]
+    public void Certificate_CarriesBfsCoverage_VacuityBlocksStrict_AndAbstractionDetails()
+    {
+        var src = Spec.Replace(
+            "invariant NonNeg: always forall a in PayActor: a.total >= 0",
+            "invariant NonNeg: always forall a in PayActor: a.total >= 0\n    invariant NegIsFlagged: always forall a in PayActor: (a.total < 0) implies (a.total < -5)");
+        var cert = ProofCertifier.Certify(AorgParser.Parse(src)).Certificate!;
+
+        Assert.Equal(ProofTiers.DevBfs, cert.Tier);
+        Assert.Equal(["PayProof.NegIsFlagged"], cert.Coverage.VacuousProperties);
+        Assert.Contains(cert.Properties, p => p is { Name: "NegIsFlagged", Result: ProofPropertyResults.Vacuous });
+        Assert.Equal(1, cert.Coverage.PropertiesProved);
+        Assert.Contains(cert.StrictFormalBlockers(), b => b.Contains("vacuous properties: PayProof.NegIsFlagged", StringComparison.Ordinal));
+
+        var bounds = Assert.Single(cert.Bounds);
+        Assert.True(bounds.AutoDomains);
+        Assert.NotNull(bounds.DerivedDomains);
+        Assert.Contains(bounds.Reductions!, r => r.StartsWith("partial-order", StringComparison.Ordinal));
+
+        var boundsOnly = ProofCertifier.Certify(AorgParser.Parse(Spec.Replace("MaxAgentSteps: {0}", "MaxAgentSteps: {0} AutoDomains: {false}"))).Certificate!;
+        Assert.False(Assert.Single(boundsOnly.Bounds).AutoDomains);
+        Assert.NotEqual(cert.AbstractionSha256, boundsOnly.AbstractionSha256);
+    }
+
+    [Fact]
+    public void UnboundedResults_CountTowardStrictOnlyInsideTheFuzzValidatedFragment()
+    {
+        var cert = ProofCertifier.Certify(AorgParser.Parse(Spec)).Certificate!;
+        var vacuous = cert with
+        {
+            Coverage = cert.Coverage with { VacuousProperties = ["PayProof.NonNeg"], PropertiesProved = 0 },
+            Properties = [.. cert.Properties.Select(p => p.Name == "NonNeg" ? p with { Result = ProofPropertyResults.Vacuous } : p)]
+        };
+        Assert.NotEmpty(vacuous.StrictFormalBlockers());
+
+        ProofPropertyResult Unbounded(string result, bool? fuzz) =>
+            new("PayProof", "NonNeg", "inductive_invariant", result, "induction", ProofScopes.Unbounded, fuzz);
+
+        // An unbounded proof outside the fuzz-validated fragment is recorded but does not rescue a vacuous bounded result.
+        Assert.NotEmpty((vacuous with { Properties = [.. vacuous.Properties, Unbounded(ProofPropertyResults.Proved, false)] }).StrictFormalBlockers());
+        Assert.Empty((vacuous with { Properties = [.. vacuous.Properties, Unbounded(ProofPropertyResults.Proved, true)] }).StrictFormalBlockers());
+
+        // Skipped unbounded obligations are informational; a violated one always blocks.
+        Assert.Empty((cert with { Properties = [.. cert.Properties, Unbounded(ProofPropertyResults.Skipped, null)] }).StrictFormalBlockers());
+        Assert.NotEmpty((cert with { Properties = [.. cert.Properties, Unbounded(ProofPropertyResults.Violated, null)] }).StrictFormalBlockers());
+        // Unbounded results never stand in for the bounded result of a checked property.
+        Assert.NotEmpty((cert with { Properties = [.. cert.Properties.Where(p => p.Name != "NonNeg"), Unbounded(ProofPropertyResults.Proved, true)] }).StrictFormalBlockers());
+    }
+
+    private const string InductiveSpec = """
+        org Capped version "1.0.0" {
+          msg Set(id: Id, v: Int)
+          actor Box keyed_by(id: Id) {
+            state { n: Int = 0 }
+            on s: Set from Client {
+              require s.v >= 0 && s.v <= 100
+              n = s.v
+            }
+          }
+          verify Caps {
+            bounds { Id: {"B1"} v: {0, 100} MaxMailboxes: {2} }
+            world_emit Client : Set -> Box
+            invariant InRange: always forall b in Box: b.n >= 0 && b.n <= 100
+          }
+        }
+        """;
+
+    [SmtSolverFact]
+    public void InductionBackend_RecordsUnboundedResults_WithFuzzFragmentFlag()
+    {
+        var cert = ProofCertifier.Certify(AorgParser.Parse(InductiveSpec), "induction").Certificate!;
+        var run = Assert.Single(cert.Engines, e => e.Name == "induction");
+        Assert.True(run is { Required: true, Completed: true, Passed: true, Exhaustive: false, FuzzValidatedFragment: true }, run.Detail);
+        Assert.Contains(cert.Properties, p => p is { Verify: "Caps", Name: "InRange", Engine: "induction", Scope: ProofScopes.Unbounded, FuzzValidated: true, Result: ProofPropertyResults.Proved });
+        Assert.Equal(ProofTiers.StrictFormal, cert.Tier);
+
+        // A second actor puts the spec outside the fragment the differential fuzzer covers.
+        var twoActors = InductiveSpec.Replace("  verify Caps {", "  actor Other { state { k: Int = 0 } on s: Set from Client { k = 1 } }\n  verify Caps {");
+        var outside = ProofCertifier.Certify(AorgParser.Parse(twoActors), "induction").Certificate!;
+        Assert.Contains(outside.Properties, p => p is { Name: "InRange", Engine: "induction", FuzzValidated: false });
+        Assert.False(outside.Engines.Single(e => e.Name == "induction").FuzzValidatedFragment);
     }
 
     [Fact]

@@ -152,3 +152,37 @@ def test_python_signature_round_trips_and_matches_cryptography_when_available() 
     trusted = load_public_key_pem(pem)
     assert trusted.verify(b"msg", key.sign(b"msg", ec.ECDSA(hashes.SHA256())))
     assert not trusted.verify(b"other", key.sign(b"msg", ec.ECDSA(hashes.SHA256())))
+
+
+def _unbounded(result: str, fuzz: bool | None) -> dict:
+    return {"verify": "PayProof", "name": "NonNeg", "kind": "inductive_invariant", "result": result,
+            "engine": "induction", "scope": "unbounded", "fuzzValidated": fuzz}
+
+
+def test_unbounded_results_count_only_inside_the_fuzz_validated_fragment() -> None:
+    """Mirrors ProofCertificateTests.UnboundedResults_CountTowardStrictOnlyInsideTheFuzzValidatedFragment."""
+    cert = _signed_cert(_signed_bundle())
+    vacuous = copy.deepcopy(cert)
+    vacuous["coverage"]["vacuousProperties"] = ["PayProof.NonNeg"]
+    for p in vacuous["properties"]:
+        if p["name"] == "NonNeg":
+            p["result"] = "vacuous"
+    assert strict_formal_blockers(vacuous)
+
+    outside = copy.deepcopy(vacuous)
+    outside["properties"].append(_unbounded("proved", False))
+    assert strict_formal_blockers(outside)
+    inside = copy.deepcopy(vacuous)
+    inside["properties"].append(_unbounded("proved", True))
+    assert strict_formal_blockers(inside) == []
+
+    skipped = copy.deepcopy(cert)
+    skipped["properties"].append(_unbounded("skipped", None))
+    assert strict_formal_blockers(skipped) == []
+    violated = copy.deepcopy(cert)
+    violated["properties"].append(_unbounded("violated", None))
+    assert any("not proved" in b for b in strict_formal_blockers(violated))
+    replaced = copy.deepcopy(cert)
+    replaced["properties"] = [p for p in replaced["properties"] if p["name"] != "NonNeg"] + [_unbounded("proved", True)]
+    assert strict_formal_blockers(replaced)
+

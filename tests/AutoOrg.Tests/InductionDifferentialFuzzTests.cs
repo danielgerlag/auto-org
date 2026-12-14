@@ -66,4 +66,19 @@ public sealed class InductionDifferentialFuzzTests(ITestOutputHelper output)
         Assert.True(stats.ProvedInvariants + stats.ProvedGuarantees > 0, "fuzzing proved nothing, so it checked nothing:\n" + report);
         Assert.True(failures.Count == 0, $"{failures.Count} false proof(s):\n{report}");
     }
+
+    /// <summary>
+    /// Proof certificates trust induction proofs only inside <see cref="InductionFuzzFragment"/>; every spec this fuzzer
+    /// generates must classify as inside it, or the fragment claims coverage the fuzzer never provides.
+    /// </summary>
+    [Fact]
+    public void FuzzGeneratedSpecs_LieInsideTheCertifiedFuzzFragment()
+    {
+        for (int seed = 1; seed <= 300; seed++)
+        {
+            var spec = AutoOrg.Core.AorgParser.Parse(new FuzzGenerator(seed).Generate().Render());
+            Assert.True(InductionFuzzFragment.OutsideReasons(spec).Count == 0,
+                $"seed {seed}: {string.Join("; ", InductionFuzzFragment.OutsideReasons(spec))}");
+        }
+    }
 }

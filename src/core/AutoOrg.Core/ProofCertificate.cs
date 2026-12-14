@@ -21,18 +21,39 @@ public static class ProofPropertyResults
     public const string Vacuous = "vacuous";
 }
 
+/// <summary>What a <see cref="ProofPropertyResult"/> claims: a proof within the declared bounds, or for all states.</summary>
+public static class ProofScopes
+{
+    /// <summary>Proved for the bounded abstraction of a `verify` block (the default when <c>Scope</c> is null).</summary>
+    public const string Bounded = "bounded";
+    /// <summary>Proved without bounds (all keys, payload values, interleavings), e.g. by `aorg prove` induction.</summary>
+    public const string Unbounded = "unbounded";
+}
+
 /// <summary>Identity of the verifier build that produced a certificate.</summary>
 public sealed record ProofVerifierBuild(string Tool, string Version, string? AssemblySha256);
 
-/// <summary>The bounded abstraction one `verify` block was checked under.</summary>
+/// <summary>
+/// The bounded abstraction one `verify` block was checked under: its declared bounds plus what the checker derived and
+/// applied. <c>AutoDomains</c> is false in bounds-only mode (`AutoDomains: {false}`); <c>DerivedDomains</c> are the value
+/// domains actually explored; <c>Reductions</c> are the (verdict-preserving) state-space reductions applied; and
+/// <c>LimitsHit</c> are scope limits the exploration reached (behaviour beyond them is outside the abstraction).
+/// </summary>
 public sealed record ProofBoundsRecord(
     string Verify,
     IReadOnlyDictionary<string, IReadOnlyList<string>> Bounds,
     IReadOnlyList<string> ExternalEmits,
     IReadOnlyList<string> Invariants,
-    IReadOnlyList<string> Temporals);
+    IReadOnlyList<string> Temporals,
+    bool AutoDomains = true,
+    IReadOnlyDictionary<string, string>? DerivedDomains = null,
+    IReadOnlyList<string>? Reductions = null,
+    IReadOnlyList<string>? LimitsHit = null);
 
-/// <summary>One verification engine run that contributed to a certificate.</summary>
+/// <summary>
+/// One verification engine run that contributed to a certificate. <c>FuzzValidatedFragment</c> applies to unbounded
+/// engines (`induction`): true when every obligation it proved lies in the fragment its differential fuzzer covers.
+/// </summary>
 public sealed record ProofEngineRun(
     string Name,
     bool Required,
@@ -43,7 +64,8 @@ public sealed record ProofEngineRun(
     int TransitionsExplored,
     int DecisionsChecked,
     int DecisionsSkipped,
-    string Detail);
+    string Detail,
+    bool? FuzzValidatedFragment = null);
 
 public sealed record ProofCoverage(
     int VerifyBlocks,
@@ -58,7 +80,26 @@ public sealed record ProofCoverage(
     IReadOnlyList<string> VacuousProperties,
     IReadOnlyList<string> UnreachableHandlers);
 
-public sealed record ProofPropertyResult(string Verify, string Name, string Kind, string Result, string Engine);
+/// <summary>
+/// One property result. <c>Scope</c> is <see cref="ProofScopes.Bounded"/> (null) or <see cref="ProofScopes.Unbounded"/>.
+/// <c>FuzzValidated</c> is set on unbounded results: whether the obligation lies in the fragment the prover's differential
+/// fuzzer covers. Only fuzz-validated unbounded proofs count toward `strict_formal`; others are recorded evidence.
+/// </summary>
+public sealed record ProofPropertyResult(
+    string Verify,
+    string Name,
+    string Kind,
+    string Result,
+    string Engine,
+    string? Scope = null,
+    bool? FuzzValidated = null)
+{
+    public bool IsUnbounded => string.Equals(Scope, ProofScopes.Unbounded, StringComparison.Ordinal);
+
+    /// <summary>An unbounded proof that counts toward `strict_formal`: proved, and inside the fuzz-validated fragment.</summary>
+    public bool IsValidatedUnboundedProof =>
+        IsUnbounded && FuzzValidated == true && string.Equals(Result, ProofPropertyResults.Proved, StringComparison.Ordinal);
+}
 
 /// <summary>
 /// A proof certificate binds a verification result to the exact bundle it was computed for: the contract and law hashes,
@@ -103,11 +144,19 @@ public sealed record ProofCertificate(
             b.Add("vacuous proof: no invariant or temporal property was checked");
         if (Coverage.Truncated) b.Add("state-space exploration was truncated");
         if (Coverage.DecisionsSkipped > 0) b.Add($"{Coverage.DecisionsSkipped} decision table(s) were skipped by a solver");
-        if (Coverage.VacuousProperties is { Count: > 0 } vac) b.Add($"vacuous properties: {string.Join(", ", vac)}");
         var props = Properties ?? [];
-        var notProved = props.Where(p => !string.Equals(p.Result, ProofPropertyResults.Proved, StringComparison.Ordinal)).ToList();
+        // A bounded result that held only vacuously is rescued by a fuzz-validated unbounded proof of the same property:
+        // the property then holds in every reachable state, not just the (unexercised) bounded ones.
+        var unboundedProofs = props.Where(p => p.IsValidatedUnboundedProof).Select(p => $"{p.Verify}.{p.Name}").ToHashSet(StringComparer.Ordinal);
+        var vac = (Coverage.VacuousProperties ?? []).Where(v => !unboundedProofs.Contains(v)).ToList();
+        if (vac.Count > 0) b.Add($"vacuous properties: {string.Join(", ", vac)}");
+        var notProved = props.Where(p => p.IsUnbounded
+                ? string.Equals(p.Result, ProofPropertyResults.Violated, StringComparison.Ordinal)
+                : !string.Equals(p.Result, ProofPropertyResults.Proved, StringComparison.Ordinal)
+                  && !(string.Equals(p.Result, ProofPropertyResults.Vacuous, StringComparison.Ordinal) && unboundedProofs.Contains($"{p.Verify}.{p.Name}")))
+            .ToList();
         if (notProved.Count > 0) b.Add($"properties not proved: {string.Join(", ", notProved.Select(p => $"{p.Verify}.{p.Name}={p.Result}"))}");
-        if (props.Count(p => p.Kind is "invariant" or "temporal") < Coverage.PropertiesChecked)
+        if (props.Count(p => !p.IsUnbounded && p.Kind is "invariant" or "temporal") < Coverage.PropertiesChecked)
             b.Add("property results do not account for every checked property");
         foreach (var e in Engines ?? [])
         {

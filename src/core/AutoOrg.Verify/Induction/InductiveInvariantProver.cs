@@ -117,7 +117,8 @@ public sealed record InductionObligation(
     CtiReport? Cti = null,
     IReadOnlyList<string>? SuggestedLemmas = null,
     IReadOnlyList<CounterexampleStep>? Trace = null,
-    IReadOnlyList<ModelBinding>? InitialState = null)
+    IReadOnlyList<ModelBinding>? InitialState = null,
+    IReadOnlyList<string>? Covers = null) // invariant obligations: the `Verify.Invariant` declarations they prove
 {
     public bool Holds => Status is InductionStatus.Proved or InductionStatus.ProvedWithLemmas;
 }
@@ -194,6 +195,7 @@ public static class InductiveInvariantProver
         {
             // 1. Collect per-actor invariants; global (correlation-scoped) invariants stay bounded-only.
             var invariantsByActor = new Dictionary<string, List<Pred>>(StringComparer.Ordinal);
+            var covers = new Dictionary<string, List<string>>(StringComparer.Ordinal); // "Actor.PredName" -> ["Verify.Invariant"]
             foreach (var v in spec.Verifications)
             {
                 foreach (var inv in v.Invariants)
@@ -211,10 +213,15 @@ public static class InductiveInvariantProver
                     var list = invariantsByActor.TryGetValue(inv.TargetCollection, out var l) ? l : invariantsByActor[inv.TargetCollection] = [];
                     // The runtime checks every invariant, so same-named invariants with different predicates are all kept.
                     var same = list.Where(p => p.Name == inv.Name || p.Name.StartsWith(inv.Name + "@", StringComparison.Ordinal)).ToList();
-                    if (same.Any(p => p.QuantVar == inv.QuantifierVar && AorgExprPrinter.Print(p.Expr) == AorgExprPrinter.Print(inv.Predicate)))
+                    var dup = same.FirstOrDefault(p => p.QuantVar == inv.QuantifierVar && AorgExprPrinter.Print(p.Expr) == AorgExprPrinter.Print(inv.Predicate));
+                    if (dup is not null)
+                    {
+                        covers[$"{inv.TargetCollection}.{dup.Name}"].Add($"{v.Name}.{inv.Name}");
                         continue;
+                    }
                     var name = same.Count == 0 ? inv.Name : $"{inv.Name}@{v.Name}" + (same.Any(p => p.Name == $"{inv.Name}@{v.Name}") ? $"#{same.Count}" : "");
                     list.Add(new Pred(name, inv.QuantifierVar, inv.Predicate, true));
+                    covers[$"{inv.TargetCollection}.{name}"] = [$"{v.Name}.{inv.Name}"];
                 }
                 foreach (var t in v.Temporals)
                     boundedOnly.Add($"{v.Name}.{t.Name}: liveness (`eventually`) property — bounded model checking only");
@@ -252,6 +259,10 @@ public static class InductiveInvariantProver
             // 6. Proofs that used an assumption are only as good as its discharge: propagate failures to a fixpoint
             //    (cyclic A/G is sound when every link holds, by induction over message causality).
             PropagateAssumptionFailures(spec, obligations, ctx.AppliedAssumptions);
+
+            for (int i = 0; i < obligations.Count; i++)
+                if (obligations[i].Kind == "invariant" && covers.TryGetValue(obligations[i].Subject, out var c))
+                    obligations[i] = obligations[i] with { Covers = c };
 
             notes.AddRange(ctx.Notes);
         }

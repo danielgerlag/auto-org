@@ -20,7 +20,7 @@ public static class AorgCliRunner
         ["verify"] = "aorg verify <spec.aorg> [--emit-tla <dir>] [--emit-test <dir>] [--backend bfs|tlc|apalache|z3|induction] [--fail-on-vacuity] [--show-domains] [--trace-json <file>] [--mutate]\n  Run static/taint analysis, tunable interval proofs, assume-guarantee domain composition, and model checking.\n  --emit-test writes each safety/temporal counterexample as <Org>_<Verify>.replay.json plus an xUnit test that replays it against the runtime.\n  `--backend induction` adds unbounded SMT proofs (see `aorg prove`).\n  Counterexamples show each step's guards, state diff, and `.aorg` source line; `--trace-json` writes the structured trace; `--mutate` runs `aorg mutate`.",
         ["prove"] = ProveCommand.Usage,
         ["mutate"] = "aorg mutate <spec.aorg> [--verify <Name>] [--operators <op,op,...>] [--max-mutants N] [--max-states N] [--json] [--allow-survivors]\n  Spec mutation testing: mutate guards/statements (drop `require`, flip `<=`, off-by-one, ...) and check verification fails for each mutant.\n  Surviving mutants reveal invariants or bounds without teeth. Exits 1 when mutants survive (unless --allow-survivors).",
-        ["build"] = "aorg build <spec.aorg> [-o <bundle.orgir.json>] [--backend bfs|tlc|apalache|z3] [--sign-key <key.pem>] [--strict]\n  Verify spec and emit a proof-carrying Plane 1 OrgBundle with a proof certificate (`dev_bfs` or `strict_formal`), DSSE-signed with --sign-key or AORG_PROOF_SIGNING_KEY.",
+        ["build"] = "aorg build <spec.aorg> [-o <bundle.orgir.json>] [--backend bfs|tlc|apalache|z3|induction] [--sign-key <key.pem>] [--strict]\n  Verify spec and emit a proof-carrying Plane 1 OrgBundle with a proof certificate (`dev_bfs` or `strict_formal`), DSSE-signed with --sign-key or AORG_PROOF_SIGNING_KEY.",
         ["keygen"] = "aorg keygen [-o <prefix>] [--force]\n  Generate an ECDSA P-256 proof signing key pair (<prefix>.key.pem, <prefix>.pub.pem).",
         ["verify-bundle"] = "aorg verify-bundle <bundle.orgir.json> [--policy dev|strict|unsafe] [--trusted-key <pub.pem>]... [--reverify]\n  Check a bundle's hashes and proof certificate the way a runtime would (default policy: strict).",
         ["simulate"] = "aorg simulate <spec.aorg> [--world <Name>] [--runs N] [--seed N] [--bindings <aorg.dev.toml>] [--json]\n  Run deterministic seeded Monte Carlo world simulation against OrgStepKernel.",
@@ -171,7 +171,7 @@ public static class AorgCliRunner
         w.WriteLine("      Static/taint checks, tunable interval proofs, domain composition, and model checking.");
         w.WriteLine(Cmd("prove", "<spec.aorg> [--depth N] [--no-strengthen] [--propose-cmd \"<cmd>\"] [--json]"));
         w.WriteLine("      Unbounded SMT proofs: inductive actor invariants + assume/guarantee contracts, with CTIs and lemmas.");
-        w.WriteLine(Cmd("build", "<spec.aorg> [-o <bundle.orgir.json>] [--backend bfs|tlc|apalache|z3] [--sign-key <key.pem>] [--strict]"));
+        w.WriteLine(Cmd("build", "<spec.aorg> [-o <bundle.orgir.json>] [--backend bfs|tlc|apalache|z3|induction] [--sign-key <key.pem>] [--strict]"));
         w.WriteLine("      Verify spec and emit a proof-carrying Plane 1 OrgBundle (`dev_bfs` or `strict_formal`).");
         w.WriteLine(Cmd("keygen", "[-o <prefix>]"));
         w.WriteLine("      Generate an ECDSA P-256 key pair for signing proof certificates.");
@@ -527,13 +527,13 @@ public static class AorgCliRunner
 
     private static async Task<int> CmdBuildAsync(string[] args, TextWriter stdout, TextWriter stderr, CliTheme t, CliTheme et)
     {
-        if (args.Length < 1) { stderr.WriteLine("Usage: aorg build <spec.aorg> [-o <bundle.orgir.json>] [--backend bfs|tlc|apalache|z3] [--sign-key <key.pem>] [--strict]"); return 1; }
+        if (args.Length < 1) { stderr.WriteLine("Usage: aorg build <spec.aorg> [-o <bundle.orgir.json>] [--backend bfs|tlc|apalache|z3|induction] [--sign-key <key.pem>] [--strict]"); return 1; }
         var specPath = args[0];
         var outPath = GetOption(args, "-o") ?? Path.ChangeExtension(specPath, ".orgir.json");
         var backend = (GetOption(args, "--backend") ?? "bfs").ToLowerInvariant();
         if (!ProofCertifier.Backends.Contains(backend))
         {
-            stderr.WriteLine($"Unsupported --backend '{backend}'. Expected bfs, tlc, apalache, or z3.");
+            stderr.WriteLine($"Unsupported --backend '{backend}'. Expected bfs, tlc, apalache, z3, or induction.");
             return 1;
         }
         var signKeyPath = GetOption(args, "--sign-key") ?? NullIfEmpty(Environment.GetEnvironmentVariable(SigningKeyEnvVar));

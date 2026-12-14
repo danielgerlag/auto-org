@@ -442,6 +442,14 @@ def _as_int(v: Any) -> int:
     return v
 
 
+SCOPE_UNBOUNDED = "unbounded"
+
+
+def _is_validated_unbounded_proof(p: dict[str, Any]) -> bool:
+    """An unbounded proof that counts toward `strict_formal`: proved, and inside the fuzz-validated fragment."""
+    return p.get("scope") == SCOPE_UNBOUNDED and p.get("fuzzValidated") is True and p.get("result") == "proved"
+
+
 def strict_formal_blockers(cert: dict[str, Any]) -> list[str]:
     """Reasons a certificate cannot support `strict_formal`, ignoring its own tier claim (mirrors `.NET`)."""
     missing = [f for f in _REQUIRED_CERT_FIELDS if f not in cert or cert[f] is None]
@@ -471,17 +479,34 @@ def strict_formal_blockers(cert: dict[str, Any]) -> list[str]:
         b.append("state-space exploration was truncated")
     if decisions_skipped > 0:
         b.append(f"{decisions_skipped} decision table(s) were skipped by a solver")
+    props = cert["properties"] if isinstance(cert["properties"], list) else []
+    # A bounded result that held only vacuously is rescued by a fuzz-validated unbounded proof of the same property.
+    unbounded_proofs = {
+        f"{p.get('verify')}.{p.get('name')}" for p in props if isinstance(p, dict) and _is_validated_unbounded_proof(p)
+    }
     vac = cov["vacuousProperties"]
     if not isinstance(vac, list):
         b.append("malformed certificate coverage")
-    elif vac:
-        b.append(f"vacuous properties: {', '.join(str(v) for v in vac)}")
-    props = cert["properties"] if isinstance(cert["properties"], list) else []
-    not_proved = [p for p in props if not isinstance(p, dict) or p.get("result") != "proved"]
+    else:
+        vac = [v for v in vac if str(v) not in unbounded_proofs]
+        if vac:
+            b.append(f"vacuous properties: {', '.join(str(v) for v in vac)}")
+
+    def _not_proved(p: Any) -> bool:
+        if not isinstance(p, dict):
+            return True
+        if p.get("scope") == SCOPE_UNBOUNDED:
+            return p.get("result") == "violated"
+        if p.get("result") == "proved":
+            return False
+        return not (p.get("result") == "vacuous" and f"{p.get('verify')}.{p.get('name')}" in unbounded_proofs)
+
+    not_proved = [p for p in props if _not_proved(p)]
     if not_proved:
         b.append("properties not proved: " + ", ".join(
             f"{p.get('verify')}.{p.get('name')}={p.get('result')}" if isinstance(p, dict) else "?" for p in not_proved))
-    if sum(1 for p in props if isinstance(p, dict) and p.get("kind") in ("invariant", "temporal")) < props_checked:
+    if sum(1 for p in props if isinstance(p, dict) and p.get("scope") != SCOPE_UNBOUNDED
+           and p.get("kind") in ("invariant", "temporal")) < props_checked:
         b.append("property results do not account for every checked property")
     for e in cert["engines"] if isinstance(cert["engines"], list) else []:
         if not isinstance(e, dict):
