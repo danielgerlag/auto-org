@@ -7,12 +7,15 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import sqlite3
 import struct
 import threading
+import time
 import uuid
+import warnings
 from typing import Any, Callable
 
 from .kernel import ActorInstanceState, OrgEnvelope
@@ -207,6 +210,97 @@ def materialize_batch(
     return batch
 
 
+_log = logging.getLogger(__name__)
+
+
+class LeaseLock(AbstractContextManager[None]):
+    """Renewable lease lock over a conditional-write store (Cosmos `_etag`, Azure Table ETag).
+
+    `try_acquire(owner, expires_at)` returns a version handle or None while another live lease
+    exists; `renew(handle, owner, expires_at)` returns a new handle or None if the lease was lost;
+    `release(handle, owner)` drops it. A heartbeat renews the lease so long turns keep it."""
+
+    def __init__(
+        self,
+        name: str,
+        try_acquire: Callable[[str, float], Any],
+        renew: Callable[[Any, str, float], Any],
+        release: Callable[[Any, str], None],
+        ttl_sec: float = 30.0,
+        wait_sec: float = 120.0,
+    ) -> None:
+        self._name = name
+        self._try_acquire, self._renew, self._release = try_acquire, renew, release
+        self._ttl, self._wait = ttl_sec, wait_sec
+        self._owner = uuid.uuid4().hex
+        self._handle: Any = None
+        self._stop = threading.Event()
+        self._heartbeat: threading.Thread | None = None
+
+    def __enter__(self) -> None:
+        deadline = time.time() + self._wait
+        delay = 0.02
+        while True:
+            self._handle = self._try_acquire(self._owner, time.time() + self._ttl)
+            if self._handle is not None:
+                break
+            if time.time() >= deadline:
+                raise TimeoutError(f"Timed out waiting for distributed actor lock '{self._name}'")
+            time.sleep(delay)
+            delay = min(delay * 2, 0.5)
+        self._heartbeat = threading.Thread(target=self._renew_loop, name="aorg-actor-lease", daemon=True)
+        self._heartbeat.start()
+        return None
+
+    def _renew_loop(self) -> None:
+        while not self._stop.wait(self._ttl / 3):
+            try:
+                handle = self._renew(self._handle, self._owner, time.time() + self._ttl)
+            except Exception:
+                _log.exception("Renewing distributed actor lock '%s' failed", self._name)
+                continue
+            if handle is None:
+                _log.error("Distributed actor lock '%s' was lost before the turn finished", self._name)
+                return
+            self._handle = handle
+
+    def __exit__(self, *exc: Any) -> None:
+        self._stop.set()
+        if self._heartbeat is not None:
+            self._heartbeat.join()
+        try:
+            self._release(self._handle, self._owner)
+        except Exception:
+            _log.exception("Releasing distributed actor lock '%s' failed; it expires after its lease", self._name)
+        return None
+
+
+class BatchLeaseTable:
+    """Process-local outbox batch leases for stores that only one process mutates (mirrors .NET)."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._leases: dict[tuple[str, str, str], tuple[str, float]] = {}
+
+    def try_claim(self, actor_name: str, key: str, batch_id: str, owner: str, lease_sec: float, now: float) -> bool:
+        with self._lock:
+            held = self._leases.get((actor_name, key, batch_id))
+            if held is not None and held[0] != owner and held[1] > now:
+                return False
+            self._leases[(actor_name, key, batch_id)] = (owner, now + lease_sec)
+            return True
+
+    def release(self, actor_name: str, key: str, batch_id: str, owner: str | None = None) -> None:
+        with self._lock:
+            held = self._leases.get((actor_name, key, batch_id))
+            if held is not None and (owner is None or held[0] == owner):
+                del self._leases[(actor_name, key, batch_id)]
+
+
+_LEASE_TABLES: dict[str, BatchLeaseTable] = {}
+_LEASE_TABLES_LOCK = threading.Lock()
+
+
 class ActorStateStore:
     is_distributed = False
     capabilities = {"durability": "backend-defined", "turn_coordination": "single-writer",
@@ -239,11 +333,31 @@ class ActorStateStore:
         self.commit(actor_name, key, state, None)
 
     def acknowledge(self, actor_name: str, key: str, batch_id: str) -> None:
+        """Removes a delivered batch and any delivery lease on it."""
         def mutate(current: PersistedActorEntry | None) -> PersistedActorEntry | None:
             if current is not None:
                 current.pending_batches = [b for b in current.pending_batches if b["batch_id"] != batch_id]
             return current
         self._mutate(actor_name, key, mutate)
+        self._batch_lease_table().release(actor_name, key, batch_id)
+
+    def _lease_scope(self) -> str:
+        """Instances sharing a scope share process-local batch leases (e.g. the same directory/file)."""
+        return f"instance:{id(self)}"
+
+    def _batch_lease_table(self) -> BatchLeaseTable:
+        with _LEASE_TABLES_LOCK:
+            return _LEASE_TABLES.setdefault(self._lease_scope(), BatchLeaseTable())
+
+    def try_claim_batch(self, actor_name: str, key: str, batch_id: str, owner: str, lease_sec: float) -> bool:
+        """Leases a pending batch to one deliverer until `lease_sec` elapses. Succeeds when the batch is
+        unclaimed, its lease expired, or `owner` already holds it (renewal). Stores shared across processes
+        must override this; the default only suits stores that a single process can see."""
+        return self._batch_lease_table().try_claim(actor_name, key, batch_id, owner, lease_sec, time.time())
+
+    def release_batch_claim(self, actor_name: str, key: str, batch_id: str, owner: str) -> None:
+        """Drops `owner`'s lease so another deliverer can retry the batch immediately."""
+        self._batch_lease_table().release(actor_name, key, batch_id, owner)
 
     def load_stale_pending_outboxes(self, min_age_seconds: float = 3.0) -> list[PersistedActorEntry]:
         cutoff = datetime.now(timezone.utc) - timedelta(seconds=max(0, min_age_seconds))
@@ -300,6 +414,9 @@ class JsonDirActorStateStore(ActorStateStore):
     def _path(self, actor_name: str, key: str) -> Path:
         return self.root_dir / identity_digest(actor_name) / f"{identity_digest(actor_name, key)}.actor.json"
 
+    def _lease_scope(self) -> str:
+        return f"json_dir:{self.root_dir}"
+
     def load_all(self) -> list[PersistedActorEntry]:
         with self._lock:
             return [_deserialize_entry(json.loads(p.read_text(encoding="utf-8")))
@@ -349,6 +466,9 @@ class SqliteActorStateStore(ActorStateStore):
     def _connect(self) -> sqlite3.Connection:
         return sqlite3.connect(str(self.db_path), timeout=30.0)
 
+    def _lease_scope(self) -> str:
+        return f"sqlite:{self.db_path}"
+
     def load_all(self) -> list[PersistedActorEntry]:
         with self._connect() as conn:
             return [_deserialize_entry(json.loads(r[0])) for r in conn.execute("SELECT payload_json FROM actor_states")]
@@ -382,5 +502,12 @@ def create_actor_state_store(cfg: dict[str, Any] | None, base_dir: Path) -> Acto
     from .backends import resolve_actor_store
     resolved = resolve_actor_store(backend, cfg, base_dir)
     if resolved is not None:
+        if type(resolved).acquire_distributed_lock is ActorStateStore.acquire_distributed_lock:
+            warnings.warn(
+                f"[actors] backend '{backend}' has no distributed actor lock: running several replicas against it "
+                "can lose concurrent turn updates. Run one replica or route turns with OrgClusterRouter.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
         return resolved
     raise ValueError(f"Unsupported [actors] backend '{backend}'")

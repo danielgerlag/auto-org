@@ -59,7 +59,7 @@ from autoorg_core import (
     verify_bundle_integrity,
 )
 from autoorg_core.z3_verifier import SmtCheckResult, verify_decision_table_z3
-from .engine import AutoOrgLangGraphEngine
+from .engine import ApprovalGateNotFoundError, AutoOrgLangGraphEngine
 from .bedrock_drivers import BedrockConverseClient, BedrockJudgeDriver, RoutingJudgeDriver
 from .agent_runner import LangGraphAgentRunner
 from .foundry_drivers import FoundryJudgeDriver
@@ -74,6 +74,7 @@ from .langgraph_runtime import CapabilityStoreProxy, assert_embedded_graph_safe,
 __all__ = [
     "ActorInstanceState",
     "ActorStateStore",
+    "ApprovalGateNotFoundError",
     "AutoOrgLangGraphEngine",
     "AutoOrgVisualizerServer",
     "BudgetSnapshot",

@@ -7,6 +7,7 @@ import hashlib
 import json
 import math
 import re
+import time
 import uuid
 from typing import Any, Callable
 
@@ -62,6 +63,19 @@ class PostgresActorStateStore(ActorStateStore):
                 )
                 """
             )
+            # Shared with .NET PostgresActorStateStore: mixed replicas lease batches through the same rows.
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS autoorg_outbox_claims (
+                    actor_name TEXT NOT NULL,
+                    actor_key TEXT NOT NULL,
+                    batch_id TEXT NOT NULL,
+                    claimed_by TEXT NOT NULL,
+                    claimed_until TIMESTAMPTZ NOT NULL,
+                    PRIMARY KEY (actor_name, actor_key, batch_id)
+                )
+                """
+            )
 
     def load_all(self) -> list[PersistedActorEntry]:
         with self._psycopg.connect(self._conn_str) as conn:
@@ -104,7 +118,11 @@ class PostgresActorStateStore(ActorStateStore):
                      WHERE (b->>'created_at_utc')::timestamptz <= NOW() - (%s * INTERVAL '1 second')))::text
                 FROM autoorg_actors
                 WHERE EXISTS (SELECT 1 FROM jsonb_array_elements(payload_json->'pending_batches') b
-                     WHERE (b->>'created_at_utc')::timestamptz <= NOW() - (%s * INTERVAL '1 second'))
+                     WHERE (b->>'created_at_utc')::timestamptz <= NOW() - (%s * INTERVAL '1 second')
+                       AND NOT EXISTS (
+                           SELECT 1 FROM autoorg_outbox_claims c
+                           WHERE c.actor_name = autoorg_actors.actor_name AND c.actor_key = autoorg_actors.actor_key
+                             AND c.batch_id = b->>'batch_id' AND c.claimed_until > NOW()))
                 """,
                 (max(0, float(min_age_seconds)), max(0, float(min_age_seconds))),
             ).fetchall()
@@ -140,6 +158,31 @@ class PostgresActorStateStore(ActorStateStore):
                      FROM jsonb_array_elements(payload_json->'pending_batches') batch
                      WHERE batch->>'batch_id' <> %s))
                 WHERE actor_name=%s AND actor_key=%s""", (batch_id, actor_name, key))
+            conn.execute("DELETE FROM autoorg_outbox_claims WHERE actor_name=%s AND actor_key=%s AND batch_id=%s",
+                         (actor_name, key, batch_id))
+
+    def try_claim_batch(self, actor_name: str, key: str, batch_id: str, owner: str, lease_sec: float) -> bool:
+        with self._psycopg.connect(self._conn_str, autocommit=True) as conn:
+            row = conn.execute(
+                """
+                INSERT INTO autoorg_outbox_claims (actor_name, actor_key, batch_id, claimed_by, claimed_until)
+                VALUES (%s, %s, %s, %s, NOW() + (%s * INTERVAL '1 second'))
+                ON CONFLICT (actor_name, actor_key, batch_id) DO UPDATE
+                    SET claimed_by = EXCLUDED.claimed_by, claimed_until = EXCLUDED.claimed_until
+                    WHERE autoorg_outbox_claims.claimed_by = EXCLUDED.claimed_by
+                       OR autoorg_outbox_claims.claimed_until <= NOW()
+                RETURNING 1
+                """,
+                (actor_name, key, batch_id, owner, max(1.0, float(lease_sec))),
+            ).fetchone()
+        return row is not None
+
+    def release_batch_claim(self, actor_name: str, key: str, batch_id: str, owner: str) -> None:
+        with self._psycopg.connect(self._conn_str, autocommit=True) as conn:
+            conn.execute(
+                "DELETE FROM autoorg_outbox_claims WHERE actor_name=%s AND actor_key=%s AND batch_id=%s AND claimed_by=%s",
+                (actor_name, key, batch_id, owner),
+            )
 
 
 class PostgresThreadStore(ThreadStore):
@@ -613,6 +656,7 @@ class PostgresReminderStore:
 
     NOTIFY_CHANNEL = "autoorg_reminder_changed"
     safety_reconcile_sec: float | None = 60.0
+    lease_sec: float = 60.0
 
     def __init__(self, connection_string: str) -> None:
         import threading
@@ -721,25 +765,32 @@ class PostgresReminderStore:
                         (actor_prefix,),
                     )
                 rows = cur.fetchall()
+                claimed_at = time.time()
                 for an, ak, rn, corr, sid, pms, seq in rows:
-                    next_seq = int(seq) + 1
-                    if pms is not None and int(pms) > 0:
-                        cur.execute(
-                            """
-                            UPDATE autoorg_reminders
-                            SET tick_seq = %s, next_due_at = NOW() + (%s * INTERVAL '1 millisecond')
-                            WHERE actor_name = %s AND actor_key = %s AND reminder_name = %s
-                            """,
-                            (next_seq, int(pms), an, ak, rn),
-                        )
-                    else:
-                        cur.execute(
-                            "DELETE FROM autoorg_reminders WHERE actor_name = %s AND actor_key = %s AND reminder_name = %s",
-                            (an, ak, rn),
-                        )
-                    claimed.append(DueReminderTick(an, ak, rn, corr, next_seq, sid or ""))
+                    cur.execute(
+                        """
+                        UPDATE autoorg_reminders
+                        SET next_due_at = NOW() + (%s * INTERVAL '1 second')
+                        WHERE actor_name = %s AND actor_key = %s AND reminder_name = %s
+                        """,
+                        (float(self.lease_sec), an, ak, rn),
+                    )
+                    period = int(pms) / 1000.0 if (pms is not None and int(pms) > 0) else None
+                    claimed.append(DueReminderTick(an, ak, rn, corr, int(seq) + 1, sid or "", claimed_at, period))
             conn.commit()
         return claimed
+
+    def complete(self, tick: Any) -> None:
+        match = (tick.actor_name, tick.key, tick.reminder_name, tick.schedule_id, tick.tick_seq - 1)
+        where = "WHERE actor_name = %s AND actor_key = %s AND reminder_name = %s AND schedule_id = %s AND tick_seq = %s"
+        with self._psycopg.connect(self._conn_str, autocommit=True) as conn:
+            if tick.period_sec:
+                conn.execute(
+                    f"UPDATE autoorg_reminders SET tick_seq = %s, next_due_at = NOW() + (%s * INTERVAL '1 second') {where}",
+                    (tick.tick_seq, float(tick.period_sec), *match),
+                )
+            else:
+                conn.execute(f"DELETE FROM autoorg_reminders {where}", match)
 
     def list_active(self, actor_prefix: str | None = None) -> list[Any]:
         from ..schedulers import ScheduledReminderInfo

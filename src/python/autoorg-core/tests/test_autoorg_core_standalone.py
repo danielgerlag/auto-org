@@ -47,3 +47,146 @@ def test_autoorg_core_verifies_bundle_runs_kernel_and_builds_topology() -> None:
     ts.delete("Agent", "k1")
     assert ts.load("Agent", "k1") is None
     assert hasattr(autoorg_core, "ShadowEvaluationRunner")
+
+
+def _lit(v):
+    return {"$type": "lit", "value": v}
+
+
+def _ident(n):
+    return {"$type": "ident", "name": n}
+
+
+def _member(t, m):
+    return {"$type": "member", "target": _ident(t), "member": m}
+
+
+def _bin(op, left, right):
+    return {"$type": "binary", "op": op, "left": left, "right": right}
+
+
+def _synthetic_bundle(body, state_fields=None, tools=None, decisions=None, reentrant=False):
+    return {"ir": {
+        "name": "SynthOrg",
+        "messages": [],
+        "tools": tools or [],
+        "judges": [],
+        "decisions": decisions or [],
+        "agents": [],
+        "verifications": [],
+        "externFns": [],
+        "actors": [{
+            "name": "Gate",
+            "keyBy": None,
+            "isReentrant": reentrant,
+            "stateFields": state_fields or [],
+            "memoryGroups": [],
+            "handlers": [{"paramName": "req", "msgType": "Req", "allowedSources": ["*"], "body": body}],
+        }],
+    }}
+
+
+def _run(bundle, payload, st=None):
+    kernel = PythonOrgStepKernel(bundle)
+    st = st or kernel.create_initial_state("Gate")
+    return kernel.begin_turn("Gate", "__singleton__", st, OrgEnvelope("e1", "c1", "X", "Gate", "Req", payload)).advance()
+
+
+def test_kernel_numeric_operands_reject_null_bool_and_non_finite_like_dotnet() -> None:
+    bundle = _synthetic_bundle([{
+        "$type": "if",
+        "condition": _bin(">", _member("req", "amount"), _lit(1000)),
+        "thenBranch": [{"$type": "request_approval", "rolesExpr": _lit("Lead"), "payloadHashExpr": _lit("h")}],
+        "elseBranch": [],
+    }])
+    for bad in ({}, {"amount": None}, {"amount": float("nan")}, {"amount": "NaN"}, {"amount": float("inf")}, {"amount": "Infinity"}, {"amount": True}, {"amount": "1_000"}):
+        step = _run(bundle, bad)
+        assert step["outcome"] == "contract_violation" and step["code"] == "EVAL_ERROR", bad
+    step = _run(bundle, {"amount": " 1.5e3 "})
+    assert step["outcome"] == "committed"
+    assert [o["role"] for o in step["outbox"]] == ["Lead"]
+
+
+def test_kernel_string_rendering_roles_and_eval_errors_match_dotnet() -> None:
+    from autoorg_core.kernel import net_str
+
+    assert [net_str(v) for v in (None, 2.0, 0.1, 1e17, 1e-5, True, False, 12345678901, -0.0)] == [
+        "", "2", "0.1", "1E+17", "1E-05", "True", "False", "12345678901", "-0",
+    ]
+    body = [
+        {"$type": "request_approval", "rolesExpr": _member("req", "roles"), "payloadHashExpr": {"$type": "call", "funcName": "hash", "args": [_member("req", "a"), _member("req", "b"), _member("req", "c")]}},
+        {"$type": "append_memory", "memoryName": "M", "entryExpr": _member("req", "a")},
+    ]
+    step = _run(_synthetic_bundle(body), {"roles": None, "a": 2.0, "b": True, "c": None})
+    assert step["outcome"] == "committed"
+    assert [o for o in step["outbox"] if o["kind"] == "request_approval"] == []
+    assert step["outbox"] == [{"kind": "append_memory", "memory": "M", "entry": "2"}]
+    step = _run(_synthetic_bundle(body), {"roles": "Lead", "a": 2.0, "b": True, "c": None})
+    assert step["outbox"][0] == {"kind": "request_approval", "role": "Lead", "bound_hash": "2:True:"}
+
+    subset = [{"$type": "assign", "targetField": "ok", "value": _bin("subset_of", _member("req", "a"), _member("req", "b")), "setAdd": False}]
+    fields = [{"name": "ok", "typeName": "Bool", "defaultValue": _lit(False)}]
+    assert _run(_synthetic_bundle(subset, fields), {"a": "ab", "b": "abc"})["state"].fields["ok"] is False
+    assert _run(_synthetic_bundle(subset, fields), {"a": ["a"], "b": ["a", "b"]})["state"].fields["ok"] is True
+
+    overflow = [{"$type": "assign", "targetField": "ok", "value": _bin("+", _lit(2**31 - 1), _lit(1)), "setAdd": False}]
+    assert _run(_synthetic_bundle(overflow, fields), {})["code"] == "EVAL_ERROR"
+
+    unique = {"name": "Pick", "params": [{"name": "x", "typeName": "Int"}], "hitPolicy": "unique", "rows": [
+        {"condition": _bin(">", _ident("x"), _lit(0)), "result": _lit("A")},
+        {"condition": _bin(">", _ident("x"), _lit(5)), "result": _lit("B")},
+    ]}
+    decide = [{"$type": "let_decide", "varName": "r", "decisionName": "Pick", "args": [_member("req", "x")]}]
+    for x in (-1, 9):
+        step = _run(_synthetic_bundle(decide, decisions=[unique]), {"x": x})
+        assert step["outcome"] == "contract_violation" and step["code"] == "EVAL_ERROR"
+
+
+def test_kernel_irreversible_call_binding_return_var_is_aorg012() -> None:
+    tool = {"name": "Pay", "effect": "ExternalIrreversible", "opDecls": [{"name": "send", "params": [{"name": "n", "typeName": "Int"}], "returnType": "Str"}]}
+    body = [{"$type": "let_call", "varName": "receipt", "toolName": "Pay", "opName": "send", "args": [_lit(1)]}]
+    step = _run(_synthetic_bundle(body, tools=[tool]), {})
+    assert step["outcome"] == "contract_violation" and step["code"] == "AORG012"
+    body[0]["varName"] = None
+    step = _run(_synthetic_bundle(body, tools=[tool]), {})
+    assert step["outcome"] == "committed" and step["outbox"][0]["kind"] == "irreversible_tool"
+
+
+def test_kernel_reentrant_rebase_merges_set_adds_with_intervening_turns() -> None:
+    tool = {"name": "Lookup", "effect": "ReadOnly", "opDecls": [{"name": "get", "params": [], "returnType": "Str"}]}
+    fields = [
+        {"name": "tags", "typeName": "Set<Str>", "defaultValue": {"$type": "set", "elements": []}},
+        {"name": "note", "typeName": "Str", "defaultValue": _lit("")},
+    ]
+    body = [
+        {"$type": "assign", "targetField": "tags", "value": _member("req", "tag"), "setAdd": True},
+        {"$type": "let_call", "varName": "v", "toolName": "Lookup", "opName": "get", "args": []},
+    ]
+    kernel = PythonOrgStepKernel(_synthetic_bundle(body, fields, tools=[tool], reentrant=True))
+    st0 = kernel.create_initial_state("Gate")
+    sess = kernel.begin_turn("Gate", "__singleton__", st0, OrgEnvelope("e1", "c1", "X", "Gate", "Req", {"tag": "mine"}))
+    step = sess.advance()
+    assert step["outcome"] == "need_effect"
+
+    intervening = st0.clone()
+    intervening.fields["tags"] = {"theirs"}
+    intervening.fields["note"] = "kept"
+    intervening.processed_envelope_ids.add("e0")
+    sess.rebase_state(intervening)
+    done = sess.resume(step["continuation_id"], "ok")
+    assert done["outcome"] == "committed"
+    assert done["state"].fields["tags"] == {"theirs", "mine"}
+    assert done["state"].fields["note"] == "kept"
+
+
+def test_kernel_values_escaping_state_do_not_alias_live_sets() -> None:
+    tool = {"name": "Lookup", "effect": "ReadOnly", "opDecls": [{"name": "get", "params": [{"name": "tags", "typeName": "Set<Str>"}], "returnType": "Str"}]}
+    fields = [{"name": "tags", "typeName": "Set<Str>", "defaultValue": {"$type": "set", "elements": [_lit("a")]}}]
+    body = [
+        {"$type": "assign", "targetField": "snap", "value": _ident("tags"), "setAdd": False},
+        {"$type": "assign", "targetField": "tags", "value": _lit("b"), "setAdd": True},
+        {"$type": "let_call", "varName": "v", "toolName": "Lookup", "opName": "get", "args": [_ident("snap")]},
+    ]
+    step = _run(_synthetic_bundle(body, fields, tools=[tool]), {})
+    assert step["outcome"] == "need_effect"
+    assert step["effect"]["args"] == {"tags": {"a"}}

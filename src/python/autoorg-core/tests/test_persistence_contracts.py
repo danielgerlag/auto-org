@@ -477,3 +477,127 @@ def test_graph_promotion_retry_reuses_operation_and_original_payload(tmp_path, m
     assert len(calls) == 2
     assert calls[0] == calls[1]
     assert restarted.query("", -1) == []
+
+
+@pytest.mark.parametrize("kind", ["memory", "json", "sqlite"])
+def test_reminders_are_leased_until_dispatch_completes(tmp_path, kind):
+    from autoorg_core.schedulers import (
+        InMemoryReminderStore, JsonDirReminderStore, SqliteReminderStore, dispatch_reminder_tick,
+    )
+    now = [1000.0]
+    clock = lambda: now[0]
+    store = {"memory": lambda: InMemoryReminderStore(clock),
+             "json": lambda: JsonDirReminderStore(tmp_path / "rem", clock),
+             "sqlite": lambda: SqliteReminderStore(tmp_path / "rem.db", clock)}[kind]()
+    store.lease_sec = 30.0
+    store.schedule("Actor", "k", "once", "corr", 1.0)
+    store.schedule("Actor", "k", "tick", "corr", 1.0, every_sec=10.0)
+    now[0] += 2
+    def fail(tick):
+        raise RuntimeError("dispatch fault")
+    first = sorted(store.claim_due(), key=lambda t: t.reminder_name)
+    assert [(t.reminder_name, t.tick_seq) for t in first] == [("once", 1), ("tick", 1)]
+    assert all(not dispatch_reminder_tick(store, fail, t) for t in first)
+    assert store.claim_due() == []
+    assert len(store.list_active()) == 2
+
+    now[0] += 31
+    again = sorted(store.claim_due(), key=lambda t: t.reminder_name)
+    assert [(t.reminder_name, t.tick_seq) for t in again] == [("once", 1), ("tick", 1)]
+    seen = []
+    assert all(dispatch_reminder_tick(store, seen.append, t) for t in again)
+    assert [r.reminder_name for r in store.list_active()] == ["tick"]
+    store.complete(again[0])
+    now[0] += 10
+    assert [(t.reminder_name, t.tick_seq) for t in store.claim_due()] == [("tick", 2)]
+
+
+def test_cosmos_reminder_doc_ids_are_unambiguous_and_legacy_docs_still_cancel():
+    pytest.importorskip("azure.cosmos")
+    from azure.cosmos.exceptions import CosmosResourceNotFoundError
+    from autoorg_core.backends.cosmos import CosmosReminderStore
+    assert CosmosReminderStore._doc_id("a__b", "c") != CosmosReminderStore._doc_id("a", "b__c")
+    legacy = CosmosReminderStore._legacy_doc_id("a", "b__c")
+    class Container:
+        docs = {legacy: {"id": legacy, "pk": "Actor", "actorKey": "a__b", "reminderName": "c"}}
+        def read_item(self, item, partition_key):
+            if item not in self.docs:
+                raise CosmosResourceNotFoundError(message="missing", status_code=404)
+            return self.docs[item]
+        def delete_item(self, item, partition_key, **kwargs):
+            if self.docs.pop(item, None) is None:
+                raise CosmosResourceNotFoundError(message="missing", status_code=404)
+    store = CosmosReminderStore.__new__(CosmosReminderStore)
+    store._container = Container()
+    store.cancel("Actor", "a", "b__c")
+    assert legacy in store._container.docs
+    store.cancel("Actor", "a__b", "c")
+    assert store._container.docs == {}
+
+
+def test_cosmos_actor_lock_is_an_exclusive_expiring_lease():
+    pytest.importorskip("azure.cosmos")
+    import itertools
+    import time as _time
+    from azure.cosmos.exceptions import (
+        CosmosAccessConditionFailedError, CosmosResourceExistsError, CosmosResourceNotFoundError,
+    )
+    from autoorg_core.backends.cosmos import CosmosActorStateStore
+
+    class Container:
+        def __init__(self):
+            self.docs, self.etags, self.guard = {}, itertools.count(), threading.Lock()
+        def _store(self, body):
+            body = {**body, "_etag": str(next(self.etags))}
+            self.docs[body["id"]] = body
+            return dict(body)
+        def read_item(self, item, partition_key):
+            with self.guard:
+                if item not in self.docs:
+                    raise CosmosResourceNotFoundError(message="missing", status_code=404)
+                return dict(self.docs[item])
+        def create_item(self, body):
+            with self.guard:
+                if body["id"] in self.docs:
+                    raise CosmosResourceExistsError(message="exists", status_code=409)
+                return self._store(body)
+        def replace_item(self, item, body, etag, match_condition):
+            with self.guard:
+                if item not in self.docs or self.docs[item]["_etag"] != etag:
+                    raise CosmosAccessConditionFailedError(message="etag", status_code=412)
+                return self._store(body)
+        def delete_item(self, item, partition_key, etag=None, match_condition=None):
+            with self.guard:
+                if item not in self.docs or (etag is not None and self.docs[item]["_etag"] != etag):
+                    raise CosmosAccessConditionFailedError(message="etag", status_code=412)
+                del self.docs[item]
+
+    store = CosmosActorStateStore.__new__(CosmosActorStateStore)
+    store._container = Container()
+    store.lock_ttl_sec, store.lock_wait_sec = 0.3, 0.2
+    order = []
+    with store.acquire_distributed_lock("Actor", "k"):
+        with pytest.raises(TimeoutError):
+            with store.acquire_distributed_lock("Actor", "k"):
+                pass
+        _time.sleep(0.4)  # heartbeat keeps the lease alive past its ttl
+        with pytest.raises(TimeoutError):
+            with store.acquire_distributed_lock("Actor", "k"):
+                pass
+        with store.acquire_distributed_lock("Actor", "other-key"):
+            order.append("independent")
+    with store.acquire_distributed_lock("Actor", "k"):
+        order.append("reacquired")
+    assert order == ["independent", "reacquired"]
+    assert store._container.docs == {}
+
+    stale = CosmosActorStateStore.__new__(CosmosActorStateStore)
+    stale._container = store._container
+    stale.lock_ttl_sec, stale.lock_wait_sec = 0.05, 1.0
+    abandoned = stale.acquire_distributed_lock("Actor", "k")
+    abandoned.__enter__()
+    abandoned._stop.set()  # simulate a crashed holder that stops renewing
+    _time.sleep(0.1)
+    with stale.acquire_distributed_lock("Actor", "k"):
+        order.append("took-over-expired")
+    assert order[-1] == "took-over-expired"

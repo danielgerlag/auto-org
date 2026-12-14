@@ -14,12 +14,18 @@ from dataclasses import dataclass
 import hashlib
 import heapq
 import json
+import logging
 import os
 from pathlib import Path
 import threading
 import time
 from typing import Any, Callable
 import uuid
+
+_log = logging.getLogger(__name__)
+
+# How long a claimed reminder stays invisible to other claimers before it is redelivered.
+DEFAULT_REMINDER_LEASE_SEC = 60.0
 
 
 @dataclass(frozen=True)
@@ -192,7 +198,10 @@ class ActorTimerScheduler:
         try:
             self._on_fire(fire)
         except Exception:
-            pass
+            _log.exception(
+                "Actor timer %s[%s].%s tick %d dispatch failed",
+                fire.actor_name, fire.key, fire.timer_name, fire.tick_seq,
+            )
 
     def close(self) -> None:
         with self._cond:
@@ -210,12 +219,16 @@ class ActorTimerScheduler:
 
 @dataclass(frozen=True)
 class DueReminderTick:
+    """A leased reminder tick. It is redelivered with the same `tick_seq` (and so the same envelope
+    id) until `ReminderStore.complete(tick)` records the dispatch."""
     actor_name: str
     key: str
     reminder_name: str
     correlation_id: str
     tick_seq: int
     schedule_id: str = ""
+    claimed_at: float = 0.0
+    period_sec: float | None = None
 
 
 @dataclass(frozen=True)
@@ -230,9 +243,13 @@ class ScheduledReminderInfo:
 
 
 class ReminderStore:
-    """Backend-agnostic durable reminder store contract (mirrors `.NET` `IReminderStore`)."""
+    """Backend-agnostic durable reminder store contract (mirrors `.NET` `IReminderStore`).
+
+    `claim_due()` leases due reminders for `lease_sec` without consuming them; `complete(tick)`
+    deletes a one-shot reminder or advances a periodic one only after its dispatch succeeded."""
 
     safety_reconcile_sec: float | None = 60.0
+    lease_sec: float = DEFAULT_REMINDER_LEASE_SEC
 
     def schedule(
         self, actor_name: str, key: str, reminder_name: str,
@@ -251,6 +268,9 @@ class ReminderStore:
 
     def list_active(self, actor_prefix: str | None = None) -> list[ScheduledReminderInfo]:
         raise NotImplementedError
+
+    def complete(self, tick: DueReminderTick) -> None:
+        return
 
     def start_wakeup_listener(self, on_earlier_due: Callable[[], None]) -> Callable[[], None] | None:
         return None
@@ -311,23 +331,28 @@ class InMemoryReminderStore(ReminderStore):
         now = self._clock()
         due: list[DueReminderTick] = []
         with self._lock:
-            to_del: list[tuple[str, str, str]] = []
-            for k, e in self._entries.items():
+            for e in self._entries.values():
                 if actor_prefix is not None and not e["actor"].startswith(actor_prefix):
                     continue
                 if e["next_due"] > now:
                     continue
-                e["seq"] += 1
                 due.append(DueReminderTick(
-                    e["actor"], e["key"], e["name"], e["corr_id"], e["seq"], e["sched_id"],
+                    e["actor"], e["key"], e["name"], e["corr_id"], e["seq"] + 1, e["sched_id"], now, e["period"],
                 ))
-                if e["period"]:
-                    e["next_due"] = now + e["period"]
-                else:
-                    to_del.append(k)
-            for k in to_del:
-                self._entries.pop(k, None)
+                e["next_due"] = now + self.lease_sec
         return due
+
+    def complete(self, tick: DueReminderTick) -> None:
+        k = (tick.actor_name, tick.key, tick.reminder_name)
+        with self._lock:
+            e = self._entries.get(k)
+            if e is None or e["sched_id"] != tick.schedule_id or e["seq"] != tick.tick_seq - 1:
+                return
+            if e["period"]:
+                e["seq"] = tick.tick_seq
+                e["next_due"] = tick.claimed_at + e["period"]
+            else:
+                self._entries.pop(k, None)
 
     def list_active(self, actor_prefix: str | None = None) -> list[ScheduledReminderInfo]:
         with self._lock:
@@ -477,21 +502,33 @@ class JsonDirReminderStore(ReminderStore):
                     continue
                 if rec["next_due_sec"] > now:
                     continue
-                next_seq = rec["tick_seq"] + 1
                 claimed.append(DueReminderTick(
                     rec["actor_name"], rec["key"], rec["reminder_name"],
-                    rec["correlation_id"], next_seq, rec["schedule_id"],
+                    rec["correlation_id"], rec["tick_seq"] + 1, rec["schedule_id"], now, rec["period_sec"],
                 ))
-                period = rec["period_sec"]
-                if period and period > 0:
-                    updated = self._format_doc(
-                        rec["actor_name"], rec["key"], rec["reminder_name"], rec["correlation_id"],
-                        rec["schedule_id"], now + period, period, next_seq,
-                    )
-                    self._atomic_write(p, updated)
-                else:
-                    p.unlink(missing_ok=True)
+                leased = self._format_doc(
+                    rec["actor_name"], rec["key"], rec["reminder_name"], rec["correlation_id"],
+                    rec["schedule_id"], now + self.lease_sec, rec["period_sec"], rec["tick_seq"],
+                )
+                self._atomic_write(p, leased)
         return claimed
+
+    def complete(self, tick: DueReminderTick) -> None:
+        with self._lock:
+            p = self._path(tick.actor_name, tick.key, tick.reminder_name)
+            if not p.exists():
+                return
+            rec = self._parse_doc(json.loads(p.read_text(encoding="utf-8")))
+            if rec["schedule_id"] != tick.schedule_id or rec["tick_seq"] != tick.tick_seq - 1:
+                return
+            period = rec["period_sec"]
+            if period and period > 0:
+                self._atomic_write(p, self._format_doc(
+                    rec["actor_name"], rec["key"], rec["reminder_name"], rec["correlation_id"],
+                    rec["schedule_id"], tick.claimed_at + period, period, tick.tick_seq,
+                ))
+            else:
+                p.unlink(missing_ok=True)
 
     def list_active(self, actor_prefix: str | None = None) -> list[ScheduledReminderInfo]:
         out: list[ScheduledReminderInfo] = []
@@ -641,25 +678,29 @@ class SqliteReminderStore(ReminderStore):
                         """,
                         (now_ms, len(actor_prefix), actor_prefix),
                     ).fetchall()
+                lease_ms = int(round(self.lease_sec * 1000.0))
                 for an, ak, rn, corr, sid, pms, seq in rows:
-                    next_seq = int(seq) + 1
-                    if pms is not None and int(pms) > 0:
-                        conn.execute(
-                            """
-                            UPDATE autoorg_reminders
-                            SET tick_seq = ?, next_due_epoch_ms = ?
-                            WHERE actor_name = ? AND actor_key = ? AND reminder_name = ?
-                            """,
-                            (next_seq, now_ms + int(pms), an, ak, rn),
-                        )
-                    else:
-                        conn.execute(
-                            "DELETE FROM autoorg_reminders WHERE actor_name = ? AND actor_key = ? AND reminder_name = ?",
-                            (an, ak, rn),
-                        )
-                    claimed.append(DueReminderTick(an, ak, rn, corr, next_seq, sid or ""))
+                    conn.execute(
+                        "UPDATE autoorg_reminders SET next_due_epoch_ms = ? WHERE actor_name = ? AND actor_key = ? AND reminder_name = ?",
+                        (now_ms + lease_ms, an, ak, rn),
+                    )
+                    period = float(pms) / 1000.0 if (pms is not None and int(pms) > 0) else None
+                    claimed.append(DueReminderTick(an, ak, rn, corr, int(seq) + 1, sid or "", now_ms / 1000.0, period))
                 conn.commit()
         return claimed
+
+    def complete(self, tick: DueReminderTick) -> None:
+        match = (tick.actor_name, tick.key, tick.reminder_name, tick.schedule_id, tick.tick_seq - 1)
+        where = "WHERE actor_name = ? AND actor_key = ? AND reminder_name = ? AND schedule_id = ? AND tick_seq = ?"
+        with self._lock:
+            with self._connect() as conn:
+                if tick.period_sec:
+                    next_ms = int(round((tick.claimed_at + tick.period_sec) * 1000.0))
+                    conn.execute(f"UPDATE autoorg_reminders SET tick_seq = ?, next_due_epoch_ms = ? {where}",
+                                 (tick.tick_seq, next_ms, *match))
+                else:
+                    conn.execute(f"DELETE FROM autoorg_reminders {where}", match)
+                conn.commit()
 
     def list_active(self, actor_prefix: str | None = None) -> list[ScheduledReminderInfo]:
         with self._lock:
@@ -714,6 +755,31 @@ def create_reminder_store(
     return resolved if resolved is not None else InMemoryReminderStore(clock=clock)
 
 
+def dispatch_reminder_tick(
+    store: ReminderStore,
+    on_due: Callable[[DueReminderTick], None],
+    tick: DueReminderTick,
+) -> bool:
+    """Dispatches a leased tick and completes it only on success; a failed tick is logged and
+    redelivered (with the same `tick_seq`) once its lease expires."""
+    try:
+        on_due(tick)
+    except Exception:
+        _log.exception(
+            "Reminder %s[%s].%s tick %d dispatch failed; it will be redelivered after its lease expires",
+            tick.actor_name, tick.key, tick.reminder_name, tick.tick_seq,
+        )
+        return False
+    try:
+        store.complete(tick)
+    except Exception:
+        _log.exception(
+            "Reminder %s[%s].%s tick %d dispatched but could not be completed; it may be redelivered",
+            tick.actor_name, tick.key, tick.reminder_name, tick.tick_seq,
+        )
+    return True
+
+
 class ReminderScheduler:
     """
     Event-driven, exact-deadline durable reminder dispatcher (ZERO fixed-interval busy polling!).
@@ -758,10 +824,7 @@ class ReminderScheduler:
                 due = self._store.claim_due()
                 # Always finish dispatching every already-claimed tick before exiting on shutdown!
                 for tick in due:
-                    try:
-                        self._on_due(tick)
-                    except Exception:
-                        pass
+                    dispatch_reminder_tick(self._store, self._on_due, tick)
                 with self._cond:
                     if self._closed:
                         return

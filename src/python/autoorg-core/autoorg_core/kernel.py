@@ -5,6 +5,10 @@ Consumes the exact structured JSON `OrgBundle` emitted by .NET `AutoOrg.Core` (z
 from __future__ import annotations
 
 import copy
+import json
+import math
+import re
+from decimal import Decimal
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -65,20 +69,112 @@ class ActorInstanceState:
         )
 
 
+_INT32_MIN = -(2**31)
+_INT32_MAX = 2**31 - 1
+_INT64_MIN = -(2**63)
+_INT64_MAX = 2**63 - 1
+_NET_HASHSET_TYPE_NAME = "System.Collections.Generic.HashSet`1[System.String]"
+
+
+def _is_i32(v: Any) -> bool:
+    """True when `v` is a value the .NET runtime holds as `int` (System.Int32)."""
+    return isinstance(v, int) and not isinstance(v, bool) and _INT32_MIN <= v <= _INT32_MAX
+
+
+def _checked_i32(v: int) -> int:
+    if v < _INT32_MIN or v > _INT32_MAX:
+        raise OverflowError("Arithmetic operation resulted in an overflow.")
+    return v
+
+
+def _net_double_str(d: float) -> str:
+    """Mirrors .NET `double.ToString()` (shortest round-trip, invariant culture)."""
+    if math.isnan(d):
+        return "NaN"
+    if math.isinf(d):
+        return "-\u221e" if d < 0 else "\u221e"
+    if d == 0:
+        return "-0" if math.copysign(1.0, d) < 0 else "0"
+    sign = "-" if d < 0 else ""
+    tup = Decimal(repr(abs(d))).as_tuple()
+    digits = "".join(str(x) for x in tup.digits)
+    exponent = int(tup.exponent)
+    stripped = digits.rstrip("0")
+    exponent += len(digits) - len(stripped)
+    digits = stripped.lstrip("0") or "0"
+    scale = len(digits) + exponent
+    if scale > 17 or scale < -3:
+        sci = scale - 1
+        mantissa = digits[0] + ("." + digits[1:] if len(digits) > 1 else "")
+        return f"{sign}{mantissa}E{'-' if sci < 0 else '+'}{abs(sci):02d}"
+    if scale <= 0:
+        return f"{sign}0.{'0' * -scale}{digits}"
+    if scale >= len(digits):
+        return f"{sign}{digits}{'0' * (scale - len(digits))}"
+    return f"{sign}{digits[:scale]}.{digits[scale:]}"
+
+
+def net_str(v: Any) -> str:
+    """Renders a value the way .NET `object?.ToString() ?? ""` renders the equivalent CLR value."""
+    if v is None:
+        return ""
+    if isinstance(v, bool):
+        return "True" if v else "False"
+    if isinstance(v, int):
+        return str(v) if _INT64_MIN <= v <= _INT64_MAX else _net_double_str(float(v))
+    if isinstance(v, float):
+        return _net_double_str(v)
+    if isinstance(v, str):
+        return v
+    if isinstance(v, (set, frozenset)):
+        return _NET_HASHSET_TYPE_NAME
+    if isinstance(v, (dict, list, tuple)):
+        # .NET keeps nested JSON payload values as their raw JSON text.
+        return json.dumps(v, separators=(",", ":"), ensure_ascii=False)
+    return str(v)
+
+
+def _snapshot(v: Any) -> Any:
+    """Values escaping into locals, effects, or the outbox must not alias a live set in actor state,
+    or a later `field += x` would mutate them (mirrors .NET `SnapshotValue`)."""
+    return set(v) if isinstance(v, set) else v
+
+
+def _is_str_collection(v: Any) -> bool:
+    return isinstance(v, (set, frozenset, list, tuple))
+
+
 def _to_bool(v: Any) -> bool:
     if isinstance(v, bool):
         return v
     if isinstance(v, str):
-        return v.lower() == "true"
+        return v.strip().lower() == "true"
     return v is not None
 
 
 def _to_num(v: Any) -> float:
-    if v is None:
-        return 0.0
-    if isinstance(v, (int, float)) and not isinstance(v, bool):
+    """Mirrors .NET `ExprEvaluator.ToDouble`: null, bool, NaN, and +/-Infinity are invalid operands."""
+    if isinstance(v, bool) or v is None:
+        raise ValueError(f"Invalid numeric operand: '{'null' if v is None else net_str(v)}'.")
+    if isinstance(v, int):
         return float(v)
-    return float(v)
+    if isinstance(v, float):
+        if math.isfinite(v):
+            return v
+        raise ValueError(f"Invalid numeric operand: '{net_str(v)}'.")
+    if isinstance(v, str) and _NET_FLOAT_RE.fullmatch(v):
+        parsed = float(v)
+        if math.isfinite(parsed):
+            return parsed
+    raise ValueError(f"Invalid numeric operand: '{net_str(v)}'.")
+
+
+# NumberStyles.Float: optional surrounding whitespace, leading sign, decimal point, exponent (no thousands, no '_').
+_NET_FLOAT_RE = re.compile(r"\s*[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?\s*")
+
+
+def _is_numeric(v: Any) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
 
 
 def _values_equal(a: Any, b: Any) -> bool:
@@ -86,11 +182,11 @@ def _values_equal(a: Any, b: Any) -> bool:
         return True
     if a is None or b is None:
         return False
-    if isinstance(a, (int, float)) and not isinstance(a, bool) and isinstance(b, (int, float)) and not isinstance(b, bool):
-        return abs(float(a) - float(b)) < 1e-9
-    if isinstance(a, set) and isinstance(b, set):
-        return a == b
-    return str(a) == str(b)
+    if _is_numeric(a) and _is_numeric(b):
+        return abs(_to_num(a) - _to_num(b)) < 1e-9
+    if isinstance(a, (set, frozenset)) and isinstance(b, (set, frozenset)):
+        return set(a) == set(b)
+    return net_str(a) == net_str(b)
 
 
 def _escape_idem(s: str) -> str:
@@ -144,13 +240,21 @@ def eval_expr(
             return target.get(expr["member"])
         return None
     if kind == "set":
-        return {str(eval_expr(el, env, tunable_overrides, tunable_prefix, tunable_counter)) for el in expr["elements"]}
+        out_set: set[str] = set()
+        for el in expr["elements"]:
+            ev = eval_expr(el, env, tunable_overrides, tunable_prefix, tunable_counter)
+            if ev is not None:
+                out_set.add(net_str(ev))
+        return out_set
     if kind == "unary":
         if expr["op"] == "!":
             return not _to_bool(eval_expr(expr["operand"], env, tunable_overrides, tunable_prefix, tunable_counter))
         if expr["op"] == "-":
             ov = eval_expr(expr["operand"], env, tunable_overrides, tunable_prefix, tunable_counter)
-            return -ov if isinstance(ov, int) and not isinstance(ov, bool) else -_to_num(ov)
+            if _is_i32(ov):
+                # C# unchecked int negation wraps int.MinValue onto itself.
+                return ov if ov == _INT32_MIN else -ov
+            return -_to_num(ov)
         raise ValueError(f"Unsupported unary op {expr['op']}")
     if kind == "binary":
         op = expr["op"]
@@ -187,30 +291,37 @@ def eval_expr(
         if op == ">=":
             return _to_num(l) >= _to_num(r)
         if op == "+":
-            return l + r if isinstance(l, int) and isinstance(r, int) else _to_num(l) + _to_num(r)
+            return _checked_i32(l + r) if _is_i32(l) and _is_i32(r) else _to_num(l) + _to_num(r)
         if op == "-":
-            return l - r if isinstance(l, int) and isinstance(r, int) else _to_num(l) - _to_num(r)
+            return _checked_i32(l - r) if _is_i32(l) and _is_i32(r) else _to_num(l) - _to_num(r)
         if op == "in":
-            return str(l) in r if isinstance(r, (set, list)) else False
+            return _is_str_collection(r) and net_str(l) in {net_str(x) for x in r}
         if op == "subset_of":
-            return set(l).issubset(set(r))
+            if not (_is_str_collection(l) and _is_str_collection(r)):
+                return False
+            sup = {net_str(x) for x in r}
+            return all(net_str(x) in sup for x in l)
         raise ValueError(f"Unknown binary op {op}")
     if kind == "call":
         args = [eval_expr(a, env, tunable_overrides, tunable_prefix, tunable_counter) for a in expr["args"]]
         fn = expr["funcName"]
         if fn == "is_empty":
-            return len(args[0]) == 0 if args and args[0] is not None else True
+            if not args:
+                return False
+            return len(args[0]) == 0 if _is_str_collection(args[0]) else args[0] is None or args[0] == ""
         if fn in ("non_empty", "not_empty"):
-            return len(args[0]) > 0 if args and args[0] is not None else False
+            if not args:
+                return False
+            return len(args[0]) > 0 if _is_str_collection(args[0]) else not (args[0] is None or args[0] == "")
         if fn in ("size", "len", "count") and len(args) == 1:
-            return len(args[0]) if args[0] is not None else 0
+            return len(args[0]) if _is_str_collection(args[0]) or isinstance(args[0], str) else 0
         if fn == "min" and len(args) == 2:
-            return min(args[0], args[1]) if isinstance(args[0], int) and isinstance(args[1], int) else min(_to_num(args[0]), _to_num(args[1]))
+            return min(args[0], args[1]) if _is_i32(args[0]) and _is_i32(args[1]) else min(_to_num(args[0]), _to_num(args[1]))
         if fn == "max" and len(args) == 2:
-            return max(args[0], args[1]) if isinstance(args[0], int) and isinstance(args[1], int) else max(_to_num(args[0]), _to_num(args[1]))
+            return max(args[0], args[1]) if _is_i32(args[0]) and _is_i32(args[1]) else max(_to_num(args[0]), _to_num(args[1]))
         if fn == "abs" and len(args) == 1:
-            return abs(args[0]) if isinstance(args[0], int) else abs(_to_num(args[0]))
-        return ":".join(str(a) for a in args)
+            return _checked_i32(abs(args[0])) if _is_i32(args[0]) else abs(_to_num(args[0]))
+        return ":".join(net_str(a) for a in args)
     raise ValueError(f"Unknown expr type {kind}")
 
 
@@ -248,9 +359,9 @@ def eval_decision(
             if _to_bool(eval_expr(row["condition"], args_env, tunable_overrides, dec["name"], counter)):
                 v = eval_expr(row["result"], args_env, tunable_overrides, dec["name"], counter)
                 if isinstance(v, (set, list)):
-                    out.update(str(x) for x in v)
+                    out.update(net_str(x) for x in v)
                 elif v is not None:
-                    out.add(str(v))
+                    out.add(net_str(v))
             else:
                 _skip_tunables(row["result"], counter)
         return out
@@ -266,7 +377,7 @@ def eval_decision(
             _skip_tunables(row["result"], counter)
     if hp == "unique":
         if len(matches) != 1:
-            raise OrgContractViolationError(f"Unique decision '{dec['name']}' matched {len(matches)} rows")
+            raise OrgContractViolationError(f"Decision '{dec['name']}' unique policy violated: matched {len(matches)} rows.")
         return matches[0]
     return matches[0] if matches else None
 
@@ -322,7 +433,8 @@ class TurnSession:
         self.is_duplicate = env.envelope_id in committed.processed_envelope_ids
         self.is_reentrant = bool(actor.get("isReentrant") or handler.get("isReentrant"))
         self.draft = committed if self.is_duplicate else committed.clone()
-        self._written_fields: set[str] = set()
+        self._pre_suspend_field_writes: dict[str, Any] = {}
+        self._pre_suspend_set_adds: dict[str, set[str]] = {}
         self.locals: dict[str, Any] = {}
         self.outbox: list[dict[str, Any]] = []
         self.decisions_evaluated: list[dict[str, Any]] = []
@@ -337,7 +449,6 @@ class TurnSession:
     def rebase_state(self, fresh_committed: ActorInstanceState) -> None:
         """Re-anchors a suspended reentrant turn onto the latest committed state without
         clobbering interleaved turns' field writes, processed_envelope_ids, or stashed_envelopes."""
-        prev_draft_fields = self.draft.fields
         self.committed = fresh_committed
         if self.env.envelope_id in fresh_committed.processed_envelope_ids:
             self.is_duplicate = True
@@ -345,10 +456,20 @@ class TurnSession:
             self.frames.clear()
             return
         rebased = fresh_committed.clone()
-        for fname in self._written_fields:
-            if fname in prev_draft_fields:
-                rebased.fields[fname] = copy.deepcopy(prev_draft_fields[fname])
+        for fname, value in self._pre_suspend_field_writes.items():
+            if fname in rebased.fields:
+                rebased.fields[fname] = copy.deepcopy(value)
+        for fname, added in self._pre_suspend_set_adds.items():
+            existing = rebased.fields.get(fname)
+            if isinstance(existing, set):
+                existing.update(added)
         self.draft = rebased
+
+    def _bind_named_args(self, param_decls: list[dict[str, Any]], arg_exprs: list[dict[str, Any]], ev: dict[str, Any]) -> dict[str, Any]:
+        return {
+            (param_decls[i]["name"] if i < len(param_decls) else f"arg{i}"): _snapshot(eval_expr(arg_exprs[i], ev, self.kernel.tunable_overrides))
+            for i in range(len(arg_exprs))
+        }
 
     def _eval_env(self) -> dict[str, Any]:
         e = dict(self.draft.fields)
@@ -393,34 +514,37 @@ class TurnSession:
                     val = eval_expr(stmt["value"], ev, self.kernel.tunable_overrides)
                     tgt = stmt["targetField"]
                     if tgt in self.draft.fields:
-                        self._written_fields.add(tgt)
-                        if stmt.get("setAdd") and isinstance(self.draft.fields[tgt], set):
-                            self.draft.fields[tgt].add(str(val))
+                        if stmt.get("setAdd") and isinstance(self.draft.fields[tgt], set) and val is not None:
+                            item = net_str(val)
+                            self.draft.fields[tgt].add(item)
+                            self._pre_suspend_set_adds.setdefault(tgt, set()).add(item)
                         else:
                             self.draft.fields[tgt] = copy.deepcopy(val)
+                            self._pre_suspend_field_writes[tgt] = copy.deepcopy(val)
+                            self._pre_suspend_set_adds.pop(tgt, None)
                     else:
-                        self.locals[tgt] = val
+                        self.locals[tgt] = _snapshot(val)
                 elif kind == "let_judge":
-                    evidence = [eval_expr(a, ev, self.kernel.tunable_overrides) for a in stmt["args"]]
+                    evidence = [_snapshot(eval_expr(a, ev, self.kernel.tunable_overrides)) for a in stmt["args"]]
                     self.cont_seq += 1
                     self.pending_cont_id = self.cont_seq
                     self.pending_var = stmt["varName"]
                     return {"outcome": "need_effect", "continuation_id": self.cont_seq, "effect": {"kind": "judge", "judgeName": stmt["judgeName"], "evidence": evidence}}
                 elif kind == "let_decide":
                     dec = self.kernel.decisions[stmt["decisionName"]]
-                    d_env = {dec["params"][i]["name"]: eval_expr(stmt["args"][i], ev, self.kernel.tunable_overrides) for i in range(min(len(dec["params"]), len(stmt["args"])))}
+                    d_env = {dec["params"][i]["name"]: _snapshot(eval_expr(stmt["args"][i], ev, self.kernel.tunable_overrides)) for i in range(min(len(dec["params"]), len(stmt["args"])))}
                     d_res = eval_decision(dec, d_env, self.kernel.decisions, self.kernel.tunable_overrides)
-                    self.locals[stmt["varName"]] = d_res
+                    self.locals[stmt["varName"]] = _snapshot(d_res)
                     if d_res is None:
                         summary = "null"
                     elif isinstance(d_res, (set, frozenset, list, tuple)):
                         summary = "{" + ",".join(sorted(str(x) for x in d_res)) + "}"
                     else:
-                        summary = str(d_res)
+                        summary = net_str(d_res)
                     self.decisions_evaluated.append({"decision": stmt["decisionName"], "result": summary})
                 elif kind == "let_extern":
                     ext = self.kernel.externs[stmt["externName"]]
-                    named = {ext["params"][i]["name"]: eval_expr(stmt["args"][i], ev, self.kernel.tunable_overrides) for i in range(min(len(ext["params"]), len(stmt["args"])))}
+                    named = self._bind_named_args(ext["params"], stmt["args"], ev)
                     self.cont_seq += 1
                     self.pending_cont_id = self.cont_seq
                     self.pending_var = stmt["varName"]
@@ -428,9 +552,18 @@ class TurnSession:
                     return {"outcome": "need_effect", "continuation_id": self.cont_seq, "effect": {"kind": "extern", "externName": ext["name"], "args": named}}
                 elif kind == "let_call":
                     tool = self.kernel.tools[stmt["toolName"]]
-                    op = next(o for o in tool["opDecls"] if o["name"] == stmt["opName"])
-                    named = {op["params"][i]["name"]: eval_expr(stmt["args"][i], ev, self.kernel.tunable_overrides) for i in range(min(len(op["params"]), len(stmt["args"])))}
+                    op = next((o for o in tool["opDecls"] if o["name"] == stmt["opName"]), None)
+                    if op is None:
+                        raise ValueError(f"Tool '{tool['name']}' has no op '{stmt['opName']}'.")
+                    named = self._bind_named_args(op["params"], stmt["args"], ev)
                     if tool["effect"] == "ExternalIrreversible":
+                        if stmt.get("varName") is not None:
+                            self.terminal = {
+                                "outcome": "contract_violation",
+                                "code": "AORG012",
+                                "detail": f"ExternalIrreversible call '{stmt['toolName']}.{stmt['opName']}' cannot bind pre-commit return variable '{stmt['varName']}'.",
+                            }
+                            return self.terminal
                         self.outbox_seq += 1
                         idem = f"{_escape_idem(self.kernel.ir['name'])}:{_escape_idem(self.actor['name'])}:{_escape_idem(self.entity_key)}:{_escape_idem(self.env.envelope_id)}:{self.outbox_seq}"
                         self.outbox.append({"kind": "irreversible_tool", "idempotency_key": idem, "tool": tool["name"], "op": op["name"], "args": named})
@@ -440,10 +573,10 @@ class TurnSession:
                         self.pending_var = stmt.get("varName")
                         return {"outcome": "need_effect", "continuation_id": self.cont_seq, "effect": {"kind": "tool", "tool": tool["name"], "op": op["name"], "args": named}}
                 elif kind == "append_memory":
-                    entry = str(eval_expr(stmt["entryExpr"], ev, self.kernel.tunable_overrides))
+                    entry = net_str(eval_expr(stmt["entryExpr"], ev, self.kernel.tunable_overrides))
                     self.outbox.append({"kind": "append_memory", "memory": stmt["memoryName"], "entry": entry})
                 elif kind == "curate_memory":
-                    entry = str(eval_expr(stmt["entryExpr"], ev, self.kernel.tunable_overrides))
+                    entry = net_str(eval_expr(stmt["entryExpr"], ev, self.kernel.tunable_overrides))
                     self.outbox.append({"kind": "curate_memory", "memory": stmt["memoryName"], "entry": entry})
                 elif kind == "emit":
                     mdecl = self.kernel.messages[stmt["msgType"]]
@@ -452,9 +585,13 @@ class TurnSession:
                         self.outbox.append({"kind": "emit", "target": tgt, "msg_type": stmt["msgType"], "payload": copy.deepcopy(payload)})
                 elif kind == "request_approval":
                     roles = eval_expr(stmt["rolesExpr"], ev, self.kernel.tunable_overrides)
-                    bhash = str(eval_expr(stmt["payloadHashExpr"], ev, self.kernel.tunable_overrides))
-                    for r in (roles if isinstance(roles, (set, list)) else [roles]):
-                        self.outbox.append({"kind": "request_approval", "role": str(r), "bound_hash": bhash})
+                    bhash = net_str(eval_expr(stmt["payloadHashExpr"], ev, self.kernel.tunable_overrides))
+                    if _is_str_collection(roles):
+                        role_names = [net_str(r) for r in roles]
+                    else:
+                        role_names = [] if roles is None else [net_str(roles)]
+                    for r in role_names:
+                        self.outbox.append({"kind": "request_approval", "role": r, "bound_hash": bhash})
                 elif kind == "escalate":
                     self.outbox.append({"kind": "escalate", "role": stmt["roleName"], "reason": stmt["reason"]})
                 elif kind == "schedule_timer":
@@ -479,8 +616,13 @@ class TurnSession:
                     branch = stmt["thenBranch"] if _to_bool(eval_expr(stmt["condition"], ev, self.kernel.tunable_overrides)) else stmt["elseBranch"]
                     if branch:
                         self.frames.append((branch, 0))
-        except (ValueError, TypeError) as exc:
-            self.terminal = {"outcome": "contract_violation", "code": "EVAL_ERROR", "detail": str(exc)}
+        except (ValueError, TypeError, OverflowError, OrgContractViolationError) as exc:
+            # Python analogues of the InvalidOperationException/OverflowException set .NET converts to EVAL_ERROR.
+            self.terminal = {
+                "outcome": "contract_violation",
+                "code": "EVAL_ERROR",
+                "detail": f"Expression evaluation failed on {self.actor['name']}[{self.entity_key}] (envelope={self.env.envelope_id}): {exc}",
+            }
             return self.terminal
 
         violated = self.kernel.check_local_invariants(self.actor["name"], self.draft)

@@ -5,10 +5,11 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import re
+import time
 import uuid
 from typing import Any, Callable
 
-from ..actor_store import ActorStateStore, PersistedActorEntry, _deserialize_entry, serialize_actor_entry
+from ..actor_store import ActorStateStore, LeaseLock, PersistedActorEntry, _deserialize_entry, serialize_actor_entry
 from ..memory_backends import MemoryBackendBase
 from ..thread_store import ThreadStore
 
@@ -242,8 +243,11 @@ class AzureTableMemoryBackend(MemoryBackendBase):
 
 
 class AzureTableActorStateStore(ActorStateStore):
+    is_distributed = True
     capabilities = {**ActorStateStore.capabilities, "durability": "conditional-entity",
-                    "turn_coordination": "single-writer"}
+                    "turn_coordination": "lease-lock"}
+    lock_ttl_sec = 30.0
+    lock_wait_sec = 120.0
     def __init__(self, connection_string: str, table_name: str = "AutoOrgActors") -> None:
         try:
             from azure.data.tables import TableServiceClient  # type: ignore[import-not-found]
@@ -253,7 +257,48 @@ class AzureTableActorStateStore(ActorStateStore):
         self._table = svc.create_table_if_not_exists(table_name)
 
     def load_all(self) -> list[PersistedActorEntry]:
-        return [_deserialize_entry(json.loads(str(e["PayloadJson"]))) for e in self._table.list_entities()]
+        return [_deserialize_entry(json.loads(str(e["PayloadJson"])))
+                for e in self._table.list_entities() if "PayloadJson" in e]
+
+    def acquire_distributed_lock(self, actor_name: str, key: str):
+        from azure.core import MatchConditions
+        from azure.core.exceptions import ResourceExistsError, ResourceModifiedError, ResourceNotFoundError
+        from azure.data.tables import UpdateMode
+        pk, rk = encode_azure_key(actor_name), encode_azure_key(f"\x1flock\x1f{key}")
+        lost = (ResourceExistsError, ResourceModifiedError, ResourceNotFoundError)
+
+        def entity(owner: str, expires_at: float) -> dict[str, Any]:
+            return {"PartitionKey": pk, "RowKey": rk, "LockOwner": owner, "ExpiresAtMs": str(int(expires_at * 1000))}
+
+        def try_acquire(owner: str, expires_at: float) -> Any:
+            try:
+                cur = self._table.get_entity(pk, rk)
+            except ResourceNotFoundError:
+                cur = None
+            try:
+                if cur is None:
+                    return self._table.create_entity(entity(owner, expires_at))["etag"]
+                if int(cur.get("ExpiresAtMs") or 0) > int(time.time() * 1000):
+                    return None
+                return self._table.update_entity(entity(owner, expires_at), mode=UpdateMode.REPLACE,
+                                                 etag=cur.metadata["etag"], match_condition=MatchConditions.IfNotModified)["etag"]
+            except lost:
+                return None
+
+        def renew(etag: Any, owner: str, expires_at: float) -> Any:
+            try:
+                return self._table.update_entity(entity(owner, expires_at), mode=UpdateMode.REPLACE,
+                                                 etag=etag, match_condition=MatchConditions.IfNotModified)["etag"]
+            except lost:
+                return None
+
+        def release(etag: Any, owner: str) -> None:
+            try:
+                self._table.delete_entity(pk, rk, etag=etag, match_condition=MatchConditions.IfNotModified)
+            except lost:
+                pass
+
+        return LeaseLock(f"{actor_name}/{key}", try_acquire, renew, release, self.lock_ttl_sec, self.lock_wait_sec)
 
     def load_one(self, actor_name: str, key: str) -> PersistedActorEntry | None:
         from azure.core.exceptions import ResourceNotFoundError
@@ -346,9 +391,10 @@ class AzureTableThreadStore(ThreadStore):
 
 
 class AzureTableReminderStore:
-    """Azure Table Storage durable reminder store with ETag optimistic-concurrency claims."""
+    """Azure Table Storage durable reminder store with ETag optimistic-concurrency leases."""
 
     safety_reconcile_sec: float | None = 2.0
+    lease_sec: float = 60.0
 
     def __init__(self, connection_string: str, table_name: str = "AutoOrgReminders") -> None:
         try:
@@ -434,32 +480,56 @@ class AzureTableReminderStore:
             if actor_prefix is not None and not an.startswith(actor_prefix):
                 continue
             etag = e.metadata.get("etag") if hasattr(e, "metadata") else None
-            next_seq = self._edm_int(e.get("TickSeq")) + 1
+            seq = self._edm_int(e.get("TickSeq"))
             period_ms = self._edm_int(e.get("PeriodMs"))
             try:
-                if period_ms > 0:
-                    updated = {
-                        "PartitionKey": e["PartitionKey"],
-                        "RowKey": e["RowKey"],
-                        "ActorName": an,
-                        "ActorKey": str(e.get("ActorKey") or ""),
-                        "ReminderName": str(e.get("ReminderName") or ""),
-                        "CorrelationId": str(e.get("CorrelationId") or ""),
-                        "ScheduleId": str(e.get("ScheduleId") or ""),
-                        "NextDueEpochMs": (now_ms + period_ms, self._edm_int64),
-                        "PeriodMs": (period_ms, self._edm_int64),
-                        "TickSeq": (next_seq, self._edm_int64),
-                    }
-                    self._table.update_entity(updated, etag=etag, match_condition=self._match_conditions.IfNotModified)
-                else:
-                    self._table.delete_entity(e["PartitionKey"], e["RowKey"], etag=etag, match_condition=self._match_conditions.IfNotModified)
-                claimed.append(DueReminderTick(
-                    an, str(e.get("ActorKey") or ""), str(e.get("ReminderName") or ""),
-                    str(e.get("CorrelationId") or ""), next_seq, str(e.get("ScheduleId") or ""),
-                ))
+                self._table.update_entity(
+                    self._entity_with(e, now_ms + int(self.lease_sec * 1000), seq),
+                    etag=etag, match_condition=self._match_conditions.IfNotModified,
+                )
             except Exception:
+                # Another claimer leased it first (ETag mismatch) or it was cancelled.
                 continue
+            claimed.append(DueReminderTick(
+                an, str(e.get("ActorKey") or ""), str(e.get("ReminderName") or ""),
+                str(e.get("CorrelationId") or ""), seq + 1, str(e.get("ScheduleId") or ""),
+                now_ms / 1000.0, period_ms / 1000.0 if period_ms > 0 else None,
+            ))
         return claimed
+
+    def _entity_with(self, e: Any, next_due_ms: int, tick_seq: int) -> dict[str, Any]:
+        return {
+            "PartitionKey": e["PartitionKey"],
+            "RowKey": e["RowKey"],
+            "ActorName": str(e.get("ActorName") or ""),
+            "ActorKey": str(e.get("ActorKey") or ""),
+            "ReminderName": str(e.get("ReminderName") or ""),
+            "CorrelationId": str(e.get("CorrelationId") or ""),
+            "ScheduleId": str(e.get("ScheduleId") or ""),
+            "NextDueEpochMs": (next_due_ms, self._edm_int64),
+            "PeriodMs": (self._edm_int(e.get("PeriodMs")), self._edm_int64),
+            "TickSeq": (tick_seq, self._edm_int64),
+        }
+
+    def complete(self, tick: Any) -> None:
+        from azure.core.exceptions import ResourceModifiedError, ResourceNotFoundError
+        try:
+            e = self._table.get_entity(encode_azure_key(tick.actor_name), self._rk(tick.key, tick.reminder_name))
+        except ResourceNotFoundError:
+            return
+        if str(e.get("ScheduleId") or "") != tick.schedule_id or self._edm_int(e.get("TickSeq")) != tick.tick_seq - 1:
+            return
+        etag = e.metadata.get("etag")
+        try:
+            if tick.period_sec:
+                next_ms = int((tick.claimed_at + tick.period_sec) * 1000)
+                self._table.update_entity(self._entity_with(e, next_ms, tick.tick_seq),
+                                          etag=etag, match_condition=self._match_conditions.IfNotModified)
+            else:
+                self._table.delete_entity(e["PartitionKey"], e["RowKey"], etag=etag,
+                                          match_condition=self._match_conditions.IfNotModified)
+        except (ResourceModifiedError, ResourceNotFoundError):
+            return
 
     def list_active(self, actor_prefix: str | None = None) -> list[Any]:
         from ..schedulers import ScheduledReminderInfo

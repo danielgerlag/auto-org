@@ -82,7 +82,7 @@ def test_python_webhook_ingress_hmac_egress_and_signed_approvals(tmp_path: Path)
             # 1b. Spoofing Manager / ApprovalGranted on /ingress/* is rejected with 403!
             spoof_raw = json.dumps({"order_id": "PY-250", "role": "Manager", "payload_hash": "PY-250"}).encode("utf-8")
             spoof_sig = SignedApprovalVerifier.compute_ingress_signature(
-                "ing-sec", "POST", "/ingress/OrderActor/ApprovalGranted", "Manager", None, None, spoof_raw
+                "ing-sec", "POST", "/ingress/OrderActor/ApprovalGranted", "Manager", None, None, str(int(time.time())), spoof_raw
             )
             try:
                 urlopen(Request(
@@ -95,11 +95,46 @@ def test_python_webhook_ingress_hmac_egress_and_signed_approvals(tmp_path: Path)
             except HTTPError as e:
                 assert e.code == 403
 
-            # 2. Signed ingress parks on Manager interrupt() & posts notification
+            # 1c. Timer/reminder senders and message types are internal-only, even with a valid signature
             ts = str(int(time.time()))
-            sig = SignedApprovalVerifier.compute_ingress_signature(
-                "ing-sec", "POST", "/ingress/OrderActor/SubmitOrder", "Client", "idem-py-250", ts, raw
+            for sender, msg in (("__timer__", "__timer__:x"), ("__reminder__", "SubmitOrder"), ("Client", "__reminder__:y")):
+                spath = f"/ingress/OrderActor/{msg}"
+                ssig = SignedApprovalVerifier.compute_ingress_signature("ing-sec", "POST", spath, sender, None, "idem-s", ts, raw)
+                try:
+                    urlopen(Request(f"{srv.base_url}{spath}", data=raw, method="POST", headers={
+                        "X-Sender": sender, "X-Idempotency-Key": "idem-s", "X-AutoOrg-Timestamp": ts, "X-AutoOrg-Signature": ssig,
+                    }), timeout=5)
+                    assert False, f"Expected 403 for {sender}/{msg}"
+                except HTTPError as e:
+                    assert e.code == 403
+
+            # 1d. An otherwise valid signature without X-AutoOrg-Timestamp is replayable, so it is rejected
+            untimed_sig = SignedApprovalVerifier.compute_ingress_signature(
+                "ing-sec", "POST", "/ingress/OrderActor/SubmitOrder", "Client", "PY-250", "idem-py-250", "", raw
             )
+            try:
+                urlopen(Request(f"{srv.base_url}/ingress/OrderActor/SubmitOrder", data=raw, method="POST", headers={
+                    "X-Sender": "Client", "X-Correlation-Id": "PY-250", "X-Idempotency-Key": "idem-py-250",
+                    "X-AutoOrg-Signature": untimed_sig,
+                }), timeout=5)
+                assert False, "Expected 401 without timestamp"
+            except HTTPError as e:
+                assert e.code == 401
+
+            # 2. Signed ingress parks on Manager interrupt() & posts notification
+            sig = SignedApprovalVerifier.compute_ingress_signature(
+                "ing-sec", "POST", "/ingress/OrderActor/SubmitOrder", "Client", "PY-250", "idem-py-250", ts, raw
+            )
+
+            # 1e. The correlation id is signed: re-targeting a captured request to another correlation fails
+            try:
+                urlopen(Request(f"{srv.base_url}/ingress/OrderActor/SubmitOrder", data=raw, method="POST", headers={
+                    "X-Sender": "Client", "X-Correlation-Id": "OTHER", "X-Idempotency-Key": "idem-py-250",
+                    "X-AutoOrg-Timestamp": ts, "X-AutoOrg-Signature": sig,
+                }), timeout=5)
+                assert False, "Expected 401 for a re-targeted correlation id"
+            except HTTPError as e:
+                assert e.code == 401
             good_req = Request(
                 f"{srv.base_url}/ingress/OrderActor/SubmitOrder",
                 data=raw,
@@ -152,9 +187,96 @@ def test_python_webhook_ingress_hmac_egress_and_signed_approvals(tmp_path: Path)
             assert len(egress_events) == 1
             egr_raw, egr_hdr = egress_events[0]
             assert SignedApprovalVerifier.verify_webhook_signature("egr-sec", egr_raw, egr_hdr)
+
+            # 5. Replaying a consumed signature is refused
+            try:
+                urlopen(Request(f"{srv.base_url}/approvals/PY-250/decide", data=ok_body, method="POST"), timeout=5)
+                assert False, "Expected 409 for a reused signature"
+            except HTTPError as e:
+                assert e.code == 409
+
+            # 6. A gate-bound (v2) decision for a gate the engine no longer has parked is not acknowledged as applied
+            srv._pending["gate-lost"] = {"correlation_id": "PY-250", "actor": "OrderActor", "role": "Manager",
+                                         "bound_hash": "PY-250", "key": "PY-250", "request_id": "gate-lost"}
+            exp = int(time.time()) + 300
+            v2_body = json.dumps({
+                "correlationId": "PY-250", "actorName": "OrderActor", "actorKey": "PY-250", "roleName": "Manager",
+                "boundHash": "PY-250", "requestId": "gate-lost", "principalId": "alice@mgr.test", "approved": True,
+                "expiresAt": exp,
+                "signatureHex": verifier.sign_gate("PY-250", "OrderActor", "PY-250", "Manager", "PY-250", "gate-lost",
+                                                   "alice@mgr.test", True, exp),
+            }).encode("utf-8")
+            try:
+                urlopen(Request(f"{srv.base_url}/approvals/gate-lost/decide", data=v2_body, method="POST"), timeout=5)
+                assert False, "Expected 409 for a lost gate"
+            except HTTPError as e:
+                assert e.code == 409
+            assert paid == [250]
     finally:
         recv_srv.shutdown()
         recv_srv.server_close()
+
+
+def test_ingress_signature_known_answer_matches_dotnet_canonical_format() -> None:
+    import hashlib
+    import hmac as _hmac
+    from autoorg_core.ingress import ingress_canonical_bytes
+
+    canonical = ingress_canonical_bytes("post", "/v1/ingress/Gate/Claim", "Employee", "corr-1", "idem1", "1700000000", b'{"x":1}')
+    assert canonical == b'4:POST;22:/v1/ingress/Gate/Claim;8:Employee;6:corr-1;5:idem1;10:1700000000\n{"x":1}'
+    sig = SignedApprovalVerifier.compute_ingress_signature(
+        "s3cret", "POST", "/v1/ingress/Gate/Claim", "Employee", "corr-1", "idem1", "1700000000", b'{"x":1}'
+    )
+    assert sig == "sha256=" + _hmac.new(b"s3cret", canonical, hashlib.sha256).hexdigest()
+    assert sig == "sha256=97537869f682d39e6f922bb53ad2d4e1b0d4e19737c903f3a75fc2306e929ac7"  # .NET ComputeIngressSignature
+
+    now = str(int(time.time()))
+    fresh = SignedApprovalVerifier.compute_ingress_signature("s3cret", "POST", "/p", "S", "c", "k", now, b"{}")
+    assert SignedApprovalVerifier.verify_ingress_signature("s3cret", "POST", "/p", "S", "c", "k", now, b"{}", fresh)
+    assert not SignedApprovalVerifier.verify_ingress_signature("s3cret", "POST", "/p", "S", "other", "k", now, b"{}", fresh)
+    untimed = SignedApprovalVerifier.compute_ingress_signature("s3cret", "POST", "/p", "S", "c", "k", "", b"{}")
+    for ts in ("", None, " " + now):
+        assert not SignedApprovalVerifier.verify_ingress_signature("s3cret", "POST", "/p", "S", "c", "k", ts, b"{}", untimed if not ts else fresh)
+    stale = str(int(time.time()) - 900)
+    stale_sig = SignedApprovalVerifier.compute_ingress_signature("s3cret", "POST", "/p", "S", "c", "k", stale, b"{}")
+    assert not SignedApprovalVerifier.verify_ingress_signature("s3cret", "POST", "/p", "S", "c", "k", stale, b"{}", stale_sig)
+
+
+def test_gate_bound_approval_signature_known_answer_expiry_and_single_use() -> None:
+    import hashlib
+    import hmac as _hmac
+    from autoorg_core.ingress import select_pending_gate
+
+    now = [1_700_000_000.0]
+    verifier = SignedApprovalVerifier("Org", "apr-sec", clock=lambda: now[0])
+    canonical = ("19:autoorg.approval.v2;3:Org;6:corr-1;9:GateActor;2:k1;8:RiskLead;2:h1;6:gate-1;"
+                 "16:lead@example.com;4:true;10:1700000300")
+    sig = verifier.sign_gate("corr-1", "GateActor", "k1", "RiskLead", "h1", "gate-1", "lead@example.com", True, 1_700_000_300)
+    assert sig == _hmac.new(b"apr-sec", canonical.encode(), hashlib.sha256).hexdigest()
+    assert sig == "0d9140c49e9459289ec03ee09933c7dd60ee6f7e3144e90e4c03b0153fbe741e"  # .NET SignGate
+
+    decision = {"correlationId": "corr-1", "actorName": "GateActor", "actorKey": "k1", "roleName": "RiskLead",
+                "boundHash": "h1", "requestId": "gate-1", "principalId": "lead@example.com", "approved": True,
+                "expiresAt": 1_700_000_300, "signatureHex": sig}
+    assert verifier.verify(decision) == (True, "")
+    assert not verifier.verify({**decision, "requestId": "gate-2"})[0]
+    assert not verifier.verify({**decision, "actorKey": "k2"})[0]
+    assert verifier.try_consume(decision) == (True, "")
+    assert verifier.try_consume(decision)[0] is False
+    now[0] += 301
+    assert verifier.verify(decision) == (False, "Approval decision has expired.")
+
+    legacy = {k: v for k, v in decision.items() if k not in ("expiresAt", "requestId", "actorKey")}
+    legacy["signatureHex"] = verifier.sign("corr-1", "GateActor", "RiskLead", "h1", "lead@example.com", True)
+    assert verifier.verify(legacy) == (True, "")
+    strict = SignedApprovalVerifier("Org", "apr-sec", require_gate_bound=True)
+    assert not strict.verify(legacy)[0]
+
+    gate = {"correlation_id": "corr-1", "actor": "GateActor", "role": "RiskLead", "bound_hash": "h1"}
+    pending = {"g1": {**gate, "key": "k1"}, "g2": {**gate, "key": "k2"}}
+    assert select_pending_gate(pending, legacy)[2] is True
+    assert select_pending_gate(pending, {**legacy, "actorKey": "k2"})[0] == "g2"
+    assert select_pending_gate(pending, {**legacy, "requestId": "g1"})[0] == "g1"
 
 
 def test_python_langgraph_visualizer_sse_and_interactive_approval(tmp_path: Path) -> None:
@@ -203,6 +325,16 @@ def test_python_langgraph_visualizer_sse_and_interactive_approval(tmp_path: Path
             if any(e.get("eventType") == "connected" for e in sse_events):
                 break
             time.sleep(0.05)
+
+        # 3b. Reserved timer/reminder envelopes cannot be dispatched from the visualizer either
+        for sender, msg in (("__timer__", "SubmitOrder"), ("Client", "__reminder__:nudge")):
+            spoof = json.dumps({"correlationId": "VIZ-X", "externalSender": sender, "targetActor": "OrderActor",
+                                "msgType": msg, "payload": {"order_id": "VIZ-X"}}).encode("utf-8")
+            try:
+                urlopen(Request(f"{viz.base_url}/api/dispatch", data=spoof, method="POST"), timeout=5)
+                assert False, f"Expected 403 for {sender}/{msg}"
+            except HTTPError as e:
+                assert e.code == 403
 
         # 4. Dispatch $300 order -> pauses on Manager approval and emits SSE `approval_pending`
         disp_body = json.dumps({

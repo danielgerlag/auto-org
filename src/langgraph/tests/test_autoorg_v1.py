@@ -289,6 +289,11 @@ def test_declarative_cli_and_mcp_tool_drivers(tmp_path: Path):
     tools = build_declarative_tools(bindings, base_dir=tmp_path)
     ctx = {"correlation_id": "c-7", "caller_principal": "AgentA"}
     assert tools["demo.Cli"]("greet", ctx, {"name": "Sam"}) == "PYCLI:hi|Sam|c-7"
+    # Substituted values are not re-expanded and negative numbers stay allowed
+    assert tools["demo.Cli"]("greet", ctx, {"name": "{correlation_id}"}) == "PYCLI:hi|{correlation_id}|c-7"
+    assert tools["demo.Cli"]("greet", ctx, {"name": "-300"}) == "PYCLI:hi|-300|c-7"
+    with pytest.raises(ValueError, match="parsed as an option"):
+        tools["demo.Cli"]("greet", ctx, {"name": "--output=/etc/x"})
 
     mcp = tools["demo.Mcp"]
     assert isinstance(mcp, McpToolDriver)
