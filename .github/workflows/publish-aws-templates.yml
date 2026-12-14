@@ -1,6 +1,11 @@
 name: Publish AWS templates
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - infra/aws/ecs/aorg-ecs.yaml
+      - infra/aws/ec2/aorg-ec2.yaml
   release:
     types: [published]
   workflow_dispatch:

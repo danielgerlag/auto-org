@@ -1,0 +1,88 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  GitHub Actions OIDC role for publishing the Launch Stack templates.
+  The role can only be assumed from the main branch of one repository and can
+  only put objects under s3://<TemplateBucket>/<TemplatePrefix>/*.
+  Store the RoleArn output as the AWS_ROLE_ARN repository secret.
+
+Parameters:
+  GitHubRepository:
+    Type: String
+    Default: danielgerlag/auto-org
+    AllowedPattern: '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$'
+    Description: owner/name of the repository whose workflows may assume the role.
+  GitHubRef:
+    Type: String
+    Default: refs/heads/main
+    Description: >
+      Git ref pattern allowed in the token subject (StringLike, so * works).
+      refs/heads/main matches pushes to main. A workflow triggered by a
+      published release presents refs/tags/<tag>; allow refs/tags/v* for that.
+  TemplateBucket:
+    Type: String
+    Default: auto-org-templates
+  TemplatePrefix:
+    Type: String
+    Default: aws
+  CreateOidcProvider:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: >
+      false when the account already has an IAM OIDC provider for
+      token.actions.githubusercontent.com. An account can hold only one.
+  ProjectTag:
+    Type: String
+    Default: auto-org
+
+Conditions:
+  MakeProvider: !Equals [!Ref CreateOidcProvider, 'true']
+
+Resources:
+  GitHubOidcProvider:
+    Type: AWS::IAM::OIDCProvider
+    Condition: MakeProvider
+    Properties:
+      Url: https://token.actions.githubusercontent.com
+      ClientIdList:
+        - sts.amazonaws.com
+      Tags:
+        - Key: project
+          Value: !Ref ProjectTag
+
+  PublishRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Description: Publishes CloudFormation templates from GitHub Actions.
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !If
+                - MakeProvider
+                - !Ref GitHubOidcProvider
+                - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:oidc-provider/token.actions.githubusercontent.com'
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+              StringLike:
+                token.actions.githubusercontent.com:sub: !Sub 'repo:${GitHubRepository}:ref:${GitHubRef}'
+      Policies:
+        - PolicyName: put-launch-templates
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: s3:PutObject
+                Resource: !Sub 'arn:${AWS::Partition}:s3:::${TemplateBucket}/${TemplatePrefix}/*'
+      Tags:
+        - Key: project
+          Value: !Ref ProjectTag
+
+Outputs:
+  RoleArn:
+    Description: Set this as the AWS_ROLE_ARN repository secret.
+    Value: !GetAtt PublishRole.Arn
