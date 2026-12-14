@@ -207,7 +207,7 @@ public static partial class OrgModelChecker
             var trace = ReplayPath(ctx, plan, g, initial, PrefixTo(u));
             var note = g.Edges[u].Count == 0
                 ? $"Liveness: the trace ends in a terminal state where `{ctx.Verify.Temporals[t].Name}` never holds."
-                : $"Liveness: the trace may stop in its last state, where `{ctx.Verify.Temporals[t].Name}` never holds: only steps without fairness are enabled there (world inputs, lost timers, unhandled messages).";
+                : $"Liveness: the trace may stop in its last state, where `{ctx.Verify.Temporals[t].Name}` never holds: the only step still enabled there is losing an ephemeral timer, which is never forced.";
             return new LivenessWitness(trace, null, [note]);
         }
 

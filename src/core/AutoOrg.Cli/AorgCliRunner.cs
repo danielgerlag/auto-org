@@ -395,6 +395,8 @@ public static class AorgCliRunner
             {
                 stdout.WriteLine($"{t.Cyan("[COVER]")}  handlers={cov.HandlersCompleted}/{cov.HandlersTotal} branches={cov.BranchesTaken}/{cov.BranchesTotal} decision_rows={cov.DecisionRowsHit}/{cov.DecisionRowsTotal} vacuous_invariants={cov.VacuousInvariants.Count}");
             }
+            foreach (var r in rep.Reductions ?? [])
+                stdout.WriteLine($"{t.Cyan("[REDUCE]")} {r}");
             foreach (var w in rep.Warnings ?? [])
                 stdout.WriteLine($"  [{t.Warn("WARN")}] {w}");
             if (showDomains && rep.DerivedDomains is { } dd)
@@ -427,7 +429,13 @@ public static class AorgCliRunner
                 if (rep.CounterexampleTrace is not null)
                 {
                     for (int i = 0; i < rep.CounterexampleTrace.Count; i++)
+                    {
+                        if (i == rep.LoopStartIndex)
+                            stderr.WriteLine($"  {et.Dim($"-- loop: steps {i + 1}-{rep.CounterexampleTrace.Count} repeat forever --")}");
                         stderr.WriteLine($"  {et.Dim($"Step {i + 1}:")} [{et.Yellow(rep.CounterexampleTrace[i].Principal)}] {rep.CounterexampleTrace[i].Action}");
+                    }
+                    if (rep.LoopStartIndex is not null)
+                        stderr.WriteLine($"  {et.Dim($"-- back to the state before step {rep.LoopStartIndex + 1} --")}");
                 }
                 return 1;
             }
