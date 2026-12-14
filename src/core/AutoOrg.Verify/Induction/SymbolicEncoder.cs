@@ -5,7 +5,7 @@ using AutoOrg.Core;
 namespace AutoOrg.Verify.Induction;
 
 /// <summary>`Real` is an IEEE-754 double (runtime `double`); `Int` a 32-bit runtime `int`.</summary>
-internal enum SSort { Bool, Int, Real, Str, Set, Record }
+internal enum SSort { Bool, Int, Real, Str, Set, Record, Unsupported }
 
 /// <summary>A symbolic `.aorg` runtime value: an SMT term plus its sort (sets carry a cardinality term).</summary>
 internal sealed class SVal
@@ -29,6 +29,8 @@ internal sealed class SVal
     public static SVal Str(string term) => new(SSort.Str, term, null, null);
     public static SVal Set(string arr, string card) => new(SSort.Set, arr, card, null);
     public static SVal Record(IReadOnlyDictionary<string, SVal> fields) => new(SSort.Record, "<record>", null, fields);
+    /// <summary>A value the encoding cannot represent faithfully; reading it makes the obligation unsupported.</summary>
+    public static SVal Unsupported(string reason) => new(SSort.Unsupported, reason, null, null);
 }
 
 /// <summary>Raised when a construct cannot be encoded soundly; the affected obligation is reported as unsupported, never as proved.</summary>
@@ -191,7 +193,8 @@ internal sealed class SmtScript
 }
 
 /// <summary>One `emit` reached during symbolic execution, guarded by its path condition.</summary>
-internal sealed record EmitSite(string MsgType, IReadOnlyDictionary<string, SVal> Payload, string PathCondition, IReadOnlyList<string> Targets, int Ordinal);
+/// <param name="IllTyped">Why the emitted payload does not match the declared message fields (null when it does).</param>
+internal sealed record EmitSite(string MsgType, IReadOnlyDictionary<string, SVal> Payload, string PathCondition, IReadOnlyList<string> Targets, int Ordinal, string? IllTyped = null);
 
 internal sealed class SymState
 {
@@ -257,6 +260,7 @@ internal sealed class SymbolicEncoder
     private List<(string Cond, string Label)>? _untrusted;
     private string _reach = "true";
     private List<string>? _aborts;
+    private string _evalGuard = "true";
 
     // ---------------------------------------------------------------- sorts & fresh values
 
@@ -312,7 +316,9 @@ internal sealed class SymbolicEncoder
         var fields = new Dictionary<string, SVal>(StringComparer.Ordinal);
         if (msg is not null)
             foreach (var f in msg.Fields)
-                fields[f.Name] = FreshOfType(f.TypeName, $"{hint}.{f.Name}");
+                fields[f.Name] = SortOfType(f.TypeName) == SSort.Set
+                    ? SVal.Unsupported($"set-typed message field '{msg.Name}.{f.Name}' (delivered as a JSON list, not a set)")
+                    : FreshOfType(f.TypeName, $"{hint}.{f.Name}");
         return SVal.Record(fields);
     }
 
@@ -403,11 +409,21 @@ internal sealed class SymbolicEncoder
 
     /// <summary>
     /// Records a condition under which the runtime throws (e.g. checked int overflow). Inside a handler the turn rolls
-    /// back, so such executions are pruned; elsewhere the mathematical value is kept (an over-approximation).
+    /// back, so such executions are pruned; in predicates the predicate counts as false. The condition only applies
+    /// where the subexpression is actually evaluated (short-circuit operators, decision rows, utility terms).
     /// </summary>
     private void AbortsWhen(string cond)
     {
-        if (_aborts is not null && cond != "false") _aborts.Add(Smt.And(_reach, cond));
+        if (_aborts is not null && cond != "false") _aborts.Add(Smt.And(_reach, _evalGuard, cond));
+    }
+
+    /// <summary>Encodes <paramref name="f"/> as evaluated only when <paramref name="cond"/> holds (lazy evaluation).</summary>
+    private T Under<T>(string cond, Func<T> f)
+    {
+        var saved = _evalGuard;
+        _evalGuard = Smt.And(saved, cond);
+        try { return f(); }
+        finally { _evalGuard = saved; }
     }
 
     private SVal Arith(string op, SVal l, SVal r)
@@ -459,7 +475,8 @@ internal sealed class SymbolicEncoder
             case MemberExpr mem:
             {
                 var target = Encode(mem.Target, lookup, tunables);
-                if (target.Sort == SSort.Record && target.Fields!.TryGetValue(mem.Member, out var fv)) return fv;
+                if (target.Sort == SSort.Record && target.Fields!.TryGetValue(mem.Member, out var fv))
+                    return fv.Sort == SSort.Unsupported ? throw new EncodingUnsupportedException(fv.Term) : fv;
                 throw new EncodingUnsupportedException($"member access '.{mem.Member}' on a value without that field");
             }
 
@@ -478,7 +495,11 @@ internal sealed class SymbolicEncoder
                 // `-oi` is unchecked in C#: -int.MinValue == int.MinValue.
                 if (v.Sort == SSort.Int)
                     return SVal.Int($"(ite (= {v.Term} {Smt.Int(IntMin)}) {v.Term} (- {v.Term}))");
-                return SVal.Real($"(fp.neg {ToDouble(v)})");
+                // A whole-number Float can be delivered as an int (JSON decoding), and -int.MinValue == int.MinValue.
+                var d = ToDouble(v);
+                var neg = Fresh(SSort.Real, "neg").Term;
+                _s.Assert($"(or (fp.eq {neg} (fp.neg {d})) (and (fp.eq {d} {Smt.Num(int.MinValue)}) (fp.eq {neg} {d})))");
+                return SVal.Real(neg);
             }
 
             case BinaryExpr bin:
@@ -510,7 +531,8 @@ internal sealed class SymbolicEncoder
         if (bin.Op is "&&" or "||" or "implies")
         {
             var l = ToBool(Encode(bin.Left, lookup, tunables));
-            var r = ToBool(Encode(bin.Right, lookup, tunables));
+            // The right operand is only evaluated when the left one does not decide the result.
+            var r = Under(bin.Op == "||" ? Smt.Not(l) : l, () => ToBool(Encode(bin.Right, lookup, tunables)));
             return SVal.Bool(bin.Op switch
             {
                 "&&" => Smt.And(l, r),
@@ -596,12 +618,30 @@ internal sealed class SymbolicEncoder
     public string EncodeStatePredicate(Expr predicate, string quantVar, IReadOnlyDictionary<string, SVal> fields)
     {
         var rec = SVal.Record(fields);
-        return ToBool(Encode(predicate, n => n == quantVar ? rec : null));
+        return EncodePredicate(() => ToBool(Encode(predicate, n => n == quantVar ? rec : null)));
     }
 
     /// <summary>A message predicate (`forall m in Msg: P`).</summary>
     public string EncodeMessagePredicate(Expr predicate, string quantVar, SVal payload)
-        => ToBool(Encode(predicate, n => n == quantVar ? payload : null));
+        => EncodePredicate(() => ToBool(Encode(predicate, n => n == quantVar ? payload : null)));
+
+    /// <summary>A predicate whose evaluation throws (e.g. int overflow) does not hold.</summary>
+    private string EncodePredicate(Func<string> encode)
+    {
+        var (savedAborts, savedReach, savedGuard) = (_aborts, _reach, _evalGuard);
+        _aborts = [];
+        _reach = "true";
+        _evalGuard = "true";
+        try
+        {
+            var holds = encode();
+            return Smt.And(holds, Smt.Not(Smt.Or(_aborts)));
+        }
+        finally
+        {
+            (_aborts, _reach, _evalGuard) = (savedAborts, savedReach, savedGuard);
+        }
+    }
 
     // ---------------------------------------------------------------- decisions & judges
 
@@ -621,7 +661,7 @@ internal sealed class SymbolicEncoder
         int idx = 0;
         foreach (var t in exprs.SelectMany(ExprEvaluator.TunablesInEvaluationOrder))
         {
-            var name = $"tunable!{SanitizeName(dec.Name)}!{idx}";
+            var name = $"tunable!{DecisionId(dec.Name)}!{idx}";
             // Without an override the runtime uses the default (even if outside the range); overrides stay in [min, max].
             if (_s.DeclareGlobal(name, Smt.Fp))
                 _s.Assert($"(or (fp.eq {name} {Smt.Num(t.DefaultVal)}) (and (fp.geq {name} {Smt.Num(t.MinVal)}) (fp.leq {name} {Smt.Num(t.MaxVal)})))");
@@ -631,7 +671,10 @@ internal sealed class SymbolicEncoder
         return binding;
     }
 
-    private static string SanitizeName(string s) => new(s.Select(c => char.IsAsciiLetterOrDigit(c) ? c : '_').ToArray());
+    // Distinct decisions must never share tunable constants, so ids are assigned, not derived from (sanitized) names.
+    private readonly Dictionary<string, int> _decisionIds = new(StringComparer.Ordinal);
+    private int DecisionId(string name)
+        => _decisionIds.TryGetValue(name, out var id) ? id : _decisionIds[name] = _decisionIds.Count;
 
     public SVal EncodeDecision(DecisionDecl dec, IReadOnlyList<SVal> args)
     {
@@ -648,12 +691,18 @@ internal sealed class SymbolicEncoder
 
         if (dec.HitPolicy == "utility" && dec.Utility is not null)
         {
-            var hard = Smt.And(dec.Utility.HardConstraints.Select(h => ToBool(Encode(h, Lookup, tun))).ToArray());
+            // Hard constraints are checked in order and the first failing one returns -1 (later ones are not evaluated).
+            var hard = "true";
+            foreach (var h in dec.Utility.HardConstraints)
+            {
+                var ok = Under(hard, () => ToBool(Encode(h, Lookup, tun)));
+                hard = _s.Define($"{dec.Name}.hard", "Bool", Smt.And(hard, ok));
+            }
             // score = 0.0; score += w * clamp((raw - min) / span, 0, 1) — in doubles, in declaration order.
             var score = Smt.Num(0);
             foreach (var term in dec.Utility.Terms)
             {
-                var raw = ToDouble(Encode(term.ValueExpr, Lookup, tun));
+                var raw = Under(hard, () => ToDouble(Encode(term.ValueExpr, Lookup, tun)));
                 double span = term.MaxVal - term.MinVal;
                 string norm;
                 if (span <= 0) norm = Smt.Num(0);
@@ -664,9 +713,12 @@ internal sealed class SymbolicEncoder
                 }
                 score = _s.Define($"{dec.Name}.score", Smt.Fp, $"(fp.add RNE {score} (fp.mul RNE {Smt.Num(term.Weight)} {norm}))");
             }
-            // Math.Round(score, 6) moves the value by at most half a unit of the 6th decimal (plus rounding slack).
+            // Math.Round(score, 6) scales by 1e6, rounds and divides. For |score| <= 1e6 the result is within
+            // 0.5e-6 + float error (< 1e-6) of score; beyond that the scaling error grows, so it is left unconstrained.
             var rounded = Fresh(SSort.Real, $"{dec.Name}.rounded").Term;
-            _s.Assert($"(fp.leq (fp.abs (fp.sub RNE {rounded} {score})) {Smt.Num(1e-6)})");
+            _s.Assert(Smt.Implies(
+                Smt.And(_reach, _evalGuard, hard, $"(fp.leq (fp.abs {score}) {Smt.Num(1e6)})"),
+                $"(fp.leq (fp.abs (fp.sub RNE {rounded} {score})) {Smt.Num(1e-6)})"));
             return SVal.Real(Smt.Ite(hard, rounded, Smt.Num(-1.0)));
         }
 
@@ -683,11 +735,11 @@ internal sealed class SymbolicEncoder
             foreach (var row in dec.Rows)
             {
                 var c = ToBool(Encode(row.Condition, Lookup, tun));
-                IEnumerable<string> elems = row.Result is SetLiteralExpr sl
-                    ? sl.Elements.Select(e => ToStr(Encode(e, Lookup, tun)))
+                IEnumerable<string> elems = Under(c, () => row.Result is SetLiteralExpr sl
+                    ? sl.Elements.Select(e => ToStr(Encode(e, Lookup, tun))).ToList()
                     : Encode(row.Result, Lookup, tun) is { Sort: not SSort.Set } scalar
                         ? [ToStr(scalar)]
-                        : throw new EncodingUnsupportedException($"collect decision '{dec.Name}' with a non-literal set result");
+                        : throw new EncodingUnsupportedException($"collect decision '{dec.Name}' with a non-literal set result"));
                 foreach (var e in elems)
                     arr = $"(store {arr} {e} (or (select {arr} {e}) {c}))";
             }
@@ -697,8 +749,18 @@ internal sealed class SymbolicEncoder
             return SVal.Set(named, card);
         }
 
-        // first / unique (and any other row policy): first matching row.
-        var rows = dec.Rows.Select(r => (Cond: ToBool(Encode(r.Condition, Lookup, tun)), Res: Encode(r.Result, Lookup, tun))).ToList();
+        // first / unique (and any other row policy): first matching row. `first` stops evaluating at the first match;
+        // other policies evaluate every condition. A row's result is only evaluated when its condition holds.
+        var rows = new List<(string Cond, SVal Res)>();
+        var noEarlierMatch = "true";
+        foreach (var r in dec.Rows)
+        {
+            var reached = dec.HitPolicy == "first" ? noEarlierMatch : "true";
+            var cond = _s.Define($"{dec.Name}.row", "Bool", Under(reached, () => ToBool(Encode(r.Condition, Lookup, tun))));
+            var res = Under(Smt.And(reached, cond), () => Encode(r.Result, Lookup, tun));
+            rows.Add((cond, res));
+            noEarlierMatch = Smt.And(noEarlierMatch, Smt.Not(cond));
+        }
         if (rows.Count == 0) throw new EncodingUnsupportedException($"decision '{dec.Name}' has no rows");
         var sort = rows[0].Res.Sort;
         if (rows.Any(r => r.Res.Sort != sort) || sort == SSort.Record)
@@ -827,12 +889,15 @@ internal sealed class SymbolicEncoder
         SVal payload,
         string guard,
         string prefix,
-        Func<int, Dictionary<string, SVal>>? yieldState)
+        Func<int, Dictionary<string, SVal>>? yieldState,
+        bool untrustedInput = false)
     {
         bool reentrant = actor.IsReentrant || handler.IsReentrant;
         var ctx = new RunCtx(actor, handler, key, payload, guard, prefix, reentrant ? yieldState : null);
         _untrusted = [];
         _aborts = [];
+        _evalGuard = "true";
+        if (untrustedInput) _untrusted.Add((guard, "incoming message may be ill-typed (a producer emits mismatched fields)"));
         var st = new SymState { Fields = new Dictionary<string, SVal>(pre, StringComparer.Ordinal) };
         if (reentrant)
         {
@@ -958,7 +1023,8 @@ internal sealed class SymbolicEncoder
             case LetDecideStmt ld:
             {
                 if (!_decisions.TryGetValue(ld.DecisionName, out var dec)) throw new EncodingUnsupportedException($"unknown decision '{ld.DecisionName}'");
-                var args = ld.Args.Select(a => Encode(a, env)).ToList();
+                // Arguments without a matching parameter are never evaluated.
+                var args = ld.Args.Take(dec.Params.Count).Select(a => Encode(a, env)).ToList();
                 var r = EncodeDecision(dec, args);
                 var next = st.Clone();
                 next.Locals[ld.VarName] = r;
@@ -1011,11 +1077,25 @@ internal sealed class SymbolicEncoder
             {
                 if (!_messages.TryGetValue(em.MsgType, out var md)) throw new EncodingUnsupportedException($"unknown message '{em.MsgType}'");
                 var payload = new Dictionary<string, SVal>(StringComparer.Ordinal);
+                string? illTyped = em.Args.Count != md.Fields.Count
+                    ? $"emit {em.MsgType} passes {em.Args.Count} argument(s) for {md.Fields.Count} field(s)"
+                    : null;
                 for (int i = 0; i < md.Fields.Count; i++)
-                    payload[md.Fields[i].Name] = i < em.Args.Count
-                        ? Encode(em.Args[i], env)
-                        : FreshOfType(md.Fields[i].TypeName, $"{ctx.Prefix}.{em.MsgType}.{md.Fields[i].Name}");
-                ctx.Emits.Add(new EmitSite(em.MsgType, payload, pc, em.Targets, ctx.Emits.Count));
+                {
+                    var f = md.Fields[i];
+                    if (i >= em.Args.Count)
+                    {
+                        payload[f.Name] = SVal.Unsupported($"field '{em.MsgType}.{f.Name}' is missing from the emit (null at runtime)");
+                        continue;
+                    }
+                    var v = Encode(em.Args[i], env);
+                    var declared = SortOfType(f.TypeName);
+                    // An Int value in a Float field is fine: int32 behaviour is covered by the double model.
+                    bool ok = v.Sort == declared || (declared == SSort.Real && v.Sort == SSort.Int);
+                    if (!ok) illTyped ??= $"emit {em.MsgType}: field '{f.Name}' is declared {f.TypeName} but receives a {v.Sort} value";
+                    payload[f.Name] = v;
+                }
+                ctx.Emits.Add(new EmitSite(em.MsgType, payload, pc, em.Targets, ctx.Emits.Count, illTyped));
                 return st;
             }
 

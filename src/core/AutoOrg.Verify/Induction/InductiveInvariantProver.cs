@@ -182,8 +182,12 @@ public static class InductiveInvariantProver
                         continue;
                     }
                     var list = invariantsByActor.TryGetValue(inv.TargetCollection, out var l) ? l : invariantsByActor[inv.TargetCollection] = [];
-                    if (list.All(p => p.Name != inv.Name))
-                        list.Add(new Pred(inv.Name, inv.QuantifierVar, inv.Predicate, true));
+                    // The runtime checks every invariant, so same-named invariants with different predicates are all kept.
+                    var same = list.Where(p => p.Name == inv.Name || p.Name.StartsWith(inv.Name + "@", StringComparison.Ordinal)).ToList();
+                    if (same.Any(p => p.QuantVar == inv.QuantifierVar && AorgExprPrinter.Print(p.Expr) == AorgExprPrinter.Print(inv.Predicate)))
+                        continue;
+                    var name = same.Count == 0 ? inv.Name : $"{inv.Name}@{v.Name}" + (same.Any(p => p.Name == $"{inv.Name}@{v.Name}") ? $"#{same.Count}" : "");
+                    list.Add(new Pred(name, inv.QuantifierVar, inv.Predicate, true));
                 }
                 foreach (var t in v.Temporals)
                     boundedOnly.Add($"{v.Name}.{t.Name}: liveness (`eventually`) property — bounded model checking only");
@@ -193,6 +197,7 @@ public static class InductiveInvariantProver
             var (guarantees, assumptions, contractNotes) = CollectContracts(spec);
             notes.AddRange(contractNotes);
             ctx.Assumptions = assumptions;
+            ctx.CollectIllTypedMessages();
 
             // 3. Per-actor induction.
             var guaranteedMsgs = guarantees.Select(g => g.Contract.MsgType).ToHashSet(StringComparer.Ordinal);
@@ -328,6 +333,73 @@ public static class InductiveInvariantProver
         private readonly HashSet<string> _roles = spec.Roles.Select(r => r.Name).ToHashSet(StringComparer.Ordinal);
 
         public List<Assumption> Assumptions { get; set; } = [];
+
+        /// <summary>Messages some actor emits with arguments that do not match the declared fields.</summary>
+        private readonly Dictionary<string, string> _illTyped = new(StringComparer.Ordinal);
+
+        /// <summary>
+        /// Every consumer proof assumes incoming payloads match their declared field types. That holds for agent emits
+        /// (coerced to the schema) and is a documented trust assumption for external ingress; for actor emits it is
+        /// checked here, and handlers of messages that some actor emits ill-typed are treated as untrusted.
+        /// </summary>
+        public void CollectIllTypedMessages()
+        {
+            foreach (var actor in spec.Actors)
+            {
+                var script = new SmtScript();
+                var enc = new SymbolicEncoder(spec, script);
+                foreach (var h in actor.Handlers)
+                {
+                    try
+                    {
+                        var pre = enc.FreshState(actor, "p");
+                        var payload = enc.FreshPayload(_messages.GetValueOrDefault(h.MsgType), "m");
+                        var run = enc.RunHandler(actor, h, pre, enc.Fresh(SSort.Str, "k"), payload, "true", "x", _ => enc.FreshState(actor, "y"));
+                        foreach (var e in run.Emits.Where(e => e.IllTyped is not null))
+                            _illTyped.TryAdd(e.MsgType, $"{actor.Name}: {e.IllTyped}");
+                    }
+                    catch (EncodingUnsupportedException ex)
+                    {
+                        foreach (var m in EmittedTypes(h.Body))
+                            _illTyped.TryAdd(m, $"{actor.Name} ({Describe(h)}) could not be type-checked: {ex.Message}");
+                    }
+                }
+            }
+            foreach (var (m, why) in _illTyped)
+                Notes.Add($"{m}: payloads may not match the declared fields ({why}); handlers of {m} are not trusted.");
+        }
+
+        private static IEnumerable<string> EmittedTypes(IEnumerable<ActorStmt> stmts) => stmts.SelectMany(s => s switch
+        {
+            EmitStmt e => [e.MsgType],
+            IfStmt i => EmittedTypes(i.ThenBranch).Concat(EmittedTypes(i.ElseBranch)),
+            _ => []
+        });
+
+        /// <summary>
+        /// `ApprovalGranted` from role principals is materialized by the runtime (ActorStateCodec.Materialize) with only
+        /// the key field, `role` and `payload_hash`; any other declared field is absent. This only describes approvals
+        /// when no actor or agent shares a role's name (such a principal could send an arbitrary payload).
+        /// </summary>
+        private bool IsRoleApproval(ActorHandler h, bool requireAllRoles)
+        {
+            if (h.MsgType != ExternalIngressGuard.ApprovalGrantedMsgType || h.AllowedSources.Count == 0) return false;
+            bool IsPureRole(string s) => _roles.Contains(s) && spec.Actors.All(a => a.Name != s) && spec.Agents.All(a => a.Name != s);
+            return requireAllRoles ? h.AllowedSources.All(IsPureRole) : h.AllowedSources.Any(IsPureRole);
+        }
+
+        private SVal ShapePayload(ActorDecl actor, ActorHandler h, SVal payload)
+        {
+            if (!IsRoleApproval(h, requireAllRoles: false)) return payload;
+            var keyName = actor.KeyBy?.Name ?? "task_id";
+            var shaped = payload.Fields!.ToDictionary(
+                kv => kv.Key,
+                kv => (kv.Key == keyName || kv.Key is "role" or "payload_hash") && kv.Value.Sort == SSort.Str
+                    ? kv.Value
+                    : SVal.Unsupported($"field '{h.MsgType}.{kv.Key}' is not set (or not a string) on runtime-materialized approvals"),
+                StringComparer.Ordinal);
+            return SVal.Record(shaped);
+        }
         public List<string> Notes { get; } = [];
         /// <summary>Actor name → assumption subjects (Domain.Name) its proofs used to constrain incoming payloads.</summary>
         public Dictionary<string, HashSet<string>> AppliedAssumptions { get; } = new(StringComparer.Ordinal);
@@ -418,7 +490,7 @@ public static class InductiveInvariantProver
             {
                 var h = actor.Handlers[i];
                 var guard = script.Fresh($"guard_h{i}", "Bool");
-                var payload = enc.FreshPayload(_messages.GetValueOrDefault(h.MsgType), $"h{i}.{h.ParamName}");
+                var payload = ShapePayload(actor, h, enc.FreshPayload(_messages.GetValueOrDefault(h.MsgType), $"h{i}.{h.ParamName}"));
                 foreach (var c in PayloadConstraints(actor, h, payload, key, enc))
                     script.Assert($"(=> {guard} {c})");
                 int hi = i;
@@ -429,7 +501,7 @@ public static class InductiveInvariantProver
                         script.Assert($"(=> {indicators[p.Name]} {enc.EncodeStatePredicate(p.Expr, p.QuantVar, ys)})");
                     return ys;
                 }
-                var run = enc.RunHandler(actor, h, pre, key, payload, guard, $"h{i}", YieldState);
+                var run = enc.RunHandler(actor, h, pre, key, payload, guard, $"h{i}", YieldState, _illTyped.ContainsKey(h.MsgType));
                 var he = new HandlerEnc { Index = i, Handler = h, Guard = guard, Payload = payload, Run = run };
                 foreach (var p in ok)
                 {
@@ -455,7 +527,7 @@ public static class InductiveInvariantProver
         {
             var fields = payload.Fields!;
             // Signed approvals are materialized by the runtime with role = approving role, key = actor key.
-            if (h.MsgType == ExternalIngressGuard.ApprovalGrantedMsgType && h.AllowedSources.Count > 0 && h.AllowedSources.All(_roles.Contains))
+            if (IsRoleApproval(h, requireAllRoles: true))
             {
                 if (fields.TryGetValue("role", out var role) && role.Sort == SSort.Str)
                     yield return Smt.Or(h.AllowedSources.Select(r => $"(= {role.Term} {enc.Script.Lit(r)})"));
@@ -763,6 +835,8 @@ public static class InductiveInvariantProver
                     case SSort.Record:
                         foreach (var (k, fv) in v.Fields!) Add($"{name}.{k}", fv);
                         break;
+                    case SSort.Unsupported:
+                        break;
                     case SSort.Set:
                         foreach (var u in lits) flat.Add((name, $"(select {v.Term} {script.Literals[u]})", true, u, false));
                         flat.Add((name, v.Card!, true, null, false));
@@ -846,11 +920,11 @@ public static class InductiveInvariantProver
                     {
                         var h = actor.Handlers[i];
                         var guard = script.Define($"g{t}_{i}", "Bool", $"(= {sel} {i})");
-                        var payload = enc.FreshPayload(_messages.GetValueOrDefault(h.MsgType), $"s{t}.h{i}.{h.ParamName}");
+                        var payload = ShapePayload(actor, h, enc.FreshPayload(_messages.GetValueOrDefault(h.MsgType), $"s{t}.h{i}.{h.ParamName}"));
                         foreach (var c in PayloadConstraints(actor, h, payload, key, enc))
                             script.Assert($"(=> {guard} {c})");
                         // Bug-finding: an atomic (non-interleaved) schedule is always a valid execution.
-                        var run = enc.RunHandler(actor, h with { IsReentrant = false }, prev, key, payload, guard, $"s{t}h{i}", null);
+                        var run = enc.RunHandler(actor, h with { IsReentrant = false }, prev, key, payload, guard, $"s{t}h{i}", null, _illTyped.ContainsKey(h.MsgType));
                         // Bug-finding only reports faithfully modelled executions.
                         script.Assert($"(=> {guard} (not {run.Untrusted}))");
                         runs.Add((new HandlerEnc { Index = i, Handler = h, Guard = guard, Payload = payload, Run = run }, guard));
@@ -1128,6 +1202,7 @@ public static class InductiveInvariantProver
             {
                 foreach (var site in h.Run.Emits.Where(e => e.MsgType == g.MsgType))
                 {
+                    if (site.IllTyped is not null) throw new EncodingUnsupportedException(site.IllTyped);
                     sites++;
                     var payload = SVal.Record(site.Payload);
                     var ok = enc.Encoder.EncodeMessagePredicate(g.Predicate, g.QuantifierVar, payload);

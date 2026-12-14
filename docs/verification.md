@@ -71,7 +71,15 @@ Numbers follow the runtime's types exactly: `Int` values are 32-bit integers (`i
 Trust assumptions, stated explicitly:
 
 - Message fields carry values of their declared types (`Int` fields hold 32-bit integers). Agent emits are coerced to the declared schema; the generic HTTP ingress does not yet reject, for example, `50.5` for an `Int` field.
-- Judge drivers return every declared question (values are unconstrained).
+- Judge drivers return every declared question (values are unconstrained), and tool/`extern fn` adapters return values of the declared return type.
+
+Some inputs are handled conservatively instead of trusted:
+
+- Actor `emit`s are type-checked against the message declaration. If any actor emits a message with a missing argument or a mismatched field type, its guarantees are `UNSUPPORTED` and every handler of that message is untrusted.
+- `Set<...>` message fields are delivered as JSON lists rather than sets, so proofs that read them are `UNSUPPORTED`.
+- `ApprovalGranted` from a role carries only the key field, `role` and `payload_hash`; other declared fields are `UNSUPPORTED`, and if an actor or agent shares a role's name, no approval constraints are assumed.
+- A whole-number `Float` may arrive as an `int`, so `-x` at `-2147483648` may yield either sign.
+- A predicate whose evaluation overflows does not hold.
 - `migrate` blocks are not checked against invariants.
 
 Everything else is an over-approximation of the runtime: turns that the runtime rolls back (failed `require`/`stash_until`/`ensures`, evaluation errors) leave the state unchanged and are pruned or replaced by unconstrained values. Proofs are as strong as the solver: every UNSAT is checked against a satisfiable encoding, and `AORG_SMT_LOG=<file>` records every SMT-LIB2 command so obligations can be re-checked with another solver.
