@@ -34,6 +34,8 @@ The form is enough. No local image build.
 | `OrgKind` | `aorg` | `orgir` loads a sealed bundle and sets `AORG_PROOF_POLICY=dev`, so a `dev_bfs` bundle is accepted. |
 | `ModelProvider` | `none` | `bedrock` writes `[bedrock]` bindings and attaches `bedrock:InvokeModel`. `aorg-server` registers the Bedrock driver. `foundry` writes `[foundry]` and injects `FOUNDRY_ENDPOINT` plus `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, and `AZURE_CLIENT_SECRET`. The same model id is written for every tier name the shipped examples use. |
 | `DesiredCount` | `1` | ECS task count. With `ClusterMode=none`, `GET /v1/state` is the replica that handled the request. |
+| `OrleansProvider` | `none` | `postgres` or `redis` runs the tasks as an Orleans silo mesh (`AORG_CLUSTER=orleans`). See [Orleans clustering](#orleans-clustering). |
+| `RedisNodeType` | `cache.t4g.micro` | ElastiCache node type when `OrleansProvider=redis`. |
 | `AllowedCidr` | required | IPv4 CIDR that may open the ALB (port 80) or the EC2 port 8080. There is no `0.0.0.0/0` default. |
 | `AlbIdleTimeout` | `3600` | ECS only. Keeps a quiet `/api/stream` open. The server also sends an SSE comment about every 15 seconds. |
 
@@ -87,7 +89,7 @@ aorg undeploy aws --region us-west-2
 
 `--target ec2` deploys the single-instance template from [Option B](#5-option-b-one-ec2-instance-and-docker-compose) instead of ECS. It takes the same org, model, and CIDR flags and rejects `--desired-count`.
 
-`--dry-run` prints the parameters and the change set, then deletes the change set. It does not upload a bundle or execute the change set. Secret parameters, including an empty `AzureClientSecret`, are printed as `***` on both the dry run and a real deploy. The value is never printed. While the stack is creating or deleting, the CLI prints new CloudFormation events and a `still <status>` line when a poll has nothing new. `--tag key=value` is repeatable. The default tag is `project=auto-org`, and a later `--tag project=...` replaces it. `--allowed-cidr` sets `AllowedCidr`. When it is omitted on create, the CLI uses the address from `https://checkip.amazonaws.com` with a `/32` prefix. That default is the egress of the machine running the CLI. Behind a proxy, a VPN, or NAT with rotating egress it often is not the address your browser uses, and the ALB then returns nothing useful. Pass `--allowed-cidr` with a prefix you control. On update, an omitted `--allowed-cidr` keeps the previous value. `POST /v1/ingress` is not covered by `admin_api_key`. A `.aorg` argument is verified with `aorg build` and uploaded to `s3://auto-org-deploy-<account>-<region>/<stack>/org-<sha256>.orgir.json`. A `.orgir.json` argument is uploaded the same way. The object key includes the content hash, so a changed bundle changes `OrgSourceUrl` and replaces the task. The CLI sets `ExampleOrg=url` so that upload is the org the task runs. On EC2, `cfn-hup` rewrites the org files and recreates only the `aorg-server` container, leaving Postgres data in place. With no path, the stack uses the sample URL. `--destroy` and `aorg undeploy aws` delete the stack and force-delete `<stack>/db`, `<stack>/admin-api-key`, `<stack>/cluster-secret`, and `<stack>/azure-client-secret`. Foundry values can be flags or `FOUNDRY_ENDPOINT`, `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, and `AZURE_CLIENT_SECRET`.
+`--dry-run` prints the parameters and the change set, then deletes the change set. It does not upload a bundle or execute the change set. Secret parameters, including an empty `AzureClientSecret`, are printed as `***` on both the dry run and a real deploy. The value is never printed. While the stack is creating or deleting, the CLI prints new CloudFormation events and a `still <status>` line when a poll has nothing new. `--tag key=value` is repeatable. The default tag is `project=auto-org`, and a later `--tag project=...` replaces it. `--allowed-cidr` sets `AllowedCidr`. When it is omitted on create, the CLI uses the address from `https://checkip.amazonaws.com` with a `/32` prefix. That default is the egress of the machine running the CLI. Behind a proxy, a VPN, or NAT with rotating egress it often is not the address your browser uses, and the ALB then returns nothing useful. Pass `--allowed-cidr` with a prefix you control. On update, an omitted `--allowed-cidr` keeps the previous value. `POST /v1/ingress` is not covered by `admin_api_key`. A `.aorg` argument is verified with `aorg build` and uploaded to `s3://auto-org-deploy-<account>-<region>/<stack>/org-<sha256>.orgir.json`. A `.orgir.json` argument is uploaded the same way. The object key includes the content hash, so a changed bundle changes `OrgSourceUrl` and replaces the task. The CLI sets `ExampleOrg=url` so that upload is the org the task runs. On EC2, `cfn-hup` rewrites the org files and recreates only the `aorg-server` container, leaving Postgres data in place. With no path, the stack uses the sample URL. `--destroy` and `aorg undeploy aws` delete the stack and force-delete `<stack>/db`, `<stack>/admin-api-key`, `<stack>/cluster-secret`, `<stack>/azure-client-secret`, `<stack>/orleans-conn`, and `<stack>/redis-auth`. Foundry values can be flags or `FOUNDRY_ENDPOINT`, `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, and `AZURE_CLIENT_SECRET`.
 
 ---
 
@@ -116,7 +118,7 @@ Internet ──► Application Load Balancer :80
 | Log Analytics | CloudWatch Logs (`/ecs/<stack>`, prefixes `aorg/` and `tool-sink/`) | awslogs driver on both services |
 | Managed Identity to Foundry | ECS task role to Bedrock | See [Models on Amazon Bedrock](#3-models-on-amazon-bedrock) |
 | AKS headless Service | Cloud Map private DNS | The tool sink registers as `tool-sink.<namespace>`. `ClusterMode=rendezvous` uses the `aorg` record; see [Other options](#8-other-options-and-platforms). |
-| Azure Table (Orleans) | PostgreSQL (RDS/Aurora) or Redis (ElastiCache/MemoryDB, with suitable durability) | Set `AORG_CLUSTER=orleans`, `ORLEANS_PROVIDER=postgres` or `redis`, and `ORLEANS_STORAGE_CONN`; see [Orleans setup](server.md#orleans-storage-providers) |
+| Azure Table (Orleans) | RDS PostgreSQL or ElastiCache for Redis | `OrleansProvider=postgres` or `redis`. See [Orleans clustering](#orleans-clustering) |
 
 Actors, the audit log, and multi-replica correctness use RDS. Fargate disk is ephemeral. Single-replica `json_dir` state on encrypted EFS is in [State on EFS](#state-on-efs). The other file backends are not covered by this guide.
 
@@ -248,9 +250,31 @@ ALB_URL="$ALB_URL" ADMIN_KEY="$ADMIN_KEY" CLUSTER=aorg-ecs \
   python3 infra/aws/ecs/verify_ecs.py
 ```
 
+### Orleans clustering
+
+`OrleansProvider=postgres` or `OrleansProvider=redis` runs the `aorg-server` tasks as one Orleans silo mesh. The task gets `AORG_CLUSTER=orleans`, `ORLEANS_PROVIDER`, and `ORLEANS_STORAGE_CONN`, and `ClusterMode` is ignored. Membership, actor state, and reminders live in the selected store, so `GET /v1/state/{actor}/{key}` returns the same record from every task, and a grain moves to a surviving task when its owner stops. `DesiredCount` can be any value from 1 to 20.
+
+| Provider | Store | Setup the stack does |
+| :--- | :--- | :--- |
+| `postgres` | The stack RDS database (`DbName`) | A non-essential `orleans-schema` container (`postgres:16-alpine` from `public.ecr.aws`) downloads the Orleans 10.4.2 ADO.NET scripts (`PostgreSQL-Main.sql`, `PostgreSQL-Clustering.sql`, `PostgreSQL-Persistence.sql`, `PostgreSQL-Reminders.sql`), checks their SHA-256 hashes, and applies them in one transaction under a Postgres advisory lock when `orleansquery` does not exist yet. `aorg-server` starts only after that container exits 0. Every task runs it, and tasks after the first find the schema in place |
+| `redis` | ElastiCache for Redis OSS 7.1, one node (`RedisNodeType`), private subnets | TLS in transit, encryption at rest, a generated AUTH token in `<stack>/redis-auth`, and a parameter group with `maxmemory-policy noeviction`. No schema step |
+
+The connection string carries a password, so the stack stores it in Secrets Manager as `<stack>/orleans-conn` and the task definition injects it. The task security group admits silo port 11111 and gateway port 30000 from itself. RDS port 5432, and Redis port 6379 when `OrleansProvider=redis`, are open from that same group. Tasks use this group for every `TaskNetwork` value. RDS and ElastiCache are in the private subnets, and the VPC routes the public subnets to those addresses, so `public`, `nat`, and `endpoints` can all reach the stores. `endpoints` has no internet route, which those stores do not need. The schema container does: it pulls a public Postgres image and downloads the scripts over HTTPS, so `OrleansProvider=postgres` needs `TaskNetwork=public` or `nat`. Each silo advertises its task ENI address, which `aorg-server` reads from `ECS_CONTAINER_METADATA_URI_V4` when `POD_IP` is unset. Orleans mode does not serve the embedded UI, so the task sets `AORG_UI=false`. Use `/healthz`, `GET /ring` (admin key, lists the active silo addresses), and `GET /v1/state/{actor}/{key}`.
+
+```bash
+aws cloudformation create-stack --stack-name auto-org --capabilities CAPABILITY_IAM \
+  --template-body file://infra/aws/ecs/aorg-ecs.yaml \
+  --parameters ParameterKey=OrleansProvider,ParameterValue=postgres \
+    ParameterKey=DesiredCount,ParameterValue=2 \
+    ParameterKey=AllowedCidr,ParameterValue=203.0.113.4/32
+curl -H "X-AutoOrg-Api-Key: $ADMIN_KEY" "$ALB_URL/ring"
+```
+
+ElastiCache does not keep data through a node replacement in this one-node layout. Use a replica with Multi-AZ, or Amazon MemoryDB, when Redis is the system of record. Changing `OrleansProvider` on an existing stack does not move state or reminders between stores. Orleans reminders fire no sooner than one minute after they are scheduled. A reminder that falls due while every task is stopped fires after the cluster starts again.
+
 ### Teardown
 
-`infra/aws/ecs/teardown.sh` deletes the stack. RDS goes with it and does not take a final snapshot. The script then force-deletes `<stack>/db`, `<stack>/admin-api-key`, `<stack>/cluster-secret`, and `<stack>/azure-client-secret`. CloudFormation only schedules a secret delete, and Secrets Manager keeps the name for 7 days, which blocks creating the same stack name again. The force-delete lets you create that name again.
+`infra/aws/ecs/teardown.sh` deletes the stack. RDS goes with it and does not take a final snapshot. The script then force-deletes `<stack>/db`, `<stack>/admin-api-key`, `<stack>/cluster-secret`, `<stack>/azure-client-secret`, `<stack>/orleans-conn`, and `<stack>/redis-auth`. CloudFormation only schedules a secret delete, and Secrets Manager keeps the name for 7 days, which blocks creating the same stack name again. The force-delete lets you create that name again.
 
 ECR repositories are not in the stack. Delete them with `aws ecr delete-repository --repository-name <name> --force` when you want them gone. Storage is about $0.10 per GB-month. Inactive task definitions can remain listed after the cluster itself is gone. They are not running tasks.
 
@@ -360,13 +384,13 @@ The EKS control plane is billed hourly (about $0.10 per hour at list price) on t
 
 - **Admin port.** `EnableAdminPort=true` sets `AORG_ADMIN_PORT=8081`. The ALB stays on 8080, and 8081 is only in the task security group. The default keeps state, the UI, and `/api/stream` on 8080 behind `admin_api_key`. An empty `AORG_ADMIN_PORT` means no admin port.
 - **Rendezvous.** `ClusterMode=rendezvous` sets `AORG_CLUSTER` and `CLUSTER_HEADLESS_HOST=aorg.<namespace>` (default `aorg.aorg.local`). Cloud Map multivalue records are created either way. When `POD_IP` is unset, the server advertises the ECS task address from task metadata. The layout this guide describes uses `AORG_CLUSTER=none`.
-- **HTTPS.** Pass `CertificateArn` (an ACM certificate in the stack's region) to add an HTTPS listener on port 443 with the `ELBSecurityPolicy-TLS13-1-2-2021-06` policy. Port 80 stays open. `AppUrl` then reports the `https://` address. Point a DNS name that matches the certificate at the ALB.
+- **HTTPS.** Pass `CertificateArn` (an ACM certificate in the stack's region) to add an HTTPS listener on port 443 with the `ELBSecurityPolicy-TLS13-1-2-2021-06` policy. An imported certificate works. Port 80 stays open. `AppUrl` then reports the `https://` address. Point a DNS name that matches the certificate at the ALB.
 - **ARM64 / Graviton.** `CpuArchitecture=ARM64` runs the Fargate tasks on Graviton. On EC2, set `Architecture=arm64` and a Graviton `InstanceType` such as `t4g.small`; the template then uses the Amazon Linux 2023 arm64 AMI and the arm64 Compose plugin.
 - **App Runner.** App Runner is closed to new AWS customers; creating a service in a new account fails. Use the ECS template.
 - **EKS.** See [EKS](#eks).
 - **GitHub OIDC deploy role.** See [CI](#10-ci).
 
-For Orleans clustering, `aorg-server` supports PostgreSQL or Redis for membership, actor state, and reminders without Azure Tables. See [Orleans storage providers](server.md#orleans-storage-providers) for configuration and PostgreSQL schema setup. The AWS templates in this guide default to `AORG_CLUSTER=none`; selecting Orleans also requires configuring silo networking.
+For Orleans clustering with PostgreSQL or Redis on ECS, see [Orleans clustering](#orleans-clustering). Provider settings and manual PostgreSQL schema setup are in [Orleans storage providers](server.md#orleans-storage-providers). The EC2 template runs one instance, so it stays on `AORG_CLUSTER=none`: a silo mesh needs more than one host, and the local Postgres container already holds actor state.
 
 ---
 
