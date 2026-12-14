@@ -8,8 +8,6 @@ public static class AwsDeploy
 {
     public const string DefaultImage = "ghcr.io/danielgerlag/aorg-server:latest";
     public const string DefaultStack = "auto-org";
-    public const string DefaultSampleUrl =
-        "https://raw.githubusercontent.com/danielgerlag/auto-org/main/examples/learning-curve/01-hello-actor.aorg";
     public const string PublishedEcsTemplateUrl =
         "https://auto-org-templates.s3.us-west-2.amazonaws.com/aws/ecs/latest/aorg-ecs.yaml";
     public const string PublishedEc2TemplateUrl =
@@ -51,10 +49,10 @@ public static class AwsDeploy
           --dry-run                      Print parameters and the change set. Does not execute it or upload the bundle
           --destroy                      Delete the stack
 
-        A .aorg path is verified and uploaded as a .orgir.json bundle. With no path, the stack runs the
-        sample Level 01 expense checker. admin_api_key does not authenticate POST /v1/ingress, so the
-        template requires AllowedCidr and does not default it to 0.0.0.0/0. Credentials are the AWS SDK
-        default chain, not the aws CLI.
+        A .aorg path is verified and uploaded as a .orgir.json bundle (appliance mode). With no path,
+        the stack runs the multi-org control plane (api mode). admin_api_key does not authenticate
+        POST /v1/ingress, so the template requires AllowedCidr and does not default it to 0.0.0.0/0.
+        Credentials are the AWS SDK default chain, not the aws CLI.
         """;
 
     public static IReadOnlyList<string> SecretIds(string stack) =>
@@ -413,7 +411,6 @@ public static class AwsDeployPlanner
         "ImageUri",
         "OrgSource",
         "OrgSourceUrl",
-        "OrgKind",
         "OrgBucketName",
         "ModelProvider",
         "ModelId",
@@ -422,8 +419,7 @@ public static class AwsDeployPlanner
         "AzureClientId",
         "AzureClientSecret",
         "DesiredCount",
-        "AllowedCidr",
-        "ExampleOrg"
+        "AllowedCidr"
     ];
 
     public static AwsDeployPlan Build(
@@ -445,10 +441,8 @@ public static class AwsDeployPlanner
         {
             ["ImageUri"] = options.Image ?? AwsDeploy.DefaultImage,
             ["OrgSource"] = "url",
-            ["OrgSourceUrl"] = orgUrl ?? AwsDeploy.DefaultSampleUrl,
-            ["OrgKind"] = orgUrl is null ? "aorg" : "orgir",
+            ["OrgSourceUrl"] = orgUrl ?? "",
             ["OrgBucketName"] = orgBucket ?? "",
-            ["ExampleOrg"] = "url",
             ["ModelProvider"] = options.ModelProvider,
             ["ModelId"] = options.ModelId ?? "",
             ["FoundryEndpoint"] = options.FoundryEndpoint ?? "",
@@ -456,6 +450,14 @@ public static class AwsDeployPlanner
             ["AzureClientId"] = options.AzureClientId ?? "",
             ["AzureClientSecret"] = options.AzureClientSecret ?? ""
         };
+        if (names.Contains("OrgKind", StringComparer.Ordinal))
+            values["OrgKind"] = orgUrl is not null && orgUrl.Split('?')[0].EndsWith(".orgir.json", StringComparison.OrdinalIgnoreCase) ? "orgir" : "aorg";
+        if (names.Contains("ProofPolicy", StringComparer.Ordinal)
+            && options.OrgPath is not null
+            && options.OrgPath.EndsWith(".aorg", StringComparison.OrdinalIgnoreCase))
+        {
+            values["ProofPolicy"] = "dev";
+        }
         if (options.DesiredCount is int count)
             values["DesiredCount"] = count.ToString(CultureInfo.InvariantCulture);
         if (!string.IsNullOrWhiteSpace(options.AllowedCidr))

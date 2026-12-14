@@ -8,13 +8,13 @@ Metadata:
           default: Application
         Parameters:
           - ImageUri
-          - ServerMode
           - StateStore
           - BootstrapImageUri
           - OrgSource
           - OrgSourceUrl
-          - ExampleOrg
           - OrgKind
+          - ProofPolicy
+          - MockTools
           - OrgBucketName
           - ModelProvider
           - ModelId
@@ -112,11 +112,6 @@ Parameters:
     Default: public
     AllowedValues: [public, nat, endpoints]
     Description: public, nat, or endpoints. endpoints has no internet path and needs ECR images plus an s3:// org URL.
-  ServerMode:
-    Type: String
-    Default: appliance
-    AllowedValues: [appliance, api]
-    Description: appliance runs one org. api runs the multi-org control plane.
   StateStore:
     Type: String
     Default: postgres
@@ -178,21 +173,26 @@ Parameters:
     Type: String
     Default: url
     AllowedValues: [url, image]
-    Description: url downloads OrgSourceUrl before start. image uses SpecPath and BindingsPath baked into ImageUri.
+    Description: url runs api mode when OrgSourceUrl is empty, or downloads OrgSourceUrl in appliance mode. image uses SpecPath and BindingsPath baked into ImageUri.
   OrgSourceUrl:
     Type: String
-    Default: https://raw.githubusercontent.com/danielgerlag/auto-org/main/examples/learning-curve/01-hello-actor.aorg
-    Description: HTTPS or s3:// URL of a .aorg or .orgir.json file. For s3://, set OrgBucketName.
-  ExampleOrg:
-    Type: String
-    Default: level01
-    AllowedValues: [level01, level03, url]
-    Description: level01 needs no model. level03 calls a model. url uses OrgSourceUrl. The CLI passes url.
+    Default: ''
+    Description: Optional HTTPS or s3:// URL of a .aorg spec or sealed .orgir.json bundle. Leave empty to run the multi-org control plane (api mode). For s3://, set OrgBucketName.
   OrgKind:
     Type: String
     Default: aorg
     AllowedValues: [aorg, orgir]
-    Description: aorg compiles source on boot. orgir loads a sealed bundle and sets AORG_PROOF_POLICY=dev (ExampleOrg=url only).
+    Description: Used only when OrgSourceUrl is set. aorg compiles source on boot; orgir loads a sealed .orgir.json bundle.
+  ProofPolicy:
+    Type: String
+    Default: ''
+    AllowedValues: ['', dev, strict_formal]
+    Description: Optional AORG_PROOF_POLICY override. Empty uses server defaults (strict_formal for bundles; dev for .aorg specs and api mode).
+  MockTools:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['false', 'true']
+    Description: Set true to enable AORG_MOCK_TOOLS for testing specs that declare tools without live bindings.
   OrgBucketName:
     Type: String
     Default: ''
@@ -281,7 +281,6 @@ Conditions:
   UseNat: !Equals [!Ref TaskNetwork, nat]
   UseEndpoints: !Equals [!Ref TaskNetwork, endpoints]
   PrivateTasks: !Or [!Condition UseNat, !Condition UseEndpoints]
-  ApiMode: !Equals [!Ref ServerMode, api]
   UseEfs: !Equals [!Ref StateStore, efs]
   HasSink: !Not [!Equals [!Ref ToolSinkImageUri, '']]
   UseBedrock: !Or
@@ -291,9 +290,12 @@ Conditions:
   ProtectDb: !Equals [!Ref DbDeletionProtection, 'true']
   UseImageOrg: !Equals [!Ref OrgSource, image]
   UseLaunchOrg: !Not [!Condition UseImageOrg]
+  ApiMode: !And
+    - !Condition UseLaunchOrg
+    - !Equals [!Ref OrgSourceUrl, '']
   UseBundle: !And
     - !Condition UseLaunchOrg
-    - !Equals [!Ref ExampleOrg, url]
+    - !Not [!Condition ApiMode]
     - !Equals [!Ref OrgKind, orgir]
   HasOrgBucket: !Not [!Equals [!Ref OrgBucketName, '']]
   NeedTaskRole: !Or
@@ -1210,34 +1212,18 @@ Resources:
                 set -eu
                 # ${AWS::StackName}
                 mkdir -p /config
-                case "$EXAMPLE_ORG" in
-                  level03)
-                    ORG_SOURCE_URL="https://raw.githubusercontent.com/danielgerlag/auto-org/main/examples/learning-curve/03-add-an-agent.aorg"
-                    dest=/config/org.aorg
-                    ;;
-                  url)
-                    if [ "$ORG_KIND" = "orgir" ]; then
-                      dest=/config/org.orgir.json
-                    else
-                      dest=/config/org.aorg
-                    fi
-                    ;;
-                  *)
-                    ORG_SOURCE_URL="https://raw.githubusercontent.com/danielgerlag/auto-org/main/examples/learning-curve/01-hello-actor.aorg"
-                    dest=/config/org.aorg
-                    ;;
-                esac
-                if [ -z "$ORG_SOURCE_URL" ]; then
-                  echo "OrgSourceUrl is empty." >&2
-                  exit 1
+                if [ "$ORG_KIND" = "orgir" ]; then
+                  dest=/config/org.orgir.json
+                else
+                  dest=/config/org.aorg
                 fi
+                if [ -z "$ORG_SOURCE_URL" ]; then
+                  echo "api mode: no org to fetch."
+                else
                 if ! command -v curl >/dev/null 2>&1; then
                   echo "BootstrapImageUri needs curl." >&2
                   exit 1
                 fi
-                if [ "$SERVER_MODE" = "api" ]; then
-                  echo "ServerMode=api: no org to fetch."
-                else
                 case "$ORG_SOURCE_URL" in
                   s3://*)
                     if [ -z "${!AWS_CONTAINER_CREDENTIALS_RELATIVE_URI:-}" ]; then
@@ -1302,10 +1288,6 @@ Resources:
           Environment:
             - Name: ORG_SOURCE_URL
               Value: !Ref OrgSourceUrl
-            - Name: EXAMPLE_ORG
-              Value: !Ref ExampleOrg
-            - Name: SERVER_MODE
-              Value: !Ref ServerMode
             - Name: STATE_STORE
               Value: !Ref StateStore
             - Name: ORG_KIND
@@ -1382,7 +1364,7 @@ Resources:
             - Name: AORG_HOST
               Value: 0.0.0.0
             - Name: AORG_MODE
-              Value: !Ref ServerMode
+              Value: !If [ApiMode, api, appliance]
             - Name: AORG_SPEC
               Value: !If [ApiMode, '', !If [UseBundle, '', '/config/org.aorg']]
             - Name: AORG_BUNDLE
@@ -1390,9 +1372,9 @@ Resources:
             - Name: AORG_BINDINGS
               Value: /config/aorg.toml
             - Name: AORG_PROOF_POLICY
-              Value: !If [UseBundle, dev, '']
+              Value: !Ref ProofPolicy
             - Name: AORG_MOCK_TOOLS
-              Value: 'true'
+              Value: !Ref MockTools
             - Name: AORG_CLUSTER
               Value: !If [UseOrleans, orleans, !Ref ClusterMode]
             - !If

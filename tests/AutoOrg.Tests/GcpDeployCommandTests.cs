@@ -132,7 +132,7 @@ public class GcpDeployCommandTests
             ["project_id"] = "p1",
             ["allowed_cidr"] = "198.51.100.0/24",
             ["platform"] = "compute",
-            ["orleans_provider"] = "postgres",
+            ["orleans_provider"] = "none",
             ["instance_count"] = 2,
             ["org_file"] = "/old/org.orgir.json",
             ["project_label"] = "orders",
@@ -143,7 +143,7 @@ public class GcpDeployCommandTests
 
         Assert.Equal("198.51.100.0/24", (string?)vars["allowed_cidr"]);
         Assert.Equal("compute", (string?)vars["platform"]);
-        Assert.Equal("postgres", (string?)vars["orleans_provider"]);
+        Assert.Equal("none", (string?)vars["orleans_provider"]);
         Assert.Equal(3, (int)vars["instance_count"]!);
         Assert.Equal("", (string?)vars["org_file"]);
         Assert.Equal("orders", (string?)vars["project_label"]);
@@ -202,6 +202,7 @@ public class GcpDeployCommandTests
         Assert.Contains("secret_versions", files["compute.tf"]);
         Assert.Contains("azure_client_secret[*].name", files["compute.tf"]);
         Assert.Contains("!local.api_mode || !local.use_orleans", files["main.tf"]);
+        Assert.DoesNotContain("01-hello-actor.aorg", files["variables.tf"]);
 
         var declared = System.Text.RegularExpressions.Regex.Matches(files["variables.tf"], "variable \"([a-z_0-9]+)\"")
             .Select(m => m.Groups[1].Value)

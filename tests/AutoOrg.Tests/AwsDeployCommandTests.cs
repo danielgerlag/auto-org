@@ -15,6 +15,8 @@ public class AwsDeployCommandTests
             Type: String
           OrgKind:
             Type: String
+          ProofPolicy:
+            Type: String
           OrgBucketName:
             Type: String
           ModelProvider:
@@ -28,8 +30,6 @@ public class AwsDeployCommandTests
           AzureClientId:
             Type: String
           AzureClientSecret:
-            Type: String
-          ExampleOrg:
             Type: String
           AllowedCidr:
             Type: String
@@ -154,11 +154,11 @@ public class AwsDeployCommandTests
         Assert.Contains("DbInstanceClass=(previous value)", text);
         Assert.Equal("***", AwsDeployPlanner.Redact("AzureClientSecret", ""));
         Assert.Equal("***", AwsDeployPlanner.Redact("AzureClientSecret", null));
-        Assert.Equal("url", plan.Parameters.Single(parameter => parameter.Key == "ExampleOrg").Value);
+        Assert.DoesNotContain(plan.Parameters, parameter => parameter.Key == "ExampleOrg");
     }
 
     [Fact]
-    public void Planner_SampleOrg_UsesThePublicSpecUrl()
+    public void Planner_NoOrgPath_DefaultsToApiMode()
     {
         var plan = AwsDeployPlanner.Build(
             SampleOptions(),
@@ -171,7 +171,7 @@ public class AwsDeployCommandTests
             templateUrl: null,
             templateBody: TinyTemplate);
 
-        Assert.Equal(AwsDeploy.DefaultSampleUrl, plan.Parameters.Single(parameter => parameter.Key == "OrgSourceUrl").Value);
+        Assert.Equal("", plan.Parameters.Single(parameter => parameter.Key == "OrgSourceUrl").Value);
         Assert.Equal("aorg", plan.Parameters.Single(parameter => parameter.Key == "OrgKind").Value);
         Assert.Equal(AwsDeploy.DefaultImage, plan.Parameters.Single(parameter => parameter.Key == "ImageUri").Value);
         Assert.Equal("203.0.113.4/32", plan.Parameters.Single(parameter => parameter.Key == "AllowedCidr").Value);
@@ -268,10 +268,15 @@ public class AwsDeployCommandTests
         Assert.Contains("X86_64", embedded);
         Assert.DoesNotContain("AWS::RDS::DBProxy", embedded);
         Assert.Contains("AppUrl:", embedded);
-        Assert.Equal(
-            "https://raw.githubusercontent.com/danielgerlag/auto-org/main/examples/learning-curve/01-hello-actor.aorg",
-            AwsDeploy.DefaultSampleUrl);
-        Assert.Contains(AwsDeploy.DefaultSampleUrl, embedded);
+        Assert.DoesNotContain("ExampleOrg:", embedded);
+        Assert.DoesNotContain("01-hello-actor.aorg", embedded);
+        Assert.DoesNotContain("03-add-an-agent.aorg", embedded);
+
+        var ec2 = AwsDeploy.ReadEmbeddedTemplate("ec2");
+        Assert.DoesNotContain("ExampleOrg:", ec2);
+        Assert.DoesNotContain("OrgKind:", ec2);
+        Assert.DoesNotContain("01-hello-actor.aorg", ec2);
+        Assert.DoesNotContain("03-add-an-agent.aorg", ec2);
     }
 
     [Fact]

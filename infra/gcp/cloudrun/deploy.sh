@@ -5,7 +5,7 @@
 # single writer. For Cloud SQL, private networking, a load balancer, or several instances, use
 # infra/gcp/terraform or "aorg deploy gcp".
 #
-#   PROJECT=my-project infra/gcp/cloudrun/deploy.sh [org.aorg|bundle.orgir.json]
+#   PROJECT=my-project infra/gcp/cloudrun/deploy.sh <org.aorg|bundle.orgir.json>
 #
 # PROJECT   Project id. Default: the gcloud core/project setting.
 # REGION    Default us-central1.
@@ -16,7 +16,6 @@
 #           gcloud run services proxy. 1 lets any client call the run.app URL.
 # LABEL     Value of the project label on the resources. Default auto-org.
 #
-# With no org argument the service runs the Level 01 expense checker.
 # Creates billable resources. infra/gcp/cloudrun/teardown.sh deletes them.
 set -euo pipefail
 
@@ -27,7 +26,11 @@ IMAGE="${IMAGE:-ghcr.io/danielgerlag/aorg-server:latest}"
 PUBLIC="${PUBLIC:-0}"
 LABEL="${LABEL:-auto-org}"
 ORG="${1:-}"
-SAMPLE_URL="https://raw.githubusercontent.com/danielgerlag/auto-org/main/examples/learning-curve/01-hello-actor.aorg"
+
+if [[ -z "$ORG" ]]; then
+  echo "Usage: PROJECT=<id> $0 <org.aorg|bundle.orgir.json>" >&2
+  exit 1
+fi
 
 if [[ -z "$PROJECT" ]]; then
   echo "Set PROJECT or run: gcloud config set project <id>" >&2
@@ -89,10 +92,7 @@ done
 g storage buckets add-iam-policy-binding "gs://$config_bucket" --member "serviceAccount:$sa" --role roles/storage.objectViewer >/dev/null
 g storage buckets add-iam-policy-binding "gs://$state_bucket" --member "serviceAccount:$sa" --role roles/storage.objectAdmin >/dev/null
 
-if [[ -z "$ORG" ]]; then
-  curl -fsSL "$SAMPLE_URL" -o "$work/org.aorg"
-  org_file="org.aorg"
-elif [[ "$ORG" == *.orgir.json ]]; then
+if [[ "$ORG" == *.orgir.json ]]; then
   cp "$ORG" "$work/org.orgir.json"
   org_file="org.orgir.json"
 elif [[ "$ORG" == *.aorg ]]; then

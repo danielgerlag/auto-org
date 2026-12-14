@@ -32,7 +32,7 @@ public static class GcpDeploy
           --image <uri>                  aorg-server image (default ghcr.io/danielgerlag/aorg-server:latest)
           --instance-count <n>           Cloud Run minimum instances, or the VM count
           --orleans-provider <name>      none, postgres, or redis. postgres and redis need --platform compute
-          --server-mode <name>           appliance (default) or api
+          --server-mode <name>           api (default when no spec/bundle) or appliance
           --model-provider <name>        none or foundry (default none)
           --model-id <id>                Foundry deployment
           --foundry-endpoint <url>       Foundry endpoint. Else FOUNDRY_ENDPOINT
@@ -51,11 +51,11 @@ public static class GcpDeploy
           --dry-run                      Run terraform plan. Nothing is created except the state bucket
           --destroy                      Destroy the stack
 
-        A .aorg path is verified with aorg build and deployed as a .orgir.json bundle. With no path, the
-        stack runs the sample Level 01 expense checker. Variables from the last deploy are saved next to
-        the state and reused, so an update only needs the flags that change. admin_api_key does not
-        authenticate POST /v1/ingress, so the stack requires allowed_cidr and does not default it to
-        0.0.0.0/0. Credentials are the application default credentials that Terraform also uses.
+        A .aorg path is verified with aorg build and deployed as a .orgir.json bundle (appliance mode).
+        With no path, the stack runs the multi-org control plane (api mode). Variables from the last deploy
+        are saved next to the state and reused, so an update only needs the flags that change. admin_api_key
+        does not authenticate POST /v1/ingress, so the stack requires allowed_cidr and does not default it
+        to 0.0.0.0/0. Credentials are the application default credentials that Terraform also uses.
         """;
 
     internal const string OrleansApiMessage = "--server-mode api does not support an Orleans provider. Use --orleans-provider none; the control plane scales across instances through PostgreSQL.";
@@ -345,6 +345,8 @@ public static class GcpDeployPlanner
         if (options.InstanceCount is int count)
             vars["instance_count"] = count;
         vars["org_file"] = orgFile ?? "";
+        if (options.OrgPath is not null && options.OrgPath.EndsWith(".aorg", StringComparison.OrdinalIgnoreCase))
+            vars["proof_policy"] = "dev";
 
         if (previous is null || options.LabelsSet)
         {
@@ -365,7 +367,9 @@ public static class GcpDeployPlanner
         if (!string.Equals((string?)vars["project_id"], project, StringComparison.Ordinal))
             throw new InvalidOperationException("project_id cannot be changed with --var.");
         var orleans = (string?)vars["orleans_provider"] ?? "none";
-        var mode = (string?)vars["server_mode"] ?? "appliance";
+        var explicitMode = (string?)vars["server_mode"];
+        var hasOrg = !string.IsNullOrWhiteSpace((string?)vars["org_file"]) || !string.IsNullOrWhiteSpace((string?)vars["org_url"]);
+        var mode = !string.IsNullOrWhiteSpace(explicitMode) ? explicitMode : (hasOrg ? "appliance" : "api");
         if (mode == "api" && orleans is "postgres" or "redis")
             throw new InvalidOperationException(GcpDeploy.OrleansApiMessage.Replace("--server-mode", "server_mode").Replace("--orleans-provider", "orleans_provider"));
         return vars;
