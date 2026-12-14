@@ -252,6 +252,9 @@ protocol = "chat_completions"
 
 ### Use the GitHub Copilot SDK (`provider = "copilot_sdk"`)
 
+To use Copilot models with MAF's agent loop, see [GitHub Copilot models](/copilot).
+The settings below select the Copilot SDK's agent loop instead.
+
 `AutoOrg.Runtime.Foundry` includes `Microsoft.Agents.AI.GitHub.Copilot` support, so any `.aorg` agent tier can run on the GitHub Copilot SDK without changing `.aorg` or C# code:
 
 ```toml
@@ -292,6 +295,18 @@ mode = "calibrated_logprobs"
 # [judges.decision_tiers."fast-judge"]
 # provider = "bedrock"
 # deployment = "us.amazon.nova-lite-v1:0"
+# mode = "constrained_token"
+
+# Google Vertex AI alternative (Gemini, Application Default Credentials, no API key). See /vertex.
+# [vertex]
+# project = "my-gcp-project"
+# location = "global"
+# [models.tiers."support-llm"]
+# provider = "vertex"
+# deployment = "gemini-3.5-flash"
+# [judges.decision_tiers."fast-judge"]
+# provider = "vertex"
+# deployment = "gemini-3.5-flash-lite"
 # mode = "constrained_token"
 
 # Validated at boot against proven .aorg tunable(default, min..max) intervals!

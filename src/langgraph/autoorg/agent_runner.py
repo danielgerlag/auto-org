@@ -1,6 +1,6 @@
 """Provider-neutral LangGraph agent loop.
 
-Foundry and Bedrock are peers. This module routes a tier to the matching driver and owns
+Foundry, Bedrock, OpenRouter, and Vertex AI are peers. This module routes a tier to the matching driver and owns
 thread compaction. It does not live in either driver.
 """
 from __future__ import annotations
@@ -24,6 +24,7 @@ from autoorg_core.kernel import OrgContractViolationError, eval_decision
 from autoorg_core.memory_backends import ScopedMemoryBroker
 from autoorg_core.thread_store import ThreadStore
 from .bedrock_drivers import BedrockConverseClient, BedrockConverseError, BedrockSettings, run_converse_turn
+from .vertex_drivers import VertexError, VertexGenerateClient, run_vertex_turn
 
 class _AgentTurnState(TypedDict):
     messages: list[dict[str, Any]]
@@ -116,6 +117,10 @@ class LangGraphAgentRunner:
         bedrock_settings: BedrockSettings | None = None,
         openrouter: OpenAI | None = None,
         openrouter_settings: Any = None,
+        vertex: VertexGenerateClient | None = None,
+        vertex_settings: Any = None,
+        github_copilot: OpenAI | None = None,
+        github_copilot_settings: Any = None,
     ):
         self._bundle = bundle
         self._ir = bundle["ir"]
@@ -133,6 +138,10 @@ class LangGraphAgentRunner:
         self._bedrock_settings = bedrock_settings
         self._openrouter = openrouter
         self._openrouter_settings = openrouter_settings
+        self._vertex = vertex
+        self._vertex_settings = vertex_settings
+        self._github_copilot = github_copilot
+        self._github_copilot_settings = github_copilot_settings
         self._bindings = bindings or {}
         self._custom_compactor = custom_compactor
         self._budgets = budgets
@@ -412,8 +421,9 @@ class LangGraphAgentRunner:
         agent_name = agent_ir["name"]
         tier_cfg = self._model_tiers[agent_ir["modelTier"]]
         deployment = tier_cfg["deployment"]
-        provider_kind = str(tier_cfg.get("provider") or "foundry").lower()
-        protocol = str(tier_cfg.get("protocol") or ("converse" if provider_kind == "bedrock" else "chat_completions")).lower()
+        provider_kind = str(tier_cfg.get("provider") or "foundry").strip().lower()
+        default_protocol = {"bedrock": "converse", "vertex": "generate_content"}.get(provider_kind, "chat_completions")
+        protocol = str(tier_cfg.get("protocol") or default_protocol).strip().lower()
         if provider_kind == "bedrock" and protocol != "converse":
             raise ValueError(
                 f"Agent '{agent_ir['name']}' uses provider 'bedrock', which only supports protocol 'converse' (got '{protocol}')."
@@ -432,7 +442,22 @@ class LangGraphAgentRunner:
                 f"Agent '{agent_ir['name']}' uses provider 'openrouter' but no API key is configured. "
                 "Set [openrouter].api_key or OPENROUTER_API_KEY."
             )
+        if provider_kind == "vertex" and protocol != "generate_content":
+            raise ValueError(
+                f"Agent '{agent_ir['name']}' uses provider 'vertex', which only supports protocol 'generate_content' (got '{protocol}')."
+            )
+        if provider_kind == "vertex" and self._vertex is None:
+            raise RuntimeError(
+                f"Agent '{agent_ir['name']}' uses provider 'vertex' but no Vertex AI client is configured. "
+                "Set [vertex].project or GOOGLE_CLOUD_PROJECT."
+            )
         active_openai_client = self._openrouter if provider_kind == "openrouter" else self._client
+        if provider_kind == "github_copilot":
+            if self._github_copilot is None:
+                raise RuntimeError("GitHub Copilot model provider has no configured client.")
+            if protocol not in ("chat_completions", "responses"):
+                raise ValueError(f"Unsupported GitHub Copilot protocol '{protocol}'.")
+            active_openai_client = self._github_copilot
         max_turns = int(agent_ir["maxTurns"])
         max_tokens = int(agent_ir.get("maxTokens") or 250_000)
 
@@ -650,6 +675,47 @@ class LangGraphAgentRunner:
             if st["tokens_used"] >= max_tokens:
                 return {"escalated": True, "escalation_reason": f"exceeded hard token budget={max_tokens} (used={st['tokens_used']})", "pending_tool_calls": []}
 
+            if protocol == "generate_content":
+                assert self._vertex is not None
+                try:
+                    vturn = run_vertex_turn(
+                        self._vertex,
+                        model_id=deployment,
+                        instructions=instructions,
+                        messages=st["messages"],
+                        tool_schemas=tool_schemas,
+                        max_tokens=min(8192, max(1, max_tokens - st["tokens_used"])),
+                    )
+                except VertexError as exc:
+                    if not exc.content_filtered:
+                        raise
+                    return {
+                        "escalated": True,
+                        "escalation_reason": f"vertex content filter: {exc.code}",
+                        "pending_tool_calls": [],
+                        "turns_used": st["turns_used"] + 1,
+                    }
+                new_tokens = st["tokens_used"] + _record_llm_usage(vturn.usage_response)
+                if vturn.blocked or new_tokens > max_tokens:
+                    reason = (
+                        f"vertex {vturn.finish_reason.lower()}"
+                        if vturn.blocked
+                        else f"exceeded hard token budget={max_tokens} (used={new_tokens})"
+                    )
+                    return {
+                        "tokens_used": new_tokens,
+                        "turns_used": st["turns_used"] + 1,
+                        "escalated": True,
+                        "escalation_reason": reason,
+                        "pending_tool_calls": [],
+                    }
+                return {
+                    "messages": st["messages"] + [vturn.assistant_message],
+                    "turns_used": st["turns_used"] + 1,
+                    "tokens_used": new_tokens,
+                    "pending_tool_calls": vturn.tool_calls,
+                }
+
             if protocol == "converse":
                 assert self._bedrock is not None
                 try:
@@ -693,11 +759,17 @@ class LangGraphAgentRunner:
 
             if protocol == "responses":
                 resp_tools = [{"type": "function", "name": t["name"], "description": t["description"], "parameters": t["parameters"]} for t in tool_schemas]
-                resp = self._client.responses.create(
+                response_options: dict[str, Any] = {}
+                if provider_kind == "github_copilot":
+                    response_options.update(store=False, include=["reasoning.encrypted_content"])
+                    if tier_cfg.get("reasoning_effort"):
+                        response_options["reasoning"] = {"effort": tier_cfg["reasoning_effort"]}
+                resp = active_openai_client.responses.create(
                     model=deployment,
                     instructions=instructions,
                     input=st["messages"],
                     tools=resp_tools if resp_tools else None,
+                    **response_options,
                 )
                 new_tokens = st["tokens_used"] + _record_llm_usage(resp)
                 if new_tokens > max_tokens:
@@ -710,6 +782,8 @@ class LangGraphAgentRunner:
                     if itype == "function_call":
                         calls.append({"id": item.call_id, "name": item.name, "arguments": item.arguments})
                         new_msgs.append({"type": "function_call", "call_id": item.call_id, "name": item.name, "arguments": item.arguments})
+                    elif itype == "reasoning" and provider_kind == "github_copilot":
+                        new_msgs.append(item.model_dump(exclude_none=True))
                     elif itype == "message":
                         for c in getattr(item, "content", []):
                             if getattr(c, "text", None):
@@ -724,6 +798,8 @@ class LangGraphAgentRunner:
             kwargs: dict[str, Any] = {"model": deployment, "messages": req_msgs}
             if chat_tools:
                 kwargs["tools"] = chat_tools
+            if provider_kind == "github_copilot" and tier_cfg.get("reasoning_effort"):
+                kwargs["reasoning_effort"] = tier_cfg["reasoning_effort"]
             resp = active_openai_client.chat.completions.create(**kwargs)
             new_tokens = st["tokens_used"] + _record_llm_usage(resp)
             if new_tokens > max_tokens:
@@ -816,11 +892,42 @@ class LangGraphAgentRunner:
                     return turn.text
 
                 return _summarize_bedrock
+            if sum_provider == "vertex":
+                if self._vertex is None:
+                    return None
+
+                def _summarize_vertex(transcript: str, msg_count: int) -> str:
+                    turn = run_vertex_turn(
+                        self._vertex,
+                        model_id=str(sum_dep),
+                        instructions=(
+                            "You are a precise conversation compactor. Summarize earlier messages concisely, "
+                            "preserving goals, decisions, verified hashes/IDs, tool outcomes, and open tasks."
+                        ),
+                        messages=[{"role": "user", "content": f"Summarize these {msg_count} earlier messages:\n\n{transcript}"}],
+                        tool_schemas=[],
+                        max_tokens=2048,
+                        temperature=0,
+                    )
+                    return turn.text
+
+                return _summarize_vertex
             sum_client = self._openrouter if sum_provider == "openrouter" else self._client
+            if sum_provider == "github_copilot":
+                sum_client = self._github_copilot
             if sum_client is None:
                 return None
 
             def _summarize(transcript: str, msg_count: int) -> str:
+                if sum_provider == "github_copilot" and str(effective.get("protocol") or "").strip().lower() == "responses":
+                    r = sum_client.responses.create(
+                        model=sum_dep,
+                        instructions="Summarize earlier messages, preserving goals, decisions, tool outcomes, and open tasks.",
+                        input=f"Summarize these {msg_count} earlier messages:\n\n{transcript}",
+                        store=False,
+                        include=["reasoning.encrypted_content"],
+                    )
+                    return r.output_text
                 r = sum_client.chat.completions.create(
                     model=sum_dep,
                     messages=[
@@ -865,6 +972,8 @@ class LangGraphAgentRunner:
                     foundry_endpoint=self._foundry_endpoint,
                     bedrock_settings=self._bedrock_settings,
                     openrouter_settings=self._openrouter_settings,
+                    vertex_settings=self._vertex_settings,
+                    github_copilot_settings=self._github_copilot_settings,
                     instructions=instructions,
                     prior_history=list(loaded_prior or []),
                     user_prompt=user_prompt,

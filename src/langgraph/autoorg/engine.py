@@ -71,6 +71,16 @@ from .openrouter_drivers import (
     resolve_openrouter_settings,
     validate_openrouter_bindings,
 )
+from .vertex_drivers import (
+    VertexGenerateClient,
+    VertexJudgeDriver,
+    bindings_need_vertex_client,
+    bindings_use_vertex,
+    create_vertex_client,
+    require_vertex_project,
+    resolve_vertex_settings,
+    validate_vertex_bindings,
+)
 
 
 _CORRELATION_METADATA_KEY = "autoorg_correlation_id"
@@ -79,6 +89,15 @@ _log = logging.getLogger(__name__)
 
 class ApprovalGateNotFoundError(LookupError):
     """No parked `interrupt()` approval gate matches the requested correlation/decision."""
+
+
+def _has_embedding_memory(bindings: dict[str, Any] | None) -> bool:
+    """True when a memory store embeds text with a model deployment."""
+    memories = (bindings or {}).get("memories") or {}
+    return any(
+        isinstance(m, dict) and str(m.get("backend") or "").strip().lower() == "foundry_embeddings" and m.get("deployment")
+        for m in memories.values()
+    )
 
 
 class _OuterOrgState(TypedDict):
@@ -127,6 +146,17 @@ class AutoOrgLangGraphEngine:
                 region=self.bedrock_settings.region,
             )
 
+        from .github_copilot_drivers import (
+            create_github_copilot_openai_client,
+            resolve_github_copilot_settings,
+            validate_github_copilot_bindings,
+        )
+        self.github_copilot_settings = resolve_github_copilot_settings(self.bindings)
+        self.github_copilot_client = (
+            create_github_copilot_openai_client(self.github_copilot_settings)
+            if validate_github_copilot_bindings(self.bindings) else None
+        )
+
         self.openrouter_settings = resolve_openrouter_settings(self.bindings)
         self.openrouter_client: Any = None
         if bindings_use_openrouter(self.bindings):
@@ -134,6 +164,30 @@ class AutoOrgLangGraphEngine:
             require_openrouter_api_key(self.openrouter_settings)
         if bindings_need_openrouter_client(self.bindings):
             self.openrouter_client = create_openrouter_openai_client(self.openrouter_settings)
+
+        self.vertex_settings = resolve_vertex_settings(self.bindings)
+        self.vertex_client: VertexGenerateClient | None = None
+        if bindings_use_vertex(self.bindings):
+            validate_vertex_bindings(self.bindings)
+            require_vertex_project(self.vertex_settings)
+        # Memory embeddings fall back to Vertex AI when no Foundry endpoint or OpenRouter client is
+        # configured, including when Vertex AI is only used as a Deep Agents backend.
+        needs_vertex_client = bindings_need_vertex_client(self.bindings)
+        has_foundry_endpoint = bool((self.bindings.get("foundry") or {}).get("endpoint"))
+        if (
+            not needs_vertex_client
+            and bindings_use_vertex(self.bindings)
+            and not has_foundry_endpoint
+            and self.openrouter_client is None
+            and _has_embedding_memory(self.bindings)
+        ):
+            needs_vertex_client = True
+        if needs_vertex_client:
+            self.vertex_client = VertexGenerateClient(
+                create_vertex_client(self.vertex_settings),
+                project=self.vertex_settings.project,
+                location=self.vertex_settings.location,
+            )
 
         has_explicit_foundry = bool((self.bindings.get("foundry") or {}).get("endpoint"))
 
@@ -143,10 +197,12 @@ class AutoOrgLangGraphEngine:
                     embed_client = self.openai_client
                 elif self.openrouter_client is not None:
                     embed_client = self.openrouter_client
+                elif self.vertex_client is not None:
+                    return self.vertex_client.embed(model=deployment, text=text)
                 else:
                     embed_client = self.openai_client
                 if embed_client is None:
-                    raise ValueError("An embedding deployment is configured but no Foundry or OpenRouter client is available")
+                    raise ValueError("An embedding deployment is configured but no Foundry, OpenRouter, or Vertex AI client is available")
                 r = embed_client.embeddings.create(model=deployment, input=text)
                 return list(r.data[0].embedding)
             return _embed
@@ -251,7 +307,10 @@ class AutoOrgLangGraphEngine:
         foundry_judge = FoundryJudgeDriver(self.openai_client, decision_tiers, foundry_endpoint=endpoint) if self.openai_client is not None else None
         bedrock_judge = BedrockJudgeDriver(self.bedrock_client, decision_tiers) if self.bedrock_client is not None else None
         openrouter_judge = OpenRouterJudgeDriver(self.openrouter_client, decision_tiers) if self.openrouter_client is not None else None
-        self.judge_driver = RoutingJudgeDriver(decision_tiers, foundry_judge, bedrock_judge, openrouter_judge)
+        vertex_judge = VertexJudgeDriver(self.vertex_client, decision_tiers) if self.vertex_client is not None else None
+        self.judge_driver = RoutingJudgeDriver(
+            decision_tiers, foundry_judge, bedrock_judge, openrouter_judge, providers={"vertex": vertex_judge}
+        )
         self.agent_runner = LangGraphAgentRunner(
             bundle=bundle,
             client=self.openai_client,
@@ -271,6 +330,10 @@ class AutoOrgLangGraphEngine:
             bedrock_settings=self.bedrock_settings,
             openrouter=self.openrouter_client,
             openrouter_settings=self.openrouter_settings,
+            vertex=self.vertex_client,
+            vertex_settings=self.vertex_settings,
+            github_copilot=self.github_copilot_client,
+            github_copilot_settings=self.github_copilot_settings,
         )
 
         if checkpointer is not None:
@@ -315,6 +378,8 @@ class AutoOrgLangGraphEngine:
                 pass
         self.telemetry.flush_and_close()
         self._close_checkpointer()
+        if self.github_copilot_client is not None:
+            self.github_copilot_client.close()
 
     def __enter__(self) -> AutoOrgLangGraphEngine:
         return self

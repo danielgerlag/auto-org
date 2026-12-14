@@ -106,6 +106,8 @@ export default defineConfig({
           { text: 'Runtimes Overview', link: '/runtimes' },
           { text: 'Amazon Bedrock', link: '/bedrock' },
           { text: 'OpenRouter', link: '/openrouter' },
+          { text: 'Google Vertex AI', link: '/vertex' },
+          { text: 'GitHub Copilot', link: '/copilot' },
           { text: 'No-Code Server (aorg-server)', link: '/server' },
           { text: 'Runtime Target Spec', link: '/runtime-target-spec' },
           { text: 'CLI & Authoring Skills', link: '/cli' }
@@ -171,6 +173,8 @@ export default defineConfig({
           { text: 'Runtimes Overview', link: '/runtimes' },
           { text: 'Amazon Bedrock', link: '/bedrock' },
           { text: 'OpenRouter', link: '/openrouter' },
+          { text: 'Google Vertex AI', link: '/vertex' },
+          { text: 'GitHub Copilot', link: '/copilot' },
           { text: 'No-Code Server (aorg-server)', link: '/server' },
           { text: 'Runtime Target Spec', link: '/runtime-target-spec' },
           { text: 'CLI & Authoring Skills', link: '/cli' },

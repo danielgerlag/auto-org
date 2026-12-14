@@ -38,6 +38,11 @@ bedrock = [
     "langchain-aws==1.10.0",
     "langchain-core==1.9.1",
 ]
+vertex = [
+    "google-genai==3.7.0",
+    "google-auth==2.63.3",
+    "langchain-google-genai==4.5.4",
+]
 
 [tool.setuptools.packages.find]
 where = ["."]

@@ -43,6 +43,9 @@ pip install --pre autoorg-langgraph
 pip install --pre "autoorg-langgraph[deepagents]"
 ```
 
+To use Claude or GPT models through your Copilot account, see
+[GitHub Copilot models](/copilot). No extra Python package is required.
+
 Or install from source when working inside this repository:
 
 ```bash
@@ -222,7 +225,7 @@ endpoint = "${FOUNDRY_ENDPOINT}"
 
 [models.tiers."builder-llm"]
 provider = "deepagents"          # executes via LangGraph `create_deep_agent(...)`
-backend_provider = "foundry"     # reuses Entra ID [foundry] endpoint (or "bedrock", "anthropic", "google_genai")
+backend_provider = "foundry"     # reuses Entra ID [foundry] endpoint (or "bedrock", "openrouter", "vertex", "anthropic", "google_genai")
 deployment = "gpt-6.2-sol"       # replace with your deployed reasoning/chat model name
 protocol = "responses"
 # reasoning_effort = "medium"
@@ -236,6 +239,8 @@ protocol = "responses"
 > - Injects `.aorg`'s `aorg.lock`-pinned `SKILL.md` skills and scoped memories into `system_prompt`.
 
 For Bedrock on the normal LangGraph loop, set `provider = "bedrock"` and `protocol = "converse"` instead of `deepagents`. Judges use `mode = "constrained_token"`. Install `autoorg-langgraph[bedrock]` and see [Amazon Bedrock](/bedrock) for region, credential chain, and IAM.
+
+For Gemini on Vertex AI, set `provider = "vertex"` (`protocol = "generate_content"` is the default). Judges use `mode = "constrained_token"`. Install `autoorg-langgraph[vertex]` and see [Google Vertex AI](/vertex) for project, location, Application Default Credentials, and IAM.
 
 ---
 

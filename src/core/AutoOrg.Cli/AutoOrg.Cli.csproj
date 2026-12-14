@@ -8,6 +8,8 @@
     <ProjectReference Include="..\..\maf\AutoOrg.Runtime.Foundry\AutoOrg.Runtime.Foundry.csproj" />
     <ProjectReference Include="..\..\maf\AutoOrg.Runtime.Bedrock\AutoOrg.Runtime.Bedrock.csproj" />
     <ProjectReference Include="..\..\maf\AutoOrg.Runtime.OpenRouter\AutoOrg.Runtime.OpenRouter.csproj" />
+    <ProjectReference Include="..\..\maf\AutoOrg.Runtime.Vertex\AutoOrg.Runtime.Vertex.csproj" />
+    <ProjectReference Include="..\..\maf\AutoOrg.Runtime.GitHubCopilot\AutoOrg.Runtime.GitHubCopilot.csproj" />
     <ProjectReference Include="..\AutoOrg.Visualizer\AutoOrg.Visualizer.csproj" />
   </ItemGroup>
 
