@@ -1,0 +1,1083 @@
+using System.Diagnostics;
+using System.Globalization;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
+using AutoOrg.Core;
+using AutoOrg.Runtime;
+using AutoOrg.Runtime.Maf;
+using AutoOrg.Verify;
+using Microsoft.Agents.AI;
+using Microsoft.Extensions.AI;
+
+namespace AutoOrg.Cli;
+
+public enum ReplayVerdict { Reproduced, NotReproduced, Inconclusive }
+
+/// <summary>One line of a replay: <c>TraceStep</c> is the 1-based counterexample step it corresponds to, or null for runtime work the trace doesn't have.</summary>
+public sealed record ReplayLogEntry(int Seq, int? TraceStep, string Kind, string Detail)
+{
+    public override string ToString() =>
+        $"#{Seq,-3} {(TraceStep is int s ? $"step {s}" : "runtime"),-8} {Kind,-10} {Detail}";
+}
+
+public sealed record CounterexampleReplayResult(
+    ReplayVerdict Verdict,
+    string OrgName,
+    string VerifyName,
+    string Property,
+    string FailureKind,
+    string Explanation,
+    int TraceSteps,
+    IReadOnlyList<int> UnmatchedTraceSteps,
+    IReadOnlyList<string> Divergences,
+    IReadOnlyList<ReplayLogEntry> Log)
+{
+    public bool Reproduced => Verdict == ReplayVerdict.Reproduced;
+
+    public string Describe()
+    {
+        var sb = new StringBuilder();
+        var head = Verdict switch
+        {
+            ReplayVerdict.Reproduced => "REPRODUCED",
+            ReplayVerdict.NotReproduced => "NOT REPRODUCED",
+            _ => "INCONCLUSIVE"
+        };
+        sb.AppendLine($"{head}: {Explanation}");
+        sb.AppendLine($"Property: {Property} [{FailureKind}] in {OrgName}/{VerifyName}");
+        sb.Append($"Trace steps replayed on the runtime: {TraceSteps - UnmatchedTraceSteps.Count}/{TraceSteps}");
+        sb.AppendLine(UnmatchedTraceSteps.Count > 0 ? $" (not reached: {string.Join(", ", UnmatchedTraceSteps)})" : "");
+        if (Divergences.Count > 0)
+        {
+            sb.AppendLine("Checker/runtime divergences:");
+            foreach (var d in Divergences) sb.AppendLine($"  - {d}");
+        }
+        sb.AppendLine("Replay log:");
+        foreach (var e in Log) sb.AppendLine($"  {e}");
+        return sb.ToString();
+    }
+}
+
+/// <summary>
+/// Replays a model-checker counterexample against the real <see cref="OrgFabricEngine"/>. Agents, tools, judges,
+/// externs and human roles are scripted from the trace's <see cref="TraceEvent"/>s: agents run through the runtime's
+/// harness and call their real <c>emit_*</c> capability tools, actor pre-commit effects return the recorded values,
+/// and approvals follow the recorded decisions. World inputs and ticks are submitted in trace order; the runtime picks
+/// its own delivery order inside each cascade. The verdict says whether the violated property also fails on the runtime.
+/// </summary>
+public static class CounterexampleReplayer
+{
+    /// <summary>The single correlation the replay runs in (the checker models one correlation).</summary>
+    public const string CorrelationId = "aorg-counterexample";
+    /// <summary>Model provider name the replay binds every model and decision tier to.</summary>
+    public const string ScriptedProvider = "aorg-replay";
+
+    public static async Task<CounterexampleReplayResult> ReplayFileAsync(string scenarioPath, CancellationToken ct = default)
+    {
+        var scenario = CounterexampleScenario.Load(scenarioPath);
+        var (spec, note) = scenario.LoadSpec();
+        return await new ReplaySession(spec, scenario, ct).RunAsync(note).ConfigureAwait(false);
+    }
+
+    public static Task<CounterexampleReplayResult> ReplayAsync(OrgSpec spec, CounterexampleScenario scenario, CancellationToken ct = default)
+        => new ReplaySession(spec, scenario, ct).RunAsync(null);
+}
+
+internal sealed partial class ReplaySession
+{
+    private const string IdleFunctionName = "__aorg_replay_idle__";
+    private const int MaxIdleCalls = 1000;
+
+    private readonly OrgSpec _spec;
+    private readonly CounterexampleScenario _scenario;
+    private readonly CancellationToken _ct;
+    private readonly NamedAssertion? _property;
+    private readonly bool _propertyIsTemporal;
+    private readonly double _stepCostUsd;
+    private readonly int _stepTokens;
+    private readonly bool _pinAgentKeys;
+
+    private readonly object _gate = new();
+    private readonly List<ReplayLogEntry> _log = [];
+    private readonly List<string> _divergences = [];
+    private readonly HashSet<int> _matched = [];
+    private readonly List<Injection> _inputs = [];
+    private readonly List<TurnScript> _turns = [];
+    private readonly List<ActivationScript> _activations = [];
+    private readonly List<(int Index, ApprovalEvent Event)> _approvals = [];
+    private readonly HashSet<int> _approvalsUsed = [];
+    private readonly Dictionary<string, double> _tunables = new(StringComparer.Ordinal);
+    private readonly List<ScriptedAgentClient> _clients = [];
+    private OrgFabricEngine? _engine;
+    private int _agentSteps;
+    private string? _violation;
+
+    public ReplaySession(OrgSpec spec, CounterexampleScenario scenario, CancellationToken ct)
+    {
+        _spec = spec;
+        _scenario = scenario;
+        _ct = ct;
+        var verify = spec.Verifications.FirstOrDefault(v => v.Name == scenario.VerifyName);
+        var searchOrder = verify is null ? spec.Verifications : [verify, .. spec.Verifications.Where(v => v != verify)];
+        foreach (var v in searchOrder)
+        {
+            if (v.Invariants.FirstOrDefault(i => i.Name == scenario.ViolatedProperty) is { } inv) { _property = inv; break; }
+            if (v.Temporals.FirstOrDefault(i => i.Name == scenario.ViolatedProperty) is { } tmp) { _property = tmp; _propertyIsTemporal = true; break; }
+        }
+        _stepCostUsd = DoubleBound(verify, "AgentStepCostUsd", 0.25);
+        _stepTokens = (int)DoubleBound(verify, "AgentStepTokens", 1000);
+        _pinAgentKeys = !(verify is not null
+            && verify.Bounds.TryGetValue(OrgModelChecker.AgentKeyPinningBound, out var akp) && akp.Count > 0 && !ExprEvaluator.ToBool(akp[0]));
+    }
+
+    private static double DoubleBound(VerifyDecl? verify, string name, double fallback) =>
+        verify is not null && verify.Bounds.TryGetValue(name, out var vals) && vals.Count > 0
+            ? Convert.ToDouble(vals[0], CultureInfo.InvariantCulture)
+            : fallback;
+
+    public async Task<CounterexampleReplayResult> RunAsync(string? specNote)
+    {
+        if (specNote is not null) Log(null, "spec", specNote);
+        if (_scenario.Steps.Count == 0)
+            return Finish(ReplayVerdict.Inconclusive, "The counterexample has no steps to replay.");
+        if (_scenario.StepsWithoutEvent is int missing and > 0)
+            return Finish(ReplayVerdict.Inconclusive,
+                $"{missing} of {_scenario.Steps.Count} counterexample steps carry no replayable event; re-run `aorg verify --emit-test` with a checker that records trace events.");
+
+        BuildScripts();
+
+        using var listener = new ActivityListener
+        {
+            ShouldListenTo = s => s.Name == OrgTelemetry.ActivitySourceName,
+            Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllData
+        };
+        ActivitySource.AddActivityListener(listener);
+
+        var bundle = OrgBundle.Build(_spec, _scenario.SpecSource ?? "");
+        var tools = _spec.Tools.Select(t => (IOrgToolAdapter)new ScriptedToolAdapter(this, t)).ToList();
+        await using var engine = new OrgFabricEngine(
+            bundle, ProofPolicy.UnsafeUnverified, BuildConfig(), tools, new ScriptedApprovalHandler(this),
+            new ScriptedExternDispatcher(this, new ContractSatisfyingMockExternDispatcher(_spec)),
+            timeProvider: new FrozenTimeProvider(),
+            modelDrivers: [new ScriptedModelDriver(this)]);
+        _engine = engine;
+        engine.OnActorTurnExecuted = OnActorTurnExecuted;
+        engine.OnSignal += sig =>
+        {
+            if (sig.Type == "actor_state") CheckSafety();
+        };
+
+        foreach (var input in _inputs)
+        {
+            if (!input.Done) await InjectAsync(input).ConfigureAwait(false);
+        }
+        CheckSafety();
+
+        MatchAgentEscalations();
+        return Conclude();
+    }
+
+    private sealed class Injection(int index, TraceEvent ev)
+    {
+        public int Index { get; } = index;
+        public TraceEvent Event { get; } = ev;
+        public bool Done { get; set; }
+    }
+
+    private sealed class TurnScript(int traceIndex, string actor, string key, TraceMessage message, TurnOutcome expected)
+    {
+        public int TraceIndex { get; } = traceIndex;
+        public List<int> TraceIndices { get; } = [traceIndex];
+        public string Actor { get; } = actor;
+        public string Key { get; } = key;
+        public TraceMessage Message { get; } = message;
+        public List<EffectResult> Effects { get; } = [];
+        /// <summary>Trace inputs the checker interleaved while this reentrant turn was suspended, keyed by the effect it waited on.</summary>
+        public Dictionary<int, List<Injection>> InterleavedBefore { get; } = [];
+        public List<(int EffectIndex, int SuspendedAt, int ResumedAt)> ResumePoints { get; } = [];
+        public TurnOutcome Expected { get; set; } = expected;
+        public int Cursor { get; set; }
+        public bool Executed { get; set; }
+        public string? Envelope { get; set; }
+        public string Label => $"{Actor}[{Key}] on {Message.MsgType} from {Message.Sender}";
+    }
+
+    private sealed class ActivationScript(string agent, TraceMessage inbound)
+    {
+        public string Agent { get; } = agent;
+        public TraceMessage Inbound { get; } = inbound;
+        public List<(int Index, AgentEmitEvent Event)> Emits { get; } = [];
+        public (int Index, AgentEscalateEvent Event)? Escalation { get; set; }
+        public bool Open { get; set; }
+        public bool Claimed { get; set; }
+    }
+
+    private void BuildScripts()
+    {
+        for (int i = 0; i < _scenario.Steps.Count; i++)
+        {
+            switch (_scenario.Steps[i].Event)
+            {
+                case WorldInputEvent w:
+                    _inputs.Add(new Injection(i, w));
+                    break;
+                case TickEvent tk:
+                    _inputs.Add(new Injection(i, tk));
+                    if (!tk.Lost) AddTurn(i, tk.Actor, tk.Key, TickMessage(tk), tk.Effects, tk.Outcome);
+                    break;
+                case ActorTurnEvent t:
+                    AddTurn(i, t.Actor, t.Key, t.Message, t.Effects, t.Outcome);
+                    break;
+                case ActorResumeEvent r:
+                    var suspended = _turns.LastOrDefault(s => s.Expected == TurnOutcome.Suspended && s.Actor == r.Actor && s.Key == r.Key
+                        && SameMessage(s.Message, r.Message));
+                    if (suspended is null)
+                    {
+                        Divergence(i, $"resume of {r.Actor}[{r.Key}] on {r.Message.MsgType} has no suspended turn before it; replaying it as a fresh turn");
+                        AddTurn(i, r.Actor, r.Key, r.Message, r.Effects, r.Outcome);
+                        break;
+                    }
+                    suspended.ResumePoints.Add((suspended.Effects.Count, suspended.TraceIndices[^1], i));
+                    suspended.TraceIndices.Add(i);
+                    AppendEffects(i, suspended, r.Effects);
+                    suspended.Expected = r.Outcome;
+                    break;
+                case AgentEmitEvent e:
+                    var open = e.Turn > 0 ? FindOpenActivation(e.Agent, e.Inbound) : null;
+                    if (open is null)
+                    {
+                        open = new ActivationScript(e.Agent, e.Inbound);
+                        _activations.Add(open);
+                    }
+                    open.Emits.Add((i, e));
+                    open.Open = e.ActivationContinues;
+                    break;
+                case AgentEscalateEvent x:
+                    var act = x.Turn > 0 ? FindOpenActivation(x.Agent, x.Inbound) : null;
+                    if (act is null)
+                    {
+                        act = new ActivationScript(x.Agent, x.Inbound);
+                        _activations.Add(act);
+                    }
+                    act.Escalation = (i, x);
+                    act.Open = false;
+                    break;
+                case ApprovalEvent a:
+                    _approvals.Add((i, a));
+                    break;
+            }
+        }
+
+        foreach (var turn in _turns)
+        {
+            if (turn.ResumePoints.Count == 0) continue;
+            var actorDecl = _spec.Actors.FirstOrDefault(a => a.Name == turn.Actor);
+            bool reentrant = actorDecl is not null && (actorDecl.IsReentrant
+                || actorDecl.Handlers.Any(h => h.MsgType == turn.Message.MsgType && h.IsReentrant));
+            if (!reentrant)
+            {
+                // The runtime holds the actor lock across this turn's effects; injecting here could deadlock.
+                Divergence(turn.TraceIndex + 1, $"{turn.Label} suspends in the counterexample but is not reentrant in this spec; inputs the checker interleaved are submitted afterwards");
+                continue;
+            }
+            foreach (var (effectIndex, suspendedAt, resumedAt) in turn.ResumePoints)
+            {
+                var between = _inputs.Where(inp => inp.Index > suspendedAt && inp.Index < resumedAt).ToList();
+                if (between.Count > 0) turn.InterleavedBefore[effectIndex] = between;
+            }
+        }
+    }
+
+    private ActivationScript? FindOpenActivation(string agent, TraceMessage inbound) =>
+        _activations.LastOrDefault(a => a.Open && a.Agent == agent && SameMessage(a.Inbound, inbound));
+
+    private void AddTurn(int index, string actor, string key, TraceMessage msg, IReadOnlyList<EffectResult> effects, TurnOutcome outcome)
+    {
+        var turn = new TurnScript(index, actor, key, msg, outcome);
+        AppendEffects(index, turn, effects);
+        _turns.Add(turn);
+    }
+
+    private void AppendEffects(int index, TurnScript turn, IReadOnlyList<EffectResult> effects)
+    {
+        foreach (var e in effects)
+        {
+            if (e.Kind != "decision")
+            {
+                turn.Effects.Add(e);
+                continue;
+            }
+            foreach (var (k, v) in e.Tunables ?? new Dictionary<string, double>())
+            {
+                if (_tunables.TryGetValue(k, out var prev) && prev != v)
+                    Divergence(index, $"tunable {k} is {v.ToString(CultureInfo.InvariantCulture)} here but {prev.ToString(CultureInfo.InvariantCulture)} earlier; the runtime has one tunable assignment, keeping the first");
+                else
+                    _tunables[k] = v;
+            }
+        }
+    }
+
+    private TraceMessage TickMessage(TickEvent tk)
+    {
+        var payload = new Dictionary<string, object?>(StringComparer.Ordinal);
+        if (_spec.Actors.FirstOrDefault(a => a.Name == tk.Actor)?.KeyBy is { } keyField && tk.Key != OrgStepKernel.SingletonKey)
+            payload[keyField.Name] = tk.Key;
+        return tk.IsReminder
+            ? new TraceMessage(OrgStepKernel.ReminderSender, tk.Actor, OrgStepKernel.ReminderMsgType(tk.Name), payload)
+            : new TraceMessage(OrgStepKernel.TimerSender, tk.Actor, OrgStepKernel.TimerMsgType(tk.Name), payload);
+    }
+
+    private static bool SameMessage(TraceMessage a, TraceMessage b) =>
+        a.MsgType == b.MsgType && a.Sender == b.Sender && ReplayValues.Canonical(a.Payload) == ReplayValues.Canonical(b.Payload);
+
+    private OrgRuntimeConfig BuildConfig()
+    {
+        // The checker charges each agent emit AgentStepCostUsd for AgentStepTokens; price the scripted tiers to match.
+        double inputUsdPer1M = _stepTokens > 0 ? _stepCostUsd / _stepTokens * 1_000_000.0 : 0.0;
+        var modelTiers = _spec.Agents.Select(a => a.ModelTier).Where(t => !string.IsNullOrWhiteSpace(t)).Distinct(StringComparer.Ordinal)
+            .ToDictionary(t => t, _ => new ModelTierBinding("scripted", Provider: CounterexampleReplayer.ScriptedProvider, InputUsdPer1M: inputUsdPer1M), StringComparer.Ordinal);
+        var decisionTiers = _spec.Judges.Select(j => j.DecisionTier).Distinct(StringComparer.Ordinal)
+            .ToDictionary(t => t, _ => new DecisionTierBinding("scripted", "", CounterexampleReplayer.ScriptedProvider), StringComparer.Ordinal);
+        if (_tunables.Count > 0)
+            Log(null, "tunables", string.Join(", ", _tunables.Select(kv => $"{kv.Key}={kv.Value.ToString(CultureInfo.InvariantCulture)}")));
+        return new OrgRuntimeConfig(modelTiers, decisionTiers, TunableOverrides: _tunables.Count > 0 ? _tunables : null)
+        {
+            PinAgentCorrelationKeys = _pinAgentKeys
+        };
+    }
+
+    private async Task InjectAsync(Injection input)
+    {
+        lock (_gate)
+        {
+            input.Done = true;
+            _matched.Add(input.Index);
+        }
+        var step = input.Index + 1;
+        var engine = _engine!;
+        switch (input.Event)
+        {
+            case WorldInputEvent w:
+                Log(step, "world", $"{w.ExternalName} -> {w.Message.Target}: {w.Message.MsgType}({ReplayValues.Format(w.Message.Payload)})");
+                await GuardedAsync(step, () => engine.SubmitExternalAsync(
+                    CounterexampleReplayer.CorrelationId, w.ExternalName, w.Message.Target, w.Message.MsgType,
+                    new Dictionary<string, object?>(w.Message.Payload, StringComparer.Ordinal), $"replay-{step}", _ct)).ConfigureAwait(false);
+                break;
+            case TickEvent { Lost: true } lost:
+                Log(step, "tick", $"{lost.Actor}[{lost.Key}] ephemeral timer {lost.Name} lost (not fired)");
+                break;
+            case TickEvent tk:
+                var msg = TickMessage(tk);
+                Log(step, "tick", $"{tk.Actor}[{tk.Key}] {(tk.IsReminder ? "reminder" : "timer")} {tk.Name} fires");
+                await GuardedAsync(step, () => engine.SubmitExternalAsync(
+                    CounterexampleReplayer.CorrelationId, msg.Sender, tk.Actor, msg.MsgType,
+                    new Dictionary<string, object?>(msg.Payload, StringComparer.Ordinal), $"replay-{step}", _ct)).ConfigureAwait(false);
+                break;
+        }
+        CheckSafety();
+    }
+
+    private async Task GuardedAsync(int step, Func<Task> submit)
+    {
+        try
+        {
+            await submit().ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !_ct.IsCancellationRequested)
+        {
+            if (ex is OrgSecurityViolationException && IsLiveGuardFor(_property, ex.Message))
+            {
+                RecordViolation($"the runtime's live invariant guard rolled back the violating turn ({ex.Message}); the rest of the cascade started by step {step} was abandoned");
+                return;
+            }
+            if (ex is OrgSecurityViolationException && ex.Message.Contains("ACL Deny", StringComparison.Ordinal))
+            {
+                TurnScript? dropped;
+                lock (_gate)
+                {
+                    dropped = _turns.FirstOrDefault(t => !t.Executed && t.Expected == TurnOutcome.Dropped
+                        && ex.Message.Contains($"'{t.Actor}'", StringComparison.Ordinal) && ex.Message.Contains($"'{t.Message.MsgType}'", StringComparison.Ordinal));
+                    if (dropped is not null)
+                    {
+                        dropped.Executed = true;
+                        _matched.UnionWith(dropped.TraceIndices);
+                    }
+                }
+                if (dropped is not null)
+                {
+                    Divergence(dropped.TraceIndex + 1, $"the checker drops {dropped.Message.MsgType} at {dropped.Actor}, but the runtime raised an ACL deny that abandoned the rest of the cascade started by step {step}");
+                    return;
+                }
+            }
+            Divergence(step, $"runtime raised {ex.GetType().Name}: {ex.Message} (the cascade started by this step stopped)");
+        }
+    }
+
+    private void OnActorTurnExecuted(string corrId, string actor, string key, string msgType, string outcome)
+    {
+        var id = TurnIdentity.Current();
+        TurnScript? turn;
+        string? mismatch = null;
+        lock (_gate)
+        {
+            turn = id.Envelope is not null ? _turns.FirstOrDefault(t => !t.Executed && t.Envelope == id.Envelope) : null;
+            turn ??= _turns
+                .Where(t => !t.Executed && t.Envelope is null && t.Actor == actor && KeyMatches(t, key) && t.Message.MsgType == msgType
+                    && (id.Sender is null || t.Message.Sender == id.Sender))
+                .OrderBy(t => t.Effects.Count == 0 ? 0 : 1)
+                .ThenBy(t => t.TraceIndex)
+                .FirstOrDefault();
+            if (turn is not null)
+            {
+                turn.Executed = true;
+                _matched.UnionWith(turn.TraceIndices);
+                var expected = turn.Expected switch
+                {
+                    TurnOutcome.Committed => nameof(Committed),
+                    TurnOutcome.GuardBlocked => nameof(GuardBlocked),
+                    _ => turn.Expected.ToString()
+                };
+                if (expected != outcome && outcome != nameof(ContractViolation))
+                    mismatch = $"{turn.Label}: checker outcome {turn.Expected}, runtime outcome {outcome}";
+                else if (turn.Cursor < turn.Effects.Count)
+                    mismatch = $"{turn.Label}: runtime asked for {turn.Cursor} of the {turn.Effects.Count} recorded pre-commit effects";
+            }
+        }
+        var sender = id.Sender is null ? "" : $" from {id.Sender}";
+        if (turn is null)
+        {
+            Log(null, "actor", $"{actor}[{key}] on {msgType}{sender} -> {outcome} (not in the counterexample)");
+            return;
+        }
+        Log(turn.TraceIndex + 1, "actor", $"{actor}[{key}] on {msgType}{sender} -> {outcome}");
+        if (mismatch is not null) Divergence(turn.TraceIndex + 1, mismatch);
+    }
+
+    private bool KeyMatches(TurnScript turn, string runtimeKey) =>
+        turn.Key == runtimeKey
+        || (_spec.Actors.FirstOrDefault(a => a.Name == turn.Actor)?.IsStateless ?? false);
+
+    /// <summary>Answers a pre-commit effect for the actor turn running on this async flow with the value the trace recorded.</summary>
+    internal async Task<object?> ServeEffectAsync(string kind, string name, string? callerActor, Func<Task<object?>> fallback)
+    {
+        var id = TurnIdentity.Current();
+        TurnScript? turn;
+        EffectResult? effect = null;
+        List<Injection>? interleaved = null;
+        string? mismatch = null;
+        lock (_gate)
+        {
+            turn = id.Envelope is not null ? _turns.FirstOrDefault(t => !t.Executed && t.Envelope == id.Envelope) : null;
+            if (turn is null)
+            {
+                var actor = id.Actor ?? callerActor;
+                turn = _turns
+                    .Where(t => !t.Executed && t.Envelope is null && t.Cursor < t.Effects.Count && EffectMatches(t.Effects[t.Cursor], kind, name)
+                        && (actor is null || t.Actor == actor)
+                        && (id.Key is null || KeyMatches(t, id.Key))
+                        && (id.MsgType is null || t.Message.MsgType == id.MsgType)
+                        && (id.Sender is null || t.Message.Sender == id.Sender))
+                    .OrderBy(t => t.Cursor > 0 ? 0 : 1)
+                    .ThenBy(t => t.TraceIndex)
+                    .FirstOrDefault();
+                if (turn is not null && id.Envelope is not null) turn.Envelope = id.Envelope;
+            }
+            if (turn is not null && turn.Cursor < turn.Effects.Count && EffectMatches(turn.Effects[turn.Cursor], kind, name))
+            {
+                var at = turn.Cursor++;
+                effect = turn.Effects[at];
+                turn.InterleavedBefore.Remove(at, out interleaved);
+            }
+            else if (turn is not null)
+            {
+                mismatch = turn.Cursor < turn.Effects.Count
+                    ? $"{turn.Label}: runtime asked for {kind} {name}, the checker recorded {turn.Effects[turn.Cursor].Kind} {turn.Effects[turn.Cursor].Name}"
+                    : $"{turn.Label}: runtime asked for {kind} {name} after all {turn.Effects.Count} recorded effects";
+            }
+        }
+
+        var where = id.Actor is not null ? $"{id.Actor}[{id.Key}] on {id.MsgType}" : callerActor ?? "?";
+        if (effect is null)
+        {
+            if (mismatch is not null) Divergence(turn!.TraceIndex + 1, mismatch);
+            var value = await fallback().ConfigureAwait(false);
+            Log(turn is null ? null : turn.TraceIndex + 1, "effect", $"{where}: {kind} {name} => {ReplayValues.FormatValue(value)} (not recorded; runtime default)");
+            return value;
+        }
+
+        foreach (var input in interleaved ?? [])
+        {
+            if (input.Done) continue;
+            Log(input.Index + 1, "interleave", $"injected while {turn!.Label} waits on {kind} {name}");
+            await InjectAsync(input).ConfigureAwait(false);
+        }
+        Log(turn!.TraceIndex + 1, "effect", $"{where}: {kind} {name} => {ReplayValues.FormatValue(effect.Value)}");
+        return effect.Value;
+    }
+
+    private static bool EffectMatches(EffectResult e, string kind, string name) =>
+        string.Equals(e.Kind, kind, StringComparison.Ordinal) && string.Equals(e.Name, name, StringComparison.Ordinal);
+
+    internal HumanApprovalDecision DecideApproval(HumanApprovalRequest req)
+    {
+        var chain = new List<(int Index, ApprovalEvent Event)>();
+        bool hashMismatch = false;
+        lock (_gate)
+        {
+            int Find(string role, bool sameHash) => _approvals.FindIndex(a => !_approvalsUsed.Contains(a.Index)
+                && a.Event.Actor == req.ActorName && a.Event.Key == req.ActorKey && a.Event.Role == role
+                && (!sameHash || a.Event.BoundHash == req.BoundHash));
+
+            int at = Find(req.RoleName, sameHash: true);
+            if (at < 0)
+            {
+                at = Find(req.RoleName, sameHash: false);
+                hashMismatch = at >= 0;
+            }
+            while (at >= 0)
+            {
+                var cur = _approvals[at];
+                chain.Add(cur);
+                _approvalsUsed.Add(cur.Index);
+                _matched.Add(cur.Index);
+                if (cur.Event.Decision != "escalate" || cur.Event.EscalatedTo is null) break;
+                at = Find(cur.Event.EscalatedTo, sameHash: false);
+            }
+        }
+
+        var gate = $"{req.RoleName} on {req.ActorName}[{req.ActorKey}] hash={req.BoundHash}";
+        if (chain.Count == 0)
+        {
+            Log(null, "approval", $"{gate}: not resolved in the counterexample, left parked");
+            return new HumanApprovalDecision(false, "aorg-replay", "not resolved in the counterexample") { Parked = true };
+        }
+        if (hashMismatch)
+            Divergence(chain[0].Index + 1, $"approval {gate}: the checker bound hash {chain[0].Event.BoundHash}");
+        foreach (var (idx, ev) in chain)
+            Log(idx + 1, "approval", $"{ev.Role} {ev.Decision}{(ev.EscalatedTo is null ? "" : $" -> {ev.EscalatedTo}")} on {ev.Actor}[{ev.Key}]");
+        var last = chain[^1].Event;
+        return last.Decision switch
+        {
+            "approve" => new HumanApprovalDecision(true, $"aorg-replay:{last.Role}", "replayed approval"),
+            "reject" => new HumanApprovalDecision(false, $"aorg-replay:{last.Role}", "replayed rejection"),
+            _ => new HumanApprovalDecision(false, $"aorg-replay:{last.Role}", "escalated, never resolved in the counterexample") { Parked = true }
+        };
+    }
+
+    private sealed record AgentAction(string Kind, string? Function = null, IDictionary<string, object?>? Args = null, int TraceIndex = -1, AgentEmitEvent? Emit = null);
+
+    private ActivationScript? ClaimActivation(AgentDecl agent, string? msgType, IReadOnlyDictionary<string, object?>? payload)
+    {
+        ActivationScript? chosen;
+        bool approximate;
+        lock (_gate)
+        {
+            var candidates = _activations.Where(a => !a.Claimed && a.Agent == agent.Name && (msgType is null || a.Inbound.MsgType == msgType)).ToList();
+            var exact = payload is null ? null
+                : candidates.FirstOrDefault(a => ReplayValues.Canonical(a.Inbound.Payload) == ReplayValues.Canonical(payload));
+            chosen = exact ?? candidates.FirstOrDefault();
+            approximate = chosen is not null && exact is null;
+            if (chosen is not null) chosen.Claimed = true;
+        }
+        var inbound = $"{agent.Name} on {msgType ?? "?"}({(payload is null ? "?" : ReplayValues.Format(payload))})";
+        if (chosen is null)
+            Log(null, "agent", $"{inbound}: activation not in the counterexample, scripted agent ends without emitting");
+        else if (approximate)
+            Divergence(StartIndex(chosen) + 1, $"{inbound}: the checker's activation saw {chosen.Inbound.MsgType}({ReplayValues.Format(chosen.Inbound.Payload)}); following its script anyway");
+        return chosen;
+    }
+
+    private static int StartIndex(ActivationScript a) =>
+        a.Emits.Count > 0 ? a.Emits[0].Index : a.Escalation?.Index ?? -1;
+
+    private List<AgentAction> PlanActivation(AgentDecl agent, ActivationScript? script)
+    {
+        var plan = new List<AgentAction>();
+        if (script is null) return plan;
+        foreach (var (index, emit) in script.Emits.OrderBy(e => e.Event.Turn))
+        {
+            plan.AddRange(ToolSpend(agent, index, emit.ToolSpendUsd));
+            var args = emit.Emitted.Payload.ToDictionary(kv => kv.Key, kv => (object?)ToJsonArgument(kv.Value), StringComparer.Ordinal);
+            plan.Add(new AgentAction("emit", $"emit_{emit.Emitted.MsgType}_to_{emit.Emitted.Target}", args, index, emit));
+        }
+        if (script.Escalation is { } esc)
+        {
+            if (script.Emits.Count > 0)
+                Divergence(esc.Index + 1, $"{agent.Name} escalates after emitting; the runtime only escalates an activation that never emitted");
+            var reason = esc.Event.Reason;
+            plan.Add(reason switch
+            {
+                "max_agent_steps" => new AgentAction("idle", TraceIndex: esc.Index),
+                _ when reason.StartsWith("budget:", StringComparison.Ordinal) => new AgentAction("spend_step", TraceIndex: esc.Index),
+                _ => new AgentAction("end", TraceIndex: esc.Index)
+            });
+        }
+        return plan;
+    }
+
+    /// <summary>The checker models agent tool spend as calls to the agent's most expensive priced tool.</summary>
+    private IEnumerable<AgentAction> ToolSpend(AgentDecl agent, int index, double spendUsd)
+    {
+        if (spendUsd <= 0) yield break;
+        var priced = agent.Tools
+            .Select(tb => (Binding: tb, Decl: _spec.Tools.FirstOrDefault(t => t.Name == tb.ToolName)))
+            .Where(x => x.Decl is { CostUsd: > 0 })
+            .OrderByDescending(x => x.Decl!.CostUsd)
+            .FirstOrDefault();
+        var op = priced.Decl?.OpDecls.FirstOrDefault(o => priced.Binding.AllowedOps is null || priced.Binding.AllowedOps.Contains(o.Name));
+        if (op is null)
+        {
+            Divergence(index + 1, $"{agent.Name} spends ${spendUsd.ToString(CultureInfo.InvariantCulture)} on tools but has no priced tool op to call");
+            yield break;
+        }
+        int calls = (int)Math.Round(spendUsd / priced.Decl!.CostUsd);
+        var args = op.Params.ToDictionary(p => p.Name, p => (object?)ToJsonArgument(p.TypeName switch
+        {
+            "Int" => 0,
+            "Float" => 0.0,
+            "Bool" => false,
+            _ => ""
+        }), StringComparer.Ordinal);
+        for (int i = 0; i < calls; i++)
+            yield return new AgentAction("spend", $"{priced.Binding.ToolName.Replace('.', '_')}_{op.Name}", args, index);
+    }
+
+    private static JsonElement ToJsonArgument(object? value) => value switch
+    {
+        ISet<string> set => JsonSerializer.SerializeToElement(set.Order(StringComparer.Ordinal).ToArray()),
+        _ => JsonSerializer.SerializeToElement(value)
+    };
+
+    private void OnAgentEmitResult(ScriptedAgentClient client, AgentAction action, object? result)
+    {
+        var text = result?.ToString() ?? "";
+        if (text.StartsWith("Queued", StringComparison.Ordinal))
+        {
+            lock (_gate)
+            {
+                _agentSteps++;
+                _matched.Add(action.TraceIndex);
+            }
+            var e = action.Emit!;
+            Log(action.TraceIndex + 1, "agent", $"{e.Agent} emits {e.Emitted.MsgType}({ReplayValues.Format(e.Emitted.Payload)}) -> {e.Emitted.Target}");
+            CheckSafety();
+        }
+        else
+        {
+            Divergence(action.TraceIndex + 1, $"{client.Agent.Name}: runtime refused {action.Function}: {text}");
+        }
+    }
+
+    /// <summary>
+    /// Marks scripted agent escalations as reproduced when the runtime escalated that activation:
+    /// it never emitted and the runtime recorded an escalation to the expected role for the correlation.
+    /// </summary>
+    private void MatchAgentEscalations()
+    {
+        var corrEscalations = RuntimeEscalations().Where(e => e.Scope == CounterexampleReplayer.CorrelationId).ToList();
+        var budget = _engine!.Budgets.GetSnapshot(CounterexampleReplayer.CorrelationId);
+        foreach (var client in _clients)
+        {
+            if (client.Script?.Escalation is not { } esc || client.EmitsAccepted > 0) continue;
+            var role = esc.Event.Role ?? (esc.Event.Reason.StartsWith("budget:", StringComparison.Ordinal) ? null : client.Agent.EscalatesToRole);
+            var seen = role is null ? null : corrEscalations.FirstOrDefault(e => e.Role == role);
+            bool happened = role is null ? budget.Breached : seen is not null;
+            if (happened)
+            {
+                lock (_gate) _matched.Add(esc.Index);
+                var how = seen is { } s ? $"runtime escalated to {s.Role} ({s.Reason})" : $"runtime halted on budget {budget.BreachedBudgetName}";
+                Log(esc.Index + 1, "agent", $"{client.Agent.Name} escalation ({esc.Event.Reason}) reproduced: {how}");
+            }
+            else
+            {
+                Divergence(esc.Index + 1, $"{client.Agent.Name} should escalate ({esc.Event.Reason}{(role is null ? "" : $" -> {role}")}) but the runtime recorded no such escalation");
+            }
+        }
+    }
+
+    private sealed record RuntimeEscalation(string Role, string Scope, string Reason);
+
+    private List<RuntimeEscalation> RuntimeEscalations() => _engine!.Escalations
+        .Select(e => e.Split(':', 3))
+        .Where(p => p.Length >= 2)
+        .Select(p => new RuntimeEscalation(p[0], p[1], p.Length > 2 ? p[2] : ""))
+        .ToList();
+
+    /// <summary>
+    /// Instance keys the runtime escalated, the way the checker keys them: actor escalations and rejections carry the
+    /// actor key; agent and budget escalations carry the correlation id, which the checker attributes to the first
+    /// payload value of the agent's inbound message.
+    /// </summary>
+    private HashSet<string> EscalatedKeys()
+    {
+        var keys = new HashSet<string>(StringComparer.Ordinal);
+        var escalations = RuntimeEscalations();
+        foreach (var e in escalations.Where(e => e.Scope != CounterexampleReplayer.CorrelationId))
+            keys.Add(e.Scope);
+        var corrRoles = escalations.Where(e => e.Scope == CounterexampleReplayer.CorrelationId).Select(e => e.Role).ToHashSet(StringComparer.Ordinal);
+        if (corrRoles.Count == 0) return keys;
+        lock (_gate)
+        {
+            foreach (var client in _clients.Where(c => c.EmitsAccepted == 0 && c.InboundPayload is not null))
+            {
+                var budgetRole = client.Script?.Escalation?.Event.Role;
+                if (corrRoles.Contains(client.Agent.EscalatesToRole) || (budgetRole is not null && corrRoles.Contains(budgetRole)))
+                    keys.Add(client.InboundPayload!.Values.FirstOrDefault()?.ToString() ?? "global");
+            }
+        }
+        return keys;
+    }
+
+    private (bool Holds, string Detail) Evaluate(NamedAssertion a)
+    {
+        var engine = _engine!;
+        if (a.TargetCollection == "__global__")
+        {
+            var snap = engine.Budgets.GetSnapshot(CounterexampleReplayer.CorrelationId);
+            int steps;
+            lock (_gate) steps = _agentSteps;
+            var genv = new Dictionary<string, object?>(StringComparer.Ordinal)
+            {
+                ["correlation_cost"] = snap.TotalUsd,
+                ["correlation_tokens"] = snap.TotalTokens,
+                ["agent_steps"] = steps
+            };
+            return (ExprEvaluator.ToBool(ExprEvaluator.Evaluate(a.Predicate, genv)), $"correlation_cost={snap.TotalUsd.ToString(CultureInfo.InvariantCulture)}, correlation_tokens={snap.TotalTokens}, agent_steps={steps}");
+        }
+        if (!engine.GetAllActorStates().TryGetValue(a.TargetCollection, out var instances) || instances.Count == 0)
+            return (true, $"no {a.TargetCollection} instances");
+        var escalated = EscalatedKeys();
+        foreach (var (key, fields) in instances)
+        {
+            var view = fields.ToDictionary(
+                kv => kv.Key,
+                kv => kv.Value is string[] set ? new HashSet<string>(set, StringComparer.Ordinal) : kv.Value,
+                StringComparer.Ordinal);
+            view.TryAdd("escalated", escalated.Contains(key));
+            var env = new Dictionary<string, object?>(StringComparer.Ordinal) { [a.QuantifierVar] = view };
+            if (!ExprEvaluator.ToBool(ExprEvaluator.Evaluate(a.Predicate, env)))
+                return (false, $"{a.TargetCollection}[{key}] {{{ReplayValues.Format(view)}}}");
+        }
+        return (true, $"all {instances.Count} {a.TargetCollection} instance(s) satisfy it");
+    }
+
+    /// <summary>
+    /// The kernel re-checks every actor invariant before committing a turn and rejects the turn with
+    /// <c>INVARIANT_VIOLATION</c> naming the invariant; on the runtime that rejection is how the violation shows up.
+    /// </summary>
+    private static bool IsLiveGuardFor(NamedAssertion? property, string message) =>
+        property is not null
+        && message.StartsWith("INVARIANT_VIOLATION:", StringComparison.Ordinal)
+        && message.Contains($"'{property.Name}'", StringComparison.Ordinal);
+
+    private void RecordViolation(string detail)
+    {
+        lock (_gate)
+        {
+            if (_violation is not null) return;
+            _violation = detail;
+        }
+        Log(null, "VIOLATION", $"{_property!.Name}: {detail}");
+    }
+
+    private void CheckSafety()
+    {
+        if (_property is null || _propertyIsTemporal || _engine is null) return;
+        lock (_gate)
+            if (_violation is not null) return;
+        (bool Holds, string Detail) result;
+        try { result = Evaluate(_property); }
+        catch (Exception ex) when (ex is InvalidOperationException or FormatException or InvalidCastException)
+        {
+            Divergence(null, $"could not evaluate {_property.Name} on runtime state: {ex.Message}");
+            return;
+        }
+        if (!result.Holds) RecordViolation($"runtime state {result.Detail}");
+    }
+
+    private CounterexampleReplayResult Conclude()
+    {
+        int matched;
+        lock (_gate) matched = _matched.Count;
+        var progress = $"{matched}/{_scenario.Steps.Count} trace steps replayed";
+        if (_property is null)
+        {
+            return _scenario.FailureKind is "SafetyInvariant" or "TemporalLiveness"
+                ? Finish(ReplayVerdict.Inconclusive, $"`{_scenario.ViolatedProperty}` is no longer declared in verify `{_scenario.VerifyName}`, so there is nothing to check ({progress}).")
+                : Finish(ReplayVerdict.Inconclusive, $"{_scenario.FailureKind} is a bound of the model checker, not a runtime property; nothing to check on the runtime ({progress}).");
+        }
+
+        if (!_propertyIsTemporal)
+        {
+            return _violation is not null
+                ? Finish(ReplayVerdict.Reproduced, $"invariant `{_property.Name}` fails on the runtime: {_violation} ({progress}).")
+                : Finish(ReplayVerdict.NotReproduced, $"invariant `{_property.Name}` held in every runtime state observed during the replay ({progress}).");
+        }
+
+        (bool Holds, string Detail) end;
+        try { end = Evaluate(_property); }
+        catch (Exception ex) when (ex is InvalidOperationException or FormatException or InvalidCastException)
+        {
+            return Finish(ReplayVerdict.Inconclusive, $"could not evaluate `{_property.Name}` on runtime state: {ex.Message} ({progress}).");
+        }
+        var lasso = _scenario.LoopStartIndex is int loop
+            ? $" The checker's witness loops back to step {loop + 1}; the replay runs the loop once and can't show the runtime repeats it forever."
+            : "";
+        Log(null, "check", $"{_property.Name} at quiescence: {(end.Holds ? "holds" : "false")} ({end.Detail})");
+        return end.Holds
+            ? Finish(ReplayVerdict.NotReproduced, $"temporal `{_property.Name}` holds when the runtime goes quiescent after the replay ({progress}).{lasso}")
+            : Finish(ReplayVerdict.Reproduced, $"temporal `{_property.Name}` is still false when the runtime goes quiescent after the replay: {end.Detail} ({progress}).{lasso}");
+    }
+
+    private CounterexampleReplayResult Finish(ReplayVerdict verdict, string explanation)
+    {
+        lock (_gate)
+        {
+            var unmatched = Enumerable.Range(0, _scenario.Steps.Count).Where(i => !_matched.Contains(i)).Select(i => i + 1).ToList();
+            return new CounterexampleReplayResult(verdict, _scenario.OrgName, _scenario.VerifyName, _scenario.ViolatedProperty,
+                _scenario.FailureKind, explanation, _scenario.Steps.Count, unmatched, _divergences.ToList(), _log.ToList());
+        }
+    }
+
+    private void Log(int? step, string kind, string detail)
+    {
+        lock (_gate) _log.Add(new ReplayLogEntry(_log.Count + 1, step, kind, detail));
+    }
+
+    private void Divergence(int? step, string detail)
+    {
+        lock (_gate)
+        {
+            _divergences.Add(step is int s ? $"step {s}: {detail}" : detail);
+            _log.Add(new ReplayLogEntry(_log.Count + 1, step, "divergence", detail));
+        }
+    }
+
+    /// <summary>The actor turn the current async flow belongs to, from the runtime's <c>org.turn</c> span.</summary>
+    private readonly record struct TurnIdentity(string? Actor, string? Key, string? MsgType, string? Sender, string? Envelope)
+    {
+        public static TurnIdentity Current()
+        {
+            for (var a = Activity.Current; a is not null; a = a.Parent)
+            {
+                if (a.OperationName == "org.turn" && a.Source.Name == OrgTelemetry.ActivitySourceName)
+                    return new TurnIdentity(Tag(a, "org.actor"), Tag(a, "org.key"), Tag(a, "org.msg_type"), Tag(a, "org.sender"), Tag(a, "org.envelope_id"));
+            }
+            return default;
+        }
+
+        private static string? Tag(Activity a, string name) => a.GetTagItem(name)?.ToString();
+    }
+
+    private sealed class ScriptedToolAdapter(ReplaySession session, ToolDecl decl) : IOrgToolAdapter
+    {
+        private readonly RecordingMockToolAdapter _defaults = new(decl, recordCalls: false);
+        public string ToolName => decl.Name;
+
+        public Task<object?> InvokeAsync(string opName, OrgCallContext ctx, IReadOnlyDictionary<string, object?> args, CancellationToken ct = default)
+        {
+            // Post-commit outbox calls and agent tool calls aren't checker effects; only actor pre-commit calls are scripted.
+            bool preCommit = ctx.IdempotencyKey is null && !session._spec.Agents.Any(a => a.Name == ctx.CallerPrincipal);
+            return preCommit
+                ? session.ServeEffectAsync("tool", $"{decl.Name}.{opName}", ctx.CallerPrincipal, () => _defaults.InvokeAsync(opName, ctx, args, ct))
+                : _defaults.InvokeAsync(opName, ctx, args, ct);
+        }
+    }
+
+    private sealed class ScriptedExternDispatcher(ReplaySession session, IOrgExternDispatcher defaults) : IOrgExternDispatcher
+    {
+        public Task<object?> InvokeAsync(string externName, OrgCallContext ctx, IReadOnlyDictionary<string, object?> args, CancellationToken ct = default)
+            => session.ServeEffectAsync("extern", externName, ctx.CallerPrincipal, () => defaults.InvokeAsync(externName, ctx, args, ct));
+    }
+
+    private sealed class ScriptedApprovalHandler(ReplaySession session) : IHumanApprovalHandler
+    {
+        public Task<HumanApprovalDecision> RequestApprovalAsync(HumanApprovalRequest request, CancellationToken ct = default)
+            => Task.FromResult(session.DecideApproval(request));
+    }
+
+    private sealed class ScriptedModelDriver(ReplaySession session) : IOrgModelDriver
+    {
+        public string Name => CounterexampleReplayer.ScriptedProvider;
+        public void Validate(OrgRuntimeConfig config) { }
+        public IChatClient? TryCreateChatClient(ModelTierBinding tier) => null;
+        public bool HandlesJudge(DecisionTierBinding tier) => string.Equals(tier.Provider, Name, StringComparison.OrdinalIgnoreCase);
+        public Func<string, string, float[]?>? TryCreateEmbedder() => null;
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+
+        public async Task<JudgeExecutionResult> EvaluateJudgeAsync(JudgeDecl judge, IReadOnlyList<object?> evidence, CancellationToken cancellationToken)
+        {
+            var value = await session.ServeEffectAsync("judge", judge.Name, null, () => Task.FromResult<object?>(UncertainCell(judge))).ConfigureAwait(false);
+            var cell = value switch
+            {
+                Dictionary<string, object?> d => d,
+                IReadOnlyDictionary<string, object?> r => new Dictionary<string, object?>(r, StringComparer.Ordinal),
+                _ => throw new InvalidOperationException($"Recorded judge {judge.Name} value is not a judgment cell: {ReplayValues.FormatValue(value)}")
+            };
+            return new JudgeExecutionResult(cell, 0, 0, 0, "replayed judgment");
+        }
+
+        /// <summary>What a runtime judge driver returns when its provider fails.</summary>
+        private static Dictionary<string, object?> UncertainCell(JudgeDecl judge)
+        {
+            var cell = new Dictionary<string, object?>(StringComparer.Ordinal) { ["status"] = "Uncertain" };
+            foreach (var q in judge.Questions)
+            {
+                cell[q.Name] = q switch
+                {
+                    NoulQuestion => 0.5,
+                    ChoiceQuestion cq => new Dictionary<string, object?>(StringComparer.Ordinal) { ["value"] = cq.Options.Keys.First(), ["confidence"] = 0.0 },
+                    ScoreQuestion => new Dictionary<string, object?>(StringComparer.Ordinal) { ["score"] = 0.0, ["confidence"] = 0.0 },
+                    _ => null
+                };
+            }
+            return cell;
+        }
+
+        public Task<PreparedModelAgent> PrepareAgentAsync(ModelAgentRequest request)
+        {
+            var client = new ScriptedAgentClient(session, request.Agent);
+            lock (session._gate) session._clients.Add(client);
+            var tools = request.Tools
+                .Select(t => t is AIFunction f && f.Name.StartsWith("emit_", StringComparison.Ordinal)
+                    ? new ObservedFunction(f, result => client.OnEmitResult(result))
+                    : t)
+                .ToList();
+            var agent = new ChatClientAgent(request.Wrap(client), instructions: request.Instructions, name: request.Agent.Name, tools: tools);
+            return Task.FromResult(new PreparedModelAgent { Agent = agent, RunToken = request.CancellationToken });
+        }
+    }
+
+    private sealed class ObservedFunction(AIFunction inner, Action<object?> onResult) : AIFunction
+    {
+        public override string Name => inner.Name;
+        public override string Description => inner.Description;
+        public override JsonElement JsonSchema => inner.JsonSchema;
+
+        protected override async ValueTask<object?> InvokeCoreAsync(AIFunctionArguments arguments, CancellationToken cancellationToken)
+        {
+            var result = await inner.InvokeAsync(arguments, cancellationToken).ConfigureAwait(false);
+            onResult(result);
+            return result;
+        }
+    }
+
+    /// <summary>
+    /// A model that plays one agent activation from the trace: one tool call per model turn (tool spend, then each
+    /// emit), then finishes. Escalations end without emitting, idle until the harness's max_turns trips, or spend a
+    /// step's tokens, depending on the checker's reason.
+    /// </summary>
+    private sealed partial class ScriptedAgentClient(ReplaySession session, AgentDecl agent) : IChatClient
+    {
+        private List<AgentAction>? _plan;
+        private int _next;
+        private int _idleCalls;
+        private AgentAction? _pendingEmit;
+        private int _callSeq;
+
+        public AgentDecl Agent => agent;
+        public ActivationScript? Script { get; private set; }
+        public IReadOnlyDictionary<string, object?>? InboundPayload { get; private set; }
+        public int EmitsAccepted { get; private set; }
+
+        public void Dispose() { }
+        public object? GetService(Type serviceType, object? serviceKey = null) => null;
+
+        public Task<ChatResponse> GetResponseAsync(IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
+        {
+            if (_plan is null)
+            {
+                var (msgType, payload) = ReadInbound(messages);
+                InboundPayload = payload;
+                Script = session.ClaimActivation(agent, msgType, payload);
+                _plan = session.PlanActivation(agent, Script);
+            }
+
+            var action = _next < _plan.Count ? _plan[_next] : new AgentAction("end");
+            if (action.Kind != "idle") _next++;
+            switch (action.Kind)
+            {
+                case "emit":
+                    _pendingEmit = action;
+                    return Task.FromResult(Call(action.Function!, action.Args!, session._stepTokens));
+                case "spend":
+                    return Task.FromResult(Call(action.Function!, action.Args!, 0));
+                case "idle" when ++_idleCalls <= MaxIdleCalls:
+                    return Task.FromResult(Call(IdleFunctionName, new Dictionary<string, object?>(), 0));
+                case "spend_step":
+                    return Task.FromResult(Text("Out of budget.", session._stepTokens));
+                default:
+                    return Task.FromResult(Text("Done.", 0));
+            }
+        }
+
+        public void OnEmitResult(object? result)
+        {
+            var action = _pendingEmit;
+            _pendingEmit = null;
+            if (action is null) return;
+            if (result?.ToString()?.StartsWith("Queued", StringComparison.Ordinal) == true) EmitsAccepted++;
+            session.OnAgentEmitResult(this, action, result);
+        }
+
+        private ChatResponse Call(string function, IDictionary<string, object?> args, int tokens) =>
+            WithUsage(new ChatResponse(new ChatMessage(ChatRole.Assistant,
+                [new FunctionCallContent($"replay_{agent.Name}_{++_callSeq}", function, new Dictionary<string, object?>(args))])), tokens);
+
+        private static ChatResponse Text(string text, int tokens) =>
+            WithUsage(new ChatResponse(new ChatMessage(ChatRole.Assistant, text)), tokens);
+
+        private static ChatResponse WithUsage(ChatResponse response, int tokens)
+        {
+            if (tokens > 0) response.Usage = new UsageDetails { InputTokenCount = tokens, OutputTokenCount = 0, TotalTokenCount = tokens };
+            return response;
+        }
+
+        [GeneratedRegex(@"^Inbound Message `(?<type>[^`]*)` from `(?<sender>[^`]*)`:\s*(?<json>\{[\s\S]*\})\s*$")]
+        private static partial Regex InboundPrompt();
+
+        /// <summary>The inbound message from the runtime's activation prompt, falling back to the <c>org.agent</c> span.</summary>
+        private static (string? MsgType, IReadOnlyDictionary<string, object?>? Payload) ReadInbound(IEnumerable<ChatMessage> messages)
+        {
+            var prompt = messages.LastOrDefault(m => m.Role == ChatRole.User && m.Text.StartsWith("Inbound Message `", StringComparison.Ordinal))?.Text;
+            if (prompt is not null && InboundPrompt().Match(prompt.Trim()) is { Success: true } m)
+            {
+                try
+                {
+                    if (ReplayValues.Read(JsonNode.Parse(m.Groups["json"].Value)) is Dictionary<string, object?> payload)
+                        return (m.Groups["type"].Value, payload);
+                }
+                catch (JsonException) { }
+                return (m.Groups["type"].Value, null);
+            }
+            for (var a = Activity.Current; a is not null; a = a.Parent)
+                if (a.OperationName == "org.agent")
+                    return (a.GetTagItem("org.msg_type")?.ToString(), null);
+            return (null, null);
+        }
+
+        public async IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(IEnumerable<ChatMessage> messages, ChatOptions? options = null,
+            [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken = default)
+        {
+            foreach (var update in (await GetResponseAsync(messages, options, cancellationToken).ConfigureAwait(false)).ToChatResponseUpdates())
+                yield return update;
+        }
+    }
+
+    /// <summary>Stops wall-clock timers and reminders from firing on their own; the replay fires ticks from the trace.</summary>
+    private sealed class FrozenTimeProvider : TimeProvider
+    {
+        private readonly DateTimeOffset _now = DateTimeOffset.UtcNow;
+        public override DateTimeOffset GetUtcNow() => _now;
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period) => new NeverTimer();
+
+        private sealed class NeverTimer : ITimer
+        {
+            public bool Change(TimeSpan dueTime, TimeSpan period) => true;
+            public void Dispose() { }
+            public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+        }
+    }
+}

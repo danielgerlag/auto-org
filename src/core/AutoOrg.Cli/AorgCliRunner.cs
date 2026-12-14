@@ -17,7 +17,7 @@ public static class AorgCliRunner
 {
     private static readonly Dictionary<string, string> CommandUsage = new(StringComparer.OrdinalIgnoreCase)
     {
-        ["verify"] = "aorg verify <spec.aorg> [--emit-tla <dir>] [--backend bfs|tlc|apalache|z3]\n  Run static/taint analysis, tunable interval proofs, assume-guarantee domain composition, and model checking.",
+        ["verify"] = "aorg verify <spec.aorg> [--emit-tla <dir>] [--emit-test <dir>] [--backend bfs|tlc|apalache|z3]\n  Run static/taint analysis, tunable interval proofs, assume-guarantee domain composition, and model checking.\n  --emit-test writes each safety/temporal counterexample as <Org>_<Verify>.replay.json plus an xUnit test that replays it against the runtime.",
         ["build"] = "aorg build <spec.aorg> [-o <bundle.orgir.json>] [--backend bfs|tlc|apalache|z3]\n  Verify spec and emit a proof-carrying Plane 1 OrgBundle (`dev_bfs` or `strict_formal`).",
         ["simulate"] = "aorg simulate <spec.aorg> [--world <Name>] [--runs N] [--seed N] [--bindings <aorg.dev.toml>] [--json]\n  Run deterministic seeded Monte Carlo world simulation against OrgStepKernel.",
         ["fetch"] = "aorg fetch <spec.aorg> [--update]\n  Resolve remote `github:` / `https:` imports and skills, pin digests in `aorg.lock`, and populate `.aorg/cache/`.",
@@ -25,7 +25,7 @@ public static class AorgCliRunner
         ["contracts"] = "aorg contracts <spec.aorg> --lang <csharp|python> [-o <output-file>]\n  Project Plane 2 zero-logic DTOs and typed tool/extern interfaces.",
         ["diff"] = "aorg diff <old.aorg> <new.aorg>\n  Compare contract_sha256 & law_sha256 to classify safe hot-swap vs breaking contract redeploy.",
         ["conformance"] = "aorg conformance <spec.aorg> -o <vectors.json>\n  Export golden .NET OrgStepKernel conformance vectors for cross-language runtime parity.",
-        ["replay"] = "aorg replay <bundle.orgir.json> <trace.json>\n  Deterministically replay recorded envelopes through OrgStepKernel and verify invariants.",
+        ["replay"] = "aorg replay <bundle.orgir.json> <trace.json>\n  Deterministically replay recorded envelopes through OrgStepKernel and verify invariants.\naorg replay <scenario.replay.json>\n  Replay a model-checker counterexample (from `aorg verify --emit-test`) against the runtime with scripted agents.\n  Exit code 1 when the violation reproduces, 2 when the replay is inconclusive.",
         ["curate"] = "aorg curate <spec.aorg> [--bindings <aorg.dev.toml>] [--store <MemName>] [--list | --approve <idx|all> | --reject <idx|all>]\n  Inspect quarantine-staged memory proposals and promote or reject entries.",
         ["learn"] = "aorg learn <spec.aorg> --trace <flight.jsonl> --labels <eval.jsonl> [--learn <Name>] [--bindings <toml>] [--out <candidate.toml>] [--apply] [--approved-by <Role>]\n  Run bounded counterfactual replay optimization inside proven tunable [min..max] intervals.",
         ["shadow-report"] = "aorg shadow-report <shadow-diff.jsonl> [--json]\n  Summarize primary vs shadow turn divergences, decision deltas, and outbox intent diffs.",
@@ -158,7 +158,7 @@ public static class AorgCliRunner
         w.WriteLine($"{t.BoldCyan("aorg")} {t.Bold(CliTheme.Version)} {t.Dim("— Autonomous Organization Language CLI (Three-Plane Architecture)")}");
         w.WriteLine();
         w.WriteLine(t.Bold("Verify & Build"));
-        w.WriteLine(Cmd("verify", "<spec.aorg> [--emit-tla <dir>] [--backend bfs|tlc|apalache|z3]"));
+        w.WriteLine(Cmd("verify", "<spec.aorg> [--emit-tla <dir>] [--emit-test <dir>] [--backend bfs|tlc|apalache|z3]"));
         w.WriteLine("      Static/taint checks, tunable interval proofs, domain composition, and model checking.");
         w.WriteLine(Cmd("build", "<spec.aorg> [-o <bundle.orgir.json>] [--backend bfs|tlc|apalache|z3]"));
         w.WriteLine("      Verify spec and emit a proof-carrying Plane 1 OrgBundle (`dev_bfs` or `strict_formal`).");
@@ -176,6 +176,8 @@ public static class AorgCliRunner
         w.WriteLine("      Run seeded Monte Carlo simulation (latency percentiles, queue load, mean USD cost).");
         w.WriteLine(Cmd("replay", "<bundle.orgir.json> <trace.json>"));
         w.WriteLine("      Deterministically replay recorded envelopes through OrgStepKernel.");
+        w.WriteLine(Cmd("replay", "<scenario.replay.json>"));
+        w.WriteLine("      Replay a model-checker counterexample against the runtime with scripted agents.");
         w.WriteLine();
         w.WriteLine(t.Bold("Learn, Curate & Certify"));
         w.WriteLine(Cmd("curate", "<spec.aorg> [--bindings <toml>] [--store <Mem>] [--list | --approve <i|all> | --reject <i|all>]"));
@@ -330,9 +332,10 @@ public static class AorgCliRunner
 
     private static async Task<int> CmdVerifyAsync(string[] args, TextWriter stdout, TextWriter stderr, CliTheme t, CliTheme et)
     {
-        if (args.Length < 1) { stderr.WriteLine("Usage: aorg verify <spec.aorg> [--emit-tla <dir>] [--backend bfs|tlc|apalache|z3] [--fail-on-vacuity] [--show-domains]"); return 1; }
+        if (args.Length < 1) { stderr.WriteLine("Usage: aorg verify <spec.aorg> [--emit-tla <dir>] [--emit-test <dir>] [--backend bfs|tlc|apalache|z3] [--fail-on-vacuity] [--show-domains]"); return 1; }
         var specPath = args[0];
         var emitTlaDir = GetOption(args, "--emit-tla");
+        var emitTestDir = GetOption(args, "--emit-test");
         var failOnVacuity = args.Contains("--fail-on-vacuity");
         var showDomains = args.Contains("--show-domains");
         var backend = (GetOption(args, "--backend") ?? "bfs").ToLowerInvariant();
@@ -410,6 +413,13 @@ public static class AorgCliRunner
                 await File.WriteAllTextAsync(tlaFile, content);
                 await File.WriteAllTextAsync(cfgFile, TlaEmitter.EmitTlcConfig(spec, v));
                 stdout.WriteLine($"{t.Cyan("[TLA+]")}   Emitted {tlaFile} + {cfgFile}");
+            }
+            if (emitTestDir is not null && rep.FailureKind is "SafetyInvariant" or "TemporalLiveness" && rep.CounterexampleTrace is { Count: > 0 })
+            {
+                var emitted = CounterexampleTestEmitter.Write(emitTestDir, spec, specPath, rep);
+                stdout.WriteLine($"{t.Cyan("[TEST]")}   Emitted {emitted.ScenarioPath} + {emitted.TestPath}");
+                if (emitted.Scenario.StepsWithoutEvent > 0)
+                    stdout.WriteLine($"  [{t.Warn("WARN")}] {emitted.Scenario.StepsWithoutEvent} counterexample step(s) carry no replayable event; the emitted test is inconclusive until they do.");
             }
             if (!rep.Passed)
             {
@@ -699,7 +709,9 @@ public static class AorgCliRunner
 
     private static async Task<int> CmdReplayAsync(string[] args, TextWriter stdout, TextWriter stderr)
     {
-        if (args.Length < 2) { stderr.WriteLine("Usage: aorg replay <bundle.orgir.json> <trace.json|trace.jsonl>"); return 1; }
+        if (args.Length == 1 || (args.Length > 0 && args[0].EndsWith(CounterexampleScenario.FileSuffix, StringComparison.OrdinalIgnoreCase)))
+            return await CmdReplayCounterexampleAsync(args[0], stdout);
+        if (args.Length < 2) { stderr.WriteLine("Usage: aorg replay <bundle.orgir.json> <trace.json|trace.jsonl> | aorg replay <scenario.replay.json>"); return 1; }
         var bundle = OrgBundle.FromManifestJson(await File.ReadAllTextAsync(args[0]), ProofPolicy.DevBfs);
         var traceRaw = (await File.ReadAllTextAsync(args[1])).Trim();
         var jsonOpts = new JsonSerializerOptions { PropertyNameCaseInsensitive = true };
@@ -779,6 +791,18 @@ public static class AorgCliRunner
 
         stdout.WriteLine($"Replayed {idx} envelope(s) with 0 invariant violations.");
         return 0;
+    }
+
+    private static async Task<int> CmdReplayCounterexampleAsync(string scenarioPath, TextWriter stdout)
+    {
+        var result = await CounterexampleReplayer.ReplayFileAsync(scenarioPath);
+        stdout.Write(result.Describe());
+        return result.Verdict switch
+        {
+            ReplayVerdict.Reproduced => 1,
+            ReplayVerdict.Inconclusive => 2,
+            _ => 0
+        };
     }
 
     private static async Task<int> CmdInitAsync(string[] args, TextWriter stdout, TextWriter stderr)
