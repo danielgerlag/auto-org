@@ -4,7 +4,7 @@
 #
 #   IMAGE_URI=<account>.dkr.ecr.<region>.amazonaws.com/aorg-server:<tag> ORG=path/to/org.aorg ./deploy.sh
 #
-# STACK (default aorg-eks), PROJECT_TAG, NODE_TYPE, NODE_COUNT. AWS_REGION / AWS_PROFILE as for the AWS CLI.
+# STACK (default aorg-eks), PROJECT_TAG, NODE_TYPE, NODE_ARCH (x86_64 or arm64 for Graviton NODE_TYPE), NODE_COUNT. AWS_REGION / AWS_PROFILE as for the AWS CLI.
 set -euo pipefail
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 STACK="${STACK:-aorg-eks}"
@@ -14,7 +14,7 @@ PROJECT_TAG="${PROJECT_TAG:-auto-org}"
 
 aws cloudformation deploy --stack-name "$STACK" --template-file "$DIR/cluster.yaml" \
   --capabilities CAPABILITY_IAM --tags "project=$PROJECT_TAG" \
-  --parameter-overrides "ProjectTag=$PROJECT_TAG" "NodeInstanceType=${NODE_TYPE:-t3.medium}" "NodeCount=${NODE_COUNT:-2}"
+  --parameter-overrides "ProjectTag=$PROJECT_TAG" "NodeInstanceType=${NODE_TYPE:-t3.medium}" "NodeArchitecture=${NODE_ARCH:-x86_64}" "NodeCount=${NODE_COUNT:-2}"
 aws eks update-kubeconfig --name "$STACK"
 
 kubectl apply -f - <<<"$(sed -n '1,/^---$/p' "$DIR/aorg.yaml" | sed '$d')"
