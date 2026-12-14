@@ -213,7 +213,7 @@ public static partial class OrgModelChecker
             if (!state.ActorStates.TryGetValue(a.TargetCollection, out var instances)) continue;
             foreach (var (key, fields) in instances)
             {
-                var instanceView = new Dictionary<string, object?>(fields, StringComparer.Ordinal);
+                var instanceView = new Dictionary<string, object?>(fields.Fields, StringComparer.Ordinal);
                 if (!instanceView.ContainsKey("escalated"))
                     instanceView["escalated"] = state.IsEscalated(key);
                 var env = new Dictionary<string, object?>(StringComparer.Ordinal) { [a.QuantifierVar] = instanceView };
@@ -229,7 +229,7 @@ public static partial class OrgModelChecker
         var ws = new WorldState();
         foreach (var actor in spec.Actors)
         {
-            ws.ActorStates[actor.Name] = new Dictionary<string, Dictionary<string, object?>>(StringComparer.Ordinal);
+            ws.ActorStates[actor.Name] = new Dictionary<string, Instance>(StringComparer.Ordinal);
             if (actor.KeyBy is null)
             {
                 EnsureActorInstance(ws, actor, OrgStepKernel.SingletonKey);
@@ -267,7 +267,7 @@ public static partial class OrgModelChecker
     {
         if (!ws.ActorStates.TryGetValue(actor.Name, out var byKey))
         {
-            byKey = new Dictionary<string, Dictionary<string, object?>>(StringComparer.Ordinal);
+            byKey = new Dictionary<string, Instance>(StringComparer.Ordinal);
             ws.ActorStates[actor.Name] = byKey;
         }
         if (!byKey.ContainsKey(key))
@@ -276,7 +276,7 @@ public static partial class OrgModelChecker
             var fields = new Dictionary<string, object?>(StringComparer.Ordinal);
             foreach (var sf in actor.StateFields)
                 fields[sf.Name] = ExprEvaluator.Evaluate(sf.DefaultValue, emptyEnv);
-            byKey[key] = fields;
+            byKey[key] = new Instance(fields);
         }
     }
 
@@ -442,7 +442,7 @@ public static partial class OrgModelChecker
             if (!state.ActorStates.TryGetValue(a.TargetCollection, out var instances)) yield break;
             foreach (var (key, fields) in instances)
             {
-                var view = new Dictionary<string, object?>(fields, StringComparer.Ordinal);
+                var view = new Dictionary<string, object?>(fields.Fields, StringComparer.Ordinal);
                 if (!view.ContainsKey("escalated"))
                     view["escalated"] = state.IsEscalated(key);
                 yield return new Dictionary<string, object?>(StringComparer.Ordinal) { [a.QuantifierVar] = view };

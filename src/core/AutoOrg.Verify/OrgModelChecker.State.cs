@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using System.Text;
 using AutoOrg.Core;
 
@@ -5,7 +6,32 @@ namespace AutoOrg.Verify;
 
 public static partial class OrgModelChecker
 {
-    private sealed record MsgEnvelope(string Sender, string Target, string MsgType, Dictionary<string, object?> Payload, int AgentTurn = 0);
+    private sealed record MsgEnvelope(string Sender, string Target, string MsgType, Dictionary<string, object?> Payload, int AgentTurn = 0)
+    {
+        // `with { AgentTurn = ... }` copies this, which is fine: it covers everything but AgentTurn.
+        private string? _rendered;
+        public string RenderedCore => _rendered ??= RenderMessageCore(new StringBuilder(), this, null);
+    }
+
+    /// <summary>An actor instance's committed fields; never mutated once part of a state (a turn commits a new one).</summary>
+    private sealed class Instance(Dictionary<string, object?> fields)
+    {
+        private string? _rendered;
+        public Dictionary<string, object?> Fields { get; } = fields;
+        public string Rendered
+        {
+            get
+            {
+                if (_rendered is null)
+                {
+                    var sb = new StringBuilder();
+                    AppendMap(sb, Fields, null);
+                    _rendered = sb.ToString();
+                }
+                return _rendered;
+            }
+        }
+    }
     private sealed record PendingApproval(string ActorName, string Key, string RoleName, string BoundHash);
     private sealed record ScheduledTick(string ActorName, string Key, string Name, bool IsRepeating);
     private sealed record TickCounter(bool IsReminder, string ActorName, string Key, string Name);
@@ -44,15 +70,25 @@ public static partial class OrgModelChecker
     private sealed partial class WorldState
     {
         // ActorName -> Key -> Field -> Value
-        public Dictionary<string, Dictionary<string, Dictionary<string, object?>>> ActorStates { get; init; } = new(StringComparer.Ordinal);
+        public Dictionary<string, Dictionary<string, Instance>> ActorStates { get; init; } = new(StringComparer.Ordinal);
         public List<MsgEnvelope> Mailbox { get; init; } = [];
-        public List<PendingApproval> Approvals { get; init; } = [];
-        public HashSet<ScheduledTick> ActiveTimers { get; init; } = [];
-        public HashSet<ScheduledTick> ActiveReminders { get; init; } = [];
-        public Dictionary<TickCounter, int> RepeatingTickCounts { get; init; } = [];
-        public List<SuspendedTurn> SuspendedTurns { get; init; } = [];
-        public HashSet<FiredInput> FiredWorldInputs { get; init; } = [];
-        public HashSet<Escalation> Escalations { get; init; } = [];
+        // Immutable, so clones share them until a transition changes one.
+        // Setting any of them drops the cached rendering of this part of the state.
+        private ImmutableList<PendingApproval> _approvals = [];
+        private ImmutableHashSet<ScheduledTick> _timers = [];
+        private ImmutableHashSet<ScheduledTick> _reminders = [];
+        private ImmutableDictionary<TickCounter, int> _tickCounts = ImmutableDictionary<TickCounter, int>.Empty;
+        private ImmutableList<SuspendedTurn> _suspended = [];
+        private ImmutableHashSet<FiredInput> _fired = [];
+        private ImmutableHashSet<Escalation> _escalations = [];
+        private string? _tailRendered;
+        public ImmutableList<PendingApproval> Approvals { get => _approvals; set { _approvals = value; _tailRendered = null; } }
+        public ImmutableHashSet<ScheduledTick> ActiveTimers { get => _timers; set { _timers = value; _tailRendered = null; } }
+        public ImmutableHashSet<ScheduledTick> ActiveReminders { get => _reminders; set { _reminders = value; _tailRendered = null; } }
+        public ImmutableDictionary<TickCounter, int> RepeatingTickCounts { get => _tickCounts; set { _tickCounts = value; _tailRendered = null; } }
+        public ImmutableList<SuspendedTurn> SuspendedTurns { get => _suspended; set { _suspended = value; _tailRendered = null; } }
+        public ImmutableHashSet<FiredInput> FiredWorldInputs { get => _fired; set { _fired = value; _tailRendered = null; } }
+        public ImmutableHashSet<Escalation> Escalations { get => _escalations; set { _escalations = value; _tailRendered = null; } }
         public int AgentStepCount { get; set; }
         public double CorrelationCostUsd { get; set; }
         public int CorrelationTokens { get; set; }
@@ -76,24 +112,26 @@ public static partial class OrgModelChecker
 
         public WorldState Clone()
         {
-            var actorsCopy = new Dictionary<string, Dictionary<string, Dictionary<string, object?>>>(ActorStates.Count, StringComparer.Ordinal);
+            var actorsCopy = new Dictionary<string, Dictionary<string, Instance>>(ActorStates.Count, StringComparer.Ordinal);
             foreach (var (an, byKey) in ActorStates)
-                actorsCopy[an] = new Dictionary<string, Dictionary<string, object?>>(byKey, StringComparer.Ordinal);
-            return new WorldState
+                actorsCopy[an] = new Dictionary<string, Instance>(byKey, StringComparer.Ordinal);
+            var copy = new WorldState
             {
                 ActorStates = actorsCopy,
                 Mailbox = new List<MsgEnvelope>(Mailbox),
-                Approvals = new List<PendingApproval>(Approvals),
-                ActiveTimers = new HashSet<ScheduledTick>(ActiveTimers),
-                ActiveReminders = new HashSet<ScheduledTick>(ActiveReminders),
-                RepeatingTickCounts = new Dictionary<TickCounter, int>(RepeatingTickCounts),
-                SuspendedTurns = new List<SuspendedTurn>(SuspendedTurns),
-                FiredWorldInputs = new HashSet<FiredInput>(FiredWorldInputs),
-                Escalations = new HashSet<Escalation>(Escalations),
+                Approvals = Approvals,
+                ActiveTimers = ActiveTimers,
+                ActiveReminders = ActiveReminders,
+                RepeatingTickCounts = RepeatingTickCounts,
+                SuspendedTurns = SuspendedTurns,
+                FiredWorldInputs = FiredWorldInputs,
+                Escalations = Escalations,
                 AgentStepCount = AgentStepCount,
                 CorrelationCostUsd = CorrelationCostUsd,
                 CorrelationTokens = CorrelationTokens
             };
+            copy._tailRendered = _tailRendered;
+            return copy;
         }
 
         /// <summary>
@@ -103,8 +141,8 @@ public static partial class OrgModelChecker
         /// </summary>
         public void Render(StringBuilder sb, Func<string, string>? map, Func<IReadOnlyList<ActorStmt>, int> blockId)
         {
-            var items = new List<string>();
-            var item = new StringBuilder();
+            var items = s_items ??= [];
+            var item = s_item ??= new StringBuilder();
             foreach (var an in ActorStates.Keys.OrderBy(x => x, StringComparer.Ordinal))
             {
                 sb.Append(an).Append('{');
@@ -114,7 +152,10 @@ public static partial class OrgModelChecker
                     item.Clear();
                     AppendString(item, k, map);
                     item.Append(':');
-                    AppendMap(item, fields, map);
+                    if (map is null)
+                        item.Append(fields.Rendered);
+                    else
+                        AppendMap(item, fields.Fields, map);
                     items.Add(item.ToString());
                 }
                 AppendSorted(sb, items);
@@ -125,96 +166,110 @@ public static partial class OrgModelChecker
             items.Clear();
             foreach (var m in Mailbox)
             {
+                if (map is null)
+                {
+                    items.Add(m.AgentTurn > 0 ? $"{m.RenderedCore}#{m.AgentTurn}" : m.RenderedCore);
+                    continue;
+                }
                 item.Clear();
-                item.Append(m.Sender).Append("->").Append(m.Target).Append(':').Append(m.MsgType);
-                AppendMap(item, m.Payload, map);
+                RenderMessageCore(item, m, map);
                 if (m.AgentTurn > 0) item.Append('#').Append(m.AgentTurn);
                 items.Add(item.ToString());
             }
             AppendSorted(sb, items);
 
-            if (Approvals.Count > 0)
+            if (map is null && _tailRendered is not null)
             {
-                sb.Append("|A:");
-                items.Clear();
-                foreach (var a in Approvals)
-                {
-                    item.Clear();
-                    item.Append(a.ActorName).Append(':');
-                    AppendString(item, a.Key, map);
-                    item.Append(':').Append(a.RoleName).Append(':');
-                    AppendString(item, a.BoundHash, map);
-                    items.Add(item.ToString());
-                }
-                AppendSorted(sb, items);
+                sb.Append(_tailRendered);
             }
-            RenderTicks(sb, "|TM:", ActiveTimers, map, items, item);
-            RenderTicks(sb, "|RM:", ActiveReminders, map, items, item);
-            if (RepeatingTickCounts.Count > 0)
+            else
             {
-                sb.Append("|FT:");
-                items.Clear();
-                foreach (var (t, n) in RepeatingTickCounts)
+                var tb = new StringBuilder();
+                if (Approvals.Count > 0)
                 {
-                    item.Clear();
-                    item.Append(t.IsReminder ? "rm:" : "tm:").Append(t.ActorName).Append(':');
-                    AppendString(item, t.Key, map);
-                    item.Append(':').Append(t.Name).Append('=').Append(n);
-                    items.Add(item.ToString());
+                    tb.Append("|A:");
+                    items.Clear();
+                    foreach (var a in Approvals)
+                    {
+                        item.Clear();
+                        item.Append(a.ActorName).Append(':');
+                        AppendString(item, a.Key, map);
+                        item.Append(':').Append(a.RoleName).Append(':');
+                        AppendString(item, a.BoundHash, map);
+                        items.Add(item.ToString());
+                    }
+                    AppendSorted(tb, items);
                 }
-                AppendSorted(sb, items);
-            }
-            if (SuspendedTurns.Count > 0)
-            {
-                sb.Append("|ST:");
-                items.Clear();
-                foreach (var s in SuspendedTurns)
+                RenderTicks(tb, "|TM:", ActiveTimers, map, items, item);
+                RenderTicks(tb, "|RM:", ActiveReminders, map, items, item);
+                if (RepeatingTickCounts.Count > 0)
                 {
-                    item.Clear();
-                    var env = s.Session.Envelope;
-                    item.Append(s.Session.Actor.Name).Append(':');
-                    AppendString(item, s.Session.EntityKey, map);
-                    item.Append(':').Append(env.Sender).Append(':').Append(env.MsgType);
-                    AppendMap(item, env.Payload, map);
-                    item.Append(s.PendingKind).Append(':').Append(s.PendingName);
-                    s.Session.DescribeContinuation(item, blockId, (b, v) => AppendValue(b, v, map));
-                    items.Add(item.ToString());
+                    tb.Append("|FT:");
+                    items.Clear();
+                    foreach (var (t, n) in RepeatingTickCounts)
+                    {
+                        item.Clear();
+                        item.Append(t.IsReminder ? "rm:" : "tm:").Append(t.ActorName).Append(':');
+                        AppendString(item, t.Key, map);
+                        item.Append(':').Append(t.Name).Append('=').Append(n);
+                        items.Add(item.ToString());
+                    }
+                    AppendSorted(tb, items);
                 }
-                AppendSorted(sb, items);
-            }
-            if (FiredWorldInputs.Count > 0)
-            {
-                sb.Append("|W:");
-                items.Clear();
-                foreach (var f in FiredWorldInputs)
+                if (SuspendedTurns.Count > 0)
                 {
-                    item.Clear();
-                    item.Append(f.Ext).Append('@');
-                    AppendString(item, f.Group, map);
-                    AppendMap(item, f.Payload, map);
-                    items.Add(item.ToString());
+                    tb.Append("|ST:");
+                    items.Clear();
+                    foreach (var s in SuspendedTurns)
+                    {
+                        item.Clear();
+                        var env = s.Session.Envelope;
+                        item.Append(s.Session.Actor.Name).Append(':');
+                        AppendString(item, s.Session.EntityKey, map);
+                        item.Append(':').Append(env.Sender).Append(':').Append(env.MsgType);
+                        AppendMap(item, env.Payload, map);
+                        item.Append(s.PendingKind).Append(':').Append(s.PendingName);
+                        s.Session.DescribeContinuation(item, blockId, (b, v) => AppendValue(b, v, map));
+                        items.Add(item.ToString());
+                    }
+                    AppendSorted(tb, items);
                 }
-                AppendSorted(sb, items);
-            }
-            if (Escalations.Count > 0)
-            {
-                sb.Append("|E:");
-                items.Clear();
-                foreach (var e in Escalations)
+                if (FiredWorldInputs.Count > 0)
                 {
-                    item.Clear();
-                    item.Append(e.Role).Append(':');
-                    AppendString(item, e.Key, map);
-                    items.Add(item.ToString());
+                    tb.Append("|W:");
+                    items.Clear();
+                    foreach (var f in FiredWorldInputs)
+                    {
+                        item.Clear();
+                        item.Append(f.Ext).Append('@');
+                        AppendString(item, f.Group, map);
+                        AppendMap(item, f.Payload, map);
+                        items.Add(item.ToString());
+                    }
+                    AppendSorted(tb, items);
                 }
-                AppendSorted(sb, items);
+                if (Escalations.Count > 0)
+                {
+                    tb.Append("|E:");
+                    items.Clear();
+                    foreach (var e in Escalations)
+                    {
+                        item.Clear();
+                        item.Append(e.Role).Append(':');
+                        AppendString(item, e.Key, map);
+                        items.Add(item.ToString());
+                    }
+                    AppendSorted(tb, items);
+                }
+                if (map is null) _tailRendered = tb.ToString();
+                sb.Append(tb);
             }
             sb.Append("|S:").Append(AgentStepCount);
             sb.Append("|C:").Append(CorrelationCostUsd.ToString("R", System.Globalization.CultureInfo.InvariantCulture));
             sb.Append("|T:").Append(CorrelationTokens);
         }
 
-        private static void RenderTicks(StringBuilder sb, string tag, HashSet<ScheduledTick> ticks, Func<string, string>? map, List<string> items, StringBuilder item)
+        private static void RenderTicks(StringBuilder sb, string tag, ImmutableHashSet<ScheduledTick> ticks, Func<string, string>? map, List<string> items, StringBuilder item)
         {
             if (ticks.Count == 0) return;
             sb.Append(tag);
@@ -235,9 +290,9 @@ public static partial class OrgModelChecker
             var parts = new List<string>();
             foreach (var (an, byKey) in ActorStates)
             {
-                foreach (var (k, fields) in byKey)
+                foreach (var (k, inst) in byKey)
                 {
-                    var fstr = string.Join(", ", fields.Select(kv =>
+                    var fstr = string.Join(", ", inst.Fields.Select(kv =>
                         kv.Value is IEnumerable<string> hs
                             ? $"{kv.Key}={{{string.Join(",", hs)}}}"
                             : $"{kv.Key}={kv.Value}"));
@@ -249,6 +304,16 @@ public static partial class OrgModelChecker
             return string.Join(" | ", parts);
         }
     }
+
+    private static string RenderMessageCore(StringBuilder item, MsgEnvelope m, Func<string, string>? map)
+    {
+        item.Append(m.Sender).Append("->").Append(m.Target).Append(':').Append(m.MsgType);
+        AppendMap(item, m.Payload, map);
+        return item.ToString();
+    }
+
+    [ThreadStatic] private static List<string>? s_items;
+    [ThreadStatic] private static StringBuilder? s_item;
 
     private static void AppendSorted(StringBuilder sb, List<string> items)
     {

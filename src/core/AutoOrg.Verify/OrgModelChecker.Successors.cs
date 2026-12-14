@@ -30,6 +30,10 @@ public static partial class OrgModelChecker
         public int AgentStepTokens { get; init; }
         public required FairnessClasses Fairness { get; init; }
         public Dictionary<IReadOnlyList<ActorStmt>, int> BlockIds { get; } = new(ReferenceEqualityComparer.Instance);
+        /// <summary>Per `world_emit` declaration: every payload it can send, its key group, and its fired-input marker.</summary>
+        public Dictionary<int, List<(Dictionary<string, object?> Payload, string Group, FiredInput Fired)>> WorldCandidates { get; } = [];
+        /// <summary>Agent emit payloads per message type and pinned correlation-key values.</summary>
+        public Dictionary<string, List<Dictionary<string, object?>>> AgentPayloads { get; } = new(StringComparer.Ordinal);
         /// <summary>Null while replaying a trace, so reconstruction doesn't count as coverage.</summary>
         public CoverageTracker? Cov { get; set; }
 
@@ -159,25 +163,34 @@ public static partial class OrgModelChecker
     private static void ExpandWorldInputs(CheckerContext ctx, WorldState curr, List<Successor> successors)
     {
         if (curr.PendingCount >= ctx.MaxMailbox) return;
+        var firedPerGroup = new Dictionary<(int, string), int>();
+        foreach (var f in curr.FiredWorldInputs)
+            firedPerGroup[(f.Ext, f.Group)] = firedPerGroup.GetValueOrDefault((f.Ext, f.Group)) + 1;
         for (int ei = 0; ei < ctx.Verify.ExternalEmits.Count; ei++)
         {
             var ext = ctx.Verify.ExternalEmits[ei];
             if (!ctx.Msgs.TryGetValue(ext.MsgType, out var mdecl)) continue;
-            foreach (var payload in EnumerateMessagePayloads(mdecl, ctx.Domains))
+            if (!ctx.WorldCandidates.TryGetValue(ei, out var candidates))
             {
-                var group = WorldInputKey(ext, mdecl, payload, ctx.Actors);
-                var fired = new FiredInput(ei, group, payload);
+                candidates = [];
+                foreach (var pl in EnumerateMessagePayloads(mdecl, ctx.Domains))
+                {
+                    var g = WorldInputKey(ext, mdecl, pl, ctx.Actors);
+                    candidates.Add((pl, g, new FiredInput(ei, g, pl)));
+                }
+                ctx.WorldCandidates[ei] = candidates;
+            }
+            foreach (var (payload, group, fired) in candidates)
+            {
                 if (curr.FiredWorldInputs.Contains(fired)) continue;
-                int inGroup = 0;
-                foreach (var f in curr.FiredWorldInputs) if (f.Ext == ei && f.Group == group) inGroup++;
-                if (inGroup >= ctx.MaxWorldPerKey)
+                if (firedPerGroup.GetValueOrDefault((ei, group)) >= ctx.MaxWorldPerKey)
                 {
                     ctx.Cov?.LimitReached($"World inputs were limited to {ctx.MaxWorldPerKey} per key for `world_emit {ext.ExternalName} : {ext.MsgType} -> {ext.TargetActor}`; raise `{MaxWorldInputsPerKeyBound}` to explore longer input sequences.");
                     continue;
                 }
 
                 var ns = curr.Clone();
-                ns.FiredWorldInputs.Add(fired);
+                ns.FiredWorldInputs = ns.FiredWorldInputs.Add(fired);
                 ns.Mailbox.Add(new MsgEnvelope(ext.ExternalName, ext.TargetActor, ext.MsgType, payload));
                 successors.Add(new Successor
                 {
@@ -252,7 +265,7 @@ public static partial class OrgModelChecker
 
     private static void StartTurn(CheckerContext ctx, TurnRun run, List<Successor> successors)
     {
-        var committed = new ActorInstanceState(run.PreTurn.ActorStates[run.Actor.Name][run.Key]);
+        var committed = new ActorInstanceState(run.PreTurn.ActorStates[run.Actor.Name][run.Key].Fields);
         var session = ctx.Kernel.BeginTurn(run.Actor, run.Key, committed, run.Envelope);
         session.ConditionObserver = (stmt, held) =>
         {
@@ -284,7 +297,7 @@ public static partial class OrgModelChecker
                 {
                     var parked = run.PreTurn.Clone();
                     parked.CorrelationCostUsd = Math.Round(parked.CorrelationCostUsd + extraCost + cost, 6);
-                    parked.SuspendedTurns.Add(new SuspendedTurn(session.Fork(), need, kind, name));
+                    parked.SuspendedTurns = parked.SuspendedTurns.Add(new SuspendedTurn(session.Fork(), need, kind, name));
                     Emit(ctx, run, parked, $"{desc} [reentrant-yield {yieldTag}]", effects, TurnOutcome.Suspended, successors);
                 }
                 foreach (var (value, label, tunables) in candidates)
@@ -328,7 +341,7 @@ public static partial class OrgModelChecker
             {
                 var next = run.PreTurn.Clone();
                 double cost = extraCost;
-                next.ActorStates[run.Actor.Name][run.Key] = c.NewState.Fields;
+                next.ActorStates[run.Actor.Name][run.Key] = new Instance(c.NewState.Fields);
                 ApplyOutbox(ctx, next, run.Actor, run.Key, c.Outbox, ref cost);
                 next.CorrelationCostUsd = Math.Round(next.CorrelationCostUsd + cost, 6);
                 Emit(ctx, run, next, desc, effects, TurnOutcome.Committed, successors);
@@ -348,31 +361,31 @@ public static partial class OrgModelChecker
                     break;
                 case RequestApprovalOutbox ra:
                     var pa = new PendingApproval(actor.Name, key, ra.RoleName, ra.BoundHash);
-                    if (!next.Approvals.Contains(pa)) next.Approvals.Add(pa);
+                    if (!next.Approvals.Contains(pa)) next.Approvals = next.Approvals.Add(pa);
                     break;
                 case EscalateOutbox esc:
-                    next.Escalations.Add(new Escalation(esc.RoleName, key));
+                    next.Escalations = next.Escalations.Add(new Escalation(esc.RoleName, key));
                     break;
                 case InvokeIrreversibleToolOutbox call:
                     cost += ctx.Tools.GetValueOrDefault(call.ToolName)?.CostUsd ?? 0.0;
                     break;
                 case ScheduleTimerOutbox st:
-                    next.ActiveTimers.RemoveWhere(t => t.ActorName == actor.Name && t.Key == key && t.Name == st.TimerName);
-                    next.RepeatingTickCounts.Remove(new TickCounter(false, actor.Name, key, st.TimerName));
-                    next.ActiveTimers.Add(new ScheduledTick(actor.Name, key, st.TimerName, st.EveryDuration is not null));
+                    next.ActiveTimers = next.ActiveTimers.Except(next.ActiveTimers.Where(t => t.ActorName == actor.Name && t.Key == key && t.Name == st.TimerName));
+                    next.RepeatingTickCounts = next.RepeatingTickCounts.Remove(new TickCounter(false, actor.Name, key, st.TimerName));
+                    next.ActiveTimers = next.ActiveTimers.Add(new ScheduledTick(actor.Name, key, st.TimerName, st.EveryDuration is not null));
                     break;
                 case CancelTimerOutbox ct:
-                    next.ActiveTimers.RemoveWhere(t => t.ActorName == actor.Name && t.Key == key && t.Name == ct.TimerName);
-                    next.RepeatingTickCounts.Remove(new TickCounter(false, actor.Name, key, ct.TimerName));
+                    next.ActiveTimers = next.ActiveTimers.Except(next.ActiveTimers.Where(t => t.ActorName == actor.Name && t.Key == key && t.Name == ct.TimerName));
+                    next.RepeatingTickCounts = next.RepeatingTickCounts.Remove(new TickCounter(false, actor.Name, key, ct.TimerName));
                     break;
                 case ScheduleReminderOutbox sr:
-                    next.ActiveReminders.RemoveWhere(r => r.ActorName == actor.Name && r.Key == key && r.Name == sr.ReminderName);
-                    next.RepeatingTickCounts.Remove(new TickCounter(true, actor.Name, key, sr.ReminderName));
-                    next.ActiveReminders.Add(new ScheduledTick(actor.Name, key, sr.ReminderName, sr.EveryDuration is not null));
+                    next.ActiveReminders = next.ActiveReminders.Except(next.ActiveReminders.Where(r => r.ActorName == actor.Name && r.Key == key && r.Name == sr.ReminderName));
+                    next.RepeatingTickCounts = next.RepeatingTickCounts.Remove(new TickCounter(true, actor.Name, key, sr.ReminderName));
+                    next.ActiveReminders = next.ActiveReminders.Add(new ScheduledTick(actor.Name, key, sr.ReminderName, sr.EveryDuration is not null));
                     break;
                 case CancelReminderOutbox cr:
-                    next.ActiveReminders.RemoveWhere(r => r.ActorName == actor.Name && r.Key == key && r.Name == cr.ReminderName);
-                    next.RepeatingTickCounts.Remove(new TickCounter(true, actor.Name, key, cr.ReminderName));
+                    next.ActiveReminders = next.ActiveReminders.Except(next.ActiveReminders.Where(r => r.ActorName == actor.Name && r.Key == key && r.Name == cr.ReminderName));
+                    next.RepeatingTickCounts = next.RepeatingTickCounts.Remove(new TickCounter(true, actor.Name, key, cr.ReminderName));
                     break;
             }
         }
@@ -478,7 +491,7 @@ public static partial class OrgModelChecker
         // Harness turn/step cap ensures bounded execution -> deterministic escalation.
         if (curr.AgentStepCount >= ctx.MaxAgentSteps)
         {
-            baseNext.Escalations.Add(new Escalation(agent.EscalatesToRole, corrKey));
+            baseNext.Escalations = baseNext.Escalations.Add(new Escalation(agent.EscalatesToRole, corrKey));
             successors.Add(new Successor
             {
                 Next = baseNext,
@@ -500,7 +513,7 @@ public static partial class OrgModelChecker
         if (breached is not null)
         {
             bool escalates = string.Equals(breached.OnExceededAction, "escalate", StringComparison.OrdinalIgnoreCase) && breached.EscalateRole is not null;
-            if (escalates) baseNext.Escalations.Add(new Escalation(breached.EscalateRole!, corrKey));
+            if (escalates) baseNext.Escalations = baseNext.Escalations.Add(new Escalation(breached.EscalateRole!, corrKey));
             successors.Add(new Successor
             {
                 Next = baseNext,
@@ -523,7 +536,7 @@ public static partial class OrgModelChecker
         foreach (var route in agent.Emits)
         {
             if (!ctx.Msgs.TryGetValue(route.MsgType, out var outDecl)) continue;
-            foreach (var outPayload in EnumerateMessagePayloads(outDecl, ctx.Domains, ctx.PinAgentKeys ? env.Payload : null))
+            foreach (var outPayload in AgentEmitPayloads(ctx, outDecl, env.Payload))
             {
                 foreach (var tgt in route.Targets)
                 foreach (var toolSpend in toolSpends)
@@ -564,7 +577,7 @@ public static partial class OrgModelChecker
 
         // Demonic choice B: the agent escalates to its declared human role.
         var esc = baseNext.Clone();
-        esc.Escalations.Add(new Escalation(agent.EscalatesToRole, corrKey));
+        esc.Escalations = esc.Escalations.Add(new Escalation(agent.EscalatesToRole, corrKey));
         successors.Add(new Successor
         {
             Next = esc,
@@ -574,6 +587,24 @@ public static partial class OrgModelChecker
             FairClass = cls,
             Component = corrKey
         });
+    }
+
+    private static List<Dictionary<string, object?>> AgentEmitPayloads(CheckerContext ctx, MsgDecl outDecl, Dictionary<string, object?> inbound)
+    {
+        var key = new System.Text.StringBuilder(outDecl.Name);
+        if (ctx.PinAgentKeys)
+        {
+            foreach (var f in outDecl.Fields)
+            {
+                if (f.TypeName != "Id" || !inbound.TryGetValue(f.Name, out var v) || v is null or "") continue;
+                key.Append('|').Append(f.Name).Append('=');
+                AppendValue(key, v, null);
+            }
+        }
+        var k = key.ToString();
+        if (!ctx.AgentPayloads.TryGetValue(k, out var list))
+            ctx.AgentPayloads[k] = list = EnumerateMessagePayloads(outDecl, ctx.Domains, ctx.PinAgentKeys ? inbound : null);
+        return list;
     }
 
     private static void ExpandApprovals(CheckerContext ctx, WorldState curr, List<Successor> successors)
@@ -587,7 +618,7 @@ public static partial class OrgModelChecker
             if (curr.PendingCount < ctx.MaxMailbox)
             {
                 var approveState = curr.Clone();
-                approveState.Approvals.RemoveAt(ai);
+                approveState.Approvals = approveState.Approvals.RemoveAt(ai);
                 approveState.Mailbox.Add(new MsgEnvelope(pending.RoleName, pending.ActorName, "ApprovalGranted", BuildApprovalPayload(pending, ctx.Actors.GetValueOrDefault(pending.ActorName))));
                 successors.Add(new Successor
                 {
@@ -602,10 +633,10 @@ public static partial class OrgModelChecker
 
             // Choice 2: the role rejects or hits its SLA timeout.
             var timeoutState = curr.Clone();
-            timeoutState.Approvals.RemoveAt(ai);
+            timeoutState.Approvals = timeoutState.Approvals.RemoveAt(ai);
             if (ctx.Roles.TryGetValue(pending.RoleName, out var rdecl) && rdecl.TimeoutAction == "escalate" && rdecl.EscalateTarget is not null)
             {
-                timeoutState.Approvals.Add(pending with { RoleName = rdecl.EscalateTarget });
+                timeoutState.Approvals = timeoutState.Approvals.Add(pending with { RoleName = rdecl.EscalateTarget });
                 successors.Add(new Successor
                 {
                     Next = timeoutState,
@@ -618,7 +649,7 @@ public static partial class OrgModelChecker
             }
             else
             {
-                timeoutState.Escalations.Add(new Escalation(pending.RoleName, pending.Key));
+                timeoutState.Escalations = timeoutState.Escalations.Add(new Escalation(pending.RoleName, pending.Key));
                 successors.Add(new Successor
                 {
                     Next = timeoutState,
@@ -645,14 +676,14 @@ public static partial class OrgModelChecker
             if (handler is not null && (!tm.IsRepeating || firedCount < ctx.MaxRepeatTicks))
             {
                 var fire = curr.Clone();
-                if (!tm.IsRepeating) fire.ActiveTimers.Remove(tm);
-                else fire.RepeatingTickCounts[counter] = firedCount + 1;
+                if (!tm.IsRepeating) fire.ActiveTimers = fire.ActiveTimers.Remove(tm);
+                else fire.RepeatingTickCounts = fire.RepeatingTickCounts.SetItem(counter, firedCount + 1);
                 StartTick(ctx, curr, fire, actor, tm, handler, TurnKind.Timer, successors);
             }
 
             // Choice B: the ephemeral timer is silently lost on actor deactivation / pod crash.
             var drop = curr.Clone();
-            drop.ActiveTimers.Remove(tm);
+            drop.ActiveTimers = drop.ActiveTimers.Remove(tm);
             successors.Add(new Successor
             {
                 Next = drop,
@@ -677,8 +708,8 @@ public static partial class OrgModelChecker
             if (rm.IsRepeating && firedCount >= ctx.MaxRepeatTicks) continue;
 
             var fire = curr.Clone();
-            if (!rm.IsRepeating) fire.ActiveReminders.Remove(rm);
-            else fire.RepeatingTickCounts[counter] = firedCount + 1;
+            if (!rm.IsRepeating) fire.ActiveReminders = fire.ActiveReminders.Remove(rm);
+            else fire.RepeatingTickCounts = fire.RepeatingTickCounts.SetItem(counter, firedCount + 1);
             StartTick(ctx, curr, fire, actor, rm, handler, TurnKind.Reminder, successors);
         }
     }
@@ -716,11 +747,11 @@ public static partial class OrgModelChecker
             foreach (var (value, label, tunables) in candidates)
             {
                 var resumed = curr.Clone();
-                resumed.SuspendedTurns.RemoveAt(si);
+                resumed.SuspendedTurns = resumed.SuspendedTurns.RemoveAt(si);
                 EnsureActorInstance(resumed, actor, session0.EntityKey);
                 var session = session0.Fork();
                 // The runtime re-acquires the actor lock and rebases the turn onto the latest committed state.
-                session.RebaseState(new ActorInstanceState(resumed.ActorStates[actor.Name][session0.EntityKey]));
+                session.RebaseState(new ActorInstanceState(resumed.ActorStates[actor.Name][session0.EntityKey].Fields));
                 var run = new TurnRun
                 {
                     PreTurn = resumed,

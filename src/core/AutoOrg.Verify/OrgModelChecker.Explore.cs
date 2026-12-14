@@ -15,7 +15,8 @@ public static partial class OrgModelChecker
         public readonly record struct Edge(int To, int Class);
 
         public List<int> Parent { get; } = [];
-        public List<VerificationStep?> Step { get; } = [];
+        /// <summary>Fairness class of the step from the parent, used to re-find that step when replaying a trace.</summary>
+        public List<int> ParentClass { get; } = [];
         public List<Fp128> Fp { get; } = [];
         public Dictionary<Fp128, int> Index { get; } = [];
         public bool KeepEdges { get; } = keepEdges;
@@ -25,11 +26,11 @@ public static partial class OrgModelChecker
 
         public int Count => Parent.Count;
 
-        public int Add(Fp128 fp, int parent, VerificationStep? step, int classWords)
+        public int Add(Fp128 fp, int parent, int parentClass, int classWords)
         {
             int id = Parent.Count;
             Parent.Add(parent);
-            Step.Add(step);
+            ParentClass.Add(parentClass);
             Fp.Add(fp);
             Index[fp] = id;
             if (KeepEdges)
@@ -41,13 +42,13 @@ public static partial class OrgModelChecker
             return id;
         }
 
-        public List<VerificationStep> TraceTo(int id)
+        public List<(int From, int To, int Class)> PathTo(int id)
         {
-            var steps = new List<VerificationStep>();
+            var path = new List<(int, int, int)>();
             for (int i = id; i > 0; i = Parent[i])
-                steps.Add(Step[i]!);
-            steps.Reverse();
-            return steps;
+                path.Add((Parent[i], i, ParentClass[i]));
+            path.Reverse();
+            return path;
         }
     }
 
@@ -65,7 +66,7 @@ public static partial class OrgModelChecker
         int classWords = (ctx.Fairness.Names.Count + 63) / 64 + 1;
         var graph = new StateGraph(verify.Temporals.Count > 0);
         var sb = new StringBuilder(1024);
-        graph.Add(Fingerprint(ctx, reductions, initial, sb), -1, null, classWords);
+        graph.Add(Fingerprint(ctx, reductions, initial, sb), -1, -1, classWords);
         var queue = new Queue<(WorldState State, int Id)>();
         queue.Enqueue((initial, 0));
 
@@ -89,7 +90,7 @@ public static partial class OrgModelChecker
 
             var violated = CheckAssertions(curr, verify.Invariants);
             if (violated is not null)
-                return Report(false, violated, "SafetyInvariant", graph.TraceTo(ci));
+                return Report(false, violated, "SafetyInvariant", ReplayPath(ctx, reductions, graph, initial, graph.PathTo(ci)));
             ctx.Cov?.ObserveState(curr);
             if (graph.KeepEdges)
             {
@@ -104,9 +105,7 @@ public static partial class OrgModelChecker
             {
                 if (s.Failure is null) continue;
                 transitions++;
-                var trace = graph.TraceTo(ci);
-                trace.Add(MakeStep(s));
-                return Report(false, s.Failure, s.FailureKind, trace);
+                return Report(false, s.Failure, s.FailureKind, ReplayPath(ctx, reductions, graph, initial, graph.PathTo(ci), s));
             }
 
             var chosen = reductions.Por is { } por ? por.Select(ctx, reductions, curr, successors, graph, sb) : null;
@@ -117,7 +116,7 @@ public static partial class OrgModelChecker
                 var fp = Fingerprint(ctx, reductions, s.Next, sb);
                 if (!graph.Index.TryGetValue(fp, out var ni))
                 {
-                    ni = graph.Add(fp, ci, MakeStep(s), classWords);
+                    ni = graph.Add(fp, ci, s.FairClass, classWords);
                     queue.Enqueue((s.Next, ni));
                 }
                 if (graph.KeepEdges)
@@ -390,7 +389,7 @@ public static partial class OrgModelChecker
     /// Re-executes a path of state ids from the initial state to recover the concrete steps (states aren't stored).
     /// Each edge is matched by fingerprint and fairness class among the successors of the current concrete state.
     /// </summary>
-    private static List<VerificationStep> ReplayPath(CheckerContext ctx, ReductionPlan plan, StateGraph g, WorldState initial, IEnumerable<(int From, int To, int Class)> path)
+    private static List<VerificationStep> ReplayPath(CheckerContext ctx, ReductionPlan plan, StateGraph g, WorldState initial, IEnumerable<(int From, int To, int Class)> path, Successor? failing = null)
     {
         var saved = ctx.Cov;
         ctx.Cov = null;
@@ -406,6 +405,14 @@ public static partial class OrgModelChecker
                     ?? throw new InvalidOperationException("Counterexample reconstruction diverged from the explored state graph.");
                 steps.Add(MakeStep(match));
                 cur = match.Next;
+            }
+            if (failing is not null)
+            {
+                // The failing transition itself, taken from the replayed state (a symmetric image of where it was found).
+                var target = Fingerprint(ctx, plan, failing.Next, sb);
+                var match = Expand(ctx, cur).FirstOrDefault(s => s.FailureKind == failing.FailureKind && Fingerprint(ctx, plan, s.Next, sb) == target)
+                    ?? throw new InvalidOperationException("Counterexample reconstruction diverged from the explored state graph.");
+                steps.Add(MakeStep(match));
             }
             return steps;
         }
