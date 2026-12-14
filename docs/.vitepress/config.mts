@@ -16,13 +16,13 @@ const aorgLanguage = {
 export default defineConfig({
   title: 'auto-org',
   description: 'Autonomous Organization Language (.aorg). Prompting is advice. Topology is law.',
-  base: '/auto-org/',
+  base: '/',
   appearance: 'dark',
   lastUpdated: true,
   cleanUrls: true,
 
   head: [
-    ['link', { rel: 'icon', type: 'image/svg+xml', href: '/auto-org/logo.svg' }],
+    ['link', { rel: 'icon', type: 'image/svg+xml', href: '/logo.svg' }],
     ['meta', { name: 'theme-color', content: '#080d18' }]
   ],
 
