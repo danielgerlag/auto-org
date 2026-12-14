@@ -22,7 +22,7 @@ JOBS = {
 DOTNET = {"dotnet", "orleans", "persistence", "binaries"}
 RULES = (
     (("src/core/*",), DOTNET | {"python"}),
-    (("src/maf/*",), DOTNET),
+    (("src/maf/*",), DOTNET | {"python"}),
     (("src/python/*",), {"python", "persistence", "dotnet"}),
     (("src/langgraph/*",), {"python", "persistence"}),
     (("tests/*",), {"dotnet", "orleans", "persistence", "python"}),

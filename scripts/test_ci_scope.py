@@ -21,7 +21,9 @@ class ScopeTests(unittest.TestCase):
         cases = {
             "src/core/AutoOrg.Core/OrgStepKernel.cs": set(JOBS) - {"helm"},
             "src/maf/AutoOrg.Server/Program.cs":
-                {"dotnet", "orleans", "persistence", "binaries"},
+                {"dotnet", "orleans", "persistence", "binaries", "python"},
+            "src/maf/AutoOrg.Runtime.Maf/TypedContractAdapters.cs":
+                {"dotnet", "orleans", "persistence", "binaries", "python"},
             "src/python/autoorg-core/autoorg_core/kernel.py":
                 {"python", "persistence", "dotnet"},
             "src/langgraph/autoorg/engine.py": {"python", "persistence"},
