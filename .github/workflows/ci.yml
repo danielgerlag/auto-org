@@ -6,6 +6,16 @@ on:
   pull_request:
 
 jobs:
+  orleans-providers:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+      - name: Verify PostgreSQL and Redis Orleans providers end to end
+        run: bash scripts/verify_orleans.sh
+
   persistence-contracts:
     runs-on: ubuntu-latest
     steps:

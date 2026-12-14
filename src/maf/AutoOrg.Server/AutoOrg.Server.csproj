@@ -39,6 +39,12 @@
     <PackageReference Include="Microsoft.Orleans.Clustering.AzureStorage" Version="10.4.2" />
     <PackageReference Include="Microsoft.Orleans.Persistence.AzureStorage" Version="10.4.2" />
     <PackageReference Include="Microsoft.Orleans.Reminders.AzureStorage" Version="10.4.2" />
+    <PackageReference Include="Microsoft.Orleans.Clustering.AdoNet" Version="10.4.2" />
+    <PackageReference Include="Microsoft.Orleans.Persistence.AdoNet" Version="10.4.2" />
+    <PackageReference Include="Microsoft.Orleans.Reminders.AdoNet" Version="10.4.2" />
+    <PackageReference Include="Microsoft.Orleans.Clustering.Redis" Version="10.4.2" />
+    <PackageReference Include="Microsoft.Orleans.Persistence.Redis" Version="10.4.2" />
+    <PackageReference Include="Microsoft.Orleans.Reminders.Redis" Version="10.4.2" />
     <PackageReference Include="Wasmtime" Version="50.0.1" />
   </ItemGroup>
 

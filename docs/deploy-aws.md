@@ -115,7 +115,7 @@ Internet ──► Application Load Balancer :80
 | Log Analytics | CloudWatch Logs (`/ecs/<stack>`, prefixes `aorg/` and `tool-sink/`) | Checked |
 | Managed Identity to Foundry | ECS task role to Bedrock | Checked for Amazon Nova Lite. See [Bedrock](#3-models-on-amazon-bedrock) |
 | AKS headless Service | Cloud Map private DNS | Tool-sink DNS was used. ⚠️ Rendezvous on the `aorg` record was not run |
-| Azure Table (Orleans) | No AWS Orleans provider in this repo | `--cluster orleans` needs Azure Table today. Use `AORG_CLUSTER=none` on AWS |
+| Azure Table (Orleans) | PostgreSQL (RDS/Aurora) or Redis (ElastiCache/MemoryDB, with suitable durability) | Set `AORG_CLUSTER=orleans`, `ORLEANS_PROVIDER=postgres` or `redis`, and `ORLEANS_STORAGE_CONN`; see [Orleans setup](server.md#orleans-storage-providers) |
 
 **Postgres held the state in this run.** Actors, the audit log, and multi-replica correctness all went through RDS. Fargate disk is ephemeral. `json_dir` and the other file backends were not used.
 
