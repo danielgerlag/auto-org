@@ -36,6 +36,7 @@ from autoorg_core.schedulers import (
     ReminderStore,
     ScheduledTimerFire,
     create_reminder_store,
+    dispatch_reminder_tick,
 )
 from autoorg_core.migration import find_migration, migrate_actor_state
 from autoorg_core.telemetry import JsonlReplayRecorder, OrgTelemetry
@@ -558,7 +559,7 @@ class AutoOrgLangGraphEngine:
     def poll_due_reminders(self) -> int:
         due = self.reminders.claim_due()
         for tick in due:
-            self._dispatch_reminder_tick(tick)
+            dispatch_reminder_tick(self.reminders, self._dispatch_reminder_tick, tick)
         return len(due)
 
     def _run_graph_with_queue(

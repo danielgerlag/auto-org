@@ -346,9 +346,10 @@ class AzureTableThreadStore(ThreadStore):
 
 
 class AzureTableReminderStore:
-    """Azure Table Storage durable reminder store with ETag optimistic-concurrency claims."""
+    """Azure Table Storage durable reminder store with ETag optimistic-concurrency leases."""
 
     safety_reconcile_sec: float | None = 2.0
+    lease_sec: float = 60.0
 
     def __init__(self, connection_string: str, table_name: str = "AutoOrgReminders") -> None:
         try:
@@ -434,32 +435,56 @@ class AzureTableReminderStore:
             if actor_prefix is not None and not an.startswith(actor_prefix):
                 continue
             etag = e.metadata.get("etag") if hasattr(e, "metadata") else None
-            next_seq = self._edm_int(e.get("TickSeq")) + 1
+            seq = self._edm_int(e.get("TickSeq"))
             period_ms = self._edm_int(e.get("PeriodMs"))
             try:
-                if period_ms > 0:
-                    updated = {
-                        "PartitionKey": e["PartitionKey"],
-                        "RowKey": e["RowKey"],
-                        "ActorName": an,
-                        "ActorKey": str(e.get("ActorKey") or ""),
-                        "ReminderName": str(e.get("ReminderName") or ""),
-                        "CorrelationId": str(e.get("CorrelationId") or ""),
-                        "ScheduleId": str(e.get("ScheduleId") or ""),
-                        "NextDueEpochMs": (now_ms + period_ms, self._edm_int64),
-                        "PeriodMs": (period_ms, self._edm_int64),
-                        "TickSeq": (next_seq, self._edm_int64),
-                    }
-                    self._table.update_entity(updated, etag=etag, match_condition=self._match_conditions.IfNotModified)
-                else:
-                    self._table.delete_entity(e["PartitionKey"], e["RowKey"], etag=etag, match_condition=self._match_conditions.IfNotModified)
-                claimed.append(DueReminderTick(
-                    an, str(e.get("ActorKey") or ""), str(e.get("ReminderName") or ""),
-                    str(e.get("CorrelationId") or ""), next_seq, str(e.get("ScheduleId") or ""),
-                ))
+                self._table.update_entity(
+                    self._entity_with(e, now_ms + int(self.lease_sec * 1000), seq),
+                    etag=etag, match_condition=self._match_conditions.IfNotModified,
+                )
             except Exception:
+                # Another claimer leased it first (ETag mismatch) or it was cancelled.
                 continue
+            claimed.append(DueReminderTick(
+                an, str(e.get("ActorKey") or ""), str(e.get("ReminderName") or ""),
+                str(e.get("CorrelationId") or ""), seq + 1, str(e.get("ScheduleId") or ""),
+                now_ms / 1000.0, period_ms / 1000.0 if period_ms > 0 else None,
+            ))
         return claimed
+
+    def _entity_with(self, e: Any, next_due_ms: int, tick_seq: int) -> dict[str, Any]:
+        return {
+            "PartitionKey": e["PartitionKey"],
+            "RowKey": e["RowKey"],
+            "ActorName": str(e.get("ActorName") or ""),
+            "ActorKey": str(e.get("ActorKey") or ""),
+            "ReminderName": str(e.get("ReminderName") or ""),
+            "CorrelationId": str(e.get("CorrelationId") or ""),
+            "ScheduleId": str(e.get("ScheduleId") or ""),
+            "NextDueEpochMs": (next_due_ms, self._edm_int64),
+            "PeriodMs": (self._edm_int(e.get("PeriodMs")), self._edm_int64),
+            "TickSeq": (tick_seq, self._edm_int64),
+        }
+
+    def complete(self, tick: Any) -> None:
+        from azure.core.exceptions import ResourceModifiedError, ResourceNotFoundError
+        try:
+            e = self._table.get_entity(encode_azure_key(tick.actor_name), self._rk(tick.key, tick.reminder_name))
+        except ResourceNotFoundError:
+            return
+        if str(e.get("ScheduleId") or "") != tick.schedule_id or self._edm_int(e.get("TickSeq")) != tick.tick_seq - 1:
+            return
+        etag = e.metadata.get("etag")
+        try:
+            if tick.period_sec:
+                next_ms = int((tick.claimed_at + tick.period_sec) * 1000)
+                self._table.update_entity(self._entity_with(e, next_ms, tick.tick_seq),
+                                          etag=etag, match_condition=self._match_conditions.IfNotModified)
+            else:
+                self._table.delete_entity(e["PartitionKey"], e["RowKey"], etag=etag,
+                                          match_condition=self._match_conditions.IfNotModified)
+        except (ResourceModifiedError, ResourceNotFoundError):
+            return
 
     def list_active(self, actor_prefix: str | None = None) -> list[Any]:
         from ..schedulers import ScheduledReminderInfo

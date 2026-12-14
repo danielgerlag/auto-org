@@ -7,6 +7,7 @@ import hashlib
 import json
 import math
 import re
+import time
 import uuid
 from typing import Any, Callable
 
@@ -613,6 +614,7 @@ class PostgresReminderStore:
 
     NOTIFY_CHANNEL = "autoorg_reminder_changed"
     safety_reconcile_sec: float | None = 60.0
+    lease_sec: float = 60.0
 
     def __init__(self, connection_string: str) -> None:
         import threading
@@ -721,25 +723,32 @@ class PostgresReminderStore:
                         (actor_prefix,),
                     )
                 rows = cur.fetchall()
+                claimed_at = time.time()
                 for an, ak, rn, corr, sid, pms, seq in rows:
-                    next_seq = int(seq) + 1
-                    if pms is not None and int(pms) > 0:
-                        cur.execute(
-                            """
-                            UPDATE autoorg_reminders
-                            SET tick_seq = %s, next_due_at = NOW() + (%s * INTERVAL '1 millisecond')
-                            WHERE actor_name = %s AND actor_key = %s AND reminder_name = %s
-                            """,
-                            (next_seq, int(pms), an, ak, rn),
-                        )
-                    else:
-                        cur.execute(
-                            "DELETE FROM autoorg_reminders WHERE actor_name = %s AND actor_key = %s AND reminder_name = %s",
-                            (an, ak, rn),
-                        )
-                    claimed.append(DueReminderTick(an, ak, rn, corr, next_seq, sid or ""))
+                    cur.execute(
+                        """
+                        UPDATE autoorg_reminders
+                        SET next_due_at = NOW() + (%s * INTERVAL '1 second')
+                        WHERE actor_name = %s AND actor_key = %s AND reminder_name = %s
+                        """,
+                        (float(self.lease_sec), an, ak, rn),
+                    )
+                    period = int(pms) / 1000.0 if (pms is not None and int(pms) > 0) else None
+                    claimed.append(DueReminderTick(an, ak, rn, corr, int(seq) + 1, sid or "", claimed_at, period))
             conn.commit()
         return claimed
+
+    def complete(self, tick: Any) -> None:
+        match = (tick.actor_name, tick.key, tick.reminder_name, tick.schedule_id, tick.tick_seq - 1)
+        where = "WHERE actor_name = %s AND actor_key = %s AND reminder_name = %s AND schedule_id = %s AND tick_seq = %s"
+        with self._psycopg.connect(self._conn_str, autocommit=True) as conn:
+            if tick.period_sec:
+                conn.execute(
+                    f"UPDATE autoorg_reminders SET tick_seq = %s, next_due_at = NOW() + (%s * INTERVAL '1 second') {where}",
+                    (tick.tick_seq, float(tick.period_sec), *match),
+                )
+            else:
+                conn.execute(f"DELETE FROM autoorg_reminders {where}", match)
 
     def list_active(self, actor_prefix: str | None = None) -> list[Any]:
         from ..schedulers import ScheduledReminderInfo
