@@ -16,6 +16,7 @@ Metadata:
         Parameters:
           - ImageUri
           - ServerMode
+          - StateStore
           - BootstrapImageUri
           - OrgSource
           - OrgSourceUrl
@@ -126,6 +127,13 @@ Parameters:
     Description: >
       appliance runs one org from OrgSource. api runs the multi-org control plane with the org
       registry in the stack's PostgreSQL database; deploy orgs with POST /v1/orgs/{orgId}/deploy.
+  StateStore:
+    Type: String
+    Default: postgres
+    AllowedValues: [postgres, efs]
+    Description: >
+      postgres keeps actor state in RDS (any DesiredCount). efs keeps it as json_dir files on an
+      encrypted EFS file system, which allows a single writer: keep DesiredCount=1 and ClusterMode=none.
   BootstrapImageUri:
     Type: String
     Default: public.ecr.aws/amazonlinux/amazonlinux:2023
@@ -265,6 +273,7 @@ Conditions:
   UseEndpoints: !Equals [!Ref TaskNetwork, endpoints]
   PrivateTasks: !Or [!Condition UseNat, !Condition UseEndpoints]
   ApiMode: !Equals [!Ref ServerMode, api]
+  UseEfs: !Equals [!Ref StateStore, efs]
   HasSink: !Not [!Equals [!Ref ToolSinkImageUri, '']]
   UseBedrock: !Or
     - !Equals [!Ref EnableBedrock, 'true']
@@ -503,6 +512,65 @@ Resources:
       Logs: !If [UseEndpoints, !Ref VpceLogs, none]
       Secrets: !If [UseEndpoints, !Ref VpceSecrets, none]
       Bedrock: !If [EndpointsBedrock, !Ref VpceBedrock, none]
+      EfsA: !If [UseEfs, !Ref EfsMountA, none]
+      EfsB: !If [UseEfs, !Ref EfsMountB, none]
+  EfsSg:
+    Type: AWS::EC2::SecurityGroup
+    Condition: UseEfs
+    Properties:
+      GroupDescription: EFS mount targets. NFS from the tasks only.
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 2049
+          ToPort: 2049
+          SourceSecurityGroupId: !Ref TaskSg
+      Tags:
+        - Key: project
+          Value: !Ref ProjectTag
+  StateFs:
+    Type: AWS::EFS::FileSystem
+    Condition: UseEfs
+    Properties:
+      Encrypted: true
+      PerformanceMode: generalPurpose
+      ThroughputMode: elastic
+      FileSystemTags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-state'
+        - Key: project
+          Value: !Ref ProjectTag
+  EfsMountA:
+    Type: AWS::EFS::MountTarget
+    Condition: UseEfs
+    Properties:
+      FileSystemId: !Ref StateFs
+      SubnetId: !Ref PrivateA
+      SecurityGroups: [!Ref EfsSg]
+  EfsMountB:
+    Type: AWS::EFS::MountTarget
+    Condition: UseEfs
+    Properties:
+      FileSystemId: !Ref StateFs
+      SubnetId: !Ref PrivateB
+      SecurityGroups: [!Ref EfsSg]
+  StateAccessPoint:
+    Type: AWS::EFS::AccessPoint
+    Condition: UseEfs
+    Properties:
+      FileSystemId: !Ref StateFs
+      PosixUser:
+        Uid: '1654'
+        Gid: '1654'
+      RootDirectory:
+        Path: /aorg-state
+        CreationInfo:
+          OwnerUid: '1654'
+          OwnerGid: '1654'
+          Permissions: '0750'
+      AccessPointTags:
+        - Key: project
+          Value: !Ref ProjectTag
   AlbSg:
     Type: AWS::EC2::SecurityGroup
     Properties:
@@ -968,6 +1036,16 @@ Resources:
       TaskRoleArn: !If [NeedTaskRole, !GetAtt TaskRole.Arn, !Ref AWS::NoValue]
       Volumes:
         - Name: config
+        - !If
+          - UseEfs
+          - Name: state
+            EFSVolumeConfiguration:
+              FilesystemId: !Ref StateFs
+              TransitEncryption: ENABLED
+              AuthorizationConfig:
+                AccessPointId: !Ref StateAccessPoint
+                IAM: DISABLED
+          - !Ref AWS::NoValue
       ContainerDefinitions:
         - Name: bootstrap
           Image: !Ref BootstrapImageUri
@@ -1032,8 +1110,13 @@ Resources:
                 fi
                 {
                   printf '%s\n' '[actors]'
+                  if [ "$STATE_STORE" = "efs" ]; then
+                  printf '%s\n' 'backend = "json_dir"'
+                  printf '%s\n' 'path = "/state/actors"'
+                  else
                   printf '%s\n' 'backend = "postgres"'
                   printf '%s\n' 'connection_string = "Host=${!PG_HOST};Port=5432;Database=${!PG_DATABASE};Username=${!PG_USER};Password=${!PG_PASSWORD};SSL Mode=Require;Trust Server Certificate=true"'
+                  fi
                   printf '%s\n' ''
                   printf '%s\n' '[server]'
                   printf '%s\n' 'admin_api_key = "${!ADMIN_API_KEY}"'
@@ -1072,6 +1155,8 @@ Resources:
               Value: !Ref ExampleOrg
             - Name: SERVER_MODE
               Value: !Ref ServerMode
+            - Name: STATE_STORE
+              Value: !Ref StateStore
             - Name: ORG_KIND
               Value: !Ref OrgKind
             - Name: MODEL_PROVIDER
@@ -1105,6 +1190,11 @@ Resources:
             - SourceVolume: config
               ContainerPath: /config
               ReadOnly: true
+            - !If
+              - UseEfs
+              - SourceVolume: state
+                ContainerPath: /state
+              - !Ref AWS::NoValue
           Environment:
             - Name: AORG_HOST
               Value: 0.0.0.0
