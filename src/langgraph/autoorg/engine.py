@@ -655,7 +655,9 @@ class AutoOrgLangGraphEngine:
                         "org.budget.usd": bsnap.total_usd,
                         "org.budget.tokens": bsnap.total_tokens,
                     }):
-                        emitted, escalated = self.agent_runner.run_agent(corr_id, raw["sender"], ag, raw["msg_type"], raw["payload"])
+                        emitted, escalated = self.agent_runner.run_agent(
+                            corr_id, raw["sender"], ag, raw["msg_type"], raw["payload"], inbound_envelope_id=raw["envelope_id"],
+                        )
                     if escalated and not emitted:
                         self.escalations.append(f"{ag['escalatesToRole']}:{corr_id}:AgentEscalated")
                     for em in emitted:

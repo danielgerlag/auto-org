@@ -81,3 +81,54 @@ def test_thread_context_covers_fresh_load_compaction_model_tools_and_save():
         first.run_agent("fault", "Caller", agent, "Start", {"key": "shared"})
     assert gate.acquire(timeout=1)
     gate.release()
+
+
+def test_bad_tool_calls_return_errors_and_emit_ids_derive_from_inbound_envelope():
+    script = [
+        [("ghost_tool", "{}")],
+        [("emit_Note_to_Sink", "{not json")],
+        [("emit_Note_to_Sink", '{"n": 1}')],
+        [("emit_Note_to_Sink", '{"n": "x", "score": 1.0}')],
+        [("emit_Note_to_Sink", '{"n": 1, "score": "NaN"}')],
+        [("emit_Note_to_Sink", '{"n": 1, "score": 2.5}'), ("emit_Note_to_Sink", '{"n": 2, "score": 0.5}')],
+    ]
+    tool_feedback = []
+
+    def make_create():
+        steps = iter(script)
+
+        def create(**kwargs):
+            last = kwargs["messages"][-1]
+            if last["role"] == "tool":
+                tool_feedback.append(last["content"])
+            calls = next(steps, [])
+            message = SimpleNamespace(content="", tool_calls=[
+                SimpleNamespace(id=f"c{i}", function=SimpleNamespace(name=n, arguments=a)) for i, (n, a) in enumerate(calls)])
+            return SimpleNamespace(choices=[SimpleNamespace(message=message)], usage=None)
+        return create
+
+    agent = {"name": "Agent", "modelTier": "tier", "maxTurns": 10, "directive": "test",
+             "emits": [{"msgType": "Note", "targets": ["Sink"]}], "tools": [], "escalatesToRole": "Reviewer"}
+    bundle = {"ir": {"agents": [agent], "decisions": [], "memories": [], "memoryGroups": [], "tools": [],
+                     "messages": [{"name": "Note", "fields": [{"name": "n", "typeName": "Int"}, {"name": "score", "typeName": "Float"}]}]}}
+
+    def run(inbound):
+        client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=make_create())))
+        runner = LangGraphAgentRunner(bundle, client, {"tier": {"deployment": "fake"}},
+                                      ScopedMemoryBroker(bundle), InMemoryThreadStore(), {}, None, lambda *args: None)
+        return runner.run_agent("corr", "Caller", agent, "Start", {}, inbound_envelope_id=inbound)
+
+    emitted, escalated = run("env-7")
+    assert not escalated
+    assert [e["payload"] for e in emitted] == [{"n": 1, "score": 2.5}, {"n": 2, "score": 0.5}]
+    assert [e["envelope_id"] for e in emitted] == ["lg_ag_Agent_env-7_1", "lg_ag_Agent_env-7_2"]
+    assert all(f.startswith("ERROR:") for f in tool_feedback[:5]) and tool_feedback[5].startswith("Queued")
+    assert "unknown tool" in tool_feedback[0] and "not valid JSON" in tool_feedback[1]
+    assert "missing required" in tool_feedback[2] and "Non-finite" in tool_feedback[4]
+
+    tool_feedback.clear()
+    redelivered, _ = run("env-7")
+    assert [e["envelope_id"] for e in redelivered] == [e["envelope_id"] for e in emitted]
+    no_inbound, _ = run(None)
+    assert len({e["envelope_id"] for e in no_inbound}) == 2
+    assert not any(e["envelope_id"].endswith("_1") for e in no_inbound)

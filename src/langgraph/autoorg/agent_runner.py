@@ -6,17 +6,20 @@ thread compaction. It does not live in either driver.
 from __future__ import annotations
 
 import json
+import logging
+import math
 from pathlib import Path
 import threading
 import time
 from typing import Any, Callable, TypedDict
+import uuid
 
 from langgraph.graph import END, START, StateGraph
 from openai import OpenAI
 
 from autoorg_core.bindings import resolve_model_provider
 from autoorg_core.compaction import compact_messages, resolve_compaction
-from autoorg_core.kernel import eval_decision
+from autoorg_core.kernel import OrgContractViolationError, eval_decision
 from autoorg_core.memory_backends import ScopedMemoryBroker
 from autoorg_core.thread_store import ThreadStore
 from .bedrock_drivers import BedrockConverseClient, BedrockConverseError, BedrockSettings, run_converse_turn
@@ -43,8 +46,40 @@ def _coerce_value(val: Any, aorg_type: str) -> Any:
     if aorg_type == "Bool":
         return val if isinstance(val, bool) else str(val).lower() == "true"
     if aorg_type == "Float":
-        return float(val)
+        f = float(val)
+        if not math.isfinite(f):
+            raise ValueError(f"Non-finite Float value {val!r} is not allowed.")
+        return f
     return str(val)
+
+
+class _ToolCallError(Exception):
+    """A model-produced tool call that cannot be executed; reported back to the model."""
+
+
+# Model-input failures surfaced to the model as tool errors instead of aborting the agent run.
+_RECOVERABLE_TOOL_ERRORS = (_ToolCallError, ValueError, TypeError, KeyError, OverflowError, OrgContractViolationError)
+
+_log = logging.getLogger(__name__)
+
+
+def _coerce_args(args: dict[str, Any], decls: list[dict[str, Any]]) -> dict[str, Any]:
+    missing = [d["name"] for d in decls if args.get(d["name"]) is None]
+    if missing:
+        raise _ToolCallError(f"missing required argument(s): {', '.join(missing)}")
+    return {d["name"]: _coerce_value(args[d["name"]], d["typeName"]) for d in decls}
+
+
+def _parse_tool_arguments(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return raw
+    try:
+        parsed = json.loads(raw or "{}")
+    except (json.JSONDecodeError, TypeError) as exc:
+        raise _ToolCallError(f"arguments are not valid JSON: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise _ToolCallError("arguments must be a JSON object")
+    return parsed
 
 
 class LangGraphAgentRunner:
@@ -101,7 +136,6 @@ class LangGraphAgentRunner:
         self._skills_ir = {s["name"]: s for s in (self._ir.get("skills") or [])}
         self._mem_by_name = {m["name"]: m for m in self._ir["memories"]}
         self._groups_by_name = {g["name"]: g for g in self._ir["memoryGroups"]}
-        self._emit_seq = 0
         self._thread_locks: dict[str, threading.Lock] = {}
         self._thread_locks_guard = threading.Lock()
         self._denied_agent_tools = {
@@ -365,7 +399,10 @@ class LangGraphAgentRunner:
         agent_ir: dict[str, Any],
         msg_type: str,
         payload: dict[str, Any],
+        inbound_envelope_id: str | None = None,
     ) -> tuple[list[dict[str, Any]], bool]:
+        """`inbound_envelope_id` makes emitted envelope ids deterministic, so a redelivered inbound
+        message re-emits the same ids and receivers dedup them across restarts and replicas."""
         agent_name = agent_ir["name"]
         tier_cfg = self._model_tiers[agent_ir["modelTier"]]
         deployment = tier_cfg["deployment"]
@@ -397,6 +434,16 @@ class LangGraphAgentRunner:
         tool_schemas: list[dict[str, Any]] = []
         tool_handlers: dict[str, Callable[[dict[str, Any]], str]] = {}
         emitted_out: list[dict[str, Any]] = []
+        emit_ordinal = [0]
+        emit_ordinal_lock = threading.Lock()
+
+        def next_emit_envelope_id() -> str:
+            if inbound_envelope_id is None:
+                return f"lg_ag_{agent_name}_{uuid.uuid4().hex}"
+            with emit_ordinal_lock:
+                emit_ordinal[0] += 1
+                ordinal = emit_ordinal[0]
+            return f"lg_ag_{agent_name}_{inbound_envelope_id}_{ordinal}"
 
         # 1A. Typed `emit_<Msg>_to_<Target>` tools
         for route in agent_ir["emits"]:
@@ -412,10 +459,9 @@ class LangGraphAgentRunner:
 
                 def make_emit_handler(_route=route, _tgt=tgt, _mdecl=mdecl):
                     def _handle(args: dict[str, Any]) -> str:
-                        coerced = {f["name"]: _coerce_value(args.get(f["name"]), f["typeName"]) for f in _mdecl["fields"]}
-                        self._emit_seq += 1
+                        coerced = _coerce_args(args, _mdecl["fields"])
                         emitted_out.append({
-                            "envelope_id": f"lg_ag_{agent_name}_{corr_id}_{self._emit_seq}",
+                            "envelope_id": next_emit_envelope_id(),
                             "sender": agent_name,
                             "target": _tgt,
                             "msg_type": _route["msgType"],
@@ -440,7 +486,7 @@ class LangGraphAgentRunner:
 
             def make_dec_handler(_dec=dec):
                 def _handle(args: dict[str, Any]) -> str:
-                    d_env = {p["name"]: _coerce_value(args.get(p["name"]), p["typeName"]) for p in _dec["params"]}
+                    d_env = _coerce_args(args, _dec["params"])
                     res = eval_decision(_dec, d_env, self._decisions, self._tunable_overrides)
                     txt = str(sorted(res)) if isinstance(res, set) else str(res)
                     self._record_flight(corr_id, f"Agent:{agent_name}", "AGENT_DECIDE_SIM", f"{_dec['name']} => {txt}")
@@ -504,7 +550,7 @@ class LangGraphAgentRunner:
                             if not allowed:
                                 self._record_flight(corr_id, f"Budget:{bsnap.breached_budget_name}", "BUDGET_EXCEEDED", bsnap.breach_reason or "budget exceeded")
                                 return f"BUDGET_EXCEEDED: {bsnap.breach_reason}"
-                        coerced = {p["name"]: _coerce_value(args.get(p["name"]), p["typeName"]) for p in _op["params"]}
+                        coerced = _coerce_args(args, _op["params"])
                         ctx = {"correlation_id": corr_id, "caller_principal": agent_name, "idempotency_key": None}
                         res = self._tools_registry[_tn](_op["name"], ctx, coerced)
                         if self._budgets is not None:
@@ -691,8 +737,15 @@ class LangGraphAgentRunner:
         def tools_node(st: _AgentTurnState) -> dict[str, Any]:
             new_msgs = list(st["messages"])
             for call in st["pending_tool_calls"]:
-                args = json.loads(call["arguments"] or "{}")
-                out_str = tool_handlers[call["name"]](args)
+                try:
+                    handler = tool_handlers.get(call["name"])
+                    if handler is None:
+                        raise _ToolCallError(f"unknown tool '{call['name']}'")
+                    out_str = handler(_parse_tool_arguments(call.get("arguments")))
+                except _RECOVERABLE_TOOL_ERRORS as exc:
+                    _log.warning("Agent %s tool call %s failed: %s", agent_name, call.get("name"), exc)
+                    self._record_flight(corr_id, f"Agent:{agent_name}", "AGENT_TOOL_ERROR", f"{call.get('name')}: {exc}")
+                    out_str = f"ERROR: tool call '{call.get('name')}' failed: {exc}"
                 if protocol == "responses":
                     new_msgs.append({"type": "function_call_output", "call_id": call["id"], "output": out_str})
                 else:
