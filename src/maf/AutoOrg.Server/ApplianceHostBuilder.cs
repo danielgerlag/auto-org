@@ -298,8 +298,10 @@ public static class ApplianceHostBuilder
 
             engine.ClusterActorForwarder = async (actorName, key, env, receiverCommitOnly, forwardCt) =>
             {
+                var ingressRoot = engine.IsForwardingIngressRoot;
                 var ingress = currentIngressPod.Value ?? options.PodIp;
-                var (forwarded, _) = await router.RouteOrForwardAsync(actorName, key, env, ingress, forwardCt, receiverCommitOnly: receiverCommitOnly).ConfigureAwait(false);
+                var (forwarded, _) = await router.RouteOrForwardAsync(actorName, key, env, ingress, forwardCt,
+                    receiverCommitOnly: receiverCommitOnly, ingressRoot: ingressRoot).ConfigureAwait(false);
                 return forwarded;
             };
         }
@@ -432,7 +434,8 @@ public static class ApplianceHostBuilder
             contractSha256 = engine.ActiveBundle.ContractSha256,
             lawSha256 = engine.ActiveBundle.LawSha256,
             podIp = options.PodIp,
-            podName = options.PodName
+            podName = options.PodName,
+            ingress = ServerJsonHelpers.IngressHealth(engine.IngressAdmission)
         }));
 
         app.MapGet("/ring", async (HttpContext ctx, CancellationToken reqCt) =>
@@ -479,11 +482,20 @@ public static class ApplianceHostBuilder
 
             var payload = ServerJsonHelpers.ConvertPayload(obj["payload"]?.AsObject());
 
+            IDisposable admission;
+            try { admission = engine.IngressAdmission.Admit(); }
+            catch (IngressBackpressureException ex) { return ServerJsonHelpers.Backpressure(ctx, ex, corrId); }
+            using var admitted = admission;
+
             currentIngressPod.Value = options.PodIp;
             var priorOutputCount = engine.GetExternalOutputs(corrId).Count;
             try
             {
-                await engine.SubmitExternalAsync(corrId, sender, target, msgType, payload, envId, ctx.RequestAborted);
+                await engine.SubmitExternalAsync(corrId, sender, target, msgType, payload, envId, ctx.RequestAborted, ingressRoot: true);
+            }
+            catch (IngressBackpressureException ex)
+            {
+                return ServerJsonHelpers.Backpressure(ctx, ex, corrId);
             }
             catch (OrgSecurityViolationException ex)
             {
@@ -552,7 +564,13 @@ public static class ApplianceHostBuilder
                 try
                 {
                     await engine.SubmitExternalAsync(corrId, sender, target, msgType, payload, envId, ctx.RequestAborted,
-                        receiverCommitOnly: obj["receiverCommitOnly"]?.GetValue<bool>() ?? false);
+                        receiverCommitOnly: obj["receiverCommitOnly"]?.GetValue<bool>() ?? false,
+                        ingressRoot: obj["ingressRoot"]?.GetValue<bool>() ?? false);
+                }
+                catch (IngressBackpressureException ex)
+                {
+                    ctx.Response.Headers["X-AutoOrg-Executed-Pod"] = options.PodIp;
+                    return ServerJsonHelpers.Backpressure(ctx, ex, corrId);
                 }
                 catch (OrgSecurityViolationException ex)
                 {
@@ -970,7 +988,8 @@ public static class ApplianceHostBuilder
             contractSha256 = bundle.ContractSha256,
             lawSha256 = bundle.LawSha256,
             podIp = options.PodIp,
-            podName = options.PodName
+            podName = options.PodName,
+            ingress = ServerJsonHelpers.IngressHealth(engine.IngressAdmission)
         }));
 
         app.MapGet("/ring", async (HttpContext ctx, IGrainFactory grains) =>
@@ -1017,6 +1036,12 @@ public static class ApplianceHostBuilder
             var payload = ServerJsonHelpers.ConvertPayload(obj["payload"]?.AsObject());
 
             var actor = bundle.Spec.Actors.FirstOrDefault(a => a.Name == target);
+
+            // Grain mailboxes are not observable, so Orleans applies only max_inflight (not max_waiters_per_key).
+            IDisposable admission;
+            try { admission = engine.IngressAdmission.Admit(); }
+            catch (IngressBackpressureException ex) { return ServerJsonHelpers.Backpressure(ctx, ex, corrId); }
+            using var admitted = admission;
 
             try
             {
@@ -1444,5 +1469,22 @@ internal static class ServerJsonHelpers
             JsonValueKind.Null => null,
             _ => doc.RootElement.GetString()
         };
+    }
+
+    public static object IngressHealth(IngressAdmissionController admission) => new
+    {
+        inflight = admission.Inflight,
+        maxInflight = admission.MaxInflight,
+        maxWaitersPerKey = admission.MaxWaitersPerKey
+    };
+
+    /// <summary>`429` + `Retry-After` for a request shed by `[ingress]` admission control.</summary>
+    public static IResult Backpressure(HttpContext ctx, IngressBackpressureException ex, string? correlationId, string? orgId = null)
+    {
+        ctx.Response.Headers.RetryAfter = ex.RetryAfterSeconds.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        var body = new Dictionary<string, object?> { ["ok"] = false, ["code"] = ex.Code, ["error"] = ex.Message };
+        if (orgId is not null) body["orgId"] = orgId;
+        if (correlationId is not null) body["correlationId"] = correlationId;
+        return Results.Json(body, statusCode: StatusCodes.Status429TooManyRequests);
     }
 }

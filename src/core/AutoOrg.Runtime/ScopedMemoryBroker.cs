@@ -14,6 +14,10 @@ public interface IOrgIngressEngine
     event Action<ExternalOutputEvent>? OnExternalOutput;
     /// <summary>Awaited delivery handlers; failures keep the source batch pending. Observers belong on OnExternalOutput.</summary>
     event Func<ExternalOutputEvent, CancellationToken, Task>? DeliverExternalOutput;
+    /// <summary>
+    /// Submits an external envelope. <paramref name="ingressRoot"/> marks the root of a public ingress request so the
+    /// engine applies `[ingress] max_waiters_per_key` to it; internal deliveries leave it false.
+    /// </summary>
     Task SubmitExternalAsync(
         string correlationId,
         string externalSender,
@@ -22,7 +26,11 @@ public interface IOrgIngressEngine
         Dictionary<string, object?> payload,
         string? envelopeId = null,
         CancellationToken ct = default,
-        bool receiverCommitOnly = false);
+        bool receiverCommitOnly = false,
+        bool ingressRoot = false);
+
+    /// <summary>`[ingress]` admission control for this engine's org scope, or null when the engine has none.</summary>
+    IngressAdmissionController? IngressAdmission => null;
 }
 
 public sealed class ScopedMemoryBroker

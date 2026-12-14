@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Globalization;
 using System.Net;
 using System.Security.Cryptography;
 using System.Text;
@@ -672,6 +673,7 @@ public sealed class OrgHttpIngressHost : IAsyncDisposable
     public const int MaxBodyBytes = 1024 * 1024; // 1 MiB
 
     private readonly IOrgIngressEngine _engine;
+    private readonly IngressAdmissionController _admission;
     private readonly WebhookHumanApprovalBroker? _approvalBroker;
     private readonly string? _ingressHmacSecret;
     private readonly HashSet<string> _internalPrincipals;
@@ -690,6 +692,7 @@ public sealed class OrgHttpIngressHost : IAsyncDisposable
         IEnumerable<string>? allowedExternalSenders = null)
     {
         _engine = engine;
+        _admission = engine.IngressAdmission ?? new IngressAdmissionController(engine.ActiveBundle.Spec.Name);
         _ingressHmacSecret = ingressHmacSecret;
         _approvalBroker = approvalBroker;
         _allowedExternalSenders = allowedExternalSenders is not null
@@ -887,11 +890,28 @@ public sealed class OrgHttpIngressHost : IAsyncDisposable
 
                 var corrId = ctx.Request.Headers["X-Correlation-Id"] ?? Guid.NewGuid().ToString("N")[..12];
 
-                var submitTask = _engine.SubmitExternalAsync(corrId, sender, actorName, msgType, payload, envId, ct);
+                IDisposable admission;
+                try { admission = _admission.Admit(); }
+                catch (IngressBackpressureException ex)
+                {
+                    await WriteBackpressureAsync(ctx.Response, ex, corrId).ConfigureAwait(false);
+                    return;
+                }
+
+                // The lease lives as long as the submit, which may outlast this response, so max_inflight bounds background work too.
+                Task submitTask;
+                try { submitTask = _engine.SubmitExternalAsync(corrId, sender, actorName, msgType, payload, envId, ct, ingressRoot: true); }
+                catch { admission.Dispose(); throw; }
+                _ = submitTask.ContinueWith(_ => admission.Dispose(), CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
                 var completed = await Task.WhenAny(submitTask, Task.Delay(150, ct)).ConfigureAwait(false);
                 if (completed == submitTask)
                 {
-                    await submitTask.ConfigureAwait(false);
+                    try { await submitTask.ConfigureAwait(false); }
+                    catch (IngressBackpressureException ex)
+                    {
+                        await WriteBackpressureAsync(ctx.Response, ex, corrId).ConfigureAwait(false);
+                        return;
+                    }
                 }
                 else
                 {
@@ -926,6 +946,12 @@ public sealed class OrgHttpIngressHost : IAsyncDisposable
         JsonValueKind.Object => el.EnumerateObject().ToDictionary(p => p.Name, p => Unwrap(p.Value), StringComparer.Ordinal),
         _ => el.GetRawText()
     };
+
+    private static async Task WriteBackpressureAsync(HttpListenerResponse resp, IngressBackpressureException ex, string correlationId)
+    {
+        resp.Headers["Retry-After"] = ex.RetryAfterSeconds.ToString(CultureInfo.InvariantCulture);
+        await WriteJsonAsync(resp, 429, new { ok = false, code = ex.Code, error = ex.Message, correlationId }).ConfigureAwait(false);
+    }
 
     private static async Task WriteJsonAsync(HttpListenerResponse resp, int status, object body)
     {

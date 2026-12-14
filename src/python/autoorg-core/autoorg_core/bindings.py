@@ -177,7 +177,27 @@ def validate_bindings_config(bindings: dict[str, Any], bundle: dict[str, Any] | 
     for key in SERVER_TIMEOUT_KEYS:
         server_timeout_sec(bindings, key)
 
+    validate_ingress_bindings(bindings)
+
     return validate_tunables(bindings, bundle) if bundle is not None else {}
+
+
+INGRESS_KEYS = ("max_inflight", "max_waiters_per_key")
+
+
+def validate_ingress_bindings(bindings: dict[str, Any]) -> None:
+    """`[ingress]` accepts only `max_inflight` and `max_waiters_per_key`, each an integer >= 0 (0 = unbounded),
+    matching .NET `IngressBindingEntry` parsing."""
+    if "ingress" not in bindings:
+        return
+    section = bindings["ingress"]
+    if not isinstance(section, dict):
+        raise OrgBindingsValidationError("[ingress] must be a table.")
+    for key, raw in section.items():
+        if key not in INGRESS_KEYS:
+            raise OrgBindingsValidationError(f"Unknown key '{key}' in [ingress]. Expected 'max_inflight' or 'max_waiters_per_key'.")
+        if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+            raise OrgBindingsValidationError(f"[ingress].{key} must be an integer >= 0 (got '{raw}').")
 
 
 SERVER_TIMEOUT_KEYS = ("cluster_forward_timeout_sec", "orleans_response_timeout_sec")

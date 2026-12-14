@@ -21,6 +21,19 @@ Both `OrgFabricEngine` (`.NET`, via built-in `System.Diagnostics.ActivitySource(
 | `org.outbox` | `org.name`, `org.correlation_id`, `org.actor`, `org.outbox.kind`, `org.tool`, `org.idempotency_key` |
 | `org.human_gate` | `org.name`, `org.correlation_id`, `org.actor`, `org.role`, `org.bound_hash`, `org.approved`, `org.principal` |
 
+### Ingress metrics
+
+Both runtimes publish ingress admission metrics on a meter named `AutoOrg.Runtime`: `System.Diagnostics.Metrics.Meter` in .NET (`OrgTelemetry.MeterName`; subscribe with `AddMeter("AutoOrg.Runtime")`), and the optional `opentelemetry-api` global meter provider in Python (no-op when it is not installed). Every instrument carries `org.name`.
+
+| Instrument | Type | Extra tags | Meaning |
+| :--- | :--- | :--- | :--- |
+| `aorg.ingress.admitted` | counter | | Public ingress requests admitted |
+| `aorg.ingress.rejected` | counter | `reason` = `ingress_saturated` \| `key_saturated` | Requests shed with `429` by `[ingress]` admission control |
+| `aorg.ingress.inflight` | up-down counter | | Public ingress requests currently executing |
+| `aorg.ingress.sync_waiters` | observable gauge | | Ingress requests queued behind a busy actor key or `thread_by` thread |
+
+See `docs/server.md` ("Ingress admission control") for the limits behind these metrics.
+
 ---
 
 ## 2. Declarative `[telemetry]` bindings

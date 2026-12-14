@@ -39,7 +39,8 @@ public sealed record OrgRuntimeConfig(
     TelemetryBindingEntry? TelemetryBinding = null,
     ShadowBindingEntry? ShadowBinding = null,
     IReadOnlyDictionary<string, ExternBindingEntry>? ExternBindings = null,
-    ServerBindingEntry? ServerBinding = null)
+    ServerBindingEntry? ServerBinding = null,
+    IngressBindingEntry? IngressBinding = null)
 {
     public IReadOnlyDictionary<string, IReadOnlyDictionary<string, string>> ProviderSettings =>
         Providers ?? new Dictionary<string, IReadOnlyDictionary<string, string>>(StringComparer.OrdinalIgnoreCase);
@@ -125,7 +126,8 @@ public sealed record OrgRuntimeConfig(
             TelemetryBinding: parsed.Telemetry,
             ShadowBinding: parsed.Shadow,
             ExternBindings: parsed.ExternBindings.Count > 0 ? parsed.ExternBindings : null,
-            ServerBinding: parsed.Server);
+            ServerBinding: parsed.Server,
+            IngressBinding: parsed.Ingress);
     }
 }
 

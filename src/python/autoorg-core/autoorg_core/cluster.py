@@ -11,12 +11,15 @@ from __future__ import annotations
 from dataclasses import dataclass
 import hashlib
 import json
+import math
 import socket
 import threading
 import time
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
+
+from .ingress_admission import KEY_SATURATED, MAX_RETRY_AFTER_SEC, MIN_RETRY_AFTER_SEC, IngressBackpressureError
 
 
 @dataclass(frozen=True)
@@ -45,6 +48,24 @@ def pick_owner(actor_name: str, entity_key: str, peers: list[ClusterPeer]) -> Cl
 
 
 DEFAULT_FORWARD_TIMEOUT_SEC = 15.0
+
+
+def _backpressure_from(exc: HTTPError, owner: ClusterPeer) -> IngressBackpressureError:
+    """The owner shed the forwarded ingress root; surface it as the owner's `429` rather than a generic peer error."""
+    try:
+        retry_after = int(math.ceil(float(exc.headers.get("Retry-After") or MIN_RETRY_AFTER_SEC)))
+    except (TypeError, ValueError):
+        retry_after = MIN_RETRY_AFTER_SEC
+    retry_after = min(MAX_RETRY_AFTER_SEC, max(MIN_RETRY_AFTER_SEC, retry_after))
+    code, message = KEY_SATURATED, f"Owner pod '{owner.peer_id}' is saturated."
+    try:
+        body = json.loads(exc.read().decode("utf-8", "replace"))
+        if isinstance(body, dict):
+            code = str(body.get("code") or code)
+            message = str(body.get("error") or message)
+    except (ValueError, OSError):
+        pass
+    return IngressBackpressureError(code, retry_after, message)
 
 
 class OrgClusterRouter:
@@ -125,6 +146,7 @@ class OrgClusterRouter:
                 "msgType": envelope["msg_type"],
                 "payload": envelope["payload"],
                 "receiverCommitOnly": bool(envelope.get("receiver_commit_only", False)),
+                "ingressRoot": bool(envelope.get("ingress_root", False)),
                 "ingressPod": ingress_pod,
                 "routedBy": self.self_peer_id,
             }).encode("utf-8")
@@ -142,6 +164,8 @@ class OrgClusterRouter:
                     exec_pod = resp.headers.get("X-AutoOrg-Executed-Pod") or owner.peer_id
                     return (True, exec_pod)
             except HTTPError as exc:
+                if exc.code == 429:
+                    raise _backpressure_from(exc, owner) from exc
                 if 400 <= exc.code < 500:
                     raise RuntimeError(f"Peer '{owner.peer_id}' rejected envelope ({exc.code}): {exc.read().decode('utf-8', 'replace')}") from exc
                 last_err = exc

@@ -30,6 +30,7 @@ from autoorg_core.actor_store import (
 from autoorg_core.bindings import load_bindings, validate_bindings_config, validate_tunables
 from autoorg_core.budget import BudgetSnapshot, CorrelationBudgetTracker
 from autoorg_core.bundle import OrgBundleIntegrityError, ProofPolicy, can_hot_swap, verify_bundle_integrity
+from autoorg_core.ingress_admission import IngressAdmissionController
 from autoorg_core.kernel import ActorInstanceState, OrgEnvelope, PythonOrgStepKernel, actor_instance_key
 from autoorg_core.memory_backends import ScopedMemoryBroker
 from autoorg_core.schedulers import (
@@ -281,6 +282,7 @@ class AutoOrgLangGraphEngine:
         self._draining_bundles: dict[str, tuple[dict[str, Any], PythonOrgStepKernel]] = {}
         self._upgrade_lock = threading.RLock()
         self.cluster_actor_forwarder: Callable[[str, str, dict[str, Any]], bool] | None = None
+        self.ingress_admission = IngressAdmissionController.from_bindings(str(self.ir.get("name") or ""), self.bindings)
         self.on_actor_turn_executed: Callable[[str, str, str, str, str], None] | None = None
         self.actor_store: ActorStateStore = actor_store if actor_store is not None else create_actor_state_store(
             self.bindings.get("actors"), base_dir
@@ -951,24 +953,31 @@ class AutoOrgLangGraphEngine:
 
                 if target in self.kernel.agents:
                     ag = self.kernel.agents[target]
-                    allowed, bsnap = self.budgets.try_authorize_step(corr_id)
-                    if not allowed:
-                        self._record_flight(corr_id, f"Budget:{bsnap.breached_budget_name}", "BUDGET_EXCEEDED", bsnap.breach_reason or "budget exceeded")
-                        if bsnap.on_exceeded_action == "escalate" and bsnap.escalate_role:
-                            self.escalations.append(f"{bsnap.escalate_role}:{corr_id}:BudgetExceeded")
-                        continue
-                    with self.telemetry.start_span("org.agent", {
-                        "org.name": self.ir.get("name"),
-                        "org.law_sha256": self.bundle.get("lawSha256"),
-                        "org.correlation_id": corr_id,
-                        "org.agent": ag["name"],
-                        "org.msg_type": raw["msg_type"],
-                        "org.budget.usd": bsnap.total_usd,
-                        "org.budget.tokens": bsnap.total_tokens,
-                    }):
-                        emitted, escalated = self.agent_runner.run_agent(
-                            corr_id, raw["sender"], ag, raw["msg_type"], raw["payload"], inbound_envelope_id=raw["envelope_id"],
-                        )
+                    thread_waiter = (self.agent_runner.enter_ingress_thread_wait(self.ingress_admission, ag, raw, corr_id)
+                                     if raw.get("__ingress_root") else None)
+                    try:
+                        allowed, bsnap = self.budgets.try_authorize_step(corr_id)
+                        if not allowed:
+                            self._record_flight(corr_id, f"Budget:{bsnap.breached_budget_name}", "BUDGET_EXCEEDED", bsnap.breach_reason or "budget exceeded")
+                            if bsnap.on_exceeded_action == "escalate" and bsnap.escalate_role:
+                                self.escalations.append(f"{bsnap.escalate_role}:{corr_id}:BudgetExceeded")
+                            continue
+                        with self.telemetry.start_span("org.agent", {
+                            "org.name": self.ir.get("name"),
+                            "org.law_sha256": self.bundle.get("lawSha256"),
+                            "org.correlation_id": corr_id,
+                            "org.agent": ag["name"],
+                            "org.msg_type": raw["msg_type"],
+                            "org.budget.usd": bsnap.total_usd,
+                            "org.budget.tokens": bsnap.total_tokens,
+                        }):
+                            emitted, escalated = self.agent_runner.run_agent(
+                                corr_id, raw["sender"], ag, raw["msg_type"], raw["payload"], inbound_envelope_id=raw["envelope_id"],
+                                ingress_thread_waiter=thread_waiter,
+                            )
+                    finally:
+                        if thread_waiter is not None:
+                            thread_waiter.release()
                     if escalated and not emitted:
                         self.escalations.append(f"{ag['escalatesToRole']}:{corr_id}:AgentEscalated")
                     if source is None:
@@ -1005,6 +1014,7 @@ class AutoOrgLangGraphEngine:
                                 "msg_type": raw["msg_type"],
                                 "payload": raw["payload"],
                                 "receiver_commit_only": raw.get("receiver_commit_only", state.get("receiver_commit_only", False)),
+                                "ingress_root": bool(raw.get("__ingress_root")),
                             },
                         )
                         if forwarded:
@@ -1042,7 +1052,13 @@ class AutoOrgLangGraphEngine:
                             assert local_lock is not None
                             local_lock.release()
 
-                    _acquire_locks()
+                    key_waiter = (self.ingress_admission.enter_key_wait(f"{target}:{ekey}", local_lock.locked())
+                                  if raw.get("__ingress_root") and local_lock is not None else None)
+                    try:
+                        _acquire_locks()
+                    finally:
+                        if key_waiter is not None:
+                            key_waiter.release()
                     try:
                         with self.telemetry.start_span("org.turn", {
                             "org.name": (active_bundle.get("ir") or {}).get("name"),
@@ -1262,22 +1278,27 @@ class AutoOrgLangGraphEngine:
         payload: dict[str, Any],
         envelope_id: str | None = None,
         receiver_commit_only: bool = False,
+        ingress_root: bool = False,
     ) -> dict[str, Any]:
+        """`ingress_root` marks the root of a public ingress request so `[ingress] max_waiters_per_key` applies to it."""
         self._record_flight(correlation_id, f"World:{external_sender}", "EXTERNAL_IN", f"{msg_type} -> {target}")
         env_id = envelope_id or f"ext_{correlation_id}_{uuid.uuid4().hex[:8]}"
         if receiver_commit_only:
             thread_id = f"{correlation_id}:{env_id}:{uuid.uuid4().hex[:6]}"
         else:
             thread_id = self._select_thread(correlation_id, f"env:{env_id}")
+        root = {
+            "envelope_id": env_id,
+            "sender": external_sender,
+            "target": target,
+            "msg_type": msg_type,
+            "payload": payload,
+        }
+        if ingress_root:
+            root["__ingress_root"] = True
         return self._invoke_outer(correlation_id, thread_id, {
             "correlation_id": correlation_id,
-            "queue": [{
-                "envelope_id": env_id,
-                "sender": external_sender,
-                "target": target,
-                "msg_type": msg_type,
-                "payload": payload,
-            }],
+            "queue": [root],
             "pending_approvals": [],
             "receiver_commit_only": receiver_commit_only,
         })

@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Diagnostics.Metrics;
 using System.Text.Json;
 using AutoOrg.Core;
 
@@ -8,11 +9,27 @@ namespace AutoOrg.Runtime;
 /// Built-in zero-dependency W3C OpenTelemetry ActivitySource for auto-org runtime spans:
 /// `org.turn`, `org.judge`, `org.agent`, `org.outbox`, `org.human_gate`.
 /// Wire any OTel SDK exporter (or `AutoOrg.Telemetry.Otlp`) to subscribe to `ActivitySourceName`.
+/// Ingress metrics (`aorg.ingress.*`) are published on the `Meter` named <see cref="MeterName"/>.
 /// </summary>
 public static class OrgTelemetry
 {
     public const string ActivitySourceName = "AutoOrg.Runtime";
     public static readonly ActivitySource Source = new(ActivitySourceName, "0.1.0");
+
+    public const string MeterName = "AutoOrg.Runtime";
+    public static readonly Meter Meter = new(MeterName, "0.1.0");
+    internal static readonly Counter<long> IngressAdmitted =
+        Meter.CreateCounter<long>("aorg.ingress.admitted", description: "Public ingress requests admitted.");
+    internal static readonly Counter<long> IngressRejected =
+        Meter.CreateCounter<long>("aorg.ingress.rejected", description: "Public ingress requests rejected with 429, by reason.");
+    internal static readonly UpDownCounter<long> IngressInflight =
+        Meter.CreateUpDownCounter<long>("aorg.ingress.inflight", description: "Public ingress requests currently executing.");
+
+    static OrgTelemetry()
+    {
+        Meter.CreateObservableGauge("aorg.ingress.sync_waiters", IngressAdmissionController.ObserveSyncWaiters,
+            description: "Public ingress roots waiting on a per-key lock.");
+    }
 }
 
 /// <summary>

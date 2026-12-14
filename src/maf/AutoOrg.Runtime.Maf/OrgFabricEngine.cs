@@ -51,6 +51,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
     private readonly AsyncLocal<Queue<Func<Task>>?> _activeLocalQueue = new();
     // Agent emits made while a persisted batch flushes; drained before that batch is acknowledged.
     private readonly AsyncLocal<Queue<OrgEnvelope>?> _batchAgentEmits = new();
+    private readonly AsyncLocal<bool> _forwardingIngressRoot = new();
     private readonly List<FlightEvent> _flightLog = [];
     private readonly List<ExternalOutputEvent> _externalOutputs = [];
     private readonly HashSet<string> _escalations = new(StringComparer.Ordinal);
@@ -90,6 +91,13 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
     /// </summary>
     public Func<string, string, OrgEnvelope, bool, CancellationToken, Task<bool>>? ClusterActorForwarder { get; set; }
     /// <summary>
+    /// True while <see cref="ClusterActorForwarder"/> is invoked for the root of a public ingress request, so the
+    /// forwarder can ask the owner pod to apply `[ingress] max_waiters_per_key`. Read it before the forwarder's first await.
+    /// </summary>
+    public bool IsForwardingIngressRoot => _forwardingIngressRoot.Value;
+    /// <summary>`[ingress]` admission control for this org scope in this process.</summary>
+    public IngressAdmissionController IngressAdmission { get; }
+    /// <summary>
     /// When true and <see cref="ClusterActorForwarder"/> is set, stateless actors are also forwarded
     /// instead of executing locally (used by Orleans to route stateless actors to <c>IOrgStatelessWorkerGrain</c>).
     /// </summary>
@@ -126,6 +134,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
         _proofPolicy = proofPolicy;
         _config = config;
         TimeProvider = timeProvider ?? TimeProvider.System;
+        IngressAdmission = new IngressAdmissionController(_spec.Name, config.IngressBinding);
         _tools = toolAdapters.ToDictionary(t => t.ToolName, StringComparer.Ordinal);
         foreach (var declTool in DeclarativeToolFactory.CreateFromBindings(config))
             _tools.TryAdd(declTool.ToolName, declTool);
@@ -480,7 +489,8 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
         Dictionary<string, object?> payload,
         string? envelopeId = null,
         CancellationToken ct = default,
-        bool receiverCommitOnly = false)
+        bool receiverCommitOnly = false,
+        bool ingressRoot = false)
     {
         var env = new OrgEnvelope(
             EnvelopeId: envelopeId ?? $"env_{Guid.NewGuid():N}"[..16],
@@ -499,7 +509,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
         var prev = _activeLocalQueue.Value;
         var prevBatchEmits = _batchAgentEmits.Value;
         var local = new Queue<Func<Task>>();
-        local.Enqueue(() => DispatchEnvelopeAsync(env, ct, receiverCommitOnly ? [] : null));
+        local.Enqueue(() => DispatchEnvelopeAsync(env, ct, receiverCommitOnly ? [] : null, ingressRoot));
         _activeLocalQueue.Value = local;
         _batchAgentEmits.Value = null;
         try
@@ -514,16 +524,17 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
     }
 
     private async Task DispatchEnvelopeAsync(OrgEnvelope env, CancellationToken ct,
-        List<(ActorDecl Actor, string Key, ActorDeliveryBatch Batch)>? descendants = null)
+        List<(ActorDecl Actor, string Key, ActorDeliveryBatch Batch)>? descendants = null, bool ingressRoot = false)
     {
         ct.ThrowIfCancellationRequested();
         if (_actors.TryGetValue(env.Target, out var actor))
         {
-            await DispatchToActorViaKernelAsync(actor, env, ct, descendants);
+            await DispatchToActorViaKernelAsync(actor, env, ct, descendants, ingressRoot);
         }
         else if (_agents.TryGetValue(env.Target, out var agent))
         {
-            await DispatchToAgentAsync(env.CorrelationId, env.EnvelopeId, env.Sender, agent, env.MsgType, env.Payload, ct);
+            using var threadWaiter = ingressRoot ? EnterAgentThreadWait(agent, env) : null;
+            await DispatchToAgentAsync(env.CorrelationId, env.EnvelopeId, env.Sender, agent, env.MsgType, env.Payload, ct, threadWaiter);
         }
         else if (env.Target == "External")
         {
@@ -551,7 +562,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
     }
 
     private async Task DispatchToActorViaKernelAsync(ActorDecl actor, OrgEnvelope env, CancellationToken ct,
-        List<(ActorDecl Actor, string Key, ActorDeliveryBatch Batch)>? descendants = null)
+        List<(ActorDecl Actor, string Key, ActorDeliveryBatch Batch)>? descendants = null, bool ingressRoot = false)
     {
         string corrId = env.CorrelationId;
         string key = actor.KeyBy is not null && env.Payload.TryGetValue(actor.KeyBy.Name, out var kv) && kv is not null
@@ -568,6 +579,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
         // In multi-node cluster mode, forward actor turns to their deterministic owner pod before entering local gates
         if (ClusterActorForwarder is not null)
         {
+            _forwardingIngressRoot.Value = ingressRoot;
             bool forwarded = await ClusterActorForwarder(actor.Name, key, env, descendants is not null, ct).ConfigureAwait(false);
             if (forwarded)
                 return;
@@ -583,7 +595,8 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
                 h.MsgType == env.MsgType && (h.AllowedSources.Contains(env.Sender) || h.AllowedSources.Contains("*")));
             bool isReentrantTurn = actor.IsReentrant || (candidateHandler?.IsReentrant ?? false);
 
-            await lockObj.WaitAsync(ct);
+            using (ingressRoot ? IngressAdmission.EnterKeyWait($"{actor.Name}:{key}", lockObj.CurrentCount == 0) : null)
+                await lockObj.WaitAsync(ct);
             bool lockHeld = true;
             IAsyncDisposable? distLock = null;
             try
@@ -1274,6 +1287,26 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
         }
     }
 
+    private static string? ThreadKeyFor(AgentDecl agent, IReadOnlyDictionary<string, object?> payload, string corrId)
+        => !string.IsNullOrWhiteSpace(agent.ThreadByField)
+            ? (payload.TryGetValue(agent.ThreadByField, out var tv) && tv is not null && !string.IsNullOrWhiteSpace(tv.ToString())
+                ? tv.ToString()!
+                : corrId)
+            : null;
+
+    /// <summary>
+    /// Reserves a public ingress root's place in a `thread_by` agent's thread-lock queue before any budget or model work,
+    /// so a saturated thread is shed with `429` without side effects. Released once the thread lock is held.
+    /// </summary>
+    private IDisposable? EnterAgentThreadWait(AgentDecl agent, OrgEnvelope env)
+    {
+        if (!agent.Receives.Contains(env.MsgType) || ThreadKeyFor(agent, env.Payload, env.CorrelationId) is not { } threadKey)
+            return null;
+        var lockKey = $"{agent.Name}::{threadKey}";
+        var sem = _threadLocks.GetOrAdd(lockKey, _ => new SemaphoreSlim(1, 1));
+        return IngressAdmission.EnterKeyWait(lockKey, sem.CurrentCount == 0);
+    }
+
     private async Task DispatchToAgentAsync(
         string corrId,
         string inboundEnvelopeId,
@@ -1281,7 +1314,8 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
         AgentDecl agent,
         string msgType,
         IReadOnlyDictionary<string, object?> payload,
-        CancellationToken ct)
+        CancellationToken ct,
+        IDisposable? ingressThreadWaiter = null)
     {
         if (!agent.Receives.Contains(msgType))
             throw new OrgSecurityViolationException(
@@ -1418,11 +1452,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
         // Conversation Thread Management:
         //   - No `thread_by(...)` -> fresh isolated conversation every activation
         //   - `thread_by(field)`  -> loads & resumes persisted MAF `AgentSession` keyed by `(agent.Name, payload[field])`!
-        string? threadKey = !string.IsNullOrWhiteSpace(agent.ThreadByField)
-            ? (payload.TryGetValue(agent.ThreadByField, out var tv) && tv is not null && !string.IsNullOrWhiteSpace(tv.ToString())
-                ? tv.ToString()!
-                : corrId)
-            : null;
+        string? threadKey = ThreadKeyFor(agent, payload, corrId);
 
         string threadNote = "fresh";
         using var agentActivity = OrgTelemetry.Source.StartActivity("org.agent");
@@ -1503,6 +1533,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
                 {
                     var sem = _threadLocks.GetOrAdd($"{agent.Name}::{threadKey}", _ => new SemaphoreSlim(1, 1));
                     await sem.WaitAsync(ct);
+                    ingressThreadWaiter?.Dispose();
                     threadLock = sem;
                     distThreadLock = await Threads.AcquireDistributedLockAsync(agent.Name, threadKey, ct).ConfigureAwait(false);
                 }

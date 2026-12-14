@@ -20,6 +20,7 @@ from urllib.request import Request, urlopen
 import uuid
 
 from .actor_store import identity_digest
+from .ingress_admission import IngressAdmissionController, IngressBackpressureError
 from .kernel import REMINDER_SENDER, TIMER_SENDER, OrgAclDeniedError, reminder_msg_type, timer_msg_type
 
 MAX_BODY_BYTES = 1024 * 1024  # 1 MiB
@@ -586,6 +587,8 @@ class OrgHttpIngressServer:
         self.notify_webhook_url = notify_webhook_url
         self.card_format = card_format
         self._allowed_senders = set(allowed_external_senders) if allowed_external_senders is not None else None
+        self.ingress_admission: IngressAdmissionController = getattr(engine, "ingress_admission", None) or IngressAdmissionController(
+            str((getattr(engine, "bundle", None) or {}).get("orgName") or ""))
         # Keyed by gate id (`approval_gate_id`): one correlation may park several gates.
         self._pending: dict[str, dict[str, Any]] = {}
         self._lock = threading.Lock()
@@ -640,6 +643,15 @@ class OrgHttpIngressServer:
                 raw = json.dumps(data).encode("utf-8")
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def _backpressure(self, exc: IngressBackpressureError, corr_id: str) -> None:
+                raw = json.dumps({"ok": False, "code": exc.code, "error": str(exc), "correlationId": corr_id}).encode("utf-8")
+                self.send_response(429)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Retry-After", str(exc.retry_after_sec))
                 self.send_header("Content-Length", str(len(raw)))
                 self.end_headers()
                 self.wfile.write(raw)
@@ -782,7 +794,13 @@ class OrgHttpIngressServer:
                             return
 
                         corr_id = header_corr_id or uuid.uuid4().hex[:12]
-                        res = parent.engine.submit_external(corr_id, sender, actor, msg_type, payload, envelope_id=env_id)
+                        try:
+                            with parent.ingress_admission.admit():
+                                res = parent.engine.submit_external(corr_id, sender, actor, msg_type, payload,
+                                                                    envelope_id=env_id, ingress_root=True)
+                        except IngressBackpressureError as exc:
+                            self._backpressure(exc, corr_id)
+                            return
                         parent._register_interrupt_if_any(corr_id, res)
                         self._json(202, {"accepted": True, "correlationId": corr_id, "actor": actor, "msgType": msg_type})
                         return

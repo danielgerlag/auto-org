@@ -92,6 +92,10 @@ public sealed record ServerBindingEntry(
     string? AdminRole = null,
     double? ClusterForwardTimeoutSeconds = null,
     double? OrleansResponseTimeoutSeconds = null);
+/// <summary>`[ingress]` admission limits for the synchronous ingress path. 0 means unbounded.</summary>
+public sealed record IngressBindingEntry(
+    int MaxInflight = 0,
+    int MaxWaitersPerKey = 0);
 public sealed record SkillBindingEntry(string SourcePath);
 
 public sealed record OrgBindingsConfig(
@@ -111,7 +115,8 @@ public sealed record OrgBindingsConfig(
     TelemetryBindingEntry? Telemetry = null,
     ShadowBindingEntry? Shadow = null,
     IReadOnlyDictionary<string, ExternBindingEntry>? Externs = null,
-    ServerBindingEntry? Server = null)
+    ServerBindingEntry? Server = null,
+    IngressBindingEntry? Ingress = null)
 {
     public string? ProviderValue(string provider, string key)
     {
@@ -166,6 +171,7 @@ public static class OrgBindingsLoader
         TelemetryBindingEntry? telemetryBinding = null;
         ShadowBindingEntry? shadowBinding = null;
         ServerBindingEntry? serverBinding = null;
+        IngressBindingEntry? ingressBinding = null;
         CompactionBindingEntry? threadCompaction = null;
         CopilotBindingEntry? copilotBinding = null;
         var tunables = new Dictionary<string, double>(StringComparer.Ordinal);
@@ -312,6 +318,22 @@ public static class OrgBindingsLoader
                     ClusterForwardTimeoutSeconds: PositiveSeconds("cluster_forward_timeout_sec"),
                     OrleansResponseTimeoutSeconds: PositiveSeconds("orleans_response_timeout_sec"));
             }
+            else if (section == "ingress")
+            {
+                foreach (var pk in currentRawProps.Keys)
+                    if (pk is not ("max_inflight" or "max_waiters_per_key"))
+                        throw new OrgBindingsValidationException($"Unknown key '{pk}' in [ingress]. Expected 'max_inflight' or 'max_waiters_per_key'.");
+                int NonNegativeInt(string key)
+                {
+                    if (!currentRawProps.TryGetValue(key, out var raw)) return 0;
+                    if (!int.TryParse(raw, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var v) || v < 0)
+                        throw new OrgBindingsValidationException($"[ingress].{key} must be an integer >= 0 (got '{raw}').");
+                    return v;
+                }
+                ingressBinding = new IngressBindingEntry(
+                    MaxInflight: NonNegativeInt("max_inflight"),
+                    MaxWaitersPerKey: NonNegativeInt("max_waiters_per_key"));
+            }
             else if (section.StartsWith("skills.", StringComparison.Ordinal))
             {
                 var skillKey = Unquote(section["skills.".Length..]);
@@ -442,7 +464,8 @@ public static class OrgBindingsLoader
             agentCompactions.Count > 0 ? agentCompactions : null,
             actorBinding, checkpointerBinding, telemetryBinding, shadowBinding,
             externBindings.Count > 0 ? externBindings : null,
-            serverBinding);
+            serverBinding,
+            ingressBinding);
     }
 
     /// <summary>
@@ -452,7 +475,7 @@ public static class OrgBindingsLoader
     private static bool IsProviderSection(string section) =>
         section.Length > 0
         && !section.Contains('.', StringComparison.Ordinal)
-        && section is not ("tunables" or "threads" or "actors" or "checkpointer" or "telemetry" or "shadow" or "copilot" or "server");
+        && section is not ("tunables" or "threads" or "actors" or "checkpointer" or "telemetry" or "shadow" or "copilot" or "server" or "ingress");
 
     private static string ExpandEnvVars(string value, IReadOnlyDictionary<string, string>? fallbackEnv = null)
     {

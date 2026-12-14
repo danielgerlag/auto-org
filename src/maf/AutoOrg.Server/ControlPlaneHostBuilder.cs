@@ -130,6 +130,8 @@ public static class ControlPlaneHostBuilder
                     DecisionTiers: new Dictionary<string, DecisionTierBinding>(StringComparer.Ordinal),
                     Providers: OrgRuntimeConfig.Section("foundry", ("endpoint", Environment.GetEnvironmentVariable("FOUNDRY_ENDPOINT") ?? "")),
                     BaseDirectory: baseBindingsDir);
+            // [ingress] limits are host-level: every mounted org gets the server bindings' values.
+            cfg = cfg with { IngressBinding = baseBindings?.Ingress };
 
             var tools = DeclarativeToolFactory.CreateFromBindings(cfg).ToList();
             var externs = CompositeExternDispatcher.CreateFromBindings(cfg, bundle.Spec, restrictWasmToBaseDir: true);
@@ -182,10 +184,12 @@ public static class ControlPlaneHostBuilder
                 var orgId = rec.OrgId;
                 engine.ClusterActorForwarder = async (actorName, key, env, receiverCommitOnly, forwardCt) =>
                 {
+                    var ingressRoot = engine.IsForwardingIngressRoot;
                     var ingress = currentIngressPod.Value ?? options.PodIp;
                     var (forwarded, _) = await router.RouteOrForwardAsync(
                         $"{orgId}::{actorName}", key, env, ingress, forwardCt,
-                        deliverPath: $"/internal/orgs/{Uri.EscapeDataString(orgId)}/deliver", receiverCommitOnly: receiverCommitOnly).ConfigureAwait(false);
+                        deliverPath: $"/internal/orgs/{Uri.EscapeDataString(orgId)}/deliver", receiverCommitOnly: receiverCommitOnly,
+                        ingressRoot: ingressRoot).ConfigureAwait(false);
                     return forwarded;
                 };
             }
@@ -343,7 +347,14 @@ public static class ControlPlaneHostBuilder
             registry = registry.BackendDescription,
             mountedOrgs = mounted.Count,
             podIp = options.PodIp,
-            podName = options.PodName
+            podName = options.PodName,
+            // Limits apply per mounted org; inflight is summed so per-org ids are not exposed on the public port.
+            ingress = new
+            {
+                inflight = mounted.Values.Sum(o => o.Engine.IngressAdmission.Inflight),
+                maxInflight = baseBindings?.Ingress?.MaxInflight ?? 0,
+                maxWaitersPerKey = baseBindings?.Ingress?.MaxWaitersPerKey ?? 0
+            }
         }));
 
         app.MapGet("/ring", async (HttpContext ctx, CancellationToken reqCt) =>
@@ -610,11 +621,21 @@ public static class ControlPlaneHostBuilder
                 return Results.Json(new { ok = false, error = targetErr, orgId }, statusCode: 404);
 
             var payload = ServerJsonHelpers.ConvertPayload(obj["payload"]?.AsObject());
+
+            IDisposable admission;
+            try { admission = m.Engine.IngressAdmission.Admit(); }
+            catch (IngressBackpressureException ex) { return ServerJsonHelpers.Backpressure(ctx, ex, corrId, orgId); }
+            using var admitted = admission;
+
             currentIngressPod.Value = options.PodIp;
             var priorOutCount = m.Engine.GetExternalOutputs(corrId).Count;
             try
             {
-                await m.Engine.SubmitExternalAsync(corrId, sender, target, msgType, payload, envId, reqCt);
+                await m.Engine.SubmitExternalAsync(corrId, sender, target, msgType, payload, envId, reqCt, ingressRoot: true);
+            }
+            catch (IngressBackpressureException ex)
+            {
+                return ServerJsonHelpers.Backpressure(ctx, ex, corrId, orgId);
             }
             catch (OrgSecurityViolationException ex)
             {
@@ -685,7 +706,13 @@ public static class ControlPlaneHostBuilder
                 try
                 {
                     await m.Engine.SubmitExternalAsync(corrId, sender, target, msgType, payload, envId, reqCt,
-                        receiverCommitOnly: obj["receiverCommitOnly"]?.GetValue<bool>() ?? false);
+                        receiverCommitOnly: obj["receiverCommitOnly"]?.GetValue<bool>() ?? false,
+                        ingressRoot: obj["ingressRoot"]?.GetValue<bool>() ?? false);
+                }
+                catch (IngressBackpressureException ex)
+                {
+                    ctx.Response.Headers["X-AutoOrg-Executed-Pod"] = options.PodIp;
+                    return ServerJsonHelpers.Backpressure(ctx, ex, corrId, orgId);
                 }
                 catch (OrgSecurityViolationException ex)
                 {
@@ -1069,6 +1096,9 @@ public static class ControlPlaneHostBuilder
 
     private static void ValidateApiModeBindings(OrgBindingsConfig parsed, string? baseDir)
     {
+        if (parsed.Ingress is not null)
+            throw new UnauthorizedAccessException(
+                "[ingress] cannot be set in deployed bindings; configure ingress limits in the server's --bindings file.");
         if (parsed.Server is { } srv)
         {
             var hostOnlyKeys = new (string Key, string? Value)[]

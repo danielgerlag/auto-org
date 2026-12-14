@@ -195,6 +195,11 @@ approval_role.FinanceLead = "*@finance.corp"
 # 5. Cluster timeouts (optional; each must be > 0)
 cluster_forward_timeout_sec = 15       # rendezvous peer forward HTTP timeout (default 15; API mode reads the host --bindings)
 # orleans_response_timeout_sec = 30    # Orleans grain call ResponseTimeout; unset keeps the Orleans default
+
+# Ingress admission control (optional; integers >= 0, 0 = unbounded, the default). See "Ingress admission control" in section 5.
+[ingress]
+max_inflight = 0                       # public ingress requests executing at once, per org per process
+max_waiters_per_key = 0                # ingress requests queued behind one busy actor key or thread_by agent thread
 ```
 
 ---
@@ -361,9 +366,9 @@ Every `aorg-server` instance serves a live, **spec-aware OpenAPI 3.1.0** documen
 | :--- | :--- |
 | `GET /openapi.json` | Spec-aware OpenAPI 3.1.0 JSON (platform endpoints + typed schemas for every `.aorg` `msg`) |
 | `GET /docs` | Interactive API reference UI backed by `/openapi.json` (includes offline fallback renderer) |
-| `GET /healthz` | Health, active org name/version, `contractSha256`, `lawSha256`, cluster mode, pod identity |
+| `GET /healthz` | Health, active org name/version, `contractSha256`, `lawSha256`, cluster mode, pod identity, and `ingress: { inflight, maxInflight, maxWaitersPerKey }` |
 | `GET /ring` | Live Rendezvous or Orleans silo membership ring |
-| `POST /v1/ingress/{target}/{msgType}` (alias: `/ingress/{target}/{msgType}`) | Submit an external message envelope (`correlationId`, `sender`, `envelopeId`, `payload`). Accepts `X-Sender`, `X-Correlation-Id`, and `X-Idempotency-Key`/`Idempotency-Key` header fallbacks. Enforces 1 MiB body cap (`413`), `X-AutoOrg-Signature` HMAC (`401`), anti-spoofing (`403`), target must be a declared actor or agent and not `External` (`404`), and contract/ACL/`ensures` (`422`) |
+| `POST /v1/ingress/{target}/{msgType}` (alias: `/ingress/{target}/{msgType}`) | Submit an external message envelope (`correlationId`, `sender`, `envelopeId`, `payload`). Accepts `X-Sender`, `X-Correlation-Id`, and `X-Idempotency-Key`/`Idempotency-Key` header fallbacks. Enforces 1 MiB body cap (`413`), `X-AutoOrg-Signature` HMAC (`401`), anti-spoofing (`403`), target must be a declared actor or agent and not `External` (`404`), `[ingress]` admission control (`429`), and contract/ACL/`ensures` (`422`) |
 | `POST /internal/deliver` | Internal Rendezvous peer forwarding endpoint (mounted only when `--cluster rendezvous`; authenticated via `X-AutoOrg-Cluster-Secret`). `--cluster rendezvous` refuses to start without `--cluster-secret` / `AORG_CLUSTER_SECRET` unless the server is bound to `127.0.0.1`, `::1`, or `localhost` |
 | `GET /v1/state` / `GET /v1/state/{actor}/{key}` | Inspect persisted actor state (loads fresh state on distributed stores or Orleans grains) |
 | `GET /v1/memories/{storeName}` | Inspect canonical and quarantined staged entries |
@@ -404,6 +409,23 @@ envelopeId = "ing_" + first 32 chars of lowercase_hex( SHA-256( UTF8( LP("autoor
 ```
 
 `scope` is the org name in appliance mode and the `orgId` in API mode; `correlationId` is the signed value (empty when the caller sent none, even though the server then mints one). Two deliberate identical requests in the same second therefore count as one; send an idempotency key to tell them apart. Without `ingress_hmac_secret` the server mints a random id. The standalone hosts (`OrgHttpIngressHost`, Python `OrgHttpIngressServer`) apply the same rule with the org name as `scope`.
+
+### Ingress admission control (`[ingress]`, `429`)
+
+An ingress request runs its target's turn, and usually the synchronous cascade behind it, before it replies. Two optional `[ingress]` keys bound that work. Both default to `0` (unbounded), which keeps the previous behavior.
+
+| Key | Scope | When exceeded |
+| :--- | :--- | :--- |
+| `max_inflight` | Public ingress requests executing at once, per org per process | `429` with `code: "ingress_saturated"`. The engine is not touched |
+| `max_waiters_per_key` | Ingress requests already queued behind one busy stateful actor key, or one `thread_by` agent thread | `429` with `code: "key_saturated"` |
+
+- Admission runs after the size, signature, anti-spoofing, and target checks, so those failures keep their `413`/`401`/`403`/`404`.
+- The `429` body is `{ "ok": false, "code", "error", "correlationId" }` (plus `orgId` in API mode). `Retry-After` is in seconds: `ceil(ewma)` for `ingress_saturated` and `ceil(waiters × ewma)` for `key_saturated`, where `ewma` is the moving average of recent ingress request durations for that org, clamped to [1, 300]. It is `1` before any request has finished.
+- Only the first envelope of a public ingress request counts. Emits, outbox deliveries, timers, reminders, approvals, and `/internal/*` peer hops are never shed. Stateless actors and agents without `thread_by` have no per-key lock, so only `max_inflight` applies to them.
+- **Rendezvous:** the key cap is enforced on the pod that owns the key. The ingress pod forwards the root with `ingressRoot: true`, and the owner's `429` comes back to the caller as the same `429`.
+- **Orleans:** grain mailboxes are not observable, so `--cluster orleans` applies only `max_inflight`.
+- **API mode:** set `[ingress]` in the server's `--bindings` file. Each mounted org gets its own counters with those limits; deployed bindings that contain `[ingress]` are rejected. `/healthz` reports `inflight` summed across mounted orgs.
+- The standalone hosts apply the same limits from the engine's bindings. `OrgHttpIngressHost` holds the in-flight slot until the submit finishes, even after its `202`.
 
 ### Request & response examples
 

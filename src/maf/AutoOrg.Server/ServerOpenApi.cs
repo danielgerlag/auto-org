@@ -535,7 +535,7 @@ public static class ServerOpenApi
             {
                 ["get"] = Op("Aggregated cross-org approval inbox", "Lists pending human approvals across all mounted organizations.", "Human Approvals",
                     security: ReadAuthSecurity(),
-                    responses: new JsonObject { ["200"] = JsonResp("Aggregated pending approvals", new JsonObject { ["type"] = "object" }), ["401"] = JsonResp("Unauthorized", Ref("ErrorResponse")) })
+                    responses: new JsonObject { ["200"] = JsonResp("Aggregated pending approvals", new JsonObject { ["type"] = "object" }), ["401"] = JsonResp("Unauthorized", Ref("ErrorResponse")), ["429"] = BackpressureResp() })
             },
             ["/v1/orgs/{orgId}/approvals/pending"] = new JsonObject
             {
@@ -571,7 +571,7 @@ public static class ServerOpenApi
             {
                 ["get"] = Op("Control-plane OpenAPI 3.1.0 specification", "Returns the multi-org control-plane OpenAPI 3.1.0 JSON document.", "Documentation",
                     security: ReadAuthSecurity(),
-                    responses: new JsonObject { ["200"] = JsonResp("OpenAPI 3.1.0 JSON", new JsonObject { ["type"] = "object" }), ["401"] = JsonResp("Unauthorized", Ref("ErrorResponse")) })
+                    responses: new JsonObject { ["200"] = JsonResp("OpenAPI 3.1.0 JSON", new JsonObject { ["type"] = "object" }), ["401"] = JsonResp("Unauthorized", Ref("ErrorResponse")), ["429"] = BackpressureResp() })
             }
         };
 
@@ -583,7 +583,7 @@ public static class ServerOpenApi
                     security: ClusterSecretSecurity(),
                     parameters: new JsonArray(PathParam("orgId", "Tenant organization ID")),
                     requestBody: JsonBody(Ref("InternalDeliverRequest"), required: true),
-                    responses: new JsonObject { ["200"] = JsonResp("Executed", new JsonObject { ["type"] = "object" }), ["401"] = JsonResp("Unauthorized", Ref("ErrorResponse")) })
+                    responses: new JsonObject { ["200"] = JsonResp("Executed", new JsonObject { ["type"] = "object" }), ["401"] = JsonResp("Unauthorized", Ref("ErrorResponse")), ["429"] = BackpressureResp() })
             };
         }
 
@@ -777,6 +777,10 @@ public static class ServerOpenApi
     private static JsonObject BuildSharedSchemas() => new()
     {
         ["ErrorResponse"] = Obj(("ok", BoolProp()), ("error", StrProp())),
+        ["BackpressureResponse"] = Obj(
+            ("ok", BoolProp()),
+            ("code", new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("ingress_saturated", "key_saturated") }),
+            ("error", StrProp()), ("correlationId", StrProp())),
         ["HealthResponse"] = Obj(
             ("ok", BoolProp()), ("mode", StrProp()), ("cluster", StrProp()),
             ("org", StrProp()), ("version", StrProp()),
@@ -801,6 +805,7 @@ public static class ServerOpenApi
             ("envelopeId", StrProp()), ("correlationId", StrProp()),
             ("sender", StrProp()), ("target", StrProp()), ("msgType", StrProp()),
             ("ingressPod", StrProp()), ("receiverCommitOnly", BoolProp()),
+            ("ingressRoot", BoolProp("Root of a public ingress request; the owner applies `[ingress] max_waiters_per_key` and may reply 429")),
             ("payload", new JsonObject { ["type"] = "object", ["additionalProperties"] = true })),
         ["CurateRequest"] = Obj(
             ("action", new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("promote", "discard"), ["default"] = "promote" }),
@@ -842,6 +847,22 @@ public static class ServerOpenApi
         return op;
     }
 
+    private static JsonObject BackpressureResp()
+    {
+        var resp = JsonResp(
+            "Shed by `[ingress]` admission control: `ingress_saturated` (`max_inflight`) or `key_saturated` (`max_waiters_per_key`). Retry after `Retry-After` seconds.",
+            Ref("BackpressureResponse"));
+        resp["headers"] = new JsonObject
+        {
+            ["Retry-After"] = new JsonObject
+            {
+                ["description"] = "Seconds to wait before retrying (1-300)",
+                ["schema"] = new JsonObject { ["type"] = "integer" }
+            }
+        };
+        return resp;
+    }
+
     private static JsonObject IngressResponses(bool includePaused = false)
     {
         var r = new JsonObject
@@ -851,7 +872,8 @@ public static class ServerOpenApi
             ["401"] = JsonResp("Invalid or missing HMAC signature / stale timestamp", Ref("ErrorResponse")),
             ["403"] = JsonResp("Spoofed internal actor/agent/role/timer principal or forbidden ApprovalGranted", Ref("ErrorResponse")),
             ["413"] = JsonResp("Request body exceeds 1 MiB limit", Ref("ErrorResponse")),
-            ["422"] = JsonResp("Contract, ACL, or extern `ensures` violation", Ref("ErrorResponse"))
+            ["422"] = JsonResp("Contract, ACL, or extern `ensures` violation", Ref("ErrorResponse")),
+            ["429"] = BackpressureResp()
         };
         if (includePaused)
         {

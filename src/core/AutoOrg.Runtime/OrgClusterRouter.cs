@@ -151,7 +151,8 @@ public sealed class OrgClusterRouter
         string ingressPod,
         CancellationToken ct = default,
         string deliverPath = "/internal/deliver",
-        bool receiverCommitOnly = false)
+        bool receiverCommitOnly = false,
+        bool ingressRoot = false)
     {
         Exception? lastErr = null;
         for (int attempt = 0; attempt < 4; attempt++)
@@ -171,6 +172,7 @@ public sealed class OrgClusterRouter
                     msgType = envelope.MsgType,
                     payload = envelope.Payload,
                     receiverCommitOnly,
+                    ingressRoot,
                     ingressPod,
                     routedBy = _selfPeerId
                 });
@@ -188,6 +190,8 @@ public sealed class OrgClusterRouter
                         : owner.PeerId;
                     return (true, execPeer);
                 }
+                if (resp.StatusCode == HttpStatusCode.TooManyRequests)
+                    throw await BackpressureFromAsync(resp, owner, ct).ConfigureAwait(false);
                 if ((int)resp.StatusCode >= 400 && (int)resp.StatusCode < 500)
                 {
                     var errText = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
@@ -202,5 +206,23 @@ public sealed class OrgClusterRouter
             }
         }
         throw new InvalidOperationException($"Failed to forward envelope '{envelope.EnvelopeId}' for {actorName}::{entityKey} after retries.", lastErr);
+    }
+
+    /// <summary>The owner shed the forwarded ingress root; surface it as the owner's `429` rather than a generic peer error.</summary>
+    private static async Task<IngressBackpressureException> BackpressureFromAsync(HttpResponseMessage resp, ClusterPeer owner, CancellationToken ct)
+    {
+        int retryAfter = resp.Headers.RetryAfter?.Delta is { } delta
+            ? Math.Clamp((int)Math.Ceiling(delta.TotalSeconds), IngressAdmissionController.MinRetryAfterSeconds, IngressAdmissionController.MaxRetryAfterSeconds)
+            : IngressAdmissionController.MinRetryAfterSeconds;
+        string code = IngressBackpressureException.KeySaturated;
+        string message = $"Owner pod '{owner.PeerId}' is saturated.";
+        try
+        {
+            using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
+            if (doc.RootElement.TryGetProperty("code", out var c) && c.ValueKind == JsonValueKind.String) code = c.GetString()!;
+            if (doc.RootElement.TryGetProperty("error", out var e) && e.ValueKind == JsonValueKind.String) message = e.GetString()!;
+        }
+        catch (JsonException) { }
+        return new IngressBackpressureException(code, retryAfter, message);
     }
 }

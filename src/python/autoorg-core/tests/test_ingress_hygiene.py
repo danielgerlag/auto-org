@@ -118,7 +118,7 @@ class _RecordingEngine:
         self.bundle = {"orgName": "HygieneOrg"}
         self.calls: list[dict] = []
 
-    def submit_external(self, corr_id, sender, target, msg_type, payload, envelope_id=None):
+    def submit_external(self, corr_id, sender, target, msg_type, payload, envelope_id=None, ingress_root=False):
         self.calls.append({"target": target, "envelope_id": envelope_id})
         return {}
 

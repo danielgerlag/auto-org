@@ -17,6 +17,7 @@ import psycopg
 
 from autoorg import AutoOrgLangGraphEngine, OrgClusterRouter, ProofPolicy
 from autoorg_core.bindings import server_timeout_sec
+from autoorg_core.ingress_admission import IngressBackpressureError
 
 BUNDLE_PATH = Path(os.environ.get("BUNDLE_PATH", "/app/order-mesh.orgir.json"))
 BINDINGS_PATH = Path(os.environ.get("BINDINGS_PATH", "/app/aorg.k8s.toml"))
@@ -152,7 +153,10 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         path = self.path.split("?", 1)[0]
         if path == "/healthz":
-            self._send_json(200, {"ok": True, "runtime": "python", "podIp": POD_IP, "podName": POD_NAME})
+            admission = engine.ingress_admission
+            self._send_json(200, {"ok": True, "runtime": "python", "podIp": POD_IP, "podName": POD_NAME,
+                                  "ingress": {"inflight": admission.inflight, "maxInflight": admission.max_inflight,
+                                              "maxWaitersPerKey": admission.max_waiters_per_key}})
             return
         if path == "/ring":
             peers = [p.peer_id for p in router.get_live_peers(force_refresh=True)]
@@ -185,7 +189,8 @@ class Handler(BaseHTTPRequestHandler):
                 env_id = str(body.get("envelopeId") or f"env_{uuid.uuid4().hex[:12]}")
                 payload = body.get("payload") or {}
                 _ingress_local.pod = POD_IP
-                engine.submit_external(corr_id, sender, target, msg_type, payload, envelope_id=env_id)
+                with engine.ingress_admission.admit():
+                    engine.submit_external(corr_id, sender, target, msg_type, payload, envelope_id=env_id, ingress_root=True)
                 ring = [p.peer_id for p in router.get_live_peers()]
                 self._send_json(
                     200,
@@ -198,8 +203,9 @@ class Handler(BaseHTTPRequestHandler):
                     self._send_json(401, {"error": "Invalid or missing X-AutoOrg-Cluster-Secret."})
                     return
                 receiver_commit_only = body.get("receiverCommitOnly", False)
-                if not isinstance(receiver_commit_only, bool):
-                    self._send_json(400, {"error": "receiverCommitOnly must be a boolean"})
+                ingress_root = body.get("ingressRoot", False)
+                if not isinstance(receiver_commit_only, bool) or not isinstance(ingress_root, bool):
+                    self._send_json(400, {"error": "receiverCommitOnly and ingressRoot must be booleans"})
                     return
                 _ingress_local.pod = str(body.get("ingressPod") or POD_IP)
                 engine.submit_external(
@@ -210,10 +216,14 @@ class Handler(BaseHTTPRequestHandler):
                     body.get("payload") or {},
                     envelope_id=str(body["envelopeId"]),
                     receiver_commit_only=receiver_commit_only,
+                    ingress_root=ingress_root,
                 )
                 self._send_json(200, {"ok": True, "executedPod": POD_IP, "executedPodName": POD_NAME}, {"X-AutoOrg-Executed-Pod": POD_IP})
                 return
             self._send_json(404, {"error": "not found"})
+        except IngressBackpressureError as exc:
+            self._send_json(429, {"ok": False, "code": exc.code, "error": str(exc)},
+                            {"Retry-After": str(exc.retry_after_sec)})
         except Exception as exc:
             self._send_json(500, {"error": f"{type(exc).__name__}: {exc}"})
 
