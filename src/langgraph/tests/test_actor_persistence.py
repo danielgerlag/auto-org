@@ -279,3 +279,100 @@ def test_cluster_rendezvous_minimal_churn_and_reentrant_cross_pod_callback(tmp_p
     assert executed == ["A:ActorA[ord-loop]:Start", "B:ActorB[ord-loop]:HopB", "A:ActorA[ord-loop]:DoneA"]
     assert pod_a.actor_states["ActorA"]["ord-loop"].fields["hops"] == 2
     assert pod_b.actor_states["ActorB"]["ord-loop"].fields["seen"] is True
+
+
+def _type_fidelity_bundle() -> dict:
+    """IR for: Source re-emits a Seed(id, note, tags: Set<Str>, amount: Float) to Sink, which uses the set and the Float."""
+    def f(name: str, type_name: str) -> dict:
+        return {"name": name, "typeName": type_name}
+
+    def ident(name: str) -> dict:
+        return {"$type": "ident", "name": name}
+
+    def member(target: str, name: str) -> dict:
+        return {"$type": "member", "target": ident(target), "member": name}
+
+    def lit(value) -> dict:
+        return {"$type": "lit", "value": value}
+
+    def binary(op: str, left: dict, right: dict) -> dict:
+        return {"$type": "binary", "op": op, "left": left, "right": right}
+
+    def assign(target: str, value: dict, set_add: bool = False) -> dict:
+        return {"$type": "assign", "targetField": target, "value": value, "setAdd": set_add}
+
+    def state(name: str, type_name: str, default: dict) -> dict:
+        return {"name": name, "typeName": type_name, "defaultValue": default}
+
+    fields = [f("id", "Id"), f("note", "Str"), f("tags", "Set<Str>"), f("amount", "Float")]
+    tags = member("r", "tags")
+    matched = binary("&&", binary("&&", binary("&&",
+        binary("in", lit("red"), tags),
+        binary("==", {"$type": "call", "funcName": "size", "args": [tags]}, lit(2))),
+        binary("subset_of", {"$type": "set", "elements": [lit("red")]}, tags)),
+        binary("==", tags, {"$type": "set", "elements": [lit("red"), lit("blue")]}))
+    ir = {
+        "name": "TypeFidelity", "version": "0.1.0", "enums": [],
+        "messages": [{"name": "Seed", "fields": fields}, {"name": "Relay", "fields": fields}],
+        "tools": [], "memories": [], "memoryGroups": [], "roles": [], "judges": [], "decisions": [], "agents": [],
+        "actors": [
+            {"name": "Source", "keyBy": f("id", "Id"), "memoryGroups": [],
+             "stateFields": [state("sent", "Int", lit(0))],
+             "handlers": [{"paramName": "s", "msgType": "Seed", "allowedSources": ["Client"], "body": [
+                 assign("sent", binary("+", ident("sent"), lit(1))),
+                 {"$type": "emit", "msgType": "Relay", "targets": ["Sink"],
+                  "args": [member("s", "id"), member("s", "note"), member("s", "tags"), member("s", "amount")]},
+             ]}]},
+            {"name": "Sink", "keyBy": f("id", "Id"), "memoryGroups": [],
+             "stateFields": [state("tags", "Set<Str>", {"$type": "set", "elements": []}),
+                             state("notes", "Set<Str>", {"$type": "set", "elements": []}),
+                             state("total", "Float", lit(0.0)), state("matched", "Bool", lit(False))],
+             "handlers": [{"paramName": "r", "msgType": "Relay", "allowedSources": ["Source"], "body": [
+                 assign("matched", matched),
+                 assign("tags", tags),
+                 assign("tags", lit("green"), set_add=True),
+                 assign("notes", member("r", "note"), set_add=True),
+                 assign("total", binary("+", binary("+", member("r", "amount"), member("r", "amount")), ident("total"))),
+             ]}]},
+        ],
+        "policies": [], "verifications": [],
+    }
+    return {
+        "schemaVersion": "1.0", "orgName": "TypeFidelity", "orgVersion": "0.1.0",
+        "contractSha256": compute_contract_sha256(ir), "lawSha256": "a" * 64,
+        "attestation": {"tier": "dev_bfs", "passed": True, "exploredStates": 1, "transitionsExplored": 1, "verifiedProperties": [], "verifierVersion": "test"},
+        "ir": ir,
+    }
+
+
+def test_json_shaped_payloads_keep_declared_set_and_float_types(tmp_path: Path) -> None:
+    bindings_path = tmp_path / "aorg.dev.toml"
+    bindings_path.write_text('[actors]\nbackend = "sqlite"\npath = "actors.db"\n', encoding="utf-8")
+    eng = AutoOrgLangGraphEngine(_type_fidelity_bundle(), bindings_path)
+    # The shapes JSON yields for `["red","blue"]` and an integral Float the .NET runtime writes as 2000000000.
+    eng.submit_external("c1", "Client", "Source", "Seed", {"id": "k1", "note": "n1", "tags": ["red", "blue"], "amount": 2_000_000_000})
+    sink = eng.actor_store.load_one("Sink", "k1").state.fields
+    assert sink["matched"] is True
+    assert sink["tags"] == {"red", "blue", "green"}
+    # int32 arithmetic on the Float payload would overflow and fail the turn.
+    assert sink["total"] == 4e9 and isinstance(sink["total"], float)
+
+
+def test_persisted_set_and_float_state_rehydrate_with_declared_types(tmp_path: Path) -> None:
+    bindings_path = tmp_path / "aorg.dev.toml"
+    bindings_path.write_text('[actors]\nbackend = "sqlite"\npath = "actors.db"\n', encoding="utf-8")
+    bundle = _type_fidelity_bundle()
+    first = AutoOrgLangGraphEngine(bundle, bindings_path)
+    first.submit_external("c1", "Client", "Source", "Seed", {"id": "k1", "note": "n1", "tags": ["red", "blue"], "amount": 1.0})
+
+    # Persist the Float the way .NET serializes an integral double (2.0 -> 2).
+    persisted = first.actor_store.load_one("Sink", "k1").state
+    persisted.fields["total"] = 2
+    first.actor_store.save_state("Sink", "k1", persisted)
+
+    restarted = AutoOrgLangGraphEngine(bundle, bindings_path)
+    assert isinstance(restarted.get_actor_state("Sink", "k1")["total"], float)
+    restarted.submit_external("c2", "Client", "Source", "Seed", {"id": "k1", "note": "n2", "tags": ["red", "blue"], "amount": 1.0})
+    sink = restarted.actor_store.load_one("Sink", "k1").state.fields
+    assert sink["notes"] == {"n1", "n2"}
+    assert sink["total"] == 4.0 and isinstance(sink["total"], float)

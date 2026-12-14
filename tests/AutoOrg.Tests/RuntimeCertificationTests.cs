@@ -1,6 +1,9 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using AutoOrg.Cli;
+using AutoOrg.Core;
+using AutoOrg.Runtime;
+using AutoOrg.Runtime.Maf;
 using AutoOrg.Verify;
 using Xunit;
 
@@ -8,6 +11,64 @@ namespace AutoOrg.Tests;
 
 public sealed class RuntimeCertificationTests
 {
+    [Fact]
+    public async Task Cancellation_Completes_Before_Clock_Resumes_Even_After_Long_Delay()
+    {
+        const string source = """
+            org CancellationTest version "1.0.0" {
+              msg Open(id: Id)
+              msg Close(id: Id)
+              actor Watch keyed_by(id: Id) {
+                state { timer_hits: Int = 0 reminder_hits: Int = 0 }
+                on o: Open from Client {
+                  schedule_timer tick after 80ms
+                  schedule_reminder reminder after 120ms
+                }
+                on c: Close from Client {
+                  cancel_timer tick
+                  cancel_reminder reminder
+                }
+                on timer tick { timer_hits = timer_hits + 1 }
+                on reminder reminder { reminder_hits = reminder_hits + 1 }
+              }
+              verify V {
+                bounds { Id: {"A"} MaxMailboxes: {4} MaxAgentSteps: {0} }
+                world_emit Client : Open -> Watch
+                invariant NonNeg: always forall w in Watch: w.timer_hits >= 0 && w.reminder_hits >= 0
+              }
+            }
+            """;
+        var spec = AorgParser.Parse(source);
+        var report = OrgModelChecker.Verify(spec, spec.Verifications[0]);
+        Assert.True(report.Passed);
+        var bundle = OrgBundle.Build(spec, source, new ProofAttestation("dev_bfs", true, report.ExploredStates, report.TransitionsExplored, ["NonNeg"], "test"));
+        var clock = new DotNetRuntimeTckAdapter.PausableTimeProvider();
+        var cfg = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>());
+        await using var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, cfg, [], new AutoApproveHumanHandler(), timeProvider: clock);
+
+        await engine.SubmitExternalAsync("A", "Client", "Watch", "Open", new Dictionary<string, object?> { ["id"] = "A" }, "open-a");
+        await Task.Delay(350);
+        Assert.Equal(0, Convert.ToInt32(engine.GetActorState("Watch", "A")!["timer_hits"]));
+        Assert.Equal(0, Convert.ToInt32(engine.GetActorState("Watch", "A")!["reminder_hits"]));
+        await engine.SubmitExternalAsync("A", "Client", "Watch", "Close", new Dictionary<string, object?> { ["id"] = "A" }, "close-a");
+        Assert.Equal(0, engine.Timers.ActiveCount);
+        Assert.Null(await engine.Reminders.PeekNextDueAsync());
+
+        await engine.SubmitExternalAsync("B", "Client", "Watch", "Open", new Dictionary<string, object?> { ["id"] = "B" }, "open-b");
+        clock.Resume();
+        var deadline = DateTime.UtcNow.AddSeconds(5);
+        while (DateTime.UtcNow < deadline)
+        {
+            var state = engine.GetActorState("Watch", "B")!;
+            if (Convert.ToInt32(state["timer_hits"]) == 1 && Convert.ToInt32(state["reminder_hits"]) == 1) break;
+            await Task.Delay(25);
+        }
+        Assert.Equal(1, Convert.ToInt32(engine.GetActorState("Watch", "B")!["timer_hits"]));
+        Assert.Equal(1, Convert.ToInt32(engine.GetActorState("Watch", "B")!["reminder_hits"]));
+        Assert.Equal(0, Convert.ToInt32(engine.GetActorState("Watch", "A")!["timer_hits"]));
+        Assert.Equal(0, Convert.ToInt32(engine.GetActorState("Watch", "A")!["reminder_hits"]));
+    }
+
     [Fact]
     public async Task AorgCertify_Certifies_Builtin_DotNet_Runtime_50_Of_50()
     {

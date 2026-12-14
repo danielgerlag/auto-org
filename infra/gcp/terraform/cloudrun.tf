@@ -146,6 +146,7 @@ resource "google_cloud_run_v2_service" "server" {
     google_secret_manager_secret_version.cluster_secret,
     google_secret_manager_secret_version.db_password,
     google_secret_manager_secret_version.azure_client_secret,
+    google_secret_manager_secret_version.provider_key,
     google_secret_manager_secret_iam_member.runtime,
     google_storage_bucket_iam_member.config_reader,
     google_storage_bucket_iam_member.state_writer,

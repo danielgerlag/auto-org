@@ -31,17 +31,25 @@ public interface IVertexGenerateClient
     Task<VertexGenerateResult> GenerateAsync(VertexGenerateRequest request, CancellationToken cancellationToken = default);
 }
 
-/// <summary>Creates the shared Google Gen AI client in Vertex AI mode with Application Default Credentials.</summary>
+/// <summary>
+/// Creates the shared Google Gen AI client in Vertex AI mode, with an API key (express mode) when one is set and
+/// Application Default Credentials otherwise.
+/// </summary>
 public static class VertexClientFactory
 {
+    public const string MissingAuthMessage =
+        "Vertex AI provider is configured but no project or API key was found. Set [vertex].project or GOOGLE_CLOUD_PROJECT " +
+        "to use Application Default Credentials, or set [vertex].api_key or VERTEX_API_KEY to use an API key.";
+
     public static Client Create(VertexSettings settings)
     {
-        if (string.IsNullOrWhiteSpace(settings.Project))
-            throw new InvalidOperationException(
-                "Vertex AI provider is configured but no project was found. Set [vertex].project or GOOGLE_CLOUD_PROJECT.");
         HttpOptions? http = string.IsNullOrWhiteSpace(settings.Endpoint)
             ? null
             : new HttpOptions { BaseUrl = settings.Endpoint };
+        if (settings.AuthMethod == VertexAuthMethod.ApiKey)
+            return new Client(apiKey: settings.ApiKey, vertexAI: true, httpOptions: http);
+        if (string.IsNullOrWhiteSpace(settings.Project))
+            throw new InvalidOperationException(MissingAuthMessage);
         return new Client(vertexAI: true, project: settings.Project, location: settings.Location, httpOptions: http);
     }
 }

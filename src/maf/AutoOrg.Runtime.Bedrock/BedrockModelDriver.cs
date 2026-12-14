@@ -75,6 +75,11 @@ public sealed class BedrockChatDriver : IOrgModelDriver
         if (string.IsNullOrWhiteSpace(settings.Region))
             throw new OrgBindingsValidationException(
                 "Bedrock provider is configured but no region was found. Set [bedrock].region or one of AWS_REGION, AWS_DEFAULT_REGION, BEDROCK_REGION.");
+        if (settings.AuthMethod == BedrockAuthMethod.ApiKey
+            && settings.EndpointUrl is { } endpoint
+            && endpoint.StartsWith("http://", StringComparison.OrdinalIgnoreCase))
+            throw new OrgBindingsValidationException(
+                $"[bedrock].endpoint_url '{endpoint}' uses http://, but a Bedrock API key is only sent over https://.");
     }
 
     public IChatClient? TryCreateChatClient(ModelTierBinding tier)

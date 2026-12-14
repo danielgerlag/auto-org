@@ -8,13 +8,13 @@ Metadata:
           default: Application
         Parameters:
           - ImageUri
-          - ServerMode
           - StateStore
           - BootstrapImageUri
           - OrgSource
           - OrgSourceUrl
-          - ExampleOrg
           - OrgKind
+          - ProofPolicy
+          - MockTools
           - OrgBucketName
           - ModelProvider
           - ModelId
@@ -22,6 +22,8 @@ Metadata:
           - AzureTenantId
           - AzureClientId
           - AzureClientSecret
+          - BedrockApiKey
+          - BedrockApiKeyRevision
           - ToolSinkImageUri
           - SpecPath
           - BindingsPath
@@ -80,7 +82,7 @@ Parameters:
     Type: String
     Default: ''
     AllowedPattern: '^$|^arn:aws[a-z-]*:acm:[a-z0-9-]+:[0-9]{12}:certificate/.+$'
-    Description: ACM certificate ARN for HTTPS on 443. Empty keeps HTTP on 80. An imported certificate works.
+    Description: ACM certificate ARN for HTTPS on 443. Empty keeps HTTP on 80.
   AlbIdleTimeout:
     Type: Number
     Default: 3600
@@ -96,7 +98,7 @@ Parameters:
     Type: String
     Default: none
     AllowedValues: [none, postgres, redis]
-    Description: postgres and redis set AORG_CLUSTER=orleans. postgres uses RDS (not with TaskNetwork=endpoints). redis adds ElastiCache.
+    Description: Sets AORG_CLUSTER=orleans. postgres uses RDS (not with TaskNetwork=endpoints); redis adds ElastiCache.
   RedisNodeType:
     Type: String
     Default: cache.t4g.micro
@@ -111,12 +113,7 @@ Parameters:
     Type: String
     Default: public
     AllowedValues: [public, nat, endpoints]
-    Description: public, nat, or endpoints. endpoints has no internet path and needs ECR images plus an s3:// org URL.
-  ServerMode:
-    Type: String
-    Default: appliance
-    AllowedValues: [appliance, api]
-    Description: appliance runs one org. api runs the multi-org control plane.
+    Description: endpoints has no internet path and needs ECR images and an s3:// org URL.
   StateStore:
     Type: String
     Default: postgres
@@ -125,7 +122,7 @@ Parameters:
   BootstrapImageUri:
     Type: String
     Default: public.ecr.aws/amazonlinux/amazonlinux:2023
-    Description: Image that fetches the org. It needs bash and curl. With TaskNetwork=endpoints, use an ECR copy.
+    Description: Image that fetches the org (bash and curl). Use an ECR copy with TaskNetwork=endpoints.
   DbInstanceClass:
     Type: String
     Default: db.t4g.micro
@@ -154,11 +151,11 @@ Parameters:
   SpecPath:
     Type: String
     Default: /app/order-mesh.aorg
-    Description: AORG_SPEC inside the image. The reference image bakes the scale-test order mesh here.
+    Description: AORG_SPEC inside the image.
   BindingsPath:
     Type: String
     Default: /app/aorg.aws.toml
-    Description: AORG_BINDINGS inside the image. The reference image bakes infra/aws/ecs/aorg.aws.toml here.
+    Description: AORG_BINDINGS path inside the image.
   NamespaceName:
     Type: String
     Default: aorg.local
@@ -178,26 +175,31 @@ Parameters:
     Type: String
     Default: url
     AllowedValues: [url, image]
-    Description: url downloads OrgSourceUrl before start. image uses SpecPath and BindingsPath baked into ImageUri.
+    Description: url fetches OrgSourceUrl (api mode if empty). image uses SpecPath and BindingsPath in ImageUri.
   OrgSourceUrl:
     Type: String
-    Default: https://raw.githubusercontent.com/danielgerlag/auto-org/main/examples/learning-curve/01-hello-actor.aorg
-    Description: HTTPS or s3:// URL of a .aorg or .orgir.json file. For s3://, set OrgBucketName.
-  ExampleOrg:
-    Type: String
-    Default: level01
-    AllowedValues: [level01, level03, url]
-    Description: level01 needs no model. level03 calls a model. url uses OrgSourceUrl. The CLI passes url.
+    Default: ''
+    Description: HTTPS or s3:// URL of a .aorg or .orgir.json. Empty runs api mode. s3:// needs OrgBucketName.
   OrgKind:
     Type: String
     Default: aorg
     AllowedValues: [aorg, orgir]
-    Description: aorg compiles source on boot. orgir loads a sealed bundle and sets AORG_PROOF_POLICY=dev (ExampleOrg=url only).
+    Description: With OrgSourceUrl, aorg compiles on boot and orgir loads a sealed bundle.
+  ProofPolicy:
+    Type: String
+    Default: ''
+    AllowedValues: ['', dev, strict_formal]
+    Description: AORG_PROOF_POLICY override. Empty uses server defaults.
+  MockTools:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['false', 'true']
+    Description: true sets AORG_MOCK_TOOLS for specs whose tools have no live bindings.
   OrgBucketName:
     Type: String
     Default: ''
     AllowedPattern: '^$|^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$'
-    Description: Bucket the task may s3:GetObject from when OrgSourceUrl is s3://. Empty for an HTTPS URL.
+    Description: Bucket the task may read when OrgSourceUrl is s3://.
   ModelProvider:
     Type: String
     Default: none
@@ -228,6 +230,15 @@ Parameters:
     NoEcho: true
     Default: ''
     Description: AZURE_CLIENT_SECRET. Empty skips that secret.
+  BedrockApiKey:
+    Type: String
+    NoEcho: true
+    Default: ''
+    Description: AWS_BEARER_TOKEN_BEDROCK, used instead of the task role.
+  BedrockApiKeyRevision:
+    Type: String
+    Default: ''
+    Description: Change this when the key rotates so tasks restart. The CLI sets it.
 
 Mappings:
   Orleans:
@@ -274,6 +285,13 @@ Rules:
     Assertions:
       - Assert: !Not [!Equals [!Ref TaskNetwork, endpoints]]
         AssertDescription: OrleansProvider=postgres needs internet; use TaskNetwork nat/public or redis.
+  OrleansNotInApiMode:
+    RuleCondition: !And
+      - !Not [!Equals [!Ref OrleansProvider, none]]
+      - !Equals [!Ref OrgSource, url]
+    Assertions:
+      - Assert: !Not [!Equals [!Ref OrgSourceUrl, '']]
+        AssertDescription: OrleansProvider requires appliance mode (set OrgSourceUrl or OrgSource=image).
 
 Conditions:
   AdminPort: !Equals [!Ref EnableAdminPort, 'true']
@@ -281,7 +299,6 @@ Conditions:
   UseNat: !Equals [!Ref TaskNetwork, nat]
   UseEndpoints: !Equals [!Ref TaskNetwork, endpoints]
   PrivateTasks: !Or [!Condition UseNat, !Condition UseEndpoints]
-  ApiMode: !Equals [!Ref ServerMode, api]
   UseEfs: !Equals [!Ref StateStore, efs]
   HasSink: !Not [!Equals [!Ref ToolSinkImageUri, '']]
   UseBedrock: !Or
@@ -291,9 +308,15 @@ Conditions:
   ProtectDb: !Equals [!Ref DbDeletionProtection, 'true']
   UseImageOrg: !Equals [!Ref OrgSource, image]
   UseLaunchOrg: !Not [!Condition UseImageOrg]
+  ApiMode: !And
+    - !Condition UseLaunchOrg
+    - !Equals [!Ref OrgSourceUrl, '']
+  UseEfsApiRegistry: !And
+    - !Condition ApiMode
+    - !Condition UseEfs
   UseBundle: !And
     - !Condition UseLaunchOrg
-    - !Equals [!Ref ExampleOrg, url]
+    - !Not [!Condition ApiMode]
     - !Equals [!Ref OrgKind, orgir]
   HasOrgBucket: !Not [!Equals [!Ref OrgBucketName, '']]
   NeedTaskRole: !Or
@@ -306,6 +329,7 @@ Conditions:
   InjectAzureSecret: !And
     - !Condition FoundryProvider
     - !Not [!Equals [!Ref AzureClientSecret, '']]
+  InjectBedrockKey: !Not [!Equals [!Ref BedrockApiKey, '']]
 
 Resources:
   Vpc:
@@ -783,6 +807,15 @@ Resources:
       Tags:
         - Key: project
           Value: !Ref ProjectTag
+  BedrockKeySecret:
+    Type: AWS::SecretsManager::Secret
+    Condition: InjectBedrockKey
+    Properties:
+      Name: !Sub '${AWS::StackName}/bedrock-api-key'
+      SecretString: !Ref BedrockApiKey
+      Tags:
+        - Key: project
+          Value: !Ref ProjectTag
   DbSubnets:
     Type: AWS::RDS::DBSubnetGroup
     Properties:
@@ -850,6 +883,7 @@ Resources:
                   - !Ref ClusterSecret
                   - !If [UseOrleans, !Ref OrleansConnSecret, !Ref AWS::NoValue]
                   - !If [InjectAzureSecret, !Ref AzureClientSecretResource, !Ref AWS::NoValue]
+                  - !If [InjectBedrockKey, !Ref BedrockKeySecret, !Ref AWS::NoValue]
       Tags:
         - Key: project
           Value: !Ref ProjectTag
@@ -1151,6 +1185,8 @@ Resources:
               Value: !Ref DbMasterUsername
             - Name: TOOL_SINK_URL
               Value: !Sub 'http://tool-sink.${NamespaceName}:9000'
+            - Name: AORG_BEDROCK_KEY_REVISION
+              Value: !Ref BedrockApiKeyRevision
           Secrets:
             - Name: PG_PASSWORD
               ValueFrom: !Sub '${DbSecret}:password::'
@@ -1162,6 +1198,11 @@ Resources:
               - UseOrleans
               - Name: ORLEANS_STORAGE_CONN
                 ValueFrom: !Ref OrleansConnSecret
+              - !Ref AWS::NoValue
+            - !If
+              - InjectBedrockKey
+              - Name: AWS_BEARER_TOKEN_BEDROCK
+                ValueFrom: !Ref BedrockKeySecret
               - !Ref AWS::NoValue
           LogConfiguration:
             LogDriver: awslogs
@@ -1207,105 +1248,85 @@ Resources:
             - -c
           Command:
             - !Sub |
-                set -eu
-                # ${AWS::StackName}
-                mkdir -p /config
-                case "$EXAMPLE_ORG" in
-                  level03)
-                    ORG_SOURCE_URL="https://raw.githubusercontent.com/danielgerlag/auto-org/main/examples/learning-curve/03-add-an-agent.aorg"
-                    dest=/config/org.aorg
-                    ;;
-                  url)
-                    if [ "$ORG_KIND" = "orgir" ]; then
-                      dest=/config/org.orgir.json
-                    else
-                      dest=/config/org.aorg
-                    fi
-                    ;;
-                  *)
-                    ORG_SOURCE_URL="https://raw.githubusercontent.com/danielgerlag/auto-org/main/examples/learning-curve/01-hello-actor.aorg"
-                    dest=/config/org.aorg
-                    ;;
-                esac
-                if [ -z "$ORG_SOURCE_URL" ]; then
-                  echo "OrgSourceUrl is empty." >&2
-                  exit 1
-                fi
-                if ! command -v curl >/dev/null 2>&1; then
-                  echo "BootstrapImageUri needs curl." >&2
-                  exit 1
-                fi
-                if [ "$SERVER_MODE" = "api" ]; then
-                  echo "ServerMode=api: no org to fetch."
-                else
-                case "$ORG_SOURCE_URL" in
-                  s3://*)
-                    if [ -z "${!AWS_CONTAINER_CREDENTIALS_RELATIVE_URI:-}" ]; then
-                      echo "s3:// needs a task role. Set OrgBucketName." >&2
-                      exit 1
-                    fi
-                    rest="${!ORG_SOURCE_URL#s3://}"
-                    bucket="${!rest%%/*}"
-                    key="${!rest#*/}"
-                    creds="$(curl -fsS "http://169.254.170.2$AWS_CONTAINER_CREDENTIALS_RELATIVE_URI")"
-                    field() { printf '%s' "$creds" | sed -n "s/.*\"$1\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p"; }
-                    curl -fsS --aws-sigv4 "aws:amz:$AWS_REGION:s3" --user "$(field AccessKeyId):$(field SecretAccessKey)" \
-                      -H "x-amz-security-token: $(field Token)" \
-                      "https://s3.$AWS_REGION.amazonaws.com/$bucket/$key" -o "$dest"
-                    ;;
-                  *)
-                    curl -fsSL "$ORG_SOURCE_URL" -o "$dest"
-                    ;;
-                esac
-                test -s "$dest"
-                fi
-                {
-                  printf '%s\n' '[actors]'
-                  if [ "$STATE_STORE" = "efs" ]; then
-                  printf '%s\n' 'backend = "json_dir"'
-                  printf '%s\n' 'path = "/state/actors"'
-                  else
-                  printf '%s\n' 'backend = "postgres"'
-                  printf '%s\n' 'connection_string = "Host=${!PG_HOST};Port=5432;Database=${!PG_DATABASE};Username=${!PG_USER};Password=${!PG_PASSWORD};SSL Mode=Require;Trust Server Certificate=true"'
+              set -eu
+              # ${AWS::StackName}
+              mkdir -p /config
+              if [ "$ORG_KIND" = "orgir" ]; then
+                dest=/config/org.orgir.json
+              else
+                dest=/config/org.aorg
+              fi
+              if [ -z "$ORG_SOURCE_URL" ]; then
+                echo "api mode: no org to fetch."
+              else
+              if ! command -v curl >/dev/null 2>&1; then
+                echo "BootstrapImageUri needs curl." >&2
+                exit 1
+              fi
+              case "$ORG_SOURCE_URL" in
+                s3://*)
+                  if [ -z "${!AWS_CONTAINER_CREDENTIALS_RELATIVE_URI:-}" ]; then
+                    echo "s3:// needs a task role. Set OrgBucketName." >&2
+                    exit 1
                   fi
-                  printf '%s\n' ''
-                  printf '%s\n' '[server]'
-                  printf '%s\n' 'admin_api_key = "${!ADMIN_API_KEY}"'
-                  printf '%s\n' 'approval_mode = "deferred"'
-                } > /config/aorg.toml
-                write_tiers() {
-                  local provider="$1" protocol="$2" judge="$3" id="$4" name
-                  for name in fast-llm sales-llm legal-llm default-llm support-llm org-llm chat-llm ops-llm builder-llm reviewer-llm coding-frontier adversarial-alt-family writer-llm director-llm qa-llm triage-llm village-llm standard; do
-                    printf '\n[models.tiers."%s"]\n' "$name"
-                    printf 'provider = "%s"\n' "$provider"
-                    printf 'protocol = "%s"\n' "$protocol"
-                    printf 'deployment = "%s"\n' "$id"
-                  done
-                  printf '\n[judges.decision_tiers."fast-judge"]\n'
-                  printf 'provider = "%s"\n' "$provider"
-                  printf 'mode = "%s"\n' "$judge"
-                  printf 'deployment = "%s"\n' "$id"
-                }
-                if [ "$MODEL_PROVIDER" = "bedrock" ]; then
-                  id="$MODEL_ID"
-                  if [ -z "$id" ]; then id="us.amazon.nova-lite-v1:0"; fi
-                  printf '\n[bedrock]\nregion = "%s"\n' '${!AWS_REGION}' >> /config/aorg.toml
-                  write_tiers bedrock converse constrained_token "$id" >> /config/aorg.toml
-                elif [ "$MODEL_PROVIDER" = "foundry" ]; then
-                  id="$MODEL_ID"
-                  if [ -z "$id" ]; then id="gpt-5.4-mini"; fi
-                  printf '\n[foundry]\nendpoint = "%s"\n' '${!FOUNDRY_ENDPOINT}' >> /config/aorg.toml
-                  write_tiers foundry chat_completions native_decisions "$id" >> /config/aorg.toml
+                  rest="${!ORG_SOURCE_URL#s3://}"
+                  bucket="${!rest%%/*}"
+                  key="${!rest#*/}"
+                  creds="$(curl -fsS "http://169.254.170.2$AWS_CONTAINER_CREDENTIALS_RELATIVE_URI")"
+                  field() { printf '%s' "$creds" | sed -n "s/.*\"$1\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p"; }
+                  curl -fsS --aws-sigv4 "aws:amz:$AWS_REGION:s3" --user "$(field AccessKeyId):$(field SecretAccessKey)" \
+                    -H "x-amz-security-token: $(field Token)" \
+                    "https://s3.$AWS_REGION.amazonaws.com/$bucket/$key" -o "$dest"
+                  ;;
+                *)
+                  curl -fsSL "$ORG_SOURCE_URL" -o "$dest"
+                  ;;
+              esac
+              test -s "$dest"
+              fi
+              {
+                echo '[actors]'
+                if [ "$STATE_STORE" = "efs" ]; then
+                echo 'backend = "json_dir"'
+                echo 'path = "/state/actors"'
+                else
+                echo 'backend = "postgres"'
+                echo 'connection_string = "Host=${!PG_HOST};Port=5432;Database=${!PG_DATABASE};Username=${!PG_USER};Password=${!PG_PASSWORD};SSL Mode=Require;Trust Server Certificate=true"'
                 fi
-                chmod 644 /config/aorg.toml
-                if [ -f "$dest" ]; then chmod 644 "$dest"; fi
+                echo
+                echo '[server]'
+                echo 'admin_api_key = "${!ADMIN_API_KEY}"'
+                echo 'approval_mode = "deferred"'
+              } > /config/aorg.toml
+              write_tiers() {
+                local provider="$1" protocol="$2" judge="$3" id="$4" name
+                for name in fast-llm sales-llm legal-llm default-llm support-llm org-llm chat-llm ops-llm builder-llm reviewer-llm coding-frontier adversarial-alt-family writer-llm director-llm qa-llm triage-llm village-llm standard; do
+                  printf '\n[models.tiers."%s"]\n' "$name"
+                  printf 'provider = "%s"\n' "$provider"
+                  printf 'protocol = "%s"\n' "$protocol"
+                  printf 'deployment = "%s"\n' "$id"
+                done
+                printf '\n[judges.decision_tiers."fast-judge"]\n'
+                printf 'provider = "%s"\n' "$provider"
+                printf 'mode = "%s"\n' "$judge"
+                printf 'deployment = "%s"\n' "$id"
+              }
+              if [ "$MODEL_PROVIDER" = "bedrock" ]; then
+                id="$MODEL_ID"
+                if [ -z "$id" ]; then id="us.amazon.nova-lite-v1:0"; fi
+                printf '\n[bedrock]\nregion = "%s"\n' '${!AWS_REGION}' >> /config/aorg.toml
+                write_tiers bedrock converse constrained_token "$id" >> /config/aorg.toml
+              elif [ "$MODEL_PROVIDER" = "foundry" ]; then
+                id="$MODEL_ID"
+                if [ -z "$id" ]; then id="gpt-5.4-mini"; fi
+                printf '\n[foundry]\nendpoint = "%s"\n' '${!FOUNDRY_ENDPOINT}' >> /config/aorg.toml
+                write_tiers foundry chat_completions native_decisions "$id" >> /config/aorg.toml
+              fi
+              chmod 644 /config/aorg.toml
+              if [ -f "$dest" ]; then chmod 644 "$dest"; fi
           Environment:
             - Name: ORG_SOURCE_URL
               Value: !Ref OrgSourceUrl
-            - Name: EXAMPLE_ORG
-              Value: !Ref ExampleOrg
-            - Name: SERVER_MODE
-              Value: !Ref ServerMode
             - Name: STATE_STORE
               Value: !Ref StateStore
             - Name: ORG_KIND
@@ -1382,17 +1403,22 @@ Resources:
             - Name: AORG_HOST
               Value: 0.0.0.0
             - Name: AORG_MODE
-              Value: !Ref ServerMode
+              Value: !If [ApiMode, api, appliance]
             - Name: AORG_SPEC
               Value: !If [ApiMode, '', !If [UseBundle, '', '/config/org.aorg']]
             - Name: AORG_BUNDLE
               Value: !If [ApiMode, '', !If [UseBundle, '/config/org.orgir.json', '']]
             - Name: AORG_BINDINGS
               Value: /config/aorg.toml
+            - !If
+              - UseEfsApiRegistry
+              - Name: AORG_REGISTRY_DIR
+                Value: /state/registry
+              - !Ref AWS::NoValue
             - Name: AORG_PROOF_POLICY
-              Value: !If [UseBundle, dev, '']
+              Value: !Ref ProofPolicy
             - Name: AORG_MOCK_TOOLS
-              Value: 'true'
+              Value: !Ref MockTools
             - Name: AORG_CLUSTER
               Value: !If [UseOrleans, orleans, !Ref ClusterMode]
             - !If
@@ -1435,6 +1461,8 @@ Resources:
               - Name: AZURE_CLIENT_ID
                 Value: !Ref AzureClientId
               - !Ref AWS::NoValue
+            - Name: AORG_BEDROCK_KEY_REVISION
+              Value: !Ref BedrockApiKeyRevision
           Secrets:
             - Name: PG_PASSWORD
               ValueFrom: !Sub '${DbSecret}:password::'
@@ -1451,6 +1479,11 @@ Resources:
               - InjectAzureSecret
               - Name: AZURE_CLIENT_SECRET
                 ValueFrom: !Ref AzureClientSecretResource
+              - !Ref AWS::NoValue
+            - !If
+              - InjectBedrockKey
+              - Name: AWS_BEARER_TOKEN_BEDROCK
+                ValueFrom: !Ref BedrockKeySecret
               - !Ref AWS::NoValue
           LogConfiguration:
             LogDriver: awslogs
@@ -1508,10 +1541,8 @@ Outputs:
     Description: ALB URL. Same value as AppUrl.
     Value: !Sub 'http://${Alb.DNSName}'
   ClusterName:
-    Description: ECS cluster name.
     Value: !Ref Cluster
   ServiceName:
-    Description: ECS service name.
     Value: aorg-server
   AdminApiKeySecretName:
     Description: Secrets Manager name of the admin API key.
@@ -1520,19 +1551,14 @@ Outputs:
     Description: RDS credentials secret name.
     Value: !Sub '${AWS::StackName}/db'
   DbEndpoint:
-    Description: RDS endpoint hostname.
     Value: !GetAtt Db.Endpoint.Address
   LogGroup:
-    Description: CloudWatch log group.
     Value: !Ref LogGroup
   TaskSecurityGroup:
-    Description: Security group attached to the tasks.
     Value: !Ref TaskSg
   PublicSubnets:
-    Description: Public subnet ids.
     Value: !Join [',', [!Ref PublicA, !Ref PublicB]]
   ExecRoleArn:
-    Description: ECS execution role.
     Value: !GetAtt ExecRole.Arn
   OrleansConnSecretName:
     Condition: UseOrleans
@@ -1540,5 +1566,4 @@ Outputs:
     Value: !Sub '${AWS::StackName}/orleans-conn'
   TaskRoleArn:
     Condition: NeedTaskRole
-    Description: ECS task role.
     Value: !GetAtt TaskRole.Arn

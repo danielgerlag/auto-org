@@ -413,6 +413,18 @@ public sealed class ControlPlaneAndWasmTests
                 using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{p1}") };
                 (await http.PostAsync("/v1/orgs/persist-one/deploy", new StringContent(
                     JsonSerializer.Serialize(new { aorgSource = spec }), Encoding.UTF8, "application/json"))).EnsureSuccessStatusCode();
+                foreach (var (bindingsToml, message) in new[]
+                {
+                    ("[foundry]\napi_key = \"inline-test-key\"", "[foundry].api_key cannot be set"),
+                    ("[foundry]\napi_key = \"${UNSET_TEST_KEY}\"", "[foundry].api_key cannot be set"),
+                    ("[foundry]\nendpoint = \"${FOUNDRY_API_KEY}\"", "cannot be referenced")
+                })
+                {
+                    using var rejected = await http.PostAsync("/v1/orgs/rejected/deploy", new StringContent(
+                        JsonSerializer.Serialize(new { aorgSource = spec, bindingsToml }), Encoding.UTF8, "application/json"));
+                    Assert.Equal(HttpStatusCode.UnprocessableEntity, rejected.StatusCode);
+                    Assert.Contains(message, await rejected.Content.ReadAsStringAsync());
+                }
                 (await http.PostAsync("/v1/orgs/persist-one/ingress/Echo/Ping", new StringContent(
                     JsonSerializer.Serialize(new { correlationId = "K1", sender = "Client", envelopeId = "e1", payload = new { id = "K1" } }),
                     Encoding.UTF8, "application/json"))).EnsureSuccessStatusCode();

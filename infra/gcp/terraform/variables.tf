@@ -51,12 +51,12 @@ variable "image" {
 
 variable "server_mode" {
   type        = string
-  default     = "appliance"
-  description = "appliance runs one org. api runs the multi-org control plane, and orgs are deployed with POST /v1/orgs/{orgId}/deploy."
+  default     = ""
+  description = "Optional mode override: appliance or api. Empty defaults to api when org_file and org_url are empty, or appliance when an org is supplied."
 
   validation {
-    condition     = contains(["appliance", "api"], var.server_mode)
-    error_message = "server_mode must be appliance or api."
+    condition     = contains(["", "appliance", "api"], var.server_mode)
+    error_message = "server_mode must be empty, appliance, or api."
   }
 }
 
@@ -74,13 +74,24 @@ variable "state_store" {
 variable "org_file" {
   type        = string
   default     = ""
-  description = "Local .aorg file or .orgir.json bundle to run. Empty downloads org_url."
+  description = "Optional local .aorg file or .orgir.json bundle to run in appliance mode."
 }
 
 variable "org_url" {
   type        = string
-  default     = "https://raw.githubusercontent.com/danielgerlag/auto-org/main/examples/learning-curve/01-hello-actor.aorg"
-  description = "HTTPS URL of a .aorg file or .orgir.json bundle, read at apply time when org_file is empty."
+  default     = ""
+  description = "Optional HTTPS URL of a .aorg file or .orgir.json bundle, read at apply time when org_file is empty. Leave both empty to run api mode."
+}
+
+variable "proof_policy" {
+  type        = string
+  default     = ""
+  description = "Optional AORG_PROOF_POLICY override (dev or strict_formal). Empty uses server defaults."
+
+  validation {
+    condition     = contains(["", "dev", "strict_formal"], var.proof_policy)
+    error_message = "proof_policy must be empty, dev, or strict_formal."
+  }
 }
 
 variable "model_provider" {
@@ -125,6 +136,20 @@ variable "azure_client_secret" {
   description = "AZURE_CLIENT_SECRET, stored in Secret Manager as <name>-azure-client-secret. Empty skips that secret."
 }
 
+variable "vertex_api_key" {
+  type        = string
+  default     = ""
+  sensitive   = true
+  description = "Vertex AI API key (express mode), stored in Secret Manager as <name>-vertex-api-key and set as VERTEX_API_KEY. Empty skips it, and Vertex AI uses the runtime service account."
+}
+
+variable "bedrock_api_key" {
+  type        = string
+  default     = ""
+  sensitive   = true
+  description = "Amazon Bedrock API key, stored in Secret Manager as <name>-bedrock-api-key and set as AWS_BEARER_TOKEN_BEDROCK. Empty skips it."
+}
+
 variable "instance_count" {
   type        = number
   default     = 1
@@ -138,8 +163,8 @@ variable "instance_count" {
 
 variable "max_instance_count" {
   type        = number
-  default     = 5
-  description = "Cloud Run maximum instances. Ignored on compute. state_store=gcs always uses 1."
+  default     = 1
+  description = "Cloud Run maximum instances. Ignored on compute. Keep 1 for non-clustered appliance mode; state_store=gcs always uses 1."
 }
 
 variable "orleans_provider" {

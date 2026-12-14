@@ -1,0 +1,122 @@
+using System.Text.Json;
+using AutoOrg.Core;
+using AutoOrg.Runtime;
+using AutoOrg.Runtime.Maf;
+
+namespace AutoOrg.Tests;
+
+/// <summary>Values that cross JSON (ingress, outbox batches, persisted state) must keep their declared `.aorg` types.</summary>
+public sealed class RuntimeValueTypeFidelityTests
+{
+    private const string Src = """
+        org TypeFidelity version "0.1.0" {
+          msg Seed(id: Id, note: Str, tags: Set<Str>, amount: Float)
+          msg Relay(id: Id, note: Str, tags: Set<Str>, amount: Float)
+
+          actor Source keyed_by(id: Id) {
+            state { sent: Int = 0 }
+            on s: Seed from Client {
+              sent = sent + 1
+              emit Relay(s.id, s.note, s.tags, s.amount) -> Sink
+            }
+          }
+
+          actor Sink keyed_by(id: Id) {
+            state {
+              tags: Set<Str> = {}
+              notes: Set<Str> = {}
+              total: Float = 0.0
+              matched: Bool = false
+            }
+            on r: Relay from Source {
+              matched = "red" in r.tags && size(r.tags) == 2 && {"red"} subset_of r.tags && r.tags == {"red", "blue"}
+              tags = r.tags
+              tags += "green"
+              notes += r.note
+              total = r.amount + r.amount + total
+            }
+          }
+        }
+        """;
+
+    private static OrgFabricEngine NewEngine(string? actorsDir = null)
+    {
+        var spec = AorgParser.Parse(Src);
+        var cfg = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>(),
+            BaseDirectory: actorsDir, ActorBinding: actorsDir is null ? null : new ActorStoreBindingEntry("json_dir", "actors"));
+        return new OrgFabricEngine(OrgBundle.Build(spec, Src), ProofPolicy.UnsafeUnverified, cfg, [], new AutoApproveHumanHandler());
+    }
+
+    private static Dictionary<string, object?> Seed(string note, object? tags, object? amount)
+        => new() { ["id"] = "k1", ["note"] = note, ["tags"] = tags, ["amount"] = amount };
+
+    [Fact]
+    public async Task JsonShapedIngressAndOutboxPayloads_KeepSetAndFloatSemantics()
+    {
+        await using var engine = NewEngine();
+        // The shapes a JSON ingress produces for `["red","blue"]` and `2000000000.0` (serialized as 2000000000).
+        await engine.SubmitExternalAsync("c1", "Client", "Source", "Seed", Seed("n1", new List<object?> { "red", "blue" }, 2_000_000_000));
+
+        var sink = engine.GetActorState("Sink", "k1")!;
+        Assert.Equal(true, sink["matched"]);
+        Assert.Equal(["blue", "green", "red"], Assert.IsAssignableFrom<IEnumerable<string>>(sink["tags"]).Order());
+        // Integer arithmetic on the Float payload would overflow int32 and fail the turn.
+        Assert.Equal(4e9, Assert.IsType<double>(sink["total"]));
+    }
+
+    [Fact]
+    public async Task PersistedSetAndFloatState_RehydrateWithDeclaredTypes()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), $"aorg-type-fidelity-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(dir);
+        try
+        {
+            await using (var engine = NewEngine(dir))
+                await engine.SubmitExternalAsync("c1", "Client", "Source", "Seed", Seed("n1", new HashSet<string> { "red", "blue" }, 1.0));
+
+            await using (var restarted = NewEngine(dir))
+            {
+                var sink = restarted.GetActorState("Sink", "k1")!;
+                Assert.Equal(2.0, Assert.IsType<double>(sink["total"]));
+
+                await restarted.SubmitExternalAsync("c2", "Client", "Source", "Seed", Seed("n2", new List<object?> { "red", "blue" }, 1.0));
+                sink = restarted.GetActorState("Sink", "k1")!;
+                Assert.Equal(["n1", "n2"], Assert.IsAssignableFrom<IEnumerable<string>>(sink["notes"]).Order());
+                Assert.Equal(4.0, Assert.IsType<double>(sink["total"]));
+            }
+
+            var spec = AorgParser.Parse(Src);
+            var sinkDecl = spec.Actors.Single(a => a.Name == "Sink");
+            var file = Directory.EnumerateFiles(dir, "*.actor.json", SearchOption.AllDirectories)
+                .Single(f => File.ReadAllText(f).Contains("\"actor_name\":\"Sink\"", StringComparison.Ordinal));
+            var entry = ActorStateCodec.DeserializeEntry(File.ReadAllText(file), sinkDecl);
+            Assert.IsType<double>(entry.State.Fields["total"]);
+            Assert.IsType<HashSet<string>>(entry.State.Fields["tags"]);
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Theory]
+    [InlineData("2", "Float", typeof(double))]
+    [InlineData("2.0", "Int", typeof(int))]
+    [InlineData("3000000000", "Int", typeof(long))]
+    [InlineData("2", "Float?", typeof(double))]
+    [InlineData("\"x\"", "Str", typeof(string))]
+    [InlineData("7", null, typeof(int))]
+    [InlineData("3000000000", null, typeof(long))]
+    public void FromJson_UsesDeclaredScalarType(string json, string? type, Type expected)
+        => Assert.IsType(expected, OrgValueTypes.FromJson(json, type));
+
+    [Fact]
+    public void FromJson_RestoresSetsWithEvaluatorMemberForms()
+    {
+        var ints = Assert.IsType<HashSet<string>>(OrgValueTypes.FromJson("[1, 2, 2]", "Set<Int>"));
+        Assert.True(ExprEvaluator.ToBool(ExprEvaluator.Evaluate(
+            new BinaryExpr("in", new LiteralExpr(2), new IdentExpr("s")), new Dictionary<string, object?> { ["s"] = ints })));
+        Assert.Equal(2, ints.Count);
+        Assert.Equal(["a", "b"], Assert.IsType<HashSet<string>>(OrgValueTypes.FromJson("[\"b\", \"a\"]", "Set<Str>")).Order());
+    }
+}

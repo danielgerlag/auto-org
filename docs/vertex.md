@@ -1,6 +1,6 @@
 ---
 title: Google Vertex AI provider
-description: Run auto-org model, judge, and embedding calls on Gemini in Vertex AI with Application Default Credentials and no API keys.
+description: Run auto-org model, judge, and embedding calls on Gemini in Vertex AI with Application Default Credentials or a Vertex AI API key.
 ---
 
 # Google Vertex AI provider
@@ -9,7 +9,7 @@ description: Run auto-org model, judge, and embedding calls on Gemini in Vertex 
 
 The protocol is Gemini `generateContent`. It covers text, function calling (including several calls in one turn), and streaming on the .NET `IChatClient`. Gemini returns a thought signature with each function call and rejects the next turn if that signature is missing; both runtimes send it back on the tool-call round trips within an agent activation. On LangGraph, the thread history saved between activations keeps the conversation as plain text, without thought signatures or tool-call records.
 
-Authentication uses Google Application Default Credentials, so a deployment on Cloud Run, GKE, or Compute Engine calls Vertex AI as its attached service account. auto-org never reads a Google API key.
+Authentication uses Google Application Default Credentials, so a deployment on Cloud Run, GKE, or Compute Engine calls Vertex AI as its attached service account. A Vertex AI API key is also supported for hosts that have no Google identity.
 
 ## Bindings
 
@@ -18,6 +18,7 @@ Authentication uses Google Application Default Credentials, so a deployment on C
 project = "my-gcp-project"    # or "${GOOGLE_CLOUD_PROJECT}". Falls back to GOOGLE_CLOUD_PROJECT, then GCLOUD_PROJECT.
 location = "global"           # default. Or a region such as "us-central1". Falls back to GOOGLE_CLOUD_LOCATION.
 # endpoint = "https://my-psc-endpoint.p.googleapis.com/"   # optional Private Service Connect or proxy URL. Or set VERTEX_ENDPOINT.
+# api_key = "${MY_VERTEX_KEY}"  # optional Vertex AI API key. Or set VERTEX_API_KEY. Replaces project and location. See Credentials.
 
 [models.tiers.writer]
 provider = "vertex"
@@ -97,7 +98,57 @@ pip install 'autoorg-langgraph[vertex,deepagents]'
 
 ## Credentials
 
-auto-org does not read an API key. The Google Application Default Credentials chain is used:
+Vertex AI calls authenticate in this order. The first one found is used:
+
+1. `[vertex].api_key`, a Vertex AI API key
+2. `VERTEX_API_KEY`
+3. Google Application Default Credentials, with `[vertex].project` (or `GOOGLE_CLOUD_PROJECT`) and `[vertex].location`
+
+With an API key, the client runs in Vertex AI express mode: requests go to the global endpoint `https://aiplatform.googleapis.com/` with the key in the `x-goog-api-key` header, and `[vertex].project` and `[vertex].location` are not used. Application Default Credentials are not read. Both runtimes behave the same way, including Deep Agents tiers with `backend_provider = "vertex"` and Vertex AI embeddings.
+
+auto-org reads `VERTEX_API_KEY` rather than `GOOGLE_API_KEY` or `GEMINI_API_KEY`. Those variables usually hold a Gemini Developer API key, which Vertex AI does not accept, so a host that has one set for another tool keeps using Application Default Credentials.
+
+### API keys
+
+```bash
+export VERTEX_API_KEY="<your key>"
+```
+
+Or reference any environment variable from the bindings file. Values expand `${VAR}` from the environment and from a `.env` file next to the bindings file:
+
+```toml
+[vertex]
+api_key = "${MY_VERTEX_KEY}"
+```
+
+An unset variable leaves `api_key` empty, and auto-org falls back to Application Default Credentials.
+
+Create a key in one of these ways:
+
+- **Express mode sign-up.** A Google Cloud express mode account comes with an API key for Vertex AI.
+- **Key bound to a service account.** In a regular project, Vertex AI accepts an API key only when it is bound to a service account. Calls then run as that service account, in its project. Enable the API Keys API, then create a key restricted to Vertex AI:
+
+  ```bash
+  gcloud services enable apikeys.googleapis.com
+  gcloud services api-keys create --display-name=auto-org \
+    --api-target=service=aiplatform.googleapis.com \
+    --service-account=vertex-caller@my-gcp-project.iam.gserviceaccount.com
+  ```
+
+  Give that service account only `roles/aiplatform.user`. The org policy `iam.managed.disableServiceAccountApiKeyCreation` blocks bound keys when it is enforced.
+
+Security notes:
+
+- Treat the key like a password. Pass it through an environment variable or a secret store, and do not commit it to a bindings file.
+- Restrict the key to `aiplatform.googleapis.com`, and add application restrictions such as allowed IP addresses where you can.
+- auto-org does not log the key. Settings and deploy plans show it as `***`.
+- Prefer an attached service account where you have one. Cloud Run, GKE, and Compute Engine need no key.
+- A rejected key fails the call with `401 UNAUTHENTICATED`. Google reports an invalid key and an unbound key with the same message, `API keys are not supported by this API`, so check both. Agent turns escalate with that error, and judges return `Uncertain` with the same message in the flight summary. A model that the key's project cannot use returns `404 NOT_FOUND` instead.
+- Google keeps a deleted key restorable for 30 days. Deleting a key that was used in the last 7 days needs `gcloud services api-keys delete <key> --no-check-existing-usage`.
+
+### Application Default Credentials
+
+Without an API key, the Google Application Default Credentials chain is used:
 
 1. `GOOGLE_APPLICATION_CREDENTIALS`, pointing at a service account key file or a workload identity federation config
 2. the user credentials from `gcloud auth application-default login` (local development)
@@ -107,12 +158,24 @@ On Cloud Run or GKE, attach a service account to the service and set the project
 
 | Variable | When |
 | :--- | :--- |
+| `VERTEX_API_KEY` | Vertex AI API key, if `[vertex].api_key` is omitted |
 | `GOOGLE_CLOUD_PROJECT` or `GCLOUD_PROJECT` | Project, if `[vertex].project` is omitted |
 | `GOOGLE_CLOUD_LOCATION` | Location, if `[vertex].location` is omitted. Defaults to `global` |
 | `VERTEX_ENDPOINT` | Private Service Connect or proxy URL, if `[vertex].endpoint` is omitted |
 | `GOOGLE_APPLICATION_CREDENTIALS` | Only when you are not using an attached service account or `gcloud` user credentials |
 
 `[foundry].endpoint` and `az login` are not required when every model tier and judge tier is `vertex`.
+
+### Deployed servers
+
+`aorg deploy` stores a key in the target cloud's secret store and sets `VERTEX_API_KEY` on the server:
+
+| Target | Flag | Stored as |
+| :--- | :--- | :--- |
+| Google Cloud | `--vertex-api-key <key>` | Secret Manager `<stack>-vertex-api-key` (Terraform variable `vertex_api_key`) |
+| Kubernetes | `--vertex-api-key <key>` | The chart Secret, or your own Secret through `secrets.envFromSecrets` |
+
+Deploys never read the key from your shell environment. See [Google Cloud](./deploy-gcp.md) and [Kubernetes](./deploy-kubernetes.md).
 
 ## IAM and APIs
 

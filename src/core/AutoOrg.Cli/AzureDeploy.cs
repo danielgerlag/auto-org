@@ -41,7 +41,9 @@ public static class AzureDeploy
           --subscription <id>            Azure subscription ID (else AZURE_SUBSCRIPTION_ID or az login default)
           --template <path|url>          ARM template JSON file or URL (default embedded ACA template)
           --image <uri>                  aorg-server image (default ghcr.io/danielgerlag/aorg-server:latest)
-          --mode <appliance|api>         Server mode: single-org appliance (default) or multi-org control plane
+          --mode <api|appliance>         Server mode: api control plane (default when no spec/bundle) or appliance
+          --proof-policy <policy>        Optional AORG_PROOF_POLICY override: dev or strict_formal
+          --mock-tools                   Enable AORG_MOCK_TOOLS=true (default false)
           --model-provider <name>        none, foundry, or openrouter (default none)
           --model-id <id>                Foundry deployment name or OpenRouter model slug
           --judge-model-id <id>          Optional separate judge model/deployment (e.g. Decision-1.1)
@@ -51,8 +53,6 @@ public static class AzureDeploy
           --openrouter-api-key <key>     Else OPENROUTER_API_KEY. Printed as ***
           --storage-account <name>       Storage account for uploaded bundles (default auto-generated per RG)
           --allowed-cidr <cidr>          Required client IPv4 CIDR for ACA ingress (default: caller public IPv4 /32)
-          --min-replicas <n>             Minimum Container App replicas (default 1)
-          --max-replicas <n>             Maximum Container App replicas (default 3)
           --admin-api-key <key>          Admin API key (auto-generated if omitted). Printed as ***
           --postgres-password <pass>     PostgreSQL password (auto-generated if omitted). Printed as ***
           --parameter key=value          Extra ARM template parameter. Repeatable
@@ -148,7 +148,9 @@ public static class AzureDeploy
         string? subscription = null;
         string? template = null;
         string image = DefaultImage;
-        string serverMode = "appliance";
+        string? serverMode = null;
+        string? proofPolicy = null;
+        bool mockTools = false;
         string modelProvider = "none";
         string? modelId = null;
         string? judgeModelId = null;
@@ -158,8 +160,6 @@ public static class AzureDeploy
         string? openRouterApiKey = null;
         string? storageAccount = null;
         string? allowedCidr = null;
-        int? minReplicas = null;
-        int? maxReplicas = null;
         string? adminApiKey = null;
         string? postgresPassword = null;
         bool dryRun = false;
@@ -208,6 +208,15 @@ public static class AzureDeploy
                     if (serverMode is not ("appliance" or "api"))
                         return new AzureDeployParseResult.Error($"Invalid --mode '{serverMode}'. Expected 'appliance' or 'api'.");
                     break;
+                case "--proof-policy":
+                    var rawPolicy = (NextVal(a) ?? "").ToLowerInvariant().Replace('-', '_');
+                    if (rawPolicy is not ("dev" or "strict_formal"))
+                        return new AzureDeployParseResult.Error($"Invalid --proof-policy '{rawPolicy}'. Expected 'dev' or 'strict_formal'.");
+                    proofPolicy = rawPolicy;
+                    break;
+                case "--mock-tools":
+                    mockTools = true;
+                    break;
                 case "--model-provider":
                     modelProvider = (NextVal(a) ?? "").ToLowerInvariant();
                     if (modelProvider is not ("none" or "foundry" or "openrouter"))
@@ -246,16 +255,6 @@ public static class AzureDeploy
                     allowedCidr = NextVal(a);
                     if (!IsValidIpv4Cidr(allowedCidr))
                         return new AzureDeployParseResult.Error($"Invalid --allowed-cidr '{allowedCidr}'. Expected an IPv4 CIDR like 203.0.113.10/32.");
-                    break;
-                case "--min-replicas":
-                    if (!int.TryParse(NextVal(a), out var minR) || minR < 1)
-                        return new AzureDeployParseResult.Error("Invalid --min-replicas. Expected integer >= 1.");
-                    minReplicas = minR;
-                    break;
-                case "--max-replicas":
-                    if (!int.TryParse(NextVal(a), out var maxR) || maxR < 1)
-                        return new AzureDeployParseResult.Error("Invalid --max-replicas. Expected integer >= 1.");
-                    maxReplicas = maxR;
                     break;
                 case "--admin-api-key":
                     adminApiKey = NextVal(a);
@@ -297,8 +296,13 @@ public static class AzureDeploy
             }
         }
 
-        if (minReplicas is { } mn && maxReplicas is { } mx && mn > mx)
-            return new AzureDeployParseResult.Error($"--min-replicas ({mn}) cannot exceed --max-replicas ({mx}).");
+        bool hasOrgUrlParam = extraParams.TryGetValue("orgSourceUrl", out var urlParam) && !string.IsNullOrWhiteSpace(urlParam);
+        if (serverMode == "api" && (orgPath is not null || hasOrgUrlParam))
+            return new AzureDeployParseResult.Error("Cannot combine --mode api with a spec/bundle path or orgSourceUrl.");
+        if (serverMode == "appliance" && orgPath is null && !hasOrgUrlParam)
+            return new AzureDeployParseResult.Error("--mode appliance requires a .aorg/.orgir.json path or --parameter orgSourceUrl=<url>.");
+
+        var effectiveMode = serverMode ?? (orgPath is not null || hasOrgUrlParam ? "appliance" : "api");
 
         return new AzureDeployParseResult.Ok(new AzureDeployOptions(
             OrgPath: orgPath,
@@ -308,7 +312,9 @@ public static class AzureDeploy
             SubscriptionId: subscription,
             Template: template,
             ImageUri: image,
-            ServerMode: serverMode,
+            ServerMode: effectiveMode,
+            ProofPolicy: proofPolicy,
+            MockTools: mockTools,
             ModelProvider: modelProvider,
             ModelId: modelId,
             JudgeModelId: judgeModelId,
@@ -318,8 +324,6 @@ public static class AzureDeploy
             OpenRouterApiKey: openRouterApiKey,
             StorageAccount: storageAccount,
             AllowedCidr: allowedCidr,
-            MinReplicas: minReplicas,
-            MaxReplicas: maxReplicas,
             AdminApiKey: adminApiKey,
             PostgresPassword: postgresPassword,
             DryRun: dryRun,
@@ -338,6 +342,8 @@ public sealed record AzureDeployOptions(
     string? Template,
     string ImageUri,
     string ServerMode,
+    string? ProofPolicy,
+    bool MockTools,
     string ModelProvider,
     string? ModelId,
     string? JudgeModelId,
@@ -347,8 +353,6 @@ public sealed record AzureDeployOptions(
     string? OpenRouterApiKey,
     string? StorageAccount,
     string? AllowedCidr,
-    int? MinReplicas,
-    int? MaxReplicas,
     string? AdminApiKey,
     string? PostgresPassword,
     bool DryRun,

@@ -31,6 +31,7 @@ from autoorg_core.bindings import load_bindings, validate_bindings_config, valid
 from autoorg_core.budget import BudgetSnapshot, CorrelationBudgetTracker
 from autoorg_core.bundle import OrgBundleIntegrityError, ProofPolicy, can_hot_swap, verify_bundle_integrity
 from autoorg_core.kernel import ActorInstanceState, OrgEnvelope, PythonOrgStepKernel
+from autoorg_core.value_types import coerce_payload, coerce_state_fields, coerce_tool_args
 from autoorg_core.memory_backends import ScopedMemoryBroker
 from autoorg_core.schedulers import (
     ActorTimerScheduler,
@@ -61,6 +62,7 @@ from .agent_runner import LangGraphAgentRunner
 from .foundry_drivers import (
     FoundryJudgeDriver,
     create_foundry_openai_client,
+    resolve_foundry_connection,
 )
 from .openrouter_drivers import (
     OpenRouterJudgeDriver,
@@ -136,8 +138,8 @@ class AutoOrgLangGraphEngine:
         self.tunable_overrides = validate_bindings_config(self.bindings, bundle)
         base_dir = bpath.parent
 
-        endpoint = os.environ.get("FOUNDRY_ENDPOINT") or self.bindings.get("foundry", {}).get("endpoint", "")
-        self.openai_client = create_foundry_openai_client(endpoint) if endpoint else None
+        endpoint, foundry_api_key = resolve_foundry_connection(self.bindings)
+        self.openai_client = create_foundry_openai_client(endpoint, foundry_api_key) if endpoint else None
         self.bedrock_settings = resolve_bedrock_settings(self.bindings)
         self.bedrock_client: BedrockConverseClient | None = None
         if bindings_use_bedrock(self.bindings):
@@ -290,6 +292,7 @@ class AutoOrgLangGraphEngine:
         )
         for entry in self.actor_store.load_all():
             if entry.actor_name in self.actor_states:
+                coerce_state_fields(self.kernel.actors[entry.actor_name], entry.state.fields)
                 self.actor_states[entry.actor_name][entry.key] = entry.state
         self._actor_locks: dict[tuple[str, str], threading.Lock] = {}
         self._actor_locks_guard = threading.Lock()
@@ -307,7 +310,10 @@ class AutoOrgLangGraphEngine:
 
         model_tiers = self.bindings.get("models", {}).get("tiers", {})
         decision_tiers = self.bindings.get("judges", {}).get("decision_tiers", {})
-        foundry_judge = FoundryJudgeDriver(self.openai_client, decision_tiers, foundry_endpoint=endpoint) if self.openai_client is not None else None
+        foundry_judge = (
+            FoundryJudgeDriver(self.openai_client, decision_tiers, foundry_endpoint=endpoint, api_key=foundry_api_key)
+            if self.openai_client is not None else None
+        )
         bedrock_judge = BedrockJudgeDriver(self.bedrock_client, decision_tiers) if self.bedrock_client is not None else None
         openrouter_judge = OpenRouterJudgeDriver(self.openrouter_client, decision_tiers) if self.openrouter_client is not None else None
         vertex_judge = VertexJudgeDriver(self.vertex_client, decision_tiers) if self.vertex_client is not None else None
@@ -326,6 +332,7 @@ class AutoOrgLangGraphEngine:
             skill_overrides=self.bindings.get("skills") or {},
             base_dir=base_dir,
             foundry_endpoint=endpoint,
+            foundry_api_key=foundry_api_key,
             bindings=self.bindings,
             custom_compactor=compactor,
             budgets=self.budgets,
@@ -474,6 +481,8 @@ class AutoOrgLangGraphEngine:
                         mig = find_migration(next_bundle, src_version)
                         with self._lock_for_actor(aname, akey), self.actor_store.acquire_distributed_lock(aname, akey):
                             fresh = self.actor_store.load_one(aname, akey)
+                            if fresh is not None and aname in self.kernel.actors:
+                                coerce_state_fields(self.kernel.actors[aname], fresh.state.fields)
                             migrated = migrate_actor_state(next_decl, fresh.state if fresh else by_key[akey], mig)
                             self.actor_store.save_state(aname, akey, migrated)
                             by_key[akey] = migrated
@@ -588,7 +597,7 @@ class AutoOrgLangGraphEngine:
                     "org.idempotency_key": ob["idempotency_key"],
                 }):
                     ctx = {"correlation_id": corr_id, "caller_principal": target, "idempotency_key": ob["idempotency_key"]}
-                    res = self.tools[ob["tool_name"]](ob["op_name"], ctx, deepcopy(ob["args"]))
+                    res = self.tools[ob["tool_name"]](ob["op_name"], ctx, coerce_tool_args(self.kernel.tools, ob["tool_name"], ob["op_name"], deepcopy(ob["args"])))
                     self.budgets.record_tool_call(corr_id, ob["tool_name"])
                     self._record_flight(corr_id, f"Tool:{ob['tool_name']}.{ob['op_name']}", "OUTBOX_IRREVERSIBLE_CALL", f"idem={ob['idempotency_key']} => {res}")
             elif ob["kind"] == "append_memory":
@@ -1060,16 +1069,19 @@ class AutoOrgLangGraphEngine:
                                 st = active_kernel.create_initial_state(target)
                             else:
                                 fresh = self.actor_store.load_one(target, ekey)
+                                if fresh is not None:
+                                    coerce_state_fields(active_actor, fresh.state.fields)
                                 st = fresh.state if fresh is not None else active_kernel.create_initial_state(target)
                             pre_turn_snapshot = st.clone() if self.shadow_runner is not None else None
 
+                            # Payloads arrive from JSON (ingress, persisted batches, checkpoints); restore declared field types.
                             env = OrgEnvelope(
                                 envelope_id=raw["envelope_id"],
                                 correlation_id=corr_id,
                                 sender=raw["sender"],
                                 target=target,
                                 msg_type=raw["msg_type"],
-                                payload=raw["payload"],
+                                payload=coerce_payload(active_kernel.messages, raw["msg_type"], raw["payload"]),
                             )
                             sess = active_kernel.begin_turn(target, ekey, st, env)
                             step = sess.advance()
@@ -1115,6 +1127,7 @@ class AutoOrgLangGraphEngine:
                                         _acquire_locks()
                                         fresh_after = self.actor_store.load_one(target, ekey)
                                         if fresh_after is not None:
+                                            coerce_state_fields(active_actor, fresh_after.state.fields)
                                             sess.rebase_state(fresh_after.state)
                                 effect_results.append(val)
                                 step = sess.resume(step["continuation_id"], val)

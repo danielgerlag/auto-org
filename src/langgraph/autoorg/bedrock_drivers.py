@@ -2,13 +2,14 @@
 Amazon Bedrock Converse provider for autoorg-langgraph.
 
 Model and judge calls use the Converse API (uniform tool use across Claude, Nova, and Llama).
-Credentials come from the standard boto3 chain: environment variables, shared profile,
-ECS task role, or EC2 instance profile. No API key is read by auto-org.
+Authentication precedence: `[bedrock].api_key`, then `AWS_BEARER_TOKEN_BEDROCK` (an Amazon Bedrock API key sent
+as a bearer token), then SigV4 with `[bedrock].profile` or the standard boto3 chain: environment variables, shared
+profile, ECS task role, or EC2 instance profile. When an API key is found, the profile and the chain are not used.
 """
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 import logging
 import os
@@ -30,11 +31,46 @@ class BedrockConverseError(RuntimeError):
         self.content_filtered = content_filtered
 
 
+BEDROCK_API_KEY_ENV = "AWS_BEARER_TOKEN_BEDROCK"
+BEARER_AUTH_SCHEME = "httpBearerAuth"
+
+
 @dataclass(frozen=True)
 class BedrockSettings:
     region: str
     profile: str | None = None
     endpoint_url: str | None = None
+    api_key: str | None = field(default=None, repr=False)
+
+    @property
+    def auth_method(self) -> str:
+        """`api_key` when a Bedrock API key is set, else `sigv4`."""
+        return "api_key" if self.api_key else "sigv4"
+
+    def __repr__(self) -> str:
+        return (
+            f"BedrockSettings(region={self.region!r}, profile={self.profile!r}, endpoint_url={self.endpoint_url!r}, "
+            f"auth_method={self.auth_method!r}, api_key={'***' if self.api_key else None!r})"
+        )
+
+    __str__ = __repr__
+
+
+class _StaticBedrockToken:
+    """botocore token provider that returns one Bedrock API key."""
+
+    METHOD = "auto-org-bedrock-api-key"
+
+    def __init__(self, token: str):
+        self._token = token
+
+    def __repr__(self) -> str:
+        return "_StaticBedrockToken(***)"
+
+    def load_token(self, **_: Any) -> Any:
+        from botocore.tokens import FrozenAuthToken
+
+        return FrozenAuthToken(self._token)
 
 
 @dataclass(frozen=True)
@@ -84,7 +120,8 @@ def resolve_bedrock_settings(bindings: dict[str, Any] | None) -> BedrockSettings
     )
     profile = _clean(raw.get("profile")) or None
     endpoint = _clean(raw.get("endpoint_url")) or _clean(os.environ.get("BEDROCK_ENDPOINT_URL")) or None
-    return BedrockSettings(region=region, profile=profile, endpoint_url=endpoint)
+    api_key = _clean(raw.get("api_key")) or _clean(os.environ.get(BEDROCK_API_KEY_ENV)) or None
+    return BedrockSettings(region=region, profile=profile, endpoint_url=endpoint, api_key=api_key)
 
 
 def _tier_maps(bindings: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -166,6 +203,10 @@ def require_bedrock_region(settings: BedrockSettings) -> str:
 
 
 def create_bedrock_runtime_client(settings: BedrockSettings) -> Any:
+    return _create_bedrock_client(settings, "bedrock-runtime")
+
+
+def _create_bedrock_client(settings: BedrockSettings, service_name: str) -> Any:
     require_bedrock_region(settings)
     try:
         import boto3
@@ -173,10 +214,22 @@ def create_bedrock_runtime_client(settings: BedrockSettings) -> Any:
         raise ImportError(
             "Amazon Bedrock requires boto3. Install with: pip install 'autoorg-langgraph[bedrock]'"
         ) from exc
-    session = boto3.Session(profile_name=settings.profile) if settings.profile else boto3.Session()
-    kwargs: dict[str, Any] = {"service_name": "bedrock-runtime", "region_name": settings.region}
-    if settings.endpoint_url:
+    kwargs: dict[str, Any] = {"service_name": service_name, "region_name": settings.region}
+    if settings.endpoint_url and service_name == "bedrock-runtime":
         kwargs["endpoint_url"] = settings.endpoint_url
+    if settings.api_key:
+        # The API key replaces the credential chain: the profile is not read and partial or
+        # invalid AWS credentials in the environment cannot break client creation.
+        import botocore.session
+        from botocore.config import Config
+        from botocore.credentials import CredentialResolver
+
+        core = botocore.session.get_session()
+        core.register_component("credential_provider", CredentialResolver(providers=[]))
+        core.register_component("token_provider", _StaticBedrockToken(settings.api_key))
+        kwargs["config"] = Config(auth_scheme_preference=BEARER_AUTH_SCHEME)
+        return boto3.Session(botocore_session=core).client(**kwargs)
+    session = boto3.Session(profile_name=settings.profile) if settings.profile else boto3.Session()
     return session.client(**kwargs)
 
 
@@ -187,7 +240,11 @@ def bedrock_model_settings(tier_cfg: dict[str, Any], settings: BedrockSettings) 
         raise ValueError("Deep Agents backend_provider 'bedrock' requires deployment set to a model id or inference profile id.")
     region = require_bedrock_region(settings)
     kwargs: dict[str, Any] = {"model": deployment, "region_name": region}
-    if settings.profile:
+    if settings.api_key:
+        # Both clients come from the driver so credential resolution is bypassed in bearer mode.
+        kwargs["client"] = _create_bedrock_client(settings, "bedrock-runtime")
+        kwargs["bedrock_client"] = _create_bedrock_client(settings, "bedrock")
+    elif settings.profile:
         kwargs["credentials_profile_name"] = settings.profile
     if settings.endpoint_url:
         kwargs["endpoint_url"] = settings.endpoint_url

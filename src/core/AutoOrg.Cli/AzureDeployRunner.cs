@@ -188,7 +188,6 @@ public static class AzureDeployRunner
             ["appName"] = options.AppName,
             ["location"] = location,
             ["imageUri"] = options.ImageUri,
-            ["serverMode"] = options.ServerMode,
             ["modelProvider"] = options.ModelProvider,
             ["allowedCidr"] = allowedCidr,
             ["postgresAdminPassword"] = pgPass,
@@ -197,25 +196,27 @@ public static class AzureDeployRunner
 
         if (uploadedOrgUrl is not null)
         {
-            p["exampleOrg"] = "url";
             p["orgSourceUrl"] = uploadedOrgUrl;
-            p["orgKind"] = "orgir";
         }
         else if (options.OrgPath is not null)
         {
             // Dry-run placeholder when local org isn't uploaded
-            p["exampleOrg"] = "url";
-            p["orgSourceUrl"] = $"https://dry-run.invalid/{Path.GetFileName(options.OrgPath)}";
-            p["orgKind"] = "orgir";
+            var fileName = options.OrgPath.EndsWith(".orgir.json", StringComparison.OrdinalIgnoreCase)
+                ? Path.GetFileName(options.OrgPath)
+                : $"{Path.GetFileNameWithoutExtension(options.OrgPath)}.orgir.json";
+            p["orgSourceUrl"] = $"https://dry-run.invalid/{fileName}";
         }
+
+        var effectiveProofPolicy = options.ProofPolicy
+            ?? (options.OrgPath is not null && options.OrgPath.EndsWith(".aorg", StringComparison.OrdinalIgnoreCase) ? "dev" : null);
+        if (!string.IsNullOrWhiteSpace(effectiveProofPolicy)) p["proofPolicy"] = effectiveProofPolicy;
+        if (options.MockTools) p["mockTools"] = true;
 
         if (!string.IsNullOrWhiteSpace(options.ModelId)) p["modelId"] = options.ModelId;
         if (!string.IsNullOrWhiteSpace(options.JudgeModelId)) p["judgeModelId"] = options.JudgeModelId;
         if (!string.IsNullOrWhiteSpace(options.JudgeMode)) p["judgeMode"] = options.JudgeMode;
         if (!string.IsNullOrWhiteSpace(options.FoundryEndpoint)) p["foundryEndpoint"] = options.FoundryEndpoint;
         if (!string.IsNullOrWhiteSpace(options.OpenRouterApiKey)) p["openRouterApiKey"] = options.OpenRouterApiKey;
-        if (options.MinReplicas is { } mn) p["minReplicas"] = mn;
-        if (options.MaxReplicas is { } mx) p["maxReplicas"] = mx;
 
         foreach (var (k, v) in options.ExtraParameters)
             p[k] = int.TryParse(v, out var iv) ? iv : v;

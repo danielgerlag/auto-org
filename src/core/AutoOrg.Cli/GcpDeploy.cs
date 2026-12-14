@@ -32,13 +32,18 @@ public static class GcpDeploy
           --image <uri>                  aorg-server image (default ghcr.io/danielgerlag/aorg-server:latest)
           --instance-count <n>           Cloud Run minimum instances, or the VM count
           --orleans-provider <name>      none, postgres, or redis. postgres and redis need --platform compute
-          --server-mode <name>           appliance (default) or api
+          --server-mode <name>           api (default when no spec/bundle) or appliance
           --model-provider <name>        none or foundry (default none)
           --model-id <id>                Foundry deployment
           --foundry-endpoint <url>       Foundry endpoint. Else FOUNDRY_ENDPOINT
           --azure-tenant-id <id>         Else AZURE_TENANT_ID
           --azure-client-id <id>         Else AZURE_CLIENT_ID
           --azure-client-secret <secret> Else AZURE_CLIENT_SECRET. Passed to Terraform in the environment, printed as ***
+          --vertex-api-key <key>         Vertex AI API key, stored in Secret Manager and set as VERTEX_API_KEY
+          --bedrock-api-key <key>        Amazon Bedrock API key, stored in Secret Manager and set as
+                                         AWS_BEARER_TOKEN_BEDROCK. Model keys are never read from your environment
+                                         or saved with the stack variables, so pass them on every deploy that
+                                         should keep them. Printed as ***
           --allowed-cidr <cidr>          Client IPv4 CIDR that Cloud Armor admits. Required by the stack.
                                          On create, the default is this machine's public IPv4 /32 when four checks agree.
                                          On update, omit it to keep the previous value.
@@ -51,11 +56,11 @@ public static class GcpDeploy
           --dry-run                      Run terraform plan. Nothing is created except the state bucket
           --destroy                      Destroy the stack
 
-        A .aorg path is verified with aorg build and deployed as a .orgir.json bundle. With no path, the
-        stack runs the sample Level 01 expense checker. Variables from the last deploy are saved next to
-        the state and reused, so an update only needs the flags that change. admin_api_key does not
-        authenticate POST /v1/ingress, so the stack requires allowed_cidr and does not default it to
-        0.0.0.0/0. Credentials are the application default credentials that Terraform also uses.
+        A .aorg path is verified with aorg build and deployed as a .orgir.json bundle (appliance mode).
+        With no path, the stack runs the multi-org control plane (api mode). Variables from the last deploy
+        are saved next to the state and reused, so an update only needs the flags that change. admin_api_key
+        does not authenticate POST /v1/ingress, so the stack requires allowed_cidr and does not default it
+        to 0.0.0.0/0. Credentials are the application default credentials that Terraform also uses.
         """;
 
     internal const string OrleansApiMessage = "--server-mode api does not support an Orleans provider. Use --orleans-provider none; the control plane scales across instances through PostgreSQL.";
@@ -132,6 +137,7 @@ public static class GcpDeploy
         var stack = DefaultStack;
         string? project = null, region = null, platform = null, image = null, orleansProvider = null, serverMode = null;
         string? modelProvider = null, modelId = null, foundryEndpoint = null, azureTenantId = null, azureClientId = null, azureClientSecret = null;
+        string? vertexApiKey = null, bedrockApiKey = null;
         string? allowedCidr = null, domain = null, stateBucket = null, module = null, terraform = null, orgPath = null;
         int? instanceCount = null;
         var extra = new Dictionary<string, JsonNode>(StringComparer.Ordinal);
@@ -167,6 +173,8 @@ public static class GcpDeploy
                     case "--azure-tenant-id": azureTenantId = Next(arg); break;
                     case "--azure-client-id": azureClientId = Next(arg); break;
                     case "--azure-client-secret": azureClientSecret = Next(arg); break;
+                    case "--vertex-api-key": vertexApiKey = Next(arg); break;
+                    case "--bedrock-api-key": bedrockApiKey = Next(arg); break;
                     case "--allowed-cidr": allowedCidr = Next(arg); break;
                     case "--domain": domain = Next(arg); break;
                     case "--state-bucket": stateBucket = Next(arg); break;
@@ -186,6 +194,8 @@ public static class GcpDeploy
                         var key = pair[..eq];
                         if (key is "azure_client_secret")
                             return new GcpDeployParseResult.Error("Pass the client secret with --azure-client-secret or AZURE_CLIENT_SECRET, not --var.");
+                        if (key is "vertex_api_key" or "bedrock_api_key")
+                            return new GcpDeployParseResult.Error($"Pass {key} with --{key.Replace('_', '-')}, not --var.");
                         extra[key] = TypedValue(key, pair[(eq + 1)..]);
                         break;
                     case "--label":
@@ -269,7 +279,9 @@ public static class GcpDeploy
             ExtraVariables: extra,
             Labels: labels)
         {
-            LabelsSet = labelsSet
+            LabelsSet = labelsSet,
+            VertexApiKey = vertexApiKey,
+            BedrockApiKey = bedrockApiKey
         });
     }
 }
@@ -309,6 +321,34 @@ public sealed record GcpDeployOptions(
 {
     /// <summary>True when --label was passed, so the saved labels are replaced instead of kept.</summary>
     public bool LabelsSet { get; init; }
+
+    /// <summary>Vertex AI API key for the vertex_api_key variable. Passed to Terraform in the environment only.</summary>
+    public string? VertexApiKey { get; init; }
+
+    /// <summary>Amazon Bedrock API key for the bedrock_api_key variable. Passed to Terraform in the environment only.</summary>
+    public string? BedrockApiKey { get; init; }
+
+    /// <summary>Terraform variables that carry model provider API keys. Only the flags may set them.</summary>
+    public static readonly string[] ProviderApiKeyVariables = ["vertex_api_key", "bedrock_api_key"];
+
+    /// <summary>Terraform variable name => value for the model provider API keys that are set.</summary>
+    public IReadOnlyDictionary<string, string> ProviderApiKeys()
+    {
+        var keys = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (!string.IsNullOrWhiteSpace(VertexApiKey)) keys["vertex_api_key"] = VertexApiKey.Trim();
+        if (!string.IsNullOrWhiteSpace(BedrockApiKey)) keys["bedrock_api_key"] = BedrockApiKey.Trim();
+        return keys;
+    }
+
+    /// <summary>Keeps secrets out of logs and diagnostics.</summary>
+    private bool PrintMembers(StringBuilder builder)
+    {
+        builder.Append("StackName = ").Append(StackName)
+            .Append(", AzureClientSecret = ").Append(AzureClientSecret is null ? "" : "***")
+            .Append(", VertexApiKey = ").Append(VertexApiKey is null ? "" : "***")
+            .Append(", BedrockApiKey = ").Append(BedrockApiKey is null ? "" : "***");
+        return true;
+    }
 }
 
 public static class GcpDeployPlanner
@@ -321,6 +361,8 @@ public static class GcpDeployPlanner
     {
         var vars = previous is null ? new JsonObject() : (JsonObject)previous.DeepClone();
         vars.Remove("azure_client_secret");
+        vars.Remove("vertex_api_key");
+        vars.Remove("bedrock_api_key");
 
         void Set(string key, JsonNode? value)
         {
@@ -345,6 +387,12 @@ public static class GcpDeployPlanner
         if (options.InstanceCount is int count)
             vars["instance_count"] = count;
         vars["org_file"] = orgFile ?? "";
+        if (vars["proof_policy"] is null
+            && options.OrgPath is not null
+            && options.OrgPath.EndsWith(".aorg", StringComparison.OrdinalIgnoreCase))
+        {
+            vars["proof_policy"] = "dev";
+        }
 
         if (previous is null || options.LabelsSet)
         {
@@ -365,13 +413,15 @@ public static class GcpDeployPlanner
         if (!string.Equals((string?)vars["project_id"], project, StringComparison.Ordinal))
             throw new InvalidOperationException("project_id cannot be changed with --var.");
         var orleans = (string?)vars["orleans_provider"] ?? "none";
-        var mode = (string?)vars["server_mode"] ?? "appliance";
+        var explicitMode = (string?)vars["server_mode"];
+        var hasOrg = !string.IsNullOrWhiteSpace((string?)vars["org_file"]) || !string.IsNullOrWhiteSpace((string?)vars["org_url"]);
+        var mode = !string.IsNullOrWhiteSpace(explicitMode) ? explicitMode : (hasOrg ? "appliance" : "api");
         if (mode == "api" && orleans is "postgres" or "redis")
             throw new InvalidOperationException(GcpDeploy.OrleansApiMessage.Replace("--server-mode", "server_mode").Replace("--orleans-provider", "orleans_provider"));
         return vars;
     }
 
-    public static string Format(string stack, string project, string region, string stateLabel, string moduleLabel, JsonObject vars, bool secretSet)
+    public static string Format(string stack, string project, string region, string stateLabel, string moduleLabel, JsonObject vars, bool secretSet, IEnumerable<string>? secretVariables = null)
     {
         var sb = new StringBuilder();
         sb.Append("stack: ").AppendLine(stack);
@@ -384,6 +434,8 @@ public static class GcpDeployPlanner
             sb.Append("  ").Append(key).Append('=').AppendLine(Redact(key, value));
         if (secretSet)
             sb.AppendLine("  azure_client_secret=***");
+        foreach (var name in (secretVariables ?? []).Order(StringComparer.Ordinal))
+            sb.Append("  ").Append(name).AppendLine("=***");
         return sb.ToString();
     }
 

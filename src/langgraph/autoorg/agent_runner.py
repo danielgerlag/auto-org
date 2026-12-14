@@ -151,6 +151,7 @@ class LangGraphAgentRunner:
         github_copilot: OpenAI | None = None,
         github_copilot_settings: Any = None,
         pin_agent_correlation_keys: bool = True,
+        foundry_api_key: str | None = None,
     ):
         self._bundle = bundle
         self._ir = bundle["ir"]
@@ -164,6 +165,7 @@ class LangGraphAgentRunner:
         self._skill_overrides = skill_overrides or {}
         self._base_dir = base_dir
         self._foundry_endpoint = foundry_endpoint
+        self._foundry_api_key = foundry_api_key
         self._bedrock = bedrock
         self._bedrock_settings = bedrock_settings
         self._openrouter = openrouter
@@ -1012,6 +1014,7 @@ class LangGraphAgentRunner:
                     agent_name=agent_name,
                     tier_cfg=tier_cfg,
                     foundry_endpoint=self._foundry_endpoint,
+                    foundry_api_key=self._foundry_api_key,
                     bedrock_settings=self._bedrock_settings,
                     openrouter_settings=self._openrouter_settings,
                     vertex_settings=self._vertex_settings,

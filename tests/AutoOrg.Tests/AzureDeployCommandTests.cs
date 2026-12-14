@@ -24,6 +24,18 @@ public class AzureDeployCommandTests
             var parameters = root.GetProperty("parameters");
             Assert.Equal(AzureDeploy.DefaultImage, parameters.GetProperty("imageUri").GetProperty("defaultValue").GetString());
 
+            // No hardcoded repo examples, redundant kind/mode selectors, or split-brain replica knobs
+            Assert.False(parameters.TryGetProperty("exampleOrg", out _), $"{rel}: must not hardcode exampleOrg");
+            Assert.False(parameters.TryGetProperty("orgKind", out _), $"{rel}: must infer org kind from orgSourceUrl");
+            Assert.False(parameters.TryGetProperty("serverMode", out _), $"{rel}: must derive mode from orgSourceUrl");
+            Assert.False(parameters.TryGetProperty("minReplicas", out _), $"{rel}: must not expose non-clustered minReplicas");
+            Assert.False(parameters.TryGetProperty("maxReplicas", out _), $"{rel}: must not expose non-clustered maxReplicas");
+
+            // Safe defaults: api mode (empty orgSourceUrl), mockTools=false, proofPolicy=""
+            Assert.Equal("", parameters.GetProperty("orgSourceUrl").GetProperty("defaultValue").GetString());
+            Assert.False(parameters.GetProperty("mockTools").GetProperty("defaultValue").GetBoolean());
+            Assert.Equal("", parameters.GetProperty("proofPolicy").GetProperty("defaultValue").GetString());
+
             // Security invariant: allowedCidr MUST NOT default to 0.0.0.0/0
             var cidrParam = parameters.GetProperty("allowedCidr");
             Assert.False(cidrParam.TryGetProperty("defaultValue", out _), $"{rel}: allowedCidr must be required with no defaultValue");
@@ -43,14 +55,22 @@ public class AzureDeployCommandTests
         Assert.IsType<AzureDeployParseResult.Error>(AzureDeploy.Parse(["azure", "--allowed-cidr", "not-a-cidr"], forceDestroy: false));
         Assert.IsType<AzureDeployParseResult.Error>(AzureDeploy.Parse(["azure", "--mode", "bogus"], forceDestroy: false));
         Assert.IsType<AzureDeployParseResult.Error>(AzureDeploy.Parse(["azure", "--model-provider", "bedrock"], forceDestroy: false));
-        Assert.IsType<AzureDeployParseResult.Error>(AzureDeploy.Parse(["azure", "--min-replicas", "5", "--max-replicas", "2"], forceDestroy: false));
+        Assert.IsType<AzureDeployParseResult.Error>(AzureDeploy.Parse(["azure", "desk.aorg", "--mode", "api"], forceDestroy: false));
+        Assert.IsType<AzureDeployParseResult.Error>(AzureDeploy.Parse(["azure", "--mode", "appliance"], forceDestroy: false));
+        Assert.IsType<AzureDeployParseResult.Error>(AzureDeploy.Parse(["azure", "--proof-policy", "bogus"], forceDestroy: false));
+
+        var apiDefault = Assert.IsType<AzureDeployParseResult.Ok>(AzureDeploy.Parse(["azure", "--location", "westus"], forceDestroy: false));
+        Assert.Equal("api", apiDefault.Options.ServerMode);
+        Assert.Null(apiDefault.Options.OrgPath);
+        Assert.False(apiDefault.Options.MockTools);
 
         var ok = Assert.IsType<AzureDeployParseResult.Ok>(AzureDeploy.Parse([
             "azure", "desk.aorg",
             "-g", "my-rg",
             "--name", "desk-app",
             "-l", "eastus2",
-            "--mode", "api",
+            "--proof-policy", "strict-formal",
+            "--mock-tools",
             "--model-provider", "foundry",
             "--model-id", "gpt-5.4-mini",
             "--judge-model-id", "Decision-1.1",
@@ -65,7 +85,9 @@ public class AzureDeployCommandTests
         Assert.Equal("my-rg", ok.Options.ResourceGroup);
         Assert.Equal("desk-app", ok.Options.AppName);
         Assert.Equal("eastus2", ok.Options.Location);
-        Assert.Equal("api", ok.Options.ServerMode);
+        Assert.Equal("appliance", ok.Options.ServerMode);
+        Assert.Equal("strict_formal", ok.Options.ProofPolicy);
+        Assert.True(ok.Options.MockTools);
         Assert.Equal("foundry", ok.Options.ModelProvider);
         Assert.Equal("Decision-1.1", ok.Options.JudgeModelId);
         Assert.Equal("native_decisions", ok.Options.JudgeMode);
@@ -203,9 +225,23 @@ public class AzureDeployCommandTests
         Assert.Equal(1, realCloud.UploadCalls);
         Assert.Equal(1, realCloud.DeployCalls);
         Assert.Equal((foundryArmId, "principal-guid-123"), realCloud.AssignedRole);
-        Assert.Equal("orgir", realCloud.LastParameters!["orgKind"]);
+        Assert.False(realCloud.LastParameters!.ContainsKey("exampleOrg"));
+        Assert.False(realCloud.LastParameters!.ContainsKey("orgKind"));
+        Assert.False(realCloud.LastParameters!.ContainsKey("serverMode"));
+        Assert.Contains(".orgir.json?sv=test", realCloud.LastParameters!["orgSourceUrl"].ToString());
+        Assert.Equal("dev", realCloud.LastParameters!["proofPolicy"]);
         Assert.Contains("https://auto-org.westus.azurecontainerapps.io", realOut.ToString());
         Assert.Contains("/docs", realOut.ToString());
+
+        // 2b. Default api-mode deploy (no org path) omits orgSourceUrl and proofPolicy
+        var apiCloud = new FakeAzureCloud();
+        var apiOpts = Assert.IsType<AzureDeployParseResult.Ok>(AzureDeploy.Parse([
+            "azure", "--location", "westus", "--allowed-cidr", "203.0.113.7/32"
+        ], forceDestroy: false)).Options;
+        Assert.Equal(0, await AzureDeployRunner.ExecuteAsync(apiOpts, apiCloud, new StringWriter(), new StringWriter(), CancellationToken.None));
+        Assert.Equal(0, apiCloud.UploadCalls);
+        Assert.False(apiCloud.LastParameters!.ContainsKey("orgSourceUrl"));
+        Assert.False(apiCloud.LastParameters!.ContainsKey("proofPolicy"));
 
         // 3. Destroy / undeploy deletes the resource group
         var delCloud = new FakeAzureCloud();

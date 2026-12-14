@@ -509,7 +509,8 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
         ct.ThrowIfCancellationRequested();
         if (_actors.TryGetValue(env.Target, out var actor))
         {
-            await DispatchToActorViaKernelAsync(actor, env, ct, descendants);
+            // Payloads arrive from JSON (ingress, persisted batches, cluster forwarding); restore declared field types.
+            await DispatchToActorViaKernelAsync(actor, OrgValueTypes.CoerceEnvelope(env, _messages), ct, descendants);
         }
         else if (_agents.TryGetValue(env.Target, out var agent))
         {
@@ -1137,7 +1138,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
                         EmitNodeStatus(corrId, irr.ToolName, "active", $"{irr.OpName} (idempotent)");
                         var sw = Stopwatch.StartNew();
                         var ctx = new OrgCallContext(corrId, actor.Name, IdempotencyKey: irr.IdempotencyKey);
-                        var res = await tool.InvokeAsync(irr.OpName, ctx, irr.NamedArgs, ct);
+                        var res = await tool.InvokeAsync(irr.OpName, ctx, OrgValueTypes.CoerceToolArgs(_spec, irr.ToolName, irr.OpName, irr.NamedArgs), ct);
                         var afterTool = Budgets.RecordToolCall(corrId, irr.ToolName);
                         outboxActivity?.SetTag("org.budget.usd", afterTool.Snapshot.TotalUsd);
                         outboxActivity?.SetTag("org.budget.breached", afterTool.Snapshot.Breached);

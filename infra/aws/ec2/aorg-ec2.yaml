@@ -14,8 +14,8 @@ Metadata:
           - ImageUri
           - OrgSource
           - OrgSourceUrl
-          - ExampleOrg
-          - OrgKind
+          - ProofPolicy
+          - MockTools
           - OrgBucketName
           - ModelProvider
           - ModelId
@@ -23,6 +23,8 @@ Metadata:
           - AzureTenantId
           - AzureClientId
           - AzureClientSecret
+          - BedrockApiKey
+          - BedrockApiKeyRevision
           - ToolSinkImageUri
       - Label:
           default: Instance
@@ -86,27 +88,24 @@ Parameters:
     Default: url
     AllowedValues: [url, image]
     Description: >
-      url downloads OrgSourceUrl and does not start the tool sink. image uses /app/order-mesh.aorg
-      from ImageUri and starts ToolSinkImageUri. deploy.sh passes image.
+      url runs api mode when OrgSourceUrl is empty, or downloads OrgSourceUrl in appliance mode without the tool sink.
+      image uses /app/order-mesh.aorg from ImageUri and starts ToolSinkImageUri. deploy.sh passes image.
   OrgSourceUrl:
     Type: String
-    Default: https://raw.githubusercontent.com/danielgerlag/auto-org/main/examples/learning-curve/01-hello-actor.aorg
+    Default: ''
     Description: >
-      HTTPS or s3:// URL of a .aorg file or a .orgir.json bundle. Used when OrgSource=url.
-      The default is the zero-LLM Level 01 expense checker.
-      Ignored when ExampleOrg is level01 or level03.
-  ExampleOrg:
+      Optional HTTPS or s3:// URL of a .aorg spec or sealed .orgir.json bundle (used when OrgSource=url).
+      Leave empty to run the multi-org control plane (api mode).
+  ProofPolicy:
     Type: String
-    Default: level01
-    AllowedValues: [level01, level03, url]
-    Description: >
-      level01 is the zero-LLM expense checker. level03 is 03-add-an-agent.aorg, which calls tier("fast-llm").
-      url uses OrgSourceUrl. The CLI passes url.
-  OrgKind:
+    Default: ''
+    AllowedValues: ['', dev, strict_formal]
+    Description: Optional AORG_PROOF_POLICY override. Empty uses server defaults (strict_formal for bundles; dev for .aorg specs and api mode).
+  MockTools:
     Type: String
-    Default: aorg
-    AllowedValues: [aorg, orgir]
-    Description: aorg compiles the download on boot. orgir loads a sealed bundle with AORG_PROOF_POLICY=dev; it applies only when ExampleOrg=url (example orgs are .aorg sources).
+    Default: 'false'
+    AllowedValues: ['false', 'true']
+    Description: Set true to enable AORG_MOCK_TOOLS for testing specs that declare tools without live bindings.
   OrgBucketName:
     Type: String
     Default: ''
@@ -149,6 +148,19 @@ Parameters:
     Description: >
       AZURE_CLIENT_SECRET. Stored in Secrets Manager as <stack>/azure-client-secret when set.
       User data only names that secret. The instance reads it at init into /opt/aorg/.env (mode 600).
+  BedrockApiKey:
+    Type: String
+    NoEcho: true
+    Default: ''
+    Description: >
+      Amazon Bedrock API key, set as AWS_BEARER_TOKEN_BEDROCK and used instead of the instance role for Bedrock.
+      Stored in Secrets Manager as <stack>/bedrock-api-key when set and read into /opt/aorg/.env.
+  BedrockApiKeyRevision:
+    Type: String
+    Default: ''
+    Description: >
+      Non-secret token that changes whenever the Bedrock key changes. On a change the instance re-reads
+      the key and recreates aorg-server. The CLI sets it from the key.
 
 Conditions:
   IsArm64: !Equals [!Ref Architecture, arm64]
@@ -158,6 +170,7 @@ Conditions:
   InjectAzureSecret: !And
     - !Condition FoundryProvider
     - !Not [!Equals [!Ref AzureClientSecret, '']]
+  InjectBedrockKey: !Not [!Equals [!Ref BedrockApiKey, '']]
 
 Resources:
   Vpc:
@@ -285,6 +298,17 @@ Resources:
                   Action: secretsmanager:GetSecretValue
                   Resource: !Ref AzureClientSecretResource
           - !Ref AWS::NoValue
+        - !If
+          - InjectBedrockKey
+          - PolicyName: read-bedrock-api-key
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Sid: ReadBedrockApiKey
+                  Effect: Allow
+                  Action: secretsmanager:GetSecretValue
+                  Resource: !Ref BedrockKeySecret
+          - !Ref AWS::NoValue
       Tags:
         - Key: project
           Value: !Ref ProjectTag
@@ -295,6 +319,16 @@ Resources:
       Name: !Sub '${AWS::StackName}/azure-client-secret'
       Description: AZURE_CLIENT_SECRET for the EC2 quick start. Not written into user data.
       SecretString: !Ref AzureClientSecret
+      Tags:
+        - Key: project
+          Value: !Ref ProjectTag
+  BedrockKeySecret:
+    Type: AWS::SecretsManager::Secret
+    Condition: InjectBedrockKey
+    Properties:
+      Name: !Sub '${AWS::StackName}/bedrock-api-key'
+      Description: AWS_BEARER_TOKEN_BEDROCK for the EC2 quick start. Not written into user data.
+      SecretString: !Ref BedrockApiKey
       Tags:
         - Key: project
           Value: !Ref ProjectTag
@@ -327,6 +361,9 @@ Resources:
                 path=Resources.Instance.Metadata.AWS::CloudFormation::Init
                 action=/opt/aws/bin/cfn-init -v --stack ${AWS::StackName} --resource Instance --region ${AWS::Region} --configsets default
                 runas=root
+            /opt/aorg/bedrock-key.revision:
+              mode: "000644"
+              content: !If [InjectBedrockKey, !Sub '${BedrockApiKeyRevision}:${BedrockKeySecret}', none]
             /opt/aorg/aorg.toml:
               mode: "000644"
               content: |
@@ -385,6 +422,7 @@ Resources:
                       AORG_UI: "true"
                       PG_PASSWORD: "${!PG_PASSWORD}"
                       ADMIN_API_KEY: "${!ADMIN_API_KEY}"
+                      AWS_BEARER_TOKEN_BEDROCK: "${!AWS_BEARER_TOKEN_BEDROCK}"
                     volumes:
                       - ./aorg.toml:/config/aorg.toml:ro
                     ports:
@@ -412,6 +450,22 @@ Resources:
                   fi
                 } > /opt/aorg/.env
                 chmod 600 /opt/aorg/.env
+            02_key:
+              cwd: /opt/aorg
+              command: !Sub
+                - |
+                  set -euo pipefail
+                  umask 077
+                  tmp="$(mktemp /opt/aorg/.env.XXXXXX)"
+                  trap 'rm -f "$tmp"' EXIT
+                  grep -v '^AWS_BEARER_TOKEN_BEDROCK=' /opt/aorg/.env > "$tmp" || true
+                  if [ "${Inject}" = "true" ]; then
+                    key="$(aws secretsmanager get-secret-value --secret-id '${AWS::StackName}/bedrock-api-key' --query SecretString --output text)"
+                    printf 'AWS_BEARER_TOKEN_BEDROCK=%s\n' "$key" >> "$tmp"
+                  fi
+                  chmod 600 "$tmp"
+                  mv "$tmp" /opt/aorg/.env
+                - Inject: !If [InjectBedrockKey, 'true', 'false']
             02_org:
               cwd: /opt/aorg
               command: !Sub |
@@ -421,26 +475,28 @@ Resources:
                   exit 0
                 fi
                 mkdir -p /opt/aorg/config
-                case '${ExampleOrg}' in
-                  level03) ORG_URL='https://raw.githubusercontent.com/danielgerlag/auto-org/main/examples/learning-curve/03-add-an-agent.aorg' ;;
-                  url) ORG_URL='${OrgSourceUrl}' ;;
-                  *) ORG_URL='https://raw.githubusercontent.com/danielgerlag/auto-org/main/examples/learning-curve/01-hello-actor.aorg' ;;
-                esac
-                # Example orgs are .aorg sources, so OrgKind=orgir only applies to ExampleOrg=url.
+                ORG_URL='${OrgSourceUrl}'
+                server_mode=api
                 use_bundle=false
-                if [ '${ExampleOrg}' = "url" ] && [ "${OrgKind}" = "orgir" ]; then
-                  use_bundle=true
+                orgfile=""
+                if [ -n "$ORG_URL" ]; then
+                  server_mode=appliance
+                  url_path="$(printf '%s' "$ORG_URL" | cut -d'?' -f1 | tr '[:upper:]' '[:lower:]')"
+                  case "$url_path" in
+                    *.orgir.json)
+                      use_bundle=true
+                      orgfile=/opt/aorg/config/org.orgir.json
+                      ;;
+                    *)
+                      orgfile=/opt/aorg/config/org.aorg
+                      ;;
+                  esac
+                  case "$ORG_URL" in
+                    s3://*) aws s3 cp "$ORG_URL" "$orgfile" ;;
+                    *) curl -fsSL "$ORG_URL" -o "$orgfile" ;;
+                  esac
+                  test -s "$orgfile"
                 fi
-                if [ "$use_bundle" = "true" ]; then
-                  orgfile=/opt/aorg/config/org.orgir.json
-                else
-                  orgfile=/opt/aorg/config/org.aorg
-                fi
-                case "$ORG_URL" in
-                  s3://*) aws s3 cp "$ORG_URL" "$orgfile" ;;
-                  *) curl -fsSL "$ORG_URL" -o "$orgfile" ;;
-                esac
-                test -s "$orgfile"
                 cat > /opt/aorg/config/aorg.toml <<'EOF'
                 [actors]
                 backend = "postgres"
@@ -474,8 +530,8 @@ Resources:
                   printf '\n[foundry]\nendpoint = "%s"\n' '${!FOUNDRY_ENDPOINT}' >> /opt/aorg/config/aorg.toml
                   write_tiers foundry chat_completions native_decisions "$id" >> /opt/aorg/config/aorg.toml
                 fi
-                if [ "$use_bundle" = "true" ]; then
-                  cat > /opt/aorg/compose.yaml <<'EOF'
+                {
+                  cat <<'EOF'
                 services:
                   postgres:
                     image: public.ecr.aws/docker/library/postgres:16
@@ -497,11 +553,21 @@ Resources:
                         condition: service_healthy
                     environment:
                       AORG_HOST: "0.0.0.0"
-                      AORG_MODE: appliance
-                      AORG_BUNDLE: /config/org.orgir.json
+                EOF
+                  printf '      AORG_MODE: %s\n' "$server_mode"
+                  if [ "$server_mode" = "api" ]; then
+                    printf '      AORG_REGISTRY_POSTGRES: "Host=postgres;Port=5432;Database=aorg;Username=aorg;Password=${!PG_PASSWORD}"\n'
+                  elif [ "$use_bundle" = "true" ]; then
+                    printf '      AORG_BUNDLE: /config/org.orgir.json\n'
+                  else
+                    printf '      AORG_SPEC: /config/org.aorg\n'
+                  fi
+                  if [ -n '${ProofPolicy}' ]; then
+                    printf '      AORG_PROOF_POLICY: %s\n' '${ProofPolicy}'
+                  fi
+                  cat <<'EOF'
                       AORG_BINDINGS: /config/aorg.toml
-                      AORG_PROOF_POLICY: dev
-                      AORG_MOCK_TOOLS: "true"
+                      AORG_MOCK_TOOLS: "${MockTools}"
                       AORG_APPROVALS: deferred
                       AORG_UI: "true"
                       AWS_REGION: "${AWS::Region}"
@@ -512,62 +578,25 @@ Resources:
                       AZURE_TENANT_ID: "${!AZURE_TENANT_ID}"
                       AZURE_CLIENT_ID: "${!AZURE_CLIENT_ID}"
                       AZURE_CLIENT_SECRET: "${!AZURE_CLIENT_SECRET}"
+                      AWS_BEARER_TOKEN_BEDROCK: "${!AWS_BEARER_TOKEN_BEDROCK}"
                     volumes:
                       - ./config/aorg.toml:/config/aorg.toml:ro
-                      - ./config/org.orgir.json:/config/org.orgir.json:ro
+                EOF
+                  if [ "$server_mode" = "appliance" ]; then
+                    if [ "$use_bundle" = "true" ]; then
+                      printf '      - ./config/org.orgir.json:/config/org.orgir.json:ro\n'
+                    else
+                      printf '      - ./config/org.aorg:/config/org.aorg:ro\n'
+                    fi
+                  fi
+                  cat <<'EOF'
                     ports:
                       - "8080:8080"
                     restart: unless-stopped
                 volumes:
                   pgdata: {}
                 EOF
-                else
-                  cat > /opt/aorg/compose.yaml <<'EOF'
-                services:
-                  postgres:
-                    image: public.ecr.aws/docker/library/postgres:16
-                    environment:
-                      POSTGRES_USER: aorg
-                      POSTGRES_DB: aorg
-                      POSTGRES_PASSWORD: "${!PG_PASSWORD}"
-                    volumes:
-                      - pgdata:/var/lib/postgresql/data
-                    healthcheck:
-                      test: ["CMD-SHELL", "pg_isready -U aorg"]
-                      interval: 5s
-                      retries: 20
-                    restart: unless-stopped
-                  aorg-server:
-                    image: ${ImageUri}
-                    depends_on:
-                      postgres:
-                        condition: service_healthy
-                    environment:
-                      AORG_HOST: "0.0.0.0"
-                      AORG_MODE: appliance
-                      AORG_SPEC: /config/org.aorg
-                      AORG_BINDINGS: /config/aorg.toml
-                      AORG_MOCK_TOOLS: "true"
-                      AORG_APPROVALS: deferred
-                      AORG_UI: "true"
-                      AWS_REGION: "${AWS::Region}"
-                      AWS_DEFAULT_REGION: "${AWS::Region}"
-                      PG_PASSWORD: "${!PG_PASSWORD}"
-                      ADMIN_API_KEY: "${!ADMIN_API_KEY}"
-                      FOUNDRY_ENDPOINT: "${!FOUNDRY_ENDPOINT}"
-                      AZURE_TENANT_ID: "${!AZURE_TENANT_ID}"
-                      AZURE_CLIENT_ID: "${!AZURE_CLIENT_ID}"
-                      AZURE_CLIENT_SECRET: "${!AZURE_CLIENT_SECRET}"
-                    volumes:
-                      - ./config/aorg.toml:/config/aorg.toml:ro
-                      - ./config/org.aorg:/config/org.aorg:ro
-                    ports:
-                      - "8080:8080"
-                    restart: unless-stopped
-                volumes:
-                  pgdata: {}
-                EOF
-                fi
+                } > /opt/aorg/compose.yaml
                 chmod -R a+rX /opt/aorg/config /opt/aorg/compose.yaml
             03_up:
               cwd: /opt/aorg

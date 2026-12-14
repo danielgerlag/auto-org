@@ -375,7 +375,7 @@ public sealed class AzureTableActorStateStore : IActorStateStore
     {
         var entity = await _table.GetEntityIfExistsAsync<TableEntity>(
             AzureTableMemoryBackend.EncodeKey(actorName), AzureTableMemoryBackend.EncodeKey(key), cancellationToken: ct);
-        return entity.HasValue ? ActorStateCodec.DeserializeEntry(entity.Value!.GetString("PayloadJson")!) : null;
+        return entity.HasValue ? ActorStateCodec.DeserializeEntry(entity.Value!.GetString("PayloadJson")!, actor) : null;
     }
 
     public Task CommitAsync(
