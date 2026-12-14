@@ -116,6 +116,24 @@ public sealed class FoundryJudgeDriver
         var output = new Dictionary<string, object?>(StringComparer.Ordinal) { ["status"] = resp.IsSuccessStatusCode ? "Ok" : "Uncertain" };
         if (!resp.IsSuccessStatusCode)
         {
+            foreach (var q in judge.Questions)
+            {
+                output[q.Name] = q switch
+                {
+                    NoulQuestion => 0.5,
+                    ChoiceQuestion cq => new Dictionary<string, object?>(StringComparer.Ordinal)
+                    {
+                        ["value"] = cq.Options.Keys.First(),
+                        ["confidence"] = 0.0
+                    },
+                    ScoreQuestion => new Dictionary<string, object?>(StringComparer.Ordinal)
+                    {
+                        ["score"] = 0.0,
+                        ["confidence"] = 0.0
+                    },
+                    _ => null
+                };
+            }
             var snippet = body.Length > 200 ? body[..200] : body;
             return new JudgeExecutionResult(output, sw.ElapsedMilliseconds, 0, 0, $"NATIVE_ERR({(int)resp.StatusCode}): {snippet}");
         }

@@ -33,8 +33,8 @@ public static class AorgCliRunner
         ["viz"] = "aorg viz <spec.aorg> [--port 5179] [--bindings <aorg.dev.toml>] [--tools-assembly <path.dll>] [--opt k=v] [--mock-tools]\n  Launch the interactive real-time SVG network visualizer.",
         ["lsp"] = "aorg lsp\n  Start the stdio JSON-RPC 2.0 Language Server for VS Code.",
         ["upgrade"] = "aorg upgrade [--check] [--version <tag>] [--prerelease | --stable]\n  Check for or install a newer `aorg` release (verifies SHA256SUMS.txt for standalone binaries or runs `dotnet tool update` for global tools).",
-        ["deploy"] = AwsDeploy.Usage,
-        ["undeploy"] = "aorg undeploy aws [--stack auto-org] [--region <region>] [--profile <name>]\n  Delete the ECS stack created by `aorg deploy aws` and force-delete its Secrets Manager secrets."
+        ["deploy"] = "aorg deploy <aws|azure> [spec.aorg|bundle.orgir.json] [options]\n  Deploy aorg-server to AWS (ECS Fargate + RDS) or Azure (Container Apps + PostgreSQL 16).\n  Run `aorg deploy aws --help` or `aorg deploy azure --help` for provider-specific options.",
+        ["undeploy"] = "aorg undeploy <aws|azure> [options]\n  Delete a stack/resource group created by `aorg deploy aws` or `aorg deploy azure`."
     };
 
     public static async Task<int> RunAsync(string[] args, TextWriter stdout, TextWriter stderr, CancellationToken ct = default)
@@ -80,7 +80,7 @@ public static class AorgCliRunner
             var cmd = filteredArgs[0].ToLowerInvariant();
             var rest = filteredArgs[1..];
 
-            if (CommandUsage.TryGetValue(cmd, out var cmdHelp) && rest.Any(a => a is "-h" or "--help"))
+            if (cmd is not ("deploy" or "undeploy") && CommandUsage.TryGetValue(cmd, out var cmdHelp) && rest.Any(a => a is "-h" or "--help"))
             {
                 stdout.WriteLine(cmdHelp);
                 return 0;
@@ -106,8 +106,8 @@ public static class AorgCliRunner
                 "viz" => await CmdVizAsync(rest, stdout, stderr, ct),
                 "lsp" => await CmdLspAsync(ct),
                 "upgrade" or "update" => await CmdUpgradeAsync(rest, stdout, stderr, theme, ct),
-                "deploy" => await AwsDeployRunner.RunAsync(rest, forceDestroy: false, stdout, stderr, ct),
-                "undeploy" => await AwsDeployRunner.RunAsync(rest, forceDestroy: true, stdout, stderr, ct),
+                "deploy" => await DispatchDeployAsync(rest, forceDestroy: false, stdout, stderr, ct),
+                "undeploy" => await DispatchDeployAsync(rest, forceDestroy: true, stdout, stderr, ct),
                 _ => UnknownCommand(cmd, stderr, errTheme)
             };
 
@@ -199,12 +199,29 @@ public static class AorgCliRunner
         w.WriteLine();
         w.WriteLine(t.Bold("Deploy"));
         w.WriteLine(Cmd("deploy", "aws [spec.aorg|bundle.orgir.json] [--stack auto-org] [--region R] [--profile P] [--dry-run]"));
-        w.WriteLine("      Create or update the ECS Fargate stack and print its URL.");
-        w.WriteLine(Cmd("deploy", "aws --destroy [--stack auto-org]"));
-        w.WriteLine(Cmd("undeploy", "aws [--stack auto-org] [--region R] [--profile P]"));
-        w.WriteLine("      Delete that stack and force-delete its generated secrets.");
+        w.WriteLine("      Create or update the AWS ECS Fargate stack and print its URL.");
+        w.WriteLine(Cmd("deploy", "azure [spec.aorg|bundle.orgir.json] [-g auto-org-rg] [-l westus] [--dry-run]"));
+        w.WriteLine("      Create or update the Azure Container Apps + PostgreSQL 16 stack and print its HTTPS URLs.");
+        w.WriteLine(Cmd("undeploy", "<aws|azure> [options]"));
+        w.WriteLine("      Delete the stack or resource group created by `aorg deploy`.");
         w.WriteLine();
         w.WriteLine($"{t.Bold("Global Options:")} {t.Dim("-V, --version  |  -h, --help  |  --no-color  |  Run `aorg <command> --help` for details")}");
+    }
+
+    private static Task<int> DispatchDeployAsync(string[] rest, bool forceDestroy, TextWriter stdout, TextWriter stderr, CancellationToken ct)
+    {
+        if (rest.Length == 0 || rest[0] is "-h" or "--help")
+        {
+            stdout.WriteLine(CommandUsage[forceDestroy ? "undeploy" : "deploy"]);
+            return Task.FromResult(0);
+        }
+        if (rest[0].Equals("azure", StringComparison.OrdinalIgnoreCase))
+            return AzureDeployRunner.RunAsync(rest, forceDestroy, stdout, stderr, ct);
+        if (rest[0].Equals("aws", StringComparison.OrdinalIgnoreCase))
+            return AwsDeployRunner.RunAsync(rest, forceDestroy, stdout, stderr, ct);
+
+        stderr.WriteLine($"error: Unknown deploy target '{rest[0]}'. Expected 'aws' or 'azure'.");
+        return Task.FromResult(1);
     }
 
     private static async Task<int> CmdUpgradeAsync(string[] args, TextWriter stdout, TextWriter stderr, CliTheme t, CancellationToken ct)

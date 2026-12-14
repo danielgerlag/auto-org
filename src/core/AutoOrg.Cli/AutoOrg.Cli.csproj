@@ -23,6 +23,7 @@
 
   <ItemGroup>
     <EmbeddedResource Include="..\..\..\infra\aws\ecs\aorg-ecs.yaml" LogicalName="aorg-ecs.yaml" />
+    <EmbeddedResource Include="..\..\..\infra\azure\aca\azuredeploy.json" LogicalName="azuredeploy.json" />
   </ItemGroup>
 
   <PropertyGroup>

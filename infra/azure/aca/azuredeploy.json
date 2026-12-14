@@ -1,0 +1,518 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+  "contentVersion": "1.0.0.0",
+  "metadata": {
+    "description": "Deploy aorg-server on Azure Container Apps with Azure Database for PostgreSQL Flexible Server 16, Log Analytics, SystemAssigned Managed Identity, HTTPS ingress restricted to allowedCidr, and optional Microsoft Foundry or OpenRouter bindings."
+  },
+  "parameters": {
+    "appName": {
+      "type": "string",
+      "defaultValue": "auto-org",
+      "minLength": 3,
+      "maxLength": 24,
+      "metadata": {
+        "description": "Base name prefix for the Container App, PostgreSQL server, and Log Analytics workspace (lowercase letters, digits, hyphens)."
+      }
+    },
+    "location": {
+      "type": "string",
+      "defaultValue": "[resourceGroup().location]",
+      "metadata": {
+        "description": "Azure region for all resources."
+      }
+    },
+    "imageUri": {
+      "type": "string",
+      "defaultValue": "ghcr.io/danielgerlag/aorg-server:latest",
+      "metadata": {
+        "description": "linux/amd64 container image for aorg-server."
+      }
+    },
+    "serverMode": {
+      "type": "string",
+      "defaultValue": "appliance",
+      "allowedValues": [
+        "appliance",
+        "api"
+      ],
+      "metadata": {
+        "description": "appliance runs one org (--spec or --bundle); api runs the multi-org control plane backed by PostgreSQL."
+      }
+    },
+    "exampleOrg": {
+      "type": "string",
+      "defaultValue": "level01",
+      "allowedValues": [
+        "level01",
+        "level03",
+        "url"
+      ],
+      "metadata": {
+        "description": "level01 runs the zero-LLM expense checker; level03 runs 03-add-an-agent.aorg; url downloads orgSourceUrl."
+      }
+    },
+    "orgSourceUrl": {
+      "type": "string",
+      "defaultValue": "https://raw.githubusercontent.com/danielgerlag/auto-org/main/examples/learning-curve/01-hello-actor.aorg",
+      "metadata": {
+        "description": "HTTPS URL of a .aorg spec or sealed .orgir.json bundle (used when exampleOrg=url)."
+      }
+    },
+    "orgKind": {
+      "type": "string",
+      "defaultValue": "aorg",
+      "allowedValues": [
+        "aorg",
+        "orgir"
+      ],
+      "metadata": {
+        "description": "aorg compiles and BFS-verifies a .aorg source file on boot; orgir loads a sealed .orgir.json bundle (with AORG_PROOF_POLICY=dev)."
+      }
+    },
+    "modelProvider": {
+      "type": "string",
+      "defaultValue": "none",
+      "allowedValues": [
+        "none",
+        "foundry",
+        "openrouter"
+      ],
+      "metadata": {
+        "description": "Model provider for generated aorg.toml bindings. foundry uses Managed Identity; openrouter uses openRouterApiKey."
+      }
+    },
+    "modelId": {
+      "type": "string",
+      "defaultValue": "",
+      "metadata": {
+        "description": "Foundry deployment name (e.g. gpt-5.4-mini) or OpenRouter model slug (e.g. anthropic/claude-sonnet-4.5)."
+      }
+    },
+    "judgeModelId": {
+      "type": "string",
+      "defaultValue": "",
+      "metadata": {
+        "description": "Optional separate judge deployment/model (e.g. Decision-1.1 on Foundry or openai/gpt-4.1-nano on OpenRouter). Defaults to modelId."
+      }
+    },
+    "judgeMode": {
+      "type": "string",
+      "defaultValue": "calibrated_logprobs",
+      "allowedValues": [
+        "calibrated_logprobs",
+        "native_decisions",
+        "constrained_token"
+      ],
+      "metadata": {
+        "description": "System-1 judge mode: native_decisions for Microsoft-Decision-1.1, calibrated_logprobs, or constrained_token."
+      }
+    },
+    "foundryEndpoint": {
+      "type": "string",
+      "defaultValue": "",
+      "metadata": {
+        "description": "Microsoft Foundry resource endpoint (https://<resource>.cognitiveservices.azure.com) when modelProvider=foundry."
+      }
+    },
+    "openRouterApiKey": {
+      "type": "securestring",
+      "defaultValue": "",
+      "metadata": {
+        "description": "OpenRouter API key stored as a Container App secret when modelProvider=openrouter."
+      }
+    },
+    "allowedCidr": {
+      "type": "string",
+      "metadata": {
+        "description": "Required IPv4 CIDR allowed to reach the Container App HTTPS endpoint (e.g. 203.0.113.10/32). No 0.0.0.0/0 default."
+      }
+    },
+    "minReplicas": {
+      "type": "int",
+      "defaultValue": 1,
+      "minValue": 1,
+      "maxValue": 10,
+      "metadata": {
+        "description": "Minimum Container App replicas."
+      }
+    },
+    "maxReplicas": {
+      "type": "int",
+      "defaultValue": 3,
+      "minValue": 1,
+      "maxValue": 30,
+      "metadata": {
+        "description": "Maximum Container App replicas."
+      }
+    },
+    "postgresSkuName": {
+      "type": "string",
+      "defaultValue": "Standard_B1ms",
+      "metadata": {
+        "description": "Azure Database for PostgreSQL Flexible Server SKU."
+      }
+    },
+    "postgresAdminUser": {
+      "type": "string",
+      "defaultValue": "autoorg",
+      "metadata": {
+        "description": "PostgreSQL administrator username."
+      }
+    },
+    "postgresAdminPassword": {
+      "type": "securestring",
+      "minLength": 12,
+      "metadata": {
+        "description": "PostgreSQL administrator password (alphanumeric recommended, >= 12 characters)."
+      }
+    },
+    "adminApiKey": {
+      "type": "securestring",
+      "minLength": 16,
+      "metadata": {
+        "description": "Admin API key for /v1/state, /v1/flights, /openapi.json, /docs, and /ui login (>= 16 characters)."
+      }
+    }
+  },
+  "variables": {
+    "suffix": "[take(uniqueString(resourceGroup().id, parameters('appName')), 6)]",
+    "cleanApp": "[toLower(replace(parameters('appName'), '_', '-'))]",
+    "lawName": "[format('{0}-law-{1}', variables('cleanApp'), variables('suffix'))]",
+    "vnetName": "[format('{0}-vnet-{1}', variables('cleanApp'), variables('suffix'))]",
+    "envName": "[format('{0}-env-{1}', variables('cleanApp'), variables('suffix'))]",
+    "pgName": "[format('{0}-pg-{1}', variables('cleanApp'), variables('suffix'))]",
+    "containerAppName": "[format('{0}-{1}', variables('cleanApp'), variables('suffix'))]",
+    "pgDbName": "autoorg",
+    "effectiveOrgUrl": "[if(equals(parameters('exampleOrg'), 'level01'), 'https://raw.githubusercontent.com/danielgerlag/auto-org/main/examples/learning-curve/01-hello-actor.aorg', if(equals(parameters('exampleOrg'), 'level03'), 'https://raw.githubusercontent.com/danielgerlag/auto-org/main/examples/learning-curve/03-add-an-agent.aorg', parameters('orgSourceUrl')))]",
+    "effectiveOrgFile": "[if(equals(parameters('orgKind'), 'orgir'), '/config/org.orgir.json', '/config/org.aorg')]",
+    "effectiveJudgeModel": "[if(empty(parameters('judgeModelId')), parameters('modelId'), parameters('judgeModelId'))]",
+    "initScript": "set -eu; mkdir -p /config; if [ \"$SERVER_MODE\" = \"appliance\" ]; then wget -qO \"$ORG_FILE\" \"$ORG_URL\"; fi; cat > /config/aorg.toml <<'TOML'\n[actors]\nbackend = \"postgres\"\nconnection_string = \"${POSTGRES_CONN}\"\n\n[threads]\nbackend = \"postgres\"\nconnection_string = \"${POSTGRES_CONN}\"\n\n[server]\nadmin_api_key = \"${ADMIN_API_KEY}\"\napproval_mode = \"deferred\"\nTOML\nif [ \"$MODEL_PROVIDER\" = \"foundry\" ]; then cat >> /config/aorg.toml <<TOML\n\n[foundry]\nendpoint = \"\\${FOUNDRY_ENDPOINT}\"\n\n[models.tiers.\"fast-llm\"]\nprovider = \"foundry\"\ndeployment = \"${MODEL_ID}\"\n\n[models.tiers.\"support-llm\"]\nprovider = \"foundry\"\ndeployment = \"${MODEL_ID}\"\n\n[models.tiers.\"default-llm\"]\nprovider = \"foundry\"\ndeployment = \"${MODEL_ID}\"\n\n[judges.decision_tiers.\"fast-judge\"]\nprovider = \"foundry\"\ndeployment = \"${JUDGE_MODEL_ID}\"\nmode = \"${JUDGE_MODE}\"\nTOML\nelif [ \"$MODEL_PROVIDER\" = \"openrouter\" ]; then cat >> /config/aorg.toml <<TOML\n\n[openrouter]\napi_key = \"\\${OPENROUTER_API_KEY}\"\n\n[models.tiers.\"fast-llm\"]\nprovider = \"openrouter\"\ndeployment = \"${MODEL_ID}\"\n\n[models.tiers.\"support-llm\"]\nprovider = \"openrouter\"\ndeployment = \"${MODEL_ID}\"\n\n[models.tiers.\"default-llm\"]\nprovider = \"openrouter\"\ndeployment = \"${MODEL_ID}\"\n\n[judges.decision_tiers.\"fast-judge\"]\nprovider = \"openrouter\"\ndeployment = \"${JUDGE_MODEL_ID}\"\nmode = \"${JUDGE_MODE}\"\nTOML\nfi",
+    "baseEnv": [
+      {
+        "name": "AORG_MODE",
+        "value": "[parameters('serverMode')]"
+      },
+      {
+        "name": "AORG_BINDINGS",
+        "value": "/config/aorg.toml"
+      },
+      {
+        "name": "AORG_PORT",
+        "value": "8080"
+      },
+      {
+        "name": "AORG_UI",
+        "value": "true"
+      },
+      {
+        "name": "AORG_MOCK_TOOLS",
+        "value": "true"
+      },
+      {
+        "name": "AORG_APPROVALS",
+        "value": "deferred"
+      },
+      {
+        "name": "POSTGRES_CONN",
+        "secretRef": "postgres-conn"
+      },
+      {
+        "name": "ADMIN_API_KEY",
+        "secretRef": "admin-api-key"
+      },
+      {
+        "name": "FOUNDRY_ENDPOINT",
+        "value": "[parameters('foundryEndpoint')]"
+      }
+    ],
+    "modeEnv": "[if(equals(parameters('serverMode'), 'api'), createArray(createObject('name', 'AORG_REGISTRY_POSTGRES', 'secretRef', 'postgres-conn')), if(equals(parameters('orgKind'), 'orgir'), createArray(createObject('name', 'AORG_BUNDLE', 'value', '/config/org.orgir.json'), createObject('name', 'AORG_PROOF_POLICY', 'value', 'dev')), createArray(createObject('name', 'AORG_SPEC', 'value', '/config/org.aorg'))))]",
+    "openRouterEnv": "[if(empty(parameters('openRouterApiKey')), createArray(), createArray(createObject('name', 'OPENROUTER_API_KEY', 'secretRef', 'openrouter-api-key')))]"
+  },
+  "resources": [
+    {
+      "type": "Microsoft.OperationalInsights/workspaces",
+      "apiVersion": "2023-09-01",
+      "name": "[variables('lawName')]",
+      "location": "[parameters('location')]",
+      "properties": {
+        "sku": {
+          "name": "PerGB2018"
+        },
+        "retentionInDays": 30
+      }
+    },
+    {
+      "type": "Microsoft.DBforPostgreSQL/flexibleServers",
+      "apiVersion": "2024-08-01",
+      "name": "[variables('pgName')]",
+      "location": "[parameters('location')]",
+      "sku": {
+        "name": "[parameters('postgresSkuName')]",
+        "tier": "Burstable"
+      },
+      "properties": {
+        "version": "16",
+        "administratorLogin": "[parameters('postgresAdminUser')]",
+        "administratorLoginPassword": "[parameters('postgresAdminPassword')]",
+        "storage": {
+          "storageSizeGB": 32
+        },
+        "backup": {
+          "backupRetentionDays": 7,
+          "geoRedundantBackup": "Disabled"
+        },
+        "highAvailability": {
+          "mode": "Disabled"
+        }
+      },
+      "resources": [
+        {
+          "type": "databases",
+          "apiVersion": "2024-08-01",
+          "name": "[variables('pgDbName')]",
+          "dependsOn": [
+            "[resourceId('Microsoft.DBforPostgreSQL/flexibleServers', variables('pgName'))]"
+          ],
+          "properties": {
+            "charset": "UTF8",
+            "collation": "en_US.utf8"
+          }
+        },
+        {
+          "type": "firewallRules",
+          "apiVersion": "2024-08-01",
+          "name": "AllowAzureServices",
+          "dependsOn": [
+            "[resourceId('Microsoft.DBforPostgreSQL/flexibleServers', variables('pgName'))]"
+          ],
+          "properties": {
+            "startIpAddress": "0.0.0.0",
+            "endIpAddress": "0.0.0.0"
+          }
+        }
+      ]
+    },
+    {
+      "type": "Microsoft.Network/virtualNetworks",
+      "apiVersion": "2023-11-01",
+      "name": "[variables('vnetName')]",
+      "location": "[parameters('location')]",
+      "properties": {
+        "addressSpace": {
+          "addressPrefixes": [
+            "10.40.0.0/16"
+          ]
+        },
+        "subnets": [
+          {
+            "name": "aca-infra",
+            "properties": {
+              "addressPrefix": "10.40.0.0/23",
+              "delegations": [
+                {
+                  "name": "Microsoft.App.environments",
+                  "properties": {
+                    "serviceName": "Microsoft.App/environments"
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "type": "Microsoft.App/managedEnvironments",
+      "apiVersion": "2024-03-01",
+      "name": "[variables('envName')]",
+      "location": "[parameters('location')]",
+      "dependsOn": [
+        "[resourceId('Microsoft.OperationalInsights/workspaces', variables('lawName'))]",
+        "[resourceId('Microsoft.Network/virtualNetworks', variables('vnetName'))]"
+      ],
+      "properties": {
+        "vnetConfiguration": {
+          "infrastructureSubnetId": "[resourceId('Microsoft.Network/virtualNetworks/subnets', variables('vnetName'), 'aca-infra')]",
+          "internal": false
+        },
+        "workloadProfiles": [
+          {
+            "name": "Consumption",
+            "workloadProfileType": "Consumption"
+          }
+        ],
+        "appLogsConfiguration": {
+          "destination": "log-analytics",
+          "logAnalyticsConfiguration": {
+            "customerId": "[reference(resourceId('Microsoft.OperationalInsights/workspaces', variables('lawName'))).customerId]",
+            "sharedKey": "[listKeys(resourceId('Microsoft.OperationalInsights/workspaces', variables('lawName')), '2023-09-01').primarySharedKey]"
+          }
+        }
+      }
+    },
+    {
+      "type": "Microsoft.App/containerApps",
+      "apiVersion": "2024-03-01",
+      "name": "[variables('containerAppName')]",
+      "location": "[parameters('location')]",
+      "identity": {
+        "type": "SystemAssigned"
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.App/managedEnvironments', variables('envName'))]",
+        "[resourceId('Microsoft.DBforPostgreSQL/flexibleServers/databases', variables('pgName'), variables('pgDbName'))]",
+        "[resourceId('Microsoft.DBforPostgreSQL/flexibleServers/firewallRules', variables('pgName'), 'AllowAzureServices')]"
+      ],
+      "properties": {
+        "managedEnvironmentId": "[resourceId('Microsoft.App/managedEnvironments', variables('envName'))]",
+        "configuration": {
+          "activeRevisionsMode": "Single",
+          "ingress": {
+            "external": true,
+            "targetPort": 8080,
+            "transport": "http",
+            "allowInsecure": false,
+            "ipSecurityRestrictions": [
+              {
+                "name": "AllowedClientCidr",
+                "action": "Allow",
+                "ipAddressRange": "[parameters('allowedCidr')]"
+              }
+            ]
+          },
+          "secrets": "[concat(createArray(createObject('name', 'postgres-conn', 'value', format('Host={0};Port=5432;Database={1};Username={2};Password={3};SSL Mode=Require', reference(resourceId('Microsoft.DBforPostgreSQL/flexibleServers', variables('pgName'))).fullyQualifiedDomainName, variables('pgDbName'), parameters('postgresAdminUser'), parameters('postgresAdminPassword'))), createObject('name', 'admin-api-key', 'value', parameters('adminApiKey'))), if(empty(parameters('openRouterApiKey')), createArray(), createArray(createObject('name', 'openrouter-api-key', 'value', parameters('openRouterApiKey')))))]"
+        },
+        "template": {
+          "volumes": [
+            {
+              "name": "config",
+              "storageType": "EmptyDir"
+            }
+          ],
+          "initContainers": [
+            {
+              "name": "bootstrap-config",
+              "image": "alpine:3.21",
+              "command": [
+                "/bin/sh",
+                "-c",
+                "[variables('initScript')]"
+              ],
+              "env": [
+                {
+                  "name": "SERVER_MODE",
+                  "value": "[parameters('serverMode')]"
+                },
+                {
+                  "name": "ORG_URL",
+                  "value": "[variables('effectiveOrgUrl')]"
+                },
+                {
+                  "name": "ORG_FILE",
+                  "value": "[variables('effectiveOrgFile')]"
+                },
+                {
+                  "name": "MODEL_PROVIDER",
+                  "value": "[parameters('modelProvider')]"
+                },
+                {
+                  "name": "MODEL_ID",
+                  "value": "[parameters('modelId')]"
+                },
+                {
+                  "name": "JUDGE_MODEL_ID",
+                  "value": "[variables('effectiveJudgeModel')]"
+                },
+                {
+                  "name": "JUDGE_MODE",
+                  "value": "[parameters('judgeMode')]"
+                }
+              ],
+              "resources": {
+                "cpu": 0.25,
+                "memory": "0.5Gi"
+              },
+              "volumeMounts": [
+                {
+                  "volumeName": "config",
+                  "mountPath": "/config"
+                }
+              ]
+            }
+          ],
+          "containers": [
+            {
+              "name": "aorg-server",
+              "image": "[parameters('imageUri')]",
+              "resources": {
+                "cpu": 0.5,
+                "memory": "1Gi"
+              },
+              "env": "[concat(variables('baseEnv'), variables('modeEnv'), variables('openRouterEnv'))]",
+              "volumeMounts": [
+                {
+                  "volumeName": "config",
+                  "mountPath": "/config"
+                }
+              ],
+              "probes": [
+                {
+                  "type": "Readiness",
+                  "httpGet": {
+                    "path": "/healthz",
+                    "port": 8080
+                  },
+                  "initialDelaySeconds": 5,
+                  "periodSeconds": 5
+                },
+                {
+                  "type": "Liveness",
+                  "httpGet": {
+                    "path": "/healthz",
+                    "port": 8080
+                  },
+                  "initialDelaySeconds": 15,
+                  "periodSeconds": 15
+                }
+              ]
+            }
+          ],
+          "scale": {
+            "minReplicas": "[parameters('minReplicas')]",
+            "maxReplicas": "[parameters('maxReplicas')]"
+          }
+        }
+      }
+    }
+  ],
+  "outputs": {
+    "appUrl": {
+      "type": "string",
+      "value": "[format('https://{0}', reference(resourceId('Microsoft.App/containerApps', variables('containerAppName'))).configuration.ingress.fqdn)]"
+    },
+    "uiUrl": {
+      "type": "string",
+      "value": "[format('https://{0}/ui', reference(resourceId('Microsoft.App/containerApps', variables('containerAppName'))).configuration.ingress.fqdn)]"
+    },
+    "docsUrl": {
+      "type": "string",
+      "value": "[format('https://{0}/docs', reference(resourceId('Microsoft.App/containerApps', variables('containerAppName'))).configuration.ingress.fqdn)]"
+    },
+    "openApiUrl": {
+      "type": "string",
+      "value": "[format('https://{0}/openapi.json', reference(resourceId('Microsoft.App/containerApps', variables('containerAppName'))).configuration.ingress.fqdn)]"
+    },
+    "containerAppName": {
+      "type": "string",
+      "value": "[variables('containerAppName')]"
+    },
+    "postgresFqdn": {
+      "type": "string",
+      "value": "[reference(resourceId('Microsoft.DBforPostgreSQL/flexibleServers', variables('pgName'))).fullyQualifiedDomainName]"
+    },
+    "managedIdentityPrincipalId": {
+      "type": "string",
+      "value": "[reference(resourceId('Microsoft.App/containerApps', variables('containerAppName')), '2024-03-01', 'Full').identity.principalId]"
+    }
+  }
+}

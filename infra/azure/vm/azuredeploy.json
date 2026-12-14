@@ -1,0 +1,323 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+  "contentVersion": "1.0.0.0",
+  "metadata": {
+    "description": "Deploy aorg-server + PostgreSQL 16 via Docker Compose on a single Ubuntu 24.04 Azure VM with SystemAssigned Managed Identity and NSG restricted to allowedCidr."
+  },
+  "parameters": {
+    "vmName": {
+      "type": "string",
+      "defaultValue": "auto-org-vm",
+      "minLength": 3,
+      "maxLength": 24,
+      "metadata": {
+        "description": "VM and resource prefix."
+      }
+    },
+    "location": {
+      "type": "string",
+      "defaultValue": "[resourceGroup().location]",
+      "metadata": {
+        "description": "Azure region."
+      }
+    },
+    "vmSize": {
+      "type": "string",
+      "defaultValue": "Standard_B2s",
+      "metadata": {
+        "description": "Azure VM SKU."
+      }
+    },
+    "adminUsername": {
+      "type": "string",
+      "defaultValue": "azureuser",
+      "metadata": {
+        "description": "Linux admin username."
+      }
+    },
+    "sshPublicKey": {
+      "type": "string",
+      "metadata": {
+        "description": "SSH public key for the VM admin user."
+      }
+    },
+    "imageUri": {
+      "type": "string",
+      "defaultValue": "ghcr.io/danielgerlag/aorg-server:latest",
+      "metadata": {
+        "description": "linux/amd64 container image for aorg-server."
+      }
+    },
+    "exampleOrg": {
+      "type": "string",
+      "defaultValue": "level01",
+      "allowedValues": [
+        "level01",
+        "level03",
+        "url"
+      ],
+      "metadata": {
+        "description": "level01 runs the zero-LLM expense checker; level03 runs 03-add-an-agent.aorg; url downloads orgSourceUrl."
+      }
+    },
+    "orgSourceUrl": {
+      "type": "string",
+      "defaultValue": "https://raw.githubusercontent.com/danielgerlag/auto-org/main/examples/learning-curve/01-hello-actor.aorg",
+      "metadata": {
+        "description": "HTTPS URL of a .aorg spec or .orgir.json bundle (used when exampleOrg=url)."
+      }
+    },
+    "orgKind": {
+      "type": "string",
+      "defaultValue": "aorg",
+      "allowedValues": [
+        "aorg",
+        "orgir"
+      ],
+      "metadata": {
+        "description": "aorg or orgir."
+      }
+    },
+    "modelProvider": {
+      "type": "string",
+      "defaultValue": "none",
+      "allowedValues": [
+        "none",
+        "foundry",
+        "openrouter"
+      ],
+      "metadata": {
+        "description": "Model provider (none, foundry via Managed Identity, or openrouter)."
+      }
+    },
+    "modelId": {
+      "type": "string",
+      "defaultValue": "",
+      "metadata": {
+        "description": "Foundry deployment name or OpenRouter model slug."
+      }
+    },
+    "foundryEndpoint": {
+      "type": "string",
+      "defaultValue": "",
+      "metadata": {
+        "description": "Microsoft Foundry endpoint when modelProvider=foundry."
+      }
+    },
+    "openRouterApiKey": {
+      "type": "securestring",
+      "defaultValue": "",
+      "metadata": {
+        "description": "OpenRouter API key when modelProvider=openrouter."
+      }
+    },
+    "allowedCidr": {
+      "type": "string",
+      "metadata": {
+        "description": "Required IPv4 CIDR allowed to reach port 8080 and SSH port 22. No 0.0.0.0/0 default."
+      }
+    },
+    "adminApiKey": {
+      "type": "securestring",
+      "minLength": 16,
+      "metadata": {
+        "description": "Admin API key for /v1/state, /openapi.json, /docs, and /ui login."
+      }
+    }
+  },
+  "variables": {
+    "suffix": "[take(uniqueString(resourceGroup().id, parameters('vmName')), 6)]",
+    "cleanName": "[toLower(replace(parameters('vmName'), '_', '-'))]",
+    "dnsLabel": "[format('{0}-{1}', variables('cleanName'), variables('suffix'))]",
+    "pipName": "[format('{0}-pip', variables('cleanName'))]",
+    "vnetName": "[format('{0}-vnet', variables('cleanName'))]",
+    "nsgName": "[format('{0}-nsg', variables('cleanName'))]",
+    "nicName": "[format('{0}-nic', variables('cleanName'))]",
+    "effectiveOrgUrl": "[if(equals(parameters('exampleOrg'), 'level01'), 'https://raw.githubusercontent.com/danielgerlag/auto-org/main/examples/learning-curve/01-hello-actor.aorg', if(equals(parameters('exampleOrg'), 'level03'), 'https://raw.githubusercontent.com/danielgerlag/auto-org/main/examples/learning-curve/03-add-an-agent.aorg', parameters('orgSourceUrl')))]",
+    "orgFileName": "[if(equals(parameters('orgKind'), 'orgir'), 'org.orgir.json', 'org.aorg')]",
+    "orgEnvLine": "[if(equals(parameters('orgKind'), 'orgir'), 'AORG_BUNDLE=/config/org.orgir.json\nAORG_PROOF_POLICY=dev', 'AORG_SPEC=/config/org.aorg')]",
+    "cloudInit": "[concat('#!/bin/bash\nset -euo pipefail\napt-get update -y && apt-get install -y docker.io docker-compose-v2 curl openssl\nsystemctl enable --now docker\nmkdir -p /opt/aorg/config\ncurl -fsSL \"', variables('effectiveOrgUrl'), '\" -o /opt/aorg/config/', variables('orgFileName'), '\nPG_PASS=$(openssl rand -hex 16)\nif [ ! -f /opt/aorg/.env ]; then\n  ( umask 077\n  cat > /opt/aorg/.env <<ENVEOF\nPOSTGRES_PASSWORD=${PG_PASS}\nPOSTGRES_CONN=Host=postgres;Port=5432;Database=autoorg;Username=autoorg;Password=${PG_PASS}\nADMIN_API_KEY=', parameters('adminApiKey'), '\nFOUNDRY_ENDPOINT=', parameters('foundryEndpoint'), '\nOPENROUTER_API_KEY=', parameters('openRouterApiKey'), '\n', variables('orgEnvLine'), '\nENVEOF\n  )\nfi\ncat > /opt/aorg/config/aorg.toml <<''TOMLEOF''\n[actors]\nbackend = \"postgres\"\nconnection_string = \"${POSTGRES_CONN}\"\n[threads]\nbackend = \"postgres\"\nconnection_string = \"${POSTGRES_CONN}\"\n[server]\nadmin_api_key = \"${ADMIN_API_KEY}\"\napproval_mode = \"deferred\"\nTOMLEOF\nif [ \"', parameters('modelProvider'), '\" = \"foundry\" ]; then\n  cat >> /opt/aorg/config/aorg.toml <<''FEOF''\n[foundry]\nendpoint = \"${FOUNDRY_ENDPOINT}\"\n[models.tiers.\"fast-llm\"]\nprovider = \"foundry\"\ndeployment = \"', parameters('modelId'), '\"\n[models.tiers.\"support-llm\"]\nprovider = \"foundry\"\ndeployment = \"', parameters('modelId'), '\"\n[judges.decision_tiers.\"fast-judge\"]\nprovider = \"foundry\"\ndeployment = \"', parameters('modelId'), '\"\nFEOF\nelif [ \"', parameters('modelProvider'), '\" = \"openrouter\" ]; then\n  cat >> /opt/aorg/config/aorg.toml <<''OEOF''\n[openrouter]\napi_key = \"${OPENROUTER_API_KEY}\"\n[models.tiers.\"fast-llm\"]\nprovider = \"openrouter\"\ndeployment = \"', parameters('modelId'), '\"\n[models.tiers.\"support-llm\"]\nprovider = \"openrouter\"\ndeployment = \"', parameters('modelId'), '\"\n[judges.decision_tiers.\"fast-judge\"]\nprovider = \"openrouter\"\ndeployment = \"', parameters('modelId'), '\"\nOEOF\nfi\nchmod 644 /opt/aorg/config/*\ncat > /opt/aorg/docker-compose.yml <<''CMPEOF''\nservices:\n  postgres:\n    image: postgres:16-alpine\n    restart: unless-stopped\n    environment:\n      POSTGRES_USER: autoorg\n      POSTGRES_DB: autoorg\n      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}\n    volumes:\n      - pgdata:/var/lib/postgresql/data\n    healthcheck:\n      test: [\"CMD-SHELL\", \"pg_isready -U autoorg\"]\n      interval: 5s\n      retries: 10\n  aorg-server:\n    image: ', parameters('imageUri'), '\n    restart: unless-stopped\n    depends_on:\n      postgres:\n        condition: service_healthy\n    ports:\n      - \"8080:8080\"\n    env_file:\n      - /opt/aorg/.env\n    environment:\n      AORG_BINDINGS: /config/aorg.toml\n      AORG_UI: \"true\"\n      AORG_MOCK_TOOLS: \"true\"\n      AORG_PORT: \"8080\"\n    volumes:\n      - /opt/aorg/config:/config:ro\nvolumes:\n  pgdata:\nCMPEOF\ncd /opt/aorg && docker compose up -d\n')]"
+  },
+  "resources": [
+    {
+      "type": "Microsoft.Network/publicIPAddresses",
+      "apiVersion": "2023-11-01",
+      "name": "[variables('pipName')]",
+      "location": "[parameters('location')]",
+      "sku": {
+        "name": "Standard"
+      },
+      "properties": {
+        "publicIPAllocationMethod": "Static",
+        "dnsSettings": {
+          "domainNameLabel": "[variables('dnsLabel')]"
+        }
+      }
+    },
+    {
+      "type": "Microsoft.Network/networkSecurityGroups",
+      "apiVersion": "2023-11-01",
+      "name": "[variables('nsgName')]",
+      "location": "[parameters('location')]",
+      "properties": {
+        "securityRules": [
+          {
+            "name": "AllowAorgServer",
+            "properties": {
+              "priority": 100,
+              "direction": "Inbound",
+              "access": "Allow",
+              "protocol": "Tcp",
+              "sourcePortRange": "*",
+              "destinationPortRange": "8080",
+              "sourceAddressPrefix": "[parameters('allowedCidr')]",
+              "destinationAddressPrefix": "*"
+            }
+          },
+          {
+            "name": "AllowSsh",
+            "properties": {
+              "priority": 110,
+              "direction": "Inbound",
+              "access": "Allow",
+              "protocol": "Tcp",
+              "sourcePortRange": "*",
+              "destinationPortRange": "22",
+              "sourceAddressPrefix": "[parameters('allowedCidr')]",
+              "destinationAddressPrefix": "*"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "type": "Microsoft.Network/virtualNetworks",
+      "apiVersion": "2023-11-01",
+      "name": "[variables('vnetName')]",
+      "location": "[parameters('location')]",
+      "dependsOn": [
+        "[resourceId('Microsoft.Network/networkSecurityGroups', variables('nsgName'))]"
+      ],
+      "properties": {
+        "addressSpace": {
+          "addressPrefixes": [
+            "10.42.0.0/16"
+          ]
+        },
+        "subnets": [
+          {
+            "name": "default",
+            "properties": {
+              "addressPrefix": "10.42.1.0/24",
+              "networkSecurityGroup": {
+                "id": "[resourceId('Microsoft.Network/networkSecurityGroups', variables('nsgName'))]"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "type": "Microsoft.Network/networkInterfaces",
+      "apiVersion": "2023-11-01",
+      "name": "[variables('nicName')]",
+      "location": "[parameters('location')]",
+      "dependsOn": [
+        "[resourceId('Microsoft.Network/publicIPAddresses', variables('pipName'))]",
+        "[resourceId('Microsoft.Network/virtualNetworks', variables('vnetName'))]"
+      ],
+      "properties": {
+        "ipConfigurations": [
+          {
+            "name": "ipconfig1",
+            "properties": {
+              "privateIPAllocationMethod": "Dynamic",
+              "publicIPAddress": {
+                "id": "[resourceId('Microsoft.Network/publicIPAddresses', variables('pipName'))]"
+              },
+              "subnet": {
+                "id": "[resourceId('Microsoft.Network/virtualNetworks/subnets', variables('vnetName'), 'default')]"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "type": "Microsoft.Compute/virtualMachines",
+      "apiVersion": "2024-03-01",
+      "name": "[parameters('vmName')]",
+      "location": "[parameters('location')]",
+      "identity": {
+        "type": "SystemAssigned"
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.Network/networkInterfaces', variables('nicName'))]"
+      ],
+      "properties": {
+        "hardwareProfile": {
+          "vmSize": "[parameters('vmSize')]"
+        },
+        "osProfile": {
+          "computerName": "[parameters('vmName')]",
+          "adminUsername": "[parameters('adminUsername')]",
+          "customData": "[base64(variables('cloudInit'))]",
+          "linuxConfiguration": {
+            "disablePasswordAuthentication": true,
+            "ssh": {
+              "publicKeys": [
+                {
+                  "path": "[format('/home/{0}/.ssh/authorized_keys', parameters('adminUsername'))]",
+                  "keyData": "[parameters('sshPublicKey')]"
+                }
+              ]
+            }
+          }
+        },
+        "storageProfile": {
+          "imageReference": {
+            "publisher": "Canonical",
+            "offer": "ubuntu-24_04-lts",
+            "sku": "server",
+            "version": "latest"
+          },
+          "osDisk": {
+            "createOption": "FromImage",
+            "managedDisk": {
+              "storageAccountType": "Standard_LRS"
+            }
+          }
+        },
+        "networkProfile": {
+          "networkInterfaces": [
+            {
+              "id": "[resourceId('Microsoft.Network/networkInterfaces', variables('nicName'))]"
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "outputs": {
+    "appUrl": {
+      "type": "string",
+      "value": "[format('http://{0}:8080', reference(resourceId('Microsoft.Network/publicIPAddresses', variables('pipName'))).dnsSettings.fqdn)]"
+    },
+    "uiUrl": {
+      "type": "string",
+      "value": "[format('http://{0}:8080/ui', reference(resourceId('Microsoft.Network/publicIPAddresses', variables('pipName'))).dnsSettings.fqdn)]"
+    },
+    "docsUrl": {
+      "type": "string",
+      "value": "[format('http://{0}:8080/docs', reference(resourceId('Microsoft.Network/publicIPAddresses', variables('pipName'))).dnsSettings.fqdn)]"
+    },
+    "vmName": {
+      "type": "string",
+      "value": "[parameters('vmName')]"
+    },
+    "managedIdentityPrincipalId": {
+      "type": "string",
+      "value": "[reference(resourceId('Microsoft.Compute/virtualMachines', parameters('vmName')), '2024-03-01', 'Full').identity.principalId]"
+    }
+  }
+}

@@ -1,13 +1,91 @@
 ---
 title: Deploying to Azure
-description: Reference architecture, Managed Identity setup, Azure memory plane bindings, Container Apps / Orleans hosting, and CI verification gates for running auto-org on Azure.
+description: One-click Deploy to Azure templates, aorg deploy azure CLI, hosting aorg-server on Azure Container Apps / VM / AKS, Managed Identity to Microsoft Foundry, and custom MAF/LangGraph hosting.
 ---
 
 # Deploying `auto-org` to Azure
 
 Because `auto-org` separates verified law (`.aorg` compiled to `OrgBundle`), environment bindings (`bindings/aorg.prod.toml`), and leaf adapters, moving from local dev (`az login` and local disk files) to production Azure requires zero changes to your `.aorg` spec.
 
-The same split is what you change on AWS. See [Deploying to AWS](./deploy-aws.md) for the ECS Fargate and single-EC2 paths checked in `us-west-2`.
+Reference ARM templates and scripts for hosting the turnkey **`aorg-server`** binary (`ghcr.io/danielgerlag/aorg-server:latest`) live under `infra/azure/aca/` (Azure Container Apps + Azure Database for PostgreSQL Flexible Server 16 + Log Analytics + Managed Identity) and `infra/azure/vm/` (one Ubuntu 24.04 VM + Docker Compose). The AWS equivalents live in [Deploying to AWS](./deploy-aws.md).
+
+## Deploy to Azure
+
+Both ARM templates deploy directly from the Azure Portal with no local Docker build required. They pull the public `ghcr.io/danielgerlag/aorg-server:latest` image published by `.github/workflows/publish-aorg-server-image.yml`.
+
+**Azure Container Apps + PostgreSQL 16 + Managed Identity**
+
+[![Deploy to Azure](https://aka.ms/deploytoazurebutton)](https://portal.azure.com/#create/Microsoft.Template/uri/https%3A%2F%2Fraw.githubusercontent.com%2Fdanielgerlag%2Fauto-org%2Fmain%2Finfra%2Fazure%2Faca%2Fazuredeploy.json)
+
+**Single Ubuntu VM + Docker Compose**
+
+[![Deploy to Azure](https://aka.ms/deploytoazurebutton)](https://portal.azure.com/#create/Microsoft.Template/uri/https%3A%2F%2Fraw.githubusercontent.com%2Fdanielgerlag%2Fauto-org%2Fmain%2Finfra%2Fazure%2Fvm%2Fazuredeploy.json)
+
+| Parameter | Default | What it does |
+| :--- | :--- | :--- |
+| `imageUri` | `ghcr.io/danielgerlag/aorg-server:latest` | `linux/amd64` server image from `src/maf/AutoOrg.Server/Dockerfile`. |
+| `serverMode` | `appliance` | ACA only. `appliance` hosts one `.aorg`/`.orgir.json` org; `api` runs the multi-org control plane backed by PostgreSQL (`AORG_REGISTRY_POSTGRES`). |
+| `exampleOrg` | `level01` | `level01` runs the zero-LLM expense checker; `level03` runs `03-add-an-agent.aorg`; `url` downloads `orgSourceUrl`. |
+| `orgSourceUrl` | Level 01 expense checker | HTTPS URL (including SAS URLs uploaded by `aorg deploy azure`) of a `.aorg` file or sealed `.orgir.json` bundle. |
+| `orgKind` | `aorg` | `orgir` loads a sealed bundle with `AORG_PROOF_POLICY=dev`. |
+| `modelProvider` | `none` | `foundry` writes `[foundry]` bindings using the Container App / VM SystemAssigned Managed Identity; `openrouter` writes `[openrouter]` and stores `openRouterApiKey` as a Container App secret. |
+| `modelId` / `judgeModelId` | empty | Foundry deployment names (e.g. `gpt-5.4-mini` + `Decision-1.1` with `judgeMode = "native_decisions"`) or OpenRouter slugs (e.g. `anthropic/claude-sonnet-4.5` + `openai/gpt-4.1-nano`). |
+| `allowedCidr` | required | IPv4 CIDR allowed to reach ACA HTTPS ingress or VM port `8080`. There is no `0.0.0.0/0` default because `adminApiKey` does not authenticate `POST /v1/ingress`. |
+| `adminApiKey` | required (`>= 16` chars) | Stored as an ACA secret (`admin-api-key`) for `/v1/state`, `/v1/flights`, `/openapi.json`, `/docs`, and `/ui` browser login. |
+| `postgresAdminPassword` | required (`>= 12` chars) | ACA only. Stored inside the `postgres-conn` ACA secret (`SSL Mode=Require`). |
+
+- **Native HTTPS & interactive UI/docs.** Azure Container Apps terminates TLS automatically (`allowInsecure: false`), deploys into a VNet-injected `/23` delegated subnet (`10.40.0.0/23`, compliant with enterprise `ACA-VNetInjection-V1` policies), and exposes `uiUrl` (`https://<fqdn>/ui`, `/ui/login` `HttpOnly` cookie session), `docsUrl` (`https://<fqdn>/docs`), and `openApiUrl` (`https://<fqdn>/openapi.json`).
+- **Zero-build init container.** On ACA, an `alpine:3.21` init container downloads the org into an `EmptyDir` volume and writes `/config/aorg.toml`, then `aorg-server` boots with `GET /healthz` readiness and liveness probes.
+- **Managed Identity RBAC for Microsoft Foundry.** Both templates enable a SystemAssigned Managed Identity and output `managedIdentityPrincipalId`. Grant that principal `Cognitive Services User` on your Foundry resource (or pass `--foundry-resource-id` to `aorg deploy azure` to automate it). Note: Managed Identity tokens work out of the box against `/openai/v1/*` deployments (`gpt-5.4-mini`, `gpt-4.1-nano` `calibrated_logprobs`); `/providers/microsoft/v1/systemone` (`Microsoft-Decision-1.1`) may require API-key or user-delegated auth depending on Foundry tenant policy.
+- **Maintainers.** Make the GHCR package `ghcr.io/danielgerlag/aorg-server` public (or pass `--image <your-acr>.azurecr.io/aorg-server:<tag>`) so Deploy to Azure buttons can pull `imageUri` without registry credentials.
+
+## Deploy with the CLI (`aorg deploy azure`)
+
+`aorg deploy azure` deploys the embedded `infra/azure/aca/azuredeploy.json` template using `Azure.Identity.DefaultAzureCredential` (`az login`, Managed Identity, or service principal env vars) over ARM REST — no local Docker build and no `az` CLI shell-out required.
+
+```bash
+# Preview resource changes with ARM What-If (no mutations, secrets printed as ***)
+aorg deploy azure --location westus --dry-run
+
+# Deploy a local .aorg spec (verifies, seals to .orgir.json, uploads to Storage, deploys ACA + Postgres 16)
+aorg deploy azure examples/learning-curve/01-hello-actor.aorg --location westus
+
+# Deploy with Microsoft Foundry (Managed Identity + automatic RBAC assignment) and Decision-1.1
+aorg deploy azure examples/SimpleSupportDesk/desk.aorg \
+  --location westus \
+  --model-provider foundry \
+  --foundry-endpoint "$FOUNDRY_ENDPOINT" \
+  --foundry-resource-id "/subscriptions/<sub>/resourceGroups/<rg>/providers/Microsoft.CognitiveServices/accounts/<name>" \
+  --model-id gpt-5.4-mini \
+  --judge-model-id Decision-1.1 \
+  --judge-mode native_decisions
+
+# Deploy the multi-org control plane (--mode api) backed by Azure PostgreSQL 16
+aorg deploy azure --mode api --location westus --resource-group auto-org-cp-rg
+
+# Tear down the resource group
+aorg undeploy azure --resource-group auto-org-rg
+```
+
+- **Local specs & bundles.** Passing a `.aorg` file runs `aorg build` locally, uploads a content-addressed `org-<sha256>.orgir.json` blob into a private `orgs` container in Azure Storage (no public container access), and passes a read-only SAS URL to the ACA init container.
+- **IP restriction.** When `--allowed-cidr` is omitted, the CLI detects this machine's public IPv4 `/32`. Behind a VPN, proxy, or rotating NAT, pass `--allowed-cidr` explicitly.
+- **Secrets.** `--admin-api-key`, `--postgres-password`, and `--openrouter-api-key` are always printed as `***`. When omitted, strong alphanumeric values are generated automatically.
+- **Shell scripts.** Prefer `az` CLI directly? Run `infra/azure/aca/deploy.sh` / `teardown.sh` (Container Apps) or `infra/azure/vm/deploy.sh` / `teardown.sh` (Ubuntu VM).
+
+---
+
+## Hosting `aorg-server` on Azure (Appliance, Control Plane, and AKS)
+
+`aorg-server` (`ghcr.io/danielgerlag/aorg-server:latest`) is the recommended way to run `.aorg` organizations on Azure without writing custom host boilerplate:
+
+| Topology | Azure host | Backing services | When to use |
+| :--- | :--- | :--- | :--- |
+| **Single-org Appliance** (`--mode appliance`) | Azure Container Apps (`infra/azure/aca`) | Azure Database for PostgreSQL 16 + Managed Identity to Foundry | Fastest production path for one verified org with native HTTPS, `/ui`, `/docs`, and deferred approvals |
+| **Multi-org Control Plane** (`--mode api`) | Azure Container Apps (`--mode api`) or AKS | PostgreSQL 16 (`AORG_REGISTRY_POSTGRES`, `LISTEN/NOTIFY` convergence) | Host and hot-upgrade multiple tenant orgs dynamically over `/v1/orgs/*` |
+| **Clustered Rendezvous / Microsoft Orleans** | AKS (`--cluster rendezvous` or `--cluster orleans`) | Postgres 16 (Rendezvous) or Azure Table Storage (`ORLEANS_TABLE_URI` + Managed Identity) | High-throughput actor sharding, split public (`:8080`) / admin (`:8081`) ports, and Kubernetes `NetworkPolicy` |
+| **Single-VM Quick Start** | Azure VM (`infra/azure/vm`) | Local Docker Compose Postgres 16 | Low-cost dev/sandbox evaluation |
+
+See [No-Code Server (`aorg-server`)](./server.md) for the full HTTP API, OpenAPI 3.1.0 (`/openapi.json`, `/docs`), declarative HTTP/MCP/CLI/WASM bindings, and AKS `NetworkPolicy` manifests.
 
 ---
 

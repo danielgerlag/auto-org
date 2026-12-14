@@ -194,6 +194,22 @@ The CloudFormation console can create the ECS stack (Fargate, an ALB, and RDS Po
 aorg deploy aws --region us-west-2 --dry-run
 ```
 
+## Deploy on Azure
+
+Deploy `aorg-server` directly from the Azure Portal (Container Apps + PostgreSQL 16 + Managed Identity, or a single Ubuntu VM + Docker Compose) or via `aorg deploy azure`. Full parameters and `aorg-server` Azure options are in [Deploying to Azure](./docs/deploy-azure.md).
+
+**Azure Container Apps + PostgreSQL 16 + Managed Identity**
+
+[![Deploy to Azure](https://aka.ms/deploytoazurebutton)](https://portal.azure.com/#create/Microsoft.Template/uri/https%3A%2F%2Fraw.githubusercontent.com%2Fdanielgerlag%2Fauto-org%2Fmain%2Finfra%2Fazure%2Faca%2Fazuredeploy.json)
+
+**Ubuntu VM + Docker Compose quick start**
+
+[![Deploy to Azure](https://aka.ms/deploytoazurebutton)](https://portal.azure.com/#create/Microsoft.Template/uri/https%3A%2F%2Fraw.githubusercontent.com%2Fdanielgerlag%2Fauto-org%2Fmain%2Finfra%2Fazure%2Fvm%2Fazuredeploy.json)
+
+```bash
+aorg deploy azure --location westus --dry-run
+```
+
 ## Documentation and development
 
 - **Docs site:** [danielgerlag.github.io/auto-org](https://danielgerlag.github.io/auto-org/) (local preview: `cd docs && npm install && npm run docs:dev`)
