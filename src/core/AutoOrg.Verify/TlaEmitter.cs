@@ -44,6 +44,23 @@ public static class TlaEmitter
     private static string RemoveOneCopy(string bag, string msg) => $"({bag} (-) SetToBag({{{msg}}}))";
 
     /// <summary>
+    /// The instance key an agent escalation marks, as the BFS checker and the runtime replay attribute it: the first
+    /// payload field of the agent's inbound message (its correlation id), not the mailbox routing key of that message.
+    /// </summary>
+    private static string AgentEscalationKeyExpr(IEnumerable<MsgDecl> msgs)
+    {
+        var arms = msgs.Where(m => m.Fields.Count > 0).Select(m =>
+        {
+            var first = m.Fields[0];
+            var access = $"_ao_msg.payload.{SafeId(first.Name)}";
+            // Escalated keys are strings; the checker uses the value's string form for non-string fields.
+            var key = first.TypeName is "Int" or "Float" or "Bool" ? $"ToString({access})" : access;
+            return $"_ao_msg.type = {Quote(m.Name)} -> {key}";
+        }).ToList();
+        return arms.Count == 0 ? Quote("global") : $"(CASE {string.Join(" [] ", arms)} [] OTHER -> {Quote("global")})";
+    }
+
+    /// <summary>
     /// The instance an actor message addresses, by the runtime rule (<see cref="OrgStepKernel.ResolveEntityKey"/>):
     /// the payload's <c>keyed_by</c> field, else <see cref="OrgStepKernel.SingletonKey"/>.
     /// </summary>
@@ -577,6 +594,7 @@ public static class TlaEmitter
         }
         string budgetOkExpr = budgetGuards.Count > 0 ? string.Join(" /\\ ", budgetGuards) : "TRUE";
         string consumedAgentMsg = RemoveOneCopy("mailboxes", "_ao_msg");
+        string agentEscKey = AgentEscalationKeyExpr(msgByName.Values);
 
         foreach (var ag in spec.Agents)
         {
@@ -588,7 +606,7 @@ public static class TlaEmitter
             sb.AppendLine($"    /\\ _ao_msg.dst = {Quote(ag.Name)}");
             // Disjunct 1: MaxAgentSteps reached -> escalate!
             sb.AppendLine("    /\\ (\\/ (/\\ agentSteps >= MaxAgentSteps");
-            sb.AppendLine("            /\\ escalated' = escalated \\cup {_ao_msg.key}");
+            sb.AppendLine($"            /\\ escalated' = escalated \\cup {{{agentEscKey}}}");
             sb.AppendLine($"            /\\ mailboxes' = {consumedAgentMsg}");
             sb.AppendLine($"            {FormatUnchanged("escalated", "mailboxes")})");
 
@@ -599,7 +617,7 @@ public static class TlaEmitter
                 sb.AppendLine($"            /\\ mailboxes' = {consumedAgentMsg}");
                 if (anyBudgetEscalates)
                 {
-                    sb.AppendLine("            /\\ escalated' = escalated \\cup {_ao_msg.key}");
+                    sb.AppendLine($"            /\\ escalated' = escalated \\cup {{{agentEscKey}}}");
                     sb.AppendLine($"            {FormatUnchanged("escalated", "mailboxes")})");
                 }
                 else
@@ -610,7 +628,7 @@ public static class TlaEmitter
 
             // Disjunct 3: Normal demonic agent step within step & budget caps
             sb.AppendLine($"        \\/ (/\\ agentSteps < MaxAgentSteps{(budgetGuards.Count > 0 ? $" /\\ {budgetOkExpr}" : "")}");
-            sb.AppendLine("            /\\ (\\/ (/\\ escalated' = escalated \\cup {_ao_msg.key}");
+            sb.AppendLine($"            /\\ (\\/ (/\\ escalated' = escalated \\cup {{{agentEscKey}}}");
             sb.AppendLine($"                    /\\ mailboxes' = {consumedAgentMsg}");
             sb.AppendLine($"                    {FormatUnchanged("escalated", "mailboxes")})");
 
@@ -939,7 +957,24 @@ public static class TlaEmitter
                     origStVar, stVar, mbVar, apVar, esVar, suVar, pathToolCents, stateFields, localAliases, roleNames, enumValues,
                     msgByName, actorByName, judgeByName, toolByName, externByName, decisionByName, decisionTunables,
                     idValues, hashValues, allVars, allowYield, resumeSpecs, ref counter, indent + "  ");
-                return $"{indent}(({RenderExpr(req.Condition, ctx)}) /\\\n{rest})";
+                // A failed `require` ends the turn as GuardBlocked: the message (or tick / suspended turn) is consumed and
+                // nothing else changes except the pre-commit tool spend so far, exactly like the kernel and BFS checker.
+                var cond = RenderExpr(req.Condition, ctx);
+                var blockedMod = new List<string> { "mailboxes" };
+                var blocked = new StringBuilder();
+                blocked.Append($"{indent}   /\\ mailboxes' = _ao_mb0");
+                if (suVar is not null)
+                {
+                    blocked.Append($"\n{indent}   /\\ suspended' = _ao_su0");
+                    blockedMod.Add("suspended");
+                }
+                if (pathToolCents > 0)
+                {
+                    blocked.Append($"\n{indent}   /\\ correlationCostCents' = correlationCostCents + {pathToolCents}");
+                    blockedMod.Add("correlationCostCents");
+                }
+                blocked.Append($"\n{indent}   {BuildUnchanged(blockedMod.ToArray())}");
+                return $"{indent}(\\/ (({cond}) /\\\n{rest})\n{indent} \\/ (~({cond}) /\\\n{blocked}))";
             }
 
             case StashUntilStmt su:

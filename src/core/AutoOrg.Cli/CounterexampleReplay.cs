@@ -64,8 +64,8 @@ public sealed record CounterexampleReplayResult(
 /// Replays a model-checker counterexample against the real <see cref="OrgFabricEngine"/>. Agents, tools, judges,
 /// externs and human roles are scripted from the trace's <see cref="TraceEvent"/>s: agents run through the runtime's
 /// harness and call their real <c>emit_*</c> capability tools, actor pre-commit effects return the recorded values,
-/// and approvals follow the recorded decisions. World inputs and ticks are submitted in trace order; the runtime picks
-/// its own delivery order inside each cascade. The verdict says whether the violated property also fails on the runtime.
+/// and approvals follow the recorded decisions. World inputs are submitted at the step that delivers them and ticks in
+/// trace order; the runtime picks its own delivery order inside each cascade. The verdict says whether the violated property also fails on the runtime.
 /// </summary>
 public static class CounterexampleReplayer
 {
@@ -169,10 +169,8 @@ internal sealed partial class ReplaySession
             if (sig.Type == "actor_state") CheckSafety();
         };
 
-        foreach (var input in _inputs)
-        {
-            if (!input.Done) await InjectAsync(input).ConfigureAwait(false);
-        }
+        while (NextInput() is { } input)
+            await InjectAsync(input).ConfigureAwait(false);
         CheckSafety();
 
         MatchAgentEscalations();
@@ -182,6 +180,10 @@ internal sealed partial class ReplaySession
     private sealed class Injection(int index, TraceEvent ev)
     {
         public int Index { get; } = index;
+        /// <summary>Trace position the input is submitted at: a world input waits for the step that delivers it.</summary>
+        public int At { get; set; } = index;
+        /// <summary>For a deferred approval: the parked gate to resolve with <c>ApprovalGranted</c> at <see cref="At"/>.</summary>
+        public HumanApprovalRequest? Approval { get; init; }
         public TraceEvent Event { get; } = ev;
         public bool Done { get; set; }
     }
@@ -194,7 +196,7 @@ internal sealed partial class ReplaySession
         public string Key { get; } = key;
         public TraceMessage Message { get; } = message;
         public List<EffectResult> Effects { get; } = [];
-        /// <summary>Trace inputs the checker interleaved while this reentrant turn was suspended, keyed by the effect it waited on.</summary>
+        /// <summary>Trace inputs the checker delivered before this reentrant turn resumed, keyed by the effect it waited on.</summary>
         public Dictionary<int, List<Injection>> InterleavedBefore { get; } = [];
         public List<(int EffectIndex, int SuspendedAt, int ResumedAt)> ResumePoints { get; } = [];
         public TurnOutcome Expected { get; set; } = expected;
@@ -270,6 +272,8 @@ internal sealed partial class ReplaySession
             }
         }
 
+        DeferWorldInputsToTheirDelivery();
+
         foreach (var turn in _turns)
         {
             if (turn.ResumePoints.Count == 0) continue;
@@ -282,12 +286,52 @@ internal sealed partial class ReplaySession
                 Divergence(turn.TraceIndex + 1, $"{turn.Label} suspends in the counterexample but is not reentrant in this spec; inputs the checker interleaved are submitted afterwards");
                 continue;
             }
-            foreach (var (effectIndex, suspendedAt, resumedAt) in turn.ResumePoints)
+            foreach (var (effectIndex, _, resumedAt) in turn.ResumePoints)
             {
-                var between = _inputs.Where(inp => inp.Index > suspendedAt && inp.Index < resumedAt).ToList();
+                // Everything the checker delivered before the resume and the runtime hasn't received by the time the turn
+                // waits (inputs whose cascade ran ahead of the checker's order are skipped as already done).
+                var between = _inputs.Where(inp => inp.At < resumedAt).ToList();
                 if (between.Count > 0) turn.InterleavedBefore[effectIndex] = between;
             }
         }
+    }
+
+    /// <summary>
+    /// The checker can leave a world input pending while later steps run; the runtime delivers an input as soon as it
+    /// is submitted. Submitting each input at the step that delivers it (an actor turn, drop or agent activation on that
+    /// message) reproduces the checker's order. Inputs the trace never delivers stay at their own step.
+    /// </summary>
+    private void DeferWorldInputsToTheirDelivery()
+    {
+        var claimed = new HashSet<int>();
+        foreach (var input in _inputs)
+        {
+            if (input.Event is not WorldInputEvent w) continue;
+            for (int j = input.Index + 1; j < _scenario.Steps.Count; j++)
+            {
+                if (claimed.Contains(j)) continue;
+                bool delivers = _scenario.Steps[j].Event switch
+                {
+                    ActorTurnEvent t => t.Actor == w.Message.Target && SameMessage(t.Message, w.Message),
+                    AgentEmitEvent e => e.Turn == 0 && e.Agent == w.Message.Target && SameMessage(e.Inbound, w.Message),
+                    AgentEscalateEvent x => x.Turn == 0 && x.Agent == w.Message.Target && SameMessage(x.Inbound, w.Message),
+                    _ => false
+                };
+                if (!delivers) continue;
+                claimed.Add(j);
+                input.At = j;
+                break;
+            }
+        }
+        var ordered = _inputs.OrderBy(i => i.At).ThenBy(i => i.Index).ToList();
+        _inputs.Clear();
+        _inputs.AddRange(ordered);
+    }
+
+    private Injection? NextInput()
+    {
+        lock (_gate)
+            return _inputs.Where(i => !i.Done).OrderBy(i => i.At).ThenBy(i => i.Index).FirstOrDefault();
     }
 
     private ActivationScript? FindOpenActivation(string agent, TraceMessage inbound) =>
@@ -364,6 +408,17 @@ internal sealed partial class ReplaySession
                 await GuardedAsync(step, () => engine.SubmitExternalAsync(
                     CounterexampleReplayer.CorrelationId, w.ExternalName, w.Message.Target, w.Message.MsgType,
                     new Dictionary<string, object?>(w.Message.Payload, StringComparer.Ordinal), $"replay-{step}", _ct)).ConfigureAwait(false);
+                break;
+            case ApprovalEvent a when input.Approval is { } req:
+                Log(step, "approval", $"{a.Role} approve on {a.Actor}[{a.Key}] (gate parked until this step)");
+                var granted = new Dictionary<string, object?>(StringComparer.Ordinal)
+                {
+                    ["role"] = req.RoleName,
+                    ["payload_hash"] = req.BoundHash,
+                    [req.KeyField ?? "task_id"] = req.ActorKey
+                };
+                await GuardedAsync(step, () => engine.SubmitExternalAsync(
+                    CounterexampleReplayer.CorrelationId, req.RoleName, req.ActorName, "ApprovalGranted", granted, $"replay-{step}", _ct)).ConfigureAwait(false);
                 break;
             case TickEvent { Lost: true } lost:
                 Log(step, "tick", $"{lost.Actor}[{lost.Key}] ephemeral timer {lost.Name} lost (not fired)");
@@ -555,6 +610,20 @@ internal sealed partial class ReplaySession
         }
         if (hashMismatch)
             Divergence(chain[0].Index + 1, $"approval {gate}: the checker bound hash {chain[0].Event.BoundHash}");
+        if (chain is [var only] && only.Event.Decision == "approve")
+        {
+            // A human decides later than the turn that asked: when the trace has inputs before the approval that the
+            // runtime hasn't received yet, park the gate and grant it at the approval's own step.
+            lock (_gate)
+            {
+                if (_inputs.Any(i => !i.Done && i.At < only.Index))
+                {
+                    _inputs.Add(new Injection(only.Index, only.Event) { Approval = req });
+                    _matched.Remove(only.Index);
+                    return new HumanApprovalDecision(false, "aorg-replay", "granted at its trace step") { Parked = true };
+                }
+            }
+        }
         foreach (var (idx, ev) in chain)
             Log(idx + 1, "approval", $"{ev.Role} {ev.Decision}{(ev.EscalatedTo is null ? "" : $" -> {ev.EscalatedTo}")} on {ev.Actor}[{ev.Key}]");
         var last = chain[^1].Event;
