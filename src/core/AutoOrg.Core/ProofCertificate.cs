@@ -278,6 +278,7 @@ public static class ProofSigning
         bool verified = false;
         foreach (var s in envelope.Signatures ?? [])
         {
+            if (s is null) continue;
             byte[] sig;
             try { sig = Convert.FromBase64String(s.Sig ?? ""); }
             catch (FormatException) { continue; }

@@ -349,11 +349,19 @@ public sealed record OrgBundle(
                     irElement = p.Value;
             }
 
-            var dto = doc.RootElement.Deserialize<OrgBundleDiskDto>(new JsonSerializerOptions { PropertyNameCaseInsensitive = true })
+            OrgBundleDiskDto dto;
+            OrgSpec? normalizedIr;
+            try
+            {
+                dto = doc.RootElement.Deserialize<OrgBundleDiskDto>(new JsonSerializerOptions { PropertyNameCaseInsensitive = true })
                       ?? throw new OrgBundleIntegrityException("Invalid OrgBundle manifest JSON.");
-            var spec = dto.Ir is not null
-                ? NormalizeSpec(dto.Ir)
-                : AorgParser.Parse(dto.RawSource);
+                normalizedIr = dto.Ir is null ? null : NormalizeSpec(dto.Ir);
+            }
+            catch (Exception ex) when (ex is JsonException or NotSupportedException or InvalidOperationException or FormatException)
+            {
+                throw new OrgBundleIntegrityException($"Invalid OrgBundle manifest: {ex.Message}");
+            }
+            var spec = normalizedIr ?? AorgParser.Parse(dto.RawSource);
 
             if (dto.Ir is not null && irElement is { } ir)
             {
@@ -382,7 +390,9 @@ public sealed record OrgBundle(
             JsonValueKind.True => true,
             JsonValueKind.False => false,
             JsonValueKind.Null or JsonValueKind.Undefined => null,
-            JsonValueKind.Number => je.TryGetInt32(out var i) ? i : je.GetDouble(),
+            // Integral numbers become Int32 whatever their spelling (5000, 5000.0, 5e3), matching the canonical IR hash.
+            JsonValueKind.Number => je.TryGetInt32(out var i) ? i
+                : je.GetDouble() is var d && d == Math.Floor(d) && d >= int.MinValue && d <= int.MaxValue ? (int)d : je.GetDouble(),
             _ => je.ToString()
         } : v;
 

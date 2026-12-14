@@ -139,6 +139,13 @@ public sealed class ProofCertificateTests
 
         var dupKeys = signed.ToJsonString().Replace("\"bundleVersion\"", "\"Ir\":{},\"bundleVersion\"");
         Assert.Throws<OrgBundleIntegrityException>(() => OrgBundle.FromManifestJson(dupKeys, ProofPolicy.StrictFormal, trust));
+
+        var nullSig = signed.DeepClone().AsObject();
+        nullSig["attestation"]!["envelope"]!["signatures"] = new JsonArray((JsonNode?)null);
+        Assert.Throws<OrgBundleIntegrityException>(() => OrgBundle.FromManifestJson(nullSig.ToJsonString(), ProofPolicy.StrictFormal, trust));
+        var badEnvelope = signed.DeepClone().AsObject();
+        badEnvelope["attestation"]!["envelope"] = 5;
+        Assert.Throws<OrgBundleIntegrityException>(() => OrgBundle.FromManifestJson(badEnvelope.ToJsonString(), ProofPolicy.StrictFormal, trust));
     }
 
     [Fact]

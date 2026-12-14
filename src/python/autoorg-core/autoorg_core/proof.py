@@ -387,8 +387,11 @@ def open_envelope(envelope: Any, trusted_keys: list[TrustedProofKey]) -> tuple[d
         return None, "DSSE payload is not valid base64"
 
     message = pae(PAYLOAD_TYPE, payload)
+    signatures = envelope.get("signatures")
+    if not isinstance(signatures, list):
+        return None, "DSSE envelope has malformed signatures"
     verified = False
-    for sig in envelope.get("signatures") or []:
+    for sig in signatures:
         if not isinstance(sig, dict):
             continue
         try:

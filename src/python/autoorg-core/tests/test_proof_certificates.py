@@ -98,6 +98,14 @@ def test_tampered_ir_or_bounds_is_rejected_even_with_valid_signature() -> None:
     with pytest.raises(OrgBundleIntegrityError, match="no DSSE signature verifies"):
         verify_bundle_integrity(payload, ProofPolicy.STRICT_FORMAL, trusted_keys=_trusted())
 
+    for bad in (5, [None], ["x"]):
+        malformed = _signed_bundle()
+        malformed["attestation"]["envelope"]["signatures"] = bad
+        with pytest.raises(OrgBundleIntegrityError):
+            verify_bundle_integrity(malformed, ProofPolicy.STRICT_FORMAL, trusted_keys=_trusted())
+        ok, _ = can_hot_swap(_signed_bundle(), malformed, ProofPolicy.STRICT_FORMAL, _trusted())
+        assert not ok
+
 
 def test_signed_certificate_records_bounds_and_engine() -> None:
     cert = _signed_cert(_signed_bundle())
