@@ -288,6 +288,7 @@ class AutoOrgVisualizerServer:
                 res = self.engine.resume_approval(
                     corr_id,
                     {"approved": True, "principal": "auto-approver@local", "reason": "Auto-approved"},
+                    match={"actor": req["actor"], "role": req["role"], "bound_hash": req["bound_hash"]},
                 )
                 continue
             req_id = f"req_{uuid.uuid4().hex[:8]}"
@@ -475,7 +476,9 @@ class AutoOrgVisualizerServer:
 
                         def _resume() -> None:
                             try:
-                                next_res = parent.engine.resume_approval(pending["correlationId"], dec)
+                                next_res = parent.engine.resume_approval(pending["correlationId"], dec, match={
+                                    "actor": pending["actorName"], "role": pending["roleName"], "bound_hash": pending["boundHash"],
+                                })
                                 parent._handle_result(pending["correlationId"], next_res)
                             except Exception as exc:
                                 parent.broadcast("run_completed", {"correlationId": pending["correlationId"], "ok": False, "error": str(exc)})

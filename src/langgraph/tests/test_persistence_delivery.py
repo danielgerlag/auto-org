@@ -337,3 +337,29 @@ def test_wired_webhook_must_complete_before_source_ack(tmp_path, monkeypatch):
     assert engine.recover_pending_outboxes() == 1
     assert len(delivered) == 1
     assert engine.actor_store.load_one("OrderActor", "key").pending_batches == []
+
+
+def test_new_input_on_parked_correlation_keeps_gate_and_unknown_gate_is_not_resumed(tmp_path):
+    from autoorg.engine import ApprovalGateNotFoundError
+
+    store = InMemoryActorStateStore()
+    engine = AutoOrgLangGraphEngine(_approval_bundle(), _config(tmp_path), actor_store=store)
+    with pytest.raises(ApprovalGateNotFoundError):
+        engine.resume_approval("corr", {"approved": True})
+    assert "__interrupt__" in engine.submit_external("corr", "Client", "OrderActor", "PayOrder",
+                                                     {"order_id": "key", "amount_usd": 7}, envelope_id="first")
+    assert engine.recover_pending_outboxes() == 0
+    assert len(engine.pending_approval_requests("corr")) == 1
+
+    assert "__interrupt__" in engine.submit_external("corr", "Client", "OrderActor", "PayOrder",
+                                                     {"order_id": "other", "amount_usd": 7}, envelope_id="second")
+    assert sorted(r["key"] for r in engine.pending_approval_requests("corr")) == ["key", "other"]
+
+    engine.resume_approval("corr", {"approved": True}, match={"key": "key"})
+    assert store.load_one("OrderActor", "key").state.fields["paid"]
+    assert not store.load_one("OrderActor", "other").state.fields["paid"]
+    engine.resume_approval("corr", {"approved": True})
+    assert store.load_one("OrderActor", "other").state.fields["paid"]
+    assert store.load_one("OrderActor", "key").pending_batches == []
+    with pytest.raises(ApprovalGateNotFoundError):
+        engine.resume_approval("corr", {"approved": True})

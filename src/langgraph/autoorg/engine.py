@@ -69,6 +69,13 @@ from .openrouter_drivers import (
 )
 
 
+_CORRELATION_METADATA_KEY = "autoorg_correlation_id"
+
+
+class ApprovalGateNotFoundError(LookupError):
+    """No parked `interrupt()` approval gate matches the requested correlation/decision."""
+
+
 class _OuterOrgState(TypedDict):
     correlation_id: str
     queue: list[dict[str, Any]]
@@ -222,6 +229,9 @@ class AutoOrgLangGraphEngine:
                 self.actor_states[entry.actor_name][entry.key] = entry.state
         self._actor_locks: dict[tuple[str, str], threading.Lock] = {}
         self._actor_locks_guard = threading.Lock()
+        # Outer-graph threads that parked on an approval gate, per correlation (also discoverable via checkpoint metadata).
+        self._gate_threads: dict[str, list[str]] = {}
+        self._gate_threads_guard = threading.Lock()
 
         model_tiers = self.bindings.get("models", {}).get("tiers", {})
         decision_tiers = self.bindings.get("judges", {}).get("decision_tiers", {})
@@ -414,10 +424,12 @@ class AutoOrgLangGraphEngine:
                 fresh = self.actor_store.load_one(entry.actor_name, entry.key)
                 if fresh is None or not any(b["batch_id"] == batch["batch_id"] for b in fresh.pending_batches):
                     continue
+                if self._batch_parked_on_gate(batch["correlation_id"], batch["batch_id"]):
+                    continue
                 queue: list[dict[str, Any]] = []
                 approvals: list[dict[str, Any]] = []
                 self._flush_batch(entry.actor_name, entry.key, batch, queue, approvals)
-                self._run_graph_with_queue(batch["correlation_id"], queue, approvals)
+                self._run_graph_with_queue(batch["correlation_id"], queue, approvals, f"batch:{batch['batch_id']}")
                 current = self.actor_store.load_one(entry.actor_name, entry.key)
                 if current is not None and not any(b["batch_id"] == batch["batch_id"] for b in current.pending_batches):
                     recovered += len(batch["effects"]) + len(batch["replay_envelopes"])
@@ -554,20 +566,80 @@ class AutoOrgLangGraphEngine:
         correlation_id: str,
         queue: list[dict[str, Any]],
         pending_approvals: list[dict[str, Any]],
+        discriminator: str,
     ) -> dict[str, Any]:
-        config = {"configurable": {"thread_id": correlation_id}}
         init: _OuterOrgState = {
             "correlation_id": correlation_id,
             "queue": queue,
             "pending_approvals": pending_approvals,
             "receiver_commit_only": False,
         }
-        result = self._outer_graph.invoke(init, config=config)
+        return self._invoke_outer(correlation_id, self._select_thread(correlation_id, discriminator), init)
+
+    @staticmethod
+    def _thread_config(thread_id: str, correlation_id: str) -> dict[str, Any]:
+        return {"configurable": {"thread_id": thread_id}, "metadata": {_CORRELATION_METADATA_KEY: correlation_id}}
+
+    def _parked_snapshot(self, thread_id: str) -> Any | None:
+        """The thread's state snapshot when it is suspended on an approval `interrupt()`, else None."""
+        snap = self._outer_graph.get_state({"configurable": {"thread_id": thread_id}})
+        return snap if snap.interrupts else None
+
+    def _gate_thread_candidates(self, correlation_id: str) -> list[str]:
+        with self._gate_threads_guard:
+            ids = [correlation_id, *self._gate_threads.get(correlation_id, [])]
+        if self._checkpointer is not None:
+            try:
+                for ckpt in self._checkpointer.list(None, filter={_CORRELATION_METADATA_KEY: correlation_id}):
+                    ids.append(ckpt.config["configurable"]["thread_id"])
+            except (NotImplementedError, TypeError, ValueError):
+                pass
+        return list(dict.fromkeys(ids))
+
+    def _parked_gates(self, correlation_id: str) -> list[tuple[str, Any]]:
+        out = []
+        for tid in self._gate_thread_candidates(correlation_id):
+            snap = self._parked_snapshot(tid)
+            if snap is not None:
+                out.append((tid, snap))
+        return out
+
+    def _batch_parked_on_gate(self, correlation_id: str, batch_id: str) -> bool:
+        return any(
+            item.get("__ack_batch") and item.get("batch_id") == batch_id
+            for _, snap in self._parked_gates(correlation_id)
+            for item in (snap.values.get("queue") or [])
+        )
+
+    def _select_thread(self, correlation_id: str, discriminator: str) -> str:
+        """Fresh input must never start on a thread parked at `interrupt()`: that would discard the
+        gate's queue and pending approvals. Parked correlations get a side thread instead."""
+        if self._parked_snapshot(correlation_id) is None:
+            return correlation_id
+        side = f"{correlation_id}#{discriminator}"
+        if self._parked_snapshot(side) is None:
+            return side
+        return f"{side}#{uuid.uuid4().hex[:8]}"
+
+    def _track_gate(self, correlation_id: str, thread_id: str, parked: bool) -> None:
+        with self._gate_threads_guard:
+            threads = self._gate_threads.setdefault(correlation_id, [])
+            if parked and thread_id != correlation_id and thread_id not in threads:
+                threads.append(thread_id)
+            elif not parked and thread_id in threads:
+                threads.remove(thread_id)
+            if not threads:
+                self._gate_threads.pop(correlation_id, None)
+
+    def _invoke_outer(self, correlation_id: str, thread_id: str, graph_input: Any) -> dict[str, Any]:
+        cfg = self._thread_config(thread_id, correlation_id)
+        result = self._outer_graph.invoke(graph_input, config=cfg)
+        # If paused on a native LangGraph interrupt() and an approval_handler is provided, resolve & resume!
         while "__interrupt__" in result and self.approval_handler is not None:
-            interrupts = result["__interrupt__"]
-            req = interrupts[0].value if hasattr(interrupts[0], "value") else interrupts[0]
-            decision = self.approval_handler(req)
-            result = self._outer_graph.invoke(Command(resume=decision), config=config)
+            intr = result["__interrupt__"][0]
+            decision = self.approval_handler(intr.value if hasattr(intr, "value") else intr)
+            result = self._outer_graph.invoke(Command(resume=decision), config=cfg)
+        self._track_gate(correlation_id, thread_id, "__interrupt__" in result)
         return result
 
     def _emit_signal(self, sig_type: str, corr_id: str, data: dict[str, Any]) -> None:
@@ -905,10 +977,29 @@ class AutoOrgLangGraphEngine:
         gb.add_edge("human_gate", "dispatch")
         return gb.compile(checkpointer=self._checkpointer)
 
-    def resume_approval(self, correlation_id: str, decision: dict[str, Any]) -> dict[str, Any]:
-        """Resume a parked native LangGraph `interrupt()` human gate for `correlation_id`."""
-        cfg = {"configurable": {"thread_id": correlation_id}}
-        return self._outer_graph.invoke(Command(resume=decision), config=cfg)
+    def pending_approval_requests(self, correlation_id: str) -> list[dict[str, Any]]:
+        """Approval requests currently parked on `interrupt()` gates for `correlation_id`."""
+        return [i.value for _, snap in self._parked_gates(correlation_id) for i in snap.interrupts]
+
+    def resume_approval(
+        self,
+        correlation_id: str,
+        decision: dict[str, Any],
+        match: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Resume a parked native LangGraph `interrupt()` human gate for `correlation_id`.
+
+        `match` optionally selects the gate whose request has the given `actor`/`role`/`bound_hash`.
+        Raises `ApprovalGateNotFoundError` when no such gate is parked, so callers never report a
+        decision as applied when it was not."""
+        for thread_id, snap in self._parked_gates(correlation_id):
+            req = snap.interrupts[0].value
+            if match and any(req.get(k) != v for k, v in match.items()):
+                continue
+            result = self._outer_graph.invoke(Command(resume=decision), config=self._thread_config(thread_id, correlation_id))
+            self._track_gate(correlation_id, thread_id, "__interrupt__" in result)
+            return result
+        raise ApprovalGateNotFoundError(f"No pending approval gate for correlation '{correlation_id}'.")
 
     def submit_external(
         self,
@@ -922,9 +1013,11 @@ class AutoOrgLangGraphEngine:
     ) -> dict[str, Any]:
         self._record_flight(correlation_id, f"World:{external_sender}", "EXTERNAL_IN", f"{msg_type} -> {target}")
         env_id = envelope_id or f"ext_{correlation_id}_{uuid.uuid4().hex[:8]}"
-        thread_id = f"{correlation_id}:{env_id}:{uuid.uuid4().hex[:6]}" if receiver_commit_only else correlation_id
-        cfg = {"configurable": {"thread_id": thread_id}}
-        result = self._outer_graph.invoke({
+        if receiver_commit_only:
+            thread_id = f"{correlation_id}:{env_id}:{uuid.uuid4().hex[:6]}"
+        else:
+            thread_id = self._select_thread(correlation_id, f"env:{env_id}")
+        return self._invoke_outer(correlation_id, thread_id, {
             "correlation_id": correlation_id,
             "queue": [{
                 "envelope_id": env_id,
@@ -935,15 +1028,7 @@ class AutoOrgLangGraphEngine:
             }],
             "pending_approvals": [],
             "receiver_commit_only": receiver_commit_only,
-        }, config=cfg)
-
-        # If paused on a native LangGraph interrupt() and an approval_handler is provided, resolve & resume!
-        while "__interrupt__" in result and self.approval_handler is not None:
-            req = result["__interrupt__"][0].value
-            decision = self.approval_handler(req)
-            result = self._outer_graph.invoke(Command(resume=decision), config=cfg)
-
-        return result
+        })
 
     def recover_stale_distributed_outboxes(self, min_age_seconds: float = 3.0) -> int:
         """Recover batches by their original age, including non-actor destinations and approvals."""

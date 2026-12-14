@@ -176,6 +176,15 @@ def test_python_webhook_ingress_hmac_egress_and_signed_approvals(tmp_path: Path)
             assert len(egress_events) == 1
             egr_raw, egr_hdr = egress_events[0]
             assert SignedApprovalVerifier.verify_webhook_signature("egr-sec", egr_raw, egr_hdr)
+
+            # 5. A decision for a gate the engine no longer has parked is not acknowledged as applied
+            srv._pending[("PY-250", "OrderActor", "Manager", "PY-250")] = {"actor": "OrderActor", "role": "Manager", "bound_hash": "PY-250"}
+            try:
+                urlopen(Request(f"{srv.base_url}/approvals/PY-250/decide", data=ok_body, method="POST"), timeout=5)
+                assert False, "Expected 409 for a lost gate"
+            except HTTPError as e:
+                assert e.code == 409
+            assert paid == [250]
     finally:
         recv_srv.shutdown()
         recv_srv.server_close()

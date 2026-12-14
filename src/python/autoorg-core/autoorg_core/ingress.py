@@ -373,7 +373,8 @@ class OrgHttpIngressServer:
             | {ag["name"] for ag in ir.get("agents") or []}
             | {TIMER_SENDER, REMINDER_SENDER}
         )
-        self._pending: dict[str, dict[str, Any]] = {}
+        # Keyed by (correlation, actor, role, bound_hash): one correlation may park several gates.
+        self._pending: dict[tuple[str, str, str, str], dict[str, Any]] = {}
         self._lock = threading.Lock()
         self._server = ThreadingHTTPServer((host, port), self._make_handler())
         self.port = self._server.server_address[1]
@@ -404,12 +405,16 @@ class OrgHttpIngressServer:
         with urlopen(r, timeout=15):
             pass
 
+    @staticmethod
+    def _pending_key(corr_id: str, actor: str, role: str, bound_hash: str) -> tuple[str, str, str, str]:
+        return (corr_id, actor, role, bound_hash)
+
     def _register_interrupt_if_any(self, corr_id: str, res: dict[str, Any]) -> None:
         if "__interrupt__" in res:
             intr = res["__interrupt__"][0]
             req = intr.value if hasattr(intr, "value") else intr
             with self._lock:
-                self._pending[corr_id] = req
+                self._pending[self._pending_key(corr_id, req["actor"], req["role"], req["bound_hash"])] = req
             self._notify_approval(req)
 
     def _make_handler(self):
@@ -487,21 +492,25 @@ class OrgHttpIngressServer:
                         role = str(decision.get("roleName") or decision.get("role_name") or "")
                         bhash = str(decision.get("boundHash") or decision.get("bound_hash") or "")
                         actor = str(decision.get("actorName") or decision.get("actor_name") or "")
+                        pkey = parent._pending_key(corr_id, actor, role, bhash)
                         with parent._lock:
-                            req = parent._pending.get(corr_id)
-                            if req is None:
+                            if not any(k[0] == corr_id for k in parent._pending):
                                 self._json(409, {"error": f"No pending approval for '{corr_id}'"})
                                 return
-                            if role != req["role"] or bhash != req["bound_hash"] or actor != req["actor"]:
+                            if pkey not in parent._pending:
                                 self._json(403, {"error": "Decision metadata does not match pending approval"})
                                 return
-                            parent._pending.pop(corr_id, None)
+                            parent._pending.pop(pkey, None)
 
-                        next_res = parent.engine.resume_approval(corr_id, {
-                            "approved": bool(decision.get("approved")),
-                            "principal": str(decision.get("principalId") or decision.get("principal_id") or "human"),
-                            "reason": str(decision.get("reason") or ""),
-                        })
+                        try:
+                            next_res = parent.engine.resume_approval(corr_id, {
+                                "approved": bool(decision.get("approved")),
+                                "principal": str(decision.get("principalId") or decision.get("principal_id") or "human"),
+                                "reason": str(decision.get("reason") or ""),
+                            }, match={"actor": actor, "role": role, "bound_hash": bhash})
+                        except LookupError as exc:
+                            self._json(409, {"error": str(exc)})
+                            return
                         parent._register_interrupt_if_any(corr_id, next_res)
                         self._json(200, {"accepted": True, "correlationId": corr_id})
                         return
