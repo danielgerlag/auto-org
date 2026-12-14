@@ -10,7 +10,8 @@ namespace AutoOrg.Runtime.Bedrock;
 
 /// <summary>
 /// AWS SDK adapter for the Bedrock Converse and ConverseStream APIs.
-/// The client uses the standard credential chain unless <see cref="BedrockSettings.Profile"/> names a shared profile.
+/// With an API key the client sends it as a bearer token. Otherwise it signs requests with SigV4, using the standard
+/// credential chain unless <see cref="BedrockSettings.Profile"/> names a shared profile.
 /// </summary>
 public sealed class AmazonBedrockConverseClient : IBedrockConverseClient, IDisposable
 {
@@ -38,15 +39,28 @@ public sealed class AmazonBedrockConverseClient : IBedrockConverseClient, IDispo
             config.ServiceURL = settings.EndpointUrl;
             config.AuthenticationRegion = settings.Region;
         }
+        if (settings.AuthMethod == BedrockAuthMethod.ApiKey)
+        {
+            config.AWSTokenProvider = new ServiceBearerStaticTokenProvider(settings.ApiKey!);
+            config.AuthSchemePreference = [BearerAuthScheme];
+        }
         return config;
     }
+
+    /// <summary>The AWS SDK short name for HTTP bearer authentication.</summary>
+    public const string BearerAuthScheme = "httpBearerAuth";
 
     public static AmazonBedrockConverseClient Create(BedrockSettings settings)
     {
         var config = BuildConfig(settings);
         var profile = settings.Profile;
         IAmazonBedrockRuntime client;
-        if (!string.IsNullOrWhiteSpace(profile))
+        if (settings.AuthMethod == BedrockAuthMethod.ApiKey)
+        {
+            // The API key replaces the credential chain; the profile is not read.
+            client = new AmazonBedrockRuntimeClient(config);
+        }
+        else if (!string.IsNullOrWhiteSpace(profile))
         {
             var store = new CredentialProfileStoreChain();
             if (!store.TryGetAWSCredentials(profile, out var credentials))
