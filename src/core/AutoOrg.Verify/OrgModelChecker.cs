@@ -99,11 +99,7 @@ public static class OrgModelChecker
                     sb.Append(k).Append(':');
                     foreach (var fn in ActorStates[an][k].Keys.OrderBy(x => x, StringComparer.Ordinal))
                     {
-                        var val = ActorStates[an][k][fn];
-                        var vs = val is IEnumerable<string> set
-                            ? "[" + string.Join(",", set.OrderBy(x => x, StringComparer.Ordinal)) + "]"
-                            : val?.ToString() ?? "null";
-                        sb.Append(fn).Append('=').Append(vs).Append(';');
+                        sb.Append(fn).Append('=').Append(FormatValue(ActorStates[an][k][fn])).Append(';');
                     }
                 }
                 sb.Append('}');
@@ -113,7 +109,7 @@ public static class OrgModelChecker
             {
                 sb.Append(m.Sender).Append("->").Append(m.Target).Append(':').Append(m.MsgType).Append('(');
                 foreach (var kv in m.Payload.OrderBy(x => x.Key, StringComparer.Ordinal))
-                    sb.Append(kv.Key).Append('=').Append(kv.Value).Append(',');
+                    sb.Append(kv.Key).Append('=').Append(FormatValue(kv.Value)).Append(',');
                 sb.Append(");");
             }
             sb.Append("|A:");
@@ -140,18 +136,15 @@ public static class OrgModelChecker
                 {
                     sb.Append($"{s.ActorName}:{s.Key}:{s.MsgType}@{s.ResumeIdx}(");
                     foreach (var kv in s.Payload.OrderBy(x => x.Key, StringComparer.Ordinal))
-                        sb.Append(kv.Key).Append('=').Append(kv.Value).Append(',');
+                        sb.Append(kv.Key).Append('=').Append(FormatValue(kv.Value)).Append(',');
                     sb.Append('|');
                     foreach (var kv in s.Locals.OrderBy(x => x.Key, StringComparer.Ordinal))
-                        sb.Append(kv.Key).Append('=').Append(kv.Value).Append(',');
+                        sb.Append(kv.Key).Append('=').Append(FormatValue(kv.Value)).Append(',');
                     sb.Append('|');
                     foreach (var kv in s.PreYieldFieldWrites.OrderBy(x => x.Key, StringComparer.Ordinal))
-                    {
-                        var vs = kv.Value is IEnumerable<string> set
-                            ? "[" + string.Join(",", set.OrderBy(x => x, StringComparer.Ordinal)) + "]"
-                            : kv.Value?.ToString() ?? "null";
-                        sb.Append(kv.Key).Append('=').Append(vs).Append(',');
-                    }
+                        sb.Append(kv.Key).Append('=').Append(FormatValue(kv.Value)).Append(',');
+                    if (s.PendingExternArgs.Count > 0)
+                        sb.Append('|').Append(string.Join(",", s.PendingExternArgs.Select(FormatValue)));
                     sb.Append(");");
                 }
             }
@@ -162,6 +155,23 @@ public static class OrgModelChecker
             sb.Append("|T:").Append(CorrelationTokens);
             return sb.ToString();
         }
+
+        /// <summary>Canonical, order-independent, culture-invariant rendering of a state value for fingerprints.</summary>
+        private static string FormatValue(object? v) => v switch
+        {
+            null => "null",
+            string str => str,
+            IEnumerable<string> set => "[" + string.Join(",", set.OrderBy(x => x, StringComparer.Ordinal)) + "]",
+            IReadOnlyDictionary<string, object?> dict => "{" + string.Join(",", dict.OrderBy(kv => kv.Key, StringComparer.Ordinal)
+                .Select(kv => $"{kv.Key}={FormatValue(kv.Value)}")) + "}",
+            IDictionary<string, object?> dict => "{" + string.Join(",", dict.OrderBy(kv => kv.Key, StringComparer.Ordinal)
+                .Select(kv => $"{kv.Key}={FormatValue(kv.Value)}")) + "}",
+            double d => d.ToString("R", System.Globalization.CultureInfo.InvariantCulture),
+            float f => f.ToString("R", System.Globalization.CultureInfo.InvariantCulture),
+            IFormattable fmt => fmt.ToString(null, System.Globalization.CultureInfo.InvariantCulture),
+            System.Collections.IEnumerable seq => "<" + string.Join(",", seq.Cast<object?>().Select(FormatValue)) + ">",
+            _ => v.ToString() ?? "null"
+        };
 
         public string Summarize()
         {
@@ -816,8 +826,9 @@ public static class OrgModelChecker
                 var val = ExprEvaluator.Evaluate(assign.Value, evalEnv);
                 if (actorFields.ContainsKey(assign.TargetField))
                 {
+                    // Copy-on-write so values already captured (emitted payloads, locals) never observe the mutation.
                     if (assign.SetAdd && actorFields[assign.TargetField] is HashSet<string> hs && val is not null)
-                        hs.Add(val.ToString()!);
+                        actorFields[assign.TargetField] = new HashSet<string>(hs, StringComparer.Ordinal) { val.ToString()! };
                     else
                         actorFields[assign.TargetField] = val is HashSet<string> s ? new HashSet<string>(s, StringComparer.Ordinal) : val;
                 }
@@ -993,7 +1004,10 @@ public static class OrgModelChecker
                 var mdecl = spec.Messages.First(m => m.Name == em.MsgType);
                 var payload = new Dictionary<string, object?>(StringComparer.Ordinal);
                 for (int i = 0; i < mdecl.Fields.Count && i < em.Args.Count; i++)
-                    payload[mdecl.Fields[i].Name] = ExprEvaluator.Evaluate(em.Args[i], evalEnv);
+                {
+                    var argVal = ExprEvaluator.Evaluate(em.Args[i], evalEnv);
+                    payload[mdecl.Fields[i].Name] = argVal is HashSet<string> argSet ? new HashSet<string>(argSet, StringComparer.Ordinal) : argVal;
+                }
                 foreach (var tgt in em.Targets)
                 {
                     if (tgt != "External")
