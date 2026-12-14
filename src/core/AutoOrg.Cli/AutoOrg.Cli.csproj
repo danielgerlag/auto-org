@@ -30,6 +30,7 @@
     <EmbeddedResource Include="..\..\..\infra\aws\ec2\aorg-ec2.yaml" LogicalName="aorg-ec2.yaml" />
     <EmbeddedResource Include="..\..\..\infra\gcp\terraform\*.tf;..\..\..\infra\gcp\terraform\.terraform.lock.hcl" LogicalName="gcp-terraform/%(Filename)%(Extension)" />
     <EmbeddedResource Include="..\..\..\infra\gcp\terraform\templates\*" LogicalName="gcp-terraform/templates/%(Filename)%(Extension)" />
+    <EmbeddedResource Include="..\..\..\infra\kubernetes\helm\auto-org\**\*" Exclude="..\..\..\infra\kubernetes\helm\auto-org\ci\**" LogicalName="k8s-chart/%(RecursiveDir)%(Filename)%(Extension)" />
   </ItemGroup>
 
   <PropertyGroup>
