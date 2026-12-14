@@ -160,8 +160,10 @@ def send_order(pub_base: str, order_id: str, amount: int, out_of_order: bool, or
 def approve_order(pub_base: str, order_id: str, org_id: str | None = None, admin_base: str | None = None) -> tuple[str, str]:
     """Approve a parked FinanceLead gate via the signed approvals endpoint.
 
-    Listing is admin-port (`GET /v1/approvals/pending`). The decision is public
-    (`POST /v1/approvals/{id}/decide`). `ApprovalGranted` on `/v1/ingress` is rejected.
+    Listing is admin-port (`GET /v1/approvals/pending`). The decision
+    (`POST /v1/approvals/{id}/decide`) is on the public port and requires the admin
+    API key, because this stack sets no approval HMAC secret and no JWT issuer.
+    `ApprovalGranted` on `/v1/ingress` is rejected.
     """
     prefix = f"/v1/orgs/{org_id}" if org_id else "/v1"
     admin = admin_base or pub_base
@@ -186,6 +188,7 @@ def approve_order(pub_base: str, order_id: str, org_id: str | None = None, admin
     decided = must_json(
         f"{pub_base}{prefix}/approvals/{req_id}/decide",
         {"approved": True, "principal": "finance-lead@scale-test", "reason": "scale-test approval"},
+        admin=True,
     )
     return decided.get("ingressPod", ""), str(match["requestId"])
 
@@ -196,6 +199,7 @@ def replay_resolved_approval(pub_base: str, request_id: str, org_id: str | None 
     code, data = http_json(
         f"{pub_base}{prefix}/approvals/{quote(request_id, safe='')}/decide",
         {"approved": True, "principal": "finance-lead@scale-test", "reason": "scale-test replay"},
+        admin=True,
     )
     if code != 404:
         raise AssertionError(f"Expected 404 replaying resolved approval {request_id}, got {code}: {data}")

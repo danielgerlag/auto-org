@@ -40,11 +40,13 @@ public sealed class DeferredApprovalInbox : IHumanApprovalHandler
 {
     private readonly IDeferredApprovalStore _store;
     private readonly string _scope;
+    private readonly string? _idKey;
 
-    public DeferredApprovalInbox(IDeferredApprovalStore store, string scope)
+    public DeferredApprovalInbox(IDeferredApprovalStore store, string scope, string? idKey = null)
     {
         _store = store;
         _scope = scope;
+        _idKey = string.IsNullOrWhiteSpace(idKey) ? null : idKey;
     }
 
     public static DeferredApprovalInbox Create(OrgRuntimeConfig config, string scope)
@@ -68,13 +70,24 @@ public sealed class DeferredApprovalInbox : IHumanApprovalHandler
             if (!string.Equals(backend, "in_memory", StringComparison.OrdinalIgnoreCase))
                 Console.Error.WriteLine($"[aorg-server] WARNING: deferred approval inbox is process-local for actor backend '{backend}'. Use postgres so every replica lists the same parked approvals.");
         }
-        return new DeferredApprovalInbox(store, scope);
+        return new DeferredApprovalInbox(store, scope, IdKeyFrom(config.ServerBinding));
+    }
+
+    /// <summary>
+    /// Shared secret mixed into deferred request ids. The admin API key wins when both
+    /// are set, so replicas that share it still compute one id for a gate.
+    /// </summary>
+    public static string? IdKeyFrom(ServerBindingEntry? server)
+    {
+        if (!string.IsNullOrWhiteSpace(server?.AdminApiKey)) return server.AdminApiKey;
+        if (!string.IsNullOrWhiteSpace(server?.ApprovalHmacSecret)) return server.ApprovalHmacSecret;
+        return null;
     }
 
     public async Task<HumanApprovalDecision> RequestApprovalAsync(HumanApprovalRequest request, CancellationToken ct = default)
     {
         var record = new DeferredApprovalRecord(
-            RequestIdFor(_scope, request.CorrelationId, request.ActorName, request.ActorKey, request.RoleName, request.BoundHash, request.EffectId),
+            RequestIdFor(_scope, request.CorrelationId, request.ActorName, request.ActorKey, request.RoleName, request.BoundHash, request.EffectId, _idKey),
             _scope,
             request.CorrelationId,
             request.ActorName,
@@ -104,6 +117,13 @@ public sealed class DeferredApprovalInbox : IHumanApprovalHandler
         string ingressPod,
         CancellationToken ct)
     {
+        if (verifier is null)
+        {
+            var denied = security.UnsignedApprovalFailure(ctx);
+            if (denied is not null)
+                return denied;
+        }
+
         var pending = await _store.FindAsync(_scope, requestId, ct).ConfigureAwait(false);
         if (pending is null)
             return Results.NotFound(new { resolved = false, error = "Pending approval not found." });
@@ -125,11 +145,6 @@ public sealed class DeferredApprovalInbox : IHumanApprovalHandler
         else if (security.JwtEnabled)
         {
             return Results.Json(new { resolved = false, error = "Bearer JWT authentication is required to decide approvals." }, statusCode: 401);
-        }
-        else if (security.ReadAuthRequired && !security.AuthorizeRead(ctx))
-        {
-            // No approval_hmac_secret and no JWT issuer: the admin API key is the only credential, so require it.
-            return Results.Json(new { resolved = false, error = "Unauthorized. Send the admin API key, a signed decision, or a verified JWT." }, statusCode: 401);
         }
 
         var claimed = await _store.TryClaimAsync(_scope, requestId, approved, ct).ConfigureAwait(false);
@@ -186,11 +201,18 @@ public sealed class DeferredApprovalInbox : IHumanApprovalHandler
         string actorKey,
         string roleName,
         string boundHash,
-        string? effectId)
+        string? effectId,
+        string? idKey = null)
     {
+        // Pure function of the gate (and the shared secret, when one is configured) so a
+        // retry upserts the same row and resubmits the same ApprovalGranted envelope id.
+        // The secret keeps that id stable across replicas and unguessable without it.
         var raw = string.Join("\n", scope, correlationId, actorName, actorKey, roleName, boundHash, effectId ?? "");
-        var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(raw))).ToLowerInvariant();
-        return "apr_" + hash[..32];
+        var bytes = Encoding.UTF8.GetBytes(raw);
+        var hash = string.IsNullOrWhiteSpace(idKey)
+            ? SHA256.HashData(bytes)
+            : HMACSHA256.HashData(Encoding.UTF8.GetBytes(idKey), bytes);
+        return "apr_" + Convert.ToHexString(hash).ToLowerInvariant()[..32];
     }
 }
 

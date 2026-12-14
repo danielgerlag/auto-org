@@ -244,6 +244,8 @@ For production `role` gates (`Manager`, `TechLead`, `CFO`):
 2. When `request_approval` fires, post an Adaptive Card in Microsoft Teams (or a Slack/GitHub action) showing `ActorName`, `RoleName`, and the cryptographic `BoundHash` (for example, the exact PR `diff_hash`).
 3. When the human clicks Approve, validate their Entra ID JWT and group membership on your backend before feeding `ApprovalGranted(role, payload_hash)` back into `OrgActorGrain` or LangGraph `Command(resume=...)`.
 
+`aorg-server` enforces the same boundary on `POST /v1/approvals/{requestId}/decide` and `POST /v1/orgs/{orgId}/approvals/{requestId}/decide`. The caller presents an approval HMAC signature, a verified JWT for the gate's role, or the admin API key when neither `approval_hmac_secret` nor a JWT issuer is configured. With none of those set, the server returns 401 and leaves the gate parked. The check is the same on the public port and the admin port.
+
 ---
 
 ## 8. CI/CD formal verification gate (GitHub Actions)

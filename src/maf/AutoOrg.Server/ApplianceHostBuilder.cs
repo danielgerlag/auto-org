@@ -662,6 +662,13 @@ public static class ApplianceHostBuilder
             if (string.IsNullOrWhiteSpace(requestId))
                 return Results.Json(new { resolved = false, error = "Missing requestId." }, statusCode: 400);
 
+            if (approvalVerifier is null)
+            {
+                var denied = security.UnsignedApprovalFailure(ctx);
+                if (denied is not null)
+                    return denied;
+            }
+
             if (deferredInbox is not null && approvalBroker.GetPending().All(x => x.RequestId != requestId))
             {
                 return await deferredInbox.DecideAsync(
@@ -689,10 +696,6 @@ public static class ApplianceHostBuilder
             else if (security.JwtEnabled)
             {
                 return Results.Json(new { resolved = false, error = "Bearer JWT authentication is required to decide approvals." }, statusCode: 401);
-            }
-            else if (security.ReadAuthRequired && !security.AuthorizeRead(ctx))
-            {
-                return Results.Json(new { resolved = false, error = "Unauthorized. Send the admin API key, a signed decision, or a verified JWT." }, statusCode: 401);
             }
 
             bool ok = approvalBroker.TryResolve(requestId, approved, principal, reason);
@@ -743,6 +746,7 @@ public static class ApplianceHostBuilder
                 AuthorizeWrite: security.IngressAuthRequired ? IsAuthorizedWrite : null,
                 ApprovalVerifier: approvalVerifier,
                 AuthorizeRead: security.ReadAuthRequired ? security.AuthorizeRead : null,
+                AuthorizeUnsignedApproval: security.ReadAuthRequired ? security.AuthorizeUnsignedApproval : null,
                 LoginPath: security.HasAdminApiKey ? "/ui/login" : null,
                 SseHeartbeatInterval: options.SseHeartbeatInterval);
             security.MapUiLogin(app);

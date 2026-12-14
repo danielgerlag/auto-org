@@ -818,6 +818,13 @@ public static class ControlPlaneHostBuilder
             string sig = obj["signatureHex"]?.GetValue<string>() ?? "";
             var sec = m.OrgSecurity.JwtEnabled ? m.OrgSecurity : serverSecurity;
 
+            if (m.ApprovalVerifier is null)
+            {
+                var denied = sec.UnsignedApprovalFailure(ctx);
+                if (denied is not null)
+                    return denied;
+            }
+
             if (m.DeferredInbox is not null && m.ApprovalBroker.GetPending().All(x => x.RequestId != requestId))
             {
                 return await m.DeferredInbox.DecideAsync(
@@ -841,10 +848,6 @@ public static class ControlPlaneHostBuilder
             else if (sec.JwtEnabled)
             {
                 return Results.Json(new { resolved = false, error = "Bearer JWT authentication is required." }, statusCode: 401);
-            }
-            else if (sec.ReadAuthRequired && !sec.AuthorizeRead(ctx))
-            {
-                return Results.Json(new { resolved = false, error = "Unauthorized. Send the admin API key, a signed decision, or a verified JWT." }, statusCode: 401);
             }
 
             bool ok = m.ApprovalBroker.TryResolve(requestId, approved, principal, reason);

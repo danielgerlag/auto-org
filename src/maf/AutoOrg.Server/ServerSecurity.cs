@@ -198,6 +198,51 @@ public sealed class ServerSecurityPolicy
         return true;
     }
 
+    /// <summary>
+    /// Authorizes a decide or resolve call that is not using an approval HMAC verifier.
+    /// When a JWT issuer is configured, an authenticated caller is accepted only after
+    /// <paramref name="roleName"/> is supplied and matches the gate. When it is not,
+    /// the admin API key is required. With neither a JWT issuer nor an admin key, the call is refused.
+    /// Pass <paramref name="roleName"/> as null to reject an unauthenticated JWT caller before the gate is loaded.
+    /// </summary>
+    public (bool Allowed, int StatusCode, string? Error, string? Principal) AuthorizeUnsignedApproval(HttpContext ctx, string? roleName)
+    {
+        if (_jwtEnabled)
+        {
+            if (ctx.User.Identity?.IsAuthenticated != true)
+                return (false, 401, "Bearer JWT authentication is required to decide approvals.", null);
+            if (roleName is null)
+                return (true, 200, null, null);
+            if (string.IsNullOrWhiteSpace(roleName))
+                return (false, 403, "JWT principal is not authorized for this approval.", null);
+            if (!TryAuthorizeJwtApproval(ctx, roleName, out var jwtPrincipal, out var jwtErr))
+                return (false, 403, jwtErr, null);
+            return (true, 200, null, jwtPrincipal);
+        }
+
+        if (HasAdminApiKey && AuthorizeRead(ctx))
+            return (true, 200, null, null);
+
+        var message = HasAdminApiKey
+            ? "Unauthorized. Send the admin API key, a signed decision, or a verified JWT."
+            : "Unauthorized. Approval decisions require an admin API key, an approval HMAC secret, or a JWT issuer.";
+        return (false, 401, message, null);
+    }
+
+    /// <summary>
+    /// Refuses an unsigned decide when no approval HMAC verifier is in use and the caller
+    /// is not authorized. JWT-enabled servers return null here so the existing JWT branches run.
+    /// </summary>
+    public IResult? UnsignedApprovalFailure(HttpContext ctx)
+    {
+        if (_jwtEnabled)
+            return null;
+        var auth = AuthorizeUnsignedApproval(ctx, null);
+        if (auth.Allowed)
+            return null;
+        return Results.Json(new { resolved = false, error = auth.Error }, statusCode: auth.StatusCode);
+    }
+
     public bool AuthorizeRead(HttpContext ctx)
     {
         if (!ReadAuthRequired) return true;

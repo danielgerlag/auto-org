@@ -322,7 +322,11 @@ Posting `ApprovalGranted` to `/v1/ingress` returns an error telling the caller t
 
 Deferred mode lists those gates on `GET /v1/approvals/pending` and accepts `POST /v1/approvals/{id}/decide`.
 
-`POST /v1/approvals/{id}/decide` and the HMAC callback are the product path. `oidc_authority` is generic OIDC discovery, so a Cognito user pool or an Entra ID tenant can be the issuer. Configuring either issuer is not covered by this guide. The Azure guide's Entra ID steps are in [Human gates and enterprise AuthZ in Azure](./deploy-azure.md#7-human-gates-and-enterprise-authz-in-azure).
+The reference stack sets `admin_api_key` and `approval_mode = "deferred"`, and leaves `approval_hmac_secret`, `oidc_authority`, and `jwt_hmac_secret` unset. In that configuration, `POST /v1/approvals/{id}/decide` requires the admin API key (`Authorization: Bearer` or `X-AutoOrg-Api-Key`). A request without the key is rejected with 401, on the public port and on the admin port. The request id is derived from the parked gate and that key, so tasks that share the key compute the same id and a retried decision hits the same gate.
+
+Setting `approval_hmac_secret` switches decide to an HMAC `signatureHex` in the body. Setting `oidc_authority` or `jwt_hmac_secret` switches decide to a verified bearer token for the gate's role. With none of the admin API key, the approval HMAC secret, and a JWT issuer configured, decide returns 401 and leaves the gate parked.
+
+`POST /v1/approvals/callback` is the webhook path and requires the approval HMAC signature. `oidc_authority` is generic OIDC discovery, so a Cognito user pool or an Entra ID tenant can be the issuer. Configuring either issuer is not covered by this guide. The Azure guide's Entra ID steps are in [Human gates and enterprise AuthZ in Azure](./deploy-azure.md#7-human-gates-and-enterprise-authz-in-azure).
 
 ---
 

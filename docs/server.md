@@ -178,7 +178,10 @@ oidc_audience = "api://${AUTOORG_APP_ID}"
 # jwt_issuer = "https://idp.internal"
 # jwt_audience = "api://aorg-server"
 
-# 4. Human role approvals (Entra JWT role/principal claims OR HMAC-signed webhook callbacks)
+# 4. Human approval decisions
+#    approval_hmac_secret verifies signatureHex on decide and on the webhook callback.
+#    oidc_authority / jwt_hmac_secret verifies a bearer token for the gate's role.
+#    When neither is set, decide requires admin_api_key. With none of the three, decide is refused.
 approval_mode = "deferred"             # "interactive" | "auto" | "deferred" | "webhook"
 approval_hmac_secret = "${APPROVAL_HMAC_SECRET}"
 approval_role.FinanceLead = "*@finance.corp"
@@ -194,7 +197,7 @@ approval_role.FinanceLead = "*@finance.corp"
 | **Rendezvous cluster** | `--cluster rendezvous` | Kubernetes Headless Service DNS (`CLUSTER_HEADLESS_HOST`) + `OrgClusterRouter` (`POST /internal/deliver`) + Postgres `pg_advisory_lock` + 2-second autonomous stale-outbox reaper |
 | **Microsoft Orleans** | `--cluster orleans` | Real Microsoft Orleans 10.4.2 silo mesh (`OrgActorGrain` + `"AutoOrgStore"` Azure Table persistence/clustering/reminders + `DeclarativeOrleansEffectHost`). Pass `--orleans-localhost` for single-node dev/test |
 
-> **Approvals in multi-node clusters:** Use `--approvals deferred` (or `webhook`) when running multiple replicas. In-process `interactive` mode holds an awaiting HTTP call in one pod's memory. `deferred` commits the actor (so fields such as `pending_amount` stay set) and records the gate in the approval inbox. `GET /v1/approvals/pending` lists those gates. `POST /v1/approvals/{requestId}/decide` verifies the signed decision (or a configured JWT) and submits `ApprovalGranted` inside the process, which rendezvous still routes to the owner. `ApprovalGranted` is rejected on `/v1/ingress`. With `[actors] backend = "postgres"` the inbox is the shared `autoorg_pending_approvals` table, so any replica can list and decide. `json_dir` keeps a `pending-approvals.json` file beside the actor state. Other actor backends keep the inbox in the process; use postgres when more than one replica must see the same parked gates.
+> **Approvals in multi-node clusters:** Use `--approvals deferred` (or `webhook`) when running multiple replicas. In-process `interactive` mode holds an awaiting HTTP call in one pod's memory. `deferred` commits the actor (so fields such as `pending_amount` stay set) and records the gate in the approval inbox. `GET /v1/approvals/pending` lists those gates. `POST /v1/approvals/{requestId}/decide` submits `ApprovalGranted` inside the process, which rendezvous still routes to the owner. The caller presents an approval HMAC signature (`signatureHex` with `approval_hmac_secret`), a verified JWT for the gate's role, or `admin_api_key` when neither a signing secret nor a JWT issuer is configured. With none of those set, decide returns 401 and leaves the gate parked. The same rule applies on the public port and the admin port, in appliance mode and in `--mode api`. A deferred request id is a pure function of the parked gate, and of `admin_api_key` or `approval_hmac_secret` when one of those is set, so replicas that share the secret compute the same id and a retried decision submits the same `ApprovalGranted` envelope. `ApprovalGranted` is rejected on `/v1/ingress`. With `[actors] backend = "postgres"` the inbox is the shared `autoorg_pending_approvals` table, so any replica can list and decide. `json_dir` keeps a `pending-approvals.json` file beside the actor state. Other actor backends keep the inbox in the process; use postgres when more than one replica must see the same parked gates.
 
 ### Kubernetes 3-node Appliance Deployment (Rendezvous or Orleans)
 
@@ -305,7 +308,8 @@ Every `aorg-server` instance serves a live, **spec-aware OpenAPI 3.1.0** documen
 | `GET /v1/memories/{storeName}` | Inspect canonical and quarantined staged entries |
 | `POST /v1/memories/{storeName}/curate` | Promote or discard quarantined staged entries (`{ "action": "promote" \| "discard", "index": 0 }`) |
 | `GET /v1/approvals/pending` | List parked `interactive`, `webhook`, or `deferred` approval requests |
-| `POST /v1/approvals/{requestId}/decide` / `POST /v1/approvals/callback` | Approve or reject a parked request (verifies OIDC/JWT role claims or `SignedApprovalVerifier` HMAC). `deferred` decide submits `ApprovalGranted` to the actor. |
+| `POST /v1/approvals/{requestId}/decide` | Approve or reject a parked request. Requires `signatureHex` when `approval_hmac_secret` is set, a verified JWT for the gate's role when an OIDC issuer or `jwt_hmac_secret` is set, or `admin_api_key` when neither is set. Returns 401 when none of those is configured. `deferred` decide submits `ApprovalGranted` to the actor. |
+| `POST /v1/approvals/callback` | Webhook approval callback. Requires a valid approval HMAC signature in the body. |
 | `GET /v1/flights` | Flight log of recent turns, tool calls, and decisions |
 | `GET /ui` | Embedded live SVG Visualizer UI (when `--ui` is enabled) |
 
@@ -341,6 +345,8 @@ curl -sS -X POST http://127.0.0.1:8080/v1/ingress/ExpenseActor/ClaimSubmitted \
 
 **Decide a parked human approval (`POST /v1/approvals/{requestId}/decide`):**
 
+With an OIDC issuer or `jwt_hmac_secret` configured, send a bearer token for the gate's role:
+
 ```bash
 curl -sS -X POST http://127.0.0.1:8080/v1/approvals/req_123/decide \
   -H "Content-Type: application/json" \
@@ -348,6 +354,18 @@ curl -sS -X POST http://127.0.0.1:8080/v1/approvals/req_123/decide \
   -d '{ "approved": true, "reason": "Verified receipt" }'
 # -> { "resolved": true }
 ```
+
+With only `admin_api_key` configured (no `approval_hmac_secret` and no JWT issuer), send that key. `X-AutoOrg-Api-Key` and the `aorg_admin_session` cookie from `POST /ui/login` are equivalent:
+
+```bash
+curl -sS -X POST http://127.0.0.1:8080/v1/approvals/req_123/decide \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer $ADMIN_API_KEY" \
+  -d '{ "approved": true, "reason": "Verified receipt" }'
+# -> { "resolved": true }
+```
+
+With `approval_hmac_secret` configured, the body includes `principal` and `signatureHex` from `SignedApprovalVerifier`. A missing or invalid signature returns 403.
 
 **Curate quarantined memory proposals (`POST /v1/memories/{storeName}/curate`):**
 
@@ -371,9 +389,11 @@ curl -sS -X POST http://127.0.0.1:8081/v1/memories/FaqLessons/curate \
 | :--- | :--- | :--- |
 | `GET /healthz` | Public (`:8080`) & Admin (`:8081`) | None (K8s readiness/liveness probe; returns non-PII org/hash metadata only) |
 | `POST /v1/ingress/{target}/{msgType}` | Public (`:8080`) | `X-AutoOrg-Signature` HMAC-SHA256 (`ingress_hmac_secret`) + 1 MiB body limit (`413`) + internal principal/timer/`ApprovalGranted` anti-spoofing (`403`). When `ingress_require_timestamp = true` (or `X-AutoOrg-Timestamp` is sent), verifies method, path, sender, `Idempotency-Key`, body, and `ingress_max_skew_sec` (default 300s) against replay |
-| `POST /v1/approvals/{id}/decide`, `POST /v1/approvals/callback` | Public (`:8080`) | Verified **OIDC/Entra JWT** (`roles` claim or `preferred_username`/`upn`/`email` matching `approval_role.<Role>`) **or** `SignedApprovalVerifier` HMAC (`approval_hmac_secret`) |
+| `POST /v1/approvals/{id}/decide` | Public (`:8080`) and Admin | `signatureHex` HMAC when `approval_hmac_secret` is set. Otherwise a verified OIDC/JWT (`roles` claim, or `preferred_username`/`upn`/`email` matching `approval_role.<Role>`) when an issuer or `jwt_hmac_secret` is set. When neither is set, `admin_api_key` (`Authorization: Bearer`, `X-AutoOrg-Api-Key`, or the `aorg_admin_session` cookie). Returns 401 when none of those is configured. The same handler serves both ports |
+| `POST /v1/approvals/callback` | Public (`:8080`) and Admin | Approval HMAC signature over the decision body. Used by `--approvals webhook` |
 | `POST /internal/deliver` | Admin (`:8081`) only | Mounted only with `--cluster rendezvous`; constant-time `X-AutoOrg-Cluster-Secret` (`--cluster-secret` / `AORG_CLUSTER_SECRET`, decoupled from `ingress_hmac_secret`) |
 | `GET /openapi.json`, `GET /docs`, `GET /v1/orgs/{orgId}/openapi.json`, `GET /v1/orgs/{orgId}/docs`, `GET /v1/state*`, `GET /v1/memories/*`, `GET /v1/flights`, `GET /v1/approvals/pending`, `GET /ring`, `GET /ui`, `/ui/login`, `/api/bootstrap`, `/api/stream` | Admin (`:8081`) when `--admin-port` is set; otherwise the public port (401, not 404) | `admin_api_key` (`Authorization: Bearer <key>`, `X-AutoOrg-Api-Key`, or the cookie from `POST /ui/login`) **or** verified OIDC/JWT Bearer token |
+| `POST /api/approvals/{requestId}/resolve` | Admin (`:8081`) when `--admin-port` is set; otherwise the public port | Visualizer decision for in-process `interactive` gates. With `approval_hmac_secret`, requires the HMAC signature. With `admin_api_key` or a JWT issuer and no approval HMAC secret, requires that credential (including the `aorg_admin_session` cookie). With none of those set, a local `--ui` session can approve. Deferred inbox gates are completed with `POST /v1/approvals/{id}/decide` |
 | `POST /v1/memories/{name}/curate`, `/api/dispatch`, `/api/memory/{name}/curate`, `/api/approvals/mode` | Admin (`:8081`) only | `X-AutoOrg-Signature` HMAC (`ingress_hmac_secret`) **or** verified OIDC/JWT Bearer token |
 
 ### Split public and internal/admin ports (`--admin-port`)
@@ -459,7 +479,8 @@ aorg-server --mode api \
 | `GET /v1/orgs/{orgId}/memories/{storeName}` & `POST .../curate` | Admin (`:8081`) | Inspect and curate quarantined memory entries for an org |
 | `GET /v1/orgs/{orgId}/flights` | Admin (`:8081`) | Per-org flight log |
 | `GET /v1/approvals/pending` / `GET /v1/orgs/{orgId}/approvals/pending` | Admin (`:8081`) | Cross-org aggregated or single-org Approval Inbox |
-| `POST /v1/orgs/{orgId}/approvals/{id}/decide` / `callback` | Public (`:8080`) | Role-verified (JWT or HMAC) human approval decision for a specific org |
+| `POST /v1/orgs/{orgId}/approvals/{id}/decide` | Public (`:8080`) and Admin | Same credential rule as appliance `decide`: approval HMAC, a verified JWT for the role, or `admin_api_key` when neither a signing secret nor a JWT issuer is configured. Returns 401 when none of those is configured |
+| `POST /v1/orgs/{orgId}/approvals/callback` | Public (`:8080`) and Admin | Webhook callback for one org. Requires a valid approval HMAC signature |
 | `GET /ui` / `GET /api/orgs/{orgId}/topology` | Admin (`:8081`) | Multi-org control-plane dashboard and live per-org topology/state JSON |
 
 **Deploy & upgrade an org via REST (`--mode api`):**
