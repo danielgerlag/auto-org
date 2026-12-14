@@ -64,8 +64,8 @@ public sealed record CounterexampleReplayResult(
 /// Replays a model-checker counterexample against the real <see cref="OrgFabricEngine"/>. Agents, tools, judges,
 /// externs and human roles are scripted from the trace's <see cref="TraceEvent"/>s: agents run through the runtime's
 /// harness and call their real <c>emit_*</c> capability tools, actor pre-commit effects return the recorded values,
-/// and approvals follow the recorded decisions. World inputs and ticks are submitted in trace order; the runtime picks
-/// its own delivery order inside each cascade. The verdict says whether the violated property also fails on the runtime.
+/// and approvals follow the recorded decisions. World inputs are submitted at the step that delivers them and ticks in
+/// trace order; the runtime picks its own delivery order inside each cascade. The verdict says whether the violated property also fails on the runtime.
 /// </summary>
 public static class CounterexampleReplayer
 {
@@ -182,6 +182,8 @@ internal sealed partial class ReplaySession
     private sealed class Injection(int index, TraceEvent ev)
     {
         public int Index { get; } = index;
+        /// <summary>Trace position the input is submitted at: a world input waits for the step that delivers it.</summary>
+        public int At { get; set; } = index;
         public TraceEvent Event { get; } = ev;
         public bool Done { get; set; }
     }
@@ -270,6 +272,8 @@ internal sealed partial class ReplaySession
             }
         }
 
+        DeferWorldInputsToTheirDelivery();
+
         foreach (var turn in _turns)
         {
             if (turn.ResumePoints.Count == 0) continue;
@@ -284,10 +288,42 @@ internal sealed partial class ReplaySession
             }
             foreach (var (effectIndex, suspendedAt, resumedAt) in turn.ResumePoints)
             {
-                var between = _inputs.Where(inp => inp.Index > suspendedAt && inp.Index < resumedAt).ToList();
+                var between = _inputs.Where(inp => inp.At > suspendedAt && inp.At < resumedAt).ToList();
                 if (between.Count > 0) turn.InterleavedBefore[effectIndex] = between;
             }
         }
+    }
+
+    /// <summary>
+    /// The checker can leave a world input pending while later steps run; the runtime delivers an input as soon as it
+    /// is submitted. Submitting each input at the step that delivers it (an actor turn, drop or agent activation on that
+    /// message) reproduces the checker's order. Inputs the trace never delivers stay at their own step.
+    /// </summary>
+    private void DeferWorldInputsToTheirDelivery()
+    {
+        var claimed = new HashSet<int>();
+        foreach (var input in _inputs)
+        {
+            if (input.Event is not WorldInputEvent w) continue;
+            for (int j = input.Index + 1; j < _scenario.Steps.Count; j++)
+            {
+                if (claimed.Contains(j)) continue;
+                bool delivers = _scenario.Steps[j].Event switch
+                {
+                    ActorTurnEvent t => t.Actor == w.Message.Target && SameMessage(t.Message, w.Message),
+                    AgentEmitEvent e => e.Turn == 0 && e.Agent == w.Message.Target && SameMessage(e.Inbound, w.Message),
+                    AgentEscalateEvent x => x.Turn == 0 && x.Agent == w.Message.Target && SameMessage(x.Inbound, w.Message),
+                    _ => false
+                };
+                if (!delivers) continue;
+                claimed.Add(j);
+                input.At = j;
+                break;
+            }
+        }
+        var ordered = _inputs.OrderBy(i => i.At).ThenBy(i => i.Index).ToList();
+        _inputs.Clear();
+        _inputs.AddRange(ordered);
     }
 
     private ActivationScript? FindOpenActivation(string agent, TraceMessage inbound) =>

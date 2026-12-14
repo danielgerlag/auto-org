@@ -60,7 +60,7 @@ VIOLATION: [SafetyInvariant] HashIntegrityInProd
 
 The replay runs the spec on the real `OrgFabricEngine`, not the checker:
 
-- World inputs and ticks are submitted in trace order, in one correlation. Inside each cascade the runtime picks its own delivery order.
+- World inputs and ticks are submitted in trace order, in one correlation. A world input the checker left pending while later steps ran is submitted at the step that delivers it. Inside each cascade the runtime picks its own delivery order.
 - Agents are scripted models behind the runtime's harness. Each activation calls its real `emit_*` tools with the recorded payloads, so key pinning, ACLs, and `max_turns` apply. Tool spend is replayed as calls to the agent's most expensive priced tool, and each emit reports the `AgentStepTokens` bound priced at `AgentStepCostUsd`, so correlation budgets add up the way the checker counts them. A `max_agent_steps` escalation idles until the harness trips `max_turns`.
 - Actor judges, pre-commit tools, and externs return the recorded values in kernel request order. Decision tunables recorded with the trace become the runtime's tunable overrides. Approvals follow the recorded approve, reject, or SLA escalation. Inputs the checker interleaved while a reentrant turn was suspended are delivered while that turn waits on its effect.
 - Safety invariants are checked after every committed actor state. When the kernel's live invariant guard rolls back the violating turn, that counts as reproduced. Temporal properties are checked once the runtime goes quiescent.

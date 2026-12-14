@@ -323,6 +323,51 @@ public sealed class CounterexampleReplayTests
         }
     }
 
+    private const string LateInputSource = """
+        org LateInput version "1.0" {
+          msg Open(id: Id)
+          msg Hit(id: Id, n: Int)
+          actor A keyed_by(id: Id) {
+            state { open: Bool = false hits: Int = 0 }
+            on o: Open from Opener { open = true }
+            on h: Hit from Client {
+              require open
+              hits = hits + 1
+            }
+          }
+          verify V {
+            bounds { Id: {"K1"} n: {1, 2} MaxMailboxes: {3} MaxAgentSteps: {0} }
+            world_emit Client : Hit -> A
+            world_emit Opener : Open -> A
+            invariant OneHit: always forall a in A: a.hits <= 1
+          }
+        }
+        """;
+
+    [Fact]
+    public async Task WorldInputLeftPendingByTheChecker_IsSubmittedWhenTheTraceDeliversIt()
+    {
+        // Hit(1) arrives first but is only delivered after Open; submitting it at step 1 would guard-block it.
+        var hit1 = Msg("Client", "A", "Hit", ("id", "K1"), ("n", 1));
+        var open = Msg("Opener", "A", "Open", ("id", "K1"));
+        var hit2 = Msg("Client", "A", "Hit", ("id", "K1"), ("n", 2));
+        List<VerificationStep> steps =
+        [
+            Step("World:Client", "emit Hit(1)", new WorldInputEvent("Client", hit1)),
+            Step("World:Opener", "emit Open", new WorldInputEvent("Opener", open)),
+            Step("A[K1]", "on Open", new ActorTurnEvent("A", "K1", open, [], TurnOutcome.Committed)),
+            Step("World:Client", "emit Hit(2)", new WorldInputEvent("Client", hit2)),
+            Step("A[K1]", "on Hit(1)", new ActorTurnEvent("A", "K1", hit1, [], TurnOutcome.Committed)),
+            Step("A[K1]", "on Hit(2)", new ActorTurnEvent("A", "K1", hit2, [], TurnOutcome.Committed)),
+        ];
+        var scenario = new CounterexampleScenario("LateInput", "V", "OneHit", "SafetyInvariant", steps);
+
+        var result = await CounterexampleReplayer.ReplayAsync(AorgParser.Parse(LateInputSource), scenario);
+
+        Assert.True(result.Reproduced, result.Describe());
+        Assert.Empty(result.Divergences);
+    }
+
     [Fact]
     public async Task ScenarioWithoutEvents_IsInconclusive()
     {
