@@ -1,3 +1,19 @@
+# json_dir state in a bucket allows one writer. A normal Cloud Run rollout starts the new revision
+# while the old one is still serving, so both would write the bucket. For state_store=gcs the service
+# is replaced instead: the old service stops before the new one starts, at the cost of a short outage
+# on every change to the service template.
+resource "terraform_data" "single_writer" {
+  input = local.is_run && var.state_store == "gcs" ? sha256(jsonencode({
+    image   = local.image
+    env     = local.server_env
+    secrets = local.server_secrets
+    hash    = local.config_hash
+    egress  = var.vpc_egress
+    timeout = var.lb_timeout_sec
+    ingress = var.load_balancer
+  })) : ""
+}
+
 resource "google_cloud_run_v2_service" "server" {
   count               = local.is_run ? 1 : 0
   name                = var.name
@@ -118,6 +134,10 @@ resource "google_cloud_run_v2_service" "server" {
         }
       }
     }
+  }
+
+  lifecycle {
+    replace_triggered_by = [terraform_data.single_writer]
   }
 
   depends_on = [

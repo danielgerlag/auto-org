@@ -127,6 +127,13 @@ else
   access=(--invoker-iam-check)
 fi
 
+# json_dir state allows one writer, and a normal rollout runs the new revision next to the old one.
+# Remove the running service first so the old revision has stopped before the new one starts.
+if g run services describe "$SERVICE" --region "$REGION" >/dev/null 2>&1; then
+  echo "Stopping the running service $SERVICE before the update (json_dir allows one writer)"
+  g run services delete "$SERVICE" --region "$REGION" >/dev/null
+fi
+
 echo "Deploying Cloud Run service $SERVICE"
 g run deploy "$SERVICE" --region "$REGION" --image "$image" --service-account "$sa" \
   --execution-environment gen2 --cpu 1 --memory 1Gi --no-cpu-throttling --cpu-boost \
