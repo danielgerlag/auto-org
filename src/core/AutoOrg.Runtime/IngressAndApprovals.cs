@@ -3,6 +3,7 @@ using System.Net;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using AutoOrg.Core;
 
 namespace AutoOrg.Runtime;
@@ -50,7 +51,6 @@ public sealed class SignedApprovalVerifier
 {
     private const string GateBoundDomain = "autoorg.approval.v2";
     private static readonly TimeSpan LegacyConsumedRetention = TimeSpan.FromDays(30);
-    private const int MaxConsumedEntries = 100_000;
 
     private readonly string _orgName;
     private readonly byte[] _secretKey;
@@ -58,14 +58,19 @@ public sealed class SignedApprovalVerifier
     private readonly Dictionary<string, HashSet<string>> _rolePrincipals;
     private readonly bool _requireGateBound;
     private readonly TimeProvider _time;
-    private readonly Dictionary<string, DateTimeOffset> _consumed = new(StringComparer.Ordinal);
+    private readonly IApprovalSignatureLedger _consumed;
 
+    /// <param name="consumedSignatures">
+    /// Where used signatures are recorded. Defaults to a process-local ledger; pass a shared durable one so replay
+    /// protection survives restarts and spans replicas.
+    /// </param>
     public SignedApprovalVerifier(
         string orgName,
         string hmacSecret,
         IReadOnlyDictionary<string, IEnumerable<string>>? rolePrincipals = null,
         bool requireGateBound = false,
-        TimeProvider? timeProvider = null)
+        TimeProvider? timeProvider = null,
+        IApprovalSignatureLedger? consumedSignatures = null)
     {
         if (string.IsNullOrWhiteSpace(hmacSecret))
             throw new ArgumentException("HMAC secret must not be empty.", nameof(hmacSecret));
@@ -73,6 +78,7 @@ public sealed class SignedApprovalVerifier
         _secretKey = Encoding.UTF8.GetBytes(hmacSecret);
         _requireGateBound = requireGateBound;
         _time = timeProvider ?? TimeProvider.System;
+        _consumed = consumedSignatures ?? new InMemoryApprovalSignatureLedger();
         _enforceRolePolicy = rolePrincipals is not null;
         _rolePrincipals = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
         if (rolePrincipals is not null)
@@ -120,6 +126,7 @@ public sealed class SignedApprovalVerifier
 
     /// <summary>
     /// Records a verified decision as used. Returns false when the same signature already resolved a gate.
+    /// The record is kept until the decision's <c>expiresAt</c> (v2) or for a fixed retention (legacy v1).
     /// </summary>
     public bool TryConsume(SignedApprovalDecision decision, out string error)
     {
@@ -127,33 +134,32 @@ public sealed class SignedApprovalVerifier
         var retainUntil = decision.ExpiresAtUnix is { } exp
             ? DateTimeOffset.FromUnixTimeSeconds(exp)
             : now + LegacyConsumedRetention;
-        var id = decision.SignatureHex.Trim().ToLowerInvariant();
-        lock (_consumed)
+        if (!_consumed.TryRecord(SignatureId(decision), retainUntil, now))
         {
-            if (_consumed.TryGetValue(id, out var until) && until > now)
-            {
-                error = "Approval decision signature was already used.";
-                return false;
-            }
-            if (_consumed.Count >= MaxConsumedEntries)
-            {
-                foreach (var stale in _consumed.Where(kv => kv.Value <= now).Select(kv => kv.Key).ToList())
-                    _consumed.Remove(stale);
-                if (_consumed.Count >= MaxConsumedEntries)
-                    _consumed.Remove(_consumed.MinBy(kv => kv.Value).Key);
-            }
-            _consumed[id] = retainUntil;
+            error = "Approval decision signature was already used.";
+            return false;
         }
         error = "";
         return true;
     }
 
     public bool IsConsumed(SignedApprovalDecision decision)
+        => _consumed.Contains(SignatureId(decision), _time.GetUtcNow());
+
+    /// <summary>
+    /// Verifies a decision and records its signature as used, the shared path for every endpoint that resolves a gate
+    /// directly. <paramref name="conflict"/> is set when the signature was valid but already used.
+    /// </summary>
+    public bool TryAccept(SignedApprovalDecision decision, out string error, out bool conflict)
     {
-        var id = decision.SignatureHex.Trim().ToLowerInvariant();
-        lock (_consumed)
-            return _consumed.TryGetValue(id, out var until) && until > _time.GetUtcNow();
+        conflict = false;
+        if (!TryVerify(decision, out error))
+            return false;
+        conflict = !TryConsume(decision, out error);
+        return !conflict;
     }
+
+    private static string SignatureId(SignedApprovalDecision decision) => decision.SignatureHex.Trim().ToLowerInvariant();
 
     private static bool MatchesPrincipalPattern(string pattern, string principalId)
     {
@@ -303,6 +309,67 @@ public sealed class SignedApprovalVerifier
         var actual = Encoding.ASCII.GetBytes(headerValue.Trim().ToLowerInvariant());
         return expected.Length == actual.Length && CryptographicOperations.FixedTimeEquals(expected, actual);
     }
+}
+
+/// <summary>Record of approval signatures that already resolved a gate.</summary>
+public interface IApprovalSignatureLedger
+{
+    /// <summary>Records <paramref name="signature"/> until <paramref name="retainUntil"/>; false when it is already recorded and unexpired.</summary>
+    bool TryRecord(string signature, DateTimeOffset retainUntil, DateTimeOffset now);
+    bool Contains(string signature, DateTimeOffset now);
+}
+
+/// <summary>Process-local, bounded signature ledger. Replay protection lasts until the process restarts.</summary>
+public sealed class InMemoryApprovalSignatureLedger : IApprovalSignatureLedger
+{
+    private const int MaxEntries = 100_000;
+    private readonly Dictionary<string, DateTimeOffset> _entries = new(StringComparer.Ordinal);
+
+    public bool TryRecord(string signature, DateTimeOffset retainUntil, DateTimeOffset now)
+    {
+        lock (_entries)
+        {
+            if (_entries.TryGetValue(signature, out var until) && until > now)
+                return false;
+            if (_entries.Count >= MaxEntries)
+            {
+                foreach (var stale in _entries.Where(kv => kv.Value <= now).Select(kv => kv.Key).ToList())
+                    _entries.Remove(stale);
+                if (_entries.Count >= MaxEntries)
+                    _entries.Remove(_entries.MinBy(kv => kv.Value).Key);
+            }
+            _entries[signature] = retainUntil;
+            return true;
+        }
+    }
+
+    public bool Contains(string signature, DateTimeOffset now)
+    {
+        lock (_entries)
+            return _entries.TryGetValue(signature, out var until) && until > now;
+    }
+}
+
+/// <summary>
+/// Reads the gate-binding fields (<c>requestId</c>, <c>actorKey</c>, <c>expiresAt</c>) of a decide/resolve body,
+/// so a decision can address one gate and carry the gate-bound (v2) signature inputs.
+/// </summary>
+public static class ApprovalDecisionBinding
+{
+    public static long? ExpiresAt(JsonObject body)
+        => body["expiresAt"] is JsonValue v && v.TryGetValue<long>(out var unix) ? unix : null;
+
+    /// <summary>
+    /// <paramref name="requestId"/> and <paramref name="actorKey"/> are the addressed gate's values and win over the body,
+    /// so a signature for one gate cannot resolve another; pass null to take them from the body.
+    /// </summary>
+    public static SignedApprovalDecision Bind(SignedApprovalDecision decision, JsonObject body, string? requestId, string? actorKey)
+        => decision with
+        {
+            RequestId = requestId ?? body["requestId"]?.GetValue<string>(),
+            ActorKey = actorKey ?? body["actorKey"]?.GetValue<string>(),
+            ExpiresAtUnix = ExpiresAt(body)
+        };
 }
 
 /// <summary>

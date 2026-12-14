@@ -3,8 +3,11 @@ using System.Text;
 using System.Text.RegularExpressions;
 using AutoOrg.Core;
 using AutoOrg.Persistence.AzureStorage;
+using AutoOrg.Persistence.Cosmos;
+using Microsoft.Azure.Cosmos;
 using AutoOrg.Persistence.Postgres;
 using AutoOrg.Runtime;
+using AutoOrg.Server;
 using AutoOrg.Runtime.Foundry;
 using Azure;
 using Azure.Data.Tables;
@@ -24,6 +27,16 @@ public sealed class PersistenceProviderFactAttribute : FactAttribute
     }
 }
 
+public sealed class CosmosProviderFactAttribute : FactAttribute
+{
+    public CosmosProviderFactAttribute()
+    {
+        if (Environment.GetEnvironmentVariable("AUTOORG_RUN_PERSISTENCE") != "1"
+            || string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("AUTOORG_PERSISTENCE_COSMOS")))
+            Skip = "Cosmos contracts require AUTOORG_RUN_PERSISTENCE=1 and AUTOORG_PERSISTENCE_COSMOS pointing at a disposable emulator.";
+    }
+}
+
 public sealed class PersistenceProviderContractTests
 {
     private static string Required(string name)
@@ -40,6 +53,7 @@ public sealed class PersistenceProviderContractTests
         try
         {
             await PersistenceContractTests.AssertActorMutations(first, actor);
+            await PersistenceContractTests.AssertCrossProcessBatchLeases(first, second, actor);
             var held = await first.AcquireDistributedLockAsync(actor, "key");
             var waiting = second.AcquireDistributedLockAsync(actor, "key");
             try
@@ -64,8 +78,38 @@ public sealed class PersistenceProviderContractTests
         {
             await using var conn = new NpgsqlConnection(connection);
             await conn.OpenAsync();
-            await using var cleanup = new NpgsqlCommand("DELETE FROM autoorg_actors WHERE actor_name=@a", conn);
+            await using var cleanup = new NpgsqlCommand("DELETE FROM autoorg_actors WHERE actor_name=@a; DELETE FROM autoorg_outbox_claims WHERE actor_name=@a", conn);
             cleanup.Parameters.AddWithValue("a", actor); await cleanup.ExecuteNonQueryAsync();
+        }
+    }
+
+    [PersistenceProviderFact]
+    public void PostgresApprovalSignatureLedgerIsSharedAndExpires()
+    {
+        var connection = Required("AUTOORG_PERSISTENCE_POSTGRES");
+        var scope = "contracts_" + Guid.NewGuid().ToString("N");
+        var db = PostgresConnectionSource.ForConnectionString(connection);
+        var replicaA = new PostgresApprovalSignatureLedger(db, scope);
+        var replicaB = new PostgresApprovalSignatureLedger(db, scope);
+        var otherOrg = new PostgresApprovalSignatureLedger(db, scope + "_other");
+        var now = DateTimeOffset.UtcNow;
+        try
+        {
+            Assert.True(replicaA.TryRecord("sig", now.AddMinutes(5), now));
+            Assert.False(replicaB.TryRecord("sig", now.AddMinutes(5), now));
+            Assert.True(replicaB.Contains("sig", now));
+            Assert.True(otherOrg.TryRecord("sig", now.AddMinutes(5), now));
+
+            Assert.True(replicaA.TryRecord("expired", now.AddSeconds(-1), now));
+            Assert.False(replicaB.Contains("expired", now));
+            Assert.True(replicaB.TryRecord("expired", now.AddMinutes(5), now));
+        }
+        finally
+        {
+            using var conn = new NpgsqlConnection(connection);
+            conn.Open();
+            using var cleanup = new NpgsqlCommand("DELETE FROM autoorg_consumed_approvals WHERE scope LIKE @s", conn);
+            cleanup.Parameters.AddWithValue("s", scope + "%"); cleanup.ExecuteNonQuery();
         }
     }
 
@@ -138,6 +182,7 @@ public sealed class PersistenceProviderContractTests
         {
             var actorStore = new AzureTableActorStateStore(connection, table);
             await PersistenceContractTests.AssertActorMutations(actorStore);
+            await PersistenceContractTests.AssertCrossProcessBatchLeases(actorStore, new AzureTableActorStateStore(connection, table), "Leases");
             var kv = new AzureTableMemoryBackend("a/b", MemoryKind.Kv, connection, table);
             var other = new AzureTableMemoryBackend("a_b", MemoryKind.Kv, connection, table);
             kv.WriteOrAppend("key", "old", "author");
@@ -153,6 +198,22 @@ public sealed class PersistenceProviderContractTests
             Assert.Empty(kv.Query("key", 0));
         }
         finally { await new TableClient(connection, table).DeleteAsync(); }
+    }
+
+    [CosmosProviderFact]
+    public async Task CosmosConditionalActorAcknowledgementsAndBatchLeases()
+    {
+        var connection = Required("AUTOORG_PERSISTENCE_COSMOS");
+        using var client = new CosmosClient(connection, new CosmosClientOptions { ConnectionMode = ConnectionMode.Gateway, LimitToEndpoint = true });
+        const string database = "autoorg";
+        var container = "contracts-" + Guid.NewGuid().ToString("N");
+        try
+        {
+            var store = new CosmosActorStateStore(client, database, container);
+            await PersistenceContractTests.AssertActorMutations(store);
+            await PersistenceContractTests.AssertCrossProcessBatchLeases(store, new CosmosActorStateStore(client, database, container), "Leases");
+        }
+        finally { await client.GetDatabase(database).GetContainer(container).DeleteContainerAsync(); }
     }
 
     [PersistenceProviderFact]

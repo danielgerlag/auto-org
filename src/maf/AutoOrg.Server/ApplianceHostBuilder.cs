@@ -123,7 +123,8 @@ public static class ApplianceHostBuilder
             ? new SignedApprovalVerifier(
                 bundle.Spec.Name,
                 serverCfg.ApprovalHmacSecret,
-                serverCfg.ApprovalRolePrincipals?.ToDictionary(kv => kv.Key, kv => (IEnumerable<string>)kv.Value, StringComparer.Ordinal))
+                serverCfg.ApprovalRolePrincipals?.ToDictionary(kv => kv.Key, kv => (IEnumerable<string>)kv.Value, StringComparer.Ordinal),
+                consumedSignatures: ApprovalSignatureLedgers.Create(config, bundle.Spec.Name))
             : null;
 
         var approvalBroker = new InteractiveApprovalBroker { InteractiveMode = approvalMode == "interactive" };
@@ -647,7 +648,7 @@ public static class ApplianceHostBuilder
             string sig = obj["signatureHex"]?.GetValue<string>() ?? "";
 
             if (webhookBroker is not null)
-                return ApprovalDecisionBinding.SubmitWebhookDecision(webhookBroker, requestId, obj, principal, approved, reason, sig);
+                return WebhookApprovalDecisions.SubmitWebhookDecision(webhookBroker, requestId, obj, principal, approved, reason, sig);
 
             if (string.IsNullOrWhiteSpace(requestId))
                 return Results.Json(new { resolved = false, error = "Missing requestId." }, statusCode: 400);
@@ -681,10 +682,8 @@ public static class ApplianceHostBuilder
                 var decision = ApprovalDecisionBinding.Bind(new SignedApprovalDecision(
                     pendingUi.CorrelationId, pendingUi.ActorName, pendingUi.RoleName,
                     pendingUi.BoundHash, principal, approved, reason, sig), obj, requestId, pendingUi.ActorKey);
-                if (!approvalVerifier.TryVerify(decision, out var err))
-                    return Results.Json(new { resolved = false, error = err }, statusCode: 403);
-                if (!approvalVerifier.TryConsume(decision, out err))
-                    return Results.Json(new { resolved = false, error = err }, statusCode: 409);
+                if (!approvalVerifier.TryAccept(decision, out var err, out var reused))
+                    return Results.Json(new { resolved = false, error = err }, statusCode: reused ? 409 : 403);
             }
             else if (security.JwtEnabled)
             {

@@ -346,12 +346,14 @@ public sealed class AzureTableMemoryBackend : IMemoryStoreBackend
 public sealed class AzureTableActorStateStore : IActorStateStore
 {
     private readonly TableClient _table;
-    public string Capabilities => "durable Azure Table; conditional atomic record mutation; single-writer turns; at-least-once delivery";
+    private readonly ConditionalBatchLeases _leases;
+    public string Capabilities => "durable Azure Table; conditional atomic record mutation; ETag-conditional outbox leases; single-writer turns; at-least-once delivery";
 
     public AzureTableActorStateStore(string connectionString, string tableName = "AutoOrgActors")
     {
         _table = new TableClient(connectionString, tableName);
         _table.CreateIfNotExists();
+        _leases = new ConditionalBatchLeases(new AzureTableBatchLeaseRecords(_table));
     }
 
     public async Task<IReadOnlyList<ActorPersistedEntry>> LoadAllAsync(
@@ -406,12 +408,84 @@ public sealed class AzureTableActorStateStore : IActorStateStore
         }
     }
 
-    public Task AcknowledgeAsync(
+    public async Task AcknowledgeAsync(
         string actorName,
         string key,
         string batchId,
         CancellationToken ct = default)
-        => MutateAsync(actorName, key, raw => raw is null ? null : ActorStateCodec.RemoveBatch(raw, batchId), ct);
+    {
+        await MutateAsync(actorName, key, raw => raw is null ? null : ActorStateCodec.RemoveBatch(raw, batchId), ct).ConfigureAwait(false);
+        await _leases.ForgetAsync(actorName, key, batchId, ct).ConfigureAwait(false);
+    }
+
+    public async Task<IReadOnlyList<ActorPersistedEntry>> LoadStalePendingOutboxesAsync(
+        IReadOnlyDictionary<string, ActorDecl> actors, TimeSpan minAge, CancellationToken ct = default)
+        => await _leases.FilterUnleasedStaleAsync(await LoadAllAsync(actors, ct).ConfigureAwait(false), minAge, ct).ConfigureAwait(false);
+
+    public Task<bool> TryClaimBatchAsync(string actorName, string key, string batchId, string owner, TimeSpan lease, CancellationToken ct = default)
+        => _leases.TryClaimAsync(actorName, key, batchId, owner, lease, ct);
+
+    public Task ReleaseBatchClaimAsync(string actorName, string key, string batchId, string owner, CancellationToken ct = default)
+        => _leases.ReleaseAsync(actorName, key, batchId, owner, ct);
+}
+
+/// <summary>
+/// Outbox lease entities stored in the actor table under the actor's partition. Their row keys contain <c>~</c>,
+/// which <see cref="AzureTableMemoryBackend.EncodeKey"/> never produces, and they carry no <c>PayloadJson</c>,
+/// so actor scans skip them.
+/// </summary>
+internal sealed class AzureTableBatchLeaseRecords(TableClient table) : IBatchLeaseRecords
+{
+    private static (string Pk, string Rk) Keys(string actorName, string key, string batchId)
+        => (AzureTableMemoryBackend.EncodeKey(actorName),
+            AzureTableMemoryBackend.EncodeKey(key) + "~outbox-claim~" + AzureTableMemoryBackend.EncodeKey(batchId));
+
+    public async Task<BatchLeaseRecord?> ReadAsync(string actorName, string key, string batchId, CancellationToken ct)
+    {
+        var (pk, rk) = Keys(actorName, key, batchId);
+        var entity = await table.GetEntityIfExistsAsync<TableEntity>(pk, rk, cancellationToken: ct).ConfigureAwait(false);
+        if (!entity.HasValue) return null;
+        return new BatchLeaseRecord(
+            entity.Value!.GetString("ClaimedBy") ?? "",
+            DateTimeOffset.FromUnixTimeMilliseconds(entity.Value.GetInt64("ClaimedUntilMs") ?? 0),
+            entity.Value.ETag.ToString());
+    }
+
+    public async Task<bool> TryCreateAsync(string actorName, string key, string batchId, string owner, DateTimeOffset until, CancellationToken ct)
+    {
+        try
+        {
+            await table.AddEntityAsync(Entity(actorName, key, batchId, owner, until), ct).ConfigureAwait(false);
+            return true;
+        }
+        catch (RequestFailedException ex) when (ex.Status == 409) { return false; }
+    }
+
+    public async Task<bool> TryReplaceAsync(string actorName, string key, string batchId, string owner, DateTimeOffset until, string etag, CancellationToken ct)
+    {
+        try
+        {
+            await table.UpdateEntityAsync(Entity(actorName, key, batchId, owner, until), new ETag(etag), TableUpdateMode.Replace, ct).ConfigureAwait(false);
+            return true;
+        }
+        catch (RequestFailedException ex) when (ex.Status is 412 or 404) { return false; }
+    }
+
+    public async Task DeleteAsync(string actorName, string key, string batchId, string? etag, CancellationToken ct)
+    {
+        var (pk, rk) = Keys(actorName, key, batchId);
+        try
+        {
+            await table.DeleteEntityAsync(pk, rk, etag is null ? ETag.All : new ETag(etag), ct).ConfigureAwait(false);
+        }
+        catch (RequestFailedException ex) when (ex.Status is 412 or 404) { }
+    }
+
+    private static TableEntity Entity(string actorName, string key, string batchId, string owner, DateTimeOffset until)
+    {
+        var (pk, rk) = Keys(actorName, key, batchId);
+        return new TableEntity(pk, rk) { ["ClaimedBy"] = owner, ["ClaimedUntilMs"] = until.ToUnixTimeMilliseconds() };
+    }
 }
 
 public sealed class AzureTableAgentThreadStore : IAgentThreadStore

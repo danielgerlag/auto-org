@@ -150,7 +150,8 @@ public static class ControlPlaneHostBuilder
                 ? new SignedApprovalVerifier(
                     bundle.Spec.Name,
                     srvCfg.ApprovalHmacSecret,
-                    srvCfg.ApprovalRolePrincipals?.ToDictionary(kv => kv.Key, kv => (IEnumerable<string>)kv.Value, StringComparer.Ordinal))
+                    srvCfg.ApprovalRolePrincipals?.ToDictionary(kv => kv.Key, kv => (IEnumerable<string>)kv.Value, StringComparer.Ordinal),
+                    consumedSignatures: ApprovalSignatureLedgers.Create(cfg, rec.OrgId))
                 : null;
 
             var broker = new InteractiveApprovalBroker { InteractiveMode = approvalMode == "interactive" };
@@ -851,10 +852,8 @@ public static class ControlPlaneHostBuilder
                 var dec = ApprovalDecisionBinding.Bind(
                     new SignedApprovalDecision(pendingUi.CorrelationId, pendingUi.ActorName, pendingUi.RoleName, pendingUi.BoundHash, principal, approved, reason, sig),
                     obj, requestId, pendingUi.ActorKey);
-                if (!m.ApprovalVerifier.TryVerify(dec, out var err))
-                    return Results.Json(new { resolved = false, error = err }, statusCode: 403);
-                if (!m.ApprovalVerifier.TryConsume(dec, out err))
-                    return Results.Json(new { resolved = false, error = err }, statusCode: 409);
+                if (!m.ApprovalVerifier.TryAccept(dec, out var err, out var reused))
+                    return Results.Json(new { resolved = false, error = err }, statusCode: reused ? 409 : 403);
             }
             else if (sec.JwtEnabled)
             {

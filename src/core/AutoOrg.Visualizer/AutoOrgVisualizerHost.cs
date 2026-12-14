@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Reflection;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Threading.Channels;
 using AutoOrg.Core;
 using AutoOrg.Runtime.Foundry;
@@ -275,22 +276,23 @@ public static class AutoOrgVisualizerHost
             var (denied, rawBody) = await ReadAuthorizedWriteAsync(ctx);
             if (denied is not null)
                 return denied;
-            using var doc = JsonDocument.Parse(rawBody);
-            var root = doc.RootElement;
-            bool approved = !root.TryGetProperty("approved", out var ap) || ap.GetBoolean();
-            string principal = root.TryGetProperty("principal", out var pr) && pr.GetString() is { Length: > 0 } p ? p : "human.operator@local";
-            string reason = root.TryGetProperty("reason", out var rs) && rs.GetString() is { Length: > 0 } r ? r : (approved ? "Approved in Live Visualizer" : "Rejected in Live Visualizer");
+            if (JsonNode.Parse(rawBody) is not JsonObject body)
+                return Results.Json(new { resolved = false, error = "Expected a JSON object." }, statusCode: 400);
+            bool approved = body["approved"] is null || body["approved"]!.GetValue<bool>();
+            string principal = body["principal"]?.GetValue<string>() is { Length: > 0 } p ? p : "human.operator@local";
+            string reason = body["reason"]?.GetValue<string>() is { Length: > 0 } r ? r : (approved ? "Approved in Live Visualizer" : "Rejected in Live Visualizer");
 
             if (options.ApprovalVerifier is not null)
             {
                 var pending = options.ApprovalBroker.GetPending().FirstOrDefault(x => x.RequestId == requestId);
                 if (pending is null) return Results.NotFound(new { resolved = false });
-                var sig = root.TryGetProperty("signatureHex", out var sh) ? sh.GetString() ?? "" : "";
-                var decision = new SignedApprovalDecision(
-                    pending.CorrelationId, pending.ActorName, pending.RoleName,
-                    pending.BoundHash, principal, approved, reason, sig);
-                if (!options.ApprovalVerifier.TryVerify(decision, out var err))
-                    return Results.Json(new { resolved = false, error = err }, statusCode: 403);
+                var decision = ApprovalDecisionBinding.Bind(
+                    new SignedApprovalDecision(
+                        pending.CorrelationId, pending.ActorName, pending.RoleName,
+                        pending.BoundHash, principal, approved, reason, body["signatureHex"]?.GetValue<string>() ?? ""),
+                    body, requestId, pending.ActorKey);
+                if (!options.ApprovalVerifier.TryAccept(decision, out var err, out var reused))
+                    return Results.Json(new { resolved = false, error = err }, statusCode: reused ? 409 : 403);
             }
             else if (options.AuthorizeUnsignedApproval is not null)
             {

@@ -206,6 +206,121 @@ public sealed class OutboxLeaseAndApprovalGateTests
         await engine.SubmitExternalAsync("corr", "Client", "Worker", "Job", new() { ["id"] = "k" }, envelopeId: "task-2");
         Assert.Equal(2, engine.GetActorState("Sink", "k")!["results"]);
     }
+
+    /// <summary>ETag-guarded lease records, like a Cosmos container or Azure table.</summary>
+    private sealed class FakeLeaseRecords : IBatchLeaseRecords
+    {
+        private readonly Dictionary<string, BatchLeaseRecord> _rows = new();
+        private int _version;
+        /// <summary>Runs after a read and before the next conditional write, to stage a competing writer.</summary>
+        public Action? BeforeWrite { get; set; }
+
+        private static string Id(string a, string k, string b) => $"{a}\n{k}\n{b}";
+        private string NextETag() => (++_version).ToString();
+        private void Interleave() { var hook = BeforeWrite; BeforeWrite = null; hook?.Invoke(); }
+
+        public void Put(string a, string k, string b, string owner, DateTimeOffset until) => _rows[Id(a, k, b)] = new(owner, until, NextETag());
+
+        public Task<BatchLeaseRecord?> ReadAsync(string a, string k, string b, CancellationToken ct)
+            => Task.FromResult(_rows.GetValueOrDefault(Id(a, k, b)));
+
+        public Task<bool> TryCreateAsync(string a, string k, string b, string owner, DateTimeOffset until, CancellationToken ct)
+        {
+            Interleave();
+            return Task.FromResult(_rows.TryAdd(Id(a, k, b), new(owner, until, NextETag())));
+        }
+
+        public Task<bool> TryReplaceAsync(string a, string k, string b, string owner, DateTimeOffset until, string etag, CancellationToken ct)
+        {
+            Interleave();
+            if (!_rows.TryGetValue(Id(a, k, b), out var row) || row.ETag != etag) return Task.FromResult(false);
+            _rows[Id(a, k, b)] = new(owner, until, NextETag());
+            return Task.FromResult(true);
+        }
+
+        public Task DeleteAsync(string a, string k, string b, string? etag, CancellationToken ct)
+        {
+            if (_rows.TryGetValue(Id(a, k, b), out var row) && (etag is null || row.ETag == etag))
+                _rows.Remove(Id(a, k, b));
+            return Task.CompletedTask;
+        }
+    }
+
+    [Fact]
+    public async Task ConditionalBatchLeases_ClaimRenewExpireAndReleaseLikeTheSqlClaimTable()
+    {
+        var clock = new ManualClock();
+        var leases = new ConditionalBatchLeases(new FakeLeaseRecords(), clock);
+        var lease = TimeSpan.FromSeconds(30);
+
+        Assert.True(await leases.TryClaimAsync("A", "k", "b1", "pod-a", lease, default));
+        Assert.False(await leases.TryClaimAsync("A", "k", "b1", "pod-b", lease, default));
+        Assert.True(await leases.TryClaimAsync("A", "k", "b2", "pod-b", lease, default));
+
+        clock.Now += TimeSpan.FromSeconds(20);
+        Assert.True(await leases.TryClaimAsync("A", "k", "b1", "pod-a", lease, default));
+        clock.Now += TimeSpan.FromSeconds(20);
+        Assert.False(await leases.TryClaimAsync("A", "k", "b1", "pod-b", lease, default));
+        Assert.True(await leases.IsHeldAsync("A", "k", "b1", default));
+
+        await leases.ReleaseAsync("A", "k", "b1", "pod-b", default);
+        Assert.True(await leases.IsHeldAsync("A", "k", "b1", default));
+        await leases.ReleaseAsync("A", "k", "b1", "pod-a", default);
+        Assert.False(await leases.IsHeldAsync("A", "k", "b1", default));
+        Assert.True(await leases.TryClaimAsync("A", "k", "b1", "pod-b", lease, default));
+
+        clock.Now += TimeSpan.FromSeconds(31);
+        Assert.False(await leases.IsHeldAsync("A", "k", "b1", default));
+        Assert.True(await leases.TryClaimAsync("A", "k", "b1", "pod-a", lease, default));
+        Assert.False(await leases.TryClaimAsync("A", "k", "b1", "pod-b", lease, default));
+
+        await leases.ForgetAsync("A", "k", "b1", default);
+        Assert.True(await leases.TryClaimAsync("A", "k", "b1", "pod-b", lease, default));
+    }
+
+    [Fact]
+    public async Task ConditionalBatchLeases_OnlyOneDelivererWinsARace()
+    {
+        var clock = new ManualClock();
+        var records = new FakeLeaseRecords();
+        var leases = new ConditionalBatchLeases(records, clock);
+        var lease = TimeSpan.FromSeconds(30);
+
+        records.BeforeWrite = () => records.Put("A", "k", "b", "pod-b", clock.Now + lease);
+        Assert.False(await leases.TryClaimAsync("A", "k", "b", "pod-a", lease, default));
+
+        records.Put("A", "k", "expired", "crashed", clock.Now - TimeSpan.FromSeconds(1));
+        records.BeforeWrite = () => records.Put("A", "k", "expired", "pod-b", clock.Now + lease);
+        Assert.False(await leases.TryClaimAsync("A", "k", "expired", "pod-a", lease, default));
+        Assert.False(await leases.TryClaimAsync("A", "k", "expired", "pod-a", lease, default));
+    }
+
+    [Fact]
+    public async Task ConditionalBatchLeases_ReaperSkipsBatchesUnderALiveLease()
+    {
+        var clock = new ManualClock();
+        var leases = new ConditionalBatchLeases(new FakeLeaseRecords(), clock);
+        var actor = Bundle(GateSource).Spec.Actors[0];
+        var old = clock.Now - TimeSpan.FromMinutes(5);
+        ActorDeliveryBatch Batch(string id, DateTimeOffset created) => new(id, "in-" + id, "corr", created, "law", [], new Dictionary<string, object?>(), [], []);
+        var entry = new ActorPersistedEntry(actor.Name, "k", ActorInstanceState.CreateInitial(actor),
+            [Batch("leased", old), Batch("free", old), Batch("fresh", clock.Now)]);
+        Assert.True(await leases.TryClaimAsync(actor.Name, "k", "leased", "pod-a", TimeSpan.FromSeconds(30), default));
+
+        var stale = Assert.Single(await leases.FilterUnleasedStaleAsync([entry], TimeSpan.FromMinutes(1), default));
+        Assert.Equal("free", Assert.Single(stale.PendingBatches).BatchId);
+
+        clock.Now += TimeSpan.FromSeconds(31);
+        stale = Assert.Single(await leases.FilterUnleasedStaleAsync([entry], TimeSpan.FromMinutes(1), default));
+        Assert.Equal(["leased", "free"], stale.PendingBatches.Select(b => b.BatchId));
+    }
+}
+
+/// <summary>A clock tests move by hand.</summary>
+internal sealed class ManualClock : TimeProvider
+{
+    public DateTimeOffset Now { get; set; } = DateTimeOffset.UnixEpoch.AddDays(20_000);
+    public override DateTimeOffset GetUtcNow() => Now;
 }
 
 public sealed class GateBoundApprovalTests
@@ -273,5 +388,28 @@ public sealed class GateBoundApprovalTests
         Assert.False(broker.TrySubmitSignedDecision(expired, out err, out _));
         Assert.Contains("expired", err);
         Assert.False(later.IsCompleted);
+    }
+
+    [Fact]
+    public void ConsumedSignatures_AreSharedThroughTheLedger_UntilTheDecisionExpires()
+    {
+        var clock = new ManualClock();
+        var ledger = new InMemoryApprovalSignatureLedger();
+        var replicaA = new SignedApprovalVerifier("Org", "secret", timeProvider: clock, consumedSignatures: ledger);
+        var replicaB = new SignedApprovalVerifier("Org", "secret", timeProvider: clock, consumedSignatures: ledger);
+        var exp = clock.Now.AddMinutes(5).ToUnixTimeSeconds();
+        var decision = new SignedApprovalDecision("corr", "Gate", "Lead", "hash", "lead@x", true, "ok",
+            replicaA.SignGate("corr", "Gate", "a", "Lead", "hash", "gate-1", "lead@x", true, exp))
+        { RequestId = "gate-1", ActorKey = "a", ExpiresAtUnix = exp };
+
+        Assert.True(replicaA.TryAccept(decision, out var err, out _), err);
+        Assert.False(replicaB.TryAccept(decision, out _, out var reused));
+        Assert.True(reused);
+        Assert.True(replicaB.IsConsumed(decision));
+        Assert.False(replicaB.TryAccept(decision with { SignatureHex = "00" }, out _, out reused));
+        Assert.False(reused);
+
+        clock.Now = DateTimeOffset.FromUnixTimeSeconds(exp + 1);
+        Assert.False(replicaB.IsConsumed(decision));
     }
 }

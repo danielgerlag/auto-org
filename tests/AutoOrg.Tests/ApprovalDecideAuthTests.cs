@@ -556,6 +556,71 @@ public sealed class ApprovalDecideAuthTests
     }
 
     [Fact]
+    public async Task VisualizerResolve_AcceptsGateBoundSignatures_AndRefusesReusedOnes()
+    {
+        var tmp = NewDir();
+        try
+        {
+            var spec = await WriteSpec(tmp);
+            var bindings = Path.Combine(tmp, "ui-signed.toml");
+            const string adminKey = "ui-admin-key";
+            const string secret = "ui-approval-secret";
+            await File.WriteAllTextAsync(bindings, $"""
+                [server]
+                admin_api_key = "{adminKey}"
+                approval_hmac_secret = "{secret}"
+                """);
+            var port = FreePort();
+            await using var server = await Start(spec, bindings, port, adminPort: null, "interactive", ui: true);
+            using var http = Client(port);
+            var verifier = new SignedApprovalVerifier("DeferredGate", secret);
+
+            Task<HttpResponseMessage> Claim(string envelopeId) => http.PostAsync("/v1/ingress/Gate/Claim", new StringContent(JsonSerializer.Serialize(new
+            {
+                correlationId = "C-UI",
+                sender = "Employee",
+                envelopeId,
+                payload = new { claim_id = "C-UI", amount_usd = 300 }
+            }), Encoding.UTF8, "application/json"));
+
+            var firstClaim = Claim("env-ui-1");
+            var firstGate = await WaitForRequestId(http, "/v1/approvals/pending", adminKey);
+            Assert.Equal(HttpStatusCode.Forbidden, (await PostDecide(http, $"/api/approvals/{firstGate}/resolve", apiKey: adminKey)).Status);
+            var legacyReject = JsonSerializer.Serialize(new
+            {
+                approved = false,
+                principal = "cfo@finance.corp",
+                signatureHex = verifier.Sign("C-UI", "Gate", "FinanceLead", "C-UI", "cfo@finance.corp", false)
+            });
+            Assert.Equal(HttpStatusCode.OK, (await PostDecide(http, $"/api/approvals/{firstGate}/resolve", apiKey: adminKey, body: legacyReject)).Status);
+            (await firstClaim).Dispose();
+
+            var secondClaim = Claim("env-ui-2");
+            var secondGate = await WaitForRequestId(http, "/v1/approvals/pending", adminKey);
+            Assert.NotEqual(firstGate, secondGate);
+            Assert.Equal(HttpStatusCode.Conflict, (await PostDecide(http, $"/api/approvals/{secondGate}/resolve", apiKey: adminKey, body: legacyReject)).Status);
+
+            var expiresAt = DateTimeOffset.UtcNow.AddMinutes(5).ToUnixTimeSeconds();
+            string GateBody(string requestId) => JsonSerializer.Serialize(new
+            {
+                approved = true,
+                principal = "cfo@finance.corp",
+                expiresAt,
+                signatureHex = verifier.SignGate("C-UI", "Gate", "C-UI", "FinanceLead", "C-UI", requestId, "cfo@finance.corp", true, expiresAt)
+            });
+            Assert.Equal(HttpStatusCode.Forbidden, (await PostDecide(http, $"/api/approvals/{secondGate}/resolve", apiKey: adminKey, body: GateBody(firstGate))).Status);
+            Assert.Equal(HttpStatusCode.OK, (await PostDecide(http, $"/api/approvals/{secondGate}/resolve", apiKey: adminKey, body: GateBody(secondGate))).Status);
+            using (var done = await secondClaim)
+                done.EnsureSuccessStatusCode();
+            Assert.True(await Paid(http, "/v1/state/Gate/C-UI", adminKey));
+        }
+        finally
+        {
+            TryDelete(tmp);
+        }
+    }
+
+    [Fact]
     public async Task VisualizerWrites_RejectCrossSiteRequests()
     {
         var tmp = NewDir();

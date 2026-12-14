@@ -39,7 +39,7 @@ public static class PostgresPersistence
         });
     }
 
-    internal static void ExecuteSchemaDdl(PostgresConnectionSource db, string ddl)
+    public static void ExecuteSchemaDdl(PostgresConnectionSource db, string ddl)
     {
         using var conn = db.CreateConnection();
         conn.Open();

@@ -135,7 +135,7 @@ await engine.RecoverStaleDistributedOutboxesAsync(TimeSpan.FromSeconds(3), stopp
 engine.recover_stale_distributed_outboxes(min_age_seconds=3.0)
 ```
 
-Scans are discovery, not exclusive delivery leases. A live dispatcher and a reaper can both attempt a batch; their acknowledgements converge, but downstream idempotency still matters.
+Scans are discovery; delivery is leased per batch. Before flushing, a deliverer claims the batch with an owner and expiry, renews the claim while delivery runs, and drops it on acknowledgement, and the reaper skips batches under a live claim. `postgres` stores claims in `autoorg_outbox_claims`. `cosmos` and `azure_table` store a claim item/entity beside the actor record (same partition) and only create or replace it with an ETag condition, so two pods racing for a batch cannot both win; expiry uses each pod's clock, so keep pod clocks synchronized well within the 30-second lease. `in_memory` and `json_dir` lease within one process. Downstream idempotency still matters when a lease expires mid-delivery.
 
 ### Backend guarantees and limits
 
