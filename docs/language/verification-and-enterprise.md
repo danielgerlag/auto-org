@@ -64,6 +64,8 @@ Values you list for a message field are **added** to the derived domain; they ca
 | `MaxAgentSteps` | `4` | Agent steps per correlation before the harness escalates. |
 | `MaxWorldInputsPerKey` | `2` | `world_emit` inputs one correlation key can receive per `world_emit`. |
 | `MaxAgentEmitsPerActivation` | `2` | Messages one agent activation may emit before it finishes. |
+| `SymmetryReduction` | `true` | Explore states that differ only by renaming interchangeable `Id` values once (applied only when sound). |
+| `PartialOrderReduction` | `true` | Skip redundant interleavings of independent correlation keys in safety-only checks (applied only when sound). |
 | `AgentKeyPinning` | `true` | Set `{false}` if your runtime disables correlation-key pinning; agents may then emit any `Id`. |
 | `AgentStepCostUsd`, `AgentStepTokens` | `0.25`, `1000` | Cost of one agent step. |
 | `MaxRepeatTicks` | `2` | Repeating timer/reminder firings. |
