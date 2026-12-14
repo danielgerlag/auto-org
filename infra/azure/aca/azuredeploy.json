@@ -2,7 +2,7 @@
   "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
   "contentVersion": "1.0.0.0",
   "metadata": {
-    "description": "Deploy aorg-server on Azure Container Apps with Azure Database for PostgreSQL Flexible Server 16, Log Analytics, SystemAssigned Managed Identity, HTTPS ingress restricted to allowedCidr, and optional Microsoft Foundry or OpenRouter bindings."
+    "description": "Deploy aorg-server on Azure Container Apps with Azure Database for PostgreSQL Flexible Server 16 on private VNet access (no public endpoint), Log Analytics, SystemAssigned Managed Identity, HTTPS ingress restricted to allowedCidr, and optional Microsoft Foundry or OpenRouter bindings."
   },
   "parameters": {
     "appName": {
@@ -66,7 +66,7 @@
         "orgir"
       ],
       "metadata": {
-        "description": "aorg compiles and BFS-verifies a .aorg source file on boot; orgir loads a sealed .orgir.json bundle (with AORG_PROOF_POLICY=dev)."
+        "description": "aorg compiles and BFS-verifies a .aorg source file on boot; orgir loads a sealed .orgir.json bundle (with AORG_PROOF_POLICY=dev). Applies only when exampleOrg=url; the level01 and level03 examples are .aorg sources."
       }
     },
     "modelProvider": {
@@ -133,16 +133,16 @@
       "minValue": 1,
       "maxValue": 10,
       "metadata": {
-        "description": "Minimum Container App replicas."
+        "description": "Minimum Container App replicas. Keep 1 (see maxReplicas); must not exceed maxReplicas."
       }
     },
     "maxReplicas": {
       "type": "int",
-      "defaultValue": 3,
+      "defaultValue": 1,
       "minValue": 1,
       "maxValue": 30,
       "metadata": {
-        "description": "Maximum Container App replicas."
+        "description": "Maximum Container App replicas. Keep 1: this template does not configure a cluster mode (rendezvous or Orleans), so each extra replica holds its own copy of the actors and they diverge (split brain)."
       }
     },
     "postgresSkuName": {
@@ -181,10 +181,13 @@
     "vnetName": "[format('{0}-vnet-{1}', variables('cleanApp'), variables('suffix'))]",
     "envName": "[format('{0}-env-{1}', variables('cleanApp'), variables('suffix'))]",
     "pgName": "[format('{0}-pg-{1}', variables('cleanApp'), variables('suffix'))]",
+    "pgPrivateDnsZoneName": "[format('{0}.private.postgres.database.azure.com', variables('pgName'))]",
+    "pgSubnetName": "postgres",
     "containerAppName": "[format('{0}-{1}', variables('cleanApp'), variables('suffix'))]",
     "pgDbName": "autoorg",
     "effectiveOrgUrl": "[if(equals(parameters('exampleOrg'), 'level01'), 'https://raw.githubusercontent.com/danielgerlag/auto-org/main/examples/learning-curve/01-hello-actor.aorg', if(equals(parameters('exampleOrg'), 'level03'), 'https://raw.githubusercontent.com/danielgerlag/auto-org/main/examples/learning-curve/03-add-an-agent.aorg', parameters('orgSourceUrl')))]",
-    "effectiveOrgFile": "[if(equals(parameters('orgKind'), 'orgir'), '/config/org.orgir.json', '/config/org.aorg')]",
+    "useBundle": "[and(equals(parameters('exampleOrg'), 'url'), equals(parameters('orgKind'), 'orgir'))]",
+    "effectiveOrgFile": "[if(variables('useBundle'), '/config/org.orgir.json', '/config/org.aorg')]",
     "effectiveJudgeModel": "[if(empty(parameters('judgeModelId')), parameters('modelId'), parameters('judgeModelId'))]",
     "initScript": "set -eu; mkdir -p /config; if [ \"$SERVER_MODE\" = \"appliance\" ]; then wget -qO \"$ORG_FILE\" \"$ORG_URL\"; fi; cat > /config/aorg.toml <<'TOML'\n[actors]\nbackend = \"postgres\"\nconnection_string = \"${POSTGRES_CONN}\"\n\n[threads]\nbackend = \"postgres\"\nconnection_string = \"${POSTGRES_CONN}\"\n\n[server]\nadmin_api_key = \"${ADMIN_API_KEY}\"\napproval_mode = \"deferred\"\nTOML\nif [ \"$MODEL_PROVIDER\" = \"foundry\" ]; then cat >> /config/aorg.toml <<TOML\n\n[foundry]\nendpoint = \"\\${FOUNDRY_ENDPOINT}\"\n\n[models.tiers.\"fast-llm\"]\nprovider = \"foundry\"\ndeployment = \"${MODEL_ID}\"\n\n[models.tiers.\"support-llm\"]\nprovider = \"foundry\"\ndeployment = \"${MODEL_ID}\"\n\n[models.tiers.\"default-llm\"]\nprovider = \"foundry\"\ndeployment = \"${MODEL_ID}\"\n\n[judges.decision_tiers.\"fast-judge\"]\nprovider = \"foundry\"\ndeployment = \"${JUDGE_MODEL_ID}\"\nmode = \"${JUDGE_MODE}\"\nTOML\nelif [ \"$MODEL_PROVIDER\" = \"openrouter\" ]; then cat >> /config/aorg.toml <<TOML\n\n[openrouter]\napi_key = \"\\${OPENROUTER_API_KEY}\"\n\n[models.tiers.\"fast-llm\"]\nprovider = \"openrouter\"\ndeployment = \"${MODEL_ID}\"\n\n[models.tiers.\"support-llm\"]\nprovider = \"openrouter\"\ndeployment = \"${MODEL_ID}\"\n\n[models.tiers.\"default-llm\"]\nprovider = \"openrouter\"\ndeployment = \"${MODEL_ID}\"\n\n[judges.decision_tiers.\"fast-judge\"]\nprovider = \"openrouter\"\ndeployment = \"${JUDGE_MODEL_ID}\"\nmode = \"${JUDGE_MODE}\"\nTOML\nfi",
     "baseEnv": [
@@ -229,7 +232,7 @@
         "value": "[parameters('foundryEndpoint')]"
       }
     ],
-    "modeEnv": "[if(equals(parameters('serverMode'), 'api'), createArray(createObject('name', 'AORG_REGISTRY_POSTGRES', 'secretRef', 'postgres-conn')), if(equals(parameters('orgKind'), 'orgir'), createArray(createObject('name', 'AORG_BUNDLE', 'value', '/config/org.orgir.json'), createObject('name', 'AORG_PROOF_POLICY', 'value', 'dev')), createArray(createObject('name', 'AORG_SPEC', 'value', '/config/org.aorg'))))]",
+    "modeEnv": "[if(equals(parameters('serverMode'), 'api'), createArray(createObject('name', 'AORG_REGISTRY_POSTGRES', 'secretRef', 'postgres-conn')), if(variables('useBundle'), createArray(createObject('name', 'AORG_BUNDLE', 'value', '/config/org.orgir.json'), createObject('name', 'AORG_PROOF_POLICY', 'value', 'dev')), createArray(createObject('name', 'AORG_SPEC', 'value', '/config/org.aorg'))))]",
     "openRouterEnv": "[if(empty(parameters('openRouterApiKey')), createArray(), createArray(createObject('name', 'OPENROUTER_API_KEY', 'secretRef', 'openrouter-api-key')))]"
   },
   "resources": [
@@ -244,57 +247,6 @@
         },
         "retentionInDays": 30
       }
-    },
-    {
-      "type": "Microsoft.DBforPostgreSQL/flexibleServers",
-      "apiVersion": "2024-08-01",
-      "name": "[variables('pgName')]",
-      "location": "[parameters('location')]",
-      "sku": {
-        "name": "[parameters('postgresSkuName')]",
-        "tier": "Burstable"
-      },
-      "properties": {
-        "version": "16",
-        "administratorLogin": "[parameters('postgresAdminUser')]",
-        "administratorLoginPassword": "[parameters('postgresAdminPassword')]",
-        "storage": {
-          "storageSizeGB": 32
-        },
-        "backup": {
-          "backupRetentionDays": 7,
-          "geoRedundantBackup": "Disabled"
-        },
-        "highAvailability": {
-          "mode": "Disabled"
-        }
-      },
-      "resources": [
-        {
-          "type": "databases",
-          "apiVersion": "2024-08-01",
-          "name": "[variables('pgDbName')]",
-          "dependsOn": [
-            "[resourceId('Microsoft.DBforPostgreSQL/flexibleServers', variables('pgName'))]"
-          ],
-          "properties": {
-            "charset": "UTF8",
-            "collation": "en_US.utf8"
-          }
-        },
-        {
-          "type": "firewallRules",
-          "apiVersion": "2024-08-01",
-          "name": "AllowAzureServices",
-          "dependsOn": [
-            "[resourceId('Microsoft.DBforPostgreSQL/flexibleServers', variables('pgName'))]"
-          ],
-          "properties": {
-            "startIpAddress": "0.0.0.0",
-            "endIpAddress": "0.0.0.0"
-          }
-        }
-      ]
     },
     {
       "type": "Microsoft.Network/virtualNetworks",
@@ -321,9 +273,93 @@
                 }
               ]
             }
+          },
+          {
+            "name": "[variables('pgSubnetName')]",
+            "properties": {
+              "addressPrefix": "10.40.2.0/24",
+              "delegations": [
+                {
+                  "name": "Microsoft.DBforPostgreSQL.flexibleServers",
+                  "properties": {
+                    "serviceName": "Microsoft.DBforPostgreSQL/flexibleServers"
+                  }
+                }
+              ]
+            }
           }
         ]
       }
+    },
+    {
+      "type": "Microsoft.Network/privateDnsZones",
+      "apiVersion": "2020-06-01",
+      "name": "[variables('pgPrivateDnsZoneName')]",
+      "location": "global",
+      "properties": {}
+    },
+    {
+      "type": "Microsoft.Network/privateDnsZones/virtualNetworkLinks",
+      "apiVersion": "2020-06-01",
+      "name": "[format('{0}/{1}', variables('pgPrivateDnsZoneName'), variables('vnetName'))]",
+      "location": "global",
+      "dependsOn": [
+        "[resourceId('Microsoft.Network/privateDnsZones', variables('pgPrivateDnsZoneName'))]",
+        "[resourceId('Microsoft.Network/virtualNetworks', variables('vnetName'))]"
+      ],
+      "properties": {
+        "registrationEnabled": false,
+        "virtualNetwork": {
+          "id": "[resourceId('Microsoft.Network/virtualNetworks', variables('vnetName'))]"
+        }
+      }
+    },
+    {
+      "type": "Microsoft.DBforPostgreSQL/flexibleServers",
+      "apiVersion": "2024-08-01",
+      "name": "[variables('pgName')]",
+      "location": "[parameters('location')]",
+      "dependsOn": [
+        "[resourceId('Microsoft.Network/privateDnsZones/virtualNetworkLinks', variables('pgPrivateDnsZoneName'), variables('vnetName'))]"
+      ],
+      "sku": {
+        "name": "[parameters('postgresSkuName')]",
+        "tier": "Burstable"
+      },
+      "properties": {
+        "version": "16",
+        "administratorLogin": "[parameters('postgresAdminUser')]",
+        "administratorLoginPassword": "[parameters('postgresAdminPassword')]",
+        "storage": {
+          "storageSizeGB": 32
+        },
+        "backup": {
+          "backupRetentionDays": 7,
+          "geoRedundantBackup": "Disabled"
+        },
+        "highAvailability": {
+          "mode": "Disabled"
+        },
+        "network": {
+          "publicNetworkAccess": "Disabled",
+          "delegatedSubnetResourceId": "[resourceId('Microsoft.Network/virtualNetworks/subnets', variables('vnetName'), variables('pgSubnetName'))]",
+          "privateDnsZoneArmResourceId": "[resourceId('Microsoft.Network/privateDnsZones', variables('pgPrivateDnsZoneName'))]"
+        }
+      },
+      "resources": [
+        {
+          "type": "databases",
+          "apiVersion": "2024-08-01",
+          "name": "[variables('pgDbName')]",
+          "dependsOn": [
+            "[resourceId('Microsoft.DBforPostgreSQL/flexibleServers', variables('pgName'))]"
+          ],
+          "properties": {
+            "charset": "UTF8",
+            "collation": "en_US.utf8"
+          }
+        }
+      ]
     },
     {
       "type": "Microsoft.App/managedEnvironments",
@@ -364,8 +400,7 @@
       },
       "dependsOn": [
         "[resourceId('Microsoft.App/managedEnvironments', variables('envName'))]",
-        "[resourceId('Microsoft.DBforPostgreSQL/flexibleServers/databases', variables('pgName'), variables('pgDbName'))]",
-        "[resourceId('Microsoft.DBforPostgreSQL/flexibleServers/firewallRules', variables('pgName'), 'AllowAzureServices')]"
+        "[resourceId('Microsoft.DBforPostgreSQL/flexibleServers/databases', variables('pgName'), variables('pgDbName'))]"
       ],
       "properties": {
         "managedEnvironmentId": "[resourceId('Microsoft.App/managedEnvironments', variables('envName'))]",
