@@ -1,0 +1,211 @@
+using AutoOrg.Core;
+using AutoOrg.Tests.Fuzz;
+using AutoOrg.Verify;
+
+namespace AutoOrg.Tests;
+
+/// <summary>
+/// Differential fuzzing of the BFS checker (with and without reductions), TLC, and the runtime replay on generated specs
+/// (tests/AutoOrg.Tests/Fuzz), plus regression tests for the divergences it found.
+/// Run more seeds with <c>AORG_FUZZ_SEEDS=&lt;count&gt;</c> (optionally <c>AORG_FUZZ_START</c>, and
+/// <c>AORG_FUZZ_REPORT=&lt;absolute path&gt;</c> to write a per-seed report plus the specs that didn't agree):
+/// <c>dotnet test tests/AutoOrg.Tests --filter FullyQualifiedName~EngineDifferentialFuzzTests.EnvironmentSeeds</c>.
+/// </summary>
+public sealed class EngineDifferentialFuzzTests
+{
+    // 1-30 cover every generator feature; the rest are seeds that once exposed a divergence (see the regression tests).
+    private static readonly int[] FixedSeeds = [.. Enumerable.Range(1, 30), 36, 86, 651, 1329, 2284];
+
+    private static string WorkDir()
+    {
+        var dir = Path.Combine(AppContext.BaseDirectory, "fuzz-work");
+        Directory.CreateDirectory(dir);
+        return dir;
+    }
+
+    private static async Task<List<FuzzCaseResult>> RunSeedsAsync(IEnumerable<int> seeds, bool tlc, int parallelism)
+    {
+        var work = WorkDir();
+        var results = new System.Collections.Concurrent.ConcurrentBag<FuzzCaseResult>();
+        await Parallel.ForEachAsync(seeds, new ParallelOptions { MaxDegreeOfParallelism = parallelism }, async (seed, _) =>
+        {
+            FuzzCaseResult r;
+            try
+            {
+                r = await EngineDifferentialHarness.RunAsync(SpecFuzzer.Generate(seed), tlc, runReplay: true, work);
+            }
+            catch (Exception ex)
+            {
+                r = new FuzzCaseResult(seed, FuzzOutcome.Disagree, FuzzFeature.None, $"harness crashed: {ex}");
+            }
+            results.Add(r);
+        });
+        return [.. results.OrderBy(r => r.Seed)];
+    }
+
+    private static string Report(IReadOnlyList<FuzzCaseResult> results) =>
+        string.Join("\n", results.GroupBy(r => r.Outcome).Select(g => $"{g.Key}: {g.Count()}"))
+        + "\n\n" + string.Join("\n", results.Select(r => r.ToString()));
+
+    [Fact]
+    public void Generator_IsDeterministic_AndProducesSpecsTheAnalyzerAccepts()
+    {
+        foreach (var seed in FixedSeeds)
+        {
+            var spec = SpecFuzzer.Generate(seed);
+            Assert.Equal(spec.Source, SpecFuzzer.Generate(seed).Source);
+            var parsed = AorgParser.Parse(spec.Source);
+            Assert.DoesNotContain(StaticAnalyzer.Analyze(parsed), d => d.Severity == "ERROR");
+        }
+        var covered = FixedSeeds.Aggregate(FuzzFeature.None, (acc, s) => acc | SpecFuzzer.Generate(s).Features);
+        foreach (var feature in Enum.GetValues<FuzzFeature>())
+            Assert.True(covered.HasFlag(feature), $"fixed seeds never generate {feature}");
+    }
+
+    [Fact]
+    public async Task FixedSeeds_AllEnginesAgree()
+    {
+        var results = await RunSeedsAsync(FixedSeeds, TlcRunner.IsAvailable(), Math.Max(1, Environment.ProcessorCount / 3));
+        var report = Report(results);
+        Assert.True(results.All(r => r.Outcome == FuzzOutcome.Agree), report);
+        Assert.Contains(results, r => r.Replay == "Reproduced");
+    }
+
+    [Fact]
+    public async Task EnvironmentSeeds()
+    {
+        if (!int.TryParse(Environment.GetEnvironmentVariable("AORG_FUZZ_SEEDS"), out var count)) return;
+        int start = int.TryParse(Environment.GetEnvironmentVariable("AORG_FUZZ_START"), out var s) ? s : 1;
+        var results = await RunSeedsAsync(Enumerable.Range(start, count), TlcRunner.IsAvailable(), Math.Max(1, Environment.ProcessorCount / 3));
+
+        var report = Report(results);
+        if (Environment.GetEnvironmentVariable("AORG_FUZZ_REPORT") is { Length: > 0 } path)
+        {
+            File.WriteAllText(Path.GetFullPath(path), report);
+            var specs = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(path))!, "fuzz-specs");
+            Directory.CreateDirectory(specs);
+            foreach (var r in results.Where(r => r.Outcome != FuzzOutcome.Agree))
+                File.WriteAllText(Path.Combine(specs, $"seed-{r.Seed}.aorg"), SpecFuzzer.Generate(r.Seed).Source);
+        }
+        Assert.True(results.All(r => r.Outcome != FuzzOutcome.Disagree), report);
+    }
+
+    private static TlcRunResult Tlc(OrgSpec spec)
+    {
+        var dir = Path.Combine(WorkDir(), $"tlc-{Guid.NewGuid():N}");
+        try { return TlcRunner.VerifyOrgSpec(spec, spec.Verifications[0], dir, workers: 1); }
+        finally { try { Directory.Delete(dir, recursive: true); } catch { } }
+    }
+
+    [Fact]
+    public void Bfs_ReportsTheShortestCounterexample_EvenWhenAFailingTransitionIsExpandedFirst()
+    {
+        // Handling one Go violates the invariant after 2 steps; two queued Gos overflow the mailbox after 3. The BFS
+        // used to check invariants only when dequeuing a state, so the overflow out of a depth-2 state won.
+        const string src = """
+            org ShortestFirst version "1.0" {
+              msg Go(id: Id, n: Int)
+              msg Out(id: Id)
+              actor A keyed_by(id: Id) {
+                state { c: Int = 0 }
+                on m: Go from Env {
+                  emit Out(m.id) -> B
+                  emit Out(m.id) -> B
+                  c = c + 1
+                }
+              }
+              actor B keyed_by(id: Id) {
+                state { s: Int = 0 }
+                on o: Out from A { s = s + 1 }
+              }
+              verify V {
+                bounds { Id: {"K1"} n: {1, 2} MaxMailboxes: {2} MaxWorldInputsPerKey: {2} MaxAgentSteps: {1} }
+                world_emit Env : Go -> A
+                invariant NeverHandled: always forall a in A: a.c == 0
+              }
+            }
+            """;
+        var spec = AorgParser.Parse(src);
+        var bfs = OrgModelChecker.Verify(spec, spec.Verifications[0]);
+        Assert.Equal("SafetyInvariant", bfs.FailureKind);
+        Assert.Equal("NeverHandled", bfs.ViolatedProperty);
+        Assert.Equal(2, bfs.CounterexampleTrace!.Count);
+
+        if (!TlcRunner.IsAvailable()) return;
+        var tlc = EngineVerdict.FromTlc(Tlc(spec), null);
+        Assert.Equal(new EngineVerdict(false, "SafetyInvariant", "NeverHandled", 2), tlc);
+    }
+
+    [Fact]
+    public void Tla_AgentEscalation_MarksTheInboundCorrelationId_LikeTheBfsChecker()
+    {
+        // The world feeds the agent directly, so its inbound message routes as "__singleton__"; the escalation must
+        // still mark K1 (the payload's first field), which TLA+ used to miss.
+        const string src = """
+            org AgentEscKey version "1.0" {
+              msg Job(id: Id)
+              msg Done(id: Id)
+              role R { sla: 1h on_timeout -> default_reject }
+              agent G {
+                harness { model: tier("m"), max_turns: 2 }
+                memory_groups: []
+                tools: []
+                decisions: []
+                receives: [Job]
+                emits: [Done -> A]
+                escalates_to: R
+                directive: "work"
+              }
+              actor A keyed_by(id: Id) {
+                state { done: Bool = false }
+                on d: Done from G { done = true }
+              }
+              verify V {
+                bounds { Id: {"K1"} MaxMailboxes: {2} MaxAgentSteps: {1} MaxWorldInputsPerKey: {1} }
+                world_emit Feed : Job -> G
+                invariant NeverEscalated: always forall a in A: !a.escalated
+              }
+            }
+            """;
+        var spec = AorgParser.Parse(src);
+        var bfs = OrgModelChecker.Verify(spec, spec.Verifications[0]);
+        Assert.False(bfs.Passed);
+        Assert.Equal("NeverEscalated", bfs.ViolatedProperty);
+
+        if (!TlcRunner.IsAvailable()) return;
+        var tlc = Tlc(spec);
+        Assert.False(tlc.Passed, tlc.RawOutput);
+        Assert.Contains("Inv_NeverEscalated", tlc.ViolatedProperty);
+    }
+
+    [Fact]
+    public void Tla_FailedRequire_ConsumesTheMessage_LikeTheKernel()
+    {
+        // A guard-blocked Go(ok=false) is consumed by the kernel, freeing the one mailbox slot for Go(ok=true). TLA+
+        // used to disable the step instead, leaving the message pending forever and starving the world input.
+        const string src = """
+            org GuardConsumes version "1.0" {
+              msg Go(id: Id, ok: Bool)
+              actor A keyed_by(id: Id) {
+                state { c: Int = 0 }
+                on m: Go from Env {
+                  require m.ok
+                  c = c + 1
+                }
+              }
+              verify V {
+                bounds { Id: {"K1"} MaxMailboxes: {1} MaxWorldInputsPerKey: {2} MaxAgentSteps: {1} }
+                world_emit Env : Go -> A
+                temporal Handled: eventually forall a in A: a.c >= 1
+              }
+            }
+            """;
+        var spec = AorgParser.Parse(src);
+        var bfs = OrgModelChecker.Verify(spec, spec.Verifications[0]);
+        Assert.True(bfs.Passed, bfs.ViolatedProperty);
+
+        if (!TlcRunner.IsAvailable()) return;
+        var tlc = Tlc(spec);
+        Assert.True(tlc.Passed, tlc.RawOutput);
+    }
+}
