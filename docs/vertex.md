@@ -7,7 +7,7 @@ description: Run auto-org model, judge, and embedding calls on Gemini in Vertex 
 
 `provider = "vertex"` sends model, judge, and embedding calls to Gemini on [Vertex AI](https://cloud.google.com/vertex-ai/generative-ai/docs/overview) through the Google Gen AI SDK. The same `OrgBundle` and `bindings/aorg.<env>.toml` work on `aorg-server` (.NET 10, Microsoft Agent Framework) and on `autoorg-langgraph` (Python 3.12, LangGraph and Deep Agents).
 
-The protocol is Gemini `generateContent`. It covers text, function calling (including several calls in one turn), and streaming on the .NET `IChatClient`. Gemini returns a thought signature with each function call and rejects the next turn if that signature is missing; both runtimes carry it through the conversation, including threads restored from a thread store.
+The protocol is Gemini `generateContent`. It covers text, function calling (including several calls in one turn), and streaming on the .NET `IChatClient`. Gemini returns a thought signature with each function call and rejects the next turn if that signature is missing; both runtimes send it back on the tool-call round trips within an agent activation. On LangGraph, the thread history saved between activations keeps the conversation as plain text, without thought signatures or tool-call records.
 
 Authentication uses Google Application Default Credentials, so a deployment on Cloud Run, GKE, or Compute Engine calls Vertex AI as its attached service account. auto-org never reads a Google API key.
 

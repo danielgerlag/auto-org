@@ -666,7 +666,7 @@ class RoutingJudgeDriver:
 
     def evaluate(self, judge_ir: dict[str, Any], evidence_values: list[Any]) -> tuple[dict[str, Any], str, int]:
         tier = self._tiers[judge_ir["decisionTier"]]
-        provider = str(tier.get("provider") or "foundry").lower()
+        provider = str(tier.get("provider") or "foundry").strip().lower()
         if provider == "bedrock":
             if self._bedrock is None:
                 raise RuntimeError(

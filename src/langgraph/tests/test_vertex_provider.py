@@ -309,6 +309,15 @@ def test_judge_call_error_is_logged_and_uncertain(caplog):
     assert any("Vertex AI judge question severity failed" in r.getMessage() for r in caplog.records)
 
 
+@pytest.mark.parametrize("provider", [" Vertex ", "VERTEX", "\tvertex\n"])
+def test_routing_judge_matches_padded_provider_names(provider):
+    tiers = {"risk": {"provider": provider, "deployment": "g"}}
+    vertex = SimpleNamespace(evaluate=lambda ir, ev: ({"status": "Ok"}, "vertex", 1))
+    foundry = SimpleNamespace(evaluate=lambda ir, ev: ({"status": "Ok"}, "foundry", 1))
+    router = RoutingJudgeDriver(tiers, foundry=foundry, bedrock=None, providers={"vertex": vertex})
+    assert router.evaluate({"name": "Screen", "decisionTier": "risk"}, ["x"])[1] == "vertex"
+
+
 def test_routing_judge_dispatches_vertex_through_the_provider_map():
     tiers = {"risk": {"provider": "vertex", "deployment": "g"}}
     vertex = SimpleNamespace(evaluate=lambda ir, ev: ({"status": "Ok", "injection": 0.0}, "vertex", 1))
