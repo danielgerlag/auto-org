@@ -38,6 +38,7 @@ org MyOrg version "1.0.0" {
 - Local relative paths resolve against the importing file's directory.
 - Remote `github:` and `https://` imports must be fetched and pinned offline with `aorg fetch <spec.aorg>` into `aorg.lock` before `aorg verify` or `aorg build`.
 - Cyclic imports raise a parse error.
+- References inside an aliased library (types such as `Risk`, roles, decisions) are qualified along with the declarations, so a lib decision typed `Risk` becomes `Ctrl.Risk`. Type annotations accept qualified names, for example `level: Ctrl.Risk`.
 
 ---
 
