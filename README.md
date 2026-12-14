@@ -194,6 +194,15 @@ The CloudFormation console can create the ECS stack (Fargate, an ALB, and RDS Po
 aorg deploy aws --region us-west-2 --dry-run
 ```
 
+## Deploy on Kubernetes
+
+A Helm chart runs `aorg-server` on any cluster: one replica with file or PostgreSQL state, or an Orleans silo mesh on PostgreSQL or Redis, with optional bundled databases for development. Values, Ingress, secrets, and `aorg deploy kubernetes` are in [Deploying to Kubernetes](./docs/deploy-kubernetes.md).
+
+```bash
+aorg deploy kubernetes --orleans-provider postgres
+helm install auto-org infra/kubernetes/helm/auto-org --namespace auto-org --create-namespace
+```
+
 ## Deploy on Azure
 
 Deploy `aorg-server` directly from the Azure Portal (Container Apps + PostgreSQL 16 + Managed Identity, or a single Ubuntu VM + Docker Compose) or via `aorg deploy azure`. Full parameters and `aorg-server` Azure options are in [Deploying to Azure](./docs/deploy-azure.md).
@@ -222,7 +231,7 @@ aorg deploy gcp --project my-project --dry-run
 ## Documentation and development
 
 - **Docs site:** [danielgerlag.github.io/auto-org](https://danielgerlag.github.io/auto-org/) (local preview: `cd docs && npm install && npm run docs:dev`)
-- **Key pages:** [Getting Started](./docs/getting-started.md) · [Overview](./docs/overview.md) · [Progressive Examples](./docs/examples.md) · [CLI Reference](./docs/cli.md) · [Language Reference](./docs/language.md) · [Verification](./docs/verification.md) · [Deploying to Azure](./docs/deploy-azure.md) · [Deploying to AWS](./docs/deploy-aws.md) · [Deploying to Google Cloud](./docs/deploy-gcp.md) · [Roadmap](./docs/roadmap.md)
+- **Key pages:** [Getting Started](./docs/getting-started.md) · [Overview](./docs/overview.md) · [Progressive Examples](./docs/examples.md) · [CLI Reference](./docs/cli.md) · [Language Reference](./docs/language.md) · [Verification](./docs/verification.md) · [Deploying to Azure](./docs/deploy-azure.md) · [Deploying to AWS](./docs/deploy-aws.md) · [Deploying to Google Cloud](./docs/deploy-gcp.md) · [Deploying to Kubernetes](./docs/deploy-kubernetes.md) · [Roadmap](./docs/roadmap.md)
 - **Check the examples:** [Repeatable offline verification](./docs/testing.md#check-the-shipped-examples) builds every .NET example, exercises both offline runtimes, and reports documentation snippet coverage.
 - **Run tests:**
   ```bash

@@ -11,6 +11,7 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 using AutoOrg.Runtime;
 using AutoOrg.Runtime.Maf;
 
@@ -131,16 +132,17 @@ public static class ControlPlaneHostBuilder
 
             var tools = DeclarativeToolFactory.CreateFromBindings(cfg).ToList();
             var externs = CompositeExternDispatcher.CreateFromBindings(cfg, bundle.Spec, restrictWasmToBaseDir: true);
+            var mockSpecSource = new EngineActiveSpecSource(bundle.Spec);
             if (options.MockTools)
             {
                 var boundTools = tools.Select(t => t.ToolName).ToHashSet(StringComparer.Ordinal);
                 foreach (var decl in bundle.Spec.Tools)
                     if (!boundTools.Contains(decl.Name))
-                        tools.Add(new MockToolAdapter(decl.Name));
+                        tools.Add(new RecordingMockToolAdapter(decl, recordCalls: false));
                 if (bundle.Spec.ExternFunctions.Count > 0)
                 {
                     var boundExt = cfg.ExternBindings?.Keys.ToHashSet(StringComparer.Ordinal) ?? [];
-                    externs = new MockExternFallbackDispatcher(externs, boundExt, bundle.Spec.ExternFunctions);
+                    externs = new MockExternFallbackDispatcher(externs, boundExt, mockSpecSource);
                 }
             }
 
@@ -173,6 +175,7 @@ public static class ControlPlaneHostBuilder
             var nsReminderStore = new NamespacedReminderStore(rec.OrgId, baseReminderStore);
 
             var engine = new OrgFabricEngine(bundle, policy, cfg, tools, handler, externs, actorStateStore: nsActorStore, reminderStore: nsReminderStore);
+            mockSpecSource.Attach(engine);
             if (router is not null)
             {
                 var orgId = rec.OrgId;
@@ -613,7 +616,23 @@ public static class ControlPlaneHostBuilder
             }
             catch (OrgSecurityViolationException ex)
             {
-                return Results.Json(new { ok = false, error = ex.Message }, statusCode: 422);
+                return Results.Json(new { ok = false, error = ex.Message, orgId, correlationId = corrId }, statusCode: 422);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException || !reqCt.IsCancellationRequested)
+            {
+                app.Logger.LogError(ex, "Unhandled ingress error for orgId={OrgId} correlationId={CorrelationId} envelopeId={EnvelopeId} target={Target} msgType={MsgType}",
+                    orgId, corrId, envId, target, msgType);
+                ctx.Response.Headers["X-AutoOrg-Ingress-Pod"] = options.PodIp;
+                return Results.Json(new
+                {
+                    ok = false,
+                    code = "internal_error",
+                    error = "Internal server error.",
+                    orgId,
+                    correlationId = corrId,
+                    envelopeId = envId,
+                    ingressPod = options.PodIp
+                }, statusCode: 500);
             }
 
             var outs = m.Engine.GetExternalOutputs(corrId).Skip(priorOutCount).ToList();
@@ -667,7 +686,23 @@ public static class ControlPlaneHostBuilder
                 }
                 catch (OrgSecurityViolationException ex)
                 {
-                    return Results.Json(new { ok = false, error = ex.Message }, statusCode: 422);
+                    return Results.Json(new { ok = false, error = ex.Message, orgId, correlationId = corrId }, statusCode: 422);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException || !reqCt.IsCancellationRequested)
+                {
+                    app.Logger.LogError(ex, "Unhandled internal delivery error for orgId={OrgId} correlationId={CorrelationId} envelopeId={EnvelopeId} target={Target} msgType={MsgType}",
+                        orgId, corrId, envId, target, msgType);
+                    ctx.Response.Headers["X-AutoOrg-Executed-Pod"] = options.PodIp;
+                    return Results.Json(new
+                    {
+                        ok = false,
+                        code = "internal_error",
+                        error = "Internal server error.",
+                        orgId,
+                        correlationId = corrId,
+                        envelopeId = envId,
+                        executedPod = options.PodIp
+                    }, statusCode: 500);
                 }
                 ctx.Response.Headers["X-AutoOrg-Executed-Pod"] = options.PodIp;
                 return Results.Json(new { ok = true, orgId, executedPod = options.PodIp, executedPodName = options.PodName });

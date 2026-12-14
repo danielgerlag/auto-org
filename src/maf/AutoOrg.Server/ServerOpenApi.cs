@@ -344,7 +344,7 @@ public static class ServerOpenApi
         schemas["DeployOrgRequest"] = Obj(
             ("aorgSource", StrProp("Raw `.aorg` source code (supply either `aorgSource` or `bundleJson`)")),
             ("bundleJson", StrProp("Sealed `.orgir.json` OrgBundle JSON string (supply either `bundleJson` or `aorgSource`)")),
-            ("bindingsToml", StrProp("Optional per-org declarative TOML bindings overlay")));
+            ("bindingsToml", StrProp("Optional per-org TOML bindings. When set, they replace the server base bindings for this org")));
         schemas["UpgradeOrgRequest"] = Obj(
             ("aorgSource", StrProp("Candidate `.aorg` source code")),
             ("bundleJson", StrProp("Candidate sealed `.orgir.json` OrgBundle JSON")),

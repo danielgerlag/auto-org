@@ -161,6 +161,7 @@ def build_capability_jailed_deep_agent(
     allow_builtin_tools: list[str] | None = None,
     compaction_policy: dict[str, Any] | None = None,
     summarizer_model: Any = None,
+    on_tool_error: Callable[[str, Exception], None] | None = None,
 ) -> tuple[Any, dict[str, Any]]:
     """
     Constructs a compiled LangGraph Deep Agent strictly jailed to `.aorg` capabilities:
@@ -170,6 +171,8 @@ def build_capability_jailed_deep_agent(
       - Uses an ephemeral in-memory `StateBackend` (zero host disk/shell access).
       - Hard-enforces `max_turns` and `max_tokens` inside `wrap_model_call`.
     """
+    from .agent_runner import _RECOVERABLE_TOOL_ERRORS
+
     (
         create_deep_agent,
         FilesystemPermission,
@@ -205,9 +208,15 @@ def build_capability_jailed_deep_agent(
         args_model = create_model(safe_model_name, **fields)
         handler = tool_handlers[tname]
 
-        def _make_fn(_h=handler):
+        def _make_fn(_h=handler, _name=tname):
             def _call(**kwargs: Any) -> str:
-                return str(_h(kwargs))
+                try:
+                    return str(_h(kwargs))
+                except _RECOVERABLE_TOOL_ERRORS as exc:
+                    # Same contract as the standard tool loop: the model sees the error and can retry.
+                    if on_tool_error is not None:
+                        on_tool_error(_name, exc)
+                    return f"ERROR: tool call '{_name}' failed: {exc}"
             return _call
 
         lc_tools.append(
@@ -311,6 +320,7 @@ def run_deep_agent(
     model_override: Any = None,
     compaction_policy: dict[str, Any] | None = None,
     summarizer_tier_cfg: dict[str, Any] | None = None,
+    on_tool_error: Callable[[str, Exception], None] | None = None,
 ) -> tuple[bool, str, int, str]:
     """
     Runs a capability-jailed LangGraph Deep Agent for one `.aorg` activation.
@@ -338,6 +348,7 @@ def run_deep_agent(
         allow_builtin_tools=list(allow_builtin) if allow_builtin is not None else None,
         compaction_policy=compaction_policy,
         summarizer_model=sum_model,
+        on_tool_error=on_tool_error,
     )
 
     msgs = [

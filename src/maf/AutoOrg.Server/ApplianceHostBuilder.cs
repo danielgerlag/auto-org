@@ -23,6 +23,7 @@ using Azure.Identity;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Orleans;
@@ -103,18 +104,19 @@ public static class ApplianceHostBuilder
 
         var tools = DeclarativeToolFactory.CreateFromBindings(config).ToList();
         var externs = CompositeExternDispatcher.CreateFromBindings(config, bundle.Spec);
+        var mockSpecSource = new EngineActiveSpecSource(bundle.Spec);
 
         if (options.MockTools)
         {
             var boundTools = tools.Select(t => t.ToolName).ToHashSet(StringComparer.Ordinal);
             foreach (var decl in bundle.Spec.Tools)
                 if (!boundTools.Contains(decl.Name))
-                    tools.Add(new MockToolAdapter(decl.Name));
+                    tools.Add(new RecordingMockToolAdapter(decl, recordCalls: false));
 
             if (bundle.Spec.ExternFunctions.Count > 0)
             {
                 var boundExterns = config.ExternBindings?.Keys.ToHashSet(StringComparer.Ordinal) ?? [];
-                externs = new MockExternFallbackDispatcher(externs, boundExterns, bundle.Spec.ExternFunctions);
+                externs = new MockExternFallbackDispatcher(externs, boundExterns, mockSpecSource);
             }
         }
 
@@ -190,9 +192,12 @@ public static class ApplianceHostBuilder
             return BuildOrleansAppliance(builder, options, bundle, config, security, tools, externs, approvalBroker, approvalMode, approvalVerifier, disposables);
         }
 
-        return await BuildFabricApplianceAsync(
+        var fabric = await BuildFabricApplianceAsync(
             builder, options, bundle, rawSource, verifyReport, config, security, tools, externs,
             approvalBroker, webhookBroker, deferredInbox, approvalHandler, approvalVerifier, clusterMode == "rendezvous", disposables, ct).ConfigureAwait(false);
+        if (fabric.Engine is not null)
+            mockSpecSource.Attach(fabric.Engine);
+        return fabric;
     }
 
     private static async Task<(OrgBundle Bundle, string RawSource, VerificationReport? Report)> LoadInitialBundleAsync(
@@ -479,7 +484,22 @@ public static class ApplianceHostBuilder
             }
             catch (OrgSecurityViolationException ex)
             {
-                return Results.Json(new { ok = false, error = ex.Message }, statusCode: 422);
+                return Results.Json(new { ok = false, error = ex.Message, correlationId = corrId }, statusCode: 422);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException || !ctx.RequestAborted.IsCancellationRequested)
+            {
+                app.Logger.LogError(ex, "Unhandled ingress error for correlationId={CorrelationId} envelopeId={EnvelopeId} target={Target} msgType={MsgType}",
+                    corrId, envId, target, msgType);
+                ctx.Response.Headers["X-AutoOrg-Ingress-Pod"] = options.PodIp;
+                return Results.Json(new
+                {
+                    ok = false,
+                    code = "internal_error",
+                    error = "Internal server error.",
+                    correlationId = corrId,
+                    envelopeId = envId,
+                    ingressPod = options.PodIp
+                }, statusCode: 500);
             }
 
             var outs = engine.GetExternalOutputs(corrId).Skip(priorOutputCount).ToList();
@@ -526,8 +546,30 @@ public static class ApplianceHostBuilder
                 var payload = ServerJsonHelpers.ConvertPayload(obj["payload"]?.AsObject());
 
                 currentIngressPod.Value = ingress;
-                await engine.SubmitExternalAsync(corrId, sender, target, msgType, payload, envId, ctx.RequestAborted,
-                    receiverCommitOnly: obj["receiverCommitOnly"]?.GetValue<bool>() ?? false);
+                try
+                {
+                    await engine.SubmitExternalAsync(corrId, sender, target, msgType, payload, envId, ctx.RequestAborted,
+                        receiverCommitOnly: obj["receiverCommitOnly"]?.GetValue<bool>() ?? false);
+                }
+                catch (OrgSecurityViolationException ex)
+                {
+                    return Results.Json(new { ok = false, error = ex.Message, correlationId = corrId }, statusCode: 422);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException || !ctx.RequestAborted.IsCancellationRequested)
+                {
+                    app.Logger.LogError(ex, "Unhandled internal delivery error for correlationId={CorrelationId} envelopeId={EnvelopeId} target={Target} msgType={MsgType}",
+                        corrId, envId, target, msgType);
+                    ctx.Response.Headers["X-AutoOrg-Executed-Pod"] = options.PodIp;
+                    return Results.Json(new
+                    {
+                        ok = false,
+                        code = "internal_error",
+                        error = "Internal server error.",
+                        correlationId = corrId,
+                        envelopeId = envId,
+                        executedPod = options.PodIp
+                    }, statusCode: 500);
+                }
                 ctx.Response.Headers["X-AutoOrg-Executed-Pod"] = options.PodIp;
                 return Results.Json(new { ok = true, executedPod = options.PodIp, executedPodName = options.PodName });
             });
@@ -964,43 +1006,32 @@ public static class ApplianceHostBuilder
             var payload = ServerJsonHelpers.ConvertPayload(obj["payload"]?.AsObject());
 
             var actor = bundle.Spec.Actors.FirstOrDefault(a => a.Name == target);
-            if (actor is not null)
-            {
-                var key = actor.KeyBy is not null && payload.TryGetValue(actor.KeyBy.Name, out var kv) && kv is not null
-                    ? kv.ToString()! : "__singleton__";
+            var isAgent = actor is null && bundle.Spec.Agents.Any(a => a.Name == target);
+            if (actor is null && !isAgent)
+                return Results.NotFound(new { error = $"Unknown actor or agent '{target}'." });
 
-                var dto = new OrleansEnvelopeDto
+            try
+            {
+                if (actor is not null)
                 {
-                    EnvelopeId = envId,
-                    CorrelationId = corrId,
-                    Sender = sender,
-                    Target = target,
-                    MsgType = msgType,
-                    PayloadJson = payload.ToDictionary(k => k.Key, k => JsonSerializer.Serialize(k.Value), StringComparer.Ordinal)
-                };
-                try
-                {
+                    var key = actor.KeyBy is not null && payload.TryGetValue(actor.KeyBy.Name, out var kv) && kv is not null
+                        ? kv.ToString()! : "__singleton__";
+
+                    var dto = new OrleansEnvelopeDto
+                    {
+                        EnvelopeId = envId,
+                        CorrelationId = corrId,
+                        Sender = sender,
+                        Target = target,
+                        MsgType = msgType,
+                        PayloadJson = payload.ToDictionary(k => k.Key, k => JsonSerializer.Serialize(k.Value), StringComparer.Ordinal)
+                    };
                     var outcome = await OrleansOrgRouter.DeliverAsync(grains, actor, key, dto);
                     return Results.Json(new { ok = true, outcome, correlationId = corrId, envelopeId = envId, ingressPod = options.PodIp });
                 }
-                catch (OrgSecurityViolationException ex)
-                {
-                    return Results.Json(new { ok = false, error = ex.Message }, statusCode: 422);
-                }
-            }
 
-            if (bundle.Spec.Agents.Any(a => a.Name == target))
-            {
                 var priorOutputCount = engine.GetExternalOutputs(corrId).Count;
-                try
-                {
-                    await engine.SubmitExternalAsync(corrId, sender, target, msgType, payload, envId, ctx.RequestAborted);
-                }
-                catch (OrgSecurityViolationException ex)
-                {
-                    return Results.Json(new { ok = false, error = ex.Message }, statusCode: 422);
-                }
-
+                await engine.SubmitExternalAsync(corrId, sender, target, msgType, payload, envId, ctx.RequestAborted);
                 var outs = engine.GetExternalOutputs(corrId).Skip(priorOutputCount).ToList();
                 return Results.Json(new
                 {
@@ -1012,8 +1043,24 @@ public static class ApplianceHostBuilder
                     externalOutputs = outs.Select(o => new { o.Sender, o.MsgType, o.Payload })
                 });
             }
-
-            return Results.NotFound(new { error = $"Unknown actor or agent '{target}'." });
+            catch (OrgSecurityViolationException ex)
+            {
+                return Results.Json(new { ok = false, error = ex.Message, correlationId = corrId }, statusCode: 422);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException || !ctx.RequestAborted.IsCancellationRequested)
+            {
+                app.Logger.LogError(ex, "Unhandled Orleans ingress error for correlationId={CorrelationId} envelopeId={EnvelopeId} target={Target} msgType={MsgType}",
+                    corrId, envId, target, msgType);
+                return Results.Json(new
+                {
+                    ok = false,
+                    code = "internal_error",
+                    error = "Internal server error.",
+                    correlationId = corrId,
+                    envelopeId = envId,
+                    ingressPod = options.PodIp
+                }, statusCode: 500);
+            }
         }
 
         app.MapPost("/v1/ingress/{target}/{msgType}", HandleOrleansIngressAsync);
@@ -1166,13 +1213,6 @@ public static class ApplianceHostBuilder
     }
 }
 
-internal sealed class MockToolAdapter(string toolName) : IOrgToolAdapter
-{
-    public string ToolName => toolName;
-    public Task<object?> InvokeAsync(string opName, OrgCallContext ctx, IReadOnlyDictionary<string, object?> args, CancellationToken ct = default)
-        => Task.FromResult<object?>($"MOCK_OK:{toolName}.{opName}(idem={ctx.IdempotencyKey ?? "none"})");
-}
-
 internal sealed class ActionDisposable(Action onDispose) : IDisposable
 {
     private int _disposed;
@@ -1186,24 +1226,35 @@ internal sealed class ActionDisposable(Action onDispose) : IDisposable
 internal sealed class MockExternFallbackDispatcher(
     IOrgExternDispatcher? inner,
     IReadOnlySet<string> boundExternNames,
-    IReadOnlyList<ExternFnDecl> externDecls) : IOrgExternDispatcher
+    IOrgSpecSource specSource) : IOrgExternDispatcher
 {
-    private readonly Dictionary<string, ExternFnDecl> _decls = externDecls.ToDictionary(e => e.Name, StringComparer.Ordinal);
+    private readonly ContractSatisfyingMockExternDispatcher _mock = new(specSource);
 
     public async Task<object?> InvokeAsync(string externName, OrgCallContext ctx, IReadOnlyDictionary<string, object?> args, CancellationToken ct = default)
     {
         if (inner is not null && boundExternNames.Contains(externName))
             return await inner.InvokeAsync(externName, ctx, args, ct).ConfigureAwait(false);
+        return await _mock.InvokeAsync(externName, ctx, args, ct).ConfigureAwait(false);
+    }
+}
 
-        if (!_decls.TryGetValue(externName, out var decl))
-            return 0;
-        return decl.ReturnType switch
+/// <summary>
+/// Spec source for server mock externs. Once attached to the engine, it always reports the engine's
+/// active spec, so appliance reloads and in-place upgrades are reflected on the next mock call.
+/// </summary>
+internal sealed class EngineActiveSpecSource(OrgSpec initial) : IOrgSpecSource
+{
+    private OrgFabricEngine? _engine;
+
+    public void Attach(OrgFabricEngine engine) => Volatile.Write(ref _engine, engine);
+
+    public OrgSpec CurrentSpec
+    {
+        get
         {
-            "Bool" => true,
-            "Int" => 0,
-            "Float" => 0.0,
-            _ => $"mock:{externName}"
-        };
+            var engine = Volatile.Read(ref _engine);
+            return engine is null ? initial : engine.ActiveBundle.Spec;
+        }
     }
 }
 

@@ -62,8 +62,8 @@ public sealed record AutoOrgServerOptions
     public string? OrleansTableUri { get; init; } = Environment.GetEnvironmentVariable("ORLEANS_TABLE_URI");
     public string? OrleansProvider { get; init; } = Environment.GetEnvironmentVariable("ORLEANS_PROVIDER");
     public bool OrleansUseLocalhost { get; init; }
-    public int OrleansSiloPort { get; init; } = 11111;
-    public int OrleansGatewayPort { get; init; } = 30000;
+    public int OrleansSiloPort { get; init; } = EnvPort("ORLEANS_SILO_PORT", 11111);
+    public int OrleansGatewayPort { get; init; } = EnvPort("ORLEANS_GATEWAY_PORT", 30000);
 
     public string EffectiveOrleansProvider
     {
@@ -204,6 +204,12 @@ public sealed record AutoOrgServerOptions
                 case "--orleans-provider":
                     opts = opts with { OrleansProvider = NextVal() };
                     break;
+                case "--orleans-silo-port":
+                    opts = opts with { OrleansSiloPort = ValidatePort(NextVal(), "--orleans-silo-port") };
+                    break;
+                case "--orleans-gateway-port":
+                    opts = opts with { OrleansGatewayPort = ValidatePort(NextVal(), "--orleans-gateway-port") };
+                    break;
                 case "--registry-dir":
                     opts = opts with { RegistryDir = NextVal() };
                     break;
@@ -223,6 +229,12 @@ public sealed record AutoOrgServerOptions
         if (!int.TryParse(raw, out var seconds) || seconds < 0)
             throw new ArgumentOutOfRangeException(source, $"Invalid SSE heartbeat '{raw}' for {source}. Expected seconds >= 0 (0 disables).");
         return TimeSpan.FromSeconds(seconds);
+    }
+
+    private static int EnvPort(string name, int fallback)
+    {
+        var raw = Environment.GetEnvironmentVariable(name);
+        return string.IsNullOrWhiteSpace(raw) ? fallback : ValidatePort(raw, name);
     }
 
     private static int ValidatePort(string raw, string source)
@@ -274,10 +286,13 @@ public sealed record AutoOrgServerOptions
           --healthcheck                         GET local /healthz and exit 0 if it returns 2xx, else 1
           --orleans-localhost                   Use localhost Orleans clustering + in-memory AutoOrgStore (dev/test)
           --orleans-provider azure|postgres|redis|memory  Backend for Orleans membership, state, and reminders
+          --orleans-silo-port <port>            Orleans silo (silo-to-silo) listener port (default: 11111)
+          --orleans-gateway-port <port>         Orleans gateway (client) listener port (default: 30000)
 
         Environment:
           AORG_SSE_HEARTBEAT_SEC, AORG_HEALTHCHECK_URL
           ORLEANS_PROVIDER, ORLEANS_STORAGE_CONN, ORLEANS_TABLE_URI (Azure managed identity)
+          ORLEANS_SILO_PORT, ORLEANS_GATEWAY_PORT
           POD_IP, then ECS_CONTAINER_METADATA_URI_V4, then the first routable IPv4
         """;
 }

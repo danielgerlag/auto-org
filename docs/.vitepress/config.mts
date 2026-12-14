@@ -80,7 +80,8 @@ export default defineConfig({
           { text: 'LangGraph (Python) Integration', link: '/langgraph-guide' },
           { text: 'Deploying to Azure', link: '/deploy-azure' },
           { text: 'Deploying to AWS', link: '/deploy-aws' },
-          { text: 'Deploying to Google Cloud', link: '/deploy-gcp' }
+          { text: 'Deploying to Google Cloud', link: '/deploy-gcp' },
+          { text: 'Deploying to Kubernetes', link: '/deploy-kubernetes' }
         ]
       },
       {
@@ -139,7 +140,8 @@ export default defineConfig({
           { text: 'LangGraph (Python) Integration', link: '/langgraph-guide' },
           { text: 'Deploying to Azure', link: '/deploy-azure' },
           { text: 'Deploying to AWS', link: '/deploy-aws' },
-          { text: 'Deploying to Google Cloud', link: '/deploy-gcp' }
+          { text: 'Deploying to Google Cloud', link: '/deploy-gcp' },
+          { text: 'Deploying to Kubernetes', link: '/deploy-kubernetes' }
         ]
       },
       {

@@ -1,0 +1,56 @@
+{{- $full := include "aorg.fullname" . }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $full }}
+  labels:
+    {{- include "aorg.labels" . | nindent 4 }}
+    app.kubernetes.io/component: server
+  {{- with .Values.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.service.type }}
+  {{- if and (eq .Values.service.type "LoadBalancer") .Values.service.loadBalancerSourceRanges }}
+  loadBalancerSourceRanges:
+    {{- toYaml .Values.service.loadBalancerSourceRanges | nindent 4 }}
+  {{- end }}
+  selector:
+    {{- include "aorg.serverSelectorLabels" . | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ .Values.service.port }}
+      targetPort: http
+    {{- if .Values.server.adminPort.enabled }}
+    - name: admin
+      port: {{ .Values.server.adminPort.port }}
+      targetPort: admin
+    {{- end }}
+---
+# Governs the StatefulSet pod names. Orleans silos find each other through the membership table and
+# advertise their pod IPs, so this service does not route silo traffic.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $full }}-headless
+  labels:
+    {{- include "aorg.labels" . | nindent 4 }}
+    app.kubernetes.io/component: server
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    {{- include "aorg.serverSelectorLabels" . | nindent 4 }}
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+    {{- if include "aorg.orleans" . }}
+    - name: silo
+      port: {{ .Values.cluster.orleans.siloPort }}
+      targetPort: silo
+    - name: gateway
+      port: {{ .Values.cluster.orleans.gatewayPort }}
+      targetPort: gateway
+    {{- end }}

@@ -628,4 +628,62 @@ def test_foundry_judge_driver_native_microsoft_decision_1_1(monkeypatch):
     assert "severity(score)=1.46" in summary
 
 
+def test_deepagents_recoverable_tool_error_returns_to_model():
+    from langchain_core.language_models.chat_models import BaseChatModel
+    from langchain_core.messages import AIMessage, ToolMessage
+    from langchain_core.outputs import ChatGeneration, ChatResult
+    from autoorg_core.kernel import OrgContractViolationError
+    from autoorg.deepagents_driver import run_deep_agent
 
+    seen_tool_results: list[str] = []
+    emitted: list[dict] = []
+    errors: list[tuple[str, str]] = []
+
+    class _RetryModel(BaseChatModel):
+        counter: list[int] = []
+
+        @property
+        def _llm_type(self) -> str:
+            return "fake-retry"
+
+        def bind_tools(self, tools, **kwargs):
+            return self.model_copy()
+
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            self.counter.append(1)
+            n = len(self.counter)
+            seen_tool_results.extend(str(m.content) for m in messages if isinstance(m, ToolMessage))
+            if n == 1:
+                msg = AIMessage(content="", tool_calls=[{"id": "t1", "name": "decide_RequiredSignoffs", "args": {"risk": "Medium"}}])
+            elif n == 2:
+                msg = AIMessage(content="", tool_calls=[{"id": "t2", "name": "emit_Done_to_External", "args": {"id": "OK-1"}}])
+            else:
+                msg = AIMessage(content="Done.")
+            return ChatResult(generations=[ChatGeneration(message=msg)])
+
+    def decide(args):
+        raise OrgContractViolationError("Decision 'RequiredSignoffs' unique policy violated: matched 0 rows.")
+
+    schemas = [
+        {"name": "decide_RequiredSignoffs", "description": "Decide", "parameters": {"type": "object", "properties": {"risk": {"type": "string"}}, "required": ["risk"]}},
+        {"name": "emit_Done_to_External", "description": "Emit Done", "parameters": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]}},
+    ]
+    esc, reason, turns, _ = run_deep_agent(
+        agent_name="Coder",
+        tier_cfg={"provider": "deepagents", "deployment": "fake"},
+        foundry_endpoint="",
+        instructions="Work.",
+        prior_history=[],
+        user_prompt="Go",
+        tool_schemas=schemas,
+        tool_handlers={"decide_RequiredSignoffs": decide, "emit_Done_to_External": lambda a: (emitted.append(a), "Emitted")[1]},
+        max_turns=5,
+        max_tokens=10_000,
+        model_override=_RetryModel(counter=[]),
+        on_tool_error=lambda name, exc: errors.append((name, str(exc))),
+    )
+    assert not esc and reason == ""
+    assert turns == 3
+    assert emitted == [{"id": "OK-1"}]
+    assert any("ERROR: tool call 'decide_RequiredSignoffs' failed" in r and "matched 0 rows" in r for r in seen_tool_results)
+    assert errors == [("decide_RequiredSignoffs", "Decision 'RequiredSignoffs' unique policy violated: matched 0 rows.")]

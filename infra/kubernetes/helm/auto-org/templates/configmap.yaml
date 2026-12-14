@@ -1,0 +1,36 @@
+{{- include "aorg.validate" . }}
+{{- $orgCm := and (eq .Values.server.mode "appliance") (not .Values.org.existingConfigMap) }}
+{{- $bindCm := not .Values.bindings.existingConfigMap }}
+{{- if or $orgCm $bindCm }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "aorg.fullname" . }}-config
+  labels:
+    {{- include "aorg.labels" . | nindent 4 }}
+data:
+  {{- if $bindCm }}
+  aorg.toml: |
+    {{- default (include "aorg.bindings" .) .Values.bindings.content | nindent 4 }}
+  {{- end }}
+  {{- if $orgCm }}
+  {{ include "aorg.orgFileName" . }}: |
+    {{- default (.Files.Get "files/sample.aorg") .Values.org.content | nindent 4 }}
+  {{- end }}
+{{- end }}
+{{- if and (include "aorg.orleans" .) (eq .Values.cluster.orleans.provider "postgres") .Values.cluster.orleans.initSchema }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "aorg.fullname" . }}-orleans-schema
+  labels:
+    {{- include "aorg.labels" . | nindent 4 }}
+data:
+  orleans-postgres-schema.sh: |
+    {{- .Files.Get "files/orleans-postgres-schema.sh" | nindent 4 }}
+  {{- range $path, $_ := .Files.Glob "files/orleans/*.sql" }}
+  {{ base $path }}: |
+    {{- $.Files.Get $path | nindent 4 }}
+  {{- end }}
+{{- end }}

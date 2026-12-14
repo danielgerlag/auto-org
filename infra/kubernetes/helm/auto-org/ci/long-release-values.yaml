@@ -1,0 +1,11 @@
+# A long name: the derived resource names must stay within 63 characters.
+fullnameOverride: a-very-long-release-name-that-is-used-in-ci-for-names-of-all-kinds
+replicaCount: 2
+state:
+  store: memory
+cluster:
+  mode: orleans
+  orleans:
+    provider: postgres
+postgresql:
+  bundled: true
