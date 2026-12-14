@@ -85,6 +85,50 @@ public class V1CliAndBindingsTests
         Assert.Contains(proofs, p => p.PropertyName == "UniversalMutualExclusion" && !p.Proved);
     }
 
+    [Theory]
+    [InlineData("""when abs(x) < 3 => "A"  when x >= 3 => "B" """)]
+    [InlineData("""when -x < 5 => "A"  when x <= -10 => "B" """)]
+    [InlineData("""when x >= y => "A"  when x <= 0 => "B"  when x >= 1 => "C"  when y >= 1 => "D" """)]
+    public void DecisionIntervalProver_FailsClosedOnUnmodeledNumericOperations(string rows)
+    {
+        var spec = AorgParser.Parse($$"""
+            org Unmodeled {
+              decision D(x: Float, y: Float) -> Str by table(unique) { {{rows}} }
+            }
+            """);
+        var proofs = DecisionIntervalProver.VerifyAll(spec);
+        Assert.Contains(proofs, p => p.PropertyName == "UniversalCompleteness" && !p.Proved);
+    }
+
+    [Fact]
+    public void DecisionIntervalProver_FailsClosedOnUnknownParamType()
+    {
+        var spec = AorgParser.Parse("""
+            org UnknownType {
+              decision D(r: Risk) -> Str by table(unique) { when r == Low => "A" }
+            }
+            """);
+        var proofs = DecisionIntervalProver.VerifyAll(spec);
+        Assert.Contains(proofs, p => p.PropertyName == "UniversalCompleteness" && !p.Proved);
+    }
+
+    [Fact]
+    public void DecisionIntervalProver_NumbersResultTunablesLikeRuntime()
+    {
+        var spec = AorgParser.Parse("""
+            org ResultTunables {
+              decision D(x: Float) -> Float by table(first) {
+                when x < tunable(5.0, 5.0..10.0) => tunable(0.5, 0.0..1.0)
+                when x >= tunable(5.0, 4.0..6.0) => 2.0
+              }
+            }
+            """);
+        var proofs = DecisionIntervalProver.VerifyAll(spec);
+        var completeness = Assert.Single(proofs, p => p.PropertyName == "UniversalCompleteness");
+        Assert.False(completeness.Proved);
+        Assert.Contains("D#2=6", completeness.Counterexample);
+    }
+
     [Fact]
     public async Task AorgCli_EndToEnd_InitVerifyBuildContractsDiffConformanceReplay()
     {

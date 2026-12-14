@@ -1051,19 +1051,10 @@ public static class OrgModelChecker
         Dictionary<string, object?> dEnv,
         Dictionary<string, DecisionDecl> allDecisions)
     {
-        var tunables = new List<TunableExpr>();
-        void ScanTun(Expr e)
-        {
-            switch (e)
-            {
-                case TunableExpr t: tunables.Add(t); break;
-                case UnaryExpr u: ScanTun(u.Operand); break;
-                case BinaryExpr b: ScanTun(b.Left); ScanTun(b.Right); break;
-                case CallExpr c: foreach (var a in c.Args) ScanTun(a); break;
-                case MemberExpr m: ScanTun(m.Target); break;
-            }
-        }
-        foreach (var r in dec.Rows) { ScanTun(r.Condition); ScanTun(r.Result); }
+        var tunableExprs = dec.Utility is not null
+            ? dec.Utility.HardConstraints.Concat(dec.Utility.Terms.Select(t => t.ValueExpr))
+            : dec.Rows.SelectMany(r => new[] { r.Condition, r.Result });
+        var tunables = tunableExprs.SelectMany(ExprEvaluator.TunablesInEvaluationOrder).ToList();
 
         if (tunables.Count == 0)
             return [ExprEvaluator.EvaluateDecision(dec, dEnv, allDecisions: allDecisions)];
