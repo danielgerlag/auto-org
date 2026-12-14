@@ -144,7 +144,7 @@ Runtimes must expand `${ENV_VAR}` references in TOML string values and validate 
 
 ### HTTP ingress and human approval brokers
 - **Ingress (`POST /ingress/{actor}/{msg_type}`).** Cap request body at `1 MiB`. Block internal principal spoofing (`sender` in roles/actors/agents or system senders `__timer__`/`__reminder__`) and reject `ApprovalGranted`, `__timer__:*`, and `__reminder__:*` over public ingress (`403`). When HMAC is configured, verify `sha256=` HMAC-SHA256 over `encode_length_prefixed(METHOD, PATH, SENDER, IDEMPOTENCY_KEY, TIMESTAMP) + "\n" + rawBody` (where `encode_length_prefixed` encodes each UTF-8 field as `<byte_len>:<value>` joined by `;`) with a 300-second replay window.
-- **Signed approvals (`POST /approvals/{correlation_id}/decide`).** Fail closed if no `SignedApprovalVerifier` is configured. Compute HMAC-SHA256 over length-prefixed `(orgName, correlationId, actorName, roleName, boundHash, principalId, approved)` and enforce `role_principals` allow-lists when configured.
+- **Signed approvals (`POST /approvals/{correlation_id}/decide`).** Fail closed if no `SignedApprovalVerifier` is configured. Compute HMAC-SHA256 over length-prefixed `(orgName, correlationId, actorName, roleName, boundHash, principalId, approved)` and enforce `role_principals` allow-lists when configured. Gate-bound decisions carry `requestId`, `actorKey`, and `expiresAt` (Unix seconds) and sign `("autoorg.approval.v2", orgName, correlationId, actorName, actorKey, roleName, boundHash, requestId, principalId, approved, expiresAt)`; reject them after `expiresAt`. Record each resolved decision's signature and refuse to reuse it.
 - **Outbound approval cards.** Support `generic`, `slack` (Block Kit), and `teams` (Adaptive Card v1.4) webhook formats plus SLA timeout fallback (`default_reject`).
 
 ### OpenTelemetry spans and cross-runtime JSONL
@@ -210,7 +210,7 @@ A new runtime target is considered conformant when all 11 suites pass:
 
 ## 10. Automated verification harness (`aorg certify`)
 
-Every runtime target can run the built-in 11-suite, 43-check Technology Compatibility Kit (TCK) directly from the CLI:
+Every runtime target can run the built-in 11-suite, 44-check Technology Compatibility Kit (TCK) directly from the CLI:
 
 ```bash
 # Certify the built-in .NET 10 runtime

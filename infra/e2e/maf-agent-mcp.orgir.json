@@ -3,17 +3,17 @@
   "orgName": "MafAgentFullStackE2E",
   "orgVersion": "0.1.0",
   "contractSha256": "54f3e25a69d4caf898457edd4b3bacbdc6487305b6d56d79825a8fe66dee12fe",
-  "lawSha256": "19d2ae8aa25785f66468c94bab7f57ad8729124681ef6a613df03d3b1f3a5b0a",
+  "lawSha256": "3dd72a0209f56965c215fc0d707789fda640454cdfe5bfa7787007aded7da3d3",
   "attestation": {
     "tier": "strict_formal",
     "passed": true,
-    "exploredStates": 32,
-    "transitionsExplored": 59,
+    "exploredStates": 784,
+    "transitionsExplored": 1953,
     "propertiesProved": [
       "NeverSettleBlockedSku",
       "HighValueRequiresManager"
     ],
-    "verifierVersion": "aorg/1.0.0\u002BTLC"
+    "verifierVersion": "aorg/0.1.0-preview.5\u002BTLC"
   },
   "ir": {
     "name": "MafAgentFullStackE2E",
@@ -112,7 +112,8 @@
             ],
             "returnType": "Str"
           }
-        ]
+        ],
+        "costUsd": 0
       },
       {
         "name": "SettlementMcp",
@@ -136,7 +137,8 @@
             ],
             "returnType": "Str"
           }
-        ]
+        ],
+        "costUsd": 0
       }
     ],
     "memories": [
@@ -264,9 +266,13 @@
                   "TriageAgent"
                 ]
               }
-            ]
+            ],
+            "handlerKind": "message",
+            "isReentrant": false
           }
-        ]
+        ],
+        "isStateless": false,
+        "isReentrant": false
       },
       {
         "name": "SettlementActor",
@@ -615,7 +621,9 @@
                   }
                 ]
               }
-            ]
+            ],
+            "handlerKind": "message",
+            "isReentrant": false
           },
           {
             "paramName": "sig",
@@ -754,9 +762,13 @@
                   "External"
                 ]
               }
-            ]
+            ],
+            "handlerKind": "message",
+            "isReentrant": false
           }
-        ]
+        ],
+        "isStateless": false,
+        "isReentrant": false
       }
     ],
     "agents": [
@@ -939,7 +951,12 @@
     ],
     "externFns": [],
     "skills": [],
-    "imports": []
+    "imports": [],
+    "learnDecls": null,
+    "budgetDecls": null,
+    "domainDecls": null,
+    "worldDecls": null,
+    "migrateDecls": null
   },
   "rawSource": "// ============================================================================\n// MafAgentFullStackE2E (maf-agent-mcp.aorg)\n// TLC-verified MAF Agent \u002B Actor org exercising every Dockerized dependency:\n//   - TriageAgent (MAF ChatClientAgent, thread_by(order_id)):\n//       * Calls CatalogMcp over Dockerized stdio MCP (\u0060docker exec -i\u0060)\n//       * Writes private_memory \u0060triage_notes\u0060 to Azurite Table Storage\n//       * Proposes lessons to Postgres \u0060pgvector\u0060 quarantine (\u0060ComplianceKB\u0060)\n//       * Persists serialized MAF AgentSession threads in Postgres (\u0060ttl_hours\u0060)\n//       * Statically jailed from irreversible \u0060SettlementMcp\u0060\n//   - SettlementActor (Postgres durable actor \u002B Postgres SHA-256 audit log):\n//       * Enforces blocked-SKU and \u003E $100 Manager approval invariants\n//       * Calls Dockerized Streamable HTTP MCP \u0060SettlementMcp\u0060 post-commit\n// ============================================================================\n\norg MafAgentFullStackE2E version \u00220.1.0\u0022 {\n  msg InboundOrder(order_id: Id, sku: Str, amount_usd: Int)\n  msg TriageDecision(order_id: Id, sku: Str, tier: Str, amount_usd: Int)\n  msg ApprovalGranted(order_id: Id, role: Str, payload_hash: Hash)\n  msg OrderSettled(order_id: Id, sku: Str, amount_usd: Int, status: Str)\n\n  tool CatalogMcp {\n    effect: read_only\n    op lookup_catalog(sku: Str) -\u003E Str\n  }\n\n  tool SettlementMcp {\n    effect: external_irreversible\n    op settle_order(order_id: Id, sku: Str, amount_usd: Int) -\u003E Str\n  }\n\n  memory OrderContracts  : artifact { classification: Internal }\n  memory ComplianceKB    : semantic { classification: Internal }\n  memory SettlementAudit : log      { classification: Confidential }\n\n  memory_group CatalogMemory {\n    OrderContracts: read\n    ComplianceKB: read | propose\n  }\n\n  memory_group AuditGroup {\n    SettlementAudit: read | append\n  }\n\n  role Manager {\n    sla: 4h on_timeout -\u003E default_reject\n  }\n\n  agent TriageAgent thread_by(order_id) {\n    harness { model: tier(\u0022triage-llm\u0022), max_turns: 6 }\n    private_memory { triage_notes: kv }\n    memory_groups: [CatalogMemory]\n    tools: [CatalogMcp]\n    decisions: []\n    receives: [InboundOrder]\n    emits: [TriageDecision -\u003E SettlementActor]\n    escalates_to: Manager\n    directive: \u0022\u0022\u0022\n      Look up the SKU via CatalogMcp.lookup_catalog, save a private triage note,\n      propose a compliance lesson to ComplianceKB, and emit TriageDecision to SettlementActor.\n    \u0022\u0022\u0022\n  }\n\n  actor IntakeActor keyed_by(order_id: Id) {\n    state {\n      routed: Bool = false\n    }\n\n    on o: InboundOrder from Client {\n      require !routed\n      routed = true\n      emit InboundOrder(order_id, o.sku, o.amount_usd) -\u003E TriageAgent\n    }\n  }\n\n  actor SettlementActor keyed_by(order_id: Id) {\n    memory_groups: [AuditGroup]\n    state {\n      sku: Str = \u0022\u0022\n      tier: Str = \u0022\u0022\n      amount_usd: Int = 0\n      settled: Bool = false\n      rejected: Bool = false\n      approvals: Set\u003CRole\u003E = {}\n    }\n\n    on td: TriageDecision from TriageAgent {\n      require !settled \u0026\u0026 !rejected \u0026\u0026 amount_usd == 0\n      sku = td.sku\n      tier = td.tier\n      amount_usd = td.amount_usd\n      if td.tier == \u0022blocked\u0022 || td.amount_usd \u003C= 0 {\n        rejected = true\n        emit OrderSettled(order_id, td.sku, td.amount_usd, \u0022Rejected\u0022) -\u003E External\n      } else if td.amount_usd \u003C= 100 {\n        settled = true\n        call SettlementMcp.settle_order(order_id, td.sku, td.amount_usd)\n        append SettlementAudit(order_id)\n        emit OrderSettled(order_id, td.sku, td.amount_usd, \u0022AutoSettled\u0022) -\u003E External\n      } else {\n        request_approval {Manager} on_hash order_id\n      }\n    }\n\n    on sig: ApprovalGranted from Manager {\n      require !settled \u0026\u0026 !rejected \u0026\u0026 amount_usd \u003E 100 \u0026\u0026 tier != \u0022blocked\u0022\n      approvals \u002B= sig.role\n      settled = true\n      call SettlementMcp.settle_order(order_id, sku, amount_usd)\n      append SettlementAudit(order_id)\n      emit OrderSettled(order_id, sku, amount_usd, \u0022ApprovedAndSettled\u0022) -\u003E External\n    }\n  }\n\n  policy SettlementControls {\n    deny agent(*) -\u003E tool(SettlementMcp)\n  }\n\n  verify MafAgentGuarantees {\n    bounds {\n      Id: {\u0022O1\u0022}\n      sku: {\u0022ENT-CLUSTER\u0022, \u0022RESTRICTED-SKU\u0022}\n      tier: {\u0022enterprise\u0022, \u0022blocked\u0022}\n      amount_usd: {50, 250}\n      MaxMailboxes: {4}\n      MaxAgentSteps: {1}\n    }\n\n    world_emit Client : InboundOrder -\u003E IntakeActor\n\n    invariant NeverSettleBlockedSku:\n      always forall s in SettlementActor:\n        s.settled implies s.tier != \u0022blocked\u0022\n\n    invariant HighValueRequiresManager:\n      always forall s in SettlementActor:\n        (s.settled \u0026\u0026 s.amount_usd \u003E 100) implies (Manager in s.approvals)\n  }\n}\n"
 }

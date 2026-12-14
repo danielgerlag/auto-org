@@ -229,7 +229,7 @@ public abstract class OrgActorGrainBase(
                 storage.State.StashedEnvelopes = committed.NewState.StashedEnvelopes.Select(ToEnvelopeDto).ToList();
                 storage.State.PendingOutbox.AddRange(committed.Outbox
                     .Where(o => o is not (ScheduleTimerOutbox or CancelTimerOutbox))
-                    .Select((o, idx) => ToOutboxDto(o, dto.CorrelationId, dto.EnvelopeId, idx)));
+                    .Select((o, idx) => ToOutboxDto(o, dto.CorrelationId, dto.EnvelopeId, idx, committed.NewState.Fields)));
                 if (approvalGateId is not null)
                     storage.State.ResolvedApprovalGates[approvalGateId] = "APPROVED";
                 await storage.WriteStateAsync();
@@ -499,7 +499,8 @@ public abstract class OrgActorGrainBase(
         };
     }
 
-    private static PendingOutboxItemDto ToOutboxDto(OutboxEffect eff, string correlationId, string sourceEnvelopeId, int ordinal) => eff switch
+    private static PendingOutboxItemDto ToOutboxDto(
+        OutboxEffect eff, string correlationId, string sourceEnvelopeId, int ordinal, Dictionary<string, object?> stateFields) => eff switch
     {
         InvokeIrreversibleToolOutbox irr => new PendingOutboxItemDto
         {
@@ -522,8 +523,11 @@ public abstract class OrgActorGrainBase(
         RequestApprovalOutbox ra => new PendingOutboxItemDto
         {
             Kind = "request_approval",
+            // Stable per gate so a re-flushed item parks the same approval request.
+            IdempotencyKey = $"approval:{sourceEnvelopeId}:{ordinal}",
             TargetOrTool = ra.RoleName,
             OpOrMsgType = ra.BoundHash,
+            ArgsJson = SerializeFields(stateFields),
             CorrelationId = correlationId
         },
         AppendMemoryOutbox am => new PendingOutboxItemDto
@@ -681,7 +685,11 @@ public sealed class OrgStatelessWorkerGrain(
         AppendMemoryOutbox am => new PendingOutboxItemDto { Kind = "append_memory", TargetOrTool = am.MemoryName, OpOrMsgType = am.Entry, CorrelationId = correlationId },
         CurateMemoryOutbox cm => new PendingOutboxItemDto { Kind = "curate_memory", TargetOrTool = cm.MemoryName, OpOrMsgType = cm.Entry, CorrelationId = correlationId },
         EscalateOutbox esc => new PendingOutboxItemDto { Kind = "escalate", TargetOrTool = esc.RoleName, OpOrMsgType = esc.Reason, CorrelationId = correlationId },
-        RequestApprovalOutbox ra => new PendingOutboxItemDto { Kind = "request_approval", TargetOrTool = ra.RoleName, OpOrMsgType = ra.BoundHash, CorrelationId = correlationId },
+        RequestApprovalOutbox ra => new PendingOutboxItemDto
+        {
+            Kind = "request_approval", IdempotencyKey = $"approval:{sourceEnvelopeId}:{ordinal}",
+            TargetOrTool = ra.RoleName, OpOrMsgType = ra.BoundHash, CorrelationId = correlationId
+        },
         _ => throw new NotSupportedException(eff.GetType().Name)
     };
 }

@@ -11,7 +11,8 @@ public sealed record PendingUiApproval(
     string RoleName,
     string BoundHash,
     IReadOnlyDictionary<string, object?> ActorStateSnapshot,
-    DateTimeOffset RequestedAt);
+    DateTimeOffset RequestedAt,
+    string ActorKey = "__singleton__");
 
 public sealed class InteractiveApprovalBroker : IHumanApprovalHandler
 {
@@ -39,7 +40,7 @@ public sealed class InteractiveApprovalBroker : IHumanApprovalHandler
             return await _autoFallback.RequestApprovalAsync(request, ct);
         }
 
-        var reqId = $"apr_{Guid.NewGuid():N}"[..12];
+        var reqId = RequestIdFor(request);
         var info = new PendingUiApproval(
             reqId,
             request.CorrelationId,
@@ -47,10 +48,14 @@ public sealed class InteractiveApprovalBroker : IHumanApprovalHandler
             request.RoleName,
             request.BoundHash,
             request.ActorStateSnapshot,
-            DateTimeOffset.UtcNow);
+            DateTimeOffset.UtcNow,
+            request.ActorKey);
 
         var tcs = new TaskCompletionSource<HumanApprovalDecision>(TaskCreationOptions.RunContinuationsAsynchronously);
-        _pending[reqId] = (info, tcs);
+        // A redelivered outbox effect asks for the same gate again: share the pending entry instead of listing it twice.
+        var existing = _pending.GetOrAdd(reqId, (info, tcs));
+        if (!ReferenceEquals(existing.Tcs, tcs))
+            return await existing.Tcs.Task.WaitAsync(ct);
         OnApprovalPending?.Invoke(info);
 
         using var reg = ct.Register(() =>
@@ -61,6 +66,10 @@ public sealed class InteractiveApprovalBroker : IHumanApprovalHandler
 
         return await tcs.Task;
     }
+
+    /// <summary>Request id for a gate; stable across redeliveries of the same outbox effect.</summary>
+    public static string RequestIdFor(HumanApprovalRequest request)
+        => "apr_" + ActorStateCodec.Digest("autoorg.ui_approval.v1", request.GateId)[..24];
 
     public bool TryResolve(string requestId, bool approved, string principalId, string reason)
     {

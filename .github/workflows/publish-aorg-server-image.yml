@@ -43,6 +43,7 @@ jobs:
           short="$(git rev-parse --short=12 HEAD)"
           {
             echo "tags<<EOF"
+            # scripts/publish-aws-templates.sh pins versioned templates to ${IMAGE}:<tag>.
             if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
               echo "${IMAGE}:${GITHUB_REF_NAME}"
             elif [[ "${GITHUB_REF}" == refs/heads/main ]]; then

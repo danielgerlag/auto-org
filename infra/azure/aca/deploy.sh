@@ -11,7 +11,13 @@ if [ -z "$ALLOWED_CIDR" ]; then
 fi
 
 PG_PASS="${POSTGRES_ADMIN_PASSWORD:-$(openssl rand -hex 16)}"
-ADMIN_KEY="${ADMIN_API_KEY:-$(openssl rand -hex 24)}"
+ADMIN_KEY_GENERATED=false
+if [ -n "${ADMIN_API_KEY:-}" ]; then
+  ADMIN_KEY="$ADMIN_API_KEY"
+else
+  ADMIN_KEY="$(openssl rand -hex 24)"
+  ADMIN_KEY_GENERATED=true
+fi
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
 az group create --name "$RG" --location "$LOCATION" --output none
@@ -27,4 +33,9 @@ az deployment group create \
     "$@" \
   --query properties.outputs -o table
 
-echo "Admin API key generated for this deployment (store securely; used for /ui login and admin APIs)."
+if [ "$ADMIN_KEY_GENERATED" = "true" ]; then
+  echo
+  echo "Generated admin API key (used for /ui login and admin APIs). This script does not save it;"
+  echo "save it in a password manager or secret store now, or redeploy with ADMIN_API_KEY set:"
+  echo "  ADMIN_API_KEY=$ADMIN_KEY"
+fi

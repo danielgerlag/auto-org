@@ -104,6 +104,26 @@ public sealed class DeferredApprovalInbox : IHumanApprovalHandler
     public Task<IReadOnlyList<DeferredApprovalRecord>> ListAsync(CancellationToken ct = default)
         => _store.ListAsync(_scope, ct);
 
+    internal string? IdKey => _idKey;
+    internal Task<DeferredApprovalRecord?> ClaimAsync(string requestId, bool approved, CancellationToken ct)
+        => _store.TryClaimAsync(_scope, requestId, approved, ct);
+    internal Task ReleaseClaimAsync(string requestId, CancellationToken ct) => _store.ReleaseClaimAsync(_scope, requestId, ct);
+    internal Task<DeferredApprovalRecord?> RemoveAsync(string requestId, CancellationToken ct) => _store.TryRemoveAsync(_scope, requestId, ct);
+
+    /// <summary>Deterministic so a retried decision resubmits an envelope the actor deduplicates.</summary>
+    public static string GrantedEnvelopeId(string requestId) => "aprv_" + requestId;
+
+    public static Dictionary<string, object?> GrantedPayload(DeferredApprovalRecord gate)
+    {
+        var payload = new Dictionary<string, object?>(StringComparer.Ordinal)
+        {
+            ["role"] = gate.RoleName,
+            ["payload_hash"] = gate.BoundHash
+        };
+        payload[string.IsNullOrWhiteSpace(gate.KeyField) ? "task_id" : gate.KeyField] = gate.ActorKey;
+        return payload;
+    }
+
     public async Task<IResult> DecideAsync(
         OrgFabricEngine engine,
         string requestId,
@@ -115,7 +135,30 @@ public sealed class DeferredApprovalInbox : IHumanApprovalHandler
         ServerSecurityPolicy security,
         HttpContext ctx,
         string ingressPod,
-        CancellationToken ct)
+        CancellationToken ct,
+        long? expiresAtUnix = null)
+        => await DecideAsync(
+            (record, envelopeId, payload, submitCt) => engine.SubmitExternalAsync(
+                record.CorrelationId, record.RoleName, record.ActorName, "ApprovalGranted", payload, envelopeId, submitCt),
+            requestId, approved, principal, reason, signatureHex, verifier, security, ctx, ingressPod, ct, expiresAtUnix).ConfigureAwait(false);
+
+    /// <summary>
+    /// Authorizes and applies a decision for a parked gate. <paramref name="submitGranted"/> delivers the
+    /// <c>ApprovalGranted</c> envelope to the gated actor (in-process engine or Orleans grain).
+    /// </summary>
+    public async Task<IResult> DecideAsync(
+        Func<DeferredApprovalRecord, string, Dictionary<string, object?>, CancellationToken, Task> submitGranted,
+        string requestId,
+        bool approved,
+        string principal,
+        string reason,
+        string signatureHex,
+        SignedApprovalVerifier? verifier,
+        ServerSecurityPolicy security,
+        HttpContext ctx,
+        string ingressPod,
+        CancellationToken ct,
+        long? expiresAtUnix = null)
     {
         if (verifier is null)
         {
@@ -127,6 +170,7 @@ public sealed class DeferredApprovalInbox : IHumanApprovalHandler
         var pending = await _store.FindAsync(_scope, requestId, ct).ConfigureAwait(false);
         if (pending is null)
             return Results.NotFound(new { resolved = false, error = "Pending approval not found." });
+        SignedApprovalDecision? signedDecision = null;
 
         if (security.JwtEnabled && ctx.User.Identity?.IsAuthenticated == true && string.IsNullOrWhiteSpace(signatureHex))
         {
@@ -136,11 +180,17 @@ public sealed class DeferredApprovalInbox : IHumanApprovalHandler
         }
         else if (verifier is not null)
         {
-            var decision = new SignedApprovalDecision(
+            signedDecision = new SignedApprovalDecision(
                 pending.CorrelationId, pending.ActorName, pending.RoleName,
-                pending.BoundHash, principal, approved, reason, signatureHex);
-            if (!verifier.TryVerify(decision, out var err))
+                pending.BoundHash, principal, approved, reason, signatureHex)
+            {
+                RequestId = requestId, ActorKey = pending.ActorKey, ExpiresAtUnix = expiresAtUnix
+            };
+            if (!verifier.TryVerify(signedDecision, out var err))
                 return Results.Json(new { resolved = false, error = err }, statusCode: 403);
+            // Retrying the same decision while the gate is still parked is allowed; reuse after it resolved is not.
+            if (verifier.IsConsumed(signedDecision))
+                return Results.Json(new { resolved = false, error = "Approval decision signature was already used." }, statusCode: 409);
         }
         else if (security.JwtEnabled)
         {
@@ -159,26 +209,15 @@ public sealed class DeferredApprovalInbox : IHumanApprovalHandler
         if (!approved)
         {
             await _store.TryRemoveAsync(_scope, requestId, CancellationToken.None).ConfigureAwait(false);
+            if (signedDecision is not null) verifier!.TryConsume(signedDecision, out _);
             return Results.Json(new { resolved = true, approved = false, ingressPod });
         }
 
-        var payload = new Dictionary<string, object?>(StringComparer.Ordinal)
-        {
-            ["role"] = claimed.RoleName,
-            ["payload_hash"] = claimed.BoundHash
-        };
-        payload[string.IsNullOrWhiteSpace(claimed.KeyField) ? "task_id" : claimed.KeyField] = claimed.ActorKey;
-        var envelopeId = "aprv_" + claimed.RequestId;
+        var payload = GrantedPayload(claimed);
+        var envelopeId = GrantedEnvelopeId(claimed.RequestId);
         try
         {
-            await engine.SubmitExternalAsync(
-                claimed.CorrelationId,
-                claimed.RoleName,
-                claimed.ActorName,
-                "ApprovalGranted",
-                payload,
-                envelopeId,
-                ct).ConfigureAwait(false);
+            await submitGranted(claimed, envelopeId, payload, ct).ConfigureAwait(false);
         }
         catch (OrgSecurityViolationException ex)
         {
@@ -191,6 +230,7 @@ public sealed class DeferredApprovalInbox : IHumanApprovalHandler
             throw;
         }
         await _store.TryRemoveAsync(_scope, requestId, CancellationToken.None).ConfigureAwait(false);
+        if (signedDecision is not null) verifier!.TryConsume(signedDecision, out _);
         return Results.Json(new { resolved = true, approved = true, ingressPod });
     }
 

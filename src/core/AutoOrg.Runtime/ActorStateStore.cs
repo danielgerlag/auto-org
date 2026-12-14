@@ -40,12 +40,56 @@ public interface IActorStateStore
         }).Where(e => e.PendingBatches.Count > 0).ToArray();
     }
     Task CommitAsync(string actorName, string key, ActorInstanceState state, ActorDeliveryBatch? batch = null, CancellationToken ct = default);
+    /// <summary>
+    /// Removes a delivered batch and any delivery lease on it.
+    /// </summary>
     Task AcknowledgeAsync(string actorName, string key, string batchId, CancellationToken ct = default);
+    /// <summary>
+    /// Leases a pending batch to one deliverer until <paramref name="lease"/> elapses. Succeeds when the batch is
+    /// unclaimed, its lease expired, or <paramref name="owner"/> already holds it (renewal). Stores shared across
+    /// processes must implement this; the default only suits stores that a single process can see.
+    /// </summary>
+    Task<bool> TryClaimBatchAsync(string actorName, string key, string batchId, string owner, TimeSpan lease, CancellationToken ct = default)
+        => Task.FromResult(true);
+    /// <summary>Drops <paramref name="owner"/>'s lease so another deliverer can retry the batch immediately.</summary>
+    Task ReleaseBatchClaimAsync(string actorName, string key, string batchId, string owner, CancellationToken ct = default)
+        => Task.CompletedTask;
+}
+
+/// <summary>
+/// Process-local batch leases for stores that only one process mutates.
+/// </summary>
+public sealed class BatchLeaseTable
+{
+    private readonly Dictionary<(string Actor, string Key, string Batch), (string Owner, DateTimeOffset Until)> _leases = new();
+
+    public bool TryClaim(string actorName, string key, string batchId, string owner, TimeSpan lease, DateTimeOffset now)
+    {
+        lock (_leases)
+        {
+            var id = (actorName, key, batchId);
+            if (_leases.TryGetValue(id, out var held) && held.Owner != owner && held.Until > now)
+                return false;
+            _leases[id] = (owner, now + lease);
+            return true;
+        }
+    }
+
+    public void Release(string actorName, string key, string batchId, string? owner = null)
+    {
+        lock (_leases)
+        {
+            var id = (actorName, key, batchId);
+            if (_leases.TryGetValue(id, out var held) && (owner is null || held.Owner == owner))
+                _leases.Remove(id);
+        }
+    }
 }
 
 public sealed class InMemoryActorStateStore : IActorStateStore
 {
     private readonly ConcurrentDictionary<(string, string), string> _store = new();
+    private readonly BatchLeaseTable _leases = new();
     public string Capabilities => "volatile; single-writer turns; atomic state/batch mutation; at-least-once delivery";
     public Task<IReadOnlyList<ActorPersistedEntry>> LoadAllAsync(IReadOnlyDictionary<string, ActorDecl> actors, CancellationToken ct = default)
         => Task.FromResult<IReadOnlyList<ActorPersistedEntry>>(_store.Values.Select(s => ActorStateCodec.DeserializeEntry(s))
@@ -63,6 +107,14 @@ public sealed class InMemoryActorStateStore : IActorStateStore
     {
         while (_store.TryGetValue((actorName, key), out var raw))
             if (_store.TryUpdate((actorName, key), ActorStateCodec.RemoveBatch(raw, batchId), raw)) break;
+        _leases.Release(actorName, key, batchId);
+        return Task.CompletedTask;
+    }
+    public Task<bool> TryClaimBatchAsync(string actorName, string key, string batchId, string owner, TimeSpan lease, CancellationToken ct = default)
+        => Task.FromResult(_leases.TryClaim(actorName, key, batchId, owner, lease, DateTimeOffset.UtcNow));
+    public Task ReleaseBatchClaimAsync(string actorName, string key, string batchId, string owner, CancellationToken ct = default)
+    {
+        _leases.Release(actorName, key, batchId, owner);
         return Task.CompletedTask;
     }
 }
@@ -71,6 +123,8 @@ public sealed class JsonDirActorStateStore : IActorStateStore
 {
     private readonly string _rootDir;
     private static readonly ConcurrentDictionary<string, object> Gates = new(StringComparer.Ordinal);
+    private static readonly ConcurrentDictionary<string, BatchLeaseTable> Leases = new(StringComparer.Ordinal);
+    private BatchLeaseTable LeaseTable => Leases.GetOrAdd(_rootDir, _ => new());
     public string Capabilities => "durable atomic file replacement; same-process mutation gates; single-writer turns; at-least-once delivery";
     public JsonDirActorStateStore(string rootDir)
     {
@@ -112,6 +166,14 @@ public sealed class JsonDirActorStateStore : IActorStateStore
         var path = FilePath(actorName, key);
         lock (Gates.GetOrAdd(path, _ => new()))
             if (File.Exists(path)) AtomicFileIO.WriteAllTextAtomic(path, ActorStateCodec.RemoveBatch(File.ReadAllText(path), batchId));
+        LeaseTable.Release(actorName, key, batchId);
+        return Task.CompletedTask;
+    }
+    public Task<bool> TryClaimBatchAsync(string actorName, string key, string batchId, string owner, TimeSpan lease, CancellationToken ct = default)
+        => Task.FromResult(LeaseTable.TryClaim(actorName, key, batchId, owner, lease, DateTimeOffset.UtcNow));
+    public Task ReleaseBatchClaimAsync(string actorName, string key, string batchId, string owner, CancellationToken ct = default)
+    {
+        LeaseTable.Release(actorName, key, batchId, owner);
         return Task.CompletedTask;
     }
     private string FilePath(string actor, string key)

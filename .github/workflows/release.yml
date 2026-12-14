@@ -19,6 +19,8 @@ on:
 jobs:
   verify:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
@@ -60,14 +62,24 @@ jobs:
       - name: Resolve package version
         id: ver
         shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "version=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            VER="$INPUT_VERSION"
           else
-            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+            VER="${GITHUB_REF_NAME#v}"
           fi
+          if [[ ! "$VER" =~ ^[0-9A-Za-z.+-]+$ ]]; then
+            echo "Invalid release version: $VER" >&2
+            exit 1
+          fi
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
 
       - name: Pack .NET NuGet packages
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
         run: |
           mkdir -p dist-nuget
           for proj in \
@@ -87,7 +99,7 @@ jobs:
             src/maf/AutoOrg.Telemetry.Otlp/AutoOrg.Telemetry.Otlp.csproj \
             src/core/AutoOrg.Cli/AutoOrg.Cli.csproj \
             src/maf/AutoOrg.Server/AutoOrg.Server.csproj; do
-            dotnet pack "$proj" -c Release -p:Version="${{ steps.ver.outputs.version }}" -o dist-nuget
+            dotnet pack "$proj" -c Release -p:Version="$VERSION" -o dist-nuget
           done
           ls -la dist-nuget
 
@@ -121,9 +133,15 @@ jobs:
 
       - name: Set PEP 440 version & build Python wheel/sdist
         shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
-          RAW_VER="${{ github.event_name == 'workflow_dispatch' && inputs.version || '' }}"
-          if [ -z "$RAW_VER" ]; then RAW_VER="${GITHUB_REF_NAME#v}"; fi
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then RAW_VER="$INPUT_VERSION"; else RAW_VER="${GITHUB_REF_NAME#v}"; fi
+          if [[ ! "$RAW_VER" =~ ^[0-9A-Za-z.+-]+$ ]]; then
+            echo "Invalid release version: $RAW_VER" >&2
+            exit 1
+          fi
           python3 - "$RAW_VER" <<'PY'
           import re, sys
           from pathlib import Path
@@ -184,6 +202,8 @@ jobs:
             os: windows-latest
             smoke: "true"
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
@@ -193,19 +213,31 @@ jobs:
       - name: Resolve release version
         id: ver
         shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "version=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            VER="$INPUT_VERSION"
           else
-            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+            VER="${GITHUB_REF_NAME#v}"
           fi
+          if [[ ! "$VER" =~ ^[0-9A-Za-z.+-]+$ ]]; then
+            echo "Invalid release version: $VER" >&2
+            exit 1
+          fi
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
 
       - name: Build standalone aorg & aorg-server binaries (${{ matrix.rid }})
         shell: bash
+        env:
+          RID: ${{ matrix.rid }}
+          SMOKE: ${{ matrix.smoke }}
+          VERSION: ${{ steps.ver.outputs.version }}
         run: |
           SMOKE_ARG=""
-          if [ "${{ matrix.smoke }}" = "true" ]; then SMOKE_ARG="--smoke-test"; fi
-          bash scripts/publish_binaries.sh "${{ matrix.rid }}" "${{ steps.ver.outputs.version }}" dist-binaries $SMOKE_ARG
+          if [ "$SMOKE" = "true" ]; then SMOKE_ARG="--smoke-test"; fi
+          bash scripts/publish_binaries.sh "$RID" "$VERSION" dist-binaries $SMOKE_ARG
 
       - name: Upload platform binary artifact
         uses: actions/upload-artifact@v4
@@ -225,11 +257,18 @@ jobs:
       - name: Resolve release version and tag
         id: ver
         shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            VER="${{ inputs.version }}"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            VER="$INPUT_VERSION"
           else
             VER="${GITHUB_REF_NAME#v}"
+          fi
+          if [[ ! "$VER" =~ ^[0-9A-Za-z.+-]+$ ]]; then
+            echo "Invalid release version: $VER" >&2
+            exit 1
           fi
           echo "version=$VER" >> "$GITHUB_OUTPUT"
           echo "tag=v$VER" >> "$GITHUB_OUTPUT"

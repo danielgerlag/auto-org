@@ -548,6 +548,12 @@ public sealed class NamespacedActorStateStore(string orgId, IActorStateStore inn
 
     public Task AcknowledgeAsync(string actorName, string key, string batchId, CancellationToken ct = default)
         => inner.AcknowledgeAsync(Prefix(actorName), key, batchId, ct);
+
+    public Task<bool> TryClaimBatchAsync(string actorName, string key, string batchId, string owner, TimeSpan lease, CancellationToken ct = default)
+        => inner.TryClaimBatchAsync(Prefix(actorName), key, batchId, owner, lease, ct);
+
+    public Task ReleaseBatchClaimAsync(string actorName, string key, string batchId, string owner, CancellationToken ct = default)
+        => inner.ReleaseBatchClaimAsync(Prefix(actorName), key, batchId, owner, ct);
 }
 
 public sealed class NamespacedReminderStore(string orgId, IReminderStore inner) : IReminderStore

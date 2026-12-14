@@ -33,30 +33,54 @@ public static class DecisionIntervalProver
     private static IReadOnlyList<DecisionProofResult> VerifyDecision(DecisionDecl dec, Dictionary<string, IReadOnlyList<string>> enums)
     {
         var results = new List<DecisionProofResult>();
+
+        // Structured Judgment<J> tables are verified via OrgModelChecker threshold cells
+        if (dec.Params.Any(p => IsJudgmentType(p.TypeName)))
+            return results;
+
+        if (HasCompoundArithmetic(dec))
+            return Unprovable(dec,
+                "Compound arithmetic (+ / -) in condition requires symbolic SMT verification (run Python Z3 verifier)");
+
+        var paramKinds = new Dictionary<string, ParamKind>(StringComparer.Ordinal);
+        foreach (var p in dec.Params)
+        {
+            ParamKind? kind = p.TypeName switch
+            {
+                "Bool" => ParamKind.Bool,
+                "Int" or "Float" => ParamKind.Numeric,
+                _ when enums.ContainsKey(p.TypeName) => ParamKind.Enum,
+                _ => null
+            };
+            if (kind is null)
+                return Unprovable(dec,
+                    $"Parameter '{p.Name}' has type '{p.TypeName}', which the interval prover cannot enumerate (unknown or unsupported type)");
+            paramKinds[p.Name] = kind.Value;
+        }
+
+        foreach (var row in dec.Rows)
+        {
+            var unmodeled = FindUnmodeledCondition(row.Condition, paramKinds);
+            if (unmodeled is not null)
+                return Unprovable(dec,
+                    $"Condition uses {unmodeled}, which the interval prover does not model (run Python Z3 verifier)");
+        }
+
         var tunables = CollectTunables(dec);
         var criticalNumbers = CollectCriticalNumericPoints(dec, tunables);
 
         // Build representative domain values for every parameter (exact symbolic partition cells!)
-        if (HasCompoundArithmetic(dec))
-        {
-            results.Add(new DecisionProofResult(dec.Name, "UniversalCompleteness", false,
-                "Compound arithmetic (+ / -) in condition requires symbolic SMT verification (run Python Z3 verifier)"));
-            return results;
-        }
-
         var paramDomains = new List<(string Name, List<object?> Values)>();
         foreach (var p in dec.Params)
         {
             if (p.TypeName == "Bool")
                 paramDomains.Add((p.Name, [false, true]));
-            else if (enums.TryGetValue(p.TypeName, out var evals))
-                paramDomains.Add((p.Name, evals.Cast<object?>().ToList()));
             else if (p.TypeName == "Int")
                 paramDomains.Add((p.Name, BuildIntPartitionPoints(criticalNumbers)));
             else if (p.TypeName == "Float")
                 paramDomains.Add((p.Name, BuildRealPartitionPoints(criticalNumbers)));
             else
-                return results; // Structured Judgment<J> tables are verified via OrgModelChecker threshold cells
+                paramDomains.Add((p.Name, enums[p.TypeName].Cast<object?>().ToList()));
         }
 
         // Test extreme + interior corners of every continuous tunable interval [min, max]
@@ -70,10 +94,13 @@ public static class DecisionIntervalProver
             {
                 int matches = 0;
                 int tidx = 0;
+                Func<int> nextIdx = () => tidx++;
                 foreach (var row in dec.Rows)
                 {
-                    if (ExprEvaluator.ToBool(ExprEvaluator.Evaluate(row.Condition, env, tunMap, dec.Name, () => tidx++)))
+                    if (ExprEvaluator.ToBool(ExprEvaluator.Evaluate(row.Condition, env, tunMap, dec.Name, nextIdx)))
                         matches++;
+                    // Results consume tunable indices at runtime too; keep `Decision#i` numbering aligned.
+                    ExprEvaluator.SkipTunables(row.Result, nextIdx);
                 }
 
                 if (matches == 0 && gapWitness is null)
@@ -90,6 +117,68 @@ public static class DecisionIntervalProver
         return results;
     }
 
+    private enum ParamKind { Bool, Enum, Numeric }
+
+    private static bool IsJudgmentType(string typeName) =>
+        typeName == "Judgment" || typeName.StartsWith("Judgment<", StringComparison.Ordinal);
+
+    private static List<DecisionProofResult> Unprovable(DecisionDecl dec, string reason)
+    {
+        var results = new List<DecisionProofResult> { new(dec.Name, "UniversalCompleteness", false, reason) };
+        if (dec.HitPolicy == "unique")
+            results.Add(new DecisionProofResult(dec.Name, "UniversalMutualExclusion", false, reason));
+        return results;
+    }
+
+    /// <summary>
+    /// The partition proof is only sound when every numeric atom compares a single numeric parameter against
+    /// constants (literals, negated literals, tunables): then truth values are constant between critical points.
+    /// Returns a description of the first construct outside that fragment, or null if the condition is modeled.
+    /// </summary>
+    private static string? FindUnmodeledCondition(Expr cond, Dictionary<string, ParamKind> paramKinds)
+    {
+        bool IsNumericParam(Expr e) => e is IdentExpr id && paramKinds.TryGetValue(id.Name, out var k) && k == ParamKind.Numeric;
+        bool IsNumericConst(Expr e) => e is LiteralExpr { Value: int or double } or TunableExpr
+            or UnaryExpr { Op: "-", Operand: LiteralExpr { Value: int or double } };
+        bool IsSymbolicAtom(Expr e) => e is LiteralExpr || (e is IdentExpr id && !IsNumericParam(id));
+
+        string? Describe(Expr e) => e switch
+        {
+            CallExpr c => $"call '{c.FuncName}(...)'",
+            UnaryExpr { Op: "-" } => "unary '-' on a non-literal operand",
+            MemberExpr m => $"member access '.{m.Member}'",
+            BinaryExpr b => $"operator '{b.Op}'",
+            IdentExpr id => $"identifier '{id.Name}' in an unsupported position",
+            _ => $"expression '{e}'"
+        };
+
+        string? Numeric(Expr l, Expr r)
+        {
+            if (!IsNumericParam(l) && !IsNumericConst(l)) return Describe(l);
+            if (!IsNumericParam(r) && !IsNumericConst(r)) return Describe(r);
+            if (IsNumericParam(l) && IsNumericParam(r)) return "a comparison between two numeric parameters";
+            return null;
+        }
+
+        string? Bool(Expr e) => e switch
+        {
+            LiteralExpr { Value: bool } => null,
+            IdentExpr id when paramKinds.TryGetValue(id.Name, out var k) && k == ParamKind.Bool => null,
+            UnaryExpr { Op: "!" } u => Bool(u.Operand),
+            BinaryExpr { Op: "&&" or "||" or "implies" } b => Bool(b.Left) ?? Bool(b.Right),
+            BinaryExpr { Op: "<" or "<=" or ">" or ">=" } b => Numeric(b.Left, b.Right),
+            BinaryExpr { Op: "==" or "!=" } b when IsNumericParam(b.Left) || IsNumericParam(b.Right)
+                || IsNumericConst(b.Left) || IsNumericConst(b.Right) => Numeric(b.Left, b.Right),
+            BinaryExpr { Op: "==" or "!=" } b => !IsSymbolicAtom(b.Left) ? Describe(b.Left)
+                : !IsSymbolicAtom(b.Right) ? Describe(b.Right) : null,
+            BinaryExpr { Op: "in", Right: SetLiteralExpr set } b when IsSymbolicAtom(b.Left) =>
+                set.Elements.Where(el => !IsSymbolicAtom(el)).Select(Describe).FirstOrDefault(),
+            _ => Describe(e)
+        };
+
+        return Bool(cond);
+    }
+
     private static bool HasCompoundArithmetic(DecisionDecl dec)
     {
         bool Check(Expr e) => e switch
@@ -103,22 +192,10 @@ public static class DecisionIntervalProver
         return dec.Rows.Any(r => Check(r.Condition));
     }
 
-    private static List<TunableExpr> CollectTunables(DecisionDecl dec)
-    {
-        var list = new List<TunableExpr>();
-        void Scan(Expr e)
-        {
-            switch (e)
-            {
-                case TunableExpr t: list.Add(t); break;
-                case UnaryExpr u: Scan(u.Operand); break;
-                case BinaryExpr b: Scan(b.Left); Scan(b.Right); break;
-                case CallExpr c: foreach (var a in c.Args) Scan(a); break;
-            }
-        }
-        foreach (var r in dec.Rows) { Scan(r.Condition); Scan(r.Result); }
-        return list;
-    }
+    private static List<TunableExpr> CollectTunables(DecisionDecl dec) =>
+        dec.Rows
+            .SelectMany(r => ExprEvaluator.TunablesInEvaluationOrder(r.Condition).Concat(ExprEvaluator.TunablesInEvaluationOrder(r.Result)))
+            .ToList();
 
     private static List<double> CollectCriticalNumericPoints(DecisionDecl dec, List<TunableExpr> tunables)
     {

@@ -207,10 +207,14 @@ public static partial class RemoteSourceResolver
             resolvedUrl = $"https://raw.githubusercontent.com/{owner}/{repo}/{resolvedCommit}/{subPath}";
             content = await DownloadStringAsync(client, resolvedUrl, ct).ConfigureAwait(false);
         }
-        else if (uri.StartsWith("https://", StringComparison.OrdinalIgnoreCase) || uri.StartsWith("http://", StringComparison.OrdinalIgnoreCase))
+        else if (uri.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
         {
             resolvedUrl = uri;
             content = await DownloadStringAsync(client, resolvedUrl, ct).ConfigureAwait(false);
+        }
+        else if (uri.StartsWith("http://", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new FormatException($"Insecure remote URI '{uri}': plain http:// sources are not allowed. Use 'https://...' or 'github:owner/repo/path@ref'.");
         }
         else
         {
@@ -286,6 +290,8 @@ public static partial class RemoteSourceResolver
 
     private static async Task<string> DownloadStringAsync(HttpClient client, string url, CancellationToken ct)
     {
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var parsed) || parsed.Scheme != Uri.UriSchemeHttps)
+            throw new InvalidOperationException($"Refusing to fetch '{url}': only https:// remote sources are allowed.");
         using var resp = await client.GetAsync(url, ct).ConfigureAwait(false);
         var body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
         if (!resp.IsSuccessStatusCode)
@@ -293,16 +299,83 @@ public static partial class RemoteSourceResolver
         return body;
     }
 
+    /// <summary>
+    /// Creates the resolver's HTTP client. A GitHub token (explicit, or `$GITHUB_TOKEN` / `$GH_TOKEN`) is never set as a
+    /// default header: <see cref="GitHubTokenScopingHandler"/> attaches it per request only to GitHub hosts over HTTPS,
+    /// and follows redirects itself so the token is never forwarded to another host.
+    /// </summary>
     public static HttpClient CreateDefaultHttpClient(string? githubToken = null)
     {
-        var http = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
-        http.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("auto-org-cli", "1.0.0"));
         var tok = githubToken ?? Environment.GetEnvironmentVariable("GITHUB_TOKEN") ?? Environment.GetEnvironmentVariable("GH_TOKEN");
-        if (!string.IsNullOrWhiteSpace(tok))
-            http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", tok.Trim());
+        var handler = new GitHubTokenScopingHandler(tok) { InnerHandler = new HttpClientHandler { AllowAutoRedirect = false } };
+        var http = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(30) };
+        http.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("auto-org-cli", "1.0.0"));
         return http;
     }
 
     private static string Sha256Hex(string input)
         => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(input))).ToLowerInvariant();
+}
+
+/// <summary>
+/// Attaches a GitHub bearer token only to HTTPS requests for GitHub hosts and follows redirects manually
+/// (the inner handler must not auto-redirect), re-deciding per hop whether the token may be sent.
+/// Redirects that downgrade to plain HTTP are rejected.
+/// </summary>
+public sealed class GitHubTokenScopingHandler(string? githubToken) : DelegatingHandler
+{
+    private const int MaxRedirects = 5;
+
+    private static readonly HashSet<string> GitHubHosts = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "api.github.com",
+        "raw.githubusercontent.com"
+    };
+
+    private readonly string? _token = string.IsNullOrWhiteSpace(githubToken) ? null : githubToken.Trim();
+
+    public static bool IsGitHubHost(Uri uri)
+        => uri.Scheme == Uri.UriSchemeHttps && GitHubHosts.Contains(uri.Host);
+
+    protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+    {
+        var current = request;
+        for (var hop = 0; ; hop++)
+        {
+            ApplyAuthorization(current);
+            var response = await base.SendAsync(current, cancellationToken).ConfigureAwait(false);
+            if (!IsRedirect(response) || response.Headers.Location is not { } location)
+                return response;
+            if (hop >= MaxRedirects)
+            {
+                response.Dispose();
+                throw new HttpRequestException($"Too many redirects fetching '{request.RequestUri}'.");
+            }
+
+            var next = location.IsAbsoluteUri ? location : new Uri(current.RequestUri!, location);
+            response.Dispose();
+            if (next.Scheme != Uri.UriSchemeHttps)
+                throw new HttpRequestException($"Refusing redirect from '{current.RequestUri}' to non-HTTPS '{next}'.");
+
+            var redirected = new HttpRequestMessage(HttpMethod.Get, next);
+            foreach (var header in request.Headers)
+            {
+                if (!string.Equals(header.Key, "Authorization", StringComparison.OrdinalIgnoreCase))
+                    redirected.Headers.TryAddWithoutValidation(header.Key, header.Value);
+            }
+            if (!ReferenceEquals(current, request)) current.Dispose();
+            current = redirected;
+        }
+    }
+
+    private void ApplyAuthorization(HttpRequestMessage request)
+    {
+        if (request.RequestUri is { } uri && _token is not null && IsGitHubHost(uri))
+            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _token);
+        else
+            request.Headers.Authorization = null;
+    }
+
+    private static bool IsRedirect(HttpResponseMessage response)
+        => (int)response.StatusCode is 301 or 302 or 303 or 307 or 308;
 }

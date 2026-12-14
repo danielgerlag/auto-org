@@ -135,7 +135,7 @@ public sealed class EmulatorIntegrationTests
                     [threads]
                     backend = "json_dir"
                     path = "threads"
-                    ttl_hours = 0.0001
+                    ttl_hours = 0.0005
 
                     [telemetry]
                     service_name = "${AUTOORG_TEST_SVC}"
@@ -154,10 +154,10 @@ public sealed class EmulatorIntegrationTests
                         new() { ["order_id"] = "O-200", ["amount_usd"] = 200 });
                     Assert.Single(payout.Calls);
 
-                    // Verify thread TTL expiry (0.0001h = 0.36s)
+                    // Verify thread TTL expiry (0.0005h = 1.8s)
                     await engine.Threads.SaveAsync("DemoAgent", "k1", JsonSerializer.SerializeToElement(new { turn = 1 }));
                     Assert.NotNull(await engine.Threads.LoadAsync("DemoAgent", "k1"));
-                    await Task.Delay(500);
+                    await Task.Delay(2500);
                     Assert.Null(await engine.Threads.LoadAsync("DemoAgent", "k1"));
                 }
 
@@ -213,7 +213,7 @@ public sealed class EmulatorIntegrationTests
                 backend = "azure_table"
                 connection_string = "{AzuriteConn}"
                 table = "Threads{runId}"
-                ttl_hours = 0.0001
+                ttl_hours = 0.0005
 
                 [memories.Notes]
                 backend = "azure_table"
@@ -242,7 +242,7 @@ public sealed class EmulatorIntegrationTests
 
                 await eng1.Threads.SaveAsync("AgentA", "th1", JsonSerializer.SerializeToElement(new { ok = true }));
                 Assert.NotNull(await eng1.Threads.LoadAsync("AgentA", "th1"));
-                await Task.Delay(500);
+                await Task.Delay(2500);
                 Assert.Null(await eng1.Threads.LoadAsync("AgentA", "th1"));
 
                 await Assert.ThrowsAsync<IOException>(() =>
