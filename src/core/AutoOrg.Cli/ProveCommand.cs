@@ -1,0 +1,146 @@
+using System.Diagnostics;
+using System.Globalization;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using AutoOrg.Core;
+using AutoOrg.Verify.Induction;
+
+namespace AutoOrg.Cli;
+
+/// <summary>`aorg prove` / `aorg verify --backend induction`: unbounded inductive proofs over an SMT solver.</summary>
+internal static class ProveCommand
+{
+    public const string Usage =
+        "aorg prove <spec.aorg> [--depth N] [--no-strengthen] [--propose-cmd \"<command>\"] [--timeout-ms N] [--json]\n" +
+        "  Unbounded proofs: per-actor inductive invariants (all keys, all payload values, all interleavings) and\n" +
+        "  assume/guarantee message contracts, via an SMT solver (z3/cvc5 on PATH, Python z3-solver, or AORG_SMT_SOLVER).\n" +
+        "  CTIs come with solver-checked strengthening lemmas; --propose-cmd pipes CTIs (JSON on stdin) to an external\n" +
+        "  proposer (e.g. an LLM script) whose one-expression-per-line output is solver-checked, never trusted.";
+
+    public static InductionOptions ParseOptions(string[] args, Func<string[], string, string?> getOption, TextWriter stderr)
+    {
+        var depth = int.TryParse(getOption(args, "--depth"), NumberStyles.Integer, CultureInfo.InvariantCulture, out var d) && d > 0 ? d : 3;
+        var timeout = int.TryParse(getOption(args, "--timeout-ms"), NumberStyles.Integer, CultureInfo.InvariantCulture, out var tm) && tm > 0 ? tm : 30_000;
+        var proposeCmd = getOption(args, "--propose-cmd");
+        return new InductionOptions
+        {
+            BmcDepth = depth,
+            TimeoutMs = timeout,
+            Strengthen = !args.Contains("--no-strengthen"),
+            CandidateProposer = proposeCmd is null ? null : req => RunProposer(proposeCmd, req, stderr)
+        };
+    }
+
+    public static int Run(OrgSpec spec, InductionOptions options, TextWriter stdout, TextWriter stderr, CliTheme t, CliTheme et, bool json)
+    {
+        var report = InductiveInvariantProver.Prove(spec, options);
+        if (json)
+        {
+            stdout.WriteLine(JsonSerializer.Serialize(report, new JsonSerializerOptions
+            {
+                WriteIndented = true,
+                Converters = { new System.Text.Json.Serialization.JsonStringEnumConverter() }
+            }));
+            return report.Passed ? 0 : 1;
+        }
+        PrintReport(report, stdout, stderr, t, et);
+        return report.Passed ? 0 : 1;
+    }
+
+    public static void PrintReport(InductionReport report, TextWriter stdout, TextWriter stderr, CliTheme t, CliTheme et)
+    {
+        if (!report.SolverAvailable)
+        {
+            stderr.WriteLine($"{et.Fail("[PROVE]")}  UNAVAILABLE — {report.Obligations.FirstOrDefault()?.Detail}");
+            stderr.WriteLine(et.Dim("  Nothing was proven unboundedly (this is not a pass). Bounded checks: `aorg verify`."));
+            return;
+        }
+        stdout.WriteLine($"{t.Cyan("[PROVE]")}  {t.Bold(report.OrgName)} — unbounded proofs {t.Dim($"(solver: {report.Solver})")}");
+        foreach (var o in report.Obligations)
+        {
+            var tag = o.Kind switch { "invariant" => "[INDUCT]", "guarantee" => "[GUAR]  ", "assumption" => "[ASSUME]", _ => "[PROVE] " };
+            var status = o.Status switch
+            {
+                InductionStatus.Proved => t.Pass("PROVED"),
+                InductionStatus.ProvedWithLemmas => t.Pass("PROVED") + t.Warn(" (with lemmas)"),
+                InductionStatus.Violated => t.Fail("VIOLATED"),
+                InductionStatus.NotInductive => t.Fail("NOT INDUCTIVE"),
+                InductionStatus.Undischarged => t.Fail("UNDISCHARGED"),
+                InductionStatus.Unsupported => t.Warn("UNSUPPORTED"),
+                InductionStatus.Unknown => t.Warn("UNKNOWN"),
+                _ => t.Fail(o.Status.ToString().ToUpperInvariant())
+            };
+            stdout.WriteLine($"{t.Cyan(tag)} {t.Bold(o.Subject)}: {status} {t.Dim(o.Detail)}");
+            var extra = InductiveInvariantProver.FormatObligation(o);
+            if (extra.Length > 0) stdout.Write(extra);
+        }
+        foreach (var b in report.BoundedOnly)
+            stdout.WriteLine($"{t.Cyan("[BOUNDED]")} {t.Dim(b)}");
+        foreach (var n in report.Notes)
+            stdout.WriteLine($"{t.Cyan("[NOTE]")}   {t.Dim(n)}");
+
+        int proved = report.Obligations.Count(o => o.Holds);
+        var summary = $"{proved}/{report.Obligations.Count} obligation(s) proven unboundedly; {report.BoundedOnly.Count} property(ies) bounded-only " +
+                      $"({report.SolverQueries} solver queries, {report.ElapsedMs}ms).";
+        if (report.Passed) stdout.WriteLine($"{t.BoldGreen("[OK]")}     {summary}");
+        else stderr.WriteLine($"{et.Fail("FAIL:")} {summary}");
+    }
+
+    /// <summary>
+    /// Runs an external lemma proposer: CTI context as JSON on stdin, one candidate `.aorg` expression per stdout line
+    /// (over `&lt;var&gt;.&lt;field&gt;`). Output is untrusted; the prover parses and solver-checks every line.
+    /// </summary>
+    private static IEnumerable<string> RunProposer(string command, StrengtheningRequest req, TextWriter stderr)
+    {
+        var payload = new JsonObject
+        {
+            ["actor"] = req.Actor,
+            ["var"] = req.QuantVar,
+            ["fields"] = new JsonArray(req.Fields.Select(f => (JsonNode)new JsonObject { ["name"] = f.Name, ["type"] = f.TypeName }).ToArray()),
+            ["invariants"] = new JsonArray(req.Invariants.Select(i => (JsonNode)JsonValue.Create(i)!).ToArray()),
+            ["instructions"] = $"Propose auxiliary invariants over `{req.QuantVar}.<field>` that rule out the counterexample pre-state. " +
+                               "Print one .aorg boolean expression per line and nothing else."
+        };
+        if (req.Cti is { } cti)
+        {
+            payload["cti"] = new JsonObject
+            {
+                ["handler"] = cti.Handler,
+                ["pre"] = Bindings(cti.PreState),
+                ["message"] = Bindings(cti.Message),
+                ["post"] = Bindings(cti.PostState)
+            };
+        }
+
+        var psi = OperatingSystem.IsWindows()
+            ? new ProcessStartInfo("cmd.exe") { ArgumentList = { "/c", command } }
+            : new ProcessStartInfo("/bin/sh") { ArgumentList = { "-c", command } };
+        psi.RedirectStandardInput = true;
+        psi.RedirectStandardOutput = true;
+        psi.RedirectStandardError = true;
+        psi.UseShellExecute = false;
+        using var proc = Process.Start(psi) ?? throw new InvalidOperationException($"could not start '{command}'");
+        var outTask = proc.StandardOutput.ReadToEndAsync();
+        var errTask = proc.StandardError.ReadToEndAsync();
+        proc.StandardInput.Write(payload.ToJsonString());
+        proc.StandardInput.Close();
+        if (!proc.WaitForExit(120_000))
+        {
+            try { proc.Kill(true); } catch { }
+            throw new TimeoutException("lemma proposer timed out after 120s");
+        }
+        if (proc.ExitCode != 0)
+            stderr.WriteLine($"lemma proposer exited with {proc.ExitCode}: {errTask.GetAwaiter().GetResult().Trim()}");
+        return outTask.GetAwaiter().GetResult()
+            .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Where(l => !l.StartsWith('#'))
+            .ToList();
+    }
+
+    private static JsonObject Bindings(IEnumerable<ModelBinding> bs)
+    {
+        var o = new JsonObject();
+        foreach (var b in bs) o[b.Name] = b.Value;
+        return o;
+    }
+}

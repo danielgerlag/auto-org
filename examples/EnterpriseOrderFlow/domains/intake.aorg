@@ -20,7 +20,8 @@ org IntakeModule version "1.0.0" {
     }
 
     on req: OrderSubmitted from Customer {
-      require !approved && req.amount >= 0
+      require !approved
+      require req.amount > 0
       legacy_checked = true
       let gate = decide OrderGate(req.amount, req.risk)
       if gate == "AutoApprove" {

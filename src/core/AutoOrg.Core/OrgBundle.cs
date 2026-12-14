@@ -157,7 +157,10 @@ public sealed record OrgBundle(
                 .Append(string.Join(",", d.ExportsMsgs.OrderBy(x => x, StringComparer.Ordinal))).Append('|')
                 .Append(string.Join(",", d.ImportsMsgs.OrderBy(x => x, StringComparer.Ordinal))).Append('|')
                 .Append(string.Join(",", d.Assumes.OrderBy(x => x, StringComparer.Ordinal))).Append('|')
-                .AppendLine(string.Join(",", d.Guarantees.OrderBy(x => x, StringComparer.Ordinal)));
+                .Append(string.Join(",", d.Guarantees.OrderBy(x => x, StringComparer.Ordinal)))
+                .AppendLine(d.ContractList.Count == 0 ? "" : "|" + string.Join(";", d.ContractList
+                    .OrderBy(c => c.Kind, StringComparer.Ordinal).ThenBy(c => c.Name, StringComparer.Ordinal)
+                    .Select(c => $"{c.Kind}:{c.Name}:{c.QuantifierVar}:{c.MsgType}:{LawCanonical.Expr(c.Predicate)}")));
         foreach (var m in spec.Migrations.OrderBy(x => x.FromVersion, StringComparer.Ordinal))
             lawCanonical.Append("MIG:").Append(m.FromVersion).Append(':')
                 .AppendLine(string.Join(";", m.ActorRules.OrderBy(r => r.ActorName, StringComparer.Ordinal)
@@ -391,8 +394,8 @@ public sealed record OrgBundle(
             JsonValueKind.False => false,
             JsonValueKind.Null or JsonValueKind.Undefined => null,
             // Integral numbers become Int32 whatever their spelling (5000, 5000.0, 5e3), matching the canonical IR hash.
-            JsonValueKind.Number => je.TryGetInt32(out var i) ? i
-                : je.GetDouble() is var d && d == Math.Floor(d) && d >= int.MinValue && d <= int.MaxValue ? (int)d : je.GetDouble(),
+            JsonValueKind.Number => je.TryGetInt32(out var i) ? (object)i
+                : je.GetDouble() is var d && d == Math.Floor(d) && d >= int.MinValue && d <= int.MaxValue ? (object)(int)d : je.GetDouble(),
             _ => je.ToString()
         } : v;
 
@@ -445,6 +448,10 @@ public sealed record OrgBundle(
                 Temporals = v.Temporals.Select(t => t with { Predicate = NormExpr(t.Predicate) }).ToList()
             }).ToList(),
             ExternFns = s.ExternFns?.Select(f => f with { Ensures = f.Ensures is null ? null : NormExpr(f.Ensures) }).ToList(),
+            DomainDecls = s.DomainDecls?.Select(d => d with
+            {
+                Contracts = d.Contracts?.Select(c => c with { Predicate = NormExpr(c.Predicate) }).ToList()
+            }).ToList(),
             MigrateDecls = s.MigrateDecls?.Select(m => m with
             {
                 ActorRules = m.ActorRules.Select(r => r with

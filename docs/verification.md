@@ -37,13 +37,145 @@ The model provider is not part of that proof. `contract_sha256` and `law_sha256`
 
 ---
 
-## Three verification layers
+## Four verification layers
 
 | Layer | Engine | What it proves |
 | :--- | :--- | :--- |
 | 1. Static and taint analysis | `AutoOrg.Core.StaticAnalyzer` | Policy tool firewalls (`AORG001`), `Restricted` memory non-interference (`AORG003`), two-phase irreversible return bans (`AORG012`), and tool op arity checks (`AORG013`/`AORG014`). |
 | 2. Continuous `tunable` and SMT proofs | `DecisionIntervalProver` (C#) and Z3 SMT (`autoorg.z3_verifier`) | Universal completeness and mutual exclusion across every real value inside `tunable(default, min..max)`, plus unbounded integer monotonicity and symbolic BMC over `(-∞, +∞)`. |
 | 3. Bounded state-space model checking | `AutoOrg.Verify.OrgModelChecker` (BFS) and `TlaEmitter` (`.tla` + `.cfg`) | Safety (`invariant`), progress (`temporal`), race conditions, TOCTOU stale-approval slips, and causal `stash_until` ordering within the verified scope, emitting minimal step-by-step counterexample traces plus a coverage and vacuity report. |
+| 2. Continuous `tunable` and SMT proofs | `DecisionIntervalProver` (C#) and Z3 SMT (`autoorg.z3_verifier`) | Universal completeness and mutual exclusion of decision tables across every real value inside `tunable(default, min..max)`. |
+| 3. Exhaustive state-space model checking | `AutoOrg.Verify.OrgModelChecker` (BFS) and `TlaEmitter` (`.tla` + `.cfg`) | Safety (`invariant`), progress (`temporal`), race conditions, TOCTOU stale-approval slips, and causal `stash_until` ordering **within the finite `bounds`**, emitting minimal step-by-step counterexample traces. |
+| 4. Unbounded inductive proofs (`aorg prove`) | `AutoOrg.Verify.Induction.InductiveInvariantProver` + an SMT solver | Per-actor `invariant`s for **all keys, all payload values and all interleavings** (no `bounds`), assume/guarantee message contracts between domains, counterexamples to induction with solver-checked strengthening lemmas, and real-bug traces from the initial state. |
+
+---
+
+## Unbounded proofs (`aorg prove`)
+
+Layer 3 is exhaustive but bounded: `bounds { amount: {40, 250} }` checks two amounts. `aorg prove` removes the bounds.
+
+```bash
+aorg prove examples/SimpleSupportDesk/desk.aorg
+aorg verify examples/EnterpriseOrderFlow/order-flow.aorg --backend induction   # bounded checks, then unbounded proofs
+```
+
+```text
+[PROVE]  SimpleSupportDesk — unbounded proofs (solver: z3 (/usr/local/bin/z3))
+[INDUCT] RefundGateActor.HighRefundRequiresManager: PROVED Inductive: holds for all keys, all message payloads and all interleavings (3 handler(s)).
+[OK]     1/1 obligation(s) proven unboundedly; 0 property(ies) bounded-only (1 solver queries, 570ms).
+```
+
+### How it works
+
+Every keyed actor instance processes one turn at a time, so a state predicate `Inv` over one instance (`invariant N: always forall g in Actor: ...`) holds in every reachable state if
+
+1. it holds in the initial state (field defaults), and
+2. for every handler, `Inv(s) ∧ handler(s, msg) ⇒ Inv(s')`.
+
+Step 2 is checked by an SMT solver over a symbolic pre-state and a symbolic message. The encoding is generic — it is compiled from the handler bodies (`require`, assignments, `if`, `emit`, `decide`, `judge`, `call`, `extern`, `request_approval`, `escalate`, timers) and contains nothing specific to any example. It over-approximates runtime behaviour:
+
+| Construct | Unbounded model |
+| :--- | :--- |
+| Message payloads (agents, external senders, other actors) | Every field may hold **any** value of its type — agents are demonic. |
+| `ApprovalGranted` from roles | `role` is one of the allowed roles and the key field is the actor key (the runtime materializes signed approvals this way). |
+| `judge` | Every value is unconstrained (drivers do not validate model output): `status` and each `choice.value` are any string; each `noul`, `confidence` and `score` is any double. |
+| `extern fn` | Any result satisfying `ensures` (a failed `ensures` rolls the turn back). |
+| `call Tool.op` | Any result. |
+| `tunable(default, min..max)` inside decisions | The default or any value in `[min, max]` (proofs hold for every tuning `aorg learn` may apply). |
+| `decision ... by utility` | The score is any double (or `-1` when a hard constraint fails); exact IEEE multiplication and division would make queries intractable. |
+| `decision ... by table(first)` without a `when true` row | A run where no row matches yields `null`, which is not modelled: such runs are treated as potential violations, so nothing is claimed about them. |
+| `require` / `stash_until` / evaluation errors | Rolled-back turns leave the state unchanged, so only committed turns are checked. |
+| `reentrant` actors/handlers | The turn is split at every suspension point (`judge`, `extern`, pre-commit `call`) and resumed on an **arbitrary invariant-satisfying state** with the turn's pending writes re-applied, exactly like the kernel's rebase. |
+
+Numbers follow the runtime's types exactly: `Int` values are 32-bit two's-complement bit-vectors (`int + int` is checked, and an overflow rolls the turn back; only subexpressions the runtime actually evaluates count, so `||`, `&&`, `implies` and decision rows short-circuit as at runtime), `Float`, judge and tunable values are IEEE-754 doubles with round-to-nearest-even arithmetic, and mixed arithmetic happens in doubles; numeric `==` uses the runtime's `1e-9` tolerance. Strings are compared only for equality (string contents produced by other functions are arbitrary).
+
+Trust assumptions, stated explicitly:
+
+- Message fields carry values of their declared types (`Int` fields hold 32-bit integers). Agent emits are coerced to the declared schema; the generic HTTP ingress does not yet reject, for example, `50.5` for an `Int` field.
+- Judge drivers return every declared question (values are unconstrained), and tool/`extern fn` adapters return values of the declared return type.
+
+Some inputs are handled conservatively instead of trusted:
+
+- Actor `emit`s are type-checked against the message declaration. If any actor emits a message with a missing argument or a mismatched field type, its guarantees are `UNSUPPORTED` and every handler of that message is untrusted.
+- `Set<...>` message fields are delivered as JSON lists rather than sets, so proofs that read them are `UNSUPPORTED`.
+- `ApprovalGranted` from a role carries only the key field, `role` and `payload_hash`; other declared fields are `UNSUPPORTED`, and if an actor or agent shares a role's name, no approval constraints are assumed.
+- A whole-number `Float` may arrive as an `int`, so `-x` at `-2147483648` may yield either sign.
+- A predicate whose evaluation overflows does not hold.
+- `migrate` blocks are not checked against invariants.
+
+Everything else is an over-approximation of the runtime: turns that the runtime rolls back (failed `require`/`stash_until`/`ensures`, evaluation errors) leave the state unchanged and are pruned or replaced by unconstrained values. Proofs are as strong as the solver: every UNSAT is checked against a satisfiable encoding, and `AORG_SMT_LOG=<file>` records every SMT-LIB2 command so obligations can be re-checked with another solver.
+
+### Counterexamples to induction, strengthening, and real bugs
+
+An invariant can be true but not inductive. `aorg prove` then prints a **counterexample to induction (CTI)**: a pre-state that satisfies every proven invariant, the message, and the violating post-state. It searches for strengthening lemmas (Houdini over candidate predicates built from the actor's fields and constants, minimized with unsat cores) and checks every one with the solver:
+
+```text
+[INDUCT] Machine.FiredOnlyWhenArmed: PROVED (with lemmas) Not inductive as stated, but proven for all reachable states with 1 solver-checked auxiliary lemma(s).
+    counterexample to induction — on g: Disarm from Ext
+      pre-state : armed=true, fired=true, locked=false
+      message   : id="", g.id=""
+      post-state: armed=false, fired=true, locked=false
+    suggested lemmas (solver-checked):
+      invariant FiredOnlyWhenArmed_Lemma1: always forall m in Machine: m.fired implies m.locked
+```
+
+If no strengthening exists, a symbolic bounded search from the initial state (unbounded payload values, `--depth` steps, default 3) decides whether the CTI is a **real bug**:
+
+```text
+[INDUCT] Gate.ApprovalAbove50: VIOLATED Real bug: reachable from the initial state in 1 step(s) with unbounded payload values.
+    reachable trace from the initial state:
+      step 1: on p: Pay from Customer
+        message: id="", p.id="", p.amount=51
+        state  : paid=true, amount=51, pending=0, approvals={}
+```
+
+Otherwise the result is `NOT INDUCTIVE` with the CTI. Optional external proposers (for example an LLM) can add candidates with `--propose-cmd "<command>"`: the command receives the actor, its fields, the invariants and the CTI as JSON on stdin and prints one `.aorg` expression per line. Proposals are parsed, encoded and solver-checked like every other candidate — never trusted.
+
+### Assume/guarantee contracts
+
+Domains can declare message predicates (see [Domains](/language/verification-and-enterprise#domains-domain)):
+
+```aorg
+domain Intake from "./domains/intake.aorg" {
+  exports: [OrderApproved]
+  guarantee OrderValidated: forall m in OrderApproved: m.amount > 0 && m.amount <= 5000
+}
+
+domain Fulfillment from "./domains/fulfillment.aorg" {
+  imports: [OrderApproved]
+  assume PositiveOrders: forall m in OrderApproved: m.amount > 0
+}
+```
+
+- A **guarantee** is proven at every `emit` of the message by the domain's actors (with the actors' proven invariants as hypotheses). If an agent of the domain emits it, the guarantee is reported as violated: LLM payloads are unconstrained.
+- An **assumption** constrains the payloads of imported messages in the consumer's proofs, but only for handlers whose every allowed sender lives in a peer domain that exports the message.
+- An assumption is **discharged** when the proven guarantees of every peer domain exporting the message entail it (checked by the solver). Anything proven under an undischarged assumption is reported as `UNDISCHARGED`, not proven.
+- Circular contracts are allowed: guarantees are per-message safety predicates, so mutual assumptions compose soundly by induction over message causality.
+
+Legacy tag-only `assumes: [X]` / `guarantees: [X]` keep working for `aorg verify`; `aorg prove` treats `assumes: [X]` as the predicate of a peer `guarantee X: ...` when one exists, and otherwise reports the tag as not semantically checked.
+
+### What stays bounded
+
+`aorg prove` reports these as bounded-only (covered by layer 3): global `always <expr>` invariants over `correlation_cost`/`correlation_tokens`, `temporal` (`eventually`) liveness properties, and invariants that use constructs the encoding does not support (for example `<var>.escalated`) — those are reported as `UNSUPPORTED`, never as proven.
+
+### Solver
+
+The .NET verifier has no native dependency: it emits SMT-LIB2 and drives a solver process. It uses, in order, `AORG_SMT_SOLVER` (path to `z3`, `cvc5` or a Python with `z3-solver`; `none` disables), `z3` on `PATH`, `cvc5` on `PATH`, then a Python on `PATH` with `pip install z3-solver`. Without a solver `aorg prove` fails with an explicit `UNAVAILABLE` result — it never reports a pass.
+
+### How the prover itself is tested
+
+`tests/AutoOrg.Tests/InductionDifferentialFuzzTests.cs` checks the prover against the real runtime kernel:
+
+1. It generates random specs: keyed and reentrant actors, guards, `Int` arithmetic at the int32 edges, `Float` arithmetic, first/unique/utility decisions with tunables, judges, externs with `ensures`, pre-commit and irreversible tool calls, `stash_until`, approvals and guarded emits.
+2. It runs `aorg prove` on each spec.
+3. Every invariant, suggested lemma and guarantee reported as proven is checked against many random executions of `OrgStepKernel`. These use demonic payloads, judge, extern and tool results, random tunable overrides, stash replays, duplicate envelopes, Floats delivered as ints, and reentrant interleavings rebased exactly as the engine does. The kernel runs without its own invariant rollback, so proofs cannot lean on it.
+4. A break is a false proof. It is shrunk to a minimal spec and printed with the runtime trace.
+
+The test runs whenever a solver is available. The budget is set with `AORG_FUZZ_SPECS` (default 24), `AORG_FUZZ_SEED`, `AORG_FUZZ_RUNS` (executions per spec, default 150), `AORG_FUZZ_STEPS`, `AORG_FUZZ_PARALLEL` and `AORG_FUZZ_REPORT`:
+
+```bash
+AORG_FUZZ_SPECS=2000 AORG_FUZZ_SEED=11 dotnet test tests/AutoOrg.Tests --filter InductionDifferentialFuzz
+```
 
 ---
 

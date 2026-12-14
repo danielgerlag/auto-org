@@ -3,7 +3,7 @@ v1 Python/LangGraph Test Suite:
   1. Replays golden conformance vectors exported by the .NET `aorg conformance` CLI bit-for-bit!
   2. Validates `aorg.dev.toml` tunable bounds enforcement.
   3. Runs native LangGraph StateGraph + BaseStore quarantine + interrupt() human gate.
-  4. Runs Z3 SMT universal completeness & unbounded safety proofs on the .NET-compiled OrgBundle.
+  4. Runs Z3 SMT universal decision-table completeness proofs on the .NET-compiled OrgBundle.
 """
 import json
 from pathlib import Path
@@ -19,7 +19,6 @@ from autoorg import (
     verify_decision_table_z3,
 )
 from autoorg.bindings import OrgBindingsValidationError
-from autoorg.z3_verifier import verify_refund_monotonicity_and_unbounded_safety_z3
 
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -142,8 +141,6 @@ def test_z3_formal_proofs_on_v1_bundle():
     for dec in bundle["ir"]["decisions"]:
         for r in verify_decision_table_z3(dec, enums):
             assert r.proved
-    for r in verify_refund_monotonicity_and_unbounded_safety_z3(bundle):
-        assert r.proved
 
 
 def test_concrete_memory_backends_isolation_hash_chain_and_thread_store(tmp_path):
