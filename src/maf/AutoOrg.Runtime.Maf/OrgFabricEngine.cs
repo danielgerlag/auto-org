@@ -1413,8 +1413,24 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
         string? harnessCeilReason = null;
         Exception? modelError = null;
         AIAgent? mafAgent = null;
+        OrgHarnessEnforcingChatClient? harnessClient = null;
         SemaphoreSlim? threadLock = null;
         IAsyncDisposable? distThreadLock = null;
+
+        IChatClient WrapWithHarness(IChatClient inner)
+        {
+            harnessClient = new OrgHarnessEnforcingChatClient(inner, agent.Name, agent.MaxTurns, maxTotalTokens);
+            return WrapWithCompaction(harnessClient);
+        }
+
+        (int InTokens, int OutTokens) ReadObservedUsage()
+        {
+            var snap = prepared?.ReadBudget() ?? default;
+            long inTok = snap.InputTokens > 0 ? snap.InputTokens : (harnessClient?.InputTokens ?? 0);
+            long outTok = snap.OutputTokens > 0 ? snap.OutputTokens : (harnessClient?.OutputTokens ?? 0);
+            return ((int)inTok, (int)outTok);
+        }
+
         try
         {
             try
@@ -1422,9 +1438,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
                 if (_externalAgents.TryGetValue(agent.Name, out var customFactory))
                 {
                     var customChat = TryCreateChatClient(tierBinding);
-                    IChatClient? guardedClient = customChat is not null
-                        ? WrapWithCompaction(new OrgHarnessEnforcingChatClient(customChat, agent.Name, agent.MaxTurns, maxTotalTokens))
-                        : null;
+                    IChatClient? guardedClient = customChat is not null ? WrapWithHarness(customChat) : null;
                     var shell = new AgentCapabilityShell(
                         agent.Name, corrId, agent.MaxTurns, agent.EscalatesToRole, instructions,
                         aiTools, guardedClient);
@@ -1443,7 +1457,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
                         Compaction = compactionPolicy,
                         Config = _config,
                         CancellationToken = ct,
-                        Wrap = inner => WrapWithCompaction(new OrgHarnessEnforcingChatClient(inner, agent.Name, agent.MaxTurns, maxTotalTokens))
+                        Wrap = WrapWithHarness
                     }).ConfigureAwait(false);
                     mafAgent = prepared.Agent;
                 }
@@ -1501,8 +1515,9 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
                         : await mafAgent.RunAsync(userPrompt, cancellationToken: runCt);
 
                     var harnessBudget = prepared?.ReadBudget() ?? default;
-                    inTokens = (int)(response.Usage?.InputTokenCount ?? harnessBudget.InputTokens);
-                    outTokens = (int)(response.Usage?.OutputTokenCount ?? harnessBudget.OutputTokens);
+                    var observed = ReadObservedUsage();
+                    inTokens = (int)(response.Usage?.InputTokenCount ?? observed.InTokens);
+                    outTokens = (int)(response.Usage?.OutputTokenCount ?? observed.OutTokens);
                     if (harnessBudget.ExceededReason is string exceededAfterRun)
                         harnessCeilReason = exceededAfterRun;
 
@@ -1511,20 +1526,17 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
                 catch (OrgHarnessBudgetExceededException hex)
                 {
                     harnessCeilReason = hex.Reason;
+                    (inTokens, outTokens) = ReadObservedUsage();
                 }
                 catch (OperationCanceledException) when (!ct.IsCancellationRequested && prepared?.ReadBudget().ExceededReason is string exceededCancel)
                 {
                     harnessCeilReason = exceededCancel;
-                    var snap = prepared.ReadBudget();
-                    inTokens = (int)snap.InputTokens;
-                    outTokens = (int)snap.OutputTokens;
+                    (inTokens, outTokens) = ReadObservedUsage();
                 }
                 catch (Exception ex) when (ex is not OrgSecurityViolationException && !(ex is OperationCanceledException && ct.IsCancellationRequested))
                 {
                     modelError = ex;
-                    var snap = prepared?.ReadBudget() ?? default;
-                    inTokens = (int)snap.InputTokens;
-                    outTokens = (int)snap.OutputTokens;
+                    (inTokens, outTokens) = ReadObservedUsage();
                     agentActivity?.SetStatus(ActivityStatusCode.Error, ex.Message);
                     agentActivity?.SetTag("error.type", ex.GetType().FullName ?? ex.GetType().Name);
                 }

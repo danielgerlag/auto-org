@@ -23,6 +23,7 @@ using Azure.Identity;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Orleans;
@@ -483,12 +484,14 @@ public static class ApplianceHostBuilder
             }
             catch (Exception ex) when (ex is not OperationCanceledException || !ctx.RequestAborted.IsCancellationRequested)
             {
+                app.Logger.LogError(ex, "Unhandled ingress error for correlationId={CorrelationId} envelopeId={EnvelopeId} target={Target} msgType={MsgType}",
+                    corrId, envId, target, msgType);
                 ctx.Response.Headers["X-AutoOrg-Ingress-Pod"] = options.PodIp;
                 return Results.Json(new
                 {
                     ok = false,
                     code = "internal_error",
-                    error = ex.Message,
+                    error = "Internal server error.",
                     correlationId = corrId,
                     envelopeId = envId,
                     ingressPod = options.PodIp
@@ -550,12 +553,14 @@ public static class ApplianceHostBuilder
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException || !ctx.RequestAborted.IsCancellationRequested)
                 {
+                    app.Logger.LogError(ex, "Unhandled internal delivery error for correlationId={CorrelationId} envelopeId={EnvelopeId} target={Target} msgType={MsgType}",
+                        corrId, envId, target, msgType);
                     ctx.Response.Headers["X-AutoOrg-Executed-Pod"] = options.PodIp;
                     return Results.Json(new
                     {
                         ok = false,
                         code = "internal_error",
-                        error = ex.Message,
+                        error = "Internal server error.",
                         correlationId = corrId,
                         envelopeId = envId,
                         executedPod = options.PodIp
@@ -977,11 +982,13 @@ public static class ApplianceHostBuilder
             }
             catch (Exception ex) when (ex is not OperationCanceledException || !ctx.RequestAborted.IsCancellationRequested)
             {
+                app.Logger.LogError(ex, "Unhandled Orleans ingress error for correlationId={CorrelationId} envelopeId={EnvelopeId} target={Target} msgType={MsgType}",
+                    corrId, envId, target, msgType);
                 return Results.Json(new
                 {
                     ok = false,
                     code = "internal_error",
-                    error = ex.Message,
+                    error = "Internal server error.",
                     correlationId = corrId,
                     envelopeId = envId,
                     ingressPod = options.PodIp

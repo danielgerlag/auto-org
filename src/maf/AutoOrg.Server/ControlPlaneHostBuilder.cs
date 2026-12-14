@@ -11,6 +11,7 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 using AutoOrg.Runtime;
 using AutoOrg.Runtime.Maf;
 
@@ -617,12 +618,14 @@ public static class ControlPlaneHostBuilder
             }
             catch (Exception ex) when (ex is not OperationCanceledException || !reqCt.IsCancellationRequested)
             {
+                app.Logger.LogError(ex, "Unhandled ingress error for orgId={OrgId} correlationId={CorrelationId} envelopeId={EnvelopeId} target={Target} msgType={MsgType}",
+                    orgId, corrId, envId, target, msgType);
                 ctx.Response.Headers["X-AutoOrg-Ingress-Pod"] = options.PodIp;
                 return Results.Json(new
                 {
                     ok = false,
                     code = "internal_error",
-                    error = ex.Message,
+                    error = "Internal server error.",
                     orgId,
                     correlationId = corrId,
                     envelopeId = envId,
@@ -685,12 +688,14 @@ public static class ControlPlaneHostBuilder
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException || !reqCt.IsCancellationRequested)
                 {
+                    app.Logger.LogError(ex, "Unhandled internal delivery error for orgId={OrgId} correlationId={CorrelationId} envelopeId={EnvelopeId} target={Target} msgType={MsgType}",
+                        orgId, corrId, envId, target, msgType);
                     ctx.Response.Headers["X-AutoOrg-Executed-Pod"] = options.PodIp;
                     return Results.Json(new
                     {
                         ok = false,
                         code = "internal_error",
-                        error = ex.Message,
+                        error = "Internal server error.",
                         orgId,
                         correlationId = corrId,
                         envelopeId = envId,

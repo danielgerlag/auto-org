@@ -697,6 +697,81 @@ public class BedrockProviderTests
     }
 
     [Fact]
+    public async Task Engine_BedrockSuccessThenError_RecordsCumulativeTokensAndReconcilesBudget()
+    {
+        const string src = """
+            org BedrockPartialUsageOrg {
+              msg Ping(body: Str)
+              msg Pong(body: Str)
+              role Admin { sla: 1h on_timeout -> default_reject }
+              budget RunCap {
+                max_usd_per_correlation: 5.00
+                on_exceeded: escalate Admin
+              }
+              agent EchoAgent {
+                harness { model: tier("writer"), max_turns: 4 }
+                memory_groups: []
+                tools: []
+                decisions: []
+                receives: [Ping]
+                emits: [Pong -> External]
+                escalates_to: Admin
+                directive: "echo via the emit tool"
+              }
+            }
+            """;
+        var spec = AorgParser.Parse(src);
+        var bundle = OrgBundle.Build(spec, src);
+        var cfg = new OrgRuntimeConfig(
+            ModelTiers: new Dictionary<string, ModelTierBinding>
+            {
+                ["writer"] = new("amazon.nova-lite-v1:0", "converse", "bedrock", InputUsdPer1M: 100.0, OutputUsdPer1M: 100.0)
+            },
+            DecisionTiers: new Dictionary<string, DecisionTierBinding>(),
+            Providers: OrgRuntimeConfig.Section("bedrock", ("region", "us-east-1")));
+
+        var fake = new FakeBedrock();
+        var rounds = 0;
+        fake.Responder = _ =>
+        {
+            rounds++;
+            if (rounds == 1)
+            {
+                // First call succeeds with billable tokens and invokes a tool so the agent loops to a second model call.
+                return new BedrockConverseResult(
+                    "",
+                    [new BedrockToolUse("tu-1", "emit_Pong_to_External", new Dictionary<string, object?> { ["body"] = "pong" })],
+                    "tool_use",
+                    InputTokens: 1000,
+                    OutputTokens: 500);
+            }
+            throw new BedrockConverseException(
+                "ModelErrorException",
+                "Model produced invalid sequence as part of ToolUse",
+                contentFiltered: false);
+        };
+
+        var ledger = new InMemoryDistributedBudgetLedger();
+        await using var engine = new OrgFabricEngine(
+            bundle, ProofPolicy.UnsafeUnverified, cfg, [], new AutoApproveHumanHandler(),
+            modelDrivers: [new BedrockChatDriver(cfg, fake)])
+        {
+            DistributedBudgetLedger = ledger
+        };
+
+        await engine.SubmitExternalAsync("C-PARTIAL", "External", "EchoAgent", "Ping",
+            new Dictionary<string, object?> { ["body"] = "ping" });
+
+        var errFlight = Assert.Single(engine.FlightLog, e => e.CorrelationId == "C-PARTIAL" && e.EventKind == "AGENT_ERROR");
+        Assert.Equal(1000, errFlight.InputTokens);
+        Assert.Equal(500, errFlight.OutputTokens);
+
+        var (spentCents, reservedCents) = await ledger.GetTotalsAsync("C-PARTIAL");
+        Assert.Equal(0, reservedCents);
+        Assert.True(spentCents > 0, $"Expected non-zero reconciled spend after partial model usage, got {spentCents}c.");
+    }
+
+    [Fact]
     public async Task Streaming_GuardrailAfterFirstEvent_EndsWithContentFilter()
     {
         var fake = new FakeBedrock

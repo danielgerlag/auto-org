@@ -786,7 +786,7 @@ public sealed class ApplianceServerTests
                 Assert.False(badExtDoc.RootElement.GetProperty("ok").GetBoolean());
                 Assert.Equal("internal_error", badExtDoc.RootElement.GetProperty("code").GetString());
                 Assert.Equal("BAD-EXT-1", badExtDoc.RootElement.GetProperty("correlationId").GetString());
-                Assert.False(string.IsNullOrWhiteSpace(badExtDoc.RootElement.GetProperty("error").GetString()));
+                Assert.Equal("Internal server error.", badExtDoc.RootElement.GetProperty("error").GetString());
             }
             await extSrv.App.StopAsync();
 
