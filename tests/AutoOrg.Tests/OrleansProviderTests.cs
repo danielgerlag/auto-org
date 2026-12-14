@@ -2,8 +2,11 @@ using System.Net;
 using System.Net.Http.Json;
 using System.Net.Sockets;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using AutoOrg.Core;
 using AutoOrg.Server;
+using Microsoft.Agents.AI;
+using Microsoft.Extensions.AI;
 using Microsoft.Extensions.DependencyInjection;
 using Orleans;
 using Orleans.Runtime;
@@ -158,6 +161,302 @@ public sealed class OrleansProviderTests
                 Assert.Equal((22, 1, 5), await State(restarted));
             }
             finally { await restarted.App.StopAsync(); }
+        }
+        finally { Directory.Delete(directory, recursive: true); }
+    }
+
+    private sealed class DelegatingFakeChatClient(Func<IEnumerable<ChatMessage>, ChatMessage> respond) : IChatClient
+    {
+        public void Dispose() { }
+        public object? GetService(Type serviceType, object? serviceKey = null) => null;
+
+        public Task<ChatResponse> GetResponseAsync(IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
+            => Task.FromResult(new ChatResponse(respond(messages)));
+
+        public async IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(
+            IEnumerable<ChatMessage> messages, ChatOptions? options = null,
+            [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken = default)
+        {
+            foreach (var update in (await GetResponseAsync(messages, options, cancellationToken)).ToChatResponseUpdates())
+                yield return update;
+        }
+    }
+
+    [Fact]
+    public async Task OrleansAppliance_AgentIngress_RoutesLevel03ThroughAgentToActorGrain_DedupsReplay_AndHandlesApproval()
+    {
+        var repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));
+        var specPath = Path.Combine(repoRoot, "examples", "learning-curve", "03-add-an-agent.aorg");
+        var directory = Path.Combine(Path.GetTempPath(), $"aorg-orleans-agent-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(directory);
+        var bindingsPath = Path.Combine(directory, "bindings.toml");
+        await File.WriteAllTextAsync(bindingsPath, """
+            [models.tiers."fast-llm"]
+            provider = "foundry"
+            deployment = "mock-fast"
+            """);
+
+        try
+        {
+            await using var server = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
+            {
+                SpecPath = specPath,
+                BindingsPath = bindingsPath,
+                MockTools = true,
+                ApprovalModeOverride = "deferred",
+                ClusterMode = "orleans",
+                OrleansUseLocalhost = true,
+                Port = FreePort(),
+                BindHost = "127.0.0.1",
+                PodIp = "127.0.0.1",
+                OrleansSiloPort = FreePort(),
+                OrleansGatewayPort = FreePort()
+            });
+
+            server.Engine!.RegisterExternalAgent("ReceiptAnalystAgent", shell =>
+            {
+                var client = new DelegatingFakeChatClient(messages =>
+                {
+                    if (messages.Any(m => m.Contents.OfType<FunctionResultContent>().Any()))
+                        return new ChatMessage(ChatRole.Assistant, "parsed");
+
+                    var prompt = messages.Last(m => m.Role == ChatRole.User).Text ?? "";
+                    var claimMatch = Regex.Match(prompt, "\"claim_id\"\\s*:\\s*\"([^\"]+)\"");
+                    var amountMatch = Regex.Match(prompt, "\\$(\\d+)");
+                    var claimId = claimMatch.Success ? claimMatch.Groups[1].Value : "C-0";
+                    var amount = amountMatch.Success ? int.Parse(amountMatch.Groups[1].Value) : 10;
+
+                    return new ChatMessage(ChatRole.Assistant,
+                    [
+                        new FunctionCallContent("call_mem", "propose_memory_VendorPatterns", new Dictionary<string, object?>
+                        {
+                            ["lesson"] = $"vendor:{claimId}:{amount}"
+                        }),
+                        new FunctionCallContent("call_emit", "emit_ReceiptParsed_to_ExpenseGateActor", new Dictionary<string, object?>
+                        {
+                            ["claim_id"] = claimId,
+                            ["amount_usd"] = amount,
+                            ["category"] = "travel"
+                        })
+                    ]);
+                });
+                return new ChatClientAgent(client, instructions: shell.CompiledInstructions, name: shell.AgentName, tools: shell.BoundTools);
+            });
+
+            await server.App.StartAsync();
+            try
+            {
+                using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
+                string Url(string path) => server.App.Urls.Single() + path;
+
+                // 1. Auto-paid claim <= $50 addressed directly to ReceiptAnalystAgent
+                using (var resp = await http.PostAsJsonAsync(Url("/v1/ingress/ReceiptAnalystAgent/ReceiptSubmitted"), new
+                {
+                    sender = "Employee",
+                    correlationId = "C-25",
+                    envelopeId = "env-c25",
+                    payload = new { claim_id = "C-25", raw_receipt = "Coffee $25" }
+                }))
+                {
+                    resp.EnsureSuccessStatusCode();
+                    using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
+                    Assert.True(doc.RootElement.GetProperty("ok").GetBoolean());
+                }
+
+                using (var stateDoc = JsonDocument.Parse(await http.GetStringAsync(Url("/v1/state/ExpenseGateActor/C-25"))))
+                {
+                    var fields = stateDoc.RootElement.GetProperty("fields");
+                    Assert.True(fields.GetProperty("paid").GetBoolean());
+                    Assert.Equal(25, fields.GetProperty("paid_usd").GetInt32());
+                    Assert.Equal(1, stateDoc.RootElement.GetProperty("processedCount").GetInt32());
+                }
+
+                // Shared memory broker reflects the agent's staged proposal
+                using (var memDoc = JsonDocument.Parse(await http.GetStringAsync(Url("/v1/memories/VendorPatterns"))))
+                {
+                    Assert.Contains(memDoc.RootElement.GetProperty("staged").EnumerateArray(),
+                        e => e.GetProperty("entry").GetString() == "vendor:C-25:25");
+                }
+
+                // 2. Duplicate envelope replay deduplicates on ExpenseGateActor grain
+                using (var replayResp = await http.PostAsJsonAsync(Url("/v1/ingress/ReceiptAnalystAgent/ReceiptSubmitted"), new
+                {
+                    sender = "Employee",
+                    correlationId = "C-25",
+                    envelopeId = "env-c25",
+                    payload = new { claim_id = "C-25", raw_receipt = "Coffee $25" }
+                }))
+                {
+                    replayResp.EnsureSuccessStatusCode();
+                }
+
+                using (var stateDoc = JsonDocument.Parse(await http.GetStringAsync(Url("/v1/state/ExpenseGateActor/C-25"))))
+                {
+                    Assert.Equal(1, stateDoc.RootElement.GetProperty("processedCount").GetInt32());
+                }
+
+                // 3. High-value claim > $50 parks FinanceLead approval in Orleans inbox, then completes on decide
+                using (var highResp = await http.PostAsJsonAsync(Url("/v1/ingress/ReceiptAnalystAgent/ReceiptSubmitted"), new
+                {
+                    sender = "Employee",
+                    correlationId = "C-500",
+                    envelopeId = "env-c500",
+                    payload = new { claim_id = "C-500", raw_receipt = "Flight $500" }
+                }))
+                {
+                    highResp.EnsureSuccessStatusCode();
+                }
+
+                string requestId;
+                using (var pendingDoc = JsonDocument.Parse(await http.GetStringAsync(Url("/v1/approvals/pending"))))
+                {
+                    var gate = Assert.Single(pendingDoc.RootElement.GetProperty("pending").EnumerateArray());
+                    Assert.Equal("FinanceLead", gate.GetProperty("roleName").GetString());
+                    Assert.Equal("C-500", gate.GetProperty("actorKey").GetString());
+                    requestId = gate.GetProperty("requestId").GetString()!;
+                }
+
+                using (var decideResp = await http.PostAsJsonAsync(Url($"/v1/approvals/{requestId}/decide"), new
+                {
+                    approved = true,
+                    principal = "cfo@company.com",
+                    reason = "Approved"
+                }))
+                {
+                    decideResp.EnsureSuccessStatusCode();
+                }
+
+                using (var stateDoc = JsonDocument.Parse(await http.GetStringAsync(Url("/v1/state/ExpenseGateActor/C-500"))))
+                {
+                    var fields = stateDoc.RootElement.GetProperty("fields");
+                    Assert.True(fields.GetProperty("paid").GetBoolean());
+                    Assert.Equal(500, fields.GetProperty("paid_usd").GetInt32());
+                }
+
+                // 4. Disallowed message type for agent returns 422
+                using (var badMsg = await http.PostAsJsonAsync(Url("/v1/ingress/ReceiptAnalystAgent/ExpensePaid"), new
+                {
+                    sender = "Employee",
+                    correlationId = "C-BAD",
+                    payload = new { claim_id = "C-BAD", amount_usd = 10 }
+                }))
+                {
+                    Assert.Equal(HttpStatusCode.UnprocessableEntity, badMsg.StatusCode);
+                }
+
+                // 5. Unknown target returns 404
+                using (var unknown = await http.PostAsJsonAsync(Url("/v1/ingress/UnknownTarget/ReceiptSubmitted"), new
+                {
+                    sender = "Employee",
+                    correlationId = "C-404",
+                    payload = new { claim_id = "C-404", raw_receipt = "Test $5" }
+                }))
+                {
+                    Assert.Equal(HttpStatusCode.NotFound, unknown.StatusCode);
+                }
+            }
+            finally { await server.App.StopAsync(); }
+        }
+        finally { Directory.Delete(directory, recursive: true); }
+    }
+
+    [Fact]
+    public async Task OrleansAppliance_ActorEmitToAgent_ContinuesFlowToDownstreamActorGrain()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), $"aorg-orleans-actor-agent-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(directory);
+        var specPath = Path.Combine(directory, "chain.aorg");
+        await File.WriteAllTextAsync(specPath, """
+            org ActorAgentActor version "1.0.0" {
+              msg RawItem(id: Id, note: Str)
+              msg WorkItem(id: Id, note: Str)
+              msg DoneItem(id: Id, score: Int)
+              role OpsLead { sla: 1h on_timeout -> default_reject }
+
+              actor IntakeActor keyed_by(id: Id) {
+                state { seen: Bool = false }
+                on r: RawItem from Client {
+                  seen = true
+                  emit WorkItem(r.id, r.note) -> TriageAgent
+                }
+              }
+
+              agent TriageAgent {
+                harness { model: tier("fast-llm"), max_turns: 2 }
+                tools: []
+                decisions: []
+                receives: [WorkItem]
+                emits: [DoneItem -> SinkActor]
+                escalates_to: OpsLead
+                directive: "Score the item and emit DoneItem."
+              }
+
+              actor SinkActor keyed_by(id: Id) {
+                state { score: Int = 0 }
+                on d: DoneItem from TriageAgent {
+                  score = d.score
+                }
+              }
+            }
+            """);
+        var bindingsPath = Path.Combine(directory, "bindings.toml");
+        await File.WriteAllTextAsync(bindingsPath, """
+            [models.tiers."fast-llm"]
+            provider = "foundry"
+            deployment = "mock-fast"
+            """);
+
+        try
+        {
+            await using var server = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
+            {
+                SpecPath = specPath,
+                BindingsPath = bindingsPath,
+                ProofPolicyOverride = ProofPolicy.UnsafeUnverified,
+                ClusterMode = "orleans",
+                OrleansUseLocalhost = true,
+                Port = FreePort(),
+                BindHost = "127.0.0.1",
+                PodIp = "127.0.0.1",
+                OrleansSiloPort = FreePort(),
+                OrleansGatewayPort = FreePort()
+            });
+
+            server.Engine!.RegisterExternalAgent("TriageAgent", shell =>
+            {
+                var client = new DelegatingFakeChatClient(messages =>
+                    messages.Any(m => m.Contents.OfType<FunctionResultContent>().Any())
+                        ? new ChatMessage(ChatRole.Assistant, "done")
+                        : new ChatMessage(ChatRole.Assistant,
+                        [
+                            new FunctionCallContent("call_1", "emit_DoneItem_to_SinkActor", new Dictionary<string, object?>
+                            {
+                                ["id"] = "ITEM-1",
+                                ["score"] = 42
+                            })
+                        ]));
+                return new ChatClientAgent(client, instructions: shell.CompiledInstructions, name: shell.AgentName, tools: shell.BoundTools);
+            });
+
+            await server.App.StartAsync();
+            try
+            {
+                using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
+                string Url(string path) => server.App.Urls.Single() + path;
+
+                using var resp = await http.PostAsJsonAsync(Url("/v1/ingress/IntakeActor/RawItem"), new
+                {
+                    sender = "Client",
+                    correlationId = "ITEM-1",
+                    envelopeId = "env-item-1",
+                    payload = new { id = "ITEM-1", note = "hello" }
+                });
+                resp.EnsureSuccessStatusCode();
+
+                using var sinkDoc = JsonDocument.Parse(await http.GetStringAsync(Url("/v1/state/SinkActor/ITEM-1")));
+                Assert.Equal(42, sinkDoc.RootElement.GetProperty("fields").GetProperty("score").GetInt32());
+            }
+            finally { await server.App.StopAsync(); }
         }
         finally { Directory.Delete(directory, recursive: true); }
     }
