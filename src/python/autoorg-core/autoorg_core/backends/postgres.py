@@ -150,7 +150,7 @@ class PostgresActorStateStore(ActorStateStore):
                 (actor_name, key, json.dumps(payload, allow_nan=False)),
             )
 
-    def acknowledge(self, actor_name: str, key: str, batch_id: str) -> None:
+    def acknowledge(self, actor_name: str, key: str, batch_id: str, owner: str | None = None) -> None:
         with self._psycopg.connect(self._conn_str) as conn:
             conn.execute("""UPDATE autoorg_actors
                 SET payload_json=jsonb_set(payload_json,'{pending_batches}',
@@ -158,8 +158,9 @@ class PostgresActorStateStore(ActorStateStore):
                      FROM jsonb_array_elements(payload_json->'pending_batches') batch
                      WHERE batch->>'batch_id' <> %s))
                 WHERE actor_name=%s AND actor_key=%s""", (batch_id, actor_name, key))
-            conn.execute("DELETE FROM autoorg_outbox_claims WHERE actor_name=%s AND actor_key=%s AND batch_id=%s",
-                         (actor_name, key, batch_id))
+            # With an owner, a deliverer whose lease was taken over leaves the new holder's claim alone.
+            conn.execute("""DELETE FROM autoorg_outbox_claims WHERE actor_name=%s AND actor_key=%s AND batch_id=%s
+                AND (%s::text IS NULL OR claimed_by = %s)""", (actor_name, key, batch_id, owner, owner))
 
     def try_claim_batch(self, actor_name: str, key: str, batch_id: str, owner: str, lease_sec: float) -> bool:
         with self._psycopg.connect(self._conn_str, autocommit=True) as conn:

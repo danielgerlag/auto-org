@@ -409,6 +409,8 @@ def test_table_conditional_ack_reloads_current_record_on_conflict():
                 self.raw = newer
                 raise ResourceModifiedError("concurrent commit")
             self.raw = json.loads(entity["PayloadJson"])
+        def delete_entity(self, *args, **kwargs):
+            pass
     store = AzureTableActorStateStore.__new__(AzureTableActorStateStore)
     store._table = Table()
     store.acknowledge("Worker", "key", first["batch_id"])
@@ -436,6 +438,8 @@ def test_cosmos_conditional_ack_reloads_current_record_on_conflict():
                 self.raw = newer
                 raise CosmosAccessConditionFailedError(message="concurrent commit", status_code=412)
             self.raw = json.loads(doc["payloadJson"])
+        def delete_item(self, **kwargs):
+            pass
     store = CosmosActorStateStore.__new__(CosmosActorStateStore)
     store._container = Container()
     store.acknowledge("Worker", "key", first["batch_id"])
@@ -601,3 +605,157 @@ def test_cosmos_actor_lock_is_an_exclusive_expiring_lease():
     with stale.acquire_distributed_lock("Actor", "k"):
         order.append("took-over-expired")
     assert order[-1] == "took-over-expired"
+
+
+class _FakeCosmosContainer:
+    """Single-partition-agnostic Cosmos container with `_etag` preconditions and atomic transactional batches."""
+
+    def __init__(self):
+        import itertools
+        self.docs, self._etags, self.guard = {}, itertools.count(), threading.RLock()
+
+    def _store(self, body):
+        body = {**body, "_etag": f"e{next(self._etags)}"}
+        self.docs[(body["pk"], body["id"])] = body
+        return dict(body)
+
+    def _check(self, pk, item, etag=None, must_exist=True):
+        from azure.cosmos.exceptions import CosmosAccessConditionFailedError, CosmosResourceNotFoundError
+        if (pk, item) not in self.docs:
+            if must_exist:
+                raise CosmosResourceNotFoundError(message="missing", status_code=404)
+            return
+        if etag is not None and self.docs[(pk, item)]["_etag"] != etag:
+            raise CosmosAccessConditionFailedError(message="etag", status_code=412)
+
+    def read_item(self, item, partition_key):
+        with self.guard:
+            self._check(partition_key, item)
+            return dict(self.docs[(partition_key, item)])
+
+    def create_item(self, body):
+        from azure.cosmos.exceptions import CosmosResourceExistsError
+        with self.guard:
+            if (body["pk"], body["id"]) in self.docs:
+                raise CosmosResourceExistsError(message="exists", status_code=409)
+            return self._store(body)
+
+    def replace_item(self, item, body, etag=None, match_condition=None):
+        with self.guard:
+            item_id = item["id"] if isinstance(item, dict) else item
+            self._check(body["pk"], item_id, etag)
+            return self._store(body)
+
+    def delete_item(self, item, partition_key, etag=None, match_condition=None):
+        with self.guard:
+            self._check(partition_key, item, etag)
+            del self.docs[(partition_key, item)]
+
+    def query_items(self, query, enable_cross_partition_query=True, **kwargs):
+        assert "IS_DEFINED(c.payloadJson)" in query
+        with self.guard:
+            return [dict(d) for d in self.docs.values() if "payloadJson" in d]
+
+    def execute_item_batch(self, batch_operations, partition_key):
+        from azure.cosmos.exceptions import CosmosBatchOperationError, CosmosHttpResponseError
+        with self.guard:
+            snapshot = dict(self.docs)
+            results = []
+            for index, (kind, args, *rest) in enumerate(batch_operations):
+                options = rest[0] if rest else {}
+                try:
+                    if kind == "create":
+                        stored = self.create_item(args[0])
+                    else:
+                        assert kind == "replace" and args[1]["pk"] == partition_key
+                        stored = self.replace_item(args[0], args[1], etag=options.get("if_match_etag"))
+                except CosmosHttpResponseError as error:
+                    self.docs = snapshot
+                    raise CosmosBatchOperationError(error_index=index, headers={}, status_code=error.status_code,
+                                                    message="batch failed", operation_responses=[]) from None
+                results.append({"statusCode": 200, "eTag": stored["_etag"], "resourceBody": stored})
+            return results
+
+
+def _cosmos_store(container, ttl=30.0):
+    from autoorg_core.backends.cosmos import CosmosActorStateStore
+    store = CosmosActorStateStore.__new__(CosmosActorStateStore)
+    store._container = container
+    store.lock_ttl_sec, store.lock_wait_sec = ttl, 0.2
+    return store
+
+
+def test_cosmos_batch_claims_are_persisted_and_shared_across_replicas():
+    pytest.importorskip("azure.cosmos")
+    container = _FakeCosmosContainer()
+    one, two = _cosmos_store(container), _cosmos_store(container)
+    batch = batch_for()
+    batch["created_at_utc"] = (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat().replace("+00:00", "Z")
+    one.commit("Worker", "key", ActorInstanceState({"count": 1}), batch)
+    bid = batch["batch_id"]
+
+    assert one.try_claim_batch("Worker", "key", bid, "a", 60)
+    assert not two.try_claim_batch("Worker", "key", bid, "b", 60)
+    assert two.try_claim_batch("Worker", "key", bid, "a", 60)  # renewal by the owner from any replica
+    assert two.load_stale_pending_outboxes(0) == []  # the reaper skips live claims
+    two.release_batch_claim("Worker", "key", bid, "b")  # release is owner-only
+    assert not two.try_claim_batch("Worker", "key", bid, "b", 60)
+    one.release_batch_claim("Worker", "key", bid, "a")
+    assert two.try_claim_batch("Worker", "key", bid, "b", 60)
+
+    claim = next(d for d in container.docs.values() if d.get("claimedBy") == "b")
+    claim["claimedUntilMs"] = 0  # lease expired
+    assert [e.key for e in one.load_stale_pending_outboxes(0)] == ["key"]
+    assert one.try_claim_batch("Worker", "key", bid, "a", 60)
+
+    two.acknowledge("Worker", "key", bid, owner="b")  # a deliverer that lost the lease keeps the holder's claim
+    assert not two.try_claim_batch("Worker", "key", bid, "b", 60)
+    one.acknowledge("Worker", "key", bid)
+    assert [d for d in container.docs.values() if "claimedBy" in d] == []
+    assert one.load_one("Worker", "key").pending_batches == []
+
+
+def test_cosmos_lock_and_claim_ids_never_collide_with_actor_ids():
+    pytest.importorskip("azure.cosmos")
+    container = _FakeCosmosContainer()
+    store = _cosmos_store(container)
+    tricky = ["\x1flock\x1fk", "actor-lock~k", "k~outbox-claim~b", "outbox-claim~k~b"]
+    with store.acquire_distributed_lock("Worker", "k"):
+        store.try_claim_batch("Worker", "k", "b", "owner", 60)
+        for key in tricky:
+            store.commit("Worker", key, ActorInstanceState({"key": key}), None)
+        ids = [doc_id for _, doc_id in container.docs]
+        assert len(ids) == len(set(ids)) == len(tricky) + 2
+        assert sorted(e.key for e in store.load_all()) == sorted(tricky)
+
+
+def test_cosmos_commit_is_fenced_by_the_actor_lease():
+    pytest.importorskip("azure.cosmos")
+    import time as _time
+    from autoorg_core.actor_store import ActorLeaseLostError
+    container = _FakeCosmosContainer()
+    store = _cosmos_store(container, ttl=0.3)
+    with store.acquire_distributed_lock("Worker", "k"):
+        store.commit("Worker", "k", ActorInstanceState({"count": 1}), None)
+        _time.sleep(0.4)  # the heartbeat keeps renewing after a fenced commit moved the lock's ETag
+        with pytest.raises(TimeoutError):
+            with _cosmos_store(container).acquire_distributed_lock("Worker", "k"):
+                pass
+        store.acknowledge("Worker", "k", "no-such-batch")  # unrelated writes still go through while fenced
+    assert store.load_one("Worker", "k").state.fields == {"count": 1}
+
+    stale = store.acquire_distributed_lock("Worker", "k")
+    stale.__enter__()
+    try:
+        lock = next(d for d in container.docs.values() if d.get("kind") == "actor_lock")
+        lock["expiresAtMs"] = 0
+        lock["_etag"] = "stolen"
+        with _cosmos_store(container).acquire_distributed_lock("Worker", "k"):
+            _cosmos_store(container).commit("Worker", "k", ActorInstanceState({"count": 2}), None)
+            with pytest.raises(ActorLeaseLostError):
+                store.commit("Worker", "k", ActorInstanceState({"count": 99}), None)
+            with pytest.raises(ActorLeaseLostError):
+                store.commit("Worker", "k", ActorInstanceState({"count": 99}), None)
+    finally:
+        stale.__exit__(None, None, None)
+    assert store.load_one("Worker", "k").state.fields == {"count": 2}

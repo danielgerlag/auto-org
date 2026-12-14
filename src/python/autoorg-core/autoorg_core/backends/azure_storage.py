@@ -9,7 +9,10 @@ import time
 import uuid
 from typing import Any, Callable
 
-from ..actor_store import ActorStateStore, LeaseLock, PersistedActorEntry, _deserialize_entry, serialize_actor_entry
+from ..actor_store import (
+    ActorLeaseLostError, ActorStateStore, ConditionalBatchClaims, LeaseLock, PersistedActorEntry,
+    _deserialize_entry, held_lease, serialize_actor_entry,
+)
 from ..memory_backends import MemoryBackendBase
 from ..thread_store import ThreadStore
 
@@ -242,7 +245,10 @@ class AzureTableMemoryBackend(MemoryBackendBase):
         return 1
 
 
-class AzureTableActorStateStore(ActorStateStore):
+class AzureTableActorStateStore(ConditionalBatchClaims, ActorStateStore):
+    """Actor records, their turn locks and outbox claims share the actor's partition. Lock and claim row keys
+    contain `~`, which `encode_azure_key` (the actor row key encoding) never produces, and carry no
+    `PayloadJson`, so actor scans skip them."""
     is_distributed = True
     capabilities = {**ActorStateStore.capabilities, "durability": "conditional-entity",
                     "turn_coordination": "lease-lock"}
@@ -260,15 +266,18 @@ class AzureTableActorStateStore(ActorStateStore):
         return [_deserialize_entry(json.loads(str(e["PayloadJson"])))
                 for e in self._table.list_entities() if "PayloadJson" in e]
 
+    @staticmethod
+    def _lock_entity(actor_name: str, key: str, owner: str, expires_at: float) -> dict[str, Any]:
+        return {"PartitionKey": encode_azure_key(actor_name), "RowKey": encode_azure_key(key) + "~actor-lock",
+                "LockOwner": owner, "ExpiresAtMs": str(int(expires_at * 1000))}
+
     def acquire_distributed_lock(self, actor_name: str, key: str):
         from azure.core import MatchConditions
         from azure.core.exceptions import ResourceExistsError, ResourceModifiedError, ResourceNotFoundError
         from azure.data.tables import UpdateMode
-        pk, rk = encode_azure_key(actor_name), encode_azure_key(f"\x1flock\x1f{key}")
+        probe = self._lock_entity(actor_name, key, "", 0)
+        pk, rk = probe["PartitionKey"], probe["RowKey"]
         lost = (ResourceExistsError, ResourceModifiedError, ResourceNotFoundError)
-
-        def entity(owner: str, expires_at: float) -> dict[str, Any]:
-            return {"PartitionKey": pk, "RowKey": rk, "LockOwner": owner, "ExpiresAtMs": str(int(expires_at * 1000))}
 
         def try_acquire(owner: str, expires_at: float) -> Any:
             try:
@@ -277,17 +286,17 @@ class AzureTableActorStateStore(ActorStateStore):
                 cur = None
             try:
                 if cur is None:
-                    return self._table.create_entity(entity(owner, expires_at))["etag"]
+                    return self._table.create_entity(self._lock_entity(actor_name, key, owner, expires_at))["etag"]
                 if int(cur.get("ExpiresAtMs") or 0) > int(time.time() * 1000):
                     return None
-                return self._table.update_entity(entity(owner, expires_at), mode=UpdateMode.REPLACE,
+                return self._table.update_entity(self._lock_entity(actor_name, key, owner, expires_at), mode=UpdateMode.REPLACE,
                                                  etag=cur.metadata["etag"], match_condition=MatchConditions.IfNotModified)["etag"]
             except lost:
                 return None
 
         def renew(etag: Any, owner: str, expires_at: float) -> Any:
             try:
-                return self._table.update_entity(entity(owner, expires_at), mode=UpdateMode.REPLACE,
+                return self._table.update_entity(self._lock_entity(actor_name, key, owner, expires_at), mode=UpdateMode.REPLACE,
                                                  etag=etag, match_condition=MatchConditions.IfNotModified)["etag"]
             except lost:
                 return None
@@ -298,7 +307,8 @@ class AzureTableActorStateStore(ActorStateStore):
             except lost:
                 pass
 
-        return LeaseLock(f"{actor_name}/{key}", try_acquire, renew, release, self.lock_ttl_sec, self.lock_wait_sec)
+        return LeaseLock(f"{actor_name}/{key}", try_acquire, renew, release, self.lock_ttl_sec, self.lock_wait_sec,
+                         scope=(id(self), actor_name, key))
 
     def load_one(self, actor_name: str, key: str) -> PersistedActorEntry | None:
         from azure.core.exceptions import ResourceNotFoundError
@@ -311,8 +321,9 @@ class AzureTableActorStateStore(ActorStateStore):
     def _mutate(self, actor_name: str, key: str, mutation: Callable) -> None:
         from azure.core import MatchConditions
         from azure.core.exceptions import ResourceNotFoundError, ResourceExistsError, ResourceModifiedError
-        from azure.data.tables import UpdateMode
+        from azure.data.tables import TableTransactionError, UpdateMode
         pk, rk = encode_azure_key(actor_name), encode_azure_key(key)
+        lease = held_lease((id(self), actor_name, key))
         for _ in range(32):
             try:
                 old = self._table.get_entity(pk, rk)
@@ -325,6 +336,40 @@ class AzureTableActorStateStore(ActorStateStore):
             if len(payload.encode("utf-16-le")) > 65536:
                 raise ValueError("Actor record exceeds Azure Table's 64 KiB property limit")
             entity = {"PartitionKey": pk, "RowKey": rk, "PayloadJson": payload}
+            if lease is not None:
+                write = ("create", entity) if old is None else (
+                    "update", entity, {"mode": UpdateMode.REPLACE, "etag": old.metadata["etag"],
+                                       "match_condition": MatchConditions.IfNotModified})
+                committed = False
+
+                def fenced(handle: Any, owner: str, expires_at: float) -> Any:
+                    # The lock renewal and the actor write commit together or not at all.
+                    nonlocal committed
+                    lock = self._lock_entity(actor_name, key, owner, expires_at)
+                    try:
+                        results = self._table.submit_transaction([
+                            ("update", lock, {"mode": UpdateMode.REPLACE, "etag": handle,
+                                              "match_condition": MatchConditions.IfNotModified}),
+                            write,
+                        ])
+                    except TableTransactionError as exc:
+                        if exc.status_code not in (404, 409, 412):
+                            raise
+                        try:
+                            current = self._table.get_entity(lock["PartitionKey"], lock["RowKey"]).metadata["etag"]
+                        except ResourceNotFoundError:
+                            current = None
+                        if current != handle:
+                            raise ActorLeaseLostError(
+                                f"Distributed actor lock '{actor_name}/{key}' was lost; the turn was not committed") from None
+                        return handle
+                    committed = True
+                    return results[0]["etag"]
+
+                lease.fenced_write(fenced)
+                if committed:
+                    return
+                continue
             try:
                 if old is None:
                     self._table.create_entity(entity)
@@ -335,6 +380,56 @@ class AzureTableActorStateStore(ActorStateStore):
             except (ResourceExistsError, ResourceModifiedError, ResourceNotFoundError):
                 continue
         raise RuntimeError("Actor record changed repeatedly during conditional mutation")
+
+    # Outbox claims use the .NET AzureTableBatchLeaseRecords keys and properties, so mixed replicas share them.
+    @staticmethod
+    def _claim_keys(actor_name: str, key: str, batch_id: str) -> tuple[str, str]:
+        return encode_azure_key(actor_name), encode_azure_key(key) + "~outbox-claim~" + encode_azure_key(batch_id)
+
+    @classmethod
+    def _claim_entity(cls, actor_name: str, key: str, batch_id: str, owner: str, until: float) -> dict[str, Any]:
+        from azure.data.tables import EdmType, EntityProperty
+        pk, rk = cls._claim_keys(actor_name, key, batch_id)
+        return {"PartitionKey": pk, "RowKey": rk, "ClaimedBy": owner,
+                "ClaimedUntilMs": EntityProperty(int(until * 1000), EdmType.INT64)}
+
+    def _read_claim(self, actor_name: str, key: str, batch_id: str) -> tuple[str, float, Any] | None:
+        from azure.core.exceptions import ResourceNotFoundError
+        try:
+            entity = self._table.get_entity(*self._claim_keys(actor_name, key, batch_id))
+        except ResourceNotFoundError:
+            return None
+        until = entity.get("ClaimedUntilMs") or 0
+        until = getattr(until, "value", until)
+        return str(entity.get("ClaimedBy") or ""), int(until) / 1000.0, entity.metadata["etag"]
+
+    def _create_claim(self, actor_name: str, key: str, batch_id: str, owner: str, until: float) -> bool:
+        from azure.core.exceptions import ResourceExistsError
+        try:
+            self._table.create_entity(self._claim_entity(actor_name, key, batch_id, owner, until))
+            return True
+        except ResourceExistsError:
+            return False
+
+    def _replace_claim(self, actor_name: str, key: str, batch_id: str, owner: str, until: float, etag: Any) -> bool:
+        from azure.core import MatchConditions
+        from azure.core.exceptions import ResourceModifiedError, ResourceNotFoundError
+        from azure.data.tables import UpdateMode
+        try:
+            self._table.update_entity(self._claim_entity(actor_name, key, batch_id, owner, until), mode=UpdateMode.REPLACE,
+                                      etag=etag, match_condition=MatchConditions.IfNotModified)
+            return True
+        except (ResourceModifiedError, ResourceNotFoundError):
+            return False
+
+    def _delete_claim(self, actor_name: str, key: str, batch_id: str, etag: Any | None) -> None:
+        from azure.core import MatchConditions
+        from azure.core.exceptions import ResourceModifiedError, ResourceNotFoundError
+        conditional = {} if etag is None else {"etag": etag, "match_condition": MatchConditions.IfNotModified}
+        try:
+            self._table.delete_entity(*self._claim_keys(actor_name, key, batch_id), **conditional)
+        except (ResourceModifiedError, ResourceNotFoundError):
+            pass
 
 
 class AzureTableThreadStore(ThreadStore):

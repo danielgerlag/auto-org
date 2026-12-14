@@ -178,6 +178,14 @@ def build_topology(bundle: dict[str, Any], bindings: dict[str, Any] | None = Non
     }
 
 
+def _gate_match(actor: str, role: str, bound_hash: str, request_id: str | None) -> dict[str, Any]:
+    """Selects one parked gate; the engine's request id tells apart gates with the same actor, role and hash."""
+    match = {"actor": actor, "role": role, "bound_hash": bound_hash}
+    if request_id is not None:
+        match["request_id"] = request_id
+    return match
+
+
 def _derive_default_entry(bundle: dict[str, Any]) -> dict[str, Any]:
     ir = bundle["ir"]
     sender, target, msg_type = "Client", "", ""
@@ -290,7 +298,7 @@ class AutoOrgVisualizerServer:
                 res = self.engine.resume_approval(
                     corr_id,
                     {"approved": True, "principal": "auto-approver@local", "reason": "Auto-approved"},
-                    match={"actor": req["actor"], "role": req["role"], "bound_hash": req["bound_hash"]},
+                    match=_gate_match(req["actor"], req["role"], req["bound_hash"], req.get("request_id")),
                 )
                 continue
             req_id = f"req_{uuid.uuid4().hex[:8]}"
@@ -300,6 +308,7 @@ class AutoOrgVisualizerServer:
                 "actorName": req["actor"],
                 "roleName": req["role"],
                 "boundHash": req["bound_hash"],
+                "gateRequestId": req.get("request_id"),
             }
             with self._lock:
                 self._pending_approvals[req_id] = pending_obj
@@ -482,9 +491,9 @@ class AutoOrgVisualizerServer:
 
                         def _resume() -> None:
                             try:
-                                next_res = parent.engine.resume_approval(pending["correlationId"], dec, match={
-                                    "actor": pending["actorName"], "role": pending["roleName"], "bound_hash": pending["boundHash"],
-                                })
+                                next_res = parent.engine.resume_approval(pending["correlationId"], dec, match=_gate_match(
+                                    pending["actorName"], pending["roleName"], pending["boundHash"], pending.get("gateRequestId"),
+                                ))
                                 parent._handle_result(pending["correlationId"], next_res)
                             except Exception as exc:
                                 parent.broadcast("run_completed", {"correlationId": pending["correlationId"], "ok": False, "error": str(exc)})

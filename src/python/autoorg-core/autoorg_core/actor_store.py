@@ -213,12 +213,26 @@ def materialize_batch(
 _log = logging.getLogger(__name__)
 
 
+class ActorLeaseLostError(RuntimeError):
+    """The distributed actor lock expired or was taken over before the turn committed; nothing was written,
+    so the turn must be retried rather than committed."""
+
+
+_HELD_LEASES = threading.local()
+
+
+def held_lease(scope: Any) -> "LeaseLock | None":
+    """The lease the current thread holds for `scope` (a store-defined actor identity), if any."""
+    return getattr(_HELD_LEASES, "by_scope", {}).get(scope)
+
+
 class LeaseLock(AbstractContextManager[None]):
     """Renewable lease lock over a conditional-write store (Cosmos `_etag`, Azure Table ETag).
 
     `try_acquire(owner, expires_at)` returns a version handle or None while another live lease
     exists; `renew(handle, owner, expires_at)` returns a new handle or None if the lease was lost;
-    `release(handle, owner)` drops it. A heartbeat renews the lease so long turns keep it."""
+    `release(handle, owner)` drops it. A heartbeat renews the lease so long turns keep it. While held,
+    the lease is registered for `scope` on the entering thread so the store can fence its writes with it."""
 
     def __init__(
         self,
@@ -228,12 +242,16 @@ class LeaseLock(AbstractContextManager[None]):
         release: Callable[[Any, str], None],
         ttl_sec: float = 30.0,
         wait_sec: float = 120.0,
+        scope: Any = None,
     ) -> None:
         self._name = name
         self._try_acquire, self._renew, self._release = try_acquire, renew, release
         self._ttl, self._wait = ttl_sec, wait_sec
+        self._scope = scope
         self._owner = uuid.uuid4().hex
         self._handle: Any = None
+        self._lost = False
+        self._mutex = threading.Lock()
         self._stop = threading.Event()
         self._heartbeat: threading.Thread | None = None
 
@@ -248,26 +266,49 @@ class LeaseLock(AbstractContextManager[None]):
                 raise TimeoutError(f"Timed out waiting for distributed actor lock '{self._name}'")
             time.sleep(delay)
             delay = min(delay * 2, 0.5)
+        if self._scope is not None:
+            if not hasattr(_HELD_LEASES, "by_scope"):
+                _HELD_LEASES.by_scope = {}
+            _HELD_LEASES.by_scope[self._scope] = self
         self._heartbeat = threading.Thread(target=self._renew_loop, name="aorg-actor-lease", daemon=True)
         self._heartbeat.start()
         return None
 
     def _renew_loop(self) -> None:
         while not self._stop.wait(self._ttl / 3):
+            with self._mutex:
+                if self._lost:
+                    return
+                try:
+                    handle = self._renew(self._handle, self._owner, time.time() + self._ttl)
+                except Exception:
+                    _log.exception("Renewing distributed actor lock '%s' failed", self._name)
+                    continue
+                if handle is None:
+                    self._lost = True
+                    _log.error("Distributed actor lock '%s' was lost before the turn finished", self._name)
+                    return
+                self._handle = handle
+
+    def fenced_write(self, write: Callable[[Any, str, float], Any]) -> None:
+        """Runs `write(handle, owner, expires_at)` with no renewal racing it. `write` must commit atomically
+        with a conditional renewal of this lease and return the renewed handle, or raise
+        `ActorLeaseLostError` when the lease no longer matches `handle`."""
+        with self._mutex:
+            if self._lost:
+                raise ActorLeaseLostError(f"Distributed actor lock '{self._name}' was lost; the turn was not committed")
             try:
-                handle = self._renew(self._handle, self._owner, time.time() + self._ttl)
-            except Exception:
-                _log.exception("Renewing distributed actor lock '%s' failed", self._name)
-                continue
-            if handle is None:
-                _log.error("Distributed actor lock '%s' was lost before the turn finished", self._name)
-                return
-            self._handle = handle
+                self._handle = write(self._handle, self._owner, time.time() + self._ttl)
+            except ActorLeaseLostError:
+                self._lost = True
+                raise
 
     def __exit__(self, *exc: Any) -> None:
         self._stop.set()
         if self._heartbeat is not None:
             self._heartbeat.join()
+        if self._scope is not None and held_lease(self._scope) is self:
+            del _HELD_LEASES.by_scope[self._scope]
         try:
             self._release(self._handle, self._owner)
         except Exception:
@@ -332,14 +373,18 @@ class ActorStateStore:
     def save_state(self, actor_name: str, key: str, state: ActorInstanceState) -> None:
         self.commit(actor_name, key, state, None)
 
-    def acknowledge(self, actor_name: str, key: str, batch_id: str) -> None:
-        """Removes a delivered batch and any delivery lease on it."""
+    def acknowledge(self, actor_name: str, key: str, batch_id: str, owner: str | None = None) -> None:
+        """Removes a delivered batch and its delivery lease. With `owner`, only that owner's lease is dropped,
+        so a deliverer whose lease was taken over never deletes the new holder's."""
         def mutate(current: PersistedActorEntry | None) -> PersistedActorEntry | None:
             if current is not None:
                 current.pending_batches = [b for b in current.pending_batches if b["batch_id"] != batch_id]
             return current
         self._mutate(actor_name, key, mutate)
-        self._batch_lease_table().release(actor_name, key, batch_id)
+        self._drop_batch_claim(actor_name, key, batch_id, owner)
+
+    def _drop_batch_claim(self, actor_name: str, key: str, batch_id: str, owner: str | None) -> None:
+        self._batch_lease_table().release(actor_name, key, batch_id, owner)
 
     def _lease_scope(self) -> str:
         """Instances sharing a scope share process-local batch leases (e.g. the same directory/file)."""
@@ -368,6 +413,61 @@ class ActorStateStore:
             if entry.pending_batches:
                 result.append(entry)
         return result
+
+
+class ConditionalBatchClaims:
+    """Outbox batch leases persisted beside the actor records with ETag-conditional writes, so every replica
+    sharing the store sees them (mirrors .NET `ConditionalBatchLeases`). A claim succeeds when the batch is
+    unclaimed, its lease expired, or the caller already owns it; release is owner-only; acknowledgement drops
+    the lease; the stale-outbox reaper skips batches with a live lease. Mix in ahead of `ActorStateStore`."""
+
+    def _read_claim(self, actor_name: str, key: str, batch_id: str) -> tuple[str, float, Any] | None:
+        """Returns (owner, claimed_until_epoch_sec, etag) or None."""
+        raise NotImplementedError
+
+    def _create_claim(self, actor_name: str, key: str, batch_id: str, owner: str, until: float) -> bool:
+        raise NotImplementedError
+
+    def _replace_claim(self, actor_name: str, key: str, batch_id: str, owner: str, until: float, etag: Any) -> bool:
+        raise NotImplementedError
+
+    def _delete_claim(self, actor_name: str, key: str, batch_id: str, etag: Any | None) -> None:
+        """Deletes the claim, only if it still has `etag` when one is given; a missing claim is not an error."""
+        raise NotImplementedError
+
+    def try_claim_batch(self, actor_name: str, key: str, batch_id: str, owner: str, lease_sec: float) -> bool:
+        now = time.time()
+        until = now + max(1.0, float(lease_sec))
+        current = self._read_claim(actor_name, key, batch_id)
+        if current is None:
+            return self._create_claim(actor_name, key, batch_id, owner, until)
+        held_by, held_until, etag = current
+        if held_by != owner and held_until > now:
+            return False
+        return self._replace_claim(actor_name, key, batch_id, owner, until, etag)
+
+    def release_batch_claim(self, actor_name: str, key: str, batch_id: str, owner: str) -> None:
+        current = self._read_claim(actor_name, key, batch_id)
+        if current is not None and current[0] == owner:
+            self._delete_claim(actor_name, key, batch_id, current[2])
+
+    def _drop_batch_claim(self, actor_name: str, key: str, batch_id: str, owner: str | None) -> None:
+        if owner is None:
+            self._delete_claim(actor_name, key, batch_id, None)
+        else:
+            self.release_batch_claim(actor_name, key, batch_id, owner)
+
+    def load_stale_pending_outboxes(self, min_age_seconds: float = 3.0) -> list[PersistedActorEntry]:
+        result = []
+        for entry in super().load_stale_pending_outboxes(min_age_seconds):  # type: ignore[misc]
+            entry.pending_batches = [b for b in entry.pending_batches if not self._claim_is_live(entry.actor_name, entry.key, b["batch_id"])]
+            if entry.pending_batches:
+                result.append(entry)
+        return result
+
+    def _claim_is_live(self, actor_name: str, key: str, batch_id: str) -> bool:
+        current = self._read_claim(actor_name, key, batch_id)
+        return current is not None and current[1] > time.time()
 
 
 class InMemoryActorStateStore(ActorStateStore):

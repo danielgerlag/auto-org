@@ -372,3 +372,27 @@ def test_python_langgraph_visualizer_sse_and_interactive_approval(tmp_path: Path
         assert paid == [300]
         event_types = {e["eventType"] for e in sse_events}
         assert {"connected", "run_started", "flight", "actor_state", "approval_pending", "approval_resolved", "run_completed"}.issubset(event_types)
+
+
+def test_visualizer_resolves_the_exact_gate_when_parked_gates_share_actor_role_and_hash(tmp_path: Path) -> None:
+    from test_persistence_delivery import _approval_bundle, _config
+
+    engine = AutoOrgLangGraphEngine(_approval_bundle(), _config(tmp_path))
+    with AutoOrgVisualizerServer(engine, port=0) as viz:
+        for key in ("key", "other"):
+            viz._handle_result("corr", engine.submit_external(
+                "corr", "Client", "OrderActor", "PayOrder", {"order_id": key, "amount_usd": 7}, envelope_id=key))
+        by_gate = {r["request_id"]: r["key"] for r in engine.pending_approval_requests("corr")}
+        pending = list(viz._pending_approvals.values())
+        assert len(pending) == 2 and len({(p["actorName"], p["roleName"], p["boundHash"]) for p in pending}) == 1
+        chosen = next(p for p in pending if by_gate[p["gateRequestId"]] == "other")
+        body = json.dumps({"approved": True}).encode("utf-8")
+        with urlopen(Request(f"{viz.base_url}/api/approvals/{chosen['requestId']}/resolve", data=body, method="POST"), timeout=5) as r:
+            assert r.status == 200
+        for _ in range(100):
+            if engine.actor_store.load_one("OrderActor", "other").state.fields.get("paid"):
+                break
+            time.sleep(0.05)
+        assert engine.actor_store.load_one("OrderActor", "other").state.fields.get("paid")
+        assert not engine.actor_store.load_one("OrderActor", "key").state.fields.get("paid")
+        assert [r["key"] for r in engine.pending_approval_requests("corr")] == ["key"]
