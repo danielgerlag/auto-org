@@ -379,7 +379,6 @@ Resources:
                     environment:
                       AORG_HOST: "0.0.0.0"
                       AORG_MODE: appliance
-                      AORG_HOST: 0.0.0.0
                       AORG_SPEC: /app/order-mesh.aorg
                       AORG_BINDINGS: /config/aorg.toml
                       AORG_APPROVALS: deferred
@@ -494,7 +493,6 @@ Resources:
                     environment:
                       AORG_HOST: "0.0.0.0"
                       AORG_MODE: appliance
-                      AORG_HOST: 0.0.0.0
                       AORG_BUNDLE: /config/org.orgir.json
                       AORG_BINDINGS: /config/aorg.toml
                       AORG_PROOF_POLICY: dev
@@ -542,7 +540,6 @@ Resources:
                     environment:
                       AORG_HOST: "0.0.0.0"
                       AORG_MODE: appliance
-                      AORG_HOST: 0.0.0.0
                       AORG_SPEC: /config/org.aorg
                       AORG_BINDINGS: /config/aorg.toml
                       AORG_MOCK_TOOLS: "true"
