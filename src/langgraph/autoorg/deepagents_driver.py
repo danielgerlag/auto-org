@@ -64,6 +64,7 @@ def build_deepagents_model(
     foundry_endpoint: str,
     bedrock_settings: Any = None,
     openrouter_settings: Any = None,
+    github_copilot_settings: Any = None,
 ) -> Any:
     """
     Creates the underlying LangChain `BaseChatModel` (or model string) for `create_deep_agent`.
@@ -87,6 +88,12 @@ def build_deepagents_model(
 
         settings = openrouter_settings if isinstance(openrouter_settings, OpenRouterSettings) else resolve_openrouter_settings({})
         return build_chat_openrouter(tier_cfg, settings)
+
+    if backend_provider == "github_copilot":
+        from .github_copilot_drivers import build_chat_github_copilot, resolve_github_copilot_settings
+
+        settings = github_copilot_settings or resolve_github_copilot_settings({})
+        return build_chat_github_copilot(tier_cfg, settings)
 
     if backend_provider != "foundry":
         return f"{backend_provider}:{deployment}" if ":" not in deployment else deployment
@@ -285,6 +292,7 @@ def run_deep_agent(
     foundry_endpoint: str,
     bedrock_settings: Any = None,
     openrouter_settings: Any = None,
+    github_copilot_settings: Any = None,
     instructions: str,
     prior_history: list[dict[str, Any]],
     user_prompt: str,
@@ -303,10 +311,10 @@ def run_deep_agent(
     model = (
         model_override
         if model_override is not None
-        else build_deepagents_model(tier_cfg, foundry_endpoint, bedrock_settings, openrouter_settings)
+        else build_deepagents_model(tier_cfg, foundry_endpoint, bedrock_settings, openrouter_settings, github_copilot_settings)
     )
     sum_model = (
-        build_deepagents_model(summarizer_tier_cfg, foundry_endpoint, bedrock_settings, openrouter_settings)
+        build_deepagents_model(summarizer_tier_cfg, foundry_endpoint, bedrock_settings, openrouter_settings, github_copilot_settings)
         if (summarizer_tier_cfg is not None and model_override is None)
         else None
     )

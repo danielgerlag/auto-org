@@ -24,6 +24,7 @@
     <Project Path="src/maf/AutoOrg.Persistence.Cosmos/AutoOrg.Persistence.Cosmos.csproj" />
     <Project Path="src/maf/AutoOrg.Persistence.Postgres/AutoOrg.Persistence.Postgres.csproj" />
     <Project Path="src/maf/AutoOrg.Runtime.Foundry/AutoOrg.Runtime.Foundry.csproj" />
+    <Project Path="src/maf/AutoOrg.Runtime.GitHubCopilot/AutoOrg.Runtime.GitHubCopilot.csproj" />
     <Project Path="src/maf/AutoOrg.Runtime.Bedrock/AutoOrg.Runtime.Bedrock.csproj" />
     <Project Path="src/maf/AutoOrg.Runtime.Maf/AutoOrg.Runtime.Maf.csproj" />
     <Project Path="src/maf/AutoOrg.Runtime.OpenRouter/AutoOrg.Runtime.OpenRouter.csproj" />
