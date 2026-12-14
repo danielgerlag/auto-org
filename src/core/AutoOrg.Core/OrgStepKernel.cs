@@ -59,6 +59,11 @@ public abstract record PreCommitEffect;
 public sealed record EvalJudgeEffect(string JudgeName, IReadOnlyList<object?> Evidence) : PreCommitEffect;
 public sealed record InvokePreCommitToolEffect(string ToolName, string OpName, IReadOnlyDictionary<string, object?> NamedArgs) : PreCommitEffect;
 public sealed record InvokeExternFnEffect(ExternFnDecl ExternDecl, IReadOnlyDictionary<string, object?> NamedArgs) : PreCommitEffect;
+/// <summary>
+/// Only requested by kernels built with <c>decisionsAsEffects</c> (model checkers that branch on a decision's outputs
+/// across its tunable envelope); the runtime evaluates decisions inline.
+/// </summary>
+public sealed record EvalDecisionEffect(DecisionDecl Decision, IReadOnlyDictionary<string, object?> Args) : PreCommitEffect;
 
 // --- Phase 2 Post-Commit Durable Outbox Effects (Committed atomically with state) ---
 public abstract record OutboxEffect;
@@ -114,8 +119,19 @@ public sealed class OrgStepKernel
     private readonly Dictionary<string, DecisionDecl> _decisions;
     private readonly Dictionary<string, MsgDecl> _messages;
     private readonly IReadOnlyDictionary<string, double>? _tunableOverrides;
+    private readonly bool _decisionsAsEffects;
+    private readonly bool _enforceLocalInvariants;
 
-    public OrgStepKernel(OrgSpec spec, IReadOnlyDictionary<string, double>? tunableOverrides = null)
+    /// <param name="decisionsAsEffects">Yield <see cref="EvalDecisionEffect"/> instead of evaluating `let x = decide ...` inline.</param>
+    /// <param name="enforceLocalInvariants">
+    /// Roll back turns that would violate an actor-scoped `invariant`. Model checkers turn this off so they can report the
+    /// violating state as a counterexample instead.
+    /// </param>
+    public OrgStepKernel(
+        OrgSpec spec,
+        IReadOnlyDictionary<string, double>? tunableOverrides = null,
+        bool decisionsAsEffects = false,
+        bool enforceLocalInvariants = true)
     {
         _spec = spec;
         _tools = spec.Tools.ToDictionary(t => t.Name, StringComparer.Ordinal);
@@ -123,6 +139,8 @@ public sealed class OrgStepKernel
         _decisions = spec.Decisions.ToDictionary(d => d.Name, StringComparer.Ordinal);
         _messages = spec.Messages.ToDictionary(m => m.Name, StringComparer.Ordinal);
         _tunableOverrides = tunableOverrides;
+        _decisionsAsEffects = decisionsAsEffects;
+        _enforceLocalInvariants = enforceLocalInvariants;
     }
 
     public ActorHandler AuthorizeInboundRoute(ActorDecl actor, OrgEnvelope env)
@@ -182,8 +200,93 @@ public sealed class OrgStepKernel
         private string? _pendingTargetVar;
         private ExternFnDecl? _pendingExternCheck;
         private IReadOnlyDictionary<string, object?>? _pendingExternArgs;
+        private DecisionDecl? _pendingDecision;
         private int _outboxOpSeq;
         private StepOutcome? _terminalOutcome;
+
+        /// <summary>
+        /// Called with every `require`, `stash_until` and `if` statement and whether its condition held. Lets model
+        /// checkers record branch coverage and guard explanations without a second interpreter.
+        /// </summary>
+        public Action<ActorStmt, bool>? ConditionObserver { get; set; }
+
+        public ActorDecl Actor => _actor;
+        public ActorHandler Handler => _handler;
+        public string EntityKey => _entityKey;
+        public OrgEnvelope Envelope => _env;
+
+        /// <summary>Whether the pending effect's result is bound to a variable (a `call` without `let` discards it).</summary>
+        public bool PendingResultIsBound => _pendingTargetVar is not null;
+
+        /// <summary>
+        /// Everything a suspended turn carries into its continuation (rebase writes, locals, staged outbox, remaining
+        /// statements), for checkers that need to tell two suspended turns apart. Statement blocks are passed to
+        /// <paramref name="blockId"/> so the caller can name them stably.
+        /// </summary>
+        public void DescribeContinuation(System.Text.StringBuilder sb, Func<IReadOnlyList<ActorStmt>, int> blockId, Action<System.Text.StringBuilder, object?> formatValue)
+        {
+            sb.Append("F[");
+            foreach (var (stmts, idx) in _frames) sb.Append(blockId(stmts)).Append('@').Append(idx).Append(',');
+            sb.Append("]L[");
+            foreach (var kv in _locals.OrderBy(k => k.Key, StringComparer.Ordinal)) { sb.Append(kv.Key).Append('='); formatValue(sb, kv.Value); sb.Append(','); }
+            sb.Append("]W[");
+            foreach (var kv in _preSuspendFieldWrites.OrderBy(k => k.Key, StringComparer.Ordinal)) { sb.Append(kv.Key).Append('='); formatValue(sb, kv.Value); sb.Append(','); }
+            sb.Append("]S[");
+            foreach (var kv in _preSuspendSetAdds.OrderBy(k => k.Key, StringComparer.Ordinal)) { sb.Append(kv.Key).Append('='); formatValue(sb, kv.Value); sb.Append(','); }
+            sb.Append("]O[");
+            foreach (var o in _outbox)
+            {
+                switch (o)
+                {
+                    case EmitMessageOutbox em:
+                        sb.Append("emit:").Append(em.Target).Append(':').Append(em.MsgType).Append('(');
+                        foreach (var kv in em.Payload.OrderBy(k => k.Key, StringComparer.Ordinal)) { sb.Append(kv.Key).Append('='); formatValue(sb, kv.Value); sb.Append(','); }
+                        sb.Append(')');
+                        break;
+                    case InvokeIrreversibleToolOutbox t: sb.Append("call:").Append(t.ToolName).Append('.').Append(t.OpName); break;
+                    case RequestApprovalOutbox ra: sb.Append("approve:").Append(ra.RoleName).Append(':'); formatValue(sb, ra.BoundHash); break;
+                    default: sb.Append(o); break;
+                }
+                sb.Append(';');
+            }
+            sb.Append("]P:").Append(_pendingTargetVar);
+            if (_pendingExternArgs is not null)
+                foreach (var kv in _pendingExternArgs.OrderBy(k => k.Key, StringComparer.Ordinal)) { sb.Append(kv.Key).Append('='); formatValue(sb, kv.Value); sb.Append(','); }
+        }
+
+        /// <summary>
+        /// An independent copy of this turn at its current point, so a checker can resume it once per possible effect
+        /// result (or park it while other turns interleave) without re-running the statements before it.
+        /// </summary>
+        public TurnSession Fork() => new(this);
+
+        private TurnSession(TurnSession other)
+        {
+            _kernel = other._kernel;
+            _actor = other._actor;
+            _entityKey = other._entityKey;
+            _handler = other._handler;
+            _env = other._env;
+            _committedSnapshot = other._committedSnapshot;
+            _draft = other._draft.Clone();
+            _locals = new Dictionary<string, object?>(other._locals, StringComparer.Ordinal);
+            _preSuspendFieldWrites = new Dictionary<string, object?>(other._preSuspendFieldWrites, StringComparer.Ordinal);
+            _preSuspendSetAdds = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+            foreach (var (k, v) in other._preSuspendSetAdds) _preSuspendSetAdds[k] = new HashSet<string>(v, StringComparer.Ordinal);
+            _outbox = new List<OutboxEffect>(other._outbox);
+            _decisionTraces = new List<KernelDecisionTrace>(other._decisionTraces);
+            _frames = new Stack<(IReadOnlyList<ActorStmt> Stmts, int Index)>(other._frames.Reverse());
+            _isDuplicate = other._isDuplicate;
+            _continuationSeq = other._continuationSeq;
+            _pendingContinuationId = other._pendingContinuationId;
+            _pendingTargetVar = other._pendingTargetVar;
+            _pendingExternCheck = other._pendingExternCheck;
+            _pendingExternArgs = other._pendingExternArgs;
+            _pendingDecision = other._pendingDecision;
+            _outboxOpSeq = other._outboxOpSeq;
+            _terminalOutcome = other._terminalOutcome;
+            ConditionObserver = other.ConditionObserver;
+        }
 
         /// <summary>
         /// Rebases a suspended reentrant turn onto the latest committed actor state after re-acquiring
@@ -269,14 +372,20 @@ public sealed class OrgStepKernel
                 switch (stmt)
                 {
                     case RequireStmt req:
-                        if (!ExprEvaluator.ToBool(ExprEvaluator.Evaluate(req.Condition, evalEnv, _kernel._tunableOverrides)))
+                    {
+                        bool held = ExprEvaluator.ToBool(ExprEvaluator.Evaluate(req.Condition, evalEnv, _kernel._tunableOverrides));
+                        ConditionObserver?.Invoke(req, held);
+                        if (!held)
                             return _terminalOutcome = new GuardBlocked($"require failed in {_actor.Name}[{_entityKey}] on {_env.MsgType}");
                         break;
+                    }
 
                     case StashUntilStmt su:
-                        if (!ExprEvaluator.ToBool(ExprEvaluator.Evaluate(su.Condition, evalEnv, _kernel._tunableOverrides)))
+                    {
+                        bool ready = ExprEvaluator.ToBool(ExprEvaluator.Evaluate(su.Condition, evalEnv, _kernel._tunableOverrides));
+                        ConditionObserver?.Invoke(su, ready);
+                        if (!ready)
                         {
-                            var stashedState = _draft.Clone();
                             // Preserve original committed fields (undo any mutations before stash_until) and queue envelope
                             var cleanStash = new ActorInstanceState(
                                 _committedFieldsSnapshot(),
@@ -285,6 +394,7 @@ public sealed class OrgStepKernel
                             return _terminalOutcome = new Stashed(cleanStash, _env, $"stash_until deferred {_env.MsgType} on {_actor.Name}[{_entityKey}]");
                         }
                         break;
+                    }
 
                     case AssignStmt assign:
                         var val = ExprEvaluator.Evaluate(assign.Value, evalEnv, _kernel._tunableOverrides);
@@ -326,12 +436,17 @@ public sealed class OrgStepKernel
                         var dEnv = new Dictionary<string, object?>(StringComparer.Ordinal);
                         for (int i = 0; i < dec.Params.Count && i < ld.Args.Count; i++)
                             dEnv[dec.Params[i].Name] = SnapshotValue(ExprEvaluator.Evaluate(ld.Args[i], evalEnv, _kernel._tunableOverrides));
+                        if (_kernel._decisionsAsEffects)
+                        {
+                            var cidD = ++_continuationSeq;
+                            _pendingContinuationId = cidD;
+                            _pendingTargetVar = ld.VarName;
+                            _pendingDecision = dec;
+                            return new NeedPreCommitEffect(cidD, new EvalDecisionEffect(dec, dEnv));
+                        }
                         var dVal = ExprEvaluator.EvaluateDecision(dec, dEnv, _kernel._tunableOverrides, _kernel._decisions);
                         _locals[ld.VarName] = SnapshotValue(dVal);
-                        var summary = dVal is IEnumerable<string> set
-                            ? "{" + string.Join(",", set.OrderBy(x => x, StringComparer.Ordinal)) + "}"
-                            : dVal?.ToString() ?? "null";
-                        _decisionTraces.Add(new KernelDecisionTrace(dec.Name, summary));
+                        _decisionTraces.Add(new KernelDecisionTrace(dec.Name, SummarizeDecision(dVal)));
                         break;
 
                     case LetExternStmt le:
@@ -416,9 +531,9 @@ public sealed class OrgStepKernel
                         break;
 
                     case IfStmt ifs:
-                        var branch = ExprEvaluator.ToBool(ExprEvaluator.Evaluate(ifs.Condition, evalEnv, _kernel._tunableOverrides))
-                            ? ifs.ThenBranch
-                            : ifs.ElseBranch;
+                        bool taken = ExprEvaluator.ToBool(ExprEvaluator.Evaluate(ifs.Condition, evalEnv, _kernel._tunableOverrides));
+                        ConditionObserver?.Invoke(ifs, taken);
+                        var branch = taken ? ifs.ThenBranch : ifs.ElseBranch;
                         if (branch.Count > 0)
                             _frames.Push((branch, 0));
                         break;
@@ -432,7 +547,7 @@ public sealed class OrgStepKernel
             }
 
             // Pre-commit local invariant check on candidate NewState before committing state or flushing Outbox!
-            var violated = _kernel.CheckLocalInvariants(_actor, _draft);
+            var violated = _kernel._enforceLocalInvariants ? _kernel.CheckLocalInvariants(_actor, _draft) : null;
             if (violated is not null)
                 return _terminalOutcome = new ContractViolation("INVARIANT_VIOLATION",
                     $"Live local invariant '{violated}' violated on {_actor.Name}[{_entityKey}] (envelope={_env.EnvelopeId}); turn rolled back.");
@@ -465,15 +580,22 @@ public sealed class OrgStepKernel
             }
 
             if (_pendingTargetVar is not null)
-                _locals[_pendingTargetVar] = effectResult;
+                _locals[_pendingTargetVar] = _pendingDecision is not null ? SnapshotValue(effectResult) : effectResult;
+            if (_pendingDecision is not null)
+                _decisionTraces.Add(new KernelDecisionTrace(_pendingDecision.Name, SummarizeDecision(effectResult)));
 
             _pendingContinuationId = null;
             _pendingTargetVar = null;
             _pendingExternCheck = null;
             _pendingExternArgs = null;
+            _pendingDecision = null;
 
             return Advance();
         }
+
+        private static string SummarizeDecision(object? value) => value is IEnumerable<string> set
+            ? "{" + string.Join(",", set.OrderBy(x => x, StringComparer.Ordinal)) + "}"
+            : value?.ToString() ?? "null";
 
         private Dictionary<string, object?> BuildEvalEnv()
         {

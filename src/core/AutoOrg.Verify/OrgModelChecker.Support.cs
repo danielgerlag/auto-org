@@ -1,0 +1,556 @@
+using System.Text;
+using AutoOrg.Core;
+
+namespace AutoOrg.Verify;
+
+public static partial class OrgModelChecker
+{
+    /// <summary>The runtime's `ApprovalGranted` payload (see ActorStateCodec.Materialize): routed back to the requesting instance.</summary>
+    private static Dictionary<string, object?> BuildApprovalPayload(PendingApproval pending, ActorDecl? actor) =>
+        new(StringComparer.Ordinal)
+        {
+            [actor?.KeyBy?.Name ?? "task_id"] = pending.Key,
+            ["role"] = pending.RoleName,
+            ["payload_hash"] = pending.BoundHash
+        };
+
+
+    /// <summary>Distinct outputs of a decision across its tunable envelope, each with a tunable assignment producing it.</summary>
+    private static List<(object? Value, Dictionary<string, double>? Tunables)> EvaluateDecisionAcrossTunableEnvelope(
+        DecisionDecl dec,
+        IReadOnlyDictionary<string, object?> dEnv,
+        Dictionary<string, DecisionDecl> allDecisions,
+        CoverageTracker? cov = null)
+    {
+        var tunableExprs = dec.Utility is not null
+            ? dec.Utility.HardConstraints.Concat(dec.Utility.Terms.Select(t => t.ValueExpr))
+            : dec.Rows.SelectMany(r => new[] { r.Condition, r.Result });
+        var tunables = tunableExprs.SelectMany(ExprEvaluator.TunablesInEvaluationOrder).ToList();
+
+        if (tunables.Count == 0)
+        {
+            cov?.DecisionEvaluated(dec, dEnv, null);
+            return [(ExprEvaluator.EvaluateDecision(dec, dEnv, allDecisions: allDecisions), null)];
+        }
+
+        var maps = new List<Dictionary<string, double>> { new(StringComparer.Ordinal) };
+        for (int i = 0; i < tunables.Count; i++)
+        {
+            var t = tunables[i];
+            var candidates = new[] { t.MinVal, t.DefaultVal, t.MaxVal }.Distinct().ToList();
+            var next = new List<Dictionary<string, double>>();
+            foreach (var m in maps)
+            {
+                foreach (var c in candidates)
+                    next.Add(new Dictionary<string, double>(m, StringComparer.Ordinal) { [$"{dec.Name}#{i}"] = c });
+            }
+            maps = next;
+        }
+
+        var distinct = new List<(object? Value, Dictionary<string, double>? Tunables)>();
+        foreach (var tunMap in maps)
+        {
+            cov?.DecisionEvaluated(dec, dEnv, tunMap);
+            var res = ExprEvaluator.EvaluateDecision(dec, dEnv, tunableOverrides: tunMap, allDecisions: allDecisions);
+            if (!distinct.Any(prev => ExprEvaluator.ValuesEqual(prev.Value, res)))
+                distinct.Add((res, tunMap));
+        }
+        return distinct;
+    }
+
+    /// <summary>
+    /// Probability thresholds compared (syntactically, by member name) against `.{memberName}` anywhere in decision rows or
+    /// actor handlers. Dataflow-tracked thresholds (through locals, decision params and state fields) are added by
+    /// <see cref="ValueDomains.JudgeProbabilitySamples"/>.
+    /// </summary>
+    internal static SortedSet<double> CollectProbabilityCuts(string memberName, OrgSpec spec)
+    {
+        var cuts = new SortedSet<double>();
+        void ScanExpr(Expr e)
+        {
+            switch (e)
+            {
+                case BinaryExpr b:
+                    if (MentionsMember(b.Left, memberName) || MentionsMember(b.Right, memberName))
+                    {
+                        AddThreshold(b.Left);
+                        AddThreshold(b.Right);
+                    }
+                    ScanExpr(b.Left);
+                    ScanExpr(b.Right);
+                    break;
+                case UnaryExpr u: ScanExpr(u.Operand); break;
+                case CallExpr c: foreach (var a in c.Args) ScanExpr(a); break;
+                case MemberExpr m: ScanExpr(m.Target); break;
+            }
+        }
+        void ScanStmts(IReadOnlyList<ActorStmt> stmts)
+        {
+            foreach (var s in stmts)
+            {
+                switch (s)
+                {
+                    case RequireStmt req: ScanExpr(req.Condition); break;
+                    case StashUntilStmt su: ScanExpr(su.Condition); break;
+                    case AssignStmt a: ScanExpr(a.Value); break;
+                    case EmitStmt em: foreach (var arg in em.Args) ScanExpr(arg); break;
+                    case IfStmt ifs:
+                        ScanExpr(ifs.Condition);
+                        ScanStmts(ifs.ThenBranch);
+                        ScanStmts(ifs.ElseBranch);
+                        break;
+                }
+            }
+        }
+        void AddThreshold(Expr e)
+        {
+            if (e is LiteralExpr { Value: double d } && d is >= 0.0 and <= 1.0) cuts.Add(d);
+            else if (e is TunableExpr t) { cuts.Add(Math.Clamp(t.MinVal, 0, 1)); cuts.Add(Math.Clamp(t.DefaultVal, 0, 1)); cuts.Add(Math.Clamp(t.MaxVal, 0, 1)); }
+        }
+        static bool MentionsMember(Expr e, string name) => e switch
+        {
+            MemberExpr m => m.Member == name || MentionsMember(m.Target, name),
+            _ => false
+        };
+        foreach (var dec in spec.Decisions)
+            foreach (var r in dec.Rows)
+                ScanExpr(r.Condition);
+        foreach (var act in spec.Actors)
+            foreach (var h in act.Handlers)
+                ScanStmts(h.Body);
+        return cuts;
+    }
+
+    /// <summary>
+    /// Finite equivalence cells of a judge's output. Every runtime judge driver reports `status = "Uncertain"` (with
+    /// fallback values) when a provider call fails or a question cannot be answered, so each value cell is explored
+    /// with both `status = "Ok"` and `status = "Uncertain"`.
+    /// </summary>
+    internal static List<Dictionary<string, object?>> EnumerateJudgeEquivalenceCells(JudgeDecl judge, OrgSpec spec, VerifyDecl verify)
+    {
+        var domains = ValueDomains.For(spec, verify);
+        var dims = new List<(string Name, List<object?> Values)>();
+        foreach (var q in judge.Questions)
+        {
+            switch (q)
+            {
+                case NoulQuestion nq:
+                    dims.Add((nq.Name, domains.JudgeProbabilitySamples(judge.Name, nq.Name, nq.Name).Cast<object?>().ToList()));
+                    break;
+                case ChoiceQuestion cq:
+                    var confSamples = domains.JudgeProbabilitySamples(judge.Name, $"{cq.Name}.confidence", "confidence");
+                    var choiceCells = new List<object?>();
+                    foreach (var opt in cq.Options.Keys)
+                    {
+                        foreach (var conf in confSamples)
+                            choiceCells.Add(new Dictionary<string, object?>(StringComparer.Ordinal) { ["value"] = opt, ["confidence"] = conf });
+                    }
+                    dims.Add((cq.Name, choiceCells));
+                    break;
+                case ScoreQuestion sq:
+                    var scoreVals = Enumerable.Range(0, Math.Max(1, sq.Levels.Count)).Select(i => (object?)(double)i).ToList();
+                    dims.Add((sq.Name, scoreVals));
+                    break;
+            }
+        }
+
+        var cells = JudgeStatusesFor(spec, verify).Select(s => new Dictionary<string, object?>(StringComparer.Ordinal) { ["status"] = s }).ToList();
+        foreach (var (name, vals) in dims)
+        {
+            var next = new List<Dictionary<string, object?>>();
+            foreach (var c in cells)
+            {
+                foreach (var v in vals)
+                {
+                    var copy = new Dictionary<string, object?>(c, StringComparer.Ordinal) { [name] = v };
+                    next.Add(copy);
+                }
+            }
+            cells = next;
+        }
+        return cells;
+    }
+
+    /// <summary>Every `status` a runtime judge driver can return.</summary>
+    internal static readonly IReadOnlyList<string> JudgeStatuses = ["Ok", "Uncertain"];
+
+    /// <summary>Judge statuses worth exploring: `Uncertain` cells only differ from `Ok` cells if something reads `.status`.</summary>
+    internal static IReadOnlyList<string> JudgeStatusesFor(OrgSpec spec, VerifyDecl verify) =>
+        ValueDomains.For(spec, verify).JudgeStatusObserved ? JudgeStatuses : ["Ok"];
+
+    private static IReadOnlyList<object> ToolReturnOutcomes(OrgSpec spec, ValueDomains domains, string toolName, string opName)
+    {
+        var retType = spec.Tools.FirstOrDefault(t => t.Name == toolName)?.OpDecls.FirstOrDefault(o => o.Name == opName)?.ReturnType ?? "Str";
+        return domains.ToolReturnDomain(toolName, opName, retType);
+    }
+
+    /// <summary>Upper bound of what one agent activation can spend on priced tool calls before its final emit.</summary>
+    internal static double AgentMaxToolSpendUsd(AgentDecl agent, OrgSpec spec)
+    {
+        var maxCall = agent.Tools
+            .Select(tb => spec.Tools.FirstOrDefault(t => t.Name == tb.ToolName)?.CostUsd ?? 0.0)
+            .DefaultIfEmpty(0.0)
+            .Max();
+        return Math.Round(maxCall * Math.Max(0, agent.MaxTurns - 1), 6);
+    }
+
+    private static string? CheckAssertions(WorldState state, IReadOnlyList<NamedAssertion> assertions)
+    {
+        foreach (var a in assertions)
+        {
+            if (a.TargetCollection == "__global__")
+            {
+                var gEnv = new Dictionary<string, object?>(StringComparer.Ordinal)
+                {
+                    ["correlation_cost"] = state.CorrelationCostUsd,
+                    ["correlation_tokens"] = state.CorrelationTokens,
+                    ["agent_steps"] = state.AgentStepCount
+                };
+                if (!ExprEvaluator.ToBool(ExprEvaluator.Evaluate(a.Predicate, gEnv)))
+                    return a.Name;
+                continue;
+            }
+            if (!state.ActorStates.TryGetValue(a.TargetCollection, out var instances)) continue;
+            foreach (var (key, fields) in instances)
+            {
+                var instanceView = new Dictionary<string, object?>(fields, StringComparer.Ordinal);
+                if (!instanceView.ContainsKey("escalated"))
+                    instanceView["escalated"] = state.IsEscalated(key);
+                var env = new Dictionary<string, object?>(StringComparer.Ordinal) { [a.QuantifierVar] = instanceView };
+                if (!ExprEvaluator.ToBool(ExprEvaluator.Evaluate(a.Predicate, env)))
+                    return a.Name;
+            }
+        }
+        return null;
+    }
+
+    private static WorldState BuildInitialState(OrgSpec spec, VerifyDecl verify, Dictionary<string, MsgDecl> msgs)
+    {
+        var ws = new WorldState();
+        foreach (var actor in spec.Actors)
+        {
+            ws.ActorStates[actor.Name] = new Dictionary<string, Dictionary<string, object?>>(StringComparer.Ordinal);
+            if (actor.KeyBy is null)
+            {
+                EnsureActorInstance(ws, actor, OrgStepKernel.SingletonKey);
+            }
+            else
+            {
+                foreach (var k in ResolveBoundedActorKeys(actor, verify, msgs))
+                    EnsureActorInstance(ws, actor, k);
+            }
+        }
+        return ws;
+    }
+
+    private static IReadOnlyList<string> ResolveBoundedActorKeys(ActorDecl actor, VerifyDecl verify, Dictionary<string, MsgDecl> msgs)
+    {
+        if (actor.KeyBy is null) return [OrgStepKernel.SingletonKey];
+        if (verify.Bounds.TryGetValue(actor.KeyBy.Name, out var byField) && byField.Count > 0)
+            return byField.Select(v => v.ToString()!).Distinct(StringComparer.Ordinal).ToList();
+        if (verify.Bounds.TryGetValue("Id", out var byId) && byId.Count > 0)
+            return byId.Select(v => v.ToString()!).Distinct(StringComparer.Ordinal).ToList();
+        // Check if any world_emit targeting this actor has an explicit bound on its key-like field
+        var inferred = new List<string>();
+        foreach (var ext in verify.ExternalEmits.Where(e => e.TargetActor == actor.Name))
+        {
+            if (!msgs.TryGetValue(ext.MsgType, out var md)) continue;
+            var kf = md.Fields.FirstOrDefault(f => f.Name == actor.KeyBy.Name) ?? md.Fields.FirstOrDefault(f => f.TypeName == "Id");
+            if (kf is not null && verify.Bounds.TryGetValue(kf.Name, out var kvals))
+                inferred.AddRange(kvals.Select(v => v.ToString()!));
+        }
+        if (inferred.Count > 0) return inferred.Distinct(StringComparer.Ordinal).ToList();
+        return ["K1"];
+    }
+
+    private static void EnsureActorInstance(WorldState ws, ActorDecl actor, string key)
+    {
+        if (!ws.ActorStates.TryGetValue(actor.Name, out var byKey))
+        {
+            byKey = new Dictionary<string, Dictionary<string, object?>>(StringComparer.Ordinal);
+            ws.ActorStates[actor.Name] = byKey;
+        }
+        if (!byKey.ContainsKey(key))
+        {
+            var emptyEnv = new Dictionary<string, object?>(StringComparer.Ordinal);
+            var fields = new Dictionary<string, object?>(StringComparer.Ordinal);
+            foreach (var sf in actor.StateFields)
+                fields[sf.Name] = ExprEvaluator.Evaluate(sf.DefaultValue, emptyEnv);
+            byKey[key] = fields;
+        }
+    }
+
+    private static List<Dictionary<string, object?>> EnumerateMessagePayloads(
+        MsgDecl msg,
+        ValueDomains domains,
+        Dictionary<string, object?>? pinKeyFrom = null)
+    {
+        var list = new List<Dictionary<string, object?>> { new(StringComparer.Ordinal) };
+        foreach (var f in msg.Fields)
+        {
+            IReadOnlyList<object> domain;
+            if (pinKeyFrom is not null && f.TypeName == "Id" && pinKeyFrom.TryGetValue(f.Name, out var pinned) && pinned is not null && pinned is not "")
+                domain = [pinned];
+            else
+                domain = domains.MessageFieldDomain(msg, f);
+
+            var next = new List<Dictionary<string, object?>>();
+            foreach (var partial in list)
+            {
+                foreach (var v in domain)
+                {
+                    var copy = new Dictionary<string, object?>(partial, StringComparer.Ordinal) { [f.Name] = v };
+                    next.Add(copy);
+                }
+            }
+            list = next;
+        }
+        return list;
+    }
+
+    /// <summary>Correlation key a world input addresses: the target actor's key, else the payload's `Id` fields.</summary>
+    internal static string WorldInputKey(ExternalEmitSpec ext, MsgDecl mdecl, IReadOnlyDictionary<string, object?> payload, Dictionary<string, ActorDecl> actors)
+    {
+        if (actors.TryGetValue(ext.TargetActor, out var actor))
+            return OrgStepKernel.ResolveEntityKey(actor, payload);
+        var ids = mdecl.Fields.Where(f => f.TypeName == "Id").Select(f => payload.GetValueOrDefault(f.Name)?.ToString() ?? "").ToList();
+        return ids.Count > 0 ? string.Join(",", ids) : "global";
+    }
+
+    private static string FormatPayload(Dictionary<string, object?> p) =>
+        string.Join(", ", p.Select(kv => kv.Value is IReadOnlyDictionary<string, object?> sub
+            ? $"{kv.Key}={sub.GetValueOrDefault("value")}(c={sub.GetValueOrDefault("confidence")})"
+            : $"{kv.Key}={kv.Value}"));
+
+    [ThreadStatic] private static CoverageTracker? s_cov;
+
+    /// <summary>
+    /// Records which handlers, `if` branches and decision rows the exploration exercised, and which invariant implication
+    /// antecedents ever held, so a PASS that only holds vacuously is reported instead of silently accepted.
+    /// </summary>
+    private sealed class CoverageTracker
+    {
+        private readonly OrgSpec _spec;
+        private readonly VerifyDecl _verify;
+        private readonly HashSet<ActorHandler> _invoked = new(ReferenceEqualityComparer.Instance);
+        private readonly HashSet<ActorHandler> _completed = new(ReferenceEqualityComparer.Instance);
+        private readonly HashSet<IfStmt> _thenTaken = new(ReferenceEqualityComparer.Instance);
+        private readonly HashSet<IfStmt> _elseTaken = new(ReferenceEqualityComparer.Instance);
+        private readonly HashSet<string> _evaluatedDecisions = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, HashSet<int>> _rowsHit = new(StringComparer.Ordinal);
+        private readonly List<(NamedAssertion Assertion, Expr Antecedent)> _antecedents = [];
+        private readonly HashSet<int> _antecedentHeld = [];
+        private readonly List<string> _limits = [];
+
+        public IReadOnlyList<string> Limits => _limits;
+
+        public CoverageTracker(OrgSpec spec, VerifyDecl verify)
+        {
+            _spec = spec;
+            _verify = verify;
+            foreach (var inv in verify.Invariants)
+                foreach (var ante in Antecedents(inv.Predicate))
+                    _antecedents.Add((inv, ante));
+        }
+
+        private static IEnumerable<Expr> Antecedents(Expr e) => e switch
+        {
+            BinaryExpr { Op: "implies" } b => [b.Left],
+            BinaryExpr { Op: "&&" } b => Antecedents(b.Left).Concat(Antecedents(b.Right)),
+            _ => []
+        };
+
+        public void HandlerInvoked(ActorHandler h) => _invoked.Add(h);
+
+        public void LimitReached(string note)
+        {
+            if (!_limits.Contains(note)) _limits.Add(note);
+        }
+
+        public void HandlerOutcome(ActorHandler h, TurnOutcome outcome)
+        {
+            if (outcome == TurnOutcome.Committed)
+                _completed.Add(h);
+        }
+
+        public void Branch(IfStmt ifs, bool taken)
+        {
+            if (taken) _thenTaken.Add(ifs);
+            else _elseTaken.Add(ifs);
+        }
+
+        public void DecisionEvaluated(DecisionDecl dec, IReadOnlyDictionary<string, object?> env, Dictionary<string, double>? tunables)
+        {
+            _evaluatedDecisions.Add(dec.Name);
+            if (dec.HitPolicy is "utility" or "protocol" || dec.Rows.Count == 0) return;
+            if (!_rowsHit.TryGetValue(dec.Name, out var hit)) _rowsHit[dec.Name] = hit = [];
+            int ti = 0;
+            Func<int> next = () => ti++;
+            try
+            {
+                // Same tunable numbering as ExprEvaluator.EvaluateDecision (condition first, then result).
+                for (int i = 0; i < dec.Rows.Count; i++)
+                {
+                    bool matched = ExprEvaluator.ToBool(ExprEvaluator.Evaluate(dec.Rows[i].Condition, env, tunables, dec.Name, next));
+                    ExprEvaluator.SkipTunables(dec.Rows[i].Result, next);
+                    if (!matched) continue;
+                    hit.Add(i);
+                    if (dec.HitPolicy == "first") break;
+                }
+            }
+            catch (InvalidOperationException)
+            {
+                // The checker surfaces evaluation errors itself; coverage just stops recording this evaluation.
+            }
+        }
+
+        public void ObserveState(WorldState state)
+        {
+            for (int i = 0; i < _antecedents.Count; i++)
+            {
+                if (_antecedentHeld.Contains(i)) continue;
+                var (a, ante) = _antecedents[i];
+                try
+                {
+                    foreach (var env in AssertionEnvs(state, a))
+                    {
+                        if (ExprEvaluator.ToBool(ExprEvaluator.Evaluate(ante, env)))
+                        {
+                            _antecedentHeld.Add(i);
+                            break;
+                        }
+                    }
+                }
+                catch (InvalidOperationException)
+                {
+                }
+            }
+        }
+
+        private static IEnumerable<Dictionary<string, object?>> AssertionEnvs(WorldState state, NamedAssertion a)
+        {
+            if (a.TargetCollection == "__global__")
+            {
+                yield return new Dictionary<string, object?>(StringComparer.Ordinal)
+                {
+                    ["correlation_cost"] = state.CorrelationCostUsd,
+                    ["correlation_tokens"] = state.CorrelationTokens,
+                    ["agent_steps"] = state.AgentStepCount
+                };
+                yield break;
+            }
+            if (!state.ActorStates.TryGetValue(a.TargetCollection, out var instances)) yield break;
+            foreach (var (key, fields) in instances)
+            {
+                var view = new Dictionary<string, object?>(fields, StringComparer.Ordinal);
+                if (!view.ContainsKey("escalated"))
+                    view["escalated"] = state.IsEscalated(key);
+                yield return new Dictionary<string, object?>(StringComparer.Ordinal) { [a.QuantifierVar] = view };
+            }
+        }
+
+        public VerificationCoverage Build()
+        {
+            var findings = new List<string>();
+            int handlersTotal = 0, branchesTotal = 0, branchesTaken = 0, rowsTotal = 0, rowsHit = 0;
+            var decidedBy = new SortedSet<string>(StringComparer.Ordinal);
+
+            foreach (var actor in _spec.Actors)
+            {
+                foreach (var h in actor.Handlers)
+                {
+                    handlersTotal++;
+                    var label = Label(actor, h);
+                    bool invoked = _invoked.Contains(h);
+                    if (!invoked)
+                        findings.Add($"Coverage: handler never exercised: {label}");
+                    else if (!_completed.Contains(h))
+                        findings.Add($"Coverage: handler never completed (every activation was guard-blocked or stashed): {label}");
+
+                    foreach (var ifs in IfStmts(h.Body, decidedBy))
+                    {
+                        branchesTotal += 2;
+                        bool thenTaken = _thenTaken.Contains(ifs);
+                        bool elseTaken = _elseTaken.Contains(ifs);
+                        branchesTaken += (thenTaken ? 1 : 0) + (elseTaken ? 1 : 0);
+                        if (!invoked) continue;
+                        if (!thenTaken)
+                            findings.Add($"Coverage: branch never taken: `if {ExprText(ifs.Condition)}` was never true in {label}");
+                        if (!elseTaken)
+                            findings.Add($"Coverage: branch never taken: `if {ExprText(ifs.Condition)}` was never false in {label}");
+                    }
+                }
+            }
+
+            foreach (var decName in decidedBy)
+            {
+                var dec = _spec.Decisions.FirstOrDefault(d => d.Name == decName);
+                if (dec is null || dec.HitPolicy is "utility" or "protocol") continue;
+                rowsTotal += dec.Rows.Count;
+                var hit = _rowsHit.GetValueOrDefault(decName) ?? [];
+                rowsHit += hit.Count;
+                if (!_evaluatedDecisions.Contains(decName)) continue;
+                for (int i = 0; i < dec.Rows.Count; i++)
+                {
+                    if (hit.Contains(i)) continue;
+                    findings.Add($"Coverage: decision row never selected: {decName} row {i + 1} (`when {ExprText(dec.Rows[i].Condition)} => {ExprText(dec.Rows[i].Result)}`)");
+                }
+            }
+
+            var vacuous = new List<string>();
+            for (int i = 0; i < _antecedents.Count; i++)
+            {
+                if (_antecedentHeld.Contains(i)) continue;
+                var (a, ante) = _antecedents[i];
+                vacuous.Add($"{a.Name} (vacuous: antecedent `{ExprText(ante)}` never held in any reachable state)");
+            }
+            findings.AddRange(vacuous.Select(v => $"Vacuity: invariant {v}"));
+
+            return new VerificationCoverage(
+                handlersTotal, _completed.Count, branchesTotal, branchesTaken, rowsTotal, rowsHit, findings, vacuous);
+        }
+
+        internal static string Label(ActorDecl actor, ActorHandler h) => h.HandlerKind switch
+        {
+            "timer" or "reminder" => $"{actor.Name}.on {h.HandlerKind} {h.MsgType}",
+            _ => $"{actor.Name}.on {h.MsgType} from {string.Join("|", h.AllowedSources)}"
+        };
+
+        private static IEnumerable<IfStmt> IfStmts(IReadOnlyList<ActorStmt> stmts, SortedSet<string> decidedBy)
+        {
+            foreach (var s in stmts)
+            {
+                if (s is LetDecideStmt ld) decidedBy.Add(ld.DecisionName);
+                if (s is not IfStmt ifs) continue;
+                yield return ifs;
+                foreach (var inner in IfStmts(ifs.ThenBranch, decidedBy)) yield return inner;
+                foreach (var inner in IfStmts(ifs.ElseBranch, decidedBy)) yield return inner;
+            }
+        }
+    }
+
+    internal static string ExprText(Expr e)
+    {
+        static string Wrap(Expr x) => x is BinaryExpr ? $"({ExprText(x)})" : ExprText(x);
+        static string Lit(object? v) => v switch
+        {
+            null => "null",
+            string s => $"\"{s}\"",
+            bool b => b ? "true" : "false",
+            IFormattable f => f.ToString(null, System.Globalization.CultureInfo.InvariantCulture),
+            _ => v.ToString() ?? ""
+        };
+        return e switch
+        {
+            LiteralExpr l => Lit(l.Value),
+            TunableExpr t => $"tunable({Lit(t.DefaultVal)}, {Lit(t.MinVal)}..{Lit(t.MaxVal)})",
+            IdentExpr i => i.Name,
+            MemberExpr m => $"{Wrap(m.Target)}.{m.Member}",
+            SetLiteralExpr s => "{" + string.Join(", ", s.Elements.Select(ExprText)) + "}",
+            UnaryExpr u => $"{u.Op}{Wrap(u.Operand)}",
+            BinaryExpr b => $"{Wrap(b.Left)} {b.Op} {Wrap(b.Right)}",
+            CallExpr c => $"{c.FuncName}({string.Join(", ", c.Args.Select(ExprText))})",
+            _ => e.ToString() ?? ""
+        };
+    }
+}

@@ -1,0 +1,417 @@
+using System.Text;
+using AutoOrg.Core;
+
+namespace AutoOrg.Verify;
+
+public static partial class OrgModelChecker
+{
+    /// <summary>
+    /// Explored state graph. States are numbered in BFS order; each keeps a parent pointer and the step that first reached
+    /// it instead of a copy of the whole trace. Edges, enabled fairness classes and temporal truth values are only kept
+    /// when the verify block has `temporal` properties.
+    /// </summary>
+    private sealed class StateGraph(bool keepEdges)
+    {
+        public readonly record struct Edge(int To, int Class);
+
+        public List<int> Parent { get; } = [];
+        public List<VerificationStep?> Step { get; } = [];
+        public List<Fp128> Fp { get; } = [];
+        public Dictionary<Fp128, int> Index { get; } = [];
+        public bool KeepEdges { get; } = keepEdges;
+        public List<List<Edge>> Edges { get; } = [];
+        public List<ulong[]> Enabled { get; } = [];
+        public List<ulong> Holds { get; } = [];
+
+        public int Count => Parent.Count;
+
+        public int Add(Fp128 fp, int parent, VerificationStep? step, int classWords)
+        {
+            int id = Parent.Count;
+            Parent.Add(parent);
+            Step.Add(step);
+            Fp.Add(fp);
+            Index[fp] = id;
+            if (KeepEdges)
+            {
+                Edges.Add([]);
+                Enabled.Add(new ulong[classWords]);
+                Holds.Add(0);
+            }
+            return id;
+        }
+
+        public List<VerificationStep> TraceTo(int id)
+        {
+            var steps = new List<VerificationStep>();
+            for (int i = id; i > 0; i = Parent[i])
+                steps.Add(Step[i]!);
+            steps.Reverse();
+            return steps;
+        }
+    }
+
+    private static VerificationReport VerifyCore(OrgSpec spec, VerifyDecl verify, int maxStates)
+    {
+        maxStates = IntBound(verify, "MaxStates", maxStates);
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var ctx = BuildContext(spec, verify);
+        ctx.Cov = s_cov;
+        var reductions = PlanReductions(ctx);
+        var initial = BuildInitialState(spec, verify, ctx.Msgs);
+
+        if (verify.Temporals.Count > 64)
+            throw new NotSupportedException("At most 64 `temporal` properties per verify block are supported.");
+        int classWords = (ctx.Fairness.Names.Count + 63) / 64 + 1;
+        var graph = new StateGraph(verify.Temporals.Count > 0);
+        var sb = new StringBuilder(1024);
+        graph.Add(Fingerprint(ctx, reductions, initial, sb), -1, null, classWords);
+        var queue = new Queue<(WorldState State, int Id)>();
+        queue.Enqueue((initial, 0));
+
+        int transitions = 0;
+        double maxCost = 0.0;
+        int maxTokens = 0, maxSteps = 0;
+
+        VerificationReport Report(bool passed, string? property, string? kind, IReadOnlyList<VerificationStep>? trace, int? loopStart = null, IReadOnlyList<string>? extraWarnings = null)
+        {
+            sw.Stop();
+            return new VerificationReport(verify.Name, passed, graph.Count, transitions, sw.ElapsedMilliseconds, property, kind, trace,
+                maxCost, maxTokens, maxSteps, Warnings: extraWarnings, LoopStartIndex: loopStart, Reductions: reductions.Applied);
+        }
+
+        while (queue.Count > 0 && graph.Count < maxStates)
+        {
+            var (curr, ci) = queue.Dequeue();
+            if (curr.CorrelationCostUsd > maxCost) maxCost = curr.CorrelationCostUsd;
+            if (curr.CorrelationTokens > maxTokens) maxTokens = curr.CorrelationTokens;
+            if (curr.AgentStepCount > maxSteps) maxSteps = curr.AgentStepCount;
+
+            var violated = CheckAssertions(curr, verify.Invariants);
+            if (violated is not null)
+                return Report(false, violated, "SafetyInvariant", graph.TraceTo(ci));
+            ctx.Cov?.ObserveState(curr);
+            if (graph.KeepEdges)
+            {
+                ulong holds = 0;
+                for (int t = 0; t < verify.Temporals.Count; t++)
+                    if (CheckAssertions(curr, [verify.Temporals[t]]) is null) holds |= 1UL << t;
+                graph.Holds[ci] = holds;
+            }
+
+            var successors = Expand(ctx, curr);
+            foreach (var s in successors)
+            {
+                if (s.Failure is null) continue;
+                transitions++;
+                var trace = graph.TraceTo(ci);
+                trace.Add(MakeStep(s));
+                return Report(false, s.Failure, s.FailureKind, trace);
+            }
+
+            var chosen = reductions.Por is { } por ? por.Select(ctx, reductions, curr, successors, graph, sb) : null;
+            foreach (var s in successors)
+            {
+                if (chosen is not null && !chosen.Contains(s)) continue;
+                transitions++;
+                var fp = Fingerprint(ctx, reductions, s.Next, sb);
+                if (!graph.Index.TryGetValue(fp, out var ni))
+                {
+                    ni = graph.Add(fp, ci, MakeStep(s), classWords);
+                    queue.Enqueue((s.Next, ni));
+                }
+                if (graph.KeepEdges)
+                {
+                    graph.Edges[ci].Add(new StateGraph.Edge(ni, s.FairClass));
+                    if (s.FairClass >= 0) graph.Enabled[ci][s.FairClass / 64] |= 1UL << (s.FairClass % 64);
+                }
+            }
+        }
+
+        // Fail closed if the state-space budget ran out before the queue drained.
+        if (queue.Count > 0)
+            return Report(false, $"StateLimitExceeded (maxStates={maxStates}, remaining={queue.Count})", "StateLimitExceeded", null);
+
+        if (graph.KeepEdges)
+        {
+            for (int t = 0; t < verify.Temporals.Count; t++)
+            {
+                var witness = FindLivenessWitness(ctx, reductions, graph, initial, t);
+                if (witness is not null)
+                    return Report(false, verify.Temporals[t].Name, "TemporalLiveness", witness.Trace, witness.LoopStart, witness.Notes);
+            }
+        }
+
+        return Report(true, null, null, null);
+    }
+
+    private static VerificationStep MakeStep(Successor s) =>
+        new(s.Principal, s.Action, s.Next.Summarize()) { Event = s.Event };
+
+    private static Fp128 Fingerprint(CheckerContext ctx, ReductionPlan plan, WorldState state, StringBuilder sb)
+    {
+        sb.Clear();
+        state.Render(sb, null, ctx.BlockId);
+        var best = Fp128.Of(sb);
+        if (plan.Renamings is { } renamings)
+        {
+            foreach (var map in renamings)
+            {
+                sb.Clear();
+                state.Render(sb, map, ctx.BlockId);
+                var fp = Fp128.Of(sb);
+                if (fp.CompareTo(best) < 0) best = fp;
+            }
+        }
+        return best;
+    }
+
+    private sealed record LivenessWitness(List<VerificationStep> Trace, int? LoopStart, List<string> Notes);
+
+    /// <summary>
+    /// `eventually P` fails iff some path keeps P false forever under weak fairness: either it reaches a state where no
+    /// fairly scheduled step is enabled (it may stop there; world inputs and lost timers are never forced), or it enters a
+    /// cycle of P-false states in which every fairness class enabled throughout the cycle is also taken on it.
+    /// </summary>
+    private static LivenessWitness? FindLivenessWitness(CheckerContext ctx, ReductionPlan plan, StateGraph g, WorldState initial, int t)
+    {
+        bool Bad(int i) => (g.Holds[i] & (1UL << t)) == 0;
+        if (!Bad(0)) return null;
+
+        // P-false states reachable from the initial state through P-false states, with BFS parents for the prefix.
+        var parent = new Dictionary<int, (int From, int Class)> { [0] = (-1, -1) };
+        var order = new List<int> { 0 };
+        for (int qi = 0; qi < order.Count; qi++)
+        {
+            int u = order[qi];
+            foreach (var e in g.Edges[u])
+            {
+                if (!Bad(e.To) || parent.ContainsKey(e.To)) continue;
+                parent[e.To] = (u, e.Class);
+                order.Add(e.To);
+            }
+        }
+
+        List<(int From, int To, int Class)> PrefixTo(int target)
+        {
+            var path = new List<(int, int, int)>();
+            for (int v = target; v != 0; v = parent[v].From)
+                path.Add((parent[v].From, v, parent[v].Class));
+            path.Reverse();
+            return path;
+        }
+
+        // Witness (a): the path may stop in a state with no fairly scheduled step enabled.
+        foreach (var u in order)
+        {
+            if (g.Enabled[u].Any(w => w != 0)) continue;
+            var trace = ReplayPath(ctx, plan, g, initial, PrefixTo(u));
+            var note = g.Edges[u].Count == 0
+                ? $"Liveness: the trace ends in a terminal state where `{ctx.Verify.Temporals[t].Name}` never holds."
+                : $"Liveness: the trace may stop in its last state, where `{ctx.Verify.Temporals[t].Name}` never holds: only steps without fairness are enabled there (world inputs, lost timers, unhandled messages).";
+            return new LivenessWitness(trace, null, [note]);
+        }
+
+        // Witness (b): a fair cycle of P-false states.
+        var badSet = new HashSet<int>(order);
+        foreach (var scc in StronglyConnectedComponents(order, u => g.Edges[u].Where(e => badSet.Contains(e.To)).Select(e => e.To)))
+        {
+            var members = new HashSet<int>(scc);
+            bool nontrivial = scc.Count > 1 || g.Edges[scc[0]].Any(e => e.To == scc[0]);
+            if (!nontrivial) continue;
+            var loop = FairLoop(g, members, scc.OrderBy(n => order.IndexOf(n)).First());
+            if (loop is null) continue;
+            var prefix = PrefixTo(loop[0].From);
+            var trace = ReplayPath(ctx, plan, g, initial, [.. prefix, .. loop]);
+            var notes = new List<string>
+            {
+                $"Liveness: steps {prefix.Count + 1}-{trace.Count} repeat forever and `{ctx.Verify.Temporals[t].Name}` never holds (weak fairness per handler, agent and role is respected by the loop)."
+            };
+            if (plan.Renamings is not null)
+                notes.Add("Liveness: with symmetry reduction the loop returns to its first state up to a renaming of interchangeable `Id` values.");
+            return new LivenessWitness(trace, prefix.Count, notes);
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// A closed walk from <paramref name="entry"/> inside the SCC that is weakly fair: for every class enabled somewhere in
+    /// the SCC it either takes a step of that class or visits a state where it is disabled. Null if no such walk exists
+    /// (some class is enabled in every state of the SCC but never taken inside it).
+    /// </summary>
+    private static List<(int From, int To, int Class)>? FairLoop(StateGraph g, HashSet<int> members, int entry)
+    {
+        var requirements = new List<(int Class, bool TakeEdge)>();
+        int words = g.Enabled[entry].Length;
+        for (int w = 0; w < words; w++)
+        {
+            ulong somewhere = 0, everywhere = ulong.MaxValue;
+            foreach (var u in members)
+            {
+                somewhere |= g.Enabled[u][w];
+                everywhere &= g.Enabled[u][w];
+            }
+            for (int b = 0; b < 64; b++)
+            {
+                if ((somewhere & (1UL << b)) == 0) continue;
+                int cls = w * 64 + b;
+                bool taken = members.Any(u => g.Edges[u].Any(e => e.Class == cls && members.Contains(e.To)));
+                if (!taken && (everywhere & (1UL << b)) != 0) return null;
+                requirements.Add((cls, taken));
+            }
+        }
+
+        var loop = new List<(int From, int To, int Class)>();
+        int cur = entry;
+        foreach (var (cls, takeEdge) in requirements)
+        {
+            if (takeEdge)
+            {
+                var seg = PathWithin(g, members, cur, u => g.Edges[u].Any(e => e.Class == cls && members.Contains(e.To)));
+                loop.AddRange(seg);
+                cur = seg.Count > 0 ? seg[^1].To : cur;
+                var edge = g.Edges[cur].First(e => e.Class == cls && members.Contains(e.To));
+                loop.Add((cur, edge.To, cls));
+                cur = edge.To;
+            }
+            else
+            {
+                if ((g.Enabled[cur][cls / 64] & (1UL << (cls % 64))) == 0) continue;
+                var seg = PathWithin(g, members, cur, u => (g.Enabled[u][cls / 64] & (1UL << (cls % 64))) == 0);
+                loop.AddRange(seg);
+                if (seg.Count > 0) cur = seg[^1].To;
+            }
+        }
+        if (cur != entry || loop.Count == 0)
+        {
+            // Close the walk: back to the entry, through at least one step.
+            var back = loop.Count == 0
+                ? PathWithin(g, members, cur, u => g.Edges[u].Any(e => e.To == entry), requireStep: false)
+                : PathWithin(g, members, cur, u => u == entry);
+            loop.AddRange(back);
+            if (loop.Count == 0 || loop[^1].To != entry)
+            {
+                int last = loop.Count == 0 ? cur : loop[^1].To;
+                var edge = g.Edges[last].First(e => e.To == entry);
+                loop.Add((last, entry, edge.Class));
+            }
+        }
+        return loop;
+    }
+
+    /// <summary>Shortest path inside <paramref name="members"/> from <paramref name="from"/> to a node satisfying <paramref name="goal"/>.</summary>
+    private static List<(int From, int To, int Class)> PathWithin(StateGraph g, HashSet<int> members, int from, Func<int, bool> goal, bool requireStep = false)
+    {
+        if (!requireStep && goal(from)) return [];
+        var prev = new Dictionary<int, (int From, int Class)> { [from] = (-1, -1) };
+        var q = new Queue<int>();
+        q.Enqueue(from);
+        while (q.Count > 0)
+        {
+            int u = q.Dequeue();
+            foreach (var e in g.Edges[u])
+            {
+                if (!members.Contains(e.To) || prev.ContainsKey(e.To)) continue;
+                prev[e.To] = (u, e.Class);
+                if (goal(e.To))
+                {
+                    var path = new List<(int, int, int)>();
+                    for (int v = e.To; v != from; v = prev[v].From)
+                        path.Add((prev[v].From, v, prev[v].Class));
+                    path.Reverse();
+                    return path;
+                }
+                q.Enqueue(e.To);
+            }
+        }
+        throw new InvalidOperationException("Strongly connected component is not strongly connected.");
+    }
+
+    /// <summary>Iterative Tarjan over the given nodes; components are returned in reverse topological order.</summary>
+    private static List<List<int>> StronglyConnectedComponents(IReadOnlyList<int> nodes, Func<int, IEnumerable<int>> successors)
+    {
+        var index = new Dictionary<int, int>();
+        var low = new Dictionary<int, int>();
+        var onStack = new HashSet<int>();
+        var stack = new Stack<int>();
+        var result = new List<List<int>>();
+        int next = 0;
+        foreach (var start in nodes)
+        {
+            if (index.ContainsKey(start)) continue;
+            var call = new Stack<(int Node, IEnumerator<int> It)>();
+            index[start] = low[start] = next++;
+            stack.Push(start);
+            onStack.Add(start);
+            call.Push((start, successors(start).GetEnumerator()));
+            while (call.Count > 0)
+            {
+                var (u, it) = call.Peek();
+                if (it.MoveNext())
+                {
+                    int v = it.Current;
+                    if (!index.ContainsKey(v))
+                    {
+                        index[v] = low[v] = next++;
+                        stack.Push(v);
+                        onStack.Add(v);
+                        call.Push((v, successors(v).GetEnumerator()));
+                    }
+                    else if (onStack.Contains(v))
+                    {
+                        low[u] = Math.Min(low[u], index[v]);
+                    }
+                    continue;
+                }
+                call.Pop();
+                if (low[u] == index[u])
+                {
+                    var comp = new List<int>();
+                    int w;
+                    do
+                    {
+                        w = stack.Pop();
+                        onStack.Remove(w);
+                        comp.Add(w);
+                    } while (w != u);
+                    result.Add(comp);
+                }
+                if (call.Count > 0)
+                {
+                    var p = call.Peek().Node;
+                    low[p] = Math.Min(low[p], low[u]);
+                }
+            }
+        }
+        return result;
+    }
+
+    /// <summary>
+    /// Re-executes a path of state ids from the initial state to recover the concrete steps (states aren't stored).
+    /// Each edge is matched by fingerprint and fairness class among the successors of the current concrete state.
+    /// </summary>
+    private static List<VerificationStep> ReplayPath(CheckerContext ctx, ReductionPlan plan, StateGraph g, WorldState initial, IEnumerable<(int From, int To, int Class)> path)
+    {
+        var saved = ctx.Cov;
+        ctx.Cov = null;
+        try
+        {
+            var sb = new StringBuilder(1024);
+            var steps = new List<VerificationStep>();
+            var cur = initial;
+            foreach (var (_, to, cls) in path)
+            {
+                var target = g.Fp[to];
+                var match = Expand(ctx, cur).FirstOrDefault(s => s.Failure is null && s.FairClass == cls && Fingerprint(ctx, plan, s.Next, sb) == target)
+                    ?? throw new InvalidOperationException("Counterexample reconstruction diverged from the explored state graph.");
+                steps.Add(MakeStep(match));
+                cur = match.Next;
+            }
+            return steps;
+        }
+        finally
+        {
+            ctx.Cov = saved;
+        }
+    }
+}
