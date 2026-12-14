@@ -1,7 +1,17 @@
 locals {
   arm          = var.cpu_architecture == "ARM64"
   machine_type = var.machine_type != "" ? var.machine_type : (local.arm ? "t2a-standard-1" : "e2-small")
-  config_hash  = sha256(join("\n", [local.bindings, local.api_mode ? "" : sha256(local.org_content)]))
+  # Secret versions are part of the hash so that rotating a secret rolls the VMs and the Cloud Run revision.
+  secret_versions = join(",", concat(
+    [
+      google_secret_manager_secret_version.admin_api_key.name,
+      google_secret_manager_secret_version.cluster_secret.name,
+    ],
+    google_secret_manager_secret_version.db_password[*].name,
+    google_secret_manager_secret_version.orleans_conn[*].name,
+    google_secret_manager_secret_version.azure_client_secret[*].name,
+  ))
+  config_hash = sha256(join("\n", [local.bindings, local.api_mode ? "" : sha256(local.org_content), local.secret_versions]))
 
   vm_env     = join("\n", [for k, v in merge(local.server_env, { AORG_CONFIG_HASH = local.config_hash }) : "${k}=${v}"])
   vm_secrets = join("\n", [for k, v in local.server_secrets : "${k}=${v}"])

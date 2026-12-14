@@ -58,13 +58,22 @@ public static class GcpDeployRunner
                         stderr.WriteLine("error: Set --project or GOOGLE_CLOUD_PROJECT.");
                         return 1;
                     }
-                    var region = GcpDeploy.ResolveRegion(
-                        options.Region,
+                    var defaultRegion = GcpDeploy.ResolveRegion(
+                        null,
                         Environment.GetEnvironmentVariable("GOOGLE_CLOUD_REGION"),
                         Environment.GetEnvironmentVariable("CLOUDSDK_COMPUTE_REGION"));
                     using var cloud = new GcpRestCloud(credential, project);
                     var terraform = new ProcessTerraform(options.TerraformPath ?? "terraform");
-                    return await ExecuteAsync(options, project, region, cloud, terraform, stdout, stderr, ct).ConfigureAwait(false);
+                    return await ExecuteAsync(
+                        options,
+                        project,
+                        string.IsNullOrWhiteSpace(options.Region) ? null : options.Region.Trim(),
+                        cloud,
+                        terraform,
+                        stdout,
+                        stderr,
+                        ct,
+                        defaultRegion: defaultRegion).ConfigureAwait(false);
                 }
                 catch (Exception ex) when (ex is InvalidOperationException or IOException or HttpRequestException)
                 {
@@ -80,13 +89,14 @@ public static class GcpDeployRunner
     public static async Task<int> ExecuteAsync(
         GcpDeployOptions options,
         string project,
-        string region,
+        string? region,
         IGcpCloud cloud,
         ITerraform terraform,
         TextWriter stdout,
         TextWriter stderr,
         CancellationToken ct,
-        Func<CancellationToken, Task<string>>? callerCidr = null)
+        Func<CancellationToken, Task<string>>? callerCidr = null,
+        string? defaultRegion = null)
     {
         byte[]? orgBytes = null;
         if (!options.Destroy && options.OrgPath is not null)
@@ -113,6 +123,12 @@ public static class GcpDeployRunner
             stderr.WriteLine($"error: No saved stack '{options.StackName}' in gs://{bucket}/{varsKey}.");
             return 1;
         }
+
+        // An explicit region wins. Otherwise a saved stack keeps its region, and only a new stack takes the default.
+        var savedRegion = (string?)previous?["region"];
+        region = !string.IsNullOrWhiteSpace(region)
+            ? region
+            : !string.IsNullOrWhiteSpace(savedRegion) ? savedRegion : defaultRegion ?? GcpDeploy.DefaultRegion;
 
         var useBackend = bucketExists || !options.DryRun;
         if (!bucketExists && !options.DryRun)
@@ -144,7 +160,9 @@ public static class GcpDeployRunner
             }
             else
             {
-                if (string.IsNullOrWhiteSpace(options.AllowedCidr) && previous?["allowed_cidr"] is null)
+                var explicitCidr = options.ExtraVariables.TryGetValue("allowed_cidr", out var extraCidr)
+                    && !string.IsNullOrWhiteSpace(extraCidr?.ToString());
+                if (string.IsNullOrWhiteSpace(options.AllowedCidr) && previous?["allowed_cidr"] is null && !explicitCidr)
                 {
                     var resolve = callerCidr ?? AwsDeployRunner.DefaultCallerCidrAsync;
                     options = options with { AllowedCidr = await resolve(ct).ConfigureAwait(false) };
@@ -199,11 +217,19 @@ public static class GcpDeployRunner
                 return 0;
             }
 
+            // Plan first: Terraform validates the proposed variables, and a rejected change must not replace
+            // the saved settings of a working stack.
+            const string planFile = "aorg.tfplan";
+            code = await terraform.RunAsync(workDir, ["plan", "-input=false", "-no-color", $"-out={planFile}"], env, stdout, stderr, ct).ConfigureAwait(false);
+            if (code != 0)
+                return code;
+
+            // Save before applying so a partly applied change can still be repaired or destroyed with these variables.
             var persisted = (JsonObject)vars.DeepClone();
             persisted["org_file"] = "";
             await cloud.WriteObjectAsync(bucket, varsKey, persisted.ToJsonString(new JsonSerializerOptions { WriteIndented = true }), ct).ConfigureAwait(false);
 
-            code = await terraform.RunAsync(workDir, ["apply", "-auto-approve", "-input=false", "-no-color"], env, stdout, stderr, ct).ConfigureAwait(false);
+            code = await terraform.RunAsync(workDir, ["apply", "-input=false", "-no-color", planFile], env, stdout, stderr, ct).ConfigureAwait(false);
             if (code != 0)
                 return code;
 
@@ -304,14 +330,33 @@ public static class GcpDeployRunner
     }
 }
 
-public sealed class ProcessTerraform(string executable) : ITerraform
+public sealed class ProcessTerraform : ITerraform
 {
+    public static readonly TimeSpan DefaultStopTimeout = TimeSpan.FromMinutes(5);
+
+    private readonly string _executable;
+    private readonly TimeSpan _stopTimeout;
+    private readonly bool? _interruptOnCancel;
+
+    /// <param name="executable">The terraform binary.</param>
+    /// <param name="stopTimeout">How long to wait for Terraform to stop after a cancellation before it is killed.</param>
+    /// <param name="interruptOnCancel">
+    /// True sends Terraform one interrupt on cancellation, false sends none, and null sends one only when the terminal
+    /// has not already delivered Ctrl+C to it. A second interrupt makes Terraform exit without finishing its work.
+    /// </param>
+    public ProcessTerraform(string executable, TimeSpan? stopTimeout = null, bool? interruptOnCancel = null)
+    {
+        _executable = executable;
+        _stopTimeout = stopTimeout ?? DefaultStopTimeout;
+        _interruptOnCancel = interruptOnCancel;
+    }
+
     public async Task<int> RunAsync(string workDir, IReadOnlyList<string> args, IReadOnlyDictionary<string, string> env, TextWriter stdout, TextWriter stderr, CancellationToken ct)
     {
         using var process = Start(workDir, args, env);
-        var outTask = PumpAsync(process.StandardOutput, stdout, ct);
-        var errTask = PumpAsync(process.StandardError, stderr, ct);
-        await process.WaitForExitAsync(ct).ConfigureAwait(false);
+        var outTask = PumpAsync(process.StandardOutput, stdout);
+        var errTask = PumpAsync(process.StandardError, stderr);
+        await WaitForExitOrStopAsync(process, ct).ConfigureAwait(false);
         await Task.WhenAll(outTask, errTask).ConfigureAwait(false);
         return process.ExitCode;
     }
@@ -319,9 +364,9 @@ public sealed class ProcessTerraform(string executable) : ITerraform
     public async Task<string> OutputJsonAsync(string workDir, IReadOnlyDictionary<string, string> env, CancellationToken ct)
     {
         using var process = Start(workDir, ["output", "-json", "-no-color"], env);
-        var outputTask = process.StandardOutput.ReadToEndAsync(ct);
-        var errorTask = process.StandardError.ReadToEndAsync(ct);
-        await process.WaitForExitAsync(ct).ConfigureAwait(false);
+        var outputTask = process.StandardOutput.ReadToEndAsync(CancellationToken.None);
+        var errorTask = process.StandardError.ReadToEndAsync(CancellationToken.None);
+        await WaitForExitOrStopAsync(process, ct).ConfigureAwait(false);
         var output = await outputTask.ConfigureAwait(false);
         var error = await errorTask.ConfigureAwait(false);
         if (process.ExitCode != 0)
@@ -329,9 +374,49 @@ public sealed class ProcessTerraform(string executable) : ITerraform
         return output;
     }
 
+    /// <summary>
+    /// Waits for the process. When the token is cancelled, asks Terraform to stop, waits up to the stop timeout,
+    /// kills it if it is still running, and returns only after it has exited, then reports the cancellation.
+    /// The caller can therefore clean up the working directory without racing the process.
+    /// </summary>
+    private async Task WaitForExitOrStopAsync(Process process, CancellationToken ct)
+    {
+        try
+        {
+            await process.WaitForExitAsync(ct).ConfigureAwait(false);
+            return;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+        }
+
+        if (!process.HasExited && ShouldInterrupt(process))
+            TryInterrupt(process);
+        var exited = process.WaitForExitAsync(CancellationToken.None);
+        if (await Task.WhenAny(exited, Task.Delay(_stopTimeout)).ConfigureAwait(false) != exited)
+        {
+            try { process.Kill(entireProcessTree: true); }
+            catch (InvalidOperationException) { /* already exited */ }
+            await exited.ConfigureAwait(false);
+        }
+        throw new OperationCanceledException(ct);
+    }
+
+    private bool ShouldInterrupt(Process process) =>
+        _interruptOnCancel ?? !UnixSignals.TerminalDeliversInterrupt(process.Id);
+
+    private static void TryInterrupt(Process process)
+    {
+        try { UnixSignals.Interrupt(process.Id); }
+        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or InvalidOperationException)
+        {
+            // No signal support on this platform: the stop timeout and the kill still apply.
+        }
+    }
+
     private Process Start(string workDir, IReadOnlyList<string> args, IReadOnlyDictionary<string, string> env)
     {
-        var info = new ProcessStartInfo(executable)
+        var info = new ProcessStartInfo(_executable)
         {
             WorkingDirectory = workDir,
             RedirectStandardOutput = true,
@@ -344,19 +429,57 @@ public sealed class ProcessTerraform(string executable) : ITerraform
             info.Environment[key] = value;
         try
         {
-            return Process.Start(info) ?? throw new InvalidOperationException($"Could not start {executable}.");
+            return Process.Start(info) ?? throw new InvalidOperationException($"Could not start {_executable}.");
         }
         catch (System.ComponentModel.Win32Exception)
         {
-            throw new InvalidOperationException($"Could not run '{executable}'. Install Terraform 1.5 or later, or pass --terraform with its path.");
+            throw new InvalidOperationException($"Could not run '{_executable}'. Install Terraform 1.5 or later, or pass --terraform with its path.");
         }
     }
 
-    private static async Task PumpAsync(StreamReader reader, TextWriter writer, CancellationToken ct)
+    private static async Task PumpAsync(StreamReader reader, TextWriter writer)
     {
         string? line;
-        while ((line = await reader.ReadLineAsync(ct).ConfigureAwait(false)) is not null)
+        while ((line = await reader.ReadLineAsync().ConfigureAwait(false)) is not null)
             writer.WriteLine(line);
+    }
+}
+
+/// <summary>SIGINT delivery for child processes on Unix. Windows console children receive Ctrl+C from the console itself.</summary>
+internal static class UnixSignals
+{
+    private const int SigInt = 2;
+
+    [System.Runtime.InteropServices.DllImport("libc", EntryPoint = "kill", SetLastError = true)]
+    private static extern int Kill(int pid, int signal);
+
+    [System.Runtime.InteropServices.DllImport("libc", EntryPoint = "getpgid", SetLastError = true)]
+    private static extern int GetProcessGroup(int pid);
+
+    [System.Runtime.InteropServices.DllImport("libc", EntryPoint = "tcgetpgrp", SetLastError = true)]
+    private static extern int GetForegroundProcessGroup(int fd);
+
+    public static void Interrupt(int pid)
+    {
+        if (OperatingSystem.IsWindows())
+            return;
+        Kill(pid, SigInt);
+    }
+
+    /// <summary>True when the child shares the terminal's foreground process group, so Ctrl+C already reached it.</summary>
+    public static bool TerminalDeliversInterrupt(int pid)
+    {
+        if (OperatingSystem.IsWindows())
+            return true;
+        try
+        {
+            var foreground = GetForegroundProcessGroup(0);
+            return foreground > 0 && foreground == GetProcessGroup(pid);
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException)
+        {
+            return false;
+        }
     }
 }
 

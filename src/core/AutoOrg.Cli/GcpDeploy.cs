@@ -58,6 +58,8 @@ public static class GcpDeploy
         0.0.0.0/0. Credentials are the application default credentials that Terraform also uses.
         """;
 
+    internal const string OrleansApiMessage = "--server-mode api does not support an Orleans provider. Use --orleans-provider none; the control plane scales across instances through PostgreSQL.";
+
     private static readonly HashSet<string> NumberVars = new(StringComparer.Ordinal)
     {
         "instance_count", "max_instance_count", "redis_memory_size_gb", "lb_timeout_sec"
@@ -220,6 +222,8 @@ public static class GcpDeploy
             return new GcpDeployParseResult.Error("--orleans-provider needs --platform compute. Cloud Run instances cannot reach each other, so silos cannot form a mesh.");
         if (serverMode is not (null or "appliance" or "api"))
             return new GcpDeployParseResult.Error("--server-mode must be appliance or api.");
+        if (serverMode == "api" && orleansProvider is "postgres" or "redis")
+            return new GcpDeployParseResult.Error(OrleansApiMessage);
         if (modelProvider is not (null or "none" or "foundry"))
             return new GcpDeployParseResult.Error("--model-provider must be none or foundry.");
         if (string.IsNullOrWhiteSpace(stack) || stack.Length < 2 || stack.Length > 20
@@ -360,6 +364,10 @@ public static class GcpDeployPlanner
             throw new InvalidOperationException("allowed_cidr is required when creating a stack.");
         if (!string.Equals((string?)vars["project_id"], project, StringComparison.Ordinal))
             throw new InvalidOperationException("project_id cannot be changed with --var.");
+        var orleans = (string?)vars["orleans_provider"] ?? "none";
+        var mode = (string?)vars["server_mode"] ?? "appliance";
+        if (mode == "api" && orleans is "postgres" or "redis")
+            throw new InvalidOperationException(GcpDeploy.OrleansApiMessage.Replace("--server-mode", "server_mode").Replace("--orleans-provider", "orleans_provider"));
         return vars;
     }
 

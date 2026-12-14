@@ -85,6 +85,10 @@ resource "terraform_data" "checks" {
       error_message = "orleans_provider needs platform=compute. Cloud Run instances do not accept connections from each other, so silos cannot form a mesh."
     }
     precondition {
+      condition     = !local.api_mode || !local.use_orleans
+      error_message = "server_mode=api does not support Orleans clustering. Use orleans_provider=none; the control plane scales across instances through PostgreSQL."
+    }
+    precondition {
       condition     = var.state_store != "gcs" || local.is_run
       error_message = "state_store=gcs needs platform=cloudrun."
     }

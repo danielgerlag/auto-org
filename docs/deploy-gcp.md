@@ -42,7 +42,7 @@ PROJECT=my-project infra/gcp/cloudrun/teardown.sh
 | `PUBLIC` | `0` | `0` keeps Cloud Run IAM on: every request needs a Google identity token. `1` turns the invoker check off |
 | `LABEL` | `auto-org` | Value of the `project` label |
 
-The script is idempotent. Running it again uploads the org and bindings, and the configuration hash in `AORG_CONFIG_HASH` starts a new revision. The script creates:
+The script is idempotent. Running it again uploads the org and bindings and replaces the running service, so the service is unavailable for the length of the update. The script creates:
 
 - The Artifact Registry remote repository `<SERVICE>-ghcr`
 - The Secret Manager secret `<SERVICE>-admin-api-key`, generated on the first run and never printed
@@ -51,7 +51,7 @@ The script is idempotent. Running it again uploads the org and bindings, and the
 - `gs://<project>-<SERVICE>-state`, mounted at `/state`, where `[actors] backend = "json_dir"` writes `/state/actors`
 - The Cloud Run service: second-generation execution environment, 1 vCPU, 1 GiB, CPU always allocated so reminders fire between requests, a 3600 second request timeout for `/api/stream`, and exactly one instance
 
-`json_dir` allows one writer, so the service keeps minimum and maximum instances at 1. State survives a new revision and an instance restart because it lives in the bucket.
+`json_dir` allows one writer, so the service keeps minimum and maximum instances at 1. An update stops the old service before the new one starts, because a Cloud Run rollout would otherwise run two revisions against the same bucket. State survives the update and an instance restart because it lives in the bucket.
 
 The run.app URL is HTTPS with a Google-managed certificate. With `PUBLIC=0`, open it through the local proxy, which adds the identity token:
 
@@ -168,7 +168,7 @@ Internet ──► global external Application Load Balancer :80 (and :443 with 
 | `model_provider` | `none` | `foundry` writes `[foundry]` bindings for every tier name the shipped examples use |
 | `model_id`, `foundry_endpoint`, `azure_tenant_id`, `azure_client_id`, `azure_client_secret` | empty | Foundry settings. The client secret is stored in Secret Manager as `<name>-azure-client-secret` |
 
-The module rejects combinations that cannot work: Orleans on Cloud Run, `state_store = "gcs"` on VMs or with `server_mode = "api"`, a `domain` without the load balancer, and ARM64 on Cloud Run.
+The module rejects combinations that cannot work: Orleans on Cloud Run, `server_mode = "api"` with an Orleans provider, `state_store = "gcs"` on VMs or with `server_mode = "api"`, a `domain` without the load balancer, and ARM64 on Cloud Run.
 
 ### What the stack creates
 
@@ -261,11 +261,11 @@ jq -n --rawfile src org.aorg '{aorgSource: $src}' |
 
 ### State in Cloud Storage
 
-`state_store = "gcs"` creates `gs://<name>-state-<suffix>`, mounts it into the Cloud Run instance at `/state` (owned by the container user, UID 1654), and binds `[actors] backend = "json_dir"` under `/state/actors`. Cloud SQL is not created. File stores allow a single writer, so the stack pins Cloud Run to one instance. This is the counterpart of `StateStore=efs` on AWS.
+`state_store = "gcs"` creates `gs://<name>-state-<suffix>`, mounts it into the Cloud Run instance at `/state` (owned by the container user, UID 1654), and binds `[actors] backend = "json_dir"` under `/state/actors`. Cloud SQL is not created. File stores allow a single writer, so the stack pins Cloud Run to one instance and replaces the service on every change to it instead of rolling a new revision next to the old one. Updates are therefore not zero-downtime; use `state_store = "postgres"` when the service must stay up during a change. This is the counterpart of `StateStore=efs` on AWS.
 
 ### Models
 
-`model_provider = "foundry"` writes `[foundry]` and the same deployment for every tier name the shipped examples use, and injects `FOUNDRY_ENDPOINT`, `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, and `AZURE_CLIENT_SECRET` from Secret Manager. Model settings are in [Runtimes](./runtimes.md). With `vpc_egress = "private-ranges-only"`, Cloud Run reaches the model endpoint directly.
+`model_provider = "foundry"` writes `[foundry]` and the same deployment for every tier name the shipped examples use, and injects `FOUNDRY_ENDPOINT`, `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, and `AZURE_CLIENT_SECRET` from Secret Manager. Model settings are in [Runtimes](./runtimes.md). With `vpc_egress = "private-ranges-only"`, Cloud Run reaches the model endpoint directly. Changing the client secret writes a new Secret Manager version and rolls the Cloud Run revision or the VMs, so running servers pick it up.
 
 ### Teardown
 
@@ -308,11 +308,13 @@ aorg undeploy gcp --project my-project
 | `--dry-run` | | `terraform plan`. With `--destroy`, `terraform plan -destroy` |
 | `--destroy` | | `terraform destroy`, then delete the saved variables |
 
-On the first deploy the CLI creates the state bucket (versioned, uniform access, public access prevention), runs `terraform init` with a `gcs` backend under the stack prefix, and saves the variables it passed as `gs://<state-bucket>/<stack>/aorg.tfvars.json`. Later deploys start from those saved variables, so `aorg deploy gcp --instance-count 3` changes only the instance count. A dry run against a project without a state bucket plans with local state and creates nothing.
+On the first deploy the CLI creates the state bucket (versioned, uniform access, public access prevention), runs `terraform init` with a `gcs` backend under the stack prefix, and saves the variables it passed as `gs://<state-bucket>/<stack>/aorg.tfvars.json`. Later deploys start from those saved variables, so `aorg deploy gcp --instance-count 3` changes only the instance count, and the saved region stays in effect unless `--region` is passed. The CLI saves the variables only after Terraform has produced a valid plan, so a rejected change leaves the previous settings in place, and it applies that plan. A dry run against a project without a state bucket plans with local state and creates nothing.
+
+Interrupting the CLI with Ctrl+C asks Terraform to stop gracefully. The CLI waits for Terraform to finish the operations in flight and release the state lock, and ends the process only if it has not exited after five minutes.
 
 A `.aorg` argument is verified with `aorg build` and deployed as a `.orgir.json` bundle with `AORG_PROOF_POLICY=dev`. A deploy without a path runs the Level 01 sample. The Foundry client secret reaches Terraform through `TF_VAR_azure_client_secret`, is never written to the saved variables, and is printed as `***`, so pass it (or set `AZURE_CLIENT_SECRET`) on every deploy that should keep it.
 
-`--allowed-cidr` sets `allowed_cidr`. When it is omitted on create, the CLI asks `https://checkip.amazonaws.com` four times over separate connections and uses that address with a `/32` prefix. When the answers differ, it stops and asks for `--allowed-cidr`. That default is the egress of the machine running the CLI. Behind a proxy, a VPN, or NAT with rotating egress it often is not the address your browser uses, and Cloud Armor then returns 403. On update, an omitted `--allowed-cidr` keeps the saved value.
+`--allowed-cidr` sets `allowed_cidr`. When it is omitted on create, the CLI asks `https://checkip.amazonaws.com` four times over separate connections and uses that address with a `/32` prefix. When the answers differ, it stops and asks for `--allowed-cidr`. That default is the egress of the machine running the CLI. Behind a proxy, a VPN, or NAT with rotating egress it often is not the address your browser uses, and Cloud Armor then returns 403. On update, an omitted `--allowed-cidr` keeps the saved value, and an explicit `--var allowed_cidr=<cidr>` skips the lookup as well.
 
 The CLI prints the plan variables, streams Terraform output, and ends with `App URL` and the `gcloud secrets versions access` command for the admin API key. Provider plugins are cached in `~/.aorg/terraform-plugins` unless `TF_PLUGIN_CACHE_DIR` is set.
 
