@@ -228,6 +228,7 @@ def test_ingress_signature_known_answer_matches_dotnet_canonical_format() -> Non
         "s3cret", "POST", "/v1/ingress/Gate/Claim", "Employee", "corr-1", "idem1", "1700000000", b'{"x":1}'
     )
     assert sig == "sha256=" + _hmac.new(b"s3cret", canonical, hashlib.sha256).hexdigest()
+    assert sig == "sha256=97537869f682d39e6f922bb53ad2d4e1b0d4e19737c903f3a75fc2306e929ac7"  # .NET ComputeIngressSignature
 
     now = str(int(time.time()))
     fresh = SignedApprovalVerifier.compute_ingress_signature("s3cret", "POST", "/p", "S", "c", "k", now, b"{}")
@@ -252,7 +253,7 @@ def test_gate_bound_approval_signature_known_answer_expiry_and_single_use() -> N
                  "16:lead@example.com;4:true;10:1700000300")
     sig = verifier.sign_gate("corr-1", "GateActor", "k1", "RiskLead", "h1", "gate-1", "lead@example.com", True, 1_700_000_300)
     assert sig == _hmac.new(b"apr-sec", canonical.encode(), hashlib.sha256).hexdigest()
-    assert sig == "0d9140c49e9459289ec03ee09933c7dd60ee6f7e3144e90e4c03b0153fbe741e"
+    assert sig == "0d9140c49e9459289ec03ee09933c7dd60ee6f7e3144e90e4c03b0153fbe741e"  # .NET SignGate
 
     decision = {"correlationId": "corr-1", "actorName": "GateActor", "actorKey": "k1", "roleName": "RiskLead",
                 "boundHash": "h1", "requestId": "gate-1", "principalId": "lead@example.com", "approved": True,
