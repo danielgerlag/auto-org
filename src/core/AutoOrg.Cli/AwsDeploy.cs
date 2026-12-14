@@ -16,7 +16,7 @@ public static class AwsDeploy
         "https://auto-org-templates.s3.us-west-2.amazonaws.com/aws/ec2/latest/aorg-ec2.yaml";
     public const int TemplateBodyLimit = 51200;
 
-    public static readonly string[] SecretSuffixes = ["db", "admin-api-key", "cluster-secret", "azure-client-secret"];
+    public static readonly string[] SecretSuffixes = ["db", "admin-api-key", "cluster-secret", "azure-client-secret", "orleans-conn", "redis-auth"];
 
     public const string Usage =
         """
@@ -43,7 +43,7 @@ public static class AwsDeploy
           --azure-client-secret <secret> Else AZURE_CLIENT_SECRET. Printed as ***
           --bucket <name>                Bucket for the compiled bundle. Default auto-org-deploy-<account>-<region>
           --allowed-cidr <cidr>          Client IPv4 CIDR for the ALB or EC2 port. Required in the template.
-                                         On create, the default is this machine's public IPv4 /32.
+                                         On create, the default is this machine's public IPv4 /32 when four checks agree.
                                          On update, omit it to keep the previous value.
           --desired-count <n>            ECS desired count (ecs only)
           --parameter Key=Value          Extra CloudFormation parameter. Repeatable
@@ -162,6 +162,17 @@ public static class AwsDeploy
         if (!System.Net.IPAddress.TryParse(ip, out var address) || address.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork)
             throw new InvalidOperationException($"checkip.amazonaws.com returned '{ip}', expected an IPv4 address.");
         return address + "/32";
+    }
+
+    public static string CidrFromCheckIpBodies(IReadOnlyList<string> bodies)
+    {
+        var cidrs = bodies.Select(CidrFromCheckIpBody).Distinct(StringComparer.Ordinal).ToArray();
+        if (cidrs.Length == 0)
+            throw new InvalidOperationException("checkip.amazonaws.com returned no address.");
+        if (cidrs.Length > 1)
+            throw new InvalidOperationException(
+                $"This machine reaches the internet from more than one address ({string.Join(", ", cidrs)}), so a single /32 would block some connections to the ALB. Pass --allowed-cidr with a prefix that covers your egress.");
+        return cidrs[0];
     }
 
     public static string PublicObjectUrl(string bucket, string region, string key)

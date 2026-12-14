@@ -1,12 +1,5 @@
 AWSTemplateFormatVersion: '2010-09-09'
-Description: >
-  aorg-server on ECS Fargate behind an internet-facing ALB, with RDS PostgreSQL 16.
-  Creates billable resources. Console launch needs no local build: OrgSource=url downloads
-  the org, and ImageUri defaults to the public GHCR image. There is no RDS Proxy.
-
-# VPC layout: 10.40.0.0/16, public 10.40.0.0/24 and 10.40.1.0/24,
-# private 10.40.10.0/24 and 10.40.11.0/24. Change the four subnet CIDRs together
-# with the VPC CIDR if you peer this VPC. Peering is not part of this template.
+Description: aorg-server on ECS Fargate behind an ALB, with RDS PostgreSQL 16. Creates billable resources.
 
 Metadata:
   AWS::CloudFormation::Interface:
@@ -42,6 +35,8 @@ Metadata:
           - AlbIdleTimeout
           - CpuArchitecture
           - ClusterMode
+          - OrleansProvider
+          - RedisNodeType
           - EnableAdminPort
           - TaskNetwork
           - DbInstanceClass
@@ -66,80 +61,71 @@ Parameters:
   ImageUri:
     Type: String
     Default: ghcr.io/danielgerlag/aorg-server:latest
-    Description: >
-      aorg-server image, including the tag. It needs a variant for CpuArchitecture; the default image is multi-arch.
-      OrgSource=url does not need a spec baked into the image. OrgSource=image does (SpecPath and BindingsPath).
+    Description: aorg-server image and tag. Multi-arch by default.
   ToolSinkImageUri:
     Type: String
     Default: ''
-    Description: ECR image URI for the order-mesh tool sink. Leave empty to skip that service. The reference bindings call it.
+    Description: ECR image for the order-mesh tool sink. Empty skips that service.
   DesiredCount:
     Type: Number
     Default: 1
     MinValue: 1
     MaxValue: 20
-    Description: >
-      aorg-server task count. Default 1. With ClusterMode=none, GET /v1/state returns the actors
-      of the replica that handled the request, not a merged view.
+    Description: aorg-server task count. With ClusterMode=none, state is not merged across tasks.
   AllowedCidr:
     Type: String
     AllowedPattern: '^(([0-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])\.){3}([0-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])/([0-9]|[1-2][0-9]|3[0-2])$'
-    Description: >
-      IPv4 CIDR allowed to reach the ALB on port 80. Required. admin_api_key does not
-      authenticate POST /v1/ingress. There is no 0.0.0.0/0 default.
+    Description: IPv4 CIDR for the ALB. Required. No 0.0.0.0/0 default.
   CertificateArn:
     Type: String
     Default: ''
     AllowedPattern: '^$|^arn:aws[a-z-]*:acm:[a-z0-9-]+:[0-9]{12}:certificate/.+$'
-    Description: >
-      ACM certificate ARN for an HTTPS listener on port 443. Leave empty for HTTP on port 80 only.
-      An imported certificate works; the ALB does not check that it chains to a public CA.
+    Description: ACM certificate ARN for HTTPS on 443. Empty keeps HTTP on 80. An imported certificate works.
   AlbIdleTimeout:
     Type: Number
     Default: 3600
     MinValue: 1
     MaxValue: 4000
-    Description: >
-      ALB idle timeout in seconds. 3600 keeps a quiet /api/stream open. The server also sends an SSE comment about every 15 seconds.
+    Description: ALB idle timeout in seconds. 3600 keeps a quiet /api/stream open.
   ClusterMode:
     Type: String
     Default: none
     AllowedValues: [none, rendezvous]
-    Description: AORG_CLUSTER. rendezvous discovers peers through the Cloud Map aorg record.
+    Description: AORG_CLUSTER. rendezvous uses the Cloud Map aorg record. Ignored when OrleansProvider is set.
+  OrleansProvider:
+    Type: String
+    Default: none
+    AllowedValues: [none, postgres, redis]
+    Description: none, postgres, or redis. postgres and redis set AORG_CLUSTER=orleans. postgres uses RDS. redis adds ElastiCache.
+  RedisNodeType:
+    Type: String
+    Default: cache.t4g.micro
+    AllowedPattern: '^cache\.[a-z0-9]+\.[a-z0-9]+$'
+    Description: ElastiCache node type when OrleansProvider=redis.
   EnableAdminPort:
     Type: String
     Default: 'false'
     AllowedValues: ['true', 'false']
-    Description: Set AORG_ADMIN_PORT=8081. The ALB stays on 8080; state, UI, and /api/stream move to 8081 inside the VPC.
+    Description: Set AORG_ADMIN_PORT=8081. The ALB stays on 8080.
   TaskNetwork:
     Type: String
     Default: public
     AllowedValues: [public, nat, endpoints]
-    Description: >
-      public runs tasks in the public subnets with public IPs. nat runs them in the private subnets
-      behind one NAT Gateway. endpoints runs them in the private subnets with VPC endpoints and no
-      internet path: ImageUri and BootstrapImageUri must be in ECR and OrgSourceUrl must be s3://.
-      Can be changed on an existing stack.
+    Description: public, nat, or endpoints. endpoints has no internet path and needs ECR images plus an s3:// org URL.
   ServerMode:
     Type: String
     Default: appliance
     AllowedValues: [appliance, api]
-    Description: >
-      appliance runs one org from OrgSource. api runs the multi-org control plane with the org
-      registry in the stack's PostgreSQL database; deploy orgs with POST /v1/orgs/{orgId}/deploy.
+    Description: appliance runs one org. api runs the multi-org control plane; deploy orgs with POST /v1/orgs/{orgId}/deploy.
   StateStore:
     Type: String
     Default: postgres
     AllowedValues: [postgres, efs]
-    Description: >
-      postgres keeps actor state in RDS (any DesiredCount). efs keeps it as json_dir files on an
-      encrypted EFS file system, which allows a single writer: keep DesiredCount=1 and ClusterMode=none.
+    Description: postgres stores actors in RDS. efs stores json_dir on EFS; keep DesiredCount at 1.
   BootstrapImageUri:
     Type: String
     Default: public.ecr.aws/amazonlinux/amazonlinux:2023
-    Description: >
-      Image of the container that fetches the org and writes the bindings. It needs bash and curl.
-      With TaskNetwork=endpoints, use an ECR copy or an ECR pull-through cache of this image.
+    Description: Image that fetches the org. It needs bash and curl. With TaskNetwork=endpoints, use an ECR copy.
   DbInstanceClass:
     Type: String
     Default: db.t4g.micro
@@ -182,9 +168,7 @@ Parameters:
     Type: String
     Default: 'false'
     AllowedValues: ['true', 'false']
-    Description: >
-      Attach a task role that can call bedrock:InvokeModel and bedrock:InvokeModelWithResponseStream.
-      Default false. ModelProvider=bedrock also attaches that role.
+    Description: Attach bedrock:InvokeModel to the task role. ModelProvider=bedrock does this too.
   DbDeletionProtection:
     Type: String
     Default: 'false'
@@ -194,55 +178,36 @@ Parameters:
     Type: String
     Default: url
     AllowedValues: [url, image]
-    Description: >
-      url downloads OrgSourceUrl onto a shared volume before aorg-server starts. image uses SpecPath
-      and BindingsPath baked into ImageUri and does not start that downloader. deploy.sh passes image.
+    Description: url downloads OrgSourceUrl before start. image uses SpecPath and BindingsPath baked into ImageUri.
   OrgSourceUrl:
     Type: String
     Default: https://raw.githubusercontent.com/danielgerlag/auto-org/main/examples/learning-curve/01-hello-actor.aorg
-    Description: >
-      HTTPS or s3:// URL of a .aorg source file or a .orgir.json bundle. Used when OrgSource=url.
-      The default is the zero-LLM Level 01 expense checker. Set OrgKind=orgir for a bundle.
-      For s3://, set OrgBucketName so the task role can read the object. Console values are limited to 4096 characters.
-      Ignored when ExampleOrg is level01 or level03. The CLI sets ExampleOrg=url.
+    Description: HTTPS or s3:// URL of a .aorg or .orgir.json file. For s3://, set OrgBucketName.
   ExampleOrg:
     Type: String
     Default: level01
     AllowedValues: [level01, level03, url]
-    Description: >
-      level01 is the zero-LLM expense checker. level03 is examples/learning-curve/03-add-an-agent.aorg,
-      which calls tier("fast-llm"). url uses OrgSourceUrl (s3:// bundles and custom files). The CLI passes url.
+    Description: level01 needs no model. level03 calls a model. url uses OrgSourceUrl. The CLI passes url.
   OrgKind:
     Type: String
     Default: aorg
     AllowedValues: [aorg, orgir]
-    Description: >
-      aorg compiles the downloaded source on boot (dev BFS). orgir loads a sealed bundle and sets
-      AORG_PROOF_POLICY=dev so a dev_bfs bundle is accepted. Ignored when OrgSource=image.
+    Description: aorg compiles source on boot. orgir loads a sealed bundle and sets AORG_PROOF_POLICY=dev.
   OrgBucketName:
     Type: String
     Default: ''
     AllowedPattern: '^$|^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$'
-    Description: >
-      Bucket the task may s3:GetObject from, when OrgSourceUrl is s3://. Leave empty for an HTTPS URL.
+    Description: Bucket the task may s3:GetObject from when OrgSourceUrl is s3://. Empty for an HTTPS URL.
   ModelProvider:
     Type: String
     Default: none
     AllowedValues: [none, bedrock, foundry]
-    Description: >
-      none does not call a model (ExampleOrg=level01). bedrock writes [bedrock] bindings and attaches
-      bedrock:InvokeModel to the task role. aorg-server registers the Bedrock driver. Anthropic models
-      also need the one-time Bedrock use-case form. foundry writes [foundry] bindings and injects
-      FOUNDRY_ENDPOINT plus optional Azure service-principal variables. The same model id is written
-      for every tier name the shipped examples use (fast-llm, fast-judge, and the others).
-      Ignored when OrgSource=image, which uses the bindings file in the image.
+    Description: none, bedrock, or foundry. bedrock adds InvokeModel. foundry injects the endpoint and Azure credentials.
   ModelId:
     Type: String
     Default: ''
     AllowedPattern: '^[A-Za-z0-9._:/-]*$'
-    Description: >
-      Model or deployment id. Empty uses us.amazon.nova-lite-v1:0 for bedrock and gpt-5.4-mini for foundry.
-      Ignored when ModelProvider=none.
+    Description: Model or deployment id. Empty uses us.amazon.nova-lite-v1:0 for bedrock and gpt-5.4-mini for foundry.
   FoundryEndpoint:
     Type: String
     Default: ''
@@ -262,10 +227,42 @@ Parameters:
     Type: String
     NoEcho: true
     Default: ''
-    Description: >
-      AZURE_CLIENT_SECRET. Stored in Secrets Manager as <stack>/azure-client-secret and injected into the
-      task. Leave empty to skip that secret. Not written into the task definition.
+    Description: AZURE_CLIENT_SECRET, stored as <stack>/azure-client-secret. Empty skips that secret.
 
+Mappings:
+  Orleans:
+    Schema:
+      Sh: |
+        set -eu
+        cd /tmp
+        b=https://raw.githubusercontent.com/dotnet/orleans/v10.4.2/src/AdoNet
+        for f in Shared/PostgreSQL-Main.sql Orleans.Clustering.AdoNet/PostgreSQL-Clustering.sql Orleans.Persistence.AdoNet/PostgreSQL-Persistence.sql Orleans.Reminders.AdoNet/PostgreSQL-Reminders.sql; do
+          wget -q -O "${f##*/}" "$b/$f"
+        done
+        cat > sums <<'E'
+        623c15320e640cdd3e84d0668dcae481312f2631ac4977bf2eb8cf22e05deb8b  PostgreSQL-Main.sql
+        39dff7cbb72a390223cd48a9bc7d4a90252092dcba5677318bd510cc9fc1af08  PostgreSQL-Clustering.sql
+        5c8a808d5a475e3c53841cc21dddb67e0e5b4b69a7bdc3b34e8cb1de3f9a1f4d  PostgreSQL-Persistence.sql
+        3debf0bed0ca0b057bb7d3ec18d826dce6fb52b92b4de69a2100b5a2b3691bd9  PostgreSQL-Reminders.sql
+        E
+        sha256sum -c sums
+        until pg_isready -q; do sleep 2; done
+        psql -q -v ON_ERROR_STOP=1 <<'E'
+        SET client_min_messages = warning;
+        BEGIN;
+        SELECT pg_advisory_xact_lock(1104210) \gset
+        SELECT to_regclass('orleansquery') IS NULL AS need \gset
+        \if :need
+        \i PostgreSQL-Main.sql
+        \i PostgreSQL-Clustering.sql
+        \i PostgreSQL-Persistence.sql
+        \i PostgreSQL-Reminders.sql
+        \echo Orleans schema installed.
+        \else
+        \echo Orleans schema already present.
+        \endif
+        COMMIT;
+        E
 Conditions:
   AdminPort: !Equals [!Ref EnableAdminPort, 'true']
   HasCert: !Not [!Equals [!Ref CertificateArn, '']]
@@ -290,6 +287,9 @@ Conditions:
     - !Condition UseBedrock
     - !Condition HasOrgBucket
   FoundryProvider: !Equals [!Ref ModelProvider, foundry]
+  UseOrleans: !Not [!Equals [!Ref OrleansProvider, none]]
+  OrleansPostgres: !Equals [!Ref OrleansProvider, postgres]
+  OrleansRedis: !Equals [!Ref OrleansProvider, redis]
   InjectAzureSecret: !And
     - !Condition FoundryProvider
     - !Not [!Equals [!Ref AzureClientSecret, '']]
@@ -419,9 +419,6 @@ Resources:
       Tags:
         - Key: project
           Value: !Ref ProjectTag
-  # Tasks in private subnets need this route before they can pull images.
-  # DependsOn cannot point at a conditional route from the always-created service,
-  # so this path is ordered by the NAT itself.
   PrivateDefault:
     Type: AWS::EC2::Route
     Condition: UseNat
@@ -501,7 +498,6 @@ Resources:
       PrivateDnsEnabled: true
       SubnetIds: [!Ref PrivateA, !Ref PrivateB]
       SecurityGroupIds: [!Ref EndpointSg]
-  # Orders the services after the private network path for the selected TaskNetwork.
   NetworkReady:
     Type: AWS::CloudFormation::WaitConditionHandle
     Metadata:
@@ -620,6 +616,102 @@ Resources:
       FromPort: 9000
       ToPort: 9000
       SourceSecurityGroupId: !Ref TaskSg
+  TaskSelfSilo:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: UseOrleans
+    Properties:
+      GroupId: !Ref TaskSg
+      IpProtocol: tcp
+      FromPort: 11111
+      ToPort: 11111
+      SourceSecurityGroupId: !Ref TaskSg
+  TaskSelfGateway:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: UseOrleans
+    Properties:
+      GroupId: !Ref TaskSg
+      IpProtocol: tcp
+      FromPort: 30000
+      ToPort: 30000
+      SourceSecurityGroupId: !Ref TaskSg
+  RedisSg:
+    Type: AWS::EC2::SecurityGroup
+    Condition: OrleansRedis
+    Properties:
+      GroupDescription: aorg Redis. 6379 from the tasks.
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 6379
+          ToPort: 6379
+          SourceSecurityGroupId: !Ref TaskSg
+      Tags:
+        - Key: project
+          Value: !Ref ProjectTag
+  RedisSubnets:
+    Type: AWS::ElastiCache::SubnetGroup
+    Condition: OrleansRedis
+    Properties:
+      Description: aorg
+      SubnetIds: [!Ref PrivateA, !Ref PrivateB]
+      Tags:
+        - Key: project
+          Value: !Ref ProjectTag
+  RedisParams:
+    Type: AWS::ElastiCache::ParameterGroup
+    Condition: OrleansRedis
+    Properties:
+      CacheParameterGroupFamily: redis7
+      Description: aorg Orleans. No eviction.
+      Properties:
+        maxmemory-policy: noeviction
+      Tags:
+        - Key: project
+          Value: !Ref ProjectTag
+  RedisAuthSecret:
+    Type: AWS::SecretsManager::Secret
+    Condition: OrleansRedis
+    Properties:
+      Name: !Sub '${AWS::StackName}/redis-auth'
+      Description: ElastiCache AUTH token.
+      GenerateSecretString:
+        PasswordLength: 40
+        ExcludePunctuation: true
+      Tags:
+        - Key: project
+          Value: !Ref ProjectTag
+  Redis:
+    Type: AWS::ElastiCache::ReplicationGroup
+    Condition: OrleansRedis
+    Properties:
+      ReplicationGroupDescription: aorg Orleans
+      Engine: redis
+      EngineVersion: '7.1'
+      CacheNodeType: !Ref RedisNodeType
+      NumCacheClusters: 1
+      AutomaticFailoverEnabled: false
+      CacheParameterGroupName: !Ref RedisParams
+      CacheSubnetGroupName: !Ref RedisSubnets
+      SecurityGroupIds: [!Ref RedisSg]
+      TransitEncryptionEnabled: true
+      AtRestEncryptionEnabled: true
+      AuthToken: !Sub '{{resolve:secretsmanager:${RedisAuthSecret}:SecretString}}'
+      Tags:
+        - Key: project
+          Value: !Ref ProjectTag
+  OrleansConnSecret:
+    Type: AWS::SecretsManager::Secret
+    Condition: UseOrleans
+    Properties:
+      Name: !Sub '${AWS::StackName}/orleans-conn'
+      Description: Orleans storage connection string.
+      SecretString: !If
+        - OrleansRedis
+        - !Sub '${Redis.PrimaryEndPoint.Address}:${Redis.PrimaryEndPoint.Port},password={{resolve:secretsmanager:${RedisAuthSecret}:SecretString}},ssl=true,abortConnect=false'
+        - !Sub 'Host=${Db.Endpoint.Address};Port=5432;Database=${DbName};Username=${DbMasterUsername};Password={{resolve:secretsmanager:${DbSecret}:SecretString:password}};SSL Mode=Require;Trust Server Certificate=true'
+      Tags:
+        - Key: project
+          Value: !Ref ProjectTag
   DbSg:
     Type: AWS::EC2::SecurityGroup
     Properties:
@@ -637,7 +729,7 @@ Resources:
     Type: AWS::SecretsManager::Secret
     Properties:
       Name: !Sub '${AWS::StackName}/db'
-      Description: aorg RDS username and generated password. Punctuation is excluded so the Npgsql connection string stays intact.
+      Description: RDS username and generated password. Punctuation is excluded.
       GenerateSecretString:
         SecretStringTemplate: !Sub '{"username":"${DbMasterUsername}"}'
         GenerateStringKey: password
@@ -673,7 +765,7 @@ Resources:
     Condition: InjectAzureSecret
     Properties:
       Name: !Sub '${AWS::StackName}/azure-client-secret'
-      Description: AZURE_CLIENT_SECRET for DefaultAzureCredential. Not injected when ModelProvider is not foundry.
+      Description: AZURE_CLIENT_SECRET. Injected only when ModelProvider=foundry.
       SecretString: !Ref AzureClientSecret
       Tags:
         - Key: project
@@ -701,8 +793,6 @@ Resources:
       StorageEncrypted: true
       DBName: !Ref DbName
       MasterUsername: !Ref DbMasterUsername
-      # !Sub references DbSecret, so the secret is created first.
-      # Managed master-user password rotation is intentionally not used.
       MasterUserPassword: !Sub '{{resolve:secretsmanager:${DbSecret}:SecretString:password}}'
       DBSubnetGroupName: !Ref DbSubnets
       VPCSecurityGroups:
@@ -745,6 +835,7 @@ Resources:
                   - !Ref DbSecret
                   - !Ref AdminKeySecret
                   - !Ref ClusterSecret
+                  - !If [UseOrleans, !Ref OrleansConnSecret, !Ref AWS::NoValue]
                   - !If [InjectAzureSecret, !Ref AzureClientSecretResource, !Ref AWS::NoValue]
       Tags:
         - Key: project
@@ -773,7 +864,6 @@ Resources:
                     - bedrock:InvokeModel
                     - bedrock:InvokeModelWithResponseStream
                   Resource:
-                    # Region is * because a cross-region inference profile can call foundation models in other regions.
                     - arn:aws:bedrock:*::foundation-model/*
                     - !Sub 'arn:aws:bedrock:*:${AWS::AccountId}:inference-profile/*'
                     - !Sub 'arn:aws:bedrock:*:${AWS::AccountId}:application-inference-profile/*'
@@ -968,9 +1058,41 @@ Resources:
       ExecutionRoleArn: !GetAtt ExecRole.Arn
       TaskRoleArn: !If [UseBedrock, !GetAtt TaskRole.Arn, !Ref AWS::NoValue]
       ContainerDefinitions:
+        - !If
+          - OrleansPostgres
+          - Name: orleans-schema
+            Image: public.ecr.aws/docker/library/postgres:16-alpine
+            Essential: false
+            EntryPoint: [/bin/sh, -c]
+            Command:
+              - !FindInMap [Orleans, Schema, Sh]
+            Environment:
+              - Name: PGHOST
+                Value: !GetAtt Db.Endpoint.Address
+              - Name: PGDATABASE
+                Value: !Ref DbName
+              - Name: PGUSER
+                Value: !Ref DbMasterUsername
+              - Name: PGSSLMODE
+                Value: require
+            Secrets:
+              - Name: PGPASSWORD
+                ValueFrom: !Sub '${DbSecret}:password::'
+            LogConfiguration:
+              LogDriver: awslogs
+              Options:
+                awslogs-group: !Ref LogGroup
+                awslogs-region: !Ref AWS::Region
+                awslogs-stream-prefix: orleans-schema
+          - !Ref AWS::NoValue
         - Name: aorg-server
           Image: !Ref ImageUri
           Essential: true
+          DependsOn: !If
+            - OrleansPostgres
+            - - ContainerName: orleans-schema
+                Condition: SUCCESS
+            - !Ref AWS::NoValue
           PortMappings:
             - ContainerPort: 8080
             - ContainerPort: 8081
@@ -985,11 +1107,16 @@ Resources:
             - Name: AORG_BINDINGS
               Value: !Ref BindingsPath
             - Name: AORG_CLUSTER
-              Value: !Ref ClusterMode
+              Value: !If [UseOrleans, orleans, !Ref ClusterMode]
+            - !If
+              - UseOrleans
+              - Name: ORLEANS_PROVIDER
+                Value: !Ref OrleansProvider
+              - !Ref AWS::NoValue
             - Name: AORG_APPROVALS
               Value: deferred
             - Name: AORG_UI
-              Value: 'true'
+              Value: !If [UseOrleans, 'false', 'true']
             - Name: AORG_ADMIN_PORT
               Value: !If [AdminPort, '8081', '']
             - Name: AWS_REGION
@@ -1011,6 +1138,11 @@ Resources:
               ValueFrom: !Ref AdminKeySecret
             - Name: AORG_CLUSTER_SECRET
               ValueFrom: !Ref ClusterSecret
+            - !If
+              - UseOrleans
+              - Name: ORLEANS_STORAGE_CONN
+                ValueFrom: !Ref OrleansConnSecret
+              - !Ref AWS::NoValue
           LogConfiguration:
             LogDriver: awslogs
             Options:
@@ -1056,7 +1188,7 @@ Resources:
           Command:
             - !Sub |
                 set -eu
-                # stack ${AWS::StackName}
+                # ${AWS::StackName}
                 mkdir -p /config
                 case "$EXAMPLE_ORG" in
                   level03)
@@ -1088,7 +1220,6 @@ Resources:
                 else
                 case "$ORG_SOURCE_URL" in
                   s3://*)
-                    # SigV4 with the task role. No AWS CLI, no package install, no internet path.
                     if [ -z "${!AWS_CONTAINER_CREDENTIALS_RELATIVE_URI:-}" ]; then
                       echo "s3:// needs a task role. Set OrgBucketName." >&2
                       exit 1
@@ -1176,12 +1307,44 @@ Resources:
               awslogs-group: !Ref LogGroup
               awslogs-region: !Ref AWS::Region
               awslogs-stream-prefix: bootstrap
+        - !If
+          - OrleansPostgres
+          - Name: orleans-schema
+            Image: public.ecr.aws/docker/library/postgres:16-alpine
+            Essential: false
+            EntryPoint: [/bin/sh, -c]
+            Command:
+              - !FindInMap [Orleans, Schema, Sh]
+            Environment:
+              - Name: PGHOST
+                Value: !GetAtt Db.Endpoint.Address
+              - Name: PGDATABASE
+                Value: !Ref DbName
+              - Name: PGUSER
+                Value: !Ref DbMasterUsername
+              - Name: PGSSLMODE
+                Value: require
+            Secrets:
+              - Name: PGPASSWORD
+                ValueFrom: !Sub '${DbSecret}:password::'
+            LogConfiguration:
+              LogDriver: awslogs
+              Options:
+                awslogs-group: !Ref LogGroup
+                awslogs-region: !Ref AWS::Region
+                awslogs-stream-prefix: orleans-schema
+          - !Ref AWS::NoValue
         - Name: aorg-server
           Image: !Ref ImageUri
           Essential: true
           DependsOn:
             - ContainerName: bootstrap
               Condition: SUCCESS
+            - !If
+              - OrleansPostgres
+              - ContainerName: orleans-schema
+                Condition: SUCCESS
+              - !Ref AWS::NoValue
           PortMappings:
             - ContainerPort: 8080
             - ContainerPort: 8081
@@ -1211,11 +1374,16 @@ Resources:
             - Name: AORG_MOCK_TOOLS
               Value: 'true'
             - Name: AORG_CLUSTER
-              Value: !Ref ClusterMode
+              Value: !If [UseOrleans, orleans, !Ref ClusterMode]
+            - !If
+              - UseOrleans
+              - Name: ORLEANS_PROVIDER
+                Value: !Ref OrleansProvider
+              - !Ref AWS::NoValue
             - Name: AORG_APPROVALS
               Value: deferred
             - Name: AORG_UI
-              Value: 'true'
+              Value: !If [UseOrleans, 'false', 'true']
             - Name: AORG_ADMIN_PORT
               Value: !If [AdminPort, '8081', '']
             - Name: AWS_REGION
@@ -1254,6 +1422,11 @@ Resources:
               ValueFrom: !Ref AdminKeySecret
             - Name: AORG_CLUSTER_SECRET
               ValueFrom: !Ref ClusterSecret
+            - !If
+              - UseOrleans
+              - Name: ORLEANS_STORAGE_CONN
+                ValueFrom: !Ref OrleansConnSecret
+              - !Ref AWS::NoValue
             - !If
               - InjectAzureSecret
               - Name: AZURE_CLIENT_SECRET
@@ -1341,7 +1514,11 @@ Outputs:
   ExecRoleArn:
     Description: ECS execution role. It pulls the image and reads the generated secrets.
     Value: !GetAtt ExecRole.Arn
+  OrleansConnSecretName:
+    Condition: UseOrleans
+    Description: Secrets Manager name of ORLEANS_STORAGE_CONN.
+    Value: !Sub '${AWS::StackName}/orleans-conn'
   TaskRoleArn:
     Condition: NeedTaskRole
-    Description: ECS task role. Bedrock actions when ModelProvider=bedrock or EnableBedrock=true. s3:GetObject when OrgBucketName is set.
+    Description: ECS task role for Bedrock and for s3:GetObject when OrgBucketName is set.
     Value: !GetAtt TaskRole.Arn

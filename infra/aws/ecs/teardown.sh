@@ -14,7 +14,7 @@ source "$SCRIPT_DIR/../lib.sh"
 STACK="${STACK:-aorg-ecs}"
 aws_cli cloudformation delete-stack --stack-name "$STACK"
 aws_cli cloudformation wait stack-delete-complete --stack-name "$STACK"
-for name in "${STACK}/db" "${STACK}/admin-api-key" "${STACK}/cluster-secret" "${STACK}/azure-client-secret"; do
+for name in "${STACK}/db" "${STACK}/admin-api-key" "${STACK}/cluster-secret" "${STACK}/azure-client-secret" "${STACK}/orleans-conn" "${STACK}/redis-auth"; do
   aws_cli secretsmanager delete-secret \
     --secret-id "$name" \
     --force-delete-without-recovery >/dev/null 2>&1 || true

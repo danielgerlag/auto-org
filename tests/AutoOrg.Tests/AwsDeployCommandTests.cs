@@ -200,7 +200,7 @@ public class AwsDeployCommandTests
         Assert.Equal("dev", AwsDeploy.RegionProfileName("dev", "prod"));
         Assert.Equal("default", AwsDeploy.RegionProfileName(null, " "));
         Assert.Equal(
-            ["auto-org/db", "auto-org/admin-api-key", "auto-org/cluster-secret", "auto-org/azure-client-secret"],
+            ["auto-org/db", "auto-org/admin-api-key", "auto-org/cluster-secret", "auto-org/azure-client-secret", "auto-org/orleans-conn", "auto-org/redis-auth"],
             AwsDeploy.SecretIds("auto-org"));
         Assert.False(AwsDeploy.NeedsTemplateUpload(new string('a', 100)));
         Assert.True(AwsDeploy.NeedsTemplateUpload(new string('a', AwsDeploy.TemplateBodyLimit + 1)));
@@ -240,6 +240,15 @@ public class AwsDeployCommandTests
         Assert.Equal("bedrock", plan.Parameters.Single(parameter => parameter.Key == "ModelProvider").Value);
         Assert.Equal("auto-org-deploy-123", plan.Parameters.Single(parameter => parameter.Key == "OrgBucketName").Value);
         Assert.DoesNotContain(plan.Parameters, parameter => parameter.Key == "DesiredCount");
+    }
+
+    [Fact]
+    public void CallerCidr_RejectsRotatingEgress()
+    {
+        Assert.Equal("203.0.113.4/32", AwsDeploy.CidrFromCheckIpBodies(["203.0.113.4\n", "203.0.113.4"]));
+        var ex = Assert.Throws<InvalidOperationException>(() => AwsDeploy.CidrFromCheckIpBodies(["203.0.113.4", "198.51.100.7"]));
+        Assert.Contains("--allowed-cidr", ex.Message);
+        Assert.Contains("198.51.100.7/32", ex.Message);
     }
 
     [Fact]
