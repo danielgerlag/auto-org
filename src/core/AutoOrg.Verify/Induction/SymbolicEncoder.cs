@@ -1,0 +1,1068 @@
+using System.Globalization;
+using System.Text;
+using AutoOrg.Core;
+
+namespace AutoOrg.Verify.Induction;
+
+/// <summary>`Real` is an IEEE-754 double (runtime `double`); `Int` a 32-bit runtime `int`.</summary>
+internal enum SSort { Bool, Int, Real, Str, Set, Record }
+
+/// <summary>A symbolic `.aorg` runtime value: an SMT term plus its sort (sets carry a cardinality term).</summary>
+internal sealed class SVal
+{
+    public SSort Sort { get; }
+    public string Term { get; }
+    public string? Card { get; }
+    public IReadOnlyDictionary<string, SVal>? Fields { get; }
+
+    private SVal(SSort sort, string term, string? card, IReadOnlyDictionary<string, SVal>? fields)
+    {
+        Sort = sort;
+        Term = term;
+        Card = card;
+        Fields = fields;
+    }
+
+    public static SVal Bool(string term) => new(SSort.Bool, term, null, null);
+    public static SVal Int(string term) => new(SSort.Int, term, null, null);
+    public static SVal Real(string term) => new(SSort.Real, term, null, null);
+    public static SVal Str(string term) => new(SSort.Str, term, null, null);
+    public static SVal Set(string arr, string card) => new(SSort.Set, arr, card, null);
+    public static SVal Record(IReadOnlyDictionary<string, SVal> fields) => new(SSort.Record, "<record>", null, fields);
+}
+
+/// <summary>Raised when a construct cannot be encoded soundly; the affected obligation is reported as unsupported, never as proved.</summary>
+public sealed class EncodingUnsupportedException(string message) : Exception(message);
+
+internal static class Smt
+{
+    /// <summary>
+    /// Strings are an uninterpreted sort: the encoding only needs equality (and set membership). Each literal is a
+    /// distinct constant; values produced by unmodelled string functions are fresh. This avoids the (incomplete)
+    /// string theory entirely and keeps queries decidable.
+    /// </summary>
+    public const string StrSort = "AStr";
+    public const string EmptySet = "((as const (Array AStr Bool)) false)";
+
+    public static string SortName(SSort s) => s switch
+    {
+        SSort.Bool => "Bool",
+        SSort.Int => "Int",
+        SSort.Real => Fp,
+        SSort.Str => StrSort,
+        SSort.Set => "(Array AStr Bool)",
+        _ => throw new EncodingUnsupportedException("records have no SMT sort")
+    };
+
+    /// <summary>Runtime numbers are IEEE-754 doubles (int32 arithmetic is exact in them; overflow aborts the turn).</summary>
+    public const string Fp = "(_ FloatingPoint 11 53)";
+
+    /// <summary>The exact double <paramref name="d"/> as an SMT-LIB floating-point literal (bit pattern).</summary>
+    public static string Num(double d)
+    {
+        long bits = BitConverter.DoubleToInt64Bits(d);
+        var sign = (bits >> 63) & 1;
+        var exp = Convert.ToString((bits >> 52) & 0x7FF, 2).PadLeft(11, '0');
+        var sig = Convert.ToString(bits & 0xFFFFFFFFFFFFFL, 2).PadLeft(52, '0');
+        return $"(fp #b{sign} #b{exp} #b{sig})";
+    }
+
+    public static string Int(long v) => v < 0 ? $"(- {-(System.Numerics.BigInteger)v})" : v.ToString(CultureInfo.InvariantCulture);
+
+    /// <summary>An int converted to double (exact for 32-bit ints).</summary>
+    public static string IntToFp(string intTerm) => $"((_ to_fp 11 53) RNE (to_real {intTerm}))";
+
+    public static string And(params string[] xs)
+    {
+        var parts = xs.Where(x => x != "true").ToList();
+        if (parts.Any(p => p == "false")) return "false";
+        return parts.Count switch { 0 => "true", 1 => parts[0], _ => "(and " + string.Join(" ", parts) + ")" };
+    }
+
+    public static string Or(IEnumerable<string> xs)
+    {
+        var parts = xs.Where(x => x != "false").ToList();
+        if (parts.Any(p => p == "true")) return "true";
+        return parts.Count switch { 0 => "false", 1 => parts[0], _ => "(or " + string.Join(" ", parts) + ")" };
+    }
+
+    public static string Or(params string[] xs) => Or((IEnumerable<string>)xs);
+    public static string Not(string x) => x switch { "true" => "false", "false" => "true", _ => $"(not {x})" };
+    public static string Implies(string a, string b) => a == "true" ? b : a == "false" ? "true" : $"(=> {a} {b})";
+    public static string Ite(string c, string a, string b) => c == "true" ? a : c == "false" ? b : a == b ? a : $"(ite {c} {a} {b})";
+
+    /// <summary>Exact SMT-LIB real for a double (the shortest round-trip decimal, or the exact binary rational).</summary>
+    public static string Real(double d)
+    {
+        if (double.IsNaN(d) || double.IsInfinity(d)) throw new EncodingUnsupportedException($"non-finite numeric literal {d}");
+        var abs = Math.Abs(d);
+        string text;
+        var r = abs.ToString("R", CultureInfo.InvariantCulture);
+        if (!r.Contains('E', StringComparison.OrdinalIgnoreCase))
+        {
+            text = r.Contains('.') ? r : r + ".0";
+        }
+        else
+        {
+            // abs = mantissa * 2^exp exactly.
+            long bits = BitConverter.DoubleToInt64Bits(abs);
+            int rawExp = (int)((bits >> 52) & 0x7FF);
+            long mantissa = bits & 0xFFFFFFFFFFFFFL;
+            if (rawExp == 0) rawExp++; else mantissa |= 1L << 52;
+            int exp = rawExp - 1075;
+            var m = new System.Numerics.BigInteger(mantissa);
+            text = exp >= 0
+                ? (m << exp).ToString(CultureInfo.InvariantCulture) + ".0"
+                : $"(/ {m.ToString(CultureInfo.InvariantCulture)}.0 {(System.Numerics.BigInteger.One << -exp).ToString(CultureInfo.InvariantCulture)}.0)";
+        }
+        return d < 0 ? $"(- {text})" : text;
+    }
+
+}
+
+/// <summary>Accumulates SMT-LIB declarations and assertions for one solver block.</summary>
+internal sealed class SmtScript
+{
+    private readonly StringBuilder _pending = new($"(declare-sort {Smt.StrSort} 0)\n");
+    private readonly HashSet<string> _globals = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, string> _literals = new(StringComparer.Ordinal);
+    private int _counter;
+
+    /// <summary>String literals and their (pairwise distinct) constants.</summary>
+    public IReadOnlyDictionary<string, string> Literals => _literals;
+
+    public string Lit(string value)
+    {
+        if (_literals.TryGetValue(value, out var name)) return name;
+        name = $"str!{_literals.Count}";
+        _pending.Append($"(declare-const {name} {Smt.StrSort})\n");
+        foreach (var other in _literals.Values)
+            _pending.Append($"(assert (not (= {name} {other})))\n");
+        _literals[value] = name;
+        return name;
+    }
+
+    public string Fresh(string hint, string sort)
+    {
+        var name = $"{Sanitize(hint)}!{_counter++}";
+        _pending.Append("(declare-const ").Append(name).Append(' ').Append(sort).AppendLine(")");
+        return name;
+    }
+
+    public bool DeclareGlobal(string name, string sort)
+    {
+        if (!_globals.Add(name)) return false;
+        _pending.Append("(declare-const ").Append(name).Append(' ').Append(sort).AppendLine(")");
+        return true;
+    }
+
+    public void Assert(string term)
+    {
+        if (term == "true") return;
+        _pending.Append("(assert ").Append(term).AppendLine(")");
+    }
+
+    /// <summary>Binds <paramref name="term"/> to a fresh named constant to keep terms small.</summary>
+    public string Define(string hint, string sort, string term)
+    {
+        if (IsSimple(term)) return term;
+        var name = Fresh(hint, sort);
+        Assert($"(= {name} {term})");
+        return name;
+    }
+
+    public string Flush()
+    {
+        var s = _pending.ToString();
+        _pending.Clear();
+        return s;
+    }
+
+    private static bool IsSimple(string term) => !term.Contains(' ', StringComparison.Ordinal);
+
+    private static string Sanitize(string hint)
+    {
+        var sb = new StringBuilder();
+        foreach (var c in hint)
+            sb.Append(char.IsAsciiLetterOrDigit(c) || c is '_' or '.' ? c : '_');
+        if (sb.Length == 0 || char.IsAsciiDigit(sb[0])) sb.Insert(0, 'v');
+        return sb.ToString();
+    }
+}
+
+/// <summary>One `emit` reached during symbolic execution, guarded by its path condition.</summary>
+internal sealed record EmitSite(string MsgType, IReadOnlyDictionary<string, SVal> Payload, string PathCondition, IReadOnlyList<string> Targets, int Ordinal);
+
+internal sealed class SymState
+{
+    public Dictionary<string, SVal> Fields { get; init; } = new(StringComparer.Ordinal);
+    // null value = local defined on only some paths (unusable after the merge)
+    public Dictionary<string, SVal?> Locals { get; init; } = new(StringComparer.Ordinal);
+    // Reentrancy bookkeeping mirroring OrgStepKernel's _preSuspendFieldWrites / _preSuspendSetAdds.
+    public Dictionary<string, string> Written { get; init; } = new(StringComparer.Ordinal);
+    public Dictionary<string, SVal> WrittenValue { get; init; } = new(StringComparer.Ordinal);
+    public Dictionary<string, List<SetAdd>> Adds { get; init; } = new(StringComparer.Ordinal);
+
+    public SymState Clone() => new()
+    {
+        Fields = new(Fields, StringComparer.Ordinal),
+        Locals = new(Locals, StringComparer.Ordinal),
+        Written = new(Written, StringComparer.Ordinal),
+        WrittenValue = new(WrittenValue, StringComparer.Ordinal),
+        Adds = Adds.ToDictionary(kv => kv.Key, kv => new List<SetAdd>(kv.Value), StringComparer.Ordinal)
+    };
+}
+
+internal sealed record SetAdd(string Element, string Condition);
+
+internal sealed class HandlerRun
+{
+    public required SymState Final { get; init; }
+    public required List<EmitSite> Emits { get; init; }
+    public required List<(string Label, SVal Value)> Observables { get; init; }
+    /// <summary>True for executions the encoding does not model faithfully; no property is claimed for them.</summary>
+    public required string Untrusted { get; init; }
+}
+
+/// <summary>
+/// Encodes `.aorg` expressions and handler bodies into SMT-LIB2, mirroring <see cref="OrgStepKernel"/> /
+/// <see cref="ExprEvaluator"/> semantics. Every approximation is an over-approximation of runtime behaviour:
+/// values the runtime would reject (evaluation errors, failed `require`/`ensures`, which roll the turn back and
+/// therefore trivially preserve state predicates) are either pruned or replaced by unconstrained fresh values.
+/// </summary>
+internal sealed class SymbolicEncoder
+{
+    private const double EqEpsilon = 1e-9;
+    private readonly OrgSpec _spec;
+    private readonly SmtScript _s;
+    private readonly Dictionary<string, DecisionDecl> _decisions;
+    private readonly Dictionary<string, JudgeDecl> _judges;
+    private readonly Dictionary<string, ExternFnDecl> _externs;
+    private readonly Dictionary<string, ToolDecl> _tools;
+    private readonly Dictionary<string, MsgDecl> _messages;
+
+    public SymbolicEncoder(OrgSpec spec, SmtScript script)
+    {
+        _spec = spec;
+        _s = script;
+        _decisions = spec.Decisions.ToDictionary(d => d.Name, StringComparer.Ordinal);
+        _judges = spec.Judges.ToDictionary(j => j.Name, StringComparer.Ordinal);
+        _externs = spec.ExternFunctions.ToDictionary(f => f.Name, StringComparer.Ordinal);
+        _tools = spec.Tools.ToDictionary(t => t.Name, StringComparer.Ordinal);
+        _messages = spec.Messages.ToDictionary(m => m.Name, StringComparer.Ordinal);
+    }
+
+    public SmtScript Script => _s;
+
+    private List<(string Cond, string Label)>? _untrusted;
+    private string _reach = "true";
+    private List<string>? _aborts;
+
+    // ---------------------------------------------------------------- sorts & fresh values
+
+    /// <summary>
+    /// Runtime value types: `Int` values are 32-bit ints (int + int is `checked`; overflow aborts the turn), `Float`,
+    /// judge outputs and tunables are IEEE-754 doubles, and int/double mixes are computed in doubles — as in
+    /// <see cref="ExprEvaluator"/>. Messages are assumed to carry values of their declared field types.
+    /// </summary>
+    public static SSort SortOfType(string typeName) => typeName switch
+    {
+        "Bool" => SSort.Bool,
+        "Int" => SSort.Int,
+        "Float" => SSort.Real,
+        _ when typeName.StartsWith("Set<", StringComparison.Ordinal) => SSort.Set,
+        _ => SSort.Str
+    };
+
+    private const long IntMin = int.MinValue;
+    private const long IntMax = int.MaxValue;
+
+    private static string IntInRange(string t) => $"(and (>= {t} {Smt.Int(IntMin)}) (<= {t} {IntMax}))";
+
+    public SVal Fresh(SSort sort, string hint)
+    {
+        switch (sort)
+        {
+            case SSort.Set:
+                var arr = _s.Fresh(hint, Smt.SortName(SSort.Set));
+                var card = _s.Fresh(hint + ".card", "Int");
+                _s.Assert($"(>= {card} 0)");
+                _s.Assert($"(=> (= {arr} {Smt.EmptySet}) (= {card} 0))");
+                return SVal.Set(arr, card);
+            case SSort.Record:
+                throw new EncodingUnsupportedException($"cannot create an unconstrained record for '{hint}'");
+            case SSort.Int:
+                var i = _s.Fresh(hint, "Int");
+                _s.Assert(IntInRange(i));
+                return SVal.Int(i);
+            default:
+                var name = _s.Fresh(hint, Smt.SortName(sort));
+                return sort switch { SSort.Bool => SVal.Bool(name), SSort.Real => SVal.Real(name), _ => SVal.Str(name) };
+        }
+    }
+
+    public SVal FreshOfType(string typeName, string hint)
+    {
+        if (typeName == "Judgment") throw new EncodingUnsupportedException($"untyped Judgment value '{hint}'");
+        return Fresh(SortOfType(typeName), hint);
+    }
+
+    public SVal FreshPayload(MsgDecl? msg, string hint)
+    {
+        var fields = new Dictionary<string, SVal>(StringComparer.Ordinal);
+        if (msg is not null)
+            foreach (var f in msg.Fields)
+                fields[f.Name] = FreshOfType(f.TypeName, $"{hint}.{f.Name}");
+        return SVal.Record(fields);
+    }
+
+    public Dictionary<string, SVal> FreshState(ActorDecl actor, string hint)
+    {
+        var st = new Dictionary<string, SVal>(StringComparer.Ordinal);
+        foreach (var f in actor.StateFields)
+            st[f.Name] = FreshOfType(f.TypeName, $"{hint}.{f.Name}");
+        return st;
+    }
+
+    /// <summary>The concrete initial state (field defaults), as constants.</summary>
+    public Dictionary<string, SVal> InitialState(ActorDecl actor)
+    {
+        var empty = new Dictionary<string, object?>(StringComparer.Ordinal);
+        var st = new Dictionary<string, SVal>(StringComparer.Ordinal);
+        foreach (var f in actor.StateFields)
+        {
+            var v = ExprEvaluator.Evaluate(f.DefaultValue, empty);
+            st[f.Name] = Constant(v, f.TypeName, $"{actor.Name}.{f.Name} default");
+        }
+        return st;
+    }
+
+    private SVal Constant(object? v, string typeName, string what)
+    {
+        var sort = SortOfType(typeName);
+        switch (sort)
+        {
+            case SSort.Bool when v is bool b: return SVal.Bool(b ? "true" : "false");
+            case SSort.Int when v is int i: return SVal.Int(Smt.Int(i));
+            case SSort.Real when v is double or float or decimal: return SVal.Real(Smt.Num(ExprEvaluator.ToDouble(v)));
+            case SSort.Str when v is string s: return SVal.Str(_s.Lit(s));
+            case SSort.Set when v is IEnumerable<string> items:
+                var distinct = items.Distinct(StringComparer.Ordinal).ToList();
+                var arr = distinct.Aggregate(Smt.EmptySet, (acc, e) => $"(store {acc} {_s.Lit(e)} true)");
+                return SVal.Set(arr, Smt.Int(distinct.Count));
+            default:
+                throw new EncodingUnsupportedException(
+                    $"{what} = '{v ?? "null"}' ({v?.GetType().Name ?? "null"}) does not match declared type {typeName}");
+        }
+    }
+
+    // ---------------------------------------------------------------- coercions (ExprEvaluator semantics)
+
+    public string ToBool(SVal v) => v.Sort switch
+    {
+        SSort.Bool => v.Term,
+        SSort.Str => Fresh(SSort.Bool, "tobool").Term, // bool.TryParse(str): arbitrary
+        _ => "true" // non-null objects are truthy
+    };
+
+    private static bool IsNumber(SVal v) => v.Sort is SSort.Int or SSort.Real;
+
+    /// <summary>ExprEvaluator.ToDouble: ints convert exactly; anything else parses or aborts (arbitrary double).</summary>
+    public string ToDouble(SVal v) => v.Sort switch
+    {
+        SSort.Real => v.Term,
+        SSort.Int => Smt.IntToFp(v.Term),
+        _ => Fresh(SSort.Real, "todouble").Term
+    };
+
+    public string ToStr(SVal v) => v.Sort switch
+    {
+        SSort.Str => v.Term,
+        SSort.Bool => $"(ite {v.Term} {_s.Lit("True")} {_s.Lit("False")})",
+        _ => Fresh(SSort.Str, "tostr").Term
+    };
+
+    // ExprEvaluator.ValuesEqual: numbers compare as Math.Abs(ToDouble(a) - ToDouble(b)) < 1e-9.
+    private string NumEq(SVal a, SVal b)
+        => a.Sort == SSort.Int && b.Sort == SSort.Int
+            ? $"(= {a.Term} {b.Term})"
+            : $"(fp.lt (fp.abs (fp.sub RNE {ToDouble(a)} {ToDouble(b)})) {Smt.Num(EqEpsilon)})";
+
+    private string ValuesEqual(SVal a, SVal b)
+    {
+        if (IsNumber(a) && IsNumber(b)) return NumEq(a, b);
+        return (a.Sort, b.Sort) switch
+        {
+            (SSort.Str, SSort.Str) or (SSort.Bool, SSort.Bool) => $"(= {a.Term} {b.Term})",
+            (SSort.Bool, SSort.Str) or (SSort.Str, SSort.Bool) => $"(= {ToStr(a)} {ToStr(b)})",
+            (SSort.Set, SSort.Set) => $"(= {a.Term} {b.Term})",
+            (SSort.Int or SSort.Real, SSort.Bool) or (SSort.Bool, SSort.Int or SSort.Real) => "false",
+            _ => Fresh(SSort.Bool, "eq").Term
+        };
+    }
+
+    /// <summary>
+    /// Records a condition under which the runtime throws (e.g. checked int overflow). Inside a handler the turn rolls
+    /// back, so such executions are pruned; elsewhere the mathematical value is kept (an over-approximation).
+    /// </summary>
+    private void AbortsWhen(string cond)
+    {
+        if (_aborts is not null && cond != "false") _aborts.Add(Smt.And(_reach, cond));
+    }
+
+    private SVal Arith(string op, SVal l, SVal r)
+    {
+        if (l.Sort == SSort.Int && r.Sort == SSort.Int)
+        {
+            var t = _s.Define("int" + (op == "+" ? "add" : "sub"), "Int", $"({op} {l.Term} {r.Term})");
+            AbortsWhen(Smt.Not(IntInRange(t)));
+            return SVal.Int(t);
+        }
+        return SVal.Real($"({(op == "+" ? "fp.add" : "fp.sub")} RNE {ToDouble(l)} {ToDouble(r)})");
+    }
+
+    private SVal Compare(string op, SVal l, SVal r)
+    {
+        if (l.Sort == SSort.Int && r.Sort == SSort.Int) return SVal.Bool($"({op} {l.Term} {r.Term})");
+        var fop = op switch { "<" => "fp.lt", "<=" => "fp.leq", ">" => "fp.gt", _ => "fp.geq" };
+        return SVal.Bool($"({fop} {ToDouble(l)} {ToDouble(r)})");
+    }
+
+    // ---------------------------------------------------------------- expressions
+
+    /// <summary>Resolves an identifier; null means "unbound" which the runtime renders as the symbol's own name.</summary>
+    public delegate SVal? Lookup(string name);
+
+    public SVal Encode(Expr expr, Lookup lookup, TunableBinding? tunables = null)
+    {
+        switch (expr)
+        {
+            case LiteralExpr lit:
+                return lit.Value switch
+                {
+                    bool b => SVal.Bool(b ? "true" : "false"),
+                    string s => SVal.Str(_s.Lit(s)),
+                    null => throw new EncodingUnsupportedException("null literal"),
+                    int i => SVal.Int(Smt.Int(i)),
+                    long l when l >= IntMin && l <= IntMax => SVal.Int(Smt.Int(l)),
+                    var n when ExprEvaluator.IsNumeric(n) => SVal.Real(Smt.Num(ExprEvaluator.ToDouble(n))),
+                    var o => throw new EncodingUnsupportedException($"literal '{o}'")
+                };
+
+            case TunableExpr tun:
+                if (tunables is not null && tunables.TryResolve(tun, out var tv)) return SVal.Real(tv);
+                return SVal.Real(Smt.Num(tun.DefaultVal));
+
+            case IdentExpr id:
+                return lookup(id.Name) ?? SVal.Str(_s.Lit(id.Name));
+
+            case MemberExpr mem:
+            {
+                var target = Encode(mem.Target, lookup, tunables);
+                if (target.Sort == SSort.Record && target.Fields!.TryGetValue(mem.Member, out var fv)) return fv;
+                throw new EncodingUnsupportedException($"member access '.{mem.Member}' on a value without that field");
+            }
+
+            case SetLiteralExpr set:
+            {
+                var elems = set.Elements.Select(e => ToStr(Encode(e, lookup, tunables))).ToList();
+                return SetOf(elems);
+            }
+
+            case UnaryExpr { Op: "!" } un:
+                return SVal.Bool(Smt.Not(ToBool(Encode(un.Operand, lookup, tunables))));
+
+            case UnaryExpr { Op: "-" } un:
+            {
+                var v = Encode(un.Operand, lookup, tunables);
+                // `-oi` is unchecked in C#: -int.MinValue == int.MinValue.
+                if (v.Sort == SSort.Int)
+                    return SVal.Int($"(ite (= {v.Term} {Smt.Int(IntMin)}) {v.Term} (- {v.Term}))");
+                return SVal.Real($"(fp.neg {ToDouble(v)})");
+            }
+
+            case BinaryExpr bin:
+                return EncodeBinary(bin, lookup, tunables);
+
+            case CallExpr call:
+                return EncodeCall(call, lookup, tunables);
+
+            default:
+                throw new EncodingUnsupportedException($"expression {expr.GetType().Name}");
+        }
+    }
+
+    public SVal SetOf(IReadOnlyList<string> elems)
+    {
+        var arr = elems.Aggregate(Smt.EmptySet, (acc, e) => $"(store {acc} {e} true)");
+        var cardTerms = new List<string>();
+        for (int i = 0; i < elems.Count; i++)
+        {
+            var distinctFromPrev = Smt.And(Enumerable.Range(0, i).Select(j => $"(not (= {elems[i]} {elems[j]}))").ToArray());
+            cardTerms.Add(Smt.Ite(distinctFromPrev, "1", "0"));
+        }
+        var card = cardTerms.Count == 0 ? "0" : cardTerms.Count == 1 ? cardTerms[0] : $"(+ {string.Join(" ", cardTerms)})";
+        return SVal.Set(arr, card);
+    }
+
+    private SVal EncodeBinary(BinaryExpr bin, Lookup lookup, TunableBinding? tunables)
+    {
+        if (bin.Op is "&&" or "||" or "implies")
+        {
+            var l = ToBool(Encode(bin.Left, lookup, tunables));
+            var r = ToBool(Encode(bin.Right, lookup, tunables));
+            return SVal.Bool(bin.Op switch
+            {
+                "&&" => Smt.And(l, r),
+                "||" => Smt.Or(l, r),
+                _ => Smt.Implies(l, r)
+            });
+        }
+
+        var lv = Encode(bin.Left, lookup, tunables);
+        var rv = Encode(bin.Right, lookup, tunables);
+        switch (bin.Op)
+        {
+            case "==": return SVal.Bool(ValuesEqual(lv, rv));
+            case "!=": return SVal.Bool(Smt.Not(ValuesEqual(lv, rv)));
+            case "<" or "<=" or ">" or ">=": return Compare(bin.Op, lv, rv);
+            case "+" or "-": return Arith(bin.Op, lv, rv);
+            case "in":
+                return SVal.Bool(rv.Sort == SSort.Set ? $"(select {rv.Term} {ToStr(lv)})" : "false");
+            case "subset_of":
+                if (lv.Sort != SSort.Set || rv.Sort != SSort.Set) return SVal.Bool("false");
+                return SVal.Bool($"(forall ((x!s AStr)) (=> (select {lv.Term} x!s) (select {rv.Term} x!s)))");
+            default:
+                throw new EncodingUnsupportedException($"binary operator '{bin.Op}'");
+        }
+    }
+
+    private SVal EncodeCall(CallExpr call, Lookup lookup, TunableBinding? tunables)
+    {
+        var args = call.Args.Select(a => Encode(a, lookup, tunables)).ToList();
+        switch (call.FuncName)
+        {
+            case "is_empty":
+                if (args.Count == 0) return SVal.Bool("false");
+                return SVal.Bool(args[0].Sort switch
+                {
+                    SSort.Set => $"(= {args[0].Term} {Smt.EmptySet})",
+                    SSort.Str => $"(= {args[0].Term} {_s.Lit("")})",
+                    _ => "false"
+                });
+            case "non_empty" or "not_empty":
+                if (args.Count == 0) return SVal.Bool("false");
+                return SVal.Bool(args[0].Sort switch
+                {
+                    SSort.Set => $"(not (= {args[0].Term} {Smt.EmptySet}))",
+                    SSort.Str => $"(not (= {args[0].Term} {_s.Lit("")}))",
+                    _ => "true"
+                });
+            case "size" or "len" or "count" when args.Count == 1:
+                switch (args[0].Sort)
+                {
+                    case SSort.Set: return SVal.Int(args[0].Card!);
+                    case SSort.Str:
+                        var n = Fresh(SSort.Int, "len"); // string contents are not modelled
+                        _s.Assert($"(>= {n.Term} 0)");
+                        return n;
+                    default: return SVal.Int("0");
+                }
+            case "min" or "max" when args.Count == 2:
+            {
+                var (a, b) = (args[0], args[1]);
+                if (a.Sort == SSort.Int && b.Sort == SSort.Int)
+                    return SVal.Int($"(ite ({(call.FuncName == "min" ? "<=" : ">=")} {a.Term} {b.Term}) {a.Term} {b.Term})");
+                var (da, db) = (ToDouble(a), ToDouble(b));
+                return SVal.Real($"(ite ({(call.FuncName == "min" ? "fp.leq" : "fp.geq")} {da} {db}) {da} {db})");
+            }
+            case "abs" when args.Count == 1:
+            {
+                var a = args[0];
+                if (a.Sort == SSort.Int)
+                {
+                    AbortsWhen($"(= {a.Term} {Smt.Int(IntMin)})"); // Math.Abs(int.MinValue) throws
+                    return SVal.Int($"(ite (< {a.Term} 0) (- {a.Term}) {a.Term})");
+                }
+                return SVal.Real($"(fp.abs {ToDouble(a)})");
+            }
+            default:
+                // Unknown calls render `string.Join(":", args)`: modelled as an arbitrary string.
+                return Fresh(SSort.Str, "call_" + call.FuncName);
+        }
+    }
+
+    /// <summary>`state predicate` over one actor instance (`forall x in Actor: P`), as the runtime evaluates it.</summary>
+    public string EncodeStatePredicate(Expr predicate, string quantVar, IReadOnlyDictionary<string, SVal> fields)
+    {
+        var rec = SVal.Record(fields);
+        return ToBool(Encode(predicate, n => n == quantVar ? rec : null));
+    }
+
+    /// <summary>A message predicate (`forall m in Msg: P`).</summary>
+    public string EncodeMessagePredicate(Expr predicate, string quantVar, SVal payload)
+        => ToBool(Encode(predicate, n => n == quantVar ? payload : null));
+
+    // ---------------------------------------------------------------- decisions & judges
+
+    internal sealed class TunableBinding
+    {
+        private readonly Dictionary<TunableExpr, string> _map = new(ReferenceEqualityComparer.Instance);
+        public void Add(TunableExpr t, string term) => _map[t] = term;
+        public bool TryResolve(TunableExpr t, out string term) => _map.TryGetValue(t, out term!);
+    }
+
+    private TunableBinding BindDecisionTunables(DecisionDecl dec)
+    {
+        var exprs = dec.Utility is not null
+            ? dec.Utility.HardConstraints.Concat(dec.Utility.Terms.Select(t => t.ValueExpr))
+            : dec.Rows.SelectMany(r => new[] { r.Condition, r.Result });
+        var binding = new TunableBinding();
+        int idx = 0;
+        foreach (var t in exprs.SelectMany(ExprEvaluator.TunablesInEvaluationOrder))
+        {
+            var name = $"tunable!{SanitizeName(dec.Name)}!{idx}";
+            // Without an override the runtime uses the default (even if outside the range); overrides stay in [min, max].
+            if (_s.DeclareGlobal(name, Smt.Fp))
+                _s.Assert($"(or (fp.eq {name} {Smt.Num(t.DefaultVal)}) (and (fp.geq {name} {Smt.Num(t.MinVal)}) (fp.leq {name} {Smt.Num(t.MaxVal)})))");
+            binding.Add(t, name);
+            idx++;
+        }
+        return binding;
+    }
+
+    private static string SanitizeName(string s) => new(s.Select(c => char.IsAsciiLetterOrDigit(c) ? c : '_').ToArray());
+
+    public SVal EncodeDecision(DecisionDecl dec, IReadOnlyList<SVal> args)
+    {
+        var env = new Dictionary<string, SVal>(StringComparer.Ordinal);
+        for (int i = 0; i < dec.Params.Count && i < args.Count; i++) env[dec.Params[i].Name] = args[i];
+        return EncodeDecisionWithEnv(dec, env, 0);
+    }
+
+    private SVal EncodeDecisionWithEnv(DecisionDecl dec, IReadOnlyDictionary<string, SVal> env, int depth)
+    {
+        if (depth > 8) throw new EncodingUnsupportedException($"decision nesting too deep at '{dec.Name}'");
+        var tun = BindDecisionTunables(dec);
+        SVal? Lookup(string n) => env.TryGetValue(n, out var v) ? v : null;
+
+        if (dec.HitPolicy == "utility" && dec.Utility is not null)
+        {
+            var hard = Smt.And(dec.Utility.HardConstraints.Select(h => ToBool(Encode(h, Lookup, tun))).ToArray());
+            // score = 0.0; score += w * clamp((raw - min) / span, 0, 1) — in doubles, in declaration order.
+            var score = Smt.Num(0);
+            foreach (var term in dec.Utility.Terms)
+            {
+                var raw = ToDouble(Encode(term.ValueExpr, Lookup, tun));
+                double span = term.MaxVal - term.MinVal;
+                string norm;
+                if (span <= 0) norm = Smt.Num(0);
+                else
+                {
+                    var q = _s.Define($"{dec.Name}.norm", Smt.Fp, $"(fp.div RNE (fp.sub RNE {raw} {Smt.Num(term.MinVal)}) {Smt.Num(span)})");
+                    norm = $"(ite (fp.lt {q} {Smt.Num(0)}) {Smt.Num(0)} (ite (fp.gt {q} {Smt.Num(1)}) {Smt.Num(1)} {q}))";
+                }
+                score = _s.Define($"{dec.Name}.score", Smt.Fp, $"(fp.add RNE {score} (fp.mul RNE {Smt.Num(term.Weight)} {norm}))");
+            }
+            // Math.Round(score, 6) moves the value by at most half a unit of the 6th decimal (plus rounding slack).
+            var rounded = Fresh(SSort.Real, $"{dec.Name}.rounded").Term;
+            _s.Assert($"(fp.leq (fp.abs (fp.sub RNE {rounded} {score})) {Smt.Num(1e-6)})");
+            return SVal.Real(Smt.Ite(hard, rounded, Smt.Num(-1.0)));
+        }
+
+        if (dec.HitPolicy == "protocol" && dec.Protocol is not null)
+        {
+            if (dec.Protocol.ApproversDecisionName is not null && _decisions.TryGetValue(dec.Protocol.ApproversDecisionName, out var inner))
+                return EncodeDecisionWithEnv(inner, env, depth + 1);
+            return SetOf(dec.Protocol.StaticApprovers.Select(_s.Lit).ToList());
+        }
+
+        if (dec.HitPolicy == "collect")
+        {
+            var arr = Smt.EmptySet;
+            foreach (var row in dec.Rows)
+            {
+                var c = ToBool(Encode(row.Condition, Lookup, tun));
+                IEnumerable<string> elems = row.Result is SetLiteralExpr sl
+                    ? sl.Elements.Select(e => ToStr(Encode(e, Lookup, tun)))
+                    : Encode(row.Result, Lookup, tun) is { Sort: not SSort.Set } scalar
+                        ? [ToStr(scalar)]
+                        : throw new EncodingUnsupportedException($"collect decision '{dec.Name}' with a non-literal set result");
+                foreach (var e in elems)
+                    arr = $"(store {arr} {e} (or (select {arr} {e}) {c}))";
+            }
+            var named = _s.Define($"{dec.Name}.collect", Smt.SortName(SSort.Set), arr);
+            var card = _s.Fresh($"{dec.Name}.card", "Int");
+            _s.Assert($"(>= {card} 0)");
+            return SVal.Set(named, card);
+        }
+
+        // first / unique (and any other row policy): first matching row.
+        var rows = dec.Rows.Select(r => (Cond: ToBool(Encode(r.Condition, Lookup, tun)), Res: Encode(r.Result, Lookup, tun))).ToList();
+        if (rows.Count == 0) throw new EncodingUnsupportedException($"decision '{dec.Name}' has no rows");
+        var sort = rows[0].Res.Sort;
+        if (rows.Any(r => r.Res.Sort != sort) || sort == SSort.Record)
+            throw new EncodingUnsupportedException($"decision '{dec.Name}' rows return values of different types");
+        // `unique` with zero/several matches throws and rolls the turn back, so any value is a sound stand-in.
+        // Other policies return null when no row matches; null is not modelled, so such executions are untrusted.
+        if (dec.HitPolicy != "unique" && !dec.Rows.Any(r => r.Condition is LiteralExpr { Value: true }))
+        {
+            if (_untrusted is null)
+                throw new EncodingUnsupportedException($"decision '{dec.Name}' may match no row (null result)");
+            var noMatch = _s.Define($"{dec.Name}.nomatch", "Bool", Smt.Not(Smt.Or(rows.Select(r => r.Cond))));
+            _untrusted.Add((Smt.And(_reach, noMatch), $"decision {dec.Name} matched no row (null result; not modelled)"));
+        }
+        var result = Fresh(sort, $"{dec.Name}.nomatch");
+        for (int i = rows.Count - 1; i >= 0; i--)
+            result = MergeVal(rows[i].Cond, rows[i].Res, result, $"{dec.Name}.result");
+        return result;
+    }
+
+    /// <summary>
+    /// Judge drivers return `{status, <noul>: double, <choice>: {value, confidence}, <score>: {score, confidence}}`
+    /// without validating the model's numbers or labels, so every value is unconstrained (the judge is demonic too).
+    /// </summary>
+    public SVal FreshJudgment(JudgeDecl judge, string hint)
+    {
+        var fields = new Dictionary<string, SVal>(StringComparer.Ordinal)
+        {
+            ["status"] = Fresh(SSort.Str, $"{hint}.status")
+        };
+        foreach (var q in judge.Questions)
+        {
+            fields[q.Name] = q switch
+            {
+                NoulQuestion => Fresh(SSort.Real, $"{hint}.{q.Name}"),
+                ChoiceQuestion => SVal.Record(new Dictionary<string, SVal>(StringComparer.Ordinal)
+                {
+                    ["value"] = Fresh(SSort.Str, $"{hint}.{q.Name}.value"),
+                    ["confidence"] = Fresh(SSort.Real, $"{hint}.{q.Name}.confidence")
+                }),
+                ScoreQuestion => SVal.Record(new Dictionary<string, SVal>(StringComparer.Ordinal)
+                {
+                    ["score"] = Fresh(SSort.Real, $"{hint}.{q.Name}.score"),
+                    ["confidence"] = Fresh(SSort.Real, $"{hint}.{q.Name}.confidence")
+                }),
+                _ => throw new EncodingUnsupportedException($"judge question kind {q.GetType().Name}")
+            };
+        }
+        return SVal.Record(fields);
+    }
+    // ---------------------------------------------------------------- merging
+
+    public SVal MergeVal(string c, SVal a, SVal b, string hint)
+    {
+        if (ReferenceEquals(a, b)) return a;
+        if (a.Sort != b.Sort) throw new EncodingUnsupportedException($"'{hint}' has different types on different paths");
+        switch (a.Sort)
+        {
+            case SSort.Set:
+                return SVal.Set(
+                    _s.Define(hint, Smt.SortName(SSort.Set), Smt.Ite(c, a.Term, b.Term)),
+                    _s.Define(hint + ".card", "Int", Smt.Ite(c, a.Card!, b.Card!)));
+            case SSort.Record:
+                if (!a.Fields!.Keys.OrderBy(k => k).SequenceEqual(b.Fields!.Keys.OrderBy(k => k)))
+                    throw new EncodingUnsupportedException($"'{hint}' holds differently-shaped records on different paths");
+                return SVal.Record(a.Fields.ToDictionary(kv => kv.Key, kv => MergeVal(c, kv.Value, b.Fields[kv.Key], hint + "." + kv.Key), StringComparer.Ordinal));
+            default:
+                var term = _s.Define(hint, Smt.SortName(a.Sort), Smt.Ite(c, a.Term, b.Term));
+                return a.Sort switch { SSort.Bool => SVal.Bool(term), SSort.Int => SVal.Int(term), SSort.Real => SVal.Real(term), _ => SVal.Str(term) };
+        }
+    }
+
+    private SVal? TryMergeVal(string c, SVal? a, SVal? b, string hint)
+    {
+        if (a is null || b is null) return null;
+        try { return MergeVal(c, a, b, hint); }
+        catch (EncodingUnsupportedException) { return null; }
+    }
+
+    private SymState Merge(string c, SymState t, SymState e)
+    {
+        var m = new SymState();
+        foreach (var (f, tv) in t.Fields) m.Fields[f] = MergeVal(c, tv, e.Fields[f], f);
+        foreach (var name in t.Locals.Keys.Union(e.Locals.Keys))
+        {
+            t.Locals.TryGetValue(name, out var a);
+            e.Locals.TryGetValue(name, out var b);
+            m.Locals[name] = TryMergeVal(c, a, b, name);
+        }
+        foreach (var f in t.Written.Keys.Union(e.Written.Keys))
+        {
+            var wa = t.Written.GetValueOrDefault(f, "false");
+            var wb = e.Written.GetValueOrDefault(f, "false");
+            m.Written[f] = Smt.Ite(c, wa, wb);
+            var va = t.WrittenValue.GetValueOrDefault(f) ?? e.WrittenValue.GetValueOrDefault(f);
+            var vb = e.WrittenValue.GetValueOrDefault(f) ?? va;
+            if (va is not null && vb is not null) m.WrittenValue[f] = MergeVal(c, va, vb, f + ".w");
+        }
+        foreach (var f in t.Adds.Keys.Union(e.Adds.Keys))
+        {
+            var la = t.Adds.GetValueOrDefault(f) ?? [];
+            var lb = e.Adds.GetValueOrDefault(f) ?? [];
+            int common = 0;
+            while (common < la.Count && common < lb.Count && ReferenceEquals(la[common], lb[common])) common++;
+            var merged = la.Take(common).ToList();
+            merged.AddRange(la.Skip(common).Select(x => new SetAdd(x.Element, Smt.And(c, x.Condition))));
+            merged.AddRange(lb.Skip(common).Select(x => new SetAdd(x.Element, Smt.And(Smt.Not(c), x.Condition))));
+            m.Adds[f] = merged;
+        }
+        return m;
+    }
+
+    // ---------------------------------------------------------------- handlers
+
+    /// <summary>
+    /// Symbolically executes <paramref name="handler"/> from <paramref name="pre"/>. Rolled-back turns (failed
+    /// `require`/`stash_until`/`ensures`, ExternalIrreversible calls binding a result) leave state unchanged, so the
+    /// encoding asserts their negation under <paramref name="guard"/> and only committed executions remain.
+    /// For reentrant handlers, <paramref name="yieldState"/> supplies the arbitrary committed state the turn is
+    /// rebased onto at each suspension point (judge / extern / pre-commit tool call).
+    /// </summary>
+    public HandlerRun RunHandler(
+        ActorDecl actor,
+        ActorHandler handler,
+        IReadOnlyDictionary<string, SVal> pre,
+        SVal key,
+        SVal payload,
+        string guard,
+        string prefix,
+        Func<int, Dictionary<string, SVal>>? yieldState)
+    {
+        bool reentrant = actor.IsReentrant || handler.IsReentrant;
+        var ctx = new RunCtx(actor, handler, key, payload, guard, prefix, reentrant ? yieldState : null);
+        _untrusted = [];
+        _aborts = [];
+        var st = new SymState { Fields = new Dictionary<string, SVal>(pre, StringComparer.Ordinal) };
+        if (reentrant)
+        {
+            foreach (var f in actor.StateFields)
+            {
+                st.Written[f.Name] = "false";
+                st.WrittenValue[f.Name] = pre[f.Name];
+                st.Adds[f.Name] = [];
+            }
+        }
+        st = ExecBlock(handler.Body, st, "true", ctx);
+        var untrusted = _untrusted;
+        _untrusted = null;
+        // Executions that throw (checked overflow, Math.Abs(int.MinValue)) roll the turn back: prune them.
+        foreach (var a in _aborts) _s.Assert(Smt.Not(a));
+        _aborts = null;
+        _reach = "true";
+        foreach (var (cond, label) in untrusted)
+            ctx.Observables.Add((label, SVal.Bool(cond)));
+        return new HandlerRun
+        {
+            Final = st,
+            Emits = ctx.Emits,
+            Observables = ctx.Observables,
+            Untrusted = _s.Define($"{prefix}.untrusted", "Bool", Smt.Or(untrusted.Select(u => u.Cond)))
+        };
+    }
+
+    private sealed class RunCtx(ActorDecl actor, ActorHandler handler, SVal key, SVal payload, string guard, string prefix, Func<int, Dictionary<string, SVal>>? yieldState)
+    {
+        public ActorDecl Actor { get; } = actor;
+        public ActorHandler Handler { get; } = handler;
+        public SVal Key { get; } = key;
+        public SVal Payload { get; } = payload;
+        public string Guard { get; } = guard;
+        public string Prefix { get; } = prefix;
+        public Func<int, Dictionary<string, SVal>>? YieldState { get; } = yieldState;
+        public int Yields { get; set; }
+        public List<EmitSite> Emits { get; } = [];
+        public List<(string, SVal)> Observables { get; } = [];
+        public int Counter { get; set; }
+    }
+
+    private Lookup EnvOf(SymState st, RunCtx ctx) => name =>
+    {
+        if (st.Locals.TryGetValue(name, out var local))
+            return local ?? throw new EncodingUnsupportedException($"local '{name}' is only defined on some paths");
+        if (ctx.Actor.KeyBy is not null && name == ctx.Actor.KeyBy.Name) return ctx.Key;
+        if (name == ctx.Handler.ParamName) return ctx.Payload;
+        return st.Fields.TryGetValue(name, out var fv) ? fv : null;
+    };
+
+    private void Assume(RunCtx ctx, string pc, string cond) => _s.Assert(Smt.Implies(Smt.And(ctx.Guard, pc), cond));
+
+    private SymState ExecBlock(IReadOnlyList<ActorStmt> stmts, SymState st, string pc, RunCtx ctx)
+    {
+        foreach (var stmt in stmts)
+            st = Exec(stmt, st, pc, ctx);
+        return st;
+    }
+
+    private SymState Exec(ActorStmt stmt, SymState st, string pc, RunCtx ctx)
+    {
+        var env = EnvOf(st, ctx);
+        _reach = Smt.And(ctx.Guard, pc);
+        switch (stmt)
+        {
+            case RequireStmt req:
+                Assume(ctx, pc, ToBool(Encode(req.Condition, env)));
+                return st;
+
+            case StashUntilStmt su:
+                // Unsatisfied => the envelope is stashed with the committed state untouched.
+                Assume(ctx, pc, ToBool(Encode(su.Condition, env)));
+                return st;
+
+            case AssignStmt asg:
+            {
+                var v = Encode(asg.Value, env);
+                var next = st.Clone();
+                if (st.Fields.TryGetValue(asg.TargetField, out var current))
+                {
+                    if (asg.SetAdd && current.Sort == SSort.Set)
+                    {
+                        var elem = _s.Define($"{ctx.Prefix}.{asg.TargetField}.elem", Smt.StrSort, ToStr(v));
+                        var arr = _s.Define($"{ctx.Prefix}.{asg.TargetField}", Smt.SortName(SSort.Set), $"(store {current.Term} {elem} true)");
+                        var card = _s.Define($"{ctx.Prefix}.{asg.TargetField}.card", "Int", $"(+ {current.Card} (ite (select {current.Term} {elem}) 0 1))");
+                        next.Fields[asg.TargetField] = SVal.Set(arr, card);
+                        if (next.Adds.TryGetValue(asg.TargetField, out var adds)) adds.Add(new SetAdd(elem, "true"));
+                    }
+                    else
+                    {
+                        if (v.Sort != current.Sort)
+                            throw new EncodingUnsupportedException(
+                                $"assignment of a {v.Sort} value to state field '{asg.TargetField}' ({current.Sort})");
+                        next.Fields[asg.TargetField] = v;
+                        if (next.Written.ContainsKey(asg.TargetField))
+                        {
+                            next.Written[asg.TargetField] = "true";
+                            next.WrittenValue[asg.TargetField] = v;
+                            next.Adds[asg.TargetField] = [];
+                        }
+                    }
+                }
+                else
+                {
+                    next.Locals[asg.TargetField] = v;
+                }
+                return next;
+            }
+
+            case LetJudgeStmt lj:
+            {
+                if (!_judges.TryGetValue(lj.JudgeName, out var jd)) throw new EncodingUnsupportedException($"unknown judge '{lj.JudgeName}'");
+                foreach (var a in lj.Args) Encode(a, env);
+                var next = MaybeYield(st, ctx);
+                var j = FreshJudgment(jd, $"{ctx.Prefix}.{lj.VarName}");
+                next.Locals[lj.VarName] = j;
+                ctx.Observables.Add(($"judge {lj.JudgeName} -> {lj.VarName}", j));
+                return next;
+            }
+
+            case LetDecideStmt ld:
+            {
+                if (!_decisions.TryGetValue(ld.DecisionName, out var dec)) throw new EncodingUnsupportedException($"unknown decision '{ld.DecisionName}'");
+                var args = ld.Args.Select(a => Encode(a, env)).ToList();
+                var r = EncodeDecision(dec, args);
+                var next = st.Clone();
+                next.Locals[ld.VarName] = r;
+                ctx.Observables.Add(($"decide {ld.DecisionName} -> {ld.VarName}", r));
+                return next;
+            }
+
+            case LetExternStmt le:
+            {
+                if (!_externs.TryGetValue(le.ExternName, out var ext)) throw new EncodingUnsupportedException($"unknown extern '{le.ExternName}'");
+                var args = le.Args.Select(a => Encode(a, env)).ToList();
+                var next = MaybeYield(st, ctx);
+                var result = FreshOfType(ext.ReturnType, $"{ctx.Prefix}.{le.VarName}");
+                if (ext.Ensures is not null)
+                {
+                    var ensEnv = new Dictionary<string, SVal>(StringComparer.Ordinal);
+                    for (int i = 0; i < args.Count; i++)
+                        ensEnv[i < ext.Params.Count ? ext.Params[i].Name : $"arg{i}"] = args[i];
+                    ensEnv["result"] = result;
+                    // A failed postcondition rolls the turn back (ENSURES_VIOLATION).
+                    Assume(ctx, pc, ToBool(Encode(ext.Ensures, n => ensEnv.TryGetValue(n, out var v) ? v : null)));
+                }
+                next.Locals[le.VarName] = result;
+                ctx.Observables.Add(($"extern {le.ExternName} -> {le.VarName}", result));
+                return next;
+            }
+
+            case LetCallStmt lc:
+            {
+                if (!_tools.TryGetValue(lc.ToolName, out var tool)) throw new EncodingUnsupportedException($"unknown tool '{lc.ToolName}'");
+                var op = tool.OpDecls.FirstOrDefault(o => o.Name == lc.OpName)
+                         ?? throw new EncodingUnsupportedException($"unknown op '{lc.ToolName}.{lc.OpName}'");
+                foreach (var a in lc.Args) Encode(a, env);
+                if (tool.Effect == EffectKind.ExternalIrreversible)
+                {
+                    if (lc.VarName is not null) Assume(ctx, pc, "false"); // AORG012 contract violation => rollback
+                    return st;
+                }
+                var next = MaybeYield(st, ctx);
+                if (lc.VarName is not null)
+                {
+                    var result = FreshOfType(op.ReturnType, $"{ctx.Prefix}.{lc.VarName}");
+                    next.Locals[lc.VarName] = result;
+                    ctx.Observables.Add(($"call {lc.ToolName}.{lc.OpName} -> {lc.VarName}", result));
+                }
+                return next;
+            }
+
+            case EmitStmt em:
+            {
+                if (!_messages.TryGetValue(em.MsgType, out var md)) throw new EncodingUnsupportedException($"unknown message '{em.MsgType}'");
+                var payload = new Dictionary<string, SVal>(StringComparer.Ordinal);
+                for (int i = 0; i < md.Fields.Count; i++)
+                    payload[md.Fields[i].Name] = i < em.Args.Count
+                        ? Encode(em.Args[i], env)
+                        : FreshOfType(md.Fields[i].TypeName, $"{ctx.Prefix}.{em.MsgType}.{md.Fields[i].Name}");
+                ctx.Emits.Add(new EmitSite(em.MsgType, payload, pc, em.Targets, ctx.Emits.Count));
+                return st;
+            }
+
+            case IfStmt ifs:
+            {
+                var c = _s.Define($"{ctx.Prefix}.cond", "Bool", ToBool(Encode(ifs.Condition, env)));
+                var t = ExecBlock(ifs.ThenBranch, st.Clone(), Smt.And(pc, c), ctx);
+                var e = ExecBlock(ifs.ElseBranch, st.Clone(), Smt.And(pc, Smt.Not(c)), ctx);
+                return Merge(c, t, e);
+            }
+
+            case AppendMemoryStmt or CurateMemoryStmt or RequestApprovalStmt or EscalateStmt
+                or ScheduleTimerStmt or CancelTimerStmt or ScheduleReminderStmt or CancelReminderStmt:
+                return st; // outbox-only effects: no actor-state change
+
+            default:
+                throw new EncodingUnsupportedException($"statement {stmt.GetType().Name}");
+        }
+    }
+
+    /// <summary>
+    /// Reentrant suspension: the turn resumes on an arbitrary committed state (other turns for the same key may have
+    /// committed meanwhile) with this turn's pre-suspension writes and set-adds re-applied, exactly like
+    /// <see cref="OrgStepKernel.TurnSession.RebaseState"/>.
+    /// </summary>
+    private SymState MaybeYield(SymState st, RunCtx ctx)
+    {
+        if (ctx.YieldState is null) return st.Clone();
+        int k = ctx.Yields++;
+        var fresh = ctx.YieldState(k);
+        foreach (var (f, v) in fresh) ctx.Observables.Add(($"resumed-on #{k + 1} {f}", v));
+        var next = st.Clone();
+        foreach (var f in ctx.Actor.StateFields)
+        {
+            var name = f.Name;
+            var w = st.Written[name];
+            var basis = MergeVal(w, st.WrittenValue[name], fresh[name], $"{ctx.Prefix}.rebase.{name}");
+            if (basis.Sort == SSort.Set && st.Adds[name].Count > 0)
+            {
+                var arr = st.Adds[name].Aggregate(basis.Term, (acc, a) => $"(store {acc} {a.Element} (or (select {acc} {a.Element}) {a.Condition}))");
+                var namedArr = _s.Define($"{ctx.Prefix}.rebase.{name}", Smt.SortName(SSort.Set), arr);
+                var card = _s.Fresh($"{ctx.Prefix}.rebase.{name}.card", "Int");
+                _s.Assert($"(>= {card} 0)");
+                basis = SVal.Set(namedArr, card);
+            }
+            next.Fields[name] = basis;
+        }
+        return next;
+    }
+}

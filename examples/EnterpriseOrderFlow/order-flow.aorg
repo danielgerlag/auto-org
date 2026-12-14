@@ -9,13 +9,15 @@ org EnterpriseOrderFlow version "1.0.0" {
 
   domain Intake from "./domains/intake.aorg" {
     exports: [OrderApproved]
-    guarantees: [OrderValidated]
+    // Proven by `aorg prove` for every OrderApproved that Intake emits (all keys, all payload values).
+    guarantee OrderValidated: forall m in OrderApproved: m.amount > 0 && m.amount <= 5000
   }
 
   domain Fulfillment from "./domains/fulfillment.aorg" {
     imports: [OrderApproved]
     exports: [ShipmentDispatched]
-    assumes: [OrderValidated]
+    // Fulfillment relies only on what it needs; `aorg prove` checks Intake's guarantee entails it.
+    assume PositiveOrders: forall m in OrderApproved: m.amount > 0
     guarantees: [ShipmentCommitted]
   }
 

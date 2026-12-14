@@ -233,6 +233,25 @@ public static class StaticAnalyzer
                             $"Domain '{d.Name}' assumes '{assump}', which is not guaranteed by any peer domain."));
                 }
 
+                // AORG023: predicate contracts must name a declared message on the right side of the domain interface.
+                // (Semantic discharge — guarantee proofs and assumption entailment — is done by `aorg prove`.)
+                foreach (var c in d.ContractList)
+                {
+                    if (!msgNames.Contains(c.MsgType))
+                        diags.Add(new StaticDiagnostic("ERROR", "AORG023",
+                            $"Domain '{d.Name}' {c.Kind} '{c.Name}' quantifies over undeclared message '{c.MsgType}'."));
+                    else if (c.Kind == DomainContract.GuaranteeKind && !d.ExportsMsgs.Contains(c.MsgType))
+                        diags.Add(new StaticDiagnostic("ERROR", "AORG023",
+                            $"Domain '{d.Name}' guarantees '{c.Name}' over '{c.MsgType}', which it does not export."));
+                    else if (c.Kind == DomainContract.AssumeKind && !d.ImportsMsgs.Contains(c.MsgType))
+                        diags.Add(new StaticDiagnostic("ERROR", "AORG023",
+                            $"Domain '{d.Name}' assumes '{c.Name}' over '{c.MsgType}', which it does not import."));
+                    else if (c.Kind == DomainContract.AssumeKind && !spec.Domains.Any(p => p.Name != d.Name && p.ExportsMsgs.Contains(c.MsgType)
+                                 && p.ContractList.Any(g => g.Kind == DomainContract.GuaranteeKind && g.MsgType == c.MsgType)))
+                        diags.Add(new StaticDiagnostic("ERROR", "AORG023",
+                            $"Domain '{d.Name}' assumes '{c.Name}' over '{c.MsgType}', but no peer domain exporting it declares a predicate guarantee."));
+                }
+
                 // AORG024: Restricted memory cannot be exported across domain boundaries
                 foreach (var expMem in d.ExportsMemories)
                 {

@@ -52,8 +52,8 @@ aorg verify examples/SalesOrg/sales-org.aorg
 # Optional: export .tla + .cfg for TLC / Apalache model checking
 aorg verify examples/SalesOrg/sales-org.aorg --emit-tla /tmp/tla-out
 
-# Optional: run unbounded Z3 SMT proofs in Python
-cd src/langgraph && .venv/bin/pytest -v
+# Optional: unbounded inductive proofs (all keys, all payload values; needs z3/cvc5 or pip install z3-solver)
+aorg prove examples/SalesOrg/sales-org.aorg
 ```
 
 Because `OrgModelChecker` treats every AI `agent` as adversarially prompt-injected (demonic non-determinism within its declared `emits`), passing `aorg verify` proves your safety `invariant`s hold regardless of what any LLM outputs.

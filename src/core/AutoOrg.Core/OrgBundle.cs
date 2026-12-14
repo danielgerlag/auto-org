@@ -121,7 +121,10 @@ public sealed record OrgBundle(
                 .Append(string.Join(",", d.ExportsMsgs.OrderBy(x => x, StringComparer.Ordinal))).Append('|')
                 .Append(string.Join(",", d.ImportsMsgs.OrderBy(x => x, StringComparer.Ordinal))).Append('|')
                 .Append(string.Join(",", d.Assumes.OrderBy(x => x, StringComparer.Ordinal))).Append('|')
-                .AppendLine(string.Join(",", d.Guarantees.OrderBy(x => x, StringComparer.Ordinal)));
+                .Append(string.Join(",", d.Guarantees.OrderBy(x => x, StringComparer.Ordinal)))
+                .AppendLine(d.ContractList.Count == 0 ? "" : "|" + string.Join(";", d.ContractList
+                    .OrderBy(c => c.Kind, StringComparer.Ordinal).ThenBy(c => c.Name, StringComparer.Ordinal)
+                    .Select(c => $"{c.Kind}:{c.Name}:{c.QuantifierVar}:{c.MsgType}:{LawCanonical.Expr(c.Predicate)}")));
         foreach (var m in spec.Migrations.OrderBy(x => x.FromVersion, StringComparer.Ordinal))
             lawCanonical.Append("MIG:").Append(m.FromVersion).Append(':')
                 .AppendLine(string.Join(";", m.ActorRules.OrderBy(r => r.ActorName, StringComparer.Ordinal)
@@ -266,6 +269,10 @@ public sealed record OrgBundle(
                 Temporals = v.Temporals.Select(t => t with { Predicate = NormExpr(t.Predicate) }).ToList()
             }).ToList(),
             ExternFns = s.ExternFns?.Select(f => f with { Ensures = f.Ensures is null ? null : NormExpr(f.Ensures) }).ToList(),
+            DomainDecls = s.DomainDecls?.Select(d => d with
+            {
+                Contracts = d.Contracts?.Select(c => c with { Predicate = NormExpr(c.Predicate) }).ToList()
+            }).ToList(),
             MigrateDecls = s.MigrateDecls?.Select(m => m with
             {
                 ActorRules = m.ActorRules.Select(r => r with

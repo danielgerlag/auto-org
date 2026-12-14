@@ -37,6 +37,8 @@ verify EnterpriseSafety {
 - **`invariant <Name>: always <expr>`**: Global safety invariant without an actor quantifier, typically over `correlation_cost` or `correlation_tokens`.
 - **`temporal <Name>: eventually forall <var> in <Actor>: <expr>`**: Liveness property checked on terminal states and strongly connected cycles (with weak fairness).
 
+`aorg verify` checks these clauses within `bounds`. `aorg prove` (or `aorg verify --backend induction`) proves every `invariant ... forall <var> in <Actor>` **without bounds** — for all keys, all payload values and all interleavings — by induction over actor turns, prints counterexamples to induction with solver-checked strengthening lemmas, and reports real bugs as traces from the initial state. `bounds` and `world_emit` are not needed for it. Global and `temporal` clauses stay bounded-only. See [Unbounded proofs](/verification#unbounded-proofs-aorg-prove).
+
 ---
 
 ## Learn loops (`learn`)
@@ -87,21 +89,22 @@ budget OrderBudget {
 
 ## Domains (`domain`)
 
-Splits large organizations across versioned `.aorg` bounded-context modules with explicit message/memory boundaries and assume-guarantee contracts verified compositionally by `CompositionalVerifier`.
+Splits large organizations across versioned `.aorg` bounded-context modules with explicit message/memory boundaries and assume-guarantee contracts. `CompositionalVerifier` verifies each domain in isolation (`aorg verify`); `aorg prove` proves predicate contracts unboundedly.
 
 ```aorg
 // File-backed domain (merges declarations from ./domains/intake.aorg)
 domain Intake from "./domains/intake.aorg" {
   exports: [OrderApproved]
-  guarantees: [OrderValidated]
+  // Proven for every OrderApproved that Intake's actors emit
+  guarantee OrderValidated: forall m in OrderApproved: m.amount > 0 && m.amount <= 5000
 }
 
-// Consumer domain assuming peer guarantee
+// Consumer domain: the assumption constrains imported OrderApproved payloads in its proofs
 domain Fulfillment from "./domains/fulfillment.aorg" {
   imports: [OrderApproved]
   exports: [ShipmentDispatched]
-  assumes: [OrderValidated]
-  guarantees: [ShipmentCommitted]
+  assume PositiveOrders: forall m in OrderApproved: m.amount > 0
+  guarantees: [ShipmentCommitted]   // tag-only contract (not proven)
 }
 
 // Inline domain grouping existing actors/agents
@@ -123,6 +126,10 @@ domain Governance {
 | `agents` | - | Agent names belonging to this domain (auto-populated when using `from`). |
 | `assume` | `assumes` | Contract tags that must be discharged by at least one peer domain's `guarantee` (`AORG023`; self-discharge is rejected). |
 | `guarantee` | `guarantees` | Contract tags provided to peer domains. |
+| `guarantee <Name>: forall <m> in <Msg>: <expr>` | - | Predicate contract over an **exported** message (`AORG023`). `aorg prove` proves it at every `emit <Msg>` of the domain's actors (an agent emitting `<Msg>` violates it). The name is also a guarantee tag. |
+| `assume <Name>: forall <m> in <Msg>: <expr>` | - | Predicate contract over an **imported** message; a peer domain exporting `<Msg>` must declare a predicate guarantee (`AORG023`). `aorg prove` discharges it by checking that every exporting peer's proven guarantees entail it, and uses it to constrain `<Msg>` payloads in handlers whose senders all live in such peers. |
+
+Predicate contracts may be circular (domain A assumes what B guarantees and vice versa): each contract is a per-message safety predicate, so the proofs compose by induction over message causality. A legacy `assumes: [X]` naming a peer's predicate `guarantee X: ...` adopts that predicate.
 
 Cyclic `domain ... from "..."` references raise a parse error.
 

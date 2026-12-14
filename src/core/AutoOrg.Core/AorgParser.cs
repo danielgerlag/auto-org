@@ -28,6 +28,16 @@ public sealed class AorgParser
         return new AorgParser(tokens, baseDirectory, baseDirectory).ParseOrg();
     }
 
+    /// <summary>Parses a standalone `.aorg` expression (e.g. a proposed invariant lemma).</summary>
+    public static Expr ParseExpression(string source)
+    {
+        var parser = new AorgParser(Tokenize(source), null);
+        var expr = parser.ParseExpr();
+        if (parser.Peek().Kind != "EOF")
+            throw new FormatException($"Unexpected trailing input '{parser.Peek().Text}' in expression.");
+        return expr;
+    }
+
     public static OrgSpec ParseFile(string filePath)
     {
         var fullPath = Path.GetFullPath(filePath);
@@ -1489,6 +1499,7 @@ public sealed class AorgParser
         var domAgents = new List<string>();
         var assumes = new List<string>();
         var guarantees = new List<string>();
+        var contracts = new List<DomainContract>();
 
         if (Match("from"))
         {
@@ -1542,9 +1553,11 @@ public sealed class AorgParser
                 exportsMems.AddRange(subDom.ExportsMemories);
                 assumes.AddRange(subDom.Assumes);
                 guarantees.AddRange(subDom.Guarantees);
+                contracts.AddRange(subDom.ContractList);
             }
             if (!Match("{"))
-                return new DomainDecl(name, exportsMsgs, importsMsgs, exportsMems, domActors, domAgents, assumes, guarantees, sourcePath);
+                return new DomainDecl(name, exportsMsgs, importsMsgs, exportsMems, domActors, domAgents, assumes, guarantees, sourcePath,
+                    contracts.Count > 0 ? contracts : null);
         }
         else
         {
@@ -1571,13 +1584,33 @@ public sealed class AorgParser
             else if (Match("exports_memories") || Match("exports_memory")) exportsMems.AddRange(ParseListOfIdOrStr());
             else if (Match("actors")) domActors.AddRange(ParseListOfIdOrStr());
             else if (Match("agents")) domAgents.AddRange(ParseListOfIdOrStr());
+            else if ((Peek().Text is "assume" or "guarantee") && Peek(1).Kind == "IDENT")
+                contracts.Add(ParseDomainContract(guarantees));
             else if (Match("assume") || Match("assumes")) assumes.AddRange(ParseListOfIdOrStr());
             else if (Match("guarantee") || Match("guarantees")) guarantees.AddRange(ParseListOfIdOrStr());
             else throw new FormatException($"Line {Peek().Line}: Unexpected field '{Peek().Text}' inside domain '{name}'");
             Match(",");
         }
         Expect("}");
-        return new DomainDecl(name, exportsMsgs, importsMsgs, exportsMems, domActors, domAgents, assumes, guarantees, sourcePath);
+        return new DomainDecl(name, exportsMsgs, importsMsgs, exportsMems, domActors, domAgents, assumes, guarantees, sourcePath,
+            contracts.Count > 0 ? contracts : null);
+    }
+
+    /// <summary>`guarantee Name: forall m in Msg: <predicate>` / `assume Name: forall m in Msg: <predicate>`.</summary>
+    private DomainContract ParseDomainContract(List<string> guaranteeTags)
+    {
+        var kind = Next().Text == "guarantee" ? DomainContract.GuaranteeKind : DomainContract.AssumeKind;
+        var cname = ExpectIdent();
+        Expect(":");
+        Expect("forall");
+        var qvar = ExpectIdent();
+        Expect("in");
+        var msgType = ExpectIdent();
+        Expect(":");
+        var pred = ParseExpr();
+        // Predicate guarantees are guarantees: keep the legacy tag list in sync for name-based tooling.
+        if (kind == DomainContract.GuaranteeKind && !guaranteeTags.Contains(cname)) guaranteeTags.Add(cname);
+        return new DomainContract(kind, cname, qvar, msgType, pred);
     }
 
     private WorldDecl ParseWorld()

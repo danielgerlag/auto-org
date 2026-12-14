@@ -1,10 +1,11 @@
 """
-Real Z3 SMT Formal Verifier consuming structured `OrgBundle` JSON directly.
-Proves TWO classes of properties impossible for finite point-testing:
-  1. Universal Decision-Table Completeness, Overlap Freedom, and Monotonicity across
-     CONTINUOUS `tunable(default, min..max)` intervals (`z3.Real`).
-  2. Apalache-style Symbolic Bounded Model Checking (SMT-BMC) over UNBOUNDED integer domains
-     (e.g., proving `HighRefundRequiresManager` for ALL `refund_usd in (-inf, +inf)`).
+Z3 SMT checks for decision tables, consuming structured `OrgBundle` JSON directly:
+universal completeness and overlap freedom of `table(first|unique)` decisions across
+CONTINUOUS `tunable(default, min..max)` intervals (`z3.Real`).
+
+Unbounded proofs of actor invariants and assume/guarantee contracts are generic and live in
+the .NET verifier (`aorg prove`, `AutoOrg.Verify.Induction`), which encodes every handler body
+into SMT-LIB2 — nothing here is specific to any example spec.
 """
 from __future__ import annotations
 
@@ -169,55 +170,3 @@ def verify_decision_table_z3(dec: dict[str, Any], enums: dict[str, list[str]]) -
 
     return results
 
-
-def verify_refund_monotonicity_and_unbounded_safety_z3(bundle: dict[str, Any]) -> list[SmtCheckResult]:
-    """
-    Demonstrates Apalache-style Z3 SMT-BMC over UNBOUNDED integer `refund_usd in (-inf, +inf)`
-    using the actual compiled `RefundTier` decision rows from `desk.orgir.json`.
-    """
-    ir = bundle["ir"]
-    dec = next(d for d in ir["decisions"] if d["name"] == "RefundTier")
-
-    def tier_rank(usd_var: z3.ArithRef) -> z3.ArithRef:
-        # Compile `table(first)` rows into nested Z3 If expressions: ReplyOnly=0, AutoPay=1, NeedsManager=2
-        rank_map = {"ReplyOnly": 0, "AutoPay": 1, "NeedsManager": 2}
-        expr = z3.IntVal(-1)
-        for row in reversed(dec["rows"]):
-            cond = _compile_expr_to_z3(row["condition"], {"usd": usd_var}, [], "RefundTier", [0])
-            res_val = rank_map[str(row["result"]["value"])]
-            expr = z3.If(cond, z3.IntVal(res_val), expr)
-        return expr
-
-    out: list[SmtCheckResult] = []
-
-    # Property 1: Monotonicity — for ALL unbounded integers u1 <= u2, governance tier NEVER decreases!
-    u1, u2 = z3.Ints("u1 u2")
-    s_mono = z3.Solver()
-    s_mono.add(u1 <= u2)
-    s_mono.add(tier_rank(u1) > tier_rank(u2))
-    out.append(SmtCheckResult("RefundTier:UnboundedMonotonicity", s_mono.check() == z3.unsat))
-
-    # Property 2: Unbounded 3-step Symbolic BMC of RefundGateActor (demonic SupportAgent proposing ANY int refund!)
-    # State variables across steps 0..2:
-    #   Step 0 -> 1: Agent proposes arbitrary unbounded integer `proposed_usd`
-    #   Step 1 -> 2: Optional Manager approval (`mgr_approved`)
-    proposed_usd = z3.Int("proposed_usd")
-    mgr_approved = z3.Bool("mgr_approved")
-
-    tier = tier_rank(proposed_usd)
-    paid_step1 = tier == 1  # AutoPay
-    refund_step1 = z3.If(paid_step1, proposed_usd, z3.IntVal(0))
-    mgr_in_approvals_step1 = z3.BoolVal(False)
-
-    paid_step2 = z3.Or(paid_step1, z3.And(tier == 2, mgr_approved))
-    refund_step2 = z3.If(paid_step1, refund_step1, z3.If(z3.And(tier == 2, mgr_approved), proposed_usd, z3.IntVal(0)))
-    mgr_in_approvals_step2 = z3.And(tier == 2, mgr_approved)
-
-    inv1 = z3.Implies(z3.And(paid_step1, refund_step1 > 100), mgr_in_approvals_step1)
-    inv2 = z3.Implies(z3.And(paid_step2, refund_step2 > 100), mgr_in_approvals_step2)
-
-    s_bmc = z3.Solver()
-    s_bmc.add(z3.Not(z3.And(inv1, inv2)))
-    out.append(SmtCheckResult("RefundGateActor:UnboundedIntSafetyBMC", s_bmc.check() == z3.unsat))
-
-    return out
