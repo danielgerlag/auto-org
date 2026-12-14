@@ -123,7 +123,7 @@ See [No-Code Server (`aorg-server`)](./server.md) for the full HTTP API, OpenAPI
 
 ## 2. Passwordless auth with Managed Identity
 
-Both `AutoOrg.Runtime.Foundry` (`.NET`) and `autoorg-langgraph` (`Python`) authenticate to Microsoft Foundry through `DefaultAzureCredential` scoped to `https://cognitiveservices.azure.com/.default`:
+By default, both `AutoOrg.Runtime.Foundry` (`.NET`) and `autoorg-langgraph` (`Python`) authenticate to Microsoft Foundry through `DefaultAzureCredential` scoped to `https://cognitiveservices.azure.com/.default`. For direct runtime configuration with a resource key, see [Runtimes](./runtimes.md).
 - **Locally.** Picks up your `az login` session automatically.
 - **In Azure.** Picks up the Container App or AKS Managed Identity automatically, with no API keys in environment variables or Key Vault.
 

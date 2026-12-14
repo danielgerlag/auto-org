@@ -8,6 +8,7 @@ using Microsoft.Agents.AI.OpenAI;
 using Microsoft.Extensions.AI;
 using OpenAI;
 using OpenAI.Responses;
+using System.ClientModel;
 using System.ClientModel.Primitives;
 
 [assembly: OrgModelDriverFactory(typeof(AutoOrg.Runtime.Foundry.FoundryChatDriverFactory))]
@@ -17,6 +18,8 @@ namespace AutoOrg.Runtime.Foundry;
 
 public static class FoundryModelDriver
 {
+    public static void ValidateAuthentication(OrgRuntimeConfig config) => FoundryAuthentication.ResolveApiKey(config);
+
     public static void Register()
     {
         OrgModelDriverRegistry.Register(new FoundryChatDriverFactory());
@@ -43,8 +46,9 @@ public sealed class FoundryChatDriver : IOrgModelDriver
 
     public FoundryChatDriver(OrgRuntimeConfig config, TokenCredential? credential = null)
     {
-        _judge = new FoundryJudgeDriver(config, credential);
-        _client = new Lazy<OpenAIClient?>(() => CreateClient(config, credential), LazyThreadSafetyMode.ExecutionAndPublication);
+        var apiKey = FoundryAuthentication.ResolveApiKey(config);
+        _judge = new FoundryJudgeDriver(config, credential, httpClient: null, apiKey: apiKey);
+        _client = new Lazy<OpenAIClient?>(() => CreateClient(config, credential, apiKey), LazyThreadSafetyMode.ExecutionAndPublication);
     }
 
     public string Name => "foundry";
@@ -117,16 +121,18 @@ public sealed class FoundryChatDriver : IOrgModelDriver
         return ValueTask.CompletedTask;
     }
 
-    private static OpenAIClient? CreateClient(OrgRuntimeConfig config, TokenCredential? credential)
+    private static OpenAIClient? CreateClient(OrgRuntimeConfig config, TokenCredential? credential, string? apiKey)
     {
         var endpoint = config.ProviderValue("foundry", "endpoint");
         if (string.IsNullOrWhiteSpace(endpoint)) return null;
-        var auth = new BearerTokenPolicy(credential ?? new DefaultAzureCredential(), "https://cognitiveservices.azure.com/.default");
-#pragma warning disable OPENAI001
-        return new OpenAIClient(auth, new OpenAIClientOptions
+        var options = new OpenAIClientOptions
         {
             Endpoint = new Uri($"{endpoint.TrimEnd('/')}/openai/v1")
-        });
+        };
+#pragma warning disable OPENAI001
+        return apiKey is not null
+            ? new OpenAIClient(new ApiKeyCredential(apiKey), options)
+            : new OpenAIClient(new BearerTokenPolicy(credential ?? new DefaultAzureCredential(), FoundryAuthentication.Scope), options);
 #pragma warning restore OPENAI001
     }
 

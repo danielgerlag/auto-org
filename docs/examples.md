@@ -77,7 +77,7 @@ Every runnable app below ships side-by-side `.NET 10` (`maf/`) and `Python 3.12`
 
 > **Python setup:** Install `pip install --pre autoorg-langgraph` (or create a local clone venv with `cd src/langgraph && python3.12 -m venv .venv && .venv/bin/pip install -e ".[dev,deepagents]" && source .venv/bin/activate && cd ../..`), then run any `python examples/...` command below.
 >
-> **Foundry apps:** Apps marked **Foundry** read `FOUNDRY_ENDPOINT` from `.env` (or your shell) and authenticate via `az login`. Deployment names in `bindings/aorg.dev.toml` are configurable examples—edit them to match your resource's deployments.
+> **Foundry apps:** Apps marked **Foundry** read `FOUNDRY_ENDPOINT` from `.env` (or your shell). Authenticate via `az login` or [configure a Foundry API key](./runtimes.md). Edit the deployment names in `bindings/aorg.dev.toml` to match your resource.
 >
 > **Other providers:** The .NET and Python hosts both take the model provider from the bindings file. To run an example on Amazon Bedrock, OpenRouter, Vertex AI or GitHub Copilot, set `provider` and the model id on each tier in `bindings/aorg.dev.toml`.
 
