@@ -83,18 +83,30 @@ public static class ExprEvaluator
         }
     }
 
-    private static void SkipTunables(Expr expr, Func<int>? nextTunableIndex)
+    /// <summary>
+    /// Tunables of <paramref name="expr"/> in the order <see cref="Evaluate"/> numbers them, so verifiers
+    /// assign `Decision#i` keys exactly as the runtime does.
+    /// </summary>
+    public static IEnumerable<TunableExpr> TunablesInEvaluationOrder(Expr expr)
     {
-        if (nextTunableIndex is null) return;
         switch (expr)
         {
-            case TunableExpr: nextTunableIndex(); break;
-            case UnaryExpr u: SkipTunables(u.Operand, nextTunableIndex); break;
-            case BinaryExpr b: SkipTunables(b.Left, nextTunableIndex); SkipTunables(b.Right, nextTunableIndex); break;
-            case CallExpr c: foreach (var a in c.Args) SkipTunables(a, nextTunableIndex); break;
-            case MemberExpr m: SkipTunables(m.Target, nextTunableIndex); break;
-            case SetLiteralExpr s: foreach (var el in s.Elements) SkipTunables(el, nextTunableIndex); break;
+            case TunableExpr t: yield return t; break;
+            case UnaryExpr u: foreach (var t in TunablesInEvaluationOrder(u.Operand)) yield return t; break;
+            case BinaryExpr b:
+                foreach (var t in TunablesInEvaluationOrder(b.Left)) yield return t;
+                foreach (var t in TunablesInEvaluationOrder(b.Right)) yield return t;
+                break;
+            case CallExpr c: foreach (var a in c.Args) foreach (var t in TunablesInEvaluationOrder(a)) yield return t; break;
+            case MemberExpr m: foreach (var t in TunablesInEvaluationOrder(m.Target)) yield return t; break;
+            case SetLiteralExpr s: foreach (var el in s.Elements) foreach (var t in TunablesInEvaluationOrder(el)) yield return t; break;
         }
+    }
+
+    public static void SkipTunables(Expr expr, Func<int>? nextTunableIndex)
+    {
+        if (nextTunableIndex is null) return;
+        foreach (var _ in TunablesInEvaluationOrder(expr)) nextTunableIndex();
     }
 
     private static object? EvaluateBinary(

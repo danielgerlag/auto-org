@@ -271,8 +271,7 @@ public static class ApplianceHostBuilder
         }
 
         var clusterSecret = !string.IsNullOrWhiteSpace(options.ClusterSecret) ? options.ClusterSecret : null;
-        if (rendezvousEnabled && string.IsNullOrWhiteSpace(clusterSecret))
-            Console.Error.WriteLine("[aorg-server] WARNING: --cluster rendezvous enabled without --cluster-secret / AORG_CLUSTER_SECRET; /internal/deliver is unauthenticated.");
+        ServerSecurityPolicy.RequireClusterSecret(rendezvousEnabled, clusterSecret, options.BindHost, "/internal/deliver");
 
         OrgClusterRouter? router = null;
         var currentIngressPod = new AsyncLocal<string>();
@@ -409,7 +408,7 @@ public static class ApplianceHostBuilder
         }
 
         bool IsAuthorizedWrite(HttpContext ctx, string rawBody)
-            => security.VerifyRawWrite(ctx, rawBody);
+            => security.AuthorizeAdminWrite(ctx);
 
         // ==================== UNIFIED HTTP API ====================
         app.MapGet("/healthz", () => Results.Json(new
@@ -444,7 +443,7 @@ public static class ApplianceHostBuilder
             if (!ServerJsonHelpers.TryParseJsonObject(rawBody, out var obj, out var parseErr))
             {
                 // Still check auth first when ingress secret is set so unauthenticated junk gets 401
-                if (!security.VerifyIngress(ctx, rawBody, "External", null, out var authErr))
+                if (!security.VerifyIngress(ctx, rawBody, out var authErr))
                     return Results.Json(new { ok = false, error = authErr }, statusCode: 401);
                 return Results.Json(new { ok = false, error = parseErr }, statusCode: 400);
             }
@@ -460,7 +459,7 @@ public static class ApplianceHostBuilder
                 ?? ctx.Request.Headers["Idempotency-Key"].FirstOrDefault()
                 ?? $"env_{Guid.NewGuid():N}"[..16];
 
-            if (!security.VerifyIngress(ctx, rawBody, sender, envId, out var ingErr))
+            if (!security.VerifyIngress(ctx, rawBody, out var ingErr))
                 return Results.Json(new { ok = false, error = ingErr }, statusCode: 401);
             if (!ServerSecurityPolicy.ValidateExternalIngressEnvelope(engine.ActiveBundle.Spec, sender, msgType, out var spoofErr))
                 return Results.Json(new { ok = false, error = spoofErr }, statusCode: 403);
@@ -569,7 +568,7 @@ public static class ApplianceHostBuilder
             using var reader = new StreamReader(ctx.Request.Body, Encoding.UTF8);
             var rawBody = await reader.ReadToEndAsync(ctx.RequestAborted);
             if (!IsAuthorizedWrite(ctx, rawBody))
-                return Results.Json(new { ok = false, error = "Invalid or missing X-AutoOrg-Signature." }, statusCode: 401);
+                return Results.Json(new { ok = false, error = ServerSecurityPolicy.AdminUnauthorizedError }, statusCode: 401);
             if (!engine.ActiveBundle.Spec.Memories.Any(m => m.Name == storeName))
                 return Results.NotFound(new { error = $"Unknown memory store '{storeName}'." });
             if (!ServerJsonHelpers.TryParseJsonObject(rawBody, out var obj, out var parseErr))
@@ -737,7 +736,7 @@ public static class ApplianceHostBuilder
                 PresetScenarios: [],
                 Port: options.Port,
                 GetRawAorgSource: () => Volatile.Read(ref latestRawSource),
-                AuthorizeWrite: security.IngressAuthRequired ? IsAuthorizedWrite : null,
+                AuthorizeWrite: IsAuthorizedWrite,
                 ApprovalVerifier: approvalVerifier,
                 AuthorizeRead: security.ReadAuthRequired ? security.AuthorizeRead : null,
                 AuthorizeUnsignedApproval: security.AuthorizeUnsignedApproval,

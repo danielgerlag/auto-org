@@ -3,17 +3,17 @@
   "orgName": "ScaleOrderMesh",
   "orgVersion": "1.0.0",
   "contractSha256": "da509e9c2820b36f276630cb8637bde492ac462a8fc13e2abe06679a2f68b06d",
-  "lawSha256": "c3a1ab604569ecece71c2f5a5da57ec8f5e8a50e0e10c575ed8b25b454c89f69",
+  "lawSha256": "108d0704fe90791931c621d885537e54b144aae26c5fa830165afdfc42bda089",
   "attestation": {
     "tier": "dev_bfs",
     "passed": true,
-    "exploredStates": 120,
-    "transitionsExplored": 265,
+    "exploredStates": 69,
+    "transitionsExplored": 113,
     "propertiesProved": [
       "HighValueRequiresFinance",
       "NonNegativeRevenue"
     ],
-    "verifierVersion": "aorg/1.0.0"
+    "verifierVersion": "aorg/0.1.0-preview.5"
   },
   "ir": {
     "name": "ScaleOrderMesh",
@@ -312,7 +312,9 @@
                 },
                 "setAdd": false
               }
-            ]
+            ],
+            "handlerKind": "message",
+            "isReentrant": false
           },
           {
             "paramName": "o",
@@ -407,9 +409,13 @@
                   "InventoryActor"
                 ]
               }
-            ]
+            ],
+            "handlerKind": "message",
+            "isReentrant": false
           }
-        ]
+        ],
+        "isStateless": false,
+        "isReentrant": false
       },
       {
         "name": "InventoryActor",
@@ -526,9 +532,13 @@
                   "PaymentActor"
                 ]
               }
-            ]
+            ],
+            "handlerKind": "message",
+            "isReentrant": false
           }
-        ]
+        ],
+        "isStateless": false,
+        "isReentrant": false
       },
       {
         "name": "PaymentActor",
@@ -707,7 +717,9 @@
                   }
                 ]
               }
-            ]
+            ],
+            "handlerKind": "message",
+            "isReentrant": false
           },
           {
             "paramName": "sig",
@@ -805,9 +817,13 @@
                 ],
                 "elseBranch": []
               }
-            ]
+            ],
+            "handlerKind": "message",
+            "isReentrant": false
           }
-        ]
+        ],
+        "isStateless": false,
+        "isReentrant": false
       },
       {
         "name": "FulfillmentActor",
@@ -939,9 +955,13 @@
                   "External"
                 ]
               }
-            ]
+            ],
+            "handlerKind": "message",
+            "isReentrant": false
           }
-        ]
+        ],
+        "isStateless": false,
+        "isReentrant": false
       },
       {
         "name": "MetricsActor",
@@ -1011,9 +1031,13 @@
                 },
                 "setAdd": false
               }
-            ]
+            ],
+            "handlerKind": "message",
+            "isReentrant": false
           }
-        ]
+        ],
+        "isStateless": false,
+        "isReentrant": false
       }
     ],
     "agents": [],

@@ -82,6 +82,7 @@ aorg-server \
   --bundle /app/org.orgir.json \
   --bindings /app/aorg.prod.toml \
   --cluster rendezvous \
+  --cluster-secret "$AORG_CLUSTER_SECRET" \
   --host 0.0.0.0 \
   --port 8080
 ```
@@ -162,17 +163,20 @@ url = "https://pricing.internal/externs/calc_discount"
 timeout_sec = 10
 
 [server]
-# 1. Data-plane ingress HMAC (with optional 300s replay-window timestamp enforcement)
+# 1. Data-plane ingress HMAC. Every signed request needs X-AutoOrg-Timestamp and the
+#    canonical signature described in "Ingress request signing" (section 5).
 ingress_hmac_secret = "${INGRESS_HMAC_SECRET}"
-ingress_require_timestamp = true       # require X-AutoOrg-Timestamp + method/path/sender-bound HMAC
-ingress_max_skew_sec = 300
+ingress_max_skew_sec = 300             # replay window for X-AutoOrg-Timestamp
 
 # 2. Signed webhook egress
 egress_webhook_url = "https://webhooks.internal/autoorg-events"
 egress_hmac_secret = "${EGRESS_HMAC_SECRET}"
 
 # 3. Read/admin endpoint auth (Bearer API key and/or Microsoft Entra ID OIDC JWT)
+#    Any verified JWT can read. Admin writes (deploy/upgrade/pause/resume/delete, memory
+#    curation, visualizer writes) need admin_api_key or a JWT whose roles include admin_role.
 admin_api_key = "${ADMIN_API_KEY}"
+admin_role = "aorg-admin"              # default
 oidc_authority = "https://login.microsoftonline.com/${AZURE_TENANT_ID}/v2.0"
 oidc_audience = "api://${AUTOORG_APP_ID}"
 # Or for self-hosted HS256 JWTs:
@@ -310,6 +314,8 @@ spec:
               value: /app/aorg.prod.toml
             - name: AORG_CLUSTER
               value: rendezvous      # or "orleans" (add ORLEANS_STORAGE_CONN or ORLEANS_TABLE_URI)
+            - name: AORG_CLUSTER_SECRET    # required by rendezvous on a non-loopback bind
+              valueFrom: { secretKeyRef: { name: myorg-secrets, key: AORG_CLUSTER_SECRET } }
             - name: AORG_APPROVALS
               value: deferred
             - name: CLUSTER_HEADLESS_HOST
@@ -350,15 +356,38 @@ Every `aorg-server` instance serves a live, **spec-aware OpenAPI 3.1.0** documen
 | `GET /healthz` | Health, active org name/version, `contractSha256`, `lawSha256`, cluster mode, pod identity |
 | `GET /ring` | Live Rendezvous or Orleans silo membership ring |
 | `POST /v1/ingress/{target}/{msgType}` (alias: `/ingress/{target}/{msgType}`) | Submit an external message envelope (`correlationId`, `sender`, `envelopeId`, `payload`). Accepts `X-Sender`, `X-Correlation-Id`, and `X-Idempotency-Key`/`Idempotency-Key` header fallbacks. Enforces 1 MiB body cap (`413`), `X-AutoOrg-Signature` HMAC (`401`), anti-spoofing (`403`), and contract/ACL/`ensures` (`422`) |
-| `POST /internal/deliver` | Internal Rendezvous peer forwarding endpoint (mounted only when `--cluster rendezvous`; authenticated via `X-AutoOrg-Cluster-Secret` when `--cluster-secret` / `AORG_CLUSTER_SECRET` is set) |
+| `POST /internal/deliver` | Internal Rendezvous peer forwarding endpoint (mounted only when `--cluster rendezvous`; authenticated via `X-AutoOrg-Cluster-Secret`). `--cluster rendezvous` refuses to start without `--cluster-secret` / `AORG_CLUSTER_SECRET` unless the server is bound to `127.0.0.1`, `::1`, or `localhost` |
 | `GET /v1/state` / `GET /v1/state/{actor}/{key}` | Inspect persisted actor state (loads fresh state on distributed stores or Orleans grains) |
 | `GET /v1/memories/{storeName}` | Inspect canonical and quarantined staged entries |
-| `POST /v1/memories/{storeName}/curate` | Promote or discard quarantined staged entries (`{ "action": "promote" \| "discard", "index": 0 }`) |
+| `POST /v1/memories/{storeName}/curate` | Promote or discard quarantined staged entries (`{ "action": "promote" \| "discard", "index": 0 }`). Requires the admin credential (see the security matrix) |
 | `GET /v1/approvals/pending` | List parked `interactive`, `webhook`, or `deferred` approval requests |
 | `POST /v1/approvals/{requestId}/decide` | Approve or reject a parked request. Requires `signatureHex` when `approval_hmac_secret` is set, a verified JWT for the gate's role when an OIDC issuer or `jwt_hmac_secret` is set, or `admin_api_key` when neither is set. With none of those configured, the call is accepted only when every listener is bound to localhost; otherwise it returns 401. `deferred` decide submits `ApprovalGranted` to the actor. |
 | `POST /v1/approvals/callback` | Webhook approval callback. Requires a valid approval HMAC signature in the body. |
 | `GET /v1/flights` | Flight log of recent turns, tool calls, and decisions |
 | `GET /ui` | Embedded live SVG Visualizer UI (when `--ui` is enabled) |
+
+### Ingress request signing
+
+When `[server] ingress_hmac_secret` is set, every ingress request (`/v1/ingress/...`, `/ingress/...`, `/v1/orgs/{orgId}/ingress/...`) must carry `X-AutoOrg-Timestamp` and `X-AutoOrg-Signature`. A body-only signature or a request without a timestamp returns 401. The .NET runtime is the reference for this format, and the Python runtime uses the same bytes.
+
+```
+timestamp = Unix epoch seconds, decimal ASCII (X-AutoOrg-Timestamp); |now - timestamp| <= ingress_max_skew_sec (default 300)
+LP(f1..fn) = join(";", for each f: "<UTF-8 byte length of f>:<f>")
+canonical  = UTF8( LP(METHOD, path, sender, correlationId, idempotencyKey, timestamp) + "\n" ) || rawBody
+X-AutoOrg-Signature = "sha256=" + lowercase_hex( HMAC-SHA256( UTF8(ingress_hmac_secret), canonical ) )
+```
+
+| Field | Value |
+| :--- | :--- |
+| `METHOD` | HTTP method in upper case (`POST`) |
+| `path` | Request path as received, without scheme, host, or query string (`/v1/ingress/ExpenseActor/ClaimSubmitted`) |
+| `sender` | Body `sender`, else the `X-Sender` header, else `External` |
+| `correlationId` | Body `correlationId`, else the `X-Correlation-Id` header, else empty |
+| `idempotencyKey` | Body `envelopeId`, else `X-Idempotency-Key`, else `Idempotency-Key`, else empty |
+| `timestamp` | The exact `X-AutoOrg-Timestamp` header value |
+| `rawBody` | The exact request body bytes |
+
+Example: `POST /v1/ingress/Gate/Claim`, sender `Employee`, correlation `corr-1`, idempotency key `idem1`, timestamp `1700000000`, body `{"x":1}` signs the bytes `4:POST;22:/v1/ingress/Gate/Claim;8:Employee;6:corr-1;5:idem1;10:1700000000` + newline + `{"x":1}`. `ingress_require_timestamp` is accepted for compatibility and no longer changes anything, because the timestamp is always required.
 
 ### Request & response examples
 
@@ -439,18 +468,20 @@ curl -sS -X POST http://127.0.0.1:8081/v1/memories/FaqLessons/curate \
 | Endpoint group | Port (when `--admin-port` set) | Auth enforced by `aorg-server` |
 | :--- | :--- | :--- |
 | `GET /healthz` | Public (`:8080`) & Admin (`:8081`) | None (K8s readiness/liveness probe; returns non-PII org/hash metadata only) |
-| `POST /v1/ingress/{target}/{msgType}` | Public (`:8080`) | `X-AutoOrg-Signature` HMAC-SHA256 (`ingress_hmac_secret`) + 1 MiB body limit (`413`) + internal principal/timer/`ApprovalGranted` anti-spoofing (`403`). When `ingress_require_timestamp = true` (or `X-AutoOrg-Timestamp` is sent), verifies method, path, sender, `Idempotency-Key`, body, and `ingress_max_skew_sec` (default 300s) against replay |
+| `POST /v1/ingress/{target}/{msgType}` | Public (`:8080`) | Timestamped `X-AutoOrg-Signature` HMAC-SHA256 (`ingress_hmac_secret`) over method, path, sender, correlation id, idempotency key, timestamp, and body, with `ingress_max_skew_sec` (default 300s) against replay (see "Ingress request signing") + 1 MiB body limit (`413`) + internal principal/`__timer__`/`__reminder__`/`ApprovalGranted` anti-spoofing (`403`) |
 | `POST /v1/approvals/{id}/decide` | Public (`:8080`) and Admin | `signatureHex` HMAC when `approval_hmac_secret` is set. Otherwise a verified OIDC/JWT (`roles` claim, or `preferred_username`/`upn`/`email` matching `approval_role.<Role>`) when an issuer or `jwt_hmac_secret` is set. When neither is set, `admin_api_key` (`Authorization: Bearer`, `X-AutoOrg-Api-Key`, or the `aorg_admin_session` cookie). With none of those configured, accepted only when every listener is bound to `127.0.0.1`, `::1`, or `localhost`. A bind of `0.0.0.0`, `::`, or any other address returns 401 naming `admin_api_key`, `approval_hmac_secret`, an OIDC/JWT issuer, or a localhost bind. The same handler serves both ports |
 | `POST /v1/approvals/callback` | Public (`:8080`) and Admin | Approval HMAC signature over the decision body. Used by `--approvals webhook` |
-| `POST /internal/deliver` | Admin (`:8081`) only | Mounted only with `--cluster rendezvous`; constant-time `X-AutoOrg-Cluster-Secret` (`--cluster-secret` / `AORG_CLUSTER_SECRET`, decoupled from `ingress_hmac_secret`) |
+| `POST /internal/deliver` | Admin (`:8081`) only | Mounted only with `--cluster rendezvous`; constant-time `X-AutoOrg-Cluster-Secret` (`--cluster-secret` / `AORG_CLUSTER_SECRET`, decoupled from `ingress_hmac_secret`). The server refuses to start rendezvous mode without the secret unless it is bound to loopback. Peers that hold the secret are trusted to forward envelopes from any sender, including actor-to-actor messages and `ApprovalGranted` |
 | `GET /openapi.json`, `GET /docs`, `GET /v1/orgs/{orgId}/openapi.json`, `GET /v1/orgs/{orgId}/docs`, `GET /v1/state*`, `GET /v1/memories/*`, `GET /v1/flights`, `GET /v1/approvals/pending`, `GET /ring`, `GET /ui`, `/ui/login`, `/api/bootstrap`, `/api/stream` | Admin (`:8081`) when `--admin-port` is set; otherwise the public port (401, not 404) | `admin_api_key` (`Authorization: Bearer <key>`, `X-AutoOrg-Api-Key`, or the cookie from `POST /ui/login`) **or** verified OIDC/JWT Bearer token |
-| `POST /api/approvals/{requestId}/resolve` | Admin (`:8081`) when `--admin-port` is set; otherwise the public port | Visualizer decision for in-process `interactive` gates. Uses the same credential rule as `decide`, including the localhost-only exception when no approval credential is configured. Deferred inbox gates are completed with `POST /v1/approvals/{id}/decide` |
-| `POST /v1/memories/{name}/curate`, `/api/dispatch`, `/api/memory/{name}/curate`, `/api/approvals/mode` | Admin (`:8081`) only | `X-AutoOrg-Signature` HMAC (`ingress_hmac_secret`) **or** verified OIDC/JWT Bearer token |
+| `POST /api/approvals/{requestId}/resolve` | Admin (`:8081`) when `--admin-port` is set; otherwise the public port | Visualizer decision for in-process `interactive` gates. Requires the admin write credential below, then the same credential rule as `decide`. Deferred inbox gates are completed with `POST /v1/approvals/{id}/decide` |
+| `POST /v1/memories/{name}/curate`, `/api/dispatch`, `/api/memory/{name}/curate`, `/api/approvals/mode` | Admin (`:8081`) only | Admin write credential: `admin_api_key` (`Authorization: Bearer`, `X-AutoOrg-Api-Key`, or the `aorg_admin_session` cookie) **or** a verified JWT whose `roles`/`role` claim contains `admin_role` (default `aorg-admin`). The ingress HMAC is not accepted. With no admin key and no JWT issuer, writes are accepted only when every listener is bound to loopback. `/api/dispatch` applies the same anti-spoofing as ingress (`403` for internal roles/actors/agents, `__timer__`/`__reminder__`, and `ApprovalGranted`) |
+
+All visualizer `POST /api/*` endpoints also require `Content-Type: application/json` (`415` otherwise) and refuse cross-origin browser requests (`403` when `Origin` does not match the request host or `X-Forwarded-Host`, or `Sec-Fetch-Site` is not `same-origin`/`none`). This blocks cross-site form and no-preflight `fetch` requests against the default local UI.
 
 ### Split public and internal/admin ports (`--admin-port`)
 
 Pass `--admin-port 8081` (or `AORG_ADMIN_PORT=8081`) in production so Kestrel listens on two ports:
-- **`:8080` (public data plane):** accepts `/v1/ingress/*`, `/v1/approvals/{id}/decide`, `/v1/approvals/callback`, and `/healthz`. Requests to `/internal/deliver`, `/v1/state*`, `/v1/memories/*`, `/v1/flights`, `/ring`, `/v1/approvals/pending`, `/ui`, or `/api/*` on `:8080` return `404 Not Found` **only when `--admin-port` is set**. Without `--admin-port`, those routes stay on `:8080` and return 401 until the caller sends the admin key. A browser `Accept: text/html` request to `/` or `/ui` is redirected to `/ui/login`. `POST /ui/login` checks the admin API key and sets `aorg_admin_session`, an HttpOnly, SameSite=Lax cookie for 12 hours. The cookie is not marked Secure, because the Launch Stack ALB is HTTP. Clients that do not send `text/html` still receive 401 JSON. `GET /v1/state` is the actors of the replica that handled the request when the process is not in a cluster.
+- **`:8080` (public data plane):** accepts only `/healthz`, `/v1/ingress/{target}/{msgType}`, `/ingress/{target}/{msgType}`, `/v1/approvals/{id}/decide`, `/v1/approvals/callback`, and the `/v1/orgs/{orgId}/` forms of ingress, decide, and callback. Every other path returns `404 Not Found` on `:8080` **only when `--admin-port` is set**. The check is deny-by-default and runs on the normalized path (case-insensitive, empty `//` segments and a trailing `/` ignored), so `/v1/flights/` or `//ring` are refused like `/v1/flights` and `/ring`. Without `--admin-port`, those routes stay on `:8080` and return 401 until the caller sends the admin key. A browser `Accept: text/html` request to `/` or `/ui` is redirected to `/ui/login`. `POST /ui/login` checks the admin API key and sets `aorg_admin_session`, an HttpOnly, SameSite=Lax cookie for 12 hours. The cookie is not marked Secure, because the Launch Stack ALB is HTTP. Clients that do not send `text/html` still receive 401 JSON. `GET /v1/state` is the actors of the replica that handled the request when the process is not in a cluster.
 - **`:8081` (private admin/cluster plane):** serves peer-to-peer Rendezvous forwarding (`OrgClusterRouter` automatically targets `AdminPort` when set), state/memory inspection, curation, and the optional Visualizer UI. Point your external LoadBalancer/Ingress only at `:8080`, and point your headless peer Service (`myorg-headless`) at `:8081`.
 
 ### Kubernetes `NetworkPolicy` and TLS termination
@@ -508,6 +539,7 @@ aorg-server --mode api \
   --registry-postgres "$POSTGRES_CONN" \
   --bindings aorg.prod.toml \
   --cluster rendezvous \
+  --cluster-secret "$AORG_CLUSTER_SECRET" \
   --host 0.0.0.0 \
   --port 8080 --admin-port 8081 --ui
 ```
@@ -520,7 +552,7 @@ aorg-server --mode api \
 | `GET /v1/orgs/{orgId}/openapi.json` / `/docs` | Admin (`:8081`) | Per-org spec-aware OpenAPI 3.1.0 JSON (typed `.aorg` `msg` schemas) and interactive docs |
 | `GET /v1/orgs` | Admin (`:8081`) | List all registered orgs (`orgId`, `status`, `generation`, `orgName`, `orgVersion`, hashes) |
 | `GET /v1/orgs/{orgId}` | Admin (`:8081`) | Get a single org's current metadata and full deployment history |
-| `POST /v1/orgs/{orgId}/deploy` | Admin (`:8081`) | Compile+verify `.aorg` (`{ "aorgSource": "...", "bindingsToml": "..." }`) or seal `.orgir.json` (`{ "bundleJson": "..." }`) and mount with `{orgId}::` isolation |
+| `POST /v1/orgs/{orgId}/deploy` | Admin (`:8081`) | Compile+verify `.aorg` (`{ "aorgSource": "...", "bindingsToml": "..." }`) or seal `.orgir.json` (`{ "bundleJson": "..." }`) and mount with `{orgId}::` isolation. `bindingsToml` cannot set host credentials (`admin_api_key`, `admin_role`, `oidc_*`, `jwt_*`); those return `422` |
 | `POST /v1/orgs/{orgId}/diff` | Admin (`:8081`) | Classify a candidate `.aorg` / bundle against the active version (`NO_SEMANTIC_CHANGE`, `HOT_SWAP_SAFE`, `MIGRATION_SAFE`, `REDEPLOY_REQUIRED`) |
 | `POST /v1/orgs/{orgId}/upgrade` | Admin (`:8081`) | Zero-downtime live upgrade (`policy: "migrate_in_place"` or `"drain_in_flight"`), bumping `generation` and notifying peers (`409` on incompatible contract) |
 | `POST /v1/orgs/{orgId}/pause` / `resume` | Admin (`:8081`) | Pause (`503` on ingress) or resume an org across the cluster |
@@ -531,9 +563,11 @@ aorg-server --mode api \
 | `GET /v1/orgs/{orgId}/memories/{storeName}` & `POST .../curate` | Admin (`:8081`) | Inspect and curate quarantined memory entries for an org |
 | `GET /v1/orgs/{orgId}/flights` | Admin (`:8081`) | Per-org flight log |
 | `GET /v1/approvals/pending` / `GET /v1/orgs/{orgId}/approvals/pending` | Admin (`:8081`) | Cross-org aggregated or single-org Approval Inbox |
-| `POST /v1/orgs/{orgId}/approvals/{id}/decide` | Public (`:8080`) and Admin | Same credential rule as appliance `decide`, including the localhost-only exception when no approval credential is configured. A deployment `[server]` block supplies that credential when it sets one; otherwise the host block does. The deferred request id uses that same effective secret |
+| `POST /v1/orgs/{orgId}/approvals/{id}/decide` | Public (`:8080`) and Admin | Same credential rule as appliance `decide`, including the localhost-only exception when no approval credential is configured. An unsigned decision is checked against the host `[server]` credentials only; a deployment's own `admin_api_key` or JWT settings never authorize it. A deployment's `approval_hmac_secret` still verifies signed decisions for that org |
 | `POST /v1/orgs/{orgId}/approvals/callback` | Public (`:8080`) and Admin | Webhook callback for one org. Requires a valid approval HMAC signature |
 | `GET /ui` / `GET /api/orgs/{orgId}/topology` | Admin (`:8081`) | Multi-org control-plane dashboard and live per-org topology/state JSON |
+
+Control-plane mutations (`deploy`, `upgrade`, `pause`, `resume`, `DELETE`, and memory `curate`) require `admin_api_key` (`Authorization: Bearer` or `X-AutoOrg-Api-Key`) or a verified JWT whose role claims contain `admin_role` (default `aorg-admin`). A JWT without that role and the ingress HMAC are refused. With no admin key and no JWT issuer configured, mutations are accepted only when every listener is bound to `127.0.0.1`, `::1`, or `localhost`.
 
 **Deploy & upgrade an org via REST (`--mode api`):**
 

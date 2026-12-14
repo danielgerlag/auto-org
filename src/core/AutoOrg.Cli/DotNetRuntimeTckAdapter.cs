@@ -289,6 +289,7 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
                 p["method"]!.GetValue<string>(),
                 p["path"]!.GetValue<string>(),
                 p["sender"]!.GetValue<string>(),
+                p["correlationId"]?.GetValue<string>(),
                 p["idempotencyKey"]!.GetValue<string>(),
                 p["timestamp"]!.GetValue<string>(),
                 System.Text.Encoding.UTF8.GetBytes(p["rawBody"]!.GetValue<string>()),

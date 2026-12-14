@@ -86,7 +86,7 @@ Parameters:
     Default: 3600
     MinValue: 1
     MaxValue: 4000
-    Description: ALB idle timeout in seconds. 3600 keeps a quiet /api/stream open.
+    Description: ALB idle timeout in seconds.
   ClusterMode:
     Type: String
     Default: none
@@ -96,7 +96,7 @@ Parameters:
     Type: String
     Default: none
     AllowedValues: [none, postgres, redis]
-    Description: none, postgres, or redis. postgres and redis set AORG_CLUSTER=orleans. postgres uses RDS. redis adds ElastiCache.
+    Description: postgres and redis set AORG_CLUSTER=orleans. postgres uses RDS (not with TaskNetwork=endpoints). redis adds ElastiCache.
   RedisNodeType:
     Type: String
     Default: cache.t4g.micro
@@ -116,12 +116,12 @@ Parameters:
     Type: String
     Default: appliance
     AllowedValues: [appliance, api]
-    Description: appliance runs one org. api runs the multi-org control plane; deploy orgs with POST /v1/orgs/{orgId}/deploy.
+    Description: appliance runs one org. api runs the multi-org control plane.
   StateStore:
     Type: String
     Default: postgres
     AllowedValues: [postgres, efs]
-    Description: postgres stores actors in RDS. efs stores json_dir on EFS; keep DesiredCount at 1.
+    Description: postgres stores actors in RDS. efs stores json_dir on EFS; DesiredCount must be 1.
   BootstrapImageUri:
     Type: String
     Default: public.ecr.aws/amazonlinux/amazonlinux:2023
@@ -140,7 +140,7 @@ Parameters:
     Type: String
     Default: aorgadmin
     AllowedPattern: '^[A-Za-z][A-Za-z0-9_]{0,62}$'
-    Description: Postgres user, injected as PG_USER. The generated password excludes punctuation.
+    Description: Postgres user, injected as PG_USER.
   ProjectTag:
     Type: String
     Default: auto-org
@@ -150,7 +150,7 @@ Parameters:
     Type: String
     Default: X86_64
     AllowedValues: [X86_64, ARM64]
-    Description: Fargate CPU architecture for aorg-server and the tool sink. ARM64 needs arm64 image variants.
+    Description: Fargate CPU architecture. ARM64 needs arm64 images.
   SpecPath:
     Type: String
     Default: /app/order-mesh.aorg
@@ -163,12 +163,12 @@ Parameters:
     Type: String
     Default: aorg.local
     AllowedPattern: '^[A-Za-z0-9.-]+$'
-    Description: Cloud Map private DNS namespace for the aorg (rendezvous) and tool-sink records.
+    Description: Cloud Map private DNS namespace.
   EnableBedrock:
     Type: String
     Default: 'false'
     AllowedValues: ['true', 'false']
-    Description: Attach bedrock:InvokeModel to the task role. ModelProvider=bedrock does this too.
+    Description: Attach bedrock:InvokeModel to the task role.
   DbDeletionProtection:
     Type: String
     Default: 'false'
@@ -192,7 +192,7 @@ Parameters:
     Type: String
     Default: aorg
     AllowedValues: [aorg, orgir]
-    Description: aorg compiles source on boot. orgir loads a sealed bundle and sets AORG_PROOF_POLICY=dev.
+    Description: aorg compiles source on boot. orgir loads a sealed bundle and sets AORG_PROOF_POLICY=dev (ExampleOrg=url only).
   OrgBucketName:
     Type: String
     Default: ''
@@ -202,12 +202,12 @@ Parameters:
     Type: String
     Default: none
     AllowedValues: [none, bedrock, foundry]
-    Description: none, bedrock, or foundry. bedrock adds InvokeModel. foundry injects the endpoint and Azure credentials.
+    Description: bedrock adds InvokeModel. foundry injects the endpoint and Azure credentials.
   ModelId:
     Type: String
     Default: ''
     AllowedPattern: '^[A-Za-z0-9._:/-]*$'
-    Description: Model or deployment id. Empty uses us.amazon.nova-lite-v1:0 for bedrock and gpt-5.4-mini for foundry.
+    Description: Model id. Empty picks a provider default.
   FoundryEndpoint:
     Type: String
     Default: ''
@@ -217,17 +217,17 @@ Parameters:
     Type: String
     Default: ''
     AllowedPattern: '^[A-Za-z0-9-]*$'
-    Description: AZURE_TENANT_ID for DefaultAzureCredential when ModelProvider=foundry. Not a secret.
+    Description: AZURE_TENANT_ID when ModelProvider=foundry.
   AzureClientId:
     Type: String
     Default: ''
     AllowedPattern: '^[A-Za-z0-9-]*$'
-    Description: AZURE_CLIENT_ID for DefaultAzureCredential when ModelProvider=foundry. Not a secret.
+    Description: AZURE_CLIENT_ID when ModelProvider=foundry.
   AzureClientSecret:
     Type: String
     NoEcho: true
     Default: ''
-    Description: AZURE_CLIENT_SECRET, stored as <stack>/azure-client-secret. Empty skips that secret.
+    Description: AZURE_CLIENT_SECRET. Empty skips that secret.
 
 Mappings:
   Orleans:
@@ -263,6 +263,18 @@ Mappings:
         \endif
         COMMIT;
         E
+Rules:
+  EfsSingleTask:
+    RuleCondition: !Equals [!Ref StateStore, efs]
+    Assertions:
+      - Assert: !Equals [!Ref DesiredCount, '1']
+        AssertDescription: StateStore=efs needs DesiredCount=1.
+  OrleansSchemaNeedsInternet:
+    RuleCondition: !Equals [!Ref OrleansProvider, postgres]
+    Assertions:
+      - Assert: !Not [!Equals [!Ref TaskNetwork, endpoints]]
+        AssertDescription: OrleansProvider=postgres needs internet; use TaskNetwork nat/public or redis.
+
 Conditions:
   AdminPort: !Equals [!Ref EnableAdminPort, 'true']
   HasCert: !Not [!Equals [!Ref CertificateArn, '']]
@@ -281,6 +293,7 @@ Conditions:
   UseLaunchOrg: !Not [!Condition UseImageOrg]
   UseBundle: !And
     - !Condition UseLaunchOrg
+    - !Equals [!Ref ExampleOrg, url]
     - !Equals [!Ref OrgKind, orgir]
   HasOrgBucket: !Not [!Equals [!Ref OrgBucketName, '']]
   NeedTaskRole: !Or
@@ -729,7 +742,7 @@ Resources:
     Type: AWS::SecretsManager::Secret
     Properties:
       Name: !Sub '${AWS::StackName}/db'
-      Description: RDS username and generated password. Punctuation is excluded.
+      Description: RDS username and generated password.
       GenerateSecretString:
         SecretStringTemplate: !Sub '{"username":"${DbMasterUsername}"}'
         GenerateStringKey: password
@@ -968,8 +981,15 @@ Resources:
       Port: 80
       Protocol: HTTP
       DefaultActions:
-        - Type: forward
-          TargetGroupArn: !Ref Tg
+        - !If
+          - HasCert
+          - Type: redirect
+            RedirectConfig:
+              Protocol: HTTPS
+              Port: '443'
+              StatusCode: HTTP_301
+          - Type: forward
+            TargetGroupArn: !Ref Tg
   HttpsListener:
     Type: AWS::ElasticLoadBalancingV2::Listener
     Condition: HasCert
@@ -1455,8 +1475,8 @@ Resources:
       TaskDefinition: !If [UseImageOrg, !Ref AorgTask, !Ref AorgLaunchTask]
       HealthCheckGracePeriodSeconds: 300
       DeploymentConfiguration:
-        MinimumHealthyPercent: 100
-        MaximumPercent: 200
+        MinimumHealthyPercent: !If [UseEfs, 0, 100]
+        MaximumPercent: !If [UseEfs, 100, 200]
         DeploymentCircuitBreaker:
           Enable: true
           Rollback: true
@@ -1482,10 +1502,10 @@ Resources:
 
 Outputs:
   AppUrl:
-    Description: Application URL. HTTPS on port 443 when CertificateArn is set, otherwise HTTP on port 80.
+    Description: Application URL.
     Value: !If [HasCert, !Sub 'https://${Alb.DNSName}', !Sub 'http://${Alb.DNSName}']
   AlbUrl:
-    Description: ALB URL. Same value as AppUrl. The listener is HTTP on port 80.
+    Description: ALB URL. Same value as AppUrl.
     Value: !Sub 'http://${Alb.DNSName}'
   ClusterName:
     Description: ECS cluster name.
@@ -1497,13 +1517,13 @@ Outputs:
     Description: Secrets Manager name of the admin API key.
     Value: !Sub '${AWS::StackName}/admin-api-key'
   DbSecretName:
-    Description: Secrets Manager name of the RDS username and password JSON.
+    Description: RDS credentials secret name.
     Value: !Sub '${AWS::StackName}/db'
   DbEndpoint:
     Description: RDS endpoint hostname.
     Value: !GetAtt Db.Endpoint.Address
   LogGroup:
-    Description: CloudWatch log group. Stream prefixes are aorg/ and tool-sink/.
+    Description: CloudWatch log group.
     Value: !Ref LogGroup
   TaskSecurityGroup:
     Description: Security group attached to the tasks.
@@ -1512,7 +1532,7 @@ Outputs:
     Description: Public subnet ids.
     Value: !Join [',', [!Ref PublicA, !Ref PublicB]]
   ExecRoleArn:
-    Description: ECS execution role. It pulls the image and reads the generated secrets.
+    Description: ECS execution role.
     Value: !GetAtt ExecRole.Arn
   OrleansConnSecretName:
     Condition: UseOrleans
@@ -1520,5 +1540,5 @@ Outputs:
     Value: !Sub '${AWS::StackName}/orleans-conn'
   TaskRoleArn:
     Condition: NeedTaskRole
-    Description: ECS task role for Bedrock and for s3:GetObject when OrgBucketName is set.
+    Description: ECS task role.
     Value: !GetAtt TaskRole.Arn

@@ -303,12 +303,12 @@ public sealed class OrgStepKernel
                         }
                         else
                         {
-                            _locals[assign.TargetField] = val;
+                            _locals[assign.TargetField] = SnapshotValue(val);
                         }
                         break;
 
                     case LetJudgeStmt lj:
-                        var evidence = lj.Args.Select(a => ExprEvaluator.Evaluate(a, evalEnv, _kernel._tunableOverrides)).ToList();
+                        var evidence = lj.Args.Select(a => SnapshotValue(ExprEvaluator.Evaluate(a, evalEnv, _kernel._tunableOverrides))).ToList();
                         var cidJ = ++_continuationSeq;
                         _pendingContinuationId = cidJ;
                         _pendingTargetVar = lj.VarName;
@@ -318,9 +318,9 @@ public sealed class OrgStepKernel
                         var dec = _kernel._decisions[ld.DecisionName];
                         var dEnv = new Dictionary<string, object?>(StringComparer.Ordinal);
                         for (int i = 0; i < dec.Params.Count && i < ld.Args.Count; i++)
-                            dEnv[dec.Params[i].Name] = ExprEvaluator.Evaluate(ld.Args[i], evalEnv, _kernel._tunableOverrides);
+                            dEnv[dec.Params[i].Name] = SnapshotValue(ExprEvaluator.Evaluate(ld.Args[i], evalEnv, _kernel._tunableOverrides));
                         var dVal = ExprEvaluator.EvaluateDecision(dec, dEnv, _kernel._tunableOverrides, _kernel._decisions);
-                        _locals[ld.VarName] = dVal;
+                        _locals[ld.VarName] = SnapshotValue(dVal);
                         var summary = dVal is IEnumerable<string> set
                             ? "{" + string.Join(",", set.OrderBy(x => x, StringComparer.Ordinal)) + "}"
                             : dVal?.ToString() ?? "null";
@@ -377,7 +377,7 @@ public sealed class OrgStepKernel
                         for (int i = 0; i < mdecl.Fields.Count && i < em.Args.Count; i++)
                             payload[mdecl.Fields[i].Name] = ExprEvaluator.Evaluate(em.Args[i], evalEnv, _kernel._tunableOverrides);
                         foreach (var tgt in em.Targets)
-                            _outbox.Add(new EmitMessageOutbox(tgt, em.MsgType, new Dictionary<string, object?>(payload, StringComparer.Ordinal)));
+                            _outbox.Add(new EmitMessageOutbox(tgt, em.MsgType, SnapshotPayload(payload)));
                         break;
 
                     case RequestApprovalStmt ra:
@@ -488,9 +488,21 @@ public sealed class OrgStepKernel
             for (int i = 0; i < argExprs.Count; i++)
             {
                 var key = i < paramDecls.Count ? paramDecls[i].Name : $"arg{i}";
-                map[key] = ExprEvaluator.Evaluate(argExprs[i], evalEnv, _kernel._tunableOverrides);
+                map[key] = SnapshotValue(ExprEvaluator.Evaluate(argExprs[i], evalEnv, _kernel._tunableOverrides));
             }
             return map;
+        }
+
+        // Evaluated values can be the live HashSet instance held in actor state; anything that escapes into
+        // locals, effects, or the outbox must be an independent copy so later `field += x` cannot mutate it.
+        private static object? SnapshotValue(object? value)
+            => value is HashSet<string> hs ? new HashSet<string>(hs, hs.Comparer) : value;
+
+        private static Dictionary<string, object?> SnapshotPayload(Dictionary<string, object?> payload)
+        {
+            var copy = new Dictionary<string, object?>(payload.Count, StringComparer.Ordinal);
+            foreach (var (k, v) in payload) copy[k] = SnapshotValue(v);
+            return copy;
         }
     }
 }

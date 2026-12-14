@@ -9,6 +9,53 @@ namespace AutoOrg.Tests;
 public sealed class LibrarySkillAndDeclarativeToolTests
 {
     [Fact]
+    public void AliasedLibImport_QualifiesInternalTypeAndRoleReferences_SoDecisionProofsRun()
+    {
+        var tmp = Path.Combine(Path.GetTempPath(), $"aorg-alias-test-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            File.WriteAllText(Path.Combine(tmp, "sec.aorg"), """
+                lib SecLib version "1.0.0" {
+                  enum Risk { Low, High }
+                  role TechLead { sla: 8h on_timeout -> default_reject }
+                  decision Signoffs(risk: Risk) -> Set<Role> by table(unique) {
+                    when risk == Low  => {}
+                    when risk == High => {TechLead}
+                  }
+                  decision Gap(risk: Risk) -> Str by table(unique) {
+                    when risk == Low => "ok"
+                  }
+                }
+                """);
+            var orgPath = Path.Combine(tmp, "app.aorg");
+            File.WriteAllText(orgPath, """
+                import "./sec.aorg" as sec
+
+                org AliasOrg version "1.0.0" {
+                  msg Go(id: Id, risk: sec.Risk)
+                }
+                """);
+
+            var spec = AorgParser.ParseFile(orgPath);
+            var signoffs = Assert.Single(spec.Decisions, d => d.Name == "sec.Signoffs");
+            Assert.Equal("sec.Risk", signoffs.Params[0].TypeName);
+            var roleSet = Assert.IsType<SetLiteralExpr>(signoffs.Rows[1].Result);
+            Assert.Equal("sec.TechLead", Assert.IsType<IdentExpr>(roleSet.Elements[0]).Name);
+            Assert.Equal("sec.Risk", spec.Messages.Single(m => m.Name == "Go").Fields[1].TypeName);
+
+            var proofs = AutoOrg.Verify.DecisionIntervalProver.VerifyAll(spec);
+            Assert.Contains(proofs, p => p.DecisionName == "sec.Signoffs" && p.PropertyName == "UniversalCompleteness" && p.Proved);
+            Assert.Contains(proofs, p => p.DecisionName == "sec.Gap" && p.PropertyName == "UniversalCompleteness"
+                && !p.Proved && p.Counterexample!.Contains("risk=High"));
+        }
+        finally
+        {
+            try { Directory.Delete(tmp, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
     public void LibImportAndSkill_ResolvesAliasesHashesSkillAndRoundTripsBundle()
     {
         var tmp = Path.Combine(Path.GetTempPath(), $"aorg-lib-test-{Guid.NewGuid():N}");

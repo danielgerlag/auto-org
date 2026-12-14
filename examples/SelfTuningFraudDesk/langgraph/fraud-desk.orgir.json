@@ -3,7 +3,7 @@
   "orgName": "SelfTuningFraudDesk",
   "orgVersion": "1.0.0",
   "contractSha256": "e7d7af11ae82e9ef5c62d8111f6916ee4a0e57f4654c11b62307f77f63f4dad1",
-  "lawSha256": "7a684d9b7799b813c856b8a8db382b6dd744c4cfc52d02cfed0d2648005887bb",
+  "lawSha256": "29b521966f61c6c9f8a0927e4d7f1e8fc22c3fc9d10d4a5b3e5313640940e0fa",
   "attestation": {
     "tier": "dev_bfs",
     "passed": true,
@@ -12,7 +12,7 @@
     "propertiesProved": [
       "HighAmountAlwaysReviewed"
     ],
-    "verifierVersion": "aorg/1.0.0"
+    "verifierVersion": "aorg/0.1.0-preview.5"
   },
   "ir": {
     "name": "SelfTuningFraudDesk",

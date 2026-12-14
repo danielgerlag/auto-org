@@ -85,6 +85,50 @@ public class V1CliAndBindingsTests
         Assert.Contains(proofs, p => p.PropertyName == "UniversalMutualExclusion" && !p.Proved);
     }
 
+    [Theory]
+    [InlineData("""when abs(x) < 3 => "A"  when x >= 3 => "B" """)]
+    [InlineData("""when -x < 5 => "A"  when x <= -10 => "B" """)]
+    [InlineData("""when x >= y => "A"  when x <= 0 => "B"  when x >= 1 => "C"  when y >= 1 => "D" """)]
+    public void DecisionIntervalProver_FailsClosedOnUnmodeledNumericOperations(string rows)
+    {
+        var spec = AorgParser.Parse($$"""
+            org Unmodeled {
+              decision D(x: Float, y: Float) -> Str by table(unique) { {{rows}} }
+            }
+            """);
+        var proofs = DecisionIntervalProver.VerifyAll(spec);
+        Assert.Contains(proofs, p => p.PropertyName == "UniversalCompleteness" && !p.Proved);
+    }
+
+    [Fact]
+    public void DecisionIntervalProver_FailsClosedOnUnknownParamType()
+    {
+        var spec = AorgParser.Parse("""
+            org UnknownType {
+              decision D(r: Risk) -> Str by table(unique) { when r == Low => "A" }
+            }
+            """);
+        var proofs = DecisionIntervalProver.VerifyAll(spec);
+        Assert.Contains(proofs, p => p.PropertyName == "UniversalCompleteness" && !p.Proved);
+    }
+
+    [Fact]
+    public void DecisionIntervalProver_NumbersResultTunablesLikeRuntime()
+    {
+        var spec = AorgParser.Parse("""
+            org ResultTunables {
+              decision D(x: Float) -> Float by table(first) {
+                when x < tunable(5.0, 5.0..10.0) => tunable(0.5, 0.0..1.0)
+                when x >= tunable(5.0, 4.0..6.0) => 2.0
+              }
+            }
+            """);
+        var proofs = DecisionIntervalProver.VerifyAll(spec);
+        var completeness = Assert.Single(proofs, p => p.PropertyName == "UniversalCompleteness");
+        Assert.False(completeness.Proved);
+        Assert.Contains("D#2=6", completeness.Counterexample);
+    }
+
     [Fact]
     public async Task AorgCli_EndToEnd_InitVerifyBuildContractsDiffConformanceReplay()
     {
@@ -363,6 +407,36 @@ public class V1CliAndBindingsTests
             if (url.EndsWith("SHA256SUMS.txt", StringComparison.Ordinal))
                 return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK) { Content = new StringContent(sumsText) });
             return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.NotFound));
+        }
+    }
+
+    [Fact]
+    public async Task AorgCli_BuildWithTlcBackend_DoesNotAttestStrictFormalWithoutVerifyBlocks()
+    {
+        var tmp = Path.Combine(Path.GetTempPath(), $"aorg-tlc-noverify-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            var specFile = Path.Combine(tmp, "org.aorg");
+            var bundleFile = Path.Combine(tmp, "org.orgir.json");
+            await File.WriteAllTextAsync(specFile, """
+                org NoVerify version "1.0" {
+                  msg Ping(id: Id)
+                  actor A keyed_by(id: Id) {
+                    state { n: Int = 0 }
+                    on p: Ping from Ext { n = 1 }
+                  }
+                }
+                """);
+            var (rc, _, err) = await RunCliAsync(["build", specFile, "-o", bundleFile, "--backend", "tlc"]);
+            Assert.True(rc == 0, err);
+            var manifest = await File.ReadAllTextAsync(bundleFile);
+            Assert.DoesNotContain("strict_formal", manifest);
+            Assert.Contains("dev_bfs", manifest);
+        }
+        finally
+        {
+            try { Directory.Delete(tmp, recursive: true); } catch { }
         }
     }
 

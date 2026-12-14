@@ -3,7 +3,7 @@
   "orgName": "SalesOrg",
   "orgVersion": "0.1.0",
   "contractSha256": "16a95129395a27794494f42df42e2c6ac7c5185d27f857161ef73c996de39709",
-  "lawSha256": "68a1a4ae83239d127ab02705ebaef65bd3282fa5b5dd06f8166a50e8a56bdaa8",
+  "lawSha256": "faeae4ff68f069b47ff2fb1dcead20c5a72e64882d9c02d0399889c6a9965927",
   "attestation": {
     "tier": "dev_bfs",
     "passed": true,
@@ -14,7 +14,7 @@
       "NeverOverDiscount",
       "NeverOversellStock"
     ],
-    "verifierVersion": "aorg/1.0.0"
+    "verifierVersion": "aorg/0.1.0-preview.5"
   },
   "ir": {
     "name": "SalesOrg",

@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -68,21 +69,21 @@ public sealed record OrgBundle(
                 .AppendLine("}");
         foreach (var j in spec.Judges.OrderBy(x => x.Name, StringComparer.Ordinal))
             lawCanonical.Append("JUDGE:").Append(j.Name).Append(':').Append(j.DecisionTier).Append(':')
-                .AppendLine(string.Join(",", j.Questions.Select(q => q.ToString())));
+                .AppendLine(string.Join(",", j.Questions.Select(LawCanonical.Question)));
         foreach (var d in spec.Decisions.OrderBy(x => x.Name, StringComparer.Ordinal))
             lawCanonical.Append("DEC:").Append(d.Name).Append(':').Append(d.HitPolicy).Append(':')
-                .AppendLine(string.Join(";", d.Rows.Select(r => $"{r.Condition}=>{r.Result}")));
+                .AppendLine(string.Join(";", d.Rows.Select(r => $"{LawCanonical.Expr(r.Condition)}=>{LawCanonical.Expr(r.Result)}")));
         foreach (var r in spec.Roles.OrderBy(x => x.Name, StringComparer.Ordinal))
             lawCanonical.Append("ROLE:").Append(r.Name).Append(':').Append(r.TimeoutAction).Append(':').AppendLine(r.EscalateTarget ?? "");
         foreach (var a in spec.Actors.OrderBy(x => x.Name, StringComparer.Ordinal))
-            lawCanonical.Append("ACTOR:").Append(a.Name).Append(':').Append(a.KeyBy?.ToString() ?? "")
+            lawCanonical.Append("ACTOR:").Append(a.Name).Append(':').Append(a.KeyBy is null ? "" : LawCanonical.Field(a.KeyBy))
                 .Append(a.IsStateless ? ":stateless" : "").Append(a.IsReentrant ? ":reentrant" : "")
-                .Append(':').Append(string.Join(",", a.StateFields.Select(sf => sf.ToString())))
-                .Append(':').AppendLine(string.Join(";", a.Handlers.Select(h => $"{(h.IsReentrant ? "reentrant:" : "")}{h.HandlerKind}:{h.MsgType}<-{string.Join("|", h.AllowedSources)}:{string.Join(",", h.Body)}")));
+                .Append(':').Append(string.Join(",", a.StateFields.Select(LawCanonical.StateField)))
+                .Append(':').AppendLine(string.Join(";", a.Handlers.Select(h => $"{(h.IsReentrant ? "reentrant:" : "")}{h.HandlerKind}:{h.MsgType}<-{string.Join("|", h.AllowedSources)}:{LawCanonical.Stmts(h.Body)}")));
         foreach (var ag in spec.Agents.OrderBy(x => x.Name, StringComparer.Ordinal))
         {
-            lawCanonical.Append("AGENT:").Append(ag.Name).Append(':').Append(ag.ModelTier).Append(':').Append(ag.MaxTurns);
-            if (ag.MaxTokens is int mt) lawCanonical.Append(":tok=").Append(mt);
+            lawCanonical.Append("AGENT:").Append(ag.Name).Append(':').Append(ag.ModelTier).Append(':').Append(ag.MaxTurns.ToString(CultureInfo.InvariantCulture));
+            if (ag.MaxTokens is int mt) lawCanonical.Append(":tok=").Append(mt.ToString(CultureInfo.InvariantCulture));
             lawCanonical.Append(':').Append(ag.ThreadByField ?? "")
                 .Append(':').Append(string.Join(",", ag.Tools.Select(t => $"{t.ToolName}({string.Join(",", t.AllowedOps ?? [])})")));
             if (ag.SkillNames.Count > 0)
@@ -93,26 +94,26 @@ public sealed record OrgBundle(
         foreach (var sk in spec.SkillDecls.OrderBy(x => x.Name, StringComparer.Ordinal))
             lawCanonical.Append("SKILL:").Append(sk.Name).Append(':').AppendLine(sk.ContentSha256 ?? sk.SourcePath);
         foreach (var p in spec.Policies.OrderBy(x => x.Name, StringComparer.Ordinal))
-            lawCanonical.Append("POL:").Append(p.Name).Append(':').AppendLine(string.Join(",", p.Rules));
+            lawCanonical.Append("POL:").Append(p.Name).Append(':').AppendLine(string.Join(",", p.Rules.Select(LawCanonical.PolicyRule)));
         foreach (var fn in spec.ExternFunctions.OrderBy(x => x.Name, StringComparer.Ordinal))
-            lawCanonical.Append("ENSURES:").Append(fn.Name).Append(':').AppendLine(fn.Ensures?.ToString() ?? "");
+            lawCanonical.Append("ENSURES:").Append(fn.Name).Append(':').AppendLine(fn.Ensures is null ? "" : LawCanonical.Expr(fn.Ensures));
         foreach (var v in spec.Verifications.OrderBy(x => x.Name, StringComparer.Ordinal))
             lawCanonical.Append("VER:").Append(v.Name).Append(':')
-                .Append(string.Join(";", v.Invariants.Select(i => $"{i.Name}:{i.Predicate}")))
-                .Append('|').AppendLine(string.Join(";", v.Temporals.Select(t => $"{t.Name}:{t.Predicate}")));
+                .Append(string.Join(";", v.Invariants.Select(i => $"{i.Name}:{LawCanonical.Expr(i.Predicate)}")))
+                .Append('|').AppendLine(string.Join(";", v.Temporals.Select(t => $"{t.Name}:{LawCanonical.Expr(t.Predicate)}")));
         foreach (var l in spec.LearnLoops.OrderBy(x => x.Name, StringComparer.Ordinal))
             lawCanonical.Append("LEARN:").Append(l.Name).Append(':')
                 .Append(string.Join(",", l.Targets)).Append(':')
                 .Append(l.EvaluatorIsFrozen ? "frozen" : "unfrozen").Append(':')
                 .Append(l.FrozenEvaluatorPath).Append(':')
                 .Append(l.Metric).Append(':')
-                .Append(l.StepSize.ToString("R", System.Globalization.CultureInfo.InvariantCulture)).Append(':')
+                .Append(l.StepSize.ToString("R", CultureInfo.InvariantCulture)).Append(':')
                 .AppendLine(l.RequireApprovalRole ?? "");
         foreach (var b in spec.Budgets.OrderBy(x => x.Name, StringComparer.Ordinal))
             lawCanonical.Append("BUDGET:").Append(b.Name).Append(':')
-                .Append(b.MaxUsdPerCorrelation?.ToString("R", System.Globalization.CultureInfo.InvariantCulture) ?? "").Append(':')
-                .Append(b.MaxTokensPerCorrelation?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "").Append(':')
-                .Append(b.MaxLatencyMs?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "").Append(':')
+                .Append(b.MaxUsdPerCorrelation?.ToString("R", CultureInfo.InvariantCulture) ?? "").Append(':')
+                .Append(b.MaxTokensPerCorrelation?.ToString(CultureInfo.InvariantCulture) ?? "").Append(':')
+                .Append(b.MaxLatencyMs?.ToString(CultureInfo.InvariantCulture) ?? "").Append(':')
                 .Append(b.OnExceededAction).Append(':')
                 .AppendLine(b.EscalateRole ?? "");
         foreach (var d in spec.Domains.OrderBy(x => x.Name, StringComparer.Ordinal))
@@ -124,7 +125,7 @@ public sealed record OrgBundle(
         foreach (var m in spec.Migrations.OrderBy(x => x.FromVersion, StringComparer.Ordinal))
             lawCanonical.Append("MIG:").Append(m.FromVersion).Append(':')
                 .AppendLine(string.Join(";", m.ActorRules.OrderBy(r => r.ActorName, StringComparer.Ordinal)
-                    .Select(r => $"{r.ActorName}({string.Join(",", r.Ops.Select(o => $"{o.Kind}:{o.SourceField}->{o.TargetField}={(o.InitExpr is null ? "" : JsonSerializer.Serialize(o.InitExpr))}"))})")));
+                    .Select(r => $"{r.ActorName}({string.Join(",", r.Ops.Select(o => $"{o.Kind}:{o.SourceField}->{o.TargetField}={(o.InitExpr is null ? "" : LawCanonical.Expr(o.InitExpr))}"))})")));
 
         return (Sha256Hex(contractCanonical.ToString()), Sha256Hex(lawCanonical.ToString()));
     }
@@ -290,4 +291,92 @@ public sealed record OrgBundle(
 
     private static string Sha256Hex(string input)
         => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(input))).ToLowerInvariant();
+
+    /// <summary>
+    /// Culture-invariant, fully recursive rendering of the law-relevant AST nodes. Record <c>ToString()</c> must not be
+    /// used for hashing: it prints collection type names instead of elements and formats numbers with the current culture.
+    /// </summary>
+    internal static class LawCanonical
+    {
+        public static string Expr(Expr e) => e switch
+        {
+            LiteralExpr l => "lit(" + Value(l.Value) + ")",
+            TunableExpr t => "tunable(" + Num(t.DefaultVal) + "," + Num(t.MinVal) + "," + Num(t.MaxVal) + ")",
+            IdentExpr i => "id(" + Str(i.Name) + ")",
+            MemberExpr m => "mem(" + Expr(m.Target) + "," + Str(m.Member) + ")",
+            SetLiteralExpr sl => "set" + List(sl.Elements, Expr),
+            UnaryExpr u => "un(" + Str(u.Op) + "," + Expr(u.Operand) + ")",
+            BinaryExpr b => "bin(" + Str(b.Op) + "," + Expr(b.Left) + "," + Expr(b.Right) + ")",
+            CallExpr c => "call(" + Str(c.FuncName) + "," + List(c.Args, Expr) + ")",
+            _ => throw new NotSupportedException($"No canonical law encoding for expression type '{e.GetType().Name}'.")
+        };
+
+        public static string Stmts(IReadOnlyList<ActorStmt> body) => List(body, Stmt);
+
+        public static string Stmt(ActorStmt st) => st switch
+        {
+            RequireStmt r => "require(" + Expr(r.Condition) + ")",
+            StashUntilStmt su => "stash_until(" + Expr(su.Condition) + ")",
+            AssignStmt a => "assign(" + Str(a.TargetField) + "," + Expr(a.Value) + "," + (a.SetAdd ? "add" : "set") + ")",
+            LetJudgeStmt lj => "let_judge(" + Str(lj.VarName) + "," + Str(lj.JudgeName) + "," + List(lj.Args, Expr) + ")",
+            LetDecideStmt ld => "let_decide(" + Str(ld.VarName) + "," + Str(ld.DecisionName) + "," + List(ld.Args, Expr) + ")",
+            LetExternStmt le => "let_extern(" + Str(le.VarName) + "," + Str(le.ExternName) + "," + List(le.Args, Expr) + ")",
+            LetCallStmt lc => "let_call(" + Str(lc.VarName) + "," + Str(lc.ToolName) + "," + Str(lc.OpName) + "," + List(lc.Args, Expr) + ")",
+            AppendMemoryStmt am => "append_memory(" + Str(am.MemoryName) + "," + Expr(am.EntryExpr) + ")",
+            CurateMemoryStmt cm => "curate_memory(" + Str(cm.MemoryName) + "," + Expr(cm.EntryExpr) + ")",
+            EmitStmt em => "emit(" + Str(em.MsgType) + "," + List(em.Args, Expr) + "," + List(em.Targets, Str) + ")",
+            RequestApprovalStmt ra => "request_approval(" + Expr(ra.RolesExpr) + "," + Expr(ra.PayloadHashExpr) + ")",
+            EscalateStmt es => "escalate(" + Str(es.RoleName) + "," + Str(es.Reason) + ")",
+            IfStmt i => "if(" + Expr(i.Condition) + "," + Stmts(i.ThenBranch) + "," + Stmts(i.ElseBranch) + ")",
+            ScheduleTimerStmt t => "schedule_timer(" + Str(t.TimerName) + "," + Str(t.AfterDuration) + "," + Str(t.EveryDuration) + ")",
+            CancelTimerStmt ct => "cancel_timer(" + Str(ct.TimerName) + ")",
+            ScheduleReminderStmt r => "schedule_reminder(" + Str(r.ReminderName) + "," + Str(r.AfterDuration) + "," + Str(r.EveryDuration) + ")",
+            CancelReminderStmt cr => "cancel_reminder(" + Str(cr.ReminderName) + ")",
+            _ => throw new NotSupportedException($"No canonical law encoding for statement type '{st.GetType().Name}'.")
+        };
+
+        public static string Field(FieldDecl f) => "field(" + Str(f.Name) + "," + Str(f.TypeName) + ")";
+
+        public static string StateField(StateFieldDecl sf)
+            => "state(" + Str(sf.Name) + "," + Str(sf.TypeName) + "," + Expr(sf.DefaultValue) + ")";
+
+        public static string Question(JudgeQuestion q) => q switch
+        {
+            NoulQuestion n => "noul(" + Str(n.Name) + "," + Str(n.Prompt) + ")",
+            ChoiceQuestion c => "choice(" + Str(c.Name) + "," + List(c.Options.ToList(), kv => Str(kv.Key) + ":" + Str(kv.Value)) + ")",
+            ScoreQuestion s => "score(" + Str(s.Name) + "," + List(s.Levels, Str) + ")",
+            _ => throw new NotSupportedException($"No canonical law encoding for judge question type '{q.GetType().Name}'.")
+        };
+
+        public static string PolicyRule(PolicyRule r) => r switch
+        {
+            DenyAgentToolRule d => "deny_agent_tool(" + Str(d.ToolName) + ")",
+            DenyClassificationExternalRule d => "deny_classification_external(" + Str(d.Classification) + ")",
+            _ => throw new NotSupportedException($"No canonical law encoding for policy rule type '{r.GetType().Name}'.")
+        };
+
+        private static string List<T>(IReadOnlyList<T> items, Func<T, string> render)
+            => "[" + string.Join(",", items.Select(render)) + "]";
+
+        private static string Str(string? s) => s is null ? "null" : JsonSerializer.Serialize(s);
+
+        // Integral and floating values render identically when numerically equal (e.g. 5 and 5.0), because a manifest
+        // JSON round-trip may turn one into the other.
+        private static string Value(object? v) => v switch
+        {
+            null => "null",
+            bool b => b ? "true" : "false",
+            string s => Str(s),
+            double d => Num(d),
+            float f => Num(f),
+            decimal m => m.ToString(CultureInfo.InvariantCulture),
+            IConvertible c when IsInteger(c) => c.ToString(CultureInfo.InvariantCulture),
+            _ => throw new NotSupportedException($"No canonical law encoding for literal type '{v.GetType().Name}'.")
+        };
+
+        private static bool IsInteger(IConvertible c) => c.GetTypeCode() is TypeCode.SByte or TypeCode.Byte or TypeCode.Int16
+            or TypeCode.UInt16 or TypeCode.Int32 or TypeCode.UInt32 or TypeCode.Int64 or TypeCode.UInt64;
+
+        private static string Num(double d) => d.ToString("R", CultureInfo.InvariantCulture);
+    }
 }

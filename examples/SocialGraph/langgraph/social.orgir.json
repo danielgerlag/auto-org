@@ -3,7 +3,7 @@
   "orgName": "SocialGraph",
   "orgVersion": "0.1.0",
   "contractSha256": "be23de91b5c53f6d2855f433150e8f5b6217969e6a876868b99907abddbbc200",
-  "lawSha256": "41e9d880ce5aab67e23529d36774bbf32bb6df76dc0c3c43c289ca1232e7d673",
+  "lawSha256": "0e4ba744a031a76e7089a937c5c8acf431a58ba2d9cdc2dd328c72a800f44ce5",
   "attestation": {
     "tier": "dev_bfs",
     "passed": true,
@@ -13,7 +13,7 @@
       "BoundedChatterStorm",
       "NeverTalksToSelf"
     ],
-    "verifierVersion": "aorg/1.0.0"
+    "verifierVersion": "aorg/0.1.0-preview.5"
   },
   "ir": {
     "name": "SocialGraph",
