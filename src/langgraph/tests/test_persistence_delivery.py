@@ -192,6 +192,7 @@ def test_approval_suspension_retains_batch_and_original_fields_after_newer_state
     store.save_state("OrderActor", "key", current)
     seen = []
     if recover:
+        engine.close()  # the original deliverer stops, dropping its outbox lease
         restarted = AutoOrgLangGraphEngine(bundle, _config(tmp_path), actor_store=store,
             approval_handler=lambda request: (seen.append(request), {"approved": True})[1])
         assert restarted.recover_pending_outboxes() == 1
@@ -363,3 +364,31 @@ def test_new_input_on_parked_correlation_keeps_gate_and_unknown_gate_is_not_resu
     assert store.load_one("OrderActor", "key").pending_batches == []
     with pytest.raises(ApprovalGateNotFoundError):
         engine.resume_approval("corr", {"approved": True})
+
+
+def test_reaper_skips_batches_leased_by_a_live_deliverer_and_rechecks_after_claim(tmp_path):
+    bundle = _approval_bundle()
+    store = InMemoryActorStateStore()
+    first = AutoOrgLangGraphEngine(bundle, _config(tmp_path), actor_store=store)
+    assert "__interrupt__" in first.submit_external("corr", "Client", "OrderActor", "PayOrder",
+                                                    {"order_id": "key", "amount_usd": 7}, envelope_id="in")
+    seen = []
+    second = AutoOrgLangGraphEngine(bundle, _config(tmp_path), actor_store=store,
+                                    approval_handler=lambda req: (seen.append(req), {"approved": True})[1])
+    assert second.recover_stale_distributed_outboxes(0) == 0
+    assert seen == [] and store.load_one("OrderActor", "key").pending_batches
+
+    # A batch acknowledged after the reaper loaded it is never flushed again.
+    stale_entries = store.load_all()
+    first.resume_approval("corr", {"approved": True})
+    assert store.load_one("OrderActor", "key").pending_batches == []
+    assert second._recover_entries(stale_entries) == 0 and seen == []
+
+    # A deliverer that stops renewing loses the batch to the reaper.
+    third = AutoOrgLangGraphEngine(bundle, _config(tmp_path), actor_store=store)
+    third.submit_external("corr2", "Client", "OrderActor", "PayOrder",
+                          {"order_id": "key2", "amount_usd": 7}, envelope_id="in2")
+    third.close()
+    assert second.recover_stale_distributed_outboxes(0) == 1
+    assert [r["key"] for r in seen] == ["key2"]
+    assert store.load_one("OrderActor", "key2").state.fields["paid"]

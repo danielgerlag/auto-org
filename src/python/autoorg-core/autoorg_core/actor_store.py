@@ -275,6 +275,32 @@ class LeaseLock(AbstractContextManager[None]):
         return None
 
 
+class BatchLeaseTable:
+    """Process-local outbox batch leases for stores that only one process mutates (mirrors .NET)."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._leases: dict[tuple[str, str, str], tuple[str, float]] = {}
+
+    def try_claim(self, actor_name: str, key: str, batch_id: str, owner: str, lease_sec: float, now: float) -> bool:
+        with self._lock:
+            held = self._leases.get((actor_name, key, batch_id))
+            if held is not None and held[0] != owner and held[1] > now:
+                return False
+            self._leases[(actor_name, key, batch_id)] = (owner, now + lease_sec)
+            return True
+
+    def release(self, actor_name: str, key: str, batch_id: str, owner: str | None = None) -> None:
+        with self._lock:
+            held = self._leases.get((actor_name, key, batch_id))
+            if held is not None and (owner is None or held[0] == owner):
+                del self._leases[(actor_name, key, batch_id)]
+
+
+_LEASE_TABLES: dict[str, BatchLeaseTable] = {}
+_LEASE_TABLES_LOCK = threading.Lock()
+
+
 class ActorStateStore:
     is_distributed = False
     capabilities = {"durability": "backend-defined", "turn_coordination": "single-writer",
@@ -307,11 +333,31 @@ class ActorStateStore:
         self.commit(actor_name, key, state, None)
 
     def acknowledge(self, actor_name: str, key: str, batch_id: str) -> None:
+        """Removes a delivered batch and any delivery lease on it."""
         def mutate(current: PersistedActorEntry | None) -> PersistedActorEntry | None:
             if current is not None:
                 current.pending_batches = [b for b in current.pending_batches if b["batch_id"] != batch_id]
             return current
         self._mutate(actor_name, key, mutate)
+        self._batch_lease_table().release(actor_name, key, batch_id)
+
+    def _lease_scope(self) -> str:
+        """Instances sharing a scope share process-local batch leases (e.g. the same directory/file)."""
+        return f"instance:{id(self)}"
+
+    def _batch_lease_table(self) -> BatchLeaseTable:
+        with _LEASE_TABLES_LOCK:
+            return _LEASE_TABLES.setdefault(self._lease_scope(), BatchLeaseTable())
+
+    def try_claim_batch(self, actor_name: str, key: str, batch_id: str, owner: str, lease_sec: float) -> bool:
+        """Leases a pending batch to one deliverer until `lease_sec` elapses. Succeeds when the batch is
+        unclaimed, its lease expired, or `owner` already holds it (renewal). Stores shared across processes
+        must override this; the default only suits stores that a single process can see."""
+        return self._batch_lease_table().try_claim(actor_name, key, batch_id, owner, lease_sec, time.time())
+
+    def release_batch_claim(self, actor_name: str, key: str, batch_id: str, owner: str) -> None:
+        """Drops `owner`'s lease so another deliverer can retry the batch immediately."""
+        self._batch_lease_table().release(actor_name, key, batch_id, owner)
 
     def load_stale_pending_outboxes(self, min_age_seconds: float = 3.0) -> list[PersistedActorEntry]:
         cutoff = datetime.now(timezone.utc) - timedelta(seconds=max(0, min_age_seconds))
@@ -368,6 +414,9 @@ class JsonDirActorStateStore(ActorStateStore):
     def _path(self, actor_name: str, key: str) -> Path:
         return self.root_dir / identity_digest(actor_name) / f"{identity_digest(actor_name, key)}.actor.json"
 
+    def _lease_scope(self) -> str:
+        return f"json_dir:{self.root_dir}"
+
     def load_all(self) -> list[PersistedActorEntry]:
         with self._lock:
             return [_deserialize_entry(json.loads(p.read_text(encoding="utf-8")))
@@ -416,6 +465,9 @@ class SqliteActorStateStore(ActorStateStore):
 
     def _connect(self) -> sqlite3.Connection:
         return sqlite3.connect(str(self.db_path), timeout=30.0)
+
+    def _lease_scope(self) -> str:
+        return f"sqlite:{self.db_path}"
 
     def load_all(self) -> list[PersistedActorEntry]:
         with self._connect() as conn:

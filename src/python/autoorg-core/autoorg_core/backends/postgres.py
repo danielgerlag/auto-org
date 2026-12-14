@@ -63,6 +63,19 @@ class PostgresActorStateStore(ActorStateStore):
                 )
                 """
             )
+            # Shared with .NET PostgresActorStateStore: mixed replicas lease batches through the same rows.
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS autoorg_outbox_claims (
+                    actor_name TEXT NOT NULL,
+                    actor_key TEXT NOT NULL,
+                    batch_id TEXT NOT NULL,
+                    claimed_by TEXT NOT NULL,
+                    claimed_until TIMESTAMPTZ NOT NULL,
+                    PRIMARY KEY (actor_name, actor_key, batch_id)
+                )
+                """
+            )
 
     def load_all(self) -> list[PersistedActorEntry]:
         with self._psycopg.connect(self._conn_str) as conn:
@@ -105,7 +118,11 @@ class PostgresActorStateStore(ActorStateStore):
                      WHERE (b->>'created_at_utc')::timestamptz <= NOW() - (%s * INTERVAL '1 second')))::text
                 FROM autoorg_actors
                 WHERE EXISTS (SELECT 1 FROM jsonb_array_elements(payload_json->'pending_batches') b
-                     WHERE (b->>'created_at_utc')::timestamptz <= NOW() - (%s * INTERVAL '1 second'))
+                     WHERE (b->>'created_at_utc')::timestamptz <= NOW() - (%s * INTERVAL '1 second')
+                       AND NOT EXISTS (
+                           SELECT 1 FROM autoorg_outbox_claims c
+                           WHERE c.actor_name = autoorg_actors.actor_name AND c.actor_key = autoorg_actors.actor_key
+                             AND c.batch_id = b->>'batch_id' AND c.claimed_until > NOW()))
                 """,
                 (max(0, float(min_age_seconds)), max(0, float(min_age_seconds))),
             ).fetchall()
@@ -141,6 +158,31 @@ class PostgresActorStateStore(ActorStateStore):
                      FROM jsonb_array_elements(payload_json->'pending_batches') batch
                      WHERE batch->>'batch_id' <> %s))
                 WHERE actor_name=%s AND actor_key=%s""", (batch_id, actor_name, key))
+            conn.execute("DELETE FROM autoorg_outbox_claims WHERE actor_name=%s AND actor_key=%s AND batch_id=%s",
+                         (actor_name, key, batch_id))
+
+    def try_claim_batch(self, actor_name: str, key: str, batch_id: str, owner: str, lease_sec: float) -> bool:
+        with self._psycopg.connect(self._conn_str, autocommit=True) as conn:
+            row = conn.execute(
+                """
+                INSERT INTO autoorg_outbox_claims (actor_name, actor_key, batch_id, claimed_by, claimed_until)
+                VALUES (%s, %s, %s, %s, NOW() + (%s * INTERVAL '1 second'))
+                ON CONFLICT (actor_name, actor_key, batch_id) DO UPDATE
+                    SET claimed_by = EXCLUDED.claimed_by, claimed_until = EXCLUDED.claimed_until
+                    WHERE autoorg_outbox_claims.claimed_by = EXCLUDED.claimed_by
+                       OR autoorg_outbox_claims.claimed_until <= NOW()
+                RETURNING 1
+                """,
+                (actor_name, key, batch_id, owner, max(1.0, float(lease_sec))),
+            ).fetchone()
+        return row is not None
+
+    def release_batch_claim(self, actor_name: str, key: str, batch_id: str, owner: str) -> None:
+        with self._psycopg.connect(self._conn_str, autocommit=True) as conn:
+            conn.execute(
+                "DELETE FROM autoorg_outbox_claims WHERE actor_name=%s AND actor_key=%s AND batch_id=%s AND claimed_by=%s",
+                (actor_name, key, batch_id, owner),
+            )
 
 
 class PostgresThreadStore(ThreadStore):
