@@ -160,6 +160,7 @@ public static class ApplianceHostBuilder
             throw new ArgumentOutOfRangeException(nameof(options.AdminPort), $"Invalid admin port {ap}. Expected 1..65535.");
 
         var security = new ServerSecurityPolicy(serverCfg);
+        security.UseListenerBind(options.BindHost);
         var builder = WebApplication.CreateBuilder();
         ServerSecurityPolicy.ConfigureBuilder(builder, options, serverCfg);
         builder.Services.Configure<HostOptions>(o => o.ShutdownTimeout = TimeSpan.FromSeconds(5));
@@ -746,7 +747,7 @@ public static class ApplianceHostBuilder
                 AuthorizeWrite: security.IngressAuthRequired ? IsAuthorizedWrite : null,
                 ApprovalVerifier: approvalVerifier,
                 AuthorizeRead: security.ReadAuthRequired ? security.AuthorizeRead : null,
-                AuthorizeUnsignedApproval: security.ReadAuthRequired ? security.AuthorizeUnsignedApproval : null,
+                AuthorizeUnsignedApproval: security.AuthorizeUnsignedApproval,
                 LoginPath: security.HasAdminApiKey ? "/ui/login" : null,
                 SseHeartbeatInterval: options.SseHeartbeatInterval);
             security.MapUiLogin(app);

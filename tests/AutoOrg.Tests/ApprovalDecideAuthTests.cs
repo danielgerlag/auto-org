@@ -153,37 +153,84 @@ public sealed class ApprovalDecideAuthTests
     }
 
     [Fact]
-    public async Task DeferredDecide_NoCredential_RefusesOnApplianceAndControlPlane()
+    public void ListenerBind_TreatsOnlyLoopbackHostsAsLocal()
+    {
+        Assert.True(ServerSecurityPolicy.IsLoopbackHost("127.0.0.1"));
+        Assert.True(ServerSecurityPolicy.IsLoopbackHost("::1"));
+        Assert.True(ServerSecurityPolicy.IsLoopbackHost("[::1]"));
+        Assert.True(ServerSecurityPolicy.IsLoopbackHost("localhost"));
+        Assert.True(ServerSecurityPolicy.IsLoopbackHost("LOCALHOST"));
+        Assert.False(ServerSecurityPolicy.IsLoopbackHost("0.0.0.0"));
+        Assert.False(ServerSecurityPolicy.IsLoopbackHost("::"));
+        Assert.False(ServerSecurityPolicy.IsLoopbackHost("[::]"));
+        Assert.False(ServerSecurityPolicy.IsLoopbackHost("10.0.0.8"));
+        Assert.False(ServerSecurityPolicy.IsLoopbackHost(""));
+    }
+
+    [Fact]
+    public async Task DeferredDecide_NoCredential_AllowsLoopback_AndRefusesAnyInterface()
     {
         var tmp = NewDir();
         try
         {
             var spec = await WriteSpec(tmp);
             var port = FreePort();
-            await using var appliance = await Start(spec, bindings: null, port, adminPort: null, "deferred", ui: false);
+            await using var appliance = await Start(spec, bindings: null, port, adminPort: null, "deferred", ui: false, bindHost: "127.0.0.1");
             using var http = Client(port);
-            await PostClaim(http, "/v1/ingress/Gate/Claim", "C-OPEN", 300);
+            await PostClaim(http, "/v1/ingress/Gate/Claim", "C-LOCAL", 300);
             var requestId = await WaitForRequestId(http, "/v1/approvals/pending", apiKey: null);
-            var denied = await PostDecide(http, $"/v1/approvals/{requestId}/decide");
-            Assert.Equal(HttpStatusCode.Unauthorized, denied.Status);
-            Assert.Contains("admin API key", denied.Body, StringComparison.Ordinal);
-            Assert.Equal(HttpStatusCode.Unauthorized, (await PostDecide(http, "/v1/approvals/apr_guessable/decide")).Status);
-            Assert.Equal(1, await PendingCount(http, "/v1/approvals/pending", apiKey: null));
-            Assert.False(await Paid(http, "/v1/state/Gate/C-OPEN", apiKey: null));
+            var allowed = await PostDecide(http, $"/v1/approvals/{requestId}/decide");
+            Assert.Equal(HttpStatusCode.OK, allowed.Status);
+            Assert.True(await Paid(http, "/v1/state/Gate/C-LOCAL", apiKey: null));
             await appliance.App.StopAsync();
+
+            var openPort = FreePort();
+            var openAdmin = FreePort();
+            await using var wide = await Start(spec, bindings: null, openPort, openAdmin, "deferred", ui: true, bindHost: "0.0.0.0");
+            using var widePub = Client(openPort);
+            using var wideAdmin = Client(openAdmin);
+            await PostClaim(widePub, "/v1/ingress/Gate/Claim", "C-OPEN", 300);
+            var wideId = await WaitForRequestId(wideAdmin, "/v1/approvals/pending", apiKey: null);
+            var deniedPub = await PostDecide(widePub, $"/v1/approvals/{wideId}/decide");
+            var deniedAdmin = await PostDecide(wideAdmin, $"/v1/approvals/{wideId}/decide");
+            Assert.Equal(HttpStatusCode.Unauthorized, deniedPub.Status);
+            Assert.Equal(HttpStatusCode.Unauthorized, deniedAdmin.Status);
+            Assert.Equal(ServerSecurityPolicy.MissingApprovalCredentialError, ErrorOf(deniedPub.Body));
+            Assert.Equal(ServerSecurityPolicy.MissingApprovalCredentialError, ErrorOf(deniedAdmin.Body));
+            Assert.False(await Paid(wideAdmin, "/v1/state/Gate/C-OPEN", apiKey: null));
+
+            var resolveDenied = await PostDecide(wideAdmin, "/api/approvals/apr_any/resolve");
+            Assert.Equal(HttpStatusCode.Unauthorized, resolveDenied.Status);
+            Assert.Equal(ServerSecurityPolicy.MissingApprovalCredentialError, ErrorOf(resolveDenied.Body));
+            await wide.App.StopAsync();
 
             var cpPort = FreePort();
             var cpAdmin = FreePort();
-            await using var plane = await StartApi(bindings: null, cpPort, cpAdmin);
+            await using var plane = await StartApi(bindings: null, cpPort, cpAdmin, bindHost: "127.0.0.1");
             using var pub = Client(cpPort);
             using var adm = Client(cpAdmin);
             await Deploy(adm, spec);
-            await PostClaim(pub, "/v1/orgs/acme/ingress/Gate/Claim", "C-OPEN", 300);
+            await PostClaim(pub, "/v1/orgs/acme/ingress/Gate/Claim", "C-CP", 300);
             var orgRequest = await WaitForRequestId(adm, "/v1/orgs/acme/approvals/pending", apiKey: null);
-            var orgDenied = await PostDecide(pub, $"/v1/orgs/acme/approvals/{orgRequest}/decide");
-            Assert.Equal(HttpStatusCode.Unauthorized, orgDenied.Status);
-            Assert.Equal(1, await PendingCount(adm, "/v1/orgs/acme/approvals/pending", apiKey: null));
-            Assert.False(await Paid(adm, "/v1/orgs/acme/state/Gate/C-OPEN", apiKey: null));
+            var orgOk = await PostDecide(pub, $"/v1/orgs/acme/approvals/{orgRequest}/decide");
+            Assert.Equal(HttpStatusCode.OK, orgOk.Status);
+            Assert.True(await Paid(adm, "/v1/orgs/acme/state/Gate/C-CP", apiKey: null));
+            await plane.App.StopAsync();
+
+            var wideCp = FreePort();
+            var wideCpAdmin = FreePort();
+            await using var widePlane = await StartApi(bindings: null, wideCp, wideCpAdmin, bindHost: "0.0.0.0");
+            using var wideCpPub = Client(wideCp);
+            using var wideCpAdm = Client(wideCpAdmin);
+            await Deploy(wideCpAdm, spec);
+            await PostClaim(wideCpPub, "/v1/orgs/acme/ingress/Gate/Claim", "C-WIDE", 300);
+            var wideOrg = await WaitForRequestId(wideCpAdm, "/v1/orgs/acme/approvals/pending", apiKey: null);
+            var wideOrgDenied = await PostDecide(wideCpPub, $"/v1/orgs/acme/approvals/{wideOrg}/decide");
+            var wideOrgAdminDenied = await PostDecide(wideCpAdm, $"/v1/orgs/acme/approvals/{wideOrg}/decide");
+            Assert.Equal(HttpStatusCode.Unauthorized, wideOrgDenied.Status);
+            Assert.Equal(HttpStatusCode.Unauthorized, wideOrgAdminDenied.Status);
+            Assert.Equal(ServerSecurityPolicy.MissingApprovalCredentialError, ErrorOf(wideOrgDenied.Body));
+            Assert.False(await Paid(wideCpAdm, "/v1/orgs/acme/state/Gate/C-WIDE", apiKey: null));
         }
         finally
         {
@@ -412,7 +459,6 @@ public sealed class ApprovalDecideAuthTests
             using var openHttp = Client(openPort);
             var openBlocked = SendClaim(openHttp, "/v1/ingress/Gate/Claim", "C-LOCAL", 300);
             var openId = await WaitForRequestId(openHttp, "/v1/approvals/pending", apiKey: null);
-            Assert.Equal(HttpStatusCode.Unauthorized, (await PostDecide(openHttp, $"/v1/approvals/{openId}/decide")).Status);
             var local = await PostDecide(openHttp, $"/api/approvals/{openId}/resolve");
             Assert.Equal(HttpStatusCode.OK, local.Status);
             using (var done = await openBlocked)
@@ -464,7 +510,10 @@ public sealed class ApprovalDecideAuthTests
         return await WaitForRequestId(http, "/v1/approvals/pending", adminKey);
     }
 
-    private static async Task<BuiltApplianceServer> Start(string spec, string? bindings, int port, int? adminPort, string mode, bool ui)
+    private static string? ErrorOf(string body)
+        => JsonDocument.Parse(body).RootElement.TryGetProperty("error", out var error) ? error.GetString() : null;
+
+    private static async Task<BuiltApplianceServer> Start(string spec, string? bindings, int port, int? adminPort, string mode, bool ui, string bindHost = "127.0.0.1")
     {
         var server = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
         {
@@ -473,7 +522,7 @@ public sealed class ApprovalDecideAuthTests
             MockTools = true,
             ApprovalModeOverride = mode,
             EnableUi = ui,
-            BindHost = "127.0.0.1",
+            BindHost = bindHost,
             Port = port,
             AdminPort = adminPort,
             PodIp = "127.0.0.1",
@@ -483,7 +532,7 @@ public sealed class ApprovalDecideAuthTests
         return server;
     }
 
-    private static async Task<BuiltApplianceServer> StartApi(string? bindings, int port, int adminPort)
+    private static async Task<BuiltApplianceServer> StartApi(string? bindings, int port, int adminPort, string bindHost = "127.0.0.1")
     {
         var server = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
         {
@@ -491,7 +540,7 @@ public sealed class ApprovalDecideAuthTests
             BindingsPath = bindings,
             MockTools = true,
             ApprovalModeOverride = "deferred",
-            BindHost = "127.0.0.1",
+            BindHost = bindHost,
             Port = port,
             AdminPort = adminPort,
             PodIp = "127.0.0.1",

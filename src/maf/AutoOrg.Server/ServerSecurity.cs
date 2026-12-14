@@ -1,3 +1,4 @@
+using System.Net;
 using System.Security.Claims;
 using System.Security.Cryptography;
 using System.Text;
@@ -202,7 +203,7 @@ public sealed class ServerSecurityPolicy
     /// Authorizes a decide or resolve call that is not using an approval HMAC verifier.
     /// When a JWT issuer is configured, an authenticated caller is accepted only after
     /// <paramref name="roleName"/> is supplied and matches the gate. When it is not,
-    /// the admin API key is required. With neither a JWT issuer nor an admin key, the call is refused.
+    /// the admin API key is required. With neither a JWT issuer nor an admin key, the call is allowed only when every listener is bound to loopback.
     /// Pass <paramref name="roleName"/> as null to reject an unauthenticated JWT caller before the gate is loaded.
     /// </summary>
     public (bool Allowed, int StatusCode, string? Error, string? Principal) AuthorizeUnsignedApproval(HttpContext ctx, string? roleName)
@@ -223,10 +224,38 @@ public sealed class ServerSecurityPolicy
         if (HasAdminApiKey && AuthorizeRead(ctx))
             return (true, 200, null, null);
 
-        var message = HasAdminApiKey
-            ? "Unauthorized. Send the admin API key, a signed decision, or a verified JWT."
-            : "Unauthorized. Approval decisions require an admin API key, an approval HMAC secret, or a JWT issuer.";
-        return (false, 401, message, null);
+        if (HasAdminApiKey)
+            return (false, 401, "Unauthorized. Send the admin API key, a signed decision, or a verified JWT.", null);
+
+        // No approval credential is configured. Allow the call only when every listener
+        // is a loopback bind. The decision uses the configured bind address, not the caller IP.
+        if (LoopbackListenersOnly)
+            return (true, 200, null, null);
+
+        return (false, 401, MissingApprovalCredentialError, null);
+    }
+
+    public const string MissingApprovalCredentialError =
+        "Unauthorized. Set admin_api_key, approval_hmac_secret, or an OIDC/JWT issuer, or bind to localhost for local use.";
+
+    /// <summary>
+    /// True when every HTTP listener uses a loopback bind (<c>127.0.0.1</c>, <c>::1</c>, or <c>localhost</c>).
+    /// Both ports share <see cref="AutoOrgServerOptions.BindHost"/>.
+    /// </summary>
+    public bool LoopbackListenersOnly { get; private set; }
+
+    public void UseListenerBind(string? bindHost) => LoopbackListenersOnly = IsLoopbackHost(bindHost);
+
+    public static bool IsLoopbackHost(string? host)
+    {
+        if (string.IsNullOrWhiteSpace(host))
+            return false;
+        var value = host.Trim();
+        if (value.Equals("localhost", StringComparison.OrdinalIgnoreCase))
+            return true;
+        if (value.Length >= 2 && value[0] == '[' && value[^1] == ']')
+            value = value[1..^1];
+        return IPAddress.TryParse(value, out var address) && IPAddress.IsLoopback(address);
     }
 
     /// <summary>

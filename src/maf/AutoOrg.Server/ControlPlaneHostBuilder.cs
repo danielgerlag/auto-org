@@ -72,6 +72,7 @@ public static class ControlPlaneHostBuilder
             : Directory.GetCurrentDirectory();
 
         var serverSecurity = new ServerSecurityPolicy(baseBindings?.Server);
+        serverSecurity.UseListenerBind(options.BindHost);
         var clusterSecret = !string.IsNullOrWhiteSpace(options.ClusterSecret) ? options.ClusterSecret : null;
         if (clusterMode == "rendezvous" && string.IsNullOrWhiteSpace(clusterSecret))
             Console.Error.WriteLine("[aorg-server] WARNING: --cluster rendezvous enabled without --cluster-secret / AORG_CLUSTER_SECRET; /internal/orgs/*/deliver is unauthenticated.");

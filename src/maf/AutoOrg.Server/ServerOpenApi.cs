@@ -259,7 +259,7 @@ public static class ServerOpenApi
             {
                 ["post"] = Op(
                     summary: "Approve or reject a parked approval gate",
-                    description: "Requires one configured approval credential before resuming the actor turn. `approval_hmac_secret` requires `signatureHex`. An OIDC issuer or `jwt_hmac_secret` requires a verified bearer token for the gate's role. When neither is configured, `admin_api_key` is required. With none of those set, the call is refused.",
+                    description: "Requires one configured approval credential before resuming the actor turn. `approval_hmac_secret` requires `signatureHex`. An OIDC issuer or `jwt_hmac_secret` requires a verified bearer token for the gate's role. When neither is configured, `admin_api_key` is required. With none of those set, the call is accepted only when every listener is bound to localhost.",
                     tag: "Human Approvals",
                     security: ApprovalAuthSecurity(),
                     parameters: new JsonArray(PathParam("requestId", "Pending approval request ID (or correlationId in webhook mode)")),
@@ -544,7 +544,7 @@ public static class ServerOpenApi
             },
             ["/v1/orgs/{orgId}/approvals/{requestId}/decide"] = new JsonObject
             {
-                ["post"] = Op("Decide org approval gate", "Approve or reject a parked request. Requires an approval HMAC signature, a verified JWT for the gate's role, or the admin API key when neither a signing secret nor a JWT issuer is configured. Refuses the call when none of those is configured.", "Human Approvals",
+                ["post"] = Op("Decide org approval gate", "Approve or reject a parked request. Requires an approval HMAC signature, a verified JWT for the gate's role, or the admin API key when neither a signing secret nor a JWT issuer is configured. With none of those set, the call is accepted only when every listener is bound to localhost.", "Human Approvals",
                     security: ApprovalAuthSecurity(),
                     parameters: new JsonArray(PathParam("orgId", "Tenant organization ID"), PathParam("requestId", "Pending approval request ID")),
                     requestBody: JsonBody(Ref("ApprovalDecisionRequest"), required: true),
