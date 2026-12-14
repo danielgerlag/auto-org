@@ -18,7 +18,7 @@ from urllib.parse import unquote
 from urllib.request import Request, urlopen
 import uuid
 
-from .kernel import OrgAclDeniedError
+from .kernel import REMINDER_SENDER, TIMER_SENDER, OrgAclDeniedError, reminder_msg_type, timer_msg_type
 
 MAX_BODY_BYTES = 1024 * 1024  # 1 MiB
 
@@ -137,15 +137,16 @@ class SignedApprovalVerifier:
         header_value: str | None,
         max_skew_seconds: int = 300,
     ) -> bool:
-        if not header_value:
+        """Verifies the timestamped canonical ingress HMAC. The timestamp is mandatory: without it a
+        captured signature would be replayable forever."""
+        if not header_value or not timestamp or not timestamp.strip():
             return False
-        if timestamp:
-            try:
-                unix_sec = int(timestamp.strip())
-            except ValueError:
-                return False
-            if abs(int(time.time()) - unix_sec) > max_skew_seconds:
-                return False
+        try:
+            unix_sec = int(timestamp.strip())
+        except ValueError:
+            return False
+        if abs(int(time.time()) - unix_sec) > max_skew_seconds:
+            return False
         expected = SignedApprovalVerifier.compute_ingress_signature(
             secret, method, path, sender, idempotency_key, timestamp, raw_body
         )
@@ -343,7 +344,7 @@ class OrgHttpIngressServer:
     """
     Zero-dependency HTTP/Webhook ingress + signed human approval server for `AutoOrgLangGraphEngine`:
       - `GET  /health`
-      - `POST /ingress/{actor}/{msg_type}` (blocks internal principal spoofing & `ApprovalGranted`; verifies canonical HMAC)
+      - `POST /ingress/{actor}/{msg_type}` (blocks internal principal/timer/reminder spoofing & `ApprovalGranted`; verifies timestamped canonical HMAC)
       - `GET  /approvals/pending`
       - `POST /approvals/{correlation_id}/decide` (fails closed without `approval_verifier`, handles multi-stage interrupts)
     """
@@ -370,6 +371,7 @@ class OrgHttpIngressServer:
             {r["name"] for r in ir.get("roles") or []}
             | {a["name"] for a in ir.get("actors") or []}
             | {ag["name"] for ag in ir.get("agents") or []}
+            | {TIMER_SENDER, REMINDER_SENDER}
         )
         self._pending: dict[str, dict[str, Any]] = {}
         self._lock = threading.Lock()
@@ -511,10 +513,14 @@ class OrgHttpIngressServer:
                             return
                         actor, msg_type = unquote(parts[0]), unquote(parts[1])
                         sender = self.headers.get("X-Sender") or "External"
-                        env_id = self.headers.get("X-Idempotency-Key")
+                        env_id = self.headers.get("X-Idempotency-Key") or self.headers.get("Idempotency-Key")
                         ts = self.headers.get("X-AutoOrg-Timestamp")
 
-                        if msg_type == "ApprovalGranted" or sender in parent._internal_principals:
+                        if (
+                            msg_type == "ApprovalGranted"
+                            or msg_type.startswith((timer_msg_type(""), reminder_msg_type("")))
+                            or sender in parent._internal_principals
+                        ):
                             self._json(403, {"error": f"Ingress cannot spoof internal principal '{sender}' or governance message '{msg_type}'."})
                             return
                         if parent._allowed_senders is not None and sender not in parent._allowed_senders:

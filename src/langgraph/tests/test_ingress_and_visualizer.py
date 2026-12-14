@@ -95,8 +95,32 @@ def test_python_webhook_ingress_hmac_egress_and_signed_approvals(tmp_path: Path)
             except HTTPError as e:
                 assert e.code == 403
 
-            # 2. Signed ingress parks on Manager interrupt() & posts notification
+            # 1c. Timer/reminder senders and message types are internal-only, even with a valid signature
             ts = str(int(time.time()))
+            for sender, msg in (("__timer__", "__timer__:x"), ("__reminder__", "SubmitOrder"), ("Client", "__reminder__:y")):
+                spath = f"/ingress/OrderActor/{msg}"
+                ssig = SignedApprovalVerifier.compute_ingress_signature("ing-sec", "POST", spath, sender, "idem-s", ts, raw)
+                try:
+                    urlopen(Request(f"{srv.base_url}{spath}", data=raw, method="POST", headers={
+                        "X-Sender": sender, "X-Idempotency-Key": "idem-s", "X-AutoOrg-Timestamp": ts, "X-AutoOrg-Signature": ssig,
+                    }), timeout=5)
+                    assert False, f"Expected 403 for {sender}/{msg}"
+                except HTTPError as e:
+                    assert e.code == 403
+
+            # 1d. An otherwise valid signature without X-AutoOrg-Timestamp is replayable, so it is rejected
+            untimed_sig = SignedApprovalVerifier.compute_ingress_signature(
+                "ing-sec", "POST", "/ingress/OrderActor/SubmitOrder", "Client", "idem-py-250", None, raw
+            )
+            try:
+                urlopen(Request(f"{srv.base_url}/ingress/OrderActor/SubmitOrder", data=raw, method="POST", headers={
+                    "X-Sender": "Client", "X-Idempotency-Key": "idem-py-250", "X-AutoOrg-Signature": untimed_sig,
+                }), timeout=5)
+                assert False, "Expected 401 without timestamp"
+            except HTTPError as e:
+                assert e.code == 401
+
+            # 2. Signed ingress parks on Manager interrupt() & posts notification
             sig = SignedApprovalVerifier.compute_ingress_signature(
                 "ing-sec", "POST", "/ingress/OrderActor/SubmitOrder", "Client", "idem-py-250", ts, raw
             )
