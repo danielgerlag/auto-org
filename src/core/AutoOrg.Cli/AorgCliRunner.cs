@@ -7,6 +7,7 @@ using AutoOrg.Runtime.Foundry;
 using AutoOrg.Runtime.GitHubCopilot;
 using AutoOrg.Runtime.Maf;
 using AutoOrg.Runtime.OpenRouter;
+using AutoOrg.Runtime.Vertex;
 using AutoOrg.Verify;
 using AutoOrg.Visualizer;
 
@@ -44,6 +45,7 @@ public static class AorgCliRunner
         FoundryModelDriver.Register();
         BedrockModelDriver.Register();
         OpenRouterModelDriver.Register();
+        VertexModelDriver.Register();
         GitHubCopilotModelDriver.Register();
         return await RunCoreAsync(args, stdout, stderr, ct).ConfigureAwait(false);
     }

@@ -1,0 +1,103 @@
+using Google.GenAI;
+using Google.GenAI.Types;
+
+namespace AutoOrg.Runtime.Vertex;
+
+/// <summary>One single-turn text request. The judge driver uses this seam so it can be tested without Google Cloud.</summary>
+public sealed record VertexGenerateRequest(
+    string Model,
+    string System,
+    string User,
+    int MaxOutputTokens,
+    float? Temperature,
+    bool DisableThinking);
+
+public sealed record VertexGenerateResult(
+    string Text,
+    string FinishReason,
+    string? BlockReason,
+    int InputTokens,
+    int OutputTokens);
+
+public sealed class VertexApiException(int statusCode, string status, string message, Exception? inner = null)
+    : Exception(message, inner)
+{
+    public int StatusCode { get; } = statusCode;
+    public string Status { get; } = status;
+}
+
+public interface IVertexGenerateClient
+{
+    Task<VertexGenerateResult> GenerateAsync(VertexGenerateRequest request, CancellationToken cancellationToken = default);
+}
+
+/// <summary>Creates the shared Google Gen AI client in Vertex AI mode with Application Default Credentials.</summary>
+public static class VertexClientFactory
+{
+    public static Client Create(VertexSettings settings)
+    {
+        if (string.IsNullOrWhiteSpace(settings.Project))
+            throw new InvalidOperationException(
+                "Vertex AI provider is configured but no project was found. Set [vertex].project or GOOGLE_CLOUD_PROJECT.");
+        HttpOptions? http = string.IsNullOrWhiteSpace(settings.Endpoint)
+            ? null
+            : new HttpOptions { BaseUrl = settings.Endpoint };
+        return new Client(vertexAI: true, project: settings.Project, location: settings.Location, httpOptions: http);
+    }
+}
+
+public sealed class GoogleGenAIGenerateClient(Client client) : IVertexGenerateClient
+{
+    public async Task<VertexGenerateResult> GenerateAsync(VertexGenerateRequest request, CancellationToken cancellationToken = default)
+    {
+        var config = new GenerateContentConfig
+        {
+            SystemInstruction = new Content { Parts = [new Part { Text = request.System }] },
+            MaxOutputTokens = request.MaxOutputTokens,
+            Temperature = request.Temperature
+        };
+        if (request.DisableThinking)
+            config.ThinkingConfig = new ThinkingConfig { ThinkingBudget = 0 };
+
+        GenerateContentResponse response;
+        try
+        {
+            response = await client.Models.GenerateContentAsync(
+                request.Model,
+                [new Content { Role = "user", Parts = [new Part { Text = request.User }] }],
+                config,
+                cancellationToken).ConfigureAwait(false);
+        }
+        catch (ApiException ex)
+        {
+            throw new VertexApiException(ex.StatusCode, ex.Status ?? "", ex.Message, ex);
+        }
+
+        var candidate = response.Candidates?.FirstOrDefault();
+        var text = string.Concat((candidate?.Content?.Parts ?? [])
+            .Where(p => p.Thought != true && !string.IsNullOrEmpty(p.Text))
+            .Select(p => p.Text));
+        var usage = response.UsageMetadata;
+        return new VertexGenerateResult(
+            text,
+            Wire(candidate?.FinishReason?.ToString()),
+            Wire(response.PromptFeedback?.BlockReason?.ToString()) is { Length: > 0 } block ? block : null,
+            usage?.PromptTokenCount ?? 0,
+            (usage?.CandidatesTokenCount ?? 0) + (usage?.ThoughtsTokenCount ?? 0));
+    }
+
+    /// <summary>Normalizes an enum-like value such as <c>ProhibitedContent</c> to the wire form <c>PROHIBITED_CONTENT</c>.</summary>
+    internal static string Wire(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return "";
+        var text = value.Trim();
+        if (text.Contains('_') || text.All(c => !char.IsLetter(c) || char.IsUpper(c))) return text.ToUpperInvariant();
+        var builder = new System.Text.StringBuilder();
+        for (var i = 0; i < text.Length; i++)
+        {
+            if (i > 0 && char.IsUpper(text[i]) && !char.IsUpper(text[i - 1])) builder.Append('_');
+            builder.Append(char.ToUpperInvariant(text[i]));
+        }
+        return builder.ToString();
+    }
+}

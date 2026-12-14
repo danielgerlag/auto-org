@@ -4,6 +4,7 @@ using AutoOrg.Runtime;
 using AutoOrg.Runtime.Foundry;
 using AutoOrg.Runtime.GitHubCopilot;
 using AutoOrg.Runtime.OpenRouter;
+using AutoOrg.Runtime.Vertex;
 
 namespace AutoOrg.Tests;
 
@@ -15,6 +16,7 @@ internal static class ModelDriverRegistration
         FoundryModelDriver.Register();
         BedrockModelDriver.Register();
         OpenRouterModelDriver.Register();
+        VertexModelDriver.Register();
         GitHubCopilotModelDriver.Register();
     }
 }

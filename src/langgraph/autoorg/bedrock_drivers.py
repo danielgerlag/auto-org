@@ -643,7 +643,11 @@ class BedrockJudgeDriver:
 
 
 class RoutingJudgeDriver:
-    """Dispatches each judge to Foundry, Bedrock, or OpenRouter from its decision-tier provider."""
+    """Dispatches each judge to its decision-tier provider.
+
+    Foundry, Bedrock, and OpenRouter have named slots. Other peer providers register through `providers`,
+    keyed by provider name, so this router does not import them.
+    """
 
     def __init__(
         self,
@@ -651,15 +655,18 @@ class RoutingJudgeDriver:
         foundry: Any,
         bedrock: BedrockJudgeDriver | None,
         openrouter: Any = None,
+        *,
+        providers: dict[str, Any] | None = None,
     ):
         self._tiers = decision_tiers
         self._foundry = foundry
         self._bedrock = bedrock
         self._openrouter = openrouter
+        self._providers = {str(k).strip().lower(): v for k, v in (providers or {}).items()}
 
     def evaluate(self, judge_ir: dict[str, Any], evidence_values: list[Any]) -> tuple[dict[str, Any], str, int]:
         tier = self._tiers[judge_ir["decisionTier"]]
-        provider = str(tier.get("provider") or "foundry").lower()
+        provider = str(tier.get("provider") or "foundry").strip().lower()
         if provider == "bedrock":
             if self._bedrock is None:
                 raise RuntimeError(
@@ -674,6 +681,13 @@ class RoutingJudgeDriver:
                     "Set [openrouter].api_key or OPENROUTER_API_KEY."
                 )
             return self._openrouter.evaluate(judge_ir, evidence_values)
+        if provider in self._providers:
+            driver = self._providers[provider]
+            if driver is None:
+                raise RuntimeError(
+                    f"Judge '{judge_ir.get('name')}' uses provider '{provider}' but no {provider} client is configured."
+                )
+            return driver.evaluate(judge_ir, evidence_values)
         if self._foundry is None:
             raise RuntimeError(
                 f"Judge '{judge_ir.get('name')}' uses provider 'foundry' but [foundry].endpoint is empty."
