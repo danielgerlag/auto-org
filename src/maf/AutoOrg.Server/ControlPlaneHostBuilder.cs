@@ -842,6 +842,10 @@ public static class ControlPlaneHostBuilder
             {
                 return Results.Json(new { resolved = false, error = "Bearer JWT authentication is required." }, statusCode: 401);
             }
+            else if (sec.ReadAuthRequired && !sec.AuthorizeRead(ctx))
+            {
+                return Results.Json(new { resolved = false, error = "Unauthorized. Send the admin API key, a signed decision, or a verified JWT." }, statusCode: 401);
+            }
 
             bool ok = m.ApprovalBroker.TryResolve(requestId, approved, principal, reason);
             return ok ? Results.Json(new { resolved = true }) : Results.NotFound(new { resolved = false });

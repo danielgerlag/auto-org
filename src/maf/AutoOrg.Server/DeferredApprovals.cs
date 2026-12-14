@@ -126,6 +126,11 @@ public sealed class DeferredApprovalInbox : IHumanApprovalHandler
         {
             return Results.Json(new { resolved = false, error = "Bearer JWT authentication is required to decide approvals." }, statusCode: 401);
         }
+        else if (security.ReadAuthRequired && !security.AuthorizeRead(ctx))
+        {
+            // No approval_hmac_secret and no JWT issuer: the admin API key is the only credential, so require it.
+            return Results.Json(new { resolved = false, error = "Unauthorized. Send the admin API key, a signed decision, or a verified JWT." }, statusCode: 401);
+        }
 
         var claimed = await _store.TryClaimAsync(_scope, requestId, approved, ct).ConfigureAwait(false);
         if (claimed is null)
