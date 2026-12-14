@@ -300,7 +300,7 @@ aws ssm start-session --target <instance-id> \
 
 ---
 
-## 7. Private tasks and reminders
+## 7. Private tasks, API mode, state, and EKS
 
 <a id="private-tasks"></a>`TaskNetwork` chooses how the tasks reach AWS APIs and the internet. It can be changed on an existing stack.
 
@@ -321,20 +321,49 @@ docker push <account>.dkr.ecr.<region>.amazonaws.com/aorg-bootstrap:al2023
 
 The task role can read only the object path in `OrgBucketName`, and S3 answers 403 rather than 404 for a missing key. Check the key first if the bootstrap container exits with `curl: (22) ... 403`. A model provider other than Bedrock, and tool calls to outside hosts, need `nat`.
 
-**Reminders.** Reminders are rows in Postgres, so a `schedule_reminder ... every 1m` keeps firing while no requests arrive and continues after the task is replaced. Fargate does not throttle CPU between requests.
+### API mode
 
-## 8. Not covered by this guide
+`ServerMode=api` runs the multi-org control plane instead of one org. No org is downloaded. The org registry and its `LISTEN/NOTIFY` channel use the stack's PostgreSQL database, the same connection as the actors, so every replica sees a deploy, pause, resume, or upgrade within about a second (a 5 second poll backs up the notifications). Use it with `ClusterMode=rendezvous` and `DesiredCount` of 2 or more.
 
-The template has switches for several of these. Leave them off unless you are prepared to operate them yourself.
+```bash
+KEY=$(aws secretsmanager get-secret-value --secret-id <stack>/admin-api-key --query SecretString --output text)
+jq -n --rawfile src org.aorg '{aorgSource: $src}' |
+  curl -sS -X POST "$ALB/v1/orgs/acme/deploy" -H "Authorization: Bearer $KEY" -H 'content-type: application/json' -d @-
+curl -sS -X POST "$ALB/v1/orgs/acme/ingress/ExpenseActor/ExpenseClaim" -H 'content-type: application/json'   -d '{"correlationId":"c1","sender":"Employee","envelopeId":"e1","payload":{"claim_id":"c1","amount_usd":20}}'
+```
+
+The registry endpoints and per-org routes are listed in [No-code server](./server.md).
+
+### State on EFS
+
+`StateStore=efs` creates an encrypted EFS file system with mount targets in the private subnets, an access point owned by the container user (UID 1654), and binds `[actors] backend = "json_dir"` under `/state/actors`. State survives task replacement. File stores allow a single writer, so keep `DesiredCount=1` and `ClusterMode=none`. A second task would be a second writer on the same files, which the store does not coordinate (see [Persistence](./persistence.md)). Use the default `StateStore=postgres` for more than one replica. RDS is still created in this mode.
+
+### Reminders
+
+Reminders are rows in Postgres, so a `schedule_reminder ... every 1m` keeps firing while no requests arrive and continues after the task is replaced. Fargate does not throttle CPU between requests.
+
+<a id="eks"></a>
+### EKS
+
+`infra/aws/eks` has a CloudFormation template for a small cluster (`cluster.yaml`: a VPC with two public subnets, the control plane, and a managed node group of two `t3.medium` nodes) and manifests (`aorg.yaml`) for two `aorg-server` replicas with rendezvous clustering: a headless Service, `POD_IP` and `POD_NAME` from the downward API, and `CLUSTER_HEADLESS_HOST` set to the headless Service. `deploy.sh` generates the database password, cluster secret, and admin API key into Kubernetes Secrets and mounts the bindings and org from a Secret.
+
+```bash
+IMAGE_URI=<account>.dkr.ecr.<region>.amazonaws.com/aorg-server:<tag> ORG=examples/learning-curve/01-hello-actor.aorg \
+  infra/aws/eks/deploy.sh
+kubectl -n aorg port-forward svc/aorg-server 8080:8080 8081:8081
+infra/aws/eks/teardown.sh
+```
+
+The EKS control plane is billed hourly (about $0.10 per hour at list price) on top of the nodes. The manifest's Postgres keeps data in an `emptyDir`, so it is lost with the pod; set `connection_string` to RDS for state you keep. The Services are cluster-internal; expose port 8080 with the AWS Load Balancer Controller and keep 8081 private.
+
+## 8. Other options and platforms
 
 - **Admin port.** `EnableAdminPort=true` sets `AORG_ADMIN_PORT=8081`. The ALB stays on 8080, and 8081 is only in the task security group. The default keeps state, the UI, and `/api/stream` on 8080 behind `admin_api_key`. An empty `AORG_ADMIN_PORT` means no admin port.
 - **Rendezvous.** `ClusterMode=rendezvous` sets `AORG_CLUSTER` and `CLUSTER_HEADLESS_HOST=aorg.<namespace>` (default `aorg.aorg.local`). Cloud Map multivalue records are created either way. When `POD_IP` is unset, the server advertises the ECS task address from task metadata. The layout this guide describes uses `AORG_CLUSTER=none`.
 - **HTTPS.** Pass `CertificateArn` (an ACM certificate in the stack's region) to add an HTTPS listener on port 443 with the `ELBSecurityPolicy-TLS13-1-2-2021-06` policy. Port 80 stays open. `AppUrl` then reports the `https://` address. Point a DNS name that matches the certificate at the ALB.
-- **`aorg-server --mode api`.** The task runs `AORG_MODE=appliance`. API mode, the org registry, and registry `LISTEN/NOTIFY` are described in [No-code server](./server.md).
-- **ARM64 / Graviton on EC2.** `CpuArchitecture=ARM64` runs the Fargate tasks on Graviton. The EC2 template's AMI is x86_64, so a Graviton instance type does not match it.
-- **App Runner.** It publishes one port, so the admin/public split has nowhere to go, and it throttles CPU between requests, which stalls reminders, the stale-outbox reaper, and registry polling.
-- **EKS.** The AKS rendezvous layout in [Deploying to Azure](./deploy-azure.md) is the shape to follow: a headless Service and `POD_IP` from the downward API, which ECS does not provide.
-- **EFS and file state.** Use RDS. Fargate disk is ephemeral.
+- **ARM64 / Graviton.** `CpuArchitecture=ARM64` runs the Fargate tasks on Graviton. On EC2, set `Architecture=arm64` and a Graviton `InstanceType` such as `t4g.small`; the template then uses the Amazon Linux 2023 arm64 AMI and the arm64 Compose plugin.
+- **App Runner.** App Runner is closed to new AWS customers; creating a service in a new account fails. Use the ECS template.
+- **EKS.** See [EKS](#eks).
 - **GitHub OIDC deploy role.** See [CI](#10-ci).
 
 For Orleans clustering, `aorg-server` supports PostgreSQL or Redis for membership, actor state, and reminders without Azure Tables. See [Orleans storage providers](server.md#orleans-storage-providers) for configuration and PostgreSQL schema setup. The AWS templates in this guide default to `AORG_CLUSTER=none`; selecting Orleans also requires configuring silo networking.
