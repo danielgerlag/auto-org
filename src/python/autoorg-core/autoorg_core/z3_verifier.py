@@ -59,6 +59,8 @@ def _compile_expr_to_z3(
         return vars_map[expr["name"]]
     if k == "member":
         # Flatten member access like `j.prompt_injection` -> symbolic variable `j_prompt_injection`
+        if expr["target"].get("$type") != "ident":
+            raise ValueError("Unsupported SMT expr: nested member access")
         base = expr["target"]["name"]
         mem = expr["member"]
         key = f"{base}.{mem}"
@@ -107,8 +109,14 @@ def _compile_expr_to_z3(
 
 
 def verify_decision_table_z3(dec: dict[str, Any], enums: dict[str, list[str]]) -> list[SmtCheckResult]:
+    _require_z3()
     results: list[SmtCheckResult] = []
-    vars_map: dict[str, Any] = {}
+    # Bare enum variants (e.g. `risk == Low`) resolve to their string constants. Every declared param
+    # name is excluded so references to unsupported params are rejected rather than aliased to a variant.
+    param_names = {p["name"] for p in dec["params"]}
+    vars_map: dict[str, Any] = {
+        v: z3.StringVal(v) for values in enums.values() for v in values if v not in param_names
+    }
     domain_constraints: list[Any] = []
 
     for p in dec["params"]:

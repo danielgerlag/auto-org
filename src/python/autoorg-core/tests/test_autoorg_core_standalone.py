@@ -190,3 +190,22 @@ def test_kernel_values_escaping_state_do_not_alias_live_sets() -> None:
     step = _run(_synthetic_bundle(body, fields, tools=[tool]), {})
     assert step["outcome"] == "need_effect"
     assert step["effect"]["args"] == {"tags": {"a"}}
+
+
+def test_z3_decision_param_named_like_enum_variant_is_not_aliased() -> None:
+    import pytest
+
+    pytest.importorskip("z3")
+    from autoorg_core.z3_verifier import verify_decision_table_z3
+
+    dec = {
+        "name": "Shadow",
+        "hitPolicy": "first",
+        "params": [{"name": "Low", "typeName": "Str"}],
+        "rows": [{
+            "condition": {"$type": "binary", "op": "==", "left": {"$type": "ident", "name": "Low"}, "right": {"$type": "lit", "value": "Low"}},
+            "result": {"$type": "lit", "value": "Ok"},
+        }],
+    }
+    with pytest.raises(KeyError):
+        verify_decision_table_z3(dec, {"RiskLevel": ["Low", "High"]})
