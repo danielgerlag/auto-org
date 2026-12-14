@@ -1384,62 +1384,17 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
                 detail => RecordFlight(corrId, $"Compactor:{agent.Name}", "THREAD_COMPACTED", detail));
         }
 
-        AIAgent mafAgent;
-        if (_externalAgents.TryGetValue(agent.Name, out var customFactory))
-        {
-            var customChat = TryCreateChatClient(tierBinding);
-            IChatClient? guardedClient = customChat is not null
-                ? WrapWithCompaction(new OrgHarnessEnforcingChatClient(customChat, agent.Name, agent.MaxTurns, maxTotalTokens))
-                : null;
-            var shell = new AgentCapabilityShell(
-                agent.Name, corrId, agent.MaxTurns, agent.EscalatesToRole, instructions,
-                aiTools, guardedClient);
-            mafAgent = customFactory(shell);
-        }
-        else
-        {
-            var driver = FindDriver(EffectiveProvider(tierBinding.Provider));
-            prepared = await driver.PrepareAgentAsync(new ModelAgentRequest
-            {
-                Agent = agent,
-                Tier = tierBinding,
-                Instructions = instructions,
-                Tools = aiTools,
-                MaxTurns = agent.MaxTurns,
-                MaxTotalTokens = maxTotalTokens,
-                Compaction = compactionPolicy,
-                Config = _config,
-                CancellationToken = ct,
-                Wrap = inner => WrapWithCompaction(new OrgHarnessEnforcingChatClient(inner, agent.Name, agent.MaxTurns, maxTotalTokens))
-            }).ConfigureAwait(false);
-            mafAgent = prepared.Agent;
-        }
-
+        var driver = _externalAgents.ContainsKey(agent.Name) ? null : FindDriver(EffectiveProvider(tierBinding.Provider));
         string userPrompt = $"Inbound Message `{msgType}` from `{sender}`:\n{JsonSerializer.Serialize(payload, new JsonSerializerOptions { WriteIndented = true })}";
 
         // Conversation Thread Management:
         //   - No `thread_by(...)` -> fresh isolated conversation every activation
         //   - `thread_by(field)`  -> loads & resumes persisted MAF `AgentSession` keyed by `(agent.Name, payload[field])`!
-        string? threadKey = null;
-        SemaphoreSlim? threadLock = null;
-        IAsyncDisposable? distThreadLock = null;
-        if (!string.IsNullOrWhiteSpace(agent.ThreadByField))
-        {
-            threadKey = payload.TryGetValue(agent.ThreadByField, out var tv) && tv is not null && !string.IsNullOrWhiteSpace(tv.ToString())
+        string? threadKey = !string.IsNullOrWhiteSpace(agent.ThreadByField)
+            ? (payload.TryGetValue(agent.ThreadByField, out var tv) && tv is not null && !string.IsNullOrWhiteSpace(tv.ToString())
                 ? tv.ToString()!
-                : corrId;
-            threadLock = _threadLocks.GetOrAdd($"{agent.Name}::{threadKey}", _ => new SemaphoreSlim(1, 1));
-            await threadLock.WaitAsync(ct);
-            try
-            {
-                distThreadLock = await Threads.AcquireDistributedLockAsync(agent.Name, threadKey, ct).ConfigureAwait(false);
-            }
-            catch
-            {
-                threadLock.Release();
-                throw;
-            }
-        }
+                : corrId)
+            : null;
 
         string threadNote = "fresh";
         using var agentActivity = OrgTelemetry.Source.StartActivity("org.agent");
@@ -1452,62 +1407,134 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
         agentActivity?.SetTag("org.msg_type", msgType);
         EmitNodeStatus(corrId, agent.Name, "active",
             threadKey is not null ? $"Thinking ({deployment} · thread={threadKey})..." : $"Thinking ({deployment})...");
+
         var sw = Stopwatch.StartNew();
         int inTokens = 0, outTokens = 0;
         string? harnessCeilReason = null;
+        Exception? modelError = null;
+        AIAgent? mafAgent = null;
+        SemaphoreSlim? threadLock = null;
+        IAsyncDisposable? distThreadLock = null;
         try
         {
-            AgentSession? session = null;
-            if (threadKey is not null)
+            try
             {
-                var saved = await Threads.LoadAsync(agent.Name, threadKey, ct);
-                if (saved is not null)
+                if (_externalAgents.TryGetValue(agent.Name, out var customFactory))
                 {
-                    try
-                    {
-                        session = await mafAgent.DeserializeSessionAsync(saved.Value, cancellationToken: ct);
-                        threadNote = $"resumed:{threadKey}";
-                    }
-                    catch
-                    {
-                        session = await mafAgent.CreateSessionAsync(ct);
-                        threadNote = $"reset:{threadKey}";
-                    }
+                    var customChat = TryCreateChatClient(tierBinding);
+                    IChatClient? guardedClient = customChat is not null
+                        ? WrapWithCompaction(new OrgHarnessEnforcingChatClient(customChat, agent.Name, agent.MaxTurns, maxTotalTokens))
+                        : null;
+                    var shell = new AgentCapabilityShell(
+                        agent.Name, corrId, agent.MaxTurns, agent.EscalatesToRole, instructions,
+                        aiTools, guardedClient);
+                    mafAgent = customFactory(shell);
                 }
                 else
                 {
-                    session = await mafAgent.CreateSessionAsync(ct);
-                    threadNote = $"new:{threadKey}";
+                    prepared = await driver!.PrepareAgentAsync(new ModelAgentRequest
+                    {
+                        Agent = agent,
+                        Tier = tierBinding,
+                        Instructions = instructions,
+                        Tools = aiTools,
+                        MaxTurns = agent.MaxTurns,
+                        MaxTotalTokens = maxTotalTokens,
+                        Compaction = compactionPolicy,
+                        Config = _config,
+                        CancellationToken = ct,
+                        Wrap = inner => WrapWithCompaction(new OrgHarnessEnforcingChatClient(inner, agent.Name, agent.MaxTurns, maxTotalTokens))
+                    }).ConfigureAwait(false);
+                    mafAgent = prepared.Agent;
                 }
             }
-
-            var runCt = prepared?.RunToken ?? ct;
-            var response = session is not null
-                ? await mafAgent.RunAsync(userPrompt, session, cancellationToken: runCt)
-                : await mafAgent.RunAsync(userPrompt, cancellationToken: runCt);
-
-            var harnessBudget = prepared?.ReadBudget() ?? default;
-            inTokens = (int)(response.Usage?.InputTokenCount ?? harnessBudget.InputTokens);
-            outTokens = (int)(response.Usage?.OutputTokenCount ?? harnessBudget.OutputTokens);
-            if (harnessBudget.ExceededReason is string exceededAfterRun)
-                harnessCeilReason = exceededAfterRun;
-
-            if (threadKey is not null && session is not null)
+            catch (Exception ex) when (ex is not OrgSecurityViolationException && !(ex is OperationCanceledException && ct.IsCancellationRequested))
             {
-                var serialized = await mafAgent.SerializeSessionAsync(session, cancellationToken: ct);
-                await Threads.SaveAsync(agent.Name, threadKey, serialized, ct);
+                modelError = ex;
+                agentActivity?.SetStatus(ActivityStatusCode.Error, ex.Message);
+                agentActivity?.SetTag("error.type", ex.GetType().FullName ?? ex.GetType().Name);
             }
-        }
-        catch (OrgHarnessBudgetExceededException hex)
-        {
-            harnessCeilReason = hex.Reason;
-        }
-        catch (OperationCanceledException) when (!ct.IsCancellationRequested && prepared?.ReadBudget().ExceededReason is string exceededCancel)
-        {
-            harnessCeilReason = exceededCancel;
-            var snap = prepared.ReadBudget();
-            inTokens = (int)snap.InputTokens;
-            outTokens = (int)snap.OutputTokens;
+
+            if (modelError is null && mafAgent is not null)
+            {
+                if (threadKey is not null)
+                {
+                    var sem = _threadLocks.GetOrAdd($"{agent.Name}::{threadKey}", _ => new SemaphoreSlim(1, 1));
+                    await sem.WaitAsync(ct);
+                    threadLock = sem;
+                    distThreadLock = await Threads.AcquireDistributedLockAsync(agent.Name, threadKey, ct).ConfigureAwait(false);
+                }
+
+                JsonElement? savedThread = threadKey is not null
+                    ? await Threads.LoadAsync(agent.Name, threadKey, ct)
+                    : null;
+
+                AgentSession? session = null;
+                bool completedRun = false;
+                try
+                {
+                    if (threadKey is not null)
+                    {
+                        if (savedThread is not null)
+                        {
+                            try
+                            {
+                                session = await mafAgent.DeserializeSessionAsync(savedThread.Value, cancellationToken: ct);
+                                threadNote = $"resumed:{threadKey}";
+                            }
+                            catch
+                            {
+                                session = await mafAgent.CreateSessionAsync(ct);
+                                threadNote = $"reset:{threadKey}";
+                            }
+                        }
+                        else
+                        {
+                            session = await mafAgent.CreateSessionAsync(ct);
+                            threadNote = $"new:{threadKey}";
+                        }
+                    }
+
+                    var runCt = prepared?.RunToken ?? ct;
+                    var response = session is not null
+                        ? await mafAgent.RunAsync(userPrompt, session, cancellationToken: runCt)
+                        : await mafAgent.RunAsync(userPrompt, cancellationToken: runCt);
+
+                    var harnessBudget = prepared?.ReadBudget() ?? default;
+                    inTokens = (int)(response.Usage?.InputTokenCount ?? harnessBudget.InputTokens);
+                    outTokens = (int)(response.Usage?.OutputTokenCount ?? harnessBudget.OutputTokens);
+                    if (harnessBudget.ExceededReason is string exceededAfterRun)
+                        harnessCeilReason = exceededAfterRun;
+
+                    completedRun = true;
+                }
+                catch (OrgHarnessBudgetExceededException hex)
+                {
+                    harnessCeilReason = hex.Reason;
+                }
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested && prepared?.ReadBudget().ExceededReason is string exceededCancel)
+                {
+                    harnessCeilReason = exceededCancel;
+                    var snap = prepared.ReadBudget();
+                    inTokens = (int)snap.InputTokens;
+                    outTokens = (int)snap.OutputTokens;
+                }
+                catch (Exception ex) when (ex is not OrgSecurityViolationException && !(ex is OperationCanceledException && ct.IsCancellationRequested))
+                {
+                    modelError = ex;
+                    var snap = prepared?.ReadBudget() ?? default;
+                    inTokens = (int)snap.InputTokens;
+                    outTokens = (int)snap.OutputTokens;
+                    agentActivity?.SetStatus(ActivityStatusCode.Error, ex.Message);
+                    agentActivity?.SetTag("error.type", ex.GetType().FullName ?? ex.GetType().Name);
+                }
+
+                if (completedRun && threadKey is not null && session is not null)
+                {
+                    var serialized = await mafAgent.SerializeSessionAsync(session, cancellationToken: ct);
+                    await Threads.SaveAsync(agent.Name, threadKey, serialized, ct);
+                }
+            }
         }
         finally
         {
@@ -1546,23 +1573,47 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
                 lock (_escalations) _escalations.Add($"{afterBudget.Snapshot.EscalateRole}:{corrId}:BudgetExceeded");
         }
 
-        EmitNodeStatus(corrId, agent.Name, emittedValidMessage ? "success" : "error",
-            harnessCeilReason is not null
-                ? $"HARD CAP: {harnessCeilReason}"
-                : $"{sw.ElapsedMilliseconds / 1000.0:F1}s · {inTokens + outTokens:N0} tok");
-        RecordFlight(corrId, $"Agent:{agent.Name}({deployment})", "AGENT_RUN",
-            $"on {msgType} [thread={threadNote}, toolCalls={toolCallsUsed}, emitted={emittedValidMessage}{(harnessCeilReason is not null ? $", cap={harnessCeilReason}" : "")}]",
-            sw.ElapsedMilliseconds, inTokens, outTokens);
+        var errorSummary = modelError is not null ? FormatExceptionSummary(modelError) : null;
+        EmitNodeStatus(corrId, agent.Name, emittedValidMessage && modelError is null ? "success" : "error",
+            errorSummary is not null
+                ? $"MODEL ERROR: {errorSummary}"
+                : harnessCeilReason is not null
+                    ? $"HARD CAP: {harnessCeilReason}"
+                    : $"{sw.ElapsedMilliseconds / 1000.0:F1}s · {inTokens + outTokens:N0} tok");
+        if (errorSummary is not null)
+        {
+            RecordFlight(corrId, $"Agent:{agent.Name}({deployment})", "AGENT_ERROR",
+                $"on {msgType} [thread={threadNote}, toolCalls={toolCallsUsed}, emitted={emittedValidMessage}, error={errorSummary}]",
+                sw.ElapsedMilliseconds, inTokens, outTokens);
+        }
+        else
+        {
+            RecordFlight(corrId, $"Agent:{agent.Name}({deployment})", "AGENT_RUN",
+                $"on {msgType} [thread={threadNote}, toolCalls={toolCallsUsed}, emitted={emittedValidMessage}{(harnessCeilReason is not null ? $", cap={harnessCeilReason}" : "")}]",
+                sw.ElapsedMilliseconds, inTokens, outTokens);
+        }
 
         if (!emittedValidMessage)
         {
-            var reasonTag = harnessCeilReason ?? "AgentDidNotEmit";
-            lock (_escalations) _escalations.Add($"{agent.EscalatesToRole}:{corrId}:{reasonTag}");
-            EmitPacket(corrId, agent.Name, agent.EscalatesToRole, "MAX_TURNS_ESCALATE", "governance");
-            EmitNodeStatus(corrId, agent.EscalatesToRole, "waiting_human", $"Escalated from {agent.Name}");
-            RecordFlight(corrId, $"Harness:{agent.Name}", "MAX_TURNS_ESCALATE",
-                $"Deterministic harness escalation ({reasonTag}) -> {agent.EscalatesToRole}");
+            var reasonTag = modelError is not null
+                ? $"ModelError:{modelError.GetType().Name}"
+                : harnessCeilReason ?? "AgentDidNotEmit";
+            var escalateKind = modelError is not null ? "AGENT_ERROR_ESCALATE" : "MAX_TURNS_ESCALATE";
+            if (!string.IsNullOrWhiteSpace(agent.EscalatesToRole))
+            {
+                lock (_escalations) _escalations.Add($"{agent.EscalatesToRole}:{corrId}:{reasonTag}");
+                EmitPacket(corrId, agent.Name, agent.EscalatesToRole, escalateKind, "governance");
+                EmitNodeStatus(corrId, agent.EscalatesToRole, "waiting_human", $"Escalated from {agent.Name}");
+                RecordFlight(corrId, $"Harness:{agent.Name}", escalateKind,
+                    $"Deterministic harness escalation ({reasonTag}) -> {agent.EscalatesToRole}");
+            }
         }
+    }
+
+    private static string FormatExceptionSummary(Exception ex)
+    {
+        var msg = (ex.Message ?? "").Replace('\r', ' ').Replace('\n', ' ').Trim();
+        return string.IsNullOrEmpty(msg) ? ex.GetType().Name : $"{ex.GetType().Name}: {msg}";
     }
 
     private IOrgModelDriver FindDriver(string provider)

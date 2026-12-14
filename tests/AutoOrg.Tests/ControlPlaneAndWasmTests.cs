@@ -7,6 +7,9 @@ using AutoOrg.Core;
 using AutoOrg.Runtime;
 using AutoOrg.Runtime.Foundry;
 using AutoOrg.Server;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
 using Wasmtime;
 using Xunit;
 
@@ -527,6 +530,149 @@ public sealed class ControlPlaneAndWasmTests
             Assert.Equal(HttpStatusCode.NotFound, curateMissing.StatusCode);
 
             await srv.App.StopAsync();
+        }
+        finally
+        {
+            try { Directory.Delete(tmpDir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task ControlPlaneApiMode_ModelProviderErrorDuringAgentTurn_RecordsFlightAndKeepsTenantHealthy()
+    {
+        var tmpDir = Path.Combine(Path.GetTempPath(), $"aorg-cp-model-err-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmpDir);
+        try
+        {
+            // Stub Bedrock Converse endpoint that fails once with ModelErrorException, then succeeds.
+            var stubPort = GetFreePort();
+            var stubBuilder = WebApplication.CreateBuilder();
+            stubBuilder.WebHost.UseUrls($"http://127.0.0.1:{stubPort}");
+            var stubApp = stubBuilder.Build();
+            var callCount = 0;
+            stubApp.MapPost("/model/{modelId}/converse", (HttpContext ctx) =>
+            {
+                var n = Interlocked.Increment(ref callCount);
+                if (n == 1)
+                {
+                    ctx.Response.Headers["x-amzn-errortype"] = "ModelErrorException";
+                    return Results.Json(new { message = "Model produced invalid sequence as part of ToolUse" }, statusCode: 424);
+                }
+                return Results.Json(new
+                {
+                    output = new
+                    {
+                        message = new
+                        {
+                            role = "assistant",
+                            content = new object[] { new { text = "acknowledged" } }
+                        }
+                    },
+                    stopReason = "end_turn",
+                    usage = new { inputTokens = 10, outputTokens = 4, totalTokens = 14 }
+                });
+            });
+            await stubApp.StartAsync();
+
+            const string specSrc = """
+                org BedrockApiOrg version "1.0.0" {
+                  msg IssueIn(issue_id: Id, body: Str)
+                  msg TaskAssigned(issue_id: Id, body: Str)
+                  role Maintainer { sla: 1h on_timeout -> default_reject }
+
+                  actor TriageActor keyed_by(issue_id: Id) {
+                    state { triaged: Bool = false }
+                    on ev: IssueIn from External {
+                      require !triaged
+                      triaged = true
+                      emit TaskAssigned(issue_id, ev.body) -> FixerAgent
+                    }
+                  }
+
+                  agent FixerAgent {
+                    harness { model: tier("builder-llm"), max_turns: 2 }
+                    memory_groups: []
+                    tools: []
+                    decisions: []
+                    receives: [TaskAssigned]
+                    emits: []
+                    escalates_to: Maintainer
+                    directive: "fix the issue"
+                  }
+                }
+                """;
+
+            var bindingsToml = $"""
+                [bedrock]
+                region = "us-east-1"
+                endpoint_url = "http://127.0.0.1:{stubPort}"
+
+                [models.tiers.builder-llm]
+                provider = "bedrock"
+                protocol = "converse"
+                deployment = "amazon.nova-lite-v1:0"
+                """;
+
+            var prevAccess = Environment.GetEnvironmentVariable("AWS_ACCESS_KEY_ID");
+            var prevSecret = Environment.GetEnvironmentVariable("AWS_SECRET_ACCESS_KEY");
+            Environment.SetEnvironmentVariable("AWS_ACCESS_KEY_ID", "test-access-key");
+            Environment.SetEnvironmentVariable("AWS_SECRET_ACCESS_KEY", "test-secret-key");
+            try
+            {
+                var pubPort = GetFreePort();
+                await using var srv = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
+                {
+                    Mode = "api",
+                    ProofPolicyOverride = ProofPolicy.UnsafeUnverified,
+                    BindHost = "127.0.0.1",
+                    Port = pubPort,
+                    RegistryDir = Path.Combine(tmpDir, "registry")
+                });
+                await srv.App.StartAsync();
+
+                using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{pubPort}") };
+                var deployResp = await http.PostAsync("/v1/orgs/factory/deploy", new StringContent(
+                    JsonSerializer.Serialize(new { aorgSource = specSrc, bindingsToml }),
+                    Encoding.UTF8, "application/json"));
+                Assert.Equal(HttpStatusCode.OK, deployResp.StatusCode);
+
+                // First ingress triggers Bedrock ModelErrorException -> must NOT return empty 500.
+                var firstResp = await http.PostAsync("/v1/orgs/factory/ingress/TriageActor/IssueIn", new StringContent(
+                    JsonSerializer.Serialize(new
+                    {
+                        correlationId = "CORR-ERR-1",
+                        sender = "External",
+                        envelopeId = "env-err-1",
+                        payload = new { issue_id = "iss-1", body = "broken tool sequence" }
+                    }), Encoding.UTF8, "application/json"));
+                var firstBody = await firstResp.Content.ReadAsStringAsync();
+                Assert.True(firstResp.StatusCode == HttpStatusCode.OK, $"Status={firstResp.StatusCode}, Body={firstBody}");
+
+                var flightsJson = await http.GetStringAsync("/v1/orgs/factory/flights");
+                Assert.Contains("AGENT_ERROR", flightsJson);
+                Assert.True(flightsJson.Contains("Model produced invalid sequence as part of ToolUse"), flightsJson);
+                Assert.Contains("AGENT_ERROR_ESCALATE", flightsJson);
+                Assert.Contains("CORR-ERR-1", flightsJson);
+
+                // Second ingress confirms the tenant stays healthy.
+                var secondResp = await http.PostAsync("/v1/orgs/factory/ingress/TriageActor/IssueIn", new StringContent(
+                    JsonSerializer.Serialize(new
+                    {
+                        correlationId = "CORR-OK-2",
+                        sender = "External",
+                        envelopeId = "env-ok-2",
+                        payload = new { issue_id = "iss-2", body = "healthy follow-up" }
+                    }), Encoding.UTF8, "application/json"));
+                Assert.Equal(HttpStatusCode.OK, secondResp.StatusCode);
+
+                await srv.App.StopAsync();
+            }
+            finally
+            {
+                Environment.SetEnvironmentVariable("AWS_ACCESS_KEY_ID", prevAccess);
+                Environment.SetEnvironmentVariable("AWS_SECRET_ACCESS_KEY", prevSecret);
+                await stubApp.StopAsync();
+            }
         }
         finally
         {

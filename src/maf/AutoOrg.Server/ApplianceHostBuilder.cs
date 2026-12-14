@@ -479,7 +479,20 @@ public static class ApplianceHostBuilder
             }
             catch (OrgSecurityViolationException ex)
             {
-                return Results.Json(new { ok = false, error = ex.Message }, statusCode: 422);
+                return Results.Json(new { ok = false, error = ex.Message, correlationId = corrId }, statusCode: 422);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException || !ctx.RequestAborted.IsCancellationRequested)
+            {
+                ctx.Response.Headers["X-AutoOrg-Ingress-Pod"] = options.PodIp;
+                return Results.Json(new
+                {
+                    ok = false,
+                    code = "internal_error",
+                    error = ex.Message,
+                    correlationId = corrId,
+                    envelopeId = envId,
+                    ingressPod = options.PodIp
+                }, statusCode: 500);
             }
 
             var outs = engine.GetExternalOutputs(corrId).Skip(priorOutputCount).ToList();
@@ -526,8 +539,28 @@ public static class ApplianceHostBuilder
                 var payload = ServerJsonHelpers.ConvertPayload(obj["payload"]?.AsObject());
 
                 currentIngressPod.Value = ingress;
-                await engine.SubmitExternalAsync(corrId, sender, target, msgType, payload, envId, ctx.RequestAborted,
-                    receiverCommitOnly: obj["receiverCommitOnly"]?.GetValue<bool>() ?? false);
+                try
+                {
+                    await engine.SubmitExternalAsync(corrId, sender, target, msgType, payload, envId, ctx.RequestAborted,
+                        receiverCommitOnly: obj["receiverCommitOnly"]?.GetValue<bool>() ?? false);
+                }
+                catch (OrgSecurityViolationException ex)
+                {
+                    return Results.Json(new { ok = false, error = ex.Message, correlationId = corrId }, statusCode: 422);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException || !ctx.RequestAborted.IsCancellationRequested)
+                {
+                    ctx.Response.Headers["X-AutoOrg-Executed-Pod"] = options.PodIp;
+                    return Results.Json(new
+                    {
+                        ok = false,
+                        code = "internal_error",
+                        error = ex.Message,
+                        correlationId = corrId,
+                        envelopeId = envId,
+                        executedPod = options.PodIp
+                    }, statusCode: 500);
+                }
                 ctx.Response.Headers["X-AutoOrg-Executed-Pod"] = options.PodIp;
                 return Results.Json(new { ok = true, executedPod = options.PodIp, executedPodName = options.PodName });
             });
@@ -940,7 +973,19 @@ public static class ApplianceHostBuilder
             }
             catch (OrgSecurityViolationException ex)
             {
-                return Results.Json(new { ok = false, error = ex.Message }, statusCode: 422);
+                return Results.Json(new { ok = false, error = ex.Message, correlationId = corrId }, statusCode: 422);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException || !ctx.RequestAborted.IsCancellationRequested)
+            {
+                return Results.Json(new
+                {
+                    ok = false,
+                    code = "internal_error",
+                    error = ex.Message,
+                    correlationId = corrId,
+                    envelopeId = envId,
+                    ingressPod = options.PodIp
+                }, statusCode: 500);
             }
         }
 
