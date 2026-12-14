@@ -131,7 +131,9 @@ def approve_order(base_url: str, order_id: str, org_id: str | None = None, admin
     """Approve a parked FinanceLead gate via the signed approvals endpoint.
 
     `ApprovalGranted` is rejected on `/v1/ingress`. Deferred mode records the gate in
-    `GET /v1/approvals/pending` (admin auth) and accepts `POST /v1/approvals/{id}/decide`.
+    `GET /v1/approvals/pending` (admin auth) and accepts `POST /v1/approvals/{id}/decide`
+    when the request carries the admin API key. This stack sets no approval HMAC
+    secret and no JWT issuer, so decide requires that key.
     """
     prefix = f"/v1/orgs/{org_id}" if org_id else "/v1"
     admin = admin_base or base_url
@@ -156,6 +158,7 @@ def approve_order(base_url: str, order_id: str, org_id: str | None = None, admin
     decided = must_json(
         f"{base_url}{prefix}/approvals/{req_id}/decide",
         {"approved": True, "principal": "finance-lead@scale-test", "reason": "scale-test approval"},
+        admin=True,
     )
     return decided.get("ingressPod", ""), str(match["requestId"])
 
@@ -166,6 +169,7 @@ def replay_resolved_approval(base_url: str, request_id: str, org_id: str | None 
     code, data = http_json(
         f"{base_url}{prefix}/approvals/{quote(request_id, safe='')}/decide",
         {"approved": True, "principal": "finance-lead@scale-test", "reason": "scale-test replay"},
+        admin=True,
     )
     if code != 404:
         raise AssertionError(f"Expected 404 replaying resolved approval {request_id}, got {code}: {data}")

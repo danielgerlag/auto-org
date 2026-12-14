@@ -259,7 +259,7 @@ public static class ServerOpenApi
             {
                 ["post"] = Op(
                     summary: "Approve or reject a parked approval gate",
-                    description: "Verifies OIDC/Entra JWT role claims or `SignedApprovalVerifier` HMAC (`signatureHex`) before resuming the actor turn.",
+                    description: "Requires one configured approval credential before resuming the actor turn. `approval_hmac_secret` requires `signatureHex`. An OIDC issuer or `jwt_hmac_secret` requires a verified bearer token for the gate's role. When neither is configured, `admin_api_key` is required. With none of those set, the call is accepted only when every listener is bound to localhost.",
                     tag: "Human Approvals",
                     security: ApprovalAuthSecurity(),
                     parameters: new JsonArray(PathParam("requestId", "Pending approval request ID (or correlationId in webhook mode)")),
@@ -271,7 +271,7 @@ public static class ServerOpenApi
             {
                 ["post"] = Op(
                     summary: "Signed webhook approval callback",
-                    description: "Receives signed out-of-band human approval decisions keyed by `correlationId`.",
+                    description: "Receives an out-of-band human approval decision keyed by `correlationId`. The body must carry a valid approval HMAC signature.",
                     tag: "Human Approvals",
                     security: ApprovalAuthSecurity(),
                     requestBody: JsonBody(Ref("ApprovalDecisionRequest"), required: true),
@@ -544,7 +544,7 @@ public static class ServerOpenApi
             },
             ["/v1/orgs/{orgId}/approvals/{requestId}/decide"] = new JsonObject
             {
-                ["post"] = Op("Decide org approval gate", "Approve or reject a parked request via JWT role claims or signed HMAC.", "Human Approvals",
+                ["post"] = Op("Decide org approval gate", "Approve or reject a parked request. Requires an approval HMAC signature, a verified JWT for the gate's role, or the admin API key when neither a signing secret nor a JWT issuer is configured. With none of those set, the call is accepted only when every listener is bound to localhost.", "Human Approvals",
                     security: ApprovalAuthSecurity(),
                     parameters: new JsonArray(PathParam("orgId", "Tenant organization ID"), PathParam("requestId", "Pending approval request ID")),
                     requestBody: JsonBody(Ref("ApprovalDecisionRequest"), required: true),
@@ -552,7 +552,7 @@ public static class ServerOpenApi
             },
             ["/v1/orgs/{orgId}/approvals/callback"] = new JsonObject
             {
-                ["post"] = Op("Signed webhook approval callback for org", "Receives signed approval callback keyed by `correlationId`.", "Human Approvals",
+                ["post"] = Op("Signed webhook approval callback for org", "Receives an approval callback keyed by `correlationId`. The body must carry a valid approval HMAC signature.", "Human Approvals",
                     security: ApprovalAuthSecurity(),
                     parameters: new JsonArray(PathParam("orgId", "Tenant organization ID")),
                     requestBody: JsonBody(Ref("ApprovalDecisionRequest"), required: true),
@@ -938,6 +938,7 @@ public static class ServerOpenApi
 
     private static JsonArray ApprovalAuthSecurity() => new(
         new JsonObject { ["BearerAuth"] = new JsonArray() },
+        new JsonObject { ["ApiKeyAuth"] = new JsonArray() },
         new JsonObject { ["HmacSignature"] = new JsonArray() });
 
     private static JsonArray ClusterSecretSecurity() => new(

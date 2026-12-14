@@ -179,10 +179,16 @@ public sealed class IngressAndSignedApprovalTests
             Assert.Equal(HttpStatusCode.Accepted, okResp.StatusCode);
         }
 
-        // Wait until pending approval appears and Slack notification was delivered
-        for (int i = 0; i < 30 && broker.ListPending().Count == 0; i++) await Task.Delay(50);
+        // Pending is registered before the notify POST returns, so wait for both.
+        for (int i = 0; i < 40; i++)
+        {
+            bool notified;
+            lock (receivedNotifications) notified = receivedNotifications.Count > 0;
+            if (broker.ListPending().Count > 0 && notified) break;
+            await Task.Delay(50);
+        }
         Assert.Single(broker.ListPending());
-        Assert.NotEmpty(receivedNotifications);
+        lock (receivedNotifications) Assert.NotEmpty(receivedNotifications);
 
         // 3. Unauthorized principal (including malformed `@managers.acme.test` / `evil@x@managers.acme.test`) rejected with 403!
         foreach (var badPrincipal in new[] { "intern@other.test", "@managers.acme.test", "evil@x@managers.acme.test" })

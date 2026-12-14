@@ -110,7 +110,7 @@ az containerapp create \
   --ingress external --target-port 8080 \
   --cpu 0.5 --memory 1.0Gi --min-replicas 3 --max-replicas 3 \
   --secrets "pg-conn=${PG_CONN_APP}" "admin-key=${ADMIN_KEY}" \
-  --env-vars "AORG_MODE=appliance" "AORG_SPEC=/app/order-mesh.aorg" "AORG_BINDINGS=/app/aorg.aca.toml" "AORG_CLUSTER=none" "AORG_PORT=8080" "AORG_APPROVALS=deferred" "POSTGRES_CONN=secretref:pg-conn" "ADMIN_API_KEY=secretref:admin-key" "TOOL_SINK_URL=${SINK_URL}" -o none &
+  --env-vars "AORG_HOST=0.0.0.0" "AORG_MODE=appliance" "AORG_SPEC=/app/order-mesh.aorg" "AORG_BINDINGS=/app/aorg.aca.toml" "AORG_CLUSTER=none" "AORG_PORT=8080" "AORG_APPROVALS=deferred" "POSTGRES_CONN=secretref:pg-conn" "ADMIN_API_KEY=secretref:admin-key" "TOOL_SINK_URL=${SINK_URL}" -o none &
 PID_APP1=$!
 
 az containerapp create \
@@ -120,7 +120,7 @@ az containerapp create \
   --ingress external --target-port 8080 \
   --cpu 0.5 --memory 1.0Gi --min-replicas 2 --max-replicas 2 \
   --secrets "pg-conn=${PG_CONN_API}" "admin-key=${ADMIN_KEY}" \
-  --env-vars "AORG_MODE=api" "AORG_BINDINGS=/app/aorg.aca.toml" "AORG_CLUSTER=none" "AORG_PORT=8080" "AORG_APPROVALS=deferred" "POSTGRES_CONN=secretref:pg-conn" "AORG_REGISTRY_POSTGRES=secretref:pg-conn" "ADMIN_API_KEY=secretref:admin-key" "TOOL_SINK_URL=${SINK_URL}" -o none &
+  --env-vars "AORG_HOST=0.0.0.0" "AORG_MODE=api" "AORG_BINDINGS=/app/aorg.aca.toml" "AORG_CLUSTER=none" "AORG_PORT=8080" "AORG_APPROVALS=deferred" "POSTGRES_CONN=secretref:pg-conn" "AORG_REGISTRY_POSTGRES=secretref:pg-conn" "ADMIN_API_KEY=secretref:admin-key" "TOOL_SINK_URL=${SINK_URL}" -o none &
 PID_APP2=$!
 
 wait $PID_APP1

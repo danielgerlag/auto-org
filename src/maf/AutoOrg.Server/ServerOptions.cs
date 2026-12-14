@@ -28,7 +28,9 @@ public sealed record AutoOrgServerOptions
     public string? BindingsPath { get; init; } = Environment.GetEnvironmentVariable("AORG_BINDINGS");
     public ProofPolicy? ProofPolicyOverride { get; init; }
     public string ClusterMode { get; init; } = Environment.GetEnvironmentVariable("AORG_CLUSTER") ?? "none"; // "none" | "rendezvous" | "orleans"
-    public string BindHost { get; init; } = "0.0.0.0";
+    public const string DefaultBindHost = "127.0.0.1";
+
+    public string BindHost { get; init; } = Environment.GetEnvironmentVariable("AORG_HOST") ?? DefaultBindHost;
     public int Port { get; init; } = 8080;
     public int? AdminPort { get; init; }
     public bool EnableUi { get; init; }
@@ -115,7 +117,7 @@ public sealed record AutoOrgServerOptions
             ProofPolicyOverride = string.IsNullOrWhiteSpace(envProof) ? null : ParseProofPolicy(envProof),
             ClusterMode = Environment.GetEnvironmentVariable("AORG_CLUSTER") ?? "none",
             ClusterSecret = Environment.GetEnvironmentVariable("AORG_CLUSTER_SECRET"),
-            BindHost = Environment.GetEnvironmentVariable("AORG_HOST") ?? "0.0.0.0",
+            BindHost = Environment.GetEnvironmentVariable("AORG_HOST") ?? DefaultBindHost,
             Port = defaultPort,
             AdminPort = defaultAdminPort,
             EnableUi = string.Equals(Environment.GetEnvironmentVariable("AORG_UI"), "true", StringComparison.OrdinalIgnoreCase),
@@ -258,7 +260,7 @@ public sealed record AutoOrgServerOptions
           --registry-postgres <conn>            PostgreSQL multi-org registry with LISTEN/NOTIFY fan-out (api mode)
           --proof-policy dev|production|strict  Bundle proof policy (default: dev for --spec, production for --bundle)
           --cluster none|rendezvous|orleans     Clustering mode (default: none)
-          --host <ip>                           Bind host (default: 0.0.0.0)
+          --host <ip>                           Bind address for the public port and the admin port (default: 127.0.0.1). Use 0.0.0.0 when another machine must connect.
           --port <port>                         Public data-plane HTTP port (default: 8080)
           --admin-port <port>                   Optional separate internal/admin port (/internal/deliver, /v1/state, /v1/memories, /v1/flights, /ring, /ui)
           --cluster-secret <secret>             Shared secret header (X-AutoOrg-Cluster-Secret) for /internal/deliver

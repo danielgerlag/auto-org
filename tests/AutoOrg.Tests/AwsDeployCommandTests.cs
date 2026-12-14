@@ -217,6 +217,8 @@ public class AwsDeployCommandTests
         Assert.Equal(file, embedded);
         Assert.False(AwsDeploy.NeedsTemplateUpload(embedded));
         Assert.Contains("ghcr.io/danielgerlag/aorg-server:latest", embedded);
+        Assert.Equal(2, System.Text.RegularExpressions.Regex.Matches(embedded, "- Name: AORG_HOST").Count);
+        Assert.Contains("Value: 0.0.0.0", embedded);
         Assert.Contains("Default: 3600", embedded);
         Assert.Contains("HealthCheckPath: /healthz", embedded);
         Assert.Contains("ExcludePunctuation: true", embedded);

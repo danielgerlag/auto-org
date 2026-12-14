@@ -13,6 +13,7 @@ WORKDIR /app
 COPY --from=build /app/publish .
 COPY order-mesh.aorg /app/order-mesh.aorg
 COPY aorg.aws.toml /app/aorg.aws.toml
+# The binary listens on 127.0.0.1 unless AORG_HOST is set. Both ports listen on every interface so the ALB and the instance can reach them.
 ENV AORG_HOST=0.0.0.0
 ENV AORG_PORT=8080
 EXPOSE 8080 8081

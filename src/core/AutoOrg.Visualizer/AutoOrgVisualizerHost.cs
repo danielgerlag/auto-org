@@ -32,6 +32,7 @@ public sealed record VisualizerOptions(
     Func<HttpContext, string, bool>? AuthorizeWrite = null,
     SignedApprovalVerifier? ApprovalVerifier = null,
     Func<HttpContext, bool>? AuthorizeRead = null,
+    Func<HttpContext, string?, (bool Allowed, int StatusCode, string? Error, string? Principal)>? AuthorizeUnsignedApproval = null,
     string? LoginPath = null,
     TimeSpan? SseHeartbeatInterval = null);
 
@@ -275,6 +276,19 @@ public static class AutoOrgVisualizerHost
                     pending.BoundHash, principal, approved, reason, sig);
                 if (!options.ApprovalVerifier.TryVerify(decision, out var err))
                     return Results.Json(new { resolved = false, error = err }, statusCode: 403);
+            }
+            else if (options.AuthorizeUnsignedApproval is not null)
+            {
+                var early = options.AuthorizeUnsignedApproval(ctx, null);
+                if (!early.Allowed)
+                    return Results.Json(new { resolved = false, error = early.Error }, statusCode: early.StatusCode);
+                var pending = options.ApprovalBroker.GetPending().FirstOrDefault(x => x.RequestId == requestId);
+                if (pending is null) return Results.NotFound(new { resolved = false });
+                var late = options.AuthorizeUnsignedApproval(ctx, pending.RoleName);
+                if (!late.Allowed)
+                    return Results.Json(new { resolved = false, error = late.Error }, statusCode: late.StatusCode);
+                if (!string.IsNullOrWhiteSpace(late.Principal))
+                    principal = late.Principal;
             }
 
             bool resolved = options.ApprovalBroker.TryResolve(requestId, approved, principal, reason);

@@ -72,6 +72,7 @@ public static class ControlPlaneHostBuilder
             : Directory.GetCurrentDirectory();
 
         var serverSecurity = new ServerSecurityPolicy(baseBindings?.Server);
+        serverSecurity.UseListenerBind(options.BindHost);
         var clusterSecret = !string.IsNullOrWhiteSpace(options.ClusterSecret) ? options.ClusterSecret : null;
         if (clusterMode == "rendezvous" && string.IsNullOrWhiteSpace(clusterSecret))
             Console.Error.WriteLine("[aorg-server] WARNING: --cluster rendezvous enabled without --cluster-secret / AORG_CLUSTER_SECRET; /internal/orgs/*/deliver is unauthenticated.");
@@ -157,7 +158,7 @@ public static class ControlPlaneHostBuilder
                 "interactive" => broker,
                 "webhook" when !string.IsNullOrWhiteSpace(srvCfg?.ApprovalWebhookUrl) && verifier is not null =>
                     whBroker = new WebhookHumanApprovalBroker(verifier, srvCfg.ApprovalWebhookUrl, timeout: TimeSpan.FromMinutes(10)),
-                _ => deferredInbox = DeferredApprovalInbox.Create(cfg, rec.OrgId)
+                _ => deferredInbox = DeferredApprovalInbox.Create(cfg, rec.OrgId, DeferredApprovalInbox.IdKeyFrom(srvCfg))
             };
 
             // Strict multi-tenant `{orgId}::` namespacing over actor state, reminders, and distributed locks (backend-agnostic)!
@@ -816,7 +817,14 @@ public static class ControlPlaneHostBuilder
             string principal = obj["principal"]?.GetValue<string>() is { Length: > 0 } p ? p : "operator@local";
             string reason = obj["reason"]?.GetValue<string>() is { Length: > 0 } r ? r : (approved ? "Approved via aorg-server API" : "Rejected via aorg-server API");
             string sig = obj["signatureHex"]?.GetValue<string>() ?? "";
-            var sec = m.OrgSecurity.JwtEnabled ? m.OrgSecurity : serverSecurity;
+            var sec = m.OrgSecurity.JwtEnabled || m.OrgSecurity.HasAdminApiKey ? m.OrgSecurity : serverSecurity;
+
+            if (m.ApprovalVerifier is null)
+            {
+                var denied = sec.UnsignedApprovalFailure(ctx);
+                if (denied is not null)
+                    return denied;
+            }
 
             if (m.DeferredInbox is not null && m.ApprovalBroker.GetPending().All(x => x.RequestId != requestId))
             {
