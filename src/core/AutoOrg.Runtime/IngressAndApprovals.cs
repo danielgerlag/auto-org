@@ -141,42 +141,50 @@ public sealed class SignedApprovalVerifier
         return expected.Length == actual.Length && CryptographicOperations.FixedTimeEquals(expected, actual);
     }
 
+    /// <summary>
+    /// Canonical ingress signature shared by every runtime:
+    /// <c>"sha256=" + lowerhex(HMAC-SHA256(secret, LP(METHOD, path, sender, correlationId, idempotencyKey, timestamp) + "\n" + rawBody))</c>,
+    /// where <c>LP</c> joins each field as <c>{utf8ByteLength}:{value}</c> with <c>;</c>. Absent optional fields are empty strings.
+    /// </summary>
     public static string ComputeIngressSignature(
         string secret,
         string method,
         string path,
         string sender,
+        string? correlationId,
         string? idempotencyKey,
-        string? timestamp,
+        string timestamp,
         ReadOnlySpan<byte> rawBody)
     {
         var prefix = Encoding.UTF8.GetBytes(
-            EncodeLengthPrefixed(method.ToUpperInvariant(), path, sender, idempotencyKey ?? "", timestamp ?? "") + "\n");
+            EncodeLengthPrefixed(method.ToUpperInvariant(), path, sender, correlationId ?? "", idempotencyKey ?? "", timestamp) + "\n");
         var combined = new byte[prefix.Length + rawBody.Length];
         prefix.CopyTo(combined, 0);
         rawBody.CopyTo(combined.AsSpan(prefix.Length));
         return ComputeWebhookSignature(secret, combined);
     }
 
+    /// <summary>
+    /// Verifies a canonical ingress signature. The timestamp is required and must be a Unix-seconds
+    /// value within <paramref name="maxSkewSeconds"/> of now, so a captured request cannot be replayed later.
+    /// </summary>
     public static bool VerifyIngressSignature(
         string secret,
         string method,
         string path,
         string sender,
+        string? correlationId,
         string? idempotencyKey,
         string? timestamp,
         ReadOnlySpan<byte> rawBody,
         string? headerValue,
         int maxSkewSeconds = 300)
     {
-        if (string.IsNullOrWhiteSpace(headerValue)) return false;
-        if (!string.IsNullOrWhiteSpace(timestamp))
-        {
-            if (!long.TryParse(timestamp.Trim(), out var unixSec)) return false;
-            var skew = Math.Abs(DateTimeOffset.UtcNow.ToUnixTimeSeconds() - unixSec);
-            if (skew > maxSkewSeconds) return false;
-        }
-        var expected = Encoding.ASCII.GetBytes(ComputeIngressSignature(secret, method, path, sender, idempotencyKey, timestamp, rawBody));
+        if (string.IsNullOrWhiteSpace(headerValue) || string.IsNullOrWhiteSpace(timestamp)) return false;
+        if (!long.TryParse(timestamp, System.Globalization.NumberStyles.AllowLeadingSign, System.Globalization.CultureInfo.InvariantCulture, out var unixSec)) return false;
+        var skew = Math.Abs(DateTimeOffset.UtcNow.ToUnixTimeSeconds() - unixSec);
+        if (skew > maxSkewSeconds) return false;
+        var expected = Encoding.ASCII.GetBytes(ComputeIngressSignature(secret, method, path, sender, correlationId, idempotencyKey, timestamp, rawBody));
         var actual = Encoding.ASCII.GetBytes(headerValue.Trim().ToLowerInvariant());
         return expected.Length == actual.Length && CryptographicOperations.FixedTimeEquals(expected, actual);
     }
@@ -551,7 +559,9 @@ public sealed class OrgHttpIngressHost : IAsyncDisposable
                 var ts = ctx.Request.Headers["X-AutoOrg-Timestamp"];
 
                 // Block internal governance & principal spoofing at the ingress boundary
-                if (string.Equals(msgType, "ApprovalGranted", StringComparison.Ordinal) || _internalPrincipals.Contains(sender))
+                if (string.Equals(msgType, ExternalIngressGuard.ApprovalGrantedMsgType, StringComparison.Ordinal)
+                    || ExternalIngressGuard.IsReservedInternalEnvelope(sender, msgType)
+                    || _internalPrincipals.Contains(sender))
                 {
                     await WriteJsonAsync(ctx.Response, 403, new { error = $"Ingress cannot spoof internal principal '{sender}' or governance message '{msgType}'." }).ConfigureAwait(false);
                     return;
@@ -571,7 +581,7 @@ public sealed class OrgHttpIngressHost : IAsyncDisposable
 
                 if (!string.IsNullOrWhiteSpace(_ingressHmacSecret)
                     && !SignedApprovalVerifier.VerifyIngressSignature(
-                        _ingressHmacSecret, method, path, sender, envId, ts, rawBody!, ctx.Request.Headers["X-AutoOrg-Signature"]))
+                        _ingressHmacSecret, method, path, sender, ctx.Request.Headers["X-Correlation-Id"], envId, ts, rawBody!, ctx.Request.Headers["X-AutoOrg-Signature"]))
                 {
                     await WriteJsonAsync(ctx.Response, 401, new { error = "Invalid webhook signature" }).ConfigureAwait(false);
                     return;

@@ -157,7 +157,7 @@ public sealed class IngressAndSignedApprovalTests
         {
             spoofReq.Headers.Add("X-Sender", "Manager");
             spoofReq.Headers.Add("X-AutoOrg-Signature",
-                SignedApprovalVerifier.ComputeIngressSignature(ingressSecret, "POST", "/ingress/OrderActor/ApprovalGranted", "Manager", null, null, spoofBody));
+                SignedApprovalVerifier.ComputeIngressSignature(ingressSecret, "POST", "/ingress/OrderActor/ApprovalGranted", "Manager", null, null, DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString(), spoofBody));
             var spoofResp = await http.SendAsync(spoofReq);
             Assert.Equal(HttpStatusCode.Forbidden, spoofResp.StatusCode);
         }
@@ -174,7 +174,7 @@ public sealed class IngressAndSignedApprovalTests
             goodReq.Headers.Add("X-Idempotency-Key", "idem-o-250");
             goodReq.Headers.Add("X-AutoOrg-Timestamp", ts);
             goodReq.Headers.Add("X-AutoOrg-Signature",
-                SignedApprovalVerifier.ComputeIngressSignature(ingressSecret, "POST", "/ingress/OrderActor/PayOrder", "WebhookClient", "idem-o-250", ts, rawOrder));
+                SignedApprovalVerifier.ComputeIngressSignature(ingressSecret, "POST", "/ingress/OrderActor/PayOrder", "WebhookClient", "O-250", "idem-o-250", ts, rawOrder));
             var okResp = await http.SendAsync(goodReq);
             Assert.Equal(HttpStatusCode.Accepted, okResp.StatusCode);
         }

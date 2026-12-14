@@ -9,6 +9,7 @@ using System.Text.Json;
 using AutoOrg.Core;
 using AutoOrg.Runtime;
 using AutoOrg.Server;
+using Microsoft.AspNetCore.Http;
 using Microsoft.IdentityModel.Tokens;
 
 namespace AutoOrg.Tests;
@@ -215,7 +216,6 @@ public sealed class ApprovalDecideAuthTests
 
             var resolveDenied = await PostDecide(wideAdmin, "/api/approvals/apr_any/resolve");
             Assert.Equal(HttpStatusCode.Unauthorized, resolveDenied.Status);
-            Assert.Equal(ServerSecurityPolicy.MissingApprovalCredentialError, ErrorOf(resolveDenied.Body));
             await wide.App.StopAsync();
 
             var cpPort = FreePort();
@@ -231,12 +231,25 @@ public sealed class ApprovalDecideAuthTests
             Assert.True(await Paid(adm, "/v1/orgs/acme/state/Gate/C-CP", apiKey: null));
             await plane.App.StopAsync();
 
+            // A wide bind without credentials refuses control-plane mutations, so seed the registry from a loopback plane.
+            var registry = new InMemoryOrgRegistryStore();
+            var seedPort = FreePort();
+            var seedAdmin = FreePort();
+            await using (var seed = await StartApi(bindings: null, seedPort, seedAdmin, registry: registry))
+            {
+                using var seedHttp = Client(seedAdmin);
+                await Deploy(seedHttp, spec);
+                await seed.App.StopAsync();
+            }
+
             var wideCp = FreePort();
             var wideCpAdmin = FreePort();
-            await using var widePlane = await StartApi(bindings: null, wideCp, wideCpAdmin, bindHost: "0.0.0.0");
+            await using var widePlane = await StartApi(bindings: null, wideCp, wideCpAdmin, bindHost: "0.0.0.0", registry: registry);
             using var wideCpPub = Client(wideCp);
             using var wideCpAdm = Client(wideCpAdmin);
-            await Deploy(wideCpAdm, spec);
+            var wideDeploy = await TryDeploy(wideCpAdm, spec);
+            Assert.Equal(HttpStatusCode.Unauthorized, wideDeploy.Status);
+            Assert.Equal(ServerSecurityPolicy.AdminUnauthorizedError, ErrorOf(wideDeploy.Body));
             await PostClaim(wideCpPub, "/v1/orgs/acme/ingress/Gate/Claim", "C-WIDE", 300);
             var wideOrg = await WaitForRequestId(wideCpAdm, "/v1/orgs/acme/approvals/pending", apiKey: null);
             var wideOrgDenied = await PostDecide(wideCpPub, $"/v1/orgs/acme/approvals/{wideOrg}/decide");
@@ -289,30 +302,50 @@ public sealed class ApprovalDecideAuthTests
     }
 
     [Fact]
-    public async Task ControlPlaneDecide_OrgAdminKey_WorksWhenTheHostHasNoKey()
+    public async Task ControlPlane_DeployedBindingsCannotSupplyDecideCredentials()
     {
         var tmp = NewDir();
         try
         {
             var spec = await WriteSpec(tmp);
+            const string hostKey = "host-decide-key";
+            const string orgKey = "org-only-decide-key";
+            var hostBindings = Path.Combine(tmp, "host.toml");
+            await File.WriteAllTextAsync(hostBindings, $"""
+                [server]
+                admin_api_key = "{hostKey}"
+                """);
+            var registry = new InMemoryOrgRegistryStore();
             var pub = FreePort();
             var admin = FreePort();
-            await using var server = await StartApi(bindings: null, pub, admin);
+            await using var server = await StartApi(hostBindings, pub, admin, registry: registry);
             using var pubHttp = Client(pub);
             using var adminHttp = Client(admin);
-            const string orgKey = "org-only-decide-key";
-            await Deploy(adminHttp, spec, bindingsToml: $"""
+
+            var rejected = await TryDeploy(adminHttp, spec, hostKey, $"""
                 [server]
                 admin_api_key = "{orgKey}"
+                approval_mode = "deferred"
                 """);
+            Assert.Equal(HttpStatusCode.UnprocessableEntity, rejected.Status);
+            Assert.Contains("admin_api_key", ErrorOf(rejected.Body));
+
+            // A record stored before this check existed still cannot authorize decide with its own key.
+            await Deploy(adminHttp, spec, hostKey);
+            var rec = (await registry.GetAsync("acme"))!;
+            await registry.SaveAsync(rec with { BindingsToml = $"""
+                [server]
+                admin_api_key = "{orgKey}"
+                """ }, "legacy");
             await PostClaim(pubHttp, "/v1/orgs/acme/ingress/Gate/Claim", "C-ORG", 300);
-            var requestId = await WaitForRequestId(adminHttp, "/v1/orgs/acme/approvals/pending", apiKey: null);
+            var requestId = await WaitForRequestId(adminHttp, "/v1/orgs/acme/approvals/pending", apiKey: hostKey);
 
             Assert.Equal(HttpStatusCode.Unauthorized, (await PostDecide(pubHttp, $"/v1/orgs/acme/approvals/{requestId}/decide")).Status);
-            Assert.Equal(HttpStatusCode.Unauthorized, (await PostDecide(pubHttp, $"/v1/orgs/acme/approvals/{requestId}/decide", apiKey: "other-key")).Status);
-            var ok = await PostDecide(pubHttp, $"/v1/orgs/acme/approvals/{requestId}/decide", apiKey: orgKey);
+            Assert.Equal(HttpStatusCode.Unauthorized, (await PostDecide(pubHttp, $"/v1/orgs/acme/approvals/{requestId}/decide", apiKey: orgKey)).Status);
+            Assert.False(await Paid(adminHttp, "/v1/orgs/acme/state/Gate/C-ORG", apiKey: hostKey));
+            var ok = await PostDecide(pubHttp, $"/v1/orgs/acme/approvals/{requestId}/decide", apiKey: hostKey);
             Assert.Equal(HttpStatusCode.OK, ok.Status);
-            Assert.True(await Paid(adminHttp, "/v1/orgs/acme/state/Gate/C-ORG", apiKey: null));
+            Assert.True(await Paid(adminHttp, "/v1/orgs/acme/state/Gate/C-ORG", apiKey: hostKey));
         }
         finally
         {
@@ -485,6 +518,300 @@ public sealed class ApprovalDecideAuthTests
         }
     }
 
+    [Fact]
+    public async Task VisualizerDispatch_CannotForgeApprovals_OrInternalSenders()
+    {
+        var tmp = NewDir();
+        try
+        {
+            var spec = await WriteSpec(tmp);
+            var port = FreePort();
+            await using var server = await Start(spec, bindings: null, port, adminPort: null, "deferred", ui: true);
+            using var http = Client(port);
+            await PostClaim(http, "/v1/ingress/Gate/Claim", "C-FORGE", 300);
+            await WaitForRequestId(http, "/v1/approvals/pending", apiKey: null);
+
+            foreach (var (sender, msgType) in new[] { ("Manager", "ApprovalGranted"), ("FinanceLead", "Claim"), ("Gate", "Claim"), ("__timer__", "Claim"), ("Employee", "__reminder__:sla") })
+            {
+                var forged = await PostDecide(http, "/api/dispatch", body: JsonSerializer.Serialize(new
+                {
+                    correlationId = "C-FORGE", externalSender = sender, targetActor = "Gate", msgType,
+                    payload = new { claim_id = "C-FORGE", role = "FinanceLead", payload_hash = "C-FORGE" }
+                }));
+                Assert.Equal(HttpStatusCode.Forbidden, forged.Status);
+            }
+            Assert.False(await Paid(http, "/v1/state/Gate/C-FORGE", apiKey: null));
+
+            var legit = await PostDecide(http, "/api/dispatch", body: JsonSerializer.Serialize(new
+            {
+                correlationId = "C-UI-OK", externalSender = "Employee", targetActor = "Gate", msgType = "Claim",
+                payload = new { claim_id = "C-UI-OK", amount_usd = 10 }
+            }));
+            Assert.Equal(HttpStatusCode.Accepted, legit.Status);
+        }
+        finally
+        {
+            TryDelete(tmp);
+        }
+    }
+
+    [Fact]
+    public async Task VisualizerWrites_RejectCrossSiteRequests()
+    {
+        var tmp = NewDir();
+        try
+        {
+            var spec = await WriteSpec(tmp);
+            var port = FreePort();
+            await using var server = await Start(spec, bindings: null, port, adminPort: null, "interactive", ui: true);
+            using var http = Client(port);
+            const string body = """{"interactive":false}""";
+
+            async Task<HttpStatusCode> Send(string path, string contentType, string? origin = null, string? fetchSite = null)
+            {
+                using var req = new HttpRequestMessage(HttpMethod.Post, path) { Content = new StringContent(body, Encoding.UTF8, contentType) };
+                if (origin is not null) req.Headers.Add("Origin", origin);
+                if (fetchSite is not null) req.Headers.Add("Sec-Fetch-Site", fetchSite);
+                using var resp = await http.SendAsync(req);
+                return resp.StatusCode;
+            }
+
+            foreach (var path in new[] { "/api/dispatch", "/api/approvals/mode", "/api/approvals/apr_x/resolve", "/api/memory/Any/curate" })
+            {
+                Assert.Equal(HttpStatusCode.UnsupportedMediaType, await Send(path, "text/plain"));
+                Assert.Equal(HttpStatusCode.Forbidden, await Send(path, "application/json", origin: "https://evil.example"));
+                Assert.Equal(HttpStatusCode.Forbidden, await Send(path, "application/json", origin: $"http://127.0.0.1:{port + 1}"));
+                Assert.Equal(HttpStatusCode.Forbidden, await Send(path, "application/json", fetchSite: "cross-site"));
+            }
+            Assert.Equal(HttpStatusCode.OK, await Send("/api/approvals/mode", "application/json", origin: $"http://127.0.0.1:{port}", fetchSite: "same-origin"));
+        }
+        finally
+        {
+            TryDelete(tmp);
+        }
+    }
+
+    [Fact]
+    public async Task AdminWrites_RequireTheAdminCredential_NotTheIngressSecret()
+    {
+        var tmp = NewDir();
+        try
+        {
+            var spec = await WriteSpec(tmp);
+            var bindings = Path.Combine(tmp, "admin-only.toml");
+            const string adminKey = "write-admin-key";
+            await File.WriteAllTextAsync(bindings, $"""
+                [server]
+                admin_api_key = "{adminKey}"
+                """);
+            var port = FreePort();
+            await using var server = await Start(spec, bindings, port, adminPort: null, "deferred", ui: true);
+            using var http = Client(port);
+            var dispatch = JsonSerializer.Serialize(new { externalSender = "Employee", targetActor = "Gate", msgType = "Claim", payload = new { claim_id = "C-W", amount_usd = 10 } });
+            Assert.Equal(HttpStatusCode.Unauthorized, (await PostDecide(http, "/api/dispatch", body: dispatch)).Status);
+            Assert.Equal(HttpStatusCode.Unauthorized, (await PostDecide(http, "/api/approvals/mode", body: """{"interactive":true}""")).Status);
+            Assert.Equal(HttpStatusCode.Unauthorized, (await PostDecide(http, "/v1/memories/Any/curate", body: "{}")).Status);
+            Assert.Equal(HttpStatusCode.Accepted, (await PostDecide(http, "/api/dispatch", apiKey: adminKey, body: dispatch)).Status);
+            Assert.Equal(HttpStatusCode.NotFound, (await PostDecide(http, "/v1/memories/Any/curate", apiKey: adminKey, body: "{}")).Status);
+            await server.App.StopAsync();
+
+            // With no admin credential, writes are allowed only on a loopback bind.
+            var widePort = FreePort();
+            await using var wide = await Start(spec, bindings: null, widePort, adminPort: null, "deferred", ui: true, bindHost: "0.0.0.0");
+            using var wideHttp = Client(widePort);
+            Assert.Equal(HttpStatusCode.Unauthorized, (await PostDecide(wideHttp, "/api/dispatch", body: dispatch)).Status);
+            Assert.Equal(HttpStatusCode.Unauthorized, (await PostDecide(wideHttp, "/v1/memories/Any/curate", body: "{}")).Status);
+        }
+        finally
+        {
+            TryDelete(tmp);
+        }
+    }
+
+    [Fact]
+    public async Task ControlPlaneMutations_RequireAdminRole_AndNeverTheIngressSecret()
+    {
+        var tmp = NewDir();
+        try
+        {
+            var spec = await WriteSpec(tmp);
+            const string jwtSecret = "control-plane-jwt-secret-0123456789abcdef";
+            const string ingressSecret = "cp-ingress-secret";
+            var bindings = Path.Combine(tmp, "cp-jwt.toml");
+            await File.WriteAllTextAsync(bindings, $"""
+                [server]
+                jwt_hmac_secret = "{jwtSecret}"
+                jwt_issuer = "aorg-test"
+                jwt_audience = "aorg-api"
+                ingress_hmac_secret = "{ingressSecret}"
+                """);
+            var pub = FreePort();
+            var admin = FreePort();
+            await using var server = await StartApi(bindings, pub, admin);
+            using var adminHttp = Client(admin);
+
+            var source = await File.ReadAllTextAsync(spec);
+            var deployBody = JsonSerializer.Serialize(new { aorgSource = source });
+            async Task<HttpStatusCode> DeployWith(Action<HttpRequestMessage> auth)
+            {
+                using var req = new HttpRequestMessage(HttpMethod.Post, "/v1/orgs/acme/deploy") { Content = new StringContent(deployBody, Encoding.UTF8, "application/json") };
+                auth(req);
+                using var resp = await adminHttp.SendAsync(req);
+                return resp.StatusCode;
+            }
+
+            Assert.Equal(HttpStatusCode.Unauthorized, await DeployWith(_ => { }));
+            Assert.Equal(HttpStatusCode.Unauthorized, await DeployWith(r => r.Headers.Add("X-AutoOrg-Signature",
+                SignedApprovalVerifier.ComputeWebhookSignature(ingressSecret, Encoding.UTF8.GetBytes(deployBody)))));
+            var approverJwt = CreateJwt(jwtSecret, "aorg-test", "aorg-api", "cfo@finance.corp", "FinanceLead");
+            Assert.Equal(HttpStatusCode.Unauthorized, await DeployWith(r => r.Headers.Authorization = new AuthenticationHeaderValue("Bearer", approverJwt)));
+            var adminJwt = CreateJwt(jwtSecret, "aorg-test", "aorg-api", "ops@corp", ServerSecurityPolicy.DefaultAdminRole);
+            Assert.Equal(HttpStatusCode.OK, await DeployWith(r => r.Headers.Authorization = new AuthenticationHeaderValue("Bearer", adminJwt)));
+        }
+        finally
+        {
+            TryDelete(tmp);
+        }
+    }
+
+    [Theory]
+    [InlineData("api")]
+    [InlineData("appliance")]
+    public async Task Rendezvous_RefusesToStartWithoutClusterSecret_OnANonLoopbackBind(string mode)
+    {
+        var tmp = NewDir();
+        try
+        {
+            var spec = await WriteSpec(tmp);
+            var port = FreePort();
+            var ex = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+                await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
+                {
+                    Mode = mode,
+                    SpecPath = mode == "api" ? null : spec,
+                    MockTools = true,
+                    ClusterMode = "rendezvous",
+                    BindHost = "0.0.0.0",
+                    Port = port,
+                    PodIp = "127.0.0.1",
+                    PodIpOrigin = AdvertisedAddressResolver.ConfigSource,
+                    StaticPeers = [new ClusterPeer("127.0.0.1", $"http://127.0.0.1:{port}")]
+                }));
+            Assert.Contains("--cluster-secret", ex.Message);
+        }
+        finally
+        {
+            TryDelete(tmp);
+        }
+    }
+
+    [Theory]
+    [InlineData("/v1/flights/")]
+    [InlineData("//v1/flights")]
+    [InlineData("/ring/")]
+    [InlineData("/V1/Approvals/Pending/")]
+    [InlineData("/v1/state/")]
+    [InlineData("/")]
+    [InlineData("/v1/orgs/acme/deploy/")]
+    [InlineData("/v1/orgs/acme/approvals/pending/")]
+    public void AdminPortIsolation_NormalizesPaths(string path)
+        => Assert.True(ServerSecurityPolicy.IsAdminOrInternalPath(new PathString(path)));
+
+    [Theory]
+    [InlineData("/healthz")]
+    [InlineData("/v1/ingress/Gate/Claim")]
+    [InlineData("/ingress/Gate/Claim/")]
+    [InlineData("/v1/approvals/apr_1/decide")]
+    [InlineData("/v1/approvals/callback/")]
+    [InlineData("/v1/orgs/acme/ingress/Gate/Claim")]
+    [InlineData("/v1/orgs/acme/approvals/apr_1/decide")]
+    [InlineData("/v1/orgs/acme/approvals/callback")]
+    public void AdminPortIsolation_KeepsPublicDataPlaneRoutes(string path)
+        => Assert.False(ServerSecurityPolicy.IsAdminOrInternalPath(new PathString(path)));
+
+    [Fact]
+    public async Task AdminPortIsolation_TrailingSlashDoesNotExposeAdminRoutesOnThePublicPort()
+    {
+        var tmp = NewDir();
+        try
+        {
+            var spec = await WriteSpec(tmp);
+            var port = FreePort();
+            var adminPort = FreePort();
+            await using var server = await Start(spec, bindings: null, port, adminPort, "deferred", ui: false);
+            using var pub = Client(port);
+            foreach (var path in new[] { "/v1/flights/", "/ring/", "/v1/approvals/pending/", "/V1/FLIGHTS" })
+                Assert.Equal(HttpStatusCode.NotFound, (await pub.GetAsync(path)).StatusCode);
+            Assert.Equal(HttpStatusCode.OK, (await Client(adminPort).GetAsync("/v1/flights/")).StatusCode);
+        }
+        finally
+        {
+            TryDelete(tmp);
+        }
+    }
+
+    [Fact]
+    public void IngressSignature_MatchesTheDocumentedCanonicalString()
+    {
+        const string secret = "kat-secret";
+        var body = Encoding.UTF8.GetBytes("""{"x":1}""");
+        const string canonical = "4:POST;22:/v1/ingress/Gate/Claim;8:Employee;6:corr-1;5:idem1;10:1700000000\n{\"x\":1}";
+        var expected = "sha256=" + Convert.ToHexString(HMACSHA256.HashData(Encoding.UTF8.GetBytes(secret), Encoding.UTF8.GetBytes(canonical))).ToLowerInvariant();
+        Assert.Equal(expected, SignedApprovalVerifier.ComputeIngressSignature(secret, "post", "/v1/ingress/Gate/Claim", "Employee", "corr-1", "idem1", "1700000000", body));
+
+        var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString();
+        var sig = SignedApprovalVerifier.ComputeIngressSignature(secret, "POST", "/p", "Employee", "corr-1", "idem1", now, body);
+        Assert.True(SignedApprovalVerifier.VerifyIngressSignature(secret, "POST", "/p", "Employee", "corr-1", "idem1", now, body, sig));
+        Assert.False(SignedApprovalVerifier.VerifyIngressSignature(secret, "POST", "/p", "Employee", "corr-2", "idem1", now, body, sig));
+        var noTs = SignedApprovalVerifier.ComputeIngressSignature(secret, "POST", "/p", "Employee", "corr-1", "idem1", "", body);
+        Assert.False(SignedApprovalVerifier.VerifyIngressSignature(secret, "POST", "/p", "Employee", "corr-1", "idem1", "", body, noTs));
+    }
+
+    [Fact]
+    public async Task Ingress_SignatureCoversHeaderCorrelation_AndRequiresTimestamp()
+    {
+        var tmp = NewDir();
+        try
+        {
+            var spec = await WriteSpec(tmp);
+            const string secret = "hdr-ingress-secret";
+            var bindings = Path.Combine(tmp, "ingress.toml");
+            await File.WriteAllTextAsync(bindings, $"""
+                [server]
+                ingress_hmac_secret = "{secret}"
+                """);
+            var port = FreePort();
+            await using var server = await Start(spec, bindings, port, adminPort: null, "deferred", ui: false);
+            using var http = Client(port);
+            const string path = "/v1/ingress/Gate/Claim";
+            var body = JsonSerializer.Serialize(new { payload = new { claim_id = "C-HDR", amount_usd = 10 } });
+            var bytes = Encoding.UTF8.GetBytes(body);
+
+            async Task<HttpStatusCode> Send(string? ts, string sig, string corrHeader, string sender = "Employee")
+            {
+                using var req = new HttpRequestMessage(HttpMethod.Post, path) { Content = new StringContent(body, Encoding.UTF8, "application/json") };
+                req.Headers.Add("X-Sender", sender);
+                req.Headers.Add("X-Correlation-Id", corrHeader);
+                req.Headers.Add("Idempotency-Key", "idem-hdr");
+                if (ts is not null) req.Headers.Add("X-AutoOrg-Timestamp", ts);
+                req.Headers.Add("X-AutoOrg-Signature", sig);
+                using var resp = await http.SendAsync(req);
+                return resp.StatusCode;
+            }
+
+            var ts = DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString();
+            var sig = SignedApprovalVerifier.ComputeIngressSignature(secret, "POST", path, "Employee", "C-HDR", "idem-hdr", ts, bytes);
+            Assert.Equal(HttpStatusCode.Unauthorized, await Send(null, SignedApprovalVerifier.ComputeWebhookSignature(secret, bytes), "C-HDR"));
+            Assert.Equal(HttpStatusCode.Unauthorized, await Send(ts, sig, "C-OTHER"));
+            Assert.Equal(HttpStatusCode.Unauthorized, await Send(ts, sig, "C-HDR", sender: "Contractor"));
+            Assert.Equal(HttpStatusCode.OK, await Send(ts, sig, "C-HDR"));
+        }
+        finally
+        {
+            TryDelete(tmp);
+        }
+    }
+
     private static async Task<string> ParkedOrgRequestId(string tmp, string spec, string? adminKey, string orgBindings, string claimId)
     {
         string? hostBindings = null;
@@ -546,11 +873,12 @@ public sealed class ApprovalDecideAuthTests
         return server;
     }
 
-    private static async Task<BuiltApplianceServer> StartApi(string? bindings, int port, int adminPort, string bindHost = "127.0.0.1")
+    private static async Task<BuiltApplianceServer> StartApi(string? bindings, int port, int adminPort, string bindHost = "127.0.0.1", IOrgRegistryStore? registry = null)
     {
         var server = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
         {
             Mode = "api",
+            RegistryStoreOverride = registry,
             BindingsPath = bindings,
             MockTools = true,
             ApprovalModeOverride = "deferred",
@@ -566,6 +894,12 @@ public sealed class ApprovalDecideAuthTests
 
     private static async Task Deploy(HttpClient adminHttp, string specPath, string? apiKey = null, string? bindingsToml = null)
     {
+        var (status, body) = await TryDeploy(adminHttp, specPath, apiKey, bindingsToml);
+        Assert.True((int)status is >= 200 and < 300, body);
+    }
+
+    private static async Task<(HttpStatusCode Status, string Body)> TryDeploy(HttpClient adminHttp, string specPath, string? apiKey = null, string? bindingsToml = null)
+    {
         var source = await File.ReadAllTextAsync(specPath);
         var payload = new Dictionary<string, string> { ["aorgSource"] = source };
         if (bindingsToml is not null)
@@ -575,8 +909,7 @@ public sealed class ApprovalDecideAuthTests
             req.Headers.Add("X-AutoOrg-Api-Key", apiKey);
         req.Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
         using var resp = await adminHttp.SendAsync(req);
-        var body = await resp.Content.ReadAsStringAsync();
-        Assert.True(resp.IsSuccessStatusCode, body);
+        return (resp.StatusCode, await resp.Content.ReadAsStringAsync());
     }
 
     private static Task<HttpResponseMessage> SendClaim(HttpClient http, string path, string id, int amount)
