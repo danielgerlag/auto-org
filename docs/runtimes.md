@@ -15,6 +15,18 @@ Building a new execution target such as Google ADK, Temporal, or TypeScript Dura
 
 ### 1. Microsoft Agent Framework, Foundry, and GitHub Copilot SDK (`AutoOrg.Runtime.Foundry`)
 
+Both .NET and LangGraph accept a Foundry resource key. Set `FOUNDRY_API_KEY` and `FOUNDRY_ENDPOINT` together in the process environment. A binding that uses the environment key must point to that same endpoint. For trusted local binding files, `[foundry].api_key` takes precedence and is paired with `[foundry].endpoint`. To load this pair from a local, gitignored `.env` file, reference it in the binding:
+
+```toml
+[foundry]
+endpoint = "${FOUNDRY_ENDPOINT}"
+api_key = "${FOUNDRY_API_KEY}"
+```
+
+If no key is set, the runtimes use `DefaultAzureCredential` as before. Key authentication requires HTTPS (except for loopback IPs in local tests) and local authentication enabled on the Foundry resource. Don't commit resource keys to binding files; prefer managed identity for production.
+
+The .NET control plane rejects `[foundry].api_key` and references to `FOUNDRY_API_KEY` in uploaded org bindings. Configure both environment variables on the server instead, and set each Foundry org's endpoint to match the server endpoint.
+
 - **Multi-protocol and multi-harness support.** Binds `/openai/v1/responses` (`GetResponsesClient().AsAIAgent(...)`), `/openai/v1/chat/completions` (`ChatClientAgent`), Amazon Bedrock Converse (`provider = "bedrock"`), OpenRouter (`provider = "openrouter"`), Google Vertex AI Gemini (`provider = "vertex"`), and the GitHub Copilot SDK (`provider = "copilot_sdk"` via `Microsoft.Agents.AI.GitHub.Copilot`) per model tier in `bindings/aorg.<env>.toml`. Switching tiers or harnesses requires no `.aorg` edits. See [Amazon Bedrock](/bedrock), [OpenRouter](/openrouter), and [Google Vertex AI](/vertex).
 - **Hard harness ceilings and capability jailing.** Wraps Foundry, Bedrock, OpenRouter, and Vertex AI clients in `OrgHarnessEnforcingChatClient` (enforcing `max_turns` and `max_tokens`) and jails Copilot SDK sessions via `AvailableTools`, fail-closed `OnPermissionRequest`, and `OnPreToolUse` `max_turns` checks.
 - **System-1 judges.** `FoundryJudgeDriver` supports single-pass `Microsoft-Decision-1.1` (`mode = "native_decisions"`) and single-digit calibrated `logprobs` (`mode = "calibrated_logprobs"`). `BedrockJudgeDriver` (`provider = "bedrock"`, `mode = "constrained_token"`) reads one digit from Converse. `OpenRouterJudgeDriver` (`provider = "openrouter"`) uses calibrated `top_logprobs` with automatic single-digit fallback for routed models that omit logprobs. `VertexJudgeDriver` (`provider = "vertex"`, `mode = "constrained_token"`) reads one digit from Gemini with thinking turned off.

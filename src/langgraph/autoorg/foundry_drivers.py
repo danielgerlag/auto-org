@@ -7,21 +7,59 @@ The LangGraph agent loop lives in `agent_runner` and calls this driver as a peer
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from ipaddress import ip_address
 import math
+import os
 import time
 from typing import Any, Callable
+from urllib.parse import urlsplit
 from azure.identity import DefaultAzureCredential, get_bearer_token_provider
 from openai import OpenAI
 
 
+def _configured(value: Any) -> str | None:
+    return value.strip() if isinstance(value, str) and value.strip() and "${" not in value else None
 
-def create_foundry_openai_client(endpoint: str) -> OpenAI:
-    token_provider = get_bearer_token_provider(
-        DefaultAzureCredential(), "https://cognitiveservices.azure.com/.default"
-    )
+
+def _key_endpoint(endpoint: str | None) -> tuple[str, str, int, str]:
+    try:
+        url = urlsplit(endpoint or "")
+        host = url.hostname
+        if host and not any(c in (endpoint or "") for c in "?#\\") and url.username is None:
+            if url.scheme == "https" or (url.scheme == "http" and ip_address(host).is_loopback):
+                port = url.port
+                return url.scheme, host, port if port is not None else (443 if url.scheme == "https" else 80), url.path.rstrip("/")
+    except ValueError:
+        pass
+    raise ValueError("Foundry API keys require an HTTPS endpoint without credentials, query, or fragment (HTTP is allowed on loopback IPs only).")
+
+
+def resolve_foundry_connection(bindings: dict[str, Any]) -> tuple[str, str | None]:
+    foundry = bindings.get("foundry") or {}
+    endpoint = _configured(foundry.get("endpoint"))
+    binding_key = _configured(foundry.get("api_key"))
+    if binding_key:
+        _key_endpoint(endpoint)
+        return endpoint or "", binding_key
+
+    host_endpoint = _configured(os.environ.get("FOUNDRY_ENDPOINT"))
+    key = _configured(os.environ.get("FOUNDRY_API_KEY"))
+    if key and (endpoint or host_endpoint):
+        if _key_endpoint(host_endpoint) != _key_endpoint(endpoint or host_endpoint):
+            raise ValueError("FOUNDRY_API_KEY can only be used with the configured FOUNDRY_ENDPOINT.")
+    return host_endpoint or endpoint or "", key if host_endpoint else None
+
+
+def create_foundry_token_provider() -> Callable[[], str]:
+    return get_bearer_token_provider(DefaultAzureCredential(), "https://cognitiveservices.azure.com/.default")
+
+
+def create_foundry_openai_client(endpoint: str, api_key: str | None = None) -> OpenAI:
+    if api_key:
+        _key_endpoint(endpoint)
     return OpenAI(
         base_url=f"{endpoint.rstrip('/')}/openai/v1/",
-        api_key=token_provider,
+        api_key=api_key or create_foundry_token_provider(),
     )
 
 
@@ -33,17 +71,17 @@ class FoundryJudgeDriver:
         client: OpenAI,
         decision_tiers: dict[str, dict[str, Any]],
         foundry_endpoint: str | None = None,
+        api_key: str | None = None,
     ):
         self._client = client
         self._tiers = decision_tiers
         self._endpoint = (foundry_endpoint or "").rstrip("/")
+        self._api_key = api_key
         self._token_provider: Callable[[], str] | None = None
 
     def _get_bearer_token(self) -> str:
         if self._token_provider is None:
-            self._token_provider = get_bearer_token_provider(
-                DefaultAzureCredential(), "https://cognitiveservices.azure.com/.default"
-            )
+            self._token_provider = create_foundry_token_provider()
         return self._token_provider()
 
     def _evaluate_native_decisions(
@@ -55,15 +93,21 @@ class FoundryJudgeDriver:
     ) -> tuple[dict[str, Any], str, int]:
         import httpx
 
-        endpoint = (tier_cfg.get("endpoint") or self._endpoint or "").rstrip("/")
+        endpoint = self._endpoint
         if not endpoint and hasattr(self._client, "base_url"):
             base = str(self._client.base_url).rstrip("/")
             if base.endswith("/openai/v1"):
                 endpoint = base[: -len("/openai/v1")]
             else:
                 endpoint = base
+        override = tier_cfg.get("endpoint")
+        if self._api_key and override and _key_endpoint(override) != _key_endpoint(endpoint):
+            raise ValueError("A Foundry decision tier cannot override the endpoint associated with its API key.")
+        endpoint = (override or endpoint).rstrip("/")
         if not endpoint:
             raise ValueError("Missing Foundry endpoint for native_decisions judge tier.")
+        if self._api_key:
+            _key_endpoint(endpoint)
 
         questions_payload: dict[str, Any] = {}
         for q in judge_ir["questions"]:
@@ -87,13 +131,14 @@ class FoundryJudgeDriver:
                 raise ValueError(f"Unsupported question kind {qkind}")
 
         url = f"{endpoint}/providers/microsoft/v1/systemone"
-        token = self._get_bearer_token()
+        auth = (
+            {"api-key": self._api_key}
+            if self._api_key
+            else {"Authorization": f"Bearer {self._get_bearer_token()}"}
+        )
         resp = httpx.post(
             url,
-            headers={
-                "Authorization": f"Bearer {token}",
-                "Content-Type": "application/json",
-            },
+            headers=auth,
             json={
                 "model": tier_cfg["deployment"],
                 "state": evidence_text,

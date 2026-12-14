@@ -282,7 +282,7 @@ def test_openrouter_embeddings_not_hijacked_by_ambient_foundry_env(tmp_path: Pat
 
     fake_foundry = _FakeOpenAIClient(lambda _kw: None)
     fake_or = _FakeOpenAIClient(lambda _kw: None)
-    monkeypatch.setattr("autoorg.engine.create_foundry_openai_client", lambda _ep: fake_foundry)
+    monkeypatch.setattr("autoorg.engine.create_foundry_openai_client", lambda _ep, _key: fake_foundry)
     monkeypatch.setattr("autoorg.engine.create_openrouter_openai_client", lambda _s: fake_or)
 
     eng = AutoOrgLangGraphEngine(_load_desk_bundle(), bpath)
