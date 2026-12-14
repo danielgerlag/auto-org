@@ -81,6 +81,11 @@ public static partial class OrgModelChecker
                 maxCost, maxTokens, maxSteps, Warnings: extraWarnings, LoopStartIndex: loopStart, Reductions: reductions.Applied);
         }
 
+        // Invariants are checked when a state is first reached (like TLC), so a violation at depth d is reported before any
+        // failing transition out of a depth-d state: the counterexample stays a shortest one.
+        if (CheckAssertions(initial, verify.Invariants) is { } violatedInitially)
+            return Report(false, violatedInitially, "SafetyInvariant", []);
+
         while (queue.Count > 0 && graph.Count < maxStates)
         {
             var (curr, ci) = queue.Dequeue();
@@ -88,9 +93,6 @@ public static partial class OrgModelChecker
             if (curr.CorrelationTokens > maxTokens) maxTokens = curr.CorrelationTokens;
             if (curr.AgentStepCount > maxSteps) maxSteps = curr.AgentStepCount;
 
-            var violated = CheckAssertions(curr, verify.Invariants);
-            if (violated is not null)
-                return Report(false, violated, "SafetyInvariant", ReplayPath(ctx, reductions, graph, initial, graph.PathTo(ci)));
             ctx.Cov?.ObserveState(curr);
             if (graph.KeepEdges)
             {
@@ -117,6 +119,8 @@ public static partial class OrgModelChecker
                 if (!graph.Index.TryGetValue(fp, out var ni))
                 {
                     ni = graph.Add(fp, ci, s.FairClass, classWords);
+                    if (CheckAssertions(s.Next, verify.Invariants) is { } violated)
+                        return Report(false, violated, "SafetyInvariant", ReplayPath(ctx, reductions, graph, initial, graph.PathTo(ni)));
                     queue.Enqueue((s.Next, ni));
                 }
                 if (graph.KeepEdges)
