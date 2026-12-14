@@ -1,7 +1,10 @@
-FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
+# The SDK stage runs on the build host and cross-publishes for the target
+# architecture, so a multi-arch build (linux/amd64,linux/arm64) needs no emulation.
+FROM --platform=$BUILDPLATFORM mcr.microsoft.com/dotnet/sdk:10.0 AS build
+ARG TARGETARCH
 WORKDIR /src
 COPY src/ src/
-RUN dotnet publish src/maf/AutoOrg.Server/AutoOrg.Server.csproj -c Release -o /app/publish --nologo
+RUN dotnet publish src/maf/AutoOrg.Server/AutoOrg.Server.csproj -c Release -a $TARGETARCH --self-contained false -o /app/publish --nologo
 
 FROM mcr.microsoft.com/dotnet/aspnet:10.0-noble-chiseled AS runtime
 WORKDIR /app
