@@ -21,6 +21,11 @@ public enum FuzzFeature
     SetState = 1 << 11,
     TwoKeys = 1 << 12,
     Escalate = 1 << 13,
+    Reentrant = 1 << 14,
+    ToolCall = 1 << 15,
+    RepeatingTick = 1 << 16,
+    CancelTick = 1 << 17,
+    GlobalInvariant = 1 << 18,
 }
 
 public sealed record FuzzSpec(int Seed, string Source, FuzzFeature Features);
@@ -40,6 +45,8 @@ public static class SpecFuzzer
         public bool Keyed { get; } = keyed;
         public bool HasG { get; set; }
         public bool HasTags { get; set; }
+        public bool Reentrant { get; set; }
+        public bool CallsTool { get; set; }
         // msg type -> senders that emit it to this actor
         public SortedDictionary<string, SortedSet<string>> Inbound { get; } = new(StringComparer.Ordinal);
         public HashSet<string> Unhandled { get; } = [];
@@ -47,9 +54,11 @@ public static class SpecFuzzer
         public StringBuilder Body { get; } = new();
     }
 
-    private sealed class Ctx(Random rng, List<Msg> msgs, List<Actor> actors)
+    private sealed class Ctx(Random rng, Random ext, List<Msg> msgs, List<Actor> actors)
     {
         public Random Rng { get; } = rng;
+        /// <summary>Draws for features added after the first generator version, so older seeds keep their specs.</summary>
+        public Random Ext { get; } = ext;
         public List<Msg> Msgs { get; } = msgs;
         public List<Actor> Actors { get; } = actors;
         public FuzzFeature Features { get; set; }
@@ -57,6 +66,7 @@ public static class SpecFuzzer
         public string? AgentName { get; set; }
         public Msg? AgentReceives { get; set; }
         public bool Chance(double p) => Rng.NextDouble() < p;
+        public bool ExtChance(double p) => Ext.NextDouble() < p;
         public T Pick<T>(IReadOnlyList<T> items) => items[Rng.Next(items.Count)];
     }
 
@@ -70,13 +80,17 @@ public static class SpecFuzzer
         var actors = Enumerable.Range(0, actorCount)
             .Select(i => new Actor($"A{i}", !(i > 0 && rng.NextDouble() < 0.12)))
             .ToList();
-        var ctx = new Ctx(rng, msgs, actors);
+        var ctx = new Ctx(rng, new Random(unchecked(seed * 31 + 17)), msgs, actors);
         foreach (var a in actors)
         {
             a.HasG = ctx.Chance(0.5);
             a.HasTags = ctx.Chance(0.4);
             if (!a.Keyed) ctx.Features |= FuzzFeature.Singleton;
             if (a.HasTags) ctx.Features |= FuzzFeature.SetState;
+            a.Reentrant = a.Keyed && ctx.ExtChance(0.2);
+            a.CallsTool = a.Reentrant || ctx.ExtChance(0.15);
+            if (a.Reentrant) ctx.Features |= FuzzFeature.Reentrant;
+            if (a.CallsTool) ctx.Features |= FuzzFeature.ToolCall;
         }
 
         bool agent = ctx.Chance(0.35);
@@ -140,6 +154,9 @@ public static class SpecFuzzer
             sb.AppendLine("    directive: \"fuzz\"");
             sb.AppendLine("  }");
         }
+        bool tool = actors.Any(a => a.CallsTool);
+        if (tool)
+            sb.AppendLine("  tool T { effect: read_only op probe(n: Int) -> Int }");
         foreach (var a in actors)
             sb.Append(a.Body);
 
@@ -153,6 +170,7 @@ public static class SpecFuzzer
             $"MaxAgentSteps: {{{rng.Next(1, 4)}}}",
             $"MaxWorldInputsPerKey: {{{rng.Next(1, 3)}}}",
         };
+        if (tool) bounds.Add("probe: {0, 1}");
         sb.AppendLine($"    bounds {{ {string.Join(" ", bounds)} }}");
         foreach (var w in worldEmits) sb.AppendLine($"    {w}");
 
@@ -161,6 +179,16 @@ public static class SpecFuzzer
         {
             var a = ctx.Pick(actors);
             sb.AppendLine($"    invariant Inv{i}: always forall x in {a.Name}: {InvariantPredicate(ctx, a)}");
+        }
+        if (ctx.ExtChance(0.25))
+        {
+            var a = ctx.Actors[ctx.Ext.Next(ctx.Actors.Count)];
+            sb.AppendLine($"    invariant Few: always forall x in {a.Name}: x.c <= 1");
+        }
+        if (ctx.AgentName is not null && ctx.ExtChance(0.3))
+        {
+            ctx.Features |= FuzzFeature.GlobalInvariant;
+            sb.AppendLine("    invariant Cost: always correlation_cost <= 0.25");
         }
         if (ctx.Chance(0.35))
         {
@@ -184,7 +212,7 @@ public static class SpecFuzzer
     {
         var a = ctx.Actors[index];
         var b = a.Body;
-        b.AppendLine($"  actor {a.Name}{(a.Keyed ? " keyed_by(id: Id)" : "")} {{");
+        b.AppendLine($"  {(a.Reentrant ? "reentrant " : "")}actor {a.Name}{(a.Keyed ? " keyed_by(id: Id)" : "")} {{");
         var state = new List<string> { "c: Int = 0", "f: Bool = false" };
         if (a.HasG) state.Add("g: Bool = false");
         if (a.HasTags) state.Add("tags: Set<Str> = {}");
@@ -209,6 +237,12 @@ public static class SpecFuzzer
                 stmts.Add($"stash_until {Cond(ctx, a, null)}");
             }
             if (ctx.Chance(0.4)) stmts.Add($"require {Cond(ctx, a, msg)}");
+            if (a.CallsTool && ctx.ExtChance(0.7))
+            {
+                // A pre-commit effect: a reentrant actor may interleave other turns while it waits on it.
+                stmts.Add("let r = call T.probe(c)");
+                stmts.Add(ctx.ExtChance(0.5) ? "if r > 0 { c = c + 1 } else { f = true }" : "c = c + r");
+            }
             stmts.AddRange(Block(ctx, index, msg, depth: 0));
             if (approval && !approvalRequested && ctx.Chance(0.7))
             {
@@ -220,7 +254,14 @@ public static class SpecFuzzer
             {
                 tickScheduled = true;
                 ctx.Features |= tick == "timer" ? FuzzFeature.Timer : FuzzFeature.Reminder;
-                stmts.Add($"schedule_{tick} t after 10s");
+                bool repeating = ctx.ExtChance(0.3);
+                if (repeating) ctx.Features |= FuzzFeature.RepeatingTick;
+                stmts.Add($"schedule_{tick} t after 10s{(repeating ? " every 10s" : "")}");
+            }
+            else if (tickScheduled && ctx.ExtChance(0.4))
+            {
+                ctx.Features |= FuzzFeature.CancelTick;
+                stmts.Add($"cancel_{tick} t");
             }
             foreach (var s in stmts) b.AppendLine($"      {s}");
             b.AppendLine("    }");

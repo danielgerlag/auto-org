@@ -95,6 +95,7 @@ public static class EngineDifferentialHarness
             return new(fuzz.Seed, FuzzOutcome.Skipped, fuzz.Features, "BFS state limit", BfsStates: bfsReport.ExploredStates);
         var bfs = EngineVerdict.FromBfs(bfsReport);
         var problems = new List<string>();
+        var notes = new List<string>();
 
         var unreducedSource = fuzz.Source.Replace("    bounds { ", "    bounds { " + NoReductions, StringComparison.Ordinal);
         var unreducedSpec = AorgParser.Parse(unreducedSource);
@@ -132,11 +133,17 @@ public static class EngineDifferentialHarness
             else
             {
                 var accepted = AcceptedReplayDifferences.FirstOrDefault(d => result.Divergences.Any(x => x.Contains(d.Pattern, StringComparison.Ordinal)));
-                // "Inside each cascade the runtime picks its own delivery order": the runtime ran trace steps out of order.
-                var steps = result.Log.Where(e => e.TraceStep is not null).Select(e => e.TraceStep!.Value).ToList();
-                if (accepted.Reason is null && steps.Zip(steps.Skip(1)).Any(p => p.Second < p.First))
+                // "Inside each cascade the runtime picks its own delivery order": the runtime delivered messages of one
+                // cascade out of trace order. World inputs and ticks are submitted in trace order, so they never count.
+                var steps = result.Log.Where(e => e.TraceStep is not null).ToList();
+                if (accepted.Reason is null && steps.Zip(steps.Skip(1)).Any(p => p.Second.TraceStep < p.First.TraceStep
+                        && p.First.Kind is not ("world" or "tick") && p.Second.Kind is not ("world" or "tick")))
                     accepted.Reason = "runtime-delivery-order";
-                if (accepted.Reason is not null) replay = $"{result.Verdict}({accepted.Reason})";
+                if (accepted.Reason is not null)
+                {
+                    replay = $"{result.Verdict}({accepted.Reason})";
+                    notes.Add($"accepted replay difference ({accepted.Reason}):\n{result.Describe()}");
+                }
                 else
                 {
                     replay = result.Verdict.ToString();
@@ -146,7 +153,7 @@ public static class EngineDifferentialHarness
         }
 
         return new(fuzz.Seed, problems.Count == 0 ? FuzzOutcome.Agree : FuzzOutcome.Disagree, fuzz.Features,
-            string.Join("\n", problems), bfs, unreduced, tlc, replay, bfsReport.ExploredStates);
+            string.Join("\n", problems.Concat(notes)), bfs, unreduced, tlc, replay, bfsReport.ExploredStates);
     }
 
     public static bool SameVerdict(EngineVerdict a, EngineVerdict b, bool compareDepth) =>
