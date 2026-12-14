@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import subprocess
 import threading
@@ -18,6 +19,20 @@ def _expand_tokens(s: str, base_dir: Path | None) -> str:
     if base_dir is None:
         return s
     return s.replace("${BINDINGS_DIR}", str(base_dir))
+
+
+_PLACEHOLDER_RE = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
+_NUMERIC_RE = re.compile(r"-?\d+(\.\d+)?")
+
+
+def _substitute_template_token(template: str, values: dict[str, str]) -> str:
+    """Fills `{name}` placeholders in one pass, so substituted values are never re-scanned for
+    placeholders. Rejects a substitution that turns a non-option template token into an
+    option-looking argument (e.g. `{path}` -> `--output=/etc/x`); negative numbers stay allowed."""
+    out = _PLACEHOLDER_RE.sub(lambda m: values.get(m.group(1), m.group(0)), template)
+    if out.startswith("-") and not template.startswith("-") and not _NUMERIC_RE.fullmatch(out):
+        raise ValueError(f"CLI argument {out!r} from template {template!r} would be parsed as an option.")
+    return out
 
 
 def _resolve_cwd(cwd: str | None, base_dir: Path | None) -> str:
@@ -212,13 +227,12 @@ class CliToolDriver:
         if not cmd:
             raise ValueError(f"CLI tool '{self.tool_name}' requires 'command' in bindings.")
 
+        values = {k: "" if v is None else str(v) for k, v in args.items()}
+        values["correlation_id"] = str(ctx.get("correlation_id", ""))
+        values["caller"] = str(ctx.get("caller_principal", ""))
+
         def sub(tok: str) -> str:
-            out = _expand_tokens(tok, self.base_dir)
-            out = out.replace("{correlation_id}", str(ctx.get("correlation_id", "")))
-            out = out.replace("{caller}", str(ctx.get("caller_principal", "")))
-            for k, v in args.items():
-                out = out.replace("{" + k + "}", "" if v is None else str(v))
-            return out
+            return _substitute_template_token(_expand_tokens(tok, self.base_dir), values)
 
         argv = [_expand_tokens(str(cmd), self.base_dir)] + [sub(str(a)) for a in (self.cfg.get("args") or [])]
         if op_name in self._subcommands:

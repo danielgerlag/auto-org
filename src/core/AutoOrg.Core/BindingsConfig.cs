@@ -88,7 +88,8 @@ public sealed record ServerBindingEntry(
     string? JwtIssuer = null,
     string? JwtAudience = null,
     bool IngressRequireTimestamp = false,
-    int IngressMaxSkewSeconds = 300);
+    int IngressMaxSkewSeconds = 300,
+    string? AdminRole = null);
 public sealed record SkillBindingEntry(string SourcePath);
 
 public sealed record OrgBindingsConfig(
@@ -297,7 +298,8 @@ public static class OrgBindingsLoader
                     JwtIssuer: currentProps.GetValueOrDefault("jwt_issuer"),
                     JwtAudience: currentProps.GetValueOrDefault("jwt_audience"),
                     IngressRequireTimestamp: reqTs,
-                    IngressMaxSkewSeconds: maxSkew);
+                    IngressMaxSkewSeconds: maxSkew,
+                    AdminRole: currentProps.GetValueOrDefault("admin_role"));
             }
             else if (section.StartsWith("skills.", StringComparison.Ordinal))
             {

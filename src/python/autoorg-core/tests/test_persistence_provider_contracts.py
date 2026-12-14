@@ -242,3 +242,68 @@ def test_azure_table_memory_retry_gap_and_kv_query(azure, monkeypatch):
         assert store.peek_staged() == []
     finally:
         TableServiceClient.from_connection_string(azure).delete_table(table_name)
+
+
+def test_postgres_owner_fenced_ack_keeps_the_new_holders_claim(postgres):
+    store = PostgresActorStateStore(postgres)
+    actor = "PersistenceContract_" + uuid.uuid4().hex
+    batch = batch_for(actor, "key", "fenced")
+    store.commit(actor, "key", ActorInstanceState({"count": 1}), batch)
+    assert store.try_claim_batch(actor, "key", batch["batch_id"], "new-holder", 60)
+    store.acknowledge(actor, "key", batch["batch_id"], owner="old-holder")
+    assert store.load_one(actor, "key").pending_batches == []
+    assert not store.try_claim_batch(actor, "key", batch["batch_id"], "third", 60)
+    store.acknowledge(actor, "key", batch["batch_id"], owner="new-holder")
+    assert store.try_claim_batch(actor, "key", batch["batch_id"], "third", 60)
+    store.acknowledge(actor, "key", batch["batch_id"])
+
+
+def test_azure_table_batch_claims_lock_ids_and_lease_fenced_commit(azure):
+    import time
+    from azure.data.tables import TableServiceClient
+    from autoorg_core.actor_store import ActorLeaseLostError
+    table_name = "ActorClaims" + uuid.uuid4().hex
+    one, two = AzureTableActorStateStore(azure, table_name), AzureTableActorStateStore(azure, table_name)
+    try:
+        batch = batch_for(input_id="claimed")
+        one.commit("Worker", "key", ActorInstanceState({"count": 1}), batch)
+        bid = batch["batch_id"]
+        assert one.try_claim_batch("Worker", "key", bid, "a", 60)
+        assert not two.try_claim_batch("Worker", "key", bid, "b", 60)
+        assert two.try_claim_batch("Worker", "key", bid, "a", 60)
+        assert two.load_stale_pending_outboxes(0) == []
+        two.release_batch_claim("Worker", "key", bid, "b")
+        assert not two.try_claim_batch("Worker", "key", bid, "b", 60)
+        one.release_batch_claim("Worker", "key", bid, "a")
+        assert two.try_claim_batch("Worker", "key", bid, "b", 1)
+        time.sleep(1.1)
+        assert [e.key for e in one.load_stale_pending_outboxes(0)] == ["key"]
+        assert one.try_claim_batch("Worker", "key", bid, "a", 60)
+        two.acknowledge("Worker", "key", bid, owner="b")
+        assert not two.try_claim_batch("Worker", "key", bid, "b", 60)
+        assert one.load_one("Worker", "key").pending_batches == []
+
+        tricky = ["\x1flock\x1fk", "k~actor-lock", "k~outbox-claim~b"]
+        with one.acquire_distributed_lock("Worker", "k"):
+            one.try_claim_batch("Worker", "k", "b", "owner", 60)
+            for key in tricky:
+                one.commit("Worker", key, ActorInstanceState({"key": key}), None)
+            assert sorted(e.key for e in one.load_all() if e.key != "key") == sorted(tricky)
+
+        one.lock_ttl_sec = 0.6
+        stale = one.acquire_distributed_lock("Worker", "k")
+        stale.__enter__()
+        try:
+            one.commit("Worker", "k", ActorInstanceState({"count": 1}), None)
+            stale._stop.set()  # the holder stalls and its lease lapses
+            stale._heartbeat.join()
+            time.sleep(0.7)
+            with two.acquire_distributed_lock("Worker", "k"):
+                two.commit("Worker", "k", ActorInstanceState({"count": 2}), None)
+                with pytest.raises(ActorLeaseLostError):
+                    one.commit("Worker", "k", ActorInstanceState({"count": 99}), None)
+        finally:
+            stale.__exit__(None, None, None)
+        assert one.load_one("Worker", "k").state.fields == {"count": 2}
+    finally:
+        TableServiceClient.from_connection_string(azure).delete_table(table_name)

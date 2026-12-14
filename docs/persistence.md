@@ -135,7 +135,7 @@ await engine.RecoverStaleDistributedOutboxesAsync(TimeSpan.FromSeconds(3), stopp
 engine.recover_stale_distributed_outboxes(min_age_seconds=3.0)
 ```
 
-Scans are discovery, not exclusive delivery leases. A live dispatcher and a reaper can both attempt a batch; their acknowledgements converge, but downstream idempotency still matters.
+Scans are discovery; delivery is leased per batch. Before flushing, a deliverer claims the batch with an owner and expiry, renews the claim while delivery runs, and drops it on acknowledgement, and the reaper skips batches under a live claim. `postgres` stores claims in `autoorg_outbox_claims`. `cosmos` and `azure_table` store a claim item/entity beside the actor record (same partition) and only create or replace it with an ETag condition, so two pods racing for a batch cannot both win; expiry uses each pod's clock, so keep pod clocks synchronized well within the 30-second lease. `in_memory` and `json_dir` lease within one process. Downstream idempotency still matters when a lease expires mid-delivery.
 
 ### Backend guarantees and limits
 
@@ -145,10 +145,10 @@ Scans are discovery, not exclusive delivery leases. A live dispatcher and a reap
 | `json_dir` | Yes, on retained storage | Single writer process | Startup pending batches |
 | `sqlite` (Python only) | Yes, on retained storage | Single writer deployment | Startup pending batches |
 | `postgres` | Yes | Distributed advisory actor locks | Startup and per-batch stale recovery |
-| `azure_table` | Yes | Single writer deployment | Startup pending batches |
-| `cosmos` | Yes | Single writer deployment | Startup pending batches |
+| `azure_table` | Yes | .NET: single writer deployment. Python: renewable ETag lease lock per actor key | Startup pending batches |
+| `cosmos` | Yes | .NET: single writer deployment. Python: renewable `_etag` lease lock per actor key | Startup pending batches |
 
-Table/Cosmos conditional record mutations protect batch append/acknowledgement races; they do **not** make concurrent actor execution across pods safe. Check the concrete store's capabilities rather than inferring coordination from shared storage.
+Table/Cosmos conditional record mutations protect batch append/acknowledgement races; on their own they do **not** make concurrent actor execution across pods safe. The Python Table/Cosmos stores add a lease lock document per actor key (30 s lease, renewed while the turn runs) so replicas serialize turns; .NET deployments still need a single writer. Python warns when a plugin actor store has no distributed lock. Check the concrete store's capabilities rather than inferring coordination from shared storage.
 
 Pending batches remain inside the actor document. Azure Table property/entity limits, Cosmos item limits, and local/database capacity therefore bound backlog. Oversize writes fail rather than truncating pending work or splitting an atomic commit across objects. Mounted-volume and database durability still depend on the chosen filesystem/service configuration.
 
@@ -157,6 +157,8 @@ Pending batches remain inside the actor document. Azure Table property/entity li
 Actor reminders (`schedule_reminder` / `cancel_reminder` / `on reminder`) automatically follow the `[actors]` backend via `ReminderStoreFactory` (`.NET`) and `resolve_reminder_store` (`Python`) — zero extra infrastructure or separate reminder daemon required. Ephemeral timers (`schedule_timer`) stay in-process inside a single min-heap `ActorTimerScheduler` (`TimeProvider` in `.NET`, `heapq` + `Condition` in `Python`).
 
 `ReminderScheduler` avoids busy-polling: it calls `PeekNextDueAsync()` to sleep until the exact next due timestamp, and wakes immediately when `StartWakeupListenerAsync()` delivers a push wakeup (or after `SafetyReconcileInterval` for stores without server-side push). Multi-org `aorg-server --mode api` isolates each tenant's reminders via `NamespacedReminderStore` (`{orgId}::` prefix).
+
+In Python, `claim_due()` leases a due reminder (default 60 s) instead of consuming it; `complete(tick)` deletes a one-shot reminder or advances a repeating one only after the dispatch succeeded. A failed dispatch is logged and redelivered with the same `tick_seq` once the lease expires, so the actor still deduplicates it.
 
 | Reminder backend | Claim concurrency | Wakeup mechanism | Optional `[actors]` config keys |
 | :--- | :--- | :--- | :--- |

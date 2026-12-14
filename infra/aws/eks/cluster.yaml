@@ -7,7 +7,12 @@ Parameters:
   NodeInstanceType:
     Type: String
     Default: t3.medium
-    Description: Instance type of the managed node group.
+    Description: Instance type of the managed node group. Must match NodeArchitecture (Graviton types such as t4g.medium need arm64).
+  NodeArchitecture:
+    Type: String
+    Default: x86_64
+    AllowedValues: [x86_64, arm64]
+    Description: CPU architecture of NodeInstanceType. arm64 selects the AL2023 ARM AMI for Graviton instance types.
   NodeCount:
     Type: Number
     Default: 2
@@ -25,6 +30,7 @@ Parameters:
 
 Conditions:
   HasVersion: !Not [!Equals [!Ref KubernetesVersion, '']]
+  IsArm64: !Equals [!Ref NodeArchitecture, arm64]
 
 Resources:
   Vpc:
@@ -135,7 +141,7 @@ Resources:
       ClusterName: !Ref Cluster
       NodeRole: !GetAtt NodeRole.Arn
       Subnets: [!Ref SubnetA, !Ref SubnetB]
-      AmiType: AL2023_x86_64_STANDARD
+      AmiType: !If [IsArm64, AL2023_ARM_64_STANDARD, AL2023_x86_64_STANDARD]
       InstanceTypes: [!Ref NodeInstanceType]
       ScalingConfig:
         MinSize: !Ref NodeCount

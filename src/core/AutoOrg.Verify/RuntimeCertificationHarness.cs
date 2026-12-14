@@ -870,9 +870,9 @@ public static class RuntimeCertificationHarness
         const string rawBody = "{\"req_id\":\"R1\"}";
 
         static string LP(params string[] fs) => string.Join(";", fs.Select(f => $"{Encoding.UTF8.GetByteCount(f)}:{f}"));
-        static string SignIngress(string sec, string method, string path, string sender, string idem, string ts, string body)
+        static string SignIngress(string sec, string method, string path, string sender, string corr, string idem, string ts, string body)
         {
-            var pfx = Encoding.UTF8.GetBytes(LP(method, path, sender, idem, ts) + "\n");
+            var pfx = Encoding.UTF8.GetBytes(LP(method, path, sender, corr, idem, ts) + "\n");
             var b = Encoding.UTF8.GetBytes(body);
             var buf = new byte[pfx.Length + b.Length];
             pfx.CopyTo(buf, 0);
@@ -887,7 +887,7 @@ public static class RuntimeCertificationHarness
             return Convert.ToHexString(h.ComputeHash(Encoding.UTF8.GetBytes(can))).ToLowerInvariant();
         }
 
-        var validIngressSig = SignIngress(secret, "POST", "/ingress/GateActor/WorkItem", "Client", "idem-1", nowUnix.ToString(), rawBody);
+        var validIngressSig = SignIngress(secret, "POST", "/ingress/GateActor/WorkItem", "Client", "corr-1", "idem-1", nowUnix.ToString(), rawBody);
         var r1 = await adapter.InvokeAsync("verify_crypto", new JsonObject
         {
             ["mode"] = "ingress",
@@ -895,6 +895,7 @@ public static class RuntimeCertificationHarness
             ["method"] = "POST",
             ["path"] = "/ingress/GateActor/WorkItem",
             ["sender"] = "Client",
+            ["correlationId"] = "corr-1",
             ["idempotencyKey"] = "idem-1",
             ["timestamp"] = nowUnix.ToString(),
             ["rawBody"] = rawBody,
@@ -904,7 +905,7 @@ public static class RuntimeCertificationHarness
 
         // Fresh valid HMAC over expired timestamp (now - 900s): can ONLY be rejected by the 300s replay window!
         var expiredTs = (nowUnix - 900).ToString();
-        var expiredIngressSig = SignIngress(secret, "POST", "/ingress/GateActor/WorkItem", "Client", "idem-1", expiredTs, rawBody);
+        var expiredIngressSig = SignIngress(secret, "POST", "/ingress/GateActor/WorkItem", "Client", "corr-1", "idem-1", expiredTs, rawBody);
         var r2 = await adapter.InvokeAsync("verify_crypto", new JsonObject
         {
             ["mode"] = "ingress",
@@ -912,12 +913,30 @@ public static class RuntimeCertificationHarness
             ["method"] = "POST",
             ["path"] = "/ingress/GateActor/WorkItem",
             ["sender"] = "Client",
+            ["correlationId"] = "corr-1",
             ["idempotencyKey"] = "idem-1",
             ["timestamp"] = expiredTs,
             ["rawBody"] = rawBody,
             ["signature"] = expiredIngressSig
         }, ct);
         checks.Add(new("7.2", "Rejects valid-HMAC expired ingress timestamp (>300s replay window)", r2.Ok && !(r2.Result?["valid"]?.GetValue<bool>() ?? true), $"{r2.Result}"));
+
+        // Valid HMAC over an empty timestamp: can ONLY be rejected because the timestamp is mandatory.
+        var noTsIngressSig = SignIngress(secret, "POST", "/ingress/GateActor/WorkItem", "Client", "corr-1", "idem-1", "", rawBody);
+        var r2b = await adapter.InvokeAsync("verify_crypto", new JsonObject
+        {
+            ["mode"] = "ingress",
+            ["secret"] = secret,
+            ["method"] = "POST",
+            ["path"] = "/ingress/GateActor/WorkItem",
+            ["sender"] = "Client",
+            ["correlationId"] = "corr-1",
+            ["idempotencyKey"] = "idem-1",
+            ["timestamp"] = "",
+            ["rawBody"] = rawBody,
+            ["signature"] = noTsIngressSig
+        }, ct);
+        checks.Add(new("7.2b", "Rejects valid-HMAC ingress signature without a timestamp", r2b.Ok && !(r2b.Result?["valid"]?.GetValue<bool>() ?? true), $"{r2b.Result}"));
 
         var apprSig = SignApproval(secret, "TckCertOrg", "R1", "GateActor", "RiskLead", "R1", "lead@example.com", true);
         var r3 = await adapter.InvokeAsync("verify_crypto", new JsonObject

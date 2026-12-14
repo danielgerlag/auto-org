@@ -3,7 +3,7 @@
   "orgName": "GitHubSoftwareFactory",
   "orgVersion": "0.1.0",
   "contractSha256": "c7295a6825a320b6b8cecc84462d11df10105bd27dc64619e342f4da002fd4b1",
-  "lawSha256": "4355c66476101356d27ec018d726b92a97f087fc7bc82c10682f14e38529e68d",
+  "lawSha256": "1cce97607d6481e3a58edc32ec30b460658e149ba724e539a1c12b759a7b131f",
   "attestation": {
     "tier": "dev_bfs",
     "passed": true,
@@ -12,7 +12,7 @@
     "propertiesProved": [
       "NeverOpenPrWithoutVerifiedTestsAndReview"
     ],
-    "verifierVersion": "aorg/1.0.0"
+    "verifierVersion": "aorg/0.1.0-preview.5"
   },
   "ir": {
     "name": "GitHubSoftwareFactory",

@@ -3,7 +3,7 @@
   "orgName": "GitKnowledgeDesk",
   "orgVersion": "1.0.0",
   "contractSha256": "3cae62f56c0159fda0a8eec1220e76c17d04bb96abcd2ccf2e76a6b7cf318e27",
-  "lawSha256": "78f9bd4eef4b7a42898b7bacb22481bc338a07d84663a6ba0c061f36848756d9",
+  "lawSha256": "0a2dfbf110a369c33e1f274b187aab49724fb3eff84d2ec0e5836ca9cfcc404e",
   "attestation": {
     "tier": "dev_bfs",
     "passed": true,
@@ -12,7 +12,7 @@
     "propertiesProved": [
       "NonNegativePublished"
     ],
-    "verifierVersion": "aorg/1.0.0"
+    "verifierVersion": "aorg/0.1.0-preview.5"
   },
   "ir": {
     "name": "GitKnowledgeDesk",

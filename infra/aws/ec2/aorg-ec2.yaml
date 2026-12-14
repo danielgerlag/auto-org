@@ -106,7 +106,7 @@ Parameters:
     Type: String
     Default: aorg
     AllowedValues: [aorg, orgir]
-    Description: aorg compiles the download on boot. orgir loads a sealed bundle with AORG_PROOF_POLICY=dev.
+    Description: aorg compiles the download on boot. orgir loads a sealed bundle with AORG_PROOF_POLICY=dev; it applies only when ExampleOrg=url (example orgs are .aorg sources).
   OrgBucketName:
     Type: String
     Default: ''
@@ -325,7 +325,7 @@ Resources:
                 [cfn-auto-reloader-hook]
                 triggers=post.update
                 path=Resources.Instance.Metadata.AWS::CloudFormation::Init
-                action=/opt/aws/bin/cfn-init -v --stack ${AWS::StackName} --resource Instance --region ${AWS::Region} --configsets app
+                action=/opt/aws/bin/cfn-init -v --stack ${AWS::StackName} --resource Instance --region ${AWS::Region} --configsets default
                 runas=root
             /opt/aorg/aorg.toml:
               mode: "000644"
@@ -426,7 +426,12 @@ Resources:
                   url) ORG_URL='${OrgSourceUrl}' ;;
                   *) ORG_URL='https://raw.githubusercontent.com/danielgerlag/auto-org/main/examples/learning-curve/01-hello-actor.aorg' ;;
                 esac
+                # Example orgs are .aorg sources, so OrgKind=orgir only applies to ExampleOrg=url.
+                use_bundle=false
                 if [ '${ExampleOrg}' = "url" ] && [ "${OrgKind}" = "orgir" ]; then
+                  use_bundle=true
+                fi
+                if [ "$use_bundle" = "true" ]; then
                   orgfile=/opt/aorg/config/org.orgir.json
                 else
                   orgfile=/opt/aorg/config/org.aorg
@@ -469,7 +474,7 @@ Resources:
                   printf '\n[foundry]\nendpoint = "%s"\n' '${!FOUNDRY_ENDPOINT}' >> /opt/aorg/config/aorg.toml
                   write_tiers foundry chat_completions native_decisions "$id" >> /opt/aorg/config/aorg.toml
                 fi
-                if [ "${OrgKind}" = "orgir" ]; then
+                if [ "$use_bundle" = "true" ]; then
                   cat > /opt/aorg/compose.yaml <<'EOF'
                 services:
                   postgres:

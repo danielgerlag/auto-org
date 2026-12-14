@@ -37,6 +37,10 @@ MODELS = {
         "ack_on_enqueue": "AckOnlyAfterReplayCommit",
         "new_correlation": "OriginalCorrelationPreserved",
     },
+    "OutboxLeaseDelivery": {
+        "no_claim": "SingleDeliverer",
+        "no_recheck": "NoRedeliveryAfterAck",
+    },
     "CurationCrashRetry": {
         "delete_first": "NoProposalLost",
         "fresh_identity": "NoDuplicatePromotion",

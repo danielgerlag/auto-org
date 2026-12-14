@@ -58,7 +58,7 @@ aorg verify examples/SelfTuningFraudDesk/fraud-desk.aorg
 Expected output:
 
 ```text
-[PARSE]  SelfTuningFraudDesk v1.0.0 | contract=e7d7af11ae82 | law=400975b340e6
+[PARSE]  SelfTuningFraudDesk v1.0.0 | contract=e7d7af11ae82 | law=29b521966f61
 [STATIC] PASS (0 warning(s))
 [SMT]    FraudRoute.UniversalCompleteness: PROVED
 [MODEL]  FraudSafetyProof: PASS (states=1072, transitions=3159, 53ms)
@@ -215,8 +215,8 @@ Output:
 Shadow Divergence Report (examples/SelfTuningFraudDesk/data/shadow-diff.jsonl)
   Sampled turns : 8
   Diverged turns: 2 (25.0%)
-  Primary law   : 400975b340e6db61...
-  Candidate law : 400975b340e6db61...
+  Primary law   : 29b521966f61c6c9...
+  Candidate law : 29b521966f61c6c9...
   [DIVERGED] corr=TX-103 actor=FraudGateActor msg=TransactionSubmitted
     outcome  : Committed -> Committed
     decisions: [FraudRoute=AutoApprove] -> [FraudRoute=HumanReview]

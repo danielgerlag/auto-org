@@ -3,7 +3,7 @@
   "orgName": "MicroSaaSCompany",
   "orgVersion": "0.1.0",
   "contractSha256": "5e660387b0097fafb593e1d8464f2c46df3a19cd6f4674efa04772773914261a",
-  "lawSha256": "22a45c6c333baf77d82d686a7e46e103723bb6399ccd511ae95704013375f782",
+  "lawSha256": "9642aabf3bfdf2f9adaaae04110346a10f77d881f851a25b8e4a1a9f37785801",
   "attestation": {
     "tier": "dev_bfs",
     "passed": true,
@@ -16,7 +16,7 @@
       "HighAdSpendRequiresFounder",
       "NeverExceedTreasuryBudget"
     ],
-    "verifierVersion": "aorg/1.0.0"
+    "verifierVersion": "aorg/0.1.0-preview.5"
   },
   "ir": {
     "name": "MicroSaaSCompany",

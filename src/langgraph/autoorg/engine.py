@@ -12,12 +12,15 @@ from __future__ import annotations
 from contextlib import nullcontext
 from copy import deepcopy
 import json
+import logging
 import os
 from pathlib import Path
+import socket
 import threading
 import time
 import uuid
 from typing import Any, Callable, TypedDict
+from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 
@@ -36,6 +39,7 @@ from autoorg_core.schedulers import (
     ReminderStore,
     ScheduledTimerFire,
     create_reminder_store,
+    dispatch_reminder_tick,
 )
 from autoorg_core.migration import find_migration, migrate_actor_state
 from autoorg_core.telemetry import JsonlReplayRecorder, OrgTelemetry
@@ -79,6 +83,13 @@ from .vertex_drivers import (
 )
 
 
+_CORRELATION_METADATA_KEY = "autoorg_correlation_id"
+_log = logging.getLogger(__name__)
+
+
+class ApprovalGateNotFoundError(LookupError):
+    """No parked `interrupt()` approval gate matches the requested correlation/decision."""
+
 
 def _has_embedding_memory(bindings: dict[str, Any] | None) -> bool:
     """True when a memory store embeds text with a model deployment."""
@@ -87,6 +98,7 @@ def _has_embedding_memory(bindings: dict[str, Any] | None) -> bool:
         isinstance(m, dict) and str(m.get("backend") or "").strip().lower() == "foundry_embeddings" and m.get("deployment")
         for m in memories.values()
     )
+
 
 class _OuterOrgState(TypedDict):
     correlation_id: str
@@ -278,6 +290,17 @@ class AutoOrgLangGraphEngine:
                 self.actor_states[entry.actor_name][entry.key] = entry.state
         self._actor_locks: dict[tuple[str, str], threading.Lock] = {}
         self._actor_locks_guard = threading.Lock()
+        # Outer-graph threads that parked on an approval gate, per correlation (also discoverable via checkpoint metadata).
+        self._gate_threads: dict[str, list[str]] = {}
+        self._gate_threads_guard = threading.Lock()
+        # Delivery leases on pending outbox batches (mirrors .NET OrgFabricEngine.OutboxLeaseDuration/Owner):
+        # the holder renews at a third of the lease while flushing or parked on an approval gate.
+        self.outbox_lease_sec = 30.0
+        self.outbox_lease_owner = f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex}"
+        self._held_batch_leases: dict[str, dict[str, Any]] = {}
+        self._held_leases_guard = threading.Lock()
+        self._lease_stop = threading.Event()
+        self._lease_renewer: threading.Thread | None = None
 
         model_tiers = self.bindings.get("models", {}).get("tiers", {})
         decision_tiers = self.bindings.get("judges", {}).get("decision_tiers", {})
@@ -334,6 +357,14 @@ class AutoOrgLangGraphEngine:
                 )
 
     def close(self) -> None:
+        self._lease_stop.set()
+        if self._lease_renewer is not None:
+            self._lease_renewer.join(timeout=2.0)
+        with self._held_leases_guard:
+            held = list(self._held_batch_leases.values())
+            self._held_batch_leases.clear()
+        for lease in held:
+            self._release_lease(lease)
         self.timers.close()
         with self._reminder_sched_lock:
             disp = self.reminder_dispatcher
@@ -476,17 +507,50 @@ class AutoOrgLangGraphEngine:
         recovered = 0
         for entry in entries:
             for batch in entry.pending_batches:
-                fresh = self.actor_store.load_one(entry.actor_name, entry.key)
-                if fresh is None or not any(b["batch_id"] == batch["batch_id"] for b in fresh.pending_batches):
-                    continue
-                queue: list[dict[str, Any]] = []
-                approvals: list[dict[str, Any]] = []
-                self._flush_batch(entry.actor_name, entry.key, batch, queue, approvals)
-                self._run_graph_with_queue(batch["correlation_id"], queue, approvals)
+                corr_id = batch["correlation_id"]
+                parked = self._parked_gate_for_batch(corr_id, batch["batch_id"])
+                if parked is not None:
+                    if not self._resume_parked_batch(entry.actor_name, entry.key, batch, *parked):
+                        continue
+                else:
+                    thread_id = self._select_thread(corr_id, f"batch:{batch['batch_id']}")
+                    if not self._try_lease_batch(entry.actor_name, entry.key, batch, thread_id):
+                        continue
+                    queue: list[dict[str, Any]] = []
+                    approvals: list[dict[str, Any]] = []
+                    try:
+                        self._flush_batch(entry.actor_name, entry.key, batch, queue, approvals)
+                    except BaseException:
+                        self._release_thread_leases(thread_id)
+                        raise
+                    self._invoke_outer(corr_id, thread_id, {
+                        "correlation_id": corr_id,
+                        "queue": queue,
+                        "pending_approvals": approvals,
+                        "receiver_commit_only": False,
+                    })
                 current = self.actor_store.load_one(entry.actor_name, entry.key)
                 if current is not None and not any(b["batch_id"] == batch["batch_id"] for b in current.pending_batches):
                     recovered += len(batch["effects"]) + len(batch["replay_envelopes"])
         return recovered
+
+    def _resume_parked_batch(self, actor_name: str, key: str, batch: dict[str, Any], thread_id: str, snap: Any) -> bool:
+        """Takes over a gate parked with this batch whose deliverer is gone (its lease expired or was never
+        re-established after a restart): re-leases the batch to the parked thread, re-surfaces the gate, and
+        resumes it through `approval_handler` when one is configured. Gates a live deliverer owns are left alone."""
+        corr_id = batch["correlation_id"]
+        if not self._try_lease_batch(actor_name, key, batch, thread_id):
+            return False
+        self._track_gate(corr_id, thread_id, True)
+        if self.approval_handler is None:
+            return True
+        try:
+            decision = self.approval_handler(snap.interrupts[0].value)
+        except BaseException:
+            self._release_thread_leases(thread_id)
+            raise
+        self._invoke_outer(corr_id, thread_id, Command(resume=decision))
+        return True
 
     def _flush_batch(
         self,
@@ -499,6 +563,8 @@ class AutoOrgLangGraphEngine:
         corr_id = batch["correlation_id"]
         actor = self.kernel.actors[target]
         key_field = actor["keyBy"]["name"] if actor.get("keyBy") else None
+        source = None if actor.get("isStateless") else {"actor": target, "key": ekey, "batch_id": batch["batch_id"]}
+        first_queued = len(queue)
         for ob in batch["effects"]:
             if ob["kind"] == "invoke_tool":
                 allowed, bsnap = self.budgets.try_authorize_step(corr_id)
@@ -547,6 +613,8 @@ class AutoOrgLangGraphEngine:
             elif ob["kind"] == "request_approval":
                 self._record_flight(corr_id, f"HumanGate:{ob['role_name']}", "APPROVAL_REQUESTED", f"actor={target}[{ekey}] hash={ob['bound_hash']}")
                 pending_approvals.append({
+                    "request_id": ob["effect_id"],
+                    "batch_id": batch["batch_id"],
                     "correlation_id": corr_id,
                     "actor": target,
                     "key": ekey,
@@ -560,9 +628,11 @@ class AutoOrgLangGraphEngine:
             else:
                 raise ValueError(f"Unknown actor effect {ob['kind']!r}")
         queue.extend({**deepcopy(envelope), "receiver_commit_only": True} for envelope in batch["replay_envelopes"])
-        # This marker follows receiver commits, but precedes their descendant outboxes.
-        if not actor.get("isStateless"):
-            queue.append({"__ack_batch": True, "actor": target, "key": ekey, "batch_id": batch["batch_id"]})
+        if source is not None:
+            for item in queue[first_queued:]:
+                item["__batch"] = dict(source)
+            # This marker follows receiver commits, but precedes their descendant outboxes.
+            queue.append({"__ack_batch": True, **source})
 
     def _dispatch_timer_fire(self, fire: ScheduledTimerFire) -> None:
         from autoorg_core.kernel import TIMER_SENDER, timer_msg_type
@@ -611,28 +681,193 @@ class AutoOrgLangGraphEngine:
     def poll_due_reminders(self) -> int:
         due = self.reminders.claim_due()
         for tick in due:
-            self._dispatch_reminder_tick(tick)
+            dispatch_reminder_tick(self.reminders, self._dispatch_reminder_tick, tick)
         return len(due)
 
-    def _run_graph_with_queue(
-        self,
-        correlation_id: str,
-        queue: list[dict[str, Any]],
-        pending_approvals: list[dict[str, Any]],
-    ) -> dict[str, Any]:
-        config = {"configurable": {"thread_id": correlation_id}}
-        init: _OuterOrgState = {
-            "correlation_id": correlation_id,
-            "queue": queue,
-            "pending_approvals": pending_approvals,
-            "receiver_commit_only": False,
-        }
-        result = self._outer_graph.invoke(init, config=config)
-        while "__interrupt__" in result and self.approval_handler is not None:
-            interrupts = result["__interrupt__"]
-            req = interrupts[0].value if hasattr(interrupts[0], "value") else interrupts[0]
-            decision = self.approval_handler(req)
-            result = self._outer_graph.invoke(Command(resume=decision), config=config)
+    @staticmethod
+    def _batch_local_id(actor_name: str, key: str, batch_id: str) -> str:
+        return f"{actor_name}\n{key}\n{batch_id}"
+
+    def _try_lease_batch(self, actor_name: str, key: str, batch: dict[str, Any], thread_id: str) -> bool:
+        """Takes exclusive delivery of a persisted batch: skips it when this engine is already flushing it
+        or another deliverer holds a live lease, and re-reads the store after claiming so a batch
+        acknowledged since it was loaded is never flushed again."""
+        actor = self.kernel.actors.get(actor_name)
+        if actor is not None and actor.get("isStateless"):
+            return True
+        batch_id = batch["batch_id"]
+        local_id = self._batch_local_id(actor_name, key, batch_id)
+        lease = {"actor": actor_name, "key": key, "batch_id": batch_id,
+                 "correlation_id": batch["correlation_id"], "thread_id": thread_id}
+        with self._held_leases_guard:
+            if local_id in self._held_batch_leases:
+                return False
+            self._held_batch_leases[local_id] = lease
+        claimed = False
+        try:
+            claimed = self.actor_store.try_claim_batch(actor_name, key, batch_id, self.outbox_lease_owner, self.outbox_lease_sec)
+            if claimed:
+                current = self.actor_store.load_one(actor_name, key)
+                if current is not None and any(b["batch_id"] == batch_id for b in current.pending_batches):
+                    self._ensure_lease_renewer()
+                    return True
+                self.actor_store.release_batch_claim(actor_name, key, batch_id, self.outbox_lease_owner)
+        except BaseException:
+            if claimed:
+                self._release_lease(lease)
+            with self._held_leases_guard:
+                self._held_batch_leases.pop(local_id, None)
+            raise
+        with self._held_leases_guard:
+            self._held_batch_leases.pop(local_id, None)
+        return False
+
+    def _release_lease(self, lease: dict[str, Any]) -> None:
+        try:
+            self.actor_store.release_batch_claim(lease["actor"], lease["key"], lease["batch_id"], self.outbox_lease_owner)
+        except Exception:
+            _log.exception("Releasing outbox lease on %s[%s] batch %s failed; it expires on its own",
+                           lease["actor"], lease["key"], lease["batch_id"])
+
+    def _release_thread_leases(self, thread_id: str) -> None:
+        with self._held_leases_guard:
+            mine = [lid for lid, lease in self._held_batch_leases.items() if lease["thread_id"] == thread_id]
+            leases = [self._held_batch_leases.pop(lid) for lid in mine]
+        for lease in leases:
+            self._release_lease(lease)
+
+    def _acknowledge_batch(self, actor_name: str, key: str, batch_id: str) -> None:
+        self.actor_store.acknowledge(actor_name, key, batch_id, owner=self.outbox_lease_owner)
+        with self._held_leases_guard:
+            self._held_batch_leases.pop(self._batch_local_id(actor_name, key, batch_id), None)
+
+    def _drop_lost_lease(self, lease: dict[str, Any]) -> None:
+        with self._held_leases_guard:
+            local_id = self._batch_local_id(lease["actor"], lease["key"], lease["batch_id"])
+            if self._held_batch_leases.get(local_id) is lease:
+                del self._held_batch_leases[local_id]
+        self._record_flight(lease["correlation_id"], f"{lease['actor']}[{lease['key']}]", "OUTBOX_LEASE_LOST",
+                            f"batch {lease['batch_id']} lease was taken by another deliverer")
+
+    def _owns_batch_delivery(
+        self, actor_name: str, key: str, batch_id: str, correlation_id: str, thread_id: str, verify: bool = False,
+    ) -> bool:
+        """Whether `thread_id` may keep delivering the batch. A lease lost to another deliverer (or never held
+        here, e.g. a gate resumed after a restart) must be re-established first; `verify` re-checks a held
+        lease against the store before irreversible steps (resuming an approval, acknowledging)."""
+        actor = self.kernel.actors.get(actor_name)
+        if actor is not None and actor.get("isStateless"):
+            return True
+        with self._held_leases_guard:
+            lease = self._held_batch_leases.get(self._batch_local_id(actor_name, key, batch_id))
+        if lease is None:
+            return self._try_lease_batch(actor_name, key, {"batch_id": batch_id, "correlation_id": correlation_id}, thread_id)
+        if lease["thread_id"] != thread_id:
+            return False
+        if not verify:
+            return True
+        if self.actor_store.try_claim_batch(actor_name, key, batch_id, self.outbox_lease_owner, self.outbox_lease_sec):
+            current = self.actor_store.load_one(actor_name, key)
+            if current is not None and any(b["batch_id"] == batch_id for b in current.pending_batches):
+                return True
+            # Another deliverer finished the batch while this one's lease had lapsed.
+            self._release_lease(lease)
+        self._drop_lost_lease(lease)
+        return False
+
+    def _ensure_lease_renewer(self) -> None:
+        with self._held_leases_guard:
+            if self._lease_renewer is not None and self._lease_renewer.is_alive():
+                return
+            self._lease_renewer = threading.Thread(target=self._renew_leases, name="aorg-outbox-lease", daemon=True)
+            self._lease_renewer.start()
+
+    def _renew_leases(self) -> None:
+        while not self._lease_stop.wait(max(0.1, self.outbox_lease_sec / 3)):
+            with self._held_leases_guard:
+                held = list(self._held_batch_leases.values())
+            for lease in held:
+                try:
+                    kept = self.actor_store.try_claim_batch(
+                        lease["actor"], lease["key"], lease["batch_id"], self.outbox_lease_owner, self.outbox_lease_sec)
+                except Exception:
+                    _log.exception("Renewing outbox lease on %s[%s] failed", lease["actor"], lease["key"])
+                    continue
+                if not kept:
+                    self._drop_lost_lease(lease)
+
+    @staticmethod
+    def _thread_config(thread_id: str, correlation_id: str) -> dict[str, Any]:
+        return {"configurable": {"thread_id": thread_id}, "metadata": {_CORRELATION_METADATA_KEY: correlation_id}}
+
+    def _parked_snapshot(self, thread_id: str) -> Any | None:
+        """The thread's state snapshot when it is suspended on an approval `interrupt()`, else None."""
+        snap = self._outer_graph.get_state({"configurable": {"thread_id": thread_id}})
+        return snap if snap.interrupts else None
+
+    def _gate_thread_candidates(self, correlation_id: str) -> list[str]:
+        with self._gate_threads_guard:
+            ids = [correlation_id, *self._gate_threads.get(correlation_id, [])]
+        if self._checkpointer is not None:
+            try:
+                for ckpt in self._checkpointer.list(None, filter={_CORRELATION_METADATA_KEY: correlation_id}):
+                    ids.append(ckpt.config["configurable"]["thread_id"])
+            except (NotImplementedError, TypeError, ValueError):
+                pass
+        return list(dict.fromkeys(ids))
+
+    def _parked_gates(self, correlation_id: str) -> list[tuple[str, Any]]:
+        out = []
+        for tid in self._gate_thread_candidates(correlation_id):
+            snap = self._parked_snapshot(tid)
+            if snap is not None:
+                out.append((tid, snap))
+        return out
+
+    def _parked_gate_for_batch(self, correlation_id: str, batch_id: str) -> tuple[str, Any] | None:
+        """The parked (thread_id, snapshot) still holding this batch's acknowledgement, if any."""
+        for thread_id, snap in self._parked_gates(correlation_id):
+            if any(item.get("__ack_batch") and item.get("batch_id") == batch_id for item in (snap.values.get("queue") or [])):
+                return thread_id, snap
+        return None
+
+    def _select_thread(self, correlation_id: str, discriminator: str) -> str:
+        """Fresh input must never start on a thread parked at `interrupt()`: that would discard the
+        gate's queue and pending approvals. Parked correlations get a side thread instead."""
+        if self._parked_snapshot(correlation_id) is None:
+            return correlation_id
+        side = f"{correlation_id}#{discriminator}"
+        if self._parked_snapshot(side) is None:
+            return side
+        return f"{side}#{uuid.uuid4().hex[:8]}"
+
+    def _track_gate(self, correlation_id: str, thread_id: str, parked: bool) -> None:
+        with self._gate_threads_guard:
+            threads = self._gate_threads.setdefault(correlation_id, [])
+            if parked and thread_id != correlation_id and thread_id not in threads:
+                threads.append(thread_id)
+            elif not parked and thread_id in threads:
+                threads.remove(thread_id)
+            if not threads:
+                self._gate_threads.pop(correlation_id, None)
+
+    def _invoke_outer(self, correlation_id: str, thread_id: str, graph_input: Any) -> dict[str, Any]:
+        cfg = self._thread_config(thread_id, correlation_id)
+        try:
+            result = self._outer_graph.invoke(graph_input, config=cfg)
+            # If paused on a native LangGraph interrupt() and an approval_handler is provided, resolve & resume!
+            while "__interrupt__" in result and self.approval_handler is not None:
+                intr = result["__interrupt__"][0]
+                decision = self.approval_handler(intr.value if hasattr(intr, "value") else intr)
+                result = self._outer_graph.invoke(Command(resume=decision), config=cfg)
+        except BaseException:
+            self._release_thread_leases(thread_id)
+            raise
+        parked = "__interrupt__" in result
+        self._track_gate(correlation_id, thread_id, parked)
+        if not parked:
+            # Batches flushed on this thread but never acknowledged go back to the reaper immediately.
+            self._release_thread_leases(thread_id)
         return result
 
     def _emit_signal(self, sig_type: str, corr_id: str, data: dict[str, Any]) -> None:
@@ -669,7 +904,8 @@ class AutoOrgLangGraphEngine:
             return self._actor_locks.setdefault(lk_key, threading.Lock())
 
     def _build_outer_langgraph(self):
-        def dispatch_node(state: dict[str, Any]) -> dict[str, Any]:
+        def dispatch_node(state: dict[str, Any], config: RunnableConfig) -> dict[str, Any]:
+            thread_id = config["configurable"]["thread_id"]
             corr_id = state["correlation_id"]
             queue = list(state["queue"])
             pending_approvals = list(state.get("pending_approvals") or [])
@@ -679,9 +915,19 @@ class AutoOrgLangGraphEngine:
                     break
                 raw = queue.pop(0)
                 if raw.get("__ack_batch"):
-                    self.actor_store.acknowledge(raw["actor"], raw["key"], raw["batch_id"])
+                    if self._owns_batch_delivery(raw["actor"], raw["key"], raw["batch_id"], corr_id, thread_id, verify=True):
+                        self._acknowledge_batch(raw["actor"], raw["key"], raw["batch_id"])
+                    else:
+                        self._record_flight(corr_id, f"{raw['actor']}[{raw['key']}]", "OUTBOX_DELIVERY_ABANDONED",
+                                            f"batch {raw['batch_id']} is delivered by another deliverer")
+                    continue
+                source = raw.get("__batch")
+                if source is not None and not self._owns_batch_delivery(
+                        source["actor"], source["key"], source["batch_id"], corr_id, thread_id):
                     continue
                 if raw.get("__deliver_batch"):
+                    if not self._try_lease_batch(raw["actor"], raw["key"], raw["batch"], thread_id):
+                        continue
                     self._flush_batch(raw["actor"], raw["key"], raw["batch"], queue, pending_approvals)
                     if pending_approvals:
                         break
@@ -720,7 +966,9 @@ class AutoOrgLangGraphEngine:
                         "org.budget.usd": bsnap.total_usd,
                         "org.budget.tokens": bsnap.total_tokens,
                     }):
-                        emitted, escalated = self.agent_runner.run_agent(corr_id, raw["sender"], ag, raw["msg_type"], raw["payload"])
+                        emitted, escalated = self.agent_runner.run_agent(
+                            corr_id, raw["sender"], ag, raw["msg_type"], raw["payload"], inbound_envelope_id=raw["envelope_id"],
+                        )
                     if escalated and not emitted:
                         self.escalations.append(f"{ag['escalatesToRole']}:{corr_id}:AgentEscalated")
                     for em in emitted:
@@ -931,10 +1179,21 @@ class AutoOrgLangGraphEngine:
 
             return {"queue": queue, "pending_approvals": pending_approvals}
 
-        def human_gate_node(state: dict[str, Any]) -> dict[str, Any]:
+        def human_gate_node(state: dict[str, Any], config: RunnableConfig) -> dict[str, Any]:
             pending = list(state.get("pending_approvals") or [])
             req = pending.pop(0)
             decision = interrupt(req)
+            batch_id = req.get("batch_id")
+            if batch_id is not None and not self._owns_batch_delivery(
+                    req["actor"], req["key"], batch_id, req["correlation_id"], config["configurable"]["thread_id"], verify=True):
+                # Another deliverer owns this batch now and re-surfaces its gates; drop this copy of its work.
+                self._record_flight(req["correlation_id"], f"HumanGate:{req['role']}", "APPROVAL_ABANDONED",
+                                    f"batch {batch_id} is delivered by another deliverer")
+                def foreign(item: dict[str, Any]) -> bool:
+                    src = item if item.get("__ack_batch") else item.get("__batch") or {}
+                    return (src.get("actor"), src.get("key"), src.get("batch_id")) == (req["actor"], req["key"], batch_id)
+                return {"queue": [i for i in state["queue"] if not foreign(i)],
+                        "pending_approvals": [a for a in pending if (a["actor"], a["key"], a.get("batch_id")) != (req["actor"], req["key"], batch_id)]}
             with self.telemetry.start_span("org.human_gate", {
                 "org.name": self.ir.get("name"),
                 "org.correlation_id": req["correlation_id"],
@@ -968,10 +1227,27 @@ class AutoOrgLangGraphEngine:
         gb.add_edge("human_gate", "dispatch")
         return gb.compile(checkpointer=self._checkpointer)
 
-    def resume_approval(self, correlation_id: str, decision: dict[str, Any]) -> dict[str, Any]:
-        """Resume a parked native LangGraph `interrupt()` human gate for `correlation_id`."""
-        cfg = {"configurable": {"thread_id": correlation_id}}
-        return self._outer_graph.invoke(Command(resume=decision), config=cfg)
+    def pending_approval_requests(self, correlation_id: str) -> list[dict[str, Any]]:
+        """Approval requests currently parked on `interrupt()` gates for `correlation_id`."""
+        return [i.value for _, snap in self._parked_gates(correlation_id) for i in snap.interrupts]
+
+    def resume_approval(
+        self,
+        correlation_id: str,
+        decision: dict[str, Any],
+        match: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Resume a parked native LangGraph `interrupt()` human gate for `correlation_id`.
+
+        `match` optionally selects the gate whose request has the given `actor`/`role`/`bound_hash`.
+        Raises `ApprovalGateNotFoundError` when no such gate is parked, so callers never report a
+        decision as applied when it was not."""
+        for thread_id, snap in self._parked_gates(correlation_id):
+            req = snap.interrupts[0].value
+            if match and any(req.get(k) != v for k, v in match.items()):
+                continue
+            return self._invoke_outer(correlation_id, thread_id, Command(resume=decision))
+        raise ApprovalGateNotFoundError(f"No pending approval gate for correlation '{correlation_id}'.")
 
     def submit_external(
         self,
@@ -985,9 +1261,11 @@ class AutoOrgLangGraphEngine:
     ) -> dict[str, Any]:
         self._record_flight(correlation_id, f"World:{external_sender}", "EXTERNAL_IN", f"{msg_type} -> {target}")
         env_id = envelope_id or f"ext_{correlation_id}_{uuid.uuid4().hex[:8]}"
-        thread_id = f"{correlation_id}:{env_id}:{uuid.uuid4().hex[:6]}" if receiver_commit_only else correlation_id
-        cfg = {"configurable": {"thread_id": thread_id}}
-        result = self._outer_graph.invoke({
+        if receiver_commit_only:
+            thread_id = f"{correlation_id}:{env_id}:{uuid.uuid4().hex[:6]}"
+        else:
+            thread_id = self._select_thread(correlation_id, f"env:{env_id}")
+        return self._invoke_outer(correlation_id, thread_id, {
             "correlation_id": correlation_id,
             "queue": [{
                 "envelope_id": env_id,
@@ -998,15 +1276,7 @@ class AutoOrgLangGraphEngine:
             }],
             "pending_approvals": [],
             "receiver_commit_only": receiver_commit_only,
-        }, config=cfg)
-
-        # If paused on a native LangGraph interrupt() and an approval_handler is provided, resolve & resume!
-        while "__interrupt__" in result and self.approval_handler is not None:
-            req = result["__interrupt__"][0].value
-            decision = self.approval_handler(req)
-            result = self._outer_graph.invoke(Command(resume=decision), config=cfg)
-
-        return result
+        })
 
     def recover_stale_distributed_outboxes(self, min_age_seconds: float = 3.0) -> int:
         """Recover batches by their original age, including non-actor destinations and approvals."""

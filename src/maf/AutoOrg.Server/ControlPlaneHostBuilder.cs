@@ -74,8 +74,7 @@ public static class ControlPlaneHostBuilder
         var serverSecurity = new ServerSecurityPolicy(baseBindings?.Server);
         serverSecurity.UseListenerBind(options.BindHost);
         var clusterSecret = !string.IsNullOrWhiteSpace(options.ClusterSecret) ? options.ClusterSecret : null;
-        if (clusterMode == "rendezvous" && string.IsNullOrWhiteSpace(clusterSecret))
-            Console.Error.WriteLine("[aorg-server] WARNING: --cluster rendezvous enabled without --cluster-secret / AORG_CLUSTER_SECRET; /internal/orgs/*/deliver is unauthenticated.");
+        ServerSecurityPolicy.RequireClusterSecret(clusterMode == "rendezvous", clusterSecret, options.BindHost, "/internal/orgs/*/deliver");
 
         IOrgRegistryStore registry = options.RegistryStoreOverride
             ?? (!string.IsNullOrWhiteSpace(options.RegistryPostgresConn)
@@ -151,7 +150,8 @@ public static class ControlPlaneHostBuilder
                 ? new SignedApprovalVerifier(
                     bundle.Spec.Name,
                     srvCfg.ApprovalHmacSecret,
-                    srvCfg.ApprovalRolePrincipals?.ToDictionary(kv => kv.Key, kv => (IEnumerable<string>)kv.Value, StringComparer.Ordinal))
+                    srvCfg.ApprovalRolePrincipals?.ToDictionary(kv => kv.Key, kv => (IEnumerable<string>)kv.Value, StringComparer.Ordinal),
+                    consumedSignatures: ApprovalSignatureLedgers.Create(cfg, rec.OrgId))
                 : null;
 
             var broker = new InteractiveApprovalBroker { InteractiveMode = approvalMode == "interactive" };
@@ -388,8 +388,8 @@ public static class ControlPlaneHostBuilder
         {
             using var reader = new StreamReader(ctx.Request.Body, Encoding.UTF8);
             var rawBody = await reader.ReadToEndAsync(reqCt);
-            if (!serverSecurity.AuthorizeControlPlaneMutation(ctx, rawBody))
-                return Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401);
+            if (!serverSecurity.AuthorizeControlPlaneMutation(ctx))
+                return Results.Json(new { ok = false, error = ServerSecurityPolicy.AdminUnauthorizedError }, statusCode: 401);
             if (!OrgIdValidator.IsValid(orgId))
                 return Results.Json(new { ok = false, error = $"Invalid orgId '{orgId}'." }, statusCode: 400);
             if (!ServerJsonHelpers.TryParseJsonObject(rawBody, out var obj, out var parseErr))
@@ -475,8 +475,8 @@ public static class ControlPlaneHostBuilder
         {
             using var reader = new StreamReader(ctx.Request.Body, Encoding.UTF8);
             var rawBody = await reader.ReadToEndAsync(reqCt);
-            if (!serverSecurity.AuthorizeControlPlaneMutation(ctx, rawBody))
-                return Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401);
+            if (!serverSecurity.AuthorizeControlPlaneMutation(ctx))
+                return Results.Json(new { ok = false, error = ServerSecurityPolicy.AdminUnauthorizedError }, statusCode: 401);
             if (!OrgIdValidator.IsValid(orgId))
                 return Results.Json(new { ok = false, error = $"Invalid orgId '{orgId}'." }, statusCode: 400);
             var existing = await EnsureOrgUpToDateAsync(orgId, reqCt);
@@ -533,7 +533,7 @@ public static class ControlPlaneHostBuilder
         app.MapPost("/v1/orgs/{orgId}/pause", async (string orgId, HttpContext ctx, CancellationToken reqCt) =>
         {
             if (!serverSecurity.AuthorizeControlPlaneMutation(ctx))
-                return Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401);
+                return Results.Json(new { ok = false, error = ServerSecurityPolicy.AdminUnauthorizedError }, statusCode: 401);
             if (!OrgIdValidator.IsValid(orgId))
                 return Results.Json(new { ok = false, error = $"Invalid orgId '{orgId}'." }, statusCode: 400);
             var rec = await registry.GetAsync(orgId, reqCt);
@@ -546,7 +546,7 @@ public static class ControlPlaneHostBuilder
         app.MapPost("/v1/orgs/{orgId}/resume", async (string orgId, HttpContext ctx, CancellationToken reqCt) =>
         {
             if (!serverSecurity.AuthorizeControlPlaneMutation(ctx))
-                return Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401);
+                return Results.Json(new { ok = false, error = ServerSecurityPolicy.AdminUnauthorizedError }, statusCode: 401);
             if (!OrgIdValidator.IsValid(orgId))
                 return Results.Json(new { ok = false, error = $"Invalid orgId '{orgId}'." }, statusCode: 400);
             var rec = await registry.GetAsync(orgId, reqCt);
@@ -559,7 +559,7 @@ public static class ControlPlaneHostBuilder
         app.MapDelete("/v1/orgs/{orgId}", async (string orgId, HttpContext ctx, CancellationToken reqCt) =>
         {
             if (!serverSecurity.AuthorizeControlPlaneMutation(ctx))
-                return Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401);
+                return Results.Json(new { ok = false, error = ServerSecurityPolicy.AdminUnauthorizedError }, statusCode: 401);
             if (!OrgIdValidator.IsValid(orgId))
                 return Results.Json(new { ok = false, error = $"Invalid orgId '{orgId}'." }, statusCode: 400);
             bool deleted = await registry.DeleteAsync(orgId, reqCt);
@@ -583,7 +583,7 @@ public static class ControlPlaneHostBuilder
                 return Results.Json(new { ok = false, error = $"Request body exceeds maximum size ({ServerSecurityPolicy.MaxIngressBodyBytes} bytes)." }, statusCode: 413);
             if (!ServerJsonHelpers.TryParseJsonObject(rawBody, out var obj, out var parseErr))
             {
-                if (!m.OrgSecurity.VerifyIngress(ctx, rawBody, "External", null, out var authErr))
+                if (!m.OrgSecurity.VerifyIngress(ctx, rawBody, out var authErr))
                     return Results.Json(new { ok = false, error = authErr }, statusCode: 401);
                 return Results.Json(new { ok = false, error = parseErr }, statusCode: 400);
             }
@@ -598,7 +598,7 @@ public static class ControlPlaneHostBuilder
                 ?? ctx.Request.Headers["X-Idempotency-Key"].FirstOrDefault()
                 ?? ctx.Request.Headers["Idempotency-Key"].FirstOrDefault()
                 ?? $"env_{Guid.NewGuid():N}"[..16];
-            if (!m.OrgSecurity.VerifyIngress(ctx, rawBody, sender, envId, out var ingErr))
+            if (!m.OrgSecurity.VerifyIngress(ctx, rawBody, out var ingErr))
                 return Results.Json(new { ok = false, error = ingErr }, statusCode: 401);
             if (!ServerSecurityPolicy.ValidateExternalIngressEnvelope(m.Engine.ActiveBundle.Spec, sender, msgType, out var spoofErr))
                 return Results.Json(new { ok = false, error = spoofErr }, statusCode: 403);
@@ -726,8 +726,8 @@ public static class ControlPlaneHostBuilder
         {
             using var reader = new StreamReader(ctx.Request.Body, Encoding.UTF8);
             var rawBody = await reader.ReadToEndAsync(reqCt);
-            if (!serverSecurity.AuthorizeControlPlaneMutation(ctx, rawBody))
-                return Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401);
+            if (!serverSecurity.AuthorizeControlPlaneMutation(ctx))
+                return Results.Json(new { ok = false, error = ServerSecurityPolicy.AdminUnauthorizedError }, statusCode: 401);
             if (!OrgIdValidator.IsValid(orgId))
                 return Results.Json(new { ok = false, error = $"Invalid orgId '{orgId}'." }, statusCode: 400);
             var m = await EnsureOrgUpToDateAsync(orgId, reqCt);
@@ -822,7 +822,8 @@ public static class ControlPlaneHostBuilder
             string principal = obj["principal"]?.GetValue<string>() is { Length: > 0 } p ? p : "operator@local";
             string reason = obj["reason"]?.GetValue<string>() is { Length: > 0 } r ? r : (approved ? "Approved via aorg-server API" : "Rejected via aorg-server API");
             string sig = obj["signatureHex"]?.GetValue<string>() ?? "";
-            var sec = m.OrgSecurity.JwtEnabled || m.OrgSecurity.HasAdminApiKey ? m.OrgSecurity : serverSecurity;
+            // Unsigned decisions are authorized by host-level credentials only; deployed bindings cannot supply them.
+            var sec = serverSecurity;
 
             if (m.ApprovalVerifier is null)
             {
@@ -834,7 +835,8 @@ public static class ControlPlaneHostBuilder
             if (m.DeferredInbox is not null && m.ApprovalBroker.GetPending().All(x => x.RequestId != requestId))
             {
                 return await m.DeferredInbox.DecideAsync(
-                    m.Engine, requestId, approved, principal, reason, sig, m.ApprovalVerifier, sec, ctx, options.PodIp, reqCt);
+                    m.Engine, requestId, approved, principal, reason, sig, m.ApprovalVerifier, sec, ctx, options.PodIp, reqCt,
+                    ApprovalDecisionBinding.ExpiresAt(obj));
             }
 
             var pendingUi = m.ApprovalBroker.GetPending().FirstOrDefault(x => x.RequestId == requestId);
@@ -847,9 +849,11 @@ public static class ControlPlaneHostBuilder
             }
             else if (m.ApprovalVerifier is not null)
             {
-                var dec = new SignedApprovalDecision(pendingUi.CorrelationId, pendingUi.ActorName, pendingUi.RoleName, pendingUi.BoundHash, principal, approved, reason, sig);
-                if (!m.ApprovalVerifier.TryVerify(dec, out var err))
-                    return Results.Json(new { resolved = false, error = err }, statusCode: 403);
+                var dec = ApprovalDecisionBinding.Bind(
+                    new SignedApprovalDecision(pendingUi.CorrelationId, pendingUi.ActorName, pendingUi.RoleName, pendingUi.BoundHash, principal, approved, reason, sig),
+                    obj, requestId, pendingUi.ActorKey);
+                if (!m.ApprovalVerifier.TryAccept(dec, out var err, out var reused))
+                    return Results.Json(new { resolved = false, error = err }, statusCode: reused ? 409 : 403);
             }
             else if (sec.JwtEnabled)
             {
@@ -1027,6 +1031,23 @@ public static class ControlPlaneHostBuilder
 
     private static void ValidateApiModeBindings(OrgBindingsConfig parsed, string? baseDir)
     {
+        if (parsed.Server is { } srv)
+        {
+            var hostOnlyKeys = new (string Key, string? Value)[]
+            {
+                ("admin_api_key", srv.AdminApiKey),
+                ("admin_role", srv.AdminRole),
+                ("oidc_authority", srv.OidcAuthority),
+                ("oidc_audience", srv.OidcAudience),
+                ("jwt_hmac_secret", srv.JwtHmacSecret),
+                ("jwt_issuer", srv.JwtIssuer),
+                ("jwt_audience", srv.JwtAudience)
+            }.Where(k => !string.IsNullOrWhiteSpace(k.Value)).Select(k => k.Key).ToList();
+            if (hostOnlyKeys.Count > 0)
+                throw new UnauthorizedAccessException(
+                    $"[server] {string.Join(", ", hostOnlyKeys)} cannot be set in deployed bindings; configure host credentials in the server's --bindings file.");
+        }
+
         var baseRoot = Path.GetFullPath(baseDir ?? Directory.GetCurrentDirectory());
         var rootWithSep = baseRoot.EndsWith(Path.DirectorySeparatorChar) ? baseRoot : baseRoot + Path.DirectorySeparatorChar;
         foreach (var (name, ext) in parsed.ExternBindings)

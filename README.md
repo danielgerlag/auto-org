@@ -43,7 +43,7 @@ aorg verify examples/learning-curve/01-hello-actor.aorg
 ```
 
 ```text
-[PARSE]  Level01ExpenseCheck v0.1.0 | contract=d21e11ddd49d | law=00374c359a19
+[PARSE]  Level01ExpenseCheck v0.1.0 | contract=d21e11ddd49d | law=2b93258d69f5
 [STATIC] PASS (0 warning(s))
 [SMT]    CheckLimit.UniversalCompleteness: PROVED
 [SMT]    CheckLimit.UniversalMutualExclusion: PROVED

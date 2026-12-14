@@ -223,15 +223,29 @@ public sealed class AorgParser
             try
             {
                 var lib = new AorgParser(Tokenize(libSrc), nextBaseDir, _rootDirectory, _importStack).ParseLib();
-                string Qualify(string n) => string.IsNullOrEmpty(imp.Alias) ? n : $"{imp.Alias}.{n}";
+                var q = new LibQualifier(imp.Alias, lib);
+                string Qualify(string n) => q.Name(n);
 
                 foreach (var e in lib.Enums) enums.Add(e with { Name = Qualify(e.Name) });
-                foreach (var m in lib.Messages) msgs.Add(m with { Name = Qualify(m.Name) });
-                foreach (var t in lib.Tools) tools.Add(t with { Name = Qualify(t.Name) });
-                foreach (var x in lib.Externs) externs.Add(x with { Name = Qualify(x.Name) });
-                foreach (var j in lib.Judges) judges.Add(j with { Name = Qualify(j.Name) });
-                foreach (var d in lib.Decisions) decisions.Add(d with { Name = Qualify(d.Name) });
-                foreach (var r in lib.Roles) roles.Add(r with { Name = Qualify(r.Name) });
+                foreach (var m in lib.Messages) msgs.Add(m with { Name = Qualify(m.Name), Fields = q.Fields(m.Fields) });
+                foreach (var t in lib.Tools)
+                    tools.Add(t with
+                    {
+                        Name = Qualify(t.Name),
+                        OpDecls = t.OpDecls.Select(o => o with { Params = q.Fields(o.Params), ReturnType = q.Type(o.ReturnType) }).ToList()
+                    });
+                foreach (var x in lib.Externs)
+                    externs.Add(x with
+                    {
+                        Name = Qualify(x.Name),
+                        Params = q.Fields(x.Params),
+                        ReturnType = q.Type(x.ReturnType),
+                        Ensures = x.Ensures is null ? null : q.Expr(x.Ensures, x.Params.Select(f => f.Name).Append("result"))
+                    });
+                foreach (var j in lib.Judges) judges.Add(j with { Name = Qualify(j.Name), Params = q.Fields(j.Params) });
+                foreach (var d in lib.Decisions) decisions.Add(q.Decision(d));
+                foreach (var r in lib.Roles)
+                    roles.Add(r with { Name = Qualify(r.Name), EscalateTarget = r.EscalateTarget is null ? null : q.Ref(r.EscalateTarget) });
                 foreach (var p in lib.Policies)
                 {
                     var remappedRules = p.Rules.Select(rule => rule is DenyAgentToolRule dat
@@ -245,6 +259,85 @@ public sealed class AorgParser
             {
                 _importStack.Remove(cycleKey);
             }
+        }
+    }
+
+    /// <summary>
+    /// Rewrites an aliased lib's declarations so that references between them (type names, role/decision
+    /// identifiers) follow the `alias.Name` qualification applied to the declarations themselves.
+    /// </summary>
+    private sealed class LibQualifier
+    {
+        private readonly string? _alias;
+        private readonly HashSet<string> _localNames = new(StringComparer.Ordinal);
+
+        public LibQualifier(string? alias, ParsedLib lib)
+        {
+            _alias = string.IsNullOrEmpty(alias) ? null : alias;
+            foreach (var n in lib.Enums.Select(e => e.Name)
+                         .Concat(lib.Messages.Select(m => m.Name))
+                         .Concat(lib.Tools.Select(t => t.Name))
+                         .Concat(lib.Externs.Select(x => x.Name))
+                         .Concat(lib.Judges.Select(j => j.Name))
+                         .Concat(lib.Decisions.Select(d => d.Name))
+                         .Concat(lib.Roles.Select(r => r.Name))
+                         .Concat(lib.Policies.Select(p => p.Name))
+                         .Concat(lib.Skills.Select(s => s.Name)))
+                _localNames.Add(n);
+            // Enum values are matched by bare name at runtime; never treat them as declaration references.
+            foreach (var v in lib.Enums.SelectMany(e => e.Values))
+                _localNames.Remove(v);
+        }
+
+        public string Name(string n) => _alias is null ? n : $"{_alias}.{n}";
+
+        public string Ref(string n) => _alias is not null && _localNames.Contains(n) ? Name(n) : n;
+
+        public string Type(string typeName) => _alias is null
+            ? typeName
+            : System.Text.RegularExpressions.Regex.Replace(typeName, @"[A-Za-z_][\w.]*", m => Ref(m.Value));
+
+        public IReadOnlyList<FieldDecl> Fields(IReadOnlyList<FieldDecl> fields) =>
+            fields.Select(f => f with { TypeName = Type(f.TypeName) }).ToList();
+
+        public Expr Expr(Expr e, IEnumerable<string> boundNames)
+        {
+            if (_alias is null) return e;
+            var bound = boundNames.ToHashSet(StringComparer.Ordinal);
+            Expr Walk(Expr x) => x switch
+            {
+                IdentExpr id when !bound.Contains(id.Name) => new IdentExpr(Ref(id.Name)),
+                MemberExpr m => m with { Target = Walk(m.Target) },
+                SetLiteralExpr set => new SetLiteralExpr(set.Elements.Select(Walk).ToList()),
+                UnaryExpr u => u with { Operand = Walk(u.Operand) },
+                BinaryExpr b => b with { Left = Walk(b.Left), Right = Walk(b.Right) },
+                CallExpr c => c with { Args = c.Args.Select(Walk).ToList() },
+                _ => x
+            };
+            return Walk(e);
+        }
+
+        public DecisionDecl Decision(DecisionDecl d)
+        {
+            if (_alias is null) return d;
+            var bound = d.Params.Select(p => p.Name).ToList();
+            return d with
+            {
+                Name = Name(d.Name),
+                Params = Fields(d.Params),
+                ReturnType = Type(d.ReturnType),
+                Rows = d.Rows.Select(r => new DecisionRow(Expr(r.Condition, bound), Expr(r.Result, bound))).ToList(),
+                Utility = d.Utility is null ? null : new UtilitySpec(
+                    d.Utility.HardConstraints.Select(c => Expr(c, bound)).ToList(),
+                    d.Utility.Terms.Select(t => t with { ValueExpr = Expr(t.ValueExpr, bound) }).ToList()),
+                Protocol = d.Protocol is null ? null : d.Protocol with
+                {
+                    ApproversDecisionName = d.Protocol.ApproversDecisionName is null ? null : Ref(d.Protocol.ApproversDecisionName),
+                    StaticApprovers = d.Protocol.StaticApprovers.Select(Ref).ToList(),
+                    Vetoers = d.Protocol.Vetoers.Select(Ref).ToList(),
+                    Consults = d.Protocol.Consults.Select(Ref).ToList()
+                }
+            };
         }
     }
 
@@ -414,7 +507,7 @@ public sealed class AorgParser
 
     private string ParseTypeName()
     {
-        var baseName = ExpectIdent();
+        var baseName = ExpectQualifiedIdent();
         if (Match("<"))
         {
             var inner = ParseTypeName();

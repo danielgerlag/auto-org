@@ -291,6 +291,7 @@ def handle_tck_request(
                 method=p["method"],
                 path=p["path"],
                 sender=p["sender"],
+                correlation_id=p.get("correlationId"),
                 idempotency_key=p["idempotencyKey"],
                 timestamp=p["timestamp"],
                 raw_body=p["rawBody"].encode("utf-8"),
@@ -427,6 +428,10 @@ def handle_tck_request(
             def acknowledge(self, actor_name: str, *args, **kwargs):
                 written_actors.add(actor_name)
                 return inner_store.acknowledge(actor_name, *args, **kwargs)
+            def try_claim_batch(self, *args, **kwargs):
+                return inner_store.try_claim_batch(*args, **kwargs)
+            def release_batch_claim(self, *args, **kwargs):
+                return inner_store.release_batch_claim(*args, **kwargs)
             def load_stale_pending_outboxes(self, *args, **kwargs):
                 return inner_store.load_stale_pending_outboxes(*args, **kwargs)
 

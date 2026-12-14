@@ -19,8 +19,8 @@ public sealed class ServerSecurityPolicy
     private readonly string? _adminApiKey;
     private readonly bool _jwtEnabled;
     private readonly string? _ingressSecret;
-    private readonly bool _ingressRequireTimestamp;
     private readonly int _ingressMaxSkewSeconds;
+    private readonly string _adminRole;
     private readonly IReadOnlyDictionary<string, IReadOnlyList<string>>? _rolePrincipals;
 
     public bool JwtEnabled => _jwtEnabled;
@@ -28,12 +28,15 @@ public sealed class ServerSecurityPolicy
     public bool ReadAuthRequired => !string.IsNullOrWhiteSpace(_adminApiKey) || _jwtEnabled;
     public bool IngressAuthRequired => !string.IsNullOrWhiteSpace(_ingressSecret);
 
+    /// <summary>JWT role claim that authorizes admin mutations. Set with <c>[server] admin_role</c>.</summary>
+    public const string DefaultAdminRole = "aorg-admin";
+
     public ServerSecurityPolicy(ServerBindingEntry? cfg)
     {
         _adminApiKey = string.IsNullOrWhiteSpace(cfg?.AdminApiKey) ? null : cfg.AdminApiKey;
         _jwtEnabled = !string.IsNullOrWhiteSpace(cfg?.OidcAuthority) || !string.IsNullOrWhiteSpace(cfg?.JwtHmacSecret);
         _ingressSecret = string.IsNullOrWhiteSpace(cfg?.IngressHmacSecret) ? null : cfg.IngressHmacSecret;
-        _ingressRequireTimestamp = cfg?.IngressRequireTimestamp ?? false;
+        _adminRole = string.IsNullOrWhiteSpace(cfg?.AdminRole) ? DefaultAdminRole : cfg.AdminRole.Trim();
         _ingressMaxSkewSeconds = cfg is { IngressMaxSkewSeconds: > 0 } ? cfg.IngressMaxSkewSeconds : 300;
         _rolePrincipals = cfg?.ApprovalRolePrincipals;
     }
@@ -127,77 +130,79 @@ public sealed class ServerSecurityPolicy
     }
 
     public static bool IsReservedInternalEnvelope(string? sender, string? msgType)
-        => string.Equals(sender, OrgStepKernel.TimerSender, StringComparison.Ordinal)
-            || string.Equals(sender, OrgStepKernel.ReminderSender, StringComparison.Ordinal)
-            || (msgType is not null && (msgType.StartsWith("__timer__:", StringComparison.Ordinal)
-                || msgType.StartsWith("__reminder__:", StringComparison.Ordinal)));
+        => ExternalIngressGuard.IsReservedInternalEnvelope(sender, msgType);
 
     public static bool ValidateExternalIngressEnvelope(OrgSpec spec, string? sender, string? msgType, out string error)
+        => ExternalIngressGuard.Validate(spec, sender, msgType, out error);
+
+    /// <summary>
+    /// Deny-by-default classification for the public data-plane port when <c>--admin-port</c> is set.
+    /// Only the public routes below are reachable there; every other path is admin-only. The path is
+    /// normalized first (empty segments from <c>//</c> and a trailing <c>/</c> are dropped, case-insensitive)
+    /// so <c>/v1/flights/</c> or <c>//ring</c> cannot slip past the check.
+    /// </summary>
+    public static bool IsAdminOrInternalPath(PathString path) => !IsPublicDataPlanePath(path);
+
+    public static bool IsPublicDataPlanePath(PathString path)
     {
-        if (IsReservedInternalEnvelope(sender, msgType))
+        var segs = (path.Value ?? "").Split('/', StringSplitOptions.RemoveEmptyEntries);
+        bool Is(int i, string value) => segs[i].Equals(value, StringComparison.OrdinalIgnoreCase);
+
+        switch (segs.Length)
         {
-            error = "Reserved internal timer/reminder envelopes cannot be submitted via external ingress.";
-            return false;
+            case 1:
+                // GET /healthz
+                return Is(0, "healthz");
+            case 3:
+                // POST /ingress/{target}/{msgType}, POST /v1/approvals/callback
+                return Is(0, "ingress") || (Is(0, "v1") && Is(1, "approvals") && Is(2, "callback"));
+            case 4:
+                // POST /v1/ingress/{target}/{msgType}, POST /v1/approvals/{requestId}/decide
+                return Is(0, "v1") && (Is(1, "ingress") || (Is(1, "approvals") && Is(3, "decide")));
+            case 5:
+                // POST /v1/orgs/{orgId}/approvals/callback
+                return Is(0, "v1") && Is(1, "orgs") && Is(3, "approvals") && Is(4, "callback");
+            case 6:
+                // POST /v1/orgs/{orgId}/ingress/{target}/{msgType}, POST /v1/orgs/{orgId}/approvals/{requestId}/decide
+                return Is(0, "v1") && Is(1, "orgs") && (Is(3, "ingress") || (Is(3, "approvals") && Is(5, "decide")));
+            default:
+                return false;
         }
-        if (string.Equals(msgType, "ApprovalGranted", StringComparison.Ordinal))
-        {
-            error = "ApprovalGranted cannot be submitted via external ingress; use the signed approvals endpoint.";
-            return false;
-        }
-        if (!string.IsNullOrEmpty(sender) && (
-            spec.Roles.Any(r => string.Equals(r.Name, sender, StringComparison.Ordinal))
-            || spec.Actors.Any(a => string.Equals(a.Name, sender, StringComparison.Ordinal))
-            || spec.Agents.Any(ag => string.Equals(ag.Name, sender, StringComparison.Ordinal))))
-        {
-            error = $"Internal principal '{sender}' cannot be spoofed via external ingress.";
-            return false;
-        }
-        error = "";
-        return true;
     }
 
-    public static bool IsAdminOrInternalPath(PathString path)
+    /// <summary>
+    /// Authorizes an admin mutation: control-plane deploy/upgrade/pause/resume/delete, memory curation,
+    /// and visualizer writes. Accepts the admin API key (<c>X-AutoOrg-Api-Key</c> or <c>Authorization: Bearer</c>),
+    /// the UI session cookie when <paramref name="allowSessionCookie"/> is true, or a verified JWT that carries the
+    /// <c>admin_role</c> role claim. The ingress HMAC never authorizes admin mutations. With no admin key and no JWT
+    /// issuer configured, the call is allowed only when every listener is bound to loopback.
+    /// </summary>
+    public bool AuthorizeAdmin(HttpContext ctx, bool allowSessionCookie)
     {
-        var p = path.Value ?? "";
-        if (p.StartsWith("/internal/", StringComparison.OrdinalIgnoreCase)) return true;
-        if (p.Equals("/ring", StringComparison.OrdinalIgnoreCase)) return true;
-        if (p.Equals("/v1/state", StringComparison.OrdinalIgnoreCase) || p.StartsWith("/v1/state/", StringComparison.OrdinalIgnoreCase)) return true;
-        if (p.StartsWith("/v1/memories/", StringComparison.OrdinalIgnoreCase)) return true;
-        if (p.Equals("/v1/flights", StringComparison.OrdinalIgnoreCase)) return true;
-        if (p.Equals("/v1/approvals/pending", StringComparison.OrdinalIgnoreCase)) return true;
-        if (p.Equals("/ui", StringComparison.OrdinalIgnoreCase) || p.StartsWith("/ui/", StringComparison.OrdinalIgnoreCase)) return true;
-        if (p.Equals("/docs", StringComparison.OrdinalIgnoreCase) || p.StartsWith("/docs/", StringComparison.OrdinalIgnoreCase)) return true;
-        if (p.Equals("/openapi.json", StringComparison.OrdinalIgnoreCase) || p.StartsWith("/openapi/", StringComparison.OrdinalIgnoreCase)) return true;
-        if (p.StartsWith("/api/", StringComparison.OrdinalIgnoreCase)) return true;
+        if (!ReadAuthRequired)
+            return LoopbackListenersOnly;
 
-        // Multi-org API mode: keep ONLY exact public data-plane routes on public port:
-        //   /v1/orgs/{orgId}/ingress/{target}/{msgType}
-        //   /v1/orgs/{orgId}/approvals/{requestId}/decide
-        //   /v1/orgs/{orgId}/approvals/callback
-        // Everything else under /v1/orgs (deploy/diff/upgrade/pause/resume/delete/state/memories/flights/pending) is admin-only!
-        if (p.Equals("/v1/orgs", StringComparison.OrdinalIgnoreCase)) return true;
-        if (p.StartsWith("/v1/orgs/", StringComparison.OrdinalIgnoreCase))
+        if (_adminApiKey is not null)
         {
-            var segs = p.Split('/', StringSplitOptions.RemoveEmptyEntries);
-            if (segs.Length == 6 && segs[3].Equals("ingress", StringComparison.OrdinalIgnoreCase))
-                return false;
-            if (segs.Length == 6 && segs[3].Equals("approvals", StringComparison.OrdinalIgnoreCase) && segs[5].Equals("decide", StringComparison.OrdinalIgnoreCase))
-                return false;
-            if (segs.Length == 5 && segs[3].Equals("approvals", StringComparison.OrdinalIgnoreCase) && segs[4].Equals("callback", StringComparison.OrdinalIgnoreCase))
-                return false;
-            return true;
+            if (FixedTimeEquals(ctx.Request.Headers["X-AutoOrg-Api-Key"].FirstOrDefault(), _adminApiKey))
+                return true;
+            var auth = ctx.Request.Headers.Authorization.FirstOrDefault();
+            if (!string.IsNullOrWhiteSpace(auth) && auth.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase)
+                && FixedTimeEquals(auth["Bearer ".Length..].Trim(), _adminApiKey))
+                return true;
+            if (allowSessionCookie && ctx.Request.Cookies.TryGetValue(SessionCookieName, out var cookie) && SessionCookieAuthorizes(cookie))
+                return true;
         }
-        return false;
+
+        return _jwtEnabled && ctx.User.Identity?.IsAuthenticated == true && JwtRoles(ctx).Contains(_adminRole);
     }
 
-    public bool AuthorizeControlPlaneMutation(HttpContext ctx, string? rawBody = null)
-    {
-        if (ReadAuthRequired)
-            return AuthorizeRead(ctx);
-        if (!string.IsNullOrWhiteSpace(_ingressSecret))
-            return VerifyRawWrite(ctx, rawBody ?? "");
-        return true;
-    }
+    public bool AuthorizeControlPlaneMutation(HttpContext ctx) => AuthorizeAdmin(ctx, allowSessionCookie: false);
+
+    public bool AuthorizeAdminWrite(HttpContext ctx) => AuthorizeAdmin(ctx, allowSessionCookie: true);
+
+    public const string AdminUnauthorizedError =
+        "Unauthorized. Send admin_api_key or a JWT with the admin role, or bind to localhost for local use.";
 
     /// <summary>
     /// Authorizes a decide or resolve call that is not using an approval HMAC verifier.
@@ -245,6 +250,23 @@ public sealed class ServerSecurityPolicy
     public bool LoopbackListenersOnly { get; private set; }
 
     public void UseListenerBind(string? bindHost) => LoopbackListenersOnly = IsLoopbackHost(bindHost);
+
+    /// <summary>
+    /// Refuses to start rendezvous clustering without a cluster secret unless every listener is bound to loopback.
+    /// The peer delivery endpoint accepts forwarded envelopes with any sender, so it must not be reachable unauthenticated.
+    /// </summary>
+    public static void RequireClusterSecret(bool rendezvousEnabled, string? clusterSecret, string? bindHost, string deliverPath)
+    {
+        if (!rendezvousEnabled || !string.IsNullOrWhiteSpace(clusterSecret))
+            return;
+        if (IsLoopbackHost(bindHost))
+        {
+            Console.Error.WriteLine($"[aorg-server] WARNING: --cluster rendezvous without --cluster-secret / AORG_CLUSTER_SECRET; {deliverPath} is unauthenticated (allowed because the server is bound to loopback).");
+            return;
+        }
+        throw new InvalidOperationException(
+            $"--cluster rendezvous requires --cluster-secret (or AORG_CLUSTER_SECRET) when bound to '{bindHost}'. Without it, {deliverPath} would accept unauthenticated envelopes from any network peer.");
+    }
 
     public static bool IsLoopbackHost(string? host)
     {
@@ -365,59 +387,72 @@ public sealed class ServerSecurityPolicy
         return Convert.ToHexString(hmac.ComputeHash(Encoding.UTF8.GetBytes($"aorg-ui|{exp}")));
     }
 
-    public bool VerifyRawWrite(HttpContext ctx, string rawBody)
-    {
-        if (string.IsNullOrWhiteSpace(_ingressSecret)) return true;
-        if (_jwtEnabled && ctx.User.Identity?.IsAuthenticated == true) return true;
-        var sig = ctx.Request.Headers["X-AutoOrg-Signature"].FirstOrDefault();
-        return SignedApprovalVerifier.VerifyWebhookSignature(_ingressSecret, Encoding.UTF8.GetBytes(rawBody), sig);
-    }
+    /// <summary>Admin write check kept for callers that pass the raw body; the body is not used.</summary>
+    public bool VerifyRawWrite(HttpContext ctx, string rawBody) => AuthorizeAdminWrite(ctx);
 
-    public bool VerifyIngress(
-        HttpContext ctx,
-        string rawBody,
-        string sender,
-        string? envelopeId,
-        out string error)
+    /// <summary>
+    /// Verifies <c>X-AutoOrg-Signature</c> on an ingress request when <c>ingress_hmac_secret</c> is set.
+    /// The signature must cover the canonical string from <see cref="SignedApprovalVerifier.ComputeIngressSignature"/>
+    /// with a fresh <c>X-AutoOrg-Timestamp</c>; a body-only signature or a missing timestamp is refused.
+    /// The signed sender, correlation id, and idempotency key are resolved from the request the same way the
+    /// ingress handlers resolve them (see <see cref="ResolveSignedIngressFields"/>).
+    /// </summary>
+    public bool VerifyIngress(HttpContext ctx, string rawBody, out string error)
     {
         error = "";
         if (string.IsNullOrWhiteSpace(_ingressSecret)) return true;
 
         var sigHeader = ctx.Request.Headers["X-AutoOrg-Signature"].FirstOrDefault();
         var tsHeader = ctx.Request.Headers["X-AutoOrg-Timestamp"].FirstOrDefault();
-        var rawBytes = Encoding.UTF8.GetBytes(rawBody);
-
-        if (_ingressRequireTimestamp || !string.IsNullOrWhiteSpace(tsHeader))
+        if (string.IsNullOrWhiteSpace(tsHeader))
         {
-            if (string.IsNullOrWhiteSpace(tsHeader))
-            {
-                error = "Missing required X-AutoOrg-Timestamp header.";
-                return false;
-            }
-            var idemHeader = ctx.Request.Headers["X-Idempotency-Key"].FirstOrDefault()
-                ?? ctx.Request.Headers["Idempotency-Key"].FirstOrDefault()
-                ?? envelopeId;
-            var ok = SignedApprovalVerifier.VerifyIngressSignature(
-                _ingressSecret,
-                ctx.Request.Method,
-                ctx.Request.Path.Value ?? "/",
-                sender,
-                idemHeader,
-                tsHeader,
-                rawBytes,
-                sigHeader,
-                _ingressMaxSkewSeconds);
-            if (!ok)
-                error = "Invalid or expired timestamped X-AutoOrg-Signature.";
-            return ok;
-        }
-
-        if (!SignedApprovalVerifier.VerifyWebhookSignature(_ingressSecret, rawBytes, sigHeader))
-        {
-            error = "Invalid or missing X-AutoOrg-Signature.";
+            error = "Missing required X-AutoOrg-Timestamp header.";
             return false;
         }
-        return true;
+
+        var (sender, correlationId, idempotencyKey) = ResolveSignedIngressFields(ctx, rawBody);
+        var ok = SignedApprovalVerifier.VerifyIngressSignature(
+            _ingressSecret,
+            ctx.Request.Method,
+            ctx.Request.Path.Value ?? "/",
+            sender,
+            correlationId,
+            idempotencyKey,
+            tsHeader,
+            Encoding.UTF8.GetBytes(rawBody),
+            sigHeader,
+            _ingressMaxSkewSeconds);
+        if (!ok)
+            error = "Invalid or expired timestamped X-AutoOrg-Signature.";
+        return ok;
+    }
+
+    /// <summary>Overload kept for existing callers; the signed fields are always resolved from the request.</summary>
+    public bool VerifyIngress(HttpContext ctx, string rawBody, string sender, string? envelopeId, out string error)
+        => VerifyIngress(ctx, rawBody, out error);
+
+    /// <summary>
+    /// Resolves the signed ingress fields: body <c>sender</c>, else <c>X-Sender</c>, else <c>External</c>;
+    /// body <c>correlationId</c>, else <c>X-Correlation-Id</c>, else empty; body <c>envelopeId</c>, else
+    /// <c>X-Idempotency-Key</c>, else <c>Idempotency-Key</c>, else empty.
+    /// </summary>
+    public static (string Sender, string CorrelationId, string IdempotencyKey) ResolveSignedIngressFields(HttpContext ctx, string rawBody)
+    {
+        string? bodySender = null, bodyCorr = null, bodyEnv = null;
+        if (ServerJsonHelpers.TryParseJsonObject(rawBody, out var obj, out _) && obj is not null)
+        {
+            bodySender = BodyString(obj, "sender");
+            bodyCorr = BodyString(obj, "correlationId");
+            bodyEnv = BodyString(obj, "envelopeId");
+        }
+        var headers = ctx.Request.Headers;
+        return (
+            bodySender ?? headers["X-Sender"].FirstOrDefault() ?? "External",
+            bodyCorr ?? headers["X-Correlation-Id"].FirstOrDefault() ?? "",
+            bodyEnv ?? headers["X-Idempotency-Key"].FirstOrDefault() ?? headers["Idempotency-Key"].FirstOrDefault() ?? "");
+
+        static string? BodyString(System.Text.Json.Nodes.JsonObject o, string name)
+            => o[name] is System.Text.Json.Nodes.JsonValue v && v.TryGetValue<string>(out var str) ? str : null;
     }
 
     public bool TryAuthorizeJwtApproval(HttpContext ctx, string roleName, out string principalId, out string error)
@@ -435,13 +470,7 @@ public sealed class ServerSecurityPolicy
             ?? ctx.User.FindFirst("sub")?.Value
             ?? "jwt-principal";
 
-        var jwtRoles = ctx.User.FindAll("roles")
-            .Concat(ctx.User.FindAll(ClaimTypes.Role))
-            .Concat(ctx.User.FindAll("role"))
-            .Select(c => c.Value)
-            .ToHashSet(StringComparer.OrdinalIgnoreCase);
-
-        if (jwtRoles.Contains(roleName))
+        if (JwtRoles(ctx).Contains(roleName))
             return true;
 
         if (_rolePrincipals is not null && _rolePrincipals.TryGetValue(roleName, out var allowed))
@@ -459,6 +488,13 @@ public sealed class ServerSecurityPolicy
         error = $"JWT principal '{principalId}' lacks role claim '{roleName}'.";
         return false;
     }
+
+    private static HashSet<string> JwtRoles(HttpContext ctx)
+        => ctx.User.FindAll("roles")
+            .Concat(ctx.User.FindAll(ClaimTypes.Role))
+            .Concat(ctx.User.FindAll("role"))
+            .Select(c => c.Value)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
     private static bool MatchesPrincipalPattern(string pattern, string principalId)
     {

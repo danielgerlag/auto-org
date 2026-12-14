@@ -235,7 +235,8 @@ public sealed class CosmosKvMemoryBackend : IMemoryStoreBackend
 public sealed class CosmosActorStateStore : IActorStateStore
 {
     private readonly Container _container;
-    public string Capabilities => "durable Cosmos item; conditional atomic record mutation; single-writer turns; at-least-once delivery";
+    private readonly ConditionalBatchLeases _leases;
+    public string Capabilities => "durable Cosmos item; conditional atomic record mutation; ETag-conditional outbox leases; single-writer turns; at-least-once delivery";
 
     private sealed class ActorDoc
     {
@@ -248,6 +249,7 @@ public sealed class CosmosActorStateStore : IActorStateStore
     {
         var db = client.CreateDatabaseIfNotExistsAsync(database).GetAwaiter().GetResult().Database;
         _container = db.CreateContainerIfNotExistsAsync(new ContainerProperties(container, "/pk")).GetAwaiter().GetResult().Container;
+        _leases = new ConditionalBatchLeases(new CosmosBatchLeaseRecords(_container));
     }
 
     public async Task<IReadOnlyList<ActorPersistedEntry>> LoadAllAsync(
@@ -255,7 +257,7 @@ public sealed class CosmosActorStateStore : IActorStateStore
         CancellationToken ct = default)
     {
         var results = new List<ActorPersistedEntry>();
-        using var iter = _container.GetItemQueryIterator<ActorDoc>(new QueryDefinition("SELECT * FROM c"));
+        using var iter = _container.GetItemQueryIterator<ActorDoc>(new QueryDefinition("SELECT * FROM c WHERE IS_DEFINED(c.payloadJson)"));
         while (iter.HasMoreResults)
         {
             foreach (var doc in await iter.ReadNextAsync(ct).ConfigureAwait(false))
@@ -309,12 +311,87 @@ public sealed class CosmosActorStateStore : IActorStateStore
         }
     }
 
-    public Task AcknowledgeAsync(
+    public async Task AcknowledgeAsync(
         string actorName,
         string key,
         string batchId,
         CancellationToken ct = default)
-        => MutateAsync(actorName, key, raw => raw is null ? null : ActorStateCodec.RemoveBatch(raw, batchId), ct);
+    {
+        await MutateAsync(actorName, key, raw => raw is null ? null : ActorStateCodec.RemoveBatch(raw, batchId), ct).ConfigureAwait(false);
+        await _leases.ForgetAsync(actorName, key, batchId, ct).ConfigureAwait(false);
+    }
+
+    public async Task<IReadOnlyList<ActorPersistedEntry>> LoadStalePendingOutboxesAsync(
+        IReadOnlyDictionary<string, ActorDecl> actors, TimeSpan minAge, CancellationToken ct = default)
+        => await _leases.FilterUnleasedStaleAsync(await LoadAllAsync(actors, ct).ConfigureAwait(false), minAge, ct).ConfigureAwait(false);
+
+    public Task<bool> TryClaimBatchAsync(string actorName, string key, string batchId, string owner, TimeSpan lease, CancellationToken ct = default)
+        => _leases.TryClaimAsync(actorName, key, batchId, owner, lease, ct);
+
+    public Task ReleaseBatchClaimAsync(string actorName, string key, string batchId, string owner, CancellationToken ct = default)
+        => _leases.ReleaseAsync(actorName, key, batchId, owner, ct);
+}
+
+/// <summary>
+/// Outbox lease items stored beside the actor items (same container and partition), told apart by an id
+/// containing <c>~</c>, which <see cref="CosmosKvMemoryBackend.SanitizeId"/> never produces.
+/// </summary>
+internal sealed class CosmosBatchLeaseRecords(Container container) : IBatchLeaseRecords
+{
+    private sealed class ClaimDoc
+    {
+        public string id { get; set; } = "";
+        public string pk { get; set; } = "";
+        public string claimedBy { get; set; } = "";
+        public long claimedUntilMs { get; set; }
+    }
+
+    private static string Id(string key, string batchId)
+        => "outbox-claim~" + CosmosKvMemoryBackend.SanitizeId(key) + "~" + CosmosKvMemoryBackend.SanitizeId(batchId);
+
+    public async Task<BatchLeaseRecord?> ReadAsync(string actorName, string key, string batchId, CancellationToken ct)
+    {
+        try
+        {
+            var response = await container.ReadItemAsync<ClaimDoc>(Id(key, batchId), new PartitionKey(actorName), cancellationToken: ct).ConfigureAwait(false);
+            return new BatchLeaseRecord(response.Resource.claimedBy, DateTimeOffset.FromUnixTimeMilliseconds(response.Resource.claimedUntilMs), response.ETag);
+        }
+        catch (CosmosException ex) when (ex.StatusCode == HttpStatusCode.NotFound) { return null; }
+    }
+
+    public async Task<bool> TryCreateAsync(string actorName, string key, string batchId, string owner, DateTimeOffset until, CancellationToken ct)
+    {
+        try
+        {
+            await container.CreateItemAsync(Doc(actorName, key, batchId, owner, until), new PartitionKey(actorName), cancellationToken: ct).ConfigureAwait(false);
+            return true;
+        }
+        catch (CosmosException ex) when (ex.StatusCode == HttpStatusCode.Conflict) { return false; }
+    }
+
+    public async Task<bool> TryReplaceAsync(string actorName, string key, string batchId, string owner, DateTimeOffset until, string etag, CancellationToken ct)
+    {
+        try
+        {
+            await container.ReplaceItemAsync(Doc(actorName, key, batchId, owner, until), Id(key, batchId), new PartitionKey(actorName),
+                new ItemRequestOptions { IfMatchEtag = etag }, ct).ConfigureAwait(false);
+            return true;
+        }
+        catch (CosmosException ex) when (ex.StatusCode is HttpStatusCode.PreconditionFailed or HttpStatusCode.NotFound) { return false; }
+    }
+
+    public async Task DeleteAsync(string actorName, string key, string batchId, string? etag, CancellationToken ct)
+    {
+        try
+        {
+            await container.DeleteItemAsync<ClaimDoc>(Id(key, batchId), new PartitionKey(actorName),
+                etag is null ? null : new ItemRequestOptions { IfMatchEtag = etag }, ct).ConfigureAwait(false);
+        }
+        catch (CosmosException ex) when (ex.StatusCode is HttpStatusCode.PreconditionFailed or HttpStatusCode.NotFound) { }
+    }
+
+    private static ClaimDoc Doc(string actorName, string key, string batchId, string owner, DateTimeOffset until)
+        => new() { id = Id(key, batchId), pk = actorName, claimedBy = owner, claimedUntilMs = until.ToUnixTimeMilliseconds() };
 }
 
 public sealed class CosmosAgentThreadStore : IAgentThreadStore

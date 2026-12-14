@@ -39,7 +39,7 @@ def test_fastapi_guide_owns_checkpointer_and_resumes_real_human_gate(tmp_path):
         evaluate=lambda *args: ({"status": "Ok", "prompt_injection": 0.01}, "safe", 0),
     )
     engine.agent_runner = SimpleNamespace(
-        run_agent=lambda corr, sender, agent, message, payload: ([{
+        run_agent=lambda corr, sender, agent, message, payload, **_: ([{
             "envelope_id": f"draft-{corr}", "sender": agent["name"], "target": "RefundGateActor",
             "msg_type": "DraftResolution",
             "payload": {"ticket_id": corr, "reply": "Escalating", "refund_usd": 250},

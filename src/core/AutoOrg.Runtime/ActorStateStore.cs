@@ -40,12 +40,131 @@ public interface IActorStateStore
         }).Where(e => e.PendingBatches.Count > 0).ToArray();
     }
     Task CommitAsync(string actorName, string key, ActorInstanceState state, ActorDeliveryBatch? batch = null, CancellationToken ct = default);
+    /// <summary>
+    /// Removes a delivered batch and any delivery lease on it.
+    /// </summary>
     Task AcknowledgeAsync(string actorName, string key, string batchId, CancellationToken ct = default);
+    /// <summary>
+    /// Leases a pending batch to one deliverer until <paramref name="lease"/> elapses. Succeeds when the batch is
+    /// unclaimed, its lease expired, or <paramref name="owner"/> already holds it (renewal). Stores shared across
+    /// processes must implement this; the default only suits stores that a single process can see.
+    /// </summary>
+    Task<bool> TryClaimBatchAsync(string actorName, string key, string batchId, string owner, TimeSpan lease, CancellationToken ct = default)
+        => Task.FromResult(true);
+    /// <summary>Drops <paramref name="owner"/>'s lease so another deliverer can retry the batch immediately.</summary>
+    Task ReleaseBatchClaimAsync(string actorName, string key, string batchId, string owner, CancellationToken ct = default)
+        => Task.CompletedTask;
+}
+
+/// <summary>
+/// Process-local batch leases for stores that only one process mutates.
+/// </summary>
+public sealed class BatchLeaseTable
+{
+    private readonly Dictionary<(string Actor, string Key, string Batch), (string Owner, DateTimeOffset Until)> _leases = new();
+
+    public bool TryClaim(string actorName, string key, string batchId, string owner, TimeSpan lease, DateTimeOffset now)
+    {
+        lock (_leases)
+        {
+            var id = (actorName, key, batchId);
+            if (_leases.TryGetValue(id, out var held) && held.Owner != owner && held.Until > now)
+                return false;
+            _leases[id] = (owner, now + lease);
+            return true;
+        }
+    }
+
+    public void Release(string actorName, string key, string batchId, string? owner = null)
+    {
+        lock (_leases)
+        {
+            var id = (actorName, key, batchId);
+            if (_leases.TryGetValue(id, out var held) && (owner is null || held.Owner == owner))
+                _leases.Remove(id);
+        }
+    }
+}
+
+/// <summary>One stored batch lease and the version token that guards its next conditional write.</summary>
+public sealed record BatchLeaseRecord(string Owner, DateTimeOffset Until, string ETag);
+
+/// <summary>
+/// Lease records in a store with optimistic concurrency (Cosmos item ETags, Azure Table entity ETags).
+/// </summary>
+public interface IBatchLeaseRecords
+{
+    Task<BatchLeaseRecord?> ReadAsync(string actorName, string key, string batchId, CancellationToken ct);
+    /// <summary>Inserts a lease; false when a record for the batch already exists.</summary>
+    Task<bool> TryCreateAsync(string actorName, string key, string batchId, string owner, DateTimeOffset until, CancellationToken ct);
+    /// <summary>Replaces a lease if it still carries <paramref name="etag"/>; false when it changed or vanished.</summary>
+    Task<bool> TryReplaceAsync(string actorName, string key, string batchId, string owner, DateTimeOffset until, string etag, CancellationToken ct);
+    /// <summary>Deletes a lease, only if it still carries <paramref name="etag"/> when one is given. Missing records are ignored.</summary>
+    Task DeleteAsync(string actorName, string key, string batchId, string? etag, CancellationToken ct);
+}
+
+/// <summary>
+/// Cross-process batch leases over <see cref="IBatchLeaseRecords"/>, with the semantics of the Postgres
+/// <c>autoorg_outbox_claims</c> upsert: a claim succeeds when no lease exists, the lease expired, or the caller
+/// already holds it (renewal). Every write is conditional, so two deliverers racing for one batch cannot both win.
+/// Expiry uses the local clock of each process, so pods need loosely synchronized clocks relative to the lease length.
+/// </summary>
+public sealed class ConditionalBatchLeases(IBatchLeaseRecords records, TimeProvider? timeProvider = null)
+{
+    private readonly TimeProvider _time = timeProvider ?? TimeProvider.System;
+
+    public async Task<bool> TryClaimAsync(string actorName, string key, string batchId, string owner, TimeSpan lease, CancellationToken ct)
+    {
+        var now = _time.GetUtcNow();
+        var until = now + (lease < TimeSpan.FromSeconds(1) ? TimeSpan.FromSeconds(1) : lease);
+        var current = await records.ReadAsync(actorName, key, batchId, ct).ConfigureAwait(false);
+        if (current is null)
+            return await records.TryCreateAsync(actorName, key, batchId, owner, until, ct).ConfigureAwait(false);
+        if (current.Owner != owner && current.Until > now)
+            return false;
+        return await records.TryReplaceAsync(actorName, key, batchId, owner, until, current.ETag, ct).ConfigureAwait(false);
+    }
+
+    public async Task ReleaseAsync(string actorName, string key, string batchId, string owner, CancellationToken ct)
+    {
+        var current = await records.ReadAsync(actorName, key, batchId, ct).ConfigureAwait(false);
+        if (current is not null && current.Owner == owner)
+            await records.DeleteAsync(actorName, key, batchId, current.ETag, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>Drops whatever lease the batch has; called once the batch is acknowledged.</summary>
+    public Task ForgetAsync(string actorName, string key, string batchId, CancellationToken ct)
+        => records.DeleteAsync(actorName, key, batchId, null, ct);
+
+    public async Task<bool> IsHeldAsync(string actorName, string key, string batchId, CancellationToken ct)
+        => await records.ReadAsync(actorName, key, batchId, ct).ConfigureAwait(false) is { } current && current.Until > _time.GetUtcNow();
+
+    /// <summary>
+    /// Stale-outbox scan for a store with conditional leases: batches older than <paramref name="minAge"/> whose
+    /// lease is absent or expired, so the reaper leaves batches a live deliverer is still renewing alone.
+    /// </summary>
+    public async Task<IReadOnlyList<ActorPersistedEntry>> FilterUnleasedStaleAsync(
+        IReadOnlyList<ActorPersistedEntry> entries, TimeSpan minAge, CancellationToken ct)
+    {
+        var cutoff = _time.GetUtcNow() - minAge;
+        var result = new List<ActorPersistedEntry>();
+        foreach (var entry in entries)
+        {
+            var open = new List<ActorDeliveryBatch>();
+            foreach (var batch in entry.PendingBatches.Where(b => b.CreatedAtUtc <= cutoff))
+                if (!await IsHeldAsync(entry.ActorName, entry.Key, batch.BatchId, ct).ConfigureAwait(false))
+                    open.Add(batch);
+            if (open.Count > 0)
+                result.Add(entry with { PendingBatches = open });
+        }
+        return result;
+    }
 }
 
 public sealed class InMemoryActorStateStore : IActorStateStore
 {
     private readonly ConcurrentDictionary<(string, string), string> _store = new();
+    private readonly BatchLeaseTable _leases = new();
     public string Capabilities => "volatile; single-writer turns; atomic state/batch mutation; at-least-once delivery";
     public Task<IReadOnlyList<ActorPersistedEntry>> LoadAllAsync(IReadOnlyDictionary<string, ActorDecl> actors, CancellationToken ct = default)
         => Task.FromResult<IReadOnlyList<ActorPersistedEntry>>(_store.Values.Select(s => ActorStateCodec.DeserializeEntry(s))
@@ -63,6 +182,14 @@ public sealed class InMemoryActorStateStore : IActorStateStore
     {
         while (_store.TryGetValue((actorName, key), out var raw))
             if (_store.TryUpdate((actorName, key), ActorStateCodec.RemoveBatch(raw, batchId), raw)) break;
+        _leases.Release(actorName, key, batchId);
+        return Task.CompletedTask;
+    }
+    public Task<bool> TryClaimBatchAsync(string actorName, string key, string batchId, string owner, TimeSpan lease, CancellationToken ct = default)
+        => Task.FromResult(_leases.TryClaim(actorName, key, batchId, owner, lease, DateTimeOffset.UtcNow));
+    public Task ReleaseBatchClaimAsync(string actorName, string key, string batchId, string owner, CancellationToken ct = default)
+    {
+        _leases.Release(actorName, key, batchId, owner);
         return Task.CompletedTask;
     }
 }
@@ -71,6 +198,8 @@ public sealed class JsonDirActorStateStore : IActorStateStore
 {
     private readonly string _rootDir;
     private static readonly ConcurrentDictionary<string, object> Gates = new(StringComparer.Ordinal);
+    private static readonly ConcurrentDictionary<string, BatchLeaseTable> Leases = new(StringComparer.Ordinal);
+    private BatchLeaseTable LeaseTable => Leases.GetOrAdd(_rootDir, _ => new());
     public string Capabilities => "durable atomic file replacement; same-process mutation gates; single-writer turns; at-least-once delivery";
     public JsonDirActorStateStore(string rootDir)
     {
@@ -112,6 +241,14 @@ public sealed class JsonDirActorStateStore : IActorStateStore
         var path = FilePath(actorName, key);
         lock (Gates.GetOrAdd(path, _ => new()))
             if (File.Exists(path)) AtomicFileIO.WriteAllTextAtomic(path, ActorStateCodec.RemoveBatch(File.ReadAllText(path), batchId));
+        LeaseTable.Release(actorName, key, batchId);
+        return Task.CompletedTask;
+    }
+    public Task<bool> TryClaimBatchAsync(string actorName, string key, string batchId, string owner, TimeSpan lease, CancellationToken ct = default)
+        => Task.FromResult(LeaseTable.TryClaim(actorName, key, batchId, owner, lease, DateTimeOffset.UtcNow));
+    public Task ReleaseBatchClaimAsync(string actorName, string key, string batchId, string owner, CancellationToken ct = default)
+    {
+        LeaseTable.Release(actorName, key, batchId, owner);
         return Task.CompletedTask;
     }
     private string FilePath(string actor, string key)

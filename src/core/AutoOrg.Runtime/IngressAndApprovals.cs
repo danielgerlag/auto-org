@@ -3,6 +3,7 @@ using System.Net;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using AutoOrg.Core;
 
 namespace AutoOrg.Runtime;
@@ -15,30 +16,69 @@ public sealed record SignedApprovalDecision(
     string PrincipalId,
     bool Approved,
     string Reason,
-    string SignatureHex);
+    string SignatureHex)
+{
+    /// <summary>
+    /// The gate this decision answers (the pending listing's <c>requestId</c>). Selects the gate; with
+    /// <see cref="ExpiresAtUnix"/> it is also part of the signed payload.
+    /// </summary>
+    public string? RequestId { get; init; }
+    /// <summary>The gated actor instance key. Signed together with <see cref="RequestId"/>.</summary>
+    public string? ActorKey { get; init; }
+    /// <summary>
+    /// Unix seconds after which the decision is refused. Its presence selects the gate-bound
+    /// <c>autoorg.approval.v2</c> signature, which also covers <see cref="RequestId"/> and <see cref="ActorKey"/>.
+    /// </summary>
+    public long? ExpiresAtUnix { get; init; }
+
+    public bool IsGateBound => ExpiresAtUnix is not null;
+}
 
 /// <summary>
 /// Cryptographically verifies out-of-band human role approvals (`Manager`, `TechLead`, `Founder`)
 /// by checking BOTH principal-to-role authorization (e.g., Entra ID UPN / OIDC email / `*@domain`)
 /// AND constant-time HMAC-SHA256 signature over the exact hash-pinned approval tuple.
-/// Canonical payload matches Python's `SignedApprovalVerifier` bit-for-bit.
+/// <para>
+/// Gate-bound (v2) decisions sign
+/// <c>("autoorg.approval.v2", org, correlation, actor, actorKey, role, boundHash, requestId, principal, approved, expiresAtUnix)</c>,
+/// so a signature answers one gate only and stops working at its expiry. Legacy (v1) decisions sign
+/// <c>(org, correlation, actor, role, boundHash, principal, approved)</c>, matching Python's
+/// <c>SignedApprovalVerifier</c> bit-for-bit; they are accepted unless <c>requireGateBound</c> is set.
+/// </para>
+/// Brokers call <see cref="TryConsume"/> once a decision resolves a gate so the same signature cannot answer another one.
 /// </summary>
 public sealed class SignedApprovalVerifier
 {
+    private const string GateBoundDomain = "autoorg.approval.v2";
+    private static readonly TimeSpan LegacyConsumedRetention = TimeSpan.FromDays(30);
+
     private readonly string _orgName;
     private readonly byte[] _secretKey;
     private readonly bool _enforceRolePolicy;
     private readonly Dictionary<string, HashSet<string>> _rolePrincipals;
+    private readonly bool _requireGateBound;
+    private readonly TimeProvider _time;
+    private readonly IApprovalSignatureLedger _consumed;
 
+    /// <param name="consumedSignatures">
+    /// Where used signatures are recorded. Defaults to a process-local ledger; pass a shared durable one so replay
+    /// protection survives restarts and spans replicas.
+    /// </param>
     public SignedApprovalVerifier(
         string orgName,
         string hmacSecret,
-        IReadOnlyDictionary<string, IEnumerable<string>>? rolePrincipals = null)
+        IReadOnlyDictionary<string, IEnumerable<string>>? rolePrincipals = null,
+        bool requireGateBound = false,
+        TimeProvider? timeProvider = null,
+        IApprovalSignatureLedger? consumedSignatures = null)
     {
         if (string.IsNullOrWhiteSpace(hmacSecret))
             throw new ArgumentException("HMAC secret must not be empty.", nameof(hmacSecret));
         _orgName = orgName;
         _secretKey = Encoding.UTF8.GetBytes(hmacSecret);
+        _requireGateBound = requireGateBound;
+        _time = timeProvider ?? TimeProvider.System;
+        _consumed = consumedSignatures ?? new InMemoryApprovalSignatureLedger();
         _enforceRolePolicy = rolePrincipals is not null;
         _rolePrincipals = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
         if (rolePrincipals is not null)
@@ -64,6 +104,64 @@ public sealed class SignedApprovalVerifier
         var mac = HMACSHA256.HashData(_secretKey, Encoding.UTF8.GetBytes(canonical));
         return Convert.ToHexString(mac).ToLowerInvariant();
     }
+
+    /// <summary>Signs a gate-bound (v2) decision for one pending gate.</summary>
+    public string SignGate(
+        string correlationId,
+        string actorName,
+        string actorKey,
+        string roleName,
+        string boundHash,
+        string requestId,
+        string principalId,
+        bool approved,
+        long expiresAtUnix)
+    {
+        var canonical = EncodeLengthPrefixed(
+            GateBoundDomain, _orgName, correlationId, actorName, actorKey, roleName, boundHash, requestId,
+            principalId, approved ? "true" : "false", expiresAtUnix.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        var mac = HMACSHA256.HashData(_secretKey, Encoding.UTF8.GetBytes(canonical));
+        return Convert.ToHexString(mac).ToLowerInvariant();
+    }
+
+    /// <summary>
+    /// Records a verified decision as used by the gate it names. Returns false when the same signature is already
+    /// recorded for another gate; a retry for the same gate (same <c>RequestId</c>) succeeds.
+    /// The record is kept until the decision's <c>expiresAt</c> (v2) or for a fixed retention (legacy v1).
+    /// </summary>
+    public bool TryConsume(SignedApprovalDecision decision, out string error)
+    {
+        var holder = string.IsNullOrEmpty(decision.RequestId) ? Guid.NewGuid().ToString("N") : decision.RequestId;
+        var now = _time.GetUtcNow();
+        var retainUntil = decision.ExpiresAtUnix is { } exp
+            ? DateTimeOffset.FromUnixTimeSeconds(exp)
+            : now + LegacyConsumedRetention;
+        if (!_consumed.TryRecord(SignatureId(decision), holder, retainUntil, now))
+        {
+            error = "Approval decision signature was already used.";
+            return false;
+        }
+        error = "";
+        return true;
+    }
+
+    public bool IsConsumed(SignedApprovalDecision decision)
+        => _consumed.Contains(SignatureId(decision), _time.GetUtcNow());
+
+    /// <summary>
+    /// Verifies a decision and records its signature as used, the shared path for every endpoint that resolves a gate
+    /// directly. <paramref name="conflict"/> is set when the signature was valid but already used.
+    /// </summary>
+    public bool TryAccept(SignedApprovalDecision decision, out string error, out bool conflict)
+    {
+        conflict = false;
+        if (!TryVerify(decision, out error))
+            return false;
+        conflict = !TryConsume(decision, out error);
+        return !conflict;
+    }
+
+    private static string SignatureId(SignedApprovalDecision decision) => decision.SignatureHex.Trim().ToLowerInvariant();
 
     private static bool MatchesPrincipalPattern(string pattern, string principalId)
     {
@@ -104,9 +202,34 @@ public sealed class SignedApprovalVerifier
             }
         }
 
-        var expectedHex = Sign(
-            decision.CorrelationId, decision.ActorName, decision.RoleName,
-            decision.BoundHash, decision.PrincipalId, decision.Approved);
+        string expectedHex;
+        if (decision.ExpiresAtUnix is { } expiresAt)
+        {
+            if (string.IsNullOrWhiteSpace(decision.RequestId) || string.IsNullOrWhiteSpace(decision.ActorKey))
+            {
+                error = "Gate-bound approval decisions require requestId and actorKey.";
+                return false;
+            }
+            if (_time.GetUtcNow().ToUnixTimeSeconds() > expiresAt)
+            {
+                error = "Approval decision has expired.";
+                return false;
+            }
+            expectedHex = SignGate(
+                decision.CorrelationId, decision.ActorName, decision.ActorKey, decision.RoleName, decision.BoundHash,
+                decision.RequestId, decision.PrincipalId, decision.Approved, expiresAt);
+        }
+        else if (_requireGateBound)
+        {
+            error = "Approval decisions must be gate-bound (requestId, actorKey, expiresAt).";
+            return false;
+        }
+        else
+        {
+            expectedHex = Sign(
+                decision.CorrelationId, decision.ActorName, decision.RoleName,
+                decision.BoundHash, decision.PrincipalId, decision.Approved);
+        }
 
         byte[] expectedBytes, providedBytes;
         try
@@ -141,45 +264,117 @@ public sealed class SignedApprovalVerifier
         return expected.Length == actual.Length && CryptographicOperations.FixedTimeEquals(expected, actual);
     }
 
+    /// <summary>
+    /// Canonical ingress signature shared by every runtime:
+    /// <c>"sha256=" + lowerhex(HMAC-SHA256(secret, LP(METHOD, path, sender, correlationId, idempotencyKey, timestamp) + "\n" + rawBody))</c>,
+    /// where <c>LP</c> joins each field as <c>{utf8ByteLength}:{value}</c> with <c>;</c>. Absent optional fields are empty strings.
+    /// </summary>
     public static string ComputeIngressSignature(
         string secret,
         string method,
         string path,
         string sender,
+        string? correlationId,
         string? idempotencyKey,
-        string? timestamp,
+        string timestamp,
         ReadOnlySpan<byte> rawBody)
     {
         var prefix = Encoding.UTF8.GetBytes(
-            EncodeLengthPrefixed(method.ToUpperInvariant(), path, sender, idempotencyKey ?? "", timestamp ?? "") + "\n");
+            EncodeLengthPrefixed(method.ToUpperInvariant(), path, sender, correlationId ?? "", idempotencyKey ?? "", timestamp) + "\n");
         var combined = new byte[prefix.Length + rawBody.Length];
         prefix.CopyTo(combined, 0);
         rawBody.CopyTo(combined.AsSpan(prefix.Length));
         return ComputeWebhookSignature(secret, combined);
     }
 
+    /// <summary>
+    /// Verifies a canonical ingress signature. The timestamp is required and must be a Unix-seconds
+    /// value within <paramref name="maxSkewSeconds"/> of now, so a captured request cannot be replayed later.
+    /// </summary>
     public static bool VerifyIngressSignature(
         string secret,
         string method,
         string path,
         string sender,
+        string? correlationId,
         string? idempotencyKey,
         string? timestamp,
         ReadOnlySpan<byte> rawBody,
         string? headerValue,
         int maxSkewSeconds = 300)
     {
-        if (string.IsNullOrWhiteSpace(headerValue)) return false;
-        if (!string.IsNullOrWhiteSpace(timestamp))
-        {
-            if (!long.TryParse(timestamp.Trim(), out var unixSec)) return false;
-            var skew = Math.Abs(DateTimeOffset.UtcNow.ToUnixTimeSeconds() - unixSec);
-            if (skew > maxSkewSeconds) return false;
-        }
-        var expected = Encoding.ASCII.GetBytes(ComputeIngressSignature(secret, method, path, sender, idempotencyKey, timestamp, rawBody));
+        if (string.IsNullOrWhiteSpace(headerValue) || string.IsNullOrWhiteSpace(timestamp)) return false;
+        if (!long.TryParse(timestamp, System.Globalization.NumberStyles.AllowLeadingSign, System.Globalization.CultureInfo.InvariantCulture, out var unixSec)) return false;
+        var skew = Math.Abs(DateTimeOffset.UtcNow.ToUnixTimeSeconds() - unixSec);
+        if (skew > maxSkewSeconds) return false;
+        var expected = Encoding.ASCII.GetBytes(ComputeIngressSignature(secret, method, path, sender, correlationId, idempotencyKey, timestamp, rawBody));
         var actual = Encoding.ASCII.GetBytes(headerValue.Trim().ToLowerInvariant());
         return expected.Length == actual.Length && CryptographicOperations.FixedTimeEquals(expected, actual);
     }
+}
+
+/// <summary>Record of approval signatures that already resolved a gate.</summary>
+public interface IApprovalSignatureLedger
+{
+    /// <summary>
+    /// Atomically records <paramref name="signature"/> for <paramref name="holder"/> until <paramref name="retainUntil"/>.
+    /// False when it is already recorded, unexpired, for a different holder.
+    /// </summary>
+    bool TryRecord(string signature, string holder, DateTimeOffset retainUntil, DateTimeOffset now);
+    bool Contains(string signature, DateTimeOffset now);
+}
+
+/// <summary>Process-local, bounded signature ledger. Replay protection lasts until the process restarts.</summary>
+public sealed class InMemoryApprovalSignatureLedger : IApprovalSignatureLedger
+{
+    private const int MaxEntries = 100_000;
+    private readonly Dictionary<string, (string Holder, DateTimeOffset Until)> _entries = new(StringComparer.Ordinal);
+
+    public bool TryRecord(string signature, string holder, DateTimeOffset retainUntil, DateTimeOffset now)
+    {
+        lock (_entries)
+        {
+            if (_entries.TryGetValue(signature, out var existing) && existing.Until > now && existing.Holder != holder)
+                return false;
+            if (_entries.Count >= MaxEntries)
+            {
+                foreach (var stale in _entries.Where(kv => kv.Value.Until <= now).Select(kv => kv.Key).ToList())
+                    _entries.Remove(stale);
+                if (_entries.Count >= MaxEntries)
+                    _entries.Remove(_entries.MinBy(kv => kv.Value.Until).Key);
+            }
+            _entries[signature] = (holder, retainUntil);
+            return true;
+        }
+    }
+
+    public bool Contains(string signature, DateTimeOffset now)
+    {
+        lock (_entries)
+            return _entries.TryGetValue(signature, out var existing) && existing.Until > now;
+    }
+}
+
+/// <summary>
+/// Reads the gate-binding fields (<c>requestId</c>, <c>actorKey</c>, <c>expiresAt</c>) of a decide/resolve body,
+/// so a decision can address one gate and carry the gate-bound (v2) signature inputs.
+/// </summary>
+public static class ApprovalDecisionBinding
+{
+    public static long? ExpiresAt(JsonObject body)
+        => body["expiresAt"] is JsonValue v && v.TryGetValue<long>(out var unix) ? unix : null;
+
+    /// <summary>
+    /// <paramref name="requestId"/> and <paramref name="actorKey"/> are the addressed gate's values and win over the body,
+    /// so a signature for one gate cannot resolve another; pass null to take them from the body.
+    /// </summary>
+    public static SignedApprovalDecision Bind(SignedApprovalDecision decision, JsonObject body, string? requestId, string? actorKey)
+        => decision with
+        {
+            RequestId = requestId ?? body["requestId"]?.GetValue<string>(),
+            ActorKey = actorKey ?? body["actorKey"]?.GetValue<string>(),
+            ExpiresAtUnix = ExpiresAt(body)
+        };
 }
 
 /// <summary>
@@ -210,12 +405,24 @@ public sealed class WebhookHumanApprovalBroker : IHumanApprovalHandler, IDisposa
     public IReadOnlyList<HumanApprovalRequest> ListPending()
         => _pending.Values.Select(v => v.Request).ToList();
 
+    /// <summary>
+    /// Pending gates addressed by <paramref name="id"/>: the gate whose <see cref="HumanApprovalRequest.GateId"/> matches,
+    /// otherwise every gate in that correlation (legacy callbacks addressed gates by correlation id).
+    /// </summary>
+    public IReadOnlyList<HumanApprovalRequest> FindPending(string id)
+        => _pending.TryGetValue(id, out var gate)
+            ? [gate.Request]
+            : _pending.Values.Select(v => v.Request).Where(r => r.CorrelationId == id).ToList();
+
     public async Task<HumanApprovalDecision> RequestApprovalAsync(HumanApprovalRequest request, CancellationToken ct = default)
     {
         var tcs = new TaskCompletionSource<HumanApprovalDecision>(TaskCreationOptions.RunContinuationsAsynchronously);
         var entry = (request, tcs);
-        if (!_pending.TryAdd(request.CorrelationId, entry))
-            throw new InvalidOperationException($"An approval request is already pending for correlation '{request.CorrelationId}'.");
+        var gateId = request.GateId;
+        // A redelivered outbox effect asks for the same gate again: wait on the existing request instead of re-notifying.
+        var existing = _pending.GetOrAdd(gateId, entry);
+        if (!ReferenceEquals(existing.Tcs, tcs))
+            return await existing.Tcs.Task.WaitAsync(ct).ConfigureAwait(false);
 
         try
         {
@@ -226,9 +433,10 @@ public sealed class WebhookHumanApprovalBroker : IHumanApprovalHandler, IDisposa
                     "slack" => new
                     {
                         text = $"Approval required from {request.RoleName} for {request.ActorName}[{request.CorrelationId}] (hash={request.BoundHash})",
+                        request_id = gateId,
                         blocks = new object[]
                         {
-                            new { type = "section", text = new { type = "mrkdwn", text = $"*auto-org Governance Gate*\nRole: `{request.RoleName}` | Actor: `{request.ActorName}` | Correlation: `{request.CorrelationId}` | Hash: `{request.BoundHash}`" } }
+                            new { type = "section", text = new { type = "mrkdwn", text = $"*auto-org Governance Gate*\nRole: `{request.RoleName}` | Actor: `{request.ActorName}[{request.ActorKey}]` | Correlation: `{request.CorrelationId}` | Hash: `{request.BoundHash}` | Request: `{gateId}`" } }
                         }
                     },
                     "teams" => new
@@ -246,7 +454,7 @@ public sealed class WebhookHumanApprovalBroker : IHumanApprovalHandler, IDisposa
                                     body = new object[]
                                     {
                                         new { type = "TextBlock", text = $"auto-org Approval Required ({request.RoleName})", weight = "Bolder" },
-                                        new { type = "TextBlock", text = $"Actor: {request.ActorName} | Correlation: {request.CorrelationId} | Hash: {request.BoundHash}" }
+                                        new { type = "TextBlock", text = $"Actor: {request.ActorName}[{request.ActorKey}] | Correlation: {request.CorrelationId} | Hash: {request.BoundHash} | Request: {gateId}" }
                                     }
                                 }
                             }
@@ -255,8 +463,10 @@ public sealed class WebhookHumanApprovalBroker : IHumanApprovalHandler, IDisposa
                     _ => new
                     {
                         event_type = "approval_requested",
+                        request_id = gateId,
                         correlation_id = request.CorrelationId,
                         actor = request.ActorName,
+                        actor_key = request.ActorKey,
                         role = request.RoleName,
                         bound_hash = request.BoundHash,
                         actor_state = request.ActorStateSnapshot
@@ -276,37 +486,81 @@ public sealed class WebhookHumanApprovalBroker : IHumanApprovalHandler, IDisposa
         }
         finally
         {
-            _pending.TryRemove(new KeyValuePair<string, (HumanApprovalRequest, TaskCompletionSource<HumanApprovalDecision>)>(request.CorrelationId, entry));
+            _pending.TryRemove(new KeyValuePair<string, (HumanApprovalRequest, TaskCompletionSource<HumanApprovalDecision>)>(gateId, entry));
         }
     }
 
+    /// <summary>
+    /// Resolves one pending gate. A decision with <see cref="SignedApprovalDecision.RequestId"/> addresses that gate;
+    /// otherwise it must match exactly one pending gate on correlation, actor, role, bound hash (and actor key when given).
+    /// <paramref name="conflict"/> is set when the gate was already resolved, the signature was already used,
+    /// or a legacy decision matches several gates.
+    /// </summary>
     public bool TrySubmitSignedDecision(SignedApprovalDecision decision, out string error, out bool conflict)
     {
         conflict = false;
         if (!_verifier.TryVerify(decision, out error))
             return false;
-        if (!_pending.TryGetValue(decision.CorrelationId, out var entry))
+
+        KeyValuePair<string, (HumanApprovalRequest Request, TaskCompletionSource<HumanApprovalDecision> Tcs)> target;
+        if (!string.IsNullOrWhiteSpace(decision.RequestId))
         {
-            error = $"No pending approval for correlation '{decision.CorrelationId}'.";
-            return false;
+            if (!_pending.TryGetValue(decision.RequestId, out var byId))
+            {
+                error = $"No pending approval '{decision.RequestId}'.";
+                return false;
+            }
+            target = new(decision.RequestId, byId);
         }
-        if (!string.Equals(entry.Request.RoleName, decision.RoleName, StringComparison.Ordinal)
-            || !string.Equals(entry.Request.BoundHash, decision.BoundHash, StringComparison.Ordinal)
-            || !string.Equals(entry.Request.ActorName, decision.ActorName, StringComparison.Ordinal))
+        else
         {
-            error = "Decision role, actor, or bound hash does not match pending approval request.";
+            var matches = _pending.Where(kv => kv.Value.Request.CorrelationId == decision.CorrelationId
+                && (decision.ActorKey is null || kv.Value.Request.ActorKey == decision.ActorKey)
+                && MatchesTuple(kv.Value.Request, decision)).ToList();
+            if (matches.Count == 0)
+            {
+                error = _pending.Values.Any(v => v.Request.CorrelationId == decision.CorrelationId)
+                    ? "Decision role, actor, or bound hash does not match pending approval request."
+                    : $"No pending approval for correlation '{decision.CorrelationId}'.";
+                return false;
+            }
+            if (matches.Count > 1)
+            {
+                conflict = true;
+                error = $"Several approvals are pending for correlation '{decision.CorrelationId}' with this role and bound hash; address one by requestId.";
+                return false;
+            }
+            target = matches[0];
+        }
+
+        var request = target.Value.Request;
+        if (!string.Equals(request.CorrelationId, decision.CorrelationId, StringComparison.Ordinal)
+            || !MatchesTuple(request, decision)
+            || (decision.ActorKey is not null && !string.Equals(request.ActorKey, decision.ActorKey, StringComparison.Ordinal)))
+        {
+            error = "Decision correlation, role, actor, actor key, or bound hash does not match pending approval request.";
             return false;
         }
 
-        if (!_pending.TryRemove(new KeyValuePair<string, (HumanApprovalRequest, TaskCompletionSource<HumanApprovalDecision>)>(decision.CorrelationId, entry)))
+        if (!_verifier.TryConsume(decision, out error))
         {
             conflict = true;
-            error = $"Approval for correlation '{decision.CorrelationId}' was already resolved.";
             return false;
         }
-        entry.Tcs.TrySetResult(new HumanApprovalDecision(decision.Approved, decision.PrincipalId, decision.Reason));
+        if (!_pending.TryRemove(target))
+        {
+            conflict = true;
+            error = $"Approval '{target.Key}' was already resolved.";
+            return false;
+        }
+        target.Value.Tcs.TrySetResult(new HumanApprovalDecision(decision.Approved, decision.PrincipalId, decision.Reason));
         return true;
     }
+
+    private static bool MatchesTuple(HumanApprovalRequest request, SignedApprovalDecision decision)
+        => string.Equals(request.RoleName, decision.RoleName, StringComparison.Ordinal)
+           && string.Equals(request.BoundHash, decision.BoundHash, StringComparison.Ordinal)
+           && string.Equals(request.ActorName, decision.ActorName, StringComparison.Ordinal);
 
     public void Dispose() => _http.Dispose();
 }
@@ -494,7 +748,7 @@ public sealed class OrgHttpIngressHost : IAsyncDisposable
                 var inner = path["/approvals/".Length..^"/decide".Length];
                 if (string.IsNullOrWhiteSpace(inner) || inner.Contains('/'))
                 {
-                    await WriteJsonAsync(ctx.Response, 400, new { error = "Expected /approvals/{correlationId}/decide" }).ConfigureAwait(false);
+                    await WriteJsonAsync(ctx.Response, 400, new { error = "Expected /approvals/{correlationId|requestId}/decide" }).ConfigureAwait(false);
                     return;
                 }
                 var pathCorrId = Uri.UnescapeDataString(inner);
@@ -522,9 +776,10 @@ public sealed class OrgHttpIngressHost : IAsyncDisposable
                     await WriteJsonAsync(ctx.Response, 400, new { error = "Invalid decision JSON" }).ConfigureAwait(false);
                     return;
                 }
-                if (!string.Equals(pathCorrId, decision.CorrelationId, StringComparison.Ordinal))
+                if (!string.Equals(pathCorrId, decision.CorrelationId, StringComparison.Ordinal)
+                    && !string.Equals(pathCorrId, decision.RequestId, StringComparison.Ordinal))
                 {
-                    await WriteJsonAsync(ctx.Response, 400, new { error = "URL correlationId does not match body correlationId" }).ConfigureAwait(false);
+                    await WriteJsonAsync(ctx.Response, 400, new { error = "URL id does not match body correlationId or requestId" }).ConfigureAwait(false);
                     return;
                 }
                 if (!_approvalBroker.TrySubmitSignedDecision(decision, out var err, out var conflict))
@@ -551,7 +806,9 @@ public sealed class OrgHttpIngressHost : IAsyncDisposable
                 var ts = ctx.Request.Headers["X-AutoOrg-Timestamp"];
 
                 // Block internal governance & principal spoofing at the ingress boundary
-                if (string.Equals(msgType, "ApprovalGranted", StringComparison.Ordinal) || _internalPrincipals.Contains(sender))
+                if (string.Equals(msgType, ExternalIngressGuard.ApprovalGrantedMsgType, StringComparison.Ordinal)
+                    || ExternalIngressGuard.IsReservedInternalEnvelope(sender, msgType)
+                    || _internalPrincipals.Contains(sender))
                 {
                     await WriteJsonAsync(ctx.Response, 403, new { error = $"Ingress cannot spoof internal principal '{sender}' or governance message '{msgType}'." }).ConfigureAwait(false);
                     return;
@@ -571,7 +828,7 @@ public sealed class OrgHttpIngressHost : IAsyncDisposable
 
                 if (!string.IsNullOrWhiteSpace(_ingressHmacSecret)
                     && !SignedApprovalVerifier.VerifyIngressSignature(
-                        _ingressHmacSecret, method, path, sender, envId, ts, rawBody!, ctx.Request.Headers["X-AutoOrg-Signature"]))
+                        _ingressHmacSecret, method, path, sender, ctx.Request.Headers["X-Correlation-Id"], envId, ts, rawBody!, ctx.Request.Headers["X-AutoOrg-Signature"]))
                 {
                     await WriteJsonAsync(ctx.Response, 401, new { error = "Invalid webhook signature" }).ConfigureAwait(false);
                     return;

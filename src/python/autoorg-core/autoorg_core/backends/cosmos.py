@@ -4,10 +4,14 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 import json
 import math
+import time
 import uuid
 from typing import Any, Callable
 
-from ..actor_store import ActorStateStore, PersistedActorEntry, _deserialize_entry, serialize_actor_entry
+from ..actor_store import (
+    ActorLeaseLostError, ActorStateStore, ConditionalBatchClaims, LeaseLock, PersistedActorEntry,
+    _deserialize_entry, held_lease, serialize_actor_entry,
+)
 from ..memory_backends import MemoryBackendBase
 from .azure_storage import encode_azure_key
 from ..thread_store import ThreadStore
@@ -151,15 +155,71 @@ class CosmosKvMemoryBackend(MemoryBackendBase):
         return 1
 
 
-class CosmosActorStateStore(ActorStateStore):
+class CosmosActorStateStore(ConditionalBatchClaims, ActorStateStore):
+    """Actor records, their turn locks and outbox claims share one container and the actor's partition.
+    Lock and claim ids contain `~`, which `encode_azure_key` (the actor id encoding) never produces."""
+    is_distributed = True
     capabilities = {**ActorStateStore.capabilities, "durability": "conditional-item",
-                    "turn_coordination": "single-writer"}
+                    "turn_coordination": "lease-lock"}
+    lock_ttl_sec = 30.0
+    lock_wait_sec = 120.0
+
     def __init__(self, cfg: dict[str, Any]) -> None:
         self._container = _cosmos_container(cfg, "autoorg-actors")
 
     def load_all(self) -> list[PersistedActorEntry]:
-        items = list(self._container.query_items(query="SELECT * FROM c", enable_cross_partition_query=True))
+        items = list(self._container.query_items(
+            query="SELECT * FROM c WHERE IS_DEFINED(c.payloadJson)", enable_cross_partition_query=True))
         return [_deserialize_entry(json.loads(i["payloadJson"])) for i in items]
+
+    @staticmethod
+    def _lock_id(key: str) -> str:
+        return "actor-lock~" + encode_azure_key(key)
+
+    @classmethod
+    def _lock_doc(cls, actor_name: str, key: str, owner: str, expires_at: float) -> dict[str, Any]:
+        return {"id": cls._lock_id(key), "pk": actor_name, "kind": "actor_lock", "owner": owner,
+                "expiresAtMs": int(expires_at * 1000)}
+
+    def acquire_distributed_lock(self, actor_name: str, key: str):
+        from azure.core import MatchConditions
+        from azure.cosmos.exceptions import (
+            CosmosAccessConditionFailedError, CosmosResourceExistsError, CosmosResourceNotFoundError,
+        )
+        lock_id = self._lock_id(key)
+        lost = (CosmosAccessConditionFailedError, CosmosResourceExistsError, CosmosResourceNotFoundError)
+
+        def try_acquire(owner: str, expires_at: float) -> Any:
+            try:
+                cur = self._container.read_item(item=lock_id, partition_key=actor_name)
+            except CosmosResourceNotFoundError:
+                cur = None
+            try:
+                if cur is None:
+                    return self._container.create_item(self._lock_doc(actor_name, key, owner, expires_at))["_etag"]
+                if int(cur.get("expiresAtMs") or 0) > int(time.time() * 1000):
+                    return None
+                return self._container.replace_item(item=lock_id, body=self._lock_doc(actor_name, key, owner, expires_at),
+                                                    etag=cur["_etag"], match_condition=MatchConditions.IfNotModified)["_etag"]
+            except lost:
+                return None
+
+        def renew(etag: Any, owner: str, expires_at: float) -> Any:
+            try:
+                return self._container.replace_item(item=lock_id, body=self._lock_doc(actor_name, key, owner, expires_at),
+                                                    etag=etag, match_condition=MatchConditions.IfNotModified)["_etag"]
+            except lost:
+                return None
+
+        def release(etag: Any, owner: str) -> None:
+            try:
+                self._container.delete_item(item=lock_id, partition_key=actor_name, etag=etag,
+                                            match_condition=MatchConditions.IfNotModified)
+            except lost:
+                pass
+
+        return LeaseLock(f"{actor_name}/{key}", try_acquire, renew, release, self.lock_ttl_sec, self.lock_wait_sec,
+                         scope=(id(self), actor_name, key))
 
     def load_one(self, actor_name: str, key: str) -> PersistedActorEntry | None:
         from azure.cosmos.exceptions import CosmosResourceNotFoundError
@@ -171,8 +231,12 @@ class CosmosActorStateStore(ActorStateStore):
 
     def _mutate(self, actor_name: str, key: str, mutation: Callable) -> None:
         from azure.core import MatchConditions
-        from azure.cosmos.exceptions import CosmosResourceNotFoundError, CosmosResourceExistsError, CosmosAccessConditionFailedError
+        from azure.cosmos.exceptions import (
+            CosmosAccessConditionFailedError, CosmosBatchOperationError, CosmosResourceExistsError,
+            CosmosResourceNotFoundError,
+        )
         doc_id = encode_azure_key(key)
+        lease = held_lease((id(self), actor_name, key))
         for _ in range(32):
             try:
                 old = self._container.read_item(item=doc_id, partition_key=actor_name)
@@ -185,6 +249,32 @@ class CosmosActorStateStore(ActorStateStore):
                    "payloadJson": json.dumps(serialize_actor_entry(entry), allow_nan=False)}
             if len(json.dumps(doc).encode("utf-8")) > 2 * 1024 * 1024:
                 raise ValueError("Actor record exceeds Cosmos DB's 2 MiB item limit")
+            if lease is not None:
+                write = ("create", (doc,)) if old is None else ("replace", (doc_id, doc), {"if_match_etag": old["_etag"]})
+                committed = False
+
+                def fenced(handle: Any, owner: str, expires_at: float) -> Any:
+                    # The lock renewal and the actor write commit together or not at all.
+                    nonlocal committed
+                    try:
+                        results = self._container.execute_item_batch(
+                            [("replace", (self._lock_id(key), self._lock_doc(actor_name, key, owner, expires_at)),
+                              {"if_match_etag": handle}), write],
+                            partition_key=actor_name)
+                    except CosmosBatchOperationError as exc:
+                        if exc.error_index == 0 and exc.status_code in (404, 412):
+                            raise ActorLeaseLostError(
+                                f"Distributed actor lock '{actor_name}/{key}' was lost; the turn was not committed") from None
+                        if exc.status_code not in (404, 409, 412):
+                            raise
+                        return handle
+                    committed = True
+                    return results[0].get("eTag") or results[0]["resourceBody"]["_etag"]
+
+                lease.fenced_write(fenced)
+                if committed:
+                    return
+                continue
             try:
                 if old is None:
                     self._container.create_item(doc)
@@ -194,6 +284,52 @@ class CosmosActorStateStore(ActorStateStore):
             except (CosmosResourceExistsError, CosmosAccessConditionFailedError, CosmosResourceNotFoundError):
                 continue
         raise RuntimeError("Actor record changed repeatedly during conditional mutation")
+
+    # Outbox claims use the .NET CosmosBatchLeaseRecords id and fields, so mixed replicas share them.
+    @staticmethod
+    def _claim_id(key: str, batch_id: str) -> str:
+        return "outbox-claim~" + encode_azure_key(key) + "~" + encode_azure_key(batch_id)
+
+    @classmethod
+    def _claim_doc(cls, actor_name: str, key: str, batch_id: str, owner: str, until: float) -> dict[str, Any]:
+        return {"id": cls._claim_id(key, batch_id), "pk": actor_name, "claimedBy": owner,
+                "claimedUntilMs": int(until * 1000)}
+
+    def _read_claim(self, actor_name: str, key: str, batch_id: str) -> tuple[str, float, Any] | None:
+        from azure.cosmos.exceptions import CosmosResourceNotFoundError
+        try:
+            doc = self._container.read_item(item=self._claim_id(key, batch_id), partition_key=actor_name)
+        except CosmosResourceNotFoundError:
+            return None
+        return str(doc.get("claimedBy") or ""), int(doc.get("claimedUntilMs") or 0) / 1000.0, doc["_etag"]
+
+    def _create_claim(self, actor_name: str, key: str, batch_id: str, owner: str, until: float) -> bool:
+        from azure.cosmos.exceptions import CosmosResourceExistsError
+        try:
+            self._container.create_item(self._claim_doc(actor_name, key, batch_id, owner, until))
+            return True
+        except CosmosResourceExistsError:
+            return False
+
+    def _replace_claim(self, actor_name: str, key: str, batch_id: str, owner: str, until: float, etag: Any) -> bool:
+        from azure.core import MatchConditions
+        from azure.cosmos.exceptions import CosmosAccessConditionFailedError, CosmosResourceNotFoundError
+        try:
+            self._container.replace_item(item=self._claim_id(key, batch_id),
+                                         body=self._claim_doc(actor_name, key, batch_id, owner, until),
+                                         etag=etag, match_condition=MatchConditions.IfNotModified)
+            return True
+        except (CosmosAccessConditionFailedError, CosmosResourceNotFoundError):
+            return False
+
+    def _delete_claim(self, actor_name: str, key: str, batch_id: str, etag: Any | None) -> None:
+        from azure.core import MatchConditions
+        from azure.cosmos.exceptions import CosmosAccessConditionFailedError, CosmosResourceNotFoundError
+        conditional = {} if etag is None else {"etag": etag, "match_condition": MatchConditions.IfNotModified}
+        try:
+            self._container.delete_item(item=self._claim_id(key, batch_id), partition_key=actor_name, **conditional)
+        except (CosmosAccessConditionFailedError, CosmosResourceNotFoundError):
+            pass
 
 
 class CosmosThreadStore(ThreadStore):
@@ -251,9 +387,10 @@ class CosmosThreadStore(ThreadStore):
 
 
 class CosmosReminderStore:
-    """Azure Cosmos DB durable reminder store with optimistic `_etag` claims."""
+    """Azure Cosmos DB durable reminder store with optimistic `_etag` leases."""
 
     safety_reconcile_sec: float | None = 2.0
+    lease_sec: float = 60.0
 
     def __init__(self, cfg: dict[str, Any]) -> None:
         import threading
@@ -270,7 +407,37 @@ class CosmosReminderStore:
 
     @staticmethod
     def _doc_id(key: str, reminder_name: str) -> str:
+        # \x1f cannot be confused with user text, unlike the legacy "__" join ("a__b"+"c" == "a"+"b__c").
+        return encode_azure_key(f"{key}\x1f{reminder_name}")
+
+    @staticmethod
+    def _legacy_doc_id(key: str, reminder_name: str) -> str:
         return encode_azure_key(f"{key}__{reminder_name}")
+
+    def _read_doc(self, actor_name: str, key: str, reminder_name: str) -> dict[str, Any] | None:
+        """Reads the reminder under its current id, falling back to a legacy id that belongs to it."""
+        from azure.cosmos.exceptions import CosmosResourceNotFoundError
+        for doc_id in (self._doc_id(key, reminder_name), self._legacy_doc_id(key, reminder_name)):
+            try:
+                doc = self._container.read_item(item=doc_id, partition_key=actor_name)
+            except CosmosResourceNotFoundError:
+                continue
+            if doc.get("actorKey") == key and doc.get("reminderName") == reminder_name:
+                return doc
+        return None
+
+    def _delete_legacy(self, actor_name: str, key: str, reminder_name: str) -> None:
+        from azure.cosmos.exceptions import CosmosResourceNotFoundError
+        legacy_id = self._legacy_doc_id(key, reminder_name)
+        try:
+            doc = self._container.read_item(item=legacy_id, partition_key=actor_name)
+        except CosmosResourceNotFoundError:
+            return
+        if doc.get("actorKey") == key and doc.get("reminderName") == reminder_name:
+            try:
+                self._container.delete_item(item=legacy_id, partition_key=actor_name)
+            except CosmosResourceNotFoundError:
+                pass
 
     def schedule(
         self, actor_name: str, key: str, reminder_name: str,
@@ -290,6 +457,7 @@ class CosmosReminderStore:
             "periodMs": int(every_sec * 1000) if (every_sec and every_sec > 0) else None,
             "tickSeq": 0,
         })
+        self._delete_legacy(actor_name, key, reminder_name)
         with self._lock:
             listeners = list(self._listeners)
         for cb in listeners:
@@ -299,10 +467,12 @@ class CosmosReminderStore:
                 pass
 
     def cancel(self, actor_name: str, key: str, reminder_name: str) -> None:
+        from azure.cosmos.exceptions import CosmosResourceNotFoundError
         try:
             self._container.delete_item(item=self._doc_id(key, reminder_name), partition_key=actor_name)
-        except Exception:
+        except CosmosResourceNotFoundError:
             pass
+        self._delete_legacy(actor_name, key, reminder_name)
 
     def peek_next_due(self, actor_prefix: str | None = None) -> float | None:
         q = (
@@ -331,22 +501,36 @@ class CosmosReminderStore:
         claimed: list[DueReminderTick] = []
         for doc in list(self._container.query_items(query=q, parameters=params, enable_cross_partition_query=True)):
             etag = doc.get("_etag")
-            next_seq = int(doc.get("tickSeq") or 0) + 1
+            seq = int(doc.get("tickSeq") or 0)
             pms = doc.get("periodMs")
+            doc["nextDueEpochMs"] = now_ms + int(self.lease_sec * 1000)
             try:
-                if pms and int(pms) > 0:
-                    doc["tickSeq"] = next_seq
-                    doc["nextDueEpochMs"] = now_ms + int(pms)
-                    self._container.replace_item(item=doc["id"], body=doc, etag=etag, match_condition=self._match_conditions.IfNotModified)
-                else:
-                    self._container.delete_item(item=doc["id"], partition_key=doc["pk"], etag=etag, match_condition=self._match_conditions.IfNotModified)
-                claimed.append(DueReminderTick(
-                    doc["actorName"], doc["actorKey"], doc["reminderName"],
-                    doc["correlationId"], next_seq, str(doc.get("scheduleId") or ""),
-                ))
+                self._container.replace_item(item=doc["id"], body=doc, etag=etag, match_condition=self._match_conditions.IfNotModified)
             except Exception:
+                # Another claimer leased it first (ETag mismatch) or it was cancelled.
                 continue
+            claimed.append(DueReminderTick(
+                doc["actorName"], doc["actorKey"], doc["reminderName"],
+                doc["correlationId"], seq + 1, str(doc.get("scheduleId") or ""),
+                now_ms / 1000.0, int(pms) / 1000.0 if (pms and int(pms) > 0) else None,
+            ))
         return claimed
+
+    def complete(self, tick: Any) -> None:
+        from azure.cosmos.exceptions import CosmosAccessConditionFailedError, CosmosResourceNotFoundError
+        doc = self._read_doc(tick.actor_name, tick.key, tick.reminder_name)
+        if doc is None or str(doc.get("scheduleId") or "") != tick.schedule_id or int(doc.get("tickSeq") or 0) != tick.tick_seq - 1:
+            return
+        etag = doc.get("_etag")
+        try:
+            if tick.period_sec:
+                doc["tickSeq"] = tick.tick_seq
+                doc["nextDueEpochMs"] = int((tick.claimed_at + tick.period_sec) * 1000)
+                self._container.replace_item(item=doc["id"], body=doc, etag=etag, match_condition=self._match_conditions.IfNotModified)
+            else:
+                self._container.delete_item(item=doc["id"], partition_key=doc["pk"], etag=etag, match_condition=self._match_conditions.IfNotModified)
+        except (CosmosAccessConditionFailedError, CosmosResourceNotFoundError):
+            return
 
     def list_active(self, actor_prefix: str | None = None) -> list[Any]:
         from ..schedulers import ScheduledReminderInfo

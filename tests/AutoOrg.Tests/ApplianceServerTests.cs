@@ -35,6 +35,26 @@ public sealed class ApplianceServerTests
         return "sha256=" + Convert.ToHexString(mac).ToLowerInvariant();
     }
 
+    /// <summary>Adds the canonical timestamped ingress signature, resolving signed fields from the JSON body like the server does.</summary>
+    internal static void SignIngress(HttpRequestMessage req, string body, string secret)
+    {
+        string? Field(string name)
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(body);
+                return doc.RootElement.ValueKind == JsonValueKind.Object
+                    && doc.RootElement.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+            }
+            catch (JsonException) { return null; }
+        }
+        var path = req.RequestUri!.IsAbsoluteUri ? req.RequestUri.AbsolutePath : req.RequestUri.OriginalString;
+        var ts = DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString();
+        req.Headers.Add("X-AutoOrg-Timestamp", ts);
+        req.Headers.Add("X-AutoOrg-Signature", SignedApprovalVerifier.ComputeIngressSignature(
+            secret, req.Method.Method, path, Field("sender") ?? "External", Field("correlationId"), Field("envelopeId"), ts, Encoding.UTF8.GetBytes(body)));
+    }
+
     private const string ApplianceSpecV1 = """
         org ApplianceShop version "1.0.0" {
           msg PlaceOrder(order_id: Id, amount_usd: Int)
@@ -227,7 +247,7 @@ public sealed class ApplianceServerTests
             // 6. Send HMAC-signed low-value order -> HTTP extern returns 20 discount -> net=180 -> HTTP PayoutApi called with Idempotency-Key!
             using (var req = new HttpRequestMessage(HttpMethod.Post, "/v1/ingress/CheckoutActor/PlaceOrder"))
             {
-                req.Headers.Add("X-AutoOrg-Signature", ComputeHmac(lowBody, ingressSecret));
+                SignIngress(req, lowBody, ingressSecret);
                 req.Content = new StringContent(lowBody, Encoding.UTF8, "application/json");
                 var resp = await http.SendAsync(req);
                 resp.EnsureSuccessStatusCode();
@@ -263,7 +283,7 @@ public sealed class ApplianceServerTests
             });
             using (var req = new HttpRequestMessage(HttpMethod.Post, "/v1/ingress/CheckoutActor/PlaceOrder"))
             {
-                req.Headers.Add("X-AutoOrg-Signature", ComputeHmac(badBody, ingressSecret));
+                SignIngress(req, badBody, ingressSecret);
                 req.Content = new StringContent(badBody, Encoding.UTF8, "application/json");
                 var resp = await http.SendAsync(req);
                 Assert.Equal(HttpStatusCode.UnprocessableEntity, resp.StatusCode);
@@ -283,7 +303,7 @@ public sealed class ApplianceServerTests
             var hiTask = Task.Run(async () =>
             {
                 using var req = new HttpRequestMessage(HttpMethod.Post, "/v1/ingress/CheckoutActor/PlaceOrder");
-                req.Headers.Add("X-AutoOrg-Signature", ComputeHmac(hiBody, ingressSecret));
+                SignIngress(req, hiBody, ingressSecret);
                 req.Content = new StringContent(hiBody, Encoding.UTF8, "application/json");
                 return await http.SendAsync(req);
             });
@@ -577,12 +597,14 @@ public sealed class ApplianceServerTests
             await whApp.StartAsync();
 
             const string ingSecret = "ing-sec-999";
+            const string whAdminKey = "wh-admin-key-999";
             const string apprSecret = "appr-sec-999";
             const string egSecret = "eg-sec-999";
             var whToml = Path.Combine(tmpDir, "wh.toml");
             await File.WriteAllTextAsync(whToml, $"""
                 [server]
                 ingress_hmac_secret = "{ingSecret}"
+                admin_api_key = "{whAdminKey}"
                 egress_webhook_url = "http://127.0.0.1:{whPort}/egress"
                 egress_hmac_secret = "{egSecret}"
                 approval_mode = "webhook"
@@ -599,34 +621,37 @@ public sealed class ApplianceServerTests
             });
             await srv.App.StartAsync();
             using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{srvPort}") };
+            http.DefaultRequestHeaders.Add("X-AutoOrg-Api-Key", whAdminKey);
+            using var anonHttp = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{srvPort}") };
 
             // 3a. /internal/deliver MUST NOT be mapped when --cluster none (404)
             var intResp = await http.PostAsync("/internal/deliver", new StringContent("{}", Encoding.UTF8, "application/json"));
             Assert.Equal(HttpStatusCode.NotFound, intResp.StatusCode);
 
-            // 3b. --ui write endpoints MUST enforce ingress_hmac_secret (no auth bypass!)
-            var uiDispatchUnauth = await http.PostAsync("/api/dispatch", new StringContent("{}", Encoding.UTF8, "application/json"));
+            // 3b. --ui write endpoints and curation MUST require the admin credential (no auth bypass!)
+            var uiDispatchUnauth = await anonHttp.PostAsync("/api/dispatch", new StringContent("{}", Encoding.UTF8, "application/json"));
             Assert.Equal(HttpStatusCode.Unauthorized, uiDispatchUnauth.StatusCode);
-            var uiCurateUnauth = await http.PostAsync("/api/memory/OrderLog/curate", new StringContent("{}", Encoding.UTF8, "application/json"));
+            var uiCurateUnauth = await anonHttp.PostAsync("/api/memory/OrderLog/curate", new StringContent("{}", Encoding.UTF8, "application/json"));
             Assert.Equal(HttpStatusCode.Unauthorized, uiCurateUnauth.StatusCode);
-            var v1CurateUnauth = await http.PostAsync("/v1/memories/OrderLog/curate", new StringContent("{}", Encoding.UTF8, "application/json"));
+            var v1CurateUnauth = await anonHttp.PostAsync("/v1/memories/OrderLog/curate", new StringContent("{}", Encoding.UTF8, "application/json"));
             Assert.Equal(HttpStatusCode.Unauthorized, v1CurateUnauth.StatusCode);
 
-            // 3c. Unknown store curate with valid HMAC MUST return 404 (not 500!)
+            // 3c. The ingress HMAC does not authorize curation; the admin key does, and an unknown store returns 404 (not 500!)
             var curateBody = "{}";
             using (var req = new HttpRequestMessage(HttpMethod.Post, "/v1/memories/DoesNotExist/curate"))
             {
                 req.Headers.Add("X-AutoOrg-Signature", ComputeHmac(curateBody, ingSecret));
                 req.Content = new StringContent(curateBody, Encoding.UTF8, "application/json");
-                var resp = await http.SendAsync(req);
-                Assert.Equal(HttpStatusCode.NotFound, resp.StatusCode);
+                Assert.Equal(HttpStatusCode.Unauthorized, (await anonHttp.SendAsync(req)).StatusCode);
             }
+            var unknownCurate = await http.PostAsync("/v1/memories/DoesNotExist/curate", new StringContent(curateBody, Encoding.UTF8, "application/json"));
+            Assert.Equal(HttpStatusCode.NotFound, unknownCurate.StatusCode);
 
             // 3d. Malformed JSON on signed ingress MUST return 400 Bad Request (not 500!)
             var badJson = "{not-valid-json";
             using (var req = new HttpRequestMessage(HttpMethod.Post, "/v1/ingress/CheckoutActor/PlaceOrder"))
             {
-                req.Headers.Add("X-AutoOrg-Signature", ComputeHmac(badJson, ingSecret));
+                SignIngress(req, badJson, ingSecret);
                 req.Content = new StringContent(badJson, Encoding.UTF8, "application/json");
                 var resp = await http.SendAsync(req);
                 Assert.Equal(HttpStatusCode.BadRequest, resp.StatusCode);
@@ -643,7 +668,7 @@ public sealed class ApplianceServerTests
             var hiTask = Task.Run(async () =>
             {
                 using var req = new HttpRequestMessage(HttpMethod.Post, "/v1/ingress/CheckoutActor/PlaceOrder");
-                req.Headers.Add("X-AutoOrg-Signature", ComputeHmac(hiBody, ingSecret));
+                SignIngress(req, hiBody, ingSecret);
                 req.Content = new StringContent(hiBody, Encoding.UTF8, "application/json");
                 return await http.SendAsync(req);
             });
@@ -1046,7 +1071,7 @@ public sealed class ApplianceServerTests
 
             // 3b. Stale timestamp (10 min ago) MUST fail with 401 (replay protection!)
             var staleTs = (DateTimeOffset.UtcNow.ToUnixTimeSeconds() - 600).ToString();
-            var staleSig = SignedApprovalVerifier.ComputeIngressSignature(ingSecret, "POST", "/v1/ingress/CheckoutActor/PlaceOrder", "Gateway", "env-ts-1", staleTs, orderBytes);
+            var staleSig = SignedApprovalVerifier.ComputeIngressSignature(ingSecret, "POST", "/v1/ingress/CheckoutActor/PlaceOrder", "Gateway", "TS-ORD-1", "env-ts-1", staleTs, orderBytes);
             using (var staleReq = new HttpRequestMessage(HttpMethod.Post, "/v1/ingress/CheckoutActor/PlaceOrder"))
             {
                 staleReq.Headers.Add("X-AutoOrg-Timestamp", staleTs);
@@ -1057,7 +1082,7 @@ public sealed class ApplianceServerTests
 
             // 3c. Fresh timestamped signature succeeds and parks high-value order on FinanceLead gate!
             var freshTs = DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString();
-            var freshSig = SignedApprovalVerifier.ComputeIngressSignature(ingSecret, "POST", "/v1/ingress/CheckoutActor/PlaceOrder", "Gateway", "env-ts-1", freshTs, orderBytes);
+            var freshSig = SignedApprovalVerifier.ComputeIngressSignature(ingSecret, "POST", "/v1/ingress/CheckoutActor/PlaceOrder", "Gateway", "TS-ORD-1", "env-ts-1", freshTs, orderBytes);
             var ingressTask = Task.Run(async () =>
             {
                 using var freshReq = new HttpRequestMessage(HttpMethod.Post, "/v1/ingress/CheckoutActor/PlaceOrder");

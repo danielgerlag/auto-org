@@ -47,6 +47,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
     private TaskCompletionSource<bool>? _turnsDrainedTcs;
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _actorLocks = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _threadLocks = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, byte> _deliveringBatches = new(StringComparer.Ordinal);
     private readonly AsyncLocal<Queue<Func<Task>>?> _activeLocalQueue = new();
     private readonly List<FlightEvent> _flightLog = [];
     private readonly List<ExternalOutputEvent> _externalOutputs = [];
@@ -71,6 +72,13 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
     /// </summary>
     public IDistributedBudgetLedger? DistributedBudgetLedger { get; set; }
     public long DistributedBudgetReserveCents { get; set; } = 100;
+    /// <summary>
+    /// How long a delivery lease on a pending outbox batch lasts before another replica may redeliver it.
+    /// The holder renews it at a third of this interval while flushing, so long agent runs and approval waits keep it.
+    /// </summary>
+    public TimeSpan OutboxLeaseDuration { get; set; } = TimeSpan.FromSeconds(30);
+    /// <summary>Lease owner identity for this engine instance.</summary>
+    public string OutboxLeaseOwner { get; } = $"{Environment.MachineName}:{Environment.ProcessId}:{Guid.NewGuid():N}";
     public TimeSpan DistributedBudgetLeaseDuration { get; set; } = TimeSpan.FromMinutes(2);
     public IThreadCompactor? ThreadCompactor { get; set; }
     /// <summary>
@@ -414,7 +422,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
     public IReadOnlyList<string> GetAgentCapabilityToolNames(string agentName)
     {
         var ag = _agents[agentName];
-        return BuildAgentCapabilityTools("inspect", ag, () => { }, () => { }).Select(t => t.Name).ToList();
+        return BuildAgentCapabilityTools("inspect", "inspect", ag, () => { }, () => { }).Select(t => t.Name).ToList();
     }
 
     public IReadOnlyDictionary<string, object?>? GetActorState(string actorName, string key)
@@ -497,7 +505,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
         }
         else if (_agents.TryGetValue(env.Target, out var agent))
         {
-            await DispatchToAgentAsync(env.CorrelationId, env.Sender, agent, env.MsgType, env.Payload, ct);
+            await DispatchToAgentAsync(env.CorrelationId, env.EnvelopeId, env.Sender, agent, env.MsgType, env.Payload, ct);
         }
         else if (env.Target == "External")
         {
@@ -944,17 +952,145 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
         try
         {
             List<(ActorDecl Actor, string Key, ActorDeliveryBatch Batch)> descendants = [];
-            await FlushOutboxAsync(batch.CorrelationId, actor, key, batch, ct, descendants).ConfigureAwait(false);
-            foreach (var envelope in batch.ReplayEnvelopes)
-                await DispatchEnvelopeAsync(envelope, ct, descendants).ConfigureAwait(false);
-            if (!actor.IsStateless)
-                await ActorStore.AcknowledgeAsync(actor.Name, key, batch.BatchId, ct).ConfigureAwait(false);
+            if (actor.IsStateless)
+            {
+                await FlushOutboxAsync(batch.CorrelationId, actor, key, batch, ct, descendants).ConfigureAwait(false);
+                foreach (var envelope in batch.ReplayEnvelopes)
+                    await DispatchEnvelopeAsync(envelope, ct, descendants).ConfigureAwait(false);
+            }
+            else
+            {
+                await using var lease = await TryLeaseBatchAsync(actor, key, batch, ct).ConfigureAwait(false);
+                if (lease is null) return;
+                try
+                {
+                    // Losing the lease cancels this token: the new holder owns the remaining effects and the ack.
+                    var leaseCt = lease.Token;
+                    await FlushOutboxAsync(batch.CorrelationId, actor, key, batch, leaseCt, descendants).ConfigureAwait(false);
+                    foreach (var envelope in batch.ReplayEnvelopes)
+                        await DispatchEnvelopeAsync(envelope, leaseCt, descendants).ConfigureAwait(false);
+                    await ActorStore.AcknowledgeAsync(actor.Name, key, batch.BatchId, leaseCt).ConfigureAwait(false);
+                    lease.MarkAcknowledged();
+                }
+                catch (OperationCanceledException) when (lease.Lost && !ct.IsCancellationRequested)
+                {
+                    return;
+                }
+            }
             foreach (var child in descendants)
                 queue.Enqueue(() => DeliverBatchAsync(child.Actor, child.Key, child.Batch, ct));
             if (previousQueue is null)
                 while (queue.TryDequeue(out var next)) await next().ConfigureAwait(false);
         }
         finally { _activeLocalQueue.Value = previousQueue; }
+    }
+
+    /// <summary>
+    /// Takes exclusive delivery of a persisted batch: skips it when this engine is already flushing it or another
+    /// deliverer holds a live lease, and re-reads the store after claiming so a batch acknowledged since it was
+    /// loaded is never flushed again.
+    /// </summary>
+    private async Task<BatchDeliveryLease?> TryLeaseBatchAsync(ActorDecl actor, string key, ActorDeliveryBatch batch, CancellationToken ct)
+    {
+        var localId = $"{actor.Name}\n{key}\n{batch.BatchId}";
+        if (!_deliveringBatches.TryAdd(localId, 0)) return null;
+        bool claimed = false;
+        try
+        {
+            claimed = await ActorStore.TryClaimBatchAsync(actor.Name, key, batch.BatchId, OutboxLeaseOwner, OutboxLeaseDuration, ct).ConfigureAwait(false);
+            if (claimed)
+            {
+                var current = await ActorStore.LoadOneAsync(actor.Name, key, actor, ct).ConfigureAwait(false);
+                if (current is not null && current.PendingBatches.Any(b => b.BatchId == batch.BatchId))
+                    return new BatchDeliveryLease(this, actor.Name, key, batch.BatchId, batch.CorrelationId, localId, ct);
+                await ActorStore.ReleaseBatchClaimAsync(actor.Name, key, batch.BatchId, OutboxLeaseOwner, CancellationToken.None).ConfigureAwait(false);
+            }
+            _deliveringBatches.TryRemove(localId, out _);
+            return null;
+        }
+        catch
+        {
+            if (claimed)
+            {
+                try { await ActorStore.ReleaseBatchClaimAsync(actor.Name, key, batch.BatchId, OutboxLeaseOwner, CancellationToken.None).ConfigureAwait(false); } catch { }
+            }
+            _deliveringBatches.TryRemove(localId, out _);
+            throw;
+        }
+    }
+
+    private sealed class BatchDeliveryLease : IAsyncDisposable
+    {
+        private readonly OrgFabricEngine _engine;
+        private readonly string _actorName, _key, _batchId, _correlationId, _localId;
+        private readonly CancellationTokenSource _stopRenewal = new();
+        private readonly CancellationTokenSource _delivery;
+        private readonly Task _renewal;
+        private bool _acknowledged;
+        private volatile bool _lost;
+
+        public BatchDeliveryLease(OrgFabricEngine engine, string actorName, string key, string batchId, string correlationId, string localId, CancellationToken ct)
+        {
+            _delivery = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            _engine = engine;
+            _actorName = actorName;
+            _key = key;
+            _batchId = batchId;
+            _correlationId = correlationId;
+            _localId = localId;
+            _renewal = RenewAsync(_stopRenewal.Token);
+        }
+
+        public CancellationToken Token => _delivery.Token;
+        public bool Lost => _lost;
+        public void MarkAcknowledged() => _acknowledged = true;
+
+        private async Task RenewAsync(CancellationToken stop)
+        {
+            var period = TimeSpan.FromTicks(Math.Max(TimeSpan.FromMilliseconds(100).Ticks, _engine.OutboxLeaseDuration.Ticks / 3));
+            try
+            {
+                while (true)
+                {
+                    await Task.Delay(period, _engine.TimeProvider, stop).ConfigureAwait(false);
+                    bool held;
+                    try
+                    {
+                        held = await _engine.ActorStore.TryClaimBatchAsync(
+                            _actorName, _key, _batchId, _engine.OutboxLeaseOwner, _engine.OutboxLeaseDuration, stop).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (stop.IsCancellationRequested) { return; }
+                    catch { continue; }
+                    if (!held)
+                    {
+                        _lost = true;
+                        _engine.RecordFlight(_correlationId, $"{_actorName}[{_key}]", "OUTBOX_LEASE_LOST",
+                            $"batch {_batchId} lease was taken by another deliverer; stopping delivery");
+                        _delivery.Cancel();
+                        return;
+                    }
+                }
+            }
+            catch (OperationCanceledException) { }
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            _stopRenewal.Cancel();
+            await _renewal.ConfigureAwait(false);
+            _stopRenewal.Dispose();
+            _delivery.Dispose();
+            try
+            {
+                if (!_acknowledged && !_lost)
+                    await _engine.ActorStore.ReleaseBatchClaimAsync(_actorName, _key, _batchId, _engine.OutboxLeaseOwner, CancellationToken.None).ConfigureAwait(false);
+            }
+            catch { /* the lease expires on its own */ }
+            finally
+            {
+                _engine._deliveringBatches.TryRemove(_localId, out _);
+            }
+        }
     }
 
     private async Task FlushOutboxAsync(
@@ -1112,6 +1248,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
 
     private async Task DispatchToAgentAsync(
         string corrId,
+        string inboundEnvelopeId,
         string sender,
         AgentDecl agent,
         string msgType,
@@ -1163,7 +1300,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
         bool emittedValidMessage = false;
         int toolCallsUsed = 0;
 
-        var aiTools = BuildAgentCapabilityTools(corrId, agent, () => emittedValidMessage = true, () => toolCallsUsed++);
+        var aiTools = BuildAgentCapabilityTools(corrId, inboundEnvelopeId, agent, () => emittedValidMessage = true, () => toolCallsUsed++);
 
         var memoryContextLines = new List<string>();
         foreach (var mgb in agent.MemoryGroups)
@@ -1468,13 +1605,19 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
     private IChatClient? TryCreateChatClient(ModelTierBinding tier)
         => TryFindDriver(EffectiveProvider(tier.Provider))?.TryCreateChatClient(tier);
 
+    internal static string AgentEmitEnvelopeId(string agentName, string inboundEnvelopeId, int ordinal)
+        => "agt_" + ActorStateCodec.Digest("autoorg.agent_emit.v1", agentName, inboundEnvelopeId,
+            ordinal.ToString(System.Globalization.CultureInfo.InvariantCulture))[..32];
+
     private IList<AITool> BuildAgentCapabilityTools(
         string corrId,
+        string inboundEnvelopeId,
         AgentDecl agent,
         Action markEmitted,
         Action countCall)
     {
         var list = new List<AITool>();
+        int emitOrdinal = 0;
 
         // 1. Typed `emit_<Msg>_to_<Target>` tools
         foreach (var route in agent.Emits)
@@ -1504,8 +1647,10 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
                         var outMap = new Dictionary<string, object?>(StringComparer.Ordinal);
                         foreach (var f in mdecl.Fields)
                             outMap[f.Name] = ExtractArg(args, f.Name, f.TypeName);
+                        // A redelivered activation re-emits the same ids, so receiving actors dedup the replay.
+                        var ordinal = Interlocked.Increment(ref emitOrdinal);
                         EnqueueForCorrelation(new OrgEnvelope(
-                            EnvelopeId: $"env_{Guid.NewGuid():N}"[..16],
+                            EnvelopeId: AgentEmitEnvelopeId(agent.Name, inboundEnvelopeId, ordinal),
                             CorrelationId: corrId,
                             Sender: agent.Name,
                             Target: target,

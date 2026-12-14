@@ -62,6 +62,40 @@ public sealed class PersistenceContractTests : IDisposable
         await store.AcknowledgeAsync(actorName, "k", b.BatchId);
     }
 
+    /// <summary>
+    /// Outbox lease contract for stores shared across processes. <paramref name="first"/> and <paramref name="second"/>
+    /// are separate store instances over the same data, standing in for two pods.
+    /// </summary>
+    internal static async Task AssertCrossProcessBatchLeases(IActorStateStore first, IActorStateStore second, string actorName)
+    {
+        var actors = new Dictionary<string, ActorDecl> { [actorName] = Actor };
+        var batch = Batch("lease-" + Guid.NewGuid().ToString("N")) with { CreatedAtUtc = DateTimeOffset.UtcNow - TimeSpan.FromHours(2) };
+        var id = batch.BatchId;
+        var lease = TimeSpan.FromSeconds(30);
+        await first.CommitAsync(actorName, "k", State(1), batch);
+
+        Assert.True(await first.TryClaimBatchAsync(actorName, "k", id, "pod-a", lease));
+        Assert.False(await second.TryClaimBatchAsync(actorName, "k", id, "pod-b", lease));
+        Assert.True(await first.TryClaimBatchAsync(actorName, "k", id, "pod-a", lease));
+        Assert.Empty(await second.LoadStalePendingOutboxesAsync(actors, TimeSpan.FromHours(1)));
+
+        await second.ReleaseBatchClaimAsync(actorName, "k", id, "pod-b");
+        Assert.False(await second.TryClaimBatchAsync(actorName, "k", id, "pod-b", lease));
+        await first.ReleaseBatchClaimAsync(actorName, "k", id, "pod-a");
+        Assert.Equal(id, Assert.Single(Assert.Single(await second.LoadStalePendingOutboxesAsync(actors, TimeSpan.FromHours(1))).PendingBatches).BatchId);
+
+        Assert.True(await second.TryClaimBatchAsync(actorName, "k", id, "pod-b", TimeSpan.FromSeconds(1)));
+        await Task.Delay(TimeSpan.FromSeconds(1.5));
+        Assert.True(await first.TryClaimBatchAsync(actorName, "k", id, "pod-a", lease));
+        Assert.False(await second.TryClaimBatchAsync(actorName, "k", id, "pod-b", lease));
+
+        await first.AcknowledgeAsync(actorName, "k", id);
+        Assert.Empty((await second.LoadOneAsync(actorName, "k", Actor))!.PendingBatches);
+        Assert.True(await second.TryClaimBatchAsync(actorName, "k", id, "pod-b", lease));
+        await second.ReleaseBatchClaimAsync(actorName, "k", id, "pod-b");
+        Assert.Single(await first.LoadAllAsync(actors));
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

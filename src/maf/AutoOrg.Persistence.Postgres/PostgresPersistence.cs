@@ -39,7 +39,7 @@ public static class PostgresPersistence
         });
     }
 
-    internal static void ExecuteSchemaDdl(PostgresConnectionSource db, string ddl)
+    public static void ExecuteSchemaDdl(PostgresConnectionSource db, string ddl)
     {
         using var conn = db.CreateConnection();
         conn.Open();
@@ -633,7 +633,7 @@ public sealed class PostgresActorStateStore : IActorStateStore
 {
     private readonly PostgresConnectionSource _db;
     public bool IsDistributed => true;
-    public string Capabilities => "durable PostgreSQL; advisory-locked turns; atomic current-record append/ack; at-least-once delivery";
+    public string Capabilities => "durable PostgreSQL; advisory-locked turns; atomic current-record append/ack; leased batch delivery; at-least-once delivery";
 
     public PostgresActorStateStore(string connectionString)
         : this(PostgresConnectionSource.ForConnectionString(connectionString)) { }
@@ -648,6 +648,14 @@ public sealed class PostgresActorStateStore : IActorStateStore
                 payload_json JSONB NOT NULL,
                 updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
                 PRIMARY KEY (actor_name, actor_key)
+            );
+            CREATE TABLE IF NOT EXISTS autoorg_outbox_claims (
+                actor_name TEXT NOT NULL,
+                actor_key TEXT NOT NULL,
+                batch_id TEXT NOT NULL,
+                claimed_by TEXT NOT NULL,
+                claimed_until TIMESTAMPTZ NOT NULL,
+                PRIMARY KEY (actor_name, actor_key, batch_id)
             );
             """);
     }
@@ -739,7 +747,11 @@ public sealed class PostgresActorStateStore : IActorStateStore
             FROM autoorg_actors
             WHERE EXISTS (
                 SELECT 1 FROM jsonb_array_elements(payload_json->'pending_batches') batch
-                WHERE (batch->>'created_at_utc')::timestamptz <= NOW() - (@sec * INTERVAL '1 second'))
+                WHERE (batch->>'created_at_utc')::timestamptz <= NOW() - (@sec * INTERVAL '1 second')
+                  AND NOT EXISTS (
+                      SELECT 1 FROM autoorg_outbox_claims c
+                      WHERE c.actor_name = autoorg_actors.actor_name AND c.actor_key = autoorg_actors.actor_key
+                        AND c.batch_id = batch->>'batch_id' AND c.claimed_until > NOW()))
             """, conn);
         cmd.Parameters.AddWithValue("sec", Math.Max(0, minAge.TotalSeconds));
         await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
@@ -788,15 +800,66 @@ public sealed class PostgresActorStateStore : IActorStateStore
         await using var conn = _db.CreateConnection();
         await conn.OpenAsync(ct).ConfigureAwait(false);
         await using var cmd = new NpgsqlCommand("""
-            UPDATE autoorg_actors
-            SET payload_json = jsonb_set(payload_json, '{pending_batches}',
-                COALESCE((SELECT jsonb_agg(b) FROM jsonb_array_elements(payload_json->'pending_batches') b
-                    WHERE b->>'batch_id' <> @id), '[]'::jsonb))
-            WHERE actor_name = @a AND actor_key = @k
+            WITH acked AS (
+                UPDATE autoorg_actors
+                SET payload_json = jsonb_set(payload_json, '{pending_batches}',
+                    COALESCE((SELECT jsonb_agg(b) FROM jsonb_array_elements(payload_json->'pending_batches') b
+                        WHERE b->>'batch_id' <> @id), '[]'::jsonb))
+                WHERE actor_name = @a AND actor_key = @k
+                RETURNING 1)
+            DELETE FROM autoorg_outbox_claims
+            WHERE actor_name = @a AND actor_key = @k AND batch_id = @id
             """, conn);
         cmd.Parameters.AddWithValue("a", actorName);
         cmd.Parameters.AddWithValue("k", key);
         cmd.Parameters.AddWithValue("id", batchId);
+        await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+    }
+
+    public async Task<bool> TryClaimBatchAsync(
+        string actorName,
+        string key,
+        string batchId,
+        string owner,
+        TimeSpan lease,
+        CancellationToken ct = default)
+    {
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var cmd = new NpgsqlCommand("""
+            INSERT INTO autoorg_outbox_claims (actor_name, actor_key, batch_id, claimed_by, claimed_until)
+            VALUES (@a, @k, @id, @o, NOW() + (@sec * INTERVAL '1 second'))
+            ON CONFLICT (actor_name, actor_key, batch_id) DO UPDATE
+                SET claimed_by = EXCLUDED.claimed_by, claimed_until = EXCLUDED.claimed_until
+                WHERE autoorg_outbox_claims.claimed_by = EXCLUDED.claimed_by
+                   OR autoorg_outbox_claims.claimed_until <= NOW()
+            RETURNING 1
+            """, conn);
+        cmd.Parameters.AddWithValue("a", actorName);
+        cmd.Parameters.AddWithValue("k", key);
+        cmd.Parameters.AddWithValue("id", batchId);
+        cmd.Parameters.AddWithValue("o", owner);
+        cmd.Parameters.AddWithValue("sec", Math.Max(1, lease.TotalSeconds));
+        return await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false) is not null;
+    }
+
+    public async Task ReleaseBatchClaimAsync(
+        string actorName,
+        string key,
+        string batchId,
+        string owner,
+        CancellationToken ct = default)
+    {
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var cmd = new NpgsqlCommand("""
+            DELETE FROM autoorg_outbox_claims
+            WHERE actor_name = @a AND actor_key = @k AND batch_id = @id AND claimed_by = @o
+            """, conn);
+        cmd.Parameters.AddWithValue("a", actorName);
+        cmd.Parameters.AddWithValue("k", key);
+        cmd.Parameters.AddWithValue("id", batchId);
+        cmd.Parameters.AddWithValue("o", owner);
         await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
     }
 }

@@ -63,7 +63,9 @@ decision RefundRoute(usd: Int, risk: Float) -> Str by table(first) {
 
 ### Continuous `tunable(default, min..max)`
 
-Any numeric threshold in a decision expression may be declared as `tunable(default, min..max)`. `DecisionIntervalProver` proves table completeness and uniqueness across the entire continuous interval `[min, max]`, so TOML `[tunables]` overrides and `aorg learn` updates remain formally safe without re-running model checking. Tunable keys are addressed as `"<DecisionName>#<0-based-index>"` (for example `"RefundRoute#0"`).
+Any numeric threshold in a decision expression may be declared as `tunable(default, min..max)`. `DecisionIntervalProver` proves table completeness and uniqueness across the entire continuous interval `[min, max]`, so TOML `[tunables]` overrides and `aorg learn` updates remain formally safe without re-running model checking. Tunable keys are addressed as `"<DecisionName>#<0-based-index>"` (for example `"RefundRoute#0"`). Indices count every tunable in row order, conditions and results alike.
+
+The interval prover only proves conditions that compare a single `Int`/`Float` parameter against constants (literals, negated literals, tunables), combined with `&&`, `||`, `!`, `implies`, and equality or `in` tests over `Bool`/enum parameters. Anything else (`abs(x)`, `-x`, `x + y`, comparisons between two numeric parameters, unknown parameter types) is reported as unprovable rather than proved; use the Z3 verifier for those tables.
 
 ### Mode 2: Multi-objective utility (`by utility`)
 

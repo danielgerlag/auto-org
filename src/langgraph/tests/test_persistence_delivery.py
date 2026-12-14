@@ -192,6 +192,7 @@ def test_approval_suspension_retains_batch_and_original_fields_after_newer_state
     store.save_state("OrderActor", "key", current)
     seen = []
     if recover:
+        engine.close()  # the original deliverer stops, dropping its outbox lease
         restarted = AutoOrgLangGraphEngine(bundle, _config(tmp_path), actor_store=store,
             approval_handler=lambda request: (seen.append(request), {"approved": True})[1])
         assert restarted.recover_pending_outboxes() == 1
@@ -337,3 +338,129 @@ def test_wired_webhook_must_complete_before_source_ack(tmp_path, monkeypatch):
     assert engine.recover_pending_outboxes() == 1
     assert len(delivered) == 1
     assert engine.actor_store.load_one("OrderActor", "key").pending_batches == []
+
+
+def test_new_input_on_parked_correlation_keeps_gate_and_unknown_gate_is_not_resumed(tmp_path):
+    from autoorg.engine import ApprovalGateNotFoundError
+
+    store = InMemoryActorStateStore()
+    engine = AutoOrgLangGraphEngine(_approval_bundle(), _config(tmp_path), actor_store=store)
+    with pytest.raises(ApprovalGateNotFoundError):
+        engine.resume_approval("corr", {"approved": True})
+    assert "__interrupt__" in engine.submit_external("corr", "Client", "OrderActor", "PayOrder",
+                                                     {"order_id": "key", "amount_usd": 7}, envelope_id="first")
+    assert engine.recover_pending_outboxes() == 0
+    assert len(engine.pending_approval_requests("corr")) == 1
+
+    assert "__interrupt__" in engine.submit_external("corr", "Client", "OrderActor", "PayOrder",
+                                                     {"order_id": "other", "amount_usd": 7}, envelope_id="second")
+    assert sorted(r["key"] for r in engine.pending_approval_requests("corr")) == ["key", "other"]
+
+    engine.resume_approval("corr", {"approved": True}, match={"key": "key"})
+    assert store.load_one("OrderActor", "key").state.fields["paid"]
+    assert not store.load_one("OrderActor", "other").state.fields["paid"]
+    engine.resume_approval("corr", {"approved": True})
+    assert store.load_one("OrderActor", "other").state.fields["paid"]
+    assert store.load_one("OrderActor", "key").pending_batches == []
+    with pytest.raises(ApprovalGateNotFoundError):
+        engine.resume_approval("corr", {"approved": True})
+
+
+def test_reaper_skips_batches_leased_by_a_live_deliverer_and_rechecks_after_claim(tmp_path):
+    bundle = _approval_bundle()
+    store = InMemoryActorStateStore()
+    first = AutoOrgLangGraphEngine(bundle, _config(tmp_path), actor_store=store)
+    assert "__interrupt__" in first.submit_external("corr", "Client", "OrderActor", "PayOrder",
+                                                    {"order_id": "key", "amount_usd": 7}, envelope_id="in")
+    seen = []
+    second = AutoOrgLangGraphEngine(bundle, _config(tmp_path), actor_store=store,
+                                    approval_handler=lambda req: (seen.append(req), {"approved": True})[1])
+    assert second.recover_stale_distributed_outboxes(0) == 0
+    assert seen == [] and store.load_one("OrderActor", "key").pending_batches
+
+    # A batch acknowledged after the reaper loaded it is never flushed again.
+    stale_entries = store.load_all()
+    first.resume_approval("corr", {"approved": True})
+    assert store.load_one("OrderActor", "key").pending_batches == []
+    assert second._recover_entries(stale_entries) == 0 and seen == []
+
+    # A deliverer that stops renewing loses the batch to the reaper.
+    third = AutoOrgLangGraphEngine(bundle, _config(tmp_path), actor_store=store)
+    third.submit_external("corr2", "Client", "OrderActor", "PayOrder",
+                          {"order_id": "key2", "amount_usd": 7}, envelope_id="in2")
+    third.close()
+    assert second.recover_stale_distributed_outboxes(0) == 1
+    assert [r["key"] for r in seen] == ["key2"]
+    assert store.load_one("OrderActor", "key2").state.fields["paid"]
+
+
+def test_deliverer_that_lost_its_lease_neither_resumes_nor_acknowledges_the_batch(tmp_path):
+    bundle = _approval_bundle()
+    store = InMemoryActorStateStore()
+    first = AutoOrgLangGraphEngine(bundle, _config(tmp_path), actor_store=store)
+    assert "__interrupt__" in first.submit_external("corr", "Client", "OrderActor", "PayOrder",
+                                                    {"order_id": "key", "amount_usd": 7}, envelope_id="in")
+    batch_id = store.load_one("OrderActor", "key").pending_batches[0]["batch_id"]
+    # The first deliverer's lease lapses and another deliverer takes the batch over.
+    store.release_batch_claim("OrderActor", "key", batch_id, first.outbox_lease_owner)
+    assert store.try_claim_batch("OrderActor", "key", batch_id, "replacement", 60)
+
+    first.resume_approval("corr", {"approved": True})
+    kinds = [e["event_kind"] for e in first.flight_log]
+    assert "APPROVAL_ABANDONED" in kinds and "APPROVAL_GRANTED" not in kinds
+    assert not store.load_one("OrderActor", "key").state.fields.get("paid")
+    assert [b["batch_id"] for b in store.load_one("OrderActor", "key").pending_batches] == [batch_id]
+    assert not store.try_claim_batch("OrderActor", "key", batch_id, "third", 60)
+    assert first.pending_approval_requests("corr") == []
+    first.close()
+
+
+def test_owner_fenced_acknowledgement_keeps_the_new_holders_lease():
+    store = InMemoryActorStateStore()
+    batch = materialize_batch("Org", "Worker", "key", OrgEnvelope("in", "corr", "Client", "Worker", "Start", {}),
+                              ActorInstanceState({}), [{"kind": "escalate", "role": "R", "reason": "x"}], [],
+                              "a" * 64, [], None)
+    store.commit("Worker", "key", ActorInstanceState({}), batch)
+    assert store.try_claim_batch("Worker", "key", batch["batch_id"], "new-holder", 60)
+    store.acknowledge("Worker", "key", batch["batch_id"], owner="old-holder")
+    assert not store.try_claim_batch("Worker", "key", batch["batch_id"], "third", 60)
+    store.acknowledge("Worker", "key", batch["batch_id"], owner="new-holder")
+    assert store.try_claim_batch("Worker", "key", batch["batch_id"], "third", 60)
+
+
+def test_restart_takes_over_a_gate_parked_by_a_dead_deliverer_once_its_lease_expires(tmp_path):
+    import time
+    from autoorg.checkpointer import create_checkpointer
+    from autoorg_core.actor_store import SqliteActorStateStore
+    pytest.importorskip("langgraph.checkpoint.sqlite")
+    bundle = _approval_bundle()
+    checkpoints = {"backend": "sqlite", "path": str(tmp_path / "checkpoints.db")}
+    saver, close_first = create_checkpointer(checkpoints, tmp_path)
+    first = AutoOrgLangGraphEngine(bundle, _config(tmp_path), checkpointer=saver,
+                                   actor_store=SqliteActorStateStore(tmp_path / "actors.db"))
+    first.outbox_lease_sec = 1.0
+    assert "__interrupt__" in first.submit_external("corr", "Client", "OrderActor", "PayOrder",
+                                                    {"order_id": "key", "amount_usd": 7}, envelope_id="in")
+    first._lease_stop.set()  # the deliverer dies without releasing its lease
+
+    seen = []
+    saver2, close_second = create_checkpointer(checkpoints, tmp_path)
+    store = SqliteActorStateStore(tmp_path / "actors.db")
+    second = AutoOrgLangGraphEngine(bundle, _config(tmp_path), checkpointer=saver2, actor_store=store,
+                                    approval_handler=lambda req: (seen.append(req), {"approved": True})[1])
+    try:
+        assert second.recover_pending_outboxes() == 0 and seen == []  # the parked gate's lease is still live
+        time.sleep(1.2)
+        assert second.recover_pending_outboxes() == 1
+        assert [r["key"] for r in seen] == ["key"]
+        assert store.load_one("OrderActor", "key").state.fields["paid"]
+        assert store.load_one("OrderActor", "key").pending_batches == []
+        assert second.pending_approval_requests("corr") == []
+        from autoorg.engine import ApprovalGateNotFoundError
+        with pytest.raises(ApprovalGateNotFoundError):  # the shared checkpoint no longer parks the gate
+            first.resume_approval("corr", {"approved": True})
+    finally:
+        second.close()
+        first.close()
+        close_second()
+        close_first()

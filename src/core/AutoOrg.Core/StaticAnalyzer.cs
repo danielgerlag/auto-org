@@ -406,10 +406,12 @@ public static class StaticAnalyzer
             {
                 int matchCount = 0;
                 int tunableIdx = 0;
+                Func<int> nextIdx = () => tunableIdx++;
                 foreach (var row in dec.Rows)
                 {
-                    if (ExprEvaluator.ToBool(ExprEvaluator.Evaluate(row.Condition, env, tunMap, dec.Name, () => tunableIdx++)))
+                    if (ExprEvaluator.ToBool(ExprEvaluator.Evaluate(row.Condition, env, tunMap, dec.Name, nextIdx)))
                         matchCount++;
+                    ExprEvaluator.SkipTunables(row.Result, nextIdx);
                 }
 
                 if (dec.HitPolicy is "unique" or "first" && matchCount == 0)
@@ -434,18 +436,9 @@ public static class StaticAnalyzer
     {
         var tunables = new List<(string Key, TunableExpr Expr)>();
         int idx = 0;
-        void Scan(Expr e)
-        {
-            switch (e)
-            {
-                case TunableExpr t:
-                    tunables.Add(($"{dec.Name}#{idx++}", t));
-                    break;
-                case UnaryExpr u: Scan(u.Operand); break;
-                case BinaryExpr b: Scan(b.Left); Scan(b.Right); break;
-            }
-        }
-        foreach (var r in dec.Rows) { Scan(r.Condition); Scan(r.Result); }
+        foreach (var r in dec.Rows)
+            foreach (var t in ExprEvaluator.TunablesInEvaluationOrder(r.Condition).Concat(ExprEvaluator.TunablesInEvaluationOrder(r.Result)))
+                tunables.Add(($"{dec.Name}#{idx++}", t));
 
         if (tunables.Count == 0) return [new Dictionary<string, double>()];
 
