@@ -3,7 +3,7 @@ using AutoOrg.Core;
 
 namespace AutoOrg.Verify;
 
-public sealed record VerificationStep(string Principal, string Action, string StateSummary);
+public sealed partial record VerificationStep(string Principal, string Action, string StateSummary);
 
 /// <summary>
 /// What the explored state space actually exercised. Anything listed in <see cref="Findings"/> was never reached under
@@ -34,9 +34,14 @@ public sealed record VerificationReport(
     int MaxObservedAgentSteps = 0,
     VerificationCoverage? Coverage = null,
     IReadOnlyList<string>? Warnings = null,
-    IReadOnlyDictionary<string, string>? DerivedDomains = null);
+    IReadOnlyDictionary<string, string>? DerivedDomains = null,
+    int? LoopStartIndex = null,
+    IReadOnlyList<string>? Reductions = null);
+// LoopStartIndex: for a `TemporalLiveness` lasso, the index into CounterexampleTrace of the first step of the loop; the
+// trace's last step returns to the state reached just before that step. Null for terminal (deadlock) witnesses.
+// Reductions: state-space reductions applied in this run (each still exhaustive for the reported verdict).
 
-public static class OrgModelChecker
+public static partial class OrgModelChecker
 {
     private sealed record MsgEnvelope(string Sender, string Target, string MsgType, Dictionary<string, object?> Payload, int AgentTurn = 0);
     private sealed record PendingApproval(string ActorName, string Key, string RoleName, string BoundHash);

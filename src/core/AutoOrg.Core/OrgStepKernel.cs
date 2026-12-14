@@ -98,8 +98,15 @@ public sealed class OrgStepKernel
 {
     public const string TimerSender = "__timer__";
     public const string ReminderSender = "__reminder__";
+    public const string SingletonKey = "__singleton__";
     public static string TimerMsgType(string timerName) => $"__timer__:{timerName}";
     public static string ReminderMsgType(string reminderName) => $"__reminder__:{reminderName}";
+
+    /// <summary>The actor instance an envelope addresses: its <c>keyed_by</c> payload field, else the singleton instance.</summary>
+    public static string ResolveEntityKey(ActorDecl actor, IReadOnlyDictionary<string, object?> payload)
+        => actor.KeyBy is not null && payload.TryGetValue(actor.KeyBy.Name, out var kv) && kv is not null
+            ? kv.ToString()!
+            : SingletonKey;
 
     private readonly OrgSpec _spec;
     private readonly Dictionary<string, ToolDecl> _tools;
