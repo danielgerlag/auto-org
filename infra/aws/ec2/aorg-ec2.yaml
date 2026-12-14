@@ -3,7 +3,7 @@ Description: >
   Single EC2 quick start for aorg-server and Postgres 16 via docker compose.
   OrgSource=url downloads the org. OrgSource=image also starts the tool sink.
   SSM only, no SSH key. Creates billable resources. VPC 10.41.0.0/16.
-  The instance is x86_64. There is no RDS Proxy; Postgres runs in Docker.
+  Architecture selects x86_64 or arm64 (Graviton). There is no RDS Proxy; Postgres runs in Docker.
 
 Metadata:
   AWS::CloudFormation::Interface:
@@ -28,9 +28,11 @@ Metadata:
           default: Instance
         Parameters:
           - AllowedCidr
+          - Architecture
           - InstanceType
           - ComposeVersion
           - LatestAmi
+          - LatestAmiArm64
           - ProjectTag
 
 Parameters:
@@ -40,15 +42,22 @@ Parameters:
     Description: >
       IPv4 CIDR allowed to reach port 8080. Required. admin_api_key does not authenticate
       POST /v1/ingress. deploy.sh fills this from checkip.amazonaws.com when ALLOWED_CIDR is unset.
+  Architecture:
+    Type: String
+    Default: x86_64
+    AllowedValues: [x86_64, arm64]
+    Description: >
+      CPU architecture of the instance and AMI. arm64 needs a Graviton InstanceType (for example t4g.small)
+      and an arm64 variant of ImageUri.
   InstanceType:
     Type: String
     Default: t3.small
-    Description: x86 instance type. The AMI is Amazon Linux 2023 x86_64. A Graviton instance type does not match this AMI. Default t3.small.
+    Description: Instance type. It must match Architecture (t3.small for x86_64, t4g.small for arm64). Default t3.small.
   ImageUri:
     Type: String
     Default: ghcr.io/danielgerlag/aorg-server:latest
     Description: >
-      aorg-server image, including the tag. linux/amd64. The GHCR package must be public for a console launch to pull the default.
+      aorg-server image, including the tag. It must have a variant for Architecture. The GHCR package must be public for a console launch to pull the default.
       OrgSource=image expects /app/order-mesh.aorg in the image.
   ToolSinkImageUri:
     Type: String
@@ -63,6 +72,10 @@ Parameters:
     Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
     Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
     Description: Amazon Linux 2023 x86_64 AMI id, read from the public SSM parameter.
+  LatestAmiArm64:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64
+    Description: Amazon Linux 2023 arm64 AMI id, used when Architecture=arm64.
   ProjectTag:
     Type: String
     Default: auto-org
@@ -138,6 +151,7 @@ Parameters:
       User data only names that secret. The instance reads it at init into /opt/aorg/.env (mode 600).
 
 Conditions:
+  IsArm64: !Equals [!Ref Architecture, arm64]
   UseBedrock: !Equals [!Ref ModelProvider, bedrock]
   HasOrgBucket: !Not [!Equals [!Ref OrgBucketName, '']]
   FoundryProvider: !Equals [!Ref ModelProvider, foundry]
@@ -569,7 +583,7 @@ Resources:
                 docker compose up -d --no-recreate
                 docker compose up -d --force-recreate --no-deps aorg-server
     Properties:
-      ImageId: !Ref LatestAmi
+      ImageId: !If [IsArm64, !Ref LatestAmiArm64, !Ref LatestAmi]
       InstanceType: !Ref InstanceType
       SubnetId: !Ref Subnet
       SecurityGroupIds:
@@ -597,7 +611,7 @@ Resources:
           dnf install -y docker aws-cfn-bootstrap
           systemctl enable --now docker
           mkdir -p /usr/local/lib/docker/cli-plugins /etc/cfn/hooks.d /opt/aorg
-          curl -fsSL "https://github.com/docker/compose/releases/download/${ComposeVersion}/docker-compose-linux-x86_64" -o /usr/local/lib/docker/cli-plugins/docker-compose
+          curl -fsSL "https://github.com/docker/compose/releases/download/${ComposeVersion}/docker-compose-linux-$(uname -m)" -o /usr/local/lib/docker/cli-plugins/docker-compose
           chmod +x /usr/local/lib/docker/cli-plugins/docker-compose
           cat > /etc/systemd/system/cfn-hup.service <<'EOF'
           [Unit]

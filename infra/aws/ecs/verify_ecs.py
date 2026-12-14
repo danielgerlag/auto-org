@@ -1,13 +1,13 @@
-"""Scale check for the ECS reference stack (appliance mode, AORG_CLUSTER=none).
+"""Scale and human-gate check for the ECS reference stack (appliance mode).
 
 Places ScaleOrderMesh orders through the ALB, scales the service 2 -> 3 -> 2,
 stops one task, replays duplicate envelopes, and checks MetricsActor plus the
 OrderAuditLog row count.
 
-FinanceLead approvals are not sent. Current aorg-server rejects ApprovalGranted
-on /v1/ingress and tells the caller to use the signed approvals endpoint. Orders
-above $500 stay parked, so the expected totals count only the auto-captured
-$200 orders: 16 / $3200 after the first 24, then 24 / $4800 after 12 more.
+Orders above $500 park for FinanceLead. The script checks the auto-captured
+totals first (16 / $3200, then 24 / $4800), lists the 12 parked gates on
+GET /v1/approvals/pending, checks that an unauthenticated decide is refused,
+decides each gate with the admin key, and expects 36 / $13800.
 
 Usage:
   ALB_URL=http://... ADMIN_KEY=... python3 verify_ecs.py
@@ -182,11 +182,21 @@ if __name__ == "__main__":
     scale(2)
     final = metrics(24, 4800, timeout=120)
     pending_code, pending = http_json(f"{URL}/v1/approvals/pending", admin=True)
-    # Record the pending-approvals response. The harness does not decide parked orders.
-    print(f"  [approvals] /v1/approvals/pending -> {pending_code} {json.dumps(pending)[:300]}")
+    parked = pending.get("pending") or []
+    print(f"  [approvals] /v1/approvals/pending -> {pending_code}, {len(parked)} parked")
+    if len(parked) != 12:
+        raise AssertionError(f"expected 12 parked FinanceLead gates, got {len(parked)}")
+    code, _ = http_json(f"{URL}/v1/approvals/{parked[0]['requestId']}/decide", {"approved": True})
+    print(f"  [approvals] decide without credentials -> {code}")
+    if code != 401:
+        raise AssertionError(f"expected 401 for an unauthenticated decide, got {code}")
+    for gate in parked:
+        must(f"{URL}/v1/approvals/{gate['requestId']}/decide",
+             {"approved": True, "principal": "finance-lead@example.com"}, admin=True)
+    final = metrics(36, 13800, timeout=120)
     memory = must(f"{URL}/v1/memories/OrderAuditLog", admin=True)
     rows = len(memory.get("canonical") or [])
     print(f"  [FINAL] metrics={final} audit_rows={rows}")
-    if rows != 24:
+    if rows != 36:
         raise AssertionError(rows)
-    print("  PASSED: 24 auto-captured orders exact across 2->3->stop-task->2 with 0 duplicate audit rows")
+    print("  PASSED: 36 orders exact across 2->3->stop-task->2, 12 FinanceLead gates decided, 0 duplicate audit rows")

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Deploy aorg-server on ECS Fargate, an internet-facing ALB, and RDS PostgreSQL 16.
-# Creates billable resources. A NAT Gateway is created only with PrivateTasksWithNat=true.
+# Creates billable resources. A NAT Gateway is created only with TaskNetwork=nat.
 #
 #   ALLOWED_CIDR=203.0.113.4/32 ./deploy.sh DesiredCount=2 AlbIdleTimeout=3600
 #

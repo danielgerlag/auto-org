@@ -21,13 +21,15 @@ public static class AwsDeploy
     public const string Usage =
         """
         aorg deploy aws [spec.aorg|bundle.orgir.json] [options]
-          Create or update the ECS Fargate stack from infra/aws/ecs/aorg-ecs.yaml and print the app URL.
+          Create or update the ECS Fargate stack (infra/aws/ecs/aorg-ecs.yaml) or, with --target ec2,
+          the single-instance stack (infra/aws/ec2/aorg-ec2.yaml), and print the app URL.
 
         aorg deploy aws --destroy [options]
         aorg undeploy aws [options]
           Delete that stack and force-delete its Secrets Manager secrets.
 
         Options:
+          --target <ecs|ec2>             ecs: Fargate, ALB, and RDS (default). ec2: one instance with Docker Compose
           --stack <name>                 Stack name (default auto-org)
           --region <region>              AWS region. Else AWS_REGION, AWS_DEFAULT_REGION, or the profile region
           --profile <name>               Shared config profile. Else the standard credential chain
@@ -43,7 +45,7 @@ public static class AwsDeploy
           --allowed-cidr <cidr>          Client IPv4 CIDR for the ALB or EC2 port. Required in the template.
                                          On create, the default is this machine's public IPv4 /32.
                                          On update, omit it to keep the previous value.
-          --desired-count <n>            ECS desired count
+          --desired-count <n>            ECS desired count (ecs only)
           --parameter Key=Value          Extra CloudFormation parameter. Repeatable
           --tag key=value                Stack tag. Repeatable. Default is project=auto-org
           --dry-run                      Print parameters and the change set. Does not execute it or upload the bundle
@@ -81,7 +83,10 @@ public static class AwsDeploy
         return "default";
     }
 
-    public static string TemplateObjectKey(string stack) => $"{stack}/aorg-ecs.yaml";
+    public static string TemplateObjectKey(string stack, string target = "ecs") => $"{stack}/{TemplateFileName(target)}";
+
+    public static string TemplateFileName(string target) =>
+        string.Equals(target, "ec2", StringComparison.OrdinalIgnoreCase) ? "aorg-ec2.yaml" : "aorg-ecs.yaml";
 
     public static string? ResolveRegion(string? flag, string? awsRegion, string? awsDefaultRegion, string? profileRegion)
     {
@@ -93,11 +98,12 @@ public static class AwsDeploy
         return null;
     }
 
-    public static string ReadEmbeddedTemplate()
+    public static string ReadEmbeddedTemplate(string target = "ecs")
     {
+        var name = TemplateFileName(target);
         var asm = typeof(AwsDeploy).Assembly;
-        using var stream = asm.GetManifestResourceStream("aorg-ecs.yaml")
-            ?? throw new InvalidOperationException("Embedded ECS template aorg-ecs.yaml was not found.");
+        using var stream = asm.GetManifestResourceStream(name)
+            ?? throw new InvalidOperationException($"Embedded template {name} was not found.");
         using var reader = new StreamReader(stream);
         return reader.ReadToEnd();
     }
@@ -175,6 +181,7 @@ public static class AwsDeploy
 
         var destroy = forceDestroy;
         var dryRun = false;
+        var target = "ecs";
         var stack = DefaultStack;
         string? region = null;
         string? profile = null;
@@ -212,6 +219,9 @@ public static class AwsDeploy
                         break;
                     case "--dry-run":
                         dryRun = true;
+                        break;
+                    case "--target":
+                        target = Next(arg).ToLowerInvariant();
                         break;
                     case "--stack":
                         stack = Next(arg);
@@ -290,6 +300,10 @@ public static class AwsDeploy
             return new AwsDeployParseResult.Error(ex.Message);
         }
 
+        if (target is not ("ecs" or "ec2"))
+            return new AwsDeployParseResult.Error("--target must be ecs or ec2.");
+        if (target == "ec2" && desiredCount is not null)
+            return new AwsDeployParseResult.Error("--desired-count applies to --target ecs only. The ec2 target runs one instance.");
         if (modelProvider is not ("none" or "bedrock" or "foundry"))
             return new AwsDeployParseResult.Error("--model-provider must be none, bedrock, or foundry.");
         if (string.IsNullOrWhiteSpace(stack) || stack.Length > 128
@@ -324,7 +338,10 @@ public static class AwsDeploy
             DesiredCount: desiredCount,
             OrgPath: orgPath,
             ExtraParameters: extra,
-            Tags: tags.Select(kv => new AwsTag(kv.Key, kv.Value)).ToArray()));
+            Tags: tags.Select(kv => new AwsTag(kv.Key, kv.Value)).ToArray())
+        {
+            Target = target
+        });
     }
 }
 
@@ -354,7 +371,11 @@ public sealed record AwsDeployOptions(
     int? DesiredCount,
     string? OrgPath,
     IReadOnlyDictionary<string, string> ExtraParameters,
-    IReadOnlyList<AwsTag> Tags);
+    IReadOnlyList<AwsTag> Tags)
+{
+    /// <summary>ecs (Fargate, ALB, RDS) or ec2 (one instance with Docker Compose).</summary>
+    public string Target { get; init; } = "ecs";
+}
 
 public sealed record AwsTag(string Key, string Value);
 

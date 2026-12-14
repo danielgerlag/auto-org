@@ -210,6 +210,39 @@ public class AwsDeployCommandTests
     }
 
     [Fact]
+    public void Ec2Target_ParsesAndRejectsDesiredCount()
+    {
+        var parsed = Assert.IsType<AwsDeployParseResult.Ok>(
+            AwsDeploy.Parse(["aws", "--target", "ec2", "--allowed-cidr", "203.0.113.4/32"], forceDestroy: false));
+        Assert.Equal("ec2", parsed.Options.Target);
+        Assert.Equal("ecs", Assert.IsType<AwsDeployParseResult.Ok>(AwsDeploy.Parse(["aws"], forceDestroy: false)).Options.Target);
+        Assert.IsType<AwsDeployParseResult.Error>(AwsDeploy.Parse(["aws", "--target", "ec2", "--desired-count", "2"], forceDestroy: false));
+        Assert.IsType<AwsDeployParseResult.Error>(AwsDeploy.Parse(["aws", "--target", "lambda"], forceDestroy: false));
+        Assert.Equal("auto-org/aorg-ec2.yaml", AwsDeploy.TemplateObjectKey("auto-org", "ec2"));
+    }
+
+    [Fact]
+    public void Ec2Target_EmbedsTheEc2TemplateAndPlansItsParameters()
+    {
+        var embedded = AwsDeploy.ReadEmbeddedTemplate("ec2");
+        Assert.Equal(File.ReadAllText(RepoFile("infra/aws/ec2/aorg-ec2.yaml")), embedded);
+        var options = SampleOptions() with { ModelProvider = "bedrock", ModelId = "us.amazon.nova-lite-v1:0", AllowedCidr = "203.0.113.4/32" };
+        var plan = AwsDeployPlanner.Build(
+            options with { Target = "ec2" },
+            "us-west-2",
+            embedded,
+            "embedded",
+            stackExists: false,
+            orgUrl: "s3://auto-org-deploy-123/auto-org/org.orgir.json",
+            orgBucket: "auto-org-deploy-123",
+            templateUrl: null,
+            templateBody: embedded);
+        Assert.Equal("bedrock", plan.Parameters.Single(parameter => parameter.Key == "ModelProvider").Value);
+        Assert.Equal("auto-org-deploy-123", plan.Parameters.Single(parameter => parameter.Key == "OrgBucketName").Value);
+        Assert.DoesNotContain(plan.Parameters, parameter => parameter.Key == "DesiredCount");
+    }
+
+    [Fact]
     public void EmbeddedTemplate_MatchesTheRepoFileAndConsoleDefaults()
     {
         var embedded = AwsDeploy.ReadEmbeddedTemplate();
