@@ -1,0 +1,242 @@
+using AutoOrg.Core;
+using AutoOrg.Verify;
+using Xunit;
+
+namespace AutoOrg.Tests;
+
+/// <summary>
+/// Tier 1 checker behavior: the BFS checker runs the runtime's OrgStepKernel, checks liveness under the declared
+/// weak fairness with lasso counterexamples, and applies symmetry / partial-order reductions without changing verdicts.
+/// </summary>
+public sealed class ModelCheckerKernelTests
+{
+    private static OrgSpec Parse(string src) => AorgParser.Parse(src);
+
+    private const string Pipeline = """
+        org KeyPipeline version "0.1.0" {
+          msg Start(id: Id, amount: Int)
+          msg Step(id: Id, amount: Int)
+          msg Done(id: Id, amount: Int)
+          actor Intake keyed_by(id: Id) {
+            state { seen: Int = 0 }
+            on s: Start from Client {
+              seen = seen + 1
+              emit Step(s.id, s.amount) -> Middle
+            }
+          }
+          actor Middle keyed_by(id: Id) {
+            state { forwarded: Bool = false }
+            on s: Step from Intake {
+              forwarded = true
+              emit Done(s.id, s.amount) -> Sink
+            }
+          }
+          actor Sink keyed_by(id: Id) {
+            state { deliveries: Int = 0 }
+            on d: Done from Middle { deliveries = deliveries + 1 }
+          }
+          verify V {
+            bounds {
+              Id: {"K1", "K2", "K3"}
+              amount: {1, 2}
+              MaxMailboxes: {6}
+              MaxWorldInputsPerKey: {1}
+              __EXTRA__
+            }
+            world_emit Client : Start -> Intake
+            invariant OneDeliveryPerKey: always forall s in Sink: s.deliveries <= __LIMIT__
+          }
+        }
+        """;
+
+    private static VerificationReport RunPipeline(string limit, string extraBounds)
+    {
+        var spec = Parse(Pipeline.Replace("__LIMIT__", limit).Replace("__EXTRA__", extraBounds));
+        return OrgModelChecker.Verify(spec, spec.Verifications[0]);
+    }
+
+    [Theory]
+    [InlineData("1", true)]
+    [InlineData("0", false)]
+    public void SymmetryReduction_GivesTheSameVerdictWithFewerStates(string limit, bool expectPass)
+    {
+        var full = RunPipeline(limit, "SymmetryReduction: {false} PartialOrderReduction: {false}");
+        var reduced = RunPipeline(limit, "PartialOrderReduction: {false}");
+
+        Assert.True(expectPass == full.Passed, $"{full.FailureKind}: {full.ViolatedProperty}");
+        Assert.Equal(expectPass, reduced.Passed);
+        Assert.Empty(full.Reductions ?? []);
+        Assert.Contains(reduced.Reductions ?? [], r => r.StartsWith("symmetry", StringComparison.Ordinal));
+        if (expectPass)
+        {
+            Assert.True(reduced.ExploredStates * 3 < full.ExploredStates, $"symmetry explored {reduced.ExploredStates} of {full.ExploredStates} states");
+            Assert.Equal(full.Coverage!.BranchesTaken, reduced.Coverage!.BranchesTaken);
+            Assert.Equal(full.Coverage.HandlersCompleted, reduced.Coverage.HandlersCompleted);
+        }
+        else
+        {
+            Assert.Equal(full.ViolatedProperty, reduced.ViolatedProperty);
+            Assert.All(reduced.CounterexampleTrace!, s => Assert.NotNull(s.Event));
+        }
+    }
+
+    [Theory]
+    [InlineData("1", true)]
+    [InlineData("0", false)]
+    public void PartialOrderReduction_GivesTheSameVerdictWithFewerStates(string limit, bool expectPass)
+    {
+        var full = RunPipeline(limit, "SymmetryReduction: {false} PartialOrderReduction: {false}");
+        var reduced = RunPipeline(limit, "SymmetryReduction: {false}");
+
+        Assert.True(expectPass == full.Passed, $"{full.FailureKind}: {full.ViolatedProperty}");
+        Assert.Equal(expectPass, reduced.Passed);
+        Assert.Contains(reduced.Reductions ?? [], r => r.StartsWith("partial-order", StringComparison.Ordinal));
+        if (expectPass)
+        {
+            Assert.True(reduced.ExploredStates < full.ExploredStates, $"POR explored {reduced.ExploredStates} of {full.ExploredStates} states");
+            Assert.Equal(full.Coverage!.BranchesTaken, reduced.Coverage!.BranchesTaken);
+            Assert.Equal(full.Coverage.HandlersCompleted, reduced.Coverage.HandlersCompleted);
+        }
+        else
+        {
+            Assert.Equal(full.ViolatedProperty, reduced.ViolatedProperty);
+        }
+    }
+
+    [Fact]
+    public void Reductions_AreOff_WhenTheModelCanTellIdsApart_OrHasTemporals()
+    {
+        // A literal naming one Id breaks symmetry; a key-changing emit breaks the per-key split.
+        var asymmetric = Pipeline.Replace("seen = seen + 1", "require s.id != \"K2\"\n              seen = seen + 1")
+            .Replace("emit Done(s.id, s.amount) -> Sink", "emit Done(\"K1\", s.amount) -> Sink")
+            .Replace("__LIMIT__", "3").Replace("__EXTRA__", "");
+        var spec = Parse(asymmetric);
+        var rep = OrgModelChecker.Verify(spec, spec.Verifications[0]);
+        Assert.True(rep.Passed, $"{rep.FailureKind}: {rep.ViolatedProperty}");
+        Assert.Empty(rep.Reductions ?? []);
+
+        var withTemporal = Pipeline.Replace("__LIMIT__", "1").Replace("__EXTRA__", "SymmetryReduction: {false}")
+            .Replace("invariant OneDeliveryPerKey", "temporal Settles: eventually forall s in Sink: s.deliveries >= 0\n            invariant OneDeliveryPerKey");
+        spec = Parse(withTemporal);
+        rep = OrgModelChecker.Verify(spec, spec.Verifications[0]);
+        Assert.True(rep.Passed);
+        Assert.Empty(rep.Reductions ?? []);
+    }
+
+    [Fact]
+    public void ReentrantTurn_KeepsEmitsMadeBeforeItYields_LikeTheRuntimeKernel()
+    {
+        // The kernel stages `emit` in the turn's outbox and flushes it at commit, even when the turn yielded at the
+        // tool call in between. The old checker interpreter dropped such emits on the yield path, so this property
+        // used to fail spuriously.
+        const string src = """
+            org ReentrantEmit version "0.1.0" {
+              msg Go(id: Id)
+              msg Ping(id: Id)
+              tool Api {
+                effect: read_only
+                op check(id: Id) -> Str
+              }
+              reentrant actor Worker keyed_by(id: Id) {
+                state { done: Bool = false }
+                on g: Go from Client {
+                  emit Ping(g.id) -> Counter
+                  let r = call Api.check(g.id)
+                  done = true
+                }
+              }
+              actor Counter keyed_by(id: Id) {
+                state { pings: Int = 0 }
+                on p: Ping from Worker { pings = pings + 1 }
+              }
+              verify V {
+                bounds { Id: {"K1"} MaxWorldInputsPerKey: {1} }
+                world_emit Client : Go -> Worker
+                invariant AtMostOnePing: always forall c in Counter: c.pings <= 1
+                temporal EveryGoPings: eventually forall c in Counter: c.pings == 1
+              }
+            }
+            """;
+        var spec = Parse(src);
+        var rep = OrgModelChecker.Verify(spec, spec.Verifications[0]);
+        Assert.True(rep.Passed, $"{rep.FailureKind}: {rep.ViolatedProperty}");
+    }
+
+    [Fact]
+    public void Liveness_RespectsPerHandlerFairness_AndReportsAFullLasso()
+    {
+        // `Spin` can re-trigger itself forever; under weak fairness per handler `Finish` still runs eventually.
+        const string fair = """
+            org FairSpin version "0.1.0" {
+              msg Kick(id: Id)
+              msg Again(id: Id)
+              msg Finish(id: Id)
+              actor Spinner keyed_by(id: Id) {
+                state { spins: Int = 0 }
+                on k: Kick from Client {
+                  emit Again(k.id) -> Spinner
+                  emit Finish(k.id) -> Target
+                }
+                on a: Again from Spinner {
+                  spins = 1
+                  emit Again(a.id) -> Spinner
+                }
+              }
+              actor Target keyed_by(id: Id) {
+                state { done: Bool = false }
+                on f: Finish from Spinner { done = true }
+              }
+              verify V {
+                bounds { Id: {"K1"} MaxWorldInputsPerKey: {1} }
+                world_emit Client : Kick -> Spinner
+                temporal Finishes: eventually forall t in Target: t.done
+              }
+            }
+            """;
+        var spec = Parse(fair);
+        var rep = OrgModelChecker.Verify(spec, spec.Verifications[0]);
+        Assert.True(rep.Passed, $"{rep.FailureKind}: {rep.ViolatedProperty}");
+
+        // Without the Finish message nothing ever sets `done`, while Spinner loops forever: a fair lasso.
+        spec = Parse(fair.Replace("emit Finish(k.id) -> Target", ""));
+        rep = OrgModelChecker.Verify(spec, spec.Verifications[0]);
+        Assert.False(rep.Passed);
+        Assert.Equal("TemporalLiveness", rep.FailureKind);
+        Assert.NotNull(rep.LoopStartIndex);
+        var trace = rep.CounterexampleTrace!;
+        int loop = rep.LoopStartIndex!.Value;
+        Assert.InRange(loop, 1, trace.Count - 1);
+        Assert.Equal(trace[loop - 1].StateSummary, trace[^1].StateSummary);
+        Assert.Contains(trace.Skip(loop), s => s.Action.Contains("on Again", StringComparison.Ordinal));
+        Assert.All(trace, s => Assert.NotNull(s.Event));
+    }
+
+    [Fact]
+    public void Liveness_FailsWhenProgressDependsOnAnEphemeralTimer()
+    {
+        const string src = """
+            org TimerProgress version "0.1.0" {
+              msg Begin(id: Id)
+              actor Job keyed_by(id: Id) {
+                state { done: Bool = false }
+                on b: Begin from Client { schedule_timer Tick after 5m }
+                on timer Tick { done = true }
+              }
+              verify V {
+                bounds { Id: {"K1"} MaxWorldInputsPerKey: {1} }
+                world_emit Client : Begin -> Job
+                temporal Completes: eventually forall j in Job: j.done
+              }
+            }
+            """;
+        var spec = Parse(src);
+        var rep = OrgModelChecker.Verify(spec, spec.Verifications[0]);
+        Assert.False(rep.Passed);
+        Assert.Equal("TemporalLiveness", rep.FailureKind);
+        Assert.Contains(rep.CounterexampleTrace!, s => s.Action.Contains("lost", StringComparison.Ordinal));
+
+        spec = Parse(src.Replace("schedule_timer Tick", "schedule_reminder Tick").Replace("on timer Tick", "on reminder Tick"));
+        rep = OrgModelChecker.Verify(spec, spec.Verifications[0]);
+        Assert.True(rep.Passed, $"{rep.FailureKind}: {rep.ViolatedProperty}");
+    }
+}
