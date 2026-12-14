@@ -79,7 +79,7 @@ Or run from source with `dotnet run --project src/core/AutoOrg.Cli -- <command>`
 `auto-org` ships with two domain-agnostic agent skills for Copilot CLI and coding agents:
 
 1. **`skills/auto-org-author/SKILL.md`.**
-   Teaches coding agents the `.aorg` grammar, the four-part organization split (`judge`, `agent`, `decision`, `actor`), `stash_until`, `propose` quarantine, and counterexample-driven repair. Cold-tested blind against an unseen procurement domain, it parsed and verified on the first attempt (`638` states, `0` static errors, Z3 completeness proved).
+   Teaches coding agents the `.aorg` grammar, the four-part organization split (`judge`, `agent`, `decision`, `actor`), `stash_until`, `propose` quarantine, and counterexample-driven repair.
 2. **`skills/auto-org-implement/SKILL.md`.**
    Guides coding agents implementing leaf tool adapters (`I*Tool` and `Protocol` implementations using `ctx.IdempotencyKey`, `extern fn` hooks, `aorg.<env>.toml` overlays, and capability-jailed custom agents) without duplicating `.aorg` actor logic.
 

@@ -85,7 +85,7 @@ aorg-server \
 ```
 
 - `--bundle` defaults to `--proof-policy strict-formal`, rejecting unverified or dev-only bundles at boot (pass `--proof-policy dev` only for staging/dev bundles).
-- All CLI options also accept environment variables (`AORG_MODE`, `AORG_SPEC`, `AORG_BUNDLE`, `AORG_BINDINGS`, `AORG_PROOF_POLICY`, `AORG_CLUSTER`, `AORG_CLUSTER_SECRET`, `AORG_HOST`, `AORG_PORT`, `AORG_ADMIN_PORT`, `AORG_UI`, `AORG_WATCH`, `AORG_MOCK_TOOLS`, `AORG_APPROVALS`, `AORG_ORLEANS_LOCALHOST`, `AORG_SSE_HEARTBEAT_SEC`, `AORG_HEALTHCHECK_URL`, `POD_IP`, `POD_NAME`, `CLUSTER_HEADLESS_HOST`, `ECS_CONTAINER_METADATA_URI_V4`, `ORLEANS_STORAGE_CONN`, `ORLEANS_TABLE_URI`).
+- All CLI options also accept environment variables (`AORG_MODE`, `AORG_SPEC`, `AORG_BUNDLE`, `AORG_BINDINGS`, `AORG_PROOF_POLICY`, `AORG_CLUSTER`, `AORG_CLUSTER_SECRET`, `AORG_HOST`, `AORG_PORT`, `AORG_ADMIN_PORT`, `AORG_UI`, `AORG_WATCH`, `AORG_MOCK_TOOLS`, `AORG_APPROVALS`, `AORG_ORLEANS_LOCALHOST`, `AORG_SSE_HEARTBEAT_SEC`, `AORG_HEALTHCHECK_URL`, `POD_IP`, `POD_NAME`, `CLUSTER_HEADLESS_HOST`, `ECS_CONTAINER_METADATA_URI_V4`, `ORLEANS_PROVIDER`, `ORLEANS_STORAGE_CONN`, `ORLEANS_TABLE_URI`).
 - Startup logs the advertised cluster address and where it came from: `--pod-ip`, then `POD_IP`, then the ECS container metadata endpoint `ECS_CONTAINER_METADATA_URI_V4` (`Networks[0].IPv4Addresses[0]`), then the first routable IPv4 on the host. The last resort is `127.0.0.1`. Set `--pod-ip` or `POD_IP` when the automatic choice is not the address peers should dial.
 
 ### Minimal container image
@@ -192,7 +192,48 @@ approval_role.FinanceLead = "*@finance.corp"
 | :--- | :--- | :--- |
 | **Single-node** | `--cluster none` (default) | Local `OrgFabricEngine` with `in_memory`, `json_dir`, or cloud DB stores |
 | **Rendezvous cluster** | `--cluster rendezvous` | Kubernetes Headless Service DNS (`CLUSTER_HEADLESS_HOST`) + `OrgClusterRouter` (`POST /internal/deliver`) + Postgres `pg_advisory_lock` + 2-second autonomous stale-outbox reaper |
-| **Microsoft Orleans** | `--cluster orleans` | Real Microsoft Orleans 10.4.2 silo mesh (`OrgActorGrain` + `"AutoOrgStore"` Azure Table persistence/clustering/reminders + `DeclarativeOrleansEffectHost`). Pass `--orleans-localhost` for single-node dev/test |
+| **Microsoft Orleans** | `--cluster orleans` | Real Microsoft Orleans 10.4.2 silo mesh (`OrgActorGrain` + `"AutoOrgStore"` Azure Table, PostgreSQL, or Redis persistence/clustering/reminders + `DeclarativeOrleansEffectHost`). Pass `--orleans-localhost` for single-node dev/test |
+
+### Orleans storage providers
+
+Select one backend for membership, grain state, and durable reminders with
+`--orleans-provider azure|postgres|redis|memory` or `ORLEANS_PROVIDER`.
+Set `ORLEANS_STORAGE_CONN` to that provider's connection string.
+Azure also supports `ORLEANS_TABLE_URI` with `DefaultAzureCredential`.
+
+```bash
+ORLEANS_STORAGE_CONN='Host=localhost;Port=5432;Database=orleans;Username=aorg;Password=...' \
+  aorg-server --bundle org.orgir.json --cluster orleans --orleans-provider postgres
+
+ORLEANS_STORAGE_CONN='localhost:6379,password=...,ssl=false' \
+  aorg-server --bundle org.orgir.json --cluster orleans --orleans-provider redis
+```
+
+For PostgreSQL, create a database and apply these upstream scripts **once, in order**,
+from the [Orleans v10.4.2 release](https://github.com/dotnet/orleans/tree/v10.4.2/src/AdoNet):
+`Shared/PostgreSQL-Main.sql`, `Orleans.Clustering.AdoNet/PostgreSQL-Clustering.sql`,
+`Orleans.Persistence.AdoNet/PostgreSQL-Persistence.sql`, and
+`Orleans.Reminders.AdoNet/PostgreSQL-Reminders.sql`.
+The server does not create or migrate these schemas automatically.
+Keep the schema/migrations aligned with the server's Orleans package version.
+
+Redis requires no schema initialization. For durable use, enable persistence
+(for example AOF), configure backups/HA and `maxmemory-policy noeviction`,
+and use authenticated TLS connections in production. Redis durability depends on
+the Redis deployment's persistence and replication settings.
+
+Existing deployments are unchanged: without an explicit provider, Azure credentials
+select Azure Tables; with neither connection setting, the server uses local,
+in-memory storage and reminders. `memory` and `--orleans-localhost` are non-durable
+development modes. Combining `--orleans-localhost` with an explicit durable provider,
+or selecting a durable provider without its required connection settings, fails at startup.
+All silos must use the same provider, database, and org identity. Changing providers
+does not migrate existing state or reminders.
+
+Run `bash scripts/verify_orleans.sh` to provision disposable PostgreSQL and Redis,
+initialize the pinned PostgreSQL schemas, and exercise two-silo HTTP routing,
+state recovery and deduplication after full cluster restart, and automatic durable
+reminder delivery. Requires Docker (or a compatible CLI), curl, and the .NET 10 SDK.
 
 > **Approvals in multi-node clusters:** Use `--approvals deferred` (or `webhook`) when running multiple replicas. In-process `interactive` mode holds an awaiting HTTP call in one pod's memory. `deferred` commits the actor (so fields such as `pending_amount` stay set) and records the gate in the approval inbox. `GET /v1/approvals/pending` lists those gates. `POST /v1/approvals/{requestId}/decide` verifies the signed decision (or a configured JWT) and submits `ApprovalGranted` inside the process, which rendezvous still routes to the owner. `ApprovalGranted` is rejected on `/v1/ingress`. With `[actors] backend = "postgres"` the inbox is the shared `autoorg_pending_approvals` table, so any replica can list and decide. `json_dir` keeps a `pending-approvals.json` file beside the actor state. Other actor backends keep the inbox in the process; use postgres when more than one replica must see the same parked gates.
 

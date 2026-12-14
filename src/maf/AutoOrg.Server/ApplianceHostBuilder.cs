@@ -26,6 +26,7 @@ using Microsoft.Extensions.Hosting;
 using Orleans;
 using Orleans.Configuration;
 using Orleans.Runtime;
+using StackExchange.Redis;
 
 namespace AutoOrg.Server;
 
@@ -71,6 +72,8 @@ public static class ApplianceHostBuilder
 
     public static async Task<BuiltApplianceServer> BuildAsync(AutoOrgServerOptions options, CancellationToken ct = default)
     {
+        if (string.Equals(options.ClusterMode, "orleans", StringComparison.OrdinalIgnoreCase))
+            _ = options.EffectiveOrleansProvider;
         EnsurePluginsRegistered();
 
         if (string.Equals(options.Mode, "api", StringComparison.OrdinalIgnoreCase))
@@ -802,7 +805,8 @@ public static class ApplianceHostBuilder
                 o.ClusterId = $"autoorg-{bundle.Spec.Name.ToLowerInvariant()}";
                 o.ServiceId = $"autoorg-{bundle.Spec.Name.ToLowerInvariant()}";
             });
-            if (options.OrleansUseLocalhost || (string.IsNullOrWhiteSpace(options.OrleansStorageConn) && string.IsNullOrWhiteSpace(options.OrleansTableUri)))
+            var provider = options.EffectiveOrleansProvider;
+            if (provider == "memory")
             {
                 silo.UseLocalhostClustering(siloPort: options.OrleansSiloPort, gatewayPort: options.OrleansGatewayPort)
                     .AddMemoryGrainStorage("AutoOrgStore")
@@ -829,9 +833,24 @@ public static class ApplianceHostBuilder
                     o.NumMissedProbesLimit = 2;
                     o.TableRefreshTimeout = TimeSpan.FromSeconds(3);
                 });
-                silo.UseAzureStorageClustering(o => { o.TableName = "AutoOrgOrleansMembership"; o.TableServiceClient = CreateTableClient(); });
-                silo.AddAzureTableGrainStorage("AutoOrgStore", o => { o.TableName = "AutoOrgOrleansGrainState"; o.TableServiceClient = CreateTableClient(); });
-                silo.UseAzureTableReminderService(o => { o.TableName = "AutoOrgOrleansReminders"; o.TableServiceClient = CreateTableClient(); });
+                switch (provider)
+                {
+                    case "postgres":
+                        silo.UseAdoNetClustering(o => { o.Invariant = "Npgsql"; o.ConnectionString = options.OrleansStorageConn; });
+                        silo.AddAdoNetGrainStorage("AutoOrgStore", o => { o.Invariant = "Npgsql"; o.ConnectionString = options.OrleansStorageConn; });
+                        silo.UseAdoNetReminderService(o => { o.Invariant = "Npgsql"; o.ConnectionString = options.OrleansStorageConn; });
+                        break;
+                    case "redis":
+                        silo.UseRedisClustering(o => o.ConfigurationOptions = ConfigurationOptions.Parse(options.OrleansStorageConn!));
+                        silo.AddRedisGrainStorage("AutoOrgStore", o => o.ConfigurationOptions = ConfigurationOptions.Parse(options.OrleansStorageConn!));
+                        silo.UseRedisReminderService(o => o.ConfigurationOptions = ConfigurationOptions.Parse(options.OrleansStorageConn!));
+                        break;
+                    case "azure":
+                        silo.UseAzureStorageClustering(o => { o.TableName = "AutoOrgOrleansMembership"; o.TableServiceClient = CreateTableClient(); });
+                        silo.AddAzureTableGrainStorage("AutoOrgStore", o => { o.TableName = "AutoOrgOrleansGrainState"; o.TableServiceClient = CreateTableClient(); });
+                        silo.UseAzureTableReminderService(o => { o.TableName = "AutoOrgOrleansReminders"; o.TableServiceClient = CreateTableClient(); });
+                        break;
+                }
             }
         });
 

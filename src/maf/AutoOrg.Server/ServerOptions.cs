@@ -58,9 +58,30 @@ public sealed record AutoOrgServerOptions
     public IReadOnlyList<ClusterPeer>? StaticPeers { get; init; }
     public string? OrleansStorageConn { get; init; } = Environment.GetEnvironmentVariable("ORLEANS_STORAGE_CONN");
     public string? OrleansTableUri { get; init; } = Environment.GetEnvironmentVariable("ORLEANS_TABLE_URI");
+    public string? OrleansProvider { get; init; } = Environment.GetEnvironmentVariable("ORLEANS_PROVIDER");
     public bool OrleansUseLocalhost { get; init; }
     public int OrleansSiloPort { get; init; } = 11111;
     public int OrleansGatewayPort { get; init; } = 30000;
+
+    public string EffectiveOrleansProvider
+    {
+        get
+        {
+            var provider = OrleansProvider?.Trim().ToLowerInvariant();
+            if (provider is not (null or "" or "azure" or "postgres" or "redis" or "memory"))
+                throw new ArgumentException($"Unknown Orleans provider '{OrleansProvider}'. Expected azure, postgres, redis, or memory.");
+            if (OrleansUseLocalhost && provider is not (null or "" or "memory"))
+                throw new ArgumentException("--orleans-localhost cannot be combined with a durable Orleans provider.");
+            if (OrleansUseLocalhost) return "memory";
+            if (string.IsNullOrEmpty(provider))
+                return string.IsNullOrWhiteSpace(OrleansStorageConn) && string.IsNullOrWhiteSpace(OrleansTableUri) ? "memory" : "azure";
+            if (provider is "postgres" or "redis" && string.IsNullOrWhiteSpace(OrleansStorageConn))
+                throw new ArgumentException($"ORLEANS_STORAGE_CONN is required for the '{provider}' Orleans provider.");
+            if (provider == "azure" && string.IsNullOrWhiteSpace(OrleansStorageConn) && string.IsNullOrWhiteSpace(OrleansTableUri))
+                throw new ArgumentException("The Azure Orleans provider requires ORLEANS_STORAGE_CONN or ORLEANS_TABLE_URI.");
+            return provider;
+        }
+    }
 
     // Phase 4B Control-Plane (--mode api) registry options
     public string? RegistryDir { get; init; } = Environment.GetEnvironmentVariable("AORG_REGISTRY_DIR");
@@ -178,6 +199,9 @@ public sealed record AutoOrgServerOptions
                 case "--orleans-localhost":
                     opts = opts with { OrleansUseLocalhost = true };
                     break;
+                case "--orleans-provider":
+                    opts = opts with { OrleansProvider = NextVal() };
+                    break;
                 case "--registry-dir":
                     opts = opts with { RegistryDir = NextVal() };
                     break;
@@ -247,9 +271,11 @@ public sealed record AutoOrgServerOptions
           --sse-heartbeat-sec <seconds>         SSE comment heartbeat on /api/stream (default 15, 0 disables)
           --healthcheck                         GET local /healthz and exit 0 if it returns 2xx, else 1
           --orleans-localhost                   Use localhost Orleans clustering + in-memory AutoOrgStore (dev/test)
+          --orleans-provider azure|postgres|redis|memory  Backend for Orleans membership, state, and reminders
 
         Environment:
           AORG_SSE_HEARTBEAT_SEC, AORG_HEALTHCHECK_URL
+          ORLEANS_PROVIDER, ORLEANS_STORAGE_CONN, ORLEANS_TABLE_URI (Azure managed identity)
           POD_IP, then ECS_CONTAINER_METADATA_URI_V4, then the first routable IPv4
         """;
 }

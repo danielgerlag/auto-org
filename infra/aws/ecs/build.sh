@@ -9,7 +9,8 @@
 # IMAGE_TAG (default v1), PLATFORM (default linux/amd64),
 # SERVER_REPO (default aorg-server), SINK_REPO (default tool-sink).
 # AWS_REGION and AWS_PROFILE are used only when PUSH=1.
-# linux/amd64 is the architecture the us-west-2 run checked. ARM64 was not deployed.
+# linux/amd64 matches the default Fargate CpuArchitecture X86_64.
+# Set PLATFORM=linux/arm64 and CpuArchitecture=ARM64 together.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
