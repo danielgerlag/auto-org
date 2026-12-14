@@ -5,6 +5,7 @@ using AutoOrg.Runtime;
 using AutoOrg.Runtime.Bedrock;
 using AutoOrg.Runtime.Foundry;
 using AutoOrg.Runtime.Maf;
+using AutoOrg.Runtime.OpenRouter;
 using AutoOrg.Verify;
 using AutoOrg.Visualizer;
 
@@ -39,6 +40,7 @@ public static class AorgCliRunner
         AutoOrgSelfUpdater.CleanupStaleBackup();
         FoundryModelDriver.Register();
         BedrockModelDriver.Register();
+        OpenRouterModelDriver.Register();
         return await RunCoreAsync(args, stdout, stderr, ct).ConfigureAwait(false);
     }
 

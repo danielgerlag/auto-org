@@ -1436,7 +1436,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
     private static InvalidOperationException MissingDriver(string what) => new(
         $"No model driver is registered for {what}. " +
         "Reference the provider package and call its Register() before starting the host " +
-        "(FoundryModelDriver.Register() or BedrockModelDriver.Register()).");
+        "(FoundryModelDriver.Register(), BedrockModelDriver.Register(), or OpenRouterModelDriver.Register()).");
 
     /// <summary>
     /// Fails at construction, not at the first turn, when a tier the bundle uses has no registered driver.

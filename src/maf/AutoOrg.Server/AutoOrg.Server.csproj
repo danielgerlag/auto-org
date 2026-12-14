@@ -25,6 +25,7 @@
     <ProjectReference Include="..\AutoOrg.Runtime.Maf\AutoOrg.Runtime.Maf.csproj" />
     <ProjectReference Include="..\AutoOrg.Runtime.Foundry\AutoOrg.Runtime.Foundry.csproj" />
     <ProjectReference Include="..\AutoOrg.Runtime.Bedrock\AutoOrg.Runtime.Bedrock.csproj" />
+    <ProjectReference Include="..\AutoOrg.Runtime.OpenRouter\AutoOrg.Runtime.OpenRouter.csproj" />
     <ProjectReference Include="..\AutoOrg.Runtime.Orleans\AutoOrg.Runtime.Orleans.csproj" />
     <ProjectReference Include="..\AutoOrg.Persistence.Postgres\AutoOrg.Persistence.Postgres.csproj" />
     <ProjectReference Include="..\AutoOrg.Persistence.AzureStorage\AutoOrg.Persistence.AzureStorage.csproj" />

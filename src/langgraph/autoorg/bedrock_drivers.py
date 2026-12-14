@@ -643,17 +643,19 @@ class BedrockJudgeDriver:
 
 
 class RoutingJudgeDriver:
-    """Dispatches each judge to Foundry or Bedrock from its decision-tier provider."""
+    """Dispatches each judge to Foundry, Bedrock, or OpenRouter from its decision-tier provider."""
 
     def __init__(
         self,
         decision_tiers: dict[str, dict[str, Any]],
         foundry: Any,
         bedrock: BedrockJudgeDriver | None,
+        openrouter: Any = None,
     ):
         self._tiers = decision_tiers
         self._foundry = foundry
         self._bedrock = bedrock
+        self._openrouter = openrouter
 
     def evaluate(self, judge_ir: dict[str, Any], evidence_values: list[Any]) -> tuple[dict[str, Any], str, int]:
         tier = self._tiers[judge_ir["decisionTier"]]
@@ -665,6 +667,13 @@ class RoutingJudgeDriver:
                     "Set [bedrock].region or AWS_REGION."
                 )
             return self._bedrock.evaluate(judge_ir, evidence_values)
+        if provider == "openrouter":
+            if self._openrouter is None:
+                raise RuntimeError(
+                    f"Judge '{judge_ir.get('name')}' uses provider 'openrouter' but no API key is configured. "
+                    "Set [openrouter].api_key or OPENROUTER_API_KEY."
+                )
+            return self._openrouter.evaluate(judge_ir, evidence_values)
         if self._foundry is None:
             raise RuntimeError(
                 f"Judge '{judge_ir.get('name')}' uses provider 'foundry' but [foundry].endpoint is empty."

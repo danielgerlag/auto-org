@@ -76,7 +76,10 @@ jobs:
             src/core/AutoOrg.Verify/AutoOrg.Verify.csproj \
             src/core/AutoOrg.Visualizer/AutoOrg.Visualizer.csproj \
             src/maf/AutoOrg.Contracts.Generator/AutoOrg.Contracts.Generator.csproj \
+            src/maf/AutoOrg.Runtime.Maf/AutoOrg.Runtime.Maf.csproj \
             src/maf/AutoOrg.Runtime.Foundry/AutoOrg.Runtime.Foundry.csproj \
+            src/maf/AutoOrg.Runtime.Bedrock/AutoOrg.Runtime.Bedrock.csproj \
+            src/maf/AutoOrg.Runtime.OpenRouter/AutoOrg.Runtime.OpenRouter.csproj \
             src/maf/AutoOrg.Runtime.Orleans/AutoOrg.Runtime.Orleans.csproj \
             src/maf/AutoOrg.Persistence.AzureStorage/AutoOrg.Persistence.AzureStorage.csproj \
             src/maf/AutoOrg.Persistence.Postgres/AutoOrg.Persistence.Postgres.csproj \

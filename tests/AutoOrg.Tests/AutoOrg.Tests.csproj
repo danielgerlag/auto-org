@@ -26,6 +26,7 @@
     <ProjectReference Include="..\..\src\core\AutoOrg.Runtime\AutoOrg.Runtime.csproj" />
     <ProjectReference Include="..\..\src\maf\AutoOrg.Runtime.Foundry\AutoOrg.Runtime.Foundry.csproj" />
     <ProjectReference Include="..\..\src\maf\AutoOrg.Runtime.Bedrock\AutoOrg.Runtime.Bedrock.csproj" />
+    <ProjectReference Include="..\..\src\maf\AutoOrg.Runtime.OpenRouter\AutoOrg.Runtime.OpenRouter.csproj" />
     <ProjectReference Include="..\..\src\core\AutoOrg.Visualizer\AutoOrg.Visualizer.csproj" />
     <ProjectReference Include="..\..\src\maf\AutoOrg.Runtime.Orleans\AutoOrg.Runtime.Orleans.csproj" />
     <ProjectReference Include="..\..\src\maf\AutoOrg.Server\AutoOrg.Server.csproj" />

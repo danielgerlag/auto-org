@@ -73,6 +73,8 @@ class LangGraphAgentRunner:
         budgets: Any = None,
         bedrock: BedrockConverseClient | None = None,
         bedrock_settings: BedrockSettings | None = None,
+        openrouter: OpenAI | None = None,
+        openrouter_settings: Any = None,
     ):
         self._bundle = bundle
         self._ir = bundle["ir"]
@@ -88,6 +90,8 @@ class LangGraphAgentRunner:
         self._foundry_endpoint = foundry_endpoint
         self._bedrock = bedrock
         self._bedrock_settings = bedrock_settings
+        self._openrouter = openrouter
+        self._openrouter_settings = openrouter_settings
         self._bindings = bindings or {}
         self._custom_compactor = custom_compactor
         self._budgets = budgets
@@ -376,6 +380,16 @@ class LangGraphAgentRunner:
                 f"Agent '{agent_ir['name']}' uses provider 'bedrock' but no Bedrock client is configured. "
                 "Set [bedrock].region or AWS_REGION."
             )
+        if provider_kind == "openrouter" and protocol != "chat_completions":
+            raise ValueError(
+                f"Agent '{agent_ir['name']}' uses provider 'openrouter', which only supports protocol 'chat_completions' (got '{protocol}')."
+            )
+        if provider_kind == "openrouter" and self._openrouter is None:
+            raise RuntimeError(
+                f"Agent '{agent_ir['name']}' uses provider 'openrouter' but no API key is configured. "
+                "Set [openrouter].api_key or OPENROUTER_API_KEY."
+            )
+        active_openai_client = self._openrouter if provider_kind == "openrouter" else self._client
         max_turns = int(agent_ir["maxTurns"])
         max_tokens = int(agent_ir.get("maxTokens") or 250_000)
 
@@ -652,13 +666,13 @@ class LangGraphAgentRunner:
                     new_msgs.append({"role": "assistant", "content": "\n".join(text_parts)})
                 return {"messages": new_msgs, "turns_used": st["turns_used"] + 1, "tokens_used": new_tokens, "pending_tool_calls": calls}
 
-            # Standard Chat Completions protocol (`gpt-5.4-mini`, `DeepSeek-V4-Flash`, `gpt-4.1-nano`)
+            # Standard Chat Completions protocol (`gpt-5.4-mini`, `DeepSeek-V4-Flash`, OpenRouter models)
             chat_tools = [{"type": "function", "function": t} for t in tool_schemas]
             req_msgs = [{"role": "system", "content": instructions}] + st["messages"]
             kwargs: dict[str, Any] = {"model": deployment, "messages": req_msgs}
             if chat_tools:
                 kwargs["tools"] = chat_tools
-            resp = self._client.chat.completions.create(**kwargs)
+            resp = active_openai_client.chat.completions.create(**kwargs)
             new_tokens = st["tokens_used"] + _record_llm_usage(resp)
             if new_tokens > max_tokens:
                 return {"tokens_used": new_tokens, "turns_used": st["turns_used"] + 1, "escalated": True, "escalation_reason": f"exceeded hard token budget={max_tokens} (used={new_tokens})", "pending_tool_calls": []}
@@ -743,11 +757,12 @@ class LangGraphAgentRunner:
                     return turn.text
 
                 return _summarize_bedrock
-            if self._client is None:
+            sum_client = self._openrouter if sum_provider == "openrouter" else self._client
+            if sum_client is None:
                 return None
 
             def _summarize(transcript: str, msg_count: int) -> str:
-                r = self._client.chat.completions.create(
+                r = sum_client.chat.completions.create(
                     model=sum_dep,
                     messages=[
                         {
@@ -790,6 +805,7 @@ class LangGraphAgentRunner:
                     tier_cfg=tier_cfg,
                     foundry_endpoint=self._foundry_endpoint,
                     bedrock_settings=self._bedrock_settings,
+                    openrouter_settings=self._openrouter_settings,
                     instructions=instructions,
                     prior_history=list(loaded_prior or []),
                     user_prompt=user_prompt,

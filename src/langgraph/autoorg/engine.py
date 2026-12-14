@@ -58,6 +58,15 @@ from .foundry_drivers import (
     FoundryJudgeDriver,
     create_foundry_openai_client,
 )
+from .openrouter_drivers import (
+    OpenRouterJudgeDriver,
+    bindings_need_openrouter_client,
+    bindings_use_openrouter,
+    create_openrouter_openai_client,
+    require_openrouter_api_key,
+    resolve_openrouter_settings,
+    validate_openrouter_bindings,
+)
 
 
 class _OuterOrgState(TypedDict):
@@ -106,11 +115,27 @@ class AutoOrgLangGraphEngine:
                 region=self.bedrock_settings.region,
             )
 
+        self.openrouter_settings = resolve_openrouter_settings(self.bindings)
+        self.openrouter_client: Any = None
+        if bindings_use_openrouter(self.bindings):
+            validate_openrouter_bindings(self.bindings)
+            require_openrouter_api_key(self.openrouter_settings)
+        if bindings_need_openrouter_client(self.bindings):
+            self.openrouter_client = create_openrouter_openai_client(self.openrouter_settings)
+
+        has_explicit_foundry = bool((self.bindings.get("foundry") or {}).get("endpoint"))
+
         def embed_factory(deployment: str):
             def _embed(text: str) -> list[float] | None:
-                if self.openai_client is None:
-                    raise ValueError("An embedding deployment is configured but no Foundry client is available")
-                r = self.openai_client.embeddings.create(model=deployment, input=text)
+                if has_explicit_foundry and self.openai_client is not None:
+                    embed_client = self.openai_client
+                elif self.openrouter_client is not None:
+                    embed_client = self.openrouter_client
+                else:
+                    embed_client = self.openai_client
+                if embed_client is None:
+                    raise ValueError("An embedding deployment is configured but no Foundry or OpenRouter client is available")
+                r = embed_client.embeddings.create(model=deployment, input=text)
                 return list(r.data[0].embedding)
             return _embed
 
@@ -202,7 +227,8 @@ class AutoOrgLangGraphEngine:
         decision_tiers = self.bindings.get("judges", {}).get("decision_tiers", {})
         foundry_judge = FoundryJudgeDriver(self.openai_client, decision_tiers, foundry_endpoint=endpoint) if self.openai_client is not None else None
         bedrock_judge = BedrockJudgeDriver(self.bedrock_client, decision_tiers) if self.bedrock_client is not None else None
-        self.judge_driver = RoutingJudgeDriver(decision_tiers, foundry_judge, bedrock_judge)
+        openrouter_judge = OpenRouterJudgeDriver(self.openrouter_client, decision_tiers) if self.openrouter_client is not None else None
+        self.judge_driver = RoutingJudgeDriver(decision_tiers, foundry_judge, bedrock_judge, openrouter_judge)
         self.agent_runner = LangGraphAgentRunner(
             bundle=bundle,
             client=self.openai_client,
@@ -220,6 +246,8 @@ class AutoOrgLangGraphEngine:
             budgets=self.budgets,
             bedrock=self.bedrock_client,
             bedrock_settings=self.bedrock_settings,
+            openrouter=self.openrouter_client,
+            openrouter_settings=self.openrouter_settings,
         )
 
         if checkpointer is not None:

@@ -63,6 +63,12 @@ from .engine import AutoOrgLangGraphEngine
 from .bedrock_drivers import BedrockConverseClient, BedrockJudgeDriver, RoutingJudgeDriver
 from .agent_runner import LangGraphAgentRunner
 from .foundry_drivers import FoundryJudgeDriver
+from .openrouter_drivers import (
+    OpenRouterJudgeDriver,
+    OpenRouterSettings,
+    create_openrouter_openai_client,
+    resolve_openrouter_settings,
+)
 from .langgraph_runtime import CapabilityStoreProxy, assert_embedded_graph_safe, materialize_langgraph_org
 
 __all__ = [
@@ -77,7 +83,11 @@ __all__ = [
     "CorrelationBudgetTracker",
     "BedrockConverseClient",
     "BedrockJudgeDriver",
+    "OpenRouterJudgeDriver",
+    "OpenRouterSettings",
     "RoutingJudgeDriver",
+    "create_openrouter_openai_client",
+    "resolve_openrouter_settings",
     "FoundryJudgeDriver",
     "FoundrySemanticMemoryBackend",
     "GitMemoryGraphBackend",
