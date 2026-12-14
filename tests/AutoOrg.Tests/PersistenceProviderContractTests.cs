@@ -95,14 +95,15 @@ public sealed class PersistenceProviderContractTests
         var now = DateTimeOffset.UtcNow;
         try
         {
-            Assert.True(replicaA.TryRecord("sig", now.AddMinutes(5), now));
-            Assert.False(replicaB.TryRecord("sig", now.AddMinutes(5), now));
+            Assert.True(replicaA.TryRecord("sig", "gate-1", now.AddMinutes(5), now));
+            Assert.False(replicaB.TryRecord("sig", "gate-2", now.AddMinutes(5), now));
+            Assert.True(replicaB.TryRecord("sig", "gate-1", now.AddMinutes(5), now));
             Assert.True(replicaB.Contains("sig", now));
-            Assert.True(otherOrg.TryRecord("sig", now.AddMinutes(5), now));
+            Assert.True(otherOrg.TryRecord("sig", "gate-2", now.AddMinutes(5), now));
 
-            Assert.True(replicaA.TryRecord("expired", now.AddSeconds(-1), now));
+            Assert.True(replicaA.TryRecord("expired", "gate-1", now.AddSeconds(-1), now));
             Assert.False(replicaB.Contains("expired", now));
-            Assert.True(replicaB.TryRecord("expired", now.AddMinutes(5), now));
+            Assert.True(replicaB.TryRecord("expired", "gate-2", now.AddMinutes(5), now));
         }
         finally
         {

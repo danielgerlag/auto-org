@@ -188,9 +188,10 @@ public sealed class DeferredApprovalInbox : IHumanApprovalHandler
             };
             if (!verifier.TryVerify(signedDecision, out var err))
                 return Results.Json(new { resolved = false, error = err }, statusCode: 403);
-            // Retrying the same decision while the gate is still parked is allowed; reuse after it resolved is not.
-            if (verifier.IsConsumed(signedDecision))
-                return Results.Json(new { resolved = false, error = "Approval decision signature was already used." }, statusCode: 409);
+            // Reserve the signature for this gate before delivery so concurrent requests can't spend it on two gates.
+            // Retrying the same decision for the same gate stays allowed.
+            if (!verifier.TryConsume(signedDecision, out var usedErr))
+                return Results.Json(new { resolved = false, error = usedErr }, statusCode: 409);
         }
         else if (security.JwtEnabled)
         {
@@ -209,7 +210,6 @@ public sealed class DeferredApprovalInbox : IHumanApprovalHandler
         if (!approved)
         {
             await _store.TryRemoveAsync(_scope, requestId, CancellationToken.None).ConfigureAwait(false);
-            if (signedDecision is not null) verifier!.TryConsume(signedDecision, out _);
             return Results.Json(new { resolved = true, approved = false, ingressPod });
         }
 
@@ -230,7 +230,6 @@ public sealed class DeferredApprovalInbox : IHumanApprovalHandler
             throw;
         }
         await _store.TryRemoveAsync(_scope, requestId, CancellationToken.None).ConfigureAwait(false);
-        if (signedDecision is not null) verifier!.TryConsume(signedDecision, out _);
         return Results.Json(new { resolved = true, approved = true, ingressPod });
     }
 

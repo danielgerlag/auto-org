@@ -37,12 +37,14 @@ public sealed class PostgresApprovalSignatureLedger : IApprovalSignatureLedger
                 scope TEXT NOT NULL,
                 signature TEXT NOT NULL,
                 retain_until TIMESTAMPTZ NOT NULL,
+                holder TEXT NOT NULL DEFAULT '',
                 PRIMARY KEY (scope, signature)
             );
+            ALTER TABLE autoorg_consumed_approvals ADD COLUMN IF NOT EXISTS holder TEXT NOT NULL DEFAULT '';
             """);
     }
 
-    public bool TryRecord(string signature, DateTimeOffset retainUntil, DateTimeOffset now)
+    public bool TryRecord(string signature, string holder, DateTimeOffset retainUntil, DateTimeOffset now)
     {
         using var conn = _db.CreateConnection();
         conn.Open();
@@ -53,15 +55,17 @@ public sealed class PostgresApprovalSignatureLedger : IApprovalSignatureLedger
             prune.ExecuteNonQuery();
         }
         using var cmd = new NpgsqlCommand("""
-            INSERT INTO autoorg_consumed_approvals (scope, signature, retain_until)
-            VALUES (@s, @sig, @until)
-            ON CONFLICT (scope, signature) DO UPDATE SET retain_until = EXCLUDED.retain_until
+            INSERT INTO autoorg_consumed_approvals (scope, signature, retain_until, holder)
+            VALUES (@s, @sig, @until, @holder)
+            ON CONFLICT (scope, signature) DO UPDATE SET retain_until = EXCLUDED.retain_until, holder = EXCLUDED.holder
                 WHERE autoorg_consumed_approvals.retain_until <= NOW()
+                   OR autoorg_consumed_approvals.holder = EXCLUDED.holder
             RETURNING 1
             """, conn);
         cmd.Parameters.AddWithValue("s", _scope);
         cmd.Parameters.AddWithValue("sig", signature);
         cmd.Parameters.AddWithValue("until", retainUntil);
+        cmd.Parameters.AddWithValue("holder", holder);
         return cmd.ExecuteScalar() is not null;
     }
 

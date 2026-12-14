@@ -962,11 +962,20 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
             {
                 await using var lease = await TryLeaseBatchAsync(actor, key, batch, ct).ConfigureAwait(false);
                 if (lease is null) return;
-                await FlushOutboxAsync(batch.CorrelationId, actor, key, batch, ct, descendants).ConfigureAwait(false);
-                foreach (var envelope in batch.ReplayEnvelopes)
-                    await DispatchEnvelopeAsync(envelope, ct, descendants).ConfigureAwait(false);
-                await ActorStore.AcknowledgeAsync(actor.Name, key, batch.BatchId, ct).ConfigureAwait(false);
-                lease.MarkAcknowledged();
+                try
+                {
+                    // Losing the lease cancels this token: the new holder owns the remaining effects and the ack.
+                    var leaseCt = lease.Token;
+                    await FlushOutboxAsync(batch.CorrelationId, actor, key, batch, leaseCt, descendants).ConfigureAwait(false);
+                    foreach (var envelope in batch.ReplayEnvelopes)
+                        await DispatchEnvelopeAsync(envelope, leaseCt, descendants).ConfigureAwait(false);
+                    await ActorStore.AcknowledgeAsync(actor.Name, key, batch.BatchId, leaseCt).ConfigureAwait(false);
+                    lease.MarkAcknowledged();
+                }
+                catch (OperationCanceledException) when (lease.Lost && !ct.IsCancellationRequested)
+                {
+                    return;
+                }
             }
             foreach (var child in descendants)
                 queue.Enqueue(() => DeliverBatchAsync(child.Actor, child.Key, child.Batch, ct));
@@ -993,7 +1002,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
             {
                 var current = await ActorStore.LoadOneAsync(actor.Name, key, actor, ct).ConfigureAwait(false);
                 if (current is not null && current.PendingBatches.Any(b => b.BatchId == batch.BatchId))
-                    return new BatchDeliveryLease(this, actor.Name, key, batch.BatchId, batch.CorrelationId, localId);
+                    return new BatchDeliveryLease(this, actor.Name, key, batch.BatchId, batch.CorrelationId, localId, ct);
                 await ActorStore.ReleaseBatchClaimAsync(actor.Name, key, batch.BatchId, OutboxLeaseOwner, CancellationToken.None).ConfigureAwait(false);
             }
             _deliveringBatches.TryRemove(localId, out _);
@@ -1015,11 +1024,14 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
         private readonly OrgFabricEngine _engine;
         private readonly string _actorName, _key, _batchId, _correlationId, _localId;
         private readonly CancellationTokenSource _stopRenewal = new();
+        private readonly CancellationTokenSource _delivery;
         private readonly Task _renewal;
         private bool _acknowledged;
+        private volatile bool _lost;
 
-        public BatchDeliveryLease(OrgFabricEngine engine, string actorName, string key, string batchId, string correlationId, string localId)
+        public BatchDeliveryLease(OrgFabricEngine engine, string actorName, string key, string batchId, string correlationId, string localId, CancellationToken ct)
         {
+            _delivery = CancellationTokenSource.CreateLinkedTokenSource(ct);
             _engine = engine;
             _actorName = actorName;
             _key = key;
@@ -1029,6 +1041,8 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
             _renewal = RenewAsync(_stopRenewal.Token);
         }
 
+        public CancellationToken Token => _delivery.Token;
+        public bool Lost => _lost;
         public void MarkAcknowledged() => _acknowledged = true;
 
         private async Task RenewAsync(CancellationToken stop)
@@ -1048,8 +1062,13 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
                     catch (OperationCanceledException) when (stop.IsCancellationRequested) { return; }
                     catch { continue; }
                     if (!held)
+                    {
+                        _lost = true;
                         _engine.RecordFlight(_correlationId, $"{_actorName}[{_key}]", "OUTBOX_LEASE_LOST",
-                            $"batch {_batchId} lease was taken by another deliverer");
+                            $"batch {_batchId} lease was taken by another deliverer; stopping delivery");
+                        _delivery.Cancel();
+                        return;
+                    }
                 }
             }
             catch (OperationCanceledException) { }
@@ -1060,9 +1079,10 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
             _stopRenewal.Cancel();
             await _renewal.ConfigureAwait(false);
             _stopRenewal.Dispose();
+            _delivery.Dispose();
             try
             {
-                if (!_acknowledged)
+                if (!_acknowledged && !_lost)
                     await _engine.ActorStore.ReleaseBatchClaimAsync(_actorName, _key, _batchId, _engine.OutboxLeaseOwner, CancellationToken.None).ConfigureAwait(false);
             }
             catch { /* the lease expires on its own */ }

@@ -73,6 +73,57 @@ public sealed class OutboxLeaseAndApprovalGateTests
             => inner.ReleaseBatchClaimAsync(actorName, key, batchId, owner, ct);
     }
 
+    /// <summary>Grants the first claim, then reports every renewal as taken by another deliverer.</summary>
+    private sealed class StolenLeaseStore(IActorStateStore inner) : IActorStateStore
+    {
+        private int _claims;
+        public bool IsDistributed => true;
+        public Task<IReadOnlyList<ActorPersistedEntry>> LoadAllAsync(IReadOnlyDictionary<string, ActorDecl> actors, CancellationToken ct = default)
+            => inner.LoadAllAsync(actors, ct);
+        public Task<ActorPersistedEntry?> LoadOneAsync(string actorName, string key, ActorDecl actor, CancellationToken ct = default)
+            => inner.LoadOneAsync(actorName, key, actor, ct);
+        public Task<IReadOnlyList<ActorPersistedEntry>> LoadStalePendingOutboxesAsync(IReadOnlyDictionary<string, ActorDecl> actors, TimeSpan minAge, CancellationToken ct = default)
+            => inner.LoadStalePendingOutboxesAsync(actors, minAge, ct);
+        public Task CommitAsync(string actorName, string key, ActorInstanceState state, ActorDeliveryBatch? batch = null, CancellationToken ct = default)
+            => inner.CommitAsync(actorName, key, state, batch, ct);
+        public Task AcknowledgeAsync(string actorName, string key, string batchId, CancellationToken ct = default)
+            => inner.AcknowledgeAsync(actorName, key, batchId, ct);
+        public Task<bool> TryClaimBatchAsync(string actorName, string key, string batchId, string owner, TimeSpan lease, CancellationToken ct = default)
+            => Task.FromResult(Interlocked.Increment(ref _claims) == 1);
+        public Task ReleaseBatchClaimAsync(string actorName, string key, string batchId, string owner, CancellationToken ct = default)
+            => inner.ReleaseBatchClaimAsync(actorName, key, batchId, owner, ct);
+    }
+
+    private sealed class CancellableBlockingApprovals : IHumanApprovalHandler
+    {
+        public TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public async Task<HumanApprovalDecision> RequestApprovalAsync(HumanApprovalRequest request, CancellationToken ct = default)
+        {
+            Entered.TrySetResult();
+            await Task.Delay(Timeout.Infinite, ct);
+            return new HumanApprovalDecision(true, "lead", "ok");
+        }
+    }
+
+    [Fact]
+    public async Task LostLease_StopsDeliveryWithoutAcknowledging()
+    {
+        var bundle = Bundle(GateSource);
+        var actor = bundle.Spec.Actors[0];
+        var store = new StolenLeaseStore(new InMemoryActorStateStore());
+        var approvals = new CancellableBlockingApprovals();
+        await using var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, Config, [], approvals, actorStateStore: store)
+        {
+            OutboxLeaseDuration = TimeSpan.FromMilliseconds(300)
+        };
+
+        await engine.SubmitExternalAsync("corr", "Caller", "Gate", "Start", new() { ["id"] = "k" }).WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.True(approvals.Entered.Task.IsCompleted);
+        Assert.Equal(false, engine.GetActorState("Gate", "k")!["approved"]);
+        Assert.Single((await store.LoadOneAsync(actor.Name, "k", actor))!.PendingBatches);
+    }
+
     [Fact]
     public async Task StaleReaper_SkipsBatchesStillBeingFlushed_HereOrOnAnotherReplica()
     {
@@ -391,7 +442,7 @@ public sealed class GateBoundApprovalTests
     }
 
     [Fact]
-    public void ConsumedSignatures_AreSharedThroughTheLedger_UntilTheDecisionExpires()
+    public void ConsumedSignatures_AreSharedThroughTheLedger_BoundToOneGate_UntilTheDecisionExpires()
     {
         var clock = new ManualClock();
         var ledger = new InMemoryApprovalSignatureLedger();
@@ -403,10 +454,10 @@ public sealed class GateBoundApprovalTests
         { RequestId = "gate-1", ActorKey = "a", ExpiresAtUnix = exp };
 
         Assert.True(replicaA.TryAccept(decision, out var err, out _), err);
-        Assert.False(replicaB.TryAccept(decision, out _, out var reused));
-        Assert.True(reused);
+        Assert.True(replicaB.TryAccept(decision, out err, out _), err);
+        Assert.False(replicaB.TryConsume(decision with { RequestId = "gate-2" }, out _));
         Assert.True(replicaB.IsConsumed(decision));
-        Assert.False(replicaB.TryAccept(decision with { SignatureHex = "00" }, out _, out reused));
+        Assert.False(replicaB.TryAccept(decision with { SignatureHex = "00" }, out _, out var reused));
         Assert.False(reused);
 
         clock.Now = DateTimeOffset.FromUnixTimeSeconds(exp + 1);

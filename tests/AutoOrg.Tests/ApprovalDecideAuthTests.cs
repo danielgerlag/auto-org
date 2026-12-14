@@ -1167,3 +1167,45 @@ public sealed class ApprovalDecideAuthTests
         return ((IPEndPoint)listener.LocalEndpoint).Port;
     }
 }
+
+public sealed class DeferredDecideSignatureReservationTests
+{
+    private static DeferredApprovalRecord Gate(string requestId, string key) => new(
+        requestId, "org", "corr", "Gate", key, null, "Lead", "hash",
+        new Dictionary<string, object?>(), DateTimeOffset.UtcNow);
+
+    [Fact]
+    public async Task LegacySignature_IsReservedForOneGate_BeforeDelivery()
+    {
+        var store = new InMemoryDeferredApprovalStore();
+        await store.UpsertAsync(Gate("gate-a", "k1"), CancellationToken.None);
+        await store.UpsertAsync(Gate("gate-b", "k2"), CancellationToken.None);
+        var inbox = new DeferredApprovalInbox(store, "org");
+        var verifier = new SignedApprovalVerifier("Org", "secret");
+        var sig = verifier.Sign("corr", "Gate", "Lead", "hash", "lead@x", true);
+        var security = new ServerSecurityPolicy(null);
+        var deliveringA = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseA = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var delivered = new List<string>();
+
+        Task Submit(DeferredApprovalRecord r, string _, Dictionary<string, object?> __, CancellationToken ___)
+        {
+            lock (delivered) delivered.Add(r.RequestId);
+            if (r.RequestId != "gate-a") return Task.CompletedTask;
+            deliveringA.TrySetResult();
+            return releaseA.Task;
+        }
+
+        var decideA = inbox.DecideAsync(Submit, "gate-a", true, "lead@x", "ok", sig, verifier, security,
+            new DefaultHttpContext(), "pod", CancellationToken.None);
+        await deliveringA.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        var decideB = await inbox.DecideAsync(Submit, "gate-b", true, "lead@x", "ok", sig, verifier, security,
+            new DefaultHttpContext(), "pod", CancellationToken.None);
+        Assert.Equal(409, Assert.IsAssignableFrom<IStatusCodeHttpResult>(decideB).StatusCode);
+
+        releaseA.SetResult();
+        await decideA.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(["gate-a"], delivered);
+    }
+}

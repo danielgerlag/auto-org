@@ -125,16 +125,18 @@ public sealed class SignedApprovalVerifier
     }
 
     /// <summary>
-    /// Records a verified decision as used. Returns false when the same signature already resolved a gate.
+    /// Records a verified decision as used by the gate it names. Returns false when the same signature is already
+    /// recorded for another gate; a retry for the same gate (same <c>RequestId</c>) succeeds.
     /// The record is kept until the decision's <c>expiresAt</c> (v2) or for a fixed retention (legacy v1).
     /// </summary>
     public bool TryConsume(SignedApprovalDecision decision, out string error)
     {
+        var holder = string.IsNullOrEmpty(decision.RequestId) ? Guid.NewGuid().ToString("N") : decision.RequestId;
         var now = _time.GetUtcNow();
         var retainUntil = decision.ExpiresAtUnix is { } exp
             ? DateTimeOffset.FromUnixTimeSeconds(exp)
             : now + LegacyConsumedRetention;
-        if (!_consumed.TryRecord(SignatureId(decision), retainUntil, now))
+        if (!_consumed.TryRecord(SignatureId(decision), holder, retainUntil, now))
         {
             error = "Approval decision signature was already used.";
             return false;
@@ -314,8 +316,11 @@ public sealed class SignedApprovalVerifier
 /// <summary>Record of approval signatures that already resolved a gate.</summary>
 public interface IApprovalSignatureLedger
 {
-    /// <summary>Records <paramref name="signature"/> until <paramref name="retainUntil"/>; false when it is already recorded and unexpired.</summary>
-    bool TryRecord(string signature, DateTimeOffset retainUntil, DateTimeOffset now);
+    /// <summary>
+    /// Atomically records <paramref name="signature"/> for <paramref name="holder"/> until <paramref name="retainUntil"/>.
+    /// False when it is already recorded, unexpired, for a different holder.
+    /// </summary>
+    bool TryRecord(string signature, string holder, DateTimeOffset retainUntil, DateTimeOffset now);
     bool Contains(string signature, DateTimeOffset now);
 }
 
@@ -323,22 +328,22 @@ public interface IApprovalSignatureLedger
 public sealed class InMemoryApprovalSignatureLedger : IApprovalSignatureLedger
 {
     private const int MaxEntries = 100_000;
-    private readonly Dictionary<string, DateTimeOffset> _entries = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, (string Holder, DateTimeOffset Until)> _entries = new(StringComparer.Ordinal);
 
-    public bool TryRecord(string signature, DateTimeOffset retainUntil, DateTimeOffset now)
+    public bool TryRecord(string signature, string holder, DateTimeOffset retainUntil, DateTimeOffset now)
     {
         lock (_entries)
         {
-            if (_entries.TryGetValue(signature, out var until) && until > now)
+            if (_entries.TryGetValue(signature, out var existing) && existing.Until > now && existing.Holder != holder)
                 return false;
             if (_entries.Count >= MaxEntries)
             {
-                foreach (var stale in _entries.Where(kv => kv.Value <= now).Select(kv => kv.Key).ToList())
+                foreach (var stale in _entries.Where(kv => kv.Value.Until <= now).Select(kv => kv.Key).ToList())
                     _entries.Remove(stale);
                 if (_entries.Count >= MaxEntries)
-                    _entries.Remove(_entries.MinBy(kv => kv.Value).Key);
+                    _entries.Remove(_entries.MinBy(kv => kv.Value.Until).Key);
             }
-            _entries[signature] = retainUntil;
+            _entries[signature] = (holder, retainUntil);
             return true;
         }
     }
@@ -346,7 +351,7 @@ public sealed class InMemoryApprovalSignatureLedger : IApprovalSignatureLedger
     public bool Contains(string signature, DateTimeOffset now)
     {
         lock (_entries)
-            return _entries.TryGetValue(signature, out var until) && until > now;
+            return _entries.TryGetValue(signature, out var existing) && existing.Until > now;
     }
 }
 
