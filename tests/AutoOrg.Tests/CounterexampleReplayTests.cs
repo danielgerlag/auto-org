@@ -368,6 +368,110 @@ public sealed class CounterexampleReplayTests
         Assert.Empty(result.Divergences);
     }
 
+    private const string LateApprovalSource = """
+        org LateApproval version "1.0" {
+          msg Go(id: Id, n: Int)
+          role R { sla: 1h on_timeout -> default_reject }
+          actor A keyed_by(id: Id) {
+            state { c: Int = 0 f: Bool = false }
+            on m: Go from Client {
+              require !f
+              c = c + 1
+              request_approval {R} on_hash "H1"
+            }
+            on sig: ApprovalGranted from R { f = true }
+          }
+          verify V {
+            bounds { Id: {"K1"} n: {1, 2} MaxAgentSteps: {0} }
+            world_emit Client : Go -> A
+            invariant GrantedOnce: always forall a in A: !a.f || a.c <= 1
+          }
+        }
+        """;
+
+    [Fact]
+    public async Task ApprovalDecidedAfterLaterInputs_IsGrantedAtItsTraceStep()
+    {
+        // The role approves only after Go(2) was handled; approving inside Go(1)'s cascade would block Go(2).
+        var go1 = Msg("Client", "A", "Go", ("id", "K1"), ("n", 1));
+        var go2 = Msg("Client", "A", "Go", ("id", "K1"), ("n", 2));
+        var granted = Msg("R", "A", "ApprovalGranted", ("id", "K1"), ("role", "R"), ("payload_hash", "H1"));
+        List<VerificationStep> steps =
+        [
+            Step("World:Client", "emit Go(1)", new WorldInputEvent("Client", go1)),
+            Step("World:Client", "emit Go(2)", new WorldInputEvent("Client", go2)),
+            Step("A[K1]", "on Go(1)", new ActorTurnEvent("A", "K1", go1, [], TurnOutcome.Committed)),
+            Step("A[K1]", "on Go(2)", new ActorTurnEvent("A", "K1", go2, [], TurnOutcome.Committed)),
+            Step("Role:R", "approve", new ApprovalEvent("R", "A", "K1", "H1", "approve", null)),
+            Step("A[K1]", "on ApprovalGranted", new ActorTurnEvent("A", "K1", granted, [], TurnOutcome.Committed)),
+        ];
+        var scenario = new CounterexampleScenario("LateApproval", "V", "GrantedOnce", "SafetyInvariant", steps);
+
+        var result = await CounterexampleReplayer.ReplayAsync(AorgParser.Parse(LateApprovalSource), scenario);
+
+        Assert.True(result.Reproduced, result.Describe());
+        Assert.Empty(result.UnmatchedTraceSteps);
+    }
+
+    private const string LateInterleaveSource = """
+        org LateInterleave version "1.0" {
+          msg Go(id: Id, n: Int)
+          msg Work(id: Id, n: Int)
+          tool T {
+            effect: read_only
+            op probe(n: Int) -> Int
+          }
+          actor A keyed_by(id: Id) {
+            state { sent: Int = 0 }
+            on m: Go from Client {
+              sent = sent + 1
+              emit Work(m.id, m.n) -> B
+            }
+          }
+          reentrant actor B keyed_by(id: Id) {
+            state { c: Int = 0 }
+            on w: Work from A {
+              require c < 1
+              let r = call T.probe(c)
+              c = c + r
+            }
+          }
+          verify V {
+            bounds { Id: {"K1"} n: {1, 2} probe: {1} MaxAgentSteps: {0} }
+            world_emit Client : Go -> A
+            invariant AtMostOne: always forall b in B: b.c <= 1
+          }
+        }
+        """;
+
+    [Fact]
+    public async Task InputWhoseCascadeTheCheckerRanBeforeAResume_IsInjectedWhileTheReentrantTurnWaits()
+    {
+        // Both Gos are handled before B starts Work(1); on the runtime Go(2) can only get in while Work(1) waits on probe.
+        var go1 = Msg("Client", "A", "Go", ("id", "K1"), ("n", 1));
+        var go2 = Msg("Client", "A", "Go", ("id", "K1"), ("n", 2));
+        var work1 = Msg("A", "B", "Work", ("id", "K1"), ("n", 1));
+        var work2 = Msg("A", "B", "Work", ("id", "K1"), ("n", 2));
+        var probe = new EffectResult("tool", "T.probe", 1);
+        List<VerificationStep> steps =
+        [
+            Step("World:Client", "emit Go(1)", new WorldInputEvent("Client", go1)),
+            Step("World:Client", "emit Go(2)", new WorldInputEvent("Client", go2)),
+            Step("A[K1]", "on Go(1)", new ActorTurnEvent("A", "K1", go1, [], TurnOutcome.Committed)),
+            Step("A[K1]", "on Go(2)", new ActorTurnEvent("A", "K1", go2, [], TurnOutcome.Committed)),
+            Step("B[K1]", "on Work(1) yields at T.probe", new ActorTurnEvent("B", "K1", work1, [], TurnOutcome.Suspended)),
+            Step("B[K1]", "on Work(2)", new ActorTurnEvent("B", "K1", work2, [probe], TurnOutcome.Committed)),
+            Step("B[K1]", "resume Work(1)", new ActorResumeEvent("B", "K1", work1, [probe], TurnOutcome.Committed)),
+        ];
+        var scenario = new CounterexampleScenario("LateInterleave", "V", "AtMostOne", "SafetyInvariant", steps);
+
+        var result = await CounterexampleReplayer.ReplayAsync(AorgParser.Parse(LateInterleaveSource), scenario);
+
+        Assert.True(result.Reproduced, result.Describe());
+        Assert.Empty(result.UnmatchedTraceSteps);
+        Assert.Contains(result.Log, e => e.Kind == "interleave" && e.TraceStep == 2);
+    }
+
     [Fact]
     public async Task ScenarioWithoutEvents_IsInconclusive()
     {
