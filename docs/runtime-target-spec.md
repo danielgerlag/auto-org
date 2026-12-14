@@ -210,7 +210,7 @@ A new runtime target is considered conformant when all 11 suites pass:
 
 ## 10. Automated verification harness (`aorg certify`)
 
-Every runtime target can run the built-in 11-suite, 43-check Technology Compatibility Kit (TCK) directly from the CLI:
+Every runtime target can run the built-in 11-suite, 44-check Technology Compatibility Kit (TCK) directly from the CLI:
 
 ```bash
 # Certify the built-in .NET 10 runtime

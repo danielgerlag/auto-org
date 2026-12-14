@@ -199,12 +199,22 @@ public static class AutoOrgVisualizerHost
             }
         });
 
-        app.MapPost("/api/dispatch", async (HttpContext ctx) =>
+        async Task<(IResult? Denied, string RawBody)> ReadAuthorizedWriteAsync(HttpContext ctx)
         {
+            if (RejectUnsafeBrowserWrite(ctx.Request) is { } unsafeWrite)
+                return (unsafeWrite, "");
             using var reader = new StreamReader(ctx.Request.Body);
             var rawBody = await reader.ReadToEndAsync(ctx.RequestAborted);
             if (options.AuthorizeWrite is not null && !options.AuthorizeWrite(ctx, rawBody))
-                return Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401);
+                return (Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401), rawBody);
+            return (null, rawBody);
+        }
+
+        app.MapPost("/api/dispatch", async (HttpContext ctx) =>
+        {
+            var (denied, rawBody) = await ReadAuthorizedWriteAsync(ctx);
+            if (denied is not null)
+                return denied;
             using var doc = JsonDocument.Parse(rawBody);
             var root = doc.RootElement;
 
@@ -214,6 +224,8 @@ public static class AutoOrgVisualizerHost
             var extSender = root.TryGetProperty("externalSender", out var es) && es.GetString() is { Length: > 0 } sEs ? sEs : defaultEntry.ExternalSender;
             var target = root.TryGetProperty("targetActor", out var ta) && ta.GetString() is { Length: > 0 } sTa ? sTa : defaultEntry.TargetActor;
             var msgType = root.TryGetProperty("msgType", out var mt) && mt.GetString() is { Length: > 0 } sMt ? sMt : defaultEntry.MsgType;
+            if (!ExternalIngressGuard.Validate(options.Engine.ActiveBundle.Spec, extSender, msgType, out var spoofErr))
+                return Results.Json(new { ok = false, error = spoofErr }, statusCode: 403);
 
             var payload = new Dictionary<string, object?>(StringComparer.Ordinal);
             if (root.TryGetProperty("payload", out var pEl) && pEl.ValueKind == JsonValueKind.Object)
@@ -260,7 +272,10 @@ public static class AutoOrgVisualizerHost
 
         app.MapPost("/api/approvals/{requestId}/resolve", async (string requestId, HttpContext ctx) =>
         {
-            using var doc = await JsonDocument.ParseAsync(ctx.Request.Body);
+            var (denied, rawBody) = await ReadAuthorizedWriteAsync(ctx);
+            if (denied is not null)
+                return denied;
+            using var doc = JsonDocument.Parse(rawBody);
             var root = doc.RootElement;
             bool approved = !root.TryGetProperty("approved", out var ap) || ap.GetBoolean();
             string principal = root.TryGetProperty("principal", out var pr) && pr.GetString() is { Length: > 0 } p ? p : "human.operator@local";
@@ -297,10 +312,9 @@ public static class AutoOrgVisualizerHost
 
         app.MapPost("/api/approvals/mode", async (HttpContext ctx) =>
         {
-            using var reader = new StreamReader(ctx.Request.Body);
-            var rawBody = await reader.ReadToEndAsync(ctx.RequestAborted);
-            if (options.AuthorizeWrite is not null && !options.AuthorizeWrite(ctx, rawBody))
-                return Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401);
+            var (denied, rawBody) = await ReadAuthorizedWriteAsync(ctx);
+            if (denied is not null)
+                return denied;
             using var doc = JsonDocument.Parse(rawBody);
             bool interactive = doc.RootElement.GetProperty("interactive").GetBoolean();
             options.ApprovalBroker.InteractiveMode = interactive;
@@ -310,10 +324,9 @@ public static class AutoOrgVisualizerHost
 
         app.MapPost("/api/memory/{storeName}/curate", async (string storeName, HttpContext ctx) =>
         {
-            using var reader = new StreamReader(ctx.Request.Body);
-            var rawBody = await reader.ReadToEndAsync(ctx.RequestAborted);
-            if (options.AuthorizeWrite is not null && !options.AuthorizeWrite(ctx, rawBody))
-                return Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401);
+            var (denied, rawBody) = await ReadAuthorizedWriteAsync(ctx);
+            if (denied is not null)
+                return denied;
             if (!options.Engine.ActiveBundle.Spec.Memories.Any(m => m.Name == storeName))
                 return Results.NotFound(new { error = $"Unknown memory store '{storeName}'." });
             using var doc = JsonDocument.Parse(rawBody);
@@ -334,6 +347,44 @@ public static class AutoOrgVisualizerHost
             options.Engine.BroadcastMemorySnapshot(storeName, "curator");
             return Results.Ok(new { action, promoted = count });
         });
+    }
+
+    /// <summary>
+    /// Blocks cross-site request forgery on state-changing visualizer endpoints. The body must be
+    /// <c>application/json</c>, which a cross-site form or no-preflight fetch cannot send, and a browser
+    /// <c>Origin</c> or <c>Sec-Fetch-Site</c> header must show the request came from the same origin.
+    /// </summary>
+    internal static IResult? RejectUnsafeBrowserWrite(HttpRequest request)
+    {
+        if (!request.HasJsonContentType())
+            return Results.Json(new { ok = false, error = "Content-Type must be application/json." }, statusCode: 415);
+
+        var fetchSite = request.Headers["Sec-Fetch-Site"].ToString();
+        if (fetchSite.Length > 0
+            && !fetchSite.Equals("same-origin", StringComparison.OrdinalIgnoreCase)
+            && !fetchSite.Equals("none", StringComparison.OrdinalIgnoreCase))
+            return Results.Json(new { ok = false, error = "Cross-origin requests are not allowed." }, statusCode: 403);
+
+        var origin = request.Headers.Origin.ToString();
+        if (origin.Length > 0 && !IsSameOrigin(origin, request))
+            return Results.Json(new { ok = false, error = "Cross-origin requests are not allowed." }, statusCode: 403);
+        return null;
+    }
+
+    private static bool IsSameOrigin(string origin, HttpRequest request)
+    {
+        if (!Uri.TryCreate(origin, UriKind.Absolute, out var originUri) || originUri.Scheme is not ("http" or "https"))
+            return false;
+        var forwardedHost = request.Headers["X-Forwarded-Host"].ToString().Split(',')[0].Trim();
+        foreach (var host in new[] { request.Host.Value, forwardedHost })
+        {
+            if (string.IsNullOrEmpty(host)
+                || !Uri.TryCreate($"{originUri.Scheme}://{host}", UriKind.Absolute, out var hostUri))
+                continue;
+            if (string.Equals(hostUri.Host, originUri.Host, StringComparison.OrdinalIgnoreCase) && hostUri.Port == originUri.Port)
+                return true;
+        }
+        return false;
     }
 
     private sealed record DefaultEntryInfo(
@@ -362,7 +413,7 @@ public static class AutoOrgVisualizerHost
         {
             var firstActor = spec.Actors.FirstOrDefault();
             var firstHandler = firstActor?.Handlers.FirstOrDefault();
-            sender = firstHandler?.AllowedSources.FirstOrDefault() ?? "World";
+            sender = firstHandler?.AllowedSources.FirstOrDefault(s => !ExternalIngressGuard.IsInternalPrincipal(spec, s)) ?? "World";
             target = firstActor?.Name ?? spec.Agents.FirstOrDefault()?.Name ?? "";
             msgType = firstHandler?.MsgType ?? spec.Messages.FirstOrDefault()?.Name ?? "";
         }

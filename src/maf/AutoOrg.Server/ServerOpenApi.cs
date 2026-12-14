@@ -761,7 +761,7 @@ public static class ServerOpenApi
             ["type"] = "apiKey",
             ["in"] = "header",
             ["name"] = "X-AutoOrg-Signature",
-            ["description"] = "HMAC-SHA256 hex signature (`sha256=<hex>`) signed with `[server].ingress_hmac_secret`."
+            ["description"] = "Timestamped HMAC-SHA256 signature (`sha256=<hex>`) over method, path, sender, correlation id, idempotency key, `X-AutoOrg-Timestamp`, and body, signed with `[server].ingress_hmac_secret`."
         },
         ["ClusterSecret"] = new JsonObject
         {
@@ -871,7 +871,7 @@ public static class ServerOpenApi
         HeaderParam("X-Correlation-Id", "Fallback correlation ID if omitted from JSON body"),
         HeaderParam("X-Idempotency-Key", "Fallback envelope ID for idempotent retries (`Idempotency-Key` also accepted)"),
         HeaderParam("X-AutoOrg-Signature", "HMAC-SHA256 signature (`sha256=<hex>`) when `[server].ingress_hmac_secret` is configured"),
-        HeaderParam("X-AutoOrg-Timestamp", "Unix epoch seconds timestamp for replay protection when `ingress_require_timestamp = true`"));
+        HeaderParam("X-AutoOrg-Timestamp", "Unix epoch seconds; required with `X-AutoOrg-Signature` and checked against `ingress_max_skew_sec`"));
 
     private static JsonArray MergeParams(params JsonNode[] items)
     {
@@ -932,7 +932,6 @@ public static class ServerOpenApi
         new JsonObject { ["HmacSignature"] = new JsonArray() });
 
     private static JsonArray WriteAuthSecurity() => new(
-        new JsonObject { ["HmacSignature"] = new JsonArray() },
         new JsonObject { ["BearerAuth"] = new JsonArray() },
         new JsonObject { ["ApiKeyAuth"] = new JsonArray() });
 
