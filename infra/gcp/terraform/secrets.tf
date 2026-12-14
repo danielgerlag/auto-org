@@ -81,6 +81,21 @@ resource "google_secret_manager_secret_version" "azure_client_secret" {
   secret_data = var.azure_client_secret
 }
 
+resource "google_secret_manager_secret" "provider_key" {
+  for_each  = local.provider_keys
+  secret_id = "${var.name}-${each.value}"
+  replication {
+    auto {}
+  }
+  depends_on = [google_project_service.apis]
+}
+
+resource "google_secret_manager_secret_version" "provider_key" {
+  for_each    = local.provider_keys
+  secret      = google_secret_manager_secret.provider_key[each.key].id
+  secret_data = each.key == "VERTEX_API_KEY" ? var.vertex_api_key : var.bedrock_api_key
+}
+
 resource "google_secret_manager_secret_iam_member" "runtime" {
   for_each  = local.server_secrets
   secret_id = each.value
@@ -93,5 +108,6 @@ resource "google_secret_manager_secret_iam_member" "runtime" {
     google_secret_manager_secret.db_password,
     google_secret_manager_secret.orleans_conn,
     google_secret_manager_secret.azure_client_secret,
+    google_secret_manager_secret.provider_key,
   ]
 }

@@ -136,6 +136,20 @@ variable "azure_client_secret" {
   description = "AZURE_CLIENT_SECRET, stored in Secret Manager as <name>-azure-client-secret. Empty skips that secret."
 }
 
+variable "vertex_api_key" {
+  type        = string
+  default     = ""
+  sensitive   = true
+  description = "Vertex AI API key (express mode), stored in Secret Manager as <name>-vertex-api-key and set as VERTEX_API_KEY. Empty skips it, and Vertex AI uses the runtime service account."
+}
+
+variable "bedrock_api_key" {
+  type        = string
+  default     = ""
+  sensitive   = true
+  description = "Amazon Bedrock API key, stored in Secret Manager as <name>-bedrock-api-key and set as AWS_BEARER_TOKEN_BEDROCK. Empty skips it."
+}
+
 variable "instance_count" {
   type        = number
   default     = 1

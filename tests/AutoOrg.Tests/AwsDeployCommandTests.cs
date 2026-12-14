@@ -200,7 +200,7 @@ public class AwsDeployCommandTests
         Assert.Equal("dev", AwsDeploy.RegionProfileName("dev", "prod"));
         Assert.Equal("default", AwsDeploy.RegionProfileName(null, " "));
         Assert.Equal(
-            ["auto-org/db", "auto-org/admin-api-key", "auto-org/cluster-secret", "auto-org/azure-client-secret", "auto-org/orleans-conn", "auto-org/redis-auth"],
+            ["auto-org/db", "auto-org/admin-api-key", "auto-org/cluster-secret", "auto-org/azure-client-secret", "auto-org/bedrock-api-key", "auto-org/orleans-conn", "auto-org/redis-auth"],
             AwsDeploy.SecretIds("auto-org"));
         Assert.False(AwsDeploy.NeedsTemplateUpload(new string('a', 100)));
         Assert.True(AwsDeploy.NeedsTemplateUpload(new string('a', AwsDeploy.TemplateBodyLimit + 1)));

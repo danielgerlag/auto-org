@@ -14,6 +14,12 @@ locals {
   foundry     = var.model_provider == "foundry"
   azure_secret = local.foundry && nonsensitive(var.azure_client_secret != "")
 
+  # Model provider API keys: environment variable name => Secret Manager secret suffix, for keys that are set.
+  provider_keys = {
+    for env, suffix in { VERTEX_API_KEY = "vertex-api-key", AWS_BEARER_TOKEN_BEDROCK = "bedrock-api-key" } :
+    env => suffix if nonsensitive((env == "VERTEX_API_KEY" ? var.vertex_api_key : var.bedrock_api_key) != "")
+  }
+
   ghcr  = startswith(var.image, "ghcr.io/")
   image = local.ghcr ? "${var.region}-docker.pkg.dev/${var.project_id}/${google_artifact_registry_repository.ghcr[0].repository_id}/${trimprefix(var.image, "ghcr.io/")}" : var.image
 
@@ -74,6 +80,7 @@ locals {
     local.need_sql ? { PG_PASSWORD = google_secret_manager_secret.db_password[0].secret_id } : {},
     local.use_orleans ? { ORLEANS_STORAGE_CONN = google_secret_manager_secret.orleans_conn[0].secret_id } : {},
     local.azure_secret ? { AZURE_CLIENT_SECRET = google_secret_manager_secret.azure_client_secret[0].secret_id } : {},
+    { for env, secret in google_secret_manager_secret.provider_key : env => secret.secret_id },
   )
 }
 
