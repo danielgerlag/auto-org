@@ -11,11 +11,15 @@ using OpenTelemetry.Trace;
 using Xunit;
 using AutoOrg.Runtime;
 using AutoOrg.Runtime.Maf;
+using AutoOrg.Verify;
 
 namespace AutoOrg.Tests;
 
 public sealed class FullStackDockerMcpE2ETests
 {
+    // The committed infra bundles are unsigned; StrictFormal accepts them by re-proving them on load.
+    private static readonly ProofTrustOptions ReverifyTrust = ProofTrustOptions.None.WithReverification();
+
     private const string AzuriteConn =
         "DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;" +
         "AccountKey=Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==;" +
@@ -49,7 +53,7 @@ public sealed class FullStackDockerMcpE2ETests
         var bundlePath = Path.Combine(repoRoot, "infra", "e2e", "full-stack.orgir.json");
         Assert.True(File.Exists(bundlePath), $"Missing compiled bundle: {bundlePath}");
 
-        var bundle = OrgBundle.FromManifestJson(await File.ReadAllTextAsync(bundlePath), ProofPolicy.StrictFormal);
+        var bundle = OrgBundle.FromManifestJson(await File.ReadAllTextAsync(bundlePath), ProofPolicy.StrictFormal, ReverifyTrust);
         var runId = Guid.NewGuid().ToString("N")[..8];
         var svcName = $"autoorg-fullstack-dotnet-{runId}";
         var tmpDir = Path.Combine(Path.GetTempPath(), $"aorg-fullstack-net-{runId}");
@@ -113,7 +117,7 @@ public sealed class FullStackDockerMcpE2ETests
             var smallId = $"SM-NET-{runId}";
             var entId = $"ENT-NET-{runId}";
 
-            await using (var engine = new OrgFabricEngine(bundle, ProofPolicy.StrictFormal, cfg, [], new AutoApproveHumanHandler("mgr@acme.test")))
+            await using (var engine = new OrgFabricEngine(bundle, ProofPolicy.StrictFormal, cfg, [], new AutoApproveHumanHandler("mgr@acme.test"), proofTrust: ReverifyTrust))
             {
                 // Exercise Azurite Table KV + Blob Artifact + Postgres pgvector
                 engine.Memory.SeedKeyValue("OrderNotes", $"note/{runId}", "azurite-table-ok");
@@ -165,7 +169,7 @@ public sealed class FullStackDockerMcpE2ETests
             }
 
             // Verify fresh engine hydrates Postgres actor states and deduplicates replay of smallId!
-            await using (var engine2 = new OrgFabricEngine(bundle, ProofPolicy.StrictFormal, cfg, [], new AutoApproveHumanHandler()))
+            await using (var engine2 = new OrgFabricEngine(bundle, ProofPolicy.StrictFormal, cfg, [], new AutoApproveHumanHandler(), proofTrust: ReverifyTrust))
             {
                 var st = engine2.GetActorState("OrderActor", entId);
                 Assert.NotNull(st);
@@ -321,7 +325,7 @@ public sealed class FullStackDockerMcpE2ETests
         var bundlePath = Path.Combine(repoRoot, "infra", "e2e", "maf-agent-mcp.orgir.json");
         Assert.True(File.Exists(bundlePath), $"Missing compiled bundle: {bundlePath}");
 
-        var bundle = OrgBundle.FromManifestJson(await File.ReadAllTextAsync(bundlePath), ProofPolicy.StrictFormal);
+        var bundle = OrgBundle.FromManifestJson(await File.ReadAllTextAsync(bundlePath), ProofPolicy.StrictFormal, ReverifyTrust);
         var runId = Guid.NewGuid().ToString("N")[..8];
         var svcName = $"autoorg-maf-agent-{runId}";
         var tmpDir = Path.Combine(Path.GetTempPath(), $"aorg-maf-agent-{runId}");
@@ -407,7 +411,7 @@ public sealed class FullStackDockerMcpE2ETests
                 });
             }
 
-            await using (var engine = new OrgFabricEngine(bundle, ProofPolicy.StrictFormal, cfg, [], new AutoApproveHumanHandler("mgr@maf.test")))
+            await using (var engine = new OrgFabricEngine(bundle, ProofPolicy.StrictFormal, cfg, [], new AutoApproveHumanHandler("mgr@maf.test"), proofTrust: ReverifyTrust))
             {
                 WireMafTriageAgent(engine);
                 engine.Memory.SeedCanonical("OrderContracts", $"MAF MSA {runId}");
@@ -439,7 +443,7 @@ public sealed class FullStackDockerMcpE2ETests
             }
 
             // Restart a fresh MAF OrgFabricEngine -> verify serialized MAF AgentSession thread persisted in Postgres!
-            await using (var engine2 = new OrgFabricEngine(bundle, ProofPolicy.StrictFormal, cfg, [], new AutoApproveHumanHandler()))
+            await using (var engine2 = new OrgFabricEngine(bundle, ProofPolicy.StrictFormal, cfg, [], new AutoApproveHumanHandler(), proofTrust: ReverifyTrust))
             {
                 Assert.Contains(entId, engine2.Threads.ListThreadKeys("TriageAgent"));
                 Assert.NotNull(await engine2.Threads.LoadAsync("TriageAgent", entId));

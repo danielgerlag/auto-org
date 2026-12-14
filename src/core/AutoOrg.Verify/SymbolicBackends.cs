@@ -11,7 +11,10 @@ public sealed record SymbolicBackendResult(
     string Summary,
     long ElapsedMs,
     string? EmittedPath = null,
-    bool UsedExternalSolver = false);
+    bool UsedExternalSolver = false,
+    int DecisionsChecked = 0,
+    int DecisionsSkipped = 0,
+    bool Exhaustive = false);
 
 /// <summary>
 /// CI-grade symbolic verification runners (`--backend apalache` and `--backend z3`).
@@ -164,7 +167,7 @@ public static class SymbolicBackends
         }
 
         // Check if external z3-solver is available to discharge decision tables via real SMT
-        bool usedRealZ3 = TryVerifyWithExternalZ3(spec, out var z3Note, out var z3Failed);
+        bool usedRealZ3 = TryVerifyWithExternalZ3(spec, out var z3Note, out var z3Failed, out var z3Checked, out var z3Skipped);
         sw.Stop();
         if (z3Failed)
         {
@@ -174,7 +177,9 @@ public static class SymbolicBackends
                 Available: true,
                 Summary: $"External Z3 SMT check failed: {z3Note}",
                 ElapsedMs: sw.ElapsedMilliseconds,
-                UsedExternalSolver: true);
+                UsedExternalSolver: true,
+                DecisionsChecked: z3Checked,
+                DecisionsSkipped: z3Skipped);
         }
 
         return new SymbolicBackendResult(
@@ -185,13 +190,17 @@ public static class SymbolicBackends
                 ? $"External Z3 SMT ({z3Note}) + interval proofs ({decProofs.Count} proved) + compositional check ({comp.TotalExploredStates} states across {comp.Domains.Count} domain(s)) passed"
                 : $"Interval proofs ({decProofs.Count} proved) + compositional check ({comp.TotalExploredStates} states across {comp.Domains.Count} domain(s)) passed (built-in prover; install Python `z3-solver` for external SMT attestation)",
             ElapsedMs: sw.ElapsedMilliseconds,
-            UsedExternalSolver: usedRealZ3);
+            UsedExternalSolver: usedRealZ3,
+            DecisionsChecked: z3Checked,
+            DecisionsSkipped: z3Skipped);
     }
 
-    private static bool TryVerifyWithExternalZ3(OrgSpec spec, out string note, out bool failed)
+    private static bool TryVerifyWithExternalZ3(OrgSpec spec, out string note, out bool failed, out int checkedCount, out int skippedCount)
     {
         note = "";
         failed = false;
+        checkedCount = 0;
+        skippedCount = 0;
         var pyExe = FindOnPath("python3") ?? FindOnPath("python");
         if (pyExe is null || spec.Decisions.Count == 0) return false;
 
@@ -225,6 +234,7 @@ public static class SymbolicBackends
                 "    if not r.proved:\n" +
                 "      print(f'{r.property_name}: {r.counterexample}')\n" +
                 "      sys.exit(2)\n" +
+                "print(json.dumps({'checked': checked, 'skipped': skipped}))\n" +
                 "if checked == 0:\n" +
                 "  sys.exit(43)\n" +
                 "print(f'{checked} decision(s) proved' + (f', {skipped} skipped (unsupported SMT encoding)' if skipped else ''))\n";
@@ -250,6 +260,15 @@ public static class SymbolicBackends
             }
             var outTxt = outTask.GetAwaiter().GetResult().Trim();
             var errTxt = errTask.GetAwaiter().GetResult().Trim();
+            var lines = outTxt.Split('\n').Select(l => l.Trim()).ToList();
+            var countsLine = lines.FirstOrDefault(l => l.StartsWith("{\"checked\"", StringComparison.Ordinal));
+            if (countsLine is not null)
+            {
+                using var counts = System.Text.Json.JsonDocument.Parse(countsLine);
+                checkedCount = counts.RootElement.GetProperty("checked").GetInt32();
+                skippedCount = counts.RootElement.GetProperty("skipped").GetInt32();
+                outTxt = string.Join('\n', lines.Where(l => l != countsLine)).Trim();
+            }
             if (proc.ExitCode == 42) return false; // z3 / autoorg_core not installed in system python
             if (proc.ExitCode == 43) return false; // no decision table expressible in the SMT encoding
             if (proc.ExitCode != 0)

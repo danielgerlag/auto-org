@@ -1,0 +1,529 @@
+"""
+Proof-carrying bundle certificates for `autoorg-core`.
+
+Mirrors `.NET` `AutoOrg.Core.ProofCertificate` / `ProofSigning` / `CanonicalJson`:
+  * `canonical_json` / `compute_ir_sha256` / `compute_abstraction_sha256` hash a bundle's IR exactly like `.NET`.
+  * `open_envelope` verifies a DSSE envelope (in-toto Statement v1, ECDSA P-256 / SHA-256, DER signatures) against
+    trusted public keys and returns the signed certificate. Nothing outside the signed payload is trusted.
+  * `strict_formal_blockers` re-evaluates the `strict_formal` rule from certificate fields.
+
+ECDSA P-256 is implemented in pure Python so `autoorg-core` stays dependency-free. Verification only handles public
+data; `sign_certificate` / `generate_key_pair` exist for tests and tooling.
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import math
+import os
+import secrets
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Iterable
+
+SCHEMA_V1 = "https://auto-org.dev/proof-certificate/v1"
+PAYLOAD_TYPE = "application/vnd.in-toto+json"
+STATEMENT_TYPE = "https://in-toto.io/Statement/v1"
+TRUSTED_KEYS_ENV = "AORG_PROOF_TRUSTED_KEYS"
+TIER_DEV_BFS = "dev_bfs"
+TIER_STRICT_FORMAL = "strict_formal"
+
+_TWO_POW_53 = 2 ** 53
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# Canonical JSON
+# --------------------------------------------------------------------------------------------------------------------
+
+def _canon_str(s: str) -> str:
+    out = ['"']
+    for ch in s:
+        if ch == '"':
+            out.append('\\"')
+        elif ch == "\\":
+            out.append("\\\\")
+        elif ch == "\b":
+            out.append("\\b")
+        elif ch == "\f":
+            out.append("\\f")
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\r":
+            out.append("\\r")
+        elif ch == "\t":
+            out.append("\\t")
+        elif ord(ch) < 0x20:
+            out.append("\\u%04x" % ord(ch))
+        else:
+            out.append(ch)
+    out.append('"')
+    return "".join(out)
+
+
+def _canon_float(f: float) -> str:
+    if not math.isfinite(f):
+        raise ValueError("Non-finite numbers are not allowed in a proof-bound document.")
+    if f.is_integer() and abs(f) < _TWO_POW_53:
+        return str(int(f))
+    r = repr(abs(f))
+    exp = 0
+    mant = r
+    for sep in ("e", "E"):
+        if sep in r:
+            mant, e = r.split(sep, 1)
+            exp = int(e)
+            break
+    if "." in mant:
+        ip, frac = mant.split(".", 1)
+        digits = ip + frac
+        exp -= len(frac)
+    else:
+        digits = mant
+    digits = digits.lstrip("0")
+    while len(digits) > 1 and digits.endswith("0"):
+        digits = digits[:-1]
+        exp += 1
+    if not digits:
+        digits = "0"
+    return f"{'-' if f < 0 else ''}{digits}e{exp}"
+
+
+def _canon(v: Any, out: list[str]) -> None:
+    if v is None:
+        out.append("null")
+    elif v is True:
+        out.append("true")
+    elif v is False:
+        out.append("false")
+    elif isinstance(v, int):
+        out.append(str(v))
+    elif isinstance(v, float):
+        out.append(_canon_float(v))
+    elif isinstance(v, str):
+        out.append(_canon_str(v))
+    elif isinstance(v, (list, tuple)):
+        out.append("[")
+        for i, item in enumerate(v):
+            if i:
+                out.append(",")
+            _canon(item, out)
+        out.append("]")
+    elif isinstance(v, dict):
+        for k in v:
+            if not isinstance(k, str):
+                raise ValueError("Proof-bound JSON objects must have string keys.")
+        out.append("{")
+        for i, k in enumerate(sorted(v, key=lambda s: s.encode("utf-16-be", "surrogatepass"))):
+            if i:
+                out.append(",")
+            out.append(_canon_str(k))
+            out.append(":")
+            _canon(v[k], out)
+        out.append("}")
+    else:
+        raise ValueError(f"Unsupported JSON value type '{type(v).__name__}'.")
+
+
+def canonical_json(value: Any) -> str:
+    """Deterministic JSON text: sorted keys (UTF-16 order), minimal escaping, normalized numbers."""
+    out: list[str] = []
+    _canon(value, out)
+    return "".join(out)
+
+
+def canonical_sha256(value: Any) -> str:
+    return hashlib.sha256(canonical_json(value).encode("utf-8")).hexdigest()
+
+
+def compute_ir_sha256(ir: dict[str, Any]) -> str:
+    return canonical_sha256(ir)
+
+
+def compute_abstraction_sha256(ir: dict[str, Any]) -> str:
+    return canonical_sha256(ir.get("verifications"))
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# ECDSA P-256 (NIST secp256r1)
+# --------------------------------------------------------------------------------------------------------------------
+
+_P = 0xFFFFFFFF00000001000000000000000000000000FFFFFFFFFFFFFFFFFFFFFFFF
+_A = _P - 3
+_B = 0x5AC635D8AA3A93E7B3EBBD55769886BC651D06B0CC53B0F63BCE3C3E27D2604B
+_N = 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551
+_G = (
+    0x6B17D1F2E12C4247F8BCE6E563A440F277037D812DEB33A0F4A13945D898C296,
+    0x4FE342E2FE1A7F9B8EE7EB4A7C0F9E162BCE33576B315ECECBB6406837BF51F5,
+)
+
+_Point = tuple[int, int] | None
+
+
+def _on_curve(pt: tuple[int, int]) -> bool:
+    x, y = pt
+    return 0 <= x < _P and 0 <= y < _P and (y * y - (x * x * x + _A * x + _B)) % _P == 0
+
+
+def _add(p1: _Point, p2: _Point) -> _Point:
+    if p1 is None:
+        return p2
+    if p2 is None:
+        return p1
+    x1, y1 = p1
+    x2, y2 = p2
+    if x1 == x2 and (y1 + y2) % _P == 0:
+        return None
+    if p1 == p2:
+        lam = (3 * x1 * x1 + _A) * pow(2 * y1, -1, _P) % _P
+    else:
+        lam = (y2 - y1) * pow(x2 - x1, -1, _P) % _P
+    x3 = (lam * lam - x1 - x2) % _P
+    return x3, (lam * (x1 - x3) - y1) % _P
+
+
+def _mul(k: int, pt: _Point) -> _Point:
+    result: _Point = None
+    addend = pt
+    while k:
+        if k & 1:
+            result = _add(result, addend)
+        addend = _add(addend, addend)
+        k >>= 1
+    return result
+
+
+def _der_len(data: bytes, i: int) -> tuple[int, int]:
+    first = data[i]
+    i += 1
+    if first < 0x80:
+        return first, i
+    n = first & 0x7F
+    if n == 0 or n > 2:
+        raise ValueError("unsupported DER length")
+    return int.from_bytes(data[i:i + n], "big"), i + n
+
+
+def _der_tlv(data: bytes, i: int, tag: int) -> tuple[bytes, int]:
+    if i >= len(data) or data[i] != tag:
+        raise ValueError(f"expected DER tag 0x{tag:02x}")
+    length, j = _der_len(data, i + 1)
+    if j + length > len(data):
+        raise ValueError("truncated DER")
+    return data[j:j + length], j + length
+
+
+def _decode_der_signature(sig: bytes) -> tuple[int, int]:
+    body, end = _der_tlv(sig, 0, 0x30)
+    if end != len(sig):
+        raise ValueError("trailing bytes after DER signature")
+    r_bytes, i = _der_tlv(body, 0, 0x02)
+    s_bytes, i = _der_tlv(body, i, 0x02)
+    if i != len(body):
+        raise ValueError("trailing bytes in DER signature")
+    return int.from_bytes(r_bytes, "big"), int.from_bytes(s_bytes, "big")
+
+
+def _encode_der_int(v: int) -> bytes:
+    b = v.to_bytes((v.bit_length() + 8) // 8 or 1, "big")
+    return b"\x02" + bytes([len(b)]) + b
+
+
+def _encode_der_signature(r: int, s: int) -> bytes:
+    body = _encode_der_int(r) + _encode_der_int(s)
+    return b"\x30" + bytes([len(body)]) + body
+
+
+_OID_EC_PUBLIC_KEY = bytes.fromhex("2a8648ce3d0201")
+_OID_P256 = bytes.fromhex("2a8648ce3d030107")
+
+
+def _pem_to_der(pem: str, label: str) -> bytes:
+    begin, end = f"-----BEGIN {label}-----", f"-----END {label}-----"
+    if begin not in pem or end not in pem:
+        raise ValueError(f"expected a PEM '{label}' block")
+    b64 = pem.split(begin, 1)[1].split(end, 1)[0]
+    return base64.b64decode("".join(b64.split()), validate=True)
+
+
+@dataclass(frozen=True)
+class TrustedProofKey:
+    key_id: str
+    x: int
+    y: int
+
+    def verify(self, message: bytes, der_signature: bytes) -> bool:
+        try:
+            r, s = _decode_der_signature(der_signature)
+        except (ValueError, IndexError):
+            return False
+        if not (1 <= r < _N and 1 <= s < _N):
+            return False
+        e = int.from_bytes(hashlib.sha256(message).digest(), "big")
+        w = pow(s, -1, _N)
+        pt = _add(_mul(e * w % _N, _G), _mul(r * w % _N, (self.x, self.y)))
+        return pt is not None and pt[0] % _N == r
+
+
+def load_public_key_pem(pem: str) -> TrustedProofKey:
+    """Parse an ECDSA P-256 SubjectPublicKeyInfo PEM (`-----BEGIN PUBLIC KEY-----`)."""
+    der = _pem_to_der(pem, "PUBLIC KEY")
+    spki, end = _der_tlv(der, 0, 0x30)
+    if end != len(der):
+        raise ValueError("trailing bytes after SubjectPublicKeyInfo")
+    alg, i = _der_tlv(spki, 0, 0x30)
+    bits, i = _der_tlv(spki, i, 0x03)
+    oid1, j = _der_tlv(alg, 0, 0x06)
+    oid2, j = _der_tlv(alg, j, 0x06)
+    if oid1 != _OID_EC_PUBLIC_KEY or oid2 != _OID_P256:
+        raise ValueError("proof signing keys must be ECDSA P-256")
+    if len(bits) != 66 or bits[0] != 0 or bits[1] != 0x04:
+        raise ValueError("expected an uncompressed P-256 public key")
+    x = int.from_bytes(bits[2:34], "big")
+    y = int.from_bytes(bits[34:66], "big")
+    if not _on_curve((x, y)):
+        raise ValueError("public key point is not on P-256")
+    return TrustedProofKey(hashlib.sha256(der).hexdigest(), x, y)
+
+
+def load_trusted_keys(paths: Iterable[str | os.PathLike[str]]) -> list[TrustedProofKey]:
+    """Load PEM public keys from files or directories (`*.pem`)."""
+    keys: list[TrustedProofKey] = []
+    for raw in paths:
+        p = Path(raw)
+        if p.is_dir():
+            for f in sorted(p.glob("*.pem")):
+                keys.append(load_public_key_pem(f.read_text(encoding="utf-8")))
+        elif p.is_file():
+            keys.append(load_public_key_pem(p.read_text(encoding="utf-8")))
+        else:
+            raise FileNotFoundError(f"Trusted proof key '{raw}' was not found.")
+    return keys
+
+
+def trusted_keys_from_env() -> list[TrustedProofKey]:
+    raw = os.environ.get(TRUSTED_KEYS_ENV, "")
+    parts = [s.strip() for s in raw.split(os.pathsep) if s.strip()]
+    return load_trusted_keys(parts)
+
+
+def coerce_trusted_keys(keys: Iterable[TrustedProofKey | str] | None) -> list[TrustedProofKey]:
+    """Accept `TrustedProofKey`s or PEM strings; `None` reads `AORG_PROOF_TRUSTED_KEYS`."""
+    if keys is None:
+        return trusted_keys_from_env()
+    return [k if isinstance(k, TrustedProofKey) else load_public_key_pem(k) for k in keys]
+
+
+def _spki_der(x: int, y: int) -> bytes:
+    alg = b"\x06\x07" + _OID_EC_PUBLIC_KEY + b"\x06\x08" + _OID_P256
+    alg = b"\x30" + bytes([len(alg)]) + alg
+    bits = b"\x03\x42\x00\x04" + x.to_bytes(32, "big") + y.to_bytes(32, "big")
+    body = alg + bits
+    return b"\x30" + bytes([len(body)]) + body
+
+
+def generate_key_pair() -> tuple[int, str]:
+    """Return `(private_scalar, public_key_pem)`. Intended for tests and tooling."""
+    d = secrets.randbelow(_N - 1) + 1
+    pt = _mul(d, _G)
+    assert pt is not None
+    b64 = base64.b64encode(_spki_der(*pt)).decode("ascii")
+    lines = [b64[i:i + 64] for i in range(0, len(b64), 64)]
+    return d, "-----BEGIN PUBLIC KEY-----\n" + "\n".join(lines) + "\n-----END PUBLIC KEY-----\n"
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# DSSE + in-toto
+# --------------------------------------------------------------------------------------------------------------------
+
+def pae(payload_type: str, payload: bytes) -> bytes:
+    t = payload_type.encode("utf-8")
+    return b"DSSEv1 %d %s %d " % (len(t), t, len(payload)) + payload
+
+
+def sign_certificate(certificate: dict[str, Any], private_scalar: int) -> dict[str, Any]:
+    """Wrap a certificate in an in-toto Statement and DSSE-sign it. Intended for tests and tooling."""
+    subject = f"{certificate.get('orgName')}@{certificate.get('orgVersion')}"
+    statement = {
+        "_type": STATEMENT_TYPE,
+        "subject": [
+            {"name": f"{subject}/ir", "digest": {"sha256": certificate.get("irSha256")}},
+            {"name": f"{subject}/contract", "digest": {"sha256": certificate.get("contractSha256")}},
+            {"name": f"{subject}/law", "digest": {"sha256": certificate.get("lawSha256")}},
+        ],
+        "predicateType": SCHEMA_V1,
+        "predicate": certificate,
+    }
+    payload = json.dumps(statement, separators=(",", ":")).encode("utf-8")
+    e = int.from_bytes(hashlib.sha256(pae(PAYLOAD_TYPE, payload)).digest(), "big")
+    while True:
+        k = secrets.randbelow(_N - 1) + 1
+        pt = _mul(k, _G)
+        assert pt is not None
+        r = pt[0] % _N
+        s = pow(k, -1, _N) * (e + r * private_scalar) % _N
+        if r and s:
+            break
+    pub = _mul(private_scalar, _G)
+    assert pub is not None
+    return {
+        "payloadType": PAYLOAD_TYPE,
+        "payload": base64.b64encode(payload).decode("ascii"),
+        "signatures": [{"keyid": hashlib.sha256(_spki_der(*pub)).hexdigest(), "sig": base64.b64encode(_encode_der_signature(r, s)).decode("ascii")}],
+    }
+
+
+def open_envelope(envelope: Any, trusted_keys: list[TrustedProofKey]) -> tuple[dict[str, Any] | None, str]:
+    """Return `(certificate, "")` when a trusted key signed the envelope, else `(None, reason)`."""
+    if not isinstance(envelope, dict):
+        return None, "attestation carries no signed certificate envelope"
+    if not trusted_keys:
+        return None, "no trusted proof keys are configured"
+    if envelope.get("payloadType") != PAYLOAD_TYPE:
+        return None, f"unexpected DSSE payloadType '{envelope.get('payloadType')}'"
+    try:
+        payload = base64.b64decode(str(envelope.get("payload") or ""), validate=True)
+    except (ValueError, TypeError):
+        return None, "DSSE payload is not valid base64"
+
+    message = pae(PAYLOAD_TYPE, payload)
+    signatures = envelope.get("signatures")
+    if not isinstance(signatures, list):
+        return None, "DSSE envelope has malformed signatures"
+    verified = False
+    for sig in signatures:
+        if not isinstance(sig, dict):
+            continue
+        try:
+            der = base64.b64decode(str(sig.get("sig") or ""), validate=True)
+        except (ValueError, TypeError):
+            continue
+        keyid = sig.get("keyid") or ""
+        for k in trusted_keys:
+            if keyid and keyid != k.key_id:
+                continue
+            if k.verify(message, der):
+                verified = True
+                break
+        if verified:
+            break
+    if not verified:
+        return None, "no DSSE signature verifies against a trusted proof key"
+
+    try:
+        statement = json.loads(payload.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError) as exc:
+        return None, f"signed payload is malformed: {exc}"
+    if not isinstance(statement, dict) or statement.get("_type") != STATEMENT_TYPE:
+        return None, "signed payload is not an in-toto Statement v1"
+    predicate = statement.get("predicate")
+    if statement.get("predicateType") != SCHEMA_V1 or not isinstance(predicate, dict):
+        return None, f"signed predicateType '{statement.get('predicateType')}' is not {SCHEMA_V1}"
+    return predicate, ""
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# strict_formal rule
+# --------------------------------------------------------------------------------------------------------------------
+
+_REQUIRED_CERT_FIELDS = (
+    "schema", "orgName", "orgVersion", "contractSha256", "lawSha256", "irSha256", "abstractionSha256", "tier", "engine",
+    "exhaustive", "passed", "verifier", "bounds", "coverage", "properties", "engines", "issuedAt",
+)
+_REQUIRED_COVERAGE_FIELDS = (
+    "verifyBlocks", "propertiesChecked", "propertiesProved", "exploredStates", "transitionsExplored", "decisionsTotal",
+    "decisionsProved", "decisionsSkipped", "truncated", "vacuousProperties", "unreachableHandlers",
+)
+
+
+def _as_int(v: Any) -> int:
+    if isinstance(v, bool) or not isinstance(v, int):
+        raise ValueError
+    return v
+
+
+def strict_formal_blockers(cert: dict[str, Any]) -> list[str]:
+    """Reasons a certificate cannot support `strict_formal`, ignoring its own tier claim (mirrors `.NET`)."""
+    missing = [f for f in _REQUIRED_CERT_FIELDS if f not in cert or cert[f] is None]
+    if missing:
+        return [f"malformed certificate: missing {', '.join(missing)}"]
+    b: list[str] = []
+    if cert["schema"] != SCHEMA_V1:
+        b.append(f"unsupported certificate schema '{cert['schema']}'")
+    if cert["passed"] is not True:
+        b.append("verification did not pass")
+    if cert["exhaustive"] is not True:
+        b.append("no exhaustive engine covered every verify block")
+    cov = cert["coverage"]
+    if not isinstance(cov, dict) or any(f not in cov or cov[f] is None for f in _REQUIRED_COVERAGE_FIELDS):
+        b.append("certificate has no coverage record")
+        return b
+    try:
+        verify_blocks = _as_int(cov["verifyBlocks"])
+        props_checked = _as_int(cov["propertiesChecked"])
+        decisions_skipped = _as_int(cov["decisionsSkipped"])
+    except ValueError:
+        b.append("malformed certificate coverage")
+        return b
+    if verify_blocks <= 0 or props_checked <= 0:
+        b.append("vacuous proof: no invariant or temporal property was checked")
+    if cov["truncated"] is not False:
+        b.append("state-space exploration was truncated")
+    if decisions_skipped > 0:
+        b.append(f"{decisions_skipped} decision table(s) were skipped by a solver")
+    vac = cov["vacuousProperties"]
+    if not isinstance(vac, list):
+        b.append("malformed certificate coverage")
+    elif vac:
+        b.append(f"vacuous properties: {', '.join(str(v) for v in vac)}")
+    props = cert["properties"] if isinstance(cert["properties"], list) else []
+    not_proved = [p for p in props if not isinstance(p, dict) or p.get("result") != "proved"]
+    if not_proved:
+        b.append("properties not proved: " + ", ".join(
+            f"{p.get('verify')}.{p.get('name')}={p.get('result')}" if isinstance(p, dict) else "?" for p in not_proved))
+    if sum(1 for p in props if isinstance(p, dict) and p.get("kind") in ("invariant", "temporal")) < props_checked:
+        b.append("property results do not account for every checked property")
+    for e in cert["engines"] if isinstance(cert["engines"], list) else []:
+        if not isinstance(e, dict):
+            b.append("malformed engine record")
+            continue
+        name = e.get("name")
+        if e.get("required") is True and e.get("completed") is not True:
+            b.append(f"requested engine '{name}' did not run ({e.get('detail')})")
+        if e.get("completed") is True and e.get("passed") is not True:
+            b.append(f"engine '{name}' failed")
+        skipped = e.get("decisionsSkipped")
+        if not isinstance(skipped, int) or isinstance(skipped, bool):
+            b.append(f"engine '{name}' has malformed decision counts")
+        elif skipped > 0:
+            b.append(f"engine '{name}' skipped {skipped} decision table(s)")
+    return list(dict.fromkeys(b))
+
+
+def certificate_binding_errors(
+    cert: dict[str, Any],
+    *,
+    org_name: str,
+    contract_sha256: str,
+    law_sha256: str,
+    ir: dict[str, Any],
+) -> list[str]:
+    """Check that a certificate proves exactly this bundle and supports `strict_formal`."""
+    errors: list[str] = []
+    if cert.get("orgName") != org_name:
+        errors.append(f"issued for org '{cert.get('orgName')}'")
+    if cert.get("contractSha256") != contract_sha256:
+        errors.append("contract_sha256 mismatch")
+    if cert.get("lawSha256") != law_sha256:
+        errors.append("law_sha256 mismatch")
+    try:
+        if cert.get("irSha256") != compute_ir_sha256(ir):
+            errors.append("ir_sha256 mismatch (IR was modified after proving)")
+        if cert.get("abstractionSha256") != compute_abstraction_sha256(ir):
+            errors.append("abstraction_sha256 mismatch (verify bounds changed)")
+    except (ValueError, UnicodeEncodeError) as exc:
+        errors.append(f"IR is not canonicalizable: {exc}")
+    if cert.get("tier") != TIER_STRICT_FORMAL:
+        errors.append(f"tier is '{cert.get('tier')}'")
+    errors.extend(strict_formal_blockers(cert))
+    return errors

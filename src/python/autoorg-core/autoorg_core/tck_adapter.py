@@ -102,7 +102,7 @@ def handle_tck_request(
     if op == "verify_bundle":
         bundle = p["bundle"]
         policy = p.get("proofPolicy", "dev_bfs")
-        verify_bundle_integrity(bundle, policy)
+        verify_bundle_integrity(bundle, policy, trusted_keys=list(p.get("trustedKeys") or []))
         return {"contractSha256": bundle["contractSha256"], "lawSha256": bundle["lawSha256"]}
 
     if op == "step_turn":

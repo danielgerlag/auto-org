@@ -207,7 +207,7 @@ public static class ApplianceHostBuilder
         if (!string.IsNullOrWhiteSpace(options.BundlePath))
         {
             var json = await File.ReadAllTextAsync(options.BundlePath, ct).ConfigureAwait(false);
-            var bundle = OrgBundle.FromManifestJson(json, options.EffectiveProofPolicy);
+            var bundle = OrgBundle.FromManifestJson(json, options.EffectiveProofPolicy, options.BuildProofTrust());
             return (bundle, "", null);
         }
 
@@ -272,7 +272,7 @@ public static class ApplianceHostBuilder
     {
         var app = builder.Build();
         security.ConfigureMiddleware(app, options);
-        var engine = new OrgFabricEngine(bundle, options.EffectiveProofPolicy, config, tools, approvalHandler, externs);
+        var engine = new OrgFabricEngine(bundle, options.EffectiveProofPolicy, config, tools, approvalHandler, externs, proofTrust: options.BuildProofTrust());
 
         if (config.ServerBinding is { } srvCfg && !string.IsNullOrWhiteSpace(srvCfg.EgressWebhookUrl))
         {
@@ -842,7 +842,8 @@ public static class ApplianceHostBuilder
             approvalBroker,
             externs,
             actorStateStore: new InMemoryActorStateStore(),
-            reminderStore: new InMemoryReminderStore());
+            reminderStore: new InMemoryReminderStore(),
+            proofTrust: options.BuildProofTrust());
         var memory = engine.Memory;
         var egressUrl = config.ServerBinding?.EgressWebhookUrl;
         var egressSecret = config.ServerBinding?.EgressHmacSecret;

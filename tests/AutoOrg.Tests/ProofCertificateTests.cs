@@ -1,0 +1,270 @@
+using System.Security.Cryptography;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using AutoOrg.Cli;
+using AutoOrg.Core;
+using AutoOrg.Verify;
+using Xunit;
+
+namespace AutoOrg.Tests;
+
+public sealed class ProofCertificateTests
+{
+    private const string Spec = """
+        org CertDesk version "1.0.0" {
+          msg Pay(id: Id, amount: Int)
+          decision Route(amount: Int) -> Str by table(first) {
+            when amount > 100 => "Review"
+            when true         => "Auto"
+          }
+          actor PayActor keyed_by(id: Id) {
+            state { total: Int = 0 }
+            on p: Pay from Client {
+              total = total + p.amount
+            }
+          }
+          verify PayProof {
+            bounds { Id: {"P1"} amount: {10, 200} MaxMailboxes: {3} MaxAgentSteps: {0} }
+            world_emit Client : Pay -> PayActor
+            invariant NonNeg: always forall a in PayActor: a.total >= 0
+          }
+        }
+        """;
+
+    private const string NoVerifySpec = """
+        org NoProof version "1.0.0" {
+          msg Ping(id: Id)
+          actor A keyed_by(id: Id) {
+            state { n: Int = 0 }
+            on p: Ping from Client { n = 1 }
+          }
+        }
+        """;
+
+    private static (ECDsa Key, ProofTrustOptions Trust) NewKey()
+    {
+        var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        return (key, new ProofTrustOptions { TrustedKeys = [ProofVerificationKey.FromPem(key.ExportSubjectPublicKeyInfoPem())] });
+    }
+
+    private static OrgBundle SignedBundle(ECDsa key, string src = Spec)
+    {
+        var spec = AorgParser.Parse(src);
+        var cert = ProofCertifier.Certify(spec).Certificate!;
+        return ProofCertifier.Seal(spec, src, cert, key);
+    }
+
+    [Fact]
+    public void Certificate_RecordsBoundsCoverageEnginesAndVerifierBuild()
+    {
+        var spec = AorgParser.Parse(Spec);
+        var cert = ProofCertifier.Certify(spec).Certificate!;
+
+        Assert.Equal(ProofTiers.StrictFormal, cert.Tier);
+        Assert.Empty(cert.StrictFormalBlockers());
+        Assert.True(cert.Exhaustive);
+        var bounds = Assert.Single(cert.Bounds);
+        Assert.Equal("PayProof", bounds.Verify);
+        Assert.Equal(["10", "200"], bounds.Bounds["amount"]);
+        Assert.Equal(["3"], bounds.Bounds["MaxMailboxes"]);
+        Assert.Equal(["Client:Pay->PayActor"], bounds.ExternalEmits);
+        Assert.Equal(OrgBundle.ComputeAbstractionSha256(spec), cert.AbstractionSha256);
+        Assert.Equal(1, cert.Coverage.PropertiesChecked);
+        Assert.Equal(1, cert.Coverage.DecisionsTotal);
+        Assert.True(cert.Coverage.ExploredStates > 0);
+        Assert.Contains(cert.Properties, p => p is { Name: "NonNeg", Kind: "invariant", Result: "proved", Engine: "bfs" });
+        Assert.Contains(cert.Engines, e => e is { Name: "bfs", Exhaustive: true, Completed: true });
+        Assert.Equal("aorg-verify", cert.Verifier.Tool);
+        Assert.False(string.IsNullOrWhiteSpace(cert.Verifier.Version));
+    }
+
+    [Fact]
+    public void StrictFormal_RejectsForgedUnsignedTier_FromApiOrEditedManifest()
+    {
+        var (key, trust) = NewKey();
+        using var _ = key;
+        var spec = AorgParser.Parse(Spec);
+
+        var forged = OrgBundle.Build(spec, Spec, new ProofAttestation("strict_formal", true, 5, 5, ["NonNeg"], "TLC"));
+        Assert.Throws<OrgBundleIntegrityException>(() => forged.VerifyIntegrity(ProofPolicy.StrictFormal, trust));
+
+        var devJson = ProofCertifier.Seal(spec, Spec, ProofCertifier.Certify(spec).Certificate! with { Tier = ProofTiers.DevBfs }).ToManifestJson();
+        var edited = devJson.Replace("\"dev_bfs\"", "\"strict_formal\"");
+        Assert.NotEqual(devJson, edited);
+        var ex = Assert.Throws<OrgBundleIntegrityException>(() => OrgBundle.FromManifestJson(edited, ProofPolicy.StrictFormal, trust));
+        Assert.Contains("Unsigned tier claims are never trusted", ex.Message);
+        OrgBundle.FromManifestJson(edited, ProofPolicy.DevBfs);
+    }
+
+    [Fact]
+    public void StrictFormal_AcceptsSignedCertificate_AndRejectsUntrustedKey()
+    {
+        var (key, trust) = NewKey();
+        using var _ = key;
+        var json = SignedBundle(key).ToManifestJson();
+
+        var loaded = OrgBundle.FromManifestJson(json, ProofPolicy.StrictFormal, trust);
+        Assert.Equal(ProofTiers.StrictFormal, loaded.Attestation!.Certificate!.Tier);
+        OrgBundle.FromManifestJson(json, ProofPolicy.DevBfs);
+
+        var (other, otherTrust) = NewKey();
+        using var __ = other;
+        Assert.Throws<OrgBundleIntegrityException>(() => OrgBundle.FromManifestJson(json, ProofPolicy.StrictFormal, otherTrust));
+        Assert.Throws<OrgBundleIntegrityException>(() => OrgBundle.FromManifestJson(json, ProofPolicy.StrictFormal, ProofTrustOptions.None));
+    }
+
+    [Fact]
+    public void StrictFormal_RejectsTamperedIr_WithRecomputedHashes_OrChangedBounds()
+    {
+        var (key, trust) = NewKey();
+        using var _ = key;
+        var signed = JsonNode.Parse(SignedBundle(key).ToManifestJson())!.AsObject();
+
+        // Law change with both hashes recomputed: the signed certificate still names the old law and IR.
+        var src2 = Spec.Replace("amount > 100", "amount > 900");
+        var b2 = OrgBundle.Build(AorgParser.Parse(src2), src2);
+        var lawSwap = signed.DeepClone().AsObject();
+        lawSwap["ir"] = JsonNode.Parse(b2.ToManifestJson())!["ir"]!.DeepClone();
+        lawSwap["lawSha256"] = b2.LawSha256;
+        lawSwap["contractSha256"] = b2.ContractSha256;
+        var ex = Assert.Throws<OrgBundleIntegrityException>(() => OrgBundle.FromManifestJson(lawSwap.ToJsonString(), ProofPolicy.StrictFormal, trust));
+        Assert.Contains("law_sha256 mismatch", ex.Message);
+
+        // Bounds are outside law_sha256, so only the certificate's IR/abstraction binding catches a widened or narrowed bound.
+        var boundsSwap = signed.DeepClone().AsObject();
+        boundsSwap["ir"]!["verifications"]![0]!["bounds"]!["amount"] = new JsonArray(10);
+        OrgBundle.FromManifestJson(boundsSwap.ToJsonString(), ProofPolicy.DevBfs);
+        ex = Assert.Throws<OrgBundleIntegrityException>(() => OrgBundle.FromManifestJson(boundsSwap.ToJsonString(), ProofPolicy.StrictFormal, trust));
+        Assert.Contains("abstraction_sha256 mismatch", ex.Message);
+
+        var dupKeys = signed.ToJsonString().Replace("\"bundleVersion\"", "\"Ir\":{},\"bundleVersion\"");
+        Assert.Throws<OrgBundleIntegrityException>(() => OrgBundle.FromManifestJson(dupKeys, ProofPolicy.StrictFormal, trust));
+
+        var nullSig = signed.DeepClone().AsObject();
+        nullSig["attestation"]!["envelope"]!["signatures"] = new JsonArray((JsonNode?)null);
+        Assert.Throws<OrgBundleIntegrityException>(() => OrgBundle.FromManifestJson(nullSig.ToJsonString(), ProofPolicy.StrictFormal, trust));
+        var badEnvelope = signed.DeepClone().AsObject();
+        badEnvelope["attestation"]!["envelope"] = 5;
+        Assert.Throws<OrgBundleIntegrityException>(() => OrgBundle.FromManifestJson(badEnvelope.ToJsonString(), ProofPolicy.StrictFormal, trust));
+    }
+
+    [Fact]
+    public void VacuousProof_IsNeverStrict_EvenWhenSigned()
+    {
+        var (key, trust) = NewKey();
+        using var _ = key;
+        var spec = AorgParser.Parse(NoVerifySpec);
+        var cert = ProofCertifier.Certify(spec).Certificate!;
+        Assert.Equal(ProofTiers.DevBfs, cert.Tier);
+        Assert.Contains(cert.StrictFormalBlockers(), b => b.Contains("vacuous", StringComparison.Ordinal));
+
+        var forgedBySigner = ProofCertifier.Seal(spec, NoVerifySpec, cert with { Tier = ProofTiers.StrictFormal }, key);
+        var ex = Assert.Throws<OrgBundleIntegrityException>(() => forgedBySigner.VerifyIntegrity(ProofPolicy.StrictFormal, trust));
+        Assert.Contains("vacuous", ex.Message);
+        Assert.Throws<OrgBundleIntegrityException>(() => forgedBySigner.VerifyIntegrity(ProofPolicy.StrictFormal, ProofTrustOptions.None.WithReverification()));
+    }
+
+    [Fact]
+    public void StrictBlockers_RequireExhaustiveEnginesAndZeroSkippedDecisions()
+    {
+        var cert = ProofCertifier.Certify(AorgParser.Parse(Spec)).Certificate!;
+        Assert.Empty(cert.StrictFormalBlockers());
+
+        Assert.NotEmpty((cert with { Exhaustive = false }).StrictFormalBlockers());
+        Assert.NotEmpty((cert with { Coverage = cert.Coverage with { DecisionsSkipped = 1 } }).StrictFormalBlockers());
+        Assert.NotEmpty((cert with { Coverage = cert.Coverage with { Truncated = true } }).StrictFormalBlockers());
+        Assert.NotEmpty((cert with { Coverage = cert.Coverage with { VacuousProperties = ["PayProof.NonNeg"] } }).StrictFormalBlockers());
+        Assert.NotEmpty((cert with { Engines = [.. cert.Engines, new ProofEngineRun("z3", true, true, true, false, 0, 0, 1, 1, "1 skipped")] }).StrictFormalBlockers());
+        Assert.NotEmpty((cert with { Engines = [.. cert.Engines, new ProofEngineRun("z3", true, false, false, false, 0, 0, 0, 0, "z3 not installed")] }).StrictFormalBlockers());
+    }
+
+    [Fact]
+    public void StrictFormal_ReverifyOnLoad_AcceptsProvableUnsignedBundle()
+    {
+        var spec = AorgParser.Parse(Spec);
+        var unsigned = OrgBundle.Build(spec, Spec, new ProofAttestation("dev_bfs", true, 1, 1, [], "test"));
+        Assert.Throws<OrgBundleIntegrityException>(() => unsigned.VerifyIntegrity(ProofPolicy.StrictFormal, ProofTrustOptions.None));
+        unsigned.VerifyIntegrity(ProofPolicy.StrictFormal, ProofTrustOptions.None.WithReverification());
+
+        var noProof = OrgBundle.Build(AorgParser.Parse(NoVerifySpec), NoVerifySpec, new ProofAttestation("dev_bfs", true, 1, 1, [], "test"));
+        Assert.Throws<OrgBundleIntegrityException>(() => noProof.VerifyIntegrity(ProofPolicy.StrictFormal, ProofTrustOptions.None.WithReverification()));
+    }
+
+    [Fact]
+    public void DevBfs_RejectsCertificateIssuedForDifferentLaw()
+    {
+        var spec = AorgParser.Parse(Spec);
+        var cert = ProofCertifier.Certify(spec).Certificate!;
+        var src2 = Spec.Replace("amount > 100", "amount > 900");
+        var stale = OrgBundle.Build(AorgParser.Parse(src2), src2, ProofAttestation.FromCertificate(cert));
+        Assert.Throws<OrgBundleIntegrityException>(() => stale.VerifyIntegrity(ProofPolicy.DevBfs));
+    }
+
+    [Fact]
+    public void CanonicalJson_MatchesCrossRuntimeGoldenVector()
+    {
+        // Same vector is asserted by src/python/autoorg-core/tests/test_proof_certificates.py.
+        const string doc = """{"b":[1,1.0,0.1,-2.5e-7,1E2,1e20,12345678901234567890],"a":"\u00e9\n\"x\u0001","c":{"z":null,"y":true}}""";
+        using var parsed = JsonDocument.Parse(doc);
+        Assert.Equal("""{"a":"é\n\"x\u0001","b":[1,1,1e-1,-25e-8,100,1e20,12345678901234567890],"c":{"y":true,"z":null}}""", CanonicalJson.Serialize(parsed.RootElement));
+        Assert.Equal("cd8cc69e50ebbbe65f5372bd8b0f82e604634c6ea4f12276072a31722d8f91e9", CanonicalJson.Sha256(parsed.RootElement));
+
+        using var dup = JsonDocument.Parse("""{"a":1,"a":2}""");
+        Assert.Throws<FormatException>(() => CanonicalJson.Sha256(dup.RootElement));
+    }
+
+    [Fact]
+    public async Task AorgCli_Keygen_SignedBuild_VerifyBundle_And_StrictFlag()
+    {
+        var tmp = Path.Combine(Path.GetTempPath(), $"aorg-proofcert-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            var specFile = Path.Combine(tmp, "org.aorg");
+            var bundleFile = Path.Combine(tmp, "org.orgir.json");
+            var prefix = Path.Combine(tmp, "keys", "ci");
+            await File.WriteAllTextAsync(specFile, Spec);
+
+            var (rcKey, _, errKey) = await RunCliAsync(["keygen", "-o", prefix]);
+            Assert.True(rcKey == 0, errKey);
+            var (rcBuild, outBuild, errBuild) = await RunCliAsync(["build", specFile, "-o", bundleFile, "--sign-key", prefix + ".key.pem", "--strict"]);
+            Assert.True(rcBuild == 0, errBuild);
+            Assert.Contains("strict_formal", outBuild);
+            Assert.Contains("DSSE", outBuild);
+
+            var manifest = JsonNode.Parse(await File.ReadAllTextAsync(bundleFile))!;
+            Assert.Equal(ProofSigning.PayloadType, manifest["attestation"]!["envelope"]!["payloadType"]!.GetValue<string>());
+            Assert.Equal("PayProof", manifest["attestation"]!["certificate"]!["bounds"]![0]!["verify"]!.GetValue<string>());
+
+            var (rcOk, outOk, errOk) = await RunCliAsync(["verify-bundle", bundleFile, "--trusted-key", prefix + ".pub.pem"]);
+            Assert.True(rcOk == 0, errOk);
+            Assert.Contains("ACCEPTED", outOk);
+
+            var noVerifyFile = Path.Combine(tmp, "noverify.aorg");
+            await File.WriteAllTextAsync(noVerifyFile, NoVerifySpec);
+            var (rcStrict, _, errStrict) = await RunCliAsync(["build", noVerifyFile, "-o", Path.Combine(tmp, "nv.orgir.json"), "--strict"]);
+            Assert.Equal(1, rcStrict);
+            Assert.Contains("vacuous", errStrict);
+
+            var (rcUnsigned, _, _) = await RunCliAsync(["build", specFile, "-o", Path.Combine(tmp, "unsigned.orgir.json")]);
+            Assert.Equal(0, rcUnsigned);
+            var (rcRej, _, errRej) = await RunCliAsync(["verify-bundle", Path.Combine(tmp, "unsigned.orgir.json"), "--trusted-key", prefix + ".pub.pem"]);
+            Assert.Equal(1, rcRej);
+            Assert.Contains("REJECTED", errRej);
+            var (rcRev, _, errRev) = await RunCliAsync(["verify-bundle", Path.Combine(tmp, "unsigned.orgir.json"), "--reverify"]);
+            Assert.True(rcRev == 0, errRev);
+        }
+        finally
+        {
+            try { Directory.Delete(tmp, recursive: true); } catch { }
+        }
+    }
+
+    private static async Task<(int Code, string Stdout, string Stderr)> RunCliAsync(string[] args)
+    {
+        var swOut = new StringWriter();
+        var swErr = new StringWriter();
+        int code = await AorgCliRunner.RunAsync([.. args, "--no-color"], swOut, swErr);
+        return (code, swOut.ToString(), swErr.ToString());
+    }
+}

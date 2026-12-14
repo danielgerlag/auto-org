@@ -124,9 +124,11 @@ class AutoOrgLangGraphEngine:
         clock: Callable[[], float] | None = None,
         proof_policy: ProofPolicy | str = ProofPolicy.DEV_BFS,
         pin_agent_correlation_keys: bool = True,
+        proof_trusted_keys: list[Any] | None = None,
     ):
-        verify_bundle_integrity(bundle, proof_policy)
+        verify_bundle_integrity(bundle, proof_policy, proof_trusted_keys)
         self._proof_policy = proof_policy
+        self._proof_trusted_keys = proof_trusted_keys
         self.bundle = bundle
         self.ir = bundle["ir"]
         bpath = Path(bindings_path).resolve()
@@ -258,7 +260,7 @@ class AutoOrgLangGraphEngine:
         shadow_cfg = self.bindings.get("shadow") or {}
         if shadow_cfg.get("bundle") or shadow_cfg.get("tunables_file"):
             from autoorg_core.shadow import ShadowEvaluationRunner
-            self.shadow_runner: Any = ShadowEvaluationRunner(bundle, shadow_cfg, base_dir, self.telemetry, proof_policy=self._proof_policy)
+            self.shadow_runner: Any = ShadowEvaluationRunner(bundle, shadow_cfg, base_dir, self.telemetry, proof_policy=self._proof_policy, proof_trusted_keys=self._proof_trusted_keys)
         else:
             self.shadow_runner = None
 
@@ -402,6 +404,7 @@ class AutoOrgLangGraphEngine:
         compactor: Callable[[str, list[dict[str, Any]], dict[str, Any]], list[dict[str, Any]]] | None = None,
         actor_store: ActorStateStore | None = None,
         proof_policy: ProofPolicy | str = ProofPolicy.DEV_BFS,
+        proof_trusted_keys: list[Any] | None = None,
     ) -> AutoOrgLangGraphEngine:
         bundle = json.loads(Path(bundle_path).read_text(encoding="utf-8"))
         return cls(
@@ -415,6 +418,7 @@ class AutoOrgLangGraphEngine:
             compactor=compactor,
             actor_store=actor_store,
             proof_policy=proof_policy,
+            proof_trusted_keys=proof_trusted_keys,
         )
 
     def hot_swap_bundle(
@@ -437,7 +441,7 @@ class AutoOrgLangGraphEngine:
         """
         with self._upgrade_lock:
             effective_policy = proof_policy if proof_policy is not None else self._proof_policy
-            ok, reason = can_hot_swap(self.bundle, next_bundle, effective_policy)
+            ok, reason = can_hot_swap(self.bundle, next_bundle, effective_policy, self._proof_trusted_keys)
             if not ok:
                 raise OrgBundleIntegrityError(f"Hot-swap refused: {reason}")
             next_tunables = validate_tunables(self.bindings, next_bundle)

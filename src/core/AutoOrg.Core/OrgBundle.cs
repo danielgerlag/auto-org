@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace AutoOrg.Core;
 
@@ -12,13 +13,42 @@ public enum ProofPolicy
     StrictFormal
 }
 
+/// <summary>
+/// Proof attestation carried by an <see cref="OrgBundle"/>. The positional fields are an unsigned summary that only
+/// <see cref="ProofPolicy.DevBfs"/> trusts. <see cref="ProofPolicy.StrictFormal"/> ignores them and trusts only a
+/// <see cref="Envelope"/> signed by a trusted key, or a certificate re-derived by a local verifier on load.
+/// </summary>
 public sealed record ProofAttestation(
-    string Tier, // "dev_bfs" | "strict_formal"
+    string Tier, // "dev_bfs" | "strict_formal" (unsigned claim)
     bool Passed,
     int ExploredStates,
     int TransitionsExplored,
     IReadOnlyList<string> PropertiesProved,
-    string VerifierVersion);
+    string VerifierVersion)
+{
+    /// <summary>Readable, unsigned copy of the certificate. Informational; never trusted under StrictFormal.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public ProofCertificate? Certificate { get; init; }
+
+    /// <summary>DSSE envelope whose signed in-toto payload carries the certificate.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public DsseEnvelope? Envelope { get; init; }
+
+    public static ProofAttestation FromCertificate(ProofCertificate certificate, DsseEnvelope? envelope = null)
+        => new(
+            certificate.Tier,
+            certificate.Passed,
+            certificate.Coverage.ExploredStates,
+            certificate.Coverage.TransitionsExplored,
+            certificate.Properties
+                .Where(p => p.Kind is "invariant" or "temporal" && p.Result == ProofPropertyResults.Proved)
+                .Select(p => p.Name).Distinct(StringComparer.Ordinal).ToList(),
+            $"{certificate.Verifier.Tool}/{certificate.Verifier.Version}+{certificate.Engine}")
+        {
+            Certificate = certificate,
+            Envelope = envelope
+        };
+}
 
 public sealed class OrgBundleIntegrityException(string message) : Exception(message);
 
@@ -29,6 +59,12 @@ public sealed record OrgBundle(
     string LawSha256,
     ProofAttestation? Attestation)
 {
+    private static readonly JsonSerializerOptions ManifestJsonOptions = new() { WriteIndented = true, PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
+
+    // Digests of the exact `ir` JSON a manifest carried, keyed by the OrgSpec instance parsed from it.
+    private sealed record ManifestDigests(string Ir, string Abstraction);
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<OrgSpec, ManifestDigests> ManifestIrDigests = new();
+
     public static OrgBundle Build(OrgSpec spec, string rawSource, ProofAttestation? attestation = null)
     {
         var (contractHash, lawHash) = ComputeHashes(spec);
@@ -130,7 +166,31 @@ public sealed record OrgBundle(
         return (Sha256Hex(contractCanonical.ToString()), Sha256Hex(lawCanonical.ToString()));
     }
 
-    public void VerifyIntegrity(ProofPolicy policy)
+    /// <summary>Canonical SHA-256 of the spec's serialized IR (what a manifest's <c>ir</c> field carries).</summary>
+    public static string ComputeIrSha256(OrgSpec spec) => CanonicalJson.Sha256(JsonSerializer.SerializeToElement(spec, ManifestJsonOptions));
+
+    /// <summary>Canonical SHA-256 of the spec's <c>verifications</c> (bounds, world emits, properties): the proof abstraction.</summary>
+    public static string ComputeAbstractionSha256(OrgSpec spec)
+        => CanonicalJson.Sha256(JsonSerializer.SerializeToElement(spec, ManifestJsonOptions).GetProperty("verifications"));
+
+    /// <summary>IR and abstraction digests for this bundle: the manifest bytes it was loaded from when available.</summary>
+    public (string IrSha256, string AbstractionSha256) GetProofDigests()
+    {
+        if (ManifestIrDigests.TryGetValue(Spec, out var d)) return (d.Ir, d.Abstraction);
+        var el = JsonSerializer.SerializeToElement(Spec, ManifestJsonOptions);
+        return (CanonicalJson.Sha256(el), CanonicalJson.Sha256(el.GetProperty("verifications")));
+    }
+
+    public void VerifyIntegrity(ProofPolicy policy) => VerifyIntegrity(policy, null);
+
+    /// <summary>
+    /// Verifies hashes, static checks, and the proof policy. Under <see cref="ProofPolicy.StrictFormal"/> the bundle is
+    /// accepted only if (a) its attestation envelope is signed by a key in <paramref name="trust"/> and the signed
+    /// certificate binds this exact contract, law, IR, and abstraction with zero strict-formal blockers, or (b) the
+    /// trust options' re-verifier re-derives such a certificate from the spec. When <paramref name="trust"/> is null,
+    /// <see cref="ProofTrustOptions.FromEnvironment"/> is used.
+    /// </summary>
+    public void VerifyIntegrity(ProofPolicy policy, ProofTrustOptions? trust)
     {
         var (expectedContract, expectedLaw) = ComputeHashes(Spec);
         if (!string.Equals(ContractSha256, expectedContract, StringComparison.Ordinal))
@@ -147,21 +207,94 @@ public sealed record OrgBundle(
 
         if (policy == ProofPolicy.UnsafeUnverified) return;
 
+        if (policy == ProofPolicy.StrictFormal)
+        {
+            ProofTrustOptions effective;
+            try { effective = trust ?? ProofTrustOptions.FromEnvironment(); }
+            catch (Exception ex) when (ex is IOException or System.Security.Cryptography.CryptographicException or ArgumentException)
+            {
+                throw new OrgBundleIntegrityException($"OrgBundle '{Spec.Name}' rejected under ProofPolicy.StrictFormal: cannot load {ProofTrustOptions.TrustedKeysEnvVar}: {ex.Message}");
+            }
+            VerifyStrictFormal(effective);
+            return;
+        }
+
         if (Attestation is null || !Attestation.Passed)
             throw new OrgBundleIntegrityException(
                 $"OrgBundle '{Spec.Name}' rejected under ProofPolicy.{policy}: missing or failed proof attestation.");
 
-        if (policy == ProofPolicy.StrictFormal && !string.Equals(Attestation.Tier, "strict_formal", StringComparison.Ordinal))
+        if (Attestation.Certificate is { } cert
+            && (!string.Equals(cert.ContractSha256, ContractSha256, StringComparison.Ordinal)
+                || !string.Equals(cert.LawSha256, LawSha256, StringComparison.Ordinal)))
             throw new OrgBundleIntegrityException(
-                $"OrgBundle '{Spec.Name}' rejected under ProofPolicy.StrictFormal: attestation tier is '{Attestation.Tier}' (requires external TLC/Apalache + Z3 'strict_formal').");
+                $"OrgBundle '{Spec.Name}' rejected under ProofPolicy.{policy}: the attestation certificate was issued for a different contract/law.");
+    }
+
+    private void VerifyStrictFormal(ProofTrustOptions trust)
+    {
+        var reasons = new List<string>();
+
+        if (trust.TrustedKeys.Count > 0 || Attestation?.Envelope is not null)
+        {
+            var signed = ProofSigning.TryOpen(Attestation?.Envelope, trust.TrustedKeys, out var sigError);
+            if (signed is null)
+            {
+                reasons.Add($"signature: {sigError}");
+            }
+            else
+            {
+                var bindErrors = CertificateBindingErrors(signed);
+                if (bindErrors.Count == 0) return;
+                reasons.Add($"signed certificate: {string.Join("; ", bindErrors)}");
+            }
+        }
+
+        if (trust.Reverifier is { } reverify)
+        {
+            ProofCertificate? local = null;
+            try { local = reverify(Spec); }
+            catch (Exception ex) { reasons.Add($"re-verification failed: {ex.Message}"); }
+            if (local is not null)
+            {
+                var bindErrors = CertificateBindingErrors(local);
+                if (bindErrors.Count == 0) return;
+                reasons.Add($"re-verification: {string.Join("; ", bindErrors)}");
+            }
+        }
+
+        if (reasons.Count == 0)
+            reasons.Add("no trusted proof keys are configured and on-load re-verification is disabled");
+
+        throw new OrgBundleIntegrityException(
+            $"OrgBundle '{Spec.Name}' rejected under ProofPolicy.StrictFormal: {string.Join(" | ", reasons)}. " +
+            "Unsigned tier claims are never trusted; sign with `aorg build --sign-key` and trust the public key, or enable on-load re-verification.");
+    }
+
+    /// <summary>Checks that a certificate proves exactly this bundle and supports `strict_formal`.</summary>
+    public IReadOnlyList<string> CertificateBindingErrors(ProofCertificate cert)
+    {
+        var errors = new List<string>();
+        var (ir, abstraction) = GetProofDigests();
+        if (!string.Equals(cert.OrgName, Spec.Name, StringComparison.Ordinal)) errors.Add($"issued for org '{cert.OrgName}'");
+        if (!string.Equals(cert.ContractSha256, ContractSha256, StringComparison.Ordinal)) errors.Add("contract_sha256 mismatch");
+        if (!string.Equals(cert.LawSha256, LawSha256, StringComparison.Ordinal)) errors.Add("law_sha256 mismatch");
+        if (!string.Equals(cert.IrSha256, ir, StringComparison.Ordinal)) errors.Add("ir_sha256 mismatch (IR was modified after proving)");
+        if (!string.Equals(cert.AbstractionSha256, abstraction, StringComparison.Ordinal)) errors.Add("abstraction_sha256 mismatch (verify bounds changed)");
+        if (!string.Equals(cert.Tier, ProofTiers.StrictFormal, StringComparison.Ordinal)) errors.Add($"tier is '{cert.Tier}'");
+        errors.AddRange(cert.StrictFormalBlockers());
+        return errors;
     }
 
     public bool CanHotSwapFrom(OrgBundle current, ProofPolicy policy, out string reason)
+        => CanHotSwapFrom(current, policy, null, out reason);
+
+    public bool CanHotSwapFrom(OrgBundle current, ProofPolicy policy, ProofTrustOptions? trust, out string reason)
     {
         try
         {
-            VerifyIntegrity(policy);
+            VerifyIntegrity(policy, trust);
         }
+
         catch (OrgBundleIntegrityException ex)
         {
             reason = ex.Message;
@@ -190,19 +323,63 @@ public sealed record OrgBundle(
             Ir: Spec,
             RawSource: RawSource);
 
-        return JsonSerializer.Serialize(dto, new JsonSerializerOptions { WriteIndented = true, PropertyNamingPolicy = JsonNamingPolicy.CamelCase });
+        return JsonSerializer.Serialize(dto, ManifestJsonOptions);
     }
 
-    public static OrgBundle FromManifestJson(string json, ProofPolicy policy)
+    public static OrgBundle FromManifestJson(string json, ProofPolicy policy) => FromManifestJson(json, policy, null);
+
+    public static OrgBundle FromManifestJson(string json, ProofPolicy policy, ProofTrustOptions? trust)
     {
-        var dto = JsonSerializer.Deserialize<OrgBundleDiskDto>(json, new JsonSerializerOptions { PropertyNameCaseInsensitive = true })
-                  ?? throw new OrgBundleIntegrityException("Invalid OrgBundle manifest JSON.");
-        var spec = dto.Ir is not null
-            ? NormalizeSpec(dto.Ir)
-            : AorgParser.Parse(dto.RawSource);
-        var bundle = new OrgBundle(spec, dto.RawSource, dto.ContractSha256, dto.LawSha256, dto.Attestation);
-        bundle.VerifyIntegrity(policy);
-        return bundle;
+        JsonDocument doc;
+        try { doc = JsonDocument.Parse(json); }
+        catch (JsonException ex) { throw new OrgBundleIntegrityException($"Invalid OrgBundle manifest JSON: {ex.Message}"); }
+        using (doc)
+        {
+            if (doc.RootElement.ValueKind != JsonValueKind.Object)
+                throw new OrgBundleIntegrityException("Invalid OrgBundle manifest JSON.");
+
+            // Property matching is case-insensitive, so an ambiguous manifest could prove one `ir` and run another.
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            JsonElement? irElement = null;
+            foreach (var p in doc.RootElement.EnumerateObject())
+            {
+                if (!seen.Add(p.Name))
+                    throw new OrgBundleIntegrityException($"OrgBundle manifest has duplicate property '{p.Name}'.");
+                if (string.Equals(p.Name, "ir", StringComparison.OrdinalIgnoreCase) && p.Value.ValueKind == JsonValueKind.Object)
+                    irElement = p.Value;
+            }
+
+            OrgBundleDiskDto dto;
+            OrgSpec? normalizedIr;
+            try
+            {
+                dto = doc.RootElement.Deserialize<OrgBundleDiskDto>(new JsonSerializerOptions { PropertyNameCaseInsensitive = true })
+                      ?? throw new OrgBundleIntegrityException("Invalid OrgBundle manifest JSON.");
+                normalizedIr = dto.Ir is null ? null : NormalizeSpec(dto.Ir);
+            }
+            catch (Exception ex) when (ex is JsonException or NotSupportedException or InvalidOperationException or FormatException)
+            {
+                throw new OrgBundleIntegrityException($"Invalid OrgBundle manifest: {ex.Message}");
+            }
+            var spec = normalizedIr ?? AorgParser.Parse(dto.RawSource);
+
+            if (dto.Ir is not null && irElement is { } ir)
+            {
+                try
+                {
+                    var abstraction = ir.TryGetProperty("verifications", out var v) ? CanonicalJson.Sha256(v) : CanonicalJson.Sha256(default);
+                    ManifestIrDigests.AddOrUpdate(spec, new ManifestDigests(CanonicalJson.Sha256(ir), abstraction));
+                }
+                catch (FormatException ex)
+                {
+                    throw new OrgBundleIntegrityException($"OrgBundle '{spec.Name}' IR is not canonicalizable: {ex.Message}");
+                }
+            }
+
+            var bundle = new OrgBundle(spec, dto.RawSource, dto.ContractSha256, dto.LawSha256, dto.Attestation);
+            bundle.VerifyIntegrity(policy, trust);
+            return bundle;
+        }
     }
 
     private static OrgSpec NormalizeSpec(OrgSpec s)
@@ -213,7 +390,9 @@ public sealed record OrgBundle(
             JsonValueKind.True => true,
             JsonValueKind.False => false,
             JsonValueKind.Null or JsonValueKind.Undefined => null,
-            JsonValueKind.Number => je.TryGetInt32(out var i) ? i : je.GetDouble(),
+            // Integral numbers become Int32 whatever their spelling (5000, 5000.0, 5e3), matching the canonical IR hash.
+            JsonValueKind.Number => je.TryGetInt32(out var i) ? i
+                : je.GetDouble() is var d && d == Math.Floor(d) && d >= int.MinValue && d <= int.MaxValue ? (int)d : je.GetDouble(),
             _ => je.ToString()
         } : v;
 

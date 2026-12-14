@@ -71,14 +71,18 @@ public sealed class TlaVerificationTests
         var deskSrc = File.ReadAllText(deskPath);
         var deskSpec = AorgParser.ParseFile(deskPath);
 
-        // 1. Valid spec passes TLC and produces a valid StrictFormal OrgBundle!
+        // 1. Valid spec passes TLC and produces a valid StrictFormal OrgBundle (TLC certificate, signed)!
         var tlcPass = TlcRunner.VerifyOrgSpec(deskSpec, deskSpec.Verifications[0]);
         Assert.True(tlcPass.Passed, tlcPass.RawOutput);
         Assert.True(tlcPass.DistinctStates > 5);
 
-        var attest = new ProofAttestation("strict_formal", true, tlcPass.DistinctStates, tlcPass.StatesGenerated, ["HighRefundRequiresManager"], "aorg/1.0.0+TLC");
-        var bundle = OrgBundle.Build(deskSpec, deskSrc, attest);
-        bundle.VerifyIntegrity(ProofPolicy.StrictFormal);
+        var cert = ProofCertifier.Certify(deskSpec, "tlc").Certificate!;
+        Assert.Contains("tlc", cert.Engine);
+        Assert.Equal(ProofTiers.StrictFormal, cert.Tier);
+        using var key = System.Security.Cryptography.ECDsa.Create(System.Security.Cryptography.ECCurve.NamedCurves.nistP256);
+        var bundle = ProofCertifier.Seal(deskSpec, deskSrc, cert, key);
+        var trust = new ProofTrustOptions { TrustedKeys = [ProofVerificationKey.FromPem(key.ExportSubjectPublicKeyInfoPem())] };
+        bundle.VerifyIntegrity(ProofPolicy.StrictFormal, trust);
 
         // 2. Broken spec (removes Manager approval gate on >$100 refund) MUST fail TLC!
         const string brokenSrc = """
