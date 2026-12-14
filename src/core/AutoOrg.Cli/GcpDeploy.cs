@@ -1,0 +1,393 @@
+using System.Globalization;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+
+namespace AutoOrg.Cli;
+
+public static class GcpDeploy
+{
+    public const string DefaultStack = "auto-org";
+    public const string DefaultRegion = "us-central1";
+    public const string ModuleResourcePrefix = "gcp-terraform/";
+    public const string VarsFileName = "aorg.tfvars.json";
+
+    public const string Usage =
+        """
+        aorg deploy gcp [spec.aorg|bundle.orgir.json] [options]
+          Create or update the Google Cloud stack (infra/gcp/terraform) with Terraform and print the app URL.
+          Cloud Run (default) or a managed instance group of VMs, Cloud SQL for PostgreSQL 16 on a private
+          IP, Secret Manager, and a global external Application Load Balancer with a Cloud Armor allowlist.
+
+        aorg deploy gcp --destroy [options]
+        aorg undeploy gcp [options]
+          Run terraform destroy for that stack and delete its saved variables.
+
+        Options:
+          --stack <name>                 Stack name: the resource name prefix and the state prefix (default auto-org)
+          --project <id>                 Project. Else GOOGLE_CLOUD_PROJECT, CLOUDSDK_CORE_PROJECT, or the
+                                         service account project in the application default credentials
+          --region <region>              Else GOOGLE_CLOUD_REGION, CLOUDSDK_COMPUTE_REGION, or us-central1
+          --platform <cloudrun|compute>  cloudrun: one Cloud Run service (default). compute: Container-Optimized OS VMs
+          --image <uri>                  aorg-server image (default ghcr.io/danielgerlag/aorg-server:latest)
+          --instance-count <n>           Cloud Run minimum instances, or the VM count
+          --orleans-provider <name>      none, postgres, or redis. postgres and redis need --platform compute
+          --server-mode <name>           appliance (default) or api
+          --model-provider <name>        none or foundry (default none)
+          --model-id <id>                Foundry deployment
+          --foundry-endpoint <url>       Foundry endpoint. Else FOUNDRY_ENDPOINT
+          --azure-tenant-id <id>         Else AZURE_TENANT_ID
+          --azure-client-id <id>         Else AZURE_CLIENT_ID
+          --azure-client-secret <secret> Else AZURE_CLIENT_SECRET. Passed to Terraform in the environment, printed as ***
+          --allowed-cidr <cidr>          Client IPv4 CIDR that Cloud Armor admits. Required by the stack.
+                                         On create, the default is this machine's public IPv4 /32 when four checks agree.
+                                         On update, omit it to keep the previous value.
+          --domain <name>                DNS name for a Google-managed certificate and HTTPS on 443
+          --state-bucket <name>          Bucket for Terraform state and saved variables. Default <project>-aorg-tfstate
+          --module <dir>                 Terraform module directory. Default is the module embedded in this CLI
+          --terraform <path>             Terraform binary (default terraform on PATH)
+          --var key=value                Extra Terraform variable. Repeatable. Values are strings, numbers, or true/false
+          --label key=value              Resource label. Repeatable. Default is project=auto-org
+          --dry-run                      Run terraform plan. Nothing is created except the state bucket
+          --destroy                      Destroy the stack
+
+        A .aorg path is verified with aorg build and deployed as a .orgir.json bundle. With no path, the
+        stack runs the sample Level 01 expense checker. Variables from the last deploy are saved next to
+        the state and reused, so an update only needs the flags that change. admin_api_key does not
+        authenticate POST /v1/ingress, so the stack requires allowed_cidr and does not default it to
+        0.0.0.0/0. Credentials are the application default credentials that Terraform also uses.
+        """;
+
+    private static readonly HashSet<string> NumberVars = new(StringComparer.Ordinal)
+    {
+        "instance_count", "max_instance_count", "redis_memory_size_gb", "lb_timeout_sec"
+    };
+
+    private static readonly HashSet<string> BoolVars = new(StringComparer.Ordinal)
+    {
+        "load_balancer", "db_deletion_protection", "enable_admin_port"
+    };
+
+    public static string DefaultStateBucket(string project)
+    {
+        var name = $"{project}-aorg-tfstate".ToLowerInvariant();
+        if (name.Length > 63)
+            name = name[..63].TrimEnd('-', '.', '_');
+        return name;
+    }
+
+    public static string VarsObjectKey(string stack) => $"{stack}/{VarsFileName}";
+
+    public static string? ResolveProject(string? flag, string? googleCloudProject, string? cloudSdkProject, string? credentialProject)
+    {
+        foreach (var candidate in new[] { flag, googleCloudProject, cloudSdkProject, credentialProject })
+        {
+            if (!string.IsNullOrWhiteSpace(candidate))
+                return candidate.Trim();
+        }
+        return null;
+    }
+
+    public static string ResolveRegion(string? flag, string? googleCloudRegion, string? cloudSdkRegion)
+    {
+        foreach (var candidate in new[] { flag, googleCloudRegion, cloudSdkRegion })
+        {
+            if (!string.IsNullOrWhiteSpace(candidate))
+                return candidate.Trim();
+        }
+        return DefaultRegion;
+    }
+
+    /// <summary>Terraform variable values parsed from a --var flag: numbers and booleans for the numeric and boolean variables, strings otherwise.</summary>
+    public static JsonNode TypedValue(string key, string raw)
+    {
+        if (NumberVars.Contains(key))
+        {
+            if (!double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out var number))
+                throw new ArgumentException($"--var {key} expects a number, got '{raw}'.");
+            return number % 1 == 0 ? JsonValue.Create((long)number) : JsonValue.Create(number);
+        }
+        if (BoolVars.Contains(key))
+        {
+            if (!bool.TryParse(raw, out var flag))
+                throw new ArgumentException($"--var {key} expects true or false, got '{raw}'.");
+            return JsonValue.Create(flag);
+        }
+        if (key is "zones")
+            return new JsonArray(raw.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Select(z => (JsonNode?)JsonValue.Create(z)).ToArray());
+        return JsonValue.Create(raw);
+    }
+
+    public static GcpDeployParseResult Parse(IReadOnlyList<string> args, bool forceDestroy)
+    {
+        if (args.Count == 0 || args[0] is "-h" or "--help" or "help")
+            return new GcpDeployParseResult.Help();
+        if (!args[0].Equals("gcp", StringComparison.OrdinalIgnoreCase))
+            return new GcpDeployParseResult.Error("The deploy target must be gcp. Run `aorg deploy gcp --help`.");
+
+        var destroy = forceDestroy;
+        var dryRun = false;
+        var stack = DefaultStack;
+        string? project = null, region = null, platform = null, image = null, orleansProvider = null, serverMode = null;
+        string? modelProvider = null, modelId = null, foundryEndpoint = null, azureTenantId = null, azureClientId = null, azureClientSecret = null;
+        string? allowedCidr = null, domain = null, stateBucket = null, module = null, terraform = null, orgPath = null;
+        int? instanceCount = null;
+        var extra = new Dictionary<string, JsonNode>(StringComparer.Ordinal);
+        var labels = new Dictionary<string, string>(StringComparer.Ordinal) { ["project"] = "auto-org" };
+        var labelsSet = false;
+
+        try
+        {
+            for (var i = 1; i < args.Count; i++)
+            {
+                var arg = args[i];
+                string Next(string flag)
+                {
+                    if (i + 1 >= args.Count)
+                        throw new ArgumentException($"Missing value for {flag}.");
+                    return args[++i];
+                }
+
+                switch (arg)
+                {
+                    case "--destroy": destroy = true; break;
+                    case "--dry-run": dryRun = true; break;
+                    case "--stack": stack = Next(arg); break;
+                    case "--project": project = Next(arg); break;
+                    case "--region": region = Next(arg); break;
+                    case "--platform": platform = Next(arg).ToLowerInvariant(); break;
+                    case "--image": image = Next(arg); break;
+                    case "--orleans-provider": orleansProvider = Next(arg).ToLowerInvariant(); break;
+                    case "--server-mode": serverMode = Next(arg).ToLowerInvariant(); break;
+                    case "--model-provider": modelProvider = Next(arg).ToLowerInvariant(); break;
+                    case "--model-id": modelId = Next(arg); break;
+                    case "--foundry-endpoint": foundryEndpoint = Next(arg); break;
+                    case "--azure-tenant-id": azureTenantId = Next(arg); break;
+                    case "--azure-client-id": azureClientId = Next(arg); break;
+                    case "--azure-client-secret": azureClientSecret = Next(arg); break;
+                    case "--allowed-cidr": allowedCidr = Next(arg); break;
+                    case "--domain": domain = Next(arg); break;
+                    case "--state-bucket": stateBucket = Next(arg); break;
+                    case "--module": module = Next(arg); break;
+                    case "--terraform": terraform = Next(arg); break;
+                    case "--instance-count":
+                        var rawCount = Next(arg);
+                        if (!int.TryParse(rawCount, NumberStyles.None, CultureInfo.InvariantCulture, out var count) || count < 1 || count > 20)
+                            return new GcpDeployParseResult.Error($"--instance-count must be an integer from 1 to 20, got '{rawCount}'.");
+                        instanceCount = count;
+                        break;
+                    case "--var":
+                        var pair = Next(arg);
+                        var eq = pair.IndexOf('=');
+                        if (eq <= 0)
+                            return new GcpDeployParseResult.Error($"--var expects key=value, got '{pair}'.");
+                        var key = pair[..eq];
+                        if (key is "azure_client_secret")
+                            return new GcpDeployParseResult.Error("Pass the client secret with --azure-client-secret or AZURE_CLIENT_SECRET, not --var.");
+                        extra[key] = TypedValue(key, pair[(eq + 1)..]);
+                        break;
+                    case "--label":
+                        var label = Next(arg);
+                        var labelEq = label.IndexOf('=');
+                        if (labelEq <= 0)
+                            return new GcpDeployParseResult.Error($"--label expects key=value, got '{label}'.");
+                        labels[label[..labelEq]] = label[(labelEq + 1)..];
+                        labelsSet = true;
+                        break;
+                    case "-h":
+                    case "--help":
+                        return new GcpDeployParseResult.Help();
+                    default:
+                        if (arg.StartsWith('-'))
+                            return new GcpDeployParseResult.Error($"Unknown option '{arg}'. Run `aorg deploy gcp --help`.");
+                        if (orgPath is not null)
+                            return new GcpDeployParseResult.Error("Pass one spec or bundle path.");
+                        orgPath = arg;
+                        break;
+                }
+            }
+        }
+        catch (ArgumentException ex)
+        {
+            return new GcpDeployParseResult.Error(ex.Message);
+        }
+
+        if (platform is not (null or "cloudrun" or "compute"))
+            return new GcpDeployParseResult.Error("--platform must be cloudrun or compute.");
+        if (orleansProvider is not (null or "none" or "postgres" or "redis"))
+            return new GcpDeployParseResult.Error("--orleans-provider must be none, postgres, or redis.");
+        if (orleansProvider is "postgres" or "redis" && platform == "cloudrun")
+            return new GcpDeployParseResult.Error("--orleans-provider needs --platform compute. Cloud Run instances cannot reach each other, so silos cannot form a mesh.");
+        if (serverMode is not (null or "appliance" or "api"))
+            return new GcpDeployParseResult.Error("--server-mode must be appliance or api.");
+        if (modelProvider is not (null or "none" or "foundry"))
+            return new GcpDeployParseResult.Error("--model-provider must be none or foundry.");
+        if (string.IsNullOrWhiteSpace(stack) || stack.Length < 2 || stack.Length > 20
+            || !char.IsAsciiLetterLower(stack[0]) || stack[^1] == '-'
+            || stack.Any(ch => !char.IsAsciiLetterLower(ch) && !char.IsAsciiDigit(ch) && ch != '-'))
+            return new GcpDeployParseResult.Error($"Stack name '{stack}' must be 2 to 20 characters: a lowercase letter first, then lowercase letters, digits, or hyphens, with no trailing hyphen.");
+        if (destroy && orgPath is not null)
+            return new GcpDeployParseResult.Error("Destroy does not take a spec or bundle path.");
+        if (orgPath is not null
+            && !orgPath.EndsWith(".aorg", StringComparison.OrdinalIgnoreCase)
+            && !orgPath.EndsWith(".orgir.json", StringComparison.OrdinalIgnoreCase))
+            return new GcpDeployParseResult.Error("The org path must be a .aorg file or a .orgir.json bundle.");
+        if (allowedCidr is not null && !AwsDeploy.IsIpv4Cidr(allowedCidr))
+            return new GcpDeployParseResult.Error($"--allowed-cidr must be an IPv4 CIDR, got '{allowedCidr}'.");
+
+        // Orleans needs the VM platform, so pick it when only the provider is given.
+        if (platform is null && orleansProvider is "postgres" or "redis")
+            platform = "compute";
+
+        return new GcpDeployParseResult.Ok(new GcpDeployOptions(
+            Destroy: destroy,
+            DryRun: dryRun,
+            StackName: stack,
+            Project: project,
+            Region: region,
+            Platform: platform,
+            Image: image,
+            InstanceCount: instanceCount,
+            OrleansProvider: orleansProvider,
+            ServerMode: serverMode,
+            ModelProvider: modelProvider,
+            ModelId: modelId,
+            FoundryEndpoint: foundryEndpoint,
+            AzureTenantId: azureTenantId,
+            AzureClientId: azureClientId,
+            AzureClientSecret: azureClientSecret,
+            AllowedCidr: allowedCidr,
+            Domain: domain,
+            StateBucket: stateBucket,
+            ModuleDir: module,
+            TerraformPath: terraform,
+            OrgPath: orgPath,
+            ExtraVariables: extra,
+            Labels: labels)
+        {
+            LabelsSet = labelsSet
+        });
+    }
+}
+
+public abstract record GcpDeployParseResult
+{
+    public sealed record Ok(GcpDeployOptions Options) : GcpDeployParseResult;
+    public sealed record Help : GcpDeployParseResult;
+    public sealed record Error(string Message) : GcpDeployParseResult;
+}
+
+public sealed record GcpDeployOptions(
+    bool Destroy,
+    bool DryRun,
+    string StackName,
+    string? Project,
+    string? Region,
+    string? Platform,
+    string? Image,
+    int? InstanceCount,
+    string? OrleansProvider,
+    string? ServerMode,
+    string? ModelProvider,
+    string? ModelId,
+    string? FoundryEndpoint,
+    string? AzureTenantId,
+    string? AzureClientId,
+    string? AzureClientSecret,
+    string? AllowedCidr,
+    string? Domain,
+    string? StateBucket,
+    string? ModuleDir,
+    string? TerraformPath,
+    string? OrgPath,
+    IReadOnlyDictionary<string, JsonNode> ExtraVariables,
+    IReadOnlyDictionary<string, string> Labels)
+{
+    /// <summary>True when --label was passed, so the saved labels are replaced instead of kept.</summary>
+    public bool LabelsSet { get; init; }
+}
+
+public static class GcpDeployPlanner
+{
+    /// <summary>
+    /// Builds the Terraform variables for a deploy. Saved variables from the previous deploy are the base,
+    /// flags override them, and org_file always reflects this run, so a deploy without a path runs the sample org.
+    /// </summary>
+    public static JsonObject Build(GcpDeployOptions options, string project, string region, JsonObject? previous, string? orgFile)
+    {
+        var vars = previous is null ? new JsonObject() : (JsonObject)previous.DeepClone();
+        vars.Remove("azure_client_secret");
+
+        void Set(string key, JsonNode? value)
+        {
+            if (value is not null)
+                vars[key] = value;
+        }
+
+        Set("project_id", project);
+        Set("region", region);
+        Set("name", options.StackName);
+        Set("platform", options.Platform);
+        Set("image", options.Image);
+        Set("server_mode", options.ServerMode);
+        Set("orleans_provider", options.OrleansProvider);
+        Set("model_provider", options.ModelProvider);
+        Set("model_id", options.ModelId);
+        Set("foundry_endpoint", options.FoundryEndpoint);
+        Set("azure_tenant_id", options.AzureTenantId);
+        Set("azure_client_id", options.AzureClientId);
+        Set("allowed_cidr", options.AllowedCidr);
+        Set("domain", options.Domain);
+        if (options.InstanceCount is int count)
+            vars["instance_count"] = count;
+        vars["org_file"] = orgFile ?? "";
+
+        if (previous is null || options.LabelsSet)
+        {
+            var labels = new Dictionary<string, string>(options.Labels, StringComparer.Ordinal);
+            vars["project_label"] = labels.TryGetValue("project", out var projectLabel) ? projectLabel : "auto-org";
+            labels.Remove("project");
+            var map = new JsonObject();
+            foreach (var (key, value) in labels.OrderBy(kv => kv.Key, StringComparer.Ordinal))
+                map[key] = value;
+            vars["labels"] = map;
+        }
+
+        foreach (var (key, value) in options.ExtraVariables)
+            vars[key] = value.DeepClone();
+
+        if (vars["allowed_cidr"] is null)
+            throw new InvalidOperationException("allowed_cidr is required when creating a stack.");
+        if (!string.Equals((string?)vars["project_id"], project, StringComparison.Ordinal))
+            throw new InvalidOperationException("project_id cannot be changed with --var.");
+        return vars;
+    }
+
+    public static string Format(string stack, string project, string region, string stateLabel, string moduleLabel, JsonObject vars, bool secretSet)
+    {
+        var sb = new StringBuilder();
+        sb.Append("stack: ").AppendLine(stack);
+        sb.Append("project: ").AppendLine(project);
+        sb.Append("region: ").AppendLine(region);
+        sb.Append("state: ").AppendLine(stateLabel);
+        sb.Append("module: ").AppendLine(moduleLabel);
+        sb.AppendLine("variables:");
+        foreach (var (key, value) in vars.OrderBy(kv => kv.Key, StringComparer.Ordinal))
+            sb.Append("  ").Append(key).Append('=').AppendLine(Redact(key, value));
+        if (secretSet)
+            sb.AppendLine("  azure_client_secret=***");
+        return sb.ToString();
+    }
+
+    public static string Redact(string key, JsonNode? value)
+    {
+        if (AwsDeployPlanner.IsSecretParameter(key))
+            return "***";
+        return value switch
+        {
+            null => "",
+            JsonValue v when v.TryGetValue<string>(out var s) => s,
+            _ => value.ToJsonString()
+        };
+    }
+}

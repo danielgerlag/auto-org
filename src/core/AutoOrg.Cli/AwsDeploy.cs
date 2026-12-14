@@ -171,7 +171,7 @@ public static class AwsDeploy
             throw new InvalidOperationException("checkip.amazonaws.com returned no address.");
         if (cidrs.Length > 1)
             throw new InvalidOperationException(
-                $"This machine reaches the internet from more than one address ({string.Join(", ", cidrs)}), so a single /32 would block some connections to the ALB. Pass --allowed-cidr with a prefix that covers your egress.");
+                $"This machine reaches the internet from more than one address ({string.Join(", ", cidrs)}), so a single /32 would block some connections to the load balancer. Pass --allowed-cidr with a prefix that covers your egress.");
         return cidrs[0];
     }
 

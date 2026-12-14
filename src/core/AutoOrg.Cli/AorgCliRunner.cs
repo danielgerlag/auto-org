@@ -35,8 +35,8 @@ public static class AorgCliRunner
         ["viz"] = "aorg viz <spec.aorg> [--port 5179] [--bindings <aorg.dev.toml>] [--tools-assembly <path.dll>] [--opt k=v] [--mock-tools]\n  Launch the interactive real-time SVG network visualizer.",
         ["lsp"] = "aorg lsp\n  Start the stdio JSON-RPC 2.0 Language Server for VS Code.",
         ["upgrade"] = "aorg upgrade [--check] [--version <tag>] [--prerelease | --stable]\n  Check for or install a newer `aorg` release (verifies SHA256SUMS.txt for standalone binaries or runs `dotnet tool update` for global tools).",
-        ["deploy"] = "aorg deploy <aws|azure> [spec.aorg|bundle.orgir.json] [options]\n  Deploy aorg-server to AWS (ECS Fargate + RDS) or Azure (Container Apps + PostgreSQL 16).\n  Run `aorg deploy aws --help` or `aorg deploy azure --help` for provider-specific options.",
-        ["undeploy"] = "aorg undeploy <aws|azure> [options]\n  Delete a stack/resource group created by `aorg deploy aws` or `aorg deploy azure`."
+        ["deploy"] = "aorg deploy <aws|azure|gcp> [spec.aorg|bundle.orgir.json] [options]\n  Deploy aorg-server to AWS (ECS Fargate + RDS), Azure (Container Apps + PostgreSQL 16), or Google Cloud (Cloud Run or VMs + Cloud SQL).\n  Run `aorg deploy aws --help`, `aorg deploy azure --help`, or `aorg deploy gcp --help` for provider-specific options.",
+        ["undeploy"] = "aorg undeploy <aws|azure|gcp> [options]\n  Delete a stack/resource group created by `aorg deploy aws`, `aorg deploy azure`, or `aorg deploy gcp`."
     };
 
     public static async Task<int> RunAsync(string[] args, TextWriter stdout, TextWriter stderr, CancellationToken ct = default)
@@ -206,7 +206,9 @@ public static class AorgCliRunner
         w.WriteLine("      Create or update the AWS ECS Fargate stack and print its URL.");
         w.WriteLine(Cmd("deploy", "azure [spec.aorg|bundle.orgir.json] [-g auto-org-rg] [-l westus] [--dry-run]"));
         w.WriteLine("      Create or update the Azure Container Apps + PostgreSQL 16 stack and print its HTTPS URLs.");
-        w.WriteLine(Cmd("undeploy", "<aws|azure> [options]"));
+        w.WriteLine(Cmd("deploy", "gcp [spec.aorg|bundle.orgir.json] [--stack auto-org] [--project P] [--region R] [--dry-run]"));
+        w.WriteLine("      Create or update the Google Cloud stack with Terraform and print its URL.");
+        w.WriteLine(Cmd("undeploy", "<aws|azure|gcp> [options]"));
         w.WriteLine("      Delete the stack or resource group created by `aorg deploy`.");
         w.WriteLine();
         w.WriteLine($"{t.Bold("Global Options:")} {t.Dim("-V, --version  |  -h, --help  |  --no-color  |  Run `aorg <command> --help` for details")}");
@@ -223,8 +225,10 @@ public static class AorgCliRunner
             return AzureDeployRunner.RunAsync(rest, forceDestroy, stdout, stderr, ct);
         if (rest[0].Equals("aws", StringComparison.OrdinalIgnoreCase))
             return AwsDeployRunner.RunAsync(rest, forceDestroy, stdout, stderr, ct);
+        if (rest[0].Equals("gcp", StringComparison.OrdinalIgnoreCase))
+            return GcpDeployRunner.RunAsync(rest, forceDestroy, stdout, stderr, ct);
 
-        stderr.WriteLine($"error: Unknown deploy target '{rest[0]}'. Expected 'aws' or 'azure'.");
+        stderr.WriteLine($"error: Unknown deploy target '{rest[0]}'. Expected 'aws', 'azure', or 'gcp'.");
         return Task.FromResult(1);
     }
 

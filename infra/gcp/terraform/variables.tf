@@ -1,0 +1,269 @@
+variable "project_id" {
+  type        = string
+  description = "Google Cloud project that holds every resource."
+}
+
+variable "region" {
+  type        = string
+  default     = "us-central1"
+  description = "Region for Cloud Run, the VMs, Cloud SQL, Memorystore, and the subnet."
+}
+
+variable "name" {
+  type        = string
+  default     = "auto-org"
+  description = "Prefix for resource names. Lowercase letters, digits, and hyphens."
+
+  validation {
+    condition     = can(regex("^[a-z][a-z0-9-]{0,18}[a-z0-9]$", var.name))
+    error_message = "name must be 2 to 20 characters: a lowercase letter first, then lowercase letters, digits, or hyphens, and no trailing hyphen."
+  }
+}
+
+variable "project_label" {
+  type        = string
+  default     = "auto-org"
+  description = "Value of the project label on every resource that takes labels."
+}
+
+variable "labels" {
+  type        = map(string)
+  default     = {}
+  description = "Extra labels merged over project=<project_label>."
+}
+
+variable "platform" {
+  type        = string
+  default     = "cloudrun"
+  description = "cloudrun runs one Cloud Run service. compute runs a regional managed instance group of Container-Optimized OS VMs, which Orleans clustering needs."
+
+  validation {
+    condition     = contains(["cloudrun", "compute"], var.platform)
+    error_message = "platform must be cloudrun or compute."
+  }
+}
+
+variable "image" {
+  type        = string
+  default     = "ghcr.io/danielgerlag/aorg-server:latest"
+  description = "aorg-server image. A ghcr.io image is pulled through an Artifact Registry remote repository, because Cloud Run cannot pull from ghcr.io."
+}
+
+variable "server_mode" {
+  type        = string
+  default     = "appliance"
+  description = "appliance runs one org. api runs the multi-org control plane, and orgs are deployed with POST /v1/orgs/{orgId}/deploy."
+
+  validation {
+    condition     = contains(["appliance", "api"], var.server_mode)
+    error_message = "server_mode must be appliance or api."
+  }
+}
+
+variable "state_store" {
+  type        = string
+  default     = "postgres"
+  description = "postgres keeps actors in Cloud SQL. gcs keeps json_dir state in a Cloud Storage bucket mounted into one Cloud Run instance."
+
+  validation {
+    condition     = contains(["postgres", "gcs"], var.state_store)
+    error_message = "state_store must be postgres or gcs."
+  }
+}
+
+variable "org_file" {
+  type        = string
+  default     = ""
+  description = "Local .aorg file or .orgir.json bundle to run. Empty downloads org_url."
+}
+
+variable "org_url" {
+  type        = string
+  default     = "https://raw.githubusercontent.com/danielgerlag/auto-org/main/examples/learning-curve/01-hello-actor.aorg"
+  description = "HTTPS URL of a .aorg file or .orgir.json bundle, read at apply time when org_file is empty."
+}
+
+variable "model_provider" {
+  type        = string
+  default     = "none"
+  description = "none or foundry. foundry writes [foundry] bindings and injects FOUNDRY_ENDPOINT and the Azure client credentials."
+
+  validation {
+    condition     = contains(["none", "foundry"], var.model_provider)
+    error_message = "model_provider must be none or foundry."
+  }
+}
+
+variable "model_id" {
+  type        = string
+  default     = ""
+  description = "Foundry deployment written for every tier name the shipped examples use. Empty uses gpt-5.4-mini."
+}
+
+variable "foundry_endpoint" {
+  type        = string
+  default     = ""
+  description = "Foundry resource endpoint when model_provider is foundry."
+}
+
+variable "azure_tenant_id" {
+  type        = string
+  default     = ""
+  description = "AZURE_TENANT_ID for DefaultAzureCredential when model_provider is foundry."
+}
+
+variable "azure_client_id" {
+  type        = string
+  default     = ""
+  description = "AZURE_CLIENT_ID for DefaultAzureCredential when model_provider is foundry."
+}
+
+variable "azure_client_secret" {
+  type        = string
+  default     = ""
+  sensitive   = true
+  description = "AZURE_CLIENT_SECRET, stored in Secret Manager as <name>-azure-client-secret. Empty skips that secret."
+}
+
+variable "instance_count" {
+  type        = number
+  default     = 1
+  description = "Cloud Run minimum instances, or the VM count on compute."
+
+  validation {
+    condition     = var.instance_count >= 1 && var.instance_count <= 20
+    error_message = "instance_count must be between 1 and 20."
+  }
+}
+
+variable "max_instance_count" {
+  type        = number
+  default     = 5
+  description = "Cloud Run maximum instances. Ignored on compute. state_store=gcs always uses 1."
+}
+
+variable "orleans_provider" {
+  type        = string
+  default     = "none"
+  description = "none, postgres, or redis. postgres and redis run the VMs as one Orleans silo mesh (AORG_CLUSTER=orleans) and need platform=compute."
+
+  validation {
+    condition     = contains(["none", "postgres", "redis"], var.orleans_provider)
+    error_message = "orleans_provider must be none, postgres, or redis."
+  }
+}
+
+variable "redis_memory_size_gb" {
+  type        = number
+  default     = 1
+  description = "Memorystore for Redis capacity when orleans_provider is redis."
+}
+
+variable "redis_tier" {
+  type        = string
+  default     = "BASIC"
+  description = "Memorystore tier. BASIC is one node. STANDARD_HA adds a replica with automatic failover."
+
+  validation {
+    condition     = contains(["BASIC", "STANDARD_HA"], var.redis_tier)
+    error_message = "redis_tier must be BASIC or STANDARD_HA."
+  }
+}
+
+variable "allowed_cidr" {
+  type        = string
+  description = "IPv4 CIDR that Cloud Armor admits at the load balancer. Required. With load_balancer=false it must be 0.0.0.0/0."
+
+  validation {
+    condition     = can(cidrhost(var.allowed_cidr, 0)) && can(regex("^[0-9.]+/[0-9]+$", var.allowed_cidr))
+    error_message = "allowed_cidr must be an IPv4 CIDR such as 203.0.113.4/32."
+  }
+}
+
+variable "load_balancer" {
+  type        = bool
+  default     = true
+  description = "Put a global external Application Load Balancer with a Cloud Armor allowlist in front. false exposes the Cloud Run run.app URL directly and needs allowed_cidr=0.0.0.0/0."
+}
+
+variable "domain" {
+  type        = string
+  default     = ""
+  description = "DNS name for a Google-managed certificate and an HTTPS listener on 443. Point an A record at the load_balancer_ip output. Empty serves HTTP on 80."
+}
+
+variable "lb_timeout_sec" {
+  type        = number
+  default     = 3600
+  description = "Request timeout for Cloud Run and the VM backend service. 3600 keeps a quiet /api/stream open."
+}
+
+variable "vpc_egress" {
+  type        = string
+  default     = "private-ranges-only"
+  description = "Cloud Run Direct VPC egress. private-ranges-only sends only private addresses into the VPC. all-traffic sends everything through the VPC and adds Cloud NAT. compute always uses Cloud NAT."
+
+  validation {
+    condition     = contains(["private-ranges-only", "all-traffic"], var.vpc_egress)
+    error_message = "vpc_egress must be private-ranges-only or all-traffic."
+  }
+}
+
+variable "subnet_cidr" {
+  type        = string
+  default     = "10.42.0.0/20"
+  description = "Primary range of the subnet that Cloud Run egress and the VMs use."
+}
+
+variable "db_tier" {
+  type        = string
+  default     = "db-f1-micro"
+  description = "Cloud SQL machine tier (Enterprise edition)."
+}
+
+variable "db_name" {
+  type        = string
+  default     = "aorg"
+  description = "PostgreSQL database name, injected as PG_DATABASE."
+}
+
+variable "db_user" {
+  type        = string
+  default     = "aorgadmin"
+  description = "PostgreSQL user, injected as PG_USER. The generated password has no punctuation."
+}
+
+variable "db_deletion_protection" {
+  type        = bool
+  default     = false
+  description = "Cloud SQL deletion protection. false deletes the database on destroy."
+}
+
+variable "cpu_architecture" {
+  type        = string
+  default     = "X86_64"
+  description = "compute only. ARM64 uses Container-Optimized OS for arm64 on Tau T2A by default. Cloud Run runs x86_64 only."
+
+  validation {
+    condition     = contains(["X86_64", "ARM64"], var.cpu_architecture)
+    error_message = "cpu_architecture must be X86_64 or ARM64."
+  }
+}
+
+variable "machine_type" {
+  type        = string
+  default     = ""
+  description = "compute only. Empty uses e2-small, or t2a-standard-1 for ARM64."
+}
+
+variable "zones" {
+  type        = list(string)
+  default     = []
+  description = "compute only. Zones for the managed instance group. Empty lets the group use the region's zones. Tau T2A exists in only some zones."
+}
+
+variable "enable_admin_port" {
+  type        = bool
+  default     = false
+  description = "Set AORG_ADMIN_PORT=8081. The load balancer stays on 8080."
+}
