@@ -69,6 +69,7 @@ spec:
         - name: aorg-server
           image: IMAGE_URI
           env:
+            - { name: AORG_HOST, value: 0.0.0.0 }
             - { name: AORG_MODE, value: appliance }
             - { name: AORG_SPEC, value: /config/org.aorg }
             - { name: AORG_BINDINGS, value: /config/aorg.toml }
