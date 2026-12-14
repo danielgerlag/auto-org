@@ -11,10 +11,9 @@ pip install autoorg-langgraph
 pip install "autoorg-langgraph[deepagents]"
 ```
 
-Use `provider = "github_copilot"` and `[github_copilot].api_key` for direct
-Copilot model access; no extra package or Copilot agent SDK is needed.
-See the [cross-runtime Copilot guide](https://danielgerlag.github.io/auto-org/copilot)
-for authentication and the distinction from the existing .NET `copilot_sdk` harness.
+To use Claude or GPT models through your Copilot account, follow the
+[GitHub Copilot setup guide](https://danielgerlag.github.io/auto-org/copilot).
+No extra Python package is required.
 
 ## Documentation
 

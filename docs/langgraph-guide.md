@@ -43,9 +43,8 @@ pip install --pre autoorg-langgraph
 pip install --pre "autoorg-langgraph[deepagents]"
 ```
 
-Direct GitHub Copilot model access uses `provider = "github_copilot"`, without
-a Foundry endpoint or additional dependency. LangGraph still owns the agent loop.
-See [GitHub Copilot](/copilot) for configuration and credentials.
+To use Claude or GPT models through your Copilot account, see
+[GitHub Copilot models](/copilot). No extra Python package is required.
 
 Or install from source when working inside this repository:
 

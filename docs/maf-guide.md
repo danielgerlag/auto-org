@@ -252,8 +252,8 @@ protocol = "chat_completions"
 
 ### Use the GitHub Copilot SDK (`provider = "copilot_sdk"`)
 
-This is the Copilot **agent harness**, not the direct model provider. For Copilot
-models inside MAF's own harness, use [`provider = "github_copilot"`](/copilot).
+To use Copilot models with MAF's agent loop, see [GitHub Copilot models](/copilot).
+The settings below select the Copilot SDK's agent loop instead.
 
 `AutoOrg.Runtime.Foundry` includes `Microsoft.Agents.AI.GitHub.Copilot` support, so any `.aorg` agent tier can run on the GitHub Copilot SDK without changing `.aorg` or C# code:
 
