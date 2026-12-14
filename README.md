@@ -210,10 +210,19 @@ Deploy `aorg-server` directly from the Azure Portal (Container Apps + PostgreSQL
 aorg deploy azure --location westus --dry-run
 ```
 
+## Deploy on Google Cloud
+
+One command deploys a single Cloud Run service with Secret Manager and Cloud Storage. The Terraform stack in `infra/gcp/terraform` adds Cloud SQL for PostgreSQL 16, private networking, a load balancer with a Cloud Armor allowlist and a managed certificate, and an Orleans silo mesh on Compute Engine with PostgreSQL or Redis membership. Both, and `aorg deploy gcp`, are in [Deploying to Google Cloud](./docs/deploy-gcp.md).
+
+```bash
+PROJECT=my-project infra/gcp/cloudrun/deploy.sh
+aorg deploy gcp --project my-project --dry-run
+```
+
 ## Documentation and development
 
 - **Docs site:** [danielgerlag.github.io/auto-org](https://danielgerlag.github.io/auto-org/) (local preview: `cd docs && npm install && npm run docs:dev`)
-- **Key pages:** [Getting Started](./docs/getting-started.md) · [Overview](./docs/overview.md) · [Progressive Examples](./docs/examples.md) · [CLI Reference](./docs/cli.md) · [Language Reference](./docs/language.md) · [Verification](./docs/verification.md) · [Deploying to Azure](./docs/deploy-azure.md) · [Deploying to AWS](./docs/deploy-aws.md) · [Roadmap](./docs/roadmap.md)
+- **Key pages:** [Getting Started](./docs/getting-started.md) · [Overview](./docs/overview.md) · [Progressive Examples](./docs/examples.md) · [CLI Reference](./docs/cli.md) · [Language Reference](./docs/language.md) · [Verification](./docs/verification.md) · [Deploying to Azure](./docs/deploy-azure.md) · [Deploying to AWS](./docs/deploy-aws.md) · [Deploying to Google Cloud](./docs/deploy-gcp.md) · [Roadmap](./docs/roadmap.md)
 - **Check the examples:** [Repeatable offline verification](./docs/testing.md#check-the-shipped-examples) builds every .NET example, exercises both offline runtimes, and reports documentation snippet coverage.
 - **Run tests:**
   ```bash

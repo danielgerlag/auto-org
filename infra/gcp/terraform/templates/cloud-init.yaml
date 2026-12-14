@@ -1,0 +1,27 @@
+#cloud-config
+# Container-Optimized OS: run aorg-server under systemd so it restarts after a crash or a reboot.
+write_files:
+  - path: /etc/systemd/system/aorg.service
+    permissions: "0644"
+    owner: root
+    content: |
+      [Unit]
+      Description=aorg-server
+      Wants=network-online.target docker.service
+      After=network-online.target docker.service
+
+      [Service]
+      Environment=HOME=/var/lib/aorg
+      ExecStartPre=/bin/mkdir -p /var/lib/aorg
+      ExecStartPre=/usr/bin/curl -fsS -o /var/lib/aorg/start.sh -H "Metadata-Flavor: Google" http://metadata.google.internal/computeMetadata/v1/instance/attributes/aorg-start
+      ExecStart=/bin/bash /var/lib/aorg/start.sh
+      ExecStop=-/usr/bin/docker stop -t 30 aorg-server
+      Restart=always
+      RestartSec=10
+
+      [Install]
+      WantedBy=multi-user.target
+
+runcmd:
+  - systemctl daemon-reload
+  - systemctl start aorg.service

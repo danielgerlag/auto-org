@@ -7,7 +7,7 @@ description: One-click Deploy to Azure templates, aorg deploy azure CLI, hosting
 
 Because `auto-org` separates verified law (`.aorg` compiled to `OrgBundle`), environment bindings (`bindings/aorg.prod.toml`), and leaf adapters, moving from local dev (`az login` and local disk files) to production Azure requires zero changes to your `.aorg` spec.
 
-Reference ARM templates and scripts for hosting the turnkey **`aorg-server`** binary (`ghcr.io/danielgerlag/aorg-server:latest`) live under `infra/azure/aca/` (Azure Container Apps + Azure Database for PostgreSQL Flexible Server 16 + Log Analytics + Managed Identity) and `infra/azure/vm/` (one Ubuntu 24.04 VM + Docker Compose). The AWS equivalents live in [Deploying to AWS](./deploy-aws.md).
+Reference ARM templates and scripts for hosting the turnkey **`aorg-server`** binary (`ghcr.io/danielgerlag/aorg-server:latest`) live under `infra/azure/aca/` (Azure Container Apps + Azure Database for PostgreSQL Flexible Server 16 + Log Analytics + Managed Identity) and `infra/azure/vm/` (one Ubuntu 24.04 VM + Docker Compose). The AWS and Google Cloud equivalents live in [Deploying to AWS](./deploy-aws.md) and [Deploying to Google Cloud](./deploy-gcp.md).
 
 ## Deploy to Azure
 

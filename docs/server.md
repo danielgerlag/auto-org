@@ -341,7 +341,7 @@ spec:
             timeoutSeconds: 5
 ```
 
-See [Deploying to Azure](/deploy-azure) for AKS setup, Entra ID RBAC, and `ClusterMembershipOptions`, and [Deploying to AWS](/deploy-aws) for ECS Fargate, RDS PostgreSQL, and the single-EC2 quick start.
+See [Deploying to Azure](/deploy-azure) for AKS setup, Entra ID RBAC, and `ClusterMembershipOptions`, and [Deploying to AWS](/deploy-aws) for ECS Fargate, RDS PostgreSQL, and the single-EC2 quick start, and [Deploying to Google Cloud](/deploy-gcp) for Cloud Run, Cloud SQL, and an Orleans silo mesh on Compute Engine.
 
 ---
 
