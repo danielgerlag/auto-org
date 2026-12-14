@@ -687,3 +687,28 @@ def test_deepagents_recoverable_tool_error_returns_to_model():
     assert emitted == [{"id": "OK-1"}]
     assert any("ERROR: tool call 'decide_RequiredSignoffs' failed" in r and "matched 0 rows" in r for r in seen_tool_results)
     assert errors == [("decide_RequiredSignoffs", "Decision 'RequiredSignoffs' unique policy violated: matched 0 rows.")]
+
+
+@pytest.mark.parametrize("emitted_ticket,expect_error", [("T-OTHER", True), (None, False)])
+def test_embedded_graph_pins_agent_emit_correlation_keys(emitted_ticket, expect_error):
+    def agent_fn(agent_name, raw_env, mem_proxy):
+        payload = {"reply": "r", "refund_usd": 5}
+        if emitted_ticket is not None:
+            payload["ticket_id"] = emitted_ticket
+        return [{"envelope_id": "ag_1", "sender": agent_name, "target": "RefundGateActor",
+                 "msg_type": "DraftResolution", "payload": payload}]
+
+    graph, _, _ = materialize_langgraph_org(
+        load_bundle(), judge_fn=lambda _n, _e: {"status": "Ok", "prompt_injection": 0.01},
+        agent_fn=agent_fn, tool_fn=lambda *a: "OK")
+    state = {"correlation_id": "T-PIN", "queue": [{
+        "envelope_id": "ext_pin", "sender": "Customer", "target": "RefundGateActor", "msg_type": "CustomerTicket",
+        "payload": {"ticket_id": "T-PIN", "body": "refund $5"}}],
+        "actor_states": {}, "processed_ids": {}, "external_outputs": [], "pending_approval": None}
+    cfg = {"configurable": {"thread_id": f"T-PIN-{expect_error}"}}
+    if expect_error:
+        with pytest.raises(PermissionError, match="pinned to the inbound correlation key 'T-PIN'"):
+            graph.invoke(state, config=cfg)
+    else:
+        out = graph.invoke(state, config=cfg)
+        assert "RefundGateActor:T-PIN" in out["actor_states"]

@@ -136,3 +136,54 @@ def test_bad_tool_calls_return_errors_and_emit_ids_derive_from_inbound_envelope(
     no_inbound, _ = run(None)
     assert len({e["envelope_id"] for e in no_inbound}) == 2
     assert not any(e["envelope_id"].endswith("_1") for e in no_inbound)
+
+
+def _pinning_run(script, pin=True):
+    feedback, flights = [], []
+
+    def create(**kwargs):
+        last = kwargs["messages"][-1]
+        if last["role"] == "tool":
+            feedback.append(last["content"])
+        calls = next(steps, [])
+        message = SimpleNamespace(content="", tool_calls=[
+            SimpleNamespace(id=f"c{i}", function=SimpleNamespace(name=n, arguments=a)) for i, (n, a) in enumerate(calls)])
+        return SimpleNamespace(choices=[SimpleNamespace(message=message)], usage=None)
+
+    steps = iter(script)
+    agent = {"name": "Agent", "modelTier": "tier", "maxTurns": 10, "directive": "test",
+             "emits": [{"msgType": "Result", "targets": ["Sink"]}], "tools": [], "escalatesToRole": "Reviewer"}
+    bundle = {"ir": {"agents": [agent], "decisions": [], "memories": [], "memoryGroups": [], "tools": [],
+                     "messages": [{"name": "Result", "fields": [{"name": "id", "typeName": "Id"},
+                                                                {"name": "ref", "typeName": "Id"},
+                                                                {"name": "note", "typeName": "Str"}]}]}}
+    client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    runner = LangGraphAgentRunner(bundle, client, {"tier": {"deployment": "fake"}},
+                                  ScopedMemoryBroker(bundle), InMemoryThreadStore(), {}, None,
+                                  lambda *args: flights.append(args), pin_agent_correlation_keys=pin)
+    emitted, escalated = runner.run_agent("corr", "Caller", agent, "Job", {"id": "k", "note": "in"}, inbound_envelope_id="env-1")
+    return emitted, escalated, feedback, flights
+
+
+def test_agent_emit_rejects_a_mismatched_correlation_key_and_does_not_enqueue():
+    emitted, escalated, feedback, flights = _pinning_run(
+        [[("emit_Result_to_Sink", '{"id": "other", "ref": "r", "note": "x"}')]])
+    assert emitted == [] and escalated
+    assert feedback == ["Rejected: field 'id' is pinned to the inbound correlation key 'k' (got 'other'). Re-emit with id='k'."]
+    assert [f[2] for f in flights].count("AGENT_EMIT_REJECTED") == 1 and "AGENT_EMIT" not in [f[2] for f in flights]
+
+
+def test_agent_emit_fills_an_omitted_correlation_key_and_leaves_other_fields_free():
+    emitted, escalated, feedback, _ = _pinning_run([
+        [("emit_Result_to_Sink", '{"id": "other", "ref": "r", "note": "x"}')],
+        [("emit_Result_to_Sink", '{"ref": "free", "note": "x"}')],
+    ])
+    assert not escalated and feedback[0].startswith("Rejected:") and feedback[1].startswith("Queued")
+    assert [e["payload"] for e in emitted] == [{"id": "k", "ref": "free", "note": "x"}]
+
+
+def test_agent_emit_pinning_opt_out_restores_free_choice():
+    emitted, escalated, _, flights = _pinning_run(
+        [[("emit_Result_to_Sink", '{"id": "other", "ref": "r", "note": "x"}')]], pin=False)
+    assert not escalated and [e["payload"]["id"] for e in emitted] == ["other"]
+    assert "AGENT_EMIT_REJECTED" not in [f[2] for f in flights]

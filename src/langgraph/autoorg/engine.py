@@ -123,6 +123,7 @@ class AutoOrgLangGraphEngine:
         reminder_store: ReminderStore | None = None,
         clock: Callable[[], float] | None = None,
         proof_policy: ProofPolicy | str = ProofPolicy.DEV_BFS,
+        pin_agent_correlation_keys: bool = True,
     ):
         verify_bundle_integrity(bundle, proof_policy)
         self._proof_policy = proof_policy
@@ -334,6 +335,7 @@ class AutoOrgLangGraphEngine:
             vertex_settings=self.vertex_settings,
             github_copilot=self.github_copilot_client,
             github_copilot_settings=self.github_copilot_settings,
+            pin_agent_correlation_keys=pin_agent_correlation_keys,
         )
 
         if checkpointer is not None:
