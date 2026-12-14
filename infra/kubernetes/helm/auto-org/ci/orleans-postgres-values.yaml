@@ -1,0 +1,11 @@
+replicaCount: 2
+state:
+  store: memory
+cluster:
+  mode: orleans
+  orleans:
+    provider: postgres
+postgresql:
+  bundled: true
+networkPolicy:
+  enabled: true

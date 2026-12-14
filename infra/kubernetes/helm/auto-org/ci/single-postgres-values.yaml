@@ -1,0 +1,17 @@
+state:
+  store: postgres
+postgresql:
+  bundled: true
+ingress:
+  enabled: true
+  className: nginx
+  hosts:
+    - host: aorg.example.com
+      paths:
+        - path: /
+          pathType: Prefix
+  tls:
+    - secretName: aorg-tls
+      hosts: [aorg.example.com]
+networkPolicy:
+  enabled: true

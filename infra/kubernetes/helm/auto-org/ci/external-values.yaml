@@ -1,0 +1,27 @@
+replicaCount: 2
+state:
+  store: postgres
+cluster:
+  mode: orleans
+  orleans:
+    provider: redis
+postgresql:
+  external:
+    host: db.example.internal
+    existingSecret: aorg-db
+redis:
+  external:
+    existingSecret: aorg-redis
+secrets:
+  existingSecret: aorg-keys
+  envFromSecrets:
+    - name: OPENROUTER_API_KEY
+      secretName: model-keys
+      key: openrouter
+models:
+  provider: foundry
+  foundry:
+    endpoint: https://example.services.ai.azure.com
+    tenantId: t
+    clientId: c
+    existingSecret: foundry

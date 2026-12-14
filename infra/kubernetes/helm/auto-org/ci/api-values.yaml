@@ -1,0 +1,6 @@
+server:
+  mode: api
+state:
+  store: postgres
+postgresql:
+  bundled: true

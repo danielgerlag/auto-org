@@ -1,0 +1,323 @@
+{{- $full := include "aorg.fullname" . }}
+{{- $orleans := include "aorg.orleans" . }}
+{{- $provider := include "aorg.orleansProvider" . }}
+{{- $pg := include "aorg.needPostgres" . }}
+{{- $appliance := eq .Values.server.mode "appliance" }}
+{{- $fileStore := eq .Values.state.store "file" }}
+{{- $schema := and (eq $provider "postgres") .Values.cluster.orleans.initSchema }}
+{{- $pgParts := or .Values.postgresql.bundled .Values.postgresql.external.host }}
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $full }}
+  labels:
+    {{- include "aorg.labels" . | nindent 4 }}
+    app.kubernetes.io/component: server
+spec:
+  replicas: {{ .Values.replicaCount }}
+  serviceName: {{ $full }}-headless
+  podManagementPolicy: Parallel
+  updateStrategy:
+    type: RollingUpdate
+  selector:
+    matchLabels:
+      {{- include "aorg.serverSelectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "aorg.serverSelectorLabels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "aorg.serviceAccountName" . }}
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if and .Values.topologySpread (gt (int .Values.replicaCount) 1) }}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              {{- include "aorg.serverSelectorLabels" . | nindent 14 }}
+      {{- end }}
+      {{- if $schema }}
+      initContainers:
+        - name: orleans-schema
+          image: {{ .Values.cluster.orleans.schemaImage }}
+          imagePullPolicy: IfNotPresent
+          command: ["sh", "/schema/orleans-postgres-schema.sh"]
+          env:
+            {{- if $pgParts }}
+            - name: PGHOST
+              value: {{ include "aorg.postgresHost" . | quote }}
+            - name: PGPORT
+              value: {{ include "aorg.postgresPort" . | quote }}
+            - name: PGDATABASE
+              value: {{ include "aorg.postgresDatabase" . | quote }}
+            - name: PGUSER
+              value: {{ include "aorg.postgresUser" . | quote }}
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "aorg.postgresPasswordSecret" . }}
+                  key: {{ include "aorg.postgresPasswordKey" . }}
+            - name: PGSSLMODE
+              value: {{ include "aorg.postgresSslMode" . | lower | quote }}
+            {{- end }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          volumeMounts:
+            - name: orleans-schema
+              mountPath: /schema
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      {{- end }}
+      containers:
+        - name: aorg-server
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ include "aorg.imagePullPolicy" . }}
+          ports:
+            - name: http
+              containerPort: 8080
+            {{- if .Values.server.adminPort.enabled }}
+            - name: admin
+              containerPort: {{ .Values.server.adminPort.port }}
+            {{- end }}
+            {{- if $orleans }}
+            - name: silo
+              containerPort: {{ .Values.cluster.orleans.siloPort }}
+            - name: gateway
+              containerPort: {{ .Values.cluster.orleans.gatewayPort }}
+            {{- end }}
+          env:
+            - name: AORG_HOST
+              value: "0.0.0.0"
+            - name: AORG_PORT
+              value: "8080"
+            - name: AORG_MODE
+              value: {{ .Values.server.mode | quote }}
+            - name: AORG_BINDINGS
+              value: /config/aorg.toml
+            - name: AORG_APPROVALS
+              value: {{ .Values.server.approvals | quote }}
+            - name: AORG_CLUSTER
+              value: {{ ternary "orleans" "none" (not (empty $orleans)) | quote }}
+            - name: AORG_UI
+              value: {{ and .Values.server.ui (empty $orleans) | toString | quote }}
+            - name: AORG_SSE_HEARTBEAT_SEC
+              value: {{ .Values.server.sseHeartbeatSeconds | quote }}
+            - name: AORG_NO_UPDATE_CHECK
+              value: "1"
+            {{- if .Values.server.adminPort.enabled }}
+            - name: AORG_ADMIN_PORT
+              value: {{ .Values.server.adminPort.port | quote }}
+            {{- end }}
+            {{- if $appliance }}
+            {{- if eq (include "aorg.orgFileName" .) "org.orgir.json" }}
+            - name: AORG_BUNDLE
+              value: /org/org.orgir.json
+            - name: AORG_PROOF_POLICY
+              value: {{ .Values.org.proofPolicy | quote }}
+            {{- else }}
+            - name: AORG_SPEC
+              value: /org/org.aorg
+            {{- end }}
+            {{- end }}
+            - name: POD_IP
+              valueFrom: { fieldRef: { fieldPath: status.podIP } }
+            - name: POD_NAME
+              valueFrom: { fieldRef: { fieldPath: metadata.name } }
+            - name: ADMIN_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "aorg.secretName" . }}
+                  key: {{ .Values.secrets.adminApiKeyKey }}
+            - name: AORG_CLUSTER_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "aorg.secretName" . }}
+                  key: {{ .Values.secrets.clusterSecretKey }}
+            {{- if and $pg $pgParts }}
+            - name: PG_HOST
+              value: {{ include "aorg.postgresHost" . | quote }}
+            - name: PG_PORT
+              value: {{ include "aorg.postgresPort" . | quote }}
+            - name: PG_DATABASE
+              value: {{ include "aorg.postgresDatabase" . | quote }}
+            - name: PG_USER
+              value: {{ include "aorg.postgresUser" . | quote }}
+            - name: PG_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "aorg.postgresPasswordSecret" . }}
+                  key: {{ include "aorg.postgresPasswordKey" . }}
+            {{- if eq .Values.server.mode "api" }}
+            - name: AORG_REGISTRY_POSTGRES
+              value: "Host=$(PG_HOST);Port=$(PG_PORT);Database=$(PG_DATABASE);Username=$(PG_USER);Password=$(PG_PASSWORD);SSL Mode={{ include "aorg.postgresSslMode" . }};Trust Server Certificate={{ include "aorg.postgresTrust" . }}"
+            {{- end }}
+            {{- end }}
+            {{- if $orleans }}
+            - name: ORLEANS_PROVIDER
+              value: {{ $provider | quote }}
+            {{- if include "aorg.orleansConnFromSecret" . }}
+            - name: ORLEANS_STORAGE_CONN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "aorg.orleansConnSecret" . }}
+                  key: {{ include "aorg.orleansConnKey" . }}
+            {{- else if eq $provider "postgres" }}
+            - name: ORLEANS_STORAGE_CONN
+              value: "Host=$(PG_HOST);Port=$(PG_PORT);Database=$(PG_DATABASE);Username=$(PG_USER);Password=$(PG_PASSWORD);SSL Mode={{ include "aorg.postgresSslMode" . }};Trust Server Certificate={{ include "aorg.postgresTrust" . }}"
+            {{- else }}
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "aorg.generatedSecretName" . }}
+                  key: redis-password
+            - name: ORLEANS_STORAGE_CONN
+              value: "{{ $full }}-redis:6379,password=$(REDIS_PASSWORD),abortConnect=false"
+            {{- end }}
+            {{- end }}
+            {{- if eq .Values.models.provider "foundry" }}
+            - name: FOUNDRY_ENDPOINT
+              value: {{ .Values.models.foundry.endpoint | quote }}
+            - name: AZURE_TENANT_ID
+              value: {{ .Values.models.foundry.tenantId | quote }}
+            - name: AZURE_CLIENT_ID
+              value: {{ .Values.models.foundry.clientId | quote }}
+            {{- if include "aorg.foundrySecretSet" . }}
+            - name: AZURE_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "aorg.foundrySecretName" . }}
+                  key: {{ include "aorg.foundrySecretKey" . }}
+            {{- end }}
+            {{- end }}
+            {{- range $k, $_ := .Values.secrets.env }}
+            - name: {{ $k }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "aorg.generatedSecretName" $ }}
+                  key: env-{{ $k }}
+            {{- end }}
+            {{- range .Values.secrets.envFromSecrets }}
+            - name: {{ .name }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .secretName }}
+                  key: {{ .key }}
+            {{- end }}
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- with .Values.startupProbe }}
+          startupProbe:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.readinessProbe }}
+          readinessProbe:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.livenessProbe }}
+          livenessProbe:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: config
+              mountPath: /config
+              readOnly: true
+            {{- if $appliance }}
+            - name: org
+              mountPath: /org
+              readOnly: true
+            {{- end }}
+            - name: tmp
+              mountPath: /tmp
+            {{- if $fileStore }}
+            - name: state
+              mountPath: /state
+            {{- end }}
+            {{- with .Values.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+      volumes:
+        - name: config
+          configMap:
+            name: {{ default (printf "%s-config" $full) .Values.bindings.existingConfigMap }}
+            items:
+              - key: aorg.toml
+                path: aorg.toml
+        {{- if $appliance }}
+        - name: org
+          configMap:
+            name: {{ default (printf "%s-config" $full) .Values.org.existingConfigMap }}
+            items:
+              - key: {{ include "aorg.orgFileName" . }}
+                path: {{ include "aorg.orgFileName" . }}
+        {{- end }}
+        - name: tmp
+          emptyDir: {}
+        {{- if $schema }}
+        - name: orleans-schema
+          configMap:
+            name: {{ $full }}-orleans-schema
+        {{- end }}
+        {{- with .Values.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+  {{- if $fileStore }}
+  persistentVolumeClaimRetentionPolicy:
+    whenDeleted: Retain
+    whenScaled: Retain
+  volumeClaimTemplates:
+    - metadata:
+        name: state
+        labels:
+          {{- include "aorg.selectorLabels" . | nindent 10 }}
+      spec:
+        accessModes:
+          {{- toYaml .Values.state.file.accessModes | nindent 10 }}
+        {{- with .Values.state.file.storageClassName }}
+        storageClassName: {{ . }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.state.file.size }}
+  {{- end }}

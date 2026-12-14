@@ -1,0 +1,212 @@
+# Default values for the auto-org chart.
+
+image:
+  repository: ghcr.io/danielgerlag/aorg-server
+  tag: latest
+  # Defaults to Always for the latest tag and IfNotPresent otherwise.
+  pullPolicy: ""
+imagePullSecrets: []
+
+nameOverride: ""
+fullnameOverride: ""
+
+# Pod count. More than one replica needs cluster.mode=orleans, or state.store=postgres.
+replicaCount: 1
+
+server:
+  # appliance runs one org. api runs the multi-org control plane and needs state.store=postgres.
+  mode: appliance
+  # deferred parks human gates in the approval inbox. Decisions need the admin API key.
+  approvals: deferred
+  # Serve the embedded UI. Orleans mode does not serve it.
+  ui: true
+  # A second listener for admin traffic on 8081.
+  adminPort:
+    enabled: false
+    port: 8081
+  # Server-sent events heartbeat, in seconds. Keeps idle streams open through proxies.
+  sseHeartbeatSeconds: 15
+
+# The org to run in appliance mode.
+org:
+  # A .aorg source file or an .orgir.json bundle, for example with --set-file org.content=org.orgir.json.
+  # Empty runs the Level 01 sample that ships with the chart.
+  content: ""
+  # org.aorg or org.orgir.json. A bundle runs with proofPolicy.
+  fileName: org.aorg
+  # Proof policy for bundles (AORG_PROOF_POLICY).
+  proofPolicy: dev
+  # Use a ConfigMap you manage instead, with the org file under org.fileName.
+  existingConfigMap: ""
+
+# Bindings (aorg.toml). Empty generates them from these values.
+bindings:
+  content: ""
+  existingConfigMap: ""
+
+secrets:
+  # A Secret you manage. It must hold the admin API key and the cluster secret under the keys below.
+  # Empty makes the chart generate both once and keep them across upgrades.
+  existingSecret: ""
+  adminApiKeyKey: admin-api-key
+  clusterSecretKey: cluster-secret
+  # Extra environment variables from Secret values, such as model provider keys. Stored in the chart Secret.
+  env: {}
+  # Extra environment variables from Secrets you manage: [{ name: OPENROUTER_API_KEY, secretName: my-keys, key: openrouter }]
+  envFromSecrets: []
+
+# Actor state. file: json_dir on a persistent volume (one replica). postgres: the PostgreSQL actor store.
+# memory: nothing is persisted (the default for Orleans, where grain state lives in the Orleans store).
+state:
+  store: file
+  file:
+    size: 1Gi
+    storageClassName: ""
+    accessModes: [ReadWriteOnce]
+
+cluster:
+  # none or orleans.
+  mode: none
+  orleans:
+    # postgres or redis.
+    provider: postgres
+    siloPort: 11111
+    gatewayPort: 30000
+    # Apply the Orleans ADO.NET PostgreSQL scripts from an init container before each silo starts.
+    initSchema: true
+    schemaImage: docker.io/library/postgres:16-alpine
+    # A full Orleans connection string. Empty builds it from postgresql or redis below.
+    connectionString: ""
+    existingSecret: ""
+    existingSecretKey: orleans-connection-string
+
+postgresql:
+  # Run a PostgreSQL 16 StatefulSet in the release, for development and test.
+  bundled: false
+  image: docker.io/library/postgres:16-alpine
+  database: aorg
+  username: aorg
+  persistence:
+    enabled: true
+    size: 2Gi
+    storageClassName: ""
+  resources: {}
+  # An existing server. Used when bundled is false.
+  external:
+    host: ""
+    port: 5432
+    database: aorg
+    username: aorg
+    password: ""
+    existingSecret: ""
+    existingSecretPasswordKey: password
+    sslMode: Require
+    trustServerCertificate: true
+
+redis:
+  # Run a Redis StatefulSet in the release, for development and test.
+  bundled: false
+  image: docker.io/library/redis:7.4-alpine
+  persistence:
+    enabled: false
+    size: 1Gi
+    storageClassName: ""
+  resources: {}
+  # An existing server, in StackExchange.Redis form: host:6379,password=...,ssl=true,abortConnect=false
+  external:
+    connectionString: ""
+    existingSecret: ""
+    existingSecretKey: connection-string
+
+models:
+  # none or foundry. Other providers: set bindings.content and pass credentials with secrets.env.
+  provider: none
+  modelId: gpt-5.4-mini
+  foundry:
+    endpoint: ""
+    tenantId: ""
+    clientId: ""
+    clientSecret: ""
+    existingSecret: ""
+    existingSecretKey: azure-client-secret
+
+service:
+  type: ClusterIP
+  port: 80
+  annotations: {}
+  # Client ranges for a LoadBalancer service. POST /v1/ingress is not authenticated by the admin API key,
+  # so restrict who can reach a public endpoint.
+  loadBalancerSourceRanges: []
+
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  hosts:
+    - host: aorg.local
+      paths:
+        - path: /
+          pathType: Prefix
+  tls: []
+  #  - secretName: aorg-tls
+  #    hosts: [aorg.example.com]
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 256Mi
+  limits:
+    memory: 1Gi
+
+startupProbe:
+  httpGet: { path: /healthz, port: http }
+  periodSeconds: 3
+  failureThreshold: 60
+readinessProbe:
+  httpGet: { path: /healthz, port: http }
+  periodSeconds: 5
+  timeoutSeconds: 3
+livenessProbe:
+  httpGet: { path: /healthz, port: http }
+  periodSeconds: 20
+  timeoutSeconds: 5
+  failureThreshold: 3
+
+podDisruptionBudget:
+  # Rendered when replicaCount is more than one.
+  enabled: true
+  maxUnavailable: 1
+
+networkPolicy:
+  enabled: false
+  # Peers allowed to reach the HTTP port. Empty allows every source.
+  # Example: [{ namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: ingress-nginx } } }]
+  httpFrom: []
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+
+podAnnotations: {}
+podLabels: {}
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 1654
+  runAsGroup: 1654
+  fsGroup: 1654
+  seccompProfile: { type: RuntimeDefault }
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities: { drop: [ALL] }
+terminationGracePeriodSeconds: 30
+nodeSelector: {}
+tolerations: []
+affinity: {}
+# Spread silos across nodes by default when replicaCount is more than one.
+topologySpread: true
+
+extraEnv: []
+extraVolumes: []
+extraVolumeMounts: []

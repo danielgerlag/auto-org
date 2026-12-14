@@ -1,0 +1,24 @@
+{{- $full := include "aorg.fullname" . -}}
+aorg-server is running as the StatefulSet {{ $full }} in namespace {{ .Release.Namespace }} ({{ .Values.replicaCount }} replica{{ if gt (int .Values.replicaCount) 1 }}s{{ end }}, cluster={{ .Values.cluster.mode }}{{ if include "aorg.orleans" . }}/{{ .Values.cluster.orleans.provider }}{{ end }}, state={{ .Values.state.store }}).
+
+Admin API key:
+  kubectl get secret {{ include "aorg.secretName" . }} -n {{ .Release.Namespace }} -o jsonpath='{.data.{{ .Values.secrets.adminApiKeyKey }}}' | base64 -d
+
+{{- if .Values.ingress.enabled }}
+
+Ingress:
+{{- range .Values.ingress.hosts }}
+  http{{ if $.Values.ingress.tls }}s{{ end }}://{{ .host }}/healthz
+{{- end }}
+{{- else if eq .Values.service.type "LoadBalancer" }}
+
+Service address:
+  kubectl get svc {{ $full }} -n {{ .Release.Namespace }} -o jsonpath='{.status.loadBalancer.ingress[0]}'
+{{- else }}
+
+Local access:
+  kubectl port-forward -n {{ .Release.Namespace }} svc/{{ $full }} 8080:{{ .Values.service.port }}
+  curl http://localhost:8080/healthz
+{{- end }}
+
+POST /v1/ingress is not authenticated by the admin API key. Restrict who can reach any public endpoint.
