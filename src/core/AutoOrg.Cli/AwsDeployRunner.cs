@@ -100,7 +100,7 @@ public static class AwsDeployRunner
             orgBytes = prepared.Bytes;
         }
 
-        var template = await LoadTemplateAsync(options.Template, ct).ConfigureAwait(false);
+        var template = await LoadTemplateAsync(options.Template, options.Target, ct).ConfigureAwait(false);
         string? bucket = options.Bucket;
         string? orgUrl = null;
         if (orgBytes is not null)
@@ -120,7 +120,7 @@ public static class AwsDeployRunner
                 return 1;
             }
             bucket ??= AwsDeploy.DefaultBucket(await cloud.GetAccountIdAsync(ct).ConfigureAwait(false), region);
-            var key = AwsDeploy.TemplateObjectKey(options.StackName);
+            var key = AwsDeploy.TemplateObjectKey(options.StackName, options.Target);
             templateLabel = $"{template.Label}; body is {Encoding.UTF8.GetByteCount(templateBody)} bytes and will be uploaded to s3://{bucket}/{key}";
             await cloud.EnsureBucketAsync(bucket, ct).ConfigureAwait(false);
             await cloud.UploadAsync(bucket, key, Encoding.UTF8.GetBytes(templateBody), "text/yaml", ct).ConfigureAwait(false);
@@ -256,12 +256,12 @@ public static class AwsDeployRunner
         return null;
     }
 
-    private static async Task<LoadedTemplate> LoadTemplateAsync(string? template, CancellationToken ct)
+    private static async Task<LoadedTemplate> LoadTemplateAsync(string? template, string target, CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(template))
         {
-            var yaml = AwsDeploy.ReadEmbeddedTemplate();
-            return new LoadedTemplate(yaml, $"embedded aorg-ecs.yaml ({Encoding.UTF8.GetByteCount(yaml)} bytes)", null, yaml);
+            var yaml = AwsDeploy.ReadEmbeddedTemplate(target);
+            return new LoadedTemplate(yaml, $"embedded {AwsDeploy.TemplateFileName(target)} ({Encoding.UTF8.GetByteCount(yaml)} bytes)", null, yaml);
         }
 
         if (template.StartsWith("https://", StringComparison.OrdinalIgnoreCase)
