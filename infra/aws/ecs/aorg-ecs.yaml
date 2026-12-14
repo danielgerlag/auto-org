@@ -3,7 +3,6 @@ Description: >
   aorg-server on ECS Fargate behind an internet-facing ALB, with RDS PostgreSQL 16.
   Creates billable resources. Console launch needs no local build: OrgSource=url downloads
   the org, and ImageUri defaults to the public GHCR image. There is no RDS Proxy.
-  Tasks use public subnets, AORG_CLUSTER=none, and HTTP on port 80 unless you change those parameters.
 
 # VPC layout: 10.40.0.0/16, public 10.40.0.0/24 and 10.40.1.0/24,
 # private 10.40.10.0/24 and 10.40.11.0/24. Change the four subnet CIDRs together
@@ -36,6 +35,7 @@ Metadata:
         Parameters:
           - DesiredCount
           - AllowedCidr
+          - CertificateArn
           - AlbIdleTimeout
           - CpuArchitecture
           - ClusterMode
@@ -64,8 +64,7 @@ Parameters:
     Type: String
     Default: ghcr.io/danielgerlag/aorg-server:latest
     Description: >
-      aorg-server image, including the tag. linux/amd64 when CpuArchitecture is X86_64.
-      The GHCR package must be public for a console launch to pull the default.
+      aorg-server image, including the tag. It needs a variant for CpuArchitecture; the default image is multi-arch.
       OrgSource=url does not need a spec baked into the image. OrgSource=image does (SpecPath and BindingsPath).
   ToolSinkImageUri:
     Type: String
@@ -85,6 +84,13 @@ Parameters:
     Description: >
       IPv4 CIDR allowed to reach the ALB on port 80. Required. admin_api_key does not
       authenticate POST /v1/ingress. There is no 0.0.0.0/0 default.
+  CertificateArn:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^arn:aws[a-z-]*:acm:[a-z0-9-]+:[0-9]{12}:certificate/.+$'
+    Description: >
+      ACM certificate ARN for an HTTPS listener on port 443. Leave empty for HTTP on port 80 only.
+      An imported certificate works; the ALB does not check that it chains to a public CA.
   AlbIdleTimeout:
     Type: Number
     Default: 3600
@@ -96,17 +102,17 @@ Parameters:
     Type: String
     Default: none
     AllowedValues: [none, rendezvous]
-    Description: AORG_CLUSTER. Use none for the documented layout. rendezvous is wired and is not covered by the hosting guide.
+    Description: AORG_CLUSTER. rendezvous discovers peers through the Cloud Map aorg record.
   EnableAdminPort:
     Type: String
     Default: 'false'
     AllowedValues: ['true', 'false']
-    Description: Set AORG_ADMIN_PORT=8081. The ALB stays on 8080. Port 8081 is only in the task security group.
+    Description: Set AORG_ADMIN_PORT=8081. The ALB stays on 8080; state, UI, and /api/stream move to 8081 inside the VPC.
   PrivateTasksWithNat:
     Type: String
     Default: 'false'
     AllowedValues: ['true', 'false']
-    Description: Place tasks in the private subnets, turn off the public IP, and add one NAT Gateway.
+    Description: Place tasks in the private subnets and add one NAT Gateway. Set at create time; changing it later replaces the named ECS service and fails.
   DbInstanceClass:
     Type: String
     Default: db.t4g.micro
@@ -131,7 +137,7 @@ Parameters:
     Type: String
     Default: X86_64
     AllowedValues: [X86_64, ARM64]
-    Description: Fargate CPU architecture. The reference image is linux/amd64, which matches X86_64. ARM64 needs an arm64 image.
+    Description: Fargate CPU architecture for aorg-server and the tool sink. ARM64 needs arm64 image variants.
   SpecPath:
     Type: String
     Default: /app/order-mesh.aorg
@@ -144,7 +150,7 @@ Parameters:
     Type: String
     Default: aorg.local
     AllowedPattern: '^[A-Za-z0-9.-]+$'
-    Description: Cloud Map private DNS namespace. The tool sink registers as tool-sink.<namespace>.
+    Description: Cloud Map private DNS namespace for the aorg (rendezvous) and tool-sink records.
   EnableBedrock:
     Type: String
     Default: 'false'
@@ -235,6 +241,7 @@ Parameters:
 
 Conditions:
   AdminPort: !Equals [!Ref EnableAdminPort, 'true']
+  HasCert: !Not [!Equals [!Ref CertificateArn, '']]
   UseNat: !Equals [!Ref PrivateTasksWithNat, 'true']
   NoNat: !Not [!Condition UseNat]
   HasSink: !Not [!Equals [!Ref ToolSinkImageUri, '']]
@@ -403,6 +410,13 @@ Resources:
           FromPort: 80
           ToPort: 80
           CidrIp: !Ref AllowedCidr
+        - !If
+          - HasCert
+          - IpProtocol: tcp
+            FromPort: 443
+            ToPort: 443
+            CidrIp: !Ref AllowedCidr
+          - !Ref AWS::NoValue
       Tags:
         - Key: project
           Value: !Ref ProjectTag
@@ -692,6 +706,19 @@ Resources:
       LoadBalancerArn: !Ref Alb
       Port: 80
       Protocol: HTTP
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref Tg
+  HttpsListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Condition: HasCert
+    Properties:
+      LoadBalancerArn: !Ref Alb
+      Port: 443
+      Protocol: HTTPS
+      SslPolicy: ELBSecurityPolicy-TLS13-1-2-2021-06
+      Certificates:
+        - CertificateArn: !Ref CertificateArn
       DefaultActions:
         - Type: forward
           TargetGroupArn: !Ref Tg
@@ -1134,8 +1161,8 @@ Resources:
 
 Outputs:
   AppUrl:
-    Description: Application URL. HTTP on port 80. /healthz is the ALB health check.
-    Value: !Sub 'http://${Alb.DNSName}'
+    Description: Application URL. HTTPS on port 443 when CertificateArn is set, otherwise HTTP on port 80.
+    Value: !If [HasCert, !Sub 'https://${Alb.DNSName}', !Sub 'http://${Alb.DNSName}']
   AlbUrl:
     Description: ALB URL. Same value as AppUrl. The listener is HTTP on port 80.
     Value: !Sub 'http://${Alb.DNSName}'
