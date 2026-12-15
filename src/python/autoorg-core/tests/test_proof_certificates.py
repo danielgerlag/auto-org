@@ -48,6 +48,20 @@ def test_unsupported_conservation_cannot_be_ignored_even_without_proof_policy() 
         verify_bundle_integrity(bundle, ProofPolicy.UNSAFE_UNVERIFIED)
     with pytest.raises(OrgBundleIntegrityError, match="Conservation"):
         PythonOrgStepKernel(bundle)
+    allowed, reason = can_hot_swap(bundle, _signed_bundle())
+    assert not allowed and "Conservation" in reason
+
+
+@pytest.mark.parametrize("key", ["verifications", "conservations"])
+def test_direct_kernel_rejects_noncanonical_claim_keys(key: str) -> None:
+    bundle = _signed_bundle()
+    ir = bundle["ir"]
+    block = ir["verifications"][0]
+    block["conservations"] = [{"name": "Balanced"}]
+    obj = ir if key == "verifications" else block
+    obj[key.upper()] = obj.pop(key)
+    with pytest.raises(OrgBundleIntegrityError, match=key):
+        PythonOrgStepKernel(bundle)
 
 
 @pytest.mark.parametrize("malformed", [None, {}, "bad", [None], [42]])

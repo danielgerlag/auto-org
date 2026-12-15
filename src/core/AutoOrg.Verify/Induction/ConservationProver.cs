@@ -1,3 +1,4 @@
+using System.Text;
 using AutoOrg.Core;
 
 namespace AutoOrg.Verify.Induction;
@@ -16,9 +17,8 @@ internal sealed class ConservationProver(OrgSpec spec, ConservationDecl claim, S
     {
         if (spec.Agents.Count != 0 || spec.Roles.Count != 0 || spec.Budgets.Count != 0 || spec.Migrations.Count != 0)
             throw new EncodingUnsupportedException("Conservation requires an actor-only org without roles, budgets or migrations.");
-        if (spec.Actors.Select(a => a.Name).Distinct().Count() != spec.Actors.Count ||
-            spec.Messages.Select(m => m.Name).Distinct().Count() != spec.Messages.Count)
-            throw new EncodingUnsupportedException("Ambiguous actor or message declarations.");
+        if (spec.Actors.Select(a => a.Name).Distinct().Count() != spec.Actors.Count)
+            throw new EncodingUnsupportedException("Ambiguous actor declarations.");
         foreach (var msg in spec.Messages)
             if (msg.Fields.Any(f => f.TypeName is not ("Id" or "Int")) || msg.Fields.Select(f => f.Name).Distinct().Count() != msg.Fields.Count)
                 throw new EncodingUnsupportedException($"{msg.Name}: expected unique Int or Id fields.");
@@ -140,8 +140,28 @@ internal sealed class ConservationProver(OrgSpec spec, ConservationDecl claim, S
 
     // Each local list contains at most Int32.MaxValue signed Int32 terms. Widen BEFORE adding:
     // 64 bits are exact for this one step, not a modular representation of the global total.
-    private static string Sum(List<string> terms) => terms.Select(t => $"((_ sign_extend 32) {t})")
-        .Aggregate("(_ bv0 64)", (sum, t) => $"(bvadd {sum} {t})");
+    private static string Sum(List<string> terms)
+    {
+        if (terms.Count == 0) return "(_ bv0 64)";
+        var sum = new StringBuilder();
+        Append(0, terms.Count);
+        return sum.ToString();
+
+        void Append(int start, int count)
+        {
+            if (count == 1)
+            {
+                sum.Append("((_ sign_extend 32) ").Append(terms[start]).Append(')');
+                return;
+            }
+            int half = count / 2;
+            sum.Append("(bvadd ");
+            Append(start, half);
+            sum.Append(' ');
+            Append(start + half, count - half);
+            sum.Append(')');
+        }
+    }
 
     private List<ModelBinding> Bind(IReadOnlyDictionary<string, SVal> fields)
     {

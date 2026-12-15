@@ -485,7 +485,10 @@ public static class AorgCliRunner
                 if (traceJsonPath is not null)
                 {
                     CounterexampleRenderer.WriteTraceJson(traceJsonPath, rep, why, OrgModelChecker.InitialTraceState(spec, v));
-                    stderr.WriteLine(et.Dim($"  counterexample written to {traceJsonPath} (open the spec with `aorg viz` to animate it)"));
+                    var hint = spec.Verifications.Any(block => block.ConservationClaims.Count > 0)
+                        ? "inspect the bounded trace in JSON; `aorg viz` does not verify conservation"
+                        : "open the spec with `aorg viz` to animate it";
+                    stderr.WriteLine(et.Dim($"  counterexample written to {traceJsonPath} ({hint})"));
                 }
                 return 1;
             }
@@ -1159,7 +1162,8 @@ public static class AorgCliRunner
         var spec = AorgParser.ParseFile(specPath);
         if (spec.Verifications.Any(v => v.ConservationClaims.Count > 0))
         {
-            stderr.WriteLine(ConservationDecl.RequiresInduction);
+            stderr.WriteLine("`aorg viz` cannot verify conservation. Use `aorg build <spec.aorg> --backend induction` " +
+                "then `aorg-server --bundle <bundle.orgir.json> --proof-policy dev --ui`.");
             return 1;
         }
         var diags = StaticAnalyzer.Analyze(spec);

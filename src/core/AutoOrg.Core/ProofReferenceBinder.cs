@@ -25,6 +25,8 @@ public static class ProofReferenceBinder
     public static IReadOnlyList<ProofReferenceError> Analyze(OrgSpec spec, VerifyDecl? scenario = null)
     {
         var errors = new List<ProofReferenceError>();
+        foreach (var duplicate in spec.Messages.GroupBy(m => m.Name, StringComparer.Ordinal).Where(g => g.Count() > 1))
+            errors.Add(new Site(duplicate.First(), duplicate.Key, $"message '{duplicate.Key}'").Error("duplicate message declaration."));
         foreach (var verify in scenario is null ? spec.Verifications : [scenario])
         {
             foreach (var emit in verify.ExternalEmits)

@@ -47,6 +47,41 @@ public sealed class ConservationProofTests
     }
 
     [Fact]
+    public void DuplicateUntrackedMessageCannotReachTheProverIndex()
+    {
+        var spec = AorgParser.Parse(Source);
+        var duplicate = spec.Messages.Single(m => m.Name == "Debit");
+        var report = InductiveInvariantProver.Prove(spec with { Messages = [.. spec.Messages, duplicate] });
+        Assert.False(report.Passed);
+        Assert.Equal(0, report.SolverQueries);
+        Assert.Contains(report.Obligations, o => o.Kind == "binding" && o.Detail.Contains("duplicate message") && o.Detail.Contains("Debit"));
+    }
+
+    [Fact]
+    public async Task TraceGuidanceDoesNotSendConservationSpecsToAnUnsupportedPlayer()
+    {
+        var temp = Directory.CreateTempSubdirectory("conservation-trace-");
+        try
+        {
+            var path = Path.Combine(temp.FullName, "bad.aorg");
+            var trace = Path.Combine(temp.FullName, "trace.json");
+            await File.WriteAllTextAsync(path, Source.Replace("conservation Balanced:", """
+                invariant NoDebits: always forall s in Sender: s.debited == 0
+                conservation Balanced:
+                """));
+            var error = new StringWriter();
+            Assert.Equal(1, await AorgCliRunner.RunAsync(["verify", path, "--backend", "induction", "--trace-json", trace],
+                TextWriter.Null, error));
+            Assert.True(File.Exists(trace));
+            Assert.Contains("inspect the bounded trace in JSON", error.ToString());
+            error.GetStringBuilder().Clear();
+            Assert.Equal(1, await AorgCliRunner.RunAsync(["viz", Example], TextWriter.Null, error));
+            Assert.Contains("aorg-server --bundle", error.ToString());
+        }
+        finally { temp.Delete(true); }
+    }
+
+    [Fact]
     public void ConservationDoesNotShiftBoundedDeclarationIndices()
     {
         var spec = AorgParser.Parse(Source.Replace("conservation Balanced:", """
@@ -149,6 +184,15 @@ public sealed class ConservationProofTests
         Assert.Throws<OrgBundleIntegrityException>(() => loaded.VerifyIntegrity(ProofPolicy.StrictFormal));
         Assert.Throws<OrgBundleIntegrityException>(() => ProofCertifier.Seal(spec, Source, cert with { Properties = [] })
             .VerifyIntegrity(ProofPolicy.DevBfs));
+        foreach (var field in new[] { "engines", "properties" })
+        {
+            var malformed = JsonNode.Parse(manifest)!;
+            var entries = malformed["attestation"]!["certificate"]![field]!.AsArray();
+            entries.Add((JsonNode?)null);
+            Assert.Throws<OrgBundleIntegrityException>(() => OrgBundle.FromManifestJson(malformed.ToJsonString(), ProofPolicy.DevBfs));
+            var candidate = OrgBundle.FromManifestJson(malformed.ToJsonString(), ProofPolicy.UnsafeUnverified);
+            Assert.False(candidate.CanHotSwapFrom(loaded, ProofPolicy.DevBfs, out _));
+        }
 
         var altered = AorgParser.Parse(Source.Replace("in_transit(Credit.amount)", "in_transit(Debit.amount)"));
         Assert.NotEqual(cert.LawSha256, OrgBundle.ComputeHashes(altered).LawSha256);

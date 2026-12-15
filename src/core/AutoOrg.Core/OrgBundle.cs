@@ -333,13 +333,15 @@ public sealed record OrgBundle(
             var (ir, abstraction) = GetProofDigests();
             if (Attestation?.Certificate is not { Passed: true } evidence ||
                 evidence.IrSha256 != ir || evidence.AbstractionSha256 != abstraction ||
-                evidence.Engines?.Any(e => e.Name == "induction" && e.Completed && e.Passed) != true)
+                evidence.Engines is null || evidence.Engines.Any(e => e is null) ||
+                evidence.Properties is null || evidence.Properties.Any(p => p is null) ||
+                !evidence.Engines.Any(e => e.Name == "induction" && e.Completed && e.Passed))
                 throw new OrgBundleIntegrityException("Conservation needs an induction certificate for this exact IR.");
             foreach (var v in Spec.Verifications)
                 foreach (var claim in v.ConservationClaims)
-                    if (evidence.Properties?.Any(p => p.Verify == v.Name && p.Name == claim.Name &&
+                    if (!evidence.Properties.Any(p => p.Verify == v.Name && p.Name == claim.Name &&
                         p.Kind == "conservation" && p.Engine == "induction" && p.IsUnbounded &&
-                        p.Result == ProofPropertyResults.Proved && p.FuzzValidated == false) != true)
+                        p.Result == ProofPropertyResults.Proved && p.FuzzValidated == false))
                         throw new OrgBundleIntegrityException($"Missing conservation proof for {v.Name}.{claim.Name}.");
         }
 

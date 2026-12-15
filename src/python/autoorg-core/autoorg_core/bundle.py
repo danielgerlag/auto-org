@@ -90,10 +90,15 @@ def _normalize_policy(policy: ProofPolicy | str) -> ProofPolicy:
 
 
 def check_supported_verifications(ir: dict[str, Any]) -> None:
+    # The .NET reader recognizes these keys case-insensitively. Never overlook an alias.
+    if any(key != "verifications" and key.casefold() == "verifications" for key in ir):
+        raise OrgBundleIntegrityError("Expected canonical spelling 'verifications' in OrgBundle IR.")
     verifications = ir.get("verifications", [])
     if not isinstance(verifications, list) or not all(isinstance(v, dict) for v in verifications):
         raise OrgBundleIntegrityError("OrgBundle 'ir.verifications' must be a list of objects.")
     for block in verifications:
+        if any(key != "conservations" and key.casefold() == "conservations" for key in block):
+            raise OrgBundleIntegrityError("Expected canonical spelling 'conservations' in verification block.")
         claims = block.get("conservations", [])
         if not isinstance(claims, list) or claims:
             raise OrgBundleIntegrityError("Conservation claims require the .NET induction verifier and kernel.")
@@ -198,16 +203,17 @@ def can_hot_swap(
     min_verifier_version: str | None = None,
 ) -> tuple[bool, str]:
     """Check whether `candidate_bundle` can safely hot-swap over `current_bundle` without redeploy."""
+    cur_ir = current_bundle.get("ir")
+    if not isinstance(cur_ir, dict) or not cur_ir.get("name"):
+        return False, "Active OrgBundle has no valid 'ir' specification object (redeploy required)."
     try:
+        check_supported_verifications(cur_ir)
         verify_bundle_integrity(candidate_bundle, proof_policy, trusted_keys, min_verifier_version=min_verifier_version)
     except OrgBundleIntegrityError as exc:
         return False, str(exc)
 
     # Compare hashes recomputed from both IRs (always LF), like .NET `CanHotSwapFrom`: a bundle built on Windows before
     # canonical lines were pinned to LF claims the legacy CRLF hash for the same contract.
-    cur_ir = current_bundle.get("ir")
-    if not isinstance(cur_ir, dict) or not cur_ir.get("name"):
-        return False, "Active OrgBundle has no valid 'ir' specification object (redeploy required)."
     cur_c = compute_contract_sha256(cur_ir)
     new_c = compute_contract_sha256(candidate_bundle["ir"])
     if cur_c != new_c:
