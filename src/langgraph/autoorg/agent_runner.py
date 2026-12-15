@@ -20,6 +20,7 @@ from openai import OpenAI
 from autoorg_core.actor_store import identity_digest
 from autoorg_core.bindings import resolve_model_provider
 from autoorg_core.compaction import compact_messages, resolve_compaction
+from autoorg_core.ingress_inbox import agent_thread_key
 from autoorg_core.kernel import OrgContractViolationError, eval_decision
 from autoorg_core.memory_backends import ScopedMemoryBroker
 from autoorg_core.thread_store import ThreadStore
@@ -410,8 +411,7 @@ class LangGraphAgentRunner:
         return [s["name"] for s in schemas]
 
     def _thread_key(self, agent_ir: dict[str, Any], payload: dict[str, Any], corr_id: str) -> str | None:
-        thread_by = agent_ir.get("threadByField")
-        return str(payload.get(thread_by) or corr_id) if thread_by else None
+        return agent_thread_key(agent_ir.get("threadByField"), payload, corr_id, str)
 
     def _thread_lock(self, lk_key: str) -> threading.Lock:
         with self._thread_locks_guard:

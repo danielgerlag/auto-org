@@ -286,6 +286,8 @@ public static class AutoOrgVisualizerHost
                 return Results.Json(new { ok = false, correlationId = corrId, code, error }, statusCode: status);
             }
 
+            if (!ExternalIngressGuard.ValidateTarget(inbox.Engine.ActiveBundle.Spec, target, out var targetErr))
+                return Refused(404, "target_not_found", targetErr);
             if (!ExternalIngressGuard.ValidateRoute(inbox.Engine.ActiveBundle.Spec, target, extSender, msgType, out var routeErr))
                 return Refused(422, "route_rejected", routeErr ?? "The route is not allowed.");
             var envelopeId = root.TryGetProperty("envelopeId", out var eid) && eid.GetString() is { Length: > 0 } sEid ? sEid : Guid.NewGuid().ToString("N");

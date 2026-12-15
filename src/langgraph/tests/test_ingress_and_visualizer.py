@@ -387,6 +387,28 @@ def test_python_langgraph_visualizer_sse_and_interactive_approval(tmp_path: Path
         assert set(queue_event["payload"]) >= {"depth", "oldestAge"}
 
 
+def test_visualizer_refuses_an_undeclared_target_with_404_and_completes_the_run(tmp_path: Path) -> None:
+    toml_path = tmp_path / "aorg.toml"
+    toml_path.write_text('[actors]\nbackend = "in_memory"\n', encoding="utf-8")
+    engine = AutoOrgLangGraphEngine(_make_cloud_bundle(), toml_path, tools={"PayoutApi": lambda op, ctx, a: "ok"})
+    with AutoOrgVisualizerServer(engine, port=0) as viz:
+        events: list[tuple[str, dict]] = []
+        viz.broadcast = lambda event_type, payload: events.append((event_type, payload))
+        body = json.dumps({"correlationId": "VIZ-404", "externalSender": "Client", "targetActor": "NoSuchActor",
+                           "msgType": "SubmitOrder", "payload": {"order_id": "VIZ-404"}}).encode("utf-8")
+        try:
+            urlopen(Request(f"{viz.base_url}/api/dispatch", data=body, method="POST"), timeout=5)
+            assert False, "Expected 404 for an undeclared target"
+        except HTTPError as e:
+            assert e.code == 404
+            refused = json.loads(e.read())
+        assert (refused["code"], refused["correlationId"]) == ("target_not_found", "VIZ-404")
+        assert "NoSuchActor" in refused["error"]
+        completed = [p for t, p in events if t == "run_completed"]
+        assert completed and completed[-1]["ok"] is False and completed[-1]["code"] == "target_not_found"
+        assert viz.inbox.store.stats(viz.inbox.scope).depth == 0
+
+
 def test_visualizer_resolves_the_exact_gate_when_parked_gates_share_actor_role_and_hash(tmp_path: Path) -> None:
     from test_persistence_delivery import _approval_bundle, _config
 

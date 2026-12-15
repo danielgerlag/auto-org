@@ -328,6 +328,7 @@ class AutoOrgVisualizerServer:
 
     def _dispatch_through_inbox(self, corr_id: str, sender: str, target: str, msg_type: str, payload: dict[str, Any],
                                 raw: bytes) -> tuple[int, dict[str, Any]]:
+        from .ingress import validate_external_ingress_target
         from .ingress_inbox import IngressRejectedError, IngressSubmission, InboxStatus, sha256_hex, validate_external_route
         from .kernel import OrgEnvelope
 
@@ -335,6 +336,9 @@ class AutoOrgVisualizerServer:
             self.broadcast("run_completed", {"correlationId": corr_id, "ok": False, "error": error, "code": code})
             return status, {"ok": False, "correlationId": corr_id, "code": code, "error": error}
 
+        target_err = validate_external_ingress_target(self.engine.ir, target)
+        if target_err is not None:
+            return refused(404, "target_not_found", target_err)
         route_err = validate_external_route(self.engine.ir, target, sender, msg_type)
         if route_err is not None:
             return refused(422, "route_rejected", route_err)

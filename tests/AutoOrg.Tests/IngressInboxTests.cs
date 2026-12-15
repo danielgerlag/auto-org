@@ -1497,6 +1497,16 @@ public sealed partial class IngressInboxTests
             correlationId = "UI-2", externalSender = "Client", targetActor = "Slow", msgType = "Kick", payload = new { id = "UI-2" }
         }));
         Assert.Equal(HttpStatusCode.UnprocessableEntity, refused.StatusCode);
+
+        var undeclared = await app.Http.PostAsync("/api/dispatch", Json(new
+        {
+            correlationId = "UI-3", externalSender = "Client", targetActor = "NoSuchActor", msgType = "Kick", payload = new { id = "UI-3" }
+        }));
+        Assert.Equal(HttpStatusCode.NotFound, undeclared.StatusCode);
+        Assert.Equal("target_not_found", (await Body(undeclared)).GetProperty("code").GetString());
+        await Eventually(() => events.Any(e => e.GetProperty("eventType").GetString() == "run_completed"
+            && e.GetProperty("payload").GetProperty("correlationId").GetString() == "UI-3"
+            && !e.GetProperty("payload").GetProperty("ok").GetBoolean()), "run_completed for the undeclared target");
         sseCts.Cancel();
         try { await reader; } catch (OperationCanceledException) { } catch (IOException) { }
     }
