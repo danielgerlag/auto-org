@@ -210,8 +210,8 @@ public static class LearnLoopEngine
             var actor = spec.Actors.FirstOrDefault(a => a.Name == env.Target);
             if (actor is null) continue;
             var key = actor.KeyBy is not null
-                ? (env.Payload.TryGetValue(actor.KeyBy.Name, out var kv) && kv is not null ? kv.ToString()! : env.CorrelationId)
-                : "__singleton__";
+                ? (env.Payload.TryGetValue(actor.KeyBy.Name, out var kv) ? IngressLane.CanonicalKey(kv) ?? env.CorrelationId : env.CorrelationId)
+                : OrgStepKernel.SingletonKey;
             var skey = $"{actor.Name}::{key}";
             if (!states.TryGetValue(skey, out var st)) st = ActorInstanceState.CreateInitial(actor);
 

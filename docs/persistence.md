@@ -51,6 +51,8 @@ Recovery is **at least once**, not exactly once. It reuses recorded envelope IDs
 
 Actor files and database payloads use the same versioned schema in both runtimes, including explicit set-field metadata, processed IDs, stashed envelopes, and pending batches. Unknown schema versions or effect kinds are errors, not empty state. This is an unreleased format: there are no legacy readers or automatic migrations.
 
+**Canonical actor instance keys.** Both runtimes format `keyed_by` values with one shared canonical key function (`OrgStepKernel.ResolveEntityKey` / `IngressLane.CanonicalKey` in .NET, `actor_instance_key` / `canonical_key` in Python; golden vectors in `tests/fixtures/ingress/lane-vectors.json`) across actor state stores, advisory locks, Orleans grain IDs, rendezvous routing, and ingress lanes: booleans serialize as `true`/`false` and floats use invariant .NET round-trip (`"R"`) form (`1.0` -> `1`, `1e20` -> `1E+20`). If an existing database holds pre-unification rows keyed by `True`/`False` or non-canonical float strings (for example `1.0`), update `actor_key` in `autoorg_actors`, `autoorg_outbox_claims`, and `autoorg_reminders` (or rename the corresponding `json_dir` files) to the canonical form before upgrading.
+
 ### Standalone MAF (`.NET 10`)
 
 Enable file-backed atomic actor persistence in `bindings/aorg.<env>.toml`:
@@ -162,7 +164,7 @@ Actor reminders (`schedule_reminder` / `cancel_reminder` / `on reminder`) automa
 
 `ReminderScheduler` avoids busy-polling: it calls `PeekNextDueAsync()` to sleep until the exact next due timestamp, and wakes immediately when `StartWakeupListenerAsync()` delivers a push wakeup (or after `SafetyReconcileInterval` for stores without server-side push). Multi-org `aorg-server --mode api` isolates each tenant's reminders via `NamespacedReminderStore` (`{orgId}::` prefix).
 
-In Python, `claim_due()` leases a due reminder (default 60 s) instead of consuming it; `complete(tick)` deletes a one-shot reminder or advances a repeating one only after the dispatch succeeded. A failed dispatch is logged and redelivered with the same `tick_seq` once the lease expires, so the actor still deduplicates it.
+In both .NET (`IReminderStore.ClaimDueAsync` / `CompleteAsync` for `in_memory`, `json_dir`, and `postgres`) and Python (`claim_due()` / `complete(tick)`), claiming leases a due reminder (default 60 s) by pushing `next_due_at` forward instead of consuming it; completion deletes a one-shot reminder or advances a repeating one only after dispatch succeeds, fenced on `(schedule_id, tick_seq - 1)`. A crash or failed dispatch before completion leaves the row leased until expiry and redelivers it with the same `tick_seq`, so the actor still deduplicates it.
 
 | Reminder backend | Claim concurrency | Wakeup mechanism | Optional `[actors]` config keys |
 | :--- | :--- | :--- | :--- |

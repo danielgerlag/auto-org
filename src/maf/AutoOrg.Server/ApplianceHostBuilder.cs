@@ -1132,8 +1132,7 @@ public static class ApplianceHostBuilder
             {
                 if (actor is not null)
                 {
-                    var key = actor.KeyBy is not null && payload.TryGetValue(actor.KeyBy.Name, out var kv) && kv is not null
-                        ? kv.ToString()! : "__singleton__";
+                    var key = OrgStepKernel.ResolveEntityKey(actor, payload);
 
                     var dto = new OrleansEnvelopeDto
                     {
@@ -1442,9 +1441,9 @@ internal sealed class DeclarativeOrleansEffectHost(
             case "emit":
                 if (_actors.TryGetValue(item.TargetOrTool, out var targetActor))
                 {
-                    string targetKey = "__singleton__";
-                    if (targetActor.KeyBy is not null && item.ArgsJson.TryGetValue(targetActor.KeyBy.Name, out var kj))
-                        targetKey = ServerJsonHelpers.DeserializeScalar(kj)?.ToString() ?? "__singleton__";
+                    var targetKey = targetActor.KeyBy is not null && item.ArgsJson.TryGetValue(targetActor.KeyBy.Name, out var kj)
+                        ? OrgStepKernel.ResolveEntityKeyFromValue(targetActor, ServerJsonHelpers.DeserializeScalar(kj))
+                        : OrgStepKernel.SingletonKey;
                     var nextDto = new OrleansEnvelopeDto
                     {
                         EnvelopeId = string.IsNullOrWhiteSpace(item.IdempotencyKey) ? $"em_{Guid.NewGuid():N}"[..16] : item.IdempotencyKey,
