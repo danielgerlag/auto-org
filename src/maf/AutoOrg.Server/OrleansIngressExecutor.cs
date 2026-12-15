@@ -13,7 +13,12 @@ namespace AutoOrg.Server;
 /// agent targets in this silo's engine, as the synchronous Orleans ingress does. Preflight re-runs against the bundle
 /// first, so a target the bundle no longer allows fails without a retry.
 /// </summary>
-public sealed class OrleansIngressExecutor(IGrainFactory grains, OrgFabricEngine engine, string podId) : IIngressLaneExecutor
+public sealed class OrleansIngressExecutor(
+    IGrainFactory grains,
+    OrgFabricEngine engine,
+    string podId,
+    OrleansInboxSettings? settings = null,
+    IOrleansEffectHost? effectHost = null) : IIngressLaneExecutor
 {
     public async Task<IngressExecution> ExecuteAsync(InboxEntry entry, CancellationToken ct)
     {
@@ -41,8 +46,47 @@ public sealed class OrleansIngressExecutor(IGrainFactory grains, OrgFabricEngine
                     Target = env.Target,
                     MsgType = env.MsgType,
                     PayloadJson = env.Payload.ToDictionary(k => k.Key, k => JsonSerializer.Serialize(k.Value), StringComparer.Ordinal),
-                    InboxRootEnvelopeId = env.EnvelopeId
+                    InboxRootEnvelopeId = env.RootEnvelopeId ?? env.EnvelopeId
                 };
+                var releaseAtCommit = settings?.Options.ReleaseAtHandoff ?? true;
+                if (!actor.IsStateless && releaseAtCommit)
+                {
+                    var commit = await OrleansOrgRouter.CommitAsync(grains, actor, key, dto).ConfigureAwait(false);
+                    if (commit.HasPendingWork)
+                    {
+                        var replay = commit.UnstashedToReplay;
+                        var outbox = commit.CommittedOutbox;
+                        return IngressExecution.HandedOff(
+                            MapOutcome(commit.Outcome, actor), podId,
+                            async flushCt =>
+                            {
+                                // Dispatch external outbox effects off-grain so slow flushes never block subsequent
+                                // same-key commits on a non-reentrant OrgActorGrain.
+                                var canDispatchOffGrain = effectHost is not null
+                                    && outbox.Count > 0
+                                    && outbox.All(i => i.Kind is not ("schedule_reminder" or "cancel_reminder"));
+                                if (canDispatchOffGrain)
+                                {
+                                    var ackKeys = new List<string>(outbox.Count);
+                                    foreach (var item in outbox)
+                                    {
+                                        var corr = string.IsNullOrEmpty(item.CorrelationId) ? key : item.CorrelationId;
+                                        await effectHost!.DispatchOutboxItemAsync(corr, actor.Name, key, item, flushCt).ConfigureAwait(false);
+                                        if (!string.IsNullOrEmpty(item.IdempotencyKey))
+                                            ackKeys.Add(item.IdempotencyKey);
+                                    }
+                                    await OrleansOrgRouter.AcknowledgeOutboxItemsAsync(grains, actor, key, ackKeys).ConfigureAwait(false);
+                                    if (replay.Count > 0)
+                                        await OrleansOrgRouter.FlushAndReplayAsync(grains, actor, key, replay).ConfigureAwait(false);
+                                }
+                                else
+                                {
+                                    await OrleansOrgRouter.FlushAndReplayAsync(grains, actor, key, replay).ConfigureAwait(false);
+                                }
+                            });
+                    }
+                    return IngressExecution.Completed(MapOutcome(commit.Outcome, actor), podId);
+                }
                 var outcome = await OrleansOrgRouter.DeliverAsync(grains, actor, key, dto).ConfigureAwait(false);
                 return IngressExecution.Completed(MapOutcome(outcome, actor), podId, outputsComplete: outputsComplete);
             }

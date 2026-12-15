@@ -70,7 +70,7 @@ public sealed class OrleansInboxStore(IGrainFactory grains, OrleansInboxSettings
     public Task<bool> TransitionAsync(InboxClaim claim, InboxTransition transition, CancellationToken ct = default) => Task.FromResult(false);
     public Task ReleaseAsync(InboxClaim claim, CancellationToken ct = default) => Task.CompletedTask;
     public Task<bool> CompleteAsync(string scope, string envelopeId, bool outputsComplete, TimeSpan retention, CancellationToken ct = default)
-        => Task.FromResult(false);
+        => Receipt(scope, envelopeId).CompleteAsync(outputsComplete, retention);
 
     public Task<bool> RenewHandoffAsync(string scope, string envelopeId, TimeSpan lease, CancellationToken ct = default)
         => Task.FromResult(false);

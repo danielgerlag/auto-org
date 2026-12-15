@@ -82,9 +82,16 @@ class IngressMetrics:
 
     def __init__(self) -> None:
         self._controllers: weakref.WeakSet[Any] = weakref.WeakSet()
+        self._inboxes: weakref.WeakSet[Any] = weakref.WeakSet()
         self._admitted: Any = None
         self._rejected: Any = None
         self._inflight: Any = None
+        self._queue_wait: Any = None
+        self._handoff_latency: Any = None
+        self._end_to_end: Any = None
+        self._attempts: Any = None
+        self._dead_lettered: Any = None
+        self._lease_lost: Any = None
         try:
             from opentelemetry import metrics  # type: ignore[import-not-found]
             from opentelemetry.metrics import Observation  # type: ignore[import-not-found]
@@ -94,15 +101,34 @@ class IngressMetrics:
         self._admitted = meter.create_counter("aorg.ingress.admitted", description="Public ingress requests admitted.")
         self._rejected = meter.create_counter("aorg.ingress.rejected", description="Public ingress requests rejected with 429, by reason.")
         self._inflight = meter.create_up_down_counter("aorg.ingress.inflight", description="Public ingress requests currently executing.")
+        self._queue_wait = meter.create_histogram("aorg.ingress.queue_wait", unit="s", description="Inbox: admission to first claim.")
+        self._handoff_latency = meter.create_histogram("aorg.ingress.handoff_latency", unit="s", description="Inbox: claim to durable receiver point.")
+        self._end_to_end = meter.create_histogram("aorg.ingress.end_to_end", unit="s", description="Inbox: admission to completed.")
+        self._attempts = meter.create_counter("aorg.ingress.attempts", description="Inbox: dispatch attempts (claims).")
+        self._dead_lettered = meter.create_counter("aorg.ingress.dead_lettered", description="Inbox: entries dead-lettered after max_attempts.")
+        self._lease_lost = meter.create_counter("aorg.ingress.lease_lost", description="Inbox: lane leases lost to another dispatcher.")
 
         def observe_waiters(_options: Any) -> list[Any]:
             return [Observation(c.sync_waiters, {"org.name": c.org_name}) for c in list(self._controllers)]
 
+        def observe_depth(_options: Any) -> list[Any]:
+            return [Observation(i.dispatcher.cached_stats.depth, {"org.name": i.scope}) for i in list(self._inboxes)]
+
+        def observe_oldest(_options: Any) -> list[Any]:
+            return [Observation(i.dispatcher.cached_stats.oldest_age_sec, {"org.name": i.scope}) for i in list(self._inboxes)]
+
         meter.create_observable_gauge("aorg.ingress.sync_waiters", callbacks=[observe_waiters],
                                       description="Public ingress roots waiting on a per-key lock.")
+        meter.create_observable_gauge("aorg.ingress.depth", callbacks=[observe_depth],
+                                      description="Inbox: queued and leased entries per scope.")
+        meter.create_observable_gauge("aorg.ingress.oldest_age_seconds", callbacks=[observe_oldest], unit="s",
+                                      description="Inbox: age of the oldest queued or leased entry per scope.")
 
     def register(self, controller: Any) -> None:
         self._controllers.add(controller)
+
+    def register_inbox(self, inbox: Any) -> None:
+        self._inboxes.add(inbox)
 
     def admitted(self, attrs: dict[str, str]) -> None:
         if self._admitted is not None:
@@ -115,6 +141,30 @@ class IngressMetrics:
     def inflight(self, delta: int, attrs: dict[str, str]) -> None:
         if self._inflight is not None:
             self._inflight.add(delta, attrs)
+
+    def queue_wait(self, seconds: float, attrs: dict[str, str]) -> None:
+        if self._queue_wait is not None:
+            self._queue_wait.record(max(0.0, seconds), attrs)
+
+    def handoff_latency(self, seconds: float, attrs: dict[str, str]) -> None:
+        if self._handoff_latency is not None:
+            self._handoff_latency.record(max(0.0, seconds), attrs)
+
+    def end_to_end(self, seconds: float, attrs: dict[str, str]) -> None:
+        if self._end_to_end is not None:
+            self._end_to_end.record(max(0.0, seconds), attrs)
+
+    def attempt(self, attrs: dict[str, str]) -> None:
+        if self._attempts is not None:
+            self._attempts.add(1, attrs)
+
+    def dead_lettered(self, attrs: dict[str, str]) -> None:
+        if self._dead_lettered is not None:
+            self._dead_lettered.add(1, attrs)
+
+    def lease_lost(self, attrs: dict[str, str]) -> None:
+        if self._lease_lost is not None:
+            self._lease_lost.add(1, attrs)
 
 
 _ingress_metrics: IngressMetrics | None = None

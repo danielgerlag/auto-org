@@ -18,7 +18,8 @@ public sealed record VerificationCoverage(
     int DecisionRowsTotal,
     int DecisionRowsHit,
     IReadOnlyList<string> Findings,
-    IReadOnlyList<string> VacuousInvariants);
+    IReadOnlyList<string> VacuousInvariants,
+    IReadOnlyDictionary<string, int>? ActorKeyCounts = null);
 
 public sealed record VerificationReport(
     string VerifyName,
@@ -36,7 +37,8 @@ public sealed record VerificationReport(
     IReadOnlyList<string>? Warnings = null,
     IReadOnlyDictionary<string, string>? DerivedDomains = null,
     int? LoopStartIndex = null,
-    IReadOnlyList<string>? Reductions = null);
+    IReadOnlyList<string>? Reductions = null,
+    IReadOnlyDictionary<string, double>? CounterexampleTunables = null);
 // LoopStartIndex: for a `TemporalLiveness` lasso, the index into CounterexampleTrace of the first step of the loop; the
 // trace's last step returns to the state reached just before that step. Null for terminal (deadlock) witnesses.
 // Reductions: state-space reductions applied in this run (each still exhaustive for the reported verdict).

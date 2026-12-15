@@ -465,11 +465,12 @@ class DocumentInboxStore(InboxStore):
     def _entries(self, scope: str, filters: tuple = ()) -> list[InboxDocument]:
         return self._per_shard(scope, "e:", "e;", filters)
 
-    def _scope_depth_of(self, scope: str) -> int:
-        with self._depth_lock:
-            cached = self._scope_depth.get(scope)
-            if cached is not None and self._clock() - cached[1] < 1.0:
-                return cached[0]
+    def _scope_depth_of(self, scope: str, exact: bool = False) -> int:
+        if not exact:
+            with self._depth_lock:
+                cached = self._scope_depth.get(scope)
+                if cached is not None and self._clock() - cached[1] < 1.0:
+                    return cached[0]
         count = sum(lane.depth for lane in self._all_lanes(scope))
         with self._depth_lock:
             self._scope_depth[scope] = (count, self._clock())
@@ -514,6 +515,10 @@ class DocumentInboxStore(InboxStore):
     # ---- contract ----
 
     def try_admit(self, entry: InboxEntry, limits: InboxLimits) -> InboxAdmitResult:
+        if limits.exact_depth:
+            raise NotImplementedError(
+                "[ingress].exact_depth = true is not supported on partitioned document inbox stores (azure_table, cosmos); "
+                "use postgres, sqlite, json_dir, or in_memory for atomic exact scope quotas.")
         scope = entry.scope
         env_pk = self.envelope_pk(scope, entry.envelope_id)
         pk = self.lane_pk(scope, entry.lane_key)
@@ -537,7 +542,7 @@ class DocumentInboxStore(InboxStore):
 
             lane = self._read_lane(scope, entry.lane_key)
             lane_depth = lane.depth if lane is not None else 0
-            scope_depth = self._scope_depth_of(scope)
+            scope_depth = self._scope_depth_of(scope, exact=limits.exact_depth)
             if lane_depth >= limits.max_lane_depth or scope_depth >= limits.max_depth:
                 if index is not None and index.str("owner") == owner:
                     self._drop_owned_indexes(entry, index, owner)

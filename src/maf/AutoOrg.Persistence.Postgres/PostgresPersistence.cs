@@ -1810,11 +1810,19 @@ public sealed class PostgresInboxStore : IInboxStore, IDisposable
     private static Task NotifyAsync(NpgsqlConnection conn, NpgsqlTransaction tx, string scope, CancellationToken ct)
         => PostgresLeaseStore.NotifyAsync(conn, tx, NotifyChannel, scope, ct);
 
-    private async Task<long> ScopeDepthAsync(NpgsqlConnection conn, NpgsqlTransaction tx, string scope, CancellationToken ct)
+    private async Task<long> ScopeDepthAsync(NpgsqlConnection conn, NpgsqlTransaction tx, string scope, CancellationToken ct, bool exact = false)
     {
-        lock (_scopeDepth)
-            if (_scopeDepth.TryGetValue(scope, out var cached) && DateTimeOffset.UtcNow - cached.At < TimeSpan.FromSeconds(1))
-                return cached.Count;
+        if (exact)
+        {
+            await using var lockCmd = Cmd("SELECT pg_advisory_xact_lock(hashtext('autoorg:inbox_quota:' || @s))", conn, tx, ("s", scope));
+            await lockCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        }
+        else
+        {
+            lock (_scopeDepth)
+                if (_scopeDepth.TryGetValue(scope, out var cached) && DateTimeOffset.UtcNow - cached.At < TimeSpan.FromSeconds(1))
+                    return cached.Count;
+        }
         await using var cmd = Cmd("SELECT COUNT(*) FROM autoorg_inbox_entries WHERE scope=@s AND status = ANY(@open)", conn, tx, ("s", scope), ("open", OpenStatuses));
         var count = (long)(await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false))!;
         lock (_scopeDepth) _scopeDepth[scope] = (count, DateTimeOffset.UtcNow);
@@ -1836,7 +1844,7 @@ public sealed class PostgresInboxStore : IInboxStore, IDisposable
             await using var tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
             var lane = await EnsureLaneAsync(conn, tx, entry.Scope, entry.LaneKey, ct).ConfigureAwait(false);
             var laneDepth = lane.Tail >= lane.Head ? lane.Tail - lane.Head + 1 : 0;
-            var scopeDepth = await ScopeDepthAsync(conn, tx, entry.Scope, ct).ConfigureAwait(false);
+            var scopeDepth = await ScopeDepthAsync(conn, tx, entry.Scope, ct, limits.ExactDepth).ConfigureAwait(false);
 
             var existing = await LoadEntryAsync(conn, tx, entry.Scope, entry.EnvelopeId, forUpdate: false, ct).ConfigureAwait(false);
             if (existing is not null)
