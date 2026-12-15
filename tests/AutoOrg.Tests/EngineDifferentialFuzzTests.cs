@@ -120,12 +120,14 @@ public sealed class EngineDifferentialFuzzTests
     private sealed class NarrowIntDomains(OrgSpec spec, VerifyDecl verify) : ITlaValueDomains
     {
         private readonly ValueDomains _d = ValueDomains.For(spec, verify);
-        public IReadOnlyList<object> MessageFieldDomain(MsgDecl msg, FieldDecl f) =>
-            f.TypeName == "Int" ? _d.MessageFieldDomain(msg, f).Where(v => Convert.ToInt64(v) is >= -1 and <= 1).ToList() : _d.MessageFieldDomain(msg, f);
+        public IReadOnlyList<object> MessageFieldDomain(MsgDecl msg, FieldDecl f, string? targetActor = null) =>
+            f.TypeName == "Int" ? _d.MessageFieldDomain(msg, f, targetActor).Where(v => Convert.ToInt64(v) is >= -1 and <= 1).ToList() : _d.MessageFieldDomain(msg, f, targetActor);
         public IReadOnlyList<object> ExternReturnDomain(ExternFnDecl? ext, string fnName) => _d.ExternReturnDomain(ext, fnName);
         public IReadOnlyList<object> ToolReturnDomain(string toolName, string opName, string returnType) => _d.ToolReturnDomain(toolName, opName, returnType);
         public IReadOnlyList<double> JudgeProbabilitySamples(string judgeName, string path, string legacyMemberName) =>
             _d.JudgeProbabilitySamples(judgeName, path, legacyMemberName);
+        public IReadOnlyList<double> TunableDomain(string decisionName, int index, TunableExpr tunable) =>
+            _d.TunableDomain(decisionName, index, tunable);
     }
 
     [Fact]

@@ -66,21 +66,70 @@ public static partial class OrgModelChecker
         return result;
     }
 
-    internal static List<IReadOnlyDictionary<string, double>> EnumerateTunableAssignments(OrgSpec spec)
+    private sealed class MissingTunableException(string key) : Exception
     {
-        var active = CollectActiveDecisionTunables(spec);
-        if (active.Count == 0) return [WorldState.EmptyTunables];
-        var maps = new List<Dictionary<string, double>> { new(StringComparer.Ordinal) };
-        foreach (var (_, _, key, t) in active)
+        public string Key { get; } = key;
+    }
+
+    /// <summary>
+    /// Wraps a state's bound tunables so <see cref="ExprEvaluator.EvaluateDecision"/> stops at the first unbound tunable
+    /// it actually reads; the caller then branches over that tunable's region-complete domain.
+    /// </summary>
+    private sealed class ProbingTunableMap(IReadOnlyDictionary<string, double> inner) : IReadOnlyDictionary<string, double>
+    {
+        public double this[string key] => TryGetValue(key, out var v) ? v : throw new KeyNotFoundException(key);
+        public IEnumerable<string> Keys => inner.Keys;
+        public IEnumerable<double> Values => inner.Values;
+        public int Count => inner.Count;
+        public bool ContainsKey(string key) => inner.ContainsKey(key);
+        public IEnumerator<KeyValuePair<string, double>> GetEnumerator() => inner.GetEnumerator();
+        System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => inner.GetEnumerator();
+
+        public bool TryGetValue(string key, out double value)
         {
-            var candidates = new[] { t.MinVal, t.DefaultVal, t.MaxVal }.Distinct().ToList();
-            var next = new List<Dictionary<string, double>>(maps.Count * candidates.Count);
-            foreach (var m in maps)
-                foreach (var c in candidates)
-                    next.Add(new Dictionary<string, double>(m, StringComparer.Ordinal) { [key] = c });
-            maps = next;
+            if (inner.TryGetValue(key, out value)) return true;
+            throw new MissingTunableException(key);
         }
-        return maps.Cast<IReadOnlyDictionary<string, double>>().ToList();
+    }
+
+    private static (List<(object? Value, IReadOnlyDictionary<string, double>? DecisionTunables, IReadOnlyDictionary<string, double> StateTunables)> Outputs, bool BudgetExceeded)
+        EvaluateDecisionLazily(
+            CheckerContext ctx,
+            DecisionDecl dec,
+            IReadOnlyDictionary<string, object?> args,
+            IReadOnlyDictionary<string, double> stateTunables,
+            int maxCandidates)
+    {
+        var outputs = new List<(object?, IReadOnlyDictionary<string, double>?, IReadOnlyDictionary<string, double>)>();
+        var stack = new Stack<IReadOnlyDictionary<string, double>>();
+        stack.Push(stateTunables);
+
+        while (stack.Count > 0)
+        {
+            var cur = stack.Pop();
+            object? res;
+            try
+            {
+                res = ExprEvaluator.EvaluateDecision(dec, args, tunableOverrides: new ProbingTunableMap(cur), allDecisions: ctx.Decisions);
+            }
+            catch (MissingTunableException missing)
+            {
+                if (!ctx.TunableByKey.TryGetValue(missing.Key, out var info))
+                    throw;
+                var vals = ctx.Domains.TunableDomain(info.DecisionName, info.Index, info.Expr);
+                for (int i = vals.Count - 1; i >= 0; i--)
+                {
+                    var next = new Dictionary<string, double>(cur, StringComparer.Ordinal) { [missing.Key] = vals[i] };
+                    stack.Push(next);
+                }
+                continue;
+            }
+            ctx.Cov?.DecisionEvaluated(dec, args, cur);
+            outputs.Add((res, ExtractDecisionTunables(dec, cur, ctx.Decisions), cur));
+            if (outputs.Count > maxCandidates)
+                return (outputs, true);
+        }
+        return (outputs, false);
     }
 
     private static IReadOnlyDictionary<string, double>? ExtractDecisionTunables(
@@ -289,9 +338,9 @@ public static partial class OrgModelChecker
         catch (Exception ex) when (ex is InvalidOperationException or OverflowException) { return false; }
     }
 
-    private static WorldState BuildInitialState(OrgSpec spec, VerifyDecl verify, Dictionary<string, MsgDecl> msgs, IReadOnlyDictionary<string, double>? tunables = null)
+    private static WorldState BuildInitialState(OrgSpec spec, VerifyDecl verify, Dictionary<string, MsgDecl> msgs)
     {
-        var ws = new WorldState { Tunables = tunables ?? WorldState.EmptyTunables };
+        var ws = new WorldState();
         foreach (var actor in spec.Actors)
         {
             ws.ActorStates[actor.Name] = new Dictionary<string, Instance>(StringComparer.Ordinal);
@@ -307,9 +356,6 @@ public static partial class OrgModelChecker
         }
         return ws;
     }
-
-    private static List<WorldState> BuildInitialStates(OrgSpec spec, VerifyDecl verify, Dictionary<string, MsgDecl> msgs) =>
-        EnumerateTunableAssignments(spec).Select(t => BuildInitialState(spec, verify, msgs, t)).ToList();
 
     internal static IReadOnlyList<string> ResolveBoundedActorKeys(ActorDecl actor, VerifyDecl verify, Dictionary<string, MsgDecl> msgs)
     {
@@ -353,7 +399,8 @@ public static partial class OrgModelChecker
     private static List<Dictionary<string, object?>> EnumerateMessagePayloads(
         MsgDecl msg,
         ValueDomains domains,
-        Dictionary<string, object?>? pinKeyFrom = null)
+        Dictionary<string, object?>? pinKeyFrom = null,
+        string? targetActor = null)
     {
         var list = new List<Dictionary<string, object?>> { new(StringComparer.Ordinal) };
         foreach (var f in msg.Fields)
@@ -362,7 +409,7 @@ public static partial class OrgModelChecker
             if (pinKeyFrom is not null && f.TypeName == "Id" && pinKeyFrom.TryGetValue(f.Name, out var pinned) && pinned is not null && pinned is not "")
                 domain = [pinned];
             else
-                domain = domains.MessageFieldDomain(msg, f);
+                domain = domains.MessageFieldDomain(msg, f, targetActor);
 
             var next = new List<Dictionary<string, object?>>();
             foreach (var partial in list)

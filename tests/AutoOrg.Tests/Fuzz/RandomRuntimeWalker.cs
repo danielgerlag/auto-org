@@ -173,7 +173,7 @@ public static class RandomRuntimeWalker
             var ext = m.Verify.ExternalEmits[ei];
             if (!m.Msgs.TryGetValue(ext.MsgType, out var msg)) return;
             var keyField = m.Actors.TryGetValue(ext.TargetActor, out var target) ? target.KeyBy?.Name : null;
-            var payload = msg.Fields.ToDictionary(f => f.Name, f => PayloadValue(msg, f, f.Name == keyField), StringComparer.Ordinal);
+            var payload = msg.Fields.ToDictionary(f => f.Name, f => PayloadValue(msg, f, f.Name == keyField, ext.TargetActor), StringComparer.Ordinal);
             var key = target is not null
                 ? OrgStepKernel.ResolveEntityKey(target, payload)
                 : string.Join(",", msg.Fields.Where(f => f.TypeName == "Id").Select(f => payload[f.Name]?.ToString() ?? ""));
@@ -200,13 +200,13 @@ public static class RandomRuntimeWalker
 
         private double ToolCost(string tool) => m.Spec.Tools.FirstOrDefault(t => t.Name == tool)?.CostUsd ?? 0.0;
 
-        private object? PayloadValue(MsgDecl msg, FieldDecl f, bool isKey)
+        private object? PayloadValue(MsgDecl msg, FieldDecl f, bool isKey, string? targetActor = null)
         {
             // Like `Id` universes, the instances a world input can address are part of the verified scope: each new key
             // gets its own world-input budget. A non-`Id` key ranges over the checker's key universe, its field domain.
             if (isKey && f.TypeName != "Id")
             {
-                var keys = ValueDomains.For(m.Spec, m.Verify).MessageFieldDomain(msg, f);
+                var keys = ValueDomains.For(m.Spec, m.Verify).MessageFieldDomain(msg, f, targetActor);
                 return keys[rng.Next(keys.Count)];
             }
             if (m.BoundsOnly && f.TypeName != "Id")
@@ -419,7 +419,11 @@ public static class RandomRuntimeWalker
                         if (!_tunables.TryGetValue(k, out var tv))
                         {
                             var t = tunables[i];
-                            _tunables[k] = tv = new[] { t.MinVal, t.DefaultVal, t.MaxVal }[rng.Next(3)];
+                            var dom = ValueDomains.For(m.Spec, m.Verify).TunableDomain(de.Decision.Name, i, t);
+                            tv = rng.NextDouble() < 0.7
+                                ? dom[rng.Next(dom.Count)]
+                                : t.MinVal + rng.NextDouble() * (t.MaxVal - t.MinVal);
+                            _tunables[k] = tv;
                         }
                         overrides[k] = tv;
                     }

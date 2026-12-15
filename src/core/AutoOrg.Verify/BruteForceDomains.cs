@@ -6,10 +6,11 @@ namespace AutoOrg.Verify;
 /// <summary>The finite value sets the TLA+ emitter enumerates for nondeterministic inputs.</summary>
 public interface ITlaValueDomains
 {
-    IReadOnlyList<object> MessageFieldDomain(MsgDecl msg, FieldDecl f);
+    IReadOnlyList<object> MessageFieldDomain(MsgDecl msg, FieldDecl f, string? targetActor = null);
     IReadOnlyList<object> ExternReturnDomain(ExternFnDecl? ext, string fnName);
     IReadOnlyList<object> ToolReturnDomain(string toolName, string opName, string returnType);
     IReadOnlyList<double> JudgeProbabilitySamples(string judgeName, string path, string legacyMemberName);
+    IReadOnlyList<double> TunableDomain(string decisionName, int index, TunableExpr tunable);
 }
 
 /// <summary>
@@ -96,12 +97,14 @@ public sealed class BruteForceDomains : ITlaValueDomains
         static long Times(long a, long b) => b > 0 && a > long.MaxValue / b ? long.MaxValue : a * b;
         var msgs = _spec.Messages.ToDictionary(m => m.Name, StringComparer.Ordinal);
         long largest = 1;
-        long Product(MsgDecl m) => m.Fields.Aggregate(1L, (acc, f) => Times(acc, Math.Max(1, MessageFieldDomain(m, f).Count)));
+        long Product(MsgDecl m, string? targetActor) => m.Fields.Aggregate(1L, (acc, f) => Times(acc, Math.Max(1, MessageFieldDomain(m, f, targetActor).Count)));
         foreach (var w in _verify.ExternalEmits)
-            if (msgs.TryGetValue(w.MsgType, out var m)) largest = Math.Max(largest, Product(m));
+            if (msgs.TryGetValue(w.MsgType, out var m)) largest = Math.Max(largest, Product(m, w.TargetActor));
         foreach (var ag in _spec.Agents)
             foreach (var route in ag.Emits)
-                if (msgs.TryGetValue(route.MsgType, out var m)) largest = Math.Max(largest, Product(m));
+                if (msgs.TryGetValue(route.MsgType, out var m))
+                    foreach (var tgt in route.Targets)
+                        largest = Math.Max(largest, Product(m, tgt));
         foreach (var j in _spec.Judges)
         {
             long cells = 2;
@@ -120,16 +123,38 @@ public sealed class BruteForceDomains : ITlaValueDomains
         return largest;
     }
 
-    public IReadOnlyList<object> MessageFieldDomain(MsgDecl msg, FieldDecl f)
+    public IReadOnlyList<object> MessageFieldDomain(MsgDecl msg, FieldDecl f, string? targetActor = null)
     {
         var user = UserBound(f.Name).Concat(UserBound(f.TypeName)).ToList();
         if (f.TypeName == "Id")
             return UserBound(f.Name) is { Count: > 0 } byName ? byName : UserBound("Id") is { Count: > 0 } ids ? ids : ["K1"];
-        if (_keyFields.Contains(f.Name))
-            return ValueDomains.For(_spec, _verify).MessageFieldDomain(msg, f);
+        bool isTargetKey = targetActor is not null
+            ? _spec.Actors.Any(a => a.Name == targetActor && a.KeyBy is { } k && k.TypeName != "Id" && k.Name == f.Name && k.TypeName == f.TypeName)
+            : _keyFields.Contains(f.Name);
+        if (isTargetKey)
+            return ValueDomains.For(_spec, _verify).MessageFieldDomain(msg, f, targetActor);
         if (_boundsOnly && user.Count > 0) return Representable(user, f.TypeName);
         var wide = Values(f.TypeName) ?? [$"{f.Name}_val"];
         return Merge(wide, Representable(user, f.TypeName));
+    }
+
+    public IReadOnlyList<double> TunableDomain(string decisionName, int index, TunableExpr tunable)
+    {
+        var pts = new SortedSet<double> { tunable.MinVal, tunable.MaxVal };
+        if (tunable.DefaultVal >= tunable.MinVal && tunable.DefaultVal <= tunable.MaxVal)
+            pts.Add(tunable.DefaultVal);
+        foreach (var c in _numLits)
+            if (c > tunable.MinVal && c < tunable.MaxVal) pts.Add(c);
+        var p = pts.ToList();
+        var reps = new SortedSet<double>(pts);
+        for (int i = 0; i + 1 < p.Count; i++)
+        {
+            var mid = p[i] + (p[i + 1] - p[i]) / 2.0;
+            if (mid > p[i] && mid < p[i + 1]) reps.Add(mid);
+        }
+        if (tunable.DefaultVal < tunable.MinVal || tunable.DefaultVal > tunable.MaxVal)
+            reps.Add(tunable.DefaultVal);
+        return reps.ToList();
     }
 
     public IReadOnlyList<object> ExternReturnDomain(ExternFnDecl? ext, string fnName)

@@ -75,8 +75,9 @@ public static partial class OrgModelChecker
         // ActorName -> Key -> Field -> Value
         public Dictionary<string, Dictionary<string, Instance>> ActorStates { get; init; } = new(StringComparer.Ordinal);
         public List<MsgEnvelope> Mailbox { get; init; } = [];
-        /// <summary>Fixed tunable assignment for this exploration (constant across all transitions from an initial state).</summary>
-        public IReadOnlyDictionary<string, double> Tunables { get; init; } = EmptyTunables;
+        private IReadOnlyDictionary<string, double> _tunables = EmptyTunables;
+        /// <summary>Fixed tunable assignment chosen so far on this exploration path (lazily populated on first read).</summary>
+        public IReadOnlyDictionary<string, double> Tunables { get => _tunables; set { _tunables = value; _tailRendered = null; } }
         // Immutable, so clones share them until a transition changes one.
         // Setting any of them drops the cached rendering of this part of the state.
         private ImmutableList<PendingApproval> _approvals = [];

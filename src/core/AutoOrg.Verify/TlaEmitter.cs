@@ -233,11 +233,13 @@ public static class TlaEmitter
     /// <summary>The derived domains the BFS checker explores (<see cref="ValueDomains"/>).</summary>
     private sealed class DerivedDomains(ValueDomains d) : ITlaValueDomains
     {
-        public IReadOnlyList<object> MessageFieldDomain(MsgDecl msg, FieldDecl f) => d.MessageFieldDomain(msg, f);
+        public IReadOnlyList<object> MessageFieldDomain(MsgDecl msg, FieldDecl f, string? targetActor = null) => d.MessageFieldDomain(msg, f, targetActor);
         public IReadOnlyList<object> ExternReturnDomain(ExternFnDecl? ext, string fnName) => d.ExternReturnDomain(ext, fnName);
         public IReadOnlyList<object> ToolReturnDomain(string toolName, string opName, string returnType) => d.ToolReturnDomain(toolName, opName, returnType);
         public IReadOnlyList<double> JudgeProbabilitySamples(string judgeName, string path, string legacyMemberName) =>
             d.JudgeProbabilitySamples(judgeName, path, legacyMemberName);
+        public IReadOnlyList<double> TunableDomain(string decisionName, int index, TunableExpr tunable) =>
+            d.TunableDomain(decisionName, index, tunable);
     }
 
     /// <param name="domains">
@@ -321,9 +323,7 @@ public static class TlaEmitter
         {
             var tFields = activeTunables.Select((at, idx) =>
             {
-                var vals = new[] { at.Expr.MinVal, at.Expr.DefaultVal, at.Expr.MaxVal }
-                    .Select(v => ScaleExact(v, FloatScale, "tunable value"))
-                    .Distinct();
+                var vals = ScaleDomain(domains.TunableDomain(at.DecisionName, at.Index, at.Expr), FloatScale, $"tunable {at.Key}", spec, verify).Distinct();
                 return $"_t_{idx}: {{{string.Join(", ", vals)}}}";
             });
             sb.AppendLine($"TunableSpace == [{string.Join(", ", tFields)}]");
@@ -415,7 +415,7 @@ public static class TlaEmitter
             var mdecl = msgByName[we.MsgType];
             var targetActor = actorByName.GetValueOrDefault(we.TargetActor);
 
-            var payloads = EnumerateTlaPayloads(mdecl, verify, spec, domains);
+            var payloads = EnumerateTlaPayloads(mdecl, verify, spec, domains, we.TargetActor);
             var steps = new List<(int Wid, string KeyExpr, string Group, Dictionary<string, string> Payload)>();
             // Fairness class world(i): every input step generated for this `world_emit` declaration.
             var worldClass = new List<string>();
@@ -702,7 +702,7 @@ public static class TlaEmitter
                         var fieldExprs = new List<(string Name, string Expr)>();
                         foreach (var f in mdecl.Fields)
                         {
-                            var dom = DomainForField(mdecl, f, verify, spec, domains);
+                            var dom = DomainForField(mdecl, f, verify, spec, domains, tgt);
                             var sid = SafeId(f.Name);
                             var qv = $"_ao_v_{sid}";
                             if (f.TypeName == "Id" && pinKeys)
@@ -1939,12 +1939,13 @@ public static class TlaEmitter
         MsgDecl mdecl,
         VerifyDecl verify,
         OrgSpec spec,
-        ITlaValueDomains domains)
+        ITlaValueDomains domains,
+        string? targetActor = null)
     {
         var list = new List<Dictionary<string, string>> { new(StringComparer.Ordinal) };
         foreach (var f in mdecl.Fields)
         {
-            var dom = DomainForField(mdecl, f, verify, spec, domains);
+            var dom = DomainForField(mdecl, f, verify, spec, domains, targetActor);
             var next = new List<Dictionary<string, string>>();
             foreach (var partial in list)
             {
@@ -1963,8 +1964,8 @@ public static class TlaEmitter
     /// Payload field domain: by default the BFS checker's (derived values, with bounds on Bool/enum/Hash fields merged
     /// into the type's values; Id fields range over the verified key universe).
     /// </summary>
-    private static List<string> DomainForField(MsgDecl msg, FieldDecl f, VerifyDecl verify, OrgSpec spec, ITlaValueDomains domains) =>
-        FormatDomain(domains.MessageFieldDomain(msg, f), f.TypeName, $"domain of {msg.Name}.{f.Name}", spec, verify);
+    private static List<string> DomainForField(MsgDecl msg, FieldDecl f, VerifyDecl verify, OrgSpec spec, ITlaValueDomains domains, string? targetActor = null) =>
+        FormatDomain(domains.MessageFieldDomain(msg, f, targetActor), f.TypeName, $"domain of {msg.Name}.{f.Name}", spec, verify);
 
     private static List<string> DomainForToolReturn(string toolName, string opName, string returnType, EmitEnv env) =>
         FormatDomain(env.Domains.ToolReturnDomain(toolName, opName, returnType), returnType, $"domain of {toolName}.{opName}", env.Spec, env.Verify);
