@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 using AutoOrg.Core;
 using AutoOrg.Persistence.Postgres;
@@ -36,7 +37,20 @@ public sealed record OrgDeploymentRecord(
     string RawAorgSource,
     string? BindingsToml,
     DateTimeOffset UpdatedAt,
-    string UpgradePolicyName = "MigrateInPlace");
+    string UpgradePolicyName = "MigrateInPlace",
+    string? Incarnation = null)
+{
+    /// <summary>
+    /// The deployment incarnation's durable scope (its inbox): assigned by the registry at first deploy, kept across
+    /// upgrades, pause, and resume, and new after a delete and redeploy. A record from before incarnations existed has
+    /// none and keeps the bare org id.
+    /// </summary>
+    [JsonIgnore]
+    public string InboxScope => string.IsNullOrEmpty(Incarnation) ? OrgId : Incarnation;
+
+    /// <summary>A fresh incarnation for a first deploy (or a redeploy after delete).</summary>
+    public static string NewIncarnation(string orgId) => $"{orgId}#{Guid.NewGuid():N}";
+}
 
 public sealed record OrgDeploymentHistoryEntry(
     long Generation,
@@ -93,8 +107,12 @@ public sealed class InMemoryOrgRegistryStore : IOrgRegistryStore
         List<Func<string, long, Task>> listeners;
         lock (_lock)
         {
-            long nextGen = _orgs.TryGetValue(record.OrgId, out var existing) ? existing.Generation + 1 : 1;
-            saved = record with { Generation = nextGen, UpdatedAt = DateTimeOffset.UtcNow };
+            var found = _orgs.TryGetValue(record.OrgId, out var existing);
+            saved = record with
+            {
+                Generation = found ? existing!.Generation + 1 : 1, UpdatedAt = DateTimeOffset.UtcNow,
+                Incarnation = found ? existing!.Incarnation : OrgDeploymentRecord.NewIncarnation(record.OrgId)
+            };
             _orgs[record.OrgId] = saved;
             if (!_history.TryGetValue(record.OrgId, out var hist))
                 hist = _history[record.OrgId] = [];
@@ -208,8 +226,11 @@ public sealed class JsonDirOrgRegistryStore : IOrgRegistryStore
             PersistedEnvelope? existing = File.Exists(path)
                 ? JsonSerializer.Deserialize<PersistedEnvelope>(await File.ReadAllTextAsync(path, ct).ConfigureAwait(false))
                 : null;
-            long nextGen = existing is not null ? existing.Current.Generation + 1 : 1;
-            var saved = record with { Generation = nextGen, UpdatedAt = DateTimeOffset.UtcNow };
+            var saved = record with
+            {
+                Generation = existing is not null ? existing.Current.Generation + 1 : 1, UpdatedAt = DateTimeOffset.UtcNow,
+                Incarnation = existing is not null ? existing.Current.Incarnation : OrgDeploymentRecord.NewIncarnation(record.OrgId)
+            };
             var hist = existing?.History ?? [];
             hist.Add(new OrgDeploymentHistoryEntry(saved.Generation, saved.OrgVersion, saved.ContractSha256, saved.LawSha256, action, saved.UpdatedAt));
             var tmp = $"{path}.{Guid.NewGuid():N}.tmp";
@@ -273,6 +294,7 @@ public sealed class PostgresOrgRegistryStore : IOrgRegistryStore
                 updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
             );
             ALTER TABLE autoorg_orgs ADD COLUMN IF NOT EXISTS upgrade_policy TEXT NOT NULL DEFAULT 'MigrateInPlace';
+            ALTER TABLE autoorg_orgs ADD COLUMN IF NOT EXISTS incarnation TEXT NULL;
             CREATE TABLE IF NOT EXISTS autoorg_org_history (
                 id BIGSERIAL PRIMARY KEY,
                 org_id TEXT NOT NULL,
@@ -293,7 +315,7 @@ public sealed class PostgresOrgRegistryStore : IOrgRegistryStore
         await using var conn = _db.CreateConnection();
         await conn.OpenAsync(ct).ConfigureAwait(false);
         await using var cmd = new NpgsqlCommand(
-            "SELECT org_id, generation, status, org_name, org_version, contract_sha256, law_sha256, bundle_json, raw_aorg_source, bindings_toml, updated_at, upgrade_policy FROM autoorg_orgs ORDER BY org_id",
+            "SELECT org_id, generation, status, org_name, org_version, contract_sha256, law_sha256, bundle_json, raw_aorg_source, bindings_toml, updated_at, upgrade_policy, incarnation FROM autoorg_orgs ORDER BY org_id",
             conn);
         await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
         while (await r.ReadAsync(ct).ConfigureAwait(false))
@@ -306,7 +328,7 @@ public sealed class PostgresOrgRegistryStore : IOrgRegistryStore
         await using var conn = _db.CreateConnection();
         await conn.OpenAsync(ct).ConfigureAwait(false);
         await using var cmd = new NpgsqlCommand(
-            "SELECT org_id, generation, status, org_name, org_version, contract_sha256, law_sha256, bundle_json, raw_aorg_source, bindings_toml, updated_at, upgrade_policy FROM autoorg_orgs WHERE org_id = @id",
+            "SELECT org_id, generation, status, org_name, org_version, contract_sha256, law_sha256, bundle_json, raw_aorg_source, bindings_toml, updated_at, upgrade_policy, incarnation FROM autoorg_orgs WHERE org_id = @id",
             conn);
         cmd.Parameters.AddWithValue("id", orgId);
         await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
@@ -336,9 +358,11 @@ public sealed class PostgresOrgRegistryStore : IOrgRegistryStore
         await using var tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
 
         long nextGen;
+        string? incarnation;
+        // The incarnation is set only by the insert: an update (upgrade, pause, resume) keeps the existing one.
         await using (var cmd = new NpgsqlCommand("""
-            INSERT INTO autoorg_orgs (org_id, generation, status, org_name, org_version, contract_sha256, law_sha256, bundle_json, raw_aorg_source, bindings_toml, upgrade_policy, updated_at)
-            VALUES (@id, 1, @st, @name, @ver, @csha, @lsha, @bjson, @raw, @btoml, @upol, NOW())
+            INSERT INTO autoorg_orgs (org_id, generation, status, org_name, org_version, contract_sha256, law_sha256, bundle_json, raw_aorg_source, bindings_toml, upgrade_policy, incarnation, updated_at)
+            VALUES (@id, 1, @st, @name, @ver, @csha, @lsha, @bjson, @raw, @btoml, @upol, @inc, NOW())
             ON CONFLICT (org_id) DO UPDATE SET
                 generation = autoorg_orgs.generation + 1,
                 status = EXCLUDED.status,
@@ -351,7 +375,7 @@ public sealed class PostgresOrgRegistryStore : IOrgRegistryStore
                 bindings_toml = EXCLUDED.bindings_toml,
                 upgrade_policy = EXCLUDED.upgrade_policy,
                 updated_at = NOW()
-            RETURNING generation
+            RETURNING generation, incarnation
             """, conn, tx))
         {
             cmd.Parameters.AddWithValue("id", record.OrgId);
@@ -364,7 +388,11 @@ public sealed class PostgresOrgRegistryStore : IOrgRegistryStore
             cmd.Parameters.AddWithValue("raw", record.RawAorgSource);
             cmd.Parameters.AddWithValue("btoml", (object?)record.BindingsToml ?? DBNull.Value);
             cmd.Parameters.AddWithValue("upol", string.IsNullOrWhiteSpace(record.UpgradePolicyName) ? "MigrateInPlace" : record.UpgradePolicyName);
-            nextGen = Convert.ToInt64(await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false));
+            cmd.Parameters.AddWithValue("inc", OrgDeploymentRecord.NewIncarnation(record.OrgId));
+            await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+            await r.ReadAsync(ct).ConfigureAwait(false);
+            nextGen = r.GetInt64(0);
+            incarnation = r.IsDBNull(1) ? null : r.GetString(1);
         }
 
         await using (var hCmd = new NpgsqlCommand("""
@@ -389,7 +417,7 @@ public sealed class PostgresOrgRegistryStore : IOrgRegistryStore
         }
 
         await tx.CommitAsync(ct).ConfigureAwait(false);
-        return record with { Generation = nextGen, UpdatedAt = DateTimeOffset.UtcNow };
+        return record with { Generation = nextGen, UpdatedAt = DateTimeOffset.UtcNow, Incarnation = incarnation };
     }
 
     public async Task<bool> DeleteAsync(string orgId, CancellationToken ct = default)
@@ -488,7 +516,8 @@ public sealed class PostgresOrgRegistryStore : IOrgRegistryStore
         RawAorgSource: r.GetString(8),
         BindingsToml: r.IsDBNull(9) ? null : r.GetString(9),
         UpdatedAt: r.GetFieldValue<DateTimeOffset>(10),
-        UpgradePolicyName: r.IsDBNull(11) ? "MigrateInPlace" : r.GetString(11));
+        UpgradePolicyName: r.IsDBNull(11) ? "MigrateInPlace" : r.GetString(11),
+        Incarnation: r.IsDBNull(12) ? null : r.GetString(12));
 
     public void Dispose()
     {
@@ -594,52 +623,70 @@ public sealed class NamespacedReminderStore(string orgId, IReminderStore inner) 
 }
 
 /// <summary>
-/// Pins every inbox operation of one mounted org to the scope <c>orgId</c>, whatever scope the caller passes, so a
-/// mounted org can never admit into, claim from, read, or purge another org's inbox on the shared host-level store.
+/// Pins every inbox operation of one mounted org to its deployment incarnation's storage scope (<see
+/// cref="OrgDeploymentRecord.InboxScope"/>; the bare <c>orgId</c> when none is given), whatever scope the caller passes,
+/// so a mounted org can never admit into, claim from, read, or purge another org's inbox, or another incarnation of its
+/// own, on the shared host-level store. Entries and claims it returns carry <c>orgId</c> as their scope.
 /// </summary>
-public sealed class NamespacedInboxStore(string orgId, IInboxStore inner) : IInboxStore
+public sealed class NamespacedInboxStore(string orgId, IInboxStore inner, string? incarnation = null) : IInboxStore
 {
+    private readonly string _scope = incarnation ?? orgId;
+
     public string Capabilities => inner.Capabilities;
     public TimeSpan SafetyReconcileInterval => inner.SafetyReconcileInterval;
+    /// <summary>The storage scope this org's operations are pinned to.</summary>
+    public string StorageScope => _scope;
 
-    private InboxClaim Pin(InboxClaim claim) => claim.Scope == orgId ? claim : claim with { Scope = orgId };
+    private InboxClaim Pin(InboxClaim claim) => claim.Scope == _scope ? claim : claim with { Scope = _scope, Entry = Pin(claim.Entry) };
+    private InboxEntry Pin(InboxEntry entry) => entry.Scope == _scope ? entry : entry with { Scope = _scope };
+    private InboxEntry? Unpin(InboxEntry? entry) => entry is null || entry.Scope == orgId ? entry : entry with { Scope = orgId };
+    private InboxClaim? Unpin(InboxClaim? claim) => claim is null ? null : claim with { Scope = orgId, Entry = Unpin(claim.Entry)! };
 
-    public Task<InboxAdmitResult> TryAdmitAsync(InboxEntry entry, InboxLimits limits, CancellationToken ct = default)
-        => inner.TryAdmitAsync(entry.Scope == orgId ? entry : entry with { Scope = orgId }, limits, ct);
+    public async Task<InboxAdmitResult> TryAdmitAsync(InboxEntry entry, InboxLimits limits, CancellationToken ct = default)
+    {
+        var result = await inner.TryAdmitAsync(Pin(entry), limits, ct).ConfigureAwait(false);
+        return result with { Entry = Unpin(result.Entry) };
+    }
 
-    public Task<IReadOnlyList<InboxClaim>> ClaimLaneHeadsAsync(string scope, string owner, int max, TimeSpan lease,
+    public async Task<IReadOnlyList<InboxClaim>> ClaimLaneHeadsAsync(string scope, string owner, int max, TimeSpan lease,
         IReadOnlyCollection<string>? excludedTargets = null, CancellationToken ct = default)
-        => inner.ClaimLaneHeadsAsync(orgId, owner, max, lease, excludedTargets, ct);
+        => (await inner.ClaimLaneHeadsAsync(_scope, owner, max, lease, excludedTargets, ct).ConfigureAwait(false)).Select(c => Unpin(c)!).ToList();
 
-    public Task<InboxClaim?> TryClaimLaneAsync(string scope, string laneKey, string owner, TimeSpan lease, CancellationToken ct = default)
-        => inner.TryClaimLaneAsync(orgId, laneKey, owner, lease, ct);
+    public async Task<InboxClaim?> TryClaimLaneAsync(string scope, string laneKey, string owner, TimeSpan lease, CancellationToken ct = default)
+        => Unpin(await inner.TryClaimLaneAsync(_scope, laneKey, owner, lease, ct).ConfigureAwait(false));
 
     public Task<bool> RenewAsync(InboxClaim claim, TimeSpan lease, CancellationToken ct = default) => inner.RenewAsync(Pin(claim), lease, ct);
     public Task<bool> TransitionAsync(InboxClaim claim, InboxTransition transition, CancellationToken ct = default) => inner.TransitionAsync(Pin(claim), transition, ct);
     public Task ReleaseAsync(InboxClaim claim, CancellationToken ct = default) => inner.ReleaseAsync(Pin(claim), ct);
 
     public Task<bool> CompleteAsync(string scope, string envelopeId, bool outputsComplete, TimeSpan retention, CancellationToken ct = default)
-        => inner.CompleteAsync(orgId, envelopeId, outputsComplete, retention, ct);
+        => inner.CompleteAsync(_scope, envelopeId, outputsComplete, retention, ct);
     public Task<bool> RenewHandoffAsync(string scope, string envelopeId, TimeSpan lease, CancellationToken ct = default)
-        => inner.RenewHandoffAsync(orgId, envelopeId, lease, ct);
-    public Task<InboxEntry?> GetAsync(string scope, string envelopeId, CancellationToken ct = default) => inner.GetAsync(orgId, envelopeId, ct);
-    public Task<InboxEntry?> FindByReceiptAsync(string scope, string receiptIdSha256, CancellationToken ct = default) => inner.FindByReceiptAsync(orgId, receiptIdSha256, ct);
-    public Task<long?> LanePositionAsync(string scope, string envelopeId, CancellationToken ct = default) => inner.LanePositionAsync(orgId, envelopeId, ct);
-    public Task<InboxStats> StatsAsync(string scope, int topLanes = 10, CancellationToken ct = default) => inner.StatsAsync(orgId, topLanes, ct);
-    public Task<InboxPage> ListAsync(string scope, string? status, string? cursor, int limit, CancellationToken ct = default) => inner.ListAsync(orgId, status, cursor, limit, ct);
-    public Task<bool> RequeueAsync(string scope, string envelopeId, CancellationToken ct = default) => inner.RequeueAsync(orgId, envelopeId, ct);
-    public Task<bool> CancelAsync(string scope, string envelopeId, TimeSpan retention, CancellationToken ct = default) => inner.CancelAsync(orgId, envelopeId, retention, ct);
-    public Task<bool> DeleteAsync(string scope, string envelopeId, CancellationToken ct = default) => inner.DeleteAsync(orgId, envelopeId, ct);
-    public Task AppendOutputAsync(string scope, InboxOutput output, CancellationToken ct = default) => inner.AppendOutputAsync(orgId, output, ct);
+        => inner.RenewHandoffAsync(_scope, envelopeId, lease, ct);
+    public async Task<InboxEntry?> GetAsync(string scope, string envelopeId, CancellationToken ct = default)
+        => Unpin(await inner.GetAsync(_scope, envelopeId, ct).ConfigureAwait(false));
+    public async Task<InboxEntry?> FindByReceiptAsync(string scope, string receiptIdSha256, CancellationToken ct = default)
+        => Unpin(await inner.FindByReceiptAsync(_scope, receiptIdSha256, ct).ConfigureAwait(false));
+    public Task<long?> LanePositionAsync(string scope, string envelopeId, CancellationToken ct = default) => inner.LanePositionAsync(_scope, envelopeId, ct);
+    public Task<InboxStats> StatsAsync(string scope, int topLanes = 10, CancellationToken ct = default) => inner.StatsAsync(_scope, topLanes, ct);
+    public async Task<InboxPage> ListAsync(string scope, string? status, string? cursor, int limit, CancellationToken ct = default)
+    {
+        var page = await inner.ListAsync(_scope, status, cursor, limit, ct).ConfigureAwait(false);
+        return page with { Entries = page.Entries.Select(e => Unpin(e)!).ToList() };
+    }
+    public Task<bool> RequeueAsync(string scope, string envelopeId, CancellationToken ct = default) => inner.RequeueAsync(_scope, envelopeId, ct);
+    public Task<bool> CancelAsync(string scope, string envelopeId, TimeSpan retention, CancellationToken ct = default) => inner.CancelAsync(_scope, envelopeId, retention, ct);
+    public Task<bool> DeleteAsync(string scope, string envelopeId, CancellationToken ct = default) => inner.DeleteAsync(_scope, envelopeId, ct);
+    public Task AppendOutputAsync(string scope, InboxOutput output, CancellationToken ct = default) => inner.AppendOutputAsync(_scope, output, ct);
     public Task<IReadOnlyList<InboxOutput>> ListOutputsAsync(string scope, string correlationId, DateTimeOffset since, CancellationToken ct = default)
-        => inner.ListOutputsAsync(orgId, correlationId, since, ct);
+        => inner.ListOutputsAsync(_scope, correlationId, since, ct);
     public Task<int> SweepHandedOffAsync(string scope, TimeSpan olderThan, TimeSpan retention, CancellationToken ct = default)
-        => inner.SweepHandedOffAsync(orgId, olderThan, retention, ct);
+        => inner.SweepHandedOffAsync(_scope, olderThan, retention, ct);
     /// <summary>Retention is not scope-specific; every mounted org's dispatcher sweeps the shared store.</summary>
     public Task<int> PurgeExpiredAsync(TimeSpan outputRetention, int max, CancellationToken ct = default) => inner.PurgeExpiredAsync(outputRetention, max, ct);
-    public Task<int> DeleteScopeAsync(string scope, CancellationToken ct = default) => inner.DeleteScopeAsync(orgId, ct);
-    public Task<byte[]> GetScopeSecretAsync(string scope, CancellationToken ct = default) => inner.GetScopeSecretAsync(orgId, ct);
+    public Task<int> DeleteScopeAsync(string scope, CancellationToken ct = default) => inner.DeleteScopeAsync(_scope, ct);
+    public Task<byte[]> GetScopeSecretAsync(string scope, CancellationToken ct = default) => inner.GetScopeSecretAsync(_scope, ct);
 
     public Task StartWakeupListenerAsync(Action<string> onReady, CancellationToken ct = default)
-        => inner.StartWakeupListenerAsync(scope => { if (scope == orgId) onReady(scope); }, ct);
+        => inner.StartWakeupListenerAsync(scope => { if (scope == _scope) onReady(orgId); }, ct);
 }

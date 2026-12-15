@@ -33,6 +33,8 @@ public static class ControlPlaneHostBuilder
         private string _status = "active";
 
         public required string OrgId { get; init; }
+        /// <summary>The deployment incarnation this mount serves (<see cref="OrgDeploymentRecord.InboxScope"/>); a redeploy after delete is a new one.</summary>
+        public required string Incarnation { get; init; }
         public long Generation { get; set; }
         /// <summary>The org's durable ingress inbox when `[ingress] inbox` is enabled in the server bindings.</summary>
         public IngressInbox? Inbox { get; init; }
@@ -124,10 +126,11 @@ public static class ControlPlaneHostBuilder
         var currentIngressPod = new AsyncLocal<string>();
 
         // One inbox store per distinct [actors] backend on this host, shared by every mounted org (each pinned to its
-        // orgId scope by NamespacedInboxStore). A remount keeps its queue, and one json_dir directory has one writer.
+        // deployment incarnation's scope by NamespacedInboxStore). A remount keeps its queue, and one json_dir directory has one writer.
         var inboxStores = new ConcurrentDictionary<string, Lazy<IInboxStore>>(StringComparer.Ordinal);
         IInboxStore SharedInboxStore(OrgRuntimeConfig cfg)
         {
+            if (options.InboxStoreOverride is { } shared) return shared;
             var b = cfg.ActorBinding;
             var key = b is null ? "in_memory" : string.Join("|", b.Backend.ToLowerInvariant(), cfg.BaseDirectory ?? "", b.Path ?? "",
                 string.Join(";", (b.Options ?? new Dictionary<string, string>()).OrderBy(kv => kv.Key, StringComparer.Ordinal).Select(kv => $"{kv.Key}={kv.Value}")));
@@ -219,7 +222,7 @@ public static class ControlPlaneHostBuilder
             IngressInbox? inbox = null;
             if (inboxEnabled && InboxStoreFactory.IsEnabled(ingressBinding, cfg.ActorBinding))
             {
-                inbox = new IngressInbox(engine, new NamespacedInboxStore(rec.OrgId, SharedInboxStore(cfg)), ingressBinding,
+                inbox = new IngressInbox(engine, new NamespacedInboxStore(rec.OrgId, SharedInboxStore(cfg), rec.InboxScope), ingressBinding,
                     scope: rec.OrgId, podId: options.PodIp);
             }
             if (router is not null)
@@ -246,6 +249,7 @@ public static class ControlPlaneHostBuilder
             var m = new MountedOrg
             {
                 OrgId = rec.OrgId,
+                Incarnation = rec.InboxScope,
                 Inbox = inbox,
                 Generation = rec.Generation,
                 Status = rec.Status,
@@ -276,7 +280,8 @@ public static class ControlPlaneHostBuilder
         {
             var rec = await registry.GetAsync(m.OrgId, fenceCt).ConfigureAwait(false);
             if (!mounted.TryGetValue(m.OrgId, out var current) || !ReferenceEquals(current, m)) return false;
-            if (rec is null || rec.Generation > m.Generation || !string.Equals(rec.Status, m.Status, StringComparison.OrdinalIgnoreCase))
+            if (rec is null || rec.InboxScope != m.Incarnation || rec.Generation > m.Generation
+                || !string.Equals(rec.Status, m.Status, StringComparison.OrdinalIgnoreCase))
             {
                 var stopping = app.Lifetime.ApplicationStopping;
                 _ = Task.Run(async () =>
@@ -289,18 +294,34 @@ public static class ControlPlaneHostBuilder
             return m.IsActive;
         }
 
-        // A deleted org: its inbox ends open entries dead(org_deleted) and purges the shared scope, then the mount is disposed.
-        // Only EnsureOrgUpToDateAsync calls this, under the org's mount gate, after a fresh registry read found no record:
-        // a stale view (a reconcile list, an ungated read) must never purge, since the org may have been deployed since.
+        // Inboxes of deleted incarnations whose purge has not succeeded yet; the reconciliation loop retries them. Each is
+        // pinned to its own incarnation's scope, so a late purge can never touch a redeployed org's inbox.
+        var pendingPurges = new ConcurrentDictionary<IngressInbox, string>();
+        async Task PurgePendingAsync()
+        {
+            foreach (var (inbox, orgId) in pendingPurges)
+            {
+                try
+                {
+                    await inbox.DeleteScopeAsync().ConfigureAwait(false);
+                    pendingPurges.TryRemove(inbox, out _);
+                }
+                catch (Exception ex) { app.Logger.LogWarning(ex, "Purging the inbox of deleted org {OrgId} failed; retrying", orgId); }
+            }
+        }
+
+        // A deleted incarnation: the mount is disposed first (its dispatcher stops and its in-flight work is awaited, then
+        // the engine stops), so nothing it still runs writes into the scope after the purge; then its inbox ends open
+        // entries dead(org_deleted) and purges its incarnation's scope, retried until it succeeds. Only
+        // EnsureOrgUpToDateAsync calls this, under the org's mount gate, after a fresh registry read found no record or
+        // a different incarnation: a stale view (a reconcile list, an ungated read) must never purge.
         async Task PurgeDeletedOrgAsync(string orgId)
         {
             if (!mounted.TryRemove(orgId, out var old)) return;
-            if (old.Inbox is not null)
-            {
-                try { await old.Inbox.DeleteScopeAsync().ConfigureAwait(false); }
-                catch (Exception ex) { app.Logger.LogWarning(ex, "Purging the inbox of deleted org {OrgId} failed", orgId); }
-            }
             await old.DisposeAsync().ConfigureAwait(false);
+            if (old.Inbox is null) return;
+            pendingPurges[old.Inbox] = orgId;
+            await PurgePendingAsync().ConfigureAwait(false);
         }
 
         async Task<MountedOrg> StartMountAsync(MountedOrg m, CancellationToken startCt)
@@ -315,7 +336,8 @@ public static class ControlPlaneHostBuilder
         {
             var rec = await registry.GetAsync(orgId, syncCt).ConfigureAwait(false);
             if (rec is null && !mounted.ContainsKey(orgId)) return null;
-            if (rec is not null && mounted.TryGetValue(orgId, out var existing) && existing.Generation >= rec.Generation && existing.Status == rec.Status)
+            if (rec is not null && mounted.TryGetValue(orgId, out var existing) && existing.Incarnation == rec.InboxScope
+                && existing.Generation >= rec.Generation && existing.Status == rec.Status)
                 return existing;
 
             var gate = mountLocks.GetOrAdd(orgId, _ => new SemaphoreSlim(1, 1));
@@ -328,6 +350,9 @@ public static class ControlPlaneHostBuilder
                     await PurgeDeletedOrgAsync(orgId).ConfigureAwait(false);
                     return null;
                 }
+                // Deleted and redeployed since this pod mounted it: the old incarnation is gone, whatever the generations say.
+                if (mounted.TryGetValue(orgId, out existing) && existing.Incarnation != rec.InboxScope)
+                    await PurgeDeletedOrgAsync(orgId).ConfigureAwait(false);
 
                 if (mounted.TryGetValue(orgId, out existing))
                 {
@@ -390,6 +415,7 @@ public static class ControlPlaneHostBuilder
                 try
                 {
                     await Task.Delay(TimeSpan.FromSeconds(5), app.Lifetime.ApplicationStopping).ConfigureAwait(false);
+                    await PurgePendingAsync().ConfigureAwait(false);
                     var all = await registry.ListAsync(app.Lifetime.ApplicationStopping).ConfigureAwait(false);
                     var liveIds = all.Select(r => r.OrgId).ToHashSet(StringComparer.Ordinal);
                     foreach (var rec in all)

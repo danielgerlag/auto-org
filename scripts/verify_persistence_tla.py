@@ -63,6 +63,7 @@ MODELS = {
         "no_purge_on_delete": "DeletedScopePurged",
         "drop_while_paused": "NoAcceptedLost",
         "stale_snapshot_purge": "NoAcceptedLost",
+        "org_scope": "NoStaleIncarnationDispatch",
     },
 }
 EXISTING = (

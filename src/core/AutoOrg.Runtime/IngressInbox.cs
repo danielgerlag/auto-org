@@ -330,16 +330,22 @@ public sealed class IngressInbox : IAsyncDisposable
     public bool SharedStore => Store.Capabilities.Split(';').Contains("multi-writer");
 
     /// <summary>
-    /// The org was deleted (control plane): stops admitting and dispatching, ends open entries `dead(org_deleted)` and
-    /// purges the scope. Local waiters answer with the dead entry.
+    /// The org was deleted (control plane): stops admitting, stops the dispatcher (cancelling and awaiting its in-flight
+    /// work, so none of it writes into the scope after the purge), ends open entries `dead(org_deleted)` and purges the
+    /// scope. Local waiters answer with the dead entry, even when the purge fails (callers retry it).
     /// </summary>
     public async Task<int> DeleteScopeAsync(CancellationToken ct = default)
     {
         _stopping = true;
         Dispatcher.Paused = true;
-        var ended = await Store.DeleteScopeAsync(Scope, ct).ConfigureAwait(false);
-        _scopeDeleted = true;
-        foreach (var id in _waiters.Keys.ToList()) NotifyChanged(id);
+        await Dispatcher.StopAsync(TimeSpan.Zero).ConfigureAwait(false);
+        int ended;
+        try { ended = await Store.DeleteScopeAsync(Scope, ct).ConfigureAwait(false); }
+        finally
+        {
+            _scopeDeleted = true;
+            foreach (var id in _waiters.Keys.ToList()) NotifyChanged(id);
+        }
         if (ended > 0)
             _engine.RecordIngressEvent("system", "INGRESS_DEAD", $"{ended} open entries ended dead(org_deleted); scope {Scope} purged");
         return ended;

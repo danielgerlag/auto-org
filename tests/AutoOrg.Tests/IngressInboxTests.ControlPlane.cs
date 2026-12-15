@@ -130,7 +130,8 @@ public sealed partial class IngressInboxTests
             => (await Body(await Admin.GetAsync($"/v1/orgs/{orgId}/state/{actor}/{key}"))).GetProperty("fields");
     }
 
-    private static async Task<ControlPlane> StartControlPlane(string toml, bool mockTools = true, IOrgRegistryStore? registry = null)
+    private static async Task<ControlPlane> StartControlPlane(string toml, bool mockTools = true, IOrgRegistryStore? registry = null,
+        IInboxStore? inboxStore = null)
     {
         const string adminKey = "cp-inbox-admin";
         var dir = Path.Combine(Path.GetTempPath(), $"aorg-inbox-api-{Guid.NewGuid():N}");
@@ -142,7 +143,7 @@ public sealed partial class IngressInboxTests
         var server = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
         {
             Mode = "api", BindingsPath = tomlPath, MockTools = mockTools, BindHost = "127.0.0.1", Port = port, AdminPort = admin,
-            RegistryStoreOverride = registry
+            RegistryStoreOverride = registry, InboxStoreOverride = inboxStore
         });
         await server.App.StartAsync();
         var adminHttp = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{admin}"), Timeout = TimeSpan.FromSeconds(30) };
@@ -344,6 +345,102 @@ public sealed partial class IngressInboxTests
         Assert.Equal(("failed", "target_removed"), (fenced.GetProperty("status").GetString(), fenced.GetProperty("outcome").GetString()));
         Assert.Equal(1, (await cp.FieldsAsync("org-f", "Slow", "K1")).GetProperty("done").GetInt32());
         Assert.Equal(HttpStatusCode.NotFound, (await cp.Admin.GetAsync("/v1/orgs/org-f/state/Slow/K2")).StatusCode);
+    }
+
+    /// <summary>A document store whose whole-scope scans (a purge) fail while <see cref="FailPurges"/> is set.</summary>
+    private sealed class FailingDeletesDocs(IInboxDocumentStore inner) : IInboxDocumentStore
+    {
+        public volatile bool FailPurges;
+        public Task<InboxDocument?> ReadAsync(string pk, string id, CancellationToken ct = default) => inner.ReadAsync(pk, id, ct);
+        public Task<IReadOnlyList<InboxDocument>> QueryAsync(InboxDocumentQuery query, CancellationToken ct = default)
+            => FailPurges && query.PkPrefix is not null ? throw new IOException("store unavailable") : inner.QueryAsync(query, ct);
+        public Task<bool> TryBatchAsync(string pk, IReadOnlyList<InboxDocumentOp> ops, CancellationToken ct = default) => inner.TryBatchAsync(pk, ops, ct);
+    }
+
+    [Fact]
+    public async Task ApiMode_RedeployAfterDelete_NeverSeesOldEntries_EvenWhenThePurgeFailed_AndThePurgeIsRetried()
+    {
+        var docs = new FailingDeletesDocs(new InMemoryInboxDocumentStore());
+        var shared = new DocumentInboxStore(docs);
+        var registry = new InMemoryOrgRegistryStore();
+        await using var cp = await StartControlPlane("[ingress]\ninbox = \"on\"\naccept_while_paused = true\n", registry: registry, inboxStore: shared);
+        await cp.DeployAsync("org-r", CpSource);
+        var old = (await registry.GetAsync("org-r"))!.InboxScope;
+        (await cp.Admin.PostAsync("/v1/orgs/org-r/pause", null)).EnsureSuccessStatusCode();
+        Assert.Equal("queued", (await Body(await cp.KickAsync("org-r", "Front", "env-r1", "OLD", 1))).GetProperty("status").GetString());
+
+        docs.FailPurges = true;
+        (await cp.Admin.DeleteAsync("/v1/orgs/org-r")).EnsureSuccessStatusCode();
+        Assert.Equal(InboxStatus.Queued, (await shared.GetAsync(old, "env-r1"))!.Status);
+
+        // The redeploy is a new incarnation: the old envelope id is a new admission, and the old entry never runs.
+        await cp.DeployAsync("org-r", CpSource);
+        Assert.NotEqual(old, (await registry.GetAsync("org-r"))!.InboxScope);
+        var fresh = await cp.KickAsync("org-r", "Front", "env-r1", "NEW", 5);
+        Assert.Equal(HttpStatusCode.OK, fresh.StatusCode);
+        Assert.False(fresh.Headers.Contains("X-AutoOrg-Idempotent-Replay"));
+        Assert.Equal(5, (await cp.FieldsAsync("org-r", "Front", "NEW")).GetProperty("last").GetInt32());
+        Assert.Equal(HttpStatusCode.NotFound, (await cp.Admin.GetAsync("/v1/orgs/org-r/state/Front/OLD")).StatusCode);
+
+        // The reconciliation loop retries the old incarnation's purge until the store accepts it; the new one is untouched.
+        docs.FailPurges = false;
+        await EventuallyAsync(async () => await shared.GetAsync(old, "env-r1") is null, "the failed purge to be retried", timeoutMs: 15_000);
+        Assert.Equal(InboxStatus.Completed, (await shared.GetAsync((await registry.GetAsync("org-r"))!.InboxScope, "env-r1"))!.Status);
+        Assert.Equal(HttpStatusCode.NotFound, (await cp.Admin.GetAsync("/v1/orgs/org-r/state/Front/OLD")).StatusCode);
+    }
+
+    /// <summary>Never notifies; while <see cref="Hidden"/> is set, reads answer as if the org were deleted (a read that predates a redeploy).</summary>
+    private sealed class LaggingRegistry(InMemoryOrgRegistryStore inner) : IOrgRegistryStore
+    {
+        public volatile bool Hidden;
+        public string BackendDescription => inner.BackendDescription;
+        public async Task<IReadOnlyList<OrgDeploymentRecord>> ListAsync(CancellationToken ct = default) => Hidden ? [] : await inner.ListAsync(ct);
+        public async Task<OrgDeploymentRecord?> GetAsync(string orgId, CancellationToken ct = default) => Hidden ? null : await inner.GetAsync(orgId, ct);
+        public Task<IReadOnlyList<OrgDeploymentHistoryEntry>> GetHistoryAsync(string orgId, CancellationToken ct = default) => inner.GetHistoryAsync(orgId, ct);
+        public Task<OrgDeploymentRecord> SaveAsync(OrgDeploymentRecord record, string action, CancellationToken ct = default) => inner.SaveAsync(record, action, ct);
+        public Task<bool> DeleteAsync(string orgId, CancellationToken ct = default) => inner.DeleteAsync(orgId, ct);
+        public void Dispose() { }
+    }
+
+    /// <summary>
+    /// Replica B never hears of the delete and redeploy that happen on A (NOTIFYs dropped), and its catch-up read of the
+    /// registry still sees the org deleted (it predates the redeploy). B purges the incarnation it had mounted, which must
+    /// leave the entries queued in the redeployed incarnation alone; then B mounts the new incarnation.
+    /// </summary>
+    [Fact]
+    public async Task ApiMode_StaleReplicaPurge_AfterARedeployElsewhere_LeavesTheNewIncarnationIntact()
+    {
+        var registry = new InMemoryOrgRegistryStore();
+        var shared = new DocumentInboxStore(new InMemoryInboxDocumentStore());
+        const string toml = "[ingress]\ninbox = \"on\"\naccept_while_paused = true\n";
+        var lagging = new LaggingRegistry(registry);
+        await using var a = await StartControlPlane(toml, registry: new SilentRegistry(registry), inboxStore: shared);
+        await using var b = await StartControlPlane(toml, registry: lagging, inboxStore: shared);
+        await a.DeployAsync("org-x", CpSource);
+        (await a.Admin.PostAsync("/v1/orgs/org-x/pause", null)).EnsureSuccessStatusCode();
+        Assert.Equal("queued", (await Body(await b.KickAsync("org-x", "Front", "env-x1", "OLD", 1))).GetProperty("status").GetString());
+
+        (await a.Admin.DeleteAsync("/v1/orgs/org-x")).EnsureSuccessStatusCode();
+        await a.DeployAsync("org-x", CpSource);
+        (await a.Admin.PostAsync("/v1/orgs/org-x/pause", null)).EnsureSuccessStatusCode();
+        var kept = await Body(await a.KickAsync("org-x", "Front", "env-x2", "NEW", 1));
+        Assert.Equal("queued", kept.GetProperty("status").GetString());
+
+        // B syncs on this request against its stale read: the org looks deleted, so B purges the incarnation it mounted.
+        lagging.Hidden = true;
+        Assert.Equal(HttpStatusCode.NotFound, (await b.KickAsync("org-x", "Front", "env-x3", "NEW", 2)).StatusCode);
+        lagging.Hidden = false;
+        var receipt = kept.GetProperty("receiptId").GetString()!;
+        Assert.Equal("queued", (await a.ReceiptAsync("org-x", receipt, wait: 0)).GetProperty("status").GetString());
+        Assert.Equal("queued", (await Body(await b.KickAsync("org-x", "Front", "env-x3", "NEW", 2))).GetProperty("status").GetString());
+        Assert.Equal("queued", (await a.ReceiptAsync("org-x", receipt, wait: 0)).GetProperty("status").GetString());
+
+        (await a.Admin.PostAsync("/v1/orgs/org-x/resume", null)).EnsureSuccessStatusCode();
+        Assert.Equal("completed", (await a.ReceiptAsync("org-x", receipt)).GetProperty("status").GetString());
+        await EventuallyAsync(async () => (await a.Admin.GetAsync("/v1/orgs/org-x/state/Front/NEW")).IsSuccessStatusCode
+            && (await a.FieldsAsync("org-x", "Front", "NEW")).GetProperty("last").GetInt32() == 2, "both new entries to run", timeoutMs: 15_000);
+        Assert.Equal(2, (await a.FieldsAsync("org-x", "Front", "NEW")).GetProperty("ordered").GetInt32());
+        Assert.Equal(HttpStatusCode.NotFound, (await a.Admin.GetAsync("/v1/orgs/org-x/state/Front/OLD")).StatusCode);
     }
 
     /// <summary>
