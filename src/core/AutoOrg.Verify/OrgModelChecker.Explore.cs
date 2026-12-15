@@ -52,9 +52,10 @@ public static partial class OrgModelChecker
         }
     }
 
-    private static VerificationReport VerifyCore(OrgSpec spec, VerifyDecl verify, int maxStates)
+    private static VerificationReport VerifyCore(OrgSpec spec, VerifyDecl verify, int maxStates, int? maxStatesCap = null)
     {
         maxStates = IntBound(verify, "MaxStates", maxStates);
+        if (maxStatesCap is int cap) maxStates = Math.Min(maxStates, cap);
         var sw = System.Diagnostics.Stopwatch.StartNew();
         var ctx = BuildContext(spec, verify);
         ctx.Cov = s_cov;

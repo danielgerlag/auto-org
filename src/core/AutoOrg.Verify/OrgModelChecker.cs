@@ -59,7 +59,9 @@ public static partial class OrgModelChecker
             ? Convert.ToInt32(v[0], System.Globalization.CultureInfo.InvariantCulture)
             : fallback;
 
-    public static VerificationReport Verify(OrgSpec spec, VerifyDecl verify, int maxStates = 200_000, bool failOnVacuity = false)
+    /// <param name="maxStates">Default state budget; the verify block's `MaxStates` bound overrides it.</param>
+    /// <param name="maxStatesCap">Hard cap on the budget, applied after `MaxStates` (e.g. an editor that must stay responsive).</param>
+    public static VerificationReport Verify(OrgSpec spec, VerifyDecl verify, int maxStates = 200_000, bool failOnVacuity = false, int? maxStatesCap = null)
     {
         var previous = s_cov;
         var cov = new CoverageTracker(spec, verify);
@@ -67,7 +69,7 @@ public static partial class OrgModelChecker
         VerificationReport rep;
         try
         {
-            rep = VerifyCore(spec, verify, maxStates);
+            rep = VerifyCore(spec, verify, maxStates, maxStatesCap);
         }
         finally
         {

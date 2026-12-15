@@ -143,6 +143,52 @@ public sealed class AorgLspServerTests
     }
 
     [Fact]
+    public async Task LspServer_CapsTheModelCheckAtTheEditorBudget_EvenWhenTheSpecAllowsMore()
+    {
+        // `MaxStates` used to replace the editor budget, so this spec ran 300000 states inside the request loop.
+        const string spec = """
+            org BigSpace version "1.0" {
+              msg Add(id: Id, n: Int)
+              actor A keyed_by(id: Id) {
+                state { c: Int = 0 }
+                on m: Add from W { c = c + m.n }
+              }
+              verify V {
+                bounds { Id: {"K1", "K2", "K3", "K4"} n: {1, 2, 3, 4, 5, 6, 7, 8, 9} MaxWorldInputsPerKey: {6} MaxMailboxes: {6} MaxStates: {300000} SymmetryReduction: {false} PartialOrderReduction: {false} }
+                world_emit W : Add -> A
+                invariant Ok: always forall a in A: a.c == a.c
+              }
+            }
+            """;
+        var c2s = new Pipe();
+        var s2c = new Pipe();
+        var server = new AorgLspServer(c2s.Reader.AsStream(), s2c.Writer.AsStream());
+        var runTask = Task.Run(() => server.RunAsync());
+        var tx = c2s.Writer.AsStream();
+        var rx = s2c.Reader.AsStream();
+
+        await SendFrameAsync(tx, new { jsonrpc = "2.0", id = 1, method = "initialize", @params = new { } });
+        using (await ReadFrameAsync(rx)) { }
+        await SendFrameAsync(tx, new
+        {
+            jsonrpc = "2.0",
+            method = "textDocument/didOpen",
+            @params = new { textDocument = new { uri = "file:///tmp/big.aorg", languageId = "aorg", version = 1, text = spec } }
+        });
+        using (var diag = await ReadFrameAsync(rx))
+        {
+            var diags = diag.RootElement.GetProperty("params").GetProperty("diagnostics").EnumerateArray().ToList();
+            var limit = Assert.Single(diags, d => d.GetProperty("code").GetString() == "AORG_VERIFY_LIMIT");
+            var message = limit.GetProperty("message").GetString();
+            Assert.Contains($"truncated at {AorgLspServer.EditorMaxStates} states", message);
+            Assert.Contains("MaxStates 300000", message);
+        }
+
+        await SendFrameAsync(tx, new { jsonrpc = "2.0", method = "exit" });
+        await runTask;
+    }
+
+    [Fact]
     public async Task LspServer_Diagnostics_Definition_Hover_Outline_And_Completion_WorkEndToEnd()
     {
         var c2s = new Pipe();
