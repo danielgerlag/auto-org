@@ -267,6 +267,24 @@ def test_effect_hash_without_effect_contract_cannot_support_signed_induction(sit
     verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
 
 
+@pytest.mark.parametrize("invalid", ["undeclared", "missing", "ambiguous"])
+def test_signed_induction_requires_one_declared_actor_target(invalid):
+    bundle, cert = _assured(unboundedSafety=True)
+    ir = bundle["ir"]
+    invariant = ir["verifications"][0]["invariants"][0]
+    cert["engines"].append(dict(name="induction", completed=True, passed=True, decisionsSkipped=0))
+    cert["properties"].append(dict(_unbounded("proved", True), inductionStatus="Proved"))
+    verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
+    if invalid == "undeclared":
+        invariant["targetCollection"] = "NotAnActor"
+    elif invalid == "missing":
+        del invariant["targetCollection"]
+    else:
+        ir["actors"].append(copy.deepcopy(ir["actors"][0]))
+    with pytest.raises(OrgBundleIntegrityError, match="actor"):
+        verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
+
+
 def test_assurance_rejects_signed_induction_for_global_invariant():
     bundle, cert = _assured(unboundedSafety=True)
     invariant = bundle["ir"]["verifications"][0]["invariants"][0]
@@ -285,7 +303,7 @@ def test_assurance_induction_requires_nonempty_complete_invariant_inventory():
     cert["properties"][-1].update(kind="temporal", holdsInitially=False)
     with pytest.raises(OrgBundleIntegrityError, match="at least one invariant"):
         verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
-    block["invariants"] = [{"name": "First"}, {"name": "Second"}]
+    block["invariants"] = [dict(block["temporals"][0], name=name) for name in ("First", "Second")]
     cert["coverage"].update(propertiesChecked=3, propertiesProved=3)
     cert["engines"].append(dict(name="induction", completed=True, passed=True, decisionsSkipped=0))
     for name in ("First", "Second"):
