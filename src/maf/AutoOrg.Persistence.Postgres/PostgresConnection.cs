@@ -1,5 +1,7 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Text.Json;
+using AutoOrg.Runtime;
 using Npgsql;
 
 namespace AutoOrg.Persistence.Postgres;
@@ -211,6 +213,32 @@ public sealed class PostgresConnectionSource
         => Shared(PostgresConnectionSettings.FromConnectionString(connectionString));
 
     public NpgsqlConnection CreateConnection() => _dataSource.CreateConnection();
+
+    public async ValueTask<NpgsqlConnection> OpenConnectionAsync(CancellationToken ct = default)
+    {
+        long t0 = Stopwatch.GetTimestamp();
+        try
+        {
+            return await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            OrgTelemetry.DbPoolWait.Record(Stopwatch.GetElapsedTime(t0).TotalSeconds);
+        }
+    }
+
+    public NpgsqlConnection OpenConnection()
+    {
+        long t0 = Stopwatch.GetTimestamp();
+        try
+        {
+            return _dataSource.OpenConnection();
+        }
+        finally
+        {
+            OrgTelemetry.DbPoolWait.Record(Stopwatch.GetElapsedTime(t0).TotalSeconds);
+        }
+    }
 
     private static PostgresConnectionSource Shared(PostgresConnectionSettings settings)
         => Cache.GetOrAdd(settings.CacheKey, _ => Create(settings));

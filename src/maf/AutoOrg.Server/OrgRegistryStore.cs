@@ -596,6 +596,9 @@ public sealed class NamespacedActorStateStore(string orgId, IActorStateStore inn
 
     public Task<bool> TryCheckpointBatchAsync(string actorName, string key, string batchId, string owner, int deliveredThrough, CancellationToken ct = default)
         => inner.TryCheckpointBatchAsync(Prefix(actorName), key, batchId, owner, deliveredThrough, ct);
+
+    public Task<OutboxBacklogStats> GetPendingOutboxStatsAsync(string? actorPrefix = null, CancellationToken ct = default)
+        => inner.GetPendingOutboxStatsAsync(actorPrefix is null ? _prefix : Prefix(actorPrefix), ct);
 }
 
 public sealed class NamespacedReminderStore(string orgId, IReminderStore inner) : IReminderStore

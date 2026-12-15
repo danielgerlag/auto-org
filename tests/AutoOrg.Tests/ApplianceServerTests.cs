@@ -799,6 +799,9 @@ public sealed class ApplianceServerTests
             // 6. Bound misconfigured extern (missing url) MUST throw even when --mock-tools is enabled!
             var badExtToml = Path.Combine(tmpDir, "bad-ext.toml");
             await File.WriteAllTextAsync(badExtToml, """
+                [ingress]
+                max_attempts = 1
+
                 [externs.calc_discount]
                 backend = "http"
                 """);

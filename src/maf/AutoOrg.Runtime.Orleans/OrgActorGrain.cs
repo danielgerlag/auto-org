@@ -608,69 +608,80 @@ public abstract class OrgActorGrainBase(
             finally { _stateLock.Release(); }
 
             var corr = string.IsNullOrEmpty(next.CorrelationId) ? entityKey : next.CorrelationId;
-            if (next.Kind == "schedule_reminder")
-            {
-                var due = DurationParser.Parse(next.OpOrMsgType);
-                var hasEvery = !string.IsNullOrWhiteSpace(next.IdempotencyKey);
-                var period = hasEvery ? DurationParser.Parse(next.IdempotencyKey) : due;
-                var remPrefix = hasEvery ? "aorgr" : "aorg1";
-                var otherPfx = hasEvery ? "aorg1" : "aorgr";
-                var staleOther = await reminderRegistry.GetReminder(this.GetGrainId(), $"{otherPfx}:{next.TargetOrTool}");
-                if (staleOther is not null)
-                    await reminderRegistry.UnregisterReminder(this.GetGrainId(), staleOther);
-                await reminderRegistry.RegisterOrUpdateReminder(
-                    this.GetGrainId(),
-                    reminderName: $"{remPrefix}:{next.TargetOrTool}",
-                    dueTime: due < TimeSpan.FromMinutes(1) ? TimeSpan.FromMinutes(1) : due,
-                    period: period < TimeSpan.FromMinutes(1) ? TimeSpan.FromMinutes(1) : period);
-            }
-            else if (next.Kind == "cancel_reminder")
-            {
-                foreach (var pfx in new[] { "aorg1", "aorgr" })
-                {
-                    var r = await reminderRegistry.GetReminder(this.GetGrainId(), $"{pfx}:{next.TargetOrTool}");
-                    if (r is not null)
-                        await reminderRegistry.UnregisterReminder(this.GetGrainId(), r);
-                }
-            }
-            else
-            {
-                try
-                {
-                    await effectHost.DispatchOutboxItemAsync(corr, actorName, entityKey, next);
-                }
-                catch (UnknownEmitTargetException ex)
-                {
-                    await _stateLock.WaitAsync();
-                    try
-                    {
-                        next.Attempts++;
-                        next.LastError = ex.Message;
-                        var before = CloneRecord(storage.State);
-                        storage.State.PendingOutbox.Remove(next);
-                        storage.State.DeadOutbox.Add(next);
-                        await PersistStateOrRestoreAsync(before);
-                    }
-                    finally { _stateLock.Release(); }
-                    OrgTelemetry.DeliveryBatchDeadLettered.Add(1,
-                        new KeyValuePair<string, object?>("org.actor", actorName),
-                        new KeyValuePair<string, object?>("org.permanent", true));
-                    continue;
-                }
-            }
-
-            await _stateLock.WaitAsync();
             try
             {
-                if (storage.State.PendingOutbox.Count > 0 && ReferenceEquals(storage.State.PendingOutbox[0], next))
+                if (next.Kind == "schedule_reminder")
                 {
-                    var before = CloneRecord(storage.State);
-                    storage.State.PendingOutbox.RemoveAt(0);
-                    await PersistStateOrRestoreAsync(before);
+                    var due = DurationParser.Parse(next.OpOrMsgType);
+                    var hasEvery = !string.IsNullOrWhiteSpace(next.IdempotencyKey);
+                    var period = hasEvery ? DurationParser.Parse(next.IdempotencyKey) : due;
+                    var remPrefix = hasEvery ? "aorgr" : "aorg1";
+                    var otherPfx = hasEvery ? "aorg1" : "aorgr";
+                    var staleOther = await reminderRegistry.GetReminder(this.GetGrainId(), $"{otherPfx}:{next.TargetOrTool}");
+                    if (staleOther is not null)
+                        await reminderRegistry.UnregisterReminder(this.GetGrainId(), staleOther);
+                    await reminderRegistry.RegisterOrUpdateReminder(
+                        this.GetGrainId(),
+                        reminderName: $"{remPrefix}:{next.TargetOrTool}",
+                        dueTime: due < TimeSpan.FromMinutes(1) ? TimeSpan.FromMinutes(1) : due,
+                        period: period < TimeSpan.FromMinutes(1) ? TimeSpan.FromMinutes(1) : period);
                 }
+                else if (next.Kind == "cancel_reminder")
+                {
+                    foreach (var pfx in new[] { "aorg1", "aorgr" })
+                    {
+                        var r = await reminderRegistry.GetReminder(this.GetGrainId(), $"{pfx}:{next.TargetOrTool}");
+                        if (r is not null)
+                            await reminderRegistry.UnregisterReminder(this.GetGrainId(), r);
+                    }
+                }
+                else
+                {
+                    try
+                    {
+                        await effectHost.DispatchOutboxItemAsync(corr, actorName, entityKey, next);
+                    }
+                    catch (UnknownEmitTargetException ex)
+                    {
+                        await _stateLock.WaitAsync();
+                        try
+                        {
+                            next.Attempts++;
+                            next.LastError = ex.Message;
+                            var before = CloneRecord(storage.State);
+                            storage.State.PendingOutbox.Remove(next);
+                            storage.State.DeadOutbox.Add(next);
+                            await PersistStateOrRestoreAsync(before);
+                        }
+                        finally { _stateLock.Release(); }
+                        OrgTelemetry.DeliveryBatchDeadLettered.Add(1,
+                            new KeyValuePair<string, object?>("org.actor", actorName),
+                            new KeyValuePair<string, object?>("org.permanent", true));
+                        continue;
+                    }
+                }
+
+                await _stateLock.WaitAsync();
+                try
+                {
+                    if (storage.State.PendingOutbox.Count > 0 && ReferenceEquals(storage.State.PendingOutbox[0], next))
+                    {
+                        var before = CloneRecord(storage.State);
+                        storage.State.PendingOutbox.RemoveAt(0);
+                        await PersistStateOrRestoreAsync(before);
+                    }
+                }
+                finally { _stateLock.Release(); }
+                flushed++;
             }
-            finally { _stateLock.Release(); }
-            flushed++;
+            catch
+            {
+                OrgTelemetry.OrleansFlushFailures.Add(1,
+                    new KeyValuePair<string, object?>("org.name", _activeBundle.Spec.Name),
+                    new KeyValuePair<string, object?>("org.actor", actorName),
+                    new KeyValuePair<string, object?>("effect.kind", next.Kind));
+                throw;
+            }
         }
     }
 

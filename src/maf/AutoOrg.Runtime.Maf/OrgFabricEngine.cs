@@ -13,7 +13,7 @@ namespace AutoOrg.Runtime.Maf;
 /// Loads a proof-carrying OrgBundle, delegates all deterministic actor turns to the pure Sans-I/O OrgStepKernel,
 /// materializes real MAF AIAgents, and jails Plane 3 tools, extern fns, and external_impl agents.
 /// </summary>
-public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
+public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAsyncDisposable
 {
     private OrgBundle _bundle;
     private OrgSpec _spec;
@@ -54,7 +54,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
     private readonly AsyncLocal<bool> _isRetryDelivery = new();
     private readonly AsyncLocal<bool> _inInternalPool = new();
     // Agent emits made while a persisted batch flushes; drained before that batch is acknowledged.
-    private readonly AsyncLocal<Queue<OrgEnvelope>?> _batchAgentEmits = new();
+    private readonly AsyncLocal<Queue<(OrgEnvelope Envelope, int ParentDepth)>?> _batchAgentEmits = new();
     private readonly AsyncLocal<bool> _forwardingIngressRoot = new();
     private readonly AsyncLocal<bool> _forwardingInboxRoot = new();
     private readonly AsyncLocal<bool> _forwardingStashReplay = new();
@@ -66,9 +66,62 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
     private readonly AsyncLocal<string?> _inboxRoot = new();
     // Set while a handoff or its pending delivery runs: records a batch this call could not deliver itself.
     private readonly AsyncLocal<DeliveryTally?> _deliveryTally = new();
+    private readonly AsyncLocal<CascadeState?> _cascade = new();
+    private readonly AsyncLocal<int> _currentHopDepth = new();
+    private readonly BoundedEnvelopeLru _agentEnvelopeLru = new(4096);
+    private volatile bool _disposed;
+    private long _deliveryWaiters;
+    private OutboxBacklogStats _cachedOutboxStats;
+    private int? _verifiedMaxMailboxes;
+
     private sealed class DeliveryTally
     {
         public volatile bool Skipped;
+    }
+    private sealed class CascadeState
+    {
+        private int _maxDepth;
+        private int _boundExceeded;
+        public int MaxDepth => Volatile.Read(ref _maxDepth);
+        public void RecordDepth(int depth)
+        {
+            while (true)
+            {
+                int current = Volatile.Read(ref _maxDepth);
+                if (depth <= current) return;
+                if (Interlocked.CompareExchange(ref _maxDepth, depth, current) == current) return;
+            }
+        }
+        public bool TryMarkBoundExceeded() => Interlocked.Exchange(ref _boundExceeded, 1) == 0;
+    }
+    private sealed class BoundedEnvelopeLru(int capacity)
+    {
+        private readonly object _lock = new();
+        private readonly Dictionary<string, LinkedListNode<string>> _map = new(StringComparer.Ordinal);
+        private readonly LinkedList<string> _order = new();
+        private readonly int _capacity = Math.Max(1, capacity);
+
+        /// <summary>Returns true if this key is new; false if it was already seen (rerun).</summary>
+        public bool TryRecordFirstSeen(string key)
+        {
+            lock (_lock)
+            {
+                if (_map.TryGetValue(key, out var existing))
+                {
+                    _order.Remove(existing);
+                    _order.AddFirst(existing);
+                    return false;
+                }
+                var node = _order.AddFirst(key);
+                _map[key] = node;
+                if (_map.Count > _capacity && _order.Last is { } oldest)
+                {
+                    _order.RemoveLast();
+                    _map.Remove(oldest.Value);
+                }
+                return true;
+            }
+        }
     }
     private sealed class HandoffContext(string rootEnvelopeId)
     {
@@ -80,6 +133,18 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
     private readonly List<FlightEvent> _flightLog = [];
     private readonly List<ExternalOutputEvent> _externalOutputs = [];
     private readonly HashSet<string> _escalations = new(StringComparer.Ordinal);
+
+    public string OrgName => _spec.Name;
+    public bool IsDisposed => _disposed;
+    public long DeliveryWaiters => Volatile.Read(ref _deliveryWaiters);
+    public OutboxBacklogStats CachedOutboxStats =>
+        ActorStore is InMemoryActorStateStore mem ? mem.GetPendingOutboxStatsSnapshot() : _cachedOutboxStats;
+    public async Task<OutboxBacklogStats> RefreshOutboxStatsAsync(CancellationToken ct = default)
+    {
+        var stats = await ActorStore.GetPendingOutboxStatsAsync(ct: ct).ConfigureAwait(false);
+        _cachedOutboxStats = stats;
+        return stats;
+    }
 
     public OrgBundle ActiveBundle => _bundle;
     public ScopedMemoryBroker Memory { get; }
@@ -326,6 +391,37 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
         }
         if (_spec.Actors.Any(a => a.Handlers.Any(h => string.Equals(h.HandlerKind, "reminder", StringComparison.Ordinal))))
             StartReminderScheduler();
+        _verifiedMaxMailboxes = ExtractVerifiedMaxMailboxes(_bundle);
+        OrgTelemetry.RegisterOutboxStatsSource(this);
+    }
+
+    private static int? ExtractVerifiedMaxMailboxes(OrgBundle bundle)
+    {
+        const int DefaultMaxMailboxes = 4;
+        int? minBound = null;
+        if (bundle.Attestation?.Certificate?.Bounds is { Count: > 0 } certBounds)
+        {
+            foreach (var b in certBounds)
+            {
+                int val = DefaultMaxMailboxes;
+                if (b.Bounds.TryGetValue("MaxMailboxes", out var raw) && raw.Count > 0 && int.TryParse(raw[0], out var parsed) && parsed > 0)
+                    val = parsed;
+                minBound = minBound is null ? val : Math.Min(minBound.Value, val);
+            }
+            return minBound;
+        }
+        if (bundle.Spec.Verifications is { Count: > 0 } verifies)
+        {
+            foreach (var v in verifies)
+            {
+                int val = DefaultMaxMailboxes;
+                if (v.Bounds.TryGetValue("MaxMailboxes", out var raw) && raw.Count > 0 && int.TryParse(raw[0]?.ToString(), out var parsed) && parsed > 0)
+                    val = parsed;
+                minBound = minBound is null ? val : Math.Min(minBound.Value, val);
+            }
+            return minBound;
+        }
+        return null;
     }
 
     public void StartReminderScheduler()
@@ -353,6 +449,9 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
                 try
                 {
                     await DeliverBatchAsync(actor, entry.Key, batch, ct).ConfigureAwait(false);
+                    OrgTelemetry.OutboxRecovered.Add(1,
+                        new KeyValuePair<string, object?>("org.name", _spec.Name),
+                        new KeyValuePair<string, object?>("reason", "startup"));
                     recovered += batch.Effects.Count + batch.ReplayEnvelopes.Count;
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
@@ -371,6 +470,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
+        _disposed = true;
         await InternalDelivery.DisposeAsync().ConfigureAwait(false);
         await Timers.DisposeAsync().ConfigureAwait(false);
         ReminderScheduler? remDisp;
@@ -532,6 +632,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
 
             _bundle = nextBundle;
             _spec = nextBundle.Spec;
+            _verifiedMaxMailboxes = ExtractVerifiedMaxMailboxes(nextBundle);
             _kernel = new OrgStepKernel(_spec, _config.TunableOverrides);
             var (nextTierPricing, nextToolPricing) = BuildPricingMaps(_spec, _config);
             Budgets.UpdateRules(_spec.Budgets, nextTierPricing, nextToolPricing);
@@ -618,12 +719,19 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
 
     private void EnqueueForCorrelation(OrgEnvelope env, CancellationToken ct)
     {
+        int parentDepth = _currentHopDepth.Value;
         if (env.Target != "External" && OnEnvelopeScheduled is { } schedule)
             schedule(env, c => DispatchScheduledEnvelopeAsync(env, c));
         else if (_batchAgentEmits.Value is { } batchEmits)
-            batchEmits.Enqueue(env);
+            batchEmits.Enqueue((env, parentDepth));
         else
-            _activeLocalQueue.Value!.Enqueue(() => DispatchEnvelopeAsync(env, ct));
+            _activeLocalQueue.Value!.Enqueue(async () =>
+            {
+                int saved = _currentHopDepth.Value;
+                _currentHopDepth.Value = parentDepth;
+                try { await DispatchEnvelopeAsync(env, ct).ConfigureAwait(false); }
+                finally { _currentHopDepth.Value = saved; }
+            });
     }
 
     private Task ScheduleOrDispatchEnvelopeAsync(
@@ -703,11 +811,16 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
         var prev = _activeLocalQueue.Value;
         var prevBatchEmits = _batchAgentEmits.Value;
         var prevHop = _currentHopCount.Value;
+        var prevCascade = _cascade.Value;
+        var prevDepth = _currentHopDepth.Value;
+        var cascade = prevCascade ?? new CascadeState();
         var local = new Queue<Func<Task>>();
         local.Enqueue(() => DispatchEnvelopeAsync(env, ct, receiverCommitOnly ? [] : null, ingressRoot, stashReplay));
         _activeLocalQueue.Value = local;
         _batchAgentEmits.Value = null;
         _currentHopCount.Value = hopCount;
+        _cascade.Value = cascade;
+        _currentHopDepth.Value = 0;
         try
         {
             while (local.TryDequeue(out var next)) await next().ConfigureAwait(false);
@@ -717,6 +830,10 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
             _activeLocalQueue.Value = prev;
             _batchAgentEmits.Value = prevBatchEmits;
             _currentHopCount.Value = prevHop;
+            _currentHopDepth.Value = prevDepth;
+            _cascade.Value = prevCascade;
+            if (prevCascade is null && cascade.MaxDepth > 0)
+                OrgTelemetry.CascadeDepth.Record(cascade.MaxDepth, new KeyValuePair<string, object?>("org.name", _spec.Name));
         }
     }
 
@@ -747,6 +864,9 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
         var prevHandoff = _handoff.Value;
         var prevTally = _deliveryTally.Value;
         var prevHop = _currentHopCount.Value;
+        var prevCascade = _cascade.Value;
+        var prevDepth = _currentHopDepth.Value;
+        var cascade = prevCascade ?? new CascadeState();
         var local = new Queue<Func<Task>>();
         local.Enqueue(() => DispatchEnvelopeAsync(env, ct, pending, ingressRoot: false, stashReplay: stashReplay));
         _activeLocalQueue.Value = local;
@@ -755,6 +875,8 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
         _deliveryTally.Value = tally;
         _inboxRoot.Value = root;
         _currentHopCount.Value = hopCount;
+        _cascade.Value = cascade;
+        _currentHopDepth.Value = 0;
         if (awaitForwardedCascade) _awaitForwardedCascade.Value = true;
         try
         {
@@ -767,6 +889,10 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
             _handoff.Value = prevHandoff;
             _deliveryTally.Value = prevTally;
             _currentHopCount.Value = prevHop;
+            _currentHopDepth.Value = prevDepth;
+            _cascade.Value = prevCascade;
+            if (prevCascade is null && cascade.MaxDepth > 0)
+                OrgTelemetry.CascadeDepth.Record(cascade.MaxDepth, new KeyValuePair<string, object?>("org.name", _spec.Name));
         }
         var outcome = handoff.Outcome ?? InboxOutcome.Committed;
         // A redelivered root is ignored here, but the delivery that committed it may still own undelivered batches.
@@ -837,53 +963,98 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
     {
         ct.ThrowIfCancellationRequested();
         bool isInternal = _isInternalHop.Value && !ingressRoot;
-        if (_actors.TryGetValue(env.Target, out var actor))
-        {
-            if (stashReplay)
-            {
-                await ReplayStashedEnvelopeAsync(actor, ActorKeyFor(actor, env.Payload), env, ct, descendants).ConfigureAwait(false);
-                return;
-            }
-            // Payloads arrive from JSON (ingress, persisted batches, cluster forwarding); restore declared field types.
-            await DispatchToActorViaKernelAsync(actor, OrgValueTypes.CoerceEnvelope(env, _messages), ct, descendants, ingressRoot);
-        }
-        else if (_agents.TryGetValue(env.Target, out var agent))
-        {
-            using var targetPermit = await InternalDelivery.AcquireTargetPermitOrDeferAsync(
-                env.Target, isInternal, _isRetryDelivery.Value, ct).ConfigureAwait(false);
-            using var threadWaiter = ingressRoot ? EnterAgentThreadWait(agent, env) : null;
-            await DispatchToAgentAsync(env.CorrelationId, env.EnvelopeId, env.Sender, agent, env.MsgType, env.Payload, ct, threadWaiter);
-            ReportOutcome(env.EnvelopeId, InboxOutcome.AgentCompleted);
-        }
-        else if (env.Target == "External")
-        {
-            var coerced = OrgValueTypes.CoerceEnvelope(env, _messages);
-            var extOut = new ExternalOutputEvent(
-                DateTimeOffset.UtcNow,
-                coerced.EnvelopeId,
-                coerced.CorrelationId,
-                coerced.Sender,
-                coerced.MsgType,
-                new Dictionary<string, object?>(coerced.Payload, StringComparer.Ordinal),
-                coerced.RootEnvelopeId ?? _inboxRoot.Value);
-            if (DeliverExternalOutput is { } deliveries)
-                foreach (Func<ExternalOutputEvent, CancellationToken, Task> deliver in deliveries.GetInvocationList())
-                    await deliver(extOut, ct).ConfigureAwait(false);
-            lock (_externalOutputs)
-            {
-                if (_externalOutputs.Count >= MaxInMemoryLogEntries)
-                    _externalOutputs.RemoveRange(0, _externalOutputs.Count - MaxInMemoryLogEntries + 1);
-                _externalOutputs.Add(extOut);
-            }
-            try { OnExternalOutput?.Invoke(extOut); } catch { /* observer exceptions never disrupt runtime */ }
+        bool isRootCascade = _cascade.Value is null;
+        var cascade = isRootCascade ? new CascadeState() : _cascade.Value!;
+        if (isRootCascade) _cascade.Value = cascade;
 
-            EmitNodeStatus(coerced.CorrelationId, "External", "success", coerced.MsgType);
-            RecordFlight(coerced.CorrelationId, coerced.Sender, "EXTERNAL_OUT", $"{coerced.MsgType}({FormatMap(coerced.Payload)})");
-        }
-        else
+        int prevDepth = _currentHopDepth.Value;
+        int hopDepth = prevDepth + 1;
+        _currentHopDepth.Value = hopDepth;
+        cascade.RecordDepth(hopDepth);
+
+        int? activeMaxMailboxes = _verifiedMaxMailboxes;
+        if (_actors.TryGetValue(env.Target, out var actorForBound)
+            && _drainingInstances.TryGetValue($"{actorForBound.Name}::{ActorKeyFor(actorForBound, env.Payload)}", out var pinnedForBound))
+            activeMaxMailboxes = ExtractVerifiedMaxMailboxes(pinnedForBound.Bundle);
+
+        if (activeMaxMailboxes is int maxMb && hopDepth > maxMb && cascade.TryMarkBoundExceeded())
+            RecordFlight(env.CorrelationId, env.Target, "CASCADE_BOUND_EXCEEDED",
+                $"depth={hopDepth} exceeds verified MaxMailboxes={maxMb}");
+
+        string targetKind = _actors.ContainsKey(env.Target) ? "actor"
+            : _agents.ContainsKey(env.Target) ? "agent"
+            : env.Target == "External" ? "external"
+            : "unknown";
+
+        using var deliveryActivity = OrgTelemetry.Source.StartActivity("org.delivery");
+        deliveryActivity?.SetTag("org.name", _spec.Name);
+        deliveryActivity?.SetTag("org.correlation_id", env.CorrelationId);
+        deliveryActivity?.SetTag("org.envelope_id", env.EnvelopeId);
+        deliveryActivity?.SetTag("org.sender", env.Sender);
+        deliveryActivity?.SetTag("org.target", env.Target);
+        deliveryActivity?.SetTag("org.target.kind", targetKind);
+        deliveryActivity?.SetTag("org.msg_type", env.MsgType);
+        deliveryActivity?.SetTag("org.cascade.depth", hopDepth);
+
+        try
         {
-            RecordEmitTargetRemoved(env.CorrelationId, env.Sender, env.Target, env.MsgType);
-            throw new UnknownEmitTargetException(env.Target, env.Sender, env.MsgType, env.CorrelationId);
+            if (_actors.TryGetValue(env.Target, out var actor))
+            {
+                if (stashReplay)
+                {
+                    await ReplayStashedEnvelopeAsync(actor, ActorKeyFor(actor, env.Payload), env, ct, descendants).ConfigureAwait(false);
+                    return;
+                }
+                // Payloads arrive from JSON (ingress, persisted batches, cluster forwarding); restore declared field types.
+                await DispatchToActorViaKernelAsync(actor, OrgValueTypes.CoerceEnvelope(env, _messages), ct, descendants, ingressRoot);
+            }
+            else if (_agents.TryGetValue(env.Target, out var agent))
+            {
+                using var targetPermit = await InternalDelivery.AcquireTargetPermitOrDeferAsync(
+                    env.Target, isInternal, _isRetryDelivery.Value, ct).ConfigureAwait(false);
+                using var threadWaiter = ingressRoot ? EnterAgentThreadWait(agent, env) : null;
+                await DispatchToAgentAsync(env.CorrelationId, env.EnvelopeId, env.Sender, agent, env.MsgType, env.Payload, ct, threadWaiter);
+                ReportOutcome(env.EnvelopeId, InboxOutcome.AgentCompleted);
+            }
+            else if (env.Target == "External")
+            {
+                var coerced = OrgValueTypes.CoerceEnvelope(env, _messages);
+                var extOut = new ExternalOutputEvent(
+                    DateTimeOffset.UtcNow,
+                    coerced.EnvelopeId,
+                    coerced.CorrelationId,
+                    coerced.Sender,
+                    coerced.MsgType,
+                    new Dictionary<string, object?>(coerced.Payload, StringComparer.Ordinal),
+                    coerced.RootEnvelopeId ?? _inboxRoot.Value);
+                if (DeliverExternalOutput is { } deliveries)
+                    foreach (Func<ExternalOutputEvent, CancellationToken, Task> deliver in deliveries.GetInvocationList())
+                        await deliver(extOut, ct).ConfigureAwait(false);
+                lock (_externalOutputs)
+                {
+                    if (_externalOutputs.Count >= MaxInMemoryLogEntries)
+                        _externalOutputs.RemoveRange(0, _externalOutputs.Count - MaxInMemoryLogEntries + 1);
+                    _externalOutputs.Add(extOut);
+                }
+                try { OnExternalOutput?.Invoke(extOut); } catch { /* observer exceptions never disrupt runtime */ }
+
+                EmitNodeStatus(coerced.CorrelationId, "External", "success", coerced.MsgType);
+                RecordFlight(coerced.CorrelationId, coerced.Sender, "EXTERNAL_OUT", $"{coerced.MsgType}({FormatMap(coerced.Payload)})");
+            }
+            else
+            {
+                RecordEmitTargetRemoved(env.CorrelationId, env.Sender, env.Target, env.MsgType);
+                throw new UnknownEmitTargetException(env.Target, env.Sender, env.MsgType, env.CorrelationId);
+            }
+        }
+        finally
+        {
+            _currentHopDepth.Value = prevDepth;
+            if (isRootCascade)
+            {
+                _cascade.Value = null;
+                OrgTelemetry.CascadeDepth.Record(cascade.MaxDepth, new KeyValuePair<string, object?>("org.name", _spec.Name));
+            }
         }
     }
 
@@ -939,13 +1110,31 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
 
             using var targetPermit = await InternalDelivery.AcquireTargetPermitOrDeferAsync(
                 actor.Name, isInternal, _isRetryDelivery.Value, ct).ConfigureAwait(false);
-            IDisposable? keyPermit;
-            using (ingressRoot ? IngressAdmission.EnterKeyWait(lockKey, keyGate.IsBusy) : null)
-                keyPermit = await InternalDelivery.AcquireKeyLockAsync(lockKey, isInternal, _isRetryDelivery.Value, ct).ConfigureAwait(false);
+            IDisposable? keyPermit = null;
             IAsyncDisposable? distLock = null;
+            Interlocked.Increment(ref _deliveryWaiters);
+            OrgTelemetry.DeliveryWaiters.Add(1,
+                new KeyValuePair<string, object?>("org.name", _spec.Name),
+                new KeyValuePair<string, object?>("target.kind", "actor"));
+            long waitStart = Stopwatch.GetTimestamp();
             try
             {
-                distLock = await ActorStore.AcquireDistributedLockAsync(actor.Name, key, ct).ConfigureAwait(false);
+                try
+                {
+                    using (ingressRoot ? IngressAdmission.EnterKeyWait(lockKey, keyGate.IsBusy) : null)
+                        keyPermit = await InternalDelivery.AcquireKeyLockAsync(lockKey, isInternal, _isRetryDelivery.Value, ct).ConfigureAwait(false);
+                    distLock = await ActorStore.AcquireDistributedLockAsync(actor.Name, key, ct).ConfigureAwait(false);
+                }
+                finally
+                {
+                    OrgTelemetry.DeliveryReceiverWait.Record(Stopwatch.GetElapsedTime(waitStart).TotalSeconds,
+                        new KeyValuePair<string, object?>("org.name", _spec.Name),
+                        new KeyValuePair<string, object?>("target.kind", "actor"));
+                    OrgTelemetry.DeliveryWaiters.Add(-1,
+                        new KeyValuePair<string, object?>("org.name", _spec.Name),
+                        new KeyValuePair<string, object?>("target.kind", "actor"));
+                    Interlocked.Decrement(ref _deliveryWaiters);
+                }
 
                 var activeBundle = _bundle;
                 var activeKernel = _kernel;
@@ -1246,6 +1435,9 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
                 try
                 {
                     await DeliverBatchAsync(actorDecl, candidate.Key, batch, ct).ConfigureAwait(false);
+                    OrgTelemetry.OutboxRecovered.Add(1,
+                        new KeyValuePair<string, object?>("org.name", _spec.Name),
+                        new KeyValuePair<string, object?>("reason", "reaper"));
                     recovered++;
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
@@ -1393,8 +1585,11 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
             return;
         }
         var previousQueue = _activeLocalQueue.Value;
+        var prevCascade = _cascade.Value;
+        var cascade = prevCascade ?? new CascadeState();
         var queue = previousQueue ?? new Queue<Func<Task>>();
         _activeLocalQueue.Value = queue;
+        if (prevCascade is null) _cascade.Value = cascade;
         var prevInternal = _isInternalHop.Value;
         var prevRetry = _isRetryDelivery.Value;
         var prevHop = _currentHopCount.Value;
@@ -1431,7 +1626,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
                     {
                         // Losing the lease cancels this token: the new holder owns the remaining effects and the ack.
                         var leaseCt = lease.Token;
-                        var agentEmits = new Queue<OrgEnvelope>();
+                        var agentEmits = new Queue<(OrgEnvelope Envelope, int ParentDepth)>();
                         _batchAgentEmits.Value = agentEmits;
                         _isInternalHop.Value = true;
                         _isRetryDelivery.Value = isRetry;
@@ -1449,7 +1644,12 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
                         // Agent emits live only in memory, so hand each to its receiver before the ack makes the batch unrecoverable.
                         _isInternalHop.Value = false;
                         while (agentEmits.TryDequeue(out var emitted))
-                            await ScheduleOrDispatchEnvelopeAsync(emitted, leaseCt, descendants).ConfigureAwait(false);
+                        {
+                            int savedDepth = _currentHopDepth.Value;
+                            _currentHopDepth.Value = emitted.ParentDepth;
+                            try { await ScheduleOrDispatchEnvelopeAsync(emitted.Envelope, leaseCt, descendants).ConfigureAwait(false); }
+                            finally { _currentHopDepth.Value = savedDepth; }
+                        }
                         await ActorStore.AcknowledgeAsync(actor.Name, key, freshBatch.BatchId, leaseCt).ConfigureAwait(false);
                         lease.MarkAcknowledged();
                         InternalDelivery.MarkAcknowledged($"{actor.Name}\n{key}\n{freshBatch.BatchId}");
@@ -1532,8 +1732,18 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
                     return;
                 }
             }
+            int childParentDepth = _currentHopDepth.Value + 1;
             foreach (var child in descendants)
-                queue.Enqueue(() => DeliverBatchAsync(child.Actor, child.Key, child.Batch, ct));
+            {
+                var capturedChild = child;
+                queue.Enqueue(async () =>
+                {
+                    int saved = _currentHopDepth.Value;
+                    _currentHopDepth.Value = childParentDepth;
+                    try { await DeliverBatchAsync(capturedChild.Actor, capturedChild.Key, capturedChild.Batch, ct).ConfigureAwait(false); }
+                    finally { _currentHopDepth.Value = saved; }
+                });
+            }
             if (previousQueue is null)
                 while (queue.TryDequeue(out var next)) await next().ConfigureAwait(false);
         }
@@ -1543,6 +1753,12 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
             _isInternalHop.Value = prevInternal;
             _isRetryDelivery.Value = prevRetry;
             _currentHopCount.Value = prevHop;
+            if (prevCascade is null)
+            {
+                _cascade.Value = null;
+                if (cascade.MaxDepth > 0)
+                    OrgTelemetry.CascadeDepth.Record(cascade.MaxDepth, new KeyValuePair<string, object?>("org.name", _spec.Name));
+            }
         }
     }
 
@@ -1616,6 +1832,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
         private readonly CancellationTokenSource _stopRenewal = new();
         private readonly CancellationTokenSource _delivery;
         private readonly Task _renewal;
+        private readonly long _acquiredAt = Stopwatch.GetTimestamp();
         private bool _acknowledged;
         private volatile bool _lost;
 
@@ -1654,6 +1871,9 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
                     if (!held)
                     {
                         _lost = true;
+                        OrgTelemetry.OutboxRecovered.Add(1,
+                            new KeyValuePair<string, object?>("org.name", _engine._spec.Name),
+                            new KeyValuePair<string, object?>("reason", "lease_lost"));
                         _engine.RecordFlight(_correlationId, $"{_actorName}[{_key}]", "OUTBOX_LEASE_LOST",
                             $"batch {_batchId} lease was taken by another deliverer; stopping delivery");
                         _delivery.Cancel();
@@ -1670,6 +1890,8 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
             await _renewal.ConfigureAwait(false);
             _stopRenewal.Dispose();
             _delivery.Dispose();
+            OrgTelemetry.DeliveryLeaseHold.Record(Stopwatch.GetElapsedTime(_acquiredAt).TotalSeconds,
+                new KeyValuePair<string, object?>("org.name", _engine._spec.Name));
             try
             {
                 if (!_acknowledged && !_lost)
@@ -1682,6 +1904,21 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
             }
         }
     }
+
+    private static string OutboxEffectKindName(OutboxEffect effect) => effect switch
+    {
+        InvokeIrreversibleToolOutbox => "irreversible_tool",
+        AppendMemoryOutbox => "append_memory",
+        CurateMemoryOutbox => "curate_memory",
+        ScheduleTimerOutbox => "schedule_timer",
+        CancelTimerOutbox => "cancel_timer",
+        ScheduleReminderOutbox => "schedule_reminder",
+        CancelReminderOutbox => "cancel_reminder",
+        EmitMessageOutbox => "emit_message",
+        RequestApprovalOutbox => "request_approval",
+        EscalateOutbox => "escalate",
+        _ => effect.GetType().Name
+    };
 
     private async Task FlushOutboxAsync(
         string corrId,
@@ -1696,6 +1933,9 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
         for (int effectIdx = Math.Max(0, startIndex); effectIdx < batch.Effects.Count; effectIdx++)
         {
             var delivery = batch.Effects[effectIdx];
+            long effStart = Stopwatch.GetTimestamp();
+            try
+            {
             switch (delivery.Effect)
             {
                 case InvokeIrreversibleToolOutbox irr:
@@ -1803,7 +2043,12 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
                             try
                             {
                                 while (agentQueue.TryDequeue(out var emitted))
-                                    await ScheduleOrDispatchEnvelopeAsync(emitted, ct, descendants).ConfigureAwait(false);
+                                {
+                                    int savedDepth = _currentHopDepth.Value;
+                                    _currentHopDepth.Value = emitted.ParentDepth;
+                                    try { await ScheduleOrDispatchEnvelopeAsync(emitted.Envelope, ct, descendants).ConfigureAwait(false); }
+                                    finally { _currentHopDepth.Value = savedDepth; }
+                                }
                             }
                             finally { _isInternalHop.Value = savedInternal; }
                         }
@@ -1862,6 +2107,13 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
                     break;
             }
             onEffectCompleted?.Invoke(effectIdx + 1);
+            }
+            finally
+            {
+                OrgTelemetry.DeliveryEffectLatency.Record(Stopwatch.GetElapsedTime(effStart).TotalSeconds,
+                    new KeyValuePair<string, object?>("org.name", _spec.Name),
+                    new KeyValuePair<string, object?>("effect.kind", OutboxEffectKindName(delivery.Effect)));
+            }
         }
     }
 
@@ -2073,6 +2325,10 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
         string? threadKey = ThreadKeyFor(agent, payload, corrId);
 
         string threadNote = "fresh";
+        if (!string.IsNullOrEmpty(inboundEnvelopeId) && !_agentEnvelopeLru.TryRecordFirstSeen($"{agent.Name}\0{inboundEnvelopeId}"))
+            OrgTelemetry.AgentReruns.Add(1,
+                new KeyValuePair<string, object?>("org.name", _spec.Name),
+                new KeyValuePair<string, object?>("org.agent", agent.Name));
         using var agentActivity = OrgTelemetry.Source.StartActivity("org.agent");
         agentActivity?.SetTag("org.name", _spec.Name);
         agentActivity?.SetTag("org.law_sha256", _bundle.LawSha256);
@@ -2162,10 +2418,28 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
                 if (threadKey is not null)
                 {
                     var sem = _threadLocks.GetOrAdd($"{agent.Name}::{threadKey}", _ => new SemaphoreSlim(1, 1));
-                    await sem.WaitAsync(ct);
-                    ingressThreadWaiter?.Dispose();
-                    threadLock = sem;
-                    distThreadLock = await Threads.AcquireDistributedLockAsync(agent.Name, threadKey, ct).ConfigureAwait(false);
+                    Interlocked.Increment(ref _deliveryWaiters);
+                    OrgTelemetry.DeliveryWaiters.Add(1,
+                        new KeyValuePair<string, object?>("org.name", _spec.Name),
+                        new KeyValuePair<string, object?>("target.kind", "agent"));
+                    long waitStart = Stopwatch.GetTimestamp();
+                    try
+                    {
+                        await sem.WaitAsync(ct);
+                        ingressThreadWaiter?.Dispose();
+                        threadLock = sem;
+                        distThreadLock = await Threads.AcquireDistributedLockAsync(agent.Name, threadKey, ct).ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        OrgTelemetry.DeliveryReceiverWait.Record(Stopwatch.GetElapsedTime(waitStart).TotalSeconds,
+                            new KeyValuePair<string, object?>("org.name", _spec.Name),
+                            new KeyValuePair<string, object?>("target.kind", "agent"));
+                        OrgTelemetry.DeliveryWaiters.Add(-1,
+                            new KeyValuePair<string, object?>("org.name", _spec.Name),
+                            new KeyValuePair<string, object?>("target.kind", "agent"));
+                        Interlocked.Decrement(ref _deliveryWaiters);
+                    }
                 }
                 else
                 {

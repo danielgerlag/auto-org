@@ -30,6 +30,15 @@ def _import_psycopg():
         raise ImportError("PostgreSQL backend requires [postgres] extra: pip install 'autoorg-langgraph[postgres]'") from exc
 
 
+def _open_pg_conn(psycopg_mod: Any, conn_str: str, autocommit: bool = False) -> Any:
+    from ..telemetry import delivery_metrics
+    t0 = time.monotonic()
+    try:
+        return psycopg_mod.connect(conn_str, autocommit=autocommit)
+    finally:
+        delivery_metrics().record_db_pool_wait(time.monotonic() - t0)
+
+
 def _deterministic_local_vector(text: str, dims: int) -> list[float]:
     v = [0.0] * dims
     if dims <= 0:
@@ -56,7 +65,7 @@ class PostgresActorStateStore(ActorStateStore):
     def __init__(self, connection_string: str) -> None:
         self._psycopg = _import_psycopg()
         self._conn_str = connection_string
-        with self._psycopg.connect(self._conn_str, autocommit=True) as conn:
+        with _open_pg_conn(self._psycopg, self._conn_str, autocommit=True) as conn:
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS autoorg_actors (
@@ -83,12 +92,12 @@ class PostgresActorStateStore(ActorStateStore):
             )
 
     def load_all(self) -> list[PersistedActorEntry]:
-        with self._psycopg.connect(self._conn_str) as conn:
+        with _open_pg_conn(self._psycopg, self._conn_str) as conn:
             rows = conn.execute("SELECT payload_json::text FROM autoorg_actors").fetchall()
         return [_deserialize_entry(json.loads(raw_json)) for (raw_json,) in rows]
 
     def load_one(self, actor_name: str, key: str) -> PersistedActorEntry | None:
-        with self._psycopg.connect(self._conn_str) as conn:
+        with _open_pg_conn(self._psycopg, self._conn_str) as conn:
             row = conn.execute(
                 "SELECT payload_json::text FROM autoorg_actors WHERE actor_name = %s AND actor_key = %s",
                 (actor_name, key),
@@ -100,7 +109,7 @@ class PostgresActorStateStore(ActorStateStore):
     @contextmanager
     def acquire_distributed_lock(self, actor_name: str, key: str):
         lock_key = f"autoorg:actor:{actor_name}:{key}"
-        conn = self._psycopg.connect(self._conn_str, autocommit=True)
+        conn = _open_pg_conn(self._psycopg, self._conn_str, autocommit=True)
         try:
             conn.execute("SELECT pg_advisory_lock(hashtext(%s))", (lock_key,))
             try:
@@ -115,7 +124,7 @@ class PostgresActorStateStore(ActorStateStore):
 
     def load_stale_pending_outboxes(self, min_age_seconds: float = 3.0) -> list[PersistedActorEntry]:
         entries: list[PersistedActorEntry] = []
-        with self._psycopg.connect(self._conn_str, autocommit=True) as conn:
+        with self._open_conn(autocommit=True) as conn:
             rows = conn.execute(
                 """
                 SELECT jsonb_set(payload_json, '{pending_batches}',
@@ -137,9 +146,27 @@ class PostgresActorStateStore(ActorStateStore):
             entries.append(_deserialize_entry(json.loads(raw)))
         return entries
 
+    def _open_conn(self, autocommit: bool = False) -> Any:
+        return _open_pg_conn(self._psycopg, self._conn_str, autocommit=autocommit)
+
+    def get_pending_outbox_stats(self) -> tuple[int, float]:
+        with self._open_conn(autocommit=True) as conn:
+            row = conn.execute(
+                """
+                SELECT COUNT(*)::bigint,
+                       COALESCE(EXTRACT(EPOCH FROM (NOW() - MIN((b->>'created_at_utc')::timestamptz))), 0)::double precision
+                FROM autoorg_actors,
+                     LATERAL jsonb_array_elements(payload_json->'pending_batches') AS b
+                WHERE jsonb_array_length(payload_json->'pending_batches') > 0
+                """
+            ).fetchone()
+        if not row:
+            return (0, 0.0)
+        return (int(row[0] or 0), max(0.0, float(row[1] or 0.0)))
+
     def commit(self, actor_name: str, key: str, state: ActorInstanceState, batch: dict[str, Any] | None) -> None:
         payload = serialize_actor_entry(PersistedActorEntry(actor_name, key, state, [batch] if batch else []))
-        with self._psycopg.connect(self._conn_str) as conn:
+        with _open_pg_conn(self._psycopg, self._conn_str) as conn:
             conn.execute(
                 """
                 INSERT INTO autoorg_actors (actor_name, actor_key, payload_json, updated_at)
@@ -158,7 +185,7 @@ class PostgresActorStateStore(ActorStateStore):
             )
 
     def acknowledge(self, actor_name: str, key: str, batch_id: str, owner: str | None = None) -> None:
-        with self._psycopg.connect(self._conn_str) as conn:
+        with _open_pg_conn(self._psycopg, self._conn_str) as conn:
             conn.execute("""UPDATE autoorg_actors
                 SET payload_json=jsonb_set(payload_json,'{pending_batches}',
                     (SELECT COALESCE(jsonb_agg(batch),'[]'::jsonb)
@@ -192,7 +219,7 @@ class PostgresActorStateStore(ActorStateStore):
             )
 
     def try_claim_batch(self, actor_name: str, key: str, batch_id: str, owner: str, lease_sec: float) -> bool:
-        with self._psycopg.connect(self._conn_str, autocommit=True) as conn:
+        with _open_pg_conn(self._psycopg, self._conn_str, autocommit=True) as conn:
             row = conn.execute(
                 """
                 INSERT INTO autoorg_outbox_claims (actor_name, actor_key, batch_id, claimed_by, claimed_until)
@@ -208,7 +235,7 @@ class PostgresActorStateStore(ActorStateStore):
         return row is not None
 
     def release_batch_claim(self, actor_name: str, key: str, batch_id: str, owner: str) -> None:
-        with self._psycopg.connect(self._conn_str, autocommit=True) as conn:
+        with _open_pg_conn(self._psycopg, self._conn_str, autocommit=True) as conn:
             conn.execute(
                 "DELETE FROM autoorg_outbox_claims WHERE actor_name=%s AND actor_key=%s AND batch_id=%s AND claimed_by=%s",
                 (actor_name, key, batch_id, owner),
@@ -261,7 +288,7 @@ class PostgresThreadStore(ThreadStore):
         self._conn_str = connection_string
         self._ttl = timedelta(hours=ttl_hours) if ttl_hours else None
         self.backend_description = f"postgres (ttl={ttl_hours}h)" if ttl_hours else "postgres"
-        with self._psycopg.connect(self._conn_str, autocommit=True) as conn:
+        with _open_pg_conn(self._psycopg, self._conn_str, autocommit=True) as conn:
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS autoorg_threads (
@@ -277,7 +304,7 @@ class PostgresThreadStore(ThreadStore):
     @contextmanager
     def acquire_distributed_lock(self, agent_name: str, thread_key: str):
         lock_key = f"autoorg:thread:{agent_name}:{thread_key}"
-        with self._psycopg.connect(self._conn_str, autocommit=True) as conn:
+        with _open_pg_conn(self._psycopg, self._conn_str, autocommit=True) as conn:
             conn.execute("SELECT pg_advisory_lock(hashtext(%s))", (lock_key,))
             try:
                 yield
@@ -285,7 +312,7 @@ class PostgresThreadStore(ThreadStore):
                 conn.execute("SELECT pg_advisory_unlock(hashtext(%s))", (lock_key,))
 
     def load(self, agent_name: str, thread_key: str) -> list[dict[str, Any]] | None:
-        with self._psycopg.connect(self._conn_str, autocommit=True) as conn:
+        with _open_pg_conn(self._psycopg, self._conn_str, autocommit=True) as conn:
             row = conn.execute(
                 "SELECT session_json::text, saved_at FROM autoorg_threads WHERE agent_name = %s AND thread_key = %s",
                 (agent_name, thread_key),
@@ -301,7 +328,7 @@ class PostgresThreadStore(ThreadStore):
 
     def save(self, agent_name: str, thread_key: str, history: list[dict[str, Any]]) -> None:
         payload = json.dumps({"history": history})
-        with self._psycopg.connect(self._conn_str, autocommit=True) as conn:
+        with _open_pg_conn(self._psycopg, self._conn_str, autocommit=True) as conn:
             conn.execute(
                 """
                 INSERT INTO autoorg_threads (agent_name, thread_key, session_json, saved_at)
@@ -314,7 +341,7 @@ class PostgresThreadStore(ThreadStore):
             )
 
     def delete(self, agent_name: str, thread_key: str) -> None:
-        with self._psycopg.connect(self._conn_str, autocommit=True) as conn:
+        with _open_pg_conn(self._psycopg, self._conn_str, autocommit=True) as conn:
             conn.execute(
                 "DELETE FROM autoorg_threads WHERE agent_name = %s AND thread_key = %s",
                 (agent_name, thread_key),
@@ -322,7 +349,7 @@ class PostgresThreadStore(ThreadStore):
 
     def list_keys(self, agent_name: str) -> list[str]:
         now = datetime.now(timezone.utc)
-        with self._psycopg.connect(self._conn_str) as conn:
+        with _open_pg_conn(self._psycopg, self._conn_str) as conn:
             rows = conn.execute(
                 "SELECT thread_key, saved_at FROM autoorg_threads WHERE agent_name = %s ORDER BY thread_key",
                 (agent_name,),
@@ -338,7 +365,7 @@ class PostgresKvMemoryBackend(MemoryBackendBase):
         self.store_name = store_name
         self.kind = kind
         self.backend_description = f"postgres_kv ({store_name})"
-        with self._psycopg.connect(self._conn_str, autocommit=True) as conn:
+        with _open_pg_conn(self._psycopg, self._conn_str, autocommit=True) as conn:
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS autoorg_memory_kv (
@@ -360,7 +387,7 @@ class PostgresKvMemoryBackend(MemoryBackendBase):
             )
 
     def read_all(self) -> list[str]:
-        with self._psycopg.connect(self._conn_str) as conn:
+        with _open_pg_conn(self._psycopg, self._conn_str) as conn:
             rows = conn.execute(
                 "SELECT entry_key, content FROM autoorg_memory_kv WHERE store_name = %s ORDER BY entry_key",
                 (self.store_name,),
@@ -371,7 +398,7 @@ class PostgresKvMemoryBackend(MemoryBackendBase):
         if top_k <= 0:
             return []
         if self.kind == "Kv":
-            with self._psycopg.connect(self._conn_str) as conn:
+            with _open_pg_conn(self._psycopg, self._conn_str) as conn:
                 row = conn.execute("SELECT entry_key,content FROM autoorg_memory_kv WHERE store_name=%s AND entry_key=%s",
                                    (self.store_name, query_text.strip())).fetchone()
             if row:
@@ -380,7 +407,7 @@ class PostgresKvMemoryBackend(MemoryBackendBase):
 
     def write_or_append(self, key: str | None, content: str, author: str) -> None:
         ek = key if key is not None else uuid.uuid4().hex
-        with self._psycopg.connect(self._conn_str, autocommit=True) as conn:
+        with _open_pg_conn(self._psycopg, self._conn_str, autocommit=True) as conn:
             conn.execute(
                 """
                 INSERT INTO autoorg_memory_kv (store_name, entry_key, content, author, updated_at)
@@ -392,14 +419,14 @@ class PostgresKvMemoryBackend(MemoryBackendBase):
             )
 
     def propose(self, content: str, author: str) -> None:
-        with self._psycopg.connect(self._conn_str, autocommit=True) as conn:
+        with _open_pg_conn(self._psycopg, self._conn_str, autocommit=True) as conn:
             conn.execute(
                 "INSERT INTO autoorg_memory_staged (store_name, author, content) VALUES (%s, %s, %s)",
                 (self.store_name, author, content),
             )
 
     def peek_staged(self) -> list[tuple[str, str]]:
-        with self._psycopg.connect(self._conn_str) as conn:
+        with _open_pg_conn(self._psycopg, self._conn_str) as conn:
             rows = conn.execute(
                 "SELECT author, content FROM autoorg_memory_staged WHERE store_name = %s ORDER BY id",
                 (self.store_name,),
@@ -407,11 +434,11 @@ class PostgresKvMemoryBackend(MemoryBackendBase):
         return [(a, c) for a, c in rows]
 
     def clear_staged(self) -> None:
-        with self._psycopg.connect(self._conn_str, autocommit=True) as conn:
+        with _open_pg_conn(self._psycopg, self._conn_str, autocommit=True) as conn:
             conn.execute("DELETE FROM autoorg_memory_staged WHERE store_name = %s", (self.store_name,))
 
     def curate_staged(self, pred: Callable[[str], bool] | None = None) -> int:
-        with self._psycopg.connect(self._conn_str) as conn:
+        with _open_pg_conn(self._psycopg, self._conn_str) as conn:
             conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"curate:{self.store_name}",))
             rows = conn.execute(
                 "SELECT id, author, content FROM autoorg_memory_staged WHERE store_name = %s ORDER BY id FOR UPDATE",
@@ -431,7 +458,7 @@ class PostgresKvMemoryBackend(MemoryBackendBase):
     def curate_staged_at_index(self, index: int, promote: bool) -> int:
         if index < 0:
             return 0
-        with self._psycopg.connect(self._conn_str) as conn:
+        with _open_pg_conn(self._psycopg, self._conn_str) as conn:
             conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"curate:{self.store_name}",))
             row = conn.execute(
                 "SELECT id, author, content FROM autoorg_memory_staged WHERE store_name = %s ORDER BY id OFFSET %s LIMIT 1 FOR UPDATE",
@@ -457,7 +484,7 @@ class PostgresKvMemoryBackend(MemoryBackendBase):
     def curate_matching_staged(self, entry: str, curator: str) -> int:
         if entry == "*":
             return self.curate_staged()
-        with self._psycopg.connect(self._conn_str) as conn:
+        with _open_pg_conn(self._psycopg, self._conn_str) as conn:
             conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"curate:{self.store_name}",))
             row = conn.execute(
                 "SELECT id, author FROM autoorg_memory_staged WHERE store_name = %s AND content = %s ORDER BY id LIMIT 1 FOR UPDATE",
@@ -497,7 +524,7 @@ class PostgresPgVectorMemoryBackend(MemoryBackendBase):
         self.store_name = store_name
         self.kind = "Semantic"
         self.backend_description = f"postgres_pgvector ({store_name}, dims={dimensions})"
-        with self._psycopg.connect(self._conn_str, autocommit=True) as conn:
+        with _open_pg_conn(self._psycopg, self._conn_str, autocommit=True) as conn:
             conn.execute("CREATE EXTENSION IF NOT EXISTS vector")
             conn.execute(
                 """
@@ -526,7 +553,7 @@ class PostgresPgVectorMemoryBackend(MemoryBackendBase):
         return _deterministic_local_vector(text, self._dims)
 
     def read_all(self) -> list[str]:
-        with self._psycopg.connect(self._conn_str) as conn:
+        with _open_pg_conn(self._psycopg, self._conn_str) as conn:
             rows = conn.execute(
                 "SELECT content FROM autoorg_memory_vectors WHERE store_name = %s ORDER BY id",
                 (self.store_name,),
@@ -537,7 +564,7 @@ class PostgresPgVectorMemoryBackend(MemoryBackendBase):
         if top_k <= 0:
             return []
         vlit = _fmt_vec(self._embed(query_text))
-        with self._psycopg.connect(self._conn_str) as conn:
+        with _open_pg_conn(self._psycopg, self._conn_str) as conn:
             rows = conn.execute(
                 "SELECT content FROM autoorg_memory_vectors WHERE store_name = %s ORDER BY embedding <=> %s::vector LIMIT %s",
                 (self.store_name, vlit, top_k),
@@ -547,7 +574,7 @@ class PostgresPgVectorMemoryBackend(MemoryBackendBase):
     def write_or_append(self, key: str | None, content: str, author: str) -> None:
         vlit = _fmt_vec(self._embed(content))
         ek = key if key else uuid.uuid4().hex
-        with self._psycopg.connect(self._conn_str, autocommit=True) as conn:
+        with _open_pg_conn(self._psycopg, self._conn_str, autocommit=True) as conn:
             conn.execute(
                 """
                 INSERT INTO autoorg_memory_vectors (store_name, entry_key, content, author, embedding)
@@ -558,14 +585,14 @@ class PostgresPgVectorMemoryBackend(MemoryBackendBase):
             )
 
     def propose(self, content: str, author: str) -> None:
-        with self._psycopg.connect(self._conn_str, autocommit=True) as conn:
+        with _open_pg_conn(self._psycopg, self._conn_str, autocommit=True) as conn:
             conn.execute(
                 "INSERT INTO autoorg_memory_staged (store_name, author, content) VALUES (%s, %s, %s)",
                 (self.store_name, author, content),
             )
 
     def peek_staged(self) -> list[tuple[str, str]]:
-        with self._psycopg.connect(self._conn_str) as conn:
+        with _open_pg_conn(self._psycopg, self._conn_str) as conn:
             rows = conn.execute(
                 "SELECT author, content FROM autoorg_memory_staged WHERE store_name = %s ORDER BY id",
                 (self.store_name,),
@@ -573,11 +600,11 @@ class PostgresPgVectorMemoryBackend(MemoryBackendBase):
         return [(a, c) for a, c in rows]
 
     def clear_staged(self) -> None:
-        with self._psycopg.connect(self._conn_str, autocommit=True) as conn:
+        with _open_pg_conn(self._psycopg, self._conn_str, autocommit=True) as conn:
             conn.execute("DELETE FROM autoorg_memory_staged WHERE store_name = %s", (self.store_name,))
 
     def curate_staged(self, pred: Callable[[str], bool] | None = None) -> int:
-        with self._psycopg.connect(self._conn_str) as conn:
+        with _open_pg_conn(self._psycopg, self._conn_str) as conn:
             conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"curate:{self.store_name}",))
             rows = conn.execute(
                 "SELECT id, author, content FROM autoorg_memory_staged WHERE store_name = %s ORDER BY id FOR UPDATE",
@@ -597,7 +624,7 @@ class PostgresPgVectorMemoryBackend(MemoryBackendBase):
     def curate_staged_at_index(self, index: int, promote: bool) -> int:
         if index < 0:
             return 0
-        with self._psycopg.connect(self._conn_str) as conn:
+        with _open_pg_conn(self._psycopg, self._conn_str) as conn:
             conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"curate:{self.store_name}",))
             row = conn.execute(
                 "SELECT id, author, content FROM autoorg_memory_staged WHERE store_name = %s ORDER BY id OFFSET %s LIMIT 1 FOR UPDATE",
@@ -617,7 +644,7 @@ class PostgresPgVectorMemoryBackend(MemoryBackendBase):
     def curate_matching_staged(self, entry: str, curator: str) -> int:
         if entry == "*":
             return self.curate_staged()
-        with self._psycopg.connect(self._conn_str) as conn:
+        with _open_pg_conn(self._psycopg, self._conn_str) as conn:
             conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"curate:{self.store_name}",))
             row = conn.execute(
                 "SELECT id, author FROM autoorg_memory_staged WHERE store_name = %s AND content = %s ORDER BY id LIMIT 1 FOR UPDATE",
@@ -641,7 +668,7 @@ class PostgresHashLogMemoryBackend(MemoryBackendBase):
         self.store_name = store_name
         self.kind = "Log"
         self.backend_description = f"postgres_log ({store_name})"
-        with self._psycopg.connect(self._conn_str, autocommit=True) as conn:
+        with _open_pg_conn(self._psycopg, self._conn_str, autocommit=True) as conn:
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS autoorg_audit_log (
@@ -657,7 +684,7 @@ class PostgresHashLogMemoryBackend(MemoryBackendBase):
             )
 
     def read_all(self) -> list[str]:
-        with self._psycopg.connect(self._conn_str) as conn:
+        with _open_pg_conn(self._psycopg, self._conn_str) as conn:
             rows = conn.execute(
                 "SELECT content FROM autoorg_audit_log WHERE store_name = %s ORDER BY id",
                 (self.store_name,),
@@ -667,14 +694,14 @@ class PostgresHashLogMemoryBackend(MemoryBackendBase):
     def query(self, query_text: str, top_k: int = 5) -> list[str]:
         if top_k <= 0:
             return []
-        with self._psycopg.connect(self._conn_str) as conn:
+        with _open_pg_conn(self._psycopg, self._conn_str) as conn:
             rows = conn.execute("""SELECT content FROM (
                 SELECT id,content FROM autoorg_audit_log WHERE store_name=%s ORDER BY id DESC LIMIT %s
                 ) latest ORDER BY id""", (self.store_name, top_k)).fetchall()
         return [r[0] for r in rows]
 
     def write_or_append(self, key: str | None, content: str, author: str) -> None:
-        with self._psycopg.connect(self._conn_str) as conn:
+        with _open_pg_conn(self._psycopg, self._conn_str) as conn:
             conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (self.store_name,))
             row = conn.execute(
                 "SELECT entry_hash FROM autoorg_audit_log WHERE store_name = %s ORDER BY id DESC LIMIT 1",
@@ -689,7 +716,7 @@ class PostgresHashLogMemoryBackend(MemoryBackendBase):
             conn.commit()
 
     def verify_hash_chain(self) -> bool:
-        with self._psycopg.connect(self._conn_str) as conn:
+        with _open_pg_conn(self._psycopg, self._conn_str) as conn:
             rows = conn.execute(
                 "SELECT author, content, prev_hash, entry_hash FROM autoorg_audit_log WHERE store_name = %s ORDER BY id",
                 (self.store_name,),
@@ -734,7 +761,7 @@ class PostgresReminderStore:
         self._listen_lock = threading.Lock()
         self._listeners: list[Callable[[], None]] = []
         self._listen_thread: threading.Thread | None = None
-        with self._psycopg.connect(self._conn_str) as conn:
+        with _open_pg_conn(self._psycopg, self._conn_str) as conn:
             with conn.cursor() as cur:
                 cur.execute("SELECT pg_advisory_xact_lock(hashtext('autoorg:schema_ddl'))")
                 cur.execute(
@@ -763,7 +790,7 @@ class PostgresReminderStore:
         sched_id = uuid.uuid4().hex[:8]
         after_ms = max(0.0, after_sec * 1000.0)
         period_ms = int(every_sec * 1000.0) if (every_sec and every_sec > 0) else None
-        with self._psycopg.connect(self._conn_str) as conn:
+        with _open_pg_conn(self._psycopg, self._conn_str) as conn:
             with conn.cursor() as cur:
                 cur.execute(
                     """
@@ -782,14 +809,14 @@ class PostgresReminderStore:
             conn.commit()
 
     def cancel(self, actor_name: str, key: str, reminder_name: str) -> None:
-        with self._psycopg.connect(self._conn_str, autocommit=True) as conn:
+        with _open_pg_conn(self._psycopg, self._conn_str, autocommit=True) as conn:
             conn.execute(
                 "DELETE FROM autoorg_reminders WHERE actor_name = %s AND actor_key = %s AND reminder_name = %s",
                 (actor_name, key, reminder_name),
             )
 
     def peek_next_due(self, actor_prefix: str | None = None) -> float | None:
-        with self._psycopg.connect(self._conn_str) as conn:
+        with _open_pg_conn(self._psycopg, self._conn_str) as conn:
             if actor_prefix is None:
                 row = conn.execute("SELECT MIN(next_due_at) FROM autoorg_reminders").fetchone()
             else:
@@ -807,7 +834,7 @@ class PostgresReminderStore:
     def claim_due(self, actor_prefix: str | None = None) -> list[Any]:
         from ..schedulers import DueReminderTick
         claimed: list[DueReminderTick] = []
-        with self._psycopg.connect(self._conn_str) as conn:
+        with _open_pg_conn(self._psycopg, self._conn_str) as conn:
             with conn.cursor() as cur:
                 if actor_prefix is None:
                     cur.execute(
@@ -851,7 +878,7 @@ class PostgresReminderStore:
     def complete(self, tick: Any) -> None:
         match = (tick.actor_name, tick.key, tick.reminder_name, tick.schedule_id, tick.tick_seq - 1)
         where = "WHERE actor_name = %s AND actor_key = %s AND reminder_name = %s AND schedule_id = %s AND tick_seq = %s"
-        with self._psycopg.connect(self._conn_str, autocommit=True) as conn:
+        with _open_pg_conn(self._psycopg, self._conn_str, autocommit=True) as conn:
             if tick.period_sec:
                 conn.execute(
                     f"UPDATE autoorg_reminders SET tick_seq = %s, next_due_at = NOW() + (%s * INTERVAL '1 second') {where}",
@@ -862,7 +889,7 @@ class PostgresReminderStore:
 
     def list_active(self, actor_prefix: str | None = None) -> list[Any]:
         from ..schedulers import ScheduledReminderInfo
-        with self._psycopg.connect(self._conn_str) as conn:
+        with _open_pg_conn(self._psycopg, self._conn_str) as conn:
             if actor_prefix is None:
                 rows = conn.execute(
                     "SELECT actor_name, actor_key, reminder_name, correlation_id, next_due_at, period_ms, tick_seq FROM autoorg_reminders ORDER BY next_due_at"
@@ -907,7 +934,7 @@ class PostgresReminderStore:
             def _listen() -> None:
                 while not self._stop_evt.is_set():
                     try:
-                        with self._psycopg.connect(self._conn_str, autocommit=True) as conn:
+                        with _open_pg_conn(self._psycopg, self._conn_str, autocommit=True) as conn:
                             conn.execute(f"LISTEN {self.NOTIFY_CHANNEL}")
                             _fanout()
                             for _ in conn.notifies(timeout=2.0):
@@ -950,7 +977,7 @@ class PostgresInboxStore:
         self._listen_thread: threading.Thread | None = None
         self._depth_lock = threading.Lock()
         self._scope_depth: dict[str, tuple[int, float]] = {}
-        with self._psycopg.connect(self._conn_str) as conn:
+        with _open_pg_conn(self._psycopg, self._conn_str) as conn:
             conn.execute("SELECT pg_advisory_xact_lock(hashtext('autoorg:schema_ddl'))")
             conn.execute(
                 """
@@ -1018,7 +1045,7 @@ class PostgresInboxStore:
         return int(round(sec * 1000.0))
 
     def _connect(self, autocommit: bool = False) -> Any:
-        return self._psycopg.connect(self._conn_str, autocommit=autocommit)
+        return _open_pg_conn(self._psycopg, self._conn_str, autocommit=autocommit)
 
     @staticmethod
     def _load(conn: Any, scope: str, envelope_id: str, for_update: bool = False) -> InboxEntry | None:
@@ -1462,7 +1489,7 @@ class PostgresInboxStore:
             def listen() -> None:
                 while not self._stop_evt.is_set():
                     try:
-                        with self._psycopg.connect(self._conn_str, autocommit=True) as conn:
+                        with _open_pg_conn(self._psycopg, self._conn_str, autocommit=True) as conn:
                             conn.execute(f"LISTEN {self.NOTIFY_CHANNEL}")
                             while not self._stop_evt.is_set():
                                 for note in conn.notifies(timeout=1.0):
