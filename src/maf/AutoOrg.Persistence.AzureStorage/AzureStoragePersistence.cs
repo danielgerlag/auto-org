@@ -41,6 +41,13 @@ public static class AzureStoragePersistence
             return new AzureTableReminderStore(conn, table);
         });
 
+        InboxStoreFactory.Register("azure_table", (binding, _) =>
+        {
+            var conn = RequireOption(binding.Options, "connection_string", "inbox.azure_table");
+            var table = binding.Options?.GetValueOrDefault("inbox_table") ?? "AutoOrgInbox";
+            return new DocumentInboxStore(new AzureTableInboxDocumentStore(conn, table));
+        });
+
         AgentThreadStoreFactory.Register("azure_table", (binding, _) =>
         {
             var conn = RequireOption(binding.Options, "connection_string", "threads.azure_table");
@@ -710,5 +717,139 @@ public sealed class AzureTableReminderStore : IReminderStore
         if (ct.CanBeCanceled)
             ct.Register(() => { lock (_lock) _wakeupListeners.Remove(onEarlierDue); });
         return Task.CompletedTask;
+    }
+}
+
+/// <summary>
+/// <see cref="IInboxDocumentStore"/> on one Azure Table (default <c>AutoOrgInbox</c>): partition key and row key are the
+/// document's partition and id, fields are entity properties (<c>long</c> as <c>Edm.Int64</c>), and strings longer than
+/// 30,000 UTF-16 code units (never split inside a surrogate pair) continue in <c>{field}__1</c>, <c>{field}__2</c>, … properties. Batches are entity group transactions.
+/// </summary>
+public sealed class AzureTableInboxDocumentStore : IInboxDocumentStore
+{
+    private const int ChunkChars = 30_000;
+    private readonly TableClient _table;
+
+    public AzureTableInboxDocumentStore(string connectionString, string tableName = "AutoOrgInbox")
+    {
+        _table = new TableClient(connectionString, tableName);
+        _table.CreateIfNotExists();
+    }
+
+    private static TableEntity ToEntity(string pk, string id, IReadOnlyDictionary<string, object?> fields)
+    {
+        var e = new TableEntity(pk, id);
+        foreach (var (k, v) in fields)
+        {
+            switch (v)
+            {
+                case null:
+                    break;
+                case string s when s.Length > ChunkChars:
+                    var parts = DocumentInboxStore.SplitUtf16(s, ChunkChars);
+                    for (var n = 0; n < parts.Count; n++)
+                        e[n == 0 ? k : $"{k}__{n}"] = parts[n];
+                    break;
+                case int i:
+                    e[k] = (long)i;
+                    break;
+                default:
+                    e[k] = v;
+                    break;
+            }
+        }
+        return e;
+    }
+
+    private static InboxDocument FromEntity(TableEntity e)
+    {
+        var fields = new Dictionary<string, object?>(StringComparer.Ordinal);
+        foreach (var (k, v) in e)
+        {
+            if (k is "PartitionKey" or "RowKey" or "Timestamp" or "odata.etag" || k.Contains("__", StringComparison.Ordinal)) continue;
+            fields[k] = v switch
+            {
+                int i => (long)i,
+                string s => Joined(e, k, s),
+                _ => v
+            };
+        }
+        return new InboxDocument(e.PartitionKey, e.RowKey, fields, e.ETag.ToString());
+    }
+
+    private static string Joined(TableEntity e, string field, string first)
+    {
+        if (!e.ContainsKey($"{field}__1")) return first;
+        var sb = new StringBuilder(first);
+        for (var n = 1; e.TryGetValue($"{field}__{n}", out var part) && part is string s; n++) sb.Append(s);
+        return sb.ToString();
+    }
+
+    private static string Quote(string s) => "'" + s.Replace("'", "''", StringComparison.Ordinal) + "'";
+
+    private static string Literal(object v) => v switch
+    {
+        string s => Quote(s),
+        long l => $"{l}L",
+        int i => $"{i}L",
+        bool b => b ? "true" : "false",
+        _ => throw new ArgumentOutOfRangeException(nameof(v), v, null)
+    };
+
+    internal static string? Filter(InboxDocumentQuery q)
+    {
+        var clauses = new List<string>();
+        if (q.Pk is not null) clauses.Add($"PartitionKey eq {Quote(q.Pk)}");
+        if (q.PkPrefix is { Length: > 0 } prefix)
+            clauses.Add($"PartitionKey ge {Quote(prefix)} and PartitionKey lt {Quote(prefix[..^1] + (char)(prefix[^1] + 1))}");
+        if (q.IdFrom is not null) clauses.Add($"RowKey ge {Quote(q.IdFrom)}");
+        if (q.IdTo is not null) clauses.Add($"RowKey lt {Quote(q.IdTo)}");
+        foreach (var f in q.Filters ?? [])
+            clauses.Add(f.Op == "in"
+                ? "(" + string.Join(" or ", ((string[])f.Value).Select(v => $"{f.Field} eq {Quote(v)}")) + ")"
+                : $"{f.Field} {f.Op} {Literal(f.Value)}");
+        return clauses.Count == 0 ? null : string.Join(" and ", clauses);
+    }
+
+    public async Task<InboxDocument?> ReadAsync(string pk, string id, CancellationToken ct = default)
+    {
+        var resp = await _table.GetEntityIfExistsAsync<TableEntity>(pk, id, cancellationToken: ct).ConfigureAwait(false);
+        return resp.HasValue ? FromEntity(resp.Value!) : null;
+    }
+
+    public async Task<IReadOnlyList<InboxDocument>> QueryAsync(InboxDocumentQuery query, CancellationToken ct = default)
+    {
+        var list = new List<InboxDocument>();
+        await foreach (var e in _table.QueryAsync<TableEntity>(Filter(query), maxPerPage: query.Take is { } t ? Math.Min(t, 1000) : null, cancellationToken: ct).ConfigureAwait(false))
+        {
+            list.Add(FromEntity(e));
+            if (query.Take is { } take && list.Count >= take) break;
+        }
+        return list;
+    }
+
+    public async Task<bool> TryBatchAsync(string pk, IReadOnlyList<InboxDocumentOp> ops, CancellationToken ct = default)
+    {
+        var actions = ops.Select(op => op.Kind switch
+        {
+            InboxDocumentOpKind.Create => new TableTransactionAction(TableTransactionActionType.Add, ToEntity(pk, op.Id, op.Fields!)),
+            InboxDocumentOpKind.Replace => new TableTransactionAction(TableTransactionActionType.UpdateReplace, ToEntity(pk, op.Id, op.Fields!),
+                op.ETag is null ? ETag.All : new ETag(op.ETag)),
+            InboxDocumentOpKind.Upsert => new TableTransactionAction(TableTransactionActionType.UpsertReplace, ToEntity(pk, op.Id, op.Fields!)),
+            _ => new TableTransactionAction(TableTransactionActionType.Delete, new TableEntity(pk, op.Id), op.ETag is null ? ETag.All : new ETag(op.ETag))
+        }).ToList();
+        try
+        {
+            await _table.SubmitTransactionAsync(actions, ct).ConfigureAwait(false);
+            return true;
+        }
+        catch (TableTransactionFailedException ex) when (ex.Status is 404 or 409 or 412)
+        {
+            return false;
+        }
+        catch (RequestFailedException ex) when (ex.Status is 404 or 409 or 412)
+        {
+            return false;
+        }
     }
 }

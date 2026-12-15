@@ -1,0 +1,45 @@
+{
+  "schema": "autoorg.ingress.v1",
+  "scope": "ExampleOrg",
+  "envelope": {
+    "envelopeId": "ing_5d2c0e1f9a7b44c3a1e0f2b3c4d5e6f7",
+    "correlationId": "corr-42",
+    "sender": "Client",
+    "target": "Orders",
+    "msgType": "PlaceOrder",
+    "payload": {
+      "order_id": "o-17",
+      "quantity": 3,
+      "big": 123456789012,
+      "price": 2.5,
+      "rounded": 3.0,
+      "priority": true,
+      "note": null,
+      "tags": ["a", "b"],
+      "meta": { "source": "web", "attempt": 1 }
+    }
+  },
+  "lane": { "key": "5:actor;6:Orders;4:o-17", "seq": 17 },
+  "admission": {
+    "admittedAtUtc": "2026-12-14T10:00:00.123Z",
+    "ingressPod": "pod-a",
+    "bodySha256": "3f79bb7b435b05321651daefd374cdc681dc06faa65e374e38337b88ca046dea",
+    "lawSha256": "1111111111111111111111111111111111111111111111111111111111111111",
+    "contractSha256": "2222222222222222222222222222222222222222222222222222222222222222",
+    "generation": 3,
+    "traceparent": "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01",
+    "authenticated": "hmac",
+    "responseMode": "sync"
+  },
+  "receiptIdSha256": "9b74c9897bac770ffc029102a200c5de3a1f8f0f0e1c1f6bdfd1e3a7c5d2a8e1",
+  "status": "handed_off",
+  "attempts": 2,
+  "nextAttemptAtUtc": null,
+  "outcome": "committed",
+  "lastError": "transport: owner pod timed out",
+  "executedPod": "pod-b",
+  "outputsComplete": true,
+  "handedOffAtUtc": "2026-12-14T10:00:01.500Z",
+  "completedAtUtc": null,
+  "expiresAtUtc": null
+}

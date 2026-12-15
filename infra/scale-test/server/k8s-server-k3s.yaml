@@ -32,6 +32,9 @@ data:
     admin_api_key = "k3s-scale-admin-key"
     approval_mode = "deferred"
 
+    [ingress]
+    sync_wait_sec = 25
+
   aorg.api.toml: |
     [actors]
     backend = "postgres"
@@ -54,6 +57,9 @@ data:
     [server]
     admin_api_key = "k3s-scale-admin-key"
     approval_mode = "deferred"
+
+    [ingress]
+    sync_wait_sec = 25
 ---
 apiVersion: apps/v1
 kind: Deployment

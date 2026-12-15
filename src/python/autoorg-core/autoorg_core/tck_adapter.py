@@ -6,6 +6,7 @@ in 3 lines of Python by calling `run_stdio_tck_adapter(runtime_name="my-runtime"
 """
 from __future__ import annotations
 
+import base64
 import json
 from pathlib import Path
 import sys
@@ -96,7 +97,7 @@ def handle_tck_request(
         return {
             "runtime": runtime_name,
             "protocolVersion": "1.0",
-            "capabilities": ["bundle", "kernel", "hot_swap", "crash_recovery", "memory", "bindings", "crypto", "shadow", "topology", "budget", "migration", "actor_features"],
+            "capabilities": ["bundle", "kernel", "hot_swap", "crash_recovery", "memory", "bindings", "crypto", "shadow", "topology", "budget", "migration", "actor_features", "ingress_inbox"],
         }
 
     if op == "verify_bundle":
@@ -545,7 +546,77 @@ def handle_tck_request(
             "rescheduledReminderHits": rescheduled_rem_hits,
         }
 
+    inbox_result = _handle_inbox_op(op, p, engine_factory)
+    if inbox_result is not None:
+        return inbox_result
+
     raise ValueError(f"Unsupported TCK op '{op}'")
+
+
+# Durable-inbox TCK sessions (Suite 12), keyed by the harness session id; each owns an engine and an in-memory inbox.
+_INBOX_SESSIONS: dict[str, tuple[Any, Any]] = {}
+
+_REJECTION_DECISIONS = {"idempotency_conflict": "conflict", "lane_full": "lane_full", "scope_full": "scope_full"}
+
+
+def _inbox_session(p: dict[str, Any], engine_factory: Callable[..., Any] | None) -> Any:
+    session = _INBOX_SESSIONS.get(p["session"])
+    if session is None:
+        if engine_factory is None:
+            raise RuntimeError("inbox_admit requires an engine_factory")
+        from .inbox_stores import InMemoryInboxStore
+        from .ingress_inbox import IngressInbox
+        engine = engine_factory(p["bundle"], Path(p["bindingsPath"]))
+        session = _INBOX_SESSIONS[p["session"]] = (engine, IngressInbox(engine, InMemoryInboxStore(), engine.bindings.get("ingress")))
+    return session[1]
+
+
+def _handle_inbox_op(op: str, p: dict[str, Any], engine_factory: Callable[..., Any] | None) -> dict[str, Any] | None:
+    from .ingress_inbox import (
+        IngressRejectedError, IngressSubmission, derive_receipt_id, hash_receipt, ingress_lane, parse_entry, serialize_entry,
+    )
+    if op == "ingress_lane":
+        return {"lane": ingress_lane(p["bundle"]["ir"], p["target"], p.get("payload") or {}, p["envelopeId"], p["correlationId"])}
+    if op == "inbox_codec":
+        return {"serialized": serialize_entry(parse_entry(p["entry"]))}
+    if op == "inbox_receipt_id":
+        receipt_id = derive_receipt_id(base64.b64decode(p["secretBase64"]), p["scope"], p["envelopeId"])
+        return {"receiptId": receipt_id, "receiptIdSha256": hash_receipt(receipt_id)}
+    if op == "inbox_admit":
+        inbox = _inbox_session(p, engine_factory)
+        e = p["envelope"]
+        env = OrgEnvelope(e["envelopeId"], e["correlationId"], e["sender"], e["target"], e["msgType"], dict(e.get("payload") or {}))
+        try:
+            admitted = inbox.admit(IngressSubmission(env, p["bodySha256"], "tck"))
+        except IngressRejectedError as exc:
+            return {"decision": _REJECTION_DECISIONS.get(exc.code, exc.code), "statusCode": exc.status_code, "code": exc.code,
+                    "retryAfter": exc.retry_after_sec}
+        return {"decision": "duplicate" if admitted.duplicate else "admitted", "receiptId": admitted.receipt_id,
+                "lanePosition": admitted.lane_position, "laneKey": admitted.entry.lane_key, "status": admitted.entry.status}
+    if op == "inbox_drain_step":
+        inbox = _INBOX_SESSIONS[p["session"]][1]
+        inbox.start()
+        timeout = float(p.get("timeoutMs", 10000)) / 1000.0
+        entries = []
+        for envelope_id in p["envelopeIds"]:
+            e = inbox.wait_for_terminal(envelope_id, timeout)
+            entries.append({"envelopeId": envelope_id, "status": e.status if e else None, "outcome": e.outcome if e else None,
+                            "attempts": e.attempts if e else None})
+        return {"entries": entries}
+    if op == "inbox_status":
+        inbox = _INBOX_SESSIONS[p["session"]][1]
+        entry = inbox.find_by_receipt(p.get("receiptId") or "")
+        return {"found": False} if entry is None else {"found": True, **inbox.receipt(entry, p["receiptId"])}
+    return None
+
+
+def _close_inbox_sessions() -> None:
+    for engine, inbox in _INBOX_SESSIONS.values():
+        inbox.close()
+        close = getattr(engine, "close", None)
+        if close is not None:
+            close()
+    _INBOX_SESSIONS.clear()
 
 
 def run_stdio_tck_adapter(
@@ -568,6 +639,7 @@ def run_stdio_tck_adapter(
             resp = {"id": req_id, "ok": False, "error": {"code": type(exc).__name__, "message": str(exc)}}
         sys.stdout.write(json.dumps(resp) + "\n")
         sys.stdout.flush()
+    _close_inbox_sessions()
 
 
 if __name__ == "__main__":

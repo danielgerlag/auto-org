@@ -92,13 +92,15 @@ public sealed record FlightEvent(
     int InputTokens = 0,
     int OutputTokens = 0);
 
+/// <summary>An `emit … -> External`. <see cref="RootEnvelopeId"/> is the durable inbox entry whose cascade emitted it, when known.</summary>
 public sealed record ExternalOutputEvent(
     DateTimeOffset Timestamp,
     string EnvelopeId,
     string CorrelationId,
     string Sender,
     string MsgType,
-    IReadOnlyDictionary<string, object?> Payload);
+    IReadOnlyDictionary<string, object?> Payload,
+    string? RootEnvelopeId = null);
 
 public sealed record RealtimeOrgSignal(
     string Type, // "packet" | "node_status" | "actor_state" | "memory_state" | "flight"

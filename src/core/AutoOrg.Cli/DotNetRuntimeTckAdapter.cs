@@ -57,7 +57,7 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
                 {
                     ["runtime"] = "dotnet-maf-runtime/10.0",
                     ["protocolVersion"] = "1.0",
-                    ["capabilities"] = new JsonArray("bundle", "kernel", "hot_swap", "crash_recovery", "memory", "bindings", "crypto", "shadow", "topology", "budget", "migration", "actor_features")
+                    ["capabilities"] = new JsonArray("bundle", "kernel", "hot_swap", "crash_recovery", "memory", "bindings", "crypto", "shadow", "topology", "budget", "migration", "actor_features", "ingress_inbox")
                 }),
                 "verify_bundle" => HandleVerifyBundle(p),
                 "step_turn" => HandleStepTurn(p),
@@ -71,6 +71,12 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
                 "budget_test" => HandleBudgetTest(p),
                 "migrate_test" => await HandleMigrateTestAsync(p, ct).ConfigureAwait(false),
                 "actor_features_test" => await HandleActorFeaturesTestAsync(p, ct).ConfigureAwait(false),
+                "ingress_lane" => HandleIngressLane(p),
+                "inbox_codec" => new TckResponse(true, new JsonObject { ["serialized"] = InboxEntryCodec.Serialize(InboxEntryCodec.Parse(p["entry"]!.ToJsonString())) }),
+                "inbox_receipt_id" => HandleInboxReceiptId(p),
+                "inbox_admit" => await HandleInboxAdmitAsync(p, ct).ConfigureAwait(false),
+                "inbox_drain_step" => await HandleInboxDrainStepAsync(p, ct).ConfigureAwait(false),
+                "inbox_status" => await HandleInboxStatusAsync(p, ct).ConfigureAwait(false),
                 _ => new TckResponse(false, null, "UNSUPPORTED_OP", $"Unsupported TCK op '{op}'")
             };
         }
@@ -80,7 +86,117 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
         }
     }
 
-    public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    // Durable-inbox TCK sessions (Suite 12): each owns an engine and an in-memory inbox.
+    private readonly Dictionary<string, (OrgFabricEngine Engine, IngressInbox Inbox)> _inboxSessions = new(StringComparer.Ordinal);
+
+    public async ValueTask DisposeAsync()
+    {
+        foreach (var (engine, inbox) in _inboxSessions.Values)
+        {
+            await inbox.DisposeAsync().ConfigureAwait(false);
+            await engine.DisposeAsync().ConfigureAwait(false);
+        }
+        _inboxSessions.Clear();
+    }
+
+    private static Dictionary<string, object?> UnwrapPayload(JsonNode? node)
+    {
+        using var doc = JsonDocument.Parse(node?.ToJsonString() ?? "{}");
+        return doc.RootElement.EnumerateObject().ToDictionary(x => x.Name, x => InboxEntryCodec.UnwrapValue(x.Value), StringComparer.Ordinal);
+    }
+
+    private static TckResponse HandleIngressLane(JsonObject p)
+    {
+        var bundle = OrgBundle.FromManifestJson(p["bundle"]!.ToJsonString(), ProofPolicy.UnsafeUnverified);
+        try
+        {
+            return new TckResponse(true, new JsonObject
+            {
+                ["lane"] = IngressLane.For(bundle.Spec, p["target"]!.GetValue<string>(), UnwrapPayload(p["payload"]),
+                    p["envelopeId"]!.GetValue<string>(), p["correlationId"]!.GetValue<string>())
+            });
+        }
+        catch (ArgumentException ex)
+        {
+            return new TckResponse(false, null, "UNKNOWN_TARGET", ex.Message);
+        }
+    }
+
+    private static TckResponse HandleInboxReceiptId(JsonObject p)
+    {
+        var secret = Convert.FromBase64String(p["secretBase64"]!.GetValue<string>());
+        var mac = System.Security.Cryptography.HMACSHA256.HashData(secret, System.Text.Encoding.UTF8.GetBytes(
+            IngressLane.EncodeLengthPrefixed(IngressInbox.ReceiptDomain, p["scope"]!.GetValue<string>(), p["envelopeId"]!.GetValue<string>())));
+        var receiptId = IngressInbox.ReceiptPrefix + Convert.ToHexString(mac.AsSpan(0, 16)).ToLowerInvariant();
+        return new TckResponse(true, new JsonObject { ["receiptId"] = receiptId, ["receiptIdSha256"] = IngressInbox.HashReceipt(receiptId) });
+    }
+
+    private IngressInbox InboxSession(JsonObject p)
+    {
+        var session = p["session"]!.GetValue<string>();
+        if (_inboxSessions.TryGetValue(session, out var existing)) return existing.Inbox;
+        var bundle = OrgBundle.FromManifestJson(p["bundle"]!.ToJsonString(), ProofPolicy.DevBfs);
+        var cfg = OrgRuntimeConfig.FromBindingsFile(p["bindingsPath"]!.GetValue<string>(), bundle.Spec);
+        var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, cfg, [], new AutoApproveHumanHandler());
+        var inbox = new IngressInbox(engine, new InMemoryInboxStore(), cfg.IngressBinding, podId: "tck");
+        _inboxSessions[session] = (engine, inbox);
+        return inbox;
+    }
+
+    private async Task<TckResponse> HandleInboxAdmitAsync(JsonObject p, CancellationToken ct)
+    {
+        var inbox = InboxSession(p);
+        var e = p["envelope"]!.AsObject();
+        var env = new OrgEnvelope(e["envelopeId"]!.GetValue<string>(), e["correlationId"]!.GetValue<string>(), e["sender"]!.GetValue<string>(),
+            e["target"]!.GetValue<string>(), e["msgType"]!.GetValue<string>(), UnwrapPayload(e["payload"]));
+        try
+        {
+            var admitted = await inbox.AdmitAsync(new IngressSubmission(env, p["bodySha256"]!.GetValue<string>(), "tck"), ct).ConfigureAwait(false);
+            return new TckResponse(true, new JsonObject
+            {
+                ["decision"] = admitted.Duplicate ? "duplicate" : "admitted",
+                ["receiptId"] = admitted.ReceiptId,
+                ["lanePosition"] = admitted.LanePosition,
+                ["laneKey"] = admitted.Entry.LaneKey,
+                ["status"] = admitted.Entry.Status
+            });
+        }
+        catch (IngressRejectedException ex)
+        {
+            return new TckResponse(true, new JsonObject
+            {
+                ["decision"] = ex.Code == IngressRejectedException.IdempotencyConflict ? "conflict" : ex.Code,
+                ["statusCode"] = ex.StatusCode,
+                ["code"] = ex.Code,
+                ["retryAfter"] = ex.RetryAfterSeconds
+            });
+        }
+    }
+
+    private async Task<TckResponse> HandleInboxDrainStepAsync(JsonObject p, CancellationToken ct)
+    {
+        var inbox = _inboxSessions[p["session"]!.GetValue<string>()].Inbox;
+        inbox.Start();
+        var timeout = TimeSpan.FromMilliseconds(p["timeoutMs"]?.GetValue<int>() ?? 10_000);
+        var entries = new JsonArray();
+        foreach (var id in p["envelopeIds"]!.AsArray().Select(x => x!.GetValue<string>()))
+        {
+            var entry = await inbox.WaitForTerminalAsync(id, timeout, ct).ConfigureAwait(false);
+            entries.Add(new JsonObject { ["envelopeId"] = id, ["status"] = entry?.Status, ["outcome"] = entry?.Outcome, ["attempts"] = entry?.Attempts });
+        }
+        return new TckResponse(true, new JsonObject { ["entries"] = entries });
+    }
+
+    private async Task<TckResponse> HandleInboxStatusAsync(JsonObject p, CancellationToken ct)
+    {
+        var inbox = _inboxSessions[p["session"]!.GetValue<string>()].Inbox;
+        var receiptId = p["receiptId"]?.GetValue<string>() ?? "";
+        var entry = await inbox.FindByReceiptAsync(receiptId, ct).ConfigureAwait(false);
+        if (entry is null) return new TckResponse(true, new JsonObject { ["found"] = false });
+        var receipt = JsonSerializer.SerializeToNode(await inbox.ReceiptAsync(entry, receiptId, ct).ConfigureAwait(false))!.AsObject();
+        receipt["found"] = true;
+        return new TckResponse(true, receipt);
+    }
 
     private static ProofPolicy ParsePolicy(string? s) => (s ?? "dev_bfs").Trim().ToLowerInvariant() switch
     {

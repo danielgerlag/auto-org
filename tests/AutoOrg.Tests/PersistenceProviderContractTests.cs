@@ -84,6 +84,63 @@ public sealed class PersistenceProviderContractTests
     }
 
     [PersistenceProviderFact]
+    public async Task PostgresOrgRegistryAssignsIncarnations_AndKeepsLegacyRecordsOnTheirOrgId()
+    {
+        var connection = Required("AUTOORG_PERSISTENCE_POSTGRES");
+        var orgId = "inc-" + Guid.NewGuid().ToString("N")[..12];
+        using var registry = new PostgresOrgRegistryStore(connection);
+        try
+        {
+            await IngressInboxTests.AssertIncarnations(registry, orgId);
+
+            await using (var conn = new NpgsqlConnection(connection))
+            {
+                await conn.OpenAsync();
+                await using var cmd = new NpgsqlCommand("UPDATE autoorg_orgs SET incarnation = NULL WHERE org_id = @id", conn);
+                cmd.Parameters.AddWithValue("id", orgId);
+                await cmd.ExecuteNonQueryAsync();
+            }
+            var legacy = (await registry.GetAsync(orgId))!;
+            Assert.Equal((orgId, (string?)null), (legacy.InboxScope, legacy.Incarnation));
+            Assert.Null((await registry.SaveAsync(legacy with { Status = "paused" }, "pause")).Incarnation);
+            Assert.Equal(orgId, (await registry.GetAsync(orgId))!.InboxScope);
+        }
+        finally { await registry.DeleteAsync(orgId); }
+    }
+
+    [PersistenceProviderFact]
+    public async Task PostgresInboxStorePassesTheInboxContractAcrossReplicas()
+    {
+        var connection = Required("AUTOORG_PERSISTENCE_POSTGRES");
+        var scope = "contracts_" + Guid.NewGuid().ToString("N");
+        using var replicaA = new PostgresInboxStore(connection);
+        using var replicaB = new PostgresInboxStore(connection);
+        try
+        {
+            await InboxStoreContract.AssertAll(replicaA, replicaB, scope);
+
+            var woken = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+            await replicaB.StartWakeupListenerAsync(s => { if (s == scope + "-wake") woken.TrySetResult(s); });
+            await Task.Delay(500);
+            await replicaA.TryAdmitAsync(InboxStoreContract.Entry(scope + "-wake", "w1", "W"), new InboxLimits(10, 10));
+            Assert.Equal(scope + "-wake", await woken.Task.WaitAsync(TimeSpan.FromSeconds(10)));
+        }
+        finally
+        {
+            await using var conn = new NpgsqlConnection(connection);
+            await conn.OpenAsync();
+            await using var cleanup = new NpgsqlCommand("""
+                DELETE FROM autoorg_inbox_entries WHERE scope LIKE @s;
+                DELETE FROM autoorg_inbox_lanes WHERE scope LIKE @s;
+                DELETE FROM autoorg_inbox_outputs WHERE scope LIKE @s;
+                DELETE FROM autoorg_inbox_scopes WHERE scope LIKE @s;
+                """, conn);
+            cleanup.Parameters.AddWithValue("s", scope + "%");
+            await cleanup.ExecuteNonQueryAsync();
+        }
+    }
+
+    [PersistenceProviderFact]
     public void PostgresApprovalSignatureLedgerIsSharedAndExpires()
     {
         var connection = Required("AUTOORG_PERSISTENCE_POSTGRES");
@@ -172,6 +229,71 @@ public sealed class PersistenceProviderContractTests
                 """, conn);
             cleanup.Parameters.AddWithValue("s", name); cleanup.ExecuteNonQuery();
         }
+    }
+
+    [PersistenceProviderFact]
+    public async Task AzureTableInboxStorePassesTheInboxContractAcrossReplicas()
+    {
+        var connection = Required("AUTOORG_PERSISTENCE_AZURE");
+        var table = "Inbox" + Guid.NewGuid().ToString("N");
+        try
+        {
+            await DocumentInboxContract(() => new AzureTableInboxDocumentStore(connection, table), "contracts");
+        }
+        finally { await new TableServiceClient(connection).DeleteTableAsync(table); }
+    }
+
+    /// <summary>The shared inbox contract across two replicas plus payloads at the 1 MiB ingress cap.</summary>
+    internal static async Task DocumentInboxContract(Func<IInboxDocumentStore> makeDocs, string scope)
+    {
+        var a = new DocumentInboxStore(makeDocs());
+        var b = new DocumentInboxStore(makeDocs());
+        await InboxStoreContract.AssertAll(a, b, scope);
+        await AssertLargePayloads(a, b, scope + "-big");
+    }
+
+    /// <summary>Payloads at the 1 MiB ingress cap, ASCII and CJK/HTML/emoji text, admit, drain, and round-trip.</summary>
+    internal static async Task AssertLargePayloads(DocumentInboxStore a, DocumentInboxStore b, string scope)
+    {
+        const int cap = 1024 * 1024;
+        const string unit = "東京<&>'+\"\\😀";
+        var texts = new Dictionary<string, string>
+        {
+            ["ascii"] = new string('x', cap - 32),
+            ["mixed"] = string.Concat(Enumerable.Repeat(unit, (cap - 32) / 19))
+        };
+        var limits = new InboxLimits(10, 10);
+        foreach (var (id, text) in texts)
+        {
+            var bodyBytes = 11 + Encoding.UTF8.GetByteCount(text) + text.Count(ch => ch is '"' or '\\');
+            Assert.True(bodyBytes <= cap, $"{id} body is {bodyBytes} bytes");
+            var e = InboxStoreContract.Entry(scope, id, "L");
+            e = e with { Envelope = e.Envelope with { Payload = new Dictionary<string, object?> { ["text"] = text, ["n"] = 1 } } };
+            Assert.Equal(InboxAdmitDecision.Admitted, (await a.TryAdmitAsync(e, limits)).Decision);
+            Assert.Equal(InboxAdmitDecision.Duplicate, (await b.TryAdmitAsync(e, limits)).Decision);
+            Assert.Equal(text, (await b.GetAsync(scope, id))!.Envelope.Payload["text"]);
+        }
+        Assert.Equal(texts.Values, (await b.ListAsync(scope, null, null, 10)).Entries.Select(x => (string)x.Envelope.Payload["text"]!));
+        foreach (var (id, text) in texts)
+        {
+            var claim = Assert.Single(await b.ClaimLaneHeadsAsync(scope, "drain", 1, TimeSpan.FromMinutes(1)));
+            Assert.Equal((id, text), (claim.Entry.EnvelopeId, (string)claim.Entry.Envelope.Payload["text"]!));
+            Assert.True(await b.TransitionAsync(claim, new InboxTransition.Complete(InboxOutcome.Committed, "p", TimeSpan.FromHours(1))));
+            var done = (await a.GetAsync(scope, id))!;
+            Assert.Equal((InboxStatus.Completed, text, 1), (done.Status, (string)done.Envelope.Payload["text"]!, done.Envelope.Payload["n"]));
+        }
+        foreach (var (id, text) in texts)
+        {
+            // An echo of the body: the output document must hold it too.
+            await a.AppendOutputAsync(scope, new InboxOutput($"out-{id}", $"corr-{id}", "Echo", "Echoed",
+                new Dictionary<string, object?> { ["text"] = text, ["n"] = 1 }, DateTimeOffset.UtcNow, id));
+            var output = Assert.Single(await b.ListOutputsAsync(scope, $"corr-{id}", DateTimeOffset.MinValue));
+            Assert.Equal((text, 1, id), ((string)output.Payload["text"]!, output.Payload["n"], output.RootEnvelopeId));
+        }
+        Assert.True(await a.DeleteAsync(scope, "ascii"));
+        Assert.Null(await b.GetAsync(scope, "ascii"));
+        Assert.Equal(0, await b.DeleteScopeAsync(scope));
+        Assert.Null(await a.GetAsync(scope, "mixed"));
     }
 
     [PersistenceProviderFact]
@@ -270,6 +392,20 @@ public sealed class CosmosProviderContractTests
             var store = new CosmosActorStateStore(client, database, container);
             await PersistenceContractTests.AssertActorMutations(store);
             await PersistenceContractTests.AssertCrossProcessBatchLeases(store, new CosmosActorStateStore(client, database, container), "Leases");
+        }
+        finally { await client.GetDatabase(database).GetContainer(container).DeleteContainerAsync(); }
+    }
+
+    [CosmosProviderFact]
+    public async Task CosmosInboxStorePassesTheInboxContractAcrossReplicas()
+    {
+        var connection = Environment.GetEnvironmentVariable("AUTOORG_PERSISTENCE_COSMOS")!;
+        using var client = new CosmosClient(connection, new CosmosClientOptions { ConnectionMode = ConnectionMode.Gateway, LimitToEndpoint = true });
+        const string database = "autoorg";
+        var container = "inbox-" + Guid.NewGuid().ToString("N");
+        try
+        {
+            await PersistenceProviderContractTests.DocumentInboxContract(() => new CosmosInboxDocumentStore(client, database, container), "contracts");
         }
         finally { await client.GetDatabase(database).GetContainer(container).DeleteContainerAsync(); }
     }

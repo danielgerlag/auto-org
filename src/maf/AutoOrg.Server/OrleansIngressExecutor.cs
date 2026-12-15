@@ -1,0 +1,74 @@
+using System.Text.Json;
+using AutoOrg.Core;
+using AutoOrg.Runtime;
+using AutoOrg.Runtime.Maf;
+using AutoOrg.Runtime.Orleans;
+using Orleans;
+
+namespace AutoOrg.Server;
+
+/// <summary>
+/// Delivers an Orleans lane head: actor targets through <see cref="OrleansOrgRouter"/> (which returns after the
+/// receiver's outbox flush), agent targets in this silo's engine, as the synchronous Orleans ingress does. Preflight
+/// re-runs against the bundle first, so a target the bundle no longer allows fails without a retry.
+/// </summary>
+public sealed class OrleansIngressExecutor(IGrainFactory grains, OrgFabricEngine engine, string podId) : IIngressLaneExecutor
+{
+    public async Task<IngressExecution> ExecuteAsync(InboxEntry entry, CancellationToken ct)
+    {
+        var env = entry.Envelope;
+        var spec = engine.ActiveBundle.Spec;
+        if (!ExternalIngressGuard.ValidateTarget(spec, env.Target, out var targetErr))
+            return IngressExecution.Fail(InboxOutcome.TargetRemoved, targetErr);
+        if (!ExternalIngressGuard.Validate(spec, env.Sender, env.MsgType, out var aclErr)
+            || !ExternalIngressGuard.ValidateRoute(spec, env.Target, env.Sender, env.MsgType, out aclErr))
+            return IngressExecution.Fail(InboxOutcome.AclDenied, aclErr);
+
+        try
+        {
+            if (spec.Actors.FirstOrDefault(a => a.Name == env.Target) is { } actor)
+            {
+                var key = actor.KeyBy is not null && env.Payload.TryGetValue(actor.KeyBy.Name, out var kv) && kv is not null
+                    ? kv.ToString()! : "__singleton__";
+                var dto = new OrleansEnvelopeDto
+                {
+                    EnvelopeId = env.EnvelopeId,
+                    CorrelationId = env.CorrelationId,
+                    Sender = env.Sender,
+                    Target = env.Target,
+                    MsgType = env.MsgType,
+                    PayloadJson = env.Payload.ToDictionary(k => k.Key, k => JsonSerializer.Serialize(k.Value), StringComparer.Ordinal),
+                    InboxRootEnvelopeId = env.EnvelopeId
+                };
+                var outcome = await OrleansOrgRouter.DeliverAsync(grains, actor, key, dto).ConfigureAwait(false);
+                return IngressExecution.Completed(MapOutcome(outcome, actor), podId);
+            }
+            // The handoff reports the receiver's outcome: an agent whose budget refused the root fails it (422), like the
+            // inbox dispatcher does, instead of completing it.
+            var handoff = await engine.SubmitExternalWithHandoffAsync(
+                env with { Payload = new Dictionary<string, object?>(env.Payload, StringComparer.Ordinal) }, ct).ConfigureAwait(false);
+            if (handoff.Outcome == InboxOutcome.BudgetExceeded)
+                return IngressExecution.Fail(InboxOutcome.BudgetExceeded, IngressDispatcher.BudgetExceededError(env));
+            if (handoff.Pending.Count > 0) await engine.DeliverPendingAsync(handoff, ct).ConfigureAwait(false);
+            return IngressExecution.Completed(handoff.Outcome == InboxOutcome.Committed ? InboxOutcome.AgentCompleted : handoff.Outcome, podId);
+        }
+        catch (OrgSecurityViolationException ex)
+        {
+            return IngressExecution.Fail(IngressDispatcher.ClassifyViolation(ex.Message), ex.Message);
+        }
+        catch (OrgAclDeniedException ex)
+        {
+            return IngressExecution.Fail(InboxOutcome.AclDenied, ex.Message);
+        }
+    }
+
+    /// <summary>Grain step names to the shared outcome vocabulary.</summary>
+    public static string MapOutcome(string grainOutcome, ActorDecl actor) => grainOutcome switch
+    {
+        "Committed" => actor.IsStateless ? InboxOutcome.StatelessCompleted : InboxOutcome.Committed,
+        "DuplicateIgnored" => InboxOutcome.DuplicateIgnored,
+        "GuardBlocked" or "ApprovalGateExpired" => InboxOutcome.GuardBlocked,
+        "Stashed" => InboxOutcome.Stashed,
+        _ => InboxOutcome.Committed
+    };
+}

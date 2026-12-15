@@ -17,6 +17,7 @@ _MEMORY_REGISTRY: dict[str, Callable[..., Any]] = {}
 _ACTOR_REGISTRY: dict[str, Callable[..., Any]] = {}
 _THREAD_REGISTRY: dict[str, Callable[..., Any]] = {}
 _REMINDER_REGISTRY: dict[str, Callable[..., Any]] = {}
+_INBOX_REGISTRY: dict[str, Callable[..., Any]] = {}
 _ENTRY_POINTS_LOADED = False
 
 
@@ -38,6 +39,11 @@ def register_thread_store(name: str, factory: Callable[..., Any]) -> None:
 def register_reminder_store(name: str, factory: Callable[..., Any]) -> None:
     """Register a custom reminder store factory: `(cfg, base_dir) -> ReminderStore`."""
     _REMINDER_REGISTRY[name.strip().lower()] = factory
+
+
+def register_inbox_store(name: str, factory: Callable[..., Any]) -> None:
+    """Register a custom durable ingress inbox store factory: `(cfg, base_dir) -> InboxStore`."""
+    _INBOX_REGISTRY[name.strip().lower()] = factory
 
 
 def _ensure_entry_points_loaded() -> None:
@@ -144,12 +150,38 @@ def resolve_reminder_store(backend_name: str, cfg: dict[str, Any], base_dir: Pat
     return None
 
 
+def has_inbox_store(backend_name: str) -> bool:
+    _ensure_entry_points_loaded()
+    return backend_name.strip().lower() in _INBOX_REGISTRY
+
+
+def resolve_inbox_store(backend_name: str, cfg: dict[str, Any], base_dir: Path) -> Any | None:
+    """The durable ingress inbox store for an `[actors]` backend."""
+    _ensure_entry_points_loaded()
+    key = backend_name.strip().lower()
+    if key in _INBOX_REGISTRY:
+        return _INBOX_REGISTRY[key](cfg, base_dir)
+    if key == "postgres":
+        from .postgres import PostgresInboxStore
+        return PostgresInboxStore(str(cfg["connection_string"]))
+    if key == "azure_table":
+        from .azure_storage import azure_table_inbox_store
+        return azure_table_inbox_store(cfg)
+    if key == "cosmos":
+        from .cosmos import cosmos_inbox_store
+        return cosmos_inbox_store(cfg)
+    return None
+
+
 __all__ = [
+    "has_inbox_store",
     "register_actor_store",
+    "register_inbox_store",
     "register_memory_backend",
     "register_reminder_store",
     "register_thread_store",
     "resolve_actor_store",
+    "resolve_inbox_store",
     "resolve_memory_backend",
     "resolve_reminder_store",
     "resolve_thread_store",

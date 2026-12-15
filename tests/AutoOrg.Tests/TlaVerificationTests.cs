@@ -50,6 +50,7 @@ public sealed class TlaVerificationTests
             ("ServerEndpointSecurity", 100),
             ("ApprovalBrokerProtocol", 10),
             ("MultiOrgControlPlane", 500),
+            ("IngressInbox", 10_000),
         })
         {
             var res = TlcRunner.VerifyFile(
@@ -246,7 +247,7 @@ public sealed class TlaVerificationTests
             File.WriteAllText(cfgPath, TlaEmitter.EmitTlcConfig(spec, verify));
             var unfair = TlcRunner.VerifyFile(tlaPath, cfgPath, verify.Name);
             Assert.False(unfair.Passed, unfair.RawOutput);
-            Assert.Contains("Temporal properties were violated", unfair.RawOutput);
+            Assert.Matches(@"Temporal propert(ies were|y \S+ was) violated", unfair.RawOutput);
         }
         finally
         {
@@ -320,7 +321,7 @@ public sealed class TlaVerificationTests
         var tlc = TlcRunner.VerifyOrgSpec(spec, spec.Verifications[0]);
         Assert.Equal(expectedPass, tlc.Passed);
         if (!expectedPass)
-            Assert.Contains("Temporal properties", tlc.ViolatedProperty ?? tlc.RawOutput);
+            Assert.Contains("Temporal propert", tlc.ViolatedProperty ?? tlc.RawOutput);
     }
 
     // --- TLA+ backend parity with the BFS checker (each case once diverged: TLC failed specs BFS proves, or passed

@@ -12,6 +12,7 @@ import json
 from pathlib import Path
 import threading
 from typing import Any, Iterator
+import weakref
 
 
 class _NoOpSpan:
@@ -71,6 +72,61 @@ class OrgTelemetry:
                 self._provider.shutdown()
             except Exception:
                 pass
+
+
+class IngressMetrics:
+    """`aorg.ingress.*` instruments on the `AutoOrg.Runtime` meter (mirrors .NET `OrgTelemetry.Meter`).
+
+    No-ops when `opentelemetry-api` is not installed; otherwise measurements go to the global `MeterProvider`.
+    """
+
+    def __init__(self) -> None:
+        self._controllers: weakref.WeakSet[Any] = weakref.WeakSet()
+        self._admitted: Any = None
+        self._rejected: Any = None
+        self._inflight: Any = None
+        try:
+            from opentelemetry import metrics  # type: ignore[import-not-found]
+            from opentelemetry.metrics import Observation  # type: ignore[import-not-found]
+        except Exception:
+            return
+        meter = metrics.get_meter("AutoOrg.Runtime", "0.1.0")
+        self._admitted = meter.create_counter("aorg.ingress.admitted", description="Public ingress requests admitted.")
+        self._rejected = meter.create_counter("aorg.ingress.rejected", description="Public ingress requests rejected with 429, by reason.")
+        self._inflight = meter.create_up_down_counter("aorg.ingress.inflight", description="Public ingress requests currently executing.")
+
+        def observe_waiters(_options: Any) -> list[Any]:
+            return [Observation(c.sync_waiters, {"org.name": c.org_name}) for c in list(self._controllers)]
+
+        meter.create_observable_gauge("aorg.ingress.sync_waiters", callbacks=[observe_waiters],
+                                      description="Public ingress roots waiting on a per-key lock.")
+
+    def register(self, controller: Any) -> None:
+        self._controllers.add(controller)
+
+    def admitted(self, attrs: dict[str, str]) -> None:
+        if self._admitted is not None:
+            self._admitted.add(1, attrs)
+
+    def rejected(self, attrs: dict[str, str]) -> None:
+        if self._rejected is not None:
+            self._rejected.add(1, attrs)
+
+    def inflight(self, delta: int, attrs: dict[str, str]) -> None:
+        if self._inflight is not None:
+            self._inflight.add(delta, attrs)
+
+
+_ingress_metrics: IngressMetrics | None = None
+_ingress_metrics_lock = threading.Lock()
+
+
+def ingress_metrics() -> IngressMetrics:
+    global _ingress_metrics
+    with _ingress_metrics_lock:
+        if _ingress_metrics is None:
+            _ingress_metrics = IngressMetrics()
+        return _ingress_metrics
 
 
 class JsonlReplayRecorder:

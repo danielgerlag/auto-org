@@ -27,6 +27,10 @@ class TlcResultTests(unittest.TestCase):
     def test_accepts_temporal_counterexample_but_not_parse_errors(self):
         output = "Error: Temporal properties were violated.\nThe following behavior constitutes a counter-example:\n" + self.counts
         self.assertEqual(12, require_result(output, 13, "EventuallyDone", True))
+        named = output.replace("Temporal properties were violated", "Temporal property EventuallyDone was violated")
+        self.assertEqual(12, require_result(named, 13, "EventuallyDone", True))
+        with self.assertRaises(RuntimeError):
+            require_result(named.replace("EventuallyDone", "OtherProperty"), 13, "EventuallyDone", True)
         with self.assertRaises(RuntimeError):
             require_result("Error: Parsing failed", 1, "EventuallyDone", True)
 

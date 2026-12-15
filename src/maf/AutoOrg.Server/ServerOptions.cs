@@ -109,6 +109,8 @@ public sealed record AutoOrgServerOptions
     public string? RegistryDir { get; init; } = Environment.GetEnvironmentVariable("AORG_REGISTRY_DIR");
     public string? RegistryPostgresConn { get; init; } = Environment.GetEnvironmentVariable("AORG_REGISTRY_POSTGRES");
     public IOrgRegistryStore? RegistryStoreOverride { get; init; }
+    /// <summary>The host-level inbox store every mounted org shares, instead of one created from `[actors]` (embedding and tests).</summary>
+    public IInboxStore? InboxStoreOverride { get; init; }
     public bool ShowHelp { get; init; }
     public bool ShowVersion { get; init; }
 

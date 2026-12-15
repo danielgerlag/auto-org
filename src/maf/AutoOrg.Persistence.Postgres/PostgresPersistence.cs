@@ -32,6 +32,9 @@ public static class PostgresPersistence
         ReminderStoreFactory.Register("postgres", (binding, _) =>
             new PostgresReminderStore(PostgresConnectionSource.ForBinding(binding.Options, "reminders.postgres")));
 
+        InboxStoreFactory.Register("postgres", (binding, _) =>
+            new PostgresInboxStore(PostgresConnectionSource.ForBinding(binding.Options, "inbox.postgres")));
+
         AgentThreadStoreFactory.Register("postgres", (binding, _) =>
         {
             var ttl = binding.TtlHours is { } h ? TimeSpan.FromHours(h) : (TimeSpan?)null;
@@ -1450,5 +1453,718 @@ public sealed class PostgresReminderStore : IReminderStore, IDisposable
                 r.GetInt64(6)));
         }
         return list;
+    }
+}
+
+/// <summary>
+/// PostgreSQL durable inbox (`[actors] backend = "postgres"`), shared by every replica and both runtimes. Schema
+/// (`docs/persistence.md`, "Inbox store"): <c>autoorg_inbox_entries</c> holds each canonical <c>autoorg.ingress.v1</c>
+/// document plus query columns, <c>autoorg_inbox_lanes</c> holds head/tail sequence numbers, the epoch-fenced lease, and
+/// <c>ready_at</c> so claiming is an index scan over ready lanes (<c>FOR UPDATE SKIP LOCKED</c>), and
+/// <c>autoorg_inbox_outputs</c> is the correlation-scoped output log. Admission locks the lane row, so lane depth is
+/// exact; scope depth is a count cached for one second plus local admits (soft). <c>LISTEN/NOTIFY autoorg_inbox_ready</c>
+/// wakes dispatchers on every pod.
+/// </summary>
+public sealed class PostgresInboxStore : IInboxStore, IDisposable
+{
+    private const string NotifyChannel = "autoorg_inbox_ready";
+    private static readonly string[] OpenStatuses = [InboxStatus.Queued, InboxStatus.Leased];
+    private static readonly string[] TerminalStatuses = [InboxStatus.Completed, InboxStatus.Failed, InboxStatus.Dead, InboxStatus.Cancelled];
+
+    private readonly PostgresConnectionSource _db;
+    private readonly object _listenLock = new();
+    private readonly List<Action<string>> _listeners = [];
+    private readonly Dictionary<string, (long Count, DateTimeOffset At)> _scopeDepth = new(StringComparer.Ordinal);
+    private CancellationTokenSource? _listenCts;
+
+    public string Capabilities => "durable;multi-writer;push-wakeup;fifo:strict";
+    public TimeSpan SafetyReconcileInterval => TimeSpan.FromSeconds(1);
+
+    public PostgresInboxStore(string connectionString)
+        : this(PostgresConnectionSource.ForConnectionString(connectionString)) { }
+
+    public PostgresInboxStore(PostgresConnectionSource db)
+    {
+        _db = db;
+        PostgresPersistence.ExecuteSchemaDdl(_db, """
+            CREATE TABLE IF NOT EXISTS autoorg_inbox_entries (
+                scope TEXT NOT NULL,
+                envelope_id TEXT NOT NULL,
+                lane_key TEXT NOT NULL,
+                lane_seq BIGINT NOT NULL,
+                target TEXT NOT NULL,
+                correlation_id TEXT NOT NULL,
+                receipt_sha256 TEXT NOT NULL,
+                body_sha256 TEXT NOT NULL,
+                status TEXT NOT NULL,
+                attempts INT NOT NULL DEFAULT 0,
+                next_attempt_at TIMESTAMPTZ NULL,
+                entry_json JSONB NOT NULL,
+                admitted_at TIMESTAMPTZ NOT NULL,
+                handed_off_at TIMESTAMPTZ NULL,
+                completed_at TIMESTAMPTZ NULL,
+                expires_at TIMESTAMPTZ NULL,
+                PRIMARY KEY (scope, envelope_id),
+                UNIQUE (scope, lane_key, lane_seq),
+                UNIQUE (scope, receipt_sha256)
+            );
+            CREATE INDEX IF NOT EXISTS autoorg_inbox_entries_status ON autoorg_inbox_entries (scope, status, admitted_at);
+            CREATE INDEX IF NOT EXISTS autoorg_inbox_entries_expires ON autoorg_inbox_entries (expires_at) WHERE expires_at IS NOT NULL;
+            CREATE TABLE IF NOT EXISTS autoorg_inbox_lanes (
+                scope TEXT NOT NULL,
+                lane_key TEXT NOT NULL,
+                head_seq BIGINT NOT NULL DEFAULT 1,
+                tail_seq BIGINT NOT NULL DEFAULT 0,
+                ready_at TIMESTAMPTZ NULL,
+                blocked BOOLEAN NOT NULL DEFAULT FALSE,
+                claimed_by TEXT NULL,
+                claimed_until TIMESTAMPTZ NULL,
+                epoch BIGINT NOT NULL DEFAULT 0,
+                PRIMARY KEY (scope, lane_key)
+            );
+            CREATE INDEX IF NOT EXISTS autoorg_inbox_lanes_ready ON autoorg_inbox_lanes (scope, ready_at) WHERE ready_at IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS autoorg_inbox_lanes_depth ON autoorg_inbox_lanes (scope, (tail_seq - head_seq + 1) DESC, lane_key);
+            CREATE TABLE IF NOT EXISTS autoorg_inbox_outputs (
+                scope TEXT NOT NULL,
+                envelope_id TEXT NOT NULL,
+                correlation_id TEXT NOT NULL,
+                output_json JSONB NOT NULL,
+                emitted_at TIMESTAMPTZ NOT NULL,
+                PRIMARY KEY (scope, envelope_id)
+            );
+            CREATE INDEX IF NOT EXISTS autoorg_inbox_outputs_corr ON autoorg_inbox_outputs (scope, correlation_id, emitted_at);
+            ALTER TABLE autoorg_inbox_outputs ADD COLUMN IF NOT EXISTS root_envelope_id TEXT NULL;
+            CREATE INDEX IF NOT EXISTS autoorg_inbox_outputs_root ON autoorg_inbox_outputs (scope, root_envelope_id) WHERE root_envelope_id IS NOT NULL;
+            CREATE TABLE IF NOT EXISTS autoorg_inbox_scopes (
+                scope TEXT PRIMARY KEY,
+                secret BYTEA NOT NULL
+            );
+            """);
+    }
+
+    private sealed record LaneRow(long Head, long Tail, bool Blocked, string? ClaimedBy, long Epoch, bool ClaimLive);
+
+    private async Task<T> TxAsync<T>(Func<NpgsqlConnection, NpgsqlTransaction, Task<T>> body, CancellationToken ct)
+    {
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+        var result = await body(conn, tx).ConfigureAwait(false);
+        await tx.CommitAsync(ct).ConfigureAwait(false);
+        return result;
+    }
+
+    private static NpgsqlCommand Cmd(string sql, NpgsqlConnection conn, NpgsqlTransaction? tx, params (string Name, object? Value)[] args)
+    {
+        var cmd = new NpgsqlCommand(sql, conn, tx);
+        foreach (var (name, value) in args) cmd.Parameters.AddWithValue(name, value ?? DBNull.Value);
+        return cmd;
+    }
+
+    private static NpgsqlCommand Cmd(string sql, NpgsqlConnection conn, NpgsqlTransaction? tx, string textArg, string? textValue,
+        params (string Name, object? Value)[] args)
+    {
+        var cmd = Cmd(sql, conn, tx, args);
+        cmd.Parameters.Add(new NpgsqlParameter(textArg, NpgsqlTypes.NpgsqlDbType.Text) { Value = (object?)textValue ?? DBNull.Value });
+        return cmd;
+    }
+
+    private static object Ts(DateTimeOffset? t) => t is { } v ? v.ToUniversalTime() : DBNull.Value;
+
+    private static async Task<InboxEntry?> LoadEntryAsync(NpgsqlConnection conn, NpgsqlTransaction? tx, string scope, string envelopeId, bool forUpdate, CancellationToken ct)
+    {
+        await using var cmd = Cmd($"SELECT entry_json::text FROM autoorg_inbox_entries WHERE scope=@s AND envelope_id=@e{(forUpdate ? " FOR UPDATE" : "")}",
+            conn, tx, ("s", scope), ("e", envelopeId));
+        return await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false) is string json ? InboxEntryCodec.Parse(json) : null;
+    }
+
+    private static async Task InsertEntryAsync(NpgsqlConnection conn, NpgsqlTransaction tx, InboxEntry e, CancellationToken ct)
+    {
+        await using var cmd = Cmd("""
+            INSERT INTO autoorg_inbox_entries (scope, envelope_id, lane_key, lane_seq, target, correlation_id, receipt_sha256, body_sha256,
+                status, attempts, next_attempt_at, entry_json, admitted_at, handed_off_at, completed_at, expires_at)
+            VALUES (@s, @e, @lk, @seq, @t, @c, @r, @b, @st, @a, @n, @j::jsonb, @adm, @h, @done, @exp)
+            """, conn, tx,
+            ("s", e.Scope), ("e", e.EnvelopeId), ("lk", e.LaneKey), ("seq", e.LaneSeq), ("t", e.Envelope.Target), ("c", e.Envelope.CorrelationId),
+            ("r", e.ReceiptIdSha256), ("b", e.Admission.BodySha256), ("st", e.Status), ("a", e.Attempts), ("n", Ts(e.NextAttemptAtUtc)),
+            ("j", InboxEntryCodec.Serialize(e)), ("adm", Ts(e.Admission.AdmittedAtUtc)), ("h", Ts(e.HandedOffAtUtc)),
+            ("done", Ts(e.CompletedAtUtc)), ("exp", Ts(e.ExpiresAtUtc)));
+        await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+    }
+
+    private static async Task WriteEntryAsync(NpgsqlConnection conn, NpgsqlTransaction tx, InboxEntry e, CancellationToken ct)
+    {
+        await using var cmd = Cmd("""
+            UPDATE autoorg_inbox_entries SET lane_seq=@seq, status=@st, attempts=@a, next_attempt_at=@n, entry_json=@j::jsonb,
+                handed_off_at=@h, completed_at=@done, expires_at=@exp
+            WHERE scope=@s AND envelope_id=@e
+            """, conn, tx,
+            ("s", e.Scope), ("e", e.EnvelopeId), ("seq", e.LaneSeq), ("st", e.Status), ("a", e.Attempts), ("n", Ts(e.NextAttemptAtUtc)),
+            ("j", InboxEntryCodec.Serialize(e)), ("h", Ts(e.HandedOffAtUtc)), ("done", Ts(e.CompletedAtUtc)), ("exp", Ts(e.ExpiresAtUtc)));
+        await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+    }
+
+    private static async Task<LaneRow?> LoadLaneAsync(NpgsqlConnection conn, NpgsqlTransaction tx, string scope, string laneKey, CancellationToken ct)
+    {
+        await using var cmd = Cmd("""
+            SELECT head_seq, tail_seq, blocked, claimed_by, epoch, (claimed_until IS NOT NULL AND claimed_until > NOW())
+            FROM autoorg_inbox_lanes WHERE scope=@s AND lane_key=@l FOR UPDATE
+            """, conn, tx, ("s", scope), ("l", laneKey));
+        await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        if (!await r.ReadAsync(ct).ConfigureAwait(false)) return null;
+        return new LaneRow(r.GetInt64(0), r.GetInt64(1), r.GetBoolean(2), r.IsDBNull(3) ? null : r.GetString(3), r.GetInt64(4), r.GetBoolean(5));
+    }
+
+    /// <summary>Moves the head to the next queued entry after <paramref name="fromSeq"/> (or past the tail) and frees the lease; deletes the lane once it is empty.</summary>
+    private static async Task AdvanceAsync(NpgsqlConnection conn, NpgsqlTransaction tx, string scope, string laneKey, long fromSeq, CancellationToken ct)
+    {
+        await using var cmd = Cmd("""
+            WITH nxt AS (
+                SELECT lane_seq, next_attempt_at FROM autoorg_inbox_entries
+                WHERE scope=@s AND lane_key=@l AND lane_seq > @from AND status='queued'
+                ORDER BY lane_seq LIMIT 1)
+            UPDATE autoorg_inbox_lanes SET
+                head_seq = COALESCE((SELECT lane_seq FROM nxt), tail_seq + 1),
+                ready_at = CASE WHEN EXISTS (SELECT 1 FROM nxt) THEN COALESCE((SELECT next_attempt_at FROM nxt), NOW()) ELSE NULL END,
+                blocked = FALSE, claimed_by = NULL, claimed_until = NULL
+            WHERE scope=@s AND lane_key=@l;
+            DELETE FROM autoorg_inbox_lanes
+            WHERE scope=@s AND lane_key=@l AND head_seq > tail_seq AND NOT blocked AND claimed_by IS NULL;
+            """, conn, tx, ("s", scope), ("l", laneKey), ("from", fromSeq));
+        await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Locks the lane row, creating it when it does not exist. A recreated lane continues after the highest sequence
+    /// number its retained entries still use, so <c>UNIQUE (scope, lane_key, lane_seq)</c> and lane order hold. A lane
+    /// deleted by a concurrent transaction between the insert and the lock is simply created again.
+    /// </summary>
+    private static async Task<LaneRow> EnsureLaneAsync(NpgsqlConnection conn, NpgsqlTransaction tx, string scope, string laneKey, CancellationToken ct)
+    {
+        for (var attempt = 0; ; attempt++)
+        {
+            await using (var ensure = Cmd("""
+                INSERT INTO autoorg_inbox_lanes (scope, lane_key, head_seq, tail_seq)
+                SELECT @s, @l, m + 1, m FROM (
+                    SELECT COALESCE(MAX(lane_seq), 0) AS m FROM autoorg_inbox_entries WHERE scope=@s AND lane_key=@l) retained
+                ON CONFLICT (scope, lane_key) DO NOTHING
+                """, conn, tx, ("s", scope), ("l", laneKey)))
+                await ensure.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            if (await LoadLaneAsync(conn, tx, scope, laneKey, ct).ConfigureAwait(false) is { } lane) return lane;
+            if (attempt >= 20) throw new InvalidOperationException($"Could not lock inbox lane '{laneKey}' in scope '{scope}'.");
+        }
+    }
+
+    private static async Task NotifyAsync(NpgsqlConnection conn, NpgsqlTransaction tx, string scope, CancellationToken ct)
+    {
+        await using var cmd = Cmd("SELECT pg_notify(@ch, @p)", conn, tx, ("ch", NotifyChannel), ("p", scope));
+        await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+    }
+
+    private async Task<long> ScopeDepthAsync(NpgsqlConnection conn, NpgsqlTransaction tx, string scope, CancellationToken ct)
+    {
+        lock (_scopeDepth)
+            if (_scopeDepth.TryGetValue(scope, out var cached) && DateTimeOffset.UtcNow - cached.At < TimeSpan.FromSeconds(1))
+                return cached.Count;
+        await using var cmd = Cmd("SELECT COUNT(*) FROM autoorg_inbox_entries WHERE scope=@s AND status = ANY(@open)", conn, tx, ("s", scope), ("open", OpenStatuses));
+        var count = (long)(await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false))!;
+        lock (_scopeDepth) _scopeDepth[scope] = (count, DateTimeOffset.UtcNow);
+        return count;
+    }
+
+    private void CountLocalAdmit(string scope)
+    {
+        lock (_scopeDepth)
+            if (_scopeDepth.TryGetValue(scope, out var cached))
+                _scopeDepth[scope] = (cached.Count + 1, cached.At);
+    }
+
+    public async Task<InboxAdmitResult> TryAdmitAsync(InboxEntry entry, InboxLimits limits, CancellationToken ct = default)
+    {
+        for (var attempt = 0; ; attempt++)
+        {
+            await using var conn = _db.CreateConnection();
+            await conn.OpenAsync(ct).ConfigureAwait(false);
+            await using var tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+            var lane = await EnsureLaneAsync(conn, tx, entry.Scope, entry.LaneKey, ct).ConfigureAwait(false);
+            var laneDepth = lane.Tail >= lane.Head ? lane.Tail - lane.Head + 1 : 0;
+            var scopeDepth = await ScopeDepthAsync(conn, tx, entry.Scope, ct).ConfigureAwait(false);
+
+            var existing = await LoadEntryAsync(conn, tx, entry.Scope, entry.EnvelopeId, forUpdate: false, ct).ConfigureAwait(false);
+            if (existing is not null)
+            {
+                await tx.RollbackAsync(ct).ConfigureAwait(false);
+                var decision = existing.Admission.BodySha256 == entry.Admission.BodySha256 ? InboxAdmitDecision.Duplicate : InboxAdmitDecision.Conflict;
+                return new InboxAdmitResult(decision, existing,
+                    await LanePositionAsync(entry.Scope, entry.EnvelopeId, ct).ConfigureAwait(false) ?? -1, laneDepth, scopeDepth);
+            }
+            if (laneDepth >= limits.MaxLaneDepth)
+                return new InboxAdmitResult(InboxAdmitDecision.LaneFull, null, -1, laneDepth, scopeDepth);
+            if (scopeDepth >= limits.MaxDepth)
+                return new InboxAdmitResult(InboxAdmitDecision.ScopeFull, null, -1, laneDepth, scopeDepth);
+
+            var seq = lane.Tail + 1;
+            var head = lane.Head > lane.Tail ? seq : lane.Head;
+            var stored = entry with { LaneSeq = seq, Status = InboxStatus.Queued, Attempts = 0 };
+            try
+            {
+                await InsertEntryAsync(conn, tx, stored, ct).ConfigureAwait(false);
+            }
+            catch (PostgresException ex) when (ex.SqlState == PostgresErrorCodes.UniqueViolation && attempt == 0)
+            {
+                await tx.RollbackAsync(ct).ConfigureAwait(false);
+                continue;
+            }
+            await using (var upd = Cmd("""
+                UPDATE autoorg_inbox_lanes SET tail_seq=@seq, head_seq=@head,
+                    ready_at = CASE WHEN @head = @seq AND NOT blocked THEN NOW() ELSE ready_at END
+                WHERE scope=@s AND lane_key=@l
+                """, conn, tx, ("s", entry.Scope), ("l", entry.LaneKey), ("seq", seq), ("head", head)))
+                await upd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            await NotifyAsync(conn, tx, entry.Scope, ct).ConfigureAwait(false);
+            await tx.CommitAsync(ct).ConfigureAwait(false);
+            CountLocalAdmit(entry.Scope);
+            return new InboxAdmitResult(InboxAdmitDecision.Admitted, stored, seq - head, seq - head + 1, scopeDepth + 1);
+        }
+    }
+
+    private async Task<IReadOnlyList<InboxClaim>> ClaimAsync(string scope, string? laneKey, string owner, int max, TimeSpan lease,
+        IReadOnlyCollection<string>? excludedTargets, CancellationToken ct)
+    {
+        if (max <= 0) return [];
+        return await TxAsync(async (conn, tx) =>
+        {
+            var picked = new List<(string Lane, long Head)>();
+            await using (var pick = Cmd($"""
+                SELECT l.lane_key, l.head_seq FROM autoorg_inbox_lanes l
+                JOIN autoorg_inbox_entries e ON e.scope = l.scope AND e.lane_key = l.lane_key AND e.lane_seq = l.head_seq
+                WHERE l.scope=@s AND (@lk IS NULL OR l.lane_key=@lk)
+                  AND NOT l.blocked AND l.ready_at <= NOW() AND (l.claimed_until IS NULL OR l.claimed_until < NOW())
+                  AND e.status = ANY(@open) AND (e.next_attempt_at IS NULL OR e.next_attempt_at <= NOW())
+                  AND NOT (e.target = ANY(@excluded))
+                ORDER BY l.ready_at LIMIT @n
+                FOR UPDATE OF l SKIP LOCKED
+                """, conn, tx, "lk", laneKey, ("s", scope), ("open", OpenStatuses),
+                ("excluded", (excludedTargets ?? []).ToArray()), ("n", max)))
+            await using (var r = await pick.ExecuteReaderAsync(ct).ConfigureAwait(false))
+                while (await r.ReadAsync(ct).ConfigureAwait(false)) picked.Add((r.GetString(0), r.GetInt64(1)));
+
+            var result = new List<InboxClaim>();
+            foreach (var (lane, head) in picked)
+            {
+                long epoch;
+                await using (var upd = Cmd("""
+                    UPDATE autoorg_inbox_lanes SET claimed_by=@o, claimed_until = NOW() + (@ms * INTERVAL '1 millisecond'), epoch = epoch + 1
+                    WHERE scope=@s AND lane_key=@l RETURNING epoch
+                    """, conn, tx, ("s", scope), ("l", lane), ("o", owner), ("ms", lease.TotalMilliseconds)))
+                    epoch = (long)(await upd.ExecuteScalarAsync(ct).ConfigureAwait(false))!;
+                string envelopeId;
+                await using (var find = Cmd("SELECT envelope_id FROM autoorg_inbox_entries WHERE scope=@s AND lane_key=@l AND lane_seq=@seq",
+                    conn, tx, ("s", scope), ("l", lane), ("seq", head)))
+                    envelopeId = (string)(await find.ExecuteScalarAsync(ct).ConfigureAwait(false))!;
+                var entry = (await LoadEntryAsync(conn, tx, scope, envelopeId, forUpdate: true, ct).ConfigureAwait(false))!;
+                var leased = entry with { Status = InboxStatus.Leased, Attempts = entry.Attempts + 1, NextAttemptAtUtc = null };
+                await WriteEntryAsync(conn, tx, leased, ct).ConfigureAwait(false);
+                result.Add(new InboxClaim(scope, lane, head, owner, epoch, leased));
+            }
+            return (IReadOnlyList<InboxClaim>)result;
+        }, ct).ConfigureAwait(false);
+    }
+
+    public Task<IReadOnlyList<InboxClaim>> ClaimLaneHeadsAsync(string scope, string owner, int max, TimeSpan lease,
+        IReadOnlyCollection<string>? excludedTargets = null, CancellationToken ct = default)
+        => ClaimAsync(scope, null, owner, max, lease, excludedTargets, ct);
+
+    public async Task<InboxClaim?> TryClaimLaneAsync(string scope, string laneKey, string owner, TimeSpan lease, CancellationToken ct = default)
+        => (await ClaimAsync(scope, laneKey, owner, 1, lease, null, ct).ConfigureAwait(false)).FirstOrDefault();
+
+    public async Task<bool> RenewAsync(InboxClaim claim, TimeSpan lease, CancellationToken ct = default)
+    {
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var cmd = Cmd("""
+            UPDATE autoorg_inbox_lanes SET claimed_until = NOW() + (@ms * INTERVAL '1 millisecond')
+            WHERE scope=@s AND lane_key=@l AND claimed_by=@o AND epoch=@ep AND head_seq=@seq
+            """, conn, null, ("s", claim.Scope), ("l", claim.LaneKey), ("o", claim.Owner), ("ep", claim.Epoch), ("seq", claim.Seq),
+            ("ms", lease.TotalMilliseconds));
+        return await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false) == 1;
+    }
+
+    /// <summary>Locks the lane and its head; returns the head only while <paramref name="claim"/> still holds them.</summary>
+    private static async Task<InboxEntry?> FencedHeadAsync(NpgsqlConnection conn, NpgsqlTransaction tx, InboxClaim claim, CancellationToken ct)
+    {
+        var lane = await LoadLaneAsync(conn, tx, claim.Scope, claim.LaneKey, ct).ConfigureAwait(false);
+        if (lane is null || lane.ClaimedBy != claim.Owner || lane.Epoch != claim.Epoch || lane.Head != claim.Seq) return null;
+        var head = await LoadEntryAsync(conn, tx, claim.Scope, claim.Entry.EnvelopeId, forUpdate: true, ct).ConfigureAwait(false);
+        return head is not null && head.LaneSeq == claim.Seq && head.Status == InboxStatus.Leased ? head : null;
+    }
+
+    public Task<bool> TransitionAsync(InboxClaim claim, InboxTransition transition, CancellationToken ct = default)
+        => TxAsync(async (conn, tx) =>
+        {
+            if (await FencedHeadAsync(conn, tx, claim, ct).ConfigureAwait(false) is not { } head) return false;
+            var now = InboxEntryCodec.Truncate(DateTimeOffset.UtcNow);
+            switch (transition)
+            {
+                case InboxTransition.HandOff h:
+                    await WriteEntryAsync(conn, tx, head with { Status = InboxStatus.HandedOff, Outcome = h.Outcome, ExecutedPod = h.ExecutedPod, HandedOffAtUtc = now, LastError = null }, ct).ConfigureAwait(false);
+                    await AdvanceAsync(conn, tx, claim.Scope, claim.LaneKey, claim.Seq, ct).ConfigureAwait(false);
+                    break;
+                case InboxTransition.Complete c:
+                    await WriteEntryAsync(conn, tx, head with { Status = InboxStatus.Completed, Outcome = c.Outcome, ExecutedPod = c.ExecutedPod,
+                        HandedOffAtUtc = now, CompletedAtUtc = now, ExpiresAtUtc = now + c.Retention, LastError = null }, ct).ConfigureAwait(false);
+                    await AdvanceAsync(conn, tx, claim.Scope, claim.LaneKey, claim.Seq, ct).ConfigureAwait(false);
+                    break;
+                case InboxTransition.Fail f:
+                    await WriteEntryAsync(conn, tx, head with { Status = InboxStatus.Failed, Outcome = f.Outcome, LastError = f.Error,
+                        CompletedAtUtc = now, ExpiresAtUtc = now + f.Retention }, ct).ConfigureAwait(false);
+                    await AdvanceAsync(conn, tx, claim.Scope, claim.LaneKey, claim.Seq, ct).ConfigureAwait(false);
+                    break;
+                case InboxTransition.Retry r:
+                    var next = InboxEntryCodec.Truncate(r.NextAttemptAtUtc);
+                    await WriteEntryAsync(conn, tx, head with { Status = InboxStatus.Queued, NextAttemptAtUtc = next, LastError = r.Error }, ct).ConfigureAwait(false);
+                    await using (var upd = Cmd("UPDATE autoorg_inbox_lanes SET claimed_by=NULL, claimed_until=NULL, ready_at=@r WHERE scope=@s AND lane_key=@l",
+                        conn, tx, ("s", claim.Scope), ("l", claim.LaneKey), ("r", Ts(next))))
+                        await upd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+                    break;
+                case InboxTransition.Dead d:
+                    await WriteEntryAsync(conn, tx, head with { Status = InboxStatus.Dead, Outcome = InboxOutcome.InternalError, LastError = d.Error,
+                        CompletedAtUtc = now, ExpiresAtUtc = now + d.Retention }, ct).ConfigureAwait(false);
+                    if (d.BlockLane)
+                    {
+                        await using var upd = Cmd("UPDATE autoorg_inbox_lanes SET blocked=TRUE, ready_at=NULL, claimed_by=NULL, claimed_until=NULL WHERE scope=@s AND lane_key=@l",
+                            conn, tx, ("s", claim.Scope), ("l", claim.LaneKey));
+                        await upd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+                    }
+                    else await AdvanceAsync(conn, tx, claim.Scope, claim.LaneKey, claim.Seq, ct).ConfigureAwait(false);
+                    break;
+                default:
+                    throw new ArgumentOutOfRangeException(nameof(transition));
+            }
+            await NotifyAsync(conn, tx, claim.Scope, ct).ConfigureAwait(false);
+            return true;
+        }, ct);
+
+    public Task ReleaseAsync(InboxClaim claim, CancellationToken ct = default)
+        => TxAsync(async (conn, tx) =>
+        {
+            if (await FencedHeadAsync(conn, tx, claim, ct).ConfigureAwait(false) is not { } head) return false;
+            await WriteEntryAsync(conn, tx, head with { Status = InboxStatus.Queued }, ct).ConfigureAwait(false);
+            await using (var upd = Cmd("UPDATE autoorg_inbox_lanes SET claimed_by=NULL, claimed_until=NULL, ready_at=NOW() WHERE scope=@s AND lane_key=@l",
+                conn, tx, ("s", claim.Scope), ("l", claim.LaneKey)))
+                await upd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            await NotifyAsync(conn, tx, claim.Scope, ct).ConfigureAwait(false);
+            return true;
+        }, ct);
+
+    public Task<bool> CompleteAsync(string scope, string envelopeId, bool outputsComplete, TimeSpan retention, CancellationToken ct = default)
+        => TxAsync(async (conn, tx) =>
+        {
+            var e = await LoadEntryAsync(conn, tx, scope, envelopeId, forUpdate: true, ct).ConfigureAwait(false);
+            if (e is null || e.Status != InboxStatus.HandedOff) return false;
+            var now = InboxEntryCodec.Truncate(DateTimeOffset.UtcNow);
+            await WriteEntryAsync(conn, tx, e with { Status = InboxStatus.Completed, OutputsComplete = outputsComplete, NextAttemptAtUtc = null, CompletedAtUtc = now, ExpiresAtUtc = now + retention }, ct).ConfigureAwait(false);
+            return true;
+        }, ct);
+
+    public Task<bool> RenewHandoffAsync(string scope, string envelopeId, TimeSpan lease, CancellationToken ct = default)
+        => TxAsync(async (conn, tx) =>
+        {
+            var e = await LoadEntryAsync(conn, tx, scope, envelopeId, forUpdate: true, ct).ConfigureAwait(false);
+            if (e is null || e.Status != InboxStatus.HandedOff) return false;
+            await WriteEntryAsync(conn, tx, e with { NextAttemptAtUtc = InboxEntryCodec.Truncate(DateTimeOffset.UtcNow + lease) }, ct).ConfigureAwait(false);
+            return true;
+        }, ct);
+
+    public async Task<InboxEntry?> GetAsync(string scope, string envelopeId, CancellationToken ct = default)
+    {
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync(ct).ConfigureAwait(false);
+        return await LoadEntryAsync(conn, null, scope, envelopeId, forUpdate: false, ct).ConfigureAwait(false);
+    }
+
+    public async Task<InboxEntry?> FindByReceiptAsync(string scope, string receiptIdSha256, CancellationToken ct = default)
+    {
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var cmd = Cmd("SELECT entry_json::text FROM autoorg_inbox_entries WHERE scope=@s AND receipt_sha256=@r", conn, null, ("s", scope), ("r", receiptIdSha256));
+        return await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false) is string json ? InboxEntryCodec.Parse(json) : null;
+    }
+
+    public async Task<long?> LanePositionAsync(string scope, string envelopeId, CancellationToken ct = default)
+    {
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var cmd = Cmd("""
+            SELECT e.lane_seq - l.head_seq FROM autoorg_inbox_entries e
+            JOIN autoorg_inbox_lanes l ON l.scope = e.scope AND l.lane_key = e.lane_key
+            WHERE e.scope=@s AND e.envelope_id=@e AND e.status = ANY(@open)
+            """, conn, null, ("s", scope), ("e", envelopeId), ("open", OpenStatuses));
+        return await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false) is long position ? position : null;
+    }
+
+    public async Task<InboxStats> StatsAsync(string scope, int topLanes = 10, CancellationToken ct = default)
+    {
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync(ct).ConfigureAwait(false);
+        long depth, handedOff, dead;
+        double oldest;
+        await using (var cmd = Cmd("""
+            SELECT COUNT(*) FILTER (WHERE status = ANY(@open)),
+                   COALESCE(EXTRACT(EPOCH FROM (NOW() - MIN(admitted_at) FILTER (WHERE status = ANY(@open)))), 0)::float8,
+                   COUNT(*) FILTER (WHERE status = 'handed_off'),
+                   COUNT(*) FILTER (WHERE status = 'dead')
+            FROM autoorg_inbox_entries WHERE scope=@s
+            """, conn, null, ("s", scope), ("open", OpenStatuses)))
+        await using (var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false))
+        {
+            await r.ReadAsync(ct).ConfigureAwait(false);
+            depth = r.GetInt64(0);
+            oldest = Math.Max(0, r.GetDouble(1));
+            handedOff = r.GetInt64(2);
+            dead = r.GetInt64(3);
+        }
+        var top = new List<InboxLaneDepth>();
+        await using (var cmd = Cmd("""
+            SELECT lane_key, tail_seq - head_seq + 1 FROM autoorg_inbox_lanes
+            WHERE scope=@s AND tail_seq - head_seq + 1 > 0 ORDER BY tail_seq - head_seq + 1 DESC, lane_key LIMIT @n
+            """, conn, null, ("s", scope), ("n", topLanes)))
+        await using (var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false))
+            while (await r.ReadAsync(ct).ConfigureAwait(false)) top.Add(new InboxLaneDepth(r.GetString(0), r.GetInt64(1)));
+        long lanes;
+        await using (var cmd = Cmd("SELECT COUNT(*) FROM autoorg_inbox_lanes WHERE scope=@s", conn, null, ("s", scope)))
+            lanes = (long)(await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false))!;
+        return new InboxStats(depth, oldest, handedOff, dead, top, lanes);
+    }
+
+    public async Task<InboxPage> ListAsync(string scope, string? status, string? cursor, int limit, CancellationToken ct = default)
+    {
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var cmd = Cmd("""
+            SELECT entry_json::text FROM autoorg_inbox_entries
+            WHERE scope=@s AND (@st IS NULL OR status=@st) AND (@c IS NULL OR envelope_id COLLATE "C" > @c COLLATE "C")
+            ORDER BY envelope_id COLLATE "C" LIMIT @n
+            """, conn, null, ("s", scope), ("n", limit + 1));
+        cmd.Parameters.Add(new NpgsqlParameter("st", NpgsqlTypes.NpgsqlDbType.Text) { Value = (object?)status ?? DBNull.Value });
+        cmd.Parameters.Add(new NpgsqlParameter("c", NpgsqlTypes.NpgsqlDbType.Text) { Value = (object?)cursor ?? DBNull.Value });
+        var entries = new List<InboxEntry>();
+        await using (var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false))
+            while (await r.ReadAsync(ct).ConfigureAwait(false)) entries.Add(InboxEntryCodec.Parse(r.GetString(0)));
+        var next = entries.Count > limit ? entries[limit - 1].EnvelopeId : null;
+        return new InboxPage(entries.Take(limit).ToList(), next);
+    }
+
+    public Task<bool> RequeueAsync(string scope, string envelopeId, CancellationToken ct = default)
+        => TxAsync(async (conn, tx) =>
+        {
+            var e = await LoadEntryAsync(conn, tx, scope, envelopeId, forUpdate: true, ct).ConfigureAwait(false);
+            if (e is null || e.Status != InboxStatus.Dead) return false;
+            var lane = await EnsureLaneAsync(conn, tx, scope, e.LaneKey, ct).ConfigureAwait(false);
+            var reset = e with { Status = InboxStatus.Queued, Attempts = 0, NextAttemptAtUtc = null, Outcome = null, CompletedAtUtc = null, ExpiresAtUtc = null };
+            if (lane.Blocked && lane.Head == e.LaneSeq)
+            {
+                await WriteEntryAsync(conn, tx, reset, ct).ConfigureAwait(false);
+                await using var upd = Cmd("UPDATE autoorg_inbox_lanes SET blocked=FALSE, ready_at=NOW() WHERE scope=@s AND lane_key=@l",
+                    conn, tx, ("s", scope), ("l", e.LaneKey));
+                await upd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            }
+            else
+            {
+                var seq = lane.Tail + 1;
+                await WriteEntryAsync(conn, tx, reset with { LaneSeq = seq }, ct).ConfigureAwait(false);
+                await using var upd = Cmd("""
+                    UPDATE autoorg_inbox_lanes SET
+                        ready_at = CASE WHEN head_seq > tail_seq AND NOT blocked THEN NOW() ELSE ready_at END,
+                        head_seq = CASE WHEN head_seq > tail_seq THEN @seq ELSE head_seq END,
+                        tail_seq = @seq
+                    WHERE scope=@s AND lane_key=@l
+                    """, conn, tx, ("s", scope), ("l", e.LaneKey), ("seq", seq));
+                await upd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            }
+            await NotifyAsync(conn, tx, scope, ct).ConfigureAwait(false);
+            return true;
+        }, ct);
+
+    public Task<bool> CancelAsync(string scope, string envelopeId, TimeSpan retention, CancellationToken ct = default)
+        => TxAsync(async (conn, tx) =>
+        {
+            var e = await LoadEntryAsync(conn, tx, scope, envelopeId, forUpdate: true, ct).ConfigureAwait(false);
+            if (e is null || e.Status != InboxStatus.Queued) return false;
+            var lane = (await LoadLaneAsync(conn, tx, scope, e.LaneKey, ct).ConfigureAwait(false))!;
+            if (lane.Head == e.LaneSeq && lane.ClaimLive) return false;
+            var now = InboxEntryCodec.Truncate(DateTimeOffset.UtcNow);
+            await WriteEntryAsync(conn, tx, e with { Status = InboxStatus.Cancelled, CompletedAtUtc = now, ExpiresAtUtc = now + retention }, ct).ConfigureAwait(false);
+            if (lane.Head == e.LaneSeq) await AdvanceAsync(conn, tx, scope, e.LaneKey, e.LaneSeq, ct).ConfigureAwait(false);
+            await NotifyAsync(conn, tx, scope, ct).ConfigureAwait(false);
+            return true;
+        }, ct);
+
+    public Task<bool> DeleteAsync(string scope, string envelopeId, CancellationToken ct = default)
+        => TxAsync(async (conn, tx) =>
+        {
+            var e = await LoadEntryAsync(conn, tx, scope, envelopeId, forUpdate: true, ct).ConfigureAwait(false);
+            if (e is null || !InboxStatus.IsTerminal(e.Status)) return false;
+            var lane = await LoadLaneAsync(conn, tx, scope, e.LaneKey, ct).ConfigureAwait(false);
+            await using (var del = Cmd("DELETE FROM autoorg_inbox_entries WHERE scope=@s AND envelope_id=@e", conn, tx, ("s", scope), ("e", envelopeId)))
+                await del.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            if (lane is { Blocked: true } && lane.Head == e.LaneSeq)
+                await AdvanceAsync(conn, tx, scope, e.LaneKey, e.LaneSeq, ct).ConfigureAwait(false);
+            await NotifyAsync(conn, tx, scope, ct).ConfigureAwait(false);
+            return true;
+        }, ct);
+
+    public async Task AppendOutputAsync(string scope, InboxOutput output, CancellationToken ct = default)
+    {
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var cmd = Cmd("""
+            INSERT INTO autoorg_inbox_outputs (scope, envelope_id, correlation_id, output_json, emitted_at, root_envelope_id)
+            VALUES (@s, @e, @c, @j::jsonb, @t, @root) ON CONFLICT (scope, envelope_id) DO NOTHING
+            """, conn, null, "root", output.RootEnvelopeId, ("s", scope), ("e", output.EnvelopeId), ("c", output.CorrelationId),
+            ("j", InboxEntryCodec.SerializeOutput(output)), ("t", Ts(output.EmittedAtUtc)));
+        await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+    }
+
+    public async Task<IReadOnlyList<InboxOutput>> ListOutputsAsync(string scope, string correlationId, DateTimeOffset since, CancellationToken ct = default)
+    {
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var cmd = Cmd("""
+            SELECT output_json::text FROM autoorg_inbox_outputs
+            WHERE scope=@s AND correlation_id=@c AND emitted_at >= @since ORDER BY emitted_at, envelope_id COLLATE "C"
+            """, conn, null, ("s", scope), ("c", correlationId), ("since", Ts(InboxEntryCodec.Truncate(since))));
+        var list = new List<InboxOutput>();
+        await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        while (await r.ReadAsync(ct).ConfigureAwait(false)) list.Add(InboxEntryCodec.ParseOutput(r.GetString(0)));
+        return list;
+    }
+
+    public Task<int> SweepHandedOffAsync(string scope, TimeSpan olderThan, TimeSpan retention, CancellationToken ct = default)
+        => TxAsync(async (conn, tx) =>
+        {
+            var ids = new List<string>();
+            await using (var pick = Cmd("""
+                SELECT envelope_id FROM autoorg_inbox_entries
+                WHERE scope=@s AND status='handed_off' AND handed_off_at <= NOW() - (@ms * INTERVAL '1 millisecond')
+                    AND (next_attempt_at IS NULL OR next_attempt_at <= NOW())
+                LIMIT 1000 FOR UPDATE SKIP LOCKED
+                """, conn, tx, ("s", scope), ("ms", olderThan.TotalMilliseconds)))
+            await using (var r = await pick.ExecuteReaderAsync(ct).ConfigureAwait(false))
+                while (await r.ReadAsync(ct).ConfigureAwait(false)) ids.Add(r.GetString(0));
+            var now = InboxEntryCodec.Truncate(DateTimeOffset.UtcNow);
+            foreach (var id in ids)
+            {
+                var e = (await LoadEntryAsync(conn, tx, scope, id, forUpdate: false, ct).ConfigureAwait(false))!;
+                await WriteEntryAsync(conn, tx, e with { Status = InboxStatus.Completed, OutputsComplete = false, NextAttemptAtUtc = null, CompletedAtUtc = now, ExpiresAtUtc = now + retention }, ct).ConfigureAwait(false);
+            }
+            return ids.Count;
+        }, ct);
+
+    public async Task<int> PurgeExpiredAsync(TimeSpan outputRetention, int max, CancellationToken ct = default)
+    {
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync(ct).ConfigureAwait(false);
+        int removed;
+        await using (var entries = Cmd("""
+            DELETE FROM autoorg_inbox_entries e WHERE (e.scope, e.envelope_id) IN (
+                SELECT x.scope, x.envelope_id FROM autoorg_inbox_entries x
+                WHERE x.expires_at <= NOW() AND x.status = ANY(@terminal)
+                  AND NOT EXISTS (SELECT 1 FROM autoorg_inbox_lanes l
+                                  WHERE l.scope = x.scope AND l.lane_key = x.lane_key AND l.blocked AND l.head_seq = x.lane_seq)
+                LIMIT @n)
+            """, conn, null, ("terminal", TerminalStatuses), ("n", max)))
+            removed = await entries.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        await using var outputs = Cmd("""
+            DELETE FROM autoorg_inbox_outputs WHERE (scope, envelope_id) IN (
+                SELECT scope, envelope_id FROM autoorg_inbox_outputs WHERE emitted_at <= NOW() - (@ms * INTERVAL '1 millisecond') LIMIT @n)
+            """, conn, null, ("ms", outputRetention.TotalMilliseconds), ("n", Math.Max(0, max - removed)));
+        return removed + await outputs.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+    }
+
+    public Task<int> DeleteScopeAsync(string scope, CancellationToken ct = default)
+        => TxAsync(async (conn, tx) =>
+        {
+            int open;
+            await using (var count = Cmd("SELECT COUNT(*) FROM autoorg_inbox_entries WHERE scope=@s AND status = ANY(@open)",
+                conn, tx, ("s", scope), ("open", OpenStatuses)))
+                open = Convert.ToInt32(await count.ExecuteScalarAsync(ct).ConfigureAwait(false));
+            foreach (var table in new[] { "autoorg_inbox_entries", "autoorg_inbox_lanes", "autoorg_inbox_outputs", "autoorg_inbox_scopes" })
+            {
+                await using var del = Cmd($"DELETE FROM {table} WHERE scope=@s", conn, tx, ("s", scope));
+                await del.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            }
+            lock (_scopeDepth) _scopeDepth.Remove(scope);
+            await NotifyAsync(conn, tx, scope, ct).ConfigureAwait(false);
+            return open;
+        }, ct);
+
+    public async Task<byte[]> GetScopeSecretAsync(string scope, CancellationToken ct = default)
+    {
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using (var ins = Cmd("INSERT INTO autoorg_inbox_scopes (scope, secret) VALUES (@s, @k) ON CONFLICT (scope) DO NOTHING",
+            conn, null, ("s", scope), ("k", RandomNumberGenerator.GetBytes(32))))
+            await ins.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        await using var sel = Cmd("SELECT secret FROM autoorg_inbox_scopes WHERE scope=@s", conn, null, ("s", scope));
+        return (byte[])(await sel.ExecuteScalarAsync(ct).ConfigureAwait(false))!;
+    }
+
+    public Task StartWakeupListenerAsync(Action<string> onReady, CancellationToken ct = default)
+    {
+        CancellationToken listenToken;
+        lock (_listenLock)
+        {
+            _listeners.Add(onReady);
+            if (ct.CanBeCanceled) ct.Register(() => { lock (_listenLock) _listeners.Remove(onReady); });
+            if (_listenCts is not null) return Task.CompletedTask;
+            _listenCts = new CancellationTokenSource();
+            listenToken = _listenCts.Token;
+        }
+
+        void FanOut(string? scope)
+        {
+            List<Action<string>> snapshot;
+            lock (_listenLock) snapshot = [.. _listeners];
+            foreach (var cb in snapshot)
+            {
+                try { cb(scope ?? ""); } catch { }
+            }
+        }
+
+        _ = Task.Run(async () =>
+        {
+            while (!listenToken.IsCancellationRequested)
+            {
+                try
+                {
+                    await using var conn = _db.CreateConnection();
+                    await conn.OpenAsync(listenToken).ConfigureAwait(false);
+                    conn.Notification += (_, e) => FanOut(e.Payload);
+                    await using (var listen = new NpgsqlCommand($"LISTEN {NotifyChannel}", conn))
+                        await listen.ExecuteNonQueryAsync(listenToken).ConfigureAwait(false);
+                    while (!listenToken.IsCancellationRequested)
+                        await conn.WaitAsync(listenToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) { break; }
+                catch
+                {
+                    try { await Task.Delay(TimeSpan.FromSeconds(2), listenToken).ConfigureAwait(false); }
+                    catch (OperationCanceledException) { break; }
+                }
+            }
+        }, listenToken);
+        return Task.CompletedTask;
+    }
+
+    public void Dispose()
+    {
+        lock (_listenLock)
+        {
+            _listeners.Clear();
+            try { _listenCts?.Cancel(); } catch { }
+            _listenCts?.Dispose();
+            _listenCts = null;
+        }
     }
 }

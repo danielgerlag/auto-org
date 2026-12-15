@@ -123,6 +123,9 @@ connection_string = "Host=${PG_HOST};Port=${PG_PORT};Database=${PG_DATABASE};Use
 [server]
 admin_api_key = "${ADMIN_API_KEY}"
 approval_mode = "deferred"
+
+[ingress]
+sync_wait_sec = 25
 ```
 
 Approval decisions fail closed. `server.approvals` defaults to `deferred`, and with `admin_api_key` set and no HMAC secret or JWT issuer, `POST /v1/approvals/{id}/decide` needs the admin key. Without it the request gets 401 and the gate stays parked. See [Human gates](./deploy-aws.md#9-human-gates).
@@ -172,6 +175,8 @@ aorg deploy kubernetes --ingress-host aorg.example.com --ingress-class nginx --t
 ```
 
 `networkPolicy.enabled=true` adds NetworkPolicies that admit HTTP traffic from `networkPolicy.httpFrom` (every source when empty), silo and gateway traffic only between the release's server pods, and database traffic only from the server pods. Enforcement depends on the cluster's network plugin.
+
+**Load balancer idle timeouts and synchronous ingress.** The durable ingress inbox is on by default, and a synchronous `POST /v1/ingress/...` waits until its entry completes unless `[ingress] sync_wait_sec` caps the wait. A request that outlives the ingress controller's or load balancer's idle timeout (ingress-nginx `proxy-read-timeout` is 60 s by default; cloud L7 load balancers are often 60 s too) gets a `504` from the proxy even though the work continues. The chart writes `sync_wait_sec = 25` (`server.ingressSyncWaitSeconds`), so slow requests get `202` with a receipt (`Location: /v1/inbox/{receiptId}`) to poll instead. Keep it below the shortest timeout in front of the pods; `0` waits until completion. The same applies to `--mode api` (`/v1/orgs/{orgId}/inbox/{receiptId}`) and `--cluster orleans`. See [Durable ingress inbox](./server.md#durable-ingress-inbox-ingress-inbox).
 
 ## Deploy with the CLI
 

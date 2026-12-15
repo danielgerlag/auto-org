@@ -12,7 +12,7 @@ import random
 import time
 from typing import Any
 
-from .kernel import OrgEnvelope, PythonOrgStepKernel
+from .kernel import OrgEnvelope, PythonOrgStepKernel, actor_instance_key
 
 
 @dataclass
@@ -138,7 +138,7 @@ def simulate_world(
                 continue
             actor = kernel.actors[env.target]
             key_field = actor["keyBy"]["name"] if actor.get("keyBy") else None
-            ekey = str(env.payload.get(key_field)) if (key_field and env.payload.get(key_field) is not None) else "__singleton__"
+            ekey = actor_instance_key(actor, env.payload)
             skey = f"{env.target}::{ekey}"
             st = states.get(skey) or kernel.create_initial_state(env.target)
             try:

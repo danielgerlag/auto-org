@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Diagnostics.Metrics;
 using System.Text.Json;
 using AutoOrg.Core;
 
@@ -8,11 +9,43 @@ namespace AutoOrg.Runtime;
 /// Built-in zero-dependency W3C OpenTelemetry ActivitySource for auto-org runtime spans:
 /// `org.turn`, `org.judge`, `org.agent`, `org.outbox`, `org.human_gate`.
 /// Wire any OTel SDK exporter (or `AutoOrg.Telemetry.Otlp`) to subscribe to `ActivitySourceName`.
+/// Ingress metrics (`aorg.ingress.*`) are published on the `Meter` named <see cref="MeterName"/>.
 /// </summary>
 public static class OrgTelemetry
 {
     public const string ActivitySourceName = "AutoOrg.Runtime";
     public static readonly ActivitySource Source = new(ActivitySourceName, "0.1.0");
+
+    public const string MeterName = "AutoOrg.Runtime";
+    public static readonly Meter Meter = new(MeterName, "0.1.0");
+    internal static readonly Counter<long> IngressAdmitted =
+        Meter.CreateCounter<long>("aorg.ingress.admitted", description: "Public ingress requests admitted.");
+    internal static readonly Counter<long> IngressRejected =
+        Meter.CreateCounter<long>("aorg.ingress.rejected", description: "Public ingress requests rejected with 429, by reason.");
+    internal static readonly UpDownCounter<long> IngressInflight =
+        Meter.CreateUpDownCounter<long>("aorg.ingress.inflight", description: "Public ingress requests currently executing.");
+    internal static readonly Histogram<double> IngressQueueWait =
+        Meter.CreateHistogram<double>("aorg.ingress.queue_wait", unit: "s", description: "Inbox: admission to first claim.");
+    internal static readonly Histogram<double> IngressHandoffLatency =
+        Meter.CreateHistogram<double>("aorg.ingress.handoff_latency", unit: "s", description: "Inbox: claim to durable receiver point.");
+    internal static readonly Histogram<double> IngressEndToEnd =
+        Meter.CreateHistogram<double>("aorg.ingress.end_to_end", unit: "s", description: "Inbox: admission to completed.");
+    internal static readonly Counter<long> IngressAttempts =
+        Meter.CreateCounter<long>("aorg.ingress.attempts", description: "Inbox: dispatch attempts (claims).");
+    internal static readonly Counter<long> IngressDeadLettered =
+        Meter.CreateCounter<long>("aorg.ingress.dead_lettered", description: "Inbox: entries dead-lettered after max_attempts.");
+    internal static readonly Counter<long> IngressLeaseLost =
+        Meter.CreateCounter<long>("aorg.ingress.lease_lost", description: "Inbox: lane leases lost to another dispatcher.");
+
+    static OrgTelemetry()
+    {
+        Meter.CreateObservableGauge("aorg.ingress.sync_waiters", IngressAdmissionController.ObserveSyncWaiters,
+            description: "Public ingress roots waiting on a per-key lock.");
+        Meter.CreateObservableGauge("aorg.ingress.depth", IngressInbox.ObserveDepth,
+            description: "Inbox: queued and leased entries per scope.");
+        Meter.CreateObservableGauge("aorg.ingress.oldest_age_seconds", IngressInbox.ObserveOldestAge, unit: "s",
+            description: "Inbox: age of the oldest queued or leased entry per scope.");
+    }
 }
 
 /// <summary>

@@ -11,12 +11,15 @@ from __future__ import annotations
 from dataclasses import dataclass
 import hashlib
 import json
+import math
 import socket
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
+
+from .ingress_admission import KEY_SATURATED, MAX_RETRY_AFTER_SEC, MIN_RETRY_AFTER_SEC, IngressBackpressureError
 
 
 @dataclass(frozen=True)
@@ -44,6 +47,27 @@ def pick_owner(actor_name: str, entity_key: str, peers: list[ClusterPeer]) -> Cl
     return best
 
 
+DEFAULT_FORWARD_TIMEOUT_SEC = 15.0
+
+
+def _backpressure_from(exc: HTTPError, owner: ClusterPeer) -> IngressBackpressureError:
+    """The owner shed the forwarded ingress root; surface it as the owner's `429` rather than a generic peer error."""
+    try:
+        retry_after = int(math.ceil(float(exc.headers.get("Retry-After") or MIN_RETRY_AFTER_SEC)))
+    except (TypeError, ValueError):
+        retry_after = MIN_RETRY_AFTER_SEC
+    retry_after = min(MAX_RETRY_AFTER_SEC, max(MIN_RETRY_AFTER_SEC, retry_after))
+    code, message = KEY_SATURATED, f"Owner pod '{owner.peer_id}' is saturated."
+    try:
+        body = json.loads(exc.read().decode("utf-8", "replace"))
+        if isinstance(body, dict):
+            code = str(body.get("code") or code)
+            message = str(body.get("error") or message)
+    except (ValueError, OSError):
+        pass
+    return IngressBackpressureError(code, retry_after, message)
+
+
 class OrgClusterRouter:
     def __init__(
         self,
@@ -53,6 +77,8 @@ class OrgClusterRouter:
         peer_port: int = 8080,
         static_peers: list[ClusterPeer] | None = None,
         dns_cache_ttl_sec: float = 0.5,
+        cluster_secret: str | None = None,
+        forward_timeout_sec: float | None = None,
     ) -> None:
         self.self_peer_id = self_peer_id
         self.self_base_url = self_base_url.rstrip("/")
@@ -60,6 +86,8 @@ class OrgClusterRouter:
         self._peer_port = int(peer_port)
         self._static_peers = list(static_peers) if static_peers is not None else None
         self._ttl = float(dns_cache_ttl_sec)
+        self._cluster_secret = cluster_secret if cluster_secret and cluster_secret.strip() else None
+        self._forward_timeout = float(forward_timeout_sec) if forward_timeout_sec is not None else DEFAULT_FORWARD_TIMEOUT_SEC
         self._lock = threading.Lock()
         self._cached_at = 0.0
         self._cached_peers: list[ClusterPeer] = []
@@ -103,7 +131,11 @@ class OrgClusterRouter:
         entity_key: str,
         envelope: dict[str, Any],
         ingress_pod: str,
+        on_outcome: Callable[[str | None], None] | None = None,
     ) -> tuple[bool, str]:
+        """Forwards to the owner's `/internal/deliver`. `await_cascade` asks the owner to answer only after the hop's
+        whole cascade; `inbox_root` lets it complete the shared inbox entry, and `inbox_root_envelope_id` attributes the
+        hop's External outputs to the inbox entry whose cascade it belongs to. `on_outcome` receives `X-AutoOrg-Outcome`."""
         last_err: Exception | None = None
         for attempt in range(4):
             owner, is_local, _ = self.resolve_owner(actor_name, entity_key, force_refresh=(attempt > 0))
@@ -118,20 +150,31 @@ class OrgClusterRouter:
                 "msgType": envelope["msg_type"],
                 "payload": envelope["payload"],
                 "receiverCommitOnly": bool(envelope.get("receiver_commit_only", False)),
+                "ingressRoot": bool(envelope.get("ingress_root", False)),
+                "awaitCascade": bool(envelope.get("await_cascade", False)),
+                "inboxRoot": bool(envelope.get("inbox_root", False)),
+                "inboxRootEnvelopeId": envelope.get("inbox_root_envelope_id"),
                 "ingressPod": ingress_pod,
                 "routedBy": self.self_peer_id,
             }).encode("utf-8")
+            headers = {"Content-Type": "application/json"}
+            if self._cluster_secret is not None:
+                headers["X-AutoOrg-Cluster-Secret"] = self._cluster_secret
             req = Request(
                 f"{owner.base_url}/internal/deliver",
                 data=body,
-                headers={"Content-Type": "application/json"},
+                headers=headers,
                 method="POST",
             )
             try:
-                with urlopen(req, timeout=15) as resp:
+                with urlopen(req, timeout=self._forward_timeout) as resp:
                     exec_pod = resp.headers.get("X-AutoOrg-Executed-Pod") or owner.peer_id
+                    if on_outcome is not None:
+                        on_outcome(resp.headers.get("X-AutoOrg-Outcome"))
                     return (True, exec_pod)
             except HTTPError as exc:
+                if exc.code == 429:
+                    raise _backpressure_from(exc, owner) from exc
                 if 400 <= exc.code < 500:
                     raise RuntimeError(f"Peer '{owner.peer_id}' rejected envelope ({exc.code}): {exc.read().decode('utf-8', 'replace')}") from exc
                 last_err = exc

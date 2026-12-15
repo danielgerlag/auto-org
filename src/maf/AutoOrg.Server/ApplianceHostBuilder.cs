@@ -40,6 +40,8 @@ public sealed class BuiltApplianceServer : IAsyncDisposable
     public required InteractiveApprovalBroker ApprovalBroker { get; init; }
     public OrgClusterRouter? Router { get; init; }
     public Func<CancellationToken, Task<(bool Reloaded, string Detail)>>? TryReloadSpecAsync { get; init; }
+    /// <summary>The durable ingress inbox when `[ingress] inbox` is enabled (fabric appliance and Orleans; API mode keeps one per mounted org).</summary>
+    public IngressInbox? Inbox { get; init; }
 
     private readonly List<IDisposable> _disposables = [];
     internal void TrackDisposable(IDisposable d) => _disposables.Add(d);
@@ -272,7 +274,20 @@ public static class ApplianceHostBuilder
     {
         var app = builder.Build();
         security.ConfigureMiddleware(app, options);
+        var ingressBinding = config.IngressBinding ?? IngressBindingEntry.Default;
+        var inboxEnabled = InboxStoreFactory.IsEnabled(ingressBinding, config.ActorBinding);
         var engine = new OrgFabricEngine(bundle, options.EffectiveProofPolicy, config, tools, approvalHandler, externs, proofTrust: options.BuildProofTrust());
+
+        IngressInbox? inbox = null;
+        if (inboxEnabled)
+        {
+            var inboxStore = InboxStoreFactory.Create(config.ActorBinding, config.BaseDirectory);
+            inbox = new IngressInbox(engine, inboxStore, ingressBinding, scope: bundle.Spec.Name, podId: options.PodIp, ownsStore: true);
+            disposables.Add(new ActionDisposable(() => inbox.DisposeAsync().AsTask().GetAwaiter().GetResult()));
+        }
+        // Owner-side pool for batches handed off by `/internal/deliver` (receiver-commit forwards), delivered right after the reply.
+        var ownerCascade = new SemaphoreSlim(ingressBinding.CascadeConcurrency);
+        disposables.Add(ownerCascade);
 
         if (config.ServerBinding is { } srvCfg && !string.IsNullOrWhiteSpace(srvCfg.EgressWebhookUrl))
         {
@@ -293,12 +308,21 @@ public static class ApplianceHostBuilder
                 options.HeadlessDnsHost,
                 options.EffectivePeerPort,
                 options.StaticPeers,
-                clusterSecret: clusterSecret);
+                clusterSecret: clusterSecret,
+                forwardTimeout: config.ServerBinding?.ClusterForwardTimeoutSeconds is { } fwdSec ? TimeSpan.FromSeconds(fwdSec) : null);
 
             engine.ClusterActorForwarder = async (actorName, key, env, receiverCommitOnly, forwardCt) =>
             {
+                var ingressRoot = engine.IsForwardingIngressRoot;
+                var inboxRoot = engine.IsForwardingInboxRoot;
+                var inboxRootEnvelopeId = engine.InboxRootEnvelopeId;
+                var awaitCascade = engine.IsAwaitingForwardedCascade;
                 var ingress = currentIngressPod.Value ?? options.PodIp;
-                var (forwarded, _) = await router.RouteOrForwardAsync(actorName, key, env, ingress, forwardCt, receiverCommitOnly: receiverCommitOnly).ConfigureAwait(false);
+                var (forwarded, executedOn) = await router.RouteOrForwardAsync(actorName, key, env, ingress, forwardCt,
+                    receiverCommitOnly: receiverCommitOnly, ingressRoot: ingressRoot,
+                    onOutcome: outcome => engine.ReportForwardedOutcome(env.EnvelopeId, outcome, null),
+                    awaitCascade: awaitCascade, inboxRoot: inboxRoot, inboxRootEnvelopeId: inboxRootEnvelopeId).ConfigureAwait(false);
+                if (forwarded) engine.ReportForwardedOutcome(env.EnvelopeId, null, executedOn);
                 return forwarded;
             };
         }
@@ -306,7 +330,14 @@ public static class ApplianceHostBuilder
         // Recover pending outboxes AFTER wiring egress webhooks and cluster forwarding so recovered batches deliver cleanly!
         await engine.RecoverPendingOutboxesAsync(ct).ConfigureAwait(false);
 
-        if (engine.ActorStore.IsDistributed || rendezvousEnabled)
+        if (inbox is not null)
+        {
+            inbox.Start();
+            app.Lifetime.ApplicationStopping.Register(() => inbox.StopAsync(TimeSpan.FromSeconds(3)).GetAwaiter().GetResult());
+        }
+
+        // The reaper finishes batches whose deliverer crashed; the inbox relies on it after every handoff.
+        if (engine.ActorStore.IsDistributed || rendezvousEnabled || inbox is not null)
         {
             _ = Task.Run(async () =>
             {
@@ -431,7 +462,8 @@ public static class ApplianceHostBuilder
             contractSha256 = engine.ActiveBundle.ContractSha256,
             lawSha256 = engine.ActiveBundle.LawSha256,
             podIp = options.PodIp,
-            podName = options.PodName
+            podName = options.PodName,
+            ingress = ServerJsonHelpers.IngressHealth(engine.IngressAdmission, inbox)
         }));
 
         app.MapGet("/ring", async (HttpContext ctx, CancellationToken reqCt) =>
@@ -467,20 +499,40 @@ public static class ApplianceHostBuilder
             var envId = obj["envelopeId"]?.GetValue<string>()
                 ?? ctx.Request.Headers["X-Idempotency-Key"].FirstOrDefault()
                 ?? ctx.Request.Headers["Idempotency-Key"].FirstOrDefault()
-                ?? $"env_{Guid.NewGuid():N}"[..16];
+                ?? security.KeylessIngressEnvelopeId(ctx, rawBody, engine.ActiveBundle.Spec.Name);
 
             if (!security.VerifyIngress(ctx, rawBody, out var ingErr))
                 return Results.Json(new { ok = false, error = ingErr }, statusCode: 401);
             if (!ServerSecurityPolicy.ValidateExternalIngressEnvelope(engine.ActiveBundle.Spec, sender, msgType, out var spoofErr))
                 return Results.Json(new { ok = false, error = spoofErr }, statusCode: 403);
+            if (!ExternalIngressGuard.ValidateTarget(engine.ActiveBundle.Spec, target, out var targetErr))
+                return Results.Json(new { ok = false, error = targetErr }, statusCode: 404);
 
             var payload = ServerJsonHelpers.ConvertPayload(obj["payload"]?.AsObject());
+
+            if (inbox is not null)
+            {
+                var explicitId = obj["envelopeId"] is not null
+                    || !string.IsNullOrEmpty(ctx.Request.Headers["X-Idempotency-Key"].FirstOrDefault())
+                    || !string.IsNullOrEmpty(ctx.Request.Headers["Idempotency-Key"].FirstOrDefault());
+                return await InboxHttp.SubmitAsync(ctx, inbox, new OrgEnvelope(envId, corrId, sender, target, msgType, payload),
+                    rawBody, explicitId, security.HasIngressSecret ? "hmac" : "none", options.PodIp);
+            }
+
+            IDisposable admission;
+            try { admission = engine.IngressAdmission.Admit(); }
+            catch (IngressBackpressureException ex) { return ServerJsonHelpers.Backpressure(ctx, ex, corrId); }
+            using var admitted = admission;
 
             currentIngressPod.Value = options.PodIp;
             var priorOutputCount = engine.GetExternalOutputs(corrId).Count;
             try
             {
-                await engine.SubmitExternalAsync(corrId, sender, target, msgType, payload, envId, ctx.RequestAborted);
+                await engine.SubmitExternalAsync(corrId, sender, target, msgType, payload, envId, ctx.RequestAborted, ingressRoot: true);
+            }
+            catch (IngressBackpressureException ex)
+            {
+                return ServerJsonHelpers.Backpressure(ctx, ex, corrId);
             }
             catch (OrgSecurityViolationException ex)
             {
@@ -521,6 +573,8 @@ public static class ApplianceHostBuilder
 
         app.MapPost("/v1/ingress/{target}/{msgType}", HandleIngressAsync);
         app.MapPost("/ingress/{target}/{msgType}", HandleIngressAsync);
+        if (inbox is not null)
+            InboxHttp.MapEndpoints(app, inbox, security);
 
         if (rendezvousEnabled)
         {
@@ -553,8 +607,13 @@ public static class ApplianceHostBuilder
                 currentIngressPod.Value = ingress;
                 try
                 {
-                    await engine.SubmitExternalAsync(corrId, sender, target, msgType, payload, envId, ctx.RequestAborted,
-                        receiverCommitOnly: obj["receiverCommitOnly"]?.GetValue<bool>() ?? false);
+                    await ClusterDeliverHop.RunAsync(engine, inbox, new OrgEnvelope(envId, corrId, sender, target, msgType, payload), payload, obj,
+                        ctx, ownerCascade, app.Lifetime.ApplicationStopping, app.Logger);
+                }
+                catch (IngressBackpressureException ex)
+                {
+                    ctx.Response.Headers["X-AutoOrg-Executed-Pod"] = options.PodIp;
+                    return ServerJsonHelpers.Backpressure(ctx, ex, corrId);
                 }
                 catch (OrgSecurityViolationException ex)
                 {
@@ -764,7 +823,7 @@ public static class ApplianceHostBuilder
             !security.AuthorizeRead(ctx)
                 ? Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401)
                 : Results.Content(
-                    ServerOpenApi.BuildApplianceJson(engine.ActiveBundle.Spec, engine.ActiveBundle, options, isOrleans: false),
+                    ServerOpenApi.BuildApplianceJson(engine.ActiveBundle.Spec, engine.ActiveBundle, options, isOrleans: false, inboxEnabled: inbox is not null),
                     "application/json; charset=utf-8"));
 
         app.MapGet("/docs", (HttpContext ctx) =>
@@ -796,7 +855,8 @@ public static class ApplianceHostBuilder
                 AuthorizeRead: security.ReadAuthRequired ? security.AuthorizeRead : null,
                 AuthorizeUnsignedApproval: security.AuthorizeUnsignedApproval,
                 LoginPath: security.HasAdminApiKey ? "/ui/login" : null,
-                SseHeartbeatInterval: options.SseHeartbeatInterval);
+                SseHeartbeatInterval: options.SseHeartbeatInterval,
+                Inbox: inbox);
             security.MapUiLogin(app);
             AutoOrgVisualizerHost.MapVisualizerEndpoints(app, vizOpts, uiPath: "/ui");
             app.MapGet("/", (HttpContext ctx) =>
@@ -818,7 +878,8 @@ public static class ApplianceHostBuilder
             Engine = engine,
             ApprovalBroker = approvalBroker,
             Router = router,
-            TryReloadSpecAsync = TryReloadSpecAsync
+            TryReloadSpecAsync = TryReloadSpecAsync,
+            Inbox = inbox
         };
         foreach (var d in disposables) built.TrackDisposable(d);
         return built;
@@ -869,9 +930,25 @@ public static class ApplianceHostBuilder
         builder.Services.AddSingleton(memory);
         builder.Services.AddSingleton(sp =>
             new OrleansApprovalGateway(bundle, sp.GetRequiredService<IGrainFactory>(), config, autoApprove: approvalMode == "auto"));
+
+        // Durable ingress inbox on lane/receipt/scope grains. Agent targets still run in this silo's engine.
+        var inboxBinding = (config.IngressBinding ?? IngressBindingEntry.Default) is { InboxEnabled: true } ib ? ib : null;
+        if (inboxBinding is not null)
+        {
+            var inboxSettings = new OrleansInboxSettings(
+                IngressInboxOptions.From(inboxBinding),
+                TimeSpan.FromSeconds(config.ServerBinding?.OrleansResponseTimeoutSeconds ?? 30),
+                options.PodIp);
+            builder.Services.AddSingleton(inboxSettings);
+            builder.Services.AddSingleton<IngressLaneCapacity>();
+            builder.Services.AddSingleton(sp => new OrleansInboxStore(sp.GetRequiredService<IGrainFactory>(), inboxSettings));
+            builder.Services.AddSingleton<IIngressLaneExecutor>(sp => new OrleansIngressExecutor(sp.GetRequiredService<IGrainFactory>(), engine, options.PodIp));
+        }
         builder.Services.AddSingleton<IOrleansEffectHost>(sp =>
             new DeclarativeOrleansEffectHost(bundle, sp.GetRequiredService<IGrainFactory>(), tools, externs, memory, egressUrl, egressSecret, egressHttp,
-                sp.GetRequiredService<OrleansApprovalGateway>(), engine));
+                sp.GetRequiredService<OrleansApprovalGateway>(), engine,
+                outputLog: inboxBinding is null ? null
+                    : (ev, outCt) => sp.GetRequiredService<OrleansInboxStore>().AppendOutputAsync(bundle.Spec.Name, InboxOutput.From(ev), outCt)));
 
         builder.UseOrleans(silo =>
         {
@@ -880,6 +957,12 @@ public static class ApplianceHostBuilder
                 o.ClusterId = $"autoorg-{bundle.Spec.Name.ToLowerInvariant()}";
                 o.ServiceId = $"autoorg-{bundle.Spec.Name.ToLowerInvariant()}";
             });
+            if (config.ServerBinding?.OrleansResponseTimeoutSeconds is { } responseTimeoutSec)
+            {
+                var responseTimeout = TimeSpan.FromSeconds(responseTimeoutSec);
+                silo.Configure<SiloMessagingOptions>(o => o.ResponseTimeout = responseTimeout);
+                silo.Configure<ClientMessagingOptions>(o => o.ResponseTimeout = responseTimeout);
+            }
             var provider = options.EffectiveOrleansProvider;
             if (provider == "memory")
             {
@@ -933,6 +1016,15 @@ public static class ApplianceHostBuilder
         security.ConfigureMiddleware(app, options);
 
         var orleansGrains = app.Services.GetRequiredService<IGrainFactory>();
+        IngressInbox? inbox = null;
+        if (inboxBinding is not null)
+        {
+            inbox = new IngressInbox(engine, app.Services.GetRequiredService<OrleansInboxStore>(), inboxBinding, scope: bundle.Spec.Name, podId: options.PodIp);
+            disposables.Add(new ActionDisposable(() => inbox.DisposeAsync().AsTask().GetAwaiter().GetResult()));
+            // Grain calls need a running silo: refresh stats only once the host started.
+            app.Lifetime.ApplicationStarted.Register(inbox.Start);
+            app.Lifetime.ApplicationStopping.Register(() => inbox.StopAsync(TimeSpan.FromSeconds(3)).GetAwaiter().GetResult());
+        }
         var actorDecls = bundle.Spec.Actors.ToDictionary(a => a.Name, StringComparer.Ordinal);
         engine.ForwardStatelessActors = true;
         engine.ClusterActorForwarder = async (actorName, key, env, _, _) =>
@@ -972,7 +1064,8 @@ public static class ApplianceHostBuilder
             contractSha256 = bundle.ContractSha256,
             lawSha256 = bundle.LawSha256,
             podIp = options.PodIp,
-            podName = options.PodName
+            podName = options.PodName,
+            ingress = ServerJsonHelpers.IngressHealth(engine.IngressAdmission, inbox)
         }));
 
         app.MapGet("/ring", async (HttpContext ctx, IGrainFactory grains) =>
@@ -1008,18 +1101,32 @@ public static class ApplianceHostBuilder
             var envId = obj["envelopeId"]?.GetValue<string>()
                 ?? ctx.Request.Headers["X-Idempotency-Key"].FirstOrDefault()
                 ?? ctx.Request.Headers["Idempotency-Key"].FirstOrDefault()
-                ?? $"env_{Guid.NewGuid():N}"[..16];
+                ?? security.KeylessIngressEnvelopeId(ctx, rawBody, bundle.Spec.Name);
             if (!security.VerifyIngress(ctx, rawBody, sender, envId, out var ingErr))
                 return Results.Json(new { ok = false, error = ingErr }, statusCode: 401);
             if (!ServerSecurityPolicy.ValidateExternalIngressEnvelope(bundle.Spec, sender, msgType, out var spoofErr))
                 return Results.Json(new { ok = false, error = spoofErr }, statusCode: 403);
+            if (!ExternalIngressGuard.ValidateTarget(bundle.Spec, target, out var targetErr))
+                return Results.Json(new { ok = false, error = targetErr }, statusCode: 404);
 
             var payload = ServerJsonHelpers.ConvertPayload(obj["payload"]?.AsObject());
 
+            if (inbox is not null)
+            {
+                var explicitId = obj["envelopeId"] is not null
+                    || !string.IsNullOrEmpty(ctx.Request.Headers["X-Idempotency-Key"].FirstOrDefault())
+                    || !string.IsNullOrEmpty(ctx.Request.Headers["Idempotency-Key"].FirstOrDefault());
+                return await InboxHttp.SubmitAsync(ctx, inbox, new OrgEnvelope(envId, corrId, sender, target, msgType, payload),
+                    rawBody, explicitId, security.HasIngressSecret ? "hmac" : "none", options.PodIp);
+            }
+
             var actor = bundle.Spec.Actors.FirstOrDefault(a => a.Name == target);
-            var isAgent = actor is null && bundle.Spec.Agents.Any(a => a.Name == target);
-            if (actor is null && !isAgent)
-                return Results.NotFound(new { error = $"Unknown actor or agent '{target}'." });
+
+            // Grain mailboxes are not observable, so Orleans applies only max_inflight (not max_waiters_per_key).
+            IDisposable admission;
+            try { admission = engine.IngressAdmission.Admit(); }
+            catch (IngressBackpressureException ex) { return ServerJsonHelpers.Backpressure(ctx, ex, corrId); }
+            using var admitted = admission;
 
             try
             {
@@ -1081,6 +1188,8 @@ public static class ApplianceHostBuilder
 
         app.MapPost("/v1/ingress/{target}/{msgType}", HandleOrleansIngressAsync);
         app.MapPost("/ingress/{target}/{msgType}", HandleOrleansIngressAsync);
+        if (inbox is not null)
+            InboxHttp.MapEndpoints(app, inbox, security);
 
         app.MapGet("/v1/state/{actor}/{key}", async (string actor, string key, HttpContext ctx, IGrainFactory grains) =>
         {
@@ -1170,7 +1279,7 @@ public static class ApplianceHostBuilder
             !security.AuthorizeRead(ctx)
                 ? Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401)
                 : Results.Content(
-                    ServerOpenApi.BuildApplianceJson(bundle.Spec, bundle, options, isOrleans: true),
+                    ServerOpenApi.BuildApplianceJson(bundle.Spec, bundle, options, isOrleans: true, inboxEnabled: inbox is not null),
                     "application/json; charset=utf-8"));
 
         app.MapGet("/docs", (HttpContext ctx) =>
@@ -1180,7 +1289,7 @@ public static class ApplianceHostBuilder
                     ServerOpenApi.BuildDocsHtml($"aorg-server (Orleans) — {bundle.Spec.Name}", "/openapi.json"),
                     "text/html; charset=utf-8"));
 
-        var built = new BuiltApplianceServer { App = app, Engine = engine, ApprovalBroker = approvalBroker };
+        var built = new BuiltApplianceServer { App = app, Engine = engine, ApprovalBroker = approvalBroker, Inbox = inbox };
         foreach (var d in disposables) built.TrackDisposable(d);
         return built;
     }
@@ -1284,7 +1393,8 @@ internal sealed class DeclarativeOrleansEffectHost(
     string? egressSecret = null,
     HttpClient? egressHttp = null,
     OrleansApprovalGateway? approvals = null,
-    OrgFabricEngine? agentEngine = null) : IOrleansEffectHost
+    OrgFabricEngine? agentEngine = null,
+    Func<ExternalOutputEvent, CancellationToken, Task>? outputLog = null) : IOrleansEffectHost
 {
     private readonly Dictionary<string, IOrgToolAdapter> _tools = tools.ToDictionary(t => t.ToolName, StringComparer.Ordinal);
     private readonly Dictionary<string, ActorDecl> _actors = bundle.Spec.Actors.ToDictionary(a => a.Name, StringComparer.Ordinal);
@@ -1342,7 +1452,8 @@ internal sealed class DeclarativeOrleansEffectHost(
                         Sender = actorName,
                         Target = item.TargetOrTool,
                         MsgType = item.OpOrMsgType,
-                        PayloadJson = new Dictionary<string, string>(item.ArgsJson, StringComparer.Ordinal)
+                        PayloadJson = new Dictionary<string, string>(item.ArgsJson, StringComparer.Ordinal),
+                        InboxRootEnvelopeId = item.InboxRootEnvelopeId
                     };
                     await OrleansOrgRouter.DeliverAsync(grains, targetActor, targetKey, nextDto).ConfigureAwait(false);
                     return;
@@ -1357,9 +1468,7 @@ internal sealed class DeclarativeOrleansEffectHost(
                     }
                     return;
                 }
-                if (string.Equals(item.TargetOrTool, "External", StringComparison.Ordinal)
-                    && !string.IsNullOrWhiteSpace(egressUrl)
-                    && egressHttp is not null)
+                if (string.Equals(item.TargetOrTool, "External", StringComparison.Ordinal))
                 {
                     var payloadMap = item.ArgsJson.ToDictionary(kv => kv.Key, kv => ServerJsonHelpers.DeserializeScalar(kv.Value), StringComparer.Ordinal);
                     var ev = new ExternalOutputEvent(
@@ -1368,8 +1477,13 @@ internal sealed class DeclarativeOrleansEffectHost(
                         correlationId,
                         actorName,
                         item.OpOrMsgType,
-                        payloadMap);
-                    await WebhookEgressDispatcher.PostAsync(egressHttp, egressUrl, egressSecret, ev, maxRetries: 3, ct).ConfigureAwait(false);
+                        payloadMap,
+                        item.InboxRootEnvelopeId);
+                    // The durable inbox output log (idempotent by the emit's envelope id), then the signed egress webhook.
+                    if (outputLog is not null)
+                        await outputLog(ev, ct).ConfigureAwait(false);
+                    if (!string.IsNullOrWhiteSpace(egressUrl) && egressHttp is not null)
+                        await WebhookEgressDispatcher.PostAsync(egressHttp, egressUrl, egressSecret, ev, maxRetries: 3, ct).ConfigureAwait(false);
                 }
                 return;
 
@@ -1432,4 +1546,22 @@ internal static class ServerJsonHelpers
     }
 
     public static object? DeserializeScalar(string json) => OrgValueTypes.FromJson(json, null);
+
+    public static object IngressHealth(IngressAdmissionController admission, IngressInbox? inbox = null) => new
+    {
+        inflight = admission.Inflight,
+        maxInflight = admission.MaxInflight,
+        maxWaitersPerKey = admission.MaxWaitersPerKey,
+        inbox = InboxHttp.Health(inbox)
+    };
+
+    /// <summary>`429` + `Retry-After` for a request shed by `[ingress]` admission control.</summary>
+    public static IResult Backpressure(HttpContext ctx, IngressBackpressureException ex, string? correlationId, string? orgId = null)
+    {
+        ctx.Response.Headers.RetryAfter = ex.RetryAfterSeconds.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        var body = new Dictionary<string, object?> { ["ok"] = false, ["code"] = ex.Code, ["error"] = ex.Message };
+        if (orgId is not null) body["orgId"] = orgId;
+        if (correlationId is not null) body["correlationId"] = correlationId;
+        return Results.Json(body, statusCode: StatusCodes.Status429TooManyRequests);
+    }
 }

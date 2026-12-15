@@ -14,6 +14,10 @@ public interface IOrgIngressEngine
     event Action<ExternalOutputEvent>? OnExternalOutput;
     /// <summary>Awaited delivery handlers; failures keep the source batch pending. Observers belong on OnExternalOutput.</summary>
     event Func<ExternalOutputEvent, CancellationToken, Task>? DeliverExternalOutput;
+    /// <summary>
+    /// Submits an external envelope. <paramref name="ingressRoot"/> marks the root of a public ingress request so the
+    /// engine applies `[ingress] max_waiters_per_key` to it; internal deliveries leave it false.
+    /// </summary>
     Task SubmitExternalAsync(
         string correlationId,
         string externalSender,
@@ -22,8 +26,64 @@ public interface IOrgIngressEngine
         Dictionary<string, object?> payload,
         string? envelopeId = null,
         CancellationToken ct = default,
-        bool receiverCommitOnly = false);
+        bool receiverCommitOnly = false,
+        bool ingressRoot = false);
+
+    /// <summary>`[ingress]` admission control for this engine's org scope, or null when the engine has none.</summary>
+    IngressAdmissionController? IngressAdmission => null;
+
+    /// <summary>
+    /// Runs <paramref name="envelope"/> up to its durable receiver point and returns there (`docs/server.md`, "Durable
+    /// ingress inbox"): a stateful actor's commit (or a terminal duplicate/guard/stash outcome), with its outbox batch in
+    /// <see cref="IngressHandoff.Pending"/>; for agents and stateless actors, the end of the local drain. Deliver the
+    /// pending batches with <see cref="DeliverPendingAsync"/>; they are already durable, so the stale-batch reaper also
+    /// finishes them after a crash. Throws <see cref="OrgSecurityViolationException"/> for non-retryable route, contract,
+    /// `ensures`, and budget failures.
+    /// <para>
+    /// When a cluster owner pod runs the root, it answers at its commit and drains the cascade itself
+    /// (<see cref="IngressHandoff.CascadeOnOwner"/>). <paramref name="awaitForwardedCascade"/> instead makes every
+    /// forwarded hop answer only after the owner's whole cascade finished, so returning means the cascade is done.
+    /// </para>
+    /// </summary>
+    async Task<IngressHandoff> SubmitExternalWithHandoffAsync(OrgEnvelope envelope, CancellationToken ct = default, bool awaitForwardedCascade = false)
+    {
+        await SubmitExternalAsync(envelope.CorrelationId, envelope.Sender, envelope.Target, envelope.MsgType,
+            new Dictionary<string, object?>(envelope.Payload, StringComparer.Ordinal), envelope.EnvelopeId, ct).ConfigureAwait(false);
+        return new IngressHandoff(InboxOutcome.Committed, [], "");
+    }
+
+    /// <summary>
+    /// Delivers the batches a handoff left pending, with the same leases the outbox always uses.
+    /// <paramref name="awaitForwardedCascade"/> waits for hops forwarded to other pods to drain there too. Returns false
+    /// when a batch was skipped because another deliverer holds or took its lease: the cascade may not be finished.
+    /// </summary>
+    Task<bool> DeliverPendingAsync(IngressHandoff handoff, CancellationToken ct = default, bool awaitForwardedCascade = false) => Task.FromResult(true);
+
+    /// <summary>Replays every persisted undelivered outbox batch (startup recovery), when the engine has an outbox.</summary>
+    Task<int> RecoverPendingOutboxesAsync(CancellationToken ct = default) => Task.FromResult(0);
+
+    /// <summary>Redelivers outbox batches pending longer than <paramref name="minAge"/> (the stale-batch reaper), when the engine has an outbox.</summary>
+    Task<int> RecoverStaleDistributedOutboxesAsync(TimeSpan minAge, CancellationToken ct = default) => Task.FromResult(0);
+
+    /// <summary>Records an `INGRESS_*` flight event for the durable inbox.</summary>
+    void RecordIngressEvent(string correlationId, string kind, string detail) { }
 }
+
+/// <summary>
+/// Result of <see cref="IOrgIngressEngine.SubmitExternalWithHandoffAsync"/>: the root's outcome (<see cref="InboxOutcome"/>)
+/// and its not-yet-delivered descendants. <see cref="CascadeOnOwner"/> is true when another pod committed the root and
+/// answered before its cascade finished; that owner delivers the cascade and completes the inbox entry.
+/// <see cref="RootEnvelopeId"/> attributes the cascade's External outputs to its inbox entry. <see cref="Incomplete"/> is
+/// true when work of this cascade is known to be left to another deliverer (a skipped batch, or a redelivered root whose
+/// original delivery still has batches pending), so its outputs cannot be claimed complete.
+/// </summary>
+public sealed record IngressHandoff(
+    string Outcome,
+    IReadOnlyList<(ActorDecl Actor, string Key, ActorDeliveryBatch Batch)> Pending,
+    string ExecutedPod,
+    bool CascadeOnOwner = false,
+    string? RootEnvelopeId = null,
+    bool Incomplete = false);
 
 public sealed class ScopedMemoryBroker
 {

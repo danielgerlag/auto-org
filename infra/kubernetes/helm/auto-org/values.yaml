@@ -29,6 +29,10 @@ server:
     port: 8081
   # Server-sent events heartbeat, in seconds. Keeps idle streams open through proxies.
   sseHeartbeatSeconds: 15
+  # [ingress] sync_wait_sec: how long a synchronous POST /v1/ingress waits for its result before answering 202 with a
+  # receipt. Keep it below the idle timeout of every proxy in front of the pod (ingress-nginx: 60 s by default).
+  # 0 waits until the message completes.
+  ingressSyncWaitSeconds: 25
 
 # The org to run in appliance mode.
 org:

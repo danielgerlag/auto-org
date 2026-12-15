@@ -60,7 +60,7 @@ Immutable single-org server (`src/maf/AutoOrg.Server`) configured statically at 
 - **Turnkey horizontal scaling.** Supports `--cluster none | rendezvous | orleans`:
   - `rendezvous`: Kubernetes Headless DNS + `OrgClusterRouter` + `PostgresActorStateStore` (`pg_advisory_lock` + `LoadOneAsync`) + 2-second autonomous stale-outbox reaper.
   - `orleans`: Native Microsoft Orleans 10.4.2 silo mesh with configurable `"AutoOrgStore"` persistence (Azure Table, Cosmos DB, ADO.NET/Postgres), tuned Kubernetes membership probes, and durable `IRemindable` human SLA timers.
-- **Built-in ingress, egress, and human gates.** Declarative `[ingress]` HTTP webhook endpoints and queue consumers (Azure Service Bus / Kafka), HMAC-signed webhook egress, and built-in Approval Inbox REST/UI + Teams/Slack webhook notifications with Entra ID role checks.
+- **Built-in ingress, egress, and human gates.** HTTP ingress (`POST /v1/ingress/{target}/{msgType}`), HMAC-signed webhook egress, and built-in Approval Inbox REST/UI + Teams/Slack webhook notifications with Entra ID role checks. Declarative `[ingress]` webhook endpoints and queue consumers (Azure Service Bus / Kafka) are planned, not implemented.
 - **No-code `extern fn` bindings (HTTP).** Bind `.aorg` `extern fn` declarations to external HTTP endpoints (`[externs.<name>] backend = "http"`) while keeping runtime `ensures` postcondition rollback intact.
 
 ### Phase 4B: Control-plane / API mode (Done)
@@ -75,6 +75,11 @@ Shared horizontally scalable server (`--mode api`) that hosts and manages multip
 - **Sandboxed WASM `extern fn` execution (`WasmExternDispatcher.cs`).** `[externs.<name>] backend = "wasm"` executes deterministic WebAssembly modules in a zero-capability, fuel-limited `Wasmtime` sandbox while preserving `.aorg` `ensures` rollback.
 - **Multi-org Visualizer UI & admin-port isolation.** Embedded `/ui` multi-org dashboard with live org selector, status/generation view, and cross-org Approval Inbox, isolated on `--admin-port` alongside Bearer/OIDC JWT auth.
 - **Distributed budget and `thread_by` hardening.** `PostgresDistributedBudgetLedger` (`autoorg_budget_ledger` + `autoorg_budget_reservations` `SELECT ... FOR UPDATE`, matching `specs/tla/DistributedBudget.tla`) and `IAgentThreadStore.AcquireDistributedLockAsync` (`pg_advisory_lock` on `autoorg:thread:<agent>:<key>`, matching `specs/tla/ThreadAndQuarantine.tla`).
+
+### Phase 4C: Durable ingress inbox (Done)
+
+- **Durable, per-org ingress inbox, on by default (`[ingress] inbox = "auto"`).** External requests are admitted to FIFO lanes keyed by the receiver's serialization key, deduplicated by envelope id, bounded (`429`/`503`), and dispatched by leased, epoch-fenced workers that release a lane at the first durable receiver point. The store follows `[actors]` in both runtimes (`in_memory`, `json_dir`, Python `sqlite`, `postgres`, `azure_table`, `cosmos`; grains on `--cluster orleans`), and .NET and Python replicas share one layout per backend. Covers the appliance (all cluster modes), `--mode api`, the standalone hosts, and the visualizer's dispatch; receipts at `/v1/inbox/{receiptId}`; `specs/tla/IngressInbox.tla` and TCK Suite 12. `inbox = "off"` keeps the synchronous path. See `docs/server.md`, "Durable ingress inbox".
+- **Next: internal-delivery hardening.** Give actor-to-actor and agent deliveries (the outbox hops after the first receiver commit) the same receiver-centric mailboxes, lane ordering, and backpressure that ingress now has, reusing `IInboxStore`.
 
 ---
 
