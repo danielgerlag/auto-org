@@ -41,7 +41,7 @@ All string values in `bindings/aorg.<env>.toml` support `${ENV_VAR}` expansion s
 
 Every deterministic actor runs inside the pure Sans-I/O kernel (`OrgStepKernel` in .NET, `PythonOrgStepKernel` in Python). Every turn executes in two phases so an actor never fires an irreversible side effect without first recording state:
 
-1. **Phase 1 (Pre-commit).** Evaluate `require` guards, `stash_until`, System-1 `judge` calls, `read_only` tools, and `extern fn` helpers against a cloned draft state. If a guard fails or an exception occurs, the draft is discarded with zero side effects.
+1. **Phase 1 (Pre-commit).** Evaluate `require` guards, `stash_until`, System-1 `judge` calls, `read_only` tools, and `extern fn` helpers against a cloned draft state. If a guard fails or an exception occurs, the draft is discarded with zero side effects. When a later commit replays a legacy `stash_until` envelope persisted before int32 payload enforcement with an out-of-range `Int`, MAF, Orleans, and Python replay it leniently (logging a `LEGACY_UNVERIFIED_REPLAY` flight event / warning) so it cannot poison the triggering submit or block outbox acknowledgement.
 2. **Phase 2A (Durable commit).** Persist the committed actor fields, the envelope's `envelope_id` (for idempotent deduplication), any `stashed` envelopes, and the **pending post-commit outbox** (`InvokeIrreversibleToolOutbox`, `EmitMessageOutbox`, `RequestApprovalOutbox`, `AppendMemoryOutbox`) **before** executing side effects.
 3. **Phase 2B (Delivery & acknowledgement).** Deliver the committed batch using its recorded identities and context, then acknowledge that batch only. Acknowledgement does not write actor state or remove another turn's work.
 
@@ -84,7 +84,7 @@ siloBuilder
     .UseAzureTableReminderService(opts => { /* durable SLA timeouts */ });
 ```
 
-Because `storage.WriteStateAsync()` runs before `FlushPendingOutboxAsync()`, grain crash recovery replays pending outbox calls automatically and Orleans Reminders fire `on_timeout -> default_reject | escalate` even if the silo restarts while waiting for a human role.
+Because `storage.WriteStateAsync()` runs before the outbox flushes asynchronously on an interleaving grain timer, actor emit cycles (`A→A` and `A→B→A`) never block the grain turn. `OnActivateAsync` flushes any surviving `PendingOutbox` items on reactivation, a durable `aorg-outbox` Orleans Reminder stays registered while `PendingOutbox` is non-empty (so idle or deactivated grains drain without waiting for another message), and Orleans Reminders fire `on_timeout -> default_reject | escalate` even if the silo restarts while waiting for a human role.
 
 ### LangGraph (`Python 3.12`)
 

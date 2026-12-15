@@ -27,7 +27,7 @@ from .ingress_inbox import (
     release_shared_inbox, sha256_hex, validate_external_route,
 )
 from .kernel import REMINDER_SENDER, TIMER_SENDER, OrgAclDeniedError, OrgEnvelope, reminder_msg_type, timer_msg_type
-from .value_types import OrgValueTypeError
+from .value_types import OrgValueTypeError, to_json_value
 
 MAX_BODY_BYTES = 1024 * 1024  # 1 MiB
 _log = logging.getLogger(__name__)
@@ -557,7 +557,7 @@ class WebhookEgressDispatcher:
             t.join(timeout=rem)
 
     def __call__(self, out_ev: dict[str, Any]) -> None:
-        raw = json.dumps(out_ev).encode("utf-8")
+        raw = json.dumps(to_json_value(out_ev)).encode("utf-8")
         headers = {"Content-Type": "application/json"}
         if self.hmac_secret:
             headers["X-AutoOrg-Signature"] = SignedApprovalVerifier.compute_webhook_signature(self.hmac_secret, raw)
@@ -702,7 +702,7 @@ class OrgHttpIngressServer:
                 return
 
             def _json(self, status: int, data: dict[str, Any], headers: dict[str, str] | None = None) -> None:
-                raw = json.dumps(data).encode("utf-8")
+                raw = json.dumps(to_json_value(data)).encode("utf-8")
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
                 for name, value in (headers or {}).items():
@@ -878,6 +878,44 @@ class OrgHttpIngressServer:
                     return None, 413
                 return self.rfile.read(length), None
 
+            def _outbox_admin(self, method: str, path: str) -> bool:
+                if path != "/outbox/dead" and not path.startswith("/outbox/dead/"):
+                    return False
+                tail = path[len("/outbox/dead"):].strip("/")
+                parts = [unquote(p) for p in tail.split("/")] if tail else []
+                if method == "GET" and not parts:
+                    pass
+                elif method == "POST" and len(parts) == 2 and parts[1] == "requeue":
+                    pass
+                elif method == "DELETE" and len(parts) == 1:
+                    pass
+                else:
+                    return False
+                if not self._admin_ok():
+                    self._json(401, {"ok": False, "error": parent.ADMIN_UNAUTHORIZED})
+                    return True
+                if method == "GET":
+                    self._json(200, {"batches": parent.engine.list_dead_outbox_batches()})
+                    return True
+                batch_id = parts[0]
+                if method == "POST":
+                    changed, found, actor_name, key = parent.engine.requeue_dead_outbox_batch(batch_id)
+                    if not found:
+                        self._json(404, {"ok": False, "error": f"Unknown outbox batch '{batch_id}'."})
+                    elif not changed:
+                        self._json(409, {"ok": False, "code": "invalid_status", "error": "Only dead batches can be requeued."})
+                    else:
+                        self._json(200, {"ok": True, "actorName": actor_name, "key": key, "batchId": batch_id, "status": "pending"})
+                    return True
+                changed, found, actor_name, key = parent.engine.discard_dead_outbox_batch(batch_id)
+                if not found:
+                    self._json(404, {"ok": False, "error": f"Unknown outbox batch '{batch_id}'."})
+                elif not changed:
+                    self._json(409, {"ok": False, "code": "invalid_status", "error": "Only dead batches can be discarded."})
+                else:
+                    self._json(200, {"ok": True, "actorName": actor_name, "key": key, "batchId": batch_id, "discarded": True})
+                return True
+
             def do_GET(self) -> None:
                 try:
                     request_path, _, query = self.path.partition("?")
@@ -891,6 +929,8 @@ class OrgHttpIngressServer:
                     elif path == "/approvals/pending":
                         with parent._lock:
                             self._json(200, {"pending": list(parent._pending.values())})
+                    elif self._outbox_admin("GET", path):
+                        return
                     elif inbox is not None and (path == "/inbox" or path.startswith("/inbox/")):
                         if not self._inbox_admin(inbox, "GET", path, parse_qs(query)):
                             self._inbox_receipt(inbox, request_path)
@@ -902,6 +942,8 @@ class OrgHttpIngressServer:
             def do_DELETE(self) -> None:
                 try:
                     path = self.path.split("?", 1)[0].rstrip("/")
+                    if self._outbox_admin("DELETE", path):
+                        return
                     if parent.inbox is None or not path.startswith("/inbox/") or not self._inbox_admin(parent.inbox, "DELETE", path, {}):
                         self._json(404, {"error": "not_found"})
                 except Exception:
@@ -916,6 +958,8 @@ class OrgHttpIngressServer:
                         self._json(err_status or 400, {"error": "Invalid or oversized request body"})
                         return
 
+                    if self._outbox_admin("POST", path):
+                        return
                     if parent.inbox is not None and path.startswith("/inbox/") and self._inbox_admin(parent.inbox, "POST", path, {}):
                         return
 

@@ -234,3 +234,62 @@ def test_bundles_built_before_this_version_still_load_and_hot_swap_across_line_e
     assert not ok and "Contract mismatch" in reason
     ok, reason = can_hot_swap(legacy, breaking, ProofPolicy.DEV_BFS)
     assert not ok and "contract_sha256 mismatch" in reason
+
+
+def test_legacy_crlf_directive_ir_sha256_accepted_with_deprecation_warning() -> None:
+    from autoorg_core.proof import compute_legacy_crlf_ir_sha256
+
+    priv, pub = generate_key_pair()
+    bundle = _signed_bundle()
+    bundle["ir"]["agents"] = [{
+        "name": "Helper",
+        "modelTier": "m",
+        "maxTurns": 2,
+        "tools": [],
+        "decisions": [],
+        "receives": ["Pay"],
+        "emits": [],
+        "escalatesTo": "Boss",
+        "directive": "line one\nline two",
+    }]
+    legacy_ir = compute_legacy_crlf_ir_sha256(bundle["ir"])
+    assert legacy_ir is not None
+    cert = copy.deepcopy(_signed_cert(bundle))
+    cert["irSha256"] = legacy_ir
+    bundle["attestation"]["certificate"] = cert
+    bundle["attestation"]["envelope"] = sign_certificate(cert, priv)
+
+    with pytest.warns(DeprecationWarning, match="legacy CRLF irSha256"):
+        verify_bundle_integrity(bundle, ProofPolicy.STRICT_FORMAL, trusted_keys=[pub])
+
+    # Unrelated IR tampering still fails even with the legacy CRLF hash.
+    tampered = copy.deepcopy(bundle)
+    tampered["ir"]["agents"][0]["maxTurns"] = 99
+    with pytest.raises(OrgBundleIntegrityError, match="ir_sha256 mismatch"):
+        verify_bundle_integrity(tampered, ProofPolicy.STRICT_FORMAL, trusted_keys=[pub])
+
+
+def test_min_verifier_version_enforced_under_strict_formal(monkeypatch: pytest.MonkeyPatch) -> None:
+    bundle = _signed_bundle()
+    # Fixture certificate verifier version is 0.1.0-preview.5+<sha>.
+    verify_bundle_integrity(bundle, ProofPolicy.STRICT_FORMAL, trusted_keys=_trusted(), min_verifier_version="0.1.0-preview.5")
+    verify_bundle_integrity(bundle, ProofPolicy.STRICT_FORMAL, trusted_keys=_trusted(), min_verifier_version="0.1.0-preview.4")
+
+    with pytest.raises(OrgBundleIntegrityError, match="older than minimum required"):
+        verify_bundle_integrity(bundle, ProofPolicy.STRICT_FORMAL, trusted_keys=_trusted(), min_verifier_version="0.1.0-preview.6")
+    with pytest.raises(OrgBundleIntegrityError, match="older than minimum required"):
+        verify_bundle_integrity(bundle, ProofPolicy.STRICT_FORMAL, trusted_keys=_trusted(), min_verifier_version="0.1.0")
+    with pytest.raises(OrgBundleIntegrityError, match="invalid minimum verifier version"):
+        verify_bundle_integrity(bundle, ProofPolicy.STRICT_FORMAL, trusted_keys=_trusted(), min_verifier_version="bad")
+
+    from autoorg_core.proof import compare_semver, parse_semver
+    for bad in ("0.1.0-preview.5/old", "01.0.0", "0.1.0-01", "0.1.0+", "0.1.0+a..b", "0.1.0-"):
+        assert parse_semver(bad) is None
+    assert compare_semver(parse_semver("0.1.0-preview.9999999999"), parse_semver("0.1.0-preview.10000000000")) < 0
+
+    monkeypatch.setenv("AORG_PROOF_MIN_VERIFIER_VERSION", "0.1.0")
+    with pytest.raises(OrgBundleIntegrityError, match="older than minimum required"):
+        verify_bundle_integrity(bundle, ProofPolicy.STRICT_FORMAL, trusted_keys=_trusted())
+    ok, reason = can_hot_swap(bundle, bundle, ProofPolicy.STRICT_FORMAL, _trusted())
+    assert not ok and "older than minimum required" in reason
+

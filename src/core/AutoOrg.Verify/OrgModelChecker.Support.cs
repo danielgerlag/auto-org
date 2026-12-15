@@ -15,8 +15,12 @@ public static partial class OrgModelChecker
         };
 
 
-    /// <summary>Distinct outputs of a decision across its tunable envelope, each with a tunable assignment producing it.</summary>
-    private static List<(object? Value, Dictionary<string, double>? Tunables)> EvaluateDecisionAcrossTunableEnvelope(
+    /// <summary>
+    /// Distinct outputs of a decision across its tunable envelope, each with a tunable assignment producing it.
+    /// Evaluation errors (such as a `unique` hit-policy violation) are returned via <c>EvalError</c> rather than thrown,
+    /// so the checker reports a <c>ContractViolation</c> (`EVAL_ERROR`) just like <see cref="OrgStepKernel"/>.
+    /// </summary>
+    private static List<(object? Value, Dictionary<string, double>? Tunables, string? EvalError)> EvaluateDecisionAcrossTunableEnvelope(
         DecisionDecl dec,
         IReadOnlyDictionary<string, object?> dEnv,
         Dictionary<string, DecisionDecl> allDecisions,
@@ -30,7 +34,11 @@ public static partial class OrgModelChecker
         if (tunables.Count == 0)
         {
             cov?.DecisionEvaluated(dec, dEnv, null);
-            return [(ExprEvaluator.EvaluateDecision(dec, dEnv, allDecisions: allDecisions), null)];
+            try { return [(ExprEvaluator.EvaluateDecision(dec, dEnv, allDecisions: allDecisions), null, null)]; }
+            catch (Exception ex) when (ex is InvalidOperationException or OverflowException)
+            {
+                return [(null, null, ex.Message)];
+            }
         }
 
         var maps = new List<Dictionary<string, double>> { new(StringComparer.Ordinal) };
@@ -47,13 +55,21 @@ public static partial class OrgModelChecker
             maps = next;
         }
 
-        var distinct = new List<(object? Value, Dictionary<string, double>? Tunables)>();
+        var distinct = new List<(object? Value, Dictionary<string, double>? Tunables, string? EvalError)>();
         foreach (var tunMap in maps)
         {
             cov?.DecisionEvaluated(dec, dEnv, tunMap);
-            var res = ExprEvaluator.EvaluateDecision(dec, dEnv, tunableOverrides: tunMap, allDecisions: allDecisions);
-            if (!distinct.Any(prev => ExprEvaluator.ValuesEqual(prev.Value, res)))
-                distinct.Add((res, tunMap));
+            try
+            {
+                var res = ExprEvaluator.EvaluateDecision(dec, dEnv, tunableOverrides: tunMap, allDecisions: allDecisions);
+                if (!distinct.Any(prev => prev.EvalError is null && ExprEvaluator.ValuesEqual(prev.Value, res)))
+                    distinct.Add((res, tunMap, null));
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or OverflowException)
+            {
+                if (!distinct.Any(prev => prev.EvalError is not null))
+                    distinct.Add((null, tunMap, ex.Message));
+            }
         }
         return distinct;
     }
@@ -148,8 +164,14 @@ public static partial class OrgModelChecker
                     dims.Add((cq.Name, choiceCells));
                     break;
                 case ScoreQuestion sq:
-                    var scoreVals = Enumerable.Range(0, Math.Max(1, sq.Levels.Count)).Select(i => (object?)(double)i).ToList();
-                    dims.Add((sq.Name, scoreVals));
+                    var scoreConfSamples = domains.JudgeProbabilitySamples(judge.Name, $"{sq.Name}.confidence", "confidence");
+                    var scoreCells = new List<object?>();
+                    for (int i = 0; i < Math.Max(1, sq.Levels.Count); i++)
+                    {
+                        foreach (var conf in scoreConfSamples)
+                            scoreCells.Add(new Dictionary<string, object?>(StringComparer.Ordinal) { ["score"] = (double)i, ["confidence"] = conf });
+                    }
+                    dims.Add((sq.Name, scoreCells));
                     break;
             }
         }
@@ -335,7 +357,7 @@ public static partial class OrgModelChecker
 
     private static string FormatPayload(Dictionary<string, object?> p) =>
         string.Join(", ", p.Select(kv => kv.Value is IReadOnlyDictionary<string, object?> sub
-            ? $"{kv.Key}={sub.GetValueOrDefault("value")}(c={sub.GetValueOrDefault("confidence")})"
+            ? $"{kv.Key}={sub.GetValueOrDefault("value") ?? sub.GetValueOrDefault("score")}(c={sub.GetValueOrDefault("confidence")})"
             : $"{kv.Key}={kv.Value}"));
 
     [ThreadStatic] private static CoverageTracker? s_cov;

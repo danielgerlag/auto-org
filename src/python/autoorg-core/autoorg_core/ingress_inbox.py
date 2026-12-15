@@ -26,7 +26,7 @@ import uuid
 import weakref
 
 from .ingress_admission import compute_retry_after_sec
-from .value_types import OrgValueTypeError, coerce_payload
+from .value_types import OrgValueTypeError, coerce_payload, to_json_value
 from .kernel import OrgAclDeniedError, OrgContractViolationError, OrgEnvelope, actor_instance_key
 
 _log = logging.getLogger(__name__)
@@ -522,7 +522,7 @@ def output_to_dict(o: InboxOutput) -> dict[str, Any]:
         "correlationId": o.correlation_id,
         "sender": o.sender,
         "msgType": o.msg_type,
-        "payload": o.payload,
+        "payload": to_json_value(o.payload),
         "emittedAtUtc": format_timestamp(o.emitted_at_ms),
         "rootEnvelopeId": o.root_envelope_id,
     }

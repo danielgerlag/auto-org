@@ -156,7 +156,8 @@ public sealed class OrgClusterRouter
         Action<string?>? onOutcome = null,
         bool awaitCascade = false,
         bool inboxRoot = false,
-        string? inboxRootEnvelopeId = null)
+        string? inboxRootEnvelopeId = null,
+        bool stashReplay = false)
     {
         Exception? lastErr = null;
         for (int attempt = 0; attempt < 4; attempt++)
@@ -180,6 +181,7 @@ public sealed class OrgClusterRouter
                     awaitCascade,
                     inboxRoot,
                     inboxRootEnvelopeId,
+                    stashReplay,
                     ingressPod,
                     routedBy = _selfPeerId
                 });

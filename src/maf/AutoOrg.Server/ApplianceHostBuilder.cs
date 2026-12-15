@@ -317,18 +317,20 @@ public static class ApplianceHostBuilder
                 var inboxRoot = engine.IsForwardingInboxRoot;
                 var inboxRootEnvelopeId = engine.InboxRootEnvelopeId;
                 var awaitCascade = engine.IsAwaitingForwardedCascade;
+                var stashReplay = engine.IsForwardingStashReplay;
                 var ingress = currentIngressPod.Value ?? options.PodIp;
                 var (forwarded, executedOn) = await router.RouteOrForwardAsync(actorName, key, env, ingress, forwardCt,
                     receiverCommitOnly: receiverCommitOnly, ingressRoot: ingressRoot,
                     onOutcome: outcome => engine.ReportForwardedOutcome(env.EnvelopeId, outcome, null),
-                    awaitCascade: awaitCascade, inboxRoot: inboxRoot, inboxRootEnvelopeId: inboxRootEnvelopeId).ConfigureAwait(false);
+                    awaitCascade: awaitCascade, inboxRoot: inboxRoot, inboxRootEnvelopeId: inboxRootEnvelopeId,
+                    stashReplay: stashReplay).ConfigureAwait(false);
                 if (forwarded) engine.ReportForwardedOutcome(env.EnvelopeId, null, executedOn);
                 return forwarded;
             };
         }
 
         // Recover pending outboxes AFTER wiring egress webhooks and cluster forwarding so recovered batches deliver cleanly!
-        await engine.RecoverPendingOutboxesAsync(ct).ConfigureAwait(false);
+        await engine.RecoverPendingOutboxesAsync(ct, isolateFailures: true).ConfigureAwait(false);
 
         if (inbox is not null)
         {
@@ -575,6 +577,7 @@ public static class ApplianceHostBuilder
         app.MapPost("/ingress/{target}/{msgType}", HandleIngressAsync);
         if (inbox is not null)
             InboxHttp.MapEndpoints(app, inbox, security);
+        OutboxHttp.MapEndpoints(app, engine, security);
 
         if (rendezvousEnabled)
         {
@@ -1461,15 +1464,12 @@ internal sealed class DeclarativeOrleansEffectHost(
                 {
                     var payloadMap = item.ArgsJson.ToDictionary(kv => kv.Key, kv => ServerJsonHelpers.DeserializeScalar(kv.Value), StringComparer.Ordinal);
                     var envId = string.IsNullOrWhiteSpace(item.IdempotencyKey) ? $"em_{Guid.NewGuid():N}"[..16] : item.IdempotencyKey;
-                    using (RequestContext.AllowCallChainReentrancy())
-                    {
-                        await agentEngine.SubmitExternalAsync(correlationId, actorName, item.TargetOrTool, item.OpOrMsgType, payloadMap, envId, ct).ConfigureAwait(false);
-                    }
+                    await agentEngine.SubmitExternalAsync(correlationId, actorName, item.TargetOrTool, item.OpOrMsgType, payloadMap, envId, ct).ConfigureAwait(false);
                     return;
                 }
                 if (string.Equals(item.TargetOrTool, "External", StringComparison.Ordinal))
                 {
-                    var payloadMap = item.ArgsJson.ToDictionary(kv => kv.Key, kv => ServerJsonHelpers.DeserializeScalar(kv.Value), StringComparer.Ordinal);
+                    var payloadMap = OrleansWire.DecodePayload(bundle.Spec, item.OpOrMsgType, item.ArgsJson);
                     var ev = new ExternalOutputEvent(
                         DateTimeOffset.UtcNow,
                         string.IsNullOrWhiteSpace(item.IdempotencyKey) ? $"em_{Guid.NewGuid():N}"[..16] : item.IdempotencyKey,
@@ -1483,8 +1483,15 @@ internal sealed class DeclarativeOrleansEffectHost(
                         await outputLog(ev, ct).ConfigureAwait(false);
                     if (!string.IsNullOrWhiteSpace(egressUrl) && egressHttp is not null)
                         await WebhookEgressDispatcher.PostAsync(egressHttp, egressUrl, egressSecret, ev, maxRetries: 3, ct).ConfigureAwait(false);
+                    return;
                 }
-                return;
+                OrgTelemetry.DeliveryDroppedUnknownTarget.Add(1,
+                    new KeyValuePair<string, object?>("org.name", bundle.Spec.Name),
+                    new KeyValuePair<string, object?>("org.sender", actorName),
+                    new KeyValuePair<string, object?>("org.target", item.TargetOrTool),
+                    new KeyValuePair<string, object?>("org.msg_type", item.OpOrMsgType));
+                agentEngine?.RecordEmitTargetRemoved(correlationId, actorName, item.TargetOrTool, item.OpOrMsgType, recordMetric: false);
+                throw new UnknownEmitTargetException(item.TargetOrTool, actorName, item.OpOrMsgType, correlationId);
 
             case "request_approval":
                 if (approvals is null)
