@@ -12,9 +12,12 @@ namespace AutoOrg.Verify;
 /// that flow into each other (assignments, emit arguments, decision arguments, judge outputs, comparisons, arithmetic)
 /// into equivalence classes and collects every literal and tunable endpoint each class is compared against.
 /// Each domain then contains one representative per region between those constants plus the constants themselves,
-/// so no comparison in the spec can distinguish a value the checker did not try. Values listed in `verify.bounds`
-/// are merged in (they can add representatives but never remove derived ones); `AutoDomains: {false}` restores the
-/// legacy "bounds only" behavior for explicitly bounded fields.
+/// so no comparison in the spec can distinguish a value the checker did not try. Comparisons between two values with a
+/// constant offset (`a > b + 5`) add the points where their difference (or sum) crosses it, `abs` comparisons add both
+/// signs of the boundary, and `size`/`len`/`count` comparisons add strings of each compared length and its neighbours.
+/// Values listed in `verify.bounds` are merged in for every field type (they can add representatives but never remove
+/// derived ones or Bool/enum/Hash values); only `Id` key universes and extern/tool results use bounds as-is.
+/// `AutoDomains: {false}` restores the legacy "bounds only" behavior for explicitly bounded fields.
 /// </para>
 /// </summary>
 public sealed class ValueDomains
@@ -37,6 +40,12 @@ public sealed class ValueDomains
     private readonly Dictionary<string, SortedSet<double>> _flowNums = new(StringComparer.Ordinal);
     private readonly Dictionary<string, SortedSet<string>> _flowStrs = new(StringComparer.Ordinal);
     private readonly HashSet<string> _relational = new(StringComparer.Ordinal);
+    // Per relational class: constant differences `d` (from `x op y + d`) and sums `s` (from `x op -y + s`) between two
+    // of its members, which its domain must straddle (see ConstsOf).
+    private readonly Dictionary<string, SortedSet<double>> _diffs = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, SortedSet<double>> _sums = new(StringComparer.Ordinal);
+    // Per class root: the class of its `size`/`len`/`count`, whose constants become string lengths.
+    private readonly Dictionary<string, string> _lenClass = new(StringComparer.Ordinal);
     private readonly HashSet<double> _tunableValues = [];
     private readonly HashSet<string> _approx = new(StringComparer.Ordinal);
     private readonly Dictionary<(string Decision, string Param), SortedSet<string>> _paramJudges = new();
@@ -120,16 +129,27 @@ public sealed class ValueDomains
             case "Str":
                 result = Strings(key, Concat(byName, byType), $"{f.Name}_val");
                 break;
-            default:
-                if (byName is not null) result = byName;
-                else if (byType is not null) result = byType;
-                else if (f.TypeName == "Bool") result = [false, true];
-                else if (_spec.Enums.FirstOrDefault(e => e.Name == f.TypeName) is { Values.Count: > 0 } en) result = en.Values.Cast<object>().ToList();
-                // Same defaults as the TLA+ emitter's `Ids` / `Hashes` constants.
-                else if (f.TypeName == "Id") result = ["K1"];
-                else if (f.TypeName == "Hash") result = ["H1", "H2"];
-                else result = [$"{f.Name}_val"];
+            case "Id":
+                // `Id` bounds are the verified key universe (same default as the TLA+ emitter's `Ids` constant).
+                result = byName ?? byType ?? ["K1"];
                 break;
+            default:
+            {
+                // Like numeric and string bounds, bounds on Bool/enum/Hash fields add values but never remove any.
+                var user = Concat(byName, byType);
+                if (!AutoDerive && user.Count > 0) { result = user; break; }
+                IReadOnlyList<object> full;
+                if (f.TypeName == "Bool") full = [false, true];
+                else if (_spec.Enums.FirstOrDefault(e => e.Name == f.TypeName) is { Values.Count: > 0 } en) full = en.Values.Cast<object>().ToList();
+                // Same default as the TLA+ emitter's `Hashes` constant.
+                else if (f.TypeName == "Hash") full = ["H1", "H2"];
+                else full = [$"{f.Name}_val"];
+                var merged = full.ToList();
+                foreach (var u in user)
+                    if (!merged.Any(m => Equals(m, u) || string.Equals(m.ToString(), u.ToString(), StringComparison.Ordinal))) merged.Add(u);
+                result = merged;
+                break;
+            }
         }
         Record(key, result);
         return result;
@@ -171,9 +191,10 @@ public sealed class ValueDomains
     {
         var consts = new SortedSet<double>();
         foreach (var c in OrgModelChecker.CollectProbabilityCuts(legacyMemberName, _spec)) consts.Add(c);
-        if (_nums.TryGetValue(Find($"judge:{judgeName}.{path}"), out var flowed))
-            foreach (var c in flowed)
-                if (c is >= 0.0 and <= 1.0) consts.Add(c);
+        // Thresholds reach the judge output through dataflow too (e.g. a state field compared with it), so read the
+        // class constants including flowed literals of relational classes.
+        foreach (var c in ConstsOf($"judge:{judgeName}.{path}").Nums)
+            if (c is >= 0.0 and <= 1.0) consts.Add(c);
 
         var cuts = new SortedSet<double>(consts) { 0.0, 1.0 };
         var sorted = cuts.ToList();
@@ -211,8 +232,26 @@ public sealed class ValueDomains
             nums.UnionWith(_flowNums.GetValueOrDefault(root) ?? []);
             strs.UnionWith(_flowStrs.GetValueOrDefault(root) ?? []);
         }
+        // `x op y + d` (or `x op -y + s`) flips where x - y == d (or x + y == s). With y at any constant (or 0) of the
+        // class, x == c + d (or s - c) is that boundary; Numeric then adds a representative on each side of it.
+        var diffs = _diffs.GetValueOrDefault(root);
+        var sums = _sums.GetValueOrDefault(root);
+        if (diffs is not null || sums is not null)
+        {
+            var anchors = new SortedSet<double>(nums) { 0.0 };
+            foreach (var c in anchors)
+            {
+                foreach (var d in diffs ?? []) nums.Add(Math.Round(c + d, 9));
+                foreach (var s in sums ?? []) nums.Add(Math.Round(s - c, 9));
+            }
+            nums.UnionWith(anchors);
+        }
         return (nums, strs);
     }
+
+    /// <summary>Lengths a string/set class is compared against through `size`/`len`/`count`.</summary>
+    private SortedSet<double> LengthConstsOf(string key) =>
+        _lenClass.TryGetValue(Find(key), out var lenKey) ? ConstsOf(lenKey).Nums : [];
 
     private IReadOnlyList<object> Numeric(string key, string type, IReadOnlyList<object> user)
     {
@@ -276,6 +315,17 @@ public sealed class ValueDomains
         var consts = ConstsOf(key).Strs;
         var set = new SortedSet<string>(consts, StringComparer.Ordinal);
         foreach (var u in user) set.Add(u.ToString() ?? "");
+        var lengths = LengthConstsOf(key);
+        if (lengths.Count > 0)
+        {
+            // One string per length region: each compared length, its neighbours, and the empty string.
+            set.Add("");
+            foreach (var k in lengths)
+                for (var n = (long)Math.Floor(k) - 1; n <= (long)Math.Ceiling(k) + 1; n++)
+                    if (n is >= 0 and <= MaxDerivedStringLength) set.Add(new string('x', (int)n));
+            if (lengths.Any(k => k > MaxDerivedStringLength))
+                AddNote($"Domain for '{key}' is compared against a length above {MaxDerivedStringLength}; longer strings were not tried.");
+        }
         if (_relational.Contains(Find(key)))
         {
             // Values compared with each other need shared "other" values so both equal and unequal pairs exist.
@@ -290,6 +340,7 @@ public sealed class ValueDomains
         return set.Cast<object>().ToList();
     }
 
+    private const int MaxDerivedStringLength = 100_000;
     private const string SharedOtherA = "str_a";
     private const string SharedOtherB = "str_b";
 
@@ -299,6 +350,7 @@ public sealed class ValueDomains
     {
         var rendered = "{" + string.Join(", ", values.Select(v => v switch
         {
+            string { Length: > 24 } str => $"\"{str[..8]}...\"(len={str.Length})",
             string str => $"\"{str}\"",
             IFormattable fmt => fmt.ToString(null, CultureInfo.InvariantCulture),
             _ => v?.ToString() ?? "null"
@@ -337,6 +389,26 @@ public sealed class ValueDomains
         if (_flowStrs.Remove(rb, out var fsb)) { if (!_flowStrs.TryGetValue(ra, out var fsa)) _flowStrs[ra] = fsb; else fsa.UnionWith(fsb); }
         if (_approx.Remove(rb)) _approx.Add(ra);
         if (_relational.Remove(rb)) _relational.Add(ra);
+        if (_diffs.Remove(rb, out var db)) { if (!_diffs.TryGetValue(ra, out var da)) _diffs[ra] = db; else da.UnionWith(db); }
+        if (_sums.Remove(rb, out var smb)) { if (!_sums.TryGetValue(ra, out var sma)) _sums[ra] = smb; else sma.UnionWith(smb); }
+        if (_lenClass.Remove(rb, out var lb))
+        {
+            if (_lenClass.TryGetValue(ra, out var la)) Union(la, lb);
+            else _lenClass[ra] = lb;
+        }
+    }
+
+    private string LenClass(string cls)
+    {
+        var root = Find(cls);
+        if (!_lenClass.TryGetValue(root, out var k)) _lenClass[root] = k = $"len:{root}";
+        return k;
+    }
+
+    private static void AddTo(Dictionary<string, SortedSet<double>> map, string root, double v)
+    {
+        if (!map.TryGetValue(root, out var set)) map[root] = set = [];
+        set.Add(Math.Round(v, 9));
     }
 
     private void UnionAll(IEnumerable<string> classes)
@@ -352,7 +424,17 @@ public sealed class ValueDomains
     /// <summary>Records the class value at which `info` (a signed, offset view of the class) equals the constant `k`.</summary>
     private void AddSolved(string cls, object k, Info info, double offset)
     {
-        if (ExprEvaluator.IsNumeric(k)) AddConst(cls, info.Solve(ExprEvaluator.ToDouble(k), offset));
+        if (ExprEvaluator.IsNumeric(k))
+        {
+            var kv = ExprEvaluator.ToDouble(k);
+            if (!info.Abs) { AddConst(cls, info.Solve(kv, offset)); return; }
+            // `|±x + o| + outer == k` holds at `±x + o == ±(k - outer)`.
+            foreach (var outer in info.AbsOuter)
+            {
+                AddConst(cls, info.Solve(kv - outer, offset));
+                AddConst(cls, info.Solve(outer - kv, offset));
+            }
+        }
         else AddConst(cls, k);
     }
 
@@ -402,9 +484,12 @@ public sealed class ValueDomains
     {
         public List<string> Classes { get; } = [];
         public List<object> Consts { get; } = [];
-        // The expression's value is `(Negated ? -c : c) + offset` for a class value `c`.
+        // The expression's value is `(Negated ? -c : c) + offset` for a class value `c`; when `Abs`, it is instead
+        // `|(Negated ? -c : c) + offset| + outer` for an `outer` in AbsOuter.
         public List<double> Offsets { get; set; } = [0.0];
         public bool Negated { get; set; }
+        public bool Abs { get; set; }
+        public List<double> AbsOuter { get; set; } = [0.0];
         public bool Approx { get; set; }
 
         /// <summary>Class value at which this expression equals <paramref name="k"/>.</summary>
@@ -579,7 +664,7 @@ public sealed class ValueDomains
         foreach (var cls in value.Classes) Union(target, cls);
         if (value.Classes.Count == 0)
             foreach (var k in value.Consts) AddConst(target, k, flow: true);
-        if (value.Approx || value.Negated || value.Offsets.Any(o => o != 0.0)) _approx.Add(Find(target));
+        if (value.Approx || value.Negated || value.Abs || value.Offsets.Any(o => o != 0.0)) _approx.Add(Find(target));
     }
 
     private List<string> Resolve(Expr e, Ctx c)
@@ -654,7 +739,7 @@ public sealed class ValueDomains
                 info.Consts.AddRange(inner.Consts.Select(k => ExprEvaluator.IsNumeric(k) ? -ExprEvaluator.ToDouble(k) : k));
                 info.Negated = !inner.Negated;
                 info.Offsets = inner.Offsets.Select(o => -o).ToList();
-                info.Approx = inner.Approx;
+                info.Approx = inner.Approx || inner.Abs;
                 break;
             }
             case UnaryExpr u:
@@ -670,6 +755,24 @@ public sealed class ValueDomains
                 var lNums = l.Consts.Where(ExprEvaluator.IsNumeric).Select(ExprEvaluator.ToDouble).ToList();
                 var rNums = r.Consts.Where(ExprEvaluator.IsNumeric).Select(ExprEvaluator.ToDouble).ToList();
                 double sign = b.Op == "+" ? 1.0 : -1.0;
+                if (l.Abs && !l.Approx && r.Classes.Count == 0 && rNums.Count > 0)
+                {
+                    // |±x + o| ± k
+                    info.Negated = l.Negated;
+                    info.Offsets = l.Offsets;
+                    info.Abs = true;
+                    info.AbsOuter = l.AbsOuter.SelectMany(o => rNums.Select(k => o + sign * k)).Distinct().ToList();
+                    break;
+                }
+                if (r.Abs && !r.Approx && b.Op == "+" && l.Classes.Count == 0 && lNums.Count > 0)
+                {
+                    // k + |±x + o|
+                    info.Negated = r.Negated;
+                    info.Offsets = r.Offsets;
+                    info.Abs = true;
+                    info.AbsOuter = r.AbsOuter.SelectMany(o => lNums.Select(k => o + k)).Distinct().ToList();
+                    break;
+                }
                 if (l.Classes.Count > 0 && r.Classes.Count == 0 && rNums.Count > 0)
                 {
                     // (±x + o) ± k
@@ -686,7 +789,7 @@ public sealed class ValueDomains
                     info.Consts.AddRange(lNums.SelectMany(x => rNums.Select(y => (object)(x + sign * y))));
                 else
                     info.Approx = true;
-                info.Approx |= l.Approx || r.Approx;
+                info.Approx |= l.Approx || r.Approx || l.Abs || r.Abs;
                 break;
             }
             case BinaryExpr b:
@@ -698,6 +801,18 @@ public sealed class ValueDomains
                 foreach (var a in call.Args) Walk(a, c);
                 switch (call.FuncName)
                 {
+                    case "abs" when args.Count == 1:
+                    {
+                        var inner = args[0];
+                        info.Classes.AddRange(inner.Classes);
+                        info.Negated = inner.Negated;
+                        info.Offsets = inner.Offsets;
+                        info.Abs = inner.Classes.Count > 0;
+                        info.Approx = inner.Approx || inner.Abs;
+                        if (inner.Classes.Count == 0)
+                            info.Consts.AddRange(inner.Consts.Select(k => ExprEvaluator.IsNumeric(k) ? Math.Abs(ExprEvaluator.ToDouble(k)) : k));
+                        break;
+                    }
                     case "min" or "max" or "abs":
                     {
                         var classes = args.SelectMany(a => a.Classes).ToList();
@@ -706,9 +821,15 @@ public sealed class ValueDomains
                             foreach (var k in args.SelectMany(a => a.Consts)) AddConst(cls, k);
                         info.Classes.AddRange(classes);
                         if (classes.Count == 0) info.Consts.AddRange(args.SelectMany(a => a.Consts));
-                        info.Approx = call.FuncName == "abs" || args.Any(a => a.Approx);
+                        info.Approx = call.FuncName == "abs" || args.Any(a => a.Approx || a.Abs);
                         break;
                     }
+                    case "size" or "len" or "count" when args.Count == 1:
+                        // A length is its own value class; its compared constants become string lengths (see Strings).
+                        foreach (var cls in args[0].Classes) info.Classes.Add(LenClass(cls));
+                        if (args[0].Classes.Count == 0)
+                            info.Consts.AddRange(args[0].Consts.OfType<string>().Select(s => (object)s.Length));
+                        break;
                     case "is_empty" or "non_empty" or "not_empty":
                         foreach (var cls in args.SelectMany(a => a.Classes)) AddConst(cls, "");
                         break;
@@ -737,7 +858,24 @@ public sealed class ValueDomains
                 var l = Collect(b.Left, c);
                 var r = Collect(b.Right, c);
                 UnionAll(l.Classes.Concat(r.Classes));
-                if (l.Classes.Count > 0 && r.Classes.Count > 0) _relational.Add(Find(l.Classes[0]));
+                if (l.Classes.Count > 0 && r.Classes.Count > 0)
+                {
+                    var root = Find(l.Classes[0]);
+                    _relational.Add(root);
+                    if (l.Abs || r.Abs) _approx.Add(root);
+                    else if (!l.Approx && !r.Approx)
+                    {
+                        // (±x + lo) op (±y + ro): the comparison flips where x - y (same signs) or x + y (opposite
+                        // signs) crosses a constant, which the domain must straddle.
+                        foreach (var lo in l.Offsets)
+                            foreach (var ro in r.Offsets)
+                            {
+                                var k = l.Negated ? lo - ro : ro - lo;
+                                if (l.Negated != r.Negated) AddTo(_sums, root, k);
+                                else if (k != 0.0) AddTo(_diffs, root, k);
+                            }
+                    }
+                }
                 foreach (var cls in l.Classes)
                     foreach (var k in r.Consts)
                         foreach (var o in l.Offsets) AddSolved(cls, k, l, o);

@@ -1063,4 +1063,138 @@ public sealed class FormalProofSoundnessTests
             """;
         AssertBfsAndTlc(src, expectedSafe: true);
     }
+
+    private static VerificationReport VerifyBfs(string source)
+    {
+        var spec = AorgParser.Parse(source);
+        return OrgModelChecker.Verify(spec, spec.Verifications[0]);
+    }
+
+    /// <summary>One keyed actor fed by a world input; `__STATE__`, `__BODY__` and `__INV__` fill in the scenario.</summary>
+    private static string DomainProbe(string msgFields, string state, string body, string invariant, string extra = "", string bounds = "") => $$"""
+        org DomainProbe version "0.1.0" {
+          enum Tier { Basic, Gold }
+          msg In(pid: Id, {{msgFields}})
+          {{extra}}
+          actor P keyed_by(pid: Id) {
+            state { {{state}} }
+            on m: In from Src { {{body}} }
+          }
+          verify V {
+            bounds { Id: {"K1"} MaxMailboxes: {2} MaxAgentSteps: {0} MaxWorldInputsPerKey: {1} {{bounds}} }
+            world_emit Src : In -> P
+            invariant Prop: always forall p in P: {{invariant}}
+          }
+        }
+        """;
+
+    [Theory]
+    // `a > b + 5` only holds when the two fields are more than 5 apart.
+    [InlineData("a: Int, b: Int", "bad: Bool = false", "if m.a > m.b + 5 { bad = true }", "!p.bad")]
+    [InlineData("a: Int, b: Int", "bad: Bool = false", "if m.a - 5 >= m.b { bad = true }", "!p.bad")]
+    // Opposite signs constrain the sum: `a > 5 - b` means a + b > 5.
+    [InlineData("a: Int, b: Int", "bad: Bool = false", "if m.a > 5 - m.b { bad = true }", "!p.bad")]
+    // The same gap stated as an invariant over state copied from the message.
+    [InlineData("a: Int, b: Int", "a: Int = 0 b: Int = 0", "a = m.a b = m.b", "p.a <= p.b + 5")]
+    public void TwoVariableOffsetComparisons_TryValuesTheOffsetApart(string fields, string state, string body, string invariant)
+    {
+        var rep = VerifyBfs(DomainProbe(fields, state, body, invariant));
+        Assert.False(rep.Passed);
+        Assert.Equal("Prop", rep.ViolatedProperty);
+    }
+
+    [Theory]
+    [InlineData("bad: Bool = false", "if size(m.text) > 280 { bad = true }", "!p.bad")]
+    [InlineData("bad: Bool = false", "if len(m.text) == 3 { bad = true }", "!p.bad")]
+    [InlineData("text: Str = \"\"", "text = m.text", "count(p.text) <= 280")]
+    public void LengthComparisons_TryStringsOfEveryComparedLength(string state, string body, string invariant)
+    {
+        var rep = VerifyBfs(DomainProbe("text: Str", state, body, invariant));
+        Assert.False(rep.Passed);
+        Assert.Equal("Prop", rep.ViolatedProperty);
+    }
+
+    [Theory]
+    [InlineData("bad: Bool = false", "if abs(m.d) > 5 { if m.d < 0 { bad = true } }", "!p.bad")]
+    [InlineData("d: Int = 0", "d = m.d", "abs(p.d) <= 5 || p.d >= 0")]
+    // The boundary below zero is shifted by the offset inside `abs`: d - 3 == -5 at d == -2.
+    [InlineData("bad: Bool = false", "if abs(m.d - 3) == 5 && m.d < 0 { bad = true }", "!p.bad")]
+    [InlineData("bad: Bool = false", "if abs(m.d) + 1 > 6 && m.d < 0 { bad = true }", "!p.bad")]
+    public void AbsComparisons_TryBothSignsOfTheBoundary(string state, string body, string invariant)
+    {
+        var rep = VerifyBfs(DomainProbe("d: Int", state, body, invariant));
+        Assert.False(rep.Passed);
+        Assert.Equal("Prop", rep.ViolatedProperty);
+    }
+
+    [Fact]
+    public void JudgeThreshold_ReachedThroughStateField_IsPartitioned()
+    {
+        // 0.99 only reaches `j.danger` through the `limit` state field; samples {0.02, 0.5, 0.98} never exceed it.
+        var src = DomainProbe("txt: Str", "limit: Float = 0.99  flagged: Bool = false", """
+            let j = judge Risk(m.txt)
+            if j.danger > limit { flagged = true }
+            """, "!p.flagged", extra: """
+            judge Risk(txt: Str) {
+              model: decision_tier("fast-judge")
+              questions { danger: noul("Is it dangerous") }
+            }
+            """);
+        var rep = VerifyBfs(src);
+        Assert.False(rep.Passed);
+        Assert.Equal("Prop", rep.ViolatedProperty);
+    }
+
+    [Fact]
+    public void ExternEnsures_TriesResultsRelativeToItsArguments()
+    {
+        // For the largest `n` in its domain no value of the shared derived domain exceeds it, which used to drop the turn.
+        var src = DomainProbe("n: Int", "bad: Bool = false  got: Int = 0", """
+            let r = extern bump(m.n)
+            got = r
+            if m.n > 10 { bad = true }
+            """, "!p.bad", extra: "extern fn bump(x: Int) -> Int ensures result > x");
+        var rep = VerifyBfs(src);
+        Assert.False(rep.Passed);
+        Assert.Equal("Prop", rep.ViolatedProperty);
+
+        // A result just past the argument must be tried even when the static domain skips over it.
+        var gap = DomainProbe("n: Int", "bad: Bool = false", """
+            let r = extern bump(m.n)
+            if m.n == 5 && r < 10 { bad = true }
+            """, "!p.bad", extra: "extern fn bump(x: Int) -> Int ensures result > x");
+        Assert.Equal("Prop", VerifyBfs(gap).ViolatedProperty);
+    }
+
+    [Fact]
+    public void ExternEnsures_ThatNoResultSatisfies_FailsInsteadOfDroppingTheTurn()
+    {
+        var src = DomainProbe("n: Int", "bad: Bool = false", """
+            let r = extern clamp(m.n)
+            bad = true
+            """, "p.bad implies true", extra: "extern fn clamp(x: Int) -> Int ensures result >= 0 && result <= x");
+        var rep = VerifyBfs(src);
+        Assert.False(rep.Passed);
+        Assert.Equal("ContractViolation", rep.FailureKind);
+        Assert.Contains("ENSURES_UNSATISFIED", rep.ViolatedProperty, StringComparison.Ordinal);
+
+        // Guarding the call so a result always exists makes it pass.
+        var guarded = src.Replace("let r = extern clamp(m.n)", "require m.n >= 0\n    let r = extern clamp(m.n)", StringComparison.Ordinal);
+        Assert.True(VerifyBfs(guarded).Passed);
+    }
+
+    [Theory]
+    [InlineData("tier: Tier, rush: Bool", "if m.tier == Gold && m.rush { bad = true }", "tier: {Basic} rush: {false}")]
+    [InlineData("tier: Tier, rush: Bool", "if m.tier == Gold && m.rush { bad = true }", "Tier: {Basic} Bool: {false}")]
+    [InlineData("h: Hash", "if m.h == \"H2\" { bad = true }", "h: {\"H1\"}")]
+    public void BoundsOnBoolEnumAndHashFields_AddValuesButNeverRemoveThem(string fields, string body, string bounds)
+    {
+        var rep = VerifyBfs(DomainProbe(fields, "bad: Bool = false", body, "!p.bad", bounds: bounds));
+        Assert.False(rep.Passed);
+        Assert.Equal("Prop", rep.ViolatedProperty);
+
+        // `AutoDomains: {false}` keeps the explicit, reported bounds-only scope.
+        var legacy = VerifyBfs(DomainProbe(fields, "bad: Bool = false", body, "!p.bad", bounds: bounds + " AutoDomains: {false}"));
+        Assert.True(legacy.Passed);
+    }
 }
