@@ -968,6 +968,57 @@ public sealed class PostgresActorStateStore : IActorStateStore
         cmd.Parameters.AddWithValue("o", owner);
         await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
     }
+
+    public async Task<bool> TryCheckpointBatchAsync(
+        string actorName,
+        string key,
+        string batchId,
+        string owner,
+        int deliveredThrough,
+        CancellationToken ct = default)
+    {
+        if (deliveredThrough < 0) throw new ArgumentOutOfRangeException(nameof(deliveredThrough));
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+        // Lock and revalidate the live claim row so no concurrent lease takeover can commit before the cursor update.
+        await using (var lockClaim = new NpgsqlCommand("""
+            SELECT 1 FROM autoorg_outbox_claims
+            WHERE actor_name = @a AND actor_key = @k AND batch_id = @id
+              AND claimed_by = @o AND claimed_until > NOW()
+            FOR UPDATE
+            """, conn, tx))
+        {
+            lockClaim.Parameters.AddWithValue("a", actorName);
+            lockClaim.Parameters.AddWithValue("k", key);
+            lockClaim.Parameters.AddWithValue("id", batchId);
+            lockClaim.Parameters.AddWithValue("o", owner);
+            if (await lockClaim.ExecuteScalarAsync(ct).ConfigureAwait(false) is null)
+                return false;
+        }
+        await using var cmd = new NpgsqlCommand("""
+            UPDATE autoorg_actors
+            SET payload_json = jsonb_set(payload_json, '{pending_batches}',
+                COALESCE((SELECT jsonb_agg(
+                    CASE WHEN b->>'batch_id' = @id
+                         THEN jsonb_set(b, '{delivered_through}', to_jsonb(GREATEST(COALESCE((b->>'delivered_through')::int, 0), @cur)))
+                         ELSE b END
+                ) FROM jsonb_array_elements(payload_json->'pending_batches') b), '[]'::jsonb))
+            WHERE actor_name = @a AND actor_key = @k
+              AND EXISTS (
+                  SELECT 1 FROM jsonb_array_elements(payload_json->'pending_batches') b
+                  WHERE b->>'batch_id' = @id
+              )
+            RETURNING 1
+            """, conn, tx);
+        cmd.Parameters.AddWithValue("a", actorName);
+        cmd.Parameters.AddWithValue("k", key);
+        cmd.Parameters.AddWithValue("id", batchId);
+        cmd.Parameters.AddWithValue("cur", deliveredThrough);
+        var updated = await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false) is not null;
+        await tx.CommitAsync(ct).ConfigureAwait(false);
+        return updated;
+    }
 }
 
 public sealed class PostgresAgentThreadStore : IAgentThreadStore

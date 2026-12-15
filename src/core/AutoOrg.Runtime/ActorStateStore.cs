@@ -22,7 +22,8 @@ public sealed record ActorDeliveryBatch(
     string BatchId, string InputEnvelopeId, string CorrelationId, DateTimeOffset CreatedAtUtc,
     string LawSha256, IReadOnlyList<string> MemoryGroups, IReadOnlyDictionary<string, object?> ApprovalFields,
     IReadOnlyList<ActorDeliveryEffect> Effects, IReadOnlyList<OrgEnvelope> ReplayEnvelopes,
-    int Attempts = 0, string? LastError = null, bool Dead = false);
+    int Attempts = 0, string? LastError = null, bool Dead = false,
+    int DeliveredThrough = 0, int HopCount = 0);
 public sealed record ActorPersistedEntry(
     string ActorName, string Key, ActorInstanceState State, IReadOnlyList<ActorDeliveryBatch> PendingBatches);
 
@@ -88,6 +89,13 @@ public interface IActorStateStore
     Task ReleaseBatchClaimAsync(string actorName, string key, string batchId, string owner, CancellationToken ct = default)
         => Task.CompletedTask;
     /// <summary>
+    /// Lease-fenced conditional cursor write: advances <c>delivered_through</c> to at least
+    /// <paramref name="deliveredThrough"/> only while <paramref name="owner"/> holds a live lease on the batch.
+    /// Returns false without mutating when the lease expired or was claimed by another deliverer.
+    /// </summary>
+    Task<bool> TryCheckpointBatchAsync(string actorName, string key, string batchId, string owner, int deliveredThrough, CancellationToken ct = default)
+        => Task.FromResult(false);
+    /// <summary>
     /// Cheap backlog summary (count + oldest pending batch age) for metrics and `/healthz` without running a full JSON scan.
     /// When <paramref name="actorPrefix"/> is non-null, only actors whose stored name starts with that prefix are counted.
     /// </summary>
@@ -111,6 +119,24 @@ public sealed class BatchLeaseTable
                 return false;
             _leases[id] = (owner, now + lease);
             return true;
+        }
+    }
+
+    public bool IsHeldBy(string actorName, string key, string batchId, string owner, DateTimeOffset now)
+    {
+        lock (_leases)
+            return _leases.TryGetValue((actorName, key, batchId), out var held)
+                   && held.Owner == owner && held.Until > now;
+    }
+
+    public bool RunIfHeldBy(string actorName, string key, string batchId, string owner, DateTimeOffset now, Func<bool> action)
+    {
+        lock (_leases)
+        {
+            if (!_leases.TryGetValue((actorName, key, batchId), out var held)
+                || held.Owner != owner || held.Until <= now)
+                return false;
+            return action();
         }
     }
 
@@ -175,8 +201,15 @@ public sealed class ConditionalBatchLeases(IBatchLeaseRecords records, TimeProvi
     public Task ForgetAsync(string actorName, string key, string batchId, CancellationToken ct)
         => records.DeleteAsync(actorName, key, batchId, null, ct);
 
+    public Task<BatchLeaseRecord?> ReadAsync(string actorName, string key, string batchId, CancellationToken ct)
+        => records.ReadAsync(actorName, key, batchId, ct);
+
     public async Task<bool> IsHeldAsync(string actorName, string key, string batchId, CancellationToken ct)
         => await records.ReadAsync(actorName, key, batchId, ct).ConfigureAwait(false) is { } current && current.Until > _time.GetUtcNow();
+
+    public async Task<bool> IsHeldByAsync(string actorName, string key, string batchId, string owner, CancellationToken ct)
+        => await records.ReadAsync(actorName, key, batchId, ct).ConfigureAwait(false) is { } current
+           && current.Owner == owner && current.Until > _time.GetUtcNow();
 
     /// <summary>
     /// Stale-outbox scan for a store with conditional leases: batches older than <paramref name="minAge"/> whose
@@ -295,6 +328,21 @@ public sealed class InMemoryActorStateStore : IActorStateStore
     {
         _leases.Release(actorName, key, batchId, owner);
         return Task.CompletedTask;
+    }
+    public Task<bool> TryCheckpointBatchAsync(string actorName, string key, string batchId, string owner, int deliveredThrough, CancellationToken ct = default)
+    {
+        if (deliveredThrough < 0) throw new ArgumentOutOfRangeException(nameof(deliveredThrough));
+        return Task.FromResult(_leases.RunIfHeldBy(actorName, key, batchId, owner, DateTimeOffset.UtcNow, () =>
+        {
+            lock (_gate)
+            {
+                if (!_store.TryGetValue((actorName, key), out var raw)) return false;
+                var updated = ActorStateCodec.AdvanceBatchCursor(raw, batchId, deliveredThrough);
+                if (updated is null) return false;
+                _store[(actorName, key)] = updated;
+                return true;
+            }
+        }));
     }
     public OutboxBacklogStats GetPendingOutboxStatsSnapshot(string? actorPrefix = null)
     {
@@ -418,6 +466,22 @@ public sealed class JsonDirActorStateStore : IActorStateStore
         LeaseTable.Release(actorName, key, batchId, owner);
         return Task.CompletedTask;
     }
+    public Task<bool> TryCheckpointBatchAsync(string actorName, string key, string batchId, string owner, int deliveredThrough, CancellationToken ct = default)
+    {
+        if (deliveredThrough < 0) throw new ArgumentOutOfRangeException(nameof(deliveredThrough));
+        var path = FilePath(actorName, key);
+        return Task.FromResult(LeaseTable.RunIfHeldBy(actorName, key, batchId, owner, DateTimeOffset.UtcNow, () =>
+        {
+            lock (Gates.GetOrAdd(path, _ => new()))
+            {
+                if (!File.Exists(path)) return false;
+                var updated = ActorStateCodec.AdvanceBatchCursor(File.ReadAllText(path), batchId, deliveredThrough);
+                if (updated is null) return false;
+                AtomicFileIO.WriteAllTextAtomic(path, updated);
+                return true;
+            }
+        }));
+    }
     public Task<OutboxBacklogStats> GetPendingOutboxStatsAsync(string? actorPrefix = null, CancellationToken ct = default)
     {
         long count = 0;
@@ -474,7 +538,7 @@ public static class ActorStateCodec
     }
     public static ActorDeliveryBatch Materialize(string orgName, ActorDecl actor, string key, OrgEnvelope input,
         string lawSha256, IReadOnlyList<string> memoryGroups, ActorInstanceState state,
-        IReadOnlyList<OutboxEffect> effects, IReadOnlyList<OrgEnvelope> replays)
+        IReadOnlyList<OutboxEffect> effects, IReadOnlyList<OrgEnvelope> replays, int hopCount = 0)
     {
         var id = "batch_" + Digest("autoorg.batch.v1", orgName, actor.Name, key, input.EnvelopeId);
         var rootId = input.RootEnvelopeId;
@@ -494,7 +558,7 @@ public static class ActorStateCodec
             return new ActorDeliveryEffect("effect_" + digest, effect, envelope);
         }).ToArray();
         var batch = new ActorDeliveryBatch(id, input.EnvelopeId, input.CorrelationId, DateTimeOffset.UtcNow, lawSha256,
-            memoryGroups, state.SnapshotForSerialization(), materialized, replays);
+            memoryGroups, state.SnapshotForSerialization(), materialized, replays, DeliveredThrough: 0, HopCount: hopCount);
         return DeserializeEntry(SerializeEntry(new(actor.Name, key, state, [batch]))).PendingBatches[0];
     }
     public static string Merge(string? current, string actor, string key, ActorInstanceState state, ActorDeliveryBatch? batch)
@@ -507,6 +571,18 @@ public static class ActorStateCodec
     {
         var entry = DeserializeEntry(current);
         return SerializeEntry(entry with { PendingBatches = entry.PendingBatches.Where(b => b.BatchId != batchId).ToArray() });
+    }
+    public static string? AdvanceBatchCursor(string current, string batchId, int deliveredThrough)
+    {
+        var entry = DeserializeEntry(current);
+        bool found = false;
+        var updated = entry.PendingBatches.Select(b =>
+        {
+            if (b.BatchId != batchId) return b;
+            found = true;
+            return deliveredThrough > b.DeliveredThrough ? b with { DeliveredThrough = deliveredThrough } : b;
+        }).ToArray();
+        return found ? SerializeEntry(entry with { PendingBatches = updated }) : null;
     }
     public static string RecordBatchFailure(
         string current, string batchId, string error, int maxAttempts, bool permanent, out ActorDeliveryBatch? updated)
@@ -584,6 +660,8 @@ public static class ActorStateCodec
         if (b.Attempts > 0) wire["attempts"] = b.Attempts;
         if (b.LastError is not null) wire["last_error"] = b.LastError;
         if (b.Dead) wire["dead"] = true;
+        if (b.DeliveredThrough > 0) wire["delivered_through"] = b.DeliveredThrough;
+        if (b.HopCount > 0) wire["hop_count"] = b.HopCount;
         return wire;
     }
     private static object EnvelopeWire(OrgEnvelope e)
@@ -655,7 +733,8 @@ public static class ActorStateCodec
                 b.GetProperty("memory_groups").EnumerateArray().Select(s => s.GetString()!).ToArray(),
                 Map(b.GetProperty("approval_fields")), b.GetProperty("effects").EnumerateArray().Select(Effect).ToArray(),
                 b.GetProperty("replay_envelopes").EnumerateArray().Select(Envelope).ToArray(),
-                OptionalNonNegativeInt(b, "attempts"), OptionalNullableString(b, "last_error"), OptionalBool(b, "dead"))).ToArray());
+                OptionalNonNegativeInt(b, "attempts"), OptionalNullableString(b, "last_error"), OptionalBool(b, "dead"),
+                OptionalNonNegativeInt(b, "delivered_through"), OptionalNonNegativeInt(b, "hop_count"))).ToArray());
     }
     public static ActorPersistedEntry? DeserializeEntry(string json, IReadOnlyDictionary<string, ActorDecl> actors)
     {
@@ -696,7 +775,7 @@ public static class ActorStateCodec
         => e.GetProperty(name).ValueKind == JsonValueKind.Null ? null : S(e, name);
     private static int OptionalNonNegativeInt(JsonElement e, string name)
     {
-        if (!e.TryGetProperty(name, out var prop)) return 0;
+        if (!e.TryGetProperty(name, out var prop) || prop.ValueKind == JsonValueKind.Null) return 0;
         if (prop.ValueKind != JsonValueKind.Number || !prop.TryGetInt32(out var val) || val < 0)
             throw new JsonException($"Batch {name} must be a non-negative integer.");
         return val;

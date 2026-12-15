@@ -57,7 +57,7 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
                 {
                     ["runtime"] = "dotnet-maf-runtime/10.0",
                     ["protocolVersion"] = "1.0",
-                    ["capabilities"] = new JsonArray("bundle", "kernel", "hot_swap", "crash_recovery", "memory", "bindings", "crypto", "shadow", "topology", "budget", "migration", "actor_features", "ingress_inbox")
+                    ["capabilities"] = new JsonArray("bundle", "kernel", "hot_swap", "crash_recovery", "memory", "bindings", "crypto", "shadow", "topology", "budget", "migration", "actor_features", "ingress_inbox", "internal_delivery")
                 }),
                 "verify_bundle" => HandleVerifyBundle(p),
                 "step_turn" => HandleStepTurn(p),
@@ -77,6 +77,7 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
                 "inbox_admit" => await HandleInboxAdmitAsync(p, ct).ConfigureAwait(false),
                 "inbox_drain_step" => await HandleInboxDrainStepAsync(p, ct).ConfigureAwait(false),
                 "inbox_status" => await HandleInboxStatusAsync(p, ct).ConfigureAwait(false),
+                "internal_delivery_test" => await HandleInternalDeliveryTestAsync(p, ct).ConfigureAwait(false),
                 _ => new TckResponse(false, null, "UNSUPPORTED_OP", $"Unsupported TCK op '{op}'")
             };
         }
@@ -819,6 +820,131 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
             => inner.TryClaimBatchAsync(actorName, key, batchId, owner, lease, ct);
         public Task ReleaseBatchClaimAsync(string actorName, string key, string batchId, string owner, CancellationToken ct = default)
             => inner.ReleaseBatchClaimAsync(actorName, key, batchId, owner, ct);
+        public Task<bool> TryCheckpointBatchAsync(string actorName, string key, string batchId, string owner, int deliveredThrough, CancellationToken ct = default)
+            => inner.TryCheckpointBatchAsync(actorName, key, batchId, owner, deliveredThrough, ct);
+    }
+
+    private static async Task<TckResponse> HandleInternalDeliveryTestAsync(JsonObject p, CancellationToken ct)
+    {
+        var scenario = p["scenario"]!.GetValue<string>();
+        var bundle = OrgBundle.FromManifestJson(p["bundle"]!.ToJsonString(), ProofPolicy.UnsafeUnverified);
+        var actorsMap = bundle.Spec.Actors.ToDictionary(a => a.Name, StringComparer.Ordinal);
+
+        if (scenario == "fenced_cursor")
+        {
+            var store = new InMemoryActorStateStore();
+            var sender = actorsMap["Sender"];
+            var state = ActorInstanceState.CreateInitial(sender);
+            var env = new OrgEnvelope("env-1", "corr-1", "Client", "Sender", "Start", new Dictionary<string, object?> { ["id"] = "A", ["n"] = 1 });
+            var batch = ActorStateCodec.Materialize(
+                bundle.Spec.Name, sender, "A", env, bundle.LawSha256, sender.MemoryGroups, state,
+                [new AppendMemoryOutbox("AuditLog", "sent-A"), new EmitMessageOutbox("Receiver", "Hop", new Dictionary<string, object?> { ["id"] = "A", ["n"] = 1 })],
+                []);
+            var serialized = ActorStateCodec.SerializeEntry(new("Sender", "A", state, [batch]));
+            bool omittedWhenZero = !serialized.Contains("delivered_through", StringComparison.Ordinal);
+
+            await store.CommitAsync("Sender", "A", state, batch, ct).ConfigureAwait(false);
+            AssertClaim(await store.TryClaimBatchAsync("Sender", "A", batch.BatchId, "owner-1", TimeSpan.FromSeconds(30), ct).ConfigureAwait(false));
+            bool fencedWriteAccepted = await store.TryCheckpointBatchAsync("Sender", "A", batch.BatchId, "owner-1", 1, ct).ConfigureAwait(false);
+            bool staleWriteRejected = !await store.TryCheckpointBatchAsync("Sender", "A", batch.BatchId, "owner-stale", 2, ct).ConfigureAwait(false);
+            var reloaded = await store.LoadOneAsync("Sender", "A", sender, ct).ConfigureAwait(false);
+            int persistedCursor = reloaded?.PendingBatches.FirstOrDefault(b => b.BatchId == batch.BatchId)?.DeliveredThrough ?? -1;
+
+            return new TckResponse(true, new JsonObject
+            {
+                ["omittedWhenZero"] = omittedWhenZero,
+                ["fencedWriteAccepted"] = fencedWriteAccepted,
+                ["staleWriteRejected"] = staleWriteRejected,
+                ["persistedCursor"] = persistedCursor,
+            });
+        }
+
+        if (scenario == "checkpoint_defer_memory_once")
+        {
+            var delivery = new DeliveryBindingEntry(
+                ReceiverWaitMs: 20,
+                RetryBackoffMinMs: 20,
+                RetryBackoffMaxMs: 100,
+                Targets: new Dictionary<string, DeliveryTargetEntry>(StringComparer.Ordinal) { ["Receiver"] = new(MaxConcurrency: 1) });
+            var cfg = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>(), DeliveryBinding: delivery);
+            await using var engine = new OrgFabricEngine(bundle, ProofPolicy.UnsafeUnverified, cfg, [], new AutoApproveHumanHandler());
+
+            var heldPermit = await engine.InternalDelivery.AcquireTargetPermitOrDeferAsync("Receiver", isInternal: false, isRetry: false, ct).ConfigureAwait(false);
+            try
+            {
+                await engine.SubmitExternalAsync("c-defer", "Client", "Sender", "Start",
+                    new Dictionary<string, object?> { ["id"] = "A", ["n"] = 1 }, "env-defer-1", ct).ConfigureAwait(false);
+            }
+            finally
+            {
+                heldPermit?.Dispose();
+            }
+
+            await engine.InternalDelivery.WaitForDeferredDeliveriesAsync(TimeSpan.FromSeconds(5), ct).ConfigureAwait(false);
+            var remaining = (await engine.ActorStore.LoadAllAsync(actorsMap, ct).ConfigureAwait(false)).Sum(e => e.PendingBatches.Count);
+            return new TckResponse(true, new JsonObject
+            {
+                ["deferredCount"] = engine.InternalDelivery.DeferredCount,
+                ["memoryAppends"] = engine.Memory.PeekCanonical("AuditLog").Count,
+                ["receiverHits"] = Convert.ToInt32(engine.GetActorState("Receiver", "A")?["hits"] ?? 0),
+                ["remainingPendingBatches"] = remaining,
+            });
+        }
+
+        if (scenario == "max_hops_cycle")
+        {
+            var delivery = new DeliveryBindingEntry(MaxHops: 3);
+            var cfg = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>(), DeliveryBinding: delivery);
+            await using var engine = new OrgFabricEngine(bundle, ProofPolicy.UnsafeUnverified, cfg, [], new AutoApproveHumanHandler());
+
+            await engine.SubmitExternalAsync("c-hops", "Client", "Ping", "Start",
+                new Dictionary<string, object?> { ["id"] = "A", ["n"] = 1 }, "env-hops-1", ct).ConfigureAwait(false);
+            await engine.InternalDelivery.WaitForDeferredDeliveriesAsync(TimeSpan.FromSeconds(5), ct).ConfigureAwait(false);
+            var remaining = (await engine.ActorStore.LoadAllAsync(actorsMap, ct).ConfigureAwait(false)).Sum(e => e.PendingBatches.Count);
+            return new TckResponse(true, new JsonObject
+            {
+                ["maxHopsExceeded"] = engine.InternalDelivery.MaxHopsExceededCount,
+                ["pingHits"] = Convert.ToInt32(engine.GetActorState("Ping", "A")?["hits"] ?? 0),
+                ["pongHits"] = Convert.ToInt32(engine.GetActorState("Pong", "A")?["hits"] ?? 0),
+                ["remainingPendingBatches"] = remaining,
+            });
+        }
+
+        if (scenario == "contended_cycle_no_deadlock")
+        {
+            var delivery = new DeliveryBindingEntry(
+                ReceiverWaitMs: 20,
+                MaxWaitersPerKey: 2,
+                MaxHops: 4,
+                RetryBackoffMinMs: 10,
+                RetryBackoffMaxMs: 80,
+                Targets: new Dictionary<string, DeliveryTargetEntry>(StringComparer.Ordinal)
+                {
+                    ["Ping"] = new(MaxConcurrency: 1),
+                    ["Pong"] = new(MaxConcurrency: 1),
+                });
+            var cfg = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>(), DeliveryBinding: delivery);
+            await using var engine = new OrgFabricEngine(bundle, ProofPolicy.UnsafeUnverified, cfg, [], new AutoApproveHumanHandler());
+
+            var tasks = Enumerable.Range(0, 6).Select(i =>
+                engine.SubmitExternalAsync($"c-cyc-{i}", "Client", "Ping", "Start",
+                    new Dictionary<string, object?> { ["id"] = "A", ["n"] = i }, $"env-cyc-{i}", ct));
+            await Task.WhenAll(tasks).ConfigureAwait(false);
+            await engine.InternalDelivery.WaitForDeferredDeliveriesAsync(TimeSpan.FromSeconds(10), ct).ConfigureAwait(false);
+            var remaining = (await engine.ActorStore.LoadAllAsync(actorsMap, ct).ConfigureAwait(false)).Sum(e => e.PendingBatches.Count);
+            return new TckResponse(true, new JsonObject
+            {
+                ["completed"] = true,
+                ["remainingPendingBatches"] = remaining,
+            });
+        }
+
+        return new TckResponse(false, null, "UNKNOWN_SCENARIO", $"Unknown internal_delivery_test scenario '{scenario}'");
+
+        static void AssertClaim(bool ok)
+        {
+            if (!ok) throw new InvalidOperationException("Expected TryClaimBatchAsync to succeed.");
+        }
     }
 
     private static JsonNode SerializeOutbox(OutboxEffect eff) => eff switch
