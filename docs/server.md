@@ -518,9 +518,12 @@ The inbox is **on by default** (`inbox = "auto"`): every public ingress request 
 | Payload its declared types can't hold (e.g. an `Int` beyond int32), refused before it is queued | `400` | `code: "invalid_payload"` |
 | Same envelope id, different body | `409` | `code: "idempotency_conflict"` |
 | Lane full (`max_lane_depth`, exact) | `429` | `code: "lane_full"`, `Retry-After` |
-| Inbox full (`max_depth`, soft), store unavailable, shutting down | `503` | `code: "scope_full" \| "inbox_unavailable" \| "shutting_down"`, `Retry-After` |
+| Inbox full (`max_depth`, soft), store unavailable, shutting down | `503` | `code: "scope_full" \| "inbox_unavailable" \| "store_unavailable" \| "shutting_down"`, `Retry-After` |
+| Wait or response read failed after durable admission | `202` | Same `202` receipt body + `Location` + `Retry-After` so callers poll `GET /v1/inbox/{receiptId}` for the real outcome |
 | Finished `failed` within the wait | `422` (ACL, contract, `ensures`, budget), `404` (target removed by an upgrade) | `{ ok: false, code: <outcome>, error, receiptId, status, outcome }` |
 | Dead-lettered within the wait | `500` (`404` with `code: "org_deleted"` when an API-mode org was deleted) | Same shape, `code: "internal_error"`, `error: "Internal server error."` |
+
+Transient store errors (such as PostgreSQL `53300` connection exhaustion, pool timeouts, or process-local pool saturation) across `/v1/ingress/*`, `/v1/approvals/pending`, `/v1/approvals/{id}/decide`, and `/v1/state*` map to structured `503` with `code: "store_unavailable"` and `Retry-After` rather than an empty-body `500`. `POST /v1/approvals/{id}/decide` also returns `applied: true | false` so callers know whether the decision took effect (even if post-apply cleanup of the pending row hits a transient store error).
 
 Errors from route, contract, `ensures`, budget, and removed targets are returned as is. Internal failures (exceptions behind retries and dead letters) read `"Internal server error."` in responses and receipts, as on the synchronous path; the admin listing keeps the detail.
 

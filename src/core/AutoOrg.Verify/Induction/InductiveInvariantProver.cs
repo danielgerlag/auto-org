@@ -178,7 +178,23 @@ public static class InductiveInvariantProver
 
     private sealed record Assumption(string Domain, DomainContract Contract);
 
+    internal static IEnumerable<Expr> CandidateExpressions(ActorDecl actor, string variable, IEnumerable<Expr> predicates)
+        => ProverContext.BuiltInCandidates(actor, variable, predicates);
+
+    // A separate context uses no assumed domain contracts or candidate state invariants.
+    internal static (bool Excluded, int Queries) ExcludesGuard(OrgSpec spec, SmtSolverInfo solver,
+        EffectAssertion effect, Expr guard, IReadOnlySet<LetCallStmt> unmatched)
+    {
+        using var ctx = new ProverContext(spec, new InductionOptions(), solver);
+        ctx.CollectIllTypedMessages();
+        var result = ctx.ProveEffect(effect.Name, effect with { Predicate = new UnaryExpr("!", guard) }, unmatched);
+        return (result.Holds, ctx.Queries);
+    }
+
     public static InductionReport Prove(OrgSpec spec, InductionOptions? options = null)
+        => Prove(spec, options, null);
+
+    internal static InductionReport Prove(OrgSpec spec, InductionOptions? options, VerifyDecl? candidates)
     {
         options ??= new InductionOptions();
         var sw = System.Diagnostics.Stopwatch.StartNew();
@@ -186,7 +202,10 @@ public static class InductiveInvariantProver
         var boundedOnly = new List<string>();
         var notes = new List<string>();
 
-        foreach (var error in ProofReferenceBinder.Analyze(spec))
+        // Only ordinary state induction sees conjectures. Ranking proofs must use the original
+        // declared invariants, not a candidate set that Houdini has yet to check.
+        var obligationsSpec = candidates is null ? spec : spec with { Verifications = [.. spec.Verifications, candidates] };
+        foreach (var error in ProofReferenceBinder.Analyze(obligationsSpec))
             obligations.Add(new("binding", error.Subject, InductionStatus.Unsupported, error.ToString()));
         if (obligations.Count > 0)
             return new(spec.Name, false, "not run", obligations, boundedOnly, notes, sw.ElapsedMilliseconds, 0);
@@ -206,7 +225,7 @@ public static class InductiveInvariantProver
             // 1. Collect per-actor invariants; global (correlation-scoped) invariants stay bounded-only.
             var invariantsByActor = new Dictionary<string, List<Pred>>(StringComparer.Ordinal);
             var covers = new Dictionary<string, List<string>>(StringComparer.Ordinal); // "Actor.PredName" -> ["Verify.Invariant"]
-            foreach (var v in spec.Verifications)
+            foreach (var v in obligationsSpec.Verifications)
             {
                 foreach (var inv in v.Invariants)
                 {
@@ -1212,12 +1231,11 @@ public static class InductiveInvariantProver
 
         // ------------------------------------------------------------ candidate lemmas
 
-        private List<Pred> GenerateCandidates(ActorDecl actor, string v, List<Pred> invariants, CtiReport? cti, ActorInstanceState initial)
+        public static IEnumerable<Expr> BuiltInCandidates(ActorDecl actor, string v, IEnumerable<Expr> predicates)
         {
-            var exprs = new List<Expr>();
             var numbers = new SortedSet<double> { 0 };
             var strings = new SortedSet<string>(StringComparer.Ordinal);
-            foreach (var e in ActorExprs(actor).Concat(invariants.Select(i => i.Expr)))
+            foreach (var e in ActorExprs(actor).Concat(predicates))
             {
                 CollectNumbers(e, numbers);
                 CollectStrings(e, strings);
@@ -1265,14 +1283,18 @@ public static class InductiveInvariantProver
                     atoms.Add((realFields[i], new BinaryExpr("<=", F(realFields[i]), F(realFields[j]))));
                 }
 
-            exprs.AddRange(boolLits.Select(b => b.Lit));
-            exprs.AddRange(atoms.Select(a => a.Atom));
+            foreach (var b in boolLits) yield return b.Lit;
+            foreach (var a in atoms) yield return a.Atom;
             foreach (var (bf, bl) in boolLits)
             {
                 foreach (var (af, a) in atoms.Concat(boolLits.Select(b => (b.Field, b.Lit))))
-                    if (af != bf) exprs.Add(new BinaryExpr("implies", bl, a));
+                    if (af != bf) yield return new BinaryExpr("implies", bl, a);
             }
+        }
 
+        private List<Pred> GenerateCandidates(ActorDecl actor, string v, List<Pred> invariants, CtiReport? cti, ActorInstanceState initial)
+        {
+            var exprs = BuiltInCandidates(actor, v, invariants.Select(i => i.Expr));
             // Optional external (e.g. LLM) proposals: parsed, then solver-checked like every other candidate.
             var proposed = new List<Expr>();
             if (options.CandidateProposer is not null)
@@ -1367,7 +1389,7 @@ public static class InductiveInvariantProver
 
         // ------------------------------------------------------------ irreversible effects
 
-        public InductionObligation ProveEffect(string subject, EffectAssertion effect)
+        public InductionObligation ProveEffect(string subject, EffectAssertion effect, IReadOnlySet<LetCallStmt>? onlySites = null)
         {
             var actor = spec.Actors.Single(a => a.Name == effect.ActorName);
             var operation = $"{effect.ToolName}.{effect.OpName}";
@@ -1399,8 +1421,9 @@ public static class InductiveInvariantProver
                 foreach (var h in enc.Handlers)
                 {
                     var called = "false";
-                    foreach (var site in h.Run.Effects.Where(s => s.Tool == effect.ToolName && s.Op.Name == effect.OpName))
+                    foreach (var site in h.Run.Effects.Where(s => s.Call.ToolName == effect.ToolName && s.Op.Name == effect.OpName))
                     {
+                        if (onlySites is not null && !onlySites.Contains(site.Call)) continue;
                         sites++;
                         var fields = site.Op.Params;
                         if (!fields.Select(p => SymbolicEncoder.SortOfType(p.TypeName)).SequenceEqual(site.Arguments.Select(a => a.Sort)))

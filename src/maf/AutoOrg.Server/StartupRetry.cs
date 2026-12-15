@@ -49,22 +49,7 @@ public static class StartupRetry
     }
 
     public static bool IsTransient(Exception ex)
-    {
-        for (var e = ex; e is not null; e = e.InnerException)
-        {
-            switch (e)
-            {
-                case PostgresException pg:
-                    // 08xxx connection exceptions, 57P03 cannot_connect_now (database starting up).
-                    return pg.SqlState.StartsWith("08", StringComparison.Ordinal) || pg.SqlState == "57P03";
-                case NpgsqlException:
-                case SocketException:
-                case TimeoutException:
-                    return true;
-            }
-        }
-        return false;
-    }
+        => StoreErrorHttp.IsTransientStoreError(ex, out _);
 
     private static Exception Innermost(Exception ex)
     {

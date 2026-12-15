@@ -257,7 +257,7 @@ internal sealed class SmtScript
 /// <summary>One `emit` reached during symbolic execution, guarded by its path condition.</summary>
 /// <param name="IllTyped">Why the emitted payload does not match the declared message fields (null when it does).</param>
 internal sealed record EmitSite(string MsgType, IReadOnlyDictionary<string, SVal> Payload, string PathCondition, IReadOnlyList<string> Targets, int Ordinal, string? IllTyped = null);
-internal sealed record EffectSite(string Tool, ToolOpDecl Op, IReadOnlyList<SVal> Arguments, string PathCondition);
+internal sealed record EffectSite(LetCallStmt Call, ToolOpDecl Op, IReadOnlyList<SVal> Arguments, string PathCondition);
 
 internal sealed class SymState
 {
@@ -1225,7 +1225,7 @@ internal sealed class SymbolicEncoder
                 {
                     var args = lc.Args.Select(a => Encode(a, env)).ToList();
                     if (lc.VarName is not null) Assume(ctx, pc, "false"); // AORG012 contract violation => rollback
-                    else ctx.Effects.Add(new EffectSite(lc.ToolName, op, args, pc));
+                    else ctx.Effects.Add(new EffectSite(lc, op, args, pc));
                     return st;
                 }
                 foreach (var a in lc.Args) Encode(a, env);

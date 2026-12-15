@@ -127,6 +127,17 @@ Internet ──► Application Load Balancer :80
 
 Actors, the audit log, and multi-replica correctness use RDS. Fargate disk is ephemeral. Single-replica `json_dir` state on encrypted EFS is in [State on EFS](#state-on-efs). The other file backends are not covered by this guide.
 
+#### Database sizing and per-task connection footprint
+
+Every `aorg-server` task shares one pooled `NpgsqlDataSource` across actors, inbox, reminders, deferred approvals, and matching Postgres memory stores. The ECS template caps that pool with `DbMaxPoolSize` (default `24`, injected as `AORG_PG_MAX_POOL_SIZE` and written to `[actors] max_pool_size`) rather than Npgsql's default of `100`, which exceeds `db.t4g.micro`'s ~80–90 usable connections (`max_connections` minus RDS reserved slots).
+
+- **Appliance mode (`ClusterMode=none` or `rendezvous`):** up to `DbMaxPoolSize` connections per task, including 2 long-lived `LISTEN` connections (reminders + inbox) and at most `max(1, (DbMaxPoolSize - 2) / 2)` concurrent advisory-lock connections so queries and inbox writes always keep headroom.
+- **API mode (`ServerMode=api`):** same shared pool, with 1 shared inbox `LISTEN` connection, 1 org-registry `LISTEN` connection, plus 1 reminder `LISTEN` connection per mounted org (`ControlPlaneHostBuilder` creates a reminder store per mounted org). Size `DbMaxPoolSize` well above `2 + mounted_orgs` so listeners cannot exhaust the pool before request load arrives.
+- **Rolling deploys and `DesiredCount > 1`:** ECS rolling updates briefly run up to `2 × DesiredCount` tasks. Keep `2 × DesiredCount × DbMaxPoolSize` below the RDS instance's usable `max_connections` (roughly ~85 on `db.t4g.micro`, ~170 on `db.t4g.small`, ~380 on `db.t4g.medium`), either by raising `DbInstanceClass` or lowering `DbMaxPoolSize`.
+- **`OrleansProvider=postgres`:** Orleans opens its own ADO.NET Npgsql pool (`Maximum Pool Size=${DbMaxPoolSize}` in `<stack>/orleans-conn`) in addition to the app's pool when Postgres memories or deferred approvals are used. Budget up to `2 × DbMaxPoolSize` connections per task and size `DbInstanceClass` accordingly (e.g., `db.t4g.small` or larger for `DesiredCount >= 2`).
+
+When a task's pool budget is saturated, `aorg-server` sheds early with HTTP `503` (`code: "store_unavailable"`, `Retry-After`) so throughput plateaus instead of collapsing.
+
 At list price, the default layout for about an hour is well under $1. Cost Explorer lags about a day, so estimate from list price times runtime. A public IPv4 is about $3.60 per month. The default layout gives one to each task and two to the ALB. A NAT Gateway is about $33 per month plus $0.045 per GB, and is created only when `TaskNetwork=nat`. `TaskNetwork=endpoints` instead adds five interface endpoints (about $7 per month each per AZ) and a free S3 gateway endpoint.
 
 ---

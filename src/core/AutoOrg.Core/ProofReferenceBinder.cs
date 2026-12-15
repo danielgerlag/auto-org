@@ -92,7 +92,7 @@ public static class ProofReferenceBinder
             if (effect.Predicate is not { } predicate) yield break;
             foreach (var error in Bind(spec, site, predicate, effect.Arguments, "state", actor.StateFields.Select(f => f.Name), effect))
                 yield return error;
-            if (!EffectContracts.RequiresApproval(predicate)) yield break;
+            if (!AorgSyntax.ContainsApproval(predicate)) yield break;
             if (!op.Params.Any(p => p.Name == actor.KeyBy.Name && p.TypeName is "Id" or "Str"))
                 yield return site.Error($"approved_by requires the instance key argument '{actor.KeyBy.Name}' (Id or Str).");
             if (verify.ExternalEmits.Concat(spec.Verifications.SelectMany(v => v.ExternalEmits))

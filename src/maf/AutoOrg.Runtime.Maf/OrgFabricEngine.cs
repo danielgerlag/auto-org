@@ -305,6 +305,33 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
     {
         lock (_escalations) _escalations.Add($"{roleName}:{actorKey}:Rejected({reason})");
     }
+
+    /// <summary>Records a role SLA timeout outcome (<c>default_reject</c> or <c>escalate</c>) for a parked approval gate.</summary>
+    public void RecordApprovalSlaTimeout(
+        string correlationId,
+        string actorName,
+        string actorKey,
+        string roleName,
+        string boundHash,
+        string? escalatedToRole)
+    {
+        if (!string.IsNullOrWhiteSpace(escalatedToRole))
+        {
+            lock (_escalations) _escalations.Add($"{roleName}:{actorKey}:sla_escalated->{escalatedToRole}");
+            EmitPacket(correlationId, roleName, escalatedToRole, $"sla_escalate ({boundHash})", "governance");
+            EmitNodeStatus(correlationId, roleName, "error", $"SLA timed out -> {escalatedToRole}");
+            EmitNodeStatus(correlationId, escalatedToRole, "waiting_human", $"Escalated from {roleName} ({boundHash})");
+            RecordFlight(correlationId, $"Role:{roleName}", "APPROVAL_SLA_ESCALATED",
+                $"actor={actorName}[{actorKey}] hash={boundHash} escalate_to={escalatedToRole}");
+        }
+        else
+        {
+            lock (_escalations) _escalations.Add($"{roleName}:{actorKey}:sla_default_reject");
+            EmitNodeStatus(correlationId, roleName, "error", $"SLA timed out ({boundHash})");
+            RecordFlight(correlationId, $"Role:{roleName}", "APPROVAL_SLA_TIMEOUT",
+                $"actor={actorName}[{actorKey}] hash={boundHash} action=default_reject");
+        }
+    }
     public event Action<ExternalOutputEvent>? OnExternalOutput;
     public event Func<ExternalOutputEvent, CancellationToken, Task>? DeliverExternalOutput;
 
@@ -2128,19 +2155,29 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
                             break;
                         }
 
-                        EmitNodeStatus(corrId, ra.RoleName, decision.Approved ? "success" : "error",
+                        var resolvedRole = string.IsNullOrWhiteSpace(decision.ResolvedRole) ? ra.RoleName : decision.ResolvedRole;
+                        EmitNodeStatus(corrId, resolvedRole, decision.Approved ? "success" : "error",
                             decision.Approved ? $"Approved ({ra.BoundHash})" : "Rejected");
-                        RecordFlight(corrId, $"Role:{ra.RoleName}", decision.Approved ? "APPROVAL_GRANTED" : "APPROVAL_REJECTED",
+                        RecordFlight(corrId, $"Role:{resolvedRole}", decision.Approved ? "APPROVAL_GRANTED" : "APPROVAL_REJECTED",
                             $"by={decision.PrincipalId} reason={decision.Reason}");
 
                         if (decision.Approved)
                         {
-                            EmitPacket(corrId, ra.RoleName, actor.Name, "ApprovalGranted", "governance");
-                            await ScheduleOrDispatchEnvelopeAsync(delivery.Envelope!, ct, descendants).ConfigureAwait(false);
+                            EmitPacket(corrId, resolvedRole, actor.Name, "ApprovalGranted", "governance");
+                            var grantedEnvelope = delivery.Envelope!;
+                            if (!string.Equals(resolvedRole, ra.RoleName, StringComparison.Ordinal))
+                            {
+                                var updatedPayload = new Dictionary<string, object?>(grantedEnvelope.Payload, StringComparer.Ordinal)
+                                {
+                                    ["role"] = resolvedRole
+                                };
+                                grantedEnvelope = grantedEnvelope with { Sender = resolvedRole, Payload = updatedPayload };
+                            }
+                            await ScheduleOrDispatchEnvelopeAsync(grantedEnvelope, ct, descendants).ConfigureAwait(false);
                         }
                         else
                         {
-                            lock (_escalations) _escalations.Add($"{ra.RoleName}:{key}:Rejected({decision.Reason})");
+                            lock (_escalations) _escalations.Add($"{resolvedRole}:{key}:Rejected({decision.Reason})");
                         }
                     }
                     break;

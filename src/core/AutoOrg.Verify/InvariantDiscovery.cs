@@ -1,0 +1,285 @@
+using AutoOrg.Core;
+using AutoOrg.Verify.Induction;
+
+namespace AutoOrg.Verify;
+
+public enum DiscoveryEvidence { Proved, Conditional, Bounded, Suggested }
+
+public sealed record DiscoveredInvariant(string Actor, string Declaration, DiscoveryEvidence Evidence,
+    int Witnesses, InductionStatus Induction, string Detail, bool? FuzzValidated);
+
+public sealed record DiscoveryScenario(string Name, int States, bool Complete, string? Failure,
+    IReadOnlyDictionary<string, string>? Domains, IReadOnlyDictionary<string, string>? Limits,
+    IReadOnlyDictionary<string, int>? EffectTriggers, IReadOnlyList<ProofPropertyResult> Monitors);
+
+public sealed record EffectGap(string Operation, string? Actor, string Kind, string Advice);
+
+public sealed record DiscoveryRanking(string Subject, ResponseRanking Ranking, InductionStatus Induction,
+    string Detail, bool? FuzzValidated)
+{
+    public DiscoveryEvidence? Evidence => Induction is InductionStatus.Proved or InductionStatus.ProvedWithLemmas
+        ? DiscoveryEvidence.Conditional : null;
+}
+
+public sealed record DiscoveryReport(string OrgName, string Solver, int SolverQueries,
+    IReadOnlyList<DiscoveryScenario> Scenarios, IReadOnlyList<DiscoveredInvariant> Invariants,
+    IReadOnlyList<DiscoveryRanking> Rankings, IReadOnlyList<EffectGap> EffectGaps, IReadOnlyList<string> Diagnostics);
+
+/// <summary>Mine reachable actor states, then check the surviving conjectures as fresh proof obligations.</summary>
+public static class InvariantDiscovery
+{
+    public const int DefaultMaxStates = 10_000;
+
+    public static DiscoveryReport Discover(OrgSpec spec, int maxStates = DefaultMaxStates)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxStates);
+        if (ProofReferenceBinder.Analyze(spec).FirstOrDefault() is { } error)
+            throw new ArgumentException(error.ToString(), nameof(spec));
+
+        var notes = new List<string>();
+        if (spec.Verifications.Count == 0)
+            notes.Add("No verify block. Add bounds and world_emit inputs to exercise actor state.");
+        var scenarios = new List<DiscoveryScenario>();
+        var names = spec.Verifications.SelectMany(v => v.Invariants.Concat(v.Temporals).Select(a => a.Name)
+            .Concat(v.EffectList.Select(e => e.Name))
+            .Concat((v.Responses ?? []).Select(r => r.Name))
+            .Concat((v.Precedences ?? []).Select(p => p.Name))).ToHashSet(StringComparer.Ordinal);
+        var pools = spec.Actors.Where(a => a.StateFields.Count > 0).ToDictionary(a => a.Name,
+            a => Candidates(spec, a, names, notes), StringComparer.Ordinal);
+        foreach (var verify in spec.Verifications)
+        {
+            var result = OrgModelChecker.ObserveForDiscovery(spec, verify, maxStates, (actor, fields) =>
+            {
+                if (!pools.TryGetValue(actor, out var pool) || pool.Count == 0) return;
+                var env = new Dictionary<string, object?> { [pool[0].Assertion.QuantifierVar] = fields };
+                pool.RemoveAll(candidate => !candidate.Observe(fields, env));
+            });
+            var monitors = verify.HasMonitors ? ProofCertifier.BoundedResults(verify, result)
+                .Where(p => p.Kind is "response" or "precedence")
+                .Select(p => p with { Scope = ProofScopes.Bounded }).ToList() : [];
+            scenarios.Add(new(verify.Name, result.ExploredStates, result.Passed, result.Passed ? null :
+                $"{result.FailureKind}: {result.ViolatedProperty}", result.DerivedDomains, result.EffectiveLimits,
+                result.Coverage?.EffectTriggers, monitors));
+            if (result.ExploredAllStates && result.Coverage?.EffectTriggers is { } counts)
+                foreach (var (effect, count) in counts.Where(c => c.Value == 0))
+                    notes.Add($"{verify.Name}.{effect}: effect never triggered. Exercise the call and any approval guard.");
+        }
+
+        var selected = new List<Candidate>();
+        foreach (var (actor, pool) in pools)
+        {
+            var useful = pool.Where(c => c.Informative).OrderByDescending(c => c.Priority).ToList();
+            if (useful.Count == 0)
+                notes.Add($"{actor}: no nontrivial survivors. Check world_emit, key bounds and reachable branches.");
+            if (useful.Count > 24) notes.Add($"{actor}: checking the first 24 of {useful.Count} surviving candidates.");
+            selected.AddRange(useful.Take(24));
+        }
+
+        var findings = new List<DiscoveredInvariant>();
+        SmtSolverInfo? guardSolver = null;
+        int guardQueries = 0;
+        bool Excluded(EffectAssertion effect, Expr guard, HashSet<LetCallStmt> unmatched)
+        {
+            var reason = "";
+            guardSolver ??= SmtSolverLocator.Locate(out reason);
+            if (guardSolver is null)
+            {
+                notes.Add($"{effect.Name}: cannot rule out the approval guard without SMT. {reason}");
+                return false;
+            }
+            var check = InductiveInvariantProver.ExcludesGuard(spec, guardSolver, effect, guard, unmatched);
+            guardQueries += check.Queries;
+            return check.Excluded;
+        }
+        var gaps = EffectGaps(spec, Excluded).ToList();
+        var ranked = spec.Verifications.SelectMany(v => (v.Responses ?? []).Where(r => r.Ranking is not null)
+            .Select(r => (Subject: $"{v.Name}.{r.Name}", Ranking: r.Ranking!))).ToList();
+        if (selected.Count == 0 && ranked.Count == 0)
+            return new(spec.Name, guardSolver?.Description ?? "not run", guardQueries, scenarios, findings, [], gaps, notes);
+
+        var block = "Discovery";
+        while (spec.Verifications.Any(v => v.Name == block)) block += "_";
+        var synthetic = new VerifyDecl(block, new Dictionary<string, IReadOnlyList<object>>(), [],
+            selected.Select(c => c.Assertion).ToList(), []);
+        var proof = InductiveInvariantProver.Prove(spec,
+            new InductionOptions { Strengthen = false, Solver = guardSolver }, synthetic);
+        notes.AddRange(proof.Notes);
+        if (proof.OutsideFragmentReasons.Count > 0)
+            notes.Add($"Outside the fuzz-validated induction fragment: {string.Join("; ", proof.OutsideFragmentReasons)}.");
+        var unavailable = proof.Obligations.FirstOrDefault(o => o.Kind == "solver");
+        if (unavailable is not null) notes.Add($"{unavailable.Detail} Install z3/cvc5 or configure AORG_SMT_SOLVER.");
+        var rankings = ranked.Select(r =>
+        {
+            var check = unavailable ?? proof.Obligations.Single(o => o.Kind == "ranked_response" && o.Subject == r.Subject);
+            return new DiscoveryRanking(r.Subject, r.Ranking, check.Status, check.Detail, check.FuzzValidated);
+        }).ToList();
+        var complete = scenarios.Count > 0 && scenarios.All(s => s.Complete);
+        foreach (var candidate in selected)
+        {
+            var a = candidate.Assertion;
+            var check = unavailable ?? proof.Obligations.Single(o => o.Kind == "invariant" &&
+                o.Covers?.Contains($"{block}.{a.Name}") == true);
+            if (check.Status == InductionStatus.Violated) continue;
+            var evidence = check.Status switch
+            {
+                InductionStatus.Proved or InductionStatus.ProvedWithLemmas => DiscoveryEvidence.Proved,
+                InductionStatus.Undischarged => DiscoveryEvidence.Conditional,
+                _ => complete ? DiscoveryEvidence.Bounded : DiscoveryEvidence.Suggested
+            };
+            var declaration = $"invariant {a.Name}: always forall {a.QuantifierVar} in {a.TargetCollection}: {AorgExprPrinter.Print(a.Predicate)}";
+            findings.Add(new(a.TargetCollection, declaration, evidence, candidate.Witnesses, check.Status, check.Detail, check.FuzzValidated));
+        }
+        if (selected.Count > findings.Count)
+            notes.Add($"Discarded {selected.Count - findings.Count} candidate(s) refuted by symbolic checking.");
+        return new(spec.Name, proof.Solver, proof.SolverQueries + guardQueries, scenarios, findings, rankings, gaps, notes);
+    }
+
+    private static List<Candidate> Candidates(OrgSpec spec, ActorDecl actor, HashSet<string> names, List<string> notes)
+    {
+        var declared = spec.Verifications.SelectMany(v => v.Invariants).Where(i => i.TargetCollection == actor.Name).ToList();
+        var variable = declared.FirstOrDefault()?.QuantifierVar ?? "x";
+        var seen = declared.SelectMany(a => Conjuncts(a.Predicate)).Select(AorgExprPrinter.Print).ToHashSet(StringComparer.Ordinal);
+        var initial = ActorInstanceState.CreateInitial(actor);
+        var env = new Dictionary<string, object?> { [variable] = initial.Fields };
+        var result = new List<Candidate>();
+        int index = 0;
+        foreach (var expr in InductiveInvariantProver.CandidateExpressions(actor, variable, declared.Select(i => i.Predicate)))
+        {
+            if (result.Count == 1500)
+            {
+                notes.Add($"{actor.Name}: stopped at 1500 templates.");
+                break;
+            }
+            if (!seen.Add(AorgExprPrinter.Print(expr))) continue;
+            string name;
+            do name = $"Discovered{actor.Name}{++index}"; while (!names.Add(name));
+            var candidate = new Candidate(new(name, variable, actor.Name, expr), initial.Fields);
+            if (Evaluate(expr, env) is true) result.Add(candidate);
+        }
+        return result;
+
+        static IEnumerable<Expr> Conjuncts(Expr e) => e is BinaryExpr { Op: "&&" } b
+            ? Conjuncts(b.Left).Concat(Conjuncts(b.Right)) : [e];
+    }
+
+    private static bool? Evaluate(Expr expr, IReadOnlyDictionary<string, object?> env)
+    {
+        try { return ExprEvaluator.ToBool(ExprEvaluator.Evaluate(expr, env)); }
+        catch (Exception ex) when (ex is InvalidOperationException or OverflowException) { return null; }
+    }
+
+    private sealed class Candidate(NamedAssertion assertion, IReadOnlyDictionary<string, object?> initial)
+    {
+        public NamedAssertion Assertion => assertion;
+        private IReadOnlyList<string> Fields { get; } = AorgSyntax.ReferencedPaths(assertion.Predicate)
+            .OfType<MemberExpr>().Select(m => m.Member).ToList();
+        private readonly HashSet<string> _changed = [];
+        private bool _consequentFalse;
+        public int Witnesses { get; private set; }
+        public int Priority => assertion.Predicate switch
+        {
+            BinaryExpr { Op: "implies", Left: UnaryExpr } => 0,
+            BinaryExpr { Op: "implies", Right: MemberExpr or UnaryExpr or BinaryExpr { Op: "in" } } => 4,
+            BinaryExpr { Op: "implies" } => 2,
+            _ => Fields.Count > 1 ? 3 : 1
+        };
+        public bool Informative => Witnesses > 0 && _changed.Count == Fields.Count &&
+            (assertion.Predicate is not BinaryExpr { Op: "implies" } || _consequentFalse);
+
+        public bool Observe(IReadOnlyDictionary<string, object?> fields, IReadOnlyDictionary<string, object?> env)
+        {
+            foreach (var field in Fields)
+            {
+                if (_changed.Contains(field)) continue;
+                try
+                {
+                    if (!ExprEvaluator.ValuesEqual(initial[field], fields[field])) _changed.Add(field);
+                }
+                catch (InvalidOperationException)
+                {
+                    // Nonfinite values provide no evidence of variation, even behind a false guard.
+                    continue;
+                }
+            }
+            var predicate = assertion.Predicate;
+            if (predicate is BinaryExpr { Op: "implies" } implication)
+            {
+                var triggered = Evaluate(implication.Left, env);
+                if (triggered is null) return false;
+                if (!triggered.Value)
+                {
+                    // This optional relevance probe is not part of the short-circuited predicate.
+                    _consequentFalse = _consequentFalse || Evaluate(implication.Right, env) is false;
+                    return true;
+                }
+                predicate = implication.Right;
+            }
+            if (Evaluate(predicate, env) is not true) return false;
+            Witnesses++;
+            return true;
+        }
+    }
+
+    private static IEnumerable<EffectGap> EffectGaps(OrgSpec spec, Func<EffectAssertion, Expr, HashSet<LetCallStmt>, bool> excluded)
+    {
+        var statements = spec.Actors.ToDictionary(a => a, a => a.Handlers.SelectMany(h => StaticAnalyzer.FlattenStmts(h.Body)).ToList());
+        foreach (var tool in spec.Tools.Where(t => t.Effect == EffectKind.ExternalIrreversible))
+        foreach (var op in tool.OpDecls)
+        {
+            var operation = $"{tool.Name}.{op.Name}";
+            var args = string.Join(", ", op.Params.Select(p => p.Name));
+            var contracts = spec.Verifications.SelectMany(v => v.EffectList)
+                .Where(e => e.ToolName == tool.Name && e.OpName == op.Name).ToList();
+            var writers = statements.Where(pair => pair.Value.OfType<LetCallStmt>()
+                .Any(c => c.ToolName == tool.Name && c.OpName == op.Name)).ToList();
+            if (contracts.Count == 0)
+                yield return new(operation, writers.Count == 1 ? writers[0].Key.Name : null, "Unprotected",
+                    $"No effect contract. Check actual arguments of {operation}({args}) against final state and consider at_most_once by a business key.");
+            else if (contracts.All(c => c.Predicate is null))
+                yield return new(operation, contracts[0].ActorName, "Arguments",
+                    $"Uniqueness alone does not constrain the arguments. Check {operation}({args}) against final state.");
+            foreach (var (actor, body) in writers)
+            {
+                var requests = body.OfType<RequestApprovalStmt>().ToList();
+                var approvals = contracts.Where(e => e.ActorName == actor.Name && AorgSyntax.ContainsApproval(e.Predicate)).ToList();
+                if (requests.Count == 0 && approvals.Count == 0) continue;
+                var calls = body.OfType<LetCallStmt>().Where(c => c.ToolName == tool.Name && c.OpName == op.Name);
+                bool Matches(RequestApprovalStmt request, string role, LetCallStmt call) =>
+                    request.RolesExpr is SetLiteralExpr set && set.Elements.Any(e => e is IdentExpr id && id.Name == role ||
+                        e is LiteralExpr { Value: string text } && text == role) &&
+                    request.PayloadHashExpr is CallExpr { FuncName: "effect_hash" } hash &&
+                    hash.Args.Count == op.Params.Count + 1 && hash.Args[0] is LiteralExpr { Value: string name } && name == operation &&
+                    call.Args.Select(AorgExprPrinter.Print).SequenceEqual(hash.Args.Skip(1).Select(AorgExprPrinter.Print));
+                bool Covered(EffectAssertion effect)
+                {
+                    (Expr? guard, Expr requirement) = effect.Predicate switch
+                    {
+                        BinaryExpr { Op: "implies" } b when !AorgSyntax.ContainsApproval(b.Left) => (b.Left, b.Right),
+                        BinaryExpr { Op: "||" } b when !AorgSyntax.ContainsApproval(b.Left) => (new UnaryExpr("!", b.Left), b.Right),
+                        BinaryExpr { Op: "||" } b when !AorgSyntax.ContainsApproval(b.Right) => (new UnaryExpr("!", b.Right), b.Left),
+                        _ => (null, effect.Predicate!)
+                    };
+                    var unmatched = calls.Where(c => !Binds(requirement, role => requests.Any(r => Matches(r, role, c))))
+                        .ToHashSet<LetCallStmt>(ReferenceEqualityComparer.Instance);
+                    return unmatched.Count == 0 || guard is not null && excluded(effect, guard, unmatched);
+                }
+                if (approvals.Count > 0 && approvals.All(Covered)) continue;
+                var suffix = args.Length > 0 ? $", {args}" : "";
+                var missing = approvals.Count == 0 ? "No approved_by requirement found." :
+                    "Review the approval expression: could not match every call site's arguments and roles or exclude its guard.";
+                yield return new(operation, actor.Name, "ApprovalBinding",
+                    $"If approval gates this operation, bind the request to effect_hash(\"{operation}\"{suffix}) " +
+                    $"and require approved_by(role{suffix}) on the committed arguments. {missing}");
+            }
+        }
+
+        static bool Binds(Expr predicate, Func<string, bool> matches, bool alternative = false) => predicate switch
+        {
+            CallExpr { FuncName: "approved_by", Args: [IdentExpr role, ..] } => matches(role.Name),
+            BinaryExpr { Op: "||" } b => Binds(b.Left, matches, true) || Binds(b.Right, matches, true),
+            BinaryExpr { Op: "&&" } b => Binds(b.Left, matches, alternative) && Binds(b.Right, matches, alternative),
+            // A non-approval conjunct is independent, but cannot establish that a guarded alternative is available.
+            _ => !alternative && !AorgSyntax.ContainsApproval(predicate)
+        };
+    }
+}

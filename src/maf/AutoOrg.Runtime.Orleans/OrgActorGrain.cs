@@ -68,6 +68,7 @@ public interface IOrgActorGrain : IGrainWithStringKey
     [AlwaysInterleave] Task<int> FlushPendingOutboxAsync();
     Task<OrleansActorRecord> InspectStateAsync();
     Task TriggerReminderForTestAsync(string reminderName);
+    Task ResolveSlaTimeoutAsync(string roleName, string correlationId, string boundHash);
     Task<bool> MigrateStateAsync(string nextBundleJson, ProofPolicy proofPolicy = ProofPolicy.DevBfs);
 }
 
@@ -117,6 +118,16 @@ public static class OrleansOrgRouter
         if (actor.IsReentrant)
             return grains.GetGrain<IOrgReentrantActorGrain>($"{actor.Name}::{entityKey}").ReceiveEnvelopeAsync(dto);
         return grains.GetGrain<IOrgActorGrain>($"{actor.Name}::{entityKey}").ReceiveEnvelopeAsync(dto);
+    }
+
+    public static Task ResolveSlaTimeoutAsync(
+        IGrainFactory grains, ActorDecl actor, string entityKey, string roleName, string correlationId, string boundHash)
+    {
+        if (actor.IsStateless) return Task.CompletedTask;
+        var grain = actor.IsReentrant
+            ? (IOrgActorGrain)grains.GetGrain<IOrgReentrantActorGrain>($"{actor.Name}::{entityKey}")
+            : grains.GetGrain<IOrgActorGrain>($"{actor.Name}::{entityKey}");
+        return grain.ResolveSlaTimeoutAsync(roleName, correlationId, boundHash);
     }
 
     public static Task<OrleansCommitResult> CommitAsync(IGrainFactory grains, ActorDecl actor, string entityKey, OrleansEnvelopeDto dto)
@@ -711,39 +722,11 @@ public abstract class OrgActorGrainBase(
 
         if (reminderName.StartsWith("sla:", StringComparison.Ordinal))
         {
-            // Mutual exclusion with ApprovalGranted & idempotency across duplicate reminder ticks / silo failover
-            if (storage.State.ResolvedApprovalGates.ContainsKey(reminderName))
-            {
-                var stale = await reminderRegistry.GetReminder(this.GetGrainId(), reminderName);
-                if (stale is not null)
-                    await reminderRegistry.UnregisterReminder(this.GetGrainId(), stale);
-                return;
-            }
-
-            var parts = reminderName.Split(':');
+            var parts = reminderName.Split(':', 4);
             var roleName = parts.Length > 1 ? parts[1] : "UnknownRole";
             var corrId = parts.Length > 2 ? parts[2] : "";
-            var (actorName, entityKey, _) = ResolveIdentity();
-
-            var role = _activeBundle.Spec.Roles.FirstOrDefault(r => r.Name == roleName);
-            var outcome = role?.TimeoutAction == "escalate" && role.EscalateTarget is not null
-                ? $"sla_escalated->{role.EscalateTarget}"
-                : "sla_default_reject";
-
-            await _stateLock.WaitAsync();
-            try
-            {
-                var before = CloneRecord(storage.State);
-                storage.State.ResolvedApprovalGates[reminderName] = "TIMED_OUT";
-                storage.State.Escalations.Add($"{roleName}:{outcome}");
-                await PersistStateOrRestoreAsync(before);
-            }
-            finally { _stateLock.Release(); }
-            await effectHost.RecordSlaEscalationAsync(corrId, actorName, entityKey, roleName, outcome);
-
-            var rem = await reminderRegistry.GetReminder(this.GetGrainId(), reminderName);
-            if (rem is not null)
-                await reminderRegistry.UnregisterReminder(this.GetGrainId(), rem);
+            var boundHash = parts.Length > 3 ? parts[3] : "";
+            await ResolveSlaTimeoutCoreAsync(reminderName, roleName, corrId, boundHash, notifyEffectHost: true);
             return;
         }
 
@@ -819,6 +802,65 @@ public abstract class OrgActorGrainBase(
 
     public Task TriggerReminderForTestAsync(string reminderName)
         => ReceiveReminder(reminderName, default);
+
+    public Task ResolveSlaTimeoutAsync(string roleName, string correlationId, string boundHash)
+        => ResolveSlaTimeoutCoreAsync($"sla:{roleName}:{correlationId}:{boundHash}", roleName, correlationId, boundHash, notifyEffectHost: false);
+
+    private async Task ResolveSlaTimeoutCoreAsync(
+        string reminderName, string roleName, string corrId, string boundHash, bool notifyEffectHost)
+    {
+        // Mutual exclusion with ApprovalGranted & idempotency across duplicate reminder ticks / silo failover
+        if (storage.State.ResolvedApprovalGates.ContainsKey(reminderName))
+        {
+            var stale = await reminderRegistry.GetReminder(this.GetGrainId(), reminderName);
+            if (stale is not null)
+                await reminderRegistry.UnregisterReminder(this.GetGrainId(), stale);
+            return;
+        }
+
+        var (actorName, entityKey, _) = ResolveIdentity();
+        var role = _activeBundle.Spec.Roles.FirstOrDefault(r => r.Name == roleName);
+        var escalateTarget = role?.TimeoutAction == "escalate" && !string.IsNullOrWhiteSpace(role.EscalateTarget)
+            ? role.EscalateTarget
+            : null;
+        var outcome = escalateTarget is not null
+            ? $"sla_escalated->{escalateTarget}"
+            : "sla_default_reject";
+
+        await _stateLock.WaitAsync();
+        try
+        {
+            if (storage.State.ResolvedApprovalGates.ContainsKey(reminderName))
+                return;
+            var before = CloneRecord(storage.State);
+            storage.State.ResolvedApprovalGates[reminderName] = "TIMED_OUT";
+            storage.State.Escalations.Add($"{roleName}:{outcome}");
+            await PersistStateOrRestoreAsync(before);
+        }
+        finally { _stateLock.Release(); }
+
+        if (escalateTarget is not null && !string.Equals(escalateTarget, roleName, StringComparison.Ordinal))
+        {
+            var nextReminder = $"sla:{escalateTarget}:{corrId}:{boundHash}";
+            if (!storage.State.ResolvedApprovalGates.ContainsKey(nextReminder))
+            {
+                var nextRole = _activeBundle.Spec.Roles.FirstOrDefault(r => r.Name == escalateTarget);
+                var nextDue = ParseSlaDuration(nextRole?.SlaDuration);
+                await reminderRegistry.RegisterOrUpdateReminder(
+                    this.GetGrainId(),
+                    reminderName: nextReminder,
+                    dueTime: nextDue,
+                    period: nextDue);
+            }
+        }
+
+        if (notifyEffectHost)
+            await effectHost.RecordSlaEscalationAsync(corrId, actorName, entityKey, roleName, outcome);
+
+        var rem = await reminderRegistry.GetReminder(this.GetGrainId(), reminderName);
+        if (rem is not null)
+            await reminderRegistry.UnregisterReminder(this.GetGrainId(), rem);
+    }
 
     private ActorInstanceState RehydrateState(ActorDecl decl)
     {

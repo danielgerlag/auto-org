@@ -293,8 +293,7 @@ public sealed class PostgresOrgRegistryStore : IOrgRegistryStore
     public PostgresOrgRegistryStore(PostgresConnectionSource db)
     {
         _db = db;
-        using var conn = _db.CreateConnection();
-        conn.Open();
+        using var conn = _db.OpenConnection();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = """
             CREATE TABLE IF NOT EXISTS autoorg_orgs (
@@ -331,8 +330,7 @@ public sealed class PostgresOrgRegistryStore : IOrgRegistryStore
     public async Task<IReadOnlyList<OrgDeploymentRecord>> ListAsync(CancellationToken ct = default)
     {
         var list = new List<OrgDeploymentRecord>();
-        await using var conn = _db.CreateConnection();
-        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using var cmd = new NpgsqlCommand(
             "SELECT org_id, generation, status, org_name, org_version, contract_sha256, law_sha256, bundle_json, raw_aorg_source, bindings_toml, updated_at, upgrade_policy, incarnation, conservation_store_id FROM autoorg_orgs ORDER BY org_id",
             conn);
@@ -344,8 +342,7 @@ public sealed class PostgresOrgRegistryStore : IOrgRegistryStore
 
     public async Task<OrgDeploymentRecord?> GetAsync(string orgId, CancellationToken ct = default)
     {
-        await using var conn = _db.CreateConnection();
-        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using var cmd = new NpgsqlCommand(
             "SELECT org_id, generation, status, org_name, org_version, contract_sha256, law_sha256, bundle_json, raw_aorg_source, bindings_toml, updated_at, upgrade_policy, incarnation, conservation_store_id FROM autoorg_orgs WHERE org_id = @id",
             conn);
@@ -357,8 +354,7 @@ public sealed class PostgresOrgRegistryStore : IOrgRegistryStore
     public async Task<IReadOnlyList<OrgDeploymentHistoryEntry>> GetHistoryAsync(string orgId, CancellationToken ct = default)
     {
         var list = new List<OrgDeploymentHistoryEntry>();
-        await using var conn = _db.CreateConnection();
-        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using var cmd = new NpgsqlCommand(
             "SELECT generation, org_version, contract_sha256, law_sha256, action, created_at FROM autoorg_org_history WHERE org_id = @id ORDER BY id",
             conn);
@@ -372,8 +368,7 @@ public sealed class PostgresOrgRegistryStore : IOrgRegistryStore
     public async Task<OrgDeploymentRecord> SaveAsync(OrgDeploymentRecord record, string action, CancellationToken ct = default)
     {
         OrgIdValidator.ThrowIfInvalid(record.OrgId);
-        await using var conn = _db.CreateConnection();
-        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using var tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
 
         long nextGen;
@@ -451,8 +446,7 @@ public sealed class PostgresOrgRegistryStore : IOrgRegistryStore
     public async Task<bool> DeleteAsync(string orgId, CancellationToken ct = default)
     {
         OrgIdValidator.ThrowIfInvalid(orgId);
-        await using var conn = _db.CreateConnection();
-        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using var tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
 
         long deletedGen = 0;
@@ -508,8 +502,7 @@ public sealed class PostgresOrgRegistryStore : IOrgRegistryStore
             {
                 try
                 {
-                    await using var conn = _db.CreateConnection();
-                    await conn.OpenAsync(token).ConfigureAwait(false);
+                    await using var conn = await _db.OpenConnectionAsync(token).ConfigureAwait(false);
                     conn.Notification += (_, e) =>
                     {
                         var sep = e.Payload.LastIndexOf(':');

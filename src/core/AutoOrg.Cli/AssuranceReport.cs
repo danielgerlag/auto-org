@@ -89,7 +89,7 @@ internal static class AssuranceReport
         foreach (var reduction in b.Reductions ?? []) output.WriteLine($"  [REDUCE] {reduction}");
     }
 
-    private static void Property(TextWriter output, ProofPropertyResult p, bool exhaustive)
+    internal static void Property(TextWriter output, ProofPropertyResult p, bool exhaustive)
     {
         var name = string.IsNullOrEmpty(p.Verify) ? p.Name : $"{p.Verify}.{p.Name}";
         var scope = p.IsUnbounded ? "unbounded" : exhaustive ? "exhaustive finite" : "bounded";
