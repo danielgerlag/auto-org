@@ -181,6 +181,52 @@ public sealed class ActionMutationTests
     }
 
     [Fact]
+    public void SummedDomainCosts_NeedAWholeSpecCounterexampleToKill()
+    {
+        const string source = """
+            org SplitCost version "1" {
+              msg Start(id: Id)
+              msg Next(id: Id)
+              tool Service { effect: external_irreversible op run(id: Id) -> Str cost_usd: 0.40 }
+              actor First keyed_by(id: Id) {
+                on m: Start from World { call Service.run(id) emit Next(id) -> Second }
+              }
+              actor Second keyed_by(id: Id) {
+                on m: Next from First { call Service.run(id) }
+              }
+              domain D1 { actors: [First] exports: [Next] }
+              domain D2 { actors: [Second] imports: [Next] }
+              verify V {
+                bounds { Id: {"K"} MaxWorldInputsPerKey: {1} }
+                world_emit World : Start -> First
+                invariant Cap: always correlation_cost <= 1.00
+              }
+            }
+            """;
+        var options = new MutationOptions(Operators: new HashSet<string> { SpecMutator.DuplicateToolCall });
+        var reachable = MutationTester.Run(AorgParser.Parse(source), options);
+        Assert.True(reachable.BaselinePassed, reachable.BaselineFailure);
+        Assert.Equal(2, reachable.Outcomes.Count);
+        Assert.All(reachable.Outcomes, o =>
+        {
+            Assert.Equal("V.Cap", o.KilledBy);
+            Assert.Contains("SafetyInvariant", o.Detail);
+        });
+        Assert.Equal(100.0, reachable.Score);
+
+        // D2 still sees the imported stimulus in isolation, but it never occurs in the whole spec.
+        var isolated = MutationTester.Run(AorgParser.Parse(source.Replace("emit Next(id) -> Second", "")), options);
+        Assert.True(isolated.BaselinePassed, isolated.BaselineFailure);
+        Assert.Equal(2, isolated.Inconclusive);
+        Assert.All(isolated.Outcomes, o =>
+        {
+            Assert.Null(o.KilledBy);
+            Assert.Contains("summed domain bounds", o.Detail);
+        });
+        Assert.Null(isolated.Score);
+    }
+
+    [Fact]
     public void InvalidDecisionAndEmptySelections_AreUnscored()
     {
         var spec = AorgParser.Parse(Dispatch.Replace("table(first)", "table(unique)")

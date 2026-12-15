@@ -378,9 +378,9 @@ public static class MutationTester
 
             foreach (var v in verifies)
             {
-                if (spec.Domains.Count > 0)
+                var comp = spec.Domains.Count > 0 ? CompositionalVerifier.Verify(spec, v, maxStates) : null;
+                if (comp is { Passed: false })
                 {
-                    var comp = CompositionalVerifier.Verify(spec, v, maxStates);
                     foreach (var domain in comp.Domains.Where(d => !d.Passed))
                     {
                         if (domain.FailureKind is not ("SafetyInvariant" or "TemporalLiveness"))
@@ -388,11 +388,12 @@ public static class MutationTester
                     }
                     if (comp.Domains.FirstOrDefault(d => !d.Passed) is { } failed)
                         return ("killed", $"{v.Name}:{failed.DomainName}.{failed.ViolatedProperty}", failed.FailureKind);
-                    if (!comp.Passed)
-                        return ("inconclusive", null, $"{v.Name}:compositional: {string.Join(", ", comp.UnmatchedAssumptions)}");
                 }
 
+                // Summed domain maxima may not be jointly reachable. Look for a whole-spec witness first.
                 var rep = OrgModelChecker.Verify(spec, v, maxStates);
+                if (rep.Passed && comp is { Passed: false })
+                    return ("inconclusive", null, $"{v.Name}:compositional: {string.Join(", ", comp.UnmatchedAssumptions)}");
                 if (rep.Passed) continue;
                 if (rep.FailureKind is not ("SafetyInvariant" or "TemporalLiveness"))
                     return ("inconclusive", null, $"{v.Name}: {rep.FailureKind}: {rep.ViolatedProperty}");
