@@ -186,6 +186,7 @@ public abstract class OrgActorGrainBase(
         await _stateLock.WaitAsync();
         try
         {
+            var before = CloneRecord(storage.State);
             if (storage.State.Initialized)
             {
                 var oldState = RehydrateState(oldDecl);
@@ -195,7 +196,7 @@ public abstract class OrgActorGrainBase(
                 storage.State.StashedEnvelopes = migrated.StashedEnvelopes.Select(ToEnvelopeDto).ToList();
             }
             storage.State.ActiveBundleJson = nextBundleJson;
-            await storage.WriteStateAsync();
+            await PersistStateOrRestoreAsync(before);
         }
         finally { _stateLock.Release(); }
         _activeBundle = nextBundle;
@@ -203,10 +204,35 @@ public abstract class OrgActorGrainBase(
         return true;
     }
 
+    private async Task PersistStateOrRestoreAsync(OrleansActorRecord before)
+    {
+        try
+        {
+            await storage.WriteStateAsync();
+        }
+        catch
+        {
+            storage.State = before;
+            throw;
+        }
+    }
+
+    private static OrleansActorRecord CloneRecord(OrleansActorRecord src) => new()
+    {
+        Initialized = src.Initialized,
+        FieldsJson = new Dictionary<string, string>(src.FieldsJson, StringComparer.Ordinal),
+        ProcessedEnvelopeIds = new HashSet<string>(src.ProcessedEnvelopeIds, StringComparer.Ordinal),
+        PendingOutbox = [.. src.PendingOutbox],
+        Escalations = [.. src.Escalations],
+        StashedEnvelopes = [.. src.StashedEnvelopes],
+        ActiveBundleJson = src.ActiveBundleJson,
+        ResolvedApprovalGates = new Dictionary<string, string>(src.ResolvedApprovalGates, StringComparer.Ordinal),
+        ReminderTickSeq = src.ReminderTickSeq
+    };
+
     public async Task<string> ReceiveEnvelopeAsync(OrleansEnvelopeDto dto)
     {
         var (actorName, entityKey, decl) = ResolveIdentity();
-        var currentState = RehydrateState(decl);
 
         var env = new OrgEnvelope(
             dto.EnvelopeId, dto.CorrelationId, dto.Sender, dto.Target, dto.MsgType,
@@ -218,25 +244,101 @@ public abstract class OrgActorGrainBase(
             && env.Payload.TryGetValue("payload_hash", out var gateHash) && gateHash is not null)
         {
             approvalGateId = $"sla:{gateRole}:{dto.CorrelationId}:{gateHash}";
-            if (storage.State.ResolvedApprovalGates.TryGetValue(approvalGateId, out var resolved)
-                && string.Equals(resolved, "TIMED_OUT", StringComparison.Ordinal))
-            {
-                await effectHost.OnTurnExecutedAsync(dto.CorrelationId, actorName, entityKey, dto.MsgType, "ApprovalGateExpired");
-                return "ApprovalGateExpired";
-            }
         }
 
-        var session = _kernel.BeginTurn(decl, entityKey, currentState, env);
-        var step = session.Advance();
+        StepOutcome step;
+        bool hasPendingOutbox = false;
+        bool approvalGateExpired = false;
 
-        // Phase 1: Pre-Commit Effect Loop over copy-on-write draft
-        while (step is NeedPreCommitEffect need)
+        // Coordinate snapshot-to-commit evaluation under _stateLock so concurrent [Reentrant] turns
+        // never evaluate from the same state snapshot and overwrite each other's writes.
+        // Release _stateLock across external pre-commit awaits so [Reentrant] grains still interleave.
+        await _stateLock.WaitAsync();
+        var lockHeld = true;
+        try
         {
-            var val = await effectHost.ExecutePreCommitAsync(dto.CorrelationId, actorName, need.Effect);
-            // On [Reentrant] grains, another turn may have committed while awaiting; rebase onto fresh storage state!
-            if (decl.IsReentrant)
-                session.RebaseState(RehydrateState(decl));
-            step = session.Resume(need.ContinuationId, val);
+            if (approvalGateId is not null
+                && storage.State.ResolvedApprovalGates.TryGetValue(approvalGateId, out var resolved)
+                && string.Equals(resolved, "TIMED_OUT", StringComparison.Ordinal))
+            {
+                approvalGateExpired = true;
+                step = new GuardBlocked("ApprovalGateExpired");
+            }
+            else
+            {
+                var session = _kernel.BeginTurn(decl, entityKey, RehydrateState(decl), env);
+                step = session.Advance();
+
+                // Phase 1: Pre-Commit Effect Loop over copy-on-write draft
+                while (step is NeedPreCommitEffect need)
+                {
+                    _stateLock.Release();
+                    lockHeld = false;
+                    var val = await effectHost.ExecutePreCommitAsync(dto.CorrelationId, actorName, need.Effect);
+                    await _stateLock.WaitAsync();
+                    lockHeld = true;
+                    // On [Reentrant] grains, another turn may have committed while awaiting; rebase onto fresh storage state!
+                    if (decl.IsReentrant)
+                        session.RebaseState(RehydrateState(decl));
+                    step = session.Resume(need.ContinuationId, val);
+                }
+
+                switch (step)
+                {
+                    case DuplicateEnvelopeIgnored:
+                        hasPendingOutbox = storage.State.PendingOutbox.Count > 0;
+                        if (hasPendingOutbox)
+                            await EnsureOutboxReminderAsync();
+                        break;
+
+                    case Stashed stashed:
+                        {
+                            var before = CloneRecord(storage.State);
+                            storage.State.Initialized = true;
+                            storage.State.FieldsJson = SerializeFields(stashed.UpdatedState.Fields);
+                            storage.State.ProcessedEnvelopeIds = stashed.UpdatedState.ProcessedEnvelopeIds;
+                            storage.State.StashedEnvelopes = stashed.UpdatedState.StashedEnvelopes.Select(ToEnvelopeDto).ToList();
+                            await PersistStateOrRestoreAsync(before);
+                            break;
+                        }
+
+                    case Committed committed:
+                        {
+                            var newOutboxItems = committed.Outbox
+                                .Where(o => o is not (ScheduleTimerOutbox or CancelTimerOutbox))
+                                .Select((o, idx) => WithRoot(ToOutboxDto(o, dto.CorrelationId, dto.EnvelopeId, idx, committed.NewState.Fields), dto))
+                                .ToList();
+
+                            // Register durable wake-up BEFORE persisting pending outbox items so a crash between
+                            // WriteStateAsync and reminder registration can never strand durable work.
+                            if (newOutboxItems.Count > 0)
+                                await EnsureOutboxReminderAsync();
+
+                            // Phase 2A: Persist NewState + ProcessedEnvelopeId + PendingOutbox ATOMICALLY BEFORE external side effects!
+                            var before = CloneRecord(storage.State);
+                            storage.State.Initialized = true;
+                            storage.State.FieldsJson = SerializeFields(committed.NewState.Fields);
+                            storage.State.ProcessedEnvelopeIds = committed.NewState.ProcessedEnvelopeIds;
+                            storage.State.StashedEnvelopes = committed.NewState.StashedEnvelopes.Select(ToEnvelopeDto).ToList();
+                            storage.State.PendingOutbox.AddRange(newOutboxItems);
+                            if (approvalGateId is not null)
+                                storage.State.ResolvedApprovalGates[approvalGateId] = "APPROVED";
+                            await PersistStateOrRestoreAsync(before);
+                            hasPendingOutbox = storage.State.PendingOutbox.Count > 0;
+                            break;
+                        }
+                }
+            }
+        }
+        finally
+        {
+            if (lockHeld) _stateLock.Release();
+        }
+
+        if (approvalGateExpired)
+        {
+            await effectHost.OnTurnExecutedAsync(dto.CorrelationId, actorName, entityKey, dto.MsgType, "ApprovalGateExpired");
+            return "ApprovalGateExpired";
         }
 
         await effectHost.OnTurnExecutedAsync(dto.CorrelationId, actorName, entityKey, dto.MsgType, step.GetType().Name);
@@ -244,12 +346,8 @@ public abstract class OrgActorGrainBase(
         switch (step)
         {
             case DuplicateEnvelopeIgnored:
-                // Even on duplicate redelivery, schedule any crashed pending outbox to drain on its own turn!
-                if (storage.State.PendingOutbox.Count > 0)
-                {
-                    await EnsureOutboxReminderAsync();
+                if (hasPendingOutbox)
                     ScheduleOutboxFlush(TimeSpan.Zero);
-                }
                 return "DuplicateIgnored";
 
             case GuardBlocked:
@@ -258,39 +356,10 @@ public abstract class OrgActorGrainBase(
             case ContractViolation cv:
                 throw new OrgSecurityViolationException($"{cv.Code}: {cv.Detail}");
 
-            case Stashed stashed:
-                await _stateLock.WaitAsync();
-                try
-                {
-                    storage.State.Initialized = true;
-                    storage.State.FieldsJson = SerializeFields(stashed.UpdatedState.Fields);
-                    storage.State.ProcessedEnvelopeIds = stashed.UpdatedState.ProcessedEnvelopeIds;
-                    storage.State.StashedEnvelopes = stashed.UpdatedState.StashedEnvelopes.Select(ToEnvelopeDto).ToList();
-                    await storage.WriteStateAsync();
-                }
-                finally { _stateLock.Release(); }
+            case Stashed:
                 return "Stashed";
 
             case Committed committed:
-                // Phase 2A: Persist NewState + ProcessedEnvelopeId + PendingOutbox ATOMICALLY BEFORE external side effects!
-                bool hasPendingOutbox;
-                await _stateLock.WaitAsync();
-                try
-                {
-                    storage.State.Initialized = true;
-                    storage.State.FieldsJson = SerializeFields(committed.NewState.Fields);
-                    storage.State.ProcessedEnvelopeIds = committed.NewState.ProcessedEnvelopeIds;
-                    storage.State.StashedEnvelopes = committed.NewState.StashedEnvelopes.Select(ToEnvelopeDto).ToList();
-                    storage.State.PendingOutbox.AddRange(committed.Outbox
-                        .Where(o => o is not (ScheduleTimerOutbox or CancelTimerOutbox))
-                        .Select((o, idx) => WithRoot(ToOutboxDto(o, dto.CorrelationId, dto.EnvelopeId, idx, committed.NewState.Fields), dto)));
-                    if (approvalGateId is not null)
-                        storage.State.ResolvedApprovalGates[approvalGateId] = "APPROVED";
-                    await storage.WriteStateAsync();
-                    hasPendingOutbox = storage.State.PendingOutbox.Count > 0;
-                }
-                finally { _stateLock.Release(); }
-
                 // Cancel matching SLA reminder when an ApprovalGranted commits!
                 if (approvalGateId is not null)
                 {
@@ -322,10 +391,7 @@ public abstract class OrgActorGrainBase(
 
                 // Phase 2B: Schedule persisted Outbox flush on its own turn so self-emits (A->A) and cycles (A->B->A) never block this turn!
                 if (hasPendingOutbox)
-                {
-                    await EnsureOutboxReminderAsync();
                     ScheduleOutboxFlush(TimeSpan.Zero);
-                }
 
                 // Phase 2C: Replay any unstashed envelopes whose condition may now be satisfied!
                 foreach (var unstashed in committed.UnstashedToReplay)
@@ -364,9 +430,20 @@ public abstract class OrgActorGrainBase(
         }
         catch
         {
-            if (storage.State.PendingOutbox.Count > 0)
+            bool hasPending;
+            await _stateLock.WaitAsync();
+            try
             {
-                try { await EnsureOutboxReminderAsync(); } catch { }
+                hasPending = storage.State.PendingOutbox.Count > 0;
+                if (hasPending)
+                {
+                    try { await EnsureOutboxReminderAsync(); } catch { }
+                }
+            }
+            finally { _stateLock.Release(); }
+
+            if (hasPending)
+            {
                 _outboxConsecutiveFailures = Math.Min(_outboxConsecutiveFailures + 1, 6);
                 var delayMs = Math.Min(5000, 100 * (1 << (_outboxConsecutiveFailures - 1)));
                 ScheduleOutboxFlush(TimeSpan.FromMilliseconds(delayMs));
@@ -404,16 +481,20 @@ public abstract class OrgActorGrainBase(
             int flushed = 0;
             while (true)
             {
-                if (storage.State.PendingOutbox.Count == 0)
+                PendingOutboxItemDto next;
+                await _stateLock.WaitAsync();
+                try
                 {
-                    await StopOutboxReminderAsync();
                     if (storage.State.PendingOutbox.Count == 0)
+                    {
+                        await StopOutboxReminderAsync();
                         return flushed;
+                    }
                     await EnsureOutboxReminderAsync();
+                    next = storage.State.PendingOutbox[0];
                 }
+                finally { _stateLock.Release(); }
 
-                await EnsureOutboxReminderAsync();
-                var next = storage.State.PendingOutbox[0];
                 var corr = string.IsNullOrEmpty(next.CorrelationId) ? entityKey : next.CorrelationId;
                 if (next.Kind == "schedule_reminder")
                 {
@@ -451,16 +532,9 @@ public abstract class OrgActorGrainBase(
                 {
                     if (storage.State.PendingOutbox.Count > 0 && ReferenceEquals(storage.State.PendingOutbox[0], next))
                     {
+                        var before = CloneRecord(storage.State);
                         storage.State.PendingOutbox.RemoveAt(0);
-                        try
-                        {
-                            await storage.WriteStateAsync();
-                        }
-                        catch
-                        {
-                            storage.State.PendingOutbox.Insert(0, next);
-                            throw;
-                        }
+                        await PersistStateOrRestoreAsync(before);
                     }
                 }
                 finally { _stateLock.Release(); }
@@ -479,9 +553,17 @@ public abstract class OrgActorGrainBase(
     {
         if (reminderName == OutboxPendingReminder)
         {
-            if (storage.State.PendingOutbox.Count == 0)
-                await StopOutboxReminderAsync();
-            else
+            bool hasPending;
+            await _stateLock.WaitAsync();
+            try
+            {
+                hasPending = storage.State.PendingOutbox.Count > 0;
+                if (!hasPending)
+                    await StopOutboxReminderAsync();
+            }
+            finally { _stateLock.Release(); }
+
+            if (hasPending)
                 ScheduleOutboxFlush(TimeSpan.Zero);
             return;
         }
@@ -510,9 +592,10 @@ public abstract class OrgActorGrainBase(
             await _stateLock.WaitAsync();
             try
             {
+                var before = CloneRecord(storage.State);
                 storage.State.ResolvedApprovalGates[reminderName] = "TIMED_OUT";
                 storage.State.Escalations.Add($"{roleName}:{outcome}");
-                await storage.WriteStateAsync();
+                await PersistStateOrRestoreAsync(before);
             }
             finally { _stateLock.Release(); }
             await effectHost.RecordSlaEscalationAsync(corrId, actorName, entityKey, roleName, outcome);

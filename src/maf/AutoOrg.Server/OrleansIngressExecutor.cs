@@ -27,6 +27,9 @@ public sealed class OrleansIngressExecutor(IGrainFactory grains, OrgFabricEngine
 
         try
         {
+            // Stateful actor grains return after WriteStateAsync and flush PendingOutbox asynchronously on their
+            // own turn, so any cascade that can reach a stateful actor may still have pending descendant outputs.
+            var outputsComplete = !CanReachStatefulActor(spec, env.Target);
             if (spec.Actors.FirstOrDefault(a => a.Name == env.Target) is { } actor)
             {
                 var key = actor.KeyBy is not null && env.Payload.TryGetValue(actor.KeyBy.Name, out var kv) && kv is not null
@@ -42,9 +45,7 @@ public sealed class OrleansIngressExecutor(IGrainFactory grains, OrgFabricEngine
                     InboxRootEnvelopeId = env.EnvelopeId
                 };
                 var outcome = await OrleansOrgRouter.DeliverAsync(grains, actor, key, dto).ConfigureAwait(false);
-                // Stateful actor grains return after WriteStateAsync and flush PendingOutbox on their own turn;
-                // descendants and external emits may still be running when the ingress call returns.
-                return IngressExecution.Completed(MapOutcome(outcome, actor), podId, outputsComplete: actor.IsStateless);
+                return IngressExecution.Completed(MapOutcome(outcome, actor), podId, outputsComplete: outputsComplete);
             }
             // The handoff reports the receiver's outcome: an agent whose budget refused the root fails it (422), like the
             // inbox dispatcher does, instead of completing it.
@@ -53,7 +54,7 @@ public sealed class OrleansIngressExecutor(IGrainFactory grains, OrgFabricEngine
             if (handoff.Outcome == InboxOutcome.BudgetExceeded)
                 return IngressExecution.Fail(InboxOutcome.BudgetExceeded, IngressDispatcher.BudgetExceededError(env));
             if (handoff.Pending.Count > 0) await engine.DeliverPendingAsync(handoff, ct).ConfigureAwait(false);
-            return IngressExecution.Completed(handoff.Outcome == InboxOutcome.Committed ? InboxOutcome.AgentCompleted : handoff.Outcome, podId);
+            return IngressExecution.Completed(handoff.Outcome == InboxOutcome.Committed ? InboxOutcome.AgentCompleted : handoff.Outcome, podId, outputsComplete: outputsComplete);
         }
         catch (OrgSecurityViolationException ex)
         {
@@ -74,4 +75,50 @@ public sealed class OrleansIngressExecutor(IGrainFactory grains, OrgFabricEngine
         "Stashed" => InboxOutcome.Stashed,
         _ => InboxOutcome.Committed
     };
+
+    /// <summary>True when <paramref name="rootTarget"/> is a stateful actor or can emit (directly or transitively) to one.</summary>
+    public static bool CanReachStatefulActor(OrgSpec spec, string rootTarget)
+    {
+        var actors = spec.Actors.ToDictionary(a => a.Name, StringComparer.Ordinal);
+        var agents = spec.Agents.ToDictionary(a => a.Name, StringComparer.Ordinal);
+        var visited = new HashSet<string>(StringComparer.Ordinal);
+        var queue = new Queue<string>();
+        queue.Enqueue(rootTarget);
+
+        static void EnqueueEmits(IEnumerable<ActorStmt> stmts, Queue<string> q)
+        {
+            foreach (var stmt in stmts)
+            {
+                switch (stmt)
+                {
+                    case EmitStmt em:
+                        foreach (var t in em.Targets) q.Enqueue(t);
+                        break;
+                    case IfStmt branch:
+                        EnqueueEmits(branch.ThenBranch, q);
+                        EnqueueEmits(branch.ElseBranch, q);
+                        break;
+                }
+            }
+        }
+
+        while (queue.Count > 0)
+        {
+            var current = queue.Dequeue();
+            if (!visited.Add(current)) continue;
+            if (actors.TryGetValue(current, out var actor))
+            {
+                if (!actor.IsStateless) return true;
+                foreach (var handler in actor.Handlers)
+                    EnqueueEmits(handler.Body, queue);
+            }
+            else if (agents.TryGetValue(current, out var agent))
+            {
+                foreach (var route in agent.Emits)
+                    foreach (var t in route.Targets)
+                        queue.Enqueue(t);
+            }
+        }
+        return false;
+    }
 }
