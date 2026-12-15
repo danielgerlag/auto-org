@@ -83,6 +83,7 @@ class OrgGraphInput(TypedDict, total=False):
 class OrgGraphState(OrgGraphInput, total=False):
     effect_ledgers: dict[str, list[str]]
     pending_tools: list[dict[str, Any]]
+    pending_queue: list[dict[str, Any]]
 
 
 def assert_embedded_graph_safe(bundle: dict[str, Any]) -> None:
@@ -112,7 +113,9 @@ def materialize_langgraph_org(
     writers = {rule["actorName"] for rules in kernel.effects.rules.values() for rule in rules}
 
     def dispatch_node(state: OrgGraphState, config: RunnableConfig) -> dict[str, Any]:
-        queue = list(state["queue"])
+        # A fresh invocation can replace the input queue, but not a committed turn's continuation.
+        draining = bool(state.get("pending_queue"))
+        queue = list(state["pending_queue"] if draining else state["queue"])
         actor_states = {k: dict(v) for k, v in state["actor_states"].items()}
         processed_ids = {k: list(v) for k, v in state["processed_ids"].items()}
         effect_ledgers = dict(state.get("effect_ledgers", {}))
@@ -273,8 +276,15 @@ def materialize_langgraph_org(
                         for u in step["state"].stashed_envelopes
                     ]
 
+        if draining:
+            remaining, queue = queue, state["queue"]
+        elif pending_tools:
+            remaining, queue = queue, []
+        else:
+            remaining = []
         return {
             "queue": queue,
+            "pending_queue": remaining,
             "actor_states": actor_states,
             "processed_ids": processed_ids,
             "effect_ledgers": effect_ledgers,
@@ -315,7 +325,7 @@ def materialize_langgraph_org(
             return "deliver_tools"
         if state.get("pending_approval") is not None:
             return "human_gate"
-        if state.get("queue"):
+        if state.get("pending_queue") or state.get("queue"):
             return "dispatch"
         return "done"
 
