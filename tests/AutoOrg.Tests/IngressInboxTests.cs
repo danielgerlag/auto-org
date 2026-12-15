@@ -1530,6 +1530,8 @@ public sealed partial class IngressInboxTests
         await inbox.AdmitAsync(new IngressSubmission(new OrgEnvelope("r-1", "c-r", "Client", "Front", "Kick", Id("R")), "hr", "pod"));
         await EventuallyAsync(async () => (await inbox.Store.GetAsync(inbox.Scope, "r-1"))?.Status == InboxStatus.HandedOff, "the handoff");
         await Eventually(() => engine.GetActorState("Slow", "R") is { } s && Equals(s["done"], 1), "the reaper to redeliver the cascade", timeoutMs: 20_000);
+        // The actor commits its state before its outbox delivers the external emit.
+        await Eventually(() => engine.GetExternalOutputs("c-r").Any(), "the redelivered cascade's external output");
         Assert.Single(engine.GetExternalOutputs("c-r"));
     }
 
