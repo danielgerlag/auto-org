@@ -152,6 +152,7 @@ public sealed class InductionOptions
     public int MaxCandidates { get; init; } = 1500;
     public int TimeoutMs { get; init; } = 30_000;
     public SmtSolverInfo? Solver { get; init; }
+    internal SmtProofArtifacts? Artifacts { get; init; }
     /// <summary>Optional external proposer (one `.aorg` boolean expression per returned string).</summary>
     public Func<StrengtheningRequest, IEnumerable<string>>? CandidateProposer { get; init; }
 }
@@ -366,6 +367,9 @@ public static class InductiveInvariantProver
 
     private sealed class ProverContext(OrgSpec spec, InductionOptions options, SmtSolverInfo solver) : IDisposable
     {
+        // Portable artifacts must not depend on Z3's (_ map and) extension.
+        private bool UseArrayMaps => options.Artifacts is null && solver.Kind != "cvc5";
+
         private SmtSession? _session;
         private int _closedQueries;
         private readonly Dictionary<string, List<Pred>> _inductiveSets = new(StringComparer.Ordinal);
@@ -388,7 +392,7 @@ public static class InductiveInvariantProver
             foreach (var actor in spec.Actors)
             {
                 var script = new SmtScript();
-                var enc = new SymbolicEncoder(spec, script, solver.Kind != "cvc5");
+                var enc = new SymbolicEncoder(spec, script, UseArrayMaps);
                 foreach (var h in actor.Handlers)
                 {
                     try
@@ -506,7 +510,7 @@ public static class InductiveInvariantProver
         private ActorEnc EncodeActor(ActorDecl actor, IReadOnlyList<Pred> preds, List<Pred> unsupported, bool allowOneShot = true)
         {
             var script = new SmtScript();
-            var enc = new SymbolicEncoder(spec, script, solver.Kind != "cvc5");
+            var enc = new SymbolicEncoder(spec, script, UseArrayMaps);
             enc.InitialState(actor); // the encoded state space must contain the actual initial state
             var pre = enc.FreshState(actor, "pre");
             var key = enc.Fresh(SSort.Str, "key");
@@ -552,7 +556,7 @@ public static class InductiveInvariantProver
                     var post = enc.EncodeStatePredicate(p.Expr, p.QuantVar, run.Final.Fields);
                     var goal = script.Fresh($"goal_h{i}_{p.Name}", "Bool");
                     // Untrusted (unmodelled) executions count as potential violations: nothing is claimed about them.
-                    script.Assert($"(= {goal} (and {guard} (or (not {post}) {run.Untrusted})))");
+                    DefineGoal(script, goal, guard, post, run.Untrusted);
                     he.Goals[p.Name] = goal;
                 }
                 handlers.Add(he);
@@ -587,6 +591,13 @@ public static class InductiveInvariantProver
                 actorEnc.BaseSanityChecked = true;
             }
             return actorEnc;
+        }
+
+        private static void DefineGoal(SmtScript script, string goal, string guard, string post, string untrusted)
+        {
+            // Fold Boolean constants here: cvc5 otherwise emits holes for these rewrites in Alethe.
+            var violation = Smt.And(guard, Smt.Or(Smt.Not(post), untrusted));
+            script.Assert(violation == "false" ? Smt.Not(goal) : $"(= {goal} {violation})");
         }
 
         private SmtSat CheckSatOneShot(ActorEnc enc, IEnumerable<string> asserts, string? extraDecls = null)
@@ -693,6 +704,8 @@ public static class InductiveInvariantProver
             {
                 var goals = enc.Handlers.SelectMany(h => active.Select(p => h.Goals[p.Name])).ToList();
                 if (goals.Count == 0) break;
+                options.Artifacts?.Add("invariant", active.Select(p => $"{actor.Name}.{p.Name}"), actor.Name,
+                    enc.Script, active.Select(p => enc.Indicators[p.Name]), Smt.Or(goals));
                 SmtSat r;
                 if (useOneShot)
                 {
@@ -1061,7 +1074,7 @@ public static class InductiveInvariantProver
             {
                 Session.Reset(produceUnsatCores: false);
                 var script = new SmtScript();
-                var enc = new SymbolicEncoder(spec, script, solver.Kind != "cvc5");
+                var enc = new SymbolicEncoder(spec, script, UseArrayMaps);
                 var key = enc.Fresh(SSort.Str, "key");
                 var states = new List<Dictionary<string, SVal>> { enc.InitialState(actor) };
                 var stepInfo = new List<(string Sel, List<(HandlerEnc Enc, string Guard)> Runs)>();
@@ -1422,7 +1435,9 @@ public static class InductiveInvariantProver
                     var payload = SVal.Record(site.Payload);
                     var ok = enc.Encoder.EncodeMessagePredicate(g.Predicate, g.QuantifierVar, payload);
                     var goal = enc.Script.Fresh($"emitgoal_h{h.Index}_{site.Ordinal}", "Bool");
-                    enc.Script.Assert($"(= {goal} (and {h.Guard} {site.PathCondition} (or (not {ok}) {h.Run.Untrusted})))");
+                    DefineGoal(enc.Script, goal, Smt.And(h.Guard, site.PathCondition), ok, h.Run.Untrusted);
+                    options.Artifacts?.Add("guarantee", [$"{DomainOf(spec, actor.Name)}.{g.Name}"],
+                        $"{actor.Name}/handler{h.Index}/emit{site.Ordinal}", enc.Script, assumptions, goal);
                     SmtSat r;
                     if (enc.OneShot || (enc.Script.UsesFp && solver.Kind != "cvc5"))
                     {
@@ -1440,6 +1455,7 @@ public static class InductiveInvariantProver
                         r = Session.CheckSat(assumptions.Append(goal).ToList());
                         if (r == SmtSat.Unsat)
                         {
+                            if (!hasCandidateLemmas) continue;
                             var byInd = all.ToDictionary(p => enc.Indicators[p.Name], p => p, StringComparer.Ordinal);
                             foreach (var lit in Session.GetUnsatCore())
                                 if (byInd.TryGetValue(lit, out var p) && !p.Original) deps.Add(LemmaText(actor, p));
@@ -1488,10 +1504,12 @@ public static class InductiveInvariantProver
 
                     Session.Reset(produceUnsatCores: false);
                     var script = new SmtScript();
-                    var enc = new SymbolicEncoder(spec, script, solver.Kind != "cvc5");
+                    var enc = new SymbolicEncoder(spec, script, UseArrayMaps);
                     var msg = enc.FreshPayload(_messages.GetValueOrDefault(m), "m");
                     foreach (var g in gs) script.Assert(enc.EncodeMessagePredicate(g.Contract.Predicate, g.Contract.QuantifierVar, msg));
-                    script.Assert(Smt.Not(enc.EncodeMessagePredicate(a.Contract.Predicate, a.Contract.QuantifierVar, msg)));
+                    var violation = Smt.Not(enc.EncodeMessagePredicate(a.Contract.Predicate, a.Contract.QuantifierVar, msg));
+                    options.Artifacts?.Add("assumption", [subject], p.Name, script, [], violation);
+                    script.Assert(violation);
                     Session.Send(script.Flush());
                     var r = Session.CheckSat();
                     if (r == SmtSat.Sat)
