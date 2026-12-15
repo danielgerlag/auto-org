@@ -153,10 +153,13 @@ public sealed class ProofCertificateTests
         Assert.Contains(ProofCertifier.Certify(vacuous).Failures, f => f.Contains("no_vacuity"));
     }
 
-    [Fact]
-    public void AssuranceRejectsSignedInductionForGlobalInvariants()
+    [Theory]
+    [InlineData("forall j in Job: !j.done", "correlation_cost <= 1.00", "global")]
+    [InlineData("msg Start", "enum Phase { Idle, Active } msg Start", "enums")]
+    [InlineData("state { started:", "state { seen: Set<Int> = {} started:", "state field Job.seen")]
+    public void AssuranceRejectsUnsupportedSignedInduction(string find, string replace, string reason)
     {
-        var source = Assured("require no_vacuity").Replace("forall j in Job: !j.done", "correlation_cost <= 1.00");
+        var source = Assured("require no_vacuity").Replace(find, replace);
         var bounded = ProofCertifier.Certify(AorgParser.Parse(source)).Certificate!;
         var src = source.Replace("require no_vacuity", "require unbounded safety");
         var spec = AorgParser.Parse(src);
@@ -173,7 +176,7 @@ public sealed class ProofCertificateTests
         var signed = bundle with { Attestation = ProofAttestation.FromCertificate(claimed, ProofSigning.Sign(claimed, key)) };
         var error = Assert.Throws<OrgBundleIntegrityException>(() => signed.VerifyIntegrity(ProofPolicy.StrictFormal, trust));
         Assert.Contains("Jobs.Safe", error.Message);
-        Assert.Contains("global", error.Message);
+        Assert.Contains(reason, error.Message);
     }
 
     [SmtSolverFact]

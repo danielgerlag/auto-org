@@ -5,6 +5,13 @@ from typing import Any
 
 _FLAGS = {"unboundedSafety", "verifiedLiveness", "protectedIrreversibleEffects", "noVacuity"}
 _KINDS = {"invariants": "invariant", "temporals": "temporal", "effects": "effect"}
+_STATE_TYPES = {"Int", "Float", "Double", "Bool", "Str", "Set<Str>", "Set<Role>"}
+_MESSAGE_TYPES = {"Id", "Int", "Float", "Double", "Decimal", "Int64", "Bool", "Str", "Hash"}
+_STATEMENTS = {
+    "require", "assign", "if", "let_decide", "let_judge", "let_extern", "let_call", "emit", "stash_until",
+    "request_approval", "append_memory", "curate_memory", "escalate", "schedule_timer", "cancel_timer",
+    "schedule_reminder", "cancel_reminder",
+}
 
 
 def _check_policy(policy: Any) -> None:
@@ -37,6 +44,41 @@ def _records(rows: Any, label: str) -> list[dict]:
     if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
         raise ValueError(f"malformed {label} records")
     return rows
+
+
+def _check_induction_fragment(ir: dict) -> None:
+    """Mirror AutoOrg.Core.InductionFragment against the executing IR, not the signer's flags."""
+    from .effects import _statements
+
+    actors = _records(ir["actors"], "actor")
+    if not actors or _records(ir["enums"], "enum") or any(v.get("effects") for v in ir["verifications"]):
+        raise ValueError("fuzz-validated induction needs actors, no enums and no effect contracts")
+    for decision in _records(ir["decisions"], "decision"):
+        if decision["hitPolicy"] not in {"first", "unique", "utility", "collect", "protocol"}:
+            raise ValueError(f"{decision['name']}: hit policy outside fuzz-validated induction")
+    for message in _records(ir["messages"], "message"):
+        if any(f["typeName"] not in _MESSAGE_TYPES for f in _records(message["fields"], "field")):
+            raise ValueError(f"{message['name']}: message field outside fuzz-validated induction")
+    for actor in actors:
+        if any(f["typeName"] not in _STATE_TYPES for f in _records(actor["stateFields"], "state field")):
+            raise ValueError(f"{actor['name']}: state field outside fuzz-validated induction")
+        seen = set()
+        for handler in _records(actor["handlers"], "handler"):
+            kind = handler["handlerKind"]
+            if kind not in {"message", "timer", "reminder"}:
+                raise ValueError(f"{actor['name']}: handler outside fuzz-validated induction")
+            if kind == "message":
+                sources = handler["allowedSources"]
+                if not isinstance(sources, list) or not sources or "*" in sources:
+                    raise ValueError(f"{actor['name']}: wildcard or empty sources outside fuzz-validated induction")
+                for source in sources:
+                    key = handler["msgType"], source
+                    if key in seen:
+                        raise ValueError(f"{actor['name']}: overlapping handlers outside fuzz-validated induction")
+                    seen.add(key)
+            for stmt in _statements(handler["body"]):
+                if stmt["$type"] not in _STATEMENTS:
+                    raise ValueError(f"{actor['name']}: statement outside fuzz-validated induction")
 
 
 def _index(rows: Any, label: str, field: str = "name") -> dict[str, dict]:
@@ -100,18 +142,18 @@ def _check_inventory(ir: dict, cert: dict, policy: dict) -> None:
     from .effects import EffectContracts
 
     contracts = EffectContracts(ir)
-    has_effects = "effect" in expected.values()
     engine = engines.get("induction", {})
     bounded, induction = {}, {}
-    for result in _records(cert["properties"], "property"):
+    properties = _records(cert["properties"], "property")
+    if any(p.get("scope") == "unbounded" and p.get("fuzzValidated") is True for p in properties):
+        _check_induction_fragment(ir)
+    for result in properties:
         key = result["verify"], result["name"]
         if result.get("scope") == "unbounded":
             if (engine.get("completed") is not True or engine.get("passed") is not True
                     or result.get("engine") != "induction" or result.get("result") != "proved"
                     or result.get("inductionStatus") not in ("Proved", "ProvedWithLemmas")):
                 raise ValueError(f"{key}: incomplete induction evidence")
-            if has_effects and result.get("fuzzValidated") is True:
-                raise ValueError(f"{key}: effect contracts exclude this spec from fuzz-validated induction")
             if result["kind"] == "effect":
                 if (result.get("fuzzValidated") is not False or expected.get(key) != "effect"
                         or key in contracts.approval_properties):

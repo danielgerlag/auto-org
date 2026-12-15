@@ -197,6 +197,28 @@ def test_assurance_induction_must_cover_every_invariant_and_can_only_rescue_allo
         verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
 
 
+@pytest.mark.parametrize("change", [
+    lambda ir: ir["enums"].append({"name": "Phase", "values": ["Idle", "Active"]}),
+    lambda ir: ir["actors"][0]["stateFields"][0].update(typeName="Set<Int>"),
+    lambda ir: ir["messages"][0]["fields"][0].update(typeName="List<Str>"),
+    lambda ir: ir["decisions"][0].update(hitPolicy="unsupported"),
+    lambda ir: ir["actors"][0]["handlers"][0].update(allowedSources=["*"]),
+    lambda ir: ir["actors"][0]["handlers"][0].update(allowedSources=[]),
+    lambda ir: ir["actors"][0]["handlers"][0].update(handlerKind="unsupported"),
+    lambda ir: ir["actors"][0]["handlers"].append(ir["actors"][0]["handlers"][0]),
+    lambda ir: ir["actors"][0]["handlers"][0]["body"].append(
+        {"$type": "if", "thenBranch": [], "elseBranch": [{"$type": "unsupported"}]}),
+    lambda ir: ir["actors"].clear(),
+])
+def test_assurance_rechecks_fuzz_fragment_for_signed_induction(change):
+    bundle, cert = _assured(unboundedSafety=True)
+    change(bundle["ir"])
+    cert["engines"].append(dict(name="induction", completed=True, passed=True, decisionsSkipped=0))
+    cert["properties"].append(dict(_unbounded("proved", True), inductionStatus="Proved"))
+    with pytest.raises(OrgBundleIntegrityError, match="fuzz-validated induction"):
+        verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
+
+
 def test_assurance_rejects_signed_induction_for_global_invariant():
     bundle, cert = _assured(unboundedSafety=True)
     invariant = bundle["ir"]["verifications"][0]["invariants"][0]
