@@ -458,6 +458,32 @@ public sealed class InductiveProofTests
         }
         """;
 
+    [SmtSolverFact]
+    public void Artifacts_SharedEmitterKeepsEachGuaranteesDeclaringDomain()
+    {
+        var spec = AorgParser.Parse(Emitter("Bool", "", "emit Out(true) -> External", "o.x")
+            .Replace("domain D {", """
+                domain D1 {
+                  actors: [A]
+                  exports: [Out]
+                  guarantee G: forall o in Out: o.x
+                }
+                domain D2 {
+                """));
+        Assert.DoesNotContain(StaticAnalyzer.Analyze(spec), d => d.Severity == "ERROR");
+        var temp = Directory.CreateTempSubdirectory();
+        try
+        {
+            var dir = Path.Combine(temp.FullName, "proof");
+            Assert.True(SmtProofArtifacts.Export(spec, dir, 30_000).Passed);
+            using var manifest = JsonDocument.Parse(File.ReadAllText(Path.Combine(dir, "manifest.json")));
+            var queries = manifest.RootElement.GetProperty("queries").EnumerateArray();
+            Assert.Equal(["D1.G", "D1.G", "D2.G", "D2.G"], queries.Select(q => q.GetProperty("subjects")[0].GetString()));
+            Assert.True(SmtProofArtifacts.Check(spec, dir, 30_000).Passed);
+        }
+        finally { temp.Delete(true); }
+    }
+
     // Regression cases for false proofs found in review: each guarantee is violated by the real runtime.
     [ExternalZ3Theory]
     [InlineData("Bool", "decision Partial(x: Int) -> Int by table(first) {\n when x > 0 => 1\n }",

@@ -1320,7 +1320,7 @@ public static class InductiveInvariantProver
                 foreach (var actor in actors)
                 {
                     var proven = _inductiveSets.GetValueOrDefault(actor.Name) ?? [];
-                    var r = CheckEmits(actor, g, proven, out var cti, out var count, out _, out var ctiUsesState);
+                    var r = CheckEmits(actor, subject, g, proven, out var cti, out var count, out _, out var ctiUsesState);
                     sites += count;
                     if (r == SmtSat.Sat && options.Strengthen && ctiUsesState)
                     {
@@ -1329,7 +1329,7 @@ public static class InductiveInvariantProver
                         {
                             try
                             {
-                                var r2 = CheckEmits(actor, g, strong, out var cti2, out _, out var lemmas, out _);
+                                var r2 = CheckEmits(actor, subject, g, strong, out var cti2, out _, out var lemmas, out _);
                                 if (r2 == SmtSat.Unsat) { r = r2; usedLemmas.AddRange(lemmas); }
                                 else cti = cti2 ?? cti;
                             }
@@ -1420,7 +1420,7 @@ public static class InductiveInvariantProver
             return StmtsRead(h.Body, stateFields);
         }
 
-        private SmtSat CheckEmits(ActorDecl actor, DomainContract g, List<Pred> hypotheses, out CtiReport? cti, out int sites, out List<string> lemmas, out bool ctiUsesState)
+        private SmtSat CheckEmits(ActorDecl actor, string subject, DomainContract g, List<Pred> hypotheses, out CtiReport? cti, out int sites, out List<string> lemmas, out bool ctiUsesState)
         {
             cti = null;
             sites = 0;
@@ -1441,7 +1441,7 @@ public static class InductiveInvariantProver
                     var ok = enc.Encoder.EncodeMessagePredicate(g.Predicate, g.QuantifierVar, payload);
                     var goal = enc.Script.Fresh($"emitgoal_h{h.Index}_{site.Ordinal}", "Bool");
                     DefineGoal(enc.Script, goal, Smt.And(h.Guard, site.PathCondition), ok, h.Run.Untrusted);
-                    options.Artifacts?.Add("guarantee", [$"{DomainOf(spec, actor.Name)}.{g.Name}"],
+                    options.Artifacts?.Add("guarantee", [subject],
                         $"{actor.Name}/handler{h.Index}/emit{site.Ordinal}", enc.Script, assumptions, goal);
                     SmtSat r;
                     if (enc.OneShot || (enc.Script.UsesFp && solver.Kind != "cvc5"))
