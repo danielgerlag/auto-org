@@ -185,18 +185,7 @@ static Dictionary<string, object?> ConvertPayload(JsonObject? obj)
     var d = new Dictionary<string, object?>(StringComparer.Ordinal);
     if (obj is null) return d;
     foreach (var (k, v) in obj)
-    {
-        if (v is null) { d[k] = null; continue; }
-        var je = v.GetValue<JsonElement>();
-        d[k] = je.ValueKind switch
-        {
-            JsonValueKind.String => je.GetString(),
-            JsonValueKind.True => true,
-            JsonValueKind.False => false,
-            JsonValueKind.Number => je.TryGetInt32(out var iv) ? iv : je.GetDouble(),
-            _ => je.ToString()
-        };
-    }
+        d[k] = v is null ? null : OrgValueTypes.FromJson(v.GetValue<JsonElement>());
     return d;
 }
 

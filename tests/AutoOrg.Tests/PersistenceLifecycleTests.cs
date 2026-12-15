@@ -7,6 +7,11 @@ using AutoOrg.Runtime.Maf;
 
 namespace AutoOrg.Tests;
 
+/// <summary>Runs timing- and stack-sensitive tests without parallel CPU starvation.</summary>
+[CollectionDefinition(nameof(SerialTimingCollection), DisableParallelization = true)]
+public sealed class SerialTimingCollection;
+
+[Collection(nameof(SerialTimingCollection))]
 public sealed class PersistenceLifecycleTests
 {
     private const string Source = """
@@ -168,7 +173,7 @@ public sealed class PersistenceLifecycleTests
         var bundle = OrgBundle.Build(AorgParser.Parse(source), source, new ProofAttestation("dev_bfs", true, 1, 1, [], "test"));
         await using var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, Config, [], new AutoApproveHumanHandler());
         engine.OnActorTurnExecuted = (_, _, _, _, _) => System.Runtime.CompilerServices.RuntimeHelpers.EnsureSufficientExecutionStack();
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(120));
         await engine.SubmitExternalAsync("chain", "Caller", "Counter", "Start", new() { ["id"] = "k" }, ct: timeout.Token);
         Assert.Equal(2048, engine.GetActorState("Counter", "k")!["turns"]);
         Assert.Empty((await engine.ActorStore.LoadOneAsync("Counter", "k", bundle.Spec.Actors[0]))!.PendingBatches);

@@ -194,36 +194,13 @@ static Dictionary<string, object?> ConvertPayload(JsonObject? obj)
     var d = new Dictionary<string, object?>(StringComparer.Ordinal);
     if (obj is null) return d;
     foreach (var (k, v) in obj)
-    {
-        if (v is null) { d[k] = null; continue; }
-        var je = v.GetValue<JsonElement>();
-        d[k] = je.ValueKind switch
-        {
-            JsonValueKind.String => je.GetString(),
-            JsonValueKind.True => true,
-            JsonValueKind.False => false,
-            JsonValueKind.Number => je.TryGetInt32(out var iv) ? iv : je.GetDouble(),
-            _ => je.ToString()
-        };
-    }
+        d[k] = v is null ? null : OrgValueTypes.FromJson(v.GetValue<JsonElement>());
     return d;
 }
 
 static class JsonHelpers
 {
-    public static object? DeserializeScalar(string json)
-    {
-        using var doc = JsonDocument.Parse(json);
-        return doc.RootElement.ValueKind switch
-        {
-            JsonValueKind.True => true,
-            JsonValueKind.False => false,
-            JsonValueKind.Number => doc.RootElement.TryGetInt32(out var iv) ? iv : doc.RootElement.GetDouble(),
-            JsonValueKind.Array => doc.RootElement.EnumerateArray().Select(e => e.GetString()!).ToArray(),
-            JsonValueKind.Null => null,
-            _ => doc.RootElement.GetString()
-        };
-    }
+    public static object? DeserializeScalar(string json) => OrgValueTypes.FromJson(json, null);
 }
 
 sealed class SiloRingCache(IGrainFactory grains, string selfIp)
