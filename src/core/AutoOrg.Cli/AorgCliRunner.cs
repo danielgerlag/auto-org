@@ -414,7 +414,7 @@ public static class AorgCliRunner
                 var keysPart = cov.ActorKeyCounts is { Count: > 0 } ak
                     ? " keys=" + string.Join(",", ak.OrderBy(kv => kv.Key, StringComparer.Ordinal).Select(kv => $"{kv.Key}:{kv.Value}"))
                     : "";
-                stdout.WriteLine($"{t.Cyan("[COVER]")}  handlers={cov.HandlersCompleted}/{cov.HandlersTotal} branches={cov.BranchesTaken}/{cov.BranchesTotal} decision_rows={cov.DecisionRowsHit}/{cov.DecisionRowsTotal} vacuous_invariants={cov.VacuousInvariants.Count}{keysPart}");
+                stdout.WriteLine($"{t.Cyan("[COVER]")}  handlers={cov.HandlersCompleted}/{cov.HandlersTotal} branches={cov.BranchesTaken}/{cov.BranchesTotal} decision_rows={cov.DecisionRowsHit}/{cov.DecisionRowsTotal} vacuous_invariants={cov.VacuousInvariants.Count} vacuous_temporals={cov.VacuousTemporals.Count}{keysPart}");
             }
             foreach (var r in rep.Reductions ?? [])
                 stdout.WriteLine($"{t.Cyan("[REDUCE]")} {r}");

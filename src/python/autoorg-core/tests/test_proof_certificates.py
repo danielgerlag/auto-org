@@ -173,6 +173,21 @@ def _unbounded(result: str, fuzz: bool | None) -> dict:
             "engine": "induction", "scope": "unbounded", "fuzzValidated": fuzz}
 
 
+def test_temporal_requires_initial_state_evidence_and_cannot_be_rescued_by_induction() -> None:
+    cert = _signed_cert(_signed_bundle())
+    goal = next(p for p in cert["properties"] if p["name"] == "NonNeg")
+    goal["kind"] = "temporal"
+    assert any("missing initial-state temporal evidence" in b for b in strict_formal_blockers(cert))
+    goal["holdsInitially"] = False
+    assert strict_formal_blockers(cert) == []
+    goal["holdsInitially"] = True
+    assert any("initial state" in b for b in strict_formal_blockers(cert))
+    goal["result"] = "vacuous"
+    cert["coverage"]["vacuousProperties"] = ["PayProof.NonNeg"]
+    cert["properties"].append(_unbounded("proved", True))
+    assert any("NonNeg=vacuous" in b for b in strict_formal_blockers(cert))
+
+
 def test_unbounded_results_count_only_inside_the_fuzz_validated_fragment() -> None:
     """Mirrors ProofCertificateTests.UnboundedResults_CountTowardStrictOnlyInsideTheFuzzValidatedFragment."""
     cert = _signed_cert(_signed_bundle())
