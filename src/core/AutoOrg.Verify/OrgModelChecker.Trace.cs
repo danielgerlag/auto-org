@@ -148,7 +148,10 @@ public static partial class TraceLocator
     {
         if (propertyName is null) return null;
         var prop = verify.Invariants.Concat(verify.Temporals).FirstOrDefault(p => p.Name == propertyName);
-        return AorgSourceMap.Get(prop) ?? AorgSourceMap.Get(verify.EffectList.FirstOrDefault(e => e.Name == propertyName));
+        return AorgSourceMap.Get(prop)
+            ?? AorgSourceMap.Get(verify.EffectList.FirstOrDefault(e => e.Name == propertyName))
+            ?? AorgSourceMap.Get(verify.Responses?.FirstOrDefault(p => p.Name == propertyName))
+            ?? AorgSourceMap.Get(verify.Precedences?.FirstOrDefault(p => p.Name == propertyName));
     }
 }
 
@@ -156,6 +159,7 @@ public static partial class OrgModelChecker
 {
     private sealed class BfsStepContext(WorldState prev, WorldState next, IReadOnlyList<GuardEvaluation> guards, OrgSpec spec, VerifyDecl verify) : StepTraceContext
     {
+        public WorldState Prev => prev;
         public WorldState Next => next;
         public override TraceState? Before() => ToTraceState(prev);
         public override TraceState After() => ToTraceState(next);
@@ -249,6 +253,7 @@ public static partial class OrgModelChecker
     public static ViolationExplanation? ExplainViolation(OrgSpec spec, VerifyDecl verify, VerificationReport report)
     {
         if (report.Passed) return null;
+        if (report.MonitorViolation is { } monitor) return monitor;
         if (report.FailureKind == "EffectViolation")
         {
             var effect = report.ViolatedPropertyIndex is { } effectIndex

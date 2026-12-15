@@ -107,6 +107,26 @@ public class AutoOrgTests
         Assert.DoesNotContain(StaticAnalyzer.Analyze(hardened), d => d.Severity == "ERROR");
         var hardenedRes = OrgModelChecker.Verify(hardened, hardened.Verifications[0], failOnVacuity: true);
         Assert.True(hardenedRes.Passed);
+        Assert.Equal(1, hardenedRes.Coverage!.TriggerCounts["NoTaskWedgedSilently"]);
+    }
+
+    [Fact]
+    public void Factory_UnpinnedPatchCanLeaveInitializedTaskWedged()
+    {
+        var repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));
+        var source = File.ReadAllText(Path.Combine(repoRoot, "examples", "MiniSoftwareFactory", "factory.aorg"));
+        var spec = AorgParser.Parse(source.Replace("Id: {\"T1\"}",
+            "Id: {\"T1\"} Keys_MergeGateActor: {\"T1\", \"T2\"} AgentKeyPinning: {false}"));
+        var report = OrgModelChecker.Verify(spec, spec.Verifications.Single());
+        Assert.Equal("NoTaskWedgedSilently", report.ViolatedProperty);
+        Assert.Equal("MergeGateActor[T1]", report.MonitorViolation!.Instance);
+        Assert.Equal("3", report.MonitorViolation.Bindings["trigger step"]);
+        Assert.Null(report.LoopStartIndex);
+        var trace = report.CounterexampleTrace!;
+        Assert.Equal(6, trace.Count);
+        var patch = Assert.IsType<AgentEmitEvent>(trace[4].Event);
+        Assert.Equal("T2", patch.Emitted.Payload["task_id"]);
+        Assert.Equal(TurnOutcome.GuardBlocked, Assert.IsType<ActorTurnEvent>(trace[5].Event).Outcome);
     }
 
     [Fact]

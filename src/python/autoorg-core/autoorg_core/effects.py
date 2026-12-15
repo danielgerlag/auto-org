@@ -117,7 +117,8 @@ class EffectContracts:
                 continue
             if not isinstance(assertions, list):
                 raise ValueError("effects must be an array")
-            names = {a["name"] for kind in ("invariants", "temporals") for a in block.get(kind, [])}
+            names = {a["name"] for kind in ("invariants", "temporals", "responses", "precedences")
+                     for a in block.get(kind) or []}
             for rule in assertions:
                 if verify_names[block["name"]] != 1 or rule["name"] in names:
                     raise ValueError(f"ambiguous effect '{block['name']}.{rule['name']}'")

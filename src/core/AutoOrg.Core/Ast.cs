@@ -198,6 +198,8 @@ public sealed record ExternalEmitSpec(string ExternalName, string MsgType, strin
 public sealed record NamedAssertion(string Name, string QuantifierVar, string TargetCollection, Expr Predicate);
 public sealed record EffectAssertion(string Name, string ToolName, string OpName, string ActorName,
     IReadOnlyList<string> Arguments, Expr? Predicate, string? KeyArgument);
+public sealed record ResponseAssertion(string Name, string QuantifierVar, string TargetCollection, Expr Trigger, Expr Response, int? WithinSteps);
+public sealed record PrecedenceAssertion(string Name, string Message, string Prerequisite, IReadOnlyList<string> Matching);
 
 public sealed record VerifyDecl(
     string Name,
@@ -209,6 +211,12 @@ public sealed record VerifyDecl(
 {
     [JsonIgnore]
     public IReadOnlyList<EffectAssertion> EffectList => Effects ?? [];
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyList<ResponseAssertion>? Responses { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyList<PrecedenceAssertion>? Precedences { get; init; }
+    [JsonIgnore]
+    public bool HasMonitors => Responses is { Count: > 0 } || Precedences is { Count: > 0 };
 }
 
 public sealed record LearnDecl(

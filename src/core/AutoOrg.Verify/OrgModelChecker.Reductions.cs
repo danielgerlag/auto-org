@@ -26,8 +26,8 @@ public static partial class OrgModelChecker
     private static ReductionPlan PlanReductions(CheckerContext ctx)
     {
         var plan = new ReductionPlan();
-        // Opaque grants are not equivariant under Id renaming, and effect predicates can observe cross-key arguments.
-        if (ctx.Verify.EffectList.Count > 0) return plan;
+        // Obligations track concrete keys, opaque approval hashes, payloads and global step counts.
+        if (ctx.Verify.HasMonitors || ctx.Verify.EffectList.Count > 0) return plan;
         if (!BoundDisabled(ctx.Verify, SymmetryReductionBound) && SymmetricIds(ctx) is { } ids)
         {
             plan.Renamings = Permutations(ids).Skip(1).Select(perm =>

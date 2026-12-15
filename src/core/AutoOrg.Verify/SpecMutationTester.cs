@@ -373,7 +373,7 @@ public static class MutationTester
     }
 
     private static bool PropertyFailed(string? failureKind) =>
-        failureKind is "SafetyInvariant" or "TemporalLiveness" or "EffectViolation";
+        failureKind is "SafetyInvariant" or "TemporalLiveness" or "TemporalDeadline" or "TemporalPrecedence" or "EffectViolation";
 
     /// <summary>Runs the `aorg verify` pipeline; "survived" means everything passed.</summary>
     private static (string Status, string? KilledBy, string? Detail) Check(OrgSpec spec, IReadOnlyList<VerifyDecl> verifies, int maxStates)
@@ -393,6 +393,8 @@ public static class MutationTester
                 var comp = spec.Domains.Count > 0 ? CompositionalVerifier.Verify(spec, v, maxStates) : null;
                 if (comp is { Passed: false })
                 {
+                    if (comp.UnsupportedReason is { } unsupported)
+                        return ("inconclusive", null, $"{v.Name}:compositional: {unsupported}");
                     foreach (var domain in comp.Domains.Where(d => !d.Passed))
                     {
                         if (!PropertyFailed(domain.FailureKind))

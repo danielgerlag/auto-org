@@ -689,6 +689,19 @@ public sealed class ValueDomains
             var ctx = new Ctx { QuantVar = a.QuantifierVar, QuantActor = actorNames.ContainsKey(a.TargetCollection) ? a.TargetCollection : null };
             Walk(a.Predicate, ctx);
         }
+        foreach (var a in _verify.Responses ?? [])
+        {
+            var ctx = new Ctx { QuantVar = a.QuantifierVar, QuantActor = a.TargetCollection };
+            Walk(a.Trigger, ctx);
+            Walk(a.Response, ctx);
+        }
+        foreach (var p in _verify.Precedences ?? [])
+        foreach (var field in p.Matching)
+        {
+            var left = $"msg:{p.Message}.{field}";
+            Union(left, $"msg:{p.Prerequisite}.{field}");
+            _relational.Add(Find(left));
+        }
 
         foreach (var ext in _spec.ExternFunctions)
         {
