@@ -78,9 +78,8 @@ public static class InvariantDiscovery
         var findings = new List<DiscoveredInvariant>();
         SmtSolverInfo? guardSolver = null;
         int guardQueries = 0;
-        bool Excluded(EffectAssertion effect, HashSet<LetCallStmt> unmatched)
+        bool Excluded(EffectAssertion effect, Expr guard, HashSet<LetCallStmt> unmatched)
         {
-            if (effect.Predicate is not BinaryExpr { Op: "implies" } implication) return false;
             var reason = "";
             guardSolver ??= SmtSolverLocator.Locate(out reason);
             if (guardSolver is null)
@@ -88,7 +87,7 @@ public static class InvariantDiscovery
                 notes.Add($"{effect.Name}: cannot rule out the approval guard without SMT. {reason}");
                 return false;
             }
-            var check = InductiveInvariantProver.ExcludesGuard(spec, guardSolver, effect, implication.Left, unmatched);
+            var check = InductiveInvariantProver.ExcludesGuard(spec, guardSolver, effect, guard, unmatched);
             guardQueries += check.Queries;
             return check.Excluded;
         }
@@ -155,12 +154,18 @@ public static class InvariantDiscovery
             string name;
             do name = $"Discovered{actor.Name}{++index}"; while (!names.Add(name));
             var candidate = new Candidate(new(name, variable, actor.Name, expr), initial.Fields);
-            if (candidate.HoldsInitially(env)) result.Add(candidate);
+            if (Evaluate(expr, env) is true) result.Add(candidate);
         }
         return result;
 
         static IEnumerable<Expr> Conjuncts(Expr e) => e is BinaryExpr { Op: "&&" } b
             ? Conjuncts(b.Left).Concat(Conjuncts(b.Right)) : [e];
+    }
+
+    private static bool? Evaluate(Expr expr, IReadOnlyDictionary<string, object?> env)
+    {
+        try { return ExprEvaluator.ToBool(ExprEvaluator.Evaluate(expr, env)); }
+        catch (Exception ex) when (ex is InvalidOperationException or OverflowException) { return null; }
     }
 
     private sealed class Candidate(NamedAssertion assertion, IReadOnlyDictionary<string, object?> initial)
@@ -181,38 +186,41 @@ public static class InvariantDiscovery
         public bool Informative => Witnesses > 0 && _changed.Count == Fields.Count &&
             (assertion.Predicate is not BinaryExpr { Op: "implies" } || _consequentFalse);
 
-        public bool HoldsInitially(IReadOnlyDictionary<string, object?> env)
-        {
-            try { return ExprEvaluator.ToBool(ExprEvaluator.Evaluate(assertion.Predicate, env)); }
-            catch (Exception ex) when (ex is InvalidOperationException or OverflowException) { return false; }
-        }
-
         public bool Observe(IReadOnlyDictionary<string, object?> fields, IReadOnlyDictionary<string, object?> env)
         {
-            bool Holds(Expr expr) => ExprEvaluator.ToBool(ExprEvaluator.Evaluate(expr, env));
-            try
+            foreach (var field in Fields)
             {
-                foreach (var field in Fields)
-                    if (!ExprEvaluator.ValuesEqual(initial[field], fields[field])) _changed.Add(field);
-                if (assertion.Predicate is BinaryExpr { Op: "implies" } implication)
+                if (_changed.Contains(field)) continue;
+                try
                 {
-                    var consequent = Holds(implication.Right);
-                    _consequentFalse |= !consequent;
-                    if (!Holds(implication.Left)) return true;
-                    if (!consequent) return false;
+                    if (!ExprEvaluator.ValuesEqual(initial[field], fields[field])) _changed.Add(field);
                 }
-                else if (!Holds(assertion.Predicate)) return false;
-                Witnesses++;
-                return true;
+                catch (InvalidOperationException)
+                {
+                    // Nonfinite values provide no evidence of variation, even behind a false guard.
+                    continue;
+                }
             }
-            catch (Exception ex) when (ex is InvalidOperationException or OverflowException)
+            var predicate = assertion.Predicate;
+            if (predicate is BinaryExpr { Op: "implies" } implication)
             {
-                return false; // As in the runtime, an unevaluable predicate cannot hold.
+                var triggered = Evaluate(implication.Left, env);
+                if (triggered is null) return false;
+                if (!triggered.Value)
+                {
+                    // This optional relevance probe is not part of the short-circuited predicate.
+                    _consequentFalse = _consequentFalse || Evaluate(implication.Right, env) is false;
+                    return true;
+                }
+                predicate = implication.Right;
             }
+            if (Evaluate(predicate, env) is not true) return false;
+            Witnesses++;
+            return true;
         }
     }
 
-    private static IEnumerable<EffectGap> EffectGaps(OrgSpec spec, Func<EffectAssertion, HashSet<LetCallStmt>, bool> excluded)
+    private static IEnumerable<EffectGap> EffectGaps(OrgSpec spec, Func<EffectAssertion, Expr, HashSet<LetCallStmt>, bool> excluded)
     {
         var statements = spec.Actors.ToDictionary(a => a, a => a.Handlers.SelectMany(h => StaticAnalyzer.FlattenStmts(h.Body)).ToList());
         foreach (var tool in spec.Tools.Where(t => t.Effect == EffectKind.ExternalIrreversible))
@@ -233,9 +241,7 @@ public static class InvariantDiscovery
             foreach (var (actor, body) in writers)
             {
                 var requests = body.OfType<RequestApprovalStmt>().ToList();
-                var approvals = contracts.Where(e => e.ActorName == actor.Name)
-                    .Select(e => (Effect: e, Roles: RequiredRoles(e.Predicate).Distinct().ToList()))
-                    .Where(a => a.Roles.Count > 0).ToList();
+                var approvals = contracts.Where(e => e.ActorName == actor.Name && AorgSyntax.ContainsApproval(e.Predicate)).ToList();
                 if (requests.Count == 0 && approvals.Count == 0) continue;
                 var calls = body.OfType<LetCallStmt>().Where(c => c.ToolName == tool.Name && c.OpName == op.Name);
                 bool Matches(RequestApprovalStmt request, string role, LetCallStmt call) =>
@@ -244,28 +250,36 @@ public static class InvariantDiscovery
                     request.PayloadHashExpr is CallExpr { FuncName: "effect_hash" } hash &&
                     hash.Args.Count == op.Params.Count + 1 && hash.Args[0] is LiteralExpr { Value: string name } && name == operation &&
                     call.Args.Select(AorgExprPrinter.Print).SequenceEqual(hash.Args.Skip(1).Select(AorgExprPrinter.Print));
-                bool Covered(EffectAssertion effect, List<string> roles)
+                bool Covered(EffectAssertion effect)
                 {
-                    var unmatched = calls.Where(c => !roles.All(role => requests.Any(r => Matches(r, role, c))))
+                    (Expr? guard, Expr requirement) = effect.Predicate switch
+                    {
+                        BinaryExpr { Op: "implies" } b when !AorgSyntax.ContainsApproval(b.Left) => (b.Left, b.Right),
+                        BinaryExpr { Op: "||" } b when !AorgSyntax.ContainsApproval(b.Left) => (new UnaryExpr("!", b.Left), b.Right),
+                        BinaryExpr { Op: "||" } b when !AorgSyntax.ContainsApproval(b.Right) => (new UnaryExpr("!", b.Right), b.Left),
+                        _ => (null, effect.Predicate!)
+                    };
+                    var unmatched = calls.Where(c => !Binds(requirement, role => requests.Any(r => Matches(r, role, c))))
                         .ToHashSet<LetCallStmt>(ReferenceEqualityComparer.Instance);
-                    return unmatched.Count == 0 || excluded(effect, unmatched);
+                    return unmatched.Count == 0 || guard is not null && excluded(effect, guard, unmatched);
                 }
-                if (approvals.Count > 0 && approvals.All(a => Covered(a.Effect, a.Roles))) continue;
+                if (approvals.Count > 0 && approvals.All(Covered)) continue;
                 var suffix = args.Length > 0 ? $", {args}" : "";
                 var missing = approvals.Count == 0 ? "No approved_by requirement found." :
-                    "Could not match every call site's arguments and required roles or exclude its approval guard.";
+                    "Review the approval expression: could not match every call site's arguments and roles or exclude its guard.";
                 yield return new(operation, actor.Name, "ApprovalBinding",
                     $"If approval gates this operation, bind the request to effect_hash(\"{operation}\"{suffix}) " +
                     $"and require approved_by(role{suffix}) on the committed arguments. {missing}");
             }
         }
 
-        static IEnumerable<string> RequiredRoles(Expr? predicate) => predicate switch
+        static bool Binds(Expr predicate, Func<string, bool> matches, bool alternative = false) => predicate switch
         {
-            CallExpr { FuncName: "approved_by", Args: [IdentExpr role, ..] } => [role.Name],
-            BinaryExpr { Op: "implies" } b => RequiredRoles(b.Right),
-            BinaryExpr { Op: "&&" } b => RequiredRoles(b.Left).Concat(RequiredRoles(b.Right)),
-            _ => []
+            CallExpr { FuncName: "approved_by", Args: [IdentExpr role, ..] } => matches(role.Name),
+            BinaryExpr { Op: "||" } b => Binds(b.Left, matches, true) || Binds(b.Right, matches, true),
+            BinaryExpr { Op: "&&" } b => Binds(b.Left, matches, alternative) && Binds(b.Right, matches, alternative),
+            // A non-approval conjunct is independent, but cannot establish that a guarded alternative is available.
+            _ => !alternative && !AorgSyntax.ContainsApproval(predicate)
         };
     }
 }

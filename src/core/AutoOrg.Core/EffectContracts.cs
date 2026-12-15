@@ -17,19 +17,10 @@ internal sealed class EffectContracts
             throw new InvalidOperationException(error.ToString());
         var effects = spec.Verifications.SelectMany(v => v.EffectList).ToList();
         _rules = effects.ToLookup(e => (e.ToolName, e.OpName));
-        _approvalActors = effects.Where(e => RequiresApproval(e.Predicate)).Select(e => e.ActorName).ToHashSet(StringComparer.Ordinal);
+        _approvalActors = effects.Where(e => AorgSyntax.ContainsApproval(e.Predicate)).Select(e => e.ActorName).ToHashSet(StringComparer.Ordinal);
         _operations = _rules.ToDictionary(g => g.Key, g => spec.Tools.Single(t => t.Name == g.Key.Tool)
             .OpDecls.Single(o => o.Name == g.Key.Op));
     }
-
-    public static bool RequiresApproval(Expr? predicate) => predicate switch
-    {
-        CallExpr call => call.FuncName == "approved_by" || call.Args.Any(RequiresApproval),
-        UnaryExpr unary => RequiresApproval(unary.Operand),
-        BinaryExpr binary => RequiresApproval(binary.Left) || RequiresApproval(binary.Right),
-        SetLiteralExpr set => set.Elements.Any(RequiresApproval),
-        _ => false
-    };
 
     public static string Hash(IReadOnlyList<object?> args)
     {

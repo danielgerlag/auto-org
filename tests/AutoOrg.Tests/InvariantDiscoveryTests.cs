@@ -245,10 +245,35 @@ public sealed class InvariantDiscoveryTests
             || i.Declaration.EndsWith(": x.ready implies x.ok"));
     }
 
-    [Fact]
-    public void ChecksEffectCoveragePerOperation_AndRecognizesArgumentBoundApproval()
+    [Theory]
+    [InlineData("false", true)]
+    [InlineData("true", false)]
+    public void ImplicationSkipsInvalidConsequentOnlyBehindFalseGuard(string ready, bool expected)
     {
-        const string source = """
+        var spec = AorgParser.Parse($$"""
+            org Reading {
+              msg Sample(id: Id, valid: Bool)
+              actor Meter keyed_by(id: Id) {
+                state { ready: Bool = false last: Int = 0 }
+                on s: Sample from Station {
+                  if s.valid { ready = true last = 2 }
+                  else { ready = {{ready}} last = "missing" }
+                }
+              }
+              verify V {
+                bounds { Id: {"K"} valid: {true, false} MaxWorldInputsPerKey: {1} }
+                world_emit Station : Sample -> Meter
+              }
+            }
+            """);
+        var report = InvariantDiscovery.Discover(spec);
+        Assert.True(Assert.Single(report.Scenarios).Complete);
+        var matches = report.Invariants.Where(i => i.Declaration.EndsWith("x.ready implies x.last > 0")).ToList();
+        if (expected) Assert.Equal(1, Assert.Single(matches).Witnesses);
+        else Assert.Empty(matches);
+    }
+
+    private const string Dispatch = """
             org Dispatch version "1.0.0" {
               msg Send(id: Id, size: Int)
               role Reviewer { sla: 4h on_timeout -> default_reject }
@@ -271,6 +296,30 @@ public sealed class InvariantDiscoveryTests
               }
             }
             """;
+
+    [Theory]
+    [InlineData("size <= 5 || approved_by(Reviewer, id, size)", "", true)]
+    [InlineData("size <= 5 || approved_by(Reviewer, id, size)", "Reviewer", false)]
+    [InlineData("approved_by(Reviewer, id, size) || size <= 5", "Other", true)]
+    [InlineData("approved_by(Reviewer, id, size) || approved_by(Other, id, size)", "", true)]
+    [InlineData("approved_by(Reviewer, id, size) || approved_by(Other, id, size)", "Other", false)]
+    [InlineData("size > 5 implies (approved_by(Reviewer, id, size) || approved_by(Other, id, size))", "Reviewer", false)]
+    [InlineData("(size > 5 && approved_by(Reviewer, id, size)) || approved_by(Other, id, size)", "Reviewer", true)]
+    [InlineData("!approved_by(Reviewer, id, size)", "", true)]
+    public void DisjunctiveApprovalsMatchAlternativesWithoutDroppingUnboundRequirements(
+        string predicate, string requestedRole, bool expectGap)
+    {
+        const string request = "request_approval {Reviewer} on_hash effect_hash(\"Courier.route\", id, size)";
+        var source = Dispatch.Replace("size > 5 implies approved_by(Reviewer, id, size)", predicate)
+            .Replace(request, requestedRole == "" ? "" : request.Replace("Reviewer", requestedRole));
+        var gaps = InvariantDiscovery.Discover(AorgParser.Parse(source)).EffectGaps;
+        Assert.Equal(expectGap, gaps.Any(g => g.Operation == "Courier.route" && g.Kind == "ApprovalBinding"));
+    }
+
+    [Fact]
+    public void ChecksEffectCoveragePerOperation_AndRecognizesArgumentBoundApproval()
+    {
+        var source = Dispatch;
         var report = InvariantDiscovery.Discover(AorgParser.Parse(source));
         Assert.Equal("Courier.cancel", Assert.Single(report.EffectGaps).Operation);
         var twoSites = source.Replace("call Courier.route(id, size) }",
