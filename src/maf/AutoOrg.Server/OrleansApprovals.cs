@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Text.Json;
 using AutoOrg.Core;
 using AutoOrg.Runtime;
@@ -16,6 +17,8 @@ namespace AutoOrg.Server;
 /// </summary>
 internal sealed class OrleansDeferredApprovalStore(IGrainFactory grains) : IDeferredApprovalStore
 {
+    private readonly ConcurrentDictionary<string, byte> _migratedScopes = new(StringComparer.Ordinal);
+
     public bool CommitsDecisionBeforeDelivery => true;
 
     private IOrgApprovalGateGrain Gate(string scope, string requestId)
@@ -24,17 +27,61 @@ internal sealed class OrleansDeferredApprovalStore(IGrainFactory grains) : IDefe
     private IOrgApprovalShardGrain Shard(string scope, int index)
         => grains.GetGrain<IOrgApprovalShardGrain>(OrgApprovalShards.ShardKey(scope, index));
 
+    private async Task EnsureLegacyMigratedAsync(string scope)
+    {
+        if (_migratedScopes.ContainsKey(scope)) return;
+        await grains.GetGrain<IOrgApprovalInboxGrain>(scope).MigrateToPartitionedAsync().ConfigureAwait(false);
+        _migratedScopes.TryAdd(scope, 0);
+    }
+
     public Task UpsertAsync(DeferredApprovalRecord record, CancellationToken ct)
         => Gate(record.Scope, record.RequestId).UpsertAsync(ToDto(record));
 
     public async Task<IReadOnlyList<DeferredApprovalRecord>> ListAsync(string scope, CancellationToken ct)
     {
-        var shardTasks = new Task<List<PendingApprovalGateDto>>[OrgApprovalShards.ShardCount];
+        await EnsureLegacyMigratedAsync(scope).ConfigureAwait(false);
+
+        // Snapshot IDs from shards first, then hydrate gate grains outside the shard turn to prevent deadlock cycles.
+        var shardTasks = new Task<List<string>>[OrgApprovalShards.ShardCount];
         for (var i = 0; i < OrgApprovalShards.ShardCount; i++)
-            shardTasks[i] = Shard(scope, i).ListPendingAsync();
-        var batches = await Task.WhenAll(shardTasks).ConfigureAwait(false);
-        return batches
-            .SelectMany(b => b)
+            shardTasks[i] = Shard(scope, i).ListIdsAsync();
+        var shardIds = await Task.WhenAll(shardTasks).ConfigureAwait(false);
+
+        var items = new List<(int ShardIndex, string RequestId)>();
+        for (var i = 0; i < shardIds.Length; i++)
+            foreach (var id in shardIds[i])
+                items.Add((i, id));
+
+        if (items.Count == 0) return [];
+
+        var fetched = await Task.WhenAll(items.Select(async item =>
+            (item.ShardIndex, item.RequestId, Gate: await Gate(scope, item.RequestId).GetPendingAsync().ConfigureAwait(false)))).ConfigureAwait(false);
+
+        var pending = new List<PendingApprovalGateDto>(fetched.Length);
+        Dictionary<int, List<string>>? staleByShard = null;
+        foreach (var (shardIndex, requestId, gate) in fetched)
+        {
+            if (gate is not null) pending.Add(gate);
+            else
+            {
+                staleByShard ??= new Dictionary<int, List<string>>();
+                if (!staleByShard.TryGetValue(shardIndex, out var list))
+                    staleByShard[shardIndex] = list = [];
+                list.Add(requestId);
+            }
+        }
+
+        if (staleByShard is { Count: > 0 })
+        {
+            var pruneTasks = staleByShard.Select(async kv =>
+            {
+                try { await Shard(scope, kv.Key).RemoveManyAsync(kv.Value).ConfigureAwait(false); }
+                catch { /* lazy prune is best-effort */ }
+            });
+            await Task.WhenAll(pruneTasks).ConfigureAwait(false);
+        }
+
+        return pending
             .OrderBy(g => g.RequestedAt)
             .ThenBy(g => g.RequestId, StringComparer.Ordinal)
             .Select(g => FromDto(scope, g))
@@ -42,10 +89,16 @@ internal sealed class OrleansDeferredApprovalStore(IGrainFactory grains) : IDefe
     }
 
     public async Task<DeferredApprovalRecord?> FindAsync(string scope, string requestId, CancellationToken ct)
-        => await Gate(scope, requestId).FindAsync().ConfigureAwait(false) is { } g ? FromDto(scope, g) : null;
+    {
+        await EnsureLegacyMigratedAsync(scope).ConfigureAwait(false);
+        return await Gate(scope, requestId).FindAsync().ConfigureAwait(false) is { } g ? FromDto(scope, g) : null;
+    }
 
     public async Task<DeferredApprovalRecord?> TryClaimAsync(string scope, string requestId, bool approved, CancellationToken ct)
-        => await Gate(scope, requestId).TryClaimAsync(approved).ConfigureAwait(false) is { } g ? FromDto(scope, g) : null;
+    {
+        await EnsureLegacyMigratedAsync(scope).ConfigureAwait(false);
+        return await Gate(scope, requestId).TryClaimAsync(approved).ConfigureAwait(false) is { } g ? FromDto(scope, g) : null;
+    }
 
     public Task ReleaseClaimAsync(string scope, string requestId, CancellationToken ct)
         => Gate(scope, requestId).ReleaseClaimAsync();

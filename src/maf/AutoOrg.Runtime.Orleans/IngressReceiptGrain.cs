@@ -430,7 +430,8 @@ public sealed class IngressScopeGrain(
         var scope = this.GetPrimaryKeyString();
         foreach (var (laneKey, info) in _lanes)
         {
-            if (info.Depth <= 0 && !info.Blocked) continue;
+            // Every entry in _lanes is either non-empty/blocked or an unreported persisted placeholder from OnActivateAsync
+            // (empty lanes are removed by ReportLaneAsync), so probe all entries whose last report is stale.
             if (now - info.ReportedAtUtc < maxAge) continue;
             if (respectThrottle && _lastReconciledUtc.TryGetValue(laneKey, out var last) && now - last < ReconcileThrottle)
                 continue;

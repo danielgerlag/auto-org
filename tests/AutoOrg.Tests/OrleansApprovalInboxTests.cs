@@ -319,4 +319,81 @@ public sealed class OrleansApprovalInboxTests
         Assert.True(body.GetProperty("retryable").GetBoolean());
         Assert.False(string.IsNullOrWhiteSpace(body.GetProperty("error").GetString()));
     }
+
+    [Fact]
+    public async Task DeliverReminder_OnUndecidedGateAfterFailedClaim_StopsReminderWithoutPruningShard()
+    {
+        await using var silo = await StartSiloAsync();
+        var store = new OrleansDeferredApprovalStore(silo.Grains);
+        var gate = Gate("LoadTestOrg", "apr_failed_claim_reminder_1");
+        await store.UpsertAsync(gate, CancellationToken.None);
+
+        // Fail TryClaimAsync's WriteStateAsync after it registers DeliverReminder.
+        silo.Storage.FaultOnWrite = (stateName, _, _) =>
+            stateName == "approvalGate" ? new InconsistentStateException("claim write failed") : null;
+        await Assert.ThrowsAsync<InconsistentStateException>(() => store.TryClaimAsync("LoadTestOrg", gate.RequestId, approved: true, CancellationToken.None));
+        silo.Storage.FaultOnWrite = null;
+
+        var gateGrain = silo.Grains.GetGrain<IOrgApprovalGateGrain>(OrgApprovalShards.GateKey("LoadTestOrg", gate.RequestId));
+        Assert.NotNull(await silo.Reminders.ReadRow(gateGrain.GetGrainId(), OrgApprovalGateGrain.DeliverReminder));
+
+        // Reminder tick must stop the unused reminder WITHOUT removing the undecided gate from its shard.
+        var tick = new TickStatus(DateTime.UtcNow, TimeSpan.FromMinutes(1), DateTime.UtcNow);
+        await gateGrain.AsReference<IRemindable>().ReceiveReminder(OrgApprovalGateGrain.DeliverReminder, tick);
+
+        Assert.Null(await silo.Reminders.ReadRow(gateGrain.GetGrainId(), OrgApprovalGateGrain.DeliverReminder));
+        Assert.Single(await store.ListAsync("LoadTestOrg", CancellationToken.None), g => g.RequestId == gate.RequestId);
+    }
+
+    [Fact]
+    public async Task ReleaseClaim_WhenReindexFails_RetriesViaReminderUntilGateIsDiscoverableAgain()
+    {
+        await using var silo = await StartSiloAsync();
+        var store = new OrleansDeferredApprovalStore(silo.Grains);
+        var gate = Gate("LoadTestOrg", "apr_reindex_retry_1");
+        await store.UpsertAsync(gate, CancellationToken.None);
+
+        // Claim removes the gate from the shard.
+        Assert.NotNull(await store.TryClaimAsync("LoadTestOrg", gate.RequestId, approved: true, CancellationToken.None));
+        Assert.Empty(await store.ListAsync("LoadTestOrg", CancellationToken.None));
+
+        // Fail Shard.AddAsync during ReleaseClaimAsync.
+        silo.Storage.FaultOnWrite = (stateName, _, _) =>
+            stateName == "approvalShard" ? new InconsistentStateException("shard write failed") : null;
+        await store.ReleaseClaimAsync("LoadTestOrg", gate.RequestId, CancellationToken.None);
+        silo.Storage.FaultOnWrite = null;
+
+        var gateGrain = silo.Grains.GetGrain<IOrgApprovalGateGrain>(OrgApprovalShards.GateKey("LoadTestOrg", gate.RequestId));
+        Assert.NotNull(await silo.Reminders.ReadRow(gateGrain.GetGrainId(), OrgApprovalGateGrain.DeliverReminder));
+
+        // Next reminder tick completes reindexing and stops the reminder.
+        var tick = new TickStatus(DateTime.UtcNow, TimeSpan.FromMinutes(1), DateTime.UtcNow);
+        await gateGrain.AsReference<IRemindable>().ReceiveReminder(OrgApprovalGateGrain.DeliverReminder, tick);
+
+        Assert.Null(await silo.Reminders.ReadRow(gateGrain.GetGrainId(), OrgApprovalGateGrain.DeliverReminder));
+        Assert.Single(await store.ListAsync("LoadTestOrg", CancellationToken.None), g => g.RequestId == gate.RequestId);
+    }
+
+    [Fact]
+    public async Task LegacyApprovalInboxState_IsMigratedToPartitionedGatesOnFirstRead()
+    {
+        await using var silo = await StartSiloAsync();
+        var legacyGate = Gate("LegacyOrg", "apr_legacy_upgrade_1");
+
+        // Seed legacy per-org approvalInbox grain state directly in storage.
+        var legacyGrainId = silo.Grains.GetGrain<IOrgApprovalInboxGrain>("LegacyOrg").GetGrainId();
+        var legacyState = new GrainState<ApprovalInboxRecord>(new ApprovalInboxRecord
+        {
+            Gates = new Dictionary<string, PendingApprovalGateDto>(StringComparer.Ordinal)
+            {
+                [legacyGate.RequestId] = OrleansDeferredApprovalStore.ToDto(legacyGate)
+            }
+        });
+        await silo.Storage.WriteStateAsync("approvalInbox", legacyGrainId, legacyState);
+
+        var store = new OrleansDeferredApprovalStore(silo.Grains);
+        var listed = await store.ListAsync("LegacyOrg", CancellationToken.None);
+        Assert.Single(listed, g => g.RequestId == legacyGate.RequestId);
+        Assert.NotNull(await store.FindAsync("LegacyOrg", legacyGate.RequestId, CancellationToken.None));
+    }
 }
