@@ -144,7 +144,26 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
     public bool ForwardStatelessActors { get; set; }
     /// <summary>Optional hook invoked after an actor turn executes locally (actorName, key, msgType, outcome).</summary>
     public Action<string, string, string, string, string>? OnActorTurnExecuted { get; set; }
+    /// <summary>
+    /// Optional delivery scheduler hook for deterministic replay. When set, non-External envelopes produced by
+    /// actor outboxes, unstashed replays, approval grants, and agent emits are handed to this callback along with
+    /// a dispatch thunk instead of being dispatched inline.
+    /// </summary>
+    public Action<OrgEnvelope, Func<CancellationToken, Task>>? OnEnvelopeScheduled { get; set; }
+    /// <summary>Optional correlation-wide cap on agent emit steps (matching the checker's <c>MaxAgentSteps</c> bound).</summary>
+    public int? MaxAgentStepsPerCorrelation { get; set; }
+    /// <summary>Optional pre-step token estimate checked before authorizing an agent step (matching <c>AgentStepTokens</c>).</summary>
+    public int ProjectedAgentStepTokens { get; set; }
+    /// <summary>Optional pre-step USD cost estimate checked before authorizing an agent step (matching <c>AgentStepCostUsd</c>).</summary>
+    public double ProjectedAgentStepCostUsd { get; set; }
+    private readonly ConcurrentDictionary<string, int> _correlationAgentSteps = new(StringComparer.Ordinal);
     public event Action<RealtimeOrgSignal>? OnSignal;
+
+    /// <summary>Records a human rejection escalation for a parked approval gate.</summary>
+    public void RecordApprovalRejection(string roleName, string actorKey, string reason)
+    {
+        lock (_escalations) _escalations.Add($"{roleName}:{actorKey}:Rejected({reason})");
+    }
     public event Action<ExternalOutputEvent>? OnExternalOutput;
     public event Func<ExternalOutputEvent, CancellationToken, Task>? DeliverExternalOutput;
 
@@ -517,10 +536,44 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
 
     private void EnqueueForCorrelation(OrgEnvelope env, CancellationToken ct)
     {
-        if (_batchAgentEmits.Value is { } batchEmits)
+        if (env.Target != "External" && OnEnvelopeScheduled is { } schedule)
+            schedule(env, c => DispatchScheduledEnvelopeAsync(env, c));
+        else if (_batchAgentEmits.Value is { } batchEmits)
             batchEmits.Enqueue(env);
         else
             _activeLocalQueue.Value!.Enqueue(() => DispatchEnvelopeAsync(env, ct));
+    }
+
+    private Task ScheduleOrDispatchEnvelopeAsync(
+        OrgEnvelope env,
+        CancellationToken ct,
+        List<(ActorDecl Actor, string Key, ActorDeliveryBatch Batch)>? descendants = null)
+    {
+        if (env.Target != "External" && OnEnvelopeScheduled is { } schedule)
+        {
+            schedule(env, c => DispatchScheduledEnvelopeAsync(env, c));
+            return Task.CompletedTask;
+        }
+        return DispatchEnvelopeAsync(env, ct, descendants);
+    }
+
+    private async Task DispatchScheduledEnvelopeAsync(OrgEnvelope env, CancellationToken ct)
+    {
+        var prev = _activeLocalQueue.Value;
+        var prevBatchEmits = _batchAgentEmits.Value;
+        var local = new Queue<Func<Task>>();
+        local.Enqueue(() => DispatchEnvelopeAsync(env, ct));
+        _activeLocalQueue.Value = local;
+        _batchAgentEmits.Value = null;
+        try
+        {
+            while (local.TryDequeue(out var next)) await next().ConfigureAwait(false);
+        }
+        finally
+        {
+            _activeLocalQueue.Value = prev;
+            _batchAgentEmits.Value = prevBatchEmits;
+        }
     }
 
     public async Task SubmitExternalAsync(
@@ -1137,7 +1190,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
             {
                 await FlushOutboxAsync(batch.CorrelationId, actor, key, batch, ct, descendants).ConfigureAwait(false);
                 foreach (var envelope in batch.ReplayEnvelopes)
-                    await DispatchEnvelopeAsync(envelope, ct, descendants).ConfigureAwait(false);
+                    await ScheduleOrDispatchEnvelopeAsync(envelope, ct, descendants).ConfigureAwait(false);
             }
             else
             {
@@ -1156,10 +1209,10 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
                     _batchAgentEmits.Value = agentEmits;
                     await FlushOutboxAsync(batch.CorrelationId, actor, key, batch, leaseCt, descendants).ConfigureAwait(false);
                     foreach (var envelope in batch.ReplayEnvelopes)
-                        await DispatchEnvelopeAsync(envelope, leaseCt, descendants).ConfigureAwait(false);
+                        await ScheduleOrDispatchEnvelopeAsync(envelope, leaseCt, descendants).ConfigureAwait(false);
                     // Agent emits live only in memory, so hand each to its receiver before the ack makes the batch unrecoverable.
                     while (agentEmits.TryDequeue(out var emitted))
-                        await DispatchEnvelopeAsync(emitted, leaseCt, descendants).ConfigureAwait(false);
+                        await ScheduleOrDispatchEnvelopeAsync(emitted, leaseCt, descendants).ConfigureAwait(false);
                     await ActorStore.AcknowledgeAsync(actor.Name, key, batch.BatchId, leaseCt).ConfigureAwait(false);
                     lease.MarkAcknowledged();
                 }
@@ -1386,7 +1439,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
 
                 case EmitMessageOutbox em:
                     EmitPacket(corrId, actor.Name, em.Target, em.MsgType, "message");
-                    await DispatchEnvelopeAsync(delivery.Envelope!, ct, descendants).ConfigureAwait(false);
+                    await ScheduleOrDispatchEnvelopeAsync(delivery.Envelope!, ct, descendants).ConfigureAwait(false);
                     break;
 
                 case RequestApprovalOutbox ra:
@@ -1423,7 +1476,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
                         if (decision.Approved)
                         {
                             EmitPacket(corrId, ra.RoleName, actor.Name, "ApprovalGranted", "governance");
-                            await DispatchEnvelopeAsync(delivery.Envelope!, ct, descendants).ConfigureAwait(false);
+                            await ScheduleOrDispatchEnvelopeAsync(delivery.Envelope!, ct, descendants).ConfigureAwait(false);
                         }
                         else
                         {
@@ -1476,7 +1529,22 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
             throw new OrgSecurityViolationException(
                 $"OrgFabric Routing ACL Deny: Agent '{agent.Name}' does not accept message '{msgType}'.");
 
-        var agentBudget = Budgets.TryAuthorizeStep(corrId);
+        if (MaxAgentStepsPerCorrelation is int maxSteps
+            && _correlationAgentSteps.GetValueOrDefault(corrId) >= maxSteps)
+        {
+            EmitNodeStatus(corrId, agent.Name, "blocked", "max-agent-steps");
+            if (!string.IsNullOrWhiteSpace(agent.EscalatesToRole))
+            {
+                lock (_escalations) _escalations.Add($"{agent.EscalatesToRole}:{corrId}:MaxAgentSteps");
+                EmitPacket(corrId, agent.Name, agent.EscalatesToRole, "MAX_TURNS_ESCALATE", "governance");
+                EmitNodeStatus(corrId, agent.EscalatesToRole, "waiting_human", $"Escalated from {agent.Name}");
+                RecordFlight(corrId, $"Harness:{agent.Name}", "MAX_TURNS_ESCALATE",
+                    $"Deterministic harness escalation (MaxAgentSteps={maxSteps}) -> {agent.EscalatesToRole}");
+            }
+            return;
+        }
+
+        var agentBudget = Budgets.TryAuthorizeStep(corrId, ProjectedAgentStepTokens, ProjectedAgentStepCostUsd);
         if (!agentBudget.Allowed)
         {
             EmitNodeStatus(corrId, agent.Name, "blocked", "budget-exceeded");
@@ -1821,7 +1889,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
                 sw.ElapsedMilliseconds, inTokens, outTokens);
         }
 
-        if (!emittedValidMessage)
+        if (!emittedValidMessage || harnessCeilReason is not null)
         {
             var reasonTag = modelError is not null
                 ? $"ModelError:{modelError.GetType().Name}"
@@ -1961,6 +2029,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
                         }
                         // A redelivered activation re-emits the same ids, so receiving actors dedup the replay.
                         var ordinal = Interlocked.Increment(ref emitOrdinal);
+                        _correlationAgentSteps.AddOrUpdate(corrId, 1, (_, c) => c + 1);
                         EnqueueForCorrelation(new OrgEnvelope(
                             EnvelopeId: AgentEmitEnvelopeId(agent.Name, inboundEnvelopeId, ordinal),
                             CorrelationId: corrId,
