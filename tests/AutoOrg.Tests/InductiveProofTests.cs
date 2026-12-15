@@ -76,6 +76,15 @@ public sealed class InductiveProofTests
     }
 
     [ExternalZ3Fact]
+    public void SyntheticEscalationInvariant_IsReportedAsUnsupported()
+    {
+        var src = PayDesk(50).Replace("g.paid && g.amount > 50", "g.escalated && g.amount > 50");
+        var ob = Single(Prove(src), "Gate.ApprovalAbove50");
+        Assert.Equal(InductionStatus.Unsupported, ob.Status);
+        Assert.Contains("bounded model checking", ob.Detail);
+    }
+
+    [ExternalZ3Fact]
     public void RealBug_IsFoundWithoutAnyBounds_AsAReachableTrace()
     {
         // Auto-pays up to $100 while the invariant requires approval above $50; the verify block has no `bounds`.
