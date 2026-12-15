@@ -103,11 +103,13 @@ public static class AwsDeployRunner
 
         var template = await LoadTemplateAsync(options.Template, options.Target, ct).ConfigureAwait(false);
         string? bucket = options.Bucket;
+        string? orgKey = null;
         string? orgUrl = null;
         if (orgBytes is not null)
         {
             bucket ??= AwsDeploy.DefaultBucket(await cloud.GetAccountIdAsync(ct).ConfigureAwait(false), region);
-            orgUrl = $"s3://{bucket}/{AwsDeploy.OrgObjectKey(options.StackName, orgBytes)}";
+            orgKey = AwsDeploy.OrgObjectKey(options.StackName, orgBytes);
+            orgUrl = $"s3://{bucket}/{orgKey}";
         }
 
         var templateUrl = template.Url;
@@ -134,7 +136,7 @@ public static class AwsDeployRunner
             await cloud.EnsureBucketAsync(bucket!, ct).ConfigureAwait(false);
             await cloud.UploadAsync(
                 bucket!,
-                AwsDeploy.OrgObjectKey(options.StackName, orgBytes),
+                orgKey!,
                 orgBytes,
                 "application/json",
                 ct).ConfigureAwait(false);

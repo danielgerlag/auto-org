@@ -380,6 +380,102 @@ public class AwsDeployCommandTests
     }
 
     [Fact]
+    public void OrgObjectKey_IgnoresCertificateIssuedAt_AndChangesWhenIrChanges()
+    {
+        var bundleA = System.Text.Encoding.UTF8.GetBytes("""
+            {
+              "bundleVersion": "1.0",
+              "contractSha256": "aaaa",
+              "lawSha256": "bbbb",
+              "attestation": {
+                "certificate": {
+                  "issuedAt": "2026-12-15T18:40:32.129Z"
+                }
+              },
+              "ir": { "name": "DemoOrg", "version": "1.0" }
+            }
+            """);
+        var bundleB = System.Text.Encoding.UTF8.GetBytes("""
+            {
+              "bundleVersion": "1.0",
+              "contractSha256": "aaaa",
+              "lawSha256": "bbbb",
+              "attestation": {
+                "certificate": {
+                  "issuedAt": "2026-12-15T18:40:34.453Z"
+                }
+              },
+              "ir": { "version": "1.0", "name": "DemoOrg" }
+            }
+            """);
+        var bundleChanged = System.Text.Encoding.UTF8.GetBytes("""
+            {
+              "bundleVersion": "1.0",
+              "contractSha256": "aaaa",
+              "lawSha256": "cccc",
+              "attestation": {
+                "certificate": {
+                  "issuedAt": "2026-12-15T18:40:34.453Z"
+                }
+              },
+              "ir": { "name": "DemoOrg", "version": "1.1" }
+            }
+            """);
+
+        Assert.Equal(AwsDeploy.OrgObjectKey("auto-org", bundleA), AwsDeploy.OrgObjectKey("auto-org", bundleB));
+        Assert.NotEqual(AwsDeploy.OrgObjectKey("auto-org", bundleA), AwsDeploy.OrgObjectKey("auto-org", bundleChanged));
+    }
+
+    [Fact]
+    public async Task Execute_RedeployingUnchangedAorgSpec_KeepsOrgSourceUrlAndS3KeyStable()
+    {
+        var templatePath = Path.Combine(Path.GetTempPath(), $"aorg-tiny-{Guid.NewGuid():N}.yaml");
+        await File.WriteAllTextAsync(templatePath, TinyTemplate);
+        try
+        {
+            var specPath = RepoFile("examples/learning-curve/01-hello-actor.aorg");
+            var cloud1 = new FakeCloud();
+            var code1 = await AwsDeployRunner.ExecuteAsync(
+                SampleOptions() with { Template = templatePath, OrgPath = specPath, AllowedCidr = "203.0.113.4/32" },
+                "us-west-2",
+                cloud1,
+                new StringWriter(),
+                new StringWriter(),
+                CancellationToken.None);
+            Assert.Equal(0, code1);
+
+            await Task.Delay(25);
+
+            var cloud2 = new FakeCloud();
+            var code2 = await AwsDeployRunner.ExecuteAsync(
+                SampleOptions() with { Template = templatePath, OrgPath = specPath, AllowedCidr = "198.51.100.8/32" },
+                "us-west-2",
+                cloud2,
+                new StringWriter(),
+                new StringWriter(),
+                CancellationToken.None);
+            Assert.Equal(0, code2);
+
+            var upload1 = Assert.Single(cloud1.Uploads);
+            var upload2 = Assert.Single(cloud2.Uploads);
+            Assert.NotEqual(upload1.Body, upload2.Body); // issuedAt differs between builds
+            Assert.Equal(upload1.Key, upload2.Key);
+
+            var orgUrl1 = cloud1.LastRequest!.Parameters.Single(p => p.Key == "OrgSourceUrl").Value;
+            var orgUrl2 = cloud2.LastRequest!.Parameters.Single(p => p.Key == "OrgSourceUrl").Value;
+            Assert.Equal(orgUrl1, orgUrl2);
+
+            var certIrSha = System.Text.Json.JsonDocument.Parse(upload1.Body).RootElement
+                .GetProperty("attestation").GetProperty("certificate").GetProperty("irSha256").GetString();
+            Assert.Equal($"auto-org/org-{certIrSha}.orgir.json", upload1.Key);
+        }
+        finally
+        {
+            File.Delete(templatePath);
+        }
+    }
+
+    [Fact]
     public async Task Execute_Destroy_DeletesTheStackAndSecrets()
     {
         var cloud = new FakeCloud();
@@ -481,6 +577,7 @@ public class AwsDeployCommandTests
     private sealed class FakeCloud : IAwsCloud
     {
         public List<(string Bucket, string Key, byte[] Body)> Uploads { get; } = [];
+        public AwsStackRequest? LastRequest { get; private set; }
         public int ApplyCalls { get; private set; }
         public bool Executed { get; private set; }
         public bool Deleted { get; private set; }
@@ -499,6 +596,7 @@ public class AwsDeployCommandTests
 
         public Task<AwsPreview> ApplyAsync(AwsStackRequest request, bool execute, TextWriter progress, CancellationToken ct)
         {
+            LastRequest = request;
             ApplyCalls++;
             Executed = execute;
             progress.WriteLine("change set ready");
