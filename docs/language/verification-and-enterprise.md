@@ -42,16 +42,18 @@ verify EnterpriseSafety {
 #### Recurring progress and ordering
 
 ```aorg
-temporal EveryOrderSettles:
-  forall o in OrderActor:
-    whenever o.initialized eventually o.settled || o.escalated
+verify OrderProgress {
+  temporal EveryOrderSettles:
+    forall o in OrderActor:
+      whenever o.initialized eventually o.settled || o.escalated
 
-temporal BoundedDispatch:
-  forall o in OrderActor:
-    whenever o.paid eventually o.dispatched within 20 steps
+  temporal BoundedDispatch:
+    forall o in OrderActor:
+      whenever o.paid eventually o.dispatched within 20 steps
 
-temporal ApprovalBeforePayment:
-  PaymentIssued must_be_preceded_by ApprovalGranted matching order_id, amount
+  temporal ApprovalBeforePayment:
+    PaymentIssued must_be_preceded_by ApprovalGranted matching order_id, amount
+}
 ```
 
 `whenever` checks the initial state and every subsequent state, not only a change from false to true. A trigger stays pending even if `P` becomes false. Another trigger cannot extend its deadline. A single `Q` satisfies all outstanding triggers for that key; if `Q` later becomes false while `P` is true, the obligation opens again. `within N steps` counts **all** model transitions, including other keys and world inputs, not wall-clock time or actor turns alone. The deadline is inclusive; `0` requires `Q` immediately. Stopping with an outstanding trigger fails even with time left.
