@@ -72,13 +72,15 @@ internal sealed class EffectContracts
             var reserved = false;
             foreach (var rule in _rules[target])
             {
-                ContractViolation Fail(string reason) => new("EFFECT_VIOLATION",
+                // Only a refuted property is a counterexample. Malformed intents and evaluation
+                // errors still abort the turn but cannot earn a mutation kill.
+                ContractViolation Fail(string reason, bool invalid = false) => new("EFFECT_VIOLATION",
                     $"{rule.Name}: {actor.Name}[{key}] {operation}({string.Join(", ", args.Select(a => $"{a.Key}={a.Value}"))}): {reason}; turn rolled back.")
-                    { EffectName = rule.Name };
+                    { EffectName = invalid ? null : rule.Name };
 
-                if (actor.Name != rule.ActorName) return Fail($"expected writer {rule.ActorName}");
+                if (actor.Name != rule.ActorName) return Fail($"expected writer {rule.ActorName}", invalid: true);
                 if (args.Count != op.Params.Count || op.Params.Any(p => !ValidArgument(p.TypeName, args.GetValueOrDefault(p.Name))))
-                    return Fail("arguments do not match the operation signature");
+                    return Fail("arguments do not match the operation signature", invalid: true);
                 bool triggered = true;
                 if (rule.KeyArgument is { } by)
                 {
@@ -101,12 +103,16 @@ internal sealed class EffectContracts
                             triggered = ExprEvaluator.ToBool(ExprEvaluator.Evaluate(implication.Left, env));
                             predicate = implication.Right;
                         }
-                        if (triggered && ExprEvaluator.Evaluate(predicate, env) is not true)
-                            return Fail("effect predicate did not hold");
+                        if (triggered)
+                        {
+                            if (ExprEvaluator.Evaluate(predicate, env) is not bool holds)
+                                return Fail("effect predicate did not return Bool", invalid: true);
+                            if (!holds) return Fail("effect predicate did not hold");
+                        }
                     }
                     catch (Exception ex) when (ex is InvalidOperationException or OverflowException)
                     {
-                        return Fail(ex.Message);
+                        return Fail(ex.Message, invalid: true);
                     }
                 }
                 observations?.Add((rule, triggered));

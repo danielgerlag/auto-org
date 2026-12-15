@@ -98,6 +98,33 @@ public sealed class EffectContractTests
         Assert.Contains("EffectViolation", kill.Detail);
     }
 
+    [Fact]
+    public void EffectEvaluationErrorsCannotEarnMutationKills()
+    {
+        var spec = AorgParser.Parse(Source.Replace("total: Int = 0", "total: Int = 2147483647")
+            .Replace("amount == state.total", "state.total + 1 > 0")
+            .Replace("bounds {", "bounds { AutoDomains: {false}"));
+        var report = MutationTester.Run(spec, new MutationOptions(Operators: new HashSet<string> { SpecMutator.DropAssign }));
+        Assert.True(report.BaselinePassed, report.BaselineFailure);
+        Assert.Equal("inconclusive", Assert.Single(report.Outcomes).Status);
+        Assert.Null(report.Score);
+    }
+
+    [Fact]
+    public void IndexedEffectEvidenceDoesNotProveOtherPropertiesOnEarlyExit()
+    {
+        var spec = AorgParser.Parse(Source.Replace("Pay.send(id, m.amount)", "Pay.send(\"B\", m.amount)"));
+        var verify = spec.Verifications.Single();
+        var failed = OrgModelChecker.Verify(spec, verify);
+        Assert.Equal(1, failed.ViolatedPropertyIndex);
+        Assert.Equal("Once", OrgModelChecker.ExplainViolation(spec, verify, failed)!.Property);
+        Assert.Collection(ProofCertifier.BoundedResults(verify, failed),
+            p => Assert.Equal(("Matches", "skipped"), (p.Name, p.Result)),
+            p => Assert.Equal(("Once", "violated"), (p.Name, p.Result)));
+        var truncated = OrgModelChecker.Verify(spec, verify, maxStates: 1);
+        Assert.All(ProofCertifier.BoundedResults(verify, truncated), p => Assert.Equal("skipped", p.Result));
+    }
+
     [Theory]
     [InlineData("ticket_id, d.refund_usd)", "ticket_id, 250)", "RefundRequiresApproval")]
     [InlineData("ticket_id, d.refund_usd)", "ticket_id, 41)", "RefundMatchesRecord")]

@@ -695,10 +695,10 @@ public static partial class OrgModelChecker
         return Math.Round(maxCall * Math.Max(0, agent.MaxTurns - 1), 6);
     }
 
-    private static string? CheckAssertions(WorldState state, IReadOnlyList<NamedAssertion> assertions)
+    private static int? FirstViolatedIndex(WorldState state, IReadOnlyList<NamedAssertion> assertions)
     {
-        foreach (var a in assertions)
-            if (FindAssertionViolation(state, a) is not null) return a.Name;
+        for (int index = 0; index < assertions.Count; index++)
+            if (FindAssertionViolation(state, assertions[index]) is not null) return index;
         return null;
     }
 
