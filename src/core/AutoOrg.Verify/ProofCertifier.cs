@@ -117,7 +117,7 @@ public static class ProofCertifier
                     var tlc = TlcRunner.VerifyOrgSpec(spec, v, emitDir);
                     if (!tlc.Passed)
                     {
-                        failures.Add($"[TLC FAIL] {v.Name}: {tlc.ViolatedProperty}");
+                        failures.Add(tlc.BackendError is { } err ? $"[TLC ERROR] {v.Name}: {err}" : $"[TLC FAIL] {v.Name}: {tlc.ViolatedProperty}");
                         return new(null, failures);
                     }
                     tlcRan = true;

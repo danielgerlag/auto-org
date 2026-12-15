@@ -14,8 +14,15 @@ public sealed record TlcRunResult(
     string? ViolatedProperty,
     string RawOutput)
 {
-    /// <summary>TLC error trace mapped back to `.aorg` steps (null when TLC passed or printed no trace).</summary>
+    /// <summary>TLC error trace mapped back to `.aorg` steps (null when TLC passed, printed no trace, or hit a backend error).</summary>
     public TlcCounterexample? Counterexample { get; init; }
+
+    /// <summary>
+    /// Why TLC could not check the module, when it did not finish with a property violation: the spec could not be
+    /// translated to TLA+, or TLC reported a parse, semantic or evaluation error (e.g. integer overflow, a failed
+    /// `Assert`). Such a run proves nothing either way; <see cref="ViolatedProperty"/> and <see cref="Counterexample"/> are null.
+    /// </summary>
+    public string? BackendError { get; init; }
 }
 
 /// <summary>
@@ -29,8 +36,11 @@ public static partial class TlcRunner
     [GeneratedRegex(@"(\d+)\s+states generated,\s+(\d+)\s+distinct states found")]
     private static partial Regex StatesRegex();
 
-    [GeneratedRegex(@"Error:\s+(Invariant|Temporal properties|Action property|Deadlock)[^\r\n]*")]
+    [GeneratedRegex(@"Error:\s+(Invariant \S+ is violated|Temporal properties were violated|Action property \S+ is violated|Deadlock reached)[^\r\n]*")]
     private static partial Regex ErrorRegex();
+
+    // TLC's exit codes for a property violation (EC.ExitStatus): deadlock, safety, liveness.
+    private static readonly HashSet<int> ViolationExitCodes = [11, 12, 13];
 
     public static string? FindJavaBinary()
     {
@@ -144,15 +154,20 @@ public static partial class TlcRunner
             }
 
             string? violated = null;
+            string? backendError = null;
             if (!passed)
             {
                 var em = ErrorRegex().Match(combined);
-                violated = em.Success ? em.Value.Trim() : $"TLC exited with code {proc.ExitCode}";
+                if (em.Success && ViolationExitCodes.Contains(proc.ExitCode))
+                    violated = em.Value.Trim();
+                else
+                    backendError = DescribeBackendError(combined, proc.ExitCode);
             }
 
             return new TlcRunResult(verifyName, passed, generated, distinct, sw.ElapsedMilliseconds, violated, combined)
             {
-                Counterexample = passed ? null : TlcTraceParser.TryParse(combined)
+                Counterexample = violated is null ? null : TlcTraceParser.TryParse(combined),
+                BackendError = backendError
             };
         }
         finally
@@ -173,10 +188,16 @@ public static partial class TlcRunner
             var modName = $"{spec.Name}_{verify.Name}";
             var tlaPath = Path.Combine(dir, $"{modName}.tla");
             var cfgPath = Path.Combine(dir, $"{modName}.cfg");
-            File.WriteAllText(tlaPath, TlaEmitter.EmitTlaModule(spec, verify));
+            string module;
+            try { module = TlaEmitter.EmitTlaModule(spec, verify); }
+            catch (TlaEmitException ex)
+            {
+                return new TlcRunResult(verify.Name, false, 0, 0, 0, null, "") { BackendError = $"The spec cannot be translated to TLA+ exactly: {ex.Message}" };
+            }
+            File.WriteAllText(tlaPath, module);
             File.WriteAllText(cfgPath, TlaEmitter.EmitTlcConfig(spec, verify));
             var result = VerifyFile(tlaPath, cfgPath, verify.Name, timeoutSeconds, workers);
-            return result.Passed ? result : result with { Counterexample = TlcTraceParser.TryParse(result.RawOutput, spec, verify) };
+            return result.ViolatedProperty is null ? result : result with { Counterexample = TlcTraceParser.TryParse(result.RawOutput, spec, verify) };
         }
         finally
         {
@@ -185,6 +206,28 @@ public static partial class TlcRunner
                 try { Directory.Delete(dir, recursive: true); } catch { }
             }
         }
+    }
+
+    /// <summary>TLC's own explanation of a run that ended without a property verdict (its `Error:` lines and parse/semantic errors).</summary>
+    private static string DescribeBackendError(string output, int exitCode)
+    {
+        var lines = output.Replace("\r\n", "\n").Split('\n').Select(l => l.TrimEnd()).Where(l => !l.StartsWith("@!@!@", StringComparison.Ordinal)).ToList();
+        var relevant = new List<string>();
+        for (int i = 0; i < lines.Count && relevant.Count < 12; i++)
+        {
+            var l = lines[i];
+            if (l.StartsWith("Error:", StringComparison.Ordinal) || l.Contains("***Parse Error***", StringComparison.Ordinal)
+                || l.StartsWith("Semantic error", StringComparison.Ordinal) || l.Contains("Assertion failed", StringComparison.Ordinal)
+                || l.StartsWith("The first argument of Assert", StringComparison.Ordinal))
+            {
+                relevant.Add(l);
+                // TLC prints the offending value or message on the lines that follow.
+                for (int j = i + 1; j < lines.Count && relevant.Count < 12 && lines[j].Length > 0 && !lines[j].StartsWith("Error:", StringComparison.Ordinal); j++)
+                    relevant.Add(lines[j]);
+            }
+        }
+        var detail = relevant.Count > 0 ? string.Join("\n", relevant) : "no error message";
+        return $"TLC stopped with exit code {exitCode} without checking the properties (not a property violation):\n{detail}";
     }
 
     private static string? TryRunCapture(string file, string[] args)
