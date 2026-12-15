@@ -61,10 +61,11 @@ public sealed record FuzzCaseResult(
     string? Replay = null,
     int BfsStates = 0,
     string? Walk = null,
-    OracleResult? Oracle = null)
+    OracleResult? Oracle = null,
+    EngineVerdict? TlcTyped = null)
 {
     public override string ToString() =>
-        $"seed {Seed,5} {Outcome,-9} bfs={Bfs?.ToString() ?? "-"} unreduced={BfsUnreduced?.ToString() ?? "-"} tlc={Tlc?.ToString() ?? "-"} replay={Replay ?? "-"} walk={Walk ?? "-"} oracle={Oracle?.ToString() ?? "-"} states={BfsStates} [{Features}] {Detail}";
+        $"seed {Seed,5} {Outcome,-9} bfs={Bfs?.ToString() ?? "-"} unreduced={BfsUnreduced?.ToString() ?? "-"} tlc={Tlc?.ToString() ?? "-"} typed={TlcTyped?.ToString() ?? "-"} replay={Replay ?? "-"} walk={Walk ?? "-"} oracle={Oracle?.ToString() ?? "-"} states={BfsStates} [{Features}] {Detail}";
 }
 
 /// <summary>
@@ -86,8 +87,6 @@ public static class EngineDifferentialHarness
     /// </summary>
     private static readonly (string Pattern, string Reason)[] AcceptedReplayDifferences =
     [
-        ("raised an ACL deny that abandoned the rest of the cascade", "acl-deny-stops-cascade"),
-        ("OrgFabric Routing ACL Deny", "acl-deny-stops-cascade"),
         ("escalates after emitting", "agent-escalates-after-emit"),
         // The kernel's live guard rolls back a turn that would break another actor invariant (the checkers report the
         // state instead), which stops the rest of that cascade before the target property is reached.
@@ -127,17 +126,31 @@ public static class EngineDifferentialHarness
             problems.Add($"reductions change the verdict: {bfs} vs {unreduced}");
 
         EngineVerdict? tlc = null;
+        EngineVerdict? tlcTyped = null;
+        try
+        {
+            var typedTla = SymbolicBackends.EmitTypedTlaModule(spec, verify);
+            var untypedVars = SymbolicBackends.UntypedVariables(typedTla);
+            if (untypedVars.Count > 0)
+                problems.Add($"Snowcat-typed emitter left untyped variables: {string.Join(", ", untypedVars)}");
+        }
+        catch (TlaEmitException ex)
+        {
+            if ((fuzz.Features & SpecFuzzer.TypeProbe.TlaUnrepresentable) == 0 || !IsRepresentationRefusal(ex.Message))
+                problems.Add($"Snowcat-typed emitter failed: {ex.Message}");
+        }
+
         if (runTlc)
         {
+            var reference = unreduced ?? bfs;
+            bool depth = unreduced is not null;
             try
             {
-                tlc = Tlc(fuzz.Source, workDir);
-                var reference = unreduced ?? bfs;
-                bool depth = unreduced is not null;
+                tlc = Tlc(fuzz.Source, workDir, snowcatTyped: false);
                 if (tlc.Kind == "TlcError" && (fuzz.Features & SpecFuzzer.TypeProbe.TlaUnrepresentable) != 0 && IsRepresentationRefusal(tlc.Property))
                     notes.Add($"TLA+ cannot represent this spec's values exactly (BFS {reference}): {tlc.Property}");
                 else if (!SameVerdict(reference, tlc, depth)
-                    && ExplainOrderDifference(fuzz.Source, reference, tlc, src => Bfs(src, unreducedLeg: depth), src => Tlc(src, workDir), depth) is null)
+                    && ExplainOrderDifference(fuzz.Source, reference, tlc, src => Bfs(src, unreducedLeg: depth), src => Tlc(src, workDir, snowcatTyped: false), depth) is null)
                 {
                     problems.Add($"BFS{(depth ? " (unreduced)" : "")} vs TLC: {reference} vs {tlc}");
                 }
@@ -145,6 +158,22 @@ public static class EngineDifferentialHarness
             catch (TimeoutException)
             {
                 problems.Add("TLC timed out");
+            }
+
+            try
+            {
+                tlcTyped = Tlc(fuzz.Source, workDir, snowcatTyped: true);
+                if (tlcTyped.Kind == "TlcError" && (fuzz.Features & SpecFuzzer.TypeProbe.TlaUnrepresentable) != 0 && IsRepresentationRefusal(tlcTyped.Property))
+                    notes.Add($"Typed TLA+ cannot represent this spec's values exactly (BFS {reference}): {tlcTyped.Property}");
+                else if (!SameVerdict(reference, tlcTyped, depth)
+                    && ExplainOrderDifference(fuzz.Source, reference, tlcTyped, src => Bfs(src, unreducedLeg: depth), src => Tlc(src, workDir, snowcatTyped: true), depth) is null)
+                {
+                    problems.Add($"BFS{(depth ? " (unreduced)" : "")} vs TLC (Snowcat-typed): {reference} vs {tlcTyped}");
+                }
+            }
+            catch (TimeoutException)
+            {
+                problems.Add("TLC (Snowcat-typed) timed out");
             }
         }
 
@@ -176,11 +205,6 @@ public static class EngineDifferentialHarness
             else
             {
                 var accepted = AcceptedReplayDifferences.FirstOrDefault(d => result.Divergences.Any(x => x.Contains(d.Pattern, StringComparison.Ordinal)));
-                // "Inside each cascade the runtime picks its own delivery order": the runtime delivered messages of one
-                // cascade out of trace order. Only deliveries count: inputs are submitted in trace order.
-                var steps = result.Log.Where(e => e.TraceStep is not null && e.Kind is "actor" or "agent" or "approval").ToList();
-                if (accepted.Reason is null && steps.Zip(steps.Skip(1)).Any(p => p.Second.TraceStep < p.First.TraceStep))
-                    accepted.Reason = "runtime-delivery-order";
                 if (accepted.Reason is not null)
                 {
                     replay = $"{result.Verdict}({accepted.Reason})";
@@ -195,7 +219,7 @@ public static class EngineDifferentialHarness
         }
 
         return new(fuzz.Seed, problems.Count == 0 ? FuzzOutcome.Agree : FuzzOutcome.Disagree, fuzz.Features,
-            string.Join("\n", problems.Concat(notes)), bfs, unreduced, tlc, replay, bfsReport.ExploredStates, walk, oracle);
+            string.Join("\n", problems.Concat(notes)), bfs, unreduced, tlc, replay, bfsReport.ExploredStates, walk, oracle, tlcTyped);
     }
 
     /// <summary>TLC's refusal of values it can't hold exactly (sub-milli Floats, integers beyond its 32-bit range).</summary>
@@ -264,14 +288,14 @@ public static class EngineDifferentialHarness
         return EngineVerdict.FromBfs(OrgModelChecker.Verify(spec, spec.Verifications[0], unreducedLeg ? MaxUnreducedStates : MaxBfsStates));
     }
 
-    private static EngineVerdict Tlc(string source, string workDir)
+    private static EngineVerdict Tlc(string source, string workDir, bool snowcatTyped = false)
     {
         var spec = AorgParser.Parse(source);
         var verify = spec.Verifications[0];
-        var dir = Path.Combine(workDir, $"tlc-{Guid.NewGuid():N}");
+        var dir = Path.Combine(workDir, $"tlc-{(snowcatTyped ? "typed-" : "")}{Guid.NewGuid():N}");
         try
         {
-            var r = TlcRunner.VerifyOrgSpec(spec, verify, dir, timeoutSeconds: 90, workers: 1);
+            var r = TlcRunner.VerifyOrgSpec(spec, verify, dir, timeoutSeconds: 90, workers: 1, snowcatTyped: snowcatTyped);
             return EngineVerdict.FromTlc(r, verify.Temporals.FirstOrDefault()?.Name);
         }
         finally
