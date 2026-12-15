@@ -1514,7 +1514,8 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         IReadOnlyDictionary<string, JudgeDecl> judgesMap,
         CancellationToken ct)
     {
-        if (!judgesMap.TryGetValue(je.JudgeName, out var jdecl))
+        var jdecl = je.JudgeDecl ?? (judgesMap.TryGetValue(je.JudgeName, out var found) ? found : null);
+        if (jdecl is null)
             throw new OrgConfigurationException($"Unknown judge '{je.JudgeName}'.");
         using var activity = OrgTelemetry.Source.StartActivity("org.judge");
         activity?.SetTag("org.name", _spec.Name);
@@ -2641,10 +2642,12 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
     private static string EffectiveProvider(string? provider)
         => string.IsNullOrWhiteSpace(provider) ? "foundry" : provider;
 
-    private static OrgConfigurationException MissingDriver(string what) => new(
+    private static string MissingDriverMessage(string what) =>
         $"No model driver is registered for {what}. " +
         "Reference the provider package and call its Register() before starting the host " +
-        "(FoundryModelDriver.Register(), BedrockModelDriver.Register(), OpenRouterModelDriver.Register(), VertexModelDriver.Register(), or GitHubCopilotModelDriver.Register()).");
+        "(FoundryModelDriver.Register(), BedrockModelDriver.Register(), OpenRouterModelDriver.Register(), VertexModelDriver.Register(), or GitHubCopilotModelDriver.Register()).";
+
+    private static OrgConfigurationException MissingDriver(string what) => new(MissingDriverMessage(what));
 
     /// <summary>
     /// Fails at construction, not at the first turn, when a tier the bundle uses has no registered driver.
@@ -2655,13 +2658,13 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         {
             if (string.IsNullOrWhiteSpace(agent.ModelTier) || !config.ModelTiers.TryGetValue(agent.ModelTier, out var tier)) continue;
             if (TryFindDriver(EffectiveProvider(tier.Provider)) is null)
-                throw MissingDriver($"provider '{EffectiveProvider(tier.Provider)}' (model tier '{agent.ModelTier}', agent '{agent.Name}')");
+                throw new InvalidOperationException(MissingDriverMessage($"provider '{EffectiveProvider(tier.Provider)}' (model tier '{agent.ModelTier}', agent '{agent.Name}')"));
         }
         foreach (var judge in spec.Judges)
         {
             if (!config.DecisionTiers.TryGetValue(judge.DecisionTier, out var tier)) continue;
             if (!_drivers.Any(d => d.HandlesJudge(tier)))
-                throw MissingDriver($"judge provider '{EffectiveProvider(tier.Provider)}' (decision tier '{judge.DecisionTier}', judge '{judge.Name}')");
+                throw new InvalidOperationException(MissingDriverMessage($"judge provider '{EffectiveProvider(tier.Provider)}' (decision tier '{judge.DecisionTier}', judge '{judge.Name}')"));
         }
     }
 

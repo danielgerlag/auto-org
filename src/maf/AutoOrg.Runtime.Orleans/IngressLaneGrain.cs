@@ -642,7 +642,7 @@ public sealed class IngressLaneGrain(
                 OutputsComplete = exec.OutputsComplete, HandedOffAtUtc = now, CompletedAtUtc = now, ExpiresAtUtc = now + o.DedupRetention
             }, null);
         }
-        var ex = run.Exception?.GetBaseException() ?? new OperationCanceledException();
+        var ex = UnwrapAggregate(run.Exception) ?? new OperationCanceledException();
         if (ex is OrgConfigurationException or NotSupportedException)
         {
             logger?.LogError(ex, "Permanent configuration error on inbox lane {LaneKey} envelope {EnvelopeId} (target={Target}, msgType={MsgType})",
@@ -672,6 +672,13 @@ public sealed class IngressLaneGrain(
         // Full jitter: uniform in [0, min(max, min × 2^(attempt-1))].
         var cap = Math.Min(o.RetryBackoffMax.TotalSeconds, o.RetryBackoffMin.TotalSeconds * Math.Pow(2, Math.Max(0, head.Attempts - 1)));
         return (head with { Status = InboxStatus.Queued, NextAttemptAtUtc = Now + TimeSpan.FromSeconds(Random.Shared.NextDouble() * cap), LastError = error }, null);
+    }
+
+    private static Exception? UnwrapAggregate(AggregateException? agg)
+    {
+        if (agg is null) return null;
+        var flat = agg.Flatten();
+        return flat.InnerExceptions.Count > 0 ? flat.InnerExceptions[0] : flat;
     }
 
     private InboxEntry Dead(InboxEntry head, string error)
