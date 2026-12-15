@@ -105,6 +105,32 @@ public sealed class RankedResponseTests
     }
 
     [SmtSolverFact]
+    public void IrreversibleCallKeepsItsEffectProofButIsOutsideRankedInduction()
+    {
+        var source = Source
+            .Replace("actor Job", "tool Log { effect: external_irreversible op record(id: Id, count: Int) -> Str } actor Job")
+            .Replace("remaining = remaining - 1", "remaining = remaining - 1 call Log.record(id, remaining)")
+            .Replace("temporal Drains", "effect Recorded: always on Log.record(id, count) from Job: count == state.remaining temporal Drains");
+        var spec = AorgParser.Parse(source);
+        var result = ProofCertifier.Certify(spec, "induction");
+        Assert.True(result.Passed, string.Join("; ", result.Failures));
+        var cert = result.Certificate!;
+        Assert.Equal(2, Assert.Single(cert.Properties, p => p.Kind == "response").TriggerCount);
+        Assert.True(cert.Bounds.Single().EffectTriggers!["Recorded"] > 0);
+        Assert.Contains(cert.Properties, p => p is { Kind: "effect", Scope: "bounded", Result: "proved" });
+        Assert.Contains(cert.Properties, p => p is { Kind: "effect", Scope: "unbounded", Result: "proved", FuzzValidated: false });
+        var rank = Assert.Single(cert.Properties, p => p.Kind == "ranked_response");
+        Assert.Equal(("skipped", "Unsupported"), (rank.Result, rank.InductionStatus));
+        Assert.Contains("LetCallStmt", rank.Detail);
+        Assert.Equal(new ResponseRanking("remaining", "Tick"), rank.Ranking);
+        Assert.Empty(OrgBundle.Build(spec, source).CertificateBindingErrors(cert));
+
+        var broken = AorgParser.Parse(source.Replace("call Log.record(id, remaining)", "call Log.record(id, 0)"));
+        var failed = OrgModelChecker.Verify(broken, broken.Verifications.Single());
+        Assert.Equal(("EffectViolation", "Recorded"), (failed.FailureKind, failed.ViolatedProperty));
+    }
+
+    [SmtSolverFact]
     public void RankedChecksExportAndReplayAlongsideInvariants()
     {
         var spec = AorgParser.Parse(Source);
