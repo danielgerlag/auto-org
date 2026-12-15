@@ -14,6 +14,8 @@ from langgraph.types import interrupt
 
 from autoorg_core.kernel import ActorInstanceState, OrgEnvelope, PythonOrgStepKernel
 
+from .agent_runner import pin_agent_correlation_keys as _pin_agent_correlation_keys
+
 
 class CapabilityStoreProxy:
     """Enforces .aorg memory_group ACLs over LangGraph's native BaseStore."""
@@ -92,9 +94,11 @@ def materialize_langgraph_org(
     tool_fn: Callable[[str, str, dict[str, Any], str | None], Any],
     store: InMemoryStore | None = None,
     checkpointer: MemorySaver | None = None,
+    pin_agent_correlation_keys: bool = True,
 ):
     assert_embedded_graph_safe(bundle)
     kernel = PythonOrgStepKernel(bundle)
+    message_fields = {m["name"]: m["fields"] for m in bundle["ir"]["messages"]}
     backing_store = store or InMemoryStore()
     memory_proxy = CapabilityStoreProxy(backing_store, bundle)
 
@@ -121,6 +125,13 @@ def materialize_langgraph_org(
                 for out in emitted:
                     if (out["msg_type"], out["target"]) not in allowed_routes:
                         raise PermissionError(f"Agent '{target}' tried undeclared route {out}")
+                    if pin_agent_correlation_keys:
+                        pinned_payload = dict(out.get("payload") or {})
+                        rejection = _pin_agent_correlation_keys(
+                            message_fields[out["msg_type"]], raw_env.get("payload"), pinned_payload)
+                        if rejection is not None:
+                            raise PermissionError(f"Agent '{target}' emit {out['msg_type']} -> {out['target']}: {rejection}")
+                        out = {**out, "payload": pinned_payload}
                     queue.append(out)
                 continue
 

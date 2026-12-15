@@ -30,8 +30,12 @@ EXTERN:<fn.name>(<p1.name>:<p1.typeName>,...)->ReturnType
 Reject the bundle if:
 - Recomputed `contractSha256` does not equal `bundle.contractSha256`.
 - `bundle.lawSha256` is missing or not a 64-character lowercase hex string.
-- `proof_policy == dev_bfs` and `attestation.passed != true` or `attestation.tier` is not `dev_bfs` or `strict_formal`.
-- `proof_policy == strict_formal` and `attestation.passed != true` or `attestation.tier != "strict_formal"`.
+- `proof_policy == dev_bfs` and `attestation.passed != true` or `attestation.tier` is not `dev_bfs` or `strict_formal`, or `attestation.certificate` is present and names a different `contractSha256`/`lawSha256`.
+- `proof_policy == strict_formal` and the unsigned `attestation.tier` is the only evidence. A strict runtime must ignore unsigned fields. It accepts the bundle only when `attestation.envelope` (DSSE, in-toto Statement v1, ECDSA P-256/SHA-256) verifies against a configured trusted key and the signed certificate:
+  - has `contractSha256` and `lawSha256` equal to the bundle's, `irSha256` equal to the canonical hash of `bundle.ir`, and `abstractionSha256` equal to the canonical hash of `bundle.ir.verifications`;
+  - has `tier == "strict_formal"` and passes every strict-formal rule (exhaustive, non-vacuous, zero skipped decisions, all properties proved, every required engine completed).
+
+  A runtime that embeds the verifier may instead re-derive the certificate on load. See [Proof-carrying bundles](./verification.md#proof-carrying-bundles-certificates-and-trust) for the certificate format, canonical JSON rules, and trust model.
 
 ### Zero-downtime hot-swap (`lawSha256`)
 
@@ -184,7 +188,7 @@ If you are building a Python **Google ADK** target (`src/adk/autoorg_adk/`), ins
 | Plane 1 `OrgStepKernel` + `OrgBundle` verification | Reuse `autoorg_core.PythonOrgStepKernel` and `autoorg_core.verify_bundle_integrity` directly (zero reimplementation). |
 | `actor` state + outbox durability | Reuse `autoorg_core.ActorStateStore` (or wrap ADK `SessionService` state scoped per `(actor, key)` with two-phase outbox persistence). |
 | `agent` declaration (`directive`, `model`, `tools`) | Instantiate `google.adk.agents.LlmAgent(name=ag["name"], model=tier_model, instruction=directive, tools=jailed_tools)`. |
-| Capability jail (`agent.tools`, `agent.emits`, `memory_groups`) | Wrap each allowed tool op, emit route (`emit_<MsgType>`), memory read/propose, and `escalate` as `google.adk.tools.FunctionTool` callables enforcing `autoorg_core.ScopedMemoryBroker` and `allowed_routes`. |
+| Capability jail (`agent.tools`, `agent.emits`, `memory_groups`) | Wrap each allowed tool op, emit route (`emit_<MsgType>`), memory read/propose, and `escalate` as `google.adk.tools.FunctionTool` callables enforcing `autoorg_core.ScopedMemoryBroker` and `allowed_routes`. Emit tools must pin each outbound `Id` field to the same-named, non-empty inbound field (fill when omitted, reject a different value without sending), as the .NET and LangGraph runtimes do by default. |
 | `thread_by` conversation threads | Bind to ADK `BaseSessionService` (`InMemorySessionService` / `DatabaseSessionService` / `VertexAiSessionService`) keyed by `(app_name=org_name, user_id=agent_name, session_id=thread_key)`. |
 | `max_turns` / `max_tokens` budgets | Enforce via ADK `before_model_callback` / `after_model_callback` hooks; abort with escalation when exceeded. |
 | `judge` (System-1) | Lightweight Gemini structured-output call (`response_mime_type="application/json"`) with fail-closed `SAFETY` finish-reason handling. |
@@ -198,7 +202,7 @@ If you are building a Python **Google ADK** target (`src/adk/autoorg_adk/`), ins
 A new runtime target is considered conformant when all 11 suites pass:
 
 1. **Golden kernel conformance.** Passes 100% of vectors exported by `aorg conformance` for all example specs.
-2. **Bundle integrity.** Rejects tampered `contractSha256`, malformed `lawSha256`, and `dev_bfs` bundles under `ProofPolicy.STRICT_FORMAL`.
+2. **Bundle integrity.** Rejects tampered `contractSha256`, malformed `lawSha256`, unsigned or forged-tier bundles under `ProofPolicy.STRICT_FORMAL`, signatures from untrusted keys, signed bundles whose IR was changed (even with recomputed hashes), and signed certificates that are vacuous or skipped decision tables. Accepts a `strict_formal` certificate DSSE-signed by a trusted key.
 3. **Hot-swap safety.** Allows `lawSha256`-only hot-swap while preserving live actor states and refuses `contractSha256` mismatches.
 4. **Two-phase crash recovery.** Recovers and idempotently flushes persisted `pendingBatches` after a simulated mid-flush crash, including cross-runtime `.actor.json` files written by `.NET`.
 5. **Capability jail & memory walls.** Blocks undeclared agent tools, undeclared emit routes, `Restricted` leaks, cross-agent `private_memory` reads, and ungranted `curate`/`write` calls.
@@ -213,7 +217,7 @@ A new runtime target is considered conformant when all 11 suites pass:
 
 ## 10. Automated verification harness (`aorg certify`)
 
-Every runtime target can run the built-in 11-suite, 44-check Technology Compatibility Kit (TCK) directly from the CLI:
+Every runtime target can run the built-in 11-suite, 50-check Technology Compatibility Kit (TCK) directly from the CLI:
 
 ```bash
 # Certify the built-in .NET 10 runtime
@@ -259,7 +263,7 @@ The 13 protocol operations exercised by `aorg certify` are:
 | Operation | Suite(s) | Request `params` and required `result` fields |
 | :--- | :---: | :--- |
 | `hello` | Startup | Params: `{}`. Result: `{runtime, protocolVersion: "1.0", capabilities: [...]}`. |
-| `verify_bundle` | 1 | Params: `{bundle, proofPolicy}` (`dev_bfs` or `strict_formal`). Succeed with `{contractSha256, lawSha256}` or return `ok: false` on tampering/tier mismatch. |
+| `verify_bundle` | 1 | Params: `{bundle, proofPolicy, trustedKeys?, reverify?}` (`dev_bfs` or `strict_formal`; `trustedKeys` is a list of SubjectPublicKeyInfo PEM strings and is the only trust source for the call; `reverify` is always `false` in the TCK). Succeed with `{contractSha256, lawSha256}` or return `ok: false` on tampering, an untrusted or missing signature, or a certificate that fails binding or strict-formal rules. |
 | `step_turn` | 2 | Params: `{bundle, tunables?, actorName, key, state?, envelope, effectResults?}`. Result: `{outcome, state?, decisionsEvaluated?, outbox?, unstashed?, errorCode?, detail?}`. |
 | `hot_swap` | 3 | Params: `{baseBundle, nextBundle, bindingsPath, proofPolicy, preSwapEnvelope, postSwapEnvelope?}`. Run `preSwapEnvelope`, hot-swap to `nextBundle`, run `postSwapEnvelope`, and return `{swapped, statePreserved, postSwapToolCalls}` (or `ok: false` on contract mismatch). |
 | `recover_outbox` | 4 | Params: `{bundle, bindingsPath}`. Boot against `[actors]` `json_dir` containing a `.NET` PascalCase `<actor>/<key>.actor.json` file, flush pending outbox, and return `{recoveredCount, toolCalls: [{tool, op, idempotencyKey}], remainingPendingOutboxCount}`. |

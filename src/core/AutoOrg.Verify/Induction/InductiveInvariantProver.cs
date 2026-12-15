@@ -1,0 +1,1434 @@
+using System.Globalization;
+using System.Text;
+using AutoOrg.Core;
+
+namespace AutoOrg.Verify.Induction;
+
+/// <summary>Renders `.aorg` expressions back to source syntax (for suggested lemmas and reports).</summary>
+public static class AorgExprPrinter
+{
+    public static string Print(Expr e) => Print(e, 0);
+
+    /// <summary>
+    /// A double as an `.aorg` literal that parses back to the same value and type: plain decimal notation (the grammar
+    /// has no exponents) that always contains a `.` (otherwise it would re-parse as an Int). Negative values are
+    /// printed as unary minus.
+    /// </summary>
+    public static string FormatDouble(double d)
+    {
+        if (double.IsNaN(d) || double.IsInfinity(d)) throw new ArgumentOutOfRangeException(nameof(d), "non-finite literal");
+        var neg = d < 0 || (d == 0 && double.IsNegative(d));
+        var s = Math.Abs(d).ToString("R", CultureInfo.InvariantCulture);
+        int e = s.IndexOfAny(['E', 'e']);
+        if (e >= 0)
+        {
+            var mantissa = s[..e].Replace(".", "");
+            int exp = int.Parse(s[(e + 1)..], CultureInfo.InvariantCulture);
+            int point = (s.IndexOf('.') is var p and >= 0 && p < e ? p : e) + exp;
+            s = point <= 0
+                ? "0." + new string('0', -point) + mantissa
+                : point >= mantissa.Length
+                    ? mantissa + new string('0', point - mantissa.Length)
+                    : mantissa[..point] + "." + mantissa[point..];
+        }
+        if (!s.Contains('.')) s += ".0";
+        return neg ? "-" + s : s;
+    }
+
+    private static int Prec(string op) => op switch
+    {
+        "implies" => 1,
+        "||" => 2,
+        "&&" => 3,
+        "==" or "!=" => 4,
+        "<" or "<=" or ">" or ">=" or "in" or "subset_of" => 5,
+        "+" or "-" => 6,
+        _ => 7
+    };
+
+    private static string Print(Expr e, int parentPrec)
+    {
+        switch (e)
+        {
+            case LiteralExpr { Value: string s }: return "\"" + s.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\"";
+            case LiteralExpr { Value: bool b }: return b ? "true" : "false";
+            case LiteralExpr { Value: null }: return "null";
+            case LiteralExpr { Value: double d }: return FormatDouble(d);
+            case LiteralExpr l: return Convert.ToString(l.Value, CultureInfo.InvariantCulture) ?? "";
+            case TunableExpr t:
+                return $"tunable({FormatDouble(t.DefaultVal)}, {FormatDouble(t.MinVal)}..{FormatDouble(t.MaxVal)})";
+            case IdentExpr i: return i.Name;
+            case MemberExpr m: return Print(m.Target, 8) + "." + m.Member;
+            case SetLiteralExpr s: return "{" + string.Join(", ", s.Elements.Select(x => Print(x, 0))) + "}";
+            case UnaryExpr u: return u.Op + Print(u.Operand, 8);
+            case CallExpr c: return c.FuncName + "(" + string.Join(", ", c.Args.Select(x => Print(x, 0))) + ")";
+            case BinaryExpr b:
+            {
+                int p = Prec(b.Op);
+                // `implies` is right-associative; everything else left-associative.
+                var left = Print(b.Left, b.Op == "implies" ? p + 1 : p);
+                var right = Print(b.Right, b.Op == "implies" ? p : p + 1);
+                var text = $"{left} {b.Op} {right}";
+                return p < parentPrec ? "(" + text + ")" : text;
+            }
+            default: return e.ToString() ?? "";
+        }
+    }
+}
+
+public enum InductionStatus
+{
+    /// <summary>Inductive as stated: holds for all keys, all payload values, all interleavings.</summary>
+    Proved,
+    /// <summary>True in every reachable state; proof needed solver-checked auxiliary lemmas (listed as suggestions).</summary>
+    ProvedWithLemmas,
+    /// <summary>Real bug: a concrete trace from the initial state violates the property.</summary>
+    Violated,
+    /// <summary>Counterexample to induction; no strengthening found and no reachable violation within the BMC depth.</summary>
+    NotInductive,
+    /// <summary>An assume-guarantee assumption that no proven peer guarantee entails.</summary>
+    Undischarged,
+    Unsupported,
+    Unknown,
+    Unavailable
+}
+
+public sealed record ModelBinding(string Name, string Value);
+
+/// <summary>Counterexample to induction: an (invariant-satisfying) pre-state, the message, and the violating post-state.</summary>
+public sealed record CtiReport(
+    string Handler,
+    IReadOnlyList<ModelBinding> PreState,
+    IReadOnlyList<ModelBinding> Message,
+    IReadOnlyList<ModelBinding> Effects,
+    IReadOnlyList<ModelBinding> PostState);
+
+public sealed record CounterexampleStep(
+    string Handler,
+    IReadOnlyList<ModelBinding> Message,
+    IReadOnlyList<ModelBinding> Effects,
+    IReadOnlyList<ModelBinding> StateAfter);
+
+public sealed record InductionObligation(
+    string Kind,          // "invariant" | "guarantee" | "assumption"
+    string Subject,       // Actor.Invariant | Domain.Guarantee | Domain.Assumption
+    InductionStatus Status,
+    string Detail,
+    CtiReport? Cti = null,
+    IReadOnlyList<string>? SuggestedLemmas = null,
+    IReadOnlyList<CounterexampleStep>? Trace = null,
+    IReadOnlyList<ModelBinding>? InitialState = null,
+    IReadOnlyList<string>? Covers = null) // invariant obligations: the `Verify.Invariant` declarations they prove
+{
+    public bool Holds => Status is InductionStatus.Proved or InductionStatus.ProvedWithLemmas;
+}
+
+public sealed record InductionReport(
+    string OrgName,
+    bool SolverAvailable,
+    string Solver,
+    IReadOnlyList<InductionObligation> Obligations,
+    IReadOnlyList<string> BoundedOnly,
+    IReadOnlyList<string> Notes,
+    long ElapsedMs,
+    int SolverQueries)
+{
+    public bool Passed => SolverAvailable && Obligations.All(o => o.Holds);
+}
+
+/// <summary>Context handed to an optional (e.g. LLM-backed) lemma proposer. Proposals are never trusted: each is parsed, encoded and solver-checked.</summary>
+public sealed record StrengtheningRequest(
+    string Actor,
+    string QuantVar,
+    IReadOnlyList<StateFieldDecl> Fields,
+    IReadOnlyList<string> Invariants,
+    CtiReport? Cti);
+
+public sealed class InductionOptions
+{
+    /// <summary>Depth of the symbolic (unbounded-data) BMC used to classify CTIs as real bugs.</summary>
+    public int BmcDepth { get; init; } = 3;
+    public bool Strengthen { get; init; } = true;
+    public int MaxCandidates { get; init; } = 1500;
+    public int TimeoutMs { get; init; } = 30_000;
+    public SmtSolverInfo? Solver { get; init; }
+    /// <summary>Optional external proposer (one `.aorg` boolean expression per returned string).</summary>
+    public Func<StrengtheningRequest, IEnumerable<string>>? CandidateProposer { get; init; }
+}
+
+/// <summary>
+/// Unbounded inductive verification of `.aorg` per-actor invariants and assume/guarantee message contracts.
+/// <para>
+/// Each keyed actor instance processes one turn at a time, so a state predicate <c>Inv</c> over one instance holds in
+/// every reachable state if (1) it holds in the initial state and (2) <c>Inv(s) ∧ handler(s, msg) ⇒ Inv(s')</c> for
+/// every handler, every key and every message payload. (2) is discharged by an SMT solver over symbolic payloads
+/// (agents are demonic: every field may hold any value), symbolic judge outputs, unconstrained tool/extern results
+/// (respecting `ensures`), and tunables anywhere within their declared ranges. Reentrant handlers are split at their
+/// suspension points and resumed on an arbitrary invariant-satisfying state with their pending writes rebased.
+/// </para>
+/// </summary>
+public static class InductiveInvariantProver
+{
+    private sealed record Pred(string Name, string QuantVar, Expr Expr, bool Original);
+
+    private sealed record Assumption(string Domain, DomainContract Contract);
+
+    public static InductionReport Prove(OrgSpec spec, InductionOptions? options = null)
+    {
+        options ??= new InductionOptions();
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var obligations = new List<InductionObligation>();
+        var boundedOnly = new List<string>();
+        var notes = new List<string>();
+
+        var reason = "";
+        var solver = options.Solver ?? SmtSolverLocator.Locate(out reason);
+        if (solver is null)
+        {
+            obligations.Add(new InductionObligation("solver", "SMT", InductionStatus.Unavailable,
+                $"Unbounded proofs need an SMT solver. {reason}"));
+            return new InductionReport(spec.Name, false, "unavailable", obligations, boundedOnly, notes, sw.ElapsedMilliseconds, 0);
+        }
+
+        var ctx = new ProverContext(spec, options, solver);
+        try
+        {
+            // 1. Collect per-actor invariants; global (correlation-scoped) invariants stay bounded-only.
+            var invariantsByActor = new Dictionary<string, List<Pred>>(StringComparer.Ordinal);
+            var covers = new Dictionary<string, List<string>>(StringComparer.Ordinal); // "Actor.PredName" -> ["Verify.Invariant"]
+            foreach (var v in spec.Verifications)
+            {
+                foreach (var inv in v.Invariants)
+                {
+                    if (inv.TargetCollection == "__global__")
+                    {
+                        boundedOnly.Add($"{v.Name}.{inv.Name}: correlation-scoped global invariant (cost/tokens/agent steps) — bounded model checking only");
+                        continue;
+                    }
+                    if (spec.Actors.All(a => a.Name != inv.TargetCollection))
+                    {
+                        boundedOnly.Add($"{v.Name}.{inv.Name}: quantifies over '{inv.TargetCollection}', which is not an actor — bounded model checking only");
+                        continue;
+                    }
+                    var list = invariantsByActor.TryGetValue(inv.TargetCollection, out var l) ? l : invariantsByActor[inv.TargetCollection] = [];
+                    // The runtime checks every invariant, so same-named invariants with different predicates are all kept.
+                    var same = list.Where(p => p.Name == inv.Name || p.Name.StartsWith(inv.Name + "@", StringComparison.Ordinal)).ToList();
+                    var dup = same.FirstOrDefault(p => p.QuantVar == inv.QuantifierVar && AorgExprPrinter.Print(p.Expr) == AorgExprPrinter.Print(inv.Predicate));
+                    if (dup is not null)
+                    {
+                        covers[$"{inv.TargetCollection}.{dup.Name}"].Add($"{v.Name}.{inv.Name}");
+                        continue;
+                    }
+                    var name = same.Count == 0 ? inv.Name : $"{inv.Name}@{v.Name}" + (same.Any(p => p.Name == $"{inv.Name}@{v.Name}") ? $"#{same.Count}" : "");
+                    list.Add(new Pred(name, inv.QuantifierVar, inv.Predicate, true));
+                    covers[$"{inv.TargetCollection}.{name}"] = [$"{v.Name}.{inv.Name}"];
+                }
+                foreach (var t in v.Temporals)
+                    boundedOnly.Add($"{v.Name}.{t.Name}: liveness (`eventually`) property — bounded model checking only");
+            }
+
+            // 2. Assume/guarantee contracts.
+            var (guarantees, assumptions, contractNotes) = CollectContracts(spec);
+            notes.AddRange(contractNotes);
+            ctx.Assumptions = assumptions;
+            ctx.CollectIllTypedMessages();
+
+            // 3. Per-actor induction.
+            var guaranteedMsgs = guarantees.Select(g => g.Contract.MsgType).ToHashSet(StringComparer.Ordinal);
+            foreach (var actor in spec.Actors)
+            {
+                var invs = invariantsByActor.GetValueOrDefault(actor.Name) ?? [];
+                bool emitsGuaranteed = guarantees.Any(g => DomainOf(spec, actor.Name) == g.Domain && EmitsMessage(actor, g.Contract.MsgType));
+                if (invs.Count == 0 && !emitsGuaranteed) continue;
+                obligations.AddRange(ctx.AnalyzeActor(actor, invs));
+            }
+
+            // 4. Guarantees: discharged in the producing domain.
+            var guaranteeStatus = new Dictionary<(string, string), InductionObligation>();
+            foreach (var g in guarantees)
+            {
+                var ob = ctx.ProveGuarantee(g.Domain, g.Contract);
+                guaranteeStatus[(g.Domain, g.Contract.Name)] = ob;
+                obligations.Add(ob);
+            }
+
+            // 5. Assumptions: entailed by every peer exporter's proven guarantees.
+            foreach (var a in assumptions)
+                obligations.Add(ctx.DischargeAssumption(a, guarantees, guaranteeStatus));
+
+            // 6. Proofs that used an assumption are only as good as its discharge: propagate failures to a fixpoint
+            //    (cyclic A/G is sound when every link holds, by induction over message causality).
+            PropagateAssumptionFailures(spec, obligations, ctx.AppliedAssumptions);
+
+            for (int i = 0; i < obligations.Count; i++)
+                if (obligations[i].Kind == "invariant" && covers.TryGetValue(obligations[i].Subject, out var c))
+                    obligations[i] = obligations[i] with { Covers = c };
+
+            notes.AddRange(ctx.Notes);
+        }
+        finally
+        {
+            ctx.Dispose();
+        }
+
+        sw.Stop();
+        return new InductionReport(spec.Name, true, solver.Description, obligations, boundedOnly, notes, sw.ElapsedMilliseconds, ctx.Queries);
+    }
+
+    internal static string? DomainOf(OrgSpec spec, string actorOrAgent)
+        => spec.Domains.FirstOrDefault(d => Members(d).Contains(actorOrAgent))?.Name;
+
+    /// <summary>Every principal name a domain lists, under `actors:` or `agents:`.</summary>
+    private static HashSet<string> Members(DomainDecl d) => d.Actors.Concat(d.Agents).ToHashSet(StringComparer.Ordinal);
+
+    private static void PropagateAssumptionFailures(OrgSpec spec, List<InductionObligation> obligations, Dictionary<string, HashSet<string>> applied)
+    {
+        bool changed = true;
+        while (changed)
+        {
+            changed = false;
+            var failedAssumptions = obligations.Where(o => o.Kind == "assumption" && !o.Holds).Select(o => o.Subject).ToHashSet(StringComparer.Ordinal);
+            var failedGuarantees = obligations.Where(o => o.Kind == "guarantee" && !o.Holds).Select(o => o.Subject).ToHashSet(StringComparer.Ordinal);
+            for (int i = 0; i < obligations.Count; i++)
+            {
+                var o = obligations[i];
+                if (!o.Holds) continue;
+                IEnumerable<string> actors = o.Kind switch
+                {
+                    "invariant" => [o.Subject.Split('.')[0]],
+                    "guarantee" => spec.Domains.FirstOrDefault(d => d.Name == o.Subject.Split('.')[0]) is { } gd ? Members(gd) : [],
+                    _ => []
+                };
+                var broken = actors.SelectMany(a => applied.GetValueOrDefault(a) ?? []).Where(failedAssumptions.Contains).Distinct().ToList();
+                if (o.Kind == "assumption" && o.Detail.StartsWith("Discharged", StringComparison.Ordinal))
+                {
+                    // An assumption discharged by a guarantee that has since been invalidated.
+                    var via = failedGuarantees.Where(g => o.Detail.Contains(g, StringComparison.Ordinal)).ToList();
+                    broken.AddRange(via);
+                }
+                if (broken.Count == 0) continue;
+                obligations[i] = o with
+                {
+                    Status = InductionStatus.Undischarged,
+                    Detail = $"Proof relies on {string.Join(", ", broken)}, which does not hold. (Conditional result: {o.Detail})"
+                };
+                changed = true;
+            }
+        }
+    }
+
+    private static bool EmitsMessage(ActorDecl actor, string msgType)
+    {
+        static bool Any(IEnumerable<ActorStmt> stmts, string m) => stmts.Any(s => s switch
+        {
+            EmitStmt e => e.MsgType == m,
+            IfStmt i => Any(i.ThenBranch, m) || Any(i.ElseBranch, m),
+            _ => false
+        });
+        return actor.Handlers.Any(h => Any(h.Body, msgType));
+    }
+
+    private static (List<Assumption> Guarantees, List<Assumption> Assumptions, List<string> Notes) CollectContracts(OrgSpec spec)
+    {
+        var guarantees = new List<Assumption>();
+        var assumptions = new List<Assumption>();
+        var notes = new List<string>();
+        foreach (var d in spec.Domains)
+        {
+            foreach (var c in d.ContractList)
+            {
+                if (c.Kind == DomainContract.GuaranteeKind) guarantees.Add(new Assumption(d.Name, c));
+                else assumptions.Add(new Assumption(d.Name, c));
+            }
+        }
+        foreach (var d in spec.Domains)
+        {
+            foreach (var tag in d.Assumes)
+            {
+                if (assumptions.Any(a => a.Domain == d.Name && a.Contract.Name == tag)) continue;
+                var peer = guarantees.FirstOrDefault(g => g.Domain != d.Name && g.Contract.Name == tag);
+                if (peer is not null)
+                    assumptions.Add(new Assumption(d.Name, peer.Contract with { Kind = DomainContract.AssumeKind }));
+                else
+                    notes.Add($"{d.Name} assumes '{tag}': tag-only contract (no predicate) — not semantically checked; " +
+                              $"declare `guarantee {tag}: forall m in <Msg>: <predicate>` in the producing domain to prove it.");
+            }
+            foreach (var tag in d.Guarantees)
+            {
+                if (guarantees.Any(g => g.Domain == d.Name && g.Contract.Name == tag)) continue;
+                notes.Add($"{d.Name} guarantees '{tag}': tag-only contract (no predicate) — not proven.");
+            }
+        }
+        return (guarantees, assumptions, notes);
+    }
+
+    // ==================================================================================================
+
+    private sealed class ProverContext(OrgSpec spec, InductionOptions options, SmtSolverInfo solver) : IDisposable
+    {
+        private SmtSession? _session;
+        private int _closedQueries;
+        private readonly Dictionary<string, List<Pred>> _inductiveSets = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, List<Pred>> _strengthenedSets = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, MsgDecl> _messages = spec.Messages.ToDictionary(m => m.Name, StringComparer.Ordinal);
+        private readonly HashSet<string> _roles = spec.Roles.Select(r => r.Name).ToHashSet(StringComparer.Ordinal);
+
+        public List<Assumption> Assumptions { get; set; } = [];
+
+        /// <summary>Messages some actor emits with arguments that do not match the declared fields.</summary>
+        private readonly Dictionary<string, string> _illTyped = new(StringComparer.Ordinal);
+
+        /// <summary>
+        /// Every consumer proof assumes incoming payloads match their declared field types. That holds for agent emits
+        /// (coerced to the schema) and is a documented trust assumption for external ingress; for actor emits it is
+        /// checked here, and handlers of messages that some actor emits ill-typed are treated as untrusted.
+        /// </summary>
+        public void CollectIllTypedMessages()
+        {
+            foreach (var actor in spec.Actors)
+            {
+                var script = new SmtScript();
+                var enc = new SymbolicEncoder(spec, script, solver.Kind != "cvc5");
+                foreach (var h in actor.Handlers)
+                {
+                    try
+                    {
+                        var pre = enc.FreshState(actor, "p");
+                        var payload = enc.FreshPayload(_messages.GetValueOrDefault(h.MsgType), "m");
+                        var run = enc.RunHandler(actor, h, pre, enc.Fresh(SSort.Str, "k"), payload, "true", "x", _ => enc.FreshState(actor, "y"));
+                        foreach (var e in run.Emits.Where(e => e.IllTyped is not null))
+                            _illTyped.TryAdd(e.MsgType, $"{actor.Name}: {e.IllTyped}");
+                    }
+                    catch (EncodingUnsupportedException ex)
+                    {
+                        foreach (var m in EmittedTypes(h.Body))
+                            _illTyped.TryAdd(m, $"{actor.Name} ({Describe(h)}) could not be type-checked: {ex.Message}");
+                    }
+                }
+            }
+            foreach (var (m, why) in _illTyped)
+                Notes.Add($"{m}: payloads may not match the declared fields ({why}); handlers of {m} are not trusted.");
+        }
+
+        private static IEnumerable<string> EmittedTypes(IEnumerable<ActorStmt> stmts) => stmts.SelectMany(s => s switch
+        {
+            EmitStmt e => [e.MsgType],
+            IfStmt i => EmittedTypes(i.ThenBranch).Concat(EmittedTypes(i.ElseBranch)),
+            _ => []
+        });
+
+        /// <summary>
+        /// `ApprovalGranted` from role principals is materialized by the runtime (ActorStateCodec.Materialize) with only
+        /// the key field, `role` and `payload_hash`; any other declared field is absent. This only describes approvals
+        /// when no actor or agent shares a role's name (such a principal could send an arbitrary payload).
+        /// </summary>
+        private bool IsRoleApproval(ActorHandler h, bool requireAllRoles)
+        {
+            if (h.MsgType != ExternalIngressGuard.ApprovalGrantedMsgType || h.AllowedSources.Count == 0) return false;
+            bool IsPureRole(string s) => _roles.Contains(s) && spec.Actors.All(a => a.Name != s) && spec.Agents.All(a => a.Name != s);
+            return requireAllRoles ? h.AllowedSources.All(IsPureRole) : h.AllowedSources.Any(IsPureRole);
+        }
+
+        private SVal ShapePayload(ActorDecl actor, ActorHandler h, SVal payload)
+        {
+            if (!IsRoleApproval(h, requireAllRoles: false)) return payload;
+            var keyName = actor.KeyBy?.Name ?? "task_id";
+            var shaped = payload.Fields!.ToDictionary(
+                kv => kv.Key,
+                kv => (kv.Key == keyName || kv.Key is "role" or "payload_hash") && kv.Value.Sort == SSort.Str
+                    ? kv.Value
+                    : SVal.Unsupported($"field '{h.MsgType}.{kv.Key}' is not set (or not a string) on runtime-materialized approvals"),
+                StringComparer.Ordinal);
+            return SVal.Record(shaped);
+        }
+        public List<string> Notes { get; } = [];
+        /// <summary>Actor name → assumption subjects (Domain.Name) its proofs used to constrain incoming payloads.</summary>
+        public Dictionary<string, HashSet<string>> AppliedAssumptions { get; } = new(StringComparer.Ordinal);
+        public int Queries => _closedQueries + (_session?.QueryCount ?? 0);
+
+        private SmtSession Session
+        {
+            get
+            {
+                if (_session is null)
+                    _session = SmtSession.Start(solver, options.TimeoutMs);
+                return _session;
+            }
+        }
+
+        private void RestartSession()
+        {
+            if (_session is not null)
+            {
+                _closedQueries += _session.QueryCount;
+                _session.Dispose();
+            }
+            _session = null;
+        }
+
+        public void Dispose() => RestartSession();
+
+        // ------------------------------------------------------------ encoding of one actor
+
+        private sealed class HandlerEnc
+        {
+            public required int Index { get; init; }
+            public required ActorHandler Handler { get; init; }
+            public required string Guard { get; init; }
+            public required SVal Payload { get; init; }
+            public required HandlerRun Run { get; init; }
+            public Dictionary<string, string> Goals { get; } = new(StringComparer.Ordinal);
+        }
+
+        private sealed class ActorEnc
+        {
+            public required Dictionary<string, SVal> Pre { get; init; }
+            public required SVal Key { get; init; }
+            public required List<HandlerEnc> Handlers { get; init; }
+            public required Dictionary<string, string> Indicators { get; init; }
+            public required List<Pred> Preds { get; init; }
+            public required SymbolicEncoder Encoder { get; init; }
+            public required SmtScript Script { get; init; }
+        }
+
+        private static string Describe(ActorHandler h) => h.HandlerKind == "message"
+            ? $"on {h.ParamName}: {h.MsgType} from {string.Join(", ", h.AllowedSources)}"
+            : $"on {h.HandlerKind} {h.MsgType}";
+
+        /// <summary>
+        /// Encodes one shared symbolic pre-state, every handler (each under its own guard literal), the given
+        /// predicates as indicator-guarded hypotheses on the pre-state and on every reentrant resume state, and a goal
+        /// literal per (handler, predicate) meaning "this committed turn falsifies the predicate".
+        /// </summary>
+        private ActorEnc EncodeActor(ActorDecl actor, IReadOnlyList<Pred> preds, List<Pred> unsupported)
+        {
+            Session.Reset();
+            var script = new SmtScript();
+            var enc = new SymbolicEncoder(spec, script, solver.Kind != "cvc5");
+            enc.InitialState(actor); // the encoded state space must contain the actual initial state
+            var pre = enc.FreshState(actor, "pre");
+            var key = enc.Fresh(SSort.Str, "key");
+
+            var indicators = new Dictionary<string, string>(StringComparer.Ordinal);
+            var ok = new List<Pred>();
+            foreach (var p in preds)
+            {
+                try
+                {
+                    var term = enc.EncodeStatePredicate(p.Expr, p.QuantVar, pre);
+                    var h = script.Fresh("h_" + p.Name, "Bool");
+                    script.Assert($"(=> {h} {term})");
+                    indicators[p.Name] = h;
+                    ok.Add(p);
+                }
+                catch (EncodingUnsupportedException ex)
+                {
+                    if (p.Original) unsupported.Add(p with { Name = p.Name + "\u0000" + ex.Message });
+                }
+            }
+
+            var handlers = new List<HandlerEnc>();
+            for (int i = 0; i < actor.Handlers.Count; i++)
+            {
+                var h = actor.Handlers[i];
+                var guard = script.Fresh($"guard_h{i}", "Bool");
+                var payload = ShapePayload(actor, h, enc.FreshPayload(_messages.GetValueOrDefault(h.MsgType), $"h{i}.{h.ParamName}"));
+                foreach (var c in PayloadConstraints(actor, h, payload, key, enc))
+                    script.Assert($"(=> {guard} {c})");
+                int hi = i;
+                Dictionary<string, SVal> YieldState(int k)
+                {
+                    var ys = enc.FreshState(actor, $"h{hi}.resume{k}");
+                    foreach (var p in ok)
+                        script.Assert($"(=> {indicators[p.Name]} {enc.EncodeStatePredicate(p.Expr, p.QuantVar, ys)})");
+                    return ys;
+                }
+                var run = enc.RunHandler(actor, h, pre, key, payload, guard, $"h{i}", YieldState, _illTyped.ContainsKey(h.MsgType));
+                var he = new HandlerEnc { Index = i, Handler = h, Guard = guard, Payload = payload, Run = run };
+                foreach (var p in ok)
+                {
+                    var post = enc.EncodeStatePredicate(p.Expr, p.QuantVar, run.Final.Fields);
+                    var goal = script.Fresh($"goal_h{i}_{p.Name}", "Bool");
+                    // Untrusted (unmodelled) executions count as potential violations: nothing is claimed about them.
+                    script.Assert($"(= {goal} (and {guard} (or (not {post}) {run.Untrusted})))");
+                    he.Goals[p.Name] = goal;
+                }
+                handlers.Add(he);
+            }
+            Session.Send(script.Flush());
+            // Defense in depth: with every guard/indicator free the encoding must be satisfiable; otherwise an
+            // unguarded constraint is contradictory and every UNSAT result would be vacuous.
+            var sanity = Session.CheckSat();
+            if (sanity != SmtSat.Sat)
+                throw new SmtSolverException($"internal consistency check of the {actor.Name} encoding returned {sanity}; refusing to report proofs.");
+            return new ActorEnc { Pre = pre, Key = key, Handlers = handlers, Indicators = indicators, Preds = ok, Encoder = enc, Script = script };
+        }
+
+        /// <summary>Runtime-guaranteed and assumed facts about an incoming message payload.</summary>
+        private IEnumerable<string> PayloadConstraints(ActorDecl actor, ActorHandler h, SVal payload, SVal key, SymbolicEncoder enc)
+        {
+            var fields = payload.Fields!;
+            // Signed approvals are materialized by the runtime with role = approving role, key = actor key.
+            if (IsRoleApproval(h, requireAllRoles: true))
+            {
+                if (fields.TryGetValue("role", out var role) && role.Sort == SSort.Str)
+                    yield return Smt.Or(h.AllowedSources.Select(r => $"(= {role.Term} {enc.Script.Lit(r)})"));
+                if (actor.KeyBy is not null && fields.TryGetValue(actor.KeyBy.Name, out var kf) && kf.Sort == SSort.Str)
+                    yield return $"(= {kf.Term} {key.Term})";
+            }
+            foreach (var a in ApplicableAssumptions(actor, h))
+            {
+                string? c = null;
+                try { c = enc.EncodeMessagePredicate(a.Contract.Predicate, a.Contract.QuantifierVar, payload); }
+                catch (EncodingUnsupportedException ex) { Notes.Add($"{a.Domain}.{a.Contract.Name}: assumption not applied ({ex.Message})"); }
+                if (c is not null) yield return c;
+            }
+        }
+
+        /// <summary>
+        /// Assumptions on an imported message constrain a consumer handler only if every allowed sender lives in a
+        /// peer domain that exports the message (so the producers' proven guarantees cover every arrival).
+        /// </summary>
+        private IEnumerable<Assumption> ApplicableAssumptions(ActorDecl actor, ActorHandler h)
+        {
+            var dom = DomainOf(spec, actor.Name);
+            if (dom is null) yield break;
+            var d = spec.Domains.First(x => x.Name == dom);
+            if (!d.ImportsMsgs.Contains(h.MsgType)) yield break;
+            var relevant = Assumptions.Where(a => a.Domain == dom && a.Contract.MsgType == h.MsgType).ToList();
+            if (relevant.Count == 0) yield break;
+            bool covered = h.AllowedSources.Count > 0 && h.AllowedSources.All(src =>
+            {
+                // Only declared actors/agents are internal principals; any other name is an external sender.
+                if (spec.Actors.All(a => a.Name != src) && spec.Agents.All(a => a.Name != src)) return false;
+                var sd = DomainOf(spec, src);
+                return sd is not null && sd != dom && spec.Domains.First(x => x.Name == sd).ExportsMsgs.Contains(h.MsgType);
+            });
+            if (!covered)
+            {
+                Notes.Add($"{dom}: assumptions on {h.MsgType} not applied to {actor.Name} ({Describe(h)}): " +
+                          "some allowed sender is not an actor/agent of a peer domain exporting it.");
+                yield break;
+            }
+            foreach (var a in relevant)
+            {
+                (AppliedAssumptions.TryGetValue(actor.Name, out var set) ? set : AppliedAssumptions[actor.Name] = new(StringComparer.Ordinal))
+                    .Add($"{a.Domain}.{a.Contract.Name}");
+                yield return a;
+            }
+        }
+
+        // ------------------------------------------------------------ Houdini
+
+        private sealed record HoudiniOutcome(List<Pred> Survivors, List<Pred> Unsupported, bool Unknown, string? Error);
+
+        private HoudiniOutcome Houdini(ActorDecl actor, List<Pred> preds)
+        {
+            var unsupported = new List<Pred>();
+            ActorEnc enc;
+            try
+            {
+                enc = EncodeActor(actor, preds, unsupported);
+            }
+            catch (EncodingUnsupportedException ex)
+            {
+                return new HoudiniOutcome([], unsupported, false, "handler not encodable: " + ex.Message);
+            }
+
+            var active = enc.Preds.ToList();
+            while (active.Count > 0)
+            {
+                var goals = enc.Handlers.SelectMany(h => active.Select(p => h.Goals[p.Name])).ToList();
+                if (goals.Count == 0) break;
+                var any = enc.Script.Fresh("any", "Bool");
+                enc.Script.Assert($"(= {any} {Smt.Or(goals)})");
+                Session.Send(enc.Script.Flush());
+                var assumptions = active.Select(p => enc.Indicators[p.Name]).Append(any).ToList();
+                var r = Session.CheckSat(assumptions);
+                if (r == SmtSat.Unsat) break;
+                if (r == SmtSat.Unknown) return new HoudiniOutcome(active, unsupported, true, "solver returned unknown (timeout or incomplete theory)");
+                var values = Session.GetValues(goals);
+                var falsified = new HashSet<string>(StringComparer.Ordinal);
+                int idx = 0;
+                foreach (var h in enc.Handlers)
+                    foreach (var p in active)
+                        if (values[idx++].TryGetBool(out var b) && b) falsified.Add(p.Name);
+                if (falsified.Count == 0) return new HoudiniOutcome(active, unsupported, true, "solver model did not identify a falsified predicate");
+                active = active.Where(p => !falsified.Contains(p.Name)).ToList();
+            }
+            return new HoudiniOutcome(active, unsupported, false, null);
+        }
+
+        /// <summary>Indicator literals (predicates) needed to preserve <paramref name="target"/>, from unsat cores.</summary>
+        private HashSet<string> Dependencies(ActorEnc enc, IReadOnlyList<Pred> set, Pred target)
+        {
+            var deps = new HashSet<string>(StringComparer.Ordinal);
+            var byIndicator = set.ToDictionary(p => enc.Indicators[p.Name], p => p.Name, StringComparer.Ordinal);
+            foreach (var h in enc.Handlers)
+            {
+                var assumptions = set.Select(p => enc.Indicators[p.Name]).Append(h.Goals[target.Name]).ToList();
+                if (Session.CheckSat(assumptions) != SmtSat.Unsat) continue;
+                foreach (var lit in Session.GetUnsatCore())
+                    if (byIndicator.TryGetValue(lit, out var name)) deps.Add(name);
+            }
+            return deps;
+        }
+
+        // ------------------------------------------------------------ per-actor analysis
+
+        public IEnumerable<InductionObligation> AnalyzeActor(ActorDecl actor, List<Pred> invariants)
+        {
+            var results = new List<InductionObligation>();
+            var quantVar = invariants.FirstOrDefault()?.QuantVar ?? "x";
+
+            // The step case ranges over values of the declared field types; a default outside them (the runtime does
+            // not coerce defaults) starts the actor in a state the induction never considers.
+            if (InitialStateOutsideEncoding(actor) is { } outside)
+            {
+                foreach (var inv in invariants)
+                    results.Add(new InductionObligation("invariant", $"{actor.Name}.{inv.Name}", InductionStatus.Unsupported,
+                        "The initial state lies outside the encoded state space: " + outside));
+                _inductiveSets[actor.Name] = [];
+                return results;
+            }
+
+            // Base case: concrete evaluation on the initial (default) state, exactly as the runtime would.
+            var initial = ActorInstanceState.CreateInitial(actor);
+            var baseOk = new List<Pred>();
+            foreach (var inv in invariants)
+            {
+                if (EvalOnInitial(inv, initial)) baseOk.Add(inv);
+                else results.Add(new InductionObligation("invariant", $"{actor.Name}.{inv.Name}", InductionStatus.Violated,
+                    "Violated by the initial state (field defaults).",
+                    InitialState: initial.Fields.Select(kv => new ModelBinding(kv.Key, FormatConcrete(kv.Value))).ToList()));
+            }
+
+            try
+            {
+                // Step case on the invariants alone.
+                var first = Houdini(actor, baseOk);
+                if (first.Error is not null && !first.Unknown)
+                {
+                    foreach (var inv in baseOk)
+                        results.Add(new InductionObligation("invariant", $"{actor.Name}.{inv.Name}", InductionStatus.Unsupported, first.Error));
+                    _inductiveSets[actor.Name] = [];
+                    return results;
+                }
+                foreach (var u in first.Unsupported)
+                {
+                    var parts = u.Name.Split('\u0000');
+                    results.Add(new InductionObligation("invariant", $"{actor.Name}.{parts[0]}", InductionStatus.Unsupported,
+                        "Invariant uses a construct the SMT encoding does not support: " + parts[1]));
+                }
+                var supported = baseOk.Where(p => first.Unsupported.All(u => !u.Name.StartsWith(p.Name + "\u0000", StringComparison.Ordinal))).ToList();
+                if (first.Unknown)
+                {
+                    foreach (var inv in supported)
+                        results.Add(new InductionObligation("invariant", $"{actor.Name}.{inv.Name}", InductionStatus.Unknown, first.Error ?? "unknown"));
+                    _inductiveSets[actor.Name] = [];
+                    return results;
+                }
+
+                var proved = first.Survivors.Select(p => p.Name).ToHashSet(StringComparer.Ordinal);
+                foreach (var inv in supported.Where(p => proved.Contains(p.Name)))
+                    results.Add(new InductionObligation("invariant", $"{actor.Name}.{inv.Name}", InductionStatus.Proved,
+                        $"Inductive: holds for all keys, all message payloads and all interleavings ({actor.Handlers.Count} handler(s)).{ReentrancyNote(actor)}"));
+                _inductiveSets[actor.Name] = first.Survivors;
+
+                var failing = supported.Where(p => !proved.Contains(p.Name)).ToList();
+                if (failing.Count == 0) return results;
+
+                // CTIs relative to the proven set (strongest available hypotheses).
+                var ctis = failing.ToDictionary(f => f.Name, f => ExtractCti(actor, first.Survivors, f), StringComparer.Ordinal);
+
+                // Strengthening: Houdini over invariants ∪ generated/proposed candidate lemmas.
+                List<Pred> survivors = first.Survivors;
+                Dictionary<string, List<string>> lemmasFor = new(StringComparer.Ordinal);
+                if (options.Strengthen)
+                {
+                    try
+                    {
+                        var candidates = GenerateCandidates(actor, quantVar, supported, ctis.Values.FirstOrDefault(c => c is not null), initial);
+                        var strong = Houdini(actor, supported.Concat(candidates).ToList());
+                        if (strong.Unknown || strong.Error is not null)
+                            Notes.Add($"{actor.Name}: lemma search inconclusive ({strong.Error ?? "solver returned unknown"})");
+                        if (!strong.Unknown && strong.Error is null)
+                        {
+                            survivors = strong.Survivors;
+                            _strengthenedSets[actor.Name] = survivors;
+                            var nowProved = failing.Where(f => survivors.Any(s => s.Name == f.Name)).ToList();
+                            if (nowProved.Count > 0)
+                            {
+                                var enc = EncodeActor(actor, survivors, []);
+                                foreach (var f in nowProved)
+                                    lemmasFor[f.Name] = LemmaClosure(actor, enc, survivors, f);
+                            }
+                        }
+                    }
+                    catch (SmtSolverException ex)
+                    {
+                        // Strengthening is best-effort: on a solver timeout, fall back to the unstrengthened result.
+                        RestartSession();
+                        lemmasFor.Clear();
+                        _strengthenedSets.Remove(actor.Name);
+                        Notes.Add($"{actor.Name}: lemma search abandoned ({ex.Message})");
+                    }
+                }
+
+                foreach (var f in failing)
+                {
+                    var subject = $"{actor.Name}.{f.Name}";
+                    if (lemmasFor.TryGetValue(f.Name, out var lemmas))
+                    {
+                        results.Add(new InductionObligation("invariant", subject, InductionStatus.ProvedWithLemmas,
+                            $"Not inductive as stated, but proven for all reachable states with {lemmas.Count} solver-checked auxiliary lemma(s). " +
+                            "Add them to the verify block to make the proof self-contained.",
+                            Cti: ctis[f.Name], SuggestedLemmas: lemmas));
+                        continue;
+                    }
+                    var trace = Bmc(actor, f, out var bmcNote);
+                    if (trace is not null)
+                    {
+                        results.Add(new InductionObligation("invariant", subject, InductionStatus.Violated,
+                            $"Real bug: reachable from the initial state in {trace.Count} step(s) with unbounded payload values.",
+                            Cti: ctis[f.Name], Trace: trace));
+                    }
+                    else
+                    {
+                        results.Add(new InductionObligation("invariant", subject, InductionStatus.NotInductive,
+                            $"Counterexample to induction (the pre-state satisfies every proven invariant). {bmcNote} " +
+                            "Strengthen the invariant (or add a lemma that rules out the pre-state) and re-run.",
+                            Cti: ctis[f.Name]));
+                    }
+                }
+            }
+            catch (SmtSolverException ex)
+            {
+                RestartSession();
+                foreach (var inv in baseOk.Where(i => results.All(r => r.Subject != $"{actor.Name}.{i.Name}")))
+                    results.Add(new InductionObligation("invariant", $"{actor.Name}.{inv.Name}", InductionStatus.Unknown, "Solver error: " + ex.Message));
+                _inductiveSets[actor.Name] = [];
+            }
+            return results;
+        }
+
+        private static string LemmaText(ActorDecl actor, Pred p) => $"forall {p.QuantVar} in {actor.Name}: {AorgExprPrinter.Print(p.Expr)}";
+
+        private static string ReentrancyNote(ActorDecl actor)
+            => actor.IsReentrant || actor.Handlers.Any(h => h.IsReentrant)
+                ? " Reentrant suspension points resume on an arbitrary invariant-satisfying state with pending writes rebased."
+                : "";
+
+        private List<string> LemmaClosure(ActorDecl actor, ActorEnc enc, List<Pred> set, Pred root)
+        {
+            var visited = new HashSet<string>(StringComparer.Ordinal) { root.Name };
+            var queue = new Queue<Pred>([root]);
+            while (queue.Count > 0)
+            {
+                var p = queue.Dequeue();
+                foreach (var dep in Dependencies(enc, set, p))
+                    if (visited.Add(dep)) queue.Enqueue(set.First(s => s.Name == dep));
+            }
+            return set.Where(s => !s.Original && visited.Contains(s.Name)).Select(s => LemmaText(actor, s)).ToList();
+        }
+
+        private string? InitialStateOutsideEncoding(ActorDecl actor)
+        {
+            try
+            {
+                new SymbolicEncoder(spec, new SmtScript()).InitialState(actor);
+                return null;
+            }
+            catch (EncodingUnsupportedException ex)
+            {
+                return ex.Message;
+            }
+        }
+
+        private bool EvalOnInitial(Pred p, ActorInstanceState initial)
+        {
+            try
+            {
+                var env = new Dictionary<string, object?>(StringComparer.Ordinal) { [p.QuantVar] = initial.Fields };
+                return ExprEvaluator.ToBool(ExprEvaluator.Evaluate(p.Expr, env));
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or OverflowException)
+            {
+                return false;
+            }
+        }
+
+        private static string FormatConcrete(object? v) => v switch
+        {
+            null => "null",
+            string s => "\"" + s + "\"",
+            bool b => b ? "true" : "false",
+            IEnumerable<string> set => "{" + string.Join(", ", set.OrderBy(x => x, StringComparer.Ordinal)) + "}",
+            IFormattable f => f.ToString(null, CultureInfo.InvariantCulture),
+            _ => v.ToString() ?? ""
+        };
+
+        // ------------------------------------------------------------ CTI extraction
+
+        private SmtSat CheckSatWith(SymbolicEncoder enc, IReadOnlyList<string> assumptions)
+            => Session.CheckSat(assumptions.Count > 0 ? assumptions.ToList() : null);
+
+        private CtiReport? ExtractCti(ActorDecl actor, List<Pred> proven, Pred target)
+        {
+            var set = proven.Where(p => p.Name != target.Name).Append(target).ToList();
+            var enc = EncodeActor(actor, set, []);
+            if (!enc.Indicators.ContainsKey(target.Name)) return null;
+            foreach (var h in enc.Handlers)
+            {
+                var assumptions = set.Where(p => enc.Indicators.ContainsKey(p.Name)).Select(p => enc.Indicators[p.Name]).Append(h.Goals[target.Name]).ToList();
+                if (CheckSatWith(enc.Encoder, assumptions) != SmtSat.Sat) continue;
+                var universe = Universe(actor);
+                var pre = ReadValues(enc.Script, enc.Pre.Select(kv => (kv.Key, kv.Value)), universe);
+                var keyName = actor.KeyBy?.Name ?? "key";
+                var msg = ReadValues(enc.Script, new[] { (keyName, enc.Key) }.Concat(h.Payload.Fields!.Select(kv => ($"{h.Handler.ParamName}.{kv.Key}", kv.Value))), universe);
+                var effects = ReadValues(enc.Script, h.Run.Observables.Where(o => o.Value.Sort != SSort.Record || o.Value.Fields!.Count > 0), universe);
+                var post = ReadValues(enc.Script, h.Run.Final.Fields.Select(kv => (kv.Key, kv.Value)), universe);
+                return new CtiReport(Describe(h.Handler), pre, msg, effects, post);
+            }
+            return null;
+        }
+
+        private List<string> Universe(ActorDecl actor)
+        {
+            var lits = new SortedSet<string>(StringComparer.Ordinal);
+            foreach (var e in ActorExprs(actor)) CollectStrings(e, lits);
+            foreach (var h in actor.Handlers.Where(h => h.MsgType == ExternalIngressGuard.ApprovalGrantedMsgType))
+                foreach (var s in h.AllowedSources) lits.Add(s);
+            return lits.Take(16).ToList();
+        }
+
+        private IReadOnlyList<ModelBinding> ReadValues(SmtScript script, IEnumerable<(string Name, SVal Value)> items, List<string> universe)
+        {
+            // Only literals already in the encoding can be queried without changing the model.
+            var lits = universe.Where(script.Literals.ContainsKey).ToList();
+            var flat = new List<(string Name, string Term, bool IsSetMember, string? Elem, bool IsStr)>();
+            void Add(string name, SVal v)
+            {
+                switch (v.Sort)
+                {
+                    case SSort.Record:
+                        foreach (var (k, fv) in v.Fields!) Add($"{name}.{k}", fv);
+                        break;
+                    case SSort.Unsupported:
+                        break;
+                    case SSort.Set:
+                        foreach (var u in lits) flat.Add((name, $"(select {v.Term} {script.Literals[u]})", true, u, false));
+                        flat.Add((name, v.Card!, true, null, false));
+                        break;
+                    default:
+                        flat.Add((name, v.Term, false, null, v.Sort == SSort.Str));
+                        break;
+                }
+            }
+            foreach (var (n, v) in items) Add(n, v);
+            var values = Session.GetValues(flat.Select(f => f.Term).ToList());
+
+            // Uninterpreted string values are rendered through the literal they equal (if any).
+            var litNames = script.Literals.ToList();
+            var litValues = flat.Any(f => f.IsStr) ? Session.GetValues(litNames.Select(l => l.Value).ToList()) : [];
+            var byValue = new Dictionary<string, string>(StringComparer.Ordinal);
+            for (int i = 0; i < litValues.Count; i++) byValue.TryAdd(litValues[i].ToString(), litNames[i].Key);
+            var anon = new Dictionary<string, int>(StringComparer.Ordinal);
+            string RenderStr(SExpr v)
+            {
+                var key = v.ToString();
+                if (byValue.TryGetValue(key, out var lit)) return "\"" + lit + "\"";
+                if (!anon.TryGetValue(key, out var n)) anon[key] = n = anon.Count + 1;
+                return $"<string#{n}>";
+            }
+
+            var result = new List<ModelBinding>();
+            var setMembers = new Dictionary<string, (List<string> Members, string Card)>(StringComparer.Ordinal);
+            for (int i = 0; i < flat.Count; i++)
+            {
+                var f = flat[i];
+                if (!f.IsSetMember)
+                {
+                    result.Add(new ModelBinding(f.Name, f.IsStr ? RenderStr(values[i]) : values[i].Render()));
+                    continue;
+                }
+                if (!setMembers.TryGetValue(f.Name, out var sm))
+                {
+                    sm = ([], "");
+                    setMembers[f.Name] = sm;
+                    result.Add(new ModelBinding(f.Name, ""));
+                }
+                if (f.Elem is not null) { if (values[i].TryGetBool(out var b) && b) sm.Members.Add("\"" + f.Elem + "\""); }
+                else setMembers[f.Name] = (sm.Members, values[i].Render());
+            }
+            return result.Select(r =>
+            {
+                if (!setMembers.TryGetValue(r.Name, out var sm)) return r;
+                var known = sm.Members.Count;
+                var more = decimal.TryParse(sm.Card, NumberStyles.Float, CultureInfo.InvariantCulture, out var card) && card > known
+                    ? (known > 0 ? ", …" : "…")
+                    : "";
+                return new ModelBinding(r.Name, "{" + string.Join(", ", sm.Members) + more + "}");
+            }).ToList();
+        }
+        // ------------------------------------------------------------ symbolic BMC from the initial state
+
+        private List<CounterexampleStep>? Bmc(ActorDecl actor, Pred target, out string note)
+        {
+            int depth = Math.Max(1, options.BmcDepth);
+            note = $"No violation is reachable from the initial state within {depth} step(s) (payload values unbounded), so the CTI pre-state may be unreachable.";
+            if (actor.IsReentrant || actor.Handlers.Any(h => h.IsReentrant))
+                note += " (The bounded search explores atomic schedules only; with reentrancy the CTI may still be reachable through interleaved turns.)";
+            try
+            {
+                Session.Reset();
+                var script = new SmtScript();
+                var enc = new SymbolicEncoder(spec, script, solver.Kind != "cvc5");
+                var key = enc.Fresh(SSort.Str, "key");
+                var states = new List<Dictionary<string, SVal>> { enc.InitialState(actor) };
+                var stepInfo = new List<(string Sel, List<(HandlerEnc Enc, string Guard)> Runs)>();
+                int n = actor.Handlers.Count;
+                for (int t = 1; t <= depth; t++)
+                {
+                    var sel = script.Fresh($"sel{t}", "Int");
+                    script.Assert($"(and (>= {sel} (- 1)) (< {sel} {n}))");
+                    var prev = states[^1];
+                    var next = new Dictionary<string, SVal>(prev, StringComparer.Ordinal);
+                    var runs = new List<(HandlerEnc, string)>();
+                    for (int i = 0; i < n; i++)
+                    {
+                        var h = actor.Handlers[i];
+                        var guard = script.Define($"g{t}_{i}", "Bool", $"(= {sel} {i})");
+                        var payload = ShapePayload(actor, h, enc.FreshPayload(_messages.GetValueOrDefault(h.MsgType), $"s{t}.h{i}.{h.ParamName}"));
+                        foreach (var c in PayloadConstraints(actor, h, payload, key, enc))
+                            script.Assert($"(=> {guard} {c})");
+                        // Bug-finding: an atomic (non-interleaved) schedule is always a valid execution.
+                        var run = enc.RunHandler(actor, h with { IsReentrant = false }, prev, key, payload, guard, $"s{t}h{i}", null, _illTyped.ContainsKey(h.MsgType));
+                        // Bug-finding only reports faithfully modelled executions.
+                        script.Assert($"(=> {guard} (not {run.Untrusted}))");
+                        runs.Add((new HandlerEnc { Index = i, Handler = h, Guard = guard, Payload = payload, Run = run }, guard));
+                        foreach (var f in actor.StateFields)
+                            next[f.Name] = enc.MergeVal(guard, run.Final.Fields[f.Name], next[f.Name], $"s{t}.{f.Name}");
+                    }
+                    states.Add(next);
+                    stepInfo.Add((sel, runs));
+                }
+                var viol = new List<string>();
+                for (int t = 1; t <= depth; t++)
+                    viol.Add(script.Define($"viol{t}", "Bool", Smt.Not(enc.EncodeStatePredicate(target.Expr, target.QuantVar, states[t]))));
+                script.Assert(Smt.Or(viol));
+                Session.Send(script.Flush());
+                var r = CheckSatWith(enc, []);
+                if (r == SmtSat.Unknown) { note = "Bounded search from the initial state was inconclusive (solver unknown)."; return null; }
+                if (r == SmtSat.Unsat) return null;
+
+                var violVals = Session.GetValues(viol);
+                int firstViol = Enumerable.Range(0, depth).FirstOrDefault(i => violVals[i].TryGetBool(out var b) && b, -1) + 1;
+                if (firstViol == 0)
+                {
+                    note = "Bounded search from the initial state was inconclusive (no violating step in the solver model).";
+                    return null;
+                }
+                var sels = Session.GetValues(stepInfo.Select(s => s.Sel).ToList());
+                var universe = Universe(actor);
+                var trace = new List<CounterexampleStep>();
+                for (int t = 1; t <= firstViol; t++)
+                {
+                    if (!int.TryParse(sels[t - 1].Render(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var si) || si < 0) continue;
+                    var he = stepInfo[t - 1].Runs[si].Enc;
+                    var keyName = actor.KeyBy?.Name ?? "key";
+                    var msg = ReadValues(script, new[] { (keyName, key) }.Concat(he.Payload.Fields!.Select(kv => ($"{he.Handler.ParamName}.{kv.Key}", kv.Value))), universe);
+                    var eff = ReadValues(script, he.Run.Observables, universe);
+                    var st = ReadValues(script, states[t].Select(kv => (kv.Key, kv.Value)), universe);
+                    trace.Add(new CounterexampleStep(Describe(he.Handler), msg, eff, st));
+                }
+                return trace;
+            }
+            catch (EncodingUnsupportedException ex)
+            {
+                note = "Bounded search from the initial state skipped: " + ex.Message;
+                return null;
+            }
+        }
+
+        // ------------------------------------------------------------ candidate lemmas
+
+        private List<Pred> GenerateCandidates(ActorDecl actor, string v, List<Pred> invariants, CtiReport? cti, ActorInstanceState initial)
+        {
+            var exprs = new List<Expr>();
+            var numbers = new SortedSet<double> { 0 };
+            var strings = new SortedSet<string>(StringComparer.Ordinal);
+            foreach (var e in ActorExprs(actor).Concat(invariants.Select(i => i.Expr)))
+            {
+                CollectNumbers(e, numbers);
+                CollectStrings(e, strings);
+            }
+            foreach (var h in actor.Handlers.Where(h => h.MsgType == ExternalIngressGuard.ApprovalGrantedMsgType))
+                foreach (var s in h.AllowedSources) strings.Add(s);
+            var nums = numbers.Take(10).ToList();
+            var strs = strings.Take(10).ToList();
+
+            Expr F(string name) => new MemberExpr(new IdentExpr(v), name);
+            static Expr Num(double d) => new LiteralExpr(d == Math.Floor(d) && Math.Abs(d) < int.MaxValue ? (object)(int)d : d);
+
+            var boolLits = new List<(string Field, Expr Lit)>();
+            var atoms = new List<(string Field, Expr Atom)>();
+            var realFields = new List<string>();
+            foreach (var f in actor.StateFields)
+            {
+                switch (SymbolicEncoder.SortOfType(f.TypeName))
+                {
+                    case SSort.Bool:
+                        boolLits.Add((f.Name, F(f.Name)));
+                        boolLits.Add((f.Name, new UnaryExpr("!", F(f.Name))));
+                        break;
+                    case SSort.Real or SSort.Int:
+                        realFields.Add(f.Name);
+                        foreach (var k in nums)
+                            foreach (var op in new[] { "==", "<=", ">=", ">", "<" })
+                                atoms.Add((f.Name, new BinaryExpr(op, F(f.Name), Num(k))));
+                        break;
+                    case SSort.Str:
+                        atoms.Add((f.Name, new BinaryExpr("==", F(f.Name), new LiteralExpr(""))));
+                        foreach (var s in strs) atoms.Add((f.Name, new BinaryExpr("==", F(f.Name), new LiteralExpr(s))));
+                        break;
+                    case SSort.Set:
+                        atoms.Add((f.Name, new CallExpr("is_empty", [F(f.Name)])));
+                        foreach (var s in strs) atoms.Add((f.Name, new BinaryExpr("in", new LiteralExpr(s), F(f.Name))));
+                        break;
+                }
+            }
+            for (int i = 0; i < realFields.Count; i++)
+                for (int j = 0; j < realFields.Count; j++)
+                {
+                    if (i == j) continue;
+                    if (i < j) atoms.Add((realFields[i], new BinaryExpr("==", F(realFields[i]), F(realFields[j]))));
+                    atoms.Add((realFields[i], new BinaryExpr("<=", F(realFields[i]), F(realFields[j]))));
+                }
+
+            exprs.AddRange(boolLits.Select(b => b.Lit));
+            exprs.AddRange(atoms.Select(a => a.Atom));
+            foreach (var (bf, bl) in boolLits)
+            {
+                foreach (var (af, a) in atoms.Concat(boolLits.Select(b => (b.Field, b.Lit))))
+                    if (af != bf) exprs.Add(new BinaryExpr("implies", bl, a));
+            }
+
+            // Optional external (e.g. LLM) proposals: parsed, then solver-checked like every other candidate.
+            var proposed = new List<Expr>();
+            if (options.CandidateProposer is not null)
+            {
+                try
+                {
+                    var req = new StrengtheningRequest(actor.Name, v, actor.StateFields,
+                        invariants.Select(i => AorgExprPrinter.Print(i.Expr)).ToList(), cti);
+                    foreach (var text in options.CandidateProposer(req) ?? [])
+                    {
+                        if (string.IsNullOrWhiteSpace(text)) continue;
+                        try { proposed.Add(AorgParser.ParseExpression(text.Trim())); }
+                        catch (FormatException ex) { Notes.Add($"{actor.Name}: ignored proposed lemma `{text.Trim()}` ({ex.Message})"); }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Notes.Add($"{actor.Name}: lemma proposer failed ({ex.Message}); continuing with built-in candidates.");
+                }
+            }
+
+            var result = new List<Pred>();
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            int builtIn = 0;
+            foreach (var (e, isProposal) in proposed.Select(e => (e, true)).Concat(exprs.Select(e => (e, false))))
+            {
+                if (!isProposal && builtIn++ >= options.MaxCandidates) break;
+                var text = AorgExprPrinter.Print(e);
+                if (!seen.Add(text)) continue;
+                var p = new Pred($"cand{result.Count}", v, e, false);
+                if (EvalOnInitial(p, initial)) result.Add(p);
+            }
+            return result;
+        }
+
+        private static IEnumerable<Expr> ActorExprs(ActorDecl actor)
+        {
+            static IEnumerable<Expr> Stmt(ActorStmt s) => s switch
+            {
+                RequireStmt r => [r.Condition],
+                StashUntilStmt su => [su.Condition],
+                AssignStmt a => [a.Value],
+                LetDecideStmt ld => ld.Args,
+                LetExternStmt le => le.Args,
+                LetCallStmt lc => lc.Args,
+                EmitStmt em => em.Args,
+                RequestApprovalStmt ra => [ra.RolesExpr],
+                IfStmt i => i.ThenBranch.SelectMany(Stmt).Concat(i.ElseBranch.SelectMany(Stmt)).Prepend(i.Condition),
+                _ => []
+            };
+            return actor.Handlers.SelectMany(h => h.Body.SelectMany(Stmt)).Concat(actor.StateFields.Select(f => f.DefaultValue));
+        }
+
+        private static void CollectNumbers(Expr e, SortedSet<double> acc)
+        {
+            switch (e)
+            {
+                case LiteralExpr l when ExprEvaluator.IsNumeric(l.Value): acc.Add(ExprEvaluator.ToDouble(l.Value)); break;
+                case UnaryExpr u: CollectNumbers(u.Operand, acc); break;
+                case BinaryExpr b: CollectNumbers(b.Left, acc); CollectNumbers(b.Right, acc); break;
+                case CallExpr c: foreach (var a in c.Args) CollectNumbers(a, acc); break;
+                case SetLiteralExpr s: foreach (var a in s.Elements) CollectNumbers(a, acc); break;
+                case MemberExpr m: CollectNumbers(m.Target, acc); break;
+            }
+        }
+
+        private static void CollectStrings(Expr e, SortedSet<string> acc)
+        {
+            switch (e)
+            {
+                case LiteralExpr { Value: string s }: acc.Add(s); break;
+                case UnaryExpr u: CollectStrings(u.Operand, acc); break;
+                case BinaryExpr b: CollectStrings(b.Left, acc); CollectStrings(b.Right, acc); break;
+                case CallExpr c: foreach (var a in c.Args) CollectStrings(a, acc); break;
+                case SetLiteralExpr s:
+                    foreach (var a in s.Elements)
+                    {
+                        if (a is IdentExpr id) acc.Add(id.Name);
+                        CollectStrings(a, acc);
+                    }
+                    break;
+            }
+        }
+
+        // ------------------------------------------------------------ assume / guarantee
+
+        public InductionObligation ProveGuarantee(string domain, DomainContract g)
+        {
+            var subject = $"{domain}.{g.Name}";
+            var dom = spec.Domains.First(d => d.Name == domain);
+            if (!dom.ExportsMsgs.Contains(g.MsgType))
+                Notes.Add($"{subject}: guarantee on {g.MsgType}, which {domain} does not list in `exports`.");
+
+            // Membership is by name, whichever list names the principal: senders are matched to domains the same way
+            // (DomainOf), so every actor and agent a domain lists must have its emits checked.
+            var members = Members(dom);
+            var agentEmitters = spec.Agents.Where(a => members.Contains(a.Name) && a.Emits.Any(e => e.MsgType == g.MsgType)).ToList();
+            if (agentEmitters.Count > 0)
+                return new InductionObligation("guarantee", subject, InductionStatus.Violated,
+                    $"{g.MsgType} is emitted by agent(s) {string.Join(", ", agentEmitters.Select(a => a.Name))}; LLM-produced payloads are unconstrained, " +
+                    "so the guarantee cannot hold. Route the message through a deterministic actor that validates it.");
+
+            var actors = spec.Actors.Where(a => members.Contains(a.Name) && EmitsMessage(a, g.MsgType)).ToList();
+            int sites = 0;
+            var usedLemmas = new List<string>();
+            try
+            {
+                foreach (var actor in actors)
+                {
+                    var proven = _inductiveSets.GetValueOrDefault(actor.Name) ?? [];
+                    var r = CheckEmits(actor, g, proven, out var cti, out var count, out _);
+                    sites += count;
+                    if (r == SmtSat.Sat && options.Strengthen)
+                    {
+                        var strong = StrengthenedSet(actor);
+                        if (strong.Count > proven.Count)
+                        {
+                            try
+                            {
+                                var r2 = CheckEmits(actor, g, strong, out var cti2, out _, out var lemmas);
+                                if (r2 == SmtSat.Unsat) { r = r2; usedLemmas.AddRange(lemmas); }
+                                else cti = cti2 ?? cti;
+                            }
+                            catch (SmtSolverException)
+                            {
+                                // Best-effort: keep the counterexample from the unstrengthened check.
+                                RestartSession();
+                            }
+                        }
+                    }
+                    if (r == SmtSat.Unknown)
+                        return new InductionObligation("guarantee", subject, InductionStatus.Unknown, $"Solver returned unknown for emits in {actor.Name}.");
+                    if (r == SmtSat.Sat)
+                        return new InductionObligation("guarantee", subject, InductionStatus.Violated,
+                            $"{actor.Name} can emit {g.MsgType} violating `{AorgExprPrinter.Print(g.Predicate)}`.", Cti: cti);
+                }
+            }
+            catch (EncodingUnsupportedException ex)
+            {
+                return new InductionObligation("guarantee", subject, InductionStatus.Unsupported, ex.Message);
+            }
+            catch (SmtSolverException ex)
+            {
+                RestartSession();
+                return new InductionObligation("guarantee", subject, InductionStatus.Unknown, "Solver error: " + ex.Message);
+            }
+
+            if (usedLemmas.Count > 0)
+                return new InductionObligation("guarantee", subject, InductionStatus.ProvedWithLemmas,
+                    $"Every {g.MsgType} emitted by {domain} satisfies `{AorgExprPrinter.Print(g.Predicate)}` ({sites} emit site(s)), using solver-checked actor lemmas.",
+                    SuggestedLemmas: usedLemmas.Distinct().ToList());
+            return new InductionObligation("guarantee", subject, InductionStatus.Proved,
+                sites == 0
+                    ? $"{domain} never emits {g.MsgType} (vacuously true)."
+                    : $"Every {g.MsgType} emitted by {domain} satisfies `{AorgExprPrinter.Print(g.Predicate)}` ({sites} emit site(s); all keys, payloads and interleavings).");
+        }
+
+        private List<Pred> StrengthenedSet(ActorDecl actor)
+        {
+            if (_strengthenedSets.TryGetValue(actor.Name, out var s)) return s;
+            var initial = ActorInstanceState.CreateInitial(actor);
+            var proven = _inductiveSets.GetValueOrDefault(actor.Name) ?? [];
+            var quantVar = proven.FirstOrDefault()?.QuantVar ?? "x";
+            var cands = GenerateCandidates(actor, quantVar, proven, null, initial);
+            List<Pred> result;
+            try
+            {
+                var h = Houdini(actor, proven.Concat(cands).ToList());
+                result = h.Unknown || h.Error is not null ? proven : h.Survivors;
+            }
+            catch (SmtSolverException)
+            {
+                RestartSession();
+                result = proven;
+            }
+            _strengthenedSets[actor.Name] = result;
+            return result;
+        }
+
+        private SmtSat CheckEmits(ActorDecl actor, DomainContract g, List<Pred> hypotheses, out CtiReport? cti, out int sites, out List<string> lemmas)
+        {
+            cti = null;
+            sites = 0;
+            lemmas = [];
+            var enc = EncodeActor(actor, hypotheses, []);
+            var all = hypotheses.Where(p => enc.Indicators.ContainsKey(p.Name)).ToList();
+            var assumptions = all.Select(p => enc.Indicators[p.Name]).ToList();
+            var deps = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var h in enc.Handlers)
+            {
+                foreach (var site in h.Run.Emits.Where(e => e.MsgType == g.MsgType))
+                {
+                    if (site.IllTyped is not null) throw new EncodingUnsupportedException(site.IllTyped);
+                    sites++;
+                    var payload = SVal.Record(site.Payload);
+                    var ok = enc.Encoder.EncodeMessagePredicate(g.Predicate, g.QuantifierVar, payload);
+                    var goal = enc.Script.Fresh($"emitgoal_h{h.Index}_{site.Ordinal}", "Bool");
+                    enc.Script.Assert($"(= {goal} (and {h.Guard} {site.PathCondition} (or (not {ok}) {h.Run.Untrusted})))");
+                    Session.Send(enc.Script.Flush());
+                    var r = Session.CheckSat(assumptions.Append(goal).ToList());
+                    if (r == SmtSat.Unsat)
+                    {
+                        var byInd = all.ToDictionary(p => enc.Indicators[p.Name], p => p, StringComparer.Ordinal);
+                        foreach (var lit in Session.GetUnsatCore())
+                            if (byInd.TryGetValue(lit, out var p) && !p.Original) deps.Add(LemmaText(actor, p));
+                        continue;
+                    }
+                    if (r == SmtSat.Sat)
+                    {
+                        var universe = Universe(actor);
+                        var pre = ReadValues(enc.Script, enc.Pre.Select(kv => (kv.Key, kv.Value)), universe);
+                        var msg = ReadValues(enc.Script, h.Payload.Fields!.Select(kv => ($"{h.Handler.ParamName}.{kv.Key}", kv.Value)), universe);
+                        var emitted = ReadValues(enc.Script, h.Run.Observables.Concat(site.Payload.Select(kv => ($"emit {g.MsgType}.{kv.Key}", kv.Value))), universe);
+                        var post = ReadValues(enc.Script, h.Run.Final.Fields.Select(kv => (kv.Key, kv.Value)), universe);
+                        cti = new CtiReport(Describe(h.Handler), pre, msg, emitted, post);
+                    }
+                    return r;
+                }
+            }
+            lemmas = deps.ToList();
+            return SmtSat.Unsat;
+        }
+
+        public InductionObligation DischargeAssumption(Assumption a, List<Assumption> guarantees, Dictionary<(string, string), InductionObligation> status)
+        {
+            var subject = $"{a.Domain}.{a.Contract.Name}";
+            var m = a.Contract.MsgType;
+            var exporters = spec.Domains.Where(d => d.Name != a.Domain && d.ExportsMsgs.Contains(m)).ToList();
+            if (exporters.Count == 0)
+                return new InductionObligation("assumption", subject, InductionStatus.Undischarged,
+                    $"No peer domain exports {m}, so nothing guarantees `{AorgExprPrinter.Print(a.Contract.Predicate)}`.");
+
+            var by = new List<string>();
+            try
+            {
+                foreach (var p in exporters)
+                {
+                    var gs = guarantees.Where(g => g.Domain == p.Name && g.Contract.MsgType == m).ToList();
+                    if (gs.Count == 0)
+                        return new InductionObligation("assumption", subject, InductionStatus.Undischarged,
+                            $"{p.Name} exports {m} without a predicate guarantee, so `{AorgExprPrinter.Print(a.Contract.Predicate)}` is not established.");
+                    var unproven = gs.FirstOrDefault(g => !status[(g.Domain, g.Contract.Name)].Holds);
+                    if (unproven is not null)
+                        return new InductionObligation("assumption", subject, InductionStatus.Undischarged,
+                            $"Relies on {p.Name}.{unproven.Contract.Name}, which is not proven.");
+
+                    Session.Reset();
+                    var script = new SmtScript();
+                    var enc = new SymbolicEncoder(spec, script, solver.Kind != "cvc5");
+                    var msg = enc.FreshPayload(_messages.GetValueOrDefault(m), "m");
+                    foreach (var g in gs) script.Assert(enc.EncodeMessagePredicate(g.Contract.Predicate, g.Contract.QuantifierVar, msg));
+                    script.Assert(Smt.Not(enc.EncodeMessagePredicate(a.Contract.Predicate, a.Contract.QuantifierVar, msg)));
+                    Session.Send(script.Flush());
+                    var r = Session.CheckSat();
+                    if (r == SmtSat.Sat)
+                    {
+                        var vals = ReadValues(script, msg.Fields!.Select(kv => ($"{a.Contract.QuantifierVar}.{kv.Key}", kv.Value)), []);
+                        return new InductionObligation("assumption", subject, InductionStatus.Undischarged,
+                            $"{p.Name}'s guarantee(s) {string.Join(", ", gs.Select(g => g.Contract.Name))} do not entail `{AorgExprPrinter.Print(a.Contract.Predicate)}`; " +
+                            $"counterexample {m}({string.Join(", ", vals.Select(v => $"{v.Name}={v.Value}"))}).");
+                    }
+                    if (r == SmtSat.Unknown)
+                        return new InductionObligation("assumption", subject, InductionStatus.Unknown, "Solver returned unknown for the entailment check.");
+                    by.AddRange(gs.Select(g => $"{p.Name}.{g.Contract.Name}"));
+                }
+            }
+            catch (EncodingUnsupportedException ex)
+            {
+                return new InductionObligation("assumption", subject, InductionStatus.Unsupported, ex.Message);
+            }
+            catch (SmtSolverException ex)
+            {
+                RestartSession();
+                return new InductionObligation("assumption", subject, InductionStatus.Unknown, "Solver error: " + ex.Message);
+            }
+            return new InductionObligation("assumption", subject, InductionStatus.Proved,
+                $"Discharged: entailed by {string.Join(", ", by)} (proven in the producing domain); used to constrain {m} payloads in {a.Domain}.");
+        }
+    }
+
+    /// <summary>Human-readable rendering of a report (used by `aorg prove`).</summary>
+    public static string FormatObligation(InductionObligation o)
+    {
+        var sb = new StringBuilder();
+        if (o.InitialState is { Count: > 0 })
+            sb.AppendLine("    initial state: " + string.Join(", ", o.InitialState.Select(b => $"{b.Name}={b.Value}")));
+        if (o.Cti is { } cti)
+        {
+            sb.AppendLine($"    counterexample to induction — {cti.Handler}");
+            sb.AppendLine("      pre-state : " + string.Join(", ", cti.PreState.Select(b => $"{b.Name}={b.Value}")));
+            sb.AppendLine("      message   : " + string.Join(", ", cti.Message.Select(b => $"{b.Name}={b.Value}")));
+            if (cti.Effects.Count > 0)
+                sb.AppendLine("      effects   : " + string.Join(", ", cti.Effects.Select(b => $"{b.Name}={b.Value}")));
+            sb.AppendLine("      post-state: " + string.Join(", ", cti.PostState.Select(b => $"{b.Name}={b.Value}")));
+        }
+        if (o.Trace is { Count: > 0 })
+        {
+            sb.AppendLine("    reachable trace from the initial state:");
+            for (int i = 0; i < o.Trace.Count; i++)
+            {
+                var s = o.Trace[i];
+                sb.AppendLine($"      step {i + 1}: {s.Handler}");
+                sb.AppendLine("        message: " + string.Join(", ", s.Message.Select(b => $"{b.Name}={b.Value}")));
+                if (s.Effects.Count > 0)
+                    sb.AppendLine("        effects: " + string.Join(", ", s.Effects.Select(b => $"{b.Name}={b.Value}")));
+                sb.AppendLine("        state  : " + string.Join(", ", s.StateAfter.Select(b => $"{b.Name}={b.Value}")));
+            }
+        }
+        if (o.SuggestedLemmas is { Count: > 0 })
+        {
+            sb.AppendLine("    suggested lemmas (solver-checked):");
+            int n = 1;
+            foreach (var l in o.SuggestedLemmas)
+                sb.AppendLine($"      invariant {o.Subject.Split('.').Last()}_Lemma{n++}: always {l}");
+        }
+        return sb.ToString();
+    }
+}

@@ -27,7 +27,7 @@ public sealed record CompositionalVerificationReport(
 /// </summary>
 public static class CompositionalVerifier
 {
-    public static CompositionalVerificationReport Verify(OrgSpec spec, VerifyDecl verify, int maxStatesPerDomain = 15_000)
+    public static CompositionalVerificationReport Verify(OrgSpec spec, VerifyDecl verify, int maxStatesPerDomain = 100_000)
     {
         var sw = Stopwatch.StartNew();
         if (spec.Domains.Count == 0)
@@ -75,6 +75,20 @@ public static class CompositionalVerifier
                     foreach (var p in providers)
                         if (p != d.Name) depAdj[d.Name].Add(p);
                 }
+            }
+        }
+
+        // Predicate assumptions (`assume X: forall m in Msg: P`) are discharged semantically by entailment from peer
+        // predicate guarantees in `aorg prove`; here we only require such a guarantor to exist. They add no cycle edges:
+        // per-message safety contracts compose soundly by induction over message causality.
+        foreach (var d in spec.Domains)
+        {
+            foreach (var c in d.ContractList.Where(c => c.Kind == DomainContract.AssumeKind))
+            {
+                bool guarantor = spec.Domains.Any(p => p.Name != d.Name && p.ExportsMsgs.Contains(c.MsgType)
+                    && p.ContractList.Any(g => g.Kind == DomainContract.GuaranteeKind && g.MsgType == c.MsgType));
+                if (!guarantor)
+                    unmatched.Add($"{d.Name} assumes '{c.Name}' over {c.MsgType} (no peer domain exporting it declares a predicate guarantee)");
             }
         }
 

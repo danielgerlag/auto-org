@@ -19,6 +19,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
     private OrgSpec _spec;
     private OrgStepKernel _kernel;
     private readonly ProofPolicy _proofPolicy;
+    private readonly ProofTrustOptions? _proofTrust;
     private readonly OrgRuntimeConfig _config;
     private readonly List<IOrgModelDriver> _drivers;
     private readonly Dictionary<string, IOrgToolAdapter> _tools;
@@ -116,12 +117,14 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
         IActorStateStore? actorStateStore = null,
         IReminderStore? reminderStore = null,
         TimeProvider? timeProvider = null,
-        IEnumerable<IOrgModelDriver>? modelDrivers = null)
+        IEnumerable<IOrgModelDriver>? modelDrivers = null,
+        ProofTrustOptions? proofTrust = null)
     {
-        bundle.VerifyIntegrity(proofPolicy);
+        bundle.VerifyIntegrity(proofPolicy, proofTrust);
         _bundle = bundle;
         _spec = bundle.Spec;
         _proofPolicy = proofPolicy;
+        _proofTrust = proofTrust;
         _config = config;
         TimeProvider = timeProvider ?? TimeProvider.System;
         _tools = toolAdapters.ToDictionary(t => t.ToolName, StringComparer.Ordinal);
@@ -158,7 +161,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
             && (!string.IsNullOrWhiteSpace(config.ShadowBinding.BundlePath)
                 || !string.IsNullOrWhiteSpace(config.ShadowBinding.TunablesFile)))
         {
-            ShadowRunner = new ShadowEvaluationRunner(_bundle, config.ShadowBinding, config.BaseDirectory, _proofPolicy);
+            ShadowRunner = new ShadowEvaluationRunner(_bundle, config.ShadowBinding, config.BaseDirectory, _proofPolicy, _proofTrust);
         }
         var (tierPricing, toolPricing) = BuildPricingMaps(_spec, config);
         Budgets = new CorrelationBudgetTracker(_spec.Budgets, tierPricing: tierPricing, toolCallPricing: toolPricing);
@@ -318,7 +321,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
             if (drainWait is not null)
                 await drainWait.WaitAsync(ct).ConfigureAwait(false);
 
-            if (!nextBundle.CanHotSwapFrom(_bundle, _proofPolicy, out var reason))
+            if (!nextBundle.CanHotSwapFrom(_bundle, _proofPolicy, _proofTrust, out var reason))
                 throw new OrgBundleIntegrityException(reason);
 
             var prevBundle = _bundle;
@@ -427,7 +430,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
     public IReadOnlyList<string> GetAgentCapabilityToolNames(string agentName)
     {
         var ag = _agents[agentName];
-        return BuildAgentCapabilityTools("inspect", "inspect", ag, () => { }, () => { }).Select(t => t.Name).ToList();
+        return BuildAgentCapabilityTools("inspect", "inspect", ag, null, () => { }, () => { }).Select(t => t.Name).ToList();
     }
 
     public IReadOnlyDictionary<string, object?>? GetActorState(string actorName, string key)
@@ -506,7 +509,8 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
         ct.ThrowIfCancellationRequested();
         if (_actors.TryGetValue(env.Target, out var actor))
         {
-            await DispatchToActorViaKernelAsync(actor, env, ct, descendants);
+            // Payloads arrive from JSON (ingress, persisted batches, cluster forwarding); restore declared field types.
+            await DispatchToActorViaKernelAsync(actor, OrgValueTypes.CoerceEnvelope(env, _messages), ct, descendants);
         }
         else if (_agents.TryGetValue(env.Target, out var agent))
         {
@@ -1134,7 +1138,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
                         EmitNodeStatus(corrId, irr.ToolName, "active", $"{irr.OpName} (idempotent)");
                         var sw = Stopwatch.StartNew();
                         var ctx = new OrgCallContext(corrId, actor.Name, IdempotencyKey: irr.IdempotencyKey);
-                        var res = await tool.InvokeAsync(irr.OpName, ctx, irr.NamedArgs, ct);
+                        var res = await tool.InvokeAsync(irr.OpName, ctx, OrgValueTypes.CoerceToolArgs(_spec, irr.ToolName, irr.OpName, irr.NamedArgs), ct);
                         var afterTool = Budgets.RecordToolCall(corrId, irr.ToolName);
                         outboxActivity?.SetTag("org.budget.usd", afterTool.Snapshot.TotalUsd);
                         outboxActivity?.SetTag("org.budget.breached", afterTool.Snapshot.Breached);
@@ -1305,7 +1309,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
         bool emittedValidMessage = false;
         int toolCallsUsed = 0;
 
-        var aiTools = BuildAgentCapabilityTools(corrId, inboundEnvelopeId, agent, () => emittedValidMessage = true, () => toolCallsUsed++);
+        var aiTools = BuildAgentCapabilityTools(corrId, inboundEnvelopeId, agent, payload, () => emittedValidMessage = true, () => toolCallsUsed++);
 
         var memoryContextLines = new List<string>();
         foreach (var mgb in agent.MemoryGroups)
@@ -1677,10 +1681,37 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
         => "agt_" + ActorStateCodec.Digest("autoorg.agent_emit.v1", agentName, inboundEnvelopeId,
             ordinal.ToString(System.Globalization.CultureInfo.InvariantCulture))[..32];
 
+    /// <summary>
+    /// Pins each outbound <c>Id</c> field to the same-named, non-empty inbound field: fills omitted
+    /// values in place and returns a rejection message when the model chose a different key.
+    /// </summary>
+    internal static string? PinAgentCorrelationKeys(
+        MsgDecl outbound,
+        IReadOnlyDictionary<string, object?>? inboundPayload,
+        IDictionary<string, object?> outMap)
+    {
+        if (inboundPayload is null) return null;
+        foreach (var f in outbound.Fields)
+        {
+            if (!string.Equals(f.TypeName, "Id", StringComparison.Ordinal)) continue;
+            if (!inboundPayload.TryGetValue(f.Name, out var pinnedRaw)) continue;
+            var pinned = pinnedRaw?.ToString();
+            if (string.IsNullOrEmpty(pinned)) continue;
+            outMap.TryGetValue(f.Name, out var givenRaw);
+            var given = givenRaw?.ToString();
+            if (string.IsNullOrEmpty(given))
+                outMap[f.Name] = pinned;
+            else if (!string.Equals(given, pinned, StringComparison.Ordinal))
+                return $"Rejected: field '{f.Name}' is pinned to the inbound correlation key '{pinned}' (got '{given}'). Re-emit with {f.Name}='{pinned}'.";
+        }
+        return null;
+    }
+
     private IList<AITool> BuildAgentCapabilityTools(
         string corrId,
         string inboundEnvelopeId,
         AgentDecl agent,
+        IReadOnlyDictionary<string, object?>? inboundPayload,
         Action markEmitted,
         Action countCall)
     {
@@ -1715,6 +1746,12 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
                         var outMap = new Dictionary<string, object?>(StringComparer.Ordinal);
                         foreach (var f in mdecl.Fields)
                             outMap[f.Name] = ExtractArg(args, f.Name, f.TypeName);
+                        if (_config.PinAgentCorrelationKeys
+                            && PinAgentCorrelationKeys(mdecl, inboundPayload, outMap) is { } rejection)
+                        {
+                            RecordFlight(corrId, $"Agent:{agent.Name}", "AGENT_EMIT_REJECTED", $"{route.MsgType} -> {target}: {rejection}");
+                            return ValueTask.FromResult<object?>(rejection);
+                        }
                         // A redelivered activation re-emits the same ids, so receiving actors dedup the replay.
                         var ordinal = Interlocked.Increment(ref emitOrdinal);
                         EnqueueForCorrelation(new OrgEnvelope(

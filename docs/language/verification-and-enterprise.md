@@ -11,7 +11,7 @@ This page documents the formal verification, closed-loop optimization, cost gove
 
 ## Verification (`verify`)
 
-Declares a bounded model-checking scenario explored exhaustively by `OrgModelChecker` (and compiled to TLA+ by `TlaEmitter` for TLC and Apalache).
+Declares a bounded model-checking scenario explored exhaustively by `OrgModelChecker` (and compiled to TLA+ by `TlaEmitter` for TLC). See [Formal verification](/verification) for how it is checked.
 
 ```aorg
 verify EnterpriseSafety {
@@ -31,11 +31,55 @@ verify EnterpriseSafety {
 
 ### Clauses inside `verify`
 
-- **`bounds { <Name>: { v1, v2, ... } }`**: Finite exploration domains for message fields, `Id`, `Hash`, tool return outcomes, `MaxMailboxes`, `MaxAgentSteps`, `AgentStepCostUsd`, and `AgentStepTokens`.
+- **`bounds { <Name>: { v1, v2, ... } }`**: Exploration scope. See [Bounds and auto-derived domains](#bounds-and-auto-derived-domains).
 - **`world_emit <ExternalName> : <MsgType> -> <TargetActor>`**: Declares an external stimulus injected by the environment during state-space exploration.
 - **`invariant <Name>: always forall <var> in <Actor>: <expr>`**: Safety invariant checked across every reachable state for every instance of `<Actor>`. Inside `<expr>`, `<var>.escalated` checks whether that instance's key has been escalated.
 - **`invariant <Name>: always <expr>`**: Global safety invariant without an actor quantifier, typically over `correlation_cost` or `correlation_tokens`.
-- **`temporal <Name>: eventually forall <var> in <Actor>: <expr>`**: Liveness property checked on terminal states and strongly connected cycles (with weak fairness).
+- **`temporal <Name>: eventually forall <var> in <Actor>: <expr>`**: Liveness property checked on terminal states and strongly connected cycles, under weak fairness per class (below).
+
+#### Fairness
+
+Both the BFS checker and the TLA+ emitter assume weak fairness for the same classes: a step that stays enabled is eventually taken.
+
+- `handler(A, i)`: handler `i` of actor `A` (message, timer and reminder handlers), including resuming its suspended reentrant turns.
+- `drop(A)`: discarding a message addressed to `A` that none of its handlers accept.
+- `agent(G)`: a step of agent `G`.
+- `role(R)`: resolving (approve, reject or SLA-escalate) a pending approval assigned to role `R`.
+- `world(i)`: the inputs of the `i`-th `world_emit` declaration; the per-key caps keep them finite.
+
+Losing an ephemeral timer is not fair, so a property that needs a timer to fire can fail. Use a reminder when it must fire.
+
+### Bounds and auto-derived domains
+
+You don't have to list values for `Int`, `Float`, or `Str` fields. The checker derives each domain from the spec: it follows dataflow through assignments, `emit` arguments, `decide` arguments, judge outputs, and locals, collects every literal and `tunable` endpoint the value is compared against (guards, `if`s, decision rows, invariants, extern `ensures`), and tries one representative per region plus each boundary. For example, if `p.amount_usd <= 100` gates a payment and an invariant talks about `paid_usd > 50`, the domain includes `51` and `101` even if you never wrote them.
+
+Values you list for a message field are **added** to the derived domain; they can't remove derived representatives, and on `Bool`, enum and `Hash` fields they can't remove any of the type's values either. A `Str` field always gets a value that no comparison singles out, and fields compared with each other share two such values so both the equal and unequal cases are tried. Comparisons between two values with a constant offset (`a > b + 5`) get values that far apart, `abs(x) > 5` tries both `5` and `-5`, and `size(s) > 280` (or `len`/`count`) tries strings of length 279, 280 and 281. Bounds on a tool op or extern function name are used exactly, because they state the external system's contract (like `ensures`). Without such bounds, an enum, `Hash` or `Id` result ranges over every value of its type (the `Id` key universe for `Id`). Otherwise an extern's results also include the values where each `result op expr` comparison in its `ensures` flips for the actual arguments; if no tried result satisfies `ensures`, verification fails with `ENSURES_UNSATISFIED` instead of skipping the rest of the turn.
+
+| Bound key | Default | Meaning |
+| :--- | :--- | :--- |
+| `Id`, `Hash` | `{"K1"}`, `{"H1", "H2"}` | Correlation keys and payload hashes. |
+| `<field>` / `<TypeName>` | derived | Extra values for a message field (merged with the derived domain, or with every value of a `Bool`/enum/`Hash` type). |
+| `<tool op>` / `<extern fn>` | derived | Exact return values for that tool op or extern function. |
+| `MaxMailboxes` | `4` | Pending messages (a multiset: identical messages count separately). World inputs and approvals wait while it's full; an actor, timer, reminder or agent step that exceeds it fails with `MailboxLimitExceeded`. |
+| `MaxAgentSteps` | `4` | Agent steps per correlation before the harness escalates. |
+| `MaxWorldInputsPerKey` | `2` | `world_emit` inputs one correlation key can receive per `world_emit`. |
+| `MaxAgentEmitsPerActivation` | `2` | Messages one agent activation may emit before it finishes. |
+| `SymmetryReduction` | `true` | Explore states that differ only by renaming interchangeable `Id` values once (applied only when sound). |
+| `PartialOrderReduction` | `true` | Skip redundant interleavings of independent correlation keys in safety-only checks (applied only when sound). |
+| `AgentKeyPinning` | `true` | Set `{false}` if your runtime disables correlation-key pinning; agents may then emit any `Id`. |
+| `AgentStepCostUsd`, `AgentStepTokens` | `0.25`, `1000` | Cost of one agent step. |
+| `MaxRepeatTicks` | `2` | Repeating timer/reminder firings. |
+| `MaxStates` | `200000` | State budget; exhausting it fails with `StateLimitExceeded`. |
+| `AutoDomains` | `true` | `{false}` uses only listed bounds for bounded fields. The result then only holds for those values; `aorg verify` says so and the proof certificate records `autoDomains: false`. |
+| `FailOnVacuity` | `false` | `{true}` fails verification when an invariant is vacuous (same as `--fail-on-vacuity`). |
+
+Count bounds (`MaxWorldInputsPerKey`, `MaxAgentEmitsPerActivation`, `MaxAgentSteps`, ...) are scope limits. When one actually cuts off exploration, `aorg verify` prints a `Bound:` warning so it's never silent.
+
+### Coverage and vacuity
+
+After a complete exploration, `aorg verify` prints a `[COVER]` line and a warning for each handler that never ran or never got past its guards, each `if` branch never taken, each decision row never selected, and each invariant whose `implies` antecedent never held in any reachable state. A vacuous invariant passes trivially, so treat it as a missing test. Use `--fail-on-vacuity` or `FailOnVacuity: {true}` to make it a failure. `aorg build` records vacuous invariants in the proof certificate, where they block `strict_formal` unless the same invariant is proved unboundedly (see [When is a proof `strict_formal`?](/verification#when-is-a-proof-strict-formal)).
+
+`aorg verify` checks these clauses within `bounds`. `aorg prove` (or `aorg verify --backend induction`) proves every `invariant ... forall <var> in <Actor>` **without bounds** — for all keys, all payload values and all interleavings — by induction over actor turns, prints counterexamples to induction with solver-checked strengthening lemmas, and reports real bugs as traces from the initial state. `bounds` and `world_emit` are not needed for it. Global and `temporal` clauses stay bounded-only. See [Unbounded proofs](/verification#unbounded-proofs-aorg-prove).
 
 ---
 
@@ -87,21 +131,22 @@ budget OrderBudget {
 
 ## Domains (`domain`)
 
-Splits large organizations across versioned `.aorg` bounded-context modules with explicit message/memory boundaries and assume-guarantee contracts verified compositionally by `CompositionalVerifier`.
+Splits large organizations across versioned `.aorg` bounded-context modules with explicit message/memory boundaries and assume-guarantee contracts. `CompositionalVerifier` verifies each domain in isolation (`aorg verify`); `aorg prove` proves predicate contracts unboundedly.
 
 ```aorg
 // File-backed domain (merges declarations from ./domains/intake.aorg)
 domain Intake from "./domains/intake.aorg" {
   exports: [OrderApproved]
-  guarantees: [OrderValidated]
+  // Proven for every OrderApproved that Intake's actors emit
+  guarantee OrderValidated: forall m in OrderApproved: m.amount > 0 && m.amount <= 5000
 }
 
-// Consumer domain assuming peer guarantee
+// Consumer domain: the assumption constrains imported OrderApproved payloads in its proofs
 domain Fulfillment from "./domains/fulfillment.aorg" {
   imports: [OrderApproved]
   exports: [ShipmentDispatched]
-  assumes: [OrderValidated]
-  guarantees: [ShipmentCommitted]
+  assume PositiveOrders: forall m in OrderApproved: m.amount > 0
+  guarantees: [ShipmentCommitted]   // tag-only contract (not proven)
 }
 
 // Inline domain grouping existing actors/agents
@@ -123,6 +168,10 @@ domain Governance {
 | `agents` | - | Agent names belonging to this domain (auto-populated when using `from`). |
 | `assume` | `assumes` | Contract tags that must be discharged by at least one peer domain's `guarantee` (`AORG023`; self-discharge is rejected). |
 | `guarantee` | `guarantees` | Contract tags provided to peer domains. |
+| `guarantee <Name>: forall <m> in <Msg>: <expr>` | - | Predicate contract over an **exported** message (`AORG023`). `aorg prove` proves it at every `emit <Msg>` of the domain's actors (an agent emitting `<Msg>` violates it). The name is also a guarantee tag. |
+| `assume <Name>: forall <m> in <Msg>: <expr>` | - | Predicate contract over an **imported** message; a peer domain exporting `<Msg>` must declare a predicate guarantee (`AORG023`). `aorg prove` discharges it by checking that every exporting peer's proven guarantees entail it, and uses it to constrain `<Msg>` payloads in handlers whose senders all live in such peers. |
+
+Predicate contracts may be circular (domain A assumes what B guarantees and vice versa): each contract is a per-message safety predicate, so the proofs compose by induction over message causality. A legacy `assumes: [X]` naming a peer's predicate `guarantee X: ...` adopts that predicate.
 
 Cyclic `domain ... from "..."` references raise a parse error.
 
@@ -181,4 +230,4 @@ migrate from "1.0.0" {
 | `init` | `init <new_field> = <expr>` | Evaluates `<expr>` against the actor's v1 state fields and assigns the result to `<new_field>`. |
 | `drop` | `drop <old_field>` | Explicitly discards a removed v1 field (must not still exist in the v2 actor state). |
 
-Fields that keep the same name and type across versions are preserved automatically without needing an explicit operation. Processed envelope deduplication IDs and stashed envelopes are always preserved across migration. See `AORG025` in [Diagnostics](/language/expressions-and-diagnostics#static-diagnostic-code-index-aorg001-aorg025).
+Fields that keep the same name and type across versions are preserved automatically without needing an explicit operation. Processed envelope deduplication IDs and stashed envelopes are always preserved across migration. See `AORG025` in [Diagnostics](/language/expressions-and-diagnostics#static-diagnostic-code-index-aorg001-aorg029).

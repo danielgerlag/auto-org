@@ -17,19 +17,23 @@ public static class AorgCliRunner
 {
     private static readonly Dictionary<string, string> CommandUsage = new(StringComparer.OrdinalIgnoreCase)
     {
-        ["verify"] = "aorg verify <spec.aorg> [--emit-tla <dir>] [--backend bfs|tlc|apalache|z3]\n  Run static/taint analysis, tunable interval proofs, assume-guarantee domain composition, and model checking.",
-        ["build"] = "aorg build <spec.aorg> [-o <bundle.orgir.json>] [--backend bfs|tlc|apalache|z3]\n  Verify spec and emit a proof-carrying Plane 1 OrgBundle (`dev_bfs` or `strict_formal`).",
+        ["verify"] = "aorg verify <spec.aorg> [--emit-tla <dir>] [--emit-test <dir>] [--backend bfs|tlc|apalache|z3|induction] [--fail-on-vacuity] [--show-domains] [--trace-json <file>] [--mutate]\n  Run static/taint analysis, tunable interval proofs, assume-guarantee domain composition, and model checking.\n  --emit-test writes each safety/temporal counterexample as <Org>_<Verify>.replay.json plus an xUnit test that replays it against the runtime.\n  `--backend induction` adds unbounded SMT proofs (see `aorg prove`).\n  Counterexamples show each step's guards, state diff, and `.aorg` source line; `--trace-json` writes the structured trace; `--mutate` runs `aorg mutate`.",
+        ["prove"] = ProveCommand.Usage,
+        ["mutate"] = "aorg mutate <spec.aorg> [--verify <Name>] [--operators <op,op,...>] [--max-mutants N] [--max-states N] [--json] [--allow-survivors]\n  Spec mutation testing: mutate guards/statements (drop `require`, flip `<=`, off-by-one, ...) and check verification fails for each mutant.\n  Surviving mutants reveal invariants or bounds without teeth. Exits 1 when mutants survive (unless --allow-survivors).",
+        ["build"] = "aorg build <spec.aorg> [-o <bundle.orgir.json>] [--backend bfs|tlc|apalache|z3|induction] [--sign-key <key.pem>] [--strict]\n  Verify spec and emit a proof-carrying Plane 1 OrgBundle with a proof certificate (`dev_bfs` or `strict_formal`), DSSE-signed with --sign-key or AORG_PROOF_SIGNING_KEY.",
+        ["keygen"] = "aorg keygen [-o <prefix>] [--force]\n  Generate an ECDSA P-256 proof signing key pair (<prefix>.key.pem, <prefix>.pub.pem).",
+        ["verify-bundle"] = "aorg verify-bundle <bundle.orgir.json> [--policy dev|strict|unsafe] [--trusted-key <pub.pem>]... [--reverify]\n  Check a bundle's hashes and proof certificate the way a runtime would (default policy: strict).",
         ["simulate"] = "aorg simulate <spec.aorg> [--world <Name>] [--runs N] [--seed N] [--bindings <aorg.dev.toml>] [--json]\n  Run deterministic seeded Monte Carlo world simulation against OrgStepKernel.",
         ["fetch"] = "aorg fetch <spec.aorg> [--update]\n  Resolve remote `github:` / `https:` imports and skills, pin digests in `aorg.lock`, and populate `.aorg/cache/`.",
         ["skill"] = "aorg skill add <github:...|https://...> [--dir <org-dir>] [--name <SkillName>]\n  Fetch and pin a single remote skill into `aorg.lock` and print its `.aorg` snippet.",
         ["contracts"] = "aorg contracts <spec.aorg> --lang <csharp|python> [-o <output-file>]\n  Project Plane 2 zero-logic DTOs and typed tool/extern interfaces.",
         ["diff"] = "aorg diff <old.aorg> <new.aorg>\n  Compare contract_sha256 & law_sha256 to classify safe hot-swap vs breaking contract redeploy.",
         ["conformance"] = "aorg conformance <spec.aorg> -o <vectors.json>\n  Export golden .NET OrgStepKernel conformance vectors for cross-language runtime parity.",
-        ["replay"] = "aorg replay <bundle.orgir.json> <trace.json>\n  Deterministically replay recorded envelopes through OrgStepKernel and verify invariants.",
+        ["replay"] = "aorg replay <bundle.orgir.json> <trace.json>\n  Deterministically replay recorded envelopes through OrgStepKernel and verify invariants.\naorg replay <scenario.replay.json>\n  Replay a model-checker counterexample (from `aorg verify --emit-test`) against the runtime with scripted agents.\n  Exit code 1 when the violation reproduces, 2 when the replay is inconclusive.",
         ["curate"] = "aorg curate <spec.aorg> [--bindings <aorg.dev.toml>] [--store <MemName>] [--list | --approve <idx|all> | --reject <idx|all>]\n  Inspect quarantine-staged memory proposals and promote or reject entries.",
         ["learn"] = "aorg learn <spec.aorg> --trace <flight.jsonl> --labels <eval.jsonl> [--learn <Name>] [--bindings <toml>] [--out <candidate.toml>] [--apply] [--approved-by <Role>]\n  Run bounded counterfactual replay optimization inside proven tunable [min..max] intervals.",
         ["shadow-report"] = "aorg shadow-report <shadow-diff.jsonl> [--json]\n  Summarize primary vs shadow turn divergences, decision deltas, and outbox intent diffs.",
-        ["certify"] = "aorg certify (--builtin dotnet | --adapter \"<command>\") [--suite <1-11|id>] [--json]\n  Run the 11-suite, 43-check language-agnostic Runtime Certification Harness (TCK).",
+        ["certify"] = "aorg certify (--builtin dotnet | --adapter \"<command>\") [--suite <1-11|id>] [--json]\n  Run the 11-suite, 50-check language-agnostic Runtime Certification Harness (TCK).",
         ["init"] = "aorg init <dir> --target <foundry|langgraph>\n  Scaffold a clean starter autonomous organization project.",
         ["run"] = "aorg run <spec.aorg> [--bindings <aorg.dev.toml>] [--tools-assembly <path.dll>] [--opt k=v] [--mock-tools] [--auto-approve]\n  Execute scenarios for any .aorg spec in the terminal.",
         ["viz"] = "aorg viz <spec.aorg> [--port 5179] [--bindings <aorg.dev.toml>] [--tools-assembly <path.dll>] [--opt k=v] [--mock-tools]\n  Launch the interactive real-time SVG network visualizer.",
@@ -93,7 +97,11 @@ public static class AorgCliRunner
             int exitCode = cmd switch
             {
                 "verify" => await CmdVerifyAsync(rest, stdout, stderr, theme, errTheme),
+                "prove" => CmdProve(rest, stdout, stderr, theme, errTheme, jsonFlag),
+                "mutate" => AorgMutateCommand.Run(rest, stdout, stderr, theme, errTheme),
                 "build" => await CmdBuildAsync(rest, stdout, stderr, theme, errTheme),
+                "keygen" => await CmdKeygenAsync(rest, stdout, stderr),
+                "verify-bundle" => await CmdVerifyBundleAsync(rest, stdout, stderr, theme, errTheme),
                 "fetch" => await CmdFetchAsync(rest, stdout, stderr, theme, ct),
                 "skill" => await CmdSkillAsync(rest, stdout, stderr, ct),
                 "contracts" => await CmdContractsAsync(rest, stdout, stderr),
@@ -158,10 +166,17 @@ public static class AorgCliRunner
         w.WriteLine($"{t.BoldCyan("aorg")} {t.Bold(CliTheme.Version)} {t.Dim("— Autonomous Organization Language CLI (Three-Plane Architecture)")}");
         w.WriteLine();
         w.WriteLine(t.Bold("Verify & Build"));
-        w.WriteLine(Cmd("verify", "<spec.aorg> [--emit-tla <dir>] [--backend bfs|tlc|apalache|z3]"));
+        w.WriteLine(Cmd("verify", "<spec.aorg> [--emit-tla <dir>] [--emit-test <dir>] [--backend bfs|tlc|apalache|z3|induction] [--trace-json <file>] [--mutate]"));
+        w.WriteLine(Cmd("mutate", "<spec.aorg> [--verify <Name>] [--operators <ops>] [--json] [--allow-survivors]"));
         w.WriteLine("      Static/taint checks, tunable interval proofs, domain composition, and model checking.");
-        w.WriteLine(Cmd("build", "<spec.aorg> [-o <bundle.orgir.json>] [--backend bfs|tlc|apalache|z3]"));
+        w.WriteLine(Cmd("prove", "<spec.aorg> [--depth N] [--no-strengthen] [--propose-cmd \"<cmd>\"] [--json]"));
+        w.WriteLine("      Unbounded SMT proofs: inductive actor invariants + assume/guarantee contracts, with CTIs and lemmas.");
+        w.WriteLine(Cmd("build", "<spec.aorg> [-o <bundle.orgir.json>] [--backend bfs|tlc|apalache|z3|induction] [--sign-key <key.pem>] [--strict]"));
         w.WriteLine("      Verify spec and emit a proof-carrying Plane 1 OrgBundle (`dev_bfs` or `strict_formal`).");
+        w.WriteLine(Cmd("keygen", "[-o <prefix>]"));
+        w.WriteLine("      Generate an ECDSA P-256 key pair for signing proof certificates.");
+        w.WriteLine(Cmd("verify-bundle", "<bundle.orgir.json> [--policy dev|strict] [--trusted-key <pub.pem>] [--reverify]"));
+        w.WriteLine("      Check a bundle's hashes and proof certificate the way a runtime would.");
         w.WriteLine(Cmd("contracts", "<spec.aorg> --lang <csharp|python> [-o <output-file>]"));
         w.WriteLine("      Project Plane 2 zero-logic DTOs and typed tool/extern interfaces.");
         w.WriteLine(Cmd("diff", "<old.aorg> <new.aorg>"));
@@ -176,6 +191,8 @@ public static class AorgCliRunner
         w.WriteLine("      Run seeded Monte Carlo simulation (latency percentiles, queue load, mean USD cost).");
         w.WriteLine(Cmd("replay", "<bundle.orgir.json> <trace.json>"));
         w.WriteLine("      Deterministically replay recorded envelopes through OrgStepKernel.");
+        w.WriteLine(Cmd("replay", "<scenario.replay.json>"));
+        w.WriteLine("      Replay a model-checker counterexample against the runtime with scripted agents.");
         w.WriteLine();
         w.WriteLine(t.Bold("Learn, Curate & Certify"));
         w.WriteLine(Cmd("curate", "<spec.aorg> [--bindings <toml>] [--store <Mem>] [--list | --approve <i|all> | --reject <i|all>]"));
@@ -185,7 +202,7 @@ public static class AorgCliRunner
         w.WriteLine(Cmd("shadow-report", "<shadow-diff.jsonl> [--json]"));
         w.WriteLine("      Summarize primary vs shadow turn divergences and outbox deltas.");
         w.WriteLine(Cmd("certify", "(--builtin dotnet | --adapter \"<cmd>\") [--suite <1-11|id>] [--json]"));
-        w.WriteLine("      Run the 11-suite, 43-check Runtime Certification Harness (TCK).");
+        w.WriteLine("      Run the 11-suite, 50-check Runtime Certification Harness (TCK).");
         w.WriteLine(Cmd("conformance", "<spec.aorg> -o <vectors.json>"));
         w.WriteLine("      Export golden OrgStepKernel conformance vectors for cross-runtime parity.");
         w.WriteLine();
@@ -330,13 +347,19 @@ public static class AorgCliRunner
 
     private static async Task<int> CmdVerifyAsync(string[] args, TextWriter stdout, TextWriter stderr, CliTheme t, CliTheme et)
     {
-        if (args.Length < 1) { stderr.WriteLine("Usage: aorg verify <spec.aorg> [--emit-tla <dir>] [--backend bfs|tlc|apalache|z3]"); return 1; }
+        if (args.Length < 1) { stderr.WriteLine("Usage: aorg verify <spec.aorg> [--emit-tla <dir>] [--emit-test <dir>] [--backend bfs|tlc|apalache|z3|induction] [--fail-on-vacuity] [--show-domains] [--trace-json <file>] [--mutate]"); return 1; }
+        if (args.Contains("--mutate"))
+            return AorgMutateCommand.Run(args.Where(a => a != "--mutate").ToArray(), stdout, stderr, t, et);
         var specPath = args[0];
         var emitTlaDir = GetOption(args, "--emit-tla");
+        var emitTestDir = GetOption(args, "--emit-test");
+        var failOnVacuity = args.Contains("--fail-on-vacuity");
+        var showDomains = args.Contains("--show-domains");
+        var traceJsonPath = GetOption(args, "--trace-json");
         var backend = (GetOption(args, "--backend") ?? "bfs").ToLowerInvariant();
-        if (backend is not ("bfs" or "tlc" or "apalache" or "z3"))
+        if (backend is not ("bfs" or "tlc" or "apalache" or "z3" or "induction"))
         {
-            stderr.WriteLine($"Unsupported --backend '{backend}'. Expected bfs, tlc, apalache, or z3.");
+            stderr.WriteLine($"Unsupported --backend '{backend}'. Expected bfs, tlc, apalache, z3, or induction.");
             return 1;
         }
 
@@ -384,37 +407,86 @@ public static class AorgCliRunner
                 stdout.WriteLine($"{t.Cyan("[COMP]")}   {t.Pass()} {t.Dim($"({comp.Domains.Count} domains, total_states={comp.TotalExploredStates}, {comp.ElapsedMs}ms)")}");
             }
 
-            var rep = OrgModelChecker.Verify(spec, v);
+            var rep = OrgModelChecker.Verify(spec, v, failOnVacuity: failOnVacuity);
             stdout.WriteLine($"{t.Cyan("[MODEL]")}  {v.Name}: {(rep.Passed ? t.Pass() : t.Fail())} {t.Dim($"(states={rep.ExploredStates}, transitions={rep.TransitionsExplored}, {rep.ElapsedMs}ms)")}");
+            if (rep.Coverage is { } cov)
+            {
+                stdout.WriteLine($"{t.Cyan("[COVER]")}  handlers={cov.HandlersCompleted}/{cov.HandlersTotal} branches={cov.BranchesTaken}/{cov.BranchesTotal} decision_rows={cov.DecisionRowsHit}/{cov.DecisionRowsTotal} vacuous_invariants={cov.VacuousInvariants.Count}");
+            }
+            foreach (var r in rep.Reductions ?? [])
+                stdout.WriteLine($"{t.Cyan("[REDUCE]")} {r}");
+            foreach (var w in rep.Warnings ?? [])
+                stdout.WriteLine($"  [{t.Warn("WARN")}] {w}");
+            if (showDomains && rep.DerivedDomains is { } dd)
+            {
+                foreach (var (k, dv) in dd.OrderBy(kv => kv.Key, StringComparer.Ordinal))
+                    stdout.WriteLine($"  {t.Dim("[DOMAIN]")} {k} = {dv}");
+            }
             if (emitTlaDir is not null)
             {
                 Directory.CreateDirectory(emitTlaDir);
                 var tlaFile = Path.Combine(emitTlaDir, $"{spec.Name}_{v.Name}.tla");
                 var cfgFile = Path.Combine(emitTlaDir, $"{spec.Name}_{v.Name}.cfg");
-                var content = backend == "apalache"
-                    ? SymbolicBackends.EmitTypedTlaModule(spec, v)
-                    : TlaEmitter.EmitTlaModule(spec, v);
-                await File.WriteAllTextAsync(tlaFile, content);
-                await File.WriteAllTextAsync(cfgFile, TlaEmitter.EmitTlcConfig(spec, v));
-                stdout.WriteLine($"{t.Cyan("[TLA+]")}   Emitted {tlaFile} + {cfgFile}");
+                try
+                {
+                    var content = backend == "apalache"
+                        ? SymbolicBackends.EmitTypedTlaModule(spec, v)
+                        : TlaEmitter.EmitTlaModule(spec, v);
+                    await File.WriteAllTextAsync(tlaFile, content);
+                    await File.WriteAllTextAsync(cfgFile, TlaEmitter.EmitTlcConfig(spec, v));
+                    stdout.WriteLine($"{t.Cyan("[TLA+]")}   Emitted {tlaFile} + {cfgFile}");
+                }
+                catch (TlaEmitException ex)
+                {
+                    stdout.WriteLine($"{t.Cyan("[TLA+]")}   {t.Warn("not emitted")}: {ex.Message}");
+                }
+            }
+            if (emitTestDir is not null && rep.FailureKind is "SafetyInvariant" or "TemporalLiveness" && rep.CounterexampleTrace is { Count: > 0 })
+            {
+                var emitted = CounterexampleTestEmitter.Write(emitTestDir, spec, specPath, rep);
+                stdout.WriteLine($"{t.Cyan("[TEST]")}   Emitted {emitted.ScenarioPath} + {emitted.TestPath}");
+                if (emitted.Scenario.StepsWithoutEvent > 0)
+                    stdout.WriteLine($"  [{t.Warn("WARN")}] {emitted.Scenario.StepsWithoutEvent} counterexample step(s) carry no replayable event; the emitted test is inconclusive until they do.");
             }
             if (!rep.Passed)
             {
                 stderr.WriteLine($"{et.Fail("VIOLATION:")} [{rep.FailureKind}] {et.Bold(rep.ViolatedProperty ?? "")}");
+                var why = OrgModelChecker.ExplainViolation(spec, v, rep);
                 if (rep.CounterexampleTrace is not null)
+                    CounterexampleRenderer.Render(stderr, et, rep.CounterexampleTrace, why, rep.LoopStartIndex);
+                if (traceJsonPath is not null)
                 {
-                    for (int i = 0; i < rep.CounterexampleTrace.Count; i++)
-                        stderr.WriteLine($"  {et.Dim($"Step {i + 1}:")} [{et.Yellow(rep.CounterexampleTrace[i].Principal)}] {rep.CounterexampleTrace[i].Action}");
+                    CounterexampleRenderer.WriteTraceJson(traceJsonPath, rep, why, OrgModelChecker.InitialTraceState(spec, v));
+                    stderr.WriteLine(et.Dim($"  counterexample written to {traceJsonPath} (open the spec with `aorg viz` to animate it)"));
                 }
                 return 1;
             }
             if (backend == "tlc")
             {
                 var tlc = await t.RunWithSpinnerAsync($"Running TLA+ TLC on {v.Name}...", () => Task.Run(() => TlcRunner.VerifyOrgSpec(spec, v, emitTlaDir)));
-                stdout.WriteLine($"{t.Cyan("[TLC]")}    {v.Name}: {(tlc.Passed ? t.Pass() : t.Fail())} {t.Dim($"(generated={tlc.StatesGenerated}, distinct={tlc.DistinctStates}, {tlc.ElapsedMs}ms)")}");
+                stdout.WriteLine($"{t.Cyan("[TLC]")}    {v.Name}: {(tlc.Passed ? t.Pass() : tlc.BackendError is not null ? t.Fail("ERROR") : t.Fail())} {t.Dim($"(generated={tlc.StatesGenerated}, distinct={tlc.DistinctStates}, {tlc.ElapsedMs}ms)")}");
+                if (tlc.BackendError is { } backendError)
+                {
+                    // Not a verdict on the spec: TLC could not check it, so no counterexample is shown.
+                    stderr.WriteLine($"{et.Fail("TLC BACKEND ERROR:")} {backendError}");
+                    if (args.Contains("--verbose") && tlc.RawOutput.Length > 0) stderr.WriteLine(tlc.RawOutput);
+                    return 1;
+                }
                 if (!tlc.Passed)
                 {
-                    stderr.WriteLine($"{et.Fail("TLC VIOLATION:")} {tlc.ViolatedProperty}\n{tlc.RawOutput}");
+                    if (tlc.Counterexample is { } cx)
+                    {
+                        var prop = cx.AorgProperty ?? tlc.ViolatedProperty;
+                        stderr.WriteLine($"{et.Fail("TLC VIOLATION:")} [{cx.FailureKind}] {et.Bold(prop ?? "")}");
+                        var loc = TraceLocator.LocateProperty(v, cx.AorgProperty);
+                        if (loc is not null) stderr.WriteLine(et.Dim($"  property declared at {CounterexampleRenderer.Where(loc)}"));
+                        CounterexampleRenderer.Render(stderr, et, cx.Steps, null, cx.LoopStartIndex);
+                        if (args.Contains("--verbose")) stderr.WriteLine(tlc.RawOutput);
+                    }
+                    else
+                    {
+                        stderr.WriteLine($"{et.Fail("TLC VIOLATION:")} {tlc.ViolatedProperty}\n{tlc.RawOutput}");
+                    }
                     return 1;
                 }
             }
@@ -440,115 +512,70 @@ public static class AorgCliRunner
             }
         }
 
+        if (backend == "induction")
+        {
+            stdout.WriteLine(t.Dim("  Bounded checks above passed; running unbounded inductive proofs..."));
+            if (ProveCommand.Run(spec, ProveCommand.ParseOptions(args, GetOption, stderr), stdout, stderr, t, et, json: false) != 0)
+                return 1;
+        }
+
         totalSw.Stop();
         stdout.WriteLine($"{t.BoldGreen("[OK]")}     All verification checks passed. {t.Dim($"({totalSw.ElapsedMilliseconds}ms)")}");
         return 0;
     }
 
-    private static async Task<int> CmdBuildAsync(string[] args, TextWriter stdout, TextWriter stderr, CliTheme t, CliTheme et)
+    private static int CmdProve(string[] args, TextWriter stdout, TextWriter stderr, CliTheme t, CliTheme et, bool json)
     {
-        if (args.Length < 1) { stderr.WriteLine("Usage: aorg build <spec.aorg> [-o <bundle.orgir.json>] [--backend bfs|tlc|apalache|z3]"); return 1; }
-        var specPath = args[0];
-        var outPath = GetOption(args, "-o") ?? Path.ChangeExtension(specPath, ".orgir.json");
-        var backend = (GetOption(args, "--backend") ?? "bfs").ToLowerInvariant();
-        if (backend is not ("bfs" or "tlc" or "apalache" or "z3"))
-        {
-            stderr.WriteLine($"Unsupported --backend '{backend}'. Expected bfs, tlc, apalache, or z3.");
-            return 1;
-        }
-
-        var src = await File.ReadAllTextAsync(specPath);
-        var spec = AorgParser.ParseFile(specPath);
+        if (args.Length < 1) { stderr.WriteLine("Usage: " + ProveCommand.Usage.Split('\n')[0]); return 1; }
+        var spec = AorgParser.ParseFile(args[0]);
         var diags = StaticAnalyzer.Analyze(spec);
         if (diags.Any(d => d.Severity == "ERROR"))
         {
-            foreach (var d in diags) stderr.WriteLine($"[{d.Severity}] {d.Code}: {d.Message}");
+            foreach (var d in diags.Where(d => d.Severity == "ERROR"))
+                stderr.WriteLine($"  [{et.Fail(d.Severity)}] {et.Bold(d.Code)}: {d.Message}");
+            stderr.WriteLine($"{et.Fail("FAIL:")} Static analysis errors detected.");
+            return 1;
+        }
+        return ProveCommand.Run(spec, ProveCommand.ParseOptions(args, GetOption, stderr), stdout, stderr, t, et, json);
+    }
+
+    private static async Task<int> CmdBuildAsync(string[] args, TextWriter stdout, TextWriter stderr, CliTheme t, CliTheme et)
+    {
+        if (args.Length < 1) { stderr.WriteLine("Usage: aorg build <spec.aorg> [-o <bundle.orgir.json>] [--backend bfs|tlc|apalache|z3|induction] [--sign-key <key.pem>] [--strict]"); return 1; }
+        var specPath = args[0];
+        var outPath = GetOption(args, "-o") ?? Path.ChangeExtension(specPath, ".orgir.json");
+        var backend = (GetOption(args, "--backend") ?? "bfs").ToLowerInvariant();
+        if (!ProofCertifier.Backends.Contains(backend))
+        {
+            stderr.WriteLine($"Unsupported --backend '{backend}'. Expected bfs, tlc, apalache, z3, or induction.");
+            return 1;
+        }
+        var signKeyPath = GetOption(args, "--sign-key") ?? NullIfEmpty(Environment.GetEnvironmentVariable(SigningKeyEnvVar));
+        bool requireStrict = args.Contains("--strict");
+
+        using var signingKey = signKeyPath is null ? null : ProofSigning.LoadPrivateKeyPem(await File.ReadAllTextAsync(signKeyPath));
+
+        var src = await File.ReadAllTextAsync(specPath);
+        var spec = AorgParser.ParseFile(specPath);
+        var result = backend == "bfs"
+            ? ProofCertifier.Certify(spec, backend)
+            : await t.RunWithSpinnerAsync($"Verifying {spec.Name} with {backend}...", () => Task.Run(() => ProofCertifier.Certify(spec, backend)));
+        if (!result.Passed)
+        {
+            foreach (var f in result.Failures) stderr.WriteLine(et.Fail(f));
             return 1;
         }
 
-        var decProofs = DecisionIntervalProver.VerifyAll(spec);
-        if (decProofs.Any(p => !p.Proved))
+        var cert = result.Certificate!;
+        var blockers = cert.StrictFormalBlockers();
+        if (requireStrict && blockers.Count > 0)
         {
-            foreach (var p in decProofs.Where(x => !x.Proved))
-                stderr.WriteLine($"[SMT FAIL] {p.DecisionName}.{p.PropertyName}: {p.Counterexample}");
+            stderr.WriteLine($"{et.Fail("[NOT STRICT]")} --strict requires a strict_formal certificate:");
+            foreach (var b in blockers) stderr.WriteLine($"  - {b}");
             return 1;
         }
 
-        int totalStates = 0, totalTrans = 0;
-        // strict_formal requires an external checker to have passed every verification block.
-        bool externalFormalVerified = backend != "bfs" && spec.Verifications.Count > 0;
-        var provedProps = new List<string>();
-        foreach (var v in spec.Verifications)
-        {
-            if (spec.Domains.Count > 0)
-            {
-                var comp = CompositionalVerifier.Verify(spec, v);
-                if (!comp.Passed)
-                {
-                    stderr.WriteLine($"[COMP FAIL] {v.Name}: unmatched assumptions [{string.Join(", ", comp.UnmatchedAssumptions)}]");
-                    return 1;
-                }
-            }
-            var rep = OrgModelChecker.Verify(spec, v);
-            if (!rep.Passed)
-            {
-                stderr.WriteLine($"[MODEL FAIL] {v.Name}: {rep.ViolatedProperty}");
-                return 1;
-            }
-            if (backend == "tlc")
-            {
-                var tlc = await t.RunWithSpinnerAsync($"Verifying {v.Name} with TLA+ TLC...", () => Task.Run(() => TlcRunner.VerifyOrgSpec(spec, v)));
-                if (!tlc.Passed)
-                {
-                    stderr.WriteLine($"{et.Fail("[TLC FAIL]")} {v.Name}: {tlc.ViolatedProperty}");
-                    return 1;
-                }
-                totalStates += tlc.DistinctStates;
-                totalTrans += tlc.StatesGenerated;
-            }
-            else if (backend == "apalache")
-            {
-                var apa = await t.RunWithSpinnerAsync($"Verifying {v.Name} with Apalache...", () => Task.Run(() => SymbolicBackends.RunApalache(spec, v)));
-                if (!apa.Passed)
-                {
-                    stderr.WriteLine($"{et.Fail("[APALACHE FAIL]")} {v.Name}: {apa.Summary}");
-                    return 1;
-                }
-                externalFormalVerified &= apa.UsedExternalSolver;
-                totalStates += rep.ExploredStates;
-                totalTrans += rep.TransitionsExplored;
-            }
-            else if (backend == "z3")
-            {
-                var z3 = await t.RunWithSpinnerAsync($"Verifying {v.Name} with Z3...", () => Task.Run(() => SymbolicBackends.RunZ3Symbolic(spec, v)));
-                if (!z3.Passed)
-                {
-                    stderr.WriteLine($"{et.Fail("[Z3 FAIL]")} {v.Name}: {z3.Summary}");
-                    return 1;
-                }
-                externalFormalVerified &= z3.UsedExternalSolver;
-                totalStates += rep.ExploredStates;
-                totalTrans += rep.TransitionsExplored;
-            }
-            else
-            {
-                totalStates += rep.ExploredStates;
-                totalTrans += rep.TransitionsExplored;
-            }
-            provedProps.AddRange(v.Invariants.Select(i => i.Name));
-            provedProps.AddRange(v.Temporals.Select(t => t.Name));
-        }
-
-        var tier = externalFormalVerified ? "strict_formal" : "dev_bfs";
-        var prover = (backend, externalFormalVerified) switch
-        {
-            ("tlc", true) => $"aorg/{CliTheme.Version}+TLC",
-            ("apalache", true) => $"aorg/{CliTheme.Version}+Apalache",
-            ("z3", true) => $"aorg/{CliTheme.Version}+Z3",
-            _ => $"aorg/{CliTheme.Version}"
-        };
-        var attest = new ProofAttestation(tier, true, totalStates, totalTrans, provedProps, prover);
-        var bundle = OrgBundle.Build(spec, src, attest);
+        var bundle = ProofCertifier.Seal(spec, src, cert, signingKey);
         var dir = Path.GetDirectoryName(Path.GetFullPath(outPath));
         if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
         await File.WriteAllTextAsync(outPath, bundle.ToManifestJson());
@@ -556,7 +583,88 @@ public static class AorgCliRunner
         stdout.WriteLine($"{t.BoldGreen("Built verified OrgBundle")} -> {t.Bold(outPath)}");
         stdout.WriteLine($"  {t.Dim("contract_sha256:")} {bundle.ContractSha256}");
         stdout.WriteLine($"  {t.Dim("law_sha256     :")} {bundle.LawSha256}");
-        stdout.WriteLine($"  {t.Dim("attestation    :")} {t.Cyan(attest.Tier)} {t.Dim($"({totalStates} states, {provedProps.Count} properties)")}");
+        stdout.WriteLine($"  {t.Dim("ir_sha256      :")} {cert.IrSha256}");
+        stdout.WriteLine($"  {t.Dim("attestation    :")} {t.Cyan(cert.Tier)} {t.Dim($"(engine={cert.Engine}, {cert.Coverage.ExploredStates} states, {cert.Coverage.PropertiesChecked} properties, {cert.Coverage.DecisionsTotal} decision table(s))")}");
+        stdout.WriteLine($"  {t.Dim("signature      :")} {(bundle.Attestation?.Envelope is { } env ? $"DSSE ECDSA-P256 keyid={env.Signatures[0].Keyid[..16]}..." : "unsigned (StrictFormal runtimes must re-verify on load)")}");
+        if (blockers.Count > 0)
+        {
+            stdout.WriteLine($"  {t.Yellow("not strict_formal:")}");
+            foreach (var b in blockers) stdout.WriteLine($"    - {b}");
+        }
+        return 0;
+    }
+
+    private const string SigningKeyEnvVar = "AORG_PROOF_SIGNING_KEY";
+
+    private static string? NullIfEmpty(string? s) => string.IsNullOrWhiteSpace(s) ? null : s;
+
+    private static async Task<int> CmdKeygenAsync(string[] args, TextWriter stdout, TextWriter stderr)
+    {
+        var prefix = GetOption(args, "-o") ?? "aorg-proof";
+        var privPath = prefix + ".key.pem";
+        var pubPath = prefix + ".pub.pem";
+        if (File.Exists(privPath) && !args.Contains("--force"))
+        {
+            stderr.WriteLine($"{privPath} already exists. Pass --force to overwrite.");
+            return 1;
+        }
+        var dir = Path.GetDirectoryName(Path.GetFullPath(privPath));
+        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+        var (priv, pub, keyId) = ProofSigning.GenerateKeyPair();
+        await File.WriteAllTextAsync(privPath, priv);
+        if (!OperatingSystem.IsWindows())
+            File.SetUnixFileMode(privPath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        await File.WriteAllTextAsync(pubPath, pub);
+        stdout.WriteLine($"Generated ECDSA P-256 proof signing key (keyid {keyId})");
+        stdout.WriteLine($"  private: {privPath}  (aorg build --sign-key {privPath})");
+        stdout.WriteLine($"  public : {pubPath}  (trust with {ProofTrustOptions.TrustedKeysEnvVar} or --trusted-key)");
+        return 0;
+    }
+
+    private static async Task<int> CmdVerifyBundleAsync(string[] args, TextWriter stdout, TextWriter stderr, CliTheme t, CliTheme et)
+    {
+        if (args.Length < 1)
+        {
+            stderr.WriteLine("Usage: aorg verify-bundle <bundle.orgir.json> [--policy dev|strict|unsafe] [--trusted-key <pub.pem>]... [--reverify]");
+            return 1;
+        }
+        var policy = (GetOption(args, "--policy") ?? "strict").ToLowerInvariant() switch
+        {
+            "unsafe" or "unsafe_unverified" => ProofPolicy.UnsafeUnverified,
+            "dev" or "dev_bfs" => ProofPolicy.DevBfs,
+            "strict" or "strict_formal" or "production" => ProofPolicy.StrictFormal,
+            var p => throw new ArgumentException($"Unsupported --policy '{p}'. Expected dev, strict, or unsafe.")
+        };
+        var keyPaths = GetOptions(args, "--trusted-key");
+        var trust = keyPaths.Count > 0
+            ? new ProofTrustOptions { TrustedKeys = ProofTrustOptions.LoadKeys(keyPaths) }
+            : ProofTrustOptions.FromEnvironment();
+        if (args.Contains("--reverify")) trust = trust.WithReverification();
+
+        var json = await File.ReadAllTextAsync(args[0]);
+        OrgBundle bundle;
+        try
+        {
+            bundle = OrgBundle.FromManifestJson(json, policy, trust);
+        }
+        catch (OrgBundleIntegrityException ex)
+        {
+            stderr.WriteLine($"{et.Fail("REJECTED")} {ex.Message}");
+            return 1;
+        }
+
+        var (ir, abstraction) = bundle.GetProofDigests();
+        stdout.WriteLine($"{t.BoldGreen("ACCEPTED")} {bundle.Spec.Name} v{bundle.Spec.Version} under ProofPolicy.{policy}");
+        stdout.WriteLine($"  {t.Dim("contract_sha256   :")} {bundle.ContractSha256}");
+        stdout.WriteLine($"  {t.Dim("law_sha256        :")} {bundle.LawSha256}");
+        stdout.WriteLine($"  {t.Dim("ir_sha256         :")} {ir}");
+        stdout.WriteLine($"  {t.Dim("abstraction_sha256:")} {abstraction}");
+        if (bundle.Attestation?.Certificate is { } cert)
+        {
+            stdout.WriteLine($"  {t.Dim("certificate       :")} tier={cert.Tier} engine={cert.Engine} verifier={cert.Verifier.Tool}/{cert.Verifier.Version}");
+            stdout.WriteLine($"  {t.Dim("coverage          :")} {cert.Coverage.VerifyBlocks} verify block(s), {cert.Coverage.PropertiesChecked} properties, {cert.Coverage.ExploredStates} states, {cert.Coverage.DecisionsSkipped} skipped decision(s)");
+        }
+        stdout.WriteLine($"  {t.Dim("signature         :")} {(bundle.Attestation?.Envelope is { } env ? $"{env.Signatures.Count} DSSE signature(s), keyid {env.Signatures.FirstOrDefault()?.Keyid}" : "none")}");
         return 0;
     }
 
@@ -686,7 +794,9 @@ public static class AorgCliRunner
 
     private static async Task<int> CmdReplayAsync(string[] args, TextWriter stdout, TextWriter stderr)
     {
-        if (args.Length < 2) { stderr.WriteLine("Usage: aorg replay <bundle.orgir.json> <trace.json|trace.jsonl>"); return 1; }
+        if (args.Length == 1 || (args.Length > 0 && args[0].EndsWith(CounterexampleScenario.FileSuffix, StringComparison.OrdinalIgnoreCase)))
+            return await CmdReplayCounterexampleAsync(args[0], stdout);
+        if (args.Length < 2) { stderr.WriteLine("Usage: aorg replay <bundle.orgir.json> <trace.json|trace.jsonl> | aorg replay <scenario.replay.json>"); return 1; }
         var bundle = OrgBundle.FromManifestJson(await File.ReadAllTextAsync(args[0]), ProofPolicy.DevBfs);
         var traceRaw = (await File.ReadAllTextAsync(args[1])).Trim();
         var jsonOpts = new JsonSerializerOptions { PropertyNameCaseInsensitive = true };
@@ -766,6 +876,18 @@ public static class AorgCliRunner
 
         stdout.WriteLine($"Replayed {idx} envelope(s) with 0 invariant violations.");
         return 0;
+    }
+
+    private static async Task<int> CmdReplayCounterexampleAsync(string scenarioPath, TextWriter stdout)
+    {
+        var result = await CounterexampleReplayer.ReplayFileAsync(scenarioPath);
+        stdout.Write(result.Describe());
+        return result.Verdict switch
+        {
+            ReplayVerdict.Reproduced => 1,
+            ReplayVerdict.Inconclusive => 2,
+            _ => 0
+        };
     }
 
     private static async Task<int> CmdInitAsync(string[] args, TextWriter stdout, TextWriter stderr)
@@ -992,11 +1114,15 @@ public static class AorgCliRunner
         var attest = new ProofAttestation("dev_bfs", proof?.Passed ?? true, proof?.ExploredStates ?? 0, proof?.TransitionsExplored ?? 0, [], $"aorg/{CliTheme.Version}");
         var bundle = OrgBundle.Build(spec, src, attest);
         var foundryConfig = BuildRuntimeConfig(spec, bindingsPath);
+        // A failing proof still opens the visualizer (unverified dev mode) so its counterexample can be animated.
+        var vizPolicy = proof is { Passed: false } ? ProofPolicy.UnsafeUnverified : ProofPolicy.DevBfs;
+        if (proof is { Passed: false })
+            stderr.WriteLine($"[MODEL] {proof.VerifyName}: FAIL ({proof.ViolatedProperty}) — opening the counterexample player in unverified dev mode.");
 
         var (module, toolAdapters, externs, moduleApproval, modulePresets) = LoadToolModule(spec, toolsAssembly, moduleOpts, mockTools);
 
         var broker = new InteractiveApprovalBroker(moduleApproval ?? new AutoApproveHandler(), interactiveByDefault: true);
-        await using var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, foundryConfig, toolAdapters, broker, externs);
+        await using var engine = new OrgFabricEngine(bundle, vizPolicy, foundryConfig, toolAdapters, broker, externs);
         var tla = spec.Verifications.Count > 0 ? TlaEmitter.EmitTlaModule(spec, spec.Verifications[0]) : "";
         var scenarios = module is not null ? modulePresets : WorldScenarioDeriver.DeriveFromSpec(spec);
 
@@ -1502,6 +1628,14 @@ public static class AorgCliRunner
         for (int i = 0; i < args.Length - 1; i++)
             if (args[i] == flag) return args[i + 1];
         return null;
+    }
+
+    private static List<string> GetOptions(string[] args, string flag)
+    {
+        var values = new List<string>();
+        for (int i = 0; i < args.Length - 1; i++)
+            if (args[i] == flag) values.Add(args[++i]);
+        return values;
     }
 
     private static object? UnwrapJson(object? v) => v is JsonElement je

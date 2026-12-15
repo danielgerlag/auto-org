@@ -230,7 +230,22 @@ public sealed record DomainDecl(
     IReadOnlyList<string> Agents,
     IReadOnlyList<string> Assumes,
     IReadOnlyList<string> Guarantees,
-    string? SourcePath = null);
+    string? SourcePath = null,
+    IReadOnlyList<DomainContract>? Contracts = null)
+{
+    [JsonIgnore]
+    public IReadOnlyList<DomainContract> ContractList => Contracts ?? [];
+}
+
+/// <summary>
+/// Assume/guarantee message contract: `guarantee Name: forall m in Msg: P` (proven for every `Msg` the domain emits)
+/// or `assume Name: forall m in Msg: P` (constrains imported `Msg` payloads; must be entailed by peer guarantees).
+/// </summary>
+public sealed record DomainContract(string Kind, string Name, string QuantifierVar, string MsgType, Expr Predicate)
+{
+    public const string GuaranteeKind = "guarantee";
+    public const string AssumeKind = "assume";
+}
 
 public sealed record WorldFieldDist(
     string FieldName,

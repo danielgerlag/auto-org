@@ -43,7 +43,8 @@ public sealed class ShadowEvaluationRunner
         OrgBundle primaryBundle,
         ShadowBindingEntry binding,
         string? baseDirectory = null,
-        ProofPolicy proofPolicy = ProofPolicy.DevBfs)
+        ProofPolicy proofPolicy = ProofPolicy.DevBfs,
+        ProofTrustOptions? proofTrust = null)
     {
         var root = baseDirectory ?? Directory.GetCurrentDirectory();
         if (!string.IsNullOrWhiteSpace(binding.BundlePath))
@@ -51,7 +52,7 @@ public sealed class ShadowEvaluationRunner
             var bpath = Path.IsPathRooted(binding.BundlePath)
                 ? binding.BundlePath
                 : Path.GetFullPath(Path.Combine(root, binding.BundlePath));
-            _candidateBundle = OrgBundle.FromManifestJson(File.ReadAllText(bpath), proofPolicy);
+            _candidateBundle = OrgBundle.FromManifestJson(File.ReadAllText(bpath), proofPolicy, proofTrust);
         }
         else
         {

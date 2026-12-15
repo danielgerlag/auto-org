@@ -31,6 +31,7 @@ from autoorg_core.bindings import load_bindings, validate_bindings_config, valid
 from autoorg_core.budget import BudgetSnapshot, CorrelationBudgetTracker
 from autoorg_core.bundle import OrgBundleIntegrityError, ProofPolicy, can_hot_swap, verify_bundle_integrity
 from autoorg_core.kernel import ActorInstanceState, OrgEnvelope, PythonOrgStepKernel
+from autoorg_core.value_types import coerce_payload, coerce_state_fields, coerce_tool_args
 from autoorg_core.memory_backends import ScopedMemoryBroker
 from autoorg_core.schedulers import (
     ActorTimerScheduler,
@@ -124,9 +125,12 @@ class AutoOrgLangGraphEngine:
         reminder_store: ReminderStore | None = None,
         clock: Callable[[], float] | None = None,
         proof_policy: ProofPolicy | str = ProofPolicy.DEV_BFS,
+        pin_agent_correlation_keys: bool = True,
+        proof_trusted_keys: list[Any] | None = None,
     ):
-        verify_bundle_integrity(bundle, proof_policy)
+        verify_bundle_integrity(bundle, proof_policy, proof_trusted_keys)
         self._proof_policy = proof_policy
+        self._proof_trusted_keys = proof_trusted_keys
         self.bundle = bundle
         self.ir = bundle["ir"]
         bpath = Path(bindings_path).resolve()
@@ -258,7 +262,7 @@ class AutoOrgLangGraphEngine:
         shadow_cfg = self.bindings.get("shadow") or {}
         if shadow_cfg.get("bundle") or shadow_cfg.get("tunables_file"):
             from autoorg_core.shadow import ShadowEvaluationRunner
-            self.shadow_runner: Any = ShadowEvaluationRunner(bundle, shadow_cfg, base_dir, self.telemetry, proof_policy=self._proof_policy)
+            self.shadow_runner: Any = ShadowEvaluationRunner(bundle, shadow_cfg, base_dir, self.telemetry, proof_policy=self._proof_policy, proof_trusted_keys=self._proof_trusted_keys)
         else:
             self.shadow_runner = None
 
@@ -288,6 +292,7 @@ class AutoOrgLangGraphEngine:
         )
         for entry in self.actor_store.load_all():
             if entry.actor_name in self.actor_states:
+                coerce_state_fields(self.kernel.actors[entry.actor_name], entry.state.fields)
                 self.actor_states[entry.actor_name][entry.key] = entry.state
         self._actor_locks: dict[tuple[str, str], threading.Lock] = {}
         self._actor_locks_guard = threading.Lock()
@@ -339,6 +344,7 @@ class AutoOrgLangGraphEngine:
             vertex_settings=self.vertex_settings,
             github_copilot=self.github_copilot_client,
             github_copilot_settings=self.github_copilot_settings,
+            pin_agent_correlation_keys=pin_agent_correlation_keys,
         )
 
         if checkpointer is not None:
@@ -405,6 +411,7 @@ class AutoOrgLangGraphEngine:
         compactor: Callable[[str, list[dict[str, Any]], dict[str, Any]], list[dict[str, Any]]] | None = None,
         actor_store: ActorStateStore | None = None,
         proof_policy: ProofPolicy | str = ProofPolicy.DEV_BFS,
+        proof_trusted_keys: list[Any] | None = None,
     ) -> AutoOrgLangGraphEngine:
         bundle = json.loads(Path(bundle_path).read_text(encoding="utf-8"))
         return cls(
@@ -418,6 +425,7 @@ class AutoOrgLangGraphEngine:
             compactor=compactor,
             actor_store=actor_store,
             proof_policy=proof_policy,
+            proof_trusted_keys=proof_trusted_keys,
         )
 
     def hot_swap_bundle(
@@ -440,7 +448,7 @@ class AutoOrgLangGraphEngine:
         """
         with self._upgrade_lock:
             effective_policy = proof_policy if proof_policy is not None else self._proof_policy
-            ok, reason = can_hot_swap(self.bundle, next_bundle, effective_policy)
+            ok, reason = can_hot_swap(self.bundle, next_bundle, effective_policy, self._proof_trusted_keys)
             if not ok:
                 raise OrgBundleIntegrityError(f"Hot-swap refused: {reason}")
             next_tunables = validate_tunables(self.bindings, next_bundle)
@@ -473,6 +481,8 @@ class AutoOrgLangGraphEngine:
                         mig = find_migration(next_bundle, src_version)
                         with self._lock_for_actor(aname, akey), self.actor_store.acquire_distributed_lock(aname, akey):
                             fresh = self.actor_store.load_one(aname, akey)
+                            if fresh is not None and aname in self.kernel.actors:
+                                coerce_state_fields(self.kernel.actors[aname], fresh.state.fields)
                             migrated = migrate_actor_state(next_decl, fresh.state if fresh else by_key[akey], mig)
                             self.actor_store.save_state(aname, akey, migrated)
                             by_key[akey] = migrated
@@ -587,7 +597,7 @@ class AutoOrgLangGraphEngine:
                     "org.idempotency_key": ob["idempotency_key"],
                 }):
                     ctx = {"correlation_id": corr_id, "caller_principal": target, "idempotency_key": ob["idempotency_key"]}
-                    res = self.tools[ob["tool_name"]](ob["op_name"], ctx, deepcopy(ob["args"]))
+                    res = self.tools[ob["tool_name"]](ob["op_name"], ctx, coerce_tool_args(self.kernel.tools, ob["tool_name"], ob["op_name"], deepcopy(ob["args"])))
                     self.budgets.record_tool_call(corr_id, ob["tool_name"])
                     self._record_flight(corr_id, f"Tool:{ob['tool_name']}.{ob['op_name']}", "OUTBOX_IRREVERSIBLE_CALL", f"idem={ob['idempotency_key']} => {res}")
             elif ob["kind"] == "append_memory":
@@ -1059,16 +1069,19 @@ class AutoOrgLangGraphEngine:
                                 st = active_kernel.create_initial_state(target)
                             else:
                                 fresh = self.actor_store.load_one(target, ekey)
+                                if fresh is not None:
+                                    coerce_state_fields(active_actor, fresh.state.fields)
                                 st = fresh.state if fresh is not None else active_kernel.create_initial_state(target)
                             pre_turn_snapshot = st.clone() if self.shadow_runner is not None else None
 
+                            # Payloads arrive from JSON (ingress, persisted batches, checkpoints); restore declared field types.
                             env = OrgEnvelope(
                                 envelope_id=raw["envelope_id"],
                                 correlation_id=corr_id,
                                 sender=raw["sender"],
                                 target=target,
                                 msg_type=raw["msg_type"],
-                                payload=raw["payload"],
+                                payload=coerce_payload(active_kernel.messages, raw["msg_type"], raw["payload"]),
                             )
                             sess = active_kernel.begin_turn(target, ekey, st, env)
                             step = sess.advance()
@@ -1114,6 +1127,7 @@ class AutoOrgLangGraphEngine:
                                         _acquire_locks()
                                         fresh_after = self.actor_store.load_one(target, ekey)
                                         if fresh_after is not None:
+                                            coerce_state_fields(active_actor, fresh_after.state.fields)
                                             sess.rebase_state(fresh_after.state)
                                 effect_results.append(val)
                                 step = sess.resume(step["continuation_id"], val)

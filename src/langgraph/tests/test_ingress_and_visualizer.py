@@ -121,6 +121,20 @@ def test_python_webhook_ingress_hmac_egress_and_signed_approvals(tmp_path: Path)
             except HTTPError as e:
                 assert e.code == 401
 
+            # 1f. An Int beyond int32 is the client's error (400 invalid_payload) and never reaches the kernel
+            wide_raw = json.dumps({"order_id": "PY-WIDE", "amount_usd": 3_000_000_000}).encode("utf-8")
+            wide_sig = SignedApprovalVerifier.compute_ingress_signature(
+                "ing-sec", "POST", "/ingress/OrderActor/SubmitOrder", "Client", None, None, ts, wide_raw
+            )
+            try:
+                urlopen(Request(f"{srv.base_url}/ingress/OrderActor/SubmitOrder", data=wide_raw, method="POST", headers={
+                    "X-Sender": "Client", "X-AutoOrg-Timestamp": ts, "X-AutoOrg-Signature": wide_sig,
+                }), timeout=5)
+                assert False, "Expected 400 for an Int beyond int32"
+            except HTTPError as e:
+                assert e.code == 400
+                assert "invalid_payload" in e.read().decode("utf-8")
+            assert paid == []
             # 2. Signed ingress parks on Manager interrupt() & posts notification
             sig = SignedApprovalVerifier.compute_ingress_signature(
                 "ing-sec", "POST", "/ingress/OrderActor/SubmitOrder", "Client", "PY-250", "idem-py-250", ts, raw

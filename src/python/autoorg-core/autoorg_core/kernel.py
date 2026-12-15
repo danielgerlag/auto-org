@@ -407,7 +407,12 @@ class PythonOrgStepKernel:
             for inv in v.get("invariants", []):
                 if inv["targetCollection"] != actor_name:
                     continue
-                if not _to_bool(eval_expr(inv["predicate"], {inv["quantifierVar"]: state.fields}, self.tunable_overrides)):
+                try:
+                    holds = _to_bool(eval_expr(inv["predicate"], {inv["quantifierVar"]: state.fields}, self.tunable_overrides))
+                except (ValueError, TypeError, OverflowError, OrgContractViolationError):
+                    # An invariant that cannot be evaluated on the candidate state (e.g. a non-finite operand) does not hold.
+                    holds = False
+                if not holds:
                     return inv["name"]
         return None
 

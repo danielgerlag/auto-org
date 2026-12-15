@@ -309,7 +309,7 @@ org MicroSaaSCompany version "0.1.0" {
     }
 
     on rr: RefundRequest from SupportAgent {
-      require !refund_paid && pending_kind == ""
+      require !refund_paid && !ad_spend_authorized && pending_kind == ""
       let tier = decide RefundTier(rr.amount_usd)
       let avail = call TreasuryLookup.get_available_budget_usd()
       available_budget_usd = avail
@@ -331,7 +331,7 @@ org MicroSaaSCompany version "0.1.0" {
     }
 
     on br: BudgetRequest from CampaignGateActor {
-      require !ad_spend_authorized && pending_kind == ""
+      require !ad_spend_authorized && !refund_paid && pending_kind == ""
       let tier = decide AdSpendTier(br.amount_usd)
       let avail = call TreasuryLookup.get_available_budget_usd()
       available_budget_usd = avail
@@ -382,7 +382,7 @@ org MicroSaaSCompany version "0.1.0" {
       amount_usd: {50, 250}
       ad_spend_usd: {300, 750}
       run_tests: {true, false}
-      get_available_budget_usd: {1000}
+      get_available_budget_usd: {100, 1000}
       MaxMailboxes: {5}
       MaxAgentSteps: {3}
     }

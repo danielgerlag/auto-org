@@ -133,20 +133,23 @@ All other examples (`SimpleSupportDesk`, `MiniSoftwareFactory`, `GitHubSoftwareF
 
 ## 2. Production appliance mode (`--bundle`)
 
-In production, deploy a sealed proof-carrying `.orgir.json` bundle built by `aorg build --backend tlc` in CI:
+In production, deploy a sealed proof-carrying `.orgir.json` bundle built by `aorg build` in CI, signed with a key whose public half the server trusts:
 
 ```bash
+aorg build org.aorg -o org.orgir.json --sign-key ci/aorg-proof.key.pem --strict   # in CI
+
 aorg-server \
   --mode appliance \
   --bundle /app/org.orgir.json \
   --bindings /app/aorg.prod.toml \
+  --trusted-key /app/keys/aorg-proof.pub.pem \
   --cluster rendezvous \
   --cluster-secret "$AORG_CLUSTER_SECRET" \
   --host 0.0.0.0 \
   --port 8080
 ```
 
-- `--bundle` defaults to `--proof-policy strict-formal`, rejecting unverified or dev-only bundles at boot (pass `--proof-policy dev` only for staging/dev bundles).
+- `--bundle` defaults to `--proof-policy strict-formal`, rejecting unverified or dev-only bundles at boot (pass `--proof-policy dev` only for staging/dev bundles). The unsigned `tier` field is never trusted. Strict policy accepts a bundle when its [proof certificate](./verification.md#proof-carrying-bundles-certificates-and-trust) is signed by a `--trusted-key` (repeatable, or `AORG_PROOF_TRUSTED_KEYS`). It also accepts a bundle when the server re-runs the exhaustive BFS model checker on load and gets a `strict_formal` result. That re-verification is on by default. Disable it with `--no-proof-reverify` (or `AORG_PROOF_REVERIFY=false`) to require signatures.
 - All CLI options also accept environment variables (`AORG_MODE`, `AORG_SPEC`, `AORG_BUNDLE`, `AORG_BINDINGS`, `AORG_PROOF_POLICY`, `AORG_CLUSTER`, `AORG_CLUSTER_SECRET`, `AORG_HOST`, `AORG_PORT`, `AORG_ADMIN_PORT`, `AORG_UI`, `AORG_WATCH`, `AORG_MOCK_TOOLS`, `AORG_APPROVALS`, `AORG_ORLEANS_LOCALHOST`, `AORG_SSE_HEARTBEAT_SEC`, `AORG_HEALTHCHECK_URL`, `POD_IP`, `POD_NAME`, `CLUSTER_HEADLESS_HOST`, `ECS_CONTAINER_METADATA_URI_V4`, `ORLEANS_PROVIDER`, `ORLEANS_STORAGE_CONN`, `ORLEANS_TABLE_URI`, `ORLEANS_SILO_PORT`, `ORLEANS_GATEWAY_PORT`).
 - Startup logs the advertised cluster address and where it came from: `--pod-ip`, then `POD_IP`, then the ECS container metadata endpoint `ECS_CONTAINER_METADATA_URI_V4` (`Networks[0].IPv4Addresses[0]`), then the first routable IPv4 on the host. The last resort is `127.0.0.1`. Set `--pod-ip` or `POD_IP` when the automatic choice is not the address peers should dial.
 

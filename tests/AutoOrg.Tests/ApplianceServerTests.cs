@@ -92,6 +92,8 @@ public sealed class ApplianceServerTests
 
             on o: PlaceOrder from Gateway {
               require !settled
+              // No discount can satisfy `ensures` for a negative amount.
+              require o.amount_usd >= 0
               let disc = extern calc_discount(o.amount_usd)
               let net = o.amount_usd - disc
               net_usd = net
@@ -291,6 +293,23 @@ public sealed class ApplianceServerTests
                 Assert.Contains("ENSURES_VIOLATION", errText);
             }
             Assert.Single(payoutCalls); // Still ONLY ORD-LOW-1!
+            // 7b. An Int beyond int32 is the client's error (400 invalid_payload), not a 500, and never reaches the kernel.
+            var wideBody = JsonSerializer.Serialize(new
+            {
+                correlationId = "ORD-WIDE-1",
+                sender = "Gateway",
+                envelopeId = "env-wide-1",
+                payload = new { order_id = "ORD-WIDE-1", amount_usd = 3_000_000_000L }
+            });
+            using (var req = new HttpRequestMessage(HttpMethod.Post, "/v1/ingress/CheckoutActor/PlaceOrder"))
+            {
+                SignIngress(req, wideBody, ingressSecret);
+                req.Content = new StringContent(wideBody, Encoding.UTF8, "application/json");
+                var resp = await http.SendAsync(req);
+                Assert.Equal(HttpStatusCode.BadRequest, resp.StatusCode);
+                Assert.Contains("invalid_payload", await resp.Content.ReadAsStringAsync());
+            }
+            Assert.Single(payoutCalls);
 
             // 8. High-value order ($800 -> net=$720 > $500) parks in Interactive Approval Inbox, rejects unauthorized principal, accepts signed FinanceLead!
             var hiBody = JsonSerializer.Serialize(new
@@ -376,6 +395,7 @@ public sealed class ApplianceServerTests
                   actor ItemActor keyed_by(item_id: Id) {
                     state { total: Int = 0 }
                     on p: Ping from Client {
+                      require p.value >= 0
                       total = total + p.value
                       call SinkApi.record(p.item_id, p.value)
                     }
@@ -495,14 +515,30 @@ public sealed class ApplianceServerTests
             var devBundlePath = Path.Combine(tmpDir, "dev.orgir.json");
             await File.WriteAllTextAsync(devBundlePath, devBundle.ToManifestJson());
 
-            // Default StrictFormal policy MUST reject a dev_bfs bundle!
+            // StrictFormal MUST reject an unsigned bundle when on-load re-verification is disabled and no key is trusted!
             await Assert.ThrowsAsync<OrgBundleIntegrityException>(async () =>
                 await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
                 {
-                    BundlePath = devBundlePath, BindingsPath = bindingsPath, BindHost = "127.0.0.1", Port = GetFreePort()
+                    BundlePath = devBundlePath, BindingsPath = bindingsPath, BindHost = "127.0.0.1", Port = GetFreePort(),
+                    ProofReverify = false, ProofTrustedKeyPaths = []
                 }));
 
-            var strictBundle = OrgBundle.Build(parsed, simpleSpec, new ProofAttestation("strict_formal", true, 5, 5, ["NonNeg"], "TLC"));
+            // A forged unsigned "strict_formal" tier claim is not trusted either.
+            var forgedBundlePath = Path.Combine(tmpDir, "forged.orgir.json");
+            await File.WriteAllTextAsync(forgedBundlePath, OrgBundle.Build(parsed, simpleSpec,
+                new ProofAttestation("strict_formal", true, 5, 5, ["NonNeg"], "TLC")).ToManifestJson());
+            await Assert.ThrowsAsync<OrgBundleIntegrityException>(async () =>
+                await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
+                {
+                    BundlePath = forgedBundlePath, BindingsPath = bindingsPath, BindHost = "127.0.0.1", Port = GetFreePort(),
+                    ProofReverify = false, ProofTrustedKeyPaths = []
+                }));
+
+            using var signingKey = System.Security.Cryptography.ECDsa.Create(System.Security.Cryptography.ECCurve.NamedCurves.nistP256);
+            var trustedKeyPath = Path.Combine(tmpDir, "proof.pub.pem");
+            await File.WriteAllTextAsync(trustedKeyPath, signingKey.ExportSubjectPublicKeyInfoPem());
+            var strictBundle = ProofCertifier.Seal(parsed, simpleSpec, ProofCertifier.Certify(parsed).Certificate!, signingKey);
+            Assert.Equal(ProofTiers.StrictFormal, strictBundle.Attestation!.Tier);
             var strictBundlePath = Path.Combine(tmpDir, "strict.orgir.json");
             await File.WriteAllTextAsync(strictBundlePath, strictBundle.ToManifestJson());
 
@@ -512,6 +548,7 @@ public sealed class ApplianceServerTests
             await using var orlServer = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
             {
                 BundlePath = strictBundlePath, BindingsPath = bindingsPath, ClusterMode = "orleans",
+                ProofReverify = false, ProofTrustedKeyPaths = [trustedKeyPath],
                 OrleansUseLocalhost = true, OrleansSiloPort = siloPort, OrleansGatewayPort = gwPort,
                 BindHost = "127.0.0.1", Port = orlPort, PodIp = "127.0.0.1", PodName = "orl-1"
             });
@@ -1157,6 +1194,28 @@ public sealed class ApplianceServerTests
         {
             try { Directory.Delete(tmpDir, recursive: true); } catch { }
         }
+    }
+
+    [Fact]
+    public void ServerOpenApi_MapsSetFields_ToUniqueItemArrays()
+    {
+        const string src = """
+            org Tags version "1.0.0" {
+              msg Tagged(id: Id, tags: Set<Str>)
+              actor T keyed_by(id: Id) {
+                state { n: Int = 0 }
+                on m: Tagged from Client { n = 1 }
+              }
+            }
+            """;
+        var spec = AorgParser.Parse(src);
+        var bundle = OrgBundle.Build(spec, src);
+        var doc = ServerOpenApi.BuildApplianceDocument(spec, bundle, new AutoOrgServerOptions());
+        var props = doc["components"]!["schemas"]!["Msg_Tagged"]!["properties"]!;
+
+        Assert.Equal("array", props["tags"]!["type"]!.GetValue<string>());
+        Assert.True(props["tags"]!["uniqueItems"]!.GetValue<bool>());
+        Assert.Equal("string", props["tags"]!["items"]!["type"]!.GetValue<string>());
     }
 
     [Fact]

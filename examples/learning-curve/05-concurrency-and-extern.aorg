@@ -43,7 +43,8 @@ org Level05ConcurrencyAndExtern version "0.1.0" {
     on ctx: OrderContext from IntakeActor {
       require !initialized
       initialized = true
-      captured_usd = ctx.captured_usd
+      // Inputs are untrusted: a negative captured amount must never become a negative refund ceiling.
+      captured_usd = max(ctx.captured_usd, 0)
       days_used = ctx.days_used
     }
 

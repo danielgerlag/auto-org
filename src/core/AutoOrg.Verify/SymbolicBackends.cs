@@ -11,7 +11,10 @@ public sealed record SymbolicBackendResult(
     string Summary,
     long ElapsedMs,
     string? EmittedPath = null,
-    bool UsedExternalSolver = false);
+    bool UsedExternalSolver = false,
+    int DecisionsChecked = 0,
+    int DecisionsSkipped = 0,
+    bool Exhaustive = false);
 
 /// <summary>
 /// CI-grade symbolic verification runners (`--backend apalache` and `--backend z3`).
@@ -19,14 +22,19 @@ public sealed record SymbolicBackendResult(
 public static class SymbolicBackends
 {
     /// <summary>
-    /// Emits Apalache Snowcat-compatible TLA+ with valid per-variable `@type:` annotations
-    /// on individual VARIABLE declarations (never invalid prose `@type:` headers).
+    /// Emits the TLA+ module with Snowcat `@type:` annotations on the VARIABLE declarations whose type is fixed
+    /// (counters, `worldFired`, `escalated`, `approvals`). The remaining variables (the `mailboxes` bag of per-message
+    /// payload records, actor state functions, `suspended`) are not annotated: Snowcat cannot type records whose fields
+    /// differ per message type, so the module is not yet a complete Apalache input; see <see cref="UntypedVariables"/>.
     /// </summary>
     public static string EmitTypedTlaModule(OrgSpec spec, VerifyDecl verify)
     {
         var raw = TlaEmitter.EmitTlaModule(spec, verify);
         var lines = raw.Split('\n');
         var sb = new StringBuilder(raw.Length + 512);
+        var untyped = UntypedVariables(raw);
+        if (untyped.Count > 0)
+            sb.AppendLine($"\\* NOTE: not Apalache-checkable yet; no Snowcat type for: {string.Join(", ", untyped)}");
         foreach (var line in lines)
         {
             var trimmed = line.TrimEnd('\r');
@@ -36,14 +44,7 @@ public static class SymbolicBackends
                     .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
                 foreach (var v in varNames)
                 {
-                    var snowcatType = v switch
-                    {
-                        "agentSteps" or "correlationCostCents" or "correlationTokens" or "stepParity" => "Int",
-                        "worldFired" => "Set(Int)",
-                        "escalated" => "Set(Str)",
-                        "approvals" => "Set([actor: Str, key: Str, role: Str, hash: Str])",
-                        _ => null
-                    };
+                    var snowcatType = SnowcatType(v);
                     if (snowcatType is not null)
                         sb.AppendLine($"\\* @type: {snowcatType};");
                     sb.AppendLine($"VARIABLE {v}");
@@ -57,8 +58,27 @@ public static class SymbolicBackends
         return sb.ToString();
     }
 
+    private static string? SnowcatType(string variable) => variable switch
+    {
+        "agentSteps" or "correlationCostCents" or "correlationTokens" or "stepParity" => "Int",
+        "worldFired" => "Set(Int)",
+        "escalated" => "Set(Str)",
+        "approvals" => "Set([actor: Str, key: Str, role: Str, hash: Str])",
+        _ => null
+    };
+
+    /// <summary>VARIABLEs of the emitted module that carry no Snowcat type (Apalache rejects a module with any).</summary>
+    public static IReadOnlyList<string> UntypedVariables(string tlaModule) => tlaModule.Split('\n')
+        .Select(l => l.TrimEnd('\r'))
+        .SelectMany(l => l.StartsWith("VARIABLES ", StringComparison.Ordinal)
+            ? l["VARIABLES ".Length..].Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            : l.StartsWith("VARIABLE ", StringComparison.Ordinal) ? [l["VARIABLE ".Length..].Trim()] : [])
+        .Where(v => SnowcatType(v) is null)
+        .ToList();
+
     /// <summary>
-    /// Emits Apalache Snowcat-typed TLA+ and invokes `apalache-mc check` when installed on PATH.
+    /// Emits the typed TLA+ module and invokes `apalache-mc check` when installed on PATH. Fails clearly, without running
+    /// Apalache, while the module still has variables Snowcat cannot type (see <see cref="EmitTypedTlaModule"/>).
     /// </summary>
     public static SymbolicBackendResult RunApalache(OrgSpec spec, VerifyDecl verify, string? emitDir = null)
     {
@@ -67,8 +87,33 @@ public static class SymbolicBackends
         Directory.CreateDirectory(dir);
         var tlaPath = Path.Combine(dir, $"{spec.Name}_{verify.Name}.tla");
         var cfgPath = Path.Combine(dir, $"{spec.Name}_{verify.Name}.cfg");
-        File.WriteAllText(tlaPath, EmitTypedTlaModule(spec, verify));
+        string typed;
+        try { typed = EmitTypedTlaModule(spec, verify); }
+        catch (TlaEmitException ex)
+        {
+            sw.Stop();
+            return new SymbolicBackendResult("apalache", Passed: false, Available: false,
+                Summary: $"The spec cannot be translated to TLA+ exactly: {ex.Message}", ElapsedMs: sw.ElapsedMilliseconds,
+                EmittedPath: null, UsedExternalSolver: false);
+        }
+        File.WriteAllText(tlaPath, typed);
         File.WriteAllText(cfgPath, TlaEmitter.EmitTlcConfig(spec, verify));
+
+        var untyped = UntypedVariables(typed);
+        if (untyped.Count > 0)
+        {
+            sw.Stop();
+            return new SymbolicBackendResult(
+                "apalache",
+                Passed: false,
+                Available: false,
+                Summary: $"The Apalache backend does not support this module yet: Snowcat cannot type {string.Join(", ", untyped)} " +
+                         "(the mailbox is a bag of records whose payload fields differ per message type). Use `--backend tlc` for an " +
+                         $"exhaustive check. Emitted the partially typed module to {tlaPath}.",
+                ElapsedMs: sw.ElapsedMilliseconds,
+                EmittedPath: tlaPath,
+                UsedExternalSolver: false);
+        }
 
         var apalacheExe = FindOnPath("apalache-mc");
         if (apalacheExe is null)
@@ -164,7 +209,7 @@ public static class SymbolicBackends
         }
 
         // Check if external z3-solver is available to discharge decision tables via real SMT
-        bool usedRealZ3 = TryVerifyWithExternalZ3(spec, out var z3Note, out var z3Failed);
+        bool usedRealZ3 = TryVerifyWithExternalZ3(spec, out var z3Note, out var z3Failed, out var z3Checked, out var z3Skipped);
         sw.Stop();
         if (z3Failed)
         {
@@ -174,7 +219,9 @@ public static class SymbolicBackends
                 Available: true,
                 Summary: $"External Z3 SMT check failed: {z3Note}",
                 ElapsedMs: sw.ElapsedMilliseconds,
-                UsedExternalSolver: true);
+                UsedExternalSolver: true,
+                DecisionsChecked: z3Checked,
+                DecisionsSkipped: z3Skipped);
         }
 
         return new SymbolicBackendResult(
@@ -185,13 +232,17 @@ public static class SymbolicBackends
                 ? $"External Z3 SMT ({z3Note}) + interval proofs ({decProofs.Count} proved) + compositional check ({comp.TotalExploredStates} states across {comp.Domains.Count} domain(s)) passed"
                 : $"Interval proofs ({decProofs.Count} proved) + compositional check ({comp.TotalExploredStates} states across {comp.Domains.Count} domain(s)) passed (built-in prover; install Python `z3-solver` for external SMT attestation)",
             ElapsedMs: sw.ElapsedMilliseconds,
-            UsedExternalSolver: usedRealZ3);
+            UsedExternalSolver: usedRealZ3,
+            DecisionsChecked: z3Checked,
+            DecisionsSkipped: z3Skipped);
     }
 
-    private static bool TryVerifyWithExternalZ3(OrgSpec spec, out string note, out bool failed)
+    private static bool TryVerifyWithExternalZ3(OrgSpec spec, out string note, out bool failed, out int checkedCount, out int skippedCount)
     {
         note = "";
         failed = false;
+        checkedCount = 0;
+        skippedCount = 0;
         var pyExe = FindOnPath("python3") ?? FindOnPath("python");
         if (pyExe is null || spec.Decisions.Count == 0) return false;
 
@@ -225,6 +276,7 @@ public static class SymbolicBackends
                 "    if not r.proved:\n" +
                 "      print(f'{r.property_name}: {r.counterexample}')\n" +
                 "      sys.exit(2)\n" +
+                "print(json.dumps({'checked': checked, 'skipped': skipped}))\n" +
                 "if checked == 0:\n" +
                 "  sys.exit(43)\n" +
                 "print(f'{checked} decision(s) proved' + (f', {skipped} skipped (unsupported SMT encoding)' if skipped else ''))\n";
@@ -250,6 +302,15 @@ public static class SymbolicBackends
             }
             var outTxt = outTask.GetAwaiter().GetResult().Trim();
             var errTxt = errTask.GetAwaiter().GetResult().Trim();
+            var lines = outTxt.Split('\n').Select(l => l.Trim()).ToList();
+            var countsLine = lines.FirstOrDefault(l => l.StartsWith("{\"checked\"", StringComparison.Ordinal));
+            if (countsLine is not null)
+            {
+                using var counts = System.Text.Json.JsonDocument.Parse(countsLine);
+                checkedCount = counts.RootElement.GetProperty("checked").GetInt32();
+                skippedCount = counts.RootElement.GetProperty("skipped").GetInt32();
+                outTxt = string.Join('\n', lines.Where(l => l != countsLine)).Trim();
+            }
             if (proc.ExitCode == 42) return false; // z3 / autoorg_core not installed in system python
             if (proc.ExitCode == 43) return false; // no decision table expressible in the SMT encoding
             if (proc.ExitCode != 0)

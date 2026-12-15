@@ -1,0 +1,536 @@
+using AutoOrg.Core;
+using AutoOrg.Verify.Induction;
+using Xunit;
+
+namespace AutoOrg.Tests;
+
+/// <summary>
+/// Specs that an independent soundness review showed were reported PROVED although the runtime can break them.
+/// Each must now come back as something other than proven (VIOLATED, UNSUPPORTED or UNDISCHARGED).
+/// </summary>
+public sealed class InductiveProofReviewRegressionTests
+{
+    public static TheoryData<string, string, string> FalseProofs => new()
+    {
+        {
+            // `||` short-circuits: `m.n + 1` (which would overflow) is never evaluated when n == int.MaxValue.
+            "short-circuit overflow", "D.NotMax", """
+            org ShortCircuit version "1.0.0" {
+              msg In(id: Id, n: Int)
+              msg Out(v: Int)
+              actor A keyed_by(id: Id) {
+                state { done: Bool = false }
+                on m: In from Ext {
+                  require m.n == 2147483647 || m.n + 1 > 0
+                  emit Out(m.n) -> External
+                }
+              }
+              domain D { actors: [A] exports: [Out] guarantee NotMax: forall o in Out: o.v != 2147483647 }
+            }
+            """
+        },
+        {
+            // `table(first)` never evaluates later rows once an earlier row matches.
+            "decision row overflow", "D.NotMax", """
+            org RowGuard version "1.0.0" {
+              msg In(id: Id, n: Int)
+              msg Out(v: Int)
+              decision Next(x: Int) -> Int by table(first) {
+                when x == 2147483647 => 0
+                when true => x + 1
+              }
+              actor A keyed_by(id: Id) {
+                state { done: Bool = false }
+                on m: In from Ext {
+                  let r = decide Next(m.n)
+                  emit Out(m.n) -> External
+                }
+              }
+              domain D { actors: [A] exports: [Out] guarantee NotMax: forall o in Out: o.v != 2147483647 }
+            }
+            """
+        },
+        {
+            // Decision arguments beyond the declared parameters are never evaluated.
+            "extra decision argument", "D.NotMax", """
+            org ExtraArg version "1.0.0" {
+              msg In(id: Id, n: Int)
+              msg Out(v: Int)
+              decision Id1(x: Int) -> Int by table(first) {
+                when true => x
+              }
+              actor A keyed_by(id: Id) {
+                state { done: Bool = false }
+                on m: In from Ext {
+                  let r = decide Id1(m.n, m.n + 1)
+                  emit Out(r) -> External
+                }
+              }
+              domain D { actors: [A] exports: [Out] guarantee NotMax: forall o in Out: o.v != 2147483647 }
+            }
+            """
+        },
+        {
+            // Math.Round(score, 6) moves large scores by far more than 1e-6.
+            "utility rounding", "D.Exact", """
+            org BigScore version "1.0.0" {
+              msg In(id: Id)
+              msg Out(r: Float)
+              decision Score(a: Int) -> Float by utility {
+                maximize 9781603789786624.0 * linear(a, 0.0..1.0)
+              }
+              actor A keyed_by(id: Id) {
+                state { done: Bool = false }
+                on m: In from Ext {
+                  let r = decide Score(1)
+                  emit Out(r) -> External
+                }
+              }
+              domain D { actors: [A] exports: [Out] guarantee Exact: forall o in Out: o.r == 9781603789786624.0 }
+            }
+            """
+        },
+        {
+            // A missing emit argument leaves the field absent (null) at runtime.
+            "missing emit argument", "D.Typed", """
+            org MissingArg version "1.0.0" {
+              msg In(id: Id)
+              msg Out(id: Id, ok: Bool)
+              actor A keyed_by(id: Id) {
+                state { done: Bool = false }
+                on m: In from Ext { emit Out(m.id) -> External }
+              }
+              domain D { actors: [A] exports: [Out] guarantee Typed: forall o in Out: o.ok == true || o.ok == false }
+            }
+            """
+        },
+        {
+            // A string emitted into an Int field made the consumer's assumption vacuous (`is_empty` of an Int is false).
+            "ill-typed emit makes assumption vacuous", "DC.AlwaysOk", """
+            org IllTyped version "1.0.0" {
+              msg Go(id: Id)
+              msg Mid(id: Id, n: Int)
+              msg Res(ok: Bool)
+              actor P keyed_by(id: Id) {
+                state { done: Bool = false }
+                on g: Go from Ext { emit Mid(g.id, "") -> C }
+              }
+              actor C keyed_by(id: Id) {
+                state { done: Bool = false }
+                on m: Mid from P { emit Res(false) -> External }
+              }
+              domain DP { actors: [P] exports: [Mid] guarantee Blank: forall o in Mid: is_empty(o.n) }
+              domain DC {
+                actors: [C]
+                imports: [Mid]
+                exports: [Res]
+                assume Blank2: forall m in Mid: is_empty(m.n)
+                guarantee AlwaysOk: forall r in Res: r.ok
+              }
+            }
+            """
+        },
+        {
+            // An actor named like a role can send ApprovalGranted with any payload.
+            "role/actor name collision", "D.FromLead", """
+            org Collide version "1.0.0" {
+              msg Go(id: Id)
+              msg ApprovalGranted(id: Id, role: Str, payload_hash: Hash)
+              msg Out(role: Str)
+              role Lead { sla: 4h on_timeout -> default_reject }
+              actor Lead keyed_by(id: Id) {
+                state { done: Bool = false }
+                on g: Go from Ext { emit ApprovalGranted(g.id, "Intruder", "h") -> Gate }
+              }
+              actor Gate keyed_by(id: Id) {
+                state { done: Bool = false }
+                on a: ApprovalGranted from Lead { emit Out(a.role) -> External }
+              }
+              domain D { actors: [Gate] exports: [Out] guarantee FromLead: forall o in Out: o.role == "Lead" }
+            }
+            """
+        },
+        {
+            // Set-typed message fields are delivered as JSON lists, not sets.
+            "set-typed payload field", "DC.HasX", """
+            org SetMat version "1.0.0" {
+              msg Go(id: Id)
+              msg Mid(id: Id, tags: Set<Str>)
+              msg Out(id: Id, tags: Set<Str>)
+              actor P keyed_by(id: Id) {
+                state { done: Bool = false }
+                on g: Go from Ext { emit Mid(g.id, {"a"}) -> C }
+              }
+              actor C keyed_by(id: Id) {
+                state { s: Set<Str> = {"x"} }
+                on m: Mid from P {
+                  s = m.tags
+                  s += "x"
+                  emit Out(m.id, s) -> External
+                }
+              }
+              domain DC { actors: [C] exports: [Out] guarantee HasX: forall o in Out: "x" in o.tags }
+            }
+            """
+        },
+        {
+            // A whole-number Float is delivered as an int, and -int.MinValue == int.MinValue.
+            "float delivered as int", "DC.Positive", """
+            org FloatNeg version "1.0.0" {
+              msg Go(id: Id)
+              msg Mid(id: Id, v: Float)
+              msg Out(v: Float)
+              actor P keyed_by(id: Id) {
+                state { done: Bool = false }
+                on g: Go from Ext { emit Mid(g.id, 0.0 - 2147483648.0) -> C }
+              }
+              actor C keyed_by(id: Id) {
+                state { done: Bool = false }
+                on m: Mid from P {
+                  require m.v < 0.0
+                  emit Out(-m.v) -> External
+                }
+              }
+              domain DC { actors: [C] exports: [Out] guarantee Positive: forall o in Out: o.v > 0.0 }
+            }
+            """
+        },
+        {
+            // Evaluating `o.v + 1` overflows (throws) at int.MaxValue, so the predicate does not hold there.
+            "overflow inside a predicate", "D.Grows", """
+            org PredOverflow version "1.0.0" {
+              msg In(id: Id, n: Int)
+              msg Out(v: Int)
+              actor A keyed_by(id: Id) {
+                state { done: Bool = false }
+                on m: In from Ext { emit Out(m.n) -> External }
+              }
+              domain D { actors: [A] exports: [Out] guarantee Grows: forall o in Out: o.v + 1 > o.v }
+            }
+            """
+        },
+        {
+            // Found by the differential fuzzer (with lazy-evaluation guards disabled): an overflow in the unevaluated
+            // consequent of I1 must not make I1 (a hypothesis for I2) stronger than it is.
+            "overflow in an unevaluated invariant consequent", "A.I2", """
+            org LazyInvariant version "1.0.0" {
+              msg In(id: Id)
+              actor A keyed_by(id: Id) {
+                state { x: Int = 0 y: Int = 0 b: Bool = false s: Str = "A" tags: Set<Str> = {} }
+                on m: In from Ext { tags += s }
+              }
+              verify V {
+                invariant I1: always forall a in A: (max(a.x, a.y) == 2) implies ((size(a.tags) + 1) >= (51 - (0 - 2147483647 - 1)))
+                invariant I2: always forall a in A: ("A" in a.tags) implies a.b
+              }
+            }
+            """
+        },
+        {
+            // I1: an actor listed under `agents:` counted as a covered sender, but its emits were never checked.
+            "actor listed under agents:", "C.LastPos", """
+            org AgMix version "1.0.0" {
+              msg Go(id: Id, v: Int)
+              msg Mid(id: Id, v: Int)
+              actor P keyed_by(id: Id) {
+                state { done: Bool = false }
+                on g: Go from Ext { emit Mid(g.id, g.v) -> C }
+              }
+              actor C keyed_by(id: Id) {
+                state { last: Int = 1 }
+                on m: Mid from P { last = m.v }
+              }
+              domain DP { agents: [P] exports: [Mid] guarantee Pos: forall o in Mid: o.v > 0 }
+              domain DC { actors: [C] imports: [Mid] assume Pos2: forall m in Mid: m.v > 0 }
+              verify V { invariant LastPos: always forall c in C: c.last > 0 }
+            }
+            """
+        },
+        {
+            // I1: an agent sharing an actor's name is a sender the domain vouches for; only the actor was checked.
+            "actor/agent name collision", "C.LastPos", """
+            org Collide2 version "1.0.0" {
+              msg Go(id: Id, v: Int)
+              msg Mid(id: Id, v: Int)
+              role Boss { sla: 4h on_timeout -> default_reject }
+              actor P keyed_by(id: Id) {
+                state { done: Bool = false }
+                on g: Go from Ext { emit Mid(g.id, 1) -> C }
+              }
+              agent P {
+                harness { model: tier("x"), max_turns: 2 }
+                tools: []
+                decisions: []
+                receives: [Go]
+                emits: [Mid -> C]
+                escalates_to: Boss
+                directive: "x"
+              }
+              actor C keyed_by(id: Id) {
+                state { last: Int = 1 }
+                on m: Mid from P { last = m.v }
+              }
+              domain DP { actors: [P] exports: [Mid] guarantee Pos: forall o in Mid: o.v > 0 }
+              domain DC { actors: [C] imports: [Mid] assume Pos2: forall m in Mid: m.v > 0 }
+              verify V { invariant LastPos: always forall c in C: c.last > 0 }
+            }
+            """
+        },
+        {
+            // I2: defaults are not coerced, so `n` starts as the double 1.5 although the step case assumed an Int.
+            "default outside the declared type", "Acc.NotTwoAndHalf", """
+            org DefProbe version "1.0.0" {
+              msg Bump(id: Id)
+              actor Acc keyed_by(id: Id) {
+                state { n: Int = 1.5 }
+                on p: Bump from Ext { n = n + 1 }
+              }
+              verify V { invariant NotTwoAndHalf: always forall x in Acc: x.n != 2.5 }
+            }
+            """
+        },
+        {
+            // I3: Double values are doubles at runtime, and `==` has a 1e-9 tolerance (not transitive).
+            "Double equality is not transitive", "D.Same", """
+            org DoubleEq version "1.0.0" {
+              msg Put(id: Id, v: Double, w: Double, u: Double)
+              msg Out(a: Double, c: Double)
+              actor A keyed_by(id: Id) {
+                state { done: Bool = false }
+                on p: Put from Ext {
+                  require p.v == p.w && p.w == p.u
+                  emit Out(p.v, p.u) -> External
+                }
+              }
+              domain D { actors: [A] exports: [Out] guarantee Same: forall o in Out: o.a == o.c }
+            }
+            """
+        },
+        {
+            // I3: Decimal values are decoded to doubles too.
+            "Decimal equality is not transitive", "D.Same", """
+            org DecimalEq version "1.0.0" {
+              msg Put(id: Id, v: Decimal, w: Decimal, u: Decimal)
+              msg Out(a: Decimal, c: Decimal)
+              actor A keyed_by(id: Id) {
+                state { done: Bool = false }
+                on p: Put from Ext {
+                  require p.v == p.w && p.w == p.u
+                  emit Out(p.v, p.u) -> External
+                }
+              }
+              domain D { actors: [A] exports: [Out] guarantee Same: forall o in Out: o.a == o.c }
+            }
+            """
+        },
+        {
+            // I3: Int64 values beyond the int range are longs that compare through doubles (2^53 + 1 == 2^53),
+            // while their string forms differ.
+            "Int64 compares through doubles", "D.Member", """
+            org LongEq version "1.0.0" {
+              msg Put(id: Id, v: Int64, w: Int64)
+              msg Out(ok: Bool)
+              actor A keyed_by(id: Id) {
+                state { done: Bool = false }
+                on p: Put from Ext {
+                  require p.v == p.w
+                  emit Out(p.w in {p.v}) -> External
+                }
+              }
+              domain D { actors: [A] exports: [Out] guarantee Member: forall o in Out: o.ok }
+            }
+            """
+        },
+        {
+            // I4: two large amounts overflow to +∞, which the runtime refuses as a numeric operand.
+            "double overflow to infinity", "Acc.NonNeg", """
+            org InfProbe version "1.0.0" {
+              msg Add(id: Id, amount: Float)
+              actor Acc keyed_by(id: Id) {
+                state { total: Float = 0.0 }
+                on p: Add from Ext {
+                  require p.amount >= 0.0
+                  total = total + p.amount
+                }
+              }
+              verify V { invariant NonNeg: always forall x in Acc: x.total >= 0.0 }
+            }
+            """
+        },
+        {
+            // I4: an infinite emitted value makes the guarantee's evaluation fail.
+            "infinite emitted value", "D.NonNeg", """
+            org InfEmit version "1.0.0" {
+              msg Add(id: Id, amount: Float)
+              msg Out(v: Float)
+              actor A keyed_by(id: Id) {
+                state { done: Bool = false }
+                on p: Add from Ext {
+                  require p.amount >= 0.0
+                  emit Out(p.amount + p.amount) -> External
+                }
+              }
+              domain D { actors: [A] exports: [Out] guarantee NonNeg: forall o in Out: o.v >= 0.0 }
+            }
+            """
+        },
+        {
+            // I4: a string that does not parse as a number fails numeric evaluation.
+            "non-numeric string as a number", "Acc.Numeric", """
+            org StrNum version "1.0.0" {
+              msg Rename(id: Id, name: Str)
+              actor Acc keyed_by(id: Id) {
+                state { s: Str = "0" }
+                on p: Rename from Ext { s = p.name }
+              }
+              verify V { invariant Numeric: always forall x in Acc: max(x.s, 1.0) >= 1.0 }
+            }
+            """
+        },
+        {
+            // I4: a Bool is never a numeric operand.
+            "bool as a number", "D.Big", """
+            org BoolNum version "1.0.0" {
+              msg In(id: Id, flag: Bool)
+              msg Out(f: Bool)
+              actor A keyed_by(id: Id) {
+                state { done: Bool = false }
+                on m: In from Ext { emit Out(m.flag) -> External }
+              }
+              domain D { actors: [A] exports: [Out] guarantee Big: forall o in Out: max(o.f, 1.0) >= 1.0 }
+            }
+            """
+        },
+    };
+
+    [ExternalZ3Theory]
+    [MemberData(nameof(FalseProofs))]
+    public void ReviewedFalseProofs_AreNoLongerReportedProved(string scenario, string subject, string source)
+    {
+        var report = InductiveInvariantProver.Prove(AorgParser.Parse(source));
+        var ob = Assert.Single(report.Obligations, o => o.Subject == subject);
+        Assert.False(ob.Holds, $"{scenario}: {ob.Status} {ob.Detail}");
+        Assert.False(report.Passed, scenario);
+    }
+
+    [Theory]
+    [InlineData(1e16)]
+    [InlineData(100.0)]
+    [InlineData(1e-9)]
+    [InlineData(-2147483648.0)]
+    [InlineData(1.5e-300)]
+    [InlineData(1.7976931348623157e308)]
+    public void SuggestedLemmaLiterals_ParseBackToTheSameDouble(double value)
+    {
+        // Found by the differential fuzzer: lemmas printed `1E+16`, which .aorg cannot parse, and whole doubles
+        // printed without a '.', which re-parse as Int literals with different (checked int) semantics.
+        var printed = AorgExprPrinter.Print(new BinaryExpr(">=", new IdentExpr("v"), new LiteralExpr(value)));
+        var parsed = Assert.IsType<BinaryExpr>(AorgParser.ParseExpression(printed));
+        var lit = parsed.Right is UnaryExpr { Op: "-", Operand: LiteralExpr inner } ? -(double)inner.Value! : (double)((LiteralExpr)parsed.Right).Value!;
+        Assert.Equal(value, lit);
+    }
+
+    [Fact]
+    public void DomainMembersOfTheWrongKind_AndActorAgentNameCollisions_AreRejected()
+    {
+        const string src = """
+            org Members version "1.0.0" {
+              msg Go(id: Id)
+              role Boss { sla: 4h on_timeout -> default_reject }
+              actor P keyed_by(id: Id) { state { done: Bool = false } on g: Go from Ext { done = true } }
+              actor Q keyed_by(id: Id) { state { done: Bool = false } on g: Go from Ext { done = true } }
+              agent Q {
+                harness { model: tier("x"), max_turns: 2 }
+                tools: []
+                decisions: []
+                receives: [Go]
+                emits: []
+                escalates_to: Boss
+                directive: "x"
+              }
+              agent W {
+                harness { model: tier("x"), max_turns: 2 }
+                tools: []
+                decisions: []
+                receives: [Go]
+                emits: []
+                escalates_to: Boss
+                directive: "x"
+              }
+              domain D { actors: [W] agents: [P] }
+            }
+            """;
+        var diags = StaticAnalyzer.Analyze(AorgParser.Parse(src)).Where(d => d.Code == "AORG023").Select(d => d.Message).ToList();
+        Assert.Contains(diags, m => m.Contains("'Q' is declared as both an actor and an agent", StringComparison.Ordinal));
+        Assert.Contains(diags, m => m.Contains("lists agent 'W' under `actors:`", StringComparison.Ordinal));
+        Assert.Contains(diags, m => m.Contains("lists actor 'P' under `agents:`", StringComparison.Ordinal));
+    }
+
+    [ExternalZ3Fact]
+    public void NumericStringLiterals_AndWholeNumberFloatDefaults_StillProve()
+    {
+        // String literals parse exactly as the runtime parses them, and an int default in a Float field is in the
+        // encoded state space (it behaves as the same whole double).
+        const string src = """
+            org NumLits version "1.0.0" {
+              msg Bump(id: Id, amount: Float)
+              actor Acc keyed_by(id: Id) {
+                state { s: Str = "2.5" total: Float = 0 }
+                on p: Bump from Ext {
+                  require p.amount >= 0.0 && p.amount <= 1.0
+                  total = min(total + p.amount, 100.0)
+                }
+              }
+              verify V {
+                invariant Parsed: always forall x in Acc: x.s >= 2.5
+                invariant Bounded: always forall x in Acc: x.total >= 0.0 && x.total <= 100.0
+              }
+            }
+            """;
+        var report = InductiveInvariantProver.Prove(AorgParser.Parse(src));
+        Assert.All(report.Obligations, o => Assert.True(o.Status == InductionStatus.Proved, $"{o.Subject}: {o.Status} {o.Detail}"));
+        Assert.Equal(2, report.Obligations.Count);
+    }
+
+    [ExternalZ3Fact]
+    public void SameNamedInvariantsInDifferentVerifyBlocks_AreAllChecked()
+    {
+        const string src = """
+            org DupInv version "1.0.0" {
+              msg In(id: Id, n: Int)
+              actor A keyed_by(id: Id) {
+                state { n: Int = 0 }
+                on m: In from Ext { n = m.n }
+              }
+              verify V1 { invariant Inv: always forall a in A: a.n == a.n }
+              verify V2 { invariant Inv: always forall a in A: a.n >= 0 }
+            }
+            """;
+        var report = InductiveInvariantProver.Prove(AorgParser.Parse(src));
+        Assert.Equal(2, report.Obligations.Count);
+        Assert.Equal(InductionStatus.Violated, Assert.Single(report.Obligations, o => o.Subject == "A.Inv@V2").Status);
+        Assert.False(report.Passed);
+    }
+
+    [ExternalZ3Fact]
+    public void ShortCircuitGuards_StillAllowProofsThatDependOnThem()
+    {
+        // The overflow in `m.n + 1` only matters where it is evaluated; here it is guarded and the turn commits.
+        const string src = """
+            org Guarded version "1.0.0" {
+              msg In(id: Id, n: Int)
+              msg Out(v: Int)
+              actor A keyed_by(id: Id) {
+                state { done: Bool = false }
+                on m: In from Ext {
+                  require m.n < 2147483647 && m.n + 1 > 0
+                  emit Out(m.n + 1) -> External
+                }
+              }
+              domain D { actors: [A] exports: [Out] guarantee Positive: forall o in Out: o.v > 0 }
+            }
+            """;
+        var report = InductiveInvariantProver.Prove(AorgParser.Parse(src));
+        Assert.Equal(InductionStatus.Proved, Assert.Single(report.Obligations).Status);
+    }
+}
