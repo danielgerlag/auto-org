@@ -1,0 +1,65 @@
+using System.Text.Json.Nodes;
+using AutoOrg.Core;
+using AutoOrg.Runtime;
+using AutoOrg.Runtime.Maf;
+using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.Logging;
+
+namespace AutoOrg.Server;
+
+/// <summary>
+/// Owner side of a rendezvous `/internal/deliver` hop, shared by the appliance and API mode (`/internal/orgs/{orgId}/deliver`).
+/// A hop that awaits its cascade (a durable inbox with `lane_release = "completed"`, or a per-pod store) drains it before
+/// answering. A receiver-commit hop answers at the owner's commit and delivers the committed batch right after the reply;
+/// when it carries an inbox root, the owner completes the shared entry once that cascade drained. Anything else runs as today.
+/// </summary>
+internal static class ClusterDeliverHop
+{
+    public static async Task RunAsync(
+        OrgFabricEngine engine, IngressInbox? inbox, OrgEnvelope env, Dictionary<string, object?> payload, JsonObject obj,
+        HttpContext ctx, SemaphoreSlim ownerCascade, CancellationToken stopping, ILogger logger)
+    {
+        var receiverCommitOnly = obj["receiverCommitOnly"]?.GetValue<bool>() ?? false;
+        var forwardedIngressRoot = obj["ingressRoot"]?.GetValue<bool>() ?? false;
+        var awaitCascade = obj["awaitCascade"]?.GetValue<bool>() ?? false;
+        var inboxRoot = obj["inboxRoot"]?.GetValue<bool>() ?? false;
+
+        if (awaitCascade && !forwardedIngressRoot)
+        {
+            // A durable inbox waits for this hop's whole cascade, including hops this pod forwards on.
+            var handoff = await engine.SubmitExternalWithHandoffAsync(env, ctx.RequestAborted, awaitForwardedCascade: true).ConfigureAwait(false);
+            ctx.Response.Headers["X-AutoOrg-Outcome"] = handoff.Outcome;
+            await engine.DeliverPendingAsync(handoff, ctx.RequestAborted, awaitForwardedCascade: true).ConfigureAwait(false);
+            return;
+        }
+        if (receiverCommitOnly && !forwardedIngressRoot)
+        {
+            // Return at the owner's commit and deliver its batch right away instead of leaving it to the reaper.
+            var handoff = await engine.SubmitExternalWithHandoffAsync(env, ctx.RequestAborted).ConfigureAwait(false);
+            ctx.Response.Headers["X-AutoOrg-Outcome"] = handoff.Outcome;
+            // A forwarded inbox root is completed here, once its cascade really drained (the shared store's
+            // handed-off sweep covers a crash). A duplicate's cascade belongs to the delivery that committed it.
+            var completeInboxEntry = inboxRoot && inbox is not null && handoff.Outcome != InboxOutcome.DuplicateIgnored;
+            if (handoff.Pending.Count > 0 || completeInboxEntry)
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        await ownerCascade.WaitAsync(stopping).ConfigureAwait(false);
+                        try { await engine.DeliverPendingAsync(handoff, stopping, awaitForwardedCascade: inboxRoot).ConfigureAwait(false); }
+                        finally { ownerCascade.Release(); }
+                        if (completeInboxEntry)
+                            await inbox!.CompleteForwardedRootAsync(env.EnvelopeId, stopping).ConfigureAwait(false);
+                    }
+                    catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException) { }
+                    catch (Exception ex)
+                    {
+                        logger.LogWarning(ex, "Deferred owner cascade for envelopeId={EnvelopeId} to the stale-batch reaper", env.EnvelopeId);
+                    }
+                });
+            return;
+        }
+        await engine.SubmitExternalAsync(env.CorrelationId, env.Sender, env.Target, env.MsgType, payload, env.EnvelopeId, ctx.RequestAborted,
+            receiverCommitOnly: receiverCommitOnly, ingressRoot: forwardedIngressRoot).ConfigureAwait(false);
+    }
+}

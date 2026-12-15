@@ -40,7 +40,7 @@ public sealed class BuiltApplianceServer : IAsyncDisposable
     public required InteractiveApprovalBroker ApprovalBroker { get; init; }
     public OrgClusterRouter? Router { get; init; }
     public Func<CancellationToken, Task<(bool Reloaded, string Detail)>>? TryReloadSpecAsync { get; init; }
-    /// <summary>The durable ingress inbox when `[ingress] inbox` is enabled (fabric appliance only).</summary>
+    /// <summary>The durable ingress inbox when `[ingress] inbox` is enabled (fabric appliance and Orleans; API mode keeps one per mounted org).</summary>
     public IngressInbox? Inbox { get; init; }
 
     private readonly List<IDisposable> _disposables = [];
@@ -599,51 +599,10 @@ public static class ApplianceHostBuilder
                 var payload = ServerJsonHelpers.ConvertPayload(obj["payload"]?.AsObject());
 
                 currentIngressPod.Value = ingress;
-                var receiverCommitOnly = obj["receiverCommitOnly"]?.GetValue<bool>() ?? false;
-                var forwardedIngressRoot = obj["ingressRoot"]?.GetValue<bool>() ?? false;
-                var awaitCascade = obj["awaitCascade"]?.GetValue<bool>() ?? false;
-                var inboxRoot = obj["inboxRoot"]?.GetValue<bool>() ?? false;
                 try
                 {
-                    if (awaitCascade && !forwardedIngressRoot)
-                    {
-                        // A durable inbox waits for this hop's whole cascade, including hops this pod forwards on.
-                        var handoff = await engine.SubmitExternalWithHandoffAsync(
-                            new OrgEnvelope(envId, corrId, sender, target, msgType, payload), ctx.RequestAborted, awaitForwardedCascade: true);
-                        ctx.Response.Headers["X-AutoOrg-Outcome"] = handoff.Outcome;
-                        await engine.DeliverPendingAsync(handoff, ctx.RequestAborted, awaitForwardedCascade: true);
-                    }
-                    else if (receiverCommitOnly && !forwardedIngressRoot)
-                    {
-                        // Return at the owner's commit and deliver its batch right away instead of leaving it to the reaper.
-                        var handoff = await engine.SubmitExternalWithHandoffAsync(
-                            new OrgEnvelope(envId, corrId, sender, target, msgType, payload), ctx.RequestAborted);
-                        ctx.Response.Headers["X-AutoOrg-Outcome"] = handoff.Outcome;
-                        // A forwarded inbox root is completed here, once its cascade really drained (the shared store's
-                        // handed-off sweep covers a crash). A duplicate's cascade belongs to the delivery that committed it.
-                        var completeInboxEntry = inboxRoot && inbox is not null && handoff.Outcome != InboxOutcome.DuplicateIgnored;
-                        if (handoff.Pending.Count > 0 || completeInboxEntry)
-                            _ = Task.Run(async () =>
-                            {
-                                var stopping = app.Lifetime.ApplicationStopping;
-                                try
-                                {
-                                    await ownerCascade.WaitAsync(stopping).ConfigureAwait(false);
-                                    try { await engine.DeliverPendingAsync(handoff, stopping, awaitForwardedCascade: inboxRoot).ConfigureAwait(false); }
-                                    finally { ownerCascade.Release(); }
-                                    if (completeInboxEntry)
-                                        await inbox!.CompleteForwardedRootAsync(envId, stopping).ConfigureAwait(false);
-                                }
-                                catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException) { }
-                                catch (Exception ex)
-                                {
-                                    app.Logger.LogWarning(ex, "Deferred owner cascade for envelopeId={EnvelopeId} to the stale-batch reaper", envId);
-                                }
-                            });
-                    }
-                    else
-                        await engine.SubmitExternalAsync(corrId, sender, target, msgType, payload, envId, ctx.RequestAborted,
-                            receiverCommitOnly: receiverCommitOnly, ingressRoot: forwardedIngressRoot);
+                    await ClusterDeliverHop.RunAsync(engine, inbox, new OrgEnvelope(envId, corrId, sender, target, msgType, payload), payload, obj,
+                        ctx, ownerCascade, app.Lifetime.ApplicationStopping, app.Logger);
                 }
                 catch (IngressBackpressureException ex)
                 {
@@ -929,8 +888,6 @@ public static class ApplianceHostBuilder
     {
         if (options.EnableUi)
             throw new NotSupportedException("--ui is not supported with --cluster orleans (use --cluster none or --cluster rendezvous for embedded Visualizer UI).");
-        if (config.IngressBinding?.InboxEnabled == true)
-            throw new NotSupportedException("[ingress] inbox is not supported yet with --cluster orleans. Set [ingress] inbox = \"off\", or use --cluster none or --cluster rendezvous.");
         if (options.Watch)
             throw new NotSupportedException("--watch is not supported with --cluster orleans (use rolling deploys or OrgActorGrain.MigrateStateAsync).");
         if (approvalMode == "webhook" && HasApprovalGates(bundle.Spec))
@@ -960,9 +917,24 @@ public static class ApplianceHostBuilder
         builder.Services.AddSingleton(memory);
         builder.Services.AddSingleton(sp =>
             new OrleansApprovalGateway(bundle, sp.GetRequiredService<IGrainFactory>(), config, autoApprove: approvalMode == "auto"));
+
+        // Durable ingress inbox on lane/receipt/scope grains. Agent targets still run in this silo's engine.
+        var inboxBinding = config.IngressBinding is { InboxEnabled: true } ib ? ib : null;
+        if (inboxBinding is not null)
+        {
+            var inboxSettings = new OrleansInboxSettings(
+                IngressInboxOptions.From(inboxBinding),
+                TimeSpan.FromSeconds(config.ServerBinding?.OrleansResponseTimeoutSeconds ?? 30),
+                options.PodIp);
+            builder.Services.AddSingleton(inboxSettings);
+            builder.Services.AddSingleton(sp => new OrleansInboxStore(sp.GetRequiredService<IGrainFactory>(), inboxSettings));
+            builder.Services.AddSingleton<IIngressLaneExecutor>(sp => new OrleansIngressExecutor(sp.GetRequiredService<IGrainFactory>(), engine, options.PodIp));
+        }
         builder.Services.AddSingleton<IOrleansEffectHost>(sp =>
             new DeclarativeOrleansEffectHost(bundle, sp.GetRequiredService<IGrainFactory>(), tools, externs, memory, egressUrl, egressSecret, egressHttp,
-                sp.GetRequiredService<OrleansApprovalGateway>(), engine));
+                sp.GetRequiredService<OrleansApprovalGateway>(), engine,
+                outputLog: inboxBinding is null ? null
+                    : (ev, outCt) => sp.GetRequiredService<OrleansInboxStore>().AppendOutputAsync(bundle.Spec.Name, InboxOutput.From(ev), outCt)));
 
         builder.UseOrleans(silo =>
         {
@@ -1030,6 +1002,15 @@ public static class ApplianceHostBuilder
         security.ConfigureMiddleware(app, options);
 
         var orleansGrains = app.Services.GetRequiredService<IGrainFactory>();
+        IngressInbox? inbox = null;
+        if (inboxBinding is not null)
+        {
+            inbox = new IngressInbox(engine, app.Services.GetRequiredService<OrleansInboxStore>(), inboxBinding, scope: bundle.Spec.Name, podId: options.PodIp);
+            disposables.Add(new ActionDisposable(() => inbox.DisposeAsync().AsTask().GetAwaiter().GetResult()));
+            // Grain calls need a running silo: refresh stats only once the host started.
+            app.Lifetime.ApplicationStarted.Register(inbox.Start);
+            app.Lifetime.ApplicationStopping.Register(() => inbox.StopAsync(TimeSpan.FromSeconds(3)).GetAwaiter().GetResult());
+        }
         var actorDecls = bundle.Spec.Actors.ToDictionary(a => a.Name, StringComparer.Ordinal);
         engine.ForwardStatelessActors = true;
         engine.ClusterActorForwarder = async (actorName, key, env, _, _) =>
@@ -1070,7 +1051,7 @@ public static class ApplianceHostBuilder
             lawSha256 = bundle.LawSha256,
             podIp = options.PodIp,
             podName = options.PodName,
-            ingress = ServerJsonHelpers.IngressHealth(engine.IngressAdmission)
+            ingress = ServerJsonHelpers.IngressHealth(engine.IngressAdmission, inbox)
         }));
 
         app.MapGet("/ring", async (HttpContext ctx, IGrainFactory grains) =>
@@ -1115,6 +1096,15 @@ public static class ApplianceHostBuilder
                 return Results.Json(new { ok = false, error = targetErr }, statusCode: 404);
 
             var payload = ServerJsonHelpers.ConvertPayload(obj["payload"]?.AsObject());
+
+            if (inbox is not null)
+            {
+                var explicitId = obj["envelopeId"] is not null
+                    || !string.IsNullOrEmpty(ctx.Request.Headers["X-Idempotency-Key"].FirstOrDefault())
+                    || !string.IsNullOrEmpty(ctx.Request.Headers["Idempotency-Key"].FirstOrDefault());
+                return await InboxHttp.SubmitAsync(ctx, inbox, new OrgEnvelope(envId, corrId, sender, target, msgType, payload),
+                    rawBody, explicitId, security.HasIngressSecret ? "hmac" : "none", options.PodIp);
+            }
 
             var actor = bundle.Spec.Actors.FirstOrDefault(a => a.Name == target);
 
@@ -1179,6 +1169,8 @@ public static class ApplianceHostBuilder
 
         app.MapPost("/v1/ingress/{target}/{msgType}", HandleOrleansIngressAsync);
         app.MapPost("/ingress/{target}/{msgType}", HandleOrleansIngressAsync);
+        if (inbox is not null)
+            InboxHttp.MapEndpoints(app, inbox, security);
 
         app.MapGet("/v1/state/{actor}/{key}", async (string actor, string key, HttpContext ctx, IGrainFactory grains) =>
         {
@@ -1268,7 +1260,7 @@ public static class ApplianceHostBuilder
             !security.AuthorizeRead(ctx)
                 ? Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401)
                 : Results.Content(
-                    ServerOpenApi.BuildApplianceJson(bundle.Spec, bundle, options, isOrleans: true),
+                    ServerOpenApi.BuildApplianceJson(bundle.Spec, bundle, options, isOrleans: true, inboxEnabled: inbox is not null),
                     "application/json; charset=utf-8"));
 
         app.MapGet("/docs", (HttpContext ctx) =>
@@ -1278,7 +1270,7 @@ public static class ApplianceHostBuilder
                     ServerOpenApi.BuildDocsHtml($"aorg-server (Orleans) — {bundle.Spec.Name}", "/openapi.json"),
                     "text/html; charset=utf-8"));
 
-        var built = new BuiltApplianceServer { App = app, Engine = engine, ApprovalBroker = approvalBroker };
+        var built = new BuiltApplianceServer { App = app, Engine = engine, ApprovalBroker = approvalBroker, Inbox = inbox };
         foreach (var d in disposables) built.TrackDisposable(d);
         return built;
     }
@@ -1382,7 +1374,8 @@ internal sealed class DeclarativeOrleansEffectHost(
     string? egressSecret = null,
     HttpClient? egressHttp = null,
     OrleansApprovalGateway? approvals = null,
-    OrgFabricEngine? agentEngine = null) : IOrleansEffectHost
+    OrgFabricEngine? agentEngine = null,
+    Func<ExternalOutputEvent, CancellationToken, Task>? outputLog = null) : IOrleansEffectHost
 {
     private readonly Dictionary<string, IOrgToolAdapter> _tools = tools.ToDictionary(t => t.ToolName, StringComparer.Ordinal);
     private readonly Dictionary<string, ActorDecl> _actors = bundle.Spec.Actors.ToDictionary(a => a.Name, StringComparer.Ordinal);
@@ -1454,9 +1447,7 @@ internal sealed class DeclarativeOrleansEffectHost(
                     }
                     return;
                 }
-                if (string.Equals(item.TargetOrTool, "External", StringComparison.Ordinal)
-                    && !string.IsNullOrWhiteSpace(egressUrl)
-                    && egressHttp is not null)
+                if (string.Equals(item.TargetOrTool, "External", StringComparison.Ordinal))
                 {
                     var payloadMap = item.ArgsJson.ToDictionary(kv => kv.Key, kv => ServerJsonHelpers.DeserializeScalar(kv.Value), StringComparer.Ordinal);
                     var ev = new ExternalOutputEvent(
@@ -1466,7 +1457,11 @@ internal sealed class DeclarativeOrleansEffectHost(
                         actorName,
                         item.OpOrMsgType,
                         payloadMap);
-                    await WebhookEgressDispatcher.PostAsync(egressHttp, egressUrl, egressSecret, ev, maxRetries: 3, ct).ConfigureAwait(false);
+                    // The durable inbox output log (idempotent by the emit's envelope id), then the signed egress webhook.
+                    if (outputLog is not null)
+                        await outputLog(ev, ct).ConfigureAwait(false);
+                    if (!string.IsNullOrWhiteSpace(egressUrl) && egressHttp is not null)
+                        await WebhookEgressDispatcher.PostAsync(egressHttp, egressUrl, egressSecret, ev, maxRetries: 3, ct).ConfigureAwait(false);
                 }
                 return;
 

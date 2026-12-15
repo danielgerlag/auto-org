@@ -71,6 +71,8 @@ class InboxOutcome:
     BUDGET_EXCEEDED = "budget_exceeded"
     TARGET_REMOVED = "target_removed"
     INTERNAL_ERROR = "internal_error"
+    # Control plane only (.NET `--mode api`): the org was deleted while the entry was open.
+    ORG_DELETED = "org_deleted"
 
 
 # ==================== lane function ====================

@@ -57,12 +57,18 @@ MODELS = {
         "reset_seq_on_recreate": "SeqUnique",
         "delete_nonempty_lane": "OpenEntriesHaveLane",
     },
+    "MultiOrgControlPlane": {
+        "no_status_fence": "NoTurnExecutedWhilePausedOrDeleted",
+        "no_gen_fence": "NoStaleBundleCommitAfterFence",
+        "no_purge_on_delete": "DeletedScopePurged",
+        "drop_while_paused": "NoAcceptedLost",
+        "stale_snapshot_purge": "NoAcceptedLost",
+    },
 }
 EXISTING = (
     "TwoPhaseOutbox", "StashAndApprovalGate", "ClusterOutboxProtocol",
     "LiveBundleUpgrade", "ApprovalSlaRace", "DistributedBudget",
     "ThreadAndQuarantine", "ServerEndpointSecurity", "ApprovalBrokerProtocol",
-    "MultiOrgControlPlane",
 )
 
 

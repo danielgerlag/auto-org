@@ -44,6 +44,39 @@ internal static class InboxStoreContract
         await EmptyLanesAreDeleted(a, b, scope + "-gc");
         await KeyedLaneReusedAfterEmptying_KeepsFifoAndDedup(a, b, scope + "-reuse");
         await AdmitWhileEmptying_RecreatesTheLane(a, b, scope + "-race-gc");
+        await DeleteScopePurgesOnlyThatScope(a, b, scope + "-del");
+    }
+
+    /// <summary>API-mode org deletion: everything in the scope goes, another scope is untouched, and the id starts over.</summary>
+    private static async Task DeleteScopePurgesOnlyThatScope(IInboxStore a, IInboxStore b, string scope)
+    {
+        var other = scope + "-keep";
+        foreach (var s in new[] { scope, other })
+        {
+            await a.TryAdmitAsync(Entry(s, "d1", "L", corr: "corr-d"), Limits());
+            await a.TryAdmitAsync(Entry(s, "d2", "L", corr: "corr-d"), Limits());
+            await a.AppendOutputAsync(s, new InboxOutput("out-d", "corr-d", "S", "Done", new Dictionary<string, object?>(), InboxEntryCodec.Truncate(DateTimeOffset.UtcNow)));
+        }
+        var claim = (await a.TryClaimLaneAsync(scope, "L", "o", Lease))!;
+        var secret = await a.GetScopeSecretAsync(scope);
+        var keptSecret = await a.GetScopeSecretAsync(other);
+
+        Assert.Equal(2, await b.DeleteScopeAsync(scope));
+        Assert.Null(await a.GetAsync(scope, "d1"));
+        Assert.Null(await a.FindByReceiptAsync(scope, IngressInbox.HashReceipt("rcpt_d2")));
+        Assert.Empty(await a.ListOutputsAsync(scope, "corr-d", DateTimeOffset.UtcNow.AddMinutes(-1)));
+        Assert.Equal((0L, 0L), ((await a.StatsAsync(scope)).Depth, (await a.StatsAsync(scope)).Lanes));
+        Assert.False(await a.TransitionAsync(claim, new InboxTransition.HandOff(InboxOutcome.Committed, "pod")));
+        Assert.NotEqual(secret, await a.GetScopeSecretAsync(scope));
+
+        Assert.Equal(2, (await a.StatsAsync(other)).Depth);
+        Assert.Single(await a.ListOutputsAsync(other, "corr-d", DateTimeOffset.UtcNow.AddMinutes(-1)));
+        Assert.Equal(keptSecret, await a.GetScopeSecretAsync(other));
+
+        // The same envelope id with another body is a new admission, at the head of a fresh lane.
+        var again = await a.TryAdmitAsync(Entry(scope, "d1", "L", body: "new"), Limits());
+        Assert.Equal((InboxAdmitDecision.Admitted, 0L), (again.Decision, again.LanePosition));
+        Assert.Equal(0, await b.DeleteScopeAsync(scope + "-never"));
     }
 
     private static async Task EmptyLanesAreDeleted(IInboxStore a, IInboxStore b, string scope)
@@ -347,7 +380,7 @@ internal static class InboxStoreContract
     }
 }
 
-public sealed class IngressInboxTests
+public sealed partial class IngressInboxTests
 {
     private static string RepoRoot()
     {
@@ -920,6 +953,7 @@ public sealed class IngressInboxTests
         public Task<IReadOnlyList<InboxOutput>> ListOutputsAsync(string scope, string correlationId, DateTimeOffset since, CancellationToken ct = default) => inner.ListOutputsAsync(scope, correlationId, since, ct);
         public Task<int> SweepHandedOffAsync(string scope, TimeSpan olderThan, TimeSpan retention, CancellationToken ct = default) => inner.SweepHandedOffAsync(scope, olderThan, retention, ct);
         public Task<int> PurgeExpiredAsync(TimeSpan outputRetention, int max, CancellationToken ct = default) => inner.PurgeExpiredAsync(outputRetention, max, ct);
+        public Task<int> DeleteScopeAsync(string scope, CancellationToken ct = default) => inner.DeleteScopeAsync(scope, ct);
         public Task<byte[]> GetScopeSecretAsync(string scope, CancellationToken ct = default) => inner.GetScopeSecretAsync(scope, ct);
         public Task StartWakeupListenerAsync(Action<string> onReady, CancellationToken ct = default) => inner.StartWakeupListenerAsync(onReady, ct);
     }
@@ -1344,31 +1378,28 @@ public sealed class IngressInboxTests
     {
         Assert.True(ServerSecurityPolicy.IsPublicDataPlanePath("GET", new PathString("/v1/inbox/rcpt_abc")));
         Assert.True(ServerSecurityPolicy.IsPublicDataPlanePath("GET", new PathString("//v1/inbox/rcpt_abc/")));
+        Assert.True(ServerSecurityPolicy.IsPublicDataPlanePath("GET", new PathString("/v1/orgs/org-a/inbox/rcpt_abc")));
         foreach (var (method, path) in new[]
         {
             ("DELETE", "/v1/inbox/rcpt_abc"), ("POST", "/v1/inbox/rcpt_abc"), ("GET", "/v1/inbox/stats"), ("GET", "/v1/inbox"),
-            ("GET", "/v1/inbox/env-1"), ("POST", "/v1/inbox/rcpt_abc/requeue"), ("POST", "/v1/inbox/rcpt_abc/cancel"), ("GET", "/v1/inbox/RCPT_abc")
+            ("GET", "/v1/inbox/env-1"), ("POST", "/v1/inbox/rcpt_abc/requeue"), ("POST", "/v1/inbox/rcpt_abc/cancel"), ("GET", "/v1/inbox/RCPT_abc"),
+            ("GET", "/v1/orgs/org-a/inbox"), ("GET", "/v1/orgs/org-a/inbox/stats"), ("GET", "/v1/orgs/org-a/inbox/env-1"),
+            ("DELETE", "/v1/orgs/org-a/inbox/rcpt_abc"), ("POST", "/v1/orgs/org-a/inbox/rcpt_abc/requeue"), ("POST", "/v1/orgs/org-a/inbox/env-1/cancel")
         })
             Assert.False(ServerSecurityPolicy.IsPublicDataPlanePath(method, new PathString(path)), $"{method} {path}");
         Assert.False(ServerSecurityPolicy.IsPublicDataPlanePath(new PathString("/v1/inbox/rcpt_abc")));
+        Assert.False(ServerSecurityPolicy.IsPublicDataPlanePath(new PathString("/v1/orgs/org-a/inbox/rcpt_abc")));
         Assert.True(ServerSecurityPolicy.IsPublicDataPlanePath("POST", new PathString("/v1/ingress/A/B")));
     }
 
     [Fact]
-    public async Task UnsupportedHosts_FailFastWhenTheInboxIsEnabled()
+    public async Task UnsupportedBackends_FailFastWhenTheInboxIsEnabled()
     {
         var dir = Path.Combine(Path.GetTempPath(), $"aorg-inbox-cp-{Guid.NewGuid():N}");
         Directory.CreateDirectory(dir);
         try
         {
             var toml = Path.Combine(dir, "server.toml");
-            await File.WriteAllTextAsync(toml, "[ingress]\ninbox = \"on\"\n");
-            var ex = await Assert.ThrowsAsync<NotSupportedException>(() => ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
-            {
-                Mode = "api", BindingsPath = toml, BindHost = "127.0.0.1", Port = GetFreePort()
-            }));
-            Assert.Contains("--mode api", ex.Message);
-
             var spec = Path.Combine(dir, "org.aorg");
             await File.WriteAllTextAsync(spec, CascadeSource);
             await File.WriteAllTextAsync(toml, "[actors]\nbackend = \"cosmos\"\n\n[ingress]\ninbox = \"auto\"\n");
@@ -1377,6 +1408,11 @@ public sealed class IngressInboxTests
                 SpecPath = spec, BindingsPath = toml, MockTools = true, BindHost = "127.0.0.1", Port = GetFreePort()
             }));
             Assert.Contains("inbox", cosmos.Message, StringComparison.OrdinalIgnoreCase);
+            var api = await Assert.ThrowsAnyAsync<Exception>(() => ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
+            {
+                Mode = "api", BindingsPath = toml, BindHost = "127.0.0.1", Port = GetFreePort()
+            }));
+            Assert.Contains("inbox", api.Message, StringComparison.OrdinalIgnoreCase);
         }
         finally { try { Directory.Delete(dir, true); } catch { } }
     }

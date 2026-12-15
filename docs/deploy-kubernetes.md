@@ -159,6 +159,8 @@ aorg deploy kubernetes --ingress-host aorg.example.com --ingress-class nginx --t
 
 `networkPolicy.enabled=true` adds NetworkPolicies that admit HTTP traffic from `networkPolicy.httpFrom` (every source when empty), silo and gateway traffic only between the release's server pods, and database traffic only from the server pods. Enforcement depends on the cluster's network plugin.
 
+**Load balancer idle timeouts and synchronous ingress.** With the durable ingress inbox on (`[ingress] inbox = "on"`), a synchronous `POST /v1/ingress/...` waits until its entry completes by default (`sync_wait_sec = 0`). A request that outlives the ingress controller's or load balancer's idle timeout (often 60 s; `nginx.ingress.kubernetes.io/proxy-read-timeout`, cloud LB idle timeouts) gets a `504` from the proxy even though the work continues. Set `sync_wait_sec` below that timeout, for example `25`, so slow requests get `202` with a receipt (`Location: /v1/inbox/{receiptId}`) to poll instead. The same applies to `--mode api` (`/v1/orgs/{orgId}/inbox/{receiptId}`) and `--cluster orleans`. See [Durable ingress inbox](./server.md#durable-ingress-inbox-ingress-inbox).
+
 ## Deploy with the CLI
 
 `aorg deploy kubernetes` runs Helm 3.15 or later and kubectl on your machine against the current kubeconfig context.

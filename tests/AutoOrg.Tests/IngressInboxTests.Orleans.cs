@@ -1,0 +1,405 @@
+using System.Collections.Concurrent;
+using System.Net;
+using System.Text;
+using System.Text.Json;
+using AutoOrg.Core;
+using AutoOrg.Runtime;
+using AutoOrg.Runtime.Orleans;
+using AutoOrg.Server;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Orleans;
+using Orleans.Hosting;
+using Orleans.Runtime;
+using Orleans.Storage;
+using Orleans.Timers;
+using Xunit;
+
+namespace AutoOrg.Tests;
+
+/// <summary>Durable ingress inbox on Orleans grains (`--cluster orleans`): lane, receipt, scope, and output grains.</summary>
+public sealed partial class IngressInboxTests
+{
+    private sealed class ScriptedLaneExecutor : IIngressLaneExecutor
+    {
+        private int _running;
+        public ConcurrentQueue<string> Started { get; } = new();
+        public ConcurrentDictionary<string, TaskCompletionSource> Gates { get; } = new(StringComparer.Ordinal);
+        public Func<InboxEntry, IngressExecution>? Result { get; set; }
+        public int MaxRunning;
+
+        public async Task<IngressExecution> ExecuteAsync(InboxEntry entry, CancellationToken ct)
+        {
+            Started.Enqueue(entry.EnvelopeId);
+            var now = Interlocked.Increment(ref _running);
+            int seen;
+            while ((seen = Volatile.Read(ref MaxRunning)) < now && Interlocked.CompareExchange(ref MaxRunning, now, seen) != seen) { }
+            try
+            {
+                if (Gates.TryGetValue(entry.EnvelopeId, out var gate)) await gate.Task.WaitAsync(TimeSpan.FromSeconds(30));
+                return Result?.Invoke(entry) ?? IngressExecution.Completed(InboxOutcome.Committed, "silo-1");
+            }
+            finally { Interlocked.Decrement(ref _running); }
+        }
+    }
+
+    /// <summary>Wraps the memory grain storage: <see cref="FailWrite"/> can fail a write once; clears are counted per state name.</summary>
+    private sealed class FaultyGrainStorage(IGrainStorage inner) : IGrainStorage
+    {
+        public Func<string, object?, bool>? FailWrite { get; set; }
+        public ConcurrentDictionary<string, int> Clears { get; } = new(StringComparer.Ordinal);
+        public int Failures;
+
+        public Task ReadStateAsync<T>(string stateName, GrainId grainId, IGrainState<T> grainState) => inner.ReadStateAsync(stateName, grainId, grainState);
+
+        public Task WriteStateAsync<T>(string stateName, GrainId grainId, IGrainState<T> grainState)
+        {
+            if (FailWrite is { } fail && fail(stateName, grainState.State))
+            {
+                FailWrite = null;
+                Interlocked.Increment(ref Failures);
+                throw new InvalidOperationException("injected storage fault");
+            }
+            return inner.WriteStateAsync(stateName, grainId, grainState);
+        }
+
+        public Task ClearStateAsync<T>(string stateName, GrainId grainId, IGrainState<T> grainState)
+        {
+            Clears.AddOrUpdate(stateName, 1, (_, n) => n + 1);
+            return inner.ClearStateAsync(stateName, grainId, grainState);
+        }
+    }
+
+    private sealed class Silo : IAsyncDisposable
+    {
+        public required IHost Host { get; init; }
+        public required OrleansInboxStore Store { get; init; }
+        public required FaultyGrainStorage Storage { get; init; }
+        public IGrainFactory Grains => Host.Services.GetRequiredService<IGrainFactory>();
+
+        public async ValueTask DisposeAsync()
+        {
+            try { await Host.StopAsync(); } catch { }
+            Host.Dispose();
+        }
+    }
+
+    private static async Task<Silo> StartSilo(IIngressLaneExecutor executor, IngressBindingEntry binding)
+    {
+        var settings = new OrleansInboxSettings(IngressInboxOptions.From(binding), TimeSpan.FromSeconds(30), "silo-1");
+        var host = Host.CreateDefaultBuilder()
+            .UseOrleans(silo => silo
+                .UseLocalhostClustering(siloPort: GetFreePort(), gatewayPort: GetFreePort())
+                .AddMemoryGrainStorage("AutoOrgStoreInner")
+                .UseInMemoryReminderService())
+            .ConfigureServices(services =>
+            {
+                services.AddSingleton(settings);
+                services.AddSingleton(executor);
+                services.AddKeyedSingleton<IGrainStorage>("AutoOrgStore",
+                    (sp, _) => new FaultyGrainStorage(sp.GetRequiredKeyedService<IGrainStorage>("AutoOrgStoreInner")));
+            })
+            .Build();
+        await host.StartAsync();
+        return new Silo
+        {
+            Host = host,
+            Store = new OrleansInboxStore(host.Services.GetRequiredService<IGrainFactory>(), settings),
+            Storage = (FaultyGrainStorage)host.Services.GetRequiredKeyedService<IGrainStorage>("AutoOrgStore")
+        };
+    }
+
+    private static InboxEntry OrleansEntry(string envelopeId, string key, string body = "b", string scope = "OrlOrg") => new(
+        scope,
+        new OrgEnvelope(envelopeId, $"c-{envelopeId}", "Client", "Front", "Kick", new Dictionary<string, object?> { ["id"] = key }),
+        IngressLane.EncodeLengthPrefixed(IngressLane.ActorKind, "Front", key),
+        0,
+        new InboxAdmissionInfo(InboxEntryCodec.Truncate(DateTimeOffset.UtcNow), "silo-1", InboxEntryCodec.Sha256Hex(body)),
+        InboxEntryCodec.Sha256Hex($"receipt:{envelopeId}"));
+
+    private static readonly InboxLimits OrleansLimits = new(MaxLaneDepth: 3, MaxDepth: 100);
+
+    private static async Task<InboxEntry> TerminalAsync(OrleansInboxStore store, string envelopeId, string scope = "OrlOrg")
+    {
+        InboxEntry? entry = null;
+        await EventuallyAsync(async () => (entry = await store.GetAsync(scope, envelopeId)) is { } e && InboxStatus.IsTerminal(e.Status),
+            $"{envelopeId} to finish");
+        return entry!;
+    }
+
+    [Fact]
+    public async Task Orleans_LanesAreFifoPerKey_ParallelAcrossKeys_AndAdmissionDedupes()
+    {
+        var executor = new ScriptedLaneExecutor();
+        executor.Gates["A1"] = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var silo = await StartSilo(executor, new IngressBindingEntry(Inbox: "on"));
+        var store = silo.Store;
+
+        foreach (var id in new[] { "A1", "A2", "A3" })
+            Assert.Equal(InboxAdmitDecision.Admitted, (await store.TryAdmitAsync(OrleansEntry(id, "A"), OrleansLimits)).Decision);
+        var b1 = await store.TryAdmitAsync(OrleansEntry("B1", "B"), OrleansLimits);
+        Assert.Equal((InboxAdmitDecision.Admitted, 0L), (b1.Decision, b1.LanePosition));
+
+        // B drains while A's head is held: lanes are independent, one entry in flight per lane.
+        Assert.Equal(InboxStatus.Completed, (await TerminalAsync(store, "B1")).Status);
+        Assert.Equal(InboxStatus.Leased, (await store.GetAsync("OrlOrg", "A1"))!.Status);
+        Assert.Equal(2L, await store.LanePositionAsync("OrlOrg", "A3"));
+        Assert.Equal(InboxAdmitDecision.LaneFull, (await store.TryAdmitAsync(OrleansEntry("A4", "A"), OrleansLimits)).Decision);
+
+        var duplicate = await store.TryAdmitAsync(OrleansEntry("A2", "A"), OrleansLimits);
+        Assert.Equal((InboxAdmitDecision.Duplicate, 1L), (duplicate.Decision, duplicate.LanePosition));
+        Assert.Equal(InboxAdmitDecision.Conflict, (await store.TryAdmitAsync(OrleansEntry("A2", "A", body: "other"), OrleansLimits)).Decision);
+        Assert.Equal("A2", (await store.FindByReceiptAsync("OrlOrg", InboxEntryCodec.Sha256Hex("receipt:A2")))!.EnvelopeId);
+        Assert.Null(await store.FindByReceiptAsync("OrlOrg", InboxEntryCodec.Sha256Hex("receipt:nope")));
+        var stats = await store.StatsAsync("OrlOrg");
+        Assert.Equal(3, stats.Depth);
+        Assert.Equal(IngressLane.EncodeLengthPrefixed(IngressLane.ActorKind, "Front", "A"), Assert.Single(stats.TopLanes).LaneKey);
+
+        executor.Gates["A1"].SetResult();
+        foreach (var id in new[] { "A1", "A2", "A3" })
+        {
+            var done = await TerminalAsync(store, id);
+            Assert.Equal((InboxStatus.Completed, InboxOutcome.Committed, "silo-1"), (done.Status, done.Outcome, done.ExecutedPod));
+            Assert.NotNull(done.ExpiresAtUtc);
+        }
+        Assert.Equal(["A1", "A2", "A3"], executor.Started.Where(id => id.StartsWith('A')));
+        Assert.Equal(2, executor.MaxRunning);
+        Assert.Equal(InboxAdmitDecision.Duplicate, (await store.TryAdmitAsync(OrleansEntry("A1", "A"), OrleansLimits)).Decision);
+        Assert.Null(await store.LanePositionAsync("OrlOrg", "A1"));
+
+        var output = new InboxOutput("emit:A1:0:External:Done", "c-A1", "Front", "Done", new Dictionary<string, object?> { ["n"] = 1 }, DateTimeOffset.UtcNow);
+        await store.AppendOutputAsync("OrlOrg", output);
+        await store.AppendOutputAsync("OrlOrg", output with { Payload = new Dictionary<string, object?> { ["n"] = 2 } });
+        var outputs = await store.ListOutputsAsync("OrlOrg", "c-A1", DateTimeOffset.UtcNow.AddMinutes(-1));
+        Assert.Equal(1, Assert.Single(outputs).Payload["n"]);
+        Assert.Empty(await store.ListOutputsAsync("OrlOrg", "c-A1", DateTimeOffset.UtcNow.AddMinutes(1)));
+    }
+
+    [Fact]
+    public async Task Orleans_RetriesFailuresDeadLettersAndRequeues_WithBlockLane()
+    {
+        var executor = new ScriptedLaneExecutor();
+        var attempts = new ConcurrentDictionary<string, int>(StringComparer.Ordinal);
+        var poisoned = true;
+        executor.Result = e => (e.EnvelopeId, attempts.AddOrUpdate(e.EnvelopeId, 1, (_, n) => n + 1)) switch
+        {
+            ("F1", _) => IngressExecution.Fail(InboxOutcome.AclDenied, "ACL Deny"),
+            ("R1", 1) => throw new TimeoutException("transient"),
+            ("P1", _) when poisoned => throw new InvalidOperationException("poison"),
+            _ => IngressExecution.Completed(InboxOutcome.Committed)
+        };
+        await using var silo = await StartSilo(executor, new IngressBindingEntry(Inbox: "on", MaxAttempts: 2,
+            RetryBackoffMinSeconds: 0.05, RetryBackoffMaxSeconds: 0.1, OnPoison: "block_lane"));
+        var store = silo.Store;
+
+        foreach (var (id, key) in new[] { ("F1", "F"), ("R1", "R"), ("P1", "P"), ("P2", "P") })
+            await store.TryAdmitAsync(OrleansEntry(id, key), OrleansLimits);
+
+        var failed = await TerminalAsync(store, "F1");
+        Assert.Equal((InboxStatus.Failed, InboxOutcome.AclDenied, 1), (failed.Status, failed.Outcome, failed.Attempts));
+        var retried = await TerminalAsync(store, "R1");
+        Assert.Equal((InboxStatus.Completed, 2), (retried.Status, retried.Attempts));
+
+        var dead = await TerminalAsync(store, "P1");
+        Assert.Equal((InboxStatus.Dead, 2, "poison"), (dead.Status, dead.Attempts, dead.LastError));
+        await Task.Delay(300);
+        Assert.Equal(InboxStatus.Queued, (await store.GetAsync("OrlOrg", "P2"))!.Status);
+        Assert.Equal(["P1"], (await store.ListAsync("OrlOrg", InboxStatus.Dead, null, 10)).Entries.Select(e => e.EnvelopeId));
+        Assert.Equal(["P2"], (await store.ListAsync("OrlOrg", InboxStatus.Queued, null, 10)).Entries.Select(e => e.EnvelopeId));
+        Assert.False(await store.CancelAsync("OrlOrg", "P1", TimeSpan.FromHours(1)));
+
+        poisoned = false;
+        Assert.True(await store.RequeueAsync("OrlOrg", "P1"));
+        Assert.Equal(InboxStatus.Completed, (await TerminalAsync(store, "P1")).Status);
+        Assert.Equal(InboxStatus.Completed, (await TerminalAsync(store, "P2")).Status);
+        Assert.Equal(["P1", "P1", "P1", "P2"], executor.Started.Where(id => id.StartsWith('P')));
+        Assert.Empty((await store.ListAsync("OrlOrg", InboxStatus.Dead, null, 10)).Entries);
+        Assert.True(await store.DeleteAsync("OrlOrg", "P2"));
+        Assert.Null(await store.GetAsync("OrlOrg", "P2"));
+        Assert.Null(await store.FindByReceiptAsync("OrlOrg", InboxEntryCodec.Sha256Hex("receipt:P2")));
+    }
+
+    [Fact]
+    public async Task Orleans_LaneDrainResumesAfterTheLaneGrainIsDeactivated()
+    {
+        var executor = new ScriptedLaneExecutor();
+        executor.Gates["D1"] = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var silo = await StartSilo(executor, new IngressBindingEntry(Inbox: "on"));
+        var store = silo.Store;
+        await store.TryAdmitAsync(OrleansEntry("D1", "D"), OrleansLimits);
+        await store.TryAdmitAsync(OrleansEntry("D2", "D"), OrleansLimits);
+        await Eventually(() => executor.Started.Contains("D1"), "the head to start");
+
+        var mgmt = silo.Grains.GetGrain<IManagementGrain>(0);
+        async Task<int> LaneActivations() => (await mgmt.GetSimpleGrainStatistics())
+            .Where(s => s.GrainType.Contains(nameof(IngressLaneGrain), StringComparison.Ordinal)).Sum(s => s.ActivationCount);
+        await mgmt.ForceActivationCollection(TimeSpan.Zero);
+        await EventuallyAsync(async () => await LaneActivations() == 0, "the lane grain to deactivate");
+        executor.Gates["D1"].SetResult();
+        await Task.Delay(300);
+
+        // The persisted head is still leased; the next activation (here: a position read) resumes the drain.
+        Assert.NotNull(await silo.Grains.GetGrain<IIngressLaneGrain>(OrleansInboxKeys.Join("OrlOrg", IngressLane.EncodeLengthPrefixed(IngressLane.ActorKind, "Front", "D"))).ListAsync());
+        Assert.Equal(InboxStatus.Completed, (await TerminalAsync(store, "D1")).Status);
+        Assert.Equal(InboxStatus.Completed, (await TerminalAsync(store, "D2")).Status);
+        var order = executor.Started.Where(id => id.StartsWith('D')).ToList();
+        Assert.Equal("D2", order[^1]);
+        Assert.Equal("D1", order[0]);
+    }
+
+    /// <summary>
+    /// The terminal receipt write fails once. The lane must keep the finished head until its receipt durably records
+    /// it; otherwise the persisted receipt stays `leased` forever (sync waiters time out, retries dedupe to it, no expiry).
+    /// </summary>
+    [Fact]
+    public async Task Orleans_AFailedTerminalReceiptWrite_IsRetriedBeforeTheLaneDropsTheHead()
+    {
+        var executor = new ScriptedLaneExecutor();
+        await using var silo = await StartSilo(executor, new IngressBindingEntry(Inbox: "on"));
+        silo.Storage.FailWrite = (name, state) => name == "ingressReceipt"
+            && state is IngressReceiptState { EntryJson: { } json } && InboxEntryCodec.Parse(json).Status == InboxStatus.Completed;
+        await silo.Store.TryAdmitAsync(OrleansEntry("W1", "W"), OrleansLimits);
+        await Eventually(() => silo.Storage.Failures == 1, "the completed receipt write to fail");
+        var lane = silo.Grains.GetGrain<IIngressLaneGrain>(OrleansInboxKeys.Join("OrlOrg", IngressLane.EncodeLengthPrefixed(IngressLane.ActorKind, "Front", "W")));
+        await EventuallyAsync(async () => (await lane.ListAsync()).Count == 0, "the lane to drop the finished head");
+
+        // Only persisted state counts: fresh activations read the receipt back from storage.
+        await silo.Grains.GetGrain<IManagementGrain>(0).ForceActivationCollection(TimeSpan.Zero);
+        var done = await TerminalAsync(silo.Store, "W1");
+        Assert.Equal((InboxStatus.Completed, InboxOutcome.Committed), (done.Status, done.Outcome));
+        Assert.NotNull(done.ExpiresAtUtc);
+        Assert.Equal(["W1"], executor.Started);
+    }
+
+    [Fact]
+    public async Task Orleans_OutputLogs_ArePrunedByTheirRetentionReminder_AndClearedWhenEmpty()
+    {
+        await using var silo = await StartSilo(new ScriptedLaneExecutor(), new IngressBindingEntry(Inbox: "on"));
+        var retention = IngressInboxOptions.From(new IngressBindingEntry(Inbox: "on")).DedupRetention;
+        var expired = DateTimeOffset.UtcNow - retention - TimeSpan.FromMinutes(5);
+        InboxOutput Output(string envelopeId, string correlationId, DateTimeOffset at)
+            => new($"emit:{envelopeId}:0:External:Done", correlationId, "Front", "Done", new Dictionary<string, object?> { ["n"] = 1 }, at);
+        await silo.Store.AppendOutputAsync("OrlOrg", Output("X1", "c-X", expired));
+        await silo.Store.AppendOutputAsync("OrlOrg", Output("Y2", "c-Y", DateTimeOffset.UtcNow));
+        // Appended last, so the append's own pruning keeps it: only the reminder removes it.
+        await silo.Store.AppendOutputAsync("OrlOrg", Output("Y1", "c-Y", expired));
+
+        var reminders = silo.Host.Services.GetRequiredService<IReminderTable>();
+        var tick = new TickStatus(DateTime.UtcNow, TimeSpan.FromMinutes(1), DateTime.UtcNow);
+        foreach (var correlationId in new[] { "c-X", "c-Y" })
+        {
+            var grain = silo.Grains.GetGrain<IIngressOutputGrain>(OrleansInboxKeys.Join("OrlOrg", correlationId));
+            Assert.NotNull(await reminders.ReadRow(grain.GetGrainId(), IngressOutputGrain.ExpireReminder));
+            await grain.AsReference<IRemindable>().ReceiveReminder(IngressOutputGrain.ExpireReminder, tick);
+        }
+
+        Assert.Empty(await silo.Store.ListOutputsAsync("OrlOrg", "c-X", DateTimeOffset.MinValue));
+        var kept = Assert.Single(await silo.Store.ListOutputsAsync("OrlOrg", "c-Y", DateTimeOffset.MinValue));
+        Assert.Equal("emit:Y2:0:External:Done", kept.EnvelopeId);
+        Assert.Equal(1, silo.Storage.Clears.GetValueOrDefault("ingressOutputs"));
+        Assert.Null(await reminders.ReadRow(silo.Grains.GetGrain<IIngressOutputGrain>(OrleansInboxKeys.Join("OrlOrg", "c-X")).GetGrainId(), IngressOutputGrain.ExpireReminder));
+        Assert.NotNull(await reminders.ReadRow(silo.Grains.GetGrain<IIngressOutputGrain>(OrleansInboxKeys.Join("OrlOrg", "c-Y")).GetGrainId(), IngressOutputGrain.ExpireReminder));
+    }
+
+    private const string OrleansInboxSource = """
+        org OrlInboxOrg version "1.0.0" {
+          msg Kick(id: Id, n: Int)
+          msg Done(id: Id, n: Int)
+          actor Front keyed_by(id: Id) {
+            state {
+              last: Int = 0
+              ordered: Int = 0
+            }
+            on k: Kick from Client {
+              if k.n == last + 1 {
+                ordered = ordered + 1
+              }
+              last = k.n
+              emit Done(k.id, k.n) -> External
+            }
+          }
+        }
+        """;
+
+    [Fact]
+    public async Task Orleans_Appliance_UsesTheInboxHttpContract_AndLogsExternalEmitsFromGrains()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), $"aorg-inbox-orleans-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(dir);
+        try
+        {
+            var specPath = Path.Combine(dir, "org.aorg");
+            await File.WriteAllTextAsync(specPath, OrleansInboxSource);
+            var tomlPath = Path.Combine(dir, "aorg.toml");
+            await File.WriteAllTextAsync(tomlPath, "[server]\norleans_response_timeout_sec = 20\n\n[ingress]\ninbox = \"on\"\n");
+            var port = GetFreePort();
+            await using var server = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
+            {
+                SpecPath = specPath, BindingsPath = tomlPath, ProofPolicyOverride = ProofPolicy.UnsafeUnverified,
+                ClusterMode = "orleans", OrleansUseLocalhost = true, Port = port, BindHost = "127.0.0.1", PodIp = "127.0.0.1",
+                OrleansSiloPort = GetFreePort(), OrleansGatewayPort = GetFreePort()
+            });
+            Assert.NotNull(server.Inbox);
+            await server.App.StartAsync();
+            try
+            {
+                using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}"), Timeout = TimeSpan.FromSeconds(60) };
+                HttpRequestMessage KickReq(string envelopeId, string key, int n, string? prefer = null)
+                {
+                    var req = new HttpRequestMessage(HttpMethod.Post, "/v1/ingress/Front/Kick")
+                    {
+                        Content = Json(new { sender = "Client", correlationId = $"c-{envelopeId}", envelopeId, payload = new { id = key, n } })
+                    };
+                    if (prefer is not null) req.Headers.Add("Prefer", prefer);
+                    return req;
+                }
+
+                var sync = await http.SendAsync(KickReq("o-1", "K", 1));
+                Assert.Equal(HttpStatusCode.OK, sync.StatusCode);
+                var syncBody = await Body(sync);
+                Assert.Equal(("completed", "committed"), (syncBody.GetProperty("status").GetString(), syncBody.GetProperty("outcome").GetString()));
+                var output = Assert.Single(syncBody.GetProperty("externalOutputs").EnumerateArray());
+                Assert.Equal(("Front", "Done", 1), (output.GetProperty("sender").GetString(), output.GetProperty("msgType").GetString(),
+                    output.GetProperty("payload").GetProperty("n").GetInt32()));
+
+                var receipts = new List<string>();
+                for (var n = 2; n <= 4; n++)
+                {
+                    var accepted = await http.SendAsync(KickReq($"o-{n}", "K", n, prefer: "respond-async"));
+                    Assert.Equal(HttpStatusCode.Accepted, accepted.StatusCode);
+                    var receiptId = (await Body(accepted)).GetProperty("receiptId").GetString()!;
+                    Assert.Equal($"/v1/inbox/{receiptId}", accepted.Headers.Location!.OriginalString);
+                    receipts.Add(receiptId);
+                }
+                foreach (var receiptId in receipts)
+                {
+                    var poll = new HttpRequestMessage(HttpMethod.Get, $"/v1/inbox/{receiptId}");
+                    poll.Headers.Add("Prefer", "wait=20");
+                    var receipt = await Body(await http.SendAsync(poll));
+                    Assert.Equal("completed", receipt.GetProperty("status").GetString());
+                    Assert.Single(receipt.GetProperty("externalOutputs").EnumerateArray());
+                }
+                var fields = (await Body(await http.GetAsync("/v1/state/Front/K"))).GetProperty("fields");
+                Assert.Equal((4, 4), (fields.GetProperty("last").GetInt32(), fields.GetProperty("ordered").GetInt32()));
+
+                var replay = await http.SendAsync(KickReq("o-1", "K", 1));
+                Assert.Equal(HttpStatusCode.OK, replay.StatusCode);
+                Assert.Equal("true", replay.Headers.GetValues("X-AutoOrg-Idempotent-Replay").Single());
+                Assert.Equal(syncBody.GetProperty("receiptId").GetString(), (await Body(replay)).GetProperty("receiptId").GetString());
+                var conflict = await http.SendAsync(KickReq("o-1", "K", 9));
+                Assert.Equal(HttpStatusCode.Conflict, conflict.StatusCode);
+                Assert.Equal(HttpStatusCode.NotFound, (await http.SendAsync(new HttpRequestMessage(HttpMethod.Post, "/v1/ingress/External/Kick")
+                {
+                    Content = Json(new { sender = "Client", payload = new { id = "K", n = 1 } })
+                })).StatusCode);
+
+                var stats = await Body(await http.GetAsync("/v1/inbox/stats"));
+                Assert.Contains("self-drain", stats.GetProperty("capabilities").GetString());
+                var health = (await Body(await http.GetAsync("/healthz"))).GetProperty("ingress").GetProperty("inbox");
+                Assert.True(health.GetProperty("enabled").GetBoolean());
+            }
+            finally { await server.App.StopAsync(); }
+        }
+        finally { try { Directory.Delete(dir, true); } catch { } }
+    }
+}

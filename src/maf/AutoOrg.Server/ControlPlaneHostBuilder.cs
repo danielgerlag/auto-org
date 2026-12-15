@@ -30,9 +30,23 @@ public static class ControlPlaneHostBuilder
 {
     private sealed class MountedOrg : IAsyncDisposable
     {
+        private string _status = "active";
+
         public required string OrgId { get; init; }
         public long Generation { get; set; }
-        public string Status { get; set; } = "active";
+        /// <summary>The org's durable ingress inbox when `[ingress] inbox` is enabled in the server bindings.</summary>
+        public IngressInbox? Inbox { get; init; }
+        /// <summary>Setting a non-active status pauses the inbox dispatcher; `active` resumes it and drains the backlog.</summary>
+        public string Status
+        {
+            get => _status;
+            set
+            {
+                _status = value;
+                if (Inbox is not null) Inbox.Dispatcher.Paused = !IsActive;
+            }
+        }
+        public bool IsActive => string.Equals(_status, "active", StringComparison.OrdinalIgnoreCase);
         public required OrgDeploymentRecord Record { get; set; }
         public required OrgFabricEngine Engine { get; init; }
         public required OrgRuntimeConfig Config { get; init; }
@@ -45,6 +59,10 @@ public static class ControlPlaneHostBuilder
 
         public async ValueTask DisposeAsync()
         {
+            if (Inbox is not null)
+            {
+                try { await Inbox.DisposeAsync(); } catch { }
+            }
             foreach (var d in Disposables)
             {
                 try { d.Dispose(); } catch { }
@@ -71,8 +89,11 @@ public static class ControlPlaneHostBuilder
         string? baseBindingsDir = !string.IsNullOrWhiteSpace(options.BindingsPath)
             ? Path.GetDirectoryName(Path.GetFullPath(options.BindingsPath))
             : Directory.GetCurrentDirectory();
-        if (baseBindings?.Ingress?.InboxEnabled == true)
-            throw new NotSupportedException("[ingress] inbox is not supported yet with --mode api. Set [ingress] inbox = \"off\" in the server bindings.");
+        // [ingress] is host-level: the inbox settings come from the server bindings only (deployed bindings are rejected).
+        var ingressBinding = baseBindings?.Ingress;
+        var inboxEnabled = ingressBinding?.InboxEnabled == true;
+        if (inboxEnabled)
+            InboxStoreFactory.EnsureSupported(baseBindings?.Actors);
 
         var serverSecurity = new ServerSecurityPolicy(baseBindings?.Server);
         serverSecurity.UseListenerBind(options.BindHost);
@@ -104,6 +125,20 @@ public static class ControlPlaneHostBuilder
         var mountLocks = new ConcurrentDictionary<string, SemaphoreSlim>(StringComparer.Ordinal);
         var currentIngressPod = new AsyncLocal<string>();
 
+        // One inbox store per distinct [actors] backend on this host, shared by every mounted org (each pinned to its
+        // orgId scope by NamespacedInboxStore). A remount keeps its queue, and one json_dir directory has one writer.
+        var inboxStores = new ConcurrentDictionary<string, Lazy<IInboxStore>>(StringComparer.Ordinal);
+        IInboxStore SharedInboxStore(OrgRuntimeConfig cfg)
+        {
+            var b = cfg.ActorBinding;
+            var key = b is null ? "in_memory" : string.Join("|", b.Backend.ToLowerInvariant(), cfg.BaseDirectory ?? "", b.Path ?? "",
+                string.Join(";", (b.Options ?? new Dictionary<string, string>()).OrderBy(kv => kv.Key, StringComparer.Ordinal).Select(kv => $"{kv.Key}={kv.Value}")));
+            return inboxStores.GetOrAdd(key, _ => new Lazy<IInboxStore>(() => InboxStoreFactory.Create(b, cfg.BaseDirectory))).Value;
+        }
+        // Owner-side pool for batches handed off by `/internal/orgs/{orgId}/deliver` (receiver-commit forwards).
+        var ownerCascade = new SemaphoreSlim(ingressBinding?.CascadeConcurrency ?? 64);
+        disposables.Add(ownerCascade);
+
         OrgClusterRouter? router = null;
         if (clusterMode == "rendezvous")
         {
@@ -133,7 +168,7 @@ public static class ControlPlaneHostBuilder
                     Providers: OrgRuntimeConfig.Section("foundry", ("endpoint", Environment.GetEnvironmentVariable("FOUNDRY_ENDPOINT") ?? "")),
                     BaseDirectory: baseBindingsDir);
             // [ingress] limits are host-level: every mounted org gets the server bindings' values.
-            cfg = cfg with { IngressBinding = baseBindings?.Ingress };
+            cfg = cfg with { IngressBinding = ingressBinding };
 
             var tools = DeclarativeToolFactory.CreateFromBindings(cfg).ToList();
             var externs = CompositeExternDispatcher.CreateFromBindings(cfg, bundle.Spec, restrictWasmToBaseDir: true);
@@ -181,17 +216,29 @@ public static class ControlPlaneHostBuilder
 
             var engine = new OrgFabricEngine(bundle, policy, cfg, tools, handler, externs, actorStateStore: nsActorStore, reminderStore: nsReminderStore);
             mockSpecSource.Attach(engine);
+            IngressInbox? inbox = null;
+            if (inboxEnabled)
+            {
+                InboxStoreFactory.EnsureSupported(cfg.ActorBinding);
+                inbox = new IngressInbox(engine, new NamespacedInboxStore(rec.OrgId, SharedInboxStore(cfg)), ingressBinding,
+                    scope: rec.OrgId, podId: options.PodIp);
+            }
             if (router is not null)
             {
                 var orgId = rec.OrgId;
                 engine.ClusterActorForwarder = async (actorName, key, env, receiverCommitOnly, forwardCt) =>
                 {
                     var ingressRoot = engine.IsForwardingIngressRoot;
+                    var inboxRoot = engine.IsForwardingInboxRoot;
+                    var awaitCascade = engine.IsAwaitingForwardedCascade;
                     var ingress = currentIngressPod.Value ?? options.PodIp;
-                    var (forwarded, _) = await router.RouteOrForwardAsync(
+                    var (forwarded, executedOn) = await router.RouteOrForwardAsync(
                         $"{orgId}::{actorName}", key, env, ingress, forwardCt,
                         deliverPath: $"/internal/orgs/{Uri.EscapeDataString(orgId)}/deliver", receiverCommitOnly: receiverCommitOnly,
-                        ingressRoot: ingressRoot).ConfigureAwait(false);
+                        ingressRoot: ingressRoot,
+                        onOutcome: outcome => engine.ReportForwardedOutcome(env.EnvelopeId, outcome, null),
+                        awaitCascade: awaitCascade, inboxRoot: inboxRoot).ConfigureAwait(false);
+                    if (forwarded) engine.ReportForwardedOutcome(env.EnvelopeId, null, executedOn);
                     return forwarded;
                 };
             }
@@ -199,6 +246,7 @@ public static class ControlPlaneHostBuilder
             var m = new MountedOrg
             {
                 OrgId = rec.OrgId,
+                Inbox = inbox,
                 Generation = rec.Generation,
                 Status = rec.Status,
                 Record = rec,
@@ -216,6 +264,49 @@ public static class ControlPlaneHostBuilder
             if (baseReminderStore is IDisposable dispBaseRem) m.Disposables.Add(dispBaseRem);
             if (srvCfg is not null && !string.IsNullOrWhiteSpace(srvCfg.EgressWebhookUrl))
                 m.Disposables.Add(new WebhookEgressDispatcher(engine, srvCfg.EgressWebhookUrl, srvCfg.EgressHmacSecret));
+            if (inbox is not null)
+                inbox.Dispatcher.ClaimFence = fenceCt => ClaimFenceAsync(m, fenceCt);
+            return m;
+        }
+
+        // Generation fencing for the inbox dispatcher (`FencedClaim` in MultiOrgControlPlane.tla): before every claim
+        // batch, re-read the authoritative registry record. A newer generation, a status change, or a deletion skips the
+        // claim and re-mounts in the background (never inline: a re-mount disposes this very dispatcher).
+        async Task<bool> ClaimFenceAsync(MountedOrg m, CancellationToken fenceCt)
+        {
+            var rec = await registry.GetAsync(m.OrgId, fenceCt).ConfigureAwait(false);
+            if (!mounted.TryGetValue(m.OrgId, out var current) || !ReferenceEquals(current, m)) return false;
+            if (rec is null || rec.Generation > m.Generation || !string.Equals(rec.Status, m.Status, StringComparison.OrdinalIgnoreCase))
+            {
+                var stopping = app.Lifetime.ApplicationStopping;
+                _ = Task.Run(async () =>
+                {
+                    try { await EnsureOrgUpToDateAsync(m.OrgId, stopping).ConfigureAwait(false); }
+                    catch { /* the periodic reconciliation retries */ }
+                });
+                return false;
+            }
+            return m.IsActive;
+        }
+
+        // A deleted org: its inbox ends open entries dead(org_deleted) and purges the shared scope, then the mount is disposed.
+        // Only EnsureOrgUpToDateAsync calls this, under the org's mount gate, after a fresh registry read found no record:
+        // a stale view (a reconcile list, an ungated read) must never purge, since the org may have been deployed since.
+        async Task PurgeDeletedOrgAsync(string orgId)
+        {
+            if (!mounted.TryRemove(orgId, out var old)) return;
+            if (old.Inbox is not null)
+            {
+                try { await old.Inbox.DeleteScopeAsync().ConfigureAwait(false); }
+                catch (Exception ex) { app.Logger.LogWarning(ex, "Purging the inbox of deleted org {OrgId} failed", orgId); }
+            }
+            await old.DisposeAsync().ConfigureAwait(false);
+        }
+
+        async Task<MountedOrg> StartMountAsync(MountedOrg m, CancellationToken startCt)
+        {
+            await m.Engine.RecoverPendingOutboxesAsync(startCt).ConfigureAwait(false);
+            m.Inbox?.Start();
             return m;
         }
 
@@ -223,14 +314,8 @@ public static class ControlPlaneHostBuilder
         async Task<MountedOrg?> EnsureOrgUpToDateAsync(string orgId, CancellationToken syncCt)
         {
             var rec = await registry.GetAsync(orgId, syncCt).ConfigureAwait(false);
-            if (rec is null)
-            {
-                if (mounted.TryRemove(orgId, out var old))
-                    await old.DisposeAsync().ConfigureAwait(false);
-                return null;
-            }
-
-            if (mounted.TryGetValue(orgId, out var existing) && existing.Generation >= rec.Generation && existing.Status == rec.Status)
+            if (rec is null && !mounted.ContainsKey(orgId)) return null;
+            if (rec is not null && mounted.TryGetValue(orgId, out var existing) && existing.Generation >= rec.Generation && existing.Status == rec.Status)
                 return existing;
 
             var gate = mountLocks.GetOrAdd(orgId, _ => new SemaphoreSlim(1, 1));
@@ -240,8 +325,7 @@ public static class ControlPlaneHostBuilder
                 rec = await registry.GetAsync(orgId, syncCt).ConfigureAwait(false);
                 if (rec is null)
                 {
-                    if (mounted.TryRemove(orgId, out var removed))
-                        await removed.DisposeAsync().ConfigureAwait(false);
+                    await PurgeDeletedOrgAsync(orgId).ConfigureAwait(false);
                     return null;
                 }
 
@@ -271,15 +355,13 @@ public static class ControlPlaneHostBuilder
                     }
 
                     // Otherwise remount cleanly with new bindings/bundle
-                    var replacement = BuildMountedOrg(rec);
-                    await replacement.Engine.RecoverPendingOutboxesAsync(syncCt).ConfigureAwait(false);
+                    var replacement = await StartMountAsync(BuildMountedOrg(rec), syncCt).ConfigureAwait(false);
                     mounted[orgId] = replacement;
                     await existing.DisposeAsync().ConfigureAwait(false);
                     return replacement;
                 }
 
-                var created = BuildMountedOrg(rec);
-                await created.Engine.RecoverPendingOutboxesAsync(syncCt).ConfigureAwait(false);
+                var created = await StartMountAsync(BuildMountedOrg(rec), syncCt).ConfigureAwait(false);
                 mounted[orgId] = created;
                 return created;
             }
@@ -312,11 +394,10 @@ public static class ControlPlaneHostBuilder
                     var liveIds = all.Select(r => r.OrgId).ToHashSet(StringComparer.Ordinal);
                     foreach (var rec in all)
                         await EnsureOrgUpToDateAsync(rec.OrgId, app.Lifetime.ApplicationStopping).ConfigureAwait(false);
+                    // The list is a snapshot: an org missing from it may have been deployed since. Re-read each one under its
+                    // mount gate; only a confirmed deletion purges its scope.
                     foreach (var staleId in mounted.Keys.Where(id => !liveIds.Contains(id)).ToList())
-                    {
-                        if (mounted.TryRemove(staleId, out var removed))
-                            await removed.DisposeAsync().ConfigureAwait(false);
-                    }
+                        await EnsureOrgUpToDateAsync(staleId, app.Lifetime.ApplicationStopping).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) { break; }
                 catch { }
@@ -332,7 +413,7 @@ public static class ControlPlaneHostBuilder
                     await Task.Delay(TimeSpan.FromSeconds(2), app.Lifetime.ApplicationStopping).ConfigureAwait(false);
                     currentIngressPod.Value = options.PodIp;
                     foreach (var m in mounted.Values)
-                        if (m.Engine.ActorStore.IsDistributed || router is not null)
+                        if (m.Engine.ActorStore.IsDistributed || router is not null || m.Inbox is not null)
                             await m.Engine.RecoverStaleDistributedOutboxesAsync(TimeSpan.FromSeconds(3), app.Lifetime.ApplicationStopping).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) { break; }
@@ -355,7 +436,18 @@ public static class ControlPlaneHostBuilder
             {
                 inflight = mounted.Values.Sum(o => o.Engine.IngressAdmission.Inflight),
                 maxInflight = baseBindings?.Ingress?.MaxInflight ?? 0,
-                maxWaitersPerKey = baseBindings?.Ingress?.MaxWaitersPerKey ?? 0
+                maxWaitersPerKey = baseBindings?.Ingress?.MaxWaitersPerKey ?? 0,
+                inbox = inboxEnabled
+                    ? (object)new
+                    {
+                        enabled = true,
+                        depth = mounted.Values.Sum(o => o.Inbox?.CachedStats.Depth ?? 0),
+                        dead = mounted.Values.Sum(o => o.Inbox?.CachedStats.Dead ?? 0),
+                        oldestAgeSec = mounted.Values.Select(o => o.Inbox?.CachedStats.OldestAgeSeconds ?? 0).DefaultIfEmpty(0).Max(),
+                        dispatchersRunning = mounted.Values.Count(o => o.Inbox?.Dispatcher.Running == true),
+                        dispatchersPaused = mounted.Values.Count(o => o.Inbox?.Dispatcher.Paused == true)
+                    }
+                    : new { enabled = false }
             }
         }));
 
@@ -579,9 +671,10 @@ public static class ControlPlaneHostBuilder
                 return Results.Json(new { ok = false, error = ServerSecurityPolicy.AdminUnauthorizedError }, statusCode: 401);
             if (!OrgIdValidator.IsValid(orgId))
                 return Results.Json(new { ok = false, error = $"Invalid orgId '{orgId}'." }, statusCode: 400);
+            // Mount first so this pod purges the org's inbox scope even if it never served the org.
+            await EnsureOrgUpToDateAsync(orgId, reqCt);
             bool deleted = await registry.DeleteAsync(orgId, reqCt);
-            if (mounted.TryRemove(orgId, out var old))
-                await old.DisposeAsync();
+            await EnsureOrgUpToDateAsync(orgId, app.Lifetime.ApplicationStopping);
             return deleted ? Results.Json(new { ok = true, deleted = orgId }) : Results.NotFound(new { error = $"Org '{orgId}' not found." });
         });
 
@@ -592,7 +685,9 @@ public static class ControlPlaneHostBuilder
                 return Results.Json(new { ok = false, error = $"Invalid orgId '{orgId}'." }, statusCode: 400);
             var m = await EnsureOrgUpToDateAsync(orgId, reqCt);
             if (m is null) return Results.NotFound(new { ok = false, error = $"Org '{orgId}' not found." });
-            if (!string.Equals(m.Status, "active", StringComparison.OrdinalIgnoreCase))
+            // `accept_while_paused = true` buffers a paused org's requests in its inbox (202); otherwise today's 503.
+            var bufferWhilePaused = !m.IsActive && m.Inbox is { Options.AcceptWhilePaused: true };
+            if (!m.IsActive && !bufferWhilePaused)
                 return Results.Json(new { ok = false, error = $"Org '{orgId}' is currently {m.Status}." }, statusCode: 503);
 
             var (tooLarge, rawBody) = await ServerSecurityPolicy.TryReadBoundedBodyAsync(ctx, reqCt);
@@ -623,6 +718,17 @@ public static class ControlPlaneHostBuilder
                 return Results.Json(new { ok = false, error = targetErr, orgId }, statusCode: 404);
 
             var payload = ServerJsonHelpers.ConvertPayload(obj["payload"]?.AsObject());
+
+            if (m.Inbox is not null)
+            {
+                var explicitId = obj["envelopeId"] is not null
+                    || !string.IsNullOrEmpty(ctx.Request.Headers["X-Idempotency-Key"].FirstOrDefault())
+                    || !string.IsNullOrEmpty(ctx.Request.Headers["Idempotency-Key"].FirstOrDefault());
+                return await InboxHttp.SubmitAsync(ctx, m.Inbox, new OrgEnvelope(envId, corrId, sender, target, msgType, payload),
+                    rawBody, explicitId, m.OrgSecurity.HasIngressSecret ? "hmac" : "none", options.PodIp,
+                    receiptBase: InboxHttp.OrgReceiptBase(orgId), answerAtOnce: bufferWhilePaused,
+                    extra: new Dictionary<string, object?> { ["orgId"] = orgId, ["generation"] = m.Generation });
+            }
 
             IDisposable admission;
             try { admission = m.Engine.IngressAdmission.Admit(); }
@@ -670,6 +776,22 @@ public static class ControlPlaneHostBuilder
             });
         });
 
+        if (inboxEnabled)
+        {
+            // Receipts (public, capability + signature or read credential) and admin endpoints, resolved per org so an
+            // org's receipt is never readable through another org's route.
+            InboxHttp.MapEndpoints(app, InboxHttp.OrgReceiptRoute, async ctx =>
+            {
+                var orgId = ctx.Request.RouteValues["orgId"] as string ?? "";
+                if (!OrgIdValidator.IsValid(orgId))
+                    return InboxRouteTarget.Fail(Results.Json(new { ok = false, error = $"Invalid orgId '{orgId}'." }, statusCode: 400));
+                var m = await EnsureOrgUpToDateAsync(orgId, ctx.RequestAborted).ConfigureAwait(false);
+                return m?.Inbox is { } orgInbox
+                    ? InboxRouteTarget.Of(orgInbox, m.OrgSecurity)
+                    : InboxRouteTarget.Fail(Results.Json(new { ok = false, error = $"Org '{orgId}' not found." }, statusCode: 404));
+            }, serverSecurity);
+        }
+
         if (clusterMode == "rendezvous")
         {
             app.MapPost("/internal/orgs/{orgId}/deliver", async (string orgId, HttpContext ctx, CancellationToken reqCt) =>
@@ -707,9 +829,8 @@ public static class ControlPlaneHostBuilder
                 currentIngressPod.Value = ingress;
                 try
                 {
-                    await m.Engine.SubmitExternalAsync(corrId, sender, target, msgType, payload, envId, reqCt,
-                        receiverCommitOnly: obj["receiverCommitOnly"]?.GetValue<bool>() ?? false,
-                        ingressRoot: obj["ingressRoot"]?.GetValue<bool>() ?? false);
+                    await ClusterDeliverHop.RunAsync(m.Engine, m.Inbox, new OrgEnvelope(envId, corrId, sender, target, msgType, payload), payload, obj,
+                        ctx, ownerCascade, app.Lifetime.ApplicationStopping, app.Logger);
                 }
                 catch (IngressBackpressureException ex)
                 {
@@ -979,7 +1100,7 @@ public static class ControlPlaneHostBuilder
             var m = await EnsureOrgUpToDateAsync(orgId, reqCt);
             if (m is null) return Results.NotFound(new { error = $"Org '{orgId}' not found." });
             return Results.Content(
-                ServerOpenApi.BuildApplianceJson(m.Engine.ActiveBundle.Spec, m.Engine.ActiveBundle, options, isOrleans: false, orgIdPrefix: orgId),
+                ServerOpenApi.BuildApplianceJson(m.Engine.ActiveBundle.Spec, m.Engine.ActiveBundle, options, isOrleans: false, orgIdPrefix: orgId, inboxEnabled: m.Inbox is not null),
                 "application/json; charset=utf-8");
         });
 
@@ -1033,6 +1154,8 @@ public static class ControlPlaneHostBuilder
                 try { m.DisposeAsync().AsTask().GetAwaiter().GetResult(); } catch { }
             }
             foreach (var g in mountLocks.Values) g.Dispose();
+            foreach (var s in inboxStores.Values)
+                if (s.IsValueCreated && s.Value is IDisposable d) d.Dispose();
         }));
 
         var built = new BuiltApplianceServer

@@ -194,12 +194,22 @@ public sealed class IngressHygieneTests
                     envelopeId = "e-hop", correlationId = "RC-HOP", sender = "Client", target = "Echo", msgType = "Ping",
                     payload = new { id = "H1" }, receiverCommitOnly = true
                 }), Encoding.UTF8, "application/json");
-                (await http.SendAsync(hop)).EnsureSuccessStatusCode();
+                var hopResp = await http.SendAsync(hop);
+                hopResp.EnsureSuccessStatusCode();
+                // The hop answers at the owner's commit, then the owner delivers its committed batch itself (as the appliance does).
+                Assert.Equal("committed", hopResp.Headers.GetValues("X-AutoOrg-Outcome").Single());
             }
             var hopState = JsonDocument.Parse(await http.GetStringAsync("/v1/orgs/hyg/state/Echo/H1")).RootElement;
             Assert.Equal(1, hopState.GetProperty("fields").GetProperty("hits").GetInt32());
-            var flights = JsonDocument.Parse(await http.GetStringAsync("/v1/orgs/hyg/flights")).RootElement;
-            Assert.DoesNotContain(flights.EnumerateArray(), f =>
+            JsonElement flights = default;
+            for (var i = 0; i < 100; i++)
+            {
+                flights = JsonDocument.Parse(await http.GetStringAsync("/v1/orgs/hyg/flights")).RootElement;
+                if (flights.EnumerateArray().Any(f => f.GetProperty("correlationId").GetString() == "RC-HOP" && f.GetProperty("eventKind").GetString() == "EXTERNAL_OUT"))
+                    break;
+                await Task.Delay(20);
+            }
+            Assert.Contains(flights.EnumerateArray(), f =>
                 f.GetProperty("correlationId").GetString() == "RC-HOP" && f.GetProperty("eventKind").GetString() == "EXTERNAL_OUT");
             Assert.Contains(flights.EnumerateArray(), f =>
                 f.GetProperty("correlationId").GetString() == "RC-PUB" && f.GetProperty("eventKind").GetString() == "EXTERNAL_OUT");

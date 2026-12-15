@@ -141,8 +141,9 @@ public sealed class ServerSecurityPolicy
     /// Only the public routes below are reachable there; every other path is admin-only. The path is
     /// normalized first (empty segments from <c>//</c> and a trailing <c>/</c> are dropped, case-insensitive)
     /// so <c>/v1/flights/</c> or <c>//ring</c> cannot slip past the check. Receipt reads
-    /// (<c>GET /v1/inbox/rcpt_…</c>) are public only for <c>GET</c>; the admin inbox endpoints (<c>GET /v1/inbox</c>,
-    /// <c>/v1/inbox/stats</c>, requeue, cancel, delete) never are. Without a method, receipt paths are not public.
+    /// (<c>GET /v1/inbox/rcpt_…</c>, <c>GET /v1/orgs/{orgId}/inbox/rcpt_…</c>) are public only for <c>GET</c>; the admin
+    /// inbox endpoints (list, stats, requeue, cancel, delete, under either prefix) never are. Without a method, receipt
+    /// paths are not public.
     /// </summary>
     public static bool IsAdminOrInternalPath(PathString path) => !IsPublicDataPlanePath(path);
 
@@ -169,8 +170,9 @@ public sealed class ServerSecurityPolicy
                 // POST /v1/ingress/{target}/{msgType}, POST /v1/approvals/{requestId}/decide
                 return Is(0, "v1") && (Is(1, "ingress") || (Is(1, "approvals") && Is(3, "decide")));
             case 5:
-                // POST /v1/orgs/{orgId}/approvals/callback
-                return Is(0, "v1") && Is(1, "orgs") && Is(3, "approvals") && Is(4, "callback");
+                // POST /v1/orgs/{orgId}/approvals/callback, GET /v1/orgs/{orgId}/inbox/{receiptId}
+                return Is(0, "v1") && Is(1, "orgs") && ((Is(3, "approvals") && Is(4, "callback"))
+                    || (HttpMethods.IsGet(method ?? "") && Is(3, "inbox") && segs[4].StartsWith(IngressInbox.ReceiptPrefix, StringComparison.Ordinal)));
             case 6:
                 // POST /v1/orgs/{orgId}/ingress/{target}/{msgType}, POST /v1/orgs/{orgId}/approvals/{requestId}/decide
                 return Is(0, "v1") && Is(1, "orgs") && (Is(3, "ingress") || (Is(3, "approvals") && Is(5, "decide")));

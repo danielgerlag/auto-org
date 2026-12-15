@@ -8,9 +8,11 @@
 \*   - Constant-time `X-AutoOrg-Cluster-Secret` authentication on `/internal/deliver`
 \*   - Bearer `admin_api_key` / OIDC JWT authentication on read/admin/UI endpoints
 \*   - Role-bound JWT / HMAC authorization on human approval decisions
-\*   - Durable inbox receipts: `GET /v1/inbox/{receiptId}` is the only public inbox path; the random receipt id is the
-\*     capability and, with `ingress_hmac_secret`, the GET must also be signed (or carry the read credential). The admin
-\*     inbox endpoints (list, stats, requeue, cancel, delete) are admin-port only (`IsPublicDataPlanePath(method, path)`).
+\*   - Durable inbox receipts: `GET /v1/inbox/{receiptId}` (API mode: `GET /v1/orgs/{orgId}/inbox/{receiptId}`) is the
+\*     only public inbox path; the random receipt id is the capability and, with `ingress_hmac_secret`, the GET must also
+\*     be signed (or carry the read credential). API mode resolves the receipt in the addressed org only, so a receipt of
+\*     one org is never readable through another org's route. The admin inbox endpoints (list, stats, requeue, cancel,
+\*     delete, under either prefix) are admin-port only (`IsPublicDataPlanePath(method, path)`).
 EXTENDS Integers, FiniteSets
 
 CONSTANTS
@@ -21,8 +23,10 @@ CONSTANTS
 Ports == {"PUBLIC", "ADMIN"}
 AdminPaths == {"/internal/deliver", "/v1/state", "/v1/memories/curate", "/ui",
                "GET /v1/inbox", "GET /v1/inbox/stats", "POST /v1/inbox/{id}/requeue",
-               "POST /v1/inbox/{id}/cancel", "DELETE /v1/inbox/{id}"}
-ReceiptPath == "GET /v1/inbox/{receiptId}"
+               "POST /v1/inbox/{id}/cancel", "DELETE /v1/inbox/{id}",
+               "GET /v1/orgs/{orgId}/inbox", "GET /v1/orgs/{orgId}/inbox/stats", "POST /v1/orgs/{orgId}/inbox/{id}/requeue",
+               "POST /v1/orgs/{orgId}/inbox/{id}/cancel", "DELETE /v1/orgs/{orgId}/inbox/{id}"}
+ReceiptPaths == {"GET /v1/inbox/{receiptId}", "GET /v1/orgs/{orgId}/inbox/{receiptId}"}
 ValidRoles == {"FinanceLead"}
 BadRoles == {"Intern", "Anonymous"}
 
@@ -59,11 +63,14 @@ Init ==
 PortAllows(port, path) ==
   ~(port = "PUBLIC" /\ path \in AdminPaths)
 
-\* Helper: receipt read authorization with `ingress_hmac_secret` set: the capability AND (a signature OR the read credential).
-ReceiptReadAllowed(hasCapability, signedOrReadCredential) ==
-  /\ PortAllows("PUBLIC", ReceiptPath)
+\* Helper: receipt read authorization with `ingress_hmac_secret` set: the capability AND (a signature OR the read
+\* credential), on a receipt route of the org that admitted the entry (`ownOrg`; the appliance has one org).
+ReceiptReadAllowed(path, hasCapability, signedOrReadCredential, ownOrg) ==
+  /\ path \in ReceiptPaths
+  /\ PortAllows("PUBLIC", path)
   /\ hasCapability
   /\ signedOrReadCredential
+  /\ ownOrg
 
 \* Helper: timestamped ingress HMAC verification (`VerifyIngressSignature` skew check)
 ValidTimestampedIngress(msg) ==
@@ -170,16 +177,17 @@ AttackerUnauthorizedApproval(role) ==
 LegitReadReceipt ==
   /\ processedEnvs # {}
   /\ ~receiptRead
-  /\ ReceiptReadAllowed(TRUE, TRUE)
+  /\ \E path \in ReceiptPaths : ReceiptReadAllowed(path, TRUE, TRUE, TRUE)
   /\ receiptRead' = TRUE
   /\ UNCHANGED <<now, captured, processedEnvs, appliedCount, approvalPending, approvalResolvedBy,
                  adminExposedPublic, unauthSucceeded, expiredAccepted, receiptExposed>>
 
-\* Attacker reads `GET /v1/inbox/{receiptId}` on the PUBLIC port: a guessed receipt id (no capability), or a leaked
-\* receipt id without a signature or read credential -> MUST return 404 / 401.
-AttackerReadReceipt(hasCapability, signedOrReadCredential) ==
-  /\ ~(hasCapability /\ signedOrReadCredential)
-  /\ IF ReceiptReadAllowed(hasCapability, signedOrReadCredential)
+\* Attacker reads a receipt route on the PUBLIC port: a guessed receipt id (no capability), a leaked receipt id without
+\* a signature or read credential, or a signed read of another org's receipt through its own org route
+\* (`ownOrg = FALSE`) -> MUST return 404 / 401.
+AttackerReadReceipt(path, hasCapability, signedOrReadCredential, ownOrg) ==
+  /\ ~(hasCapability /\ signedOrReadCredential /\ ownOrg)
+  /\ IF ReceiptReadAllowed(path, hasCapability, signedOrReadCredential, ownOrg)
        THEN receiptExposed' = TRUE
        ELSE UNCHANGED receiptExposed
   /\ UNCHANGED <<now, captured, processedEnvs, appliedCount, approvalPending, approvalResolvedBy,
@@ -195,7 +203,7 @@ Next ==
   \/ \E m \in captured : AttackerReplayCaptured(m)
   \/ \E r \in BadRoles : AttackerUnauthorizedApproval(r)
   \/ LegitReadReceipt
-  \/ \E cap \in BOOLEAN, signed \in BOOLEAN : AttackerReadReceipt(cap, signed)
+  \/ \E path \in ReceiptPaths, cap \in BOOLEAN, signed \in BOOLEAN, own \in BOOLEAN : AttackerReadReceipt(path, cap, signed, own)
 
 Fairness ==
   /\ \A e \in Envelopes : WF_vars(LegitIngressSubmit(e))
@@ -224,11 +232,12 @@ NoDoubleApplyUnderReplay ==
 NoUnauthorizedApproval ==
   approvalResolvedBy /= "ATTACKER"
 
-\* A receipt is only readable with its capability and (with an ingress secret) a signature or the read credential.
+\* A receipt is only readable with its capability, (with an ingress secret) a signature or the read credential, and
+\* only through its own org's route.
 NoReceiptReadWithoutCapability == ~receiptExposed
 
-\* The public receipt route is not an admin path, so legitimate clients can poll it on the data-plane port.
-ReceiptReadableOnPublicPort == PortAllows("PUBLIC", ReceiptPath)
+\* The public receipt routes are not admin paths, so legitimate clients can poll them on the data-plane port.
+ReceiptReadableOnPublicPort == \A path \in ReceiptPaths : PortAllows("PUBLIC", path)
 
 \* ==================== TEMPORAL LIVENESS ====================
 

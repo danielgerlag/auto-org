@@ -2070,6 +2070,23 @@ public sealed class PostgresInboxStore : IInboxStore, IDisposable
         return removed + await outputs.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
     }
 
+    public Task<int> DeleteScopeAsync(string scope, CancellationToken ct = default)
+        => TxAsync(async (conn, tx) =>
+        {
+            int open;
+            await using (var count = Cmd("SELECT COUNT(*) FROM autoorg_inbox_entries WHERE scope=@s AND status = ANY(@open)",
+                conn, tx, ("s", scope), ("open", OpenStatuses)))
+                open = Convert.ToInt32(await count.ExecuteScalarAsync(ct).ConfigureAwait(false));
+            foreach (var table in new[] { "autoorg_inbox_entries", "autoorg_inbox_lanes", "autoorg_inbox_outputs", "autoorg_inbox_scopes" })
+            {
+                await using var del = Cmd($"DELETE FROM {table} WHERE scope=@s", conn, tx, ("s", scope));
+                await del.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            }
+            lock (_scopeDepth) _scopeDepth.Remove(scope);
+            await NotifyAsync(conn, tx, scope, ct).ConfigureAwait(false);
+            return open;
+        }, ct);
+
     public async Task<byte[]> GetScopeSecretAsync(string scope, CancellationToken ct = default)
     {
         await using var conn = _db.CreateConnection();

@@ -42,6 +42,8 @@ public static class InboxOutcome
     public const string BudgetExceeded = "budget_exceeded";
     public const string TargetRemoved = "target_removed";
     public const string InternalError = "internal_error";
+    /// <summary>Control plane only: the org was deleted while the entry was open (`dead(org_deleted)`).</summary>
+    public const string OrgDeleted = "org_deleted";
 }
 
 /// <summary>Admission context captured with an entry; the raw request is gone once it is admitted.</summary>
@@ -180,6 +182,12 @@ public interface IInboxStore
     Task<int> SweepHandedOffAsync(string scope, TimeSpan olderThan, TimeSpan retention, CancellationToken ct = default);
     /// <summary>Removes terminal entries past <c>expiresAt</c> (never a lane-blocking head) and outputs older than <paramref name="outputRetention"/>.</summary>
     Task<int> PurgeExpiredAsync(TimeSpan outputRetention, int max, CancellationToken ct = default);
+
+    /// <summary>
+    /// Deleted org (control plane): open entries end <c>dead(org_deleted)</c>, then every entry, lane, output, and the
+    /// scope secret are purged at once, so a later org with the same id starts empty. Returns how many open entries ended.
+    /// </summary>
+    Task<int> DeleteScopeAsync(string scope, CancellationToken ct = default);
 
     /// <summary>Per-scope random secret used to derive receipt capabilities; created once and shared by every replica.</summary>
     Task<byte[]> GetScopeSecretAsync(string scope, CancellationToken ct = default);

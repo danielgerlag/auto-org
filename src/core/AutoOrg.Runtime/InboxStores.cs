@@ -49,6 +49,7 @@ public abstract class LocalInboxStore : IInboxStore
     protected virtual void PersistOutput(string scope, InboxOutput output) { }
     protected virtual void DeleteOutputFile(string scope, string envelopeId) { }
     protected virtual void PersistSecret(string scope, byte[] secret) { }
+    protected virtual void DeleteSecretFile(string scope) { }
 
     private DateTimeOffset Now => InboxEntryCodec.Truncate(Time.GetUtcNow());
 
@@ -494,6 +495,31 @@ public abstract class LocalInboxStore : IInboxStore
         }
     }
 
+    public Task<int> DeleteScopeAsync(string scope, CancellationToken ct = default)
+    {
+        int open;
+        lock (_gate)
+        {
+            var entries = _entries.Values.Where(e => e.Scope == scope).ToList();
+            open = entries.Count(e => InboxStatus.IsOpen(e.Status));
+            foreach (var e in entries) RemoveLocked(e);
+            foreach (var lane in _lanes.Values.Where(l => l.Scope == scope).ToList())
+            {
+                _lanes.Remove((lane.Scope, lane.Key));
+                DeleteLaneFile(lane.Scope, lane.Key);
+            }
+            foreach (var key in _seqs.Keys.Where(k => k.Scope == scope).ToList()) _seqs.Remove(key);
+            foreach (var key in _outputs.Keys.Where(k => k.Scope == scope).ToList())
+            {
+                _outputs.Remove(key);
+                DeleteOutputFile(key.Scope, key.EnvelopeId);
+            }
+            if (_secrets.Remove(scope)) DeleteSecretFile(scope);
+        }
+        Notify(scope);
+        return Task.FromResult(open);
+    }
+
     public Task<byte[]> GetScopeSecretAsync(string scope, CancellationToken ct = default)
     {
         lock (_gate)
@@ -615,4 +641,9 @@ public sealed class JsonDirInboxStore : LocalInboxStore
         {
             ["scope"] = scope, ["secret"] = Convert.ToBase64String(secret)
         }.ToJsonString());
+
+    protected override void DeleteSecretFile(string scope)
+    {
+        try { File.Delete(FileFor("secrets", scope)); } catch (IOException) { }
+    }
 }

@@ -592,3 +592,52 @@ public sealed class NamespacedReminderStore(string orgId, IReminderStore inner) 
     public Task StartWakeupListenerAsync(Action<DateTimeOffset?> onEarlierDue, CancellationToken ct = default)
         => inner.StartWakeupListenerAsync(onEarlierDue, ct);
 }
+
+/// <summary>
+/// Pins every inbox operation of one mounted org to the scope <c>orgId</c>, whatever scope the caller passes, so a
+/// mounted org can never admit into, claim from, read, or purge another org's inbox on the shared host-level store.
+/// </summary>
+public sealed class NamespacedInboxStore(string orgId, IInboxStore inner) : IInboxStore
+{
+    public string Capabilities => inner.Capabilities;
+    public TimeSpan SafetyReconcileInterval => inner.SafetyReconcileInterval;
+
+    private InboxClaim Pin(InboxClaim claim) => claim.Scope == orgId ? claim : claim with { Scope = orgId };
+
+    public Task<InboxAdmitResult> TryAdmitAsync(InboxEntry entry, InboxLimits limits, CancellationToken ct = default)
+        => inner.TryAdmitAsync(entry.Scope == orgId ? entry : entry with { Scope = orgId }, limits, ct);
+
+    public Task<IReadOnlyList<InboxClaim>> ClaimLaneHeadsAsync(string scope, string owner, int max, TimeSpan lease,
+        IReadOnlyCollection<string>? excludedTargets = null, CancellationToken ct = default)
+        => inner.ClaimLaneHeadsAsync(orgId, owner, max, lease, excludedTargets, ct);
+
+    public Task<InboxClaim?> TryClaimLaneAsync(string scope, string laneKey, string owner, TimeSpan lease, CancellationToken ct = default)
+        => inner.TryClaimLaneAsync(orgId, laneKey, owner, lease, ct);
+
+    public Task<bool> RenewAsync(InboxClaim claim, TimeSpan lease, CancellationToken ct = default) => inner.RenewAsync(Pin(claim), lease, ct);
+    public Task<bool> TransitionAsync(InboxClaim claim, InboxTransition transition, CancellationToken ct = default) => inner.TransitionAsync(Pin(claim), transition, ct);
+    public Task ReleaseAsync(InboxClaim claim, CancellationToken ct = default) => inner.ReleaseAsync(Pin(claim), ct);
+
+    public Task<bool> CompleteAsync(string scope, string envelopeId, bool outputsComplete, TimeSpan retention, CancellationToken ct = default)
+        => inner.CompleteAsync(orgId, envelopeId, outputsComplete, retention, ct);
+    public Task<InboxEntry?> GetAsync(string scope, string envelopeId, CancellationToken ct = default) => inner.GetAsync(orgId, envelopeId, ct);
+    public Task<InboxEntry?> FindByReceiptAsync(string scope, string receiptIdSha256, CancellationToken ct = default) => inner.FindByReceiptAsync(orgId, receiptIdSha256, ct);
+    public Task<long?> LanePositionAsync(string scope, string envelopeId, CancellationToken ct = default) => inner.LanePositionAsync(orgId, envelopeId, ct);
+    public Task<InboxStats> StatsAsync(string scope, int topLanes = 10, CancellationToken ct = default) => inner.StatsAsync(orgId, topLanes, ct);
+    public Task<InboxPage> ListAsync(string scope, string? status, string? cursor, int limit, CancellationToken ct = default) => inner.ListAsync(orgId, status, cursor, limit, ct);
+    public Task<bool> RequeueAsync(string scope, string envelopeId, CancellationToken ct = default) => inner.RequeueAsync(orgId, envelopeId, ct);
+    public Task<bool> CancelAsync(string scope, string envelopeId, TimeSpan retention, CancellationToken ct = default) => inner.CancelAsync(orgId, envelopeId, retention, ct);
+    public Task<bool> DeleteAsync(string scope, string envelopeId, CancellationToken ct = default) => inner.DeleteAsync(orgId, envelopeId, ct);
+    public Task AppendOutputAsync(string scope, InboxOutput output, CancellationToken ct = default) => inner.AppendOutputAsync(orgId, output, ct);
+    public Task<IReadOnlyList<InboxOutput>> ListOutputsAsync(string scope, string correlationId, DateTimeOffset since, CancellationToken ct = default)
+        => inner.ListOutputsAsync(orgId, correlationId, since, ct);
+    public Task<int> SweepHandedOffAsync(string scope, TimeSpan olderThan, TimeSpan retention, CancellationToken ct = default)
+        => inner.SweepHandedOffAsync(orgId, olderThan, retention, ct);
+    /// <summary>Retention is not scope-specific; every mounted org's dispatcher sweeps the shared store.</summary>
+    public Task<int> PurgeExpiredAsync(TimeSpan outputRetention, int max, CancellationToken ct = default) => inner.PurgeExpiredAsync(outputRetention, max, ct);
+    public Task<int> DeleteScopeAsync(string scope, CancellationToken ct = default) => inner.DeleteScopeAsync(orgId, ct);
+    public Task<byte[]> GetScopeSecretAsync(string scope, CancellationToken ct = default) => inner.GetScopeSecretAsync(orgId, ct);
+
+    public Task StartWakeupListenerAsync(Action<string> onReady, CancellationToken ct = default)
+        => inner.StartWakeupListenerAsync(scope => { if (scope == orgId) onReady(scope); }, ct);
+}

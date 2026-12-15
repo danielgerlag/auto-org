@@ -40,7 +40,8 @@ public sealed record IngressInboxOptions(
     TimeSpan DedupRetention,
     TimeSpan DeadRetention,
     bool RequireIdempotencyKey,
-    IReadOnlyDictionary<string, int> TargetMaxConcurrency)
+    IReadOnlyDictionary<string, int> TargetMaxConcurrency,
+    bool AcceptWhilePaused = false)
 {
     public static IngressInboxOptions From(IngressBindingEntry? b)
     {
@@ -64,7 +65,8 @@ public sealed record IngressInboxOptions(
             RequireIdempotencyKey: b.RequireIdempotencyKey,
             TargetMaxConcurrency: (b.Targets ?? new Dictionary<string, IngressTargetEntry>())
                 .Where(kv => kv.Value.MaxConcurrency > 0)
-                .ToDictionary(kv => kv.Key, kv => kv.Value.MaxConcurrency, StringComparer.Ordinal));
+                .ToDictionary(kv => kv.Key, kv => kv.Value.MaxConcurrency, StringComparer.Ordinal),
+            AcceptWhilePaused: b.AcceptWhilePaused);
     }
 
     /// <summary>
@@ -134,6 +136,7 @@ public sealed class IngressInbox : IAsyncDisposable
     private readonly KeyValuePair<string, object?> _orgTag;
     private byte[]? _secret;
     private volatile bool _stopping;
+    private volatile bool _scopeDeleted;
 
     public string Scope { get; }
     public IOrgIngressEngine Engine => _engine;
@@ -209,7 +212,7 @@ public sealed class IngressInbox : IAsyncDisposable
                 activity?.SetTag("org.ingress.decision", "admitted");
                 OrgTelemetry.IngressAdmitted.Add(1, _orgTag, new("decision", "admitted"));
                 _engine.RecordIngressEvent(env.CorrelationId, "INGRESS_QUEUED", $"{env.MsgType} -> {env.Target} lane position {result.LanePosition}");
-                if (result.LanePosition == 0) Dispatcher.TryDispatchLane(lane);
+                if (result.LanePosition == 0) Dispatcher.TryDispatchLane(lane, env.Target);
                 Dispatcher.Signal();
                 return new IngressAdmitted(result.Entry!, receiptId, false, result.LanePosition);
             case InboxAdmitDecision.Duplicate:
@@ -246,13 +249,17 @@ public sealed class IngressInbox : IAsyncDisposable
         var deadline = timeout is { } t ? Time.GetUtcNow() + t : (DateTimeOffset?)null;
         var poll = Store.SafetyReconcileInterval < TimeSpan.FromSeconds(1) ? Store.SafetyReconcileInterval : TimeSpan.FromSeconds(1);
         TaskCompletionSource? signal = null;
+        InboxEntry? last = null;
         try
         {
             while (true)
             {
                 signal = _waiters.GetOrAdd(envelopeId, _ => new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
-                var entry = await Store.GetAsync(Scope, envelopeId, ct).ConfigureAwait(false);
+                var entry = _scopeDeleted ? null : await Store.GetAsync(Scope, envelopeId, ct).ConfigureAwait(false);
+                if (entry is null && _scopeDeleted && last is not null)
+                    return last with { Status = InboxStatus.Dead, Outcome = InboxOutcome.OrgDeleted, LastError = $"Org '{Scope}' was deleted." };
                 if (entry is null || InboxStatus.IsTerminal(entry.Status)) return entry;
+                last = entry;
                 var remaining = deadline is { } d ? d - Time.GetUtcNow() : poll;
                 if (remaining <= TimeSpan.Zero) return entry;
                 var delay = remaining < poll ? remaining : poll;
@@ -285,6 +292,22 @@ public sealed class IngressInbox : IAsyncDisposable
 
     /// <summary>Every replica reads and writes the same entries (`multi-writer`), so a cluster owner pod can complete them.</summary>
     public bool SharedStore => Store.Capabilities.Split(';').Contains("multi-writer");
+
+    /// <summary>
+    /// The org was deleted (control plane): stops admitting and dispatching, ends open entries `dead(org_deleted)` and
+    /// purges the scope. Local waiters answer with the dead entry.
+    /// </summary>
+    public async Task<int> DeleteScopeAsync(CancellationToken ct = default)
+    {
+        _stopping = true;
+        Dispatcher.Paused = true;
+        var ended = await Store.DeleteScopeAsync(Scope, ct).ConfigureAwait(false);
+        _scopeDeleted = true;
+        foreach (var id in _waiters.Keys.ToList()) NotifyChanged(id);
+        if (ended > 0)
+            _engine.RecordIngressEvent("system", "INGRESS_DEAD", $"{ended} open entries ended dead(org_deleted); scope {Scope} purged");
+        return ended;
+    }
 
     /// <summary>
     /// Called by the cluster owner pod after the cascade of an inbox root it committed at receiver-commit has drained:
@@ -338,12 +361,13 @@ public sealed class IngressInbox : IAsyncDisposable
         };
     }
 
-    /// <summary>HTTP status for a terminal entry: 200 completed, 404 target removed, 422 route/contract/ensures, 409 cancelled, else 500.</summary>
+    /// <summary>HTTP status for a terminal entry: 200 completed, 404 target removed or org deleted, 422 route/contract/ensures, 409 cancelled, else 500.</summary>
     public static int TerminalStatusCode(InboxEntry entry) => entry.Status switch
     {
         InboxStatus.Completed => 200,
         InboxStatus.Cancelled => 409,
         InboxStatus.Failed when entry.Outcome == InboxOutcome.TargetRemoved => 404,
+        InboxStatus.Dead when entry.Outcome == InboxOutcome.OrgDeleted => 404,
         InboxStatus.Failed when entry.Outcome is InboxOutcome.AclDenied or InboxOutcome.ContractViolation
             or InboxOutcome.EnsuresViolation or InboxOutcome.BudgetExceeded => 422,
         _ => 500
@@ -406,6 +430,7 @@ public sealed class IngressDispatcher
     private Task? _loop;
     private int _dispatching;
     private int _cascading;
+    private volatile bool _paused;
     private double? _ewmaServiceSeconds;
     private DateTimeOffset _lastHousekeeping = DateTimeOffset.MinValue;
     private DateTimeOffset _lastStats = DateTimeOffset.MinValue;
@@ -415,6 +440,26 @@ public sealed class IngressDispatcher
     public int Dispatching => Volatile.Read(ref _dispatching);
     public int Cascading => Volatile.Read(ref _cascading);
     public InboxStats CachedStats { get; private set; } = InboxStats.Empty;
+
+    /// <summary>
+    /// While set, no lane head is claimed (a paused or upgrading control-plane org). Entries already leased finish;
+    /// clearing it wakes the loop, which drains the backlog in lane order.
+    /// </summary>
+    public bool Paused
+    {
+        get => _paused;
+        set
+        {
+            _paused = value;
+            if (!value) Signal();
+        }
+    }
+
+    /// <summary>
+    /// Checked before every claim batch and inline claim (control-plane generation fencing). Returning false skips the
+    /// claim; the host re-mounts the org and the next wakeup claims against the current bundle.
+    /// </summary>
+    public Func<CancellationToken, Task<bool>>? ClaimFence { get; set; }
     /// <summary>Entries in `handed_off` longer than this are assumed orphaned by a crash and completed with `outputsComplete = false`.</summary>
     public TimeSpan HandoffSweepAge { get; set; }
     public TimeSpan HousekeepingInterval { get; set; } = TimeSpan.FromSeconds(30);
@@ -471,8 +516,9 @@ public sealed class IngressDispatcher
 
     private async Task ClaimAndRunAsync(CancellationToken stop)
     {
-        while (!stop.IsCancellationRequested && FreeSlots > 0)
+        while (!stop.IsCancellationRequested && FreeSlots > 0 && !Paused)
         {
+            if (ClaimFence is { } fence && !await fence(stop).ConfigureAwait(false)) return;
             var excluded = Options.TargetMaxConcurrency
                 .Where(kv => _targetInflight.GetValueOrDefault(kv.Key) >= kv.Value)
                 .Select(kv => kv.Key).ToList();
@@ -482,16 +528,20 @@ public sealed class IngressDispatcher
         }
     }
 
-    /// <summary>Inline fast path: claims and runs <paramref name="laneKey"/>'s head right away when this pod has a free slot.</summary>
-    public void TryDispatchLane(string laneKey)
+    /// <summary>
+    /// Inline fast path: claims and runs <paramref name="laneKey"/>'s head right away when this pod has a free slot.
+    /// <paramref name="target"/> names the head's target for free lanes, whose key does not, so per-target caps still apply.
+    /// </summary>
+    public void TryDispatchLane(string laneKey, string? target = null)
     {
-        if (_loop is null || _stopClaiming.IsCancellationRequested || FreeSlots <= 0) return;
-        var target = IngressLane.TargetOf(laneKey);
+        if (_loop is null || _stopClaiming.IsCancellationRequested || FreeSlots <= 0 || Paused) return;
+        target ??= IngressLane.TargetOf(laneKey);
         if (target is not null && Options.TargetMaxConcurrency.TryGetValue(target, out var max) && _targetInflight.GetValueOrDefault(target) >= max) return;
         Track(Task.Run(async () =>
         {
             try
             {
+                if (ClaimFence is { } fence && !await fence(_stopClaiming.Token).ConfigureAwait(false)) return;
                 if (await Store.TryClaimLaneAsync(_inbox.Scope, laneKey, Owner, Options.Lease, _stopClaiming.Token).ConfigureAwait(false) is { } claim)
                     Launch(claim);
             }
