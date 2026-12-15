@@ -398,7 +398,7 @@ public static class StaticAnalyzer
         return diags;
     }
 
-    internal static IEnumerable<ActorStmt> FlattenStmts(IEnumerable<ActorStmt> stmts)
+    public static IEnumerable<ActorStmt> FlattenStmts(IEnumerable<ActorStmt> stmts)
     {
         foreach (var s in stmts)
         {

@@ -102,6 +102,7 @@ verify SupportGuarantees {
 - **SMT proofs** verify `decision` tables across infinite integers and continuous `tunable` ranges.
 - **Bounded model checking** explores message interleavings within the verified scope. The built-in BFS engine checks [effect contracts](./docs/verification.md#committed-effect-contracts) on outbox commitments, not external delivery attempts.
 - **Unbounded proofs** (`aorg prove`) prove actor invariants by induction for all keys, all payload values, and all interleavings, with counterexamples to induction and solver-checked strengthening lemmas.
+- **[Invariant discovery](docs/verification.md#invariant-discovery)** (`aorg discover`) suggests properties from reachable actor states, checks them by induction and flags missing irreversible-effect contracts without editing the spec.
 - **The runtime kernel** enforces those same transitions, post-commit outboxes, and tool jails on every live turn while your C# or Python adapters perform the actual API calls.
 
 **When you probably don't need it:** If you are building a single chatbot or a three-step script, a plain SDK is simpler. `auto-org` pays off once multiple agents touch money, sensitive data, human approvals, or concurrent state.
