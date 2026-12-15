@@ -71,6 +71,7 @@ public sealed class EffectContractTests
         var loaded = OrgBundle.FromManifestJson(bundle.ToManifestJson(), ProofPolicy.StrictFormal, ProofTrustOptions.None.WithReverification());
         Assert.Equal(2, loaded.Spec.Verifications.Single().EffectList.Count);
         Assert.Contains(bundle.CertificateBindingErrors(cert with { Properties = [] }), e => e.Contains("V.Once"));
+        Assert.Contains(bundle.CertificateBindingErrors(cert with { Bounds = [] }), e => e.Contains("V.Once"));
         var changed = AorgParser.Parse(Source.Replace("amount == state.total", "amount <= state.total"));
         Assert.NotEqual(cert.LawSha256, OrgBundle.ComputeHashes(changed).LawSha256);
         Assert.NotEqual(cert.AbstractionSha256, OrgBundle.ComputeAbstractionSha256(changed));
@@ -152,9 +153,19 @@ public sealed class EffectContractTests
     [ExternalZ3Fact]
     public void InductionBuildCannotClaimAnUnprovedApprovalContract()
     {
-        var result = ProofCertifier.Certify(AorgParser.Parse(Desk), "induction");
+        var spec = AorgParser.Parse(Desk);
+        var result = ProofCertifier.Certify(spec, "induction");
         Assert.Null(result.Certificate);
         Assert.Contains(result.Failures, f => f.Contains("RefundRequiresApproval") && f.Contains("approved_by"));
+        var v = spec.Verifications.Single();
+        var supported = spec with { Verifications = [v with { Effects = v.EffectList.Skip(1).ToList() }] };
+        var certificate = Assert.IsType<ProofCertificate>(ProofCertifier.Certify(supported, "induction").Certificate);
+        foreach (var rule in supported.Verifications.Single().EffectList)
+        {
+            var results = certificate.Properties.Where(p => p.Name == rule.Name && p.Kind == "effect").ToList();
+            Assert.Contains(results, p => p.Scope == "bounded" && p.Result == "proved");
+            Assert.Contains(results, p => p.Scope == "unbounded" && p.Result == "proved" && p.FuzzValidated == false);
+        }
     }
 
     [Fact]

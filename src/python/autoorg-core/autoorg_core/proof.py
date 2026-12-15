@@ -664,9 +664,15 @@ def certificate_binding_errors(
             if not isinstance(rule, dict) or not block.get("name") or not rule.get("name"):
                 errors.append("malformed effect assertion")
                 continue
-            if not isinstance(properties, list) or not any(
+            bounds = cert.get("bounds")
+            triggered = isinstance(bounds, list) and any(
+                isinstance(b, dict) and b.get("verify") == block["name"] and isinstance(b.get("effectTriggers"), dict)
+                and type(count := b["effectTriggers"].get(rule["name"])) is int and count > 0
+                for b in bounds
+            )
+            if not triggered or not isinstance(properties, list) or not any(
                 isinstance(p, dict) and p.get("verify") == block["name"] and p.get("name") == rule["name"]
-                and p.get("kind") == "effect" and p.get("scope") != SCOPE_UNBOUNDED
+                and p.get("kind") == "effect" and p.get("scope") == "bounded"
                 and p.get("engine") == "bfs" and p.get("result") == "proved"
                 for p in properties
             ):

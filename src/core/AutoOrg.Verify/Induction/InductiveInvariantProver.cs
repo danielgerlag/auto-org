@@ -245,7 +245,12 @@ public static class InductiveInvariantProver
             // Effect-only actors also need a transition check, even with no state hypotheses.
             foreach (var v in spec.Verifications)
                 foreach (var effect in v.EffectList)
-                    obligations.Add(ctx.ProveEffect($"{v.Name}.{effect.Name}", effect));
+                {
+                    var obligation = ctx.ProveEffect($"{v.Name}.{effect.Name}", effect);
+                    obligations.Add(obligation);
+                    if (obligation.Status == InductionStatus.Unsupported)
+                        boundedOnly.Add($"{obligation.Subject}: effect unsupported by induction; check with BFS");
+                }
 
             // 4. Guarantees: discharged in the producing domain.
             var guaranteeStatus = new Dictionary<(string, string), InductionObligation>();

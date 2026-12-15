@@ -400,10 +400,13 @@ public sealed class ProofCertificateTests
     }
 
     [SmtSolverFact]
-    public void SupportDesk_ProvedApprovalGate_IsExercisedAndRecordedAsFuzzValidated()
+    public void SupportDesk_StateInvariantIsFuzzValidatedButEffectHistoryIsNot()
     {
         var root = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));
-        var spec = AorgParser.ParseFile(Path.Combine(root, "examples", "SimpleSupportDesk", "desk.aorg"));
+        var desk = AorgParser.ParseFile(Path.Combine(root, "examples", "SimpleSupportDesk", "desk.aorg"));
+        Assert.Contains("irreversible effect contracts", InductionFuzzFragment.OutsideReasons(desk));
+        // Exercise the state claim in isolation: the fuzzer does not generate effect obligations.
+        var spec = desk with { Verifications = [desk.Verifications.Single() with { Effects = null }] };
         var result = ProofCertifier.Certify(spec, "induction");
         Assert.True(result.Passed, string.Join("\n", result.Failures));
         var certificate = result.Certificate!;

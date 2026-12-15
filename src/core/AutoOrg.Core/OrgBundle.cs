@@ -436,8 +436,9 @@ public sealed record OrgBundle(
         }
         foreach (var v in Spec.Verifications)
             foreach (var effect in v.EffectList)
-                if (!(cert.Properties ?? []).Any(p => p.Verify == v.Name && p.Name == effect.Name && p.Kind == "effect"
-                    && !p.IsUnbounded && p.Engine == "bfs" && p.Result == ProofPropertyResults.Proved))
+                if (!(cert.Bounds ?? []).Any(b => b.Verify == v.Name && b.EffectTriggers?.GetValueOrDefault(effect.Name) > 0) ||
+                    !(cert.Properties ?? []).Any(p => p.Verify == v.Name && p.Name == effect.Name && p.Kind == "effect"
+                    && p.Scope == ProofScopes.Bounded && p.Engine == "bfs" && p.Result == ProofPropertyResults.Proved))
                     errors.Add($"missing bounded effect proof for {v.Name}.{effect.Name}");
         errors.AddRange(cert.StrictFormalBlockers());
         return errors;

@@ -15,7 +15,7 @@
       "RefundMatchesRecord",
       "OneRefundPerTicket"
     ],
-    "verifierVersion": "aorg-verify/0.1.0-preview.5\u002Ba01d8e882ac49acd655ac7a135b5236d30be94d1\u002Bbfs",
+    "verifierVersion": "aorg-verify/0.1.0-preview.5\u002B3d5884b61f0e7d4f214c70bf97d761a4d366dd54\u002Bbfs",
     "certificate": {
       "schema": "https://auto-org.dev/proof-certificate/v1",
       "orgName": "SimpleSupportDesk",
@@ -30,8 +30,8 @@
       "passed": true,
       "verifier": {
         "tool": "aorg-verify",
-        "version": "0.1.0-preview.5\u002Ba01d8e882ac49acd655ac7a135b5236d30be94d1",
-        "assemblySha256": "7f8362ef12aa63115b1e5a7f26ee17a67bdaecfab793883a7f474a320dee56c0"
+        "version": "0.1.0-preview.5\u002B3d5884b61f0e7d4f214c70bf97d761a4d366dd54",
+        "assemblySha256": "c4556e6f721883d6a6fa4a3d361c9ae8f056f8b249f5d5414630d9ec05282238"
       },
       "bounds": [
         {
@@ -179,7 +179,7 @@
           "fuzzValidatedFragment": null
         }
       ],
-      "issuedAt": "2026-12-15T19:59:36.5833067\u002B00:00"
+      "issuedAt": "2026-12-15T20:08:20.6004980\u002B00:00"
     }
   },
   "ir": {

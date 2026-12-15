@@ -147,6 +147,9 @@ def test_strict_effect_coverage_requires_each_named_bounded_bfs_result():
         effect[field] = value
         assert expected in errors()
         effect[field] = original
+    for count in (0, None, True):
+        cert["bounds"][0]["effectTriggers"][effect["name"]] = count
+        assert expected in errors()
 
 
 @pytest.mark.parametrize(
