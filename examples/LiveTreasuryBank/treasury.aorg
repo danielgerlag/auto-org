@@ -9,34 +9,47 @@
 
 org LiveTreasuryBank version "1.0.0" {
 
+  // --- Typed Message Contracts ---
+  // Every interaction between external callers, the actor, the agent, and human approvers
+  // is a strongly-typed message checked by the compiler and runtime.
   msg TransferRequested(transfer_id: Id, from_account: Str, to_account: Str, amount_usd: Int, memo: Str)
   msg TransferReviewRequest(transfer_id: Id, from_account: Str, to_account: Str, amount_usd: Int, memo: Str)
   msg RiskAssessment(transfer_id: Id, risk_score: Int, summary: Str)
   msg ApprovalGranted(transfer_id: Id, role: Str, payload_hash: Hash)
   msg TransferOutcome(transfer_id: Id, status: Str, detail: Str)
 
-  // All three tools bind to the same live web app Streamable HTTP `/mcp` server in `bindings/aorg.dev.toml`.
+  // --- Shared MCP Tool Surfaces (all bound to http://127.0.0.1:3000/mcp in bindings/aorg.dev.toml) ---
+  // Splitting one MCP server into three effect classes lets `.aorg` enforce who may read,
+  // annotate the board, or move money—and guarantees irreversible calls only run post-commit.
+
+  // Safe pre-commit reads: shared by both TreasuryAnalystAgent and TreasuryGateActor.
   tool BankRead {
     effect: read_only
     op get_account(account_id: Str) -> Str
     op list_transfers(account_id: Str) -> Str
   }
 
+  // Non-financial UI/board updates: shared by both agent (post_note) and actor (set_status).
   tool BankBoard {
     effect: sandboxed_mutating
     op post_note(transfer_id: Id, author: Str, note: Str) -> Str
     op set_status(transfer_id: Id, status: Str, detail: Str) -> Str
   }
 
+  // Irreversible money movement: ONLY allowed in the actor's post-commit durable outbox
+  // (no `let r =` return binding), flushed with a deterministic `Idempotency-Key` header.
   tool BankSettlement {
     effect: external_irreversible
     op execute_transfer(transfer_id: Id, from_account: Str, to_account: Str, amount_usd: Int, memo: Str) -> Str
   }
 
+  // Static & runtime capability firewall: no LLM agent may ever bind or invoke BankSettlement.
   policy SettlementFirewall {
     deny agent(*) -> tool(BankSettlement)
   }
 
+  // Pure deterministic policy table (proved exhaustive by SMT at compile/verify time).
+  // First matching row wins: non-positive -> Reject; risky or >$10k -> human gate; else AutoSettle.
   decision TransferPolicy(amount_usd: Int, risk_score: Int) -> Str by table(first) {
     when amount_usd <= 0     => "Reject"
     when risk_score >= 70    => "NeedsController"
@@ -44,10 +57,14 @@ org LiveTreasuryBank version "1.0.0" {
     when true                => "AutoSettle"
   }
 
+  // Human authority role for gated transfers; if unanswered past SLA, fails closed (reject).
   role FinanceController {
     sla: 4h on_timeout -> default_reject
   }
 
+  // --- Generative Risk Analyst Agent ---
+  // Jailed to BankRead + BankBoard only: it can inspect accounts and post notes to the live UI,
+  // then emit a RiskAssessment back to the actor, but can never execute a transfer itself.
   agent TreasuryAnalystAgent {
     harness { model: tier("treasury-llm"), max_turns: 6 }
     tools: [BankRead, BankBoard]
@@ -69,6 +86,10 @@ org LiveTreasuryBank version "1.0.0" {
     """
   }
 
+  // --- Deterministic Gatekeeper Actor ---
+  // Keyed by `transfer_id`: each transfer gets its own isolated state machine instance.
+  // Owns the workflow lifecycle, enforces TransferPolicy, parks human approvals, and
+  // schedules BankSettlement.execute_transfer in the post-commit outbox.
   actor TreasuryGateActor keyed_by(transfer_id: Id) {
     state {
       from_acct: Str = ""
@@ -83,6 +104,8 @@ org LiveTreasuryBank version "1.0.0" {
       pending_hash: Hash = ""
     }
 
+    // Step 1: Intake — record transfer, read live balance, mark UNDER_REVIEW on the web board,
+    // and dispatch the transfer to TreasuryAnalystAgent for risk review.
     on req: TransferRequested from User {
       require !reviewed && !settled && !rejected
       from_acct = req.from_account
@@ -90,12 +113,13 @@ org LiveTreasuryBank version "1.0.0" {
       amount = req.amount_usd
       memo = req.memo
 
-      // Deterministic actor calls the SAME BankRead and BankBoard MCP tools as the agent.
+      // Pre-commit calls (`let ... = call`) to the SAME BankRead & BankBoard MCP tools the agent uses.
       let acct_snapshot = call BankRead.get_account(req.from_account)
       let board_ack = call BankBoard.set_status(transfer_id, "UNDER_REVIEW", acct_snapshot)
       emit TransferReviewRequest(transfer_id, req.from_account, req.to_account, req.amount_usd, req.memo) -> TreasuryAnalystAgent
     }
 
+    // Step 2: Policy Gate — evaluate TransferPolicy using the agent's risk_score and stored amount.
     on r: RiskAssessment from TreasuryAnalystAgent {
       require !reviewed && !settled && !rejected
       reviewed = true
@@ -109,15 +133,19 @@ org LiveTreasuryBank version "1.0.0" {
       } else if verdict == "AutoSettle" {
         settled = true
         let ack = call BankBoard.set_status(transfer_id, "SETTLING", "Auto-settled under $10,000 policy")
+        // Post-commit outbox call (no `let`): flushed with Idempotency-Key only after state commits.
         call BankSettlement.execute_transfer(transfer_id, from_acct, to_acct, amount, memo)
         emit TransferOutcome(transfer_id, "SETTLED", r.summary) -> External
       } else {
+        // Park the transfer for FinanceController; in `deferred` mode this appears in GET /v1/approvals/pending.
         pending_hash = transfer_id
         let ack = call BankBoard.set_status(transfer_id, "AWAITING_APPROVAL", r.summary)
         request_approval {FinanceController} on_hash transfer_id
       }
     }
 
+    // Step 3 (Gated path): Human Approval — verify payload_hash matches the parked transfer,
+    // mark approved + settled, and flush BankSettlement.execute_transfer via the post-commit outbox.
     on g: ApprovalGranted from FinanceController {
       require reviewed && !settled && !rejected && g.payload_hash == pending_hash
       approved = true
@@ -128,6 +156,9 @@ org LiveTreasuryBank version "1.0.0" {
     }
   }
 
+  // --- Formal Verification (runs automatically on `aorg verify` and `aorg-server` boot) ---
+  // Explores all reachable actor/message interleavings—treating TreasuryAnalystAgent as
+  // adversarial (able to emit any schema-valid RiskAssessment)—to prove both invariants hold.
   verify TreasurySafety {
     bounds {
       Id: {"TX-1"}
@@ -138,10 +169,12 @@ org LiveTreasuryBank version "1.0.0" {
     }
     world_emit User : TransferRequested -> TreasuryGateActor
 
+    // Guarantees no transfer > $10,000 or with risk_score >= 70 can ever settle without approval.
     invariant LargeOrRiskyRequiresController:
       always forall t in TreasuryGateActor:
         (t.settled && (t.amount > 10000 || t.risk_score >= 70)) implies t.approved
 
+    // Guarantees a transfer cannot end up both settled and rejected.
     invariant NeverBothSettledAndRejected:
       always forall t in TreasuryGateActor:
         !(t.settled && t.rejected)
