@@ -19,7 +19,7 @@ class ScopeTests(unittest.TestCase):
 
     def test_runtime_and_harness_dependencies(self):
         cases = {
-            "src/core/AutoOrg.Core/OrgStepKernel.cs": set(JOBS) - {"helm"},
+            "src/core/AutoOrg.Core/OrgStepKernel.cs": set(JOBS) - {"helm", "tlaps"},
             "src/maf/AutoOrg.Server/Program.cs":
                 {"dotnet", "orleans", "persistence", "binaries", "python"},
             "src/maf/AutoOrg.Runtime.Maf/TypedContractAdapters.cs":
@@ -36,6 +36,8 @@ class ScopeTests(unittest.TestCase):
             "infra/aws/ecs/aorg-ecs.yaml": {"dotnet", "binaries"},
             "examples/ExternContractGate/refund-calculator.aorg": {"dotnet", "python"},
             "specs/tla/PersistenceBatches.tla": {"dotnet", "python"},
+            "specs/tla/proofs/PerKeyInduction.tla": {"tlaps"},
+            "scripts/check_tla_proofs.sh": {"tlaps"},
             "scripts/verify_orleans.sh": {"orleans"},
             "scripts/test_verify_persistence.py": {"persistence"},
             "scripts/verify_memory_interop.cs": {"persistence"},
