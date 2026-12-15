@@ -77,11 +77,11 @@ class OrgGraphInput(TypedDict, total=False):
     processed_ids: dict[str, list[str]]
     stashed_envelopes: dict[str, list[dict[str, Any]]]
     external_outputs: list[dict[str, Any]]
-    pending_approval: dict[str, Any] | None
 
 
 class OrgGraphState(OrgGraphInput, total=False):
     effect_ledgers: dict[str, list[str]]
+    pending_approval: dict[str, Any] | None
     pending_tools: list[dict[str, Any]]
     pending_queue: list[dict[str, Any]]
 
