@@ -213,6 +213,13 @@ public static class RandomRuntimeWalker
         private RandomWalkViolation? Deliver(OrgEnvelope env)
         {
             var actor = m.Actors[env.Target];
+            // Like the runtime's dispatch: restore declared field types, rejecting a payload they can't hold.
+            try { env = OrgValueTypes.CoerceEnvelope(env, m.Msgs); }
+            catch (OrgValueTypeException ex)
+            {
+                _trace.Add($"{env.Target} rejects {env.MsgType}({FormatPayload(env.Payload)}): {ex.Message}");
+                return new RandomWalkViolation("ContractViolation:PAYLOAD_TYPE", _trace.ToList());
+            }
             var key = OrgStepKernel.ResolveEntityKey(actor, env.Payload);
             OrgStepKernel.TurnSession session;
             try { session = m.Kernel.BeginTurn(actor, key, Instance(actor, key), env); }

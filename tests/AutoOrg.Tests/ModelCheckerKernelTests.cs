@@ -361,23 +361,58 @@ public sealed class ModelCheckerKernelTests
     [Fact]
     public void Fingerprints_KeepIntAndDoubleValuesApart()
     {
-        // `int.MaxValue + 1` overflows while `2147483647.0 + 1` doesn't; the two payloads must not merge.
+        // State is not coerced: `r = s.n` stores an int, `r = s.x` a double. Both orders of the two inputs reach the
+        // same state except for that kind, and only the int one overflows on `r + 1`; the states must not merge.
         const string src = """
             org NumericKinds version "0.1.0" {
-              msg Go(x: Float)
+              msg SetI(n: Int)
+              msg SetF(x: Float)
+              msg Bump(k: Int)
               actor P {
-                state { result: Float = 0 }
-                on g: Go from Client { result = g.x + 1 }
+                state { r: Float = 0 }
+                on s: SetI from CI { r = s.n }
+                on s: SetF from CF { r = s.x }
+                on b: Bump from CB { r = r + 1 }
               }
               verify V {
-                bounds { x: {2147483647.0, 2147483647} AutoDomains: {false} MaxWorldInputsPerKey: {1} }
-                world_emit Client : Go -> P
-                invariant NonNegative: always forall p in P: p.result >= 0
+                bounds { n: {2147483647} x: {2147483647.0} k: {0} AutoDomains: {false} MaxWorldInputsPerKey: {1} MaxMailboxes: {3} }
+                world_emit CF : SetF -> P
+                world_emit CI : SetI -> P
+                world_emit CB : Bump -> P
+                invariant NonNegative: always forall p in P: p.r >= 0
               }
             }
             """;
         var rep = VerifySource(src);
         Assert.False(rep.Passed);
         Assert.Equal("ContractViolation", rep.FailureKind);
+        Assert.StartsWith("EVAL_ERROR", rep.ViolatedProperty);
+    }
+
+    [Fact]
+    public void Delivery_CoercesPayloadsToTheirDeclaredTypes_LikeTheRuntime()
+    {
+        // An Int emitted into a Float field arrives as a double at runtime, so 2000000000 + 2000000000 is 4e9. The
+        // checker used to hand the raw int to the kernel, where the sum overflowed and failed the turn.
+        const string src = """
+            org IntIntoFloat version "0.1.0" {
+              msg Seed(id: Id)
+              msg Relay(id: Id, amount: Float)
+              actor Source keyed_by(id: Id) {
+                on s: Seed from Client { emit Relay(s.id, 2000000000) -> Sink }
+              }
+              actor Sink keyed_by(id: Id) {
+                state { total: Float = 0.0 }
+                on r: Relay from Source { total = r.amount + r.amount }
+              }
+              verify V {
+                bounds { Id: {"K1"} MaxWorldInputsPerKey: {1} }
+                world_emit Client : Seed -> Source
+                invariant Big: always forall k in Sink: k.total == 0.0 || k.total == 4000000000.0
+              }
+            }
+            """;
+        var rep = VerifySource(src);
+        Assert.True(rep.Passed, $"{rep.FailureKind}: {rep.ViolatedProperty}");
     }
 }

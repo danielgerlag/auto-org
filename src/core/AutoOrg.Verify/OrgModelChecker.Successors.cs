@@ -229,9 +229,28 @@ public static partial class OrgModelChecker
 
     private static void ExpandActorMessage(CheckerContext ctx, WorldState curr, int mi, ActorDecl actor, List<Successor> successors)
     {
-        var env = curr.Mailbox[mi];
+        var raw = curr.Mailbox[mi];
         var baseNext = curr.Clone();
         baseNext.Mailbox.RemoveAt(mi);
+        MsgEnvelope env;
+        // The runtime restores declared field types on dispatch (an Int in a Float field becomes a double) and rejects
+        // a payload its declared types can't hold, so the turn sees the same values it would at runtime.
+        try { env = ctx.Msgs.TryGetValue(raw.MsgType, out var decl) ? raw with { Payload = OrgValueTypes.CoercePayload(raw.Payload, decl) } : raw; }
+        catch (OrgValueTypeException ex)
+        {
+            successors.Add(new Successor
+            {
+                Next = curr,
+                Principal = actor.Name,
+                Action = $"reject {raw.MsgType} from {raw.Sender} [payload type]",
+                Event = new ActorTurnEvent(actor.Name, OrgStepKernel.ResolveEntityKey(actor, raw.Payload), new TraceMessage(raw.Sender, actor.Name, raw.MsgType, raw.Payload), [], TurnOutcome.Dropped),
+                FairClass = ctx.Fairness.Drop[actor.Name],
+                Component = OrgStepKernel.ResolveEntityKey(actor, raw.Payload),
+                Failure = $"PAYLOAD_TYPE: {ex.Message}",
+                FailureKind = "ContractViolation"
+            });
+            return;
+        }
         string key = OrgStepKernel.ResolveEntityKey(actor, env.Payload);
         var message = new TraceMessage(env.Sender, actor.Name, env.MsgType, env.Payload);
 
