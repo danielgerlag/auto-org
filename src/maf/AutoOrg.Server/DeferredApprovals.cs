@@ -498,18 +498,27 @@ public sealed class DeferredApprovalInbox : IHumanApprovalHandler
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
-            try { await _store.ReleaseClaimAsync(_scope, requestId, CancellationToken.None).ConfigureAwait(false); } catch { }
+            if (!_store.CommitsDecisionBeforeDelivery)
+                try { await _store.ReleaseClaimAsync(_scope, requestId, CancellationToken.None).ConfigureAwait(false); } catch { }
             throw;
         }
         catch (Exception ex) when (StoreErrorHttp.IsTransientStoreError(ex, out var retryAfter))
         {
-            try { await _store.ReleaseClaimAsync(_scope, requestId, CancellationToken.None).ConfigureAwait(false); } catch { }
+            if (!_store.CommitsDecisionBeforeDelivery)
+                try { await _store.ReleaseClaimAsync(_scope, requestId, CancellationToken.None).ConfigureAwait(false); } catch { }
             return TransientUnavailable(retryAfter);
+        }
+        catch (Exception ex) when (OrleansApprovalHttpErrors.IsTransientOrleansFailure(ex))
+        {
+            if (!_store.CommitsDecisionBeforeDelivery)
+                try { await _store.ReleaseClaimAsync(_scope, requestId, CancellationToken.None).ConfigureAwait(false); } catch { }
+            return OrleansApprovalHttpErrors.ServiceUnavailable(ctx, forDecide: true, ex);
         }
         catch (Exception ex)
         {
             Console.Error.WriteLine($"[approvals] decide delivery failed for {_scope}/{requestId}: {ex}");
-            try { await _store.ReleaseClaimAsync(_scope, requestId, CancellationToken.None).ConfigureAwait(false); } catch { }
+            if (!_store.CommitsDecisionBeforeDelivery)
+                try { await _store.ReleaseClaimAsync(_scope, requestId, CancellationToken.None).ConfigureAwait(false); } catch { }
             return Results.Json(new
             {
                 resolved = false,
@@ -573,6 +582,11 @@ public sealed class DeferredApprovalInbox : IHumanApprovalHandler
 
 public interface IDeferredApprovalStore
 {
+    /// <summary>
+    /// True when <see cref="TryClaimAsync"/> durably commits an approved decision as an outbox before delivery,
+    /// so a transient delivery failure must keep the committed decision rather than re-exposing the gate as pending.
+    /// </summary>
+    bool CommitsDecisionBeforeDelivery => false;
     Task UpsertAsync(DeferredApprovalRecord record, CancellationToken ct);
     Task<IReadOnlyList<DeferredApprovalRecord>> ListAsync(string scope, CancellationToken ct);
     Task<IReadOnlyList<DeferredApprovalRecord>> ListExpiredAsync(string scope, DateTimeOffset now, CancellationToken ct);
