@@ -100,7 +100,7 @@ Plus **`examples/EnterpriseOrderFlow/`** (Offline CLI): covers cost/token `budge
 
 ### Run examples directly in `aorg-server` (no host code)
 
-Four examples declare no custom `tool` or `extern fn` handlers and run completely vanilla in `aorg-server` (no C#/Python host code and no `--mock-tools`):
+Five examples wire all models, memory backends, and MCP tools declaratively and run completely vanilla in `aorg-server` (no custom org host code and no `--mock-tools`):
 
 ```bash
 # Offline, zero config (pure actor + decision table)
@@ -117,6 +117,10 @@ aorg-server --spec examples/MemoryCompartments/memory-demo.aorg \
 # GitKnowledgeDesk (requires FOUNDRY_ENDPOINT, MEMORY_GRAPH_REMOTE, GITHUB_TOKEN)
 aorg-server --spec examples/GitKnowledgeDesk/knowledge-desk.aorg \
   --bindings examples/GitKnowledgeDesk/bindings/aorg.dev.toml --ui --watch
+
+# LiveTreasuryBank (requires FOUNDRY_ENDPOINT + `python3 examples/LiveTreasuryBank/app/server.py` for its live UI & /mcp server)
+aorg-server --spec examples/LiveTreasuryBank/treasury.aorg \
+  --bindings examples/LiveTreasuryBank/bindings/aorg.dev.toml --ui --watch
 ```
 
 All other examples declare `tool` or `extern fn` handlers implemented in C#/Python — pass `--mock-tools` to stub them in `aorg-server`, or bind them declaratively in TOML. See [No-code server (`aorg-server`)](/server) for `curl` ingress examples and declarative tool bindings.

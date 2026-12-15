@@ -1,0 +1,149 @@
+// ============================================================================
+// LiveTreasuryBank (treasury.aorg) — Agents + Actors Sharing Live App MCP Tools
+// Runs 100% vanilla in `aorg-server` (zero custom org host code):
+//   • `BankRead`  (read_only)             -> shared by TreasuryAnalystAgent & TreasuryGateActor
+//   • `BankBoard` (sandboxed_mutating)    -> shared by TreasuryAnalystAgent & TreasuryGateActor
+//   • `BankSettlement` (external_irreversible) -> actor-only post-commit outbox (`Idempotency-Key`)
+//   • `FinanceController` human gate for transfers > $10,000 or risk_score >= 70
+// ============================================================================
+
+org LiveTreasuryBank version "1.0.0" {
+
+  msg TransferRequested(transfer_id: Id, from_account: Str, to_account: Str, amount_usd: Int, memo: Str)
+  msg TransferReviewRequest(transfer_id: Id, from_account: Str, to_account: Str, amount_usd: Int, memo: Str)
+  msg RiskAssessment(transfer_id: Id, risk_score: Int, summary: Str)
+  msg ApprovalGranted(transfer_id: Id, role: Str, payload_hash: Hash)
+  msg TransferOutcome(transfer_id: Id, status: Str, detail: Str)
+
+  // All three tools bind to the same live web app Streamable HTTP `/mcp` server in `bindings/aorg.dev.toml`.
+  tool BankRead {
+    effect: read_only
+    op get_account(account_id: Str) -> Str
+    op list_transfers(account_id: Str) -> Str
+  }
+
+  tool BankBoard {
+    effect: sandboxed_mutating
+    op post_note(transfer_id: Id, author: Str, note: Str) -> Str
+    op set_status(transfer_id: Id, status: Str, detail: Str) -> Str
+  }
+
+  tool BankSettlement {
+    effect: external_irreversible
+    op execute_transfer(transfer_id: Id, from_account: Str, to_account: Str, amount_usd: Int, memo: Str) -> Str
+  }
+
+  policy SettlementFirewall {
+    deny agent(*) -> tool(BankSettlement)
+  }
+
+  decision TransferPolicy(amount_usd: Int, risk_score: Int) -> Str by table(first) {
+    when amount_usd <= 0     => "Reject"
+    when risk_score >= 70    => "NeedsController"
+    when amount_usd > 10000  => "NeedsController"
+    when true                => "AutoSettle"
+  }
+
+  role FinanceController {
+    sla: 4h on_timeout -> default_reject
+  }
+
+  agent TreasuryAnalystAgent {
+    harness { model: tier("treasury-llm"), max_turns: 6 }
+    tools: [BankRead, BankBoard]
+    decisions: []
+    receives: [TransferReviewRequest]
+    emits: [RiskAssessment -> TreasuryGateActor]
+    escalates_to: FinanceController
+    directive: """
+      You are a strict treasury risk analyst reviewing a live bank transfer request.
+      1. Call `BankRead_get_account` for both `from_account` and `to_account`, and `BankRead_list_transfers` for `from_account`.
+      2. Assign `risk_score` (0..100) using these strict rules (any single red flag forces >= 75, even for small or internal transfers):
+         - MUST score 75..95 if ANY of the following holds:
+           * `from_account` has insufficient balance for `amount_usd`
+           * `memo` contains urgency or pressure language (e.g. "urgent", "asap", "now", "rush", "immediately", "emergency")
+           * `memo` mentions offshore, crypto, personal, override, or is vague/missing justification
+         - Score 10..35 ONLY when balance is sufficient AND the memo is a clear, routine business purpose with no urgency/pressure language.
+      3. Call `BankBoard_post_note` with exact `transfer_id`, `author` = "TreasuryAnalystAgent", and a concise 1-sentence finding that includes `[risk_score=<score>]`.
+      4. Finish by calling `emit_RiskAssessment_to_TreasuryGateActor` with exact `transfer_id`, integer `risk_score`, and concise `summary`.
+    """
+  }
+
+  actor TreasuryGateActor keyed_by(transfer_id: Id) {
+    state {
+      from_acct: Str = ""
+      to_acct: Str = ""
+      amount: Int = 0
+      memo: Str = ""
+      reviewed: Bool = false
+      risk_score: Int = 0
+      approved: Bool = false
+      settled: Bool = false
+      rejected: Bool = false
+      pending_hash: Hash = ""
+    }
+
+    on req: TransferRequested from User {
+      require !reviewed && !settled && !rejected
+      from_acct = req.from_account
+      to_acct = req.to_account
+      amount = req.amount_usd
+      memo = req.memo
+
+      // Deterministic actor calls the SAME BankRead and BankBoard MCP tools as the agent.
+      let acct_snapshot = call BankRead.get_account(req.from_account)
+      let board_ack = call BankBoard.set_status(transfer_id, "UNDER_REVIEW", acct_snapshot)
+      emit TransferReviewRequest(transfer_id, req.from_account, req.to_account, req.amount_usd, req.memo) -> TreasuryAnalystAgent
+    }
+
+    on r: RiskAssessment from TreasuryAnalystAgent {
+      require !reviewed && !settled && !rejected
+      reviewed = true
+      risk_score = r.risk_score
+
+      let verdict = decide TransferPolicy(amount, r.risk_score)
+      if verdict == "Reject" {
+        rejected = true
+        let ack = call BankBoard.set_status(transfer_id, "REJECTED", r.summary)
+        emit TransferOutcome(transfer_id, "REJECTED", r.summary) -> External
+      } else if verdict == "AutoSettle" {
+        settled = true
+        let ack = call BankBoard.set_status(transfer_id, "SETTLING", "Auto-settled under $10,000 policy")
+        call BankSettlement.execute_transfer(transfer_id, from_acct, to_acct, amount, memo)
+        emit TransferOutcome(transfer_id, "SETTLED", r.summary) -> External
+      } else {
+        pending_hash = transfer_id
+        let ack = call BankBoard.set_status(transfer_id, "AWAITING_APPROVAL", r.summary)
+        request_approval {FinanceController} on_hash transfer_id
+      }
+    }
+
+    on g: ApprovalGranted from FinanceController {
+      require reviewed && !settled && !rejected && g.payload_hash == pending_hash
+      approved = true
+      settled = true
+      let ack = call BankBoard.set_status(transfer_id, "APPROVED_SETTLING", "Approved by FinanceController")
+      call BankSettlement.execute_transfer(transfer_id, from_acct, to_acct, amount, memo)
+      emit TransferOutcome(transfer_id, "SETTLED", "Approved by FinanceController") -> External
+    }
+  }
+
+  verify TreasurySafety {
+    bounds {
+      Id: {"TX-1"}
+      amount_usd: {0, 2500, 15000}
+      risk_score: {20, 80}
+      MaxMailboxes: {5}
+      MaxAgentSteps: {2}
+    }
+    world_emit User : TransferRequested -> TreasuryGateActor
+
+    invariant LargeOrRiskyRequiresController:
+      always forall t in TreasuryGateActor:
+        (t.settled && (t.amount > 10000 || t.risk_score >= 70)) implies t.approved
+
+    invariant NeverBothSettledAndRejected:
+      always forall t in TreasuryGateActor:
+        !(t.settled && t.rejected)
+  }
+}

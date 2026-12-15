@@ -72,7 +72,7 @@ aorg-server --spec examples/learning-curve/05-concurrency-and-extern.aorg --mock
 
 ### Running repository examples vanilla (no host code, no `--mock-tools`)
 
-Four examples in `examples/` declare no custom `tool` or `extern fn` handlers and wire all models, judges, threads, and memory backends declaratively, so they run directly in vanilla `aorg-server` without `--mock-tools`:
+Five examples in `examples/` declare no custom C#/Python host code and wire all models, judges, threads, memory backends, and MCP tools declaratively, so they run directly in vanilla `aorg-server` without `--mock-tools`:
 
 ```bash
 # 1. Level 01 (offline, zero config — pure actor + decision table)
@@ -94,6 +94,12 @@ aorg-server \
 aorg-server \
   --spec examples/GitKnowledgeDesk/knowledge-desk.aorg \
   --bindings examples/GitKnowledgeDesk/bindings/aorg.dev.toml \
+  --port 8080 --ui --watch
+
+# 5. LiveTreasuryBank (needs FOUNDRY_ENDPOINT + standalone web app running on :3000 via `python3 examples/LiveTreasuryBank/app/server.py`)
+aorg-server \
+  --spec examples/LiveTreasuryBank/treasury.aorg \
+  --bindings examples/LiveTreasuryBank/bindings/aorg.dev.toml \
   --port 8080 --ui --watch
 ```
 

@@ -1,0 +1,200 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>LiveTreasuryBank — AutoOrg MCP Demo</title>
+  <style>
+    :root { --bg:#0d1117; --card:#161b22; --border:#30363d; --text:#e6edf3; --muted:#8b949e; --blue:#58a6ff; --green:#3fb950; --amber:#d29922; --red:#f85149; --purple:#bc8cff; }
+    * { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+    body { margin: 0; background: var(--bg); color: var(--text); padding: 20px; }
+    header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 18px; border-bottom: 1px solid var(--border); padding-bottom: 12px; }
+    h1 { margin: 0; font-size: 20px; }
+    .sub { color: var(--muted); font-size: 13px; }
+    .grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin-bottom: 18px; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 14px; }
+    .bal { font-size: 24px; font-weight: 700; color: var(--green); margin-top: 6px; }
+    .cols { display: grid; grid-template-columns: 1.15fr 1fr; gap: 16px; }
+    h2 { margin: 0 0 10px; font-size: 15px; color: var(--blue); }
+    form { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 12px; }
+    input, select, button { background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px; font-size: 13px; }
+    button { background: #238636; border-color: #2ea043; cursor: pointer; font-weight: 600; }
+    button:hover { opacity: 0.9; }
+    button.reject { background: #da3633; border-color: #f85149; }
+    button.secondary { background: #21262d; border-color: var(--border); }
+    .full { grid-column: 1 / -1; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { text-align: left; padding: 8px 6px; border-bottom: 1px solid var(--border); vertical-align: top; }
+    .badge { display: inline-block; padding: 2px 7px; border-radius: 99px; font-size: 11px; font-weight: 600; }
+    .b-Human { background: #1f6feb33; color: var(--blue); }
+    .b-Agent { background: #8957e533; color: var(--purple); }
+    .b-Actor { background: #23863633; color: var(--green); }
+    .b-MCP { background: #d2992233; color: var(--amber); }
+    .b-System { background: #f8514933; color: var(--red); }
+    .status-SETTLED { color: var(--green); font-weight: 600; }
+    .status-AWAITING_APPROVAL { color: var(--amber); font-weight: 600; }
+    .status-REJECTED, .status-FAILED { color: var(--red); font-weight: 600; }
+    .note { color: var(--purple); font-size: 12px; margin-top: 4px; }
+    .feed { max-height: 520px; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; }
+    .feed-item { border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px; font-size: 12px; }
+    .meta { color: var(--muted); font-size: 11px; margin-top: 3px; }
+    .approval { border: 1px solid var(--amber); border-radius: 6px; padding: 10px; margin-bottom: 8px; display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+    .btns { display: flex; gap: 6px; }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>LiveTreasuryBank</h1>
+      <div class="sub">Standalone Python Web App + Streamable HTTP <code>/mcp</code> driven by vanilla <code>aorg-server</code></div>
+    </div>
+    <div class="sub">
+      <a href="http://127.0.0.1:8080/ui" target="_blank" style="color:#58a6ff">Open aorg-server Visualizer UI ↗</a>
+    </div>
+  </header>
+
+  <div class="grid" id="accounts"></div>
+
+  <div class="cols">
+    <div style="display:flex; flex-direction:column; gap:16px;">
+      <div class="card">
+        <h2>Submit Transfer (goes to <code>aorg-server</code> → Actor + Agent)</h2>
+        <form id="transferForm">
+          <select id="fromAcct"></select>
+          <select id="toAcct"></select>
+          <input id="amount" type="number" min="1" value="2500" placeholder="Amount USD" required />
+          <input id="memo" type="text" value="Q4 vendor invoice" placeholder="Memo" />
+          <button type="submit" class="full">Submit Transfer (&gt;$10,000 or high-risk requires FinanceController)</button>
+        </form>
+        <div style="display:flex; gap:8px; flex-wrap:wrap;">
+          <button type="button" class="secondary" onclick="preset(2500, 'Routine cloud hosting invoice')">Preset: $2,500 Auto-Settle</button>
+          <button type="button" class="secondary" onclick="preset(15000, 'Urgent wire to new offshore vendor')">Preset: $15,000 Approval Gate</button>
+          <button type="button" class="secondary" onclick="quickDeposit()">+ Deposit $10,000 to Operating</button>
+        </div>
+      </div>
+
+      <div class="card" id="approvalsCard" style="display:none;">
+        <h2>Pending FinanceController Approvals</h2>
+        <div id="approvals"></div>
+      </div>
+
+      <div class="card">
+        <h2>Transfers &amp; Agent Review Notes</h2>
+        <table>
+          <thead><tr><th>ID</th><th>Route</th><th>Amount</th><th>Status &amp; Notes</th></tr></thead>
+          <tbody id="transfers"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Live Activity Feed (Human + Agent + Actor MCP Calls)</h2>
+      <div class="feed" id="feed"></div>
+    </div>
+  </div>
+
+  <script>
+    let initializedSelects = false;
+    function fmt(n) { return '$' + Number(n).toLocaleString(); }
+    function esc(s) { return String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
+
+    function preset(amt, memo) {
+      document.getElementById('amount').value = amt;
+      document.getElementById('memo').value = memo;
+    }
+
+    async function quickDeposit() {
+      await fetch('/api/deposit', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ accountId: 'Operating', amountUsd: 10000, note: 'Manual top-up' })
+      });
+    }
+
+    document.getElementById('transferForm').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      await fetch('/api/transfers', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          fromAccount: document.getElementById('fromAcct').value,
+          toAccount: document.getElementById('toAcct').value,
+          amountUsd: Number(document.getElementById('amount').value),
+          memo: document.getElementById('memo').value
+        })
+      });
+    });
+
+    function render(state) {
+      document.getElementById('accounts').innerHTML = state.accounts.map(a =>
+        `<div class="card"><div class="sub">${esc(a.Name)} (${esc(a.Id)})</div><div class="bal">${fmt(a.BalanceUsd)}</div></div>`
+      ).join('');
+
+      if (!initializedSelects && state.accounts.length) {
+        const opts = state.accounts.map(a => `<option value="${esc(a.Id)}">${esc(a.Id)} (${fmt(a.BalanceUsd)})</option>`).join('');
+        document.getElementById('fromAcct').innerHTML = opts;
+        document.getElementById('toAcct').innerHTML = opts;
+        document.getElementById('toAcct').selectedIndex = Math.min(2, state.accounts.length - 1);
+        initializedSelects = true;
+      }
+
+      document.getElementById('transfers').innerHTML = state.transfers.length === 0
+        ? '<tr><td colspan="4" class="sub">No transfers yet. Submit one above to watch the actor and agent collaborate via MCP.</td></tr>'
+        : state.transfers.map(t => `
+            <tr>
+              <td><code>${esc(t.Id)}</code></td>
+              <td>${esc(t.FromAccount)} → ${esc(t.ToAccount)}<div class="sub">${esc(t.Memo)}</div></td>
+              <td>${fmt(t.AmountUsd)}</td>
+              <td>
+                <span class="status-${esc(t.Status)}">${esc(t.Status)}</span>
+                <div class="sub">${esc(t.Detail)}</div>
+                ${(t.Notes || []).map(n => `<div class="note">💬 <b>${esc(n.Author)}:</b> ${esc(n.Text)}</div>`).join('')}
+              </td>
+            </tr>`).join('');
+
+      document.getElementById('feed').innerHTML = state.activity.map(a => `
+        <div class="feed-item">
+          <span class="badge b-${esc(a.CallerKind)}">${esc(a.CallerKind)}</span>
+          <b>${esc(a.Caller)}</b> — ${esc(a.Action)}
+          <div class="meta">
+            ${new Date(a.At).toLocaleTimeString()}
+            ${a.CorrelationId ? ` · corr=<code>${esc(a.CorrelationId)}</code>` : ''}
+            ${a.IdempotencyKey ? ` · idem=<code>${esc(a.IdempotencyKey)}</code>` : ''}
+          </div>
+        </div>`).join('');
+    }
+
+    async function pollApprovals() {
+      try {
+        const r = await fetch('/api/approvals');
+        const data = await r.json();
+        const items = data.pending || data.approvals || (Array.isArray(data) ? data : []);
+        const card = document.getElementById('approvalsCard');
+        card.style.display = items.length ? 'block' : 'none';
+        document.getElementById('approvals').innerHTML = items.map(p => {
+          const reqId = p.requestId || p.RequestId || p.id;
+          const corr = p.correlationId || p.CorrelationId || '';
+          const role = p.role || p.Role || 'FinanceController';
+          return `<div class="approval">
+            <div><b>${esc(role)}</b> gate for <code>${esc(corr)}</code><div class="sub">requestId: ${esc(reqId)}</div></div>
+            <div class="btns">
+              <button onclick="decide('${esc(reqId)}', true)">Approve</button>
+              <button class="reject" onclick="decide('${esc(reqId)}', false)">Reject</button>
+            </div>
+          </div>`;
+        }).join('');
+      } catch {}
+    }
+
+    async function decide(requestId, approved) {
+      await fetch(`/api/approvals/${encodeURIComponent(requestId)}/decide`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ approved })
+      });
+      pollApprovals();
+    }
+
+    const es = new EventSource('/events');
+    es.onmessage = (ev) => { render(JSON.parse(ev.data)); pollApprovals(); };
+    setInterval(pollApprovals, 2000);
+  </script>
+</body>
+</html>
