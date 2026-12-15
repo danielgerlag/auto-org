@@ -261,7 +261,7 @@ If no strengthening exists, a symbolic bounded search from the initial state (un
         state  : paid=true, amount=51, pending=0, approvals={}
 ```
 
-Otherwise the result is `NOT INDUCTIVE` with the CTI. Optional external proposers (for example an LLM) can add candidates with `--propose-cmd "<command>"`: the command receives the actor, its fields, the invariants and the CTI as JSON on stdin and prints one `.aorg` expression per line. Proposals are parsed, encoded and solver-checked like every other candidate — never trusted.
+Otherwise the result is `NOT INDUCTIVE` with the CTI. Optional external proposers (for example an LLM) can add candidates with `--propose-cmd "<command>"`: the command receives the actor, its fields, the invariants and the CTI as JSON on stdin and prints one `.aorg` expression per line. The prover ignores proposals with syntax errors or unbound [proof references](/language/verification-and-enterprise#clauses-inside-verify) and reports why. It encodes and solver-checks the remaining proposals like every other candidate.
 
 ### Assume/guarantee contracts
 

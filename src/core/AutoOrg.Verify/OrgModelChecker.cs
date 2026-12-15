@@ -28,7 +28,7 @@ public sealed record VerificationReport(
     int TransitionsExplored,
     long ElapsedMs,
     string? ViolatedProperty,
-    string? FailureKind, // "SafetyInvariant" | "TemporalLiveness" | "StateLimitExceeded" | "MailboxLimitExceeded" | "Vacuity"
+    string? FailureKind, // "SafetyInvariant" | "TemporalLiveness" | "StateLimitExceeded" | "MailboxLimitExceeded" | "Vacuity" | "InvalidProofReference"
     IReadOnlyList<VerificationStep>? CounterexampleTrace,
     double MaxObservedCostUsd = 0.0,
     int MaxObservedTokens = 0,
@@ -65,6 +65,9 @@ public static partial class OrgModelChecker
     /// <param name="maxStatesCap">Hard cap on the budget, applied after `MaxStates` (e.g. an editor that must stay responsive).</param>
     public static VerificationReport Verify(OrgSpec spec, VerifyDecl verify, int maxStates = 200_000, bool failOnVacuity = false, int? maxStatesCap = null)
     {
+        if (ProofReferenceBinder.Analyze(spec, verify).FirstOrDefault() is { } error)
+            return new(verify.Name, false, 0, 0, 0, error.ToString(), "InvalidProofReference", null);
+
         var previous = s_cov;
         var cov = new CoverageTracker(spec, verify);
         s_cov = cov;
