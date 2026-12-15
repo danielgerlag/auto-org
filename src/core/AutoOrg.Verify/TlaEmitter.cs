@@ -180,7 +180,8 @@ public static class TlaEmitter
         "Init", "Next", "Spec", "vars", "Ids", "Hashes", "MaxAgentSteps", "MaxMailboxes", "MaxRepeatTicks",
         "mailboxes", "approvals", "escalated", "worldFired", "agentSteps",
         "correlationCostCents", "correlationTokens", "stepParity", "suspended", "tunables", "TunableSpace",
-        "Fairness", "PendingMessages", "PendingCount", "DropTicks", "MailboxLimitExceeded", "ApplyOutbox",
+        "Fairness", "PendingMessages", "PendingCount", "DropTicks", "DropTickSet", "MailboxLimitExceeded", "ApplyOutbox",
+        "EmptyMailboxes", "EmptyOutbox", "AddMailboxes", "SuspendedCount", "pendingCount",
         "contractViolation", "ContractViolation",
         // Operators from the standard Bags module
         "IsABag", "BagToSet", "SetToBag", "BagIn", "EmptyBag", "BagUnion", "SubBag", "BagOfAll", "BagCardinality", "CopiesIn"
@@ -193,6 +194,85 @@ public static class TlaEmitter
     private static string AddToBag(string bag, IEnumerable<string> msgs) => $"({bag} (+) {BagOf(msgs)})";
 
     private static string RemoveOneCopy(string bag, string msg) => $"({bag} (-) SetToBag({{{msg}}}))";
+
+    private sealed record MailChannel(string FieldName, string PayloadSnowcatType, bool IsTick, string? MsgType, string? ApprovalActor);
+
+    private static string MsgEnvelope(string src, string dst, string type, string key, string payload, bool snowcatTyped) =>
+        snowcatTyped
+            ? $"[src |-> {src}, dst |-> {dst}, type |-> {type}, key |-> {key}, turn |-> 0, payload |-> {payload}]"
+            : $"[src |-> {src}, dst |-> {dst}, type |-> {type}, key |-> {key}, payload |-> {payload}]";
+
+    private static string TypedBagOf(IEnumerable<string> msgs) =>
+        msgs.Select(m => $"_ao_BagSingle({m})").Aggregate((acc, x) => $"_ao_BagAdd({acc}, {x})");
+
+    private static string AddToMailbox(string mbExpr, string? channelField, IEnumerable<string> msgs, bool snowcatTyped) =>
+        snowcatTyped ? $"[{mbExpr} EXCEPT !.{channelField} = _ao_BagAdd(@, {TypedBagOf(msgs)})]" : AddToBag(mbExpr, msgs);
+
+    private static string RemoveFromMailbox(string mbExpr, string? channelField, string msgExpr, bool snowcatTyped) =>
+        snowcatTyped ? $"[{mbExpr} EXCEPT !.{channelField} = _ao_BagRemoveOne(@, {msgExpr})]" : RemoveOneCopy(mbExpr, msgExpr);
+
+    private static string SnowcatFieldType(string typeName, bool floatPairs = false) => typeName switch
+    {
+        "Int" => "Int",
+        "Float" => floatPairs ? "<<Int, Int>>" : "Int",
+        "Bool" => "Bool",
+        _ when typeName.StartsWith("Set", StringComparison.Ordinal) || typeName.StartsWith("List", StringComparison.Ordinal) => "Set(Str)",
+        _ => "Str"
+    };
+
+    private static string SnowcatVType(VType t, bool floatPairs = false) => t.Kind switch
+    {
+        VKind.Bool => "Bool",
+        VKind.Int or VKind.Cents => "Int",
+        VKind.Fix => floatPairs ? "<<Int, Int>>" : "Int",
+        VKind.Str => "Str",
+        VKind.Set => "Set(Str)",
+        VKind.Record when t.Fields is not null && t.Fields.Count > 0 =>
+            "[" + string.Join(", ", t.Fields.Select(kv => $"{SafeId(kv.Key)}: {SnowcatVType(kv.Value, floatPairs)}")) + "]",
+        VKind.Record => "[_empty: Bool]",
+        _ => "Str"
+    };
+
+    private static string SnowcatRecType(IEnumerable<string> fieldNames, Func<string, VType> typeOf, bool floatPairs = false)
+    {
+        var list = fieldNames.ToList();
+        return list.Count == 0
+            ? "[_empty: Bool]"
+            : "[" + string.Join(", ", list.Select(n => $"{SafeId(n)}: {SnowcatVType(typeOf(n), floatPairs)}")) + "]";
+    }
+
+    private static string MsgChannelField(string msgName) => $"c_msg_{SafeId(msgName)}";
+    private static string ApprovalChannelField(string actorName) => $"c_appr_{SafeId(actorName)}";
+    private const string TickChannelField = "c_tick";
+
+    private static bool ContainsTimerOrReminder(IEnumerable<ActorStmt> stmts) => stmts.Any(s => s switch
+    {
+        ScheduleTimerStmt or ScheduleReminderStmt or CancelTimerStmt or CancelReminderStmt => true,
+        IfStmt ifs => ContainsTimerOrReminder(ifs.ThenBranch) || ContainsTimerOrReminder(ifs.ElseBranch),
+        _ => false
+    });
+
+    private static List<MsgDecl> PossibleInboundMsgTypes(OrgSpec spec, VerifyDecl verify, string targetName)
+    {
+        var names = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var we in verify.ExternalEmits)
+            if (we.TargetActor == targetName) names.Add(we.MsgType);
+        void Walk(IEnumerable<ActorStmt> stmts)
+        {
+            foreach (var s in stmts)
+            {
+                if (s is EmitStmt em && em.Targets.Contains(targetName)) names.Add(em.MsgType);
+                else if (s is IfStmt ifs) { Walk(ifs.ThenBranch); Walk(ifs.ElseBranch); }
+            }
+        }
+        foreach (var a in spec.Actors)
+            foreach (var h in a.Handlers)
+                Walk(h.Body);
+        foreach (var ag in spec.Agents)
+            foreach (var route in ag.Emits)
+                if (route.Targets.Contains(targetName)) names.Add(route.MsgType);
+        return spec.Messages.Where(m => names.Contains(m.Name)).ToList();
+    }
 
     /// <summary>
     /// The inferred correlation key an agent escalation marks, not the mailbox routing key.
@@ -340,7 +420,9 @@ public static class TlaEmitter
         ImmutableDictionary<string, string> Aliases,
         ImmutableDictionary<string, VType> LocalTypes,
         ImmutableDictionary<string, FieldWrite> Writes,
-        ImmutableHashSet<string> DirtyLocals);
+        ImmutableHashSet<string> DirtyLocals,
+        string? Pc = null,
+        string? BasePc = null);
 
     private sealed record YieldResumeSpec(
         TurnInfo Turn,
@@ -350,6 +432,7 @@ public static class TlaEmitter
         IReadOnlyList<string> CapturedLocals,
         ImmutableDictionary<string, VType> LocalTypes,
         IReadOnlyList<string> CapturedExternArgNames,
+        ImmutableDictionary<string, VType> ExternArgTypes,
         ImmutableDictionary<string, FieldWrite> Writes,
         ImmutableHashSet<string> DirtyLocals);
 
@@ -369,6 +452,7 @@ public static class TlaEmitter
         public required List<string> AllVars { get; init; }
         public required ISet<double> SpecConstants { get; init; }
         public required ITlaValueDomains Domains { get; init; }
+        public bool SnowcatTyped { get; init; }
         public required FloatEncoding FloatEnc { get; init; }
         public required Dictionary<string, HashSet<string>> DirtyFloatFields { get; init; }
         public List<YieldResumeSpec> ResumeSpecs { get; } = [];
@@ -392,9 +476,16 @@ public static class TlaEmitter
     /// The values enumerated for payloads, judge outputs and extern/tool results: by default the BFS checker's derived
     /// domains; <see cref="BruteForceDomains"/> for an independent oracle.
     /// </param>
-    public static string EmitTlaModule(OrgSpec spec, VerifyDecl verify, ITlaValueDomains? domains = null)
+    /// <param name="snowcatTyped">
+    /// When true, emits per-message-type bag mailboxes, a top-level <c>turn: Int</c> envelope field (instead of patching
+    /// <c>_ao_turn</c> into payloads with <c>:&gt;</c>/<c>@@</c>), per-yield-point typed <c>suspended</c> sets, and
+    /// Snowcat <c>\* @type:</c> annotations on every <c>VARIABLE</c> so Apalache's Snowcat type checker accepts the module
+    /// while remaining valid for TLC.
+    /// </param>
+    public static string EmitTlaModule(OrgSpec spec, VerifyDecl verify, ITlaValueDomains? domains = null, bool snowcatTyped = false)
     {
         domains ??= new DerivedDomains(ValueDomains.For(spec, verify));
+        var headerSb = new StringBuilder();
         var sb = new StringBuilder();
         var roleNames = spec.Roles.Select(r => r.Name).ToHashSet(StringComparer.Ordinal);
         var enumValues = spec.Enums.SelectMany(e => e.Values).ToHashSet(StringComparer.Ordinal);
@@ -422,42 +513,97 @@ public static class TlaEmitter
         // Every step flips `stepParity`, so a step that leaves the org state unchanged (e.g. a handler that consumes a
         // message and re-emits an identical one) still counts as its fairness class being taken, as in the BFS checker.
         bool useStepParity = verify.Temporals.Count > 0;
+        var approvingActors = spec.Actors.Where(a => a.Handlers.Any(h => ContainsApprovalRequest(h.Body))).ToList();
+        bool hasTicks = spec.Actors.Any(a => a.Handlers.Any(h => h.HandlerKind is "timer" or "reminder" || ContainsTimerOrReminder(h.Body)));
 
-        sb.AppendLine($"---- MODULE {spec.Name}_{verify.Name} ----");
-        sb.AppendLine("EXTENDS Integers, Sequences, FiniteSets, Bags, TLC");
-        sb.AppendLine();
-
-        sb.AppendLine($"Ids == {{{string.Join(", ", idValues)}}}");
-        sb.AppendLine($"Hashes == {{{string.Join(", ", hashValues)}}}");
-        sb.AppendLine($"MaxAgentSteps == {maxAgentSteps}");
-        sb.AppendLine($"MaxMailboxes == {maxMailboxes}");
-        sb.AppendLine($"MaxRepeatTicks == {maxRepeatTicks}");
-        sb.AppendLine();
-
-        // `mailboxes` is a bag (multiset) of [src, dst, type, key, payload] records, so identical in-flight messages stay distinct.
-        // Pending messages exclude in-progress agent activations (`_ao_turn`) and timer/reminder ticks, which the BFS checker
-        // keeps outside its mailbox.
-        sb.AppendLine(@"\* --- Mailbox (bag of [src, dst, type, key, payload]) helpers ---");
-        sb.AppendLine($"PendingMessages(B) == [_ao_m \\in {{_ao_x \\in DOMAIN B : \"_ao_turn\" \\notin DOMAIN _ao_x.payload /\\ _ao_x.src \\notin {{{Quote(OrgStepKernel.TimerSender)}, {Quote(OrgStepKernel.ReminderSender)}}}}} |-> B[_ao_m]]");
-        sb.AppendLine("PendingCount(B) == BagCardinality(PendingMessages(B))");
-        sb.AppendLine("DropTicks(B, d, k, t) == [_ao_m \\in {_ao_x \\in DOMAIN B : ~(_ao_x.dst = d /\\ _ao_x.key = k /\\ _ao_x.type = t)} |-> B[_ao_m]]");
-        if (hasReentrant)
+        var channels = new List<MailChannel>();
+        if (snowcatTyped)
         {
-            // A suspended turn's outbox is applied when the resumed turn commits, like the kernel's ApplyOutbox.
-            sb.AppendLine("RECURSIVE ApplyOutbox(_, _, _)");
-            sb.AppendLine("ApplyOutbox(w, k, ops) ==");
-            sb.AppendLine("  IF ops = <<>> THEN w ELSE");
-            sb.AppendLine("  LET o == Head(ops)");
-            sb.AppendLine("      w2 == CASE o.op = \"add\" -> [w EXCEPT !.mb = @ (+) o.bag]");
-            sb.AppendLine("              [] o.op = \"drop\" -> [w EXCEPT !.mb = DropTicks(@, o.dst, k, o.type)]");
-            sb.AppendLine("              [] o.op = \"appr\" -> [w EXCEPT !.ap = @ \\cup o.set]");
-            sb.AppendLine("              [] OTHER -> [w EXCEPT !.es = @ \\cup {k}]");
-            sb.AppendLine("  IN ApplyOutbox(w2, k, Tail(ops))");
+            foreach (var m in spec.Messages)
+            {
+                var pType = m.Fields.Count == 0
+                    ? "[_empty: Bool]"
+                    : "[" + string.Join(", ", m.Fields.Select(f => $"{SafeId(f.Name)}: {SnowcatFieldType(f.TypeName, floatEnc.UsePairs)}")) + "]";
+                channels.Add(new MailChannel(MsgChannelField(m.Name), pType, IsTick: false, MsgType: m.Name, ApprovalActor: null));
+            }
+            foreach (var a in approvingActors)
+            {
+                var pType = $"[{SafeId(a.KeyBy?.Name ?? "task_id")}: Str, {SafeId("role")}: Str, {SafeId("payload_hash")}: Str]";
+                channels.Add(new MailChannel(ApprovalChannelField(a.Name), pType, IsTick: false, MsgType: "ApprovalGranted", ApprovalActor: a.Name));
+            }
+            if (hasTicks)
+                channels.Add(new MailChannel(TickChannelField, "[tick: Int, rep: Bool]", IsTick: true, MsgType: null, ApprovalActor: null));
+            if (channels.Count == 0)
+                channels.Add(new MailChannel("c_empty", "[_empty: Bool]", IsTick: true, MsgType: null, ApprovalActor: null));
         }
-        sb.AppendLine();
-        floatEnc.EmitHelpers(sb);
+
+        headerSb.AppendLine($"---- MODULE {spec.Name}_{verify.Name} ----");
+        headerSb.AppendLine(snowcatTyped
+            ? "EXTENDS Integers, Sequences, FiniteSets, TLC"
+            : "EXTENDS Integers, Sequences, FiniteSets, Bags, TLC");
+        headerSb.AppendLine();
+
+        headerSb.AppendLine($"Ids == {{{string.Join(", ", idValues)}}}");
+        headerSb.AppendLine($"Hashes == {{{string.Join(", ", hashValues)}}}");
+        headerSb.AppendLine($"MaxAgentSteps == {maxAgentSteps}");
+        headerSb.AppendLine($"MaxMailboxes == {maxMailboxes}");
+        headerSb.AppendLine($"MaxRepeatTicks == {maxRepeatTicks}");
+        headerSb.AppendLine();
+
+        if (snowcatTyped)
+        {
+            headerSb.AppendLine(@"\* --- Typed Per-Message-Type Mailbox (pure TLA+ function-bag helpers) ---");
+            headerSb.AppendLine("_ao_EmptyBag == [x \\in {} |-> 0]");
+            headerSb.AppendLine("_ao_BagSingle(m) == [x \\in {m} |-> 1]");
+            headerSb.AppendLine("_ao_BagAdd(B1, B2) == [e \\in (DOMAIN B1) \\cup (DOMAIN B2) |-> (IF e \\in DOMAIN B1 THEN B1[e] ELSE 0) + (IF e \\in DOMAIN B2 THEN B2[e] ELSE 0)]");
+            headerSb.AppendLine("_ao_BagRemoveOne(B, m) == [e \\in {k \\in DOMAIN B : IF k = m THEN B[k] > 1 ELSE B[k] > 0} |-> IF e = m THEN B[e] - 1 ELSE B[e]]");
+            headerSb.AppendLine("EmptyMailboxes == [" + string.Join(", ", channels.Select(c => $"{c.FieldName} |-> _ao_EmptyBag")) + "]");
+            headerSb.AppendLine(hasTicks
+                ? $"DropTicks(B, d, k, t) == [B EXCEPT !.{TickChannelField} = [_ao_m \\in {{_ao_x \\in DOMAIN @ : ~(_ao_x.dst = d /\\ _ao_x.key = k /\\ _ao_x.type = t)}} |-> @[_ao_m]]]"
+                : "DropTicks(B, d, k, t) == B");
+            if (hasReentrant)
+            {
+                headerSb.AppendLine(hasTicks
+                    ? $"DropTickSet(B, d, k, ts) == [B EXCEPT !.{TickChannelField} = [_ao_m \\in {{_ao_x \\in DOMAIN @ : ~(_ao_x.dst = d /\\ _ao_x.key = k /\\ _ao_x.type \\in ts)}} |-> @[_ao_m]]]"
+                    : "DropTickSet(B, d, k, ts) == B");
+                headerSb.AppendLine("AddMailboxes(M1, M2) == [" + string.Join(", ", channels.Select(c => $"{c.FieldName} |-> _ao_BagAdd(M1.{c.FieldName}, M2.{c.FieldName})")) + "]");
+                headerSb.AppendLine("EmptyOutbox == [mb |-> EmptyMailboxes, drops |-> {}, ap |-> {}, esc |-> FALSE, pc |-> 0]");
+                headerSb.AppendLine("ApplyOutbox(w, d, k, ob) ==");
+                headerSb.AppendLine("  [mb |-> AddMailboxes(DropTickSet(w.mb, d, k, ob.drops), ob.mb),");
+                headerSb.AppendLine("   ap |-> w.ap \\cup ob.ap,");
+                headerSb.AppendLine("   es |-> IF ob.esc THEN w.es \\cup {k} ELSE w.es,");
+                headerSb.AppendLine("   pc |-> w.pc + ob.pc]");
+            }
+            headerSb.AppendLine();
+        }
+        else
+        {
+            // `mailboxes` is a bag (multiset) of [src, dst, type, key, payload] records, so identical in-flight messages stay distinct.
+            // Pending messages exclude in-progress agent activations (`_ao_turn`) and timer/reminder ticks, which the BFS checker
+            // keeps outside its mailbox.
+            headerSb.AppendLine(@"\* --- Mailbox (bag of [src, dst, type, key, payload]) helpers ---");
+            headerSb.AppendLine($"PendingMessages(B) == [_ao_m \\in {{_ao_x \\in DOMAIN B : \"_ao_turn\" \\notin DOMAIN _ao_x.payload /\\ _ao_x.src \\notin {{{Quote(OrgStepKernel.TimerSender)}, {Quote(OrgStepKernel.ReminderSender)}}}}} |-> B[_ao_m]]");
+            headerSb.AppendLine("PendingCount(B) == BagCardinality(PendingMessages(B))");
+            headerSb.AppendLine("DropTicks(B, d, k, t) == [_ao_m \\in {_ao_x \\in DOMAIN B : ~(_ao_x.dst = d /\\ _ao_x.key = k /\\ _ao_x.type = t)} |-> B[_ao_m]]");
+            if (hasReentrant)
+            {
+                // A suspended turn's outbox is applied when the resumed turn commits, like the kernel's ApplyOutbox.
+                headerSb.AppendLine("RECURSIVE ApplyOutbox(_, _, _)");
+                headerSb.AppendLine("ApplyOutbox(w, k, ops) ==");
+                headerSb.AppendLine("  IF ops = <<>> THEN w ELSE");
+                headerSb.AppendLine("  LET o == Head(ops)");
+                headerSb.AppendLine("      w2 == CASE o.op = \"add\" -> [w EXCEPT !.mb = @ (+) o.bag]");
+                headerSb.AppendLine("              [] o.op = \"drop\" -> [w EXCEPT !.mb = DropTicks(@, o.dst, k, o.type)]");
+                headerSb.AppendLine("              [] o.op = \"appr\" -> [w EXCEPT !.ap = @ \\cup o.set]");
+                headerSb.AppendLine("              [] OTHER -> [w EXCEPT !.es = @ \\cup {k}]");
+                headerSb.AppendLine("  IN ApplyOutbox(w2, k, Tail(ops))");
+            }
+            headerSb.AppendLine();
+        }
+        floatEnc.EmitHelpers(headerSb);
 
         var vars = new List<string> { "mailboxes", "approvals", "escalated", "worldFired", "agentSteps", "correlationCostCents", "correlationTokens" };
+        if (snowcatTyped) vars.Add("pendingCount");
         if (hasTunables) vars.Add("tunables");
         if (hasReentrant) vars.Add("suspended");
         if (useStepParity) vars.Add("stepParity");
@@ -465,9 +611,6 @@ public static class TlaEmitter
         foreach (var a in spec.Actors)
             vars.Add($"actor_{a.Name}");
 
-        sb.AppendLine("VARIABLES " + string.Join(", ", vars));
-        sb.AppendLine("vars == <<" + string.Join(", ", vars) + ">>");
-        sb.AppendLine();
         if (hasTunables)
         {
             var tFields = activeTunables.Select((at, idx) =>
@@ -478,7 +621,6 @@ public static class TlaEmitter
             sb.AppendLine($"TunableSpace == [{string.Join(", ", tFields)}]");
             sb.AppendLine();
         }
-
         string FormatUnchanged(params string[] omitted) => UnchangedClause(vars, omitted);
 
         sb.AppendLine($@"\* --- Pure Deterministic Decision Operators (floats/probabilities scaled *{floatEnc.Scale}{(floatEnc.UsePairs ? ", pair-encoded" : "")}) ---");
@@ -606,10 +748,19 @@ public static class TlaEmitter
                 sb.AppendLine($"  /\\ {wid} \\notin worldFired");
                 if (groupIds.Count > maxWorldPerKey)
                     sb.AppendLine($"  /\\ Cardinality(worldFired \\cap {{{string.Join(", ", groupIds)}}}) < {maxWorldPerKey}");
-                sb.AppendLine("  /\\ PendingCount(mailboxes) < MaxMailboxes");
+                sb.AppendLine(snowcatTyped ? "  /\\ pendingCount < MaxMailboxes" : "  /\\ PendingCount(mailboxes) < MaxMailboxes");
                 sb.AppendLine($"  /\\ worldFired' = worldFired \\cup {{{wid}}}");
-                sb.AppendLine($"  /\\ mailboxes' = {AddToBag("mailboxes", [$"[src |-> {Quote(we.ExternalName)}, dst |-> {Quote(we.TargetActor)}, type |-> {Quote(we.MsgType)}, key |-> {keyExpr}, payload |-> {payloadStr}]"])}");
-                sb.AppendLine($"  {FormatUnchanged("worldFired", "mailboxes")}");
+                var worldEnvMsg = MsgEnvelope(Quote(we.ExternalName), Quote(we.TargetActor), Quote(we.MsgType), keyExpr, payloadStr, snowcatTyped);
+                sb.AppendLine($"  /\\ mailboxes' = {AddToMailbox("mailboxes", snowcatTyped ? MsgChannelField(we.MsgType) : null, [worldEnvMsg], snowcatTyped)}");
+                if (snowcatTyped)
+                {
+                    sb.AppendLine("  /\\ pendingCount' = pendingCount + 1");
+                    sb.AppendLine($"  {FormatUnchanged("worldFired", "mailboxes", "pendingCount")}");
+                }
+                else
+                {
+                    sb.AppendLine($"  {FormatUnchanged("worldFired", "mailboxes")}");
+                }
                 sb.AppendLine();
             }
         }
@@ -629,6 +780,7 @@ public static class TlaEmitter
             AllVars = vars,
             SpecConstants = SpecNumericConstants(spec, verify),
             Domains = domains,
+            SnowcatTyped = snowcatTyped,
             FloatEnc = floatEnc,
             DirtyFloatFields = dirtyFloatFields
         };
@@ -648,55 +800,102 @@ public static class TlaEmitter
                 nextDisjuncts.Add(stepName);
                 handlerFairnessClasses[(a.Name, hi)] = [stepName];
 
-                var turn = new TurnInfo(a, hi, h.ParamName, HandlerParamType(h, a, msgByName), stateFieldSet, stateTypes,
-                    hasReentrant && (a.IsReentrant || h.IsReentrant));
                 var paramAlias = $"_ao_p_{SafeId(h.ParamName)}";
 
-                sb.AppendLine($"{stepName} ==");
-                sb.AppendLine("  \\E _ao_msg \\in DOMAIN mailboxes :");
-                sb.AppendLine($"    /\\ _ao_msg.dst = {Quote(a.Name)}");
-                sb.AppendLine($"    /\\ {HandlerAccepts(h)}");
-
-                // The consumed message leaves the mailbox whatever the turn does. A repeating tick pre-enqueues its next tick
-                // (cancel_timer/cancel_reminder in the body removes it); a repeating timer's next tick may also be lost.
-                var consumed = RemoveOneCopy("mailboxes", "_ao_msg");
-                var nextTick = $"IF _ao_msg.payload.rep /\\ _ao_msg.payload.tick < MaxRepeatTicks THEN {AddToBag(consumed, ["[_ao_msg EXCEPT !.payload.tick = @ + 1]"])} ELSE {consumed}";
-                string[] baseMailboxes = h.HandlerKind switch
+                string RenderHandlerForChannel(string? chField, VType paramType, string outerIndent)
                 {
-                    "timer" => [nextTick, consumed],
-                    "reminder" => [nextTick],
-                    _ => [consumed]
-                };
+                    var turn = new TurnInfo(a, hi, h.ParamName, paramType, stateFieldSet, stateTypes,
+                        hasReentrant && (a.IsReentrant || h.IsReentrant));
+                    var hsb = new StringBuilder();
+                    var mbDomain = chField is not null ? $"mailboxes.{chField}" : "mailboxes";
+                    hsb.AppendLine($"{outerIndent}\\E _ao_msg \\in DOMAIN {mbDomain} :");
+                    hsb.AppendLine($"{outerIndent}  /\\ _ao_msg.dst = {Quote(a.Name)}");
+                    hsb.AppendLine($"{outerIndent}  /\\ {HandlerAccepts(h)}");
 
-                string Delivery(string mb0, string indent)
-                {
-                    var path = new TurnPath(
-                        St: "_ao_st0", Mb: "_ao_mbB", Ap: "approvals", Es: "escalated",
-                        Su: hasReentrant ? "_ao_su0" : null, Ob: turn.CanYield ? "<<>>" : null, BaseMb: "_ao_mbB",
-                        PreCents: 0, IrrBase: "0", IrrCents: 0,
-                        Aliases: ImmutableDictionary.Create<string, string>(StringComparer.Ordinal).Add(h.ParamName, paramAlias),
-                        LocalTypes: ImmutableDictionary.Create<string, VType>(StringComparer.Ordinal).Add(h.ParamName, turn.ParamType),
-                        Writes: ImmutableDictionary.Create<string, FieldWrite>(StringComparer.Ordinal),
-                        DirtyLocals: ImmutableHashSet.Create<string>(StringComparer.Ordinal));
-                    var lets = new StringBuilder();
-                    lets.AppendLine($"{indent}LET _ao_key == _ao_msg.key");
-                    lets.AppendLine($"{indent}    {paramAlias} == _ao_msg.payload");
-                    lets.AppendLine($"{indent}    _ao_st0 == ActorAt_{a.Name}(_ao_key)");
-                    lets.AppendLine($"{indent}    _ao_mbB == {mb0}");
-                    if (hasReentrant) lets.AppendLine($"{indent}    _ao_su0 == suspended");
-                    lets.AppendLine($"{indent}IN");
-                    lets.Append(RenderStmts(env, turn, h.Body, 0, path, indent + "  "));
-                    return lets.ToString();
+                    // The consumed message leaves the mailbox whatever the turn does. A repeating tick pre-enqueues its next tick
+                    // (cancel_timer/cancel_reminder in the body removes it); a repeating timer's next tick may also be lost.
+                    var consumed = RemoveFromMailbox("mailboxes", chField, "_ao_msg", snowcatTyped);
+                    var nextTick = chField is not null
+                        ? $"[mailboxes EXCEPT !.{chField} = IF _ao_msg.payload.rep /\\ _ao_msg.payload.tick < MaxRepeatTicks THEN _ao_BagAdd(_ao_BagRemoveOne(@, _ao_msg), _ao_BagSingle([_ao_msg EXCEPT !.payload.tick = @ + 1])) ELSE _ao_BagRemoveOne(@, _ao_msg)]"
+                        : $"IF _ao_msg.payload.rep /\\ _ao_msg.payload.tick < MaxRepeatTicks THEN {AddToBag(consumed, ["[_ao_msg EXCEPT !.payload.tick = @ + 1]"])} ELSE {consumed}";
+                    string[] baseMailboxes = h.HandlerKind switch
+                    {
+                        "timer" => [nextTick, consumed],
+                        "reminder" => [nextTick],
+                        _ => [consumed]
+                    };
+                    bool isTickHandler = h.HandlerKind is "timer" or "reminder";
+
+                    string Delivery(string mb0, string indent)
+                    {
+                        var pcBase = !snowcatTyped ? null : isTickHandler ? "pendingCount" : "_ao_pcB";
+                        var path = new TurnPath(
+                            St: "_ao_st0", Mb: "_ao_mbB", Ap: "approvals", Es: "escalated",
+                            Su: hasReentrant ? "_ao_su0" : null,
+                            Ob: turn.CanYield ? (snowcatTyped ? "EmptyOutbox" : "<<>>") : null,
+                            BaseMb: "_ao_mbB",
+                            PreCents: 0, IrrBase: "0", IrrCents: 0,
+                            Aliases: ImmutableDictionary.Create<string, string>(StringComparer.Ordinal).Add(h.ParamName, paramAlias),
+                            LocalTypes: ImmutableDictionary.Create<string, VType>(StringComparer.Ordinal).Add(h.ParamName, turn.ParamType),
+                            Writes: ImmutableDictionary.Create<string, FieldWrite>(StringComparer.Ordinal),
+                            DirtyLocals: ImmutableHashSet.Create<string>(StringComparer.Ordinal),
+                            Pc: pcBase,
+                            BasePc: pcBase);
+                        var lets = new StringBuilder();
+                        lets.AppendLine($"{indent}LET _ao_key == _ao_msg.key");
+                        lets.AppendLine($"{indent}    {paramAlias} == _ao_msg.payload");
+                        lets.AppendLine($"{indent}    _ao_st0 == ActorAt_{a.Name}(_ao_key)");
+                        lets.AppendLine($"{indent}    _ao_mbB == {mb0}");
+                        if (snowcatTyped && !isTickHandler) lets.AppendLine($"{indent}    _ao_pcB == pendingCount - 1");
+                        if (hasReentrant) lets.AppendLine($"{indent}    _ao_su0 == suspended");
+                        lets.AppendLine($"{indent}IN");
+                        lets.Append(RenderStmts(env, turn, h.Body, 0, path, indent + "  "));
+                        return lets.ToString();
+                    }
+
+                    var ind = outerIndent + "     ";
+                    if (baseMailboxes.Length == 1)
+                    {
+                        hsb.AppendLine($"{outerIndent}  /\\ {Delivery(baseMailboxes[0], ind).TrimStart()}");
+                    }
+                    else
+                    {
+                        hsb.AppendLine($"{outerIndent}  /\\ {Disj(ind, Delivery(baseMailboxes[0], ind + "      "), Delivery(baseMailboxes[1], ind + "      ")).TrimStart()}");
+                    }
+                    return hsb.ToString().TrimEnd();
                 }
 
-                if (baseMailboxes.Length == 1)
+                sb.AppendLine($"{stepName} ==");
+                if (!snowcatTyped)
                 {
-                    sb.AppendLine($"    /\\ {Delivery(baseMailboxes[0], "       ").TrimStart()}");
+                    sb.AppendLine(RenderHandlerForChannel(null, HandlerParamType(h, a, msgByName), "  "));
                 }
                 else
                 {
-                    const string ind = "       ";
-                    sb.AppendLine($"    /\\ {Disj(ind, Delivery(baseMailboxes[0], ind + "      "), Delivery(baseMailboxes[1], ind + "      ")).TrimStart()}");
+                    var matching = new List<(string Field, VType ParamType)>();
+                    if (h.HandlerKind is "timer" or "reminder")
+                    {
+                        if (hasTicks)
+                            matching.Add((TickChannelField, VType.Record([new("tick", VType.Int), new("rep", VType.Bool)])));
+                    }
+                    else if (h.MsgType == "ApprovalGranted")
+                    {
+                        if (approvingActors.Any(x => x.Name == a.Name))
+                            matching.Add((ApprovalChannelField(a.Name), VType.Record([new(a.KeyBy?.Name ?? "task_id", VType.Str), new("role", VType.Str), new("payload_hash", VType.Str)])));
+                        if (msgByName.TryGetValue("ApprovalGranted", out var agMsg))
+                            matching.Add((MsgChannelField("ApprovalGranted"), VType.Record(agMsg.Fields.Select(f => new KeyValuePair<string, VType>(f.Name, TypeOfDecl(f.TypeName))))));
+                    }
+                    else if (msgByName.TryGetValue(h.MsgType, out var m))
+                    {
+                        matching.Add((MsgChannelField(m.Name), VType.Record(m.Fields.Select(f => new KeyValuePair<string, VType>(f.Name, TypeOfDecl(f.TypeName))))));
+                    }
+
+                    if (matching.Count == 0)
+                        sb.AppendLine("  FALSE");
+                    else if (matching.Count == 1)
+                        sb.AppendLine(RenderHandlerForChannel(matching[0].Field, matching[0].ParamType, "  "));
+                    else
+                        sb.AppendLine("  \\/ " + string.Join("\n  \\/ ", matching.Select(m => "(\n" + RenderHandlerForChannel(m.Field, m.ParamType, "      ") + "\n     )")));
                 }
                 sb.AppendLine();
             }
@@ -710,14 +909,38 @@ public static class TlaEmitter
             var stepName = $"Actor_{a.Name}_Drop_Step";
             nextDisjuncts.Add(stepName);
             dropSteps.Add(stepName);
-            var accepted = a.Handlers.Count == 0 ? "FALSE" : string.Join(" \\/ ", a.Handlers.Select(HandlerAccepts));
             sb.AppendLine($"{stepName} ==");
-            sb.AppendLine("  \\E _ao_msg \\in DOMAIN mailboxes :");
-            sb.AppendLine($"    /\\ _ao_msg.dst = {Quote(a.Name)}");
-            sb.AppendLine($"    /\\ _ao_msg.src \\notin {{{Quote(OrgStepKernel.TimerSender)}, {Quote(OrgStepKernel.ReminderSender)}}}");
-            sb.AppendLine($"    /\\ ~({accepted})");
-            sb.AppendLine($"    /\\ mailboxes' = {RemoveOneCopy("mailboxes", "_ao_msg")}");
-            sb.AppendLine($"    {FormatUnchanged("mailboxes")}");
+            if (!snowcatTyped)
+            {
+                var accepted = a.Handlers.Count == 0 ? "FALSE" : string.Join(" \\/ ", a.Handlers.Select(HandlerAccepts));
+                sb.AppendLine("  \\E _ao_msg \\in DOMAIN mailboxes :");
+                sb.AppendLine($"    /\\ _ao_msg.dst = {Quote(a.Name)}");
+                sb.AppendLine($"    /\\ _ao_msg.src \\notin {{{Quote(OrgStepKernel.TimerSender)}, {Quote(OrgStepKernel.ReminderSender)}}}");
+                sb.AppendLine($"    /\\ ~({accepted})");
+                sb.AppendLine($"    /\\ mailboxes' = {RemoveOneCopy("mailboxes", "_ao_msg")}");
+                sb.AppendLine($"    {FormatUnchanged("mailboxes")}");
+            }
+            else
+            {
+                var dropBranches = new List<string>();
+                foreach (var ch in channels.Where(c => !c.IsTick && c.MsgType is not null))
+                {
+                    if (ch.ApprovalActor is not null && ch.ApprovalActor != a.Name) continue;
+                    var matchingHandlers = a.Handlers.Where(h => h.MsgType == ch.MsgType).ToList();
+                    if (matchingHandlers.Any(h => h.AllowedSources.Contains("*"))) continue;
+                    var allowed = matchingHandlers.SelectMany(h => h.AllowedSources).Distinct(StringComparer.Ordinal).ToList();
+                    var b = new StringBuilder();
+                    b.AppendLine($"(\\E _ao_msg \\in DOMAIN mailboxes.{ch.FieldName} :");
+                    b.AppendLine($"      /\\ _ao_msg.dst = {Quote(a.Name)}");
+                    if (allowed.Count > 0)
+                        b.AppendLine($"      /\\ _ao_msg.src \\notin {{{string.Join(", ", allowed.Select(Quote))}}}");
+                    b.AppendLine($"      /\\ mailboxes' = {RemoveFromMailbox("mailboxes", ch.FieldName, "_ao_msg", snowcatTyped: true)}");
+                    b.AppendLine("      /\\ pendingCount' = pendingCount - 1");
+                    b.Append($"      {FormatUnchanged("mailboxes", "pendingCount")})");
+                    dropBranches.Add(b.ToString());
+                }
+                sb.AppendLine(dropBranches.Count == 0 ? "  FALSE" : "  \\/ " + string.Join("\n  \\/ ", dropBranches));
+            }
             sb.AppendLine();
         }
 
@@ -754,18 +977,33 @@ public static class TlaEmitter
             var rebased = rebaseParts.Count == 0 ? "_ao_fresh" : $"[_ao_fresh EXCEPT {string.Join(", ", rebaseParts)}]";
 
             sb.AppendLine($"{stepName} ==");
-            sb.AppendLine("  \\E _ao_s \\in suspended :");
-            sb.AppendLine($"    /\\ _ao_s.actor = {Quote(actorName)}");
-            sb.AppendLine($"    /\\ _ao_s.hid = {turn.HandlerIdx}");
-            sb.AppendLine($"    /\\ _ao_s.yid = {rs.YieldId}");
-            sb.AppendLine("    /\\ LET _ao_key == _ao_s.key");
-            sb.AppendLine($"           {paramAlias} == _ao_s.payload");
-            sb.AppendLine($"           _ao_fresh == ActorAt_{actorName}(_ao_key)");
-            sb.AppendLine($"           _ao_st0 == {rebased}");
-            sb.AppendLine("           _ao_su0 == suspended \\ {_ao_s}");
-            sb.AppendLine("           _ao_w0 == ApplyOutbox([mb |-> mailboxes, ap |-> approvals, es |-> escalated], _ao_key, _ao_s.ob)");
-            sb.Append(lets);
-            sb.AppendLine("       IN");
+            if (snowcatTyped)
+            {
+                sb.AppendLine($"  \\E _ao_s \\in suspended.y{rs.YieldId} :");
+                sb.AppendLine("    /\\ LET _ao_key == _ao_s.key");
+                sb.AppendLine($"           {paramAlias} == _ao_s.payload");
+                sb.AppendLine($"           _ao_fresh == ActorAt_{actorName}(_ao_key)");
+                sb.AppendLine($"           _ao_st0 == {rebased}");
+                sb.AppendLine($"           _ao_su0 == [suspended EXCEPT !.y{rs.YieldId} = @ \\ {{_ao_s}}]");
+                sb.AppendLine($"           _ao_w0 == ApplyOutbox([mb |-> mailboxes, ap |-> approvals, es |-> escalated, pc |-> pendingCount], {Quote(actorName)}, _ao_key, _ao_s.ob)");
+                sb.Append(lets);
+                sb.AppendLine("       IN");
+            }
+            else
+            {
+                sb.AppendLine("  \\E _ao_s \\in suspended :");
+                sb.AppendLine($"    /\\ _ao_s.actor = {Quote(actorName)}");
+                sb.AppendLine($"    /\\ _ao_s.hid = {turn.HandlerIdx}");
+                sb.AppendLine($"    /\\ _ao_s.yid = {rs.YieldId}");
+                sb.AppendLine("    /\\ LET _ao_key == _ao_s.key");
+                sb.AppendLine($"           {paramAlias} == _ao_s.payload");
+                sb.AppendLine($"           _ao_fresh == ActorAt_{actorName}(_ao_key)");
+                sb.AppendLine($"           _ao_st0 == {rebased}");
+                sb.AppendLine("           _ao_su0 == suspended \\ {_ao_s}");
+                sb.AppendLine("           _ao_w0 == ApplyOutbox([mb |-> mailboxes, ap |-> approvals, es |-> escalated], _ao_key, _ao_s.ob)");
+                sb.Append(lets);
+                sb.AppendLine("       IN");
+            }
 
             // Resumed turns start with no pre-commit spend (it was charged when the turn suspended) and owe the
             // irreversible calls staged before the suspension.
@@ -774,7 +1012,9 @@ public static class TlaEmitter
                 Su: "_ao_su0", Ob: "_ao_s.ob", BaseMb: "mailboxes",
                 PreCents: 0, IrrBase: "_ao_s.irr", IrrCents: 0,
                 Aliases: aliases, LocalTypes: rs.LocalTypes.SetItem(turn.ParamName, turn.ParamType), Writes: rs.Writes,
-                DirtyLocals: rs.DirtyLocals);
+                DirtyLocals: rs.DirtyLocals,
+                Pc: snowcatTyped ? "_ao_w0.pc" : null,
+                BasePc: snowcatTyped ? "pendingCount" : null);
             sb.AppendLine(RenderResumeBody(env, rs, path, "       "));
             sb.AppendLine();
         }
@@ -807,109 +1047,222 @@ public static class TlaEmitter
             var stepName = $"Agent_{ag.Name}_Step";
             nextDisjuncts.Add(stepName);
 
-            sb.AppendLine($"{stepName} ==");
-            sb.AppendLine("  \\E _ao_msg \\in DOMAIN mailboxes :");
-            sb.AppendLine($"    /\\ _ao_msg.dst = {Quote(ag.Name)}");
-            // Disjunct 1: MaxAgentSteps reached -> escalate!
-            sb.AppendLine("    /\\ (\\/ (/\\ agentSteps >= MaxAgentSteps");
-            sb.AppendLine($"            /\\ escalated' = escalated \\cup {{{agentEscKey}}}");
-            sb.AppendLine($"            /\\ mailboxes' = {consumedAgentMsg}");
-            sb.AppendLine($"            {FormatUnchanged("escalated", "mailboxes")})");
-
-            // Disjunct 2: Budget cap reached -> escalate or halt!
-            if (budgetGuards.Count > 0)
-            {
-                sb.AppendLine($"        \\/ (/\\ agentSteps < MaxAgentSteps /\\ ~({budgetOkExpr})");
-                sb.AppendLine($"            /\\ mailboxes' = {consumedAgentMsg}");
-                if (anyBudgetEscalates)
-                {
-                    sb.AppendLine($"            /\\ escalated' = escalated \\cup {{{agentEscKey}}}");
-                    sb.AppendLine($"            {FormatUnchanged("escalated", "mailboxes")})");
-                }
-                else
-                {
-                    sb.AppendLine($"            {FormatUnchanged("mailboxes")})");
-                }
-            }
-
-            // Disjunct 3: Normal demonic agent step within step & budget caps
-            sb.AppendLine($"        \\/ (/\\ agentSteps < MaxAgentSteps{(budgetGuards.Count > 0 ? $" /\\ {budgetOkExpr}" : "")}");
-            sb.AppendLine($"            /\\ (\\/ (/\\ escalated' = escalated \\cup {{{agentEscKey}}}");
-            sb.AppendLine($"                    /\\ mailboxes' = {consumedAgentMsg}");
-            sb.AppendLine($"                    {FormatUnchanged("escalated", "mailboxes")})");
-
             bool pinKeys = !(verify.Bounds.TryGetValue(OrgModelChecker.AgentKeyPinningBound, out var pk) && pk.Count > 0 && !ExprEvaluator.ToBool(pk[0]));
             int toolSpendCents = ToCents(OrgModelChecker.AgentMaxToolSpendUsd(ag, spec), $"tool spend of agent {ag.Name}");
             int maxEmits = OrgModelChecker.IntBound(verify, OrgModelChecker.MaxAgentEmitsPerActivationBound, OrgModelChecker.DefaultMaxAgentEmitsPerActivation);
-            // A continuing activation keeps its inbound message, tagged with how many emits it has made so far.
-            const string turnExpr = "(IF \"_ao_turn\" \\in DOMAIN _ao_msg.payload THEN _ao_msg.payload[\"_ao_turn\"] ELSE 0)";
-            string continued = $"[_ao_msg EXCEPT !.payload = (\"_ao_turn\" :> {turnExpr} + 1) @@ _ao_msg.payload]";
-            foreach (var route in ag.Emits)
-            {
-                var mdecl = msgByName[route.MsgType];
-                foreach (var tgt in route.Targets)
-                {
-                    // Same choices as the BFS checker: optional priced tool spend, and whether the activation keeps going
-                    // after this emit (`_ao_cont`, only while another agent step remains).
-                    var quantifiers = new List<string>();
-                    if (toolSpendCents > 0) quantifiers.Add($"_ao_tc \\in {{0, {toolSpendCents}}}");
-                    quantifiers.Add("_ao_cont \\in BOOLEAN");
-                    string remaining = $"(IF _ao_cont THEN {AddToBag(consumedAgentMsg, [continued])} ELSE {consumedAgentMsg})";
-                    string mailboxUpdate;
 
-                    if (tgt == "External")
+            string RenderAgentBody(MsgDecl? inMsg, string indent)
+            {
+                var asb = new StringBuilder();
+                string? inCh = inMsg is not null ? MsgChannelField(inMsg.Name) : null;
+                string mbDom = inCh is not null ? $"mailboxes.{inCh}" : "mailboxes";
+                string consumedMsg = RemoveFromMailbox("mailboxes", inCh, "_ao_msg", snowcatTyped);
+                string escKey;
+                if (inMsg is null)
+                {
+                    escKey = agentEscKey;
+                }
+                else if (OrgStepKernel.CorrelationKeyField(inMsg) is { } cf)
+                {
+                    var inField = inMsg.Fields.FirstOrDefault(f => f.Name == cf);
+                    var access = $"_ao_msg.payload.{SafeId(cf)}";
+                    var ft = inField is not null ? TypeOfDecl(inField.TypeName) : VType.Str;
+                    escKey = ft.Kind == VKind.Str
+                        ? $"(IF {access} # \"\" THEN {access} ELSE {Quote(OrgStepKernel.GlobalCorrelationKey)})"
+                        : ToStr(access, ft, $"correlation key of {inMsg.Name}");
+                }
+                else
+                {
+                    escKey = Quote(OrgStepKernel.GlobalCorrelationKey);
+                }
+
+                string pcConsume = "(IF _ao_msg.turn = 0 THEN 1 ELSE 0)";
+
+                asb.AppendLine($"{indent}\\E _ao_msg \\in DOMAIN {mbDom} :");
+                asb.AppendLine($"{indent}  /\\ _ao_msg.dst = {Quote(ag.Name)}");
+                // Disjunct 1: MaxAgentSteps reached -> escalate!
+                asb.AppendLine($"{indent}  /\\ (\\/ (/\\ agentSteps >= MaxAgentSteps");
+                asb.AppendLine($"{indent}          /\\ escalated' = escalated \\cup {{{escKey}}}");
+                asb.AppendLine($"{indent}          /\\ mailboxes' = {consumedMsg}");
+                if (snowcatTyped)
+                {
+                    asb.AppendLine($"{indent}          /\\ pendingCount' = pendingCount - {pcConsume}");
+                    asb.AppendLine($"{indent}          {FormatUnchanged("escalated", "mailboxes", "pendingCount")})");
+                }
+                else
+                {
+                    asb.AppendLine($"{indent}          {FormatUnchanged("escalated", "mailboxes")})");
+                }
+
+                // Disjunct 2: Budget cap reached -> escalate or halt!
+                if (budgetGuards.Count > 0)
+                {
+                    asb.AppendLine($"{indent}      \\/ (/\\ agentSteps < MaxAgentSteps /\\ ~({budgetOkExpr})");
+                    asb.AppendLine($"{indent}          /\\ mailboxes' = {consumedMsg}");
+                    if (snowcatTyped)
+                        asb.AppendLine($"{indent}          /\\ pendingCount' = pendingCount - {pcConsume}");
+                    if (anyBudgetEscalates)
                     {
-                        mailboxUpdate = remaining;
+                        asb.AppendLine($"{indent}          /\\ escalated' = escalated \\cup {{{escKey}}}");
+                        asb.AppendLine($"{indent}          {(snowcatTyped ? FormatUnchanged("escalated", "mailboxes", "pendingCount") : FormatUnchanged("escalated", "mailboxes"))})");
                     }
                     else
                     {
-                        var tgtActor = actorByName.GetValueOrDefault(tgt);
-                        var fieldExprs = new List<(string Name, string Expr)>();
-                        foreach (var f in mdecl.Fields)
+                        asb.AppendLine($"{indent}          {(snowcatTyped ? FormatUnchanged("mailboxes", "pendingCount") : FormatUnchanged("mailboxes"))})");
+                    }
+                }
+
+                // Disjunct 3: Normal demonic agent step within step & budget caps
+                asb.AppendLine($"{indent}      \\/ (/\\ agentSteps < MaxAgentSteps{(budgetGuards.Count > 0 ? $" /\\ {budgetOkExpr}" : "")}");
+                asb.AppendLine($"{indent}          /\\ (\\/ (/\\ escalated' = escalated \\cup {{{escKey}}}");
+                asb.AppendLine($"{indent}                  /\\ mailboxes' = {consumedMsg}");
+                if (snowcatTyped)
+                {
+                    asb.AppendLine($"{indent}                  /\\ pendingCount' = pendingCount - {pcConsume}");
+                    asb.AppendLine($"{indent}                  {FormatUnchanged("escalated", "mailboxes", "pendingCount")})");
+                }
+                else
+                {
+                    asb.AppendLine($"{indent}                  {FormatUnchanged("escalated", "mailboxes")})");
+                }
+
+                // A continuing activation keeps its inbound message, tagged with how many emits it has made so far.
+                string turnExpr = snowcatTyped
+                    ? "_ao_msg.turn"
+                    : "(IF \"_ao_turn\" \\in DOMAIN _ao_msg.payload THEN _ao_msg.payload[\"_ao_turn\"] ELSE 0)";
+                string continued = snowcatTyped
+                    ? "[_ao_msg EXCEPT !.turn = @ + 1]"
+                    : $"[_ao_msg EXCEPT !.payload = (\"_ao_turn\" :> {turnExpr} + 1) @@ _ao_msg.payload]";
+
+                foreach (var route in ag.Emits)
+                {
+                    var mdecl = msgByName[route.MsgType];
+                    foreach (var tgt in route.Targets)
+                    {
+                        // Same choices as the BFS checker: optional priced tool spend, and whether the activation keeps going
+                        // after this emit (`_ao_cont`, only while another agent step remains).
+                        var quantifiers = new List<string>();
+                        if (toolSpendCents > 0) quantifiers.Add($"_ao_tc \\in {{0, {toolSpendCents}}}");
+                        quantifiers.Add("_ao_cont \\in BOOLEAN");
+                        string remaining = snowcatTyped
+                            ? $"(IF _ao_cont THEN [mailboxes EXCEPT !.{inCh} = _ao_BagAdd(_ao_BagRemoveOne(@, _ao_msg), _ao_BagSingle({continued}))] ELSE {consumedMsg})"
+                            : $"(IF _ao_cont THEN {AddToBag(consumedMsg, [continued])} ELSE {consumedMsg})";
+                        string mailboxUpdate;
+
+                        if (tgt == "External")
                         {
-                            var dom = DomainForField(mdecl, f, verify, spec, domains, floatEnc, tgt);
-                            var sid = SafeId(f.Name);
-                            var qv = $"_ao_v_{sid}";
-                            if (f.TypeName == "Id" && pinKeys)
+                            mailboxUpdate = remaining;
+                        }
+                        else
+                        {
+                            var tgtActor = actorByName.GetValueOrDefault(tgt);
+                            var fieldExprs = new List<(string Name, string Expr)>();
+                            foreach (var f in mdecl.Fields)
                             {
-                                // Correlation-key pinning: a same-named inbound field fixes the value; otherwise it is free.
-                                quantifiers.Add($"{qv} \\in (IF \"{sid}\" \\in DOMAIN _ao_msg.payload /\\ _ao_msg.payload.{sid} # \"\" THEN {{_ao_msg.payload.{sid}}} ELSE {{{string.Join(", ", dom)}}})");
-                                fieldExprs.Add((f.Name, qv));
+                                var dom = DomainForField(mdecl, f, verify, spec, domains, floatEnc, tgt);
+                                var sid = SafeId(f.Name);
+                                var qv = $"_ao_v_{sid}";
+                                if (f.TypeName == "Id" && pinKeys)
+                                {
+                                    if (!snowcatTyped)
+                                    {
+                                        // Correlation-key pinning: a same-named inbound field fixes the value; otherwise it is free.
+                                        quantifiers.Add($"{qv} \\in (IF \"{sid}\" \\in DOMAIN _ao_msg.payload /\\ _ao_msg.payload.{sid} # \"\" THEN {{_ao_msg.payload.{sid}}} ELSE {{{string.Join(", ", dom)}}})");
+                                        fieldExprs.Add((f.Name, qv));
+                                    }
+                                    else if (inMsg?.Fields.FirstOrDefault(x => x.Name == f.Name) is { } inField)
+                                    {
+                                        var inType = TypeOfDecl(inField.TypeName);
+                                        if (inType.Kind == VKind.Str)
+                                        {
+                                            quantifiers.Add($"{qv} \\in (IF _ao_msg.payload.{sid} # \"\" THEN {{_ao_msg.payload.{sid}}} ELSE {{{string.Join(", ", dom)}}})");
+                                            fieldExprs.Add((f.Name, qv));
+                                        }
+                                        else
+                                        {
+                                            throw new TlaEmitException(
+                                                $"agent '{ag.Name}' pins outbound Id field '{mdecl.Name}.{f.Name}' from non-string inbound field '{inMsg.Name}.{inField.Name}' ({inField.TypeName}); the Snowcat-typed TLA+ backend only supports string/Id correlation-key pinning.");
+                                        }
+                                    }
+                                    else if (dom.Count == 1)
+                                    {
+                                        fieldExprs.Add((f.Name, dom[0]));
+                                    }
+                                    else
+                                    {
+                                        quantifiers.Add($"{qv} \\in {{{string.Join(", ", dom)}}}");
+                                        fieldExprs.Add((f.Name, qv));
+                                    }
+                                }
+                                else if (dom.Count == 1)
+                                {
+                                    fieldExprs.Add((f.Name, dom[0]));
+                                }
+                                else
+                                {
+                                    quantifiers.Add($"{qv} \\in {{{string.Join(", ", dom)}}}");
+                                    fieldExprs.Add((f.Name, qv));
+                                }
                             }
-                            else if (dom.Count == 1)
+
+                            var keyExpr = tgtActor is not null
+                                ? RuntimeKeyExpr(tgtActor, mdecl, fieldExprs.ToDictionary(fe => fe.Name, fe => fe.Expr, StringComparer.Ordinal))
+                                : Quote(OrgStepKernel.SingletonKey);
+                            var pStr = fieldExprs.Count == 0 ? "[_empty |-> TRUE]" : "[" + string.Join(", ", fieldExprs.Select(fe => $"{SafeId(fe.Name)} |-> {fe.Expr}")) + "]";
+                            var newMsg = MsgEnvelope(Quote(ag.Name), Quote(tgt), Quote(route.MsgType), keyExpr, pStr, snowcatTyped);
+                            if (snowcatTyped)
                             {
-                                fieldExprs.Add((f.Name, dom[0]));
+                                var outCh = MsgChannelField(route.MsgType);
+                                mailboxUpdate = outCh == inCh
+                                    ? $"(IF _ao_cont THEN [mailboxes EXCEPT !.{inCh} = _ao_BagAdd(_ao_BagAdd(_ao_BagRemoveOne(@, _ao_msg), _ao_BagSingle({continued})), _ao_BagSingle({newMsg}))] ELSE [mailboxes EXCEPT !.{inCh} = _ao_BagAdd(_ao_BagRemoveOne(@, _ao_msg), _ao_BagSingle({newMsg}))])"
+                                    : $"(IF _ao_cont THEN [mailboxes EXCEPT !.{inCh} = _ao_BagAdd(_ao_BagRemoveOne(@, _ao_msg), _ao_BagSingle({continued})), !.{outCh} = _ao_BagAdd(@, _ao_BagSingle({newMsg}))] ELSE [mailboxes EXCEPT !.{inCh} = _ao_BagRemoveOne(@, _ao_msg), !.{outCh} = _ao_BagAdd(@, _ao_BagSingle({newMsg}))])";
                             }
                             else
                             {
-                                quantifiers.Add($"{qv} \\in {{{string.Join(", ", dom)}}}");
-                                fieldExprs.Add((f.Name, qv));
+                                mailboxUpdate = AddToBag(remaining, [newMsg]);
                             }
                         }
 
-                        var keyExpr = tgtActor is not null
-                            ? RuntimeKeyExpr(tgtActor, mdecl, fieldExprs.ToDictionary(fe => fe.Name, fe => fe.Expr, StringComparer.Ordinal))
-                            : Quote(OrgStepKernel.SingletonKey);
-                        var pStr = fieldExprs.Count == 0 ? "[_empty |-> TRUE]" : "[" + string.Join(", ", fieldExprs.Select(fe => $"{SafeId(fe.Name)} |-> {fe.Expr}")) + "]";
-                        var newMsg = $"[src |-> {Quote(ag.Name)}, dst |-> {Quote(tgt)}, type |-> {Quote(route.MsgType)}, key |-> {keyExpr}, payload |-> {pStr}]";
-                        mailboxUpdate = AddToBag(remaining, [newMsg]);
+                        asb.AppendLine($"{indent}              \\/ (\\E {string.Join(", ", quantifiers)} :");
+                        asb.AppendLine($"{indent}                    /\\ (_ao_cont => (agentSteps + 1 < MaxAgentSteps /\\ {turnExpr} + 1 < {maxEmits}))");
+                        asb.AppendLine($"{indent}                    /\\ agentSteps' = agentSteps + 1");
+                        asb.AppendLine($"{indent}                    /\\ correlationCostCents' = correlationCostCents + {agentStepCostCents}{(toolSpendCents > 0 ? " + _ao_tc" : "")}");
+                        asb.AppendLine($"{indent}                    /\\ correlationTokens' = correlationTokens + {agentStepTokens}");
+                        asb.AppendLine($"{indent}                    /\\ mailboxes' = {mailboxUpdate}");
+                        if (snowcatTyped)
+                        {
+                            asb.AppendLine($"{indent}                    /\\ pendingCount' = pendingCount - {pcConsume}{(tgt == "External" ? "" : " + 1")}");
+                            asb.AppendLine($"{indent}                    {FormatUnchanged("agentSteps", "correlationCostCents", "correlationTokens", "mailboxes", "pendingCount")})");
+                        }
+                        else
+                        {
+                            asb.AppendLine($"{indent}                    {FormatUnchanged("agentSteps", "correlationCostCents", "correlationTokens", "mailboxes")})");
+                        }
                     }
-
-                    sb.AppendLine($"                \\/ (\\E {string.Join(", ", quantifiers)} :");
-                    sb.AppendLine($"                      /\\ (_ao_cont => (agentSteps + 1 < MaxAgentSteps /\\ {turnExpr} + 1 < {maxEmits}))");
-                    sb.AppendLine("                      /\\ agentSteps' = agentSteps + 1");
-                    sb.AppendLine($"                      /\\ correlationCostCents' = correlationCostCents + {agentStepCostCents}{(toolSpendCents > 0 ? " + _ao_tc" : "")}");
-                    sb.AppendLine($"                      /\\ correlationTokens' = correlationTokens + {agentStepTokens}");
-                    sb.AppendLine($"                      /\\ mailboxes' = {mailboxUpdate}");
-                    sb.AppendLine($"                      {FormatUnchanged("agentSteps", "correlationCostCents", "correlationTokens", "mailboxes")})");
                 }
+                asb.Append($"{indent}             )))");
+                return asb.ToString();
             }
-            sb.AppendLine("               )))");
+
+            sb.AppendLine($"{stepName} ==");
+            if (!snowcatTyped)
+            {
+                sb.AppendLine(RenderAgentBody(null, "  "));
+            }
+            else
+            {
+                var inboundMsgs = PossibleInboundMsgTypes(spec, verify, ag.Name);
+                if (inboundMsgs.Count == 0)
+                    sb.AppendLine("  FALSE");
+                else if (inboundMsgs.Count == 1)
+                    sb.AppendLine(RenderAgentBody(inboundMsgs[0], "  "));
+                else
+                    sb.AppendLine("  \\/ " + string.Join("\n  \\/ ", inboundMsgs.Select(m => "(\n" + RenderAgentBody(m, "      ") + "\n     )")));
+            }
             sb.AppendLine();
         }
 
         var roleFairness = new List<string>();
-        var approvingActors = spec.Actors.Where(a => a.Handlers.Any(h => ContainsApprovalRequest(h.Body))).ToList();
         if (approvingActors.Count > 0 || msgByName.ContainsKey("ApprovalGranted"))
         {
             nextDisjuncts.Add("Human_Approval_Step");
@@ -928,11 +1281,28 @@ public static class TlaEmitter
                 var branches = new List<string>();
                 if (approvingActors.Count > 0)
                 {
-                    branches.Add(
-                        "(/\\ PendingCount(mailboxes) < MaxMailboxes\n" +
-                        "            /\\ approvals' = approvals \\ {_ao_pa}\n" +
-                        $"            /\\ mailboxes' = {AddToBag("mailboxes", [$"[src |-> _ao_pa.role, dst |-> _ao_pa.actor, type |-> \"ApprovalGranted\", key |-> _ao_pa.key, payload |-> {approvalPayload}]"])}\n" +
-                        $"            {FormatUnchanged("approvals", "mailboxes")})");
+                    if (snowcatTyped)
+                    {
+                        foreach (var aa in approvingActors)
+                        {
+                            var apprMsg = MsgEnvelope("_ao_pa.role", "_ao_pa.actor", "\"ApprovalGranted\"", "_ao_pa.key", ApprovalPayloadRecord(aa), snowcatTyped: true);
+                            branches.Add(
+                                $"(/\\ _ao_pa.actor = {Quote(aa.Name)}\n" +
+                                "            /\\ pendingCount < MaxMailboxes\n" +
+                                "            /\\ approvals' = approvals \\ {_ao_pa}\n" +
+                                $"            /\\ mailboxes' = {AddToMailbox("mailboxes", ApprovalChannelField(aa.Name), [apprMsg], snowcatTyped: true)}\n" +
+                                "            /\\ pendingCount' = pendingCount + 1\n" +
+                                $"            {FormatUnchanged("approvals", "mailboxes", "pendingCount")})");
+                        }
+                    }
+                    else
+                    {
+                        branches.Add(
+                            "(/\\ PendingCount(mailboxes) < MaxMailboxes\n" +
+                            "            /\\ approvals' = approvals \\ {_ao_pa}\n" +
+                            $"            /\\ mailboxes' = {AddToBag("mailboxes", [$"[src |-> _ao_pa.role, dst |-> _ao_pa.actor, type |-> \"ApprovalGranted\", key |-> _ao_pa.key, payload |-> {approvalPayload}]"])}\n" +
+                            $"            {FormatUnchanged("approvals", "mailboxes")})");
+                    }
                 }
                 // Timeout/Reject branch: honor `on_timeout -> escalate(TargetRole)` chains!
                 foreach (var er in escalatableRoles)
@@ -970,15 +1340,21 @@ public static class TlaEmitter
 
         sb.AppendLine(@"\* --- Specification (Init / Next / Fairness) ---");
         sb.AppendLine("Init ==");
-        sb.AppendLine("  /\\ mailboxes = EmptyBag");
+        sb.AppendLine(snowcatTyped ? "  /\\ mailboxes = EmptyMailboxes" : "  /\\ mailboxes = EmptyBag");
         sb.AppendLine("  /\\ approvals = {}");
         sb.AppendLine("  /\\ escalated = {}");
         sb.AppendLine("  /\\ worldFired = {}");
         sb.AppendLine("  /\\ agentSteps = 0");
         sb.AppendLine("  /\\ correlationCostCents = 0");
         sb.AppendLine("  /\\ correlationTokens = 0");
+        if (snowcatTyped) sb.AppendLine("  /\\ pendingCount = 0");
         if (hasTunables) sb.AppendLine("  /\\ tunables \\in TunableSpace");
-        if (hasReentrant) sb.AppendLine("  /\\ suspended = {}");
+        if (hasReentrant)
+        {
+            sb.AppendLine(snowcatTyped && env.ResumeSpecs.Count > 0
+                ? "  /\\ suspended = [" + string.Join(", ", env.ResumeSpecs.Select(rs => $"y{rs.YieldId} |-> {{}}")) + "]"
+                : "  /\\ suspended = {}");
+        }
         if (useStepParity) sb.AppendLine("  /\\ stepParity = 0");
         if (TracksContractViolations(spec)) sb.AppendLine($"  /\\ {ContractViolationVar} = \"\"");
         foreach (var a in spec.Actors)
@@ -1007,7 +1383,7 @@ public static class TlaEmitter
         // An actor turn, timer, reminder, resume or agent emit that overflows the mailbox fails like the BFS checker's
         // MailboxLimitExceeded (world inputs and approvals are throttled instead, so they never overflow).
         sb.AppendLine("Inv_MailboxLimitExceeded ==");
-        sb.AppendLine("  PendingCount(mailboxes) <= MaxMailboxes");
+        sb.AppendLine(snowcatTyped ? "  pendingCount <= MaxMailboxes" : "  PendingCount(mailboxes) <= MaxMailboxes");
         sb.AppendLine();
         if (TracksContractViolations(spec))
         {
@@ -1047,7 +1423,83 @@ public static class TlaEmitter
         }
 
         sb.AppendLine("====");
-        return sb.ToString();
+
+        var varsSb = new StringBuilder();
+        if (snowcatTyped)
+        {
+            var mailboxesSnowcatType = "[" + string.Join(", ", channels.Select(c =>
+                $"{c.FieldName}: [src: Str, dst: Str, type: Str, key: Str, turn: Int, payload: {c.PayloadSnowcatType}] -> Int")) + "]";
+            var outboxSnowcatType = $"[mb: {mailboxesSnowcatType}, drops: Set(Str), ap: Set([actor: Str, key: Str, role: Str, hash: Str]), esc: Bool, pc: Int]";
+
+            if (hasReentrant && env.ResumeSpecs.Count > 0)
+            {
+                varsSb.AppendLine("SuspendedCount(S) == " + string.Join(" + ", env.ResumeSpecs.Select(rs => $"Cardinality(S.y{rs.YieldId})")));
+                varsSb.AppendLine();
+            }
+
+            string SnowcatTypeForVar(string v)
+            {
+                if (v == "mailboxes") return mailboxesSnowcatType;
+                if (v is "agentSteps" or "correlationCostCents" or "correlationTokens" or "stepParity" or "pendingCount") return "Int";
+                if (v == ContractViolationVar) return "Str";
+                if (v == "worldFired") return "Set(Int)";
+                if (v == "escalated") return "Set(Str)";
+                if (v == "approvals") return "Set([actor: Str, key: Str, role: Str, hash: Str])";
+                if (v == "tunables")
+                {
+                    var tType = floatEnc.UsePairs ? "<<Int, Int>>" : "Int";
+                    return "[" + string.Join(", ", activeTunables.Select((_, idx) => $"_t_{idx}: {tType}")) + "]";
+                }
+                if (v == "suspended")
+                {
+                    if (env.ResumeSpecs.Count == 0) return "Set(Int)";
+                    return "[" + string.Join(", ", env.ResumeSpecs.Select(rs =>
+                    {
+                        var plainWrites = rs.Writes.Where(w => w.Value.Plain).OrderBy(w => w.Key, StringComparer.Ordinal).Select(w => w.Key);
+                        var setAddWrites = rs.Writes.Where(w => !w.Value.Plain).OrderBy(w => w.Key, StringComparer.Ordinal).Select(w => w.Key);
+                        var elemFields = new List<string>
+                        {
+                            "key: Str",
+                            $"payload: {SnowcatVType(rs.Turn.ParamType, floatEnc.UsePairs)}",
+                            $"locals: {SnowcatRecType(rs.CapturedLocals, k => rs.LocalTypes.GetValueOrDefault(k, VType.Str), floatEnc.UsePairs)}",
+                            $"wr: {SnowcatRecType(plainWrites, k => rs.Turn.StateTypes.GetValueOrDefault(k, VType.Str), floatEnc.UsePairs)}",
+                            $"sa: {SnowcatRecType(setAddWrites, _ => VType.Set, floatEnc.UsePairs)}",
+                            "irr: Int",
+                            $"ob: {outboxSnowcatType}"
+                        };
+                        if (rs.CapturedExternArgNames.Count > 0)
+                            elemFields.Add($"eargs: {SnowcatRecType(rs.CapturedExternArgNames, k => rs.ExternArgTypes.GetValueOrDefault(k, VType.Str), floatEnc.UsePairs)}");
+                        return $"y{rs.YieldId}: Set([{string.Join(", ", elemFields)}])";
+                    })) + "]";
+                }
+                if (v.StartsWith("actor_", StringComparison.Ordinal) && actorByName.TryGetValue(v["actor_".Length..], out var act))
+                {
+                    var stType = act.StateFields.Count == 0
+                        ? "[_dummy: Bool]"
+                        : "[" + string.Join(", ", act.StateFields.Select(sf => $"{SafeId(sf.Name)}: {SnowcatFieldType(sf.TypeName, floatEnc.UsePairs)}")) + "]";
+                    return $"Str -> {stType}";
+                }
+                return "Str";
+            }
+
+            foreach (var v in vars)
+            {
+                varsSb.AppendLine($"\\* @type: {SnowcatTypeForVar(v)};");
+                varsSb.AppendLine($"VARIABLE {v}");
+            }
+            varsSb.AppendLine("vars == <<" + string.Join(", ", vars) + ">>");
+            varsSb.AppendLine();
+        }
+        else
+        {
+            varsSb.AppendLine("VARIABLES " + string.Join(", ", vars));
+            varsSb.AppendLine("vars == <<" + string.Join(", ", vars) + ">>");
+            varsSb.AppendLine();
+        }
+
+        headerSb.Append(varsSb);
+        headerSb.Append(sb);
+        return headerSb.ToString();
     }
 
     public static string EmitTlcConfig(OrgSpec spec, VerifyDecl verify)
@@ -1154,6 +1606,11 @@ public static class TlaEmitter
             $"approvals' = {p.Ap}",
             $"escalated' = {p.Es}"
         };
+        if (p.Pc is not null)
+        {
+            items.Add($"pendingCount' = {p.Pc}");
+            mod.Add("pendingCount");
+        }
         if (p.Su is not null)
         {
             items.Add($"suspended' = {p.Su}");
@@ -1173,6 +1630,11 @@ public static class TlaEmitter
         var actorVar = $"actor_{t.Actor.Name}";
         var mod = new List<string> { actorVar, "mailboxes" };
         var items = new List<string> { $"{actorVar}' = EnsureInst_{t.Actor.Name}(_ao_key)", $"mailboxes' = {p.BaseMb}" };
+        if (p.BasePc is not null)
+        {
+            items.Add($"pendingCount' = {p.BasePc}");
+            mod.Add("pendingCount");
+        }
         if (p.Su is not null)
         {
             items.Add($"suspended' = {p.Su}");
@@ -1192,10 +1654,11 @@ public static class TlaEmitter
     /// the staged outbox and the irreversible spend it owes. The pre-commit spend so far plus the pending call's is charged now.
     /// </summary>
     private static string RenderSuspend(EmitEnv env, TurnInfo t, IReadOnlyList<ActorStmt> stmts, int index, TurnPath p,
-        int pendingCents, IReadOnlyList<string> externArgExprs, IReadOnlyList<string> externArgNames, string indent)
+        int pendingCents, IReadOnlyList<string> externArgExprs, IReadOnlyList<string> externArgNames, IReadOnlyList<VType> externArgTypes, string indent)
     {
         var captured = p.Aliases.Keys.Where(k => k != t.ParamName).OrderBy(k => k, StringComparer.Ordinal).ToList();
         var localTypes = p.LocalTypes.RemoveRange(p.LocalTypes.Keys.Where(k => k != t.ParamName && !captured.Contains(k)));
+        var extArgTypeMap = externArgNames.Zip(externArgTypes).ToImmutableDictionary(x => x.First, x => x.Second, StringComparer.Ordinal);
         var remaining = stmts.Skip(index + 1).ToList();
         // A turn parked with the same continuation by another path is the same suspended turn (as in the BFS checker,
         // which keys a continuation by its remaining statements, locals and rebase writes), so it shares the yield id.
@@ -1208,26 +1671,31 @@ public static class TlaEmitter
             && rs.DirtyLocals.SetEquals(dirtyLocals));
         int yid = existing?.YieldId ?? env.ResumeSpecs.Count;
         if (existing is null)
-            env.ResumeSpecs.Add(new YieldResumeSpec(t, yid, remaining, stmts[index], captured, localTypes, externArgNames, p.Writes, dirtyLocals));
+            env.ResumeSpecs.Add(new YieldResumeSpec(t, yid, remaining, stmts[index], captured, localTypes, externArgNames, extArgTypeMap, p.Writes, dirtyLocals));
 
         static string Rec(IEnumerable<(string Name, string Value)> fields)
         {
             var list = fields.ToList();
             return list.Count == 0 ? "[_empty |-> TRUE]" : "[" + string.Join(", ", list.Select(f => $"{SafeId(f.Name)} |-> {f.Value}")) + "]";
         }
-        var parts = new List<string>
+        var parts = new List<string>();
+        if (!env.SnowcatTyped)
         {
-            $"actor |-> {Quote(t.Actor.Name)}",
-            "key |-> _ao_key",
-            $"hid |-> {t.HandlerIdx}",
-            $"yid |-> {yid}",
-            $"payload |-> {p.Aliases[t.ParamName]}",
-            $"locals |-> {Rec(captured.Select(k => (k, p.Aliases[k])))}",
-            $"wr |-> {Rec(p.Writes.Where(w => w.Value.Plain).OrderBy(w => w.Key, StringComparer.Ordinal).Select(w => (w.Key, $"{p.St}.{SafeId(w.Key)}")))}",
-            $"sa |-> {Rec(p.Writes.Where(w => !w.Value.Plain).OrderBy(w => w.Key, StringComparer.Ordinal).Select(w => (w.Key, w.Value.Adds!)))}",
-            $"irr |-> {IrrOwed(p)}",
-            $"ob |-> {p.Ob}"
-        };
+            parts.Add($"actor |-> {Quote(t.Actor.Name)}");
+            parts.Add("key |-> _ao_key");
+            parts.Add($"hid |-> {t.HandlerIdx}");
+            parts.Add($"yid |-> {yid}");
+        }
+        else
+        {
+            parts.Add("key |-> _ao_key");
+        }
+        parts.Add($"payload |-> {p.Aliases[t.ParamName]}");
+        parts.Add($"locals |-> {Rec(captured.Select(k => (k, p.Aliases[k])))}");
+        parts.Add($"wr |-> {Rec(p.Writes.Where(w => w.Value.Plain).OrderBy(w => w.Key, StringComparer.Ordinal).Select(w => (w.Key, $"{p.St}.{SafeId(w.Key)}")))}");
+        parts.Add($"sa |-> {Rec(p.Writes.Where(w => !w.Value.Plain).OrderBy(w => w.Key, StringComparer.Ordinal).Select(w => (w.Key, w.Value.Adds!)))}");
+        parts.Add($"irr |-> {IrrOwed(p)}");
+        parts.Add($"ob |-> {p.Ob}");
         if (externArgExprs.Count > 0)
             parts.Add($"eargs |-> {Rec(externArgNames.Zip(externArgExprs))}");
 
@@ -1235,11 +1703,18 @@ public static class TlaEmitter
         var mod = new List<string> { actorVar, "mailboxes", "suspended" };
         var items = new List<string>
         {
-            $"Cardinality({p.Su}) < 2",
-            $"suspended' = {p.Su} \\cup {{[{string.Join(", ", parts)}]}}",
+            env.SnowcatTyped ? $"SuspendedCount({p.Su}) < 2" : $"Cardinality({p.Su}) < 2",
+            env.SnowcatTyped
+                ? $"suspended' = [{p.Su} EXCEPT !.y{yid} = @ \\cup {{[{string.Join(", ", parts)}]}}]"
+                : $"suspended' = {p.Su} \\cup {{[{string.Join(", ", parts)}]}}",
             $"{actorVar}' = EnsureInst_{t.Actor.Name}(_ao_key)",
             $"mailboxes' = {p.BaseMb}"
         };
+        if (p.BasePc is not null)
+        {
+            items.Add($"pendingCount' = {p.BasePc}");
+            mod.Add("pendingCount");
+        }
         if (CostUpdate(p.PreCents + pendingCents, null) is { } cost)
         {
             items.Add(cost);
@@ -1253,10 +1728,10 @@ public static class TlaEmitter
     /// spaces), or additionally the turn suspending at it when it may yield.
     /// </summary>
     private static string Yieldable(EmitEnv env, TurnInfo t, IReadOnlyList<ActorStmt> stmts, int index, TurnPath p,
-        int pendingCents, IReadOnlyList<string> externArgExprs, IReadOnlyList<string> externArgNames, string atomic, string indent)
+        int pendingCents, IReadOnlyList<string> externArgExprs, IReadOnlyList<string> externArgNames, IReadOnlyList<VType> externArgTypes, string atomic, string indent)
     {
         if (!t.CanYield || p.Su is null) return atomic;
-        var susp = RenderSuspend(env, t, stmts, index, p, pendingCents, externArgExprs, externArgNames, indent + "      ");
+        var susp = RenderSuspend(env, t, stmts, index, p, pendingCents, externArgExprs, externArgNames, externArgTypes, indent + "      ");
         return Disj(indent, atomic, susp);
     }
 
@@ -1328,7 +1803,7 @@ public static class TlaEmitter
                 var ssa = Fresh($"_ao_l_{SafeId(lj.VarName)}_");
                 var np = p with { Aliases = p.Aliases.SetItem(lj.VarName, ssa), LocalTypes = p.LocalTypes.SetItem(lj.VarName, JudgeResultType(env.JudgeByName.GetValueOrDefault(lj.JudgeName))) };
                 var atomic = $"{yieldInd}\\E {ssa} \\in Judge_{lj.JudgeName}_Cells :\n{Next(np, yieldInd + "  ")}";
-                return Yieldable(env, t, stmts, index, p, 0, [], [], atomic, indent);
+                return Yieldable(env, t, stmts, index, p, 0, [], [], [], atomic, indent);
             }
 
             case LetDecideStmt ld:
@@ -1372,12 +1847,15 @@ public static class TlaEmitter
                 var argParamNames = extDecl is not null
                     ? extDecl.Params.Take(le.Args.Count).Select(prm => prm.Name).ToList()
                     : le.Args.Select((_, i) => $"arg{i}").ToList();
+                var argTypes = le.Args.Select((arg, i) => extDecl is not null && i < extDecl.Params.Count
+                    ? TypeOfDecl(extDecl.Params[i].TypeName)
+                    : TypeOf(arg, ctx)).ToList();
                 var renderedArgs = le.Args.Select((arg, i) => extDecl is not null && i < extDecl.Params.Count
                     ? RenderAs(arg, TypeOfDecl(extDecl.Params[i].TypeName), ctx, $"argument {extDecl.Params[i].Name} of extern {extDecl.Name}")
                     : RenderExpr(arg, ctx)).ToList();
                 var args = argParamNames.Zip(renderedArgs).ToDictionary(x => x.First, x => x.Second, StringComparer.Ordinal);
                 var atomic = RenderExternResult(env, extDecl, le.ExternName, ssa, args, ind => Next(np, ind), yieldInd);
-                return Yieldable(env, t, stmts, index, p, 0, renderedArgs, argParamNames, atomic, indent);
+                return Yieldable(env, t, stmts, index, p, 0, renderedArgs, argParamNames, argTypes, atomic, indent);
             }
 
             case LetCallStmt lc:
@@ -1400,14 +1878,14 @@ public static class TlaEmitter
                 if (lc.VarName is null)
                 {
                     var restNoVar = Next(spent, yieldInd);
-                    return Yieldable(env, t, stmts, index, p, callCents, [], [], restNoVar, indent);
+                    return Yieldable(env, t, stmts, index, p, callCents, [], [], [], restNoVar, indent);
                 }
                 var retType = toolDecl?.OpDecls.FirstOrDefault(o => o.Name == lc.OpName)?.ReturnType ?? "Str";
                 var dom = DomainForToolReturn(lc.ToolName, lc.OpName, retType, env);
                 var ssa = Fresh($"_ao_l_{SafeId(lc.VarName)}_");
                 var np = spent with { Aliases = spent.Aliases.SetItem(lc.VarName, ssa), LocalTypes = spent.LocalTypes.SetItem(lc.VarName, TypeOfDecl(retType)) };
                 var atomic = $"{yieldInd}\\E {ssa} \\in {{{string.Join(", ", dom)}}} :\n{Next(np, yieldInd + "  ")}";
-                return Yieldable(env, t, stmts, index, p, callCents, [], [], atomic, indent);
+                return Yieldable(env, t, stmts, index, p, callCents, [], [], [], atomic, indent);
             }
 
             case EmitStmt em:
@@ -1433,12 +1911,34 @@ public static class TlaEmitter
                 var addedMsgs = internalTargets.Select(tgt =>
                 {
                     var kExpr = env.ActorByName.TryGetValue(tgt, out var tgtActor) ? RuntimeKeyExpr(tgtActor, mdecl, argExprs) : "_ao_key";
-                    return $"[src |-> {Quote(t.Actor.Name)}, dst |-> {Quote(tgt)}, type |-> {Quote(em.MsgType)}, key |-> {kExpr}, payload |-> {pStr}]";
+                    return MsgEnvelope(Quote(t.Actor.Name), Quote(tgt), Quote(em.MsgType), kExpr, pStr, env.SnowcatTyped);
                 }).ToList();
                 var bag = Fresh("_ao_bg");
                 var nextMb = Fresh("_ao_mb");
-                var np = WithOp(p with { Mb = nextMb }, $"[op |-> \"add\", bag |-> {bag}]");
-                return $"{indent}LET {bag} == {BagOf(addedMsgs)}\n{indent}    {nextMb} == {p.Mb} (+) {bag} IN\n{Next(np, indent + "  ")}";
+                if (env.SnowcatTyped)
+                {
+                    var chField = MsgChannelField(em.MsgType);
+                    var nextPc = Fresh("_ao_pc");
+                    var lets = new StringBuilder();
+                    lets.AppendLine($"{indent}LET {bag} == {TypedBagOf(addedMsgs)}");
+                    lets.AppendLine($"{indent}    {nextMb} == [{p.Mb} EXCEPT !.{chField} = _ao_BagAdd(@, {bag})]");
+                    lets.AppendLine($"{indent}    {nextPc} == {p.Pc} + {internalTargets.Count}");
+                    var np = p with { Mb = nextMb, Pc = nextPc };
+                    if (p.Ob is not null)
+                    {
+                        var nextOb = Fresh("_ao_ob");
+                        lets.AppendLine($"{indent}    {nextOb} == [{p.Ob} EXCEPT !.mb.{chField} = _ao_BagAdd(@, {bag}), !.pc = @ + {internalTargets.Count}]");
+                        np = np with { Ob = nextOb };
+                    }
+                    lets.AppendLine($"{indent}IN");
+                    lets.Append(Next(np, indent + "  "));
+                    return lets.ToString();
+                }
+                else
+                {
+                    var np = WithOp(p with { Mb = nextMb }, $"[op |-> \"add\", bag |-> {bag}]");
+                    return $"{indent}LET {bag} == {BagOf(addedMsgs)}\n{indent}    {nextMb} == {p.Mb} (+) {bag} IN\n{Next(np, indent + "  ")}";
+                }
             }
 
             case RequestApprovalStmt ra:
@@ -1451,27 +1951,86 @@ public static class TlaEmitter
                 var reqs = Fresh("_ao_rq");
                 var roleVar = Fresh("_ao_r");
                 var nextAp = Fresh("_ao_ap");
-                var np = WithOp(p with { Ap = nextAp }, $"[op |-> \"appr\", set |-> {reqs}]");
-                return $"{indent}LET {reqs} == {{[actor |-> {Quote(t.Actor.Name)}, key |-> _ao_key, role |-> {roleVar}, hash |-> {hashTla}] : {roleVar} \\in {rolesTla}}}\n{indent}    {nextAp} == {p.Ap} \\cup {reqs} IN\n{Next(np, indent + "  ")}";
+                if (env.SnowcatTyped)
+                {
+                    var lets = new StringBuilder();
+                    lets.AppendLine($"{indent}LET {reqs} == {{[actor |-> {Quote(t.Actor.Name)}, key |-> _ao_key, role |-> {roleVar}, hash |-> {hashTla}] : {roleVar} \\in {rolesTla}}}");
+                    lets.AppendLine($"{indent}    {nextAp} == {p.Ap} \\cup {reqs}");
+                    var np = p with { Ap = nextAp };
+                    if (p.Ob is not null)
+                    {
+                        var nextOb = Fresh("_ao_ob");
+                        lets.AppendLine($"{indent}    {nextOb} == [{p.Ob} EXCEPT !.ap = @ \\cup {reqs}]");
+                        np = np with { Ob = nextOb };
+                    }
+                    lets.AppendLine($"{indent}IN");
+                    lets.Append(Next(np, indent + "  "));
+                    return lets.ToString();
+                }
+                var npUntyped = WithOp(p with { Ap = nextAp }, $"[op |-> \"appr\", set |-> {reqs}]");
+                return $"{indent}LET {reqs} == {{[actor |-> {Quote(t.Actor.Name)}, key |-> _ao_key, role |-> {roleVar}, hash |-> {hashTla}] : {roleVar} \\in {rolesTla}}}\n{indent}    {nextAp} == {p.Ap} \\cup {reqs} IN\n{Next(npUntyped, indent + "  ")}";
             }
 
             case EscalateStmt:
             {
                 var nextEs = Fresh("_ao_es");
-                var np = WithOp(p with { Es = nextEs }, "[op |-> \"esc\"]");
-                return $"{indent}LET {nextEs} == {p.Es} \\cup {{_ao_key}} IN\n{Next(np, indent + "  ")}";
+                if (env.SnowcatTyped)
+                {
+                    var lets = new StringBuilder();
+                    lets.AppendLine($"{indent}LET {nextEs} == {p.Es} \\cup {{_ao_key}}");
+                    var np = p with { Es = nextEs };
+                    if (p.Ob is not null)
+                    {
+                        var nextOb = Fresh("_ao_ob");
+                        lets.AppendLine($"{indent}    {nextOb} == [{p.Ob} EXCEPT !.esc = TRUE]");
+                        np = np with { Ob = nextOb };
+                    }
+                    lets.AppendLine($"{indent}IN");
+                    lets.Append(Next(np, indent + "  "));
+                    return lets.ToString();
+                }
+                var npUntyped = WithOp(p with { Es = nextEs }, "[op |-> \"esc\"]");
+                return $"{indent}LET {nextEs} == {p.Es} \\cup {{_ao_key}} IN\n{Next(npUntyped, indent + "  ")}";
             }
 
             case ScheduleTimerStmt st:
             {
                 var type = OrgStepKernel.TimerMsgType(st.TimerName);
-                var drop = $"[op |-> \"drop\", dst |-> {Quote(t.Actor.Name)}, type |-> {Quote(type)}]";
-                var tick = TickMsg(OrgStepKernel.TimerSender, t.Actor.Name, type, st.EveryDuration is not null);
+                var tick = TickMsg(OrgStepKernel.TimerSender, t.Actor.Name, type, st.EveryDuration is not null, env.SnowcatTyped);
                 var stripped = $"DropTicks({p.Mb}, {Quote(t.Actor.Name)}, _ao_key, {Quote(type)})";
                 var fireMb = Fresh("_ao_mb");
                 var lostMb = Fresh("_ao_mb");
                 var ind = indent + "      ";
-                var fire = $"{ind}LET {fireMb} == {AddToBag(stripped, [tick])} IN\n{Next(WithOp(WithOp(p with { Mb = fireMb }, drop), $"[op |-> \"add\", bag |-> {BagOf([tick])}]"), ind + "  ")}";
+                if (env.SnowcatTyped)
+                {
+                    var fireSb = new StringBuilder();
+                    fireSb.AppendLine($"{ind}LET {fireMb} == {AddToMailbox(stripped, TickChannelField, [tick], snowcatTyped: true)}");
+                    var fireNp = p with { Mb = fireMb };
+                    if (p.Ob is not null)
+                    {
+                        var fireOb = Fresh("_ao_ob");
+                        fireSb.AppendLine($"{ind}    {fireOb} == [{p.Ob} EXCEPT !.drops = @ \\cup {{{Quote(type)}}}, !.mb = [DropTicks(@, {Quote(t.Actor.Name)}, _ao_key, {Quote(type)}) EXCEPT !.{TickChannelField} = _ao_BagAdd(@, _ao_BagSingle({tick}))]]");
+                        fireNp = fireNp with { Ob = fireOb };
+                    }
+                    fireSb.AppendLine($"{ind}IN");
+                    fireSb.Append(Next(fireNp, ind + "  "));
+
+                    var lostSb = new StringBuilder();
+                    lostSb.AppendLine($"{ind}LET {lostMb} == {stripped}");
+                    var lostNp = p with { Mb = lostMb };
+                    if (p.Ob is not null)
+                    {
+                        var lostOb = Fresh("_ao_ob");
+                        lostSb.AppendLine($"{ind}    {lostOb} == [{p.Ob} EXCEPT !.drops = @ \\cup {{{Quote(type)}}}, !.mb = DropTicks(@, {Quote(t.Actor.Name)}, _ao_key, {Quote(type)})]");
+                        lostNp = lostNp with { Ob = lostOb };
+                    }
+                    lostSb.AppendLine($"{ind}IN");
+                    lostSb.Append(Next(lostNp, ind + "  "));
+                    return Disj(indent, fireSb.ToString(), lostSb.ToString());
+                }
+                var drop = $"[op |-> \"drop\", dst |-> {Quote(t.Actor.Name)}, type |-> {Quote(type)}]";
+                var addOp = $"[op |-> \"add\", bag |-> {BagOf([tick])}]";
+                var fire = $"{ind}LET {fireMb} == {AddToBag(stripped, [tick])} IN\n{Next(WithOp(WithOp(p with { Mb = fireMb }, drop), addOp), ind + "  ")}";
                 var lost = $"{ind}LET {lostMb} == {stripped} IN\n{Next(WithOp(p with { Mb = lostMb }, drop), ind + "  ")}";
                 // The ephemeral timer either stays scheduled or is lost (crash/deactivation) right away.
                 return Disj(indent, fire, lost);
@@ -1480,18 +2039,51 @@ public static class TlaEmitter
             case ScheduleReminderStmt sr:
             {
                 var type = OrgStepKernel.ReminderMsgType(sr.ReminderName);
-                var tick = TickMsg(OrgStepKernel.ReminderSender, t.Actor.Name, type, sr.EveryDuration is not null);
+                var tick = TickMsg(OrgStepKernel.ReminderSender, t.Actor.Name, type, sr.EveryDuration is not null, env.SnowcatTyped);
                 var nextMb = Fresh("_ao_mb");
-                var np = WithOp(WithOp(p with { Mb = nextMb }, $"[op |-> \"drop\", dst |-> {Quote(t.Actor.Name)}, type |-> {Quote(type)}]"), $"[op |-> \"add\", bag |-> {BagOf([tick])}]");
-                return $"{indent}LET {nextMb} == {AddToBag($"DropTicks({p.Mb}, {Quote(t.Actor.Name)}, _ao_key, {Quote(type)})", [tick])} IN\n{Next(np, indent + "  ")}";
+                if (env.SnowcatTyped)
+                {
+                    var lets = new StringBuilder();
+                    lets.AppendLine($"{indent}LET {nextMb} == {AddToMailbox($"DropTicks({p.Mb}, {Quote(t.Actor.Name)}, _ao_key, {Quote(type)})", TickChannelField, [tick], snowcatTyped: true)}");
+                    var np = p with { Mb = nextMb };
+                    if (p.Ob is not null)
+                    {
+                        var nextOb = Fresh("_ao_ob");
+                        lets.AppendLine($"{indent}    {nextOb} == [{p.Ob} EXCEPT !.drops = @ \\cup {{{Quote(type)}}}, !.mb = [DropTicks(@, {Quote(t.Actor.Name)}, _ao_key, {Quote(type)}) EXCEPT !.{TickChannelField} = _ao_BagAdd(@, _ao_BagSingle({tick}))]]");
+                        np = np with { Ob = nextOb };
+                    }
+                    lets.AppendLine($"{indent}IN");
+                    lets.Append(Next(np, indent + "  "));
+                    return lets.ToString();
+                }
+                var drop = $"[op |-> \"drop\", dst |-> {Quote(t.Actor.Name)}, type |-> {Quote(type)}]";
+                var addOp = $"[op |-> \"add\", bag |-> {BagOf([tick])}]";
+                var npUntyped = WithOp(WithOp(p with { Mb = nextMb }, drop), addOp);
+                return $"{indent}LET {nextMb} == {AddToBag($"DropTicks({p.Mb}, {Quote(t.Actor.Name)}, _ao_key, {Quote(type)})", [tick])} IN\n{Next(npUntyped, indent + "  ")}";
             }
 
             case CancelTimerStmt or CancelReminderStmt:
             {
                 var type = stmts[index] is CancelTimerStmt ct ? OrgStepKernel.TimerMsgType(ct.TimerName) : OrgStepKernel.ReminderMsgType(((CancelReminderStmt)stmts[index]).ReminderName);
                 var nextMb = Fresh("_ao_mb");
-                var np = WithOp(p with { Mb = nextMb }, $"[op |-> \"drop\", dst |-> {Quote(t.Actor.Name)}, type |-> {Quote(type)}]");
-                return $"{indent}LET {nextMb} == DropTicks({p.Mb}, {Quote(t.Actor.Name)}, _ao_key, {Quote(type)}) IN\n{Next(np, indent + "  ")}";
+                if (env.SnowcatTyped)
+                {
+                    var lets = new StringBuilder();
+                    lets.AppendLine($"{indent}LET {nextMb} == DropTicks({p.Mb}, {Quote(t.Actor.Name)}, _ao_key, {Quote(type)})");
+                    var np = p with { Mb = nextMb };
+                    if (p.Ob is not null)
+                    {
+                        var nextOb = Fresh("_ao_ob");
+                        lets.AppendLine($"{indent}    {nextOb} == [{p.Ob} EXCEPT !.drops = @ \\cup {{{Quote(type)}}}, !.mb = DropTicks(@, {Quote(t.Actor.Name)}, _ao_key, {Quote(type)})]");
+                        np = np with { Ob = nextOb };
+                    }
+                    lets.AppendLine($"{indent}IN");
+                    lets.Append(Next(np, indent + "  "));
+                    return lets.ToString();
+                }
+                var drop = $"[op |-> \"drop\", dst |-> {Quote(t.Actor.Name)}, type |-> {Quote(type)}]";
+                var npUntyped = WithOp(p with { Mb = nextMb }, drop);
+                return $"{indent}LET {nextMb} == DropTicks({p.Mb}, {Quote(t.Actor.Name)}, _ao_key, {Quote(type)}) IN\n{Next(npUntyped, indent + "  ")}";
             }
 
             case IfStmt ifs:
@@ -1508,8 +2100,8 @@ public static class TlaEmitter
         }
     }
 
-    private static string TickMsg(string sender, string actorName, string type, bool repeating) =>
-        $"[src |-> {Quote(sender)}, dst |-> {Quote(actorName)}, type |-> {Quote(type)}, key |-> _ao_key, payload |-> [tick |-> 1, rep |-> {(repeating ? "TRUE" : "FALSE")}]]";
+    private static string TickMsg(string sender, string actorName, string type, bool repeating, bool snowcatTyped) =>
+        MsgEnvelope(Quote(sender), Quote(actorName), Quote(type), "_ao_key", $"[tick |-> 1, rep |-> {(repeating ? "TRUE" : "FALSE")}]", snowcatTyped);
 
     private static string RenderEnsures(EmitEnv env, ExternFnDecl extDecl, string resultExpr, IReadOnlyDictionary<string, string> argExprs) =>
         RenderExpr(extDecl.Ensures!, EnsuresCtx(env, extDecl, resultExpr, argExprs));

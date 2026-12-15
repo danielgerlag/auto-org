@@ -342,9 +342,9 @@ public static partial class TlcTraceParser
                     .Select(a => $"{a.Field("role")?.Raw()}@{a.Field("actor")?.Raw()}[{a.Field("key")?.Raw()}]#{a.Field("hash")?.Raw()}")
                     .OrderBy(x => x, StringComparer.Ordinal)) + "}";
             }
-            else if (name is "worldFired" or "stepParity")
+            else if (name is "worldFired" or "stepParity" or "pendingCount")
             {
-                // TLC bookkeeping with no `.aorg`-level meaning
+                // TLC/Apalache bookkeeping with no `.aorg`-level meaning
             }
             else
             {
@@ -373,16 +373,24 @@ public static partial class TlcTraceParser
     }
 
     /// <summary>
-    /// Elements of a set, sequence, or bag (<c>Bags</c> values print as functions from element to count, the empty bag
-    /// as <c>&lt;&lt; &gt;&gt;</c>); bag elements repeat once per copy.
+    /// Elements of a set, sequence, bag (<c>Bags</c> values print as functions from element to count, the empty bag
+    /// as <c>&lt;&lt; &gt;&gt;</c>), or a Snowcat-typed per-channel mailbox record (<c>[c_msg_... |-&gt; bag, ...]</c>);
+    /// bag elements repeat once per copy.
     /// </summary>
-    private static IEnumerable<TlaValue> BagElements(TlaValue v) => v is TlaValue.Fn fn
-        ? fn.Pairs.SelectMany(p => Enumerable.Repeat(p.Key, p.Value is TlaValue.Num n ? (int)Math.Max(0, n.Value) : 1))
-        : v.Elements();
+    private static IEnumerable<TlaValue> BagElements(TlaValue v) => v switch
+    {
+        TlaValue.Rec rec => rec.Fields.SelectMany(f => BagElements(f.Value)),
+        TlaValue.Fn fn => fn.Pairs.SelectMany(p => Enumerable.Repeat(p.Key, p.Value is TlaValue.Num n ? (int)Math.Max(0, n.Value) : 1)),
+        _ => v.Elements()
+    };
 
-    /// <summary>An agent activation that is still emitting (`_ao_turn` in the payload) is not a pending message.</summary>
+    /// <summary>
+    /// An agent activation that is still emitting (top-level <c>turn &gt; 0</c> in Snowcat-typed modules, or
+    /// <c>_ao_turn</c> in the payload in untyped modules) is not a pending message.
+    /// </summary>
     private static bool IsActivationBookkeeping(TlaValue msg) =>
-        msg.Field("payload")?.Entries().Any(p => p.Key == "_ao_turn") == true;
+        msg.Field("turn") is TlaValue.Num { Value: > 0 }
+        || msg.Field("payload")?.Entries().Any(p => p.Key == "_ao_turn") == true;
 
     private static (List<TlaValue> Removed, List<TlaValue> Added) SetDelta(RawState before, RawState after, string var)
     {

@@ -55,7 +55,7 @@ The model provider is not part of the proof. `contract_sha256` and `law_sha256` 
 | :--- | :--- |
 | `bfs` (default) | Nothing else. |
 | `tlc` | TLA+ TLC on the emitted module, an exhaustive cross-check (see [External TLA+ and TLC verification](#external-tla-and-tlc-verification-backend-tlc)). |
-| `apalache` | Fails with an explanation (see [Apalache](#apalache-backend-apalache)). |
+| `apalache` | Snowcat-typed TLA+ emission + bounded symbolic check via `apalache-mc check` when installed on `PATH` (see [Apalache](#apalache-backend-apalache)). |
 | `z3` | Decision interval proofs, the compositional domain check, and an external Z3 check of decision tables when Python `z3-solver` is installed. |
 | `induction` | `aorg prove` (see [Unbounded proofs](#unbounded-proofs-aorg-prove)). |
 
@@ -323,7 +323,7 @@ The tier is derived, never chosen. A certificate is `strict_formal` only when ev
 
 `coverage.unreachableHandlers` lists handlers the bounded run never exercised. It is informational and doesn't block the tier.
 
-`--backend tlc` adds an exhaustive TLC run. `--backend apalache` currently fails the build (see [Apalache](#apalache-backend-apalache)).
+`--backend tlc` adds an exhaustive TLC run. `--backend apalache` runs bounded symbolic model checking (`apalache-mc check`, recorded with `exhaustive: false` so Apalache alone never mints `strict_formal`; see [Apalache](#apalache-backend-apalache)).
 
 ### Unbounded results (`--backend induction`)
 
@@ -468,7 +468,7 @@ python scripts/verify_persistence_tla.py --model ReentrantRebase
 
 ### Apalache (`--backend apalache`)
 
-The Apalache backend is not usable yet. Apalache's type checker (Snowcat) cannot type the bag mailbox, because payload record fields differ per message type. `aorg verify --backend apalache` and `aorg build --backend apalache` therefore fail with a message that names the untyped variables and points to `--backend tlc`, without invoking `apalache-mc`. `aorg verify --emit-tla <dir> --backend apalache` still writes the partially typed module (Snowcat `@type:` annotations where the type is fixed) with a `NOTE` comment listing the untyped variables.
+`SymbolicBackends.EmitTypedTlaModule` emits a Snowcat-typed TLA+ module (`--emit-tla <dir> --backend apalache`): `mailboxes` is a record of per-message-type bag channels (plus dedicated approval and timer/reminder tick channels), agent activation turns are tracked in a top-level `turn: Int` envelope field instead of patching `_ao_turn` into payloads, reentrant `suspended` turns are split per yield point with uniform outbox records, and every `VARIABLE` carries a Snowcat `\* @type:` annotation. The emitted module uses only standard TLA+ and is differentially fuzzed against BFS and TLC in `EngineDifferentialFuzzTests`. `aorg verify --backend apalache` and `aorg build --backend apalache` invoke `apalache-mc check` when installed on `PATH` (and fail closed when `apalache-mc` is missing). Because `apalache-mc check` performs bounded symbolic model checking (default `--length`), Apalache runs are always recorded with `exhaustive: false` in proof certificates and never mint `strict_formal` alone.
 
 ---
 

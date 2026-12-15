@@ -181,6 +181,30 @@ public sealed class ProofCertificateTests
     }
 
     [Fact]
+    public void Apalache_IsRecordedAsNonExhaustive_AndNeverMintsStrictFormalAlone()
+    {
+        var spec = AorgParser.Parse(Spec);
+        var cert = ProofCertifier.Certify(spec).Certificate!;
+        var apalacheOnly = new ProofEngineRun("apalache", true, true, true, false, 0, 0, 0, 0,
+            "bounded symbolic model checking (apalache-mc check default --length); not exhaustive");
+
+        // Even if the top-level Exhaustive flag were set to true, a certificate backed only by bounded Apalache cannot mint strict_formal.
+        var apalacheCert = cert with { Engine = "apalache", Exhaustive = true, Engines = [apalacheOnly] };
+        var blockers = apalacheCert.StrictFormalBlockers();
+        Assert.Contains(blockers, b => b.Contains("exhaustive", StringComparison.OrdinalIgnoreCase));
+        Assert.Equal(ProofTiers.DevBfs, ProofCertificate.ClassifyTier(blockers));
+
+        // Direct RunApalache results always report Exhaustive = false.
+        var run = SymbolicBackends.RunApalache(spec, spec.Verifications[0]);
+        Assert.False(run.Exhaustive);
+        if (run.EmittedPath is not null)
+        {
+            var dir = Path.GetDirectoryName(run.EmittedPath);
+            if (dir is not null) try { Directory.Delete(dir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
     public void Certificate_CarriesBfsCoverage_VacuityBlocksStrict_AndAbstractionDetails()
     {
         var src = Spec.Replace(
