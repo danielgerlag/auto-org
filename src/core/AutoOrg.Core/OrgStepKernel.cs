@@ -107,10 +107,16 @@ public sealed class OrgStepKernel
     public static string TimerMsgType(string timerName) => $"__timer__:{timerName}";
     public static string ReminderMsgType(string reminderName) => $"__reminder__:{reminderName}";
 
-    /// <summary>The actor instance an envelope addresses: its <c>keyed_by</c> payload field, else the singleton instance.</summary>
+    /// <summary>The canonical actor instance key an envelope addresses: <see cref="IngressLane.CanonicalKey"/> of its <c>keyed_by</c> payload field, else the singleton instance.</summary>
     public static string ResolveEntityKey(ActorDecl actor, IReadOnlyDictionary<string, object?> payload)
-        => actor.KeyBy is not null && payload.TryGetValue(actor.KeyBy.Name, out var kv) && kv is not null
-            ? kv.ToString()!
+        => actor.KeyBy is not null && payload.TryGetValue(actor.KeyBy.Name, out var kv)
+            ? IngressLane.CanonicalKey(kv) ?? SingletonKey
+            : SingletonKey;
+
+    /// <summary>The canonical actor instance key for an already-extracted <c>keyed_by</c> value, else the singleton instance.</summary>
+    public static string ResolveEntityKeyFromValue(ActorDecl actor, object? value)
+        => actor.KeyBy is not null
+            ? IngressLane.CanonicalKey(value) ?? SingletonKey
             : SingletonKey;
 
     public const string GlobalCorrelationKey = "global";

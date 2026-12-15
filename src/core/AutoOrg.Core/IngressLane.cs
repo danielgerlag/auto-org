@@ -37,8 +37,7 @@ public static class IngressLane
         if (actor is not null)
         {
             if (actor.IsStateless) return EncodeLengthPrefixed(FreeKind, envelopeId);
-            var key = actor.KeyBy is not null && payload.TryGetValue(actor.KeyBy.Name, out var kv) ? CanonicalKey(kv) : null;
-            return EncodeLengthPrefixed(ActorKind, target, key ?? Singleton);
+            return EncodeLengthPrefixed(ActorKind, target, OrgStepKernel.ResolveEntityKey(actor, payload));
         }
 
         var agent = spec.Agents.FirstOrDefault(a => string.Equals(a.Name, target, StringComparison.Ordinal));

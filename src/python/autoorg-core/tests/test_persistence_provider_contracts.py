@@ -286,6 +286,52 @@ def test_postgres_inbox_store_passes_the_inbox_contract_across_replicas(postgres
                 conn.execute(f"DELETE FROM autoorg_inbox_{table} WHERE scope LIKE %s", (scope + "%",))
 
 
+def test_postgres_reminder_store_leases_until_complete_and_redelivers_after_crash(postgres):
+    import psycopg
+    from autoorg_core.backends.postgres import PostgresReminderStore
+
+    actor = "ReminderContract_" + uuid.uuid4().hex
+    replica_a, replica_b = PostgresReminderStore(postgres), PostgresReminderStore(postgres)
+    replica_a.lease_sec = 0.6
+    replica_b.lease_sec = 0.6
+    try:
+        replica_a.schedule(actor, "k1", "once", "corr-1", 0.0)
+        replica_a.schedule(actor, "k1", "tick", "corr-1", 0.0, every_sec=0.4)
+
+        # Crash between claim and dispatch: replica A claims and dies without calling complete().
+        first = sorted(replica_a.claim_due(actor), key=lambda t: t.reminder_name)
+        assert [(t.reminder_name, t.tick_seq) for t in first] == [("once", 1), ("tick", 1)]
+        assert replica_b.claim_due(actor) == []
+        assert len(replica_b.list_active(actor)) == 2
+
+        # After lease expiry, replica B recovers the same tick_seq and schedule_id.
+        time.sleep(0.75)
+        recovered = sorted(replica_b.claim_due(actor), key=lambda t: t.reminder_name)
+        assert [(t.reminder_name, t.tick_seq, t.schedule_id) for t in recovered] == [
+            (t.reminder_name, t.tick_seq, t.schedule_id) for t in first
+        ]
+
+        for tick in recovered:
+            replica_b.complete(tick)
+        # Re-completing a stale tick is a fenced no-op.
+        replica_a.complete(first[0])
+        replica_a.complete(first[1])
+
+        active = replica_b.list_active(actor)
+        assert [r.reminder_name for r in active] == ["tick"]
+        assert active[0].tick_seq == 1
+
+        time.sleep(0.5)
+        next_ticks = replica_b.claim_due(actor)
+        assert [(t.reminder_name, t.tick_seq) for t in next_ticks] == [("tick", 2)]
+        replica_b.complete(next_ticks[0])
+    finally:
+        replica_a.close()
+        replica_b.close()
+        with psycopg.connect(postgres, autocommit=True) as conn:
+            conn.execute("DELETE FROM autoorg_reminders WHERE actor_name = %s", (actor,))
+
+
 def test_postgres_owner_fenced_ack_keeps_the_new_holders_claim(postgres):
     store = PostgresActorStateStore(postgres)
     actor = "PersistenceContract_" + uuid.uuid4().hex

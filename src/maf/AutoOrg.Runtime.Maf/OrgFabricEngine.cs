@@ -642,7 +642,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
     }
 
     private static string ActorKeyFor(ActorDecl actor, IReadOnlyDictionary<string, object?> payload)
-        => actor.KeyBy is not null && payload.TryGetValue(actor.KeyBy.Name, out var kv) && kv is not null ? kv.ToString()! : "__singleton__";
+        => OrgStepKernel.ResolveEntityKey(actor, payload);
 
     /// <summary>
     /// Delivers the outbox batches a handoff left pending, in order, under the usual batch leases. Returns false when
@@ -1015,7 +1015,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
     {
         var due = await Reminders.ClaimDueAsync(ct: ct).ConfigureAwait(false);
         foreach (var tick in due)
-            await DispatchReminderTickAsync(tick, ct).ConfigureAwait(false);
+            await ReminderScheduler.DispatchTickAsync(Reminders, DispatchReminderTickAsync, tick, ct).ConfigureAwait(false);
         return due.Count;
     }
 
