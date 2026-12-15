@@ -249,6 +249,14 @@ for line in sys.stdin:
         };
     }
 
+    internal void Replay(string body, string expected, string file)
+    {
+        Reset(produceUnsatCores: false);
+        var response = Exec(body + "(check-sat)\n").Trim();
+        if (response != expected)
+            throw new SmtSolverException($"{file}: expected {expected}, got '{response}'.");
+    }
+
     /// <summary>Raw SMT-LIB values of <paramref name="terms"/> in the last satisfying model.</summary>
     public IReadOnlyList<SExpr> GetValues(IReadOnlyList<string> terms)
     {

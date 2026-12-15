@@ -1,5 +1,6 @@
 using AutoOrg.Core;
 using AutoOrg.Verify.Induction;
+using System.Text.Json;
 using Xunit;
 
 namespace AutoOrg.Tests;
@@ -44,6 +45,33 @@ public sealed class EffectInductionTests
             Assert.Equal(o.Subject, Assert.Single(o.Covers!));
             Assert.False(InductionFuzzFragment.Covers(spec, o));
         });
+    }
+
+    [ExternalZ3Fact]
+    public void ArtifactsCoverEachCallAndTheSuccessfulWitnessButCannotStandInForApprovalHistory()
+    {
+        var temp = Directory.CreateTempSubdirectory();
+        try
+        {
+            const string body = "require !paid if p.amount > 0 { call Bank.pay(id, p.amount) } else { call Bank.pay(id, p.amount) } total = p.amount paid = true";
+            var spec = Gate(body, $"{Amount}\n{Once}");
+            var dir = Path.Combine(temp.FullName, "direct");
+            Assert.True(SmtProofArtifacts.Export(spec, dir, 30_000).Passed);
+            Assert.True(SmtProofArtifacts.Check(spec, dir, 30_000).Passed);
+            using var manifest = JsonDocument.Parse(File.ReadAllText(Path.Combine(dir, "manifest.json")));
+            var queries = manifest.RootElement.GetProperty("queries").EnumerateArray().ToList();
+            Assert.Equal(10, queries.Count);
+            var sites = queries.GroupBy(q => (q.GetProperty("subjects")[0].GetString(), q.GetProperty("site").GetString()));
+            Assert.Contains(sites, group => group.Key == ("V.Once", "Gate.Bank.pay:witness:paid"));
+            Assert.All(sites, group => Assert.Equal(["sat", "unsat"], group.Select(q => q.GetProperty("expected").GetString())));
+
+            var approval = Gate(body, $"{Amount}\n{Once}\neffect Consent: always on Bank.pay(id, amount) from Gate: approved_by(Manager, id, amount)");
+            var unsupported = Path.Combine(temp.FullName, "approval");
+            Assert.False(SmtProofArtifacts.Export(approval, unsupported, 30_000).Passed);
+            Assert.False(Directory.Exists(unsupported));
+            Assert.False(SmtProofArtifacts.Check(approval, dir, 30_000).Passed);
+        }
+        finally { temp.Delete(recursive: true); }
     }
 
     [ExternalZ3Fact]
