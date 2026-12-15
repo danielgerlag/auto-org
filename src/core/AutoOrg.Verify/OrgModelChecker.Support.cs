@@ -721,14 +721,18 @@ public static partial class OrgModelChecker
         if (!state.ActorStates.TryGetValue(a.TargetCollection, out var instances)) return null;
         foreach (var (key, fields) in instances)
         {
-            var instanceView = new Dictionary<string, object?>(fields.Fields, StringComparer.Ordinal);
-            if (!instanceView.ContainsKey("escalated"))
-                instanceView["escalated"] = state.IsEscalated(key);
-            var env = new Dictionary<string, object?>(StringComparer.Ordinal) { [a.QuantifierVar] = instanceView };
+            var env = InstanceEnvironment(state, a.QuantifierVar, key, fields);
             if (!Holds(a.Predicate, env))
                 return (key, env);
         }
         return null;
+    }
+
+    private static Dictionary<string, object?> InstanceEnvironment(WorldState state, string variable, string key, Instance fields)
+    {
+        var view = new Dictionary<string, object?>(fields.Fields, StringComparer.Ordinal);
+        if (!view.ContainsKey("escalated")) view["escalated"] = state.IsEscalated(key);
+        return new(StringComparer.Ordinal) { [variable] = view };
     }
 
     /// <summary>
@@ -862,6 +866,7 @@ public static partial class OrgModelChecker
         private readonly HashSet<int> _antecedentHeld = [];
         private readonly List<TemporalVacuity> _vacuousTemporals = [];
         private readonly Dictionary<string, (int Matches, int Triggers)> _effectCounts = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, HashSet<string>> _triggers = new(StringComparer.Ordinal);
         private readonly List<string> _limits = [];
         private readonly Dictionary<string, SortedSet<string>> _actorKeys = new(StringComparer.Ordinal);
 
@@ -871,6 +876,8 @@ public static partial class OrgModelChecker
         {
             _spec = spec;
             _verify = verify;
+            foreach (var r in verify.Responses ?? []) _triggers.Add(r.Name, []);
+            foreach (var p in verify.Precedences ?? []) _triggers.Add(p.Name, []);
             foreach (var inv in verify.Invariants)
                 foreach (var ante in Antecedents(inv.Predicate))
                     _antecedents.Add((inv, ante));
@@ -884,6 +891,7 @@ public static partial class OrgModelChecker
         };
 
         public void HandlerInvoked(ActorHandler h) => _invoked.Add(h);
+        public void Triggered(string property, string key) => _triggers[property].Add(key);
 
         public void ObserveEffect(EffectAssertion effect, bool triggered)
         {
@@ -988,12 +996,7 @@ public static partial class OrgModelChecker
             }
             if (!state.ActorStates.TryGetValue(a.TargetCollection, out var instances)) yield break;
             foreach (var (key, fields) in instances)
-            {
-                var view = new Dictionary<string, object?>(fields.Fields, StringComparer.Ordinal);
-                if (!view.ContainsKey("escalated"))
-                    view["escalated"] = state.IsEscalated(key);
-                yield return new Dictionary<string, object?>(StringComparer.Ordinal) { [a.QuantifierVar] = view };
-            }
+                yield return InstanceEnvironment(state, a.QuantifierVar, key, fields);
         }
 
         public VerificationCoverage Build()
@@ -1057,6 +1060,8 @@ public static partial class OrgModelChecker
             }
             findings.AddRange(vacuous.Select(v => $"Vacuity: invariant {v}"));
             findings.AddRange(_vacuousTemporals.Select(t => $"Vacuity: temporal {t.Description}"));
+            foreach (var (property, keys) in _triggers)
+                if (keys.Count == 0) findings.Add($"Vacuity: temporal {property} (vacuous: trigger never occurred)");
 
             var effectTriggers = new Dictionary<string, int>(StringComparer.Ordinal);
             foreach (var effect in _verify.EffectList)
@@ -1084,7 +1089,8 @@ public static partial class OrgModelChecker
             {
                 VacuousTemporals = _vacuousTemporals,
                 EffectTriggers = effectTriggers.Count == 0 ? null : effectTriggers,
-                UnprotectedOperations = unprotected
+                UnprotectedOperations = unprotected,
+                TriggerCounts = _triggers.ToDictionary(kv => kv.Key, kv => kv.Value.Count, StringComparer.Ordinal)
             };
         }
 

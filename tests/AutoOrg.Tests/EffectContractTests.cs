@@ -11,6 +11,65 @@ public sealed class EffectContractTests
 {
     private static string Desk => File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..",
         "examples", "SimpleSupportDesk", "desk.aorg"));
+    private static string Mixed => File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..",
+        "tests", "fixtures", "bundles", "mixed-effects-progress.aorg"));
+
+    [Fact]
+    public void MixedEvidenceSeparatesCommittedRecordsFromDistinctKeysAndTuples()
+    {
+        var source = Mixed;
+        var spec = AorgParser.Parse(source);
+        var verify = spec.Verifications.Single();
+        var report = OrgModelChecker.Verify(spec, verify, failOnVacuity: true);
+        Assert.True(report.Passed, report.ViolatedProperty);
+        Assert.Equal(2, report.Coverage!.EffectTriggers!["Matches"]);
+        Assert.Equal(1, report.Coverage.TriggerCounts["Resolves"]);
+        Assert.Equal(2, report.Coverage.TriggerCounts["Order"]);
+        Assert.False(report.Coverage.TriggerCounts.ContainsKey("Matches"));
+        Assert.False(report.Coverage.EffectTriggers.ContainsKey("Resolves"));
+        var cert = Assert.IsType<ProofCertificate>(ProofCertifier.Certify(spec).Certificate);
+        Assert.Equal(4, cert.Coverage.PropertiesProved);
+        Assert.Equal(4, ProofAttestation.FromCertificate(cert).PropertiesProved.Count);
+        using var key = System.Security.Cryptography.ECDsa.Create(System.Security.Cryptography.ECCurve.NamedCurves.nistP256);
+        var trust = new ProofTrustOptions { TrustedKeys = [ProofVerificationKey.FromPem(key.ExportSubjectPublicKeyInfoPem())] };
+        OrgBundle Admit(ProofCertificate evidence) => OrgBundle.FromManifestJson(
+            ProofCertifier.Seal(spec, source, evidence, key).ToManifestJson(), ProofPolicy.StrictFormal, trust);
+        var accepted = Admit(cert);
+        Assert.Equal(verify.EffectList.Count, accepted.Spec.Verifications.Single().EffectList.Count);
+        var missingEffects = cert with { Bounds = [cert.Bounds.Single() with { EffectTriggers = null }] };
+        var missingProgress = cert with
+        {
+            Properties = cert.Properties.Select(p => p.Kind == "response" ? p with { TriggerCount = null } : p).ToList()
+        };
+        Assert.Contains("missing bounded effect proof", Assert.Throws<OrgBundleIntegrityException>(() => Admit(missingEffects)).Message);
+        Assert.Contains("missing trigger count", Assert.Throws<OrgBundleIntegrityException>(() => Admit(missingProgress)).Message);
+    }
+
+    [Theory]
+    [InlineData("call Bank.pay(id, m.amount)", "call Bank.pay(id, 0)", "Matches", "EffectViolation")]
+    [InlineData("paid = true", "paid = false", "Resolves", "TemporalDeadline")]
+    [InlineData("emit Paid(id, m.amount)", "emit Paid(id, 0)", "Order", "TemporalPrecedence")]
+    public void MixedCounterexampleOnlyRefutesTheFailingClaim(string before, string after, string name, string kind)
+    {
+        var spec = AorgParser.Parse(Mixed.Replace(before, after));
+        var verify = spec.Verifications.Single();
+        var report = OrgModelChecker.Verify(spec, verify);
+        Assert.Equal((name, kind), (report.ViolatedProperty, report.FailureKind));
+        Assert.Equal(name, OrgModelChecker.ExplainViolation(spec, verify, report)!.Property);
+        Assert.All(ProofCertifier.BoundedResults(verify, report),
+            p => Assert.Equal(p.Name == name ? "violated" : "skipped", p.Result));
+        Assert.Null(ProofCertifier.Certify(spec).Certificate);
+    }
+
+    [Theory]
+    [InlineData("temporal Resolves:", "temporal Matches:")]
+    [InlineData("temporal Order:", "temporal Once:")]
+    public void EffectsAndMonitorsShareANameScope(string before, string after)
+    {
+        var spec = AorgParser.Parse(Mixed.Replace(before, after));
+        Assert.Contains(ProofReferenceBinder.Analyze(spec), e => e.Diagnostic.Code == "AORG031" && e.Diagnostic.Message.Contains("duplicate"));
+        Assert.Null(ProofCertifier.Certify(spec).Certificate);
+    }
 
     private const string Source = """
         org Payments {
@@ -84,6 +143,21 @@ public sealed class EffectContractTests
         foreach (var backend in new[] { "tlc", "apalache", "z3" })
             Assert.False(ProofCertifier.Certify(spec, backend).Passed);
         Assert.Throws<TlaEmitException>(() => TlaEmitter.EmitTlcConfig(spec, spec.Verifications.Single()));
+        Assert.Empty(TlaEmitter.EmitPreview(spec));
+    }
+
+    [Fact]
+    public void DomainImportCannotDiscardEffectContracts()
+    {
+        var dir = Directory.CreateTempSubdirectory();
+        try
+        {
+            File.WriteAllText(Path.Combine(dir.FullName, "payments.aorg"), Source);
+            var parent = Path.Combine(dir.FullName, "parent.aorg");
+            File.WriteAllText(parent, """org Parent { domain Payments from "./payments.aorg" {} }""");
+            Assert.Contains("cannot import effect contracts", Assert.Throws<FormatException>(() => AorgParser.ParseFile(parent)).Message);
+        }
+        finally { dir.Delete(recursive: true); }
     }
 
     [Fact]

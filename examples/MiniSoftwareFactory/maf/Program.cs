@@ -53,13 +53,6 @@ if (!verifyReport.Passed && verifyReport.CounterexampleTrace is not null)
         Console.WriteLine($"        Step {i + 1}: [{verifyReport.CounterexampleTrace[i].Principal}] {verifyReport.CounterexampleTrace[i].Action} => {verifyReport.CounterexampleTrace[i].StateSummary}");
 }
 
-var tlaSource = TlaEmitter.EmitTlaModule(spec, spec.Verifications[0]);
-var artifactDir = Path.Combine(Path.GetTempPath(), "auto-org-poc");
-Directory.CreateDirectory(artifactDir);
-var tlaPath = Path.Combine(artifactDir, "MiniSoftwareFactory.tla");
-await File.WriteAllTextAsync(tlaPath, tlaSource);
-Console.WriteLine($"  1D. Emitted TLA+ Module -> {tlaPath} ({new FileInfo(tlaPath).Length} bytes)");
-
 if (!verifyReport.Passed || staticDiags.Any(d => d.Severity == "ERROR"))
 {
     Console.Error.WriteLine($"Aborting: Hardened spec failed verification! {verifyReport.ViolatedProperty}");
@@ -73,15 +66,18 @@ var attestation = new ProofAttestation(
     ExploredStates: verifyReport.ExploredStates,
     TransitionsExplored: verifyReport.TransitionsExplored,
     PropertiesProved: spec.Verifications[0].Invariants.Select(i => i.Name)
-        .Concat(spec.Verifications[0].Temporals.Select(t => t.Name)).ToList(),
+        .Concat(spec.Verifications[0].Temporals.Select(t => t.Name))
+        .Concat(verifyReport.Coverage!.TriggerCounts.Keys).ToList(),
     VerifierVersion: "AutoOrg.Verify/0.2.0");
 
 var builtBundle = OrgBundle.Build(spec, hardenedSource, attestation);
+var artifactDir = Path.Combine(Path.GetTempPath(), "auto-org-poc");
+Directory.CreateDirectory(artifactDir);
 var bundlePath = Path.Combine(artifactDir, "factory.orgir.json");
 await File.WriteAllTextAsync(bundlePath, builtBundle.ToManifestJson());
 // Reload & cryptographically verify bundle before booting runtime!
 var verifiedBundle = OrgBundle.FromManifestJson(await File.ReadAllTextAsync(bundlePath), ProofPolicy.DevBfs);
-Console.WriteLine($"  1E. Verified Plane 1 OrgBundle -> {bundlePath}");
+Console.WriteLine($"  1D. Verified Plane 1 OrgBundle -> {bundlePath}");
 Console.WriteLine($"      contract_sha256={verifiedBundle.ContractSha256[..16]}... | law_sha256={verifiedBundle.LawSha256[..16]}... | tier={verifiedBundle.Attestation?.Tier}");
 
 // ============================================================================

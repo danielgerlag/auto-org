@@ -11,7 +11,7 @@ This page documents the formal verification, closed-loop optimization, cost gove
 
 ## Verification (`verify`)
 
-Declares a bounded model-checking scenario explored exhaustively by `OrgModelChecker`. Scenarios without effect contracts can also be translated to TLA+ for TLC. See [Formal verification](/verification) for how it is checked.
+Declares a bounded model-checking scenario explored exhaustively by `OrgModelChecker`. `TlaEmitter` can also compile scenarios without effect contracts, recurring response or precedence to TLA+ for TLC. See [Formal verification](/verification) for how it is checked.
 
 ```aorg
 verify EnterpriseSafety {
@@ -38,6 +38,33 @@ verify EnterpriseSafety {
 - **`temporal <Name>: eventually forall <var> in <Actor>: <expr>`**: On every fair execution, there must be some state where the expression holds for all instances at once. The initial state counts. `eventually <expr>` checks a global goal without an actor quantifier.
 - **`effect <Name>: always on <Tool>.<op>(<parameters>) from <Actor>: <predicate>`**: Every matching irreversible outbox record must satisfy the predicate. Use the operation's exact parameter names in order, `state.<field>` for the final draft and `approved_by(<Role>, <parameters>)` for a grant covering the complete instruction.
 - **`effect <Name>: at_most_once on <Tool>.<op>(<parameters>) from <Actor> by <parameter>`**: The named argument must equal the writer's instance key. Reject a second commitment for the same operation and key. See [committed effect contracts](/verification#committed-effect-contracts) for restrictions, evidence and restart behavior.
+- **`temporal <Name>: forall <var> in <Actor>: whenever <P> eventually <Q> [within <N> steps]`**: Every state satisfying `P` requires `Q` for that instance, now or later. No simultaneous win across keys is required.
+- **`temporal <Name>: <Message> must_be_preceded_by <Earlier> matching <field>, ...`**: Every emission of `Message` requires one strictly earlier emission of `Earlier` with the same values for all listed fields.
+
+#### Recurring progress and ordering
+
+```aorg
+verify OrderProgress {
+  temporal EveryOrderSettles:
+    forall o in OrderActor:
+      whenever o.initialized eventually o.settled || o.escalated
+
+  temporal BoundedDispatch:
+    forall o in OrderActor:
+      whenever o.paid eventually o.dispatched within 20 steps
+
+  temporal ApprovalBeforePayment:
+    PaymentIssued must_be_preceded_by ApprovalGranted matching order_id, amount
+}
+```
+
+`whenever` checks the initial state and every subsequent state, not only a change from false to true. A trigger stays pending even if `P` becomes false. Another trigger cannot extend its deadline. A single `Q` satisfies all outstanding triggers for that key; if `Q` later becomes false while `P` is true, the obligation opens again. `within N steps` counts **all** model transitions, including other keys and world inputs, not wall-clock time or actor turns alone. The deadline is inclusive; `0` requires `Q` immediately. Stopping with an outstanding trigger fails even with time left.
+
+Use Boolean predicates over the quantified actor's scalar state fields, including the usual `escalated` view. Supported operations are `!`, `&&`, `||`, `implies`, compatible equality/inequality, and numeric comparisons. Use declared enum values or literals; functions, arithmetic, collections and nested fields are unsupported. Invalid references are errors (`AORG031`), even in unreachable conditions.
+
+Precedence observes `world_emit`, agent emits, role approval grants, and committed actor outbox messages (including `External`), **not** receipt, physical delivery or tool execution. A blocked turn emits nothing. All emissions in one transition are simultaneous, regardless of source order. An earlier emission can justify multiple later ones. `matching` requires at least one shared field, including every common `Id` field. Names and types must agree; matching is exact on scalar values (`Id`, `Str`, `Hash`, `Bool`, `Int`, `Float`, enums). Supply any other correlation fields explicitly. Values from separate earlier messages cannot be combined.
+
+`[TRIGGER]` counts distinct actor keys or emitted tuples that exercised each claim over the complete exploration, including immediate responses. Zero means **vacuous**, not proved; `--fail-on-vacuity` rejects it. A positive count does not say every key triggered. These forms require whole-model BFS; TLC, Apalache and domain decomposition reject them. Induction does not prove them.
 
 `aorg verify`, `aorg prove` and `aorg build` resolve proof references before checking any states, even in short-circuited expressions. An unknown `forall` target is an error (`AORG030`), not an empty collection. This check does not depend on `--fail-on-vacuity`.
 
@@ -86,7 +113,7 @@ Values you list for a message field are **added** to the derived domain; they ca
 | `MaxRepeatTicks` | `2` | Repeating timer/reminder firings. |
 | `MaxStates` | `200000` | State budget; exhausting it fails with `StateLimitExceeded`. |
 | `AutoDomains` | `true` | `{false}` uses only listed bounds for bounded fields. The result then only holds for those values; `aorg verify` says so and the proof certificate records `autoDomains: false`. |
-| `FailOnVacuity` | `false` | `{true}` fails verification when an invariant or temporal property is vacuous (same as `--fail-on-vacuity`). |
+| `FailOnVacuity` | `false` | `{true}` fails verification when an invariant, temporal or effect property is vacuous (same as `--fail-on-vacuity`). |
 
 Count bounds (`MaxWorldInputsPerKey`, `MaxAgentEmitsPerActivation`, `MaxAgentSteps`, ...) are scope limits. When one actually cuts off exploration, `aorg verify` prints a `Bound:` warning so it's never silent.
 

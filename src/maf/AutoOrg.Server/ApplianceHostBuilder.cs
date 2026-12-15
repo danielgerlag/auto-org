@@ -240,7 +240,8 @@ public static class ApplianceHostBuilder
             lastReport = rep;
             totalStates += rep.ExploredStates;
             totalTransitions += rep.TransitionsExplored;
-            verifiedProps.AddRange(v.Invariants.Select(i => i.Name));
+            verifiedProps.AddRange(ProofCertifier.BoundedResults(v, rep)
+                .Where(p => p.Result == ProofPropertyResults.Proved).Select(p => p.Name));
         }
 
         var attestation = new ProofAttestation(
@@ -842,9 +843,7 @@ public static class ApplianceHostBuilder
 
         if (options.EnableUi)
         {
-            var emittedTla = bundle.Spec.Verifications.Count > 0
-                ? TlaEmitter.EmitTlaModule(bundle.Spec, bundle.Spec.Verifications[0])
-                : "";
+            var emittedTla = TlaEmitter.EmitPreview(bundle.Spec);
             var vizOpts = new VisualizerOptions(
                 Spec: bundle.Spec,
                 RawAorgSource: rawSource,

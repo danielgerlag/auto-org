@@ -20,6 +20,7 @@ import os
 import re
 import secrets
 import warnings
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
@@ -514,11 +515,56 @@ def _as_int(v: Any) -> int:
 
 
 SCOPE_UNBOUNDED = "unbounded"
+_MONITOR_KINDS = ("response", "precedence")
+_BOUNDED_KINDS = ("invariant", "temporal", "effect", *_MONITOR_KINDS)
+
+
+def _bounded_claims(props: list[Any]) -> list[dict[str, Any]]:
+    return [p for p in props if isinstance(p, dict) and p.get("scope") != SCOPE_UNBOUNDED
+            and p.get("kind") in _BOUNDED_KINDS]
 
 
 def _is_validated_unbounded_proof(p: dict[str, Any]) -> bool:
     """An unbounded proof that counts toward `strict_formal`: proved, and inside the fuzz-validated fragment."""
     return p.get("scope") == SCOPE_UNBOUNDED and p.get("fuzzValidated") is True and p.get("result") == "proved"
+
+
+def _monitor_blockers(cert: dict[str, Any], monitors: list[dict[str, Any]]) -> list[str]:
+    b: list[str] = []
+    for p in monitors:
+        name = f"{p.get('verify')}.{p.get('name')}"
+        if p.get("scope") not in (None, "bounded") or p.get("engine") != "bfs":
+            b.append(f"{name}: {p['kind']} requires bounded BFS evidence")
+        count = p.get("triggerCount")
+        if count is None:
+            b.append(f"{name}: missing trigger count for {p['kind']}; rebuild the certificate")
+        elif type(count) is not int or count > 2**31 - 1:
+            b.append(f"{name}: invalid trigger count for {p['kind']}")
+        elif count <= 0:
+            b.append(f"{name}: vacuous {p['kind']}; trigger count must be positive")
+    engines = cert["engines"] if isinstance(cert["engines"], list) else []
+    if monitors and not any(isinstance(e, dict) and e.get("name") == "bfs" and e.get("completed") is True
+                            and e.get("passed") is True and e.get("exhaustive") is True for e in engines):
+        b.append("response and precedence claims require an exhaustive BFS run")
+
+    declared: list[tuple[str, str, str]] = []
+    for bound in cert["bounds"] if isinstance(cert["bounds"], list) else []:
+        if not isinstance(bound, dict):
+            continue
+        for kind in _MONITOR_KINDS:
+            names = bound.get(kind + "s")
+            if names is None:
+                continue
+            if (not isinstance(names, list) or not isinstance(bound.get("verify"), str)
+                    or not all(isinstance(n, str) for n in names)):
+                return b + ["malformed response or precedence bounds"]
+            declared.extend((bound["verify"], kind, n) for n in names)
+    results = [(p["verify"], p["kind"], p["name"]) for p in monitors
+               if isinstance(p.get("verify"), str) and isinstance(p.get("name"), str)]
+    if (len(declared) != len(monitors) or len({(v, n) for v, _, n in declared}) != len(declared)
+            or set(declared) != set(results)):
+        b.append("bounded response and precedence results do not match the claims in the certificate bounds")
+    return b
 
 
 def strict_formal_blockers(cert: dict[str, Any]) -> list[str]:
@@ -551,11 +597,14 @@ def strict_formal_blockers(cert: dict[str, Any]) -> list[str]:
     if decisions_skipped > 0:
         b.append(f"{decisions_skipped} decision table(s) were skipped by a solver")
     props = cert["properties"] if isinstance(cert["properties"], list) else []
+    monitors = [p for p in props if isinstance(p, dict) and p.get("kind") in _MONITOR_KINDS]
+    b.extend(_monitor_blockers(cert, monitors))
     # Induction can discharge an invariant, never a same-named progress obligation.
     unbounded_proofs = {
         f"{p.get('verify')}.{p.get('name')}" for p in props
         if isinstance(p, dict) and p.get("kind") == "inductive_invariant" and _is_validated_unbounded_proof(p)
     }
+    unbounded_proofs.difference_update(f"{p.get('verify')}.{p.get('name')}" for p in monitors)
     for p in props:
         if not isinstance(p, dict) or p.get("scope") == SCOPE_UNBOUNDED or p.get("kind") != "temporal":
             continue
@@ -586,8 +635,10 @@ def strict_formal_blockers(cert: dict[str, Any]) -> list[str]:
     if not_proved:
         b.append("properties not proved: " + ", ".join(
             f"{p.get('verify')}.{p.get('name')}={p.get('result')}" if isinstance(p, dict) else "?" for p in not_proved))
-    if sum(1 for p in props if isinstance(p, dict) and p.get("scope") != SCOPE_UNBOUNDED
-           and p.get("kind") in ("invariant", "temporal", "effect")) < props_checked:
+    bounded = _bounded_claims(props)
+    if len(bounded) < props_checked or ((monitors or any(p["kind"] == "effect" for p in bounded)) and (
+            len(bounded) != props_checked or type(cov["propertiesProved"]) is not int
+            or sum(p.get("result") == "proved" for p in bounded) != cov["propertiesProved"])):
         b.append("property results do not account for every checked property")
     for e in cert["engines"] if isinstance(cert["engines"], list) else []:
         if not isinstance(e, dict):
@@ -604,6 +655,48 @@ def strict_formal_blockers(cert: dict[str, Any]) -> list[str]:
         elif skipped > 0:
             b.append(f"engine '{name}' skipped {skipped} decision table(s)")
     return list(dict.fromkeys(b))
+
+
+def _claim_binding_errors(cert: dict[str, Any], ir: dict[str, Any]) -> list[str]:
+    blocks = ir.get("verifications")
+    props = cert.get("properties")
+    results = _bounded_claims(props) if isinstance(props, list) else []
+    has_monitors = any(p["kind"] in (*_MONITOR_KINDS, "effect") for p in results)
+    if not isinstance(blocks, list):
+        return ["missing verify claims in the IR"] if has_monitors else []
+    monitored = [v for v in blocks if isinstance(v, dict) and (v.get("responses") or v.get("precedences") or v.get("effects"))]
+    if not monitored and not has_monitors:
+        return []
+
+    # Compare to the IR even when the signed bounds and coverage totals agree with the signed results.
+    claims: list[tuple[str, str, str]] = []
+    for v in blocks:
+        if not isinstance(v, dict) or not isinstance(v.get("name"), str):
+            return ["malformed verify block in the IR"]
+        names: set[str] = set()
+        for kind in _BOUNDED_KINDS:
+            entries = v.get(kind + "s")
+            if entries is None:
+                continue
+            if not isinstance(entries, list):
+                return [f"malformed {kind} claims in the IR"]
+            for entry in entries:
+                if not isinstance(entry, dict) or not isinstance(entry.get("name"), str):
+                    return [f"malformed {kind} claim in the IR"]
+                if kind in (*_MONITOR_KINDS, "effect") and (not entry["name"].strip() or entry["name"] in names):
+                    return [f"empty or duplicate {kind} claim in the IR: {v['name']}.{entry['name']}"]
+                names.add(entry["name"])
+                claims.append((v["name"], kind, entry["name"]))
+    block_counts = Counter(v["name"] for v in blocks)
+    if any(block_counts[v["name"]] != 1 for v in monitored):
+        return ["duplicate verify block name for response, precedence or effect in the IR"]
+    coverage = cert.get("coverage")
+    actual = [(p["verify"], p["kind"], p["name"]) for p in results
+              if isinstance(p.get("verify"), str) and isinstance(p.get("name"), str)]
+    if (not isinstance(coverage, dict) or coverage.get("verifyBlocks") != len(blocks)
+            or len(actual) != len(results) or Counter(claims) != Counter(actual)):
+        return ["bounded property results do not match the verify claims in the IR"]
+    return []
 
 
 def certificate_binding_errors(
@@ -678,4 +771,5 @@ def certificate_binding_errors(
             ):
                 errors.append(f"missing bounded effect proof for {block['name']}.{rule['name']}")
     errors.extend(strict_formal_blockers(cert))
+    errors.extend(_claim_binding_errors(cert, ir))
     return errors

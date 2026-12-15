@@ -42,6 +42,8 @@ public static class ProofReferenceBinder
                 errors.AddRange(AnalyzeAssertion(spec, temporal, $"verify '{verify.Name}' temporal"));
             foreach (var effect in verify.EffectList)
                 errors.AddRange(AnalyzeEffect(spec, verify, effect));
+            foreach (var diagnostic in TemporalBindings.Validate(spec, verify))
+                errors.Add(new(verify.Name, diagnostic));
         }
 
         static IEnumerable<ProofReferenceError> AnalyzeEffect(OrgSpec spec, VerifyDecl verify, EffectAssertion effect)

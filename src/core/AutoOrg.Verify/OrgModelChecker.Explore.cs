@@ -24,6 +24,7 @@ public static partial class OrgModelChecker
         public List<List<Edge>> Edges { get; } = [];
         public List<ulong[]> Enabled { get; } = [];
         public List<ulong> Holds { get; } = [];
+        public Dictionary<Slot, List<int>> Pending { get; } = [];
 
         public int Count => Parent.Count;
 
@@ -67,7 +68,8 @@ public static partial class OrgModelChecker
         if (verify.Temporals.Count > 64)
             throw new NotSupportedException("At most 64 `temporal` properties per verify block are supported.");
         int classWords = (ctx.Fairness.Names.Count + 63) / 64 + 1;
-        var graph = new StateGraph(verify.Temporals.Count > 0);
+        var graph = new StateGraph(verify.Temporals.Count > 0 || verify.Responses?.Any(r => r.WithinSteps is null) == true);
+        var initialFailure = verify.HasMonitors ? AdvanceMonitors(ctx, initial, null) : null;
         var sb = new StringBuilder(1024);
         graph.Add(Fingerprint(ctx, reductions, initial, sb), -1, -1, classWords);
         var queue = new Queue<(WorldState State, int Id)>();
@@ -100,15 +102,31 @@ public static partial class OrgModelChecker
             };
         }
 
+        VerificationReport MonitorReport(MonitorFailure failure, IReadOnlyList<VerificationStep> trace, int? loopStart = null, IReadOnlyDictionary<string, double>? tunables = null)
+        {
+            var why = ExplainMonitor(verify, failure, trace);
+            return Report(false, why.Property, failure.Kind, trace, loopStart,
+                [$"{why.Property}: {why.Instance}: {failure.Reason}."], tunables) with { MonitorViolation = why };
+        }
+
         // Invariants are checked when a state is first reached (like TLC), so a violation at depth d is reported before any
         // failing transition out of a depth-d state: the counterexample stays a shortest one.
         ctx.Cov?.ObserveState(initial);
         if (FirstViolatedIndex(initial, verify.Invariants) is { } violatedInitially)
             return Report(false, verify.Invariants[violatedInitially].Name, "SafetyInvariant", [], propertyIndex: violatedInitially);
+        if (initialFailure is not null) return MonitorReport(initialFailure, []);
 
+        int layerEnd = 0;
+        (int From, Successor Step)? failedEdge = null;
         while (queue.Count > 0 && graph.Count < maxStates)
         {
             var (curr, ci) = queue.Dequeue();
+            if (ci > layerEnd)
+            {
+                if (failedEdge is not null) break;
+                layerEnd = graph.Count - 1;
+            }
+            if (failedEdge is not null && curr.PendingResponses.Count == 0) continue;
             if (curr.CorrelationCostUsd > maxCost) maxCost = curr.CorrelationCostUsd;
             if (curr.CorrelationTokens > maxTokens) maxTokens = curr.CorrelationTokens;
             if (curr.AgentStepCount > maxSteps) maxSteps = curr.AgentStepCount;
@@ -120,13 +138,33 @@ public static partial class OrgModelChecker
                 for (int t = 0; t < verify.Temporals.Count; t++)
                     if (FindAssertionViolation(curr, verify.Temporals[t]) is null) holds |= 1UL << t;
                 graph.Holds[ci] = holds;
+                foreach (var (slot, deadline) in curr.PendingResponses)
+                {
+                    if (deadline is not null) continue;
+                    if (!graph.Pending.TryGetValue(slot, out var nodes)) graph.Pending.Add(slot, nodes = []);
+                    nodes.Add(ci);
+                }
             }
 
             var successors = Expand(ctx, curr);
+            // A stop here is shorter than a missed deadline on an edge out of this BFS layer.
+            if (curr.PendingResponses.Count > 0 && successors.All(s => s.FairClass < 0 && s.Failure is null))
+            {
+                var (trace, tunables) = ReplayPath(ctx, reductions, graph, initial, graph.PathTo(ci));
+                var reason = successors.Count == 0 ? "terminal state" : "only optional timer loss remains";
+                return MonitorReport(new(curr.PendingResponses.Keys.First(), "TemporalLiveness",
+                    $"response still pending ({reason})"), trace, tunables: tunables);
+            }
+            if (failedEdge is not null) continue;
             foreach (var s in successors)
             {
-                if (s.Failure is null) continue;
+                if (s.Failure is null && s.MonitorFailure is null) continue;
                 transitions++;
+                if (s.MonitorFailure is not null)
+                {
+                    failedEdge = (ci, s);
+                    break;
+                }
                 if (s.FailureKind == "StateLimitExceeded")
                     return Report(false, s.Failure, s.FailureKind, null);
                 ctx.Cov?.ObserveState(s.Next);
@@ -137,6 +175,7 @@ public static partial class OrgModelChecker
                     : null;
                 return Report(false, s.Failure, s.FailureKind, trace, tunables: tunables, propertyIndex: effectIndex);
             }
+            if (failedEdge is not null) continue;
 
             var chosen = reductions.Por is { } por ? por.Select(ctx, reductions, curr, successors, graph, sb) : null;
             foreach (var s in successors)
@@ -163,6 +202,12 @@ public static partial class OrgModelChecker
             }
         }
 
+        if (failedEdge is { } edge)
+        {
+            var (trace, tunables) = ReplayPath(ctx, reductions, graph, initial, graph.PathTo(edge.From), edge.Step);
+            return MonitorReport(edge.Step.MonitorFailure!, trace, tunables: tunables);
+        }
+
         // Fail closed if the state-space budget ran out before the queue drained.
         if (queue.Count > 0)
             return Report(false, $"StateLimitExceeded (maxStates={maxStates}, remaining={queue.Count})", "StateLimitExceeded", null);
@@ -175,6 +220,11 @@ public static partial class OrgModelChecker
                 var witness = FindLivenessWitness(ctx, reductions, graph, initial, t);
                 if (witness is not null)
                     return Report(false, verify.Temporals[t].Name, "TemporalLiveness", witness.Trace, witness.LoopStart, witness.Notes, witness.Tunables, propertyIndex: t);
+            }
+            if (FindPendingWitness(graph) is { } pending)
+            {
+                var (trace, tunables) = ReplayPath(ctx, reductions, graph, initial, pending.Path);
+                return MonitorReport(pending.Failure, trace, pending.LoopStart, tunables);
             }
         }
 
@@ -206,7 +256,7 @@ public static partial class OrgModelChecker
 
     /// <summary>
     /// `eventually P` fails iff some path keeps P false forever under weak fairness: either it reaches a state where no
-    /// fairly scheduled step is enabled (it may stop there; world inputs and lost timers are never forced), or it enters a
+    /// fairly scheduled step is enabled (it may stop there; lost timers are never forced), or it enters a
     /// cycle of P-false states in which every fairness class enabled throughout the cycle is also taken on it.
     /// </summary>
     private static LivenessWitness? FindLivenessWitness(CheckerContext ctx, ReductionPlan plan, StateGraph g, WorldState initial, int t)
@@ -455,7 +505,7 @@ public static partial class OrgModelChecker
             foreach (var (_, to, cls) in path)
             {
                 var target = g.Fp[to];
-                var match = Expand(ctx, cur).FirstOrDefault(s => s.Failure is null && s.FairClass == cls && Fingerprint(ctx, plan, s.Next, sb) == target)
+                var match = Expand(ctx, cur).FirstOrDefault(s => s.Failure is null && s.MonitorFailure is null && s.FairClass == cls && Fingerprint(ctx, plan, s.Next, sb) == target)
                     ?? throw new InvalidOperationException("Counterexample reconstruction diverged from the explored state graph.");
                 CollectStepTunables(match);
                 steps.Add(AttachTraceContext(MakeStep(match), cur, match.Next, match.Guards, ctx.Spec, ctx.Verify));
@@ -465,9 +515,9 @@ public static partial class OrgModelChecker
             {
                 // The failing transition itself, taken from the replayed state (a symmetric image of where it was found).
                 var target = Fingerprint(ctx, plan, failing.Next, sb);
-                var match = Expand(ctx, cur).FirstOrDefault(s => s.FailureKind == failing.FailureKind
+                var match = Expand(ctx, cur).FirstOrDefault(s => s.FailureKind == failing.FailureKind && s.MonitorFailure == failing.MonitorFailure
                     && (failing.FailureKind != "EffectViolation" || (s.Failure == failing.Failure && s.Action == failing.Action))
-                    && Fingerprint(ctx, plan, s.Next, sb) == target)
+                    && (failing.MonitorFailure is null || s.FairClass == failing.FairClass) && Fingerprint(ctx, plan, s.Next, sb) == target)
                     ?? throw new InvalidOperationException("Counterexample reconstruction diverged from the explored state graph.");
                 CollectStepTunables(match);
                 steps.Add(AttachTraceContext(MakeStep(match), cur, match.Next, match.Guards, ctx.Spec, ctx.Verify));
