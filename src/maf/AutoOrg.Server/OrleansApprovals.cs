@@ -20,11 +20,23 @@ internal sealed class OrleansDeferredApprovalStore(IGrainFactory grains) : IDefe
     public async Task<IReadOnlyList<DeferredApprovalRecord>> ListAsync(string scope, CancellationToken ct)
         => (await Inbox(scope).ListAsync().ConfigureAwait(false)).Select(g => FromDto(scope, g)).ToList();
 
+    public async Task<IReadOnlyList<DeferredApprovalRecord>> ListExpiredAsync(string scope, DateTimeOffset now, CancellationToken ct)
+        => (await Inbox(scope).ListExpiredAsync(now).ConfigureAwait(false)).Select(g => FromDto(scope, g)).ToList();
+
     public async Task<DeferredApprovalRecord?> FindAsync(string scope, string requestId, CancellationToken ct)
         => await Inbox(scope).FindAsync(requestId).ConfigureAwait(false) is { } g ? FromDto(scope, g) : null;
 
     public async Task<DeferredApprovalRecord?> TryClaimAsync(string scope, string requestId, bool approved, CancellationToken ct)
         => await Inbox(scope).TryClaimAsync(requestId, approved).ConfigureAwait(false) is { } g ? FromDto(scope, g) : null;
+
+    public async Task<DeferredApprovalRecord?> TryResolveExpiredAsync(
+        string scope, string requestId, DateTimeOffset now, DeferredApprovalRecord? replacement, CancellationToken ct)
+        => await Inbox(scope).TryResolveExpiredAsync(requestId, now, replacement is null ? null : ToDto(replacement)).ConfigureAwait(false) is { } g
+            ? FromDto(scope, g)
+            : null;
+
+    public Task BackfillExpiresAtAsync(string scope, IReadOnlyDictionary<string, TimeSpan> roleSlas, CancellationToken ct)
+        => Inbox(scope).BackfillExpiresAtAsync(new Dictionary<string, TimeSpan>(roleSlas, StringComparer.Ordinal));
 
     public Task ReleaseClaimAsync(string scope, string requestId, CancellationToken ct)
         => Inbox(scope).ReleaseClaimAsync(requestId);
@@ -44,7 +56,8 @@ internal sealed class OrleansDeferredApprovalStore(IGrainFactory grains) : IDefe
         ActorStateJson = r.ActorStateSnapshot.ToDictionary(kv => kv.Key, kv => JsonSerializer.Serialize(kv.Value), StringComparer.Ordinal),
         RequestedAt = r.RequestedAt,
         Resolving = r.Resolving,
-        ClaimedDecision = r.ClaimedDecision
+        ClaimedDecision = r.ClaimedDecision,
+        ExpiresAt = r.ExpiresAt
     };
 
     private static DeferredApprovalRecord FromDto(string scope, PendingApprovalGateDto g) => new(
@@ -59,7 +72,8 @@ internal sealed class OrleansDeferredApprovalStore(IGrainFactory grains) : IDefe
         g.ActorStateJson.ToDictionary(kv => kv.Key, kv => ServerJsonHelpers.DeserializeScalar(kv.Value), StringComparer.Ordinal),
         g.RequestedAt,
         g.Resolving,
-        g.ClaimedDecision);
+        g.ClaimedDecision,
+        g.ExpiresAt);
 }
 
 /// <summary>
@@ -79,7 +93,7 @@ internal sealed class OrleansApprovalGateway
         _grains = grains;
         _autoApprove = autoApprove;
         Inbox = new DeferredApprovalInbox(
-            new OrleansDeferredApprovalStore(grains), bundle.Spec.Name, DeferredApprovalInbox.IdKeyFrom(config.ServerBinding));
+            new OrleansDeferredApprovalStore(grains), bundle.Spec.Name, DeferredApprovalInbox.IdKeyFrom(config.ServerBinding), bundle.Spec.Roles);
     }
 
     public DeferredApprovalInbox Inbox { get; }
@@ -124,5 +138,25 @@ internal sealed class OrleansApprovalGateway
         var outcome = await OrleansOrgRouter.DeliverAsync(_grains, actor, gate.ActorKey, dto).ConfigureAwait(false);
         if (outcome == "ApprovalGateExpired")
             throw new OrgSecurityViolationException($"Approval gate '{gate.RequestId}' already expired by its role SLA.");
+    }
+
+    public Task HandleReminderTimeoutAsync(
+        string correlationId, string actorName, string actorKey, string roleName, CancellationToken ct = default)
+        => Inbox.ResolveTimedOutMatchesAsync(correlationId, actorName, actorKey, roleName, ct);
+
+    public async Task NotifyActorTimeoutAsync(DeferredApprovalTimeoutEvent ev)
+    {
+        var actor = _bundle.Spec.Actors.FirstOrDefault(a => a.Name == ev.ExpiredGate.ActorName);
+        if (actor is null || actor.IsStateless) return;
+        try
+        {
+            await OrleansOrgRouter.ResolveSlaTimeoutAsync(
+                _grains, actor, ev.ExpiredGate.ActorKey,
+                ev.ExpiredGate.RoleName, ev.ExpiredGate.CorrelationId, ev.ExpiredGate.BoundHash).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"[approvals] Orleans actor SLA sync failed for {ev.ExpiredGate.ActorName}[{ev.ExpiredGate.ActorKey}]: {ex.Message}");
+        }
     }
 }
