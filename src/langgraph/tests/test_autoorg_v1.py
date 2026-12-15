@@ -138,11 +138,15 @@ def test_langgraph_interrupt_and_quarantined_memory_end_to_end():
     assert resumed["external_outputs"][0]["msg_type"] == "TicketResolved"
 
 
-@pytest.mark.parametrize("new_input", [False, True])
-def test_embedded_effect_commit_precedes_adapter_and_cannot_move_threads(new_input):
+@pytest.mark.parametrize("new_input,request_approval", [(False, False), (True, False), (True, True)])
+def test_embedded_effect_commit_precedes_adapter_and_cannot_move_threads(new_input, request_approval):
     from autoorg_core.kernel import OrgContractViolationError
 
     bundle = json.loads((BINDINGS_PATH.parents[1] / "langgraph/desk.orgir.json").read_text())
+    if request_approval:
+        handler = next(h for h in bundle["ir"]["actors"][0]["handlers"] if h["msgType"] == "DraftResolution")
+        handler["body"].append({"$type": "request_approval", "rolesExpr": {"$type": "lit", "value": "Manager"},
+                                "payloadHashExpr": {"$type": "lit", "value": "follow-up"}})
     attempts = []
 
     def deliver(_tool, _op, _args, idem):
@@ -164,15 +168,24 @@ def test_embedded_effect_commit_precedes_adapter_and_cannot_move_threads(new_inp
         graph.invoke(initial, config=config)
     committed = graph.get_state(config).values
     assert committed["actor_states"]["RefundGateActor:A"]["paid"]
-    assert committed["effect_ledgers"]["RefundGateActor:A"] == ["once:PaymentApi.issue_refund"]
+    ledger = ["once:PaymentApi.issue_refund"]
+    if request_approval:
+        ledger.insert(0, "gate:Manager:follow-up")
+    assert committed["effect_ledgers"]["RefundGateActor:A"] == ledger
     assert committed["pending_tools"][0]["idempotency_key"] == attempts[0]
     followup = {
         "queue": [dict(initial["queue"][0], envelope_id="new-draft"),
                   {"envelope_id": "next", "sender": "RefundGateActor", "target": "External",
                    "msg_type": "TicketResolved", "payload": {"ticket_id": "B", "reply": "next", "refund_usd": 0}}],
-        "pending_tools": [], "pending_queue": [], "effect_ledgers": {},
+        "pending_tools": [], "pending_queue": [], "effect_ledgers": {}, "pending_approval": None,
     } if new_input else None
     resumed = graph.invoke(followup, config=config)
+    if request_approval:
+        assert resumed["__interrupt__"][0].value == committed["pending_approval"]
+        assert resumed["pending_approval"]["bound_hash"] == "follow-up"
+        assert not resumed["external_outputs"]
+        resumed = graph.invoke(Command(resume={"approved": False}), config=config)
+        assert resumed["pending_approval"] is None
     assert not resumed["pending_tools"]
     assert resumed["effect_ledgers"] == committed["effect_ledgers"]
     expected = [("TicketResolved", 40)]
