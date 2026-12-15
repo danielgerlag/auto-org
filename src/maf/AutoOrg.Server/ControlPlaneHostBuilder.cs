@@ -330,7 +330,7 @@ public static class ControlPlaneHostBuilder
 
         async Task<MountedOrg> StartMountAsync(MountedOrg m, CancellationToken startCt)
         {
-            await m.Engine.RecoverPendingOutboxesAsync(startCt).ConfigureAwait(false);
+            await m.Engine.RecoverPendingOutboxesAsync(startCt, isolateFailures: true).ConfigureAwait(false);
             m.Inbox?.Start();
             return m;
         }
@@ -826,6 +826,17 @@ public static class ControlPlaneHostBuilder
                     : InboxRouteTarget.Fail(Results.Json(new { ok = false, error = $"Org '{orgId}' not found." }, statusCode: 404));
             }, serverSecurity);
         }
+
+        OutboxHttp.MapEndpoints(app, OutboxHttp.OrgOutboxRoute, async ctx =>
+        {
+            var orgId = ctx.Request.RouteValues["orgId"] as string ?? "";
+            if (!OrgIdValidator.IsValid(orgId))
+                return OutboxRouteTarget.Fail(Results.Json(new { ok = false, error = $"Invalid orgId '{orgId}'." }, statusCode: 400));
+            var m = await EnsureOrgUpToDateAsync(orgId, ctx.RequestAborted).ConfigureAwait(false);
+            return m is not null
+                ? OutboxRouteTarget.Of(m.Engine)
+                : OutboxRouteTarget.Fail(Results.Json(new { ok = false, error = $"Org '{orgId}' not found." }, statusCode: 404));
+        }, serverSecurity);
 
         if (clusterMode == "rendezvous")
         {

@@ -179,6 +179,47 @@ def ingress_metrics() -> IngressMetrics:
         return _ingress_metrics
 
 
+class DeliveryMetrics:
+    """`aorg.delivery.*` instruments on the `AutoOrg.Runtime` meter (mirrors .NET `OrgTelemetry.Meter`)."""
+
+    def __init__(self) -> None:
+        self._dropped_unknown_target: Any = None
+        self._batch_dead_lettered: Any = None
+        try:
+            from opentelemetry import metrics  # type: ignore[import-not-found]
+        except Exception:
+            return
+        meter = metrics.get_meter("AutoOrg.Runtime", "0.1.0")
+        self._dropped_unknown_target = meter.create_counter(
+            "aorg.delivery.dropped_unknown_target",
+            description="Internal emits dropped because the target does not exist.",
+        )
+        self._batch_dead_lettered = meter.create_counter(
+            "aorg.delivery.batch_dead_lettered",
+            description="Outbox batches parked as dead after permanent failure or max attempts.",
+        )
+
+    def dropped_unknown_target(self, attrs: dict[str, Any]) -> None:
+        if self._dropped_unknown_target is not None:
+            self._dropped_unknown_target.add(1, attrs)
+
+    def batch_dead_lettered(self, attrs: dict[str, Any]) -> None:
+        if self._batch_dead_lettered is not None:
+            self._batch_dead_lettered.add(1, attrs)
+
+
+_delivery_metrics: DeliveryMetrics | None = None
+_delivery_metrics_lock = threading.Lock()
+
+
+def delivery_metrics() -> DeliveryMetrics:
+    global _delivery_metrics
+    with _delivery_metrics_lock:
+        if _delivery_metrics is None:
+            _delivery_metrics = DeliveryMetrics()
+        return _delivery_metrics
+
+
 class JsonlReplayRecorder:
     """Appends actor turns in exact `aorg replay <bundle.orgir.json> <trace.jsonl>` format."""
 
