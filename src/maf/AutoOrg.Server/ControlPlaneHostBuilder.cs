@@ -32,17 +32,31 @@ public static class ControlPlaneHostBuilder
     {
         using var connection = source.OpenConnection();
         using var command = connection.CreateCommand();
-        // Resolve the same unqualified table the actor store uses. On first deploy it may not exist yet.
-        command.CommandText = """
-            SELECT current_database(), COALESCE(
-                (SELECT n.nspname FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-                 WHERE c.oid = to_regclass('autoorg_actors')), current_schema())
-            """;
+        // The provider creates its unqualified tables in the first schema, even if a later one has them.
+        command.CommandText = "SELECT current_database(), current_schema()";
         using var row = command.ExecuteReader();
         if (!row.Read() || row.IsDBNull(1))
             throw new InvalidOperationException("Cannot resolve the PostgreSQL actor store schema.");
         return ActorStateCodec.Digest("postgres", connection.Host!, connection.Port.ToString(System.Globalization.CultureInfo.InvariantCulture),
             row.GetString(0), row.GetString(1));
+    }
+
+    internal static string ConservationStoreId(ActorStoreBindingEntry? binding, string? bindingsToml, string? baseDirectory)
+    {
+        var backend = binding?.Backend.ToLowerInvariant() ?? "in_memory";
+        if (backend == "postgres")
+            return PostgresActorStoreId(PostgresConnectionSource.ForBinding(binding?.Options, "actors.postgres"));
+
+        // Every single-writer backend caches state. Even a bindings-only remount can race a final turn.
+        if (backend == "in_memory") return ActorStateCodec.Digest(backend, bindingsToml ?? "");
+        if (backend == "json_dir")
+        {
+            var path = string.IsNullOrWhiteSpace(binding?.Path) ? "data/actors" : binding.Path;
+            return ActorStateCodec.Digest(backend, Path.GetFullPath(path, baseDirectory ?? Directory.GetCurrentDirectory()), bindingsToml ?? "");
+        }
+        var settings = binding?.Options?.OrderBy(p => p.Key, StringComparer.Ordinal)
+            .SelectMany(p => new[] { p.Key, p.Value }) ?? [];
+        return ActorStateCodec.Digest([backend, binding?.Path ?? "", bindingsToml ?? "", .. settings]);
     }
 
     private sealed class MountedOrg : IAsyncDisposable
@@ -181,22 +195,11 @@ public static class ControlPlaneHostBuilder
 
         var proofTrust = options.BuildProofTrust();
 
-        string? ConservationStoreId(OrgBundle bundle, ActorStoreBindingEntry? binding, string? bindingsToml)
+        string? DeploymentStoreId(OrgBundle bundle, ActorStoreBindingEntry? binding, string? bindingsToml)
         {
             if (!bundle.Spec.Verifications.Any(v => v.ConservationClaims.Count > 0)) return null;
-            var backend = binding?.Backend.ToLowerInvariant() ?? "in_memory";
-            // A remount would replace an in-memory store or load a stale json_dir snapshot.
-            if (backend == "in_memory") return ActorStateCodec.Digest(backend, bindingsToml ?? "");
-            if (backend == "json_dir")
-            {
-                var path = string.IsNullOrWhiteSpace(binding?.Path) ? "data/actors" : binding.Path;
-                return ActorStateCodec.Digest(backend, Path.GetFullPath(path, baseBindingsDir ?? Directory.GetCurrentDirectory()), bindingsToml ?? "");
-            }
-            if (backend == "postgres")
-                return PostgresActorStoreId(PostgresConnectionSource.ForBinding(binding?.Options, "actors.postgres"));
-            var settings = binding?.Options?.OrderBy(p => p.Key, StringComparer.Ordinal)
-                .SelectMany(p => new[] { p.Key, p.Value }) ?? [];
-            return ActorStateCodec.Digest([backend, binding?.Path ?? "", .. settings]);
+            if (router is not null) ApplianceHostBuilder.RequireSharedConservationStore(binding);
+            return ConservationStoreId(binding, bindingsToml, baseBindingsDir);
         }
 
         MountedOrg BuildMountedOrg(OrgDeploymentRecord rec)
@@ -208,7 +211,7 @@ public static class ControlPlaneHostBuilder
             {
                 parsedBindings = ParseDeployedBindings(rec.BindingsToml);
             }
-            if (rec.ConservationStoreId != ConservationStoreId(bundle, parsedBindings?.Actors, rec.BindingsToml) ||
+            if (rec.ConservationStoreId != DeploymentStoreId(bundle, parsedBindings?.Actors, rec.BindingsToml) ||
                 (rec.RequiresFreshState && string.IsNullOrEmpty(rec.Incarnation)))
                 throw new OrgBundleIntegrityException("Deployment scope does not match the bundle's conservation requirements.");
 
@@ -619,7 +622,7 @@ public static class ControlPlaneHostBuilder
                     BindingsToml: bindingsToml,
                     UpdatedAt: DateTimeOffset.UtcNow)
                 {
-                    ConservationStoreId = ConservationStoreId(bundle, parsedBindings?.Actors, bindingsToml)
+                    ConservationStoreId = DeploymentStoreId(bundle, parsedBindings?.Actors, bindingsToml)
                 }, "deploy", reqCt);
 
                 await EnsureOrgUpToDateAsync(orgId, reqCt);
@@ -718,7 +721,7 @@ public static class ControlPlaneHostBuilder
                     BundleJson = nextBundle.ToManifestJson(),
                     RawAorgSource = string.IsNullOrEmpty(rawAorg) ? existing.Record.RawAorgSource : rawAorg,
                     BindingsToml = bindingsToml,
-                    ConservationStoreId = ConservationStoreId(nextBundle, parsedBindings?.Actors, bindingsToml),
+                    ConservationStoreId = DeploymentStoreId(nextBundle, parsedBindings?.Actors, bindingsToml),
                     UpgradePolicyName = upgPolicy.ToString()
                 }, $"upgrade:{upgPolicy}", reqCt);
 

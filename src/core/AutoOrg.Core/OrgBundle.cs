@@ -358,12 +358,16 @@ public sealed record OrgBundle(
                 throw new OrgBundleIntegrityException("Bounded property results do not match the verify claims in the IR.");
             if (!MatchesRankedClaims(evidence))
                 throw new OrgBundleIntegrityException("Ranked response results do not match the verify claims in the IR.");
-            foreach (var v in Spec.Verifications)
-                foreach (var claim in v.ConservationClaims)
-                    if (!evidence.Properties.Any(p => p.Verify == v.Name && p.Name == claim.Name &&
-                        p.Kind == "conservation" && p.Engine == "induction" && p.IsUnbounded &&
-                        p.Result == ProofPropertyResults.Proved && p.FuzzValidated == false))
-                        throw new OrgBundleIntegrityException($"Missing conservation proof for {v.Name}.{claim.Name}.");
+            var outstanding = Spec.Verifications.SelectMany(v => v.ConservationClaims.Select(c => (v.Name, c.Name))).ToHashSet();
+            foreach (var proof in evidence.Properties.Where(p => p.Kind == "conservation"))
+            {
+                if (!outstanding.Remove((proof.Verify, proof.Name)) ||
+                    proof is not { Engine: "induction", IsUnbounded: true, Result: ProofPropertyResults.Proved,
+                        FuzzValidated: false, InductionStatus: "Proved", Ranking: null, TriggerCount: null, HoldsInitially: null })
+                    throw new OrgBundleIntegrityException($"Invalid or duplicate conservation proof for {proof.Verify}.{proof.Name}.");
+            }
+            if (outstanding.Count > 0)
+                throw new OrgBundleIntegrityException("Missing conservation proof for a declared claim.");
         }
 
         if (policy == ProofPolicy.StrictFormal)

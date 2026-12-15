@@ -60,6 +60,12 @@ public sealed class BuiltApplianceServer : IAsyncDisposable
 
 public static class ApplianceHostBuilder
 {
+    internal static void RequireSharedConservationStore(ActorStoreBindingEntry? binding)
+    {
+        if (!string.Equals(binding?.Backend, "postgres", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("Rendezvous conservation requires a shared PostgreSQL actor store with distributed turn locking.");
+    }
+
     private static int _pluginsRegistered;
 
     private static void EnsurePluginsRegistered()
@@ -105,6 +111,8 @@ public static class ApplianceHostBuilder
         var clusterMode = options.ClusterMode.ToLowerInvariant();
         if (clusterMode is not ("none" or "rendezvous" or "orleans"))
             throw new ArgumentException($"Unsupported --cluster '{options.ClusterMode}'. Expected 'none', 'rendezvous', or 'orleans'.");
+        if (clusterMode == "rendezvous" && bundle.Spec.Verifications.Any(v => v.ConservationClaims.Count > 0))
+            RequireSharedConservationStore(config.ActorBinding);
 
         var tools = DeclarativeToolFactory.CreateFromBindings(config).ToList();
         var externs = CompositeExternDispatcher.CreateFromBindings(config, bundle.Spec);

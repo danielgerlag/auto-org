@@ -154,8 +154,7 @@ public sealed class ConservationProofTests
             await using var server = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
             {
                 Mode = "api", BindingsPath = bindings, ProofPolicyOverride = ProofPolicy.DevBfs, BindHost = "127.0.0.1",
-                RegistryStoreOverride = registry, InboxStoreOverride = inbox, ClusterMode = "rendezvous",
-                PodIp = "127.0.0.1", StaticPeers = [new ClusterPeer("127.0.0.1", "http://127.0.0.1")]
+                RegistryStoreOverride = registry, InboxStoreOverride = inbox, ClusterMode = "none"
             });
             server.App.Urls.Clear();
             server.App.Urls.Add("http://127.0.0.1:0");
@@ -211,17 +210,48 @@ public sealed class ConservationProofTests
             Assert.NotEqual(original, current);
             Assert.Equal(System.Net.HttpStatusCode.NotFound, (await http.GetAsync("/v1/orgs/next/" + state)).StatusCode);
 
-            Task<HttpResponseMessage> Forward(string? scope) => http.PostAsJsonAsync(
-                "/internal/orgs/next/deliver" + (scope is null ? "" : $"?proofScope={Uri.EscapeDataString(scope)}"),
-                new { sender = "Sender", target = "Receiver", msgType = "Credit", envelopeId = "late",
-                    correlationId = "old", payload = new { id = "b", amount = 7 } });
-            Assert.Equal(System.Net.HttpStatusCode.Conflict, (await Forward(original)).StatusCode);
-            Assert.Equal(System.Net.HttpStatusCode.Conflict, (await Forward(null)).StatusCode);
-            Assert.Equal(System.Net.HttpStatusCode.NotFound, (await http.GetAsync("/v1/orgs/next/state/Receiver/b")).StatusCode);
-            (await Forward(current)).EnsureSuccessStatusCode();
             await server.App.StopAsync();
         }
         finally { temp.Delete(true); }
+    }
+
+    [Theory]
+    [InlineData("azure_table")]
+    [InlineData("cosmos")]
+    public void SingleWriterStoresPinBindingsOutsideTheActorsSection(string backend)
+    {
+        var actorStore = new ActorStoreBindingEntry(backend);
+        var bindings = $"[actors]\nbackend = \"{backend}\"";
+        var original = ControlPlaneHostBuilder.ConservationStoreId(actorStore, bindings, null);
+        var edited = ControlPlaneHostBuilder.ConservationStoreId(actorStore, bindings + "\n[server]\napprovals = \"auto\"", null);
+        Assert.NotEqual(original, edited);
+    }
+
+    [SmtSolverFact]
+    public async Task RendezvousRejectsSingleWriterConservationBeforeDeployment()
+    {
+        using var registry = new InMemoryOrgRegistryStore();
+        await using var server = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
+        {
+            Mode = "api", ClusterMode = "rendezvous", BindHost = "127.0.0.1", RegistryStoreOverride = registry,
+            PodIp = "127.0.0.1", StaticPeers = [new ClusterPeer("127.0.0.1", "http://127.0.0.1")]
+        });
+        server.App.Urls.Clear();
+        server.App.Urls.Add("http://127.0.0.1:0");
+        await server.App.StartAsync();
+        using var http = new HttpClient { BaseAddress = new Uri(server.App.Urls.Single()) };
+        var spec = AorgParser.Parse(Source);
+        var bundleJson = ProofCertifier.Seal(spec, Source, ProofCertifier.Certify(spec, "induction").Certificate!).ToManifestJson();
+        foreach (var backend in new[] { "in_memory", "json_dir", "azure_table", "cosmos" })
+        {
+            var bindingsToml = $"[actors]\nbackend = \"{backend}\"";
+            using var rejected = await http.PostAsJsonAsync("/v1/orgs/example/deploy", new { bundleJson, bindingsToml });
+            Assert.Equal(System.Net.HttpStatusCode.UnprocessableEntity, rejected.StatusCode);
+            Assert.Contains("distributed turn locking", await rejected.Content.ReadAsStringAsync());
+            Assert.Null(await registry.GetAsync("example"));
+        }
+        (await http.PostAsJsonAsync("/v1/orgs/example/deploy", new { aorgSource = "org Ordinary {}" })).EnsureSuccessStatusCode();
+        await server.App.StopAsync();
     }
 
     [SmtSolverFact]
@@ -233,6 +263,9 @@ public sealed class ConservationProofTests
         try
         {
             await File.WriteAllTextAsync(path, ProofCertifier.Seal(spec, Source, cert).ToManifestJson());
+            var refused = await Assert.ThrowsAsync<InvalidOperationException>(() => ApplianceHostBuilder.BuildAsync(
+                new AutoOrgServerOptions { BundlePath = path, ProofPolicyOverride = ProofPolicy.DevBfs, ClusterMode = "rendezvous" }));
+            Assert.Contains("distributed turn locking", refused.Message);
             await using var server = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
             {
                 BundlePath = path, ProofPolicyOverride = ProofPolicy.DevBfs, EnableUi = true,
@@ -414,6 +447,14 @@ public sealed class ConservationProofTests
         Assert.Throws<OrgBundleIntegrityException>(() => loaded.VerifyIntegrity(ProofPolicy.StrictFormal));
         Assert.Throws<OrgBundleIntegrityException>(() => ProofCertifier.Seal(spec, Source, cert with { Properties = [] })
             .VerifyIntegrity(ProofPolicy.DevBfs));
+        foreach (var extra in new[] { proof, proof with { Result = "violated" }, proof with { Result = "skipped" },
+                     proof with { Name = "Unexpected" } })
+        {
+            var duplicate = cert with { Properties = [.. cert.Properties, extra] };
+            Assert.Throws<OrgBundleIntegrityException>(() => ProofCertifier.Seal(spec, Source, duplicate).VerifyIntegrity(ProofPolicy.DevBfs));
+        }
+        var contradictory = cert with { Properties = [proof with { InductionStatus = "NotInductive" }] };
+        Assert.Throws<OrgBundleIntegrityException>(() => ProofCertifier.Seal(spec, Source, contradictory).VerifyIntegrity(ProofPolicy.DevBfs));
         foreach (var field in new[] { "engines", "properties" })
         {
             var malformed = JsonNode.Parse(manifest)!;

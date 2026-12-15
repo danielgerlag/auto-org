@@ -1,4 +1,5 @@
 using System.Security.Cryptography;
+using System.Net.Http.Json;
 using System.Text;
 using System.Text.RegularExpressions;
 using AutoOrg.Core;
@@ -93,8 +94,61 @@ public sealed class PersistenceProviderContractTests
         var original = Identity();
         settings.ApplicationName = "conservation-test";
         Assert.Equal(original, Identity());
-        settings.SearchPath = "pg_catalog";
-        Assert.NotEqual(original, Identity());
+        _ = new PostgresActorStateStore(settings.ConnectionString);
+        var tenant = "test_" + Guid.NewGuid().ToString("N");
+        using var connection = new NpgsqlConnection(settings.ConnectionString);
+        connection.Open();
+        using (var create = new NpgsqlCommand($"CREATE SCHEMA {tenant}", connection)) create.ExecuteNonQuery();
+        try
+        {
+            settings.SearchPath = $"{tenant}, public";
+            var beforeCreation = Identity();
+            Assert.NotEqual(original, beforeCreation);
+            _ = new PostgresActorStateStore(settings.ConnectionString);
+            Assert.Equal(beforeCreation, Identity());
+        }
+        finally
+        {
+            using var drop = new NpgsqlCommand($"DROP SCHEMA {tenant} CASCADE", connection);
+            drop.ExecuteNonQuery();
+        }
+    }
+
+    [PersistenceProviderFact]
+    public async Task RendezvousConservationRequiresCurrentSharedStoreScope()
+    {
+        var source = await File.ReadAllTextAsync(Path.Combine(AppContext.BaseDirectory,
+            "..", "..", "..", "..", "..", "examples", "Conservation", "transfer.aorg"));
+        var bundleJson = OrgBundle.Build(AorgParser.Parse(source), source).ToManifestJson();
+        var orgId = "scope-" + Guid.NewGuid().ToString("N");
+        var bindingsToml = $"[actors]\nbackend = \"postgres\"\nconnection_string = \"{Required("AUTOORG_PERSISTENCE_POSTGRES")}\"";
+        using var registry = new InMemoryOrgRegistryStore();
+        await using var server = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
+        {
+            Mode = "api", ClusterMode = "rendezvous", BindHost = "127.0.0.1", RegistryStoreOverride = registry,
+            ProofPolicyOverride = ProofPolicy.UnsafeUnverified, PodIp = "127.0.0.1",
+            StaticPeers = [new ClusterPeer("127.0.0.1", "http://127.0.0.1")]
+        });
+        server.App.Urls.Clear();
+        server.App.Urls.Add("http://127.0.0.1:0");
+        await server.App.StartAsync();
+        using var http = new HttpClient { BaseAddress = new Uri(server.App.Urls.Single()) };
+        (await http.PostAsJsonAsync($"/v1/orgs/{orgId}/deploy", new { bundleJson, bindingsToml })).EnsureSuccessStatusCode();
+        var current = (await registry.GetAsync(orgId))!.InboxScope;
+        Task<HttpResponseMessage> Forward(string? scope) => http.PostAsJsonAsync(
+            $"/internal/orgs/{orgId}/deliver" + (scope is null ? "" : $"?proofScope={Uri.EscapeDataString(scope)}"),
+            new { sender = "Sender", target = "Receiver", msgType = "Credit", envelopeId = "late",
+                correlationId = "old", payload = new { id = "b", amount = 7 } });
+        Assert.Equal(System.Net.HttpStatusCode.Conflict, (await Forward(OrgDeploymentRecord.NewIncarnation(orgId))).StatusCode);
+        Assert.Equal(System.Net.HttpStatusCode.Conflict, (await Forward(null)).StatusCode);
+        Assert.Equal(System.Net.HttpStatusCode.NotFound, (await http.GetAsync($"/v1/orgs/{orgId}/state/Receiver/b")).StatusCode);
+        (await Forward(current)).EnsureSuccessStatusCode();
+        await server.App.StopAsync();
+        await using var cleanup = new NpgsqlConnection(Required("AUTOORG_PERSISTENCE_POSTGRES"));
+        await cleanup.OpenAsync();
+        await using var delete = new NpgsqlCommand("DELETE FROM autoorg_actors WHERE actor_name = @actor AND actor_key = 'b'", cleanup);
+        delete.Parameters.AddWithValue("actor", current + "::Receiver");
+        Assert.Equal(1, await delete.ExecuteNonQueryAsync());
     }
 
     [PersistenceProviderFact]
