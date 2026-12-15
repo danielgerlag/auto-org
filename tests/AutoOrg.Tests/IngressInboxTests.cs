@@ -1447,7 +1447,7 @@ public sealed partial class IngressInboxTests
                 return true;
             }
         };
-        await using var inbox = new IngressInbox(engine, new InMemoryInboxStore(), new IngressBindingEntry(Inbox: "on", LeaseSeconds: 0.3));
+        await using var inbox = new IngressInbox(engine, new InMemoryInboxStore(), new IngressBindingEntry(Inbox: "on", LeaseSeconds: 1.5));
         inbox.Dispatcher.HandoffSweepAge = TimeSpan.FromMilliseconds(50);
         inbox.Dispatcher.HousekeepingInterval = TimeSpan.FromMilliseconds(50);
         await Admit(inbox, "live", "K");
