@@ -45,6 +45,12 @@ internal static class DiscoverCommand
             foreach (var monitor in s.Monitors)
                 AssuranceReport.Property(stdout, monitor, exhaustive: s.Complete);
         }
+        foreach (var rank in report.Rankings)
+        {
+            var label = rank.Evidence == DiscoveryEvidence.Conditional
+                ? "CONDITIONAL (unbounded)" : AssuranceReport.Label(rank.Induction);
+            stdout.WriteLine($"[RANK] {rank.Subject}: {label} {rank.Detail}");
+        }
         foreach (var note in report.Diagnostics) stdout.WriteLine($"[NOTE] {note}");
         foreach (var gap in report.EffectGaps)
             stdout.WriteLine($"[REVIEW {gap.Kind}] {gap.Operation}{(gap.Actor is null ? "" : $" from {gap.Actor}")}: {gap.Advice}");

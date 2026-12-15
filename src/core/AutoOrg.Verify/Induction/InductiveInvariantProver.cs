@@ -192,6 +192,9 @@ public static class InductiveInvariantProver
     }
 
     public static InductionReport Prove(OrgSpec spec, InductionOptions? options = null)
+        => Prove(spec, options, null);
+
+    internal static InductionReport Prove(OrgSpec spec, InductionOptions? options, VerifyDecl? candidates)
     {
         options ??= new InductionOptions();
         var sw = System.Diagnostics.Stopwatch.StartNew();
@@ -199,7 +202,10 @@ public static class InductiveInvariantProver
         var boundedOnly = new List<string>();
         var notes = new List<string>();
 
-        foreach (var error in ProofReferenceBinder.Analyze(spec))
+        // Only ordinary state induction sees conjectures. Ranking proofs must use the original
+        // declared invariants, not a candidate set that Houdini has yet to check.
+        var obligationsSpec = candidates is null ? spec : spec with { Verifications = [.. spec.Verifications, candidates] };
+        foreach (var error in ProofReferenceBinder.Analyze(obligationsSpec))
             obligations.Add(new("binding", error.Subject, InductionStatus.Unsupported, error.ToString()));
         if (obligations.Count > 0)
             return new(spec.Name, false, "not run", obligations, boundedOnly, notes, sw.ElapsedMilliseconds, 0);
@@ -219,7 +225,7 @@ public static class InductiveInvariantProver
             // 1. Collect per-actor invariants; global (correlation-scoped) invariants stay bounded-only.
             var invariantsByActor = new Dictionary<string, List<Pred>>(StringComparer.Ordinal);
             var covers = new Dictionary<string, List<string>>(StringComparer.Ordinal); // "Actor.PredName" -> ["Verify.Invariant"]
-            foreach (var v in spec.Verifications)
+            foreach (var v in obligationsSpec.Verifications)
             {
                 foreach (var inv in v.Invariants)
                 {

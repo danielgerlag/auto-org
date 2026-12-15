@@ -15,6 +15,32 @@ public sealed class InvariantDiscoveryTests
     private static string Mixed => File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..",
         "tests", "fixtures", "bundles", "mixed-effects-progress.aorg"));
 
+    private static string Countdown => File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..",
+        "examples", "RankedCountdown", "countdown.aorg"));
+
+    [SmtSolverFact]
+    public void RankingIsConditionalAndIndependentOfDiscoveredConjectures()
+    {
+        var original = InvariantDiscovery.Discover(AorgParser.Parse(Countdown));
+        var monitor = Assert.Single(Assert.Single(original.Scenarios).Monitors);
+        Assert.Equal(ProofScopes.Bounded, monitor.Scope);
+        Assert.Equal(2, monitor.TriggerCount);
+        var rank = Assert.Single(original.Rankings);
+        Assert.Equal("Jobs.Drains", rank.Subject);
+        Assert.Equal(DiscoveryEvidence.Conditional, rank.Evidence);
+        Assert.Equal(new ResponseRanking("remaining", "Tick"), rank.Ranking);
+        Assert.False(rank.FuzzValidated);
+
+        // The sample is nonnegative in the finite world but not for arbitrary payloads.
+        var noisy = Countdown.Replace("remaining: Int = 0", "remaining: Int = 0 sample: Int = 0")
+            .Replace("if remaining == 0", "sample = s.count if remaining == 0");
+        var report = InvariantDiscovery.Discover(AorgParser.Parse(noisy));
+        Assert.Contains(report.Diagnostics, d => d.Contains("refuted"));
+        Assert.Equal(rank, Assert.Single(report.Rankings));
+        var broken = InvariantDiscovery.Discover(AorgParser.Parse(Countdown.Replace("remaining - 1", "remaining")));
+        Assert.Null(Assert.Single(broken.Rankings).Evidence);
+    }
+
     [SmtSolverFact]
     public void DiscoveredDeclarationsRemainUsableAlongsideNamedMonitors()
     {
@@ -175,6 +201,12 @@ public sealed class InvariantDiscoveryTests
                 Assert.Null(m.TriggerCount);
                 Assert.Equal(ProofPropertyResults.Skipped, m.Result);
             });
+
+            var countdown = InvariantDiscovery.Discover(AorgParser.Parse(Countdown));
+            var rank = Assert.Single(countdown.Rankings);
+            Assert.Equal(InductionStatus.Unavailable, rank.Induction);
+            Assert.Null(rank.Evidence);
+            Assert.Equal(ProofPropertyResults.Proved, Assert.Single(Assert.Single(countdown.Scenarios).Monitors).Result);
         }
         finally
         {

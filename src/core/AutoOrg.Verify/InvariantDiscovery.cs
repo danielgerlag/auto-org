@@ -14,9 +14,16 @@ public sealed record DiscoveryScenario(string Name, int States, bool Complete, s
 
 public sealed record EffectGap(string Operation, string? Actor, string Kind, string Advice);
 
+public sealed record DiscoveryRanking(string Subject, ResponseRanking Ranking, InductionStatus Induction,
+    string Detail, bool? FuzzValidated)
+{
+    public DiscoveryEvidence? Evidence => Induction is InductionStatus.Proved or InductionStatus.ProvedWithLemmas
+        ? DiscoveryEvidence.Conditional : null;
+}
+
 public sealed record DiscoveryReport(string OrgName, string Solver, int SolverQueries,
     IReadOnlyList<DiscoveryScenario> Scenarios, IReadOnlyList<DiscoveredInvariant> Invariants,
-    IReadOnlyList<EffectGap> EffectGaps, IReadOnlyList<string> Diagnostics);
+    IReadOnlyList<DiscoveryRanking> Rankings, IReadOnlyList<EffectGap> EffectGaps, IReadOnlyList<string> Diagnostics);
 
 /// <summary>Mine reachable actor states, then check the surviving conjectures as fresh proof obligations.</summary>
 public static class InvariantDiscovery
@@ -86,20 +93,27 @@ public static class InvariantDiscovery
             return check.Excluded;
         }
         var gaps = EffectGaps(spec, Excluded).ToList();
-        if (selected.Count == 0)
-            return new(spec.Name, guardSolver?.Description ?? "not run", guardQueries, scenarios, findings, gaps, notes);
+        var ranked = spec.Verifications.SelectMany(v => (v.Responses ?? []).Where(r => r.Ranking is not null)
+            .Select(r => (Subject: $"{v.Name}.{r.Name}", Ranking: r.Ranking!))).ToList();
+        if (selected.Count == 0 && ranked.Count == 0)
+            return new(spec.Name, guardSolver?.Description ?? "not run", guardQueries, scenarios, findings, [], gaps, notes);
 
         var block = "Discovery";
         while (spec.Verifications.Any(v => v.Name == block)) block += "_";
         var synthetic = new VerifyDecl(block, new Dictionary<string, IReadOnlyList<object>>(), [],
             selected.Select(c => c.Assertion).ToList(), []);
-        var proof = InductiveInvariantProver.Prove(spec with { Verifications = [.. spec.Verifications, synthetic] },
-            new InductionOptions { Strengthen = false, Solver = guardSolver });
+        var proof = InductiveInvariantProver.Prove(spec,
+            new InductionOptions { Strengthen = false, Solver = guardSolver }, synthetic);
         notes.AddRange(proof.Notes);
         if (proof.OutsideFragmentReasons.Count > 0)
             notes.Add($"Outside the fuzz-validated induction fragment: {string.Join("; ", proof.OutsideFragmentReasons)}.");
         var unavailable = proof.Obligations.FirstOrDefault(o => o.Kind == "solver");
         if (unavailable is not null) notes.Add($"{unavailable.Detail} Install z3/cvc5 or configure AORG_SMT_SOLVER.");
+        var rankings = ranked.Select(r =>
+        {
+            var check = unavailable ?? proof.Obligations.Single(o => o.Kind == "ranked_response" && o.Subject == r.Subject);
+            return new DiscoveryRanking(r.Subject, r.Ranking, check.Status, check.Detail, check.FuzzValidated);
+        }).ToList();
         var complete = scenarios.Count > 0 && scenarios.All(s => s.Complete);
         foreach (var candidate in selected)
         {
@@ -118,7 +132,7 @@ public static class InvariantDiscovery
         }
         if (selected.Count > findings.Count)
             notes.Add($"Discarded {selected.Count - findings.Count} candidate(s) refuted by symbolic checking.");
-        return new(spec.Name, proof.Solver, proof.SolverQueries + guardQueries, scenarios, findings, gaps, notes);
+        return new(spec.Name, proof.Solver, proof.SolverQueries + guardQueries, scenarios, findings, rankings, gaps, notes);
     }
 
     private static List<Candidate> Candidates(OrgSpec spec, ActorDecl actor, HashSet<string> names, List<string> notes)
