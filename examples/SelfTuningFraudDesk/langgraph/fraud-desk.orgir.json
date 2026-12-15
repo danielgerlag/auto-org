@@ -12,7 +12,7 @@
     "propertiesProved": [
       "HighAmountAlwaysReviewed"
     ],
-    "verifierVersion": "aorg-verify/0.1.0-preview.5\u002Ba98678f9d7663cf142438d707570c0340a27a021\u002Bbfs",
+    "verifierVersion": "aorg-verify/0.1.0-preview.5\u002B3474a18b7f23231b9ce88de95cdbe2cc43b6e06c\u002Bbfs",
     "certificate": {
       "schema": "https://auto-org.dev/proof-certificate/v1",
       "orgName": "SelfTuningFraudDesk",
@@ -27,8 +27,8 @@
       "passed": true,
       "verifier": {
         "tool": "aorg-verify",
-        "version": "0.1.0-preview.5\u002Ba98678f9d7663cf142438d707570c0340a27a021",
-        "assemblySha256": "66cd93a52fadb1e6757aac232e8e38dc017a59aaf293ab39b8edcffd70b41789"
+        "version": "0.1.0-preview.5\u002B3474a18b7f23231b9ce88de95cdbe2cc43b6e06c",
+        "assemblySha256": "8fc996df292659b7e63926e291c920ea2ae55f4450ef20cd971ec1c19f94fb11"
       },
       "bounds": [
         {
@@ -141,7 +141,7 @@
           "fuzzValidatedFragment": null
         }
       ],
-      "issuedAt": "2026-12-14T23:59:23.2872720\u002B00:00"
+      "issuedAt": "2026-12-15T00:01:26.0630037\u002B00:00"
     }
   },
   "ir": {

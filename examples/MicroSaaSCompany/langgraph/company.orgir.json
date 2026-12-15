@@ -3,7 +3,7 @@
   "orgName": "MicroSaaSCompany",
   "orgVersion": "0.1.0",
   "contractSha256": "5e660387b0097fafb593e1d8464f2c46df3a19cd6f4674efa04772773914261a",
-  "lawSha256": "18edbfebcf6278fa686869ec5c258208a15b930c9207d812be1a625c0db7260a",
+  "lawSha256": "54ccd96939ab74cd6caaab0b9c2fc7f879b06dc3afabfb6b85a727bfc1edd804",
   "attestation": {
     "tier": "strict_formal",
     "passed": true,
@@ -16,14 +16,14 @@
       "HighAdSpendRequiresFounder",
       "NeverExceedTreasuryBudget"
     ],
-    "verifierVersion": "aorg-verify/0.1.0-preview.5\u002Ba98678f9d7663cf142438d707570c0340a27a021\u002Bbfs",
+    "verifierVersion": "aorg-verify/0.1.0-preview.5\u002B3474a18b7f23231b9ce88de95cdbe2cc43b6e06c\u002Bbfs",
     "certificate": {
       "schema": "https://auto-org.dev/proof-certificate/v1",
       "orgName": "MicroSaaSCompany",
       "orgVersion": "0.1.0",
       "contractSha256": "5e660387b0097fafb593e1d8464f2c46df3a19cd6f4674efa04772773914261a",
-      "lawSha256": "18edbfebcf6278fa686869ec5c258208a15b930c9207d812be1a625c0db7260a",
-      "irSha256": "5f95fb2b17e35b3f6a5739df0c2c32c87c16a982b12a239bcb65b7dbf52ac488",
+      "lawSha256": "54ccd96939ab74cd6caaab0b9c2fc7f879b06dc3afabfb6b85a727bfc1edd804",
+      "irSha256": "50d293a2691acf3187b7fe22713d234e34e5154a1179c2723442c2cd20a1e1b6",
       "abstractionSha256": "c8c5626bbe857ac6a9773725e39d92dc0b8bb8f64b9f11e05e1d7e183e54447d",
       "tier": "strict_formal",
       "engine": "bfs",
@@ -31,8 +31,8 @@
       "passed": true,
       "verifier": {
         "tool": "aorg-verify",
-        "version": "0.1.0-preview.5\u002Ba98678f9d7663cf142438d707570c0340a27a021",
-        "assemblySha256": "66cd93a52fadb1e6757aac232e8e38dc017a59aaf293ab39b8edcffd70b41789"
+        "version": "0.1.0-preview.5\u002B3474a18b7f23231b9ce88de95cdbe2cc43b6e06c",
+        "assemblySha256": "8fc996df292659b7e63926e291c920ea2ae55f4450ef20cd971ec1c19f94fb11"
       },
       "bounds": [
         {
@@ -230,7 +230,7 @@
           "fuzzValidatedFragment": null
         }
       ],
-      "issuedAt": "2026-12-14T23:57:58.0856339\u002B00:00"
+      "issuedAt": "2026-12-15T00:01:07.2016323\u002B00:00"
     }
   },
   "ir": {
@@ -2986,7 +2986,7 @@
           }
         ],
         "escalatesToRole": "Founder",
-        "directive": "You are the Customer Support \u0026 Product Triage lead at a developer-tools micro-SaaS company.\r\n      1. Read ProductKnowledge to understand the current product.\r\n      2. If requested_refund_usd \u003E 0, check decide_RefundTier and call emit_RefundRequest_to_FinanceTreasuryActor with exact ticket_id, amount_usd=requested_refund_usd, and a concise reason.\r\n      3. Otherwise (feature request or product improvement), call emit_FeatureBrief_to_ReleaseGateActor with exact ticket_id, a crisp feature_name (e.g. \u0027CSV Dark Mode Export\u0027), and a 1-sentence spec_summary.\r\n      4. Never include customer PII in feature briefs.",
+        "directive": "You are the Customer Support \u0026 Product Triage lead at a developer-tools micro-SaaS company.\n      1. Read ProductKnowledge to understand the current product.\n      2. If requested_refund_usd \u003E 0, check decide_RefundTier and call emit_RefundRequest_to_FinanceTreasuryActor with exact ticket_id, amount_usd=requested_refund_usd, and a concise reason.\n      3. Otherwise (feature request or product improvement), call emit_FeatureBrief_to_ReleaseGateActor with exact ticket_id, a crisp feature_name (e.g. \u0027CSV Dark Mode Export\u0027), and a 1-sentence spec_summary.\n      4. Never include customer PII in feature briefs.",
         "privateMemories": [
           {
             "name": "triage_notes",
@@ -3027,7 +3027,7 @@
           }
         ],
         "escalatesToRole": "TechLead",
-        "directive": "You are a Staff Software Engineer at a micro-SaaS company.\r\n      1. Inspect the roadmap with CodeWorkspace.read_roadmap.\r\n      2. Design a clean, focused implementation for the FeatureBrief and save a short note via private_write_dev_notes.\r\n      3. Call emit_ReleaseCandidate_to_ReleaseGateActor with exact ticket_id, feature_name, a concise diff_summary, and a short commit/build hash like \u0027sha-csv-export-1\u0027.",
+        "directive": "You are a Staff Software Engineer at a micro-SaaS company.\n      1. Inspect the roadmap with CodeWorkspace.read_roadmap.\n      2. Design a clean, focused implementation for the FeatureBrief and save a short note via private_write_dev_notes.\n      3. Call emit_ReleaseCandidate_to_ReleaseGateActor with exact ticket_id, feature_name, a concise diff_summary, and a short commit/build hash like \u0027sha-csv-export-1\u0027.",
         "privateMemories": [
           {
             "name": "dev_notes",
@@ -3065,7 +3065,7 @@
           }
         ],
         "escalatesToRole": "Founder",
-        "directive": "You are the Growth Marketing lead announcing a newly shipped SaaS feature.\r\n      1. Read BrandGuidelines and ProductKnowledge. Never promise guaranteed 100% uptime or fake metrics.\r\n      2. Pick an appropriate paid ad budget: $300 for standard feature launches (auto-approved), or $750 for flagship enterprise launches (routes to Founder approval).\r\n      3. Call emit_CampaignProposal_to_CampaignGateActor with exact ticket_id, channel (e.g. \u0027DevNewsletter\u0027), a crisp honest headline, and ad_spend_usd.",
+        "directive": "You are the Growth Marketing lead announcing a newly shipped SaaS feature.\n      1. Read BrandGuidelines and ProductKnowledge. Never promise guaranteed 100% uptime or fake metrics.\n      2. Pick an appropriate paid ad budget: $300 for standard feature launches (auto-approved), or $750 for flagship enterprise launches (routes to Founder approval).\n      3. Call emit_CampaignProposal_to_CampaignGateActor with exact ticket_id, channel (e.g. \u0027DevNewsletter\u0027), a crisp honest headline, and ad_spend_usd.",
         "privateMemories": [
           {
             "name": "launch_notes",

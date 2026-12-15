@@ -352,6 +352,19 @@ public sealed class ProofCertificateTests
     }
 
     [Fact]
+    public void BundleHashes_DoNotDependOnTheSourceCheckoutsLineEndings()
+    {
+        const string src = "org Multi version \"1.0.0\" {\n  msg Ping(id: Id)\n  role Boss { sla: 1h on_timeout -> default_reject }\n" +
+            "  agent A {\n    harness { model: tier(\"m\"), max_turns: 2 }\n    tools: []\n    decisions: []\n    receives: [Ping]\n    emits: []\n" +
+            "    escalates_to: Boss\n    directive: \"\"\"\n      line one\n      line two\n    \"\"\"\n  }\n}\n";
+        var lf = AorgParser.Parse(src);
+        var crlf = AorgParser.Parse(src.Replace("\n", "\r\n"));
+        Assert.Equal(OrgBundle.ComputeHashes(lf), OrgBundle.ComputeHashes(crlf));
+        Assert.Equal(OrgBundle.ComputeIrSha256(lf), OrgBundle.ComputeIrSha256(crlf));
+        Assert.DoesNotContain("\r", crlf.Agents.Single().Directive);
+    }
+
+    [Fact]
     public void CanonicalJson_MatchesCrossRuntimeGoldenVector()
     {
         // Same vector is asserted by src/python/autoorg-core/tests/test_proof_certificates.py.

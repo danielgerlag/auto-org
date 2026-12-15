@@ -3,7 +3,7 @@
   "orgName": "MiniSoftwareFactory",
   "orgVersion": "0.1.0",
   "contractSha256": "67526d9c5878191fa32d0c32a4be6734e2e731e3ed891ec9bd4382209885c647",
-  "lawSha256": "7e23ee7a98f115c8fa1a7a41e8532f2043772875ce57d3c39048653974520cc8",
+  "lawSha256": "b6190e9930c0eb71b4b1083cdaf43897b439cdac30209afd3e6f8d2d080d12a3",
   "attestation": {
     "tier": "strict_formal",
     "passed": true,
@@ -14,14 +14,14 @@
       "HighRiskRequiresTechLeadOnExactHash",
       "NoTaskWedgedSilently"
     ],
-    "verifierVersion": "aorg-verify/0.1.0-preview.5\u002Ba98678f9d7663cf142438d707570c0340a27a021\u002Bbfs",
+    "verifierVersion": "aorg-verify/0.1.0-preview.5\u002B3474a18b7f23231b9ce88de95cdbe2cc43b6e06c\u002Bbfs",
     "certificate": {
       "schema": "https://auto-org.dev/proof-certificate/v1",
       "orgName": "MiniSoftwareFactory",
       "orgVersion": "0.1.0",
       "contractSha256": "67526d9c5878191fa32d0c32a4be6734e2e731e3ed891ec9bd4382209885c647",
-      "lawSha256": "7e23ee7a98f115c8fa1a7a41e8532f2043772875ce57d3c39048653974520cc8",
-      "irSha256": "19c3d4d29c6eef5c84db0ed5e77901fc1ed76cf585acebada71bc504f09f94f0",
+      "lawSha256": "b6190e9930c0eb71b4b1083cdaf43897b439cdac30209afd3e6f8d2d080d12a3",
+      "irSha256": "3b6ec1225f43695d4db35a8df14f14a514950132256b65514ca981e0f9735445",
       "abstractionSha256": "12ba2c4443d2c11067950d5516d43ae745d0e179cf90a75fc248fc50a8d77c71",
       "tier": "strict_formal",
       "engine": "bfs",
@@ -29,8 +29,8 @@
       "passed": true,
       "verifier": {
         "tool": "aorg-verify",
-        "version": "0.1.0-preview.5\u002Ba98678f9d7663cf142438d707570c0340a27a021",
-        "assemblySha256": "66cd93a52fadb1e6757aac232e8e38dc017a59aaf293ab39b8edcffd70b41789"
+        "version": "0.1.0-preview.5\u002B3474a18b7f23231b9ce88de95cdbe2cc43b6e06c",
+        "assemblySha256": "8fc996df292659b7e63926e291c920ea2ae55f4450ef20cd971ec1c19f94fb11"
       },
       "bounds": [
         {
@@ -188,7 +188,7 @@
           "fuzzValidatedFragment": null
         }
       ],
-      "issuedAt": "2026-12-14T23:58:10.4091801\u002B00:00"
+      "issuedAt": "2026-12-15T00:01:10.3789232\u002B00:00"
     }
   },
   "ir": {
@@ -2068,7 +2068,7 @@
           }
         ],
         "escalatesToRole": "TechLead",
-        "directive": "You implement clean, self-contained C# solutions inside your isolated task sandbox.\r\n      1. Follow every rule in ArchitectureRules and EngineeringLessons memory.\r\n      2. Write Solution.cs (implementation \u002B static RunSelfTests() method throwing on any assertion failure) using WorkspaceSandbox_write_code with path=\u0027Solution.cs\u0027.\r\n      3. Call WorkspaceSandbox_compute_hash to obtain the exact SHA-256 diff_hash of your workspace.\r\n      4. If this is a retry (rev \u003E 1), propose a concise lesson via propose_memory_EngineeringLessons explaining the root cause you fixed.\r\n      5. Emit PatchSubmitted to MergeGateActor with the exact task_id, rev, diff_hash, and summary.",
+        "directive": "You implement clean, self-contained C# solutions inside your isolated task sandbox.\n      1. Follow every rule in ArchitectureRules and EngineeringLessons memory.\n      2. Write Solution.cs (implementation \u002B static RunSelfTests() method throwing on any assertion failure) using WorkspaceSandbox_write_code with path=\u0027Solution.cs\u0027.\n      3. Call WorkspaceSandbox_compute_hash to obtain the exact SHA-256 diff_hash of your workspace.\n      4. If this is a retry (rev \u003E 1), propose a concise lesson via propose_memory_EngineeringLessons explaining the root cause you fixed.\n      5. Emit PatchSubmitted to MergeGateActor with the exact task_id, rev, diff_hash, and summary.",
         "privateMemories": [],
         "threadByField": null,
         "maxTokens": null,
@@ -2110,7 +2110,7 @@
           }
         ],
         "escalatesToRole": "TechLead",
-        "directive": "You are an independent adversarial code reviewer running on a separate model family to eliminate correlated blind spots.\r\n      1. Call WorkspaceSandbox_read_code (path=\u0027Solution.cs\u0027) and WorkspaceSandbox_compute_hash to verify the code matches diff_hash.\r\n      2. Audit edge cases, overflow/null/empty handling, security invariants, and whether RunSelfTests() thoroughly tests boundary cases.\r\n      3. Only approve (approved=true) if both implementation and boundary tests are genuinely solid; otherwise set approved=false with actionable notes.\r\n      4. Call emit_ReviewVerdict_to_MergeGateActor with exact task_id, rev, diff_hash, approved, and notes.",
+        "directive": "You are an independent adversarial code reviewer running on a separate model family to eliminate correlated blind spots.\n      1. Call WorkspaceSandbox_read_code (path=\u0027Solution.cs\u0027) and WorkspaceSandbox_compute_hash to verify the code matches diff_hash.\n      2. Audit edge cases, overflow/null/empty handling, security invariants, and whether RunSelfTests() thoroughly tests boundary cases.\n      3. Only approve (approved=true) if both implementation and boundary tests are genuinely solid; otherwise set approved=false with actionable notes.\n      4. Call emit_ReviewVerdict_to_MergeGateActor with exact task_id, rev, diff_hash, approved, and notes.",
         "privateMemories": [],
         "threadByField": null,
         "maxTokens": null,

@@ -3,7 +3,7 @@
   "orgName": "GitKnowledgeDesk",
   "orgVersion": "1.0.0",
   "contractSha256": "3cae62f56c0159fda0a8eec1220e76c17d04bb96abcd2ccf2e76a6b7cf318e27",
-  "lawSha256": "693be3fa85d430373450dc5cdfc1a72ca98495b33ab1228081f93ee944f3d9a6",
+  "lawSha256": "0a2dfbf110a369c33e1f274b187aab49724fb3eff84d2ec0e5836ca9cfcc404e",
   "attestation": {
     "tier": "strict_formal",
     "passed": true,
@@ -12,14 +12,14 @@
     "propertiesProved": [
       "NonNegativePublished"
     ],
-    "verifierVersion": "aorg-verify/0.1.0-preview.5\u002Ba98678f9d7663cf142438d707570c0340a27a021\u002Bbfs",
+    "verifierVersion": "aorg-verify/0.1.0-preview.5\u002B3474a18b7f23231b9ce88de95cdbe2cc43b6e06c\u002Bbfs",
     "certificate": {
       "schema": "https://auto-org.dev/proof-certificate/v1",
       "orgName": "GitKnowledgeDesk",
       "orgVersion": "1.0.0",
       "contractSha256": "3cae62f56c0159fda0a8eec1220e76c17d04bb96abcd2ccf2e76a6b7cf318e27",
-      "lawSha256": "693be3fa85d430373450dc5cdfc1a72ca98495b33ab1228081f93ee944f3d9a6",
-      "irSha256": "c42d3923b04784ab0a5e3d8c39628179c6902f941f7a798964b5056a25201536",
+      "lawSha256": "0a2dfbf110a369c33e1f274b187aab49724fb3eff84d2ec0e5836ca9cfcc404e",
+      "irSha256": "2dbb1882f1d6fc5e847514066440c995a02753333344e189f9be2a08c0a5d83a",
       "abstractionSha256": "144e1479cc08e53621ad32c8d6b4c93caa8c9f5e85e2c4b25d77d527ac5380a9",
       "tier": "strict_formal",
       "engine": "bfs",
@@ -27,8 +27,8 @@
       "passed": true,
       "verifier": {
         "tool": "aorg-verify",
-        "version": "0.1.0-preview.5\u002Ba98678f9d7663cf142438d707570c0340a27a021",
-        "assemblySha256": "66cd93a52fadb1e6757aac232e8e38dc017a59aaf293ab39b8edcffd70b41789"
+        "version": "0.1.0-preview.5\u002B3474a18b7f23231b9ce88de95cdbe2cc43b6e06c",
+        "assemblySha256": "8fc996df292659b7e63926e291c920ea2ae55f4450ef20cd971ec1c19f94fb11"
       },
       "bounds": [
         {
@@ -119,7 +119,7 @@
           "fuzzValidatedFragment": null
         }
       ],
-      "issuedAt": "2026-12-14T23:57:47.4369407\u002B00:00"
+      "issuedAt": "2026-12-15T00:00:57.4913158\u002B00:00"
     }
   },
   "ir": {
@@ -323,7 +323,7 @@
           }
         ],
         "escalatesToRole": "KnowledgeSteward",
-        "directive": "Search OrgKnowledge using your graph tools, propose any durable new lessons\r\n      into quarantine, and emit PublishKnowledge to StewardActor.",
+        "directive": "Search OrgKnowledge using your graph tools, propose any durable new lessons\n      into quarantine, and emit PublishKnowledge to StewardActor.",
         "privateMemories": [],
         "threadByField": null,
         "maxTokens": null,

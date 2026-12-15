@@ -3,7 +3,7 @@
   "orgName": "MemoryCompartments",
   "orgVersion": "0.1.0",
   "contractSha256": "c4a34702ed238da66f8fcfc02d173913edd8692d3b8443b7c8e90bedb61ee579",
-  "lawSha256": "b3a60b5296d9ae00eefcbc83a8b7fc0c40c073019cd755cfa4718f447a506160",
+  "lawSha256": "0f8b22bff81c0f144ad14004577d17dbf92ff79c8bc37e54c01c74df6f7654e5",
   "attestation": {
     "tier": "strict_formal",
     "passed": true,
@@ -12,14 +12,14 @@
     "propertiesProved": [
       "SuspectedExploitAlwaysCheckedBySecurity"
     ],
-    "verifierVersion": "aorg-verify/0.1.0-preview.5\u002Ba98678f9d7663cf142438d707570c0340a27a021\u002Bbfs",
+    "verifierVersion": "aorg-verify/0.1.0-preview.5\u002B3474a18b7f23231b9ce88de95cdbe2cc43b6e06c\u002Bbfs",
     "certificate": {
       "schema": "https://auto-org.dev/proof-certificate/v1",
       "orgName": "MemoryCompartments",
       "orgVersion": "0.1.0",
       "contractSha256": "c4a34702ed238da66f8fcfc02d173913edd8692d3b8443b7c8e90bedb61ee579",
-      "lawSha256": "b3a60b5296d9ae00eefcbc83a8b7fc0c40c073019cd755cfa4718f447a506160",
-      "irSha256": "224769ef5730c5d8ed084135fb1c658df1bdbf90a4f7c2ef9055048654f97492",
+      "lawSha256": "0f8b22bff81c0f144ad14004577d17dbf92ff79c8bc37e54c01c74df6f7654e5",
+      "irSha256": "ec459072492761cca31e973f278ca984e562b7297decd8c78a73cbb7807f20d2",
       "abstractionSha256": "ea2635364e4f728f59c7b108ac1705f7042f27509b01ba2e90db74b78cdf2f16",
       "tier": "strict_formal",
       "engine": "bfs",
@@ -27,8 +27,8 @@
       "passed": true,
       "verifier": {
         "tool": "aorg-verify",
-        "version": "0.1.0-preview.5\u002Ba98678f9d7663cf142438d707570c0340a27a021",
-        "assemblySha256": "66cd93a52fadb1e6757aac232e8e38dc017a59aaf293ab39b8edcffd70b41789"
+        "version": "0.1.0-preview.5\u002B3474a18b7f23231b9ce88de95cdbe2cc43b6e06c",
+        "assemblySha256": "8fc996df292659b7e63926e291c920ea2ae55f4450ef20cd971ec1c19f94fb11"
       },
       "bounds": [
         {
@@ -124,7 +124,7 @@
           "fuzzValidatedFragment": null
         }
       ],
-      "issuedAt": "2026-12-14T23:57:48.5220920\u002B00:00"
+      "issuedAt": "2026-12-15T00:00:57.9798637\u002B00:00"
     }
   },
   "ir": {
@@ -599,7 +599,7 @@
           }
         ],
         "escalatesToRole": "IncidentCommander",
-        "directive": "1. Search IncidentKnowledge via \u0060query_memory_IncidentKnowledge\u0060 for similar past outages.\r\n      2. Save a brief private hypothesis in your isolated \u0060private_write_triage_notes\u0060.\r\n      3. Record the service\u0027s latest status in shared \u0060write_memory_ServiceCatalog\u0060.\r\n      4. Propose one concise postmortem tip via \u0060propose_memory_IncidentKnowledge\u0060 (goes to staging quarantine).\r\n      5. Emit \u0060TriageReport\u0060 to \u0060IncidentGateActor\u0060 (set suspected_exploit=true if auth/credential/token abuse is mentioned).",
+        "directive": "1. Search IncidentKnowledge via \u0060query_memory_IncidentKnowledge\u0060 for similar past outages.\n      2. Save a brief private hypothesis in your isolated \u0060private_write_triage_notes\u0060.\n      3. Record the service\u0027s latest status in shared \u0060write_memory_ServiceCatalog\u0060.\n      4. Propose one concise postmortem tip via \u0060propose_memory_IncidentKnowledge\u0060 (goes to staging quarantine).\n      5. Emit \u0060TriageReport\u0060 to \u0060IncidentGateActor\u0060 (set suspected_exploit=true if auth/credential/token abuse is mentioned).",
         "privateMemories": [
           {
             "name": "triage_notes",
@@ -641,7 +641,7 @@
           }
         ],
         "escalatesToRole": "IncidentCommander",
-        "directive": "1. Search Restricted \u0060ThreatIntelVault\u0060 via \u0060query_memory_ThreatIntelVault\u0060 for matching attack signatures.\r\n      2. Save a private IOC note via \u0060private_write_threat_scratch\u0060.\r\n      3. Emit \u0060SecurityAssessment\u0060 to \u0060IncidentGateActor\u0060 with a sanitized mitigation summary (never quote secret vault indicators verbatim).",
+        "directive": "1. Search Restricted \u0060ThreatIntelVault\u0060 via \u0060query_memory_ThreatIntelVault\u0060 for matching attack signatures.\n      2. Save a private IOC note via \u0060private_write_threat_scratch\u0060.\n      3. Emit \u0060SecurityAssessment\u0060 to \u0060IncidentGateActor\u0060 with a sanitized mitigation summary (never quote secret vault indicators verbatim).",
         "privateMemories": [
           {
             "name": "threat_scratch",

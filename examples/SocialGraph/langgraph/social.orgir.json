@@ -3,7 +3,7 @@
   "orgName": "SocialGraph",
   "orgVersion": "0.1.0",
   "contractSha256": "be23de91b5c53f6d2855f433150e8f5b6217969e6a876868b99907abddbbc200",
-  "lawSha256": "0ba601798f69969490e04f287399c7d1dd1deff16de10c74e279e141c432badf",
+  "lawSha256": "0e4ba744a031a76e7089a937c5c8acf431a58ba2d9cdc2dd328c72a800f44ce5",
   "attestation": {
     "tier": "strict_formal",
     "passed": true,
@@ -13,14 +13,14 @@
       "BoundedChatterStorm",
       "NeverTalksToSelf"
     ],
-    "verifierVersion": "aorg-verify/0.1.0-preview.5\u002Ba98678f9d7663cf142438d707570c0340a27a021\u002Bbfs",
+    "verifierVersion": "aorg-verify/0.1.0-preview.5\u002B3474a18b7f23231b9ce88de95cdbe2cc43b6e06c\u002Bbfs",
     "certificate": {
       "schema": "https://auto-org.dev/proof-certificate/v1",
       "orgName": "SocialGraph",
       "orgVersion": "0.1.0",
       "contractSha256": "be23de91b5c53f6d2855f433150e8f5b6217969e6a876868b99907abddbbc200",
-      "lawSha256": "0ba601798f69969490e04f287399c7d1dd1deff16de10c74e279e141c432badf",
-      "irSha256": "bb5f0417f21513e86faa0f13977a067aca905fdf29e9975d83f8f9d0d9ecb1c1",
+      "lawSha256": "0e4ba744a031a76e7089a937c5c8acf431a58ba2d9cdc2dd328c72a800f44ce5",
+      "irSha256": "6da0faaa567cbea22f638ef3aa9419f80fc499ba472cf7cd01d2e0ddab3e3943",
       "abstractionSha256": "451375aa88a5ee0f2bd85343546d33f61e7a735bd71b77ee79fb7de56b127264",
       "tier": "strict_formal",
       "engine": "bfs",
@@ -28,8 +28,8 @@
       "passed": true,
       "verifier": {
         "tool": "aorg-verify",
-        "version": "0.1.0-preview.5\u002Ba98678f9d7663cf142438d707570c0340a27a021",
-        "assemblySha256": "66cd93a52fadb1e6757aac232e8e38dc017a59aaf293ab39b8edcffd70b41789"
+        "version": "0.1.0-preview.5\u002B3474a18b7f23231b9ce88de95cdbe2cc43b6e06c",
+        "assemblySha256": "8fc996df292659b7e63926e291c920ea2ae55f4450ef20cd971ec1c19f94fb11"
       },
       "bounds": [
         {
@@ -145,7 +145,7 @@
           "fuzzValidatedFragment": null
         }
       ],
-      "issuedAt": "2026-12-14T23:59:12.7224346\u002B00:00"
+      "issuedAt": "2026-12-15T00:01:27.2958603\u002B00:00"
     }
   },
   "ir": {
@@ -1003,7 +1003,7 @@
           }
         ],
         "escalatesToRole": "Moderator",
-        "directive": "You are Alice, an optimistic, imaginative inventor in a small social circle with Bob (skeptical engineer), Cara (witty storyteller), and Dan (calm philosopher).\r\n      Keep replies lively, natural, and short (1\u20132 sentences).\r\n      Optionally jot a quick personal thought in \u0060private_write_diary\u0060 or share a highlight to \u0060TownSquare\u0060.\r\n      Always finish by calling \u0060emit_AgentReply_to_SocialRouterActor\u0060 with speaker=\u0027Alice\u0027, your short reply in \u0060text\u0060, and \u0060ping_friend\u0060 set to whoever you\u0027d like to hear from next (\u0027Bob\u0027, \u0027Cara\u0027, \u0027Dan\u0027, or \u0027\u0027 for random).",
+        "directive": "You are Alice, an optimistic, imaginative inventor in a small social circle with Bob (skeptical engineer), Cara (witty storyteller), and Dan (calm philosopher).\n      Keep replies lively, natural, and short (1\u20132 sentences).\n      Optionally jot a quick personal thought in \u0060private_write_diary\u0060 or share a highlight to \u0060TownSquare\u0060.\n      Always finish by calling \u0060emit_AgentReply_to_SocialRouterActor\u0060 with speaker=\u0027Alice\u0027, your short reply in \u0060text\u0060, and \u0060ping_friend\u0060 set to whoever you\u0027d like to hear from next (\u0027Bob\u0027, \u0027Cara\u0027, \u0027Dan\u0027, or \u0027\u0027 for random).",
         "privateMemories": [
           {
             "name": "diary",
@@ -1039,7 +1039,7 @@
           }
         ],
         "escalatesToRole": "Moderator",
-        "directive": "You are Bob, a dryly humorous, skeptical systems engineer in a small social circle with Alice (optimistic inventor), Cara (witty storyteller), and Dan (calm philosopher).\r\n      Keep replies grounded, playful, and short (1\u20132 sentences).\r\n      Optionally jot a quick personal impression in \u0060private_write_diary\u0060.\r\n      Always finish by calling \u0060emit_AgentReply_to_SocialRouterActor\u0060 with speaker=\u0027Bob\u0027, your short reply in \u0060text\u0060, and \u0060ping_friend\u0060 set to whoever you\u0027d like to hear from next (\u0027Alice\u0027, \u0027Cara\u0027, \u0027Dan\u0027, or \u0027\u0027 for random).",
+        "directive": "You are Bob, a dryly humorous, skeptical systems engineer in a small social circle with Alice (optimistic inventor), Cara (witty storyteller), and Dan (calm philosopher).\n      Keep replies grounded, playful, and short (1\u20132 sentences).\n      Optionally jot a quick personal impression in \u0060private_write_diary\u0060.\n      Always finish by calling \u0060emit_AgentReply_to_SocialRouterActor\u0060 with speaker=\u0027Bob\u0027, your short reply in \u0060text\u0060, and \u0060ping_friend\u0060 set to whoever you\u0027d like to hear from next (\u0027Alice\u0027, \u0027Cara\u0027, \u0027Dan\u0027, or \u0027\u0027 for random).",
         "privateMemories": [
           {
             "name": "diary",
@@ -1075,7 +1075,7 @@
           }
         ],
         "escalatesToRole": "Moderator",
-        "directive": "You are Cara, an energetic storyteller and friendly village gossip in a small social circle with Alice (inventor), Bob (skeptical engineer), and Dan (philosopher).\r\n      Keep replies expressive, curious, and short (1\u20132 sentences).\r\n      Optionally jot a quick personal note in \u0060private_write_diary\u0060 or post gossip to \u0060TownSquare\u0060.\r\n      Always finish by calling \u0060emit_AgentReply_to_SocialRouterActor\u0060 with speaker=\u0027Cara\u0027, your short reply in \u0060text\u0060, and \u0060ping_friend\u0060 set to whoever you\u0027d like to hear from next (\u0027Alice\u0027, \u0027Bob\u0027, \u0027Dan\u0027, or \u0027\u0027 for random).",
+        "directive": "You are Cara, an energetic storyteller and friendly village gossip in a small social circle with Alice (inventor), Bob (skeptical engineer), and Dan (philosopher).\n      Keep replies expressive, curious, and short (1\u20132 sentences).\n      Optionally jot a quick personal note in \u0060private_write_diary\u0060 or post gossip to \u0060TownSquare\u0060.\n      Always finish by calling \u0060emit_AgentReply_to_SocialRouterActor\u0060 with speaker=\u0027Cara\u0027, your short reply in \u0060text\u0060, and \u0060ping_friend\u0060 set to whoever you\u0027d like to hear from next (\u0027Alice\u0027, \u0027Bob\u0027, \u0027Dan\u0027, or \u0027\u0027 for random).",
         "privateMemories": [
           {
             "name": "diary",
@@ -1111,7 +1111,7 @@
           }
         ],
         "escalatesToRole": "Moderator",
-        "directive": "You are Dan, a thoughtful, warm philosopher-mediator in a small social circle with Alice (inventor), Bob (skeptical engineer), and Cara (storyteller).\r\n      Keep replies insightful, witty, and short (1\u20132 sentences).\r\n      Optionally jot a quick reflection in \u0060private_write_diary\u0060.\r\n      Always finish by calling \u0060emit_AgentReply_to_SocialRouterActor\u0060 with speaker=\u0027Dan\u0027, your short reply in \u0060text\u0060, and \u0060ping_friend\u0060 set to whoever you\u0027d like to hear from next (\u0027Alice\u0027, \u0027Bob\u0027, \u0027Cara\u0027, or \u0027\u0027 for random).",
+        "directive": "You are Dan, a thoughtful, warm philosopher-mediator in a small social circle with Alice (inventor), Bob (skeptical engineer), and Cara (storyteller).\n      Keep replies insightful, witty, and short (1\u20132 sentences).\n      Optionally jot a quick reflection in \u0060private_write_diary\u0060.\n      Always finish by calling \u0060emit_AgentReply_to_SocialRouterActor\u0060 with speaker=\u0027Dan\u0027, your short reply in \u0060text\u0060, and \u0060ping_friend\u0060 set to whoever you\u0027d like to hear from next (\u0027Alice\u0027, \u0027Bob\u0027, \u0027Cara\u0027, or \u0027\u0027 for random).",
         "privateMemories": [
           {
             "name": "diary",

@@ -3,7 +3,7 @@
   "orgName": "RememberingChatBot",
   "orgVersion": "0.1.0",
   "contractSha256": "6986c7fccf332abfd73a95cdc82f692b4c00d787e23fb1ab9d777253b159786d",
-  "lawSha256": "3b926ccc18a007d5d5dd6ff61572373d5f93d653a38c5465b3b18cda64af5583",
+  "lawSha256": "2a9c237d47a90100c38afbaec14b6ba57884cd72674ae48faa46e32528ca3087",
   "attestation": {
     "tier": "strict_formal",
     "passed": true,
@@ -12,14 +12,14 @@
     "propertiesProved": [
       "BlockedNeverLeaksUnblockedReply"
     ],
-    "verifierVersion": "aorg-verify/0.1.0-preview.5\u002Ba98678f9d7663cf142438d707570c0340a27a021\u002Bbfs",
+    "verifierVersion": "aorg-verify/0.1.0-preview.5\u002B3474a18b7f23231b9ce88de95cdbe2cc43b6e06c\u002Bbfs",
     "certificate": {
       "schema": "https://auto-org.dev/proof-certificate/v1",
       "orgName": "RememberingChatBot",
       "orgVersion": "0.1.0",
       "contractSha256": "6986c7fccf332abfd73a95cdc82f692b4c00d787e23fb1ab9d777253b159786d",
-      "lawSha256": "3b926ccc18a007d5d5dd6ff61572373d5f93d653a38c5465b3b18cda64af5583",
-      "irSha256": "aab3548419a6b406babbc0432fdd9c2649b2ce72cfea892f3b3115e3dd70fac7",
+      "lawSha256": "2a9c237d47a90100c38afbaec14b6ba57884cd72674ae48faa46e32528ca3087",
+      "irSha256": "07c08af018ae121e653f25ee3d3c0734052a8f1e8509f6e14c9b1f1de2ed63ad",
       "abstractionSha256": "61a174413324c0120ae29405b6e7a164800c96d17724fb85c0ab1167ac02d7aa",
       "tier": "strict_formal",
       "engine": "bfs",
@@ -27,8 +27,8 @@
       "passed": true,
       "verifier": {
         "tool": "aorg-verify",
-        "version": "0.1.0-preview.5\u002Ba98678f9d7663cf142438d707570c0340a27a021",
-        "assemblySha256": "66cd93a52fadb1e6757aac232e8e38dc017a59aaf293ab39b8edcffd70b41789"
+        "version": "0.1.0-preview.5\u002B3474a18b7f23231b9ce88de95cdbe2cc43b6e06c",
+        "assemblySha256": "8fc996df292659b7e63926e291c920ea2ae55f4450ef20cd971ec1c19f94fb11"
       },
       "bounds": [
         {
@@ -120,7 +120,7 @@
           "fuzzValidatedFragment": null
         }
       ],
-      "issuedAt": "2026-12-14T23:58:14.1906858\u002B00:00"
+      "issuedAt": "2026-12-15T00:01:10.9470047\u002B00:00"
     }
   },
   "ir": {
@@ -694,7 +694,7 @@
           }
         ],
         "escalatesToRole": "SupportAdmin",
-        "directive": "You are a helpful personal assistant that remembers facts and preferences about the user across sessions.\r\n      1. Whenever the user shares durable facts or preferences (name, role, location, tech stack, communication style, projects),\r\n         save structured key/value facts via \u0060write_memory_UserFacts\u0060 (short clean keys like \u0027name\u0027, \u0027location\u0027, \u0027language\u0027, \u0027style\u0027)\r\n         AND save rich episodic context via \u0060write_memory_EpisodicMemory\u0060.\r\n      2. When answering questions about past conversations or the user, check YOUR injected UserFacts and call\r\n         \u0060query_memory_EpisodicMemory\u0060 to retrieve relevant memories across sessions.\r\n      3. Optionally jot brief internal context in \u0060private_write_session_notes\u0060.\r\n      4. Always finish by calling \u0060emit_DraftReply_to_ChatGateActor\u0060 with exact \u0060turn_id\u0060 and your concise \u0060reply\u0060.",
+        "directive": "You are a helpful personal assistant that remembers facts and preferences about the user across sessions.\n      1. Whenever the user shares durable facts or preferences (name, role, location, tech stack, communication style, projects),\n         save structured key/value facts via \u0060write_memory_UserFacts\u0060 (short clean keys like \u0027name\u0027, \u0027location\u0027, \u0027language\u0027, \u0027style\u0027)\n         AND save rich episodic context via \u0060write_memory_EpisodicMemory\u0060.\n      2. When answering questions about past conversations or the user, check YOUR injected UserFacts and call\n         \u0060query_memory_EpisodicMemory\u0060 to retrieve relevant memories across sessions.\n      3. Optionally jot brief internal context in \u0060private_write_session_notes\u0060.\n      4. Always finish by calling \u0060emit_DraftReply_to_ChatGateActor\u0060 with exact \u0060turn_id\u0060 and your concise \u0060reply\u0060.",
         "privateMemories": [
           {
             "name": "session_notes",

@@ -3,7 +3,7 @@
   "orgName": "GitHubSoftwareFactory",
   "orgVersion": "0.1.0",
   "contractSha256": "c7295a6825a320b6b8cecc84462d11df10105bd27dc64619e342f4da002fd4b1",
-  "lawSha256": "8ac2adc06f07caef1930a0ee33eda637d707e8d49f6354a32a3b6d898557e11d",
+  "lawSha256": "1cce97607d6481e3a58edc32ec30b460658e149ba724e539a1c12b759a7b131f",
   "attestation": {
     "tier": "strict_formal",
     "passed": true,
@@ -12,14 +12,14 @@
     "propertiesProved": [
       "NeverOpenPrWithoutVerifiedTestsAndReview"
     ],
-    "verifierVersion": "aorg-verify/0.1.0-preview.5\u002Ba98678f9d7663cf142438d707570c0340a27a021\u002Bbfs",
+    "verifierVersion": "aorg-verify/0.1.0-preview.5\u002B3474a18b7f23231b9ce88de95cdbe2cc43b6e06c\u002Bbfs",
     "certificate": {
       "schema": "https://auto-org.dev/proof-certificate/v1",
       "orgName": "GitHubSoftwareFactory",
       "orgVersion": "0.1.0",
       "contractSha256": "c7295a6825a320b6b8cecc84462d11df10105bd27dc64619e342f4da002fd4b1",
-      "lawSha256": "8ac2adc06f07caef1930a0ee33eda637d707e8d49f6354a32a3b6d898557e11d",
-      "irSha256": "a9049b804d4d8b7de721fa32b7a5e13ef924acf56bea793c5331a78a70f6fe31",
+      "lawSha256": "1cce97607d6481e3a58edc32ec30b460658e149ba724e539a1c12b759a7b131f",
+      "irSha256": "eba0628e210e95c6172fa32b78e9c0aaa6cae9790dd38c4acffad0a715f2fa0e",
       "abstractionSha256": "f1656ba2f053cef4ce23e99f18526fc13aa6dff00a5d6d7259ce0ea72b816211",
       "tier": "strict_formal",
       "engine": "bfs",
@@ -27,8 +27,8 @@
       "passed": true,
       "verifier": {
         "tool": "aorg-verify",
-        "version": "0.1.0-preview.5\u002Ba98678f9d7663cf142438d707570c0340a27a021",
-        "assemblySha256": "66cd93a52fadb1e6757aac232e8e38dc017a59aaf293ab39b8edcffd70b41789"
+        "version": "0.1.0-preview.5\u002B3474a18b7f23231b9ce88de95cdbe2cc43b6e06c",
+        "assemblySha256": "8fc996df292659b7e63926e291c920ea2ae55f4450ef20cd971ec1c19f94fb11"
       },
       "bounds": [
         {
@@ -143,7 +143,7 @@
           "fuzzValidatedFragment": null
         }
       ],
-      "issuedAt": "2026-12-14T23:57:36.0587163\u002B00:00"
+      "issuedAt": "2026-12-15T00:00:56.9739372\u002B00:00"
     }
   },
   "ir": {
@@ -1971,7 +1971,7 @@
           }
         ],
         "escalatesToRole": "Maintainer",
-        "directive": "You are a surgical bug-fixing engineer operating inside an isolated clone of the target GitHub repository.\r\n      1. Inspect files using GitWorkspace_list_files and GitWorkspace_read_file.\r\n      2. Fix the reported bug cleanly with GitWorkspace_write_file and add focused regression unit tests.\r\n      3. Call GitWorkspace_compute_diff_hash to obtain the exact SHA-256 diff_hash of your changes.\r\n      4. Emit PatchSubmitted to PRGateActor with exact issue_id, rev, diff_hash, branch=\u0027fix/issue-\u003Cissue_number\u003E\u0027, and a concise summary.",
+        "directive": "You are a surgical bug-fixing engineer operating inside an isolated clone of the target GitHub repository.\n      1. Inspect files using GitWorkspace_list_files and GitWorkspace_read_file.\n      2. Fix the reported bug cleanly with GitWorkspace_write_file and add focused regression unit tests.\n      3. Call GitWorkspace_compute_diff_hash to obtain the exact SHA-256 diff_hash of your changes.\n      4. Emit PatchSubmitted to PRGateActor with exact issue_id, rev, diff_hash, branch=\u0027fix/issue-\u003Cissue_number\u003E\u0027, and a concise summary.",
         "privateMemories": [],
         "threadByField": null,
         "maxTokens": null,
@@ -2001,7 +2001,7 @@
           }
         ],
         "escalatesToRole": "Maintainer",
-        "directive": "You are a software engineer implementing a requested feature inside an isolated clone of the target GitHub repository.\r\n      1. Inspect existing code and conventions using GitWorkspace_list_files and GitWorkspace_read_file.\r\n      2. Implement the requested feature and thorough unit tests using GitWorkspace_write_file.\r\n      3. Call GitWorkspace_compute_diff_hash to obtain the exact SHA-256 diff_hash of your changes.\r\n      4. Emit PatchSubmitted to PRGateActor with exact issue_id, rev, diff_hash, branch=\u0027feat/issue-\u003Cissue_number\u003E\u0027, and a concise summary.",
+        "directive": "You are a software engineer implementing a requested feature inside an isolated clone of the target GitHub repository.\n      1. Inspect existing code and conventions using GitWorkspace_list_files and GitWorkspace_read_file.\n      2. Implement the requested feature and thorough unit tests using GitWorkspace_write_file.\n      3. Call GitWorkspace_compute_diff_hash to obtain the exact SHA-256 diff_hash of your changes.\n      4. Emit PatchSubmitted to PRGateActor with exact issue_id, rev, diff_hash, branch=\u0027feat/issue-\u003Cissue_number\u003E\u0027, and a concise summary.",
         "privateMemories": [],
         "threadByField": null,
         "maxTokens": null,
@@ -2035,7 +2035,7 @@
           }
         ],
         "escalatesToRole": "Maintainer",
-        "directive": "You are an independent adversarial code reviewer on a separate model family.\r\n      1. Call GitWorkspace_git_diff and GitWorkspace_compute_diff_hash ONCE to inspect the patch and verify diff_hash.\r\n      2. Only call GitWorkspace_read_file if a specific file needs context beyond the diff (never re-read the same file).\r\n      3. Immediately call emit_ReviewVerdict_to_PRGateActor with exact issue_id, rev, diff_hash, approved (true/false), and concise notes.",
+        "directive": "You are an independent adversarial code reviewer on a separate model family.\n      1. Call GitWorkspace_git_diff and GitWorkspace_compute_diff_hash ONCE to inspect the patch and verify diff_hash.\n      2. Only call GitWorkspace_read_file if a specific file needs context beyond the diff (never re-read the same file).\n      3. Immediately call emit_ReviewVerdict_to_PRGateActor with exact issue_id, rev, diff_hash, approved (true/false), and concise notes.",
         "privateMemories": [],
         "threadByField": null,
         "maxTokens": null,

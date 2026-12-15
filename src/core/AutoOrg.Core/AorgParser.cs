@@ -2001,6 +2001,8 @@ public sealed class AorgParser
 
     private static List<Token> Tokenize(string src)
     {
+        // Multi-line strings (agent directives) must not depend on the checkout's line endings: they feed law_sha256.
+        src = src.Replace("\r\n", "\n");
         var tokens = new List<Token>();
         int i = 0, line = 1, lineStart = 0;
         void Add(string kind, string text, int startLine, int startIdx, int startLineStart) =>

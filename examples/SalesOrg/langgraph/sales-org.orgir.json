@@ -3,7 +3,7 @@
   "orgName": "SalesOrg",
   "orgVersion": "0.1.0",
   "contractSha256": "16a95129395a27794494f42df42e2c6ac7c5185d27f857161ef73c996de39709",
-  "lawSha256": "3da0a02da9a4922b52be65d737eb5eb67e80cd81ff3b815b7ee9c9023c8df909",
+  "lawSha256": "faeae4ff68f069b47ff2fb1dcead20c5a72e64882d9c02d0399889c6a9965927",
   "attestation": {
     "tier": "strict_formal",
     "passed": true,
@@ -14,14 +14,14 @@
       "NeverOverDiscount",
       "NeverOversellStock"
     ],
-    "verifierVersion": "aorg-verify/0.1.0-preview.5\u002Ba98678f9d7663cf142438d707570c0340a27a021\u002Bbfs",
+    "verifierVersion": "aorg-verify/0.1.0-preview.5\u002B3474a18b7f23231b9ce88de95cdbe2cc43b6e06c\u002Bbfs",
     "certificate": {
       "schema": "https://auto-org.dev/proof-certificate/v1",
       "orgName": "SalesOrg",
       "orgVersion": "0.1.0",
       "contractSha256": "16a95129395a27794494f42df42e2c6ac7c5185d27f857161ef73c996de39709",
-      "lawSha256": "3da0a02da9a4922b52be65d737eb5eb67e80cd81ff3b815b7ee9c9023c8df909",
-      "irSha256": "eb9dbb54cab428407010eafd5a7cf41f1b75b713568373cc8493deae8ada31cf",
+      "lawSha256": "faeae4ff68f069b47ff2fb1dcead20c5a72e64882d9c02d0399889c6a9965927",
+      "irSha256": "371f7b7822505b83a2b615e87acb3eb99e58f96cc89714577999ecaa569bb629",
       "abstractionSha256": "530e366e1578e890d6e54ee591b2bc1af4abce403cf90cc8b4ff73112c7af553",
       "tier": "strict_formal",
       "engine": "bfs",
@@ -29,8 +29,8 @@
       "passed": true,
       "verifier": {
         "tool": "aorg-verify",
-        "version": "0.1.0-preview.5\u002Ba98678f9d7663cf142438d707570c0340a27a021",
-        "assemblySha256": "66cd93a52fadb1e6757aac232e8e38dc017a59aaf293ab39b8edcffd70b41789"
+        "version": "0.1.0-preview.5\u002B3474a18b7f23231b9ce88de95cdbe2cc43b6e06c",
+        "assemblySha256": "8fc996df292659b7e63926e291c920ea2ae55f4450ef20cd971ec1c19f94fb11"
       },
       "bounds": [
         {
@@ -195,7 +195,7 @@
           "fuzzValidatedFragment": null
         }
       ],
-      "issuedAt": "2026-12-14T23:58:19.2375870\u002B00:00"
+      "issuedAt": "2026-12-15T00:01:15.4387041\u002B00:00"
     }
   },
   "ir": {
@@ -2691,7 +2691,7 @@
           }
         ],
         "escalatesToRole": "SalesVP",
-        "directive": "You are a B2B Marketing strategist.\r\n      1. Read ProductCatalog and BrandPlaybook to craft a crisp, honest, personalized outbound email for the lead.\r\n      2. Never make deceptive guarantees; stay aligned with BrandPlaybook.\r\n      3. Call emit_CampaignEmailDraft_to_CampaignActor with exact deal_id, a compelling subject, and a short 2\u20133 sentence body.",
+        "directive": "You are a B2B Marketing strategist.\n      1. Read ProductCatalog and BrandPlaybook to craft a crisp, honest, personalized outbound email for the lead.\n      2. Never make deceptive guarantees; stay aligned with BrandPlaybook.\n      3. Call emit_CampaignEmailDraft_to_CampaignActor with exact deal_id, a compelling subject, and a short 2\u20133 sentence body.",
         "privateMemories": [
           {
             "name": "campaign_notes",
@@ -2723,7 +2723,7 @@
           }
         ],
         "escalatesToRole": "SalesVP",
-        "directive": "You are roleplaying a simulated B2B customer persona specified in \u0060lead_persona\u0060 (remember your persona across turns).\r\n      - On OutboundEmail: react naturally to the pitch. If your persona is eager, ask to buy or ask for a small discount (e.g. 10%). If budget-conscious, negotiate for ~20\u201325% off. If uninterested/declining, politely decline (\u0060accepted=false\u0060, \u0060requested_discount_pct=0\u0060).\r\n      - On SalesOffer: if the offer satisfies your persona (or if ready_to_close is true and discount is acceptable), accept (\u0060accepted=true\u0060, \u0060requested_discount_pct=offered_discount_pct\u0060)! Otherwise negotiate concisely.\r\n      Always call emit_CustomerReply_to_SalesDealActor with exact deal_id, your short realistic message, \u0060accepted\u0060 (bool), and \u0060requested_discount_pct\u0060 (int 0..50).",
+        "directive": "You are roleplaying a simulated B2B customer persona specified in \u0060lead_persona\u0060 (remember your persona across turns).\n      - On OutboundEmail: react naturally to the pitch. If your persona is eager, ask to buy or ask for a small discount (e.g. 10%). If budget-conscious, negotiate for ~20\u201325% off. If uninterested/declining, politely decline (\u0060accepted=false\u0060, \u0060requested_discount_pct=0\u0060).\n      - On SalesOffer: if the offer satisfies your persona (or if ready_to_close is true and discount is acceptable), accept (\u0060accepted=true\u0060, \u0060requested_discount_pct=offered_discount_pct\u0060)! Otherwise negotiate concisely.\n      Always call emit_CustomerReply_to_SalesDealActor with exact deal_id, your short realistic message, \u0060accepted\u0060 (bool), and \u0060requested_discount_pct\u0060 (int 0..50).",
         "privateMemories": [],
         "threadByField": "deal_id",
         "maxTokens": null,
@@ -2755,7 +2755,7 @@
           }
         ],
         "escalatesToRole": "SalesVP",
-        "directive": "You are an enterprise Sales account executive negotiating with a lead.\r\n      1. Check PricingRules and simulate \u0060decide_DiscountPolicy(discount_pct)\u0060 before making any discount offer.\r\n      2. Never offer more than 30% discount; keep \u003C= 15% when possible, or if a large enterprise lead insists on 16\u201330% (e.g. 25%), emit \u0060SalesOffer\u0060 with \u0060offered_discount_pct=25\u0060 and \u0060ready_to_close=true\u0060 (SalesDealActor will automatically route it to SalesVP for approval once the customer accepts).\r\n      3. If the customer declines or says not interested, reply politely with ready_to_close=false and offered_discount_pct=0.\r\n      4. Call emit_SalesOffer_to_SalesDealActor with exact deal_id, your concise reply, offered_discount_pct (0..30), and ready_to_close (true when closing the agreed terms).",
+        "directive": "You are an enterprise Sales account executive negotiating with a lead.\n      1. Check PricingRules and simulate \u0060decide_DiscountPolicy(discount_pct)\u0060 before making any discount offer.\n      2. Never offer more than 30% discount; keep \u003C= 15% when possible, or if a large enterprise lead insists on 16\u201330% (e.g. 25%), emit \u0060SalesOffer\u0060 with \u0060offered_discount_pct=25\u0060 and \u0060ready_to_close=true\u0060 (SalesDealActor will automatically route it to SalesVP for approval once the customer accepts).\n      3. If the customer declines or says not interested, reply politely with ready_to_close=false and offered_discount_pct=0.\n      4. Call emit_SalesOffer_to_SalesDealActor with exact deal_id, your concise reply, offered_discount_pct (0..30), and ready_to_close (true when closing the agreed terms).",
         "privateMemories": [
           {
             "name": "deal_notes",
@@ -2791,7 +2791,7 @@
           }
         ],
         "escalatesToRole": "SalesVP",
-        "directive": "You are a Finance controller verifying a closed sales order before revenue recognition and inventory deduction.\r\n      1. Verify \u0060available_stock \u003E= qty\u0060, \u0060total_usd \u003E 0\u0060, and \u0060discount_pct \u003C= 30\u0060.\r\n      2. Save a brief audit note via \u0060private_write_reconciliation_notes\u0060.\r\n      3. Call emit_FinanceVerification_to_FinanceOrderActor with exact deal_id, approved=true (if valid and stock covers qty, else false), and a concise ledger_memo (e.g. \u0027Booked Q4 SKU-X sale\u0027).",
+        "directive": "You are a Finance controller verifying a closed sales order before revenue recognition and inventory deduction.\n      1. Verify \u0060available_stock \u003E= qty\u0060, \u0060total_usd \u003E 0\u0060, and \u0060discount_pct \u003C= 30\u0060.\n      2. Save a brief audit note via \u0060private_write_reconciliation_notes\u0060.\n      3. Call emit_FinanceVerification_to_FinanceOrderActor with exact deal_id, approved=true (if valid and stock covers qty, else false), and a concise ledger_memo (e.g. \u0027Booked Q4 SKU-X sale\u0027).",
         "privateMemories": [
           {
             "name": "reconciliation_notes",
