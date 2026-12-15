@@ -60,39 +60,66 @@ public sealed class IngressReceiptGrain(
         var incoming = InboxEntryCodec.Parse(entryJson);
         if (Entry is { } existing)
         {
+            var duplicate = existing.Admission.BodySha256 == incoming.Admission.BodySha256;
+            // A queued receipt may predate its lane step (a crash, or a failed write or reminder registration in the lane):
+            // the lane's enqueue is idempotent and re-arms its drain, so a retried submission completes the admission.
+            if (duplicate && existing.Status == InboxStatus.Queued) return await EnqueueAsync(existing, maxLaneDepth, InboxAdmitDecision.Duplicate);
             var position = InboxStatus.IsOpen(existing.Status) ? await Lane(existing.LaneKey).PositionAsync(existing.EnvelopeId) : null;
             return new IngressAdmitReply
             {
-                Decision = (int)(existing.Admission.BodySha256 == incoming.Admission.BodySha256 ? InboxAdmitDecision.Duplicate : InboxAdmitDecision.Conflict),
+                Decision = (int)(duplicate ? InboxAdmitDecision.Duplicate : InboxAdmitDecision.Conflict),
                 EntryJson = storage.State.EntryJson,
                 LanePosition = position ?? -1
             };
         }
         await Index(incoming.ReceiptIdSha256).SetAsync(incoming.EnvelopeId);
-        var reply = await Lane(incoming.LaneKey).EnqueueAsync(entryJson, maxLaneDepth);
+        // The full entry is durable here before the lane (which keeps it without its payload) can run it.
+        await WriteAsync(entryJson);
+        return await EnqueueAsync(incoming, maxLaneDepth, InboxAdmitDecision.Admitted);
+    }
+
+    /// <summary>The lane step of an admission whose full entry this receipt already holds.</summary>
+    private async Task<IngressAdmitReply> EnqueueAsync(InboxEntry entry, int maxLaneDepth, InboxAdmitDecision decision)
+    {
+        var reply = await Lane(entry.LaneKey).EnqueueAsync(InboxEntryCodec.Serialize(IngressLaneGrain.WithoutPayload(entry)), maxLaneDepth);
         if (!reply.Accepted)
+        {
+            await storage.ClearStateAsync();
+            storage.State = new IngressReceiptState();
             return new IngressAdmitReply { Decision = (int)InboxAdmitDecision.LaneFull, LanePosition = -1, LaneDepth = reply.Depth };
-        storage.State.EntryJson = reply.EntryJson;
-        await storage.WriteStateAsync();
+        }
+        var stored = InboxEntryCodec.Serialize(WithPayloadOf(InboxEntryCodec.Parse(reply.EntryJson!), entry));
+        if (stored != storage.State.EntryJson) await WriteAsync(stored);
+        var open = InboxStatus.IsOpen(InboxEntryCodec.Parse(stored).Status);
         return new IngressAdmitReply
         {
-            Decision = (int)InboxAdmitDecision.Admitted, EntryJson = storage.State.EntryJson, LanePosition = reply.Position, LaneDepth = reply.Depth
+            Decision = (int)decision, EntryJson = storage.State.EntryJson, LanePosition = open ? reply.Position : -1, LaneDepth = reply.Depth
         };
     }
 
-    public async Task RecordAsync(string entryJson)
+    /// <summary>The lane keeps entries without payloads; the receipt's copy is the one with the envelope as admitted.</summary>
+    private static InboxEntry WithPayloadOf(InboxEntry entry, InboxEntry? stored)
+        => stored is not null && stored.EnvelopeId == entry.EnvelopeId ? entry with { Envelope = stored.Envelope } : entry;
+
+    /// <summary>Writes the entry; on failure restores the previous state, so readers never see a status that is not durable.</summary>
+    private async Task WriteAsync(string entryJson)
     {
         var previousJson = storage.State.EntryJson;
-        var previous = Entry;
-        var entry = InboxEntryCodec.Parse(entryJson);
         storage.State.EntryJson = entryJson;
         try { await storage.WriteStateAsync(); }
         catch
         {
-            // Readers must never see a status that is not durable; the lane retries the record.
             storage.State.EntryJson = previousJson;
             throw;
         }
+    }
+
+    public async Task RecordAsync(string entryJson)
+    {
+        var previous = Entry;
+        var entry = WithPayloadOf(InboxEntryCodec.Parse(entryJson), previous);
+        // The lane retries a failed record.
+        await WriteAsync(InboxEntryCodec.Serialize(entry));
         if (InboxStatus.IsTerminal(entry.Status)) await ScheduleExpiryAsync(entry);
         if ((previous?.Status == InboxStatus.Dead) != (entry.Status == InboxStatus.Dead))
             _ = ScopeGrain.ReportDeadAsync(entry.EnvelopeId, entry.Status == InboxStatus.Dead);
@@ -103,8 +130,8 @@ public sealed class IngressReceiptGrain(
     public async Task<bool> RequeueAsync()
     {
         if (Entry is not { Status: InboxStatus.Dead } dead) return false;
-        storage.State.EntryJson = await Lane(dead.LaneKey).RequeueAsync(storage.State.EntryJson!);
-        await storage.WriteStateAsync();
+        var requeued = InboxEntryCodec.Parse(await Lane(dead.LaneKey).RequeueAsync(InboxEntryCodec.Serialize(IngressLaneGrain.WithoutPayload(dead))));
+        await WriteAsync(InboxEntryCodec.Serialize(WithPayloadOf(requeued, dead)));
         await StopExpiryAsync();
         _ = ScopeGrain.ReportDeadAsync(dead.EnvelopeId, false);
         return true;
@@ -113,10 +140,13 @@ public sealed class IngressReceiptGrain(
     public async Task<bool> CancelAsync(TimeSpan retention)
     {
         if (Entry is not { Status: InboxStatus.Queued } queued) return false;
-        if (await Lane(queued.LaneKey).CancelAsync(queued.EnvelopeId, retention) is not { } cancelled) return false;
-        storage.State.EntryJson = cancelled;
-        await storage.WriteStateAsync();
-        await ScheduleExpiryAsync(InboxEntryCodec.Parse(cancelled));
+        // The lane keeps a cancellation marker until this receipt acknowledges it, and records it here itself if this
+        // write fails, so the cancellation is never lost between the two grains.
+        if (await Lane(queued.LaneKey).CancelAsync(queued.EnvelopeId, retention) is not { } marker) return false;
+        var cancelled = WithPayloadOf(InboxEntryCodec.Parse(marker), queued);
+        await WriteAsync(InboxEntryCodec.Serialize(cancelled));
+        await ScheduleExpiryAsync(cancelled);
+        await Lane(queued.LaneKey).AcknowledgeCancelAsync(queued.EnvelopeId);
         return true;
     }
 
@@ -147,7 +177,7 @@ public sealed class IngressReceiptGrain(
         await Index(entry.ReceiptIdSha256).ClearAsync();
         if (entry.Status == InboxStatus.Dead) _ = ScopeGrain.ReportDeadAsync(entry.EnvelopeId, false);
         await storage.ClearStateAsync();
-        storage.State.EntryJson = null;
+        storage.State = new IngressReceiptState();
         await StopExpiryAsync();
         DeactivateOnIdle();
     }
@@ -206,6 +236,11 @@ public sealed class IngressScopeState
     [Id(0)] public byte[]? Secret { get; set; }
     /// <summary>Dead entries, so the admin list can find them without a lane.</summary>
     [Id(1)] public HashSet<string> Dead { get; set; } = new(StringComparer.Ordinal);
+    /// <summary>
+    /// Lanes that hold entries, so stats, the admin list, and `max_depth` survive a deactivation. Written only when a
+    /// lane joins or leaves the set; depths are rebuilt by asking each lane to report again.
+    /// </summary>
+    [Id(2)] public HashSet<string> Lanes { get; set; } = new(StringComparer.Ordinal);
 }
 
 [GenerateSerializer]
@@ -240,27 +275,62 @@ public sealed class IngressScopeGrain(
 {
     private readonly Dictionary<string, (long Depth, long OldestTicks, bool Blocked)> _lanes = new(StringComparer.Ordinal);
 
+    public override Task OnActivateAsync(CancellationToken cancellationToken)
+    {
+        // A reactivation knows which lanes hold entries but not their depths: each lane reports again.
+        foreach (var laneKey in storage.State.Lanes)
+        {
+            _lanes[laneKey] = (0, 0, false);
+            _ = GrainFactory.GetGrain<IIngressLaneGrain>(OrleansInboxKeys.Join(this.GetPrimaryKeyString(), laneKey)).RefreshAsync();
+        }
+        return base.OnActivateAsync(cancellationToken);
+    }
+
     public async Task<byte[]> GetSecretAsync()
     {
         if (storage.State.Secret is null)
         {
             storage.State.Secret = System.Security.Cryptography.RandomNumberGenerator.GetBytes(32);
-            await storage.WriteStateAsync();
+            try { await storage.WriteStateAsync(); }
+            catch
+            {
+                // Never hand out a secret that is not durable: receipts derived from it would not survive a restart.
+                storage.State.Secret = null;
+                throw;
+            }
         }
         return storage.State.Secret;
     }
 
-    public Task ReportLaneAsync(string laneKey, long depth, long oldestAdmittedUtcTicks, bool blocked)
+    public async Task ReportLaneAsync(string laneKey, long depth, long oldestAdmittedUtcTicks, bool blocked)
     {
-        if (depth == 0 && !blocked) _lanes.Remove(laneKey);
-        else _lanes[laneKey] = (depth, oldestAdmittedUtcTicks, blocked);
-        return Task.CompletedTask;
+        var holds = depth > 0 || blocked;
+        if (holds) _lanes[laneKey] = (depth, oldestAdmittedUtcTicks, blocked);
+        else _lanes.Remove(laneKey);
+        if (holds ? storage.State.Lanes.Add(laneKey) : storage.State.Lanes.Remove(laneKey))
+        {
+            try { await storage.WriteStateAsync(); }
+            catch
+            {
+                if (holds) storage.State.Lanes.Remove(laneKey);
+                else storage.State.Lanes.Add(laneKey);
+                throw;
+            }
+        }
     }
 
     public async Task ReportDeadAsync(string envelopeId, bool dead)
     {
         if (dead ? storage.State.Dead.Add(envelopeId) : storage.State.Dead.Remove(envelopeId))
-            await storage.WriteStateAsync();
+        {
+            try { await storage.WriteStateAsync(); }
+            catch
+            {
+                if (dead) storage.State.Dead.Remove(envelopeId);
+                else storage.State.Dead.Add(envelopeId);
+                throw;
+            }
+        }
     }
 
     public Task<IngressScopeStats> GetStatsAsync(int topLanes)
@@ -320,12 +390,18 @@ public sealed class IngressOutputGrain(
 
     public async Task AppendAsync(string envelopeId, long emittedUtcTicks, string outputJson, TimeSpan retention)
     {
-        var outputs = storage.State.Outputs;
-        if (outputs.Any(o => o.EnvelopeId == envelopeId)) return;
+        if (storage.State.Outputs.Any(o => o.EnvelopeId == envelopeId)) return;
+        var before = new IngressOutputState { Outputs = [.. storage.State.Outputs], RetentionTicks = storage.State.RetentionTicks };
         storage.State.RetentionTicks = retention.Ticks;
         Prune();
-        outputs.Add(new IngressOutputRecord { EnvelopeId = envelopeId, EmittedUtcTicks = emittedUtcTicks, Json = outputJson });
-        await storage.WriteStateAsync();
+        storage.State.Outputs.Add(new IngressOutputRecord { EnvelopeId = envelopeId, EmittedUtcTicks = emittedUtcTicks, Json = outputJson });
+        try { await storage.WriteStateAsync(); }
+        catch
+        {
+            // A retried append must persist the output, not find it already listed in memory.
+            storage.State = before;
+            throw;
+        }
         if (!_reminderOn)
         {
             var period = retention < MinReminder ? MinReminder : retention > MaxReminder ? MaxReminder : retention;

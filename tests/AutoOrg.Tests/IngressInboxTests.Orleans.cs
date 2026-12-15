@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.Json;
 using AutoOrg.Core;
 using AutoOrg.Runtime;
+using AutoOrg.Runtime.Maf;
 using AutoOrg.Runtime.Orleans;
 using AutoOrg.Server;
 using Microsoft.Extensions.DependencyInjection;
@@ -43,12 +44,16 @@ public sealed partial class IngressInboxTests
         }
     }
 
-    /// <summary>Wraps the memory grain storage: <see cref="FailWrite"/> can fail a write once; clears are counted per state name.</summary>
+    /// <summary>
+    /// Wraps the memory grain storage: <see cref="FailWrite"/> can fail a write once; clears are counted per state name,
+    /// and the largest lane state written is kept (in serialized bytes).
+    /// </summary>
     private sealed class FaultyGrainStorage(IGrainStorage inner) : IGrainStorage
     {
         public Func<string, object?, bool>? FailWrite { get; set; }
         public ConcurrentDictionary<string, int> Clears { get; } = new(StringComparer.Ordinal);
         public int Failures;
+        public int MaxLaneStateBytes;
 
         public Task ReadStateAsync<T>(string stateName, GrainId grainId, IGrainState<T> grainState) => inner.ReadStateAsync(stateName, grainId, grainState);
 
@@ -60,6 +65,12 @@ public sealed partial class IngressInboxTests
                 Interlocked.Increment(ref Failures);
                 throw new InvalidOperationException("injected storage fault");
             }
+            if (grainState.State is IngressLaneState lane)
+            {
+                var bytes = JsonSerializer.SerializeToUtf8Bytes(lane).Length;
+                int seen;
+                while ((seen = Volatile.Read(ref MaxLaneStateBytes)) < bytes && Interlocked.CompareExchange(ref MaxLaneStateBytes, bytes, seen) != seen) { }
+            }
             return inner.WriteStateAsync(stateName, grainId, grainState);
         }
 
@@ -70,11 +81,36 @@ public sealed partial class IngressInboxTests
         }
     }
 
+    /// <summary>Wraps the silo's reminder table: <see cref="FailUpsert"/> can fail one reminder registration.</summary>
+    private sealed class FlakyReminderTable(IReminderTable inner) : IReminderTable
+    {
+        public Func<ReminderEntry, bool>? FailUpsert { get; set; }
+        public Task StartAsync(CancellationToken cancellationToken = default) => inner.StartAsync(cancellationToken);
+        public Task StopAsync(CancellationToken cancellationToken = default) => inner.StopAsync(cancellationToken);
+        public Task<ReminderTableData> ReadRows(GrainId grainId) => inner.ReadRows(grainId);
+        public Task<ReminderTableData> ReadRows(uint begin, uint end) => inner.ReadRows(begin, end);
+        public Task<ReminderEntry?> ReadRow(GrainId grainId, string reminderName) => inner.ReadRow(grainId, reminderName);
+        public Task<bool> RemoveRow(GrainId grainId, string reminderName, string eTag) => inner.RemoveRow(grainId, reminderName, eTag);
+        public Task TestOnlyClearTable() => inner.TestOnlyClearTable();
+
+        public Task<string?> UpsertRow(ReminderEntry entry)
+        {
+            if (FailUpsert is { } fail && fail(entry))
+            {
+                FailUpsert = null;
+                throw new InvalidOperationException("injected reminder fault");
+            }
+            return inner.UpsertRow(entry);
+        }
+    }
+
     private sealed class Silo : IAsyncDisposable
     {
         public required IHost Host { get; init; }
         public required OrleansInboxStore Store { get; init; }
         public required FaultyGrainStorage Storage { get; init; }
+        public FlakyReminderTable Reminders => (FlakyReminderTable)Host.Services.GetRequiredService<IReminderTable>();
+        public IngressLaneCapacity Capacity => Host.Services.GetRequiredService<IngressLaneCapacity>();
         public IGrainFactory Grains => Host.Services.GetRequiredService<IGrainFactory>();
 
         public async ValueTask DisposeAsync()
@@ -84,9 +120,9 @@ public sealed partial class IngressInboxTests
         }
     }
 
-    private static async Task<Silo> StartSilo(IIngressLaneExecutor executor, IngressBindingEntry binding)
+    private static async Task<Silo> StartSilo(IIngressLaneExecutor executor, IngressBindingEntry binding, TimeSpan? callTimeout = null)
     {
-        var settings = new OrleansInboxSettings(IngressInboxOptions.From(binding), TimeSpan.FromSeconds(30), "silo-1");
+        var settings = new OrleansInboxSettings(IngressInboxOptions.From(binding), callTimeout ?? TimeSpan.FromSeconds(30), "silo-1");
         var host = Host.CreateDefaultBuilder()
             .UseOrleans(silo => silo
                 .UseLocalhostClustering(siloPort: GetFreePort(), gatewayPort: GetFreePort())
@@ -96,8 +132,12 @@ public sealed partial class IngressInboxTests
             {
                 services.AddSingleton(settings);
                 services.AddSingleton(executor);
+                services.AddSingleton<IngressLaneCapacity>();
                 services.AddKeyedSingleton<IGrainStorage>("AutoOrgStore",
                     (sp, _) => new FaultyGrainStorage(sp.GetRequiredKeyedService<IGrainStorage>("AutoOrgStoreInner")));
+                var table = services.Last(d => d.ServiceType == typeof(IReminderTable));
+                services.AddSingleton<IReminderTable>(sp => new FlakyReminderTable((IReminderTable)(table.ImplementationInstance
+                    ?? table.ImplementationFactory?.Invoke(sp) ?? ActivatorUtilities.CreateInstance(sp, table.ImplementationType!))));
             })
             .Build();
         await host.StartAsync();
@@ -109,10 +149,12 @@ public sealed partial class IngressInboxTests
         };
     }
 
-    private static InboxEntry OrleansEntry(string envelopeId, string key, string body = "b", string scope = "OrlOrg") => new(
+    private static InboxEntry OrleansEntry(string envelopeId, string key, string body = "b", string scope = "OrlOrg", string target = "Front",
+        string? text = null) => new(
         scope,
-        new OrgEnvelope(envelopeId, $"c-{envelopeId}", "Client", "Front", "Kick", new Dictionary<string, object?> { ["id"] = key }),
-        IngressLane.EncodeLengthPrefixed(IngressLane.ActorKind, "Front", key),
+        new OrgEnvelope(envelopeId, $"c-{envelopeId}", "Client", target, "Kick",
+            text is null ? new Dictionary<string, object?> { ["id"] = key } : new Dictionary<string, object?> { ["id"] = key, ["text"] = text }),
+        IngressLane.EncodeLengthPrefixed(IngressLane.ActorKind, target, key),
         0,
         new InboxAdmissionInfo(InboxEntryCodec.Truncate(DateTimeOffset.UtcNow), "silo-1", InboxEntryCodec.Sha256Hex(body)),
         InboxEntryCodec.Sha256Hex($"receipt:{envelopeId}"));
@@ -299,6 +341,232 @@ public sealed partial class IngressInboxTests
         Assert.Equal(1, silo.Storage.Clears.GetValueOrDefault("ingressOutputs"));
         Assert.Null(await reminders.ReadRow(silo.Grains.GetGrain<IIngressOutputGrain>(OrleansInboxKeys.Join("OrlOrg", "c-X")).GetGrainId(), IngressOutputGrain.ExpireReminder));
         Assert.NotNull(await reminders.ReadRow(silo.Grains.GetGrain<IIngressOutputGrain>(OrleansInboxKeys.Join("OrlOrg", "c-Y")).GetGrainId(), IngressOutputGrain.ExpireReminder));
+    }
+
+    private static IIngressLaneGrain LaneOf(Silo silo, string key, string target = "Front")
+        => silo.Grains.GetGrain<IIngressLaneGrain>(OrleansInboxKeys.Join("OrlOrg", IngressLane.EncodeLengthPrefixed(IngressLane.ActorKind, target, key)));
+
+    /// <summary>
+    /// The lane's write fails once while admitting. The lane must restore what storage holds, so the client's retry
+    /// persists the entry, arms the reminder, and drains it (instead of finding it in memory and returning early).
+    /// </summary>
+    [Fact]
+    public async Task Orleans_AFailedLaneWrite_RestoresTheLane_SoTheRetriedAdmissionPersistsAndDrains()
+    {
+        var executor = new ScriptedLaneExecutor();
+        await using var silo = await StartSilo(executor, new IngressBindingEntry(Inbox: "on"));
+        silo.Storage.FailWrite = (name, state) => name == "ingressLane" && state is IngressLaneState { Entries.Count: > 0 };
+        await Assert.ThrowsAnyAsync<Exception>(() => silo.Store.TryAdmitAsync(OrleansEntry("L1", "L"), OrleansLimits));
+        Assert.Empty(await LaneOf(silo, "L").ListAsync());
+
+        Assert.Equal(InboxAdmitDecision.Duplicate, (await silo.Store.TryAdmitAsync(OrleansEntry("L1", "L"), OrleansLimits)).Decision);
+        Assert.Equal(InboxStatus.Completed, (await TerminalAsync(silo.Store, "L1")).Status);
+        Assert.Equal(["L1"], executor.Started);
+    }
+
+    /// <summary>The drain reminder fails to register after the lane write succeeded: the retried admission re-arms it and kicks the drain.</summary>
+    [Fact]
+    public async Task Orleans_AFailedDrainReminderRegistration_IsReestablishedByTheRetriedAdmission()
+    {
+        var executor = new ScriptedLaneExecutor();
+        executor.Gates["M1"] = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var silo = await StartSilo(executor, new IngressBindingEntry(Inbox: "on"));
+        silo.Reminders.FailUpsert = entry => entry.ReminderName == IngressLaneGrain.DrainReminder;
+        await Assert.ThrowsAnyAsync<Exception>(() => silo.Store.TryAdmitAsync(OrleansEntry("M1", "M"), OrleansLimits));
+        await Task.Delay(200);
+        Assert.Empty(executor.Started);
+
+        Assert.Equal(InboxAdmitDecision.Duplicate, (await silo.Store.TryAdmitAsync(OrleansEntry("M1", "M"), OrleansLimits)).Decision);
+        await Eventually(() => executor.Started.Contains("M1"), "the retried admission to kick the drain");
+        Assert.NotNull(await silo.Host.Services.GetRequiredService<IReminderTable>().ReadRow(LaneOf(silo, "M").GetGrainId(), IngressLaneGrain.DrainReminder));
+        executor.Gates["M1"].SetResult();
+        Assert.Equal(InboxStatus.Completed, (await TerminalAsync(silo.Store, "M1")).Status);
+    }
+
+    /// <summary>Neither a scope secret nor an output whose write failed is served from memory afterwards.</summary>
+    [Fact]
+    public async Task Orleans_AFailedSecretOrOutputWrite_IsNotServedFromMemory()
+    {
+        await using var silo = await StartSilo(new ScriptedLaneExecutor(), new IngressBindingEntry(Inbox: "on"));
+        var scope = silo.Grains.GetGrain<IIngressScopeGrain>("OrlOrg");
+        silo.Storage.FailWrite = (name, _) => name == "ingressScope";
+        await Assert.ThrowsAnyAsync<Exception>(() => scope.GetSecretAsync());
+        var secret = await scope.GetSecretAsync();
+
+        var output = new InboxOutput("emit:O1:0:External:Done", "c-O1", "Front", "Done", new Dictionary<string, object?> { ["n"] = 1 }, DateTimeOffset.UtcNow);
+        silo.Storage.FailWrite = (name, _) => name == "ingressOutputs";
+        await Assert.ThrowsAnyAsync<Exception>(() => silo.Store.AppendOutputAsync("OrlOrg", output));
+        await silo.Store.AppendOutputAsync("OrlOrg", output);
+
+        await silo.Grains.GetGrain<IManagementGrain>(0).ForceActivationCollection(TimeSpan.Zero);
+        Assert.Equal(secret, await scope.GetSecretAsync());
+        Assert.Single(await silo.Store.ListOutputsAsync("OrlOrg", "c-O1", DateTimeOffset.MinValue));
+    }
+
+    private const string BudgetAgentSource = """
+        org BudgetAgentOrg version "1.0.0" {
+          msg Ask(topic: Str)
+          role Ops { sla: 1h on_timeout -> default_reject }
+          budget Cap {
+            max_tokens_per_correlation: 10
+            on_exceeded: halt
+          }
+          agent Helper thread_by(topic) {
+            harness { model: tier("m"), max_turns: 2 }
+            memory_groups: []
+            tools: []
+            decisions: []
+            receives: [Ask]
+            emits: []
+            escalates_to: Ops
+            directive: "answer"
+          }
+        }
+        """;
+
+    [Fact]
+    public async Task Orleans_AnAgentHeadTheBudgetRefused_Fails()
+    {
+        await using var engine = new OrgFabricEngine(Bundle(BudgetAgentSource), ProofPolicy.DevBfs, Config(), [], new AutoApproveHumanHandler());
+        engine.Budgets.RecordUsage("c-over", 1_000, 0);
+        var executor = new OrleansIngressExecutor(null!, engine, "silo-1");
+        var entry = new InboxEntry("BudgetAgentOrg",
+            new OrgEnvelope("over", "c-over", "Client", "Helper", "Ask", new Dictionary<string, object?> { ["topic"] = "T" }),
+            "4:free;4:over", 0, new InboxAdmissionInfo(DateTimeOffset.UtcNow, "silo-1", "b"), "r");
+        var result = await executor.ExecuteAsync(entry, CancellationToken.None);
+        Assert.Equal((true, InboxOutcome.BudgetExceeded), (result.Failed, result.Outcome));
+        Assert.Equal("Budget exceeded for correlation 'c-over' at 'Helper'.", result.Error);
+    }
+
+    /// <summary>Several large payloads queued in one lane: the lane state holds them without payloads, and each head still runs with its payload.</summary>
+    [Fact]
+    public async Task Orleans_LaneStateSize_DoesNotDependOnPayloadSize()
+    {
+        var executor = new ScriptedLaneExecutor();
+        executor.Gates["P1"] = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        var lengths = new ConcurrentDictionary<string, int>(StringComparer.Ordinal);
+        executor.Result = e =>
+        {
+            lengths[e.EnvelopeId] = ((string)e.Envelope.Payload["text"]!).Length;
+            return IngressExecution.Completed(InboxOutcome.Committed, "silo-1");
+        };
+        await using var silo = await StartSilo(executor, new IngressBindingEntry(Inbox: "on"));
+        var text = new string('x', 512 * 1024);
+        foreach (var id in new[] { "P1", "P2", "P3" })
+            Assert.Equal(InboxAdmitDecision.Admitted, (await silo.Store.TryAdmitAsync(OrleansEntry(id, "P", text: text), OrleansLimits)).Decision);
+        Assert.Equal(3, (await LaneOf(silo, "P").ListAsync()).Count);
+        Assert.Equal(text, (await silo.Store.ListAsync("OrlOrg", InboxStatus.Queued, null, 10)).Entries.Single(e => e.EnvelopeId == "P3").Envelope.Payload["text"]);
+
+        executor.Gates["P1"].SetResult();
+        foreach (var id in new[] { "P1", "P2", "P3" })
+            Assert.Equal(text, (await TerminalAsync(silo.Store, id)).Envelope.Payload["text"]);
+        Assert.All(new[] { "P1", "P2", "P3" }, id => Assert.Equal(text.Length, lengths[id]));
+        Assert.InRange(silo.Storage.MaxLaneStateBytes, 1, 16 * 1024);
+    }
+
+    /// <summary>A burst across many keys stays within `dispatch_concurrency` and each target's `max_concurrency`.</summary>
+    [Fact]
+    public async Task Orleans_ABurstAcrossManyKeys_StaysWithinTheDispatchAndTargetLimits()
+    {
+        var running = new ConcurrentDictionary<string, int>(StringComparer.Ordinal);
+        var peak = new ConcurrentDictionary<string, int>(StringComparer.Ordinal);
+        var executor = new ScriptedLaneExecutor
+        {
+            Result = e =>
+            {
+                var now = running.AddOrUpdate(e.Envelope.Target, 1, (_, n) => n + 1);
+                peak.AddOrUpdate(e.Envelope.Target, now, (_, n) => Math.Max(n, now));
+                Thread.Sleep(50);
+                running.AddOrUpdate(e.Envelope.Target, 0, (_, n) => n - 1);
+                return IngressExecution.Completed(InboxOutcome.Committed, "silo-1");
+            }
+        };
+        var binding = new IngressBindingEntry(Inbox: "on", DispatchConcurrency: 3,
+            Targets: new Dictionary<string, IngressTargetEntry> { ["Front"] = new(MaxConcurrency: 1) });
+        await using var silo = await StartSilo(executor, binding);
+        var ids = new List<string>();
+        for (var k = 0; k < 8; k++)
+            foreach (var target in new[] { "Front", "Back" })
+            {
+                var id = $"{target}-{k}";
+                ids.Add(id);
+                await silo.Store.TryAdmitAsync(OrleansEntry(id, $"k{k}", target: target), OrleansLimits);
+            }
+        foreach (var id in ids) Assert.Equal(InboxStatus.Completed, (await TerminalAsync(silo.Store, id)).Status);
+        Assert.InRange(executor.MaxRunning, 2, 3);
+        Assert.Equal(3, silo.Capacity.Usage.MaxRunning);
+        Assert.Equal(1, peak["Front"]);
+        Assert.Equal(0, silo.Capacity.Usage.Running);
+    }
+
+    /// <summary>An execution slower than the call timeout is not retried or overtaken while it still runs: it runs once, and its lane stays in order.</summary>
+    [Fact]
+    public async Task Orleans_AHeadSlowerThanTheCallTimeout_RunsOnce_AndKeepsTheLaneInOrder()
+    {
+        var executor = new ScriptedLaneExecutor();
+        executor.Gates["S1"] = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var silo = await StartSilo(executor, new IngressBindingEntry(Inbox: "on", RetryBackoffMinSeconds: 0.01, RetryBackoffMaxSeconds: 0.02),
+            callTimeout: TimeSpan.FromMilliseconds(200));
+        await silo.Store.TryAdmitAsync(OrleansEntry("S1", "S"), OrleansLimits);
+        await silo.Store.TryAdmitAsync(OrleansEntry("S2", "S"), OrleansLimits);
+        await Eventually(() => executor.Started.Contains("S1"), "the slow head to start");
+        await Task.Delay(1200);
+        Assert.Equal(["S1"], executor.Started);
+        Assert.Equal(InboxStatus.Leased, (await silo.Store.GetAsync("OrlOrg", "S1"))!.Status);
+
+        executor.Gates["S1"].SetResult();
+        var s1 = await TerminalAsync(silo.Store, "S1");
+        Assert.Equal((InboxStatus.Completed, 1), (s1.Status, s1.Attempts));
+        Assert.Equal(InboxStatus.Completed, (await TerminalAsync(silo.Store, "S2")).Status);
+        Assert.Equal(["S1", "S2"], executor.Started);
+    }
+
+    /// <summary>The cancelled receipt write fails: the lane keeps its cancellation marker and records it on the receipt itself.</summary>
+    [Fact]
+    public async Task Orleans_ACancellationWhoseReceiptWriteFailed_IsCompletedByTheLane()
+    {
+        var executor = new ScriptedLaneExecutor();
+        executor.Gates["C1"] = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var silo = await StartSilo(executor, new IngressBindingEntry(Inbox: "on"));
+        await silo.Store.TryAdmitAsync(OrleansEntry("C1", "C"), OrleansLimits);
+        await silo.Store.TryAdmitAsync(OrleansEntry("C2", "C"), OrleansLimits);
+        await Eventually(() => executor.Started.Contains("C1"), "the head to start");
+
+        silo.Storage.FailWrite = (name, state) => name == "ingressReceipt"
+            && state is IngressReceiptState { EntryJson: { } json } && InboxEntryCodec.Parse(json).Status == InboxStatus.Cancelled;
+        await Assert.ThrowsAnyAsync<Exception>(() => silo.Store.CancelAsync("OrlOrg", "C2", TimeSpan.FromHours(1)));
+        var cancelled = await TerminalAsync(silo.Store, "C2");
+        Assert.Equal(InboxStatus.Cancelled, cancelled.Status);
+        Assert.NotNull(cancelled.ExpiresAtUtc);
+        Assert.Equal(["C1"], (await LaneOf(silo, "C").ListAsync()).Select(j => InboxEntryCodec.Parse(j).EnvelopeId));
+
+        executor.Gates["C1"].SetResult();
+        Assert.Equal(InboxStatus.Completed, (await TerminalAsync(silo.Store, "C1")).Status);
+        await EventuallyAsync(async () => (await LaneOf(silo, "C").ListAsync()).Count == 0, "the lane to empty");
+        Assert.Equal(["C1"], executor.Started);
+    }
+
+    /// <summary>The scope grain's lane index survives its deactivation: stats, the admin list, and `max_depth` still see every lane.</summary>
+    [Fact]
+    public async Task Orleans_TheScopeLaneIndex_SurvivesDeactivation()
+    {
+        var executor = new ScriptedLaneExecutor();
+        foreach (var id in new[] { "I1", "J1" }) executor.Gates[id] = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var silo = await StartSilo(executor, new IngressBindingEntry(Inbox: "on"));
+        foreach (var (id, key) in new[] { ("I1", "I"), ("I2", "I"), ("J1", "J") })
+            await silo.Store.TryAdmitAsync(OrleansEntry(id, key), OrleansLimits);
+        await Eventually(() => executor.Started.Contains("I1") && executor.Started.Contains("J1"), "both heads to start");
+
+        var mgmt = silo.Grains.GetGrain<IManagementGrain>(0);
+        async Task<int> ScopeActivations() => (await mgmt.GetSimpleGrainStatistics())
+            .Where(s => s.GrainType.Contains(nameof(IngressScopeGrain), StringComparison.Ordinal)).Sum(s => s.ActivationCount);
+        await mgmt.ForceActivationCollection(TimeSpan.Zero);
+        await EventuallyAsync(async () => await ScopeActivations() == 0, "the scope grain to deactivate");
+
+        await EventuallyAsync(async () => (await silo.Store.StatsAsync("OrlOrg")) is { Depth: 3, Lanes: 2 }, "the stats to cover both lanes again");
+        Assert.Equal(["I1", "I2", "J1"], (await silo.Store.ListAsync("OrlOrg", null, null, 10)).Entries.Select(e => e.EnvelopeId));
+        Assert.Equal(InboxAdmitDecision.ScopeFull, (await silo.Store.TryAdmitAsync(OrleansEntry("K1", "K"), new InboxLimits(3, 3))).Decision);
+        foreach (var gate in executor.Gates.Values) gate.TrySetResult();
     }
 
     private const string OrleansInboxSource = """

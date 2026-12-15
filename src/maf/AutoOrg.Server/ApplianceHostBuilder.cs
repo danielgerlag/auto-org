@@ -929,6 +929,7 @@ public static class ApplianceHostBuilder
                 TimeSpan.FromSeconds(config.ServerBinding?.OrleansResponseTimeoutSeconds ?? 30),
                 options.PodIp);
             builder.Services.AddSingleton(inboxSettings);
+            builder.Services.AddSingleton<IngressLaneCapacity>();
             builder.Services.AddSingleton(sp => new OrleansInboxStore(sp.GetRequiredService<IGrainFactory>(), inboxSettings));
             builder.Services.AddSingleton<IIngressLaneExecutor>(sp => new OrleansIngressExecutor(sp.GetRequiredService<IGrainFactory>(), engine, options.PodIp));
         }

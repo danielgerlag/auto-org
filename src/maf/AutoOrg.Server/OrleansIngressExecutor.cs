@@ -12,7 +12,7 @@ namespace AutoOrg.Server;
 /// receiver's outbox flush), agent targets in this silo's engine, as the synchronous Orleans ingress does. Preflight
 /// re-runs against the bundle first, so a target the bundle no longer allows fails without a retry.
 /// </summary>
-internal sealed class OrleansIngressExecutor(IGrainFactory grains, OrgFabricEngine engine, string podId) : IIngressLaneExecutor
+public sealed class OrleansIngressExecutor(IGrainFactory grains, OrgFabricEngine engine, string podId) : IIngressLaneExecutor
 {
     public async Task<IngressExecution> ExecuteAsync(InboxEntry entry, CancellationToken ct)
     {
@@ -43,9 +43,14 @@ internal sealed class OrleansIngressExecutor(IGrainFactory grains, OrgFabricEngi
                 var outcome = await OrleansOrgRouter.DeliverAsync(grains, actor, key, dto).ConfigureAwait(false);
                 return IngressExecution.Completed(MapOutcome(outcome, actor), podId);
             }
-            await engine.SubmitExternalAsync(env.CorrelationId, env.Sender, env.Target, env.MsgType,
-                new Dictionary<string, object?>(env.Payload, StringComparer.Ordinal), env.EnvelopeId, ct).ConfigureAwait(false);
-            return IngressExecution.Completed(InboxOutcome.AgentCompleted, podId);
+            // The handoff reports the receiver's outcome: an agent whose budget refused the root fails it (422), like the
+            // inbox dispatcher does, instead of completing it.
+            var handoff = await engine.SubmitExternalWithHandoffAsync(
+                env with { Payload = new Dictionary<string, object?>(env.Payload, StringComparer.Ordinal) }, ct).ConfigureAwait(false);
+            if (handoff.Outcome == InboxOutcome.BudgetExceeded)
+                return IngressExecution.Fail(InboxOutcome.BudgetExceeded, IngressDispatcher.BudgetExceededError(env));
+            if (handoff.Pending.Count > 0) await engine.DeliverPendingAsync(handoff, ct).ConfigureAwait(false);
+            return IngressExecution.Completed(handoff.Outcome == InboxOutcome.Committed ? InboxOutcome.AgentCompleted : handoff.Outcome, podId);
         }
         catch (OrgSecurityViolationException ex)
         {

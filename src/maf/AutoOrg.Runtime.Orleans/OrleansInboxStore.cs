@@ -107,8 +107,11 @@ public sealed class OrleansInboxStore(IGrainFactory grains, OrleansInboxSettings
             foreach (var laneKey in await ScopeGrain(scope).ListLanesAsync().ConfigureAwait(false))
                 foreach (var json in await Lane(scope, laneKey).ListAsync().ConfigureAwait(false))
                 {
+                    // The lane's status, with the payload its receipt keeps.
                     var e = InboxEntryCodec.Parse(json);
-                    found[e.EnvelopeId] = e;
+                    found[e.EnvelopeId] = Parse(await Receipt(scope, e.EnvelopeId).GetAsync().ConfigureAwait(false)) is { } stored && stored.EnvelopeId == e.EnvelopeId
+                        ? e with { Envelope = stored.Envelope }
+                        : e;
                 }
         if (status is null || status == InboxStatus.Dead)
             foreach (var id in await ScopeGrain(scope).ListDeadAsync().ConfigureAwait(false))
