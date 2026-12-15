@@ -286,7 +286,7 @@ public sealed class CounterexampleReplayTests
 
     private const string LivenessSource = """
         org JobDesk version "1.0" {
-          msg Job(job_id: Id)
+          msg Job(priority: Int, job_id: Id)
           msg Result(job_id: Id, ok: Bool)
           role Ops { sla: 1h on_timeout -> default_reject }
           agent Worker {
@@ -306,7 +306,7 @@ public sealed class CounterexampleReplayTests
             }
             on j: Job from Client {
               started = true
-              emit Job(job_id) -> Worker
+              emit Job(j.priority, job_id) -> Worker
             }
             on r: Result from Worker {
               if r.ok { done = true }
@@ -323,7 +323,7 @@ public sealed class CounterexampleReplayTests
 
     private static CounterexampleScenario JobScenario(TraceEvent agentStep, params TraceEvent[] after)
     {
-        var job = Msg("Client", "Tracker", "Job", ("job_id", "J1"));
+        var job = Msg("Client", "Tracker", "Job", ("priority", 3), ("job_id", "J1"));
         List<VerificationStep> steps =
         [
             Step("World:Client", "emit Job", new WorldInputEvent("Client", job)),
@@ -338,7 +338,7 @@ public sealed class CounterexampleReplayTests
     public async Task LivenessReplay_JudgesTheQuiescentRuntimeState_AndSeesHarnessEscalations()
     {
         var spec = AorgParser.Parse(LivenessSource);
-        var inbound = Msg("Tracker", "Worker", "Job", ("job_id", "J1"));
+        var inbound = Msg("Tracker", "Worker", "Job", ("priority", 3), ("job_id", "J1"));
         var failed = Msg("Worker", "Tracker", "Result", ("job_id", "J1"), ("ok", false));
 
         var wedged = await CounterexampleReplayer.ReplayAsync(spec, JobScenario(

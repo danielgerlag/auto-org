@@ -12,6 +12,9 @@ connection_string = "Host=${PG_HOST};Port=${PG_PORT};Database=${PG_DATABASE};Use
 [server]
 admin_api_key = "${ADMIN_API_KEY}"
 approval_mode = "{{ .Values.server.approvals }}"
+
+[ingress]
+sync_wait_sec = {{ .Values.server.ingressSyncWaitSeconds | int }}
 {{- if eq .Values.models.provider "foundry" }}
 
 [foundry]

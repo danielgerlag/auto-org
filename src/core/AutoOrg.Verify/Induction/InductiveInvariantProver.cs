@@ -697,7 +697,12 @@ public static class InductiveInvariantProver
             var baseOk = new List<Pred>();
             foreach (var inv in invariants)
             {
-                if (EvalOnInitial(inv, initial)) baseOk.Add(inv);
+                if (!initial.Fields.ContainsKey("escalated") &&
+                    AorgSyntax.ReferencedPaths(inv.Expr).Any(path =>
+                        path is MemberExpr { Target: IdentExpr target, Member: "escalated" } && target.Name == inv.QuantVar))
+                    results.Add(new InductionObligation("invariant", $"{actor.Name}.{inv.Name}", InductionStatus.Unsupported,
+                        "Synthetic 'escalated' depends on correlation-scoped transitions; use bounded model checking."));
+                else if (EvalOnInitial(inv, initial)) baseOk.Add(inv);
                 else results.Add(new InductionObligation("invariant", $"{actor.Name}.{inv.Name}", InductionStatus.Violated,
                     "Violated by the initial state (field defaults).",
                     InitialState: initial.Fields.Select(kv => new ModelBinding(kv.Key, FormatConcrete(kv.Value))).ToList()));

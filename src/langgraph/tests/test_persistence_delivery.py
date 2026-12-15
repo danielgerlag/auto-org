@@ -2,6 +2,7 @@
 from copy import deepcopy
 from pathlib import Path
 import threading
+from types import SimpleNamespace
 
 import pytest
 
@@ -106,6 +107,65 @@ def test_stateless_bridge_finishes_handoff_before_source_ack(tmp_path, monkeypat
     assert store.load_one("OrderActor", "key").pending_batches == []
     assert store.load_one("Bridge", "__singleton__") is None
     assert store.load_one("Receiver", "key").state.fields["paid"]
+
+
+def _agent_bridge_bundle():
+    bundle = _receiver_bundle()
+    source, receiver = bundle["ir"]["actors"]
+    source["handlers"][0]["body"][-1]["targets"] = ["Worker"]
+    receiver["handlers"][0]["allowedSources"] = ["Worker"]
+    bundle["ir"]["roles"] = [{"name": "Reviewer"}]
+    bundle["ir"]["agents"] = [{"name": "Worker", "modelTier": "tier", "maxTurns": 3, "directive": "relay",
+                               "receives": ["Paid"], "emits": [{"msgType": "Paid", "targets": ["Receiver"]}],
+                               "tools": [], "escalatesToRole": "Reviewer"}]
+    return _seal(bundle)
+
+
+def test_agent_emits_reach_their_receiver_before_the_source_batch_is_acknowledged(tmp_path, monkeypatch):
+    store = InMemoryActorStateStore()
+    events = []
+    commit, acknowledge = store.commit, store.acknowledge
+
+    def record_commit(actor, *args, **kwargs):
+        commit(actor, *args, **kwargs)
+        events.append(f"commit:{actor}")
+
+    def crash_on_source_ack(actor, *args, **kwargs):
+        if actor == "OrderActor":
+            raise RuntimeError("crash at acknowledgement")
+        acknowledge(actor, *args, **kwargs)
+
+    monkeypatch.setattr(store, "commit", record_commit)
+    monkeypatch.setattr(store, "acknowledge", crash_on_source_ack)
+    relay = SimpleNamespace(run_agent=lambda corr, sender, agent, msg, payload, inbound_envelope_id=None, **_: ([{
+        "envelope_id": f"agt-{inbound_envelope_id}", "sender": agent["name"], "target": "Receiver",
+        "msg_type": "Paid", "payload": dict(payload)}], False))
+    with AutoOrgLangGraphEngine(_agent_bridge_bundle(), _config(tmp_path), actor_store=store,
+                                tools={"PayoutApi": lambda *args: None}) as engine:
+        engine.agent_runner = relay
+        with pytest.raises(RuntimeError, match="crash at acknowledgement"):
+            engine.submit_external("corr", "Client", "OrderActor", "PayOrder",
+                                   {"order_id": "key", "amount_usd": 3}, envelope_id="input")
+    assert events[:2] == ["commit:OrderActor", "commit:Receiver"]
+    assert len(store.load_one("OrderActor", "key").pending_batches) == 1
+
+    monkeypatch.setattr(store, "acknowledge", acknowledge)
+    with AutoOrgLangGraphEngine(_agent_bridge_bundle(), _config(tmp_path), actor_store=store,
+                                tools={"PayoutApi": lambda *args: None}) as restarted:
+        restarted.agent_runner = relay
+        assert restarted.recover_pending_outboxes() == 2
+    assert store.load_one("OrderActor", "key").pending_batches == []
+    assert store.load_one("Receiver", "key").state.fields["amount"] == 3
+    assert events.count("commit:Receiver") == 1
+
+
+def test_keyed_actor_without_its_key_field_uses_the_singleton_instance(tmp_path):
+    store = InMemoryActorStateStore()
+    with AutoOrgLangGraphEngine(_seal(_make_minimal_bundle()), _config(tmp_path), actor_store=store,
+                                tools={"PayoutApi": lambda *args: None}) as engine:
+        engine.submit_external("corr-without-key", "Client", "OrderActor", "PayOrder", {"amount_usd": 3}, envelope_id="input")
+    assert store.load_one("OrderActor", "__singleton__").state.fields["paid"]
+    assert store.load_one("OrderActor", "corr-without-key") is None
 
 
 def test_recovery_replays_timer_and_reminder_batch_effects(tmp_path):

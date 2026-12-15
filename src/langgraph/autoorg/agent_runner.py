@@ -20,6 +20,7 @@ from openai import OpenAI
 from autoorg_core.actor_store import identity_digest
 from autoorg_core.bindings import resolve_model_provider
 from autoorg_core.compaction import compact_messages, resolve_compaction
+from autoorg_core.ingress_inbox import agent_thread_key
 from autoorg_core.kernel import OrgContractViolationError, eval_decision
 from autoorg_core.memory_backends import ScopedMemoryBroker
 from autoorg_core.thread_store import ThreadStore
@@ -440,6 +441,22 @@ class LangGraphAgentRunner:
         schemas, _ = self.build_shared_memory_tools("inspect", agent_ir)
         return [s["name"] for s in schemas]
 
+    def _thread_key(self, agent_ir: dict[str, Any], payload: dict[str, Any], corr_id: str) -> str | None:
+        return agent_thread_key(agent_ir.get("threadByField"), payload, corr_id, str)
+
+    def _thread_lock(self, lk_key: str) -> threading.Lock:
+        with self._thread_locks_guard:
+            return self._thread_locks.setdefault(lk_key, threading.Lock())
+
+    def enter_ingress_thread_wait(self, admission: Any, agent_ir: dict[str, Any], envelope: dict[str, Any], corr_id: str) -> Any:
+        """Reserve a public ingress root's place in a `thread_by` agent's thread-lock queue before any budget or model
+        work, so a saturated thread is shed with `429` without side effects. Released once the thread lock is held."""
+        thread_key = self._thread_key(agent_ir, envelope["payload"], corr_id)
+        if thread_key is None:
+            return None
+        lk_key = f"{agent_ir['name']}::{thread_key}"
+        return admission.enter_key_wait(lk_key, self._thread_lock(lk_key).locked())
+
     def run_agent(
         self,
         corr_id: str,
@@ -448,6 +465,7 @@ class LangGraphAgentRunner:
         msg_type: str,
         payload: dict[str, Any],
         inbound_envelope_id: str | None = None,
+        ingress_thread_waiter: Any = None,
     ) -> tuple[list[dict[str, Any]], bool]:
         """`inbound_envelope_id` makes emitted envelope ids deterministic, so a redelivered inbound
         message re-emits the same ids and receivers dedup them across restarts and replicas."""
@@ -679,12 +697,10 @@ class LangGraphAgentRunner:
         )
 
         # 3. Load or create persistent thread history if `thread_by(...)` is declared
-        thread_by = agent_ir.get("threadByField")
-        thread_key: str | None = None
+        thread_key = self._thread_key(agent_ir, payload, corr_id)
         prior_history: list[dict[str, Any]] = []
         thread_note = "fresh"
-        if thread_by:
-            thread_key = str(payload.get(thread_by) or corr_id)
+        if thread_key is not None:
             thread_note = f"thread:{thread_key}"
 
         user_prompt = f"Inbound Message `{msg_type}` from `{sender}`:\n{json.dumps(payload, indent=2)}"
@@ -1080,10 +1096,12 @@ class LangGraphAgentRunner:
 
         if thread_key is not None:
             lk_key = f"{agent_name}::{thread_key}"
-            with self._thread_locks_guard:
-                tlk = self._thread_locks.setdefault(lk_key, threading.Lock())
-            with tlk, self._threads.acquire_distributed_lock(agent_name, thread_key):
-                final_st, ms = _invoke_and_persist()
+            tlk = self._thread_lock(lk_key)
+            with tlk:
+                if ingress_thread_waiter is not None:
+                    ingress_thread_waiter.release()
+                with self._threads.acquire_distributed_lock(agent_name, thread_key):
+                    final_st, ms = _invoke_and_persist()
         else:
             final_st, ms = _invoke_and_persist()
 

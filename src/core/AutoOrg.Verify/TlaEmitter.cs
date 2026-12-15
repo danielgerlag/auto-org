@@ -53,20 +53,21 @@ public static class TlaEmitter
     private static string RemoveOneCopy(string bag, string msg) => $"({bag} (-) SetToBag({{{msg}}}))";
 
     /// <summary>
-    /// The instance key an agent escalation marks, as the BFS checker and the runtime replay attribute it: the first
-    /// payload field of the agent's inbound message (its correlation id), not the mailbox routing key of that message.
+    /// The inferred correlation key an agent escalation marks, not the mailbox routing key.
     /// </summary>
     private static string AgentEscalationKeyExpr(IEnumerable<MsgDecl> msgs)
     {
-        var arms = msgs.Where(m => m.Fields.Count > 0).Select(m =>
+        var fallback = Quote(OrgStepKernel.GlobalCorrelationKey);
+        var arms = new List<string>();
+        foreach (var msg in msgs)
         {
-            var first = m.Fields[0];
-            var access = $"_ao_msg.payload.{SafeId(first.Name)}";
-            // Escalated keys are strings; the checker uses the value's string form for non-string fields.
-            var key = first.TypeName is "Int" or "Float" or "Bool" ? $"ToString({access})" : access;
-            return $"_ao_msg.type = {Quote(m.Name)} -> {key}";
-        }).ToList();
-        return arms.Count == 0 ? Quote("global") : $"(CASE {string.Join(" [] ", arms)} [] OTHER -> {Quote("global")})";
+            if (OrgStepKernel.CorrelationKeyField(msg) is not { } field) continue;
+            var label = Quote(SafeId(field));
+            var access = $"_ao_msg.payload[{label}]";
+            var key = $"IF {label} \\in DOMAIN _ao_msg.payload THEN (IF {access} # \"\" THEN {access} ELSE {fallback}) ELSE {fallback}";
+            arms.Add($"_ao_msg.type = {Quote(msg.Name)} -> {key}");
+        }
+        return arms.Count == 0 ? fallback : $"(CASE {string.Join(" [] ", arms)} [] OTHER -> {fallback})";
     }
 
     /// <summary>

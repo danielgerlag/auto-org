@@ -55,14 +55,32 @@ def test_internal_delivery_preserves_receiver_commit_boundary(scale_host, commit
         assert response.status == 200
     engine.submit_external.assert_called_once_with(
         "corr", "Caller", "Receiver", "Ready", {"key": "value"},
-        envelope_id="input", receiver_commit_only=commit_only is True,
+        envelope_id="input", receiver_commit_only=commit_only is True, ingress_root=False,
     )
 
 
-def test_internal_delivery_rejects_nonboolean_commit_boundary(scale_host):
+def test_internal_delivery_preserves_ingress_root(scale_host):
+    url, engine = scale_host
+    body = {
+        "correlationId": "corr", "sender": "Caller", "target": "Receiver",
+        "msgType": "Ready", "envelopeId": "input", "payload": {}, "ingressRoot": True,
+    }
+    request = urllib.request.Request(
+        url, data=json.dumps(body).encode("utf-8"), headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(request, timeout=5) as response:
+        assert response.status == 200
+    engine.submit_external.assert_called_once_with(
+        "corr", "Caller", "Receiver", "Ready", {},
+        envelope_id="input", receiver_commit_only=False, ingress_root=True,
+    )
+
+
+@pytest.mark.parametrize("body", [b'{"receiverCommitOnly":"false"}', b'{"ingressRoot":"true"}'])
+def test_internal_delivery_rejects_nonboolean_commit_boundary(scale_host, body):
     url, engine = scale_host
     request = urllib.request.Request(
-        url, data=b'{"receiverCommitOnly":"false"}',
+        url, data=body,
         headers={"Content-Type": "application/json"},
     )
     with pytest.raises(urllib.error.HTTPError) as error:

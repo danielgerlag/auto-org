@@ -42,7 +42,7 @@ public sealed record EngineVerdict(bool Passed, string? Kind, string? Property, 
             int? depth = states.Count > 0 ? int.Parse(states[^1].Groups[1].Value) - 1 : null;
             return name == "MailboxLimitExceeded" ? new(false, "MailboxLimitExceeded", name, depth) : new(false, "SafetyInvariant", name, depth);
         }
-        if (text.Contains("Temporal properties", StringComparison.Ordinal))
+        if (text.Contains("Temporal propert", StringComparison.Ordinal))
             return new(false, "TemporalLiveness", onlyTemporal);
         return new(false, "TlcError", text);
     }

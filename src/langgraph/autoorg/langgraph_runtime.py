@@ -12,7 +12,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.store.memory import InMemoryStore
 from langgraph.types import interrupt
 
-from autoorg_core.kernel import ActorInstanceState, OrgEnvelope, PythonOrgStepKernel
+from autoorg_core.kernel import ActorInstanceState, OrgEnvelope, PythonOrgStepKernel, actor_instance_key
 
 from .agent_runner import pin_agent_correlation_keys as _pin_agent_correlation_keys
 
@@ -137,8 +137,8 @@ def materialize_langgraph_org(
 
             if target in kernel.actors:
                 actor = kernel.actors[target]
-                key_field = actor["keyBy"]["name"]
-                ekey = str(raw_env["payload"].get(key_field, state["correlation_id"]))
+                key_field = actor["keyBy"]["name"] if actor.get("keyBy") else None
+                ekey = actor_instance_key(actor, raw_env["payload"])
                 state_key = f"{target}:{ekey}"
 
                 if state_key in actor_states:
@@ -270,7 +270,7 @@ def materialize_langgraph_org(
                 "target": req["actor"],
                 "msg_type": "ApprovalGranted",
                 "payload": {
-                    req["key_field"]: req["key"],
+                    **({req["key_field"]: req["key"]} if req["key_field"] else {}),
                     "role": req["role"],
                     "payload_hash": req["bound_hash"],
                 },

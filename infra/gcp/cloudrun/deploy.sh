@@ -110,6 +110,9 @@ path = "/state/actors"
 [server]
 admin_api_key = "${ADMIN_API_KEY}"
 approval_mode = "deferred"
+
+[ingress]
+sync_wait_sec = 25
 EOF
 g storage rm "gs://$config_bucket/**" >/dev/null 2>&1 || true
 g storage cp "$work/aorg.toml" "$work/$org_file" "gs://$config_bucket/" >/dev/null

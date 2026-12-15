@@ -656,3 +656,145 @@ class AzureTableReminderStore:
 
     def close(self) -> None:
         return
+
+
+class AzureTableInboxDocumentStore:
+    """Durable inbox documents on one Azure Table (default `AutoOrgInbox`), the same entities as .NET
+    `AzureTableInboxDocumentStore`: partition key and row key are the document's partition and id, integers are
+    `Edm.Int64`, and strings longer than 30,000 UTF-16 code units (never split inside a surrogate pair) continue in
+    `{field}__1`, `{field}__2`, ... properties.
+    Batches are entity group transactions."""
+
+    _CHUNK = 30_000
+
+    def __init__(self, connection_string: str, table_name: str = "AutoOrgInbox") -> None:
+        try:
+            from azure.data.tables import TableClient  # type: ignore[import-not-found]
+        except ImportError as exc:
+            raise ImportError("Azure Table backend requires [azure] extra: pip install 'autoorg-langgraph[azure]'") from exc
+        self._table = TableClient.from_connection_string(connection_string, table_name=table_name)
+        try:
+            self._table.create_table()
+        except Exception:
+            pass
+
+    def _entity(self, pk: str, doc_id: str, fields: dict[str, Any]) -> dict[str, Any]:
+        from azure.data.tables import EdmType, EntityProperty
+        from ..inbox_documents import split_utf16, utf16_len
+        e: dict[str, Any] = {"PartitionKey": pk, "RowKey": doc_id}
+        for k, v in fields.items():
+            if v is None:
+                continue
+            if isinstance(v, bool):
+                e[k] = v
+            elif isinstance(v, int):
+                e[k] = EntityProperty(v, EdmType.INT64)
+            elif isinstance(v, str) and utf16_len(v) > self._CHUNK:
+                for n, part in enumerate(split_utf16(v, self._CHUNK)):
+                    e[k if n == 0 else f"{k}__{n}"] = part
+            else:
+                e[k] = v
+        return e
+
+    @staticmethod
+    def _doc(entity: Any) -> Any:
+        from ..inbox_documents import InboxDocument
+        fields: dict[str, Any] = {}
+        for k, v in entity.items():
+            if k in ("PartitionKey", "RowKey", "Timestamp") or "__" in k or k.startswith("odata"):
+                continue
+            if isinstance(v, tuple) and hasattr(v, "value"):
+                v = v.value
+            if isinstance(v, str) and f"{k}__1" in entity:
+                n, parts = 1, [v]
+                while f"{k}__{n}" in entity:
+                    parts.append(entity[f"{k}__{n}"])
+                    n += 1
+                v = "".join(parts)
+            fields[k] = v
+        etag = (getattr(entity, "metadata", None) or {}).get("etag")
+        return InboxDocument(entity["PartitionKey"], entity["RowKey"], fields, etag)
+
+    @staticmethod
+    def _quote(s: str) -> str:
+        return "'" + s.replace("'", "''") + "'"
+
+    @classmethod
+    def _literal(cls, v: Any) -> str:
+        if isinstance(v, bool):
+            return "true" if v else "false"
+        if isinstance(v, int):
+            return f"{v}L"
+        return cls._quote(str(v))
+
+    @classmethod
+    def query_filter(cls, pk=None, pk_prefix=None, id_from=None, id_to=None, filters=()) -> str | None:
+        clauses = []
+        if pk is not None:
+            clauses.append(f"PartitionKey eq {cls._quote(pk)}")
+        if pk_prefix:
+            clauses.append(f"PartitionKey ge {cls._quote(pk_prefix)} and PartitionKey lt {cls._quote(pk_prefix[:-1] + chr(ord(pk_prefix[-1]) + 1))}")
+        if id_from is not None:
+            clauses.append(f"RowKey ge {cls._quote(id_from)}")
+        if id_to is not None:
+            clauses.append(f"RowKey lt {cls._quote(id_to)}")
+        for field, op, value in filters:
+            if op == "in":
+                clauses.append("(" + " or ".join(f"{field} eq {cls._quote(v)}" for v in value) + ")")
+            else:
+                clauses.append(f"{field} {op} {cls._literal(value)}")
+        return " and ".join(clauses) if clauses else None
+
+    def read(self, pk: str, doc_id: str) -> Any:
+        from azure.core.exceptions import ResourceNotFoundError
+        try:
+            return self._doc(self._table.get_entity(partition_key=pk, row_key=doc_id))
+        except ResourceNotFoundError:
+            return None
+
+    def query(self, pk=None, pk_prefix=None, id_from=None, id_to=None, filters=(), take=None) -> list[Any]:
+        flt = self.query_filter(pk, pk_prefix, id_from, id_to, filters)
+        page = min(take, 1000) if take else None
+        entities = (self._table.query_entities(flt, results_per_page=page) if flt is not None
+                    else self._table.list_entities(results_per_page=page))
+        out = []
+        for e in entities:
+            out.append(self._doc(e))
+            if take is not None and len(out) >= take:
+                break
+        return out
+
+    def try_batch(self, pk: str, ops: list[tuple]) -> bool:
+        from azure.core import MatchConditions
+        from azure.core.exceptions import HttpResponseError
+        from azure.data.tables import TableTransactionError, UpdateMode
+        actions: list[tuple] = []
+        for op in ops:
+            kind, doc_id = op[0], op[1]
+            if kind == "create":
+                actions.append(("create", self._entity(pk, doc_id, op[2])))
+            elif kind == "replace":
+                options: dict[str, Any] = {"mode": UpdateMode.REPLACE}
+                if op[3] is not None:
+                    options.update(etag=op[3], match_condition=MatchConditions.IfNotModified)
+                actions.append(("update", self._entity(pk, doc_id, op[2]), options))
+            elif kind == "upsert":
+                actions.append(("upsert", self._entity(pk, doc_id, op[2]), {"mode": UpdateMode.REPLACE}))
+            elif op[2] is not None:
+                actions.append(("delete", {"PartitionKey": pk, "RowKey": doc_id},
+                                {"etag": op[2], "match_condition": MatchConditions.IfNotModified}))
+            else:
+                actions.append(("delete", {"PartitionKey": pk, "RowKey": doc_id}))
+        try:
+            self._table.submit_transaction(actions)
+            return True
+        except (TableTransactionError, HttpResponseError) as exc:
+            if getattr(exc, "status_code", None) in (404, 409, 412):
+                return False
+            raise
+
+
+def azure_table_inbox_store(cfg: dict[str, Any]) -> Any:
+    """The `[actors] backend = "azure_table"` inbox store (`inbox_table`, default `AutoOrgInbox`)."""
+    from ..inbox_documents import DocumentInboxStore
+    return DocumentInboxStore(AzureTableInboxDocumentStore(str(cfg["connection_string"]), str(cfg.get("inbox_table", "AutoOrgInbox"))))

@@ -318,10 +318,13 @@ org TutorialVideoStudio version "0.3.0" {
       rev: {1, 2}
       min_duration_sec: {30}
       max_duration_sec: {90}
-      scene_count: {2, 5}
+      scene_count: {2}
       est_duration_sec: {60}
       MaxMailboxes: {5}
       MaxAgentSteps: {4}
+      // Scope bound: each agent activation is modeled as emitting one message (runtime agents may emit more).
+      MaxAgentEmitsPerActivation: {1}
+      MaxWorldInputsPerKey: {1}
     }
 
     world_emit Creator : StartProject -> StudioPipelineActor

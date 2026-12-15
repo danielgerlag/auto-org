@@ -32,6 +32,8 @@ public sealed class OrgClusterRouter
     public string SelfPeerId => _selfPeerId;
     public string SelfBaseUrl => _selfBaseUrl;
 
+    public const int DefaultForwardTimeoutSeconds = 15;
+
     public OrgClusterRouter(
         string selfPeerId,
         string selfBaseUrl,
@@ -40,14 +42,15 @@ public sealed class OrgClusterRouter
         IReadOnlyList<ClusterPeer>? staticPeers = null,
         HttpClient? httpClient = null,
         TimeSpan? dnsCacheTtl = null,
-        string? clusterSecret = null)
+        string? clusterSecret = null,
+        TimeSpan? forwardTimeout = null)
     {
         _selfPeerId = selfPeerId;
         _selfBaseUrl = selfBaseUrl.TrimEnd('/');
         _headlessDnsHost = string.IsNullOrWhiteSpace(headlessDnsHost) ? null : headlessDnsHost.Trim();
         _peerPort = peerPort;
         _staticPeers = staticPeers;
-        _http = httpClient ?? new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
+        _http = httpClient ?? new HttpClient { Timeout = forwardTimeout ?? TimeSpan.FromSeconds(DefaultForwardTimeoutSeconds) };
         _dnsCacheTtl = dnsCacheTtl ?? TimeSpan.FromMilliseconds(500);
         _clusterSecret = string.IsNullOrWhiteSpace(clusterSecret) ? null : clusterSecret;
     }
@@ -148,7 +151,12 @@ public sealed class OrgClusterRouter
         string ingressPod,
         CancellationToken ct = default,
         string deliverPath = "/internal/deliver",
-        bool receiverCommitOnly = false)
+        bool receiverCommitOnly = false,
+        bool ingressRoot = false,
+        Action<string?>? onOutcome = null,
+        bool awaitCascade = false,
+        bool inboxRoot = false,
+        string? inboxRootEnvelopeId = null)
     {
         Exception? lastErr = null;
         for (int attempt = 0; attempt < 4; attempt++)
@@ -168,6 +176,10 @@ public sealed class OrgClusterRouter
                     msgType = envelope.MsgType,
                     payload = envelope.Payload,
                     receiverCommitOnly,
+                    ingressRoot,
+                    awaitCascade,
+                    inboxRoot,
+                    inboxRootEnvelopeId,
                     ingressPod,
                     routedBy = _selfPeerId
                 });
@@ -183,8 +195,11 @@ public sealed class OrgClusterRouter
                     var execPeer = resp.Headers.TryGetValues("X-AutoOrg-Executed-Pod", out var vals)
                         ? vals.FirstOrDefault() ?? owner.PeerId
                         : owner.PeerId;
+                    onOutcome?.Invoke(resp.Headers.TryGetValues("X-AutoOrg-Outcome", out var outcomes) ? outcomes.FirstOrDefault() : null);
                     return (true, execPeer);
                 }
+                if (resp.StatusCode == HttpStatusCode.TooManyRequests)
+                    throw await BackpressureFromAsync(resp, owner, ct).ConfigureAwait(false);
                 if ((int)resp.StatusCode >= 400 && (int)resp.StatusCode < 500)
                 {
                     var errText = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
@@ -199,5 +214,23 @@ public sealed class OrgClusterRouter
             }
         }
         throw new InvalidOperationException($"Failed to forward envelope '{envelope.EnvelopeId}' for {actorName}::{entityKey} after retries.", lastErr);
+    }
+
+    /// <summary>The owner shed the forwarded ingress root; surface it as the owner's `429` rather than a generic peer error.</summary>
+    private static async Task<IngressBackpressureException> BackpressureFromAsync(HttpResponseMessage resp, ClusterPeer owner, CancellationToken ct)
+    {
+        int retryAfter = resp.Headers.RetryAfter?.Delta is { } delta
+            ? Math.Clamp((int)Math.Ceiling(delta.TotalSeconds), IngressAdmissionController.MinRetryAfterSeconds, IngressAdmissionController.MaxRetryAfterSeconds)
+            : IngressAdmissionController.MinRetryAfterSeconds;
+        string code = IngressBackpressureException.KeySaturated;
+        string message = $"Owner pod '{owner.PeerId}' is saturated.";
+        try
+        {
+            using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
+            if (doc.RootElement.TryGetProperty("code", out var c) && c.ValueKind == JsonValueKind.String) code = c.GetString()!;
+            if (doc.RootElement.TryGetProperty("error", out var e) && e.ValueKind == JsonValueKind.String) message = e.GetString()!;
+        }
+        catch (JsonException) { }
+        return new IngressBackpressureException(code, retryAfter, message);
     }
 }

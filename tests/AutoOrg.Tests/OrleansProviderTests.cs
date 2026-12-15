@@ -106,13 +106,14 @@ public sealed class OrleansProviderTests
 
         using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
         static string Url(BuiltApplianceServer server, string path) => server.App.Urls.Single() + path;
-        async Task<string> Send(BuiltApplianceServer server, string type, string envelopeId, int amount = 0)
+        async Task<(string Outcome, bool Replay)> Send(BuiltApplianceServer server, string type, string envelopeId, int amount = 0)
         {
             using var response = await http.PostAsJsonAsync(Url(server, $"/v1/ingress/Counter/{type}"),
                 new { sender = "Client", envelopeId, correlationId = "entity", payload = new { id = "entity", amount } });
             response.EnsureSuccessStatusCode();
             using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
-            return json.RootElement.GetProperty("outcome").GetString()!;
+            return (json.RootElement.GetProperty("outcome").GetString()!,
+                response.Headers.TryGetValues("X-AutoOrg-Idempotent-Replay", out var replay) && replay.Single() == "true");
         }
         async Task<(int Total, int Fired, int Processed)> State(BuiltApplianceServer server)
         {
@@ -136,12 +137,12 @@ public sealed class OrleansProviderTests
                 Assert.Equal(2, (await management.GetDetailedHosts(true)).Count(h => h.Status == SiloStatus.Active));
                 using var health = await http.GetAsync(Url(second, "/healthz"));
                 health.EnsureSuccessStatusCode();
-                Assert.Equal("Committed", await Send(first, "Add", "add-1", 10));
-                Assert.Equal("Committed", await Send(second, "Add", "add-2", 7));
+                Assert.Equal(("committed", false), await Send(first, "Add", "add-1", 10));
+                Assert.Equal(("committed", false), await Send(second, "Add", "add-2", 7));
                 Assert.Equal((17, 0, 2), await State(second));
                 await first.App.StopAsync();
                 Assert.Equal((17, 0, 2), await State(second));
-                Assert.Equal("Committed", await Send(second, "Arm", "arm"));
+                Assert.Equal(("committed", false), await Send(second, "Arm", "arm"));
                 await second.App.StopAsync();
             }
 
@@ -150,14 +151,15 @@ public sealed class OrleansProviderTests
             try
             {
                 Assert.Equal((17, 0, 3), await State(restarted));
-                Assert.Equal("DuplicateIgnored", await Send(restarted, "Add", "add-1", 10));
+                // The inbox receipt survives the restart in provider storage, so the replay is deduplicated at admission.
+                Assert.Equal(("committed", true), await Send(restarted, "Add", "add-1", 10));
                 Assert.Equal((17, 0, 3), await State(restarted));
                 // Wait for the provider's actual reminder delivery, never the test-only trigger.
                 var deadline = DateTime.UtcNow.AddSeconds(150);
                 while ((await State(restarted)).Fired == 0 && DateTime.UtcNow < deadline)
                     await Task.Delay(500);
                 Assert.Equal((17, 1, 4), await State(restarted));
-                Assert.Equal("Committed", await Send(restarted, "Add", "add-3", 5));
+                Assert.Equal(("committed", false), await Send(restarted, "Add", "add-3", 5));
                 Assert.Equal((22, 1, 5), await State(restarted));
             }
             finally { await restarted.App.StopAsync(); }

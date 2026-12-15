@@ -21,6 +21,8 @@ AZURITE_KEY = (
     "Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/"
     "K1SZFPTOtr/KBHBeksoGMGw=="
 )
+COSMOS_KEY = "C2y6yDjf5/R+ob0N8A7Cgv30VRDJIWEHLM+4QDU5DE2nQ9nDuVTqobD4b8mGGyPMbIZnqyMsEcaGQy67XIw/Jw=="
+COSMOS_IMAGE = "mcr.microsoft.com/cosmosdb/linux/azure-cosmos-emulator:vnext-latest"
 
 
 def run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
@@ -81,6 +83,22 @@ def wait_for_azurite(port: int) -> None:
     raise RuntimeError(f"Azurite did not become responsive at {url}")
 
 
+def wait_for_cosmos(port: int) -> None:
+    deadline = time.monotonic() + 180
+    url = f"http://127.0.0.1:{port}/"
+    while time.monotonic() < deadline:
+        try:
+            with urllib.request.urlopen(url, timeout=2):
+                return
+        except urllib.error.HTTPError as error:
+            if error.code in (400, 401, 403, 404):
+                return
+            raise
+        except (urllib.error.URLError, ConnectionError, TimeoutError):
+            time.sleep(0.5)
+    raise RuntimeError(f"The Cosmos DB emulator did not become responsive at {url}")
+
+
 def require_executed_report(path: Path, kind: str) -> int:
     root = ET.parse(path).getroot()
     if kind == "dotnet":
@@ -104,11 +122,12 @@ def require_executed_report(path: Path, kind: str) -> int:
     return len(cases)
 
 
-def verify(report_dir: Path, only: str) -> None:
+def verify(report_dir: Path, only: str, with_cosmos: bool = False) -> None:
     report_dir.mkdir(parents=True, exist_ok=True)
     token = uuid.uuid4().hex[:12]
     pg_name = f"autoorg-persistence-pg-{token}"
     az_name = f"autoorg-persistence-az-{token}"
+    cosmos_name = f"autoorg-persistence-cosmos-{token}"
     with ExitStack() as stack:
         start_container(stack, pg_name, [
             "-p", "127.0.0.1::5432",
@@ -123,6 +142,8 @@ def verify(report_dir: Path, only: str) -> None:
             "azurite", "--silent", "--skipApiVersionCheck",
             "--blobHost", "0.0.0.0", "--tableHost", "0.0.0.0",
         ])
+        if with_cosmos:
+            start_container(stack, cosmos_name, ["-p", "127.0.0.1::8081", COSMOS_IMAGE, "--protocol", "http"])
         pg_port = mapped_port(pg_name, 5432)
         blob_port = mapped_port(az_name, 10000)
         table_port = mapped_port(az_name, 10002)
@@ -130,6 +151,12 @@ def verify(report_dir: Path, only: str) -> None:
         wait_for_azurite(blob_port)
         wait_for_azurite(table_port)
         env = os.environ.copy()
+        if with_cosmos:
+            cosmos_port = mapped_port(cosmos_name, 8081)
+            wait_for_cosmos(cosmos_port)
+            env["AUTOORG_PERSISTENCE_COSMOS"] = f"AccountEndpoint=http://127.0.0.1:{cosmos_port}/;AccountKey={COSMOS_KEY}"
+        else:
+            env.pop("AUTOORG_PERSISTENCE_COSMOS", None)
         env.update({
             "AUTOORG_RUN_PERSISTENCE": "1",
             "AUTOORG_PERSISTENCE_POSTGRES": (
@@ -147,7 +174,9 @@ def verify(report_dir: Path, only: str) -> None:
         if only in ("all", "dotnet"):
             run([
                 "dotnet", "test", "tests/AutoOrg.Tests/AutoOrg.Tests.csproj",
-                "--filter", "FullyQualifiedName~PersistenceProviderContractTests",
+                "--filter", "FullyQualifiedName~PersistenceProviderContractTests"
+                # The pre-existing Cosmos actor contract uses typed queries the vnext emulator cannot serve to this SDK.
+                + ("|FullyQualifiedName~CosmosProviderContractTests.CosmosInbox" if with_cosmos else ""),
                 "--logger", "trx;LogFileName=dotnet-persistence.trx",
                 "--results-directory", str(report_dir), "--verbosity", "quiet", "--nologo",
             ], env=env, timeout=1200)
@@ -158,6 +187,7 @@ def verify(report_dir: Path, only: str) -> None:
             run([
                 sys.executable, "-m", "pytest", "-q",
                 "src/python/autoorg-core/tests/test_persistence_provider_contracts.py",
+                *(["src/python/autoorg-core/tests/test_cosmos_provider_contracts.py"] if with_cosmos else []),
                 "infra/scale-test/python-host/test_server.py",
                 f"--junitxml={report}",
             ], env=env, timeout=1200)
@@ -165,19 +195,23 @@ def verify(report_dir: Path, only: str) -> None:
             print(f"Python provider contracts: {count} executed and passed.", flush=True)
         if only == "all":
             run([sys.executable, "scripts/verify_memory_interop.py"], env=env, timeout=1200)
+            for backend in ("postgres", "azure_table", *(("cosmos",) if with_cosmos else ())):
+                run([sys.executable, "scripts/verify_inbox_interop.py", "--backend", backend], env=env, timeout=1200)
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--only", choices=("all", "dotnet", "python"), default="all")
     parser.add_argument("--report-dir", type=Path)
+    parser.add_argument("--with-cosmos", action="store_true",
+                        help=f"Also run the Cosmos DB contracts and inbox interop against a disposable {COSMOS_IMAGE}")
     options = parser.parse_args()
     try:
         if options.report_dir:
-            verify(options.report_dir.resolve(), options.only)
+            verify(options.report_dir.resolve(), options.only, options.with_cosmos)
         else:
             with tempfile.TemporaryDirectory(prefix="autoorg-persistence-reports-") as directory:
-                verify(Path(directory), options.only)
+                verify(Path(directory), options.only, options.with_cosmos)
     except (OSError, subprocess.SubprocessError, RuntimeError, ET.ParseError) as error:
         print(f"Persistence verification failed: {error}", file=sys.stderr)
         return 1

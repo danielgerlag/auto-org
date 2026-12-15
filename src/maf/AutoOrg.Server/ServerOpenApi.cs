@@ -18,9 +18,10 @@ public static class ServerOpenApi
         OrgBundle bundle,
         AutoOrgServerOptions options,
         bool isOrleans = false,
-        string? orgIdPrefix = null)
+        string? orgIdPrefix = null,
+        bool inboxEnabled = false)
     {
-        var doc = BuildApplianceDocument(spec, bundle, options, isOrleans, orgIdPrefix);
+        var doc = BuildApplianceDocument(spec, bundle, options, isOrleans, orgIdPrefix, inboxEnabled);
         return doc.ToJsonString(PrettyJson);
     }
 
@@ -29,7 +30,8 @@ public static class ServerOpenApi
         OrgBundle bundle,
         AutoOrgServerOptions options,
         bool isOrleans = false,
-        string? orgIdPrefix = null)
+        string? orgIdPrefix = null,
+        bool inboxEnabled = false)
     {
         string prefix = string.IsNullOrEmpty(orgIdPrefix) ? "/v1" : $"/v1/orgs/{Uri.EscapeDataString(orgIdPrefix)}";
         string title = string.IsNullOrEmpty(orgIdPrefix)
@@ -117,9 +119,9 @@ public static class ServerOpenApi
                                  "Enforces 1 MiB body limit (413), HMAC signature when configured (401), and internal principal/timer anti-spoofing (403).",
                     tag: "Ingress (Spec-Typed)",
                     security: IngressAuthSecurity(),
-                    parameters: IngressHeaderParameters(),
+                    parameters: inboxEnabled ? MergeParams(IngressHeaderParameters(), PreferParam()) : IngressHeaderParameters(),
                     requestBody: JsonBody(hasTyped ? Ref($"IngressEnvelope_{msgType}") : Ref("IngressEnvelope"), required: true),
-                    responses: IngressResponses())
+                    responses: IngressResponses(inbox: inboxEnabled))
             };
         }
 
@@ -135,10 +137,14 @@ public static class ServerOpenApi
                 parameters: MergeParams(
                     PathParam("target", "Target actor or agent name declared in the .aorg spec"),
                     PathParam("msgType", "Message type declared in the .aorg spec"),
-                    IngressHeaderParameters()),
+                    IngressHeaderParameters(),
+                    inboxEnabled ? PreferParam() : new JsonArray()),
                 requestBody: JsonBody(Ref("IngressEnvelope"), required: true),
-                responses: IngressResponses())
+                responses: IngressResponses(inbox: inboxEnabled))
         };
+
+        if (inboxEnabled)
+            AddInboxPaths(paths, prefix);
 
         if (string.Equals(options.ClusterMode, "rendezvous", StringComparison.OrdinalIgnoreCase))
         {
@@ -535,7 +541,7 @@ public static class ServerOpenApi
             {
                 ["get"] = Op("Aggregated cross-org approval inbox", "Lists pending human approvals across all mounted organizations.", "Human Approvals",
                     security: ReadAuthSecurity(),
-                    responses: new JsonObject { ["200"] = JsonResp("Aggregated pending approvals", new JsonObject { ["type"] = "object" }), ["401"] = JsonResp("Unauthorized", Ref("ErrorResponse")) })
+                    responses: new JsonObject { ["200"] = JsonResp("Aggregated pending approvals", new JsonObject { ["type"] = "object" }), ["401"] = JsonResp("Unauthorized", Ref("ErrorResponse")), ["429"] = BackpressureResp() })
             },
             ["/v1/orgs/{orgId}/approvals/pending"] = new JsonObject
             {
@@ -571,7 +577,7 @@ public static class ServerOpenApi
             {
                 ["get"] = Op("Control-plane OpenAPI 3.1.0 specification", "Returns the multi-org control-plane OpenAPI 3.1.0 JSON document.", "Documentation",
                     security: ReadAuthSecurity(),
-                    responses: new JsonObject { ["200"] = JsonResp("OpenAPI 3.1.0 JSON", new JsonObject { ["type"] = "object" }), ["401"] = JsonResp("Unauthorized", Ref("ErrorResponse")) })
+                    responses: new JsonObject { ["200"] = JsonResp("OpenAPI 3.1.0 JSON", new JsonObject { ["type"] = "object" }), ["401"] = JsonResp("Unauthorized", Ref("ErrorResponse")), ["429"] = BackpressureResp() })
             }
         };
 
@@ -583,7 +589,7 @@ public static class ServerOpenApi
                     security: ClusterSecretSecurity(),
                     parameters: new JsonArray(PathParam("orgId", "Tenant organization ID")),
                     requestBody: JsonBody(Ref("InternalDeliverRequest"), required: true),
-                    responses: new JsonObject { ["200"] = JsonResp("Executed", new JsonObject { ["type"] = "object" }), ["401"] = JsonResp("Unauthorized", Ref("ErrorResponse")) })
+                    responses: new JsonObject { ["200"] = JsonResp("Executed", new JsonObject { ["type"] = "object" }), ["401"] = JsonResp("Unauthorized", Ref("ErrorResponse")), ["429"] = BackpressureResp() })
             };
         }
 
@@ -782,6 +788,22 @@ public static class ServerOpenApi
     private static JsonObject BuildSharedSchemas() => new()
     {
         ["ErrorResponse"] = Obj(("ok", BoolProp()), ("error", StrProp())),
+        ["BackpressureResponse"] = Obj(
+            ("ok", BoolProp()),
+            ("code", new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("ingress_saturated", "key_saturated", "lane_full", "scope_full", "idempotency_conflict", "inbox_unavailable", "shutting_down") }),
+            ("error", StrProp()), ("correlationId", StrProp())),
+        ["IngressAcceptedResponse"] = Obj(
+            ("ok", BoolProp()), ("accepted", BoolProp()), ("receiptId", StrProp("Capability for `GET /v1/inbox/{receiptId}`")),
+            ("status", StrProp()), ("correlationId", StrProp()), ("envelopeId", StrProp()),
+            ("lanePosition", IntProp("0 = next to run in its lane"))),
+        ["InboxReceipt"] = Obj(
+            ("receiptId", StrProp()), ("status", StrProp("queued | leased | handed_off | completed | failed | dead | cancelled")),
+            ("outcome", StrProp("committed | duplicate_ignored | guard_blocked | stashed | agent_completed | stateless_completed | acl_denied | contract_violation | ensures_violation | budget_exceeded | target_removed | internal_error")),
+            ("correlationId", StrProp()), ("envelopeId", StrProp()), ("target", StrProp()), ("msgType", StrProp()),
+            ("attempts", IntProp()), ("admittedAt", StrProp()), ("handedOffAt", StrProp()), ("completedAt", StrProp()),
+            ("lastError", StrProp()), ("lanePosition", IntProp()),
+            ("externalOutputs", new JsonObject { ["type"] = "array", ["items"] = Ref("ExternalOutput") }),
+            ("outputsComplete", BoolProp("false when a sweep finished the entry after a crash"))),
         ["HealthResponse"] = Obj(
             ("ok", BoolProp()), ("mode", StrProp()), ("cluster", StrProp()),
             ("org", StrProp()), ("version", StrProp()),
@@ -801,11 +823,16 @@ public static class ServerOpenApi
         ["IngressResponse"] = Obj(
             ("ok", BoolProp()), ("correlationId", StrProp()), ("envelopeId", StrProp()),
             ("ingressPod", StrProp()),
-            ("externalOutputs", new JsonObject { ["type"] = "array", ["items"] = Ref("ExternalOutput") })),
+            ("externalOutputs", new JsonObject { ["type"] = "array", ["items"] = Ref("ExternalOutput") }),
+            ("receiptId", StrProp("Inbox only")), ("status", StrProp("Inbox only")), ("outcome", StrProp("Inbox only"))),
         ["InternalDeliverRequest"] = Obj(
             ("envelopeId", StrProp()), ("correlationId", StrProp()),
             ("sender", StrProp()), ("target", StrProp()), ("msgType", StrProp()),
             ("ingressPod", StrProp()), ("receiverCommitOnly", BoolProp()),
+            ("ingressRoot", BoolProp("Root of a public ingress request; the owner applies `[ingress] max_waiters_per_key` and may reply 429")),
+            ("awaitCascade", BoolProp("Durable inbox: answer only after the whole cascade drained, and forward further hops the same way")),
+            ("inboxRoot", BoolProp("Durable inbox root forwarded at receiver commit; the owner drains the cascade, then completes the shared inbox entry")),
+            ("inboxRootEnvelopeId", StrProp("Envelope id of the durable inbox entry whose cascade this hop belongs to; the owner attributes its External outputs to it")),
             ("payload", new JsonObject { ["type"] = "object", ["additionalProperties"] = true })),
         ["CurateRequest"] = Obj(
             ("action", new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("promote", "discard"), ["default"] = "promote" }),
@@ -847,23 +874,115 @@ public static class ServerOpenApi
         return op;
     }
 
-    private static JsonObject IngressResponses(bool includePaused = false)
+    private static JsonObject BackpressureResp()
+    {
+        var resp = JsonResp(
+            "Shed by `[ingress]` admission control: `ingress_saturated` (`max_inflight`) or `key_saturated` (`max_waiters_per_key`). Retry after `Retry-After` seconds.",
+            Ref("BackpressureResponse"));
+        resp["headers"] = new JsonObject
+        {
+            ["Retry-After"] = new JsonObject
+            {
+                ["description"] = "Seconds to wait before retrying (1-300)",
+                ["schema"] = new JsonObject { ["type"] = "integer" }
+            }
+        };
+        return resp;
+    }
+
+    private static JsonObject IngressResponses(bool includePaused = false, bool inbox = false)
     {
         var r = new JsonObject
         {
-            ["200"] = JsonResp("Message accepted and processed", Ref("IngressResponse")),
+            ["200"] = JsonResp(inbox
+                ? "Processed to completion within the wait; today's body plus `receiptId`, `status`, and `outcome`"
+                : "Message accepted and processed", Ref("IngressResponse")),
             ["400"] = JsonResp("Malformed JSON payload", Ref("ErrorResponse")),
             ["401"] = JsonResp("Invalid or missing HMAC signature / stale timestamp", Ref("ErrorResponse")),
             ["403"] = JsonResp("Spoofed internal actor/agent/role/timer principal or forbidden ApprovalGranted", Ref("ErrorResponse")),
             ["413"] = JsonResp("Request body exceeds 1 MiB limit", Ref("ErrorResponse")),
-            ["422"] = JsonResp("Contract, ACL, or extern `ensures` violation", Ref("ErrorResponse"))
+            ["422"] = JsonResp("Contract, ACL, or extern `ensures` violation", Ref("ErrorResponse")),
+            ["429"] = BackpressureResp()
         };
         if (includePaused)
         {
             r["404"] = JsonResp("Unknown orgId", Ref("ErrorResponse"));
             r["503"] = JsonResp("Organization is paused", Ref("ErrorResponse"));
         }
+        if (inbox)
+        {
+            var accepted = JsonResp("Durably admitted but not finished (async, or the wait expired). Poll `Location`.", Ref("IngressAcceptedResponse"));
+            accepted["headers"] = new JsonObject
+            {
+                ["Location"] = new JsonObject { ["description"] = "`/v1/inbox/{receiptId}`", ["schema"] = new JsonObject { ["type"] = "string" } },
+                ["Retry-After"] = new JsonObject { ["description"] = "Suggested poll delay in seconds", ["schema"] = new JsonObject { ["type"] = "integer" } }
+            };
+            r["202"] = accepted;
+            r["404"] = JsonResp("Unknown target, `External`, or (after dispatch) a target removed by an upgrade", Ref("ErrorResponse"));
+            r["409"] = JsonResp("`idempotency_conflict`: the envelope id was admitted with a different body", Ref("BackpressureResponse"));
+            r["503"] = JsonResp("`scope_full`, `inbox_unavailable`, or `shutting_down`; retry after `Retry-After`", Ref("BackpressureResponse"));
+            r["500"] = JsonResp("Dead-lettered (`internal_error`) within the wait", Ref("ErrorResponse"));
+        }
         return r;
+    }
+
+    private static JsonArray PreferParam() => new(HeaderParam("Prefer",
+        "RFC 7240: `respond-async` answers `202` right after the durable admit; `wait=N` waits up to N seconds (capped at `[ingress] max_prefer_wait_sec`). Not signed."));
+
+    private static void AddInboxPaths(JsonObject paths, string prefix)
+    {
+        static JsonArray AdminSecurity() => WriteAuthSecurity();
+        paths[$"{prefix}/inbox/{{receiptId}}"] = new JsonObject
+        {
+            ["get"] = Op(
+                summary: "Read an ingress receipt",
+                description: "The `receiptId` is the capability. With `ingress_hmac_secret` set the GET must also carry an ingress signature over `(GET, path, sender, correlationId, \"\", timestamp)` with an empty body, or the read credential. `Prefer: wait=N` long-polls while the entry is open. Public on the data-plane port.",
+                tag: "Ingress",
+                security: IngressAuthSecurity(),
+                parameters: MergeParams(PathParam("receiptId", "`rcpt_…` from the submission response"), PreferParam()),
+                responses: new JsonObject
+                {
+                    ["200"] = JsonResp("Receipt", Ref("InboxReceipt")),
+                    ["401"] = JsonResp("Signature or read credential required", Ref("ErrorResponse")),
+                    ["404"] = JsonResp("Unknown or expired receipt", Ref("ErrorResponse"))
+                })
+        };
+        paths[$"{prefix}/inbox"] = new JsonObject
+        {
+            ["get"] = Op("List inbox entries", "Admin only. Filter with `status` (queued, leased, handed_off, completed, failed, dead, cancelled); page with `cursor` and `limit`.",
+                "Ingress Admin", security: AdminSecurity(),
+                parameters: new JsonArray(
+                    new JsonObject { ["name"] = "status", ["in"] = "query", ["required"] = false, ["schema"] = new JsonObject { ["type"] = "string" } },
+                    new JsonObject { ["name"] = "cursor", ["in"] = "query", ["required"] = false, ["schema"] = new JsonObject { ["type"] = "string" } },
+                    new JsonObject { ["name"] = "limit", ["in"] = "query", ["required"] = false, ["schema"] = new JsonObject { ["type"] = "integer" } }),
+                responses: new JsonObject { ["200"] = JsonResp("Entries", new JsonObject { ["type"] = "object" }), ["401"] = JsonResp("Unauthorized", Ref("ErrorResponse")) })
+        };
+        paths[$"{prefix}/inbox/stats"] = new JsonObject
+        {
+            ["get"] = Op("Inbox statistics", "Admin only. Depth, oldest age, dead and handed-off counts, the deepest lanes, and dispatcher state.", "Ingress Admin", security: AdminSecurity(),
+                responses: new JsonObject { ["200"] = JsonResp("Stats", new JsonObject { ["type"] = "object" }), ["401"] = JsonResp("Unauthorized", Ref("ErrorResponse")) })
+        };
+        JsonObject AdminMutation(string summary, string description) => Op(summary, description, "Ingress Admin", security: AdminSecurity(),
+            parameters: new JsonArray(PathParam("envelopeId", "Inbox entry envelope id")),
+            responses: new JsonObject
+            {
+                ["200"] = JsonResp("Applied", new JsonObject { ["type"] = "object" }),
+                ["401"] = JsonResp("Unauthorized", Ref("ErrorResponse")),
+                ["404"] = JsonResp("Unknown entry", Ref("ErrorResponse")),
+                ["409"] = JsonResp("Entry is not in a status that allows this", Ref("ErrorResponse"))
+            });
+        paths[$"{prefix}/inbox/{{envelopeId}}/requeue"] = new JsonObject
+        {
+            ["post"] = AdminMutation("Requeue a dead entry", "Admin only. A lane-blocking head retries in place; any other dead entry re-joins its lane's tail.")
+        };
+        paths[$"{prefix}/inbox/{{envelopeId}}/cancel"] = new JsonObject
+        {
+            ["post"] = AdminMutation("Cancel a queued entry", "Admin only. Only while the entry is `queued`.")
+        };
+        paths[$"{prefix}/inbox/{{envelopeId}}"] = new JsonObject
+        {
+            ["delete"] = AdminMutation("Purge a terminal entry", "Admin only. Deleting a lane-blocking dead head unblocks the lane.")
+        };
     }
 
     private static JsonObject ApprovalResponses() => new()

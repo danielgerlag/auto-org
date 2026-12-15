@@ -25,6 +25,7 @@ public sealed class ServerSecurityPolicy
 
     public bool JwtEnabled => _jwtEnabled;
     public bool HasAdminApiKey => _adminApiKey is not null;
+    public bool HasIngressSecret => _ingressSecret is not null;
     public bool ReadAuthRequired => !string.IsNullOrWhiteSpace(_adminApiKey) || _jwtEnabled;
     public bool IngressAuthRequired => !string.IsNullOrWhiteSpace(_ingressSecret);
 
@@ -90,7 +91,7 @@ public sealed class ServerSecurityPolicy
             // Enforce strict Kestrel port isolation: admin/internal endpoints are unreachable on the public data-plane port
             app.Use(async (ctx, next) =>
             {
-                if (ctx.Connection.LocalPort == options.Port && IsAdminOrInternalPath(ctx.Request.Path))
+                if (ctx.Connection.LocalPort == options.Port && IsAdminOrInternalPath(ctx.Request.Method, ctx.Request.Path))
                 {
                     ctx.Response.StatusCode = 404;
                     await ctx.Response.WriteAsJsonAsync(new { ok = false, error = "Not found on public port." });
@@ -139,11 +140,18 @@ public sealed class ServerSecurityPolicy
     /// Deny-by-default classification for the public data-plane port when <c>--admin-port</c> is set.
     /// Only the public routes below are reachable there; every other path is admin-only. The path is
     /// normalized first (empty segments from <c>//</c> and a trailing <c>/</c> are dropped, case-insensitive)
-    /// so <c>/v1/flights/</c> or <c>//ring</c> cannot slip past the check.
+    /// so <c>/v1/flights/</c> or <c>//ring</c> cannot slip past the check. Receipt reads
+    /// (<c>GET /v1/inbox/rcpt_…</c>, <c>GET /v1/orgs/{orgId}/inbox/rcpt_…</c>) are public only for <c>GET</c>; the admin
+    /// inbox endpoints (list, stats, requeue, cancel, delete, under either prefix) never are. Without a method, receipt
+    /// paths are not public.
     /// </summary>
     public static bool IsAdminOrInternalPath(PathString path) => !IsPublicDataPlanePath(path);
 
-    public static bool IsPublicDataPlanePath(PathString path)
+    public static bool IsAdminOrInternalPath(string? method, PathString path) => !IsPublicDataPlanePath(method, path);
+
+    public static bool IsPublicDataPlanePath(PathString path) => IsPublicDataPlanePath(null, path);
+
+    public static bool IsPublicDataPlanePath(string? method, PathString path)
     {
         var segs = (path.Value ?? "").Split('/', StringSplitOptions.RemoveEmptyEntries);
         bool Is(int i, string value) => segs[i].Equals(value, StringComparison.OrdinalIgnoreCase);
@@ -154,14 +162,17 @@ public sealed class ServerSecurityPolicy
                 // GET /healthz
                 return Is(0, "healthz");
             case 3:
-                // POST /ingress/{target}/{msgType}, POST /v1/approvals/callback
-                return Is(0, "ingress") || (Is(0, "v1") && Is(1, "approvals") && Is(2, "callback"));
+                // POST /ingress/{target}/{msgType}, POST /v1/approvals/callback, GET /v1/inbox/{receiptId}
+                return Is(0, "ingress") || (Is(0, "v1") && Is(1, "approvals") && Is(2, "callback"))
+                    || (HttpMethods.IsGet(method ?? "") && Is(0, "v1") && Is(1, "inbox")
+                        && segs[2].StartsWith(IngressInbox.ReceiptPrefix, StringComparison.Ordinal));
             case 4:
                 // POST /v1/ingress/{target}/{msgType}, POST /v1/approvals/{requestId}/decide
                 return Is(0, "v1") && (Is(1, "ingress") || (Is(1, "approvals") && Is(3, "decide")));
             case 5:
-                // POST /v1/orgs/{orgId}/approvals/callback
-                return Is(0, "v1") && Is(1, "orgs") && Is(3, "approvals") && Is(4, "callback");
+                // POST /v1/orgs/{orgId}/approvals/callback, GET /v1/orgs/{orgId}/inbox/{receiptId}
+                return Is(0, "v1") && Is(1, "orgs") && ((Is(3, "approvals") && Is(4, "callback"))
+                    || (HttpMethods.IsGet(method ?? "") && Is(3, "inbox") && segs[4].StartsWith(IngressInbox.ReceiptPrefix, StringComparison.Ordinal)));
             case 6:
                 // POST /v1/orgs/{orgId}/ingress/{target}/{msgType}, POST /v1/orgs/{orgId}/approvals/{requestId}/decide
                 return Is(0, "v1") && Is(1, "orgs") && (Is(3, "ingress") || (Is(3, "approvals") && Is(5, "decide")));
@@ -430,6 +441,26 @@ public sealed class ServerSecurityPolicy
     /// <summary>Overload kept for existing callers; the signed fields are always resolved from the request.</summary>
     public bool VerifyIngress(HttpContext ctx, string rawBody, string sender, string? envelopeId, out string error)
         => VerifyIngress(ctx, rawBody, out error);
+
+    /// <summary>
+    /// Envelope id for a keyless ingress request. With <c>ingress_hmac_secret</c> set (the request is then only
+    /// accepted once verified), the id is derived from the signed fields so an in-window replay dedups (see
+    /// <see cref="SignedApprovalVerifier.DeriveIngressEnvelopeId"/>); without it a random id is minted as before.
+    /// </summary>
+    public string KeylessIngressEnvelopeId(HttpContext ctx, string rawBody, string scope)
+    {
+        if (string.IsNullOrWhiteSpace(_ingressSecret))
+            return $"env_{Guid.NewGuid():N}"[..16];
+        var (sender, correlationId, _) = ResolveSignedIngressFields(ctx, rawBody);
+        return SignedApprovalVerifier.DeriveIngressEnvelopeId(
+            scope,
+            ctx.Request.Method,
+            ctx.Request.Path.Value ?? "/",
+            sender,
+            correlationId,
+            ctx.Request.Headers["X-AutoOrg-Timestamp"].FirstOrDefault() ?? "",
+            Encoding.UTF8.GetBytes(rawBody));
+    }
 
     /// <summary>
     /// Resolves the signed ingress fields: body <c>sender</c>, else <c>X-Sender</c>, else <c>External</c>;

@@ -16,6 +16,8 @@ public sealed class OrleansEnvelopeDto
     [Id(3)] public string Target { get; set; } = "";
     [Id(4)] public string MsgType { get; set; } = "";
     [Id(5)] public Dictionary<string, string> PayloadJson { get; set; } = new(StringComparer.Ordinal);
+    /// <summary>The durable inbox entry whose cascade this envelope belongs to (output attribution), when known.</summary>
+    [Id(6)] public string? InboxRootEnvelopeId { get; set; }
 }
 
 [GenerateSerializer]
@@ -27,6 +29,7 @@ public sealed class PendingOutboxItemDto
     [Id(3)] public string OpOrMsgType { get; set; } = "";
     [Id(4)] public Dictionary<string, string> ArgsJson { get; set; } = new(StringComparer.Ordinal);
     [Id(5)] public string CorrelationId { get; set; } = "";
+    [Id(6)] public string? InboxRootEnvelopeId { get; set; }
 }
 
 [GenerateSerializer]
@@ -252,7 +255,7 @@ public abstract class OrgActorGrainBase(
                 storage.State.StashedEnvelopes = committed.NewState.StashedEnvelopes.Select(ToEnvelopeDto).ToList();
                 storage.State.PendingOutbox.AddRange(committed.Outbox
                     .Where(o => o is not (ScheduleTimerOutbox or CancelTimerOutbox))
-                    .Select((o, idx) => ToOutboxDto(o, dto.CorrelationId, dto.EnvelopeId, idx, committed.NewState.Fields)));
+                    .Select((o, idx) => WithRoot(ToOutboxDto(o, dto.CorrelationId, dto.EnvelopeId, idx, committed.NewState.Fields), dto)));
                 if (approvalGateId is not null)
                     storage.State.ResolvedApprovalGates[approvalGateId] = "APPROVED";
                 await storage.WriteStateAsync();
@@ -508,6 +511,12 @@ public abstract class OrgActorGrainBase(
             kv => System.Text.Json.JsonSerializer.Serialize(kv.Value is IEnumerable<string> set ? set.ToArray() : kv.Value),
             StringComparer.Ordinal);
 
+    private static PendingOutboxItemDto WithRoot(PendingOutboxItemDto item, OrleansEnvelopeDto source)
+    {
+        item.InboxRootEnvelopeId = source.InboxRootEnvelopeId;
+        return item;
+    }
+
     private static PendingOutboxItemDto ToOutboxDto(
         OutboxEffect eff, string correlationId, string sourceEnvelopeId, int ordinal, Dictionary<string, object?> stateFields) => eff switch
     {
@@ -649,6 +658,7 @@ public sealed class OrgStatelessWorkerGrain(
                     if (eff is ScheduleTimerOutbox or CancelTimerOutbox or ScheduleReminderOutbox or CancelReminderOutbox)
                         continue;
                     var item = ToStatelessOutboxDto(eff, dto.CorrelationId, dto.EnvelopeId, ordinal++);
+                    item.InboxRootEnvelopeId = dto.InboxRootEnvelopeId;
                     await effectHost.DispatchOutboxItemAsync(dto.CorrelationId, actorName, "__stateless__", item);
                 }
                 return "Committed";

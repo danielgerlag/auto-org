@@ -79,7 +79,7 @@ public static partial class TlcTraceParser
     [GeneratedRegex(@"^Error:\s+Invariant\s+(\S+)\s+is violated", RegexOptions.Multiline)]
     private static partial Regex InvariantRegex();
 
-    [GeneratedRegex(@"^Error:\s+(Temporal properties were violated|Deadlock reached|Action property (\S+) is violated)", RegexOptions.Multiline)]
+    [GeneratedRegex(@"^Error:\s+(Temporal properties were violated|Temporal property \S+ was violated|Deadlock reached|Action property (\S+) is violated)", RegexOptions.Multiline)]
     private static partial Regex OtherErrorRegex();
 
     [GeneratedRegex(@"^State\s+(\d+):\s*(.*)$")]

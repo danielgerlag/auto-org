@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Globalization;
 using System.Net;
 using System.Security.Cryptography;
 using System.Text;
@@ -311,6 +312,30 @@ public sealed class SignedApprovalVerifier
         var actual = Encoding.ASCII.GetBytes(headerValue.Trim().ToLowerInvariant());
         return expected.Length == actual.Length && CryptographicOperations.FixedTimeEquals(expected, actual);
     }
+
+    public const string IngressEnvelopeIdDomain = "autoorg.ingress_env.v1";
+
+    /// <summary>
+    /// Envelope id for a verified signed ingress request that carries no envelope id or idempotency key:
+    /// <c>"ing_" + lowerhex(SHA256(LP(domain, scope, METHOD, path, sender, correlationId, timestamp, lowerhex(SHA256(rawBody)))))[..32]</c>.
+    /// A replay inside the skew window then resolves to the same id and dedups at the receiver.
+    /// <paramref name="scope"/> is the org name (appliance) or orgId (control plane); <paramref name="path"/> and
+    /// <paramref name="correlationId"/> are the values that were signed (empty when the caller sent none).
+    /// </summary>
+    public static string DeriveIngressEnvelopeId(
+        string scope,
+        string method,
+        string path,
+        string sender,
+        string? correlationId,
+        string timestamp,
+        ReadOnlySpan<byte> rawBody)
+    {
+        var bodyHex = Convert.ToHexString(SHA256.HashData(rawBody)).ToLowerInvariant();
+        var canonical = EncodeLengthPrefixed(IngressEnvelopeIdDomain, scope, method.ToUpperInvariant(), path, sender,
+            correlationId ?? "", timestamp, bodyHex);
+        return "ing_" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(canonical))).ToLowerInvariant()[..32];
+    }
 }
 
 /// <summary>Record of approval signatures that already resolved a gate.</summary>
@@ -389,6 +414,8 @@ public sealed class WebhookHumanApprovalBroker : IHumanApprovalHandler, IDisposa
     private readonly TimeSpan _timeout;
     private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(15) };
     private readonly ConcurrentDictionary<string, (HumanApprovalRequest Request, TaskCompletionSource<HumanApprovalDecision> Tcs)> _pending = new(StringComparer.Ordinal);
+    /// <summary>Gates whose approver notification was delivered: only these are listed as pending.</summary>
+    private readonly ConcurrentDictionary<string, TaskCompletionSource<HumanApprovalDecision>> _announced = new(StringComparer.Ordinal);
 
     public WebhookHumanApprovalBroker(
         SignedApprovalVerifier verifier,
@@ -402,17 +429,24 @@ public sealed class WebhookHumanApprovalBroker : IHumanApprovalHandler, IDisposa
         _timeout = timeout ?? TimeSpan.FromMinutes(30);
     }
 
+    /// <summary>
+    /// Gates awaiting a decision whose approver has been notified. A gate whose notification is still in flight (or
+    /// failed, which ends the request) is not listed yet, so a listed gate is always one the approver was told about.
+    /// </summary>
     public IReadOnlyList<HumanApprovalRequest> ListPending()
-        => _pending.Values.Select(v => v.Request).ToList();
+        => _pending.Values.Where(Announced).Select(v => v.Request).ToList();
+
+    private bool Announced((HumanApprovalRequest Request, TaskCompletionSource<HumanApprovalDecision> Tcs) gate)
+        => _announced.TryGetValue(gate.Request.GateId, out var tcs) && ReferenceEquals(tcs, gate.Tcs);
 
     /// <summary>
     /// Pending gates addressed by <paramref name="id"/>: the gate whose <see cref="HumanApprovalRequest.GateId"/> matches,
     /// otherwise every gate in that correlation (legacy callbacks addressed gates by correlation id).
     /// </summary>
     public IReadOnlyList<HumanApprovalRequest> FindPending(string id)
-        => _pending.TryGetValue(id, out var gate)
+        => _pending.TryGetValue(id, out var gate) && Announced(gate)
             ? [gate.Request]
-            : _pending.Values.Select(v => v.Request).Where(r => r.CorrelationId == id).ToList();
+            : _pending.Values.Where(Announced).Select(v => v.Request).Where(r => r.CorrelationId == id).ToList();
 
     public async Task<HumanApprovalDecision> RequestApprovalAsync(HumanApprovalRequest request, CancellationToken ct = default)
     {
@@ -476,6 +510,7 @@ public sealed class WebhookHumanApprovalBroker : IHumanApprovalHandler, IDisposa
                 using var resp = await _http.PostAsync(_notifyWebhookUrl, content, ct).ConfigureAwait(false);
                 resp.EnsureSuccessStatusCode();
             }
+            _announced[gateId] = tcs;
 
             using var timeoutCts = new CancellationTokenSource(_timeout);
             using var regCancel = ct.Register(() => tcs.TrySetCanceled(ct));
@@ -486,6 +521,7 @@ public sealed class WebhookHumanApprovalBroker : IHumanApprovalHandler, IDisposa
         }
         finally
         {
+            _announced.TryRemove(new KeyValuePair<string, TaskCompletionSource<HumanApprovalDecision>>(gateId, tcs));
             _pending.TryRemove(new KeyValuePair<string, (HumanApprovalRequest, TaskCompletionSource<HumanApprovalDecision>)>(gateId, entry));
         }
     }
@@ -648,6 +684,8 @@ public sealed class OrgHttpIngressHost : IAsyncDisposable
     public const int MaxBodyBytes = 1024 * 1024; // 1 MiB
 
     private readonly IOrgIngressEngine _engine;
+    private readonly IngressAdmissionController _admission;
+    private readonly IngressInbox? _inbox;
     private readonly WebhookHumanApprovalBroker? _approvalBroker;
     private readonly string? _ingressHmacSecret;
     private readonly HashSet<string> _internalPrincipals;
@@ -657,15 +695,30 @@ public sealed class OrgHttpIngressHost : IAsyncDisposable
     private Task? _loopTask;
 
     public string BaseUrl { get; }
+    /// <summary>The durable inbox, unless constructed with `[ingress] inbox = "off"`.</summary>
+    public IngressInbox? Inbox => _inbox;
 
+    /// <param name="inboxBinding">
+    /// `[ingress]` settings (null = defaults, so the inbox is on): requests are admitted to a durable inbox and answered
+    /// `202` with a receipt (`GET /inbox/{receiptId}`) unless the client sends `Prefer: wait=N`. The inbox uses
+    /// <paramref name="inboxStore"/>, or a bounded in-memory store when none is given. `inbox = "off"` runs requests on
+    /// the synchronous path.
+    /// </param>
     public OrgHttpIngressHost(
         IOrgIngressEngine engine,
         int port,
         string? ingressHmacSecret = null,
         WebhookHumanApprovalBroker? approvalBroker = null,
-        IEnumerable<string>? allowedExternalSenders = null)
+        IEnumerable<string>? allowedExternalSenders = null,
+        IngressBindingEntry? inboxBinding = null,
+        IInboxStore? inboxStore = null)
     {
         _engine = engine;
+        _admission = engine.IngressAdmission ?? new IngressAdmissionController(engine.ActiveBundle.Spec.Name);
+        if ((inboxBinding ?? IngressBindingEntry.Default).InboxEnabled)
+            // A standalone host runs no stale-batch reaper, so the inbox recovers the outbox itself.
+            _inbox = new IngressInbox(engine, inboxStore ?? new InMemoryInboxStore(), inboxBinding ?? IngressBindingEntry.Default,
+                ownsStore: inboxStore is null, recoverOutboxes: true);
         _ingressHmacSecret = ingressHmacSecret;
         _approvalBroker = approvalBroker;
         _allowedExternalSenders = allowedExternalSenders is not null
@@ -682,6 +735,7 @@ public sealed class OrgHttpIngressHost : IAsyncDisposable
 
     public void Start()
     {
+        _inbox?.Start();
         _listener.Start();
         _loopTask = Task.Run(() => AcceptLoopAsync(_cts.Token));
     }
@@ -834,6 +888,15 @@ public sealed class OrgHttpIngressHost : IAsyncDisposable
                     return;
                 }
 
+                if (!ExternalIngressGuard.ValidateTarget(_engine.ActiveBundle.Spec, actorName, out var targetErr))
+                {
+                    await WriteJsonAsync(ctx.Response, 404, new { ok = false, error = targetErr }).ConfigureAwait(false);
+                    return;
+                }
+                if (string.IsNullOrEmpty(envId) && !string.IsNullOrWhiteSpace(_ingressHmacSecret))
+                    envId = SignedApprovalVerifier.DeriveIngressEnvelopeId(
+                        _engine.ActiveBundle.Spec.Name, method, path, sender, ctx.Request.Headers["X-Correlation-Id"], ts!, rawBody!);
+
                 var payload = new Dictionary<string, object?>(StringComparer.Ordinal);
                 try
                 {
@@ -854,11 +917,35 @@ public sealed class OrgHttpIngressHost : IAsyncDisposable
 
                 var corrId = ctx.Request.Headers["X-Correlation-Id"] ?? Guid.NewGuid().ToString("N")[..12];
 
-                var submitTask = _engine.SubmitExternalAsync(corrId, sender, actorName, msgType, payload, envId, ct);
+                if (_inbox is not null)
+                {
+                    await HandleInboxSubmitAsync(ctx, new OrgEnvelope(envId ?? $"env_{Guid.NewGuid():N}"[..16], corrId, sender, actorName, msgType, payload),
+                        rawBody!, explicitEnvelopeId: !string.IsNullOrEmpty(ctx.Request.Headers["X-Idempotency-Key"])).ConfigureAwait(false);
+                    return;
+                }
+
+                IDisposable admission;
+                try { admission = _admission.Admit(); }
+                catch (IngressBackpressureException ex)
+                {
+                    await WriteBackpressureAsync(ctx.Response, ex, corrId).ConfigureAwait(false);
+                    return;
+                }
+
+                // The lease lives as long as the submit, which may outlast this response, so max_inflight bounds background work too.
+                Task submitTask;
+                try { submitTask = _engine.SubmitExternalAsync(corrId, sender, actorName, msgType, payload, envId, ct, ingressRoot: true); }
+                catch { admission.Dispose(); throw; }
+                _ = submitTask.ContinueWith(_ => admission.Dispose(), CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
                 var completed = await Task.WhenAny(submitTask, Task.Delay(150, ct)).ConfigureAwait(false);
                 if (completed == submitTask)
                 {
-                    await submitTask.ConfigureAwait(false);
+                    try { await submitTask.ConfigureAwait(false); }
+                    catch (IngressBackpressureException ex)
+                    {
+                        await WriteBackpressureAsync(ctx.Response, ex, corrId).ConfigureAwait(false);
+                        return;
+                    }
                 }
                 else
                 {
@@ -870,6 +957,12 @@ public sealed class OrgHttpIngressHost : IAsyncDisposable
                 return;
             }
 
+            if (method == "GET" && _inbox is not null && path.StartsWith("/inbox/", StringComparison.Ordinal))
+            {
+                await HandleReceiptAsync(ctx, path).ConfigureAwait(false);
+                return;
+            }
+
             await WriteJsonAsync(ctx.Response, 404, new { error = "not_found" }).ConfigureAwait(false);
         }
         catch (OrgSecurityViolationException ex)
@@ -878,11 +971,111 @@ public sealed class OrgHttpIngressHost : IAsyncDisposable
         }
         catch (Exception ex)
         {
-            await WriteJsonAsync(ctx.Response, 500, new { error = ex.Message }).ConfigureAwait(false);
+            Console.Error.WriteLine($"[ingress] {ctx.Request.HttpMethod} {ctx.Request.Url?.AbsolutePath} failed: {ex}");
+            await WriteJsonAsync(ctx.Response, 500, new { error = "Internal server error." }).ConfigureAwait(false);
         }
     }
 
+    /// <summary>
+    /// Inbox mode: admit durably, then answer `202` + receipt at once, or wait up to `Prefer: wait=N` (capped at
+    /// `max_prefer_wait_sec`) for a terminal status. The work never runs on the request.
+    /// </summary>
+    private async Task HandleInboxSubmitAsync(HttpListenerContext ctx, OrgEnvelope env, byte[] rawBody, bool explicitEnvelopeId)
+    {
+        var inbox = _inbox!;
+        if (inbox.Options.RequireIdempotencyKey && !explicitEnvelopeId)
+        {
+            await WriteJsonAsync(ctx.Response, 400, new { ok = false, code = "idempotency_key_required", error = "X-Idempotency-Key is required." }).ConfigureAwait(false);
+            return;
+        }
+        if (!ExternalIngressGuard.ValidateRoute(_engine.ActiveBundle.Spec, env.Target, env.Sender, env.MsgType, out var routeErr))
+        {
+            await WriteJsonAsync(ctx.Response, 403, new { ok = false, error = routeErr }).ConfigureAwait(false);
+            return;
+        }
+        var (respondAsync, waitSeconds) = IngressInboxOptions.ParsePrefer(ctx.Request.Headers["Prefer"]);
+        var wait = waitSeconds is { } w ? TimeSpan.FromSeconds(Math.Min(w, inbox.Options.MaxPreferWait.TotalSeconds)) : TimeSpan.Zero;
+
+        IngressAdmitted admitted;
+        try
+        {
+            admitted = await inbox.AdmitAsync(new IngressSubmission(env, InboxEntryCodec.Sha256Hex(rawBody), Environment.MachineName,
+                string.IsNullOrWhiteSpace(_ingressHmacSecret) ? "none" : "hmac", wait == TimeSpan.Zero ? "async" : "sync")).ConfigureAwait(false);
+        }
+        catch (IngressRejectedException ex)
+        {
+            if (ex.RetryAfterSeconds is { } retry) ctx.Response.Headers["Retry-After"] = retry.ToString(CultureInfo.InvariantCulture);
+            await WriteJsonAsync(ctx.Response, ex.StatusCode, new { ok = false, code = ex.Code, error = ex.Message, correlationId = env.CorrelationId }).ConfigureAwait(false);
+            return;
+        }
+        if (waitSeconds is not null)
+            ctx.Response.Headers["Preference-Applied"] = $"{(respondAsync ? "respond-async, " : "")}wait={wait.TotalSeconds.ToString("0.###", CultureInfo.InvariantCulture)}";
+        else if (respondAsync)
+            ctx.Response.Headers["Preference-Applied"] = "respond-async";
+        if (admitted.Duplicate) ctx.Response.Headers["X-AutoOrg-Idempotent-Replay"] = "true";
+
+        var entry = admitted.Entry;
+        if (wait > TimeSpan.Zero && !InboxStatus.IsTerminal(entry.Status))
+            entry = await inbox.WaitForTerminalAsync(entry.EnvelopeId, wait, _cts.Token).ConfigureAwait(false) ?? entry;
+
+        if (InboxStatus.IsTerminal(entry.Status))
+        {
+            var receipt = await inbox.ReceiptAsync(entry, admitted.ReceiptId).ConfigureAwait(false);
+            receipt["ok"] = entry.Status == InboxStatus.Completed;
+            await WriteJsonAsync(ctx.Response, IngressInbox.TerminalStatusCode(entry), receipt).ConfigureAwait(false);
+            return;
+        }
+        var position = await inbox.Store.LanePositionAsync(inbox.Scope, entry.EnvelopeId).ConfigureAwait(false);
+        ctx.Response.Headers["Location"] = $"/inbox/{admitted.ReceiptId}";
+        ctx.Response.Headers["Retry-After"] = inbox.ReceiptRetryAfterSeconds(position).ToString(CultureInfo.InvariantCulture);
+        await WriteJsonAsync(ctx.Response, 202, new
+        {
+            accepted = true,
+            receiptId = admitted.ReceiptId,
+            status = entry.Status,
+            correlationId = env.CorrelationId,
+            envelopeId = entry.EnvelopeId,
+            actor = env.Target,
+            msgType = env.MsgType,
+            lanePosition = position
+        }).ConfigureAwait(false);
+    }
+
+    /// <summary>`GET /inbox/{receiptId}`: the receipt is the capability; with an ingress secret the GET must also be signed (empty body).</summary>
+    private async Task HandleReceiptAsync(HttpListenerContext ctx, string path)
+    {
+        var inbox = _inbox!;
+        if (!string.IsNullOrWhiteSpace(_ingressHmacSecret)
+            && !SignedApprovalVerifier.VerifyIngressSignature(
+                _ingressHmacSecret, "GET", path, ctx.Request.Headers["X-Sender"] ?? "External", ctx.Request.Headers["X-Correlation-Id"],
+                ctx.Request.Headers["X-Idempotency-Key"], ctx.Request.Headers["X-AutoOrg-Timestamp"], [], ctx.Request.Headers["X-AutoOrg-Signature"]))
+        {
+            await WriteJsonAsync(ctx.Response, 401, new { error = "Invalid webhook signature" }).ConfigureAwait(false);
+            return;
+        }
+        var receiptId = Uri.UnescapeDataString(path["/inbox/".Length..]);
+        var entry = await inbox.FindByReceiptAsync(receiptId).ConfigureAwait(false);
+        if (entry is null)
+        {
+            await WriteJsonAsync(ctx.Response, 404, new { error = "Unknown or expired receipt." }).ConfigureAwait(false);
+            return;
+        }
+        var (_, waitSeconds) = IngressInboxOptions.ParsePrefer(ctx.Request.Headers["Prefer"]);
+        if (waitSeconds is { } w && !InboxStatus.IsTerminal(entry.Status))
+            entry = await inbox.WaitForTerminalAsync(entry.EnvelopeId, TimeSpan.FromSeconds(Math.Min(w, inbox.Options.MaxPreferWait.TotalSeconds)), _cts.Token).ConfigureAwait(false) ?? entry;
+        var body = await inbox.ReceiptAsync(entry, receiptId).ConfigureAwait(false);
+        if (!InboxStatus.IsTerminal(entry.Status))
+            ctx.Response.Headers["Retry-After"] = inbox.ReceiptRetryAfterSeconds(body["lanePosition"] as long?).ToString(CultureInfo.InvariantCulture);
+        await WriteJsonAsync(ctx.Response, 200, body).ConfigureAwait(false);
+    }
+
     private static object? Unwrap(JsonElement el) => OrgValueTypes.FromJson(el);
+
+    private static async Task WriteBackpressureAsync(HttpListenerResponse resp, IngressBackpressureException ex, string correlationId)
+    {
+        resp.Headers["Retry-After"] = ex.RetryAfterSeconds.ToString(CultureInfo.InvariantCulture);
+        await WriteJsonAsync(resp, 429, new { ok = false, code = ex.Code, error = ex.Message, correlationId }).ConfigureAwait(false);
+    }
 
     private static async Task WriteJsonAsync(HttpListenerResponse resp, int status, object body)
     {
@@ -902,6 +1095,7 @@ public sealed class OrgHttpIngressHost : IAsyncDisposable
         {
             try { await _loopTask.ConfigureAwait(false); } catch { }
         }
+        if (_inbox is not null) await _inbox.DisposeAsync().ConfigureAwait(false);
         _cts.Dispose();
     }
 }

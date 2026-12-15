@@ -35,7 +35,8 @@ public sealed record VisualizerOptions(
     Func<HttpContext, bool>? AuthorizeRead = null,
     Func<HttpContext, string?, (bool Allowed, int StatusCode, string? Error, string? Principal)>? AuthorizeUnsignedApproval = null,
     string? LoginPath = null,
-    TimeSpan? SseHeartbeatInterval = null);
+    TimeSpan? SseHeartbeatInterval = null,
+    IngressInbox? Inbox = null);
 
 public static class AutoOrgVisualizerHost
 {
@@ -102,6 +103,8 @@ public static class AutoOrgVisualizerHost
             foreach (var (_, ch) in sseSubscribers)
                 ch.Writer.TryWrite(json);
         }
+        var queueGate = new object();
+        (long Depth, double OldestAge)? lastQueue = null;
 
         options.Engine.OnSignal += sig => BroadcastSse(sig.Type, new { correlationId = sig.CorrelationId, data = sig.Data });
         options.ApprovalBroker.OnApprovalPending += pending => BroadcastSse("approval_pending", pending);
@@ -280,6 +283,9 @@ public static class AutoOrgVisualizerHost
 
             BroadcastSse("run_started", new { correlationId = corrId, msgType, target });
 
+            if (options.Inbox is { } inbox)
+                return await DispatchThroughInboxAsync(ctx, inbox, root, rawBody, corrId, extSender, target, msgType, payload);
+
             _ = Task.Run(async () =>
             {
                 try
@@ -296,6 +302,91 @@ public static class AutoOrgVisualizerHost
 
             return Results.Accepted(value: new { correlationId = corrId });
         });
+
+        async Task<IResult> DispatchThroughInboxAsync(HttpContext ctx, IngressInbox inbox, JsonElement root, string rawBody, string corrId,
+            string extSender, string target, string msgType, Dictionary<string, object?> payload)
+        {
+            IResult Refused(int status, string? code, string error)
+            {
+                BroadcastSse("run_completed", new { correlationId = corrId, ok = false, error, code });
+                return Results.Json(new { ok = false, correlationId = corrId, code, error }, statusCode: status);
+            }
+
+            if (!ExternalIngressGuard.ValidateTarget(inbox.Engine.ActiveBundle.Spec, target, out var targetErr))
+                return Refused(404, "target_not_found", targetErr);
+            if (!ExternalIngressGuard.ValidateRoute(inbox.Engine.ActiveBundle.Spec, target, extSender, msgType, out var routeErr))
+                return Refused(422, "route_rejected", routeErr ?? "The route is not allowed.");
+            var envelopeId = root.TryGetProperty("envelopeId", out var eid) && eid.GetString() is { Length: > 0 } sEid ? sEid : Guid.NewGuid().ToString("N");
+            IngressAdmitted admitted;
+            try
+            {
+                admitted = await inbox.AdmitAsync(new IngressSubmission(
+                    new OrgEnvelope(envelopeId, corrId, extSender, target, msgType, payload),
+                    InboxEntryCodec.Sha256Hex(rawBody), inbox.PodId, ResponseMode: "async"), CancellationToken.None);
+            }
+            catch (IngressRejectedException ex)
+            {
+                if (ex.RetryAfterSeconds is { } retryAfter) ctx.Response.Headers.RetryAfter = retryAfter.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                return Refused(ex.StatusCode, ex.Code, ex.Message);
+            }
+            _ = PublishQueueAsync(inbox);
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    var done = await inbox.WaitForTerminalAsync(envelopeId, null, stoppingToken);
+                    var ok = done is { Status: InboxStatus.Completed };
+                    BroadcastSse("run_completed", new
+                    {
+                        correlationId = corrId, ok, receiptId = admitted.ReceiptId, status = done?.Status, outcome = done?.Outcome,
+                        error = ok ? null : done?.LastError ?? $"The message ended {done?.Status ?? "unknown"}."
+                    });
+                    await PublishQueueAsync(inbox);
+                }
+                catch (OperationCanceledException) { }
+                catch (Exception ex)
+                {
+                    BroadcastSse("run_completed", new { correlationId = corrId, ok = false, error = ex.Message });
+                }
+            }, stoppingToken);
+            return Results.Accepted(value: new
+            {
+                correlationId = corrId, envelopeId, receiptId = admitted.ReceiptId, status = admitted.Entry.Status,
+                lanePosition = admitted.LanePosition, duplicate = admitted.Duplicate
+            });
+        }
+
+        // `ingress_queue`: the inbox's depth and oldest entry age, published when they change (drop-oldest like every SSE event).
+        async Task PublishQueueAsync(IngressInbox inbox)
+        {
+            try
+            {
+                var stats = await inbox.Dispatcher.RefreshStatsAsync(stoppingToken);
+                var current = (stats.Depth, Math.Round(stats.OldestAgeSeconds, 1));
+                lock (queueGate)
+                {
+                    if (lastQueue == current) return;
+                    lastQueue = current;
+                }
+                BroadcastSse("ingress_queue", new { depth = stats.Depth, oldestAge = current.Item2, dead = stats.Dead, lanes = stats.Lanes });
+            }
+            catch (OperationCanceledException) { }
+            catch (Exception) when (!stoppingToken.IsCancellationRequested) { }
+        }
+
+        if (options.Inbox is { } queueInbox)
+        {
+            _ = Task.Run(async () =>
+            {
+                using var timer = new PeriodicTimer(TimeSpan.FromSeconds(1));
+                try
+                {
+                    while (await timer.WaitForNextTickAsync(stoppingToken))
+                        if (!sseSubscribers.IsEmpty) await PublishQueueAsync(queueInbox);
+                }
+                catch (OperationCanceledException) { }
+            }, stoppingToken);
+        }
 
         app.MapPost("/api/approvals/{requestId}/resolve", async (string requestId, HttpContext ctx) =>
         {

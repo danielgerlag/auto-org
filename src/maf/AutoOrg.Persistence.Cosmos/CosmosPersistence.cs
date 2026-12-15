@@ -45,6 +45,19 @@ public static class CosmosPersistence
             var ttl = binding.TtlHours is { } h ? TimeSpan.FromHours(h) : (TimeSpan?)null;
             return new CosmosAgentThreadStore(client, db, container, ttl);
         });
+
+        InboxStoreFactory.Register("cosmos", (binding, _) =>
+        {
+            var inboxOpts = binding.Options is not null
+                ? new Dictionary<string, string>(binding.Options, StringComparer.OrdinalIgnoreCase)
+                : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            if (inboxOpts.TryGetValue("inbox_container", out var ic) && !string.IsNullOrWhiteSpace(ic))
+                inboxOpts["container"] = ic;
+            else
+                inboxOpts.Remove("container");
+            var (client, db, container) = BuildClient(inboxOpts, "autoorg-inbox");
+            return new DocumentInboxStore(new CosmosInboxDocumentStore(client, db, container));
+        });
     }
 
     internal static (CosmosClient Client, string Database, string Container) BuildClient(
@@ -642,5 +655,139 @@ public sealed class CosmosReminderStore : IReminderStore
         if (ct.CanBeCanceled)
             ct.Register(() => { lock (_lock) _wakeupListeners.Remove(onEarlierDue); });
         return Task.CompletedTask;
+    }
+}
+
+/// <summary>
+/// <see cref="IInboxDocumentStore"/> on one Cosmos DB container (partition key path <c>/pk</c>, default
+/// <c>autoorg-inbox</c>): each document is an item <c>{ id, pk, ...fields }</c>, conditional writes use <c>_etag</c>, and
+/// batches are transactional batches.
+/// </summary>
+public sealed class CosmosInboxDocumentStore : IInboxDocumentStore
+{
+    private static readonly HashSet<string> SystemFields = new(StringComparer.Ordinal) { "id", "pk", "_rid", "_self", "_etag", "_attachments", "_ts" };
+    private static readonly JsonSerializerOptions RelaxedJson = new() { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
+    private readonly Container _container;
+
+    public CosmosInboxDocumentStore(CosmosClient client, string database, string container)
+    {
+        var db = client.CreateDatabaseIfNotExistsAsync(database).GetAwaiter().GetResult().Database;
+        _container = db.CreateContainerIfNotExistsAsync(new ContainerProperties(container, "/pk")).GetAwaiter().GetResult().Container;
+    }
+
+    private static MemoryStream ToStream(string pk, string id, IReadOnlyDictionary<string, object?> fields)
+    {
+        var o = new System.Text.Json.Nodes.JsonObject { ["id"] = id, ["pk"] = pk };
+        foreach (var (k, v) in fields)
+        {
+            o[k] = v switch
+            {
+                null => null,
+                string s => System.Text.Json.Nodes.JsonValue.Create(s),
+                long l => System.Text.Json.Nodes.JsonValue.Create(l),
+                int i => System.Text.Json.Nodes.JsonValue.Create((long)i),
+                bool b => System.Text.Json.Nodes.JsonValue.Create(b),
+                _ => throw new ArgumentOutOfRangeException(k, v, null)
+            };
+        }
+        return new MemoryStream(Encoding.UTF8.GetBytes(o.ToJsonString(RelaxedJson)));
+    }
+
+    private static InboxDocument FromJson(JsonElement e)
+    {
+        var fields = new Dictionary<string, object?>(StringComparer.Ordinal);
+        foreach (var p in e.EnumerateObject())
+        {
+            if (SystemFields.Contains(p.Name)) continue;
+            fields[p.Name] = p.Value.ValueKind switch
+            {
+                JsonValueKind.String => p.Value.GetString(),
+                JsonValueKind.Number => p.Value.TryGetInt64(out var l) ? l : (long)p.Value.GetDouble(),
+                JsonValueKind.True => true,
+                JsonValueKind.False => false,
+                _ => null
+            };
+        }
+        return new InboxDocument(e.GetProperty("pk").GetString()!, e.GetProperty("id").GetString()!, fields,
+            e.TryGetProperty("_etag", out var etag) ? etag.GetString() : null);
+    }
+
+    public async Task<InboxDocument?> ReadAsync(string pk, string id, CancellationToken ct = default)
+    {
+        using var resp = await _container.ReadItemStreamAsync(id, new PartitionKey(pk), cancellationToken: ct).ConfigureAwait(false);
+        if (resp.StatusCode == HttpStatusCode.NotFound) return null;
+        resp.EnsureSuccessStatusCode();
+        using var doc = await JsonDocument.ParseAsync(resp.Content, cancellationToken: ct).ConfigureAwait(false);
+        return FromJson(doc.RootElement);
+    }
+
+    public async Task<IReadOnlyList<InboxDocument>> QueryAsync(InboxDocumentQuery q, CancellationToken ct = default)
+    {
+        var clauses = new List<string>();
+        var parameters = new List<(string Name, object Value)>();
+        string Param(object value)
+        {
+            var name = $"@p{parameters.Count}";
+            parameters.Add((name, value));
+            return name;
+        }
+        if (q.Pk is not null) clauses.Add($"c.pk = {Param(q.Pk)}");
+        if (q.PkPrefix is not null) clauses.Add($"STARTSWITH(c.pk, {Param(q.PkPrefix)})");
+        if (q.IdFrom is not null) clauses.Add($"c.id >= {Param(q.IdFrom)}");
+        if (q.IdTo is not null) clauses.Add($"c.id < {Param(q.IdTo)}");
+        foreach (var f in q.Filters ?? [])
+            clauses.Add(f.Op switch
+            {
+                "in" => $"ARRAY_CONTAINS({Param(f.Value)}, c[\"{f.Field}\"])",
+                "eq" => $"c[\"{f.Field}\"] = {Param(f.Value)}",
+                "lt" => $"c[\"{f.Field}\"] < {Param(f.Value)}",
+                "le" => $"c[\"{f.Field}\"] <= {Param(f.Value)}",
+                "gt" => $"c[\"{f.Field}\"] > {Param(f.Value)}",
+                "ge" => $"c[\"{f.Field}\"] >= {Param(f.Value)}",
+                _ => throw new ArgumentOutOfRangeException(nameof(q), f.Op, null)
+            });
+        var sql = (q.Take is { } take ? $"SELECT TOP {take} * FROM c" : "SELECT * FROM c")
+            + (clauses.Count > 0 ? " WHERE " + string.Join(" AND ", clauses) : "")
+            + (q.Pk is not null ? " ORDER BY c.id" : "");
+        var definition = new QueryDefinition(sql);
+        foreach (var (name, value) in parameters) definition = definition.WithParameter(name, value);
+        // JSON text responses: the vnext emulator's binary query encoding is not readable by this SDK version.
+        var options = new QueryRequestOptions
+        {
+            PartitionKey = q.Pk is not null ? new PartitionKey(q.Pk) : null,
+            AddRequestHeaders = h => h.Set("x-ms-cosmos-supported-serialization-formats", "JsonText")
+        };
+        var list = new List<InboxDocument>();
+        using var it = _container.GetItemQueryStreamIterator(definition, requestOptions: options);
+        while (it.HasMoreResults)
+        {
+            using var page = await it.ReadNextAsync(ct).ConfigureAwait(false);
+            page.EnsureSuccessStatusCode();
+            using var doc = await JsonDocument.ParseAsync(page.Content, cancellationToken: ct).ConfigureAwait(false);
+            foreach (var item in doc.RootElement.GetProperty("Documents").EnumerateArray()) list.Add(FromJson(item));
+            if (q.Take is { } t && list.Count >= t) break;
+        }
+        return list;
+    }
+
+    public async Task<bool> TryBatchAsync(string pk, IReadOnlyList<InboxDocumentOp> ops, CancellationToken ct = default)
+    {
+        var batch = _container.CreateTransactionalBatch(new PartitionKey(pk));
+        foreach (var op in ops)
+        {
+            var conditional = op.ETag is null ? null : new TransactionalBatchItemRequestOptions { IfMatchEtag = op.ETag };
+            batch = op.Kind switch
+            {
+                InboxDocumentOpKind.Create => batch.CreateItemStream(ToStream(pk, op.Id, op.Fields!)),
+                InboxDocumentOpKind.Replace => batch.ReplaceItemStream(op.Id, ToStream(pk, op.Id, op.Fields!), conditional),
+                InboxDocumentOpKind.Upsert => batch.UpsertItemStream(ToStream(pk, op.Id, op.Fields!)),
+                _ => batch.DeleteItem(op.Id, conditional)
+            };
+        }
+        using var resp = await batch.ExecuteAsync(ct).ConfigureAwait(false);
+        if (resp.IsSuccessStatusCode) return true;
+        var failed = Enumerable.Range(0, resp.Count).Select(i => resp[i].StatusCode).Append(resp.StatusCode);
+        if (failed.Any(s => s is HttpStatusCode.NotFound or HttpStatusCode.Conflict or HttpStatusCode.PreconditionFailed)) return false;
+        throw new CosmosException($"Inbox batch failed: {resp.ErrorMessage}", resp.StatusCode, 0, resp.ActivityId, resp.RequestCharge);
     }
 }

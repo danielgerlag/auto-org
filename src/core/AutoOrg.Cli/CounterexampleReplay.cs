@@ -777,9 +777,8 @@ internal sealed partial class ReplaySession
         .ToList();
 
     /// <summary>
-    /// Instance keys the runtime escalated, the way the checker keys them: actor escalations and rejections carry the
-    /// actor key; agent and budget escalations carry the correlation id, which the checker attributes to the first
-    /// payload value of the agent's inbound message.
+    /// Actor escalations and rejections carry the actor key. Agent and budget escalations carry replay's synthetic
+    /// correlation ID, so use the checker's inbound key inference to recover the instance key.
     /// </summary>
     private HashSet<string> EscalatedKeys()
     {
@@ -791,11 +790,12 @@ internal sealed partial class ReplaySession
         if (corrRoles.Count == 0) return keys;
         lock (_gate)
         {
-            foreach (var client in _clients.Where(c => c.EmitsAccepted == 0 && c.InboundPayload is not null))
+            foreach (var client in _clients)
             {
+                if (client.EmitsAccepted != 0 || client.InboundKey is not { } key) continue;
                 var budgetRole = client.Script?.Escalation?.Event.Role;
                 if (corrRoles.Contains(client.Agent.EscalatesToRole) || (budgetRole is not null && corrRoles.Contains(budgetRole)))
-                    keys.Add(client.InboundPayload!.Values.FirstOrDefault()?.ToString() ?? "global");
+                    keys.Add(key);
             }
         }
         return keys;
@@ -1053,7 +1053,7 @@ internal sealed partial class ReplaySession
 
         public AgentDecl Agent => agent;
         public ActivationScript? Script { get; private set; }
-        public IReadOnlyDictionary<string, object?>? InboundPayload { get; private set; }
+        public string? InboundKey { get; private set; }
         public int EmitsAccepted { get; private set; }
 
         public void Dispose() { }
@@ -1064,7 +1064,8 @@ internal sealed partial class ReplaySession
             if (_plan is null)
             {
                 var (msgType, payload) = ReadInbound(messages);
-                InboundPayload = payload;
+                if (payload is not null)
+                    InboundKey = OrgStepKernel.InferCorrelationKey(session._spec.Messages.FirstOrDefault(m => m.Name == msgType), payload);
                 Script = session.ClaimActivation(agent, msgType, payload);
                 _plan = session.PlanActivation(agent, Script);
             }

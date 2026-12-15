@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 from copy import deepcopy
+from dataclasses import dataclass, field
 import json
 import logging
 import os
@@ -30,7 +31,11 @@ from autoorg_core.actor_store import (
 from autoorg_core.bindings import load_bindings, validate_bindings_config, validate_tunables
 from autoorg_core.budget import BudgetSnapshot, CorrelationBudgetTracker
 from autoorg_core.bundle import OrgBundleIntegrityError, ProofPolicy, can_hot_swap, verify_bundle_integrity
-from autoorg_core.kernel import ActorInstanceState, OrgEnvelope, PythonOrgStepKernel
+from autoorg_core.ingress_admission import IngressAdmissionController
+from autoorg_core.ingress_inbox import IngressHandoff, InboxOutcome
+from autoorg_core.kernel import (
+    ActorInstanceState, OrgContractViolationError, OrgEnvelope, PythonOrgStepKernel, actor_instance_key,
+)
 from autoorg_core.value_types import coerce_payload, coerce_state_fields, coerce_tool_args
 from autoorg_core.memory_backends import ScopedMemoryBroker
 from autoorg_core.schedulers import (
@@ -109,6 +114,33 @@ class _OuterOrgState(TypedDict):
     receiver_commit_only: bool
 
 
+_TURN_OUTCOMES = {
+    "committed": InboxOutcome.COMMITTED,
+    "stashed": InboxOutcome.STASHED,
+    "guard_blocked": InboxOutcome.GUARD_BLOCKED,
+    "duplicate": InboxOutcome.DUPLICATE_IGNORED,
+}
+
+
+@dataclass
+class _HandoffContext:
+    """One `submit_external_with_handoff` root (or a `deliver_pending`) running on an outer-graph thread. `inbox_root_id`
+    is the durable inbox entry whose cascade this is (its External outputs are attributed to it); `skipped` records a
+    batch another deliverer holds, so the cascade cannot be claimed finished."""
+    root_envelope_id: str
+    await_cascade: bool
+    outcome: str | None = None
+    executed_pod: str | None = None
+    cascade_on_owner: bool = False
+    pending: list[tuple[str, str, dict[str, Any]]] = field(default_factory=list)
+    inbox_root_id: str | None = None
+    skipped: bool = False
+
+    def report(self, outcome: str | None) -> None:
+        if outcome and self.outcome is None:
+            self.outcome = outcome
+
+
 class AutoOrgLangGraphEngine:
     def __init__(
         self,
@@ -137,6 +169,7 @@ class AutoOrgLangGraphEngine:
         self.bindings = load_bindings(bpath)
         self.tunable_overrides = validate_bindings_config(self.bindings, bundle)
         base_dir = bpath.parent
+        self.base_dir = base_dir
 
         endpoint, foundry_api_key = resolve_foundry_connection(self.bindings)
         self.openai_client = create_foundry_openai_client(endpoint, foundry_api_key) if endpoint else None
@@ -286,6 +319,7 @@ class AutoOrgLangGraphEngine:
         self._draining_bundles: dict[str, tuple[dict[str, Any], PythonOrgStepKernel]] = {}
         self._upgrade_lock = threading.RLock()
         self.cluster_actor_forwarder: Callable[[str, str, dict[str, Any]], bool] | None = None
+        self.ingress_admission = IngressAdmissionController.from_bindings(str(self.ir.get("name") or ""), self.bindings)
         self.on_actor_turn_executed: Callable[[str, str, str, str, str], None] | None = None
         self.actor_store: ActorStateStore = actor_store if actor_store is not None else create_actor_state_store(
             self.bindings.get("actors"), base_dir
@@ -307,6 +341,10 @@ class AutoOrgLangGraphEngine:
         self._held_leases_guard = threading.Lock()
         self._lease_stop = threading.Event()
         self._lease_renewer: threading.Thread | None = None
+        # Durable-inbox handoffs by outer-graph thread id (`submit_external_with_handoff`, awaited `deliver_pending`).
+        self._handoffs: dict[str, _HandoffContext] = {}
+        self._handoffs_guard = threading.Lock()
+        self._owner_cascade = threading.BoundedSemaphore(int((self.bindings.get("ingress") or {}).get("cascade_concurrency", 64)))
 
         model_tiers = self.bindings.get("models", {}).get("tiers", {})
         decision_tiers = self.bindings.get("judges", {}).get("decision_tiers", {})
@@ -924,6 +962,8 @@ class AutoOrgLangGraphEngine:
             corr_id = state["correlation_id"]
             queue = list(state["queue"])
             pending_approvals = list(state.get("pending_approvals") or [])
+            with self._handoffs_guard:
+                hctx = self._handoffs.get(thread_id)
 
             while queue:
                 if pending_approvals and queue[0].get("__ack_batch"):
@@ -933,15 +973,21 @@ class AutoOrgLangGraphEngine:
                     if self._owns_batch_delivery(raw["actor"], raw["key"], raw["batch_id"], corr_id, thread_id, verify=True):
                         self._acknowledge_batch(raw["actor"], raw["key"], raw["batch_id"])
                     else:
+                        if hctx is not None:
+                            hctx.skipped = True
                         self._record_flight(corr_id, f"{raw['actor']}[{raw['key']}]", "OUTBOX_DELIVERY_ABANDONED",
                                             f"batch {raw['batch_id']} is delivered by another deliverer")
                     continue
                 source = raw.get("__batch")
                 if source is not None and not self._owns_batch_delivery(
                         source["actor"], source["key"], source["batch_id"], corr_id, thread_id):
+                    if hctx is not None:
+                        hctx.skipped = True
                     continue
                 if raw.get("__deliver_batch"):
                     if not self._try_lease_batch(raw["actor"], raw["key"], raw["batch"], thread_id):
+                        if hctx is not None:
+                            hctx.skipped = True
                         continue
                     self._flush_batch(raw["actor"], raw["key"], raw["batch"], queue, pending_approvals)
                     if pending_approvals:
@@ -949,6 +995,7 @@ class AutoOrgLangGraphEngine:
                     continue
                 corr_id = raw.get("correlation_id", state["correlation_id"])
                 target = raw["target"]
+                is_root = hctx is not None and source is None and raw.get("envelope_id") == hctx.root_envelope_id
 
                 if target == "External":
                     out_ev = {
@@ -957,6 +1004,7 @@ class AutoOrgLangGraphEngine:
                         "msg_type": raw["msg_type"],
                         "payload": raw["payload"],
                         "envelope_id": raw["envelope_id"],
+                        "root_envelope_id": hctx.inbox_root_id if hctx is not None else None,
                     }
                     self.external_outputs.append(out_ev)
                     self._record_flight(corr_id, raw["sender"], "EXTERNAL_OUT", f"{raw['msg_type']}({raw['payload']})")
@@ -966,35 +1014,48 @@ class AutoOrgLangGraphEngine:
 
                 if target in self.kernel.agents:
                     ag = self.kernel.agents[target]
-                    allowed, bsnap = self.budgets.try_authorize_step(corr_id)
-                    if not allowed:
-                        self._record_flight(corr_id, f"Budget:{bsnap.breached_budget_name}", "BUDGET_EXCEEDED", bsnap.breach_reason or "budget exceeded")
-                        if bsnap.on_exceeded_action == "escalate" and bsnap.escalate_role:
-                            self.escalations.append(f"{bsnap.escalate_role}:{corr_id}:BudgetExceeded")
-                        continue
-                    with self.telemetry.start_span("org.agent", {
-                        "org.name": self.ir.get("name"),
-                        "org.law_sha256": self.bundle.get("lawSha256"),
-                        "org.correlation_id": corr_id,
-                        "org.agent": ag["name"],
-                        "org.msg_type": raw["msg_type"],
-                        "org.budget.usd": bsnap.total_usd,
-                        "org.budget.tokens": bsnap.total_tokens,
-                    }):
-                        emitted, escalated = self.agent_runner.run_agent(
-                            corr_id, raw["sender"], ag, raw["msg_type"], raw["payload"], inbound_envelope_id=raw["envelope_id"],
-                        )
+                    thread_waiter = (self.agent_runner.enter_ingress_thread_wait(self.ingress_admission, ag, raw, corr_id)
+                                     if raw.get("__ingress_root") else None)
+                    try:
+                        allowed, bsnap = self.budgets.try_authorize_step(corr_id)
+                        if not allowed:
+                            self._record_flight(corr_id, f"Budget:{bsnap.breached_budget_name}", "BUDGET_EXCEEDED", bsnap.breach_reason or "budget exceeded")
+                            if bsnap.on_exceeded_action == "escalate" and bsnap.escalate_role:
+                                self.escalations.append(f"{bsnap.escalate_role}:{corr_id}:BudgetExceeded")
+                            if is_root:
+                                hctx.report(InboxOutcome.BUDGET_EXCEEDED)
+                            continue
+                        with self.telemetry.start_span("org.agent", {
+                            "org.name": self.ir.get("name"),
+                            "org.law_sha256": self.bundle.get("lawSha256"),
+                            "org.correlation_id": corr_id,
+                            "org.agent": ag["name"],
+                            "org.msg_type": raw["msg_type"],
+                            "org.budget.usd": bsnap.total_usd,
+                            "org.budget.tokens": bsnap.total_tokens,
+                        }):
+                            emitted, escalated = self.agent_runner.run_agent(
+                                corr_id, raw["sender"], ag, raw["msg_type"], raw["payload"], inbound_envelope_id=raw["envelope_id"],
+                                ingress_thread_waiter=thread_waiter,
+                            )
+                    finally:
+                        if thread_waiter is not None:
+                            thread_waiter.release()
                     if escalated and not emitted:
                         self.escalations.append(f"{ag['escalatesToRole']}:{corr_id}:AgentEscalated")
-                    for em in emitted:
-                        queue.append(em)
+                    if source is None:
+                        queue.extend(emitted)
+                    else:
+                        # These emits exist only in this in-memory queue, so they go ahead of the source batch's ack.
+                        at = next((i for i, item in enumerate(queue) if item.get("__ack_batch") and all(
+                            item.get(k) == source[k] for k in ("actor", "key", "batch_id"))), len(queue))
+                        queue[at:at] = [{**em, "receiver_commit_only": True, "__batch": dict(source)} for em in emitted]
                     continue
 
                 if target in self.kernel.actors:
                     with self._upgrade_lock:
                         actor_default = self.kernel.actors[target]
-                        key_field_default = actor_default["keyBy"]["name"] if actor_default.get("keyBy") else None
-                        ekey = str(raw["payload"].get(key_field_default, corr_id)) if key_field_default else "__singleton__"
+                        ekey = actor_instance_key(actor_default, raw["payload"])
                         snap_key = f"{target}::{ekey}"
                         pinned = self._draining_bundles.get(snap_key)
                         active_bundle = pinned[0] if pinned is not None else self.bundle
@@ -1005,6 +1066,9 @@ class AutoOrgLangGraphEngine:
                     is_stateless = bool(active_actor.get("isStateless"))
                     # In multi-node cluster mode, forward stateful actor turn to its deterministic owner pod (stateless runs locally!)
                     if not is_stateless and self.cluster_actor_forwarder is not None:
+                        # An awaited inbox cascade makes every forwarded hop answer only after the owner's whole cascade;
+                        # otherwise an inbox root forwarded at receiver-commit is drained and completed by the owner.
+                        await_cascade = hctx is not None and hctx.await_cascade
                         forwarded = self.cluster_actor_forwarder(
                             target,
                             ekey,
@@ -1015,10 +1079,17 @@ class AutoOrgLangGraphEngine:
                                 "target": target,
                                 "msg_type": raw["msg_type"],
                                 "payload": raw["payload"],
-                                "receiver_commit_only": raw.get("receiver_commit_only", state.get("receiver_commit_only", False)),
+                                "receiver_commit_only": False if await_cascade else raw.get("receiver_commit_only", state.get("receiver_commit_only", False)),
+                                "ingress_root": bool(raw.get("__ingress_root")),
+                                "await_cascade": await_cascade,
+                                "inbox_root": is_root and not await_cascade,
+                                "inbox_root_envelope_id": hctx.inbox_root_id if hctx is not None else None,
                             },
                         )
                         if forwarded:
+                            if is_root:
+                                hctx.report(InboxOutcome.COMMITTED)
+                                hctx.cascade_on_owner = not await_cascade
                             continue
 
                     committed_batch = None
@@ -1053,7 +1124,13 @@ class AutoOrgLangGraphEngine:
                             assert local_lock is not None
                             local_lock.release()
 
-                    _acquire_locks()
+                    key_waiter = (self.ingress_admission.enter_key_wait(f"{target}:{ekey}", local_lock.locked())
+                                  if raw.get("__ingress_root") and local_lock is not None else None)
+                    try:
+                        _acquire_locks()
+                    finally:
+                        if key_waiter is not None:
+                            key_waiter.release()
                     try:
                         with self.telemetry.start_span("org.turn", {
                             "org.name": (active_bundle.get("ir") or {}).get("name"),
@@ -1170,9 +1247,13 @@ class AutoOrgLangGraphEngine:
                             elif step["outcome"] == "contract_violation":
                                 detail = f"{step.get('code')}: {step.get('detail') or step.get('invariant') or step.get('extern')}"
                                 self._record_flight(corr_id, f"{target}[{ekey}]", "CONTRACT_VIOLATION", detail)
-                                raise RuntimeError(f"Org contract violation on {target}[{ekey}]: {detail}")
+                                raise OrgContractViolationError(f"Org contract violation on {target}[{ekey}]: {detail}")
                     finally:
                         _release_locks()
+
+                    if is_root:
+                        hctx.report(InboxOutcome.STATELESS_COMPLETED if is_stateless and step["outcome"] == "committed"
+                                    else _TURN_OUTCOMES.get(step["outcome"]))
 
                     if self.on_actor_turn_executed is not None:
                         self.on_actor_turn_executed(corr_id, target, ekey, raw["msg_type"], step["outcome"])
@@ -1191,6 +1272,9 @@ class AutoOrgLangGraphEngine:
                         else:
                             queue.append({"__deliver_batch": True, "actor": target, "key": ekey, "batch": committed_batch})
                     if state.get("receiver_commit_only") and not is_stateless:
+                        if is_root and committed_batch is not None:
+                            # The durable receiver point: the committed batch is handed to the caller instead of the reaper.
+                            hctx.pending.append((target, ekey, committed_batch))
                         queue.clear()
                         break
                     continue
@@ -1277,25 +1361,162 @@ class AutoOrgLangGraphEngine:
         payload: dict[str, Any],
         envelope_id: str | None = None,
         receiver_commit_only: bool = False,
+        ingress_root: bool = False,
     ) -> dict[str, Any]:
+        """`ingress_root` marks the root of a public ingress request so `[ingress] max_waiters_per_key` applies to it."""
         self._record_flight(correlation_id, f"World:{external_sender}", "EXTERNAL_IN", f"{msg_type} -> {target}")
         env_id = envelope_id or f"ext_{correlation_id}_{uuid.uuid4().hex[:8]}"
         if receiver_commit_only:
             thread_id = f"{correlation_id}:{env_id}:{uuid.uuid4().hex[:6]}"
         else:
             thread_id = self._select_thread(correlation_id, f"env:{env_id}")
+        root = {
+            "envelope_id": env_id,
+            "sender": external_sender,
+            "target": target,
+            "msg_type": msg_type,
+            "payload": payload,
+        }
+        if ingress_root:
+            root["__ingress_root"] = True
         return self._invoke_outer(correlation_id, thread_id, {
             "correlation_id": correlation_id,
-            "queue": [{
-                "envelope_id": env_id,
-                "sender": external_sender,
-                "target": target,
-                "msg_type": msg_type,
-                "payload": payload,
-            }],
+            "queue": [root],
             "pending_approvals": [],
             "receiver_commit_only": receiver_commit_only,
         })
+
+    def _invoke_with_handoff(self, correlation_id: str, thread_id: str, graph_input: Any, ctx: _HandoffContext) -> dict[str, Any]:
+        with self._handoffs_guard:
+            self._handoffs[thread_id] = ctx
+        try:
+            return self._invoke_outer(correlation_id, thread_id, graph_input)
+        finally:
+            with self._handoffs_guard:
+                self._handoffs.pop(thread_id, None)
+
+    def submit_external_with_handoff(self, envelope: OrgEnvelope, await_forwarded_cascade: bool = False,
+                                     inbox_root_id: str | None = None) -> IngressHandoff:
+        """Runs `envelope` up to its durable receiver point and returns there (.NET `SubmitExternalWithHandoffAsync`): a
+        stateful actor's commit (or a terminal duplicate/guard/stash outcome) with its outbox batch in `pending`; for
+        agents and stateless actors, the end of the local drain. Deliver `pending` with `deliver_pending`; the batches
+        are already durable, so the stale-batch reaper also finishes them after a crash. Raises `OrgAclDeniedError`,
+        `OrgContractViolationError` or `PermissionError` for non-retryable route, contract, `ensures`, and budget failures.
+
+        A root forwarded to a cluster owner returns once the owner committed (`cascade_on_owner`; the owner drains its
+        cascade); `await_forwarded_cascade` instead makes every forwarded hop answer after the owner's whole cascade.
+        External outputs are attributed to `inbox_root_id` (a forwarded hop's inbox entry), by default this envelope.
+        `incomplete` is set when part of the cascade is known to be left to another deliverer: a skipped batch, or a
+        redelivered root whose first delivery still has batches pending."""
+        env = envelope
+        actor = self.kernel.actors.get(env.target)
+        commit_only = actor is not None and not actor.get("isStateless")
+        default = (InboxOutcome.COMMITTED if commit_only
+                   else InboxOutcome.STATELESS_COMPLETED if actor is not None else InboxOutcome.AGENT_COMPLETED)
+        self._record_flight(env.correlation_id, f"World:{env.sender}", "EXTERNAL_IN", f"{env.msg_type} -> {env.target}")
+        ctx = _HandoffContext(env.envelope_id, await_forwarded_cascade, inbox_root_id=inbox_root_id or env.envelope_id)
+        thread_id = f"{env.correlation_id}:{env.envelope_id}:{uuid.uuid4().hex[:6]}"
+        root = {"envelope_id": env.envelope_id, "sender": env.sender, "target": env.target, "msg_type": env.msg_type,
+                "payload": dict(env.payload)}
+        result = self._invoke_with_handoff(env.correlation_id, thread_id, {
+            "correlation_id": env.correlation_id,
+            "queue": [root],
+            "pending_approvals": [],
+            "receiver_commit_only": commit_only,
+        }, ctx)
+        outcome = ctx.outcome or default
+        # A redelivered root is ignored here, but the delivery that committed it may still own undelivered batches.
+        incomplete = ctx.skipped or (outcome == InboxOutcome.DUPLICATE_IGNORED and not ctx.cascade_on_owner
+                                     and self._has_pending_batches(env))
+        return IngressHandoff(outcome, list(ctx.pending), ctx.executed_pod or "", ctx.cascade_on_owner,
+                              [result] if "__interrupt__" in result else [], ctx.inbox_root_id, incomplete)
+
+    def _has_pending_batches(self, env: OrgEnvelope) -> bool:
+        actor = self.kernel.actors.get(env.target)
+        if actor is None or actor.get("isStateless"):
+            return False
+        stored = self.actor_store.load_one(env.target, actor_instance_key(actor, env.payload))
+        return stored is not None and bool(stored.pending_batches)
+
+    def deliver_pending(self, handoff: IngressHandoff, await_forwarded_cascade: bool = False) -> list[dict[str, Any]]:
+        """Delivers the batches a handoff left pending, in order, under the usual batch leases (a batch another
+        deliverer holds is skipped and sets `handoff.incomplete`, so the cascade cannot be claimed finished).
+        `await_forwarded_cascade` makes hops forwarded to other pods drain there first. Returns the outer-graph results;
+        one parked on an approval `interrupt()` carries `__interrupt__`."""
+        results = []
+        for actor_name, key, batch in handoff.pending:
+            corr = batch["correlation_id"]
+            thread_id = f"{corr}#batch:{batch['batch_id']}:{uuid.uuid4().hex[:6]}"
+            graph_input = {
+                "correlation_id": corr,
+                "queue": [{"__deliver_batch": True, "actor": actor_name, "key": key, "batch": batch}],
+                "pending_approvals": [],
+                "receiver_commit_only": False,
+            }
+            ctx = _HandoffContext("", await_forwarded_cascade, inbox_root_id=handoff.root_envelope_id)
+            results.append(self._invoke_with_handoff(corr, thread_id, graph_input, ctx))
+            if ctx.skipped:
+                handoff.incomplete = True
+        return results
+
+    def report_forwarded_outcome(self, envelope_id: str, outcome: str | None, executed_pod: str | None) -> None:
+        """Lets a cluster forwarder report the owner's outcome (`X-AutoOrg-Outcome`) and executing pod for a handoff root."""
+        with self._handoffs_guard:
+            contexts = [c for c in self._handoffs.values() if c.root_envelope_id and c.root_envelope_id == envelope_id]
+        for ctx in contexts:
+            ctx.report(outcome)
+            if executed_pod and ctx.executed_pod is None:
+                ctx.executed_pod = executed_pod
+
+    def record_ingress_event(self, correlation_id: str, kind: str, detail: str) -> None:
+        """Records an `INGRESS_*` flight event for the durable inbox."""
+        self._record_flight(correlation_id, "Ingress", kind, detail)
+
+    def deliver_forwarded(self, envelope: dict[str, Any], inbox: Any = None) -> str | None:
+        """Owner side of a cluster forward (the .NET `/internal/deliver` contract) for the `route_or_forward` body fields.
+        `await_cascade` answers after this hop's whole cascade; `receiver_commit_only` answers at the commit and delivers
+        the committed batch right away, completing a forwarded `inbox_root` in the shared `inbox` once its cascade
+        drained. Returns the outcome to send as `X-AutoOrg-Outcome` (None for an ordinary delivery)."""
+        env = OrgEnvelope(envelope["envelope_id"], envelope["correlation_id"], envelope["sender"], envelope["target"],
+                          envelope["msg_type"], dict(envelope.get("payload") or {}))
+        ingress_root = bool(envelope.get("ingress_root"))
+        # Outputs of this hop's cascade belong to the inbox entry that started it on another pod.
+        root_id = envelope.get("inbox_root_envelope_id") or None
+        if envelope.get("await_cascade") and not ingress_root:
+            handoff = self.submit_external_with_handoff(env, await_forwarded_cascade=True, inbox_root_id=root_id)
+            self.deliver_pending(handoff, await_forwarded_cascade=True)
+            return handoff.outcome
+        if envelope.get("receiver_commit_only") and not ingress_root:
+            handoff = self.submit_external_with_handoff(env, inbox_root_id=root_id)
+            inbox_root = bool(envelope.get("inbox_root"))
+            # A duplicate's cascade belongs to the delivery that committed it.
+            complete = inbox_root and inbox is not None and handoff.outcome != InboxOutcome.DUPLICATE_IGNORED
+            if handoff.pending or complete:
+                def cascade() -> None:
+                    try:
+                        with self._owner_cascade:
+                            self.deliver_pending(handoff, await_forwarded_cascade=inbox_root)
+                        if complete:
+                            inbox.complete_forwarded_root(env.envelope_id)
+                    except Exception:
+                        _log.warning("Deferred owner cascade for envelope %s to the stale-batch reaper", env.envelope_id, exc_info=True)
+                threading.Thread(target=cascade, name="aorg-owner-cascade", daemon=True).start()
+            return handoff.outcome
+        self.submit_external(env.correlation_id, env.sender, env.target, env.msg_type, env.payload, env.envelope_id,
+                             receiver_commit_only=bool(envelope.get("receiver_commit_only")), ingress_root=ingress_root)
+        return None
+
+    def create_ingress_inbox(self, store: Any = None, pod_id: str | None = None, ingress: dict[str, Any] | None = None,
+                             recover_outboxes: bool = False) -> Any:
+        """A durable ingress inbox for this engine from `[ingress]` (or `ingress`); without `store` it follows `[actors]`.
+        `recover_outboxes` is for hosts that run no stale-batch reaper of their own (see `IngressInbox`)."""
+        from autoorg_core.inbox_stores import create_inbox_store
+        from autoorg_core.ingress_inbox import IngressInbox
+        owns = store is None
+        if owns:
+            store = create_inbox_store(self.bindings.get("actors"), self.base_dir, clock=self._clock)
+        return IngressInbox(self, store, ingress if ingress is not None else self.bindings.get("ingress"), pod_id=pod_id,
+                            clock=self._clock, owns_store=owns, recover_outboxes=recover_outboxes)
 
     def recover_stale_distributed_outboxes(self, min_age_seconds: float = 3.0) -> int:
         """Recover batches by their original age, including non-actor destinations and approvals."""

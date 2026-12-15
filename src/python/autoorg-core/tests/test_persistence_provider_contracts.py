@@ -2,10 +2,12 @@
 from concurrent.futures import ThreadPoolExecutor
 import os
 import threading
+import time
 import uuid
 
 import pytest
 
+from inbox_contract import assert_inbox_contract, assert_large_payloads, entry as inbox_entry
 from test_persistence_contracts import assert_actor_contract, assert_memory_queries, batch_for
 from autoorg_core.kernel import ActorInstanceState
 from autoorg_core.backends.postgres import (
@@ -34,6 +36,24 @@ def postgres():
 @pytest.fixture
 def azure():
     return configured("AUTOORG_PERSISTENCE_AZURE")
+
+
+def document_inbox_contract(make_docs, scope):
+    """The shared inbox contract across two replicas plus payloads at the 1 MiB ingress cap on one document store."""
+    from autoorg_core.inbox_documents import DocumentInboxStore
+    replica_a, replica_b = DocumentInboxStore(make_docs()), DocumentInboxStore(make_docs())
+    assert_inbox_contract(replica_a, replica_b, scope)
+    assert_large_payloads(replica_a, replica_b, scope + "-big")
+
+
+def test_azure_table_inbox_store_passes_the_inbox_contract_across_replicas(azure):
+    from azure.data.tables import TableServiceClient
+    from autoorg_core.backends.azure_storage import AzureTableInboxDocumentStore
+    table_name = "Inbox" + uuid.uuid4().hex
+    try:
+        document_inbox_contract(lambda: AzureTableInboxDocumentStore(azure, table_name), "contracts")
+    finally:
+        TableServiceClient.from_connection_string(azure).delete_table(table_name)
 
 
 def test_postgres_actor_current_record_append_ack_and_per_batch_age(postgres):
@@ -242,6 +262,28 @@ def test_azure_table_memory_retry_gap_and_kv_query(azure, monkeypatch):
         assert store.peek_staged() == []
     finally:
         TableServiceClient.from_connection_string(azure).delete_table(table_name)
+
+
+def test_postgres_inbox_store_passes_the_inbox_contract_across_replicas(postgres):
+    import psycopg
+    from autoorg_core.backends.postgres import PostgresInboxStore
+    from autoorg_core.ingress_inbox import InboxLimits
+
+    scope = "contracts_" + uuid.uuid4().hex
+    replica_a, replica_b = PostgresInboxStore(postgres), PostgresInboxStore(postgres)
+    try:
+        assert_inbox_contract(replica_a, replica_b, scope)
+        woken = threading.Event()
+        replica_b.start_wakeup_listener(lambda s: woken.set() if s == scope + "-wake" else None)
+        time.sleep(0.5)
+        replica_a.try_admit(inbox_entry(scope + "-wake", "w1", "W"), InboxLimits(10, 10))
+        assert woken.wait(10)
+    finally:
+        replica_a.close()
+        replica_b.close()
+        with psycopg.connect(postgres, autocommit=True) as conn:
+            for table in ("entries", "lanes", "outputs", "scopes"):
+                conn.execute(f"DELETE FROM autoorg_inbox_{table} WHERE scope LIKE %s", (scope + "%",))
 
 
 def test_postgres_owner_fenced_ack_keeps_the_new_holders_claim(postgres):
