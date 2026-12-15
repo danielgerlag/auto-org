@@ -49,7 +49,7 @@ public sealed class OrleansActorRecord
 public interface IOrgActorGrain : IGrainWithStringKey
 {
     Task<string> ReceiveEnvelopeAsync(OrleansEnvelopeDto envelope);
-    Task<int> FlushPendingOutboxAsync();
+    [AlwaysInterleave] Task<int> FlushPendingOutboxAsync();
     Task<OrleansActorRecord> InspectStateAsync();
     Task TriggerReminderForTestAsync(string reminderName);
     Task<bool> MigrateStateAsync(string nextBundleJson, ProofPolicy proofPolicy = ProofPolicy.DevBfs);
@@ -124,14 +124,23 @@ public abstract class OrgActorGrainBase(
     IPersistentState<OrleansActorRecord> storage)
     : Grain, IOrgActorGrain, IRemindable
 {
+    public const string OutboxPendingReminder = "aorg-outbox";
+    private static readonly TimeSpan OutboxReminderPeriod = TimeSpan.FromMinutes(1);
+
     private OrgBundle _activeBundle = bundle;
     private OrgStepKernel _kernel = new(bundle.Spec);
     private readonly Dictionary<string, IGrainTimer> _grainTimers = new(StringComparer.Ordinal);
+    private readonly SemaphoreSlim _stateLock = new(1, 1);
+    private IGrainTimer? _outboxFlushTimer;
     private long _timerSeq;
     private bool _flushingOutbox;
+    private bool _outboxReminderRegistered;
+    private int _outboxConsecutiveFailures;
 
     public override Task OnDeactivateAsync(DeactivationReason reason, CancellationToken cancellationToken)
     {
+        try { _outboxFlushTimer?.Dispose(); } catch { }
+        _outboxFlushTimer = null;
         foreach (var t in _grainTimers.Values)
         {
             try { t.Dispose(); } catch { }
@@ -147,6 +156,8 @@ public abstract class OrgActorGrainBase(
             _activeBundle = OrgBundle.FromManifestJson(storage.State.ActiveBundleJson, ProofPolicy.DevBfs);
             _kernel = new OrgStepKernel(_activeBundle.Spec);
         }
+        if (storage.State.PendingOutbox.Count > 0)
+            ScheduleOutboxFlush(TimeSpan.Zero);
         return base.OnActivateAsync(cancellationToken);
     }
 
@@ -172,16 +183,21 @@ public abstract class OrgActorGrainBase(
         if (nextDecl is null) return false;
 
         var mig = nextBundle.Spec.Migrations.FirstOrDefault(m => string.Equals(m.FromVersion, _activeBundle.Spec.Version, StringComparison.Ordinal));
-        if (storage.State.Initialized)
+        await _stateLock.WaitAsync();
+        try
         {
-            var oldState = RehydrateState(oldDecl);
-            var migrated = StateMigrator.MigrateActorState(nextDecl, oldState, mig);
-            storage.State.FieldsJson = SerializeFields(migrated.Fields);
-            storage.State.ProcessedEnvelopeIds = migrated.ProcessedEnvelopeIds;
-            storage.State.StashedEnvelopes = migrated.StashedEnvelopes.Select(ToEnvelopeDto).ToList();
+            if (storage.State.Initialized)
+            {
+                var oldState = RehydrateState(oldDecl);
+                var migrated = StateMigrator.MigrateActorState(nextDecl, oldState, mig);
+                storage.State.FieldsJson = SerializeFields(migrated.Fields);
+                storage.State.ProcessedEnvelopeIds = migrated.ProcessedEnvelopeIds;
+                storage.State.StashedEnvelopes = migrated.StashedEnvelopes.Select(ToEnvelopeDto).ToList();
+            }
+            storage.State.ActiveBundleJson = nextBundleJson;
+            await storage.WriteStateAsync();
         }
-        storage.State.ActiveBundleJson = nextBundleJson;
-        await storage.WriteStateAsync();
+        finally { _stateLock.Release(); }
         _activeBundle = nextBundle;
         _kernel = new OrgStepKernel(nextBundle.Spec);
         return true;
@@ -228,9 +244,12 @@ public abstract class OrgActorGrainBase(
         switch (step)
         {
             case DuplicateEnvelopeIgnored:
-                // Even on duplicate redelivery, drain any crashed pending outbox!
+                // Even on duplicate redelivery, schedule any crashed pending outbox to drain on its own turn!
                 if (storage.State.PendingOutbox.Count > 0)
-                    await FlushPendingOutboxAsync();
+                {
+                    await EnsureOutboxReminderAsync();
+                    ScheduleOutboxFlush(TimeSpan.Zero);
+                }
                 return "DuplicateIgnored";
 
             case GuardBlocked:
@@ -240,25 +259,37 @@ public abstract class OrgActorGrainBase(
                 throw new OrgSecurityViolationException($"{cv.Code}: {cv.Detail}");
 
             case Stashed stashed:
-                storage.State.Initialized = true;
-                storage.State.FieldsJson = SerializeFields(stashed.UpdatedState.Fields);
-                storage.State.ProcessedEnvelopeIds = stashed.UpdatedState.ProcessedEnvelopeIds;
-                storage.State.StashedEnvelopes = stashed.UpdatedState.StashedEnvelopes.Select(ToEnvelopeDto).ToList();
-                await storage.WriteStateAsync();
+                await _stateLock.WaitAsync();
+                try
+                {
+                    storage.State.Initialized = true;
+                    storage.State.FieldsJson = SerializeFields(stashed.UpdatedState.Fields);
+                    storage.State.ProcessedEnvelopeIds = stashed.UpdatedState.ProcessedEnvelopeIds;
+                    storage.State.StashedEnvelopes = stashed.UpdatedState.StashedEnvelopes.Select(ToEnvelopeDto).ToList();
+                    await storage.WriteStateAsync();
+                }
+                finally { _stateLock.Release(); }
                 return "Stashed";
 
             case Committed committed:
                 // Phase 2A: Persist NewState + ProcessedEnvelopeId + PendingOutbox ATOMICALLY BEFORE external side effects!
-                storage.State.Initialized = true;
-                storage.State.FieldsJson = SerializeFields(committed.NewState.Fields);
-                storage.State.ProcessedEnvelopeIds = committed.NewState.ProcessedEnvelopeIds;
-                storage.State.StashedEnvelopes = committed.NewState.StashedEnvelopes.Select(ToEnvelopeDto).ToList();
-                storage.State.PendingOutbox.AddRange(committed.Outbox
-                    .Where(o => o is not (ScheduleTimerOutbox or CancelTimerOutbox))
-                    .Select((o, idx) => WithRoot(ToOutboxDto(o, dto.CorrelationId, dto.EnvelopeId, idx, committed.NewState.Fields), dto)));
-                if (approvalGateId is not null)
-                    storage.State.ResolvedApprovalGates[approvalGateId] = "APPROVED";
-                await storage.WriteStateAsync();
+                bool hasPendingOutbox;
+                await _stateLock.WaitAsync();
+                try
+                {
+                    storage.State.Initialized = true;
+                    storage.State.FieldsJson = SerializeFields(committed.NewState.Fields);
+                    storage.State.ProcessedEnvelopeIds = committed.NewState.ProcessedEnvelopeIds;
+                    storage.State.StashedEnvelopes = committed.NewState.StashedEnvelopes.Select(ToEnvelopeDto).ToList();
+                    storage.State.PendingOutbox.AddRange(committed.Outbox
+                        .Where(o => o is not (ScheduleTimerOutbox or CancelTimerOutbox))
+                        .Select((o, idx) => WithRoot(ToOutboxDto(o, dto.CorrelationId, dto.EnvelopeId, idx, committed.NewState.Fields), dto)));
+                    if (approvalGateId is not null)
+                        storage.State.ResolvedApprovalGates[approvalGateId] = "APPROVED";
+                    await storage.WriteStateAsync();
+                    hasPendingOutbox = storage.State.PendingOutbox.Count > 0;
+                }
+                finally { _stateLock.Release(); }
 
                 // Cancel matching SLA reminder when an ApprovalGranted commits!
                 if (approvalGateId is not null)
@@ -289,8 +320,12 @@ public abstract class OrgActorGrainBase(
                         CancelOrleansTimer(ctOut.TimerName);
                 }
 
-                // Phase 2B: Flush persisted Outbox (if this crashes, WriteStateAsync already committed safely for replay!)
-                await FlushPendingOutboxAsync();
+                // Phase 2B: Schedule persisted Outbox flush on its own turn so self-emits (A->A) and cycles (A->B->A) never block this turn!
+                if (hasPendingOutbox)
+                {
+                    await EnsureOutboxReminderAsync();
+                    ScheduleOutboxFlush(TimeSpan.Zero);
+                }
 
                 // Phase 2C: Replay any unstashed envelopes whose condition may now be satisfied!
                 foreach (var unstashed in committed.UnstashedToReplay)
@@ -303,17 +338,81 @@ public abstract class OrgActorGrainBase(
         }
     }
 
+    private void ScheduleOutboxFlush(TimeSpan delay)
+    {
+        if (_flushingOutbox && delay == TimeSpan.Zero)
+            return;
+        try { _outboxFlushTimer?.Dispose(); } catch { }
+        _outboxFlushTimer = this.RegisterGrainTimer(
+            _ => RunBackgroundOutboxFlushAsync(),
+            new GrainTimerCreationOptions
+            {
+                DueTime = delay,
+                Period = Timeout.InfiniteTimeSpan,
+                Interleave = true
+            });
+    }
+
+    private async Task RunBackgroundOutboxFlushAsync()
+    {
+        // Background flush outlives the turn that scheduled it; do not carry a stale caller RequestContext.
+        RequestContext.Clear();
+        try
+        {
+            await FlushPendingOutboxAsync();
+            _outboxConsecutiveFailures = 0;
+        }
+        catch
+        {
+            if (storage.State.PendingOutbox.Count > 0)
+            {
+                try { await EnsureOutboxReminderAsync(); } catch { }
+                _outboxConsecutiveFailures = Math.Min(_outboxConsecutiveFailures + 1, 6);
+                var delayMs = Math.Min(5000, 100 * (1 << (_outboxConsecutiveFailures - 1)));
+                ScheduleOutboxFlush(TimeSpan.FromMilliseconds(delayMs));
+            }
+        }
+    }
+
+    private async Task EnsureOutboxReminderAsync()
+    {
+        if (_outboxReminderRegistered) return;
+        await reminderRegistry.RegisterOrUpdateReminder(
+            this.GetGrainId(),
+            reminderName: OutboxPendingReminder,
+            dueTime: OutboxReminderPeriod,
+            period: OutboxReminderPeriod);
+        _outboxReminderRegistered = true;
+    }
+
+    private async Task StopOutboxReminderAsync()
+    {
+        var existing = await reminderRegistry.GetReminder(this.GetGrainId(), OutboxPendingReminder);
+        if (existing is not null)
+            await reminderRegistry.UnregisterReminder(this.GetGrainId(), existing);
+        _outboxReminderRegistered = false;
+    }
+
     public async Task<int> FlushPendingOutboxAsync()
     {
-        // Prevent double-dispatch when two turns interleave on [Reentrant] OrgReentrantActorGrain!
+        // Prevent double-dispatch when flush interleaves with incoming turns or reentrant calls!
         if (_flushingOutbox) return 0;
         _flushingOutbox = true;
         try
         {
             var (actorName, entityKey, _) = ResolveIdentity();
             int flushed = 0;
-            while (storage.State.PendingOutbox.Count > 0)
+            while (true)
             {
+                if (storage.State.PendingOutbox.Count == 0)
+                {
+                    await StopOutboxReminderAsync();
+                    if (storage.State.PendingOutbox.Count == 0)
+                        return flushed;
+                    await EnsureOutboxReminderAsync();
+                }
+
+                await EnsureOutboxReminderAsync();
                 var next = storage.State.PendingOutbox[0];
                 var corr = string.IsNullOrEmpty(next.CorrelationId) ? entityKey : next.CorrelationId;
                 if (next.Kind == "schedule_reminder")
@@ -346,11 +445,27 @@ public abstract class OrgActorGrainBase(
                 {
                     await effectHost.DispatchOutboxItemAsync(corr, actorName, entityKey, next);
                 }
-                storage.State.PendingOutbox.RemoveAt(0);
-                await storage.WriteStateAsync();
+
+                await _stateLock.WaitAsync();
+                try
+                {
+                    if (storage.State.PendingOutbox.Count > 0 && ReferenceEquals(storage.State.PendingOutbox[0], next))
+                    {
+                        storage.State.PendingOutbox.RemoveAt(0);
+                        try
+                        {
+                            await storage.WriteStateAsync();
+                        }
+                        catch
+                        {
+                            storage.State.PendingOutbox.Insert(0, next);
+                            throw;
+                        }
+                    }
+                }
+                finally { _stateLock.Release(); }
                 flushed++;
             }
-            return flushed;
         }
         finally
         {
@@ -362,6 +477,15 @@ public abstract class OrgActorGrainBase(
 
     public async Task ReceiveReminder(string reminderName, TickStatus status)
     {
+        if (reminderName == OutboxPendingReminder)
+        {
+            if (storage.State.PendingOutbox.Count == 0)
+                await StopOutboxReminderAsync();
+            else
+                ScheduleOutboxFlush(TimeSpan.Zero);
+            return;
+        }
+
         if (reminderName.StartsWith("sla:", StringComparison.Ordinal))
         {
             // Mutual exclusion with ApprovalGranted & idempotency across duplicate reminder ticks / silo failover
@@ -383,9 +507,14 @@ public abstract class OrgActorGrainBase(
                 ? $"sla_escalated->{role.EscalateTarget}"
                 : "sla_default_reject";
 
-            storage.State.ResolvedApprovalGates[reminderName] = "TIMED_OUT";
-            storage.State.Escalations.Add($"{roleName}:{outcome}");
-            await storage.WriteStateAsync();
+            await _stateLock.WaitAsync();
+            try
+            {
+                storage.State.ResolvedApprovalGates[reminderName] = "TIMED_OUT";
+                storage.State.Escalations.Add($"{roleName}:{outcome}");
+                await storage.WriteStateAsync();
+            }
+            finally { _stateLock.Release(); }
             await effectHost.RecordSlaEscalationAsync(corrId, actorName, entityKey, roleName, outcome);
 
             var rem = await reminderRegistry.GetReminder(this.GetGrainId(), reminderName);

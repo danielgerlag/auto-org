@@ -8,9 +8,10 @@ using Orleans;
 namespace AutoOrg.Server;
 
 /// <summary>
-/// Delivers an Orleans lane head: actor targets through <see cref="OrleansOrgRouter"/> (which returns after the
-/// receiver's outbox flush), agent targets in this silo's engine, as the synchronous Orleans ingress does. Preflight
-/// re-runs against the bundle first, so a target the bundle no longer allows fails without a retry.
+/// Delivers an Orleans lane head: actor targets through <see cref="OrleansOrgRouter"/> (stateful actor grains return at
+/// receiver commit and flush their outbox asynchronously on their own turn, so <c>outputsComplete</c> is <c>false</c>),
+/// agent targets in this silo's engine, as the synchronous Orleans ingress does. Preflight re-runs against the bundle
+/// first, so a target the bundle no longer allows fails without a retry.
 /// </summary>
 public sealed class OrleansIngressExecutor(IGrainFactory grains, OrgFabricEngine engine, string podId) : IIngressLaneExecutor
 {
@@ -41,7 +42,9 @@ public sealed class OrleansIngressExecutor(IGrainFactory grains, OrgFabricEngine
                     InboxRootEnvelopeId = env.EnvelopeId
                 };
                 var outcome = await OrleansOrgRouter.DeliverAsync(grains, actor, key, dto).ConfigureAwait(false);
-                return IngressExecution.Completed(MapOutcome(outcome, actor), podId);
+                // Stateful actor grains return after WriteStateAsync and flush PendingOutbox on their own turn;
+                // descendants and external emits may still be running when the ingress call returns.
+                return IngressExecution.Completed(MapOutcome(outcome, actor), podId, outputsComplete: actor.IsStateless);
             }
             // The handoff reports the receiver's outcome: an agent whose budget refused the root fails it (422), like the
             // inbox dispatcher does, instead of completing it.
