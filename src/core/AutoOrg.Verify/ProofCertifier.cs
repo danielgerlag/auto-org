@@ -92,7 +92,9 @@ public static class ProofCertifier
                 DerivedDomains: rep.DerivedDomains is { } dd ? new SortedDictionary<string, string>(dd.ToDictionary(), StringComparer.Ordinal) : null,
                 Reductions: rep.Reductions ?? [],
                 LimitsHit: (rep.Warnings ?? []).Where(w => w.StartsWith("Bound: ", StringComparison.Ordinal)).Select(w => w["Bound: ".Length..]).ToList(),
-                ActorKeyCounts: rep.Coverage?.ActorKeyCounts is { Count: > 0 } ak ? new SortedDictionary<string, int>(ak.ToDictionary(), StringComparer.Ordinal) : null));
+                ActorKeyCounts: rep.Coverage?.ActorKeyCounts is { Count: > 0 } ak ? new SortedDictionary<string, int>(ak.ToDictionary(), StringComparer.Ordinal) : null,
+                EffectTriggers: rep.Coverage?.EffectTriggers,
+                UnprotectedOperations: rep.Coverage?.UnprotectedOperations));
 
             foreach (var property in BoundedResults(v, rep))
             {
@@ -247,6 +249,12 @@ public static class ProofCertifier
                 HoldsInitially = holdsInitially
             };
         }
+        foreach (var effect in v.EffectList)
+        {
+            bool triggered = coverage.EffectTriggers?.GetValueOrDefault(effect.Name) > 0;
+            yield return new(v.Name, effect.Name, "effect",
+                triggered ? ProofPropertyResults.Proved : ProofPropertyResults.Vacuous, "bfs", ProofScopes.Bounded);
+        }
     }
 
     /// <summary>
@@ -262,6 +270,8 @@ public static class ProofCertifier
         if (!report.SolverAvailable)
         {
             var why = report.Obligations.FirstOrDefault()?.Detail ?? "no SMT solver";
+            if (spec.Verifications.Any(v => v.EffectList.Count > 0))
+                return (null!, results, $"[INDUCTION FAIL] No unbounded effect proof: {why}");
             return (new ProofEngineRun("induction", true, false, false, false, 0, 0, 0, 0, why), results, null);
         }
 
@@ -269,6 +279,14 @@ public static class ProofCertifier
         var violated = report.Obligations.FirstOrDefault(o => o.Status == InductionStatus.Violated);
         if (violated is not null)
             return (null!, results, $"[INDUCTION FAIL] {violated.Subject}: {violated.Detail}");
+        foreach (var verify in spec.Verifications)
+            foreach (var effect in verify.EffectList)
+            {
+                var subject = $"{verify.Name}.{effect.Name}";
+                var obligation = report.Obligations.FirstOrDefault(o => o.Kind == "effect" && o.Subject == subject);
+                if (obligation?.Holds != true)
+                    return (null!, results, $"[INDUCTION FAIL] {subject}: {obligation?.Detail ?? "missing effect obligation"}");
+            }
 
         int proved = 0, validated = 0, skipped = 0;
         foreach (var o in report.Obligations)

@@ -518,6 +518,7 @@ class AutoOrgLangGraphEngine:
             if not ok:
                 raise OrgBundleIntegrityError(f"Hot-swap refused: {reason}")
             next_tunables = validate_tunables(self.bindings, next_bundle)
+            next_kernel = PythonOrgStepKernel(next_bundle, next_tunables or None)
             prev_bundle = self.bundle
             prev_version = str(self.ir.get("version", ""))
             prev_kernel = self.kernel
@@ -561,7 +562,7 @@ class AutoOrgLangGraphEngine:
             self.ir = next_bundle["ir"]
             self._verified_max_mailboxes = self._extract_verified_max_mailboxes(next_bundle)
             self.tunable_overrides = next_tunables
-            self.kernel = PythonOrgStepKernel(next_bundle, next_tunables or None)
+            self.kernel = next_kernel
             self.budgets.update_rules(
                 (next_bundle.get("ir") or {}).get("budgetDecls"),
                 self.bindings,

@@ -196,13 +196,20 @@ public sealed record PolicyDecl(string Name, IReadOnlyList<PolicyRule> Rules);
 
 public sealed record ExternalEmitSpec(string ExternalName, string MsgType, string TargetActor);
 public sealed record NamedAssertion(string Name, string QuantifierVar, string TargetCollection, Expr Predicate);
+public sealed record EffectAssertion(string Name, string ToolName, string OpName, string ActorName,
+    IReadOnlyList<string> Arguments, Expr? Predicate, string? KeyArgument);
 
 public sealed record VerifyDecl(
     string Name,
     IReadOnlyDictionary<string, IReadOnlyList<object>> Bounds,
     IReadOnlyList<ExternalEmitSpec> ExternalEmits,
     IReadOnlyList<NamedAssertion> Invariants,
-    IReadOnlyList<NamedAssertion> Temporals);
+    IReadOnlyList<NamedAssertion> Temporals,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<EffectAssertion>? Effects = null)
+{
+    [JsonIgnore]
+    public IReadOnlyList<EffectAssertion> EffectList => Effects ?? [];
+}
 
 public sealed record LearnDecl(
     string Name,

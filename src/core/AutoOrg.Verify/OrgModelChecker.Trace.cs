@@ -143,12 +143,12 @@ public static partial class TraceLocator
             ?? AorgSourceMap.Get(spec.Roles.FirstOrDefault(r => r.Name == node));
     }
 
-    /// <summary>Source span of a named invariant / temporal property of a verify block.</summary>
+    /// <summary>Source span of a named property of a verify block.</summary>
     public static SourceSpan? LocateProperty(VerifyDecl verify, string? propertyName)
     {
         if (propertyName is null) return null;
         var prop = verify.Invariants.Concat(verify.Temporals).FirstOrDefault(p => p.Name == propertyName);
-        return AorgSourceMap.Get(prop);
+        return AorgSourceMap.Get(prop) ?? AorgSourceMap.Get(verify.EffectList.FirstOrDefault(e => e.Name == propertyName));
     }
 }
 
@@ -200,11 +200,16 @@ public static partial class OrgModelChecker
     private static TraceState ToTraceState(WorldState ws)
     {
         var actors = new Dictionary<string, IReadOnlyDictionary<string, IReadOnlyDictionary<string, string>>>(StringComparer.Ordinal);
+        var ledger = new List<string>();
         foreach (var (an, byKey) in ws.ActorStates.OrderBy(kv => kv.Key, StringComparer.Ordinal))
         {
             var keys = new Dictionary<string, IReadOnlyDictionary<string, string>>(StringComparer.Ordinal);
             foreach (var (k, inst) in byKey.OrderBy(kv => kv.Key, StringComparer.Ordinal))
+            {
                 keys[k] = inst.Fields.ToDictionary(f => f.Key, f => TraceValue.Format(f.Value), StringComparer.Ordinal);
+                if (inst.EffectLedger is not null)
+                    foreach (var entry in inst.EffectLedger) ledger.Add($"{an}[{k}]:{entry}");
+            }
             actors[an] = keys;
         }
 
@@ -227,6 +232,7 @@ public static partial class OrgModelChecker
             ["costUsd"] = TraceValue.Format(ws.CorrelationCostUsd),
             ["tokens"] = TraceValue.Format(ws.CorrelationTokens)
         };
+        if (ledger.Count > 0) globals["effectLedger"] = Set(ledger);
         return new TraceState(actors, mailbox, globals);
     }
 
@@ -242,7 +248,14 @@ public static partial class OrgModelChecker
     /// </summary>
     public static ViolationExplanation? ExplainViolation(OrgSpec spec, VerifyDecl verify, VerificationReport report)
     {
-        if (report.Passed || report.FailureKind is not ("SafetyInvariant" or "TemporalLiveness")) return null;
+        if (report.Passed) return null;
+        if (report.FailureKind == "EffectViolation" && verify.EffectList.FirstOrDefault(e => e.Name == report.ViolatedProperty) is { } effect)
+        {
+            var rule = effect.Predicate is { } predicate ? AorgSyntax.Print(predicate) : $"at_most_once by {effect.KeyArgument}";
+            return new ViolationExplanation(effect.Name, $"{effect.ToolName}.{effect.OpName}: {rule}", AorgSourceMap.Get(effect),
+                report.CounterexampleTrace?.LastOrDefault()?.Principal, new Dictionary<string, string>());
+        }
+        if (report.FailureKind is not ("SafetyInvariant" or "TemporalLiveness")) return null;
         var prop = verify.Invariants.Concat(verify.Temporals).FirstOrDefault(p => p.Name == report.ViolatedProperty);
         if (prop is null) return null;
 

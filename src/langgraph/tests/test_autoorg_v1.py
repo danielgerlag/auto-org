@@ -85,7 +85,7 @@ def test_toml_bindings_and_tunable_bounds_enforcement():
 
 
 def test_langgraph_interrupt_and_quarantined_memory_end_to_end():
-    bundle = load_bundle()
+    bundle = json.loads((BINDINGS_PATH.parents[1] / "langgraph/desk.orgir.json").read_text())
     payouts = []
 
     def judge_fn(_name, evidence):
@@ -126,13 +126,47 @@ def test_langgraph_interrupt_and_quarantined_memory_end_to_end():
     }, config=cfg)
 
     assert "__interrupt__" in paused
+    digest = paused["pending_approval"]["bound_hash"]
+    assert paused["effect_ledgers"]["RefundGateActor:T-LG-250"] == [f"gate:Manager:{digest}"]
     assert len(payouts) == 0
     assert mem_proxy.read_canonical("SupportAgent", ["SupportContext"], "FaqLessons") == []
 
     resumed = graph.invoke(Command(resume={"approved": True, "principal": "manager@example.com"}), config=cfg)
+    assert resumed["effect_ledgers"]["RefundGateActor:T-LG-250"] == ["once:PaymentApi.issue_refund"]
     assert len(payouts) == 1
     assert payouts[0][2] == {"ticket_id": "T-LG-250", "amount_usd": 250}
     assert resumed["external_outputs"][0]["msg_type"] == "TicketResolved"
+
+
+def test_embedded_effect_commit_precedes_adapter_and_cannot_move_threads():
+    from autoorg_core.kernel import OrgContractViolationError
+
+    bundle = json.loads((BINDINGS_PATH.parents[1] / "langgraph/desk.orgir.json").read_text())
+    attempts = []
+
+    def deliver(_tool, _op, _args, idem):
+        attempts.append(idem)
+        if len(attempts) == 1:
+            raise IOError("simulated adapter outage")
+
+    graph, _, _ = materialize_langgraph_org(bundle, judge_fn=None, agent_fn=None, tool_fn=deliver)
+    initial = {
+        "correlation_id": "A", "actor_states": {}, "processed_ids": {}, "external_outputs": [],
+        "queue": [{"envelope_id": "draft", "sender": "SupportAgent", "target": "RefundGateActor",
+                   "msg_type": "DraftResolution", "payload": {"ticket_id": "A", "reply": "ok", "refund_usd": 40}}],
+    }
+    with pytest.raises(OrgContractViolationError, match="thread_id"):
+        graph.invoke(initial, config={"configurable": {"thread_id": "other"}})
+    assert not attempts
+    config = {"configurable": {"thread_id": "A"}}
+    with pytest.raises(IOError, match="adapter outage"):
+        graph.invoke(initial, config=config)
+    committed = graph.get_state(config).values
+    assert committed["actor_states"]["RefundGateActor:A"]["paid"]
+    assert committed["effect_ledgers"]["RefundGateActor:A"] == ["once:PaymentApi.issue_refund"]
+    assert committed["pending_tools"][0]["idempotency_key"] == attempts[0]
+    assert not graph.invoke(None, config=config)["pending_tools"]
+    assert attempts == [attempts[0], attempts[0]]
 
 
 def test_z3_formal_proofs_on_v1_bundle():

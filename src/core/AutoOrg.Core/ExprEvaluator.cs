@@ -62,6 +62,9 @@ public static class ExprEvaluator
                 var args = call.Args.Select(a => Evaluate(a, env, tunableOverrides, tunableKeyPrefix, nextTunableIndex)).ToList();
                 return call.FuncName switch
                 {
+                    "effect_hash" => EffectContracts.Hash(args),
+                    "approved_by" when env is EffectContracts.Environment effect => effect.ApprovedBy(args[0]),
+                    "approved_by" => throw new InvalidOperationException("approved_by is only valid in an effect predicate."),
                     "is_empty" => args.Count > 0 && (args[0] is IEnumerable<string> s ? !s.Any() : args[0] is null or ""),
                     "non_empty" or "not_empty" => args.Count > 0 && (args[0] is IEnumerable<string> s2 ? s2.Any() : args[0] is not (null or "")),
                     "size" or "len" or "count" when args.Count == 1 => args[0] switch

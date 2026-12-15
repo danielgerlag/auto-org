@@ -11,7 +11,7 @@ This page documents the formal verification, closed-loop optimization, cost gove
 
 ## Verification (`verify`)
 
-Declares a bounded model-checking scenario explored exhaustively by `OrgModelChecker` (and compiled to TLA+ by `TlaEmitter` for TLC). See [Formal verification](/verification) for how it is checked.
+Declares a bounded model-checking scenario explored exhaustively by `OrgModelChecker`. Scenarios without effect contracts can also be translated to TLA+ for TLC. See [Formal verification](/verification) for how it is checked.
 
 ```aorg
 verify EnterpriseSafety {
@@ -36,6 +36,8 @@ verify EnterpriseSafety {
 - **`invariant <Name>: always forall <var> in <Actor>: <expr>`**: Safety invariant checked across every reachable state for every instance of `<Actor>`. Inside `<expr>`, `<var>.escalated` checks whether that instance's key has been escalated.
 - **`invariant <Name>: always <expr>`**: Global safety invariant without an actor quantifier, typically over `correlation_cost` or `correlation_tokens`.
 - **`temporal <Name>: eventually forall <var> in <Actor>: <expr>`**: On every fair execution, there must be some state where the expression holds for all instances at once. The initial state counts. `eventually <expr>` checks a global goal without an actor quantifier.
+- **`effect <Name>: always on <Tool>.<op>(<parameters>) from <Actor>: <predicate>`**: Every matching irreversible outbox record must satisfy the predicate. Use the operation's exact parameter names in order, `state.<field>` for the final draft and `approved_by(<Role>, <parameters>)` for a grant covering the complete instruction.
+- **`effect <Name>: at_most_once on <Tool>.<op>(<parameters>) from <Actor> by <parameter>`**: The named argument must equal the writer's instance key. Reject a second commitment for the same operation and key. See [committed effect contracts](/verification#committed-effect-contracts) for restrictions, evidence and restart behavior.
 
 `aorg verify`, `aorg prove` and `aorg build` resolve proof references before checking any states, even in short-circuited expressions. An unknown `forall` target is an error (`AORG030`), not an empty collection. This check does not depend on `--fail-on-vacuity`.
 
@@ -45,8 +47,9 @@ verify EnterpriseSafety {
 | Global `always` or `eventually` | `correlation_cost`, `correlation_tokens`, `agent_steps` |
 | Domain `assume` or `guarantee` | The quantified variable exposes the declared message fields. An undeclared message is `AORG023`. |
 | Extern `ensures` | The function's parameters and `result` |
+| Effect `always on` | Evaluated operation arguments, `state.<field>`, and `approved_by(Role, arg1, ...)` |
 
-All four accept declared role names, enum values and the built-ins `is_empty`, `non_empty`, `not_empty`, `size`, `len`, `count`, `abs` (one argument), `min` and `max` (two). Quote literal strings. Binding checks names and arity, not operand types or reachability.
+All accept declared role names, enum values and the built-ins `is_empty`, `non_empty`, `not_empty`, `size`, `len`, `count`, `abs` (one argument), `min` and `max` (two). Quote literal strings. Binding checks names and arity, not operand types or reachability.
 
 #### Fairness
 

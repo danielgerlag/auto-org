@@ -7,7 +7,8 @@ public sealed partial record VerificationStep(string Principal, string Action, s
 
 /// <summary>
 /// What the explored state space actually exercised. Vacuous invariants never exercised an antecedent or domain;
-/// vacuous temporals were satisfied before any transition.
+/// vacuous temporals were satisfied before any transition. <see cref="EffectTriggers"/> counts matching committed calls per effect property,
+/// excluding calls for which an implication's antecedent was false.
 /// </summary>
 public sealed record VerificationCoverage(
     int HandlersTotal,
@@ -21,6 +22,8 @@ public sealed record VerificationCoverage(
     IReadOnlyDictionary<string, int>? ActorKeyCounts = null)
 {
     public IReadOnlyList<TemporalVacuity> VacuousTemporals { get; init; } = [];
+    public IReadOnlyDictionary<string, int>? EffectTriggers { get; init; }
+    public IReadOnlyList<string> UnprotectedOperations { get; init; } = [];
 }
 
 public sealed record TemporalVacuity(int Index, string Name, string? EmptyDomain)
@@ -37,7 +40,7 @@ public sealed record VerificationReport(
     int TransitionsExplored,
     long ElapsedMs,
     string? ViolatedProperty,
-    string? FailureKind, // "SafetyInvariant" | "TemporalLiveness" | "StateLimitExceeded" | "MailboxLimitExceeded" | "Vacuity" | "InvalidProofReference"
+    string? FailureKind, // "SafetyInvariant" | "EffectViolation" | "TemporalLiveness" | "StateLimitExceeded" | "MailboxLimitExceeded" | "Vacuity" | "InvalidProofReference"
     IReadOnlyList<VerificationStep>? CounterexampleTrace,
     double MaxObservedCostUsd = 0.0,
     int MaxObservedTokens = 0,
@@ -105,7 +108,8 @@ public static partial class OrgModelChecker
 
         bool strictVacuity = failOnVacuity
             || (verify.Bounds.TryGetValue(FailOnVacuityBound, out var fv) && fv.Count > 0 && ExprEvaluator.ToBool(fv[0]));
-        var vacuity = coverage.VacuousInvariants.FirstOrDefault() ?? coverage.VacuousTemporals.FirstOrDefault()?.Description;
+        var vacuity = coverage.VacuousInvariants.FirstOrDefault() ?? coverage.VacuousTemporals.FirstOrDefault()?.Description
+            ?? coverage.EffectTriggers?.FirstOrDefault(e => e.Value == 0).Key;
         if (strictVacuity && rep.Passed && vacuity is not null)
         {
             rep = rep with

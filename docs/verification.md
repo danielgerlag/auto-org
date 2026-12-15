@@ -154,6 +154,34 @@ What it can't reproduce, and reports as a divergence or an inconclusive result:
 
 ---
 
+## Committed effect contracts
+
+An invariant over actor fields cannot tell whether the actor recorded $40 but instructed a payment tool to send $250. An `effect` property checks each evaluated `external_irreversible` record at the point where the turn would commit. In [SimpleSupportDesk](https://github.com/danielgerlag/auto-org/blob/main/examples/SimpleSupportDesk/desk.aorg):
+
+```aorg
+verify SupportGuarantees {
+  world_emit Customer : CustomerTicket -> RefundGateActor
+  effect RefundRequiresApproval:
+    always on PaymentApi.issue_refund(ticket_id, amount_usd) from RefundGateActor:
+      amount_usd > 100 implies approved_by(Manager, ticket_id, amount_usd)
+  effect RefundMatchesRecord:
+    always on PaymentApi.issue_refund(ticket_id, amount_usd) from RefundGateActor:
+      state.paid && amount_usd > 0 && amount_usd == state.refund_usd
+  effect OneRefundPerTicket:
+    at_most_once on PaymentApi.issue_refund(ticket_id, amount_usd) from RefundGateActor by ticket_id
+}
+```
+
+Arguments are snapshots from `call`; `state` is the final candidate state after any reentrant rebase. A blocked or stashed turn commits no intent. The bounded checker reports a candidate violation as `EffectViolation` with a trace. In both runtimes `EFFECT_VIOLATION` rejects the entire turn, including other effects, field changes, envelope deduplication and history updates. The runtime enforces the union of declarations; each BFS scenario checks its own declarations against its own world inputs.
+
+**Approval.** Request `request_approval {Manager} on_hash effect_hash("PaymentApi.issue_refund", ticket_id, pending_usd)` in an earlier turn. Only a current `ApprovalGranted` from the named role, with matching role, actor key, prior request and recomputed operation/argument digest, qualifies. Merely adding a role to state does not. The grant is consumed on commit. `effect_hash` uses SHA-256 of length-prefixed UTF-8 fields: `autoorg.effect.v1`, the qualified operation and all values in order, tagged `s:`, `i:` or `b:` (lowercase Booleans). Hosts must authenticate principals and deliver grants via the trusted approval path; a digest is not a signature. Raw kernel envelopes are trusted host input. World, actor and agent emits cannot synthesize grants for such specs.
+
+**Scope.** Use a single stateful writer keyed by `Id` or `Str`. The operation parameters must be `Id`, `Str`, `Hash`, `Int` (32-bit) or `Bool`, named in declaration order. `approved_by` takes the role and every parameter, including one named like the actor key. `by` names an `Id` or `Str` parameter whose evaluated value must equal the instance key. This restriction makes one serialized actor transaction authoritative; there is no cross-writer or cross-partition index. `AORG030` rejects invalid references, duplicate names in the effect's scope and unsupported bindings.
+
+**History.** The kernel checks same-turn duplicates and persists the per-instance ledger with actor state and outbox. Durable stores must preserve the optional `state.effect_ledger` string array across restarts and migrations. Legacy records without it start empty: reconcile pre-existing commitments before enabling a contract and do not mix old writers. A second envelope cannot create another intent for a spent key. This is **not** exactly-once external delivery. The outbox can retry the same record; adapters still need idempotency.
+
+**Evidence.** `aorg verify --fail-on-vacuity` rejects unmatched operations and top-level implications whose antecedent never held. Counts describe explored commit edges, not unique real-world calls. Certificates record bounded `effect` results, `effectTriggers` and `unprotectedOperations` per scenario. An unprotected operation is a coverage gap, not a proof failure. A rule does not require a call to happen. TLC, Apalache, the decision-only Z3 backend and domain projection reject effect contracts. Use whole-org BFS for approval history.
+
 ## Spec mutation testing: do your invariants have teeth?
 
 A passing proof only means something if the properties would fail for a wrong implementation. `aorg mutate` checks this by making small, plausible bugs in the spec's *implementation*: actor handler bodies and decision-table rows. `verify` blocks, bounds, and properties are never mutated. Each mutant goes through the same pipeline as `aorg verify`: static analysis, decision proofs, domain composition, and model checking.
@@ -180,7 +208,7 @@ A mutant is **killed** when any check fails (for example `by V.ManagerOver100`).
 
 ## Unbounded proofs (`aorg prove`)
 
-Layer 3 is exhaustive but bounded: `bounds { amount: {40, 250} }` checks those amounts plus the derived boundary values, for the declared number of keys and inputs. `aorg prove` removes the bounds.
+Layer 3 is exhaustive but bounded: `bounds { amount: {40, 250} }` checks those amounts plus the derived boundary values, for the declared number of keys and inputs. `aorg prove` removes the bounds for supported obligations.
 
 ```bash
 aorg prove examples/SimpleSupportDesk/desk.aorg
@@ -190,8 +218,12 @@ aorg verify examples/EnterpriseOrderFlow/order-flow.aorg --backend induction   #
 ```text
 [PROVE]  SimpleSupportDesk — unbounded proofs (solver: z3 (/usr/local/bin/z3))
 [INDUCT] RefundGateActor.HighRefundRequiresManager: PROVED Inductive: holds for all keys, all message payloads and all interleavings (3 handler(s)).
-[OK]     1/1 obligation(s) proven unboundedly; 0 property(ies) bounded-only (1 solver queries, 570ms).
+[EFFECT] SupportGuarantees.RefundRequiresApproval: UNSUPPORTED approved_by requires the committed approval ledger; use bounded model checking.
+[EFFECT] SupportGuarantees.RefundMatchesRecord: PROVED Every committed PaymentApi.issue_refund intent satisfies the predicate (2 call site(s)).
+[EFFECT] SupportGuarantees.OneRefundPerTicket: PROVED PaymentApi.issue_refund occurs at most once per actor key; solver-checked monotone witness: RefundGateActor.resolved.
 ```
+
+This example exits nonzero: the approval rule has a bounded proof, not an unbounded one. The symbolic checker retains each call's path and argument values through handler completion. For `at_most_once` it requires a non-reentrant writer, checks the actual key and same-turn exclusion, and proves a Boolean field permanently marks a spent instance across every handler. Unsupported or inconclusive obligations do not count as proof. Effect induction is outside the differential fuzzer's allow-list and cannot rescue a vacuous bounded certificate.
 
 Options: `--depth N` (real-bug search depth, default 3), `--no-strengthen`, `--propose-cmd "<cmd>"`, `--timeout-ms N` (default 30000) and `--json`.
 

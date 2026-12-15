@@ -49,7 +49,9 @@ public sealed record ProofBoundsRecord(
     IReadOnlyDictionary<string, string>? DerivedDomains = null,
     IReadOnlyList<string>? Reductions = null,
     IReadOnlyList<string>? LimitsHit = null,
-    IReadOnlyDictionary<string, int>? ActorKeyCounts = null);
+    IReadOnlyDictionary<string, int>? ActorKeyCounts = null,
+    IReadOnlyDictionary<string, int>? EffectTriggers = null,
+    IReadOnlyList<string>? UnprotectedOperations = null);
 
 /// <summary>
 /// One verification engine run that contributed to a certificate. <c>FuzzValidatedFragment</c> applies to unbounded
@@ -147,7 +149,7 @@ public sealed record ProofCertificate(
             return b;
         }
         if (Coverage.VerifyBlocks <= 0 || Coverage.PropertiesChecked <= 0)
-            b.Add("vacuous proof: no invariant or temporal property was checked");
+            b.Add("vacuous proof: no invariant, temporal or effect property was checked");
         if (Coverage.Truncated) b.Add("state-space exploration was truncated");
         if (Coverage.DecisionsSkipped > 0) b.Add($"{Coverage.DecisionsSkipped} decision table(s) were skipped by a solver");
         var props = Properties ?? [];
@@ -169,7 +171,7 @@ public sealed record ProofCertificate(
                   && !(p.Kind == "invariant" && string.Equals(p.Result, ProofPropertyResults.Vacuous, StringComparison.Ordinal) && unboundedProofs.Contains($"{p.Verify}.{p.Name}")))
             .ToList();
         if (notProved.Count > 0) b.Add($"properties not proved: {string.Join(", ", notProved.Select(p => $"{p.Verify}.{p.Name}={p.Result}"))}");
-        if (props.Count(p => !p.IsUnbounded && p.Kind is "invariant" or "temporal") < Coverage.PropertiesChecked)
+        if (props.Count(p => !p.IsUnbounded && p.Kind is "invariant" or "temporal" or "effect") < Coverage.PropertiesChecked)
             b.Add("property results do not account for every checked property");
         foreach (var e in Engines ?? [])
         {

@@ -545,7 +545,7 @@ def strict_formal_blockers(cert: dict[str, Any]) -> list[str]:
         b.append("malformed certificate coverage")
         return b
     if verify_blocks <= 0 or props_checked <= 0:
-        b.append("vacuous proof: no invariant or temporal property was checked")
+        b.append("vacuous proof: no invariant, temporal or effect property was checked")
     if cov["truncated"] is not False:
         b.append("state-space exploration was truncated")
     if decisions_skipped > 0:
@@ -587,7 +587,7 @@ def strict_formal_blockers(cert: dict[str, Any]) -> list[str]:
         b.append("properties not proved: " + ", ".join(
             f"{p.get('verify')}.{p.get('name')}={p.get('result')}" if isinstance(p, dict) else "?" for p in not_proved))
     if sum(1 for p in props if isinstance(p, dict) and p.get("scope") != SCOPE_UNBOUNDED
-           and p.get("kind") in ("invariant", "temporal")) < props_checked:
+           and p.get("kind") in ("invariant", "temporal", "effect")) < props_checked:
         b.append("property results do not account for every checked property")
     for e in cert["engines"] if isinstance(cert["engines"], list) else []:
         if not isinstance(e, dict):
@@ -655,5 +655,21 @@ def certificate_binding_errors(
                 )
             elif compare_semver(cert_parsed, min_parsed) < 0:
                 errors.append(f"verifier version '{cert_raw}' is older than minimum required '{min_raw}'")
+    properties = cert.get("properties")
+    for block in ir.get("verifications") or []:
+        if not isinstance(block, dict) or not isinstance(block.get("effects", []), (list, type(None))):
+            errors.append("malformed verify block")
+            continue
+        for rule in block.get("effects") or []:
+            if not isinstance(rule, dict) or not block.get("name") or not rule.get("name"):
+                errors.append("malformed effect assertion")
+                continue
+            if not isinstance(properties, list) or not any(
+                isinstance(p, dict) and p.get("verify") == block["name"] and p.get("name") == rule["name"]
+                and p.get("kind") == "effect" and p.get("scope") != SCOPE_UNBOUNDED
+                and p.get("engine") == "bfs" and p.get("result") == "proved"
+                for p in properties
+            ):
+                errors.append(f"missing bounded effect proof for {block['name']}.{rule['name']}")
     errors.extend(strict_formal_blockers(cert))
     return errors

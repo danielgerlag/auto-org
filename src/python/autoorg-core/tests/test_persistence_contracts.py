@@ -34,16 +34,19 @@ def assert_actor_contract(store, actor="Worker", key="key"):
     first, second, third = (batch_for(actor, key, f"input-{i}", f"corr-{i}") for i in range(3))
     first["created_at_utc"] = (datetime.now(timezone.utc) - timedelta(minutes=2)).isoformat()
     original = ActorInstanceState({"count": 1, "nested": {"values": [1]}, "labels": {"x"}, "notes": ["array"]},
-                                 {"seen"}, [OrgEnvelope("stash", "stash-corr", "Caller", actor, "Wait", {"v": [2]})])
+                                 {"seen"}, [OrgEnvelope("stash", "stash-corr", "Caller", actor, "Wait", {"v": [2]})],
+                                 effect_ledger={"once:Pay.send", "gate:Manager:pending"})
     store.commit(actor, key, original, first)
     original.fields["nested"]["values"].append(999)
     original.stashed_envelopes[0].payload["v"].append(999)
+    original.effect_ledger.clear()
     first["effects"][0]["envelope"]["payload"]["key"] = "mutated"
     loaded = store.load_one(actor, key)
     assert loaded.state.fields["nested"]["values"] == [1]
     assert loaded.state.fields["labels"] == {"x"}
     assert loaded.state.fields["notes"] == ["array"]
     assert loaded.state.stashed_envelopes[0].payload["v"] == [2]
+    assert loaded.state.effect_ledger == {"once:Pay.send", "gate:Manager:pending"}
     loaded.pending_batches[0]["effects"][0]["envelope"]["payload"]["key"] = "detached"
     assert store.load_one(actor, key).pending_batches[0]["effects"][0]["envelope"]["payload"]["key"] == key
     store.commit(actor, key, ActorInstanceState({"count": 2}), second)
@@ -129,6 +132,13 @@ def test_shared_actor_codec_fixture_and_strict_unknown_work():
     assert isinstance(entry.state.fields["metadata"]["__set__"], list)
     assert entry.state.fields["record_count"] == 9223372036854775806
     assert serialize_actor_entry(entry) == raw
+    entry.state.effect_ledger.update({"once:Pay.send", "gate:Manager:request"})
+    assert serialize_actor_entry(entry)["state"]["effect_ledger"] == ["gate:Manager:request", "once:Pay.send"]
+    for malformed in ("once:Pay.send", [123], None):
+        invalid = deepcopy(raw)
+        invalid["state"]["effect_ledger"] = malformed
+        with pytest.raises(ValueError, match="effect_ledger"):
+            _deserialize_entry(invalid)
     invalid = deepcopy(raw)
     invalid["pending_batches"][0]["effects"][0]["kind"] = "unknown"
     with pytest.raises(ValueError, match="Unknown actor effect"):

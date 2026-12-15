@@ -7,12 +7,14 @@ and materializes a genuine LangGraph `StateGraph` with native `interrupt()` huma
 from __future__ import annotations
 
 from typing import Any, Callable, TypedDict
+from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.store.memory import InMemoryStore
 from langgraph.types import interrupt
 
-from autoorg_core.kernel import ActorInstanceState, OrgEnvelope, PythonOrgStepKernel, actor_instance_key
+from autoorg_core.effects import decode_effect_ledger
+from autoorg_core.kernel import ActorInstanceState, OrgContractViolationError, OrgEnvelope, PythonOrgStepKernel, actor_instance_key
 from autoorg_core.value_types import coerce_payload
 
 from .agent_runner import pin_agent_correlation_keys as _pin_agent_correlation_keys
@@ -73,6 +75,8 @@ class OrgGraphState(TypedDict, total=False):
     queue: list[dict[str, Any]]
     actor_states: dict[str, dict[str, Any]]
     processed_ids: dict[str, list[str]]
+    effect_ledgers: dict[str, list[str]]
+    pending_tools: list[dict[str, Any]]
     stashed_envelopes: dict[str, list[dict[str, Any]]]
     external_outputs: list[dict[str, Any]]
     pending_approval: dict[str, Any] | None
@@ -102,11 +106,14 @@ def materialize_langgraph_org(
     message_fields = {m["name"]: m["fields"] for m in bundle["ir"]["messages"]}
     backing_store = store or InMemoryStore()
     memory_proxy = CapabilityStoreProxy(backing_store, bundle)
+    writers = {rule["actorName"] for rules in kernel.effects.rules.values() for rule in rules}
 
-    def dispatch_node(state: OrgGraphState) -> dict[str, Any]:
+    def dispatch_node(state: OrgGraphState, config: RunnableConfig) -> dict[str, Any]:
         queue = list(state["queue"])
         actor_states = {k: dict(v) for k, v in state["actor_states"].items()}
         processed_ids = {k: list(v) for k, v in state["processed_ids"].items()}
+        effect_ledgers = dict(state.get("effect_ledgers", {}))
+        pending_tools = []
         stashed_map = {k: list(v) for k, v in state.get("stashed_envelopes", {}).items()}
         ext_out = list(state["external_outputs"])
         pending_approval = None
@@ -141,6 +148,10 @@ def materialize_langgraph_org(
                 key_field = actor["keyBy"]["name"] if actor.get("keyBy") else None
                 ekey = actor_instance_key(actor, raw_env["payload"])
                 state_key = f"{target}:{ekey}"
+                if target in writers and ekey != config["configurable"]["thread_id"]:
+                    raise OrgContractViolationError("EFFECT_VIOLATION: effect writer key must equal the embedded graph thread_id")
+                if state_key in effect_ledgers and state_key not in actor_states:
+                    raise OrgContractViolationError("EFFECT_VIOLATION: missing checkpoint state for effect writer")
 
                 if state_key in actor_states:
                     restored_stash = [
@@ -157,6 +168,7 @@ def materialize_langgraph_org(
                     inst = ActorInstanceState(
                         fields=dict(actor_states[state_key]),
                         processed_envelope_ids=set(processed_ids.get(state_key, [])),
+                        effect_ledger=decode_effect_ledger(effect_ledgers.get(state_key, [])),
                         stashed_envelopes=restored_stash,
                     )
                 else:
@@ -194,6 +206,10 @@ def materialize_langgraph_org(
                 if step["outcome"] == "committed":
                     actor_states[state_key] = step["state"].fields
                     processed_ids[state_key] = list(step["state"].processed_envelope_ids)
+                    if step["state"].effect_ledger:
+                        effect_ledgers[state_key] = sorted(step["state"].effect_ledger)
+                    else:
+                        effect_ledgers.pop(state_key, None)
                     stashed_map[state_key] = [
                         {
                             "envelope_id": u.envelope_id,
@@ -206,7 +222,10 @@ def materialize_langgraph_org(
                     ]
                     for ob in step["outbox"]:
                         if ob["kind"] == "irreversible_tool":
-                            tool_fn(ob["tool"], ob["op"], ob["args"], ob["idempotency_key"])
+                            if target in writers:
+                                pending_tools.append(ob)
+                            else:
+                                tool_fn(ob["tool"], ob["op"], ob["args"], ob["idempotency_key"])
                         elif ob["kind"] == "append_memory":
                             memory_proxy.append_direct(target, actor["memoryGroups"], ob["memory"], ob["entry"])
                         elif ob["kind"] == "curate_memory":
@@ -235,8 +254,10 @@ def materialize_langgraph_org(
                             "msg_type": unstashed.msg_type,
                             "payload": unstashed.payload,
                         })
-                    if pending_approval is not None:
+                    if pending_approval is not None or pending_tools:
                         break
+                elif step["outcome"] == "contract_violation" and step["code"] == "EFFECT_VIOLATION":
+                    raise OrgContractViolationError(f"EFFECT_VIOLATION: {step['detail']}")
                 elif step["outcome"] == "stashed":
                     stashed_map[state_key] = [
                         {
@@ -253,6 +274,8 @@ def materialize_langgraph_org(
             "queue": queue,
             "actor_states": actor_states,
             "processed_ids": processed_ids,
+            "effect_ledgers": effect_ledgers,
+            "pending_tools": pending_tools,
             "stashed_envelopes": stashed_map,
             "external_outputs": ext_out,
             "pending_approval": pending_approval,
@@ -278,7 +301,15 @@ def materialize_langgraph_org(
             })
         return {"queue": queue, "pending_approval": None}
 
+    def deliver_tools(state: OrgGraphState) -> dict[str, Any]:
+        # Persist intents and the ledger in the same graph step before calling adapters.
+        for ob in state["pending_tools"]:
+            tool_fn(ob["tool"], ob["op"], ob["args"], ob["idempotency_key"])
+        return {"pending_tools": []}
+
     def route_after_dispatch(state: OrgGraphState) -> str:
+        if state.get("pending_tools"):
+            return "deliver_tools"
         if state.get("pending_approval") is not None:
             return "human_gate"
         if state.get("queue"):
@@ -289,7 +320,10 @@ def materialize_langgraph_org(
     builder.add_node("dispatch", dispatch_node)
     builder.add_node("human_gate", human_approval_gate_node)
     builder.add_edge(START, "dispatch")
-    builder.add_conditional_edges("dispatch", route_after_dispatch, {"human_gate": "human_gate", "dispatch": "dispatch", "done": END})
+    builder.add_node("deliver_tools", deliver_tools)
+    routes = {"human_gate": "human_gate", "dispatch": "dispatch", "done": END, "deliver_tools": "deliver_tools"}
+    builder.add_conditional_edges("dispatch", route_after_dispatch, routes)
+    builder.add_conditional_edges("deliver_tools", route_after_dispatch, routes)
     builder.add_edge("human_gate", "dispatch")
 
     compiled = builder.compile(checkpointer=checkpointer or MemorySaver(), store=backing_store)

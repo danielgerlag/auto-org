@@ -47,6 +47,7 @@ public sealed class OrleansActorRecord
     [Id(7)] public Dictionary<string, string> ResolvedApprovalGates { get; set; } = new(StringComparer.Ordinal);
     [Id(8)] public long ReminderTickSeq { get; set; }
     [Id(9)] public List<PendingOutboxItemDto> DeadOutbox { get; set; } = [];
+    [Id(10)] public HashSet<string> EffectLedger { get; set; } = new(StringComparer.Ordinal);
 }
 
 [GenerateSerializer]
@@ -258,6 +259,7 @@ public abstract class OrgActorGrainBase(
         Initialized = src.Initialized,
         FieldsJson = new Dictionary<string, string>(src.FieldsJson, StringComparer.Ordinal),
         ProcessedEnvelopeIds = new HashSet<string>(src.ProcessedEnvelopeIds, StringComparer.Ordinal),
+        EffectLedger = new HashSet<string>(src.EffectLedger, StringComparer.Ordinal),
         PendingOutbox = [.. src.PendingOutbox],
         Escalations = [.. src.Escalations],
         StashedEnvelopes = [.. src.StashedEnvelopes],
@@ -384,6 +386,7 @@ public abstract class OrgActorGrainBase(
                             storage.State.Initialized = true;
                             storage.State.FieldsJson = SerializeFields(committed.NewState.Fields);
                             storage.State.ProcessedEnvelopeIds = committed.NewState.ProcessedEnvelopeIds;
+                            storage.State.EffectLedger = committed.NewState.EffectLedger;
                             storage.State.StashedEnvelopes = committed.NewState.StashedEnvelopes.Select(ToEnvelopeDto).ToList();
                             storage.State.PendingOutbox.AddRange(newOutboxItems);
                             if (approvalGateId is not null)
@@ -826,7 +829,8 @@ public abstract class OrgActorGrainBase(
             d.EnvelopeId, d.CorrelationId, d.Sender, d.Target, d.MsgType,
             OrleansWire.DecodeStoredPayload(_activeBundle.Spec, d.MsgType, d.PayloadJson),
             d.InboxRootEnvelopeId)).ToList();
-        return new ActorInstanceState(fields, new HashSet<string>(storage.State.ProcessedEnvelopeIds, StringComparer.Ordinal), stashed);
+        return new ActorInstanceState(fields, new HashSet<string>(storage.State.ProcessedEnvelopeIds, StringComparer.Ordinal), stashed,
+            new HashSet<string>(storage.State.EffectLedger, StringComparer.Ordinal));
     }
 
     private static OrleansEnvelopeDto ToEnvelopeDto(OrgEnvelope env) => new()

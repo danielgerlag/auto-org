@@ -1805,10 +1805,16 @@ public sealed class AorgParser
         var extEmits = new List<ExternalEmitSpec>();
         var invariants = new List<NamedAssertion>();
         var temporals = new List<NamedAssertion>();
+        var effects = new List<EffectAssertion>();
 
         while (Peek().Text != "}")
         {
             var itemStart = Peek();
+            if (Match("effect"))
+            {
+                effects.Add(Mark(ParseEffectAssertion(), itemStart));
+                continue;
+            }
             int invBefore = invariants.Count, tempBefore = temporals.Count, extBefore = extEmits.Count;
             ParseVerifyItem(bounds, extEmits, invariants, temporals);
             if (invariants.Count > invBefore) Mark(invariants[^1], itemStart);
@@ -1816,7 +1822,31 @@ public sealed class AorgParser
             if (extEmits.Count > extBefore) Mark(extEmits[^1], itemStart);
         }
         Expect("}");
-        return Mark(new VerifyDecl(name, bounds, extEmits, invariants, temporals), verifyStart);
+        return Mark(new VerifyDecl(name, bounds, extEmits, invariants, temporals, effects.Count == 0 ? null : effects), verifyStart);
+    }
+
+    private EffectAssertion ParseEffectAssertion()
+    {
+        var name = ExpectIdent();
+        Expect(":");
+        bool once = Match("at_most_once");
+        if (!once) Expect("always");
+        Expect("on");
+        var operation = ExpectQualifiedIdent();
+        int dot = operation.LastIndexOf('.');
+        if (dot <= 0) throw new FormatException($"Line {Peek().Line}: Expected Tool.op in effect '{name}'.");
+        Expect("(");
+        var arguments = new List<string>();
+        if (!Match(")"))
+        {
+            do { arguments.Add(ExpectIdent()); } while (Match(","));
+            Expect(")");
+        }
+        Expect("from");
+        var actor = ExpectIdent();
+        Expect(once ? "by" : ":");
+        return new(name, operation[..dot], operation[(dot + 1)..], actor, arguments,
+            once ? null : ParseExpr(), once ? ExpectIdent() : null);
     }
 
     private void ParseVerifyItem(
@@ -1870,6 +1900,7 @@ public sealed class AorgParser
             {
                 temporals.Add(ParseAssertion("eventually"));
             }
+            else throw new FormatException($"Line {Peek().Line}: Unexpected verify item '{Peek().Text}'.");
         }
     }
 

@@ -67,10 +67,21 @@ public sealed class TlaVerificationTests
     {
         if (!TlcRunner.IsAvailable()) return;
 
-        var root = FindRepoRoot();
-        var deskPath = Path.Combine(root, "examples", "SimpleSupportDesk", "desk.aorg");
-        var deskSrc = File.ReadAllText(deskPath);
-        var deskSpec = AorgParser.ParseFile(deskPath);
+        const string deskSrc = """
+            org Desk {
+              msg Pay(id: Id, amount: Int)
+              actor Gate keyed_by(id: Id) {
+                state { total: Int = 0 }
+                on p: Pay from Customer { require p.amount <= 100 total = p.amount }
+              }
+              verify Safety {
+                bounds { Id: {"T1"} amount: {40, 250} }
+                world_emit Customer : Pay -> Gate
+                invariant Capped: always forall g in Gate: g.total <= 100
+              }
+            }
+            """;
+        var deskSpec = AorgParser.Parse(deskSrc);
 
         // 1. Valid spec passes TLC and produces a valid StrictFormal OrgBundle (TLC certificate, signed)!
         var tlcPass = TlcRunner.VerifyOrgSpec(deskSpec, deskSpec.Verifications[0]);

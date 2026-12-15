@@ -41,7 +41,7 @@ public sealed record ProofAttestation(
             certificate.Coverage.ExploredStates,
             certificate.Coverage.TransitionsExplored,
             certificate.Properties
-                .Where(p => p.Kind is "invariant" or "temporal" && p.Result == ProofPropertyResults.Proved)
+                .Where(p => !p.IsUnbounded && p.Kind is "invariant" or "temporal" or "effect" && p.Result == ProofPropertyResults.Proved)
                 .Select(p => p.Name).Distinct(StringComparer.Ordinal).ToList(),
             $"{certificate.Verifier.Tool}/{certificate.Verifier.Version}+{certificate.Engine}")
         {
@@ -170,9 +170,15 @@ public sealed record OrgBundle(
         foreach (var fn in spec.ExternFunctions.OrderBy(x => x.Name, StringComparer.Ordinal))
             lawCanonical.Append("ENSURES:").Append(fn.Name).Append(':').Append(fn.Ensures is null ? "" : LawCanonical.Expr(fn.Ensures)).Append(newline);
         foreach (var v in spec.Verifications.OrderBy(x => x.Name, StringComparer.Ordinal))
+        {
             lawCanonical.Append("VER:").Append(v.Name).Append(':')
                 .Append(string.Join(";", v.Invariants.Select(i => $"{i.Name}:{LawCanonical.Expr(i.Predicate)}")))
                 .Append('|').Append(string.Join(";", v.Temporals.Select(t => $"{t.Name}:{LawCanonical.Expr(t.Predicate)}"))).Append(newline);
+            foreach (var e in v.EffectList)
+                lawCanonical.Append("EFFECT:").Append(e.Name).Append(':').Append(e.ActorName).Append(':')
+                    .Append(e.ToolName).Append('.').Append(e.OpName).Append('(').Append(string.Join(",", e.Arguments)).Append("):")
+                    .Append(e.Predicate is null ? $"once:{e.KeyArgument}" : $"always:{LawCanonical.Expr(e.Predicate)}").Append(newline);
+        }
         foreach (var l in spec.LearnLoops.OrderBy(x => x.Name, StringComparer.Ordinal))
             lawCanonical.Append("LEARN:").Append(l.Name).Append(':')
                 .Append(string.Join(",", l.Targets)).Append(':')
@@ -428,6 +434,11 @@ public sealed record OrgBundle(
             else if (certVer.CompareTo(minVer) < 0)
                 errors.Add($"verifier version '{cert.Verifier!.Version}' is older than minimum required '{minVerifierVersion}'");
         }
+        foreach (var v in Spec.Verifications)
+            foreach (var effect in v.EffectList)
+                if (!(cert.Properties ?? []).Any(p => p.Verify == v.Name && p.Name == effect.Name && p.Kind == "effect"
+                    && !p.IsUnbounded && p.Engine == "bfs" && p.Result == ProofPropertyResults.Proved))
+                    errors.Add($"missing bounded effect proof for {v.Name}.{effect.Name}");
         errors.AddRange(cert.StrictFormalBlockers());
         return errors;
     }
@@ -595,7 +606,8 @@ public sealed record OrgBundle(
             {
                 Bounds = v.Bounds.ToDictionary(kv => kv.Key, kv => (IReadOnlyList<object>)kv.Value.Select(x => Unwrap(x)!).ToList(), StringComparer.Ordinal),
                 Invariants = v.Invariants.Select(inv => inv with { Predicate = NormExpr(inv.Predicate) }).ToList(),
-                Temporals = v.Temporals.Select(t => t with { Predicate = NormExpr(t.Predicate) }).ToList()
+                Temporals = v.Temporals.Select(t => t with { Predicate = NormExpr(t.Predicate) }).ToList(),
+                Effects = v.Effects?.Select(e => e with { Predicate = e.Predicate is null ? null : NormExpr(e.Predicate) }).ToList()
             }).ToList(),
             ExternFns = s.ExternFns?.Select(f => f with { Ensures = f.Ensures is null ? null : NormExpr(f.Ensures) }).ToList(),
             DomainDecls = s.DomainDecls?.Select(d => d with

@@ -445,7 +445,9 @@ public static partial class OrgModelChecker
             {
                 // The failing transition itself, taken from the replayed state (a symmetric image of where it was found).
                 var target = Fingerprint(ctx, plan, failing.Next, sb);
-                var match = Expand(ctx, cur).FirstOrDefault(s => s.FailureKind == failing.FailureKind && Fingerprint(ctx, plan, s.Next, sb) == target)
+                var match = Expand(ctx, cur).FirstOrDefault(s => s.FailureKind == failing.FailureKind
+                    && (failing.FailureKind != "EffectViolation" || (s.Failure == failing.Failure && s.Action == failing.Action))
+                    && Fingerprint(ctx, plan, s.Next, sb) == target)
                     ?? throw new InvalidOperationException("Counterexample reconstruction diverged from the explored state graph.");
                 CollectStepTunables(match);
                 steps.Add(AttachTraceContext(MakeStep(match), cur, match.Next, match.Guards, ctx.Spec, ctx.Verify));

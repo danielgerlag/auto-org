@@ -1521,6 +1521,8 @@ public static class TlaEmitter
     {
         if (ProofReferenceBinder.Analyze(spec, verify).FirstOrDefault() is { } error)
             throw new TlaEmitException(error.ToString());
+        if (verify.EffectList.Count > 0 || spec.Verifications.Any(v => v.EffectList.Count > 0))
+            throw new TlaEmitException("TLA+ does not model committed effect contracts. Use the BFS backend.");
     }
 
     private static string RenderForAllInstances(

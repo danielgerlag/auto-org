@@ -18,6 +18,7 @@ import uuid
 import warnings
 from typing import Any, Callable
 
+from .effects import decode_effect_ledger
 from .kernel import ActorInstanceState, OrgEnvelope
 from .value_types import to_json_value
 
@@ -59,6 +60,7 @@ def _serialize_state(state: ActorInstanceState) -> dict[str, Any]:
         "fields": _json_fields(state.fields),
         "set_fields": sorted(k for k, v in state.fields.items() if isinstance(v, set)),
         "processed_ids": sorted(state.processed_envelope_ids),
+        **({"effect_ledger": sorted(state.effect_ledger)} if state.effect_ledger else {}),
         "stashed_envelopes": [_envelope_wire(e) for e in state.stashed_envelopes],
     }
 
@@ -80,6 +82,7 @@ def _deserialize_state(raw: dict[str, Any]) -> ActorInstanceState:
     return ActorInstanceState(
         fields=fields,
         processed_envelope_ids=set(raw["processed_ids"]),
+        effect_ledger=decode_effect_ledger(raw.get("effect_ledger", [])),
         stashed_envelopes=[_decode_envelope(e) for e in raw["stashed_envelopes"]],
     )
 

@@ -205,6 +205,17 @@ internal sealed class SmtScript
         return true;
     }
 
+    // Hashes are deterministic for each typed tuple, but need not be injective.
+    public SVal EffectHash(IReadOnlyList<SVal> args)
+    {
+        if (args.FirstOrDefault()?.Sort != SSort.Str || args.Any(a => a.Sort is not (SSort.Str or SSort.Int or SSort.Bool)))
+            throw new EncodingUnsupportedException("effect_hash requires an operation name and scalar arguments");
+        var name = "effect_hash!" + string.Join("_", args.Select(a => a.Sort));
+        if (_globals.Add(name))
+            _pending.AppendLine($"(declare-fun {name} ({string.Join(" ", args.Select(a => Smt.SortName(a.Sort)))}) {Smt.StrSort})");
+        return SVal.Str($"({name} {string.Join(" ", args.Select(a => a.Term))})");
+    }
+
     public void Assert(string term)
     {
         if (term == "true") return;
@@ -246,6 +257,7 @@ internal sealed class SmtScript
 /// <summary>One `emit` reached during symbolic execution, guarded by its path condition.</summary>
 /// <param name="IllTyped">Why the emitted payload does not match the declared message fields (null when it does).</param>
 internal sealed record EmitSite(string MsgType, IReadOnlyDictionary<string, SVal> Payload, string PathCondition, IReadOnlyList<string> Targets, int Ordinal, string? IllTyped = null);
+internal sealed record EffectSite(string Tool, ToolOpDecl Op, IReadOnlyList<SVal> Arguments, string PathCondition);
 
 internal sealed class SymState
 {
@@ -273,6 +285,7 @@ internal sealed class HandlerRun
 {
     public required SymState Final { get; init; }
     public required List<EmitSite> Emits { get; init; }
+    public required List<EffectSite> Effects { get; init; }
     public required List<(string Label, SVal Value)> Observables { get; init; }
     /// <summary>True for executions the encoding does not model faithfully; no property is claimed for them.</summary>
     public required string Untrusted { get; init; }
@@ -701,6 +714,10 @@ internal sealed class SymbolicEncoder
         var args = call.Args.Select(a => Encode(a, lookup, tunables)).ToList();
         switch (call.FuncName)
         {
+            case "effect_hash":
+                return _s.EffectHash(args);
+            case "approved_by":
+                throw new EncodingUnsupportedException("approved_by requires the committed approval ledger; use bounded model checking.");
             case "is_empty":
                 if (args.Count == 0) return SVal.Bool("false");
                 return SVal.Bool(args[0].Sort switch
@@ -761,6 +778,22 @@ internal sealed class SymbolicEncoder
     /// <summary>A message predicate (`forall m in Msg: P`).</summary>
     public string EncodeMessagePredicate(Expr predicate, string quantVar, SVal payload)
         => EncodePredicate(() => ToBool(Encode(predicate, n => n == quantVar ? payload : null)));
+
+    public string EncodeEffectPredicate(Expr predicate, IReadOnlyDictionary<string, SVal> arguments, SymState final)
+    {
+        var state = SVal.Record(final.Fields);
+        SVal? LookupValue(string name) => name == "state" ? state : arguments.GetValueOrDefault(name);
+        string Holds(Expr expr) => Encode(expr, LookupValue) is { Sort: SSort.Bool } b
+            ? b.Term : throw new EncodingUnsupportedException("An effect predicate must evaluate to a Boolean.");
+
+        // The kernel tests the consequent for literal true, not general truthiness.
+        return EncodePredicate(() =>
+        {
+            if (predicate is not BinaryExpr { Op: "implies" } implication) return Holds(predicate);
+            var triggered = ToBool(Encode(implication.Left, LookupValue));
+            return Smt.Implies(triggered, Under(triggered, () => Holds(implication.Right)));
+        });
+    }
 
     /// <summary>A predicate whose evaluation throws (e.g. int overflow) does not hold.</summary>
     private string EncodePredicate(Func<string> encode)
@@ -1043,6 +1076,7 @@ internal sealed class SymbolicEncoder
         {
             Final = st,
             Emits = ctx.Emits,
+            Effects = ctx.Effects,
             Observables = ctx.Observables,
             Untrusted = _s.Define($"{prefix}.untrusted", "Bool", Smt.Or(untrusted.Select(u => u.Cond)))
         };
@@ -1059,6 +1093,7 @@ internal sealed class SymbolicEncoder
         public Func<int, Dictionary<string, SVal>>? YieldState { get; } = yieldState;
         public int Yields { get; set; }
         public List<EmitSite> Emits { get; } = [];
+        public List<EffectSite> Effects { get; } = [];
         public List<(string, SVal)> Observables { get; } = [];
         public int Counter { get; set; }
     }
@@ -1179,12 +1214,14 @@ internal sealed class SymbolicEncoder
                 if (!_tools.TryGetValue(lc.ToolName, out var tool)) throw new EncodingUnsupportedException($"unknown tool '{lc.ToolName}'");
                 var op = tool.OpDecls.FirstOrDefault(o => o.Name == lc.OpName)
                          ?? throw new EncodingUnsupportedException($"unknown op '{lc.ToolName}.{lc.OpName}'");
-                foreach (var a in lc.Args) Encode(a, env);
                 if (tool.Effect == EffectKind.ExternalIrreversible)
                 {
+                    var args = lc.Args.Select(a => Encode(a, env)).ToList();
                     if (lc.VarName is not null) Assume(ctx, pc, "false"); // AORG012 contract violation => rollback
+                    else ctx.Effects.Add(new EffectSite(lc.ToolName, op, args, pc));
                     return st;
                 }
+                foreach (var a in lc.Args) Encode(a, env);
                 var next = MaybeYield(st, ctx);
                 if (lc.VarName is not null)
                 {

@@ -18,6 +18,7 @@ from autoorg_core.bundle import (
 from autoorg_core.proof import (
     canonical_json,
     canonical_sha256,
+    certificate_binding_errors,
     generate_key_pair,
     load_public_key_pem,
     open_envelope,
@@ -128,6 +129,24 @@ def test_signed_certificate_records_bounds_and_engine() -> None:
     assert any(e["name"] == "bfs" and e["exhaustive"] for e in cert["engines"])
     assert cert["verifier"]["tool"] == "aorg-verify"
     assert strict_formal_blockers(cert) == []
+
+
+def test_strict_effect_coverage_requires_each_named_bounded_bfs_result():
+    bundle = json.loads((Path(__file__).resolve().parents[4] / "examples/SimpleSupportDesk/langgraph/desk.orgir.json").read_text())
+    cert = bundle["attestation"]["certificate"]
+    def errors():
+        return certificate_binding_errors(cert, org_name=bundle["orgName"], ir=bundle["ir"],
+                                          contract_sha256=bundle["contractSha256"], law_sha256=bundle["lawSha256"])
+
+    assert errors() == []
+    effect = next(p for p in cert["properties"] if p["kind"] == "effect")
+    expected = f"missing bounded effect proof for {effect['verify']}.{effect['name']}"
+    for field, value in (("kind", "invariant"), ("engine", "induction"), ("scope", "unbounded"),
+                         ("verify", "Other"), ("name", "Other"), ("result", "vacuous")):
+        original = effect.get(field)
+        effect[field] = value
+        assert expected in errors()
+        effect[field] = original
 
 
 @pytest.mark.parametrize(

@@ -419,7 +419,10 @@ public static class AorgCliRunner
             foreach (var r in rep.Reductions ?? [])
                 stdout.WriteLine($"{t.Cyan("[REDUCE]")} {r}");
             foreach (var w in rep.Warnings ?? [])
-                stdout.WriteLine($"  [{t.Warn("WARN")}] {w}");
+                if (w.StartsWith("Coverage: effect ", StringComparison.Ordinal))
+                    stdout.WriteLine($"{t.Cyan("[EFFECT]")} bounded {w["Coverage: effect ".Length..]}");
+                else
+                    stdout.WriteLine($"  [{t.Warn("WARN")}] {w}");
             if (showDomains)
             {
                 if (rep.DerivedDomains is { } dd)
@@ -446,6 +449,7 @@ public static class AorgCliRunner
                 catch (TlaEmitException ex)
                 {
                     stdout.WriteLine($"{t.Cyan("[TLA+]")}   {t.Warn("not emitted")}: {ex.Message}");
+                    if (spec.Verifications.Any(s => s.EffectList.Count > 0)) return 1;
                 }
             }
             if (emitTestDir is not null && rep.FailureKind is "SafetyInvariant" or "TemporalLiveness" && rep.CounterexampleTrace is { Count: > 0 })

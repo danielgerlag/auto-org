@@ -19,12 +19,14 @@ public class OrleansSpikeTests
         private int _failedIrreversibleAttempts;
         public ConcurrentBag<(string Tool, string Op, string IdemKey)> DispatchedIrreversible { get; } = [];
         public ConcurrentBag<(string Role, string Outcome)> SlaTimeouts { get; } = [];
+        public ConcurrentDictionary<string, string> ApprovalHashes { get; } = new();
 
         public Task<object?> ExecutePreCommitAsync(string correlationId, string actorName, PreCommitEffect effect, CancellationToken ct = default)
             => Task.FromResult<object?>(new Dictionary<string, object?> { ["status"] = "Ok", ["prompt_injection"] = 0.01 });
 
         public Task DispatchOutboxItemAsync(string correlationId, string actorName, string entityKey, PendingOutboxItemDto item, CancellationToken ct = default)
         {
+            if (item.Kind == "request_approval") ApprovalHashes[entityKey] = item.OpOrMsgType;
             if (item.Kind == "irreversible_tool")
             {
                 if (FailIrreversibleCalls)
@@ -140,14 +142,16 @@ public class OrleansSpikeTests
 
             var status2 = await grain2.ReceiveEnvelopeAsync(envPay250);
             Assert.Equal("Committed", status2);
+            await EventuallyAsync(() => Task.FromResult(effectHost.ApprovalHashes.ContainsKey("T-SLA")), "the SLA approval request");
+            var expiredHash = effectHost.ApprovalHashes["T-SLA"];
 
             // Fire the registered Orleans Reminder (simulating 4h SLA expiry with unresponsive human Manager!)
-            await grain2.TriggerReminderForTestAsync("sla:Manager:T-SLA:T-SLA");
+            await grain2.TriggerReminderForTestAsync($"sla:Manager:T-SLA:{expiredHash}");
             var slaEvent = Assert.Single(effectHost.SlaTimeouts);
             Assert.Equal(("Manager", "sla_default_reject"), slaEvent);
 
             // Duplicate reminder tick after timeout must be idempotent (no second escalation)
-            await grain2.TriggerReminderForTestAsync("sla:Manager:T-SLA:T-SLA");
+            await grain2.TriggerReminderForTestAsync($"sla:Manager:T-SLA:{expiredHash}");
             Assert.Single(effectHost.SlaTimeouts);
 
             // Late human ApprovalGranted after SLA timeout MUST be rejected (mutual exclusion!)
@@ -162,7 +166,7 @@ public class OrleansSpikeTests
                 {
                     ["ticket_id"] = JsonSerializer.Serialize("T-SLA"),
                     ["role"] = JsonSerializer.Serialize("Manager"),
-                    ["payload_hash"] = JsonSerializer.Serialize("T-SLA")
+                    ["payload_hash"] = JsonSerializer.Serialize(expiredHash)
                 }
             };
             Assert.Equal("ApprovalGateExpired", await grain2.ReceiveEnvelopeAsync(lateApproval));
@@ -185,6 +189,8 @@ public class OrleansSpikeTests
                 }
             };
             Assert.Equal("Committed", await grain3.ReceiveEnvelopeAsync(envPayAppr));
+            await EventuallyAsync(() => Task.FromResult(effectHost.ApprovalHashes.ContainsKey("T-APPR")), "the on-time approval request");
+            var onTimeHash = effectHost.ApprovalHashes["T-APPR"];
             var onTimeApproval = new OrleansEnvelopeDto
             {
                 EnvelopeId = "env-ontime-appr",
@@ -196,11 +202,11 @@ public class OrleansSpikeTests
                 {
                     ["ticket_id"] = JsonSerializer.Serialize("T-APPR"),
                     ["role"] = JsonSerializer.Serialize("Manager"),
-                    ["payload_hash"] = JsonSerializer.Serialize("T-APPR")
+                    ["payload_hash"] = JsonSerializer.Serialize(onTimeHash)
                 }
             };
             Assert.Equal("Committed", await grain3.ReceiveEnvelopeAsync(onTimeApproval));
-            await grain3.TriggerReminderForTestAsync("sla:Manager:T-APPR:T-APPR");
+            await grain3.TriggerReminderForTestAsync($"sla:Manager:T-APPR:{onTimeHash}");
             Assert.Single(effectHost.SlaTimeouts); // still only T-SLA, NOT T-APPR!
 
             var slaState = await grain2.InspectStateAsync();
