@@ -1,0 +1,28 @@
+org Countdown version "1.0.0" {
+  msg Start(id: Id, count: Int)
+  msg Tick(id: Id)
+
+  actor Job keyed_by(id: Id) {
+    state { remaining: Int = 0 }
+    on s: Start from Client {
+      if remaining == 0 && s.count > 0 {
+        remaining = s.count
+        emit Tick(id) -> Job
+      }
+    }
+    on t: Tick from Job {
+      if remaining > 0 {
+        remaining = remaining - 1
+        if remaining > 0 { emit Tick(id) -> Job }
+      }
+    }
+  }
+
+  verify Jobs {
+    bounds { Id: {"A", "B"} count: {0, 3} AutoDomains: {false} MaxWorldInputsPerKey: {1} }
+    world_emit Client : Start -> Job
+    invariant Natural: always forall j in Job: j.remaining >= 0
+    temporal Drains: forall j in Job: whenever j.remaining > 0 eventually j.remaining == 0
+      decreases j.remaining under fair_delivery Tick
+  }
+}

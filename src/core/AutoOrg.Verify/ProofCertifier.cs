@@ -314,6 +314,7 @@ public static class ProofCertifier
             foreach (var (verify, name) in targets)
                 results.Add(new ProofPropertyResult(verify, name, kind, result, "induction", ProofScopes.Unbounded, o.FuzzValidated)
                 {
+                    Ranking = o.Ranking,
                     InductionStatus = o.Status.ToString(),
                     Detail = o.Detail
                 });

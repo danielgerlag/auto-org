@@ -103,6 +103,7 @@ Single-character delimiters and operators: `{`, `}`, `(`, `)`, `[`, `]`, `,`, `:
 | `escalate` | Escalates to a human `role` | Actor handler, `role` timeout, `budget` `on_exceeded` |
 | `eventually` | Liveness modality | `verify { temporal ... : eventually ... }` |
 | `whenever`, `within`, `steps` | Recurring per-key response and optional step deadline | `temporal ... : forall ... : whenever P eventually Q within 4 steps` |
+| `decreases`, `under`, `fair_delivery` | Integer rank and per-key delivery assumption for a response without a deadline | `decreases j.remaining under fair_delivery Tick` |
 | `must_be_preceded_by`, `matching` | Strict ordering of matching message emissions | `temporal ... : Paid must_be_preceded_by Approved matching id, amount` |
 | `false` | Boolean false literal | Expressions |
 | `forall` | Quantifier over all instances of an actor | `verify` invariants and temporals |
