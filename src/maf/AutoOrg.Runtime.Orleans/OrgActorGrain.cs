@@ -30,6 +30,8 @@ public sealed class PendingOutboxItemDto
     [Id(4)] public Dictionary<string, string> ArgsJson { get; set; } = new(StringComparer.Ordinal);
     [Id(5)] public string CorrelationId { get; set; } = "";
     [Id(6)] public string? InboxRootEnvelopeId { get; set; }
+    [Id(7)] public int Attempts { get; set; }
+    [Id(8)] public string? LastError { get; set; }
 }
 
 [GenerateSerializer]
@@ -44,6 +46,7 @@ public sealed class OrleansActorRecord
     [Id(6)] public string? ActiveBundleJson { get; set; }
     [Id(7)] public Dictionary<string, string> ResolvedApprovalGates { get; set; } = new(StringComparer.Ordinal);
     [Id(8)] public long ReminderTickSeq { get; set; }
+    [Id(9)] public List<PendingOutboxItemDto> DeadOutbox { get; set; } = [];
 }
 
 public interface IOrgActorGrain : IGrainWithStringKey
@@ -344,7 +347,22 @@ public abstract class OrgActorGrainBase(
                 }
                 else
                 {
-                    await effectHost.DispatchOutboxItemAsync(corr, actorName, entityKey, next);
+                    try
+                    {
+                        await effectHost.DispatchOutboxItemAsync(corr, actorName, entityKey, next);
+                    }
+                    catch (UnknownEmitTargetException ex)
+                    {
+                        next.Attempts++;
+                        next.LastError = ex.Message;
+                        storage.State.PendingOutbox.RemoveAt(0);
+                        storage.State.DeadOutbox.Add(next);
+                        await storage.WriteStateAsync();
+                        OrgTelemetry.DeliveryBatchDeadLettered.Add(1,
+                            new KeyValuePair<string, object?>("org.actor", actorName),
+                            new KeyValuePair<string, object?>("org.permanent", true));
+                        continue;
+                    }
                 }
                 storage.State.PendingOutbox.RemoveAt(0);
                 await storage.WriteStateAsync();

@@ -334,6 +334,34 @@ public sealed class CosmosActorStateStore : IActorStateStore
         await _leases.ForgetAsync(actorName, key, batchId, ct).ConfigureAwait(false);
     }
 
+    public async Task<ActorDeliveryBatch?> RecordBatchFailureAsync(
+        string actorName, string key, string batchId, string error, int maxAttempts, bool permanent = false, CancellationToken ct = default)
+    {
+        ActorDeliveryBatch? updated = null;
+        await MutateAsync(actorName, key, raw => raw is null ? null : ActorStateCodec.RecordBatchFailure(raw, batchId, error, maxAttempts, permanent, out updated), ct).ConfigureAwait(false);
+        if (updated?.Dead == true)
+            await _leases.ForgetAsync(actorName, key, batchId, ct).ConfigureAwait(false);
+        return updated;
+    }
+
+    public async Task<bool> RequeueDeadBatchAsync(string actorName, string key, string batchId, CancellationToken ct = default)
+    {
+        bool requeued = false;
+        await MutateAsync(actorName, key, raw => raw is null ? null : ActorStateCodec.RequeueDeadBatch(raw, batchId, out requeued), ct).ConfigureAwait(false);
+        if (requeued)
+            await _leases.ForgetAsync(actorName, key, batchId, ct).ConfigureAwait(false);
+        return requeued;
+    }
+
+    public async Task<bool> DiscardDeadBatchAsync(string actorName, string key, string batchId, CancellationToken ct = default)
+    {
+        bool discarded = false;
+        await MutateAsync(actorName, key, raw => raw is null ? null : ActorStateCodec.DiscardDeadBatch(raw, batchId, out discarded), ct).ConfigureAwait(false);
+        if (discarded)
+            await _leases.ForgetAsync(actorName, key, batchId, ct).ConfigureAwait(false);
+        return discarded;
+    }
+
     public async Task<IReadOnlyList<ActorPersistedEntry>> LoadStalePendingOutboxesAsync(
         IReadOnlyDictionary<string, ActorDecl> actors, TimeSpan minAge, CancellationToken ct = default)
         => await _leases.FilterUnleasedStaleAsync(await LoadAllAsync(actors, ct).ConfigureAwait(false), minAge, ct).ConfigureAwait(false);

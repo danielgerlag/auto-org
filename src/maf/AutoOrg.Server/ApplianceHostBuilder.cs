@@ -575,6 +575,7 @@ public static class ApplianceHostBuilder
         app.MapPost("/ingress/{target}/{msgType}", HandleIngressAsync);
         if (inbox is not null)
             InboxHttp.MapEndpoints(app, inbox, security);
+        OutboxHttp.MapEndpoints(app, engine, security);
 
         if (rendezvousEnabled)
         {
@@ -1484,8 +1485,15 @@ internal sealed class DeclarativeOrleansEffectHost(
                         await outputLog(ev, ct).ConfigureAwait(false);
                     if (!string.IsNullOrWhiteSpace(egressUrl) && egressHttp is not null)
                         await WebhookEgressDispatcher.PostAsync(egressHttp, egressUrl, egressSecret, ev, maxRetries: 3, ct).ConfigureAwait(false);
+                    return;
                 }
-                return;
+                OrgTelemetry.DeliveryDroppedUnknownTarget.Add(1,
+                    new KeyValuePair<string, object?>("org.name", bundle.Spec.Name),
+                    new KeyValuePair<string, object?>("org.sender", actorName),
+                    new KeyValuePair<string, object?>("org.target", item.TargetOrTool),
+                    new KeyValuePair<string, object?>("org.msg_type", item.OpOrMsgType));
+                agentEngine?.RecordEmitTargetRemoved(correlationId, actorName, item.TargetOrTool, item.OpOrMsgType, recordMetric: false);
+                throw new UnknownEmitTargetException(item.TargetOrTool, actorName, item.OpOrMsgType, correlationId);
 
             case "request_approval":
                 if (approvals is null)

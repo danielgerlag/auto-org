@@ -8,11 +8,21 @@ using AutoOrg.Core;
 
 namespace AutoOrg.Runtime;
 
+public sealed class UnknownEmitTargetException(string target, string sender, string msgType, string? correlationId = null)
+    : InvalidOperationException($"Emit target '{target}' does not exist (from '{sender}', msg '{msgType}').")
+{
+    public string Target { get; } = target;
+    public string Sender { get; } = sender;
+    public string MsgType { get; } = msgType;
+    public string? CorrelationId { get; } = correlationId;
+}
+
 public sealed record ActorDeliveryEffect(string EffectId, OutboxEffect Effect, OrgEnvelope? Envelope = null);
 public sealed record ActorDeliveryBatch(
     string BatchId, string InputEnvelopeId, string CorrelationId, DateTimeOffset CreatedAtUtc,
     string LawSha256, IReadOnlyList<string> MemoryGroups, IReadOnlyDictionary<string, object?> ApprovalFields,
-    IReadOnlyList<ActorDeliveryEffect> Effects, IReadOnlyList<OrgEnvelope> ReplayEnvelopes);
+    IReadOnlyList<ActorDeliveryEffect> Effects, IReadOnlyList<OrgEnvelope> ReplayEnvelopes,
+    int Attempts = 0, string? LastError = null, bool Dead = false);
 public sealed record ActorPersistedEntry(
     string ActorName, string Key, ActorInstanceState State, IReadOnlyList<ActorDeliveryBatch> PendingBatches);
 
@@ -36,7 +46,7 @@ public interface IActorStateStore
         var cutoff = DateTimeOffset.UtcNow - minAge;
         return (await LoadAllAsync(actors, ct)).Select(e => e with
         {
-            PendingBatches = e.PendingBatches.Where(b => b.CreatedAtUtc <= cutoff).ToArray()
+            PendingBatches = e.PendingBatches.Where(b => !b.Dead && b.CreatedAtUtc <= cutoff).ToArray()
         }).Where(e => e.PendingBatches.Count > 0).ToArray();
     }
     Task CommitAsync(string actorName, string key, ActorInstanceState state, ActorDeliveryBatch? batch = null, CancellationToken ct = default);
@@ -44,6 +54,20 @@ public interface IActorStateStore
     /// Removes a delivered batch and any delivery lease on it.
     /// </summary>
     Task AcknowledgeAsync(string actorName, string key, string batchId, CancellationToken ct = default);
+    /// <summary>
+    /// Increments the batch's attempt counter, records <paramref name="error"/>, and parks it as <c>dead</c> when
+    /// <paramref name="permanent"/> is true or attempts reach <paramref name="maxAttempts"/>. Returns the updated
+    /// batch, or <c>null</c> if the batch was already acknowledged.
+    /// </summary>
+    Task<ActorDeliveryBatch?> RecordBatchFailureAsync(
+        string actorName, string key, string batchId, string error, int maxAttempts, bool permanent = false, CancellationToken ct = default)
+        => Task.FromResult<ActorDeliveryBatch?>(null);
+    /// <summary>Resets a dead batch to pending (attempts = 0, last_error = null) so the reaper delivers it again.</summary>
+    Task<bool> RequeueDeadBatchAsync(string actorName, string key, string batchId, CancellationToken ct = default)
+        => Task.FromResult(false);
+    /// <summary>Explicitly discards a dead batch (admin action).</summary>
+    Task<bool> DiscardDeadBatchAsync(string actorName, string key, string batchId, CancellationToken ct = default)
+        => Task.FromResult(false);
     /// <summary>
     /// Leases a pending batch to one deliverer until <paramref name="lease"/> elapses. Succeeds when the batch is
     /// unclaimed, its lease expired, or <paramref name="owner"/> already holds it (renewal). Stores shared across
@@ -151,7 +175,7 @@ public sealed class ConditionalBatchLeases(IBatchLeaseRecords records, TimeProvi
         foreach (var entry in entries)
         {
             var open = new List<ActorDeliveryBatch>();
-            foreach (var batch in entry.PendingBatches.Where(b => b.CreatedAtUtc <= cutoff))
+            foreach (var batch in entry.PendingBatches.Where(b => !b.Dead && b.CreatedAtUtc <= cutoff))
                 if (!await IsHeldAsync(entry.ActorName, entry.Key, batch.BatchId, ct).ConfigureAwait(false))
                     open.Add(batch);
             if (open.Count > 0)
@@ -184,6 +208,43 @@ public sealed class InMemoryActorStateStore : IActorStateStore
             if (_store.TryUpdate((actorName, key), ActorStateCodec.RemoveBatch(raw, batchId), raw)) break;
         _leases.Release(actorName, key, batchId);
         return Task.CompletedTask;
+    }
+    public Task<ActorDeliveryBatch?> RecordBatchFailureAsync(
+        string actorName, string key, string batchId, string error, int maxAttempts, bool permanent = false, CancellationToken ct = default)
+    {
+        ActorDeliveryBatch? updated = null;
+        while (_store.TryGetValue((actorName, key), out var raw))
+        {
+            var next = ActorStateCodec.RecordBatchFailure(raw, batchId, error, maxAttempts, permanent, out updated);
+            if (updated is null) break;
+            if (_store.TryUpdate((actorName, key), next, raw)) break;
+        }
+        if (updated?.Dead == true) _leases.Release(actorName, key, batchId);
+        return Task.FromResult(updated);
+    }
+    public Task<bool> RequeueDeadBatchAsync(string actorName, string key, string batchId, CancellationToken ct = default)
+    {
+        bool requeued = false;
+        while (_store.TryGetValue((actorName, key), out var raw))
+        {
+            var next = ActorStateCodec.RequeueDeadBatch(raw, batchId, out requeued);
+            if (!requeued) break;
+            if (_store.TryUpdate((actorName, key), next, raw)) break;
+        }
+        if (requeued) _leases.Release(actorName, key, batchId);
+        return Task.FromResult(requeued);
+    }
+    public Task<bool> DiscardDeadBatchAsync(string actorName, string key, string batchId, CancellationToken ct = default)
+    {
+        bool discarded = false;
+        while (_store.TryGetValue((actorName, key), out var raw))
+        {
+            var next = ActorStateCodec.DiscardDeadBatch(raw, batchId, out discarded);
+            if (!discarded) break;
+            if (_store.TryUpdate((actorName, key), next, raw)) break;
+        }
+        if (discarded) _leases.Release(actorName, key, batchId);
+        return Task.FromResult(discarded);
     }
     public Task<bool> TryClaimBatchAsync(string actorName, string key, string batchId, string owner, TimeSpan lease, CancellationToken ct = default)
         => Task.FromResult(_leases.TryClaim(actorName, key, batchId, owner, lease, DateTimeOffset.UtcNow));
@@ -242,6 +303,52 @@ public sealed class JsonDirActorStateStore : IActorStateStore
             if (File.Exists(path)) AtomicFileIO.WriteAllTextAtomic(path, ActorStateCodec.RemoveBatch(File.ReadAllText(path), batchId));
         LeaseTable.Release(actorName, key, batchId);
         return Task.CompletedTask;
+    }
+    public Task<ActorDeliveryBatch?> RecordBatchFailureAsync(
+        string actorName, string key, string batchId, string error, int maxAttempts, bool permanent = false, CancellationToken ct = default)
+    {
+        ActorDeliveryBatch? updated = null;
+        var path = FilePath(actorName, key);
+        lock (Gates.GetOrAdd(path, _ => new()))
+        {
+            if (File.Exists(path))
+            {
+                var next = ActorStateCodec.RecordBatchFailure(File.ReadAllText(path), batchId, error, maxAttempts, permanent, out updated);
+                if (updated is not null) AtomicFileIO.WriteAllTextAtomic(path, next);
+            }
+        }
+        if (updated?.Dead == true) LeaseTable.Release(actorName, key, batchId);
+        return Task.FromResult(updated);
+    }
+    public Task<bool> RequeueDeadBatchAsync(string actorName, string key, string batchId, CancellationToken ct = default)
+    {
+        bool requeued = false;
+        var path = FilePath(actorName, key);
+        lock (Gates.GetOrAdd(path, _ => new()))
+        {
+            if (File.Exists(path))
+            {
+                var next = ActorStateCodec.RequeueDeadBatch(File.ReadAllText(path), batchId, out requeued);
+                if (requeued) AtomicFileIO.WriteAllTextAtomic(path, next);
+            }
+        }
+        if (requeued) LeaseTable.Release(actorName, key, batchId);
+        return Task.FromResult(requeued);
+    }
+    public Task<bool> DiscardDeadBatchAsync(string actorName, string key, string batchId, CancellationToken ct = default)
+    {
+        bool discarded = false;
+        var path = FilePath(actorName, key);
+        lock (Gates.GetOrAdd(path, _ => new()))
+        {
+            if (File.Exists(path))
+            {
+                var next = ActorStateCodec.DiscardDeadBatch(File.ReadAllText(path), batchId, out discarded);
+                if (discarded) AtomicFileIO.WriteAllTextAtomic(path, next);
+            }
+        }
+        if (discarded) LeaseTable.Release(actorName, key, batchId);
+        return Task.FromResult(discarded);
     }
     public Task<bool> TryClaimBatchAsync(string actorName, string key, string batchId, string owner, TimeSpan lease, CancellationToken ct = default)
         => Task.FromResult(LeaseTable.TryClaim(actorName, key, batchId, owner, lease, DateTimeOffset.UtcNow));
@@ -304,6 +411,52 @@ public static class ActorStateCodec
         var entry = DeserializeEntry(current);
         return SerializeEntry(entry with { PendingBatches = entry.PendingBatches.Where(b => b.BatchId != batchId).ToArray() });
     }
+    public static string RecordBatchFailure(
+        string current, string batchId, string error, int maxAttempts, bool permanent, out ActorDeliveryBatch? updated)
+    {
+        var entry = DeserializeEntry(current);
+        updated = null;
+        var limit = Math.Max(1, maxAttempts);
+        var trimmed = error.Length > 1024 ? error[..1024] : error;
+        var next = new ActorDeliveryBatch[entry.PendingBatches.Count];
+        for (int i = 0; i < entry.PendingBatches.Count; i++)
+        {
+            var b = entry.PendingBatches[i];
+            if (b.BatchId == batchId)
+            {
+                var attempts = b.Attempts + 1;
+                var dead = permanent || b.Dead || attempts >= limit;
+                b = b with { Attempts = attempts, LastError = trimmed, Dead = dead };
+                updated = b;
+            }
+            next[i] = b;
+        }
+        return updated is null ? current : SerializeEntry(entry with { PendingBatches = next });
+    }
+    public static string RequeueDeadBatch(string current, string batchId, out bool requeued)
+    {
+        var entry = DeserializeEntry(current);
+        requeued = false;
+        var next = new ActorDeliveryBatch[entry.PendingBatches.Count];
+        for (int i = 0; i < entry.PendingBatches.Count; i++)
+        {
+            var b = entry.PendingBatches[i];
+            if (b.BatchId == batchId && b.Dead)
+            {
+                b = b with { Attempts = 0, LastError = null, Dead = false };
+                requeued = true;
+            }
+            next[i] = b;
+        }
+        return requeued ? SerializeEntry(entry with { PendingBatches = next }) : current;
+    }
+    public static string DiscardDeadBatch(string current, string batchId, out bool discarded)
+    {
+        var entry = DeserializeEntry(current);
+        discarded = entry.PendingBatches.Any(b => b.BatchId == batchId && b.Dead);
+        if (!discarded) return current;
+        return SerializeEntry(entry with { PendingBatches = entry.PendingBatches.Where(b => b.BatchId != batchId).ToArray() });
+    }
     public static string SerializeEntry(ActorPersistedEntry entry)
         => JsonSerializer.Serialize(new
         {
@@ -315,14 +468,27 @@ public static class ActorStateCodec
                 processed_ids = entry.State.ProcessedEnvelopeIds.Order(StringComparer.Ordinal).ToArray(),
                 stashed_envelopes = entry.State.StashedEnvelopes.Select(EnvelopeWire).ToArray()
             },
-            pending_batches = entry.PendingBatches.Select(b => new
-            {
-                batch_id = b.BatchId, input_envelope_id = b.InputEnvelopeId, correlation_id = b.CorrelationId,
-                created_at_utc = b.CreatedAtUtc.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture),
-                law_sha256 = b.LawSha256, memory_groups = b.MemoryGroups, approval_fields = b.ApprovalFields,
-                effects = b.Effects.Select(EffectWire).ToArray(), replay_envelopes = b.ReplayEnvelopes.Select(EnvelopeWire).ToArray()
-            }).ToArray()
+            pending_batches = entry.PendingBatches.Select(BatchWire).ToArray()
         });
+    private static Dictionary<string, object?> BatchWire(ActorDeliveryBatch b)
+    {
+        var wire = new Dictionary<string, object?>(StringComparer.Ordinal)
+        {
+            ["batch_id"] = b.BatchId,
+            ["input_envelope_id"] = b.InputEnvelopeId,
+            ["correlation_id"] = b.CorrelationId,
+            ["created_at_utc"] = b.CreatedAtUtc.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture),
+            ["law_sha256"] = b.LawSha256,
+            ["memory_groups"] = b.MemoryGroups,
+            ["approval_fields"] = b.ApprovalFields,
+            ["effects"] = b.Effects.Select(EffectWire).ToArray(),
+            ["replay_envelopes"] = b.ReplayEnvelopes.Select(EnvelopeWire).ToArray(),
+        };
+        if (b.Attempts > 0) wire["attempts"] = b.Attempts;
+        if (b.LastError is not null) wire["last_error"] = b.LastError;
+        if (b.Dead) wire["dead"] = true;
+        return wire;
+    }
     private static object EnvelopeWire(OrgEnvelope e) => new
     {
         envelope_id = e.EnvelopeId, correlation_id = e.CorrelationId, sender = e.Sender, target = e.Target, msg_type = e.MsgType, payload = e.Payload
@@ -381,7 +547,8 @@ public static class ActorStateCodec
                 DateTimeOffset.Parse(S(b, "created_at_utc"), CultureInfo.InvariantCulture), S(b, "law_sha256"),
                 b.GetProperty("memory_groups").EnumerateArray().Select(s => s.GetString()!).ToArray(),
                 Map(b.GetProperty("approval_fields")), b.GetProperty("effects").EnumerateArray().Select(Effect).ToArray(),
-                b.GetProperty("replay_envelopes").EnumerateArray().Select(Envelope).ToArray())).ToArray());
+                b.GetProperty("replay_envelopes").EnumerateArray().Select(Envelope).ToArray(),
+                OptionalNonNegativeInt(b, "attempts"), OptionalNullableString(b, "last_error"), OptionalBool(b, "dead"))).ToArray());
     }
     public static ActorPersistedEntry? DeserializeEntry(string json, IReadOnlyDictionary<string, ActorDecl> actors)
     {
@@ -420,6 +587,26 @@ public static class ActorStateCodec
     private static string S(JsonElement e, string name) => e.GetProperty(name).GetString() ?? throw new JsonException($"Missing string {name}.");
     private static string? OptionalString(JsonElement e, string name)
         => e.GetProperty(name).ValueKind == JsonValueKind.Null ? null : S(e, name);
+    private static int OptionalNonNegativeInt(JsonElement e, string name)
+    {
+        if (!e.TryGetProperty(name, out var prop)) return 0;
+        if (prop.ValueKind != JsonValueKind.Number || !prop.TryGetInt32(out var val) || val < 0)
+            throw new JsonException($"Batch {name} must be a non-negative integer.");
+        return val;
+    }
+    private static string? OptionalNullableString(JsonElement e, string name)
+    {
+        if (!e.TryGetProperty(name, out var prop) || prop.ValueKind == JsonValueKind.Null) return null;
+        if (prop.ValueKind != JsonValueKind.String) throw new JsonException($"Batch {name} must be a string or null.");
+        return prop.GetString();
+    }
+    private static bool OptionalBool(JsonElement e, string name)
+    {
+        if (!e.TryGetProperty(name, out var prop)) return false;
+        if (prop.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+            throw new JsonException($"Batch {name} must be a boolean.");
+        return prop.GetBoolean();
+    }
     private static OrgEnvelope Envelope(JsonElement e)
         => new(S(e, "envelope_id"), S(e, "correlation_id"), S(e, "sender"), S(e, "target"), S(e, "msg_type"), Map(e.GetProperty("payload")));
     private static Dictionary<string, object?> Map(JsonElement e)

@@ -105,6 +105,28 @@ _EFFECT_FIELDS = {
 }
 
 
+class UnknownEmitTargetError(RuntimeError):
+    """Raised when an internal emit addresses a target that does not exist (e.g. removed by a hot-swap)."""
+
+    def __init__(self, target: str, sender: str, msg_type: str, correlation_id: str = "") -> None:
+        super().__init__(f"Emit target '{target}' does not exist (from '{sender}', msg '{msg_type}').")
+        self.target = target
+        self.sender = sender
+        self.msg_type = msg_type
+        self.correlation_id = correlation_id
+
+
+def _normalize_batch(batch: dict[str, Any]) -> dict[str, Any]:
+    out = deepcopy(batch)
+    if out.get("attempts", 0) == 0:
+        out.pop("attempts", None)
+    if out.get("last_error") is None:
+        out.pop("last_error", None)
+    if not out.get("dead", False):
+        out.pop("dead", None)
+    return out
+
+
 def _validate_batch(batch: dict[str, Any]) -> None:
     for name in ("batch_id", "input_envelope_id", "correlation_id", "created_at_utc", "law_sha256"):
         if not isinstance(batch[name], str):
@@ -116,6 +138,15 @@ def _validate_batch(batch: dict[str, Any]) -> None:
         raise ValueError("Batch approval_fields must be an object")
     if not isinstance(batch["memory_groups"], list) or not all(isinstance(g, str) for g in batch["memory_groups"]):
         raise ValueError("Batch memory_groups must contain strings")
+    if "attempts" in batch:
+        if type(batch["attempts"]) is not int or batch["attempts"] < 0:
+            raise ValueError("Batch attempts must be a non-negative integer")
+    if "last_error" in batch and batch["last_error"] is not None:
+        if not isinstance(batch["last_error"], str):
+            raise ValueError("Batch last_error must be a string or null")
+    if "dead" in batch:
+        if not isinstance(batch["dead"], bool):
+            raise ValueError("Batch dead must be a boolean")
     for name in ("effects", "replay_envelopes"):
         if not isinstance(batch[name], list):
             raise ValueError(f"Batch {name} must be an array")
@@ -146,7 +177,7 @@ def serialize_actor_entry(entry: PersistedActorEntry) -> dict[str, Any]:
         "actor_name": entry.actor_name,
         "key": entry.key,
         "state": _serialize_state(entry.state),
-        "pending_batches": deepcopy(entry.pending_batches),
+        "pending_batches": [_normalize_batch(b) for b in entry.pending_batches],
     }
     _deserialize_entry(raw)
     json.dumps(raw, allow_nan=False)
@@ -388,6 +419,76 @@ class ActorStateStore:
         self._mutate(actor_name, key, mutate)
         self._drop_batch_claim(actor_name, key, batch_id, owner)
 
+    def record_batch_failure(
+        self, actor_name: str, key: str, batch_id: str, error: str, max_attempts: int, permanent: bool = False,
+    ) -> dict[str, Any] | None:
+        """Increments attempts, records `last_error`, and parks the batch as `dead` when `permanent` or
+        `attempts >= max_attempts`. Returns the updated batch dict, or None if already acknowledged."""
+        updated: dict[str, Any] | None = None
+        limit = max(1, int(max_attempts))
+        trimmed = error[:1024]
+
+        def mutate(current: PersistedActorEntry | None) -> PersistedActorEntry | None:
+            nonlocal updated
+            if current is None:
+                return None
+            for b in current.pending_batches:
+                if b["batch_id"] == batch_id:
+                    attempts = int(b.get("attempts", 0)) + 1
+                    dead = bool(permanent or b.get("dead", False) or attempts >= limit)
+                    b["attempts"] = attempts
+                    b["last_error"] = trimmed
+                    if dead:
+                        b["dead"] = True
+                    updated = deepcopy(b)
+                    break
+            return current
+
+        self._mutate(actor_name, key, mutate)
+        if updated is not None and updated.get("dead"):
+            self._drop_batch_claim(actor_name, key, batch_id, None)
+        return updated
+
+    def requeue_dead_batch(self, actor_name: str, key: str, batch_id: str) -> bool:
+        """Resets a dead batch back to pending so the reaper delivers it again."""
+        requeued = False
+
+        def mutate(current: PersistedActorEntry | None) -> PersistedActorEntry | None:
+            nonlocal requeued
+            if current is None:
+                return None
+            for b in current.pending_batches:
+                if b["batch_id"] == batch_id and b.get("dead"):
+                    b.pop("dead", None)
+                    b.pop("attempts", None)
+                    b.pop("last_error", None)
+                    requeued = True
+                    break
+            return current
+
+        self._mutate(actor_name, key, mutate)
+        if requeued:
+            self._drop_batch_claim(actor_name, key, batch_id, None)
+        return requeued
+
+    def discard_dead_batch(self, actor_name: str, key: str, batch_id: str) -> bool:
+        """Explicitly discards a dead batch (admin action)."""
+        discarded = False
+
+        def mutate(current: PersistedActorEntry | None) -> PersistedActorEntry | None:
+            nonlocal discarded
+            if current is None:
+                return None
+            if any(b["batch_id"] == batch_id and b.get("dead") for b in current.pending_batches):
+                current.pending_batches = [b for b in current.pending_batches if b["batch_id"] != batch_id]
+                discarded = True
+            return current
+
+        self._mutate(actor_name, key, mutate)
+        if discarded:
+            self._drop_batch_claim(actor_name, key, batch_id, None)
+        return discarded
+
     def _drop_batch_claim(self, actor_name: str, key: str, batch_id: str, owner: str | None) -> None:
         self._batch_lease_table().release(actor_name, key, batch_id, owner)
 
@@ -414,7 +515,8 @@ class ActorStateStore:
         result = []
         for entry in self.load_all():
             entry.pending_batches = [b for b in entry.pending_batches
-                                     if datetime.fromisoformat(b["created_at_utc"].replace("Z", "+00:00")) <= cutoff]
+                                     if not b.get("dead", False)
+                                     and datetime.fromisoformat(b["created_at_utc"].replace("Z", "+00:00")) <= cutoff]
             if entry.pending_batches:
                 result.append(entry)
         return result
