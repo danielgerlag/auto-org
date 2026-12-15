@@ -11,9 +11,10 @@ namespace AutoOrg.Runtime.Orleans;
 public sealed record OrleansInboxSettings(IngressInboxOptions Options, TimeSpan CallTimeout, string PodId = "");
 
 /// <summary>How a lane head ended: <see cref="Failed"/> entries are not retried (target removed, ACL, contract, ensures, budget).</summary>
-public sealed record IngressExecution(string Outcome, bool Failed = false, string? Error = null, string? ExecutedPod = null)
+public sealed record IngressExecution(string Outcome, bool Failed = false, string? Error = null, string? ExecutedPod = null, bool OutputsComplete = true)
 {
-    public static IngressExecution Completed(string outcome, string? executedPod = null) => new(outcome, ExecutedPod: executedPod);
+    public static IngressExecution Completed(string outcome, string? executedPod = null, bool outputsComplete = true)
+        => new(outcome, ExecutedPod: executedPod, OutputsComplete: outputsComplete);
     public static IngressExecution Fail(string outcome, string error) => new(outcome, Failed: true, Error: error);
 }
 
@@ -135,9 +136,10 @@ public sealed class IngressLaneCapacity(OrleansInboxSettings settings)
 /// The drain takes a slot from the silo's <see cref="IngressLaneCapacity"/>, then runs the executor off the grain
 /// scheduler. It waits <see cref="OrleansInboxSettings.CallTimeout"/> at a time for the result; an execution still
 /// running after that keeps the head leased (never retried or released while it runs) and is checked again shortly.
-/// A durable reminder resumes the drain after a silo loss. Orleans v1 releases the lane when the target grain call
-/// returns, which is after the receiver's outbox flush (design §12, Q6), so every entry goes straight to
-/// <c>completed</c>. A finished head (terminal or dead) leaves the lane only after its receipt durably records it
+/// A durable reminder resumes the drain after a silo loss. Orleans releases the lane when the target grain call
+/// returns (at receiver commit for stateful actor grains, whose outbox flushes asynchronously on its own turn so
+/// <see cref="InboxEntry.OutputsComplete"/> is <c>false</c> for stateful actor roots). A finished head (terminal or dead)
+/// leaves the lane only after its receipt durably records it
 /// (<see cref="IngressLaneState.HeadUnrecorded"/>), and a cancelled entry only after its receipt acknowledged it, so a
 /// receipt never stays non-terminal. The lane holds entries without payloads; the head's payload is read from its receipt.
 /// </summary>
@@ -584,7 +586,7 @@ public sealed class IngressLaneGrain(
                 : head with
                 {
                     Status = InboxStatus.Completed, Outcome = exec.Outcome, ExecutedPod = exec.ExecutedPod ?? settings.PodId, LastError = null,
-                    OutputsComplete = true, HandedOffAtUtc = now, CompletedAtUtc = now, ExpiresAtUtc = now + o.DedupRetention
+                    OutputsComplete = exec.OutputsComplete, HandedOffAtUtc = now, CompletedAtUtc = now, ExpiresAtUtc = now + o.DedupRetention
                 };
         }
         var ex = run.Exception?.GetBaseException() ?? new OperationCanceledException();

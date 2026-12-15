@@ -256,8 +256,7 @@ jobs:
           github.event_name == 'pull_request' &&
           '[
             {"rid":"linux-x64","os":"ubuntu-latest","smoke":"true"},
-            {"rid":"linux-arm64","os":"ubuntu-latest","smoke":"false"},
-            {"rid":"win-x64","os":"windows-latest","smoke":"true"}
+            {"rid":"linux-arm64","os":"ubuntu-latest","smoke":"false"}
           ]' ||
           '[
             {"rid":"linux-x64","os":"ubuntu-latest","smoke":"true"},

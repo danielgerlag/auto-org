@@ -89,6 +89,13 @@ public static class CosmosPersistence
         });
         return (client, db, container);
     }
+
+    // JSON text responses: the vnext emulator's binary query encoding is not readable by this SDK version.
+    internal static QueryRequestOptions JsonTextQueryOptions(PartitionKey? pk = null) => new()
+    {
+        PartitionKey = pk,
+        AddRequestHeaders = h => h.Set("x-ms-cosmos-supported-serialization-formats", "JsonText")
+    };
 }
 
 public sealed class CosmosKvMemoryBackend : IMemoryStoreBackend
@@ -270,12 +277,19 @@ public sealed class CosmosActorStateStore : IActorStateStore
         CancellationToken ct = default)
     {
         var results = new List<ActorPersistedEntry>();
-        using var iter = _container.GetItemQueryIterator<ActorDoc>(new QueryDefinition("SELECT * FROM c WHERE IS_DEFINED(c.payloadJson)"));
+        using var iter = _container.GetItemQueryStreamIterator(
+            new QueryDefinition("SELECT * FROM c WHERE IS_DEFINED(c.payloadJson)"),
+            requestOptions: CosmosPersistence.JsonTextQueryOptions());
         while (iter.HasMoreResults)
         {
-            foreach (var doc in await iter.ReadNextAsync(ct).ConfigureAwait(false))
+            using var page = await iter.ReadNextAsync(ct).ConfigureAwait(false);
+            page.EnsureSuccessStatusCode();
+            using var doc = await JsonDocument.ParseAsync(page.Content, cancellationToken: ct).ConfigureAwait(false);
+            foreach (var item in doc.RootElement.GetProperty("Documents").EnumerateArray())
             {
-                var entry = ActorStateCodec.DeserializeEntry(doc.payloadJson, actors);
+                if (!item.TryGetProperty("payloadJson", out var payloadEl) || payloadEl.ValueKind != JsonValueKind.String)
+                    continue;
+                var entry = ActorStateCodec.DeserializeEntry(payloadEl.GetString()!, actors);
                 if (entry is not null) results.Add(entry);
             }
         }
@@ -332,6 +346,32 @@ public sealed class CosmosActorStateStore : IActorStateStore
     {
         await MutateAsync(actorName, key, raw => raw is null ? null : ActorStateCodec.RemoveBatch(raw, batchId), ct).ConfigureAwait(false);
         await _leases.ForgetAsync(actorName, key, batchId, ct).ConfigureAwait(false);
+    }
+
+    public async Task<ActorDeliveryBatch?> RecordBatchFailureAsync(
+        string actorName, string key, string batchId, string error, int maxAttempts, bool permanent = false, CancellationToken ct = default)
+    {
+        ActorDeliveryBatch? updated = null;
+        await MutateAsync(actorName, key, raw => raw is null ? null : ActorStateCodec.RecordBatchFailure(raw, batchId, error, maxAttempts, permanent, out updated), ct).ConfigureAwait(false);
+        if (updated?.Dead == true)
+            await _leases.ForgetAsync(actorName, key, batchId, ct).ConfigureAwait(false);
+        return updated;
+    }
+
+    public async Task<bool> RequeueDeadBatchAsync(string actorName, string key, string batchId, CancellationToken ct = default)
+    {
+        bool requeued = false;
+        await MutateAsync(actorName, key, raw => raw is null ? null : ActorStateCodec.RequeueDeadBatch(raw, batchId, out requeued), ct).ConfigureAwait(false);
+        return requeued;
+    }
+
+    public async Task<bool> DiscardDeadBatchAsync(string actorName, string key, string batchId, CancellationToken ct = default)
+    {
+        bool discarded = false;
+        await MutateAsync(actorName, key, raw => raw is null ? null : ActorStateCodec.DiscardDeadBatch(raw, batchId, out discarded), ct).ConfigureAwait(false);
+        if (discarded)
+            await _leases.ForgetAsync(actorName, key, batchId, ct).ConfigureAwait(false);
+        return discarded;
     }
 
     public async Task<IReadOnlyList<ActorPersistedEntry>> LoadStalePendingOutboxesAsync(
@@ -751,12 +791,7 @@ public sealed class CosmosInboxDocumentStore : IInboxDocumentStore
             + (q.Pk is not null ? " ORDER BY c.id" : "");
         var definition = new QueryDefinition(sql);
         foreach (var (name, value) in parameters) definition = definition.WithParameter(name, value);
-        // JSON text responses: the vnext emulator's binary query encoding is not readable by this SDK version.
-        var options = new QueryRequestOptions
-        {
-            PartitionKey = q.Pk is not null ? new PartitionKey(q.Pk) : null,
-            AddRequestHeaders = h => h.Set("x-ms-cosmos-supported-serialization-formats", "JsonText")
-        };
+        var options = CosmosPersistence.JsonTextQueryOptions(q.Pk is not null ? new PartitionKey(q.Pk) : null);
         var list = new List<InboxDocument>();
         using var it = _container.GetItemQueryStreamIterator(definition, requestOptions: options);
         while (it.HasMoreResults)

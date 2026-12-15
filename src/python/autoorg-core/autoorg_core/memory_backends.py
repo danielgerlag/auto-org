@@ -15,7 +15,7 @@ import re
 import threading
 import uuid
 from typing import Any, Callable
-from .actor_store import file_gate
+from .actor_store import file_gate, fsync_dir
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
@@ -27,11 +27,7 @@ def _atomic_write_text(path: Path, text: str) -> None:
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(tmp, path)
-        directory = os.open(path.parent, os.O_RDONLY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
+        fsync_dir(path.parent)
     finally:
         tmp.unlink(missing_ok=True)
 
