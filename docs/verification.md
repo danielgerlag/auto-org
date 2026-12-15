@@ -190,21 +190,37 @@ A passing proof only means something if the properties would fail for a wrong im
 
 ```bash
 aorg mutate examples/SimpleSupportDesk/desk.aorg
+aorg mutate examples/SimpleSupportDesk/desk.aorg --operators change-tool-argument,duplicate-tool-call --json
 aorg mutate my-org.aorg --operators drop-require,drop-request-approval --json
-aorg verify my-org.aorg --mutate --allow-survivors   # report only, exit 0
+aorg verify my-org.aorg --mutate --allow-survivors   # tolerate survivors, not incomplete checks
 ```
+
+**Actor state is not the committed effect.** In `SimpleSupportDesk`, replacing just `call PaymentApi.issue_refund(ticket_id, d.refund_usd)` with `call PaymentApi.issue_refund(ticket_id, 250)` survives `HighRefundRequiresManager` alone: the actor still records 40. The desk's `RefundRequiresApproval` effect contract rejects the actual instruction. Run `aorg mutate examples/SimpleSupportDesk/desk.aorg --operators change-tool-argument,duplicate-tool-call` to exercise both payment paths without invoking the service.
 
 | Operator | Mutation |
 | :--- | :--- |
 | `drop-require`, `drop-stash-until` | Remove a guard. |
 | `drop-request-approval`, `drop-emit`, `drop-escalate`, `drop-assign` | Remove a governance or effect statement. |
+| `change-tool-argument` | Replace one argument of an `external_irreversible` call using its declared parameter type. Tries numeric upper bounds from the source field, parameter or type, small constants, alternate strings/IDs/hashes, booleans and declared enum values. |
+| `duplicate-tool-call` | Queue the same irreversible call twice in one turn. Each call gets its own outbox idempotency key. |
+| `drop-approval-requirement` | Remove one role from a multi-role request or `Set<Role>` decision result, or bypass an `in`/`subset_of` check against a declared role set. Use `drop-request-approval` to remove a whole request. |
+| `change-approval-payload` | Change the `on_hash` value without changing the requested roles. |
+| `stale-revision` | Bypass a freshness comparison between an incoming field and stored value (`==` becomes true, `!=` false). Matches integer pairs and hashes compared with hashes or strings, not field names. Inspect the site to confirm it represents a revision. |
+| `change-recipient` | Redirect one `emit` target to a compatible actor (message, sender and key), a receiving agent, or `External`, without duplicating targets. |
+| `reorder-actions` | Swap adjacent distinct outbox actions or move an action before the state write it reads. Never move a local binding or cross a branch. |
 | `negate-if` | `if c` → `if !(c)`. |
 | `relational-boundary` | `<` ↔ `<=`, `>` ↔ `>=`. |
 | `relational-invert` | `<=` → `>=`, `<` → `>`, `==` ↔ `!=`. |
 | `swap-logical` | `&&` ↔ `\|\|`. |
 | `off-by-one` | Integer literal `n` → `n+1` and `n-1`. |
 
-A mutant is **killed** when any check fails (for example `by V.ManagerOver100`). It **survived** when everything still passes: no property can tell the mutated behavior apart from the original. Each survivor comes with a hint. For example, a surviving `relational-boundary` or `off-by-one` mutant usually means the `bounds` never exercise the boundary value, and a surviving `drop-require` means no invariant depends on that guard. Mutants that exhaust the state budget are reported as **inconclusive**. The score is killed / (killed + survived). The command exits 1 when any mutant survives, so it can run in CI; pass `--allow-survivors` to only report.
+A mutant is **killed** only by an invariant, temporal or effect property violation (for example `by V.ManagerOver100`). It **survived** if the selected checks passed. The path might be unreachable within the bounds, the edit might be equivalent, or the properties might miss the behavior. Use the source location, before/after text and survivor hint to investigate. JSON `coverage` identifies the concern: `effect`, `approval-or-freshness`, `delivery` or `actor-state`. It is not a claim that a path ran.
+
+For multi-domain specs, summing the separate worst cases can exceed a global cap even if no execution reaches that total. When the domains pass individually but the sum exceeds the cap, `mutate` checks the whole spec for a counterexample. Without one, the result is **inconclusive**, not a kill or a survivor.
+
+Legacy `ops: [...]` declarations support duplication and reordering. They do not declare parameter types. If `change-tool-argument` is selected and such a call passes arguments, the report lists the site under `unsupported` (`MutationReport.Unsupported`) with a source location and reason. The same applies to typed parameters without a supported alternative. These gaps make the run incomplete and unscored without adding fictitious mutants. Declare a typed `op` signature to enable argument changes, or select `--operators duplicate-tool-call,reorder-actions` to check only call count and order.
+
+For CI, require `complete: true` and inspect the individual `mutants` by `operator`, `status` and `location`. `totalMutants` counts generated mutants before `--max-mutants`. Invalid mutants, failed prerequisites, evaluation errors and state or mailbox limits do **not** count as kills. A failing baseline, empty selection, truncated run or inconclusive result means no score (`null` in JSON) and exit 1, even with `--allow-survivors`. Otherwise the score is the percentage killed, and survivors cause exit 1 unless `--allow-survivors` is set. The same results are available from `MutationTester.Run` via `MutationReport.Complete`, `Outcomes` and `Score`.
 
 ---
 

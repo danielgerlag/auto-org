@@ -99,6 +99,18 @@ public sealed class EffectContractTests
     }
 
     [Fact]
+    public void EffectEvaluationErrorsCannotEarnMutationKills()
+    {
+        var spec = AorgParser.Parse(Source.Replace("total: Int = 0", "total: Int = 2147483647")
+            .Replace("amount == state.total", "state.total + 1 > 0")
+            .Replace("bounds {", "bounds { AutoDomains: {false}"));
+        var report = MutationTester.Run(spec, new MutationOptions(Operators: new HashSet<string> { SpecMutator.DropAssign }));
+        Assert.True(report.BaselinePassed, report.BaselineFailure);
+        Assert.Equal("inconclusive", Assert.Single(report.Outcomes).Status);
+        Assert.Null(report.Score);
+    }
+
+    [Fact]
     public void IndexedEffectEvidenceDoesNotProveOtherPropertiesOnEarlyExit()
     {
         var spec = AorgParser.Parse(Source.Replace("Pay.send(id, m.amount)", "Pay.send(\"B\", m.amount)"));
