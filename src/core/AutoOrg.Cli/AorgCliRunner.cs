@@ -416,7 +416,9 @@ public static class AorgCliRunner
                 var keysPart = cov.ActorKeyCounts is { Count: > 0 } ak
                     ? " keys=" + string.Join(",", ak.OrderBy(kv => kv.Key, StringComparer.Ordinal).Select(kv => $"{kv.Key}:{kv.Value}"))
                     : "";
-                var vacuity = rep.ExploredAllStates ? $"vacuous_invariants={cov.VacuousInvariants.Count}" : "partial exploration; vacuity unknown";
+                var vacuity = rep.ExploredAllStates
+                    ? $"vacuous_invariants={cov.VacuousInvariants.Count} vacuous_temporals={cov.VacuousTemporals.Count}"
+                    : "partial exploration; vacuity unknown";
                 stdout.WriteLine($"{t.Cyan("[COVER]")}  handlers={cov.HandlersCompleted}/{cov.HandlersTotal} branches={cov.BranchesTaken}/{cov.BranchesTotal} decision_rows={cov.DecisionRowsHit}/{cov.DecisionRowsTotal} {vacuity}{keysPart}");
             }
             foreach (var r in rep.Reductions ?? [])

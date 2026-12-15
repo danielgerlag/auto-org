@@ -9,12 +9,13 @@ internal static class AssuranceReport
     public static void Model(TextWriter output, VerifyDecl verify, VerificationReport report, bool showDomains = false)
     {
         Bounds(output, ProofCertifier.DescribeBounds(verify, report), live: true);
-        foreach (var property in ProofCertifier.BoundedResults(verify, report))
+        var properties = ProofCertifier.BoundedResults(verify, report).ToList();
+        foreach (var property in properties)
             Property(output, property, exhaustive: report.ExploredAllStates && property.Result != ProofPropertyResults.Skipped);
         if (!showDomains && report.DerivedDomains?.Count > 0)
             output.WriteLine("  Use `aorg verify --show-domains` for the explored value domains.");
-        if (verify.Invariants.Count + verify.Temporals.Count == 0)
-            output.WriteLine($"  {verify.Name}: no properties checked; add an invariant or temporal property.");
+        if (properties.Count == 0)
+            output.WriteLine($"  {verify.Name}: no properties checked; add a property to the verify block.");
         if (report.FailureKind == "StateLimitExceeded")
             output.WriteLine("  Exploration incomplete; raise MaxStates or reduce the model and rerun.");
         if (report.FailureKind == "MailboxLimitExceeded")
@@ -54,7 +55,7 @@ internal static class AssuranceReport
         if (cert.Tier == ProofTiers.StrictFormal)
         {
             var eligible = properties.Where(p => p.IsValidatedUnboundedProof).ToList();
-            var rescued = eligible.Where(p => coverage.VacuousProperties?.Contains($"{p.Verify}.{p.Name}") == true);
+            var rescued = eligible.Where(p => p.Kind == "inductive_invariant" && coverage.VacuousProperties?.Contains($"{p.Verify}.{p.Name}") == true);
             output.WriteLine("  strict_formal: exhaustive finite verification; not a claim that all properties hold unboundedly." +
                 (properties.Any(p => p.IsUnbounded) ? $" Fuzz-validated unbounded results: {eligible.Count}." : ""));
             foreach (var p in rescued)
@@ -89,7 +90,7 @@ internal static class AssuranceReport
         var outcome = p.Result.ToUpperInvariant();
         if (p.IsUnbounded && p.Result == ProofPropertyResults.Proved)
             outcome += Fragment(p.FuzzValidated);
-        else if (p.Result == ProofPropertyResults.Vacuous)
+        else if (p.Result == ProofPropertyResults.Vacuous && p.Detail is null)
             outcome += " (not exercised; check the trigger, inputs and bounds)";
         else if (p.Result == ProofPropertyResults.Skipped && !p.IsUnbounded)
             outcome = "INCONCLUSIVE (run stopped before a verdict)";
@@ -132,7 +133,7 @@ internal static class AssuranceReport
     public static void Unavailable(TextWriter output, OrgSpec spec)
     {
         foreach (var v in spec.Verifications)
-            foreach (var p in v.Invariants.Concat(v.Temporals))
+            foreach (var p in v.Invariants)
                 output.WriteLine($"  {v.Name}.{p.Name}: no unbounded result (solver unavailable).");
         foreach (var d in spec.Domains)
             foreach (var c in d.ContractList)

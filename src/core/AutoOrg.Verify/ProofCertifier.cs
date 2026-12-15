@@ -18,7 +18,7 @@ public sealed record ProofCertificationResult(ProofCertificate? Certificate, IRe
 /// checking, and an optional extra backend) and mints a <see cref="ProofCertificate"/>. The tier is derived only from
 /// <see cref="ProofCertificate.StrictFormalBlockers"/>: `strict_formal` requires every verify block to be explored
 /// exhaustively, at least one property, no vacuous property, zero skipped decisions, and every requested engine to have
-/// actually run. The BFS coverage report feeds the certificate: vacuous invariants (per-property result `vacuous`),
+/// actually run. The BFS coverage report feeds the certificate: vacuous properties (per-property result `vacuous`),
 /// handlers never exercised, scope limits hit, reductions applied, and the derived value domains.
 /// The `induction` backend (`aorg prove`) adds unbounded per-obligation results; see <see cref="InductionFuzzFragment"/>
 /// for when they count toward `strict_formal`.
@@ -86,11 +86,11 @@ public static class ProofCertifier
             bounds.Add(DescribeBounds(v, rep));
             foreach (var property in BoundedResults(v, rep))
             {
-                if (property.Result == ProofPropertyResults.Vacuous) vacuous.Add($"{v.Name}.{property.Name}");
-                else propsProved++;
                 properties.Add(property);
+                propsChecked++;
+                if (property.Result == ProofPropertyResults.Proved) propsProved++;
+                if (property.Result == ProofPropertyResults.Vacuous) vacuous.Add($"{property.Verify}.{property.Name}");
             }
-            propsChecked += v.Invariants.Count + v.Temporals.Count;
             unreachable.AddRange((rep.Coverage?.Findings ?? [])
                 .Where(f => f.StartsWith(HandlerNeverExercised, StringComparison.Ordinal))
                 .Select(f => $"{v.Name}: {f[HandlerNeverExercised.Length..]}"));
@@ -236,7 +236,9 @@ public static class ProofCertifier
 
     public static IEnumerable<ProofPropertyResult> BoundedResults(VerifyDecl v, VerificationReport rep)
     {
-        var vacuous = VacuousInvariantNames(v, rep.Coverage);
+        var coverage = rep.Coverage ?? throw new InvalidOperationException($"Missing BFS coverage for {v.Name}.");
+        // Entries read "<Name> (vacuous: ...)"; invariant names are identifiers.
+        var vacuous = coverage.VacuousInvariants.Select(entry => entry.Split(' ', 2)[0]).ToHashSet(StringComparer.Ordinal);
         foreach (var i in v.Invariants)
         {
             var result = vacuous.Contains(i.Name) ? ProofPropertyResults.Vacuous
@@ -247,27 +249,21 @@ public static class ProofCertifier
         }
         // Liveness checks run in declaration order after BFS and stop at the first witness.
         bool checking = rep.ExploredAllStates;
-        foreach (var t in v.Temporals)
+        for (int index = 0; index < v.Temporals.Count; index++)
         {
-            var result = !checking ? ProofPropertyResults.Skipped
+            var t = v.Temporals[index];
+            var initial = coverage.VacuousTemporals.FirstOrDefault(x => x.Index == index);
+            var result = initial is not null ? ProofPropertyResults.Vacuous
+                : !checking ? ProofPropertyResults.Skipped
                 : rep.FailureKind == "TemporalLiveness" && rep.ViolatedProperty == t.Name ? ProofPropertyResults.Violated
                 : ProofPropertyResults.Proved;
-            yield return new(v.Name, t.Name, "temporal", result, "bfs");
+            yield return new(v.Name, t.Name, "temporal", result, "bfs")
+            {
+                HoldsInitially = rep.ExploredAllStates ? initial is not null : null,
+                Detail = initial?.Description
+            };
             if (result == ProofPropertyResults.Violated) checking = false;
         }
-    }
-
-    /// <summary>Invariants of <paramref name="v"/> with an `implies` antecedent that never held (see <see cref="VerificationCoverage.VacuousInvariants"/>).</summary>
-    private static HashSet<string> VacuousInvariantNames(VerifyDecl v, VerificationCoverage? coverage)
-    {
-        var names = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var entry in coverage?.VacuousInvariants ?? [])
-        {
-            // Entries read "<Name> (vacuous: antecedent ... never held ...)"; invariant names are identifiers.
-            var name = entry.Split(' ', 2)[0];
-            if (v.Invariants.Any(i => i.Name == name)) names.Add(name);
-        }
-        return names;
     }
 
     /// <summary>
