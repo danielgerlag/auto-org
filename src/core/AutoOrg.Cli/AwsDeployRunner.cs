@@ -12,6 +12,7 @@ using Amazon.SecretsManager;
 using Amazon.SecretsManager.Model;
 using Amazon.SecurityToken;
 using Amazon.SecurityToken.Model;
+using AutoOrg.Core;
 
 namespace AutoOrg.Cli;
 
@@ -216,7 +217,19 @@ public static class AwsDeployRunner
         }
 
         if (path.EndsWith(".orgir.json", StringComparison.OrdinalIgnoreCase))
-            return (0, await File.ReadAllBytesAsync(path, ct).ConfigureAwait(false));
+        {
+            var bytes = await File.ReadAllBytesAsync(path, ct).ConfigureAwait(false);
+            try
+            {
+                OrgBundle.FromManifestJson(Encoding.UTF8.GetString(bytes), ProofPolicy.UnsafeUnverified);
+            }
+            catch (Exception ex) when (ex is OrgBundleIntegrityException or FormatException or ArgumentException)
+            {
+                stderr.WriteLine($"error: {ex.Message}");
+                return (1, null);
+            }
+            return (0, bytes);
+        }
 
         var tmp = Path.Combine(Path.GetTempPath(), $"aorg-{Guid.NewGuid():N}.orgir.json");
         try

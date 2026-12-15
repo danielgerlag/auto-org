@@ -96,16 +96,6 @@ public static class AwsDeploy
                 {
                     return hex.ToLowerInvariant();
                 }
-
-                if (TryGetPropertyIgnoreCase(doc.RootElement, "contractSha256", out var contract)
-                    && contract.ValueKind == JsonValueKind.String
-                    && TryGetPropertyIgnoreCase(doc.RootElement, "lawSha256", out var law)
-                    && law.ValueKind == JsonValueKind.String
-                    && !string.IsNullOrWhiteSpace(contract.GetString())
-                    && !string.IsNullOrWhiteSpace(law.GetString()))
-                {
-                    return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes($"{contract.GetString()}:{law.GetString()}"))).ToLowerInvariant();
-                }
             }
         }
         catch (Exception ex) when (ex is JsonException or FormatException)

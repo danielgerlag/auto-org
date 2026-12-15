@@ -427,6 +427,68 @@ public class AwsDeployCommandTests
     }
 
     [Fact]
+    public void OrgObjectKey_LegacyManifestWithoutIr_FallsBackToRawByteHash()
+    {
+        var legacy1h = System.Text.Encoding.UTF8.GetBytes("""
+            {
+              "bundleVersion": "1.0",
+              "contractSha256": "aaaa",
+              "lawSha256": "bbbb",
+              "rawSource": "role Approver { sla: 1h }"
+            }
+            """);
+        var legacy2h = System.Text.Encoding.UTF8.GetBytes("""
+            {
+              "bundleVersion": "1.0",
+              "contractSha256": "aaaa",
+              "lawSha256": "bbbb",
+              "rawSource": "role Approver { sla: 2h }"
+            }
+            """);
+
+        Assert.NotEqual(AwsDeploy.OrgObjectKey("auto-org", legacy1h), AwsDeploy.OrgObjectKey("auto-org", legacy2h));
+    }
+
+    [Fact]
+    public async Task Execute_DamagedOrgIrBundle_FailsBeforeUploadingToS3()
+    {
+        var templatePath = Path.Combine(Path.GetTempPath(), $"aorg-tiny-{Guid.NewGuid():N}.yaml");
+        var bundlePath = Path.Combine(Path.GetTempPath(), $"aorg-damaged-{Guid.NewGuid():N}.orgir.json");
+        await File.WriteAllTextAsync(templatePath, TinyTemplate);
+        try
+        {
+            var specPath = RepoFile("examples/learning-curve/01-hello-actor.aorg");
+            var (buildCode, validBytes) = await AwsDeployRunner.PrepareOrgAsync(
+                specPath, new StringWriter(), new StringWriter(), CancellationToken.None);
+            Assert.Equal(0, buildCode);
+
+            var node = System.Text.Json.Nodes.JsonNode.Parse(validBytes!)!.AsObject();
+            node["contractSha256"] = new string('0', 64);
+            await File.WriteAllTextAsync(bundlePath, node.ToJsonString());
+
+            var cloud = new FakeCloud();
+            var stderr = new StringWriter();
+            var code = await AwsDeployRunner.ExecuteAsync(
+                SampleOptions() with { Template = templatePath, OrgPath = bundlePath },
+                "us-west-2",
+                cloud,
+                new StringWriter(),
+                stderr,
+                CancellationToken.None);
+
+            Assert.Equal(1, code);
+            Assert.Contains("contract_sha256 mismatch", stderr.ToString());
+            Assert.Empty(cloud.Uploads);
+            Assert.Equal(0, cloud.ApplyCalls);
+        }
+        finally
+        {
+            File.Delete(templatePath);
+            if (File.Exists(bundlePath)) File.Delete(bundlePath);
+        }
+    }
+
+    [Fact]
     public async Task Execute_RedeployingUnchangedAorgSpec_KeepsOrgSourceUrlAndS3KeyStable()
     {
         var templatePath = Path.Combine(Path.GetTempPath(), $"aorg-tiny-{Guid.NewGuid():N}.yaml");
