@@ -275,14 +275,18 @@ def validate_ingress_targets_for_ir(bindings: dict[str, Any] | None, ir: dict[st
                     f"[ingress.targets.{target}].lane_concurrency > 1 is only supported for reentrant actors.")
 
 
-def ingress_inbox_enabled(bindings: dict[str, Any] | None) -> bool:
+def effective_ingress_inbox(cfg: dict[str, Any] | None) -> str:
     env_val = os.environ.get("AORG_INGRESS_INBOX")
     if env_val is not None and env_val.strip():
         v = env_val.strip().lower()
         if v not in ("off", "on", "auto"):
             raise OrgBindingsValidationError(f"AORG_INGRESS_INBOX must be one of \"off\", \"on\", \"auto\" (got {env_val!r}).")
-        return v in ("on", "auto")
-    return str(((bindings or {}).get("ingress") or {}).get("inbox", "auto")).strip() in ("on", "auto")
+        return v
+    return str((cfg or {}).get("inbox", "auto")).strip()
+
+
+def ingress_inbox_enabled(bindings: dict[str, Any] | None) -> bool:
+    return effective_ingress_inbox((bindings or {}).get("ingress")) in ("on", "auto")
 
 
 SERVER_TIMEOUT_KEYS = ("cluster_forward_timeout_sec", "orleans_response_timeout_sec")

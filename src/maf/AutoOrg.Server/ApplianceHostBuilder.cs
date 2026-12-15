@@ -947,7 +947,8 @@ public static class ApplianceHostBuilder
             builder.Services.AddSingleton<IngressLaneCapacity>();
             builder.Services.AddSingleton(sp => new OrleansInboxStore(sp.GetRequiredService<IGrainFactory>(), inboxSettings));
             builder.Services.AddSingleton<IIngressLaneExecutor>(sp => new OrleansIngressExecutor(
-                sp.GetRequiredService<IGrainFactory>(), engine, options.PodIp, sp.GetRequiredService<OrleansInboxSettings>()));
+                sp.GetRequiredService<IGrainFactory>(), engine, options.PodIp,
+                sp.GetRequiredService<OrleansInboxSettings>(), sp.GetRequiredService<IOrleansEffectHost>()));
         }
         builder.Services.AddSingleton<IOrleansEffectHost>(sp =>
             new DeclarativeOrleansEffectHost(bundle, sp.GetRequiredService<IGrainFactory>(), tools, externs, memory, egressUrl, egressSecret, egressHttp,

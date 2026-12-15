@@ -112,10 +112,10 @@ class IngressMetrics:
             return [Observation(c.sync_waiters, {"org.name": c.org_name}) for c in list(self._controllers)]
 
         def observe_depth(_options: Any) -> list[Any]:
-            return [Observation(i.cached_stats.depth, {"org.name": i.scope}) for i in list(self._inboxes)]
+            return [Observation(i.dispatcher.cached_stats.depth, {"org.name": i.scope}) for i in list(self._inboxes)]
 
         def observe_oldest(_options: Any) -> list[Any]:
-            return [Observation(i.cached_stats.oldest_age_sec, {"org.name": i.scope}) for i in list(self._inboxes)]
+            return [Observation(i.dispatcher.cached_stats.oldest_age_sec, {"org.name": i.scope}) for i in list(self._inboxes)]
 
         meter.create_observable_gauge("aorg.ingress.sync_waiters", callbacks=[observe_waiters],
                                       description="Public ingress roots waiting on a per-key lock.")

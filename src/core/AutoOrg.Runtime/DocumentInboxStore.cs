@@ -460,6 +460,10 @@ public sealed class DocumentInboxStore : IInboxStore
 
     public async Task<InboxAdmitResult> TryAdmitAsync(InboxEntry entry, InboxLimits limits, CancellationToken ct = default)
     {
+        if (limits.ExactDepth)
+            throw new NotSupportedException(
+                "[ingress].exact_depth = true is not supported on partitioned document inbox stores (azure_table, cosmos); " +
+                "use postgres, sqlite, json_dir, or in_memory for atomic exact scope quotas.");
         var scope = entry.Scope;
         var envPk = EnvelopePk(scope, entry.EnvelopeId);
         var pk = LanePk(scope, entry.LaneKey);

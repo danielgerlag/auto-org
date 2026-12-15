@@ -515,6 +515,10 @@ class DocumentInboxStore(InboxStore):
     # ---- contract ----
 
     def try_admit(self, entry: InboxEntry, limits: InboxLimits) -> InboxAdmitResult:
+        if limits.exact_depth:
+            raise NotImplementedError(
+                "[ingress].exact_depth = true is not supported on partitioned document inbox stores (azure_table, cosmos); "
+                "use postgres, sqlite, json_dir, or in_memory for atomic exact scope quotas.")
         scope = entry.scope
         env_pk = self.envelope_pk(scope, entry.envelope_id)
         pk = self.lane_pk(scope, entry.lane_key)

@@ -470,7 +470,22 @@ public sealed class IngressLaneGrain(
                         {
                             // Flush failed; outbox remains durable in grain state for retry/reaper.
                         }
-                        try { await receipt.CompleteAsync(ok, retention); } catch { }
+                        for (var attempt = 1; attempt <= 3; attempt++)
+                        {
+                            try
+                            {
+                                await receipt.CompleteAsync(ok, retention);
+                                break;
+                            }
+                            catch when (attempt < 3)
+                            {
+                                await Task.Delay(TimeSpan.FromMilliseconds(100 * attempt));
+                            }
+                            catch
+                            {
+                                // Durable HandedOffReminder on the receipt grain sweeps it if all retries fail.
+                            }
+                        }
                     });
                     continue;
                 }

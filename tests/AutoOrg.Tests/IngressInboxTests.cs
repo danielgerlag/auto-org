@@ -2218,17 +2218,12 @@ public sealed partial class IngressInboxTests
     }
 
     [Fact]
-    public async Task Issue58_ExactDepth_BypassesDocumentStoreCachedGauge()
+    public async Task Issue58_ExactDepth_RejectedOnPartitionedDocumentStore()
     {
         var docs = new InMemoryInboxDocumentStore();
-        var a = new DocumentInboxStore(docs);
-        var b = new DocumentInboxStore(docs);
+        var store = new DocumentInboxStore(docs);
         var limits = new InboxLimits(MaxLaneDepth: 10, MaxDepth: 1, ExactDepth: true);
-
-        // Admit via a, then with ExactDepth=true b must observe a's admission immediately instead of a stale 0 cache.
-        var first = await a.TryAdmitAsync(InboxStoreContract.Entry("ExactOrg", "e-1", "K1", "b1"), limits);
-        Assert.Equal(InboxAdmitDecision.Admitted, first.Decision);
-        var second = await b.TryAdmitAsync(InboxStoreContract.Entry("ExactOrg", "e-2", "K2", "b2"), limits);
-        Assert.Equal(InboxAdmitDecision.ScopeFull, second.Decision);
+        await Assert.ThrowsAsync<NotSupportedException>(() =>
+            store.TryAdmitAsync(InboxStoreContract.Entry("ExactOrg", "e-1", "K1", "b1"), limits));
     }
 }

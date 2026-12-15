@@ -635,10 +635,11 @@ class OrgHttpIngressServer:
     def _create_inbox(self, store: Any, cfg: dict[str, Any] | None) -> IngressInbox | None:
         """`inbox_bindings` replaces only the engine's `[ingress]` options: the store still follows its `[actors]`
         unless `inbox_store` is given. An inbox following `[actors]` is shared with the other hosts on this engine."""
+        from .bindings import effective_ingress_inbox
         bindings = getattr(self.engine, "bindings", None) or {}
         if cfg is None:
             cfg = bindings.get("ingress")
-        mode = str((cfg or {}).get("inbox", "auto")).strip()
+        mode = effective_ingress_inbox(cfg)
         if mode not in ("on", "auto"):
             return None
         # This host runs no stale-batch reaper, so the inbox recovers the outbox itself.
@@ -726,11 +727,13 @@ class OrgHttpIngressServer:
                     (self.headers.get("Authorization") or "").encode("utf-8"), f"Bearer {token}".encode("utf-8"))
 
             def _handle_internal_deliver(self, raw: bytes) -> None:
-                if parent.cluster_secret is not None:
-                    supplied = (self.headers.get("X-AutoOrg-Cluster-Secret") or "").encode("utf-8")
-                    if not hmac.compare_digest(supplied, parent.cluster_secret.encode("utf-8")):
-                        self._json(403, {"error": "Forbidden: invalid or missing X-AutoOrg-Cluster-Secret."})
-                        return
+                if parent.cluster_secret is None:
+                    self._json(403, {"error": "Internal delivery endpoint is disabled; configure cluster_secret to enable /internal/deliver."})
+                    return
+                supplied = (self.headers.get("X-AutoOrg-Cluster-Secret") or "").encode("utf-8")
+                if not hmac.compare_digest(supplied, parent.cluster_secret.encode("utf-8")):
+                    self._json(403, {"error": "Forbidden: invalid or missing X-AutoOrg-Cluster-Secret."})
+                    return
                 try:
                     body = json.loads(raw.decode("utf-8"))
                 except Exception:

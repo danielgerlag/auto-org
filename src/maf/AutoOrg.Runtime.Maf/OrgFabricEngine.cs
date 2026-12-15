@@ -1776,6 +1776,8 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
 
             if (modelError is null && mafAgent is not null)
             {
+                var processedNs = $"__agent_processed__:{agent.Name}";
+                var processedKey = threadKey ?? inboundEnvelopeId;
                 if (threadKey is not null)
                 {
                     var sem = _threadLocks.GetOrAdd($"{agent.Name}::{threadKey}", _ => new SemaphoreSlim(1, 1));
@@ -1784,10 +1786,15 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
                     threadLock = sem;
                     distThreadLock = await Threads.AcquireDistributedLockAsync(agent.Name, threadKey, ct).ConfigureAwait(false);
                 }
+                else
+                {
+                    var sem = _threadLocks.GetOrAdd($"{processedNs}::{processedKey}", _ => new SemaphoreSlim(1, 1));
+                    await sem.WaitAsync(ct);
+                    threadLock = sem;
+                    distThreadLock = await Threads.AcquireDistributedLockAsync(processedNs, processedKey, ct).ConfigureAwait(false);
+                }
 
                 // Durable per-agent/thread processed-id check: prevents a lease takeover or post-retention replay from re-running the model.
-                var processedNs = $"__agent_processed__:{agent.Name}";
-                var processedKey = threadKey ?? inboundEnvelopeId;
                 var priorProcessed = await LoadAgentProcessedIdsAsync(processedNs, processedKey, ct).ConfigureAwait(false);
                 if (priorProcessed.Contains(inboundEnvelopeId))
                 {

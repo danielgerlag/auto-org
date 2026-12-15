@@ -46,7 +46,9 @@ public sealed class IngressReceiptGrain(
     : Grain, IIngressReceiptGrain, IRemindable
 {
     public const string ExpireReminder = "ingress-expire";
+    public const string HandedOffReminder = "ingress-handoff-sweep";
     private static readonly TimeSpan MinReminder = TimeSpan.FromMinutes(1);
+    private static readonly TimeSpan HandedOffSweepDelay = TimeSpan.FromMinutes(5);
 
     private string Scope => OrleansInboxKeys.Split(this.GetPrimaryKeyString()).Scope;
     private string EnvelopeId => OrleansInboxKeys.Split(this.GetPrimaryKeyString()).Id;
@@ -121,7 +123,12 @@ public sealed class IngressReceiptGrain(
         var entry = WithPayloadOf(InboxEntryCodec.Parse(entryJson), previous);
         // The lane retries a failed record.
         await WriteAsync(InboxEntryCodec.Serialize(entry));
-        if (InboxStatus.IsTerminal(entry.Status)) await ScheduleExpiryAsync(entry);
+        if (entry.Status == InboxStatus.HandedOff) await ScheduleHandedOffSweepAsync();
+        else if (InboxStatus.IsTerminal(entry.Status))
+        {
+            await StopHandedOffSweepAsync();
+            await ScheduleExpiryAsync(entry);
+        }
         if ((previous?.Status == InboxStatus.Dead) != (entry.Status == InboxStatus.Dead))
             _ = ScopeGrain.ReportDeadAsync(entry.EnvelopeId, entry.Status == InboxStatus.Dead);
     }
@@ -138,6 +145,7 @@ public sealed class IngressReceiptGrain(
             ExpiresAtUtc = now + retention
         };
         await WriteAsync(InboxEntryCodec.Serialize(completed));
+        await StopHandedOffSweepAsync();
         await ScheduleExpiryAsync(completed);
         return true;
     }
@@ -177,6 +185,14 @@ public sealed class IngressReceiptGrain(
 
     public async Task ReceiveReminder(string reminderName, TickStatus status)
     {
+        if (reminderName == HandedOffReminder)
+        {
+            if (Entry is { Status: InboxStatus.HandedOff })
+                await CompleteAsync(outputsComplete: false, TimeSpan.FromHours(24));
+            else
+                await StopHandedOffSweepAsync();
+            return;
+        }
         if (reminderName != ExpireReminder) return;
         if (Entry is not { } entry || !InboxStatus.IsTerminal(entry.Status))
         {
@@ -204,6 +220,15 @@ public sealed class IngressReceiptGrain(
         var remaining = (entry.ExpiresAtUtc ?? DateTimeOffset.UtcNow) - DateTimeOffset.UtcNow;
         var due = remaining < MinReminder ? MinReminder : remaining;
         await reminders.RegisterOrUpdateReminder(this.GetGrainId(), ExpireReminder, due, due);
+    }
+
+    private async Task ScheduleHandedOffSweepAsync()
+        => await reminders.RegisterOrUpdateReminder(this.GetGrainId(), HandedOffReminder, HandedOffSweepDelay, HandedOffSweepDelay);
+
+    private async Task StopHandedOffSweepAsync()
+    {
+        var existing = await reminders.GetReminder(this.GetGrainId(), HandedOffReminder);
+        if (existing is not null) await reminders.UnregisterReminder(this.GetGrainId(), existing);
     }
 
     private async Task StopExpiryAsync()

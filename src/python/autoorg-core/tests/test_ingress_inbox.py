@@ -967,14 +967,21 @@ def test_issue58_reentrant_lane_concurrency_and_exact_depth_and_env_overrides(mo
 
     from autoorg_core.inbox_documents import DocumentInboxStore, InMemoryInboxDocumentStore
     from autoorg_core.bindings import ingress_inbox_enabled
+    from autoorg_core.ingress import OrgHttpIngressServer
     docs = InMemoryInboxDocumentStore()
-    a, b = DocumentInboxStore(docs), DocumentInboxStore(docs)
+    doc_store = DocumentInboxStore(docs)
     limits = InboxLimits(10, 1, exact_depth=True)
-    assert a.try_admit(entry("ExactOrg", "ed-1", "5:actor;5:Keyed;2:K1", "b1"), limits).decision == InboxAdmitDecision.ADMITTED
-    assert b.try_admit(entry("ExactOrg", "ed-2", "5:actor;5:Keyed;2:K2", "b2"), limits).decision == InboxAdmitDecision.SCOPE_FULL
+    with pytest.raises(NotImplementedError):
+        doc_store.try_admit(entry("ExactOrg", "ed-1", "5:actor;5:Keyed;2:K1", "b1"), limits)
 
     monkeypatch.setenv("AORG_INGRESS_INBOX", "off")
     assert ingress_inbox_enabled({"ingress": {"inbox": "on"}}) is False
+    # Server construction honors AORG_INGRESS_INBOX=off
+    eng_override = FakeEngine(lambda env: IngressHandoff(InboxOutcome.COMMITTED))
+    srv_off = OrgHttpIngressServer(eng_override, port=0, inbox_bindings={"inbox": "on"})
+    assert srv_off.inbox is None
+    srv_off._server.server_close()
+
     monkeypatch.setenv("AORG_INGRESS_MODE", "async")
     assert IngressInboxOptions.from_bindings({"mode": "sync"}).async_by_default is True
 
@@ -1013,6 +1020,21 @@ def test_issue58_python_inbox_telemetry_spans_and_internal_deliver_endpoint():
     assert "org.ingress.admit" in span_names
     assert "org.ingress.dispatch" in span_names
     assert "org.ingress.cascade" in span_names
+
+    # Without cluster_secret, /internal/deliver is disabled (403)
+    srv_unauth = OrgHttpIngressServer(engine, port=0, inbox_bindings={"inbox": "off"})
+    srv_unauth.start()
+    try:
+        unauth_payload = json.dumps({
+            "envelopeId": "fwd-0", "correlationId": "C-0", "sender": "Client",
+            "target": "Keyed", "msgType": "Kick", "payload": {"id": "K1"},
+        }).encode("utf-8")
+        with pytest.raises(HTTPError) as exc0:
+            urlopen(Request(f"{srv_unauth.base_url}/internal/deliver", data=unauth_payload,
+                            headers={"Content-Type": "application/json"}, method="POST"), timeout=5)
+        assert exc0.value.code == 403
+    finally:
+        srv_unauth.stop()
 
     srv = OrgHttpIngressServer(engine, port=0, inbox_bindings={"inbox": "off"}, cluster_secret="s3cr3t", pod_id="pod-py-1")
     srv.start()
