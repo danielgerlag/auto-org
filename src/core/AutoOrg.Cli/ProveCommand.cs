@@ -13,8 +13,8 @@ internal static class ProveCommand
     public const string Usage =
         "aorg prove <spec.aorg> [--depth N] [--no-strengthen] [--propose-cmd \"<command>\"] [--timeout-ms N] [--json]\n" +
         "  [--emit-smt <new-dir> | --check-smt <dir>] [--alethe]\n" +
-        "  Export or replay direct proofs (no lemma search). --alethe requires strict Carcara checking of UNSAT\n" +
-        "  proofs (cvc5 also required on PATH for export). SAT checks always use solver replay.\n" +
+        "  Export or replay direct proofs (no lemma search). --alethe requires flat UNSAT refutations checked\n" +
+        "  by Carcara (cvc5 also required on PATH for export). SAT checks always use solver replay.\n" +
         "  Unbounded proofs: per-actor inductive invariants (all keys, all payload values, all interleavings) and\n" +
         "  assume/guarantee message contracts, via an SMT solver (z3/cvc5 on PATH, Python z3-solver, or AORG_SMT_SOLVER).\n" +
         "  CTIs come with solver-checked strengthening lemmas; --propose-cmd pipes CTIs (JSON on stdin) to an external\n" +

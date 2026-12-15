@@ -314,7 +314,7 @@ Each invariant group (joint induction per actor), guarantee emit site and assump
 
 Artifact mode disables lemma search and rejects `--propose-cmd`. If an invariant needs strengthening, add the suggested lemmas as explicit invariants first. A failed, unknown, unsupported or query-free induction obligation prevents export; bounded-only properties and tag-only notes are outside the package. The artifact options also work with `verify --backend induction`. They do not change certificate policy or proof tiers. With `--json`, stdout remains the induction report; check the exit code and the `[SMT]` message on stderr for the artifact result.
 
-**Independent UNSAT proof checking.** Put `cvc5` and `carcara` on `PATH` (tested with [cvc5 1.5.0](https://github.com/cvc5/cvc5/releases/tag/cvc5-1.5.0) and [Carcara 1.1.0](https://github.com/ufmg-smite/carcara/releases/tag/carcara-1.1.0)). Save this Boolean example as `latch.aorg`:
+**Independent UNSAT proof checking.** Put `cvc5` and `carcara` on `PATH` (tested with [cvc5 1.5.0](https://github.com/cvc5/cvc5/releases/tag/cvc5-1.5.0) and [Carcara 1.1.0](https://github.com/ufmg-smite/carcara/releases/tag/carcara-1.1.0) **with the `aorg` root check below**). Save this Boolean example as `latch.aorg`:
 
 ```aorg
 org Latch version "1.0.0" {
@@ -333,8 +333,9 @@ org Latch version "1.0.0" {
 ```sh
 aorg prove latch.aorg --emit-smt latch-smt --alethe
 aorg prove latch.aorg --check-smt latch-smt --alethe
-carcara check --no-color --strict latch-smt/0001-unsat.alethe latch-smt/0001-unsat.smt2
 ```
+
+Use `aorg prove <spec.aorg> --check-smt <dir> --alethe`, **not Carcara 1.1.0 alone**. Even `--strict` in that release can count a contradiction local to a subproof as a refutation of the input. On both export and check, `aorg` accepts only flat `assume` and `step` commands, and requires the final command to conclude the empty clause at the root (`(step ID (cl) :rule ...)`). Anchors, quoted symbols, strings, comments, non-ASCII text and other commands are unsupported. Even valid nested derivations are rejected.
 
 `--alethe` adds cvc5 proof production at export. Both commands require Carcara to exit zero and print exactly `valid` for each proof against the regenerated problem. A missing tool or proof, `holey` (even with exit zero), unsupported rule, timeout or mismatch fails; there is no fallback to replay. Many arithmetic, floating-point, array and even Boolean rewrites may not have complete Alethe support. Checking an existing proof requires Carcara and a replay solver, not necessarily cvc5. SAT is always solver-checked. Carcara checks the UNSAT derivations, not the `.aorg` encoding, concrete initial-state evaluation, induction argument or runtime semantics.
 

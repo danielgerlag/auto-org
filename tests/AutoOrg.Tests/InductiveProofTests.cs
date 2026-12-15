@@ -362,12 +362,28 @@ public sealed class InductiveProofTests
             Assert.True(SmtProofArtifacts.Check(spec, dir, 30_000, alethe: true).Passed);
             Assert.Throws<InvalidDataException>(() => SmtProofArtifacts.Check(spec, dir, 30_000));
             var proof = Path.Combine(dir, "0001-unsat.alethe");
-            var before = Hash(File.ReadAllBytes(proof));
-            File.WriteAllText(proof, "(step t0 (cl) :rule hole)\n");
             var manifest = Path.Combine(dir, "manifest.json");
-            File.WriteAllText(manifest, File.ReadAllText(manifest).Replace(before, Hash(File.ReadAllBytes(proof))));
-            var ex = Assert.Throws<SmtSolverException>(() => SmtProofArtifacts.Check(spec, dir, 30_000, alethe: true));
-            Assert.Contains("holey", ex.Message);
+            void Reject(string replacement, string reason)
+            {
+                var before = Hash(File.ReadAllBytes(proof));
+                File.WriteAllText(proof, replacement);
+                File.WriteAllText(manifest, File.ReadAllText(manifest).Replace(before, Hash(File.ReadAllBytes(proof))));
+                var ex = Assert.Throws<SmtSolverException>(() => SmtProofArtifacts.Check(spec, dir, 30_000, alethe: true));
+                Assert.Contains(reason, ex.Message);
+            }
+
+            Reject("(step t0 (cl) :rule hole)\n", "holey");
+            // Carcara 1.1.0 reports "valid" here, but the only root conclusion is a tautology.
+            const string scoped = """
+                (anchor :step discharge)
+                (assume local false)
+                (step neg (cl (not false)) :rule false)
+                (step contradiction (cl) :rule resolution :premises (local neg) :args (false true))
+                (step discharge (cl (not false) false) :rule subproof :discharge (local))
+                """;
+            Reject(scoped, "flat");
+            Reject("(step first (cl (not false)) :rule false) " + scoped, "flat");
+            Reject("(step neg (cl (not false)) :rule false)", "root");
             File.Delete(proof);
             Assert.Throws<FileNotFoundException>(() => SmtProofArtifacts.Check(spec, dir, 30_000, alethe: true));
         }

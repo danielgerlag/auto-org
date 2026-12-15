@@ -83,7 +83,7 @@ Or run from source with `dotnet run --project src/core/AutoOrg.Cli -- <command>`
 
 ### SMT proof artifacts
 
-With `aorg prove <spec.aorg>` or `aorg verify <spec.aorg> --backend induction`, use `--emit-smt <new-dir>` to export standalone SAT/UNSAT queries, or `--check-smt <dir>` to regenerate and replay them against the definition. Both require direct induction without lemma search. Add `--alethe` to both commands to require independently checked UNSAT proofs, not just solver replay. See [Checking SMT artifacts](./verification.md#checking-smt-artifacts) for tool requirements and examples.
+With `aorg prove <spec.aorg>` or `aorg verify <spec.aorg> --backend induction`, use `--emit-smt <new-dir>` to export standalone SAT/UNSAT queries, or `--check-smt <dir>` to regenerate and replay them against the definition. Both require direct induction without lemma search. Add `--alethe` to both commands to require flat, independently checked UNSAT refutations, not just solver replay. See [Checking SMT artifacts](./verification.md#checking-smt-artifacts) for tool requirements and scope restrictions.
 
 ---
 
