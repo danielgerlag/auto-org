@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Net.Http.Json;
 using AutoOrg.Cli;
 using AutoOrg.Core;
 using AutoOrg.Server;
@@ -44,6 +45,24 @@ public sealed class ConservationProofTests
         Assert.Throws<FormatException>(() => AorgParser.Parse(Source.Replace("in_transit(Credit.amount)", "count(Credit)")));
         Assert.Throws<FormatException>(() => AorgParser.Parse(Source.Replace("sum(Sender.debited)", "sum(Sender.debited) - 1")));
         Assert.Throws<FormatException>(() => AorgParser.Parse("""org Root { domain Sub from "./transfer.aorg" }""", Path.GetDirectoryName(Example)));
+    }
+
+    [Fact]
+    public void DottedProgrammaticNamesCannotAliasAnotherClaimsEvidence()
+    {
+        var spec = AorgParser.Parse(Source);
+        var block = spec.Verifications.Single();
+        var claim = block.ConservationClaims.Single();
+        var ambiguous = spec with
+        {
+            Verifications = [
+                block with { Name = "Ledger.All" },
+                block with { Conservations = [claim with { Name = "All.Balanced", Right = [claim.Right[0]] }] }
+            ]
+        };
+        var result = ProofCertifier.Certify(ambiguous, "induction");
+        Assert.Null(result.Certificate);
+        Assert.Equal(2, result.Failures.Count(f => f.Contains("AORG030")));
     }
 
     [Fact]
@@ -112,6 +131,53 @@ public sealed class ConservationProofTests
                 OrgBundle.FromManifestJson(node.ToJsonString(), ProofPolicy.UnsafeUnverified));
             Assert.Contains("conservation claim", error.Message);
         }
+    }
+
+    [SmtSolverFact]
+    public async Task ControlPlaneDoesNotReuseAnotherProofsPersistedBalances()
+    {
+        var temp = Directory.CreateTempSubdirectory("conservation-api-");
+        try
+        {
+            var bindings = Path.Combine(temp.FullName, "bindings.toml");
+            await File.WriteAllTextAsync(bindings, $"""
+                [actors]
+                backend = "json_dir"
+                path = "{Path.Combine(temp.FullName, "state").Replace('\\', '/')}"
+                [ingress]
+                inbox = "off"
+                """);
+            await using var server = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
+            {
+                Mode = "api", BindingsPath = bindings, ProofPolicyOverride = ProofPolicy.DevBfs, BindHost = "127.0.0.1"
+            });
+            server.App.Urls.Clear();
+            server.App.Urls.Add("http://127.0.0.1:0");
+            await server.App.StartAsync();
+            using var http = new HttpClient { BaseAddress = new Uri(server.App.Urls.Single() + "/v1/orgs/ledger/") };
+            async Task Deploy(string source)
+            {
+                var spec = AorgParser.Parse(source);
+                var cert = ProofCertifier.Certify(spec, "induction").Certificate!;
+                var bundleJson = ProofCertifier.Seal(spec, source, cert).ToManifestJson();
+                using var response = await http.PostAsJsonAsync("deploy", new { bundleJson });
+                response.EnsureSuccessStatusCode();
+            }
+            await Deploy(Source);
+            using var receipt = await http.PostAsJsonAsync("ingress/Sender/Debit", new
+            {
+                sender = "Client", envelopeId = "first", payload = new { id = "a", destination = "b", amount = 7 }
+            });
+            receipt.EnsureSuccessStatusCode();
+            const string state = "state/Sender/a";
+            using var before = JsonDocument.Parse(await http.GetStringAsync(state));
+            Assert.Equal(7, before.RootElement.GetProperty("fields").GetProperty("debited").GetInt32());
+            await Deploy(Source.Replace("1.0.0", "2.0.0"));
+            using var after = await http.GetAsync(state);
+            Assert.Equal(System.Net.HttpStatusCode.NotFound, after.StatusCode);
+            await server.App.StopAsync();
+        }
+        finally { temp.Delete(true); }
     }
 
     [SmtSolverFact]

@@ -77,7 +77,9 @@ public static class ProofReferenceBinder
     private static IEnumerable<ProofReferenceError> BindConservation(OrgSpec spec, VerifyDecl verify, ConservationDecl claim)
     {
         var site = new Site(claim, $"{verify.Name}.{claim.Name}", $"verify '{verify.Name}' conservation '{claim.Name}'");
-        if (spec.Verifications.Count(v => v.Name == verify.Name) > 1 ||
+        if (string.IsNullOrWhiteSpace(verify.Name) || verify.Name.Contains('.') ||
+            string.IsNullOrWhiteSpace(claim.Name) || claim.Name.Contains('.') ||
+            spec.Verifications.Count(v => v.Name == verify.Name) > 1 ||
             verify.ConservationClaims.Count(c => c.Name == claim.Name) != 1 ||
             verify.Invariants.Concat(verify.Temporals).Any(p => p.Name == claim.Name))
             yield return site.Error("ambiguous block or property name.");

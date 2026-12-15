@@ -213,18 +213,21 @@ public static class ControlPlaneHostBuilder
                 _ => deferredInbox = DeferredApprovalInbox.Create(cfg, rec.OrgId, DeferredApprovalInbox.IdKeyFrom(srvCfg))
             };
 
-            // Strict multi-tenant `{orgId}::` namespacing over actor state, reminders, and distributed locks (backend-agnostic)!
+            // A conservation proof cannot inherit another program's balances, pending outbox or ingress.
+            // The incarnation survives restarts; the contract pins the full IR for this proof family.
+            var proofScope = bundle.Spec.Verifications.Any(v => v.ConservationClaims.Count > 0)
+                ? $"{rec.InboxScope}#{bundle.ContractSha256}" : null;
             var baseActorStore = ActorStateStoreFactory.Create(cfg.ActorBinding, cfg.BaseDirectory);
-            var nsActorStore = new NamespacedActorStateStore(rec.OrgId, baseActorStore);
+            var nsActorStore = new NamespacedActorStateStore(proofScope ?? rec.OrgId, baseActorStore);
             var baseReminderStore = ReminderStoreFactory.Create(cfg.ActorBinding, cfg.BaseDirectory);
-            var nsReminderStore = new NamespacedReminderStore(rec.OrgId, baseReminderStore);
+            var nsReminderStore = new NamespacedReminderStore(proofScope ?? rec.OrgId, baseReminderStore);
 
             var engine = new OrgFabricEngine(bundle, policy, cfg, tools, handler, externs, actorStateStore: nsActorStore, reminderStore: nsReminderStore, proofTrust: proofTrust);
             mockSpecSource.Attach(engine);
             IngressInbox? inbox = null;
             if (inboxEnabled && InboxStoreFactory.IsEnabled(ingressBinding, cfg.ActorBinding))
             {
-                inbox = new IngressInbox(engine, new NamespacedInboxStore(rec.OrgId, SharedInboxStore(cfg), rec.InboxScope), ingressBinding,
+                inbox = new IngressInbox(engine, new NamespacedInboxStore(rec.OrgId, SharedInboxStore(cfg), proofScope ?? rec.InboxScope), ingressBinding,
                     scope: rec.OrgId, podId: options.PodIp);
             }
             if (router is not null)
