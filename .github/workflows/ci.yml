@@ -5,6 +5,10 @@ on:
     branches: [main]
   pull_request:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   changes:
     runs-on: ubuntu-latest
@@ -12,8 +16,11 @@ jobs:
       helm: ${{ steps.scope.outputs.helm }}
       orleans: ${{ steps.scope.outputs.orleans }}
       persistence: ${{ steps.scope.outputs.persistence }}
+      persistence_tla: ${{ steps.scope.outputs.persistence_tla }}
       dotnet: ${{ steps.scope.outputs.dotnet }}
+      dotnet_examples: ${{ steps.scope.outputs.dotnet_examples }}
       python: ${{ steps.scope.outputs.python }}
+      snippets: ${{ steps.scope.outputs.snippets }}
       binaries: ${{ steps.scope.outputs.binaries }}
       tlaps: ${{ steps.scope.outputs.tlaps }}
     steps:
@@ -72,6 +79,11 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: "10.0.x"
+      - uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: ${{ runner.os }}-nuget-net10-${{ hashFiles('**/*.csproj', '**/*.props', '**/*.targets', '**/NuGet.Config', '**/nuget.config', 'global.json') }}
+          restore-keys: ${{ runner.os }}-nuget-net10-
       - name: Verify PostgreSQL and Redis Orleans providers end to end
         run: bash scripts/verify_orleans.sh
 
@@ -85,10 +97,19 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: "10.0.x"
+      - uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: ${{ runner.os }}-nuget-net10-${{ hashFiles('**/*.csproj', '**/*.props', '**/*.targets', '**/NuGet.Config', '**/nuget.config', 'global.json') }}
+          restore-keys: ${{ runner.os }}-nuget-net10-
 
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            src/python/autoorg-core/pyproject.toml
+            src/langgraph/pyproject.toml
 
       - name: Install persistence contract dependencies
         run: |
@@ -107,16 +128,12 @@ jobs:
           path: ${{ runner.temp }}/persistence-results
           if-no-files-found: warn
 
-  dotnet-and-tla:
+  persistence-tla:
     needs: changes
-    if: needs.changes.outputs.dotnet == 'true'
+    if: needs.changes.outputs.persistence_tla == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
-      - uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: "10.0.x"
 
       - uses: actions/setup-python@v5
         with:
@@ -144,6 +161,34 @@ jobs:
           path: ${{ runner.temp }}/persistence-tla-results
           if-no-files-found: warn
 
+  dotnet-and-tla:
+    needs: changes
+    if: needs.changes.outputs.dotnet == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+      - uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: ${{ runner.os }}-nuget-net10-${{ hashFiles('**/*.csproj', '**/*.props', '**/*.targets', '**/NuGet.Config', '**/nuget.config', 'global.json') }}
+          restore-keys: ${{ runner.os }}-nuget-net10-
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: src/python/autoorg-core/pyproject.toml
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Download TLA+ TLC (tla2tools.jar)
+        run: |
+          mkdir -p ~/.aorg/tools
+          curl -fsSL https://github.com/tlaplus/tlaplus/releases/latest/download/tla2tools.jar -o ~/.aorg/tools/tla2tools.jar
+
       - name: Install autoorg-core with Z3 for the external SMT backend
         run: python -m pip install -e "src/python/autoorg-core[z3]"
 
@@ -154,21 +199,6 @@ jobs:
           dotnet build AutoOrg.slnx -c Release
           dotnet test AutoOrg.slnx -c Release --no-build --verbosity normal
           dotnet run --no-build -c Release --project src/core/AutoOrg.Cli -- certify --builtin dotnet
-
-      - name: Restore locked public example skill
-        run: dotnet run --no-build -c Release --project src/core/AutoOrg.Cli -- fetch examples/TutorialVideoStudio/video-studio.aorg
-
-      - name: Verify specifications and offline .NET examples
-        run: |
-          python -m unittest discover -s scripts -p 'test_verify_examples.py' -v
-          python scripts/verify_examples.py --group dotnet --report "$RUNNER_TEMP/dotnet-examples.json"
-
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: dotnet-example-results
-          path: ${{ runner.temp }}/dotnet-examples.json
-          if-no-files-found: ignore
 
       - name: Dry-run NuGet pack
         run: |
@@ -196,6 +226,50 @@ jobs:
           done
           ls -la dist-nuget
 
+  dotnet-examples:
+    needs: changes
+    if: needs.changes.outputs.dotnet_examples == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+      - uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: ${{ runner.os }}-nuget-net10-${{ hashFiles('**/*.csproj', '**/*.props', '**/*.targets', '**/NuGet.Config', '**/nuget.config', 'global.json') }}
+          restore-keys: ${{ runner.os }}-nuget-net10-
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: src/python/autoorg-core/pyproject.toml
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Download TLA+ TLC (tla2tools.jar)
+        run: |
+          mkdir -p ~/.aorg/tools
+          curl -fsSL https://github.com/tlaplus/tlaplus/releases/latest/download/tla2tools.jar -o ~/.aorg/tools/tla2tools.jar
+      - name: Install external SMT backend
+        run: python -m pip install -e "src/python/autoorg-core[z3]"
+      - name: Build aorg CLI and restore locked public example skill
+        run: |
+          dotnet build src/core/AutoOrg.Cli/AutoOrg.Cli.csproj -c Release
+          dotnet run --no-build -c Release --project src/core/AutoOrg.Cli -- fetch examples/TutorialVideoStudio/video-studio.aorg
+      - name: Verify specifications and offline .NET examples
+        run: |
+          python -m unittest discover -s scripts -p 'test_verify_examples.py' -v
+          python scripts/verify_examples.py --group dotnet --configuration Release --skip-cli-build --report "$RUNNER_TEMP/dotnet-examples.json"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dotnet-example-results
+          path: ${{ runner.temp }}/dotnet-examples.json
+          if-no-files-found: ignore
+
   python-langgraph:
     needs: changes
     if: needs.changes.outputs.python == 'true'
@@ -206,10 +280,19 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: "10.0.x"
+      - uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: ${{ runner.os }}-nuget-net10-${{ hashFiles('**/*.csproj', '**/*.props', '**/*.targets', '**/NuGet.Config', '**/nuget.config', 'global.json') }}
+          restore-keys: ${{ runner.os }}-nuget-net10-
 
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            src/python/autoorg-core/pyproject.toml
+            src/langgraph/pyproject.toml
 
       - name: Build aorg CLI for cross-runtime tests
         run: dotnet build src/core/AutoOrg.Cli/AutoOrg.Cli.csproj
@@ -226,18 +309,15 @@ jobs:
           (cd src/langgraph && pytest -v)
           dotnet run --no-build --project src/core/AutoOrg.Cli -- certify --adapter "python -m autoorg.tck_adapter"
 
-      - name: Verify offline Python examples and documentation snippets
+      - name: Verify offline Python examples
         run: |
-          python scripts/verify_examples.py --group python --report "$RUNNER_TEMP/python-examples.json"
-          python scripts/verify_examples.py --group snippets --report "$RUNNER_TEMP/documentation-examples.json"
+          python scripts/verify_examples.py --group python --skip-cli-build --report "$RUNNER_TEMP/python-examples.json"
 
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: python-and-documentation-example-results
-          path: |
-            ${{ runner.temp }}/python-examples.json
-            ${{ runner.temp }}/documentation-examples.json
+          name: python-example-results
+          path: ${{ runner.temp }}/python-examples.json
           if-no-files-found: ignore
 
       - name: Dry-run PyPI wheel & sdist build
@@ -245,6 +325,38 @@ jobs:
           python -m build --outdir dist-py src/python/autoorg-core
           python -m build --outdir dist-py src/langgraph
           twine check dist-py/*
+
+  documentation-snippets:
+    needs: changes
+    if: needs.changes.outputs.snippets == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+      - uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: ${{ runner.os }}-nuget-net10-${{ hashFiles('**/*.csproj', '**/*.props', '**/*.targets', '**/NuGet.Config', '**/nuget.config', 'global.json') }}
+          restore-keys: ${{ runner.os }}-nuget-net10-
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            src/python/autoorg-core/pyproject.toml
+            src/langgraph/pyproject.toml
+      - name: Install documentation example dependencies
+        run: python -m pip install -e "src/python/autoorg-core[dev]" -e "src/langgraph[dev,deepagents,sqlite,otel]"
+      - name: Verify documentation snippets
+        run: python scripts/verify_examples.py --group snippets --report "$RUNNER_TEMP/documentation-examples.json"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: documentation-example-results
+          path: ${{ runner.temp }}/documentation-examples.json
+          if-no-files-found: ignore
 
   build-binaries:
     needs: changes
@@ -255,8 +367,7 @@ jobs:
         include: ${{ fromJSON(
           github.event_name == 'pull_request' &&
           '[
-            {"rid":"linux-x64","os":"ubuntu-latest","smoke":"true"},
-            {"rid":"linux-arm64","os":"ubuntu-latest","smoke":"false"}
+            {"rid":"linux-x64","os":"ubuntu-latest","smoke":"true"}
           ]' ||
           '[
             {"rid":"linux-x64","os":"ubuntu-latest","smoke":"true"},
@@ -271,6 +382,11 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: "10.0.x"
+      - uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: ${{ runner.os }}-nuget-net10-${{ hashFiles('**/*.csproj', '**/*.props', '**/*.targets', '**/NuGet.Config', '**/nuget.config', 'global.json') }}
+          restore-keys: ${{ runner.os }}-nuget-net10-
 
       - name: Build & smoke-test standalone binaries (${{ matrix.rid }})
         shell: bash
@@ -310,8 +426,11 @@ jobs:
       - helm-chart
       - orleans-providers
       - persistence-contracts
+      - persistence-tla
       - dotnet-and-tla
+      - dotnet-examples
       - python-langgraph
+      - documentation-snippets
       - build-binaries
       - tlaps-proofs
     runs-on: ubuntu-latest
