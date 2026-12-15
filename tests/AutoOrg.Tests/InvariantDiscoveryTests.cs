@@ -12,6 +12,29 @@ public sealed class DiscoveryEnvironment;
 [Collection(nameof(DiscoveryEnvironment))]
 public sealed class InvariantDiscoveryTests
 {
+    private static string Mixed => File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..",
+        "tests", "fixtures", "bundles", "mixed-effects-progress.aorg"));
+
+    [SmtSolverFact]
+    public void DiscoveredDeclarationsRemainUsableAlongsideNamedMonitors()
+    {
+        static OrgSpec AddSuggestions(string source, DiscoveryReport report)
+        {
+            var declarations = string.Join("\n", report.Invariants.Select(i => i.Declaration));
+            return AorgParser.Parse(source.Insert(source.LastIndexOf("  }", StringComparison.Ordinal), declarations + "\n"));
+        }
+
+        var report = InvariantDiscovery.Discover(AorgParser.Parse(Mixed));
+        Assert.Contains(report.Invariants, i => i.Declaration.EndsWith("!x.paid implies x.total == 0") &&
+            i.Witnesses == 3 && i.Evidence == DiscoveryEvidence.Proved);
+        var assertions = AddSuggestions(Mixed, report).Verifications.Single().Invariants;
+        var source = Mixed.Replace("temporal Resolves:", $"temporal {assertions[0].Name}:")
+            .Replace("temporal Order:", $"temporal {assertions[1].Name}:");
+        var result = InvariantDiscovery.Discover(AorgParser.Parse(source));
+        Assert.NotEmpty(result.Invariants);
+        Assert.Empty(ProofReferenceBinder.Analyze(AddSuggestions(source, result)));
+    }
+
     private const string Meter = """
         org Measures version "1.0.0" {
           msg Sample(id: Id, level: Int)
@@ -122,6 +145,40 @@ public sealed class InvariantDiscoveryTests
         {
             Environment.SetEnvironmentVariable(SmtSolverLocator.EnvVar, previous);
             File.Delete(path);
+        }
+    }
+
+    [Fact]
+    public void MixedCoverageSeparatesActorWitnessesFromFiniteMonitorsAndCommittedCalls()
+    {
+        var previous = Environment.GetEnvironmentVariable(SmtSolverLocator.EnvVar);
+        try
+        {
+            Environment.SetEnvironmentVariable(SmtSolverLocator.EnvVar, "none");
+            var mixed = AorgParser.Parse(Mixed);
+            var full = InvariantDiscovery.Discover(mixed);
+            var scenario = Assert.Single(full.Scenarios);
+            Assert.Equal(2, scenario.EffectTriggers!["Matches"]);
+            Assert.Equal(2, scenario.EffectTriggers["Once"]);
+            Assert.Equal(1, Assert.Single(scenario.Monitors, m => m.Kind == "response").TriggerCount);
+            Assert.Equal(2, Assert.Single(scenario.Monitors, m => m.Kind == "precedence").TriggerCount);
+            Assert.All(scenario.Monitors, m => Assert.Equal(ProofScopes.Bounded, m.Scope));
+            Assert.Contains(full.Invariants, i => i.Declaration.EndsWith("x.paid implies x.total > 0")
+                && i.Witnesses == 2 && i.Evidence == DiscoveryEvidence.Bounded);
+            var partial = InvariantDiscovery.Discover(mixed, maxStates: scenario.States - 1);
+            Assert.NotEmpty(partial.Invariants);
+            Assert.All(partial.Invariants, i => Assert.Equal(DiscoveryEvidence.Suggested, i.Evidence));
+            var stopped = Assert.Single(partial.Scenarios);
+            Assert.Null(stopped.EffectTriggers);
+            Assert.All(stopped.Monitors, m =>
+            {
+                Assert.Null(m.TriggerCount);
+                Assert.Equal(ProofPropertyResults.Skipped, m.Result);
+            });
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(SmtSolverLocator.EnvVar, previous);
         }
     }
 

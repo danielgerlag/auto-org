@@ -41,7 +41,9 @@ internal static class DiscoverCommand
             stdout.WriteLine($"  {s.Name}: {s.States} states, {(s.Complete ? "bounded exploration complete" : s.Failure)}");
             if (s.EffectTriggers is not null)
                 foreach (var (effect, count) in s.EffectTriggers)
-                    stdout.WriteLine($"    {effect}: {count} observed triggers");
+                    stdout.WriteLine($"    {effect}: {count} triggered committed calls (bounded)");
+            foreach (var monitor in s.Monitors)
+                AssuranceReport.Property(stdout, monitor, exhaustive: s.Complete);
         }
         foreach (var note in report.Diagnostics) stdout.WriteLine($"[NOTE] {note}");
         foreach (var gap in report.EffectGaps)

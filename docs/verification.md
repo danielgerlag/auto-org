@@ -249,7 +249,9 @@ The search keeps up to 1,500 templates and submits up to 24 surviving candidates
 | `Bounded` | All original finite scenarios completed without a counterexample, but there is no unbounded proof. |
 | `Suggested` | Observations only. At least one scenario failed or stopped early, and there is no proof. |
 
-`Scenarios` includes states, domains, effective limits, failures and committed effect trigger counts. `--max-states` caps each block at 10,000 states by default; a smaller declared limit wins. With no solver, `Diagnostics` explains why induction is unavailable. A successful command means the report was produced, **not** that the spec passed.
+`Scenarios` includes states, domains, effective limits and failures. `EffectTriggers` counts triggered committed calls. `Monitors` reports bounded results separately: `TriggerCount` counts distinct keys for recurring responses and distinct matching tuples for precedence. Incomplete exploration omits counts rather than reporting zero. An unbounded proof of a suggested invariant does not prove a monitor.
+
+`--max-states` caps each block at 10,000 states by default; a smaller declared limit wins. With no solver, `Diagnostics` explains why induction is unavailable. A successful command means the report was produced, **not** that the spec passed.
 
 `EffectGaps` lists irreversible operations without contracts, uniqueness-only checks and possible approval-binding gaps. Discovery matches each call's argument expressions and required roles to `effect_hash` requests. This is a syntactic hint, not a dataflow proof. A conditional approval can exempt an unmatched site only if SMT rules out its guard there. Without a solver, automatic paths may therefore need manual review, as may equivalent aliases. Check actual committed arguments, final state and business-key uniqueness with `effect` declarations; a state invariant alone cannot establish them.
 

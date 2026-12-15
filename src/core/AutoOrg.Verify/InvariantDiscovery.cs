@@ -10,7 +10,7 @@ public sealed record DiscoveredInvariant(string Actor, string Declaration, Disco
 
 public sealed record DiscoveryScenario(string Name, int States, bool Complete, string? Failure,
     IReadOnlyDictionary<string, string>? Domains, IReadOnlyDictionary<string, string>? Limits,
-    IReadOnlyDictionary<string, int>? EffectTriggers);
+    IReadOnlyDictionary<string, int>? EffectTriggers, IReadOnlyList<ProofPropertyResult> Monitors);
 
 public sealed record EffectGap(string Operation, string? Actor, string Kind, string Advice);
 
@@ -34,7 +34,9 @@ public static class InvariantDiscovery
             notes.Add("No verify block. Add bounds and world_emit inputs to exercise actor state.");
         var scenarios = new List<DiscoveryScenario>();
         var names = spec.Verifications.SelectMany(v => v.Invariants.Concat(v.Temporals).Select(a => a.Name)
-            .Concat(v.EffectList.Select(e => e.Name))).ToHashSet(StringComparer.Ordinal);
+            .Concat(v.EffectList.Select(e => e.Name))
+            .Concat((v.Responses ?? []).Select(r => r.Name))
+            .Concat((v.Precedences ?? []).Select(p => p.Name))).ToHashSet(StringComparer.Ordinal);
         var pools = spec.Actors.Where(a => a.StateFields.Count > 0).ToDictionary(a => a.Name,
             a => Candidates(spec, a, names, notes), StringComparer.Ordinal);
         foreach (var verify in spec.Verifications)
@@ -45,9 +47,12 @@ public static class InvariantDiscovery
                 var env = new Dictionary<string, object?> { [pool[0].Assertion.QuantifierVar] = fields };
                 pool.RemoveAll(candidate => !candidate.Observe(fields, env));
             });
+            var monitors = verify.HasMonitors ? ProofCertifier.BoundedResults(verify, result)
+                .Where(p => p.Kind is "response" or "precedence")
+                .Select(p => p with { Scope = ProofScopes.Bounded }).ToList() : [];
             scenarios.Add(new(verify.Name, result.ExploredStates, result.Passed, result.Passed ? null :
                 $"{result.FailureKind}: {result.ViolatedProperty}", result.DerivedDomains, result.EffectiveLimits,
-                result.Coverage?.EffectTriggers));
+                result.Coverage?.EffectTriggers, monitors));
             if (result.ExploredAllStates && result.Coverage?.EffectTriggers is { } counts)
                 foreach (var (effect, count) in counts.Where(c => c.Value == 0))
                     notes.Add($"{verify.Name}.{effect}: effect never triggered. Exercise the call and any approval guard.");
