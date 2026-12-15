@@ -113,6 +113,8 @@ internal sealed partial class ReplaySession
     private OrgFabricEngine? _engine;
     private int _agentSteps;
     private string? _violation;
+    // The first time the safety property could not be evaluated on runtime state (so the replay can't vouch it held).
+    private string? _evaluationFailure;
 
     public ReplaySession(OrgSpec spec, CounterexampleScenario scenario, CancellationToken ct)
     {
@@ -860,6 +862,7 @@ internal sealed partial class ReplaySession
         try { result = Evaluate(_property); }
         catch (Exception ex) when (ex is InvalidOperationException or FormatException or InvalidCastException)
         {
+            lock (_gate) _evaluationFailure ??= ex.Message;
             Divergence(null, $"could not evaluate {_property.Name} on runtime state: {ex.Message}");
             return;
         }
@@ -880,8 +883,10 @@ internal sealed partial class ReplaySession
 
         if (!_propertyIsTemporal)
         {
-            return _violation is not null
-                ? Finish(ReplayVerdict.Reproduced, $"invariant `{_property.Name}` fails on the runtime: {_violation} ({progress}).")
+            if (_violation is not null)
+                return Finish(ReplayVerdict.Reproduced, $"invariant `{_property.Name}` fails on the runtime: {_violation} ({progress}).");
+            return _evaluationFailure is not null
+                ? Finish(ReplayVerdict.Inconclusive, $"could not evaluate `{_property.Name}` on runtime state: {_evaluationFailure} ({progress}).")
                 : Finish(ReplayVerdict.NotReproduced, $"invariant `{_property.Name}` held in every runtime state observed during the replay ({progress}).");
         }
 

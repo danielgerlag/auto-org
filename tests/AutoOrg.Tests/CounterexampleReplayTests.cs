@@ -41,6 +41,39 @@ public sealed class CounterexampleReplayTests
         File.ReadAllText(FlawedFactoryPath).Replace("if rv.approved {", "if rv.approved && rv.diff_hash == current_hash {", StringComparison.Ordinal);
 
     [Fact]
+    public async Task SafetyPropertyThatCannotBeEvaluated_IsInconclusive_NotNotReproduced()
+    {
+        // The invariant can never be evaluated (a number compared with a non-numeric string), so the replay never
+        // established whether it holds. It used to record that as a divergence only and conclude NotReproduced, which
+        // makes `aorg replay` exit 0 and the emitted regression test pass.
+        const string src = """
+            org EvalFails version "1.0" {
+              msg Go(id: Id)
+              actor A keyed_by(id: Id) {
+                state { n: Int = 0 }
+                on m: Go from W { n = n + 1 }
+              }
+              verify V {
+                bounds { Id: {"K1"} }
+                world_emit W : Go -> A
+                invariant G: always correlation_cost >= "abc"
+              }
+            }
+            """;
+        var go = Msg("W", "A", "Go", ("id", "K1"));
+        var scenario = new CounterexampleScenario("EvalFails", "V", "G", "SafetyInvariant",
+        [
+            Step("World:W", "emit Go(id=K1) -> A", new WorldInputEvent("W", go)),
+            Step("A[K1]", "on Go from W", new ActorTurnEvent("A", "K1", go, [], TurnOutcome.Committed)),
+        ], SpecSource: src);
+
+        var result = await CounterexampleReplayer.ReplayAsync(AorgParser.Parse(src), scenario);
+
+        Assert.Equal(ReplayVerdict.Inconclusive, result.Verdict);
+        Assert.Contains("could not evaluate", result.Explanation);
+    }
+
+    [Fact]
     public async Task FlawedFactoryCounterexample_ReproducesOnTheRuntime()
     {
         var result = await CounterexampleReplayer.ReplayAsync(AorgParser.ParseFile(FlawedFactoryPath), FlawedFactoryScenario());
