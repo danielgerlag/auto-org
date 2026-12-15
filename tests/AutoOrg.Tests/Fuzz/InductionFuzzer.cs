@@ -761,7 +761,7 @@ internal sealed class FuzzExecutor
     private sealed record Suspended(string ActorName, string Key, OrgStepKernel.TurnSession Session, NeedPreCommitEffect Need, string Label);
 
     /// <summary>Runs one random execution; returns the first claim it breaks, if any.</summary>
-    public FuzzBreak? Run(int seed, int steps, Action<Committed>? onCommit = null)
+    public FuzzBreak? Run(int seed, int steps, Action<OrgEnvelope, Committed>? onCommit = null)
     {
         var r = new Random(seed);
         var trace = new List<string>();
@@ -835,7 +835,7 @@ internal sealed class FuzzExecutor
                         continue;
                     case Committed c:
                         states[(actor.Name, key)] = c.NewState;
-                        onCommit?.Invoke(c);
+                        onCommit?.Invoke(session.Envelope, c);
                         var emitDescs = c.Outbox.OfType<EmitMessageOutbox>().Select(e => $"{e.MsgType}{Fmt(e.Payload)}->{e.Target}").ToList();
                         trace.Add($"  {label}: COMMITTED {actor.Name}[{key}]={Fmt(c.NewState.Fields)}{(emitDescs.Count > 0 ? " emits " + string.Join("; ", emitDescs) : "")}");
                         foreach (var e in c.UnstashedToReplay) pending.Enqueue(e);

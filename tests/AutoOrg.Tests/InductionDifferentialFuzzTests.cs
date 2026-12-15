@@ -78,6 +78,8 @@ public sealed class InductionDifferentialFuzzTests(ITestOutputHelper output)
             var probes = new[] { "width", "nr", "nt" }.Select(field =>
                 new FInvariant("V", $"Zero_{field}", "A", "a", $"a.{field} == 0")).ToArray();
             var spec = AorgParser.Parse((generated with { Invariants = [.. generated.Invariants, .. probes] }).Render());
+            Assert.Empty(InductionFuzzFragment.OutsideReasons(spec));
+            Assert.DoesNotContain(StaticAnalyzer.Analyze(spec), d => d.Severity == "ERROR");
             var report = InductiveInvariantProver.Prove(spec, InductionFuzzer.Options(SmtSolverFactAttribute.Info));
             var claims = InductionFuzzer.Claims(spec, report);
             Assert.True(claims.Where(c => c.Kind == "invariant").Select(c => c.Subject).ToHashSet().SetEquals(["A.Members", "A.Sizes"]),
@@ -86,13 +88,14 @@ public sealed class InductionDifferentialFuzzTests(ITestOutputHelper output)
             var roles = new HashSet<string>();
             var tags = new HashSet<string>();
             int escalations = 0, curations = 0;
-            var failure = executor.Run(42, 100, c =>
+            var failure = executor.Run(42, 100, (env, c) =>
             {
                 var fields = c.NewState.Fields;
-                var text = Assert.IsType<string>(fields["s"]);
-                var append = Assert.IsType<AppendMemoryOutbox>(c.Outbox[0]);
-                Assert.Equal("LogEntries", append.MemoryName);
-                roles.Add(append.Entry);
+                var text = Assert.IsType<string>(env.Payload["payload_hash"]);
+                Assert.Equal(text, fields["s"]);
+                Assert.Equal(2, c.Outbox.Count);
+                Assert.Equal(new AppendMemoryOutbox("LogEntries", env.Sender), c.Outbox[0]);
+                roles.Add(env.Sender);
                 tags.Add(text);
                 Assert.True(roles.SetEquals(Assert.IsType<HashSet<string>>(fields["roles"])));
                 Assert.True(tags.SetEquals(Assert.IsType<HashSet<string>>(fields["tags"])));
@@ -111,11 +114,14 @@ public sealed class InductionDifferentialFuzzTests(ITestOutputHelper output)
                 }
             });
             Assert.Null(failure);
-            Assert.True(roles.SetEquals(["Boss", "Lead"]) && escalations > 0 && curations > tags.Count);
+            Assert.True(roles.SetEquals(["Boss", "Lead"]));
+            Assert.True(escalations > 0 && curations > tags.Count);
 
             // Each zero-size probe holds initially but must break after a commit, not be rolled back.
             foreach (var probe in probes)
             {
+                var result = Assert.Single(report.Obligations, o => o.Subject == $"A.{probe.Name}");
+                Assert.True(result.Status == InductionStatus.Violated, $"{result.Subject}: {result.Status} {result.Detail}");
                 var falseClaim = new FuzzClaim("invariant", probe.Name, "A", null, "a", AorgParser.ParseExpression(probe.Expr));
                 var failureProbe = new FuzzExecutor(spec, [falseClaim]).Run(42, 100);
                 Assert.NotNull(failureProbe);

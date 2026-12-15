@@ -294,6 +294,7 @@ public sealed class ProofCertificateTests
         var result = ProofCertifier.Certify(spec, "induction");
         Assert.True(result.Passed, string.Join("\n", result.Failures));
         var certificate = result.Certificate!;
+        Assert.Equal(ProofTiers.StrictFormal, certificate.Tier);
         var run = Assert.Single(certificate.Engines, e => e.Name == "induction");
         Assert.True(run.FuzzValidatedFragment, run.Detail);
         Assert.Contains(certificate.Properties, p => p is
@@ -308,10 +309,11 @@ public sealed class ProofCertificateTests
         bool exercised = false;
         for (int seed = 1; seed <= 100; seed++)
         {
-            Assert.Null(executor.Run(seed, 14, c =>
+            Assert.Null(executor.Run(seed, 14, (env, c) =>
             {
                 if (c.NewState.Fields["refund_usd"] is int and > 100)
                 {
+                    Assert.Equal("Manager", env.Sender);
                     Assert.True(Assert.IsType<bool>(c.NewState.Fields["paid"]));
                     Assert.Contains("Manager", Assert.IsType<HashSet<string>>(c.NewState.Fields["approvals"]));
                     Assert.Contains(c.Outbox, e => e is AppendMemoryOutbox { MemoryName: "AuditLog" });
