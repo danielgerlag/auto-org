@@ -42,6 +42,7 @@ Metadata:
           - EnableAdminPort
           - TaskNetwork
           - DbInstanceClass
+          - DbMaxPoolSize
           - DbName
           - DbMasterUsername
           - DbDeletionProtection
@@ -63,182 +64,188 @@ Parameters:
   ImageUri:
     Type: String
     Default: ghcr.io/danielgerlag/aorg-server:latest
-    Description: aorg-server image and tag. Multi-arch by default.
+    Description: aorg-server image URI.
   ToolSinkImageUri:
     Type: String
     Default: ''
-    Description: ECR image for the order-mesh tool sink. Empty skips that service.
+    Description: ECR image for order-mesh tool sink. Empty skips it.
   DesiredCount:
     Type: Number
     Default: 1
     MinValue: 1
     MaxValue: 20
-    Description: aorg-server task count. With ClusterMode=none, state is not merged across tasks.
+    Description: aorg-server task count.
   AllowedCidr:
     Type: String
     AllowedPattern: '^(([0-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])\.){3}([0-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])/([0-9]|[1-2][0-9]|3[0-2])$'
-    Description: IPv4 CIDR for the ALB. Required. No 0.0.0.0/0 default.
+    Description: Required IPv4 CIDR for ALB.
   CertificateArn:
     Type: String
     Default: ''
     AllowedPattern: '^$|^arn:aws[a-z-]*:acm:[a-z0-9-]+:[0-9]{12}:certificate/.+$'
-    Description: ACM certificate ARN for HTTPS on 443. Empty keeps HTTP on 80.
+    Description: ACM cert ARN for HTTPS 443. Empty uses HTTP 80.
   AlbIdleTimeout:
     Type: Number
     Default: 3600
     MinValue: 1
     MaxValue: 4000
-    Description: ALB idle timeout in seconds.
+    Description: ALB idle timeout (seconds).
   ClusterMode:
     Type: String
     Default: none
     AllowedValues: [none, rendezvous]
-    Description: AORG_CLUSTER. rendezvous uses the Cloud Map aorg record. Ignored when OrleansProvider is set.
+    Description: AORG_CLUSTER. Ignored if OrleansProvider is set.
   OrleansProvider:
     Type: String
     Default: none
     AllowedValues: [none, postgres, redis]
-    Description: Sets AORG_CLUSTER=orleans. postgres uses RDS (not with TaskNetwork=endpoints); redis adds ElastiCache.
+    Description: AORG_CLUSTER=orleans store (postgres=RDS, redis=ElastiCache).
   RedisNodeType:
     Type: String
     Default: cache.t4g.micro
     AllowedPattern: '^cache\.[a-z0-9]+\.[a-z0-9]+$'
-    Description: ElastiCache node type when OrleansProvider=redis.
+    Description: ElastiCache node type.
   EnableAdminPort:
     Type: String
     Default: 'false'
     AllowedValues: ['true', 'false']
-    Description: Set AORG_ADMIN_PORT=8081. The ALB stays on 8080.
+    Description: Set AORG_ADMIN_PORT=8081.
   TaskNetwork:
     Type: String
     Default: public
     AllowedValues: [public, nat, endpoints]
-    Description: endpoints has no internet path and needs ECR images and an s3:// org URL.
+    Description: Task network mode (endpoints has no internet).
   StateStore:
     Type: String
     Default: postgres
     AllowedValues: [postgres, efs]
-    Description: postgres stores actors in RDS. efs stores json_dir on EFS; DesiredCount must be 1.
+    Description: postgres=RDS, efs=EFS json_dir (DesiredCount=1).
   BootstrapImageUri:
     Type: String
     Default: public.ecr.aws/amazonlinux/amazonlinux:2023
-    Description: Image that fetches the org (bash and curl). Use an ECR copy with TaskNetwork=endpoints.
+    Description: Org bootstrap image (bash/curl).
   DbInstanceClass:
     Type: String
     Default: db.t4g.micro
     AllowedPattern: '^db\.[a-z0-9]+\.[a-z0-9]+$'
-    Description: RDS instance class. Default db.t4g.micro.
+    Description: RDS class (size with DbMaxPoolSize and DesiredCount).
+  DbMaxPoolSize:
+    Type: Number
+    Default: 24
+    MinValue: 8
+    MaxValue: 200
+    Description: Max Postgres pool size per task (AORG_PG_MAX_POOL_SIZE).
   DbName:
     Type: String
     Default: aorg
     AllowedPattern: '^[A-Za-z][A-Za-z0-9_]{0,62}$'
-    Description: Postgres database name, injected as PG_DATABASE.
+    Description: Postgres DB name (PG_DATABASE).
   DbMasterUsername:
     Type: String
     Default: aorgadmin
     AllowedPattern: '^[A-Za-z][A-Za-z0-9_]{0,62}$'
-    Description: Postgres user, injected as PG_USER.
+    Description: Postgres user (PG_USER).
   ProjectTag:
     Type: String
     Default: auto-org
     AllowedPattern: '^[A-Za-z0-9_.:/=+\-@]+$'
-    Description: Value of the project tag on stack resources.
+    Description: project tag value.
   CpuArchitecture:
     Type: String
     Default: X86_64
     AllowedValues: [X86_64, ARM64]
-    Description: Fargate CPU architecture. ARM64 needs arm64 images.
+    Description: Fargate CPU arch.
   SpecPath:
     Type: String
     Default: /app/order-mesh.aorg
-    Description: AORG_SPEC inside the image.
+    Description: In-image AORG_SPEC.
   BindingsPath:
     Type: String
     Default: /app/aorg.aws.toml
-    Description: AORG_BINDINGS path inside the image.
+    Description: In-image AORG_BINDINGS.
   NamespaceName:
     Type: String
     Default: aorg.local
     AllowedPattern: '^[A-Za-z0-9.-]+$'
-    Description: Cloud Map private DNS namespace.
+    Description: Cloud Map DNS namespace.
   EnableBedrock:
     Type: String
     Default: 'false'
     AllowedValues: ['true', 'false']
-    Description: Attach bedrock:InvokeModel to the task role.
+    Description: Grant bedrock:InvokeModel.
   DbDeletionProtection:
     Type: String
     Default: 'false'
     AllowedValues: ['true', 'false']
-    Description: RDS deletion protection. false deletes the database with the stack.
+    Description: RDS deletion protection.
   OrgSource:
     Type: String
     Default: url
     AllowedValues: [url, image]
-    Description: url fetches OrgSourceUrl (api mode if empty). image uses SpecPath and BindingsPath in ImageUri.
+    Description: url=OrgSourceUrl (empty=api), image=in-image.
   OrgSourceUrl:
     Type: String
     Default: ''
-    Description: HTTPS or s3:// URL of a .aorg or .orgir.json. Empty runs api mode. s3:// needs OrgBucketName.
+    Description: HTTPS or s3:// .aorg/.orgir.json URL (empty=api).
   OrgKind:
     Type: String
     Default: aorg
     AllowedValues: [aorg, orgir]
-    Description: With OrgSourceUrl, aorg compiles on boot and orgir loads a sealed bundle.
+    Description: OrgSourceUrl format (aorg or orgir).
   ProofPolicy:
     Type: String
     Default: ''
     AllowedValues: ['', dev, strict_formal]
-    Description: AORG_PROOF_POLICY override. Empty uses server defaults.
+    Description: AORG_PROOF_POLICY override.
   MockTools:
     Type: String
     Default: 'false'
     AllowedValues: ['false', 'true']
-    Description: true sets AORG_MOCK_TOOLS for specs whose tools have no live bindings.
+    Description: Enable AORG_MOCK_TOOLS.
   OrgBucketName:
     Type: String
     Default: ''
     AllowedPattern: '^$|^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$'
-    Description: Bucket the task may read when OrgSourceUrl is s3://.
+    Description: S3 bucket for s3:// OrgSourceUrl.
   ModelProvider:
     Type: String
     Default: none
     AllowedValues: [none, bedrock, foundry]
-    Description: bedrock adds InvokeModel. foundry injects the endpoint and Azure credentials.
+    Description: Model provider (none, bedrock, foundry).
   ModelId:
     Type: String
     Default: ''
     AllowedPattern: '^[A-Za-z0-9._:/-]*$'
-    Description: Model id. Empty picks a provider default.
+    Description: Model id override.
   FoundryEndpoint:
     Type: String
     Default: ''
     AllowedPattern: '^$|^https://.+'
-    Description: Foundry resource endpoint. Set this when ModelProvider=foundry.
+    Description: Foundry endpoint URL.
   AzureTenantId:
     Type: String
     Default: ''
     AllowedPattern: '^[A-Za-z0-9-]*$'
-    Description: AZURE_TENANT_ID when ModelProvider=foundry.
+    Description: AZURE_TENANT_ID.
   AzureClientId:
     Type: String
     Default: ''
     AllowedPattern: '^[A-Za-z0-9-]*$'
-    Description: AZURE_CLIENT_ID when ModelProvider=foundry.
+    Description: AZURE_CLIENT_ID.
   AzureClientSecret:
     Type: String
     NoEcho: true
     Default: ''
-    Description: AZURE_CLIENT_SECRET. Empty skips that secret.
+    Description: AZURE_CLIENT_SECRET.
   BedrockApiKey:
     Type: String
     NoEcho: true
     Default: ''
-    Description: AWS_BEARER_TOKEN_BEDROCK, used instead of the task role.
+    Description: AWS_BEARER_TOKEN_BEDROCK.
   BedrockApiKeyRevision:
     Type: String
     Default: ''
-    Description: Change this when the key rotates so tasks restart. The CLI sets it.
+    Description: Revision tag for BedrockApiKey rotation.
 
 Mappings:
   Orleans:
@@ -745,7 +752,7 @@ Resources:
       SecretString: !If
         - OrleansRedis
         - !Sub '${Redis.PrimaryEndPoint.Address}:${Redis.PrimaryEndPoint.Port},password={{resolve:secretsmanager:${RedisAuthSecret}:SecretString}},ssl=true,abortConnect=false'
-        - !Sub 'Host=${Db.Endpoint.Address};Port=5432;Database=${DbName};Username=${DbMasterUsername};Password={{resolve:secretsmanager:${DbSecret}:SecretString:password}};SSL Mode=Require;Trust Server Certificate=true'
+        - !Sub 'Host=${Db.Endpoint.Address};Port=5432;Database=${DbName};Username=${DbMasterUsername};Password={{resolve:secretsmanager:${DbSecret}:SecretString:password}};SSL Mode=Require;Trust Server Certificate=true;Maximum Pool Size=${DbMaxPoolSize};Timeout=5'
       Tags:
         - Key: project
           Value: !Ref ProjectTag
@@ -1183,6 +1190,8 @@ Resources:
               Value: !Ref DbName
             - Name: PG_USER
               Value: !Ref DbMasterUsername
+            - Name: AORG_PG_MAX_POOL_SIZE
+              Value: !Sub '${DbMaxPoolSize}'
             - Name: TOOL_SINK_URL
               Value: !Sub 'http://tool-sink.${NamespaceName}:9000'
             - Name: AORG_BEDROCK_KEY_REVISION
@@ -1292,6 +1301,7 @@ Resources:
                 else
                 echo 'backend = "postgres"'
                 echo 'connection_string = "Host=${!PG_HOST};Port=5432;Database=${!PG_DATABASE};Username=${!PG_USER};Password=${!PG_PASSWORD};SSL Mode=Require;Trust Server Certificate=true"'
+                echo 'max_pool_size = "${!AORG_PG_MAX_POOL_SIZE}"'
                 fi
                 echo
                 echo '[server]'
@@ -1447,6 +1457,8 @@ Resources:
               Value: !Ref DbName
             - Name: PG_USER
               Value: !Ref DbMasterUsername
+            - Name: AORG_PG_MAX_POOL_SIZE
+              Value: !Sub '${DbMaxPoolSize}'
             - Name: TOOL_SINK_URL
               Value: !Sub 'http://tool-sink.${NamespaceName}:9000'
             - !If

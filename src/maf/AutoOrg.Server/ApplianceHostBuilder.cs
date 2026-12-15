@@ -552,6 +552,13 @@ public static class ApplianceHostBuilder
             {
                 return Results.Json(new { ok = false, code = "invalid_payload", error = ex.Message, correlationId = corrId }, statusCode: 400);
             }
+            catch (Exception ex) when (StoreErrorHttp.IsTransientStoreError(ex, out var retryAfter))
+            {
+                app.Logger.LogWarning(ex, "Transient store error on ingress for correlationId={CorrelationId} envelopeId={EnvelopeId} target={Target} msgType={MsgType}",
+                    corrId, envId, target, msgType);
+                ctx.Response.Headers["X-AutoOrg-Ingress-Pod"] = options.PodIp;
+                return StoreErrorHttp.UnavailableResult(ctx, retryAfter, corrId);
+            }
             catch (Exception ex) when (ex is not OperationCanceledException || !ctx.RequestAborted.IsCancellationRequested)
             {
                 app.Logger.LogError(ex, "Unhandled ingress error for correlationId={CorrelationId} envelopeId={EnvelopeId} target={Target} msgType={MsgType}",
@@ -633,6 +640,13 @@ public static class ApplianceHostBuilder
                 catch (OrgValueTypeException ex)
                 {
                     return Results.Json(new { ok = false, code = "invalid_payload", error = ex.Message, correlationId = corrId }, statusCode: 400);
+                }
+                catch (Exception ex) when (StoreErrorHttp.IsTransientStoreError(ex, out var retryAfter))
+                {
+                    app.Logger.LogWarning(ex, "Transient store error on internal delivery for correlationId={CorrelationId} envelopeId={EnvelopeId} target={Target} msgType={MsgType}",
+                        corrId, envId, target, msgType);
+                    ctx.Response.Headers["X-AutoOrg-Executed-Pod"] = options.PodIp;
+                    return StoreErrorHttp.UnavailableResult(ctx, retryAfter, corrId);
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException || !ctx.RequestAborted.IsCancellationRequested)
                 {
@@ -817,8 +831,8 @@ public static class ApplianceHostBuilder
 
             bool ok = approvalBroker.TryResolve(requestId, approved, principal, reason);
             return ok
-                ? Results.Json(new { resolved = true, ingressPod = options.PodIp })
-                : Results.NotFound(new { resolved = false });
+                ? Results.Json(new { resolved = true, applied = true, approved, ingressPod = options.PodIp })
+                : Results.NotFound(new { resolved = false, applied = false });
         }
 
         app.MapPost("/v1/approvals/{requestId}/decide", (string requestId, HttpContext ctx) => HandleApprovalDecisionAsync(requestId, ctx));
@@ -1181,6 +1195,12 @@ public static class ApplianceHostBuilder
             catch (OrgValueTypeException ex)
             {
                 return Results.Json(new { ok = false, code = "invalid_payload", error = ex.Message, correlationId = corrId }, statusCode: 400);
+            }
+            catch (Exception ex) when (StoreErrorHttp.IsTransientStoreError(ex, out var retryAfter))
+            {
+                app.Logger.LogWarning(ex, "Transient store error on Orleans ingress for correlationId={CorrelationId} envelopeId={EnvelopeId} target={Target} msgType={MsgType}",
+                    corrId, envId, target, msgType);
+                return StoreErrorHttp.UnavailableResult(ctx, retryAfter, corrId);
             }
             catch (Exception ex) when (ex is not OperationCanceledException || !ctx.RequestAborted.IsCancellationRequested)
             {

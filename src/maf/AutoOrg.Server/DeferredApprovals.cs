@@ -137,17 +137,42 @@ public sealed class DeferredApprovalInbox : IHumanApprovalHandler
         string ingressPod,
         CancellationToken ct,
         long? expiresAtUnix = null)
-        => await DecideAsync(
-            (record, envelopeId, payload, submitCt) => engine.SubmitExternalAsync(
-                record.CorrelationId, record.RoleName, record.ActorName, "ApprovalGranted", payload, envelopeId, submitCt),
+        => await DecideCoreAsync(
+            async (record, envelopeId, payload, submitCt) =>
+            {
+                var env = new OrgEnvelope(envelopeId, record.CorrelationId, record.RoleName, record.ActorName, "ApprovalGranted", payload);
+                var handoff = await engine.SubmitExternalWithHandoffAsync(env, submitCt).ConfigureAwait(false);
+                return cascadeCt => engine.DeliverPendingAsync(handoff, cascadeCt);
+            },
             requestId, approved, principal, reason, signatureHex, verifier, security, ctx, ingressPod, ct, expiresAtUnix).ConfigureAwait(false);
 
     /// <summary>
     /// Authorizes and applies a decision for a parked gate. <paramref name="submitGranted"/> delivers the
     /// <c>ApprovalGranted</c> envelope to the gated actor (in-process engine or Orleans grain).
     /// </summary>
-    public async Task<IResult> DecideAsync(
+    public Task<IResult> DecideAsync(
         Func<DeferredApprovalRecord, string, Dictionary<string, object?>, CancellationToken, Task> submitGranted,
+        string requestId,
+        bool approved,
+        string principal,
+        string reason,
+        string signatureHex,
+        SignedApprovalVerifier? verifier,
+        ServerSecurityPolicy security,
+        HttpContext ctx,
+        string ingressPod,
+        CancellationToken ct,
+        long? expiresAtUnix = null)
+        => DecideCoreAsync(
+            async (record, envelopeId, payload, submitCt) =>
+            {
+                await submitGranted(record, envelopeId, payload, submitCt).ConfigureAwait(false);
+                return null;
+            },
+            requestId, approved, principal, reason, signatureHex, verifier, security, ctx, ingressPod, ct, expiresAtUnix);
+
+    internal async Task<IResult> DecideCoreAsync(
+        Func<DeferredApprovalRecord, string, Dictionary<string, object?>, CancellationToken, Task<Func<CancellationToken, Task>?>> commitGranted,
         string requestId,
         bool approved,
         string principal,
@@ -167,15 +192,36 @@ public sealed class DeferredApprovalInbox : IHumanApprovalHandler
                 return denied;
         }
 
-        var pending = await _store.FindAsync(_scope, requestId, ct).ConfigureAwait(false);
+        IResult TransientUnavailable(int retryAfter)
+        {
+            ctx.Response.Headers.RetryAfter = Math.Max(1, retryAfter).ToString(System.Globalization.CultureInfo.InvariantCulture);
+            return Results.Json(new
+            {
+                resolved = false,
+                applied = false,
+                code = StoreErrorHttp.StoreUnavailableCode,
+                error = StoreErrorHttp.StoreUnavailableMessage,
+                ingressPod
+            }, statusCode: StatusCodes.Status503ServiceUnavailable);
+        }
+
+        DeferredApprovalRecord? pending;
+        try
+        {
+            pending = await _store.FindAsync(_scope, requestId, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (StoreErrorHttp.IsTransientStoreError(ex, out var retryAfter))
+        {
+            return TransientUnavailable(retryAfter);
+        }
         if (pending is null)
-            return Results.NotFound(new { resolved = false, error = "Pending approval not found." });
+            return Results.NotFound(new { resolved = false, applied = false, error = "Pending approval not found." });
         SignedApprovalDecision? signedDecision = null;
 
         if (security.JwtEnabled && ctx.User.Identity?.IsAuthenticated == true && string.IsNullOrWhiteSpace(signatureHex))
         {
             if (!security.TryAuthorizeJwtApproval(ctx, pending.RoleName, out var jwtPrincipal, out var jwtErr))
-                return Results.Json(new { resolved = false, error = jwtErr }, statusCode: 403);
+                return Results.Json(new { resolved = false, applied = false, error = jwtErr }, statusCode: 403);
             principal = jwtPrincipal;
         }
         else if (verifier is not null)
@@ -187,50 +233,120 @@ public sealed class DeferredApprovalInbox : IHumanApprovalHandler
                 RequestId = requestId, ActorKey = pending.ActorKey, ExpiresAtUnix = expiresAtUnix
             };
             if (!verifier.TryVerify(signedDecision, out var err))
-                return Results.Json(new { resolved = false, error = err }, statusCode: 403);
+                return Results.Json(new { resolved = false, applied = false, error = err }, statusCode: 403);
             // Reserve the signature for this gate before delivery so concurrent requests can't spend it on two gates.
             // Retrying the same decision for the same gate stays allowed.
-            if (!verifier.TryConsume(signedDecision, out var usedErr))
-                return Results.Json(new { resolved = false, error = usedErr }, statusCode: 409);
+            bool consumed;
+            string? usedErr;
+            try
+            {
+                consumed = verifier.TryConsume(signedDecision, out usedErr);
+            }
+            catch (Exception ex) when (StoreErrorHttp.IsTransientStoreError(ex, out var retryAfter))
+            {
+                return TransientUnavailable(retryAfter);
+            }
+            if (!consumed)
+                return Results.Json(new { resolved = false, applied = false, error = usedErr }, statusCode: 409);
         }
         else if (security.JwtEnabled)
         {
-            return Results.Json(new { resolved = false, error = "Bearer JWT authentication is required to decide approvals." }, statusCode: 401);
+            return Results.Json(new { resolved = false, applied = false, error = "Bearer JWT authentication is required to decide approvals." }, statusCode: 401);
         }
 
-        var claimed = await _store.TryClaimAsync(_scope, requestId, approved, ct).ConfigureAwait(false);
-        if (claimed is null)
+        DeferredApprovalRecord? claimed;
+        try
         {
-            var still = await _store.FindAsync(_scope, requestId, ct).ConfigureAwait(false);
-            return still is null
-                ? Results.NotFound(new { resolved = false, error = "Pending approval not found." })
-                : Results.Json(new { resolved = false, error = "Pending approval is already being resolved with a different decision." }, statusCode: 409);
+            claimed = await _store.TryClaimAsync(_scope, requestId, approved, ct).ConfigureAwait(false);
+            if (claimed is null)
+            {
+                var still = await _store.FindAsync(_scope, requestId, ct).ConfigureAwait(false);
+                return still is null
+                    ? Results.NotFound(new { resolved = false, applied = false, error = "Pending approval not found." })
+                    : Results.Json(new { resolved = false, applied = false, error = "Pending approval is already being resolved with a different decision." }, statusCode: 409);
+            }
+        }
+        catch (Exception ex) when (StoreErrorHttp.IsTransientStoreError(ex, out var retryAfter))
+        {
+            return TransientUnavailable(retryAfter);
         }
 
         if (!approved)
         {
-            await _store.TryRemoveAsync(_scope, requestId, CancellationToken.None).ConfigureAwait(false);
-            return Results.Json(new { resolved = true, approved = false, ingressPod });
+            try
+            {
+                await _store.TryRemoveAsync(_scope, requestId, CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (StoreErrorHttp.IsTransientStoreError(ex, out var retryAfter))
+            {
+                return TransientUnavailable(retryAfter);
+            }
+            return Results.Json(new { resolved = true, applied = true, approved = false, ingressPod });
         }
 
         var payload = GrantedPayload(claimed);
         var envelopeId = GrantedEnvelopeId(claimed.RequestId);
+        Func<CancellationToken, Task>? deliverCascade;
         try
         {
-            await submitGranted(claimed, envelopeId, payload, ct).ConfigureAwait(false);
+            deliverCascade = await commitGranted(claimed, envelopeId, payload, ct).ConfigureAwait(false);
         }
         catch (OrgSecurityViolationException ex)
         {
-            await _store.ReleaseClaimAsync(_scope, requestId, CancellationToken.None).ConfigureAwait(false);
-            return Results.Json(new { resolved = false, error = ex.Message }, statusCode: 422);
+            try { await _store.ReleaseClaimAsync(_scope, requestId, CancellationToken.None).ConfigureAwait(false); } catch { }
+            return Results.Json(new { resolved = false, applied = false, error = ex.Message }, statusCode: 422);
         }
-        catch
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
-            await _store.ReleaseClaimAsync(_scope, requestId, CancellationToken.None).ConfigureAwait(false);
+            try { await _store.ReleaseClaimAsync(_scope, requestId, CancellationToken.None).ConfigureAwait(false); } catch { }
             throw;
         }
-        await _store.TryRemoveAsync(_scope, requestId, CancellationToken.None).ConfigureAwait(false);
-        return Results.Json(new { resolved = true, approved = true, ingressPod });
+        catch (Exception ex) when (StoreErrorHttp.IsTransientStoreError(ex, out var retryAfter))
+        {
+            try { await _store.ReleaseClaimAsync(_scope, requestId, CancellationToken.None).ConfigureAwait(false); } catch { }
+            return TransientUnavailable(retryAfter);
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"[approvals] decide delivery failed for {_scope}/{requestId}: {ex}");
+            try { await _store.ReleaseClaimAsync(_scope, requestId, CancellationToken.None).ConfigureAwait(false); } catch { }
+            return Results.Json(new
+            {
+                resolved = false,
+                applied = false,
+                code = "internal_error",
+                error = "Internal server error.",
+                ingressPod
+            }, statusCode: StatusCodes.Status500InternalServerError);
+        }
+        // The approval decision is now durably committed on the receiving actor. Any subsequent failure
+        // flushing its outbox cascade or removing the pending row must NOT release the claim or report
+        // applied=false; the outbox reaper finishes any remaining pending batch.
+        if (deliverCascade is not null)
+        {
+            try
+            {
+                await deliverCascade(ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                try { await _store.TryRemoveAsync(_scope, requestId, CancellationToken.None).ConfigureAwait(false); } catch { }
+                throw;
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"[approvals] post-commit cascade failed for {_scope}/{requestId}: {ex.Message}");
+            }
+        }
+        try
+        {
+            await _store.TryRemoveAsync(_scope, requestId, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"[approvals] post-apply cleanup failed for {_scope}/{requestId}: {ex.Message}");
+        }
+        return Results.Json(new { resolved = true, applied = true, approved = true, ingressPod });
     }
 
     public static string RequestIdFor(
@@ -450,8 +566,7 @@ public sealed class PostgresDeferredApprovalStore : IDeferredApprovalStore
     public PostgresDeferredApprovalStore(PostgresConnectionSource db)
     {
         _db = db;
-        using var conn = _db.CreateConnection();
-        conn.Open();
+        using var conn = _db.OpenConnection();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = """
             CREATE TABLE IF NOT EXISTS autoorg_pending_approvals (
@@ -467,8 +582,7 @@ public sealed class PostgresDeferredApprovalStore : IDeferredApprovalStore
 
     public async Task UpsertAsync(DeferredApprovalRecord record, CancellationToken ct)
     {
-        await using var conn = _db.CreateConnection();
-        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using var cmd = new NpgsqlCommand("""
             INSERT INTO autoorg_pending_approvals (scope, request_id, payload_json, requested_at)
             VALUES (@scope, @id, @payload::jsonb, @at)
@@ -485,8 +599,7 @@ public sealed class PostgresDeferredApprovalStore : IDeferredApprovalStore
 
     public async Task<IReadOnlyList<DeferredApprovalRecord>> ListAsync(string scope, CancellationToken ct)
     {
-        await using var conn = _db.CreateConnection();
-        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using var cmd = new NpgsqlCommand(
             "SELECT payload_json::text FROM autoorg_pending_approvals WHERE scope = @scope ORDER BY requested_at", conn);
         cmd.Parameters.AddWithValue("scope", scope);
@@ -499,8 +612,7 @@ public sealed class PostgresDeferredApprovalStore : IDeferredApprovalStore
 
     public async Task<DeferredApprovalRecord?> FindAsync(string scope, string requestId, CancellationToken ct)
     {
-        await using var conn = _db.CreateConnection();
-        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using var cmd = new NpgsqlCommand(
             "SELECT payload_json::text FROM autoorg_pending_approvals WHERE scope = @scope AND request_id = @id", conn);
         cmd.Parameters.AddWithValue("scope", scope);
@@ -511,8 +623,7 @@ public sealed class PostgresDeferredApprovalStore : IDeferredApprovalStore
 
     public async Task<DeferredApprovalRecord?> TryClaimAsync(string scope, string requestId, bool approved, CancellationToken ct)
     {
-        await using var conn = _db.CreateConnection();
-        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using var tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
         await using var select = new NpgsqlCommand(
             "SELECT payload_json::text FROM autoorg_pending_approvals WHERE scope = @scope AND request_id = @id FOR UPDATE", conn, tx);
@@ -546,8 +657,7 @@ public sealed class PostgresDeferredApprovalStore : IDeferredApprovalStore
         var current = await FindAsync(scope, requestId, ct).ConfigureAwait(false);
         if (current is null) return;
         var released = current with { Resolving = false, ClaimedDecision = null };
-        await using var conn = _db.CreateConnection();
-        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using var cmd = new NpgsqlCommand(
             "UPDATE autoorg_pending_approvals SET payload_json = @payload::jsonb WHERE scope = @scope AND request_id = @id", conn);
         cmd.Parameters.AddWithValue("payload", JsonSerializer.Serialize(released, JsonOpts));
@@ -558,8 +668,7 @@ public sealed class PostgresDeferredApprovalStore : IDeferredApprovalStore
 
     public async Task<DeferredApprovalRecord?> TryRemoveAsync(string scope, string requestId, CancellationToken ct)
     {
-        await using var conn = _db.CreateConnection();
-        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using var cmd = new NpgsqlCommand("""
             DELETE FROM autoorg_pending_approvals
             WHERE scope = @scope AND request_id = @id
