@@ -167,6 +167,17 @@ public sealed class OrleansProviderTests
         finally { Directory.Delete(directory, recursive: true); }
     }
 
+    private static async Task WaitUntilAsync(Func<Task<bool>> predicate, string what, int timeoutMs = 5000)
+    {
+        var deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
+        while (DateTime.UtcNow < deadline)
+        {
+            if (await predicate()) return;
+            await Task.Delay(30);
+        }
+        Assert.True(await predicate(), $"Timed out waiting for {what}.");
+    }
+
     private sealed class DelegatingFakeChatClient(Func<IEnumerable<ChatMessage>, ChatMessage> respond) : IChatClient
     {
         public void Dispose() { }
@@ -309,14 +320,17 @@ public sealed class OrleansProviderTests
                     highResp.EnsureSuccessStatusCode();
                 }
 
-                string requestId;
-                using (var pendingDoc = JsonDocument.Parse(await http.GetStringAsync(Url("/v1/approvals/pending"))))
+                string requestId = "";
+                await WaitUntilAsync(async () =>
                 {
-                    var gate = Assert.Single(pendingDoc.RootElement.GetProperty("pending").EnumerateArray());
-                    Assert.Equal("FinanceLead", gate.GetProperty("roleName").GetString());
-                    Assert.Equal("C-500", gate.GetProperty("actorKey").GetString());
-                    requestId = gate.GetProperty("requestId").GetString()!;
-                }
+                    using var pendingDoc = JsonDocument.Parse(await http.GetStringAsync(Url("/v1/approvals/pending")));
+                    var items = pendingDoc.RootElement.GetProperty("pending").EnumerateArray().ToList();
+                    if (items.Count != 1) return false;
+                    Assert.Equal("FinanceLead", items[0].GetProperty("roleName").GetString());
+                    Assert.Equal("C-500", items[0].GetProperty("actorKey").GetString());
+                    requestId = items[0].GetProperty("requestId").GetString()!;
+                    return true;
+                }, "FinanceLead approval gate to park");
 
                 using (var decideResp = await http.PostAsJsonAsync(Url($"/v1/approvals/{requestId}/decide"), new
                 {
@@ -455,8 +469,13 @@ public sealed class OrleansProviderTests
                 });
                 resp.EnsureSuccessStatusCode();
 
-                using var sinkDoc = JsonDocument.Parse(await http.GetStringAsync(Url("/v1/state/SinkActor/ITEM-1")));
-                Assert.Equal(42, sinkDoc.RootElement.GetProperty("fields").GetProperty("score").GetInt32());
+                await WaitUntilAsync(async () =>
+                {
+                    using var sinkResp = await http.GetAsync(Url("/v1/state/SinkActor/ITEM-1"));
+                    if (!sinkResp.IsSuccessStatusCode) return false;
+                    using var sinkDoc = JsonDocument.Parse(await sinkResp.Content.ReadAsStringAsync());
+                    return sinkDoc.RootElement.GetProperty("fields").GetProperty("score").GetInt32() == 42;
+                }, "SinkActor::ITEM-1 score to reach 42");
             }
             finally { await server.App.StopAsync(); }
         }
@@ -561,12 +580,17 @@ public sealed class OrleansProviderTests
                 });
                 resp.EnsureSuccessStatusCode();
 
-                using var coordDoc = JsonDocument.Parse(await http.GetStringAsync(Url("/v1/state/Coordinator/CB-1")));
-                Assert.True(coordDoc.RootElement.GetProperty("fields").GetProperty("started").GetBoolean());
-                Assert.Equal(99, coordDoc.RootElement.GetProperty("fields").GetProperty("score").GetInt32());
-
-                using var sinkDoc = JsonDocument.Parse(await http.GetStringAsync(Url("/v1/state/SinkActor/CB-1")));
-                Assert.Equal(99, sinkDoc.RootElement.GetProperty("fields").GetProperty("final_score").GetInt32());
+                await WaitUntilAsync(async () =>
+                {
+                    using var coordResp = await http.GetAsync(Url("/v1/state/Coordinator/CB-1"));
+                    using var sinkResp = await http.GetAsync(Url("/v1/state/SinkActor/CB-1"));
+                    if (!coordResp.IsSuccessStatusCode || !sinkResp.IsSuccessStatusCode) return false;
+                    using var coordDoc = JsonDocument.Parse(await coordResp.Content.ReadAsStringAsync());
+                    using var sinkDoc = JsonDocument.Parse(await sinkResp.Content.ReadAsStringAsync());
+                    return coordDoc.RootElement.GetProperty("fields").GetProperty("started").GetBoolean()
+                        && coordDoc.RootElement.GetProperty("fields").GetProperty("score").GetInt32() == 99
+                        && sinkDoc.RootElement.GetProperty("fields").GetProperty("final_score").GetInt32() == 99;
+                }, "Coordinator and SinkActor callback states to converge");
             }
             finally { await server.App.StopAsync(); }
         }
