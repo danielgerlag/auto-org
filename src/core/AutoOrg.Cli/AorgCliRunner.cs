@@ -636,9 +636,13 @@ public static class AorgCliRunner
             var p => throw new ArgumentException($"Unsupported --policy '{p}'. Expected dev, strict, or unsafe.")
         };
         var keyPaths = GetOptions(args, "--trusted-key");
-        var trust = keyPaths.Count > 0
-            ? new ProofTrustOptions { TrustedKeys = ProofTrustOptions.LoadKeys(keyPaths) }
-            : ProofTrustOptions.FromEnvironment();
+        var minVer = GetOption(args, "--min-verifier-version");
+        var envTrust = ProofTrustOptions.FromEnvironment();
+        var trust = new ProofTrustOptions
+        {
+            TrustedKeys = keyPaths.Count > 0 ? ProofTrustOptions.LoadKeys(keyPaths) : envTrust.TrustedKeys,
+            MinVerifierVersion = !string.IsNullOrWhiteSpace(minVer) ? minVer.Trim() : envTrust.MinVerifierVersion
+        };
         if (args.Contains("--reverify")) trust = trust.WithReverification();
 
         var json = await File.ReadAllTextAsync(args[0]);

@@ -203,10 +203,88 @@ public sealed class ProofVerificationKey
     public static ProofVerificationKey FromFile(string path) => FromPem(File.ReadAllText(path));
 }
 
+/// <summary>SemVer 2.0.0 comparator for proof verifier versions (<c>major.minor.patch[-prerelease][+build]</c>).</summary>
+public readonly record struct ProofVerifierVersion(int Major, int Minor, int Patch, IReadOnlyList<string> Prerelease)
+    : IComparable<ProofVerifierVersion>
+{
+    public static bool TryParse(string? raw, out ProofVerifierVersion version)
+    {
+        version = default;
+        if (string.IsNullOrWhiteSpace(raw)) return false;
+        var s = raw.Trim();
+        if (s.StartsWith('v') || s.StartsWith('V')) s = s[1..];
+        var plus = s.IndexOf('+');
+        if (plus >= 0) s = s[..plus];
+
+        string? pre = null;
+        var dash = s.IndexOf('-');
+        if (dash >= 0)
+        {
+            pre = s[(dash + 1)..];
+            s = s[..dash];
+            if (string.IsNullOrEmpty(pre)) return false;
+        }
+
+        var parts = s.Split('.');
+        if (parts.Length != 3) return false;
+        if (!TryParseNonNegInt(parts[0], out var major)
+            || !TryParseNonNegInt(parts[1], out var minor)
+            || !TryParseNonNegInt(parts[2], out var patch))
+            return false;
+
+        string[] preParts = [];
+        if (pre is not null)
+        {
+            preParts = pre.Split('.');
+            if (preParts.Any(string.IsNullOrEmpty)) return false;
+        }
+
+        version = new ProofVerifierVersion(major, minor, patch, preParts);
+        return true;
+    }
+
+    public int CompareTo(ProofVerifierVersion other)
+    {
+        var c = Major.CompareTo(other.Major);
+        if (c != 0) return c;
+        c = Minor.CompareTo(other.Minor);
+        if (c != 0) return c;
+        c = Patch.CompareTo(other.Patch);
+        if (c != 0) return c;
+
+        bool aHasPre = Prerelease.Count > 0, bHasPre = other.Prerelease.Count > 0;
+        if (!aHasPre && !bHasPre) return 0;
+        if (!aHasPre) return 1;
+        if (!bHasPre) return -1;
+
+        var len = Math.Min(Prerelease.Count, other.Prerelease.Count);
+        for (int i = 0; i < len; i++)
+        {
+            var a = Prerelease[i];
+            var b = other.Prerelease[i];
+            bool aNum = TryParseNonNegInt(a, out var ai);
+            bool bNum = TryParseNonNegInt(b, out var bi);
+            c = (aNum, bNum) switch
+            {
+                (true, true) => ai.CompareTo(bi),
+                (true, false) => -1,
+                (false, true) => 1,
+                _ => string.CompareOrdinal(a, b)
+            };
+            if (c != 0) return c;
+        }
+        return Prerelease.Count.CompareTo(other.Prerelease.Count);
+    }
+
+    private static bool TryParseNonNegInt(string s, out int value)
+        => int.TryParse(s, NumberStyles.None, CultureInfo.InvariantCulture, out value);
+}
+
 /// <summary>Runtime trust settings for <see cref="ProofPolicy.StrictFormal"/>.</summary>
 public sealed record ProofTrustOptions
 {
     public const string TrustedKeysEnvVar = "AORG_PROOF_TRUSTED_KEYS";
+    public const string MinVerifierVersionEnvVar = "AORG_PROOF_MIN_VERIFIER_VERSION";
 
     /// <summary>Keys whose DSSE signatures over a proof certificate are accepted.</summary>
     public IReadOnlyList<ProofVerificationKey> TrustedKeys { get; init; } = [];
@@ -217,14 +295,31 @@ public sealed record ProofTrustOptions
     /// </summary>
     public Func<OrgSpec, ProofCertificate>? Reverifier { get; init; }
 
+    /// <summary>
+    /// Optional minimum SemVer version required for <c>certificate.verifier.version</c> under
+    /// <see cref="ProofPolicy.StrictFormal"/> (env <c>AORG_PROOF_MIN_VERIFIER_VERSION</c>). Certificates produced by an
+    /// older verifier are rejected.
+    /// </summary>
+    public string? MinVerifierVersion { get; init; }
+
     public static ProofTrustOptions None { get; } = new();
 
-    /// <summary>Loads trusted keys from <c>AORG_PROOF_TRUSTED_KEYS</c> (PEM files or directories, path-separator delimited).</summary>
+    /// <summary>
+    /// Loads trusted keys from <c>AORG_PROOF_TRUSTED_KEYS</c> (PEM files or directories, path-separator delimited) and
+    /// optional minimum verifier version from <c>AORG_PROOF_MIN_VERIFIER_VERSION</c>.
+    /// </summary>
     public static ProofTrustOptions FromEnvironment()
     {
-        var raw = Environment.GetEnvironmentVariable(TrustedKeysEnvVar);
-        if (string.IsNullOrWhiteSpace(raw)) return None;
-        return new ProofTrustOptions { TrustedKeys = LoadKeys(SplitPathList(raw)) };
+        var rawKeys = Environment.GetEnvironmentVariable(TrustedKeysEnvVar);
+        var minVer = Environment.GetEnvironmentVariable(MinVerifierVersionEnvVar);
+        var hasKeys = !string.IsNullOrWhiteSpace(rawKeys);
+        var hasMinVer = !string.IsNullOrWhiteSpace(minVer);
+        if (!hasKeys && !hasMinVer) return None;
+        return new ProofTrustOptions
+        {
+            TrustedKeys = hasKeys ? LoadKeys(SplitPathList(rawKeys!)) : [],
+            MinVerifierVersion = hasMinVer ? minVer!.Trim() : null
+        };
     }
 
     public static IReadOnlyList<string> SplitPathList(string raw)

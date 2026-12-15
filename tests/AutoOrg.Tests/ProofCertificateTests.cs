@@ -514,11 +514,129 @@ public sealed class ProofCertificateTests
             var (rcPre, outPre, errPre) = await RunCliAsync(["verify-bundle", preCertFile, "--policy", "strict", "--reverify"]);
             Assert.True(rcPre == 0, errPre);
             Assert.Contains("ACCEPTED", outPre);
+
+            var (rcMinOk, outMinOk, errMinOk) = await RunCliAsync(["verify-bundle", bundleFile, "--trusted-key", prefix + ".pub.pem", "--min-verifier-version", "0.0.1"]);
+            Assert.True(rcMinOk == 0, errMinOk);
+            Assert.Contains("ACCEPTED", outMinOk);
+
+            var (rcMinFail, _, errMinFail) = await RunCliAsync(["verify-bundle", bundleFile, "--trusted-key", prefix + ".pub.pem", "--min-verifier-version", "99.0.0"]);
+            Assert.Equal(1, rcMinFail);
+            Assert.Contains("older than minimum required", errMinFail);
         }
         finally
         {
             try { Directory.Delete(tmp, recursive: true); } catch { }
         }
+    }
+
+    private sealed class CapturingTraceListener : System.Diagnostics.TraceListener
+    {
+        public List<string> Messages { get; } = [];
+        public override void Write(string? message) { if (message is not null) Messages.Add(message); }
+        public override void WriteLine(string? message) { if (message is not null) Messages.Add(message); }
+    }
+
+    [Fact]
+    public void StrictFormal_AcceptsLegacyCrlfDirectiveIrSha256_WithDeprecationWarning()
+    {
+        const string src = "org CrlfDir version \"1.0.0\" {\n"
+            + "  msg Pay(id: Id, amount: Int)\n"
+            + "  msg Note(id: Id, text: Str)\n"
+            + "  role Boss { sla: 1h on_timeout -> default_reject }\n"
+            + "  agent Helper {\n"
+            + "    harness { model: tier(\"m\"), max_turns: 2 }\n"
+            + "    tools: []\n"
+            + "    decisions: []\n"
+            + "    receives: [Note]\n"
+            + "    emits: [Note -> External]\n"
+            + "    escalates_to: Boss\n"
+            + "    directive: \"\"\"\n      line one\n      line two\n    \"\"\"\n"
+            + "  }\n"
+            + "  actor PayActor keyed_by(id: Id) {\n"
+            + "    state { total: Int = 0 }\n"
+            + "    on p: Pay from Client {\n"
+            + "      require p.amount >= 0\n"
+            + "      total = total + p.amount\n"
+            + "    }\n"
+            + "  }\n"
+            + "  verify PayProof {\n"
+            + "    bounds { Id: {\"P1\"} amount: {10} MaxMailboxes: {2} MaxAgentSteps: {0} }\n"
+            + "    world_emit Client : Pay -> PayActor\n"
+            + "    invariant NonNeg: always forall a in PayActor: a.total >= 0\n"
+            + "  }\n"
+            + "}\n";
+        var spec = AorgParser.Parse(src);
+        var certRes = ProofCertifier.Certify(spec);
+        Assert.True(certRes.Passed, string.Join("; ", certRes.Failures));
+        var cert = certRes.Certificate!;
+        var legacyIr = (string?)typeof(OrgBundle)
+            .GetMethod("ComputeLegacyCrlfIrSha256", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static, [typeof(OrgSpec)])!
+            .Invoke(null, [spec]);
+        Assert.NotNull(legacyIr);
+        Assert.NotEqual(cert.IrSha256, legacyIr);
+
+        var (key, trust) = NewKey();
+        using (key)
+        {
+            var legacyCert = cert with { IrSha256 = legacyIr! };
+            var manifest = ProofCertifier.Seal(spec, src, legacyCert, key).ToManifestJson();
+
+            var listener = new CapturingTraceListener();
+            System.Diagnostics.Trace.Listeners.Add(listener);
+            try
+            {
+                var loaded = OrgBundle.FromManifestJson(manifest, ProofPolicy.StrictFormal, trust);
+                Assert.Equal("CrlfDir", loaded.Spec.Name);
+            }
+            finally
+            {
+                System.Diagnostics.Trace.Listeners.Remove(listener);
+            }
+            Assert.Contains(listener.Messages, m => m.Contains("legacy CRLF irSha256", StringComparison.OrdinalIgnoreCase));
+
+            // Tampering with an unrelated IR field still fails even when the certificate uses the legacy hash.
+            var tampered = JsonNode.Parse(manifest)!.AsObject();
+            tampered["ir"]!["agents"]![0]!["maxTurns"] = 99;
+            Assert.Throws<OrgBundleIntegrityException>(() =>
+                OrgBundle.FromManifestJson(tampered.ToJsonString(), ProofPolicy.StrictFormal, trust));
+        }
+    }
+
+    [Fact]
+    public void StrictFormal_MinVerifierVersion_EnforcesSemVerOrdering_AndServerOptionsParseIt()
+    {
+        Assert.True(ProofVerifierVersion.TryParse("0.1.0-preview.5+abc123", out var vPre5));
+        Assert.True(ProofVerifierVersion.TryParse("0.1.0-preview.10", out var vPre10));
+        Assert.True(ProofVerifierVersion.TryParse("0.1.0", out var vRel));
+        Assert.True(ProofVerifierVersion.TryParse("v0.2.0", out var vNext));
+        Assert.True(vPre5.CompareTo(vPre10) < 0);
+        Assert.True(vPre10.CompareTo(vRel) < 0);
+        Assert.True(vRel.CompareTo(vNext) < 0);
+        Assert.False(ProofVerifierVersion.TryParse("not-a-version", out _));
+
+        var spec = AorgParser.Parse(Spec);
+        var baseCert = ProofCertifier.Certify(spec).Certificate!;
+        var cert = baseCert with { Verifier = baseCert.Verifier with { Version = "0.1.0-preview.5+deadbeef" } };
+        var (key, baseTrust) = NewKey();
+        using (key)
+        {
+            var manifest = ProofCertifier.Seal(spec, Spec, cert, key).ToManifestJson();
+
+            // Equal or older minimum passes; newer minimum rejects.
+            OrgBundle.FromManifestJson(manifest, ProofPolicy.StrictFormal, baseTrust with { MinVerifierVersion = "0.1.0-preview.5" });
+            OrgBundle.FromManifestJson(manifest, ProofPolicy.StrictFormal, baseTrust with { MinVerifierVersion = "0.1.0-preview.4" });
+            var ex = Assert.Throws<OrgBundleIntegrityException>(() =>
+                OrgBundle.FromManifestJson(manifest, ProofPolicy.StrictFormal, baseTrust with { MinVerifierVersion = "0.1.0-preview.6" }));
+            Assert.Contains("older than minimum required", ex.Message);
+
+            var exRel = Assert.Throws<OrgBundleIntegrityException>(() =>
+                OrgBundle.FromManifestJson(manifest, ProofPolicy.StrictFormal, baseTrust with { MinVerifierVersion = "0.1.0" }));
+            Assert.Contains("older than minimum required", exRel.Message);
+        }
+
+        var opts = AutoOrg.Server.AutoOrgServerOptions.ParseArgs(["--min-verifier-version", "0.2.0", "--no-proof-reverify"]);
+        Assert.Equal("0.2.0", opts.ProofMinVerifierVersion);
+        Assert.Equal("0.2.0", opts.BuildProofTrust().MinVerifierVersion);
     }
 
     private static async Task<(int Code, string Stdout, string Stderr)> RunCliAsync(string[] args)

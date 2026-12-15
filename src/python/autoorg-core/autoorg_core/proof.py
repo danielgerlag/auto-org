@@ -18,6 +18,7 @@ import json
 import math
 import os
 import secrets
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
@@ -26,6 +27,7 @@ SCHEMA_V1 = "https://auto-org.dev/proof-certificate/v1"
 PAYLOAD_TYPE = "application/vnd.in-toto+json"
 STATEMENT_TYPE = "https://in-toto.io/Statement/v1"
 TRUSTED_KEYS_ENV = "AORG_PROOF_TRUSTED_KEYS"
+MIN_VERIFIER_VERSION_ENV = "AORG_PROOF_MIN_VERIFIER_VERSION"
 TIER_DEV_BFS = "dev_bfs"
 TIER_STRICT_FORMAL = "strict_formal"
 
@@ -138,8 +140,85 @@ def compute_ir_sha256(ir: dict[str, Any]) -> str:
     return canonical_sha256(ir)
 
 
+def compute_legacy_crlf_ir_sha256(ir: dict[str, Any]) -> str | None:
+    """Legacy canonical SHA-256 of `ir` with CRLF line endings in agent directives (Windows pre-normalization builds)."""
+    agents = ir.get("agents")
+    if not isinstance(agents, list):
+        return None
+    changed = False
+    new_agents: list[Any] = []
+    for ag in agents:
+        if isinstance(ag, dict) and isinstance(ag.get("directive"), str):
+            d = ag["directive"]
+            crlf = d.replace("\r\n", "\n").replace("\n", "\r\n")
+            if crlf != d:
+                changed = True
+                ag = {**ag, "directive": crlf}
+        new_agents.append(ag)
+    if not changed:
+        return None
+    return canonical_sha256({**ir, "agents": new_agents})
+
+
 def compute_abstraction_sha256(ir: dict[str, Any]) -> str:
     return canonical_sha256(ir.get("verifications"))
+
+
+def parse_semver(raw: Any) -> tuple[int, int, int, tuple[str, ...]] | None:
+    """Parse SemVer 2.0.0 (`major.minor.patch[-prerelease][+build]`, optional leading `v`)."""
+    if not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if not s:
+        return None
+    if s[0] in ("v", "V"):
+        s = s[1:]
+    if "+" in s:
+        s = s.split("+", 1)[0]
+    pre: tuple[str, ...] = ()
+    if "-" in s:
+        s, pre_str = s.split("-", 1)
+        if not pre_str:
+            return None
+        pre = tuple(pre_str.split("."))
+        if any(not p for p in pre):
+            return None
+    parts = s.split(".")
+    if len(parts) != 3 or any(not p.isascii() or not p.isdigit() for p in parts):
+        return None
+    return int(parts[0]), int(parts[1]), int(parts[2]), pre
+
+
+def compare_semver(a: tuple[int, int, int, tuple[str, ...]], b: tuple[int, int, int, tuple[str, ...]]) -> int:
+    """Compare two parsed SemVer 2.0.0 tuples; returns -1, 0, or 1."""
+    if a[:3] != b[:3]:
+        return -1 if a[:3] < b[:3] else 1
+    ap, bp = a[3], b[3]
+    if not ap and not bp:
+        return 0
+    if not ap:
+        return 1
+    if not bp:
+        return -1
+    for ai, bi in zip(ap, bp):
+        a_num = ai.isascii() and ai.isdigit()
+        b_num = bi.isascii() and bi.isdigit()
+        if a_num and b_num:
+            av, bv = int(ai), int(bi)
+            if av != bv:
+                return -1 if av < bv else 1
+        elif a_num != b_num:
+            return -1 if a_num else 1
+        elif ai != bi:
+            return -1 if ai < bi else 1
+    if len(ap) != len(bp):
+        return -1 if len(ap) < len(bp) else 1
+    return 0
+
+
+def min_verifier_version_from_env() -> str | None:
+    raw = os.environ.get(MIN_VERIFIER_VERSION_ENV, "").strip()
+    return raw or None
 
 
 # --------------------------------------------------------------------------------------------------------------------
@@ -530,8 +609,9 @@ def certificate_binding_errors(
     contract_sha256: str,
     law_sha256: str,
     ir: dict[str, Any],
+    min_verifier_version: str | None = None,
 ) -> list[str]:
-    """Check that a certificate proves exactly this bundle and supports `strict_formal`."""
+    """Check that a certificate proves exactly this bundle, meets `min_verifier_version`, and supports `strict_formal`."""
     errors: list[str] = []
     if cert.get("orgName") != org_name:
         errors.append(f"issued for org '{cert.get('orgName')}'")
@@ -541,12 +621,35 @@ def certificate_binding_errors(
         errors.append("law_sha256 mismatch")
     try:
         if cert.get("irSha256") != compute_ir_sha256(ir):
-            errors.append("ir_sha256 mismatch (IR was modified after proving)")
+            legacy_ir = compute_legacy_crlf_ir_sha256(ir)
+            if legacy_ir is not None and cert.get("irSha256") == legacy_ir:
+                warnings.warn(
+                    f"OrgBundle '{org_name}' uses a legacy CRLF irSha256 certificate; rebuild with `aorg build`.",
+                    DeprecationWarning,
+                    stacklevel=3,
+                )
+            else:
+                errors.append("ir_sha256 mismatch (IR was modified after proving)")
         if cert.get("abstractionSha256") != compute_abstraction_sha256(ir):
             errors.append("abstraction_sha256 mismatch (verify bounds changed)")
     except (ValueError, UnicodeEncodeError) as exc:
         errors.append(f"IR is not canonicalizable: {exc}")
     if cert.get("tier") != TIER_STRICT_FORMAL:
         errors.append(f"tier is '{cert.get('tier')}'")
+    if min_verifier_version and min_verifier_version.strip():
+        min_raw = min_verifier_version.strip()
+        min_parsed = parse_semver(min_raw)
+        if min_parsed is None:
+            errors.append(f"invalid minimum verifier version '{min_raw}'")
+        else:
+            verifier = cert.get("verifier")
+            cert_raw = verifier.get("version") if isinstance(verifier, dict) else None
+            cert_parsed = parse_semver(cert_raw)
+            if cert_parsed is None:
+                errors.append(
+                    f"verifier version '{cert_raw or ''}' is missing or not valid SemVer (minimum required: '{min_raw}')"
+                )
+            elif compare_semver(cert_parsed, min_parsed) < 0:
+                errors.append(f"verifier version '{cert_raw}' is older than minimum required '{min_raw}'")
     errors.extend(strict_formal_blockers(cert))
     return errors

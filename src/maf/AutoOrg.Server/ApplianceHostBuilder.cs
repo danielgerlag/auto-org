@@ -1470,7 +1470,7 @@ internal sealed class DeclarativeOrleansEffectHost(
                 }
                 if (string.Equals(item.TargetOrTool, "External", StringComparison.Ordinal))
                 {
-                    var payloadMap = item.ArgsJson.ToDictionary(kv => kv.Key, kv => ServerJsonHelpers.DeserializeScalar(kv.Value), StringComparer.Ordinal);
+                    var payloadMap = OrleansWire.DecodePayload(bundle.Spec, item.OpOrMsgType, item.ArgsJson);
                     var ev = new ExternalOutputEvent(
                         DateTimeOffset.UtcNow,
                         string.IsNullOrWhiteSpace(item.IdempotencyKey) ? $"em_{Guid.NewGuid():N}"[..16] : item.IdempotencyKey,

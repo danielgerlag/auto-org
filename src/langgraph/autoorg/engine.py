@@ -20,6 +20,7 @@ import socket
 import threading
 import time
 import uuid
+import warnings
 from typing import Any, Callable, TypedDict
 from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, START, StateGraph
@@ -36,7 +37,9 @@ from autoorg_core.ingress_inbox import IngressHandoff, InboxOutcome
 from autoorg_core.kernel import (
     ActorInstanceState, OrgContractViolationError, OrgEnvelope, PythonOrgStepKernel, actor_instance_key,
 )
-from autoorg_core.value_types import coerce_payload, coerce_state_fields, coerce_tool_args
+from autoorg_core.value_types import (
+    OrgValueTypeError, coerce_payload, coerce_payload_lenient, coerce_state_fields, coerce_tool_args,
+)
 from autoorg_core.memory_backends import ScopedMemoryBroker
 from autoorg_core.schedulers import (
     ActorTimerScheduler,
@@ -159,10 +162,12 @@ class AutoOrgLangGraphEngine:
         proof_policy: ProofPolicy | str = ProofPolicy.DEV_BFS,
         pin_agent_correlation_keys: bool = True,
         proof_trusted_keys: list[Any] | None = None,
+        proof_min_verifier_version: str | None = None,
     ):
-        verify_bundle_integrity(bundle, proof_policy, proof_trusted_keys)
+        verify_bundle_integrity(bundle, proof_policy, proof_trusted_keys, min_verifier_version=proof_min_verifier_version)
         self._proof_policy = proof_policy
         self._proof_trusted_keys = proof_trusted_keys
+        self._proof_min_verifier_version = proof_min_verifier_version
         self.bundle = bundle
         self.ir = bundle["ir"]
         bpath = Path(bindings_path).resolve()
@@ -295,7 +300,11 @@ class AutoOrgLangGraphEngine:
         shadow_cfg = self.bindings.get("shadow") or {}
         if shadow_cfg.get("bundle") or shadow_cfg.get("tunables_file"):
             from autoorg_core.shadow import ShadowEvaluationRunner
-            self.shadow_runner: Any = ShadowEvaluationRunner(bundle, shadow_cfg, base_dir, self.telemetry, proof_policy=self._proof_policy, proof_trusted_keys=self._proof_trusted_keys)
+            self.shadow_runner: Any = ShadowEvaluationRunner(
+                bundle, shadow_cfg, base_dir, self.telemetry,
+                proof_policy=self._proof_policy, proof_trusted_keys=self._proof_trusted_keys,
+                proof_min_verifier_version=self._proof_min_verifier_version,
+            )
         else:
             self.shadow_runner = None
 
@@ -450,6 +459,7 @@ class AutoOrgLangGraphEngine:
         actor_store: ActorStateStore | None = None,
         proof_policy: ProofPolicy | str = ProofPolicy.DEV_BFS,
         proof_trusted_keys: list[Any] | None = None,
+        proof_min_verifier_version: str | None = None,
     ) -> AutoOrgLangGraphEngine:
         bundle = json.loads(Path(bundle_path).read_text(encoding="utf-8"))
         return cls(
@@ -464,6 +474,7 @@ class AutoOrgLangGraphEngine:
             actor_store=actor_store,
             proof_policy=proof_policy,
             proof_trusted_keys=proof_trusted_keys,
+            proof_min_verifier_version=proof_min_verifier_version,
         )
 
     def hot_swap_bundle(
@@ -486,7 +497,10 @@ class AutoOrgLangGraphEngine:
         """
         with self._upgrade_lock:
             effective_policy = proof_policy if proof_policy is not None else self._proof_policy
-            ok, reason = can_hot_swap(self.bundle, next_bundle, effective_policy, self._proof_trusted_keys)
+            ok, reason = can_hot_swap(
+                self.bundle, next_bundle, effective_policy, self._proof_trusted_keys,
+                min_verifier_version=self._proof_min_verifier_version,
+            )
             if not ok:
                 raise OrgBundleIntegrityError(f"Hot-swap refused: {reason}")
             next_tunables = validate_tunables(self.bindings, next_bundle)
@@ -680,7 +694,7 @@ class AutoOrgLangGraphEngine:
                 })
             else:
                 raise ValueError(f"Unknown actor effect {ob['kind']!r}")
-        queue.extend({**deepcopy(envelope), "receiver_commit_only": True} for envelope in batch["replay_envelopes"])
+        queue.extend({**deepcopy(envelope), "receiver_commit_only": True, "__stash_replay": True} for envelope in batch["replay_envelopes"])
         if source is not None:
             for item in queue[first_queued:]:
                 item["__batch"] = dict(source)
@@ -998,16 +1012,17 @@ class AutoOrgLangGraphEngine:
                 is_root = hctx is not None and source is None and raw.get("envelope_id") == hctx.root_envelope_id
 
                 if target == "External":
+                    coerced_payload = coerce_payload(self.kernel.messages, raw["msg_type"], raw["payload"])
                     out_ev = {
                         "correlation_id": corr_id,
                         "sender": raw["sender"],
                         "msg_type": raw["msg_type"],
-                        "payload": raw["payload"],
+                        "payload": coerced_payload,
                         "envelope_id": raw["envelope_id"],
                         "root_envelope_id": hctx.inbox_root_id if hctx is not None else None,
                     }
                     self.external_outputs.append(out_ev)
-                    self._record_flight(corr_id, raw["sender"], "EXTERNAL_OUT", f"{raw['msg_type']}({raw['payload']})")
+                    self._record_flight(corr_id, raw["sender"], "EXTERNAL_OUT", f"{raw['msg_type']}({coerced_payload})")
                     if self.on_external_output is not None:
                         self.on_external_output(out_ev)
                     continue
@@ -1152,13 +1167,28 @@ class AutoOrgLangGraphEngine:
                             pre_turn_snapshot = st.clone() if self.shadow_runner is not None else None
 
                             # Payloads arrive from JSON (ingress, persisted batches, checkpoints); restore declared field types.
+                            try:
+                                coerced_payload = coerce_payload(active_kernel.messages, raw["msg_type"], raw["payload"])
+                            except OrgValueTypeError as exc:
+                                if not raw.get("__stash_replay"):
+                                    raise
+                                self._record_flight(
+                                    corr_id, f"{target}[{ekey}]", "LEGACY_UNVERIFIED_REPLAY",
+                                    f"Replaying legacy stashed {raw['msg_type']} ({raw['envelope_id']}) with non-verified payload: {exc}",
+                                )
+                                warnings.warn(
+                                    f"Replaying legacy stashed envelope {raw['envelope_id']} ({raw['msg_type']}) on {target}[{ekey}] as non-verified: {exc}",
+                                    DeprecationWarning,
+                                    stacklevel=2,
+                                )
+                                coerced_payload = coerce_payload_lenient(active_kernel.messages, raw["msg_type"], raw["payload"])
                             env = OrgEnvelope(
                                 envelope_id=raw["envelope_id"],
                                 correlation_id=corr_id,
                                 sender=raw["sender"],
                                 target=target,
                                 msg_type=raw["msg_type"],
-                                payload=coerce_payload(active_kernel.messages, raw["msg_type"], raw["payload"]),
+                                payload=coerced_payload,
                             )
                             sess = active_kernel.begin_turn(target, ekey, st, env)
                             step = sess.advance()

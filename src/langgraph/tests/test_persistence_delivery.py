@@ -426,6 +426,56 @@ def test_new_input_on_parked_correlation_keeps_gate_and_unknown_gate_is_not_resu
         engine.resume_approval("corr", {"approved": True})
 
 
+def test_external_outputs_coerce_declared_field_types(tmp_path):
+    bundle = _make_minimal_bundle()
+    # Change Paid.amount_usd to Float while the actor emits the Int expression p.amount_usd.
+    for m in bundle["ir"]["messages"]:
+        if m["name"] == "Paid":
+            for f in m["fields"]:
+                if f["name"] == "amount_usd":
+                    f["type"] = {"name": "Float"}
+    bundle["ir"]["actors"][0]["handlers"][0]["body"] = [deepcopy(bundle["ir"]["actors"][0]["handlers"][0]["body"][-1])]
+    engine = AutoOrgLangGraphEngine(_seal(bundle), _config(tmp_path))
+    engine.submit_external("corr", "Client", "OrderActor", "PayOrder",
+                           {"order_id": "key", "amount_usd": 4}, envelope_id="e1")
+    assert len(engine.external_outputs) == 1
+    assert engine.external_outputs[0]["payload"]["amount_usd"] == 4.0
+    assert isinstance(engine.external_outputs[0]["payload"]["amount_usd"], float)
+
+
+def test_legacy_stashed_envelope_with_out_of_range_int_replays_leniently(tmp_path):
+    from autoorg_core.kernel import ActorInstanceState, OrgEnvelope
+
+    bundle = _make_minimal_bundle()
+    actor = bundle["ir"]["actors"][0]
+    actor["handlers"][0]["body"] = [
+        {"$type": "stash_until", "condition": {"$type": "ident", "name": "paid"}},
+        {"$type": "assign", "targetField": "amount", "value": {"$type": "lit", "value": 1}},
+    ]
+    actor["handlers"].append({
+        "paramName": "wake", "msgType": "Wake", "allowedSources": ["Client"],
+        "body": [{"$type": "assign", "targetField": "paid", "value": {"$type": "lit", "value": True}}],
+    })
+    bundle["ir"]["messages"].append({"name": "Wake", "fields": [{"name": "order_id", "type": {"name": "Id"}}]})
+    bundle = _seal(bundle)
+
+    store = InMemoryActorStateStore()
+    legacy_env = OrgEnvelope("env_legacy_1", "legacy-corr", "Client", "OrderActor", "PayOrder",
+                             {"order_id": "key", "amount_usd": 3_000_000_000})
+    store.save_state("OrderActor", "key", ActorInstanceState(
+        fields={"paid": False, "amount": 0}, processed_envelope_ids=set(), stashed_envelopes=[legacy_env]))
+
+    engine = AutoOrgLangGraphEngine(bundle, _config(tmp_path), actor_store=store)
+    with pytest.warns(DeprecationWarning, match="legacy stashed envelope"):
+        engine.submit_external("wake-corr", "Client", "OrderActor", "Wake", {"order_id": "key"}, envelope_id="wake-1")
+
+    row = store.load_one("OrderActor", "key")
+    assert row.state.fields["paid"] is True
+    assert row.state.fields["amount"] == 1
+    assert row.pending_batches == []
+    assert any(f.get("event_kind") == "LEGACY_UNVERIFIED_REPLAY" for f in engine.flight_log)
+
+
 def test_reaper_skips_batches_leased_by_a_live_deliverer_and_rechecks_after_claim(tmp_path):
     bundle = _approval_bundle()
     store = InMemoryActorStateStore()

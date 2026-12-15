@@ -676,13 +676,14 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
         }
         else if (env.Target == "External")
         {
+            var coerced = OrgValueTypes.CoerceEnvelope(env, _messages);
             var extOut = new ExternalOutputEvent(
                 DateTimeOffset.UtcNow,
-                env.EnvelopeId,
-                env.CorrelationId,
-                env.Sender,
-                env.MsgType,
-                new Dictionary<string, object?>(env.Payload, StringComparer.Ordinal),
+                coerced.EnvelopeId,
+                coerced.CorrelationId,
+                coerced.Sender,
+                coerced.MsgType,
+                new Dictionary<string, object?>(coerced.Payload, StringComparer.Ordinal),
                 _inboxRoot.Value);
             if (DeliverExternalOutput is { } deliveries)
                 foreach (Func<ExternalOutputEvent, CancellationToken, Task> deliver in deliveries.GetInvocationList())
@@ -695,8 +696,8 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
             }
             try { OnExternalOutput?.Invoke(extOut); } catch { /* observer exceptions never disrupt runtime */ }
 
-            EmitNodeStatus(env.CorrelationId, "External", "success", env.MsgType);
-            RecordFlight(env.CorrelationId, env.Sender, "EXTERNAL_OUT", $"{env.MsgType}({FormatMap(env.Payload)})");
+            EmitNodeStatus(coerced.CorrelationId, "External", "success", coerced.MsgType);
+            RecordFlight(coerced.CorrelationId, coerced.Sender, "EXTERNAL_OUT", $"{coerced.MsgType}({FormatMap(coerced.Payload)})");
         }
     }
 
@@ -1137,7 +1138,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
             {
                 await FlushOutboxAsync(batch.CorrelationId, actor, key, batch, ct, descendants).ConfigureAwait(false);
                 foreach (var envelope in batch.ReplayEnvelopes)
-                    await DispatchEnvelopeAsync(envelope, ct, descendants).ConfigureAwait(false);
+                    await ReplayStashedEnvelopeAsync(actor, key, envelope, ct, descendants).ConfigureAwait(false);
             }
             else
             {
@@ -1156,7 +1157,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
                     _batchAgentEmits.Value = agentEmits;
                     await FlushOutboxAsync(batch.CorrelationId, actor, key, batch, leaseCt, descendants).ConfigureAwait(false);
                     foreach (var envelope in batch.ReplayEnvelopes)
-                        await DispatchEnvelopeAsync(envelope, leaseCt, descendants).ConfigureAwait(false);
+                        await ReplayStashedEnvelopeAsync(actor, key, envelope, leaseCt, descendants).ConfigureAwait(false);
                     // Agent emits live only in memory, so hand each to its receiver before the ack makes the batch unrecoverable.
                     while (agentEmits.TryDequeue(out var emitted))
                         await DispatchEnvelopeAsync(emitted, leaseCt, descendants).ConfigureAwait(false);
@@ -1179,6 +1180,34 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
                 while (queue.TryDequeue(out var next)) await next().ConfigureAwait(false);
         }
         finally { _activeLocalQueue.Value = previousQueue; }
+    }
+
+    /// <summary>
+    /// Replays a stashed envelope after a commit. Legacy envelopes persisted before the int32 payload boundary check
+    /// are accepted leniently (marked as non-verified in the flight recorder) so they cannot poison later valid submits.
+    /// </summary>
+    private async Task ReplayStashedEnvelopeAsync(ActorDecl actor, string key, OrgEnvelope envelope, CancellationToken ct,
+        List<(ActorDecl Actor, string Key, ActorDeliveryBatch Batch)> descendants)
+    {
+        if (!_actors.TryGetValue(envelope.Target, out var replayActor))
+        {
+            await DispatchEnvelopeAsync(envelope, ct, descendants).ConfigureAwait(false);
+            return;
+        }
+        OrgEnvelope coerced;
+        try
+        {
+            coerced = OrgValueTypes.CoerceEnvelope(envelope, _messages);
+        }
+        catch (OrgValueTypeException ex)
+        {
+            RecordFlight(envelope.CorrelationId, $"{actor.Name}[{key}]", "LEGACY_UNVERIFIED_REPLAY",
+                $"Replaying legacy stashed {envelope.MsgType} ({envelope.EnvelopeId}) with non-verified payload: {ex.Message}");
+            Trace.TraceWarning(
+                $"OrgFabricEngine: replaying legacy stashed envelope {envelope.EnvelopeId} ({envelope.MsgType}) on {actor.Name}[{key}] as non-verified: {ex.Message}");
+            coerced = OrgValueTypes.CoerceEnvelopeLenient(envelope, _messages);
+        }
+        await DispatchToActorViaKernelAsync(replayActor, coerced, ct, descendants, ingressRoot: false).ConfigureAwait(false);
     }
 
     /// <summary>
