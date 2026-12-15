@@ -39,6 +39,7 @@ public static class TlaEmitter
         "mailboxes", "approvals", "escalated", "worldFired", "agentSteps",
         "correlationCostCents", "correlationTokens", "stepParity", "suspended",
         "Fairness", "PendingMessages", "PendingCount", "DropTicks", "MailboxLimitExceeded", "ApplyOutbox",
+        "contractViolation", "ContractViolation",
         // Operators from the standard Bags module
         "IsABag", "BagToSet", "SetToBag", "BagIn", "EmptyBag", "BagUnion", "SubBag", "BagOfAll", "BagCardinality", "CopiesIn"
     };
@@ -292,6 +293,7 @@ public static class TlaEmitter
         var vars = new List<string> { "mailboxes", "approvals", "escalated", "worldFired", "agentSteps", "correlationCostCents", "correlationTokens" };
         if (hasReentrant) vars.Add("suspended");
         if (useStepParity) vars.Add("stepParity");
+        if (TracksContractViolations(spec)) vars.Add(ContractViolationVar);
         foreach (var a in spec.Actors)
             vars.Add($"actor_{a.Name}");
 
@@ -783,6 +785,7 @@ public static class TlaEmitter
         sb.AppendLine("  /\\ correlationTokens = 0");
         if (hasReentrant) sb.AppendLine("  /\\ suspended = {}");
         if (useStepParity) sb.AppendLine("  /\\ stepParity = 0");
+        if (TracksContractViolations(spec)) sb.AppendLine($"  /\\ {ContractViolationVar} = \"\"");
         foreach (var a in spec.Actors)
             sb.AppendLine($"  /\\ actor_{a.Name} = [_ao_k \\in InitKeys_{a.Name} |-> InitState_{a.Name}]");
         sb.AppendLine();
@@ -811,6 +814,13 @@ public static class TlaEmitter
         sb.AppendLine("Inv_MailboxLimitExceeded ==");
         sb.AppendLine("  PendingCount(mailboxes) <= MaxMailboxes");
         sb.AppendLine();
+        if (TracksContractViolations(spec))
+        {
+            // A turn the BFS checker reports as a ContractViolation (e.g. no extern result satisfies `ensures`).
+            sb.AppendLine("Inv_ContractViolation ==");
+            sb.AppendLine($"  {ContractViolationVar} = \"\"");
+            sb.AppendLine();
+        }
         foreach (var inv in verify.Invariants)
         {
             sb.AppendLine($"Inv_{SafeId(inv.Name)} ==");
@@ -850,6 +860,7 @@ public static class TlaEmitter
         var sb = new StringBuilder();
         sb.AppendLine("SPECIFICATION Spec");
         sb.AppendLine("INVARIANT Inv_MailboxLimitExceeded");
+        if (TracksContractViolations(spec)) sb.AppendLine("INVARIANT Inv_ContractViolation");
         foreach (var inv in verify.Invariants)
             sb.AppendLine($"INVARIANT Inv_{SafeId(inv.Name)}");
         foreach (var tmp in verify.Temporals)
@@ -1139,7 +1150,6 @@ public static class TlaEmitter
             {
                 var extDecl = env.ExternByName.GetValueOrDefault(le.ExternName);
                 var retType = extDecl?.ReturnType ?? "Str";
-                var dom = DomainForExternReturn(extDecl, le.ExternName, retType, env.Verify, env.Spec, env.IdValues, env.HashValues);
                 var ssa = Fresh($"_ao_l_{SafeId(le.VarName)}_");
                 var np = p with { Aliases = p.Aliases.SetItem(le.VarName, ssa), LocalTypes = p.LocalTypes.SetItem(le.VarName, TypeOfDecl(retType)) };
                 var argParamNames = extDecl is not null
@@ -1148,17 +1158,8 @@ public static class TlaEmitter
                 var renderedArgs = le.Args.Select((arg, i) => extDecl is not null && i < extDecl.Params.Count
                     ? RenderAs(arg, TypeOfDecl(extDecl.Params[i].TypeName), ctx, $"argument {extDecl.Params[i].Name} of extern {extDecl.Name}")
                     : RenderExpr(arg, ctx)).ToList();
-                var rest = Next(np, yieldInd + "    ");
-                string atomic;
-                if (extDecl?.Ensures is not null)
-                {
-                    var ensTla = RenderEnsures(env, extDecl, ssa, argParamNames.Zip(renderedArgs).ToDictionary(x => x.First, x => x.Second, StringComparer.Ordinal));
-                    atomic = $"{yieldInd}\\E {ssa} \\in {{{string.Join(", ", dom)}}} :\n{yieldInd}  (({ensTla}) /\\\n{rest})";
-                }
-                else
-                {
-                    atomic = $"{yieldInd}\\E {ssa} \\in {{{string.Join(", ", dom)}}} :\n{rest}";
-                }
+                var args = argParamNames.Zip(renderedArgs).ToDictionary(x => x.First, x => x.Second, StringComparer.Ordinal);
+                var atomic = RenderExternResult(env, extDecl, le.ExternName, ssa, args, ind => Next(np, ind), yieldInd);
                 return Yieldable(env, t, stmts, index, p, 0, renderedArgs, argParamNames, atomic, indent);
             }
 
@@ -1293,12 +1294,150 @@ public static class TlaEmitter
     private static string TickMsg(string sender, string actorName, string type, bool repeating) =>
         $"[src |-> {Quote(sender)}, dst |-> {Quote(actorName)}, type |-> {Quote(type)}, key |-> _ao_key, payload |-> [tick |-> 1, rep |-> {(repeating ? "TRUE" : "FALSE")}]]";
 
-    private static string RenderEnsures(EmitEnv env, ExternFnDecl extDecl, string resultExpr, IReadOnlyDictionary<string, string> argExprs)
+    private static string RenderEnsures(EmitEnv env, ExternFnDecl extDecl, string resultExpr, IReadOnlyDictionary<string, string> argExprs) =>
+        RenderExpr(extDecl.Ensures!, EnsuresCtx(env, extDecl, resultExpr, argExprs));
+
+    private static ExprRenderContext EnsuresCtx(EmitEnv env, ExternFnDecl extDecl, string resultExpr, IReadOnlyDictionary<string, string> argExprs)
     {
         var aliases = new Dictionary<string, string>(argExprs, StringComparer.Ordinal) { ["result"] = resultExpr };
         var types = extDecl.Params.ToDictionary(prm => prm.Name, prm => TypeOfDecl(prm.TypeName), StringComparer.Ordinal);
         types["result"] = TypeOfDecl(extDecl.ReturnType);
-        return RenderExpr(extDecl.Ensures!, new ExprRenderContext(env.RoleNames, env.EnumValues, LocalAliases: aliases, Types: types));
+        return new ExprRenderContext(env.RoleNames, env.EnumValues, LocalAliases: aliases, Types: types);
+    }
+
+    /// <summary>
+    /// The extern's result bound to <paramref name="alias"/>, ranging over the BFS checker's candidates
+    /// (<see cref="ExternCandidates"/>) that satisfy `ensures`. When none does, the step fails closed with
+    /// ENSURES_UNSATISFIED, like the checker, instead of silently dropping the rest of the turn.
+    /// </summary>
+    private static string RenderExternResult(EmitEnv env, ExternFnDecl? extDecl, string fnName, string alias,
+        IReadOnlyDictionary<string, string> args, Func<string, string> rest, string indent)
+    {
+        var cands = ExternCandidates(env, extDecl, fnName, args);
+        if (extDecl?.Ensures is null)
+            return $"{indent}\\E {alias} \\in {cands} :\n{rest(indent + "    ")}";
+        var set = $"_ao_xc{env.Next()}";
+        var witness = $"_ao_xw{env.Next()}";
+        return $"{indent}LET {set} == {cands} IN\n" +
+               $"{indent}IF \\E {witness} \\in {set} : {RenderEnsures(env, extDecl, witness, args)} THEN\n" +
+               $"{indent}  \\E {alias} \\in {set} :\n" +
+               $"{indent}    (({RenderEnsures(env, extDecl, alias, args)}) /\\\n{rest(indent + "      ")})\n" +
+               $"{indent}ELSE\n{RenderContractViolation(env, "ENSURES_UNSATISFIED", indent + "  ")}";
+    }
+
+    /// <summary>A step into the failure state the always-checked <c>Inv_ContractViolation</c> rejects.</summary>
+    private static string RenderContractViolation(EmitEnv env, string code, string indent) =>
+        $"{indent}/\\ {ContractViolationVar}' = {Quote(code)}\n{indent}{UnchangedClause(env.AllVars, [ContractViolationVar])}";
+
+    private const string ContractViolationVar = "contractViolation";
+
+    /// <summary>Whether the module tracks <see cref="ContractViolationVar"/> (only an extern `ensures` can fail closed).</summary>
+    private static bool TracksContractViolations(OrgSpec spec) => spec.ExternFunctions.Any(e => e.Ensures is not null);
+
+    /// <summary>
+    /// The TLA+ set of results the BFS checker tries for an extern (OrgModelChecker.ExternReturnCandidates): its domain
+    /// plus, unless `bounds` lists its results, the results next to each point where an `ensures` comparison of `result`
+    /// flips for the actual arguments (Int: the integers around it; Float: ±0.01; Str: the point itself).
+    /// </summary>
+    private static string ExternCandidates(EmitEnv env, ExternFnDecl? extDecl, string fnName, IReadOnlyDictionary<string, string> args)
+    {
+        var retType = extDecl?.ReturnType ?? "Str";
+        var sets = new List<string> { "{" + string.Join(", ", DomainForExternReturn(extDecl, fnName, retType, env.Verify, env.Spec, env.IdValues, env.HashValues)) + "}" };
+        if (extDecl?.Ensures is null || (env.Verify.Bounds.TryGetValue(extDecl.Name, out var pinned) && pinned.Count > 0))
+            return sets[0];
+        var ctx = EnsuresCtx(env, extDecl, "_ao_unused_result", args);
+        foreach (var (v, type) in EnsuresBoundaries(extDecl.Ensures, ctx))
+        {
+            switch (retType)
+            {
+                case "Int" when type.Scale is 1:
+                    sets.Add($"{{{v} - 1, {v}, {v} + 1}}");
+                    break;
+                case "Int" when type.Scale is int s:
+                    sets.Add($"(({v}) \\div {s} - 1)..(-((-({v})) \\div {s}) + 1)");
+                    break;
+                case "Float" when type.Scale is int s:
+                {
+                    if (FloatScale % s != 0)
+                        throw new TlaEmitException($"the `ensures` of extern '{extDecl.Name}' compares its Float result with a {type} value, which the TLA+ backend cannot represent exactly.");
+                    var x = s == FloatScale ? v : $"(({v}) * {FloatScale / s})";
+                    int step = FloatScale / 100;
+                    sets.Add($"{{{x} - {step}, {x}, {x} + {step}}}");
+                    break;
+                }
+                case not ("Int" or "Float" or "Bool") when type.Kind == VKind.Str:
+                    sets.Add($"{{{v}}}");
+                    break;
+            }
+        }
+        return "(" + string.Join(" \\cup ", sets) + ")";
+    }
+
+    /// <summary>For each comparison in <paramref name="ensures"/> with `result` on one side, the `result` value where it flips.</summary>
+    private static IEnumerable<(string Value, VType Type)> EnsuresBoundaries(Expr ensures, ExprRenderContext ctx)
+    {
+        static bool MentionsResult(Expr e) => e switch
+        {
+            IdentExpr id => id.Name == "result",
+            MemberExpr m => MentionsResult(m.Target),
+            UnaryExpr u => MentionsResult(u.Operand),
+            BinaryExpr b => MentionsResult(b.Left) || MentionsResult(b.Right),
+            CallExpr c => c.Args.Any(MentionsResult),
+            SetLiteralExpr s => s.Elements.Any(MentionsResult),
+            _ => false
+        };
+
+        // Values of `result` at which `side` (an affine/abs expression of it) equals `value`.
+        IEnumerable<(string, VType)> Invert(Expr side, string value, VType type)
+        {
+            switch (side)
+            {
+                case IdentExpr { Name: "result" }:
+                    yield return (value, type);
+                    yield break;
+                case UnaryExpr { Op: "-" } u when type.Scale is not null:
+                    foreach (var v in Invert(u.Operand, $"(-({value}))", type)) yield return v;
+                    yield break;
+                case CallExpr { FuncName: "abs", Args.Count: 1 } c when type.Scale is not null:
+                    foreach (var v in Invert(c.Args[0], value, type)) yield return v;
+                    foreach (var v in Invert(c.Args[0], $"(-({value}))", type)) yield return v;
+                    yield break;
+                case BinaryExpr { Op: "+" or "-" } b when type.Scale is int vs:
+                {
+                    bool left = MentionsResult(b.Left);
+                    if (left == MentionsResult(b.Right)) yield break;
+                    var other = left ? b.Right : b.Left;
+                    var otherType = TypeOf(other, ctx);
+                    if (otherType.Scale is not int os) yield break;
+                    int s = Math.Max(vs, os);
+                    if (s % vs != 0) yield break;
+                    var x = vs == s ? value : $"(({value}) * {s / vs})";
+                    var k = Rescale(other, otherType, s, ctx);
+                    var inner = b.Op == "+" ? $"({x} - {k})" : left ? $"({x} + {k})" : $"({k} - {x})";
+                    foreach (var v in Invert(left ? b.Left : b.Right, inner, Join(type, otherType))) yield return v;
+                    yield break;
+                }
+            }
+        }
+
+        switch (ensures)
+        {
+            case BinaryExpr b when b.Op is "<" or "<=" or ">" or ">=" or "==" or "!=":
+            {
+                bool left = MentionsResult(b.Left);
+                if (left == MentionsResult(b.Right)) yield break;
+                var other = left ? b.Right : b.Left;
+                foreach (var v in Invert(left ? b.Left : b.Right, RenderExpr(other, ctx), TypeOf(other, ctx))) yield return v;
+                break;
+            }
+            case BinaryExpr b:
+                foreach (var v in EnsuresBoundaries(b.Left, ctx)) yield return v;
+                foreach (var v in EnsuresBoundaries(b.Right, ctx)) yield return v;
+                break;
+            case UnaryExpr u:
+                foreach (var v in EnsuresBoundaries(u.Operand, ctx)) yield return v;
+                break;
+        }
     }
 
     /// <summary>The rest of a suspended turn once its pending effect resolves (the result is chosen in this step).</summary>
@@ -1326,14 +1465,9 @@ public static class TlaEmitter
             case LetExternStmt le:
             {
                 var extDecl = env.ExternByName.GetValueOrDefault(le.ExternName);
-                var retType = extDecl?.ReturnType ?? "Str";
-                var dom = DomainForExternReturn(extDecl, le.ExternName, retType, env.Verify, env.Spec, env.IdValues, env.HashValues);
-                var np = Bind(le.VarName, TypeOfDecl(retType), out var alias);
-                var rest = RenderStmts(env, t, stmts, 0, np, indent + "    ");
-                if (extDecl?.Ensures is null)
-                    return $"{indent}\\E {alias} \\in {{{string.Join(", ", dom)}}} :\n{rest}";
+                var np = Bind(le.VarName, TypeOfDecl(extDecl?.ReturnType ?? "Str"), out var alias);
                 var args = rs.CapturedExternArgNames.ToDictionary(n => n, n => $"_ao_s.eargs.{SafeId(n)}", StringComparer.Ordinal);
-                return $"{indent}\\E {alias} \\in {{{string.Join(", ", dom)}}} :\n{indent}  (({RenderEnsures(env, extDecl, alias, args)}) /\\\n{rest})";
+                return RenderExternResult(env, extDecl, le.ExternName, alias, args, ind => RenderStmts(env, t, stmts, 0, np, ind), indent);
             }
             case LetJudgeStmt lj:
             {
@@ -1806,7 +1940,10 @@ public static class TlaEmitter
 
     private static bool IsDerivedType(string typeName) => typeName is "Int" or "Float" or "Str" or "Bool";
 
-    /// <summary>Payload field domain; Int/Float/Str fields use the same auto-derived domains as the BFS checker.</summary>
+    /// <summary>
+    /// Payload field domain: the BFS checker's (derived values, with bounds on Bool/enum/Hash fields merged into the
+    /// type's values); `Id` fields range over the verified key universe.
+    /// </summary>
     private static List<string> DomainForField(
         MsgDecl? msg,
         FieldDecl f,
@@ -1815,7 +1952,7 @@ public static class TlaEmitter
         List<string> idValues,
         List<string> hashValues)
     {
-        if (msg is not null && f.TypeName is "Int" or "Float" or "Str")
+        if (msg is not null && f.TypeName != "Id")
             return FormatDomain(ValueDomains.For(spec, verify).MessageFieldDomain(msg, f), f.TypeName, $"domain of {msg.Name}.{f.Name}", spec, verify);
         if (verify.Bounds.TryGetValue(f.Name, out var exact) && exact.Count > 0)
             return FormatDomain(exact, f.TypeName, $"bounds of {f.Name}", spec, verify);

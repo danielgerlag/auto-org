@@ -9,7 +9,7 @@ namespace AutoOrg.Verify;
 public sealed record TlcCounterexample(
     string? ViolatedProperty,
     string? AorgProperty,
-    string FailureKind, // "SafetyInvariant" | "MailboxLimitExceeded" | "TemporalLiveness" | "Deadlock" | "ActionProperty" | "Unknown"
+    string FailureKind, // "SafetyInvariant" | "MailboxLimitExceeded" | "ContractViolation" | "TemporalLiveness" | "Deadlock" | "ActionProperty" | "Unknown"
     TraceState? InitialState,
     IReadOnlyList<VerificationStep> Steps,
     int? LoopStartIndex);
@@ -129,7 +129,12 @@ public static partial class TlcTraceParser
         if (inv.Success)
         {
             violated = inv.Groups[1].Value;
-            kind = violated == "Inv_MailboxLimitExceeded" ? "MailboxLimitExceeded" : "SafetyInvariant";
+            kind = violated switch
+            {
+                "Inv_MailboxLimitExceeded" => "MailboxLimitExceeded",
+                "Inv_ContractViolation" => "ContractViolation",
+                _ => "SafetyInvariant"
+            };
         }
         else
         {
@@ -146,6 +151,9 @@ public static partial class TlcTraceParser
         if (states.Count == 0) return null;
 
         string? aorgProperty = ResolveAorgProperty(violated, kind, verify);
+        // The emitter records the kernel outcome code (e.g. ENSURES_UNSATISFIED) in the failure state.
+        if (kind == "ContractViolation" && states[^1].Vars.TryGetValue("contractViolation", out var code))
+            aorgProperty = code.Raw();
         var traceStates = states.Select(s => ToTraceState(s, spec)).ToList();
         var steps = new List<VerificationStep>();
         for (int i = 1; i < states.Count; i++)
@@ -194,7 +202,7 @@ public static partial class TlcTraceParser
             return verify.Temporals.Count == 1 ? verify.Temporals[0].Name : null;
         if (violated is null) return null;
         // The emitter's built-in mailbox bound check; a user invariant with that name is emitted as Inv_u_...
-        if (violated == "Inv_MailboxLimitExceeded") return null;
+        if (violated is "Inv_MailboxLimitExceeded" or "Inv_ContractViolation") return null;
         var props = verify.Invariants.Concat(verify.Temporals).ToList();
         // Exact names first (TlaEmitter prefixes identifiers that collide with reserved names with `u_`), so a property
         // whose name is a suffix of another's is never reported for it.

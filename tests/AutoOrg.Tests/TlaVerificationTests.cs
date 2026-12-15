@@ -516,10 +516,11 @@ public sealed class TlaVerificationTests
     [InlineData("require !is_empty(m.text)", "a.seen implies true", true)]
     [InlineData("require is_empty(m.text)", "!a.seen", false)]
     [InlineData("require non_empty(m.text) && len(m.text) == 2", "!a.seen", false)]
-    [InlineData("require size(m.text) > 2", "!a.seen", true)]
+    [InlineData("require size(m.text) > 2", "!a.seen", false)]
     public void StringEmptinessAndLength_AreStringOperations(string guard, string invariant, bool expectedPass)
     {
-        // is_empty/len on a Str used to be emitted as set operations, which TLC cannot evaluate on strings.
+        // is_empty/len on a Str used to be emitted as set operations, which TLC cannot evaluate on strings. The text
+        // domain also holds strings of each compared length (here "xxx"), so `size(m.text) > 2` is reachable.
         AssertTlcAgreesWithBfs($$"""
             org StrOps version "0.1.0" {
               msg Note(id: Id, text: Str)
@@ -537,6 +538,95 @@ public sealed class TlaVerificationTests
               }
             }
             """, expectedPass, "Ok");
+    }
+
+    [Theory]
+    [InlineData("m.tier == Gold && m.rush", false)]
+    [InlineData("m.h == \"H9\" && size(m.text) == 300", false)]
+    [InlineData("m.tier == Gold && m.rush && !m.rush", true)]
+    public void TypedBoundsAndStringLengths_UseTheCheckersDomains(string cond, bool expectedPass)
+    {
+        // Bool/enum/Hash bounds add values to the type's own (TLA+ used to range over the bounds only), and lengths
+        // compared with size/len derive long strings, which TLA+ measures with Len.
+        AssertTlcAgreesWithBfs($$"""
+            org TypedBounds version "0.1.0" {
+              enum Tier { Basic, Gold }
+              msg Post(id: Id, tier: Tier, rush: Bool, h: Hash, text: Str)
+              actor A keyed_by(id: Id) {
+                state { bad: Bool = false }
+                on m: Post from W { if {{cond}} { bad = true } }
+              }
+              verify V {
+                bounds { Id: {"K1"} tier: {Basic} rush: {false} h: {"H9"} SymmetryReduction: {false} PartialOrderReduction: {false} MaxMailboxes: {2} MaxAgentSteps: {0} }
+                world_emit W : Post -> A
+                invariant NeverBad: always forall a in A: !a.bad
+              }
+            }
+            """, expectedPass, "NeverBad", sameStateSpace: expectedPass);
+    }
+
+    [Theory]
+    [InlineData("Int", "result >= x + 2 && result <= x + 2", "r == m.n + 2 && m.n > 7", false)]
+    [InlineData("Int", "result >= x + 2 && result <= x + 2", "r != m.n + 2", true)]
+    [InlineData("Float", "result > x + 0.5 && result < x + 0.52", "r > m.n + 0.5 && m.n > 7", false)]
+    [InlineData("Int", "abs(result - x) == 3", "r == m.n - 3 && m.n > 7", false)]
+    public void ExternResults_IncludeTheEnsuresFlipPointsForTheActualArguments(string ret, string ensures, string cond, bool expectedPass)
+    {
+        // Results just inside a tight `ensures` are tried for every argument value, so the step isn't dropped.
+        AssertTlcAgreesWithBfs($$"""
+            org TightExtern version "0.1.0" {
+              msg Req(id: Id, n: Int)
+              extern fn f(x: Int) -> {{ret}}
+                ensures {{ensures}}
+              actor A keyed_by(id: Id) {
+                state { bad: Bool = false }
+                on m: Req from W {
+                  let r = extern f(m.n)
+                  if {{cond}} { bad = true }
+                }
+              }
+              verify V {
+                bounds { Id: {"K1"} SymmetryReduction: {false} PartialOrderReduction: {false} MaxMailboxes: {2} MaxAgentSteps: {0} }
+                world_emit W : Req -> A
+                invariant NeverBad: always forall a in A: !a.bad
+              }
+            }
+            """, expectedPass, "NeverBad", sameStateSpace: expectedPass);
+    }
+
+    [Fact]
+    public void ExternWithNoResultSatisfyingEnsures_FailsClosedAsAContractViolation()
+    {
+        const string src = """
+            org NoResult version "0.1.0" {
+              msg Req(id: Id, n: Int)
+              extern fn f(x: Int) -> Int
+                ensures result > x && result < x + 1
+              actor A keyed_by(id: Id) {
+                state { got: Int = 0 }
+                on m: Req from W {
+                  let r = extern f(m.n)
+                  got = r
+                }
+              }
+              verify V {
+                bounds { Id: {"K1"} MaxMailboxes: {2} MaxAgentSteps: {0} }
+                world_emit W : Req -> A
+                invariant Any: always forall a in A: a.got == a.got
+              }
+            }
+            """;
+        var spec = AorgParser.Parse(src);
+        var bfs = OrgModelChecker.Verify(spec, spec.Verifications[0]);
+        Assert.Equal("ContractViolation", bfs.FailureKind);
+        Assert.StartsWith("ENSURES_UNSATISFIED:", bfs.ViolatedProperty);
+        if (!TlcRunner.IsAvailable()) return;
+
+        var tlc = TlcRunner.VerifyOrgSpec(spec, spec.Verifications[0], workers: 1);
+        Assert.True(tlc.BackendError is null, tlc.BackendError);
+        Assert.False(tlc.Passed);
+        Assert.Equal("ContractViolation", tlc.Counterexample?.FailureKind);
+        Assert.Equal("ENSURES_UNSATISFIED", tlc.Counterexample?.AorgProperty);
     }
 
     [Fact]
@@ -628,7 +718,7 @@ public sealed class TlaVerificationTests
                 }
               }
               verify V {
-                bounds { Id: {"K1"} ok: {{{ok}}} MaxMailboxes: {2} MaxAgentSteps: {0} }
+                bounds { Id: {"K1"} ok: {{{ok}}} AutoDomains: {false} MaxMailboxes: {2} MaxAgentSteps: {0} }
                 world_emit W : Req -> A
                 invariant NoSpend: always correlation_cost <= 0.50
               }
@@ -762,7 +852,7 @@ public sealed class TlaVerificationTests
                 on p: Ping from A { got = true }
               }
               verify V {
-                bounds { Id: {"K1"} ok: {{{ok}}} MaxMailboxes: {3} MaxAgentSteps: {0} }
+                bounds { Id: {"K1"} ok: {{{ok}}} AutoDomains: {false} MaxMailboxes: {3} MaxAgentSteps: {0} }
                 world_emit W : Go -> A
                 invariant NeverPinged: always forall b in B: !b.got
               }

@@ -15,10 +15,19 @@ public sealed record EngineVerdict(bool Passed, string? Kind, string? Property, 
     public static EngineVerdict FromBfs(VerificationReport r) =>
         r.Passed
             ? new(true, null, null)
-            : new(false, r.FailureKind, r.FailureKind == "MailboxLimitExceeded" ? "MailboxLimitExceeded" : r.ViolatedProperty,
+            : new(false, r.FailureKind, r.FailureKind switch
+                {
+                    "MailboxLimitExceeded" => "MailboxLimitExceeded",
+                    // "CODE: detail" — engines agree on the kernel outcome code, not on the wording of the detail.
+                    "ContractViolation" => r.ViolatedProperty?.Split(':')[0],
+                    _ => r.ViolatedProperty
+                },
                 r.FailureKind is "SafetyInvariant" or "MailboxLimitExceeded" ? r.CounterexampleTrace?.Count : null);
 
-    /// <summary>TLC names <c>Inv_X</c>, <c>Inv_MailboxLimitExceeded</c>, or reports a temporal violation without naming it.</summary>
+    /// <summary>
+    /// TLC names <c>Inv_X</c>, <c>Inv_MailboxLimitExceeded</c>, <c>Inv_ContractViolation</c> (with the outcome code in
+    /// the failure state), or reports a temporal violation without naming it.
+    /// </summary>
     public static EngineVerdict FromTlc(TlcRunResult r, string? onlyTemporal)
     {
         if (r.Passed) return new(true, null, null);
@@ -28,6 +37,7 @@ public sealed record EngineVerdict(bool Passed, string? Kind, string? Property, 
         if (inv.Success)
         {
             var name = inv.Groups[1].Value["Inv_".Length..];
+            if (name == "ContractViolation") return new(false, "ContractViolation", r.Counterexample?.AorgProperty);
             var states = Regex.Matches(r.RawOutput, @"^State (\d+):", RegexOptions.Multiline);
             int? depth = states.Count > 0 ? int.Parse(states[^1].Groups[1].Value) - 1 : null;
             return name == "MailboxLimitExceeded" ? new(false, "MailboxLimitExceeded", name, depth) : new(false, "SafetyInvariant", name, depth);
@@ -67,14 +77,6 @@ public static class EngineDifferentialHarness
     public const int MaxBfsStates = 20_000;
     private const int MaxUnreducedStates = 150_000;
     private const string NoReductions = "SymmetryReduction: {false} PartialOrderReduction: {false} ";
-
-    /// <summary>
-    /// Domain-probe features the TLA+ emitter doesn't model like the kernel yet (`size`/`len`/`count` of a `Str` is
-    /// rendered as `Cardinality`, extern results that break `ensures` drop the step, Bool/enum/Hash bounds filter the
-    /// type's values). A BFS-vs-TLC difference on a spec using them is reported as a note, not a disagreement; BFS
-    /// itself is still held to the runtime replay and the random-execution oracle. Remove entries as TLA+ catches up.
-    /// </summary>
-    public static readonly FuzzFeature TlaPendingFeatures = FuzzFeature.LengthCompare | FuzzFeature.ExternEnsures | FuzzFeature.TypedBounds;
 
     /// <summary>
     /// Replay verdicts other than Reproduced that the replayer's documented runtime-vs-checker differences explain
@@ -133,11 +135,7 @@ public static class EngineDifferentialHarness
                 if (!SameVerdict(reference, tlc, depth)
                     && ExplainOrderDifference(fuzz.Source, reference, tlc, src => Bfs(src, unreducedLeg: depth), src => Tlc(src, workDir), depth) is null)
                 {
-                    var diff = $"BFS{(depth ? " (unreduced)" : "")} vs TLC: {reference} vs {tlc}";
-                    if ((fuzz.Features & TlaPendingFeatures) != 0)
-                        notes.Add($"TLA+ support pending for {fuzz.Features & TlaPendingFeatures}: {diff}");
-                    else
-                        problems.Add(diff);
+                    problems.Add($"BFS{(depth ? " (unreduced)" : "")} vs TLC: {reference} vs {tlc}");
                 }
             }
             catch (TimeoutException)
