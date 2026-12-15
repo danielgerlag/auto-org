@@ -46,8 +46,7 @@ public sealed class PostgresApprovalSignatureLedger : IApprovalSignatureLedger
 
     public bool TryRecord(string signature, string holder, DateTimeOffset retainUntil, DateTimeOffset now)
     {
-        using var conn = _db.CreateConnection();
-        conn.Open();
+        using var conn = _db.OpenConnection();
         using (var prune = new NpgsqlCommand(
             "DELETE FROM autoorg_consumed_approvals WHERE scope = @s AND retain_until <= NOW()", conn))
         {
@@ -71,8 +70,7 @@ public sealed class PostgresApprovalSignatureLedger : IApprovalSignatureLedger
 
     public bool Contains(string signature, DateTimeOffset now)
     {
-        using var conn = _db.CreateConnection();
-        conn.Open();
+        using var conn = _db.OpenConnection();
         using var cmd = new NpgsqlCommand(
             "SELECT 1 FROM autoorg_consumed_approvals WHERE scope = @s AND signature = @sig AND retain_until > NOW()", conn);
         cmd.Parameters.AddWithValue("s", _scope);

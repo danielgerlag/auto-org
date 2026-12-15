@@ -86,6 +86,8 @@ public sealed class ServerSecurityPolicy
 
     public void ConfigureMiddleware(WebApplication app, AutoOrgServerOptions options)
     {
+        StoreErrorHttp.UseStructuredErrorHandling(app);
+
         if (options.AdminPort is { } adminPort && adminPort != options.Port)
         {
             // Enforce strict Kestrel port isolation: admin/internal endpoints are unreachable on the public data-plane port

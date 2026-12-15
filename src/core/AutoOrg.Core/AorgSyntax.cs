@@ -11,6 +11,15 @@ public static class AorgSyntax
 {
     public static string Print(Expr e) => Print(e, 0);
 
+    public static bool ContainsApproval(Expr? predicate) => predicate switch
+    {
+        CallExpr call => call.FuncName == "approved_by" || call.Args.Any(ContainsApproval),
+        UnaryExpr unary => ContainsApproval(unary.Operand),
+        BinaryExpr binary => ContainsApproval(binary.Left) || ContainsApproval(binary.Right),
+        SetLiteralExpr set => set.Elements.Any(ContainsApproval),
+        _ => false
+    };
+
     private static int Precedence(Expr e) => e switch
     {
         BinaryExpr b => BinaryPrecedence(b.Op),

@@ -658,22 +658,23 @@ public sealed class PostgresActorStateStore : IActorStateStore
         CancellationToken ct = default)
     {
         var lockKey = $"autoorg:actor:{actorName}:{key}";
-        var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
+        var (conn, slot) = await _db.OpenLockConnectionAsync(ct).ConfigureAwait(false);
         try
         {
             await using var cmd = new NpgsqlCommand("SELECT pg_advisory_lock(hashtext(@k))", conn);
             cmd.Parameters.AddWithValue("k", lockKey);
             await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
-            return new PgAdvisoryLockHandle(conn, lockKey);
+            return new PgAdvisoryLockHandle(conn, slot, lockKey);
         }
         catch
         {
             await conn.DisposeAsync().ConfigureAwait(false);
+            slot.Dispose();
             throw;
         }
     }
 
-    private sealed class PgAdvisoryLockHandle(NpgsqlConnection conn, string lockKey) : IAsyncDisposable
+    private sealed class PgAdvisoryLockHandle(NpgsqlConnection conn, PostgresPoolBudget.LockSlot slot, string lockKey) : IAsyncDisposable
     {
         public async ValueTask DisposeAsync()
         {
@@ -687,6 +688,7 @@ public sealed class PostgresActorStateStore : IActorStateStore
             finally
             {
                 await conn.DisposeAsync().ConfigureAwait(false);
+                slot.Dispose();
             }
         }
     }
@@ -822,8 +824,7 @@ public sealed class PostgresActorStateStore : IActorStateStore
         string actorName, string key, string batchId, string error, int maxAttempts, bool permanent = false, CancellationToken ct = default)
     {
         ActorDeliveryBatch? updated = null;
-        await using var conn = _db.CreateConnection();
-        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using var tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
         string? raw;
         await using (var select = new NpgsqlCommand("SELECT payload_json::text FROM autoorg_actors WHERE actor_name = @a AND actor_key = @k FOR UPDATE", conn, tx))
@@ -859,8 +860,7 @@ public sealed class PostgresActorStateStore : IActorStateStore
     public async Task<bool> RequeueDeadBatchAsync(string actorName, string key, string batchId, CancellationToken ct = default)
     {
         bool requeued = false;
-        await using var conn = _db.CreateConnection();
-        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using var tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
         string? raw;
         await using (var select = new NpgsqlCommand("SELECT payload_json::text FROM autoorg_actors WHERE actor_name = @a AND actor_key = @k FOR UPDATE", conn, tx))
@@ -893,8 +893,7 @@ public sealed class PostgresActorStateStore : IActorStateStore
     public async Task<bool> DiscardDeadBatchAsync(string actorName, string key, string batchId, CancellationToken ct = default)
     {
         bool discarded = false;
-        await using var conn = _db.CreateConnection();
-        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using var tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
         string? raw;
         await using (var select = new NpgsqlCommand("SELECT payload_json::text FROM autoorg_actors WHERE actor_name = @a AND actor_key = @k FOR UPDATE", conn, tx))
@@ -978,8 +977,7 @@ public sealed class PostgresActorStateStore : IActorStateStore
         CancellationToken ct = default)
     {
         if (deliveredThrough < 0) throw new ArgumentOutOfRangeException(nameof(deliveredThrough));
-        await using var conn = _db.CreateConnection();
-        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using var tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
         // Lock and revalidate the live claim row so no concurrent lease takeover can commit before the cursor update.
         await using (var lockClaim = new NpgsqlCommand("""
@@ -1113,22 +1111,23 @@ public sealed class PostgresAgentThreadStore : IAgentThreadStore
     public async Task<IAsyncDisposable> AcquireDistributedLockAsync(string agentName, string threadKey, CancellationToken ct = default)
     {
         var lockKey = $"autoorg:thread:{agentName}:{threadKey}";
-        var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
+        var (conn, slot) = await _db.OpenLockConnectionAsync(ct).ConfigureAwait(false);
         try
         {
             await using var cmd = new NpgsqlCommand("SELECT pg_advisory_lock(hashtext(@k))", conn);
             cmd.Parameters.AddWithValue("k", lockKey);
             await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
-            return new PgThreadAdvisoryLockHandle(conn, lockKey);
+            return new PgThreadAdvisoryLockHandle(conn, slot, lockKey);
         }
         catch
         {
             await conn.DisposeAsync().ConfigureAwait(false);
+            slot.Dispose();
             throw;
         }
     }
 
-    private sealed class PgThreadAdvisoryLockHandle(NpgsqlConnection conn, string lockKey) : IAsyncDisposable
+    private sealed class PgThreadAdvisoryLockHandle(NpgsqlConnection conn, PostgresPoolBudget.LockSlot slot, string lockKey) : IAsyncDisposable
     {
         public async ValueTask DisposeAsync()
         {
@@ -1142,6 +1141,7 @@ public sealed class PostgresAgentThreadStore : IAgentThreadStore
             finally
             {
                 await conn.DisposeAsync().ConfigureAwait(false);
+                slot.Dispose();
             }
         }
     }
@@ -1635,8 +1635,7 @@ public sealed class PostgresReminderStore : IReminderStore, IDisposable
         }
         else
         {
-            await using var conn = _db.CreateConnection();
-            await conn.OpenAsync(ct).ConfigureAwait(false);
+            await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
             await using var del = PostgresLeaseStore.Cmd(
                 $"DELETE FROM autoorg_reminders {where}",
                 conn, null,

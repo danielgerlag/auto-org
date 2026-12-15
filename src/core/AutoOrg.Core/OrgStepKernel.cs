@@ -61,7 +61,7 @@ public sealed class ActorInstanceState
 
 // --- Phase 1 Pre-Commit Effects (Safe to discard draft on rollback) ---
 public abstract record PreCommitEffect;
-public sealed record EvalJudgeEffect(string JudgeName, IReadOnlyList<object?> Evidence) : PreCommitEffect;
+public sealed record EvalJudgeEffect(string JudgeName, IReadOnlyList<object?> Evidence, JudgeDecl? JudgeDecl = null) : PreCommitEffect;
 public sealed record InvokePreCommitToolEffect(string ToolName, string OpName, IReadOnlyDictionary<string, object?> NamedArgs) : PreCommitEffect;
 public sealed record InvokeExternFnEffect(ExternFnDecl ExternDecl, IReadOnlyDictionary<string, object?> NamedArgs) : PreCommitEffect;
 /// <summary>
@@ -142,6 +142,7 @@ public sealed class OrgStepKernel
     private readonly Dictionary<string, ToolDecl> _tools;
     private readonly Dictionary<string, ExternFnDecl> _externs;
     private readonly Dictionary<string, DecisionDecl> _decisions;
+    private readonly Dictionary<string, JudgeDecl> _judges;
     private readonly Dictionary<string, MsgDecl> _messages;
     private readonly IReadOnlyDictionary<string, double>? _tunableOverrides;
     private readonly bool _decisionsAsEffects;
@@ -163,6 +164,7 @@ public sealed class OrgStepKernel
         _tools = spec.Tools.ToDictionary(t => t.Name, StringComparer.Ordinal);
         _externs = spec.ExternFunctions.ToDictionary(f => f.Name, StringComparer.Ordinal);
         _decisions = spec.Decisions.ToDictionary(d => d.Name, StringComparer.Ordinal);
+        _judges = spec.Judges.ToDictionary(j => j.Name, StringComparer.Ordinal);
         _messages = spec.Messages.ToDictionary(m => m.Name, StringComparer.Ordinal);
         _tunableOverrides = tunableOverrides;
         _decisionsAsEffects = decisionsAsEffects;
@@ -470,7 +472,8 @@ public sealed class OrgStepKernel
                         var cidJ = ++_continuationSeq;
                         _pendingContinuationId = cidJ;
                         _pendingTargetVar = lj.VarName;
-                        return new NeedPreCommitEffect(cidJ, new EvalJudgeEffect(lj.JudgeName, evidence));
+                        _kernel._judges.TryGetValue(lj.JudgeName, out var jdecl);
+                        return new NeedPreCommitEffect(cidJ, new EvalJudgeEffect(lj.JudgeName, evidence, jdecl));
 
                     case LetDecideStmt ld:
                         var dec = _kernel._decisions[ld.DecisionName];
