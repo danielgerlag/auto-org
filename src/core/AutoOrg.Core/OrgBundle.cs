@@ -362,7 +362,10 @@ public sealed record OrgBundle(
                     p.Scope is not (null or ProofScopes.Bounded) ||
                     p.Result is not (ProofPropertyResults.Proved or ProofPropertyResults.Vacuous))))
                 throw new OrgBundleIntegrityException("Bounded property results do not match the verify claims in the IR.");
-            if (!MatchesRankedClaims(evidence))
+            if (!MatchesRankedClaims(evidence) || evidence.Properties.Any(p => p.Kind == "ranked_response" &&
+                (!p.IsUnbounded || p.Engine != "induction" || p.TriggerCount is not null || p.HoldsInitially is not null ||
+                 p is not ({ Result: ProofPropertyResults.Proved, InductionStatus: "Proved", FuzzValidated: false } or
+                     { Result: ProofPropertyResults.Skipped, InductionStatus: "Unknown" or "Unsupported" or "NotInductive", FuzzValidated: null }))))
                 throw new OrgBundleIntegrityException("Ranked response results do not match the verify claims in the IR.");
             var outstanding = Spec.Verifications.SelectMany(v => v.ConservationClaims.Select(c => (v.Name, c.Name))).ToHashSet();
             foreach (var proof in evidence.Properties.Where(p => p.Kind == "conservation"))

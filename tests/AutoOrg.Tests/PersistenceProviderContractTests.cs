@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Net.Http.Json;
+using System.Text.Json;
 using System.Text;
 using System.Text.RegularExpressions;
 using AutoOrg.Core;
@@ -106,6 +107,10 @@ public sealed class PersistenceProviderContractTests
             Assert.NotEqual(original, beforeCreation);
             _ = new PostgresActorStateStore(settings.ConnectionString);
             Assert.Equal(beforeCreation, Identity());
+            // Replace the physical schema without changing any connection labels.
+            using var replace = new NpgsqlCommand($"DROP SCHEMA {tenant} CASCADE; CREATE SCHEMA {tenant}", connection);
+            replace.ExecuteNonQuery();
+            Assert.NotEqual(beforeCreation, Identity());
         }
         finally
         {
@@ -121,20 +126,35 @@ public sealed class PersistenceProviderContractTests
             "..", "..", "..", "..", "..", "examples", "Conservation", "transfer.aorg"));
         var bundleJson = OrgBundle.Build(AorgParser.Parse(source), source).ToManifestJson();
         var orgId = "scope-" + Guid.NewGuid().ToString("N");
-        var bindingsToml = $"[actors]\nbackend = \"postgres\"\nconnection_string = \"{Required("AUTOORG_PERSISTENCE_POSTGRES")}\"";
-        using var registry = new InMemoryOrgRegistryStore();
-        await using var server = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
+        var db = Required("AUTOORG_PERSISTENCE_POSTGRES");
+        var bindingsToml = $"[actors]\nbackend = \"postgres\"\nconnection_string = \"{db}\"";
+        using var registry = new PostgresOrgRegistryStore(db);
+        using var peerRegistry = new PostgresOrgRegistryStore(db);
+        var ring = new List<ClusterPeer>();
+        AutoOrgServerOptions Options(string peer, IOrgRegistryStore store) => new()
         {
-            Mode = "api", ClusterMode = "rendezvous", BindHost = "127.0.0.1", RegistryStoreOverride = registry,
-            ProofPolicyOverride = ProofPolicy.UnsafeUnverified, PodIp = "127.0.0.1",
-            StaticPeers = [new ClusterPeer("127.0.0.1", "http://127.0.0.1")]
-        });
+            Mode = "api", ClusterMode = "rendezvous", BindHost = "127.0.0.1", RegistryStoreOverride = store,
+            ProofPolicyOverride = ProofPolicy.UnsafeUnverified, PodIp = peer, StaticPeers = ring, IngressInboxOverride = "off"
+        };
+        await using var server = await ApplianceHostBuilder.BuildAsync(Options("first", registry));
+        await using var peer = await ApplianceHostBuilder.BuildAsync(Options("second", peerRegistry));
         server.App.Urls.Clear();
         server.App.Urls.Add("http://127.0.0.1:0");
+        peer.App.Urls.Clear();
+        peer.App.Urls.Add("http://127.0.0.1:0");
         await server.App.StartAsync();
+        await peer.App.StartAsync();
+        ring.Add(new ClusterPeer("first", server.App.Urls.Single()));
+        ring.Add(new ClusterPeer("second", peer.App.Urls.Single()));
         using var http = new HttpClient { BaseAddress = new Uri(server.App.Urls.Single()) };
+        using var remote = new HttpClient { BaseAddress = new Uri(peer.App.Urls.Single()) };
         (await http.PostAsJsonAsync($"/v1/orgs/{orgId}/deploy", new { bundleJson, bindingsToml })).EnsureSuccessStatusCode();
         var current = (await registry.GetAsync(orgId))!.InboxScope;
+        Assert.Equal(current, (await peerRegistry.GetAsync(orgId))!.InboxScope);
+        string KeyFor(string actor, string owner) => Enumerable.Range(0, 100).Select(n => $"key-{n}")
+            .First(key => OrgClusterRouter.PickOwner($"{orgId}::{actor}", key, ring).PeerId == owner);
+        var sender = KeyFor("Sender", "first");
+        var receiver = KeyFor("Receiver", "second");
         Task<HttpResponseMessage> Forward(string? scope) => http.PostAsJsonAsync(
             $"/internal/orgs/{orgId}/deliver" + (scope is null ? "" : $"?proofScope={Uri.EscapeDataString(scope)}"),
             new { sender = "Sender", target = "Receiver", msgType = "Credit", envelopeId = "late",
@@ -142,13 +162,26 @@ public sealed class PersistenceProviderContractTests
         Assert.Equal(System.Net.HttpStatusCode.Conflict, (await Forward(OrgDeploymentRecord.NewIncarnation(orgId))).StatusCode);
         Assert.Equal(System.Net.HttpStatusCode.Conflict, (await Forward(null)).StatusCode);
         Assert.Equal(System.Net.HttpStatusCode.NotFound, (await http.GetAsync($"/v1/orgs/{orgId}/state/Receiver/b")).StatusCode);
-        (await Forward(current)).EnsureSuccessStatusCode();
+        (await remote.GetAsync($"/v1/orgs/{orgId}/state")).EnsureSuccessStatusCode();
+        using var response = await http.PostAsJsonAsync($"/v1/orgs/{orgId}/ingress/Sender/Debit", new
+        {
+            sender = "Client", envelopeId = "debit", payload = new { id = sender, destination = receiver, amount = 7 }
+        });
+        response.EnsureSuccessStatusCode();
+        var first = await http.GetFromJsonAsync<JsonElement>($"/v1/orgs/{orgId}/state");
+        var second = await remote.GetFromJsonAsync<JsonElement>($"/v1/orgs/{orgId}/state");
+        Assert.Equal(7, first.GetProperty("Sender").GetProperty(sender).GetProperty("debited").GetInt32());
+        Assert.Equal(7, second.GetProperty("Receiver").GetProperty(receiver).GetProperty("credited").GetInt32());
+        Assert.False(first.GetProperty("Receiver").TryGetProperty(receiver, out _));
+        await peer.App.StopAsync();
         await server.App.StopAsync();
-        await using var cleanup = new NpgsqlConnection(Required("AUTOORG_PERSISTENCE_POSTGRES"));
+        await registry.DeleteAsync(orgId);
+        await using var cleanup = new NpgsqlConnection(db);
         await cleanup.OpenAsync();
-        await using var delete = new NpgsqlCommand("DELETE FROM autoorg_actors WHERE actor_name = @actor AND actor_key = 'b'", cleanup);
-        delete.Parameters.AddWithValue("actor", current + "::Receiver");
-        Assert.Equal(1, await delete.ExecuteNonQueryAsync());
+        await using var delete = new NpgsqlCommand("DELETE FROM autoorg_actors WHERE actor_name IN (@debit, @credit)", cleanup);
+        delete.Parameters.AddWithValue("debit", current + "::Sender");
+        delete.Parameters.AddWithValue("credit", current + "::Receiver");
+        Assert.Equal(2, await delete.ExecuteNonQueryAsync());
     }
 
     [PersistenceProviderFact]

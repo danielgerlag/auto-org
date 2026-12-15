@@ -450,10 +450,7 @@ public sealed class PostgresDeferredApprovalStore : IDeferredApprovalStore
     public PostgresDeferredApprovalStore(PostgresConnectionSource db)
     {
         _db = db;
-        using var conn = _db.CreateConnection();
-        conn.Open();
-        using var cmd = conn.CreateCommand();
-        cmd.CommandText = """
+        PostgresPersistence.ExecuteSchemaDdl(_db, """
             CREATE TABLE IF NOT EXISTS autoorg_pending_approvals (
                 scope TEXT NOT NULL,
                 request_id TEXT NOT NULL,
@@ -461,8 +458,7 @@ public sealed class PostgresDeferredApprovalStore : IDeferredApprovalStore
                 requested_at TIMESTAMPTZ NOT NULL,
                 PRIMARY KEY (scope, request_id)
             );
-            """;
-        cmd.ExecuteNonQuery();
+            """);
     }
 
     public async Task UpsertAsync(DeferredApprovalRecord record, CancellationToken ct)

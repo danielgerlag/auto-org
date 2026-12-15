@@ -250,6 +250,13 @@ public sealed class ConservationProofTests
             Assert.Contains("distributed turn locking", await rejected.Content.ReadAsStringAsync());
             Assert.Null(await registry.GetAsync("example"));
         }
+        using var localRegistry = await http.PostAsJsonAsync("/v1/orgs/example/deploy", new
+        {
+            bundleJson, bindingsToml = "[actors]\nbackend = \"postgres\""
+        });
+        Assert.Equal(System.Net.HttpStatusCode.UnprocessableEntity, localRegistry.StatusCode);
+        Assert.Contains("shared PostgreSQL registry", await localRegistry.Content.ReadAsStringAsync());
+        Assert.Null(await registry.GetAsync("example"));
         (await http.PostAsJsonAsync("/v1/orgs/example/deploy", new { aorgSource = "org Ordinary {}" })).EnsureSuccessStatusCode();
         await server.App.StopAsync();
     }
@@ -263,9 +270,12 @@ public sealed class ConservationProofTests
         try
         {
             await File.WriteAllTextAsync(path, ProofCertifier.Seal(spec, Source, cert).ToManifestJson());
-            var refused = await Assert.ThrowsAsync<InvalidOperationException>(() => ApplianceHostBuilder.BuildAsync(
-                new AutoOrgServerOptions { BundlePath = path, ProofPolicyOverride = ProofPolicy.DevBfs, ClusterMode = "rendezvous" }));
-            Assert.Contains("distributed turn locking", refused.Message);
+            foreach (var mode in new[] { "rendezvous", "orleans" })
+            {
+                var refused = await Assert.ThrowsAsync<NotSupportedException>(() => ApplianceHostBuilder.BuildAsync(
+                    new AutoOrgServerOptions { BundlePath = path, ProofPolicyOverride = ProofPolicy.DevBfs, ClusterMode = mode }));
+                Assert.Contains("Standalone clusters", refused.Message);
+            }
             await using var server = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
             {
                 BundlePath = path, ProofPolicyOverride = ProofPolicy.DevBfs, EnableUi = true,
@@ -389,6 +399,13 @@ public sealed class ConservationProofTests
         ProofCertifier.Seal(spec, source, cert).VerifyIntegrity(ProofPolicy.DevBfs);
         var altered = cert with { Properties = cert.Properties.Where(p => p != rank).ToArray() };
         Assert.Throws<OrgBundleIntegrityException>(() => ProofCertifier.Seal(spec, source, altered).VerifyIntegrity(ProofPolicy.DevBfs));
+        foreach (var bad in new[] { rank with { Engine = "bfs" }, rank with { Scope = ProofScopes.Bounded },
+            rank with { Result = ProofPropertyResults.Violated }, rank with { InductionStatus = "Unknown" },
+            rank with { Result = ProofPropertyResults.Skipped, FuzzValidated = null }, rank with { FuzzValidated = true } })
+        {
+            var invalid = cert with { Properties = cert.Properties.Select(p => p == rank ? bad : p).ToArray() };
+            Assert.Throws<OrgBundleIntegrityException>(() => ProofCertifier.Seal(spec, source, invalid).VerifyIntegrity(ProofPolicy.DevBfs));
+        }
 
         var temp = Directory.CreateTempSubdirectory("aorg-mixed-");
         try
@@ -408,11 +425,15 @@ public sealed class ConservationProofTests
             Assert.Equal(2, queries.Count(q => q.GetProperty("kind").GetString() == "ranked_response"));
             Assert.Equal(4, queries.Count(q => q.GetProperty("kind").GetString() == "conservation"));
 
-            var guarded = AorgParser.Parse(source.Replace("remaining = 3", "require true remaining = 3"));
+            var guardedSource = source.Replace("remaining = 3", "require true remaining = 3");
+            var guarded = AorgParser.Parse(guardedSource);
             var report = InductiveInvariantProver.Prove(guarded);
             Assert.False(report.Passed);
             Assert.Contains(report.Obligations, o => o.Kind == "ranked_response" && o.Status == InductionStatus.Unsupported);
             Assert.Contains(report.Obligations, o => o.Kind == "conservation" && o.Holds);
+            var skipped = Assert.IsType<ProofCertificate>(ProofCertifier.Certify(guarded, "induction").Certificate);
+            Assert.Contains(skipped.Properties, p => p is { Kind: "ranked_response", Result: "skipped", InductionStatus: "Unsupported" });
+            ProofCertifier.Seal(guarded, guardedSource, skipped).VerifyIntegrity(ProofPolicy.DevBfs);
             var rejected = Path.Combine(temp.FullName, "rejected");
             Assert.False(SmtProofArtifacts.Export(guarded, rejected, 30_000).Passed);
             Assert.False(Directory.Exists(rejected));

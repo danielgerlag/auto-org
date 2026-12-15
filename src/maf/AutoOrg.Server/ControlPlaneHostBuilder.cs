@@ -30,15 +30,24 @@ public static class ControlPlaneHostBuilder
 {
     internal static string PostgresActorStoreId(PostgresConnectionSource source)
     {
+        // Replicas can use identical connection labels for different stores (e.g. localhost).
+        // The provider serializes schema initialization under its transaction-scoped DDL lock.
+        PostgresPersistence.ExecuteSchemaDdl(source, """
+            CREATE TABLE IF NOT EXISTS autoorg_conservation_store (
+                singleton BOOLEAN PRIMARY KEY CHECK (singleton),
+                store_id UUID NOT NULL
+            );
+            INSERT INTO autoorg_conservation_store (singleton, store_id)
+            VALUES (TRUE, gen_random_uuid()) ON CONFLICT (singleton) DO NOTHING;
+            """);
         using var connection = source.OpenConnection();
         using var command = connection.CreateCommand();
-        // The provider creates its unqualified tables in the first schema, even if a later one has them.
-        command.CommandText = "SELECT current_database(), current_schema()";
+        command.CommandText = "SELECT current_database(), current_schema(), store_id FROM autoorg_conservation_store WHERE singleton";
         using var row = command.ExecuteReader();
         if (!row.Read() || row.IsDBNull(1))
             throw new InvalidOperationException("Cannot resolve the PostgreSQL actor store schema.");
         return ActorStateCodec.Digest("postgres", connection.Host!, connection.Port.ToString(System.Globalization.CultureInfo.InvariantCulture),
-            row.GetString(0), row.GetString(1));
+            row.GetString(0), row.GetString(1), row.GetGuid(2).ToString("N"));
     }
 
     internal static string ConservationStoreId(ActorStoreBindingEntry? binding, string? bindingsToml, string? baseDirectory)
@@ -198,7 +207,13 @@ public static class ControlPlaneHostBuilder
         string? DeploymentStoreId(OrgBundle bundle, ActorStoreBindingEntry? binding, string? bindingsToml)
         {
             if (!bundle.Spec.Verifications.Any(v => v.ConservationClaims.Count > 0)) return null;
-            if (router is not null) ApplianceHostBuilder.RequireSharedConservationStore(binding);
+            if (router is not null)
+            {
+                if (!string.Equals(binding?.Backend, "postgres", StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException("Rendezvous conservation requires a shared PostgreSQL actor store with distributed turn locking.");
+                if (registry is not PostgresOrgRegistryStore)
+                    throw new InvalidOperationException("Rendezvous conservation requires a shared PostgreSQL registry configured on every host.");
+            }
             return ConservationStoreId(binding, bindingsToml, baseBindingsDir);
         }
 
