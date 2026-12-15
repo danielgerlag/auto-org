@@ -138,6 +138,40 @@ def test_shared_actor_codec_fixture_and_strict_unknown_work():
     with pytest.raises(ValueError, match="schema_version"):
         _deserialize_entry(invalid)
 
+    dead_fixture = Path(__file__).resolve().parents[4] / "tests/fixtures/persistence/actor-v1-dead-batch.json"
+    dead_raw = json.loads(dead_fixture.read_text())
+    dead_entry = _deserialize_entry(dead_raw)
+    assert dead_entry.pending_batches[0]["attempts"] == 5
+    assert "RemovedReceiver" in dead_entry.pending_batches[0]["last_error"]
+    assert dead_entry.pending_batches[0]["dead"] is True
+    assert serialize_actor_entry(dead_entry) == dead_raw
+    bad_attempts = deepcopy(dead_raw)
+    bad_attempts["pending_batches"][0]["attempts"] = -1
+    with pytest.raises(ValueError, match="attempts"):
+        _deserialize_entry(bad_attempts)
+
+
+def test_actor_dead_batch_lifecycle_and_stale_skip(actor_store):
+    batch = batch_for(input_id="poison-1")
+    batch["created_at_utc"] = (datetime.now(timezone.utc) - timedelta(minutes=2)).isoformat().replace("+00:00", "Z")
+    actor_store.commit("Worker", "k1", ActorInstanceState({"count": 1}), batch)
+
+    u1 = actor_store.record_batch_failure("Worker", "k1", batch["batch_id"], "boom-1", max_attempts=2)
+    assert u1 is not None and u1["attempts"] == 1 and not u1.get("dead")
+    assert len(actor_store.load_stale_pending_outboxes(30)) == 1
+
+    u2 = actor_store.record_batch_failure("Worker", "k1", batch["batch_id"], "boom-2", max_attempts=2)
+    assert u2 is not None and u2["attempts"] == 2 and u2.get("dead") is True
+    assert actor_store.load_stale_pending_outboxes(30) == []
+
+    assert actor_store.requeue_dead_batch("Worker", "k1", batch["batch_id"]) is True
+    assert len(actor_store.load_stale_pending_outboxes(30)) == 1
+    assert actor_store.requeue_dead_batch("Worker", "k1", batch["batch_id"]) is False
+
+    actor_store.record_batch_failure("Worker", "k1", batch["batch_id"], "perm", max_attempts=5, permanent=True)
+    assert actor_store.discard_dead_batch("Worker", "k1", batch["batch_id"]) is True
+    assert actor_store.load_one("Worker", "k1").pending_batches == []
+
 
 def test_materialized_identity_ordinals_and_replay_context():
     env = OrgEnvelope("in:東京", "original", "Caller", "Worker", "Start", {})

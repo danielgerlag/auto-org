@@ -637,8 +637,11 @@ public sealed partial class IngressInboxTests
             "lease_sec = 0", "retry_backoff_sec = [5, 1]", "retry_backoff_sec = 3", "require_idempotency_key = yes", "sync_wait_sec = -1", "bogus = 1"
         })
             Assert.Throws<OrgBindingsValidationException>(() => OrgBindingsLoader.Parse($"[ingress]\n{bad}"));
-        Assert.Throws<OrgBindingsValidationException>(() => OrgBindingsLoader.Parse("[ingress.targets.X]\nlane_concurrency = 2"));
+        Assert.Throws<OrgBindingsValidationException>(() => OrgBindingsLoader.Parse("[ingress.targets.X]\nlane_concurrency = 0"));
         Assert.Throws<OrgBindingsValidationException>(() => OrgBindingsLoader.Parse("[ingress.targets.X]\nweight = 2"));
+        var parsedLc = OrgBindingsLoader.Parse("[ingress.targets.Keyed]\nlane_concurrency = 2");
+        Assert.Equal(2, parsedLc.Ingress!.Targets!["Keyed"].LaneConcurrency);
+        Assert.Throws<OrgBindingsValidationException>(() => OrgBindingsLoader.ValidateAgainstSpec(parsedLc, Bundle(LaneSource).Spec));
     }
 
     [Fact]
@@ -2131,5 +2134,96 @@ public sealed partial class IngressInboxTests
         Assert.Equal(HttpStatusCode.NotFound, (await http.GetAsync($"{host.BaseUrl}/inbox/rcpt_nope")).StatusCode);
         await Eventually(() => engine.GetActorState("Slow", "K")?["done"] is 2, "both K entries to run");
         await Eventually(() => engine.GetActorState("Slow", "K3") is not null && engine.GetActorState("Slow", "K4") is not null, "K3 and K4 to run");
+    }
+
+    [Fact]
+    public async Task Issue58_RootEnvelopeId_SurvivesActorMaterializationAndReaperRecovery()
+    {
+        const string src = """
+            org LineageOrg version "1.0.0" {
+                msg Start(id: Id)
+                msg Done(id: Id)
+                actor Worker keyed_by(id: Id) {
+                    state { count: Int = 0 }
+                    on s: Start from Client {
+                        count = count + 1
+                        emit Done(s.id) -> External
+                    }
+                }
+            }
+            """;
+        var bundle = Bundle(src);
+        var store = new InMemoryActorStateStore();
+        await using var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs,
+            new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>()),
+            [], new AutoApproveHumanHandler(), actorStateStore: store);
+
+        // Commit only (simulate crash before outbox delivery)
+        var handoff = await engine.SubmitExternalWithHandoffAsync(
+            new OrgEnvelope("root-1", "C-1", "Client", "Worker", "Start", new Dictionary<string, object?> { ["id"] = "K1" }));
+        Assert.Single(handoff.Pending);
+        Assert.Equal("root-1", handoff.Pending[0].Batch.Effects[0].Envelope!.RootEnvelopeId);
+
+        // Fresh engine recovers the persisted batch (reaper path, no AsyncLocal _inboxRoot)
+        await using var reaper = new OrgFabricEngine(bundle, ProofPolicy.DevBfs,
+            new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>()),
+            [], new AutoApproveHumanHandler(), actorStateStore: store);
+        var recovered = await reaper.RecoverPendingOutboxesAsync();
+        Assert.True(recovered >= 1);
+        var ext = Assert.Single(reaper.GetExternalOutputs("C-1"));
+        Assert.Equal("root-1", ext.RootEnvelopeId);
+    }
+
+    [Fact]
+    public void Issue58_LaneConcurrency_AllowedForReentrantActorAndStripesDeterministically()
+    {
+        const string src = """
+            org ReentrantOrg version "1.0.0" {
+                msg Work(id: Id)
+                reentrant actor Fast keyed_by(id: Id) {
+                    state { n: Int = 0 }
+                    on w: Work from Client { n = n + 1 }
+                }
+                actor Serial keyed_by(id: Id) {
+                    state { n: Int = 0 }
+                    on w: Work from Client { n = n + 1 }
+                }
+            }
+            """;
+        var spec = Bundle(src).Spec;
+        var okCfg = OrgBindingsLoader.Parse("[ingress.targets.Fast]\nlane_concurrency = 4");
+        OrgBindingsLoader.ValidateAgainstSpec(okCfg, spec);
+        var badCfg = OrgBindingsLoader.Parse("[ingress.targets.Serial]\nlane_concurrency = 2");
+        Assert.Throws<OrgBindingsValidationException>(() => OrgBindingsLoader.ValidateAgainstSpec(badCfg, spec));
+
+        var payload = new Dictionary<string, object?> { ["id"] = "K1" };
+        var lanes = Enumerable.Range(0, 20)
+            .Select(i => IngressLane.For(spec, "Fast", payload, $"env-{i}", "C1", laneConcurrency: 4))
+            .Distinct(StringComparer.Ordinal).ToList();
+        Assert.True(lanes.Count > 1 && lanes.Count <= 4);
+        Assert.Equal(lanes[0], IngressLane.For(spec, "Fast", payload, "env-0", "C1", laneConcurrency: 4));
+        Assert.All(lanes, l => Assert.Equal("Fast", IngressLane.TargetOf(l)));
+    }
+
+    [Fact]
+    public void Issue58_ServerOptions_CliIngressOverrides_ApplyAndValidate()
+    {
+        var opts = AutoOrgServerOptions.ParseArgs(["--ingress-inbox", "off", "--ingress-mode", "async"]);
+        Assert.Equal(("off", "async"), (opts.IngressInboxOverride, opts.IngressModeOverride));
+        var applied = opts.ApplyIngressOverrides(new IngressBindingEntry(Inbox: "on", Mode: "sync"));
+        Assert.Equal(("off", "async"), (applied.Inbox, applied.Mode));
+
+        Assert.Throws<ArgumentException>(() => AutoOrgServerOptions.ParseArgs(["--ingress-inbox", "bogus"]));
+        Assert.Throws<ArgumentException>(() => AutoOrgServerOptions.ParseArgs(["--ingress-mode", "turbo"]));
+    }
+
+    [Fact]
+    public async Task Issue58_ExactDepth_RejectedOnPartitionedDocumentStore()
+    {
+        var docs = new InMemoryInboxDocumentStore();
+        var store = new DocumentInboxStore(docs);
+        var limits = new InboxLimits(MaxLaneDepth: 10, MaxDepth: 1, ExactDepth: true);
+        await Assert.ThrowsAsync<NotSupportedException>(() =>
+            store.TryAdmitAsync(InboxStoreContract.Entry("ExactOrg", "e-1", "K1", "b1"), limits));
     }
 }

@@ -48,7 +48,8 @@ public sealed record ProofBoundsRecord(
     bool AutoDomains = true,
     IReadOnlyDictionary<string, string>? DerivedDomains = null,
     IReadOnlyList<string>? Reductions = null,
-    IReadOnlyList<string>? LimitsHit = null);
+    IReadOnlyList<string>? LimitsHit = null,
+    IReadOnlyDictionary<string, int>? ActorKeyCounts = null);
 
 /// <summary>
 /// One verification engine run that contributed to a certificate. <c>FuzzValidatedFragment</c> applies to unbounded

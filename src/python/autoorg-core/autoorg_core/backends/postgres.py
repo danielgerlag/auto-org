@@ -120,10 +120,12 @@ class PostgresActorStateStore(ActorStateStore):
                 """
                 SELECT jsonb_set(payload_json, '{pending_batches}',
                     (SELECT jsonb_agg(b) FROM jsonb_array_elements(payload_json->'pending_batches') b
-                     WHERE (b->>'created_at_utc')::timestamptz <= NOW() - (%s * INTERVAL '1 second')))::text
+                     WHERE COALESCE((b->>'dead')::boolean, false) = false
+                       AND (b->>'created_at_utc')::timestamptz <= NOW() - (%s * INTERVAL '1 second')))::text
                 FROM autoorg_actors
                 WHERE EXISTS (SELECT 1 FROM jsonb_array_elements(payload_json->'pending_batches') b
-                     WHERE (b->>'created_at_utc')::timestamptz <= NOW() - (%s * INTERVAL '1 second')
+                     WHERE COALESCE((b->>'dead')::boolean, false) = false
+                       AND (b->>'created_at_utc')::timestamptz <= NOW() - (%s * INTERVAL '1 second')
                        AND NOT EXISTS (
                            SELECT 1 FROM autoorg_outbox_claims c
                            WHERE c.actor_name = autoorg_actors.actor_name AND c.actor_key = autoorg_actors.actor_key
@@ -166,6 +168,28 @@ class PostgresActorStateStore(ActorStateStore):
             # With an owner, a deliverer whose lease was taken over leaves the new holder's claim alone.
             conn.execute("""DELETE FROM autoorg_outbox_claims WHERE actor_name=%s AND actor_key=%s AND batch_id=%s
                 AND (%s::text IS NULL OR claimed_by = %s)""", (actor_name, key, batch_id, owner, owner))
+
+    def _mutate(self, actor_name: str, key: str, mutation: Any) -> None:
+        with self._psycopg.connect(self._conn_str) as conn:
+            row = conn.execute(
+                "SELECT payload_json::text FROM autoorg_actors WHERE actor_name=%s AND actor_key=%s FOR UPDATE",
+                (actor_name, key),
+            ).fetchone()
+            entry = mutation(_deserialize_entry(json.loads(row[0])) if row is not None else None)
+            if entry is not None and row is not None:
+                payload = json.dumps(serialize_actor_entry(entry), allow_nan=False)
+                conn.execute(
+                    "UPDATE autoorg_actors SET payload_json=%s::jsonb, updated_at=NOW() WHERE actor_name=%s AND actor_key=%s",
+                    (payload, actor_name, key),
+                )
+
+    def _drop_batch_claim(self, actor_name: str, key: str, batch_id: str, owner: str | None) -> None:
+        with self._psycopg.connect(self._conn_str, autocommit=True) as conn:
+            conn.execute(
+                """DELETE FROM autoorg_outbox_claims WHERE actor_name=%s AND actor_key=%s AND batch_id=%s
+                   AND (%s::text IS NULL OR claimed_by = %s)""",
+                (actor_name, key, batch_id, owner, owner),
+            )
 
     def try_claim_batch(self, actor_name: str, key: str, batch_id: str, owner: str, lease_sec: float) -> bool:
         with self._psycopg.connect(self._conn_str, autocommit=True) as conn:
@@ -1035,12 +1059,15 @@ class PostgresInboxStore:
     def _notify(self, conn: Any, scope: str) -> None:
         conn.execute("SELECT pg_notify(%s, %s)", (self.NOTIFY_CHANNEL, scope))
 
-    def _scope_depth_of(self, conn: Any, scope: str) -> int:
-        """Open entries in the scope, cached for one second plus local admits (soft, like .NET)."""
-        with self._depth_lock:
-            cached = self._scope_depth.get(scope)
-            if cached is not None and time.monotonic() - cached[1] < 1.0:
-                return cached[0]
+    def _scope_depth_of(self, conn: Any, scope: str, exact: bool = False) -> int:
+        """Open entries in the scope: cached for 1s (soft) unless `exact=True`, which takes a per-scope advisory lock."""
+        if exact:
+            conn.execute("SELECT pg_advisory_xact_lock(hashtext('autoorg:inbox_quota:' || %s))", (scope,))
+        else:
+            with self._depth_lock:
+                cached = self._scope_depth.get(scope)
+                if cached is not None and time.monotonic() - cached[1] < 1.0:
+                    return cached[0]
         count = int(conn.execute("SELECT COUNT(*) FROM autoorg_inbox_entries WHERE scope=%s AND status = ANY(%s)",
                                  (scope, self._OPEN)).fetchone()[0])
         with self._depth_lock:
@@ -1052,7 +1079,7 @@ class PostgresInboxStore:
             with self._connect() as conn:
                 head, tail, _, _, _, _ = self._ensure_lane(conn, entry.scope, entry.lane_key)
                 lane_depth = tail - head + 1 if tail >= head else 0
-                scope_depth = self._scope_depth_of(conn, entry.scope)
+                scope_depth = self._scope_depth_of(conn, entry.scope, exact=limits.exact_depth)
                 existing = self._load(conn, entry.scope, entry.envelope_id)
                 if existing is not None:
                     conn.rollback()

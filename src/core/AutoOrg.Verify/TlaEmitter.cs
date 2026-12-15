@@ -179,7 +179,7 @@ public static class TlaEmitter
         // Top-level emitter variables & constants
         "Init", "Next", "Spec", "vars", "Ids", "Hashes", "MaxAgentSteps", "MaxMailboxes", "MaxRepeatTicks",
         "mailboxes", "approvals", "escalated", "worldFired", "agentSteps",
-        "correlationCostCents", "correlationTokens", "stepParity", "suspended",
+        "correlationCostCents", "correlationTokens", "stepParity", "suspended", "tunables", "TunableSpace",
         "Fairness", "PendingMessages", "PendingCount", "DropTicks", "DropTickSet", "MailboxLimitExceeded", "ApplyOutbox",
         "EmptyMailboxes", "EmptyOutbox", "AddMailboxes", "SuspendedCount", "pendingCount",
         "contractViolation", "ContractViolation",
@@ -436,8 +436,6 @@ public static class TlaEmitter
         ImmutableDictionary<string, FieldWrite> Writes,
         ImmutableHashSet<string> DirtyLocals);
 
-    private sealed record DecisionTunableInfo(IReadOnlyList<TunableExpr> Tunables);
-
     /// <summary>Spec-wide lookups shared by every handler translation.</summary>
     private sealed class EmitEnv
     {
@@ -451,7 +449,6 @@ public static class TlaEmitter
         public required Dictionary<string, ToolDecl> ToolByName { get; init; }
         public required Dictionary<string, ExternFnDecl> ExternByName { get; init; }
         public required Dictionary<string, DecisionDecl> DecisionByName { get; init; }
-        public required Dictionary<string, DecisionTunableInfo> DecisionTunables { get; init; }
         public required List<string> AllVars { get; init; }
         public required ISet<double> SpecConstants { get; init; }
         public required ITlaValueDomains Domains { get; init; }
@@ -466,11 +463,13 @@ public static class TlaEmitter
     /// <summary>The derived domains the BFS checker explores (<see cref="ValueDomains"/>).</summary>
     private sealed class DerivedDomains(ValueDomains d) : ITlaValueDomains
     {
-        public IReadOnlyList<object> MessageFieldDomain(MsgDecl msg, FieldDecl f) => d.MessageFieldDomain(msg, f);
+        public IReadOnlyList<object> MessageFieldDomain(MsgDecl msg, FieldDecl f, string? targetActor = null) => d.MessageFieldDomain(msg, f, targetActor);
         public IReadOnlyList<object> ExternReturnDomain(ExternFnDecl? ext, string fnName) => d.ExternReturnDomain(ext, fnName);
         public IReadOnlyList<object> ToolReturnDomain(string toolName, string opName, string returnType) => d.ToolReturnDomain(toolName, opName, returnType);
         public IReadOnlyList<double> JudgeProbabilitySamples(string judgeName, string path, string legacyMemberName) =>
             d.JudgeProbabilitySamples(judgeName, path, legacyMemberName);
+        public IReadOnlyList<double> TunableDomain(string decisionName, int index, TunableExpr tunable) =>
+            d.TunableDomain(decisionName, index, tunable);
     }
 
     /// <param name="domains">
@@ -496,7 +495,11 @@ public static class TlaEmitter
         var toolByName = spec.Tools.ToDictionary(t => t.Name, StringComparer.Ordinal);
         var externByName = spec.ExternFunctions.ToDictionary(e => e.Name, StringComparer.Ordinal);
         var decisionByName = spec.Decisions.ToDictionary(d => d.Name, StringComparer.Ordinal);
-        var decisionTunables = spec.Decisions.ToDictionary(d => d.Name, d => new DecisionTunableInfo(CollectDecisionTunables(d)), StringComparer.Ordinal);
+        var activeTunables = OrgModelChecker.CollectActiveDecisionTunables(spec);
+        var tunableFieldByKey = new Dictionary<string, string>(StringComparer.Ordinal);
+        for (int ti = 0; ti < activeTunables.Count; ti++)
+            tunableFieldByKey[activeTunables[ti].Key] = $"_t_{ti}";
+        bool hasTunables = activeTunables.Count > 0;
         var floatEnc = ChooseFloatEncoding(spec, verify, domains);
         var dirtyFloatFields = CollectDirtyFloatFields(spec);
 
@@ -601,34 +604,51 @@ public static class TlaEmitter
 
         var vars = new List<string> { "mailboxes", "approvals", "escalated", "worldFired", "agentSteps", "correlationCostCents", "correlationTokens" };
         if (snowcatTyped) vars.Add("pendingCount");
+        if (hasTunables) vars.Add("tunables");
         if (hasReentrant) vars.Add("suspended");
         if (useStepParity) vars.Add("stepParity");
         if (TracksContractViolations(spec)) vars.Add(ContractViolationVar);
         foreach (var a in spec.Actors)
             vars.Add($"actor_{a.Name}");
 
+        if (hasTunables)
+        {
+            var tFields = activeTunables.Select((at, idx) =>
+            {
+                var vals = ScaleDomain(domains.TunableDomain(at.DecisionName, at.Index, at.Expr), floatEnc, $"tunable {at.Key}", spec, verify).Distinct();
+                return $"_t_{idx}: {{{string.Join(", ", vals)}}}";
+            });
+            sb.AppendLine($"TunableSpace == [{string.Join(", ", tFields)}]");
+            sb.AppendLine();
+        }
         string FormatUnchanged(params string[] omitted) => UnchangedClause(vars, omitted);
 
         sb.AppendLine($@"\* --- Pure Deterministic Decision Operators (floats/probabilities scaled *{floatEnc.Scale}{(floatEnc.UsePairs ? ", pair-encoded" : "")}) ---");
         // `protocol` decisions call their approver decision, which TLA+ requires to be defined first.
         foreach (var d in spec.Decisions.OrderBy(x => x.HitPolicy == "protocol" ? 1 : 0))
         {
-            var tunInfo = decisionTunables[d.Name];
+            var decTunables = CollectDecisionTunables(d);
             var paramAliases = d.Params.ToDictionary(p => p.Name, p => SafeId(p.Name), StringComparer.Ordinal);
             var paramTypes = d.Params.ToDictionary(p => p.Name, p => TypeOfDecl(p.TypeName), StringComparer.Ordinal);
-            var psList = d.Params.Select(p => SafeId(p.Name)).ToList();
-            for (int ti = 0; ti < tunInfo.Tunables.Count; ti++)
-                psList.Add($"_ao_t{ti}");
-            var ps = string.Join(", ", psList);
-            int tunIdx = 0;
-            var ctx = new ExprRenderContext(roleNames, enumValues, LocalAliases: paramAliases, NextTunableParam: () => $"_ao_t{tunIdx++}", Types: paramTypes, FloatEnc: floatEnc);
+            var ps = string.Join(", ", d.Params.Select(p => SafeId(p.Name)));
+            Func<string> MakeTunableResolver()
+            {
+                int tunIdx = 0;
+                return () =>
+                {
+                    int cur = tunIdx++;
+                    if (tunableFieldByKey.TryGetValue($"{d.Name}#{cur}", out var tf))
+                        return $"tunables.{tf}";
+                    return floatEnc.FormatExact(decTunables[cur].DefaultVal, "tunable default");
+                };
+            }
+            var ctx = new ExprRenderContext(roleNames, enumValues, LocalAliases: paramAliases, NextTunableParam: MakeTunableResolver(), Types: paramTypes, FloatEnc: floatEnc);
             sb.AppendLine($"Decision_{d.Name}({ps}) ==");
-            sb.AppendLine("  " + RenderDecisionBody(d, ctx, decisionByName, decisionTunables));
+            sb.AppendLine("  " + RenderDecisionBody(d, ctx, decisionByName));
             sb.AppendLine();
             if (d.HitPolicy == "unique")
             {
-                int matchTunIdx = 0;
-                var matchCtx = new ExprRenderContext(roleNames, enumValues, LocalAliases: paramAliases, NextTunableParam: () => $"_ao_t{matchTunIdx++}", Types: paramTypes, FloatEnc: floatEnc);
+                var matchCtx = new ExprRenderContext(roleNames, enumValues, LocalAliases: paramAliases, NextTunableParam: MakeTunableResolver(), Types: paramTypes, FloatEnc: floatEnc);
                 sb.AppendLine($"DecisionMatches_{d.Name}({ps}) ==");
                 sb.AppendLine("  " + RenderDecisionMatchCount(d, matchCtx));
                 sb.AppendLine();
@@ -698,7 +718,7 @@ public static class TlaEmitter
             var mdecl = msgByName[we.MsgType];
             var targetActor = actorByName.GetValueOrDefault(we.TargetActor);
 
-            var payloads = EnumerateTlaPayloads(mdecl, verify, spec, domains, floatEnc);
+            var payloads = EnumerateTlaPayloads(mdecl, verify, spec, domains, floatEnc, we.TargetActor);
             var steps = new List<(int Wid, string KeyExpr, string Group, Dictionary<string, string> Payload)>();
             // Fairness class world(i): every input step generated for this `world_emit` declaration.
             var worldClass = new List<string>();
@@ -757,7 +777,6 @@ public static class TlaEmitter
             ToolByName = toolByName,
             ExternByName = externByName,
             DecisionByName = decisionByName,
-            DecisionTunables = decisionTunables,
             AllVars = vars,
             SpecConstants = SpecNumericConstants(spec, verify),
             Domains = domains,
@@ -1140,7 +1159,7 @@ public static class TlaEmitter
                             var fieldExprs = new List<(string Name, string Expr)>();
                             foreach (var f in mdecl.Fields)
                             {
-                                var dom = DomainForField(mdecl, f, verify, spec, domains, floatEnc);
+                                var dom = DomainForField(mdecl, f, verify, spec, domains, floatEnc, tgt);
                                 var sid = SafeId(f.Name);
                                 var qv = $"_ao_v_{sid}";
                                 if (f.TypeName == "Id" && pinKeys)
@@ -1329,6 +1348,7 @@ public static class TlaEmitter
         sb.AppendLine("  /\\ correlationCostCents = 0");
         sb.AppendLine("  /\\ correlationTokens = 0");
         if (snowcatTyped) sb.AppendLine("  /\\ pendingCount = 0");
+        if (hasTunables) sb.AppendLine("  /\\ tunables \\in TunableSpace");
         if (hasReentrant)
         {
             sb.AppendLine(snowcatTyped && env.ResumeSpecs.Count > 0
@@ -1425,6 +1445,11 @@ public static class TlaEmitter
                 if (v == "worldFired") return "Set(Int)";
                 if (v == "escalated") return "Set(Str)";
                 if (v == "approvals") return "Set([actor: Str, key: Str, role: Str, hash: Str])";
+                if (v == "tunables")
+                {
+                    var tType = floatEnc.UsePairs ? "<<Int, Int>>" : "Int";
+                    return "[" + string.Join(", ", activeTunables.Select((_, idx) => $"_t_{idx}: {tType}")) + "]";
+                }
                 if (v == "suspended")
                 {
                     if (env.ResumeSpecs.Count == 0) return "Set(Int)";
@@ -1789,7 +1814,6 @@ public static class TlaEmitter
                 var argsList = ld.Args.Select((arg, i) => dec is not null && i < dec.Params.Count
                     ? RenderAs(arg, TypeOfDecl(dec.Params[i].TypeName), ctx, $"argument {dec.Params[i].Name} of decision {dec.Name}")
                     : RenderExpr(arg, ctx)).ToList();
-                var tunInfo = env.DecisionTunables.GetValueOrDefault(ld.DecisionName);
                 string? UniqueGuard(List<string> callArgs)
                 {
                     if (dec is null) return null;
@@ -1804,31 +1828,14 @@ public static class TlaEmitter
                             for (int pi = 0; pi < dec.Params.Count; pi++)
                                 if (dec.Params[pi].Name == ip.Name) { idx = pi; break; }
                             return idx >= 0 && idx < callArgs.Count ? callArgs[idx] : "\"\"";
-                        }).Concat(env.DecisionTunables[inner.Name].Tunables.Select(tv => env.FloatEnc.FormatExact(tv.DefaultVal, $"tunable default in decision {inner.Name}")));
+                        });
                         return $"DecisionMatches_{inner.Name}({string.Join(", ", innerArgs)}) = 1";
                     }
                     return null;
                 }
-                string EmitCall(List<string> callArgs, string callIndent)
-                {
-                    var callBody = $"{callIndent}LET {ssa} == Decision_{ld.DecisionName}({string.Join(", ", callArgs)}) IN\n{Next(np, callIndent + "  ")}";
-                    if (UniqueGuard(callArgs) is { } guard)
-                        return $"{callIndent}IF {guard} THEN\n{callIndent}  LET {ssa} == Decision_{ld.DecisionName}({string.Join(", ", callArgs)}) IN\n{Next(np, callIndent + "    ")}\n{callIndent}ELSE\n{RenderContractViolation(env, "EVAL_ERROR", callIndent + "  ")}";
-                    return callBody;
-                }
-                if (tunInfo is not null && tunInfo.Tunables.Count > 0)
-                {
-                    var tQuants = new List<string>();
-                    foreach (var tun in tunInfo.Tunables)
-                    {
-                        var tv = Fresh("_ao_tv_");
-                        var vals = new[] { tun.MinVal, tun.DefaultVal, tun.MaxVal }.Select(v => env.FloatEnc.FormatExact(v, "tunable value")).Distinct();
-                        tQuants.Add($"{tv} \\in {{{string.Join(", ", vals)}}}");
-                        argsList.Add(tv);
-                    }
-                    return $"{indent}\\E {string.Join(", ", tQuants)} :\n{EmitCall(argsList, indent + "  ")}";
-                }
-                return EmitCall(argsList, indent);
+                if (UniqueGuard(argsList) is { } guard)
+                    return $"{indent}IF {guard} THEN\n{indent}  LET {ssa} == Decision_{ld.DecisionName}({string.Join(", ", argsList)}) IN\n{Next(np, indent + "    ")}\n{indent}ELSE\n{RenderContractViolation(env, "EVAL_ERROR", indent + "  ")}";
+                return $"{indent}LET {ssa} == Decision_{ld.DecisionName}({string.Join(", ", argsList)}) IN\n{Next(np, indent + "  ")}";
             }
 
             case LetExternStmt le:
@@ -2332,8 +2339,7 @@ public static class TlaEmitter
     private static string RenderDecisionBody(
         DecisionDecl d,
         ExprRenderContext ctx,
-        Dictionary<string, DecisionDecl> decisionByName,
-        Dictionary<string, DecisionTunableInfo> decisionTunables)
+        Dictionary<string, DecisionDecl> decisionByName)
     {
         if (d.HitPolicy == "utility" && d.Utility is not null)
             return RenderUtility(d, ctx);
@@ -2353,9 +2359,7 @@ public static class TlaEmitter
         {
             if (d.Protocol.ApproversDecisionName is { } innerName && decisionByName.TryGetValue(innerName, out var inner))
             {
-                // The runtime evaluates the approver decision with the same named arguments and default tunables.
-                var args = inner.Params.Select(p => d.Params.Any(op => op.Name == p.Name) ? SafeId(p.Name) : "\"\"")
-                    .Concat(decisionTunables[inner.Name].Tunables.Select(t => ctx.FloatEnc.FormatExact(t.DefaultVal, $"tunable default in decision {inner.Name}")));
+                var args = inner.Params.Select(p => d.Params.Any(op => op.Name == p.Name) ? SafeId(p.Name) : "\"\"");
                 return $"Decision_{inner.Name}({string.Join(", ", args)})";
             }
             return "{" + string.Join(", ", d.Protocol.StaticApprovers.Select(Quote)) + "}";
@@ -3405,12 +3409,13 @@ public static class TlaEmitter
         VerifyDecl verify,
         OrgSpec spec,
         ITlaValueDomains domains,
-        FloatEncoding enc)
+        FloatEncoding enc,
+        string? targetActor = null)
     {
         var list = new List<Dictionary<string, string>> { new(StringComparer.Ordinal) };
         foreach (var f in mdecl.Fields)
         {
-            var dom = DomainForField(mdecl, f, verify, spec, domains, enc);
+            var dom = DomainForField(mdecl, f, verify, spec, domains, enc, targetActor);
             var next = new List<Dictionary<string, string>>();
             foreach (var partial in list)
             {
@@ -3429,8 +3434,8 @@ public static class TlaEmitter
     /// Payload field domain: by default the BFS checker's (derived values, with bounds on Bool/enum/Hash fields merged
     /// into the type's values; Id fields range over the verified key universe).
     /// </summary>
-    private static List<string> DomainForField(MsgDecl msg, FieldDecl f, VerifyDecl verify, OrgSpec spec, ITlaValueDomains domains, FloatEncoding enc) =>
-        FormatDomain(domains.MessageFieldDomain(msg, f), f.TypeName, $"domain of {msg.Name}.{f.Name}", spec, verify, enc);
+    private static List<string> DomainForField(MsgDecl msg, FieldDecl f, VerifyDecl verify, OrgSpec spec, ITlaValueDomains domains, FloatEncoding enc, string? targetActor = null) =>
+        FormatDomain(domains.MessageFieldDomain(msg, f, targetActor), f.TypeName, $"domain of {msg.Name}.{f.Name}", spec, verify, enc);
 
     private static List<string> DomainForToolReturn(string toolName, string opName, string returnType, EmitEnv env) =>
         FormatDomain(env.Domains.ToolReturnDomain(toolName, opName, returnType), returnType, $"domain of {toolName}.{opName}", env.Spec, env.Verify, env.FloatEnc);

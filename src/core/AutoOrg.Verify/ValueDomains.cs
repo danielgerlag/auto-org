@@ -23,6 +23,8 @@ namespace AutoOrg.Verify;
 public sealed class ValueDomains
 {
     public const string AutoDomainsBound = "AutoDomains";
+    public const string ActorKeysBoundPrefix = "Keys_";
+    public static string ActorKeysBound(string actorName) => $"{ActorKeysBoundPrefix}{actorName}";
 
     private static readonly ConditionalWeakTable<OrgSpec, ConditionalWeakTable<VerifyDecl, ValueDomains>> Cache = new();
 
@@ -98,8 +100,11 @@ public sealed class ValueDomains
         }
     }
 
-    public IReadOnlyList<object> MessageFieldDomain(MsgDecl msg, FieldDecl f) =>
-        Memo($"msg|{msg.Name}|{f.Name}|{f.TypeName}", () => ComputeMessageFieldDomain(msg, f));
+    public IReadOnlyList<object> MessageFieldDomain(MsgDecl msg, FieldDecl f, string? targetActor = null) =>
+        Memo($"msg|{msg.Name}|{f.Name}|{f.TypeName}|{targetActor ?? ""}", () => ComputeMessageFieldDomain(msg, f, targetActor));
+
+    public IReadOnlyList<double> TunableDomain(string decisionName, int index, TunableExpr tunable) =>
+        Memo($"tun|{decisionName}|{index}", () => ComputeTunableDomain(decisionName, index, tunable));
 
     public IReadOnlyList<object> ExternReturnDomain(ExternFnDecl? ext, string fnName) =>
         Memo($"ext|{fnName}", () => ComputeExternReturnDomain(ext, fnName));
@@ -114,9 +119,14 @@ public sealed class ValueDomains
     public IReadOnlyList<double> JudgeProbabilitySamples(string judgeName, string path, string legacyMemberName) =>
         Memo($"judge|{judgeName}|{path}|{legacyMemberName}", () => ComputeJudgeProbabilitySamples(judgeName, path, legacyMemberName));
 
-    private IReadOnlyList<object> ComputeMessageFieldDomain(MsgDecl msg, FieldDecl f)
+    private IReadOnlyList<object> ComputeMessageFieldDomain(MsgDecl msg, FieldDecl f, string? targetActor)
     {
         var key = $"msg:{msg.Name}.{f.Name}";
+        if (ExplicitActorKeyBound(f, targetActor) is { Count: > 0 } explicitKeys)
+        {
+            Record($"{key}->{targetActor}", explicitKeys);
+            return explicitKeys;
+        }
         var byName = UserBound(f.Name);
         var byType = UserBound(f.TypeName);
         IReadOnlyList<object> result;
@@ -235,6 +245,75 @@ public sealed class ValueDomains
 
     private IReadOnlyList<object>? UserBound(string name) =>
         _verify.Bounds.TryGetValue(name, out var vals) && vals.Count > 0 ? vals : null;
+
+    private IReadOnlyList<double> ComputeTunableDomain(string decisionName, int index, TunableExpr tunable)
+    {
+        var key = $"tun:{decisionName}#{index}";
+        var root = Find(key);
+        var pts = new SortedSet<double> { tunable.MinVal, tunable.MaxVal };
+
+        // Include every constant and flowed literal in this tunable's equivalence class that lies in (min, max),
+        // plus any user bounds on message fields in the same class, so cross-call splits are never missed.
+        foreach (var c in ConstsOf(key).Nums)
+            if (c > tunable.MinVal && c < tunable.MaxVal) pts.Add(c);
+        if (_flowNums.TryGetValue(root, out var fnums))
+            foreach (var c in fnums)
+                if (c > tunable.MinVal && c < tunable.MaxVal) pts.Add(c);
+        foreach (var msg in _spec.Messages)
+        {
+            foreach (var f in msg.Fields)
+            {
+                if (f.TypeName is not ("Int" or "Float")) continue;
+                if (Find($"msg:{msg.Name}.{f.Name}") != root) continue;
+                foreach (var u in Concat(UserBound(f.Name), UserBound(f.TypeName)))
+                {
+                    if (!ExprEvaluator.IsNumeric(u)) continue;
+                    var d = ExprEvaluator.ToDouble(u);
+                    if (d > tunable.MinVal && d < tunable.MaxVal) pts.Add(d);
+                }
+            }
+        }
+
+        var p = pts.ToList();
+        var reps = new SortedSet<double>(pts);
+        for (int i = 0; i + 1 < p.Count; i++)
+        {
+            var mid = p[i] + (p[i + 1] - p[i]) / 2.0;
+            if (mid > p[i] && mid < p[i + 1]) reps.Add(mid);
+        }
+        if (tunable.DefaultVal < tunable.MinVal || tunable.DefaultVal > tunable.MaxVal)
+            reps.Add(tunable.DefaultVal);
+
+        var result = reps.ToList();
+        Record(key, result.Cast<object>().ToList());
+        return result;
+    }
+
+    private IReadOnlyList<object>? ExplicitActorKeyBound(FieldDecl f, string? targetActor)
+    {
+        if (targetActor is null) return null;
+        var actor = _spec.Actors.FirstOrDefault(a => a.Name == targetActor);
+        if (actor?.KeyBy is not { } k || k.Name != f.Name || k.TypeName != f.TypeName) return null;
+        var bound = UserBound(ActorKeysBound(actor.Name));
+        if (bound is null) return null;
+        var result = new List<object>();
+        foreach (var raw in bound)
+        {
+            var coerced = CoerceKeyValue(raw, f.TypeName);
+            if (!result.Any(existing => Equals(existing, coerced)))
+                result.Add(coerced);
+        }
+        return result;
+    }
+
+    private static object CoerceKeyValue(object raw, string typeName) => typeName switch
+    {
+        "Int" when ExprEvaluator.IsNumeric(raw) =>
+            ExprEvaluator.ToDouble(raw) is >= int.MinValue and <= int.MaxValue ? (object)(int)ExprEvaluator.ToDouble(raw) : raw,
+        "Float" when ExprEvaluator.IsNumeric(raw) => ExprEvaluator.ToDouble(raw),
+        "Bool" => ExprEvaluator.ToBool(raw),
+        _ => raw.ToString() ?? ""
+    };
 
     private static List<object> Concat(IReadOnlyList<object>? a, IReadOnlyList<object>? b) =>
         (a ?? []).Concat(b ?? []).ToList();
@@ -520,6 +599,7 @@ public sealed class ValueDomains
         public Dictionary<string, string> JudgeLocals = new(StringComparer.Ordinal);
         public string? Decision;
         public HashSet<string> DecisionParams = new(StringComparer.Ordinal);
+        public Dictionary<TunableExpr, string>? TunableKeys;
         public string? QuantVar;
         public string? QuantActor;
         public string? Extern;
@@ -568,7 +648,20 @@ public sealed class ValueDomains
 
         foreach (var dec in _spec.Decisions)
         {
-            var ctx = new Ctx { Decision = dec.Name, DecisionParams = dec.Params.Select(p => p.Name).ToHashSet(StringComparer.Ordinal) };
+            var tunExprs = dec.Utility is not null
+                ? dec.Utility.HardConstraints.Concat(dec.Utility.Terms.Select(t => t.ValueExpr))
+                : dec.Rows.SelectMany(r => new[] { r.Condition, r.Result });
+            var tunKeys = new Dictionary<TunableExpr, string>(ReferenceEqualityComparer.Instance);
+            int tunIdx = 0;
+            foreach (var t in tunExprs.SelectMany(ExprEvaluator.TunablesInEvaluationOrder))
+                tunKeys[t] = $"tun:{dec.Name}#{tunIdx++}";
+
+            var ctx = new Ctx
+            {
+                Decision = dec.Name,
+                DecisionParams = dec.Params.Select(p => p.Name).ToHashSet(StringComparer.Ordinal),
+                TunableKeys = tunKeys
+            };
             foreach (var row in dec.Rows)
             {
                 Walk(row.Condition, ctx);
@@ -763,11 +856,14 @@ public sealed class ValueDomains
                 break;
             case TunableExpr t:
                 info.Consts.Add(t.MinVal);
-                info.Consts.Add(t.DefaultVal);
                 info.Consts.Add(t.MaxVal);
+                if (t.DefaultVal < t.MinVal || t.DefaultVal > t.MaxVal)
+                    info.Consts.Add(t.DefaultVal);
                 _tunableValues.Add(Math.Clamp(t.MinVal, 0, 1));
                 _tunableValues.Add(Math.Clamp(t.DefaultVal, 0, 1));
                 _tunableValues.Add(Math.Clamp(t.MaxVal, 0, 1));
+                if (c.TunableKeys?.TryGetValue(t, out var tk) == true)
+                    info.Classes.Add(tk);
                 break;
             case IdentExpr or MemberExpr:
             {

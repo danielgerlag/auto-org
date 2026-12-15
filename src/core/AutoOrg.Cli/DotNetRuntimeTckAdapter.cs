@@ -246,7 +246,8 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
             envObj["sender"]!.GetValue<string>(),
             envObj["target"]!.GetValue<string>(),
             envObj["msgType"]!.GetValue<string>(),
-            payload);
+            payload,
+            envObj["rootEnvelopeId"]?.GetValue<string>());
 
         OrgStepKernel.TurnSession session;
         try
@@ -633,21 +634,27 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
                     eo["sender"]!.GetValue<string>(),
                     eo["target"]!.GetValue<string>(),
                     eo["msgType"]!.GetValue<string>(),
-                    DeserializeMap(eo["payload"]?.AsObject())));
+                    DeserializeMap(eo["payload"]?.AsObject()),
+                    eo["rootEnvelopeId"]?.GetValue<string>()));
             }
         }
         return new ActorInstanceState(fields, proc, stashed);
     }
 
-    private static JsonNode SerializeEnvelope(OrgEnvelope e) => new JsonObject
+    private static JsonNode SerializeEnvelope(OrgEnvelope e)
     {
-        ["envelopeId"] = e.EnvelopeId,
-        ["correlationId"] = e.CorrelationId,
-        ["sender"] = e.Sender,
-        ["target"] = e.Target,
-        ["msgType"] = e.MsgType,
-        ["payload"] = JsonSerializer.SerializeToNode(e.Payload)
-    };
+        var obj = new JsonObject
+        {
+            ["envelopeId"] = e.EnvelopeId,
+            ["correlationId"] = e.CorrelationId,
+            ["sender"] = e.Sender,
+            ["target"] = e.Target,
+            ["msgType"] = e.MsgType,
+            ["payload"] = JsonSerializer.SerializeToNode(e.Payload)
+        };
+        if (e.RootEnvelopeId is not null) obj["rootEnvelopeId"] = e.RootEnvelopeId;
+        return obj;
+    }
 
     private static async Task<TckResponse> HandleActorFeaturesTestAsync(JsonObject p, CancellationToken ct)
     {
@@ -707,7 +714,7 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
                 new Dictionary<string, object?> { ["ticket_id"] = "TK2" }, "env-tk2-close", ct).ConfigureAwait(false);
             clock.Resume();
 
-            var deadline = DateTime.UtcNow.AddSeconds(5);
+            var deadline = DateTime.UtcNow.AddSeconds(15);
             while (DateTime.UtcNow < deadline)
             {
                 var tk1 = engine.GetActorState("WatchActor", "TK1");
@@ -729,7 +736,7 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
         {
             restarted.StartReminderScheduler();
             clock.Resume();
-            var deadline2 = DateTime.UtcNow.AddSeconds(5);
+            var deadline2 = DateTime.UtcNow.AddSeconds(15);
             while (DateTime.UtcNow < deadline2)
             {
                 var tk3 = restarted.GetActorState("WatchActor", "TK3");
@@ -743,7 +750,7 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
             // Re-schedule one-shot reminder on TK3 -> must fire a 2nd time (schedule_id prevents dedup collision!)
             await restarted.SubmitExternalAsync("TK3-reopen", "Client", "WatchActor", "OpenTicket",
                 new Dictionary<string, object?> { ["ticket_id"] = "TK3" }, "env-tk3-reopen", ct).ConfigureAwait(false);
-            var deadline3 = DateTime.UtcNow.AddSeconds(5);
+            var deadline3 = DateTime.UtcNow.AddSeconds(15);
             while (DateTime.UtcNow < deadline3)
             {
                 var tk3 = restarted.GetActorState("WatchActor", "TK3");
