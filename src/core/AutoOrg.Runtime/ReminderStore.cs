@@ -12,7 +12,9 @@ public sealed record DueReminderTick(
     string ReminderName,
     string CorrelationId,
     long TickSeq,
-    string ScheduleId = "");
+    string ScheduleId = "",
+    DateTimeOffset ClaimedAt = default,
+    TimeSpan? Period = null);
 
 public sealed record ScheduledReminderInfo(
     string ActorName,
@@ -38,6 +40,12 @@ public interface IReminderStore
     /// </summary>
     TimeSpan SafetyReconcileInterval => TimeSpan.FromSeconds(60);
 
+    /// <summary>
+    /// How long a claimed reminder stays invisible to other claimers before it is redelivered if
+    /// <see cref="CompleteAsync"/> has not been called.
+    /// </summary>
+    TimeSpan LeaseDuration { get => TimeSpan.FromSeconds(60); set { } }
+
     Task ScheduleAsync(
         string actorName,
         string key,
@@ -56,6 +64,9 @@ public interface IReminderStore
     Task<DateTimeOffset?> PeekNextDueAsync(string? actorPrefix = null, CancellationToken ct = default);
 
     Task<IReadOnlyList<DueReminderTick>> ClaimDueAsync(string? actorPrefix = null, CancellationToken ct = default);
+
+    Task CompleteAsync(DueReminderTick tick, CancellationToken ct = default)
+        => Task.CompletedTask;
 
     Task<IReadOnlyList<ScheduledReminderInfo>> ListActiveAsync(string? actorPrefix = null, CancellationToken ct = default);
 
@@ -113,6 +124,7 @@ public sealed class InMemoryReminderStore(TimeProvider? timeProvider = null) : I
     private readonly List<Action<DateTimeOffset?>> _wakeupListeners = [];
 
     public TimeSpan SafetyReconcileInterval => Timeout.InfiniteTimeSpan;
+    public TimeSpan LeaseDuration { get; set; } = TimeSpan.FromSeconds(60);
 
     private static string CompositeKey(string actorName, string key, string reminderName)
         => $"{actorName}\x1F{key}\x1F{reminderName}";
@@ -179,21 +191,38 @@ public sealed class InMemoryReminderStore(TimeProvider? timeProvider = null) : I
         var due = new List<DueReminderTick>();
         lock (_lock)
         {
-            var toRemove = new List<string>();
-            foreach (var (ck, e) in _entries)
+            foreach (var e in _entries.Values)
             {
                 if (actorPrefix is not null && !e.ActorName.StartsWith(actorPrefix, StringComparison.Ordinal)) continue;
                 if (e.NextDueAt > now) continue;
-                e.TickSeq++;
-                due.Add(new DueReminderTick(e.ActorName, e.Key, e.ReminderName, e.CorrelationId, e.TickSeq, e.ScheduleId));
-                if (e.Period is { } period && period > TimeSpan.Zero)
-                    e.NextDueAt = now + period;
-                else
-                    toRemove.Add(ck);
+                var period = e.Period is { } p && p > TimeSpan.Zero ? p : (TimeSpan?)null;
+                due.Add(new DueReminderTick(e.ActorName, e.Key, e.ReminderName, e.CorrelationId, e.TickSeq + 1, e.ScheduleId, now, period));
+                e.NextDueAt = now + LeaseDuration;
             }
-            foreach (var ck in toRemove) _entries.Remove(ck);
         }
         return Task.FromResult<IReadOnlyList<DueReminderTick>>(due);
+    }
+
+    public Task CompleteAsync(DueReminderTick tick, CancellationToken ct = default)
+    {
+        var ck = CompositeKey(tick.ActorName, tick.Key, tick.ReminderName);
+        lock (_lock)
+        {
+            if (!_entries.TryGetValue(ck, out var e)) return Task.CompletedTask;
+            if (!string.Equals(e.ScheduleId, tick.ScheduleId, StringComparison.Ordinal) || e.TickSeq != tick.TickSeq - 1)
+                return Task.CompletedTask;
+            if (e.Period is { } period && period > TimeSpan.Zero)
+            {
+                e.TickSeq = tick.TickSeq;
+                var baseTime = tick.ClaimedAt == default ? _time.GetUtcNow() : tick.ClaimedAt;
+                e.NextDueAt = baseTime + period;
+            }
+            else
+            {
+                _entries.Remove(ck);
+            }
+        }
+        return Task.CompletedTask;
     }
 
     public Task<IReadOnlyList<ScheduledReminderInfo>> ListActiveAsync(string? actorPrefix = null, CancellationToken ct = default)
@@ -239,6 +268,7 @@ public sealed class JsonDirReminderStore : IReminderStore
     private readonly List<Action<DateTimeOffset?>> _wakeupListeners = [];
 
     public TimeSpan SafetyReconcileInterval => Timeout.InfiniteTimeSpan;
+    public TimeSpan LeaseDuration { get; set; } = TimeSpan.FromSeconds(60);
 
     public JsonDirReminderStore(string rootDir, TimeProvider? timeProvider = null)
     {
@@ -368,22 +398,64 @@ public sealed class JsonDirReminderStore : IReminderStore
                 if (actorPrefix is not null && !dto.ActorName.StartsWith(actorPrefix, StringComparison.Ordinal)) continue;
                 if (dto.NextDueAt > now) continue;
 
-                long nextSeq = dto.TickSeq + 1;
-                due.Add(new DueReminderTick(dto.ActorName, dto.Key, dto.ReminderName, dto.CorrelationId, nextSeq, dto.ScheduleId));
-                if (dto.PeriodMs is { } pms and > 0)
-                {
-                    var updated = dto with { TickSeq = nextSeq, NextDueAt = now + TimeSpan.FromMilliseconds(pms) };
-                    var tmp = $"{file}.{Guid.NewGuid():N}.tmp";
-                    File.WriteAllText(tmp, JsonSerializer.Serialize(updated));
-                    File.Move(tmp, file, overwrite: true);
-                }
-                else
-                {
-                    File.Delete(file);
-                }
+                var period = dto.PeriodMs is { } pms and > 0 ? TimeSpan.FromMilliseconds(pms) : (TimeSpan?)null;
+                due.Add(new DueReminderTick(dto.ActorName, dto.Key, dto.ReminderName, dto.CorrelationId, dto.TickSeq + 1, dto.ScheduleId, now, period));
+                var leased = dto with { NextDueAt = now + LeaseDuration };
+                var tmp = $"{file}.{Guid.NewGuid():N}.tmp";
+                File.WriteAllText(tmp, JsonSerializer.Serialize(leased));
+                File.Move(tmp, file, overwrite: true);
             }
         }
         return Task.FromResult<IReadOnlyList<DueReminderTick>>(due);
+    }
+
+    private (string File, ReminderFileDto Dto)? FindMatchingFileLocked(DueReminderTick tick)
+    {
+        static bool Matches(ReminderFileDto? dto, DueReminderTick t) =>
+            dto is not null
+            && string.Equals(dto.ActorName, t.ActorName, StringComparison.Ordinal)
+            && string.Equals(dto.Key, t.Key, StringComparison.Ordinal)
+            && string.Equals(dto.ReminderName, t.ReminderName, StringComparison.Ordinal)
+            && string.Equals(dto.ScheduleId, t.ScheduleId, StringComparison.Ordinal)
+            && dto.TickSeq == t.TickSeq - 1;
+
+        var canonical = PathFor(tick.ActorName, tick.Key, tick.ReminderName);
+        if (File.Exists(canonical))
+        {
+            var dto = ParseReminderFile(File.ReadAllText(canonical));
+            if (Matches(dto, tick)) return (canonical, dto!);
+        }
+
+        if (!Directory.Exists(_rootDir)) return null;
+        foreach (var file in Directory.EnumerateFiles(_rootDir, "*.reminder.json"))
+        {
+            if (string.Equals(file, canonical, StringComparison.OrdinalIgnoreCase)) continue;
+            var dto = ParseReminderFile(File.ReadAllText(file));
+            if (Matches(dto, tick)) return (file, dto!);
+        }
+        return null;
+    }
+
+    public Task CompleteAsync(DueReminderTick tick, CancellationToken ct = default)
+    {
+        lock (_lock)
+        {
+            if (FindMatchingFileLocked(tick) is not var (file, dto))
+                return Task.CompletedTask;
+            if (dto.PeriodMs is { } pms and > 0)
+            {
+                var baseTime = tick.ClaimedAt == default ? _time.GetUtcNow() : tick.ClaimedAt;
+                var updated = dto with { TickSeq = tick.TickSeq, NextDueAt = baseTime + TimeSpan.FromMilliseconds(pms) };
+                var tmp = $"{file}.{Guid.NewGuid():N}.tmp";
+                File.WriteAllText(tmp, JsonSerializer.Serialize(updated));
+                File.Move(tmp, file, overwrite: true);
+            }
+            else
+            {
+                File.Delete(file);
+            }
+        }
+        return Task.CompletedTask;
     }
 
     public Task<IReadOnlyList<ScheduledReminderInfo>> ListActiveAsync(string? actorPrefix = null, CancellationToken ct = default)
@@ -458,6 +530,35 @@ public sealed class ReminderScheduler : IAsyncDisposable
         catch (SemaphoreFullException) { }
     }
 
+    /// <summary>
+    /// Dispatches a leased reminder tick and completes it in <paramref name="store"/> only on success.
+    /// If dispatch fails, the lease expires and the store redelivers the same <c>TickSeq</c>.
+    /// </summary>
+    public static async Task<bool> DispatchTickAsync(
+        IReminderStore store,
+        Func<DueReminderTick, CancellationToken, Task> onDue,
+        DueReminderTick tick,
+        CancellationToken ct = default)
+    {
+        try
+        {
+            await onDue(tick, ct).ConfigureAwait(false);
+        }
+        catch
+        {
+            return false;
+        }
+        try
+        {
+            await store.CompleteAsync(tick, ct).ConfigureAwait(false);
+        }
+        catch
+        {
+            /* dispatched; if completion fails transiently, the lease will expire and the actor deduplicates the redelivered tick_seq */
+        }
+        return true;
+    }
+
     private async Task RunLoopAsync()
     {
         var token = _cts.Token;
@@ -476,10 +577,7 @@ public sealed class ReminderScheduler : IAsyncDisposable
                 var due = await _store.ClaimDueAsync(ct: token).ConfigureAwait(false);
                 // Always finish dispatching every already-claimed tick before honoring shutdown so claimed reminders are never dropped!
                 foreach (var tick in due)
-                {
-                    try { await _onDue(tick, CancellationToken.None).ConfigureAwait(false); }
-                    catch { /* individual tick errors don't kill scheduler */ }
-                }
+                    await DispatchTickAsync(_store, _onDue, tick, CancellationToken.None).ConfigureAwait(false);
                 if (Volatile.Read(ref _disposed) != 0 || token.IsCancellationRequested) break;
 
                 var nextDue = await _store.PeekNextDueAsync(ct: token).ConfigureAwait(false);

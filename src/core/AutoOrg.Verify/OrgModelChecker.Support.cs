@@ -92,7 +92,7 @@ public static partial class OrgModelChecker
         }
     }
 
-    private static (List<(object? Value, IReadOnlyDictionary<string, double>? DecisionTunables, IReadOnlyDictionary<string, double> StateTunables)> Outputs, bool BudgetExceeded)
+    private static (List<(object? Value, IReadOnlyDictionary<string, double>? DecisionTunables, IReadOnlyDictionary<string, double> StateTunables, string? EvalError)> Outputs, bool BudgetExceeded)
         EvaluateDecisionLazily(
             CheckerContext ctx,
             DecisionDecl dec,
@@ -100,7 +100,7 @@ public static partial class OrgModelChecker
             IReadOnlyDictionary<string, double> stateTunables,
             int maxCandidates)
     {
-        var outputs = new List<(object?, IReadOnlyDictionary<string, double>?, IReadOnlyDictionary<string, double>)>();
+        var outputs = new List<(object?, IReadOnlyDictionary<string, double>?, IReadOnlyDictionary<string, double>, string?)>();
         var stack = new Stack<IReadOnlyDictionary<string, double>>();
         stack.Push(stateTunables);
 
@@ -108,6 +108,7 @@ public static partial class OrgModelChecker
         {
             var cur = stack.Pop();
             object? res;
+            string? evalError = null;
             try
             {
                 res = ExprEvaluator.EvaluateDecision(dec, args, tunableOverrides: new ProbingTunableMap(cur), allDecisions: ctx.Decisions);
@@ -124,8 +125,13 @@ public static partial class OrgModelChecker
                 }
                 continue;
             }
+            catch (Exception ex) when (ex is InvalidOperationException or OverflowException)
+            {
+                res = null;
+                evalError = ex.Message;
+            }
             ctx.Cov?.DecisionEvaluated(dec, args, cur);
-            outputs.Add((res, ExtractDecisionTunables(dec, cur, ctx.Decisions), cur));
+            outputs.Add((res, ExtractDecisionTunables(dec, cur, ctx.Decisions), cur, evalError));
             if (outputs.Count > maxCandidates)
                 return (outputs, true);
         }
@@ -449,8 +455,14 @@ public static partial class OrgModelChecker
                     dims.Add((cq.Name, choiceCells));
                     break;
                 case ScoreQuestion sq:
-                    var scoreVals = Enumerable.Range(0, Math.Max(1, sq.Levels.Count)).Select(i => (object?)(double)i).ToList();
-                    dims.Add((sq.Name, scoreVals));
+                    var scoreConfSamples = domains.JudgeProbabilitySamples(judge.Name, $"{sq.Name}.confidence", "confidence");
+                    var scoreCells = new List<object?>();
+                    for (int i = 0; i < Math.Max(1, sq.Levels.Count); i++)
+                    {
+                        foreach (var conf in scoreConfSamples)
+                            scoreCells.Add(new Dictionary<string, object?>(StringComparer.Ordinal) { ["score"] = (double)i, ["confidence"] = conf });
+                    }
+                    dims.Add((sq.Name, scoreCells));
                     break;
             }
         }
@@ -639,7 +651,7 @@ public static partial class OrgModelChecker
 
     private static string FormatPayload(Dictionary<string, object?> p) =>
         string.Join(", ", p.Select(kv => kv.Value is IReadOnlyDictionary<string, object?> sub
-            ? $"{kv.Key}={sub.GetValueOrDefault("value")}(c={sub.GetValueOrDefault("confidence")})"
+            ? $"{kv.Key}={sub.GetValueOrDefault("value") ?? sub.GetValueOrDefault("score")}(c={sub.GetValueOrDefault("confidence")})"
             : $"{kv.Key}={kv.Value}"));
 
     [ThreadStatic] private static CoverageTracker? s_cov;

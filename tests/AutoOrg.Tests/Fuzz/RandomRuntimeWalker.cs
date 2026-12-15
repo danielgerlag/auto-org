@@ -368,7 +368,11 @@ public static class RandomRuntimeWalker
                                 ["value"] = cq.Options.Keys.ElementAt(rng.Next(cq.Options.Count)),
                                 ["confidence"] = Probability()
                             },
-                            ScoreQuestion sq => (double)rng.Next(Math.Max(1, sq.Levels.Count)),
+                            ScoreQuestion sq => new Dictionary<string, object?>(StringComparer.Ordinal)
+                            {
+                                ["score"] = (double)rng.Next(Math.Max(1, sq.Levels.Count)),
+                                ["confidence"] = Probability()
+                            },
                             _ => null
                         };
                     }

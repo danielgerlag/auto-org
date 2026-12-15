@@ -292,7 +292,7 @@ internal sealed class FuzzGenerator(int seed)
             {
                 var v = Local("j");
                 list.Add(new FSimple($"let {v} = judge J0({Str(s)})"));
-                s.Floats.AddRange([$"{v}.risk", $"{v}.kind.confidence", $"{v}.grade.score"]);
+                s.Floats.AddRange([$"{v}.risk", $"{v}.kind.confidence", $"{v}.grade.score", $"{v}.grade.confidence"]);
                 s.Strs.AddRange([$"{v}.kind.value", $"{v}.status"]);
             }
             else if (k < 81 && top) { var v = Local("e"); list.Add(new FSimple($"let {v} = extern {(P(0.6) ? "E0" : "E1")}({Int(s, 1)})")); s.Ints.Add(v); }

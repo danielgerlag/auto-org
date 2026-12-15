@@ -381,8 +381,26 @@ public static partial class OrgModelChecker
                     parked.SuspendedTurns = parked.SuspendedTurns.Add(new SuspendedTurn(session.Fork(), need, kind, name));
                     Emit(ctx, run, parked, $"{desc} [reentrant-yield {yieldTag}]", effects, TurnOutcome.Suspended, guards, successors);
                 }
-                foreach (var (value, label, tunables, nextStateTunables) in candidates)
+                foreach (var (value, label, tunables, nextStateTunables, evalError) in candidates)
                 {
+                    if (evalError is not null)
+                    {
+                        var failed = run.PreTurn.Clone();
+                        failed.Tunables = nextStateTunables;
+                        successors.Add(new Successor
+                        {
+                            Next = failed,
+                            Principal = $"{run.Actor.Name}[{run.Key}]",
+                            Action = $"{run.ActionPrefix}{desc}{label} [contract violation EVAL_ERROR]",
+                            Event = MakeTurnEvent(run, effects, TurnOutcome.GuardBlocked),
+                            FairClass = ctx.Fairness.Handler[run.Handler],
+                            Component = run.Key,
+                            Failure = $"EVAL_ERROR: {evalError}",
+                            FailureKind = "ContractViolation",
+                            Guards = guards
+                        });
+                        continue;
+                    }
                     var fork = session.Fork();
                     var forkGuards = guards is null ? null : new List<GuardEvaluation>(guards);
                     var next = Observe(ctx, forkGuards, () => fork.Resume(need.ContinuationId, value));
@@ -515,25 +533,25 @@ public static partial class OrgModelChecker
     }
 
     /// <summary>The values a pre-commit effect may return under the verified scope, with their trace labels.</summary>
-    private static (string Kind, string Name, string YieldTag, double Cost, List<(object? Value, string Label, IReadOnlyDictionary<string, double>? Tunables, IReadOnlyDictionary<string, double> NextStateTunables)> Candidates, bool BudgetExceeded)
+    private static (string Kind, string Name, string YieldTag, double Cost, List<(object? Value, string Label, IReadOnlyDictionary<string, double>? Tunables, IReadOnlyDictionary<string, double> NextStateTunables, string? EvalError)> Candidates, bool BudgetExceeded)
         ResolveEffect(CheckerContext ctx, OrgStepKernel.TurnSession session, NeedPreCommitEffect need, IReadOnlyDictionary<string, double> stateTunables)
     {
-        var candidates = new List<(object? Value, string Label, IReadOnlyDictionary<string, double>? Tunables, IReadOnlyDictionary<string, double> NextStateTunables)>();
+        var candidates = new List<(object? Value, string Label, IReadOnlyDictionary<string, double>? Tunables, IReadOnlyDictionary<string, double> NextStateTunables, string? EvalError)>();
         switch (need.Effect)
         {
             case EvalJudgeEffect je:
                 foreach (var cell in EnumerateJudgeEquivalenceCells(ctx.Judges[je.JudgeName], ctx.Spec, ctx.Verify))
-                    candidates.Add((cell, $" [judge:{FormatPayload(cell)}]", null, stateTunables));
+                    candidates.Add((cell, $" [judge:{FormatPayload(cell)}]", null, stateTunables, null));
                 return ("judge", je.JudgeName, $"judge:{je.JudgeName}", 0.0, candidates, false);
 
             case InvokePreCommitToolEffect te:
             {
                 double cost = ctx.Tools.GetValueOrDefault(te.ToolName)?.CostUsd ?? 0.0;
                 if (!session.PendingResultIsBound)
-                    candidates.Add((null, "", null, stateTunables));
+                    candidates.Add((null, "", null, stateTunables, null));
                 else
                     foreach (var outcome in ToolReturnOutcomes(ctx.Spec, ctx.Domains, te.ToolName, te.OpName))
-                        candidates.Add((outcome, $" [{te.OpName}=>{outcome}]", null, stateTunables));
+                        candidates.Add((outcome, $" [{te.OpName}=>{outcome}]", null, stateTunables, null));
                 return ("tool", $"{te.ToolName}.{te.OpName}", $"call:{te.ToolName}.{te.OpName}", cost, candidates, false);
             }
 
@@ -549,7 +567,7 @@ public static partial class OrgModelChecker
                         if (!ExprEvaluator.ToBool(ExprEvaluator.Evaluate(decl.Ensures, checkEnv)))
                             continue;
                     }
-                    candidates.Add((v, $" [extern:{decl.Name}=>{v}]", null, stateTunables));
+                    candidates.Add((v, $" [extern:{decl.Name}=>{v}]", null, stateTunables, null));
                 }
                 return ("extern", decl.Name, $"extern:{decl.Name}", 0.0, candidates, false);
             }
@@ -559,8 +577,8 @@ public static partial class OrgModelChecker
                 var (outputs, budgetExceeded) = EvaluateDecisionLazily(ctx, de.Decision, de.Args, stateTunables, ctx.MaxStates);
                 if (budgetExceeded)
                     return ("decision", de.Decision.Name, "", 0.0, candidates, true);
-                foreach (var (res, decTunables, nextTunables) in outputs)
-                    candidates.Add((res, decTunables is { Count: > 0 } ? $" [decide:{de.Decision.Name}=>{FormatValue(res)}]" : "", decTunables, nextTunables));
+                foreach (var (res, decTunables, nextTunables, evalError) in outputs)
+                    candidates.Add((res, evalError is not null ? $" [decide:{de.Decision.Name}=>ERROR]" : decTunables is { Count: > 0 } ? $" [decide:{de.Decision.Name}=>{FormatValue(res)}]" : "", decTunables, nextTunables, evalError));
                 return ("decision", de.Decision.Name, "", 0.0, candidates, false);
             }
 
@@ -975,7 +993,7 @@ public static partial class OrgModelChecker
                 continue;
             }
 
-            foreach (var (value, label, tunables, nextStateTunables) in candidates)
+            foreach (var (value, label, tunables, nextStateTunables, _) in candidates)
             {
                 var resumed = curr.Clone();
                 resumed.Tunables = nextStateTunables;

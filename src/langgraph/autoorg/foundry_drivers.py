@@ -149,7 +149,18 @@ class FoundryJudgeDriver:
         ms = int((time.monotonic() - t0) * 1000)
         if resp.status_code >= 400:
             snippet = resp.text[:200]
-            return {"status": "Uncertain"}, f"NATIVE_ERR({resp.status_code}): {snippet}", ms
+            fallback: dict[str, Any] = {"status": "Uncertain"}
+            for q in judge_ir["questions"]:
+                qkind = q["$type"]
+                qname = q["name"]
+                if qkind == "noul":
+                    fallback[qname] = 0.5
+                elif qkind == "choice":
+                    keys = list((q.get("options") or {}).keys())
+                    fallback[qname] = {"value": keys[0] if keys else "", "confidence": 0.0}
+                elif qkind == "score":
+                    fallback[qname] = {"score": 0.0, "confidence": 0.0}
+            return fallback, f"NATIVE_ERR({resp.status_code}): {snippet}", ms
 
         data = resp.json()
         answers = data.get("answers") or {}

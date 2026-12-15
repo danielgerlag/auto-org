@@ -482,6 +482,7 @@ public static class InductiveInvariantProver
 
         private sealed class ActorEnc
         {
+            public required string ActorName { get; init; }
             public required Dictionary<string, SVal> Pre { get; init; }
             public required SVal Key { get; init; }
             public required List<HandlerEnc> Handlers { get; init; }
@@ -489,6 +490,8 @@ public static class InductiveInvariantProver
             public required List<Pred> Preds { get; init; }
             public required SymbolicEncoder Encoder { get; init; }
             public required SmtScript Script { get; init; }
+            public required bool OneShot { get; init; }
+            public bool BaseSanityChecked { get; set; }
         }
 
         private static string Describe(ActorHandler h) => h.HandlerKind == "message"
@@ -500,9 +503,8 @@ public static class InductiveInvariantProver
         /// predicates as indicator-guarded hypotheses on the pre-state and on every reentrant resume state, and a goal
         /// literal per (handler, predicate) meaning "this committed turn falsifies the predicate".
         /// </summary>
-        private ActorEnc EncodeActor(ActorDecl actor, IReadOnlyList<Pred> preds, List<Pred> unsupported)
+        private ActorEnc EncodeActor(ActorDecl actor, IReadOnlyList<Pred> preds, List<Pred> unsupported, bool allowOneShot = true)
         {
-            Session.Reset();
             var script = new SmtScript();
             var enc = new SymbolicEncoder(spec, script, solver.Kind != "cvc5");
             enc.InitialState(actor); // the encoded state space must contain the actual initial state
@@ -555,13 +557,61 @@ public static class InductiveInvariantProver
                 }
                 handlers.Add(he);
             }
-            Session.Send(script.Flush());
-            // Defense in depth: with every guard/indicator free the encoding must be satisfiable; otherwise an
-            // unguarded constraint is contradictory and every UNSAT result would be vacuous.
-            var sanity = Session.CheckSat();
-            if (sanity != SmtSat.Sat)
-                throw new SmtSolverException($"internal consistency check of the {actor.Name} encoding returned {sanity}; refusing to report proofs.");
-            return new ActorEnc { Pre = pre, Key = key, Handlers = handlers, Indicators = indicators, Preds = ok, Encoder = enc, Script = script };
+
+            // Z3's incremental solver (triggered by check-sat-assuming, push/pop, or a prior check-sat) disables its
+            // fast non-incremental FP bit-blasting tactic, making FloatingPoint queries 15-35x slower. When the script
+            // uses FP on Z3 and unsat cores are not required, solve each query as a fresh one-shot (check-sat).
+            bool oneShot = allowOneShot && script.UsesFp && solver.Kind != "cvc5";
+            var actorEnc = new ActorEnc
+            {
+                ActorName = actor.Name,
+                Pre = pre,
+                Key = key,
+                Handlers = handlers,
+                Indicators = indicators,
+                Preds = ok,
+                Encoder = enc,
+                Script = script,
+                OneShot = oneShot
+            };
+
+            if (!oneShot)
+            {
+                Session.Reset();
+                Session.Send(script.Flush());
+                // Defense in depth: with every guard/indicator free the encoding must be satisfiable; otherwise an
+                // unguarded constraint is contradictory and every UNSAT result would be vacuous.
+                var sanity = Session.CheckSat();
+                if (sanity != SmtSat.Sat)
+                    throw new SmtSolverException($"internal consistency check of the {actor.Name} encoding returned {sanity}; refusing to report proofs.");
+                actorEnc.BaseSanityChecked = true;
+            }
+            return actorEnc;
+        }
+
+        private SmtSat CheckSatOneShot(ActorEnc enc, IEnumerable<string> asserts, string? extraDecls = null)
+        {
+            Session.Reset(produceUnsatCores: false);
+            var sb = new StringBuilder(enc.Script.Snapshot());
+            if (!string.IsNullOrEmpty(extraDecls)) sb.Append(extraDecls);
+            foreach (var a in asserts)
+                sb.Append("(assert ").Append(a).AppendLine(")");
+            Session.Send(sb.ToString());
+            var r = Session.CheckSat();
+            if (r == SmtSat.Sat)
+            {
+                enc.BaseSanityChecked = true;
+            }
+            else if (r == SmtSat.Unsat && !enc.BaseSanityChecked)
+            {
+                Session.Reset(produceUnsatCores: false);
+                Session.Send(enc.Script.Snapshot());
+                var sanity = Session.CheckSat();
+                if (sanity != SmtSat.Sat)
+                    throw new SmtSolverException($"internal consistency check of the {enc.ActorName} encoding returned {sanity}; refusing to report proofs.");
+                enc.BaseSanityChecked = true;
+            }
+            return r;
         }
 
         /// <summary>Runtime-guaranteed and assumed facts about an incoming message payload.</summary>
@@ -628,7 +678,9 @@ public static class InductiveInvariantProver
             ActorEnc enc;
             try
             {
-                enc = EncodeActor(actor, preds, unsupported);
+                // Large candidate sets (strengthening) benefit from incremental clause reuse across Houdini rounds;
+                // small invariant sets on FP specs benefit from Z3's non-incremental FP bit-blasting tactic.
+                enc = EncodeActor(actor, preds, unsupported, allowOneShot: preds.Count <= 16);
             }
             catch (EncodingUnsupportedException ex)
             {
@@ -636,15 +688,29 @@ public static class InductiveInvariantProver
             }
 
             var active = enc.Preds.ToList();
+            bool useOneShot = enc.OneShot;
             while (active.Count > 0)
             {
                 var goals = enc.Handlers.SelectMany(h => active.Select(p => h.Goals[p.Name])).ToList();
                 if (goals.Count == 0) break;
-                var any = enc.Script.Fresh("any", "Bool");
-                enc.Script.Assert($"(= {any} {Smt.Or(goals)})");
-                Session.Send(enc.Script.Flush());
-                var assumptions = active.Select(p => enc.Indicators[p.Name]).Append(any).ToList();
-                var r = Session.CheckSat(assumptions);
+                SmtSat r;
+                if (useOneShot)
+                {
+                    r = CheckSatOneShot(enc, active.Select(p => enc.Indicators[p.Name]).Append(Smt.Or(goals)));
+                }
+                else
+                {
+                    var any = enc.Script.Fresh("any", "Bool");
+                    enc.Script.Assert($"(= {any} {Smt.Or(goals)})");
+                    Session.Send(enc.Script.Flush());
+                    var assumptions = active.Select(p => enc.Indicators[p.Name]).Append(any).ToList();
+                    r = Session.CheckSat(assumptions);
+                    if (r == SmtSat.Unknown && enc.Script.UsesFp && solver.Kind != "cvc5")
+                    {
+                        useOneShot = true;
+                        r = CheckSatOneShot(enc, active.Select(p => enc.Indicators[p.Name]).Append(Smt.Or(goals)));
+                    }
+                }
                 if (r == SmtSat.Unsat) break;
                 if (r == SmtSat.Unknown) return new HoudiniOutcome(active, unsupported, true, "solver returned unknown (timeout or incomplete theory)");
                 var values = Session.GetValues(goals);
@@ -708,6 +774,12 @@ public static class InductiveInvariantProver
                     InitialState: initial.Fields.Select(kv => new ModelBinding(kv.Key, FormatConcrete(kv.Value))).ToList()));
             }
 
+            if (baseOk.Count == 0)
+            {
+                _inductiveSets[actor.Name] = [];
+                return results;
+            }
+
             try
             {
                 // Step case on the invariants alone.
@@ -764,7 +836,7 @@ public static class InductiveInvariantProver
                             var nowProved = failing.Where(f => survivors.Any(s => s.Name == f.Name)).ToList();
                             if (nowProved.Count > 0)
                             {
-                                var enc = EncodeActor(actor, survivors, []);
+                                var enc = EncodeActor(actor, survivors, [], allowOneShot: false);
                                 foreach (var f in nowProved)
                                     lemmasFor[f.Name] = LemmaClosure(actor, enc, survivors, f);
                             }
@@ -886,7 +958,8 @@ public static class InductiveInvariantProver
             foreach (var h in enc.Handlers)
             {
                 var assumptions = set.Where(p => enc.Indicators.ContainsKey(p.Name)).Select(p => enc.Indicators[p.Name]).Append(h.Goals[target.Name]).ToList();
-                if (CheckSatWith(enc.Encoder, assumptions) != SmtSat.Sat) continue;
+                var sat = enc.OneShot ? CheckSatOneShot(enc, assumptions) : CheckSatWith(enc.Encoder, assumptions);
+                if (sat != SmtSat.Sat) continue;
                 var universe = Universe(actor);
                 var pre = ReadValues(enc.Script, enc.Pre.Select(kv => (kv.Key, kv.Value)), universe);
                 var keyName = actor.KeyBy?.Name ?? "key";
@@ -986,7 +1059,7 @@ public static class InductiveInvariantProver
                 note += " (The bounded search explores atomic schedules only; with reentrancy the CTI may still be reachable through interleaved turns.)";
             try
             {
-                Session.Reset();
+                Session.Reset(produceUnsatCores: false);
                 var script = new SmtScript();
                 var enc = new SymbolicEncoder(spec, script, solver.Kind != "cvc5");
                 var key = enc.Fresh(SSort.Str, "key");
@@ -1229,16 +1302,16 @@ public static class InductiveInvariantProver
                 foreach (var actor in actors)
                 {
                     var proven = _inductiveSets.GetValueOrDefault(actor.Name) ?? [];
-                    var r = CheckEmits(actor, g, proven, out var cti, out var count, out _);
+                    var r = CheckEmits(actor, g, proven, out var cti, out var count, out _, out var ctiUsesState);
                     sites += count;
-                    if (r == SmtSat.Sat && options.Strengthen)
+                    if (r == SmtSat.Sat && options.Strengthen && ctiUsesState)
                     {
                         var strong = StrengthenedSet(actor);
                         if (strong.Count > proven.Count)
                         {
                             try
                             {
-                                var r2 = CheckEmits(actor, g, strong, out var cti2, out _, out var lemmas);
+                                var r2 = CheckEmits(actor, g, strong, out var cti2, out _, out var lemmas, out _);
                                 if (r2 == SmtSat.Unsat) { r = r2; usedLemmas.AddRange(lemmas); }
                                 else cti = cti2 ?? cti;
                             }
@@ -1298,15 +1371,48 @@ public static class InductiveInvariantProver
             return result;
         }
 
-        private SmtSat CheckEmits(ActorDecl actor, DomainContract g, List<Pred> hypotheses, out CtiReport? cti, out int sites, out List<string> lemmas)
+        private static bool HandlerReadsState(ActorDecl actor, ActorHandler h)
+        {
+            if (actor.StateFields.Count == 0) return false;
+            var stateFields = actor.StateFields.Select(f => f.Name).ToHashSet(StringComparer.Ordinal);
+            static bool ExprReads(Expr e, HashSet<string> fields) => e switch
+            {
+                IdentExpr id => fields.Contains(id.Name),
+                MemberExpr m => ExprReads(m.Target, fields),
+                UnaryExpr u => ExprReads(u.Operand, fields),
+                BinaryExpr b => ExprReads(b.Left, fields) || ExprReads(b.Right, fields),
+                CallExpr c => c.Args.Any(a => ExprReads(a, fields)),
+                SetLiteralExpr s => s.Elements.Any(x => ExprReads(x, fields)),
+                _ => false
+            };
+            static bool StmtsRead(IEnumerable<ActorStmt> stmts, HashSet<string> fields) => stmts.Any(s => s switch
+            {
+                RequireStmt r => ExprReads(r.Condition, fields),
+                StashUntilStmt su => ExprReads(su.Condition, fields),
+                AssignStmt a => (a.SetAdd && fields.Contains(a.TargetField)) || ExprReads(a.Value, fields),
+                LetDecideStmt ld => ld.Args.Any(a => ExprReads(a, fields)),
+                LetJudgeStmt lj => lj.Args.Any(a => ExprReads(a, fields)),
+                LetExternStmt le => le.Args.Any(a => ExprReads(a, fields)),
+                LetCallStmt lc => lc.Args.Any(a => ExprReads(a, fields)),
+                EmitStmt em => em.Args.Any(a => ExprReads(a, fields)),
+                RequestApprovalStmt ra => ExprReads(ra.RolesExpr, fields),
+                IfStmt i => ExprReads(i.Condition, fields) || StmtsRead(i.ThenBranch, fields) || StmtsRead(i.ElseBranch, fields),
+                _ => false
+            });
+            return StmtsRead(h.Body, stateFields);
+        }
+
+        private SmtSat CheckEmits(ActorDecl actor, DomainContract g, List<Pred> hypotheses, out CtiReport? cti, out int sites, out List<string> lemmas, out bool ctiUsesState)
         {
             cti = null;
             sites = 0;
             lemmas = [];
+            ctiUsesState = true;
             var enc = EncodeActor(actor, hypotheses, []);
             var all = hypotheses.Where(p => enc.Indicators.ContainsKey(p.Name)).ToList();
             var assumptions = all.Select(p => enc.Indicators[p.Name]).ToList();
             var deps = new HashSet<string>(StringComparer.Ordinal);
+            bool hasCandidateLemmas = all.Any(p => !p.Original);
             foreach (var h in enc.Handlers)
             {
                 foreach (var site in h.Run.Emits.Where(e => e.MsgType == g.MsgType))
@@ -1317,17 +1423,32 @@ public static class InductiveInvariantProver
                     var ok = enc.Encoder.EncodeMessagePredicate(g.Predicate, g.QuantifierVar, payload);
                     var goal = enc.Script.Fresh($"emitgoal_h{h.Index}_{site.Ordinal}", "Bool");
                     enc.Script.Assert($"(= {goal} (and {h.Guard} {site.PathCondition} (or (not {ok}) {h.Run.Untrusted})))");
-                    Session.Send(enc.Script.Flush());
-                    var r = Session.CheckSat(assumptions.Append(goal).ToList());
-                    if (r == SmtSat.Unsat)
+                    SmtSat r;
+                    if (enc.OneShot || (enc.Script.UsesFp && solver.Kind != "cvc5"))
                     {
-                        var byInd = all.ToDictionary(p => enc.Indicators[p.Name], p => p, StringComparer.Ordinal);
-                        foreach (var lit in Session.GetUnsatCore())
-                            if (byInd.TryGetValue(lit, out var p) && !p.Original) deps.Add(LemmaText(actor, p));
-                        continue;
+                        r = CheckSatOneShot(enc, assumptions.Append(goal));
+                        if (r == SmtSat.Unsat)
+                        {
+                            if (hasCandidateLemmas)
+                                foreach (var p in all.Where(p => !p.Original)) deps.Add(LemmaText(actor, p));
+                            continue;
+                        }
+                    }
+                    else
+                    {
+                        Session.Send(enc.Script.Flush());
+                        r = Session.CheckSat(assumptions.Append(goal).ToList());
+                        if (r == SmtSat.Unsat)
+                        {
+                            var byInd = all.ToDictionary(p => enc.Indicators[p.Name], p => p, StringComparer.Ordinal);
+                            foreach (var lit in Session.GetUnsatCore())
+                                if (byInd.TryGetValue(lit, out var p) && !p.Original) deps.Add(LemmaText(actor, p));
+                            continue;
+                        }
                     }
                     if (r == SmtSat.Sat)
                     {
+                        ctiUsesState = HandlerReadsState(actor, h.Handler);
                         var universe = Universe(actor);
                         var pre = ReadValues(enc.Script, enc.Pre.Select(kv => (kv.Key, kv.Value)), universe);
                         var msg = ReadValues(enc.Script, h.Payload.Fields!.Select(kv => ($"{h.Handler.ParamName}.{kv.Key}", kv.Value)), universe);
@@ -1365,7 +1486,7 @@ public static class InductiveInvariantProver
                         return new InductionObligation("assumption", subject, InductionStatus.Undischarged,
                             $"Relies on {p.Name}.{unproven.Contract.Name}, which is not proven.");
 
-                    Session.Reset();
+                    Session.Reset(produceUnsatCores: false);
                     var script = new SmtScript();
                     var enc = new SymbolicEncoder(spec, script, solver.Kind != "cvc5");
                     var msg = enc.FreshPayload(_messages.GetValueOrDefault(m), "m");

@@ -268,3 +268,85 @@ def test_value_types_restore_declared_types_and_batches_persist_set_payloads() -
     entry = _deserialize_entry(json.loads(wire))
     assert entry.pending_batches[0]["effects"][0]["envelope"]["payload"]["tags"] == ["a", "b"]
     assert coerce_payload(messages, "M", entry.state.stashed_envelopes[0].payload)["tags"] == {"a", "b"}
+
+
+def test_extern_and_tool_int_return_values_validated_in_kernel() -> None:
+    bundle = {
+        "orgName": "ReturnCheck",
+        "orgVersion": "0.1.0",
+        "ir": {
+            "name": "ReturnCheck",
+            "version": "0.1.0",
+            "enums": [],
+            "messages": [
+                {"name": "RunExtern", "fields": [{"name": "id", "typeName": "Id"}]},
+                {"name": "RunTool", "fields": [{"name": "id", "typeName": "Id"}]},
+            ],
+            "tools": [{
+                "name": "CalcTool",
+                "effect": "ReadOnly",
+                "opDecls": [{"name": "compute", "params": [{"name": "x", "typeName": "Int"}], "returnType": "Int"}],
+            }],
+            "externFns": [{
+                "name": "calc",
+                "params": [{"name": "x", "typeName": "Int"}],
+                "returnType": "Int",
+                "ensures": None,
+            }],
+            "memories": [],
+            "memoryGroups": [],
+            "judges": [],
+            "decisions": [],
+            "roles": [],
+            "agents": [],
+            "policies": [],
+            "verifications": [],
+            "actors": [{
+                "name": "Worker",
+                "keyBy": {"name": "id", "typeName": "Id"},
+                "stateFields": [{"name": "total", "typeName": "Int", "defaultValue": {"$type": "lit", "value": 0}}],
+                "memoryGroups": [],
+                "handlers": [
+                    {
+                        "handlerKind": "on",
+                        "msgType": "RunExtern",
+                        "paramName": "m",
+                        "allowedSources": ["Client"],
+                        "body": [
+                            {"$type": "let_extern", "varName": "r", "externName": "calc", "args": [{"$type": "lit", "value": 1}]},
+                            {"$type": "assign", "targetField": "total", "value": {"$type": "ident", "name": "r"}},
+                        ],
+                    },
+                    {
+                        "handlerKind": "on",
+                        "msgType": "RunTool",
+                        "paramName": "m",
+                        "allowedSources": ["Client"],
+                        "body": [
+                            {"$type": "let_call", "varName": "r", "toolName": "CalcTool", "opName": "compute", "args": [{"$type": "lit", "value": 1}]},
+                            {"$type": "assign", "targetField": "total", "value": {"$type": "ident", "name": "r"}},
+                        ],
+                    },
+                ],
+            }],
+        },
+    }
+    kernel = PythonOrgStepKernel(bundle)
+    for msg_type in ("RunExtern", "RunTool"):
+        for bad in (3_000_000_000, -3_000_000_000, 1.5, "7", True):
+            st = kernel.create_initial_state("Worker")
+            sess = kernel.begin_turn("Worker", "k1", st, OrgEnvelope(f"e_{msg_type}_{bad}", "c1", "Client", "Worker", msg_type, {"id": "k1"}))
+            step = sess.advance()
+            assert step["outcome"] == "need_effect"
+            res = sess.resume(step["continuation_id"], bad)
+            assert res["outcome"] == "contract_violation"
+            assert res["code"] == "RETURN_TYPE_VIOLATION"
+
+        # Integral float within int32 coerces cleanly to int.
+        st = kernel.create_initial_state("Worker")
+        sess = kernel.begin_turn("Worker", "k1", st, OrgEnvelope(f"e_ok_{msg_type}", "c1", "Client", "Worker", msg_type, {"id": "k1"}))
+        step = sess.advance()
+        res = sess.resume(step["continuation_id"], 5.0)
+        assert res["outcome"] == "committed"
+        assert res["state"].fields["total"] == 5 and type(res["state"].fields["total"]) is int
+

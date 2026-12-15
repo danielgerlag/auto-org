@@ -540,16 +540,33 @@ public sealed partial class IngressInboxTests
                     spec.Agents.Single(a => a.Name == name).ThreadByField is { Length: > 0 } f ? f : null);
         }
 
+        var actors = spec.Actors.ToDictionary(a => a.Name, StringComparer.Ordinal);
+        ClusterPeer[] ring = [new("pod-a", "http://10.0.0.1:8080"), new("pod-b", "http://10.0.0.2:8080")];
         var vectors = doc.RootElement.GetProperty("vectors").EnumerateArray().ToList();
         Assert.True(vectors.Count >= 25);
         foreach (var v in vectors)
         {
+            var target = v.GetProperty("target").GetString()!;
             var payload = v.GetProperty("payload").EnumerateObject().ToDictionary(p => p.Name, p => InboxEntryCodec.UnwrapValue(p.Value), StringComparer.Ordinal);
-            string Lane() => IngressLane.For(spec, v.GetProperty("target").GetString()!, payload, v.GetProperty("envelopeId").GetString()!, v.GetProperty("correlationId").GetString()!);
+            string Lane() => IngressLane.For(spec, target, payload, v.GetProperty("envelopeId").GetString()!, v.GetProperty("correlationId").GetString()!);
             if (v.TryGetProperty("error", out _))
                 Assert.Throws<ArgumentException>(Lane);
             else
-                Assert.True(v.GetProperty("lane").GetString() == Lane(), $"{v.GetProperty("name").GetString()}: expected {v.GetProperty("lane").GetString()}, got {Lane()}");
+            {
+                var actualLane = Lane();
+                Assert.True(v.GetProperty("lane").GetString() == actualLane, $"{v.GetProperty("name").GetString()}: expected {v.GetProperty("lane").GetString()}, got {actualLane}");
+                if (v.TryGetProperty("actorKey", out var ak))
+                {
+                    var expectedKey = ak.GetString()!;
+                    var actor = actors[target];
+                    var actualKey = OrgStepKernel.ResolveEntityKey(actor, payload);
+                    Assert.Equal(expectedKey, actualKey);
+                    Assert.Equal(expectedKey, IngressLane.DecodeLengthPrefixed(actualLane)[2]);
+                    if (actor.KeyBy is not null && payload.TryGetValue(actor.KeyBy.Name, out var rawVal))
+                        Assert.Equal(expectedKey, OrgStepKernel.ResolveEntityKeyFromValue(actor, rawVal));
+                    Assert.Equal(OrgClusterRouter.PickOwner(target, expectedKey, ring), OrgClusterRouter.PickOwner(target, actualKey, ring));
+                }
+            }
         }
         Assert.Equal(["5:actor", "x"], IngressLane.DecodeLengthPrefixed("7:5:actor;1:x"));
         Assert.Equal("Keyed", IngressLane.TargetOf("5:actor;5:Keyed;5:a;3:b"));
