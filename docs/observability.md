@@ -165,3 +165,15 @@ Stop and remove containers when finished:
 ```bash
 docker compose -f infra/docker-compose.emulators.yml --profile cosmos down -v
 ```
+
+### Foundry model integration with llm-mock
+
+The emulator suite runs the same Foundry-backed agent in .NET and Python using a pinned, local [llm-mock](https://llm-mock.dev/) container. Its test-only gateway requests a tool call on the first model request and lets the follow-up complete normally. The agent's tool emits a message to an actor, and both tests check the actor's output. No hosted LLM or real API key is needed.
+
+Run just these tests from the repository root:
+
+```bash
+docker compose -f infra/docker-compose.emulators.yml up -d --wait llm-mock-gateway
+AUTOORG_RUN_EMULATORS=1 dotnet test tests/AutoOrg.Tests/AutoOrg.Tests.csproj --filter FullyQualifiedName~LlmMockIntegrationTests
+AUTOORG_RUN_EMULATORS=1 python -m pytest src/langgraph/tests/test_llm_mock_integration.py
+```
