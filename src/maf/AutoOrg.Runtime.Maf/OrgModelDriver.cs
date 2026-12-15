@@ -6,6 +6,17 @@ using Microsoft.Extensions.AI;
 
 namespace AutoOrg.Runtime.Maf;
 
+/// <summary>
+/// Implemented by provider exceptions that distinguish retryable throttling/availability failures
+/// (e.g. HTTP 429, ThrottlingException, HTTP 503 ServiceUnavailable) from non-retryable model errors.
+/// </summary>
+public interface ITransientModelError
+{
+    bool IsTransient { get; }
+    string ErrorCode { get; }
+    int? StatusCode { get; }
+}
+
 public readonly record struct HarnessBudgetSnapshot(long InputTokens, long OutputTokens, string? ExceededReason);
 
 public sealed class PreparedModelAgent

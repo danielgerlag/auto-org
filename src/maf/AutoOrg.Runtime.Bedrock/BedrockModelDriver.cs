@@ -80,6 +80,16 @@ public sealed class BedrockChatDriver : IOrgModelDriver
             && endpoint.StartsWith("http://", StringComparison.OrdinalIgnoreCase))
             throw new OrgBindingsValidationException(
                 $"[bedrock].endpoint_url '{endpoint}' uses http://, but a Bedrock API key is only sent over https://.");
+        var rawRetryMode = (config.ProviderValue("bedrock", "retry_mode") ?? "").Trim();
+        if (rawRetryMode.Length > 0 && !rawRetryMode.Contains("${", StringComparison.Ordinal)
+            && AmazonBedrockConverseClient.ParseRetryMode(rawRetryMode) is null)
+            throw new OrgBindingsValidationException(
+                $"[bedrock].retry_mode '{rawRetryMode}' is invalid. Expected 'adaptive' or 'standard'.");
+        var rawMaxRetries = (config.ProviderValue("bedrock", "max_retries") ?? "").Trim();
+        if (rawMaxRetries.Length > 0 && !rawMaxRetries.Contains("${", StringComparison.Ordinal)
+            && (!int.TryParse(rawMaxRetries, out var maxRetries) || maxRetries < 0))
+            throw new OrgBindingsValidationException(
+                $"[bedrock].max_retries '{rawMaxRetries}' must be a non-negative integer.");
     }
 
     public IChatClient? TryCreateChatClient(ModelTierBinding tier)
