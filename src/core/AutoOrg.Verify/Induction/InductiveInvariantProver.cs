@@ -276,7 +276,10 @@ public static class InductiveInvariantProver
     }
 
     internal static string? DomainOf(OrgSpec spec, string actorOrAgent)
-        => spec.Domains.FirstOrDefault(d => d.Actors.Contains(actorOrAgent) || d.Agents.Contains(actorOrAgent))?.Name;
+        => spec.Domains.FirstOrDefault(d => Members(d).Contains(actorOrAgent))?.Name;
+
+    /// <summary>Every principal name a domain lists, under `actors:` or `agents:`.</summary>
+    private static HashSet<string> Members(DomainDecl d) => d.Actors.Concat(d.Agents).ToHashSet(StringComparer.Ordinal);
 
     private static void PropagateAssumptionFailures(OrgSpec spec, List<InductionObligation> obligations, Dictionary<string, HashSet<string>> applied)
     {
@@ -293,7 +296,7 @@ public static class InductiveInvariantProver
                 IEnumerable<string> actors = o.Kind switch
                 {
                     "invariant" => [o.Subject.Split('.')[0]],
-                    "guarantee" => spec.Domains.FirstOrDefault(d => d.Name == o.Subject.Split('.')[0])?.Actors ?? [],
+                    "guarantee" => spec.Domains.FirstOrDefault(d => d.Name == o.Subject.Split('.')[0]) is { } gd ? Members(gd) : [],
                     _ => []
                 };
                 var broken = actors.SelectMany(a => applied.GetValueOrDefault(a) ?? []).Where(failedAssumptions.Contains).Distinct().ToList();
@@ -502,6 +505,7 @@ public static class InductiveInvariantProver
             Session.Reset();
             var script = new SmtScript();
             var enc = new SymbolicEncoder(spec, script, solver.Kind != "cvc5");
+            enc.InitialState(actor); // the encoded state space must contain the actual initial state
             var pre = enc.FreshState(actor, "pre");
             var key = enc.Fresh(SSort.Str, "key");
 
@@ -677,6 +681,17 @@ public static class InductiveInvariantProver
             var results = new List<InductionObligation>();
             var quantVar = invariants.FirstOrDefault()?.QuantVar ?? "x";
 
+            // The step case ranges over values of the declared field types; a default outside them (the runtime does
+            // not coerce defaults) starts the actor in a state the induction never considers.
+            if (InitialStateOutsideEncoding(actor) is { } outside)
+            {
+                foreach (var inv in invariants)
+                    results.Add(new InductionObligation("invariant", $"{actor.Name}.{inv.Name}", InductionStatus.Unsupported,
+                        "The initial state lies outside the encoded state space: " + outside));
+                _inductiveSets[actor.Name] = [];
+                return results;
+            }
+
             // Base case: concrete evaluation on the initial (default) state, exactly as the runtime would.
             var initial = ActorInstanceState.CreateInitial(actor);
             var baseOk = new List<Pred>();
@@ -815,6 +830,19 @@ public static class InductiveInvariantProver
                     if (visited.Add(dep)) queue.Enqueue(set.First(s => s.Name == dep));
             }
             return set.Where(s => !s.Original && visited.Contains(s.Name)).Select(s => LemmaText(actor, s)).ToList();
+        }
+
+        private string? InitialStateOutsideEncoding(ActorDecl actor)
+        {
+            try
+            {
+                new SymbolicEncoder(spec, new SmtScript()).InitialState(actor);
+                return null;
+            }
+            catch (EncodingUnsupportedException ex)
+            {
+                return ex.Message;
+            }
         }
 
         private bool EvalOnInitial(Pred p, ActorInstanceState initial)
@@ -1179,13 +1207,16 @@ public static class InductiveInvariantProver
             if (!dom.ExportsMsgs.Contains(g.MsgType))
                 Notes.Add($"{subject}: guarantee on {g.MsgType}, which {domain} does not list in `exports`.");
 
-            var agentEmitters = spec.Agents.Where(a => dom.Agents.Contains(a.Name) && a.Emits.Any(e => e.MsgType == g.MsgType)).ToList();
+            // Membership is by name, whichever list names the principal: senders are matched to domains the same way
+            // (DomainOf), so every actor and agent a domain lists must have its emits checked.
+            var members = Members(dom);
+            var agentEmitters = spec.Agents.Where(a => members.Contains(a.Name) && a.Emits.Any(e => e.MsgType == g.MsgType)).ToList();
             if (agentEmitters.Count > 0)
                 return new InductionObligation("guarantee", subject, InductionStatus.Violated,
                     $"{g.MsgType} is emitted by agent(s) {string.Join(", ", agentEmitters.Select(a => a.Name))}; LLM-produced payloads are unconstrained, " +
                     "so the guarantee cannot hold. Route the message through a deterministic actor that validates it.");
 
-            var actors = spec.Actors.Where(a => dom.Actors.Contains(a.Name) && EmitsMessage(a, g.MsgType)).ToList();
+            var actors = spec.Actors.Where(a => members.Contains(a.Name) && EmitsMessage(a, g.MsgType)).ToList();
             int sites = 0;
             var usedLemmas = new List<string>();
             try

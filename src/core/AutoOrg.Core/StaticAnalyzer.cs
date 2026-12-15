@@ -214,9 +214,23 @@ public static class StaticAnalyzer
         {
             var msgNames = spec.Messages.Select(m => m.Name).ToHashSet(StringComparer.Ordinal);
             var memMap = spec.Memories.ToDictionary(m => m.Name, StringComparer.Ordinal);
+            var actorNames = spec.Actors.Select(a => a.Name).ToHashSet(StringComparer.Ordinal);
+            var agentNames = spec.Agents.Select(a => a.Name).ToHashSet(StringComparer.Ordinal);
+
+            // AORG023: domain membership (which domain vouches for a sender's emits) is by name, so it must be unambiguous.
+            foreach (var name in actorNames.Intersect(agentNames, StringComparer.Ordinal))
+                diags.Add(new StaticDiagnostic("ERROR", "AORG023",
+                    $"'{name}' is declared as both an actor and an agent; domain membership and message senders would be ambiguous."));
 
             foreach (var d in spec.Domains)
             {
+                foreach (var a in d.Actors.Where(a => !actorNames.Contains(a) && agentNames.Contains(a)))
+                    diags.Add(new StaticDiagnostic("ERROR", "AORG023",
+                        $"Domain '{d.Name}' lists agent '{a}' under `actors:`; list it under `agents:`."));
+                foreach (var a in d.Agents.Where(a => !agentNames.Contains(a) && actorNames.Contains(a)))
+                    diags.Add(new StaticDiagnostic("ERROR", "AORG023",
+                        $"Domain '{d.Name}' lists actor '{a}' under `agents:`; list it under `actors:`."));
+
                 foreach (var m in d.ExportsMsgs.Concat(d.ImportsMsgs))
                 {
                     if (!msgNames.Contains(m))
