@@ -49,7 +49,11 @@ public sealed record ProofBoundsRecord(
     IReadOnlyDictionary<string, string>? DerivedDomains = null,
     IReadOnlyList<string>? Reductions = null,
     IReadOnlyList<string>? LimitsHit = null,
-    IReadOnlyDictionary<string, int>? ActorKeyCounts = null);
+    IReadOnlyDictionary<string, int>? ActorKeyCounts = null)
+{
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyDictionary<string, string>? EffectiveLimits { get; init; }
+}
 
 /// <summary>
 /// One verification engine run that contributed to a certificate. <c>FuzzValidatedFragment</c> applies to unbounded
@@ -66,7 +70,11 @@ public sealed record ProofEngineRun(
     int DecisionsChecked,
     int DecisionsSkipped,
     string Detail,
-    bool? FuzzValidatedFragment = null);
+    bool? FuzzValidatedFragment = null)
+{
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyList<string>? BoundedOnly { get; init; }
+}
 
 public sealed record ProofCoverage(
     int VerifyBlocks,
@@ -95,6 +103,12 @@ public sealed record ProofPropertyResult(
     string? Scope = null,
     bool? FuzzValidated = null)
 {
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? InductionStatus { get; init; }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Detail { get; init; }
+
     public bool IsUnbounded => string.Equals(Scope, ProofScopes.Unbounded, StringComparison.Ordinal);
 
     /// <summary>An unbounded proof that counts toward `strict_formal`: proved, and inside the fuzz-validated fragment.</summary>
@@ -440,7 +454,11 @@ public static class ProofSigning
     /// Nothing outside the signed payload is trusted.
     /// </summary>
     public static ProofCertificate? TryOpen(DsseEnvelope? envelope, IReadOnlyList<ProofVerificationKey> trustedKeys, out string error)
+        => TryOpen(envelope, trustedKeys, out error, out _);
+
+    internal static ProofCertificate? TryOpen(DsseEnvelope? envelope, IReadOnlyList<ProofVerificationKey> trustedKeys, out string error, out string keyId)
     {
+        keyId = "";
         error = "";
         if (envelope is null) { error = "attestation carries no signed certificate envelope"; return null; }
         if (trustedKeys.Count == 0) { error = "no trusted proof keys are configured"; return null; }
@@ -467,6 +485,7 @@ public static class ProofSigning
                 if (!string.IsNullOrEmpty(s.Keyid) && !string.Equals(s.Keyid, k.KeyId, StringComparison.Ordinal)) continue;
                 if (k.Key.VerifyData(pae, sig, HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence))
                 {
+                    keyId = k.KeyId;
                     verified = true;
                     break;
                 }

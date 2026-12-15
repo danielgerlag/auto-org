@@ -380,6 +380,7 @@ public static class AorgCliRunner
             return 1;
         }
         stdout.WriteLine($"{t.Cyan("[STATIC]")} {t.Pass()} {t.Dim($"({diags.Count} warning(s))")}");
+        if (backend != "induction") AssuranceReport.DeclaredAssumptions(stdout, spec);
 
         var decProofs = DecisionIntervalProver.VerifyAll(spec);
         foreach (var dp in decProofs)
@@ -409,12 +410,14 @@ public static class AorgCliRunner
 
             var rep = OrgModelChecker.Verify(spec, v, failOnVacuity: failOnVacuity);
             stdout.WriteLine($"{t.Cyan("[MODEL]")}  {v.Name}: {(rep.Passed ? t.Pass() : t.Fail())} {t.Dim($"(states={rep.ExploredStates}, transitions={rep.TransitionsExplored}, {rep.ElapsedMs}ms)")}");
+            AssuranceReport.Model(stdout, v, rep, showDomains);
             if (rep.Coverage is { } cov)
             {
                 var keysPart = cov.ActorKeyCounts is { Count: > 0 } ak
                     ? " keys=" + string.Join(",", ak.OrderBy(kv => kv.Key, StringComparer.Ordinal).Select(kv => $"{kv.Key}:{kv.Value}"))
                     : "";
-                stdout.WriteLine($"{t.Cyan("[COVER]")}  handlers={cov.HandlersCompleted}/{cov.HandlersTotal} branches={cov.BranchesTaken}/{cov.BranchesTotal} decision_rows={cov.DecisionRowsHit}/{cov.DecisionRowsTotal} vacuous_invariants={cov.VacuousInvariants.Count}{keysPart}");
+                var vacuity = rep.ExploredAllStates ? $"vacuous_invariants={cov.VacuousInvariants.Count}" : "partial exploration; vacuity unknown";
+                stdout.WriteLine($"{t.Cyan("[COVER]")}  handlers={cov.HandlersCompleted}/{cov.HandlersTotal} branches={cov.BranchesTaken}/{cov.BranchesTotal} decision_rows={cov.DecisionRowsHit}/{cov.DecisionRowsTotal} {vacuity}{keysPart}");
             }
             foreach (var r in rep.Reductions ?? [])
                 stdout.WriteLine($"{t.Cyan("[REDUCE]")} {r}");
@@ -457,7 +460,13 @@ public static class AorgCliRunner
             }
             if (!rep.Passed)
             {
-                stderr.WriteLine($"{et.Fail("VIOLATION:")} [{rep.FailureKind}] {et.Bold(rep.ViolatedProperty ?? "")}");
+                var verdict = rep.FailureKind switch
+                {
+                    "StateLimitExceeded" => "INCONCLUSIVE:",
+                    "Vacuity" => "VACUOUS:",
+                    _ => "VIOLATION:"
+                };
+                stderr.WriteLine($"{et.Fail(verdict)} [{rep.FailureKind}] {et.Bold(rep.ViolatedProperty ?? "")}");
                 var why = OrgModelChecker.ExplainViolation(spec, v, rep);
                 if (rep.CounterexampleTrace is not null)
                     CounterexampleRenderer.Render(stderr, et, rep.CounterexampleTrace, why, rep.LoopStartIndex);
@@ -519,15 +528,17 @@ public static class AorgCliRunner
             }
         }
 
+        if (spec.Verifications.Count == 0)
+            stdout.WriteLine("  No verify blocks: no bounded properties checked. Add a verify block to check invariants or liveness.");
         if (backend == "induction")
         {
-            stdout.WriteLine(t.Dim("  Bounded checks above passed; running unbounded inductive proofs..."));
+            stdout.WriteLine(t.Dim("  Running unbounded inductive proofs..."));
             if (ProveCommand.Run(spec, ProveCommand.ParseOptions(args, GetOption, stderr), stdout, stderr, t, et, json: false) != 0)
                 return 1;
         }
 
         totalSw.Stop();
-        stdout.WriteLine($"{t.BoldGreen("[OK]")}     All verification checks passed. {t.Dim($"({totalSw.ElapsedMilliseconds}ms)")}");
+        stdout.WriteLine($"{t.BoldGreen("[OK]")}     Verification completed. {t.Dim($"({totalSw.ElapsedMilliseconds}ms)")}");
         return 0;
     }
 
@@ -570,6 +581,14 @@ public static class AorgCliRunner
         if (!result.Passed)
         {
             foreach (var f in result.Failures) stderr.WriteLine(et.Fail(f));
+            if (result.FailedModel is { } model)
+                AssuranceReport.Model(stderr, spec.Verifications.First(v => v.Name == model.VerifyName), model);
+            if (result.FailedInduction is { } induction)
+            {
+                if (spec.Verifications.Count > 0)
+                    stdout.WriteLine("  Finite BFS checks passed, but induction found a violation. No certificate issued.");
+                ProveCommand.PrintReport(spec, induction, new(), stdout, stderr, t, et);
+            }
             return 1;
         }
 
@@ -579,6 +598,7 @@ public static class AorgCliRunner
         {
             stderr.WriteLine($"{et.Fail("[NOT STRICT]")} --strict requires a strict_formal certificate:");
             foreach (var b in blockers) stderr.WriteLine($"  - {b}");
+            AssuranceReport.Certificate(stderr, spec, cert);
             return 1;
         }
 
@@ -591,7 +611,8 @@ public static class AorgCliRunner
         stdout.WriteLine($"  {t.Dim("contract_sha256:")} {bundle.ContractSha256}");
         stdout.WriteLine($"  {t.Dim("law_sha256     :")} {bundle.LawSha256}");
         stdout.WriteLine($"  {t.Dim("ir_sha256      :")} {cert.IrSha256}");
-        stdout.WriteLine($"  {t.Dim("attestation    :")} {t.Cyan(cert.Tier)} {t.Dim($"(engine={cert.Engine}, {cert.Coverage.ExploredStates} states, {cert.Coverage.PropertiesChecked} properties, {cert.Coverage.DecisionsTotal} decision table(s))")}");
+        stdout.WriteLine($"  {t.Dim("attestation    :")} {t.Cyan(cert.Tier)} {t.Dim($"(completed engines={cert.Engine}, {cert.Coverage.DecisionsTotal} decision table(s))")}");
+        AssuranceReport.Certificate(stdout, spec, cert);
         stdout.WriteLine($"  {t.Dim("signature      :")} {(bundle.Attestation?.Envelope is { } env ? $"DSSE ECDSA-P256 keyid={env.Signatures[0].Keyid[..16]}..." : "unsigned (StrictFormal runtimes must re-verify on load)")}");
         if (blockers.Count > 0)
         {
@@ -655,9 +676,10 @@ public static class AorgCliRunner
 
         var json = await File.ReadAllTextAsync(args[0]);
         OrgBundle bundle;
+        AcceptedProof? accepted;
         try
         {
-            bundle = OrgBundle.FromManifestJson(json, policy, trust);
+            bundle = OrgBundle.FromManifestJson(json, policy, trust, out accepted);
         }
         catch (OrgBundleIntegrityException ex)
         {
@@ -671,12 +693,26 @@ public static class AorgCliRunner
         stdout.WriteLine($"  {t.Dim("law_sha256        :")} {bundle.LawSha256}");
         stdout.WriteLine($"  {t.Dim("ir_sha256         :")} {ir}");
         stdout.WriteLine($"  {t.Dim("abstraction_sha256:")} {abstraction}");
-        if (bundle.Attestation?.Certificate is { } cert)
+        var supplied = bundle.Attestation?.Certificate;
+        stdout.WriteLine($"  Supplied (informational): {(supplied is null ? "no certificate copy" : $"tier={supplied.Tier} engine={supplied.Engine}")}; " +
+            $"{bundle.Attestation?.Envelope?.Signatures?.Count ?? 0} DSSE signature(s)");
+        if (accepted is null)
         {
-            stdout.WriteLine($"  {t.Dim("certificate       :")} tier={cert.Tier} engine={cert.Engine} verifier={cert.Verifier.Tool}/{cert.Verifier.Version}");
-            stdout.WriteLine($"  {t.Dim("coverage          :")} {cert.Coverage.VerifyBlocks} verify block(s), {cert.Coverage.PropertiesChecked} properties, {cert.Coverage.ExploredStates} states, {cert.Coverage.DecisionsSkipped} skipped decision(s)");
+            stdout.WriteLine(policy == ProofPolicy.DevBfs
+                ? "  Accepted on attestation only; no trusted signature or local proof required."
+                : "  Integrity checks only; proof policy disabled.");
+            return 0;
         }
-        stdout.WriteLine($"  {t.Dim("signature         :")} {(bundle.Attestation?.Envelope is { } env ? $"{env.Signatures.Count} DSSE signature(s), keyid {env.Signatures.FirstOrDefault()?.Keyid}" : "none")}");
+        if (accepted is AcceptedProof.Signed signed)
+            stdout.WriteLine($"  Accepted evidence: trusted DSSE signature (keyid={signed.KeyId})");
+        else if (accepted is AcceptedProof.Reverified local)
+        {
+            if (local.SignatureFailure is { } reason) stdout.WriteLine($"  Not accepted: {reason}");
+            stdout.WriteLine("  Accepted evidence: local BFS re-verification (not the supplied certificate)");
+        }
+        var cert = accepted.Certificate;
+        stdout.WriteLine($"  {t.Dim("certificate       :")} tier={cert.Tier} completed engines={cert.Engine} verifier={cert.Verifier.Tool}/{cert.Verifier.Version}");
+        AssuranceReport.Certificate(stdout, bundle.Spec, cert);
         return 0;
     }
 

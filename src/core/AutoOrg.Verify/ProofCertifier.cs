@@ -9,6 +9,8 @@ namespace AutoOrg.Verify;
 public sealed record ProofCertificationResult(ProofCertificate? Certificate, IReadOnlyList<string> Failures)
 {
     public bool Passed => Certificate is not null && Failures.Count == 0;
+    public VerificationReport? FailedModel { get; init; }
+    public InductionReport? FailedInduction { get; init; }
 }
 
 /// <summary>
@@ -76,35 +78,18 @@ public static class ProofCertifier
             truncated |= rep.FailureKind == "StateLimitExceeded";
             if (!rep.Passed)
             {
-                failures.Add($"[MODEL FAIL] {v.Name}: {rep.ViolatedProperty}");
-                return new(null, failures);
+                failures.Add($"[MODEL FAIL] {v.Name}: [{rep.FailureKind}] {rep.ViolatedProperty}");
+                return new(null, failures) { FailedModel = rep };
             }
             bfsStates += rep.ExploredStates;
             bfsTrans += rep.TransitionsExplored;
-            bounds.Add(new ProofBoundsRecord(
-                v.Name,
-                v.Bounds.OrderBy(kv => kv.Key, StringComparer.Ordinal)
-                    .ToDictionary(kv => kv.Key, kv => (IReadOnlyList<string>)kv.Value.Select(BoundValue).ToList(), StringComparer.Ordinal),
-                v.ExternalEmits.Select(e => $"{e.ExternalName}:{e.MsgType}->{e.TargetActor}").ToList(),
-                v.Invariants.Select(i => i.Name).ToList(),
-                v.Temporals.Select(t => t.Name).ToList(),
-                AutoDomains: !(v.Bounds.TryGetValue(ValueDomains.AutoDomainsBound, out var ad) && ad.Count > 0 && !ExprEvaluator.ToBool(ad[0])),
-                DerivedDomains: rep.DerivedDomains is { } dd ? new SortedDictionary<string, string>(dd.ToDictionary(), StringComparer.Ordinal) : null,
-                Reductions: rep.Reductions ?? [],
-                LimitsHit: (rep.Warnings ?? []).Where(w => w.StartsWith("Bound: ", StringComparison.Ordinal)).Select(w => w["Bound: ".Length..]).ToList(),
-                ActorKeyCounts: rep.Coverage?.ActorKeyCounts is { Count: > 0 } ak ? new SortedDictionary<string, int>(ak.ToDictionary(), StringComparer.Ordinal) : null));
-
-            var vacuousHere = VacuousInvariantNames(v, rep.Coverage);
-            foreach (var i in v.Invariants)
+            bounds.Add(DescribeBounds(v, rep));
+            foreach (var property in BoundedResults(v, rep))
             {
-                bool isVacuous = vacuousHere.Contains(i.Name);
-                if (isVacuous) vacuous.Add($"{v.Name}.{i.Name}");
+                if (property.Result == ProofPropertyResults.Vacuous) vacuous.Add($"{v.Name}.{property.Name}");
                 else propsProved++;
-                properties.Add(new ProofPropertyResult(v.Name, i.Name, "invariant", isVacuous ? ProofPropertyResults.Vacuous : ProofPropertyResults.Proved, "bfs"));
+                properties.Add(property);
             }
-            foreach (var t in v.Temporals)
-                properties.Add(new ProofPropertyResult(v.Name, t.Name, "temporal", ProofPropertyResults.Proved, "bfs"));
-            propsProved += v.Temporals.Count;
             propsChecked += v.Invariants.Count + v.Temporals.Count;
             unreachable.AddRange((rep.Coverage?.Findings ?? [])
                 .Where(f => f.StartsWith(HandlerNeverExercised, StringComparison.Ordinal))
@@ -162,14 +147,13 @@ public static class ProofCertifier
         if (backend == "induction")
         {
             progress?.Invoke("Running unbounded inductive proofs...");
-            var (run, results, failure) = RunInduction(spec);
-            if (failure is not null)
+            var report = InductiveInvariantProver.Prove(spec);
+            if (report.Obligations.FirstOrDefault(o => o.Status == InductionStatus.Violated) is { } violated)
             {
-                failures.Add(failure);
-                return new(null, failures);
+                failures.Add($"[INDUCTION FAIL] {violated.Subject}: {violated.Detail}");
+                return new(null, failures) { FailedInduction = report };
             }
-            inductionRun = run;
-            properties.AddRange(results);
+            inductionRun = RecordInduction(report, properties);
         }
 
         var engines = new List<ProofEngineRun>
@@ -234,6 +218,45 @@ public static class ProofCertifier
 
     private const string HandlerNeverExercised = "Coverage: handler never exercised: ";
 
+    public static ProofBoundsRecord DescribeBounds(VerifyDecl v, VerificationReport rep) => new(
+        v.Name,
+        v.Bounds.OrderBy(kv => kv.Key, StringComparer.Ordinal)
+            .ToDictionary(kv => kv.Key, kv => (IReadOnlyList<string>)kv.Value.Select(BoundValue).ToList(), StringComparer.Ordinal),
+        v.ExternalEmits.Select(e => $"{e.ExternalName}:{e.MsgType}->{e.TargetActor}").ToList(),
+        v.Invariants.Select(i => i.Name).ToList(),
+        v.Temporals.Select(t => t.Name).ToList(),
+        AutoDomains: !(v.Bounds.TryGetValue(ValueDomains.AutoDomainsBound, out var ad) && ad.Count > 0 && !ExprEvaluator.ToBool(ad[0])),
+        DerivedDomains: rep.DerivedDomains is { } dd ? new SortedDictionary<string, string>(dd.ToDictionary(), StringComparer.Ordinal) : null,
+        Reductions: rep.Reductions ?? [],
+        LimitsHit: (rep.Warnings ?? []).Where(w => w.StartsWith("Bound: ", StringComparison.Ordinal)).Select(w => w["Bound: ".Length..]).ToList(),
+        ActorKeyCounts: rep.Coverage?.ActorKeyCounts is { Count: > 0 } ak ? new SortedDictionary<string, int>(ak.ToDictionary(), StringComparer.Ordinal) : null)
+    {
+        EffectiveLimits = rep.EffectiveLimits
+    };
+
+    public static IEnumerable<ProofPropertyResult> BoundedResults(VerifyDecl v, VerificationReport rep)
+    {
+        var vacuous = VacuousInvariantNames(v, rep.Coverage);
+        foreach (var i in v.Invariants)
+        {
+            var result = vacuous.Contains(i.Name) ? ProofPropertyResults.Vacuous
+                : rep.FailureKind == "SafetyInvariant" && rep.ViolatedProperty == i.Name ? ProofPropertyResults.Violated
+                : rep.ExploredAllStates ? ProofPropertyResults.Proved
+                : ProofPropertyResults.Skipped;
+            yield return new(v.Name, i.Name, "invariant", result, "bfs");
+        }
+        // Liveness checks run in declaration order after BFS and stop at the first witness.
+        bool checking = rep.ExploredAllStates;
+        foreach (var t in v.Temporals)
+        {
+            var result = !checking ? ProofPropertyResults.Skipped
+                : rep.FailureKind == "TemporalLiveness" && rep.ViolatedProperty == t.Name ? ProofPropertyResults.Violated
+                : ProofPropertyResults.Proved;
+            yield return new(v.Name, t.Name, "temporal", result, "bfs");
+            if (result == ProofPropertyResults.Violated) checking = false;
+        }
+    }
+
     /// <summary>Invariants of <paramref name="v"/> with an `implies` antecedent that never held (see <see cref="VerificationCoverage.VacuousInvariants"/>).</summary>
     private static HashSet<string> VacuousInvariantNames(VerifyDecl v, VerificationCoverage? coverage)
     {
@@ -248,33 +271,25 @@ public static class ProofCertifier
     }
 
     /// <summary>
-    /// Runs `aorg prove` and turns its obligations into unbounded property results. A violated obligation is a real
-    /// bug and fails certification. Unencodable, unsupported, unknown, non-inductive and undischarged obligations are
+    /// Turns `aorg prove` obligations into unbounded property results. Unsupported, unknown, non-inductive and undischarged obligations are
     /// recorded as <c>skipped</c>. Proved obligations are flagged <c>fuzzValidated</c> only inside
     /// <see cref="InductionFuzzFragment"/>; only those count toward `strict_formal`.
     /// </summary>
-    private static (ProofEngineRun Run, List<ProofPropertyResult> Results, string? Failure) RunInduction(OrgSpec spec)
+    private static ProofEngineRun RecordInduction(InductionReport report, List<ProofPropertyResult> results)
     {
-        var report = InductiveInvariantProver.Prove(spec);
-        var results = new List<ProofPropertyResult>();
         if (!report.SolverAvailable)
         {
             var why = report.Obligations.FirstOrDefault()?.Detail ?? "no SMT solver";
-            return (new ProofEngineRun("induction", true, false, false, false, 0, 0, 0, 0, why), results, null);
+            return new ProofEngineRun("induction", true, false, false, false, 0, 0, 0, 0, why);
         }
 
-        var outside = InductionFuzzFragment.OutsideReasons(spec);
-        var violated = report.Obligations.FirstOrDefault(o => o.Status == InductionStatus.Violated);
-        if (violated is not null)
-            return (null!, results, $"[INDUCTION FAIL] {violated.Subject}: {violated.Detail}");
-
+        var outside = report.OutsideFragmentReasons;
         int proved = 0, validated = 0, skipped = 0;
         foreach (var o in report.Obligations)
         {
             bool holds = o.Holds;
-            bool fuzz = holds && InductionFuzzFragment.Covers(spec, o, outside);
             if (holds) proved++; else skipped++;
-            if (fuzz) validated++;
+            if (o.FuzzValidated == true) validated++;
             var result = holds ? ProofPropertyResults.Proved : ProofPropertyResults.Skipped;
             var kind = o.Kind switch { "invariant" => "inductive_invariant", "guarantee" => "guarantee", "assumption" => "assumption", _ => o.Kind };
             // Invariant obligations are recorded once per `verify` declaration they prove, so they line up with the
@@ -283,15 +298,18 @@ public static class ProofCertifier
                 ? covers.Select(c => (Verify: c.Split('.', 2)[0], Name: c.Split('.', 2)[1]))
                 : [(Verify: "", Name: o.Subject)];
             foreach (var (verify, name) in targets)
-                results.Add(new ProofPropertyResult(verify, name, kind, result, "induction", ProofScopes.Unbounded, holds ? fuzz : null));
+                results.Add(new ProofPropertyResult(verify, name, kind, result, "induction", ProofScopes.Unbounded, o.FuzzValidated)
+                {
+                    InductionStatus = o.Status.ToString(),
+                    Detail = o.Detail
+                });
         }
 
-        var detail = $"Unbounded inductive proofs ({report.Solver}): {proved} obligation(s) proved ({validated} in the fuzz-validated fragment), {skipped} skipped (unsupported, unknown, not inductive or undischarged)"
+        var detail = $"Unbounded inductive proofs ({report.Solver}): {proved} obligation(s) proved ({validated} in the fuzz-validated fragment), {skipped} skipped"
             + (report.BoundedOnly.Count > 0 ? $"; {report.BoundedOnly.Count} property(ies) bounded-only" : "")
             + (outside.Count > 0 ? $"; outside the fuzz-validated fragment: {string.Join("; ", outside)}" : "");
-        var run = new ProofEngineRun("induction", true, true, true, false, 0, 0, 0, 0, detail,
-            FuzzValidatedFragment: proved > 0 && validated == proved);
-        return (run, results, null);
+        return new ProofEngineRun("induction", true, true, true, false, 0, 0, 0, 0, detail,
+            FuzzValidatedFragment: proved > 0 && validated == proved) { BoundedOnly = report.BoundedOnly };
     }
 
     /// <summary>Re-derives a certificate on load with the in-process exhaustive BFS engine.</summary>

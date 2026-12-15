@@ -49,7 +49,9 @@ The model provider is not part of the proof. `contract_sha256` and `law_sha256` 
   [WARN] Bound: World inputs were limited to 2 per key for `world_emit Client : Pay -> PayActor`; raise `MaxWorldInputsPerKey` to explore longer input sequences.
 ```
 
-`[REDUCE]` lines name the state-space reductions that were applied, and `[WARN]` lines carry domain notes, `Bound:` scope limits and coverage findings. `--show-domains` adds one `[DOMAIN]` line per derived value domain.
+Read `[PROPERTY]` together with its `verify` block. **Exhaustive finite** means BFS covered the whole modeled state space, not arbitrary inputs or unbounded executions. `[BOUNDS]` shows declared values and domain mode, `[LIMITS]` the effective settings (including defaults), and `[ASSUME]` the modeled world inputs and liveness fairness. `--show-domains` adds the derived value domains.
+
+`[REDUCE]` names the state-space reductions applied. `[WARN]` carries domain notes, scope limits reached and coverage findings. A **vacuous** implication never exercised its trigger; check the inputs and bounds. A `MaxStates` cutoff is **inconclusive**, not a property violation. Raise the budget or simplify the model. A **violated** property has a counterexample; a check stopped before its verdict is not a pass.
 
 | `--backend` | What runs after the BFS checker passes |
 | :--- | :--- |
@@ -189,11 +191,14 @@ aorg verify examples/EnterpriseOrderFlow/order-flow.aorg --backend induction   #
 
 ```text
 [PROVE]  SimpleSupportDesk — unbounded proofs (solver: z3 (/usr/local/bin/z3))
-[INDUCT] RefundGateActor.HighRefundRequiresManager: PROVED Inductive: holds for all keys, all message payloads and all interleavings (3 handler(s)).
-[OK]     1/1 obligation(s) proven unboundedly; 0 property(ies) bounded-only (1 solver queries, 570ms).
+[INDUCT] RefundGateActor.HighRefundRequiresManager: PROVED (outside the fuzz-validated fragment; does not count toward strict_formal) ...
+  Declarations: SupportGuarantees.HighRefundRequiresManager
+[OK]     1/1 obligation(s) proven unboundedly; 0 fuzz-validated; 0 property(ies) bounded-only ...
 ```
 
 Options: `--depth N` (real-bug search depth, default 3), `--no-strengthen`, `--propose-cmd "<cmd>"`, `--timeout-ms N` (default 30000) and `--json`.
+
+`prove --json` retains the obligation status, details and `Covers` declarations. `FuzzValidated` is true or false for proved obligations and null otherwise. `OutsideFragmentReasons` lists structural exclusions when the solver ran. Fragment membership describes the independent differential tests of the prover, not a score or a claim that this particular spec was fuzzed.
 
 ### How it works
 
@@ -335,6 +340,8 @@ The tier is derived, never chosen. A certificate is `strict_formal` only when ev
 
 Only a proved, fuzz-validated unbounded result counts toward `strict_formal`. Concretely, it discharges bounded vacuity of the same property: a `vacuous` bounded result is accepted when the same property is proved unboundedly inside the fragment. Unbounded results never replace a property's bounded result, and a violated result always blocks.
 
+**Completed engines are not a list of successful obligations.** For example, `aorg build examples/SimpleSupportDesk/desk.aorg --strict --backend induction` can issue `strict_formal` on the exhaustive finite result. The original desk invariant is also proved by induction, but `Set<Role>` state and memory appends are outside the fuzz-validated fragment. Change only `pending_usd: Int` to `pending_usd: Int64` in a copy: `prove` reports `UNSUPPORTED` and exits nonzero. The build can still report `bfs+induction` with **zero unbounded proofs**: induction completed and skipped the unsupported obligation. The certificate keeps `result: "skipped"` and adds `inductionStatus` and `detail` for diagnosis. A missing solver is different: the requested engine did not complete, so a strict build fails.
+
 ### Certificate format
 
 The certificate is a JSON object (`predicateType` `https://auto-org.dev/proof-certificate/v1`):
@@ -399,7 +406,7 @@ aorg build org.aorg --sign-key ci/aorg-proof.key.pem --strict    # or AORG_PROOF
 aorg verify-bundle org.orgir.json --trusted-key ci/aorg-proof.pub.pem --min-verifier-version 0.1.0
 ```
 
-`--strict` fails the build unless the certificate is `strict_formal`, and prints the blockers if it isn't. `aorg verify-bundle` checks a bundle exactly as a runtime would (`--policy dev|strict|unsafe`, default `strict`); `--reverify` re-runs the BFS model checker instead of requiring a signature.
+`--strict` fails the build unless the certificate is `strict_formal`, and prints the blockers if it isn't. `aorg verify-bundle` checks a bundle exactly as a runtime would (`--policy dev|strict|unsafe`, default `strict`). Under strict policy the supplied certificate copy is informational. The property report comes from the payload of a trusted signature that passed binding and policy checks. `--reverify` allows a fallback to a newly computed local BFS certificate if no signature qualifies. In that case the report describes **only the local evidence**; it does not inherit induction results from the bundle. Older certificates may omit effective limits or detailed induction outcomes.
 
 Runtimes trust public keys from `AORG_PROOF_TRUSTED_KEYS`, a path-separator-delimited list of PEM files or directories of `*.pem`, and can reject certificates from older verifiers by setting a minimum SemVer version (`AORG_PROOF_MIN_VERIFIER_VERSION`). You can also pass them explicitly:
 
