@@ -1162,10 +1162,12 @@ public sealed class FormalProofSoundnessTests
         Assert.Equal("Prop", rep.ViolatedProperty);
         if (!TlcRunner.IsAvailable()) return;
 
-        // Milli-units can't represent these values; TLC must refuse the spec rather than round them away.
+        // Per-spec scaling and pair encoding represent sub-micro-unit regions faithfully, so TLC agrees with BFS.
         var spec = AorgParser.Parse(src);
         var tlc = TlcRunner.VerifyOrgSpec(spec, spec.Verifications[0], workers: 1);
-        Assert.NotNull(tlc.BackendError);
+        Assert.True(tlc.BackendError is null, tlc.BackendError);
+        Assert.False(tlc.Passed);
+        Assert.Contains("Inv_Prop", tlc.ViolatedProperty ?? tlc.RawOutput);
     }
 
     [Fact]
