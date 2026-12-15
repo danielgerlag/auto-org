@@ -158,7 +158,7 @@ Emit W3C OpenTelemetry spans under instrumentation scope `AutoOrg.Runtime`:
 - `org.agent` (`org.agent`, `org.msg_type`)
 - `org.outbox` (`org.outbox.kind`, `org.tool`, `org.idempotency_key`)
 - `org.human_gate` (`org.role`, `org.bound_hash`, `org.approved`)
-- `org.ingress.admit` and `org.ingress.dispatch` when the durable ingress inbox is on (`org.lane`, `org.ingress.decision`, `org.ingress.attempt`, `org.ingress.queue_ms`, `org.outcome`; .NET only until the Python inbox ships)
+- `org.ingress.admit` and `org.ingress.dispatch` when the durable ingress inbox is on (`org.lane`, `org.ingress.decision`, `org.ingress.attempt`, `org.ingress.queue_ms`, `org.outcome`; .NET only, the Python inbox records `INGRESS_*` flight events)
 - `org.shadow` (`org.shadow.diverged`, `org.shadow.primary_law`, `org.shadow.candidate_law`, `org.shadow.primary_outcome`, `org.shadow.candidate_outcome`)
 
 Record pre-commit `effectResults` per actor turn to `[telemetry].replay_log` as JSONL compatible with `aorg replay` and `aorg learn`:
@@ -196,7 +196,7 @@ If you are building a Python **Google ADK** target (`src/adk/autoorg_adk/`), ins
 
 ## 9. Runtime target certification checklist
 
-A new runtime target is considered conformant when all 11 suites pass:
+A new runtime target is considered conformant when all 12 suites pass:
 
 1. **Golden kernel conformance.** Passes 100% of vectors exported by `aorg conformance` for all example specs.
 2. **Bundle integrity.** Rejects tampered `contractSha256`, malformed `lawSha256`, and `dev_bfs` bundles under `ProofPolicy.STRICT_FORMAL`.
@@ -209,12 +209,13 @@ A new runtime target is considered conformant when all 11 suites pass:
 9. **Visualizer parity.** Serves the shared `ui.html` / `viz_ui.html` over SSE (drop-oldest backpressure) with working dispatch, interactive Approve/Reject, and per-entry memory curation.
 10. **Enterprise budgets & state migration.** Enforces `CorrelationBudgetTracker` USD/token caps (`on_exceeded: escalate | halt`) and executes zero-downtime `migrate_in_place` and `drain_in_flight` upgrades.
 11. **Stateless, reentrant, timers & durable reminders.** Runs `stateless actor` without actor-store writes, interleaves `reentrant` turns with `RebaseState` preserving fields and `processedEnvelopeIds`, fires/cancels ephemeral timers, survives engine restart for durable reminders (including re-scheduling one-shots without dedup collisions), and rejects spoofed `__timer__`/`__reminder__` messages.
+12. **Durable ingress inbox** (capability `ingress_inbox`). Derives the same lane strings as the reference `IngressLane` (keyed actors, `__singleton__`, `thread_by` agents, free lanes, pinned canonical key text) and rejects undeclared targets and `External`; writes byte-identical `autoorg.ingress.v1` JSON and rejects unknown schema versions; derives receipt ids as `rcpt_` + the first 128 bits of HMAC-SHA256 under the per-scope secret; admits with dedup by envelope id and body hash, exact lane positions, `409` conflicts, and `429` + `Retry-After` for full lanes; drains each lane FIFO and exactly once with the shared outcome vocabulary; and serves receipts with terminal status, outputs, and deduplicated replays.
 
 ---
 
 ## 10. Automated verification harness (`aorg certify`)
 
-Every runtime target can run the built-in 11-suite, 44-check Technology Compatibility Kit (TCK) directly from the CLI:
+Every runtime target can run the built-in 12-suite, 51-check Technology Compatibility Kit (TCK) directly from the CLI:
 
 ```bash
 # Certify the built-in .NET 10 runtime
@@ -255,7 +256,7 @@ For TypeScript, Go, Rust, or Java targets, implement a small CLI process that re
 {"id": 1, "ok": false, "error": {"code": "OrgBundleIntegrityError", "message": "..."}}
 ```
 
-The 13 protocol operations exercised by `aorg certify` are:
+The 19 protocol operations exercised by `aorg certify` are:
 
 | Operation | Suite(s) | Request `params` and required `result` fields |
 | :--- | :---: | :--- |
@@ -272,4 +273,10 @@ The 13 protocol operations exercised by `aorg certify` are:
 | `budget_test` | 10 | Params: `{bundle, bindingsPath}`. Initialize `CorrelationBudgetTracker`, record one `LedgerApi` tool call exceeding `max_usd_per_correlation`, and return `{breached, totalUsd, onExceededAction, escalateRole}`. |
 | `migrate_test` | 10 | Params: `{v1Bundle, v2Bundle, bindingsPath, policy}` (`migrate_in_place` or `drain_in_flight`). Commit key `"R1"` on `v1Bundle`, upgrade to `v2Bundle`, and return `{migratedAmount, tierLabel}` (`migrate_in_place`) or commit `"R2"` and return `{oldKeyRetainedV1Schema, newKeyUsedV2Schema}` (`drain_in_flight`). |
 | `actor_features_test` | 11 | Params: `{bundle, bindingsPath}`. Against `TckActorFeaturesOrg` with `json_dir` `[actors]`, run `StatelessEcho`, interleave `"fast"` inside blocked `"slow"` on `ConcurrentAcc` (plus duplicate replay check), fire/cancel `fast_tick` timer, schedule `sla_rem` reminder on `"TK3"`, restart a fresh engine against the same `json_dir` to prove reminder survival + one-shot re-schedule without dedup collision, and return `{statelessPersisted, statelessOutputVal, reentrantCompletionOrder, reentrantCompleted, reentrantDedupPreserved, timerHits, cancelledTimerHits, restartedReminderHits, cancelledReminderHits, rescheduledReminderHits}`. |
+| `ingress_lane` | 12 | Params: `{bundle, target, payload, envelopeId, correlationId}`. Result: `{lane}`; `ok: false` for an undeclared target or `External`. |
+| `inbox_codec` | 12 | Params: `{entry}` (an `autoorg.ingress.v1` document). Result: `{serialized}`, the runtime's canonical JSON for the parsed entry; `ok: false` for an unknown `schema`. |
+| `inbox_receipt_id` | 12 | Params: `{secretBase64, scope, envelopeId}`. Result: `{receiptId, receiptIdSha256}`. |
+| `inbox_admit` | 12 | Params: `{session, bundle, bindingsPath, envelope, bodySha256}`. The first call for a `session` boots an engine from `bindingsPath` (`[ingress] inbox = "on"`) with an in-memory inbox whose dispatcher is not started. Result: `{decision: admitted\|duplicate, receiptId, lanePosition, laneKey, status}` or `{decision: conflict\|lane_full\|scope_full, statusCode, code, retryAfter}`. |
+| `inbox_drain_step` | 12 | Params: `{session, envelopeIds, timeoutMs}`. Start the session's dispatcher and wait for each entry to reach a terminal status. Result: `{entries: [{envelopeId, status, outcome, attempts}]}`. |
+| `inbox_status` | 12 | Params: `{session, receiptId}`. Result: `{found: false}` or `{found: true}` plus the receipt document (`status`, `outcome`, `lanePosition`, `externalOutputs`, `outputsComplete`, ...). |
 

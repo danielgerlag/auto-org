@@ -25,7 +25,7 @@ def test_ingress_bindings_are_validated():
     validate_bindings_config({"ingress": {"max_inflight": 64, "max_waiters_per_key": 0}})
     validate_bindings_config({"ingress": {}})
     for bad in ({"max_inflight": -1}, {"max_inflight": 1.5}, {"max_inflight": "2"}, {"max_inflight": True},
-                {"max_waiters_per_key": -3}, {"inbox": "on"}):
+                {"max_waiters_per_key": -3}, {"inbox": "maybe"}):
         with pytest.raises(OrgBindingsValidationError):
             validate_bindings_config({"ingress": bad})
     with pytest.raises(OrgBindingsValidationError):

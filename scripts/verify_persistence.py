@@ -165,6 +165,7 @@ def verify(report_dir: Path, only: str) -> None:
             print(f"Python provider contracts: {count} executed and passed.", flush=True)
         if only == "all":
             run([sys.executable, "scripts/verify_memory_interop.py"], env=env, timeout=1200)
+            run([sys.executable, "scripts/verify_inbox_interop.py"], env=env, timeout=1200)
 
 
 def main() -> int:

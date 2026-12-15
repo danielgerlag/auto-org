@@ -170,18 +170,19 @@ In Python, `claim_due()` leases a due reminder (default 60 s) instead of consumi
 
 ### Durable ingress inbox (`IInboxStore`)
 
-With `[ingress] inbox = "on"` (`docs/server.md`, "Durable ingress inbox") admitted external envelopes are stored before any actor runs. The store follows `[actors]` through `InboxStoreFactory`, like reminders. The contract is receiver-centric: entries are keyed by `(scope, envelopeId)` and ordered in *lanes* keyed by the receiver's serialization key, so a later internal mailbox can reuse it; ingress is its first producer. Every backend is lease-then-complete: a claim never deletes an entry, every transition after a claim is fenced on the lane's `(owner, epoch)`, and only the lane head can be claimed.
+With `[ingress] inbox = "on"` (`docs/server.md`, "Durable ingress inbox") admitted external envelopes are stored before any actor runs. The store follows `[actors]` through `InboxStoreFactory` (.NET) and `create_inbox_store` (Python), like reminders. The contract is receiver-centric: entries are keyed by `(scope, envelopeId)` and ordered in *lanes* keyed by the receiver's serialization key, so a later internal mailbox can reuse it; ingress is its first producer. Every backend is lease-then-complete: a claim never deletes an entry, every transition after a claim is fenced on the lane's `(owner, epoch)`, and only the lane head can be claimed.
 
 | Inbox backend | Admission and claim | FIFO | Wakeup | Durability |
 | :--- | :--- | :--- | :--- | :--- |
 | `in_memory` | One process lock | Strict | In-process callback | Process lifetime |
-| `json_dir` | One process lock; one atomically written file per entry, lane, output, and scope secret under `<path>/_inbox/`; lanes are rebuilt from entries on startup | Strict | In-process callback | Durable, single writer (like `json_dir` actors) |
+| `json_dir` | One process lock; one atomically written file per entry, lane, output, and scope secret under `<path>/_inbox/` (the same file layout in both runtimes); lanes are rebuilt from entries on startup | Strict | In-process callback | Durable, single writer (like `json_dir` actors) |
+| `sqlite` (Python) | One process lock; each operation's writes commit in one SQLite transaction in the `[actors]` database (`autoorg_inbox_*` tables); the index is rebuilt from the tables on startup | Strict | In-process callback | Durable, single writer |
 | `postgres` | Lane row `FOR UPDATE` on admit (exact lane depth); claim `FOR UPDATE SKIP LOCKED` over ready lanes; scope depth is a count cached for 1 s (soft) | Strict | `LISTEN/NOTIFY autoorg_inbox_ready` + 1 s reconcile | Durable, multi-writer |
 | `cosmos`, `azure_table` | Not yet supported: startup fails with the inbox enabled | | | |
 
 **Entry format** `autoorg.ingress.v1` (fixture `tests/fixtures/persistence/ingress-v1.json`): `scope`, `envelope { envelopeId, correlationId, sender, target, msgType, payload }`, `lane { key, seq }`, `admission { admittedAtUtc, ingressPod, bodySha256, lawSha256, contractSha256, generation, traceparent, authenticated, responseMode }`, `receiptIdSha256`, `status` (`queued`, `leased`, `handed_off`, `completed`, `failed`, `dead`, `cancelled`), `attempts`, `nextAttemptAtUtc`, `outcome`, `lastError`, `executedPod`, `outputsComplete`, `handedOffAtUtc`, `completedAtUtc`, `expiresAtUtc`. Timestamps are UTC with millisecond precision (`2026-12-14T10:00:00.123Z`). Payload numbers keep their type: integers stay integers, floating-point values always carry a fraction or exponent. An unknown `schema` is an error.
 
-**PostgreSQL schema** (created with `IF NOT EXISTS` at startup; the table prefix is `autoorg_inbox_`):
+**PostgreSQL schema** (created with `IF NOT EXISTS` at startup; the table prefix is `autoorg_inbox_`). Both runtimes use the same tables and the same claim and fencing statements, so .NET and Python replicas can admit and dispatch entries in one shared inbox:
 
 ```sql
 autoorg_inbox_entries (scope, envelope_id PK, lane_key, lane_seq, target, correlation_id, receipt_sha256, body_sha256,

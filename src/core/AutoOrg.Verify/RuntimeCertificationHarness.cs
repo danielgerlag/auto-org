@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -208,7 +209,7 @@ public sealed class StdioRuntimeTckAdapter : IRuntimeTckAdapter
 }
 
 /// <summary>
-/// Language-agnostic 11-suite Runtime Certification Harness (TCK) verifying any runtime target
+/// Language-agnostic 12-suite Runtime Certification Harness (TCK) verifying any runtime target
 /// against `docs/runtime-target-spec.md`.
 /// </summary>
 public static class RuntimeCertificationHarness
@@ -381,6 +382,8 @@ public static class RuntimeCertificationHarness
 
         var runtimeName = hello.Result?["runtime"]?.GetValue<string>() ?? "unknown-runtime";
         var protocolVer = hello.Result?["protocolVersion"]?.GetValue<string>() ?? "1.0";
+        var capabilities = (hello.Result?["capabilities"] as JsonArray)?.Select(c => c?.GetValue<string>()).OfType<string>()
+            .ToHashSet(StringComparer.Ordinal) ?? [];
 
         // Build verified v1 bundle, law-only v2 bundle, and breaking v3 bundle
         var specV1 = AorgParser.Parse(TckSpecV1);
@@ -431,6 +434,8 @@ public static class RuntimeCertificationHarness
                 suites.Add(await RunSuite10BudgetAndMigrationAsync(adapter, bundleV1, tmpDir, ct).ConfigureAwait(false));
             if (ShouldRun(11, "actor-features"))
                 suites.Add(await RunSuite11ActorFeaturesAsync(adapter, tmpDir, ct).ConfigureAwait(false));
+            if (ShouldRun(12, "ingress-inbox"))
+                suites.Add(await RunSuite12IngressInboxAsync(adapter, capabilities, tmpDir, ct).ConfigureAwait(false));
 
             sw.Stop();
             int total = suites.Sum(s => s.Checks.Count);
@@ -1252,5 +1257,238 @@ public static class RuntimeCertificationHarness
             spoofBlocked ? "acl_denied" : $"{rSpoof.ErrorMessage} {rSpoof.Result}"));
 
         return new(11, "actor-features", "Stateless, Reentrant, Timers & Durable Reminders", checks.All(c => c.Passed), checks);
+    }
+
+    private const string TckLaneSpec = """
+        org TckLaneOrg version "1.0.0" {
+          msg Ping(id: Id)
+          msg Ask(topic: Str)
+          role Ops { sla: 1h on_timeout -> default_reject }
+          actor Keyed keyed_by(id: Id) {
+            state { n: Int = 0 }
+            on p: Ping from Client { n = n + 1 }
+          }
+          actor Single {
+            state { n: Int = 0 }
+            on p: Ping from Client { n = n + 1 }
+          }
+          stateless actor Free {
+            on p: Ping from Client { emit Ping(p.id) -> External }
+          }
+          agent Threaded thread_by(topic) {
+            harness { model: tier("m"), max_turns: 2 }
+            memory_groups: []
+            tools: []
+            decisions: []
+            receives: [Ask]
+            emits: []
+            escalates_to: Ops
+            directive: "answer"
+          }
+          agent Loose {
+            harness { model: tier("m"), max_turns: 2 }
+            memory_groups: []
+            tools: []
+            decisions: []
+            receives: [Ask]
+            emits: []
+            escalates_to: Ops
+            directive: "answer"
+          }
+        }
+        """;
+
+    private const string TckInboxSpec = """
+        org TckInboxOrg version "1.0.0" {
+          msg Ping(id: Id, n: Int)
+          msg Pong(id: Id, hits: Int)
+          actor Counter keyed_by(id: Id) {
+            state { hits: Int = 0 }
+            on p: Ping from Client {
+              hits = hits + 1
+              emit Pong(p.id, hits) -> External
+            }
+          }
+          stateless actor Echo {
+            on p: Ping from Client {
+              emit Pong(p.id, p.n) -> External
+            }
+          }
+        }
+        """;
+
+    // (target, payload JSON, envelopeId, correlationId); expected lanes come from the reference IngressLane.
+    private static readonly (string Target, string Payload, string EnvelopeId, string CorrelationId)[] TckLaneVectors =
+    [
+        ("Keyed", """{"id":"abc"}""", "e1", "c1"), ("Keyed", """{"id":42}""", "e1", "c1"), ("Keyed", """{"id":123456789012}""", "e1", "c1"),
+        ("Keyed", """{"id":-7}""", "e1", "c1"), ("Keyed", """{"id":true}""", "e1", "c1"), ("Keyed", """{"id":false}""", "e1", "c1"),
+        ("Keyed", """{"id":1.5}""", "e1", "c1"), ("Keyed", """{"id":1.0}""", "e1", "c1"), ("Keyed", """{"id":1e20}""", "e1", "c1"),
+        ("Keyed", """{"id":1e-7}""", "e1", "c1"), ("Keyed", """{"id":0.1}""", "e1", "c1"), ("Keyed", """{"id":-0.0}""", "e1", "c1"),
+        ("Keyed", """{"id":1e16}""", "e1", "c1"), ("Keyed", """{"id":1e17}""", "e1", "c1"), ("Keyed", """{"id":123456789.125}""", "e1", "c1"),
+        ("Keyed", """{"id":null}""", "e1", "c1"), ("Keyed", """{}""", "e1", "c1"), ("Keyed", """{"id":""}""", "e1", "c1"),
+        ("Keyed", """{"id":"a;3:b"}""", "e1", "c1"), ("Keyed", """{"id":"\u00e9\u6771\ud83d\ude00"}""", "e1", "c1"),
+        ("Keyed", """{"id":["a","b"]}""", "e1", "c1"), ("Single", """{"id":"x"}""", "e1", "c1"), ("Free", """{"id":"x"}""", "env-1", "c1"),
+        ("Threaded", """{"topic":"T1"}""", "e1", "c-1"), ("Threaded", """{}""", "e1", "c-1"), ("Threaded", """{"topic":"  "}""", "e1", "c-1"),
+        ("Threaded", """{"topic":7}""", "e1", "c-1"), ("Loose", """{"topic":"T1"}""", "env-2", "c-1"),
+    ];
+
+    private const string TckInboxEntry = """
+        {"schema":"autoorg.ingress.v1","scope":"Tck\u00e9Org","envelope":{"envelopeId":"ing_tck","correlationId":"corr-<&>","sender":"Client","target":"Counter","msgType":"Ping","payload":{"id":"K \"q\" \\ \u6771\u4eac \ud83d\ude00 +`'","n":3,"big":123456789012,"price":2.5,"rounded":3.0,"tiny":1e-7,"huge":1e20,"flag":true,"none":null,"tags":["a",1.0,{"k":0.5}],"meta":{"source":"web"}}},"lane":{"key":"5:actor;7:Counter;1:K","seq":17},"admission":{"admittedAtUtc":"2026-12-14T10:00:00.123Z","ingressPod":"pod-a","bodySha256":"00","lawSha256":"11","contractSha256":"22","generation":3,"traceparent":null,"authenticated":"hmac","responseMode":"async"},"receiptIdSha256":"33","status":"dead","attempts":8,"nextAttemptAtUtc":"2026-12-14T10:00:05.5Z","outcome":"internal_error","lastError":"boom\n<x>","executedPod":null,"outputsComplete":false,"handedOffAtUtc":null,"completedAtUtc":"2026-12-14T10:00:06.789Z","expiresAtUtc":"2026-12-21T10:00:06.789Z"}
+        """;
+
+    /// <summary>`InboxEntryCodec.Serialize(Parse(TckInboxEntry))`: the canonical `autoorg.ingress.v1` bytes every runtime must write.</summary>
+    private const string TckInboxEntryCanonical = """
+        {"schema":"autoorg.ingress.v1","scope":"Tck\u00E9Org","envelope":{"envelopeId":"ing_tck","correlationId":"corr-\u003C\u0026\u003E","sender":"Client","target":"Counter","msgType":"Ping","payload":{"id":"K \u0022q\u0022 \\ \u6771\u4EAC \uD83D\uDE00 \u002B\u0060\u0027","n":3,"big":123456789012,"price":2.5,"rounded":3.0,"tiny":1E-07,"huge":1E+20,"flag":true,"none":null,"tags":["a",1.0,{"k":0.5}],"meta":{"source":"web"}}},"lane":{"key":"5:actor;7:Counter;1:K","seq":17},"admission":{"admittedAtUtc":"2026-12-14T10:00:00.123Z","ingressPod":"pod-a","bodySha256":"00","lawSha256":"11","contractSha256":"22","generation":3,"traceparent":null,"authenticated":"hmac","responseMode":"async"},"receiptIdSha256":"33","status":"dead","attempts":8,"nextAttemptAtUtc":"2026-12-14T10:00:05.500Z","outcome":"internal_error","lastError":"boom\n\u003Cx\u003E","executedPod":null,"outputsComplete":false,"handedOffAtUtc":null,"completedAtUtc":"2026-12-14T10:00:06.789Z","expiresAtUtc":"2026-12-21T10:00:06.789Z"}
+        """;
+
+    private static string Sha256Hex(string s) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(s))).ToLowerInvariant();
+
+    private static async Task<CertificationSuiteResult> RunSuite12IngressInboxAsync(
+        IRuntimeTckAdapter adapter, IReadOnlySet<string> capabilities, string tmpDir, CancellationToken ct)
+    {
+        const int number = 12;
+        const string id = "ingress-inbox", title = "Durable Ingress Inbox";
+        var checks = new List<CertificationCheckResult>();
+        if (!capabilities.Contains("ingress_inbox"))
+        {
+            checks.Add(new("12.0", "Runtime advertises the ingress_inbox capability", false, "hello.capabilities lacks 'ingress_inbox'"));
+            return new(number, id, title, false, checks);
+        }
+
+        // 12.1-12.2 Lane function against the reference IngressLane on the same bundle.
+        var laneSpec = AorgParser.Parse(TckLaneSpec);
+        var laneBundle = ParseBundleObj(OrgBundle.Build(laneSpec, TckLaneSpec, new ProofAttestation("dev_bfs", true, 1, 1, [], "TCK")));
+        var mismatches = new List<string>();
+        foreach (var (target, payloadJson, envelopeId, correlationId) in TckLaneVectors)
+        {
+            using var doc = JsonDocument.Parse(payloadJson);
+            var payload = doc.RootElement.EnumerateObject().ToDictionary(p => p.Name, p => (object?)p.Value.Clone(), StringComparer.Ordinal);
+            var expected = IngressLane.For(laneSpec, target, payload, envelopeId, correlationId);
+            var r = await adapter.InvokeAsync("ingress_lane", new JsonObject
+            {
+                ["bundle"] = laneBundle.DeepClone(),
+                ["target"] = target,
+                ["payload"] = JsonNode.Parse(payloadJson),
+                ["envelopeId"] = envelopeId,
+                ["correlationId"] = correlationId
+            }, ct).ConfigureAwait(false);
+            var actual = r.Result?["lane"]?.GetValue<string>();
+            if (!r.Ok || actual != expected)
+                mismatches.Add($"{target} {payloadJson}: expected {expected}, got {(r.Ok ? actual : r.ErrorMessage)}");
+        }
+        checks.Add(new("12.1", "Lane function matches the reference lanes (keyed, singleton, free, thread_by, canonical keys)", mismatches.Count == 0,
+            mismatches.Count == 0 ? $"{TckLaneVectors.Length} vectors matched" : string.Join("; ", mismatches)));
+
+        var rejected = new List<string>();
+        foreach (var target in new[] { "Nope", "External" })
+        {
+            var r = await adapter.InvokeAsync("ingress_lane", new JsonObject
+            {
+                ["bundle"] = laneBundle.DeepClone(), ["target"] = target, ["payload"] = new JsonObject(), ["envelopeId"] = "e1", ["correlationId"] = "c1"
+            }, ct).ConfigureAwait(false);
+            if (!r.Ok) rejected.Add(target);
+        }
+        checks.Add(new("12.2", "Lane function rejects undeclared targets and the External channel", rejected.Count == 2,
+            $"rejected=[{string.Join(", ", rejected)}]"));
+
+        // 12.3 Canonical autoorg.ingress.v1 bytes; an unknown schema version is an error.
+        var codec = await adapter.InvokeAsync("inbox_codec", new JsonObject { ["entry"] = JsonNode.Parse(TckInboxEntry) }, ct).ConfigureAwait(false);
+        var serialized = codec.Result?["serialized"]?.GetValue<string>();
+        var future = await adapter.InvokeAsync("inbox_codec", new JsonObject
+        {
+            ["entry"] = JsonNode.Parse(TckInboxEntry.Replace("autoorg.ingress.v1", "autoorg.ingress.v2", StringComparison.Ordinal))
+        }, ct).ConfigureAwait(false);
+        var codecOk = codec.Ok && serialized == TckInboxEntryCanonical.Trim() && !future.Ok;
+        checks.Add(new("12.3", "Entry codec writes byte-identical autoorg.ingress.v1 JSON and rejects unknown schemas", codecOk,
+            codecOk ? "canonical bytes matched; v2 rejected" : $"ok={codec.Ok} serialized={serialized ?? codec.ErrorMessage} v2Rejected={!future.Ok}"));
+
+        // 12.4 Receipt ids: rcpt_ + 128 bits of HMAC-SHA256(scope secret, LP("autoorg.inbox_receipt.v1", scope, envelopeId)).
+        var secret = Enumerable.Range(1, 32).Select(i => (byte)(i * 7)).ToArray();
+        var mac = HMACSHA256.HashData(secret, Encoding.UTF8.GetBytes(IngressLane.EncodeLengthPrefixed("autoorg.inbox_receipt.v1", "Tck\u00e9Org", "env-\u6771")));
+        var expectedReceipt = "rcpt_" + Convert.ToHexString(mac.AsSpan(0, 16)).ToLowerInvariant();
+        var receipt = await adapter.InvokeAsync("inbox_receipt_id", new JsonObject
+        {
+            ["secretBase64"] = Convert.ToBase64String(secret), ["scope"] = "Tck\u00e9Org", ["envelopeId"] = "env-\u6771"
+        }, ct).ConfigureAwait(false);
+        var receiptOk = receipt.Ok && receipt.Result?["receiptId"]?.GetValue<string>() == expectedReceipt
+            && receipt.Result?["receiptIdSha256"]?.GetValue<string>() == Sha256Hex(expectedReceipt);
+        checks.Add(new("12.4", "Receipt ids derive from the per-scope secret exactly like the reference", receiptOk,
+            receiptOk ? expectedReceipt : $"expected {expectedReceipt}, got {receipt.Result?.ToJsonString() ?? receipt.ErrorMessage}"));
+
+        // 12.5-12.7 Admission, leased FIFO dispatch, and receipts on the runtime's own engine and in-memory inbox.
+        var inboxSpec = AorgParser.Parse(TckInboxSpec);
+        var inboxBundle = ParseBundleObj(OrgBundle.Build(inboxSpec, TckInboxSpec, new ProofAttestation("dev_bfs", true, 1, 1, [], "TCK")));
+        var bindings = Path.Combine(tmpDir, "ingress-inbox.toml");
+        File.WriteAllText(bindings, "[ingress]\ninbox = \"on\"\nmax_lane_depth = 2\n");
+        var session = $"tck-inbox-{Guid.NewGuid():N}";
+
+        async Task<JsonObject> Admit(string envelopeId, string key, string body = "b", string target = "Counter")
+        {
+            var r = await adapter.InvokeAsync("inbox_admit", new JsonObject
+            {
+                ["session"] = session,
+                ["bundle"] = inboxBundle.DeepClone(),
+                ["bindingsPath"] = bindings,
+                ["envelope"] = new JsonObject
+                {
+                    ["envelopeId"] = envelopeId, ["correlationId"] = $"c-{envelopeId}", ["sender"] = "Client", ["target"] = target,
+                    ["msgType"] = "Ping", ["payload"] = new JsonObject { ["id"] = key, ["n"] = 7 }
+                },
+                ["bodySha256"] = Sha256Hex(body)
+            }, ct).ConfigureAwait(false);
+            return r.Ok ? r.Result ?? [] : new JsonObject { ["error"] = r.ErrorMessage };
+        }
+        static string? S(JsonNode? n, string name) => n?[name]?.ToJsonString().Trim('"');
+
+        var k1 = await Admit("K-1", "K");
+        var k2 = await Admit("K-2", "K");
+        var l1 = await Admit("L-1", "L");
+        var dup = await Admit("K-1", "K");
+        var conflict = await Admit("K-1", "K", body: "other");
+        var full = await Admit("K-3", "K");
+        var e1 = await Admit("E-1", "x", target: "Echo");
+        var admitOk = S(k1, "decision") == "admitted" && S(k1, "lanePosition") == "0" && S(k2, "lanePosition") == "1"
+            && S(l1, "lanePosition") == "0" && S(k1, "laneKey") == "5:actor;7:Counter;1:K"
+            && S(dup, "decision") == "duplicate" && S(dup, "receiptId") == S(k1, "receiptId") && S(k1, "receiptId")!.StartsWith("rcpt_", StringComparison.Ordinal)
+            && S(conflict, "decision") == "conflict" && S(conflict, "statusCode") == "409"
+            && S(full, "decision") == "lane_full" && S(full, "statusCode") == "429" && int.TryParse(S(full, "retryAfter"), out var retry) && retry >= 1
+            && S(e1, "decision") == "admitted" && S(e1, "laneKey") == "4:free;3:E-1";
+        checks.Add(new("12.5", "Admission dedups by envelope id and body hash, keeps exact lane positions, and answers 409/429", admitOk,
+            $"k1={k1.ToJsonString()} k2={k2.ToJsonString()} l1={l1.ToJsonString()} dup={dup.ToJsonString()} conflict={conflict.ToJsonString()} full={full.ToJsonString()} e1={e1.ToJsonString()}"));
+
+        var drain = await adapter.InvokeAsync("inbox_drain_step", new JsonObject
+        {
+            ["session"] = session, ["envelopeIds"] = new JsonArray("K-1", "K-2", "L-1", "E-1"), ["timeoutMs"] = 15000
+        }, ct).ConfigureAwait(false);
+        var drained = drain.Result?["entries"]?.AsArray().ToDictionary(e => S(e, "envelopeId") ?? "", e => e, StringComparer.Ordinal)
+            ?? new Dictionary<string, JsonNode?>(StringComparer.Ordinal);
+        async Task<JsonObject> Status(string? receiptId)
+        {
+            var r = await adapter.InvokeAsync("inbox_status", new JsonObject { ["session"] = session, ["receiptId"] = receiptId }, ct).ConfigureAwait(false);
+            return r.Ok ? r.Result ?? [] : new JsonObject { ["error"] = r.ErrorMessage };
+        }
+        string? Hits(JsonObject status) => status["externalOutputs"] is JsonArray { Count: 1 } outs ? S(outs[0]?["payload"], "hits") : null;
+        var s1 = await Status(S(k1, "receiptId"));
+        var s2 = await Status(S(k2, "receiptId"));
+        var sl = await Status(S(l1, "receiptId"));
+        var drainOk = drain.Ok && drained.Count == 4
+            && drained.Values.All(e => S(e, "status") == "completed")
+            && new[] { "K-1", "K-2", "L-1" }.All(k => drained.TryGetValue(k, out var e) && S(e, "outcome") == "committed")
+            && drained.TryGetValue("E-1", out var echo) && S(echo, "outcome") == "stateless_completed"
+            && (Hits(s1), Hits(s2), Hits(sl)) == ("1", "2", "1");
+        checks.Add(new("12.6", "Dispatcher drains lanes FIFO and exactly once, with the shared outcome vocabulary", drainOk,
+            $"entries={drain.Result?["entries"]?.ToJsonString() ?? drain.ErrorMessage} hits=({Hits(s1)},{Hits(s2)},{Hits(sl)})"));
+
+        var replay = await Admit("K-1", "K");
+        var again = await Status(S(k1, "receiptId"));
+        var unknown = await Status("rcpt_00000000000000000000000000000000");
+        var statusOk = S(s1, "found") == "true" && S(s1, "status") == "completed" && S(s1, "outcome") == "committed"
+            && S(s1, "outputsComplete") == "true" && S(s1, "envelopeId") == "K-1" && S(s1, "lanePosition") is null
+            && S(replay, "decision") == "duplicate" && S(replay, "status") == "completed" && Hits(again) == "1"
+            && S(unknown, "found") == "false";
+        checks.Add(new("12.7", "Receipts report terminal status and outputs; replays after completion stay deduplicated", statusOk,
+            $"status={s1.ToJsonString()} replay={replay.ToJsonString()} unknown={unknown.ToJsonString()}"));
+
+        return new(number, id, title, checks.All(c => c.Passed), checks);
     }
 }

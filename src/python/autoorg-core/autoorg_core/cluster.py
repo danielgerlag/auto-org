@@ -15,7 +15,7 @@ import math
 import socket
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
@@ -131,7 +131,10 @@ class OrgClusterRouter:
         entity_key: str,
         envelope: dict[str, Any],
         ingress_pod: str,
+        on_outcome: Callable[[str | None], None] | None = None,
     ) -> tuple[bool, str]:
+        """Forwards to the owner's `/internal/deliver`. `await_cascade` asks the owner to answer only after the hop's
+        whole cascade; `inbox_root` lets it complete the shared inbox entry. `on_outcome` receives `X-AutoOrg-Outcome`."""
         last_err: Exception | None = None
         for attempt in range(4):
             owner, is_local, _ = self.resolve_owner(actor_name, entity_key, force_refresh=(attempt > 0))
@@ -147,6 +150,8 @@ class OrgClusterRouter:
                 "payload": envelope["payload"],
                 "receiverCommitOnly": bool(envelope.get("receiver_commit_only", False)),
                 "ingressRoot": bool(envelope.get("ingress_root", False)),
+                "awaitCascade": bool(envelope.get("await_cascade", False)),
+                "inboxRoot": bool(envelope.get("inbox_root", False)),
                 "ingressPod": ingress_pod,
                 "routedBy": self.self_peer_id,
             }).encode("utf-8")
@@ -162,6 +167,8 @@ class OrgClusterRouter:
             try:
                 with urlopen(req, timeout=self._forward_timeout) as resp:
                     exec_pod = resp.headers.get("X-AutoOrg-Executed-Pod") or owner.peer_id
+                    if on_outcome is not None:
+                        on_outcome(resp.headers.get("X-AutoOrg-Outcome"))
                     return (True, exec_pod)
             except HTTPError as exc:
                 if exc.code == 429:

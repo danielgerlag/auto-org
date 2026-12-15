@@ -182,22 +182,80 @@ def validate_bindings_config(bindings: dict[str, Any], bundle: dict[str, Any] | 
     return validate_tunables(bindings, bundle) if bundle is not None else {}
 
 
-INGRESS_KEYS = ("max_inflight", "max_waiters_per_key")
+INGRESS_KEYS = (
+    "max_inflight", "max_waiters_per_key", "inbox", "mode", "sync_wait_sec", "max_prefer_wait_sec", "lane_release",
+    "max_lane_depth", "max_depth", "dispatch_concurrency", "cascade_concurrency", "lease_sec", "max_attempts",
+    "retry_backoff_sec", "on_poison", "dedup_retention_hours", "dead_retention_hours", "require_idempotency_key",
+    "accept_while_paused",
+)
+_INGRESS_INTS = {"max_inflight": 0, "max_waiters_per_key": 0, "max_lane_depth": 1, "max_depth": 1,
+                 "dispatch_concurrency": 1, "cascade_concurrency": 1, "max_attempts": 1}
+_INGRESS_SECONDS = {"sync_wait_sec": False, "max_prefer_wait_sec": False, "lease_sec": True,
+                    "dedup_retention_hours": True, "dead_retention_hours": True}
+_INGRESS_CHOICES = {"inbox": ("off", "on", "auto"), "mode": ("sync", "async"), "lane_release": ("handoff", "completed"),
+                    "on_poison": ("skip", "block_lane")}
+
+
+def _is_number(raw: Any) -> bool:
+    return isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(raw)
 
 
 def validate_ingress_bindings(bindings: dict[str, Any]) -> None:
-    """`[ingress]` accepts only `max_inflight` and `max_waiters_per_key`, each an integer >= 0 (0 = unbounded),
-    matching .NET `IngressBindingEntry` parsing."""
+    """`[ingress]` and `[ingress.targets.<Target>]`, matching .NET `IngressBindingEntry` parsing: synchronous-path
+    limits (`max_inflight`, `max_waiters_per_key`; 0 = unbounded) and the durable inbox keys (`inbox` defaults to
+    `"off"`)."""
     if "ingress" not in bindings:
         return
     section = bindings["ingress"]
     if not isinstance(section, dict):
         raise OrgBindingsValidationError("[ingress] must be a table.")
     for key, raw in section.items():
-        if key not in INGRESS_KEYS:
-            raise OrgBindingsValidationError(f"Unknown key '{key}' in [ingress]. Expected 'max_inflight' or 'max_waiters_per_key'.")
-        if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
-            raise OrgBindingsValidationError(f"[ingress].{key} must be an integer >= 0 (got '{raw}').")
+        if key == "targets":
+            _validate_ingress_targets(raw)
+        elif key not in INGRESS_KEYS:
+            raise OrgBindingsValidationError(f"Unknown key '{key}' in [ingress]. Expected one of: {', '.join(INGRESS_KEYS)}.")
+        elif key in _INGRESS_INTS:
+            low = _INGRESS_INTS[key]
+            if isinstance(raw, bool) or not isinstance(raw, int) or raw < low:
+                raise OrgBindingsValidationError(f"[ingress].{key} must be an integer >= {low} (got '{raw}').")
+        elif key in _INGRESS_SECONDS:
+            positive = _INGRESS_SECONDS[key]
+            if not _is_number(raw) or raw < 0 or (positive and raw == 0):
+                raise OrgBindingsValidationError(f"[ingress].{key} must be a finite number {'>' if positive else '>='} 0 (got '{raw}').")
+        elif key in _INGRESS_CHOICES:
+            allowed = _INGRESS_CHOICES[key]
+            if not isinstance(raw, str) or raw.strip() not in allowed:
+                raise OrgBindingsValidationError(
+                    f"[ingress].{key} must be one of {', '.join(f'{chr(34)}{a}{chr(34)}' for a in allowed)} (got {raw!r}).")
+        elif key == "retry_backoff_sec":
+            if (not isinstance(raw, list) or len(raw) != 2 or not all(_is_number(v) for v in raw)
+                    or raw[0] < 0 or raw[1] < raw[0]):
+                raise OrgBindingsValidationError(
+                    f"[ingress].retry_backoff_sec must be [min, max] seconds with 0 <= min <= max (got '{raw}').")
+        elif not isinstance(raw, bool):
+            raise OrgBindingsValidationError(f"[ingress].{key} must be true or false (got '{raw}').")
+
+
+def _validate_ingress_targets(targets: Any) -> None:
+    if not isinstance(targets, dict):
+        raise OrgBindingsValidationError("[ingress.targets] must contain one table per target.")
+    for target, cfg in targets.items():
+        if not isinstance(cfg, dict):
+            raise OrgBindingsValidationError(f"[ingress.targets.{target}] must be a table.")
+        for key, raw in cfg.items():
+            if key not in ("max_concurrency", "lane_concurrency"):
+                raise OrgBindingsValidationError(
+                    f"Unknown key '{key}' in [ingress.targets.{target}]. Expected 'max_concurrency' or 'lane_concurrency'.")
+            low = 0 if key == "max_concurrency" else 1
+            if isinstance(raw, bool) or not isinstance(raw, int) or raw < low:
+                raise OrgBindingsValidationError(f"[ingress.targets.{target}].{key} must be an integer >= {low} (got '{raw}').")
+            if key == "lane_concurrency" and raw != 1:
+                raise OrgBindingsValidationError(
+                    f"[ingress.targets.{target}].lane_concurrency > 1 is not supported yet; lanes run one entry at a time.")
+
+
+def ingress_inbox_enabled(bindings: dict[str, Any] | None) -> bool:
+    return str(((bindings or {}).get("ingress") or {}).get("inbox", "off")).strip() in ("on", "auto")
 
 
 SERVER_TIMEOUT_KEYS = ("cluster_forward_timeout_sec", "orleans_response_timeout_sec")

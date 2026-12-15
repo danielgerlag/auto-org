@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -12,6 +13,10 @@ import uuid
 from typing import Any, Callable
 
 from ..actor_store import ActorStateStore, PersistedActorEntry, _deserialize_entry, serialize_actor_entry
+from ..ingress_inbox import (
+    InboxAdmitDecision, InboxAdmitResult, InboxClaim, InboxEntry, InboxLimits, InboxOutcome, InboxOutput, InboxPage,
+    InboxStats, InboxStatus, InboxTransition, now_ms, parse_entry, parse_output, serialize_entry, serialize_output,
+)
 from ..kernel import ActorInstanceState
 from ..memory_backends import MemoryBackendBase, validate_embedding
 from ..thread_store import ThreadStore
@@ -853,6 +858,544 @@ class PostgresReminderStore:
             self._listen_thread = threading.Thread(target=_listen, name="aorg-pg-reminder-listen", daemon=True)
             self._listen_thread.start()
         return _unsub
+
+    def close(self) -> None:
+        self._stop_evt.set()
+        if self._listen_thread is not None:
+            self._listen_thread.join(timeout=2.5)
+
+
+class PostgresInboxStore:
+    """PostgreSQL durable ingress inbox (`[actors] backend = "postgres"`). It shares the `autoorg_inbox_*` schema and
+    the claim/fencing SQL of .NET `PostgresInboxStore`, so mixed .NET/Python replicas admit, claim, and complete the
+    same entries. Admission locks the lane row (exact lane depth); claims take ready lanes `FOR UPDATE SKIP LOCKED` and
+    bump the lane epoch; every later transition is fenced on `(claimed_by, epoch, head_seq)`. `LISTEN/NOTIFY
+    autoorg_inbox_ready` wakes dispatchers on every pod."""
+
+    NOTIFY_CHANNEL = "autoorg_inbox_ready"
+    capabilities = "durable;multi-writer;push-wakeup;fifo:strict"
+    safety_reconcile_sec = 1.0
+    _OPEN = ["queued", "leased"]
+    _TERMINAL = ["completed", "failed", "dead", "cancelled"]
+
+    def __init__(self, connection_string: str) -> None:
+        import threading
+        self._psycopg = _import_psycopg()
+        self._conn_str = connection_string
+        self._stop_evt = threading.Event()
+        self._listen_lock = threading.Lock()
+        self._listeners: list[Callable[[str], None]] = []
+        self._listen_thread: threading.Thread | None = None
+        self._depth_lock = threading.Lock()
+        self._scope_depth: dict[str, tuple[int, float]] = {}
+        with self._psycopg.connect(self._conn_str) as conn:
+            conn.execute("SELECT pg_advisory_xact_lock(hashtext('autoorg:schema_ddl'))")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS autoorg_inbox_entries (
+                    scope TEXT NOT NULL,
+                    envelope_id TEXT NOT NULL,
+                    lane_key TEXT NOT NULL,
+                    lane_seq BIGINT NOT NULL,
+                    target TEXT NOT NULL,
+                    correlation_id TEXT NOT NULL,
+                    receipt_sha256 TEXT NOT NULL,
+                    body_sha256 TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    attempts INT NOT NULL DEFAULT 0,
+                    next_attempt_at TIMESTAMPTZ NULL,
+                    entry_json JSONB NOT NULL,
+                    admitted_at TIMESTAMPTZ NOT NULL,
+                    handed_off_at TIMESTAMPTZ NULL,
+                    completed_at TIMESTAMPTZ NULL,
+                    expires_at TIMESTAMPTZ NULL,
+                    PRIMARY KEY (scope, envelope_id),
+                    UNIQUE (scope, lane_key, lane_seq),
+                    UNIQUE (scope, receipt_sha256)
+                );
+                CREATE INDEX IF NOT EXISTS autoorg_inbox_entries_status ON autoorg_inbox_entries (scope, status, admitted_at);
+                CREATE INDEX IF NOT EXISTS autoorg_inbox_entries_expires ON autoorg_inbox_entries (expires_at) WHERE expires_at IS NOT NULL;
+                CREATE TABLE IF NOT EXISTS autoorg_inbox_lanes (
+                    scope TEXT NOT NULL,
+                    lane_key TEXT NOT NULL,
+                    head_seq BIGINT NOT NULL DEFAULT 1,
+                    tail_seq BIGINT NOT NULL DEFAULT 0,
+                    ready_at TIMESTAMPTZ NULL,
+                    blocked BOOLEAN NOT NULL DEFAULT FALSE,
+                    claimed_by TEXT NULL,
+                    claimed_until TIMESTAMPTZ NULL,
+                    epoch BIGINT NOT NULL DEFAULT 0,
+                    PRIMARY KEY (scope, lane_key)
+                );
+                CREATE INDEX IF NOT EXISTS autoorg_inbox_lanes_ready ON autoorg_inbox_lanes (scope, ready_at) WHERE ready_at IS NOT NULL;
+                CREATE INDEX IF NOT EXISTS autoorg_inbox_lanes_depth ON autoorg_inbox_lanes (scope, (tail_seq - head_seq + 1) DESC, lane_key);
+                CREATE TABLE IF NOT EXISTS autoorg_inbox_outputs (
+                    scope TEXT NOT NULL,
+                    envelope_id TEXT NOT NULL,
+                    correlation_id TEXT NOT NULL,
+                    output_json JSONB NOT NULL,
+                    emitted_at TIMESTAMPTZ NOT NULL,
+                    PRIMARY KEY (scope, envelope_id)
+                );
+                CREATE INDEX IF NOT EXISTS autoorg_inbox_outputs_corr ON autoorg_inbox_outputs (scope, correlation_id, emitted_at);
+                CREATE TABLE IF NOT EXISTS autoorg_inbox_scopes (
+                    scope TEXT PRIMARY KEY,
+                    secret BYTEA NOT NULL
+                );
+                """
+            )
+
+    @staticmethod
+    def _dt(ms: int | None) -> datetime | None:
+        return None if ms is None else datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(milliseconds=ms)
+
+    @staticmethod
+    def _ms(sec: float) -> int:
+        return int(round(sec * 1000.0))
+
+    def _connect(self, autocommit: bool = False) -> Any:
+        return self._psycopg.connect(self._conn_str, autocommit=autocommit)
+
+    @staticmethod
+    def _load(conn: Any, scope: str, envelope_id: str, for_update: bool = False) -> InboxEntry | None:
+        row = conn.execute(
+            "SELECT entry_json::text FROM autoorg_inbox_entries WHERE scope=%s AND envelope_id=%s" + (" FOR UPDATE" if for_update else ""),
+            (scope, envelope_id)).fetchone()
+        return parse_entry(row[0]) if row else None
+
+    def _insert(self, conn: Any, e: InboxEntry) -> None:
+        conn.execute(
+            """
+            INSERT INTO autoorg_inbox_entries (scope, envelope_id, lane_key, lane_seq, target, correlation_id, receipt_sha256, body_sha256,
+                status, attempts, next_attempt_at, entry_json, admitted_at, handed_off_at, completed_at, expires_at)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s)
+            """,
+            (e.scope, e.envelope_id, e.lane_key, e.lane_seq, e.envelope.target, e.envelope.correlation_id, e.receipt_id_sha256,
+             e.admission.body_sha256, e.status, e.attempts, self._dt(e.next_attempt_at_ms), serialize_entry(e),
+             self._dt(e.admission.admitted_at_ms), self._dt(e.handed_off_at_ms), self._dt(e.completed_at_ms), self._dt(e.expires_at_ms)))
+
+    def _write(self, conn: Any, e: InboxEntry) -> None:
+        conn.execute(
+            """
+            UPDATE autoorg_inbox_entries SET lane_seq=%s, status=%s, attempts=%s, next_attempt_at=%s, entry_json=%s::jsonb,
+                handed_off_at=%s, completed_at=%s, expires_at=%s
+            WHERE scope=%s AND envelope_id=%s
+            """,
+            (e.lane_seq, e.status, e.attempts, self._dt(e.next_attempt_at_ms), serialize_entry(e), self._dt(e.handed_off_at_ms),
+             self._dt(e.completed_at_ms), self._dt(e.expires_at_ms), e.scope, e.envelope_id))
+
+    @staticmethod
+    def _lane(conn: Any, scope: str, lane_key: str) -> tuple[int, int, bool, str | None, int, bool] | None:
+        """`(head, tail, blocked, claimed_by, epoch, claim_live)` of the lane row, locked."""
+        row = conn.execute(
+            """
+            SELECT head_seq, tail_seq, blocked, claimed_by, epoch, (claimed_until IS NOT NULL AND claimed_until > NOW())
+            FROM autoorg_inbox_lanes WHERE scope=%s AND lane_key=%s FOR UPDATE
+            """, (scope, lane_key)).fetchone()
+        return (int(row[0]), int(row[1]), bool(row[2]), row[3], int(row[4]), bool(row[5])) if row else None
+
+    @staticmethod
+    def _advance(conn: Any, scope: str, lane_key: str, from_seq: int) -> None:
+        """Moves the head to the next queued entry after `from_seq` (or past the tail), frees the lease, and deletes
+        the lane once it is empty."""
+        conn.execute(
+            """
+            WITH nxt AS (
+                SELECT lane_seq, next_attempt_at FROM autoorg_inbox_entries
+                WHERE scope=%(s)s AND lane_key=%(l)s AND lane_seq > %(from)s AND status='queued'
+                ORDER BY lane_seq LIMIT 1)
+            UPDATE autoorg_inbox_lanes SET
+                head_seq = COALESCE((SELECT lane_seq FROM nxt), tail_seq + 1),
+                ready_at = CASE WHEN EXISTS (SELECT 1 FROM nxt) THEN COALESCE((SELECT next_attempt_at FROM nxt), NOW()) ELSE NULL END,
+                blocked = FALSE, claimed_by = NULL, claimed_until = NULL
+            WHERE scope=%(s)s AND lane_key=%(l)s
+            """, {"s": scope, "l": lane_key, "from": from_seq})
+        conn.execute(
+            "DELETE FROM autoorg_inbox_lanes WHERE scope=%s AND lane_key=%s AND head_seq > tail_seq AND NOT blocked AND claimed_by IS NULL",
+            (scope, lane_key))
+
+    def _ensure_lane(self, conn: Any, scope: str, lane_key: str) -> tuple[int, int, bool, str | None, int, bool]:
+        """Locks the lane row, creating it after the highest sequence number its retained entries still use. A lane
+        deleted by a concurrent transaction between the insert and the lock is created again."""
+        for _ in range(21):
+            conn.execute(
+                """
+                INSERT INTO autoorg_inbox_lanes (scope, lane_key, head_seq, tail_seq)
+                SELECT %(s)s, %(l)s, m + 1, m FROM (
+                    SELECT COALESCE(MAX(lane_seq), 0) AS m FROM autoorg_inbox_entries WHERE scope=%(s)s AND lane_key=%(l)s) retained
+                ON CONFLICT (scope, lane_key) DO NOTHING
+                """, {"s": scope, "l": lane_key})
+            lane = self._lane(conn, scope, lane_key)
+            if lane is not None:
+                return lane
+        raise RuntimeError(f"Could not lock inbox lane '{lane_key}' in scope '{scope}'.")
+
+    def _notify(self, conn: Any, scope: str) -> None:
+        conn.execute("SELECT pg_notify(%s, %s)", (self.NOTIFY_CHANNEL, scope))
+
+    def _scope_depth_of(self, conn: Any, scope: str) -> int:
+        """Open entries in the scope, cached for one second plus local admits (soft, like .NET)."""
+        with self._depth_lock:
+            cached = self._scope_depth.get(scope)
+            if cached is not None and time.monotonic() - cached[1] < 1.0:
+                return cached[0]
+        count = int(conn.execute("SELECT COUNT(*) FROM autoorg_inbox_entries WHERE scope=%s AND status = ANY(%s)",
+                                 (scope, self._OPEN)).fetchone()[0])
+        with self._depth_lock:
+            self._scope_depth[scope] = (count, time.monotonic())
+        return count
+
+    def try_admit(self, entry: InboxEntry, limits: InboxLimits) -> InboxAdmitResult:
+        for attempt in range(2):
+            with self._connect() as conn:
+                head, tail, _, _, _, _ = self._ensure_lane(conn, entry.scope, entry.lane_key)
+                lane_depth = tail - head + 1 if tail >= head else 0
+                scope_depth = self._scope_depth_of(conn, entry.scope)
+                existing = self._load(conn, entry.scope, entry.envelope_id)
+                if existing is not None:
+                    conn.rollback()
+                    decision = (InboxAdmitDecision.DUPLICATE if existing.admission.body_sha256 == entry.admission.body_sha256
+                                else InboxAdmitDecision.CONFLICT)
+                    position = self.lane_position(entry.scope, entry.envelope_id)
+                    return InboxAdmitResult(decision, existing, -1 if position is None else position, lane_depth, scope_depth)
+                if lane_depth >= limits.max_lane_depth or scope_depth >= limits.max_depth:
+                    conn.rollback()
+                    decision = InboxAdmitDecision.LANE_FULL if lane_depth >= limits.max_lane_depth else InboxAdmitDecision.SCOPE_FULL
+                    return InboxAdmitResult(decision, None, -1, lane_depth, scope_depth)
+                seq = tail + 1
+                new_head = seq if head > tail else head
+                stored = replace(entry, lane_seq=seq, status=InboxStatus.QUEUED, attempts=0)
+                try:
+                    self._insert(conn, stored)
+                except self._psycopg.errors.UniqueViolation:
+                    if attempt > 0:
+                        raise
+                    conn.rollback()
+                    continue
+                conn.execute(
+                    """
+                    UPDATE autoorg_inbox_lanes SET tail_seq=%(seq)s, head_seq=%(head)s,
+                        ready_at = CASE WHEN %(head)s = %(seq)s AND NOT blocked THEN NOW() ELSE ready_at END
+                    WHERE scope=%(s)s AND lane_key=%(l)s
+                    """, {"s": entry.scope, "l": entry.lane_key, "seq": seq, "head": new_head})
+                self._notify(conn, entry.scope)
+            with self._depth_lock:
+                cached = self._scope_depth.get(entry.scope)
+                if cached is not None:
+                    self._scope_depth[entry.scope] = (cached[0] + 1, cached[1])
+            return InboxAdmitResult(InboxAdmitDecision.ADMITTED, stored, seq - new_head, seq - new_head + 1, scope_depth + 1)
+        raise RuntimeError("Inbox admission retried a unique violation without progress.")
+
+    def _claim(self, scope: str, lane_key: str | None, owner: str, max_count: int, lease_sec: float,
+               excluded_targets: list[str] | None) -> list[InboxClaim]:
+        if max_count <= 0:
+            return []
+        claims: list[InboxClaim] = []
+        with self._connect() as conn:
+            picked = conn.execute(
+                """
+                SELECT l.lane_key, l.head_seq FROM autoorg_inbox_lanes l
+                JOIN autoorg_inbox_entries e ON e.scope = l.scope AND e.lane_key = l.lane_key AND e.lane_seq = l.head_seq
+                WHERE l.scope=%(s)s AND (%(lk)s::text IS NULL OR l.lane_key=%(lk)s::text)
+                  AND NOT l.blocked AND l.ready_at <= NOW() AND (l.claimed_until IS NULL OR l.claimed_until < NOW())
+                  AND e.status = ANY(%(open)s) AND (e.next_attempt_at IS NULL OR e.next_attempt_at <= NOW())
+                  AND NOT (e.target = ANY(%(excluded)s::text[]))
+                ORDER BY l.ready_at LIMIT %(n)s
+                FOR UPDATE OF l SKIP LOCKED
+                """, {"s": scope, "lk": lane_key, "open": self._OPEN, "excluded": list(excluded_targets or []), "n": max_count}).fetchall()
+            for lane, head in picked:
+                epoch = int(conn.execute(
+                    """
+                    UPDATE autoorg_inbox_lanes SET claimed_by=%s, claimed_until = NOW() + (%s * INTERVAL '1 millisecond'), epoch = epoch + 1
+                    WHERE scope=%s AND lane_key=%s RETURNING epoch
+                    """, (owner, float(lease_sec) * 1000.0, scope, lane)).fetchone()[0])
+                envelope_id = conn.execute("SELECT envelope_id FROM autoorg_inbox_entries WHERE scope=%s AND lane_key=%s AND lane_seq=%s",
+                                           (scope, lane, head)).fetchone()[0]
+                entry = self._load(conn, scope, envelope_id, for_update=True)
+                leased = replace(entry, status=InboxStatus.LEASED, attempts=entry.attempts + 1, next_attempt_at_ms=None)
+                self._write(conn, leased)
+                claims.append(InboxClaim(scope, lane, int(head), owner, epoch, leased))
+        return claims
+
+    def claim_lane_heads(self, scope: str, owner: str, max_count: int, lease_sec: float,
+                         excluded_targets: list[str] | None = None) -> list[InboxClaim]:
+        return self._claim(scope, None, owner, max_count, lease_sec, excluded_targets)
+
+    def try_claim_lane(self, scope: str, lane_key: str, owner: str, lease_sec: float) -> InboxClaim | None:
+        claims = self._claim(scope, lane_key, owner, 1, lease_sec, None)
+        return claims[0] if claims else None
+
+    def renew(self, claim: InboxClaim, lease_sec: float) -> bool:
+        with self._connect(autocommit=True) as conn:
+            cur = conn.execute(
+                """
+                UPDATE autoorg_inbox_lanes SET claimed_until = NOW() + (%s * INTERVAL '1 millisecond')
+                WHERE scope=%s AND lane_key=%s AND claimed_by=%s AND epoch=%s AND head_seq=%s
+                """, (float(lease_sec) * 1000.0, claim.scope, claim.lane_key, claim.owner, claim.epoch, claim.seq))
+            return cur.rowcount == 1
+
+    def _fenced_head(self, conn: Any, claim: InboxClaim) -> InboxEntry | None:
+        """Locks the lane and its head; returns the head only while `claim` still holds them."""
+        lane = self._lane(conn, claim.scope, claim.lane_key)
+        if lane is None or lane[3] != claim.owner or lane[4] != claim.epoch or lane[0] != claim.seq:
+            return None
+        head = self._load(conn, claim.scope, claim.entry.envelope_id, for_update=True)
+        return head if head is not None and head.lane_seq == claim.seq and head.status == InboxStatus.LEASED else None
+
+    def transition(self, claim: InboxClaim, transition: Any) -> bool:
+        t = transition
+        with self._connect() as conn:
+            head = self._fenced_head(conn, claim)
+            if head is None:
+                return False
+            now = now_ms()
+            if isinstance(t, InboxTransition.HandOff):
+                self._write(conn, replace(head, status=InboxStatus.HANDED_OFF, outcome=t.outcome, executed_pod=t.executed_pod,
+                                          handed_off_at_ms=now, last_error=None))
+                self._advance(conn, claim.scope, claim.lane_key, claim.seq)
+            elif isinstance(t, InboxTransition.Complete):
+                self._write(conn, replace(head, status=InboxStatus.COMPLETED, outcome=t.outcome, executed_pod=t.executed_pod,
+                                          handed_off_at_ms=now, completed_at_ms=now, expires_at_ms=now + self._ms(t.retention_sec),
+                                          last_error=None))
+                self._advance(conn, claim.scope, claim.lane_key, claim.seq)
+            elif isinstance(t, InboxTransition.Fail):
+                self._write(conn, replace(head, status=InboxStatus.FAILED, outcome=t.outcome, last_error=t.error, completed_at_ms=now,
+                                          expires_at_ms=now + self._ms(t.retention_sec)))
+                self._advance(conn, claim.scope, claim.lane_key, claim.seq)
+            elif isinstance(t, InboxTransition.Retry):
+                self._write(conn, replace(head, status=InboxStatus.QUEUED, next_attempt_at_ms=t.next_attempt_at_ms, last_error=t.error))
+                conn.execute("UPDATE autoorg_inbox_lanes SET claimed_by=NULL, claimed_until=NULL, ready_at=%s WHERE scope=%s AND lane_key=%s",
+                             (self._dt(t.next_attempt_at_ms), claim.scope, claim.lane_key))
+            elif isinstance(t, InboxTransition.Dead):
+                self._write(conn, replace(head, status=InboxStatus.DEAD, outcome=InboxOutcome.INTERNAL_ERROR, last_error=t.error,
+                                          completed_at_ms=now, expires_at_ms=now + self._ms(t.retention_sec)))
+                if t.block_lane:
+                    conn.execute("UPDATE autoorg_inbox_lanes SET blocked=TRUE, ready_at=NULL, claimed_by=NULL, claimed_until=NULL "
+                                 "WHERE scope=%s AND lane_key=%s", (claim.scope, claim.lane_key))
+                else:
+                    self._advance(conn, claim.scope, claim.lane_key, claim.seq)
+            else:
+                raise ValueError(f"Unknown inbox transition {transition!r}")
+            self._notify(conn, claim.scope)
+        return True
+
+    def release(self, claim: InboxClaim) -> None:
+        with self._connect() as conn:
+            head = self._fenced_head(conn, claim)
+            if head is None:
+                return
+            self._write(conn, replace(head, status=InboxStatus.QUEUED))
+            conn.execute("UPDATE autoorg_inbox_lanes SET claimed_by=NULL, claimed_until=NULL, ready_at=NOW() WHERE scope=%s AND lane_key=%s",
+                         (claim.scope, claim.lane_key))
+            self._notify(conn, claim.scope)
+
+    def complete(self, scope: str, envelope_id: str, outputs_complete: bool, retention_sec: float) -> bool:
+        with self._connect() as conn:
+            e = self._load(conn, scope, envelope_id, for_update=True)
+            if e is None or e.status != InboxStatus.HANDED_OFF:
+                return False
+            now = now_ms()
+            self._write(conn, replace(e, status=InboxStatus.COMPLETED, outputs_complete=outputs_complete, completed_at_ms=now,
+                                      expires_at_ms=now + self._ms(retention_sec)))
+            return True
+
+    def get(self, scope: str, envelope_id: str) -> InboxEntry | None:
+        with self._connect(autocommit=True) as conn:
+            return self._load(conn, scope, envelope_id)
+
+    def find_by_receipt(self, scope: str, receipt_id_sha256: str) -> InboxEntry | None:
+        with self._connect(autocommit=True) as conn:
+            row = conn.execute("SELECT entry_json::text FROM autoorg_inbox_entries WHERE scope=%s AND receipt_sha256=%s",
+                               (scope, receipt_id_sha256)).fetchone()
+        return parse_entry(row[0]) if row else None
+
+    def lane_position(self, scope: str, envelope_id: str) -> int | None:
+        with self._connect(autocommit=True) as conn:
+            row = conn.execute(
+                """
+                SELECT e.lane_seq - l.head_seq FROM autoorg_inbox_entries e
+                JOIN autoorg_inbox_lanes l ON l.scope = e.scope AND l.lane_key = e.lane_key
+                WHERE e.scope=%s AND e.envelope_id=%s AND e.status = ANY(%s)
+                """, (scope, envelope_id, self._OPEN)).fetchone()
+        return int(row[0]) if row else None
+
+    def stats(self, scope: str, top_lanes: int = 10) -> InboxStats:
+        with self._connect(autocommit=True) as conn:
+            depth, oldest, handed_off, dead = conn.execute(
+                """
+                SELECT COUNT(*) FILTER (WHERE status = ANY(%(open)s)),
+                       COALESCE(EXTRACT(EPOCH FROM (NOW() - MIN(admitted_at) FILTER (WHERE status = ANY(%(open)s)))), 0)::float8,
+                       COUNT(*) FILTER (WHERE status = 'handed_off'),
+                       COUNT(*) FILTER (WHERE status = 'dead')
+                FROM autoorg_inbox_entries WHERE scope=%(s)s
+                """, {"s": scope, "open": self._OPEN}).fetchone()
+            top = conn.execute(
+                """
+                SELECT lane_key, tail_seq - head_seq + 1 FROM autoorg_inbox_lanes
+                WHERE scope=%s AND tail_seq - head_seq + 1 > 0 ORDER BY tail_seq - head_seq + 1 DESC, lane_key LIMIT %s
+                """, (scope, top_lanes)).fetchall()
+            lanes = conn.execute("SELECT COUNT(*) FROM autoorg_inbox_lanes WHERE scope=%s", (scope,)).fetchone()[0]
+        return InboxStats(int(depth), max(0.0, float(oldest)), int(handed_off), int(dead), tuple((k, int(d)) for k, d in top), int(lanes))
+
+    def list_entries(self, scope: str, status: str | None, cursor: str | None, limit: int) -> InboxPage:
+        with self._connect(autocommit=True) as conn:
+            rows = conn.execute(
+                """
+                SELECT entry_json::text FROM autoorg_inbox_entries
+                WHERE scope=%(s)s AND (%(st)s::text IS NULL OR status=%(st)s::text)
+                  AND (%(c)s::text IS NULL OR envelope_id COLLATE "C" > %(c)s::text COLLATE "C")
+                ORDER BY envelope_id COLLATE "C" LIMIT %(n)s
+                """, {"s": scope, "st": status, "c": cursor, "n": limit + 1}).fetchall()
+        entries = [parse_entry(r[0]) for r in rows]
+        return InboxPage(entries[:limit], entries[limit - 1].envelope_id if len(entries) > limit else None)
+
+    def requeue(self, scope: str, envelope_id: str) -> bool:
+        with self._connect() as conn:
+            e = self._load(conn, scope, envelope_id, for_update=True)
+            if e is None or e.status != InboxStatus.DEAD:
+                return False
+            head, tail, blocked, _, _, _ = self._ensure_lane(conn, scope, e.lane_key)
+            reset = replace(e, status=InboxStatus.QUEUED, attempts=0, next_attempt_at_ms=None, outcome=None, completed_at_ms=None,
+                            expires_at_ms=None)
+            if blocked and head == e.lane_seq:
+                self._write(conn, reset)
+                conn.execute("UPDATE autoorg_inbox_lanes SET blocked=FALSE, ready_at=NOW() WHERE scope=%s AND lane_key=%s",
+                             (scope, e.lane_key))
+            else:
+                seq = tail + 1
+                self._write(conn, replace(reset, lane_seq=seq))
+                conn.execute(
+                    """
+                    UPDATE autoorg_inbox_lanes SET
+                        ready_at = CASE WHEN head_seq > tail_seq AND NOT blocked THEN NOW() ELSE ready_at END,
+                        head_seq = CASE WHEN head_seq > tail_seq THEN %(seq)s ELSE head_seq END,
+                        tail_seq = %(seq)s
+                    WHERE scope=%(s)s AND lane_key=%(l)s
+                    """, {"s": scope, "l": e.lane_key, "seq": seq})
+            self._notify(conn, scope)
+            return True
+
+    def cancel(self, scope: str, envelope_id: str, retention_sec: float) -> bool:
+        with self._connect() as conn:
+            e = self._load(conn, scope, envelope_id, for_update=True)
+            if e is None or e.status != InboxStatus.QUEUED:
+                return False
+            lane = self._lane(conn, scope, e.lane_key)
+            at_head = lane is not None and lane[0] == e.lane_seq
+            if at_head and lane[5]:
+                return False
+            now = now_ms()
+            self._write(conn, replace(e, status=InboxStatus.CANCELLED, completed_at_ms=now, expires_at_ms=now + self._ms(retention_sec)))
+            if at_head:
+                self._advance(conn, scope, e.lane_key, e.lane_seq)
+            self._notify(conn, scope)
+            return True
+
+    def delete(self, scope: str, envelope_id: str) -> bool:
+        with self._connect() as conn:
+            e = self._load(conn, scope, envelope_id, for_update=True)
+            if e is None or not InboxStatus.is_terminal(e.status):
+                return False
+            lane = self._lane(conn, scope, e.lane_key)
+            conn.execute("DELETE FROM autoorg_inbox_entries WHERE scope=%s AND envelope_id=%s", (scope, envelope_id))
+            if lane is not None and lane[2] and lane[0] == e.lane_seq:
+                self._advance(conn, scope, e.lane_key, e.lane_seq)
+            self._notify(conn, scope)
+            return True
+
+    def append_output(self, scope: str, output: InboxOutput) -> None:
+        with self._connect(autocommit=True) as conn:
+            conn.execute(
+                """
+                INSERT INTO autoorg_inbox_outputs (scope, envelope_id, correlation_id, output_json, emitted_at)
+                VALUES (%s, %s, %s, %s::jsonb, %s) ON CONFLICT (scope, envelope_id) DO NOTHING
+                """, (scope, output.envelope_id, output.correlation_id, serialize_output(output), self._dt(output.emitted_at_ms)))
+
+    def list_outputs(self, scope: str, correlation_id: str, since_ms: int) -> list[InboxOutput]:
+        with self._connect(autocommit=True) as conn:
+            rows = conn.execute(
+                """
+                SELECT output_json::text FROM autoorg_inbox_outputs
+                WHERE scope=%s AND correlation_id=%s AND emitted_at >= %s ORDER BY emitted_at, envelope_id COLLATE "C"
+                """, (scope, correlation_id, self._dt(since_ms))).fetchall()
+        return [parse_output(r[0]) for r in rows]
+
+    def sweep_handed_off(self, scope: str, older_than_sec: float, retention_sec: float) -> int:
+        with self._connect() as conn:
+            ids = [r[0] for r in conn.execute(
+                """
+                SELECT envelope_id FROM autoorg_inbox_entries
+                WHERE scope=%s AND status='handed_off' AND handed_off_at <= NOW() - (%s * INTERVAL '1 millisecond')
+                LIMIT 1000 FOR UPDATE SKIP LOCKED
+                """, (scope, float(older_than_sec) * 1000.0)).fetchall()]
+            now = now_ms()
+            for envelope_id in ids:
+                e = self._load(conn, scope, envelope_id)
+                self._write(conn, replace(e, status=InboxStatus.COMPLETED, outputs_complete=False, completed_at_ms=now,
+                                          expires_at_ms=now + self._ms(retention_sec)))
+            return len(ids)
+
+    def purge_expired(self, output_retention_sec: float, max_count: int) -> int:
+        with self._connect(autocommit=True) as conn:
+            removed = conn.execute(
+                """
+                DELETE FROM autoorg_inbox_entries e WHERE (e.scope, e.envelope_id) IN (
+                    SELECT x.scope, x.envelope_id FROM autoorg_inbox_entries x
+                    WHERE x.expires_at <= NOW() AND x.status = ANY(%s)
+                      AND NOT EXISTS (SELECT 1 FROM autoorg_inbox_lanes l
+                                      WHERE l.scope = x.scope AND l.lane_key = x.lane_key AND l.blocked AND l.head_seq = x.lane_seq)
+                    LIMIT %s)
+                """, (self._TERMINAL, max_count)).rowcount
+            outputs = conn.execute(
+                """
+                DELETE FROM autoorg_inbox_outputs WHERE (scope, envelope_id) IN (
+                    SELECT scope, envelope_id FROM autoorg_inbox_outputs WHERE emitted_at <= NOW() - (%s * INTERVAL '1 millisecond') LIMIT %s)
+                """, (float(output_retention_sec) * 1000.0, max(0, max_count - removed))).rowcount
+        return removed + outputs
+
+    def get_scope_secret(self, scope: str) -> bytes:
+        import secrets
+        with self._connect(autocommit=True) as conn:
+            conn.execute("INSERT INTO autoorg_inbox_scopes (scope, secret) VALUES (%s, %s) ON CONFLICT (scope) DO NOTHING",
+                         (scope, secrets.token_bytes(32)))
+            return bytes(conn.execute("SELECT secret FROM autoorg_inbox_scopes WHERE scope=%s", (scope,)).fetchone()[0])
+
+    def start_wakeup_listener(self, on_ready: Callable[[str], None]) -> Callable[[], None]:
+        import threading
+
+        def fan_out(scope: str) -> None:
+            with self._listen_lock:
+                listeners = list(self._listeners)
+            for cb in listeners:
+                try:
+                    cb(scope)
+                except Exception:
+                    pass
+
+        def unsubscribe() -> None:
+            with self._listen_lock:
+                if on_ready in self._listeners:
+                    self._listeners.remove(on_ready)
+
+        with self._listen_lock:
+            self._listeners.append(on_ready)
+            if self._listen_thread is not None:
+                return unsubscribe
+
+            def listen() -> None:
+                while not self._stop_evt.is_set():
+                    try:
+                        with self._psycopg.connect(self._conn_str, autocommit=True) as conn:
+                            conn.execute(f"LISTEN {self.NOTIFY_CHANNEL}")
+                            while not self._stop_evt.is_set():
+                                for note in conn.notifies(timeout=1.0):
+                                    fan_out(note.payload)
+                    except Exception:
+                        self._stop_evt.wait(2.0)
+
+            self._listen_thread = threading.Thread(target=listen, name="aorg-pg-inbox-listen", daemon=True)
+            self._listen_thread.start()
+        return unsubscribe
 
     def close(self) -> None:
         self._stop_evt.set()

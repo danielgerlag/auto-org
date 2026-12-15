@@ -50,7 +50,7 @@ class OrgAclDeniedError(Exception):
     pass
 
 
-class OrgContractViolationError(Exception):
+class OrgContractViolationError(RuntimeError):
     pass
 
 

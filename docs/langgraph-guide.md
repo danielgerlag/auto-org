@@ -288,6 +288,27 @@ When `cluster_actor_forwarder` is set, `AutoOrgLangGraphEngine` releases `_upgra
 
 **Ingress admission control.** `[ingress] max_inflight` and `max_waiters_per_key` (both default `0`, unbounded) are read into `engine.ingress_admission`. `OrgHttpIngressServer` applies them and returns `429` with `Retry-After`. A custom host should wrap each public request in `with engine.ingress_admission.admit():`, call `engine.submit_external(..., ingress_root=True)`, and map `IngressBackpressureError` to `429` with `Retry-After: exc.retry_after_sec`. Pass `ingressRoot` from `/internal/deliver` bodies to `submit_external(ingress_root=...)` so the owner pod enforces the key cap; `route_or_forward` raises `IngressBackpressureError` when the owner sheds the request. See `docs/server.md` ("Ingress admission control").
 
+### Durable ingress inbox
+
+With `[ingress] inbox = "on"` (default `"off"`), `OrgHttpIngressServer` admits each request to a durable inbox before any actor runs and answers per `Prefer`, `[ingress] mode` and `sync_wait_sec`: the terminal result (`200` with today's body plus `receiptId`, `status` and `outcome`), or `202` with `Location: /inbox/{receiptId}`. Conflicting replays answer `409`, full lanes `429` and a full inbox `503`, each with `Retry-After`. The inbox store follows `[actors]` (`in_memory`, `json_dir`, `sqlite`, `postgres`); entries, lanes, receipt ids and the Postgres `autoorg_inbox_*` tables are identical to the .NET runtime, so Python and .NET replicas can share one inbox. The contract, keys and status codes are in `docs/server.md` ("Durable ingress inbox") and `docs/persistence.md` ("Durable ingress inbox").
+
+```python
+import os
+from autoorg_core.ingress import OrgHttpIngressServer
+
+# [ingress]
+# inbox = "on"
+# lane_release = "handoff"       # or "completed": hold the lane until the whole cascade drained
+server = OrgHttpIngressServer(engine, port=8080, admin_token=os.environ["AORG_ADMIN_TOKEN"])
+server.start()
+```
+
+- **Dispatch.** An `IngressDispatcher` thread claims ready lane heads (`dispatch_concurrency`), renews each lease every `lease_sec/3`, and calls `engine.submit_external_with_handoff(envelope)`. That returns at the durable receiver point: a stateful actor's commit with its outbox batch in `handoff.pending`, or the end of the local drain for agents and stateless actors. The lane then moves on and `engine.deliver_pending(handoff)` runs the cascade. Transport and store failures retry with full-jitter backoff; route, contract, `ensures` and budget failures fail at once; after `max_attempts` the entry is dead-lettered (`on_poison`). Approval gates that park on `interrupt()` during dispatch are registered with the server, so `GET /approvals/pending` lists them as before.
+- **Receipts.** `GET /inbox/{receiptId}` (with `Prefer: wait=N`) returns status, outcome, lane position and the correlation's outputs. With `ingress_hmac_secret` set, sign the GET (empty body) or send the admin token.
+- **Admin.** `GET /inbox`, `GET /inbox/stats`, `POST /inbox/{envelopeId}/requeue|cancel` and `DELETE /inbox/{envelopeId}` require `Authorization: Bearer <admin_token>`; without `admin_token` they always answer `401`.
+- **Custom hosts.** `inbox = engine.create_ingress_inbox()` builds the inbox from the bindings; call `inbox.start()`, `inbox.admit(IngressSubmission(...))`, `inbox.wait_for_terminal(...)` and `inbox.close()` on shutdown, which releases unfinished leases so another replica takes over.
+- **Clusters.** The forwarder receives `await_cascade` and `inbox_root` in the envelope dict and `route_or_forward(..., on_outcome=...)` reports the owner's `X-AutoOrg-Outcome`; pass it to `engine.report_forwarded_outcome(envelope_id, outcome, executed_pod)`. With `lane_release = "handoff"` and a shared (`postgres`) store, the owner answers at its commit and completes the entry once its cascade drained (`engine.deliver_forwarded(envelope, inbox=...)` implements the owner side). With `lane_release = "completed"` or a per-pod store, every forwarded hop answers only after the owner's whole cascade.
+
 ### How AI agents move across pods
 
 - **Stateless agents** (no `thread_by`) execute on whichever pod dispatches the turn, sharing `[memories.*]` through Postgres, Cosmos DB, Foundry, or `git_memory_graph`.
