@@ -302,7 +302,10 @@ public static class ProofCertifier
                 ? covers.Select(c => (Verify: c.Split('.', 2)[0], Name: c.Split('.', 2)[1]))
                 : [(Verify: "", Name: o.Subject)];
             foreach (var (verify, name) in targets)
-                results.Add(new ProofPropertyResult(verify, name, kind, result, "induction", ProofScopes.Unbounded, holds ? fuzz : null));
+                results.Add(new ProofPropertyResult(verify, name, kind, result, "induction", ProofScopes.Unbounded, holds ? fuzz : null)
+                {
+                    Ranking = o.Ranking
+                });
         }
 
         var detail = $"Unbounded inductive proofs ({report.Solver}): {proved} obligation(s) proved ({validated} in the fuzz-validated fragment), {skipped} skipped (unsupported, unknown, not inductive or undischarged)"

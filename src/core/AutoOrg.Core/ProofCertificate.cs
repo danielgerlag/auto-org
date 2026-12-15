@@ -110,13 +110,16 @@ public sealed record ProofPropertyResult(
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public int? TriggerCount { get; init; }
 
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public ResponseRanking? Ranking { get; init; }
+
     public bool IsUnbounded => string.Equals(Scope, ProofScopes.Unbounded, StringComparison.Ordinal);
 
     internal bool IsBoundedClaim => !IsUnbounded && Kind is "invariant" or "temporal" or "response" or "precedence";
 
     /// <summary>An unbounded proof that counts toward `strict_formal`: proved, and inside the fuzz-validated fragment.</summary>
     public bool IsValidatedUnboundedProof =>
-        IsUnbounded && FuzzValidated == true && string.Equals(Result, ProofPropertyResults.Proved, StringComparison.Ordinal);
+        Kind != "ranked_response" && IsUnbounded && FuzzValidated == true && string.Equals(Result, ProofPropertyResults.Proved, StringComparison.Ordinal);
 }
 
 /// <summary>
@@ -180,6 +183,16 @@ public sealed record ProofCertificate(
                 b.Add($"{t.Verify}.{t.Name}: missing initial-state temporal evidence; rebuild the certificate");
         }
         var monitors = props.Where(p => p.Kind is "response" or "precedence").ToList();
+        foreach (var p in props.Where(p => p.Kind == "ranked_response"))
+        {
+            if (!p.IsUnbounded || p.Engine != "induction" || p.FuzzValidated == true ||
+                p.Result is not (ProofPropertyResults.Proved or ProofPropertyResults.Skipped) ||
+                p.Result == ProofPropertyResults.Proved && p.FuzzValidated != false ||
+                p.Ranking is not { Field.Length: > 0, FairDelivery.Length: > 0 } ||
+                !(Engines ?? []).Any(e => e is { Name: "induction", Completed: true, Passed: true }) ||
+                !monitors.Any(m => m.Kind == "response" && m.Verify == p.Verify && m.Name == p.Name))
+                b.Add($"{p.Verify}.{p.Name}: invalid ranked response evidence");
+        }
         foreach (var p in monitors)
         {
             var name = $"{p.Verify}.{p.Name}";

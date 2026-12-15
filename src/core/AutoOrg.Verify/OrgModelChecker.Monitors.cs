@@ -8,6 +8,39 @@ public static partial class OrgModelChecker
     private readonly record struct Slot(string Property, string Key);
     private sealed record MonitorFailure(Slot Slot, string Kind, string Reason);
 
+    // Non-vacuity only: witness an actual world input, a commit opening the obligation and
+    // the same key's queued progress turn. No bounded search result discharges induction.
+    internal static bool WitnessRankedStart(OrgSpec spec, VerifyDecl verify, ActorDecl actor, ResponseAssertion rule, string progress)
+    {
+        var ctx = BuildContext(spec, verify);
+        var inputs = new List<Successor>();
+        ExpandWorldInputs(ctx, BuildInitialState(spec, verify, ctx.Msgs), inputs);
+        foreach (var input in inputs)
+        {
+            var msg = input.Next.Mailbox.Single();
+            if (msg.Target != actor.Name || msg.Sender == actor.Name || msg.MsgType == progress) continue;
+            if (!ctx.Msgs[msg.MsgType].Fields.All(f => f.TypeName switch
+                {
+                    "Id" => msg.Payload[f.Name] is string,
+                    "Int" => msg.Payload[f.Name] is int,
+                    "Bool" => msg.Payload[f.Name] is bool,
+                    _ => false
+                })) continue;
+            var turns = new List<Successor>();
+            ExpandActorMessage(ctx, input.Next, 0, actor, turns);
+            foreach (var step in turns)
+            {
+                if (step.Failure is not null || step.Event is not ActorTurnEvent { Outcome: TurnOutcome.Committed } turn ||
+                    AdvanceMonitors(ctx, step.Next, step) is not null ||
+                    !step.Next.PendingResponses.ContainsKey(new(rule.Name, turn.Key))) continue;
+                if (step.Next.Mailbox.Any(m => m.Target == actor.Name && m.Sender == actor.Name &&
+                    m.MsgType == progress && OrgStepKernel.ResolveEntityKey(actor, m.Payload) == turn.Key))
+                    return true;
+            }
+        }
+        return false;
+    }
+
     // Called on the initial state and on each successor, including during replay. A cloned world
     // carries its parent's history; no trigger timestamp enters the identity of an unbounded obligation.
     private static MonitorFailure? AdvanceMonitors(CheckerContext ctx, WorldState state, Successor? step)
