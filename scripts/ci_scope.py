@@ -18,6 +18,7 @@ JOBS = {
     "dotnet": "dotnet-and-tla",
     "python": "python-langgraph",
     "binaries": "build-binaries",
+    "tlaps": "tlaps-proofs",
 }
 DOTNET = {"dotnet", "orleans", "persistence", "binaries"}
 RULES = (
@@ -26,6 +27,7 @@ RULES = (
     (("src/python/*",), {"python", "persistence", "dotnet"}),
     (("src/langgraph/*",), {"python", "persistence"}),
     (("tests/*",), {"dotnet", "orleans", "persistence", "python"}),
+    (("specs/tla/proofs/*", "scripts/check_tla_proofs.sh"), {"tlaps"}),
     (("examples/*", "specs/*"), {"dotnet", "python"}),
     (("infra/kubernetes/*",), {"helm", "dotnet", "binaries"}),
     (("infra/scale-test/*",), {"dotnet", "python", "persistence"}),

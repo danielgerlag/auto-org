@@ -60,17 +60,19 @@ public sealed record FuzzCaseResult(
     EngineVerdict? Tlc = null,
     string? Replay = null,
     int BfsStates = 0,
-    string? Walk = null)
+    string? Walk = null,
+    OracleResult? Oracle = null)
 {
     public override string ToString() =>
-        $"seed {Seed,5} {Outcome,-9} bfs={Bfs?.ToString() ?? "-"} unreduced={BfsUnreduced?.ToString() ?? "-"} tlc={Tlc?.ToString() ?? "-"} replay={Replay ?? "-"} walk={Walk ?? "-"} states={BfsStates} [{Features}] {Detail}";
+        $"seed {Seed,5} {Outcome,-9} bfs={Bfs?.ToString() ?? "-"} unreduced={BfsUnreduced?.ToString() ?? "-"} tlc={Tlc?.ToString() ?? "-"} replay={Replay ?? "-"} walk={Walk ?? "-"} oracle={Oracle?.ToString() ?? "-"} states={BfsStates} [{Features}] {Detail}";
 }
 
 /// <summary>
 /// Runs one generated spec through the BFS checker (with and without reductions), TLC, and — for BFS safety
 /// counterexamples — the runtime replay, and reports whether they agree. When BFS passes, random concrete executions
 /// (<see cref="RandomRuntimeWalker"/>) must not break an invariant either: TLC shares the derived value domains, so
-/// only independently drawn values can expose a domain that skipped a reachable violation.
+/// only independently drawn values can expose a domain that skipped a reachable violation; so can TLC with
+/// brute-force domains (<see cref="BruteForceOracle"/>), when enabled.
 /// </summary>
 public static class EngineDifferentialHarness
 {
@@ -92,7 +94,7 @@ public static class EngineDifferentialHarness
         ("INVARIANT_VIOLATION: Live local invariant", "live-invariant-guard-stops-cascade"),
     ];
 
-    public static async Task<FuzzCaseResult> RunAsync(FuzzSpec fuzz, bool runTlc, bool runReplay, string workDir)
+    public static async Task<FuzzCaseResult> RunAsync(FuzzSpec fuzz, bool runTlc, bool runReplay, string workDir, bool runOracle = false, int? oracleTimeoutSeconds = null)
     {
         OrgSpec spec;
         try
@@ -155,6 +157,16 @@ public static class EngineDifferentialHarness
                 problems.Add($"BFS passed but a random runtime execution violates {violation}");
         }
 
+        OracleResult? oracle = null;
+        if (runOracle && bfs.Passed)
+        {
+            oracle = BruteForceOracle.Check(fuzz.Source, workDir, BfsPasses, timeoutSeconds: oracleTimeoutSeconds);
+            if (oracle.Outcome == OracleOutcome.FalsePass)
+                problems.Add($"BFS passed but TLC with brute-force domains found a violation: {oracle.Detail}\nminimized spec:\n{oracle.Minimized}\nTLC counterexample:\n{oracle.Trace}");
+            else if (oracle.Outcome != OracleOutcome.Passed)
+                notes.Add($"brute-force oracle {oracle.Outcome}: {oracle.Detail}");
+        }
+
         string? replay = null;
         if (runReplay && bfsReport.FailureKind == "SafetyInvariant")
         {
@@ -183,11 +195,11 @@ public static class EngineDifferentialHarness
         }
 
         return new(fuzz.Seed, problems.Count == 0 ? FuzzOutcome.Agree : FuzzOutcome.Disagree, fuzz.Features,
-            string.Join("\n", problems.Concat(notes)), bfs, unreduced, tlc, replay, bfsReport.ExploredStates, walk);
+            string.Join("\n", problems.Concat(notes)), bfs, unreduced, tlc, replay, bfsReport.ExploredStates, walk, oracle);
     }
 
     /// <summary>TLC's refusal of values it can't hold exactly (sub-milli Floats, integers beyond its 32-bit range).</summary>
-    private static bool IsRepresentationRefusal(string? error) =>
+    public static bool IsRepresentationRefusal(string? error) =>
         error is not null && (error.Contains("exactly", StringComparison.Ordinal) || error.Contains("32-bit", StringComparison.Ordinal)
             || error.Contains("overflow", StringComparison.OrdinalIgnoreCase));
 
@@ -235,6 +247,14 @@ public static class EngineDifferentialHarness
             sb.Append(line).Append('\n');
         }
         return sb.ToString().TrimEnd('\n') + "\n";
+    }
+
+    /// <summary>Whether the BFS checker passes the spec within its state limit.</summary>
+    public static bool BfsPasses(string source)
+    {
+        var spec = AorgParser.Parse(source);
+        var r = OrgModelChecker.Verify(spec, spec.Verifications[0], MaxBfsStates);
+        return r.Passed;
     }
 
     private static EngineVerdict Bfs(string source, bool unreducedLeg)

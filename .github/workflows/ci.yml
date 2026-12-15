@@ -15,6 +15,7 @@ jobs:
       dotnet: ${{ steps.scope.outputs.dotnet }}
       python: ${{ steps.scope.outputs.python }}
       binaries: ${{ steps.scope.outputs.binaries }}
+      tlaps: ${{ steps.scope.outputs.tlaps }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -290,6 +291,20 @@ jobs:
           retention-days: 14
           if-no-files-found: error
 
+  tlaps-proofs:
+    needs: changes
+    if: needs.changes.outputs.tlaps == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the TLA+ Proof System (tlapm)
+        run: |
+          curl -fsSL https://github.com/tlaplus/tlapm/releases/download/1.6.0-pre/tlapm-1.6.0-pre-x86_64-linux-gnu.tar.gz -o "$RUNNER_TEMP/tlapm.tgz"
+          tar -xzf "$RUNNER_TEMP/tlapm.tgz" -C "$RUNNER_TEMP"
+          echo "TLAPM=$RUNNER_TEMP/tlapm/bin/tlapm" >> "$GITHUB_ENV"
+      - name: Check the verifier's proof rules with tlapm
+        run: bash scripts/check_tla_proofs.sh
+
   ci:
     name: CI required
     if: always()
@@ -301,6 +316,7 @@ jobs:
       - dotnet-and-tla
       - python-langgraph
       - build-binaries
+      - tlaps-proofs
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

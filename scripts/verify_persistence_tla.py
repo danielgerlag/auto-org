@@ -46,6 +46,13 @@ MODELS = {
         "fresh_identity": "NoDuplicatePromotion",
         "shared_namespace": "StoreIsolation",
     },
+    "ReentrantRebase": {
+        "no_rebase": "NoLostAdd",
+        "drop_adds": "NoLostAdd",
+        "clear_writes": "PreYieldWriteSurvives",
+        "skip_dup_check": "NoDoubleApply",
+        "release_on_yield": "OutboxOnlyOnCommit",
+    },
     "IngressInbox": {
         "ack_before_persist": "AckImpliesPersisted",
         "no_admission_dedup": "AdmissionIdempotent",

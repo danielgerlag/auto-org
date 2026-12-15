@@ -1,0 +1,160 @@
+# Machine-checked proofs about the verifier
+
+These TLA+ modules prove the rules that auto-org's verification engines rely on. They don't model the `.aorg` language. Each one models the abstract structure a rule depends on (keyed actor states, turns, messages, state graphs) and states as explicit `ASSUME`s the facts the C# code establishes about it. The TLA+ Proof System (`tlapm`) checks every proof. Nothing here is a paper argument.
+
+| Module | Obligations | Proves |
+| :--- | ---: | :--- |
+| `PerKeyInduction.tla` | 91 | Per-key induction, including reentrant turns, is sound for every interleaving |
+| `AssumeGuarantee.tla` | 94 | Circular assume/guarantee contracts are sound under the prover's conditions |
+| `PartialOrderReduction.tla` | 330 | Ample sets per correlation key preserve safety verdicts |
+| `SymmetrySafety.tla` | 59 | Exploring one state per `Id` renaming misses no safety violation |
+| `FairSccWalks.tla` | 178 | Walk lemmas used by `FairSccLiveness` |
+| `FairSccLiveness.tla` | 604 | The fair-SCC check reports a violation iff a weakly fair behaviour never satisfies P |
+| `SymmetryLiveness.tla` | 291 | Fair behaviours lift between the symmetry quotient and the full graph |
+| `LivenessVerdict.tla` | 93 | The BFS liveness verdict equals TLA+'s, with or without symmetry reduction |
+
+## Running the proofs
+
+Install `tlapm` from the [tlapm releases](https://github.com/tlaplus/tlapm/releases) (the CI job uses the `1.6.0-pre` Linux build; these proofs were checked with build `3d9a552`). Then run:
+
+```bash
+scripts/check_tla_proofs.sh                      # every module
+scripts/check_tla_proofs.sh PerKeyInduction.tla  # one module
+TLAPM=/path/to/tlapm TLAPM_THREADS=8 scripts/check_tla_proofs.sh
+```
+
+The script fails if any obligation is unproved. On Windows, run it from WSL. A full run takes about four minutes on four threads. The `tlaps-proofs` CI job runs it whenever this folder changes.
+
+## Theorem by theorem
+
+### Per-key induction (`aorg prove`)
+
+`PerKeyInduction.tla` proves `THEOREM Soundness == Spec => []AllInv`: every committed state of every key satisfies `Inv`, whatever the interleaving.
+
+The rule it justifies is in `src/core/AutoOrg.Verify/Induction/InductiveInvariantProver.cs` (`AnalyzeActor`) and `SymbolicEncoder.cs` (`RunHandler`, the yield modelling). The prover checks three things:
+
+- `InitInv`: `Inv` holds on the field defaults.
+- `StartOK`: a handler segment that starts in an `Inv` state commits an `Inv` state.
+- `ResumeOK`: after a suspension (`judge`, `extern`, pre-commit `call`), the remaining segment runs on `Rebase(r, w)` for an arbitrary `Inv` state `r` and commits an `Inv` state.
+
+`SuspOK` is the set of suspension points the encoder's unrolling reaches. The encoder checks whole handler paths. That check is equivalent to the segment conditions because a resumed segment depends only on its continuation (remaining statements, locals, pending writes) and on the rebased draft.
+
+The runtime model follows `OrgFabricEngine.ExecuteActorTurnAsync` and `OrgActorGrain`:
+
+- Each segment runs under the per-key lock.
+- A reentrant turn releases the lock while it awaits its effect.
+- Other turns, on the same key or on other keys, commit in between.
+- On resume the turn rebases onto the latest committed state.
+- Rolled-back and duplicate turns change nothing.
+
+Part 2 proves properties of the kernel's concrete rebase (`TurnSession.RebaseState` in `src/core/AutoOrg.Core/OrgStepKernel.cs`):
+
+- `RebaseIdempotent`: re-applying the recorded writes at a later resume changes nothing.
+- `RebaseFrame`: fields the turn didn't touch keep the interleaved turns' values.
+- `RebaseNoLostAdd`: `+=` keeps both the interleaved and the turn's own additions.
+- `RebaseWriteWins`: a plain write made before the yield wins.
+
+`invariant` here means the conjunction of the invariants proven together (the Houdini survivors).
+
+### Circular assume/guarantee contracts
+
+`AssumeGuarantee.tla` proves `THEOREM Soundness`: every committed state satisfies its actor's invariants, every message an actor sends satisfies its domain's proven guarantees, and every message a gated handler accepts satisfies the consumer's assumption. The proof is an induction over the set of all messages ever sent. That is the "induction over message causality" the prover cites. It assumes no acyclicity, so domains may assume each other's guarantees.
+
+The conditions match `InductiveInvariantProver.cs` exactly:
+
+| Assumption | Code |
+| :--- | :--- |
+| `Gate(h)`: an assumption constrains handler `h` | `ApplicableAssumptions`. The consumer domain imports the message and has an assumption on it. `h` has at least one allowed sender. Every allowed sender is a declared actor or agent whose `DomainOf` is a peer domain that exports the message. |
+| `TurnOK`: invariants preserved, guarantees hold at every emit | `AnalyzeActor` and `ProveGuarantee`/`CheckEmits`, both under the handler's applicable assumptions |
+| `AgentOK`: no agent of the domain emits a guaranteed message | `ProveGuarantee` reports the guarantee violated otherwise |
+| `Discharge`: every peer exporter has proven guarantees that entail the assumption | `DischargeAssumption`; `PropagateAssumptionFailures` downgrades any proof that rests on an assumption that isn't discharged |
+
+What stays trusted is listed in the module header:
+
+- Sender names are authentic: an external client can't send as an actor or agent.
+- Agents emit only their declared routes (`OrgFabricEngine.BuildAgentCapabilityTools` only creates `emit_<Msg>_to_<Target>` tools for them).
+- Payloads carry values of their declared types.
+
+Timers, reminders and approvals fall under external senders: their handlers never pass the gate, so nothing is assumed about them. Reentrant turns are atomic in this model; `PerKeyInduction` covers them.
+
+### Partial-order reduction
+
+`PartialOrderReduction.tla` proves these theorems:
+
+- `Completeness`: every reachable state is `Covered`: for each key `j`, some explored state has the same component for `j` and either the same shared summary or a summary that `j`'s steps can't tell apart.
+- `Soundness`: every explored state is reachable.
+- `InvariantPreserved`, `FailurePreserved`, `VerdictPreserved`: the reduced and full runs report a violation in exactly the same cases.
+
+Each code condition maps to an assumption (`src/core/AutoOrg.Verify/OrgModelChecker.Reductions.cs`):
+
+- `TryCreate` gives the product structure (`StepFrame`, `StepCommute`).
+- `Select`'s checks (a) to (d) give `Insensitive` for the chosen key:
+  - (a) no agent, world-input or approval step in the group;
+  - (b) every successor keeps `PendingCount`;
+  - (c) no pending approval for the key;
+  - (d) no world input still possible for it.
+- Check (e) (no ample successor already in `graph.Index`) gives the cycle proviso: ample successors get larger discovery indices.
+- `OrgModelChecker.Explore.cs` checks failures on every successor of an explored state before `Select` runs. Invariants are per actor instance, so they depend on one key's component.
+
+The shared summary covers `PendingCount`, the agent-step count and the fired world inputs. The last two only grow, so an agent step disabled by `MaxAgentSteps` stays disabled. This is proven, not assumed.
+
+What stays trusted:
+
+- The mapping from the C# checks to `Insensitive`, `Neutral` and `Ungated` is argued in the header, not mechanized.
+- `StepCommute` treats `CorrelationCostUsd` addition as commutative, although `Math.Round` over doubles can differ in the last bit. POR is disabled when a budget meets priced tools, so no verdict reads that value.
+- 128-bit fingerprints are assumed collision-free.
+
+### Symmetry reduction
+
+`SymmetrySafety.tla` proves `Completeness`: every reachable state has a renaming among the explored states. It also proves `NoMissedViolation` and `NoMissedFailure`.
+
+The code is `SymmetricIds` in `OrgModelChecker.Reductions.cs` and `Fingerprint` in `OrgModelChecker.Explore.cs`. `Fingerprint` takes the least fingerprint over all renderings under the permutations of the `Id` bound. These facts are assumptions:
+
+- Every renaming is an automorphism of the transition relation that preserves invariants and failures. `SymmetricIds` establishes this syntactically:
+  - no literal, enum value, role, judge option, bound or derived domain names only some of the `Id` values;
+  - the values have equal lengths and are not numbers or booleans;
+  - only value-preserving builtins are called.
+
+  The evaluator (`ExprEvaluator`) observes strings only through equality, `size`/`len`, and numeric parsing for `<`, `+` and similar operators, so these checks cover every way it can tell two `Id`s apart.
+- Equal fingerprints mean equal orbits, which needs collision-free hashing and an injective rendering.
+
+### Liveness and fair SCCs
+
+`FairSccLiveness.tla` proves `FairSccCorrect`. It formalizes `FindLivenessWitness` from `OrgModelChecker.Explore.cs`, including `FairLoop` and `StronglyConnectedComponents`, and TLA+'s `WF_vars` semantics in two readings: per step pair, as TLA+ evaluates it, and with one label per step. The BFS check reports a violation exactly when either reading admits a fair behaviour along which P never holds. A violation is reported when one of these holds:
+
+- (a) a P-false state, reachable through P-false states, has no fairness class enabled;
+- (b) a nontrivial maximal SCC of those states has, for every class, either an in-SCC edge of that class or a member where the class is disabled.
+
+`SymmetryLiveness.tla` proves `Lift` and `Project`:
+
+- `Lift`: a fair labelled walk of the symmetry quotient gives a fair behaviour of the full graph, built by primitive recursion that carries the accumulated renaming.
+- `Project`: a fair full behaviour maps to a fair walk of the quotient.
+
+`LivenessVerdict.tla` instantiates `FairSccLiveness` with the graph the BFS builds. It proves `Verdict == Q!BfsCheck <=> ViolF`: the BFS liveness verdict equals TLA+'s, with symmetry reduction and (taking the identity as the only renaming) without it. Partial-order reduction is never used when there are temporal properties.
+
+The models follow the TLA+ that `TlaEmitter` produces. That module flips `stepParity` on every step when the verify block has temporal properties, so no `Next` step stutters, even one that leaves the org state unchanged. Correspondingly, `Explore.cs` counts every edge, self-loops included, as enabling and taking its class.
+
+Assumptions:
+
+- The BFS completed (no `StateLimitExceeded`), so the graph is finite.
+- The BFS and `TlaEmitter`'s `Fairness` have the same fairness classes: one per handler, drop, agent, role and world input.
+- P is a state predicate.
+
+## Related model-checked spec
+
+`specs/tla/ReentrantRebase.tla` is a TLC model, not a proof. It models the kernel's suspend → rebase → resume protocol and checks these properties:
+
+- `NoLostAdd`
+- `PreYieldWriteSurvives`
+- `OutboxOnlyOnCommit`
+- `NoDoubleApply`
+- `AllTurnsFinish`
+
+It runs with interleaved turns, concurrent redeliveries, turns with two suspension points and rollbacks. `scripts/verify_persistence_tla.py` requires TLC to refute five broken variants of the protocol.
+
+## What these proofs don't cover
+
+- The step from C# to model. Each assumption names the code that establishes it, but the C# isn't verified against the model.
+- The SMT encoding itself, meaning that `SymbolicEncoder` encodes handler semantics faithfully. The differential fuzzers (`InductionDifferentialFuzzTests`, `EngineDifferentialFuzzTests`) test it against the runtime kernel instead.
+- Derived value domains (`ValueDomains`). These are tested by the brute-force TLC oracle and the random runtime walker in the engine-differential fuzzer, not proven.
+- The solver, `tlapm` and TLC themselves, and hash collisions.

@@ -283,7 +283,7 @@ domain Fulfillment from "./domains/fulfillment.aorg" {
 - A **guarantee** is proven at every `emit` of the message by the domain's actors (with the actors' proven invariants as hypotheses). If an agent of the domain emits it, the guarantee is reported as violated: LLM payloads are unconstrained.
 - An **assumption** constrains the payloads of imported messages in the consumer's proofs, but only for handlers whose every allowed sender lives in a peer domain that exports the message.
 - An assumption is **discharged** when the proven guarantees of every peer domain exporting the message entail it (checked by the solver). Anything proven under an undischarged assumption is reported as `UNDISCHARGED`, not proven.
-- Circular contracts are allowed: guarantees are per-message safety predicates, so mutual assumptions compose soundly by induction over message causality.
+- Circular contracts are allowed: guarantees are per-message safety predicates, so mutual assumptions compose soundly by induction over message causality (machine-checked in `specs/tla/proofs/AssumeGuarantee.tla`; see [What is machine-proven about the verifier itself](#what-is-machine-proven-about-the-verifier-itself)).
 
 Legacy tag-only `assumes: [X]` / `guarantees: [X]` keep working for `aorg verify`; `aorg prove` treats `assumes: [X]` as the predicate of a peer `guarantee X: ...` when one exists, and otherwise reports the tag as not semantically checked.
 
@@ -449,6 +449,10 @@ mise exec -- java -cp ~/.aorg/tools/tla2tools.jar tlc2.TLC -workers auto -cleanu
 mise exec -- java -cp ~/.aorg/tools/tla2tools.jar tlc2.TLC -workers auto -cleanup -deadlock -config specs/tla/ServerEndpointSecurity.cfg specs/tla/ServerEndpointSecurity.tla
 mise exec -- java -cp ~/.aorg/tools/tla2tools.jar tlc2.TLC -workers auto -cleanup -deadlock -config specs/tla/ApprovalBrokerProtocol.cfg specs/tla/ApprovalBrokerProtocol.tla
 mise exec -- java -cp ~/.aorg/tools/tla2tools.jar tlc2.TLC -workers auto -cleanup -deadlock -config specs/tla/MultiOrgControlPlane.cfg specs/tla/MultiOrgControlPlane.tla
+
+# 4. The kernel's reentrant suspend -> rebase -> resume protocol, plus the broken variants TLC must refute
+mise exec -- java -cp ~/.aorg/tools/tla2tools.jar tlc2.TLC -workers auto -cleanup -deadlock -config specs/tla/ReentrantRebase.cfg specs/tla/ReentrantRebase.tla
+python scripts/verify_persistence_tla.py --model ReentrantRebase
 ```
 
 - `specs/tla/TwoPhaseOutbox.tla` proves exactly-once external effects and eventual outbox drain under arbitrary actor crashes and at-least-once network redeliveries.
@@ -461,6 +465,7 @@ mise exec -- java -cp ~/.aorg/tools/tla2tools.jar tlc2.TLC -workers auto -cleanu
 - `specs/tla/ServerEndpointSecurity.tla` models an active Dolev-Yao network attacker against `aorg-server`'s `--admin-port` isolation, timestamped ingress HMAC replay window, `/internal/deliver` cluster secret, and role-bound JWT/HMAC approvals (`AdminNeverReachableOnPublicPort`, `NoUnauthenticatedMutation`, `NoExpiredReplayAccepted`, `NoDoubleApplyUnderReplay`, `NoUnauthorizedApproval`).
 - `specs/tla/ApprovalBrokerProtocol.tla` proves single-winner mutual exclusion (`SingleWinningOutcome`), stale-hash rejection (`NoStaleHashResolution`), and zero `_pending` map leaks (`NoPendingMapLeak`, `EventualResolutionAndCleanup`) under racing approvers, SLA timeout, and HTTP caller disconnects.
 - `specs/tla/MultiOrgControlPlane.tla` proves strict cross-tenant isolation (`StrictTenantIsolation`), pre-turn and pre-claim version fencing (`NoStaleBundleCommitAfterFence`), pause/delete enforcement for synchronous turns and queued inbox entries (`NoTurnExecutedWhilePausedOrDeleted`), that a paused backlog is never lost (`NoAcceptedLost`) and drains in order on resume (`LaneFifo`, `ResumedBacklogDrains`), that a deleted deployment incarnation's inbox is eventually purged even when purges fail and are retried (`DeletedScopePurged`), that a redeploy after delete never dispatches the old incarnation's entries (`NoStaleIncarnationDispatch`) while a late purge never touches the new one (`NoAcceptedLost`), and eventual cluster convergence (`EventualMultiOrgConvergence`) across Postgres `LISTEN/NOTIFY` drops + background registry polling (71,284 distinct states). `scripts/verify_persistence_tla.py` also requires a counterexample for each fence removed (`no_status_fence`, `no_gen_fence`), for skipping the purge on delete, for dropping the backlog on pause, and for scoping the inbox by the bare org id instead of the incarnation (`org_scope`).
+- `specs/tla/ReentrantRebase.tla` models `TurnSession`'s suspend → rebase → resume protocol for reentrant turns, with interleaved turns, concurrent redeliveries of the same envelope, turns with up to two suspension points and rollbacks at any segment. It proves that no `+=` is lost (`NoLostAdd`), plain writes made before a suspension are applied by the commit (`PreYieldWriteSurvives`), the staged outbox is released only by the commit, exactly once (`OutboxOnlyOnCommit`), no envelope is applied twice (`NoDoubleApply`), and every suspended turn finishes (`AllTurnsFinish`). `scripts/verify_persistence_tla.py` also requires TLC to refute five broken variants: resuming on the stale draft, rebasing without the recorded `+=` additions, forgetting writes recorded before an earlier suspension, skipping the processed-id check on rebase, and releasing the outbox at a suspension point.
 
 ### Apalache (`--backend apalache`)
 
@@ -494,6 +499,12 @@ AORG_FUZZ_SEEDS=1000 dotnet test tests/AutoOrg.Tests --filter FullyQualifiedName
 
 TLC explores the same derived value domains as the BFS checker, so agreement between them can't reveal a domain that skips a reachable violation. Many generated specs therefore carry a *domain probe*: a condition built from constructs whose domains are easy to get wrong (two values compared with an offset, `size`/`len`/`count`, `abs`, a judge output compared with a state field, a tight extern `ensures`, Bool/enum/Hash bounds). When BFS passes a spec, `RandomRuntimeWalker` runs random concrete executions on `OrgStepKernel` with values drawn independently of the derived domains (the spec's literals and their neighbours, small and large numbers, strings of many lengths) while staying inside the verified scope; none of them may break an invariant. Walks resolve decisions with each `tunable` fixed at one of its envelope points, charge pre-commit and irreversible tool spend (so `correlation_cost` invariants are checked too), follow guard-blocked turns, and park reentrant turns at a pre-commit effect to resume them later rebased onto the latest state. Under `AutoDomains: {false}` they draw explicitly bounded payload fields from their bounds only. Generated specs may also carry a TLA+ *parity block* (`SpecFuzzer.ParityBlock`): an actor keyed by a `Str` field mixing `Int`/`Float` arithmetic, table decisions with tunables, `utility` scores, string operations, large `Float` values, irreversible spend before a guard, and reentrant set updates. A *type probe* (`SpecFuzzer.TypeProbe`) adds value-representation cases: `Float` regions narrower than a micro-unit, string literals equal to the domains' placeholder names, an `Int` emitted into a `Float` field, and an `Int` bound beyond int32. BFS and TLC must agree on every construct; the only TLC result accepted without a verdict is its refusal (an exactness or 32-bit range error) of a type probe whose values TLA+ can't represent. Walks also send `Int` payloads beyond int32 now and then, which the runtime boundary must reject.
 
+A second independent oracle is TLC itself run with *brute-force domains* (`BruteForceDomains`, passed to `TlaEmitter.EmitTlaModule`/`TlcRunner.VerifyOrgSpec` as an `ITlaValueDomains`) instead of the derived ones. They come from a plain scan of the spec's literals, never from `ValueDomains`: `Int` is -3..3, every numeric literal rounded down and up with its ±1 neighbours, and the int32 edges (min+1, min+2, max-1, max; left out on a rerun if TLC's 32-bit arithmetic overflows on them); `Float` is the multiples of 0.25 in -2..2 plus every literal and its ±0.001 neighbours; `Str` is `""`, `"a"`, `"b"`, `"ab"`, `"ba"`, `"abc"`, `"aaaa"`, every string literal, and a string of each length a non-negative integer literal ±1 names; `Bool`, every enum value, `H1`–`H3` for `Hash`, and judge probabilities at multiples of 0.1 plus each literal in [0, 1] and its ±0.001 neighbours. They stay inside the verified scope exactly like the random walks: `Id` fields and fields an actor is keyed by keep the checker's key universe, `bounds` values are added, `AutoDomains: {false}` fields take only their bounds, and bounded extern/tool results only their bounds; extern results still include the `ensures` boundary neighbours. To keep TLC finishing, the widest of four levels whose enumerated payload and judge-cell sets have at most 160 elements is used (narrower levels shrink the ranges and drop the int32 edges), a TLC timeout (`AORG_FUZZ_ORACLE_TIMEOUT`, default 60 s) falls back to the narrowest level, and specs that still don't fit or finish are reported as skipped. When BFS passes a spec and this TLC run finds a violation, that is a false pass: `BruteForceOracle` shrinks the spec greedily (dropping blocks, lines and `bounds` entries and lowering numeric bounds while BFS still passes and TLC still finds the same violation) and reports the minimized spec with TLC's counterexample. A violation the oracle finds only because no brute-force extern result satisfies `ensures` is reported as inconclusive. The fixed seeds always run the oracle (with a 10 s TLC budget; `AORG_FUZZ_BRUTEFORCE=0` turns it off); set `AORG_FUZZ_BRUTEFORCE=1` to run it on environment seeds, whose report then lists how often it ran, passed, was skipped, met values TLA+ can't represent, errored and found a false pass:
+
+```bash
+AORG_FUZZ_BRUTEFORCE=1 AORG_FUZZ_SEEDS=1000 AORG_FUZZ_REPORT=$PWD/fuzz.txt dotnet test tests/AutoOrg.Tests --filter FullyQualifiedName~EngineDifferentialFuzzTests.EnvironmentSeeds
+```
+
 ### Prover soundness fuzzing
 
 `tests/AutoOrg.Tests/InductionDifferentialFuzzTests.cs` checks `aorg prove` against the real runtime kernel:
@@ -508,3 +519,27 @@ The test runs whenever a solver is available. The budget is set with `AORG_FUZZ_
 ```bash
 AORG_FUZZ_SPECS=2000 AORG_FUZZ_SEED=11 dotnet test tests/AutoOrg.Tests --filter InductionDifferentialFuzz
 ```
+
+---
+
+## What is machine-proven about the verifier itself
+
+The fuzzers above test the engines against each other and against the runtime. The reasoning rules the engines rely on are also proven in TLA+ and checked by the TLA+ Proof System (`tlapm`) in `specs/tla/proofs/`. The `tlaps-proofs` CI job reruns the checks whenever a proof changes. Each module models the abstract structure a rule depends on, not the `.aorg` language, and states as explicit assumptions what the C# code establishes. [`specs/tla/proofs/README.md`](https://github.com/danielgerlag/auto-org/blob/main/specs/tla/proofs/README.md) maps every theorem to the code and lists its assumptions.
+
+| Rule | Used by | Theorem |
+| :--- | :--- | :--- |
+| Per-key induction: if every turn, split at its suspension points and resumed on an arbitrary invariant state with its writes rebased, preserves `Inv`, every interleaving does | `aorg prove` | `PerKeyInduction.Soundness`, plus `RebaseIdempotent`, `RebaseFrame` and `RebaseNoLostAdd` for `TurnSession.RebaseState` |
+| Circular assume/guarantee, under exactly the prover's gate (every allowed sender is an actor or agent of a peer domain exporting the message), agent check and discharge | `aorg prove` | `AssumeGuarantee.Soundness` |
+| Ample sets per correlation key (safety only, pending-count-neutral steps only, cycle proviso) preserve verdicts | BFS checker | `PartialOrderReduction.VerdictPreserved` |
+| One state per renaming of interchangeable `Id`s preserves safety and liveness verdicts | BFS checker | `SymmetrySafety.NoMissedViolation`, `NoMissedFailure`, `SymmetryLiveness.Lift`/`Project` |
+| The fair-SCC check reports a violation of `eventually P` iff the TLA+ spec with per-class weak fairness admits a fair behaviour that never satisfies P | BFS checker | `FairSccLiveness.FairSccCorrect`, `LivenessVerdict.Verdict` |
+
+The kernel's suspend → rebase → resume protocol is model-checked with TLC in `specs/tla/ReentrantRebase.tla` (see [External TLA+ and TLC verification](#external-tla-and-tlc-verification-backend-tlc)).
+
+What remains trusted:
+
+- **The step from C# to model.** Each assumption names the code that establishes it, for example `Select`'s checks for partial-order reduction or `SymmetricIds`' syntactic checks for symmetry. The C# itself is not proven to meet them.
+- **The symbolic encoding.** That `SymbolicEncoder` encodes handler semantics faithfully is tested by prover soundness fuzzing, not proven.
+- **Derived value domains.** `ValueDomains` is tested by the random runtime walker and the brute-force TLC oracle, not proven. A proof of the region-coverage argument behind it is not attempted.
+- **Runtime facts the contracts rest on.** Sender names are authentic, agents emit only their declared routes, and payloads carry values of their declared types.
+- **The tools themselves.** The SMT solver, TLC and `tlapm` are trusted, and 128-bit state fingerprints are assumed not to collide.
