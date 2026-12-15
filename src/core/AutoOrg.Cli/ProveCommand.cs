@@ -15,7 +15,7 @@ internal static class ProveCommand
         "  [--emit-smt <new-dir> | --check-smt <dir>] [--alethe]\n" +
         "  Export or replay direct proofs (no lemma search). --alethe requires flat UNSAT refutations checked\n" +
         "  by Carcara (cvc5 also required on PATH for export). SAT checks always use solver replay.\n" +
-        "  Unbounded proofs: per-actor inductive invariants (all keys, all payload values, all interleavings) and\n" +
+        "  Unbounded proofs: per-actor inductive invariants, ranked responses under fair_delivery, and\n" +
         "  assume/guarantee message contracts, via an SMT solver (z3/cvc5 on PATH, Python z3-solver, or AORG_SMT_SOLVER).\n" +
         "  CTIs come with solver-checked strengthening lemmas; --propose-cmd pipes CTIs (JSON on stdin) to an external\n" +
         "  proposer (e.g. an LLM script) whose one-expression-per-line output is solver-checked, never trusted.";
@@ -88,7 +88,7 @@ internal static class ProveCommand
             stdout.WriteLine($"  Outside the fuzz-validated fragment: {string.Join("; ", report.OutsideFragmentReasons)}. Check finite scope with `aorg verify`.");
         foreach (var o in report.Obligations)
         {
-            var tag = o.Kind switch { "invariant" => "[INDUCT]", "guarantee" => "[GUAR]  ", "assumption" => "[ASSUME]", _ => "[PROVE] " };
+            var tag = o.Kind switch { "invariant" => "[INDUCT]", "ranked_response" => "[RANK]  ", "guarantee" => "[GUAR]  ", "assumption" => "[ASSUME]", _ => "[PROVE] " };
             var label = AssuranceReport.Label(o.Status);
             var status = o.Status switch
             {
@@ -98,7 +98,7 @@ internal static class ProveCommand
             };
             stdout.WriteLine($"{t.Cyan(tag)} {t.Bold(o.Subject)}: {status} {t.Dim(o.Detail)}");
             if (o.Covers is { Count: > 0 }) stdout.WriteLine($"  Declarations: {string.Join(", ", o.Covers)}");
-            if (!o.Holds) stdout.WriteLine($"  {AssuranceReport.NextAction(o.Status)}");
+            if (!o.Holds) stdout.WriteLine($"  {AssuranceReport.NextAction(o.Status, o.Ranking)}");
             var extra = InductiveInvariantProver.FormatObligation(o);
             if (extra.Length > 0) stdout.Write(extra);
         }

@@ -105,7 +105,7 @@ internal static class AssuranceReport
         if (p.TriggerCount is int count)
             output.WriteLine($"  [TRIGGER] {name}: {count} distinct {(p.Kind == "response" ? "actor keys" : "matching tuples")}");
         if (p.Result == ProofPropertyResults.Skipped && p.IsUnbounded)
-            output.WriteLine($"    {NextAction(status)}");
+            output.WriteLine($"    {NextAction(status, p.Ranking)}");
     }
 
     public static string Fragment(bool? validated) => validated switch
@@ -122,8 +122,10 @@ internal static class AssuranceReport
         _ => status.ToString().ToUpperInvariant()
     };
 
-    public static string NextAction(InductionStatus? status) => status switch
+    public static string NextAction(InductionStatus? status, ResponseRanking? ranking = null) => status switch
     {
+        InductionStatus.Unknown when ranking is not null => "Check the solver and look for a world input that opens the response and queues the progress message.",
+        InductionStatus.NotInductive when ranking is not null => "Check the local invariants, same-key delivery and rank on every pending path.",
         InductionStatus.Unsupported => "Use supported constructs for induction or rely only on the bounded check.",
         InductionStatus.Unknown => "Check solver diagnostics and retry `aorg prove` with a larger --timeout-ms.",
         InductionStatus.NotInductive => "Strengthen the invariant or increase --depth to search for a reachable violation.",
@@ -135,8 +137,13 @@ internal static class AssuranceReport
     public static void Unavailable(TextWriter output, OrgSpec spec)
     {
         foreach (var v in spec.Verifications)
+        {
             foreach (var p in v.Invariants)
                 output.WriteLine($"  {v.Name}.{p.Name}: no unbounded result (solver unavailable).");
+            foreach (var r in v.Responses ?? [])
+                if (r.Ranking is not null)
+                    output.WriteLine($"  {v.Name}.{r.Name}: no unbounded result (solver unavailable).");
+        }
         foreach (var d in spec.Domains)
             foreach (var c in d.ContractList)
                 output.WriteLine($"  {d.Name}.{c.Name}: no unbounded result (solver unavailable).");
@@ -150,6 +157,10 @@ internal static class AssuranceReport
 
     public static void DeclaredAssumptions(TextWriter output, OrgSpec spec)
     {
+        foreach (var v in spec.Verifications)
+            foreach (var r in v.Responses ?? [])
+                if (r.Ranking is { } rank)
+                    output.WriteLine($"  [ASSUME] {v.Name}.{r.Name} ranking only: reliable, weakly fair delivery of fresh {rank.FairDelivery} self-messages per key.");
         foreach (var fn in spec.ExternFunctions)
             if (fn.Ensures is { } ensures)
                 output.WriteLine($"  [ASSUME] {fn.Name} ensures {AorgSyntax.Print(ensures)}");

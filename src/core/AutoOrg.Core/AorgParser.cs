@@ -1837,7 +1837,20 @@ public sealed class AorgParser
                         Expect("steps");
                         within = steps;
                     }
-                    responses.Add(Mark(new ResponseAssertion(property, variable, actor, trigger, response, within), itemStart));
+                    ResponseRanking? ranking = null;
+                    if (Match("decreases"))
+                    {
+                        Expect(variable);
+                        Expect(".");
+                        var field = ExpectIdent();
+                        Expect("under");
+                        Expect("fair_delivery");
+                        ranking = new(field, ExpectIdent());
+                    }
+                    responses.Add(Mark(new ResponseAssertion(property, variable, actor, trigger, response, within)
+                    {
+                        Ranking = ranking
+                    }, itemStart));
                 }
                 else
                 {

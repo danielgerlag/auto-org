@@ -5,6 +5,14 @@ namespace AutoOrg.Runtime;
 public sealed class OrgSecurityViolationException(string message) : Exception(message);
 
 /// <summary>
+/// Raised when an actor turn or host requires a runtime binding or capability (such as a judge decision tier,
+/// model driver, tool adapter, or extern binding) that is not configured.
+/// Treated as a permanent failure by ingress dispatchers rather than a transient error to retry.
+/// </summary>
+public sealed class OrgConfigurationException(string message, Exception? innerException = null)
+    : InvalidOperationException(message, innerException);
+
+/// <summary>
 /// Framework-agnostic engine surface consumed by `OrgHttpIngressServer` and `WebhookEgressDispatcher`,
 /// allowing any .NET runtime target (MAF/Foundry, Orleans, Google ADK, custom) to reuse turnkey HTTP ingress and HMAC egress.
 /// </summary>

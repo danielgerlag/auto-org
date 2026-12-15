@@ -1,5 +1,7 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Net;
+using System.Runtime.ExceptionServices;
 using System.Text.Json;
 using AutoOrg.Core;
 using AutoOrg.Runtime;
@@ -1495,6 +1497,18 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         return (false, false, null, null);
     }
 
+    /// <summary>
+    /// Evaluates a System-1 <c>judge</c> pre-commit effect using this engine's configured decision tiers and model drivers.
+    /// Used by external actor hosts (such as the Microsoft Orleans appliance host) so judge execution, telemetry,
+    /// budget accounting, and flight logging match the in-process fabric engine.
+    /// </summary>
+    public Task<object?> EvaluateJudgeAsync(
+        string correlationId,
+        string actorName,
+        EvalJudgeEffect effect,
+        CancellationToken ct = default)
+        => ExecuteJudgeEffectAsync(correlationId, actorName, effect, _judges, ct);
+
     private async Task<object?> ExecuteJudgeEffectAsync(
         string corrId,
         string actorName,
@@ -1502,7 +1516,9 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         IReadOnlyDictionary<string, JudgeDecl> judgesMap,
         CancellationToken ct)
     {
-        var jdecl = judgesMap[je.JudgeName];
+        var jdecl = je.JudgeDecl ?? (judgesMap.TryGetValue(je.JudgeName, out var found) ? found : null);
+        if (jdecl is null)
+            throw new OrgConfigurationException($"Unknown judge '{je.JudgeName}'.");
         using var activity = OrgTelemetry.Source.StartActivity("org.judge");
         activity?.SetTag("org.name", _spec.Name);
         activity?.SetTag("org.correlation_id", corrId);
@@ -1510,7 +1526,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         activity?.SetTag("org.judge", jdecl.Name);
         EmitPacket(corrId, actorName, jdecl.Name, "judge", "judge");
         if (!_config.DecisionTiers.TryGetValue(jdecl.DecisionTier, out var judgeTier))
-            throw new InvalidOperationException($"Missing DecisionTier binding for '{jdecl.DecisionTier}'.");
+            throw new OrgConfigurationException($"Missing DecisionTier binding for '{jdecl.DecisionTier}' (required by judge '{jdecl.Name}').");
         var judgeDriver = FindJudgeDriver(judgeTier);
         var judgeProvider = judgeDriver.Name;
         activity?.SetTag("org.provider", judgeProvider);
@@ -1530,7 +1546,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
     private async Task<object?> ExecutePreCommitToolAsync(string corrId, string actorName, InvokePreCommitToolEffect te, CancellationToken ct)
     {
         if (!_tools.TryGetValue(te.ToolName, out var tool))
-            throw new InvalidOperationException($"Missing Plane 3 tool adapter for '{te.ToolName}'.");
+            throw new OrgConfigurationException($"Missing Plane 3 tool adapter for '{te.ToolName}'.");
 
         var budAuth = Budgets.TryAuthorizeStep(corrId);
         if (!budAuth.Allowed)
@@ -1561,7 +1577,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
     private async Task<object?> ExecuteExternFnAsync(string corrId, string actorName, InvokeExternFnEffect ee, CancellationToken ct)
     {
         if (_externDispatcher is null)
-            throw new InvalidOperationException($"Actor '{actorName}' invoked extern fn '{ee.ExternDecl.Name}' but no Plane 3 extern dispatcher was registered.");
+            throw new OrgConfigurationException($"Actor '{actorName}' invoked extern fn '{ee.ExternDecl.Name}' but no Plane 3 extern dispatcher was registered.");
 
         var sw = Stopwatch.StartNew();
         var ctx = new OrgCallContext(corrId, actorName);
@@ -1681,6 +1697,15 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
                     }
                     catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
                     {
+                        if (cursor > freshBatch.DeliveredThrough)
+                        {
+                            try
+                            {
+                                await ActorStore.TryCheckpointBatchAsync(
+                                    actor.Name, key, freshBatch.BatchId, OutboxLeaseOwner, cursor, lease.Token).ConfigureAwait(false);
+                            }
+                            catch { }
+                        }
                         var permanent = ex is UnknownEmitTargetException;
                         var updated = await ActorStore.RecordBatchFailureAsync(
                             actor.Name, key, freshBatch.BatchId, ex.Message, OutboxMaxAttempts, permanent, CancellationToken.None).ConfigureAwait(false);
@@ -1692,6 +1717,19 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
                                 new KeyValuePair<string, object?>("org.name", _spec.Name),
                                 new KeyValuePair<string, object?>("org.actor", actor.Name),
                                 new KeyValuePair<string, object?>("org.permanent", permanent));
+                            WriteError($"[autoorg.outbox] batch '{freshBatch.BatchId}' for {actor.Name}[{key}] dead-lettered after {updated.Attempts} attempts: {FormatExceptionSummary(ex)}");
+                            if (cursor < freshBatch.Effects.Count
+                                && freshBatch.Effects[cursor].Effect is EmitMessageOutbox failedEmit
+                                && _agents.TryGetValue(failedEmit.Target, out var failedAgent)
+                                && !string.IsNullOrWhiteSpace(failedAgent.EscalatesToRole))
+                            {
+                                var reasonTag = $"ModelError:{ex.GetType().Name}";
+                                lock (_escalations) _escalations.Add($"{failedAgent.EscalatesToRole}:{freshBatch.CorrelationId}:{reasonTag}");
+                                EmitPacket(freshBatch.CorrelationId, failedAgent.Name, failedAgent.EscalatesToRole, "AGENT_ERROR_ESCALATE", "governance");
+                                EmitNodeStatus(freshBatch.CorrelationId, failedAgent.EscalatesToRole, "waiting_human", $"Escalated from {failedAgent.Name}");
+                                RecordFlight(freshBatch.CorrelationId, $"Harness:{failedAgent.Name}", "AGENT_ERROR_ESCALATE",
+                                    $"Deterministic harness escalation ({reasonTag}) -> {failedAgent.EscalatesToRole}");
+                            }
                         }
                         else if (updated is not null)
                         {
@@ -2407,6 +2445,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
             catch (Exception ex) when (ex is not OrgSecurityViolationException && !(ex is OperationCanceledException && ct.IsCancellationRequested))
             {
                 modelError = ex;
+                agentActivity?.AddException(ex);
                 agentActivity?.SetStatus(ActivityStatusCode.Error, ex.Message);
                 agentActivity?.SetTag("error.type", ex.GetType().FullName ?? ex.GetType().Name);
             }
@@ -2516,6 +2555,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
                 {
                     modelError = ex;
                     (inTokens, outTokens) = ReadObservedUsage();
+                    agentActivity?.AddException(ex);
                     agentActivity?.SetStatus(ActivityStatusCode.Error, ex.Message);
                     agentActivity?.SetTag("error.type", ex.GetType().FullName ?? ex.GetType().Name);
                 }
@@ -2581,6 +2621,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
                     : $"{sw.ElapsedMilliseconds / 1000.0:F1}s · {inTokens + outTokens:N0} tok");
         if (errorSummary is not null)
         {
+            LogAgentModelFailure(agent.Name, deployment, corrId, msgType, modelError!);
             RecordFlight(corrId, $"Agent:{agent.Name}({deployment})", "AGENT_ERROR",
                 $"on {msgType} [thread={threadNote}, toolCalls={toolCallsUsed}, emitted={emittedValidMessage}, error={errorSummary}]",
                 sw.ElapsedMilliseconds, inTokens, outTokens);
@@ -2591,6 +2632,11 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
                 $"on {msgType} [thread={threadNote}, toolCalls={toolCallsUsed}, emitted={emittedValidMessage}{(harnessCeilReason is not null ? $", cap={harnessCeilReason}" : "")}]",
                 sw.ElapsedMilliseconds, inTokens, outTokens);
         }
+
+        // Transient throttling/availability errors inside a durable actor outbox with zero side effects must propagate
+        // so DeliverBatchAsync retries or dead-letters the batch instead of acknowledging and silently dropping the turn.
+        if (modelError is not null && _isInternalHop.Value && IsTransientModelFailure(modelError) && !emittedValidMessage && toolCallsUsed == 0)
+            ExceptionDispatchInfo.Capture(modelError).Throw();
 
         if (!emittedValidMessage || harnessCeilReason is not null)
         {
@@ -2609,9 +2655,52 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         }
     }
 
+    /// <summary>Sink for runtime error logs (agent model failures, dead-lettered outbox batches). Defaults to <see cref="Console.Error"/>.</summary>
+    public Action<string>? OnErrorLog { get; set; }
+
+    private void WriteError(string line) => (OnErrorLog ?? Console.Error.WriteLine)(line);
+
+    private void LogAgentModelFailure(string agentName, string deployment, string corrId, string msgType, Exception ex)
+    {
+        var (code, statusCode) = DescribeModelError(ex);
+        var statusSuffix = statusCode is int sc ? $" (HTTP {sc})" : "";
+        var inner = ex.InnerException;
+        var detail = inner is null
+            ? OneLine(ex.Message)
+            : $"{OneLine(ex.Message)} | {inner.GetType().Name}: {OneLine(inner.Message)}";
+        WriteError($"[autoorg.agent] agent '{agentName}' ({deployment}) failed on {msgType} [corr={corrId}]: {code}{statusSuffix}: {detail}");
+    }
+
+    private static (string Code, int? StatusCode) DescribeModelError(Exception ex)
+    {
+        for (var cur = ex; cur is not null; cur = cur.InnerException)
+        {
+            if (cur is ITransientModelError tme)
+                return (tme.ErrorCode, tme.StatusCode);
+            if (cur is HttpRequestException hre && hre.StatusCode is { } sc)
+                return (hre.GetType().Name, (int)sc);
+        }
+        return (ex.GetType().Name, null);
+    }
+
+    internal static bool IsTransientModelFailure(Exception ex)
+    {
+        for (var cur = ex; cur is not null; cur = cur.InnerException)
+        {
+            if (cur is ITransientModelError tme)
+                return tme.IsTransient;
+            if (cur is HttpRequestException { StatusCode: HttpStatusCode.TooManyRequests or HttpStatusCode.ServiceUnavailable })
+                return true;
+        }
+        return false;
+    }
+
+    private static string OneLine(string? text)
+        => (text ?? "").Replace('\r', ' ').Replace('\n', ' ').Trim();
+
     private static string FormatExceptionSummary(Exception ex)
     {
-        var msg = (ex.Message ?? "").Replace('\r', ' ').Replace('\n', ' ').Trim();
+        var msg = OneLine(ex.Message);
         return string.IsNullOrEmpty(msg) ? ex.GetType().Name : $"{ex.GetType().Name}: {msg}";
     }
 
@@ -2628,10 +2717,12 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
     private static string EffectiveProvider(string? provider)
         => string.IsNullOrWhiteSpace(provider) ? "foundry" : provider;
 
-    private static InvalidOperationException MissingDriver(string what) => new(
+    private static string MissingDriverMessage(string what) =>
         $"No model driver is registered for {what}. " +
         "Reference the provider package and call its Register() before starting the host " +
-        "(FoundryModelDriver.Register(), BedrockModelDriver.Register(), OpenRouterModelDriver.Register(), VertexModelDriver.Register(), or GitHubCopilotModelDriver.Register()).");
+        "(FoundryModelDriver.Register(), BedrockModelDriver.Register(), OpenRouterModelDriver.Register(), VertexModelDriver.Register(), or GitHubCopilotModelDriver.Register()).";
+
+    private static OrgConfigurationException MissingDriver(string what) => new(MissingDriverMessage(what));
 
     /// <summary>
     /// Fails at construction, not at the first turn, when a tier the bundle uses has no registered driver.
@@ -2642,13 +2733,13 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         {
             if (string.IsNullOrWhiteSpace(agent.ModelTier) || !config.ModelTiers.TryGetValue(agent.ModelTier, out var tier)) continue;
             if (TryFindDriver(EffectiveProvider(tier.Provider)) is null)
-                throw MissingDriver($"provider '{EffectiveProvider(tier.Provider)}' (model tier '{agent.ModelTier}', agent '{agent.Name}')");
+                throw new InvalidOperationException(MissingDriverMessage($"provider '{EffectiveProvider(tier.Provider)}' (model tier '{agent.ModelTier}', agent '{agent.Name}')"));
         }
         foreach (var judge in spec.Judges)
         {
             if (!config.DecisionTiers.TryGetValue(judge.DecisionTier, out var tier)) continue;
             if (!_drivers.Any(d => d.HandlesJudge(tier)))
-                throw MissingDriver($"judge provider '{EffectiveProvider(tier.Provider)}' (decision tier '{judge.DecisionTier}', judge '{judge.Name}')");
+                throw new InvalidOperationException(MissingDriverMessage($"judge provider '{EffectiveProvider(tier.Provider)}' (decision tier '{judge.DecisionTier}', judge '{judge.Name}')"));
         }
     }
 

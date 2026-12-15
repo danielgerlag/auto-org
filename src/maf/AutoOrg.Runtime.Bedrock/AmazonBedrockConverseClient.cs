@@ -15,13 +15,33 @@ namespace AutoOrg.Runtime.Bedrock;
 /// </summary>
 public sealed class AmazonBedrockConverseClient : IBedrockConverseClient, IDisposable
 {
+    /// <summary>Default SDK retry count for transient throttling and service unavailability (6 total attempts).</summary>
+    public const int DefaultMaxRetries = 5;
+
+    private static readonly TimeSpan StreamRetryBaseDelay = TimeSpan.FromMilliseconds(200);
+    private static readonly TimeSpan StreamRetryMaxDelay = TimeSpan.FromSeconds(20);
+
     private readonly IAmazonBedrockRuntime _inner;
     private readonly bool _ownsInner;
+
+    internal Func<TimeSpan, CancellationToken, Task> DelayAsync { get; set; } = Task.Delay;
+    internal Func<double> NextJitter { get; set; } = static () => Random.Shared.NextDouble();
 
     public AmazonBedrockConverseClient(IAmazonBedrockRuntime inner, bool ownsInner = false)
     {
         _inner = inner ?? throw new ArgumentNullException(nameof(inner));
         _ownsInner = ownsInner;
+    }
+
+    public static RequestRetryMode? ParseRetryMode(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return null;
+        return value.Trim().ToLowerInvariant() switch
+        {
+            "adaptive" => RequestRetryMode.Adaptive,
+            "standard" => RequestRetryMode.Standard,
+            _ => null
+        };
     }
 
     public static AmazonBedrockRuntimeConfig BuildConfig(BedrockSettings settings)
@@ -32,7 +52,9 @@ public sealed class AmazonBedrockConverseClient : IBedrockConverseClient, IDispo
 
         var config = new AmazonBedrockRuntimeConfig
         {
-            RegionEndpoint = RegionEndpoint.GetBySystemName(settings.Region)
+            RegionEndpoint = RegionEndpoint.GetBySystemName(settings.Region),
+            RetryMode = ParseRetryMode(settings.RetryMode) ?? RequestRetryMode.Adaptive,
+            MaxErrorRetry = settings.MaxRetries ?? DefaultMaxRetries
         };
         if (!string.IsNullOrWhiteSpace(settings.EndpointUrl))
         {
@@ -89,41 +111,98 @@ public sealed class AmazonBedrockConverseClient : IBedrockConverseClient, IDispo
         }
     }
 
-    public async IAsyncEnumerable<BedrockStreamEvent> ConverseStreamAsync(
+    public IAsyncEnumerable<BedrockStreamEvent> ConverseStreamAsync(
         BedrockConverseCall call,
-        [EnumeratorCancellation] CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default)
     {
-        ConverseStreamResponse response;
-        try
+        var maxStreamRetries = Math.Max(0, _inner.Config?.MaxErrorRetry ?? DefaultMaxRetries);
+        return ConverseStreamCoreAsync(async ct =>
         {
-            response = await _inner.ConverseStreamAsync(BuildStreamRequest(call), cancellationToken).ConfigureAwait(false);
-        }
-        catch (AmazonServiceException ex)
-        {
-            throw Wrap(ex);
-        }
+            var response = await _inner.ConverseStreamAsync(BuildStreamRequest(call), ct).ConfigureAwait(false);
+            return ((IDisposable?)response, EnumerateStream(response.Stream, ct));
+        }, maxStreamRetries, cancellationToken);
 
-        using (response)
+        static async IAsyncEnumerable<object> EnumerateStream(
+            ConverseStreamOutput stream,
+            [EnumeratorCancellation] CancellationToken ct)
         {
-            await using var events = response.Stream.WithCancellation(cancellationToken).ConfigureAwait(false).GetAsyncEnumerator();
-            while (await MoveNextWrappedAsync(events).ConfigureAwait(false))
-            {
-                foreach (var ev in MapStreamItem(events.Current))
-                    yield return ev;
-            }
+            await foreach (var item in stream.WithCancellation(ct).ConfigureAwait(false))
+                yield return item;
         }
     }
 
+    internal async IAsyncEnumerable<BedrockStreamEvent> ConverseStreamCoreAsync(
+        Func<CancellationToken, Task<(IDisposable? Owner, IAsyncEnumerable<object> Events)>> openStream,
+        int maxStreamRetries,
+        [EnumeratorCancellation] CancellationToken cancellationToken = default)
+    {
+        for (int attempt = 0; ; attempt++)
+        {
+            (IDisposable? owner, IAsyncEnumerable<object> stream) opened;
+            try
+            {
+                opened = await openStream(cancellationToken).ConfigureAwait(false);
+            }
+            catch (AmazonServiceException ex)
+            {
+                throw Wrap(ex);
+            }
+
+            var yieldedAny = false;
+            BedrockConverseException? retryableStreamError = null;
+            using (opened.owner)
+            {
+                await using var events = opened.stream.WithCancellation(cancellationToken).ConfigureAwait(false).GetAsyncEnumerator();
+                while (true)
+                {
+                    var (hasNext, streamEx) = await MoveNextOrCaptureAsync(events).ConfigureAwait(false);
+                    if (streamEx is not null)
+                    {
+                        if (!yieldedAny && streamEx.IsTransient && attempt < maxStreamRetries)
+                        {
+                            retryableStreamError = streamEx;
+                            break;
+                        }
+                        throw streamEx;
+                    }
+                    if (!hasNext)
+                        yield break;
+
+                    foreach (var ev in MapStreamItem(events.Current))
+                    {
+                        yieldedAny = true;
+                        yield return ev;
+                    }
+                }
+            }
+
+            if (retryableStreamError is not null)
+            {
+                await DelayAsync(ComputeBackoff(attempt), cancellationToken).ConfigureAwait(false);
+                continue;
+            }
+            yield break;
+        }
+    }
+
+    internal TimeSpan ComputeBackoff(int attempt)
+    {
+        var expMs = Math.Min(StreamRetryMaxDelay.TotalMilliseconds, StreamRetryBaseDelay.TotalMilliseconds * Math.Pow(2, Math.Min(attempt, 10)));
+        var jitter = Math.Clamp(NextJitter(), 0.0, 1.0);
+        return TimeSpan.FromMilliseconds(expMs * (0.5 + 0.5 * jitter));
+    }
+
     // Guardrail and throttling errors can arrive inside the event stream, after the initial response.
-    private static async Task<bool> MoveNextWrappedAsync<T>(ConfiguredCancelableAsyncEnumerable<T>.Enumerator events)
+    private static async Task<(bool HasNext, BedrockConverseException? Error)> MoveNextOrCaptureAsync<T>(
+        ConfiguredCancelableAsyncEnumerable<T>.Enumerator events)
     {
         try
         {
-            return await events.MoveNextAsync();
+            return (await events.MoveNextAsync(), null);
         }
         catch (AmazonServiceException ex)
         {
-            throw Wrap(ex);
+            return (false, Wrap(ex));
         }
     }
 
@@ -378,10 +457,13 @@ public sealed class AmazonBedrockConverseClient : IBedrockConverseClient, IDispo
     private static BedrockConverseException Wrap(AmazonServiceException ex)
     {
         var code = ex.ErrorCode ?? ex.GetType().Name;
+        var statusCode = ex.StatusCode != 0 ? (int)ex.StatusCode : (int?)null;
         var filtered = BedrockProviders.IsBlockedStop(code)
                        || code.Contains("Guardrail", StringComparison.OrdinalIgnoreCase)
                        || ex.Message.Contains("guardrail", StringComparison.OrdinalIgnoreCase)
                        || ex.Message.Contains("content filter", StringComparison.OrdinalIgnoreCase);
-        return new BedrockConverseException(code, ex.Message, filtered, ex);
+        var transient = !filtered && (ex is ThrottlingException or ServiceUnavailableException
+                                      || BedrockProviders.IsTransientError(code, statusCode));
+        return new BedrockConverseException(code, ex.Message, filtered, ex, statusCode, transient);
     }
 }
