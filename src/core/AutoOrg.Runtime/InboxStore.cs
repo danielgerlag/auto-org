@@ -103,7 +103,7 @@ public sealed record InboxOutput(
         ev.EnvelopeId, ev.CorrelationId, ev.Sender, ev.MsgType, ev.Payload, InboxEntryCodec.Truncate(ev.Timestamp), ev.RootEnvelopeId);
 }
 
-public sealed record InboxLimits(int MaxLaneDepth, int MaxDepth);
+public sealed record InboxLimits(int MaxLaneDepth, int MaxDepth, bool ExactDepth = false);
 
 public enum InboxAdmitDecision { Admitted, Duplicate, Conflict, LaneFull, ScopeFull }
 
@@ -308,15 +308,7 @@ public static class InboxEntryCodec
     {
         ["schema"] = Schema,
         ["scope"] = e.Scope,
-        ["envelope"] = new JsonObject
-        {
-            ["envelopeId"] = e.Envelope.EnvelopeId,
-            ["correlationId"] = e.Envelope.CorrelationId,
-            ["sender"] = e.Envelope.Sender,
-            ["target"] = e.Envelope.Target,
-            ["msgType"] = e.Envelope.MsgType,
-            ["payload"] = PayloadToJson(e.Envelope.Payload)
-        },
+        ["envelope"] = EnvelopeToJson(e.Envelope),
         ["lane"] = new JsonObject { ["key"] = e.LaneKey, ["seq"] = e.LaneSeq },
         ["admission"] = new JsonObject
         {
@@ -343,6 +335,21 @@ public static class InboxEntryCodec
         ["expiresAtUtc"] = Ts(e.ExpiresAtUtc)
     };
 
+    private static JsonObject EnvelopeToJson(OrgEnvelope e)
+    {
+        var obj = new JsonObject
+        {
+            ["envelopeId"] = e.EnvelopeId,
+            ["correlationId"] = e.CorrelationId,
+            ["sender"] = e.Sender,
+            ["target"] = e.Target,
+            ["msgType"] = e.MsgType,
+            ["payload"] = PayloadToJson(e.Payload)
+        };
+        if (e.RootEnvelopeId is not null) obj["rootEnvelopeId"] = e.RootEnvelopeId;
+        return obj;
+    }
+
     private static string? Ts(DateTimeOffset? t) => t is { } v ? FormatTimestamp(v) : null;
 
     public static InboxEntry Parse(string json)
@@ -365,7 +372,8 @@ public static class InboxEntryCodec
         return new InboxEntry(
             Scope: root.GetProperty("scope").GetString()!,
             Envelope: new OrgEnvelope(
-                Str(env, "envelopeId")!, Str(env, "correlationId")!, Str(env, "sender")!, Str(env, "target")!, Str(env, "msgType")!, payload),
+                Str(env, "envelopeId")!, Str(env, "correlationId")!, Str(env, "sender")!, Str(env, "target")!, Str(env, "msgType")!, payload,
+                Str(env, "rootEnvelopeId")),
             LaneKey: lane.GetProperty("key").GetString()!,
             LaneSeq: lane.GetProperty("seq").GetInt64(),
             Admission: new InboxAdmissionInfo(

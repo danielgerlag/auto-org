@@ -1315,4 +1315,312 @@ public sealed class FormalProofSoundnessTests
         var legacy = VerifyBfs(DomainProbe(fields, "bad: Bool = false", body, "!p.bad", bounds: bounds + " AutoDomains: {false}"));
         Assert.True(legacy.Passed);
     }
+
+    [Fact]
+    public async Task NonIdKeyedActor_ReportsKeyCountsInCoverageCliAndCertificate()
+    {
+        const string src = """
+            org NonIdKeys version "1.0" {
+              msg Credit(name: Str, amt: Int)
+              actor Ledger keyed_by(name: Str) {
+                state { total: Int = 0 }
+                on c: Credit from Client {
+                  if c.name == "vip" { total = total + c.amt }
+                  else { total = total + 1 }
+                }
+              }
+              verify V {
+                bounds { MaxMailboxes: {2} MaxAgentSteps: {0} MaxWorldInputsPerKey: {1} Keys_Ledger: {"alice", "bob"} }
+                world_emit Client : Credit -> Ledger
+                invariant NonNeg: always forall l in Ledger: l.total >= 0
+              }
+            }
+            """;
+
+        var spec = AorgParser.Parse(src);
+        var rep = OrgModelChecker.Verify(spec, spec.Verifications[0]);
+        Assert.True(rep.Passed);
+        Assert.NotNull(rep.Coverage?.ActorKeyCounts);
+        Assert.Equal(2, rep.Coverage!.ActorKeyCounts!["Ledger"]);
+
+        var cert = ProofCertifier.Certify(spec);
+        Assert.True(cert.Passed);
+        Assert.NotNull(cert.Certificate?.Bounds[0].ActorKeyCounts);
+        Assert.Equal(2, cert.Certificate!.Bounds[0].ActorKeyCounts!["Ledger"]);
+
+        var tmp = Path.Combine(Path.GetTempPath(), $"aorg_keys_{Guid.NewGuid():N}.aorg");
+        try
+        {
+            File.WriteAllText(tmp, src);
+            using var stdout = new StringWriter();
+            using var stderr = new StringWriter();
+            var exit = await AutoOrg.Cli.AorgCliRunner.RunAsync(["verify", tmp, "--show-domains"], stdout, stderr);
+            Assert.Equal(0, exit);
+            var output = stdout.ToString();
+            Assert.Contains("keys=Ledger:2", output, StringComparison.Ordinal);
+            Assert.Contains("[KEYS]", output, StringComparison.Ordinal);
+            Assert.Contains("Ledger = 2", output, StringComparison.Ordinal);
+        }
+        finally
+        {
+            if (File.Exists(tmp)) File.Delete(tmp);
+        }
+    }
+
+    [Fact]
+    public void NonIdKeyedActor_ExplicitKeysBound_PinsKeyUniverseInBfsAndTlc()
+    {
+        const string template = """
+            org KeyBound version "1.0" {
+              msg Ping(name: Str)
+              actor Ledger keyed_by(name: Str) {
+                state { saw_admin: Bool = false }
+                on p: Ping from Client {
+                  if p.name == "admin" { saw_admin = true }
+                }
+              }
+              verify V {
+                bounds { MaxMailboxes: {2} MaxAgentSteps: {0} MaxWorldInputsPerKey: {1} {{extra}} }
+                world_emit Client : Ping -> Ledger
+                invariant NoAdmin: always forall l in Ledger: !l.saw_admin
+              }
+            }
+            """;
+
+        // Without an explicit Keys_Ledger bound, domain derivation includes "admin" and finds the violation.
+        var derived = template.Replace("{{extra}}", "", StringComparison.Ordinal);
+        Assert.False(VerifyBfs(derived).Passed);
+        AssertBfsAndTlc(derived, expectedSafe: false);
+
+        // With Keys_Ledger: {"alice", "bob"}, both BFS and TLC restrict Ledger's key universe to those 2 keys.
+        var pinned = template.Replace("{{extra}}", "Keys_Ledger: {\"alice\", \"bob\"}", StringComparison.Ordinal);
+        var rep = VerifyBfs(pinned);
+        Assert.True(rep.Passed);
+        Assert.Equal(2, rep.Coverage!.ActorKeyCounts!["Ledger"]);
+        AssertBfsAndTlc(pinned, expectedSafe: true);
+    }
+
+    [Fact]
+    public void Tunable_FixedOncePerExploration_TwoUsesOfSameTunableNeverPickDifferentValues()
+    {
+        const string src = """
+            org TunableConsistency version "1.0" {
+              msg Check(id: Id)
+              decision Gate(x: Int) -> Str by table(first) {
+                when x > tunable(50, 0..100) => "High"
+                when true => "Low"
+              }
+              actor Checker keyed_by(id: Id) {
+                state {
+                  first: Str = ""
+                  same_turn_inconsistent: Bool = false
+                  cross_turn_inconsistent: Bool = false
+                }
+                on c: Check from Client {
+                  let a = decide Gate(50)
+                  let b = decide Gate(50)
+                  if a != b { same_turn_inconsistent = true }
+                  if first != "" && first != a { cross_turn_inconsistent = true }
+                  first = a
+                }
+              }
+              verify V {
+                bounds { Id: {"K1"} MaxMailboxes: {2} MaxAgentSteps: {0} MaxWorldInputsPerKey: {2} }
+                world_emit Client : Check -> Checker
+                invariant SameTurnConsistent: always forall p in Checker: !p.same_turn_inconsistent
+                invariant CrossTurnConsistent: always forall p in Checker: !p.cross_turn_inconsistent
+              }
+            }
+            """;
+
+        // Both within a single turn (`a != b`) and across two turns (`first != a`), the tunable is fixed once per run.
+        var rep = VerifyBfs(src);
+        Assert.True(rep.Passed, rep.ViolatedProperty);
+        AssertBfsAndTlc(src, expectedSafe: true);
+
+        var spec = AorgParser.Parse(src);
+        var ind = AutoOrg.Verify.Induction.InductiveInvariantProver.Prove(spec);
+        if (ind.SolverAvailable)
+        {
+            Assert.Contains(ind.Obligations, o => o.Subject == "Checker.SameTurnConsistent" && o.Status == AutoOrg.Verify.Induction.InductionStatus.Proved);
+            Assert.DoesNotContain(ind.Obligations, o => o.Status == AutoOrg.Verify.Induction.InductionStatus.Violated);
+        }
+    }
+
+    [Fact]
+    public async Task Tunable_FixedOncePerExploration_RealViolation_IsFoundAndReplayedWithoutDivergence()
+    {
+        const string src = """
+            org TunableBug version "1.0" {
+              msg Check(id: Id)
+              decision Gate(x: Int) -> Str by table(first) {
+                when x > tunable(50, 0..100) => "High"
+                when true => "Low"
+              }
+              actor Checker keyed_by(id: Id) {
+                state { both_high: Bool = false }
+                on c: Check from Client {
+                  let a = decide Gate(50)
+                  let b = decide Gate(50)
+                  if a == "High" && b == "High" { both_high = true }
+                }
+              }
+              verify V {
+                bounds { Id: {"K1"} MaxMailboxes: {2} MaxAgentSteps: {0} MaxWorldInputsPerKey: {1} }
+                world_emit Client : Check -> Checker
+                invariant NeverBothHigh: always forall p in Checker: !p.both_high
+              }
+            }
+            """;
+
+        var spec = AorgParser.Parse(src);
+        var rep = OrgModelChecker.Verify(spec, spec.Verifications[0]);
+        Assert.False(rep.Passed);
+        Assert.Equal("NeverBothHigh", rep.ViolatedProperty);
+        Assert.NotNull(rep.CounterexampleTunables);
+        Assert.Equal(0.0, rep.CounterexampleTunables!["Gate#0"]);
+        AssertBfsAndTlc(src, expectedSafe: false);
+
+        var scenario = AutoOrg.Cli.CounterexampleScenario.FromReport(rep, spec.Name, null, src);
+        var roundtripped = AutoOrg.Cli.CounterexampleScenario.FromJson(scenario.ToJson());
+        Assert.Equal(0.0, roundtripped.Tunables!["Gate#0"]);
+
+        var replay = await AutoOrg.Cli.CounterexampleReplayer.ReplayAsync(spec, roundtripped);
+        Assert.True(replay.Reproduced, replay.Describe());
+        Assert.Empty(replay.Divergences);
+    }
+
+    [Fact]
+    public async Task Tunable_CrossCallIntermediateValue_IsExploredInBfsTlcAndReplay()
+    {
+        const string src = """
+            org TunableMidpoint version "1.0" {
+              msg Check(id: Id)
+              decision Gate(x: Int) -> Str by table(first) {
+                when x > tunable(50, 0..100) => "High"
+                when true => "Low"
+              }
+              actor Checker keyed_by(id: Id) {
+                state { split: Bool = false }
+                on c: Check from Client {
+                  let a = decide Gate(10)
+                  let b = decide Gate(20)
+                  if a == "Low" && b == "High" { split = true }
+                }
+              }
+              verify V {
+                bounds { Id: {"K1"} MaxMailboxes: {2} MaxAgentSteps: {0} MaxWorldInputsPerKey: {1} }
+                world_emit Client : Check -> Checker
+                invariant NoSplit: always forall p in Checker: !p.split
+              }
+            }
+            """;
+
+        var spec = AorgParser.Parse(src);
+        var rep = OrgModelChecker.Verify(spec, spec.Verifications[0]);
+        Assert.False(rep.Passed);
+        Assert.Equal("NoSplit", rep.ViolatedProperty);
+        Assert.NotNull(rep.CounterexampleTunables);
+        Assert.InRange(rep.CounterexampleTunables!["Gate#0"], 10.0, 20.0);
+        AssertBfsAndTlc(src, expectedSafe: false);
+
+        var scenario = AutoOrg.Cli.CounterexampleScenario.FromReport(rep, spec.Name, null, src);
+        var replay = await AutoOrg.Cli.CounterexampleReplayer.ReplayAsync(spec, scenario);
+        Assert.True(replay.Reproduced, replay.Describe());
+        Assert.Empty(replay.Divergences);
+    }
+
+    [Fact]
+    public void NonIdKeyedActor_ExplicitKeysBound_DoesNotLeakToUnrelatedActors()
+    {
+        const string src = """
+            org ScopedKeyBounds version "1.0" {
+              msg Ping(name: Str)
+              msg AuditMsg(name: Str)
+              actor Ledger keyed_by(name: Str) {
+                state { saw_admin: Bool = false }
+                on p: Ping from Client {
+                  if p.name == "admin" { saw_admin = true }
+                }
+              }
+              actor Audit {
+                state { saw_admin: Bool = false }
+                on a: AuditMsg from Client {
+                  if a.name == "admin" { saw_admin = true }
+                }
+              }
+              verify V {
+                bounds { MaxMailboxes: {2} MaxAgentSteps: {0} MaxWorldInputsPerKey: {1} Keys_Ledger: {"alice"} }
+                world_emit Client : Ping -> Ledger
+                world_emit Client : AuditMsg -> Audit
+                invariant LedgerNoAdmin: always forall l in Ledger: !l.saw_admin
+                invariant AuditNoAdmin: always forall a in Audit: !a.saw_admin
+              }
+            }
+            """;
+
+        var rep = VerifyBfs(src);
+        Assert.False(rep.Passed);
+        Assert.Equal("AuditNoAdmin", rep.ViolatedProperty);
+        AssertBfsAndTlc(src, expectedSafe: false);
+    }
+
+    [Fact]
+    public void NonIdKeyedActor_ViolationOnNewlyCreatedKey_IsCountedInActorKeyCounts()
+    {
+        const string src = """
+            org NewKeyViolation version "1.0" {
+              msg Ping(name: Str)
+              actor Ledger keyed_by(name: Str) {
+                state { bad: Bool = false }
+                on p: Ping from Client {
+                  if p.name == "admin" { bad = true }
+                }
+              }
+              verify V {
+                bounds { MaxMailboxes: {2} MaxAgentSteps: {0} MaxWorldInputsPerKey: {1} }
+                world_emit Client : Ping -> Ledger
+                invariant NoBad: always forall l in Ledger: !l.bad
+              }
+            }
+            """;
+
+        var rep = VerifyBfs(src);
+        Assert.False(rep.Passed);
+        Assert.Equal("NoBad", rep.ViolatedProperty);
+        Assert.NotNull(rep.Coverage?.ActorKeyCounts);
+        // Initial key "K1" plus newly created violating key "admin".
+        Assert.True(rep.Coverage!.ActorKeyCounts!["Ledger"] >= 2);
+    }
+
+    [Fact]
+    public void ManyTunables_RespectsMaxStatesWithoutAllocatingFullCartesianProduct()
+    {
+        var rows = string.Join("\n", Enumerable.Range(0, 15).Select(i => $"    when x == {i} && y > tunable(1, 0..2) => \"R{i}\""));
+        var src = $$"""
+            org ManyTunables version "1.0" {
+              msg Go(id: Id, x: Int, y: Int)
+              decision Big(x: Int, y: Int) -> Str by table(collect) {
+            {{rows}}
+              }
+              actor Worker keyed_by(id: Id) {
+                state { done: Bool = false }
+                on g: Go from Client {
+                  let r = decide Big(g.x, g.y)
+                  done = true
+                }
+              }
+              verify V {
+                bounds { Id: {"K1"} x: {0} y: {1} MaxMailboxes: {2} MaxAgentSteps: {0} MaxWorldInputsPerKey: {1} MaxStates: {1} }
+                world_emit Client : Go -> Worker
+                invariant Ok: always forall w in Worker: w.done || !w.done
+              }
+            }
+            """;
+
+        var spec = AorgParser.Parse(src);
+        var rep = OrgModelChecker.Verify(spec, spec.Verifications[0], maxStatesCap: 1);
+        Assert.False(rep.Passed);
+        Assert.Equal("StateLimitExceeded", rep.FailureKind);
+    }
 }

@@ -328,6 +328,7 @@ org TutorialVideoStudio version "0.3.0" {
     }
 
     world_emit Creator : StartProject -> StudioPipelineActor
+    world_emit Producer : ApprovalGranted -> StudioPipelineActor
 
     invariant NeverPublishWithoutProducerAndQA:
       always forall s in StudioPipelineActor:

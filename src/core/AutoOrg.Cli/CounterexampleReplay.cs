@@ -143,6 +143,9 @@ internal sealed partial class ReplaySession
         _spec = spec;
         _scenario = scenario;
         _ct = ct;
+        if (scenario.Tunables is { Count: > 0 })
+            foreach (var (k, v) in scenario.Tunables)
+                _tunables[k] = v;
         var verify = spec.Verifications.FirstOrDefault(v => v.Name == scenario.VerifyName);
         var searchOrder = verify is null ? spec.Verifications : [verify, .. spec.Verifications.Where(v => v != verify)];
         foreach (var v in searchOrder)
