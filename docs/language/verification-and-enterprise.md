@@ -53,12 +53,12 @@ Losing an ephemeral timer is not fair, so a property that needs a timer to fire 
 
 You don't have to list values for `Int`, `Float`, or `Str` fields. The checker derives each domain from the spec: it follows dataflow through assignments, `emit` arguments, `decide` arguments, judge outputs, and locals, collects every literal and `tunable` endpoint the value is compared against (guards, `if`s, decision rows, invariants, extern `ensures`), and tries one representative per region plus each boundary. For example, if `p.amount_usd <= 100` gates a payment and an invariant talks about `paid_usd > 50`, the domain includes `51` and `101` even if you never wrote them.
 
-Values you list for a message field are **added** to the derived domain; they can't remove derived representatives. A `Str` field always gets a value that no comparison singles out, and fields compared with each other share two such values so both the equal and unequal cases are tried. Bounds on a tool op or extern function name are used exactly, because they state the external system's contract (like `ensures`).
+Values you list for a message field are **added** to the derived domain; they can't remove derived representatives, and on `Bool`, enum and `Hash` fields they can't remove any of the type's values either. A `Str` field always gets a value that no comparison singles out, and fields compared with each other share two such values so both the equal and unequal cases are tried. Comparisons between two values with a constant offset (`a > b + 5`) get values that far apart, `abs(x) > 5` tries both `5` and `-5`, and `size(s) > 280` (or `len`/`count`) tries strings of length 279, 280 and 281. Bounds on a tool op or extern function name are used exactly, because they state the external system's contract (like `ensures`). Otherwise an extern's results also include the values where each `result op expr` comparison in its `ensures` flips for the actual arguments; if no tried result satisfies `ensures`, verification fails with `ENSURES_UNSATISFIED` instead of skipping the rest of the turn.
 
 | Bound key | Default | Meaning |
 | :--- | :--- | :--- |
 | `Id`, `Hash` | `{"K1"}`, `{"H1", "H2"}` | Correlation keys and payload hashes. |
-| `<field>` / `<TypeName>` | derived | Extra values for a message field (merged with the derived domain). |
+| `<field>` / `<TypeName>` | derived | Extra values for a message field (merged with the derived domain, or with every value of a `Bool`/enum/`Hash` type). |
 | `<tool op>` / `<extern fn>` | derived | Exact return values for that tool op or extern function. |
 | `MaxMailboxes` | `4` | Pending messages (a multiset: identical messages count separately). World inputs and approvals wait while it's full; an actor, timer, reminder or agent step that exceeds it fails with `MailboxLimitExceeded`. |
 | `MaxAgentSteps` | `4` | Agent steps per correlation before the harness escalates. |

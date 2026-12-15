@@ -26,6 +26,12 @@ public enum FuzzFeature
     RepeatingTick = 1 << 16,
     CancelTick = 1 << 17,
     GlobalInvariant = 1 << 18,
+    OffsetCompare = 1 << 19,
+    LengthCompare = 1 << 20,
+    AbsCompare = 1 << 21,
+    JudgeThreshold = 1 << 22,
+    ExternEnsures = 1 << 23,
+    TypedBounds = 1 << 24,
 }
 
 public sealed record FuzzSpec(int Seed, string Source, FuzzFeature Features);
@@ -47,6 +53,9 @@ public static class SpecFuzzer
         public bool HasTags { get; set; }
         public bool Reentrant { get; set; }
         public bool CallsTool { get; set; }
+        /// <summary>Domain probe (see <see cref="DomainProbe"/>): an extra state field and handler.</summary>
+        public string? ExtraState { get; set; }
+        public string? ExtraHandler { get; set; }
         // msg type -> senders that emit it to this actor
         public SortedDictionary<string, SortedSet<string>> Inbound { get; } = new(StringComparer.Ordinal);
         public HashSet<string> Unhandled { get; } = [];
@@ -81,6 +90,13 @@ public static class SpecFuzzer
             .Select(i => new Actor($"A{i}", !(i > 0 && rng.NextDouble() < 0.12)))
             .ToList();
         var ctx = new Ctx(rng, new Random(unchecked(seed * 31 + 17)), msgs, actors);
+        var probe = DomainProbe(seed);
+        if (probe is not null)
+        {
+            actors[0].ExtraState = probe.State;
+            actors[0].ExtraHandler = probe.Handler;
+            ctx.Features |= probe.Feature;
+        }
         foreach (var a in actors)
         {
             a.HasG = ctx.Chance(0.5);
@@ -114,6 +130,7 @@ public static class SpecFuzzer
         }
         if (ctx.Role is not null)
             sb.AppendLine($"  role {ctx.Role} {{ sla: 1h on_timeout -> default_reject }}");
+        if (probe is not null) sb.Append(probe.Decls);
 
         // World input feeds the first actor; a second world_emit sometimes feeds the agent or the first actor again.
         var worldEmits = new List<string>();
@@ -161,7 +178,8 @@ public static class SpecFuzzer
             sb.Append(a.Body);
 
         sb.AppendLine("  verify V {");
-        var ids = ctx.Chance(0.25) ? "Id: {\"K1\", \"K2\"}" : "Id: {\"K1\"}";
+        // A domain probe adds a world input with several payload fields; keep its specs to one key so BFS stays small.
+        var ids = ctx.Chance(0.25) && probe is null ? "Id: {\"K1\", \"K2\"}" : "Id: {\"K1\"}";
         if (ids.Contains("K2", StringComparison.Ordinal)) ctx.Features |= FuzzFeature.TwoKeys;
         var bounds = new List<string>
         {
@@ -171,6 +189,8 @@ public static class SpecFuzzer
             $"MaxWorldInputsPerKey: {{{rng.Next(1, 3)}}}",
         };
         if (tool) bounds.Add("probe: {0, 1}");
+        if (probe is { Bounds.Length: > 0 }) bounds.Add(probe.Bounds);
+        if (probe is not null) worldEmits.Add("world_emit EnvD : MD -> A0");
         sb.AppendLine($"    bounds {{ {string.Join(" ", bounds)} }}");
         foreach (var w in worldEmits) sb.AppendLine($"    {w}");
 
@@ -190,6 +210,8 @@ public static class SpecFuzzer
             ctx.Features |= FuzzFeature.GlobalInvariant;
             sb.AppendLine("    invariant Cost: always correlation_cost <= 0.25");
         }
+        if (probe is not null)
+            sb.AppendLine("    invariant NoHit: always forall x in A0: !x.hit");
         if (ctx.Chance(0.35))
         {
             ctx.Features |= FuzzFeature.Temporal;
@@ -216,6 +238,7 @@ public static class SpecFuzzer
         var state = new List<string> { "c: Int = 0", "f: Bool = false" };
         if (a.HasG) state.Add("g: Bool = false");
         if (a.HasTags) state.Add("tags: Set<Str> = {}");
+        if (a.ExtraState is not null) state.Add(a.ExtraState);
         b.AppendLine($"    state {{ {string.Join(" ", state)} }}");
 
         bool approval = ctx.Role is not null && a.Keyed && ctx.Chance(0.45);
@@ -279,6 +302,7 @@ public static class SpecFuzzer
             foreach (var s in Block(ctx, index, null, depth: 1)) b.AppendLine($"      {s}");
             b.AppendLine("    }");
         }
+        if (a.ExtraHandler is not null) b.Append(a.ExtraHandler);
         b.AppendLine("  }");
     }
 
@@ -413,5 +437,89 @@ public static class SpecFuzzer
         if (a.HasG) options.Add("x.g || x.f");
         if (a.HasTags) options.Add("\"a\" in x.tags || x.escalated");
         return ctx.Pick(options);
+    }
+
+    private sealed record Probe(string Decls, string State, string Handler, string Bounds, FuzzFeature Feature);
+
+    /// <summary>
+    /// Value-domain probe: a dedicated world input `MD` handled by A0 whose condition sets `hit` (checked by `NoHit`),
+    /// built from constructs whose domains are easy to get wrong (two-variable offsets, lengths, `abs`, judge thresholds
+    /// through state, tight extern `ensures`, Bool/enum/Hash bounds). Most conditions are reachable, so a checker that
+    /// passes them is caught by the random-execution oracle; the rest add an unsatisfiable conjunct and must pass.
+    /// Draws from its own stream, so specs without a probe are unchanged.
+    /// </summary>
+    private static Probe? DomainProbe(int seed)
+    {
+        // Mixed so consecutive seeds don't get correlated first draws.
+        var d = new Random(unchecked((int)((uint)seed * 2654435761u ^ 0x5bd1e995u)));
+        if (d.NextDouble() >= 0.4) return null;
+        string Pick(params string[] xs) => xs[d.Next(xs.Length)];
+        int k = d.Next(2, 7);
+        bool reachable = d.NextDouble() < 0.75;
+        string fields, cond, unsat, decls = "", state = "hit: Bool = false", bounds = "", pre = "";
+        FuzzFeature feature;
+        switch (d.Next(6))
+        {
+            case 0:
+                feature = FuzzFeature.OffsetCompare;
+                fields = "dn: Int, dx: Int";
+                cond = Pick($"m.dn > m.dx + {k}", $"m.dx <= m.dn - {k}", $"m.dn > {k} - m.dx", $"m.dn - {k} >= m.dx");
+                unsat = "m.dn != m.dn";
+                break;
+            case 1:
+            {
+                feature = FuzzFeature.LengthCompare;
+                fields = "ds: Str";
+                var len = Pick(k.ToString(System.Globalization.CultureInfo.InvariantCulture), "280");
+                cond = Pick($"size(m.ds) > {len}", $"len(m.ds) == {len}", $"count(m.ds) >= {len}");
+                unsat = "size(m.ds) < 0";
+                break;
+            }
+            case 2:
+                feature = FuzzFeature.AbsCompare;
+                fields = "dn: Int";
+                cond = Pick($"abs(m.dn) > {k} && m.dn < 0", $"abs(m.dn - 2) == {k + 2} && m.dn < 0", $"abs(m.dn) + 1 > {k} && m.dn < 0");
+                unsat = "m.dn != m.dn";
+                break;
+            case 3:
+                feature = FuzzFeature.JudgeThreshold;
+                fields = "";
+                decls = "  judge JD(body: Str) { model: decision_tier(\"j\") questions { risk: noul(\"r\") } }\n";
+                state += $" lim: Float = {Pick("0.9", "0.98", "0.985", "0.99")}";
+                pre = "let j = judge JD(\"doc\") ";
+                cond = "j.risk > lim";
+                unsat = "j.risk > 1.0";
+                break;
+            case 4:
+                feature = FuzzFeature.ExternEnsures;
+                fields = "dn: Int";
+                decls = $"  extern fn bump(v: Int) -> Int ensures {Pick("result > v", "result >= v + 2")}\n";
+                pre = "let r = extern bump(m.dn) ";
+                cond = Pick($"m.dn > {k}", $"m.dn == {k} && r < {k + 4}");
+                unsat = "r <= m.dn";
+                break;
+            default:
+                feature = FuzzFeature.TypedBounds;
+                if (d.NextDouble() < 0.5)
+                {
+                    decls = "  enum Tier { Lo, Hi }\n";
+                    fields = "dt: Tier, db: Bool";
+                    bounds = "dt: {Lo} db: {false}";
+                    cond = "m.dt == Hi && m.db";
+                    unsat = "!m.db";
+                }
+                else
+                {
+                    fields = "dh: Hash";
+                    bounds = "dh: {\"H1\"}";
+                    cond = "m.dh == \"H2\"";
+                    unsat = "m.dh != m.dh";
+                }
+                break;
+        }
+        decls = $"  msg MD(id: Id{(fields.Length > 0 ? ", " + fields : "")})\n" + decls;
+        var guard = reachable ? cond : $"{cond} && {unsat}";
+        var handler = $"    on m: MD from EnvD {{\n      {pre}if {guard} {{ hit = true }}\n    }}\n";
+        return new Probe(decls, state, handler, bounds, feature);
     }
 }

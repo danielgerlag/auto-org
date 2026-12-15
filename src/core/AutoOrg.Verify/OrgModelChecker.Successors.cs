@@ -310,6 +310,24 @@ public static partial class OrgModelChecker
             case NeedPreCommitEffect need:
             {
                 var (kind, name, yieldTag, cost, candidates) = ResolveEffect(ctx, session, need);
+                if (candidates.Count == 0)
+                {
+                    // No value the checker can return lets the turn continue (e.g. every tried extern result breaks
+                    // `ensures` for these arguments). Dropping the turn would hide everything after it, so fail closed.
+                    successors.Add(new Successor
+                    {
+                        Next = run.PreTurn,
+                        Principal = $"{run.Actor.Name}[{run.Key}]",
+                        Action = $"{run.ActionPrefix}{desc} [no result for {yieldTag}]",
+                        Event = MakeTurnEvent(run, effects, TurnOutcome.GuardBlocked),
+                        FairClass = ctx.Fairness.Handler[run.Handler],
+                        Component = run.Key,
+                        Failure = NoEffectResultFailure(need.Effect),
+                        FailureKind = "ContractViolation",
+                        Guards = guards
+                    });
+                    break;
+                }
                 if (run.AllowYield && need.Effect is not EvalDecisionEffect)
                 {
                     var parked = run.PreTurn.Clone();
@@ -468,7 +486,7 @@ public static partial class OrgModelChecker
             case InvokeExternFnEffect ee:
             {
                 var decl = ee.ExternDecl;
-                foreach (var v in ctx.Domains.ExternReturnDomain(decl, decl.Name))
+                foreach (var v in ExternReturnCandidates(ctx, decl, ee.NamedArgs))
                 {
                     // The kernel rejects results that break `ensures`; an extern is assumed to honor its contract.
                     if (decl.Ensures is not null)
@@ -498,6 +516,123 @@ public static partial class OrgModelChecker
     private static string FormatValue(object? v) => v is IEnumerable<string> set
         ? "{" + string.Join(",", set.OrderBy(x => x, StringComparer.Ordinal)) + "}"
         : v?.ToString() ?? "null";
+
+    /// <summary>
+    /// Values an extern may return for these arguments: its derived domain plus, unless `bounds` lists its results, the
+    /// points where each `result op expr` comparison in `ensures` flips for the actual arguments (and their neighbours),
+    /// so results just inside the contract are tried even when the arguments sit at the edge of their own domain.
+    /// </summary>
+    private static List<object> ExternReturnCandidates(CheckerContext ctx, ExternFnDecl decl, IReadOnlyDictionary<string, object?> args)
+    {
+        var values = ctx.Domains.ExternReturnDomain(decl, decl.Name).ToList();
+        if (decl.Ensures is null || (ctx.Verify.Bounds.TryGetValue(decl.Name, out var pinned) && pinned.Count > 0))
+            return values;
+        var seen = new HashSet<string>(values.Select(CandidateKey), StringComparer.Ordinal);
+        var env = new Dictionary<string, object?>(args, StringComparer.Ordinal);
+        foreach (var target in EnsuresBoundaries(decl.Ensures, env))
+        {
+            IEnumerable<object> near = target switch
+            {
+                _ when decl.ReturnType == "Int" && ExprEvaluator.IsNumeric(target) =>
+                    NeighbourInts(ExprEvaluator.ToDouble(target)),
+                _ when decl.ReturnType == "Float" && ExprEvaluator.IsNumeric(target) =>
+                    new[] { -0.01, 0.0, 0.01 }.Select(d => (object)Math.Round(ExprEvaluator.ToDouble(target) + d, 6)),
+                string s when decl.ReturnType is not ("Int" or "Float" or "Bool") => [s],
+                _ => []
+            };
+            foreach (var v in near)
+                if (seen.Add(CandidateKey(v))) values.Add(v);
+        }
+        return values;
+
+        static string CandidateKey(object v) => ExprEvaluator.IsNumeric(v)
+            ? "n:" + ExprEvaluator.ToDouble(v).ToString("R", CultureInfo.InvariantCulture)
+            : "s:" + v;
+
+        static IEnumerable<object> NeighbourInts(double t)
+        {
+            for (var n = (long)Math.Floor(t) - 1; n <= (long)Math.Ceiling(t) + 1; n++)
+                if (n is > int.MinValue and < int.MaxValue) yield return (int)n;
+        }
+    }
+
+    /// <summary>For every comparison in <paramref name="ensures"/> with `result` on one side, the `result` value where it flips.</summary>
+    private static IEnumerable<object?> EnsuresBoundaries(Expr ensures, IReadOnlyDictionary<string, object?> env)
+    {
+        static bool MentionsResult(Expr e) => e switch
+        {
+            IdentExpr id => id.Name == "result",
+            MemberExpr m => MentionsResult(m.Target),
+            UnaryExpr u => MentionsResult(u.Operand),
+            BinaryExpr b => MentionsResult(b.Left) || MentionsResult(b.Right),
+            CallExpr c => c.Args.Any(MentionsResult),
+            SetLiteralExpr s => s.Elements.Any(MentionsResult),
+            _ => false
+        };
+
+        // Values of `result` at which `side` (an affine/abs expression of it) equals `value`.
+        IEnumerable<object?> Invert(Expr side, object? value)
+        {
+            switch (side)
+            {
+                case IdentExpr { Name: "result" }:
+                    yield return value;
+                    yield break;
+                case UnaryExpr { Op: "-" } u when ExprEvaluator.IsNumeric(value):
+                    foreach (var v in Invert(u.Operand, -ExprEvaluator.ToDouble(value))) yield return v;
+                    yield break;
+                case CallExpr { FuncName: "abs", Args.Count: 1 } c when ExprEvaluator.IsNumeric(value):
+                    foreach (var v in Invert(c.Args[0], value)) yield return v;
+                    foreach (var v in Invert(c.Args[0], -ExprEvaluator.ToDouble(value))) yield return v;
+                    yield break;
+                case BinaryExpr { Op: "+" or "-" } b when ExprEvaluator.IsNumeric(value):
+                {
+                    bool left = MentionsResult(b.Left);
+                    if (left == MentionsResult(b.Right)) yield break;
+                    var other = TryEvaluate(left ? b.Right : b.Left, env);
+                    if (!ExprEvaluator.IsNumeric(other)) yield break;
+                    double k = ExprEvaluator.ToDouble(other), x = ExprEvaluator.ToDouble(value);
+                    double inner = b.Op == "+" ? x - k : left ? x + k : k - x;
+                    foreach (var v in Invert(left ? b.Left : b.Right, inner)) yield return v;
+                    yield break;
+                }
+            }
+        }
+
+        switch (ensures)
+        {
+            case BinaryExpr b when b.Op is "<" or "<=" or ">" or ">=" or "==" or "!=":
+            {
+                bool left = MentionsResult(b.Left);
+                if (left == MentionsResult(b.Right)) yield break;
+                var other = TryEvaluate(left ? b.Right : b.Left, env);
+                foreach (var v in Invert(left ? b.Left : b.Right, other)) yield return v;
+                break;
+            }
+            case BinaryExpr b:
+                foreach (var v in EnsuresBoundaries(b.Left, env)) yield return v;
+                foreach (var v in EnsuresBoundaries(b.Right, env)) yield return v;
+                break;
+            case UnaryExpr u:
+                foreach (var v in EnsuresBoundaries(u.Operand, env)) yield return v;
+                break;
+        }
+    }
+
+    private static object? TryEvaluate(Expr e, IReadOnlyDictionary<string, object?> env)
+    {
+        try { return ExprEvaluator.Evaluate(e, env); }
+        catch (Exception ex) when (ex is InvalidOperationException or InvalidCastException or FormatException or KeyNotFoundException or NullReferenceException) { return null; }
+    }
+
+    private static string NoEffectResultFailure(PreCommitEffect effect) => effect switch
+    {
+        InvokeExternFnEffect ee =>
+            $"ENSURES_UNSATISFIED: no return value the checker tried for extern fn '{ee.ExternDecl.Name}' " +
+            $"({string.Join(", ", ee.NamedArgs.OrderBy(kv => kv.Key, StringComparer.Ordinal).Select(kv => $"{kv.Key}={FormatValue(kv.Value)}"))}) " +
+            $"satisfies its `ensures`, so the rest of this turn could not be explored. List the results it can return here in `bounds {{ {ee.ExternDecl.Name}: {{...}} }}`, or fix the contract if no result can satisfy it.",
+        _ => $"NO_EFFECT_RESULT: the checker has no result to explore for {effect}."
+    };
 
     private static void ExpandAgentMessage(CheckerContext ctx, WorldState curr, int mi, AgentDecl agent, List<Successor> successors)
     {

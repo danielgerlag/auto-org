@@ -23,6 +23,8 @@ org ExternContractGate version "1.0.0" {
 
     on req: RefundRequest from Customer {
       require !settled
+      // No refund can satisfy `ensures` for a negative captured amount, so reject it before calling the host.
+      require req.captured_usd >= 0
       let refund = extern calc_prorated_refund(req.captured_usd, req.days_used)
       settled = true
       captured_usd = req.captured_usd

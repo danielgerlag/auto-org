@@ -73,11 +73,12 @@ def test_python_bundle_integrity_proof_policy_and_hot_swap(tmp_path: Path) -> No
         eng.submit_external("TX-1", "PaymentGateway", "FraudGateActor", "TransactionSubmitted", {"tx_id": "TX-1", "amount_usd": 100, "risk_score": 0.2})
         assert "TX-1" in eng.actor_states["FraudGateActor"]
 
-        # Build a law-only v2 bundle (changed decision ceiling via .aorg) using CLI
+        # Build a law-only v2 bundle (changed decision ceiling via .aorg) using CLI. `>=` keeps the compared constant, so
+        # the derived domains (and the BFS state space) stay those of the shipped spec.
         v2_spec = tmp_path / "v2.aorg"
         v2_bundle_path = tmp_path / "v2.orgir.json"
         orig_src = (REPO_ROOT / "examples/SelfTuningFraudDesk/fraud-desk.aorg").read_text(encoding="utf-8")
-        v2_spec.write_text(orig_src.replace("amount_usd > 5000", "amount_usd > 3000"), encoding="utf-8")
+        v2_spec.write_text(orig_src.replace("amount_usd > 5000", "amount_usd >= 5000"), encoding="utf-8")
         subprocess.run(
             ["dotnet", "run", "--no-build", "--project", str(REPO_ROOT / "src/core/AutoOrg.Cli/AutoOrg.Cli.csproj"), "--",
              "build", str(v2_spec), "-o", str(v2_bundle_path)],

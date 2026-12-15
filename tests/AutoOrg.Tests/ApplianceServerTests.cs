@@ -92,6 +92,8 @@ public sealed class ApplianceServerTests
 
             on o: PlaceOrder from Gateway {
               require !settled
+              // No discount can satisfy `ensures` for a negative amount.
+              require o.amount_usd >= 0
               let disc = extern calc_discount(o.amount_usd)
               let net = o.amount_usd - disc
               net_usd = net
