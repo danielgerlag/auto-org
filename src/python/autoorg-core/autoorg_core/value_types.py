@@ -78,10 +78,36 @@ def coerce_fields(values: Mapping[str, Any], decls: Iterable[Mapping[str, Any]])
     return {k: coerce(v, types.get(k)) for k, v in values.items()}
 
 
+class OrgValueTypeError(ValueError):
+    """A message field value that cannot be represented in its declared `.aorg` type (mirrors .NET OrgValueTypeException)."""
+
+    def __init__(self, msg_type: str, field: str, type_name: str, value: Any) -> None:
+        super().__init__(
+            f"{msg_type}.{field} is declared {type_name} but holds {value!r} ({type(value).__name__}); an {type_name} must be a 32-bit integer.")
+        self.msg_type = msg_type
+        self.field = field
+
+
+_INT32_MIN, _INT32_MAX = -(2**31), 2**31 - 1
+
+
 def coerce_payload(messages: Mapping[str, Mapping[str, Any]], msg_type: str, payload: Mapping[str, Any]) -> dict[str, Any]:
-    """Coerces a payload to its declared message type; undeclared message types (timers, reminders) pass through."""
+    """Coerces a payload to its declared message type; undeclared message types (timers, reminders) pass through.
+
+    This is the boundary where values enter the org: a declared `Int` field must then hold a 32-bit int, the only
+    `Int` the kernel's checked arithmetic and every verifier model (a wider integer would silently compute in doubles),
+    so any other value raises `OrgValueTypeError`."""
     decl = messages.get(msg_type)
-    return coerce_fields(payload, decl["fields"]) if decl is not None else dict(payload)
+    if decl is None:
+        return dict(payload)
+    result = coerce_fields(payload, decl["fields"])
+    for f in decl["fields"]:
+        type_name = f.get("typeName") or (f.get("type") or {}).get("name") or ""
+        v = result.get(f["name"])
+        if type_name.strip().rstrip("?").rstrip() == "Int" and v is not None and (
+                isinstance(v, bool) or not isinstance(v, int) or not _INT32_MIN <= v <= _INT32_MAX):
+            raise OrgValueTypeError(msg_type, f["name"], type_name, v)
+    return result
 
 
 def coerce_state_fields(actor: Mapping[str, Any], fields: dict[str, Any]) -> None:

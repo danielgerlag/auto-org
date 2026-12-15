@@ -74,7 +74,7 @@ public static class OrleansWire
 
     public static Dictionary<string, object?> DecodePayload(OrgSpec spec, string msgType, Dictionary<string, string> payloadJson)
         => spec.Messages.FirstOrDefault(m => m.Name == msgType) is { } msg
-            ? OrgValueTypes.CoerceFields(Decode(payloadJson), msg.Fields)
+            ? OrgValueTypes.CoercePayload(Decode(payloadJson), msg)
             : Decode(payloadJson);
 }
 

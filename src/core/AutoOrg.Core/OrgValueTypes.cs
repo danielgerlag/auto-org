@@ -74,9 +74,28 @@ public static class OrgValueTypes
         return result;
     }
 
-    /// <summary>Coerces an envelope's payload to its declared message type; undeclared message types (timers, reminders) pass through.</summary>
+    /// <summary>
+    /// Coerces a message payload to its declared field types: the boundary where values enter the org. A declared
+    /// `Int` field must then hold a 32-bit int, the only `Int` the kernel's checked arithmetic and every verifier
+    /// model (a wider integer would silently compute in doubles), so any other value is rejected.
+    /// </summary>
+    /// <exception cref="OrgValueTypeException">A declared `Int` field holds something other than a 32-bit integer.</exception>
+    public static Dictionary<string, object?> CoercePayload(IReadOnlyDictionary<string, object?> payload, MsgDecl msg)
+    {
+        var result = CoerceFields(payload, msg.Fields);
+        foreach (var f in msg.Fields)
+        {
+            var type = f.TypeName.Trim().TrimEnd('?').TrimEnd();
+            if (type == "Int" && result.TryGetValue(f.Name, out var v) && v is not (null or int))
+                throw new OrgValueTypeException(msg.Name, f.Name, f.TypeName, v);
+        }
+        return result;
+    }
+
+    /// <summary>Coerces an envelope's payload to its declared message type (<see cref="CoercePayload"/>); undeclared message types (timers, reminders) pass through.</summary>
+    /// <exception cref="OrgValueTypeException">A declared `Int` field holds something other than a 32-bit integer.</exception>
     public static OrgEnvelope CoerceEnvelope(OrgEnvelope env, IReadOnlyDictionary<string, MsgDecl> messages)
-        => messages.TryGetValue(env.MsgType, out var decl) ? env with { Payload = CoerceFields(env.Payload, decl.Fields) } : env;
+        => messages.TryGetValue(env.MsgType, out var decl) ? env with { Payload = CoercePayload(env.Payload, decl) } : env;
 
     /// <summary>Coerces persisted outbox tool arguments to the op's declared parameter types.</summary>
     public static IReadOnlyDictionary<string, object?> CoerceToolArgs(OrgSpec spec, string toolName, string opName, IReadOnlyDictionary<string, object?> args)
@@ -129,4 +148,12 @@ public static class OrgValueTypes
     };
 
     private static bool IsIntegral(double d) => !double.IsNaN(d) && !double.IsInfinity(d) && Math.Floor(d) == d;
+}
+
+/// <summary>A message field value that cannot be represented in its declared .aorg type.</summary>
+public sealed class OrgValueTypeException(string msgType, string field, string typeName, object? value)
+    : Exception($"{msgType}.{field} is declared {typeName} but holds '{value}' ({value?.GetType().Name}); an {typeName} must be a 32-bit integer.")
+{
+    public string MsgType { get; } = msgType;
+    public string Field { get; } = field;
 }

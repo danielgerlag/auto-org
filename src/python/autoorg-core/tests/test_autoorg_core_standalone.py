@@ -126,6 +126,20 @@ def test_kernel_invariant_that_cannot_be_evaluated_rolls_the_turn_back_like_dotn
     assert st.fields["total"] == 1.7e308
 
 
+def test_payload_int_outside_int32_is_rejected_at_decode_like_dotnet() -> None:
+    # The kernel computes a wider integer in unchecked floats while the verifiers model Int as int32.
+    from autoorg_core.value_types import OrgValueTypeError, coerce_payload
+    messages = {"In": {"name": "In", "fields": [{"name": "id", "typeName": "Id"}, {"name": "n", "typeName": "Int"}]}}
+    for bad in (3_000_000_000, -(2**31) - 1, 1.5, "7", True):
+        try:
+            coerce_payload(messages, "In", {"id": "k", "n": bad})
+        except OrgValueTypeError as exc:
+            assert exc.field == "n"
+        else:
+            raise AssertionError(f"{bad!r} was accepted")
+    assert coerce_payload(messages, "In", {"id": "k", "n": 2.0})["n"] == 2
+    assert type(coerce_payload(messages, "In", {"id": "k", "n": 2.0})["n"]) is int
+
 def test_kernel_string_rendering_roles_and_eval_errors_match_dotnet() -> None:
     from autoorg_core.kernel import net_str
 

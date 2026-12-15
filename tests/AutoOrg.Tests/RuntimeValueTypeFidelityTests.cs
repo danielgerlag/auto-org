@@ -110,6 +110,47 @@ public sealed class RuntimeValueTypeFidelityTests
     public void FromJson_UsesDeclaredScalarType(string json, string? type, Type expected)
         => Assert.IsType(expected, OrgValueTypes.FromJson(json, type));
 
+    private const string ForwarderSrc = """
+        org IntBoundary version "0.1.0" {
+          msg In(id: Id, n: Int)
+          msg Out(id: Id, n: Int)
+          actor Fwd keyed_by(id: Id) {
+            state { seen: Int = 0 }
+            on m: In from Client {
+              seen = m.n
+              emit Out(m.id, m.n) -> External
+            }
+          }
+        }
+        """;
+
+    [Theory]
+    [InlineData(3_000_000_000L)]
+    [InlineData(1.5)]
+    [InlineData("7")]
+    [InlineData(true)]
+    public void MessagePayloads_RejectAnIntThatIsNotA32BitInteger(object value)
+    {
+        // The kernel computes a wider integer in unchecked doubles while the verifiers model Int as int32, so a proof
+        // that `o.n <= 2147483647` would not hold for a forwarded 3000000000.
+        var msg = AorgParser.Parse(ForwarderSrc).Messages.Single(m => m.Name == "In");
+        var ex = Assert.Throws<OrgValueTypeException>(() => OrgValueTypes.CoercePayload(new Dictionary<string, object?> { ["id"] = "k", ["n"] = value }, msg));
+        Assert.Equal("n", ex.Field);
+        Assert.IsType<int>(OrgValueTypes.CoercePayload(new Dictionary<string, object?> { ["id"] = "k", ["n"] = 2.0 }, msg)["n"]);
+    }
+
+    [Fact]
+    public async Task Ingress_RejectsAnOutOfRangeInt_WithoutRunningTheTurn()
+    {
+        var spec = AorgParser.Parse(ForwarderSrc);
+        var cfg = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>());
+        await using var engine = new OrgFabricEngine(OrgBundle.Build(spec, ForwarderSrc), ProofPolicy.UnsafeUnverified, cfg, [], new AutoApproveHumanHandler());
+
+        await Assert.ThrowsAsync<OrgValueTypeException>(() => engine.SubmitExternalAsync("c1", "Client", "Fwd", "In",
+            new Dictionary<string, object?> { ["id"] = "k1", ["n"] = 3_000_000_000L }));
+        Assert.Null(engine.GetActorState("Fwd", "k1"));
+    }
+
     [Fact]
     public void FromJson_RestoresSetsWithEvaluatorMemberForms()
     {
