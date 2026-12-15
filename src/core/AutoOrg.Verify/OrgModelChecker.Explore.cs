@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text;
 using AutoOrg.Core;
 
@@ -76,19 +77,34 @@ public static partial class OrgModelChecker
         double maxCost = 0.0;
         int maxTokens = 0, maxSteps = 0;
 
-        VerificationReport Report(bool passed, string? property, string? kind, IReadOnlyList<VerificationStep>? trace, int? loopStart = null, IReadOnlyList<string>? extraWarnings = null, IReadOnlyDictionary<string, double>? tunables = null)
+        VerificationReport Report(bool passed, string? property, string? kind, IReadOnlyList<VerificationStep>? trace, int? loopStart = null, IReadOnlyList<string>? extraWarnings = null, IReadOnlyDictionary<string, double>? tunables = null, int? propertyIndex = null)
         {
             sw.Stop();
             return new VerificationReport(verify.Name, passed, graph.Count, transitions, sw.ElapsedMilliseconds, property, kind, trace,
                 maxCost, maxTokens, maxSteps, Warnings: extraWarnings, LoopStartIndex: loopStart, Reductions: reductions.Applied,
-                CounterexampleTunables: tunables is { Count: > 0 } ? tunables : null);
+                CounterexampleTunables: tunables is { Count: > 0 } ? tunables : null)
+            {
+                ViolatedPropertyIndex = propertyIndex,
+                EffectiveLimits = new Dictionary<string, string>
+                {
+                    ["MaxStates"] = ctx.MaxStates.ToString(CultureInfo.InvariantCulture),
+                    ["MaxMailboxes"] = ctx.MaxMailbox.ToString(CultureInfo.InvariantCulture),
+                    ["MaxAgentSteps"] = ctx.MaxAgentSteps.ToString(CultureInfo.InvariantCulture),
+                    ["MaxRepeatTicks"] = ctx.MaxRepeatTicks.ToString(CultureInfo.InvariantCulture),
+                    [MaxWorldInputsPerKeyBound] = ctx.MaxWorldPerKey.ToString(CultureInfo.InvariantCulture),
+                    [MaxAgentEmitsPerActivationBound] = ctx.MaxEmitsPerActivation.ToString(CultureInfo.InvariantCulture),
+                    [AgentKeyPinningBound] = ctx.PinAgentKeys.ToString(),
+                    ["AgentStepCostUsd"] = ctx.AgentStepCostUsd.ToString("R", CultureInfo.InvariantCulture),
+                    ["AgentStepTokens"] = ctx.AgentStepTokens.ToString(CultureInfo.InvariantCulture)
+                }
+            };
         }
 
         // Invariants are checked when a state is first reached (like TLC), so a violation at depth d is reported before any
         // failing transition out of a depth-d state: the counterexample stays a shortest one.
         ctx.Cov?.ObserveState(initial);
-        if (CheckAssertions(initial, verify.Invariants) is { } violatedInitially)
-            return Report(false, violatedInitially, "SafetyInvariant", []);
+        if (FirstViolatedIndex(initial, verify.Invariants) is { } violatedInitially)
+            return Report(false, verify.Invariants[violatedInitially].Name, "SafetyInvariant", [], propertyIndex: violatedInitially);
 
         while (queue.Count > 0 && graph.Count < maxStates)
         {
@@ -102,7 +118,7 @@ public static partial class OrgModelChecker
             {
                 ulong holds = 0;
                 for (int t = 0; t < verify.Temporals.Count; t++)
-                    if (CheckAssertions(curr, [verify.Temporals[t]]) is null) holds |= 1UL << t;
+                    if (FindAssertionViolation(curr, verify.Temporals[t]) is null) holds |= 1UL << t;
                 graph.Holds[ci] = holds;
             }
 
@@ -127,11 +143,11 @@ public static partial class OrgModelChecker
                 if (!graph.Index.TryGetValue(fp, out var ni))
                 {
                     ni = graph.Add(fp, ci, s.FairClass, classWords);
-                    if (CheckAssertions(s.Next, verify.Invariants) is { } violated)
+                    if (FirstViolatedIndex(s.Next, verify.Invariants) is { } violated)
                     {
                         ctx.Cov?.ObserveState(s.Next);
                         var (trace, tunables) = ReplayPath(ctx, reductions, graph, initial, graph.PathTo(ni));
-                        return Report(false, violated, "SafetyInvariant", trace, tunables: tunables);
+                        return Report(false, verify.Invariants[violated].Name, "SafetyInvariant", trace, tunables: tunables, propertyIndex: violated);
                     }
                     queue.Enqueue((s.Next, ni));
                 }
@@ -154,7 +170,7 @@ public static partial class OrgModelChecker
             {
                 var witness = FindLivenessWitness(ctx, reductions, graph, initial, t);
                 if (witness is not null)
-                    return Report(false, verify.Temporals[t].Name, "TemporalLiveness", witness.Trace, witness.LoopStart, witness.Notes, witness.Tunables);
+                    return Report(false, verify.Temporals[t].Name, "TemporalLiveness", witness.Trace, witness.LoopStart, witness.Notes, witness.Tunables, propertyIndex: t);
             }
         }
 
