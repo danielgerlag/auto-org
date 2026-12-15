@@ -176,7 +176,8 @@ public static partial class TlcRunner
         }
     }
 
-    public static TlcRunResult VerifyOrgSpec(OrgSpec spec, VerifyDecl verify, string? emitDir = null, int timeoutSeconds = 120, int? workers = null)
+    /// <param name="domains">Value domains for the emitted module (default: the BFS checker's derived domains).</param>
+    public static TlcRunResult VerifyOrgSpec(OrgSpec spec, VerifyDecl verify, string? emitDir = null, int timeoutSeconds = 120, int? workers = null, ITlaValueDomains? domains = null)
     {
         bool temp = string.IsNullOrWhiteSpace(emitDir);
         var dir = temp
@@ -189,7 +190,7 @@ public static partial class TlcRunner
             var tlaPath = Path.Combine(dir, $"{modName}.tla");
             var cfgPath = Path.Combine(dir, $"{modName}.cfg");
             string module;
-            try { module = TlaEmitter.EmitTlaModule(spec, verify); }
+            try { module = TlaEmitter.EmitTlaModule(spec, verify, domains); }
             catch (TlaEmitException ex)
             {
                 return new TlcRunResult(verify.Name, false, 0, 0, 0, null, "") { BackendError = $"The spec cannot be translated to TLA+ exactly: {ex.Message}" };

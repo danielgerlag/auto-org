@@ -5,10 +5,11 @@ using AutoOrg.Verify;
 namespace AutoOrg.Tests;
 
 /// <summary>
-/// Differential fuzzing of the BFS checker (with and without reductions), TLC, the runtime replay, and random concrete
-/// executions (false-pass oracle) on generated specs
-/// (tests/AutoOrg.Tests/Fuzz), plus regression tests for the divergences it found.
-/// Run more seeds with <c>AORG_FUZZ_SEEDS=&lt;count&gt;</c> (optionally <c>AORG_FUZZ_START</c>, and
+/// Differential fuzzing of the BFS checker (with and without reductions), TLC, the runtime replay, and two false-pass
+/// oracles: random concrete executions and TLC with brute-force domains (tests/AutoOrg.Tests/Fuzz), plus regression
+/// tests for the divergences they found.
+/// Run more seeds with <c>AORG_FUZZ_SEEDS=&lt;count&gt;</c> (optionally <c>AORG_FUZZ_START</c>, <c>AORG_FUZZ_BRUTEFORCE=1</c>
+/// for the brute-force oracle, and
 /// <c>AORG_FUZZ_REPORT=&lt;absolute path&gt;</c> to write a per-seed report plus the specs that didn't agree or needed an explanation):
 /// <c>dotnet test tests/AutoOrg.Tests --filter FullyQualifiedName~EngineDifferentialFuzzTests.EnvironmentSeeds</c>.
 /// </summary>
@@ -27,7 +28,7 @@ public sealed class EngineDifferentialFuzzTests
         return dir;
     }
 
-    private static async Task<List<FuzzCaseResult>> RunSeedsAsync(IEnumerable<int> seeds, bool tlc, int parallelism)
+    private static async Task<List<FuzzCaseResult>> RunSeedsAsync(IEnumerable<int> seeds, bool tlc, int parallelism, bool oracle = false, int? oracleTimeoutSeconds = null)
     {
         var work = WorkDir();
         var results = new System.Collections.Concurrent.ConcurrentBag<FuzzCaseResult>();
@@ -36,7 +37,7 @@ public sealed class EngineDifferentialFuzzTests
             FuzzCaseResult r;
             try
             {
-                r = await EngineDifferentialHarness.RunAsync(SpecFuzzer.Generate(seed), tlc, runReplay: true, work);
+                r = await EngineDifferentialHarness.RunAsync(SpecFuzzer.Generate(seed), tlc, runReplay: true, work, oracle && tlc, oracleTimeoutSeconds);
             }
             catch (Exception ex)
             {
@@ -47,9 +48,19 @@ public sealed class EngineDifferentialFuzzTests
         return [.. results.OrderBy(r => r.Seed)];
     }
 
-    private static string Report(IReadOnlyList<FuzzCaseResult> results) =>
-        string.Join("\n", results.GroupBy(r => r.Outcome).Select(g => $"{g.Key}: {g.Count()}"))
-        + "\n\n" + string.Join("\n", results.Select(r => r.ToString()));
+    private static string Report(IReadOnlyList<FuzzCaseResult> results)
+    {
+        var oracle = results.Where(r => r.Oracle is not null).Select(r => r.Oracle!).ToList();
+        var oracleSummary = oracle.Count == 0 ? "" :
+            $"\n\nBrute-force oracle: ran {oracle.Count}, "
+            + string.Join(", ", Enum.GetValues<OracleOutcome>().Select(o => $"{o} {oracle.Count(x => x.Outcome == o)}"))
+            + "; levels " + string.Join(", ", oracle.Where(x => x.Level >= 0).GroupBy(x => x.Level).OrderBy(g => g.Key).Select(g => $"L{g.Key}: {g.Count()}"))
+            + $"; int32 edges left out after a TLC overflow: {oracle.Count(x => !x.Int32Edges)}"
+            + $"; oracle time {oracle.Sum(x => x.ElapsedMs) / 1000}s total, {oracle.Max(x => x.ElapsedMs) / 1000}s max";
+        return string.Join("\n", results.GroupBy(r => r.Outcome).Select(g => $"{g.Key}: {g.Count()}"))
+            + oracleSummary
+            + "\n\n" + string.Join("\n", results.Select(r => r.ToString()));
+    }
 
     [Fact]
     public void Generator_IsDeterministic_AndProducesSpecsTheAnalyzerAccepts()
@@ -83,10 +94,132 @@ public sealed class EngineDifferentialFuzzTests
         Assert.Equal("NoHit", OrgModelChecker.Verify(spec, spec.Verifications[0]).ViolatedProperty);
     }
 
+    private const string OffsetProbe = """
+        org OffsetProbe version "1.0" {
+          msg MD(id: Id, dn: Int, dx: Int)
+          msg Other(id: Id)
+          actor A keyed_by(id: Id) {
+            state { hit: Bool = false c: Int = 0 }
+            on m: MD from Env {
+              if m.dn > m.dx + 4 { hit = true }
+              c = c + 1
+            }
+            on o: Other from Env { c = 0 }
+          }
+          verify V {
+            bounds { Id: {"K1"} MaxMailboxes: {2} MaxWorldInputsPerKey: {1} MaxAgentSteps: {1} }
+            world_emit Env : MD -> A
+            world_emit Env : Other -> A
+            invariant NoHit: always forall a in A: !a.hit
+            invariant Small: always forall a in A: a.c <= 3
+          }
+        }
+        """;
+
+    /// <summary>The derived domains with every `Int` value outside -1..1 dropped: a derivation that misses offsets.</summary>
+    private sealed class NarrowIntDomains(OrgSpec spec, VerifyDecl verify) : ITlaValueDomains
+    {
+        private readonly ValueDomains _d = ValueDomains.For(spec, verify);
+        public IReadOnlyList<object> MessageFieldDomain(MsgDecl msg, FieldDecl f) =>
+            f.TypeName == "Int" ? _d.MessageFieldDomain(msg, f).Where(v => Convert.ToInt64(v) is >= -1 and <= 1).ToList() : _d.MessageFieldDomain(msg, f);
+        public IReadOnlyList<object> ExternReturnDomain(ExternFnDecl? ext, string fnName) => _d.ExternReturnDomain(ext, fnName);
+        public IReadOnlyList<object> ToolReturnDomain(string toolName, string opName, string returnType) => _d.ToolReturnDomain(toolName, opName, returnType);
+        public IReadOnlyList<double> JudgeProbabilitySamples(string judgeName, string path, string legacyMemberName) =>
+            _d.JudgeProbabilitySamples(judgeName, path, legacyMemberName);
+    }
+
+    [Fact]
+    public void BruteForceOracle_CatchesWhatWeakenedDomainsMiss()
+    {
+        var spec = AorgParser.Parse(OffsetProbe);
+        Assert.Equal("NoHit", OrgModelChecker.Verify(spec, spec.Verifications[0]).ViolatedProperty);
+        if (!TlcRunner.IsAvailable()) return;
+
+        bool WeakTlcPasses(string src)
+        {
+            var s = AorgParser.Parse(src);
+            var dir = Path.Combine(WorkDir(), $"weak-{Guid.NewGuid():N}");
+            try { return TlcRunner.VerifyOrgSpec(s, s.Verifications[0], dir, workers: 1, domains: new NarrowIntDomains(s, s.Verifications[0])).Passed; }
+            finally { try { Directory.Delete(dir, recursive: true); } catch { } }
+        }
+        Assert.True(WeakTlcPasses(OffsetProbe));
+
+        var oracle = BruteForceOracle.Check(OffsetProbe, WorkDir(), WeakTlcPasses, minimize: false);
+        Assert.Equal(OracleOutcome.FalsePass, oracle.Outcome);
+        Assert.Equal(new EngineVerdict(false, "SafetyInvariant", "NoHit"), oracle.Verdict! with { Depth = null });
+        Assert.Contains("MD", oracle.Trace);
+    }
+
+    [Fact]
+    public void BruteForceOracle_Minimize_KeepsOnlyWhatTheFailureNeeds()
+    {
+        var minimized = BruteForceOracle.Minimize(OffsetProbe, src =>
+        {
+            var s = AorgParser.Parse(src);
+            return OrgModelChecker.Verify(s, s.Verifications[0]).ViolatedProperty == "NoHit";
+        });
+        Assert.Contains("m.dn > m.dx + 4", minimized);
+        Assert.DoesNotContain("Other", minimized);
+        Assert.DoesNotContain("invariant Small", minimized);
+        Assert.DoesNotContain("c = c + 1", minimized);
+    }
+
+    [Fact]
+    public void BruteForceDomains_AreWideButStayInsideTheVerifiedScope()
+    {
+        const string src = """
+            org Scope version "1.0" {
+              enum Tier { Lo, Mid, Hi }
+              msg In(id: Id, n: Int, x: Float, s: Str, t: Tier, b: Bool, p: Int)
+              msg KIn(pk: Str, n: Int)
+              actor A keyed_by(id: Id) {
+                state { c: Int = 0 }
+                on m: In from Env { if m.n > 40 && len(m.s) == 9 && m.x >= 1.5 && m.s != "lit" { c = 1 } }
+              }
+              actor P keyed_by(pk: Str) {
+                state { c: Int = 0 }
+                on m: KIn from EnvK { c = m.n }
+              }
+              verify V {
+                bounds { Id: {"K1", "K2"} p: {7} pk: {"ab"} AutoDomains: {false} }
+                world_emit Env : In -> A
+                world_emit EnvK : KIn -> P
+                invariant I: always forall a in A: a.c <= 1
+              }
+            }
+            """;
+        var spec = AorgParser.Parse(src);
+        var verify = spec.Verifications[0];
+        var d = new BruteForceDomains(spec, verify);
+        var msg = spec.Messages.First(m => m.Name == "In");
+        IReadOnlyList<object> Dom(string field, MsgDecl? m = null) => d.MessageFieldDomain(m ?? msg, (m ?? msg).Fields.First(f => f.Name == field));
+
+        Assert.Equal(["K1", "K2"], Dom("id").Select(v => v.ToString()));
+        Assert.Equal([7], Dom("p").Select(Convert.ToInt32));
+        var n = Dom("n").Select(Convert.ToInt64).ToHashSet();
+        Assert.Superset(new HashSet<long> { -3, 0, 3, 39, 40, 41, int.MaxValue, int.MinValue + 1L }, n);
+        Assert.Contains(1.499, Dom("x").Select(Convert.ToDouble));
+        Assert.Contains(-2.0, Dom("x").Select(Convert.ToDouble));
+        var s = Dom("s").Select(v => (string)v).ToList();
+        Assert.Contains("", s);
+        Assert.Contains("lit", s);
+        Assert.Contains(s, v => v.Length == 10);
+        Assert.Equal(["Lo", "Mid", "Hi"], Dom("t").Select(v => v.ToString()));
+        Assert.Equal([false, true], Dom("b").Cast<bool>());
+        // A key field keeps the checker's key universe, here its bound.
+        var kin = spec.Messages.First(m => m.Name == "KIn");
+        Assert.Equal(["ab"], Dom("pk", kin).Select(v => v.ToString()));
+
+        var narrow = new BruteForceDomains(spec, verify, BruteForceDomains.MaxLevel);
+        Assert.True(narrow.LargestProduct() < d.LargestProduct());
+        Assert.DoesNotContain((long)int.MaxValue, narrow.MessageFieldDomain(msg, msg.Fields.First(f => f.Name == "n")).Select(Convert.ToInt64));
+    }
+
     [Fact]
     public async Task FixedSeeds_AllEnginesAgree()
     {
-        var results = await RunSeedsAsync(FixedSeeds, TlcRunner.IsAvailable(), Math.Max(1, Environment.ProcessorCount / 3));
+        // The brute-force oracle runs on these seeds with a short TLC budget (`AORG_FUZZ_BRUTEFORCE=0` turns it off).
+        var results = await RunSeedsAsync(FixedSeeds, TlcRunner.IsAvailable(), Math.Max(1, Environment.ProcessorCount / 3), !BruteForceOracle.Disabled, oracleTimeoutSeconds: 10);
         var report = Report(results);
         Assert.True(results.All(r => r.Outcome == FuzzOutcome.Agree), report);
         Assert.Contains(results, r => r.Replay == "Reproduced");
@@ -97,7 +230,7 @@ public sealed class EngineDifferentialFuzzTests
     {
         if (!int.TryParse(Environment.GetEnvironmentVariable("AORG_FUZZ_SEEDS"), out var count)) return;
         int start = int.TryParse(Environment.GetEnvironmentVariable("AORG_FUZZ_START"), out var s) ? s : 1;
-        var results = await RunSeedsAsync(Enumerable.Range(start, count), TlcRunner.IsAvailable(), Math.Max(1, Environment.ProcessorCount / 3));
+        var results = await RunSeedsAsync(Enumerable.Range(start, count), TlcRunner.IsAvailable(), Math.Max(1, Environment.ProcessorCount / 3), BruteForceOracle.Enabled);
 
         var report = Report(results);
         if (Environment.GetEnvironmentVariable("AORG_FUZZ_REPORT") is { Length: > 0 } path)
