@@ -350,13 +350,13 @@ public sealed class ValueDomains
         if (_relational.Contains(Find(key)))
         {
             // Values compared with each other need shared "other" values so both equal and unequal pairs exist.
-            set.Add(SharedOtherA);
-            set.Add(SharedOtherB);
+            set.Add(Absent(SharedOtherA, set));
+            set.Add(Absent(SharedOtherB, set));
         }
         else if (set.All(consts.Contains))
         {
             // Always keep one value that no comparison in the spec singles out ("any other string").
-            set.Add(otherValue);
+            set.Add(Absent(otherValue, set));
         }
         return set.Cast<object>().ToList();
     }
@@ -366,6 +366,17 @@ public sealed class ValueDomains
 
     /// <summary>A value above <paramref name="c"/> (c + 0.01, or the next double up when that is absorbed); null at +max.</summary>
     private static double? Above(double c) => c + 0.01 > c && double.IsFinite(c + 0.01) ? c + 0.01 : Math.BitIncrement(c) is var u && double.IsFinite(u) ? u : null;
+
+    /// <summary>
+    /// <paramref name="preferred"/>, or the first of `preferred_2`, `preferred_3`, ... that is not in
+    /// <paramref name="taken"/>: a placeholder that equals a compared literal would not be "any other string".
+    /// </summary>
+    private static string Absent(string preferred, ISet<string> taken)
+    {
+        var candidate = preferred;
+        for (int i = 2; taken.Contains(candidate); i++) candidate = $"{preferred}_{i}";
+        return candidate;
+    }
 
     private const int MaxDerivedStringLength = 100_000;
     private const string SharedOtherA = "str_a";

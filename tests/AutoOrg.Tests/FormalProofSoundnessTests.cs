@@ -1115,6 +1115,21 @@ public sealed class FormalProofSoundnessTests
     }
 
     [Theory]
+    // The "any other string" placeholder for `s` is "s_val"; when the spec compares with that very literal, the
+    // domain used to hold only "s_val", so `!=` never held.
+    [InlineData("s: Str", "if m.s != \"s_val\" { bad = true }")]
+    // Fields compared with each other share "str_a"/"str_b"; literals with those names left no third value.
+    [InlineData("a: Str, b: Str", "if m.a != m.b && m.a != \"str_a\" && m.a != \"str_b\" { bad = true }")]
+    public void OtherStringRepresentatives_NeverEqualAComparedLiteral(string fields, string body)
+    {
+        var src = DomainProbe(fields, "bad: Bool = false", body, "!p.bad");
+        var rep = VerifyBfs(src);
+        Assert.False(rep.Passed);
+        Assert.Equal("Prop", rep.ViolatedProperty);
+        AssertBfsAndTlc(src, expectedSafe: false);
+    }
+
+    [Theory]
     [InlineData("bad: Bool = false", "if abs(m.d) > 5 { if m.d < 0 { bad = true } }", "!p.bad")]
     [InlineData("d: Int = 0", "d = m.d", "abs(p.d) <= 5 || p.d >= 0")]
     // The boundary below zero is shifted by the offset inside `abs`: d - 3 == -5 at d == -2.
