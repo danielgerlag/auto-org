@@ -179,6 +179,16 @@ public static class InductiveInvariantProver
     internal static IEnumerable<Expr> CandidateExpressions(ActorDecl actor, string variable, IEnumerable<Expr> predicates)
         => ProverContext.BuiltInCandidates(actor, variable, predicates);
 
+    // A separate context uses no assumed domain contracts or candidate state invariants.
+    internal static (bool Excluded, int Queries) ExcludesGuard(OrgSpec spec, SmtSolverInfo solver,
+        EffectAssertion effect, Expr guard, IReadOnlySet<LetCallStmt> unmatched)
+    {
+        using var ctx = new ProverContext(spec, new InductionOptions(), solver);
+        ctx.CollectIllTypedMessages();
+        var result = ctx.ProveEffect(effect.Name, effect with { Predicate = new UnaryExpr("!", guard) }, unmatched);
+        return (result.Holds, ctx.Queries);
+    }
+
     public static InductionReport Prove(OrgSpec spec, InductionOptions? options = null)
     {
         options ??= new InductionOptions();
@@ -1321,7 +1331,7 @@ public static class InductiveInvariantProver
 
         // ------------------------------------------------------------ irreversible effects
 
-        public InductionObligation ProveEffect(string subject, EffectAssertion effect)
+        public InductionObligation ProveEffect(string subject, EffectAssertion effect, IReadOnlySet<LetCallStmt>? onlySites = null)
         {
             var actor = spec.Actors.Single(a => a.Name == effect.ActorName);
             var operation = $"{effect.ToolName}.{effect.OpName}";
@@ -1353,8 +1363,9 @@ public static class InductiveInvariantProver
                 foreach (var h in enc.Handlers)
                 {
                     var called = "false";
-                    foreach (var site in h.Run.Effects.Where(s => s.Tool == effect.ToolName && s.Op.Name == effect.OpName))
+                    foreach (var site in h.Run.Effects.Where(s => s.Call.ToolName == effect.ToolName && s.Op.Name == effect.OpName))
                     {
+                        if (onlySites is not null && !onlySites.Contains(site.Call)) continue;
                         sites++;
                         var fields = site.Op.Params;
                         if (!fields.Select(p => SymbolicEncoder.SortOfType(p.TypeName)).SequenceEqual(site.Arguments.Select(a => a.Sort)))

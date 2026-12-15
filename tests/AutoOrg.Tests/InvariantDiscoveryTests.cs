@@ -184,6 +184,17 @@ public sealed class InvariantDiscoveryTests
             """;
         var report = InvariantDiscovery.Discover(AorgParser.Parse(source));
         Assert.Equal("Courier.cancel", Assert.Single(report.EffectGaps).Operation);
+        var twoSites = source.Replace("call Courier.route(id, size) }",
+            "call Courier.route(id, size) } else { call Courier.route(id, size + 10) }");
+        Assert.Contains(InvariantDiscovery.Discover(AorgParser.Parse(twoSites)).EffectGaps,
+            gap => gap.Operation == "Courier.route" && gap.Kind == "ApprovalBinding");
+        var bothBound = twoSites.Replace("if size > 0",
+            "request_approval {Reviewer} on_hash effect_hash(\"Courier.route\", id, size + 10)\n if size > 0");
+        Assert.Equal("Courier.cancel", Assert.Single(InvariantDiscovery.Discover(AorgParser.Parse(bothBound)).EffectGaps).Operation);
+        var missingRole = bothBound.Replace("approved_by(Reviewer, id, size)",
+            "approved_by(Reviewer, id, size) && approved_by(Other, id, size)");
+        Assert.Contains(InvariantDiscovery.Discover(AorgParser.Parse(missingRole)).EffectGaps,
+            gap => gap.Operation == "Courier.route" && gap.Kind == "ApprovalBinding");
         foreach (var mismatch in new[] { source.Replace("{Reviewer}", "{Other}"),
                      source.Replace("effect_hash(\"Courier.route\", id, size)", "effect_hash(\"Courier.route\", id, 0)") })
             Assert.Contains(InvariantDiscovery.Discover(AorgParser.Parse(mismatch)).EffectGaps,
@@ -195,5 +206,14 @@ public sealed class InvariantDiscoveryTests
         Assert.Contains("effect_hash(\"Courier.route\", id, size)", gap.Advice);
         Assert.Contains("approved_by(role, id, size)", gap.Advice);
         Assert.Empty(weak.Invariants);
+    }
+
+    [SmtSolverFact]
+    public void AutomaticCallsOutsideTheApprovalGuardDoNotNeedARequest()
+    {
+        var path = Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..",
+            "examples", "SimpleSupportDesk", "desk.aorg");
+        var report = InvariantDiscovery.Discover(AorgParser.ParseFile(path), maxStates: 1);
+        Assert.Empty(report.EffectGaps);
     }
 }

@@ -250,7 +250,7 @@ The search keeps up to 1,500 templates and submits up to 24 surviving candidates
 
 `Scenarios` includes states, domains, effective limits, failures and committed effect trigger counts. `--max-states` caps each block at 10,000 states by default; a smaller declared limit wins. With no solver, `Diagnostics` explains why induction is unavailable. A successful command means the report was produced, **not** that the spec passed.
 
-`EffectGaps` lists irreversible operations without contracts, uniqueness-only checks and possible approval-binding gaps. Matching a request's role and `effect_hash` expressions to a call and its `approved_by` requirement is a syntactic hint, not a dataflow proof. Equivalent aliases may need manual review. Check actual committed arguments, final state and business-key uniqueness with `effect` declarations; a state invariant alone cannot establish them.
+`EffectGaps` lists irreversible operations without contracts, uniqueness-only checks and possible approval-binding gaps. Discovery matches each call's argument expressions and required roles to `effect_hash` requests. This is a syntactic hint, not a dataflow proof. A conditional approval can exempt an unmatched site only if SMT rules out its guard there. Without a solver, automatic paths may therefore need manual review, as may equivalent aliases. Check actual committed arguments, final state and business-key uniqueness with `effect` declarations; a state invariant alone cannot establish them.
 
 Discovery never edits the spec or issues a certificate. Review the business meaning, copy the desired declarations into a `verify` block and run `aorg verify` and `aorg prove` again. A subset can lose supporting lemmas, and new literals can change the derived domains.
 

@@ -64,16 +64,32 @@ public static class InvariantDiscovery
         }
 
         var findings = new List<DiscoveredInvariant>();
-        var gaps = EffectGaps(spec).ToList();
+        SmtSolverInfo? guardSolver = null;
+        int guardQueries = 0;
+        bool Excluded(EffectAssertion effect, HashSet<LetCallStmt> unmatched)
+        {
+            if (effect.Predicate is not BinaryExpr { Op: "implies" } implication) return false;
+            var reason = "";
+            guardSolver ??= SmtSolverLocator.Locate(out reason);
+            if (guardSolver is null)
+            {
+                notes.Add($"{effect.Name}: cannot rule out the approval guard without SMT. {reason}");
+                return false;
+            }
+            var check = InductiveInvariantProver.ExcludesGuard(spec, guardSolver, effect, implication.Left, unmatched);
+            guardQueries += check.Queries;
+            return check.Excluded;
+        }
+        var gaps = EffectGaps(spec, Excluded).ToList();
         if (selected.Count == 0)
-            return new(spec.Name, "not run", 0, scenarios, findings, gaps, notes);
+            return new(spec.Name, guardSolver?.Description ?? "not run", guardQueries, scenarios, findings, gaps, notes);
 
         var block = "Discovery";
         while (spec.Verifications.Any(v => v.Name == block)) block += "_";
         var synthetic = new VerifyDecl(block, new Dictionary<string, IReadOnlyList<object>>(), [],
             selected.Select(c => c.Assertion).ToList(), []);
         var proof = InductiveInvariantProver.Prove(spec with { Verifications = [.. spec.Verifications, synthetic] },
-            new InductionOptions { Strengthen = false });
+            new InductionOptions { Strengthen = false, Solver = guardSolver });
         notes.AddRange(proof.Notes);
         if (proof.OutsideFragmentReasons.Count > 0)
             notes.Add($"Outside the fuzz-validated induction fragment: {string.Join("; ", proof.OutsideFragmentReasons)}.");
@@ -97,7 +113,7 @@ public static class InvariantDiscovery
         }
         if (selected.Count > findings.Count)
             notes.Add($"Discarded {selected.Count - findings.Count} candidate(s) refuted by symbolic checking.");
-        return new(spec.Name, proof.Solver, proof.SolverQueries, scenarios, findings, gaps, notes);
+        return new(spec.Name, proof.Solver, proof.SolverQueries + guardQueries, scenarios, findings, gaps, notes);
     }
 
     private static List<Candidate> Candidates(OrgSpec spec, ActorDecl actor, HashSet<string> names, List<string> notes)
@@ -177,7 +193,7 @@ public static class InvariantDiscovery
         }
     }
 
-    private static IEnumerable<EffectGap> EffectGaps(OrgSpec spec)
+    private static IEnumerable<EffectGap> EffectGaps(OrgSpec spec, Func<EffectAssertion, HashSet<LetCallStmt>, bool> excluded)
     {
         var statements = spec.Actors.ToDictionary(a => a, a => a.Handlers.SelectMany(h => StaticAnalyzer.FlattenStmts(h.Body)).ToList());
         foreach (var tool in spec.Tools.Where(t => t.Effect == EffectKind.ExternalIrreversible))
@@ -198,20 +214,27 @@ public static class InvariantDiscovery
             foreach (var (actor, body) in writers)
             {
                 var requests = body.OfType<RequestApprovalStmt>().ToList();
-                var roles = contracts.Where(e => e.ActorName == actor.Name).SelectMany(e => RequiredRoles(e.Predicate))
-                    .Distinct(StringComparer.Ordinal).ToList();
-                if (requests.Count == 0 && roles.Count == 0) continue;
+                var approvals = contracts.Where(e => e.ActorName == actor.Name)
+                    .Select(e => (Effect: e, Roles: RequiredRoles(e.Predicate).Distinct().ToList()))
+                    .Where(a => a.Roles.Count > 0).ToList();
+                if (requests.Count == 0 && approvals.Count == 0) continue;
                 var calls = body.OfType<LetCallStmt>().Where(c => c.ToolName == tool.Name && c.OpName == op.Name);
-                bool Matches(RequestApprovalStmt request, string role) =>
+                bool Matches(RequestApprovalStmt request, string role, LetCallStmt call) =>
                     request.RolesExpr is SetLiteralExpr set && set.Elements.Any(e => e is IdentExpr id && id.Name == role ||
                         e is LiteralExpr { Value: string text } && text == role) &&
                     request.PayloadHashExpr is CallExpr { FuncName: "effect_hash" } hash &&
                     hash.Args.Count == op.Params.Count + 1 && hash.Args[0] is LiteralExpr { Value: string name } && name == operation &&
-                    calls.Any(c => c.Args.Select(AorgExprPrinter.Print).SequenceEqual(hash.Args.Skip(1).Select(AorgExprPrinter.Print)));
-                if (roles.Count > 0 && roles.All(role => requests.Any(r => Matches(r, role)))) continue;
+                    call.Args.Select(AorgExprPrinter.Print).SequenceEqual(hash.Args.Skip(1).Select(AorgExprPrinter.Print));
+                bool Covered(EffectAssertion effect, List<string> roles)
+                {
+                    var unmatched = calls.Where(c => !roles.All(role => requests.Any(r => Matches(r, role, c))))
+                        .ToHashSet<LetCallStmt>(ReferenceEqualityComparer.Instance);
+                    return unmatched.Count == 0 || excluded(effect, unmatched);
+                }
+                if (approvals.Count > 0 && approvals.All(a => Covered(a.Effect, a.Roles))) continue;
                 var suffix = args.Length > 0 ? $", {args}" : "";
-                var missing = roles.Count == 0 ? "No approved_by requirement found." :
-                    "Could not match the requested role and hashed arguments to the contract and call.";
+                var missing = approvals.Count == 0 ? "No approved_by requirement found." :
+                    "Could not match every call site's arguments and required roles or exclude its approval guard.";
                 yield return new(operation, actor.Name, "ApprovalBinding",
                     $"If approval gates this operation, bind the request to effect_hash(\"{operation}\"{suffix}) " +
                     $"and require approved_by(role{suffix}) on the committed arguments. {missing}");
