@@ -436,6 +436,8 @@ public static class RuntimeCertificationHarness
                 suites.Add(await RunSuite11ActorFeaturesAsync(adapter, tmpDir, ct).ConfigureAwait(false));
             if (ShouldRun(12, "ingress-inbox"))
                 suites.Add(await RunSuite12IngressInboxAsync(adapter, capabilities, tmpDir, ct).ConfigureAwait(false));
+            if (ShouldRun(13, "internal-delivery"))
+                suites.Add(await RunSuite13InternalDeliveryAsync(adapter, capabilities, tmpDir, ct).ConfigureAwait(false));
 
             sw.Stop();
             int total = suites.Sum(s => s.Checks.Count);
@@ -1539,6 +1541,160 @@ public static class RuntimeCertificationHarness
             && S(unknown, "found") == "false";
         checks.Add(new("12.7", "Receipts report terminal status and outputs; replays after completion stay deduplicated", statusOk,
             $"status={s1.ToJsonString()} replay={replay.ToJsonString()} unknown={unknown.ToJsonString()}"));
+
+        return new(number, id, title, checks.All(c => c.Passed), checks);
+    }
+
+    private const string TckInternalDeliverySpec = """
+        org TckInternalDelivery version "1.0.0" {
+          memory AuditLog : log { classification: Internal }
+          memory_group Ops { AuditLog: read | append }
+          msg Start(id: Id, n: Int)
+          msg Hop(id: Id, n: Int)
+          msg Done(id: Id, count: Int)
+          actor Sender keyed_by(id: Id) {
+            memory_groups: [Ops]
+            state { sent: Int = 0 }
+            on s: Start from Client {
+              sent = sent + 1
+              append AuditLog("sent")
+              emit Hop(s.id, s.n) -> Receiver
+            }
+          }
+          actor Receiver keyed_by(id: Id) {
+            state { hits: Int = 0 }
+            on h: Hop from Sender {
+              hits = hits + 1
+              emit Done(h.id, hits) -> External
+            }
+          }
+          actor Ping keyed_by(id: Id) {
+            state { hits: Int = 0 }
+            on s: Start from Client {
+              hits = hits + 1
+              emit Hop(s.id, hits) -> Pong
+            }
+            on h: Hop from Pong {
+              hits = hits + 1
+              emit Hop(h.id, hits) -> Pong
+            }
+          }
+          actor Pong keyed_by(id: Id) {
+            state { hits: Int = 0 }
+            on h: Hop from Ping {
+              hits = hits + 1
+              emit Hop(h.id, hits) -> Ping
+            }
+          }
+          verify V {
+            bounds { Id: {"A"} MaxMailboxes: {4} MaxAgentSteps: {0} }
+            world_emit Client : Start -> Sender
+            invariant NonNeg: always forall r in Receiver: r.hits >= 0
+          }
+        }
+        """;
+
+    private static async Task<CertificationSuiteResult> RunSuite13InternalDeliveryAsync(
+        IRuntimeTckAdapter adapter, IReadOnlySet<string> capabilities, string tmpDir, CancellationToken ct)
+    {
+        const int number = 13;
+        const string id = "internal-delivery", title = "Internal Delivery Flow Control";
+        var checks = new List<CertificationCheckResult>();
+        if (!capabilities.Contains("internal_delivery"))
+        {
+            checks.Add(new("13.0", "Runtime advertises the internal_delivery capability", false, "hello.capabilities lacks 'internal_delivery'"));
+            return new(number, id, title, false, checks);
+        }
+
+        var spec = AorgParser.Parse(TckInternalDeliverySpec);
+        var bundleObj = ParseBundleObj(OrgBundle.Build(spec, TckInternalDeliverySpec, new ProofAttestation("dev_bfs", true, 1, 1, [], "TCK")));
+
+        // 13.1 [delivery] bindings validation (valid + invalid).
+        var validToml = Path.Combine(tmpDir, "delivery-valid.toml");
+        File.WriteAllText(validToml, """
+            [delivery]
+            receiver_wait_ms = 25
+            max_waiters_per_key = 4
+            max_hops = 5
+            internal_concurrency = 16
+            retry_concurrency = 8
+            retry_backoff_ms = [10, 200]
+
+            [delivery.targets.Receiver]
+            max_concurrency = 2
+            """);
+        var badToml = Path.Combine(tmpDir, "delivery-invalid.toml");
+        File.WriteAllText(badToml, """
+            [delivery]
+            receiver_wait_ms = -5
+            """);
+        var unknownKeyToml = Path.Combine(tmpDir, "delivery-unknown.toml");
+        File.WriteAllText(unknownKeyToml, """
+            [delivery]
+            bogus_option = 1
+            """);
+        var rValid = await adapter.InvokeAsync("validate_bindings", new JsonObject { ["bundle"] = bundleObj.DeepClone(), ["bindingsPath"] = validToml }, ct).ConfigureAwait(false);
+        var rBad = await adapter.InvokeAsync("validate_bindings", new JsonObject { ["bundle"] = bundleObj.DeepClone(), ["bindingsPath"] = badToml }, ct).ConfigureAwait(false);
+        var rUnk = await adapter.InvokeAsync("validate_bindings", new JsonObject { ["bundle"] = bundleObj.DeepClone(), ["bindingsPath"] = unknownKeyToml }, ct).ConfigureAwait(false);
+        var bindingsOk = rValid.Ok && rValid.Result?["valid"]?.GetValue<bool>() == true
+            && (!rBad.Ok || rBad.Result?["valid"]?.GetValue<bool>() == false)
+            && (!rUnk.Ok || rUnk.Result?["valid"]?.GetValue<bool>() == false);
+        checks.Add(new("13.1", "[delivery] and [delivery.targets.<Target>] bindings parse and reject invalid values", bindingsOk,
+            $"valid={rValid.Ok}/{rValid.Result?["valid"]} negRejected={!rBad.Ok || rBad.Result?["valid"]?.GetValue<bool>() == false} unkRejected={!rUnk.Ok || rUnk.Result?["valid"]?.GetValue<bool>() == false}"));
+
+        // 13.2 Lease-fenced delivered_through cursor persistence.
+        var rCursor = await adapter.InvokeAsync("internal_delivery_test", new JsonObject
+        {
+            ["scenario"] = "fenced_cursor",
+            ["bundle"] = bundleObj.DeepClone(),
+        }, ct).ConfigureAwait(false);
+        var cursorOk = rCursor.Ok
+            && rCursor.Result?["omittedWhenZero"]?.GetValue<bool>() == true
+            && rCursor.Result?["fencedWriteAccepted"]?.GetValue<bool>() == true
+            && rCursor.Result?["staleWriteRejected"]?.GetValue<bool>() == true
+            && rCursor.Result?["persistedCursor"]?.GetValue<int>() == 1;
+        checks.Add(new("13.2", "actor-v1 delivered_through is omitted when 0 and requires a live lease fence to advance", cursorOk,
+            rCursor.Ok ? rCursor.Result?.ToJsonString() ?? "" : rCursor.ErrorMessage ?? "error"));
+
+        // 13.3 Checkpoint-then-defer resumes at delivered_through without re-appending Memory.AppendDirect.
+        var rDefer = await adapter.InvokeAsync("internal_delivery_test", new JsonObject
+        {
+            ["scenario"] = "checkpoint_defer_memory_once",
+            ["bundle"] = bundleObj.DeepClone(),
+        }, ct).ConfigureAwait(false);
+        var deferOk = rDefer.Ok
+            && rDefer.Result?["deferredCount"]?.GetValue<long>() >= 1
+            && rDefer.Result?["memoryAppends"]?.GetValue<int>() == 1
+            && rDefer.Result?["receiverHits"]?.GetValue<int>() == 1
+            && rDefer.Result?["remainingPendingBatches"]?.GetValue<int>() == 0;
+        checks.Add(new("13.3", "Checkpointed deferral resumes at delivered_through without re-appending Memory.AppendDirect", deferOk,
+            rDefer.Ok ? rDefer.Result?.ToJsonString() ?? "" : rDefer.ErrorMessage ?? "error"));
+
+        // 13.4 max_hops cycle breaker stops Ping <-> Pong cleanly.
+        var rHops = await adapter.InvokeAsync("internal_delivery_test", new JsonObject
+        {
+            ["scenario"] = "max_hops_cycle",
+            ["bundle"] = bundleObj.DeepClone(),
+        }, ct).ConfigureAwait(false);
+        var hopsOk = rHops.Ok
+            && rHops.Result?["maxHopsExceeded"]?.GetValue<long>() >= 1
+            && rHops.Result?["pingHits"]?.GetValue<int>() <= 4
+            && rHops.Result?["pongHits"]?.GetValue<int>() <= 4
+            && rHops.Result?["remainingPendingBatches"]?.GetValue<int>() == 0;
+        checks.Add(new("13.4", "[delivery].max_hops breaks cyclic emit graphs cleanly and acknowledges all batches", hopsOk,
+            rHops.Ok ? rHops.Result?.ToJsonString() ?? "" : rHops.ErrorMessage ?? "error"));
+
+        // 13.5 Contended 2-cycle under bounded per-target max_concurrency=1 and receiver_wait_ms=20 completes without deadlock.
+        var rCycle = await adapter.InvokeAsync("internal_delivery_test", new JsonObject
+        {
+            ["scenario"] = "contended_cycle_no_deadlock",
+            ["bundle"] = bundleObj.DeepClone(),
+        }, ct).ConfigureAwait(false);
+        var cycleOk = rCycle.Ok
+            && rCycle.Result?["completed"]?.GetValue<bool>() == true
+            && rCycle.Result?["remainingPendingBatches"]?.GetValue<int>() == 0;
+        checks.Add(new("13.5", "Bounded per-target max_concurrency + receiver_wait_ms drains contended 2-cycle without deadlock", cycleOk,
+            rCycle.Ok ? rCycle.Result?.ToJsonString() ?? "" : rCycle.ErrorMessage ?? "error"));
 
         return new(number, id, title, checks.All(c => c.Passed), checks);
     }

@@ -32,6 +32,7 @@ from autoorg_core.bindings import load_bindings, validate_bindings_config, valid
 from autoorg_core.budget import BudgetSnapshot, CorrelationBudgetTracker
 from autoorg_core.bundle import OrgBundleIntegrityError, ProofPolicy, can_hot_swap, verify_bundle_integrity
 from autoorg_core.ingress_admission import IngressAdmissionController
+from autoorg_core.internal_delivery import DeliveryDeferredError, InternalDeliveryController
 from autoorg_core.ingress_inbox import IngressHandoff, InboxOutcome
 from autoorg_core.kernel import (
     ActorInstanceState, OrgContractViolationError, OrgEnvelope, PythonOrgStepKernel, actor_instance_key,
@@ -320,6 +321,7 @@ class AutoOrgLangGraphEngine:
         self._upgrade_lock = threading.RLock()
         self.cluster_actor_forwarder: Callable[[str, str, dict[str, Any]], bool] | None = None
         self.ingress_admission = IngressAdmissionController.from_bindings(str(self.ir.get("name") or ""), self.bindings)
+        self.internal_delivery = InternalDeliveryController.from_bindings(str(self.ir.get("name") or ""), self.bindings)
         self.on_actor_turn_executed: Callable[[str, str, str, str, str], None] | None = None
         self.actor_store: ActorStateStore = actor_store if actor_store is not None else create_actor_state_store(
             self.bindings.get("actors"), base_dir
@@ -328,8 +330,6 @@ class AutoOrgLangGraphEngine:
             if entry.actor_name in self.actor_states:
                 coerce_state_fields(self.kernel.actors[entry.actor_name], entry.state.fields)
                 self.actor_states[entry.actor_name][entry.key] = entry.state
-        self._actor_locks: dict[tuple[str, str], threading.Lock] = {}
-        self._actor_locks_guard = threading.Lock()
         # Outer-graph threads that parked on an approval gate, per correlation (also discoverable via checkpoint metadata).
         self._gate_threads: dict[str, list[str]] = {}
         self._gate_threads_guard = threading.Lock()
@@ -406,6 +406,7 @@ class AutoOrgLangGraphEngine:
                 )
 
     def close(self) -> None:
+        self.internal_delivery.close()
         self._lease_stop.set()
         if self._lease_renewer is not None:
             self._lease_renewer.join(timeout=2.0)
@@ -517,7 +518,7 @@ class AutoOrgLangGraphEngine:
                             else prev_version
                         )
                         mig = find_migration(next_bundle, src_version)
-                        with self._lock_for_actor(aname, akey), self.actor_store.acquire_distributed_lock(aname, akey):
+                        with self._lock_for_actor(aname, akey).acquire_unbounded(is_retry=True), self.actor_store.acquire_distributed_lock(aname, akey):
                             fresh = self.actor_store.load_one(aname, akey)
                             if fresh is not None and aname in self.kernel.actors:
                                 coerce_state_fields(self.kernel.actors[aname], fresh.state.fields)
@@ -612,13 +613,27 @@ class AutoOrgLangGraphEngine:
         batch: dict[str, Any],
         queue: list[dict[str, Any]],
         pending_approvals: list[dict[str, Any]],
+        start_index: int | None = None,
+        is_retry: bool = False,
     ) -> None:
         corr_id = batch["correlation_id"]
         actor = self.kernel.actors[target]
         key_field = actor["keyBy"]["name"] if actor.get("keyBy") else None
-        source = None if actor.get("isStateless") else {"actor": target, "key": ekey, "batch_id": batch["batch_id"]}
-        first_queued = len(queue)
-        for ob in batch["effects"]:
+        is_stateless = bool(actor.get("isStateless"))
+        initial_cursor = int(batch.get("delivered_through", 0) or 0)
+        cursor = initial_cursor if start_index is None else max(start_index, initial_cursor)
+        source = None if is_stateless else {
+            "actor": target, "key": ekey, "batch_id": batch["batch_id"],
+            "correlation_id": corr_id, "delivered_through": initial_cursor,
+        }
+        effects = batch["effects"]
+        replays = batch["replay_envelopes"]
+        hop_count = int(batch.get("hop_count", 0) or 0)
+        emitted_items: list[dict[str, Any]] = []
+        insert_at = 0 if start_index is not None else len(queue)
+
+        for idx in range(cursor, len(effects)):
+            ob = effects[idx]
             if ob["kind"] == "invoke_tool":
                 allowed, bsnap = self.budgets.try_authorize_step(corr_id)
                 if not allowed:
@@ -645,9 +660,38 @@ class AutoOrgLangGraphEngine:
                 promoted = self.memory.curate_direct(target, batch["memory_groups"], ob["memory_name"], ob["entry"])
                 self._record_flight(corr_id, f"Memory:{ob['memory_name']}", "MEMORY_CURATED", f"promoted={promoted} entry={ob['entry']}")
             elif ob["kind"] == "emit":
+                next_hop = hop_count + 1
+                if self.internal_delivery.is_hop_limit_exceeded(next_hop):
+                    self._record_flight(
+                        corr_id, f"{target}[{ekey}]", "DELIVERY_MAX_HOPS_EXCEEDED",
+                        f"dropped emit {ob['envelope']['msg_type']} -> {ob['envelope']['target']} at hop {next_hop} "
+                        f"(max_hops={self.internal_delivery.binding.max_hops})",
+                    )
+                    continue
                 emitted = deepcopy(ob["envelope"])
                 emitted["receiver_commit_only"] = True
-                queue.append(emitted)
+                emitted["__effect_index"] = idx
+                emitted["__hop_count"] = next_hop
+                if is_retry:
+                    emitted["__is_retry"] = True
+                if source is not None:
+                    emitted["__batch"] = dict(source)
+                emitted_items.append(emitted)
+                # Preserve strict effect order within the batch: pause before later effects until this emit commits.
+                if idx + 1 < len(effects) or replays:
+                    cont: dict[str, Any] = {
+                        "__continue_batch": True, "actor": target, "key": ekey,
+                        "batch": batch, "start_index": idx + 1, "__is_retry": is_retry,
+                    }
+                    if source is not None:
+                        cont["__batch"] = dict(source)
+                    emitted_items.append(cont)
+                elif source is not None and start_index is None:
+                    emitted_items.append({"__ack_batch": True, **source})
+                queue[insert_at:insert_at] = emitted_items
+                if source is not None and start_index is None and not any(it.get("__ack_batch") for it in emitted_items):
+                    queue.insert(insert_at + len(emitted_items), {"__ack_batch": True, **source})
+                return
             elif ob["kind"] == "escalate":
                 self.escalations.append(f"{ob['role_name']}:{ekey}:{ob['reason']}")
                 self._record_flight(corr_id, f"Escalate:{ob['role_name']}", "ESCALATED", ob["reason"])
@@ -680,12 +724,24 @@ class AutoOrgLangGraphEngine:
                 })
             else:
                 raise ValueError(f"Unknown actor effect {ob['kind']!r}")
-        queue.extend({**deepcopy(envelope), "receiver_commit_only": True} for envelope in batch["replay_envelopes"])
-        if source is not None:
-            for item in queue[first_queued:]:
+
+        replay_start = max(0, cursor - len(effects))
+        for r_idx in range(replay_start, len(replays)):
+            item = {
+                **deepcopy(replays[r_idx]),
+                "receiver_commit_only": True,
+                "__effect_index": len(effects) + r_idx,
+                "__hop_count": hop_count,
+            }
+            if is_retry:
+                item["__is_retry"] = True
+            if source is not None:
                 item["__batch"] = dict(source)
+            emitted_items.append(item)
+        if source is not None and start_index is None:
             # This marker follows receiver commits, but precedes their descendant outboxes.
-            queue.append({"__ack_batch": True, **source})
+            emitted_items.append({"__ack_batch": True, **source})
+        queue[insert_at:insert_at] = emitted_items
 
     def _dispatch_timer_fire(self, fire: ScheduledTimerFire) -> None:
         from autoorg_core.kernel import TIMER_SENDER, timer_msg_type
@@ -761,7 +817,12 @@ class AutoOrgLangGraphEngine:
             claimed = self.actor_store.try_claim_batch(actor_name, key, batch_id, self.outbox_lease_owner, self.outbox_lease_sec)
             if claimed:
                 current = self.actor_store.load_one(actor_name, key)
-                if current is not None and any(b["batch_id"] == batch_id for b in current.pending_batches):
+                fresh = next((b for b in current.pending_batches if b["batch_id"] == batch_id), None) if current is not None else None
+                if fresh is not None:
+                    if "delivered_through" in fresh:
+                        batch["delivered_through"] = fresh["delivered_through"]
+                    if "hop_count" in fresh:
+                        batch["hop_count"] = fresh["hop_count"]
                     self._ensure_lease_renewer()
                     return True
                 self.actor_store.release_batch_claim(actor_name, key, batch_id, self.outbox_lease_owner)
@@ -793,6 +854,37 @@ class AutoOrgLangGraphEngine:
         self.actor_store.acknowledge(actor_name, key, batch_id, owner=self.outbox_lease_owner)
         with self._held_leases_guard:
             self._held_batch_leases.pop(self._batch_local_id(actor_name, key, batch_id), None)
+        self.internal_delivery.mark_acknowledged(self._batch_local_id(actor_name, key, batch_id))
+
+    def _release_batch_lease(self, actor_name: str, key: str, batch_id: str) -> None:
+        with self._held_leases_guard:
+            lease = self._held_batch_leases.pop(self._batch_local_id(actor_name, key, batch_id), None)
+        if lease is not None:
+            self._release_lease(lease)
+
+    def _deliver_deferred_batch(self, actor_name: str, key: str, batch_id: str, corr_id: str) -> None:
+        entry = self.actor_store.load_one(actor_name, key)
+        if entry is None:
+            return
+        batch = next((b for b in entry.pending_batches if b["batch_id"] == batch_id), None)
+        if batch is None:
+            return
+        thread_id = self._select_thread(corr_id, f"retry:{batch_id}:{uuid.uuid4().hex[:8]}")
+        if not self._try_lease_batch(actor_name, key, batch, thread_id):
+            return
+        queue: list[dict[str, Any]] = []
+        approvals: list[dict[str, Any]] = []
+        try:
+            self._flush_batch(actor_name, key, batch, queue, approvals, is_retry=True)
+        except BaseException:
+            self._release_thread_leases(thread_id)
+            raise
+        self._invoke_outer(corr_id, thread_id, {
+            "correlation_id": corr_id,
+            "queue": queue,
+            "pending_approvals": approvals,
+            "receiver_commit_only": False,
+        })
 
     def _drop_lost_lease(self, lease: dict[str, Any]) -> None:
         with self._held_leases_guard:
@@ -951,10 +1043,8 @@ class AutoOrgLangGraphEngine:
         st = self.actor_states.get(actor_name, {}).get(key)
         return deepcopy(st.fields) if st is not None else None
 
-    def _lock_for_actor(self, actor_name: str, key: str) -> threading.Lock:
-        lk_key = (actor_name, key)
-        with self._actor_locks_guard:
-            return self._actor_locks.setdefault(lk_key, threading.Lock())
+    def _lock_for_actor(self, actor_name: str, key: str):
+        return self.internal_delivery.get_key_lock(f"{actor_name}:{key}")
 
     def _build_outer_langgraph(self):
         def dispatch_node(state: dict[str, Any], config: RunnableConfig) -> dict[str, Any]:
@@ -964,6 +1054,31 @@ class AutoOrgLangGraphEngine:
             pending_approvals = list(state.get("pending_approvals") or [])
             with self._handoffs_guard:
                 hctx = self._handoffs.get(thread_id)
+
+            def _defer_source_batch(src: dict[str, Any], effect_idx: int, reason: str) -> None:
+                a_name, a_key, b_id = src["actor"], src["key"], src["batch_id"]
+                b_corr = src.get("correlation_id", corr_id)
+                prev_cursor = int(src.get("delivered_through", 0) or 0)
+                # Drop remaining work items and ack for this batch from the local queue.
+                def _belongs(item: dict[str, Any]) -> bool:
+                    owner = item if item.get("__ack_batch") else item.get("__batch") or {}
+                    return (owner.get("actor"), owner.get("key"), owner.get("batch_id")) == (a_name, a_key, b_id)
+                queue[:] = [it for it in queue if not _belongs(it)]
+                fenced = True
+                if effect_idx > prev_cursor:
+                    fenced = self.actor_store.try_checkpoint_batch(a_name, a_key, b_id, self.outbox_lease_owner, effect_idx)
+                self._release_batch_lease(a_name, a_key, b_id)
+                if not fenced:
+                    if hctx is not None:
+                        hctx.skipped = True
+                    return
+                self.internal_delivery.record_deferred()
+                self._record_flight(b_corr, f"{a_name}[{a_key}]", "OUTBOX_DEFERRED",
+                                    f"batch={b_id} delivered_through={effect_idx} reason={reason}")
+                batch_key = self._batch_local_id(a_name, a_key, b_id)
+                self.internal_delivery.schedule_deferred_retry(
+                    batch_key, lambda: self._deliver_deferred_batch(a_name, a_key, b_id, b_corr)
+                )
 
             while queue:
                 if pending_approvals and queue[0].get("__ack_batch"):
@@ -984,12 +1099,20 @@ class AutoOrgLangGraphEngine:
                     if hctx is not None:
                         hctx.skipped = True
                     continue
+                if raw.get("__continue_batch"):
+                    self._flush_batch(
+                        raw["actor"], raw["key"], raw["batch"], queue, pending_approvals,
+                        start_index=int(raw["start_index"]), is_retry=bool(raw.get("__is_retry")),
+                    )
+                    if pending_approvals:
+                        break
+                    continue
                 if raw.get("__deliver_batch"):
                     if not self._try_lease_batch(raw["actor"], raw["key"], raw["batch"], thread_id):
                         if hctx is not None:
                             hctx.skipped = True
                         continue
-                    self._flush_batch(raw["actor"], raw["key"], raw["batch"], queue, pending_approvals)
+                    self._flush_batch(raw["actor"], raw["key"], raw["batch"], queue, pending_approvals, is_retry=bool(raw.get("__is_retry")))
                     if pending_approvals:
                         break
                     continue
@@ -1014,6 +1137,14 @@ class AutoOrgLangGraphEngine:
 
                 if target in self.kernel.agents:
                     ag = self.kernel.agents[target]
+                    is_internal_hop = source is not None and not raw.get("__ingress_root") and not raw.get("__from_agent")
+                    is_retry_hop = bool(raw.get("__is_retry"))
+                    try:
+                        agent_permit = self.internal_delivery.acquire_target_permit_or_defer(target, is_internal_hop, is_retry_hop)
+                    except DeliveryDeferredError as ex:
+                        assert source is not None
+                        _defer_source_batch(source, int(raw.get("__effect_index", 0)), ex.reason)
+                        continue
                     thread_waiter = (self.agent_runner.enter_ingress_thread_wait(self.ingress_admission, ag, raw, corr_id)
                                      if raw.get("__ingress_root") else None)
                     try:
@@ -1041,15 +1172,15 @@ class AutoOrgLangGraphEngine:
                     finally:
                         if thread_waiter is not None:
                             thread_waiter.release()
+                        if agent_permit is not None:
+                            agent_permit.release()
                     if escalated and not emitted:
                         self.escalations.append(f"{ag['escalatesToRole']}:{corr_id}:AgentEscalated")
                     if source is None:
                         queue.extend(emitted)
                     else:
-                        # These emits exist only in this in-memory queue, so they go ahead of the source batch's ack.
-                        at = next((i for i, item in enumerate(queue) if item.get("__ack_batch") and all(
-                            item.get(k) == source[k] for k in ("actor", "key", "batch_id"))), len(queue))
-                        queue[at:at] = [{**em, "receiver_commit_only": True, "__batch": dict(source)} for em in emitted]
+                        # These emits exist only in this in-memory queue, so they go immediately ahead of later batch effects.
+                        queue[0:0] = [{**em, "receiver_commit_only": True, "__batch": dict(source), "__from_agent": True} for em in emitted]
                     continue
 
                 if target in self.kernel.actors:
@@ -1093,26 +1224,36 @@ class AutoOrgLangGraphEngine:
                             continue
 
                     committed_batch = None
+                    is_internal_hop = source is not None and not raw.get("__ingress_root") and not raw.get("__from_agent")
+                    is_retry_hop = bool(raw.get("__is_retry"))
+                    target_permit = None
                     local_lock = None if is_stateless else self._lock_for_actor(target, ekey)
+                    local_permit = None
                     dist_lock_ctx = None
                     locks_held = False
 
-                    def _acquire_locks() -> None:
-                        nonlocal dist_lock_ctx, locks_held
+                    def _acquire_locks(initial: bool = False) -> None:
+                        nonlocal local_permit, dist_lock_ctx, locks_held
                         if is_stateless or locks_held:
                             return
                         assert local_lock is not None
-                        local_lock.acquire()
+                        if initial:
+                            local_permit = self.internal_delivery.acquire_key_lock(
+                                f"{target}:{ekey}", is_internal_hop, is_retry_hop
+                            )
+                        else:
+                            local_permit = local_lock.acquire_unbounded(is_retry=True)
                         try:
                             dist_lock_ctx = self.actor_store.acquire_distributed_lock(target, ekey)
                             dist_lock_ctx.__enter__()
                             locks_held = True
                         except BaseException:
-                            local_lock.release()
+                            local_permit.release()
+                            local_permit = None
                             raise
 
                     def _release_locks() -> None:
-                        nonlocal dist_lock_ctx, locks_held
+                        nonlocal local_permit, dist_lock_ctx, locks_held
                         if is_stateless or not locks_held:
                             return
                         locks_held = False
@@ -1121,13 +1262,29 @@ class AutoOrgLangGraphEngine:
                                 dist_lock_ctx.__exit__(None, None, None)
                                 dist_lock_ctx = None
                         finally:
-                            assert local_lock is not None
-                            local_lock.release()
+                            if local_permit is not None:
+                                local_permit.release()
+                                local_permit = None
 
-                    key_waiter = (self.ingress_admission.enter_key_wait(f"{target}:{ekey}", local_lock.locked())
+                    try:
+                        target_permit = self.internal_delivery.acquire_target_permit_or_defer(
+                            target, is_internal_hop, is_retry_hop
+                        )
+                    except DeliveryDeferredError as ex:
+                        assert source is not None
+                        _defer_source_batch(source, int(raw.get("__effect_index", 0)), ex.reason)
+                        continue
+
+                    key_waiter = (self.ingress_admission.enter_key_wait(f"{target}:{ekey}", local_lock.is_busy)
                                   if raw.get("__ingress_root") and local_lock is not None else None)
                     try:
-                        _acquire_locks()
+                        _acquire_locks(initial=True)
+                    except DeliveryDeferredError as ex:
+                        if target_permit is not None:
+                            target_permit.release()
+                        assert source is not None
+                        _defer_source_batch(source, int(raw.get("__effect_index", 0)), ex.reason)
+                        continue
                     finally:
                         if key_waiter is not None:
                             key_waiter.release()
@@ -1232,6 +1389,7 @@ class AutoOrgLangGraphEngine:
                                     active_bundle["orgName"], target, ekey, env, step["state"],
                                     list(step["outbox"]), list(step.get("unstashed", [])),
                                     active_bundle["lawSha256"], list(active_actor["memoryGroups"]), key_field,
+                                    hop_count=int(raw.get("__hop_count", 0) or 0),
                                 )
                                 if not is_stateless:
                                     self.actor_store.commit(target, ekey, step["state"], committed_batch)
@@ -1250,6 +1408,8 @@ class AutoOrgLangGraphEngine:
                                 raise OrgContractViolationError(f"Org contract violation on {target}[{ekey}]: {detail}")
                     finally:
                         _release_locks()
+                        if target_permit is not None:
+                            target_permit.release()
 
                     if is_root:
                         hctx.report(InboxOutcome.STATELESS_COMPLETED if is_stateless and step["outcome"] == "committed"

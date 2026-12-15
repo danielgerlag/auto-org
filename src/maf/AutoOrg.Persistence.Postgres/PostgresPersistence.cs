@@ -865,6 +865,45 @@ public sealed class PostgresActorStateStore : IActorStateStore
         cmd.Parameters.AddWithValue("o", owner);
         await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
     }
+
+    public async Task<bool> TryCheckpointBatchAsync(
+        string actorName,
+        string key,
+        string batchId,
+        string owner,
+        int deliveredThrough,
+        CancellationToken ct = default)
+    {
+        if (deliveredThrough < 0) throw new ArgumentOutOfRangeException(nameof(deliveredThrough));
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var cmd = new NpgsqlCommand("""
+            UPDATE autoorg_actors
+            SET payload_json = jsonb_set(payload_json, '{pending_batches}',
+                COALESCE((SELECT jsonb_agg(
+                    CASE WHEN b->>'batch_id' = @id
+                         THEN jsonb_set(b, '{delivered_through}', to_jsonb(GREATEST(COALESCE((b->>'delivered_through')::int, 0), @cur)))
+                         ELSE b END
+                ) FROM jsonb_array_elements(payload_json->'pending_batches') b), '[]'::jsonb))
+            WHERE actor_name = @a AND actor_key = @k
+              AND EXISTS (
+                  SELECT 1 FROM autoorg_outbox_claims c
+                  WHERE c.actor_name = @a AND c.actor_key = @k AND c.batch_id = @id
+                    AND c.claimed_by = @o AND c.claimed_until > NOW()
+              )
+              AND EXISTS (
+                  SELECT 1 FROM jsonb_array_elements(payload_json->'pending_batches') b
+                  WHERE b->>'batch_id' = @id
+              )
+            RETURNING 1
+            """, conn);
+        cmd.Parameters.AddWithValue("a", actorName);
+        cmd.Parameters.AddWithValue("k", key);
+        cmd.Parameters.AddWithValue("id", batchId);
+        cmd.Parameters.AddWithValue("o", owner);
+        cmd.Parameters.AddWithValue("cur", deliveredThrough);
+        return await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false) is not null;
+    }
 }
 
 public sealed class PostgresAgentThreadStore : IAgentThreadStore

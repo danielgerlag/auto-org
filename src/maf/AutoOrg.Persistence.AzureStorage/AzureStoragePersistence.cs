@@ -434,6 +434,23 @@ public sealed class AzureTableActorStateStore : IActorStateStore
 
     public Task ReleaseBatchClaimAsync(string actorName, string key, string batchId, string owner, CancellationToken ct = default)
         => _leases.ReleaseAsync(actorName, key, batchId, owner, ct);
+
+    public async Task<bool> TryCheckpointBatchAsync(string actorName, string key, string batchId, string owner, int deliveredThrough, CancellationToken ct = default)
+    {
+        if (deliveredThrough < 0) throw new ArgumentOutOfRangeException(nameof(deliveredThrough));
+        if (!await _leases.IsHeldByAsync(actorName, key, batchId, owner, ct).ConfigureAwait(false))
+            return false;
+        bool updated = false;
+        await MutateAsync(actorName, key, raw =>
+        {
+            if (raw is null) return null;
+            var next = ActorStateCodec.AdvanceBatchCursor(raw, batchId, deliveredThrough);
+            if (next is null) return raw;
+            updated = true;
+            return next;
+        }, ct).ConfigureAwait(false);
+        return updated;
+    }
 }
 
 /// <summary>

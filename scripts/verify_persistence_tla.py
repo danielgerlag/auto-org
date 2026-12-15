@@ -72,7 +72,16 @@ MODELS = {
         "stale_snapshot_purge": "NoAcceptedLost",
         "org_scope": "NoStaleIncarnationDispatch",
     },
+    "InternalDeliveryFlowControl": {
+        "defer_without_cursor": "MemoryAppendOnce",
+        "blocking_bounded_lane": "Deadlock",
+        "coupled_slots": "Deadlock",
+        "rejecting_internal_admit": "NoLostEmit",
+        "unfenced_cursor_write": "MemoryAppendOnce",
+        "index_emits_at_commit": "EffectOrderWithinBatch",
+    },
 }
+DEADLOCK_CHECKED_MODELS = {"InternalDeliveryFlowControl"}
 EXISTING = (
     "TwoPhaseOutbox", "StashAndApprovalGate", "ClusterOutboxProtocol",
     "LiveBundleUpgrade", "ApprovalSlaRace", "DistributedBudget",
@@ -106,10 +115,12 @@ def require_result(output: str, returncode: int, expected: str | None, temporal:
     else:
         # TLC releases after 2.19 name the violated temporal property instead of
         # printing the generic message; broken variants check a single property.
-        violations = (
-            ("Temporal properties were violated", f"Temporal property {expected} was violated")
-            if temporal else (f"Invariant {expected} is violated",)
-        )
+        if expected == "Deadlock":
+            violations = ("Error: Deadlock reached.",)
+        elif temporal:
+            violations = ("Temporal properties were violated", f"Temporal property {expected} was violated")
+        else:
+            violations = (f"Invariant {expected} is violated",)
         trace = "counter-example" in output.lower() or "behavior up to this point" in output.lower()
         if returncode == 0 or not any(v in output for v in violations) or not trace:
             raise RuntimeError(f"TLC did not produce the required counterexample for {expected}.")
@@ -128,7 +139,8 @@ def check(java: str, jar: Path, model: str, config: str, label: str, report_dir:
         command = [
             java, "-Xmx1g", "-XX:+UseParallelGC", "-cp", str(jar),
             "tlc2.TLC", "-workers", "2", "-seed", "1",
-            "-deadlock", "-cleanup", "-config", f"{model}.cfg", f"{model}.tla",
+            *([] if model in DEADLOCK_CHECKED_MODELS else ["-deadlock"]),
+            "-cleanup", "-config", f"{model}.cfg", f"{model}.tla",
         ]
         try:
             result = subprocess.run(command, cwd=work, text=True, capture_output=True,
@@ -176,8 +188,9 @@ def verify(java: str, jar: Path, models: list[str], include_existing: bool,
                     line for line in config.splitlines()
                     if not line.startswith(("INVARIANT ", "PROPERTY "))
                 ]
-                lines.extend(["INVARIANT TypeOK",
-                              f"{'PROPERTY' if temporal else 'INVARIANT'} {property_name}"])
+                lines.append("INVARIANT TypeOK")
+                if property_name != "Deadlock":
+                    lines.append(f"{'PROPERTY' if temporal else 'INVARIANT'} {property_name}")
                 broken = "\n".join(lines).replace('Fault = "none"', f'Fault = "{fault}"') + "\n"
                 results.append(check(java, jar, model, broken, f"{model}-{fault}",
                                      report_dir, timeout, property_name, temporal))

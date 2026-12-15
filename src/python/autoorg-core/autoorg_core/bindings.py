@@ -178,6 +178,7 @@ def validate_bindings_config(bindings: dict[str, Any], bundle: dict[str, Any] | 
         server_timeout_sec(bindings, key)
 
     validate_ingress_bindings(bindings)
+    validate_delivery_bindings(bindings)
 
     return validate_tunables(bindings, bundle) if bundle is not None else {}
 
@@ -256,6 +257,59 @@ def _validate_ingress_targets(targets: Any) -> None:
 
 def ingress_inbox_enabled(bindings: dict[str, Any] | None) -> bool:
     return str(((bindings or {}).get("ingress") or {}).get("inbox", "auto")).strip() in ("on", "auto")
+
+
+DELIVERY_KEYS = (
+    "receiver_wait_ms", "max_waiters_per_key", "max_hops",
+    "internal_concurrency", "retry_concurrency", "retry_backoff_ms",
+)
+_DELIVERY_INTS = {
+    "receiver_wait_ms": 0, "max_waiters_per_key": 0, "max_hops": 0,
+    "internal_concurrency": 1, "retry_concurrency": 1,
+}
+
+
+def validate_delivery_bindings(bindings: dict[str, Any]) -> None:
+    """`[delivery]` and `[delivery.targets.<Target>]`, matching .NET `DeliveryBindingEntry` parsing."""
+    if "delivery" not in bindings:
+        return
+    section = bindings["delivery"]
+    if not isinstance(section, dict):
+        raise OrgBindingsValidationError("[delivery] must be a table.")
+    for key, raw in section.items():
+        if key == "targets":
+            _validate_delivery_targets(raw)
+        elif key not in DELIVERY_KEYS:
+            raise OrgBindingsValidationError(
+                f"Unknown key '{key}' in [delivery]. Expected one of: {', '.join(DELIVERY_KEYS)}."
+            )
+        elif key in _DELIVERY_INTS:
+            low = _DELIVERY_INTS[key]
+            if isinstance(raw, bool) or not isinstance(raw, int) or raw < low:
+                raise OrgBindingsValidationError(f"[delivery].{key} must be an integer >= {low} (got '{raw}').")
+        elif key == "retry_backoff_ms":
+            if (not isinstance(raw, list) or len(raw) != 2 or not all(_is_number(v) for v in raw)
+                    or raw[0] < 0 or raw[1] < raw[0]):
+                raise OrgBindingsValidationError(
+                    f"[delivery].retry_backoff_ms must be [min, max] milliseconds with 0 <= min <= max (got '{raw}')."
+                )
+
+
+def _validate_delivery_targets(targets: Any) -> None:
+    if not isinstance(targets, dict):
+        raise OrgBindingsValidationError("[delivery.targets] must contain one table per target.")
+    for target, cfg in targets.items():
+        if not isinstance(cfg, dict):
+            raise OrgBindingsValidationError(f"[delivery.targets.{target}] must be a table.")
+        for key, raw in cfg.items():
+            if key != "max_concurrency":
+                raise OrgBindingsValidationError(
+                    f"Unknown key '{key}' in [delivery.targets.{target}]. Expected 'max_concurrency'."
+                )
+            if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+                raise OrgBindingsValidationError(
+                    f"[delivery.targets.{target}].max_concurrency must be an integer >= 0 (got '{raw}')."
+                )
 
 
 SERVER_TIMEOUT_KEYS = ("cluster_forward_timeout_sec", "orleans_response_timeout_sec")

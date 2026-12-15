@@ -46,10 +46,12 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
     private readonly object _activeTurnsLock = new();
     private int _activeTurnCount;
     private TaskCompletionSource<bool>? _turnsDrainedTcs;
-    private readonly ConcurrentDictionary<string, SemaphoreSlim> _actorLocks = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _threadLocks = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, byte> _deliveringBatches = new(StringComparer.Ordinal);
     private readonly AsyncLocal<Queue<Func<Task>>?> _activeLocalQueue = new();
+    private readonly AsyncLocal<int> _currentHopCount = new();
+    private readonly AsyncLocal<bool> _isInternalHop = new();
+    private readonly AsyncLocal<bool> _isRetryDelivery = new();
     // Agent emits made while a persisted batch flushes; drained before that batch is acknowledged.
     private readonly AsyncLocal<Queue<OrgEnvelope>?> _batchAgentEmits = new();
     private readonly AsyncLocal<bool> _forwardingIngressRoot = new();
@@ -137,6 +139,8 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
     }
     /// <summary>`[ingress]` admission control for this org scope in this process.</summary>
     public IngressAdmissionController IngressAdmission { get; }
+    /// <summary>`[delivery]` non-blocking, checkpointed flow control for internal outbox delivery.</summary>
+    public InternalDeliveryController InternalDelivery { get; }
     /// <summary>
     /// When true and <see cref="ClusterActorForwarder"/> is set, stateless actors are also forwarded
     /// instead of executing locally (used by Orleans to route stateless actors to <c>IOrgStatelessWorkerGrain</c>).
@@ -177,6 +181,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
         _config = config;
         TimeProvider = timeProvider ?? TimeProvider.System;
         IngressAdmission = new IngressAdmissionController(_spec.Name, config.IngressBinding);
+        InternalDelivery = new InternalDeliveryController(_spec.Name, config.DeliveryBinding, TimeProvider);
         _tools = toolAdapters.ToDictionary(t => t.ToolName, StringComparer.Ordinal);
         foreach (var declTool in DeclarativeToolFactory.CreateFromBindings(config))
             _tools.TryAdd(declTool.ToolName, declTool);
@@ -264,6 +269,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
+        await InternalDelivery.DisposeAsync().ConfigureAwait(false);
         await Timers.DisposeAsync().ConfigureAwait(false);
         ReminderScheduler? remDisp;
         lock (_reminderSchedulerLock)
@@ -408,21 +414,14 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
                             : prevVersion;
                         var mig = nextBundle.Spec.Migrations.FirstOrDefault(m => string.Equals(m.FromVersion, srcVersion, StringComparison.Ordinal));
 
-                        var lockObj = _actorLocks.GetOrAdd($"{actorName}:{key}", _ => new SemaphoreSlim(1, 1));
-                        await lockObj.WaitAsync(ct).ConfigureAwait(false);
-                        try
+                        var keyGate = InternalDelivery.GetKeyLock($"{actorName}:{key}");
+                        using var keyLock = await keyGate.AcquireUnboundedAsync(isRetry: true, ct).ConfigureAwait(false);
+                        if (byKey.TryGetValue(key, out var oldState))
                         {
-                            if (byKey.TryGetValue(key, out var oldState))
-                            {
-                                var migrated = StateMigrator.MigrateActorState(nextDecl, oldState, mig);
-                                await ActorStore.CommitAsync(actorName, key, migrated, ct: ct).ConfigureAwait(false);
-                                byKey[key] = migrated;
-                                affected++;
-                            }
-                        }
-                        finally
-                        {
-                            lockObj.Release();
+                            var migrated = StateMigrator.MigrateActorState(nextDecl, oldState, mig);
+                            await ActorStore.CommitAsync(actorName, key, migrated, ct: ct).ConfigureAwait(false);
+                            byKey[key] = migrated;
+                            affected++;
                         }
                     }
                 }
@@ -663,13 +662,18 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
         List<(ActorDecl Actor, string Key, ActorDeliveryBatch Batch)>? descendants = null, bool ingressRoot = false)
     {
         ct.ThrowIfCancellationRequested();
+        bool isInternal = _isInternalHop.Value && !ingressRoot;
         if (_actors.TryGetValue(env.Target, out var actor))
         {
+            using var targetPermit = await InternalDelivery.AcquireTargetPermitOrDeferAsync(
+                env.Target, isInternal, _isRetryDelivery.Value, ct).ConfigureAwait(false);
             // Payloads arrive from JSON (ingress, persisted batches, cluster forwarding); restore declared field types.
             await DispatchToActorViaKernelAsync(actor, OrgValueTypes.CoerceEnvelope(env, _messages), ct, descendants, ingressRoot);
         }
         else if (_agents.TryGetValue(env.Target, out var agent))
         {
+            using var targetPermit = await InternalDelivery.AcquireTargetPermitOrDeferAsync(
+                env.Target, isInternal, _isRetryDelivery.Value, ct).ConfigureAwait(false);
             using var threadWaiter = ingressRoot ? EnterAgentThreadWait(agent, env) : null;
             await DispatchToAgentAsync(env.CorrelationId, env.EnvelopeId, env.Sender, agent, env.MsgType, env.Payload, ct, threadWaiter);
             ReportOutcome(env.EnvelopeId, InboxOutcome.AgentCompleted);
@@ -734,14 +738,16 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
         ActorDecl? deferredOutboxActor = null;
         try
         {
-            var lockObj = _actorLocks.GetOrAdd($"{actor.Name}:{key}", _ => new SemaphoreSlim(1, 1));
+            var lockKey = $"{actor.Name}:{key}";
+            var keyGate = InternalDelivery.GetKeyLock(lockKey);
             var candidateHandler = actor.Handlers.FirstOrDefault(h =>
                 h.MsgType == env.MsgType && (h.AllowedSources.Contains(env.Sender) || h.AllowedSources.Contains("*")));
             bool isReentrantTurn = actor.IsReentrant || (candidateHandler?.IsReentrant ?? false);
+            bool isInternal = _isInternalHop.Value && !ingressRoot;
 
-            using (ingressRoot ? IngressAdmission.EnterKeyWait($"{actor.Name}:{key}", lockObj.CurrentCount == 0) : null)
-                await lockObj.WaitAsync(ct);
-            bool lockHeld = true;
+            IDisposable? keyPermit;
+            using (ingressRoot ? IngressAdmission.EnterKeyWait(lockKey, keyGate.IsBusy) : null)
+                keyPermit = await InternalDelivery.AcquireKeyLockAsync(lockKey, isInternal, _isRetryDelivery.Value, ct).ConfigureAwait(false);
             IAsyncDisposable? distLock = null;
             try
             {
@@ -802,11 +808,11 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
                 while (step is NeedPreCommitEffect need)
                 {
                     // Reentrant turns release the actor lock across external pre-commit awaits so other messages can interleave!
-                    if (isReentrantTurn && lockHeld)
+                    if (isReentrantTurn && keyPermit is not null)
                     {
                         if (distLock is not null) { await distLock.DisposeAsync().ConfigureAwait(false); distLock = null; }
-                        lockObj.Release();
-                        lockHeld = false;
+                        keyPermit.Dispose();
+                        keyPermit = null;
                     }
 
                     object? effectResult = need.Effect switch
@@ -818,10 +824,9 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
                     };
                     effectResults.Add(effectResult);
 
-                    if (isReentrantTurn && !lockHeld)
+                    if (isReentrantTurn && keyPermit is null)
                     {
-                        await lockObj.WaitAsync(ct);
-                        lockHeld = true;
+                        keyPermit = await keyGate.AcquireUnboundedAsync(isRetry: true, ct).ConfigureAwait(false);
                         distLock = await ActorStore.AcquireDistributedLockAsync(actor.Name, key, ct).ConfigureAwait(false);
                         // Rebase onto latest committed state so interleaved turns' field writes, ProcessedEnvelopeIds, and StashedEnvelopes are never lost!
                         ActorInstanceState rebasedState;
@@ -890,7 +895,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
                         deliveryBatch = committed.Outbox.Count > 0 || committed.UnstashedToReplay.Count > 0
                             ? ActorStateCodec.Materialize(activeBundle.Spec.Name, activeActor, key, env,
                                 activeBundle.LawSha256, activeActor.MemoryGroups, committed.NewState,
-                                committed.Outbox, committed.UnstashedToReplay)
+                                committed.Outbox, committed.UnstashedToReplay, hopCount: _currentHopCount.Value)
                             : null;
                         await ActorStore.CommitAsync(activeActor.Name, key, committed.NewState, deliveryBatch, ct);
                         _actorStates[activeActor.Name][key] = committed.NewState;
@@ -909,7 +914,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
                 {
                     try { await distLock.DisposeAsync().ConfigureAwait(false); } catch { }
                 }
-                if (lockHeld) lockObj.Release();
+                keyPermit?.Dispose();
             }
 
         }
@@ -1125,68 +1130,132 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
         return res;
     }
 
-    private async Task DeliverBatchAsync(ActorDecl actor, string key, ActorDeliveryBatch batch, CancellationToken ct)
+    private async Task DeliverBatchAsync(ActorDecl actor, string key, ActorDeliveryBatch batch, CancellationToken ct, bool isRetry = false)
     {
         var previousQueue = _activeLocalQueue.Value;
         var queue = previousQueue ?? new Queue<Func<Task>>();
         _activeLocalQueue.Value = queue;
+        var prevInternal = _isInternalHop.Value;
+        var prevRetry = _isRetryDelivery.Value;
+        var prevHop = _currentHopCount.Value;
         try
         {
             List<(ActorDecl Actor, string Key, ActorDeliveryBatch Batch)> descendants = [];
             if (actor.IsStateless)
             {
-                await FlushOutboxAsync(batch.CorrelationId, actor, key, batch, ct, descendants).ConfigureAwait(false);
+                _isInternalHop.Value = true;
+                _isRetryDelivery.Value = isRetry;
+                await FlushOutboxAsync(batch.CorrelationId, actor, key, batch, ct, descendants, startIndex: 0, onEffectCompleted: null).ConfigureAwait(false);
+                _currentHopCount.Value = batch.HopCount;
                 foreach (var envelope in batch.ReplayEnvelopes)
                     await DispatchEnvelopeAsync(envelope, ct, descendants).ConfigureAwait(false);
             }
             else
             {
-                await using var lease = await TryLeaseBatchAsync(actor, key, batch, ct).ConfigureAwait(false);
-                if (lease is null)
+                bool deferred = false;
+                ActorDeliveryBatch? deferredBatch = null;
                 {
-                    if (_deliveryTally.Value is { } skipped) skipped.Skipped = true;
+                    var leased = await TryLeaseBatchAsync(actor, key, batch, ct).ConfigureAwait(false);
+                    if (leased is null)
+                    {
+                        if (_deliveryTally.Value is { } skipped) skipped.Skipped = true;
+                        return;
+                    }
+                    await using var lease = leased.Value.Lease;
+                    var freshBatch = leased.Value.Batch;
+                    int cursor = freshBatch.DeliveredThrough;
+                    var outerBatchEmits = _batchAgentEmits.Value;
+                    try
+                    {
+                        // Losing the lease cancels this token: the new holder owns the remaining effects and the ack.
+                        var leaseCt = lease.Token;
+                        var agentEmits = new Queue<OrgEnvelope>();
+                        _batchAgentEmits.Value = agentEmits;
+                        _isInternalHop.Value = true;
+                        _isRetryDelivery.Value = isRetry;
+                        await FlushOutboxAsync(
+                            freshBatch.CorrelationId, actor, key, freshBatch, leaseCt, descendants,
+                            startIndex: cursor,
+                            onEffectCompleted: nextIndex => cursor = nextIndex).ConfigureAwait(false);
+                        _currentHopCount.Value = freshBatch.HopCount;
+                        int replayStart = Math.Max(0, cursor - freshBatch.Effects.Count);
+                        for (int r = replayStart; r < freshBatch.ReplayEnvelopes.Count; r++)
+                        {
+                            await DispatchEnvelopeAsync(freshBatch.ReplayEnvelopes[r], leaseCt, descendants).ConfigureAwait(false);
+                            cursor = freshBatch.Effects.Count + r + 1;
+                        }
+                        // Agent emits live only in memory, so hand each to its receiver before the ack makes the batch unrecoverable.
+                        _isInternalHop.Value = false;
+                        while (agentEmits.TryDequeue(out var emitted))
+                            await DispatchEnvelopeAsync(emitted, leaseCt, descendants).ConfigureAwait(false);
+                        await ActorStore.AcknowledgeAsync(actor.Name, key, freshBatch.BatchId, leaseCt).ConfigureAwait(false);
+                        lease.MarkAcknowledged();
+                        InternalDelivery.MarkAcknowledged($"{actor.Name}\n{key}\n{freshBatch.BatchId}");
+                    }
+                    catch (DeliveryDeferredException ex) when (!ct.IsCancellationRequested)
+                    {
+                        bool fenced = true;
+                        if (cursor > freshBatch.DeliveredThrough)
+                        {
+                            fenced = await ActorStore.TryCheckpointBatchAsync(
+                                actor.Name, key, freshBatch.BatchId, OutboxLeaseOwner, cursor, lease.Token).ConfigureAwait(false);
+                        }
+                        if (!fenced)
+                        {
+                            if (_deliveryTally.Value is { } lost) lost.Skipped = true;
+                            return;
+                        }
+                        InternalDelivery.RecordDeferred(ex.Reason);
+                        RecordFlight(freshBatch.CorrelationId, $"{actor.Name}[{key}]", "OUTBOX_DEFERRED",
+                            $"batch={freshBatch.BatchId} delivered_through={cursor} reason={ex.Reason}");
+                        deferred = true;
+                        deferredBatch = freshBatch with { DeliveredThrough = cursor };
+                    }
+                    catch (OperationCanceledException) when (lease.Lost && !ct.IsCancellationRequested)
+                    {
+                        if (_deliveryTally.Value is { } lost) lost.Skipped = true;
+                        return;
+                    }
+                    finally
+                    {
+                        _batchAgentEmits.Value = outerBatchEmits;
+                    }
+                }
+                if (deferred && deferredBatch is not null)
+                {
+                    // Lease is now released; schedule deferred retry in the dedicated retry pool.
+                    var batchKey = $"{actor.Name}\n{key}\n{deferredBatch.BatchId}";
+                    var batchToRetry = deferredBatch;
+                    InternalDelivery.ScheduleDeferredRetry(batchKey, retryCt =>
+                        DeliverBatchAsync(actor, key, batchToRetry, retryCt, isRetry: true));
+                    // Still flush any descendant batches already committed by earlier effects in this batch.
+                    foreach (var child in descendants)
+                        queue.Enqueue(() => InternalDelivery.RunInInternalPoolAsync(() => DeliverBatchAsync(child.Actor, child.Key, child.Batch, ct), ct));
+                    if (previousQueue is null)
+                        while (queue.TryDequeue(out var next)) await next().ConfigureAwait(false);
                     return;
-                }
-                var outerBatchEmits = _batchAgentEmits.Value;
-                try
-                {
-                    // Losing the lease cancels this token: the new holder owns the remaining effects and the ack.
-                    var leaseCt = lease.Token;
-                    var agentEmits = new Queue<OrgEnvelope>();
-                    _batchAgentEmits.Value = agentEmits;
-                    await FlushOutboxAsync(batch.CorrelationId, actor, key, batch, leaseCt, descendants).ConfigureAwait(false);
-                    foreach (var envelope in batch.ReplayEnvelopes)
-                        await DispatchEnvelopeAsync(envelope, leaseCt, descendants).ConfigureAwait(false);
-                    // Agent emits live only in memory, so hand each to its receiver before the ack makes the batch unrecoverable.
-                    while (agentEmits.TryDequeue(out var emitted))
-                        await DispatchEnvelopeAsync(emitted, leaseCt, descendants).ConfigureAwait(false);
-                    await ActorStore.AcknowledgeAsync(actor.Name, key, batch.BatchId, leaseCt).ConfigureAwait(false);
-                    lease.MarkAcknowledged();
-                }
-                catch (OperationCanceledException) when (lease.Lost && !ct.IsCancellationRequested)
-                {
-                    if (_deliveryTally.Value is { } lost) lost.Skipped = true;
-                    return;
-                }
-                finally
-                {
-                    _batchAgentEmits.Value = outerBatchEmits;
                 }
             }
             foreach (var child in descendants)
-                queue.Enqueue(() => DeliverBatchAsync(child.Actor, child.Key, child.Batch, ct));
+                queue.Enqueue(() => InternalDelivery.RunInInternalPoolAsync(() => DeliverBatchAsync(child.Actor, child.Key, child.Batch, ct), ct));
             if (previousQueue is null)
                 while (queue.TryDequeue(out var next)) await next().ConfigureAwait(false);
         }
-        finally { _activeLocalQueue.Value = previousQueue; }
+        finally
+        {
+            _activeLocalQueue.Value = previousQueue;
+            _isInternalHop.Value = prevInternal;
+            _isRetryDelivery.Value = prevRetry;
+            _currentHopCount.Value = prevHop;
+        }
     }
 
     /// <summary>
     /// Takes exclusive delivery of a persisted batch: skips it when this engine is already flushing it or another
     /// deliverer holds a live lease, and re-reads the store after claiming so a batch acknowledged since it was
-    /// loaded is never flushed again.
+    /// loaded is never flushed again and any persisted <c>delivered_through</c> cursor is observed.
     /// </summary>
-    private async Task<BatchDeliveryLease?> TryLeaseBatchAsync(ActorDecl actor, string key, ActorDeliveryBatch batch, CancellationToken ct)
+    private async Task<(BatchDeliveryLease Lease, ActorDeliveryBatch Batch)?> TryLeaseBatchAsync(ActorDecl actor, string key, ActorDeliveryBatch batch, CancellationToken ct)
     {
         var localId = $"{actor.Name}\n{key}\n{batch.BatchId}";
         if (!_deliveringBatches.TryAdd(localId, 0)) return null;
@@ -1197,8 +1266,9 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
             if (claimed)
             {
                 var current = await ActorStore.LoadOneAsync(actor.Name, key, actor, ct).ConfigureAwait(false);
-                if (current is not null && current.PendingBatches.Any(b => b.BatchId == batch.BatchId))
-                    return new BatchDeliveryLease(this, actor.Name, key, batch.BatchId, batch.CorrelationId, localId, ct);
+                var fresh = current?.PendingBatches.FirstOrDefault(b => b.BatchId == batch.BatchId);
+                if (fresh is not null)
+                    return (new BatchDeliveryLease(this, actor.Name, key, fresh.BatchId, fresh.CorrelationId, localId, ct), fresh);
                 await ActorStore.ReleaseBatchClaimAsync(actor.Name, key, batch.BatchId, OutboxLeaseOwner, CancellationToken.None).ConfigureAwait(false);
             }
             _deliveringBatches.TryRemove(localId, out _);
@@ -1295,10 +1365,13 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
         string key,
         ActorDeliveryBatch batch,
         CancellationToken ct,
-        List<(ActorDecl Actor, string Key, ActorDeliveryBatch Batch)> descendants)
+        List<(ActorDecl Actor, string Key, ActorDeliveryBatch Batch)> descendants,
+        int startIndex = 0,
+        Action<int>? onEffectCompleted = null)
     {
-        foreach (var delivery in batch.Effects)
+        for (int effectIdx = Math.Max(0, startIndex); effectIdx < batch.Effects.Count; effectIdx++)
         {
+            var delivery = batch.Effects[effectIdx];
             switch (delivery.Effect)
             {
                 case InvokeIrreversibleToolOutbox irr:
@@ -1385,8 +1458,33 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
                     break;
 
                 case EmitMessageOutbox em:
+                    int nextHop = batch.HopCount + 1;
+                    if (InternalDelivery.IsHopLimitExceeded(nextHop))
+                    {
+                        RecordFlight(corrId, $"{actor.Name}[{key}]", "DELIVERY_MAX_HOPS_EXCEEDED",
+                            $"dropped emit {em.MsgType} -> {em.Target} at hop {nextHop} (max_hops={InternalDelivery.Binding.MaxHops})");
+                        break;
+                    }
                     EmitPacket(corrId, actor.Name, em.Target, em.MsgType, "message");
-                    await DispatchEnvelopeAsync(delivery.Envelope!, ct, descendants).ConfigureAwait(false);
+                    var prevHop = _currentHopCount.Value;
+                    _currentHopCount.Value = nextHop;
+                    try
+                    {
+                        await DispatchEnvelopeAsync(delivery.Envelope!, ct, descendants).ConfigureAwait(false);
+                        // If this emit ran an agent, drain its emits immediately (unbounded) so a later deferral never re-runs the agent.
+                        if (_agents.ContainsKey(em.Target) && _batchAgentEmits.Value is { Count: > 0 } agentQueue)
+                        {
+                            var savedInternal = _isInternalHop.Value;
+                            _isInternalHop.Value = false;
+                            try
+                            {
+                                while (agentQueue.TryDequeue(out var emitted))
+                                    await DispatchEnvelopeAsync(emitted, ct, descendants).ConfigureAwait(false);
+                            }
+                            finally { _isInternalHop.Value = savedInternal; }
+                        }
+                    }
+                    finally { _currentHopCount.Value = prevHop; }
                     break;
 
                 case RequestApprovalOutbox ra:
@@ -1439,6 +1537,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
                     RecordFlight(corrId, $"Escalate:{esc.RoleName}", "ESCALATED", esc.Reason);
                     break;
             }
+            onEffectCompleted?.Invoke(effectIdx + 1);
         }
     }
 

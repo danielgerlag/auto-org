@@ -36,6 +36,12 @@ public static class OrgTelemetry
         Meter.CreateCounter<long>("aorg.ingress.dead_lettered", description: "Inbox: entries dead-lettered after max_attempts.");
     internal static readonly Counter<long> IngressLeaseLost =
         Meter.CreateCounter<long>("aorg.ingress.lease_lost", description: "Inbox: lane leases lost to another dispatcher.");
+    internal static readonly Counter<long> DeliveryDeferred =
+        Meter.CreateCounter<long>("aorg.delivery.deferred", description: "Outbox: batches checkpointed and deferred on receiver contention.");
+    internal static readonly Counter<long> DeliveryRetries =
+        Meter.CreateCounter<long>("aorg.delivery.retries", description: "Outbox: deferred batch retry executions.");
+    internal static readonly Counter<long> DeliveryMaxHopsExceeded =
+        Meter.CreateCounter<long>("aorg.delivery.max_hops_exceeded", description: "Outbox: internal emits stopped by [delivery].max_hops.");
 
     static OrgTelemetry()
     {

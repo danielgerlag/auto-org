@@ -12,7 +12,8 @@ public sealed record ActorDeliveryEffect(string EffectId, OutboxEffect Effect, O
 public sealed record ActorDeliveryBatch(
     string BatchId, string InputEnvelopeId, string CorrelationId, DateTimeOffset CreatedAtUtc,
     string LawSha256, IReadOnlyList<string> MemoryGroups, IReadOnlyDictionary<string, object?> ApprovalFields,
-    IReadOnlyList<ActorDeliveryEffect> Effects, IReadOnlyList<OrgEnvelope> ReplayEnvelopes);
+    IReadOnlyList<ActorDeliveryEffect> Effects, IReadOnlyList<OrgEnvelope> ReplayEnvelopes,
+    int DeliveredThrough = 0, int HopCount = 0);
 public sealed record ActorPersistedEntry(
     string ActorName, string Key, ActorInstanceState State, IReadOnlyList<ActorDeliveryBatch> PendingBatches);
 
@@ -54,6 +55,13 @@ public interface IActorStateStore
     /// <summary>Drops <paramref name="owner"/>'s lease so another deliverer can retry the batch immediately.</summary>
     Task ReleaseBatchClaimAsync(string actorName, string key, string batchId, string owner, CancellationToken ct = default)
         => Task.CompletedTask;
+    /// <summary>
+    /// Lease-fenced conditional cursor write: advances <c>delivered_through</c> to at least
+    /// <paramref name="deliveredThrough"/> only while <paramref name="owner"/> holds a live lease on the batch.
+    /// Returns false without mutating when the lease expired or was claimed by another deliverer.
+    /// </summary>
+    Task<bool> TryCheckpointBatchAsync(string actorName, string key, string batchId, string owner, int deliveredThrough, CancellationToken ct = default)
+        => Task.FromResult(false);
 }
 
 /// <summary>
@@ -73,6 +81,13 @@ public sealed class BatchLeaseTable
             _leases[id] = (owner, now + lease);
             return true;
         }
+    }
+
+    public bool IsHeldBy(string actorName, string key, string batchId, string owner, DateTimeOffset now)
+    {
+        lock (_leases)
+            return _leases.TryGetValue((actorName, key, batchId), out var held)
+                   && held.Owner == owner && held.Until > now;
     }
 
     public void Release(string actorName, string key, string batchId, string? owner = null)
@@ -139,6 +154,10 @@ public sealed class ConditionalBatchLeases(IBatchLeaseRecords records, TimeProvi
     public async Task<bool> IsHeldAsync(string actorName, string key, string batchId, CancellationToken ct)
         => await records.ReadAsync(actorName, key, batchId, ct).ConfigureAwait(false) is { } current && current.Until > _time.GetUtcNow();
 
+    public async Task<bool> IsHeldByAsync(string actorName, string key, string batchId, string owner, CancellationToken ct)
+        => await records.ReadAsync(actorName, key, batchId, ct).ConfigureAwait(false) is { } current
+           && current.Owner == owner && current.Until > _time.GetUtcNow();
+
     /// <summary>
     /// Stale-outbox scan for a store with conditional leases: batches older than <paramref name="minAge"/> whose
     /// lease is absent or expired, so the reaper leaves batches a live deliverer is still renewing alone.
@@ -191,6 +210,19 @@ public sealed class InMemoryActorStateStore : IActorStateStore
     {
         _leases.Release(actorName, key, batchId, owner);
         return Task.CompletedTask;
+    }
+    public Task<bool> TryCheckpointBatchAsync(string actorName, string key, string batchId, string owner, int deliveredThrough, CancellationToken ct = default)
+    {
+        if (deliveredThrough < 0) throw new ArgumentOutOfRangeException(nameof(deliveredThrough));
+        while (_store.TryGetValue((actorName, key), out var raw))
+        {
+            if (!_leases.IsHeldBy(actorName, key, batchId, owner, DateTimeOffset.UtcNow))
+                return Task.FromResult(false);
+            var updated = ActorStateCodec.AdvanceBatchCursor(raw, batchId, deliveredThrough);
+            if (updated is null) return Task.FromResult(false);
+            if (_store.TryUpdate((actorName, key), updated, raw)) return Task.FromResult(true);
+        }
+        return Task.FromResult(false);
     }
 }
 
@@ -250,6 +282,20 @@ public sealed class JsonDirActorStateStore : IActorStateStore
         LeaseTable.Release(actorName, key, batchId, owner);
         return Task.CompletedTask;
     }
+    public Task<bool> TryCheckpointBatchAsync(string actorName, string key, string batchId, string owner, int deliveredThrough, CancellationToken ct = default)
+    {
+        if (deliveredThrough < 0) throw new ArgumentOutOfRangeException(nameof(deliveredThrough));
+        var path = FilePath(actorName, key);
+        lock (Gates.GetOrAdd(path, _ => new()))
+        {
+            if (!LeaseTable.IsHeldBy(actorName, key, batchId, owner, DateTimeOffset.UtcNow) || !File.Exists(path))
+                return Task.FromResult(false);
+            var updated = ActorStateCodec.AdvanceBatchCursor(File.ReadAllText(path), batchId, deliveredThrough);
+            if (updated is null) return Task.FromResult(false);
+            AtomicFileIO.WriteAllTextAtomic(path, updated);
+            return Task.FromResult(true);
+        }
+    }
     private string FilePath(string actor, string key)
         => Path.Combine(_rootDir, ActorStateCodec.Digest(actor), ActorStateCodec.Digest(actor, key) + ".actor.json");
 }
@@ -271,7 +317,7 @@ public static class ActorStateCodec
     }
     public static ActorDeliveryBatch Materialize(string orgName, ActorDecl actor, string key, OrgEnvelope input,
         string lawSha256, IReadOnlyList<string> memoryGroups, ActorInstanceState state,
-        IReadOnlyList<OutboxEffect> effects, IReadOnlyList<OrgEnvelope> replays)
+        IReadOnlyList<OutboxEffect> effects, IReadOnlyList<OrgEnvelope> replays, int hopCount = 0)
     {
         var id = "batch_" + Digest("autoorg.batch.v1", orgName, actor.Name, key, input.EnvelopeId);
         var materialized = effects.Select((effect, index) =>
@@ -290,7 +336,7 @@ public static class ActorStateCodec
             return new ActorDeliveryEffect("effect_" + digest, effect, envelope);
         }).ToArray();
         var batch = new ActorDeliveryBatch(id, input.EnvelopeId, input.CorrelationId, DateTimeOffset.UtcNow, lawSha256,
-            memoryGroups, state.SnapshotForSerialization(), materialized, replays);
+            memoryGroups, state.SnapshotForSerialization(), materialized, replays, DeliveredThrough: 0, HopCount: hopCount);
         return DeserializeEntry(SerializeEntry(new(actor.Name, key, state, [batch]))).PendingBatches[0];
     }
     public static string Merge(string? current, string actor, string key, ActorInstanceState state, ActorDeliveryBatch? batch)
@@ -304,6 +350,18 @@ public static class ActorStateCodec
         var entry = DeserializeEntry(current);
         return SerializeEntry(entry with { PendingBatches = entry.PendingBatches.Where(b => b.BatchId != batchId).ToArray() });
     }
+    public static string? AdvanceBatchCursor(string current, string batchId, int deliveredThrough)
+    {
+        var entry = DeserializeEntry(current);
+        bool found = false;
+        var updated = entry.PendingBatches.Select(b =>
+        {
+            if (b.BatchId != batchId) return b;
+            found = true;
+            return deliveredThrough > b.DeliveredThrough ? b with { DeliveredThrough = deliveredThrough } : b;
+        }).ToArray();
+        return found ? SerializeEntry(entry with { PendingBatches = updated }) : null;
+    }
     public static string SerializeEntry(ActorPersistedEntry entry)
         => JsonSerializer.Serialize(new
         {
@@ -315,14 +373,26 @@ public static class ActorStateCodec
                 processed_ids = entry.State.ProcessedEnvelopeIds.Order(StringComparer.Ordinal).ToArray(),
                 stashed_envelopes = entry.State.StashedEnvelopes.Select(EnvelopeWire).ToArray()
             },
-            pending_batches = entry.PendingBatches.Select(b => new
-            {
-                batch_id = b.BatchId, input_envelope_id = b.InputEnvelopeId, correlation_id = b.CorrelationId,
-                created_at_utc = b.CreatedAtUtc.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture),
-                law_sha256 = b.LawSha256, memory_groups = b.MemoryGroups, approval_fields = b.ApprovalFields,
-                effects = b.Effects.Select(EffectWire).ToArray(), replay_envelopes = b.ReplayEnvelopes.Select(EnvelopeWire).ToArray()
-            }).ToArray()
+            pending_batches = entry.PendingBatches.Select(BatchWire).ToArray()
         });
+    private static object BatchWire(ActorDeliveryBatch b)
+    {
+        var wire = new Dictionary<string, object?>(StringComparer.Ordinal)
+        {
+            ["batch_id"] = b.BatchId,
+            ["input_envelope_id"] = b.InputEnvelopeId,
+            ["correlation_id"] = b.CorrelationId,
+            ["created_at_utc"] = b.CreatedAtUtc.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture),
+            ["law_sha256"] = b.LawSha256,
+            ["memory_groups"] = b.MemoryGroups,
+            ["approval_fields"] = b.ApprovalFields,
+            ["effects"] = b.Effects.Select(EffectWire).ToArray(),
+            ["replay_envelopes"] = b.ReplayEnvelopes.Select(EnvelopeWire).ToArray(),
+        };
+        if (b.DeliveredThrough > 0) wire["delivered_through"] = b.DeliveredThrough;
+        if (b.HopCount > 0) wire["hop_count"] = b.HopCount;
+        return wire;
+    }
     private static object EnvelopeWire(OrgEnvelope e) => new
     {
         envelope_id = e.EnvelopeId, correlation_id = e.CorrelationId, sender = e.Sender, target = e.Target, msg_type = e.MsgType, payload = e.Payload
@@ -381,7 +451,9 @@ public static class ActorStateCodec
                 DateTimeOffset.Parse(S(b, "created_at_utc"), CultureInfo.InvariantCulture), S(b, "law_sha256"),
                 b.GetProperty("memory_groups").EnumerateArray().Select(s => s.GetString()!).ToArray(),
                 Map(b.GetProperty("approval_fields")), b.GetProperty("effects").EnumerateArray().Select(Effect).ToArray(),
-                b.GetProperty("replay_envelopes").EnumerateArray().Select(Envelope).ToArray())).ToArray());
+                b.GetProperty("replay_envelopes").EnumerateArray().Select(Envelope).ToArray(),
+                OptionalNonNegInt(b, "delivered_through"),
+                OptionalNonNegInt(b, "hop_count"))).ToArray());
     }
     public static ActorPersistedEntry? DeserializeEntry(string json, IReadOnlyDictionary<string, ActorDecl> actors)
     {
@@ -420,6 +492,13 @@ public static class ActorStateCodec
     private static string S(JsonElement e, string name) => e.GetProperty(name).GetString() ?? throw new JsonException($"Missing string {name}.");
     private static string? OptionalString(JsonElement e, string name)
         => e.GetProperty(name).ValueKind == JsonValueKind.Null ? null : S(e, name);
+    private static int OptionalNonNegInt(JsonElement e, string name)
+    {
+        if (!e.TryGetProperty(name, out var prop) || prop.ValueKind == JsonValueKind.Null) return 0;
+        if (prop.ValueKind != JsonValueKind.Number || !prop.TryGetInt32(out var val) || val < 0)
+            throw new JsonException($"Field '{name}' must be a non-negative integer.");
+        return val;
+    }
     private static OrgEnvelope Envelope(JsonElement e)
         => new(S(e, "envelope_id"), S(e, "correlation_id"), S(e, "sender"), S(e, "target"), S(e, "msg_type"), Map(e.GetProperty("payload")));
     private static Dictionary<string, object?> Map(JsonElement e)
