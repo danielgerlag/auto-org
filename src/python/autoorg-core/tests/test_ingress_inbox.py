@@ -41,7 +41,11 @@ def vectors_ir():
 # ==================== lane function, codec, bindings ====================
 
 def test_lane_function_matches_the_shared_golden_vectors():
+    from autoorg_core.cluster import ClusterPeer, pick_owner
+    from autoorg_core.kernel import actor_instance_key
     ir = vectors_ir()
+    actors = {a["name"]: a for a in ir["actors"]}
+    ring = [ClusterPeer("pod-a", "http://10.0.0.1:8080"), ClusterPeer("pod-b", "http://10.0.0.2:8080")]
     assert len(VECTORS["vectors"]) >= 25
     for v in VECTORS["vectors"]:
         def lane():
@@ -50,7 +54,13 @@ def test_lane_function_matches_the_shared_golden_vectors():
             with pytest.raises(ValueError):
                 lane()
         else:
-            assert lane() == v["lane"], v["name"]
+            actual_lane = lane()
+            assert actual_lane == v["lane"], v["name"]
+            if "actorKey" in v:
+                actual_key = actor_instance_key(actors[v["target"]], v["payload"])
+                assert actual_key == v["actorKey"], v["name"]
+                assert decode_length_prefixed(actual_lane)[2] == actual_key
+                assert pick_owner(v["target"], actual_key, ring) == pick_owner(v["target"], v["actorKey"], ring)
     assert decode_length_prefixed("7:5:actor;1:x") == ["5:actor", "x"]
     assert lane_target("5:actor;5:Keyed;5:a;3:b") == "Keyed"
     assert lane_target("4:free;5:env-1") is None

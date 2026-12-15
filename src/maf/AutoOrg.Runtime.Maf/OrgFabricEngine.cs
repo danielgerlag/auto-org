@@ -54,6 +54,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
     private readonly AsyncLocal<Queue<OrgEnvelope>?> _batchAgentEmits = new();
     private readonly AsyncLocal<bool> _forwardingIngressRoot = new();
     private readonly AsyncLocal<bool> _forwardingInboxRoot = new();
+    private readonly AsyncLocal<bool> _forwardingStashReplay = new();
     // Set while an inbox needs forwarded hops to answer only after the owner's whole cascade drained.
     private readonly AsyncLocal<bool> _awaitForwardedCascade = new();
     // The root of a SubmitExternalWithHandoffAsync call; turn outcomes for that envelope are reported into it.
@@ -121,6 +122,9 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
     /// then drains the cascade and completes the inbox entry. Read it before the forwarder's first await.
     /// </summary>
     public bool IsForwardingInboxRoot => _forwardingInboxRoot.Value;
+
+    /// <summary>True while <see cref="ClusterActorForwarder"/> is forwarding a persisted `stash_until` replay envelope.</summary>
+    public bool IsForwardingStashReplay => _forwardingStashReplay.Value;
     /// <summary>
     /// True while forwarded hops must answer only after the owner's whole cascade drained (the forwarder then passes
     /// <c>receiverCommitOnly = false</c> and asks the owner to keep awaiting). Read it before the forwarder's first await.
@@ -547,22 +551,23 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
     private Task ScheduleOrDispatchEnvelopeAsync(
         OrgEnvelope env,
         CancellationToken ct,
-        List<(ActorDecl Actor, string Key, ActorDeliveryBatch Batch)>? descendants = null)
+        List<(ActorDecl Actor, string Key, ActorDeliveryBatch Batch)>? descendants = null,
+        bool stashReplay = false)
     {
         if (env.Target != "External" && OnEnvelopeScheduled is { } schedule)
         {
-            schedule(env, c => DispatchScheduledEnvelopeAsync(env, c));
+            schedule(env, c => DispatchScheduledEnvelopeAsync(env, c, stashReplay));
             return Task.CompletedTask;
         }
-        return DispatchEnvelopeAsync(env, ct, descendants);
+        return DispatchEnvelopeAsync(env, ct, descendants, stashReplay: stashReplay);
     }
 
-    private async Task DispatchScheduledEnvelopeAsync(OrgEnvelope env, CancellationToken ct)
+    private async Task DispatchScheduledEnvelopeAsync(OrgEnvelope env, CancellationToken ct, bool stashReplay = false)
     {
         var prev = _activeLocalQueue.Value;
         var prevBatchEmits = _batchAgentEmits.Value;
         var local = new Queue<Func<Task>>();
-        local.Enqueue(() => DispatchEnvelopeAsync(env, ct));
+        local.Enqueue(() => DispatchEnvelopeAsync(env, ct, stashReplay: stashReplay));
         _activeLocalQueue.Value = local;
         _batchAgentEmits.Value = null;
         try
@@ -576,7 +581,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
         }
     }
 
-    public async Task SubmitExternalAsync(
+    public Task SubmitExternalAsync(
         string correlationId,
         string externalSender,
         string target,
@@ -586,6 +591,19 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
         CancellationToken ct = default,
         bool receiverCommitOnly = false,
         bool ingressRoot = false)
+        => SubmitExternalAsync(correlationId, externalSender, target, msgType, payload, envelopeId, ct, receiverCommitOnly, ingressRoot, stashReplay: false);
+
+    public async Task SubmitExternalAsync(
+        string correlationId,
+        string externalSender,
+        string target,
+        string msgType,
+        Dictionary<string, object?> payload,
+        string? envelopeId,
+        CancellationToken ct,
+        bool receiverCommitOnly,
+        bool ingressRoot,
+        bool stashReplay)
     {
         var env = new OrgEnvelope(
             EnvelopeId: envelopeId ?? $"env_{Guid.NewGuid():N}"[..16],
@@ -604,7 +622,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
         var prev = _activeLocalQueue.Value;
         var prevBatchEmits = _batchAgentEmits.Value;
         var local = new Queue<Func<Task>>();
-        local.Enqueue(() => DispatchEnvelopeAsync(env, ct, receiverCommitOnly ? [] : null, ingressRoot));
+        local.Enqueue(() => DispatchEnvelopeAsync(env, ct, receiverCommitOnly ? [] : null, ingressRoot, stashReplay));
         _activeLocalQueue.Value = local;
         _batchAgentEmits.Value = null;
         try
@@ -625,7 +643,10 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
     /// or, with <paramref name="awaitForwardedCascade"/>, once the owner's whole cascade drained. Agents and stateless
     /// actors return after the full local drain, so their in-memory emits are never handed off early.
     /// </summary>
-    public async Task<IngressHandoff> SubmitExternalWithHandoffAsync(OrgEnvelope env, CancellationToken ct = default, bool awaitForwardedCascade = false)
+    public Task<IngressHandoff> SubmitExternalWithHandoffAsync(OrgEnvelope env, CancellationToken ct = default, bool awaitForwardedCascade = false)
+        => SubmitExternalWithHandoffAsync(env, ct, awaitForwardedCascade, stashReplay: false);
+
+    public async Task<IngressHandoff> SubmitExternalWithHandoffAsync(OrgEnvelope env, CancellationToken ct, bool awaitForwardedCascade, bool stashReplay)
     {
         EmitNodeStatus(env.CorrelationId, env.Sender, "active", env.MsgType);
         EmitPacket(env.CorrelationId, env.Sender, env.Target, env.MsgType, "external");
@@ -641,7 +662,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
         var prevHandoff = _handoff.Value;
         var prevTally = _deliveryTally.Value;
         var local = new Queue<Func<Task>>();
-        local.Enqueue(() => DispatchEnvelopeAsync(env, ct, pending));
+        local.Enqueue(() => DispatchEnvelopeAsync(env, ct, pending, ingressRoot: false, stashReplay: stashReplay));
         _activeLocalQueue.Value = local;
         _batchAgentEmits.Value = null;
         _handoff.Value = handoff;
@@ -675,7 +696,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
     }
 
     private static string ActorKeyFor(ActorDecl actor, IReadOnlyDictionary<string, object?> payload)
-        => actor.KeyBy is not null && payload.TryGetValue(actor.KeyBy.Name, out var kv) && kv is not null ? kv.ToString()! : "__singleton__";
+        => OrgStepKernel.ResolveEntityKey(actor, payload);
 
     /// <summary>
     /// Delivers the outbox batches a handoff left pending, in order, under the usual batch leases. Returns false when
@@ -713,11 +734,16 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
         => RecordFlight(correlationId, "Ingress", kind, detail);
 
     private async Task DispatchEnvelopeAsync(OrgEnvelope env, CancellationToken ct,
-        List<(ActorDecl Actor, string Key, ActorDeliveryBatch Batch)>? descendants = null, bool ingressRoot = false)
+        List<(ActorDecl Actor, string Key, ActorDeliveryBatch Batch)>? descendants = null, bool ingressRoot = false, bool stashReplay = false)
     {
         ct.ThrowIfCancellationRequested();
         if (_actors.TryGetValue(env.Target, out var actor))
         {
+            if (stashReplay)
+            {
+                await ReplayStashedEnvelopeAsync(actor, ActorKeyFor(actor, env.Payload), env, ct, descendants).ConfigureAwait(false);
+                return;
+            }
             // Payloads arrive from JSON (ingress, persisted batches, cluster forwarding); restore declared field types.
             await DispatchToActorViaKernelAsync(actor, OrgValueTypes.CoerceEnvelope(env, _messages), ct, descendants, ingressRoot);
         }
@@ -729,13 +755,14 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
         }
         else if (env.Target == "External")
         {
+            var coerced = OrgValueTypes.CoerceEnvelope(env, _messages);
             var extOut = new ExternalOutputEvent(
                 DateTimeOffset.UtcNow,
-                env.EnvelopeId,
-                env.CorrelationId,
-                env.Sender,
-                env.MsgType,
-                new Dictionary<string, object?>(env.Payload, StringComparer.Ordinal),
+                coerced.EnvelopeId,
+                coerced.CorrelationId,
+                coerced.Sender,
+                coerced.MsgType,
+                new Dictionary<string, object?>(coerced.Payload, StringComparer.Ordinal),
                 _inboxRoot.Value);
             if (DeliverExternalOutput is { } deliveries)
                 foreach (Func<ExternalOutputEvent, CancellationToken, Task> deliver in deliveries.GetInvocationList())
@@ -748,13 +775,13 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
             }
             try { OnExternalOutput?.Invoke(extOut); } catch { /* observer exceptions never disrupt runtime */ }
 
-            EmitNodeStatus(env.CorrelationId, "External", "success", env.MsgType);
-            RecordFlight(env.CorrelationId, env.Sender, "EXTERNAL_OUT", $"{env.MsgType}({FormatMap(env.Payload)})");
+            EmitNodeStatus(coerced.CorrelationId, "External", "success", coerced.MsgType);
+            RecordFlight(coerced.CorrelationId, coerced.Sender, "EXTERNAL_OUT", $"{coerced.MsgType}({FormatMap(coerced.Payload)})");
         }
     }
 
     private async Task DispatchToActorViaKernelAsync(ActorDecl actor, OrgEnvelope env, CancellationToken ct,
-        List<(ActorDecl Actor, string Key, ActorDeliveryBatch Batch)>? descendants = null, bool ingressRoot = false)
+        List<(ActorDecl Actor, string Key, ActorDeliveryBatch Batch)>? descendants = null, bool ingressRoot = false, bool stashReplay = false)
     {
         string corrId = env.CorrelationId;
         string key = ActorKeyFor(actor, env.Payload);
@@ -773,7 +800,16 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
             var handoffRoot = descendants is not null && _handoff.Value is { } root && root.RootEnvelopeId == env.EnvelopeId ? root : null;
             _forwardingIngressRoot.Value = ingressRoot;
             _forwardingInboxRoot.Value = handoffRoot is not null && !awaitCascade;
-            bool forwarded = await ClusterActorForwarder(actor.Name, key, env, descendants is not null && !awaitCascade, ct).ConfigureAwait(false);
+            _forwardingStashReplay.Value = stashReplay;
+            bool forwarded;
+            try
+            {
+                forwarded = await ClusterActorForwarder(actor.Name, key, env, descendants is not null && !awaitCascade, ct).ConfigureAwait(false);
+            }
+            finally
+            {
+                _forwardingStashReplay.Value = false;
+            }
             if (forwarded)
             {
                 ReportOutcome(env.EnvelopeId, InboxOutcome.Committed);
@@ -1033,7 +1069,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
     {
         var due = await Reminders.ClaimDueAsync(ct: ct).ConfigureAwait(false);
         foreach (var tick in due)
-            await DispatchReminderTickAsync(tick, ct).ConfigureAwait(false);
+            await ReminderScheduler.DispatchTickAsync(Reminders, DispatchReminderTickAsync, tick, ct).ConfigureAwait(false);
         return due.Count;
     }
 
@@ -1190,7 +1226,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
             {
                 await FlushOutboxAsync(batch.CorrelationId, actor, key, batch, ct, descendants).ConfigureAwait(false);
                 foreach (var envelope in batch.ReplayEnvelopes)
-                    await ScheduleOrDispatchEnvelopeAsync(envelope, ct, descendants).ConfigureAwait(false);
+                    await ScheduleOrDispatchEnvelopeAsync(envelope, ct, descendants, stashReplay: true).ConfigureAwait(false);
             }
             else
             {
@@ -1209,7 +1245,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
                     _batchAgentEmits.Value = agentEmits;
                     await FlushOutboxAsync(batch.CorrelationId, actor, key, batch, leaseCt, descendants).ConfigureAwait(false);
                     foreach (var envelope in batch.ReplayEnvelopes)
-                        await ScheduleOrDispatchEnvelopeAsync(envelope, leaseCt, descendants).ConfigureAwait(false);
+                        await ScheduleOrDispatchEnvelopeAsync(envelope, leaseCt, descendants, stashReplay: true).ConfigureAwait(false);
                     // Agent emits live only in memory, so hand each to its receiver before the ack makes the batch unrecoverable.
                     while (agentEmits.TryDequeue(out var emitted))
                         await ScheduleOrDispatchEnvelopeAsync(emitted, leaseCt, descendants).ConfigureAwait(false);
@@ -1232,6 +1268,34 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
                 while (queue.TryDequeue(out var next)) await next().ConfigureAwait(false);
         }
         finally { _activeLocalQueue.Value = previousQueue; }
+    }
+
+    /// <summary>
+    /// Replays a stashed envelope after a commit. Legacy envelopes persisted before the int32 payload boundary check
+    /// are accepted leniently (marked as non-verified in the flight recorder) so they cannot poison later valid submits.
+    /// </summary>
+    private async Task ReplayStashedEnvelopeAsync(ActorDecl actor, string key, OrgEnvelope envelope, CancellationToken ct,
+        List<(ActorDecl Actor, string Key, ActorDeliveryBatch Batch)>? descendants)
+    {
+        if (!_actors.TryGetValue(envelope.Target, out var replayActor))
+        {
+            await DispatchEnvelopeAsync(envelope, ct, descendants).ConfigureAwait(false);
+            return;
+        }
+        OrgEnvelope coerced;
+        try
+        {
+            coerced = OrgValueTypes.CoerceEnvelope(envelope, _messages);
+        }
+        catch (OrgValueTypeException ex)
+        {
+            RecordFlight(envelope.CorrelationId, $"{actor.Name}[{key}]", "LEGACY_UNVERIFIED_REPLAY",
+                $"Replaying legacy stashed {envelope.MsgType} ({envelope.EnvelopeId}) with non-verified payload: {ex.Message}");
+            Trace.TraceWarning(
+                $"OrgFabricEngine: replaying legacy stashed envelope {envelope.EnvelopeId} ({envelope.MsgType}) on {actor.Name}[{key}] as non-verified: {ex.Message}");
+            coerced = OrgValueTypes.CoerceEnvelopeLenient(envelope, _messages);
+        }
+        await DispatchToActorViaKernelAsync(replayActor, coerced, ct, descendants, ingressRoot: false, stashReplay: true).ConfigureAwait(false);
     }
 
     /// <summary>

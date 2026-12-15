@@ -109,6 +109,57 @@ public sealed class PersistenceProviderContractTests
     }
 
     [PersistenceProviderFact]
+    public async Task PostgresReminderStoreLeasesUntilComplete_AndRedeliversAfterCrash()
+    {
+        var connection = Required("AUTOORG_PERSISTENCE_POSTGRES");
+        var actor = "ReminderContract_" + Guid.NewGuid().ToString("N");
+        using var replicaA = new PostgresReminderStore(connection) { LeaseDuration = TimeSpan.FromMilliseconds(600) };
+        using var replicaB = new PostgresReminderStore(connection) { LeaseDuration = TimeSpan.FromMilliseconds(600) };
+        try
+        {
+            await replicaA.ScheduleAsync(actor, "k1", "once", "corr-1", TimeSpan.Zero);
+            await replicaA.ScheduleAsync(actor, "k1", "tick", "corr-1", TimeSpan.Zero, TimeSpan.FromMilliseconds(400));
+
+            // Crash between claim and dispatch: replica A claims and dies without calling CompleteAsync.
+            var first = (await replicaA.ClaimDueAsync(actor)).OrderBy(t => t.ReminderName, StringComparer.Ordinal).ToList();
+            Assert.Equal([("once", 1L), ("tick", 1L)], first.Select(t => (t.ReminderName, t.TickSeq)).ToList());
+            Assert.Empty(await replicaB.ClaimDueAsync(actor));
+            Assert.Equal(2, (await replicaB.ListActiveAsync(actor)).Count);
+
+            // After lease expiry, replica B recovers the exact same TickSeq and ScheduleId.
+            await Task.Delay(750);
+            var recovered = (await replicaB.ClaimDueAsync(actor)).OrderBy(t => t.ReminderName, StringComparer.Ordinal).ToList();
+            Assert.Equal(
+                first.Select(t => (t.ReminderName, t.TickSeq, t.ScheduleId)).ToList(),
+                recovered.Select(t => (t.ReminderName, t.TickSeq, t.ScheduleId)).ToList());
+
+            foreach (var tick in recovered)
+                await replicaB.CompleteAsync(tick);
+            // Stale completion from crashed replica A is a fenced no-op.
+            foreach (var stale in first)
+                await replicaA.CompleteAsync(stale);
+
+            var active = await replicaB.ListActiveAsync(actor);
+            var remaining = Assert.Single(active);
+            Assert.Equal(("tick", 1L), (remaining.ReminderName, remaining.TickSeq));
+
+            await Task.Delay(500);
+            var next = await replicaB.ClaimDueAsync(actor);
+            var secondTick = Assert.Single(next);
+            Assert.Equal(("tick", 2L), (secondTick.ReminderName, secondTick.TickSeq));
+            await replicaB.CompleteAsync(secondTick);
+        }
+        finally
+        {
+            await using var conn = new NpgsqlConnection(connection);
+            await conn.OpenAsync();
+            await using var cleanup = new NpgsqlCommand("DELETE FROM autoorg_reminders WHERE actor_name = @a", conn);
+            cleanup.Parameters.AddWithValue("a", actor);
+            await cleanup.ExecuteNonQueryAsync();
+        }
+    }
+
+    [PersistenceProviderFact]
     public async Task PostgresInboxStorePassesTheInboxContractAcrossReplicas()
     {
         var connection = Required("AUTOORG_PERSISTENCE_POSTGRES");

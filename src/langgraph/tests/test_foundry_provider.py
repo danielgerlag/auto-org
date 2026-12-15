@@ -165,3 +165,36 @@ def test_native_judge_rejects_overriding_key_endpoint():
         )
         with pytest.raises(ValueError, match="cannot override"):
             judge.evaluate({"decisionTier": "judge", "questions": []}, [])
+
+
+def test_foundry_native_decisions_error_returns_score_fallback_shape(monkeypatch):
+    import httpx
+    from autoorg.foundry_drivers import FoundryJudgeDriver, create_foundry_openai_client
+
+    endpoint = "https://resource.example"
+    judge_ir = {
+        "decisionTier": "judge",
+        "questions": [
+            {"$type": "noul", "name": "risk", "prompt": "risk?"},
+            {"$type": "choice", "name": "cat", "options": {"A": "a", "B": "b"}},
+            {"$type": "score", "name": "sev", "levels": ["Low", "Med", "High"]},
+        ],
+    }
+
+    def fake_post(*args, **kwargs):
+        return httpx.Response(503, text="service unavailable")
+
+    monkeypatch.setattr(httpx, "post", fake_post)
+    with create_foundry_openai_client(endpoint, "test-key") as client:
+        judge = FoundryJudgeDriver(
+            client,
+            {"judge": {"deployment": "test", "mode": "native_decisions"}},
+            foundry_endpoint=endpoint,
+            api_key="test-key",
+        )
+        output, summary, _ = judge.evaluate(judge_ir, ["evidence"])
+        assert output["status"] == "Uncertain"
+        assert output["risk"] == 0.5
+        assert output["cat"] == {"value": "A", "confidence": 0.0}
+        assert output["sev"] == {"score": 0.0, "confidence": 0.0}
+        assert "NATIVE_ERR(503)" in summary

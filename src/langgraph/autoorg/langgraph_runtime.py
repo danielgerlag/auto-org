@@ -13,6 +13,7 @@ from langgraph.store.memory import InMemoryStore
 from langgraph.types import interrupt
 
 from autoorg_core.kernel import ActorInstanceState, OrgEnvelope, PythonOrgStepKernel, actor_instance_key
+from autoorg_core.value_types import coerce_payload
 
 from .agent_runner import pin_agent_correlation_keys as _pin_agent_correlation_keys
 
@@ -115,7 +116,7 @@ def materialize_langgraph_org(
             target = raw_env["target"]
 
             if target == "External":
-                ext_out.append(raw_env)
+                ext_out.append({**raw_env, "payload": coerce_payload(kernel.messages, raw_env["msg_type"], raw_env["payload"])})
                 continue
 
             if target in kernel.agents:
