@@ -10,6 +10,7 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Microsoft.IdentityModel.Tokens;
 
 namespace AutoOrg.Server;
@@ -44,6 +45,8 @@ public sealed class ServerSecurityPolicy
 
     public static void ConfigureBuilder(WebApplicationBuilder builder, AutoOrgServerOptions options, ServerBindingEntry? cfg)
     {
+        ConfigureLogging(builder, options);
+
         var urls = new List<string> { $"http://{options.BindHost}:{options.Port}" };
         if (options.AdminPort is { } adminPort && adminPort != options.Port)
             urls.Add($"http://{options.BindHost}:{adminPort}");
@@ -81,6 +84,35 @@ public sealed class ServerSecurityPolicy
                         };
                     }
                 });
+        }
+    }
+
+    internal static void ConfigureLogging(WebApplicationBuilder builder, AutoOrgServerOptions options)
+    {
+        var explicitAspNet = builder.Configuration["Logging:LogLevel:Microsoft.AspNetCore"];
+        var explicitDefault = builder.Configuration["Logging:LogLevel:Default"];
+        LogLevel? parsedOverride = !string.IsNullOrWhiteSpace(options.LogLevel)
+            ? AutoOrgServerOptions.ParseLogLevel(options.LogLevel, "--log-level / AORG_LOG_LEVEL")
+            : null;
+
+        if (parsedOverride is { } overrideLevel)
+        {
+            builder.Logging.SetMinimumLevel(overrideLevel);
+            builder.Logging.AddFilter(null, overrideLevel);
+            if (overrideLevel > LogLevel.Warning)
+                builder.Logging.Services.Configure<LoggerFilterOptions>(o =>
+                    o.Rules.Add(new LoggerFilterRule("Microsoft.Extensions.Logging.EventLog.EventLogLoggerProvider", null, overrideLevel, null)));
+            if (string.IsNullOrWhiteSpace(explicitAspNet))
+                builder.Logging.AddFilter("Microsoft.AspNetCore", overrideLevel);
+        }
+        else if (string.IsNullOrWhiteSpace(explicitAspNet))
+        {
+            var defaultLevel = !string.IsNullOrWhiteSpace(explicitDefault)
+                && Enum.TryParse<LogLevel>(explicitDefault.Trim(), ignoreCase: true, out var cfgDefault)
+                && cfgDefault > LogLevel.Warning
+                    ? cfgDefault
+                    : LogLevel.Warning;
+            builder.Logging.AddFilter("Microsoft.AspNetCore", defaultLevel);
         }
     }
 

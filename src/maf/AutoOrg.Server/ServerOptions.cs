@@ -3,6 +3,7 @@ using AutoOrg.Core;
 using AutoOrg.Runtime;
 using AutoOrg.Runtime.Foundry;
 using AutoOrg.Verify;
+using Microsoft.Extensions.Logging;
 
 namespace AutoOrg.Server;
 
@@ -72,6 +73,7 @@ public sealed record AutoOrgServerOptions
     public string? ApprovalModeOverride { get; init; } = Environment.GetEnvironmentVariable("AORG_APPROVALS"); // "interactive" | "auto" | "deferred" | "webhook"
     public string? IngressInboxOverride { get; init; } = Environment.GetEnvironmentVariable("AORG_INGRESS_INBOX"); // "off" | "on" | "auto"
     public string? IngressModeOverride { get; init; } = Environment.GetEnvironmentVariable("AORG_INGRESS_MODE"); // "sync" | "async"
+    public string? LogLevel { get; init; } = Environment.GetEnvironmentVariable("AORG_LOG_LEVEL");
 
     // Clustering / K8s / Azure Container Apps / ECS options (env-var friendly).
     // POD_IP is explicit. When it is unset, Program resolves ECS metadata or a routable NIC address.
@@ -164,6 +166,7 @@ public sealed record AutoOrgServerOptions
             ApprovalModeOverride = Environment.GetEnvironmentVariable("AORG_APPROVALS"),
             IngressInboxOverride = ParseIngressChoice(Environment.GetEnvironmentVariable("AORG_INGRESS_INBOX"), "AORG_INGRESS_INBOX", "off", "on", "auto"),
             IngressModeOverride = ParseIngressChoice(Environment.GetEnvironmentVariable("AORG_INGRESS_MODE"), "AORG_INGRESS_MODE", "sync", "async"),
+            LogLevel = ParseLogLevelName(Environment.GetEnvironmentVariable("AORG_LOG_LEVEL"), "AORG_LOG_LEVEL"),
             SseHeartbeatInterval = ParseHeartbeat(Environment.GetEnvironmentVariable("AORG_SSE_HEARTBEAT_SEC"), "AORG_SSE_HEARTBEAT_SEC"),
             HealthcheckUrl = Environment.GetEnvironmentVariable("AORG_HEALTHCHECK_URL"),
         };
@@ -239,6 +242,9 @@ public sealed record AutoOrgServerOptions
                     break;
                 case "--ingress-mode":
                     opts = opts with { IngressModeOverride = ParseIngressChoice(NextVal(), "--ingress-mode", "sync", "async") };
+                    break;
+                case "--log-level":
+                    opts = opts with { LogLevel = ParseLogLevelName(NextVal(), "--log-level") };
                     break;
                 case "--headless-host":
                     opts = opts with { HeadlessDnsHost = NextVal() };
@@ -317,6 +323,20 @@ public sealed record AutoOrgServerOptions
         return v;
     }
 
+    internal static string? ParseLogLevelName(string? raw, string source)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        return ParseLogLevel(raw, source).ToString();
+    }
+
+    internal static LogLevel ParseLogLevel(string raw, string source)
+    {
+        var trimmed = raw.Trim();
+        if (Enum.TryParse<LogLevel>(trimmed, ignoreCase: true, out var level) && !int.TryParse(trimmed, out _))
+            return level;
+        throw new ArgumentException($"Invalid value '{raw}' for {source}. Expected one of: Trace, Debug, Information, Warning, Error, Critical, None.");
+    }
+
     private static ProofPolicy ParseProofPolicy(string raw) => raw.ToLowerInvariant() switch
     {
         "unsafe" or "unverified" => ProofPolicy.UnsafeUnverified,
@@ -356,6 +376,7 @@ public sealed record AutoOrgServerOptions
           --watch                               Watch --spec for edits and hot-swap/migrate live
           --ingress-inbox off|on|auto           Override [ingress].inbox (env AORG_INGRESS_INBOX)
           --ingress-mode sync|async             Override [ingress].mode (env AORG_INGRESS_MODE)
+          --log-level <level>                   Override default log level (Trace|Debug|Information|Warning|Error|Critical|None; env AORG_LOG_LEVEL)
           --mock-tools                          Auto-stub unbound tools and extern fn for local dev/offline demos
           --approvals interactive|auto|deferred|webhook  Approval handling mode
           --headless-host <dns>                 K8s headless service DNS name for Rendezvous discovery
@@ -368,6 +389,7 @@ public sealed record AutoOrgServerOptions
           --orleans-gateway-port <port>         Orleans gateway (client) listener port (default: 30000)
 
         Environment:
+          AORG_LOG_LEVEL, Logging__LogLevel__Default, Logging__LogLevel__Microsoft.AspNetCore
           AORG_SSE_HEARTBEAT_SEC, AORG_HEALTHCHECK_URL
           ORLEANS_PROVIDER, ORLEANS_STORAGE_CONN, ORLEANS_TABLE_URI (Azure managed identity)
           ORLEANS_SILO_PORT, ORLEANS_GATEWAY_PORT
