@@ -411,16 +411,23 @@ public static class AorgCliRunner
             stdout.WriteLine($"{t.Cyan("[MODEL]")}  {v.Name}: {(rep.Passed ? t.Pass() : t.Fail())} {t.Dim($"(states={rep.ExploredStates}, transitions={rep.TransitionsExplored}, {rep.ElapsedMs}ms)")}");
             if (rep.Coverage is { } cov)
             {
-                stdout.WriteLine($"{t.Cyan("[COVER]")}  handlers={cov.HandlersCompleted}/{cov.HandlersTotal} branches={cov.BranchesTaken}/{cov.BranchesTotal} decision_rows={cov.DecisionRowsHit}/{cov.DecisionRowsTotal} vacuous_invariants={cov.VacuousInvariants.Count}");
+                var keysPart = cov.ActorKeyCounts is { Count: > 0 } ak
+                    ? " keys=" + string.Join(",", ak.OrderBy(kv => kv.Key, StringComparer.Ordinal).Select(kv => $"{kv.Key}:{kv.Value}"))
+                    : "";
+                stdout.WriteLine($"{t.Cyan("[COVER]")}  handlers={cov.HandlersCompleted}/{cov.HandlersTotal} branches={cov.BranchesTaken}/{cov.BranchesTotal} decision_rows={cov.DecisionRowsHit}/{cov.DecisionRowsTotal} vacuous_invariants={cov.VacuousInvariants.Count}{keysPart}");
             }
             foreach (var r in rep.Reductions ?? [])
                 stdout.WriteLine($"{t.Cyan("[REDUCE]")} {r}");
             foreach (var w in rep.Warnings ?? [])
                 stdout.WriteLine($"  [{t.Warn("WARN")}] {w}");
-            if (showDomains && rep.DerivedDomains is { } dd)
+            if (showDomains)
             {
-                foreach (var (k, dv) in dd.OrderBy(kv => kv.Key, StringComparer.Ordinal))
-                    stdout.WriteLine($"  {t.Dim("[DOMAIN]")} {k} = {dv}");
+                if (rep.DerivedDomains is { } dd)
+                    foreach (var (k, dv) in dd.OrderBy(kv => kv.Key, StringComparer.Ordinal))
+                        stdout.WriteLine($"  {t.Dim("[DOMAIN]")} {k} = {dv}");
+                if (rep.Coverage?.ActorKeyCounts is { Count: > 0 } ak)
+                    foreach (var (actor, count) in ak.OrderBy(kv => kv.Key, StringComparer.Ordinal))
+                        stdout.WriteLine($"  {t.Dim("[KEYS]")}   {actor} = {count}");
             }
             if (emitTlaDir is not null)
             {

@@ -15,47 +15,96 @@ public static partial class OrgModelChecker
         };
 
 
-    /// <summary>Distinct outputs of a decision across its tunable envelope, each with a tunable assignment producing it.</summary>
-    private static List<(object? Value, Dictionary<string, double>? Tunables)> EvaluateDecisionAcrossTunableEnvelope(
-        DecisionDecl dec,
-        IReadOnlyDictionary<string, object?> dEnv,
-        Dictionary<string, DecisionDecl> allDecisions,
-        CoverageTracker? cov = null)
+    /// <summary>
+    /// Active decision tunables reachable from actor `decide` statements (including `protocol` inner decisions),
+    /// ordered deterministically by declaration and evaluation order.
+    /// </summary>
+    internal static List<(string DecisionName, int Index, string Key, TunableExpr Expr)> CollectActiveDecisionTunables(OrgSpec spec)
     {
-        var tunableExprs = dec.Utility is not null
-            ? dec.Utility.HardConstraints.Concat(dec.Utility.Terms.Select(t => t.ValueExpr))
-            : dec.Rows.SelectMany(r => new[] { r.Condition, r.Result });
-        var tunables = tunableExprs.SelectMany(ExprEvaluator.TunablesInEvaluationOrder).ToList();
-
-        if (tunables.Count == 0)
+        var referenced = new HashSet<string>(StringComparer.Ordinal);
+        void ScanStmts(IReadOnlyList<ActorStmt> stmts)
         {
-            cov?.DecisionEvaluated(dec, dEnv, null);
-            return [(ExprEvaluator.EvaluateDecision(dec, dEnv, allDecisions: allDecisions), null)];
+            foreach (var s in stmts)
+            {
+                switch (s)
+                {
+                    case LetDecideStmt ld: referenced.Add(ld.DecisionName); break;
+                    case IfStmt ifs: ScanStmts(ifs.ThenBranch); ScanStmts(ifs.ElseBranch); break;
+                }
+            }
+        }
+        foreach (var a in spec.Actors)
+            foreach (var h in a.Handlers)
+                ScanStmts(h.Body);
+
+        var decByName = spec.Decisions.ToDictionary(d => d.Name, StringComparer.Ordinal);
+        bool added = true;
+        while (added)
+        {
+            added = false;
+            foreach (var dn in referenced.ToList())
+            {
+                if (decByName.TryGetValue(dn, out var d) && d.Protocol?.ApproversDecisionName is { } inner && referenced.Add(inner))
+                    added = true;
+            }
         }
 
-        var maps = new List<Dictionary<string, double>> { new(StringComparer.Ordinal) };
-        for (int i = 0; i < tunables.Count; i++)
+        var result = new List<(string DecisionName, int Index, string Key, TunableExpr Expr)>();
+        foreach (var dec in spec.Decisions)
         {
-            var t = tunables[i];
-            var candidates = new[] { t.MinVal, t.DefaultVal, t.MaxVal }.Distinct().ToList();
-            var next = new List<Dictionary<string, double>>();
-            foreach (var m in maps)
+            if (!referenced.Contains(dec.Name)) continue;
+            var tunableExprs = dec.Utility is not null
+                ? dec.Utility.HardConstraints.Concat(dec.Utility.Terms.Select(t => t.ValueExpr))
+                : dec.Rows.SelectMany(r => new[] { r.Condition, r.Result });
+            int i = 0;
+            foreach (var t in tunableExprs.SelectMany(ExprEvaluator.TunablesInEvaluationOrder))
             {
-                foreach (var c in candidates)
-                    next.Add(new Dictionary<string, double>(m, StringComparer.Ordinal) { [$"{dec.Name}#{i}"] = c });
+                result.Add((dec.Name, i, $"{dec.Name}#{i}", t));
+                i++;
             }
+        }
+        return result;
+    }
+
+    internal static List<IReadOnlyDictionary<string, double>> EnumerateTunableAssignments(OrgSpec spec)
+    {
+        var active = CollectActiveDecisionTunables(spec);
+        if (active.Count == 0) return [WorldState.EmptyTunables];
+        var maps = new List<Dictionary<string, double>> { new(StringComparer.Ordinal) };
+        foreach (var (_, _, key, t) in active)
+        {
+            var candidates = new[] { t.MinVal, t.DefaultVal, t.MaxVal }.Distinct().ToList();
+            var next = new List<Dictionary<string, double>>(maps.Count * candidates.Count);
+            foreach (var m in maps)
+                foreach (var c in candidates)
+                    next.Add(new Dictionary<string, double>(m, StringComparer.Ordinal) { [key] = c });
             maps = next;
         }
+        return maps.Cast<IReadOnlyDictionary<string, double>>().ToList();
+    }
 
-        var distinct = new List<(object? Value, Dictionary<string, double>? Tunables)>();
-        foreach (var tunMap in maps)
+    private static IReadOnlyDictionary<string, double>? ExtractDecisionTunables(
+        DecisionDecl dec,
+        IReadOnlyDictionary<string, double> stateTunables,
+        Dictionary<string, DecisionDecl> allDecisions)
+    {
+        if (stateTunables.Count == 0) return null;
+        Dictionary<string, double>? subset = null;
+        void AddFor(DecisionDecl d, int depth)
         {
-            cov?.DecisionEvaluated(dec, dEnv, tunMap);
-            var res = ExprEvaluator.EvaluateDecision(dec, dEnv, tunableOverrides: tunMap, allDecisions: allDecisions);
-            if (!distinct.Any(prev => ExprEvaluator.ValuesEqual(prev.Value, res)))
-                distinct.Add((res, tunMap));
+            if (depth > 8) return;
+            var prefix = d.Name + "#";
+            foreach (var (k, v) in stateTunables)
+            {
+                if (k.StartsWith(prefix, StringComparison.Ordinal))
+                    (subset ??= new Dictionary<string, double>(StringComparer.Ordinal))[k] = v;
+            }
+            if (d.HitPolicy == "protocol" && d.Protocol?.ApproversDecisionName is { } innerName
+                && allDecisions.TryGetValue(innerName, out var inner))
+                AddFor(inner, depth + 1);
         }
-        return distinct;
+        AddFor(dec, 0);
+        return subset;
     }
 
     /// <summary>
@@ -240,9 +289,9 @@ public static partial class OrgModelChecker
         catch (Exception ex) when (ex is InvalidOperationException or OverflowException) { return false; }
     }
 
-    private static WorldState BuildInitialState(OrgSpec spec, VerifyDecl verify, Dictionary<string, MsgDecl> msgs)
+    private static WorldState BuildInitialState(OrgSpec spec, VerifyDecl verify, Dictionary<string, MsgDecl> msgs, IReadOnlyDictionary<string, double>? tunables = null)
     {
-        var ws = new WorldState();
+        var ws = new WorldState { Tunables = tunables ?? WorldState.EmptyTunables };
         foreach (var actor in spec.Actors)
         {
             ws.ActorStates[actor.Name] = new Dictionary<string, Instance>(StringComparer.Ordinal);
@@ -259,9 +308,14 @@ public static partial class OrgModelChecker
         return ws;
     }
 
+    private static List<WorldState> BuildInitialStates(OrgSpec spec, VerifyDecl verify, Dictionary<string, MsgDecl> msgs) =>
+        EnumerateTunableAssignments(spec).Select(t => BuildInitialState(spec, verify, msgs, t)).ToList();
+
     internal static IReadOnlyList<string> ResolveBoundedActorKeys(ActorDecl actor, VerifyDecl verify, Dictionary<string, MsgDecl> msgs)
     {
         if (actor.KeyBy is null) return [OrgStepKernel.SingletonKey];
+        if (verify.Bounds.TryGetValue(ValueDomains.ActorKeysBound(actor.Name), out var byActor) && byActor.Count > 0)
+            return byActor.Select(v => v.ToString()!).Distinct(StringComparer.Ordinal).ToList();
         if (verify.Bounds.TryGetValue(actor.KeyBy.Name, out var byField) && byField.Count > 0)
             return byField.Select(v => v.ToString()!).Distinct(StringComparer.Ordinal).ToList();
         if (verify.Bounds.TryGetValue("Id", out var byId) && byId.Count > 0)
@@ -357,6 +411,7 @@ public static partial class OrgModelChecker
         private readonly List<(NamedAssertion Assertion, Expr Antecedent)> _antecedents = [];
         private readonly HashSet<int> _antecedentHeld = [];
         private readonly List<string> _limits = [];
+        private readonly Dictionary<string, SortedSet<string>> _actorKeys = new(StringComparer.Ordinal);
 
         public IReadOnlyList<string> Limits => _limits;
 
@@ -395,7 +450,7 @@ public static partial class OrgModelChecker
             else _elseTaken.Add(ifs);
         }
 
-        public void DecisionEvaluated(DecisionDecl dec, IReadOnlyDictionary<string, object?> env, Dictionary<string, double>? tunables)
+        public void DecisionEvaluated(DecisionDecl dec, IReadOnlyDictionary<string, object?> env, IReadOnlyDictionary<string, double>? tunables)
         {
             _evaluatedDecisions.Add(dec.Name);
             if (dec.HitPolicy is "utility" or "protocol" || dec.Rows.Count == 0) return;
@@ -422,6 +477,13 @@ public static partial class OrgModelChecker
 
         public void ObserveState(WorldState state)
         {
+            foreach (var (actorName, instances) in state.ActorStates)
+            {
+                if (!_actorKeys.TryGetValue(actorName, out var keys))
+                    _actorKeys[actorName] = keys = new SortedSet<string>(StringComparer.Ordinal);
+                foreach (var k in instances.Keys)
+                    keys.Add(k);
+            }
             for (int i = 0; i < _antecedents.Count; i++)
             {
                 if (_antecedentHeld.Contains(i)) continue;
@@ -522,8 +584,12 @@ public static partial class OrgModelChecker
             }
             findings.AddRange(vacuous.Select(v => $"Vacuity: invariant {v}"));
 
+            var actorKeyCounts = new SortedDictionary<string, int>(StringComparer.Ordinal);
+            foreach (var actor in _spec.Actors)
+                actorKeyCounts[actor.Name] = _actorKeys.TryGetValue(actor.Name, out var ks) ? ks.Count : 0;
+
             return new VerificationCoverage(
-                handlersTotal, _completed.Count, branchesTotal, branchesTaken, rowsTotal, rowsHit, findings, vacuous);
+                handlersTotal, _completed.Count, branchesTotal, branchesTaken, rowsTotal, rowsHit, findings, vacuous, actorKeyCounts);
         }
 
         internal static string Label(ActorDecl actor, ActorHandler h) => h.HandlerKind switch

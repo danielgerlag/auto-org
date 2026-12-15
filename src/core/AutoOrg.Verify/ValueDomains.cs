@@ -23,6 +23,8 @@ namespace AutoOrg.Verify;
 public sealed class ValueDomains
 {
     public const string AutoDomainsBound = "AutoDomains";
+    public const string ActorKeysBoundPrefix = "Keys_";
+    public static string ActorKeysBound(string actorName) => $"{ActorKeysBoundPrefix}{actorName}";
 
     private static readonly ConditionalWeakTable<OrgSpec, ConditionalWeakTable<VerifyDecl, ValueDomains>> Cache = new();
 
@@ -117,6 +119,11 @@ public sealed class ValueDomains
     private IReadOnlyList<object> ComputeMessageFieldDomain(MsgDecl msg, FieldDecl f)
     {
         var key = $"msg:{msg.Name}.{f.Name}";
+        if (ExplicitActorKeyBound(f) is { Count: > 0 } explicitKeys)
+        {
+            Record(key, explicitKeys);
+            return explicitKeys;
+        }
         var byName = UserBound(f.Name);
         var byType = UserBound(f.TypeName);
         IReadOnlyList<object> result;
@@ -235,6 +242,34 @@ public sealed class ValueDomains
 
     private IReadOnlyList<object>? UserBound(string name) =>
         _verify.Bounds.TryGetValue(name, out var vals) && vals.Count > 0 ? vals : null;
+
+    private IReadOnlyList<object>? ExplicitActorKeyBound(FieldDecl f)
+    {
+        List<object>? combined = null;
+        foreach (var a in _spec.Actors)
+        {
+            if (a.KeyBy is not { } k || k.Name != f.Name || k.TypeName != f.TypeName) continue;
+            var bound = UserBound(ActorKeysBound(a.Name));
+            if (bound is null) continue;
+            combined ??= [];
+            foreach (var raw in bound)
+            {
+                var coerced = CoerceKeyValue(raw, f.TypeName);
+                if (!combined.Any(existing => Equals(existing, coerced)))
+                    combined.Add(coerced);
+            }
+        }
+        return combined;
+    }
+
+    private static object CoerceKeyValue(object raw, string typeName) => typeName switch
+    {
+        "Int" when ExprEvaluator.IsNumeric(raw) =>
+            ExprEvaluator.ToDouble(raw) is >= int.MinValue and <= int.MaxValue ? (object)(int)ExprEvaluator.ToDouble(raw) : raw,
+        "Float" when ExprEvaluator.IsNumeric(raw) => ExprEvaluator.ToDouble(raw),
+        "Bool" => ExprEvaluator.ToBool(raw),
+        _ => raw.ToString() ?? ""
+    };
 
     private static List<object> Concat(IReadOnlyList<object>? a, IReadOnlyList<object>? b) =>
         (a ?? []).Concat(b ?? []).ToList();

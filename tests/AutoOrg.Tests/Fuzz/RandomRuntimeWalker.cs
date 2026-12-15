@@ -163,7 +163,7 @@ public static class RandomRuntimeWalker
         private IEnumerable<string> InitialKeys(ActorDecl a)
         {
             if (a.KeyBy is null) return [OrgStepKernel.SingletonKey];
-            var vals = m.UserBound(a.KeyBy.Name) ?? m.UserBound("Id") ?? ["K1"];
+            var vals = m.UserBound(ValueDomains.ActorKeysBound(a.Name)) ?? m.UserBound(a.KeyBy.Name) ?? m.UserBound("Id") ?? ["K1"];
             return vals.Select(v => v.ToString()!).Distinct(StringComparer.Ordinal);
         }
 

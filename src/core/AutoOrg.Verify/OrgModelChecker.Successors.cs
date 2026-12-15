@@ -328,7 +328,7 @@ public static partial class OrgModelChecker
         {
             case NeedPreCommitEffect need:
             {
-                var (kind, name, yieldTag, cost, candidates) = ResolveEffect(ctx, session, need);
+                var (kind, name, yieldTag, cost, candidates) = ResolveEffect(ctx, session, need, run.PreTurn.Tunables);
                 if (candidates.Count == 0)
                 {
                     // No value the checker can return lets the turn continue (e.g. every tried extern result breaks
@@ -481,7 +481,7 @@ public static partial class OrgModelChecker
 
     /// <summary>The values a pre-commit effect may return under the verified scope, with their trace labels.</summary>
     private static (string Kind, string Name, string YieldTag, double Cost, List<(object? Value, string Label, IReadOnlyDictionary<string, double>? Tunables)> Candidates)
-        ResolveEffect(CheckerContext ctx, OrgStepKernel.TurnSession session, NeedPreCommitEffect need)
+        ResolveEffect(CheckerContext ctx, OrgStepKernel.TurnSession session, NeedPreCommitEffect need, IReadOnlyDictionary<string, double> stateTunables)
     {
         var candidates = new List<(object? Value, string Label, IReadOnlyDictionary<string, double>? Tunables)>();
         switch (need.Effect)
@@ -521,9 +521,10 @@ public static partial class OrgModelChecker
 
             case EvalDecisionEffect de:
             {
-                var outputs = EvaluateDecisionAcrossTunableEnvelope(de.Decision, de.Args, ctx.Decisions, ctx.Cov);
-                foreach (var (v, tun) in outputs)
-                    candidates.Add((v, outputs.Count > 1 ? $" [decide:{de.Decision.Name}=>{FormatValue(v)}]" : "", tun));
+                ctx.Cov?.DecisionEvaluated(de.Decision, de.Args, stateTunables);
+                var res = ExprEvaluator.EvaluateDecision(de.Decision, de.Args, tunableOverrides: stateTunables, allDecisions: ctx.Decisions);
+                var decTunables = ExtractDecisionTunables(de.Decision, stateTunables, ctx.Decisions);
+                candidates.Add((res, decTunables is { Count: > 0 } ? $" [decide:{de.Decision.Name}=>{FormatValue(res)}]" : "", decTunables));
                 return ("decision", de.Decision.Name, "", 0.0, candidates);
             }
 
@@ -920,7 +921,7 @@ public static partial class OrgModelChecker
             var session0 = susp.Session;
             var actor = session0.Actor;
             var handler = session0.Handler;
-            var (kind, name, _, _, candidates) = ResolveEffect(ctx, session0, susp.Pending);
+            var (kind, name, _, _, candidates) = ResolveEffect(ctx, session0, susp.Pending, curr.Tunables);
 
             foreach (var (value, label, tunables) in candidates)
             {

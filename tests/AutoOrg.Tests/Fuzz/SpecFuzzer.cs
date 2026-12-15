@@ -315,8 +315,11 @@ public static class SpecFuzzer
                 features |= FuzzFeature.StrOps;
                 pool.AddRange(["t = m.pk", "if is_empty(t) { t = \"z\" }", "if len(m.pk) > 1 { c = c + 1 }", "if non_empty(m.pk) && m.pk != \"ab\" { f = !f }", "f = size(t) == 2"]);
             }
-            // One call per turn: the runtime fixes each tunable once, while the checkers sweep it per `decide`.
-            if (tunable) pool.Add(Chance(0.5) ? "let d = decide PTier(m.pn, m.px)\n      if d == \"Hi\" { f = true }" : "let d2 = decide PTier(c, v)\n      if d2 == \"Lo\" { c = c + 1 }");
+            if (tunable)
+            {
+                pool.Add("let d = decide PTier(m.pn, m.px)\n      if d == \"Hi\" { f = true }");
+                pool.Add("let d2 = decide PTier(c, v)\n      if d2 == \"Lo\" { c = c + 1 }");
+            }
             if (utility) pool.AddRange(["let s = decide PScore(m.pn, m.px)\n      u = s", "let s2 = decide PScore(m.pn, v)\n      if s2 > 1 { f = true }"]);
             if (q) pool.AddRange(["emit PNext(m.pk, m.pn) -> Q", "emit PNext(\"q\", c) -> Q"]);
             if (reentrant) pool.Add("tags += m.pk");

@@ -91,7 +91,8 @@ public static class ProofCertifier
                 AutoDomains: !(v.Bounds.TryGetValue(ValueDomains.AutoDomainsBound, out var ad) && ad.Count > 0 && !ExprEvaluator.ToBool(ad[0])),
                 DerivedDomains: rep.DerivedDomains is { } dd ? new SortedDictionary<string, string>(dd.ToDictionary(), StringComparer.Ordinal) : null,
                 Reductions: rep.Reductions ?? [],
-                LimitsHit: (rep.Warnings ?? []).Where(w => w.StartsWith("Bound: ", StringComparison.Ordinal)).Select(w => w["Bound: ".Length..]).ToList()));
+                LimitsHit: (rep.Warnings ?? []).Where(w => w.StartsWith("Bound: ", StringComparison.Ordinal)).Select(w => w["Bound: ".Length..]).ToList(),
+                ActorKeyCounts: rep.Coverage?.ActorKeyCounts is { Count: > 0 } ak ? new SortedDictionary<string, int>(ak.ToDictionary(), StringComparer.Ordinal) : null));
 
             var vacuousHere = VacuousInvariantNames(v, rep.Coverage);
             foreach (var i in v.Invariants)

@@ -58,6 +58,7 @@ Values you list for a message field are **added** to the derived domain; they ca
 | Bound key | Default | Meaning |
 | :--- | :--- | :--- |
 | `Id`, `Hash` | `{"K1"}`, `{"H1", "H2"}` | Correlation keys and payload hashes. |
+| `Keys_<Actor>` | derived | Explicit key universe for an actor keyed by a non-`Id` field (for example `Keys_Ledger: {"alice", "bob"}`). |
 | `<field>` / `<TypeName>` | derived | Extra values for a message field (merged with the derived domain, or with every value of a `Bool`/enum/`Hash` type). |
 | `<tool op>` / `<extern fn>` | derived | Exact return values for that tool op or extern function. |
 | `MaxMailboxes` | `4` | Pending messages (a multiset: identical messages count separately). World inputs and approvals wait while it's full; an actor, timer, reminder or agent step that exceeds it fails with `MailboxLimitExceeded`. |

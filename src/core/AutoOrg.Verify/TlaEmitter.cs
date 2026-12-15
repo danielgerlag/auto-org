@@ -37,7 +37,7 @@ public static class TlaEmitter
         // Top-level emitter variables & constants
         "Init", "Next", "Spec", "vars", "Ids", "Hashes", "MaxAgentSteps", "MaxMailboxes", "MaxRepeatTicks",
         "mailboxes", "approvals", "escalated", "worldFired", "agentSteps",
-        "correlationCostCents", "correlationTokens", "stepParity", "suspended",
+        "correlationCostCents", "correlationTokens", "stepParity", "suspended", "tunables", "TunableSpace",
         "Fairness", "PendingMessages", "PendingCount", "DropTicks", "MailboxLimitExceeded", "ApplyOutbox",
         "contractViolation", "ContractViolation",
         // Operators from the standard Bags module
@@ -209,8 +209,6 @@ public static class TlaEmitter
         IReadOnlyList<string> CapturedExternArgNames,
         ImmutableDictionary<string, FieldWrite> Writes);
 
-    private sealed record DecisionTunableInfo(IReadOnlyList<TunableExpr> Tunables);
-
     /// <summary>Spec-wide lookups shared by every handler translation.</summary>
     private sealed class EmitEnv
     {
@@ -224,7 +222,6 @@ public static class TlaEmitter
         public required Dictionary<string, ToolDecl> ToolByName { get; init; }
         public required Dictionary<string, ExternFnDecl> ExternByName { get; init; }
         public required Dictionary<string, DecisionDecl> DecisionByName { get; init; }
-        public required Dictionary<string, DecisionTunableInfo> DecisionTunables { get; init; }
         public required List<string> AllVars { get; init; }
         public required ISet<double> SpecConstants { get; init; }
         public required ITlaValueDomains Domains { get; init; }
@@ -259,7 +256,11 @@ public static class TlaEmitter
         var toolByName = spec.Tools.ToDictionary(t => t.Name, StringComparer.Ordinal);
         var externByName = spec.ExternFunctions.ToDictionary(e => e.Name, StringComparer.Ordinal);
         var decisionByName = spec.Decisions.ToDictionary(d => d.Name, StringComparer.Ordinal);
-        var decisionTunables = spec.Decisions.ToDictionary(d => d.Name, d => new DecisionTunableInfo(CollectDecisionTunables(d)), StringComparer.Ordinal);
+        var activeTunables = OrgModelChecker.CollectActiveDecisionTunables(spec);
+        var tunableFieldByKey = new Dictionary<string, string>(StringComparer.Ordinal);
+        for (int ti = 0; ti < activeTunables.Count; ti++)
+            tunableFieldByKey[activeTunables[ti].Key] = $"_t_{ti}";
+        bool hasTunables = activeTunables.Count > 0;
 
         int maxAgentSteps = ExtractIntBound(verify, "MaxAgentSteps", VerificationDefaults.MaxAgentSteps);
         int maxMailboxes = ExtractIntBound(verify, "MaxMailboxes", VerificationDefaults.MaxMailboxes);
@@ -306,6 +307,7 @@ public static class TlaEmitter
         sb.AppendLine();
 
         var vars = new List<string> { "mailboxes", "approvals", "escalated", "worldFired", "agentSteps", "correlationCostCents", "correlationTokens" };
+        if (hasTunables) vars.Add("tunables");
         if (hasReentrant) vars.Add("suspended");
         if (useStepParity) vars.Add("stepParity");
         if (TracksContractViolations(spec)) vars.Add(ContractViolationVar);
@@ -315,6 +317,18 @@ public static class TlaEmitter
         sb.AppendLine("VARIABLES " + string.Join(", ", vars));
         sb.AppendLine("vars == <<" + string.Join(", ", vars) + ">>");
         sb.AppendLine();
+        if (hasTunables)
+        {
+            var tFields = activeTunables.Select((at, idx) =>
+            {
+                var vals = new[] { at.Expr.MinVal, at.Expr.DefaultVal, at.Expr.MaxVal }
+                    .Select(v => ScaleExact(v, FloatScale, "tunable value"))
+                    .Distinct();
+                return $"_t_{idx}: {{{string.Join(", ", vals)}}}";
+            });
+            sb.AppendLine($"TunableSpace == [{string.Join(", ", tFields)}]");
+            sb.AppendLine();
+        }
 
         string FormatUnchanged(params string[] omitted) => UnchangedClause(vars, omitted);
 
@@ -322,17 +336,20 @@ public static class TlaEmitter
         // `protocol` decisions call their approver decision, which TLA+ requires to be defined first.
         foreach (var d in spec.Decisions.OrderBy(x => x.HitPolicy == "protocol" ? 1 : 0))
         {
-            var tunInfo = decisionTunables[d.Name];
+            var decTunables = CollectDecisionTunables(d);
             var paramAliases = d.Params.ToDictionary(p => p.Name, p => SafeId(p.Name), StringComparer.Ordinal);
             var paramTypes = d.Params.ToDictionary(p => p.Name, p => TypeOfDecl(p.TypeName), StringComparer.Ordinal);
-            var psList = d.Params.Select(p => SafeId(p.Name)).ToList();
-            for (int ti = 0; ti < tunInfo.Tunables.Count; ti++)
-                psList.Add($"_ao_t{ti}");
-            var ps = string.Join(", ", psList);
+            var ps = string.Join(", ", d.Params.Select(p => SafeId(p.Name)));
             int tunIdx = 0;
-            var ctx = new ExprRenderContext(roleNames, enumValues, LocalAliases: paramAliases, NextTunableParam: () => $"_ao_t{tunIdx++}", Types: paramTypes);
+            var ctx = new ExprRenderContext(roleNames, enumValues, LocalAliases: paramAliases, NextTunableParam: () =>
+            {
+                int cur = tunIdx++;
+                if (tunableFieldByKey.TryGetValue($"{d.Name}#{cur}", out var tf))
+                    return $"tunables.{tf}";
+                return ScaleExact(decTunables[cur].DefaultVal, FloatScale, "tunable default").ToString(CultureInfo.InvariantCulture);
+            }, Types: paramTypes);
             sb.AppendLine($"Decision_{d.Name}({ps}) ==");
-            sb.AppendLine("  " + RenderDecisionBody(d, ctx, decisionByName, decisionTunables));
+            sb.AppendLine("  " + RenderDecisionBody(d, ctx, decisionByName));
             sb.AppendLine();
         }
 
@@ -448,7 +465,6 @@ public static class TlaEmitter
             ToolByName = toolByName,
             ExternByName = externByName,
             DecisionByName = decisionByName,
-            DecisionTunables = decisionTunables,
             AllVars = vars,
             SpecConstants = SpecNumericConstants(spec, verify),
             Domains = domains
@@ -796,6 +812,7 @@ public static class TlaEmitter
         sb.AppendLine("  /\\ agentSteps = 0");
         sb.AppendLine("  /\\ correlationCostCents = 0");
         sb.AppendLine("  /\\ correlationTokens = 0");
+        if (hasTunables) sb.AppendLine("  /\\ tunables \\in TunableSpace");
         if (hasReentrant) sb.AppendLine("  /\\ suspended = {}");
         if (useStepParity) sb.AppendLine("  /\\ stepParity = 0");
         if (TracksContractViolations(spec)) sb.AppendLine($"  /\\ {ContractViolationVar} = \"\"");
@@ -1143,19 +1160,6 @@ public static class TlaEmitter
                 var argsList = ld.Args.Select((arg, i) => dec is not null && i < dec.Params.Count
                     ? RenderAs(arg, TypeOfDecl(dec.Params[i].TypeName), ctx, $"argument {dec.Params[i].Name} of decision {dec.Name}")
                     : RenderExpr(arg, ctx)).ToList();
-                var tunInfo = env.DecisionTunables.GetValueOrDefault(ld.DecisionName);
-                if (tunInfo is not null && tunInfo.Tunables.Count > 0)
-                {
-                    var tQuants = new List<string>();
-                    foreach (var tun in tunInfo.Tunables)
-                    {
-                        var tv = Fresh("_ao_tv_");
-                        var vals = new[] { tun.MinVal, tun.DefaultVal, tun.MaxVal }.Select(v => ScaleExact(v, FloatScale, "tunable value")).Distinct();
-                        tQuants.Add($"{tv} \\in {{{string.Join(", ", vals)}}}");
-                        argsList.Add(tv);
-                    }
-                    return $"{indent}\\E {string.Join(", ", tQuants)} :\n{indent}  LET {ssa} == Decision_{ld.DecisionName}({string.Join(", ", argsList)}) IN\n{Next(np, indent + "    ")}";
-                }
                 return $"{indent}LET {ssa} == Decision_{ld.DecisionName}({string.Join(", ", argsList)}) IN\n{Next(np, indent + "  ")}";
             }
 
@@ -1509,8 +1513,7 @@ public static class TlaEmitter
     private static string RenderDecisionBody(
         DecisionDecl d,
         ExprRenderContext ctx,
-        Dictionary<string, DecisionDecl> decisionByName,
-        Dictionary<string, DecisionTunableInfo> decisionTunables)
+        Dictionary<string, DecisionDecl> decisionByName)
     {
         if (d.HitPolicy == "utility" && d.Utility is not null)
             return RenderUtility(d, ctx);
@@ -1530,9 +1533,7 @@ public static class TlaEmitter
         {
             if (d.Protocol.ApproversDecisionName is { } innerName && decisionByName.TryGetValue(innerName, out var inner))
             {
-                // The runtime evaluates the approver decision with the same named arguments and default tunables.
-                var args = inner.Params.Select(p => d.Params.Any(op => op.Name == p.Name) ? SafeId(p.Name) : "\"\"")
-                    .Concat(decisionTunables[inner.Name].Tunables.Select(t => ScaleExact(t.DefaultVal, FloatScale, $"tunable default in decision {inner.Name}").ToString(CultureInfo.InvariantCulture)));
+                var args = inner.Params.Select(p => d.Params.Any(op => op.Name == p.Name) ? SafeId(p.Name) : "\"\"");
                 return $"Decision_{inner.Name}({string.Join(", ", args)})";
             }
             return "{" + string.Join(", ", d.Protocol.StaticApprovers.Select(Quote)) + "}";
