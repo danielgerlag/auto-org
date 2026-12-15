@@ -216,6 +216,36 @@ public sealed class EngineDifferentialFuzzTests
     }
 
     [Fact]
+    public void BruteForceDomains_KeepNegativeLiteralsAndSaturateLargeProducts()
+    {
+        var fields = string.Join(", ", Enumerable.Range(0, 20).Select(i => $"f{i}: Int"));
+        var src = $$"""
+            org Wide version "1.0" {
+              msg W(id: Id, {{fields}})
+              actor A keyed_by(id: Id) {
+                state { c: Int = 0 }
+                on m: W from Env { if m.f0 == -40 { c = 1 } }
+              }
+              verify V {
+                bounds { Id: {"K1"} }
+                world_emit Env : W -> A
+                invariant I: always forall a in A: a.c == 0
+              }
+            }
+            """;
+        var spec = AorgParser.Parse(src);
+        var verify = spec.Verifications[0];
+        var d = new BruteForceDomains(spec, verify);
+        var msg = spec.Messages[0];
+        Assert.Superset(new HashSet<long> { -41, -40, -39 },
+            d.MessageFieldDomain(msg, msg.Fields.First(f => f.Name == "f0")).Select(Convert.ToInt64).ToHashSet());
+
+        // 20 fields of more than ten values each: the product must saturate instead of wrapping around.
+        Assert.Equal(long.MaxValue, d.LargestProduct());
+        Assert.Null(BruteForceDomains.Fitting(spec, verify, 160));
+    }
+
+    [Fact]
     public async Task FixedSeeds_AllEnginesAgree()
     {
         // The brute-force oracle runs on these seeds with a short TLC budget (`AORG_FUZZ_BRUTEFORCE=0` turns it off).

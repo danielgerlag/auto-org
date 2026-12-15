@@ -93,9 +93,10 @@ public sealed class BruteForceDomains : ITlaValueDomains
     /// <summary>The size of the largest set of payloads or judge cells the emitter enumerates with these domains.</summary>
     public long LargestProduct()
     {
+        static long Times(long a, long b) => b > 0 && a > long.MaxValue / b ? long.MaxValue : a * b;
         var msgs = _spec.Messages.ToDictionary(m => m.Name, StringComparer.Ordinal);
         long largest = 1;
-        long Product(MsgDecl m) => m.Fields.Aggregate(1L, (acc, f) => Math.Min(long.MaxValue / 4, acc * Math.Max(1, MessageFieldDomain(m, f).Count)));
+        long Product(MsgDecl m) => m.Fields.Aggregate(1L, (acc, f) => Times(acc, Math.Max(1, MessageFieldDomain(m, f).Count)));
         foreach (var w in _verify.ExternalEmits)
             if (msgs.TryGetValue(w.MsgType, out var m)) largest = Math.Max(largest, Product(m));
         foreach (var ag in _spec.Agents)
@@ -106,14 +107,13 @@ public sealed class BruteForceDomains : ITlaValueDomains
             long cells = 2;
             foreach (var q in j.Questions)
             {
-                cells *= q switch
+                cells = Times(cells, q switch
                 {
                     NoulQuestion nq => JudgeProbabilitySamples(j.Name, nq.Name, nq.Name).Count,
-                    ChoiceQuestion cq => cq.Options.Count * JudgeProbabilitySamples(j.Name, $"{cq.Name}.confidence", "confidence").Count,
+                    ChoiceQuestion cq => Times(cq.Options.Count, JudgeProbabilitySamples(j.Name, $"{cq.Name}.confidence", "confidence").Count),
                     ScoreQuestion sq => Math.Max(1, sq.Levels.Count),
                     _ => 2
-                };
-                cells = Math.Min(cells, long.MaxValue / 64);
+                });
             }
             largest = Math.Max(largest, cells);
         }
@@ -267,6 +267,11 @@ public sealed class BruteForceDomains : ITlaValueDomains
             case LiteralExpr { Value: string s }: _strLits.Add(s); break;
             case LiteralExpr { Value: { } v } when v is not bool && ExprEvaluator.IsNumeric(v): _numLits.Add(ExprEvaluator.ToDouble(v)); break;
             case TunableExpr t: _numLits.Add(t.MinVal); _numLits.Add(t.DefaultVal); _numLits.Add(t.MaxVal); break;
+            // The parser reads `-40` as a negation of the literal 40.
+            case UnaryExpr { Op: "-", Operand: LiteralExpr { Value: { } nv } } when nv is not bool && ExprEvaluator.IsNumeric(nv):
+                _numLits.Add(-ExprEvaluator.ToDouble(nv));
+                _numLits.Add(ExprEvaluator.ToDouble(nv));
+                break;
             case UnaryExpr u: Scan(u.Operand); break;
             case BinaryExpr b: Scan(b.Left); Scan(b.Right); break;
             case CallExpr c: foreach (var a in c.Args) Scan(a); break;

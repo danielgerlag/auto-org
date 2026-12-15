@@ -19,7 +19,7 @@ status=0
 for module in "${modules[@]}"; do
   log="$(mktemp)"
   start=$(date +%s)
-  if "$tlapm" --cleanfp --threads "${TLAPM_THREADS:-4}" "$module" >"$log" 2>&1 \
+  if "$tlapm" --cleanfp --strict --threads "${TLAPM_THREADS:-4}" "$module" >"$log" 2>&1 \
       && summary="$(grep -E 'All [0-9]+ obligations? proved' "$log")"; then
     echo "$module: ${summary#*\[INFO\]: } ($(( $(date +%s) - start ))s)"
   else
