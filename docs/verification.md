@@ -208,9 +208,9 @@ aorg verify examples/EnterpriseOrderFlow/order-flow.aorg --backend induction   #
 
 ```text
 [PROVE]  SimpleSupportDesk — unbounded proofs (solver: z3 (/usr/local/bin/z3))
-[INDUCT] RefundGateActor.HighRefundRequiresManager: PROVED (outside the fuzz-validated fragment; does not count toward strict_formal) ...
+[INDUCT] RefundGateActor.HighRefundRequiresManager: PROVED (fuzz-validated fragment) ...
   Declarations: SupportGuarantees.HighRefundRequiresManager
-[OK]     1/1 obligation(s) proven unboundedly; 0 fuzz-validated; 0 property(ies) bounded-only ...
+[OK]     1/1 obligation(s) proven unboundedly; 1 fuzz-validated; 0 property(ies) bounded-only ...
 ```
 
 Options: `--depth N` (real-bug search depth, default 3), `--no-strengthen`, `--propose-cmd "<cmd>"`, `--timeout-ms N` (default 30000) and `--json`.
@@ -257,7 +257,7 @@ Some inputs are handled conservatively instead of trusted:
 - A predicate whose evaluation fails (overflow, a non-finite or non-numeric operand) does not hold.
 - `migrate` blocks are not checked against invariants.
 
-Everything else is an over-approximation of the runtime: turns that the runtime rolls back (failed `require`/`stash_until`/`ensures`, evaluation errors) leave the state unchanged and are pruned or replaced by unconstrained values. Proofs are as strong as the solver: every UNSAT is checked against a satisfiable encoding, and `AORG_SMT_LOG=<file>` records every SMT-LIB2 command so obligations can be re-checked with another solver.
+Everything else is an over-approximation of the runtime: turns that the runtime rolls back (failed `require`/`stash_until`/`ensures`, evaluation errors) leave the state unchanged and are pruned or replaced by unconstrained values. `AORG_SMT_LOG=<file>` records the raw interactive SMT-LIB2 session for debugging. For standalone problems with expected results, see [Checking SMT artifacts](#checking-smt-artifacts).
 
 ### Counterexamples to induction, strengthening, and real bugs
 
@@ -316,6 +316,46 @@ Legacy tag-only `assumes: [X]` / `guarantees: [X]` keep working for `aorg verify
 
 The .NET verifier has no native dependency: it emits SMT-LIB2 and drives a solver process. It uses, in order, `AORG_SMT_SOLVER` (path to `z3`, `cvc5` or a Python with `z3-solver`; `none` disables), `z3` on `PATH`, `cvc5` on `PATH`, then a Python on `PATH` with `pip install z3-solver`. Without a solver `aorg prove` fails with an explicit `UNAVAILABLE` result — it never reports a pass.
 
+### Checking SMT artifacts
+
+Use a **new directory** for each export. For example, with Z3 and cvc5 on `PATH`:
+
+```sh
+AORG_SMT_SOLVER=z3 aorg prove examples/EnterpriseOrderFlow/order-flow.aorg --emit-smt order-smt
+AORG_SMT_SOLVER=cvc5 aorg prove examples/EnterpriseOrderFlow/order-flow.aorg --check-smt order-smt
+```
+
+This is **solver replay**, or a cross-check when the solvers differ, **not proof checking**. Both commands run direct induction from the supplied definition. The checker regenerates the full package and compares the files byte for byte. It never takes a command, path, SMT input or expected result from the manifest. Use the same verifier build and a trusted tool `PATH`. `manifest.json` (`aorg-smt-v1`) binds the parsed definition's `ir_sha256` to the ordered obligation subjects, sites, expected results and SHA-256 digests. This gives integrity relative to regeneration, not a signature or proof of provenance.
+
+Each invariant group (joint induction per actor), guarantee emit site and assumption/exporter pair has two standalone `.smt2` files. First the premises, including enabled hypotheses or peer guarantees, must be **SAT**. Adding a possible violation must give **UNSAT**. This rejects inconsistent premises even when the implication alone would pass; it does not establish reachability of every handler or emit. For example, run `cvc5 order-smt/0000-sat.smt2` and `cvc5 order-smt/0001-unsat.smt2` on your own export. Individual files do not establish completeness.
+
+Artifact mode disables lemma search and rejects `--propose-cmd`. If an invariant needs strengthening, add the suggested lemmas as explicit invariants first. A failed, unknown, unsupported or query-free induction obligation prevents export; bounded-only properties and tag-only notes are outside the package. The artifact options also work with `verify --backend induction`. They do not change certificate policy or proof tiers. With `--json`, stdout remains the induction report; check the exit code and the `[SMT]` message on stderr for the artifact result.
+
+**Independent UNSAT proof checking.** Put `cvc5` and `carcara` on `PATH` (tested with [cvc5 1.5.0](https://github.com/cvc5/cvc5/releases/tag/cvc5-1.5.0) and [Carcara 1.1.0](https://github.com/ufmg-smite/carcara/releases/tag/carcara-1.1.0) **with the `aorg` root check below**). Save this Boolean example as `latch.aorg`:
+
+```aorg
+org Latch version "1.0.0" {
+  msg Close(id: Id, locked: Bool)
+  actor Gate keyed_by(id: Id) {
+    state { closed: Bool = true }
+    on m: Close from Client { require m.locked closed = m.locked }
+  }
+  verify V {
+    world_emit Client : Close -> Gate
+    invariant Safe: always forall g in Gate: g.closed
+  }
+}
+```
+
+```sh
+aorg prove latch.aorg --emit-smt latch-smt --alethe
+aorg prove latch.aorg --check-smt latch-smt --alethe
+```
+
+Use `aorg prove <spec.aorg> --check-smt <dir> --alethe`, **not Carcara 1.1.0 alone**. Even `--strict` in that release can count a contradiction local to a subproof as a refutation of the input. On both export and check, `aorg` accepts only flat `assume` and `step` commands, and requires the final command to conclude the empty clause at the root (`(step ID (cl) :rule ...)`). Anchors, quoted symbols, strings, comments, non-ASCII text and other commands are unsupported. Even valid nested derivations are rejected.
+
+`--alethe` adds cvc5 proof production at export. Both commands require Carcara to exit zero and print exactly `valid` for each proof against the regenerated problem. A missing tool or proof, `holey` (even with exit zero), unsupported rule, timeout or mismatch fails; there is no fallback to replay. Many arithmetic, floating-point, array and even Boolean rewrites may not have complete Alethe support. Checking an existing proof requires Carcara and a replay solver, not necessarily cvc5. SAT is always solver-checked. Carcara checks the UNSAT derivations, not the `.aorg` encoding, concrete initial-state evaluation, induction argument or runtime semantics.
+
 ---
 
 ## Proof-carrying bundles: certificates and trust
@@ -361,7 +401,9 @@ The tier is derived, never chosen. A certificate is `strict_formal` only when ev
 
 Only a proved, fuzz-validated inductive invariant discharges bounded vacuity of the same invariant. It cannot establish temporal progress. Unbounded results never replace a property's bounded result, and a violated result always blocks.
 
-**Completed engines are not a list of successful obligations.** For example, `aorg build examples/SimpleSupportDesk/desk.aorg --strict --backend induction` can issue `strict_formal` on the exhaustive finite result. The original desk invariant is also proved by induction, but `Set<Role>` state and memory appends are outside the fuzz-validated fragment. Change only `pending_usd: Int` to `pending_usd: Int64` in a copy: `prove` reports `UNSUPPORTED` and exits nonzero. The build can still report `bfs+induction` with **zero unbounded proofs**: induction completed and skipped the unsupported obligation. The certificate keeps `result: "skipped"` and adds `inductionStatus` and `detail` for diagnosis. A missing solver is different: the requested engine did not complete, so a strict build fails.
+**Completed engines are not a list of successful obligations.** `aorg build examples/SimpleSupportDesk/desk.aorg --strict --backend induction` reports both an exhaustive finite proof and a fuzz-validated unbounded proof. The fragment covers `Set<Role>` state and memory appends. Add `enum Kind { A, B }` inside the `org` block in a copy: induction still proves the invariant, but the enum puts the spec outside the fragment. The unbounded proof no longer counts toward `strict_formal`; the finite proof still qualifies.
+
+In a fresh copy, change only `pending_usd: Int` to `pending_usd: Int64`. `aorg prove` reports `UNSUPPORTED` and exits nonzero. The strict build can still report `bfs+induction` with **zero unbounded proofs**: induction completed and skipped the unsupported obligation. The certificate records `result: "skipped"` with `inductionStatus` and `detail` for diagnosis. A missing solver is different: the requested engine did not complete, so a strict build fails.
 
 ### Certificate format
 
