@@ -697,6 +697,24 @@ public sealed partial class IngressInboxTests
         Assert.Equal(0, docs.Count);
     }
 
+    [Fact]
+    public async Task DocumentStore_KeepsLargeOutputChunksWhileTheOutputLives_AndPurgesThemWithIt()
+    {
+        var docs = new InMemoryInboxDocumentStore();
+        var clock = new ManualClock();
+        var store = new DocumentInboxStore(docs, timeProvider: clock);
+        var text = new string('x', 1024 * 1024 - 32);
+        await store.AppendOutputAsync("out", new InboxOutput("o-1", "corr", "Echo", "Echoed", new Dictionary<string, object?> { ["text"] = text }, clock.Now, "root"));
+
+        clock.Now += TimeSpan.FromHours(2);
+        Assert.Equal(0, await store.PurgeExpiredAsync(TimeSpan.FromDays(1), 100));
+        Assert.Equal(text, (await store.ListOutputsAsync("out", "corr", DateTimeOffset.MinValue)).Single().Payload["text"]);
+
+        clock.Now += TimeSpan.FromDays(2);
+        Assert.Equal(1, await store.PurgeExpiredAsync(TimeSpan.FromDays(1), 100));
+        Assert.Equal(0, docs.Count);
+    }
+
     private sealed class InterleavingDocs(IInboxDocumentStore inner) : IInboxDocumentStore
     {
         public Func<IReadOnlyList<InboxDocumentOp>, Task>? BeforeBatch { get; set; }
@@ -833,6 +851,7 @@ public sealed partial class IngressInboxTests
         Assert.True(string.CompareOrdinal(DocumentInboxStore.SlotId(lk, 8), DocumentInboxStore.SlotId(lk, 7)) < 0);
         Assert.Equal("b1ee7e9705a211e05e5433549e07f2b4|p|61ddabbff1eb14c794985b3ff77ff0b7", DocumentInboxStore.PayloadPk("Org", "env-1"));
         Assert.Equal("p:ab:0003", DocumentInboxStore.PayloadChunkId("ab", 3));
+        Assert.Equal("b1ee7e9705a211e05e5433549e07f2b4|op|61ddabbff1eb14c794985b3ff77ff0b7", DocumentInboxStore.OutputPayloadPk("Org", "env-1"));
         Assert.Equal(["aaa", "😀b"], DocumentInboxStore.SplitUtf16("aaa😀b", 4));
         var payloadJson = InboxEntryCodec.SerializePayload(new Dictionary<string, object?> { ["t"] = "東<&>'+\"\\😀", ["f"] = 1.0, ["n"] = 2 });
         Assert.Equal("{\"t\":\"東<&>'+\\\"\\\\\\uD83D\\uDE00\",\"f\":1.0,\"n\":2}", payloadJson);

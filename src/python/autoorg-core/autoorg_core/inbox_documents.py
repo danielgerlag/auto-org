@@ -294,6 +294,11 @@ class DocumentInboxStore(InboxStore):
         return f"{_hash(scope)}|p|{_hash(envelope_id)}"
 
     @staticmethod
+    def output_payload_pk(scope: str, envelope_id: str) -> str:
+        """Partition of an output's out-of-line payload chunks (same chunk layout as `payload_pk`)."""
+        return f"{_hash(scope)}|op|{_hash(envelope_id)}"
+
+    @staticmethod
     def payload_chunk_id(payload_hash: str, index: int) -> str:
         """Content-addressed, so a retried or duplicate admission rewrites the same chunks."""
         return f"p:{payload_hash}:{index:04d}"
@@ -305,8 +310,12 @@ class DocumentInboxStore(InboxStore):
 
     @classmethod
     def _out_of_line(cls, e: InboxEntry) -> tuple[str, list[str]] | None:
-        """The payload's hash and chunks when its JSON is too long to stay in the entry document; None when inline."""
-        text = serialize_payload(e.envelope.payload)
+        return cls._out_of_line_payload(e.envelope.payload)
+
+    @classmethod
+    def _out_of_line_payload(cls, payload: dict[str, Any]) -> tuple[str, list[str]] | None:
+        """The payload's hash and chunks when its JSON is too long to stay in its entry or output document; None when inline."""
+        text = serialize_payload(payload)
         if utf16_len(text) <= cls.INLINE_PAYLOAD_MAX:
             return None
         return _hash(text), split_utf16(text, cls.PAYLOAD_CHUNK_CHARS)
@@ -324,28 +333,45 @@ class DocumentInboxStore(InboxStore):
                 "expiresAtMs": e.expires_at_ms or 0, "payloadHash": payload[0] if payload else "",
                 "payloadChunks": len(payload[1]) if payload else 0, "json": serialize_entry(stored)}
 
-    def _write_payload(self, e: InboxEntry) -> None:
-        """Writes an out-of-line payload's chunks (idempotent upserts) before the admission reserves its envelope id."""
-        payload = self._out_of_line(e)
-        if payload is None:
-            return
+    def _write_chunks(self, pk: str, payload: tuple[str, list[str]], owner: dict[str, Any]) -> None:
+        """Writes an out-of-line payload's chunks (idempotent upserts) before the document that names them. `owner`
+        identifies that document: an entry by scope and envelope id, an output also by correlation id and `output = True`."""
         payload_hash, chunks = payload
-        pk = self.payload_pk(e.scope, e.envelope_id)
         for i, data in enumerate(chunks):
             self._docs.try_batch(pk, [("upsert", self.payload_chunk_id(payload_hash, i), {
-                "kind": "payload", "scope": e.scope, "envelopeId": e.envelope_id, "payloadHash": payload_hash, "index": i,
-                "createdAtMs": self._now(), "data": data})])
+                **owner, "kind": "payload", "payloadHash": payload_hash, "index": i, "createdAtMs": self._now(), "data": data})])
 
-    def _drop_payload(self, scope: str, envelope_id: str, payload_hash: str) -> None:
+    def _write_payload(self, e: InboxEntry) -> None:
+        """Writes an out-of-line payload's chunks before the admission reserves its envelope id."""
+        payload = self._out_of_line(e)
+        if payload is not None:
+            self._write_chunks(self.payload_pk(e.scope, e.envelope_id), payload, {"scope": e.scope, "envelopeId": e.envelope_id})
+
+    def _drop_chunks(self, pk: str, payload_hash: str) -> None:
         if not payload_hash:
             return
         prefix = f"p:{payload_hash}:"
-        for d in self._docs.query(pk=self.payload_pk(scope, envelope_id), id_from=prefix, id_to=prefix[:-1] + ";"):
+        for d in self._docs.query(pk=pk, id_from=prefix, id_to=prefix[:-1] + ";"):
             self._docs.try_batch(d.pk, [("delete", d.id, d.etag)])
 
+    def _drop_payload(self, scope: str, envelope_id: str, payload_hash: str) -> None:
+        self._drop_chunks(self.payload_pk(scope, envelope_id), payload_hash)
+
+    def _read_chunks(self, pk: str, payload_hash: str, count: int, owner: str) -> str:
+        """The JSON of an out-of-line payload, checked against its hash and chunk count."""
+        prefix = f"p:{payload_hash}:"
+        chunks = self._docs.query(pk=pk, id_from=prefix, id_to=prefix[:-1] + ";")
+        text = "".join(c.str("data") for c in chunks)
+        if len(chunks) != count or _hash(text) != payload_hash:
+            raise ValueError(f"Inbox {owner} has {len(chunks)} of {count} payload chunks.")
+        return text
+
     def _payload_referenced(self, chunk: InboxDocument) -> bool:
-        """Whether a payload chunk still belongs to its envelope's stored entry."""
+        """Whether a payload chunk still belongs to its envelope's stored entry or output."""
         scope, envelope_id = chunk.str("scope"), chunk.str("envelopeId")
+        if chunk.bool("output"):
+            output = self._docs.read(self.output_pk(scope, chunk.str("correlationId")), self.output_id(envelope_id))
+            return output is not None and output.str("payloadHash") == chunk.str("payloadHash")
         index = self._docs.read(self.envelope_pk(scope, envelope_id), "env")
         if index is None:
             return False
@@ -358,12 +384,7 @@ class DocumentInboxStore(InboxStore):
         count = d.int("payloadChunks")
         if count == 0:
             return e
-        payload_hash = d.str("payloadHash")
-        prefix = f"p:{payload_hash}:"
-        chunks = self._docs.query(pk=self.payload_pk(e.scope, e.envelope_id), id_from=prefix, id_to=prefix[:-1] + ";")
-        text = "".join(c.str("data") for c in chunks)
-        if len(chunks) != count or _hash(text) != payload_hash:
-            raise ValueError(f"Inbox entry '{e.envelope_id}' has {len(chunks)} of {count} payload chunks.")
+        text = self._read_chunks(self.payload_pk(e.scope, e.envelope_id), d.str("payloadHash"), count, f"entry '{e.envelope_id}'")
         return replace(e, envelope=replace(e.envelope, payload=json.loads(text)))
 
     @staticmethod
@@ -797,14 +818,31 @@ class DocumentInboxStore(InboxStore):
         raise self._contended("delete")
 
     def append_output(self, scope: str, output: InboxOutput) -> None:
+        """Like an entry's, an output payload too long for one document goes to chunks first, named by
+        `payloadHash`/`payloadChunks`."""
+        payload = self._out_of_line_payload(output.payload)
+        if payload is not None:
+            self._write_chunks(self.output_payload_pk(scope, output.envelope_id), payload, {
+                "scope": scope, "envelopeId": output.envelope_id, "correlationId": output.correlation_id, "output": True})
+        stored = output if payload is None else replace(output, payload={})
         self._docs.try_batch(self.output_pk(scope, output.correlation_id), [("create", self.output_id(output.envelope_id), {
             "kind": "output", "scope": scope, "envelopeId": output.envelope_id, "correlationId": output.correlation_id,
-            "emittedAtMs": output.emitted_at_ms, "json": serialize_output(output)})])
+            "emittedAtMs": output.emitted_at_ms, "payloadHash": payload[0] if payload else "",
+            "payloadChunks": len(payload[1]) if payload else 0, "json": serialize_output(stored)})])
+
+    def _load_output(self, d: InboxDocument) -> InboxOutput:
+        output = parse_output(d.str("json"))
+        count = d.int("payloadChunks")
+        if count == 0:
+            return output
+        text = self._read_chunks(self.output_payload_pk(d.str("scope"), output.envelope_id), d.str("payloadHash"), count,
+                                 f"output '{output.envelope_id}'")
+        return replace(output, payload=json.loads(text))
 
     def list_outputs(self, scope: str, correlation_id: str, since_ms: int) -> list[InboxOutput]:
         docs = self._docs.query(pk=self.output_pk(scope, correlation_id), id_from="o:", id_to="o;",
                                 filters=(("emittedAtMs", "ge", since_ms),))
-        outputs = [parse_output(d.str("json")) for d in docs if d.str("scope") == scope and d.str("correlationId") == correlation_id]
+        outputs = [self._load_output(d) for d in docs if d.str("scope") == scope and d.str("correlationId") == correlation_id]
         return sorted(outputs, key=lambda o: (o.emitted_at_ms, _ordinal(o.envelope_id)))
 
     def sweep_handed_off(self, scope: str, older_than_sec: float, retention_sec: float) -> int:
@@ -843,6 +881,7 @@ class DocumentInboxStore(InboxStore):
             cutoff = now - _ms(output_retention_sec)
             for d in self._docs.query(filters=(("kind", "eq", "output"), ("emittedAtMs", "le", cutoff)), take=max_count - removed):
                 if self._docs.try_batch(d.pk, [("delete", d.id, d.etag)]):
+                    self._drop_chunks(self.output_payload_pk(d.str("scope"), d.str("envelopeId")), d.str("payloadHash"))
                     removed += 1
         if removed < max_count:
             # Chunks no stored entry references: written by an admission that then lost a conflict or crashed.

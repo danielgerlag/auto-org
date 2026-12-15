@@ -55,6 +55,10 @@ def admit_big(store, envelope_id: str) -> None:
     env = OrgEnvelope(envelope_id, f"c-{envelope_id}", "Client", "Counter", "Ping", {"text": big_text(), "n": 1})
     entry = InboxEntry(BIG_SCOPE, env, "B", 0, InboxAdmission(now_ms(), "python-pod", body(envelope_id)), hash_receipt(envelope_id))
     assert store.try_admit(entry, InboxLimits(10, 10)).decision == InboxAdmitDecision.ADMITTED
+    # A 1 MiB echo of it as an output (`AdmitBig` in .NET).
+    from autoorg_core.ingress_inbox import InboxOutput
+    store.append_output(BIG_SCOPE, InboxOutput(f"out-{envelope_id}", f"c-{envelope_id}", "Counter", "Echoed",
+                                               {"text": big_text(), "n": 1}, now_ms(), envelope_id))
 
 
 def check_big(store, backend: str, envelope_id: str) -> None:
@@ -65,6 +69,8 @@ def check_big(store, backend: str, envelope_id: str) -> None:
         from autoorg_core.ingress_inbox import serialize_payload, sha256_hex
         doc = store._docs.read(store.lane_pk(BIG_SCOPE, "B"), store.entry_id(envelope_id))
         assert doc.str("payloadHash") == sha256_hex(serialize_payload(entry.envelope.payload))[:32], "payload JSON differs between runtimes"
+    (output,) = store.list_outputs(BIG_SCOPE, f"c-{envelope_id}", 0)
+    assert (output.payload, output.root_envelope_id) == ({"text": big_text(), "n": 1}, envelope_id), f"1 MiB output of {envelope_id}"
 
 
 def python_phase(directory: Path, backend: str) -> None:
@@ -104,8 +110,8 @@ def python_phase(directory: Path, backend: str) -> None:
             admit_big(store, "big-python")
         finally:
             store.close()
-    print(f"Python inbox interop dispatch ({backend}): drained 3 .NET-admitted entries in FIFO order, read a 1 MiB .NET entry, "
-          "and admitted 3 entries plus a 1 MiB one for .NET.", flush=True)
+    print(f"Python inbox interop dispatch ({backend}): drained 3 .NET-admitted entries in FIFO order, read a 1 MiB .NET entry and output, "
+          "and admitted 3 entries plus a 1 MiB one (and output) for .NET.", flush=True)
 
 
 def python_check(backend: str) -> None:

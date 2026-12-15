@@ -202,6 +202,8 @@ public sealed class DocumentInboxStore : IInboxStore
     public static string OutputId(string envelopeId) => "o:" + Hash(envelopeId);
     /// <summary>Partition of an envelope's out-of-line payload chunks (<see cref="PayloadChunkId"/>).</summary>
     public static string PayloadPk(string scope, string envelopeId) => $"{Hash(scope)}|p|{Hash(envelopeId)}";
+    /// <summary>Partition of an output's out-of-line payload chunks (same chunk layout as <see cref="PayloadPk"/>).</summary>
+    public static string OutputPayloadPk(string scope, string envelopeId) => $"{Hash(scope)}|op|{Hash(envelopeId)}";
     /// <summary>Content-addressed, so a retried or duplicate admission rewrites the same chunks.</summary>
     public static string PayloadChunkId(string payloadHash, int index) => $"p:{payloadHash}:{index.ToString("D4", CultureInfo.InvariantCulture)}";
     /// <summary>Payload JSON longer than this many UTF-16 code units is stored out of the lane batch, in payload chunks.</summary>
@@ -254,12 +256,14 @@ public sealed class DocumentInboxStore : IInboxStore
 
     private sealed record OutOfLinePayload(string Hash, List<string> Chunks);
 
-    /// <summary>The payload's chunks when its JSON is too long to stay in the entry document; null when it stays inline.</summary>
-    private static OutOfLinePayload? OutOfLine(InboxEntry e)
+    /// <summary>The payload's chunks when its JSON is too long to stay in its entry or output document; null when it stays inline.</summary>
+    private static OutOfLinePayload? OutOfLine(IReadOnlyDictionary<string, object?> payload)
     {
-        var json = InboxEntryCodec.SerializePayload(e.Envelope.Payload);
+        var json = InboxEntryCodec.SerializePayload(payload);
         return json.Length > InlinePayloadMax ? new(Hash(json), SplitUtf16(json, PayloadChunkChars)) : null;
     }
+
+    private static OutOfLinePayload? OutOfLine(InboxEntry e) => OutOfLine(e.Envelope.Payload);
 
     /// <summary>An out-of-line payload leaves <c>envelope.payload</c> empty in <c>json</c> and names its chunks in <c>payloadHash</c>/<c>payloadChunks</c>.</summary>
     private static Dictionary<string, object?> EntryFields(InboxEntry e)
@@ -276,31 +280,59 @@ public sealed class DocumentInboxStore : IInboxStore
         };
     }
 
-    /// <summary>Writes an out-of-line payload's chunks (idempotent upserts) before the admission reserves its envelope id.</summary>
-    private async Task WritePayloadAsync(InboxEntry e, CancellationToken ct)
+    /// <summary>
+    /// Writes an out-of-line payload's chunks (idempotent upserts) before the document that names them. <paramref name="owner"/>
+    /// identifies that document: an entry by scope and envelope id, an output also by correlation id and <c>output = true</c>.
+    /// </summary>
+    private async Task WriteChunksAsync(string pk, OutOfLinePayload payload, IReadOnlyDictionary<string, object?> owner, CancellationToken ct)
     {
-        if (OutOfLine(e) is not { } payload) return;
-        var pk = PayloadPk(e.Scope, e.EnvelopeId);
         for (var i = 0; i < payload.Chunks.Count; i++)
-            await _docs.TryBatchAsync(pk, [InboxDocumentOp.Upsert(PayloadChunkId(payload.Hash, i), new Dictionary<string, object?>
+        {
+            var fields = new Dictionary<string, object?>(owner)
             {
-                ["kind"] = "payload", ["scope"] = e.Scope, ["envelopeId"] = e.EnvelopeId, ["payloadHash"] = payload.Hash, ["index"] = (long)i,
-                ["createdAtMs"] = NowMs, ["data"] = payload.Chunks[i]
-            })], ct).ConfigureAwait(false);
+                ["kind"] = "payload", ["payloadHash"] = payload.Hash, ["index"] = (long)i, ["createdAtMs"] = NowMs, ["data"] = payload.Chunks[i]
+            };
+            await _docs.TryBatchAsync(pk, [InboxDocumentOp.Upsert(PayloadChunkId(payload.Hash, i), fields)], ct).ConfigureAwait(false);
+        }
     }
 
-    private async Task DropPayloadAsync(string scope, string envelopeId, string payloadHash, CancellationToken ct)
+    /// <summary>Writes an out-of-line payload's chunks before the admission reserves its envelope id.</summary>
+    private Task WritePayloadAsync(InboxEntry e, CancellationToken ct)
+        => OutOfLine(e) is { } payload
+            ? WriteChunksAsync(PayloadPk(e.Scope, e.EnvelopeId), payload, new Dictionary<string, object?> { ["scope"] = e.Scope, ["envelopeId"] = e.EnvelopeId }, ct)
+            : Task.CompletedTask;
+
+    private async Task DropChunksAsync(string pk, string payloadHash, CancellationToken ct)
     {
         if (payloadHash.Length == 0) return;
         var prefix = $"p:{payloadHash}:";
-        foreach (var d in await _docs.QueryAsync(new InboxDocumentQuery(Pk: PayloadPk(scope, envelopeId), IdFrom: prefix, IdTo: Next(prefix)), ct).ConfigureAwait(false))
+        foreach (var d in await _docs.QueryAsync(new InboxDocumentQuery(Pk: pk, IdFrom: prefix, IdTo: Next(prefix)), ct).ConfigureAwait(false))
             await _docs.TryBatchAsync(d.Pk, [InboxDocumentOp.Delete(d.Id, d.ETag)], ct).ConfigureAwait(false);
     }
 
-    /// <summary>Whether a payload chunk still belongs to its envelope's stored entry.</summary>
+    private Task DropPayloadAsync(string scope, string envelopeId, string payloadHash, CancellationToken ct)
+        => DropChunksAsync(PayloadPk(scope, envelopeId), payloadHash, ct);
+
+    /// <summary>The JSON of an out-of-line payload, checked against its hash and chunk count.</summary>
+    private async Task<string> ReadChunksAsync(string pk, string payloadHash, long count, string owner, CancellationToken ct)
+    {
+        var prefix = $"p:{payloadHash}:";
+        var chunks = await _docs.QueryAsync(new InboxDocumentQuery(Pk: pk, IdFrom: prefix, IdTo: Next(prefix)), ct).ConfigureAwait(false);
+        var json = string.Concat(chunks.Select(c => c.Str("data")));
+        if (chunks.Count != count || Hash(json) != payloadHash)
+            throw new InvalidDataException($"Inbox {owner} has {chunks.Count} of {count} payload chunks.");
+        return json;
+    }
+
+    /// <summary>Whether a payload chunk still belongs to its envelope's stored entry or output.</summary>
     private async Task<bool> PayloadReferencedAsync(InboxDocument chunk, CancellationToken ct)
     {
         var (scope, envelopeId) = (chunk.Str("scope"), chunk.Str("envelopeId"));
+        if (chunk.Bool("output"))
+        {
+            var output = await _docs.ReadAsync(OutputPk(scope, chunk.Str("correlationId")), OutputId(envelopeId), ct).ConfigureAwait(false);
+            return output is not null && output.Str("payloadHash") == chunk.Str("payloadHash");
+        }
         var index = await _docs.ReadAsync(EnvelopePk(scope, envelopeId), EnvelopeIndexId, ct).ConfigureAwait(false);
         if (index is null) return false;
         var entry = await _docs.ReadAsync(LanePk(scope, index.Str("laneKey")), EntryId(envelopeId), ct).ConfigureAwait(false);
@@ -335,12 +367,7 @@ public sealed class DocumentInboxStore : IInboxStore
         var e = InboxEntryCodec.Parse(d.Str("json"));
         var count = d.Long("payloadChunks");
         if (count == 0) return e;
-        var hash = d.Str("payloadHash");
-        var prefix = $"p:{hash}:";
-        var chunks = await _docs.QueryAsync(new InboxDocumentQuery(Pk: PayloadPk(e.Scope, e.EnvelopeId), IdFrom: prefix, IdTo: Next(prefix)), ct).ConfigureAwait(false);
-        var json = string.Concat(chunks.Select(c => c.Str("data")));
-        if (chunks.Count != count || Hash(json) != hash)
-            throw new InvalidDataException($"Inbox entry '{e.EnvelopeId}' has {chunks.Count} of {count} payload chunks.");
+        var json = await ReadChunksAsync(PayloadPk(e.Scope, e.EnvelopeId), d.Str("payloadHash"), count, $"entry '{e.EnvelopeId}'", ct).ConfigureAwait(false);
         return e with { Envelope = e.Envelope with { Payload = InboxEntryCodec.ParsePayload(json) } };
     }
 
@@ -833,21 +860,40 @@ public sealed class DocumentInboxStore : IInboxStore
         throw Contended("delete");
     }
 
+    /// <summary>Like an entry's, an output payload too long for one document goes to chunks first, named by <c>payloadHash</c>/<c>payloadChunks</c>.</summary>
     public async Task AppendOutputAsync(string scope, InboxOutput output, CancellationToken ct = default)
-        => await _docs.TryBatchAsync(OutputPk(scope, output.CorrelationId), [InboxDocumentOp.Create(OutputId(output.EnvelopeId), new Dictionary<string, object?>
+    {
+        var payload = OutOfLine(output.Payload);
+        if (payload is not null)
+            await WriteChunksAsync(OutputPayloadPk(scope, output.EnvelopeId), payload, new Dictionary<string, object?>
+            {
+                ["scope"] = scope, ["envelopeId"] = output.EnvelopeId, ["correlationId"] = output.CorrelationId, ["output"] = true
+            }, ct).ConfigureAwait(false);
+        await _docs.TryBatchAsync(OutputPk(scope, output.CorrelationId), [InboxDocumentOp.Create(OutputId(output.EnvelopeId), new Dictionary<string, object?>
         {
             ["kind"] = "output", ["scope"] = scope, ["envelopeId"] = output.EnvelopeId, ["correlationId"] = output.CorrelationId,
-            ["emittedAtMs"] = Ms(output.EmittedAtUtc), ["json"] = InboxEntryCodec.SerializeOutput(output)
+            ["emittedAtMs"] = Ms(output.EmittedAtUtc), ["payloadHash"] = payload?.Hash ?? "", ["payloadChunks"] = (long)(payload?.Chunks.Count ?? 0),
+            ["json"] = InboxEntryCodec.SerializeOutput(payload is null ? output : output with { Payload = NoPayload })
         })], ct).ConfigureAwait(false);
+    }
+
+    private async Task<InboxOutput> LoadOutputAsync(InboxDocument d, CancellationToken ct)
+    {
+        var output = InboxEntryCodec.ParseOutput(d.Str("json"));
+        var count = d.Long("payloadChunks");
+        if (count == 0) return output;
+        var json = await ReadChunksAsync(OutputPayloadPk(d.Str("scope"), output.EnvelopeId), d.Str("payloadHash"), count, $"output '{output.EnvelopeId}'", ct).ConfigureAwait(false);
+        return output with { Payload = InboxEntryCodec.ParsePayload(json) };
+    }
 
     public async Task<IReadOnlyList<InboxOutput>> ListOutputsAsync(string scope, string correlationId, DateTimeOffset since, CancellationToken ct = default)
     {
         var docs = await _docs.QueryAsync(new InboxDocumentQuery(Pk: OutputPk(scope, correlationId), IdFrom: "o:", IdTo: "o;",
             Filters: [new("emittedAtMs", "ge", Ms(InboxEntryCodec.Truncate(since)))]), ct).ConfigureAwait(false);
-        return docs.Where(d => d.Str("scope") == scope && d.Str("correlationId") == correlationId)
-            .Select(d => InboxEntryCodec.ParseOutput(d.Str("json")))
-            .OrderBy(o => o.EmittedAtUtc).ThenBy(o => o.EnvelopeId, StringComparer.Ordinal)
-            .ToList();
+        var outputs = new List<InboxOutput>();
+        foreach (var d in docs.Where(d => d.Str("scope") == scope && d.Str("correlationId") == correlationId))
+            outputs.Add(await LoadOutputAsync(d, ct).ConfigureAwait(false));
+        return outputs.OrderBy(o => o.EmittedAtUtc).ThenBy(o => o.EnvelopeId, StringComparer.Ordinal).ToList();
     }
 
     public async Task<int> SweepHandedOffAsync(string scope, TimeSpan olderThan, TimeSpan retention, CancellationToken ct = default)
@@ -891,7 +937,11 @@ public sealed class DocumentInboxStore : IInboxStore
             var old = await _docs.QueryAsync(new InboxDocumentQuery(Filters:
                 [new("kind", "eq", "output"), new("emittedAtMs", "le", now - (long)outputRetention.TotalMilliseconds)], Take: max - removed), ct).ConfigureAwait(false);
             foreach (var d in old)
-                if (await _docs.TryBatchAsync(d.Pk, [InboxDocumentOp.Delete(d.Id, d.ETag)], ct).ConfigureAwait(false)) removed++;
+                if (await _docs.TryBatchAsync(d.Pk, [InboxDocumentOp.Delete(d.Id, d.ETag)], ct).ConfigureAwait(false))
+                {
+                    await DropChunksAsync(OutputPayloadPk(d.Str("scope"), d.Str("envelopeId")), d.Str("payloadHash"), ct).ConfigureAwait(false);
+                    removed++;
+                }
         }
         if (removed < max)
         {

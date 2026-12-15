@@ -83,6 +83,16 @@ async Task AdmitBig(string id)
     var entry = new InboxEntry(bigScope, env, "B", 0, new InboxAdmissionInfo(DateTimeOffset.UtcNow, "dotnet-pod", InboxEntryCodec.Sha256Hex($"body-{id}")),
         IngressInbox.HashReceipt(id));
     Require((await store.TryAdmitAsync(entry, new InboxLimits(10, 10))).Decision == InboxAdmitDecision.Admitted, $"{id} was not admitted");
+    // A 1 MiB echo of it as an output (`append_big_output` in Python).
+    await store.AppendOutputAsync(bigScope, new InboxOutput($"out-{id}", $"c-{id}", "Counter", "Echoed",
+        new Dictionary<string, object?> { ["text"] = BigText(), ["n"] = 1 }, DateTimeOffset.UtcNow, id));
+}
+
+async Task CheckBigOutput(string id)
+{
+    var output = (await store.ListOutputsAsync(bigScope, $"c-{id}", DateTimeOffset.MinValue)).SingleOrDefault();
+    Require(output?.Payload["text"] as string == BigText() && output.Payload["n"] is 1 && output.RootEnvelopeId == id,
+        $"The 1 MiB output of {id} did not read back intact");
 }
 
 var receiptsFile = Path.Combine(directory, "receipts.json");
@@ -119,4 +129,5 @@ var stale = await store.GetAsync(inbox.Scope, "D-2");
 Require(stale is { Status: InboxStatus.Completed, ExecutedPod: "python-pod" }, $"D-2 written by Python reads back as {stale?.Status}/{stale?.ExecutedPod}");
 var big = await store.GetAsync(bigScope, "big-python");
 Require(big?.Envelope.Payload["text"] as string == BigText() && big.Envelope.Payload["n"] is 1, "The 1 MiB Python entry did not read back intact");
-Console.WriteLine($".NET inbox interop dispatch ({backend}): drained 3 Python-admitted entries in FIFO order and read a 1 MiB Python entry.");
+await CheckBigOutput("big-python");
+Console.WriteLine($".NET inbox interop dispatch ({backend}): drained 3 Python-admitted entries in FIFO order and read a 1 MiB Python entry and output.");

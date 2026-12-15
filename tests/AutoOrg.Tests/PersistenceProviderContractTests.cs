@@ -257,6 +257,14 @@ public sealed class PersistenceProviderContractTests
             var done = (await a.GetAsync(scope, id))!;
             Assert.Equal((InboxStatus.Completed, text, 1), (done.Status, (string)done.Envelope.Payload["text"]!, done.Envelope.Payload["n"]));
         }
+        foreach (var (id, text) in texts)
+        {
+            // An echo of the body: the output document must hold it too.
+            await a.AppendOutputAsync(scope, new InboxOutput($"out-{id}", $"corr-{id}", "Echo", "Echoed",
+                new Dictionary<string, object?> { ["text"] = text, ["n"] = 1 }, DateTimeOffset.UtcNow, id));
+            var output = Assert.Single(await b.ListOutputsAsync(scope, $"corr-{id}", DateTimeOffset.MinValue));
+            Assert.Equal((text, 1, id), ((string)output.Payload["text"]!, output.Payload["n"], output.RootEnvelopeId));
+        }
         Assert.True(await a.DeleteAsync(scope, "ascii"));
         Assert.Null(await b.GetAsync(scope, "ascii"));
         Assert.Equal(0, await b.DeleteScopeAsync(scope));

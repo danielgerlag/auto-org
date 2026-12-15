@@ -186,6 +186,22 @@ def test_document_store_holds_payloads_at_the_ingress_cap_within_one_table_entit
     assert docs.query() == []
 
 
+def test_document_store_keeps_large_output_chunks_while_the_output_lives_and_purges_them_with_it():
+    """.NET `DocumentStore_KeepsLargeOutputChunksWhileTheOutputLives_AndPurgesThemWithIt`."""
+    from autoorg_core.inbox_documents import DocumentInboxStore, InMemoryInboxDocumentStore
+    now = [1_700_000_000.0]
+    docs = InMemoryInboxDocumentStore()
+    store = DocumentInboxStore(docs, clock=lambda: now[0])
+    text = "x" * (1024 * 1024 - 32)
+    store.append_output("out", InboxOutput("o-1", "corr", "Echo", "Echoed", {"text": text}, int(now[0] * 1000), "root"))
+    now[0] += 2 * 3600
+    assert store.purge_expired(86400, 100) == 0
+    assert store.list_outputs("out", "corr", 0)[0].payload["text"] == text
+    now[0] += 2 * 86400
+    assert store.purge_expired(86400, 100) == 1
+    assert docs.query() == []
+
+
 def _interleaving_docs(before_batch):
     from autoorg_core.inbox_documents import InMemoryInboxDocumentStore
 
@@ -310,6 +326,7 @@ def test_document_store_layout_matches_dotnet():
     assert D.slot_id(lk, 8) < D.slot_id(lk, 7)
     assert (D.payload_pk("Org", "env-1"), D.payload_chunk_id("ab", 3)) == (
         "b1ee7e9705a211e05e5433549e07f2b4|p|61ddabbff1eb14c794985b3ff77ff0b7", "p:ab:0003")
+    assert D.output_payload_pk("Org", "env-1") == "b1ee7e9705a211e05e5433549e07f2b4|op|61ddabbff1eb14c794985b3ff77ff0b7"
     assert split_utf16("aaa\U0001F600b", 4) == ["aaa", "\U0001F600b"]
     payload_json = serialize_payload({"t": "\u6771<&>'+\"\\\U0001F600", "f": 1.0, "n": 2})
     assert payload_json == '{"t":"\u6771<&>\'+\\"\\\\\\uD83D\\uDE00","f":1.0,"n":2}'

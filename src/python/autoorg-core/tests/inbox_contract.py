@@ -321,6 +321,12 @@ def assert_large_payloads(a, b, scope):
         assert b.transition(claim, InboxTransition.Complete(InboxOutcome.COMMITTED, "p", HOUR))
         done = a.get(scope, envelope_id)
         assert (done.status, done.envelope.payload["text"], done.envelope.payload["n"]) == (InboxStatus.COMPLETED, text, 1)
+    for envelope_id, text in texts.items():
+        # An echo of the body: the output document must hold it too.
+        a.append_output(scope, InboxOutput(f"out-{envelope_id}", f"corr-{envelope_id}", "Echo", "Echoed",
+                                           {"text": text, "n": 1}, now_ms(), envelope_id))
+        (output,) = b.list_outputs(scope, f"corr-{envelope_id}", 0)
+        assert (output.payload["text"], output.payload["n"], output.root_envelope_id) == (text, 1, envelope_id)
     assert a.delete(scope, "ascii")
     assert b.get(scope, "ascii") is None
     assert b.delete_scope(scope) == 0
