@@ -66,6 +66,17 @@ public sealed class RankedResponseTests
     }
 
     [SmtSolverFact]
+    public void RankedWitnessUsesTheDeliveredIntPayload()
+    {
+        var source = Source.Replace("{0, 3}", "{0.0, 3.0}");
+        var spec = AorgParser.Parse(source);
+        Assert.True(OrgModelChecker.Verify(spec, spec.Verifications.Single()).Passed);
+        var rank = Rank(source);
+        Assert.True(rank.Holds, rank.Detail);
+        Assert.Equal(InductionStatus.Unknown, Rank(Source.Replace("{0, 3}", "{3.5}")).Status);
+    }
+
+    [SmtSolverFact]
     public void RankedWitnessIncludesPrecedingWorldEmission()
     {
         var source = Source.Replace("temporal Drains",

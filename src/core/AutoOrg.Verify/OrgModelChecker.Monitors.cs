@@ -21,20 +21,21 @@ public static partial class OrgModelChecker
         {
             var msg = input.Next.Mailbox.Single();
             if (msg.Target != actor.Name || msg.Sender == actor.Name || msg.MsgType == progress) continue;
-            if (!ctx.Msgs[msg.MsgType].Fields.All(f => f.TypeName switch
-                {
-                    "Id" => msg.Payload[f.Name] is string,
-                    "Int" => msg.Payload[f.Name] is int,
-                    "Bool" => msg.Payload[f.Name] is bool,
-                    _ => false
-                })) continue;
             if (AdvanceMonitors(ctx, input.Next, input) is not null) continue;
             var turns = new List<Successor>();
             ExpandActorMessage(ctx, input.Next, 0, actor, turns);
             foreach (var step in turns)
             {
-                if (step.Failure is not null || step.Event is not ActorTurnEvent { Outcome: TurnOutcome.Committed } turn ||
-                    AdvanceMonitors(ctx, step.Next, step) is not null ||
+                if (step.Failure is not null || step.Event is not ActorTurnEvent { Outcome: TurnOutcome.Committed } turn) continue;
+                var delivered = turn.Message.Payload;
+                if (!ctx.Msgs[msg.MsgType].Fields.All(f => f.TypeName switch
+                    {
+                        "Id" => delivered[f.Name] is string,
+                        "Int" => delivered[f.Name] is int,
+                        "Bool" => delivered[f.Name] is bool,
+                        _ => false
+                    })) continue;
+                if (AdvanceMonitors(ctx, step.Next, step) is not null ||
                     !step.Next.PendingResponses.ContainsKey(new(rule.Name, turn.Key))) continue;
                 if (step.Next.Mailbox.Any(m => m.Target == actor.Name && m.Sender == actor.Name &&
                     m.MsgType == progress && OrgStepKernel.ResolveEntityKey(actor, m.Payload) == turn.Key))
