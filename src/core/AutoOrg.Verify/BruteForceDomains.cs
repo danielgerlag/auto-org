@@ -111,7 +111,7 @@ public sealed class BruteForceDomains : ITlaValueDomains
                 {
                     NoulQuestion nq => JudgeProbabilitySamples(j.Name, nq.Name, nq.Name).Count,
                     ChoiceQuestion cq => Times(cq.Options.Count, JudgeProbabilitySamples(j.Name, $"{cq.Name}.confidence", "confidence").Count),
-                    ScoreQuestion sq => Math.Max(1, sq.Levels.Count),
+                    ScoreQuestion sq => Times(Math.Max(1, sq.Levels.Count), JudgeProbabilitySamples(j.Name, $"{sq.Name}.confidence", "confidence").Count),
                     _ => 2
                 });
             }

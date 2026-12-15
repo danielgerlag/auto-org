@@ -321,6 +321,68 @@ public sealed class InductiveProofTests
     }
 
     [ExternalZ3Fact]
+    public void ScoreJudgeQuestion_ConfidenceAndScoreBranches_AreEncodedConsistently()
+    {
+        const string guarded = """
+            org ScoreInductionGuarded version "1.0.0" {
+              msg Sub(id: Id, txt: Str)
+              msg Out(score: Float, conf: Float)
+              judge SevJ(txt: Str) {
+                model: decision_tier("fast")
+                questions {
+                  sev: score ["None", "Low", "Med", "High"]
+                }
+              }
+              actor Gate keyed_by(id: Id) {
+                state { ok: Bool = true }
+                on s: Sub from Ext {
+                  let j = judge SevJ(s.txt)
+                  if j.sev.score >= 2 && j.sev.confidence >= 0.65 {
+                    emit Out(j.sev.score, j.sev.confidence) -> External
+                  }
+                }
+              }
+              domain D {
+                actors: [Gate]
+                exports: [Out]
+                guarantee HighConfidenceScore: forall o in Out: o.score >= 2 && o.conf >= 0.65
+              }
+            }
+            """;
+        var guardedReport = Prove(guarded);
+        Assert.Equal(InductionStatus.Proved, Single(guardedReport, "D.HighConfidenceScore").Status);
+
+        const string unguarded = """
+            org ScoreInductionUnguarded version "1.0.0" {
+              msg Sub(id: Id, txt: Str)
+              msg Out(score: Float, conf: Float)
+              judge SevJ(txt: Str) {
+                model: decision_tier("fast")
+                questions {
+                  sev: score ["None", "Low", "Med", "High"]
+                }
+              }
+              actor Gate keyed_by(id: Id) {
+                state { ok: Bool = true }
+                on s: Sub from Ext {
+                  let j = judge SevJ(s.txt)
+                  if j.sev.score >= 2 {
+                    emit Out(j.sev.score, j.sev.confidence) -> External
+                  }
+                }
+              }
+              domain D {
+                actors: [Gate]
+                exports: [Out]
+                guarantee HighConfidenceScore: forall o in Out: o.score >= 2 && o.conf >= 0.65
+              }
+            }
+            """;
+        var unguardedReport = Prove(unguarded);
+        Assert.False(Single(unguardedReport, "D.HighConfidenceScore").Holds);
+    }
+
+    [ExternalZ3Fact]
     public void UndeclaredDomainMembers_NeverMakeExternalInputTrusted()
     {
         const string ghost = """

@@ -1219,8 +1219,69 @@ public sealed class PostgresDistributedBudgetLedger : IDistributedBudgetLedger
 }
 
 /// <summary>
+/// Shared transaction, DB-clock lease deadline, and <c>pg_notify</c> primitives for lease-then-complete PostgreSQL
+/// stores (<see cref="PostgresReminderStore"/> and <see cref="PostgresInboxStore"/>). Keeping both stores on the same
+/// DB-clock lease expression ensures claims only extend a deadline and never delete rows before dispatch completes.
+/// </summary>
+internal static class PostgresLeaseStore
+{
+    public const string LeaseUntilMsSql = "NOW() + (@ms * INTERVAL '1 millisecond')";
+
+    public static double LeaseMs(TimeSpan lease) => Math.Max(1.0, lease.TotalMilliseconds);
+
+    public static async Task<T> TxAsync<T>(
+        PostgresConnectionSource db,
+        Func<NpgsqlConnection, NpgsqlTransaction, Task<T>> body,
+        CancellationToken ct)
+    {
+        await using var conn = db.CreateConnection();
+        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+        var result = await body(conn, tx).ConfigureAwait(false);
+        await tx.CommitAsync(ct).ConfigureAwait(false);
+        return result;
+    }
+
+    public static NpgsqlCommand Cmd(
+        string sql,
+        NpgsqlConnection conn,
+        NpgsqlTransaction? tx,
+        params (string Name, object? Value)[] args)
+    {
+        var cmd = new NpgsqlCommand(sql, conn, tx);
+        foreach (var (name, value) in args)
+            cmd.Parameters.AddWithValue(name, value ?? DBNull.Value);
+        return cmd;
+    }
+
+    public static NpgsqlCommand Cmd(
+        string sql,
+        NpgsqlConnection conn,
+        NpgsqlTransaction? tx,
+        string textArg,
+        string? textValue,
+        params (string Name, object? Value)[] args)
+    {
+        var cmd = Cmd(sql, conn, tx, args);
+        cmd.Parameters.Add(new NpgsqlParameter(textArg, NpgsqlTypes.NpgsqlDbType.Text) { Value = (object?)textValue ?? DBNull.Value });
+        return cmd;
+    }
+
+    public static async Task NotifyAsync(
+        NpgsqlConnection conn,
+        NpgsqlTransaction tx,
+        string channel,
+        string payload,
+        CancellationToken ct)
+    {
+        await using var cmd = Cmd("SELECT pg_notify(@ch, @p)", conn, tx, ("ch", channel), ("p", payload));
+        await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+    }
+}
+
+/// <summary>
 /// PostgreSQL durable reminder store for `.aorg` `schedule_reminder` / `cancel_reminder` / `on reminder`.
-/// Uses `SELECT ... FOR UPDATE SKIP LOCKED` for multi-pod once-only claim, O(1) B-tree `MIN(next_due_at)`
+/// Uses `SELECT ... FOR UPDATE SKIP LOCKED` for multi-pod lease-then-complete claim, O(1) B-tree `MIN(next_due_at)`
 /// for exact-deadline sleep (0 idle QPS), and `LISTEN/NOTIFY autoorg_reminder_changed` for instant cross-pod wakeup.
 /// </summary>
 public sealed class PostgresReminderStore : IReminderStore, IDisposable
@@ -1233,6 +1294,7 @@ public sealed class PostgresReminderStore : IReminderStore, IDisposable
     private bool _listenStarted;
 
     public TimeSpan SafetyReconcileInterval => TimeSpan.FromSeconds(60);
+    public TimeSpan LeaseDuration { get; set; } = TimeSpan.FromSeconds(60);
 
     public PostgresReminderStore(string connectionString)
         : this(PostgresConnectionSource.ForConnectionString(connectionString)) { }
@@ -1292,12 +1354,7 @@ public sealed class PostgresReminderStore : IReminderStore, IDisposable
             await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
         }
 
-        await using (var nCmd = new NpgsqlCommand("SELECT pg_notify(@ch, @payload)", conn, tx))
-        {
-            nCmd.Parameters.AddWithValue("ch", NotifyChannel);
-            nCmd.Parameters.AddWithValue("payload", actorName);
-            await nCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
-        }
+        await PostgresLeaseStore.NotifyAsync(conn, tx, NotifyChannel, actorName, ct).ConfigureAwait(false);
 
         await tx.CommitAsync(ct).ConfigureAwait(false);
     }
@@ -1396,77 +1453,101 @@ public sealed class PostgresReminderStore : IReminderStore, IDisposable
         }
     }
 
-    public async Task<IReadOnlyList<DueReminderTick>> ClaimDueAsync(string? actorPrefix = null, CancellationToken ct = default)
-    {
-        var claimed = new List<(string Actor, string Key, string Name, string Corr, string SchedId, long? PeriodMs, long NextSeq)>();
-        await using var conn = _db.CreateConnection();
-        await conn.OpenAsync(ct).ConfigureAwait(false);
-        await using var tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
-
-        var sql = actorPrefix is null
-            ? """
-              SELECT actor_name, actor_key, reminder_name, correlation_id, schedule_id, period_ms, tick_seq
-              FROM autoorg_reminders
-              WHERE next_due_at <= NOW()
-              ORDER BY next_due_at
-              LIMIT 64
-              FOR UPDATE SKIP LOCKED
-              """
-            : """
-              SELECT actor_name, actor_key, reminder_name, correlation_id, schedule_id, period_ms, tick_seq
-              FROM autoorg_reminders
-              WHERE next_due_at <= NOW() AND STARTS_WITH(actor_name, @pfx)
-              ORDER BY next_due_at
-              LIMIT 64
-              FOR UPDATE SKIP LOCKED
-              """;
-        await using (var sel = new NpgsqlCommand(sql, conn, tx))
+    public Task<IReadOnlyList<DueReminderTick>> ClaimDueAsync(string? actorPrefix = null, CancellationToken ct = default)
+        => PostgresLeaseStore.TxAsync<IReadOnlyList<DueReminderTick>>(_db, async (conn, tx) =>
         {
-            if (actorPrefix is not null) sel.Parameters.AddWithValue("pfx", actorPrefix);
-            await using var r = await sel.ExecuteReaderAsync(ct).ConfigureAwait(false);
-            while (await r.ReadAsync(ct).ConfigureAwait(false))
+            var claimed = new List<(string Actor, string Key, string Name, string Corr, string SchedId, long? PeriodMs, long NextSeq)>();
+            var sql = actorPrefix is null
+                ? """
+                  SELECT actor_name, actor_key, reminder_name, correlation_id, schedule_id, period_ms, tick_seq
+                  FROM autoorg_reminders
+                  WHERE next_due_at <= NOW()
+                  ORDER BY next_due_at
+                  LIMIT 64
+                  FOR UPDATE SKIP LOCKED
+                  """
+                : """
+                  SELECT actor_name, actor_key, reminder_name, correlation_id, schedule_id, period_ms, tick_seq
+                  FROM autoorg_reminders
+                  WHERE next_due_at <= NOW() AND STARTS_WITH(actor_name, @pfx)
+                  ORDER BY next_due_at
+                  LIMIT 64
+                  FOR UPDATE SKIP LOCKED
+                  """;
+            await using (var sel = actorPrefix is null
+                ? PostgresLeaseStore.Cmd(sql, conn, tx)
+                : PostgresLeaseStore.Cmd(sql, conn, tx, ("pfx", actorPrefix)))
             {
-                claimed.Add((
-                    r.GetString(0),
-                    r.GetString(1),
-                    r.GetString(2),
-                    r.GetString(3),
-                    r.GetString(4),
-                    r.IsDBNull(5) ? null : r.GetInt64(5),
-                    r.GetInt64(6) + 1));
+                await using var r = await sel.ExecuteReaderAsync(ct).ConfigureAwait(false);
+                while (await r.ReadAsync(ct).ConfigureAwait(false))
+                {
+                    claimed.Add((
+                        r.GetString(0),
+                        r.GetString(1),
+                        r.GetString(2),
+                        r.GetString(3),
+                        r.GetString(4),
+                        r.IsDBNull(5) ? null : r.GetInt64(5),
+                        r.GetInt64(6) + 1));
+                }
             }
-        }
 
-        foreach (var item in claimed)
-        {
-            if (item.PeriodMs is { } pms and > 0)
+            var claimedAt = DateTimeOffset.UtcNow;
+            var leaseMs = PostgresLeaseStore.LeaseMs(LeaseDuration);
+            foreach (var item in claimed)
             {
-                await using var upd = new NpgsqlCommand("""
-                    UPDATE autoorg_reminders
-                    SET tick_seq = @seq, next_due_at = NOW() + (@pms * INTERVAL '1 millisecond')
-                    WHERE actor_name = @a AND actor_key = @k AND reminder_name = @r
-                    """, conn, tx);
-                upd.Parameters.AddWithValue("seq", item.NextSeq);
-                upd.Parameters.AddWithValue("pms", pms);
-                upd.Parameters.AddWithValue("a", item.Actor);
-                upd.Parameters.AddWithValue("k", item.Key);
-                upd.Parameters.AddWithValue("r", item.Name);
+                await using var upd = PostgresLeaseStore.Cmd(
+                    $"UPDATE autoorg_reminders SET next_due_at = {PostgresLeaseStore.LeaseUntilMsSql} WHERE actor_name = @a AND actor_key = @k AND reminder_name = @r",
+                    conn, tx,
+                    ("ms", leaseMs),
+                    ("a", item.Actor),
+                    ("k", item.Key),
+                    ("r", item.Name));
                 await upd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
             }
-            else
-            {
-                await using var del = new NpgsqlCommand(
-                    "DELETE FROM autoorg_reminders WHERE actor_name = @a AND actor_key = @k AND reminder_name = @r",
-                    conn, tx);
-                del.Parameters.AddWithValue("a", item.Actor);
-                del.Parameters.AddWithValue("k", item.Key);
-                del.Parameters.AddWithValue("r", item.Name);
-                await del.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
-            }
-        }
 
-        await tx.CommitAsync(ct).ConfigureAwait(false);
-        return claimed.Select(c => new DueReminderTick(c.Actor, c.Key, c.Name, c.Corr, c.NextSeq, c.SchedId)).ToList();
+            return claimed.Select(c => new DueReminderTick(
+                c.Actor, c.Key, c.Name, c.Corr, c.NextSeq, c.SchedId, claimedAt,
+                c.PeriodMs is { } pms and > 0 ? TimeSpan.FromMilliseconds(pms) : null)).ToList();
+        }, ct);
+
+    public async Task CompleteAsync(DueReminderTick tick, CancellationToken ct = default)
+    {
+        const string where = "WHERE actor_name = @a AND actor_key = @k AND reminder_name = @r AND schedule_id = @sid AND tick_seq = @prevSeq";
+        if (tick.Period is { } period && period > TimeSpan.Zero)
+        {
+            await PostgresLeaseStore.TxAsync(_db, async (conn, tx) =>
+            {
+                await using var upd = PostgresLeaseStore.Cmd(
+                    $"UPDATE autoorg_reminders SET tick_seq = @seq, next_due_at = {PostgresLeaseStore.LeaseUntilMsSql} {where}",
+                    conn, tx,
+                    ("seq", tick.TickSeq),
+                    ("ms", PostgresLeaseStore.LeaseMs(period)),
+                    ("a", tick.ActorName),
+                    ("k", tick.Key),
+                    ("r", tick.ReminderName),
+                    ("sid", tick.ScheduleId),
+                    ("prevSeq", tick.TickSeq - 1));
+                var updated = await upd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+                if (updated > 0)
+                    await PostgresLeaseStore.NotifyAsync(conn, tx, NotifyChannel, tick.ActorName, ct).ConfigureAwait(false);
+                return updated;
+            }, ct).ConfigureAwait(false);
+        }
+        else
+        {
+            await using var conn = _db.CreateConnection();
+            await conn.OpenAsync(ct).ConfigureAwait(false);
+            await using var del = PostgresLeaseStore.Cmd(
+                $"DELETE FROM autoorg_reminders {where}",
+                conn, null,
+                ("a", tick.ActorName),
+                ("k", tick.Key),
+                ("r", tick.ReminderName),
+                ("sid", tick.ScheduleId),
+                ("prevSeq", tick.TickSeq - 1));
+            await del.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        }
     }
 
     public async Task<IReadOnlyList<ScheduledReminderInfo>> ListActiveAsync(string? actorPrefix = null, CancellationToken ct = default)
@@ -1583,30 +1664,15 @@ public sealed class PostgresInboxStore : IInboxStore, IDisposable
 
     private sealed record LaneRow(long Head, long Tail, bool Blocked, string? ClaimedBy, long Epoch, bool ClaimLive);
 
-    private async Task<T> TxAsync<T>(Func<NpgsqlConnection, NpgsqlTransaction, Task<T>> body, CancellationToken ct)
-    {
-        await using var conn = _db.CreateConnection();
-        await conn.OpenAsync(ct).ConfigureAwait(false);
-        await using var tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
-        var result = await body(conn, tx).ConfigureAwait(false);
-        await tx.CommitAsync(ct).ConfigureAwait(false);
-        return result;
-    }
+    private Task<T> TxAsync<T>(Func<NpgsqlConnection, NpgsqlTransaction, Task<T>> body, CancellationToken ct)
+        => PostgresLeaseStore.TxAsync(_db, body, ct);
 
     private static NpgsqlCommand Cmd(string sql, NpgsqlConnection conn, NpgsqlTransaction? tx, params (string Name, object? Value)[] args)
-    {
-        var cmd = new NpgsqlCommand(sql, conn, tx);
-        foreach (var (name, value) in args) cmd.Parameters.AddWithValue(name, value ?? DBNull.Value);
-        return cmd;
-    }
+        => PostgresLeaseStore.Cmd(sql, conn, tx, args);
 
     private static NpgsqlCommand Cmd(string sql, NpgsqlConnection conn, NpgsqlTransaction? tx, string textArg, string? textValue,
         params (string Name, object? Value)[] args)
-    {
-        var cmd = Cmd(sql, conn, tx, args);
-        cmd.Parameters.Add(new NpgsqlParameter(textArg, NpgsqlTypes.NpgsqlDbType.Text) { Value = (object?)textValue ?? DBNull.Value });
-        return cmd;
-    }
+        => PostgresLeaseStore.Cmd(sql, conn, tx, textArg, textValue, args);
 
     private static object Ts(DateTimeOffset? t) => t is { } v ? v.ToUniversalTime() : DBNull.Value;
 
@@ -1694,11 +1760,8 @@ public sealed class PostgresInboxStore : IInboxStore, IDisposable
         }
     }
 
-    private static async Task NotifyAsync(NpgsqlConnection conn, NpgsqlTransaction tx, string scope, CancellationToken ct)
-    {
-        await using var cmd = Cmd("SELECT pg_notify(@ch, @p)", conn, tx, ("ch", NotifyChannel), ("p", scope));
-        await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
-    }
+    private static Task NotifyAsync(NpgsqlConnection conn, NpgsqlTransaction tx, string scope, CancellationToken ct)
+        => PostgresLeaseStore.NotifyAsync(conn, tx, NotifyChannel, scope, ct);
 
     private async Task<long> ScopeDepthAsync(NpgsqlConnection conn, NpgsqlTransaction tx, string scope, CancellationToken ct)
     {
@@ -1792,10 +1855,10 @@ public sealed class PostgresInboxStore : IInboxStore, IDisposable
             foreach (var (lane, head) in picked)
             {
                 long epoch;
-                await using (var upd = Cmd("""
-                    UPDATE autoorg_inbox_lanes SET claimed_by=@o, claimed_until = NOW() + (@ms * INTERVAL '1 millisecond'), epoch = epoch + 1
+                await using (var upd = Cmd($"""
+                    UPDATE autoorg_inbox_lanes SET claimed_by=@o, claimed_until = {PostgresLeaseStore.LeaseUntilMsSql}, epoch = epoch + 1
                     WHERE scope=@s AND lane_key=@l RETURNING epoch
-                    """, conn, tx, ("s", scope), ("l", lane), ("o", owner), ("ms", lease.TotalMilliseconds)))
+                    """, conn, tx, ("s", scope), ("l", lane), ("o", owner), ("ms", PostgresLeaseStore.LeaseMs(lease))))
                     epoch = (long)(await upd.ExecuteScalarAsync(ct).ConfigureAwait(false))!;
                 string envelopeId;
                 await using (var find = Cmd("SELECT envelope_id FROM autoorg_inbox_entries WHERE scope=@s AND lane_key=@l AND lane_seq=@seq",
@@ -1821,11 +1884,11 @@ public sealed class PostgresInboxStore : IInboxStore, IDisposable
     {
         await using var conn = _db.CreateConnection();
         await conn.OpenAsync(ct).ConfigureAwait(false);
-        await using var cmd = Cmd("""
-            UPDATE autoorg_inbox_lanes SET claimed_until = NOW() + (@ms * INTERVAL '1 millisecond')
+        await using var cmd = Cmd($"""
+            UPDATE autoorg_inbox_lanes SET claimed_until = {PostgresLeaseStore.LeaseUntilMsSql}
             WHERE scope=@s AND lane_key=@l AND claimed_by=@o AND epoch=@ep AND head_seq=@seq
             """, conn, null, ("s", claim.Scope), ("l", claim.LaneKey), ("o", claim.Owner), ("ep", claim.Epoch), ("seq", claim.Seq),
-            ("ms", lease.TotalMilliseconds));
+            ("ms", PostgresLeaseStore.LeaseMs(lease)));
         return await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false) == 1;
     }
 

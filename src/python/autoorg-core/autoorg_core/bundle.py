@@ -19,6 +19,7 @@ from .proof import (
     TrustedProofKey,
     certificate_binding_errors,
     coerce_trusted_keys,
+    min_verifier_version_from_env,
     open_envelope,
 )
 
@@ -92,6 +93,7 @@ def verify_bundle_integrity(
     bundle: dict[str, Any],
     proof_policy: ProofPolicy | str = ProofPolicy.DEV_BFS,
     trusted_keys: Iterable[TrustedProofKey | str] | None = None,
+    min_verifier_version: str | None = None,
 ) -> None:
     """
     Verify Plane 1 OrgBundle integrity before execution or hot-swap:
@@ -99,8 +101,9 @@ def verify_bundle_integrity(
       - `lawSha256` must be a valid 64-char hex SHA-256 digest.
       - `dev_bfs` requires an attestation with `passed=True` and tier `dev_bfs|strict_formal` (an unsigned claim).
       - `strict_formal` requires `attestation.envelope` signed by one of `trusted_keys` (PEM strings or
-        `TrustedProofKey`; default `AORG_PROOF_TRUSTED_KEYS`) whose certificate binds this bundle and has no
-        strict-formal blockers. Unsigned tier fields are ignored.
+        `TrustedProofKey`; default `AORG_PROOF_TRUSTED_KEYS`) whose certificate binds this bundle, meets
+        `min_verifier_version` (default `AORG_PROOF_MIN_VERIFIER_VERSION`), and has no strict-formal blockers.
+        Unsigned tier fields are ignored.
     """
     policy = _normalize_policy(proof_policy)
     ir = bundle.get("ir")
@@ -134,6 +137,7 @@ def verify_bundle_integrity(
             raise OrgBundleIntegrityError(
                 f"OrgBundle for '{name}' rejected under ProofPolicy 'strict_formal': cannot load trusted proof keys: {exc}"
             ) from exc
+        effective_min_ver = min_verifier_version_from_env() if min_verifier_version is None else min_verifier_version
         envelope = att.get("envelope") if isinstance(att, dict) else None
         cert, err = open_envelope(envelope, keys)
         if cert is None:
@@ -145,6 +149,7 @@ def verify_bundle_integrity(
                 contract_sha256=claimed_contract,
                 law_sha256=claimed_law,
                 ir=ir,
+                min_verifier_version=effective_min_ver,
             )
             if not errors:
                 return
@@ -179,10 +184,11 @@ def can_hot_swap(
     candidate_bundle: dict[str, Any],
     proof_policy: ProofPolicy | str = ProofPolicy.DEV_BFS,
     trusted_keys: Iterable[TrustedProofKey | str] | None = None,
+    min_verifier_version: str | None = None,
 ) -> tuple[bool, str]:
     """Check whether `candidate_bundle` can safely hot-swap over `current_bundle` without redeploy."""
     try:
-        verify_bundle_integrity(candidate_bundle, proof_policy, trusted_keys)
+        verify_bundle_integrity(candidate_bundle, proof_policy, trusted_keys, min_verifier_version=min_verifier_version)
     except OrgBundleIntegrityError as exc:
         return False, str(exc)
 

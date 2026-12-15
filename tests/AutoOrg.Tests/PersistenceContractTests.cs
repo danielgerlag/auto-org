@@ -375,6 +375,60 @@ public sealed class PersistenceContractTests : IDisposable
         Assert.True(backend.VerifyHashChain());
     }
 
+    [Theory]
+    [InlineData("memory")]
+    [InlineData("json")]
+    [InlineData("namespaced")]
+    public async Task RemindersAreLeasedUntilDispatchCompletes(string kind)
+    {
+        Directory.CreateDirectory(_directory);
+        var clock = new MutableTimeProvider(new DateTimeOffset(2026, 12, 15, 0, 0, 0, TimeSpan.Zero));
+        IReminderStore store = kind switch
+        {
+            "memory" => new InMemoryReminderStore(clock),
+            "json" => new JsonDirReminderStore(Path.Combine(_directory, "rem"), clock),
+            "namespaced" => new AutoOrg.Server.NamespacedReminderStore("org-a", new InMemoryReminderStore(clock)),
+            _ => throw new ArgumentOutOfRangeException(nameof(kind))
+        };
+        store.LeaseDuration = TimeSpan.FromSeconds(30);
+        await store.ScheduleAsync("Actor", "k", "once", "corr", TimeSpan.FromSeconds(1));
+        await store.ScheduleAsync("Actor", "k", "tick", "corr", TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(10));
+
+        clock.Advance(TimeSpan.FromSeconds(2));
+        var first = (await store.ClaimDueAsync()).OrderBy(t => t.ReminderName, StringComparer.Ordinal).ToList();
+        Assert.Equal([("once", 1L), ("tick", 1L)], first.Select(t => (t.ReminderName, t.TickSeq)).ToList());
+        foreach (var t in first)
+            Assert.False(await ReminderScheduler.DispatchTickAsync(store, (_, _) => throw new InvalidOperationException("dispatch fault"), t));
+        Assert.Empty(await store.ClaimDueAsync());
+        Assert.Equal(2, (await store.ListActiveAsync()).Count);
+
+        clock.Advance(TimeSpan.FromSeconds(31));
+        var again = (await store.ClaimDueAsync()).OrderBy(t => t.ReminderName, StringComparer.Ordinal).ToList();
+        Assert.Equal(
+            first.Select(t => (t.ReminderName, t.TickSeq, t.ScheduleId)).ToList(),
+            again.Select(t => (t.ReminderName, t.TickSeq, t.ScheduleId)).ToList());
+        var seen = new List<DueReminderTick>();
+        foreach (var t in again)
+            Assert.True(await ReminderScheduler.DispatchTickAsync(store, (tick, _) => { seen.Add(tick); return Task.CompletedTask; }, t));
+        Assert.Equal(2, seen.Count);
+        Assert.Equal(["tick"], (await store.ListActiveAsync()).Select(r => r.ReminderName).ToList());
+
+        // Stale completion is a fenced no-op.
+        await store.CompleteAsync(first[0]);
+        await store.CompleteAsync(first[1]);
+
+        clock.Advance(TimeSpan.FromSeconds(10));
+        var next = await store.ClaimDueAsync();
+        Assert.Equal([("tick", 2L)], next.Select(t => (t.ReminderName, t.TickSeq)).ToList());
+    }
+
+    private sealed class MutableTimeProvider(DateTimeOffset start) : TimeProvider
+    {
+        private DateTimeOffset _now = start;
+        public override DateTimeOffset GetUtcNow() => _now;
+        public void Advance(TimeSpan delta) => _now += delta;
+    }
+
     private IMemoryStoreBackend CreateMemory(string kind)
     {
         Directory.CreateDirectory(_directory);

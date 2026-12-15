@@ -97,6 +97,27 @@ public static class OrgValueTypes
     public static OrgEnvelope CoerceEnvelope(OrgEnvelope env, IReadOnlyDictionary<string, MsgDecl> messages)
         => messages.TryGetValue(env.MsgType, out var decl) ? env with { Payload = CoercePayload(env.Payload, decl) } : env;
 
+    /// <summary>
+    /// Coerces a persisted envelope's payload to its declared field types without rejecting out-of-range `Int` values.
+    /// Used only when replaying legacy stashed envelopes persisted before the int32 boundary check.
+    /// </summary>
+    public static OrgEnvelope CoerceEnvelopeLenient(OrgEnvelope env, IReadOnlyDictionary<string, MsgDecl> messages)
+        => messages.TryGetValue(env.MsgType, out var decl) ? env with { Payload = CoerceFields(env.Payload, decl.Fields) } : env;
+
+    /// <summary>
+    /// Coerces an extern or pre-commit tool return value to its declared return type and validates that a declared
+    /// `Int` return holds a 32-bit integer (null is allowed for nullable or absent results).
+    /// </summary>
+    /// <exception cref="OrgValueTypeException">A declared `Int` return value holds something other than a 32-bit integer.</exception>
+    public static object? CoerceReturnValue(string subject, string returnType, object? value)
+    {
+        var coerced = Coerce(value, returnType);
+        var baseType = returnType.Trim().TrimEnd('?').TrimEnd();
+        if (baseType == "Int" && coerced is not (null or int))
+            throw new OrgValueTypeException(subject, "result", returnType, coerced);
+        return coerced;
+    }
+
     /// <summary>Coerces persisted outbox tool arguments to the op's declared parameter types.</summary>
     public static IReadOnlyDictionary<string, object?> CoerceToolArgs(OrgSpec spec, string toolName, string opName, IReadOnlyDictionary<string, object?> args)
         => spec.Tools.FirstOrDefault(t => t.Name == toolName)?.OpDecls.FirstOrDefault(o => o.Name == opName) is { } op
