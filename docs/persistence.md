@@ -84,7 +84,7 @@ siloBuilder
     .UseAzureTableReminderService(opts => { /* durable SLA timeouts */ });
 ```
 
-Because `storage.WriteStateAsync()` runs before `FlushPendingOutboxAsync()`, grain crash recovery replays pending outbox calls automatically and Orleans Reminders fire `on_timeout -> default_reject | escalate` even if the silo restarts while waiting for a human role.
+Because `storage.WriteStateAsync()` runs before the outbox flushes asynchronously on an interleaving grain timer, actor emit cycles (`A→A` and `A→B→A`) never block the grain turn. `OnActivateAsync` flushes any surviving `PendingOutbox` items on reactivation, a durable `aorg-outbox` Orleans Reminder stays registered while `PendingOutbox` is non-empty (so idle or deactivated grains drain without waiting for another message), and Orleans Reminders fire `on_timeout -> default_reject | escalate` even if the silo restarts while waiting for a human role.
 
 ### LangGraph (`Python 3.12`)
 

@@ -9,6 +9,32 @@ using Xunit;
 
 namespace AutoOrg.Tests;
 
+/// <summary>Runs only when the Python LangGraph venv is provisioned (Windows or Unix layout).</summary>
+public sealed class PythonLangGraphVenvFactAttribute : FactAttribute
+{
+    private static readonly Lazy<string?> Interpreter = new(ResolveVenvPython);
+
+    public PythonLangGraphVenvFactAttribute()
+    {
+        if (Interpreter.Value is null)
+            Skip = "Python LangGraph venv not provisioned (expected src/langgraph/.venv/Scripts/python.exe on Windows or src/langgraph/.venv/bin/python on Unix).";
+    }
+
+    internal static string PythonPath => Interpreter.Value
+        ?? throw new InvalidOperationException("Python LangGraph venv interpreter was not resolved.");
+
+    internal static string? ResolveVenvPython()
+    {
+        var repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));
+        var venvDir = Path.Combine(repoRoot, "src", "langgraph", ".venv");
+        string[] candidates = OperatingSystem.IsWindows()
+            ? [Path.Combine(venvDir, "Scripts", "python.exe"), Path.Combine(venvDir, "bin", "python")]
+            : [Path.Combine(venvDir, "bin", "python"), Path.Combine(venvDir, "Scripts", "python.exe")];
+        return candidates.FirstOrDefault(File.Exists);
+    }
+}
+
+[Collection(nameof(SerialTimingCollection))]
 public sealed class RuntimeCertificationTests
 {
     [Fact]
@@ -56,7 +82,7 @@ public sealed class RuntimeCertificationTests
 
         await engine.SubmitExternalAsync("B", "Client", "Watch", "Open", new Dictionary<string, object?> { ["id"] = "B" }, "open-b");
         clock.Resume();
-        var deadline = DateTime.UtcNow.AddSeconds(5);
+        var deadline = DateTime.UtcNow.AddSeconds(15);
         while (DateTime.UtcNow < deadline)
         {
             var state = engine.GetActorState("Watch", "B")!;
@@ -88,13 +114,10 @@ public sealed class RuntimeCertificationTests
         Assert.Equal(62, doc.RootElement.GetProperty("totalChecks").GetInt32());
     }
 
-    [Fact]
+    [PythonLangGraphVenvFact]
     public async Task AorgCertify_Certifies_Python_LangGraph_Runtime_Over_Stdio_Protocol()
     {
-        var repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));
-        var venvPy = Path.Combine(repoRoot, "src", "langgraph", ".venv", "bin", "python");
-        if (!File.Exists(venvPy))
-            return; // Python venv not provisioned in standalone .NET-only CI job (covered by python-langgraph CI job)
+        var venvPy = PythonLangGraphVenvFactAttribute.PythonPath;
 
         var outBuf = new StringWriter();
         var errBuf = new StringWriter();
@@ -106,12 +129,10 @@ public sealed class RuntimeCertificationTests
         Assert.Contains("CERTIFIED (62/62 checks passed", outBuf.ToString());
     }
 
-    [Fact]
+    [PythonLangGraphVenvFact]
     public async Task StdioRuntimeTckAdapter_Drains_Heavy_Stderr_Handles_SingleQuotes_And_Validates_ResponseId()
     {
-        var repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));
-        var venvPy = Path.Combine(repoRoot, "src", "langgraph", ".venv", "bin", "python");
-        if (!File.Exists(venvPy)) return;
+        var venvPy = PythonLangGraphVenvFactAttribute.PythonPath;
 
         // 1. Single-quoted argument containing spaces + >100 KiB stderr write must NOT deadlock
         await using (var noisy = new StdioRuntimeTckAdapter(

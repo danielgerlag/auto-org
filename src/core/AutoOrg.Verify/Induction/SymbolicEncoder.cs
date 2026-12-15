@@ -67,6 +67,10 @@ internal static class Smt
 
     /// <summary>Runtime numbers are IEEE-754 doubles (int32 arithmetic is exact in them; overflow aborts the turn).</summary>
     public const string Fp = "(_ FloatingPoint 11 53)";
+    public const string PosInf = "(_ +oo 11 53)";
+
+    /// <summary>True iff <paramref name="d"/> is neither NaN nor ±∞ (equivalent to <c>!(isNaN || isInfinite)</c>).</summary>
+    public static string IsFinite(string d) => $"(fp.lt (fp.abs {d}) {PosInf})";
 
     /// <summary>The exact double <paramref name="d"/> as an SMT-LIB floating-point literal (bit pattern).</summary>
     public static string Num(double d)
@@ -139,14 +143,38 @@ internal static class Smt
 /// <summary>Accumulates SMT-LIB declarations and assertions for one solver block.</summary>
 internal sealed class SmtScript
 {
-    private readonly StringBuilder _pending = new(
-        $"(declare-sort {Smt.StrSort} 0)\n(declare-fun {Smt.Parses} ({Smt.StrSort}) Bool)\n(declare-fun {Smt.Parsed} ({Smt.StrSort}) {Smt.Fp})\n");
+    private readonly StringBuilder _pending = new($"(declare-sort {Smt.StrSort} 0)\n");
+    private readonly StringBuilder _history = new();
     private readonly HashSet<string> _globals = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> _literals = new(StringComparer.Ordinal);
+    private bool _strNumDeclared;
     private int _counter;
+
+    /// <summary>True once the script references IEEE-754 floating-point values or operations.</summary>
+    public bool UsesFp { get; private set; }
+
+    public void MarkUsesFp() => UsesFp = true;
 
     /// <summary>String literals and their (pairwise distinct) constants.</summary>
     public IReadOnlyDictionary<string, string> Literals => _literals;
+
+    /// <summary>Lazily declares string-to-double parsing UFs and emits axioms for all string literals seen so far.</summary>
+    public void EnsureStrNum()
+    {
+        if (_strNumDeclared) return;
+        _strNumDeclared = true;
+        UsesFp = true;
+        _pending.Append($"(declare-fun {Smt.Parses} ({Smt.StrSort}) Bool)\n(declare-fun {Smt.Parsed} ({Smt.StrSort}) {Smt.Fp})\n");
+        foreach (var (value, name) in _literals)
+            AppendStrNumAxiom(value, name);
+    }
+
+    private void AppendStrNumAxiom(string value, string name)
+    {
+        _pending.Append(double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out var parsed) && double.IsFinite(parsed)
+            ? $"(assert ({Smt.Parses} {name}))\n(assert (= ({Smt.Parsed} {name}) {Smt.Num(parsed)}))\n"
+            : $"(assert (not ({Smt.Parses} {name})))\n");
+    }
 
     public string Lit(string value)
     {
@@ -155,15 +183,15 @@ internal sealed class SmtScript
         _pending.Append($"(declare-const {name} {Smt.StrSort})\n");
         foreach (var other in _literals.Values)
             _pending.Append($"(assert (not (= {name} {other})))\n");
-        _pending.Append(double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out var parsed) && double.IsFinite(parsed)
-            ? $"(assert ({Smt.Parses} {name}))\n(assert (= ({Smt.Parsed} {name}) {Smt.Num(parsed)}))\n"
-            : $"(assert (not ({Smt.Parses} {name})))\n");
+        if (_strNumDeclared)
+            AppendStrNumAxiom(value, name);
         _literals[value] = name;
         return name;
     }
 
     public string Fresh(string hint, string sort)
     {
+        if (sort == Smt.Fp) UsesFp = true;
         var name = $"{Sanitize(hint)}!{_counter++}";
         _pending.Append("(declare-const ").Append(name).Append(' ').Append(sort).AppendLine(")");
         return name;
@@ -172,6 +200,7 @@ internal sealed class SmtScript
     public bool DeclareGlobal(string name, string sort)
     {
         if (!_globals.Add(name)) return false;
+        if (sort == Smt.Fp) UsesFp = true;
         _pending.Append("(declare-const ").Append(name).Append(' ').Append(sort).AppendLine(")");
         return true;
     }
@@ -194,9 +223,13 @@ internal sealed class SmtScript
     public string Flush()
     {
         var s = _pending.ToString();
+        _history.Append(s);
         _pending.Clear();
         return s;
     }
+
+    /// <summary>Returns the complete SMT-LIB2 script accumulated so far (both flushed and pending).</summary>
+    public string Snapshot() => _pending.Length == 0 ? _history.ToString() : _history.ToString() + _pending;
 
     private static bool IsSimple(string term) => !term.Contains(' ', StringComparison.Ordinal);
 
@@ -433,17 +466,20 @@ internal sealed class SymbolicEncoder
         switch (v.Sort)
         {
             case SSort.Int:
+                _s.MarkUsesFp();
                 return Smt.IntToFp(v.Term);
             case SSort.Real:
             {
+                _s.MarkUsesFp();
                 var d = _s.Define("num", Smt.Fp, v.Term);
-                AbortsWhen($"(or (fp.isNaN {d}) (fp.isInfinite {d}))");
+                AbortsWhen(Smt.Not(Smt.IsFinite(d)));
                 return d;
             }
             case SSort.Str:
             {
+                _s.EnsureStrNum();
                 var parsed = $"({Smt.Parsed} {v.Term})";
-                _s.Assert($"(not (or (fp.isNaN {parsed}) (fp.isInfinite {parsed})))");
+                _s.Assert(Smt.IsFinite(parsed));
                 AbortsWhen($"(not ({Smt.Parses} {v.Term}))");
                 return parsed;
             }
@@ -451,6 +487,7 @@ internal sealed class SymbolicEncoder
                 throw new EncodingUnsupportedException(v.Term);
             default:
                 AbortsWhen("true");
+                _s.MarkUsesFp();
                 return Smt.Num(0);
         }
     }
@@ -464,9 +501,15 @@ internal sealed class SymbolicEncoder
 
     // ExprEvaluator.ValuesEqual: numbers compare as Math.Abs(ToDouble(a) - ToDouble(b)) < 1e-9.
     private string NumEq(SVal a, SVal b)
-        => a.Sort == SSort.Int && b.Sort == SSort.Int
-            ? $"(= {a.Term} {b.Term})"
-            : $"(fp.lt (fp.abs (fp.sub RNE {ToDouble(a)} {ToDouble(b)})) {Smt.Num(EqEpsilon)})";
+    {
+        if (a.Sort == SSort.Int && b.Sort == SSort.Int) return $"(= {a.Term} {b.Term})";
+        var da = ToDouble(a);
+        var db = ToDouble(b);
+        if (da == db) return "true";
+        // Under RNE, |a - b| == |b - a| for all IEEE-754 doubles; canonicalising order shares the fp.sub term.
+        if (string.CompareOrdinal(da, db) > 0) (da, db) = (db, da);
+        return $"(fp.lt (fp.abs (fp.sub RNE {da} {db})) {Smt.Num(EqEpsilon)})";
+    }
 
     private string ValuesEqual(SVal a, SVal b)
     {
@@ -490,7 +533,8 @@ internal sealed class SymbolicEncoder
     {
         if (cond == "false") return;
         if (_aborts is null) throw new EncodingUnsupportedException("expression that can fail to evaluate, outside a turn or predicate");
-        _aborts.Add(Smt.And(_reach, _evalGuard, cond));
+        var full = Smt.And(_reach, _evalGuard, cond);
+        if (!_aborts.Contains(full)) _aborts.Add(full);
     }
 
     /// <summary>Encodes <paramref name="f"/> as evaluated only when <paramref name="cond"/> holds (lazy evaluation).</summary>

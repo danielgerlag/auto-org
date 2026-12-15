@@ -21,6 +21,7 @@ MODELS = {
         "overwrite": "NoBatchLost",
         "resurrect": "NoBatchResurrected",
         "clear_all": "NoBatchLost",
+        "drop_dead": "NoBatchLost",
         "ack_snapshot": "AckPreservesLatestState",
         "rebind_context": "OriginalContextPreserved",
         "row_age": "OldWorkRemainsDiscoverable",

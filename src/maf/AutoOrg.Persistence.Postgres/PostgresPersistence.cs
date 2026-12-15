@@ -750,7 +750,8 @@ public sealed class PostgresActorStateStore : IActorStateStore
             FROM autoorg_actors
             WHERE EXISTS (
                 SELECT 1 FROM jsonb_array_elements(payload_json->'pending_batches') batch
-                WHERE (batch->>'created_at_utc')::timestamptz <= NOW() - (@sec * INTERVAL '1 second')
+                WHERE COALESCE((batch->>'dead')::boolean, false) = false
+                  AND (batch->>'created_at_utc')::timestamptz <= NOW() - (@sec * INTERVAL '1 second')
                   AND NOT EXISTS (
                       SELECT 1 FROM autoorg_outbox_claims c
                       WHERE c.actor_name = autoorg_actors.actor_name AND c.actor_key = autoorg_actors.actor_key
@@ -762,7 +763,7 @@ public sealed class PostgresActorStateStore : IActorStateStore
         {
             var entry = ActorStateCodec.DeserializeEntry(r.GetString(0), actors);
             if (entry is not null)
-                list.Add(entry with { PendingBatches = entry.PendingBatches.Where(b => b.CreatedAtUtc <= DateTimeOffset.UtcNow - minAge).ToArray() });
+                list.Add(entry with { PendingBatches = entry.PendingBatches.Where(b => !b.Dead && b.CreatedAtUtc <= DateTimeOffset.UtcNow - minAge).ToArray() });
         }
         return list;
     }
@@ -817,6 +818,112 @@ public sealed class PostgresActorStateStore : IActorStateStore
         cmd.Parameters.AddWithValue("k", key);
         cmd.Parameters.AddWithValue("id", batchId);
         await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+    }
+
+    public async Task<ActorDeliveryBatch?> RecordBatchFailureAsync(
+        string actorName, string key, string batchId, string error, int maxAttempts, bool permanent = false, CancellationToken ct = default)
+    {
+        ActorDeliveryBatch? updated = null;
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+        string? raw;
+        await using (var select = new NpgsqlCommand("SELECT payload_json::text FROM autoorg_actors WHERE actor_name = @a AND actor_key = @k FOR UPDATE", conn, tx))
+        {
+            select.Parameters.AddWithValue("a", actorName);
+            select.Parameters.AddWithValue("k", key);
+            raw = await select.ExecuteScalarAsync(ct).ConfigureAwait(false) as string;
+        }
+        if (raw is not null)
+        {
+            var next = ActorStateCodec.RecordBatchFailure(raw, batchId, error, maxAttempts, permanent, out updated);
+            if (updated is not null)
+            {
+                await using var upd = new NpgsqlCommand("UPDATE autoorg_actors SET payload_json = @p::jsonb, updated_at = NOW() WHERE actor_name = @a AND actor_key = @k", conn, tx);
+                upd.Parameters.AddWithValue("p", next);
+                upd.Parameters.AddWithValue("a", actorName);
+                upd.Parameters.AddWithValue("k", key);
+                await upd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+                if (updated.Dead)
+                {
+                    await using var del = new NpgsqlCommand("DELETE FROM autoorg_outbox_claims WHERE actor_name = @a AND actor_key = @k AND batch_id = @id", conn, tx);
+                    del.Parameters.AddWithValue("a", actorName);
+                    del.Parameters.AddWithValue("k", key);
+                    del.Parameters.AddWithValue("id", batchId);
+                    await del.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+                }
+            }
+        }
+        await tx.CommitAsync(ct).ConfigureAwait(false);
+        return updated;
+    }
+
+    public async Task<bool> RequeueDeadBatchAsync(string actorName, string key, string batchId, CancellationToken ct = default)
+    {
+        bool requeued = false;
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+        string? raw;
+        await using (var select = new NpgsqlCommand("SELECT payload_json::text FROM autoorg_actors WHERE actor_name = @a AND actor_key = @k FOR UPDATE", conn, tx))
+        {
+            select.Parameters.AddWithValue("a", actorName);
+            select.Parameters.AddWithValue("k", key);
+            raw = await select.ExecuteScalarAsync(ct).ConfigureAwait(false) as string;
+        }
+        if (raw is not null)
+        {
+            var next = ActorStateCodec.RequeueDeadBatch(raw, batchId, out requeued);
+            if (requeued)
+            {
+                await using var upd = new NpgsqlCommand("UPDATE autoorg_actors SET payload_json = @p::jsonb, updated_at = NOW() WHERE actor_name = @a AND actor_key = @k", conn, tx);
+                upd.Parameters.AddWithValue("p", next);
+                upd.Parameters.AddWithValue("a", actorName);
+                upd.Parameters.AddWithValue("k", key);
+                await upd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+                await using var del = new NpgsqlCommand("DELETE FROM autoorg_outbox_claims WHERE actor_name = @a AND actor_key = @k AND batch_id = @id", conn, tx);
+                del.Parameters.AddWithValue("a", actorName);
+                del.Parameters.AddWithValue("k", key);
+                del.Parameters.AddWithValue("id", batchId);
+                await del.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            }
+        }
+        await tx.CommitAsync(ct).ConfigureAwait(false);
+        return requeued;
+    }
+
+    public async Task<bool> DiscardDeadBatchAsync(string actorName, string key, string batchId, CancellationToken ct = default)
+    {
+        bool discarded = false;
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+        string? raw;
+        await using (var select = new NpgsqlCommand("SELECT payload_json::text FROM autoorg_actors WHERE actor_name = @a AND actor_key = @k FOR UPDATE", conn, tx))
+        {
+            select.Parameters.AddWithValue("a", actorName);
+            select.Parameters.AddWithValue("k", key);
+            raw = await select.ExecuteScalarAsync(ct).ConfigureAwait(false) as string;
+        }
+        if (raw is not null)
+        {
+            var next = ActorStateCodec.DiscardDeadBatch(raw, batchId, out discarded);
+            if (discarded)
+            {
+                await using var upd = new NpgsqlCommand("UPDATE autoorg_actors SET payload_json = @p::jsonb, updated_at = NOW() WHERE actor_name = @a AND actor_key = @k", conn, tx);
+                upd.Parameters.AddWithValue("p", next);
+                upd.Parameters.AddWithValue("a", actorName);
+                upd.Parameters.AddWithValue("k", key);
+                await upd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+                await using var del = new NpgsqlCommand("DELETE FROM autoorg_outbox_claims WHERE actor_name = @a AND actor_key = @k AND batch_id = @id", conn, tx);
+                del.Parameters.AddWithValue("a", actorName);
+                del.Parameters.AddWithValue("k", key);
+                del.Parameters.AddWithValue("id", batchId);
+                await del.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            }
+        }
+        await tx.CommitAsync(ct).ConfigureAwait(false);
+        return discarded;
     }
 
     public async Task<bool> TryClaimBatchAsync(

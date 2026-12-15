@@ -27,7 +27,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 
 from autoorg_core.actor_store import (
-    ActorStateStore, create_actor_state_store, materialize_batch,
+    ActorStateStore, UnknownEmitTargetError, create_actor_state_store, materialize_batch,
 )
 from autoorg_core.bindings import load_bindings, validate_bindings_config, validate_tunables
 from autoorg_core.budget import BudgetSnapshot, CorrelationBudgetTracker
@@ -52,7 +52,7 @@ from autoorg_core.schedulers import (
     dispatch_reminder_tick,
 )
 from autoorg_core.migration import find_migration, migrate_actor_state
-from autoorg_core.telemetry import JsonlReplayRecorder, OrgTelemetry
+from autoorg_core.telemetry import JsonlReplayRecorder, OrgTelemetry, delivery_metrics
 from autoorg_core.thread_store import InMemoryThreadStore, JsonDirThreadStore, ThreadStore
 from autoorg_core.tool_drivers import build_declarative_tools
 from .checkpointer import create_checkpointer
@@ -345,6 +345,7 @@ class AutoOrgLangGraphEngine:
         # Delivery leases on pending outbox batches (mirrors .NET OrgFabricEngine.OutboxLeaseDuration/Owner):
         # the holder renews at a third of the lease while flushing or parked on an approval gate.
         self.outbox_lease_sec = 30.0
+        self.outbox_max_attempts = 8
         self.outbox_lease_owner = f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex}"
         self._held_batch_leases: dict[str, dict[str, Any]] = {}
         self._held_leases_guard = threading.Lock()
@@ -571,35 +572,108 @@ class AutoOrgLangGraphEngine:
         """Replay materialized batches at least once, without holding source turn locks."""
         return self._recover_entries(self.actor_store.load_all())
 
-    def _recover_entries(self, entries: list[Any]) -> int:
+    def _record_batch_failure(
+        self, actor_name: str, key: str, batch_id: str, corr_id: str, error: str, permanent: bool = False,
+    ) -> dict[str, Any] | None:
+        updated = self.actor_store.record_batch_failure(
+            actor_name, key, batch_id, error, self.outbox_max_attempts, permanent=permanent,
+        )
+        if updated is not None and updated.get("dead"):
+            self._record_flight(corr_id, f"{actor_name}[{key}]", "OUTBOX_BATCH_DEAD",
+                                f"batch={batch_id} attempts={updated.get('attempts', 0)} error={updated.get('last_error', '')}")
+            delivery_metrics().batch_dead_lettered({
+                "org.name": self.ir.get("name", ""),
+                "org.actor": actor_name,
+                "org.permanent": bool(permanent),
+            })
+        elif updated is not None:
+            self._record_flight(corr_id, f"{actor_name}[{key}]", "OUTBOX_BATCH_RETRY_FAILED",
+                                f"batch={batch_id} attempts={updated.get('attempts', 0)}/{self.outbox_max_attempts} error={updated.get('last_error', '')}")
+        return updated
+
+    def list_dead_outbox_batches(self) -> list[dict[str, Any]]:
+        dead: list[dict[str, Any]] = []
+        for entry in self.actor_store.load_all():
+            for batch in entry.pending_batches:
+                if batch.get("dead"):
+                    dead.append({
+                        "actorName": entry.actor_name,
+                        "key": entry.key,
+                        "batchId": batch["batch_id"],
+                        "inputEnvelopeId": batch["input_envelope_id"],
+                        "correlationId": batch["correlation_id"],
+                        "createdAtUtc": batch["created_at_utc"],
+                        "attempts": batch.get("attempts", 0),
+                        "lastError": batch.get("last_error"),
+                        "effectCount": len(batch["effects"]),
+                        "replayCount": len(batch["replay_envelopes"]),
+                    })
+        return dead
+
+    def requeue_dead_outbox_batch(self, batch_id: str) -> tuple[bool, bool, str | None, str | None]:
+        for entry in self.actor_store.load_all():
+            match = next((b for b in entry.pending_batches if b["batch_id"] == batch_id), None)
+            if match is None:
+                continue
+            changed = self.actor_store.requeue_dead_batch(entry.actor_name, entry.key, batch_id)
+            if changed:
+                self._record_flight(match["correlation_id"], f"{entry.actor_name}[{entry.key}]",
+                                    "OUTBOX_BATCH_REQUEUED", f"batch={batch_id}")
+            return changed, True, entry.actor_name, entry.key
+        return False, False, None, None
+
+    def discard_dead_outbox_batch(self, batch_id: str) -> tuple[bool, bool, str | None, str | None]:
+        for entry in self.actor_store.load_all():
+            match = next((b for b in entry.pending_batches if b["batch_id"] == batch_id), None)
+            if match is None:
+                continue
+            changed = self.actor_store.discard_dead_batch(entry.actor_name, entry.key, batch_id)
+            if changed:
+                self._record_flight(match["correlation_id"], f"{entry.actor_name}[{entry.key}]",
+                                    "OUTBOX_BATCH_DISCARDED", f"batch={batch_id}")
+            return changed, True, entry.actor_name, entry.key
+        return False, False, None, None
+
+    def _recover_entries(self, entries: list[Any], catch_per_batch: bool = False) -> int:
         recovered = 0
         for entry in entries:
             for batch in entry.pending_batches:
+                if batch.get("dead"):
+                    continue
                 corr_id = batch["correlation_id"]
-                parked = self._parked_gate_for_batch(corr_id, batch["batch_id"])
-                if parked is not None:
-                    if not self._resume_parked_batch(entry.actor_name, entry.key, batch, *parked):
-                        continue
-                else:
-                    thread_id = self._select_thread(corr_id, f"batch:{batch['batch_id']}")
-                    if not self._try_lease_batch(entry.actor_name, entry.key, batch, thread_id):
-                        continue
-                    queue: list[dict[str, Any]] = []
-                    approvals: list[dict[str, Any]] = []
-                    try:
-                        self._flush_batch(entry.actor_name, entry.key, batch, queue, approvals)
-                    except BaseException:
-                        self._release_thread_leases(thread_id)
+                try:
+                    parked = self._parked_gate_for_batch(corr_id, batch["batch_id"])
+                    if parked is not None:
+                        if not self._resume_parked_batch(entry.actor_name, entry.key, batch, *parked):
+                            continue
+                    else:
+                        thread_id = self._select_thread(corr_id, f"batch:{batch['batch_id']}")
+                        if not self._try_lease_batch(entry.actor_name, entry.key, batch, thread_id):
+                            continue
+                        queue: list[dict[str, Any]] = []
+                        approvals: list[dict[str, Any]] = []
+                        try:
+                            self._flush_batch(entry.actor_name, entry.key, batch, queue, approvals)
+                        except BaseException:
+                            self._release_thread_leases(thread_id)
+                            raise
+                        self._invoke_outer(corr_id, thread_id, {
+                            "correlation_id": corr_id,
+                            "queue": queue,
+                            "pending_approvals": approvals,
+                            "receiver_commit_only": False,
+                        })
+                    current = self.actor_store.load_one(entry.actor_name, entry.key)
+                    if current is not None and not any(b["batch_id"] == batch["batch_id"] for b in current.pending_batches):
+                        recovered += len(batch["effects"]) + len(batch["replay_envelopes"])
+                except Exception as exc:
+                    if not getattr(exc, "_aorg_batch_failure_recorded", False):
+                        self._record_batch_failure(
+                            entry.actor_name, entry.key, batch["batch_id"], corr_id, str(exc),
+                            permanent=isinstance(exc, UnknownEmitTargetError),
+                        )
+                    if not catch_per_batch:
                         raise
-                    self._invoke_outer(corr_id, thread_id, {
-                        "correlation_id": corr_id,
-                        "queue": queue,
-                        "pending_approvals": approvals,
-                        "receiver_commit_only": False,
-                    })
-                current = self.actor_store.load_one(entry.actor_name, entry.key)
-                if current is not None and not any(b["batch_id"] == batch["batch_id"] for b in current.pending_batches):
-                    recovered += len(batch["effects"]) + len(batch["replay_envelopes"])
         return recovered
 
     def _resume_parked_batch(self, actor_name: str, key: str, batch: dict[str, Any], thread_id: str, snap: Any) -> bool:
@@ -831,7 +905,7 @@ class AutoOrgLangGraphEngine:
             claimed = self.actor_store.try_claim_batch(actor_name, key, batch_id, self.outbox_lease_owner, self.outbox_lease_sec)
             if claimed:
                 current = self.actor_store.load_one(actor_name, key)
-                fresh = next((b for b in current.pending_batches if b["batch_id"] == batch_id), None) if current is not None else None
+                fresh = next((b for b in current.pending_batches if b["batch_id"] == batch_id and not b.get("dead")), None) if current is not None else None
                 if fresh is not None:
                     if "delivered_through" in fresh:
                         batch["delivered_through"] = fresh["delivered_through"]
@@ -934,7 +1008,7 @@ class AutoOrgLangGraphEngine:
             return True
         if self.actor_store.try_claim_batch(actor_name, key, batch_id, self.outbox_lease_owner, self.outbox_lease_sec):
             current = self.actor_store.load_one(actor_name, key)
-            if current is not None and any(b["batch_id"] == batch_id for b in current.pending_batches):
+            if current is not None and any(b["batch_id"] == batch_id and not b.get("dead") for b in current.pending_batches):
                 return True
             # Another deliverer finished the batch while this one's lease had lapsed.
             self._release_lease(lease)
@@ -1069,6 +1143,22 @@ class AutoOrgLangGraphEngine:
 
     def _build_outer_langgraph(self):
         def dispatch_node(state: dict[str, Any], config: RunnableConfig) -> dict[str, Any]:
+            active_batch: list[tuple[dict[str, Any], str] | None] = [None]
+            try:
+                return _dispatch_node_inner(state, config, active_batch)
+            except Exception as exc:
+                if active_batch[0] is not None and not getattr(exc, "_aorg_batch_failure_recorded", False):
+                    src, c_id = active_batch[0]
+                    self._record_batch_failure(
+                        src["actor"], src["key"], src["batch_id"], c_id,
+                        str(exc), permanent=isinstance(exc, UnknownEmitTargetError),
+                    )
+                    setattr(exc, "_aorg_batch_failure_recorded", True)
+                raise
+
+        def _dispatch_node_inner(
+            state: dict[str, Any], config: RunnableConfig, active_batch: list[tuple[dict[str, Any], str] | None],
+        ) -> dict[str, Any]:
             thread_id = config["configurable"]["thread_id"]
             corr_id = state["correlation_id"]
             queue = list(state["queue"])
@@ -1103,6 +1193,7 @@ class AutoOrgLangGraphEngine:
                 )
 
             while queue:
+                active_batch[0] = None
                 if pending_approvals and queue[0].get("__ack_batch"):
                     break
                 raw = queue.pop(0)
@@ -1122,10 +1213,13 @@ class AutoOrgLangGraphEngine:
                         hctx.skipped = True
                     continue
                 if raw.get("__continue_batch"):
+                    active_batch[0] = ({"actor": raw["actor"], "key": raw["key"], "batch_id": raw["batch"]["batch_id"]},
+                                       raw["batch"]["correlation_id"])
                     self._flush_batch(
                         raw["actor"], raw["key"], raw["batch"], queue, pending_approvals,
                         start_index=int(raw["start_index"]), is_retry=bool(raw.get("__is_retry")),
                     )
+                    active_batch[0] = None
                     if pending_approvals:
                         break
                     continue
@@ -1135,7 +1229,11 @@ class AutoOrgLangGraphEngine:
                             if hctx is not None:
                                 hctx.skipped = True
                             return False
+                        active_batch[0] = ({"actor": raw["actor"], "key": raw["key"], "batch_id": raw["batch"]["batch_id"]},
+                                           raw["batch"]["correlation_id"])
                         self._flush_batch(raw["actor"], raw["key"], raw["batch"], queue, pending_approvals, is_retry=bool(raw.get("__is_retry")))
+                        active_batch[0] = None
+                        return bool(pending_approvals)
                         return bool(pending_approvals)
                     if bool(raw.get("__is_retry")):
                         should_break = _run_fresh_batch()
@@ -1147,6 +1245,8 @@ class AutoOrgLangGraphEngine:
                 corr_id = raw.get("correlation_id", state["correlation_id"])
                 target = raw["target"]
                 is_root = hctx is not None and source is None and raw.get("envelope_id") == hctx.root_envelope_id
+                if source is not None:
+                    active_batch[0] = (source, corr_id)
 
                 if target == "External":
                     coerced_payload = coerce_payload(self.kernel.messages, raw["msg_type"], raw["payload"])
@@ -1495,7 +1595,15 @@ class AutoOrgLangGraphEngine:
                         queue.clear()
                         break
                     continue
-                raise ValueError(f"Unknown delivery target {target!r}")
+                self._record_flight(corr_id, raw["sender"], "EMIT_TARGET_REMOVED",
+                                    f"{raw['msg_type']} -> {target} (target not found)")
+                delivery_metrics().dropped_unknown_target({
+                    "org.name": self.ir.get("name", ""),
+                    "org.sender": raw["sender"],
+                    "org.target": target,
+                    "org.msg_type": raw["msg_type"],
+                })
+                raise UnknownEmitTargetError(target, raw["sender"], raw["msg_type"], corr_id)
 
             return {"queue": queue, "pending_approvals": pending_approvals}
 
@@ -1757,4 +1865,4 @@ class AutoOrgLangGraphEngine:
 
     def recover_stale_distributed_outboxes(self, min_age_seconds: float = 3.0) -> int:
         """Recover batches by their original age, including non-actor destinations and approvals."""
-        return self._recover_entries(self.actor_store.load_stale_pending_outboxes(min_age_seconds))
+        return self._recover_entries(self.actor_store.load_stale_pending_outboxes(min_age_seconds), catch_per_batch=True)
