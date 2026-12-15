@@ -60,6 +60,27 @@ public sealed class ProofCertificateTests
         }
         """;
 
+    private const string RecurringSpec = """
+        org Payments version "1.0.0" {
+          msg Start(id: Id)
+          msg Approved(id: Id, amount: Int)
+          msg Paid(id: Id, amount: Int)
+          actor Job keyed_by(id: Id) {
+            state { stage: Int = 0 }
+            on s: Start from Client { stage = 1 emit Approved(s.id, 10) -> Job }
+            on a: Approved from Job { stage = 2 emit Paid(a.id, a.amount) -> External }
+          }
+          verify Jobs {
+            bounds { Id: {"J1"} MaxWorldInputsPerKey: {1} }
+            world_emit Client : Start -> Job
+            invariant NonNeg: always forall j in Job: j.stage >= 0
+            temporal Starts: eventually forall j in Job: j.stage > 0
+            temporal Resolves: forall j in Job: whenever j.stage == 1 eventually j.stage == 2 within 2 steps
+            temporal Order: Paid must_be_preceded_by Approved matching id, amount
+          }
+        }
+        """;
+
     private static (ECDsa Key, ProofTrustOptions Trust) NewKey()
     {
         var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
@@ -230,6 +251,103 @@ public sealed class ProofCertificateTests
         var ex = Assert.Throws<OrgBundleIntegrityException>(() => old.VerifyIntegrity(ProofPolicy.StrictFormal, trust));
         Assert.Contains("missing initial-state temporal evidence", ex.Message);
         old.VerifyIntegrity(ProofPolicy.StrictFormal, ProofTrustOptions.None.WithReverification());
+    }
+
+    [Fact]
+    public void RecurringClaims_RoundTripBoundedEvidenceAndNormalizedPredicates()
+    {
+        var (key, trust) = NewKey();
+        using var _ = key;
+        var signed = SignedBundle(key, RecurringSpec);
+        var loaded = OrgBundle.FromManifestJson(signed.ToManifestJson(), ProofPolicy.StrictFormal, trust);
+        loaded.VerifyIntegrity(ProofPolicy.StrictFormal, ProofTrustOptions.None.WithReverification());
+        var cert = loaded.Attestation!.Certificate!;
+        Assert.Equal(cert.IrSha256, OrgBundle.ComputeIrSha256(loaded.Spec));
+        Assert.Equal(4, cert.Coverage.PropertiesChecked);
+        Assert.Equal(4, cert.Coverage.PropertiesProved);
+        Assert.Equal(["NonNeg", "Starts", "Resolves", "Order"], loaded.Attestation.PropertiesProved);
+        var bounds = Assert.Single(cert.Bounds);
+        Assert.Equal(["Resolves"], bounds.Responses);
+        Assert.Equal(["Order"], bounds.Precedences);
+        Assert.Contains(cert.Properties, p => p is { Kind: "temporal", HoldsInitially: false, TriggerCount: null });
+        Assert.Contains(cert.Properties, p => p is { Kind: "response", Name: "Resolves", HoldsInitially: null, TriggerCount: 1 });
+        Assert.Contains(cert.Properties, p => p is { Kind: "precedence", Name: "Order", HoldsInitially: null, TriggerCount: 1 });
+    }
+
+    [Theory]
+    [InlineData("whenever j.stage == 1", "whenever j.stage == 0")]
+    [InlineData("eventually j.stage == 2", "eventually j.stage == 1")]
+    [InlineData("within 2 steps", "")]
+    [InlineData("matching id, amount", "matching id")]
+    [InlineData("Paid must_be_preceded_by Approved", "Approved must_be_preceded_by Paid")]
+    public void RecurringClaims_ArePartOfTheLawAndAbstraction(string find, string replacement)
+    {
+        var before = OrgBundle.Build(AorgParser.Parse(RecurringSpec), RecurringSpec);
+        var src = RecurringSpec.Replace(find, replacement);
+        var after = OrgBundle.Build(AorgParser.Parse(src), src);
+        Assert.Equal(before.ContractSha256, after.ContractSha256);
+        Assert.NotEqual(before.LawSha256, after.LawSha256);
+        Assert.NotEqual(OrgBundle.ComputeAbstractionSha256(before.Spec), OrgBundle.ComputeAbstractionSha256(after.Spec));
+    }
+
+    [Fact]
+    public void RecurringClaims_NoTriggersCannotBeDischargedByInduction()
+    {
+        var src = RecurringSpec.Replace("whenever j.stage == 1", "whenever j.stage == 3")
+            .Replace("emit Paid(a.id, a.amount) -> External", "");
+        var spec = AorgParser.Parse(src);
+        var cert = ProofCertifier.Certify(spec).Certificate!;
+        Assert.Equal(ProofTiers.DevBfs, cert.Tier);
+        Assert.Equal(2, cert.Coverage.PropertiesProved);
+        Assert.Equal(["Jobs.Resolves", "Jobs.Order"], cert.Coverage.VacuousProperties);
+        Assert.Equal(["NonNeg", "Starts"], ProofAttestation.FromCertificate(cert).PropertiesProved);
+        Assert.All(cert.Properties.Where(p => p.Kind is "response" or "precedence"), p =>
+        {
+            Assert.Equal(0, p.TriggerCount);
+            Assert.Equal(ProofPropertyResults.Vacuous, p.Result);
+        });
+        var claimed = cert with
+        {
+            Tier = ProofTiers.StrictFormal,
+            Properties = [.. cert.Properties.Select(p => p with { Result = "proved" }),
+                new("Jobs", "Resolves", "inductive_invariant", "proved", "induction", ProofScopes.Unbounded, true)],
+            Coverage = cert.Coverage with { PropertiesProved = 4, VacuousProperties = [] }
+        };
+        var (key, trust) = NewKey();
+        using var _ = key;
+        var forged = ProofCertifier.Seal(spec, src, claimed, key);
+        var ex = Assert.Throws<OrgBundleIntegrityException>(() => forged.VerifyIntegrity(ProofPolicy.StrictFormal, trust));
+        Assert.Contains("vacuous response", ex.Message);
+        Assert.Contains("vacuous precedence", ex.Message);
+    }
+
+    [Theory]
+    [InlineData("response")]
+    [InlineData("precedence")]
+    public void RecurringClaims_RequireEvidenceForEveryIrDeclarationEvenWhenSigned(string kind)
+    {
+        var (key, trust) = NewKey();
+        using var _ = key;
+        var signed = SignedBundle(key, RecurringSpec);
+        var cert = signed.Attestation!.Certificate!;
+        var missing = cert with { Properties = [.. cert.Properties.Select(p => p.Kind == kind ? p with { TriggerCount = null } : p)] };
+        var old = ProofCertifier.Seal(signed.Spec, RecurringSpec, missing, key);
+        var ex = Assert.Throws<OrgBundleIntegrityException>(() => old.VerifyIntegrity(ProofPolicy.StrictFormal, trust));
+        Assert.Contains("missing trigger count", ex.Message);
+
+        var bound = Assert.Single(cert.Bounds);
+        var omitted = cert with
+        {
+            Properties = [.. cert.Properties.Where(p => p.Kind != kind)],
+            Coverage = cert.Coverage with { PropertiesChecked = 3, PropertiesProved = 3 },
+            Bounds = [kind == "response" ? bound with { Responses = null } : bound with { Precedences = null }]
+        };
+        Assert.Empty(omitted.StrictFormalBlockers());
+        var forged = ProofCertifier.Seal(signed.Spec, RecurringSpec, omitted, key);
+        ex = Assert.Throws<OrgBundleIntegrityException>(() => forged.VerifyIntegrity(ProofPolicy.StrictFormal, trust));
+        Assert.Contains("verify claims in the IR", ex.Message);
+        Assert.Throws<OrgBundleIntegrityException>(() => forged.VerifyIntegrity(ProofPolicy.StrictFormal,
+            new ProofTrustOptions { Reverifier = _ => omitted }));
     }
 
     [Fact]

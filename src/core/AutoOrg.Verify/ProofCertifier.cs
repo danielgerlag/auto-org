@@ -69,7 +69,8 @@ public static class ProofCertifier
                 var comp = CompositionalVerifier.Verify(spec, bounded);
                 if (!comp.Passed)
                 {
-                    failures.Add($"[COMP FAIL] {v.Name}: unmatched assumptions [{string.Join(", ", comp.UnmatchedAssumptions)}]");
+                    var reason = comp.UnsupportedReason ?? $"unmatched assumptions [{string.Join(", ", comp.UnmatchedAssumptions)}]";
+                    failures.Add($"[COMP FAIL] {v.Name}: {reason}");
                     return new(null, failures);
                 }
                 compStates += comp.TotalExploredStates;
@@ -244,6 +245,8 @@ public static class ProofCertifier
         LimitsHit: (rep.Warnings ?? []).Where(w => w.StartsWith("Bound: ", StringComparison.Ordinal)).Select(w => w["Bound: ".Length..]).ToList(),
         ActorKeyCounts: rep.Coverage?.ActorKeyCounts is { Count: > 0 } ak ? new SortedDictionary<string, int>(ak.ToDictionary(), StringComparer.Ordinal) : null)
     {
+        Responses = v.Responses?.Select(r => r.Name).ToList(),
+        Precedences = v.Precedences?.Select(p => p.Name).ToList(),
         EffectiveLimits = rep.EffectiveLimits
     };
 
@@ -262,7 +265,8 @@ public static class ProofCertifier
             yield return new(v.Name, i.Name, "invariant", result, "bfs");
         }
         // Liveness checks run in declaration order after BFS and stop at the first witness.
-        bool checking = rep.ExploredAllStates && (rep.FailureKind != "TemporalLiveness" || rep.ViolatedPropertyIndex.HasValue);
+        bool checking = rep.ExploredAllStates && (rep.FailureKind != "TemporalLiveness"
+            || rep.ViolatedPropertyIndex.HasValue || rep.MonitorViolation is not null);
         for (int index = 0; index < v.Temporals.Count; index++)
         {
             var t = v.Temporals[index];
@@ -277,6 +281,19 @@ public static class ProofCertifier
                 Detail = initial?.Description
             };
             if (result == ProofPropertyResults.Violated) checking = false;
+        }
+        foreach (var (name, kind, needsCycleCheck) in (v.Responses ?? []).Select(r => (r.Name, "response", r.WithinSteps is null))
+                     .Concat((v.Precedences ?? []).Select(p => (p.Name, "precedence", false))))
+        {
+            int? triggers = coverage.TriggerCounts.TryGetValue(name, out var count) ? count : null;
+            // Deadlines and precedence are checked inline. A legacy liveness failure can stop
+            // the run before pending-response cycles are examined, even after a complete BFS.
+            var result = rep.MonitorViolation?.Property == name ? ProofPropertyResults.Violated
+                : !rep.ExploredAllStates || triggers is null ? ProofPropertyResults.Skipped
+                : triggers == 0 ? ProofPropertyResults.Vacuous
+                : needsCycleCheck && rep.FailureKind == "TemporalLiveness" ? ProofPropertyResults.Skipped
+                : ProofPropertyResults.Proved;
+            yield return new(v.Name, name, kind, result, "bfs") { TriggerCount = triggers };
         }
     }
 

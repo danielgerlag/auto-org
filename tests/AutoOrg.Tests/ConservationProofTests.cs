@@ -252,6 +252,45 @@ public sealed class ConservationProofTests
     }
 
     [SmtSolverFact]
+    public void MixedMonitorsKeepBfsEvidenceSeparateFromConservation()
+    {
+        var source = Source.Replace("msg Credit", "msg Settled(id: Id, amount: Int) msg Credit")
+            .Replace("credited = credited + c.amount", "credited = credited + c.amount emit Settled(id, c.amount) -> External")
+            .Replace("conservation Balanced:", """
+                temporal Recorded: forall r in Receiver: whenever r.credited > 0 eventually r.credited >= 1 within 0 steps
+                temporal Ordered: Settled must_be_preceded_by Credit matching id, amount
+                conservation Balanced:
+                """);
+        var spec = AorgParser.Parse(source);
+        var block = spec.Verifications.Single();
+        Assert.False(ProofCertifier.Certify(spec, "bfs").Passed);
+        Assert.Throws<TlaEmitException>(() => TlaEmitter.EmitTlaModule(spec, block));
+        Assert.Throws<TlaEmitException>(() => TlaEmitter.EmitTlcConfig(spec, block.BoundedPart()));
+        var result = ProofCertifier.Certify(spec, "induction");
+        Assert.True(result.Passed, string.Join("; ", result.Failures));
+        var cert = result.Certificate!;
+        Assert.Equal(2, cert.Coverage.PropertiesChecked);
+        Assert.Collection(cert.Properties,
+            p => Assert.True(p is { Kind: "response", TriggerCount: > 0, Result: "proved", Engine: "bfs", IsUnbounded: false }),
+            p => Assert.True(p is { Kind: "precedence", TriggerCount: > 0, Result: "proved", Engine: "bfs", IsUnbounded: false }),
+            p => Assert.True(p is { Kind: "conservation", FuzzValidated: false, Result: "proved", IsUnbounded: true }));
+        Assert.Equal(2, cert.Engines.Single(e => e.Name == "induction").BoundedOnly!.Count);
+        var loaded = OrgBundle.FromManifestJson(ProofCertifier.Seal(spec, source, cert).ToManifestJson(), ProofPolicy.DevBfs);
+        Assert.True(loaded.Spec.Verifications.Single().HasMonitors);
+        Assert.Single(loaded.Spec.Verifications.Single().ConservationClaims);
+        foreach (var kind in new[] { "response", "precedence", "conservation" })
+        {
+            var incomplete = cert with { Properties = cert.Properties.Where(p => p.Kind != kind).ToList() };
+            Assert.Throws<OrgBundleIntegrityException>(() => ProofCertifier.Seal(spec, source, incomplete).VerifyIntegrity(ProofPolicy.DevBfs));
+        }
+        foreach (var name in new[] { "Ordered", "Recorded" })
+            Assert.Contains(StaticAnalyzer.Analyze(AorgParser.Parse(source.Replace("Balanced:", $"{name}:"))), d => d.Code == "AORG030");
+        var failed = ProofCertifier.Certify(AorgParser.Parse(source.Replace("r.credited >= 1", "r.credited < 0")), "induction");
+        Assert.Equal("TemporalDeadline", failed.FailedModel!.Value.Report.FailureKind);
+        Assert.Null(failed.Certificate);
+    }
+
+    [SmtSolverFact]
     public async Task CliAndBundleBindTheUnboundedClaimWithoutStrictCredit()
     {
         var output = new StringWriter();

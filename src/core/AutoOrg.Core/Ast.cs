@@ -196,6 +196,8 @@ public sealed record PolicyDecl(string Name, IReadOnlyList<PolicyRule> Rules);
 
 public sealed record ExternalEmitSpec(string ExternalName, string MsgType, string TargetActor);
 public sealed record NamedAssertion(string Name, string QuantifierVar, string TargetCollection, Expr Predicate);
+public sealed record ResponseAssertion(string Name, string QuantifierVar, string TargetCollection, Expr Trigger, Expr Response, int? WithinSteps);
+public sealed record PrecedenceAssertion(string Name, string Message, string Prerequisite, IReadOnlyList<string> Matching);
 
 public sealed record ConservationTerm(string Owner, string Field, bool InTransit)
 {
@@ -223,6 +225,12 @@ public sealed record VerifyDecl(
 
     /// <summary>For callers that separately discharge or explicitly report the induction-only claims.</summary>
     public VerifyDecl BoundedPart() => ConservationClaims.Count == 0 ? this : this with { Conservations = null };
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyList<ResponseAssertion>? Responses { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyList<PrecedenceAssertion>? Precedences { get; init; }
+    [JsonIgnore]
+    public bool HasMonitors => Responses is { Count: > 0 } || Precedences is { Count: > 0 };
 }
 
 public sealed record LearnDecl(

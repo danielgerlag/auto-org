@@ -52,6 +52,12 @@ public sealed record ProofBoundsRecord(
     IReadOnlyDictionary<string, int>? ActorKeyCounts = null)
 {
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyList<string>? Responses { get; init; }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyList<string>? Precedences { get; init; }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public IReadOnlyDictionary<string, string>? EffectiveLimits { get; init; }
 }
 
@@ -113,7 +119,13 @@ public sealed record ProofPropertyResult(
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public bool? HoldsInitially { get; init; }
 
+    /// <summary>Distinct actor keys (response) or matching emission tuples (precedence) that triggered this claim.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? TriggerCount { get; init; }
+
     public bool IsUnbounded => string.Equals(Scope, ProofScopes.Unbounded, StringComparison.Ordinal);
+
+    internal bool IsBoundedClaim => !IsUnbounded && Kind is "invariant" or "temporal" or "response" or "precedence";
 
     /// <summary>An unbounded proof that counts toward `strict_formal`: proved, and inside the fuzz-validated fragment.</summary>
     public bool IsValidatedUnboundedProof =>
@@ -165,6 +177,11 @@ public sealed record ProofCertificate(
         if (Coverage.Truncated) b.Add("state-space exploration was truncated");
         if (Coverage.DecisionsSkipped > 0) b.Add($"{Coverage.DecisionsSkipped} decision table(s) were skipped by a solver");
         var props = Properties ?? [];
+        if (props.Any(p => p is null) || (Bounds ?? []).Any(r => r is null))
+        {
+            b.Add("malformed property results or bounds");
+            return b;
+        }
         if (props.Any(p => p.Kind == "conservation"))
             b.Add("conservation proofs are outside the fuzz-validated fragment");
         // Induction can discharge an invariant, never a same-named progress obligation.
@@ -177,6 +194,26 @@ public sealed record ProofCertificate(
             else if (t.HoldsInitially is null)
                 b.Add($"{t.Verify}.{t.Name}: missing initial-state temporal evidence; rebuild the certificate");
         }
+        var monitors = props.Where(p => p.Kind is "response" or "precedence").ToList();
+        foreach (var p in monitors)
+        {
+            var name = $"{p.Verify}.{p.Name}";
+            unboundedProofs.Remove(name);
+            if (p.Scope is not (null or ProofScopes.Bounded) || p.Engine != "bfs")
+                b.Add($"{name}: {p.Kind} requires bounded BFS evidence");
+            if (p.TriggerCount is null)
+                b.Add($"{name}: missing trigger count for {p.Kind}; rebuild the certificate");
+            else if (p.TriggerCount <= 0)
+                b.Add($"{name}: vacuous {p.Kind}; trigger count must be positive");
+        }
+        if (monitors.Count > 0 && !(Engines ?? []).Any(e => e is { Name: "bfs", Completed: true, Passed: true, Exhaustive: true }))
+            b.Add("response and precedence claims require an exhaustive BFS run");
+        var declared = (Bounds ?? []).SelectMany(r =>
+            (r.Responses ?? []).Select(name => (r.Verify, Kind: "response", Name: name))
+                .Concat((r.Precedences ?? []).Select(name => (r.Verify, Kind: "precedence", Name: name)))).ToList();
+        if (declared.Count != monitors.Count || declared.DistinctBy(c => (c.Verify, c.Name)).Count() != declared.Count
+            || !declared.ToHashSet().SetEquals(monitors.Select(p => (p.Verify, p.Kind, p.Name))))
+            b.Add("bounded response and precedence results do not match the claims in the certificate bounds");
         var vac = (Coverage.VacuousProperties ?? []).Where(v => !unboundedProofs.Contains(v)).ToList();
         if (vac.Count > 0) b.Add($"vacuous properties: {string.Join(", ", vac)}");
         var notProved = props.Where(p => p.IsUnbounded
@@ -185,7 +222,9 @@ public sealed record ProofCertificate(
                   && !(p.Kind == "invariant" && string.Equals(p.Result, ProofPropertyResults.Vacuous, StringComparison.Ordinal) && unboundedProofs.Contains($"{p.Verify}.{p.Name}")))
             .ToList();
         if (notProved.Count > 0) b.Add($"properties not proved: {string.Join(", ", notProved.Select(p => $"{p.Verify}.{p.Name}={p.Result}"))}");
-        if (props.Count(p => !p.IsUnbounded && p.Kind is "invariant" or "temporal") < Coverage.PropertiesChecked)
+        var bounded = props.Where(p => p.IsBoundedClaim).ToList();
+        if (bounded.Count < Coverage.PropertiesChecked || (monitors.Count > 0 &&
+            (bounded.Count != Coverage.PropertiesChecked || bounded.Count(p => p.Result == ProofPropertyResults.Proved) != Coverage.PropertiesProved)))
             b.Add("property results do not account for every checked property");
         foreach (var e in Engines ?? [])
         {

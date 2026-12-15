@@ -41,7 +41,7 @@ public sealed record ProofAttestation(
             certificate.Coverage.ExploredStates,
             certificate.Coverage.TransitionsExplored,
             certificate.Properties
-                .Where(p => p.Kind is "invariant" or "temporal" && p.Result == ProofPropertyResults.Proved)
+                .Where(p => p.IsBoundedClaim && p.Result == ProofPropertyResults.Proved)
                 .Select(p => p.Name).Distinct(StringComparer.Ordinal).ToList(),
             $"{certificate.Verifier.Tool}/{certificate.Verifier.Version}+{certificate.Engine}")
         {
@@ -182,12 +182,20 @@ public sealed record OrgBundle(
         foreach (var fn in spec.ExternFunctions.OrderBy(x => x.Name, StringComparer.Ordinal))
             lawCanonical.Append("ENSURES:").Append(fn.Name).Append(':').Append(fn.Ensures is null ? "" : LawCanonical.Expr(fn.Ensures)).Append(newline);
         foreach (var v in spec.Verifications.OrderBy(x => x.Name, StringComparer.Ordinal))
+        {
             lawCanonical.Append("VER:").Append(v.Name).Append(':')
                 .Append(string.Join(";", v.Invariants.Select(i => $"{i.Name}:{LawCanonical.Expr(i.Predicate)}")))
                 .Append('|').Append(string.Join(";", v.Temporals.Select(t => $"{t.Name}:{LawCanonical.Expr(t.Predicate)}"))).Append(newline);
-        foreach (var v in spec.Verifications.OrderBy(x => x.Name, StringComparer.Ordinal))
             foreach (var claim in v.ConservationClaims)
                 lawCanonical.Append("CONSERVATION:").Append(v.Name).Append(':').Append(claim.Name).Append(':').Append(claim).Append(newline);
+            foreach (var r in v.Responses ?? [])
+                lawCanonical.Append("RESPONSE:").Append(r.Name).Append(':').Append(r.QuantifierVar).Append(':').Append(r.TargetCollection)
+                    .Append(':').Append(LawCanonical.Expr(r.Trigger)).Append(':').Append(LawCanonical.Expr(r.Response))
+                    .Append(':').Append(r.WithinSteps?.ToString(CultureInfo.InvariantCulture)).Append(newline);
+            foreach (var p in v.Precedences ?? [])
+                lawCanonical.Append("PRECEDENCE:").Append(p.Name).Append(':').Append(p.Message).Append(':').Append(p.Prerequisite)
+                    .Append(':').Append(string.Join(",", p.Matching)).Append(newline);
+        }
         foreach (var l in spec.LearnLoops.OrderBy(x => x.Name, StringComparer.Ordinal))
             lawCanonical.Append("LEARN:").Append(l.Name).Append(':')
                 .Append(string.Join(",", l.Targets)).Append(':')
@@ -337,6 +345,8 @@ public sealed record OrgBundle(
                 evidence.Properties is null || evidence.Properties.Any(p => p is null) ||
                 !evidence.Engines.Any(e => e.Name == "induction" && e.Completed && e.Passed))
                 throw new OrgBundleIntegrityException("Conservation needs an induction certificate for this exact IR.");
+            if (Spec.Verifications.Any(v => v.HasMonitors) && !MatchesBoundedClaims(evidence))
+                throw new OrgBundleIntegrityException("Bounded property results do not match the verify claims in the IR.");
             foreach (var v in Spec.Verifications)
                 foreach (var claim in v.ConservationClaims)
                     if (!evidence.Properties.Any(p => p.Verify == v.Name && p.Name == claim.Name &&
@@ -468,7 +478,24 @@ public sealed record OrgBundle(
                 errors.Add($"verifier version '{cert.Verifier!.Version}' is older than minimum required '{minVerifierVersion}'");
         }
         errors.AddRange(cert.StrictFormalBlockers());
+        if ((Spec.Verifications.Any(v => v.HasMonitors) || (cert.Properties ?? []).Any(p => p?.Kind is "response" or "precedence"))
+            && !MatchesBoundedClaims(cert))
+            errors.Add("bounded property results do not match the verify claims in the IR");
         return errors;
+    }
+
+    private bool MatchesBoundedClaims(ProofCertificate cert)
+    {
+        // A signer could omit a result and lower the coverage totals and bounds to agree. Start from the IR.
+        var claims = Spec.Verifications.SelectMany(v => v.Invariants.Select(i => (v.Name, "invariant", i.Name))
+            .Concat(v.Temporals.Select(t => (v.Name, "temporal", t.Name)))
+            .Concat((v.Responses ?? []).Select(r => (v.Name, "response", r.Name)))
+            .Concat((v.Precedences ?? []).Select(p => (v.Name, "precedence", p.Name))));
+        var results = (cert.Properties ?? [])
+            .Where(p => p is { IsBoundedClaim: true })
+            .Select(p => (p.Verify, p.Kind, p.Name));
+        return cert.Coverage?.VerifyBlocks == Spec.Verifications.Count &&
+            claims.CountBy(c => c).ToHashSet().SetEquals(results.CountBy(c => c));
     }
 
     public bool CanHotSwapFrom(OrgBundle current, ProofPolicy policy, out string reason)
@@ -646,7 +673,8 @@ public sealed record OrgBundle(
             {
                 Bounds = v.Bounds.ToDictionary(kv => kv.Key, kv => (IReadOnlyList<object>)kv.Value.Select(x => Unwrap(x)!).ToList(), StringComparer.Ordinal),
                 Invariants = v.Invariants.Select(inv => inv with { Predicate = NormExpr(inv.Predicate) }).ToList(),
-                Temporals = v.Temporals.Select(t => t with { Predicate = NormExpr(t.Predicate) }).ToList()
+                Temporals = v.Temporals.Select(t => t with { Predicate = NormExpr(t.Predicate) }).ToList(),
+                Responses = v.Responses?.Select(r => r with { Trigger = NormExpr(r.Trigger), Response = NormExpr(r.Response) }).ToList()
             }).ToList(),
             ExternFns = s.ExternFns?.Select(f => f with { Ensures = f.Ensures is null ? null : NormExpr(f.Ensures) }).ToList(),
             DomainDecls = s.DomainDecls?.Select(d => d with

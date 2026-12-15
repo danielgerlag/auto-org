@@ -1555,6 +1555,8 @@ public sealed class AorgParser
                 sub = new AorgParser(subTokens, subDir, _rootDirectory, _importStack, resolved).ParseOrg();
                 if (sub.Verifications.Any(v => v.ConservationClaims.Count > 0))
                     throw new FormatException($"Domain '{name}' contains a conservation claim. Declare it in the root org's verify block so it covers all actors.");
+                if (sub.Verifications.Any(v => v.HasMonitors))
+                    throw new FormatException($"Domain '{name}' cannot import recurring response or precedence claims. Verify the module directly with BFS.");
             }
             finally
             {
@@ -1808,6 +1810,8 @@ public sealed class AorgParser
         var invariants = new List<NamedAssertion>();
         var temporals = new List<NamedAssertion>();
         var conservations = new List<ConservationDecl>();
+        var responses = new List<ResponseAssertion>();
+        var precedences = new List<PrecedenceAssertion>();
 
         while (Peek().Text != "}")
         {
@@ -1819,47 +1823,45 @@ public sealed class AorgParser
                 var left = ParseConservationSum();
                 Expect("==");
                 conservations.Add(Mark(new ConservationDecl(claim, left, ParseConservationSum()), itemStart));
-                continue;
             }
-            int invBefore = invariants.Count, tempBefore = temporals.Count, extBefore = extEmits.Count;
-            ParseVerifyItem(bounds, extEmits, invariants, temporals);
-            if (invariants.Count > invBefore) Mark(invariants[^1], itemStart);
-            if (temporals.Count > tempBefore) Mark(temporals[^1], itemStart);
-            if (extEmits.Count > extBefore) Mark(extEmits[^1], itemStart);
-        }
-        Expect("}");
-        return Mark(new VerifyDecl(name, bounds, extEmits, invariants, temporals)
-        {
-            Conservations = conservations.Count == 0 ? null : conservations
-        }, verifyStart);
-    }
-
-    private List<ConservationTerm> ParseConservationSum()
-    {
-        var terms = new List<ConservationTerm>();
-        do
-        {
-            var start = Peek();
-            bool transit = Match("in_transit");
-            if (!transit) Expect("sum");
-            Expect("(");
-            var owner = ExpectIdent();
-            Expect(".");
-            var field = ExpectIdent();
-            Expect(")");
-            terms.Add(Mark(new ConservationTerm(owner, field, transit), start));
-        } while (Match("+"));
-        return terms;
-    }
-
-    private void ParseVerifyItem(
-        Dictionary<string, IReadOnlyList<object>> bounds,
-        List<ExternalEmitSpec> extEmits,
-        List<NamedAssertion> invariants,
-        List<NamedAssertion> temporals)
-    {
-        {
-            if (Match("bounds"))
+            else if (Match("temporal"))
+            {
+                var property = ExpectIdent();
+                Expect(":");
+                if (Match("eventually"))
+                {
+                    temporals.Add(Mark(ParseAssertion(property), itemStart));
+                }
+                else if (Peek().Text == "forall")
+                {
+                    var (variable, actor, _) = ParseActorQuantifier(property);
+                    Expect("whenever");
+                    var trigger = ParseExpr();
+                    Expect("eventually");
+                    var response = ParseExpr();
+                    int? within = null;
+                    if (Match("within"))
+                    {
+                        var n = Next();
+                        if (n.Kind != "NUMBER" || !int.TryParse(n.Text, NumberStyles.None, CultureInfo.InvariantCulture, out int steps))
+                            throw new FormatException($"Line {n.Line}: Expected a non-negative integer step bound.");
+                        Expect("steps");
+                        within = steps;
+                    }
+                    responses.Add(Mark(new ResponseAssertion(property, variable, actor, trigger, response, within), itemStart));
+                }
+                else
+                {
+                    var message = ExpectIdent();
+                    Expect("must_be_preceded_by");
+                    var prerequisite = ExpectIdent();
+                    Expect("matching");
+                    var fields = new List<string> { ExpectIdent() };
+                    while (Match(",")) fields.Add(ExpectIdent());
+                    precedences.Add(Mark(new PrecedenceAssertion(property, message, prerequisite, fields), itemStart));
+                }
+            }
+            else if (Match("bounds"))
             {
                 Expect("{");
                 while (Peek().Text != "}")
@@ -1893,27 +1895,47 @@ public sealed class AorgParser
                 var msgType = ExpectIdent();
                 Expect("->");
                 var target = ExpectIdent();
-                extEmits.Add(new ExternalEmitSpec(extName, msgType, target));
+                extEmits.Add(Mark(new ExternalEmitSpec(extName, msgType, target), itemStart));
             }
             else if (Match("invariant"))
             {
-                invariants.Add(ParseAssertion("always"));
+                var iname = ExpectIdent();
+                Expect(":");
+                Expect("always");
+                invariants.Add(Mark(ParseAssertion(iname), itemStart));
             }
-            else if (Match("temporal"))
-            {
-                temporals.Add(ParseAssertion("eventually"));
-            }
-            else throw new FormatException($"Line {Peek().Line}: Unexpected verify item '{Peek().Text}'");
+            else throw new FormatException($"Line {Peek().Line}: Unexpected verify item '{Peek().Text}'.");
         }
+        Expect("}");
+        return Mark(new VerifyDecl(name, bounds, extEmits, invariants, temporals)
+        {
+            Conservations = conservations.Count == 0 ? null : conservations,
+            Responses = responses.Count == 0 ? null : responses,
+            Precedences = precedences.Count == 0 ? null : precedences
+        }, verifyStart);
     }
 
-    private NamedAssertion ParseAssertion(string modality)
+    private List<ConservationTerm> ParseConservationSum()
     {
-        var name = ExpectIdent();
-        Expect(":");
-        Expect(modality);
-        if (!Match("forall")) return new(name, "__global__", "__global__", ParseExpr());
+        var terms = new List<ConservationTerm>();
+        do
+        {
+            var start = Peek();
+            bool transit = Match("in_transit");
+            if (!transit) Expect("sum");
+            Expect("(");
+            var owner = ExpectIdent();
+            Expect(".");
+            var field = ExpectIdent();
+            Expect(")");
+            terms.Add(Mark(new ConservationTerm(owner, field, transit), start));
+        } while (Match("+"));
+        return terms;
+    }
 
+    private (string Variable, string Actor, SourceSpan Target) ParseActorQuantifier(string name)
+    {
+        Expect("forall");
         var variable = ExpectIdent();
         Expect("in");
         var target = Peek();
@@ -1921,8 +1943,15 @@ public sealed class AorgParser
         if (actor == "__global__")
             throw new FormatException($"Line {target.Line}: '{name}' cannot quantify over reserved target '__global__'. Omit 'forall' for a global property.");
         Expect(":");
+        return (variable, actor, new SourceSpan(target.Line, target.Col, target.EndLine, target.EndCol, _sourceFile));
+    }
+
+    private NamedAssertion ParseAssertion(string name)
+    {
+        if (Peek().Text != "forall") return new(name, "__global__", "__global__", ParseExpr());
+        var (variable, actor, target) = ParseActorQuantifier(name);
         var assertion = new NamedAssertion(name, variable, actor, ParseExpr());
-        AorgSourceMap.RecordTarget(assertion, new SourceSpan(target.Line, target.Col, target.EndLine, target.EndCol, _sourceFile));
+        AorgSourceMap.RecordTarget(assertion, target);
         return assertion;
     }
 

@@ -44,6 +44,8 @@ public static class ProofReferenceBinder
                 errors.AddRange(AnalyzeAssertion(spec, temporal, $"verify '{verify.Name}' temporal"));
             foreach (var claim in verify.ConservationClaims)
                 errors.AddRange(BindConservation(spec, verify, claim));
+            foreach (var diagnostic in TemporalBindings.Validate(spec, verify))
+                errors.Add(new(verify.Name, diagnostic));
         }
 
         foreach (var domain in spec.Domains)
@@ -81,7 +83,9 @@ public static class ProofReferenceBinder
             string.IsNullOrWhiteSpace(claim.Name) || claim.Name.Contains('.') ||
             spec.Verifications.Count(v => v.Name == verify.Name) > 1 ||
             verify.ConservationClaims.Count(c => c.Name == claim.Name) != 1 ||
-            verify.Invariants.Concat(verify.Temporals).Any(p => p.Name == claim.Name))
+            verify.Invariants.Concat(verify.Temporals).Any(p => p.Name == claim.Name) ||
+            (verify.Responses ?? []).Any(p => p.Name == claim.Name) ||
+            (verify.Precedences ?? []).Any(p => p.Name == claim.Name))
             yield return site.Error("ambiguous block or property name.");
 
         var terms = claim.Left.Concat(claim.Right);

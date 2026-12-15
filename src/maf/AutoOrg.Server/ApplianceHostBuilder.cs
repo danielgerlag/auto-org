@@ -241,6 +241,7 @@ public static class ApplianceHostBuilder
             totalStates += rep.ExploredStates;
             totalTransitions += rep.TransitionsExplored;
             verifiedProps.AddRange(v.Invariants.Select(i => i.Name));
+            verifiedProps.AddRange(rep.Coverage!.TriggerCounts.Where(kv => kv.Value > 0).Select(kv => kv.Key));
         }
 
         var attestation = new ProofAttestation(
@@ -844,8 +845,8 @@ public static class ApplianceHostBuilder
         {
             var emittedTla = bundle.Spec.Verifications.FirstOrDefault() switch
             {
-                null => "",
                 { ConservationClaims.Count: > 0 } => @"\* No TLA+ module: " + ConservationDecl.RequiresInduction,
+                null or { HasMonitors: true } => "",
                 var block => TlaEmitter.EmitTlaModule(bundle.Spec, block)
             };
             var vizOpts = new VisualizerOptions(

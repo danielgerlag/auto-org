@@ -150,6 +150,12 @@ internal sealed partial class ReplaySession
         var searchOrder = verify is null ? spec.Verifications : [verify, .. spec.Verifications.Where(v => v != verify)];
         foreach (var v in searchOrder)
         {
+            if (v.Responses?.Any(r => r.Name == scenario.ViolatedProperty) == true ||
+                v.Precedences?.Any(p => p.Name == scenario.ViolatedProperty) == true)
+            {
+                _unsupportedMonitor = true;
+                break;
+            }
             if (v.Invariants.FirstOrDefault(i => i.Name == scenario.ViolatedProperty) is { } inv) { _property = inv; break; }
             if (v.Temporals.FirstOrDefault(i => i.Name == scenario.ViolatedProperty) is { } tmp) { _property = tmp; _propertyIsTemporal = true; break; }
         }
@@ -165,8 +171,12 @@ internal sealed partial class ReplaySession
             ? Convert.ToDouble(vals[0], CultureInfo.InvariantCulture)
             : fallback;
 
+    private readonly bool _unsupportedMonitor;
+
     public async Task<CounterexampleReplayResult> RunAsync(string? specNote)
     {
+        if (_unsupportedMonitor)
+            return Finish(ReplayVerdict.Inconclusive, "Runtime replay does not support recurring response or precedence; use the BFS witness.");
         if (specNote is not null) Log(null, "spec", specNote);
         if (_scenario.Steps.Count == 0)
             return Finish(ReplayVerdict.Inconclusive, "The counterexample has no steps to replay.");

@@ -19,6 +19,8 @@ from autoorg_core.kernel import PythonOrgStepKernel
 from autoorg_core.proof import (
     canonical_json,
     canonical_sha256,
+    compute_abstraction_sha256,
+    compute_ir_sha256,
     generate_key_pair,
     load_public_key_pem,
     open_envelope,
@@ -218,6 +220,83 @@ def test_temporal_requires_initial_state_evidence_and_cannot_be_rescued_by_induc
     cert["coverage"]["vacuousProperties"] = ["PayProof.NonNeg"]
     cert["properties"].append(_unbounded("proved", True))
     assert any("NonNeg=vacuous" in b for b in strict_formal_blockers(cert))
+
+
+def _recurring_bundle() -> tuple[dict, dict]:
+    bundle = _signed_bundle()
+    cert = _signed_cert(bundle)
+    ir = bundle["ir"]
+    block = ir["verifications"][0]
+    predicate = block["invariants"][0]["predicate"]
+    block["responses"] = [{"name": "Resolves", "quantifierVar": "a", "targetCollection": "PayActor",
+                           "trigger": {**predicate, "op": ">"}, "response": predicate, "withinSteps": 2}]
+    ir["messages"].append({**ir["messages"][0], "name": "Approved"})
+    block["precedences"] = [{"name": "Order", "message": "Pay", "prerequisite": "Approved", "matching": ["id", "amount"]}]
+    bundle["contractSha256"] = cert["contractSha256"] = compute_contract_sha256(ir)
+    cert.update(irSha256=compute_ir_sha256(ir), abstractionSha256=compute_abstraction_sha256(ir))
+    cert["bounds"][0].update(responses=["Resolves"], precedences=["Order"])
+    cert["coverage"].update(propertiesChecked=3, propertiesProved=3)
+    for kind, name in (("response", "Resolves"), ("precedence", "Order")):
+        cert["properties"].append({"verify": "PayProof", "name": name, "kind": kind, "result": "proved",
+                                   "engine": "bfs", "triggerCount": 1})
+    return bundle, cert
+
+
+def test_mixed_recurring_evidence_round_trips_only_in_signed_payload() -> None:
+    bundle, cert = _recurring_bundle()
+    priv, pub = generate_key_pair()
+    bundle["attestation"]["envelope"] = sign_certificate(cert, priv)
+    verify_bundle_integrity(json.loads(json.dumps(bundle)), ProofPolicy.STRICT_FORMAL, trusted_keys=[pub])
+    assert strict_formal_blockers(cert) == []
+
+
+@pytest.mark.parametrize("kind", ["response", "precedence"])
+def test_recurring_claims_require_positive_bounded_trigger_evidence(kind: str) -> None:
+    bundle, cert = _recurring_bundle()
+    p = next(p for p in cert["properties"] if p["kind"] == kind)
+    cert["properties"].append({**_unbounded("proved", True), "name": p["name"]})
+    del p["triggerCount"]
+    assert any("trigger count" in b for b in strict_formal_blockers(cert))
+    for value in (None, False, True, -1, 0, 1.0, "1", 2**31):
+        p["triggerCount"] = value
+        assert any("trigger count" in b for b in strict_formal_blockers(cert))
+    p.update(triggerCount=1, scope="unbounded", fuzzValidated=True)
+    assert any("bounded BFS" in b for b in strict_formal_blockers(cert))
+    p.update(triggerCount=0, scope="bounded", result="vacuous")
+    cert["coverage"].update(propertiesProved=2, vacuousProperties=[f"PayProof.{p['name']}"])
+    priv, pub = generate_key_pair()
+    bundle["attestation"]["envelope"] = sign_certificate(cert, priv)
+    with pytest.raises(OrgBundleIntegrityError, match=f"vacuous {kind}"):
+        verify_bundle_integrity(bundle, ProofPolicy.STRICT_FORMAL, trusted_keys=[pub])
+
+
+@pytest.mark.parametrize("kind", ["response", "precedence"])
+def test_signed_omission_cannot_hide_an_ir_claim_even_with_adjusted_totals_and_bounds(kind: str) -> None:
+    bundle, cert = _recurring_bundle()
+    cert["properties"] = [p for p in cert["properties"] if p["kind"] != kind]
+    cert["coverage"].update(propertiesChecked=2, propertiesProved=2)
+    assert any("certificate bounds" in b for b in strict_formal_blockers(cert))
+    del cert["bounds"][0][kind + "s"]
+    assert strict_formal_blockers(cert) == []
+    priv, pub = generate_key_pair()
+    bundle["attestation"]["envelope"] = sign_certificate(cert, priv)
+    with pytest.raises(OrgBundleIntegrityError, match="verify claims in the IR"):
+        verify_bundle_integrity(bundle, ProofPolicy.STRICT_FORMAL, trusted_keys=[pub])
+
+
+def test_same_named_invariants_cannot_replace_all_recurring_claims() -> None:
+    bundle, cert = _recurring_bundle()
+    bound = cert["bounds"][0]
+    for p in cert["properties"]:
+        if p["kind"] in ("response", "precedence"):
+            bound["invariants"].extend(bound.pop(p["kind"] + "s"))
+            p["kind"] = "invariant"
+            del p["triggerCount"]
+    assert strict_formal_blockers(cert) == []
+    priv, pub = generate_key_pair()
+    bundle["attestation"]["envelope"] = sign_certificate(cert, priv)
+    with pytest.raises(OrgBundleIntegrityError, match="verify claims in the IR"):
+        verify_bundle_integrity(bundle, ProofPolicy.STRICT_FORMAL, trusted_keys=[pub])
 
 
 def test_unbounded_results_count_only_inside_the_fuzz_validated_fragment() -> None:

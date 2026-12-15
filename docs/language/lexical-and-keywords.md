@@ -102,6 +102,8 @@ Single-character delimiters and operators: `{`, `}`, `(`, `)`, `[`, `]`, `,`, `:
 | `ensures` | Postcondition predicate checked at verification and runtime | `extern fn` |
 | `escalate` | Escalates to a human `role` | Actor handler, `role` timeout, `budget` `on_exceeded` |
 | `eventually` | Liveness modality | `verify { temporal ... : eventually ... }` |
+| `whenever`, `within`, `steps` | Recurring per-key response and optional step deadline | `temporal ... : forall ... : whenever P eventually Q within 4 steps` |
+| `must_be_preceded_by`, `matching` | Strict ordering of matching message emissions | `temporal ... : Paid must_be_preceded_by Approved matching id, amount` |
 | `false` | Boolean false literal | Expressions |
 | `forall` | Quantifier over all instances of an actor | `verify` invariants and temporals |
 | `from` | Allowed sender list, file source, or migration source version | `on m: M from S`, `domain D from "..."`, `migrate from "..."` |

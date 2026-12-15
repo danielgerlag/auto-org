@@ -390,6 +390,8 @@ public static class MutationTester
                 var comp = spec.Domains.Count > 0 ? CompositionalVerifier.Verify(spec, v, maxStates) : null;
                 if (comp is { Passed: false })
                 {
+                    if (comp.UnsupportedReason is { } unsupported)
+                        return ("inconclusive", null, $"{v.Name}:compositional: {unsupported}");
                     foreach (var domain in comp.Domains.Where(d => !d.Passed))
                     {
                         if (domain.FailureKind is not ("SafetyInvariant" or "TemporalLiveness"))
@@ -404,7 +406,7 @@ public static class MutationTester
                 if (rep.Passed && comp is { Passed: false })
                     return ("inconclusive", null, $"{v.Name}:compositional: {string.Join(", ", comp.UnmatchedAssumptions)}");
                 if (rep.Passed) continue;
-                if (rep.FailureKind is not ("SafetyInvariant" or "TemporalLiveness"))
+                if (rep.FailureKind is not ("SafetyInvariant" or "TemporalLiveness" or "TemporalDeadline" or "TemporalPrecedence"))
                     return ("inconclusive", null, $"{v.Name}: {rep.FailureKind}: {rep.ViolatedProperty}");
                 var trace = rep.CounterexampleTrace is { Count: > 0 } t ? $" (counterexample: {t.Count} steps)" : "";
                 return ("killed", $"{v.Name}.{rep.ViolatedProperty}", $"{rep.FailureKind}{trace}");
