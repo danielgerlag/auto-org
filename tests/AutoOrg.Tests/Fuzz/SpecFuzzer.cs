@@ -48,6 +48,11 @@ public enum FuzzFeature : long
     PlaceholderLiteral = 1L << 34,
     IntIntoFloat = 1L << 35,
     WideInt = 1L << 36,
+
+    // Numeric fidelity & unique hit-policy probes (<see cref="SpecFuzzer.NumericProbe"/>).
+    FloatRange = 1L << 37,
+    FloatRounding = 1L << 38,
+    UniqueDecision = 1L << 39,
 }
 
 public sealed record FuzzSpec(int Seed, string Source, FuzzFeature Features);
@@ -118,6 +123,8 @@ public static class SpecFuzzer
         ctx.Features |= parity?.Features ?? FuzzFeature.None;
         var typeProbe = TypeProbe.Generate(new Random(unchecked(seed * 97 + 13)));
         ctx.Features |= typeProbe?.Feature ?? FuzzFeature.None;
+        var numericProbe = probe is null ? NumericProbe.Generate(new Random(unchecked(seed * 131 + 37))) : null;
+        ctx.Features |= numericProbe?.Feature ?? FuzzFeature.None;
         foreach (var a in actors)
         {
             a.HasG = ctx.Chance(0.5);
@@ -154,6 +161,7 @@ public static class SpecFuzzer
         if (probe is not null) sb.Append(probe.Decls);
         if (parity is not null) sb.Append(parity.Declarations);
         if (typeProbe is not null) sb.Append(typeProbe.Declarations);
+        if (numericProbe is not null) sb.Append(numericProbe.Declarations);
 
         // World input feeds the first actor; a second world_emit sometimes feeds the agent or the first actor again.
         var worldEmits = new List<string>();
@@ -201,6 +209,7 @@ public static class SpecFuzzer
             sb.Append(a.Body);
         if (parity is not null) sb.Append(parity.Actors);
         if (typeProbe is not null) sb.Append(typeProbe.Actors);
+        if (numericProbe is not null) sb.Append(numericProbe.Actors);
 
         sb.AppendLine("  verify V {");
         // A domain probe adds a world input with several payload fields; keep its specs to one key so BFS stays small.
@@ -218,11 +227,13 @@ public static class SpecFuzzer
         if (probe is not null) worldEmits.Add("world_emit EnvD : MD -> A0");
         // `AutoDomains: {false}` applies to the whole verify block, so it would switch the domain probe off.
         if (typeProbe is { Bounds.Length: > 0 }) bounds.Add(typeProbe.Bounds);
+        if (numericProbe is { Bounds.Length: > 0 }) bounds.Add(numericProbe.Bounds);
         if (parity is not null) bounds.AddRange(parity.Bounds.Where(b => probe is null || !b.StartsWith("AutoDomains:", StringComparison.Ordinal)));
         sb.AppendLine($"    bounds {{ {string.Join(" ", bounds)} }}");
         foreach (var w in worldEmits) sb.AppendLine($"    {w}");
         if (parity is not null) sb.Append(parity.VerifyLines);
         if (typeProbe is not null) sb.Append(typeProbe.VerifyLines);
+        if (numericProbe is not null) sb.Append(numericProbe.VerifyLines);
 
         int invariants = rng.Next(1, 3);
         for (int i = 0; i < invariants; i++)
@@ -384,7 +395,7 @@ public static class SpecFuzzer
     public sealed record TypeProbe(string Declarations, string Actors, string Bounds, string VerifyLines, FuzzFeature Feature)
     {
         /// <summary>Features whose values TLA+ cannot represent exactly, so TLC may refuse the spec.</summary>
-        public const FuzzFeature TlaUnrepresentable = FuzzFeature.SubMilliGap | FuzzFeature.IntIntoFloat | FuzzFeature.WideInt;
+        public const FuzzFeature TlaUnrepresentable = FuzzFeature.WideInt | FuzzFeature.FloatRounding;
 
         public static TypeProbe? Generate(Random r)
         {
@@ -425,6 +436,62 @@ public static class SpecFuzzer
             var actors = $"  actor T keyed_by(tk: Id) {{\n    state {{ hit: Bool = false }}\n    on m: TQ from WT {{\n      {body}\n    }}\n  }}\n{extraActor}";
             var verify = $"    world_emit WT : TQ -> T\n    invariant TNoHit: always forall t in T: !t.hit\n{extraVerify}";
             return new TypeProbe(decl, actors, bounds, verify, feature);
+        }
+    }
+
+    /// <summary>
+    /// Probes for TLA+ numeric fidelity and `table(unique)` hit policy: large/wide Floats (per-spec scaling &amp; pair
+    /// encoding), IEEE double rounding boundaries (`0.1 + 0.2 > 0.3` vs safe non-boundary/dyadic comparisons), and
+    /// `table(unique)` overlap, incompleteness, and valid disjoint tables.
+    /// </summary>
+    public sealed record NumericProbe(string Declarations, string Actors, string Bounds, string VerifyLines, FuzzFeature Feature)
+    {
+        public static NumericProbe? Generate(Random r)
+        {
+            if (r.NextDouble() >= 0.35) return null;
+            bool reachable = r.NextDouble() < 0.7;
+            switch (r.Next(3))
+            {
+                case 0:
+                {
+                    var (val, hitThresh, missThresh) = r.Next(3) switch
+                    {
+                        0 => ("5000000.25", "5000000.0", "5000000.5"),
+                        1 => ("100000000.001", "100000000.0", "100000000.002"),
+                        _ => ("2000000000.5", "2000000000.0", "2000000001.0")
+                    };
+                    var thresh = reachable ? hitThresh : missThresh;
+                    return Build(FuzzFeature.FloatRange, "nx: Float", $"if m.nx > {thresh} {{ hit = true }}", bounds: $"nx: {{{val}}}");
+                }
+                case 1:
+                {
+                    return r.Next(3) switch
+                    {
+                        0 => Build(FuzzFeature.FloatRounding, "nx: Float", "if m.nx + 0.2 > 0.3 { hit = true }", bounds: "nx: {0.1}"),
+                        1 => Build(FuzzFeature.FloatRounding, "nx: Float", reachable ? "if m.nx + 0.2 > 0.25 { hit = true }" : "if m.nx + 0.2 > 0.35 { hit = true }", bounds: "nx: {0.1}"),
+                        _ => Build(FuzzFeature.FloatRounding, "nx: Float", reachable ? "if m.nx + 0.25 <= 0.75 { hit = true }" : "if m.nx + 0.25 > 0.75 { hit = true }", bounds: "nx: {0.5}")
+                    };
+                }
+                default:
+                {
+                    var (rows, body, bnd) = r.Next(3) switch
+                    {
+                        0 => ("when x >= 0 => \"A\"\n    when x <= 2 => \"B\"", "let r = decide ND(m.nu)\n      if r == \"Z\" { hit = true }", "nu: {1}"),
+                        1 => ("when x > 5 => \"A\"", "let r = decide ND(m.nu)\n      if r == \"A\" { hit = true }", "nu: {1}"),
+                        _ => ("when x < 2 => \"A\"\n    when x >= 2 => \"B\"", reachable ? "let r = decide ND(m.nu)\n      if r == \"B\" { hit = true }" : "let r = decide ND(m.nu)\n      if r == \"Z\" { hit = true }", "nu: {1, 2}")
+                    };
+                    var extraDecl = $"  decision ND(x: Int) -> Str by table(unique) {{\n    {rows}\n  }}\n";
+                    return Build(FuzzFeature.UniqueDecision, "nu: Int", body, bounds: bnd, extraDecl: extraDecl);
+                }
+            }
+        }
+
+        private static NumericProbe Build(FuzzFeature feature, string fields, string body, string bounds = "", string extraDecl = "")
+        {
+            var decl = $"  msg NQ(nk: Id, {fields})\n{extraDecl}";
+            var actors = $"  actor N keyed_by(nk: Id) {{\n    state {{ hit: Bool = false }}\n    on m: NQ from WN {{\n      {body}\n    }}\n  }}\n";
+            var verify = "    world_emit WN : NQ -> N\n    invariant NNoHit: always forall n in N: !n.hit\n";
+            return new NumericProbe(decl, actors, bounds, verify, feature);
         }
     }
     private static void AddInbound(Actor a, string msg, string sender)
