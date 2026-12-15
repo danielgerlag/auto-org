@@ -169,7 +169,11 @@ public static partial class OrgModelChecker
                     return Report(false, s.Failure, s.FailureKind, null);
                 ctx.Cov?.ObserveState(s.Next);
                 var (trace, tunables) = ReplayPath(ctx, reductions, graph, initial, graph.PathTo(ci), s);
-                return Report(false, s.Failure, s.FailureKind, trace, tunables: tunables);
+                // The binder requires effect names to be unique within this scenario.
+                int? effectIndex = s.FailureKind == "EffectViolation"
+                    ? Enumerable.Range(0, verify.EffectList.Count).Single(i => verify.EffectList[i].Name == s.Failure)
+                    : null;
+                return Report(false, s.Failure, s.FailureKind, trace, tunables: tunables, propertyIndex: effectIndex);
             }
             if (failedEdge is not null) continue;
 
@@ -512,6 +516,7 @@ public static partial class OrgModelChecker
                 // The failing transition itself, taken from the replayed state (a symmetric image of where it was found).
                 var target = Fingerprint(ctx, plan, failing.Next, sb);
                 var match = Expand(ctx, cur).FirstOrDefault(s => s.FailureKind == failing.FailureKind && s.MonitorFailure == failing.MonitorFailure
+                    && (failing.FailureKind != "EffectViolation" || (s.Failure == failing.Failure && s.Action == failing.Action))
                     && (failing.MonitorFailure is null || s.FairClass == failing.FairClass) && Fingerprint(ctx, plan, s.Next, sb) == target)
                     ?? throw new InvalidOperationException("Counterexample reconstruction diverged from the explored state graph.");
                 CollectStepTunables(match);

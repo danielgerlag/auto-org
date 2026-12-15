@@ -59,6 +59,10 @@ public sealed record ProofBoundsRecord(
 
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public IReadOnlyDictionary<string, string>? EffectiveLimits { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyDictionary<string, int>? EffectTriggers { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyList<string>? UnprotectedOperations { get; init; }
 }
 
 /// <summary>
@@ -128,7 +132,7 @@ public sealed record ProofPropertyResult(
 
     public bool IsUnbounded => string.Equals(Scope, ProofScopes.Unbounded, StringComparison.Ordinal);
 
-    internal bool IsBoundedClaim => !IsUnbounded && Kind is "invariant" or "temporal" or "response" or "precedence";
+    internal bool IsBoundedClaim => !IsUnbounded && Kind is "invariant" or "temporal" or "effect" or "response" or "precedence";
 
     /// <summary>An unbounded proof that counts toward `strict_formal`: proved, and inside the fuzz-validated fragment.</summary>
     public bool IsValidatedUnboundedProof =>
@@ -176,7 +180,7 @@ public sealed record ProofCertificate(
             return b;
         }
         if (Coverage.VerifyBlocks <= 0 || Coverage.PropertiesChecked <= 0)
-            b.Add("vacuous proof: no invariant or temporal property was checked");
+            b.Add("vacuous proof: no invariant, temporal or effect property was checked");
         if (Coverage.Truncated) b.Add("state-space exploration was truncated");
         if (Coverage.DecisionsSkipped > 0) b.Add($"{Coverage.DecisionsSkipped} decision table(s) were skipped by a solver");
         var props = Properties ?? [];
@@ -234,7 +238,7 @@ public sealed record ProofCertificate(
             .ToList();
         if (notProved.Count > 0) b.Add($"properties not proved: {string.Join(", ", notProved.Select(p => $"{p.Verify}.{p.Name}={p.Result}"))}");
         var bounded = props.Where(p => p.IsBoundedClaim).ToList();
-        if (bounded.Count < Coverage.PropertiesChecked || (monitors.Count > 0 &&
+        if (bounded.Count < Coverage.PropertiesChecked || ((monitors.Count > 0 || bounded.Any(p => p.Kind == "effect")) &&
             (bounded.Count != Coverage.PropertiesChecked || bounded.Count(p => p.Result == ProofPropertyResults.Proved) != Coverage.PropertiesProved)))
             b.Add("property results do not account for every checked property");
         foreach (var e in Engines ?? [])

@@ -601,12 +601,14 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
         var fields = new JsonObject();
         foreach (var (k, v) in st.Fields)
             fields[k] = v is HashSet<string> hs ? new JsonObject { ["__set__"] = new JsonArray(hs.OrderBy(x => x).Select(x => (JsonNode)JsonValue.Create(x)!).ToArray()) } : JsonSerializer.SerializeToNode(v);
-        return new JsonObject
+        var state = new JsonObject
         {
             ["fields"] = fields,
             ["processedIds"] = new JsonArray(st.ProcessedEnvelopeIds.OrderBy(x => x).Select(x => (JsonNode)JsonValue.Create(x)!).ToArray()),
             ["stashed"] = new JsonArray(st.StashedEnvelopes.Select(SerializeEnvelope).ToArray())
         };
+        if (st.EffectLedger.Count > 0) state["effectLedger"] = JsonSerializer.SerializeToNode(st.EffectLedger.Order(StringComparer.Ordinal));
+        return state;
     }
 
     private static ActorInstanceState DeserializeState(JsonObject obj, ActorDecl actor)
@@ -639,7 +641,8 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
                     eo["rootEnvelopeId"]?.GetValue<string>()));
             }
         }
-        return new ActorInstanceState(fields, proc, stashed);
+        return new ActorInstanceState(fields, proc, stashed,
+            obj["effectLedger"]?.AsArray().Select(x => x!.GetValue<string>()).ToHashSet(StringComparer.Ordinal));
     }
 
     private static JsonNode SerializeEnvelope(OrgEnvelope e)

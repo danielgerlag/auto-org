@@ -157,6 +157,34 @@ What it can't reproduce, and reports as a divergence or an inconclusive result:
 
 ---
 
+## Committed effect contracts
+
+An invariant over actor fields cannot tell whether the actor recorded $40 but instructed a payment tool to send $250. An `effect` property checks each evaluated `external_irreversible` record at the point where the turn would commit. In [SimpleSupportDesk](https://github.com/danielgerlag/auto-org/blob/main/examples/SimpleSupportDesk/desk.aorg):
+
+```aorg
+verify SupportGuarantees {
+  world_emit Customer : CustomerTicket -> RefundGateActor
+  effect RefundRequiresApproval:
+    always on PaymentApi.issue_refund(ticket_id, amount_usd) from RefundGateActor:
+      amount_usd > 100 implies approved_by(Manager, ticket_id, amount_usd)
+  effect RefundMatchesRecord:
+    always on PaymentApi.issue_refund(ticket_id, amount_usd) from RefundGateActor:
+      state.paid && amount_usd > 0 && amount_usd == state.refund_usd
+  effect OneRefundPerTicket:
+    at_most_once on PaymentApi.issue_refund(ticket_id, amount_usd) from RefundGateActor by ticket_id
+}
+```
+
+Arguments are snapshots from `call`; `state` is the final candidate state after any reentrant rebase. A blocked or stashed turn commits no intent. The bounded checker reports a candidate violation as `EffectViolation` with a trace. In both runtimes `EFFECT_VIOLATION` rejects the entire turn, including other effects, field changes, envelope deduplication and history updates. The runtime enforces the union of declarations; each BFS scenario checks its own declarations against its own world inputs.
+
+**Approval.** Request `request_approval {Manager} on_hash effect_hash("PaymentApi.issue_refund", ticket_id, pending_usd)` in an earlier turn. Only a current `ApprovalGranted` from the named role, with matching role, actor key, prior request and recomputed operation/argument digest, qualifies. Merely adding a role to state does not. The grant is consumed on commit. `effect_hash` uses SHA-256 of length-prefixed UTF-8 fields: `autoorg.effect.v1`, the qualified operation and all values in order, tagged `s:`, `i:` or `b:` (lowercase Booleans). Hosts must authenticate principals and deliver grants via the trusted approval path; a digest is not a signature. Raw kernel envelopes are trusted host input. World, actor and agent emits cannot synthesize grants for such specs.
+
+**Scope.** Use a single stateful writer keyed by `Id` or `Str`. The operation parameters must be `Id`, `Str`, `Hash`, `Int` (32-bit) or `Bool`, named in declaration order. `approved_by` takes the role and every parameter, including one named like the actor key. `by` names an `Id` or `Str` parameter whose evaluated value must equal the instance key. This restriction makes one serialized actor transaction authoritative; there is no cross-writer or cross-partition index. `AORG030` rejects invalid references, duplicate names in the effect's scope and unsupported bindings.
+
+**History.** The kernel checks same-turn duplicates and persists the per-instance ledger with actor state and outbox. Durable stores must preserve the optional `state.effect_ledger` string array across restarts and migrations. Legacy records without it start empty: reconcile pre-existing commitments before enabling a contract and do not mix old writers. A second envelope cannot create another intent for a spent key. This is **not** exactly-once external delivery. The outbox can retry the same record; adapters still need idempotency.
+
+**Evidence.** `aorg verify --fail-on-vacuity` rejects unmatched operations and top-level implications whose antecedent never held. Counts describe explored commit edges, not unique real-world calls. Certificates record bounded `effect` results, `effectTriggers` and `unprotectedOperations` per scenario. An unprotected operation is a coverage gap, not a proof failure. A rule does not require a call to happen. TLC, Apalache, the decision-only Z3 backend and domain projection reject effect contracts. Use whole-org BFS for approval history.
+
 ## Spec mutation testing: do your invariants have teeth?
 
 A passing proof only means something if the properties would fail for a wrong implementation. `aorg mutate` checks this by making small, plausible bugs in the spec's *implementation*: actor handler bodies and decision-table rows. `verify` blocks, bounds, and properties are never mutated. Each mutant goes through the same pipeline as `aorg verify`: static analysis, decision proofs, domain composition, and model checking.
@@ -168,7 +196,7 @@ aorg mutate my-org.aorg --operators drop-require,drop-request-approval --json
 aorg verify my-org.aorg --mutate --allow-survivors   # tolerate survivors, not incomplete checks
 ```
 
-**Actor state is not the committed effect.** In `SimpleSupportDesk`, replacing just `call PaymentApi.issue_refund(ticket_id, d.refund_usd)` with `call PaymentApi.issue_refund(ticket_id, 250)` survives `HighRefundRequiresManager`. For a 40-dollar automatic refund the actor still records 40. Changing the recorded amount to 250 instead violates the invariant. Check the actual arguments, number and order of committed calls in an outbox test. Mutation testing highlights this gap; it neither invokes the payment service nor adds effect properties to the proof language.
+**Actor state is not the committed effect.** In `SimpleSupportDesk`, replacing just `call PaymentApi.issue_refund(ticket_id, d.refund_usd)` with `call PaymentApi.issue_refund(ticket_id, 250)` survives `HighRefundRequiresManager` alone: the actor still records 40. The desk's `RefundRequiresApproval` effect contract rejects the actual instruction. Run `aorg mutate examples/SimpleSupportDesk/desk.aorg --operators change-tool-argument,duplicate-tool-call` to exercise both payment paths without invoking the service.
 
 | Operator | Mutation |
 | :--- | :--- |
@@ -187,7 +215,7 @@ aorg verify my-org.aorg --mutate --allow-survivors   # tolerate survivors, not i
 | `swap-logical` | `&&` ↔ `\|\|`. |
 | `off-by-one` | Integer literal `n` → `n+1` and `n-1`. |
 
-A mutant is **killed** only by a safety or temporal property violation (for example `by V.ManagerOver100`). It **survived** if the selected checks passed. The path might be unreachable within the bounds, the edit might be equivalent, or the properties might miss the behavior. Use the source location, before/after text and survivor hint to investigate. JSON `coverage` identifies the concern: `effect`, `approval-or-freshness`, `delivery` or `actor-state`. It is not a claim that a path ran.
+A mutant is **killed** only by an invariant, temporal or effect property violation (for example `by V.ManagerOver100`). It **survived** if the selected checks passed. The path might be unreachable within the bounds, the edit might be equivalent, or the properties might miss the behavior. Use the source location, before/after text and survivor hint to investigate. JSON `coverage` identifies the concern: `effect`, `approval-or-freshness`, `delivery` or `actor-state`. It is not a claim that a path ran.
 
 For multi-domain specs, summing the separate worst cases can exceed a global cap even if no execution reaches that total. When the domains pass individually but the sum exceeds the cap, `mutate` checks the whole spec for a counterexample. Without one, the result is **inconclusive**, not a kill or a survivor.
 
@@ -199,7 +227,7 @@ For CI, require `complete: true` and inspect the individual `mutants` by `operat
 
 ## Unbounded proofs (`aorg prove`)
 
-Layer 3 is exhaustive but bounded: `bounds { amount: {40, 250} }` checks those amounts plus the derived boundary values, for the declared number of keys and inputs. `aorg prove` removes the bounds.
+Layer 3 is exhaustive but bounded: `bounds { amount: {40, 250} }` checks those amounts plus the derived boundary values, for the declared number of keys and inputs. `aorg prove` removes the bounds for supported obligations.
 
 ```bash
 aorg prove examples/SimpleSupportDesk/desk.aorg
@@ -208,10 +236,15 @@ aorg verify examples/EnterpriseOrderFlow/order-flow.aorg --backend induction   #
 
 ```text
 [PROVE]  SimpleSupportDesk — unbounded proofs (solver: z3 (/usr/local/bin/z3))
-[INDUCT] RefundGateActor.HighRefundRequiresManager: PROVED (fuzz-validated fragment) ...
+[INDUCT] RefundGateActor.HighRefundRequiresManager: PROVED (outside the fuzz-validated fragment; does not count toward strict_formal) ...
   Declarations: SupportGuarantees.HighRefundRequiresManager
-[OK]     1/1 obligation(s) proven unboundedly; 1 fuzz-validated; 0 property(ies) bounded-only ...
+[EFFECT] SupportGuarantees.RefundRequiresApproval: UNSUPPORTED approved_by requires the committed approval ledger; use bounded model checking.
+[EFFECT] SupportGuarantees.RefundMatchesRecord: PROVED (outside the fuzz-validated fragment; does not count toward strict_formal) ...
+[EFFECT] SupportGuarantees.OneRefundPerTicket: PROVED (outside the fuzz-validated fragment; does not count toward strict_formal) ...
+FAIL: 3/4 obligation(s) proven unboundedly; 0 fuzz-validated; 1 property(ies) bounded-only ...
 ```
+
+This example exits nonzero: the approval rule has a bounded proof, not an unbounded one. The symbolic checker retains each call's path and argument values through handler completion. For `at_most_once` it requires a non-reentrant writer, checks the actual key and same-turn exclusion, and proves a Boolean field permanently marks a spent instance across every handler. Unsupported or inconclusive obligations do not count as proof. Effect induction is outside the differential fuzzer's allow-list and cannot rescue a vacuous bounded certificate.
 
 Options: `--depth N` (real-bug search depth, default 3), `--no-strengthen`, `--propose-cmd "<cmd>"`, `--timeout-ms N` (default 30000) and `--json`.
 
@@ -351,7 +384,9 @@ AORG_SMT_SOLVER=cvc5 aorg prove examples/EnterpriseOrderFlow/order-flow.aorg --c
 
 This is **solver replay**, or a cross-check when the solvers differ, **not proof checking**. Both commands run direct induction from the supplied definition. The checker regenerates the full package and compares the files byte for byte. It never takes a command, path, SMT input or expected result from the manifest. Use the same verifier build and a trusted tool `PATH`. `manifest.json` (`aorg-smt-v1`) binds the parsed definition's `ir_sha256` to the ordered obligation subjects, sites, expected results and SHA-256 digests. This gives integrity relative to regeneration, not a signature or proof of provenance.
 
-Each invariant group (joint induction per actor), ranked response, guarantee emit site and assumption/exporter pair has two standalone `.smt2` files. First the premises, including enabled hypotheses or peer guarantees, must be **SAT**. Adding a possible violation must give **UNSAT**. This rejects inconsistent premises even when the implication alone would pass; it does not establish reachability of every handler or emit. For example, run `cvc5 order-smt/0000-sat.smt2` and `cvc5 order-smt/0001-unsat.smt2` on your own export. Individual files do not establish completeness.
+Each invariant group (joint induction per actor), ranked response, guarantee emit site, assumption/exporter pair and supported effect call site has two standalone `.smt2` files. An `at_most_once` proof adds another pair for the successful monotone-state witness across all handlers. First the premises, including enabled hypotheses or peer guarantees, must be **SAT**. Adding a possible violation must give **UNSAT**. This rejects inconsistent premises even when the implication alone would pass; it does not establish reachability of every handler or emit. For example, run `cvc5 order-smt/0000-sat.smt2` and `cvc5 order-smt/0001-unsat.smt2` on your own export. Individual files do not establish completeness.
+
+An `approved_by` obligation needs committed approval history. It prevents export or successful replay of the entire package, even when the other properties have direct proofs. Use `aorg verify` for that finite evidence.
 
 For a ranked response the violation is the disjunction of all initial and per-handler failures. Export and replay rerun the concrete start witness separately. SMT does not prove the scheduler's fairness or the reliability of a deployment.
 
@@ -420,7 +455,7 @@ The tier is derived, never chosen. A certificate is `strict_formal` only when ev
 `aorg build --backend induction` runs `aorg prove` after the bounded checks and records an `induction` engine run plus one property result per obligation, with `scope: "unbounded"` and `engine: "induction"`. Invariant obligations are recorded under each `verify` block that declares the invariant, so they line up with the bounded results; contracts are recorded under their `Domain.Contract` name with kind `guarantee` or `assumption`.
 
 - A `VIOLATED` obligation (a real bug) fails the build.
-- Unsupported, unknown, not-inductive and undischarged obligations are recorded as `skipped`. They are informational and don't block the tier.
+- Unsupported, unknown, not-inductive and undischarged state or message obligations are recorded as `skipped`. They are informational and don't block the tier. When induction is requested, an unproved `effect` obligation prevents certificate issuance.
 - Proved invariants, guarantees and assumptions carry `fuzzValidated`: whether the spec fits the structural allow-list used by the [differential soundness fuzzer](#prover-soundness-fuzzing). This is **not** a claim that the particular spec was fuzzed or that testing proves the encoder sound. `fuzzValidatedFragment` is true when at least one obligation was proved and every proved obligation qualifies. The engine's `detail` lists exclusions.
 
 `InductionFuzzFragment` covers one or more keyed or singleton actors (optionally reentrant), optional agent senders, any number of `verify` blocks and domains (including assume/guarantee contracts), explicit non-overlapping message sources, and timer and reminder handlers. State types are `Int`, `Float`, `Double`, `Bool`, `Str`, `Set<Str>` and `Set<Role>`. Message fields are scalar (`Id`, `Int`, `Float`, `Double`, `Decimal`, `Int64`, `Bool`, `Str`, `Hash`); set-valued payloads and enums remain outside the fragment. The generator includes `first`, `unique`, `utility`, `collect` and `protocol` decisions. Statements are limited to `require`, assignment, `if`, `decide`, `judge`, `extern`, `call`, `emit`, `stash_until`, `request_approval`, `append`, `curate`, `escalate`, and scheduling or cancelling timers and reminders.
@@ -429,9 +464,9 @@ Only a proved, fuzz-validated inductive invariant discharges bounded vacuity of 
 
 `ranked_response` results record `ranking: { "field": "remaining", "fairDelivery": "Tick" }` separately from the bounded `response` and its trigger count. Proved ranks carry `fuzzValidated: false`; they are informational, never a substitute for BFS evidence. The law, IR and abstraction hashes bind the annotation. Both runtimes check that completed induction results match the ranked declarations.
 
-**Completed engines are not a list of successful obligations.** `aorg build examples/SimpleSupportDesk/desk.aorg --strict --backend induction` reports both an exhaustive finite proof and a fuzz-validated unbounded proof. The fragment covers `Set<Role>` state and memory appends. Add `enum Kind { A, B }` inside the `org` block in a copy: induction still proves the invariant, but the enum puts the spec outside the fragment. The unbounded proof no longer counts toward `strict_formal`; the finite proof still qualifies.
+**Completed engines are not a list of successful obligations.** The fragment covers `Set<Role>` state and memory appends but excludes effect contracts and any use of `effect_hash`, even in a handler without an `effect` declaration. `aorg build examples/SimpleSupportDesk/desk.aorg --strict` qualifies through exhaustive finite verification. Adding `--backend induction` fails because `approved_by` needs committed approval history. The other three obligations are proved unboundedly, but none is fuzz-validated for this spec.
 
-In a fresh copy, change only `pending_usd: Int` to `pending_usd: Int64`. `aorg prove` reports `UNSUPPORTED` and exits nonzero. The strict build can still report `bfs+induction` with **zero unbounded proofs**: induction completed and skipped the unsupported obligation. The certificate records `result: "skipped"` with `inductionStatus` and `detail` for diagnosis. A missing solver is different: the requested engine did not complete, so a strict build fails.
+For an invariant-only spec, an unused enum can put an otherwise successful proof outside the fragment. An `Int64` state field instead makes the invariant unsupported: `aorg prove` exits nonzero, but a strict build can still report `bfs+induction` with **zero unbounded proofs** if BFS qualifies. The certificate records `result: "skipped"` with `inductionStatus` and `detail` for diagnosis. A missing solver is different: the requested engine did not complete, so a strict build fails.
 
 ### Certificate format
 

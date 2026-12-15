@@ -427,7 +427,10 @@ public static class AorgCliRunner
             foreach (var r in rep.Reductions ?? [])
                 stdout.WriteLine($"{t.Cyan("[REDUCE]")} {r}");
             foreach (var w in rep.Warnings ?? [])
-                stdout.WriteLine($"  [{t.Warn("WARN")}] {w}");
+                if (w.StartsWith("Coverage: effect ", StringComparison.Ordinal))
+                    stdout.WriteLine($"{t.Cyan("[EFFECT]")} bounded {w["Coverage: effect ".Length..]}");
+                else
+                    stdout.WriteLine($"  [{t.Warn("WARN")}] {w}");
             if (showDomains)
             {
                 if (rep.DerivedDomains is { } dd)
@@ -454,7 +457,7 @@ public static class AorgCliRunner
                 catch (TlaEmitException ex)
                 {
                     stdout.WriteLine($"{t.Cyan("[TLA+]")}   {t.Warn("not emitted")}: {ex.Message}");
-                    if (v.HasMonitors && rep.Passed) return 1;
+                    if (rep.Passed && (v.HasMonitors || spec.Verifications.Any(s => s.EffectList.Count > 0))) return 1;
                 }
             }
             if (emitTestDir is not null && rep.MonitorViolation is not null)
@@ -594,7 +597,9 @@ public static class AorgCliRunner
             if (result.FailedInduction is { } induction)
             {
                 if (spec.Verifications.Count > 0)
-                    stdout.WriteLine("  Finite BFS checks passed, but induction found a violation. No certificate issued.");
+                    stdout.WriteLine(induction.Obligations.Any(o => o.Status == AutoOrg.Verify.Induction.InductionStatus.Violated)
+                        ? "  Finite BFS checks passed, but induction found a violation. No certificate issued."
+                        : "  Finite BFS checks passed, but induction could not prove all effect obligations. No certificate issued.");
                 ProveCommand.PrintReport(spec, induction, new(), stdout, stderr, t, et);
             }
             return 1;
@@ -1179,7 +1184,7 @@ public static class AorgCliRunner
 
         var broker = new InteractiveApprovalBroker(moduleApproval ?? new AutoApproveHandler(), interactiveByDefault: true);
         await using var engine = new OrgFabricEngine(bundle, vizPolicy, foundryConfig, toolAdapters, broker, externs);
-        var tla = spec.Verifications.FirstOrDefault() is { HasMonitors: false } first ? TlaEmitter.EmitTlaModule(spec, first) : "";
+        var tla = TlaEmitter.EmitPreview(spec);
         var scenarios = module is not null ? modulePresets : WorldScenarioDeriver.DeriveFromSpec(spec);
 
         Func<string, Dictionary<string, object?>, CancellationToken, Task<Dictionary<string, object?>>>? prepare =

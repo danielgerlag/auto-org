@@ -14,6 +14,7 @@ from typing import Any, Callable
 
 from .bindings import load_bindings, validate_bindings_config
 from .bundle import ProofPolicy, verify_bundle_integrity
+from .effects import decode_effect_ledger
 from .ingress import SignedApprovalVerifier
 from .kernel import ActorInstanceState, OrgAclDeniedError, OrgEnvelope, PythonOrgStepKernel
 from .memory_backends import OrgSecurityViolationError, ScopedMemoryBroker
@@ -38,6 +39,7 @@ def _serialize_state(st: ActorInstanceState) -> dict[str, Any]:
     return {
         "fields": {k: ({"__set__": sorted(v)} if isinstance(v, set) else v) for k, v in st.fields.items()},
         "processedIds": sorted(st.processed_envelope_ids),
+        **({"effectLedger": sorted(st.effect_ledger)} if st.effect_ledger else {}),
         "stashed": [_serialize_envelope(e) for e in st.stashed_envelopes],
     }
 
@@ -62,6 +64,7 @@ def _deserialize_state(raw: dict[str, Any]) -> ActorInstanceState:
     return ActorInstanceState(
         fields=fields,
         processed_envelope_ids=set(raw.get("processedIds") or []),
+        effect_ledger=decode_effect_ledger(raw.get("effectLedger", [])),
         stashed_envelopes=stashed,
     )
 

@@ -58,4 +58,5 @@ def migrate_actor_state(
         fields=next_fields,
         processed_envelope_ids=set(old_state.processed_envelope_ids),
         stashed_envelopes=list(old_state.stashed_envelopes),
+        effect_ledger=set(old_state.effect_ledger),
     )

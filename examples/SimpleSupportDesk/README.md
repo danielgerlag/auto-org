@@ -1,12 +1,12 @@
 # SimpleSupportDesk — Starter Support Desk Demo
 
-A self-contained dual-runtime example showing every core `auto-org` primitive in one 158-line `.aorg` spec (`desk.aorg`) and ~60 lines of C# or Python wiring:
+A dual-runtime example with one `.aorg` spec (`desk.aorg`) and C# or Python wiring:
 
 - **Pre-LLM `judge` (`ScreenTicket`)**: Drops prompt injections in ~150 ms before waking the generative LLM.
 - **Deterministic `decision` (`ScreenRoute` & `RefundTier`)**: Pure rule tables with `tunable` thresholds and a hard `$100` cap.
 - **Permission-scoped `agent` (`SupportAgent`)**: Reads `SupportPolicy`, can `propose` FAQ lessons to quarantine, and drafts replies—**statically blocked by `policy` from touching `PaymentApi`**.
 - **Deterministic `actor` (`RefundGateActor`) + Human `role` (`Manager`)**: Enforces the `$100` cap, pauses for `Manager` sign-off on `$250`, and executes `PaymentApi.issue_refund` in the **post-commit idempotent outbox**.
-- **Offline verification (`verify`)**: Checks `HighRefundRequiresManager` across reachable interleavings before boot.
+- **Offline verification (`verify`)**: Checks both the actor's recorded refund and the actual payment instruction within the bounded scenario.
 
 ## Prerequisites
 
@@ -33,11 +33,20 @@ policy FinancialControls { deny agent(*) -> tool(PaymentApi) }
 verify SupportGuarantees {
   bounds { Id: {"T1"} refund_usd: {0, 40, 250} MaxMailboxes: {4} MaxAgentSteps: {2} }
   world_emit Customer : CustomerTicket -> RefundGateActor
-  invariant HighRefundRequiresManager:
-    always forall g in RefundGateActor:
-      (g.paid && g.refund_usd > 100) implies (Manager in g.approvals)
+  effect RefundRequiresApproval:
+    always on PaymentApi.issue_refund(ticket_id, amount_usd) from RefundGateActor:
+      amount_usd > 100 implies approved_by(Manager, ticket_id, amount_usd)
+  effect RefundMatchesRecord:
+    always on PaymentApi.issue_refund(ticket_id, amount_usd) from RefundGateActor:
+      state.paid && amount_usd > 0 && amount_usd == state.refund_usd
+  effect OneRefundPerTicket:
+    at_most_once on PaymentApi.issue_refund(ticket_id, amount_usd) from RefundGateActor by ticket_id
 }
 ```
+
+The actor requests approval with `on_hash effect_hash("PaymentApi.issue_refund", ticket_id, pending_usd)`. A grant for a different operation, ticket or amount cannot authorize this payment. Try changing only the AutoPay call's second argument to `250`: `aorg verify` reports `RefundRequiresApproval` even though the state still records the smaller amount. Duplicating either call fails `OneRefundPerTicket` even with distinct idempotency keys.
+
+These checks guard committed intents. The adapter must still honor the idempotency key on delivery retries. Use BFS for the full example: `aorg prove` can establish the amount and uniqueness obligations but reports approval history as unsupported.
 
 ## Wiring Snippet (`Program.cs` + Generated Tool Interface)
 
@@ -60,7 +69,7 @@ var engine = new OrgFabricEngine(
 
 ```bash
 # Offline verification (no Azure or LLM required)
-aorg verify examples/SimpleSupportDesk/desk.aorg
+aorg verify examples/SimpleSupportDesk/desk.aorg --fail-on-vacuity
 
 # MAF (.NET 10) — 3-scenario live Foundry run (Injection, $40 AutoPay, $250 Manager Gate)
 dotnet run --project examples/SimpleSupportDesk/maf

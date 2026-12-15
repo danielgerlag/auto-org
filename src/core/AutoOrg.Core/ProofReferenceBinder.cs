@@ -40,8 +40,64 @@ public static class ProofReferenceBinder
                 errors.AddRange(AnalyzeAssertion(spec, inv, $"verify '{verify.Name}' invariant"));
             foreach (var temporal in verify.Temporals)
                 errors.AddRange(AnalyzeAssertion(spec, temporal, $"verify '{verify.Name}' temporal"));
+            foreach (var effect in verify.EffectList)
+                errors.AddRange(AnalyzeEffect(spec, verify, effect));
             foreach (var diagnostic in TemporalBindings.Validate(spec, verify))
                 errors.Add(new(verify.Name, diagnostic));
+        }
+
+        static IEnumerable<ProofReferenceError> AnalyzeEffect(OrgSpec spec, VerifyDecl verify, EffectAssertion effect)
+        {
+            var site = new Site(effect, $"{verify.Name}.{effect.Name}", $"verify '{verify.Name}' effect '{effect.Name}'");
+            if (spec.Verifications.Count(v => v.Name == verify.Name) > 1 ||
+                verify.EffectList.Count(e => e.Name == effect.Name) > 1 ||
+                verify.Invariants.Concat(verify.Temporals).Any(a => a.Name == effect.Name))
+                yield return site.Error("ambiguous verify or property name.");
+
+            var tool = spec.Tools.FirstOrDefault(t => t.Name == effect.ToolName);
+            var operation = $"{effect.ToolName}.{effect.OpName}";
+            if (tool?.Effect != EffectKind.ExternalIrreversible || tool.OpDecls.Count(o => o.Name == effect.OpName) != 1)
+            {
+                yield return site.Error($"'{operation}' must name a unique external_irreversible operation.");
+                yield break;
+            }
+            var op = tool.OpDecls.Single(o => o.Name == effect.OpName);
+            if (!effect.Arguments.SequenceEqual(op.Params.Select(p => p.Name)) ||
+                effect.Arguments.Distinct().Count() != effect.Arguments.Count || effect.Arguments.Contains("state"))
+                yield return site.Error($"'{operation}' requires unique parameter names in declaration order ({string.Join(", ", op.Params.Select(p => p.Name))}); 'state' is reserved.");
+            if (op.Params.Any(p => p.TypeName is not ("Id" or "Str" or "Hash" or "Int" or "Bool")))
+                yield return site.Error($"'{operation}' supports only Id, Str, Hash, Int and Bool arguments.");
+            var actor = spec.Actors.FirstOrDefault(a => a.Name == effect.ActorName);
+            if (actor is not { IsStateless: false, KeyBy.TypeName: "Id" or "Str" })
+            {
+                yield return site.Error($"'{effect.ActorName}' must be a declared stateful actor keyed by Id or Str.");
+                yield break;
+            }
+            foreach (var other in spec.Actors.Where(a => a != actor))
+                if (other.Handlers.SelectMany(h => StaticAnalyzer.FlattenStmts(h.Body)).OfType<LetCallStmt>()
+                    .Any(c => c.ToolName == effect.ToolName && c.OpName == effect.OpName))
+                    yield return site.Error($"'{operation}' has another writer '{other.Name}'; '{actor.Name}' must be the sole writer.");
+            if (spec.Agents.SelectMany(a => a.Tools).Any(t => t.ToolName == effect.ToolName &&
+                (t.AllowedOps is not { Count: > 0 } || t.AllowedOps.Contains(effect.OpName))))
+                yield return site.Error($"'{operation}' cannot be granted to agents.");
+
+            if ((effect.Predicate is null) == (effect.KeyArgument is null))
+                yield return site.Error("expected exactly one of an always predicate or an at_most_once key.");
+            if (effect.KeyArgument is { } key && !op.Params.Any(p => p.Name == key && p.TypeName is "Id" or "Str"))
+                yield return site.Error($"at_most_once key '{key}' must name an Id or Str argument.");
+            if (effect.Predicate is not { } predicate) yield break;
+            foreach (var error in Bind(spec, site, predicate, effect.Arguments, "state", actor.StateFields.Select(f => f.Name), effect))
+                yield return error;
+            if (!EffectContracts.RequiresApproval(predicate)) yield break;
+            if (!op.Params.Any(p => p.Name == actor.KeyBy.Name && p.TypeName is "Id" or "Str"))
+                yield return site.Error($"approved_by requires the instance key argument '{actor.KeyBy.Name}' (Id or Str).");
+            if (verify.ExternalEmits.Concat(spec.Verifications.SelectMany(v => v.ExternalEmits))
+                    .Any(e => e.MsgType == ExternalIngressGuard.ApprovalGrantedMsgType) ||
+                spec.Worlds.SelectMany(w => w.Profiles).Any(e => e.MsgType == ExternalIngressGuard.ApprovalGrantedMsgType) ||
+                spec.Agents.SelectMany(a => a.Emits).Any(e => e.MsgType == ExternalIngressGuard.ApprovalGrantedMsgType) ||
+                spec.Actors.SelectMany(a => a.Handlers).SelectMany(h => StaticAnalyzer.FlattenStmts(h.Body))
+                    .OfType<EmitStmt>().Any(e => e.MsgType == ExternalIngressGuard.ApprovalGrantedMsgType))
+                yield return site.Error("ApprovalGranted is reserved for the approval broker, not world, agent or actor emits.");
         }
 
         foreach (var domain in spec.Domains)
@@ -88,7 +144,7 @@ public static class ProofReferenceBinder
     }
 
     private static IReadOnlyList<ProofReferenceError> Bind(OrgSpec spec, Site site, Expr predicate,
-        IEnumerable<string> names, string? variable = null, IEnumerable<string>? fields = null)
+        IEnumerable<string> names, string? variable = null, IEnumerable<string>? fields = null, EffectAssertion? effect = null)
     {
         var errors = new List<ProofReferenceError>();
         Visit(predicate);
@@ -98,7 +154,13 @@ public static class ProofReferenceBinder
         {
             switch (expr)
             {
+                case TunableExpr when effect is not null:
+                    errors.Add(site.Error("tunable values are not supported in effect contracts.", expr));
+                    break;
                 case LiteralExpr or TunableExpr:
+                    break;
+                case IdentExpr id when effect is not null && id.Name == variable:
+                    errors.Add(site.Error("use state.<field> to reference a committed field.", id));
                     break;
                 case IdentExpr id:
                     if (id.Name != variable && !names.Contains(id.Name) && !spec.Roles.Any(r => r.Name == id.Name)
@@ -114,6 +176,13 @@ public static class ProofReferenceBinder
                     Visit(member.Target);
                     if (errors.Count == before)
                         errors.Add(site.Error($"cannot access '.{member.Member}' on a non-record value.", member));
+                    break;
+                case CallExpr { FuncName: "approved_by" } call when effect is not null:
+                    if (call.Args.FirstOrDefault() is not IdentExpr role || role.Name == "state" || !spec.Roles.Any(r => r.Name == role.Name)
+                        || effect.Arguments.Contains(role.Name))
+                        errors.Add(site.Error("approved_by requires an unshadowed declared role as its first argument.", call));
+                    if (!call.Args.Skip(1).Select(a => (a as IdentExpr)?.Name).SequenceEqual(effect.Arguments))
+                        errors.Add(site.Error("approved_by must bind every operation argument in declaration order.", call));
                     break;
                 case CallExpr call:
                     int arity = call.FuncName switch

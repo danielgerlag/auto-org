@@ -131,7 +131,7 @@ public static partial class OrgModelChecker
         {
             Spec = spec,
             Verify = verify,
-            Kernel = new OrgStepKernel(spec, decisionsAsEffects: true, enforceLocalInvariants: false),
+            Kernel = new OrgStepKernel(spec with { Verifications = [verify] }, decisionsAsEffects: true, enforceLocalInvariants: false),
             Actors = spec.Actors.ToDictionary(a => a.Name, StringComparer.Ordinal),
             Agents = spec.Agents.ToDictionary(a => a.Name, StringComparer.Ordinal),
             Msgs = msgs,
@@ -306,8 +306,10 @@ public static partial class OrgModelChecker
 
     private static void StartTurn(CheckerContext ctx, TurnRun run, List<Successor> successors)
     {
-        var committed = new ActorInstanceState(run.PreTurn.ActorStates[run.Actor.Name][run.Key].Fields);
+        var committed = run.PreTurn.ActorStates[run.Actor.Name][run.Key].ForTurn();
         var session = ctx.Kernel.BeginTurn(run.Actor, run.Key, committed, run.Envelope);
+        if (ctx.Verify.EffectList.Count > 0)
+            session.EffectObserver = (effect, triggered) => ctx.Cov?.ObserveEffect(effect, triggered);
         session.ConditionObserver = (stmt, held, env) =>
         {
             if (stmt is IfStmt ifs) ctx.Cov?.Branch(ifs, held);
@@ -440,16 +442,19 @@ public static partial class OrgModelChecker
             {
                 var failed = run.PreTurn.Clone();
                 failed.Tunables = stateTunables;
+                bool effectViolation = cv.EffectName is not null;
                 successors.Add(new Successor
                 {
                     Next = failed,
                     Principal = $"{run.Actor.Name}[{run.Key}]",
-                    Action = $"{run.ActionPrefix}{desc} [contract violation {cv.Code}]",
+                    Action = effectViolation
+                        ? $"{run.ActionPrefix}{desc} [effect violation {cv.Detail}]"
+                        : $"{run.ActionPrefix}{desc} [contract violation {cv.Code}]",
                     Event = MakeTurnEvent(run, effects, TurnOutcome.GuardBlocked),
                     FairClass = ctx.Fairness.Handler[run.Handler],
                     Component = run.Key,
-                    Failure = $"{cv.Code}: {cv.Detail}",
-                    FailureKind = "ContractViolation",
+                    Failure = cv.EffectName ?? $"{cv.Code}: {cv.Detail}",
+                    FailureKind = effectViolation ? "EffectViolation" : "ContractViolation",
                     Guards = guards
                 });
                 break;
@@ -460,7 +465,7 @@ public static partial class OrgModelChecker
                 var next = run.PreTurn.Clone();
                 next.Tunables = stateTunables;
                 double cost = extraCost;
-                next.ActorStates[run.Actor.Name][run.Key] = new Instance(c.NewState.Fields);
+                next.ActorStates[run.Actor.Name][run.Key] = new Instance(c.NewState.Fields, c.NewState.EffectLedger);
                 ApplyOutbox(ctx, next, run.Actor, run.Key, c.Outbox, ref cost);
                 next.Tunables = PruneDeadTunables(ctx, next);
                 next.CorrelationCostUsd = Math.Round(next.CorrelationCostUsd + cost, 6);
@@ -1013,7 +1018,7 @@ public static partial class OrgModelChecker
                 EnsureActorInstance(resumed, actor, session0.EntityKey);
                 var session = session0.Fork();
                 // The runtime re-acquires the actor lock and rebases the turn onto the latest committed state.
-                session.RebaseState(new ActorInstanceState(resumed.ActorStates[actor.Name][session0.EntityKey].Fields));
+                session.RebaseState(resumed.ActorStates[actor.Name][session0.EntityKey].ForTurn());
                 var run = new TurnRun
                 {
                     PreTurn = resumed,
