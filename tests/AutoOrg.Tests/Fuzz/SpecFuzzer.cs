@@ -206,7 +206,8 @@ public static class SpecFuzzer
         if (tool) bounds.Add("probe: {0, 1}");
         if (probe is { Bounds.Length: > 0 }) bounds.Add(probe.Bounds);
         if (probe is not null) worldEmits.Add("world_emit EnvD : MD -> A0");
-        if (parity is not null) bounds.AddRange(parity.Bounds);
+        // `AutoDomains: {false}` applies to the whole verify block, so it would switch the domain probe off.
+        if (parity is not null) bounds.AddRange(parity.Bounds.Where(b => probe is null || !b.StartsWith("AutoDomains:", StringComparison.Ordinal)));
         sb.AppendLine($"    bounds {{ {string.Join(" ", bounds)} }}");
         foreach (var w in worldEmits) sb.AppendLine($"    {w}");
         if (parity is not null) sb.Append(parity.VerifyLines);

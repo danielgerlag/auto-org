@@ -13,18 +13,18 @@ public sealed record RandomWalkViolation(string Property, IReadOnlyList<string> 
 /// <summary>
 /// False-pass oracle: random concrete executions of a spec on <see cref="OrgStepKernel"/>, with payloads, judge
 /// outputs and extern/tool results drawn independently of <see cref="ValueDomains"/> (small and large numbers, the
-/// spec's own literals and their neighbours, strings of many lengths). It only takes steps the verified scope allows
-/// (world inputs per key, mailbox size, `Id` universes, extern/tool bounds and `ensures`), so if the BFS checker passed
-/// a spec, no walk may break one of its invariants. Agents, approvals and ticks are never delivered: leaving them pending
+/// spec's own literals and their neighbours, strings of many lengths; under `AutoDomains: {false}` explicitly bounded
+/// payload fields take only their listed values). It only takes steps the verified scope allows
+/// (world inputs per key, mailbox size, `Id` universes, extern/tool bounds and `ensures`, tunables at the envelope points
+/// the checkers sweep, at most two parked reentrant turns), so if the BFS checker passed a spec, no walk may break one of
+/// its invariants (including correlation-cost ones). Reentrant turns may park at a pre-commit effect and later resume
+/// rebased onto the latest state, as at runtime. Agents, approvals and ticks are never delivered: leaving them pending
 /// is a valid prefix of a runtime execution, so the walks stay sound without modelling them.
 /// </summary>
 public static class RandomRuntimeWalker
 {
     public static RandomWalkViolation? FindViolation(OrgSpec spec, VerifyDecl verify, int seed, int walks = 40, int maxSteps = 30)
     {
-        // Bounds-only mode only claims the listed values, which random values would step outside of.
-        if (verify.Bounds.TryGetValue(ValueDomains.AutoDomainsBound, out var ad) && ad.Count > 0 && !ExprEvaluator.ToBool(ad[0]))
-            return null;
         var model = new Model(spec, verify);
         var rng = new Random(seed);
         for (int w = 0; w < walks; w++)
@@ -40,8 +40,11 @@ public static class RandomRuntimeWalker
         public OrgStepKernel Kernel { get; }
         public Dictionary<string, ActorDecl> Actors { get; }
         public Dictionary<string, MsgDecl> Msgs { get; }
+        public Dictionary<string, DecisionDecl> Decisions { get; }
         public int MaxMailbox { get; }
         public int MaxWorldPerKey { get; }
+        /// <summary>`AutoDomains: {false}`: explicitly bounded fields only claim their listed values.</summary>
+        public bool BoundsOnly { get; }
         public List<double> NumPool { get; } = [];
         public List<string> StrPool { get; } = [];
 
@@ -52,10 +55,16 @@ public static class RandomRuntimeWalker
             Kernel = new OrgStepKernel(spec, enforceLocalInvariants: false);
             Actors = spec.Actors.ToDictionary(a => a.Name, StringComparer.Ordinal);
             Msgs = spec.Messages.ToDictionary(m => m.Name, StringComparer.Ordinal);
+            Decisions = spec.Decisions.ToDictionary(d => d.Name, StringComparer.Ordinal);
             MaxMailbox = Bound("MaxMailboxes", VerificationDefaults.MaxMailboxes);
             MaxWorldPerKey = Bound(OrgModelChecker.MaxWorldInputsPerKeyBound, 2);
+            BoundsOnly = verify.Bounds.TryGetValue(ValueDomains.AutoDomainsBound, out var ad) && ad.Count > 0 && !ExprEvaluator.ToBool(ad[0]);
             CollectLiterals(spec.Actors.SelectMany(a => a.Handlers.SelectMany(h => h.Body)));
-            foreach (var d in spec.Decisions) foreach (var r in d.Rows) Lit(r.Condition);
+            foreach (var d in spec.Decisions)
+            {
+                foreach (var r in d.Rows) Lit(r.Condition);
+                foreach (var term in d.Utility?.Terms ?? []) NumPool.AddRange([term.MinVal, term.MaxVal]);
+            }
             foreach (var a in verify.Invariants.Concat(verify.Temporals)) Lit(a.Predicate);
             foreach (var e in spec.ExternFunctions) if (e.Ensures is not null) Lit(e.Ensures);
             foreach (var a in spec.Actors) foreach (var f in a.StateFields) Lit(f.DefaultValue);
@@ -78,6 +87,7 @@ public static class RandomRuntimeWalker
                     case AssignStmt a: Lit(a.Value); break;
                     case EmitStmt em: foreach (var x in em.Args) Lit(x); break;
                     case LetExternStmt le: foreach (var x in le.Args) Lit(x); break;
+                    case LetDecideStmt ld: foreach (var x in ld.Args) Lit(x); break;
                     case IfStmt i:
                         Lit(i.Condition);
                         CollectLiterals(i.ThenBranch);
@@ -110,6 +120,11 @@ public static class RandomRuntimeWalker
         private readonly Dictionary<(int, string), int> _firedPerKey = [];
         private readonly HashSet<string> _firedPayloads = new(StringComparer.Ordinal);
         private readonly List<string> _trace = [];
+        // Reentrant turns parked at a pre-commit effect (at most two, like the checkers), resumed later on the latest state.
+        private readonly List<(OrgStepKernel.TurnSession Session, NeedPreCommitEffect Need, string Label)> _parked = [];
+        // The runtime fixes each tunable once per deployment; the checkers sweep {min, default, max}.
+        private readonly Dictionary<string, double> _tunables = new(StringComparer.Ordinal);
+        private double _cost;
         private int _envelopes;
 
         public RandomWalkViolation? Run(int maxSteps)
@@ -122,16 +137,23 @@ public static class RandomRuntimeWalker
             {
                 var deliverable = Enumerable.Range(0, _mailbox.Count).Where(i => m.Actors.ContainsKey(_mailbox[i].Target)).ToList();
                 bool canInput = _mailbox.Count < m.MaxMailbox && m.Verify.ExternalEmits.Count > 0;
-                if (!canInput && deliverable.Count == 0) return null;
-                if (canInput && (deliverable.Count == 0 || rng.NextDouble() < 0.45))
+                if (!canInput && deliverable.Count == 0 && _parked.Count == 0) return null;
+                if (_parked.Count > 0 && (deliverable.Count == 0 && !canInput || rng.NextDouble() < 0.3))
+                {
+                    if (Resume() is { } rv) return rv;
+                }
+                else if (canInput && (deliverable.Count == 0 || rng.NextDouble() < 0.45))
                 {
                     WorldInput();
                     continue;
                 }
-                var i = deliverable[rng.Next(deliverable.Count)];
-                var env = _mailbox[i];
-                _mailbox.RemoveAt(i);
-                if (Deliver(env) is { } v) return v;
+                else
+                {
+                    var i = deliverable[rng.Next(deliverable.Count)];
+                    var env = _mailbox[i];
+                    _mailbox.RemoveAt(i);
+                    if (Deliver(env) is { } v) return v;
+                }
                 // Past the mailbox bound the checker would have stopped this path (or failed it), so stop the walk too.
                 if (_mailbox.Count > m.MaxMailbox) return null;
             }
@@ -150,7 +172,7 @@ public static class RandomRuntimeWalker
             int ei = rng.Next(m.Verify.ExternalEmits.Count);
             var ext = m.Verify.ExternalEmits[ei];
             if (!m.Msgs.TryGetValue(ext.MsgType, out var msg)) return;
-            var payload = msg.Fields.ToDictionary(f => f.Name, f => RandomValue(f.TypeName, f.Name), StringComparer.Ordinal);
+            var payload = msg.Fields.ToDictionary(f => f.Name, f => PayloadValue(f), StringComparer.Ordinal);
             var key = m.Actors.TryGetValue(ext.TargetActor, out var actor)
                 ? OrgStepKernel.ResolveEntityKey(actor, payload)
                 : string.Join(",", msg.Fields.Where(f => f.TypeName == "Id").Select(f => payload[f.Name]?.ToString() ?? ""));
@@ -161,45 +183,97 @@ public static class RandomRuntimeWalker
             _trace.Add($"world {ext.ExternalName}: {ext.MsgType}({FormatPayload(payload)}) -> {ext.TargetActor}");
         }
 
+        private ActorInstanceState Instance(ActorDecl actor, string key)
+        {
+            if (!_instances.TryGetValue((actor.Name, key), out var committed))
+                _instances[(actor.Name, key)] = committed = ActorInstanceState.CreateInitial(actor);
+            return committed;
+        }
+
+        private double ToolCost(string tool) => m.Spec.Tools.FirstOrDefault(t => t.Name == tool)?.CostUsd ?? 0.0;
+
+        private object? PayloadValue(FieldDecl f)
+        {
+            if (m.BoundsOnly && f.TypeName != "Id")
+            {
+                var listed = (m.UserBound(f.Name) ?? []).Concat(m.UserBound(f.TypeName) ?? []).ToList();
+                if (listed.Count > 0) return listed[rng.Next(listed.Count)];
+            }
+            return RandomValue(f.TypeName, f.Name);
+        }
+
         private RandomWalkViolation? Deliver(OrgEnvelope env)
         {
             var actor = m.Actors[env.Target];
             var key = OrgStepKernel.ResolveEntityKey(actor, env.Payload);
-            if (!_instances.TryGetValue((actor.Name, key), out var committed))
-                _instances[(actor.Name, key)] = committed = ActorInstanceState.CreateInitial(actor);
-
             OrgStepKernel.TurnSession session;
-            try { session = m.Kernel.BeginTurn(actor, key, committed, env); }
+            try { session = m.Kernel.BeginTurn(actor, key, Instance(actor, key), env); }
             catch (OrgAclDeniedException) { return null; }
+            return Drive(session, session.Advance(), $"{actor.Name}[{key}] on {env.MsgType}({FormatPayload(env.Payload)})", env);
+        }
 
+        private RandomWalkViolation? Resume()
+        {
+            int pi = rng.Next(_parked.Count);
+            var (session, need, label) = _parked[pi];
+            _parked.RemoveAt(pi);
+            // The runtime re-acquires the actor lock and rebases the turn onto the latest committed state.
+            session.RebaseState(Instance(session.Actor, session.EntityKey));
+            // A result we can't sample leaves the turn waiting forever, which is a valid runtime prefix.
+            if (!TryEffectResult(session, need.Effect, out var value)) return null;
+            return Drive(session, session.Resume(need.ContinuationId, value), $"resume {label} [{Format(value)}]", null);
+        }
+
+        /// <param name="env">The delivered message, re-queued if no effect result is found; null for a resumed turn.</param>
+        private RandomWalkViolation? Drive(OrgStepKernel.TurnSession session, StepOutcome outcome, string label, OrgEnvelope? env)
+        {
+            var actor = session.Actor;
+            var key = session.EntityKey;
             var effects = new List<string>();
-            var outcome = session.Advance();
+            double spent = 0.0;
             while (outcome is NeedPreCommitEffect need)
             {
+                double cost = need.Effect is InvokePreCommitToolEffect te ? ToolCost(te.ToolName) : 0.0;
+                if ((actor.IsReentrant || session.Handler.IsReentrant) && need.Effect is not EvalDecisionEffect && _parked.Count < 2 && rng.NextDouble() < 0.35)
+                {
+                    // Charged now, like the checkers: the call is in flight while other turns interleave.
+                    _cost += spent + cost;
+                    _parked.Add((session, need, label));
+                    _trace.Add($"{label}{(effects.Count > 0 ? $" effects=[{string.Join(", ", effects)}]" : "")} -> parked at {need.Effect.GetType().Name}");
+                    return CheckInvariants();
+                }
                 if (!TryEffectResult(session, need.Effect, out var value))
                 {
                     // No contract-respecting result found by sampling: leave the message pending.
-                    _mailbox.Add(env);
+                    if (env is not null) _mailbox.Add(env);
                     return null;
                 }
+                spent += cost;
                 effects.Add(Format(value));
                 outcome = session.Resume(need.ContinuationId, value);
             }
 
-            var label = $"{actor.Name}[{key}] on {env.MsgType}({FormatPayload(env.Payload)}){(effects.Count > 0 ? $" effects=[{string.Join(", ", effects)}]" : "")}";
+            label += effects.Count > 0 ? $" effects=[{string.Join(", ", effects)}]" : "";
             switch (outcome)
             {
                 case Committed c:
                     _instances[(actor.Name, key)] = c.NewState;
+                    _cost += spent;
                     foreach (var o in c.Outbox)
                     {
                         if (o is EmitMessageOutbox em && em.Target != "External")
                             _mailbox.Add(new OrgEnvelope($"e{++_envelopes}", "walk", actor.Name, em.Target, em.MsgType, em.Payload));
                         else if (o is EscalateOutbox) _escalated.Add(key);
+                        else if (o is InvokeIrreversibleToolOutbox call) _cost += ToolCost(call.ToolName);
                     }
                     _mailbox.AddRange(c.UnstashedToReplay);
                     _trace.Add($"{label} -> committed");
                     return _mailbox.Count > m.MaxMailbox ? null : CheckInvariants();
+                case GuardBlocked:
+                    // The outbox is discarded; pre-commit spend stays charged.
+                    _cost += spent;
+                    _trace.Add($"{label} -> guard-blocked");
+                    return CheckInvariants();
                 case Stashed s:
                     _instances[(actor.Name, key)] = s.UpdatedState;
                     _trace.Add($"{label} -> stashed");
@@ -217,18 +291,37 @@ public static class RandomRuntimeWalker
         {
             foreach (var inv in m.Verify.Invariants)
             {
-                if (inv.TargetCollection == "__global__") continue;
+                if (inv.TargetCollection == "__global__")
+                {
+                    // Agents are never delivered, so no tokens or agent steps accrue.
+                    var g = new Dictionary<string, object?>(StringComparer.Ordinal)
+                    {
+                        ["correlation_cost"] = Math.Round(_cost, 6),
+                        ["correlation_tokens"] = 0,
+                        ["agent_steps"] = 0
+                    };
+                    if (!Holds(inv.Predicate, g))
+                        return new RandomWalkViolation(inv.Name, _trace.ToList());
+                    continue;
+                }
                 foreach (var ((actor, key), state) in _instances)
                 {
                     if (actor != inv.TargetCollection) continue;
                     var view = new Dictionary<string, object?>(state.Fields, StringComparer.Ordinal);
                     if (!view.ContainsKey("escalated")) view["escalated"] = _escalated.Contains(key);
                     var env = new Dictionary<string, object?>(StringComparer.Ordinal) { [inv.QuantifierVar] = view };
-                    if (!ExprEvaluator.ToBool(ExprEvaluator.Evaluate(inv.Predicate, env)))
+                    if (!Holds(inv.Predicate, env))
                         return new RandomWalkViolation(inv.Name, _trace.ToList());
                 }
             }
             return null;
+        }
+
+        // Like the checker and the kernel's live check: an invariant that cannot be evaluated does not hold.
+        private static bool Holds(Expr predicate, IReadOnlyDictionary<string, object?> env)
+        {
+            try { return ExprEvaluator.ToBool(ExprEvaluator.Evaluate(predicate, env)); }
+            catch (Exception ex) when (ex is InvalidOperationException or OverflowException) { return false; }
         }
 
         private bool TryEffectResult(OrgStepKernel.TurnSession session, PreCommitEffect effect, out object? value)
@@ -286,6 +379,26 @@ public static class RandomRuntimeWalker
                     }).ToList();
                     if (ok.Count == 0) return false;
                     value = ok[rng.Next(ok.Count)];
+                    return true;
+                }
+                case EvalDecisionEffect de:
+                {
+                    var tunables = (de.Decision.Utility is not null
+                            ? de.Decision.Utility.HardConstraints.Concat(de.Decision.Utility.Terms.Select(t => t.ValueExpr))
+                            : de.Decision.Rows.SelectMany(r => new[] { r.Condition, r.Result }))
+                        .SelectMany(ExprEvaluator.TunablesInEvaluationOrder).ToList();
+                    var overrides = new Dictionary<string, double>(StringComparer.Ordinal);
+                    for (int i = 0; i < tunables.Count; i++)
+                    {
+                        var k = $"{de.Decision.Name}#{i}";
+                        if (!_tunables.TryGetValue(k, out var tv))
+                        {
+                            var t = tunables[i];
+                            _tunables[k] = tv = new[] { t.MinVal, t.DefaultVal, t.MaxVal }[rng.Next(3)];
+                        }
+                        overrides[k] = tv;
+                    }
+                    value = ExprEvaluator.EvaluateDecision(de.Decision, de.Args, tunableOverrides: overrides, allDecisions: m.Decisions);
                     return true;
                 }
                 default:
