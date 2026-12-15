@@ -1,11 +1,11 @@
 ---
 title: Expressions, Operators & Diagnostics
-description: Complete .aorg expression precedence, built-in evaluation rules, and AORG001-AORG029 static analyzer diagnostic index.
+description: Complete .aorg expression precedence, built-in evaluation rules, and AORG001-AORG030 static analyzer diagnostic index.
 ---
 
 # Expressions, operators, and diagnostic codes
 
-This page specifies the exact expression precedence parsed by `AorgParser.ParseExpr`, runtime evaluation semantics in `ExprEvaluator`, and every static analyzer diagnostic code (`AORG001` through `AORG029`).
+This page specifies the exact expression precedence parsed by `AorgParser.ParseExpr`, runtime evaluation semantics in `ExprEvaluator`, and every static analyzer diagnostic code (`AORG001` through `AORG030`).
 
 ---
 
@@ -34,7 +34,7 @@ Listed from **lowest** precedence (binds loosest) to **highest** precedence (bin
 
 ---
 
-## Static diagnostic code index (`AORG001`-`AORG029`)
+## Static diagnostic code index (`AORG001`-`AORG030`)
 
 All codes below are emitted by `StaticAnalyzer.Analyze` (`src/core/AutoOrg.Core/StaticAnalyzer.cs`) during `aorg verify`, `aorg build`, `aorg diff`, and live in VS Code via `aorg lsp`.
 
@@ -63,3 +63,4 @@ All codes below are emitted by `StaticAnalyzer.Analyze` (`src/core/AutoOrg.Core/
 | `AORG027` | ERROR | Timer | `schedule_timer` or `cancel_timer` references an undeclared `on timer <name>` handler, or specifies an invalid duration literal. | Declare `on timer <name> { ... }` on the actor and use a valid duration (`ms`, `s`, `m`, `h`, `d`). |
 | `AORG028` | ERROR | Reminder | `schedule_reminder` or `cancel_reminder` references an undeclared `on reminder <name>` handler, or specifies an invalid duration literal. | Declare `on reminder <name> { ... }` on the actor and use a valid duration (`ms`, `s`, `m`, `h`, `d`). |
 | `AORG029` | ERROR | Timer/Reminder | An `on timer` or `on reminder` handler uses `stash_until`. | Replace `stash_until` with a `require` guard inside timer and reminder tick handlers. |
+| `AORG030` | ERROR | Proof reference | A proof names an unknown actor, field, identifier or function, calls a built-in with the wrong arity, or a `world_emit` names an undeclared message or target. | Check the [names in scope](/language/verification-and-enterprise#clauses-inside-verify) at the reported location. Quote string literals. |

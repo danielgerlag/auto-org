@@ -32,10 +32,21 @@ verify EnterpriseSafety {
 ### Clauses inside `verify`
 
 - **`bounds { <Name>: { v1, v2, ... } }`**: Exploration scope. See [Bounds and auto-derived domains](#bounds-and-auto-derived-domains).
-- **`world_emit <ExternalName> : <MsgType> -> <TargetActor>`**: Declares an external stimulus injected by the environment during state-space exploration.
+- **`world_emit <ExternalName> : <MsgType> -> <Target>`**: Declares an external stimulus. The message must be declared and the target must be an actor or agent. The external sender is a label, not a declaration reference.
 - **`invariant <Name>: always forall <var> in <Actor>: <expr>`**: Safety invariant checked across every reachable state for every instance of `<Actor>`. Inside `<expr>`, `<var>.escalated` checks whether that instance's key has been escalated.
 - **`invariant <Name>: always <expr>`**: Global safety invariant without an actor quantifier, typically over `correlation_cost` or `correlation_tokens`.
 - **`temporal <Name>: eventually forall <var> in <Actor>: <expr>`**: On every fair execution, there must be some state where the expression holds for all instances at once. The initial state counts. `eventually <expr>` checks a global goal without an actor quantifier.
+
+`aorg verify`, `aorg prove` and `aorg build` resolve proof references before checking any states, even in short-circuited expressions. An unknown `forall` target is an error (`AORG030`), not an empty collection. This check does not depend on `--fail-on-vacuity`.
+
+| Predicate | Names in scope |
+| :--- | :--- |
+| Actor `forall` | The quantified variable exposes the actor's declared state fields and `escalated`. Use `g.open`, not `open`. |
+| Global `always` or `eventually` | `correlation_cost`, `correlation_tokens`, `agent_steps` |
+| Domain `assume` or `guarantee` | The quantified variable exposes the declared message fields. An undeclared message is `AORG023`. |
+| Extern `ensures` | The function's parameters and `result` |
+
+All four accept declared role names, enum values and the built-ins `is_empty`, `non_empty`, `not_empty`, `size`, `len`, `count`, `abs` (one argument), `min` and `max` (two). Quote literal strings. Binding checks names and arity, not operand types or reachability.
 
 #### Fairness
 
@@ -233,4 +244,4 @@ migrate from "1.0.0" {
 | `init` | `init <new_field> = <expr>` | Evaluates `<expr>` against the actor's v1 state fields and assigns the result to `<new_field>`. |
 | `drop` | `drop <old_field>` | Explicitly discards a removed v1 field (must not still exist in the v2 actor state). |
 
-Fields that keep the same name and type across versions are preserved automatically without needing an explicit operation. Processed envelope deduplication IDs and stashed envelopes are always preserved across migration. See `AORG025` in [Diagnostics](/language/expressions-and-diagnostics#static-diagnostic-code-index-aorg001-aorg029).
+Fields that keep the same name and type across versions are preserved automatically without needing an explicit operation. Processed envelope deduplication IDs and stashed envelopes are always preserved across migration. See `AORG025` in [Diagnostics](/language/expressions-and-diagnostics#static-diagnostic-code-index-aorg001-aorg030).
