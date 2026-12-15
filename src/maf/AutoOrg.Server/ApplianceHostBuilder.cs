@@ -317,11 +317,13 @@ public static class ApplianceHostBuilder
                 var inboxRoot = engine.IsForwardingInboxRoot;
                 var inboxRootEnvelopeId = engine.InboxRootEnvelopeId;
                 var awaitCascade = engine.IsAwaitingForwardedCascade;
+                var stashReplay = engine.IsForwardingStashReplay;
                 var ingress = currentIngressPod.Value ?? options.PodIp;
                 var (forwarded, executedOn) = await router.RouteOrForwardAsync(actorName, key, env, ingress, forwardCt,
                     receiverCommitOnly: receiverCommitOnly, ingressRoot: ingressRoot,
                     onOutcome: outcome => engine.ReportForwardedOutcome(env.EnvelopeId, outcome, null),
-                    awaitCascade: awaitCascade, inboxRoot: inboxRoot, inboxRootEnvelopeId: inboxRootEnvelopeId).ConfigureAwait(false);
+                    awaitCascade: awaitCascade, inboxRoot: inboxRoot, inboxRootEnvelopeId: inboxRootEnvelopeId,
+                    stashReplay: stashReplay).ConfigureAwait(false);
                 if (forwarded) engine.ReportForwardedOutcome(env.EnvelopeId, null, executedOn);
                 return forwarded;
             };
@@ -1469,7 +1471,7 @@ internal sealed class DeclarativeOrleansEffectHost(
                 }
                 if (string.Equals(item.TargetOrTool, "External", StringComparison.Ordinal))
                 {
-                    var payloadMap = item.ArgsJson.ToDictionary(kv => kv.Key, kv => ServerJsonHelpers.DeserializeScalar(kv.Value), StringComparer.Ordinal);
+                    var payloadMap = OrleansWire.DecodePayload(bundle.Spec, item.OpOrMsgType, item.ArgsJson);
                     var ev = new ExternalOutputEvent(
                         DateTimeOffset.UtcNow,
                         string.IsNullOrWhiteSpace(item.IdempotencyKey) ? $"em_{Guid.NewGuid():N}"[..16] : item.IdempotencyKey,

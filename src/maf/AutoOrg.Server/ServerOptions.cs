@@ -32,13 +32,20 @@ public sealed record AutoOrgServerOptions
     /// <summary>PEM public keys (files or directories) whose signed proof certificates satisfy StrictFormal.</summary>
     public IReadOnlyList<string> ProofTrustedKeyPaths { get; init; } = ReadTrustedKeyPathsFromEnv();
 
+    /// <summary>Optional minimum SemVer verifier version required under StrictFormal (env AORG_PROOF_MIN_VERIFIER_VERSION).</summary>
+    public string? ProofMinVerifierVersion { get; init; } = ReadMinVerifierVersionFromEnv();
+
     /// <summary>Re-run the exhaustive BFS verifier on load so StrictFormal accepts unsigned bundles that re-prove.</summary>
     public bool ProofReverify { get; init; } = !string.Equals(Environment.GetEnvironmentVariable("AORG_PROOF_REVERIFY"), "false", StringComparison.OrdinalIgnoreCase)
         && Environment.GetEnvironmentVariable("AORG_PROOF_REVERIFY") != "0";
 
     public ProofTrustOptions BuildProofTrust()
     {
-        var trust = new ProofTrustOptions { TrustedKeys = ProofTrustOptions.LoadKeys(ProofTrustedKeyPaths) };
+        var trust = new ProofTrustOptions
+        {
+            TrustedKeys = ProofTrustOptions.LoadKeys(ProofTrustedKeyPaths),
+            MinVerifierVersion = ProofMinVerifierVersion
+        };
         return ProofReverify ? trust.WithReverification() : trust;
     }
 
@@ -46,6 +53,12 @@ public sealed record AutoOrgServerOptions
     {
         var raw = Environment.GetEnvironmentVariable(ProofTrustOptions.TrustedKeysEnvVar);
         return string.IsNullOrWhiteSpace(raw) ? [] : ProofTrustOptions.SplitPathList(raw);
+    }
+
+    private static string? ReadMinVerifierVersionFromEnv()
+    {
+        var raw = Environment.GetEnvironmentVariable(ProofTrustOptions.MinVerifierVersionEnvVar);
+        return string.IsNullOrWhiteSpace(raw) ? null : raw.Trim();
     }
     public string ClusterMode { get; init; } = Environment.GetEnvironmentVariable("AORG_CLUSTER") ?? "none"; // "none" | "rendezvous" | "orleans"
     public const string DefaultBindHost = "127.0.0.1";
@@ -184,6 +197,9 @@ public sealed record AutoOrgServerOptions
                 case "--trusted-key":
                     opts = opts with { ProofTrustedKeyPaths = [.. opts.ProofTrustedKeyPaths, NextVal()] };
                     break;
+                case "--min-verifier-version":
+                    opts = opts with { ProofMinVerifierVersion = NextVal().Trim() };
+                    break;
                 case "--no-proof-reverify":
                     opts = opts with { ProofReverify = false };
                     break;
@@ -300,6 +316,7 @@ public sealed record AutoOrgServerOptions
           --registry-postgres <conn>            PostgreSQL multi-org registry with LISTEN/NOTIFY fan-out (api mode)
           --proof-policy dev|production|strict  Bundle proof policy (default: dev for --spec, production for --bundle)
           --trusted-key <pub.pem|dir>           Trust proof certificates signed by this ECDSA P-256 key (repeatable; env AORG_PROOF_TRUSTED_KEYS)
+          --min-verifier-version <semver>       Reject strict_formal certificates from older verifiers (env AORG_PROOF_MIN_VERIFIER_VERSION)
           --no-proof-reverify                   Do not re-run the exhaustive BFS verifier on load under strict policy (env AORG_PROOF_REVERIFY=false)
           --cluster none|rendezvous|orleans     Clustering mode (default: none)
           --host <ip>                           Bind address for the public port and the admin port (default: 127.0.0.1). Use 0.0.0.0 when another machine must connect.
