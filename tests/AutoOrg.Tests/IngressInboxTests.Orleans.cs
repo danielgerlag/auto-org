@@ -736,6 +736,70 @@ public sealed partial class IngressInboxTests
             $"Expected commit-1 to complete after flush, got status={done?.Status}, outputsComplete={done?.OutputsComplete}");
     }
 
+    /// <summary>
+    /// If registering the drain reminder fails during admission, the lane must NOT persist the entry without a
+    /// reminder; and after a silo/activation interruption mid-drain, the drain reminder resumes the lane and clears
+    /// its depth back to zero in the scope grain.
+    /// </summary>
+    [Fact]
+    public async Task Orleans_LaneReminder_NeverPersistsWithoutReminder_AndResumesInterruptedDrain()
+    {
+        var executor = new ScriptedLaneExecutor();
+        executor.Gates["R-fail-1"] = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var silo = await StartSilo(executor, new IngressBindingEntry(Inbox: "on"));
+
+        // Reminder failure during admission must not leave an un-reminded entry persisted in the lane.
+        silo.Reminders.FailUpsert = entry => entry.ReminderName == IngressLaneGrain.DrainReminder;
+        await Assert.ThrowsAnyAsync<Exception>(() => silo.Store.TryAdmitAsync(OrleansEntry("R-fail-1", "RKey"), OrleansLimits));
+        Assert.Empty(await LaneOf(silo, "RKey").ListAsync());
+
+        // Retried admission registers the reminder before persisting, and starts draining.
+        Assert.Equal(InboxAdmitDecision.Duplicate, (await silo.Store.TryAdmitAsync(OrleansEntry("R-fail-1", "RKey"), OrleansLimits)).Decision);
+        await Eventually(() => executor.Started.Contains("R-fail-1"), "the head to start");
+        var lane = LaneOf(silo, "RKey");
+        Assert.NotNull(await silo.Host.Services.GetRequiredService<IReminderTable>().ReadRow(lane.GetGrainId(), IngressLaneGrain.DrainReminder));
+
+        // Simulate silo/activation loss while the entry is leased in flight.
+        var mgmt = silo.Grains.GetGrain<IManagementGrain>(0);
+        await mgmt.ForceActivationCollection(TimeSpan.Zero);
+        await EventuallyAsync(async () => (await mgmt.GetSimpleGrainStatistics())
+            .Where(s => s.GrainType.Contains(nameof(IngressLaneGrain), StringComparison.Ordinal)).Sum(s => s.ActivationCount) == 0,
+            "the lane activation to be collected");
+        executor.Gates["R-fail-1"].SetResult();
+
+        // The durable DrainReminder tick wakes the lane, finishes draining, and clears scope stats to depth=0.
+        var tick = new TickStatus(DateTime.UtcNow, TimeSpan.FromMinutes(1), DateTime.UtcNow);
+        await lane.AsReference<IRemindable>().ReceiveReminder(IngressLaneGrain.DrainReminder, tick);
+
+        Assert.Equal(InboxStatus.Completed, (await TerminalAsync(silo.Store, "R-fail-1")).Status);
+        await EventuallyAsync(async () => (await silo.Store.StatsAsync("OrlOrg")).Depth == 0,
+            "scope stats depth to return to 0 after reminder recovery");
+    }
+
+    /// <summary>
+    /// If a one-way depth=0 report is lost during silo failover, the scope grain's stale-lane reconciliation probes
+    /// the lane via RefreshAsync and clears the ghost depth=1 entry from /v1/inbox/stats.
+    /// </summary>
+    [Fact]
+    public async Task Orleans_ScopeReconciliation_HealsStaleLaneDepthAfterLostReport()
+    {
+        var executor = new ScriptedLaneExecutor();
+        await using var silo = await StartSilo(executor, new IngressBindingEntry(Inbox: "on"));
+        var laneKey = IngressLane.EncodeLengthPrefixed(IngressLane.ActorKind, "Front", "GhostKey");
+        var scope = silo.Grains.GetGrain<IIngressScopeGrain>("OrlOrg");
+
+        // Simulate a stale depth=1 report left in IngressScopeGrain after a dropped one-way depth=0 report.
+        await scope.ReportLaneAsync(laneKey, depth: 1, oldestAdmittedUtcTicks: DateTimeOffset.UtcNow.AddMinutes(-37).UtcTicks, blocked: false);
+        await EventuallyAsync(async () => (await silo.Store.StatsAsync("OrlOrg")).Depth == 1,
+            "one-way stale report to register in scope grain");
+
+        // Stale-lane reconciliation asks the lane to refresh; the empty lane reports depth=0 and heals stats.
+        var probed = await scope.ReconcileStaleLanesAsync(TimeSpan.Zero);
+        Assert.Equal(1, probed);
+        await EventuallyAsync(async () => (await silo.Store.StatsAsync("OrlOrg")).Depth == 0,
+            "stale ghost lane to be cleared by reconciliation");
+    }
+
     private const string OrleansJudgeSpecSource = """
         org OrleansJudgeOrg {
             msg Ticket(run_id: Id, text: Str)

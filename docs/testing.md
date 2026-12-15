@@ -20,13 +20,23 @@ Because `auto-org` separates deterministic law (`OrgBundle` and the Sans-I/O `Or
 
 ## Pull request CI
 
-CI selects jobs using `scripts/ci_scope.py` and the PR's merge-base diff. Markdown
-changes run the Python/documentation-snippet checks, without database containers or
-the five-platform binary builds. Documentation site assets and configuration do
-not trigger runtime checks. Runtime, example, specification, infrastructure, and
-verification-script changes select their affected checks; shared .NET runtime
-changes include provider and cross-runtime coverage. CI configuration changes and
-unclassified paths conservatively run every job.
+CI selects jobs using `scripts/ci_scope.py` and the PR's merge-base diff. New commits
+cancel superseded runs on the same PR, but never cancel an in-progress `main` run.
+Markdown changes run the dedicated documentation-snippet job, not the full Python
+suite or database containers. Documentation site assets and configuration do not
+trigger runtime checks.
+
+Selection follows known project and test dependencies: ordinary .NET test changes
+run the .NET suite; provider contract tests also run their live provider harness.
+Server and Orleans changes do not rerun Python or every example. Shared kernel and
+runtime changes retain provider, example, and cross-runtime coverage. CI
+configuration changes and unclassified paths conservatively run every job.
+
+.NET tests/TLC proofs, .NET examples, persistence TLA+ models, Python tests/examples,
+and documentation snippets run in independent jobs. NuGet and pip caches reuse
+downloaded dependencies, not compiled outputs. Each runner owns its builds, and
+example checks reuse its CLI build with a matching Debug or Release configuration.
+Selected PR binary checks build and smoke-test only `linux-x64`.
 
 Pushes to `main` run the entire CI suite; release verification and packaging remain
 unchanged. Configure branch protection to require **CI required**, replacing the
@@ -37,7 +47,7 @@ unexpectedly skipped.
 To check the selection rules and gate locally:
 
 ```bash
-python3 -m unittest discover -s scripts -p 'test_ci_scope.py' -v
+python3 -m unittest discover -s scripts -p 'test_*.py' -v
 ```
 
 ## Check the shipped examples
@@ -58,6 +68,12 @@ dotnet run --project src/core/AutoOrg.Cli -- fetch examples/TutorialVideoStudio/
 The runner verifies every shipped spec (including the deliberately failing factory), compares shipped bundle hashes, builds every .NET example, and runs the offline examples in both runtimes. It exercises learning-curve mutations, curation, tuning, shadow evaluation, replay, scaffolding, conformance export, and .NET certification in temporary directories without changing example bindings or data. It also compiles and exercises the C# adapter snippets, executes the kernel/approval snippets below, and tests the FastAPI guide with a real local engine, SQLite, and fake judge/agent/tool adapters.
 
 Use `--group dotnet`, `--group python`, or `--group snippets` for a smaller run, or `--group inventory` to list documentation blocks without executing examples. `--python /path/to/python` selects the interpreter containing the Python dependencies; otherwise the root `.venv` is preferred. Each child command has a 180-second timeout, adjustable with `--timeout`.
+
+The runner builds and runs the CLI and .NET examples in Debug by default.
+`--configuration Release` uses Release consistently, including generated C# snippet
+projects. When the CLI was already built in that configuration, use
+`--skip-cli-build` to reuse it; missing outputs fail the checks rather than
+triggering a fallback build. Example projects and generated snippets still compile.
 
 The JSON report distinguishes **executed**, **syntax-only**, **parse-only**, and **needs-context-verification** blocks. Parsing a language fragment is not semantic verification. Live apps, model calls, remote mutations, PostgreSQL, container builds, and Azure deployment are not exercised by this offline runner; they remain explicitly unverified. A zero exit code means no attempted check failed, not that those blocked paths passed. CI runs the same offline groups and retains their reports.
 

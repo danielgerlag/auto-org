@@ -149,7 +149,7 @@ public sealed class IngressInbox : IAsyncDisposable
 
     private readonly IOrgIngressEngine _engine;
     private readonly bool _ownsStore;
-    private readonly ConcurrentDictionary<string, TaskCompletionSource> _waiters = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, TaskCompletionSource<InboxEntry?>> _waiters = new(StringComparer.Ordinal);
     private readonly Func<ExternalOutputEvent, CancellationToken, Task> _outputHook;
     private readonly KeyValuePair<string, object?> _orgTag;
     private byte[]? _secret;
@@ -323,13 +323,13 @@ public sealed class IngressInbox : IAsyncDisposable
     {
         var deadline = timeout is { } t ? Time.GetUtcNow() + t : (DateTimeOffset?)null;
         var poll = Store.SafetyReconcileInterval < TimeSpan.FromSeconds(1) ? Store.SafetyReconcileInterval : TimeSpan.FromSeconds(1);
-        TaskCompletionSource? signal = null;
+        TaskCompletionSource<InboxEntry?>? signal = null;
         InboxEntry? last = null;
         try
         {
             while (true)
             {
-                signal = _waiters.GetOrAdd(envelopeId, _ => new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
+                signal = _waiters.GetOrAdd(envelopeId, _ => new TaskCompletionSource<InboxEntry?>(TaskCreationOptions.RunContinuationsAsynchronously));
                 var entry = _scopeDeleted ? null : await Store.GetAsync(Scope, envelopeId, ct).ConfigureAwait(false);
                 if (entry is null && _scopeDeleted && last is not null)
                     return last with { Status = InboxStatus.Dead, Outcome = InboxOutcome.OrgDeleted, LastError = $"Org '{Scope}' was deleted." };
@@ -338,20 +338,25 @@ public sealed class IngressInbox : IAsyncDisposable
                 var remaining = deadline is { } d ? d - Time.GetUtcNow() : poll;
                 if (remaining <= TimeSpan.Zero) return entry;
                 var delay = remaining < poll ? remaining : poll;
-                try { await signal.Task.WaitAsync(delay, Time, ct).ConfigureAwait(false); }
+                try
+                {
+                    var notified = await signal.Task.WaitAsync(delay, Time, ct).ConfigureAwait(false);
+                    if (notified is not null && !_scopeDeleted && InboxStatus.IsTerminal(notified.Status)) return notified;
+                }
                 catch (TimeoutException) { }
             }
         }
         finally
         {
-            if (signal is not null) _waiters.TryRemove(new KeyValuePair<string, TaskCompletionSource>(envelopeId, signal));
+            if (signal is not null) _waiters.TryRemove(new KeyValuePair<string, TaskCompletionSource<InboxEntry?>>(envelopeId, signal));
         }
     }
 
     /// <summary>Wakes local waiters on <paramref name="envelopeId"/> after its status changed.</summary>
-    public void NotifyChanged(string envelopeId)
+    public void NotifyChanged(string envelopeId, InboxEntry? terminalEntry = null)
     {
-        if (_waiters.TryRemove(envelopeId, out var tcs)) tcs.TrySetResult();
+        if (_waiters.TryRemove(envelopeId, out var tcs))
+            tcs.TrySetResult(terminalEntry is not null && InboxStatus.IsTerminal(terminalEntry.Status) ? terminalEntry : null);
     }
 
     public async Task<InboxEntry?> FindByReceiptAsync(string receiptId, CancellationToken ct = default)
@@ -503,7 +508,7 @@ public sealed class IngressInbox : IAsyncDisposable
         await _admissionsDrained.Task.ConfigureAwait(false);
         _stopAdmissions.Dispose();
         _engine.DeliverExternalOutput -= _outputHook;
-        foreach (var w in _waiters.Values) w.TrySetResult();
+        foreach (var w in _waiters.Values) w.TrySetResult(null);
         if (_ownsStore && Store is IDisposable d) d.Dispose();
     }
 
@@ -825,7 +830,9 @@ public sealed class IngressDispatcher
                 _engine.RecordIngressEvent(env.CorrelationId, "INGRESS_HANDOFF", $"{env.EnvelopeId} {handoff.Outcome} on {pod}");
                 Interlocked.Increment(ref _cascading);
                 FreeSlot();
-                await CascadeAsync(entry, handoff).ConfigureAwait(false);
+                var handedOffAt = InboxEntryCodec.Truncate(_inbox.Time.GetUtcNow());
+                var handedOffEntry = entry with { Status = InboxStatus.HandedOff, Outcome = handoff.Outcome, ExecutedPod = pod, HandedOffAtUtc = handedOffAt, LastError = null };
+                await CascadeAsync(handedOffEntry, handoff).ConfigureAwait(false);
             }
             else
             {
@@ -930,7 +937,20 @@ public sealed class IngressDispatcher
                 finally { await StopRenewalAsync(heartbeat, renewal).ConfigureAwait(false); }
             }
             // Skipped batches, or a redelivered root whose first delivery still owns batches, leave the cascade to others.
-            await Store.CompleteAsync(_inbox.Scope, entry.EnvelopeId, outputsComplete: delivered && !handoff.Incomplete, Options.DedupRetention, CancellationToken.None).ConfigureAwait(false);
+            var outputsComplete = delivered && !handoff.Incomplete;
+            var completed = await Store.CompleteAsync(_inbox.Scope, entry.EnvelopeId, outputsComplete: outputsComplete, Options.DedupRetention, CancellationToken.None).ConfigureAwait(false);
+            if (completed)
+            {
+                var completedAt = InboxEntryCodec.Truncate(_inbox.Time.GetUtcNow());
+                _inbox.NotifyChanged(entry.EnvelopeId, entry with
+                {
+                    Status = InboxStatus.Completed,
+                    OutputsComplete = outputsComplete,
+                    NextAttemptAtUtc = null,
+                    CompletedAtUtc = completedAt,
+                    ExpiresAtUtc = completedAt + Options.DedupRetention
+                });
+            }
             OrgTelemetry.IngressEndToEnd.Record(Math.Max(0, (_inbox.Time.GetUtcNow() - entry.Admission.AdmittedAtUtc).TotalSeconds), _orgTag);
         }
         catch (Exception ex)
@@ -954,8 +974,10 @@ public sealed class IngressDispatcher
     private async Task RenewHandoffAsync(string envelopeId, CancellationToken stop)
     {
         var period = TimeSpan.FromTicks(Math.Max(TimeSpan.FromMilliseconds(50).Ticks, Options.Lease.Ticks / 3));
+        var initialDelay = TimeSpan.FromTicks(Math.Min(period.Ticks, Math.Max(TimeSpan.FromMilliseconds(25).Ticks, HandoffSweepAge.Ticks / 2)));
         try
         {
+            await Task.Delay(initialDelay, _inbox.Time, stop).ConfigureAwait(false);
             while (true)
             {
                 try { await Store.RenewHandoffAsync(_inbox.Scope, envelopeId, Options.Lease, stop).ConfigureAwait(false); }

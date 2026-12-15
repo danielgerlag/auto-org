@@ -502,10 +502,14 @@ public sealed class PersistenceProviderContractTests
             Assert.Single(kv.ReadAll());
             Assert.Empty(other.ReadAll());
             kv.Propose("first", "author"); kv.Propose("second", "author");
-            Assert.Throws<IOException>(() => kv.CurateStaged(e => e == "second" ? throw new IOException("filter failed") : true));
-            Assert.Single(kv.PeekStaged());
+            var pending = kv.PeekStaged();
+            Assert.Equal(2, pending.Count);
+            Assert.Throws<IOException>(() => kv.CurateStaged(e => e == pending[1].Entry ? throw new IOException("filter failed") : true));
+            Assert.Equal(pending[1], Assert.Single(kv.PeekStaged()));
+            Assert.Contains(kv.ReadAll(), entry => entry.EndsWith("=" + pending[0].Entry, StringComparison.Ordinal));
+            Assert.Equal(2, kv.ReadAll().Count);
             Assert.Equal(0, other.CurateStaged());
-            Assert.Single(kv.PeekStaged());
+            Assert.Equal(pending[1], Assert.Single(kv.PeekStaged()));
             Assert.Empty(kv.Query("key", 0));
         }
         finally { await new TableClient(connection, table).DeleteAsync(); }

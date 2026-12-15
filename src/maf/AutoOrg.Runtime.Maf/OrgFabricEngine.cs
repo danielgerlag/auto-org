@@ -693,15 +693,22 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
 
     private void EmitSignal(string type, string corrId, object data)
     {
-        try { OnSignal?.Invoke(new RealtimeOrgSignal(type, corrId, data)); }
+        if (OnSignal is not { } handler) return;
+        try { handler(new RealtimeOrgSignal(type, corrId, data)); }
         catch { /* observer exceptions never disrupt runtime */ }
     }
 
     private void EmitPacket(string corrId, string from, string to, string label, string category = "message")
-        => EmitSignal("packet", corrId, new { from, to, label, category, ts = DateTimeOffset.UtcNow });
+    {
+        if (OnSignal is null) return;
+        EmitSignal("packet", corrId, new { from, to, label, category, ts = DateTimeOffset.UtcNow });
+    }
 
     private void EmitNodeStatus(string corrId, string nodeId, string status, string? badge = null)
-        => EmitSignal("node_status", corrId, new { nodeId, status, badge, ts = DateTimeOffset.UtcNow });
+    {
+        if (OnSignal is null) return;
+        EmitSignal("node_status", corrId, new { nodeId, status, badge, ts = DateTimeOffset.UtcNow });
+    }
 
     public void BroadcastMemorySnapshot(string storeName, string corrId = "system")
     {
@@ -1321,7 +1328,8 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
                         _actorStates[activeActor.Name][key] = committed.NewState;
                         ReportOutcome(env.EnvelopeId, InboxOutcome.Committed);
                         deferredOutboxActor = activeActor;
-                        EmitSignal("actor_state", corrId, new { actorName = activeActor.Name, key, state = committed.NewState.SnapshotForSerialization() });
+                        if (OnSignal is not null)
+                            EmitSignal("actor_state", corrId, new { actorName = activeActor.Name, key, state = committed.NewState.SnapshotForSerialization() });
 
                         EmitNodeStatus(corrId, activeActor.Name, "idle", $"{sw.ElapsedMilliseconds}ms");
                         RecordFlight(corrId, $"{activeActor.Name}[{key}]", "ACTOR_TURN", $"on {env.MsgType} from {env.Sender}", sw.ElapsedMilliseconds);
@@ -1878,8 +1886,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
             claimed = await ActorStore.TryClaimBatchAsync(actor.Name, key, batch.BatchId, OutboxLeaseOwner, OutboxLeaseDuration, ct).ConfigureAwait(false);
             if (claimed)
             {
-                var current = await ActorStore.LoadOneAsync(actor.Name, key, actor, ct).ConfigureAwait(false);
-                var fresh = current?.PendingBatches.FirstOrDefault(b => b.BatchId == batch.BatchId && !b.Dead);
+                var fresh = await ActorStore.LoadPendingBatchAsync(actor.Name, key, actor, batch.BatchId, ct).ConfigureAwait(false);
                 if (fresh is not null)
                     return (new BatchDeliveryLease(this, actor.Name, key, fresh.BatchId, fresh.CorrelationId, localId, ct), fresh);
                 await ActorStore.ReleaseBatchClaimAsync(actor.Name, key, batch.BatchId, OutboxLeaseOwner, CancellationToken.None).ConfigureAwait(false);

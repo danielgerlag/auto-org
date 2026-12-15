@@ -56,6 +56,8 @@ Cloud initialization/deletion suppresses only expected already-exists/not-found 
 
 Curation never deletes the staging queue before processing it. Failed filtering, embedding, or persistence leaves failed/unprocessed proposals retryable. A false filter result remains an intentional rejection, not an error.
 
+Azure Table staging is enumerated in row-key order, not guaranteed submission order: proposals created within the same millisecond are ordered by their random suffix.
+
 Where canonical content and staging share an atomic document or transaction, promotion and removal commit together. Otherwise promotion writes canonical content first under a stable proposal-derived identity and removes only that proposal afterwards. A crash or failed deletion may leave the proposal visible in staging temporarily; retrying it must not create another canonical promotion. Backend capabilities distinguish atomic curation from retry-idempotent promotion rather than calling every multi-write operation atomic.
 
 In both runtimes, `json_kv`, `artifact_dir/index.json`, and `foundry_embeddings` use a single JSON document with `Canonical` and `Staged` fields. Proposals contain `ProposedBy` and `Entry`; semantic proposals also retain their `Id` while embedding runs. Local promotion and removal use one atomic replacement, including rollback of in-memory changes on a failed replacement. Artifact payloads are written before publishing their index entry.
