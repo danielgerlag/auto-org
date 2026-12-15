@@ -108,6 +108,21 @@ def test_python_bundle_integrity_proof_policy_and_hot_swap(tmp_path: Path) -> No
             eng.hot_swap_bundle(v3_bundle)
 
 
+def test_engine_upgrades_a_running_legacy_crlf_bundle_to_the_same_spec_rebuilt(tmp_path: Path) -> None:
+    from autoorg_core.bundle import compute_contract_sha256
+
+    pre = json.loads((REPO_ROOT / "tests/fixtures/bundles/pre-certificate-desk.orgir.json").read_text(encoding="utf-8"))
+    legacy, rebuilt = copy.deepcopy(pre), copy.deepcopy(pre)
+    legacy["contractSha256"] = compute_contract_sha256(pre["ir"], newline="\r\n")
+    rebuilt["contractSha256"] = compute_contract_sha256(pre["ir"])
+    toml_path = tmp_path / "aorg.toml"
+    toml_path.write_text("", encoding="utf-8")
+    with AutoOrgLangGraphEngine(legacy, toml_path) as eng:
+        eng.hot_swap_bundle(rebuilt)
+        assert eng.bundle["contractSha256"] == rebuilt["contractSha256"]
+        assert any(f["event_kind"] == "HOT_SWAP_LAW" for f in eng.flight_log)
+
+
 def test_python_json_dir_recovers_canonical_actor_file(tmp_path: Path) -> None:
     from autoorg_core.actor_store import identity_digest
     bundle = _load_fraud_bundle()

@@ -8,7 +8,13 @@ from pathlib import Path
 
 import pytest
 
-from autoorg_core.bundle import OrgBundleIntegrityError, ProofPolicy, can_hot_swap, verify_bundle_integrity
+from autoorg_core.bundle import (
+    OrgBundleIntegrityError,
+    ProofPolicy,
+    can_hot_swap,
+    compute_contract_sha256,
+    verify_bundle_integrity,
+)
 from autoorg_core.proof import (
     canonical_json,
     canonical_sha256,
@@ -22,6 +28,8 @@ from autoorg_core.proof import (
 FIXTURES = Path(__file__).parent / "fixtures"
 SIGNED = FIXTURES / "cert-desk.signed.orgir.json"
 PUBKEY = FIXTURES / "cert-desk.pub.pem"
+# Byte-for-byte what `aorg build` wrote before proof certificates (shared with ProofCertificateTests).
+PRE_CERTIFICATE = Path(__file__).resolve().parents[4] / "tests/fixtures/bundles/pre-certificate-desk.orgir.json"
 
 
 def _signed_bundle() -> dict:
@@ -192,3 +200,37 @@ def test_unbounded_results_count_only_inside_the_fuzz_validated_fragment() -> No
     replaced["properties"] = [p for p in replaced["properties"] if p["name"] != "NonNeg"] + [_unbounded("proved", True)]
     assert strict_formal_blockers(replaced)
 
+
+def _with_contract_hash(bundle: dict, newline: str) -> dict:
+    out = copy.deepcopy(bundle)
+    out["contractSha256"] = compute_contract_sha256(out["ir"], newline=newline)
+    return out
+
+
+def test_bundles_built_before_this_version_still_load_and_hot_swap_across_line_ending_forms() -> None:
+    """Python counterpart of ProofCertificateTests.StrictFormal_ReverifyOnLoad_AcceptsBundlesBuiltBeforeThisVersion."""
+    pre = json.loads(PRE_CERTIFICATE.read_text(encoding="utf-8"))
+    verify_bundle_integrity(pre, ProofPolicy.DEV_BFS)
+    # Python has no on-load re-verifier: strict_formal needs a signed certificate.
+    with pytest.raises(OrgBundleIntegrityError, match="Unsigned tier claims are never trusted"):
+        verify_bundle_integrity(pre, ProofPolicy.STRICT_FORMAL, trusted_keys=[])
+
+    lf, legacy = _with_contract_hash(pre, "\n"), _with_contract_hash(pre, "\r\n")
+    assert lf["contractSha256"] != legacy["contractSha256"]
+    for current, candidate in ((legacy, lf), (lf, legacy), (pre, lf), (legacy, pre)):
+        verify_bundle_integrity(current, ProofPolicy.DEV_BFS)
+        ok, reason = can_hot_swap(current, candidate, ProofPolicy.DEV_BFS)
+        assert ok, reason
+
+    # A running legacy bundle upgrades to a signed strict_formal build of the same contract.
+    signed = _signed_bundle()
+    ok, reason = can_hot_swap(_with_contract_hash(signed, "\r\n"), signed, ProofPolicy.STRICT_FORMAL, _trusted())
+    assert ok, reason
+
+    # A real contract change is still refused, and so is a candidate whose IR no longer matches its claimed hash.
+    breaking = copy.deepcopy(lf)
+    breaking["ir"]["messages"][0]["fields"].append({"name": "extra", "typeName": "Str"})
+    ok, reason = can_hot_swap(legacy, _with_contract_hash(breaking, "\n"), ProofPolicy.DEV_BFS)
+    assert not ok and "Contract mismatch" in reason
+    ok, reason = can_hot_swap(legacy, breaking, ProofPolicy.DEV_BFS)
+    assert not ok and "contract_sha256 mismatch" in reason
