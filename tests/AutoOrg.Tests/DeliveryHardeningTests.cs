@@ -154,7 +154,7 @@ public sealed class DeliveryHardeningTests
     public async Task Rendezvous_SlowPreCommitJudge_ExceedingForwardTimeout_CommitsOnceAndDoesNotRerunJudge()
     {
         var bundle = BuildDevBundle(SlowJudgeSpec);
-        var slowDriver = new SlowJudgeDriver(TimeSpan.FromMilliseconds(350));
+        var slowDriver = new SlowJudgeDriver(TimeSpan.FromMilliseconds(550));
         var config = new OrgRuntimeConfig(
             ModelTiers: new Dictionary<string, ModelTierBinding>(StringComparer.Ordinal),
             DecisionTiers: new Dictionary<string, DecisionTierBinding>(StringComparer.Ordinal)
@@ -222,7 +222,7 @@ public sealed class DeliveryHardeningTests
             .First(k => OrgClusterRouter.PickOwner("Receiver", k, ring).PeerId == "node-2");
 
         var router = new OrgClusterRouter("node-1", "http://127.0.0.1:1", staticPeers: ring,
-            forwardTimeout: TimeSpan.FromMilliseconds(150));
+            forwardTimeout: TimeSpan.FromMilliseconds(300));
 
         string? lastOutcome = null;
         var env = new OrgEnvelope($"env-{keyForNode2}", keyForNode2, "Caller", "Receiver", "Work",

@@ -359,7 +359,8 @@ public static class TlaEmitter
                         fields.Add($"{qid}: [value: {{{string.Join(", ", cq.Options.Keys.Select(Quote))}}}, confidence: {{{string.Join(", ", confCuts)}}}]");
                         break;
                     case ScoreQuestion sq:
-                        fields.Add($"{qid}: 0..{Math.Max(0, sq.Levels.Count - 1)}");
+                        var scoreConfCuts = ScaledSamples(j.Name, $"{sq.Name}.confidence", "confidence");
+                        fields.Add($"{qid}: [score: 0..{Math.Max(0, sq.Levels.Count - 1)}, confidence: {{{string.Join(", ", scoreConfCuts)}}}]");
                         break;
                     default:
                         fields.Add($"{qid}: BOOLEAN");
@@ -913,7 +914,7 @@ public static class TlaEmitter
             {
                 NoulQuestion => VType.Fix,
                 ChoiceQuestion => VType.Record([new("value", VType.Str), new("confidence", VType.Fix)]),
-                ScoreQuestion => VType.Int,
+                ScoreQuestion => VType.Record([new("score", VType.Int), new("confidence", VType.Fix)]),
                 _ => VType.Bool
             })).Prepend(new KeyValuePair<string, VType>("status", VType.Str)));
 
