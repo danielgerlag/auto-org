@@ -43,6 +43,8 @@ RULES = (
      DOTNET | {"python"}),
     (("src/python/autoorg-core/tests/test_persistence_provider_contracts.py",
       "src/python/autoorg-core/tests/test_cosmos_provider_contracts.py",
+      "src/python/autoorg-core/tests/test_persistence_contracts.py",
+      "src/python/autoorg-core/tests/inbox_contract.py",
       "src/langgraph/tests/test_persistence_provider_contracts.py",
       "src/python/autoorg-core/tests/conftest.py", "src/langgraph/tests/conftest.py"),
      {"python", "persistence"}),
