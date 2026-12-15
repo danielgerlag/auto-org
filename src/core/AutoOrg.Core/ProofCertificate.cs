@@ -49,7 +49,11 @@ public sealed record ProofBoundsRecord(
     IReadOnlyDictionary<string, string>? DerivedDomains = null,
     IReadOnlyList<string>? Reductions = null,
     IReadOnlyList<string>? LimitsHit = null,
-    IReadOnlyDictionary<string, int>? ActorKeyCounts = null);
+    IReadOnlyDictionary<string, int>? ActorKeyCounts = null)
+{
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyDictionary<string, string>? EffectiveLimits { get; init; }
+}
 
 /// <summary>
 /// One verification engine run that contributed to a certificate. <c>FuzzValidatedFragment</c> applies to unbounded
@@ -66,7 +70,11 @@ public sealed record ProofEngineRun(
     int DecisionsChecked,
     int DecisionsSkipped,
     string Detail,
-    bool? FuzzValidatedFragment = null);
+    bool? FuzzValidatedFragment = null)
+{
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyList<string>? BoundedOnly { get; init; }
+}
 
 public sealed record ProofCoverage(
     int VerifyBlocks,
@@ -95,6 +103,16 @@ public sealed record ProofPropertyResult(
     string? Scope = null,
     bool? FuzzValidated = null)
 {
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? InductionStatus { get; init; }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Detail { get; init; }
+
+    /// <summary>Truth of the entire bounded `eventually` goal at step zero. Absent on legacy evidence and non-temporals.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? HoldsInitially { get; init; }
+
     public bool IsUnbounded => string.Equals(Scope, ProofScopes.Unbounded, StringComparison.Ordinal);
 
     /// <summary>An unbounded proof that counts toward `strict_formal`: proved, and inside the fuzz-validated fragment.</summary>
@@ -147,15 +165,22 @@ public sealed record ProofCertificate(
         if (Coverage.Truncated) b.Add("state-space exploration was truncated");
         if (Coverage.DecisionsSkipped > 0) b.Add($"{Coverage.DecisionsSkipped} decision table(s) were skipped by a solver");
         var props = Properties ?? [];
-        // A bounded result that held only vacuously is rescued by a fuzz-validated unbounded proof of the same property:
-        // the property then holds in every reachable state, not just the (unexercised) bounded ones.
-        var unboundedProofs = props.Where(p => p.IsValidatedUnboundedProof).Select(p => $"{p.Verify}.{p.Name}").ToHashSet(StringComparer.Ordinal);
+        // Induction can discharge an invariant, never a same-named progress obligation.
+        var unboundedProofs = props.Where(p => p.Kind == "inductive_invariant" && p.IsValidatedUnboundedProof)
+            .Select(p => $"{p.Verify}.{p.Name}").ToHashSet(StringComparer.Ordinal);
+        foreach (var t in props.Where(p => !p.IsUnbounded && p.Kind == "temporal"))
+        {
+            if (t.HoldsInitially == true)
+                b.Add($"{t.Verify}.{t.Name}: `eventually` already holds in the initial state; use a goal that starts false to check progress");
+            else if (t.HoldsInitially is null)
+                b.Add($"{t.Verify}.{t.Name}: missing initial-state temporal evidence; rebuild the certificate");
+        }
         var vac = (Coverage.VacuousProperties ?? []).Where(v => !unboundedProofs.Contains(v)).ToList();
         if (vac.Count > 0) b.Add($"vacuous properties: {string.Join(", ", vac)}");
         var notProved = props.Where(p => p.IsUnbounded
                 ? string.Equals(p.Result, ProofPropertyResults.Violated, StringComparison.Ordinal)
                 : !string.Equals(p.Result, ProofPropertyResults.Proved, StringComparison.Ordinal)
-                  && !(string.Equals(p.Result, ProofPropertyResults.Vacuous, StringComparison.Ordinal) && unboundedProofs.Contains($"{p.Verify}.{p.Name}")))
+                  && !(p.Kind == "invariant" && string.Equals(p.Result, ProofPropertyResults.Vacuous, StringComparison.Ordinal) && unboundedProofs.Contains($"{p.Verify}.{p.Name}")))
             .ToList();
         if (notProved.Count > 0) b.Add($"properties not proved: {string.Join(", ", notProved.Select(p => $"{p.Verify}.{p.Name}={p.Result}"))}");
         if (props.Count(p => !p.IsUnbounded && p.Kind is "invariant" or "temporal") < Coverage.PropertiesChecked)
@@ -440,7 +465,11 @@ public static class ProofSigning
     /// Nothing outside the signed payload is trusted.
     /// </summary>
     public static ProofCertificate? TryOpen(DsseEnvelope? envelope, IReadOnlyList<ProofVerificationKey> trustedKeys, out string error)
+        => TryOpen(envelope, trustedKeys, out error, out _);
+
+    internal static ProofCertificate? TryOpen(DsseEnvelope? envelope, IReadOnlyList<ProofVerificationKey> trustedKeys, out string error, out string keyId)
     {
+        keyId = "";
         error = "";
         if (envelope is null) { error = "attestation carries no signed certificate envelope"; return null; }
         if (trustedKeys.Count == 0) { error = "no trusted proof keys are configured"; return null; }
@@ -467,6 +496,7 @@ public static class ProofSigning
                 if (!string.IsNullOrEmpty(s.Keyid) && !string.Equals(s.Keyid, k.KeyId, StringComparison.Ordinal)) continue;
                 if (k.Key.VerifyData(pae, sig, HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence))
                 {
+                    keyId = k.KeyId;
                     verified = true;
                     break;
                 }

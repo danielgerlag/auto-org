@@ -6,9 +6,8 @@ namespace AutoOrg.Verify;
 public sealed partial record VerificationStep(string Principal, string Action, string StateSummary);
 
 /// <summary>
-/// What the explored state space actually exercised. Anything listed in <see cref="Findings"/> was never reached under
-/// the verified bounds, so properties depending on it hold vacuously; <see cref="VacuousInvariants"/> lists invariant
-/// implications whose antecedent never held in any reachable state.
+/// What the explored state space actually exercised. Vacuous invariants never exercised an antecedent or domain;
+/// vacuous temporals were satisfied before any transition.
 /// </summary>
 public sealed record VerificationCoverage(
     int HandlersTotal,
@@ -19,7 +18,17 @@ public sealed record VerificationCoverage(
     int DecisionRowsHit,
     IReadOnlyList<string> Findings,
     IReadOnlyList<string> VacuousInvariants,
-    IReadOnlyDictionary<string, int>? ActorKeyCounts = null);
+    IReadOnlyDictionary<string, int>? ActorKeyCounts = null)
+{
+    public IReadOnlyList<TemporalVacuity> VacuousTemporals { get; init; } = [];
+}
+
+public sealed record TemporalVacuity(int Index, string Name, string? EmptyDomain)
+{
+    public string Description => EmptyDomain is null
+        ? $"{Name} (vacuous: `eventually` already holds in the initial state; use a goal that starts false to check progress)"
+        : $"{Name} (vacuous: `forall` over {EmptyDomain} is empty in the initial state; check the actor key bounds)";
+}
 
 public sealed record VerificationReport(
     string VerifyName,
@@ -38,14 +47,18 @@ public sealed record VerificationReport(
     IReadOnlyDictionary<string, string>? DerivedDomains = null,
     int? LoopStartIndex = null,
     IReadOnlyList<string>? Reductions = null,
-    IReadOnlyDictionary<string, double>? CounterexampleTunables = null);
+    IReadOnlyDictionary<string, double>? CounterexampleTunables = null)
+{
+    public IReadOnlyDictionary<string, string>? EffectiveLimits { get; init; }
+    public bool ExploredAllStates => Passed || FailureKind is "Vacuity" or "TemporalLiveness";
+}
 // LoopStartIndex: for a `TemporalLiveness` lasso, the index into CounterexampleTrace of the first step of the loop; the
 // trace's last step returns to the state reached just before that step. Null for terminal (deadlock) witnesses.
 // Reductions: state-space reductions applied in this run (each still exhaustive for the reported verdict).
 
 public static partial class OrgModelChecker
 {
-    /// <summary>Bound key that turns vacuous invariant implications into a verification failure.</summary>
+    /// <summary>Bound key that turns vacuous properties into a verification failure.</summary>
     public const string FailOnVacuityBound = "FailOnVacuity";
     /// <summary>Bound key that models agent emits with unpinned correlation `Id` fields (runtime opt-out of key pinning).</summary>
     public const string AgentKeyPinningBound = "AgentKeyPinning";
@@ -84,22 +97,22 @@ public static partial class OrgModelChecker
         warnings.AddRange(cov.Limits.Select(l => $"Bound: {l}"));
         warnings.AddRange(rep.Warnings ?? []);
         // Coverage only means something when the whole bounded state space was explored.
-        bool exhaustive = rep.Passed || rep.FailureKind == "TemporalLiveness";
-        if (exhaustive)
+        if (rep.ExploredAllStates)
             warnings.AddRange(coverage.Findings);
         else
-            coverage = coverage with { Findings = [], VacuousInvariants = [] };
+            coverage = coverage with { Findings = [], VacuousInvariants = [], VacuousTemporals = [] };
         rep = rep with { Coverage = coverage, Warnings = warnings, DerivedDomains = domains.DerivedDomains };
 
         bool strictVacuity = failOnVacuity
             || (verify.Bounds.TryGetValue(FailOnVacuityBound, out var fv) && fv.Count > 0 && ExprEvaluator.ToBool(fv[0]));
-        if (strictVacuity && rep.Passed && coverage.VacuousInvariants.Count > 0)
+        var vacuity = coverage.VacuousInvariants.FirstOrDefault() ?? coverage.VacuousTemporals.FirstOrDefault()?.Description;
+        if (strictVacuity && rep.Passed && vacuity is not null)
         {
             rep = rep with
             {
                 Passed = false,
                 FailureKind = "Vacuity",
-                ViolatedProperty = coverage.VacuousInvariants[0]
+                ViolatedProperty = vacuity
             };
         }
         return rep;

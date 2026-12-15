@@ -43,6 +43,22 @@ public sealed class ProofCertificateTests
         }
         """;
 
+    private const string ProgressSpec = """
+        org Progress version "1.0.0" {
+          msg Start(id: Id)
+          actor Job keyed_by(id: Id) {
+            state { started: Bool = false  done: Bool = false }
+            on s: Start from Client { started = true }
+          }
+          verify Jobs {
+            bounds { Id: {"J1"} }
+            world_emit Client : Start -> Job
+            temporal Starts: eventually forall j in Job: j.started
+            temporal Finishes: eventually forall j in Job: !j.started || j.done
+          }
+        }
+        """;
+
     private static (ECDsa Key, ProofTrustOptions Trust) NewKey()
     {
         var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
@@ -164,6 +180,120 @@ public sealed class ProofCertificateTests
         var ex = Assert.Throws<OrgBundleIntegrityException>(() => forgedBySigner.VerifyIntegrity(ProofPolicy.StrictFormal, trust));
         Assert.Contains("vacuous", ex.Message);
         Assert.Throws<OrgBundleIntegrityException>(() => forgedBySigner.VerifyIntegrity(ProofPolicy.StrictFormal, ProofTrustOptions.None.WithReverification()));
+    }
+
+    [Fact]
+    public void InitialWin_PassesEventuallyButIsNotProgressEvidence()
+    {
+        var spec = AorgParser.Parse(ProgressSpec);
+        var report = OrgModelChecker.Verify(spec, spec.Verifications[0]);
+        Assert.True(report.Passed);
+        Assert.Equal("Finishes", Assert.Single(report.Coverage!.VacuousTemporals).Name);
+        Assert.Empty(report.Coverage.VacuousInvariants);
+        Assert.Contains(report.Warnings!, w => w.Contains("temporal Finishes") && w.Contains("initial state"));
+
+        var cert = ProofCertifier.Certify(spec).Certificate!;
+        Assert.Equal(ProofTiers.DevBfs, cert.Tier);
+        Assert.Equal(2, cert.Coverage.PropertiesChecked);
+        Assert.Equal(1, cert.Coverage.PropertiesProved);
+        Assert.Equal(["Jobs.Finishes"], cert.Coverage.VacuousProperties);
+        Assert.Contains(cert.Properties, p => p is { Name: "Starts", Kind: "temporal", HoldsInitially: false, Result: "proved" });
+        Assert.Contains(cert.Properties, p => p is { Name: "Finishes", Kind: "temporal", HoldsInitially: true, Result: "vacuous" });
+        Assert.Equal(["Starts"], ProofAttestation.FromCertificate(cert).PropertiesProved);
+
+        var (key, trust) = NewKey();
+        using var _ = key;
+        var claimed = cert with
+        {
+            Tier = ProofTiers.StrictFormal,
+            Properties = [.. cert.Properties, new("Jobs", "Finishes", "inductive_invariant", "proved", "induction", ProofScopes.Unbounded, true)]
+        };
+        var bundle = ProofCertifier.Seal(spec, ProgressSpec, claimed, key);
+        var ex = Assert.Throws<OrgBundleIntegrityException>(() => bundle.VerifyIntegrity(ProofPolicy.StrictFormal, trust));
+        Assert.Contains("initial state", ex.Message);
+        Assert.Throws<OrgBundleIntegrityException>(() => bundle.VerifyIntegrity(ProofPolicy.StrictFormal, ProofTrustOptions.None.WithReverification()));
+    }
+
+    [Fact]
+    public void TemporalEvidence_RequiresAnInitiallyFalseGoal_EvenForSignedLegacyClaims()
+    {
+        var src = ProgressSpec.Replace("started = true", "started = true done = true").Replace("!j.started || j.done", "j.done");
+        var (key, trust) = NewKey();
+        using var _ = key;
+        var signed = SignedBundle(key, src);
+        OrgBundle.FromManifestJson(signed.ToManifestJson(), ProofPolicy.StrictFormal, trust);
+
+        var cert = signed.Attestation!.Certificate!;
+        var legacy = cert with { Properties = [.. cert.Properties.Select(p => p with { HoldsInitially = null })] };
+        var old = ProofCertifier.Seal(signed.Spec, src, legacy, key);
+        var ex = Assert.Throws<OrgBundleIntegrityException>(() => old.VerifyIntegrity(ProofPolicy.StrictFormal, trust));
+        Assert.Contains("missing initial-state temporal evidence", ex.Message);
+        old.VerifyIntegrity(ProofPolicy.StrictFormal, ProofTrustOptions.None.WithReverification());
+    }
+
+    [Fact]
+    public void TemporalVacuity_RespectsBoundAndDoesNotMaskRealFailures()
+    {
+        var spec = AorgParser.Parse(ProgressSpec.Replace("Id: {\"J1\"}", "FailOnVacuity: {true}"));
+        var report = OrgModelChecker.Verify(spec, spec.Verifications[0]);
+        Assert.Equal("Vacuity", report.FailureKind);
+        Assert.StartsWith("Finishes", report.ViolatedProperty);
+        Assert.Null(report.CounterexampleTrace);
+        Assert.False(ProofCertifier.Certify(spec).Passed);
+
+        var limited = OrgModelChecker.Verify(spec, spec.Verifications[0], maxStates: 1);
+        Assert.Equal("StateLimitExceeded", limited.FailureKind);
+        Assert.Empty(limited.Coverage!.VacuousTemporals);
+
+        var stuck = AorgParser.Parse(ProgressSpec.Replace("Job: j.started", "Job: j.done"));
+        var failed = OrgModelChecker.Verify(stuck, stuck.Verifications[0], failOnVacuity: true);
+        Assert.Equal("TemporalLiveness", failed.FailureKind);
+        Assert.Equal("Starts", failed.ViolatedProperty);
+        Assert.Equal("Finishes", Assert.Single(failed.Coverage!.VacuousTemporals).Name);
+        var results = ProofCertifier.BoundedResults(stuck.Verifications[0], failed).ToList();
+        Assert.Contains(results, p => p is { Name: "Starts", Result: "violated", HoldsInitially: false });
+        Assert.Contains(results, p => p is { Name: "Finishes", Result: "vacuous", HoldsInitially: true });
+        Assert.All(ProofCertifier.BoundedResults(spec.Verifications[0], limited), p => Assert.Null(p.HoldsInitially));
+    }
+
+    [Fact]
+    public void BoundedResults_UseTemporalDeclarationIndexRatherThanName()
+    {
+        var spec = AorgParser.Parse(ProgressSpec.Replace("temporal Finishes:", "temporal Starts:"));
+        var verify = spec.Verifications.Single();
+        var report = OrgModelChecker.Verify(spec, verify);
+        Assert.Collection(ProofCertifier.BoundedResults(verify, report),
+            first => Assert.True(first is { Name: "Starts", Result: "proved", HoldsInitially: false }),
+            second => Assert.True(second is { Name: "Starts", Result: "vacuous", HoldsInitially: true }));
+    }
+
+    [Fact]
+    public async Task AorgCli_GlobalTemporalInitialWin_WarnsOrFailsAccordingToPolicy()
+    {
+        var tmp = Directory.CreateTempSubdirectory("aorg-temporal-");
+        try
+        {
+            var path = Path.Combine(tmp.FullName, "jobs.aorg");
+            var bundle = Path.Combine(tmp.FullName, "jobs.orgir.json");
+            await File.WriteAllTextAsync(path, ProgressSpec.Replace("forall j in Job: !j.started || j.done", "agent_steps == 0"));
+            var (code, output, _) = await RunCliAsync(["verify", path]);
+            Assert.Equal(0, code);
+            Assert.Contains("vacuous_temporals=1", output);
+            Assert.Contains("Jobs.Starts (temporal, bfs, exhaustive finite): PROVED", output);
+            Assert.Contains("Jobs.Finishes (temporal, bfs, exhaustive finite): VACUOUS", output);
+            Assert.Contains("initial state", output);
+            var (strict, _, error) = await RunCliAsync(["verify", path, "--fail-on-vacuity"]);
+            Assert.Equal(1, strict);
+            Assert.Contains("[Vacuity] Finishes", error);
+            var (build, _, buildError) = await RunCliAsync(["build", path, "--strict", "-o", bundle]);
+            Assert.Equal(1, build);
+            Assert.Contains("Jobs.Finishes (temporal, bfs, exhaustive finite): VACUOUS", buildError);
+            Assert.False(File.Exists(bundle));
+        }
+        finally
+        {
+            tmp.Delete(recursive: true);
+        }
     }
 
     [Fact]
@@ -497,6 +627,163 @@ public sealed class ProofCertificateTests
     }
 
     [Fact]
+    public async Task Cli_DistinguishesFiniteProofVacuityViolationAndTruncation()
+    {
+        var dir = Directory.CreateTempSubdirectory("aorg-scope-");
+        try
+        {
+            var path = Path.Combine(dir.FullName, "check.aorg");
+            var src = Spec.Replace("a.total >= 0", "(a.total < 0) implies (a.total < -5)");
+            await File.WriteAllTextAsync(path, src);
+            var (rc, output, error) = await RunCliAsync(["verify", path, "--fail-on-vacuity"]);
+            Assert.Equal(1, rc);
+            Assert.Contains("PayProof.NonNeg (invariant, bfs, exhaustive finite): VACUOUS", output);
+            Assert.Contains("MaxStates=200000", output);
+            Assert.Contains("MaxMailboxes=3", output);
+            Assert.Contains("world inputs: Client:Pay->PayActor", output);
+            Assert.DoesNotContain("VIOLATION:", error);
+
+            await File.WriteAllTextAsync(path, Spec.Replace("a.total >= 0", "a.total < 100"));
+            var violation = await RunCliAsync(["verify", path]);
+            Assert.Equal(1, violation.Code);
+            Assert.Contains("PayProof.NonNeg (invariant, bfs, bounded): VIOLATED", violation.Stdout);
+            Assert.Contains("VIOLATION:", violation.Stderr);
+
+            await File.WriteAllTextAsync(path, Spec.Replace("MaxMailboxes: {3}", "MaxStates: {1}"));
+            foreach (var cmd in new[] { "verify", "build" })
+            {
+                var result = await RunCliAsync([cmd, path]);
+                Assert.Equal(1, result.Code);
+                Assert.Contains("PayProof.NonNeg (invariant, bfs, bounded): INCONCLUSIVE", result.Stdout + result.Stderr);
+                Assert.Contains("raise MaxStates", result.Stdout + result.Stderr);
+                Assert.DoesNotContain("VIOLATION:", result.Stderr);
+                Assert.DoesNotContain("vacuous_invariants=0", result.Stdout);
+            }
+
+            await File.WriteAllTextAsync(path, Spec.Replace("a.total >= 0", """
+                a.total >= 0
+                    temporal NonNegative: eventually forall a in PayActor: a.total >= 0
+                    temporal Impossible: eventually forall a in PayActor: a.total < 0
+                    temporal Later: eventually forall a in PayActor: a.total > 0
+                """));
+            var liveness = await RunCliAsync(["verify", path]);
+            Assert.Equal(1, liveness.Code);
+            Assert.Contains("NonNegative (temporal, bfs, exhaustive finite): VACUOUS", liveness.Stdout);
+            Assert.Contains("Impossible (temporal, bfs, exhaustive finite): VIOLATED", liveness.Stdout);
+            Assert.Contains("Later (temporal, bfs, bounded): INCONCLUSIVE", liveness.Stdout);
+            Assert.Contains("weak fairness", liveness.Stdout);
+        }
+        finally { dir.Delete(recursive: true); }
+    }
+
+    [SmtSolverFact]
+    public async Task Cli_InductionViolationBeyondFiniteDomainFailsBuild()
+    {
+        var dir = Directory.CreateTempSubdirectory("aorg-violation-");
+        try
+        {
+            var path = Path.Combine(dir.FullName, "check.aorg");
+            await File.WriteAllTextAsync(path, InductiveSpec
+                .Replace("MaxMailboxes: {2}", "MaxMailboxes: {2} AutoDomains: {false}")
+                .Replace("b.n >= 0 && b.n <= 100", "b.n != 50"));
+            var result = await RunCliAsync(["build", path, "--backend", "induction"]);
+            Assert.Equal(1, result.Code);
+            Assert.Contains("Finite BFS checks passed", result.Stdout);
+            Assert.Contains("Box.InRange: VIOLATED", result.Stdout);
+            Assert.Contains("Caps.InRange", result.Stdout);
+            Assert.DoesNotContain("SKIPPED", result.Stdout);
+            Assert.False(File.Exists(Path.ChangeExtension(path, ".orgir.json")));
+        }
+        finally { dir.Delete(recursive: true); }
+    }
+
+    [SmtSolverFact]
+    public async Task Cli_DeskStrictBuildSeparatesFiniteProofFromOutsideFragmentAndUnsupportedInduction()
+    {
+        var dir = Directory.CreateTempSubdirectory("aorg-desk-");
+        try
+        {
+            var root = Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..");
+            var desk = await File.ReadAllTextAsync(Path.Combine(root, "examples", "SimpleSupportDesk", "desk.aorg"));
+            var path = Path.Combine(dir.FullName, "desk.aorg");
+            var bundle = Path.Combine(dir.FullName, "desk.orgir.json");
+            var prefix = Path.Combine(dir.FullName, "ci");
+            Assert.Equal(0, (await RunCliAsync(["keygen", "-o", prefix])).Code);
+            foreach (var unsupported in new[] { false, true })
+            {
+                await File.WriteAllTextAsync(path, unsupported ? desk.Replace("pending_usd: Int =", "pending_usd: Int64 =") : desk);
+                var prove = await RunCliAsync(["prove", path]);
+                Assert.Equal(unsupported ? 1 : 0, prove.Code);
+                Assert.Contains(unsupported ? "UNSUPPORTED" : "PROVED (outside the fuzz-validated fragment", prove.Stdout);
+                Assert.Contains("SupportGuarantees.HighRefundRequiresManager", prove.Stdout);
+                var json = await RunCliAsync(["prove", path, "--json"]);
+                Assert.Equal(prove.Code, json.Code);
+                using var doc = JsonDocument.Parse(json.Stdout);
+                var obligation = doc.RootElement.GetProperty("Obligations")[0];
+                Assert.Equal(unsupported ? "Unsupported" : "Proved", obligation.GetProperty("Status").GetString());
+                Assert.Equal(unsupported ? JsonValueKind.Null : JsonValueKind.False, obligation.GetProperty("FuzzValidated").ValueKind);
+                Assert.NotEmpty(doc.RootElement.GetProperty("OutsideFragmentReasons").EnumerateArray());
+
+                var build = await RunCliAsync(["build", path, "--strict", "--backend", "induction", "--sign-key", prefix + ".key.pem", "-o", bundle]);
+                Assert.True(build.Code == 0, build.Stderr);
+                var verify = await RunCliAsync(["verify-bundle", bundle, "--trusted-key", prefix + ".pub.pem", "--reverify"]);
+                Assert.True(verify.Code == 0, verify.Stderr);
+                Assert.Contains("Accepted evidence: trusted DSSE signature", verify.Stdout);
+                foreach (var report in new[] { build.Stdout, verify.Stdout })
+                {
+                    Assert.Contains("strict_formal", report);
+                    Assert.Contains("HighRefundRequiresManager (invariant, bfs, exhaustive finite): PROVED", report);
+                    Assert.Contains("induction: completed", report);
+                    Assert.Contains(unsupported ? "0 obligation(s) proved" : "1 obligation(s) proved", report);
+                    Assert.Contains(unsupported ? "SKIPPED (UNSUPPORTED)" : "PROVED (outside the fuzz-validated fragment", report);
+                    Assert.Contains(unsupported ? "Int64" : "AppendMemory", report);
+                    Assert.Contains("Fuzz-validated unbounded results: 0", report);
+                }
+            }
+        }
+        finally { dir.Delete(recursive: true); }
+    }
+
+    [Fact]
+    public async Task Cli_ReportsTheAcceptedPayloadNotTheSuppliedCopyOrFirstSignature()
+    {
+        var dir = Directory.CreateTempSubdirectory("aorg-accepted-");
+        try
+        {
+            var (key, trust) = NewKey();
+            using var signingKey = key;
+            using var other = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+            var path = Path.Combine(dir.FullName, "bundle.json");
+            var pub = Path.Combine(dir.FullName, "trusted.pem");
+            var manifest = JsonNode.Parse(SignedBundle(key).ToManifestJson())!;
+            var attestation = manifest["attestation"]!;
+            attestation["certificate"]!["engine"] = "untrusted-copy";
+            attestation["certificate"]!["properties"]![0]!["name"] = "NotActuallyProved";
+            attestation["envelope"]!["signatures"]!.AsArray().Insert(0, new JsonObject { ["keyid"] = "other", ["sig"] = "" });
+            await File.WriteAllTextAsync(path, manifest.ToJsonString());
+            await File.WriteAllTextAsync(pub, key.ExportSubjectPublicKeyInfoPem());
+            var signed = await RunCliAsync(["verify-bundle", path, "--trusted-key", pub, "--reverify"]);
+            Assert.True(signed.Code == 0, signed.Stderr);
+            Assert.Contains($"trusted DSSE signature (keyid={trust.TrustedKeys.Single().KeyId})", signed.Stdout);
+            Assert.DoesNotContain("local BFS", signed.Stdout);
+
+            await File.WriteAllTextAsync(pub, other.ExportSubjectPublicKeyInfoPem());
+            var fallback = await RunCliAsync(["verify-bundle", path, "--trusted-key", pub, "--reverify"]);
+            Assert.True(fallback.Code == 0, fallback.Stderr);
+            Assert.Contains("Not accepted: signature:", fallback.Stdout);
+            Assert.Contains("Accepted evidence: local BFS re-verification", fallback.Stdout);
+            foreach (var output in new[] { signed.Stdout, fallback.Stdout })
+            {
+                Assert.Contains("Supplied (informational): tier=strict_formal engine=untrusted-copy", output);
+                Assert.Contains("completed engines=bfs ", output);
+                Assert.Contains("PayProof.NonNeg", output);
+                Assert.DoesNotContain("NotActuallyProved", output);
+            }
+        }
+        finally { dir.Delete(recursive: true); }
+    }
+
+    [Fact]
     public async Task AorgCli_Keygen_SignedBuild_VerifyBundle_And_StrictFlag()
     {
         var tmp = Path.Combine(Path.GetTempPath(), $"aorg-proofcert-{Guid.NewGuid():N}");
@@ -542,6 +829,8 @@ public sealed class ProofCertificateTests
             var (rcPre, outPre, errPre) = await RunCliAsync(["verify-bundle", preCertFile, "--policy", "strict", "--reverify"]);
             Assert.True(rcPre == 0, errPre);
             Assert.Contains("ACCEPTED", outPre);
+            Assert.Contains("Accepted evidence: local BFS re-verification", outPre);
+            Assert.Contains("SupportGuarantees.HighRefundRequiresManager", outPre);
 
             var (rcMinOk, outMinOk, errMinOk) = await RunCliAsync(["verify-bundle", bundleFile, "--trusted-key", prefix + ".pub.pem", "--min-verifier-version", "0.0.1"]);
             Assert.True(rcMinOk == 0, errMinOk);

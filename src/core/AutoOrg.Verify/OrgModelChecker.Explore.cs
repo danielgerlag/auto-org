@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text;
 using AutoOrg.Core;
 
@@ -81,7 +82,21 @@ public static partial class OrgModelChecker
             sw.Stop();
             return new VerificationReport(verify.Name, passed, graph.Count, transitions, sw.ElapsedMilliseconds, property, kind, trace,
                 maxCost, maxTokens, maxSteps, Warnings: extraWarnings, LoopStartIndex: loopStart, Reductions: reductions.Applied,
-                CounterexampleTunables: tunables is { Count: > 0 } ? tunables : null);
+                CounterexampleTunables: tunables is { Count: > 0 } ? tunables : null)
+            {
+                EffectiveLimits = new Dictionary<string, string>
+                {
+                    ["MaxStates"] = ctx.MaxStates.ToString(CultureInfo.InvariantCulture),
+                    ["MaxMailboxes"] = ctx.MaxMailbox.ToString(CultureInfo.InvariantCulture),
+                    ["MaxAgentSteps"] = ctx.MaxAgentSteps.ToString(CultureInfo.InvariantCulture),
+                    ["MaxRepeatTicks"] = ctx.MaxRepeatTicks.ToString(CultureInfo.InvariantCulture),
+                    [MaxWorldInputsPerKeyBound] = ctx.MaxWorldPerKey.ToString(CultureInfo.InvariantCulture),
+                    [MaxAgentEmitsPerActivationBound] = ctx.MaxEmitsPerActivation.ToString(CultureInfo.InvariantCulture),
+                    [AgentKeyPinningBound] = ctx.PinAgentKeys.ToString(),
+                    ["AgentStepCostUsd"] = ctx.AgentStepCostUsd.ToString("R", CultureInfo.InvariantCulture),
+                    ["AgentStepTokens"] = ctx.AgentStepTokens.ToString(CultureInfo.InvariantCulture)
+                }
+            };
         }
 
         // Invariants are checked when a state is first reached (like TLC), so a violation at depth d is reported before any
@@ -149,6 +164,7 @@ public static partial class OrgModelChecker
 
         if (graph.KeepEdges)
         {
+            ctx.Cov?.ObserveInitialTemporals(initial, graph.Holds[0]);
             for (int t = 0; t < verify.Temporals.Count; t++)
             {
                 var witness = FindLivenessWitness(ctx, reductions, graph, initial, t);

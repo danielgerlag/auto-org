@@ -20,7 +20,7 @@ If a safety `invariant` holds under this exploration, no prompt injection, jailb
 - Value domains are auto-derived from the constants your spec compares against, so `bounds` can't hide a boundary (for example `amount_usd: {25, 500}` no longer skips the `(50, 100]` region). See [Bounds and auto-derived domains](/language/verification-and-enterprise#bounds-and-auto-derived-domains). Arithmetic on derived values (sums, differences) is tracked approximately and reported as a warning. `AutoDomains: {false}` turns derivation off; the result then only holds for the listed values, and `aorg verify` says so.
 - The result is bounded: longer input sequences, more agent steps, or more keys than the declared scope aren't explored. Scope limits that actually cut exploration short are printed as `Bound:` warnings.
 - Actors keyed by a non-`Id` field (for example `keyed_by(name: Str)`) instantiate one actor per value in that field's derived domain, so invariants across instances and global invariants such as `correlation_cost` hold only for that many keys. Use `Keys_<Actor>: { ... }` in `bounds` to set an explicit key universe for a non-`Id` keyed actor (just like `Id: { ... }` for `Id`-keyed actors). The key count used per actor is reported in `[COVER]`, `--show-domains`, and the proof certificate's `bounds[].actorKeyCounts`.
-- A property can pass vacuously. `aorg verify` prints a `[COVER]` line and warns about handlers, branches, and decision rows that were never exercised, and invariants whose `implies` antecedent never held. Use `--fail-on-vacuity` in CI. `--show-domains` prints the derived value domains and per-actor key counts.
+- A property can pass vacuously. `aorg verify` warns about unexercised handlers, branches, decision rows and invariant antecedents or domains. It also warns when `eventually` already holds at initialization: the formula passes, but no transition was needed. Use `--fail-on-vacuity` in CI. `--show-domains` prints the derived value domains and per-actor key counts.
 - The built-in BFS checker and the TLA+ emitter share the same domains, agent model, bound defaults, message routing (the runtime's `keyed_by` rule) and [fairness classes](/language/verification-and-enterprise#fairness), but only the BFS checker produces the coverage report.
 
 The model provider is not part of the proof. `contract_sha256` and `law_sha256` hash the `.aorg` spec (including the tier *name* an agent declares). `provider`, `deployment`, region, and judge `mode` live in `bindings/aorg.<env>.toml`. Switching a tier from Foundry to Bedrock does not change the sealed bundle and does not require a new attestation. Bedrock's `constrained_token` judge returns values inside the domain the checker already quantifies over: noul `0` or `1`, one declared choice, or one score index.
@@ -44,12 +44,14 @@ The model provider is not part of the proof. `contract_sha256` and `law_sha256` 
 
 ```text
 [MODEL]  PayProof: PASS (states=10, transitions=14, 3ms)
-[COVER]  handlers=2/2 branches=2/2 decision_rows=3/3 vacuous_invariants=0
+[COVER]  handlers=2/2 branches=2/2 decision_rows=3/3 vacuous_invariants=0 vacuous_temporals=0
 [REDUCE] partial-order: steps of different `id` correlation keys that commute are not interleaved in every order
   [WARN] Bound: World inputs were limited to 2 per key for `world_emit Client : Pay -> PayActor`; raise `MaxWorldInputsPerKey` to explore longer input sequences.
 ```
 
-`[REDUCE]` lines name the state-space reductions that were applied, and `[WARN]` lines carry domain notes, `Bound:` scope limits and coverage findings. `--show-domains` adds one `[DOMAIN]` line per derived value domain.
+Read `[PROPERTY]` together with its `verify` block. **Exhaustive finite** means BFS covered the whole modeled state space, not arbitrary inputs or unbounded executions. `[BOUNDS]` shows declared values and domain mode, `[LIMITS]` the effective settings (including defaults), and `[ASSUME]` the modeled world inputs and liveness fairness. `--show-domains` adds the derived value domains.
+
+`[REDUCE]` names the state-space reductions applied. `[WARN]` carries domain notes, scope limits reached and coverage findings. A **vacuous** implication never exercised its trigger; check the inputs and bounds. A `MaxStates` cutoff is **inconclusive**, not a property violation. Raise the budget or simplify the model. A **violated** property has a counterexample; a check stopped before its verdict is not a pass.
 
 | `--backend` | What runs after the BFS checker passes |
 | :--- | :--- |
@@ -189,11 +191,14 @@ aorg verify examples/EnterpriseOrderFlow/order-flow.aorg --backend induction   #
 
 ```text
 [PROVE]  SimpleSupportDesk — unbounded proofs (solver: z3 (/usr/local/bin/z3))
-[INDUCT] RefundGateActor.HighRefundRequiresManager: PROVED Inductive: holds for all keys, all message payloads and all interleavings (3 handler(s)).
-[OK]     1/1 obligation(s) proven unboundedly; 0 property(ies) bounded-only (1 solver queries, 570ms).
+[INDUCT] RefundGateActor.HighRefundRequiresManager: PROVED (outside the fuzz-validated fragment; does not count toward strict_formal) ...
+  Declarations: SupportGuarantees.HighRefundRequiresManager
+[OK]     1/1 obligation(s) proven unboundedly; 0 fuzz-validated; 0 property(ies) bounded-only ...
 ```
 
 Options: `--depth N` (real-bug search depth, default 3), `--no-strengthen`, `--propose-cmd "<cmd>"`, `--timeout-ms N` (default 30000) and `--json`.
+
+`prove --json` retains the obligation status, details and `Covers` declarations. `FuzzValidated` is true or false for proved obligations and null otherwise. `OutsideFragmentReasons` lists structural exclusions when the solver ran. Fragment membership describes the independent differential tests of the prover, not a score or a claim that this particular spec was fuzzed.
 
 ### How it works
 
@@ -355,7 +360,8 @@ The tier is derived, never chosen. A certificate is `strict_formal` only when ev
 | `passed` and `exhaustive` are true. | Every `verify` block was explored to a fixpoint by an exhaustive engine. The BFS checker fails closed when it hits its state limit, so a truncated run never passes. |
 | `coverage.verifyBlocks > 0` and `coverage.propertiesChecked > 0` | A spec with no `verify` block, or no `invariant`/`temporal`, is a **vacuous** proof. It still builds, but only as `dev_bfs`. |
 | `coverage.truncated == false` | No partial exploration. |
-| `coverage.vacuousProperties` is empty, except for properties with a fuzz-validated unbounded proof | An invariant whose `implies` antecedent never held in the bounded state space is recorded with result `vacuous` and blocks the tier. A proved, fuzz-validated unbounded result for the same property discharges it (below). |
+| `coverage.vacuousProperties` is empty, except for invariants with a fuzz-validated unbounded proof | Vacuous results count toward `propertiesChecked`, not `propertiesProved`. Only an invariant can be discharged by induction (below). |
+| Every bounded temporal result has `holdsInitially: false` | A goal true at step zero is recorded as `vacuous`, even if later false. Older temporal certificates without this evidence must be rebuilt or reverified on load. |
 | `coverage.decisionsSkipped == 0` and no engine has `decisionsSkipped > 0` | `--backend z3` reports every decision table it couldn't encode. A skipped table blocks `strict_formal`. |
 | Every bounded `properties[].result` is `proved` (or a discharged `vacuous`), one result per checked invariant/temporal, and no unbounded result is `violated`. | Per-property results are recorded. Unbounded results never stand in for a missing bounded result. |
 | Every requested engine (`engines[].required`) completed and passed. | `--backend z3` without an installed solver, `--backend induction` without an SMT solver, or a backend with nothing to check doesn't count as having run. |
@@ -372,7 +378,9 @@ The tier is derived, never chosen. A certificate is `strict_formal` only when ev
 - Unsupported, unknown, not-inductive and undischarged obligations are recorded as `skipped`. They are informational and don't block the tier.
 - Proved obligations carry `fuzzValidated`: whether they lie in the fragment the prover's [differential soundness fuzzer](#prover-soundness-fuzzing) covers (`InductionFuzzFragment`). The fragment is an allow-list that mirrors the fuzzer's generator: one or more keyed or singleton actors (optionally reentrant); optional agents as senders; no enums; any number of `verify` blocks and domains (including multi-domain assume/guarantee contracts); message handlers with non-overlapping explicit senders (world senders, roles, actors, or agents) plus `timer` and `reminder` handlers; `Int`/`Float`/`Double`/`Bool`/`Str`/`Set<Str>` state and scalar message fields (including `Double`, `Decimal` and `Int64`); `first`/`unique`/`utility`/`collect`/`protocol` decisions; and only `require`, assignment, `if`, `decide`, `judge`, `extern`, `call`, `emit`, `stash_until`, `request_approval`, `schedule_timer`, `cancel_timer`, `schedule_reminder` and `cancel_reminder` statements. Enums, un-fuzzed statements (such as `escalate` or memory `append`/`curate`), and unsupported state/message types remain outside it. Invariant, guarantee, and assumption obligations count, and a test asserts every generated fuzz spec classifies as inside the fragment. The engine run's `fuzzValidatedFragment` is true when every proved obligation is fuzz-validated, and its `detail` lists why a spec is outside the fragment.
 
-Only a proved, fuzz-validated unbounded result counts toward `strict_formal`. Concretely, it discharges bounded vacuity of the same property: a `vacuous` bounded result is accepted when the same property is proved unboundedly inside the fragment. Unbounded results never replace a property's bounded result, and a violated result always blocks.
+Only a proved, fuzz-validated inductive invariant discharges bounded vacuity of the same invariant. It cannot establish temporal progress. Unbounded results never replace a property's bounded result, and a violated result always blocks.
+
+**Completed engines are not a list of successful obligations.** For example, `aorg build examples/SimpleSupportDesk/desk.aorg --strict --backend induction` can issue `strict_formal` on the exhaustive finite result. The original desk invariant is also proved by induction, but `Set<Role>` state and memory appends are outside the fuzz-validated fragment. Change only `pending_usd: Int` to `pending_usd: Int64` in a copy: `prove` reports `UNSUPPORTED` and exits nonzero. The build can still report `bfs+induction` with **zero unbounded proofs**: induction completed and skipped the unsupported obligation. The certificate keeps `result: "skipped"` and adds `inductionStatus` and `detail` for diagnosis. A missing solver is different: the requested engine did not complete, so a strict build fails.
 
 ### Certificate format
 
@@ -438,7 +446,7 @@ aorg build org.aorg --sign-key ci/aorg-proof.key.pem --strict    # or AORG_PROOF
 aorg verify-bundle org.orgir.json --trusted-key ci/aorg-proof.pub.pem --min-verifier-version 0.1.0
 ```
 
-`--strict` fails the build unless the certificate is `strict_formal`, and prints the blockers if it isn't. `aorg verify-bundle` checks a bundle exactly as a runtime would (`--policy dev|strict|unsafe`, default `strict`); `--reverify` re-runs the BFS model checker instead of requiring a signature.
+`--strict` fails the build unless the certificate is `strict_formal`, and prints the blockers if it isn't. `aorg verify-bundle` checks a bundle exactly as a runtime would (`--policy dev|strict|unsafe`, default `strict`). Under strict policy the supplied certificate copy is informational. The property report comes from the payload of a trusted signature that passed binding and policy checks. `--reverify` allows a fallback to a newly computed local BFS certificate if no signature qualifies. In that case the report describes **only the local evidence**; it does not inherit induction results from the bundle. Older certificates may omit effective limits or detailed induction outcomes.
 
 Runtimes trust public keys from `AORG_PROOF_TRUSTED_KEYS`, a path-separator-delimited list of PEM files or directories of `*.pem`, and can reject certificates from older verifiers by setting a minimum SemVer version (`AORG_PROOF_MIN_VERIFIER_VERSION`). You can also pass them explicitly:
 

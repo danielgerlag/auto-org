@@ -23,7 +23,7 @@ public sealed class SmtProofArtifacts
         _problems.Add(new(kind, subjects.ToArray(), site, premises.ToString().ReplaceLineEndings("\n"), violation));
     }
 
-    public static InductionReport Export(OrgSpec spec, string directory, int timeoutMs, bool alethe = false)
+    public static InductionReport Export(OrgSpec spec, string directory, int timeoutMs, bool alethe = false, int bmcDepth = 3)
     {
         var path = Path.GetFullPath(directory);
         if (Directory.Exists(path) || File.Exists(path))
@@ -32,7 +32,7 @@ public sealed class SmtProofArtifacts
         Directory.CreateDirectory(staging);
         try
         {
-            var report = new SmtProofArtifacts().Run(spec, staging, timeoutMs, alethe, checking: false);
+            var report = new SmtProofArtifacts().Run(spec, staging, timeoutMs, alethe, bmcDepth, checking: false);
             if (report.Passed) Directory.Move(staging, path);
             return report;
         }
@@ -42,18 +42,18 @@ public sealed class SmtProofArtifacts
         }
     }
 
-    public static InductionReport Check(OrgSpec spec, string directory, int timeoutMs, bool alethe = false)
+    public static InductionReport Check(OrgSpec spec, string directory, int timeoutMs, bool alethe = false, int bmcDepth = 3)
     {
         if (!Directory.Exists(directory)) throw new DirectoryNotFoundException($"Missing SMT artifact directory: {directory}");
-        return new SmtProofArtifacts().Run(spec, directory, timeoutMs, alethe, checking: true);
+        return new SmtProofArtifacts().Run(spec, directory, timeoutMs, alethe, bmcDepth, checking: true);
     }
 
-    private InductionReport Run(OrgSpec spec, string directory, int timeoutMs, bool alethe, bool checking)
+    private InductionReport Run(OrgSpec spec, string directory, int timeoutMs, bool alethe, int bmcDepth, bool checking)
     {
         var solver = SmtSolverLocator.Locate(out var reason) ?? throw new SmtSolverException(reason);
         var report = InductiveInvariantProver.Prove(spec, new InductionOptions
         {
-            Artifacts = this, Solver = solver, TimeoutMs = timeoutMs, Strengthen = false
+            Artifacts = this, Solver = solver, TimeoutMs = timeoutMs, BmcDepth = bmcDepth, Strengthen = false
         });
         if (!report.Passed) return report;
         if (_problems.Count == 0 || report.Obligations.Any(o =>

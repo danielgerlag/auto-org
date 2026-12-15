@@ -78,7 +78,7 @@ org Level05ConcurrencyAndExtern version "0.1.0" {
       always forall s in SettlementActor:
         s.refunded_usd <= s.captured_usd
 
-    // Liveness: every order settles cleanly even when EligibilityReady races ahead of OrderContext!
+    // The bounded order starts unsettled and must reach settlement despite the race.
     temporal EveryCancellationSettles:
       eventually forall s in SettlementActor: s.settled
   }

@@ -860,6 +860,7 @@ public static partial class OrgModelChecker
         private readonly Dictionary<string, HashSet<int>> _rowsHit = new(StringComparer.Ordinal);
         private readonly List<(NamedAssertion Assertion, Expr Antecedent)> _antecedents = [];
         private readonly HashSet<int> _antecedentHeld = [];
+        private readonly List<TemporalVacuity> _vacuousTemporals = [];
         private readonly List<string> _limits = [];
         private readonly Dictionary<string, SortedSet<string>> _actorKeys = new(StringComparer.Ordinal);
 
@@ -922,6 +923,17 @@ public static partial class OrgModelChecker
             catch (InvalidOperationException)
             {
                 // The checker surfaces evaluation errors itself; coverage just stops recording this evaluation.
+            }
+        }
+
+        public void ObserveInitialTemporals(WorldState initial, ulong holds)
+        {
+            for (int i = 0; i < _verify.Temporals.Count; i++)
+            {
+                if ((holds & (1UL << i)) == 0) continue;
+                var t = _verify.Temporals[i];
+                var empty = initial.ActorStates.TryGetValue(t.TargetCollection, out var instances) && instances.Count == 0;
+                _vacuousTemporals.Add(new(i, t.Name, empty ? t.TargetCollection : null));
             }
         }
 
@@ -1026,20 +1038,28 @@ public static partial class OrgModelChecker
             }
 
             var vacuous = new List<string>();
+            foreach (var inv in _verify.Invariants)
+                if (_actorKeys.TryGetValue(inv.TargetCollection, out var keys) && keys.Count == 0)
+                    vacuous.Add($"{inv.Name} (vacuous: `forall` over {inv.TargetCollection} was always empty; check the actor key bounds)");
             for (int i = 0; i < _antecedents.Count; i++)
             {
                 if (_antecedentHeld.Contains(i)) continue;
                 var (a, ante) = _antecedents[i];
+                if (_actorKeys.TryGetValue(a.TargetCollection, out var keys) && keys.Count == 0) continue;
                 vacuous.Add($"{a.Name} (vacuous: antecedent `{ExprText(ante)}` never held in any reachable state)");
             }
             findings.AddRange(vacuous.Select(v => $"Vacuity: invariant {v}"));
+            findings.AddRange(_vacuousTemporals.Select(t => $"Vacuity: temporal {t.Description}"));
 
             var actorKeyCounts = new SortedDictionary<string, int>(StringComparer.Ordinal);
             foreach (var actor in _spec.Actors)
                 actorKeyCounts[actor.Name] = _actorKeys.TryGetValue(actor.Name, out var ks) ? ks.Count : 0;
 
             return new VerificationCoverage(
-                handlersTotal, _completed.Count, branchesTotal, branchesTaken, rowsTotal, rowsHit, findings, vacuous, actorKeyCounts);
+                handlersTotal, _completed.Count, branchesTotal, branchesTaken, rowsTotal, rowsHit, findings, vacuous, actorKeyCounts)
+            {
+                VacuousTemporals = _vacuousTemporals
+            };
         }
 
         internal static string Label(ActorDecl actor, ActorHandler h) => h.HandlerKind switch

@@ -300,6 +300,14 @@ public sealed class InductiveProofTests
             Assert.Equal(1, await Run("--emit-smt", dir));
             Assert.Equal(0, await Run("--check-smt", dir));
             Assert.Contains("solver replay only", stderr.ToString());
+            var stdout = new StringWriter();
+            stderr.GetStringBuilder().Clear();
+            Assert.Equal(0, await AorgCliRunner.RunAsync(
+                ["verify", spec, "--backend", "induction", "--check-smt", dir, "--depth", "2"], stdout, stderr));
+            Assert.Contains("[PROPERTY]", stdout.ToString());
+            Assert.Contains("counterexample search depth=2", stdout.ToString());
+            Assert.Contains("Declarations: V.Safe", stdout.ToString());
+            Assert.Contains("[SMT] Checked", stderr.ToString());
             File.WriteAllText(spec, Latch.Replace("1.0.0", "1.0.1"));
             Assert.Equal(1, await Run("--check-smt", dir));
             File.WriteAllText(spec, Latch);

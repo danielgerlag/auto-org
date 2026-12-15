@@ -77,7 +77,7 @@ Puts a fast (~120 ms, zero-text-output) `ScreenReceipt` `judge` in front of the 
 ---
 
 ### Level 05: Parallel fan-out (`stash_until`) and `extern fn ... ensures` (`05-concurrency-and-extern.aorg`)
-When `IntakeActor` emits `OrderContext` to both `SettlementActor` and `EligibilityActor` in parallel, `EligibilityReady` can race ahead of `OrderContext`. Adding `stash_until initialized` defers out-of-order messages until `OrderContext` commits, so `temporal EveryCancellationSettles` passes. Alongside it, `extern fn calc_prorated_refund ... ensures result >= 0 && result <= captured_usd` lets you write custom C# or Python math while enforcing `NeverOverRefund`.
+When `IntakeActor` emits `OrderContext` to both `SettlementActor` and `EligibilityActor` in parallel, `EligibilityReady` can race ahead of `OrderContext`. Adding `stash_until initialized` defers out-of-order messages until `OrderContext` commits. `EveryCancellationSettles` checks that the bounded order reaches `settled` at least once, not that each repeated request gets a response. Adding `!s.initialized ||` to the goal would make it pass before the first message; run `aorg verify` with `--fail-on-vacuity` to reject that version. Alongside it, `extern fn calc_prorated_refund ... ensures result >= 0 && result <= captured_usd` lets you write custom C# or Python math while enforcing `NeverOverRefund`.
 
 > **Try breaking it.** Replace `stash_until initialized` with `require initialized` and run `aorg verify`. The model checker outputs the 4-step race counterexample that stalls `EveryCancellationSettles`.
 
