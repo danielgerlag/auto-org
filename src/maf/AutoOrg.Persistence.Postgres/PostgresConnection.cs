@@ -277,11 +277,14 @@ public sealed class PostgresConnectionSettings
 
 /// <summary>
 /// Bounded connection-pool gate: sheds early with <see cref="PostgresPoolSaturatedException"/> when too many
-/// callers are concurrently queued to open a connection, and caps long-held advisory-lock connections to half the
-/// pool so short-lived queries, saves, and ingress admits always retain headroom.
+/// callers are concurrently queued to open a connection, and caps long-held advisory-lock connections after
+/// reserving slots for long-lived LISTEN sessions so short-lived queries, saves, and ingress admits always retain headroom.
 /// </summary>
 public sealed class PostgresPoolBudget
 {
+    /// <summary>Slots reserved for long-lived LISTEN sessions (inbox + reminders) before sizing lock concurrency.</summary>
+    public const int ReservedListenerSlots = 2;
+
     private readonly SemaphoreSlim _lockSlots;
     private int _pendingOpens;
 
@@ -299,7 +302,7 @@ public sealed class PostgresPoolBudget
         MaxPoolSize = maxPoolSize;
         PoolTimeout = poolTimeout;
         MaxPoolWaiters = maxPoolWaiters;
-        MaxConcurrentLocks = Math.Max(1, maxPoolSize / 2);
+        MaxConcurrentLocks = Math.Max(1, (maxPoolSize - ReservedListenerSlots) / 2);
         _lockSlots = new SemaphoreSlim(MaxConcurrentLocks, MaxConcurrentLocks);
     }
 

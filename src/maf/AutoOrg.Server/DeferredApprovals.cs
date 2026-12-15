@@ -137,17 +137,42 @@ public sealed class DeferredApprovalInbox : IHumanApprovalHandler
         string ingressPod,
         CancellationToken ct,
         long? expiresAtUnix = null)
-        => await DecideAsync(
-            (record, envelopeId, payload, submitCt) => engine.SubmitExternalAsync(
-                record.CorrelationId, record.RoleName, record.ActorName, "ApprovalGranted", payload, envelopeId, submitCt),
+        => await DecideCoreAsync(
+            async (record, envelopeId, payload, submitCt) =>
+            {
+                var env = new OrgEnvelope(envelopeId, record.CorrelationId, record.RoleName, record.ActorName, "ApprovalGranted", payload);
+                var handoff = await engine.SubmitExternalWithHandoffAsync(env, submitCt).ConfigureAwait(false);
+                return cascadeCt => engine.DeliverPendingAsync(handoff, cascadeCt);
+            },
             requestId, approved, principal, reason, signatureHex, verifier, security, ctx, ingressPod, ct, expiresAtUnix).ConfigureAwait(false);
 
     /// <summary>
     /// Authorizes and applies a decision for a parked gate. <paramref name="submitGranted"/> delivers the
     /// <c>ApprovalGranted</c> envelope to the gated actor (in-process engine or Orleans grain).
     /// </summary>
-    public async Task<IResult> DecideAsync(
+    public Task<IResult> DecideAsync(
         Func<DeferredApprovalRecord, string, Dictionary<string, object?>, CancellationToken, Task> submitGranted,
+        string requestId,
+        bool approved,
+        string principal,
+        string reason,
+        string signatureHex,
+        SignedApprovalVerifier? verifier,
+        ServerSecurityPolicy security,
+        HttpContext ctx,
+        string ingressPod,
+        CancellationToken ct,
+        long? expiresAtUnix = null)
+        => DecideCoreAsync(
+            async (record, envelopeId, payload, submitCt) =>
+            {
+                await submitGranted(record, envelopeId, payload, submitCt).ConfigureAwait(false);
+                return null;
+            },
+            requestId, approved, principal, reason, signatureHex, verifier, security, ctx, ingressPod, ct, expiresAtUnix);
+
+    internal async Task<IResult> DecideCoreAsync(
+        Func<DeferredApprovalRecord, string, Dictionary<string, object?>, CancellationToken, Task<Func<CancellationToken, Task>?>> commitGranted,
         string requestId,
         bool approved,
         string principal,
@@ -261,21 +286,27 @@ public sealed class DeferredApprovalInbox : IHumanApprovalHandler
 
         var payload = GrantedPayload(claimed);
         var envelopeId = GrantedEnvelopeId(claimed.RequestId);
+        Func<CancellationToken, Task>? deliverCascade;
         try
         {
-            await submitGranted(claimed, envelopeId, payload, ct).ConfigureAwait(false);
+            deliverCascade = await commitGranted(claimed, envelopeId, payload, ct).ConfigureAwait(false);
         }
         catch (OrgSecurityViolationException ex)
         {
             try { await _store.ReleaseClaimAsync(_scope, requestId, CancellationToken.None).ConfigureAwait(false); } catch { }
             return Results.Json(new { resolved = false, applied = false, error = ex.Message }, statusCode: 422);
         }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            try { await _store.ReleaseClaimAsync(_scope, requestId, CancellationToken.None).ConfigureAwait(false); } catch { }
+            throw;
+        }
         catch (Exception ex) when (StoreErrorHttp.IsTransientStoreError(ex, out var retryAfter))
         {
             try { await _store.ReleaseClaimAsync(_scope, requestId, CancellationToken.None).ConfigureAwait(false); } catch { }
             return TransientUnavailable(retryAfter);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+        catch (Exception ex)
         {
             Console.Error.WriteLine($"[approvals] decide delivery failed for {_scope}/{requestId}: {ex}");
             try { await _store.ReleaseClaimAsync(_scope, requestId, CancellationToken.None).ConfigureAwait(false); } catch { }
@@ -288,8 +319,25 @@ public sealed class DeferredApprovalInbox : IHumanApprovalHandler
                 ingressPod
             }, statusCode: StatusCodes.Status500InternalServerError);
         }
-        // The approval decision has been applied. Cleanup of the pending row is best-effort; if it fails
-        // transiently, still report applied=true rather than an error, since envelopeId deduplicates retries.
+        // The approval decision is now durably committed on the receiving actor. Any subsequent failure
+        // flushing its outbox cascade or removing the pending row must NOT release the claim or report
+        // applied=false; the outbox reaper finishes any remaining pending batch.
+        if (deliverCascade is not null)
+        {
+            try
+            {
+                await deliverCascade(ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                try { await _store.TryRemoveAsync(_scope, requestId, CancellationToken.None).ConfigureAwait(false); } catch { }
+                throw;
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"[approvals] post-commit cascade failed for {_scope}/{requestId}: {ex.Message}");
+            }
+        }
         try
         {
             await _store.TryRemoveAsync(_scope, requestId, CancellationToken.None).ConfigureAwait(false);

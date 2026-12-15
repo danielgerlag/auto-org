@@ -132,7 +132,7 @@ Parameters:
   DbMaxPoolSize:
     Type: Number
     Default: 24
-    MinValue: 4
+    MinValue: 8
     MaxValue: 200
     Description: Max PostgreSQL pool size per task (AORG_PG_MAX_POOL_SIZE and Orleans ADO.NET pool). Keep 2 * DesiredCount * DbMaxPoolSize below RDS usable max_connections for rolling deploys.
   DbName:

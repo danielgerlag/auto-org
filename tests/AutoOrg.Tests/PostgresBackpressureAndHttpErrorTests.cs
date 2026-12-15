@@ -112,8 +112,11 @@ public class PostgresBackpressureAndHttpErrorTests
     [Fact]
     public async Task PostgresPoolBudget_ShedsEarlyWhenWaitersExceedCap_AndBoundsAdvisoryLocks()
     {
+        // With 2 listener slots reserved, pool=4 allows 1 lock (leaving 1 query slot), pool=6 allows 2 locks (leaving 2 query slots).
+        Assert.Equal(1, new PostgresPoolBudget(maxPoolSize: 4, poolTimeout: TimeSpan.FromMilliseconds(50), maxPoolWaiters: 2).MaxConcurrentLocks);
+
         var budget = new PostgresPoolBudget(maxPoolSize: 6, poolTimeout: TimeSpan.FromMilliseconds(50), maxPoolWaiters: 2);
-        Assert.Equal(3, budget.MaxConcurrentLocks);
+        Assert.Equal(2, budget.MaxConcurrentLocks);
 
         using (var slot1 = budget.AcquireOpenSlot())
         using (var slot2 = budget.AcquireOpenSlot())
@@ -127,15 +130,14 @@ public class PostgresBackpressureAndHttpErrorTests
         using (var recovered = budget.AcquireOpenSlot())
             Assert.Equal(1, budget.PendingOpens);
 
-        // Advisory locks are capped at half the pool so queries/admits keep headroom.
+        // Advisory locks leave headroom for listeners and queries.
         using (var l1 = await budget.AcquireLockSlotAsync())
         using (var l2 = await budget.AcquireLockSlotAsync())
-        using (var l3 = await budget.AcquireLockSlotAsync())
         {
             Assert.Equal(0, budget.AvailableLockSlots);
             await Assert.ThrowsAsync<PostgresPoolSaturatedException>(async () => await budget.AcquireLockSlotAsync());
         }
-        Assert.Equal(3, budget.AvailableLockSlots);
+        Assert.Equal(2, budget.AvailableLockSlots);
     }
 
     [Fact]
@@ -382,6 +384,75 @@ public class PostgresBackpressureAndHttpErrorTests
                 Assert.True(doc.RootElement.GetProperty("approved").GetBoolean());
             }
             Assert.Equal(1, submitCount);
+        }
+        finally
+        {
+            await app.StopAsync();
+            await app.DisposeAsync();
+        }
+    }
+
+    [Fact]
+    public async Task DeferredApprovalDecide_PostCommitCascadeFailureReportsApplied_AndPreCommitCancelReleasesClaim()
+    {
+        var store = new InMemoryDeferredApprovalStore();
+        var inbox = new DeferredApprovalInbox(store, "TestOrg");
+        var security = new ServerSecurityPolicy(null);
+        security.UseListenerBind("127.0.0.1");
+
+        var gateCancel = new DeferredApprovalRecord(
+            "apr_cancel_1", "TestOrg", "corr_c", "Gate", "RC", "run_id", "FinanceLead", "hashc",
+            new Dictionary<string, object?>(), DateTimeOffset.UtcNow);
+        var gateCascade = new DeferredApprovalRecord(
+            "apr_cascade_1", "TestOrg", "corr_k", "Gate", "RK", "run_id", "FinanceLead", "hashk",
+            new Dictionary<string, object?>(), DateTimeOffset.UtcNow);
+        await store.UpsertAsync(gateCancel, CancellationToken.None);
+        await store.UpsertAsync(gateCascade, CancellationToken.None);
+
+        // 1. Pre-commit cancellation releases the claim so a subsequent opposite decision can claim the gate.
+        using (var cts = new CancellationTokenSource())
+        {
+            var httpCtx = new DefaultHttpContext();
+            httpCtx.Connection.RemoteIpAddress = IPAddress.Loopback;
+            await Assert.ThrowsAsync<OperationCanceledException>(() => inbox.DecideCoreAsync(
+                (_, _, _, ct) =>
+                {
+                    cts.Cancel();
+                    ct.ThrowIfCancellationRequested();
+                    return Task.FromResult<Func<CancellationToken, Task>?>(null);
+                },
+                "apr_cancel_1", approved: true, principal: "op@local", reason: "ok", signatureHex: "",
+                verifier: null, security: security, ctx: httpCtx, ingressPod: "127.0.0.1", ct: cts.Token));
+        }
+        var afterCancel = await store.FindAsync("TestOrg", "apr_cancel_1", CancellationToken.None);
+        Assert.NotNull(afterCancel);
+        Assert.False(afterCancel!.Resolving);
+        Assert.True(afterCancel.CanClaim(approved: false));
+
+        // 2. Post-commit cascade failure still reports applied=true and removes the pending row.
+        var port = FreePort();
+        var builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseUrls($"http://127.0.0.1:{port}");
+        var app = builder.Build();
+        StoreErrorHttp.UseStructuredErrorHandling(app);
+        app.MapPost("/v1/approvals/{requestId}/decide", (string requestId, HttpContext ctx) =>
+            inbox.DecideCoreAsync(
+                (_, _, _, _) => Task.FromResult<Func<CancellationToken, Task>?>(
+                    _ => Task.FromException(new PostgresException("sorry, too many clients already", "FATAL", "FATAL", "53300"))),
+                requestId, approved: true, principal: "op@local", reason: "ok", signatureHex: "",
+                verifier: null, security: security, ctx: ctx, ingressPod: "127.0.0.1", ct: ctx.RequestAborted));
+
+        await app.StartAsync();
+        try
+        {
+            using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}") };
+            using var resp = await http.PostAsync("/v1/approvals/apr_cascade_1/decide", new StringContent("{}", Encoding.UTF8, "application/json"));
+            Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+            using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
+            Assert.True(doc.RootElement.GetProperty("resolved").GetBoolean());
+            Assert.True(doc.RootElement.GetProperty("applied").GetBoolean());
+            Assert.True(doc.RootElement.GetProperty("approved").GetBoolean());
+            Assert.Null(await store.FindAsync("TestOrg", "apr_cascade_1", CancellationToken.None));
         }
         finally
         {
