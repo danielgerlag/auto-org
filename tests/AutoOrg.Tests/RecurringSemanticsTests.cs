@@ -263,6 +263,36 @@ public sealed class RecurringSemanticsTests
         """;
 
     [Fact]
+    public void MutationScoringRecognizesDeadlineAndPrecedenceWitnesses()
+    {
+        var spec = AorgParser.Parse("""
+            org Jobs version "1" {
+              msg Start(id: Id)
+              msg Approved(id: Id)
+              msg Finish(id: Id)
+              msg Paid(id: Id)
+              actor Job keyed_by(id: Id) {
+                state { started: Bool = false ready: Bool = false }
+                on s: Start from Client {
+                  started = true ready = true
+                  emit Approved(s.id) -> External
+                  emit Finish(s.id) -> Job
+                }
+                on f: Finish from Job { emit Paid(f.id) -> External }
+              }
+              verify V {
+                world_emit Client : Start -> Job
+                temporal Ready: forall j in Job: whenever j.started eventually j.ready within 0 steps
+                temporal Order: Paid must_be_preceded_by Approved matching id
+              }
+            }
+            """);
+        var mutations = MutationTester.Run(spec, new MutationOptions(new HashSet<string> { SpecMutator.DropAssign, SpecMutator.DropEmit }));
+        Assert.Contains(mutations.Outcomes, m => m is { Status: "killed", KilledBy: "V.Ready" });
+        Assert.Contains(mutations.Outcomes, m => m is { Status: "killed", KilledBy: "V.Order" });
+    }
+
+    [Fact]
     public void OnlyExhaustiveRunsClassifyNeverTriggeredClaims()
     {
         var spec = AorgParser.Parse(Mixed);
