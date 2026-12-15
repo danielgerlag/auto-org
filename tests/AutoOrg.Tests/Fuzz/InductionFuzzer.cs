@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text;
 using AutoOrg.Core;
+using AutoOrg.Runtime;
 using AutoOrg.Verify.Induction;
 
 namespace AutoOrg.Tests.Fuzz;
@@ -219,7 +220,7 @@ internal sealed class FuzzGenerator(int seed)
     {
         if (d <= 0 || P(0.3))
         {
-            switch (_r.Next(8))
+            switch (_r.Next(9))
             {
                 case 0 when s.Bools.Count > 0: return Pick(s.Bools);
                 case 1: return $"({Int(s, 1)} {Pick(Cmp)} {Int(s, 1)})";
@@ -233,8 +234,8 @@ internal sealed class FuzzGenerator(int seed)
                         : P(0.5) ? $"({st} subset_of {{{Str(s)}, {Str(s)}}})"
                         : $"({{{Str(s)}}} subset_of {st})";
                 }
-                case 6 when s.Strs.Count > 0: return $"{Pick(Emptiness)}({Str(s)})";
                 case 6: return P(0.5) ? "true" : "false";
+                case 7 when s.Strs.Count > 0: return $"{Pick(Emptiness)}({Str(s)})";
                 default: return $"({Int(s, 1)} {Pick(Cmp)} {Pick(IntLits)})";
             }
         }
@@ -943,7 +944,7 @@ internal sealed class FuzzExecutor
             {
                 var (ag, msgType, target) = Pick(r, agentRoutes);
                 var targetActor = _actors.GetValueOrDefault(target);
-                var payload = PayloadForMsg(r, msgType, targetActor, defaultKey, ag.Name);
+                var payload = PayloadForMsg(r, msgType, defaultKey);
                 var env = new OrgEnvelope($"a{envSeq++}", "c1", ag.Name, target, msgType, payload);
                 // Agent payloads are coerced to the declared schema by the runtime boundary.
                 try { env = OrgValueTypes.CoerceEnvelope(env, _msgs); }
@@ -983,7 +984,10 @@ internal sealed class FuzzExecutor
                 var extSources = h.AllowedSources.Where(src => !_internalNames.Contains(src)).ToList();
                 var sender = Pick(r, extSources);
                 if (sender == "*") sender = "Ext";
-                var env = new OrgEnvelope($"e{envSeq++}", "c1", sender, actor.Name, h.MsgType, PayloadForMsg(r, h.MsgType, actor, defaultKey, sender));
+                var id = $"e{envSeq++}";
+                var env = h.MsgType == ExternalIngressGuard.ApprovalGrantedMsgType
+                    ? Approval(actor, defaultKey, sender, Pick(r, StrPool), id)
+                    : new OrgEnvelope(id, "c1", sender, actor.Name, h.MsgType, PayloadForMsg(r, h.MsgType, defaultKey));
                 // Like runtime dispatch: restore declared types; a payload they can't hold never reaches the kernel.
                 try { env = OrgValueTypes.CoerceEnvelope(env, _msgs); }
                 catch (OrgValueTypeException ex)
@@ -1048,17 +1052,18 @@ internal sealed class FuzzExecutor
         }
     }
 
-    private Dictionary<string, object?> PayloadForMsg(Random r, string msgType, ActorDecl? targetActor, string key, string sender)
+    private OrgEnvelope Approval(ActorDecl actor, string key, string role, string hash, string id)
+    {
+        // Sample arbitrary requests, but let the runtime supply the actual sender, key and approval payload.
+        var input = new OrgEnvelope(id, "c1", "Ext", actor.Name, "Request", new Dictionary<string, object?>());
+        var batch = ActorStateCodec.Materialize(_spec.Name, actor, key, input, "law", actor.MemoryGroups,
+            ActorInstanceState.CreateInitial(actor), [new RequestApprovalOutbox(role, hash)], []);
+        return batch.Effects.Single().Envelope ?? throw new InvalidOperationException("Missing materialized approval.");
+    }
+
+    private Dictionary<string, object?> PayloadForMsg(Random r, string msgType, string key)
     {
         var p = new Dictionary<string, object?>(StringComparer.Ordinal);
-        if (msgType == ExternalIngressGuard.ApprovalGrantedMsgType && !_internalNames.Contains(sender))
-        {
-            // Exactly what ActorStateCodec.Materialize delivers for a role approval.
-            p[targetActor?.KeyBy?.Name ?? "task_id"] = key;
-            p["role"] = sender;
-            p["payload_hash"] = Pick(r, StrPool);
-            return p;
-        }
         foreach (var f in _msgs[msgType].Fields)
             p[f.Name] = Value(r, f.TypeName, key);
         return p;

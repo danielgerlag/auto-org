@@ -75,8 +75,14 @@ public sealed class InductionDifferentialFuzzTests(ITestOutputHelper output)
         foreach (var (size, empty) in new[] { ("size", "is_empty"), ("len", "non_empty"), ("count", "not_empty") })
         {
             var generated = new FuzzGenerator(42).RoleTurns(size, empty);
-            var probes = new[] { "width", "nr", "nt" }.Select(field =>
-                new FInvariant("V", $"Zero_{field}", "A", "a", $"a.{field} == 0")).ToArray();
+            FInvariant[] probes =
+            [
+                new("V", "ZeroWidth", "A", "a", "a.width == 0"),
+                new("V", "NoRoles", "A", "a", "a.nr == 0"),
+                new("V", "NoTags", "A", "a", "a.nt == 0"),
+                new("V", "AlwaysBoss", "A", "a", "a.seen implies Boss in a.roles"),
+                new("V", "AlwaysLead", "A", "a", "a.seen implies Lead in a.roles")
+            ];
             var spec = AorgParser.Parse((generated with { Invariants = [.. generated.Invariants, .. probes] }).Render());
             Assert.Empty(InductionFuzzFragment.OutsideReasons(spec));
             Assert.DoesNotContain(StaticAnalyzer.Analyze(spec), d => d.Severity == "ERROR");
@@ -117,13 +123,14 @@ public sealed class InductionDifferentialFuzzTests(ITestOutputHelper output)
             Assert.True(roles.SetEquals(["Boss", "Lead"]));
             Assert.True(escalations > 0 && curations > tags.Count);
 
-            // Each zero-size probe holds initially but must break after a commit, not be rolled back.
+            // Each probe holds initially but must break on a commit, including either role arriving first.
             foreach (var probe in probes)
             {
                 var result = Assert.Single(report.Obligations, o => o.Subject == $"A.{probe.Name}");
                 Assert.True(result.Status == InductionStatus.Violated, $"{result.Subject}: {result.Status} {result.Detail}");
                 var falseClaim = new FuzzClaim("invariant", probe.Name, "A", null, "a", AorgParser.ParseExpression(probe.Expr));
-                var failureProbe = new FuzzExecutor(spec, [falseClaim]).Run(42, 100);
+                var probeExecutor = new FuzzExecutor(spec, [falseClaim]);
+                var failureProbe = Enumerable.Range(1, 32).Select(seed => probeExecutor.Run(seed, 1)).FirstOrDefault(b => b is not null);
                 Assert.NotNull(failureProbe);
                 Assert.Contains(failureProbe.Trace, t => t.Contains("COMMITTED", StringComparison.Ordinal));
             }
