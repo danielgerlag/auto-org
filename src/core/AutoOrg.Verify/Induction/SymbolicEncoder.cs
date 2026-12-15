@@ -54,8 +54,16 @@ internal static class Smt
         SSort.Real => Fp,
         SSort.Str => StrSort,
         SSort.Set => "(Array AStr Bool)",
-        _ => throw new EncodingUnsupportedException("records have no SMT sort")
+        SSort.Record => throw new EncodingUnsupportedException("records have no SMT sort"),
+        _ => throw new EncodingUnsupportedException("value of a type the encoding does not model")
     };
+
+    /// <summary>
+    /// `double.TryParse` of a string (as ExprEvaluator.ToDouble does): whether it yields a finite double, and which.
+    /// String literals are axiomatised exactly (<see cref="SmtScript.Lit"/>); other strings parse arbitrarily.
+    /// </summary>
+    public const string Parses = "num!parses";
+    public const string Parsed = "num!parsed";
 
     /// <summary>Runtime numbers are IEEE-754 doubles (int32 arithmetic is exact in them; overflow aborts the turn).</summary>
     public const string Fp = "(_ FloatingPoint 11 53)";
@@ -131,7 +139,8 @@ internal static class Smt
 /// <summary>Accumulates SMT-LIB declarations and assertions for one solver block.</summary>
 internal sealed class SmtScript
 {
-    private readonly StringBuilder _pending = new($"(declare-sort {Smt.StrSort} 0)\n");
+    private readonly StringBuilder _pending = new(
+        $"(declare-sort {Smt.StrSort} 0)\n(declare-fun {Smt.Parses} ({Smt.StrSort}) Bool)\n(declare-fun {Smt.Parsed} ({Smt.StrSort}) {Smt.Fp})\n");
     private readonly HashSet<string> _globals = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> _literals = new(StringComparer.Ordinal);
     private int _counter;
@@ -146,6 +155,9 @@ internal sealed class SmtScript
         _pending.Append($"(declare-const {name} {Smt.StrSort})\n");
         foreach (var other in _literals.Values)
             _pending.Append($"(assert (not (= {name} {other})))\n");
+        _pending.Append(double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out var parsed) && double.IsFinite(parsed)
+            ? $"(assert ({Smt.Parses} {name}))\n(assert (= ({Smt.Parsed} {name}) {Smt.Num(parsed)}))\n"
+            : $"(assert (not ({Smt.Parses} {name})))\n");
         _literals[value] = name;
         return name;
     }
@@ -275,18 +287,31 @@ internal sealed class SymbolicEncoder
     // ---------------------------------------------------------------- sorts & fresh values
 
     /// <summary>
-    /// Runtime value types: `Int` values are 32-bit ints (int + int is `checked`; overflow aborts the turn), `Float`,
-    /// judge outputs and tunables are IEEE-754 doubles, and int/double mixes are computed in doubles — as in
-    /// <see cref="ExprEvaluator"/>. Messages are assumed to carry values of their declared field types.
+    /// Runtime value types: `Int` values are 32-bit ints (int + int is `checked`; overflow aborts the turn), `Float`
+    /// (and `Double`/`Decimal`, which <see cref="OrgValueTypes.Coerce"/> also decodes to doubles), judge outputs and
+    /// tunables are IEEE-754 doubles, and int/double mixes are computed in doubles — as in <see cref="ExprEvaluator"/>.
+    /// Messages are assumed to carry values of their declared field types. Types whose runtime values the encoding
+    /// cannot represent (<see cref="UnsupportedTypeReason"/>) are <see cref="SSort.Unsupported"/>, never strings.
     /// </summary>
     public static SSort SortOfType(string typeName) => typeName switch
     {
         "Bool" => SSort.Bool,
         "Int" => SSort.Int,
-        "Float" => SSort.Real,
+        "Float" or "Double" or "Decimal" => SSort.Real,
+        _ when UnsupportedTypeReason(typeName) is not null => SSort.Unsupported,
         _ when typeName.StartsWith("Set<", StringComparison.Ordinal) => SSort.Set,
         _ => SSort.Str
     };
+
+    /// <summary>Why values of <paramref name="typeName"/> cannot be encoded faithfully (null when they can).</summary>
+    public static string? UnsupportedTypeReason(string typeName)
+    {
+        var t = typeName.Trim();
+        if (t.EndsWith('?')) return $"nullable type {t} (null values are not modelled)";
+        if (t == "Int64") return "type Int64 (the runtime keeps int-range values as checked ints and computes larger ones in doubles; not modelled)";
+        if (t.StartsWith("List<", StringComparison.Ordinal)) return $"list type {t} (not modelled)";
+        return null;
+    }
 
     private const long IntMin = int.MinValue;
     private const long IntMax = int.MaxValue;
@@ -315,6 +340,7 @@ internal sealed class SymbolicEncoder
     public SVal FreshOfType(string typeName, string hint)
     {
         if (typeName == "Judgment") throw new EncodingUnsupportedException($"untyped Judgment value '{hint}'");
+        if (UnsupportedTypeReason(typeName) is { } why) return SVal.Unsupported($"'{hint}' has {why}");
         return Fresh(SortOfType(typeName), hint);
     }
 
@@ -333,18 +359,32 @@ internal sealed class SymbolicEncoder
     {
         var st = new Dictionary<string, SVal>(StringComparer.Ordinal);
         foreach (var f in actor.StateFields)
+        {
+            if (UnsupportedTypeReason(f.TypeName) is { } why)
+                throw new EncodingUnsupportedException($"state field {actor.Name}.{f.Name} has {why}");
             st[f.Name] = FreshOfType(f.TypeName, $"{hint}.{f.Name}");
+        }
         return st;
     }
 
-    /// <summary>The concrete initial state (field defaults), as constants.</summary>
+    /// <summary>
+    /// The concrete initial state (field defaults, evaluated as <see cref="ActorInstanceState.CreateInitial"/> does), as
+    /// constants. Throws when a default lies outside the state space the encoding assumes for the declared type (the
+    /// runtime does not coerce defaults, so e.g. `n: Int = 1.5` starts as a double): the inductive step would then
+    /// reason about states the actor never starts from.
+    /// </summary>
     public Dictionary<string, SVal> InitialState(ActorDecl actor)
     {
         var empty = new Dictionary<string, object?>(StringComparer.Ordinal);
         var st = new Dictionary<string, SVal>(StringComparer.Ordinal);
         foreach (var f in actor.StateFields)
         {
-            var v = ExprEvaluator.Evaluate(f.DefaultValue, empty);
+            object? v;
+            try { v = ExprEvaluator.Evaluate(f.DefaultValue, empty); }
+            catch (Exception ex) when (ex is InvalidOperationException or OverflowException)
+            {
+                throw new EncodingUnsupportedException($"default of {actor.Name}.{f.Name} fails to evaluate ({ex.Message})");
+            }
             st[f.Name] = Constant(v, f.TypeName, $"{actor.Name}.{f.Name} default");
         }
         return st;
@@ -352,12 +392,16 @@ internal sealed class SymbolicEncoder
 
     private SVal Constant(object? v, string typeName, string what)
     {
+        if (UnsupportedTypeReason(typeName) is { } why) throw new EncodingUnsupportedException($"{what}: {why}");
         var sort = SortOfType(typeName);
         switch (sort)
         {
             case SSort.Bool when v is bool b: return SVal.Bool(b ? "true" : "false");
             case SSort.Int when v is int i: return SVal.Int(Smt.Int(i));
-            case SSort.Real when v is double or float or decimal: return SVal.Real(Smt.Num(ExprEvaluator.ToDouble(v)));
+            // An int in a double-typed field behaves like the same whole double, except that int arithmetic is checked
+            // (overflow aborts) and `-int.MinValue` stays negative — both already over-approximated for doubles.
+            case SSort.Real when v is int i: return SVal.Real(Smt.Num(i));
+            case SSort.Real when v is double or float or decimal: return SVal.Real(Smt.Num(Convert.ToDouble(v, CultureInfo.InvariantCulture)));
             case SSort.Str when v is string s: return SVal.Str(_s.Lit(s));
             case SSort.Set when v is IEnumerable<string> items:
                 var distinct = items.Distinct(StringComparer.Ordinal).ToList();
@@ -380,13 +424,36 @@ internal sealed class SymbolicEncoder
 
     private static bool IsNumber(SVal v) => v.Sort is SSort.Int or SSort.Real;
 
-    /// <summary>ExprEvaluator.ToDouble: ints convert exactly; anything else parses or aborts (arbitrary double).</summary>
-    public string ToDouble(SVal v) => v.Sort switch
+    /// <summary>
+    /// ExprEvaluator.ToDouble: ints convert exactly and finite doubles pass through; NaN/±∞ throw, strings parse
+    /// (or throw), and every other value (bools, sets, records) throws. Throwing aborts the turn / falsifies the predicate.
+    /// </summary>
+    public string ToDouble(SVal v)
     {
-        SSort.Real => v.Term,
-        SSort.Int => Smt.IntToFp(v.Term),
-        _ => Fresh(SSort.Real, "todouble").Term
-    };
+        switch (v.Sort)
+        {
+            case SSort.Int:
+                return Smt.IntToFp(v.Term);
+            case SSort.Real:
+            {
+                var d = _s.Define("num", Smt.Fp, v.Term);
+                AbortsWhen($"(or (fp.isNaN {d}) (fp.isInfinite {d}))");
+                return d;
+            }
+            case SSort.Str:
+            {
+                var parsed = $"({Smt.Parsed} {v.Term})";
+                _s.Assert($"(not (or (fp.isNaN {parsed}) (fp.isInfinite {parsed})))");
+                AbortsWhen($"(not ({Smt.Parses} {v.Term}))");
+                return parsed;
+            }
+            case SSort.Unsupported:
+                throw new EncodingUnsupportedException(v.Term);
+            default:
+                AbortsWhen("true");
+                return Smt.Num(0);
+        }
+    }
 
     public string ToStr(SVal v) => v.Sort switch
     {
@@ -421,7 +488,9 @@ internal sealed class SymbolicEncoder
     /// </summary>
     private void AbortsWhen(string cond)
     {
-        if (_aborts is not null && cond != "false") _aborts.Add(Smt.And(_reach, _evalGuard, cond));
+        if (cond == "false") return;
+        if (_aborts is null) throw new EncodingUnsupportedException("expression that can fail to evaluate, outside a turn or predicate");
+        _aborts.Add(Smt.And(_reach, _evalGuard, cond));
     }
 
     /// <summary>Encodes <paramref name="f"/> as evaluated only when <paramref name="cond"/> holds (lazy evaluation).</summary>
@@ -476,7 +545,8 @@ internal sealed class SymbolicEncoder
                     null => throw new EncodingUnsupportedException("null literal"),
                     int i => SVal.Int(Smt.Int(i)),
                     long l when l >= IntMin && l <= IntMax => SVal.Int(Smt.Int(l)),
-                    var n when ExprEvaluator.IsNumeric(n) => SVal.Real(Smt.Num(ExprEvaluator.ToDouble(n))),
+                    // A non-finite literal (e.g. `1e999`) is a value like any other; using it numerically aborts.
+                    var n when ExprEvaluator.IsNumeric(n) => SVal.Real(Smt.Num(Convert.ToDouble(n, CultureInfo.InvariantCulture))),
                     var o => throw new EncodingUnsupportedException($"literal '{o}'")
                 };
 
@@ -485,7 +555,12 @@ internal sealed class SymbolicEncoder
                 return SVal.Real(Smt.Num(tun.DefaultVal));
 
             case IdentExpr id:
-                return lookup(id.Name) ?? SVal.Str(_s.Lit(id.Name));
+                return lookup(id.Name) switch
+                {
+                    null => SVal.Str(_s.Lit(id.Name)),
+                    { Sort: SSort.Unsupported } u => throw new EncodingUnsupportedException(u.Term),
+                    var v => v
+                };
 
             case MemberExpr mem:
             {
@@ -1093,6 +1168,12 @@ internal sealed class SymbolicEncoder
                     }
                     var v = Encode(em.Args[i], env);
                     var declared = SortOfType(f.TypeName);
+                    if (declared == SSort.Unsupported)
+                    {
+                        // Consumers cannot read such a field either (FreshPayload), so only predicates over it are affected.
+                        payload[f.Name] = SVal.Unsupported($"field '{em.MsgType}.{f.Name}' has {UnsupportedTypeReason(f.TypeName)}");
+                        continue;
+                    }
                     // An Int value in a Float field is fine: int32 behaviour is covered by the double model.
                     bool ok = v.Sort == declared || (declared == SSort.Real && v.Sort == SSort.Int);
                     if (!ok) illTyped ??= $"emit {em.MsgType}: field '{f.Name}' is declared {f.TypeName} but receives a {v.Sort} value";
