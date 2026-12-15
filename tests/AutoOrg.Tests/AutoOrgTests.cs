@@ -105,7 +105,7 @@ public class AutoOrgTests
 
         var hardened = AorgParser.Parse(File.ReadAllText(Path.Combine(exDir, "factory.aorg")));
         Assert.DoesNotContain(StaticAnalyzer.Analyze(hardened), d => d.Severity == "ERROR");
-        var hardenedRes = OrgModelChecker.Verify(hardened, hardened.Verifications[0]);
+        var hardenedRes = OrgModelChecker.Verify(hardened, hardened.Verifications[0], failOnVacuity: true);
         Assert.True(hardenedRes.Passed);
     }
 

@@ -551,10 +551,19 @@ def strict_formal_blockers(cert: dict[str, Any]) -> list[str]:
     if decisions_skipped > 0:
         b.append(f"{decisions_skipped} decision table(s) were skipped by a solver")
     props = cert["properties"] if isinstance(cert["properties"], list) else []
-    # A bounded result that held only vacuously is rescued by a fuzz-validated unbounded proof of the same property.
+    # Induction can discharge an invariant, never a same-named progress obligation.
     unbounded_proofs = {
-        f"{p.get('verify')}.{p.get('name')}" for p in props if isinstance(p, dict) and _is_validated_unbounded_proof(p)
+        f"{p.get('verify')}.{p.get('name')}" for p in props
+        if isinstance(p, dict) and p.get("kind") == "inductive_invariant" and _is_validated_unbounded_proof(p)
     }
+    for p in props:
+        if not isinstance(p, dict) or p.get("scope") == SCOPE_UNBOUNDED or p.get("kind") != "temporal":
+            continue
+        name = f"{p.get('verify')}.{p.get('name')}"
+        if p.get("holdsInitially") is True:
+            b.append(f"{name}: `eventually` already holds in the initial state; use a goal that starts false to check progress")
+        elif p.get("holdsInitially") is not False:
+            b.append(f"{name}: missing initial-state temporal evidence; rebuild the certificate")
     vac = cov["vacuousProperties"]
     if not isinstance(vac, list):
         b.append("malformed certificate coverage")
@@ -570,7 +579,8 @@ def strict_formal_blockers(cert: dict[str, Any]) -> list[str]:
             return p.get("result") == "violated"
         if p.get("result") == "proved":
             return False
-        return not (p.get("result") == "vacuous" and f"{p.get('verify')}.{p.get('name')}" in unbounded_proofs)
+        return not (p.get("kind") == "invariant" and p.get("result") == "vacuous"
+                    and f"{p.get('verify')}.{p.get('name')}" in unbounded_proofs)
 
     not_proved = [p for p in props if _not_proved(p)]
     if not_proved:
