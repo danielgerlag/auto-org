@@ -17,6 +17,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import sys
 import socket
 import threading
 import time
@@ -322,6 +323,8 @@ class AutoOrgLangGraphEngine:
         self._delivery_waiters = 0
         self._delivery_waiters_lock = threading.Lock()
         self._cached_outbox_stats: tuple[int, float] = (0, 0.0)
+        self._outbox_stats_refreshed_at: float = 0.0
+        self._outbox_stats_lock = threading.Lock()
         self._agent_envelope_lru: OrderedDict[str, None] = OrderedDict()
         self._agent_lru_lock = threading.Lock()
         self._agent_lru_capacity = 4096
@@ -540,6 +543,7 @@ class AutoOrgLangGraphEngine:
 
             self.bundle = next_bundle
             self.ir = next_bundle["ir"]
+            self._verified_max_mailboxes = self._extract_verified_max_mailboxes(next_bundle)
             self.tunable_overrides = next_tunables
             self.kernel = PythonOrgStepKernel(next_bundle, next_tunables or None)
             self.budgets.update_rules(
@@ -592,11 +596,23 @@ class AutoOrgLangGraphEngine:
     def cached_outbox_stats(self) -> tuple[int, float]:
         if not getattr(self.actor_store, "is_distributed", False):
             return self.actor_store.get_pending_outbox_stats()
+        now = time.monotonic()
+        if (now - self._outbox_stats_refreshed_at) >= 1.0:
+            with self._outbox_stats_lock:
+                if (time.monotonic() - self._outbox_stats_refreshed_at) >= 1.0:
+                    try:
+                        self._cached_outbox_stats = self.actor_store.get_pending_outbox_stats()
+                    except Exception:
+                        _log.debug("Failed to refresh distributed outbox stats", exc_info=True)
+                    finally:
+                        self._outbox_stats_refreshed_at = time.monotonic()
         return self._cached_outbox_stats
 
     def refresh_outbox_stats(self) -> tuple[int, float]:
-        self._cached_outbox_stats = self.actor_store.get_pending_outbox_stats()
-        return self._cached_outbox_stats
+        with self._outbox_stats_lock:
+            self._cached_outbox_stats = self.actor_store.get_pending_outbox_stats()
+            self._outbox_stats_refreshed_at = time.monotonic()
+            return self._cached_outbox_stats
 
     def delivery_health(self) -> dict[str, Any]:
         pending, oldest = self.cached_outbox_stats()
@@ -746,6 +762,7 @@ class AutoOrgLangGraphEngine:
                     emitted = deepcopy(ob["envelope"])
                     emitted["receiver_commit_only"] = True
                     emitted["__depth"] = parent_depth + 1
+                    emitted["__emit_effect"] = True
                     queue.append(emitted)
                 elif ob["kind"] == "escalate":
                     self.escalations.append(f"{ob['role_name']}:{ekey}:{ob['reason']}")
@@ -780,7 +797,9 @@ class AutoOrgLangGraphEngine:
                 else:
                     raise ValueError(f"Unknown actor effect {ob['kind']!r}")
             finally:
-                delivery_metrics().record_effect_latency(time.monotonic() - eff_t0, self.org_name, eff_kind)
+                # `emit` effect latency is measured around the queued receiver hop in `dispatch_node`.
+                if ob["kind"] != "emit":
+                    delivery_metrics().record_effect_latency(time.monotonic() - eff_t0, self.org_name, eff_kind)
         queue.extend({**deepcopy(envelope), "receiver_commit_only": True, "__depth": parent_depth + 1} for envelope in batch["replay_envelopes"])
         if source is not None:
             for item in queue[first_queued:]:
@@ -1076,12 +1095,20 @@ class AutoOrgLangGraphEngine:
             cascade_max_depth = 0
             cascade_exceeded = False
             hop_span_cm: Any = None
+            hop_emit_t0: float | None = None
+
+            def _close_hop(exc_info: tuple[Any, Any, Any] = (None, None, None)) -> None:
+                nonlocal hop_span_cm, hop_emit_t0
+                if hop_emit_t0 is not None:
+                    delivery_metrics().record_effect_latency(time.monotonic() - hop_emit_t0, self.org_name, "emit_message")
+                    hop_emit_t0 = None
+                if hop_span_cm is not None:
+                    hop_span_cm.__exit__(*exc_info)
+                    hop_span_cm = None
 
             try:
                 while queue:
-                    if hop_span_cm is not None:
-                        hop_span_cm.__exit__(None, None, None)
-                        hop_span_cm = None
+                    _close_hop()
                     if pending_approvals and queue[0].get("__ack_batch"):
                         break
                     raw = queue.pop(0)
@@ -1116,16 +1143,24 @@ class AutoOrgLangGraphEngine:
                     hop_depth = int(raw.get("__depth") or 1)
                     if hop_depth > cascade_max_depth:
                         cascade_max_depth = hop_depth
-                    if (self._verified_max_mailboxes is not None
-                            and hop_depth > self._verified_max_mailboxes
+                    active_max_mb = self._verified_max_mailboxes
+                    if target in self.kernel.actors and self._draining_bundles:
+                        with self._upgrade_lock:
+                            actor_def = self.kernel.actors[target]
+                            pinned_entry = self._draining_bundles.get(f"{target}::{actor_instance_key(actor_def, raw['payload'])}")
+                            if pinned_entry is not None:
+                                active_max_mb = self._extract_verified_max_mailboxes(pinned_entry[0])
+                    if (active_max_mb is not None
+                            and hop_depth > active_max_mb
                             and not cascade_exceeded):
                         cascade_exceeded = True
                         self._record_flight(corr_id, target, "CASCADE_BOUND_EXCEEDED",
-                                            f"depth={hop_depth} exceeds verified MaxMailboxes={self._verified_max_mailboxes}")
+                                            f"depth={hop_depth} exceeds verified MaxMailboxes={active_max_mb}")
                     target_kind = ("actor" if target in self.kernel.actors
                                    else "agent" if target in self.kernel.agents
                                    else "external" if target == "External"
                                    else "unknown")
+                    hop_emit_t0 = time.monotonic() if raw.get("__emit_effect") else None
                     hop_span_cm = self.telemetry.start_span("org.delivery", {
                         "org.name": self.org_name,
                         "org.correlation_id": corr_id,
@@ -1180,6 +1215,7 @@ class AutoOrgLangGraphEngine:
                                 emitted, escalated = self.agent_runner.run_agent(
                                     corr_id, raw["sender"], ag, raw["msg_type"], raw["payload"], inbound_envelope_id=raw["envelope_id"],
                                     ingress_thread_waiter=thread_waiter,
+                                    on_waiter_delta=self._inc_delivery_waiters,
                                 )
                         finally:
                             if thread_waiter is not None:
@@ -1430,8 +1466,7 @@ class AutoOrgLangGraphEngine:
                         continue
                     raise ValueError(f"Unknown delivery target {target!r}")
             finally:
-                if hop_span_cm is not None:
-                    hop_span_cm.__exit__(None, None, None)
+                _close_hop(sys.exc_info())
                 if cascade_max_depth > 0:
                     delivery_metrics().record_cascade_depth(cascade_max_depth, self.org_name)
 

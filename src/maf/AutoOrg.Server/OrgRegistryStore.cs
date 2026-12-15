@@ -583,6 +583,9 @@ public sealed class NamespacedActorStateStore(string orgId, IActorStateStore inn
 
     public Task ReleaseBatchClaimAsync(string actorName, string key, string batchId, string owner, CancellationToken ct = default)
         => inner.ReleaseBatchClaimAsync(Prefix(actorName), key, batchId, owner, ct);
+
+    public Task<OutboxBacklogStats> GetPendingOutboxStatsAsync(string? actorPrefix = null, CancellationToken ct = default)
+        => inner.GetPendingOutboxStatsAsync(actorPrefix is null ? _prefix : Prefix(actorPrefix), ct);
 }
 
 public sealed class NamespacedReminderStore(string orgId, IReminderStore inner) : IReminderStore
@@ -590,6 +593,7 @@ public sealed class NamespacedReminderStore(string orgId, IReminderStore inner) 
     private readonly string _prefix = $"{orgId}::";
     private string Prefix(string actorName) => $"{_prefix}{actorName}";
     public TimeSpan SafetyReconcileInterval => inner.SafetyReconcileInterval;
+    public TimeSpan LeaseDuration { get => inner.LeaseDuration; set => inner.LeaseDuration = value; }
 
     public Task ScheduleAsync(string actorName, string key, string reminderName, string correlationId, TimeSpan after, TimeSpan? every = null, CancellationToken ct = default)
         => inner.ScheduleAsync(Prefix(actorName), key, reminderName, correlationId, after, every, ct);
@@ -608,6 +612,9 @@ public sealed class NamespacedReminderStore(string orgId, IReminderStore inner) 
             .Select(t => t with { ActorName = t.ActorName[_prefix.Length..] })
             .ToList();
     }
+
+    public Task CompleteAsync(DueReminderTick tick, CancellationToken ct = default)
+        => inner.CompleteAsync(tick with { ActorName = Prefix(tick.ActorName) }, ct);
 
     public async Task<IReadOnlyList<ScheduledReminderInfo>> ListActiveAsync(string? actorPrefix = null, CancellationToken ct = default)
     {

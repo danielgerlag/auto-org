@@ -51,7 +51,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
     private readonly ConcurrentDictionary<string, byte> _deliveringBatches = new(StringComparer.Ordinal);
     private readonly AsyncLocal<Queue<Func<Task>>?> _activeLocalQueue = new();
     // Agent emits made while a persisted batch flushes; drained before that batch is acknowledged.
-    private readonly AsyncLocal<Queue<OrgEnvelope>?> _batchAgentEmits = new();
+    private readonly AsyncLocal<Queue<(OrgEnvelope Envelope, int ParentDepth)>?> _batchAgentEmits = new();
     private readonly AsyncLocal<bool> _forwardingIngressRoot = new();
     private readonly AsyncLocal<bool> _forwardingInboxRoot = new();
     // Set while an inbox needs forwarded hops to answer only after the owner's whole cascade drained.
@@ -137,7 +137,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         ActorStore is InMemoryActorStateStore mem ? mem.GetPendingOutboxStatsSnapshot() : _cachedOutboxStats;
     public async Task<OutboxBacklogStats> RefreshOutboxStatsAsync(CancellationToken ct = default)
     {
-        var stats = await ActorStore.GetPendingOutboxStatsAsync(ct).ConfigureAwait(false);
+        var stats = await ActorStore.GetPendingOutboxStatsAsync(ct: ct).ConfigureAwait(false);
         _cachedOutboxStats = stats;
         return stats;
     }
@@ -531,6 +531,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
 
             _bundle = nextBundle;
             _spec = nextBundle.Spec;
+            _verifiedMaxMailboxes = ExtractVerifiedMaxMailboxes(nextBundle);
             _kernel = new OrgStepKernel(_spec, _config.TunableOverrides);
             var (nextTierPricing, nextToolPricing) = BuildPricingMaps(_spec, _config);
             Budgets.UpdateRules(_spec.Budgets, nextTierPricing, nextToolPricing);
@@ -617,10 +618,17 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
 
     private void EnqueueForCorrelation(OrgEnvelope env, CancellationToken ct)
     {
+        int parentDepth = _currentHopDepth.Value;
         if (_batchAgentEmits.Value is { } batchEmits)
-            batchEmits.Enqueue(env);
+            batchEmits.Enqueue((env, parentDepth));
         else
-            _activeLocalQueue.Value!.Enqueue(() => DispatchEnvelopeAsync(env, ct));
+            _activeLocalQueue.Value!.Enqueue(async () =>
+            {
+                int saved = _currentHopDepth.Value;
+                _currentHopDepth.Value = parentDepth;
+                try { await DispatchEnvelopeAsync(env, ct).ConfigureAwait(false); }
+                finally { _currentHopDepth.Value = saved; }
+            });
     }
 
     public async Task SubmitExternalAsync(
@@ -650,10 +658,15 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         // Each call owns its drain so callbacks never wait on their caller's correlation lock.
         var prev = _activeLocalQueue.Value;
         var prevBatchEmits = _batchAgentEmits.Value;
+        var prevCascade = _cascade.Value;
+        var prevDepth = _currentHopDepth.Value;
+        var cascade = prevCascade ?? new CascadeState();
         var local = new Queue<Func<Task>>();
         local.Enqueue(() => DispatchEnvelopeAsync(env, ct, receiverCommitOnly ? [] : null, ingressRoot));
         _activeLocalQueue.Value = local;
         _batchAgentEmits.Value = null;
+        _cascade.Value = cascade;
+        _currentHopDepth.Value = 0;
         try
         {
             while (local.TryDequeue(out var next)) await next().ConfigureAwait(false);
@@ -662,6 +675,10 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         {
             _activeLocalQueue.Value = prev;
             _batchAgentEmits.Value = prevBatchEmits;
+            _currentHopDepth.Value = prevDepth;
+            _cascade.Value = prevCascade;
+            if (prevCascade is null && cascade.MaxDepth > 0)
+                OrgTelemetry.CascadeDepth.Record(cascade.MaxDepth, new KeyValuePair<string, object?>("org.name", _spec.Name));
         }
     }
 
@@ -687,6 +704,9 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         var prevBatchEmits = _batchAgentEmits.Value;
         var prevHandoff = _handoff.Value;
         var prevTally = _deliveryTally.Value;
+        var prevCascade = _cascade.Value;
+        var prevDepth = _currentHopDepth.Value;
+        var cascade = prevCascade ?? new CascadeState();
         var local = new Queue<Func<Task>>();
         local.Enqueue(() => DispatchEnvelopeAsync(env, ct, pending));
         _activeLocalQueue.Value = local;
@@ -694,6 +714,8 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         _handoff.Value = handoff;
         _deliveryTally.Value = tally;
         _inboxRoot.Value = root;
+        _cascade.Value = cascade;
+        _currentHopDepth.Value = 0;
         if (awaitForwardedCascade) _awaitForwardedCascade.Value = true;
         try
         {
@@ -705,6 +727,10 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
             _batchAgentEmits.Value = prevBatchEmits;
             _handoff.Value = prevHandoff;
             _deliveryTally.Value = prevTally;
+            _currentHopDepth.Value = prevDepth;
+            _cascade.Value = prevCascade;
+            if (prevCascade is null && cascade.MaxDepth > 0)
+                OrgTelemetry.CascadeDepth.Record(cascade.MaxDepth, new KeyValuePair<string, object?>("org.name", _spec.Name));
         }
         var outcome = handoff.Outcome ?? InboxOutcome.Committed;
         // A redelivered root is ignored here, but the delivery that committed it may still own undelivered batches.
@@ -722,7 +748,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
     }
 
     private static string ActorKeyFor(ActorDecl actor, IReadOnlyDictionary<string, object?> payload)
-        => actor.KeyBy is not null && payload.TryGetValue(actor.KeyBy.Name, out var kv) && kv is not null ? kv.ToString()! : "__singleton__";
+        => OrgStepKernel.ResolveEntityKey(actor, payload);
 
     /// <summary>
     /// Delivers the outbox batches a handoff left pending, in order, under the usual batch leases. Returns false when
@@ -772,7 +798,12 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         _currentHopDepth.Value = hopDepth;
         cascade.RecordDepth(hopDepth);
 
-        if (_verifiedMaxMailboxes is int maxMb && hopDepth > maxMb && cascade.TryMarkBoundExceeded())
+        int? activeMaxMailboxes = _verifiedMaxMailboxes;
+        if (_actors.TryGetValue(env.Target, out var actorForBound)
+            && _drainingInstances.TryGetValue($"{actorForBound.Name}::{ActorKeyFor(actorForBound, env.Payload)}", out var pinnedForBound))
+            activeMaxMailboxes = ExtractVerifiedMaxMailboxes(pinnedForBound.Bundle);
+
+        if (activeMaxMailboxes is int maxMb && hopDepth > maxMb && cascade.TryMarkBoundExceeded())
             RecordFlight(env.CorrelationId, env.Target, "CASCADE_BOUND_EXCEEDED",
                 $"depth={hopDepth} exceeds verified MaxMailboxes={maxMb}");
 
@@ -1139,7 +1170,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
     {
         var due = await Reminders.ClaimDueAsync(ct: ct).ConfigureAwait(false);
         foreach (var tick in due)
-            await DispatchReminderTickAsync(tick, ct).ConfigureAwait(false);
+            await ReminderScheduler.DispatchTickAsync(Reminders, DispatchReminderTickAsync, tick, ct).ConfigureAwait(false);
         return due.Count;
     }
 
@@ -1290,8 +1321,11 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
     private async Task DeliverBatchAsync(ActorDecl actor, string key, ActorDeliveryBatch batch, CancellationToken ct)
     {
         var previousQueue = _activeLocalQueue.Value;
+        var prevCascade = _cascade.Value;
+        var cascade = prevCascade ?? new CascadeState();
         var queue = previousQueue ?? new Queue<Func<Task>>();
         _activeLocalQueue.Value = queue;
+        if (prevCascade is null) _cascade.Value = cascade;
         try
         {
             List<(ActorDecl Actor, string Key, ActorDeliveryBatch Batch)> descendants = [];
@@ -1314,14 +1348,19 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
                 {
                     // Losing the lease cancels this token: the new holder owns the remaining effects and the ack.
                     var leaseCt = lease.Token;
-                    var agentEmits = new Queue<OrgEnvelope>();
+                    var agentEmits = new Queue<(OrgEnvelope Envelope, int ParentDepth)>();
                     _batchAgentEmits.Value = agentEmits;
                     await FlushOutboxAsync(batch.CorrelationId, actor, key, batch, leaseCt, descendants).ConfigureAwait(false);
                     foreach (var envelope in batch.ReplayEnvelopes)
                         await DispatchEnvelopeAsync(envelope, leaseCt, descendants).ConfigureAwait(false);
                     // Agent emits live only in memory, so hand each to its receiver before the ack makes the batch unrecoverable.
                     while (agentEmits.TryDequeue(out var emitted))
-                        await DispatchEnvelopeAsync(emitted, leaseCt, descendants).ConfigureAwait(false);
+                    {
+                        int savedDepth = _currentHopDepth.Value;
+                        _currentHopDepth.Value = emitted.ParentDepth;
+                        try { await DispatchEnvelopeAsync(emitted.Envelope, leaseCt, descendants).ConfigureAwait(false); }
+                        finally { _currentHopDepth.Value = savedDepth; }
+                    }
                     await ActorStore.AcknowledgeAsync(actor.Name, key, batch.BatchId, leaseCt).ConfigureAwait(false);
                     lease.MarkAcknowledged();
                 }
@@ -1350,7 +1389,16 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
             if (previousQueue is null)
                 while (queue.TryDequeue(out var next)) await next().ConfigureAwait(false);
         }
-        finally { _activeLocalQueue.Value = previousQueue; }
+        finally
+        {
+            _activeLocalQueue.Value = previousQueue;
+            if (prevCascade is null)
+            {
+                _cascade.Value = null;
+                if (cascade.MaxDepth > 0)
+                    OrgTelemetry.CascadeDepth.Record(cascade.MaxDepth, new KeyValuePair<string, object?>("org.name", _spec.Name));
+            }
+        }
     }
 
     /// <summary>

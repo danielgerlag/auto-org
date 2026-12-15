@@ -337,24 +337,23 @@ public static class ApplianceHostBuilder
         }
 
         // The reaper finishes batches whose deliverer crashed; the inbox relies on it after every handoff.
-        if (engine.ActorStore.IsDistributed || rendezvousEnabled || inbox is not null)
+        bool recoverOutboxes = engine.ActorStore.IsDistributed || rendezvousEnabled || inbox is not null;
+        _ = Task.Run(async () =>
         {
-            _ = Task.Run(async () =>
+            while (!app.Lifetime.ApplicationStopping.IsCancellationRequested)
             {
-                while (!app.Lifetime.ApplicationStopping.IsCancellationRequested)
+                try
                 {
-                    try
-                    {
-                        await Task.Delay(TimeSpan.FromSeconds(2), app.Lifetime.ApplicationStopping).ConfigureAwait(false);
-                        currentIngressPod.Value = options.PodIp;
-                        await engine.RefreshOutboxStatsAsync(app.Lifetime.ApplicationStopping).ConfigureAwait(false);
+                    await Task.Delay(TimeSpan.FromSeconds(2), app.Lifetime.ApplicationStopping).ConfigureAwait(false);
+                    currentIngressPod.Value = options.PodIp;
+                    await engine.RefreshOutboxStatsAsync(app.Lifetime.ApplicationStopping).ConfigureAwait(false);
+                    if (recoverOutboxes)
                         await engine.RecoverStaleDistributedOutboxesAsync(TimeSpan.FromSeconds(3), app.Lifetime.ApplicationStopping).ConfigureAwait(false);
-                    }
-                    catch (OperationCanceledException) { break; }
-                    catch { /* retry next tick */ }
                 }
-            });
-        }
+                catch (OperationCanceledException) { break; }
+                catch { /* retry next tick */ }
+            }
+        });
 
         // Hot-reload watcher for dev `--spec ... --watch`
         var latestRawSource = rawSource;
@@ -1068,7 +1067,8 @@ public static class ApplianceHostBuilder
             podIp = options.PodIp,
             podName = options.PodName,
             ingress = ServerJsonHelpers.IngressHealth(engine.IngressAdmission, inbox),
-            delivery = ServerJsonHelpers.DeliveryHealth(engine)
+            // Orleans actor outboxes live inside per-grain storage rather than the facade engine's ActorStore.
+            delivery = new { pendingBatches = (long?)null, oldestPendingAgeSec = (double?)null, waiters = engine.DeliveryWaiters }
         }));
 
         app.MapGet("/ring", async (HttpContext ctx, IGrainFactory grains) =>
@@ -1135,8 +1135,7 @@ public static class ApplianceHostBuilder
             {
                 if (actor is not null)
                 {
-                    var key = actor.KeyBy is not null && payload.TryGetValue(actor.KeyBy.Name, out var kv) && kv is not null
-                        ? kv.ToString()! : "__singleton__";
+                    var key = OrgStepKernel.ResolveEntityKey(actor, payload);
 
                     var dto = new OrleansEnvelopeDto
                     {
@@ -1445,9 +1444,9 @@ internal sealed class DeclarativeOrleansEffectHost(
             case "emit":
                 if (_actors.TryGetValue(item.TargetOrTool, out var targetActor))
                 {
-                    string targetKey = "__singleton__";
-                    if (targetActor.KeyBy is not null && item.ArgsJson.TryGetValue(targetActor.KeyBy.Name, out var kj))
-                        targetKey = ServerJsonHelpers.DeserializeScalar(kj)?.ToString() ?? "__singleton__";
+                    var targetKey = targetActor.KeyBy is not null && item.ArgsJson.TryGetValue(targetActor.KeyBy.Name, out var kj)
+                        ? OrgStepKernel.ResolveEntityKeyFromValue(targetActor, ServerJsonHelpers.DeserializeScalar(kj))
+                        : OrgStepKernel.SingletonKey;
                     var nextDto = new OrleansEnvelopeDto
                     {
                         EnvelopeId = string.IsNullOrWhiteSpace(item.IdempotencyKey) ? $"em_{Guid.NewGuid():N}"[..16] : item.IdempotencyKey,

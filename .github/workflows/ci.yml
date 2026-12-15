@@ -252,22 +252,20 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - rid: linux-x64
-            os: ubuntu-latest
-            smoke: "true"
-          - rid: linux-arm64
-            os: ubuntu-latest
-            smoke: "false"
-          - rid: osx-arm64
-            os: macos-latest
-            smoke: "true"
-          - rid: osx-x64
-            os: macos-latest
-            smoke: "false"
-          - rid: win-x64
-            os: windows-latest
-            smoke: "true"
+        include: ${{ fromJSON(
+          github.event_name == 'pull_request' &&
+          '[
+            {"rid":"linux-x64","os":"ubuntu-latest","smoke":"true"},
+            {"rid":"linux-arm64","os":"ubuntu-latest","smoke":"false"},
+            {"rid":"win-x64","os":"windows-latest","smoke":"true"}
+          ]' ||
+          '[
+            {"rid":"linux-x64","os":"ubuntu-latest","smoke":"true"},
+            {"rid":"linux-arm64","os":"ubuntu-latest","smoke":"false"},
+            {"rid":"osx-arm64","os":"macos-latest","smoke":"true"},
+            {"rid":"osx-x64","os":"macos-latest","smoke":"false"},
+            {"rid":"win-x64","os":"windows-latest","smoke":"true"}
+          ]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4

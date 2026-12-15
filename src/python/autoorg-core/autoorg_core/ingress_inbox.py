@@ -27,7 +27,7 @@ import weakref
 
 from .ingress_admission import compute_retry_after_sec
 from .value_types import OrgValueTypeError, coerce_payload
-from .kernel import OrgAclDeniedError, OrgContractViolationError, OrgEnvelope
+from .kernel import OrgAclDeniedError, OrgContractViolationError, OrgEnvelope, actor_instance_key
 
 _log = logging.getLogger(__name__)
 
@@ -123,9 +123,7 @@ def ingress_lane(ir: dict[str, Any], target: str, payload: dict[str, Any], envel
     if actor is not None:
         if actor.get("isStateless"):
             return encode_length_prefixed(FREE_KIND, envelope_id)
-        key_by = actor.get("keyBy")
-        key = canonical_key(payload.get(key_by["name"])) if key_by else None
-        return encode_length_prefixed(ACTOR_KIND, target, SINGLETON if key is None else key)
+        return encode_length_prefixed(ACTOR_KIND, target, actor_instance_key(actor, payload))
     agent = next((a for a in ir.get("agents") or [] if a.get("name") == target), None)
     if agent is not None:
         thread = agent_thread_key(agent.get("threadByField"), payload, correlation_id)

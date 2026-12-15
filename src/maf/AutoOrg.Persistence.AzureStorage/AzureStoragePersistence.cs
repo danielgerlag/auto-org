@@ -434,6 +434,20 @@ public sealed class AzureTableActorStateStore : IActorStateStore
 
     public Task ReleaseBatchClaimAsync(string actorName, string key, string batchId, string owner, CancellationToken ct = default)
         => _leases.ReleaseAsync(actorName, key, batchId, owner, ct);
+
+    public async Task<OutboxBacklogStats> GetPendingOutboxStatsAsync(string? actorPrefix = null, CancellationToken ct = default)
+    {
+        long count = 0;
+        DateTimeOffset? oldest = null;
+        await foreach (var entity in _table.QueryAsync<TableEntity>(select: ["PayloadJson"], cancellationToken: ct))
+        {
+            var payload = entity.GetString("PayloadJson");
+            if (string.IsNullOrWhiteSpace(payload)) continue;
+            ActorStateCodec.AccumulatePendingBatchStats(payload, actorPrefix, ref count, ref oldest);
+        }
+        double age = oldest is { } o ? Math.Max(0, (DateTimeOffset.UtcNow - o).TotalSeconds) : 0;
+        return new OutboxBacklogStats(count, age);
+    }
 }
 
 /// <summary>

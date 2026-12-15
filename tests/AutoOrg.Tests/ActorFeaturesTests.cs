@@ -778,6 +778,8 @@ public sealed class ActorFeaturesTests
             Assert.Equal("Watch", tick.ActorName);
             Assert.Equal("K9", tick.Key);
             Assert.Equal("ab12", tick.ScheduleId);
+            await interopStore.CompleteAsync(tick);
+            Assert.Empty(await interopStore.ListActiveAsync());
 
             // 6. Graceful shutdown drain regression: DisposeAsync must finish dispatching all already-claimed ticks!
             var drainStore = new InMemoryReminderStore();

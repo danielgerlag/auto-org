@@ -441,11 +441,11 @@ public static class ControlPlaneHostBuilder
                     await Task.Delay(TimeSpan.FromSeconds(2), app.Lifetime.ApplicationStopping).ConfigureAwait(false);
                     currentIngressPod.Value = options.PodIp;
                     foreach (var m in mounted.Values)
+                    {
+                        await m.Engine.RefreshOutboxStatsAsync(app.Lifetime.ApplicationStopping).ConfigureAwait(false);
                         if (m.Engine.ActorStore.IsDistributed || router is not null || m.Inbox is not null)
-                        {
-                            await m.Engine.RefreshOutboxStatsAsync(app.Lifetime.ApplicationStopping).ConfigureAwait(false);
                             await m.Engine.RecoverStaleDistributedOutboxesAsync(TimeSpan.FromSeconds(3), app.Lifetime.ApplicationStopping).ConfigureAwait(false);
-                        }
+                    }
                 }
                 catch (OperationCanceledException) { break; }
                 catch { }

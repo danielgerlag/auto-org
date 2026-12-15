@@ -65,8 +65,9 @@ public interface IActorStateStore
         => Task.CompletedTask;
     /// <summary>
     /// Cheap backlog summary (count + oldest pending batch age) for metrics and `/healthz` without running a full JSON scan.
+    /// When <paramref name="actorPrefix"/> is non-null, only actors whose stored name starts with that prefix are counted.
     /// </summary>
-    Task<OutboxBacklogStats> GetPendingOutboxStatsAsync(CancellationToken ct = default)
+    Task<OutboxBacklogStats> GetPendingOutboxStatsAsync(string? actorPrefix = null, CancellationToken ct = default)
         => Task.FromResult(default(OutboxBacklogStats));
 }
 
@@ -177,29 +178,44 @@ public sealed class ConditionalBatchLeases(IBatchLeaseRecords records, TimeProvi
 
 public sealed class InMemoryActorStateStore : IActorStateStore
 {
-    private readonly ConcurrentDictionary<(string, string), string> _store = new();
-    private readonly ConcurrentDictionary<(string, string, string), DateTimeOffset> _pendingBatches = new();
+    private readonly object _gate = new();
+    private readonly Dictionary<(string, string), string> _store = new();
+    private readonly Dictionary<(string Actor, string Key, string BatchId), DateTimeOffset> _pendingBatches = new();
     private readonly BatchLeaseTable _leases = new();
     public string Capabilities => "volatile; single-writer turns; atomic state/batch mutation; at-least-once delivery";
     public Task<IReadOnlyList<ActorPersistedEntry>> LoadAllAsync(IReadOnlyDictionary<string, ActorDecl> actors, CancellationToken ct = default)
-        => Task.FromResult<IReadOnlyList<ActorPersistedEntry>>(_store.Values.Select(s => ActorStateCodec.DeserializeEntry(s, actors))
+    {
+        string[] snapshot;
+        lock (_gate) snapshot = [.. _store.Values];
+        return Task.FromResult<IReadOnlyList<ActorPersistedEntry>>(snapshot.Select(s => ActorStateCodec.DeserializeEntry(s, actors))
             .OfType<ActorPersistedEntry>().ToArray());
+    }
     public Task<ActorPersistedEntry?> LoadOneAsync(string actorName, string key, ActorDecl actor, CancellationToken ct = default)
-        => Task.FromResult(_store.TryGetValue((actorName, key), out var raw) ? ActorStateCodec.DeserializeEntry(raw, actor) : null);
+    {
+        string? raw;
+        lock (_gate) _store.TryGetValue((actorName, key), out raw);
+        return Task.FromResult(raw is not null ? ActorStateCodec.DeserializeEntry(raw, actor) : null);
+    }
     public Task CommitAsync(string actorName, string key, ActorInstanceState state, ActorDeliveryBatch? batch = null, CancellationToken ct = default)
     {
-        _store.AddOrUpdate((actorName, key),
-            _ => ActorStateCodec.SerializeEntry(new(actorName, key, state, batch is null ? [] : [batch])),
-            (_, raw) => ActorStateCodec.Merge(raw, actorName, key, state, batch));
-        if (batch is not null)
-            _pendingBatches[(actorName, key, batch.BatchId)] = batch.CreatedAtUtc;
+        lock (_gate)
+        {
+            _store[(actorName, key)] = _store.TryGetValue((actorName, key), out var raw)
+                ? ActorStateCodec.Merge(raw, actorName, key, state, batch)
+                : ActorStateCodec.SerializeEntry(new(actorName, key, state, batch is null ? [] : [batch]));
+            if (batch is not null)
+                _pendingBatches[(actorName, key, batch.BatchId)] = batch.CreatedAtUtc;
+        }
         return Task.CompletedTask;
     }
     public Task AcknowledgeAsync(string actorName, string key, string batchId, CancellationToken ct = default)
     {
-        while (_store.TryGetValue((actorName, key), out var raw))
-            if (_store.TryUpdate((actorName, key), ActorStateCodec.RemoveBatch(raw, batchId), raw)) break;
-        _pendingBatches.TryRemove((actorName, key, batchId), out _);
+        lock (_gate)
+        {
+            if (_store.TryGetValue((actorName, key), out var raw))
+                _store[(actorName, key)] = ActorStateCodec.RemoveBatch(raw, batchId);
+            _pendingBatches.Remove((actorName, key, batchId));
+        }
         _leases.Release(actorName, key, batchId);
         return Task.CompletedTask;
     }
@@ -210,20 +226,25 @@ public sealed class InMemoryActorStateStore : IActorStateStore
         _leases.Release(actorName, key, batchId, owner);
         return Task.CompletedTask;
     }
-    public OutboxBacklogStats GetPendingOutboxStatsSnapshot()
+    public OutboxBacklogStats GetPendingOutboxStatsSnapshot(string? actorPrefix = null)
     {
         long count = 0;
         DateTimeOffset? oldest = null;
-        foreach (var created in _pendingBatches.Values)
+        lock (_gate)
         {
-            count++;
-            if (oldest is null || created < oldest.Value) oldest = created;
+            foreach (var (k, created) in _pendingBatches)
+            {
+                if (actorPrefix is not null && !k.Actor.StartsWith(actorPrefix, StringComparison.Ordinal))
+                    continue;
+                count++;
+                if (oldest is null || created < oldest.Value) oldest = created;
+            }
         }
         double age = oldest is { } ts ? Math.Max(0, (DateTimeOffset.UtcNow - ts).TotalSeconds) : 0;
         return new OutboxBacklogStats(count, age);
     }
-    public Task<OutboxBacklogStats> GetPendingOutboxStatsAsync(CancellationToken ct = default)
-        => Task.FromResult(GetPendingOutboxStatsSnapshot());
+    public Task<OutboxBacklogStats> GetPendingOutboxStatsAsync(string? actorPrefix = null, CancellationToken ct = default)
+        => Task.FromResult(GetPendingOutboxStatsSnapshot(actorPrefix));
 }
 
 public sealed class JsonDirActorStateStore : IActorStateStore
@@ -282,7 +303,7 @@ public sealed class JsonDirActorStateStore : IActorStateStore
         LeaseTable.Release(actorName, key, batchId, owner);
         return Task.CompletedTask;
     }
-    public Task<OutboxBacklogStats> GetPendingOutboxStatsAsync(CancellationToken ct = default)
+    public Task<OutboxBacklogStats> GetPendingOutboxStatsAsync(string? actorPrefix = null, CancellationToken ct = default)
     {
         long count = 0;
         DateTimeOffset? oldest = null;
@@ -291,17 +312,7 @@ public sealed class JsonDirActorStateStore : IActorStateStore
             ct.ThrowIfCancellationRequested();
             string raw;
             lock (Gates.GetOrAdd(file, _ => new())) raw = File.ReadAllText(file);
-            using var doc = JsonDocument.Parse(raw);
-            if (!doc.RootElement.TryGetProperty("pending_batches", out var pb) || pb.ValueKind != JsonValueKind.Array) continue;
-            foreach (var b in pb.EnumerateArray())
-            {
-                count++;
-                if (b.TryGetProperty("created_at_utc", out var c) && c.ValueKind == JsonValueKind.String
-                    && DateTimeOffset.TryParse(c.GetString(), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var ts))
-                {
-                    if (oldest is null || ts < oldest.Value) oldest = ts;
-                }
-            }
+            ActorStateCodec.AccumulatePendingBatchStats(raw, actorPrefix, ref count, ref oldest);
         }
         double age = oldest is { } o ? Math.Max(0, (DateTimeOffset.UtcNow - o).TotalSeconds) : 0;
         return Task.FromResult(new OutboxBacklogStats(count, age));
@@ -312,6 +323,27 @@ public sealed class JsonDirActorStateStore : IActorStateStore
 
 public static class ActorStateCodec
 {
+    public static void AccumulatePendingBatchStats(string rawJson, string? actorPrefix, ref long count, ref DateTimeOffset? oldest)
+    {
+        using var doc = JsonDocument.Parse(rawJson);
+        if (actorPrefix is not null
+            && (!doc.RootElement.TryGetProperty("actor_name", out var an)
+                || an.ValueKind != JsonValueKind.String
+                || !(an.GetString()?.StartsWith(actorPrefix, StringComparison.Ordinal) ?? false)))
+            return;
+        if (!doc.RootElement.TryGetProperty("pending_batches", out var pb) || pb.ValueKind != JsonValueKind.Array)
+            return;
+        foreach (var b in pb.EnumerateArray())
+        {
+            count++;
+            if (b.TryGetProperty("created_at_utc", out var c) && c.ValueKind == JsonValueKind.String
+                && DateTimeOffset.TryParse(c.GetString(), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var ts))
+            {
+                if (oldest is null || ts < oldest.Value) oldest = ts;
+            }
+        }
+    }
+
     public static string Digest(params string[] values)
     {
         using var stream = new MemoryStream();

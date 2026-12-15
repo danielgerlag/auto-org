@@ -78,10 +78,12 @@ Each hop is wrapped in an `org.delivery` span. When a cascade's hop depth exceed
 `/healthz` includes a `delivery` block summarizing pod-local delivery pressure and outbox backlog:
 
 ```json
-"delivery": {
-  "pendingBatches": 0,
-  "oldestPendingAgeSec": 0,
-  "waiters": 0
+{
+  "delivery": {
+    "pendingBatches": 0,
+    "oldestPendingAgeSec": 0,
+    "waiters": 0
+  }
 }
 ```
 
