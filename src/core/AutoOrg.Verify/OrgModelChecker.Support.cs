@@ -132,6 +132,209 @@ public static partial class OrgModelChecker
         return (outputs, false);
     }
 
+    /// <summary>
+    /// Sound dead-tunable rule for one decision: if every handler that can call the decision is on a singleton or
+    /// `Id`-keyed actor (with no literal `emit` creating new keys), and each such handler is guarded before its `decide`
+    /// by a monotonic `Bool` state flag (only ever assigned `true`), then once every instance of those actors has at
+    /// least one of its guarding flags `true` (and no suspended turn remains), the decision can never be evaluated again
+    /// and its tunables can be dropped from `WorldState.Tunables` without changing any reachable behavior.
+    /// </summary>
+    private sealed record DeadTunableCaller(string ActorName, ActorHandler Handler, IReadOnlyList<string> MonotonicStopFlags);
+
+    private static Dictionary<string, IReadOnlyList<DeadTunableCaller>> BuildDeadTunableRules(OrgSpec spec, VerifyDecl verify, Dictionary<string, MsgDecl> msgs)
+    {
+        var rules = new Dictionary<string, IReadOnlyList<DeadTunableCaller>>(StringComparer.Ordinal);
+        var activeDecisions = CollectActiveDecisionTunables(spec).Select(t => t.DecisionName).Distinct(StringComparer.Ordinal).ToList();
+        if (activeDecisions.Count == 0) return rules;
+
+        var decByName = spec.Decisions.ToDictionary(d => d.Name, StringComparer.Ordinal);
+        // Map each decision to every decision it can reach (itself + protocol inner chain).
+        HashSet<string> Calls(string decName)
+        {
+            var seen = new HashSet<string>(StringComparer.Ordinal) { decName };
+            var cur = decName;
+            while (decByName.TryGetValue(cur, out var d) && d.Protocol?.ApproversDecisionName is { } inner && seen.Add(inner))
+                cur = inner;
+            return seen;
+        }
+
+        // Actors that might receive a dynamically constructed string literal as their Id key are excluded conservatively.
+        var initialKeysByActor = spec.Actors.ToDictionary(
+            a => a.Name,
+            a => ResolveBoundedActorKeys(a, verify, msgs).ToHashSet(StringComparer.Ordinal),
+            StringComparer.Ordinal);
+        var dynamicKeyActors = new HashSet<string>(StringComparer.Ordinal);
+        void ScanEmits(IReadOnlyList<ActorStmt> stmts)
+        {
+            foreach (var s in stmts)
+            {
+                if (s is IfStmt ifs) { ScanEmits(ifs.ThenBranch); ScanEmits(ifs.ElseBranch); continue; }
+                if (s is not EmitStmt em) continue;
+                foreach (var tgt in em.Targets)
+                {
+                    var ta = spec.Actors.FirstOrDefault(a => a.Name == tgt);
+                    if (ta?.KeyBy is null) continue;
+                    if (!msgs.TryGetValue(em.MsgType, out var md)) { dynamicKeyActors.Add(tgt); continue; }
+                    int ki = md.Fields.ToList().FindIndex(f => f.Name == ta.KeyBy.Name);
+                    if (ki >= 0 && ki < em.Args.Count && em.Args[ki] is LiteralExpr { Value: string lit } && !initialKeysByActor[tgt].Contains(lit))
+                        dynamicKeyActors.Add(tgt);
+                }
+            }
+        }
+        foreach (var a in spec.Actors)
+            foreach (var h in a.Handlers)
+                ScanEmits(h.Body);
+
+        // Per actor: Bool state fields that are never assigned anything other than `true`.
+        var monotonicFlags = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+        foreach (var a in spec.Actors)
+        {
+            var bools = a.StateFields.Where(f => f.TypeName == "Bool").Select(f => f.Name).ToHashSet(StringComparer.Ordinal);
+            void ScanAssigns(IReadOnlyList<ActorStmt> stmts)
+            {
+                foreach (var s in stmts)
+                {
+                    switch (s)
+                    {
+                        case AssignStmt asgn when bools.Contains(asgn.TargetField) && asgn.Value is not LiteralExpr { Value: true }:
+                            bools.Remove(asgn.TargetField);
+                            break;
+                        case IfStmt ifs:
+                            ScanAssigns(ifs.ThenBranch);
+                            ScanAssigns(ifs.ElseBranch);
+                            break;
+                    }
+                }
+            }
+            foreach (var h in a.Handlers) ScanAssigns(h.Body);
+            monotonicFlags[a.Name] = bools;
+        }
+
+        static bool StmtsCall(IReadOnlyList<ActorStmt> stmts, string targetDec, Func<string, HashSet<string>> calls)
+        {
+            foreach (var s in stmts)
+            {
+                if (s is LetDecideStmt ld && calls(ld.DecisionName).Contains(targetDec)) return true;
+                if (s is IfStmt ifs && (StmtsCall(ifs.ThenBranch, targetDec, calls) || StmtsCall(ifs.ElseBranch, targetDec, calls))) return true;
+            }
+            return false;
+        }
+
+        static void CollectNegatedFlags(Expr e, HashSet<string> mono, List<string> into)
+        {
+            switch (e)
+            {
+                case BinaryExpr { Op: "&&" } b:
+                    CollectNegatedFlags(b.Left, mono, into);
+                    CollectNegatedFlags(b.Right, mono, into);
+                    break;
+                case UnaryExpr { Op: "!", Operand: IdentExpr id } when mono.Contains(id.Name):
+                    into.Add(id.Name);
+                    break;
+                case BinaryExpr { Op: "==", Left: IdentExpr id1, Right: LiteralExpr { Value: false } } when mono.Contains(id1.Name):
+                    into.Add(id1.Name);
+                    break;
+                case BinaryExpr { Op: "==", Left: LiteralExpr { Value: false }, Right: IdentExpr id2 } when mono.Contains(id2.Name):
+                    into.Add(id2.Name);
+                    break;
+            }
+        }
+
+        foreach (var decName in activeDecisions)
+        {
+            var callers = new List<DeadTunableCaller>();
+            bool eligible = true;
+            foreach (var a in spec.Actors)
+            {
+                foreach (var h in a.Handlers)
+                {
+                    if (!StmtsCall(h.Body, decName, Calls)) continue;
+                    if ((a.KeyBy is not null && a.KeyBy.TypeName != "Id") || dynamicKeyActors.Contains(a.Name))
+                    {
+                        eligible = false;
+                        break;
+                    }
+                    // Collect monotonic `!flag` guards appearing at top-level before any call to `decName`.
+                    var stopFlags = new List<string>();
+                    foreach (var s in h.Body)
+                    {
+                        if (s is RequireStmt rq)
+                            CollectNegatedFlags(rq.Condition, monotonicFlags[a.Name], stopFlags);
+                        else if (StmtsCall([s], decName, Calls))
+                            break;
+                    }
+                    if (stopFlags.Count == 0)
+                    {
+                        eligible = false;
+                        break;
+                    }
+                    callers.Add(new DeadTunableCaller(a.Name, h, stopFlags.Distinct(StringComparer.Ordinal).ToList()));
+                }
+                if (!eligible) break;
+            }
+            if (eligible && callers.Count > 0)
+                rules[decName] = callers;
+        }
+        return rules;
+    }
+
+    private static IReadOnlyDictionary<string, double> PruneDeadTunables(CheckerContext ctx, WorldState state)
+    {
+        if (state.Tunables.Count == 0 || ctx.DeadTunableRules.Count == 0)
+            return state.Tunables;
+
+        HashSet<string>? deadDecisions = null;
+        foreach (var (decName, callers) in ctx.DeadTunableRules)
+        {
+            var prefix = decName + "#";
+            bool hasBound = false;
+            foreach (var k in state.Tunables.Keys)
+                if (k.StartsWith(prefix, StringComparison.Ordinal)) { hasBound = true; break; }
+            if (!hasBound) continue;
+
+            bool allDead = true;
+            foreach (var c in callers)
+            {
+                if (state.SuspendedTurns.Any(st => st.Session.Actor.Name == c.ActorName && ReferenceEquals(st.Session.Handler, c.Handler)))
+                {
+                    allDead = false;
+                    break;
+                }
+                if (!state.ActorStates.TryGetValue(c.ActorName, out var byKey) || byKey.Count == 0)
+                {
+                    allDead = false;
+                    break;
+                }
+                foreach (var inst in byKey.Values)
+                {
+                    bool stopped = false;
+                    foreach (var flag in c.MonotonicStopFlags)
+                    {
+                        if (inst.Fields.TryGetValue(flag, out var fv) && fv is true)
+                        {
+                            stopped = true;
+                            break;
+                        }
+                    }
+                    if (!stopped) { allDead = false; break; }
+                }
+                if (!allDead) break;
+            }
+            if (allDead) (deadDecisions ??= new HashSet<string>(StringComparer.Ordinal)).Add(decName);
+        }
+
+        if (deadDecisions is null) return state.Tunables;
+
+        var pruned = new Dictionary<string, double>(StringComparer.Ordinal);
+        foreach (var (k, v) in state.Tunables)
+        {
+            int hash = k.IndexOf('#');
+            if (hash > 0 && deadDecisions.Contains(k[..hash])) continue;
+            pruned[k] = v;
+        }
+        return pruned.Count == 0 ? WorldState.EmptyTunables : pruned;
+    }
+
     private static IReadOnlyDictionary<string, double>? ExtractDecisionTunables(
         DecisionDecl dec,
         IReadOnlyDictionary<string, double> stateTunables,

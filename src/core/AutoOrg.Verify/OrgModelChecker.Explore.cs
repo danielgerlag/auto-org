@@ -414,12 +414,29 @@ public static partial class OrgModelChecker
         {
             var sb = new StringBuilder(1024);
             var steps = new List<VerificationStep>();
+            var allTunables = new Dictionary<string, double>(StringComparer.Ordinal);
+            void CollectStepTunables(Successor s)
+            {
+                foreach (var (tk, tv) in s.Next.Tunables) allTunables[tk] = tv;
+                var effects = s.Event switch
+                {
+                    ActorTurnEvent ate => ate.Effects,
+                    ActorResumeEvent are => are.Effects,
+                    TickEvent tke => tke.Effects,
+                    _ => null
+                };
+                if (effects is not null)
+                    foreach (var e in effects)
+                        if (e.Tunables is not null)
+                            foreach (var (tk, tv) in e.Tunables) allTunables[tk] = tv;
+            }
             var cur = initial;
             foreach (var (_, to, cls) in path)
             {
                 var target = g.Fp[to];
                 var match = Expand(ctx, cur).FirstOrDefault(s => s.Failure is null && s.FairClass == cls && Fingerprint(ctx, plan, s.Next, sb) == target)
                     ?? throw new InvalidOperationException("Counterexample reconstruction diverged from the explored state graph.");
+                CollectStepTunables(match);
                 steps.Add(AttachTraceContext(MakeStep(match), cur, match.Next, match.Guards, ctx.Spec, ctx.Verify));
                 cur = match.Next;
             }
@@ -429,10 +446,11 @@ public static partial class OrgModelChecker
                 var target = Fingerprint(ctx, plan, failing.Next, sb);
                 var match = Expand(ctx, cur).FirstOrDefault(s => s.FailureKind == failing.FailureKind && Fingerprint(ctx, plan, s.Next, sb) == target)
                     ?? throw new InvalidOperationException("Counterexample reconstruction diverged from the explored state graph.");
+                CollectStepTunables(match);
                 steps.Add(AttachTraceContext(MakeStep(match), cur, match.Next, match.Guards, ctx.Spec, ctx.Verify));
                 cur = match.Next;
             }
-            return (steps, cur.Tunables);
+            return (steps, allTunables.Count > 0 ? allTunables : WorldState.EmptyTunables);
         }
         finally
         {

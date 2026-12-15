@@ -21,6 +21,7 @@ public static partial class OrgModelChecker
         public required Dictionary<string, ToolDecl> Tools { get; init; }
         public required ValueDomains Domains { get; init; }
         public required Dictionary<string, (string DecisionName, int Index, TunableExpr Expr)> TunableByKey { get; init; }
+        public required Dictionary<string, IReadOnlyList<DeadTunableCaller>> DeadTunableRules { get; init; }
         public int MaxStates { get; set; } = int.MaxValue;
         public int MaxMailbox { get; init; }
         public int MaxAgentSteps { get; init; }
@@ -133,6 +134,7 @@ public static partial class OrgModelChecker
             Tools = spec.Tools.ToDictionary(t => t.Name, StringComparer.Ordinal),
             Domains = ValueDomains.For(spec, verify),
             TunableByKey = CollectActiveDecisionTunables(spec).ToDictionary(t => t.Key, t => (t.DecisionName, t.Index, t.Expr), StringComparer.Ordinal),
+            DeadTunableRules = BuildDeadTunableRules(spec, verify, spec.Messages.ToDictionary(m => m.Name, StringComparer.Ordinal)),
             MaxMailbox = IntBound(verify, "MaxMailboxes", VerificationDefaults.MaxMailboxes),
             MaxAgentSteps = IntBound(verify, "MaxAgentSteps", VerificationDefaults.MaxAgentSteps),
             MaxRepeatTicks = IntBound(verify, "MaxRepeatTicks", VerificationDefaults.MaxRepeatTicks),
@@ -394,6 +396,7 @@ public static partial class OrgModelChecker
             {
                 var blocked = run.PreTurn.Clone();
                 blocked.Tunables = stateTunables;
+                blocked.Tunables = PruneDeadTunables(ctx, blocked);
                 blocked.CorrelationCostUsd = Math.Round(blocked.CorrelationCostUsd + extraCost, 6);
                 Emit(ctx, run, blocked, $"{desc} [guard-blocked]", effects, TurnOutcome.GuardBlocked, guards, successors);
                 break;
@@ -430,6 +433,7 @@ public static partial class OrgModelChecker
                 double cost = extraCost;
                 next.ActorStates[run.Actor.Name][run.Key] = new Instance(c.NewState.Fields);
                 ApplyOutbox(ctx, next, run.Actor, run.Key, c.Outbox, ref cost);
+                next.Tunables = PruneDeadTunables(ctx, next);
                 next.CorrelationCostUsd = Math.Round(next.CorrelationCostUsd + cost, 6);
                 Emit(ctx, run, next, desc, effects, TurnOutcome.Committed, guards, successors);
                 break;
