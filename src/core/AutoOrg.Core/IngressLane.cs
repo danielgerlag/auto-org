@@ -1,4 +1,6 @@
+using System.Buffers.Binary;
 using System.Globalization;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Encodings.Web;
@@ -31,13 +33,19 @@ public static class IngressLane
     };
 
     /// <summary>Derives the lane for an envelope addressed to <paramref name="target"/>. Throws for a target the spec does not declare.</summary>
-    public static string For(OrgSpec spec, string target, IReadOnlyDictionary<string, object?> payload, string envelopeId, string correlationId)
+    public static string For(OrgSpec spec, string target, IReadOnlyDictionary<string, object?> payload, string envelopeId, string correlationId, int laneConcurrency = 1)
     {
         var actor = spec.Actors.FirstOrDefault(a => string.Equals(a.Name, target, StringComparison.Ordinal));
         if (actor is not null)
         {
             if (actor.IsStateless) return EncodeLengthPrefixed(FreeKind, envelopeId);
             var key = actor.KeyBy is not null && payload.TryGetValue(actor.KeyBy.Name, out var kv) ? CanonicalKey(kv) : null;
+            if (laneConcurrency > 1 && (actor.IsReentrant || actor.Handlers.Any(h => h.IsReentrant)))
+            {
+                var hash = SHA256.HashData(Encoding.UTF8.GetBytes(envelopeId));
+                var slot = BinaryPrimitives.ReadUInt32BigEndian(hash) % (uint)laneConcurrency;
+                return EncodeLengthPrefixed(ActorKind, target, key ?? Singleton, slot.ToString(CultureInfo.InvariantCulture));
+            }
             return EncodeLengthPrefixed(ActorKind, target, key ?? Singleton);
         }
 

@@ -11,9 +11,16 @@ namespace AutoOrg.Runtime.Orleans;
 public sealed record OrleansInboxSettings(IngressInboxOptions Options, TimeSpan CallTimeout, string PodId = "");
 
 /// <summary>How a lane head ended: <see cref="Failed"/> entries are not retried (target removed, ACL, contract, ensures, budget).</summary>
-public sealed record IngressExecution(string Outcome, bool Failed = false, string? Error = null, string? ExecutedPod = null)
+public sealed record IngressExecution(
+    string Outcome,
+    bool Failed = false,
+    string? Error = null,
+    string? ExecutedPod = null,
+    Func<CancellationToken, Task>? DeferredFlush = null)
 {
     public static IngressExecution Completed(string outcome, string? executedPod = null) => new(outcome, ExecutedPod: executedPod);
+    public static IngressExecution HandedOff(string outcome, string? executedPod, Func<CancellationToken, Task> deferredFlush)
+        => new(outcome, ExecutedPod: executedPod, DeferredFlush: deferredFlush);
     public static IngressExecution Fail(string outcome, string error) => new(outcome, Failed: true, Error: error);
 }
 
@@ -428,7 +435,7 @@ public sealed class IngressLaneGrain(
                     return;
                 }
                 _inflight = null;
-                var final = Finish(LeasedHead(head), inflight.Run);
+                var (final, deferredFlush) = Finish(LeasedHead(head), inflight.Run);
 
                 // The finished head stays in the lane, flagged, until its receipt durably records it.
                 await _lock.WaitAsync();
@@ -445,6 +452,28 @@ public sealed class IngressLaneGrain(
                 finally { _lock.Release(); }
                 // A retry's receipt is best effort: its next attempt records it again.
                 if (final.Status == InboxStatus.Queued) await RecordAsync(final);
+                if (deferredFlush is not null)
+                {
+                    await ReleaseFinishedHeadAsync(final);
+                    var envelopeId = final.EnvelopeId;
+                    var receipt = Receipt(envelopeId);
+                    var retention = settings.Options.DedupRetention;
+                    _ = Task.Run(async () =>
+                    {
+                        var ok = false;
+                        try
+                        {
+                            await deferredFlush(CancellationToken.None).ConfigureAwait(false);
+                            ok = true;
+                        }
+                        catch
+                        {
+                            // Flush failed; outbox remains durable in grain state for retry/reaper.
+                        }
+                        try { await receipt.CompleteAsync(ok, retention).ConfigureAwait(false); } catch { }
+                    });
+                    continue;
+                }
                 Report();
             }
         }
@@ -571,29 +600,35 @@ public sealed class IngressLaneGrain(
         }
     }
 
-    /// <summary>The lane entry after <paramref name="run"/> (finished) ended: completed, failed, a retry, or dead.</summary>
-    private InboxEntry Finish(InboxEntry head, Task<IngressExecution> run)
+    /// <summary>The lane entry after <paramref name="run"/> (finished) ended: completed, handed off, failed, a retry, or dead.</summary>
+    private (InboxEntry Entry, Func<CancellationToken, Task>? DeferredFlush) Finish(InboxEntry head, Task<IngressExecution> run)
     {
         var o = settings.Options;
         if (run.IsCompletedSuccessfully)
         {
             var exec = run.Result;
             var now = Now;
-            return exec.Failed
-                ? head with { Status = InboxStatus.Failed, Outcome = exec.Outcome, LastError = exec.Error, CompletedAtUtc = now, ExpiresAtUtc = now + o.DedupRetention }
-                : head with
+            if (exec.Failed)
+                return (head with { Status = InboxStatus.Failed, Outcome = exec.Outcome, LastError = exec.Error, CompletedAtUtc = now, ExpiresAtUtc = now + o.DedupRetention }, null);
+            if (exec.DeferredFlush is not null)
+                return (head with
                 {
-                    Status = InboxStatus.Completed, Outcome = exec.Outcome, ExecutedPod = exec.ExecutedPod ?? settings.PodId, LastError = null,
-                    OutputsComplete = true, HandedOffAtUtc = now, CompletedAtUtc = now, ExpiresAtUtc = now + o.DedupRetention
-                };
+                    Status = InboxStatus.HandedOff, Outcome = exec.Outcome, ExecutedPod = exec.ExecutedPod ?? settings.PodId, LastError = null,
+                    OutputsComplete = false, HandedOffAtUtc = now
+                }, exec.DeferredFlush);
+            return (head with
+            {
+                Status = InboxStatus.Completed, Outcome = exec.Outcome, ExecutedPod = exec.ExecutedPod ?? settings.PodId, LastError = null,
+                OutputsComplete = true, HandedOffAtUtc = now, CompletedAtUtc = now, ExpiresAtUtc = now + o.DedupRetention
+            }, null);
         }
         var ex = run.Exception?.GetBaseException() ?? new OperationCanceledException();
-        if (ex is LaneActivationLostException) return Dead(head, ex.Message);
+        if (ex is LaneActivationLostException) return (Dead(head, ex.Message), null);
         var error = ex is TimeoutException ? $"No answer within {settings.CallTimeout.TotalSeconds:0.###}s." : ex.Message;
-        if (head.Attempts >= o.MaxAttempts) return Dead(head, error);
+        if (head.Attempts >= o.MaxAttempts) return (Dead(head, error), null);
         // Full jitter: uniform in [0, min(max, min × 2^(attempt-1))].
         var cap = Math.Min(o.RetryBackoffMax.TotalSeconds, o.RetryBackoffMin.TotalSeconds * Math.Pow(2, Math.Max(0, head.Attempts - 1)));
-        return head with { Status = InboxStatus.Queued, NextAttemptAtUtc = Now + TimeSpan.FromSeconds(Random.Shared.NextDouble() * cap), LastError = error };
+        return (head with { Status = InboxStatus.Queued, NextAttemptAtUtc = Now + TimeSpan.FromSeconds(Random.Shared.NextDouble() * cap), LastError = error }, null);
     }
 
     private InboxEntry Dead(InboxEntry head, string error)

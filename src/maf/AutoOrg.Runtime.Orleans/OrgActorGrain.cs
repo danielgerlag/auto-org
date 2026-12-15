@@ -46,9 +46,19 @@ public sealed class OrleansActorRecord
     [Id(8)] public long ReminderTickSeq { get; set; }
 }
 
+[GenerateSerializer]
+public sealed class OrleansCommitResult
+{
+    [Id(0)] public string Outcome { get; set; } = "";
+    [Id(1)] public bool HasPendingWork { get; set; }
+    [Id(2)] public List<OrleansEnvelopeDto> UnstashedToReplay { get; set; } = [];
+}
+
 public interface IOrgActorGrain : IGrainWithStringKey
 {
     Task<string> ReceiveEnvelopeAsync(OrleansEnvelopeDto envelope);
+    Task<OrleansCommitResult> CommitEnvelopeAsync(OrleansEnvelopeDto envelope);
+    Task FlushAndReplayAsync(List<OrleansEnvelopeDto> unstashedToReplay);
     Task<int> FlushPendingOutboxAsync();
     Task<OrleansActorRecord> InspectStateAsync();
     Task TriggerReminderForTestAsync(string reminderName);
@@ -101,6 +111,20 @@ public static class OrleansOrgRouter
         if (actor.IsReentrant)
             return grains.GetGrain<IOrgReentrantActorGrain>($"{actor.Name}::{entityKey}").ReceiveEnvelopeAsync(dto);
         return grains.GetGrain<IOrgActorGrain>($"{actor.Name}::{entityKey}").ReceiveEnvelopeAsync(dto);
+    }
+
+    public static Task<OrleansCommitResult> CommitAsync(IGrainFactory grains, ActorDecl actor, string entityKey, OrleansEnvelopeDto dto)
+    {
+        if (actor.IsReentrant)
+            return grains.GetGrain<IOrgReentrantActorGrain>($"{actor.Name}::{entityKey}").CommitEnvelopeAsync(dto);
+        return grains.GetGrain<IOrgActorGrain>($"{actor.Name}::{entityKey}").CommitEnvelopeAsync(dto);
+    }
+
+    public static Task FlushAndReplayAsync(IGrainFactory grains, ActorDecl actor, string entityKey, List<OrleansEnvelopeDto> unstashedToReplay)
+    {
+        if (actor.IsReentrant)
+            return grains.GetGrain<IOrgReentrantActorGrain>($"{actor.Name}::{entityKey}").FlushAndReplayAsync(unstashedToReplay);
+        return grains.GetGrain<IOrgActorGrain>($"{actor.Name}::{entityKey}").FlushAndReplayAsync(unstashedToReplay);
     }
 }
 
@@ -189,12 +213,21 @@ public abstract class OrgActorGrainBase(
 
     public async Task<string> ReceiveEnvelopeAsync(OrleansEnvelopeDto dto)
     {
+        var commit = await CommitEnvelopeAsync(dto);
+        if (commit.HasPendingWork)
+            await FlushAndReplayAsync(commit.UnstashedToReplay);
+        return commit.Outcome;
+    }
+
+    public async Task<OrleansCommitResult> CommitEnvelopeAsync(OrleansEnvelopeDto dto)
+    {
         var (actorName, entityKey, decl) = ResolveIdentity();
         var currentState = RehydrateState(decl);
 
         var env = new OrgEnvelope(
             dto.EnvelopeId, dto.CorrelationId, dto.Sender, dto.Target, dto.MsgType,
-            OrleansWire.DecodePayload(_activeBundle.Spec, dto.MsgType, dto.PayloadJson));
+            OrleansWire.DecodePayload(_activeBundle.Spec, dto.MsgType, dto.PayloadJson),
+            dto.InboxRootEnvelopeId);
 
         string? approvalGateId = null;
         if (dto.MsgType == "ApprovalGranted"
@@ -206,7 +239,7 @@ public abstract class OrgActorGrainBase(
                 && string.Equals(resolved, "TIMED_OUT", StringComparison.Ordinal))
             {
                 await effectHost.OnTurnExecutedAsync(dto.CorrelationId, actorName, entityKey, dto.MsgType, "ApprovalGateExpired");
-                return "ApprovalGateExpired";
+                return new OrleansCommitResult { Outcome = "ApprovalGateExpired" };
             }
         }
 
@@ -228,13 +261,14 @@ public abstract class OrgActorGrainBase(
         switch (step)
         {
             case DuplicateEnvelopeIgnored:
-                // Even on duplicate redelivery, drain any crashed pending outbox!
-                if (storage.State.PendingOutbox.Count > 0)
-                    await FlushPendingOutboxAsync();
-                return "DuplicateIgnored";
+                return new OrleansCommitResult
+                {
+                    Outcome = "DuplicateIgnored",
+                    HasPendingWork = storage.State.PendingOutbox.Count > 0
+                };
 
             case GuardBlocked:
-                return "GuardBlocked";
+                return new OrleansCommitResult { Outcome = "GuardBlocked" };
 
             case ContractViolation cv:
                 throw new OrgSecurityViolationException($"{cv.Code}: {cv.Detail}");
@@ -245,7 +279,7 @@ public abstract class OrgActorGrainBase(
                 storage.State.ProcessedEnvelopeIds = stashed.UpdatedState.ProcessedEnvelopeIds;
                 storage.State.StashedEnvelopes = stashed.UpdatedState.StashedEnvelopes.Select(ToEnvelopeDto).ToList();
                 await storage.WriteStateAsync();
-                return "Stashed";
+                return new OrleansCommitResult { Outcome = "Stashed" };
 
             case Committed committed:
                 // Phase 2A: Persist NewState + ProcessedEnvelopeId + PendingOutbox ATOMICALLY BEFORE external side effects!
@@ -289,18 +323,27 @@ public abstract class OrgActorGrainBase(
                         CancelOrleansTimer(ctOut.TimerName);
                 }
 
-                // Phase 2B: Flush persisted Outbox (if this crashes, WriteStateAsync already committed safely for replay!)
-                await FlushPendingOutboxAsync();
-
-                // Phase 2C: Replay any unstashed envelopes whose condition may now be satisfied!
-                foreach (var unstashed in committed.UnstashedToReplay)
-                    await ReceiveEnvelopeAsync(ToEnvelopeDto(unstashed));
-
-                return "Committed";
+                var replay = committed.UnstashedToReplay.Select(ToEnvelopeDto).ToList();
+                return new OrleansCommitResult
+                {
+                    Outcome = "Committed",
+                    HasPendingWork = storage.State.PendingOutbox.Count > 0 || replay.Count > 0,
+                    UnstashedToReplay = replay
+                };
 
             default:
-                return step.GetType().Name;
+                return new OrleansCommitResult { Outcome = step.GetType().Name };
         }
+    }
+
+    public async Task FlushAndReplayAsync(List<OrleansEnvelopeDto> unstashedToReplay)
+    {
+        // Phase 2B: Flush persisted Outbox (if this crashes, WriteStateAsync already committed safely for replay!)
+        await FlushPendingOutboxAsync();
+
+        // Phase 2C: Replay any unstashed envelopes whose condition may now be satisfied!
+        foreach (var unstashed in unstashedToReplay)
+            await ReceiveEnvelopeAsync(unstashed);
     }
 
     public async Task<int> FlushPendingOutboxAsync()
@@ -474,7 +517,8 @@ public abstract class OrgActorGrainBase(
         var fields = OrgValueTypes.CoerceFields(OrleansWire.Decode(storage.State.FieldsJson), decl.StateFields);
         var stashed = storage.State.StashedEnvelopes.Select(d => new OrgEnvelope(
             d.EnvelopeId, d.CorrelationId, d.Sender, d.Target, d.MsgType,
-            OrleansWire.DecodeStoredPayload(_activeBundle.Spec, d.MsgType, d.PayloadJson))).ToList();
+            OrleansWire.DecodeStoredPayload(_activeBundle.Spec, d.MsgType, d.PayloadJson),
+            d.InboxRootEnvelopeId)).ToList();
         return new ActorInstanceState(fields, new HashSet<string>(storage.State.ProcessedEnvelopeIds, StringComparer.Ordinal), stashed);
     }
 
@@ -485,7 +529,8 @@ public abstract class OrgActorGrainBase(
         Sender = env.Sender,
         Target = env.Target,
         MsgType = env.MsgType,
-        PayloadJson = SerializeFields(env.Payload.ToDictionary(k => k.Key, k => k.Value, StringComparer.Ordinal))
+        PayloadJson = SerializeFields(env.Payload.ToDictionary(k => k.Key, k => k.Value, StringComparer.Ordinal)),
+        InboxRootEnvelopeId = env.RootEnvelopeId
     };
 
     private static TimeSpan ParseSlaDuration(string? sla)

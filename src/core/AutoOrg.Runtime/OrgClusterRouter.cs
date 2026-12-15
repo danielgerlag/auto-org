@@ -175,11 +175,12 @@ public sealed class OrgClusterRouter
                     target = envelope.Target,
                     msgType = envelope.MsgType,
                     payload = envelope.Payload,
+                    rootEnvelopeId = envelope.RootEnvelopeId ?? inboxRootEnvelopeId,
                     receiverCommitOnly,
                     ingressRoot,
                     awaitCascade,
                     inboxRoot,
-                    inboxRootEnvelopeId,
+                    inboxRootEnvelopeId = envelope.RootEnvelopeId ?? inboxRootEnvelopeId,
                     ingressPod,
                     routedBy = _selfPeerId
                 });

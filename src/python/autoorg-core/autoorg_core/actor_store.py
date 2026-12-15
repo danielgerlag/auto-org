@@ -41,7 +41,17 @@ def _json_fields(fields: dict[str, Any]) -> dict[str, Any]:
 
 
 def _envelope_wire(e: OrgEnvelope) -> dict[str, Any]:
-    return to_json_value(asdict(e))
+    wire = {
+        "envelope_id": e.envelope_id,
+        "correlation_id": e.correlation_id,
+        "sender": e.sender,
+        "target": e.target,
+        "msg_type": e.msg_type,
+        "payload": e.payload,
+    }
+    if e.root_envelope_id is not None:
+        wire["root_envelope_id"] = e.root_envelope_id
+    return to_json_value(wire)
 
 
 def _serialize_state(state: ActorInstanceState) -> dict[str, Any]:
@@ -80,7 +90,18 @@ def _decode_envelope(raw: dict[str, Any]) -> OrgEnvelope:
             raise ValueError(f"Envelope {name} must be a string")
     if not isinstance(raw["payload"], dict):
         raise ValueError("Envelope payload must be an object")
-    return OrgEnvelope(**deepcopy(raw))
+    root_id = raw.get("root_envelope_id")
+    if root_id is not None and not isinstance(root_id, str):
+        raise ValueError("Envelope root_envelope_id must be a string")
+    return OrgEnvelope(
+        envelope_id=raw["envelope_id"],
+        correlation_id=raw["correlation_id"],
+        sender=raw["sender"],
+        target=raw["target"],
+        msg_type=raw["msg_type"],
+        payload=deepcopy(raw["payload"]),
+        root_envelope_id=root_id,
+    )
 
 
 @dataclass
@@ -176,6 +197,7 @@ def materialize_batch(
     if not outbox and not replay:
         return None
     batch_id = "batch_" + identity_digest("autoorg.batch.v1", org_name, actor_name, key, envelope.envelope_id)
+    root_id = envelope.root_envelope_id
     effects = []
     for ordinal, item in enumerate(outbox):
         effect_id = "effect_" + identity_digest("autoorg.effect.v1", batch_id, str(ordinal))
@@ -187,12 +209,12 @@ def materialize_batch(
                           tool_name=item["tool"], op_name=item["op"], args=to_json_value(item["args"]))
         elif kind == "emit":
             effect["envelope"] = _envelope_wire(OrgEnvelope("emit_" + digest, envelope.correlation_id,
-                                                            actor_name, item["target"], item["msg_type"], item["payload"]))
+                                                            actor_name, item["target"], item["msg_type"], item["payload"], root_id))
         elif kind == "request_approval":
             effect.update(role_name=item["role"], bound_hash=item["bound_hash"],
-                          approved_envelope=asdict(OrgEnvelope(
+                          approved_envelope=_envelope_wire(OrgEnvelope(
                               "approval_" + digest, envelope.correlation_id, item["role"], actor_name,
-                              "ApprovalGranted", {key_field or "task_id": key, "role": item["role"], "payload_hash": item["bound_hash"]})))
+                              "ApprovalGranted", {key_field or "task_id": key, "role": item["role"], "payload_hash": item["bound_hash"]}, root_id)))
         elif kind == "escalate":
             effect.update(role_name=item["role"], reason=item["reason"])
         elif kind in ("append_memory", "curate_memory"):

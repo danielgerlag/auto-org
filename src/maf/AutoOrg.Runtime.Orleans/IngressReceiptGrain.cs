@@ -32,6 +32,7 @@ public interface IIngressReceiptGrain : IGrainWithStringKey
 {
     Task<IngressAdmitReply> AdmitAsync(string entryJson, int maxLaneDepth);
     Task RecordAsync(string entryJson);
+    Task<bool> CompleteAsync(bool outputsComplete, TimeSpan retention);
     Task<string?> GetAsync();
     Task<bool> RequeueAsync();
     Task<bool> CancelAsync(TimeSpan retention);
@@ -123,6 +124,22 @@ public sealed class IngressReceiptGrain(
         if (InboxStatus.IsTerminal(entry.Status)) await ScheduleExpiryAsync(entry);
         if ((previous?.Status == InboxStatus.Dead) != (entry.Status == InboxStatus.Dead))
             _ = ScopeGrain.ReportDeadAsync(entry.EnvelopeId, entry.Status == InboxStatus.Dead);
+    }
+
+    public async Task<bool> CompleteAsync(bool outputsComplete, TimeSpan retention)
+    {
+        if (Entry is not { Status: InboxStatus.HandedOff } current) return false;
+        var now = InboxEntryCodec.Truncate(DateTimeOffset.UtcNow);
+        var completed = current with
+        {
+            Status = InboxStatus.Completed,
+            OutputsComplete = outputsComplete,
+            CompletedAtUtc = now,
+            ExpiresAtUtc = now + retention
+        };
+        await WriteAsync(InboxEntryCodec.Serialize(completed));
+        await ScheduleExpiryAsync(completed);
+        return true;
     }
 
     public Task<string?> GetAsync() => Task.FromResult(storage.State.EntryJson);

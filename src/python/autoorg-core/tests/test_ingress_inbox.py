@@ -131,9 +131,17 @@ def test_ingress_bindings_validate_the_inbox_block_like_dotnet():
     for bad in ({"inbox": "maybe"}, {"inbox": True}, {"mode": "fast"}, {"lane_release": "never"}, {"on_poison": "drop"},
                 {"max_lane_depth": 0}, {"lease_sec": 0}, {"retry_backoff_sec": [5, 1]}, {"retry_backoff_sec": 3},
                 {"require_idempotency_key": "yes"}, {"sync_wait_sec": -1}, {"bogus": 1},
-                {"targets": {"X": {"lane_concurrency": 2}}}, {"targets": {"X": {"weight": 2}}}):
+                {"targets": {"X": {"lane_concurrency": 0}}}, {"targets": {"X": {"weight": 2}}}):
         with pytest.raises(OrgBindingsValidationError):
             validate_bindings_config({"ingress": bad})
+    # lane_concurrency > 1 is allowed for reentrant actors and rejected for non-reentrant ones.
+    reentrant_bundle = {"ir": {"decisions": [], "actors": [
+        {"name": "Fast", "isReentrant": True, "keyBy": {"name": "id"}},
+        {"name": "Serial", "isReentrant": False, "keyBy": {"name": "id"}},
+    ]}}
+    validate_bindings_config({"ingress": {"targets": {"Fast": {"lane_concurrency": 4}}}}, reentrant_bundle)
+    with pytest.raises(OrgBindingsValidationError):
+        validate_bindings_config({"ingress": {"targets": {"Serial": {"lane_concurrency": 2}}}}, reentrant_bundle)
 
 
 def test_prefer_header_resolves_the_wait():
@@ -939,3 +947,84 @@ def test_dispatcher_registers_parked_approval_gates_and_hands_off_pending_batche
         assert inbox.wait_for_terminal("G-1", 10).status == InboxStatus.COMPLETED
     assert engine.delivered[0].pending == [("Keyed", "K", batch)]
     assert seen == [("c-G-1", parked)]
+
+
+def test_issue58_reentrant_lane_concurrency_and_exact_depth_and_env_overrides(monkeypatch):
+    ir = {"actors": [{"name": "Fast", "isReentrant": True, "keyBy": {"name": "id"}}]}
+    lanes = {ingress_lane(ir, "Fast", {"id": "K1"}, f"env-{i}", "C1", lane_concurrency=4) for i in range(20)}
+    assert 1 < len(lanes) <= 4
+    assert ingress_lane(ir, "Fast", {"id": "K1"}, "env-0", "C1", lane_concurrency=4) in lanes
+
+    from autoorg_core.inbox_documents import DocumentInboxStore, InMemoryInboxDocumentStore
+    from autoorg_core.bindings import ingress_inbox_enabled
+    docs = InMemoryInboxDocumentStore()
+    a, b = DocumentInboxStore(docs), DocumentInboxStore(docs)
+    limits = InboxLimits(10, 1, exact_depth=True)
+    assert a.try_admit(entry("ExactOrg", "ed-1", "5:actor;5:Keyed;2:K1", "b1"), limits).decision == InboxAdmitDecision.ADMITTED
+    assert b.try_admit(entry("ExactOrg", "ed-2", "5:actor;5:Keyed;2:K2", "b2"), limits).decision == InboxAdmitDecision.SCOPE_FULL
+
+    monkeypatch.setenv("AORG_INGRESS_INBOX", "off")
+    assert ingress_inbox_enabled({"ingress": {"inbox": "on"}}) is False
+    monkeypatch.setenv("AORG_INGRESS_MODE", "async")
+    assert IngressInboxOptions.from_bindings({"mode": "sync"}).async_by_default is True
+
+
+def test_issue58_python_inbox_telemetry_spans_and_internal_deliver_endpoint():
+    from contextlib import contextmanager
+    from urllib.error import HTTPError
+    from urllib.request import Request, urlopen
+    from autoorg_core.ingress import OrgHttpIngressServer
+
+    spans: list[tuple[str, dict]] = []
+
+    class RecordingSpan:
+        def __init__(self, attrs):
+            self.attrs = attrs
+        def set_attribute(self, k, v):
+            self.attrs[k] = v
+
+    class RecordingTelemetry:
+        @contextmanager
+        def start_span(self, name, attributes=None):
+            attrs = dict(attributes or {})
+            spans.append((name, attrs))
+            yield RecordingSpan(attrs)
+
+    forwarded: list[dict] = []
+    engine = FakeEngine(lambda env: IngressHandoff(InboxOutcome.COMMITTED, root_envelope_id=env.envelope_id))
+    engine.telemetry = RecordingTelemetry()
+    engine.deliver_forwarded = lambda fwd, inbox=None: (forwarded.append(fwd), InboxOutcome.COMMITTED)[1]
+
+    with IngressInbox(engine, InMemoryInboxStore(), {"inbox": "on"}) as inbox:
+        admit(inbox, "tel-1", "K")
+        inbox.start()
+        assert inbox.wait_for_terminal("tel-1", 10).status == InboxStatus.COMPLETED
+    span_names = [name for name, _ in spans]
+    assert "org.ingress.admit" in span_names
+    assert "org.ingress.dispatch" in span_names
+    assert "org.ingress.cascade" in span_names
+
+    srv = OrgHttpIngressServer(engine, port=0, inbox_bindings={"inbox": "off"}, cluster_secret="s3cr3t", pod_id="pod-py-1")
+    srv.start()
+    try:
+        payload = json.dumps({
+            "envelopeId": "fwd-1", "correlationId": "C-1", "sender": "Client",
+            "target": "Keyed", "msgType": "Kick", "payload": {"id": "K1"}, "rootEnvelopeId": "root-99",
+        }).encode("utf-8")
+        # Wrong/missing secret -> 403
+        with pytest.raises(HTTPError) as exc:
+            urlopen(Request(f"{srv.base_url}/internal/deliver", data=payload,
+                            headers={"Content-Type": "application/json"}, method="POST"), timeout=5)
+        assert exc.value.code == 403
+
+        # Valid secret -> 200 with X-AutoOrg-Executed-Pod & X-AutoOrg-Outcome
+        req = Request(f"{srv.base_url}/internal/deliver", data=payload,
+                      headers={"Content-Type": "application/json", "X-AutoOrg-Cluster-Secret": "s3cr3t"}, method="POST")
+        with urlopen(req, timeout=5) as resp:
+            assert resp.status == 200
+            assert resp.headers.get("X-AutoOrg-Executed-Pod") == "pod-py-1"
+            assert resp.headers.get("X-AutoOrg-Outcome") == InboxOutcome.COMMITTED
+        assert len(forwarded) == 1 and forwarded[0]["root_envelope_id"] == "root-99"
+    finally:
+        srv.stop()
+

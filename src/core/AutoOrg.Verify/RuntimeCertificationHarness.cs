@@ -585,7 +585,8 @@ public static class RuntimeCertificationHarness
                 ["sender"] = "Client",
                 ["target"] = "GateActor",
                 ["msgType"] = "WorkItem",
-                ["payload"] = new JsonObject { ["req_id"] = "R1", ["amount"] = 600, ["score"] = 0.75, ["flags"] = "" }
+                ["payload"] = new JsonObject { ["req_id"] = "R1", ["amount"] = 600, ["score"] = 0.75, ["flags"] = "" },
+                ["rootEnvelopeId"] = "root-work-1"
             }
         }, ct);
         bool isStashed = rStash.Ok && string.Equals(rStash.Result?["outcome"]?.GetValue<string>(), "stashed", StringComparison.OrdinalIgnoreCase);
@@ -611,8 +612,9 @@ public static class RuntimeCertificationHarness
         var unstashedArr = rReady.Result?["unstashed"]?.AsArray();
         bool unstashOk = rReady.Ok
             && string.Equals(rReady.Result?["outcome"]?.GetValue<string>(), "committed", StringComparison.OrdinalIgnoreCase)
-            && unstashedArr is { Count: 1 };
-        checks.Add(new("2.3", "Committing guard-satisfying turn drains unstashed envelopes", unstashOk, unstashOk ? "1 unstashed envelope" : $"{rReady.Result}"));
+            && unstashedArr is { Count: 1 }
+            && string.Equals(unstashedArr[0]?["rootEnvelopeId"]?.GetValue<string>(), "root-work-1", StringComparison.Ordinal);
+        checks.Add(new("2.3", "Committing guard-satisfying turn drains unstashed envelopes and preserves rootEnvelopeId", unstashOk, unstashOk ? "1 unstashed envelope (rootEnvelopeId preserved)" : $"{rReady.Result}"));
 
         // 2.4 Committed WorkItem checks canonical sorted set decision summary ({RiskLead,SecurityLead}),
         //     escaped idempotency key, extern postcondition pass, and outbox intents

@@ -424,11 +424,12 @@ public sealed class DocumentInboxStore : IInboxStore
         return next;
     }
 
-    private async Task<long> ScopeDepthAsync(string scope, CancellationToken ct)
+    private async Task<long> ScopeDepthAsync(string scope, CancellationToken ct, bool exact = false)
     {
-        lock (_scopeDepth)
-            if (_scopeDepth.TryGetValue(scope, out var cached) && _time.GetUtcNow() - cached.At < TimeSpan.FromSeconds(1))
-                return cached.Count;
+        if (!exact)
+            lock (_scopeDepth)
+                if (_scopeDepth.TryGetValue(scope, out var cached) && _time.GetUtcNow() - cached.At < TimeSpan.FromSeconds(1))
+                    return cached.Count;
         var lanes = await AllLanesAsync(scope, ct).ConfigureAwait(false);
         var count = lanes.Sum(l => l.Depth);
         lock (_scopeDepth) _scopeDepth[scope] = (count, _time.GetUtcNow());
@@ -486,7 +487,7 @@ public sealed class DocumentInboxStore : IInboxStore
 
             var lane = await ReadLaneAsync(scope, entry.LaneKey, ct).ConfigureAwait(false);
             var laneDepth = lane?.Depth ?? 0;
-            var scopeDepth = await ScopeDepthAsync(scope, ct).ConfigureAwait(false);
+            var scopeDepth = await ScopeDepthAsync(scope, ct, limits.ExactDepth).ConfigureAwait(false);
             if (laneDepth >= limits.MaxLaneDepth || scopeDepth >= limits.MaxDepth)
             {
                 if (index is not null && index.Str("owner") == owner) await DropOwnedIndexesAsync(entry, index, owner, ct).ConfigureAwait(false);

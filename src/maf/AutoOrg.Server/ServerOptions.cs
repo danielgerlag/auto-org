@@ -57,6 +57,8 @@ public sealed record AutoOrgServerOptions
     public bool Watch { get; init; }
     public bool MockTools { get; init; }
     public string? ApprovalModeOverride { get; init; } = Environment.GetEnvironmentVariable("AORG_APPROVALS"); // "interactive" | "auto" | "deferred" | "webhook"
+    public string? IngressInboxOverride { get; init; } = Environment.GetEnvironmentVariable("AORG_INGRESS_INBOX"); // "off" | "on" | "auto"
+    public string? IngressModeOverride { get; init; } = Environment.GetEnvironmentVariable("AORG_INGRESS_MODE"); // "sync" | "async"
 
     // Clustering / K8s / Azure Container Apps / ECS options (env-var friendly).
     // POD_IP is explicit. When it is unset, Program resolves ECS metadata or a routable NIC address.
@@ -147,6 +149,8 @@ public sealed record AutoOrgServerOptions
             MockTools = string.Equals(Environment.GetEnvironmentVariable("AORG_MOCK_TOOLS"), "true", StringComparison.OrdinalIgnoreCase),
             OrleansUseLocalhost = string.Equals(Environment.GetEnvironmentVariable("AORG_ORLEANS_LOCALHOST"), "true", StringComparison.OrdinalIgnoreCase),
             ApprovalModeOverride = Environment.GetEnvironmentVariable("AORG_APPROVALS"),
+            IngressInboxOverride = ParseIngressChoice(Environment.GetEnvironmentVariable("AORG_INGRESS_INBOX"), "AORG_INGRESS_INBOX", "off", "on", "auto"),
+            IngressModeOverride = ParseIngressChoice(Environment.GetEnvironmentVariable("AORG_INGRESS_MODE"), "AORG_INGRESS_MODE", "sync", "async"),
             SseHeartbeatInterval = ParseHeartbeat(Environment.GetEnvironmentVariable("AORG_SSE_HEARTBEAT_SEC"), "AORG_SSE_HEARTBEAT_SEC"),
             HealthcheckUrl = Environment.GetEnvironmentVariable("AORG_HEALTHCHECK_URL"),
         };
@@ -214,6 +218,12 @@ public sealed record AutoOrgServerOptions
                 case "--approvals":
                     opts = opts with { ApprovalModeOverride = NextVal().ToLowerInvariant() };
                     break;
+                case "--ingress-inbox":
+                    opts = opts with { IngressInboxOverride = ParseIngressChoice(NextVal(), "--ingress-inbox", "off", "on", "auto") };
+                    break;
+                case "--ingress-mode":
+                    opts = opts with { IngressModeOverride = ParseIngressChoice(NextVal(), "--ingress-mode", "sync", "async") };
+                    break;
                 case "--headless-host":
                     opts = opts with { HeadlessDnsHost = NextVal() };
                     break;
@@ -272,6 +282,25 @@ public sealed record AutoOrgServerOptions
         return port;
     }
 
+    public IngressBindingEntry ApplyIngressOverrides(IngressBindingEntry? binding)
+    {
+        var effective = binding ?? IngressBindingEntry.Default;
+        var inbox = ParseIngressChoice(IngressInboxOverride, "--ingress-inbox / AORG_INGRESS_INBOX", "off", "on", "auto");
+        var mode = ParseIngressChoice(IngressModeOverride, "--ingress-mode / AORG_INGRESS_MODE", "sync", "async");
+        if (inbox is not null) effective = effective with { Inbox = inbox };
+        if (mode is not null) effective = effective with { Mode = mode };
+        return effective;
+    }
+
+    private static string? ParseIngressChoice(string? raw, string source, params string[] allowed)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        var v = raw.Trim().ToLowerInvariant();
+        if (!allowed.Contains(v, StringComparer.Ordinal))
+            throw new ArgumentException($"Invalid value '{raw}' for {source}. Expected one of: {string.Join(", ", allowed)}.");
+        return v;
+    }
+
     private static ProofPolicy ParseProofPolicy(string raw) => raw.ToLowerInvariant() switch
     {
         "unsafe" or "unverified" => ProofPolicy.UnsafeUnverified,
@@ -308,6 +337,8 @@ public sealed record AutoOrgServerOptions
           --cluster-secret <secret>             Shared secret header (X-AutoOrg-Cluster-Secret) for /internal/deliver
           --ui                                  Serve embedded live Visualizer UI at /ui
           --watch                               Watch --spec for edits and hot-swap/migrate live
+          --ingress-inbox off|on|auto           Override [ingress].inbox (env AORG_INGRESS_INBOX)
+          --ingress-mode sync|async             Override [ingress].mode (env AORG_INGRESS_MODE)
           --mock-tools                          Auto-stub unbound tools and extern fn for local dev/offline demos
           --approvals interactive|auto|deferred|webhook  Approval handling mode
           --headless-host <dns>                 K8s headless service DNS name for Rendezvous discovery

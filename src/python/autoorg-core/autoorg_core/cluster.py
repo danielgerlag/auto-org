@@ -142,6 +142,7 @@ class OrgClusterRouter:
             if is_local:
                 return (False, self.self_peer_id)
 
+            root_env_id = envelope.get("root_envelope_id") or envelope.get("inbox_root_envelope_id")
             body = json.dumps({
                 "envelopeId": envelope["envelope_id"],
                 "correlationId": envelope["correlation_id"],
@@ -149,11 +150,12 @@ class OrgClusterRouter:
                 "target": envelope["target"],
                 "msgType": envelope["msg_type"],
                 "payload": envelope["payload"],
+                "rootEnvelopeId": root_env_id,
                 "receiverCommitOnly": bool(envelope.get("receiver_commit_only", False)),
                 "ingressRoot": bool(envelope.get("ingress_root", False)),
                 "awaitCascade": bool(envelope.get("await_cascade", False)),
                 "inboxRoot": bool(envelope.get("inbox_root", False)),
-                "inboxRootEnvelopeId": envelope.get("inbox_root_envelope_id"),
+                "inboxRootEnvelopeId": root_env_id,
                 "ingressPod": ingress_pod,
                 "routedBy": self.self_peer_id,
             }).encode("utf-8")

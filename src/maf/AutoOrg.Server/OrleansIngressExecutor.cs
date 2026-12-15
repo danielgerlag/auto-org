@@ -12,7 +12,7 @@ namespace AutoOrg.Server;
 /// receiver's outbox flush), agent targets in this silo's engine, as the synchronous Orleans ingress does. Preflight
 /// re-runs against the bundle first, so a target the bundle no longer allows fails without a retry.
 /// </summary>
-public sealed class OrleansIngressExecutor(IGrainFactory grains, OrgFabricEngine engine, string podId) : IIngressLaneExecutor
+public sealed class OrleansIngressExecutor(IGrainFactory grains, OrgFabricEngine engine, string podId, OrleansInboxSettings? settings = null) : IIngressLaneExecutor
 {
     public async Task<IngressExecution> ExecuteAsync(InboxEntry entry, CancellationToken ct)
     {
@@ -38,8 +38,21 @@ public sealed class OrleansIngressExecutor(IGrainFactory grains, OrgFabricEngine
                     Target = env.Target,
                     MsgType = env.MsgType,
                     PayloadJson = env.Payload.ToDictionary(k => k.Key, k => JsonSerializer.Serialize(k.Value), StringComparer.Ordinal),
-                    InboxRootEnvelopeId = env.EnvelopeId
+                    InboxRootEnvelopeId = env.RootEnvelopeId ?? env.EnvelopeId
                 };
+                var releaseAtCommit = settings?.Options.ReleaseAtHandoff ?? true;
+                if (!actor.IsStateless && releaseAtCommit)
+                {
+                    var commit = await OrleansOrgRouter.CommitAsync(grains, actor, key, dto).ConfigureAwait(false);
+                    if (commit.HasPendingWork)
+                    {
+                        var replay = commit.UnstashedToReplay;
+                        return IngressExecution.HandedOff(
+                            MapOutcome(commit.Outcome, actor), podId,
+                            _ => OrleansOrgRouter.FlushAndReplayAsync(grains, actor, key, replay));
+                    }
+                    return IngressExecution.Completed(MapOutcome(commit.Outcome, actor), podId);
+                }
                 var outcome = await OrleansOrgRouter.DeliverAsync(grains, actor, key, dto).ConfigureAwait(false);
                 return IngressExecution.Completed(MapOutcome(outcome, actor), podId);
             }

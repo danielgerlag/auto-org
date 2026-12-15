@@ -1004,7 +1004,7 @@ class AutoOrgLangGraphEngine:
                         "msg_type": raw["msg_type"],
                         "payload": raw["payload"],
                         "envelope_id": raw["envelope_id"],
-                        "root_envelope_id": hctx.inbox_root_id if hctx is not None else None,
+                        "root_envelope_id": raw.get("root_envelope_id") or (hctx.inbox_root_id if hctx is not None else None),
                     }
                     self.external_outputs.append(out_ev)
                     self._record_flight(corr_id, raw["sender"], "EXTERNAL_OUT", f"{raw['msg_type']}({raw['payload']})")
@@ -1043,6 +1043,9 @@ class AutoOrgLangGraphEngine:
                             thread_waiter.release()
                     if escalated and not emitted:
                         self.escalations.append(f"{ag['escalatesToRole']}:{corr_id}:AgentEscalated")
+                    agent_root_id = raw.get("root_envelope_id") or (hctx.inbox_root_id if hctx is not None else None)
+                    if agent_root_id is not None:
+                        emitted = [{**em, "root_envelope_id": em.get("root_envelope_id") or agent_root_id} for em in emitted]
                     if source is None:
                         queue.extend(emitted)
                     else:
@@ -1069,6 +1072,7 @@ class AutoOrgLangGraphEngine:
                         # An awaited inbox cascade makes every forwarded hop answer only after the owner's whole cascade;
                         # otherwise an inbox root forwarded at receiver-commit is drained and completed by the owner.
                         await_cascade = hctx is not None and hctx.await_cascade
+                        fwd_root_id = raw.get("root_envelope_id") or (hctx.inbox_root_id if hctx is not None else None)
                         forwarded = self.cluster_actor_forwarder(
                             target,
                             ekey,
@@ -1079,11 +1083,12 @@ class AutoOrgLangGraphEngine:
                                 "target": target,
                                 "msg_type": raw["msg_type"],
                                 "payload": raw["payload"],
+                                "root_envelope_id": fwd_root_id,
                                 "receiver_commit_only": False if await_cascade else raw.get("receiver_commit_only", state.get("receiver_commit_only", False)),
                                 "ingress_root": bool(raw.get("__ingress_root")),
                                 "await_cascade": await_cascade,
                                 "inbox_root": is_root and not await_cascade,
-                                "inbox_root_envelope_id": hctx.inbox_root_id if hctx is not None else None,
+                                "inbox_root_envelope_id": fwd_root_id,
                             },
                         )
                         if forwarded:
@@ -1159,6 +1164,7 @@ class AutoOrgLangGraphEngine:
                                 target=target,
                                 msg_type=raw["msg_type"],
                                 payload=coerce_payload(active_kernel.messages, raw["msg_type"], raw["payload"]),
+                                root_envelope_id=raw.get("root_envelope_id") or (hctx.inbox_root_id if hctx is not None else None),
                             )
                             sess = active_kernel.begin_turn(target, ekey, st, env)
                             step = sess.advance()
@@ -1376,6 +1382,7 @@ class AutoOrgLangGraphEngine:
             "target": target,
             "msg_type": msg_type,
             "payload": payload,
+            "root_envelope_id": env_id,
         }
         if ingress_root:
             root["__ingress_root"] = True
@@ -1414,10 +1421,10 @@ class AutoOrgLangGraphEngine:
         default = (InboxOutcome.COMMITTED if commit_only
                    else InboxOutcome.STATELESS_COMPLETED if actor is not None else InboxOutcome.AGENT_COMPLETED)
         self._record_flight(env.correlation_id, f"World:{env.sender}", "EXTERNAL_IN", f"{env.msg_type} -> {env.target}")
-        ctx = _HandoffContext(env.envelope_id, await_forwarded_cascade, inbox_root_id=inbox_root_id or env.envelope_id)
+        ctx = _HandoffContext(env.envelope_id, await_forwarded_cascade, inbox_root_id=inbox_root_id or env.root_envelope_id or env.envelope_id)
         thread_id = f"{env.correlation_id}:{env.envelope_id}:{uuid.uuid4().hex[:6]}"
         root = {"envelope_id": env.envelope_id, "sender": env.sender, "target": env.target, "msg_type": env.msg_type,
-                "payload": dict(env.payload)}
+                "payload": dict(env.payload), "root_envelope_id": ctx.inbox_root_id}
         result = self._invoke_with_handoff(env.correlation_id, thread_id, {
             "correlation_id": env.correlation_id,
             "queue": [root],
@@ -1477,11 +1484,10 @@ class AutoOrgLangGraphEngine:
         `await_cascade` answers after this hop's whole cascade; `receiver_commit_only` answers at the commit and delivers
         the committed batch right away, completing a forwarded `inbox_root` in the shared `inbox` once its cascade
         drained. Returns the outcome to send as `X-AutoOrg-Outcome` (None for an ordinary delivery)."""
+        root_id = envelope.get("root_envelope_id") or envelope.get("inbox_root_envelope_id") or None
         env = OrgEnvelope(envelope["envelope_id"], envelope["correlation_id"], envelope["sender"], envelope["target"],
-                          envelope["msg_type"], dict(envelope.get("payload") or {}))
+                          envelope["msg_type"], dict(envelope.get("payload") or {}), root_id)
         ingress_root = bool(envelope.get("ingress_root"))
-        # Outputs of this hop's cascade belong to the inbox entry that started it on another pod.
-        root_id = envelope.get("inbox_root_envelope_id") or None
         if envelope.get("await_cascade") and not ingress_root:
             handoff = self.submit_external_with_handoff(env, await_forwarded_cascade=True, inbox_root_id=root_id)
             self.deliver_pending(handoff, await_forwarded_cascade=True)
