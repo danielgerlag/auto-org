@@ -418,8 +418,9 @@ public sealed class TlaVerificationTests
     [Fact]
     public void NumbersOutsideTlcsIntegers_AreABackendError_NotASilentlySaturatedValue()
     {
-        // 2.5e6 and 3e6 are beyond TLC's 32-bit integers in milli-units; they used to saturate to the same value.
-        const string src = """
+        // Per-spec scaling & pair encoding now handle 3e6 and 0.0005 faithfully; genuinely unrepresentable
+        // magnitudes (beyond pair encoding's ~2.1e18 / scale) and sub-1e-12 fractions still refuse cleanly.
+        const string bigSrc = """
             org BigFloat version "0.1.0" {
               msg Deal(id: Id, v: Float)
               actor A keyed_by(id: Id) {
@@ -436,20 +437,241 @@ public sealed class TlaVerificationTests
               }
             }
             """;
-        var spec = AorgParser.Parse(src);
-        var ex = Assert.Throws<TlaEmitException>(() => TlaEmitter.EmitTlaModule(spec, spec.Verifications[0]));
+        AssertTlcAgreesWithBfs(bigSrc, expectedPass: true, "NeverLo");
+        AssertTlcAgreesWithBfs(bigSrc.Replace("3000000.0", "0.001").Replace("2500000.0", "0.0005"), expectedPass: true, "NeverLo");
+
+        var huge = AorgParser.Parse(bigSrc.Replace("3000000.0", "100000000000000000000.0").Replace("2500000.0", "50000000000000000000.0"));
+        var ex = Assert.Throws<TlaEmitException>(() => TlaEmitter.EmitTlaModule(huge, huge.Verifications[0]));
         Assert.Contains("32-bit", ex.Message);
 
-        var tlc = TlcRunner.VerifyOrgSpec(spec, spec.Verifications[0]);
+        var tlc = TlcRunner.VerifyOrgSpec(huge, huge.Verifications[0]);
         Assert.False(tlc.Passed);
         Assert.Contains("32-bit", tlc.BackendError);
         Assert.Null(tlc.ViolatedProperty);
         Assert.Null(tlc.Counterexample);
 
-        // A constant finer than a milli-unit cannot be represented either; it used to be rounded silently.
-        var fine = AorgParser.Parse(src.Replace("3000000.0", "0.0").Replace("2500000.0", "0.0005"));
+        // A constant finer than the pair scale limit (1e-12) cannot be represented either; it must refuse rather than round.
+        var fine = AorgParser.Parse(bigSrc.Replace("3000000.0", "0.0").Replace("2500000.0", "0.000000000000001"));
         var fineEx = Assert.Throws<TlaEmitException>(() => TlaEmitter.EmitTlaModule(fine, fine.Verifications[0]));
-        Assert.Contains("is not a multiple of 0.001", fineEx.Message);
+        Assert.Contains("exactly", fineEx.Message);
+    }
+
+    [Theory]
+    [InlineData("5000000.25", "5000000.0", false)]
+    [InlineData("5000000.25", "5000000.5", true)]
+    [InlineData("100000000.001", "100000000.0", false)]
+    [InlineData("100000000.001", "100000000.002", true)]
+    public void LargeAndWideFloats_UsePerSpecScaleOrPairs_AndAgreeWithBfs(string bound, string threshold, bool expectedPass)
+    {
+        AssertTlcAgreesWithBfs($$"""
+            org WideFloat version "0.1.0" {
+              msg Deal(id: Id, v: Float)
+              actor A keyed_by(id: Id) {
+                state { hit: Bool = false }
+                on m: Deal from W {
+                  if m.v > {{threshold}} { hit = true }
+                }
+              }
+              verify V {
+                bounds { Id: {"K1"} v: {{{bound}}} AutoDomains: {false} MaxMailboxes: {2} MaxAgentSteps: {0} }
+                world_emit W : Deal -> A
+                invariant NoHit: always forall a in A: !a.hit
+              }
+            }
+            """, expectedPass, "NoHit");
+    }
+
+    [Fact]
+    public void FloatRoundingBoundary_RefusesRatherThanDisagreeingWithBfs_WhileSafeComparisonsAgree()
+    {
+        if (!TlcRunner.IsAvailable()) return;
+
+        // 0.1 + 0.2 > 0.3 is TRUE in IEEE double (0.30000000000000004 > 0.3) and FALSE in exact decimal.
+        // TLC must refuse at the exact boundary rather than silently passing when BFS fails.
+        const string boundarySrc = """
+            org RoundBoundary version "0.1.0" {
+              msg M(id: Id, x: Float)
+              actor A keyed_by(id: Id) {
+                state { hit: Bool = false }
+                on m: M from W {
+                  if m.x + 0.2 > 0.3 { hit = true }
+                }
+              }
+              verify V {
+                bounds { Id: {"K1"} x: {0.1} AutoDomains: {false} MaxMailboxes: {2} MaxAgentSteps: {0} }
+                world_emit W : M -> A
+                invariant NoHit: always forall a in A: !a.hit
+              }
+            }
+            """;
+        var bSpec = AorgParser.Parse(boundarySrc);
+        var bfs = OrgModelChecker.Verify(bSpec, bSpec.Verifications[0]);
+        Assert.False(bfs.Passed);
+        Assert.Equal("NoHit", bfs.ViolatedProperty);
+
+        var tlc = TlcRunner.VerifyOrgSpec(bSpec, bSpec.Verifications[0]);
+        Assert.False(tlc.Passed);
+        Assert.NotNull(tlc.BackendError);
+        Assert.Contains("rounding", tlc.BackendError, StringComparison.OrdinalIgnoreCase);
+
+        // Non-boundary non-dyadic comparison, dyadic boundary, and equality (1e-9 tolerance) all agree with BFS.
+        AssertTlcAgreesWithBfs(boundarySrc.Replace("m.x + 0.2 > 0.3", "m.x + 0.2 > 0.25"), expectedPass: false, "NoHit");
+        AssertTlcAgreesWithBfs(boundarySrc.Replace("m.x + 0.2 > 0.3", "m.x + 0.2 == 0.3"), expectedPass: false, "NoHit");
+        AssertTlcAgreesWithBfs(boundarySrc.Replace("x: {0.1}", "x: {0.5}").Replace("m.x + 0.2 > 0.3", "m.x + 0.25 <= 0.75"), expectedPass: false, "NoHit");
+
+        // SSA local assignment preserves rounding provenance (`tmp = m.x + 0.2; if tmp > 0.3`).
+        var localSpec = AorgParser.Parse(boundarySrc.Replace("if m.x + 0.2 > 0.3 { hit = true }", "tmp = m.x + 0.2\n      if tmp > 0.3 { hit = true }"));
+        Assert.False(OrgModelChecker.Verify(localSpec, localSpec.Verifications[0]).Passed);
+        var localTlc = TlcRunner.VerifyOrgSpec(localSpec, localSpec.Verifications[0]);
+        Assert.False(localTlc.Passed);
+        Assert.NotNull(localTlc.BackendError);
+        Assert.Contains("rounding", localTlc.BackendError, StringComparison.OrdinalIgnoreCase);
+
+        // Magnitude-dependent binary64 precision loss: 1e8 + 1e-9 == 1e8 in binary64, so `<= m.x` is TRUE in BFS.
+        var lossSpec = AorgParser.Parse(boundarySrc.Replace("x: {0.1}", "x: {100000000.0}").Replace("m.x + 0.2 > 0.3", "m.x + 0.000000001 <= m.x"));
+        Assert.False(OrgModelChecker.Verify(lossSpec, lossSpec.Verifications[0]).Passed);
+        var lossTlc = TlcRunner.VerifyOrgSpec(lossSpec, lossSpec.Verifications[0]);
+        Assert.False(lossTlc.Passed);
+        Assert.NotNull(lossTlc.BackendError);
+        Assert.Contains("rounding", lossTlc.BackendError, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void SixteenDigitDoubles_EqualityToleranceBoundary_CentsPairConversion_AndUtilitySixDecimalRounding()
+    {
+        if (!TlcRunner.IsAvailable()) return;
+
+        // 1. 16-digit distinct doubles (1000000000000001.0 vs 1000000000000000.0) must not collapse via 15-digit decimal cast.
+        AssertTlcAgreesWithBfs("""
+            org Exact16 version "0.1.0" {
+              msg M(id: Id, x: Float)
+              actor A keyed_by(id: Id) {
+                state { hit: Bool = false }
+                on m: M from W { if m.x > 1000000000000000.0 { hit = true } }
+              }
+              verify V {
+                bounds { Id: {"K1"} x: {1000000000000001.0} AutoDomains: {false} MaxMailboxes: {2} MaxAgentSteps: {0} }
+                world_emit W : M -> A
+                invariant NoHit: always forall a in A: !a.hit
+              }
+            }
+            """, expectedPass: false, "NoHit");
+
+        // 2. Binary64 1e-9 equality tolerance boundary: 1.000000002 - 1.000000001 < 1e-9 in double; TLC must refuse, not falsely pass.
+        var eqSpec = AorgParser.Parse("""
+            org EqTol version "0.1.0" {
+              msg M(id: Id, x: Float)
+              actor A keyed_by(id: Id) {
+                state { hit: Bool = false }
+                on m: M from W { if m.x == 1.000000001 { hit = true } }
+              }
+              verify V {
+                bounds { Id: {"K1"} x: {1.000000002} AutoDomains: {false} MaxMailboxes: {2} MaxAgentSteps: {0} }
+                world_emit W : M -> A
+                invariant NoHit: always forall a in A: !a.hit
+              }
+            }
+            """);
+        Assert.False(OrgModelChecker.Verify(eqSpec, eqSpec.Verifications[0]).Passed);
+        var eqTlc = TlcRunner.VerifyOrgSpec(eqSpec, eqSpec.Verifications[0]);
+        Assert.False(eqTlc.Passed);
+        Assert.NotNull(eqTlc.BackendError);
+        Assert.Contains("1e-9", eqTlc.BackendError);
+
+        // 3. Scale 125_000_000_000 (from 0.000000000008): _ao_FOfCents must encode $0.01 exactly (not truncate to $0.008).
+        AssertTlcAgreesWithBfs("""
+            org FineCents version "0.1.0" {
+              msg M(id: Id, x: Float)
+              tool T { effect: read_only cost_usd: 0.01 op run() -> Int }
+              actor A keyed_by(id: Id) {
+                state { done: Bool = false }
+                on m: M from W {
+                  if m.x > 0.000000000008 {
+                    let r = call T.run()
+                    done = true
+                  }
+                }
+              }
+              verify V {
+                bounds { Id: {"K1"} x: {1.0} run: {1} AutoDomains: {false} MaxMailboxes: {2} MaxAgentSteps: {0} }
+                world_emit W : M -> A
+                invariant Budget: always correlation_cost <= 0.009
+              }
+            }
+            """, expectedPass: false, "Budget");
+
+        // 4. Utility score finer than 6 decimals (0.0000001 rounds to 0.0 at runtime via Math.Round(score, 6)): TLC must refuse.
+        var utilSpec = AorgParser.Parse("""
+            org UtilRound6 version "0.1.0" {
+              msg M(id: Id, x: Float)
+              decision Rank(x: Float) -> Float by utility {
+                maximize 1.0 * linear(x, 0.0..1.0)
+              }
+              actor A keyed_by(id: Id) {
+                state { hit: Bool = false }
+                on m: M from W {
+                  let r = decide Rank(m.x)
+                  if r == 0.0 { hit = true }
+                }
+              }
+              verify V {
+                bounds { Id: {"K1"} x: {0.0000001} AutoDomains: {false} MaxMailboxes: {2} MaxAgentSteps: {0} }
+                world_emit W : M -> A
+                invariant NoHit: always forall a in A: !a.hit
+              }
+            }
+            """);
+        Assert.False(OrgModelChecker.Verify(utilSpec, utilSpec.Verifications[0]).Passed);
+        var utilTlc = TlcRunner.VerifyOrgSpec(utilSpec, utilSpec.Verifications[0]);
+        Assert.False(utilTlc.Passed);
+        Assert.NotNull(utilTlc.BackendError);
+        Assert.Contains("6 decimals", utilTlc.BackendError);
+    }
+
+    [Theory]
+    [InlineData("when x >= 0 => \"A\"\n when x <= 5 => \"B\"", false, "ContractViolation")]
+    [InlineData("when x > 10 => \"A\"", false, "ContractViolation")]
+    [InlineData("when x < 5 => \"A\"\n when x >= 5 => \"B\"", true, "NoHit")]
+    public void UniqueDecisionHitPolicy_MatchesBfsOnViolationsAndValidTables(string rows, bool expectedPass, string expectedKind)
+    {
+        var src = $$"""
+            org UniqueTable version "0.1.0" {
+              msg M(id: Id, x: Int)
+              decision Pick(x: Int) -> Str by table(unique) {
+                {{rows}}
+              }
+              actor A keyed_by(id: Id) {
+                state { hit: Bool = false }
+                on m: M from W {
+                  let r = decide Pick(m.x)
+                  if r == "C" { hit = true }
+                }
+              }
+              verify V {
+                bounds { Id: {"K1"} x: {2} AutoDomains: {false} MaxMailboxes: {2} MaxAgentSteps: {0} }
+                world_emit W : M -> A
+                invariant NoHit: always forall a in A: !a.hit
+              }
+            }
+            """;
+        var spec = AorgParser.Parse(src);
+        var bfs = OrgModelChecker.Verify(spec, spec.Verifications[0]);
+        Assert.Equal(expectedPass, bfs.Passed);
+        if (!expectedPass)
+        {
+            Assert.Equal(expectedKind, bfs.FailureKind);
+            Assert.StartsWith("EVAL_ERROR:", bfs.ViolatedProperty);
+        }
+
+        if (!TlcRunner.IsAvailable()) return;
+        var tlc = TlcRunner.VerifyOrgSpec(spec, spec.Verifications[0]);
+        Assert.True(tlc.BackendError is null, tlc.BackendError);
+        Assert.Equal(expectedPass, tlc.Passed);
+        if (!expectedPass)
+        {
+            Assert.Equal("ContractViolation", tlc.Counterexample?.FailureKind);
+            Assert.Equal("EVAL_ERROR", tlc.Counterexample?.AorgProperty);
+        }
     }
 
     [Theory]

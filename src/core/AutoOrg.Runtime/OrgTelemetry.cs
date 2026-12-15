@@ -36,6 +36,10 @@ public static class OrgTelemetry
         Meter.CreateCounter<long>("aorg.ingress.dead_lettered", description: "Inbox: entries dead-lettered after max_attempts.");
     internal static readonly Counter<long> IngressLeaseLost =
         Meter.CreateCounter<long>("aorg.ingress.lease_lost", description: "Inbox: lane leases lost to another dispatcher.");
+    public static readonly Counter<long> DeliveryDroppedUnknownTarget =
+        Meter.CreateCounter<long>("aorg.delivery.dropped_unknown_target", description: "Internal emits dropped because the target does not exist.");
+    public static readonly Counter<long> DeliveryBatchDeadLettered =
+        Meter.CreateCounter<long>("aorg.delivery.batch_dead_lettered", description: "Outbox batches parked as dead after permanent failure or max attempts.");
 
     public static readonly Histogram<double> DeliveryReceiverWait =
         Meter.CreateHistogram<double>("aorg.delivery.receiver_wait", unit: "s",

@@ -129,10 +129,12 @@ class PostgresActorStateStore(ActorStateStore):
                 """
                 SELECT jsonb_set(payload_json, '{pending_batches}',
                     (SELECT jsonb_agg(b) FROM jsonb_array_elements(payload_json->'pending_batches') b
-                     WHERE (b->>'created_at_utc')::timestamptz <= NOW() - (%s * INTERVAL '1 second')))::text
+                     WHERE COALESCE((b->>'dead')::boolean, false) = false
+                       AND (b->>'created_at_utc')::timestamptz <= NOW() - (%s * INTERVAL '1 second')))::text
                 FROM autoorg_actors
                 WHERE EXISTS (SELECT 1 FROM jsonb_array_elements(payload_json->'pending_batches') b
-                     WHERE (b->>'created_at_utc')::timestamptz <= NOW() - (%s * INTERVAL '1 second')
+                     WHERE COALESCE((b->>'dead')::boolean, false) = false
+                       AND (b->>'created_at_utc')::timestamptz <= NOW() - (%s * INTERVAL '1 second')
                        AND NOT EXISTS (
                            SELECT 1 FROM autoorg_outbox_claims c
                            WHERE c.actor_name = autoorg_actors.actor_name AND c.actor_key = autoorg_actors.actor_key
@@ -193,6 +195,28 @@ class PostgresActorStateStore(ActorStateStore):
             # With an owner, a deliverer whose lease was taken over leaves the new holder's claim alone.
             conn.execute("""DELETE FROM autoorg_outbox_claims WHERE actor_name=%s AND actor_key=%s AND batch_id=%s
                 AND (%s::text IS NULL OR claimed_by = %s)""", (actor_name, key, batch_id, owner, owner))
+
+    def _mutate(self, actor_name: str, key: str, mutation: Any) -> None:
+        with self._psycopg.connect(self._conn_str) as conn:
+            row = conn.execute(
+                "SELECT payload_json::text FROM autoorg_actors WHERE actor_name=%s AND actor_key=%s FOR UPDATE",
+                (actor_name, key),
+            ).fetchone()
+            entry = mutation(_deserialize_entry(json.loads(row[0])) if row is not None else None)
+            if entry is not None and row is not None:
+                payload = json.dumps(serialize_actor_entry(entry), allow_nan=False)
+                conn.execute(
+                    "UPDATE autoorg_actors SET payload_json=%s::jsonb, updated_at=NOW() WHERE actor_name=%s AND actor_key=%s",
+                    (payload, actor_name, key),
+                )
+
+    def _drop_batch_claim(self, actor_name: str, key: str, batch_id: str, owner: str | None) -> None:
+        with self._psycopg.connect(self._conn_str, autocommit=True) as conn:
+            conn.execute(
+                """DELETE FROM autoorg_outbox_claims WHERE actor_name=%s AND actor_key=%s AND batch_id=%s
+                   AND (%s::text IS NULL OR claimed_by = %s)""",
+                (actor_name, key, batch_id, owner, owner),
+            )
 
     def try_claim_batch(self, actor_name: str, key: str, batch_id: str, owner: str, lease_sec: float) -> bool:
         with _open_pg_conn(self._psycopg, self._conn_str, autocommit=True) as conn:

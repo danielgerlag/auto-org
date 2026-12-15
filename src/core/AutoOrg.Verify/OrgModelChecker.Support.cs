@@ -15,8 +15,12 @@ public static partial class OrgModelChecker
         };
 
 
-    /// <summary>Distinct outputs of a decision across its tunable envelope, each with a tunable assignment producing it.</summary>
-    private static List<(object? Value, Dictionary<string, double>? Tunables)> EvaluateDecisionAcrossTunableEnvelope(
+    /// <summary>
+    /// Distinct outputs of a decision across its tunable envelope, each with a tunable assignment producing it.
+    /// Evaluation errors (such as a `unique` hit-policy violation) are returned via <c>EvalError</c> rather than thrown,
+    /// so the checker reports a <c>ContractViolation</c> (`EVAL_ERROR`) just like <see cref="OrgStepKernel"/>.
+    /// </summary>
+    private static List<(object? Value, Dictionary<string, double>? Tunables, string? EvalError)> EvaluateDecisionAcrossTunableEnvelope(
         DecisionDecl dec,
         IReadOnlyDictionary<string, object?> dEnv,
         Dictionary<string, DecisionDecl> allDecisions,
@@ -30,7 +34,11 @@ public static partial class OrgModelChecker
         if (tunables.Count == 0)
         {
             cov?.DecisionEvaluated(dec, dEnv, null);
-            return [(ExprEvaluator.EvaluateDecision(dec, dEnv, allDecisions: allDecisions), null)];
+            try { return [(ExprEvaluator.EvaluateDecision(dec, dEnv, allDecisions: allDecisions), null, null)]; }
+            catch (Exception ex) when (ex is InvalidOperationException or OverflowException)
+            {
+                return [(null, null, ex.Message)];
+            }
         }
 
         var maps = new List<Dictionary<string, double>> { new(StringComparer.Ordinal) };
@@ -47,13 +55,21 @@ public static partial class OrgModelChecker
             maps = next;
         }
 
-        var distinct = new List<(object? Value, Dictionary<string, double>? Tunables)>();
+        var distinct = new List<(object? Value, Dictionary<string, double>? Tunables, string? EvalError)>();
         foreach (var tunMap in maps)
         {
             cov?.DecisionEvaluated(dec, dEnv, tunMap);
-            var res = ExprEvaluator.EvaluateDecision(dec, dEnv, tunableOverrides: tunMap, allDecisions: allDecisions);
-            if (!distinct.Any(prev => ExprEvaluator.ValuesEqual(prev.Value, res)))
-                distinct.Add((res, tunMap));
+            try
+            {
+                var res = ExprEvaluator.EvaluateDecision(dec, dEnv, tunableOverrides: tunMap, allDecisions: allDecisions);
+                if (!distinct.Any(prev => prev.EvalError is null && ExprEvaluator.ValuesEqual(prev.Value, res)))
+                    distinct.Add((res, tunMap, null));
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or OverflowException)
+            {
+                if (!distinct.Any(prev => prev.EvalError is not null))
+                    distinct.Add((null, tunMap, ex.Message));
+            }
         }
         return distinct;
     }

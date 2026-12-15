@@ -7,6 +7,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import platform
 import threading
 import time
 from typing import Any
@@ -23,7 +24,7 @@ BUNDLE_PATH = Path(os.environ.get("BUNDLE_PATH", "/app/order-mesh.orgir.json"))
 BINDINGS_PATH = Path(os.environ.get("BINDINGS_PATH", "/app/aorg.k8s.toml"))
 POSTGRES_CONN = os.environ["POSTGRES_CONN"]
 POD_IP = os.environ.get("POD_IP", "127.0.0.1")
-POD_NAME = os.environ.get("POD_NAME", os.uname().nodename)
+POD_NAME = os.environ.get("POD_NAME", platform.node())
 HEADLESS_HOST = os.environ.get("CLUSTER_HEADLESS_HOST")
 PEER_PORT = int(os.environ.get("CLUSTER_PORT", "8080"))
 CLUSTER_SECRET = os.environ.get("AORG_CLUSTER_SECRET") or None

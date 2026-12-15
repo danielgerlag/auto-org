@@ -139,6 +139,8 @@ class DeliveryMetrics:
 
     def __init__(self) -> None:
         self._outbox_sources: weakref.WeakSet[Any] = weakref.WeakSet()
+        self._dropped_unknown_target: Any = None
+        self._batch_dead_lettered: Any = None
         self._receiver_wait: Any = None
         self._lease_hold: Any = None
         self._effect_latency: Any = None
@@ -156,6 +158,14 @@ class DeliveryMetrics:
         except Exception:
             return
         meter = metrics.get_meter("AutoOrg.Runtime", "0.1.0")
+        self._dropped_unknown_target = meter.create_counter(
+            "aorg.delivery.dropped_unknown_target",
+            description="Internal emits dropped because the target does not exist.",
+        )
+        self._batch_dead_lettered = meter.create_counter(
+            "aorg.delivery.batch_dead_lettered",
+            description="Outbox batches parked as dead after permanent failure or max attempts.",
+        )
         self._receiver_wait = meter.create_histogram("aorg.delivery.receiver_wait", unit="s",
                                                      description="Time a hop waits for the receiver's actor or thread lock.")
         self._lease_hold = meter.create_histogram("aorg.delivery.lease_hold", unit="s",
@@ -189,6 +199,14 @@ class DeliveryMetrics:
                                       description="Pending outbox batches awaiting delivery.")
         meter.create_observable_gauge("aorg.outbox.oldest_pending_age_seconds", callbacks=[observe_oldest], unit="s",
                                       description="Age of the oldest pending outbox batch.")
+
+    def dropped_unknown_target(self, attrs: dict[str, Any]) -> None:
+        if self._dropped_unknown_target is not None:
+            self._dropped_unknown_target.add(1, attrs)
+
+    def batch_dead_lettered(self, attrs: dict[str, Any]) -> None:
+        if self._batch_dead_lettered is not None:
+            self._batch_dead_lettered.add(1, attrs)
 
     def register_outbox_source(self, source: Any) -> None:
         self._outbox_sources.add(source)
