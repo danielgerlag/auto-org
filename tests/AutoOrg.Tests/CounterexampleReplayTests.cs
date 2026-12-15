@@ -755,6 +755,240 @@ public sealed class CounterexampleReplayTests
     }
 
     [Fact]
+    public async Task LassoLivenessTrace_DetectsIntermediateSatisfaction_AndMissingSecondIterationDelivery()
+    {
+        // A sets done=true on Ping->Pong? Here A toggles done=true on Pong and resets done=false on Reset before loop end.
+        const string toggleSrc = """
+            org ToggleLasso version "1.0" {
+              msg Start(id: Id)
+              msg Ping(id: Id)
+              msg Pong(id: Id)
+              actor A keyed_by(id: Id) {
+                state { done: Bool = false }
+                on s: Start from Env { emit Ping(s.id) -> B }
+                on p: Pong from B {
+                  done = false
+                  emit Ping(p.id) -> B
+                }
+              }
+              actor B keyed_by(id: Id) {
+                state { seen: Bool = false }
+                on p: Ping from A {
+                  seen = true
+                  emit Pong(p.id) -> A
+                }
+              }
+              verify V {
+                bounds { Id: {"K1"} MaxMailboxes: {4} MaxAgentSteps: {0} }
+                world_emit Env : Start -> A
+                temporal Finishes: eventually forall a in A: a.done
+              }
+            }
+            """;
+        var spec = AorgParser.Parse(toggleSrc);
+        var report = OrgModelChecker.Verify(spec, spec.Verifications[0]);
+        Assert.False(report.Passed);
+        Assert.NotNull(report.LoopStartIndex);
+        var scenario = CounterexampleScenario.FromReport(report, spec.Name, null, toggleSrc);
+
+        // Spec variant 1: A sets done=true on Start? No, inside the loop: B sets a flag? Better: A has two handlers in loop:
+        // Use a 2-step loop on A where step 1 sets done=true and step 2 resets done=false.
+        const string transientSrc = """
+            org TransientDone version "1.0" {
+              msg Start(id: Id)
+              msg Set(id: Id)
+              msg Clear(id: Id)
+              actor A keyed_by(id: Id) {
+                state { done: Bool = false }
+                on s: Start from Env { emit Set(s.id) -> A }
+                on x: Set from A { done = true emit Clear(x.id) -> A }
+                on y: Clear from A { done = false emit Set(y.id) -> A }
+              }
+              verify V {
+                bounds { Id: {"K1"} MaxMailboxes: {4} MaxAgentSteps: {0} }
+                world_emit Env : Start -> A
+                temporal Finishes: eventually forall a in A: a.done
+              }
+            }
+            """;
+        var start = Msg("Env", "A", "Start", ("id", "K1"));
+        var set = Msg("A", "A", "Set", ("id", "K1"));
+        var clear = Msg("A", "A", "Clear", ("id", "K1"));
+        var transientScenario = new CounterexampleScenario("TransientDone", "V", "Finishes", "TemporalLiveness",
+        [
+            Step("World:Env", "emit Start", new WorldInputEvent("Env", start)),
+            Step("A[K1]", "on Start", new ActorTurnEvent("A", "K1", start, [], TurnOutcome.Committed)),
+            Step("A[K1]", "on Set", new ActorTurnEvent("A", "K1", set, [], TurnOutcome.Committed)),
+            Step("A[K1]", "on Clear", new ActorTurnEvent("A", "K1", clear, [], TurnOutcome.Committed)),
+        ], SpecSource: transientSrc, LoopStartIndex: 2);
+        var transientResult = await CounterexampleReplayer.ReplayAsync(AorgParser.Parse(transientSrc), transientScenario);
+        Assert.Equal(ReplayVerdict.NotReproduced, transientResult.Verdict);
+
+        // Spec variant 2: A stops emitting on the 2nd iteration (count < 1 guard); iteration 2 misses deliveries -> Inconclusive, NOT Reproduced.
+        const string stopsSrc = """
+            org StopsLoop version "1.0" {
+              msg Start(id: Id)
+              msg Ping(id: Id)
+              msg Pong(id: Id)
+              actor A keyed_by(id: Id) {
+                state { done: Bool = false n: Int = 0 }
+                on s: Start from Env { emit Ping(s.id) -> B }
+                on p: Pong from B {
+                  if n < 1 {
+                    n = n + 1
+                    emit Ping(p.id) -> B
+                  }
+                }
+              }
+              actor B keyed_by(id: Id) {
+                state { seen: Bool = false }
+                on p: Ping from A {
+                  seen = true
+                  emit Pong(p.id) -> A
+                }
+              }
+              verify V {
+                bounds { Id: {"K1"} MaxMailboxes: {4} MaxAgentSteps: {0} }
+                world_emit Env : Start -> A
+                temporal Finishes: eventually forall a in A: a.done
+              }
+            }
+            """;
+        var stopsResult = await CounterexampleReplayer.ReplayAsync(AorgParser.Parse(stopsSrc), scenario);
+        Assert.Equal(ReplayVerdict.Inconclusive, stopsResult.Verdict);
+        Assert.Contains(stopsResult.Divergences, d => d.Contains("missing expected delivery"));
+    }
+
+    [Fact]
+    public async Task CrossingReentrantWaits_ResumeInExactCheckerOrder()
+    {
+        // T1 starts & waits, T2 starts & waits, then T1 resumes FIRST (order=1), then T2 resumes SECOND (order=12).
+        // Under LIFO recursive interleaving T2 would commit before T1 (order=21) and miss the counterexample.
+        const string src = """
+            org CrossingReentrant version "1.0" {
+              msg SetVal(id: Id, v: Int)
+              tool T {
+                effect: read_only
+                op probe(v: Int) -> Int
+              }
+              reentrant actor A keyed_by(id: Id) {
+                state { seq: Int = 0 }
+                on m: SetVal from Client {
+                  let r = call T.probe(m.v)
+                  if seq == 1 { seq = seq + r } else { seq = r }
+                }
+              }
+              verify V {
+                bounds { Id: {"K1"} v: {1, 2} probe: {1, 2} MaxMailboxes: {4} MaxAgentSteps: {0} }
+                world_emit Client : SetVal -> A
+                invariant NeverThree: always forall a in A: a.seq != 3
+              }
+            }
+            """;
+        var m1 = Msg("Client", "A", "SetVal", ("id", "K1"), ("v", 1));
+        var m2 = Msg("Client", "A", "SetVal", ("id", "K1"), ("v", 2));
+        var scenario = new CounterexampleScenario("CrossingReentrant", "V", "NeverThree", "SafetyInvariant",
+        [
+            Step("World:Client", "emit SetVal(1)", new WorldInputEvent("Client", m1)),
+            Step("World:Client", "emit SetVal(2)", new WorldInputEvent("Client", m2)),
+            Step("A[K1]", "on SetVal(1) yields", new ActorTurnEvent("A", "K1", m1, [], TurnOutcome.Suspended)),
+            Step("A[K1]", "on SetVal(2) yields", new ActorTurnEvent("A", "K1", m2, [], TurnOutcome.Suspended)),
+            Step("A[K1]", "resume SetVal(1)", new ActorResumeEvent("A", "K1", m1, [new EffectResult("tool", "T.probe", 1)], TurnOutcome.Committed)),
+            Step("A[K1]", "resume SetVal(2)", new ActorResumeEvent("A", "K1", m2, [new EffectResult("tool", "T.probe", 2)], TurnOutcome.Committed)),
+        ], SpecSource: src);
+
+        var result = await CounterexampleReplayer.ReplayAsync(AorgParser.Parse(src), scenario);
+
+        Assert.True(result.Reproduced, result.Describe());
+        Assert.Empty(result.UnmatchedTraceSteps);
+        Assert.Empty(result.Divergences);
+        var turns = result.Log.Where(e => e.Kind == "actor").ToList();
+        Assert.Equal(2, turns.Count);
+        Assert.Equal(3, turns[0].TraceStep); // T1 (started at step 3) finishes first
+        Assert.Equal(4, turns[1].TraceStep); // T2 (started at step 4) finishes second and trips Never12
+    }
+
+    [Fact]
+    public async Task ContinuingAgentActivation_InterleavesAtExecutionIndex_AndEnforcesContinuationBudgetAndStepCap()
+    {
+        // Budget = 1000 tokens: Worker emits at Turn=0 (1000 tokens), Sink runs in between, then Worker escalates on
+        // budget at Turn=1 without charging a synthetic 2nd step (total stays 1000 tokens).
+        const string src = """
+            org ContAgent version "1.0" {
+              msg Job(id: Id)
+              msg Out(id: Id, seq: Int)
+              role Ops { sla: 1h on_timeout -> default_reject }
+              budget Cap { max_tokens_per_correlation: 1000 on_exceeded: escalate(Ops) }
+              agent Worker {
+                harness { model: tier("m"), max_turns: 5 }
+                memory_groups: []
+                tools: []
+                decisions: []
+                receives: [Job]
+                emits: [Out -> Sink]
+                escalates_to: Ops
+                directive: "work"
+              }
+              actor Sink keyed_by(id: Id) {
+                state { count: Int = 0 }
+                on o: Out from Worker { count = count + 1 }
+              }
+              verify V {
+                bounds { Id: {"K1"} seq: {1, 2} MaxMailboxes: {4} MaxAgentSteps: {4} AgentStepTokens: {1000} AgentStepCostUsd: {0.25} }
+                world_emit Env : Job -> Worker
+                invariant WithinBudget: always correlation_tokens <= 1000 && correlation_cost <= 0.25
+                invariant NeverEscalates: always forall s in Sink: !s.escalated
+              }
+            }
+            """;
+        var job = Msg("Env", "Worker", "Job", ("id", "K1"));
+        var out1 = Msg("Worker", "Sink", "Out", ("id", "K1"), ("seq", 1));
+        List<VerificationStep> steps =
+        [
+            Step("World:Env", "emit Job", new WorldInputEvent("Env", job)),
+            Step("Agent:Worker", "emit Out(1) [continues]", new AgentEmitEvent("Worker", job, out1, 0, 0.0, true)),
+            Step("Sink[K1]", "on Out(1)", new ActorTurnEvent("Sink", "K1", out1, [], TurnOutcome.Committed)),
+            Step("Budget:Cap", "budget_cap at turn 1", new AgentEscalateEvent("Worker", job, 1, "Ops", "budget:Cap")),
+        ];
+        var spec = AorgParser.Parse(src);
+
+        var budgetCheck = await CounterexampleReplayer.ReplayAsync(spec,
+            new CounterexampleScenario("ContAgent", "V", "WithinBudget", "SafetyInvariant", steps, SpecSource: src));
+        Assert.Equal(ReplayVerdict.NotReproduced, budgetCheck.Verdict);
+        Assert.Empty(budgetCheck.UnmatchedTraceSteps);
+        Assert.Empty(budgetCheck.Divergences);
+
+        var escCheck = await CounterexampleReplayer.ReplayAsync(spec,
+            new CounterexampleScenario("ContAgent", "V", "NeverEscalates", "SafetyInvariant", steps, SpecSource: src));
+        Assert.True(escCheck.Reproduced, escCheck.Describe());
+        Assert.Empty(escCheck.UnmatchedTraceSteps);
+        Assert.Empty(escCheck.Divergences);
+
+        // Verify interleaved order: step 2 (Worker emit 1) -> step 3 (Sink actor turn) -> step 4 (Worker turn 1 escalation).
+        var orderedSteps = escCheck.Log
+            .Where(e => e.TraceStep is 2 or 3 or 4 && e.Kind is "agent" or "actor")
+            .Select(e => e.TraceStep!.Value)
+            .ToList();
+        Assert.Equal([2, 3, 4], orderedSteps);
+
+        // With MaxAgentSteps = 1, a continuing activation attempting a 2nd emit is denied atomically and escalates.
+        var capSrc = src.Replace("budget Cap { max_tokens_per_correlation: 1000 on_exceeded: escalate(Ops) }", "", StringComparison.Ordinal)
+            .Replace("MaxAgentSteps: {4}", "MaxAgentSteps: {1}", StringComparison.Ordinal);
+        var out2 = Msg("Worker", "Sink", "Out", ("id", "K1"), ("seq", 2));
+        List<VerificationStep> capSteps =
+        [
+            Step("World:Env", "emit Job", new WorldInputEvent("Env", job)),
+            Step("Agent:Worker", "emit Out(1) [continues]", new AgentEmitEvent("Worker", job, out1, 0, 0.0, true)),
+            Step("Sink[K1]", "on Out(1)", new ActorTurnEvent("Sink", "K1", out1, [], TurnOutcome.Committed)),
+            Step("Agent:Worker", "emit Out(2)", new AgentEmitEvent("Worker", job, out2, 1, 0.0, false)),
+        ];
+        var capResult = await CounterexampleReplayer.ReplayAsync(AorgParser.Parse(capSrc),
+            new CounterexampleScenario("ContAgent", "V", "NeverEscalates", "SafetyInvariant", capSteps, SpecSource: capSrc));
+        Assert.True(capResult.Reproduced, capResult.Describe());
+        Assert.Contains(capResult.Divergences, d => d.Contains("MAX_AGENT_STEPS"));
+    }
+
+    [Fact]
     public async Task ScenarioWithoutEvents_IsInconclusive()
     {
         var scenario = FlawedFactoryScenario() with { Steps = [new VerificationStep("World:IssueReporter", "emit", "")] };

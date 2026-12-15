@@ -160,8 +160,69 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
     public int ProjectedAgentStepTokens { get; set; }
     /// <summary>Optional pre-step USD cost estimate checked before authorizing an agent step (matching <c>AgentStepCostUsd</c>).</summary>
     public double ProjectedAgentStepCostUsd { get; set; }
-    private readonly ConcurrentDictionary<string, int> _correlationAgentSteps = new(StringComparer.Ordinal);
+    private readonly object _agentStepsGate = new();
+    private readonly Dictionary<string, int> _correlationAgentSteps = new(StringComparer.Ordinal);
     public event Action<RealtimeOrgSignal>? OnSignal;
+
+    private int GetCorrelationAgentSteps(string correlationId)
+    {
+        lock (_agentStepsGate)
+            return _correlationAgentSteps.GetValueOrDefault(correlationId);
+    }
+
+    private bool TryReserveAgentStep(string correlationId)
+    {
+        if (MaxAgentStepsPerCorrelation is not int maxSteps) return true;
+        lock (_agentStepsGate)
+        {
+            var current = _correlationAgentSteps.GetValueOrDefault(correlationId);
+            if (current >= maxSteps) return false;
+            _correlationAgentSteps[correlationId] = current + 1;
+            return true;
+        }
+    }
+
+    private void RecordAgentStepCapEscalation(string correlationId, AgentDecl agent, int maxSteps)
+    {
+        EmitNodeStatus(correlationId, agent.Name, "blocked", "max-agent-steps");
+        if (!string.IsNullOrWhiteSpace(agent.EscalatesToRole))
+        {
+            lock (_escalations) _escalations.Add($"{agent.EscalatesToRole}:{correlationId}:MaxAgentSteps");
+            EmitPacket(correlationId, agent.Name, agent.EscalatesToRole, "MAX_TURNS_ESCALATE", "governance");
+            EmitNodeStatus(correlationId, agent.EscalatesToRole, "waiting_human", $"Escalated from {agent.Name}");
+            RecordFlight(correlationId, $"Harness:{agent.Name}", "MAX_TURNS_ESCALATE",
+                $"Deterministic harness escalation (MaxAgentSteps={maxSteps}) -> {agent.EscalatesToRole}");
+        }
+    }
+
+    /// <summary>
+    /// Authorizes an agent continuation step against the correlation budget using incremental usage plus projected step cost/tokens.
+    /// Records the breach and escalation when denied without charging synthetic tokens.
+    /// </summary>
+    public bool TryAuthorizeAgentBudgetContinuation(string correlationId)
+    {
+        var decision = Budgets.TryAuthorizeStep(correlationId, ProjectedAgentStepTokens, ProjectedAgentStepCostUsd);
+        if (decision.Allowed) return true;
+        RecordFlight(correlationId, $"Budget:{decision.Snapshot.BreachedBudgetName}", "BUDGET_EXCEEDED",
+            decision.Snapshot.BreachReason ?? "budget exceeded");
+        if (string.Equals(decision.Snapshot.OnExceededAction, "escalate", StringComparison.OrdinalIgnoreCase) && decision.Snapshot.EscalateRole is string escRole)
+            lock (_escalations) _escalations.Add($"{escRole}:{correlationId}:BudgetExceeded");
+        return false;
+    }
+
+    /// <summary>
+    /// Authorizes an agent continuation step against <see cref="MaxAgentStepsPerCorrelation"/>.
+    /// Records the harness escalation when the cap has been reached.
+    /// </summary>
+    public bool TryAuthorizeAgentStepCapContinuation(string correlationId, AgentDecl agent)
+    {
+        if (MaxAgentStepsPerCorrelation is int maxSteps && GetCorrelationAgentSteps(correlationId) >= maxSteps)
+        {
+            RecordAgentStepCapEscalation(correlationId, agent, maxSteps);
+            return false;
+        }
+        return true;
+    }
 
     /// <summary>Records a human rejection escalation for a parked approval gate.</summary>
     public void RecordApprovalRejection(string roleName, string actorKey, string reason)
@@ -1594,17 +1655,9 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
                 $"OrgFabric Routing ACL Deny: Agent '{agent.Name}' does not accept message '{msgType}'.");
 
         if (MaxAgentStepsPerCorrelation is int maxSteps
-            && _correlationAgentSteps.GetValueOrDefault(corrId) >= maxSteps)
+            && GetCorrelationAgentSteps(corrId) >= maxSteps)
         {
-            EmitNodeStatus(corrId, agent.Name, "blocked", "max-agent-steps");
-            if (!string.IsNullOrWhiteSpace(agent.EscalatesToRole))
-            {
-                lock (_escalations) _escalations.Add($"{agent.EscalatesToRole}:{corrId}:MaxAgentSteps");
-                EmitPacket(corrId, agent.Name, agent.EscalatesToRole, "MAX_TURNS_ESCALATE", "governance");
-                EmitNodeStatus(corrId, agent.EscalatesToRole, "waiting_human", $"Escalated from {agent.Name}");
-                RecordFlight(corrId, $"Harness:{agent.Name}", "MAX_TURNS_ESCALATE",
-                    $"Deterministic harness escalation (MaxAgentSteps={maxSteps}) -> {agent.EscalatesToRole}");
-            }
+            RecordAgentStepCapEscalation(corrId, agent, maxSteps);
             return;
         }
 
@@ -1650,8 +1703,15 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
 
         bool emittedValidMessage = false;
         int toolCallsUsed = 0;
+        bool budgetBreachRecorded = false;
+        string? capEscalationReason = null;
 
-        var aiTools = BuildAgentCapabilityTools(corrId, inboundEnvelopeId, agent, payload, () => emittedValidMessage = true, () => toolCallsUsed++);
+        var aiTools = BuildAgentCapabilityTools(
+            corrId, inboundEnvelopeId, agent, payload,
+            () => emittedValidMessage = true,
+            () => toolCallsUsed++,
+            reason => capEscalationReason ??= reason,
+            () => budgetBreachRecorded = true);
 
         var memoryContextLines = new List<string>();
         foreach (var mgb in agent.MemoryGroups)
@@ -1757,6 +1817,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
 
         var sw = Stopwatch.StartNew();
         int inTokens = 0, outTokens = 0;
+        int recordedInTokens = 0, recordedOutTokens = 0;
         string? harnessCeilReason = null;
         Exception? modelError = null;
         AIAgent? mafAgent = null;
@@ -1764,9 +1825,18 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
         SemaphoreSlim? threadLock = null;
         IAsyncDisposable? distThreadLock = null;
 
+        void RecordIncrementalUsage(int inDelta, int outDelta)
+        {
+            if (DistributedBudgetLedger is not null) return;
+            if (inDelta <= 0 && outDelta <= 0) return;
+            Interlocked.Add(ref recordedInTokens, inDelta);
+            Interlocked.Add(ref recordedOutTokens, outDelta);
+            Budgets.RecordModelUsage(corrId, agent.ModelTier, inDelta, outDelta);
+        }
+
         IChatClient WrapWithHarness(IChatClient inner)
         {
-            harnessClient = new OrgHarnessEnforcingChatClient(inner, agent.Name, agent.MaxTurns, maxTotalTokens);
+            harnessClient = new OrgHarnessEnforcingChatClient(inner, agent.Name, agent.MaxTurns, maxTotalTokens, RecordIncrementalUsage);
             return WrapWithCompaction(harnessClient);
         }
 
@@ -1922,10 +1992,13 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
             }
         }
         sw.Stop();
-        var afterBudget = usageRecorded
+        harnessCeilReason ??= capEscalationReason;
+        int remIn = Math.Max(0, inTokens - Volatile.Read(ref recordedInTokens));
+        int remOut = Math.Max(0, outTokens - Volatile.Read(ref recordedOutTokens));
+        var afterBudget = usageRecorded || (remIn == 0 && remOut == 0)
             ? Budgets.TryAuthorizeStep(corrId)
-            : Budgets.RecordModelUsage(corrId, agent.ModelTier, inTokens, outTokens);
-        if (!afterBudget.Allowed)
+            : Budgets.RecordModelUsage(corrId, agent.ModelTier, remIn, remOut);
+        if (!afterBudget.Allowed && !budgetBreachRecorded)
         {
             RecordFlight(corrId, $"Budget:{afterBudget.Snapshot.BreachedBudgetName}", "BUDGET_EXCEEDED",
                 afterBudget.Snapshot.BreachReason ?? "budget exceeded");
@@ -2052,7 +2125,9 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
         AgentDecl agent,
         IReadOnlyDictionary<string, object?>? inboundPayload,
         Action markEmitted,
-        Action countCall)
+        Action countCall,
+        Action<string>? onCapExceeded = null,
+        Action? onBudgetBreached = null)
     {
         var list = new List<AITool>();
         int emitOrdinal = 0;
@@ -2091,9 +2166,26 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
                             RecordFlight(corrId, $"Agent:{agent.Name}", "AGENT_EMIT_REJECTED", $"{route.MsgType} -> {target}: {rejection}");
                             return ValueTask.FromResult<object?>(rejection);
                         }
+                        if (Volatile.Read(ref emitOrdinal) > 0)
+                        {
+                            var contBudget = Budgets.TryAuthorizeStep(corrId);
+                            if (!contBudget.Allowed)
+                            {
+                                RecordFlight(corrId, $"Budget:{contBudget.Snapshot.BreachedBudgetName}", "BUDGET_EXCEEDED",
+                                    contBudget.Snapshot.BreachReason ?? "budget exceeded");
+                                if (string.Equals(contBudget.Snapshot.OnExceededAction, "escalate", StringComparison.OrdinalIgnoreCase) && contBudget.Snapshot.EscalateRole is string escRole)
+                                    lock (_escalations) _escalations.Add($"{escRole}:{corrId}:BudgetExceeded");
+                                onBudgetBreached?.Invoke();
+                                return ValueTask.FromResult<object?>("BUDGET_EXCEEDED: correlation budget reached before continuation emit");
+                            }
+                        }
+                        if (!TryReserveAgentStep(corrId))
+                        {
+                            onCapExceeded?.Invoke($"MaxAgentSteps={MaxAgentStepsPerCorrelation}");
+                            return ValueTask.FromResult<object?>($"MAX_AGENT_STEPS: correlation '{corrId}' reached MaxAgentSteps={MaxAgentStepsPerCorrelation}");
+                        }
                         // A redelivered activation re-emits the same ids, so receiving actors dedup the replay.
                         var ordinal = Interlocked.Increment(ref emitOrdinal);
-                        _correlationAgentSteps.AddOrUpdate(corrId, 1, (_, c) => c + 1);
                         EnqueueForCorrelation(new OrgEnvelope(
                             EnvelopeId: AgentEmitEnvelopeId(agent.Name, inboundEnvelopeId, ordinal),
                             CorrelationId: corrId,
