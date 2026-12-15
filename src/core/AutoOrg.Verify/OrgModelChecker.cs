@@ -37,7 +37,7 @@ public sealed record VerificationReport(
     int TransitionsExplored,
     long ElapsedMs,
     string? ViolatedProperty,
-    string? FailureKind, // "SafetyInvariant" | "TemporalLiveness" | "StateLimitExceeded" | "MailboxLimitExceeded" | "Vacuity"
+    string? FailureKind, // "SafetyInvariant" | "TemporalLiveness" | "StateLimitExceeded" | "MailboxLimitExceeded" | "Vacuity" | "InvalidProofReference"
     IReadOnlyList<VerificationStep>? CounterexampleTrace,
     double MaxObservedCostUsd = 0.0,
     int MaxObservedTokens = 0,
@@ -47,7 +47,13 @@ public sealed record VerificationReport(
     IReadOnlyDictionary<string, string>? DerivedDomains = null,
     int? LoopStartIndex = null,
     IReadOnlyList<string>? Reductions = null,
-    IReadOnlyDictionary<string, double>? CounterexampleTunables = null);
+    IReadOnlyDictionary<string, double>? CounterexampleTunables = null)
+{
+    /// <summary>Zero-based index in the failed block's invariants or temporals, according to FailureKind.</summary>
+    public int? ViolatedPropertyIndex { get; init; }
+    public IReadOnlyDictionary<string, string>? EffectiveLimits { get; init; }
+    public bool ExploredAllStates => Passed || FailureKind is "Vacuity" or "TemporalLiveness";
+}
 // LoopStartIndex: for a `TemporalLiveness` lasso, the index into CounterexampleTrace of the first step of the loop; the
 // trace's last step returns to the state reached just before that step. Null for terminal (deadlock) witnesses.
 // Reductions: state-space reductions applied in this run (each still exhaustive for the reported verdict).
@@ -74,6 +80,9 @@ public static partial class OrgModelChecker
     /// <param name="maxStatesCap">Hard cap on the budget, applied after `MaxStates` (e.g. an editor that must stay responsive).</param>
     public static VerificationReport Verify(OrgSpec spec, VerifyDecl verify, int maxStates = 200_000, bool failOnVacuity = false, int? maxStatesCap = null)
     {
+        if (ProofReferenceBinder.Analyze(spec, verify).FirstOrDefault() is { } error)
+            return new(verify.Name, false, 0, 0, 0, error.ToString(), "InvalidProofReference", null);
+
         var previous = s_cov;
         var cov = new CoverageTracker(spec, verify);
         s_cov = cov;
@@ -93,8 +102,7 @@ public static partial class OrgModelChecker
         warnings.AddRange(cov.Limits.Select(l => $"Bound: {l}"));
         warnings.AddRange(rep.Warnings ?? []);
         // Coverage only means something when the whole bounded state space was explored.
-        bool exhaustive = rep.Passed || rep.FailureKind == "TemporalLiveness";
-        if (exhaustive)
+        if (rep.ExploredAllStates)
             warnings.AddRange(coverage.Findings);
         else
             coverage = coverage with { Findings = [], VacuousInvariants = [], VacuousTemporals = [] };

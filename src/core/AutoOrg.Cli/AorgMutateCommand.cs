@@ -16,18 +16,27 @@ internal static class AorgMutateCommand
         bool asJson = args.Contains("--json");
         bool allowSurvivors = args.Contains("--allow-survivors");
 
-        HashSet<string>? ops = null;
-        if (Opt(args, "--operators") is { } opsRaw)
+        foreach (var flag in new[] { "--max-states", "--max-mutants" })
         {
+            if (args.Contains(flag) && (!int.TryParse(Opt(args, flag), out var value) || value <= 0))
+            {
+                stderr.WriteLine($"{flag} requires a positive integer.");
+                return 1;
+            }
+        }
+        HashSet<string>? ops = null;
+        if (args.Contains("--operators"))
+        {
+            var opsRaw = Opt(args, "--operators") ?? "";
             ops = opsRaw.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToHashSet(StringComparer.Ordinal);
             var unknown = ops.Except(SpecMutator.AllOperators).ToList();
-            if (unknown.Count > 0)
+            if (ops.Count == 0 || unknown.Count > 0)
             {
                 stderr.WriteLine($"Unknown mutation operator(s): {string.Join(", ", unknown)}. Available: {string.Join(", ", SpecMutator.AllOperators)}");
                 return 1;
             }
         }
-        HashSet<string>? verifies = Opt(args, "--verify") is { } vn ? [vn] : null;
+        HashSet<string>? verifies = args.Contains("--verify") ? [Opt(args, "--verify") ?? ""] : null;
         if (verifies is not null && !spec.Verifications.Any(v => verifies.Contains(v.Name)))
         {
             stderr.WriteLine($"No verify block named '{string.Join(", ", verifies)}' in {spec.Name}.");
@@ -39,13 +48,6 @@ internal static class AorgMutateCommand
             MaxStates: int.TryParse(Opt(args, "--max-states"), out var ms) ? ms : 50_000,
             MaxMutants: int.TryParse(Opt(args, "--max-mutants"), out var mm) ? mm : int.MaxValue);
 
-        if (!asJson)
-        {
-            var count = SpecMutator.Generate(spec, ops).Count;
-            var targets = string.Join(", ", spec.Verifications.Where(v => verifies is null || verifies.Contains(v.Name)).Select(v => v.Name));
-            stdout.WriteLine($"{t.Cyan("[MUTATE]")} {t.Bold(spec.Name)}: {Math.Min(count, options.MaxMutants)} mutants against verify {targets}");
-        }
-
         var report = MutationTester.Run(spec, options);
 
         if (asJson)
@@ -55,6 +57,9 @@ internal static class AorgMutateCommand
                 spec = spec.Name,
                 baselinePassed = report.BaselinePassed,
                 baselineFailure = report.BaselineFailure,
+                complete = report.Complete,
+                totalMutants = report.TotalMutants,
+                unsupported = report.Unsupported,
                 score = report.Score,
                 killed = report.Killed,
                 survived = report.Survived,
@@ -64,6 +69,7 @@ internal static class AorgMutateCommand
                 {
                     id = o.Mutant.Id,
                     @operator = o.Mutant.Operator,
+                    coverage = o.Mutant.Coverage,
                     context = o.Mutant.Context,
                     original = o.Mutant.Original,
                     mutated = o.Mutant.Mutated,
@@ -84,6 +90,13 @@ internal static class AorgMutateCommand
 
         if (!asJson)
         {
+            var targets = string.Join(", ", spec.Verifications.Where(v => verifies is null || verifies.Contains(v.Name)).Select(v => v.Name));
+            stdout.WriteLine($"{t.Cyan("[MUTATE]")} {t.Bold(spec.Name)}: {report.Outcomes.Count}/{report.TotalMutants} mutants against verify {targets}");
+            foreach (var gap in report.Unsupported)
+            {
+                var where = CounterexampleRenderer.Where(gap.Location);
+                stdout.WriteLine($"  {t.Yellow("? unsupported")} {gap.Operator} {gap.Context}: `{gap.Original}` {where} {gap.Reason}");
+            }
             foreach (var o in report.Outcomes)
             {
                 var where = CounterexampleRenderer.Where(o.Mutant.Location);
@@ -96,17 +109,23 @@ internal static class AorgMutateCommand
                         break;
                     case "survived":
                         stdout.WriteLine($"  {t.BoldRed("✗ SURVIVED")} {what}{loc}");
-                        if (o.Hint is not null) stdout.WriteLine($"      {t.Dim("hint: " + o.Hint)}");
+                        if (o.Hint is not null) stdout.WriteLine($"      {t.Dim($"hint [{o.Mutant.Coverage}]: {o.Hint}")}");
                         break;
                     default:
                         stdout.WriteLine($"  {t.Yellow($"? {o.Status,-9}")}{what} {t.Dim(o.Detail ?? "")}{loc}");
                         break;
                 }
             }
-            var scoreText = $"{report.Score}% ({report.Killed} killed, {report.Survived} survived, {report.Inconclusive} inconclusive) in {report.ElapsedMs}ms";
-            stdout.WriteLine($"{t.Cyan("[SCORE]")}  {(report.Survived == 0 ? t.Pass(scoreText) : t.Warn(scoreText))}");
+            var score = report.Score is double percent ? $"{percent}%" : "N/A";
+            var scoreText = $"{score} ({report.Killed} killed, {report.Survived} survived, {report.Inconclusive} inconclusive) in {report.ElapsedMs}ms";
+            stdout.WriteLine($"{t.Cyan("[SCORE]")}  {(report.Complete && report.Survived == 0 ? t.Pass(scoreText) : t.Warn(scoreText))}");
         }
 
+        if (!report.Complete)
+        {
+            stderr.WriteLine($"{et.Fail("FAIL:")} incomplete mutation run: {report.Outcomes.Count}/{report.TotalMutants} mutants checked, {report.Inconclusive} inconclusive, unsupported sites: {report.Unsupported.Count}. No score.");
+            return 1;
+        }
         if (report.Survived > 0 && !allowSurvivors)
         {
             if (!asJson)

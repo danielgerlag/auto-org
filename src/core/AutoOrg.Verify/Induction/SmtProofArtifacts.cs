@@ -1,0 +1,110 @@
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using AutoOrg.Core;
+
+namespace AutoOrg.Verify.Induction;
+
+/// <summary>Standalone SMT-LIB problems for direct induction, regenerated from the definition on replay.</summary>
+public sealed class SmtProofArtifacts
+{
+    private sealed record Problem(string Kind, string[] Subjects, string Site, string Premises, string Violation);
+    private sealed record Query(string Kind, string[] Subjects, string Site, string File, string Expected,
+        string Sha256, string? Proof, string? ProofSha256);
+    private readonly List<Problem> _problems = [];
+
+    private SmtProofArtifacts() { }
+
+    internal void Add(string kind, IEnumerable<string> subjects, string site, SmtScript script,
+        IEnumerable<string> hypotheses, string violation)
+    {
+        var premises = new StringBuilder(script.Snapshot());
+        foreach (var term in hypotheses) premises.Append($"(assert {term})\n");
+        _problems.Add(new(kind, subjects.ToArray(), site, premises.ToString().ReplaceLineEndings("\n"), violation));
+    }
+
+    public static InductionReport Export(OrgSpec spec, string directory, int timeoutMs, bool alethe = false, int bmcDepth = 3)
+    {
+        var path = Path.GetFullPath(directory);
+        if (Directory.Exists(path) || File.Exists(path))
+            throw new IOException($"SMT export requires a new directory: {path}");
+        var staging = Path.TrimEndingDirectorySeparator(path) + $".{Guid.NewGuid():N}.tmp";
+        Directory.CreateDirectory(staging);
+        try
+        {
+            var report = new SmtProofArtifacts().Run(spec, staging, timeoutMs, alethe, bmcDepth, checking: false);
+            if (report.Passed) Directory.Move(staging, path);
+            return report;
+        }
+        finally
+        {
+            if (Directory.Exists(staging)) Directory.Delete(staging, recursive: true);
+        }
+    }
+
+    public static InductionReport Check(OrgSpec spec, string directory, int timeoutMs, bool alethe = false, int bmcDepth = 3)
+    {
+        if (!Directory.Exists(directory)) throw new DirectoryNotFoundException($"Missing SMT artifact directory: {directory}");
+        return new SmtProofArtifacts().Run(spec, directory, timeoutMs, alethe, bmcDepth, checking: true);
+    }
+
+    private InductionReport Run(OrgSpec spec, string directory, int timeoutMs, bool alethe, int bmcDepth, bool checking)
+    {
+        var solver = SmtSolverLocator.Locate(out var reason) ?? throw new SmtSolverException(reason);
+        var report = InductiveInvariantProver.Prove(spec, new InductionOptions
+        {
+            Artifacts = this, Solver = solver, TimeoutMs = timeoutMs, BmcDepth = bmcDepth, Strengthen = false
+        });
+        if (!report.Passed) return report;
+        if (_problems.Count == 0 || report.Obligations.Any(o =>
+            !_problems.Any(p => p.Kind == o.Kind && p.Subjects.Contains(o.Subject))))
+            throw new NotSupportedException("SMT artifacts require at least one query for every induction obligation.");
+
+        // All names, expected verdicts and solver inputs come from regeneration, never the manifest.
+        void WriteOrCompare(string name, byte[] bytes)
+        {
+            var path = Path.Combine(directory, name);
+            if (!checking) File.WriteAllBytes(path, bytes);
+            else if (!File.Exists(path) || new FileInfo(path).Length != bytes.Length ||
+                     !File.ReadAllBytes(path).AsSpan().SequenceEqual(bytes))
+                throw new InvalidDataException($"Missing or mismatched SMT artifact: {name}");
+        }
+
+        using var replay = SmtSession.Start(solver, timeoutMs);
+        var queries = new List<Query>();
+        foreach (var problem in _problems)
+        {
+            // Check consistency with the hypotheses enabled, including peer guarantees for entailment.
+            foreach (var expected in new[] { "sat", "unsat" })
+            {
+                var stem = $"{queries.Count:D4}-{expected}";
+                var file = stem + ".smt2";
+                var body = problem.Premises + (expected == "sat" ? "" : $"(assert {problem.Violation})\n");
+                var smt = Encoding.UTF8.GetBytes($"(set-logic ALL)\n{body}(check-sat)\n");
+                WriteOrCompare(file, smt);
+                replay.Replay(body, expected, file);
+                string? proof = null;
+                string? proofHash = null;
+                if (alethe && expected == "unsat")
+                {
+                    proof = stem + ".alethe";
+                    var path = Path.Combine(directory, proof);
+                    var bytes = AletheProof.Check(smt, checking ? File.ReadAllBytes(path) : null, timeoutMs);
+                    if (!checking) File.WriteAllBytes(path, bytes);
+                    proofHash = Hash(bytes);
+                }
+                queries.Add(new(problem.Kind, problem.Subjects, problem.Site, file, expected, Hash(smt), proof, proofHash));
+            }
+        }
+        WriteOrCompare("manifest.json", JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            format = "aorg-smt-v1", ir_sha256 = OrgBundle.ComputeIrSha256(spec),
+            mode = alethe ? "alethe" : "replay", queries
+        }, new JsonSerializerOptions { WriteIndented = true, NewLine = "\n", PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower }));
+        if (checking && Directory.EnumerateFileSystemEntries(directory).Count() != 1 + queries.Count + queries.Count(q => q.Proof is not null))
+            throw new InvalidDataException("Unexpected files in SMT artifact directory.");
+        return report;
+    }
+
+    private static string Hash(byte[] data) => Convert.ToHexStringLower(SHA256.HashData(data));
+}

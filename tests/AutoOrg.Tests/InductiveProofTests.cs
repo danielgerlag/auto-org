@@ -1,3 +1,6 @@
+using System.Security.Cryptography;
+using System.Text.Json;
+using AutoOrg.Cli;
 using AutoOrg.Core;
 using AutoOrg.Verify.Induction;
 using Xunit;
@@ -10,6 +13,15 @@ public sealed class ExternalZ3TheoryAttribute : TheoryAttribute
     {
         if (Environment.GetEnvironmentVariable("AUTOORG_RUN_Z3") != "1")
             Skip = "External Z3 checks require AUTOORG_RUN_Z3=1 and an SMT solver (z3/cvc5 on PATH or Python z3-solver).";
+    }
+}
+
+public sealed class AletheFactAttribute : FactAttribute
+{
+    public AletheFactAttribute()
+    {
+        if (Environment.GetEnvironmentVariable("AUTOORG_RUN_ALETHE") != "1")
+            Skip = "Set AUTOORG_RUN_ALETHE=1 with cvc5 and carcara on PATH.";
     }
 }
 
@@ -145,7 +157,7 @@ public sealed class InductiveProofTests
     [ExternalZ3Fact]
     public void ExternalLemmaProposals_AreSolverChecked_NeverTrusted()
     {
-        var proposals = new[] { "not valid ((", "!m.fired", "m.fired implies m.locked" };
+        var proposals = new[] { "not valid ((", "!m.fired", "m.fired implies (m.locked && Typo == Typo)", "m.fired implies m.locked" };
         var report = Prove(Machine.Replace("__LEMMA__", ""), new InductionOptions
         {
             MaxCandidates = 0, // only the proposer's candidates
@@ -161,6 +173,7 @@ public sealed class InductiveProofTests
         Assert.Equal(InductionStatus.ProvedWithLemmas, ob.Status);
         Assert.Equal(["forall m in Machine: m.fired implies m.locked"], ob.SuggestedLemmas);
         Assert.Contains(report.Notes, n => n.Contains("not valid", StringComparison.Ordinal));
+        Assert.Contains(report.Notes, n => n.Contains("AORG030") && n.Contains("Typo"));
     }
 
     private const string Reentrant = """
@@ -225,6 +238,158 @@ public sealed class InductiveProofTests
           }
         }
         """;
+
+    [SmtSolverFact]
+    public void Artifacts_ReplayEveryObligation_AndRequireConsistentAssumptionPremises()
+    {
+        var temp = Directory.CreateTempSubdirectory();
+        try
+        {
+            var spec = AorgParser.Parse(Shop.Replace("__REQ__", "require r.total > 0").Replace("__GUAR__", "m.total > 0"));
+            var dir = Path.Combine(temp.FullName, "proof");
+            Assert.True(SmtProofArtifacts.Export(spec, dir, 30_000).Passed);
+            Assert.True(SmtProofArtifacts.Check(spec, dir, 30_000).Passed);
+            using var manifest = JsonDocument.Parse(File.ReadAllText(Path.Combine(dir, "manifest.json")));
+            var queries = manifest.RootElement.GetProperty("queries").EnumerateArray().ToArray();
+            Assert.Equal(["Billing.BilledPositive", "Front.PositiveTotal", "Back.NeedPositive"],
+                queries.Chunk(2).Select(pair => pair[0].GetProperty("subjects")[0].GetString()));
+            foreach (var pair in queries.Chunk(2))
+                Assert.Equal(["sat", "unsat"], pair.Select(q => q.GetProperty("expected").GetString()));
+
+            // Unreachable emit: the guarantee holds, but its contradictory premise would entail anything.
+            var vacuous = AorgParser.Parse(Shop.Replace("__REQ__", "require false").Replace("__GUAR__", "m.total != m.total"));
+            var rejected = Path.Combine(temp.FullName, "vacuous");
+            var ex = Assert.Throws<SmtSolverException>(() => SmtProofArtifacts.Export(vacuous, rejected, 30_000));
+            Assert.Contains("expected sat, got 'unsat'", ex.Message);
+            Assert.False(Directory.Exists(rejected));
+        }
+        finally { temp.Delete(true); }
+    }
+
+    private const string Latch = """
+        org Latch version "1.0.0" {
+          msg Close(id: Id, locked: Bool)
+          actor Gate keyed_by(id: Id) {
+            state { closed: Bool = true }
+            on m: Close from Client { require m.locked closed = m.locked }
+          }
+          verify V {
+            world_emit Client : Close -> Gate
+            invariant Safe: always forall g in Gate: g.closed
+          }
+        }
+        """;
+
+    [SmtSolverFact]
+    public async Task ArtifactCli_RejectsWrongDefinition_MissingChecks_AndRehashedSubstitutions()
+    {
+        var temp = Directory.CreateTempSubdirectory();
+        try
+        {
+            var spec = Path.Combine(temp.FullName, "gate.aorg");
+            var dir = Path.Combine(temp.FullName, "proof");
+            var stderr = new StringWriter();
+            Task<int> Run(params string[] flags) =>
+                AorgCliRunner.RunAsync(["prove", spec, .. flags, "--json"], TextWriter.Null, stderr);
+            File.WriteAllText(spec, Latch);
+            Assert.Equal(1, await Run("--emit-smt"));
+            Assert.Equal(1, await Run("--emit-smt", dir, "--check-smt", dir));
+            Assert.Equal(1, await Run("--emit-smt", dir, "--propose-cmd", "unused"));
+            Assert.Equal(1, await AorgCliRunner.RunAsync(["verify", spec, "--check-smt", dir], TextWriter.Null, stderr));
+            Assert.Equal(1, await Run("--check-smt", dir));
+            Assert.Equal(0, await Run("--emit-smt", dir));
+            Assert.Equal(1, await Run("--emit-smt", dir));
+            Assert.Equal(0, await Run("--check-smt", dir));
+            Assert.Contains("solver replay only", stderr.ToString());
+            var stdout = new StringWriter();
+            stderr.GetStringBuilder().Clear();
+            Assert.Equal(0, await AorgCliRunner.RunAsync(
+                ["verify", spec, "--backend", "induction", "--check-smt", dir, "--depth", "2"], stdout, stderr));
+            Assert.Contains("[PROPERTY]", stdout.ToString());
+            Assert.Contains("counterexample search depth=2", stdout.ToString());
+            Assert.Contains("Declarations: V.Safe", stdout.ToString());
+            Assert.Contains("[SMT] Checked", stderr.ToString());
+            File.WriteAllText(spec, Latch.Replace("1.0.0", "1.0.1"));
+            Assert.Equal(1, await Run("--check-smt", dir));
+            File.WriteAllText(spec, Latch);
+            var manifest = Path.Combine(dir, "manifest.json");
+            var original = File.ReadAllText(manifest);
+            File.WriteAllText(manifest, original.Replace("aorg-smt-v1", "aorg-smt-v99"));
+            Assert.Equal(1, await Run("--check-smt", dir));
+            File.WriteAllText(manifest, original.Replace("\"expected\": \"sat\"", "\"expected\": \"unsat\""));
+            Assert.Equal(1, await Run("--check-smt", dir));
+            File.WriteAllText(manifest, original);
+            var sat = Path.Combine(dir, "0000-sat.smt2");
+            var bytes = File.ReadAllBytes(sat);
+            File.Delete(sat);
+            Assert.Equal(1, await Run("--check-smt", dir));
+            File.WriteAllText(sat, "(assert true)\n(check-sat)\n");
+            File.WriteAllText(manifest, original.Replace(Hash(bytes), Hash(File.ReadAllBytes(sat))));
+            Assert.Equal(1, await Run("--check-smt", dir));
+            Assert.Contains("0000-sat.smt2", stderr.ToString());
+        }
+        finally { temp.Delete(true); }
+    }
+
+    private static string Hash(byte[] data) => Convert.ToHexStringLower(SHA256.HashData(data));
+
+    [SmtSolverFact]
+    public void Artifacts_DoNotPublishUnsupportedOrEmptyProofs()
+    {
+        var temp = Directory.CreateTempSubdirectory();
+        try
+        {
+            var dir = Path.Combine(temp.FullName, "proof");
+            var unsupported = AorgParser.Parse(Latch.Replace("g.closed", "g.escalated"));
+            Assert.False(SmtProofArtifacts.Export(unsupported, dir, 30_000).Passed);
+            var needsLemma = AorgParser.Parse(Machine.Replace("__LEMMA__", ""));
+            Assert.False(SmtProofArtifacts.Export(needsLemma, dir, 30_000).Passed);
+            var empty = AorgParser.Parse(Latch.Replace("invariant Safe: always forall g in Gate: g.closed", ""));
+            Assert.Throws<NotSupportedException>(() => SmtProofArtifacts.Export(empty, dir, 30_000));
+            Assert.False(Directory.Exists(dir));
+        }
+        finally { temp.Delete(true); }
+    }
+
+    [AletheFact]
+    public void Alethe_RequiresActualProofEvenWhenManifestHashMatches()
+    {
+        var temp = Directory.CreateTempSubdirectory();
+        try
+        {
+            var dir = Path.Combine(temp.FullName, "proof");
+            var spec = AorgParser.Parse(Latch);
+            Assert.True(SmtProofArtifacts.Export(spec, dir, 30_000, alethe: true).Passed);
+            Assert.True(SmtProofArtifacts.Check(spec, dir, 30_000, alethe: true).Passed);
+            Assert.Throws<InvalidDataException>(() => SmtProofArtifacts.Check(spec, dir, 30_000));
+            var proof = Path.Combine(dir, "0001-unsat.alethe");
+            var manifest = Path.Combine(dir, "manifest.json");
+            void Reject(string replacement, string reason)
+            {
+                var before = Hash(File.ReadAllBytes(proof));
+                File.WriteAllText(proof, replacement);
+                File.WriteAllText(manifest, File.ReadAllText(manifest).Replace(before, Hash(File.ReadAllBytes(proof))));
+                var ex = Assert.Throws<SmtSolverException>(() => SmtProofArtifacts.Check(spec, dir, 30_000, alethe: true));
+                Assert.Contains(reason, ex.Message);
+            }
+
+            Reject("(step t0 (cl) :rule hole)\n", "holey");
+            // Carcara 1.1.0 reports "valid" here, but the only root conclusion is a tautology.
+            const string scoped = """
+                (anchor :step discharge)
+                (assume local false)
+                (step neg (cl (not false)) :rule false)
+                (step contradiction (cl) :rule resolution :premises (local neg) :args (false true))
+                (step discharge (cl (not false) false) :rule subproof :discharge (local))
+                """;
+            Reject(scoped, "flat");
+            Reject("(step first (cl (not false)) :rule false) " + scoped, "flat");
+            Reject("(step neg (cl (not false)) :rule false)", "root");
+            File.Delete(proof);
+            Assert.Throws<FileNotFoundException>(() => SmtProofArtifacts.Check(spec, dir, 30_000, alethe: true));
+        }
+        finally { temp.Delete(true); }
+    }
 
     [ExternalZ3Fact]
     public void AssumeGuarantee_ProducerGuaranteeIsProven_AndConstrainsConsumer()
@@ -293,6 +458,32 @@ public sealed class InductiveProofTests
           }
         }
         """;
+
+    [SmtSolverFact]
+    public void Artifacts_SharedEmitterKeepsEachGuaranteesDeclaringDomain()
+    {
+        var spec = AorgParser.Parse(Emitter("Bool", "", "emit Out(true) -> External", "o.x")
+            .Replace("domain D {", """
+                domain D1 {
+                  actors: [A]
+                  exports: [Out]
+                  guarantee G: forall o in Out: o.x
+                }
+                domain D2 {
+                """));
+        Assert.DoesNotContain(StaticAnalyzer.Analyze(spec), d => d.Severity == "ERROR");
+        var temp = Directory.CreateTempSubdirectory();
+        try
+        {
+            var dir = Path.Combine(temp.FullName, "proof");
+            Assert.True(SmtProofArtifacts.Export(spec, dir, 30_000).Passed);
+            using var manifest = JsonDocument.Parse(File.ReadAllText(Path.Combine(dir, "manifest.json")));
+            var queries = manifest.RootElement.GetProperty("queries").EnumerateArray();
+            Assert.Equal(["D1.G", "D1.G", "D2.G", "D2.G"], queries.Select(q => q.GetProperty("subjects")[0].GetString()));
+            Assert.True(SmtProofArtifacts.Check(spec, dir, 30_000).Passed);
+        }
+        finally { temp.Delete(true); }
+    }
 
     // Regression cases for false proofs found in review: each guarantee is violated by the real runtime.
     [ExternalZ3Theory]
@@ -423,6 +614,8 @@ public sealed class InductiveProofTests
             Assert.False(report.SolverAvailable);
             Assert.False(report.Passed);
             Assert.Equal(InductionStatus.Unavailable, Assert.Single(report.Obligations).Status);
+            var ex = Assert.Throws<SmtSolverException>(() => SmtProofArtifacts.Check(AorgParser.Parse(Latch), Path.GetTempPath(), 30_000));
+            Assert.Contains("disables the SMT solver", ex.Message);
         }
         finally
         {

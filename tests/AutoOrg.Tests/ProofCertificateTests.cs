@@ -3,6 +3,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using AutoOrg.Cli;
 using AutoOrg.Core;
+using AutoOrg.Tests.Fuzz;
 using AutoOrg.Verify;
 using AutoOrg.Verify.Induction;
 using Xunit;
@@ -250,6 +251,74 @@ public sealed class ProofCertificateTests
         Assert.Equal("TemporalLiveness", failed.FailureKind);
         Assert.Equal("Starts", failed.ViolatedProperty);
         Assert.Equal("Finishes", Assert.Single(failed.Coverage!.VacuousTemporals).Name);
+        var results = ProofCertifier.BoundedResults(stuck.Verifications[0], failed).ToList();
+        Assert.Contains(results, p => p is { Name: "Starts", Result: "violated", HoldsInitially: false });
+        Assert.Contains(results, p => p is { Name: "Finishes", Result: "vacuous", HoldsInitially: true });
+        Assert.All(ProofCertifier.BoundedResults(spec.Verifications[0], limited), p => Assert.Null(p.HoldsInitially));
+    }
+
+    [Fact]
+    public void BoundedResults_UseTemporalDeclarationIndexRatherThanName()
+    {
+        var spec = AorgParser.Parse(ProgressSpec.Replace("temporal Finishes:", "temporal Starts:"));
+        var verify = spec.Verifications.Single();
+        var report = OrgModelChecker.Verify(spec, verify);
+        Assert.Collection(ProofCertifier.BoundedResults(verify, report),
+            first => Assert.True(first is { Name: "Starts", Result: "proved", HoldsInitially: false }),
+            second => Assert.True(second is { Name: "Starts", Result: "vacuous", HoldsInitially: true }));
+    }
+
+    [Fact]
+    public void BoundedResults_AttributeViolationToSecondSameNamedTemporal()
+    {
+        var spec = AorgParser.Parse(ProgressSpec.Replace("temporal Finishes:", "temporal Starts:")
+            .Replace("!j.started || j.done", "j.done"));
+        var verify = spec.Verifications.Single();
+        var report = OrgModelChecker.Verify(spec, verify);
+        Assert.Equal("TemporalLiveness", report.FailureKind);
+        Assert.Collection(ProofCertifier.BoundedResults(verify, report),
+            first => Assert.Equal("proved", first.Result),
+            second => Assert.Equal("violated", second.Result));
+        Assert.Equal("j.done", OrgModelChecker.ExplainViolation(spec, verify, report)!.Expression);
+    }
+
+    [Theory]
+    [InlineData("a.total > 0")]
+    [InlineData("a.total < 100")]
+    public void BoundedResults_AttributeViolationToSecondSameNamedInvariant(string predicate)
+    {
+        var spec = AorgParser.Parse(Spec.Replace("a.total >= 0",
+            $"a.total >= 0\n    invariant NonNeg: always forall a in PayActor: {predicate}"));
+        var verify = spec.Verifications.Single();
+        var report = OrgModelChecker.Verify(spec, verify);
+        Assert.Equal("SafetyInvariant", report.FailureKind);
+        Assert.Collection(ProofCertifier.BoundedResults(verify, report),
+            first => Assert.Equal("skipped", first.Result),
+            second => Assert.Equal("violated", second.Result));
+        Assert.Equal(predicate, OrgModelChecker.ExplainViolation(spec, verify, report)!.Expression);
+    }
+
+    [Fact]
+    public async Task Cli_BuildReportsTheFailingSameNamedVerifyBlock()
+    {
+        var tmp = Directory.CreateTempSubdirectory("aorg-duplicate-block-");
+        try
+        {
+            var path = Path.Combine(tmp.FullName, "jobs.aorg");
+            await File.WriteAllTextAsync(path, ProgressSpec.Replace("verify Jobs {", """
+                verify Jobs {
+                  bounds { Id: {"First"} }
+                  invariant Ready: always forall j in Job: !j.started
+                }
+                verify Jobs {
+                """).Replace("!j.started || j.done", "j.done"));
+            var result = await RunCliAsync(["build", path]);
+            Assert.Equal(1, result.Code);
+            Assert.Contains("Id={J1}", result.Stderr);
+            Assert.Contains("Jobs.Finishes (temporal, bfs, exhaustive finite): VIOLATED", result.Stderr);
+            Assert.DoesNotContain("Jobs.Ready", result.Stderr);
+        }
+        finally { tmp.Delete(recursive: true); }
     }
 
     [Fact]
@@ -264,13 +333,15 @@ public sealed class ProofCertificateTests
             var (code, output, _) = await RunCliAsync(["verify", path]);
             Assert.Equal(0, code);
             Assert.Contains("vacuous_temporals=1", output);
+            Assert.Contains("Jobs.Starts (temporal, bfs, exhaustive finite): PROVED", output);
+            Assert.Contains("Jobs.Finishes (temporal, bfs, exhaustive finite): VACUOUS", output);
             Assert.Contains("initial state", output);
             var (strict, _, error) = await RunCliAsync(["verify", path, "--fail-on-vacuity"]);
             Assert.Equal(1, strict);
             Assert.Contains("[Vacuity] Finishes", error);
             var (build, _, buildError) = await RunCliAsync(["build", path, "--strict", "-o", bundle]);
             Assert.Equal(1, build);
-            Assert.Contains("Jobs.Finishes", buildError);
+            Assert.Contains("Jobs.Finishes (temporal, bfs, exhaustive finite): VACUOUS", buildError);
             Assert.False(File.Exists(bundle));
         }
         finally
@@ -384,11 +455,14 @@ public sealed class ProofCertificateTests
         }
         """;
 
+    private static readonly string InductiveSpecWithEnum =
+        InductiveSpec.Replace("  msg Set(", "  enum Kind { A, B }\n  msg Set(");
+
     [Theory]
     [InlineData("  msg Set(id: Id, v: Int)", "  enum Color { Red, Blue }\n  msg Set(id: Id, v: Int)")]
     [InlineData("  msg Set(id: Id, v: Int)", "  msg Set(id: Id, v: Int, tags: List<Str>)")]
     [InlineData("state { n: Int = 0 }", "state { n: Int = 0  seen: Set<Int> = {} }")]
-    [InlineData("      n = s.v\n", "      n = s.v\n      escalate Boss reason \"r\"\n")]
+    [InlineData("  msg Set(id: Id, v: Int)", "  msg Set(id: Id, v: Int, roles: Set<Role>)")]
     [InlineData("on s: Set from Client {\n      require s.v >= 0 && s.v <= 100\n      n = s.v\n    }", "on s: Set from Client {\n      require s.v >= 0 && s.v <= 100\n      n = s.v\n    }\n    on s2: Set from Client {\n      n = 0\n    }")]
     public void FuzzFragment_IsAnAllowListOfWhatTheFuzzerGenerates(string find, string replace)
     {
@@ -396,6 +470,44 @@ public sealed class ProofCertificateTests
         var src = InductiveSpec.Replace("\r\n", "\n").Replace("  msg Set(id: Id, v: Int)", "  msg Set(id: Id, v: Int)\n  role Boss { sla: 1h on_timeout -> default_reject }");
         Assert.Contains(find, src);
         Assert.NotEmpty(InductionFuzzFragment.OutsideReasons(AorgParser.Parse(src.Replace(find, replace))));
+    }
+
+    [SmtSolverFact]
+    public void SupportDesk_ProvedApprovalGate_IsExercisedAndRecordedAsFuzzValidated()
+    {
+        var root = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));
+        var spec = AorgParser.ParseFile(Path.Combine(root, "examples", "SimpleSupportDesk", "desk.aorg"));
+        var result = ProofCertifier.Certify(spec, "induction");
+        Assert.True(result.Passed, string.Join("\n", result.Failures));
+        var certificate = result.Certificate!;
+        Assert.Equal(ProofTiers.StrictFormal, certificate.Tier);
+        var run = Assert.Single(certificate.Engines, e => e.Name == "induction");
+        Assert.True(run.FuzzValidatedFragment, run.Detail);
+        Assert.Contains(certificate.Properties, p => p is
+        {
+            Verify: "SupportGuarantees", Name: "HighRefundRequiresManager", Engine: "induction",
+            IsValidatedUnboundedProof: true
+        });
+
+        var claims = InductionFuzzer.Claims(spec, InductiveInvariantProver.Prove(spec));
+        Assert.Contains(claims, c => c.Kind == "invariant");
+        var executor = new FuzzExecutor(spec, claims);
+        bool exercised = false;
+        for (int seed = 1; seed <= 100; seed++)
+        {
+            Assert.Null(executor.Run(seed, 14, (env, c) =>
+            {
+                if (c.NewState.Fields["refund_usd"] is int and > 100)
+                {
+                    Assert.Equal("Manager", env.Sender);
+                    Assert.True(Assert.IsType<bool>(c.NewState.Fields["paid"]));
+                    Assert.Contains("Manager", Assert.IsType<HashSet<string>>(c.NewState.Fields["approvals"]));
+                    Assert.Contains(c.Outbox, e => e is AppendMemoryOutbox { MemoryName: "AuditLog" });
+                    exercised = true;
+                }
+            }));
+        }
+        Assert.True(exercised);
     }
 
     [SmtSolverFact]
@@ -412,8 +524,7 @@ public sealed class ProofCertificateTests
         Assert.Empty(InductionFuzzFragment.OutsideReasons(AorgParser.Parse(twoActors)));
 
         // An enum puts the spec outside the fragment the differential fuzzer covers.
-        var withEnum = InductiveSpec.Replace("  msg Set(id: Id, v: Int)", "  enum Kind { A, B }\n  msg Set(id: Id, v: Int)");
-        var outside = ProofCertifier.Certify(AorgParser.Parse(withEnum), "induction").Certificate!;
+        var outside = ProofCertifier.Certify(AorgParser.Parse(InductiveSpecWithEnum), "induction").Certificate!;
         Assert.Contains(outside.Properties, p => p is { Name: "InRange", Engine: "induction", FuzzValidated: false });
         Assert.False(outside.Engines.Single(e => e.Name == "induction").FuzzValidatedFragment);
     }
@@ -610,6 +721,190 @@ public sealed class ProofCertificateTests
     }
 
     [Fact]
+    public async Task Cli_DistinguishesFiniteProofVacuityViolationAndTruncation()
+    {
+        var dir = Directory.CreateTempSubdirectory("aorg-scope-");
+        try
+        {
+            var path = Path.Combine(dir.FullName, "check.aorg");
+            var src = Spec.Replace("a.total >= 0", "(a.total < 0) implies (a.total < -5)");
+            await File.WriteAllTextAsync(path, src);
+            var (rc, output, error) = await RunCliAsync(["verify", path, "--fail-on-vacuity"]);
+            Assert.Equal(1, rc);
+            Assert.Contains("PayProof.NonNeg (invariant, bfs, exhaustive finite): VACUOUS", output);
+            Assert.Contains("MaxStates=200000", output);
+            Assert.Contains("MaxMailboxes=3", output);
+            Assert.Contains("world inputs: Client:Pay->PayActor", output);
+            Assert.DoesNotContain("VIOLATION:", error);
+
+            await File.WriteAllTextAsync(path, Spec.Replace("a.total >= 0", "a.total < 100"));
+            var violation = await RunCliAsync(["verify", path]);
+            Assert.Equal(1, violation.Code);
+            Assert.Contains("PayProof.NonNeg (invariant, bfs, bounded): VIOLATED", violation.Stdout);
+            Assert.Contains("VIOLATION:", violation.Stderr);
+
+            await File.WriteAllTextAsync(path, Spec.Replace("MaxMailboxes: {3}", "MaxStates: {1}"));
+            foreach (var cmd in new[] { "verify", "build" })
+            {
+                var result = await RunCliAsync([cmd, path]);
+                Assert.Equal(1, result.Code);
+                Assert.Contains("PayProof.NonNeg (invariant, bfs, bounded): INCONCLUSIVE", result.Stdout + result.Stderr);
+                Assert.Contains("raise MaxStates", result.Stdout + result.Stderr);
+                Assert.DoesNotContain("VIOLATION:", result.Stderr);
+                Assert.DoesNotContain("vacuous_invariants=0", result.Stdout);
+            }
+
+            await File.WriteAllTextAsync(path, Spec.Replace("a.total >= 0", """
+                a.total >= 0
+                    temporal NonNegative: eventually forall a in PayActor: a.total >= 0
+                    temporal Impossible: eventually forall a in PayActor: a.total < 0
+                    temporal Later: eventually forall a in PayActor: a.total > 0
+                """));
+            var liveness = await RunCliAsync(["verify", path]);
+            Assert.Equal(1, liveness.Code);
+            Assert.Contains("NonNegative (temporal, bfs, exhaustive finite): VACUOUS", liveness.Stdout);
+            Assert.Contains("Impossible (temporal, bfs, exhaustive finite): VIOLATED", liveness.Stdout);
+            Assert.Contains("Later (temporal, bfs, bounded): INCONCLUSIVE", liveness.Stdout);
+            Assert.Contains("weak fairness", liveness.Stdout);
+        }
+        finally { dir.Delete(recursive: true); }
+    }
+
+    [SmtSolverFact]
+    public async Task Cli_InductionViolationBeyondFiniteDomainFailsBuild()
+    {
+        var dir = Directory.CreateTempSubdirectory("aorg-violation-");
+        try
+        {
+            var path = Path.Combine(dir.FullName, "check.aorg");
+            await File.WriteAllTextAsync(path, InductiveSpec
+                .Replace("MaxMailboxes: {2}", "MaxMailboxes: {2} AutoDomains: {false}")
+                .Replace("b.n >= 0 && b.n <= 100", "b.n != 50"));
+            var result = await RunCliAsync(["build", path, "--backend", "induction"]);
+            Assert.Equal(1, result.Code);
+            Assert.Contains("Finite BFS checks passed", result.Stdout);
+            Assert.Contains("Box.InRange: VIOLATED", result.Stdout);
+            Assert.Contains("Caps.InRange", result.Stdout);
+            Assert.DoesNotContain("SKIPPED", result.Stdout);
+            Assert.False(File.Exists(Path.ChangeExtension(path, ".orgir.json")));
+        }
+        finally { dir.Delete(recursive: true); }
+    }
+
+    [SmtSolverFact]
+    public Task Cli_StrictBuildReportsFuzzValidatedInduction() =>
+        AssertInductionReportsAsync(InductiveSpec, "PROVED (fuzz-validated fragment)", fuzzValidated: true, outsideReason: null);
+
+    [SmtSolverFact]
+    public Task Cli_StrictBuildReportsProvedInductionOutsideTheFragment() =>
+        AssertInductionReportsAsync(InductiveSpecWithEnum,
+            "PROVED (outside the fuzz-validated fragment; does not count toward strict_formal)",
+            fuzzValidated: false, outsideReason: "enums");
+
+    [SmtSolverFact]
+    public Task Cli_StrictBuildReportsUnsupportedInductionAsSkipped() =>
+        AssertInductionReportsAsync(InductiveSpec.Replace("n: Int = 0", "n: Int64 = 0"),
+            "UNSUPPORTED", fuzzValidated: null, outsideReason: "state field Box.n has type Int64");
+
+    private static async Task AssertInductionReportsAsync(string source, string verdict, bool? fuzzValidated, string? outsideReason)
+    {
+        var dir = Directory.CreateTempSubdirectory("aorg-induction-");
+        try
+        {
+            var path = Path.Combine(dir.FullName, "caps.aorg");
+            var bundle = Path.Combine(dir.FullName, "caps.orgir.json");
+            var prefix = Path.Combine(dir.FullName, "ci");
+            await File.WriteAllTextAsync(path, source);
+
+            var unsupported = fuzzValidated is null;
+            var provedCount = unsupported ? 0 : 1;
+            var validatedCount = fuzzValidated == true ? 1 : 0;
+            var prove = await RunCliAsync(["prove", path]);
+            Assert.Equal(unsupported ? 1 : 0, prove.Code);
+            Assert.Contains($"[INDUCT] Box.InRange: {verdict}", prove.Stdout);
+            Assert.Contains("Declarations: Caps.InRange", prove.Stdout);
+            Assert.Contains($"{provedCount}/1 obligation(s) proven unboundedly; {validatedCount} fuzz-validated;",
+                unsupported ? prove.Stderr : prove.Stdout);
+
+            var json = await RunCliAsync(["prove", path, "--json"]);
+            Assert.Equal(prove.Code, json.Code);
+            using var doc = JsonDocument.Parse(json.Stdout);
+            var obligation = Assert.Single(doc.RootElement.GetProperty("Obligations").EnumerateArray());
+            Assert.Equal("Caps.InRange", Assert.Single(obligation.GetProperty("Covers").EnumerateArray()).GetString());
+            Assert.Equal(unsupported ? "Unsupported" : "Proved", obligation.GetProperty("Status").GetString());
+            Assert.Equal(fuzzValidated, obligation.GetProperty("FuzzValidated").Deserialize<bool?>());
+            var reasons = doc.RootElement.GetProperty("OutsideFragmentReasons").EnumerateArray();
+            if (outsideReason is null)
+                Assert.Empty(reasons);
+            else
+            {
+                Assert.Equal(outsideReason, Assert.Single(reasons).GetString());
+                Assert.Contains($"Outside the fuzz-validated fragment: {outsideReason}", prove.Stdout);
+            }
+
+            Assert.Equal(0, (await RunCliAsync(["keygen", "-o", prefix])).Code);
+            var build = await RunCliAsync(["build", path, "--strict", "--backend", "induction", "--sign-key", prefix + ".key.pem", "-o", bundle]);
+            Assert.True(build.Code == 0, build.Stderr);
+            var verify = await RunCliAsync(["verify-bundle", bundle, "--trusted-key", prefix + ".pub.pem", "--reverify"]);
+            Assert.True(verify.Code == 0, verify.Stderr);
+            Assert.Contains("Accepted evidence: trusted DSSE signature", verify.Stdout);
+            var outcome = unsupported ? "SKIPPED (UNSUPPORTED)" : verdict;
+            foreach (var report in new[] { build.Stdout, verify.Stdout })
+            {
+                Assert.Contains("strict_formal: exhaustive finite verification", report);
+                Assert.Contains("Caps.InRange (invariant, bfs, exhaustive finite): PROVED", report);
+                Assert.Contains("completed engines=bfs+induction", report);
+                Assert.Contains("induction: completed", report);
+                Assert.Contains($"{provedCount} obligation(s) proved ({validatedCount} in the fuzz-validated fragment)", report);
+                Assert.Contains($"Caps.InRange (inductive_invariant, induction, unbounded): {outcome}", report);
+                if (outsideReason is not null)
+                    Assert.Contains($"outside the fuzz-validated fragment: {outsideReason}", report);
+                Assert.Contains($"Fuzz-validated unbounded results: {validatedCount}.", report);
+            }
+        }
+        finally { dir.Delete(recursive: true); }
+    }
+
+    [Fact]
+    public async Task Cli_ReportsTheAcceptedPayloadNotTheSuppliedCopyOrFirstSignature()
+    {
+        var dir = Directory.CreateTempSubdirectory("aorg-accepted-");
+        try
+        {
+            var (key, trust) = NewKey();
+            using var signingKey = key;
+            using var other = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+            var path = Path.Combine(dir.FullName, "bundle.json");
+            var pub = Path.Combine(dir.FullName, "trusted.pem");
+            var manifest = JsonNode.Parse(SignedBundle(key).ToManifestJson())!;
+            var attestation = manifest["attestation"]!;
+            attestation["certificate"]!["engine"] = "untrusted-copy";
+            attestation["certificate"]!["properties"]![0]!["name"] = "NotActuallyProved";
+            attestation["envelope"]!["signatures"]!.AsArray().Insert(0, new JsonObject { ["keyid"] = "other", ["sig"] = "" });
+            await File.WriteAllTextAsync(path, manifest.ToJsonString());
+            await File.WriteAllTextAsync(pub, key.ExportSubjectPublicKeyInfoPem());
+            var signed = await RunCliAsync(["verify-bundle", path, "--trusted-key", pub, "--reverify"]);
+            Assert.True(signed.Code == 0, signed.Stderr);
+            Assert.Contains($"trusted DSSE signature (keyid={trust.TrustedKeys.Single().KeyId})", signed.Stdout);
+            Assert.DoesNotContain("local BFS", signed.Stdout);
+
+            await File.WriteAllTextAsync(pub, other.ExportSubjectPublicKeyInfoPem());
+            var fallback = await RunCliAsync(["verify-bundle", path, "--trusted-key", pub, "--reverify"]);
+            Assert.True(fallback.Code == 0, fallback.Stderr);
+            Assert.Contains("Not accepted: signature:", fallback.Stdout);
+            Assert.Contains("Accepted evidence: local BFS re-verification", fallback.Stdout);
+            foreach (var output in new[] { signed.Stdout, fallback.Stdout })
+            {
+                Assert.Contains("Supplied (informational): tier=strict_formal engine=untrusted-copy", output);
+                Assert.Contains("completed engines=bfs ", output);
+                Assert.Contains("PayProof.NonNeg", output);
+                Assert.DoesNotContain("NotActuallyProved", output);
+            }
+        }
+        finally { dir.Delete(recursive: true); }
+    }
+
+    [Fact]
     public async Task AorgCli_Keygen_SignedBuild_VerifyBundle_And_StrictFlag()
     {
         var tmp = Path.Combine(Path.GetTempPath(), $"aorg-proofcert-{Guid.NewGuid():N}");
@@ -655,6 +950,8 @@ public sealed class ProofCertificateTests
             var (rcPre, outPre, errPre) = await RunCliAsync(["verify-bundle", preCertFile, "--policy", "strict", "--reverify"]);
             Assert.True(rcPre == 0, errPre);
             Assert.Contains("ACCEPTED", outPre);
+            Assert.Contains("Accepted evidence: local BFS re-verification", outPre);
+            Assert.Contains("SupportGuarantees.HighRefundRequiresManager", outPre);
 
             var (rcMinOk, outMinOk, errMinOk) = await RunCliAsync(["verify-bundle", bundleFile, "--trusted-key", prefix + ".pub.pem", "--min-verifier-version", "0.0.1"]);
             Assert.True(rcMinOk == 0, errMinOk);

@@ -1,3 +1,4 @@
+using AutoOrg.Core;
 using AutoOrg.Tests.Fuzz;
 using AutoOrg.Verify.Induction;
 using Xunit;
@@ -63,20 +64,85 @@ public sealed class InductionDifferentialFuzzTests(ITestOutputHelper output)
 
         Assert.True(stats.HarnessErrors == 0, "fuzz harness errors:\n" + report);
         Assert.True(stats.ParseErrors == 0, "generator produced unparsable specs:\n" + report);
+        Assert.True(stats.ProverErrors == 0, "prover errors:\n" + report);
         Assert.True(stats.ProvedInvariants + stats.ProvedGuarantees > 0, "fuzzing proved nothing, so it checked nothing:\n" + report);
         Assert.True(failures.Count == 0, $"{failures.Count} false proof(s):\n{report}");
     }
 
-    /// <summary>
-    /// Proof certificates trust induction proofs only inside <see cref="InductionFuzzFragment"/>; every spec this fuzzer
-    /// generates must classify as inside it, or the fragment claims coverage the fuzzer never provides.
-    /// </summary>
+    [SmtSolverFact]
+    public void GeneratedRoleTurns_CheckProvedClaimsOnBothOutboxBranches()
+    {
+        foreach (var (size, empty) in new[] { ("size", "is_empty"), ("len", "non_empty"), ("count", "not_empty") })
+        {
+            var generated = new FuzzGenerator(42).RoleTurns(size, empty);
+            FInvariant[] probes =
+            [
+                new("V", "ZeroWidth", "A", "a", "a.width == 0"),
+                new("V", "NoRoles", "A", "a", "a.nr == 0"),
+                new("V", "NoTags", "A", "a", "a.nt == 0"),
+                new("V", "AlwaysBoss", "A", "a", "a.seen implies Boss in a.roles"),
+                new("V", "AlwaysLead", "A", "a", "a.seen implies Lead in a.roles")
+            ];
+            var spec = AorgParser.Parse((generated with { Invariants = [.. generated.Invariants, .. probes] }).Render());
+            Assert.Empty(InductionFuzzFragment.OutsideReasons(spec));
+            Assert.DoesNotContain(StaticAnalyzer.Analyze(spec), d => d.Severity == "ERROR");
+            var report = InductiveInvariantProver.Prove(spec, InductionFuzzer.Options(SmtSolverFactAttribute.Info));
+            var claims = InductionFuzzer.Claims(spec, report);
+            Assert.True(claims.Where(c => c.Kind == "invariant").Select(c => c.Subject).ToHashSet().SetEquals(["A.Members", "A.Sizes"]),
+                string.Join("\n", report.Obligations.Select(o => $"{o.Subject}: {o.Status} {o.Detail}")));
+            var executor = new FuzzExecutor(spec, claims);
+            var roles = new HashSet<string>();
+            var tags = new HashSet<string>();
+            int escalations = 0, curations = 0;
+            var failure = executor.Run(42, 100, (env, c) =>
+            {
+                var fields = c.NewState.Fields;
+                var text = Assert.IsType<string>(env.Payload["payload_hash"]);
+                Assert.Equal(text, fields["s"]);
+                Assert.Equal(2, c.Outbox.Count);
+                Assert.Equal(new AppendMemoryOutbox("LogEntries", env.Sender), c.Outbox[0]);
+                roles.Add(env.Sender);
+                tags.Add(text);
+                Assert.True(roles.SetEquals(Assert.IsType<HashSet<string>>(fields["roles"])));
+                Assert.True(tags.SetEquals(Assert.IsType<HashSet<string>>(fields["tags"])));
+                Assert.Equal(text.Length, fields["width"]);
+                Assert.Equal(roles.Count, fields["nr"]);
+                Assert.Equal(tags.Count, fields["nt"]);
+                if (text.Length == 0)
+                {
+                    Assert.Equal(new EscalateOutbox("Lead", "blank"), c.Outbox[1]);
+                    escalations++;
+                }
+                else
+                {
+                    Assert.Equal(new CurateMemoryOutbox("Notes", text), c.Outbox[1]);
+                    curations++;
+                }
+            });
+            Assert.Null(failure);
+            Assert.True(roles.SetEquals(["Boss", "Lead"]));
+            Assert.True(escalations > 0 && curations > tags.Count);
+
+            // Each probe holds initially but must break on a commit, including either role arriving first.
+            foreach (var probe in probes)
+            {
+                var result = Assert.Single(report.Obligations, o => o.Subject == $"A.{probe.Name}");
+                Assert.True(result.Status == InductionStatus.Violated, $"{result.Subject}: {result.Status} {result.Detail}");
+                var falseClaim = new FuzzClaim("invariant", probe.Name, "A", null, "a", AorgParser.ParseExpression(probe.Expr));
+                var probeExecutor = new FuzzExecutor(spec, [falseClaim]);
+                var failureProbe = Enumerable.Range(1, 32).Select(seed => probeExecutor.Run(seed, 1)).FirstOrDefault(b => b is not null);
+                Assert.NotNull(failureProbe);
+                Assert.Contains(failureProbe.Trace, t => t.Contains("COMMITTED", StringComparison.Ordinal));
+            }
+        }
+    }
+
     [Fact]
     public void FuzzGeneratedSpecs_LieInsideTheCertifiedFuzzFragment()
     {
         for (int seed = 1; seed <= 300; seed++)
         {
-            var spec = AutoOrg.Core.AorgParser.Parse(new FuzzGenerator(seed).Generate().Render());
+            var spec = AorgParser.Parse(new FuzzGenerator(seed).Generate().Render());
             Assert.True(InductionFuzzFragment.OutsideReasons(spec).Count == 0,
                 $"seed {seed}: {string.Join("; ", InductionFuzzFragment.OutsideReasons(spec))}");
         }
