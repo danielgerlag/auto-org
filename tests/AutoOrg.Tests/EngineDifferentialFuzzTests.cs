@@ -20,7 +20,7 @@ public sealed class EngineDifferentialFuzzTests
     // the replay scheduler hook). 10, 26, 32, 34, 69 and 90 carry domain probes (extern ensures, offsets, judge
     // thresholds, typed bounds, abs, lengths) that the random-execution oracle caught as BFS false passes before
     // ValueDomains handled them.
-    private static readonly int[] FixedSeeds = [.. Enumerable.Range(1, 30), 32, 34, 36, 66, 69, 86, 90, 368, 651, 1713, 2284, 2307, 2668];
+    private static readonly int[] FixedSeeds = [.. Enumerable.Range(1, 30), 32, 34, 36, 66, 69, 73, 86, 90, 368, 651, 1713, 2284, 2307, 2668];
 
     private static string WorkDir()
     {
