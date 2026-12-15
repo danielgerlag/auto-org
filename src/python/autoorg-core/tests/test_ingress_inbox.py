@@ -256,6 +256,37 @@ def test_document_store_capacity_rejection_drops_only_the_reservation_it_created
     assert store.try_admit(entry("own", "own-1", "L", body="corrected"), InboxLimits(10, 10)).decision == InboxAdmitDecision.ADMITTED
 
 
+@pytest.mark.parametrize("removal", ["delete", "purge"])
+def test_document_store_delete_and_purge_keep_the_indexes_of_a_readmission_that_took_over_the_reservation(removal):
+    """.NET `DocumentStore_DeleteAndPurge_KeepTheIndexesOfAReadmissionThatTookOverTheReservation`."""
+    from autoorg_core.inbox_documents import DocumentInboxStore
+    e = entry("readmit", "re-1", "L")
+    readmitted = []
+    hooked = []
+
+    def before(ops):
+        # The entry is gone, its indexes not yet: another replica admits the same envelope again in between.
+        if hooked and not readmitted and any(op[0] == "delete" and op[1] == "env" for op in ops):
+            readmitted.append(other.try_admit(e, InboxLimits(10, 10)))
+
+    docs = _interleaving_docs(before)
+    store = DocumentInboxStore(docs)
+    other = DocumentInboxStore(_plain_view(docs))
+    assert store.try_admit(e, InboxLimits(10, 10)).decision == InboxAdmitDecision.ADMITTED
+    (claim,) = store.claim_lane_heads("readmit", "o", 1, 60)
+    assert store.transition(claim, InboxTransition.HandOff(InboxOutcome.COMMITTED, "p"))
+    assert store.complete("readmit", "re-1", True, 0)
+    hooked.append(True)
+    if removal == "delete":
+        assert store.delete("readmit", "re-1")
+    else:
+        assert store.purge_expired(86400, 10) == 1
+    assert readmitted[0].decision == InboxAdmitDecision.ADMITTED
+    assert other.get("readmit", "re-1").status == InboxStatus.QUEUED
+    assert other.find_by_receipt("readmit", e.receipt_id_sha256) is not None
+    assert other.try_admit(e, InboxLimits(10, 10)).decision == InboxAdmitDecision.DUPLICATE
+
+
 def test_entry_codec_keeps_non_ascii_and_html_characters_unescaped():
     e = entry("s", "u1", "L")
     e = replace(e, envelope=replace(e.envelope, payload={"t": "\u6771<&>'+\"\\\U0001F600\u0001"}))

@@ -513,10 +513,25 @@ public sealed class DocumentInboxStore : IInboxStore
         await _docs.TryBatchAsync(EnvelopePk(entry.Scope, entry.EnvelopeId), [InboxDocumentOp.Delete(EnvelopeIndexId, index.ETag)], ct).ConfigureAwait(false);
     }
 
-    private async Task DropIndexesAsync(string scope, string envelopeId, string receiptSha256, CancellationToken ct)
+    /// <summary>The envelope and receipt index documents of an entry, read while the entry still exists (so before anyone can take them over).</summary>
+    private async Task<(InboxDocument? Env, InboxDocument? Rcpt)> IndexesAsync(string scope, string envelopeId, string receiptSha256, CancellationToken ct)
     {
-        await _docs.TryBatchAsync(EnvelopePk(scope, envelopeId), [InboxDocumentOp.Delete(EnvelopeIndexId)], ct).ConfigureAwait(false);
-        await _docs.TryBatchAsync(ReceiptPk(scope, receiptSha256), [InboxDocumentOp.Delete(ReceiptIndexId)], ct).ConfigureAwait(false);
+        var env = await _docs.ReadAsync(EnvelopePk(scope, envelopeId), EnvelopeIndexId, ct).ConfigureAwait(false);
+        var rcpt = await _docs.ReadAsync(ReceiptPk(scope, receiptSha256), ReceiptIndexId, ct).ConfigureAwait(false);
+        return (env is not null && env.Str("scope") == scope && env.Str("envelopeId") == envelopeId ? env : null,
+            rcpt is not null && rcpt.Str("scope") == scope && rcpt.Str("envelopeId") == envelopeId ? rcpt : null);
+    }
+
+    /// <summary>
+    /// Drops the indexes of a deleted entry only at the versions read before the delete: a same-id admission that took the
+    /// entryless reservation over in between rewrote them, and keeps them.
+    /// </summary>
+    private async Task DropIndexesAsync((InboxDocument? Env, InboxDocument? Rcpt) indexes, CancellationToken ct)
+    {
+        if (indexes.Env is { } env)
+            await _docs.TryBatchAsync(env.Pk, [InboxDocumentOp.Delete(EnvelopeIndexId, env.ETag)], ct).ConfigureAwait(false);
+        if (indexes.Rcpt is { } rcpt)
+            await _docs.TryBatchAsync(rcpt.Pk, [InboxDocumentOp.Delete(ReceiptIndexId, rcpt.ETag)], ct).ConfigureAwait(false);
     }
 
     private async Task<InboxClaim?> TryClaimAsync(LaneDoc? lane, string owner, TimeSpan lease, IReadOnlyCollection<string>? excluded, CancellationToken ct)
@@ -803,12 +818,13 @@ public sealed class DocumentInboxStore : IInboxStore
             var (e, etag, _) = await FindAsync(scope, envelopeId, ct).ConfigureAwait(false);
             if (e is null || !InboxStatus.IsTerminal(e.Status)) return false;
             var lane = await ReadLaneAsync(scope, e.LaneKey, ct).ConfigureAwait(false);
+            var indexes = await IndexesAsync(scope, envelopeId, e.ReceiptIdSha256, ct).ConfigureAwait(false);
             var ops = new List<InboxDocumentOp> { InboxDocumentOp.Delete(EntryId(envelopeId), etag), InboxDocumentOp.Delete(SlotId(e.LaneKey, e.LaneSeq)) };
             if (lane is { Blocked: true } && lane.Head == e.LaneSeq)
                 ops.Add(LaneOp(lane, await AdvancedAsync(lane, e.LaneSeq, ct).ConfigureAwait(false) ?? Emptied(lane)));
             if (await _docs.TryBatchAsync(LanePk(scope, e.LaneKey), ops, ct).ConfigureAwait(false))
             {
-                await DropIndexesAsync(scope, envelopeId, e.ReceiptIdSha256, ct).ConfigureAwait(false);
+                await DropIndexesAsync(indexes, ct).ConfigureAwait(false);
                 await DropPayloadAsync(scope, envelopeId, OutOfLine(e)?.Hash ?? "", ct).ConfigureAwait(false);
                 Notify(scope);
                 return true;
@@ -863,9 +879,10 @@ public sealed class DocumentInboxStore : IInboxStore
             if (!InboxStatus.IsTerminal(e.Status)) continue;
             if (e.Status == InboxStatus.Dead && await ReadLaneAsync(e.Scope, e.LaneKey, ct).ConfigureAwait(false) is { Blocked: true } lane && lane.Head == e.LaneSeq)
                 continue;
+            var indexes = await IndexesAsync(e.Scope, e.EnvelopeId, e.ReceiptIdSha256, ct).ConfigureAwait(false);
             if (!await _docs.TryBatchAsync(d.Pk, [InboxDocumentOp.Delete(d.Id, d.ETag), InboxDocumentOp.Delete(SlotId(e.LaneKey, e.LaneSeq))], ct).ConfigureAwait(false))
                 continue;
-            await DropIndexesAsync(e.Scope, e.EnvelopeId, e.ReceiptIdSha256, ct).ConfigureAwait(false);
+            await DropIndexesAsync(indexes, ct).ConfigureAwait(false);
             await DropPayloadAsync(e.Scope, e.EnvelopeId, d.Str("payloadHash"), ct).ConfigureAwait(false);
             removed++;
         }

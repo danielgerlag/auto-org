@@ -759,6 +759,37 @@ public sealed partial class IngressInboxTests
         Assert.Equal(InboxAdmitDecision.Admitted, (await store.TryAdmitAsync(corrected, new InboxLimits(10, 10))).Decision);
     }
 
+    [Theory]
+    [InlineData("delete")]
+    [InlineData("purge")]
+    public async Task DocumentStore_DeleteAndPurge_KeepTheIndexesOfAReadmissionThatTookOverTheReservation(string removal)
+    {
+        var docs = new InMemoryInboxDocumentStore();
+        var slow = new InterleavingDocs(docs);
+        var store = new DocumentInboxStore(slow);
+        var other = new DocumentInboxStore(docs);
+        var e = InboxStoreContract.Entry("readmit", "re-1", "L");
+        Assert.Equal(InboxAdmitDecision.Admitted, (await store.TryAdmitAsync(e, new InboxLimits(10, 10))).Decision);
+        var claim = Assert.Single(await store.ClaimLaneHeadsAsync("readmit", "o", 1, TimeSpan.FromMinutes(1)));
+        Assert.True(await store.TransitionAsync(claim, new InboxTransition.HandOff(InboxOutcome.Committed, "p")));
+        Assert.True(await store.CompleteAsync("readmit", "re-1", true, TimeSpan.Zero));
+
+        InboxAdmitResult? readmitted = null;
+        slow.BeforeBatch = async ops =>
+        {
+            // The entry is gone, its indexes not yet: another replica admits the same envelope again in between.
+            if (readmitted is null && ops.Any(o => o.Kind == InboxDocumentOpKind.Delete && o.Id == "env"))
+                readmitted = await other.TryAdmitAsync(e, new InboxLimits(10, 10));
+        };
+        if (removal == "delete") Assert.True(await store.DeleteAsync("readmit", "re-1"));
+        else Assert.Equal(1, await store.PurgeExpiredAsync(TimeSpan.FromDays(1), 10));
+
+        Assert.Equal(InboxAdmitDecision.Admitted, readmitted!.Decision);
+        Assert.Equal(InboxStatus.Queued, (await other.GetAsync("readmit", "re-1"))!.Status);
+        Assert.NotNull(await other.FindByReceiptAsync("readmit", e.ReceiptIdSha256));
+        Assert.Equal(InboxAdmitDecision.Duplicate, (await other.TryAdmitAsync(e, new InboxLimits(10, 10))).Decision);
+    }
+
     [Fact]
     public async Task StoreFailure_IsAnsweredWithAFixedMessage_ThatDoesNotEchoTheException()
     {

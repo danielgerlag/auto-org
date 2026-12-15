@@ -469,9 +469,22 @@ class DocumentInboxStore(InboxStore):
             self._docs.try_batch(rcpt_pk, [("delete", "rcpt", rcpt.etag)])
         self._docs.try_batch(self.envelope_pk(entry.scope, entry.envelope_id), [("delete", "env", index.etag)])
 
-    def _drop_indexes(self, scope: str, envelope_id: str, receipt_sha256: str) -> None:
-        self._docs.try_batch(self.envelope_pk(scope, envelope_id), [("delete", "env", None)])
-        self._docs.try_batch(self.receipt_pk(scope, receipt_sha256), [("delete", "rcpt", None)])
+    def _indexes(self, scope: str, envelope_id: str, receipt_sha256: str) -> tuple[InboxDocument | None, InboxDocument | None]:
+        """The envelope and receipt index documents of an entry, read while the entry still exists (so before anyone can
+        take them over)."""
+        env = self._docs.read(self.envelope_pk(scope, envelope_id), "env")
+        rcpt = self._docs.read(self.receipt_pk(scope, receipt_sha256), "rcpt")
+        return (env if env is not None and env.str("scope") == scope and env.str("envelopeId") == envelope_id else None,
+                rcpt if rcpt is not None and rcpt.str("scope") == scope and rcpt.str("envelopeId") == envelope_id else None)
+
+    def _drop_indexes(self, indexes: tuple[InboxDocument | None, InboxDocument | None]) -> None:
+        """Drops the indexes of a deleted entry only at the versions read before the delete: a same-id admission that took
+        the entryless reservation over in between rewrote them, and keeps them."""
+        env, rcpt = indexes
+        if env is not None:
+            self._docs.try_batch(env.pk, [("delete", "env", env.etag)])
+        if rcpt is not None:
+            self._docs.try_batch(rcpt.pk, [("delete", "rcpt", rcpt.etag)])
 
     @staticmethod
     def _contended(what: str) -> InboxContendedError:
@@ -771,11 +784,12 @@ class DocumentInboxStore(InboxStore):
             if e is None or not InboxStatus.is_terminal(e.status):
                 return False
             lane = self._read_lane(scope, e.lane_key)
+            indexes = self._indexes(scope, envelope_id, e.receipt_id_sha256)
             ops: list[tuple] = [("delete", self.entry_id(envelope_id), etag), ("delete", self.slot_id(e.lane_key, e.lane_seq), None)]
             if lane is not None and lane.blocked and lane.head == e.lane_seq:
                 ops.append(self._lane_op(lane, self._advanced(lane, e.lane_seq)))
             if self._docs.try_batch(self.lane_pk(scope, e.lane_key), ops):
-                self._drop_indexes(scope, envelope_id, e.receipt_id_sha256)
+                self._drop_indexes(indexes)
                 payload = self._out_of_line(e)
                 self._drop_payload(scope, envelope_id, payload[0] if payload else "")
                 self._notify(scope)
@@ -819,9 +833,10 @@ class DocumentInboxStore(InboxStore):
                 lane = self._read_lane(e.scope, e.lane_key)
                 if lane is not None and lane.blocked and lane.head == e.lane_seq:
                     continue
+            indexes = self._indexes(e.scope, e.envelope_id, e.receipt_id_sha256)
             if not self._docs.try_batch(d.pk, [("delete", d.id, d.etag), ("delete", self.slot_id(e.lane_key, e.lane_seq), None)]):
                 continue
-            self._drop_indexes(e.scope, e.envelope_id, e.receipt_id_sha256)
+            self._drop_indexes(indexes)
             self._drop_payload(e.scope, e.envelope_id, d.str("payloadHash"))
             removed += 1
         if removed < max_count:
