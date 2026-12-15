@@ -25,6 +25,9 @@ public static partial class OrgIdValidator
     }
 }
 
+public sealed class DeploymentConflictException() : Exception(
+    "The deployment changed or is incompatible. Refresh before retrying; use a fresh org ID for a different conservation program or actor store.");
+
 public sealed record OrgDeploymentRecord(
     string OrgId,
     long Generation,
@@ -42,17 +45,25 @@ public sealed record OrgDeploymentRecord(
 {
     /// <summary>
     /// The deployment incarnation's durable scope (its inbox): assigned by the registry at first deploy, kept across
-    /// compatible updates, pause, and resume, and new after a delete or incompatible conservation redeploy. A legacy record has
+    /// compatible updates, pause, and resume, and new after a delete and redeploy. A legacy record has
     /// none and keeps the bare org id.
     /// </summary>
     [JsonIgnore]
     public string InboxScope => string.IsNullOrEmpty(Incarnation) ? OrgId : Incarnation;
 
-    public bool RequiresFreshState { get; init; }
+    public string? ConservationStoreId { get; init; }
+    [JsonIgnore]
+    public bool RequiresFreshState => ConservationStoreId is not null;
 
-    internal string? IncarnationForSave(OrgDeploymentRecord? previous) =>
-        previous is null || ((RequiresFreshState || previous.RequiresFreshState) && ContractSha256 != previous.ContractSha256)
-            ? NewIncarnation(OrgId) : previous.Incarnation;
+    internal void ValidateSave(OrgDeploymentRecord? previous, string action)
+    {
+        if (action != "deploy" && (previous is null || Generation != previous.Generation))
+            throw new DeploymentConflictException();
+        if (previous is null || !(RequiresFreshState || previous.RequiresFreshState)) return;
+        if (ContractSha256 != previous.ContractSha256 || ConservationStoreId != previous.ConservationStoreId ||
+            (action != "deploy" && Incarnation != previous.Incarnation))
+            throw new DeploymentConflictException();
+    }
 
     public static string NewIncarnation(string orgId) => $"{orgId}#{Guid.NewGuid():N}";
 }
@@ -113,10 +124,11 @@ public sealed class InMemoryOrgRegistryStore : IOrgRegistryStore
         lock (_lock)
         {
             var found = _orgs.TryGetValue(record.OrgId, out var existing);
+            record.ValidateSave(existing, action);
             saved = record with
             {
                 Generation = found ? existing!.Generation + 1 : 1, UpdatedAt = DateTimeOffset.UtcNow,
-                Incarnation = record.IncarnationForSave(existing)
+                Incarnation = found ? existing!.Incarnation : OrgDeploymentRecord.NewIncarnation(record.OrgId)
             };
             _orgs[record.OrgId] = saved;
             if (!_history.TryGetValue(record.OrgId, out var hist))
@@ -231,10 +243,11 @@ public sealed class JsonDirOrgRegistryStore : IOrgRegistryStore
             PersistedEnvelope? existing = File.Exists(path)
                 ? JsonSerializer.Deserialize<PersistedEnvelope>(await File.ReadAllTextAsync(path, ct).ConfigureAwait(false))
                 : null;
+            record.ValidateSave(existing?.Current, action);
             var saved = record with
             {
                 Generation = existing is not null ? existing.Current.Generation + 1 : 1, UpdatedAt = DateTimeOffset.UtcNow,
-                Incarnation = record.IncarnationForSave(existing?.Current)
+                Incarnation = existing is not null ? existing.Current.Incarnation : OrgDeploymentRecord.NewIncarnation(record.OrgId)
             };
             var hist = existing?.History ?? [];
             hist.Add(new OrgDeploymentHistoryEntry(saved.Generation, saved.OrgVersion, saved.ContractSha256, saved.LawSha256, action, saved.UpdatedAt));
@@ -300,7 +313,7 @@ public sealed class PostgresOrgRegistryStore : IOrgRegistryStore
             );
             ALTER TABLE autoorg_orgs ADD COLUMN IF NOT EXISTS upgrade_policy TEXT NOT NULL DEFAULT 'MigrateInPlace';
             ALTER TABLE autoorg_orgs ADD COLUMN IF NOT EXISTS incarnation TEXT NULL;
-            ALTER TABLE autoorg_orgs ADD COLUMN IF NOT EXISTS requires_fresh_state BOOLEAN NOT NULL DEFAULT FALSE;
+            ALTER TABLE autoorg_orgs ADD COLUMN IF NOT EXISTS conservation_store_id TEXT NULL;
             CREATE TABLE IF NOT EXISTS autoorg_org_history (
                 id BIGSERIAL PRIMARY KEY,
                 org_id TEXT NOT NULL,
@@ -321,7 +334,7 @@ public sealed class PostgresOrgRegistryStore : IOrgRegistryStore
         await using var conn = _db.CreateConnection();
         await conn.OpenAsync(ct).ConfigureAwait(false);
         await using var cmd = new NpgsqlCommand(
-            "SELECT org_id, generation, status, org_name, org_version, contract_sha256, law_sha256, bundle_json, raw_aorg_source, bindings_toml, updated_at, upgrade_policy, incarnation, requires_fresh_state FROM autoorg_orgs ORDER BY org_id",
+            "SELECT org_id, generation, status, org_name, org_version, contract_sha256, law_sha256, bundle_json, raw_aorg_source, bindings_toml, updated_at, upgrade_policy, incarnation, conservation_store_id FROM autoorg_orgs ORDER BY org_id",
             conn);
         await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
         while (await r.ReadAsync(ct).ConfigureAwait(false))
@@ -334,7 +347,7 @@ public sealed class PostgresOrgRegistryStore : IOrgRegistryStore
         await using var conn = _db.CreateConnection();
         await conn.OpenAsync(ct).ConfigureAwait(false);
         await using var cmd = new NpgsqlCommand(
-            "SELECT org_id, generation, status, org_name, org_version, contract_sha256, law_sha256, bundle_json, raw_aorg_source, bindings_toml, updated_at, upgrade_policy, incarnation, requires_fresh_state FROM autoorg_orgs WHERE org_id = @id",
+            "SELECT org_id, generation, status, org_name, org_version, contract_sha256, law_sha256, bundle_json, raw_aorg_source, bindings_toml, updated_at, upgrade_policy, incarnation, conservation_store_id FROM autoorg_orgs WHERE org_id = @id",
             conn);
         cmd.Parameters.AddWithValue("id", orgId);
         await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
@@ -367,14 +380,11 @@ public sealed class PostgresOrgRegistryStore : IOrgRegistryStore
         string? incarnation;
         // Decide against the row being replaced, not a preflight read that can race another deployment.
         await using (var cmd = new NpgsqlCommand("""
-            INSERT INTO autoorg_orgs (org_id, generation, status, org_name, org_version, contract_sha256, law_sha256, bundle_json, raw_aorg_source, bindings_toml, upgrade_policy, incarnation, requires_fresh_state, updated_at)
-            VALUES (@id, 1, @st, @name, @ver, @csha, @lsha, @bjson, @raw, @btoml, @upol, @inc, @fresh, NOW())
+            INSERT INTO autoorg_orgs (org_id, generation, status, org_name, org_version, contract_sha256, law_sha256, bundle_json, raw_aorg_source, bindings_toml, upgrade_policy, incarnation, conservation_store_id, updated_at)
+            SELECT @id, 1, @st, @name, @ver, @csha, @lsha, @bjson, @raw, @btoml, @upol, @inc, @store, NOW()
+            WHERE @deploy OR EXISTS (SELECT 1 FROM autoorg_orgs WHERE org_id = @id AND generation = @generation FOR UPDATE)
             ON CONFLICT (org_id) DO UPDATE SET
                 generation = autoorg_orgs.generation + 1,
-                incarnation = CASE WHEN (autoorg_orgs.requires_fresh_state OR EXCLUDED.requires_fresh_state)
-                                    AND autoorg_orgs.contract_sha256 <> EXCLUDED.contract_sha256
-                                   THEN EXCLUDED.incarnation ELSE autoorg_orgs.incarnation END,
-                requires_fresh_state = EXCLUDED.requires_fresh_state,
                 status = EXCLUDED.status,
                 org_name = EXCLUDED.org_name,
                 org_version = EXCLUDED.org_version,
@@ -385,6 +395,10 @@ public sealed class PostgresOrgRegistryStore : IOrgRegistryStore
                 bindings_toml = EXCLUDED.bindings_toml,
                 upgrade_policy = EXCLUDED.upgrade_policy,
                 updated_at = NOW()
+            WHERE (autoorg_orgs.conservation_store_id IS NULL AND EXCLUDED.conservation_store_id IS NULL)
+               OR (autoorg_orgs.conservation_store_id = EXCLUDED.conservation_store_id
+                   AND autoorg_orgs.contract_sha256 = EXCLUDED.contract_sha256
+                   AND (@deploy OR autoorg_orgs.incarnation = @expected_inc))
             RETURNING generation, incarnation
             """, conn, tx))
         {
@@ -399,9 +413,12 @@ public sealed class PostgresOrgRegistryStore : IOrgRegistryStore
             cmd.Parameters.AddWithValue("btoml", (object?)record.BindingsToml ?? DBNull.Value);
             cmd.Parameters.AddWithValue("upol", string.IsNullOrWhiteSpace(record.UpgradePolicyName) ? "MigrateInPlace" : record.UpgradePolicyName);
             cmd.Parameters.AddWithValue("inc", OrgDeploymentRecord.NewIncarnation(record.OrgId));
-            cmd.Parameters.AddWithValue("fresh", record.RequiresFreshState);
+            cmd.Parameters.AddWithValue("store", (object?)record.ConservationStoreId ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("deploy", action == "deploy");
+            cmd.Parameters.AddWithValue("generation", record.Generation);
+            cmd.Parameters.AddWithValue("expected_inc", (object?)record.Incarnation ?? DBNull.Value);
             await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
-            await r.ReadAsync(ct).ConfigureAwait(false);
+            if (!await r.ReadAsync(ct).ConfigureAwait(false)) throw new DeploymentConflictException();
             nextGen = r.GetInt64(0);
             incarnation = r.IsDBNull(1) ? null : r.GetString(1);
         }
@@ -529,7 +546,7 @@ public sealed class PostgresOrgRegistryStore : IOrgRegistryStore
         UpdatedAt: r.GetFieldValue<DateTimeOffset>(10),
         UpgradePolicyName: r.IsDBNull(11) ? "MigrateInPlace" : r.GetString(11),
         Incarnation: r.IsDBNull(12) ? null : r.GetString(12))
-        { RequiresFreshState = r.GetBoolean(13) };
+        { ConservationStoreId = r.IsDBNull(13) ? null : r.GetString(13) };
 
     public void Dispose()
     {

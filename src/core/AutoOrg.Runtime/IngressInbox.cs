@@ -378,14 +378,8 @@ public sealed class IngressInbox : IAsyncDisposable
     /// </summary>
     public async Task<int> DeleteScopeAsync(CancellationToken ct = default)
     {
-        // An admission already inside the store must finish before the retired scope is purged.
-        lock (_admissionsDrained)
-        {
-            _stopping = true;
-            if (_admissions == 0) _admissionsDrained.TrySetResult();
-        }
         Dispatcher.Paused = true;
-        await _admissionsDrained.Task.WaitAsync(ct).ConfigureAwait(false);
+        await DrainAdmissionsAsync().WaitAsync(ct).ConfigureAwait(false);
         await Dispatcher.StopAsync(TimeSpan.Zero).ConfigureAwait(false);
         int ended;
         try { ended = await Store.DeleteScopeAsync(Scope, ct).ConfigureAwait(false); }
@@ -480,8 +474,18 @@ public sealed class IngressInbox : IAsyncDisposable
     /// <summary>Stops admitting, then stops the dispatcher, releasing leases it could not finish within <paramref name="grace"/>.</summary>
     public async Task StopAsync(TimeSpan grace)
     {
-        _stopping = true;
+        await DrainAdmissionsAsync().ConfigureAwait(false);
         await Dispatcher.StopAsync(grace).ConfigureAwait(false);
+    }
+
+    private Task DrainAdmissionsAsync()
+    {
+        lock (_admissionsDrained)
+        {
+            _stopping = true;
+            if (_admissions == 0) _admissionsDrained.TrySetResult();
+            return _admissionsDrained.Task;
+        }
     }
 
     public async ValueTask DisposeAsync()

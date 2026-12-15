@@ -117,6 +117,15 @@ public static class ControlPlaneHostBuilder
         builder.Services.Configure<HostOptions>(o => o.ShutdownTimeout = TimeSpan.FromSeconds(5));
         var app = builder.Build();
         serverSecurity.ConfigureMiddleware(app, options);
+        app.Use(async (ctx, next) =>
+        {
+            try { await next(); }
+            catch (DeploymentConflictException ex)
+            {
+                ctx.Response.StatusCode = StatusCodes.Status409Conflict;
+                await ctx.Response.WriteAsJsonAsync(new { ok = false, error = ex.Message });
+            }
+        });
 
         var disposables = new List<IDisposable>();
         if (options.RegistryStoreOverride is null) disposables.Add(registry);
@@ -155,18 +164,34 @@ public static class ControlPlaneHostBuilder
 
         var proofTrust = options.BuildProofTrust();
 
+        string? ConservationStoreId(OrgBundle bundle, ActorStoreBindingEntry? binding, string? bindingsToml)
+        {
+            if (!bundle.Spec.Verifications.Any(v => v.ConservationClaims.Count > 0)) return null;
+            var backend = binding?.Backend.ToLowerInvariant() ?? "in_memory";
+            // Changing deployed bindings remounts the engine and therefore replaces an in-memory store.
+            if (backend == "in_memory") return ActorStateCodec.Digest(backend, bindingsToml ?? "");
+            if (backend == "json_dir")
+            {
+                var path = string.IsNullOrWhiteSpace(binding?.Path) ? "data/actors" : binding.Path;
+                return ActorStateCodec.Digest(backend, Path.GetFullPath(path, baseBindingsDir ?? Directory.GetCurrentDirectory()));
+            }
+            var settings = binding?.Options?.OrderBy(p => p.Key, StringComparer.Ordinal)
+                .SelectMany(p => new[] { p.Key, p.Value }) ?? [];
+            return ActorStateCodec.Digest([backend, binding?.Path ?? "", .. settings]);
+        }
+
         MountedOrg BuildMountedOrg(OrgDeploymentRecord rec)
         {
             var policy = options.EffectiveProofPolicy;
             var bundle = OrgBundle.FromManifestJson(rec.BundleJson, policy, proofTrust);
-            if (rec.RequiresFreshState != bundle.Spec.Verifications.Any(v => v.ConservationClaims.Count > 0) ||
-                (rec.RequiresFreshState && string.IsNullOrEmpty(rec.Incarnation)))
-                throw new OrgBundleIntegrityException("Deployment scope does not match the bundle's conservation requirements.");
             var parsedBindings = baseBindings;
             if (!string.IsNullOrWhiteSpace(rec.BindingsToml))
             {
                 parsedBindings = ParseDeployedBindings(rec.BindingsToml);
             }
+            if (rec.ConservationStoreId != ConservationStoreId(bundle, parsedBindings?.Actors, rec.BindingsToml) ||
+                (rec.RequiresFreshState && string.IsNullOrEmpty(rec.Incarnation)))
+                throw new OrgBundleIntegrityException("Deployment scope does not match the bundle's conservation requirements.");
 
             var cfg = parsedBindings is not null
                 ? ToFoundryConfig(parsedBindings, bundle.Spec, baseBindingsDir)
@@ -216,7 +241,7 @@ public static class ControlPlaneHostBuilder
                 _ => deferredInbox = DeferredApprovalInbox.Create(cfg, rec.OrgId, DeferredApprovalInbox.IdKeyFrom(srvCfg))
             };
 
-            // The registry rotates the incarnation on incompatible redeploys, including A -> B -> A.
+            // The registry pins a conservation deployment to this program and actor store.
             var proofScope = rec.RequiresFreshState ? rec.InboxScope : null;
             var baseActorStore = ActorStateStoreFactory.Create(cfg.ActorBinding, cfg.BaseDirectory);
             var nsActorStore = new NamespacedActorStateStore(proofScope ?? rec.OrgId, baseActorStore);
@@ -361,7 +386,7 @@ public static class ControlPlaneHostBuilder
                     await PurgeDeletedOrgAsync(orgId).ConfigureAwait(false);
                     return null;
                 }
-                // Deleted or replaced by an incompatible conservation deployment: retire the old inbox.
+                // A delete and redeploy retires the old incarnation, whatever the generation numbers say.
                 if (mounted.TryGetValue(orgId, out existing) && existing.Incarnation != rec.InboxScope)
                     await PurgeDeletedOrgAsync(orgId).ConfigureAwait(false);
 
@@ -554,9 +579,10 @@ public static class ControlPlaneHostBuilder
             {
                 var (bundle, rawAorg) = ParseBundleFromRequest(obj!, options.EffectiveProofPolicy, proofTrust);
                 var bindingsToml = obj!["bindingsToml"]?.GetValue<string>();
+                var parsedBindings = baseBindings;
                 if (!string.IsNullOrWhiteSpace(bindingsToml))
                 {
-                    var parsedBindings = ParseDeployedBindings(bindingsToml);
+                    parsedBindings = ParseDeployedBindings(bindingsToml);
                     ValidateApiModeBindings(parsedBindings, baseBindingsDir);
                     FoundryModelDriver.ValidateAuthentication(ToFoundryConfig(parsedBindings, bundle.Spec, baseBindingsDir));
                 }
@@ -574,7 +600,7 @@ public static class ControlPlaneHostBuilder
                     BindingsToml: bindingsToml,
                     UpdatedAt: DateTimeOffset.UtcNow)
                 {
-                    RequiresFreshState = bundle.Spec.Verifications.Any(v => v.ConservationClaims.Count > 0)
+                    ConservationStoreId = ConservationStoreId(bundle, parsedBindings?.Actors, bindingsToml)
                 }, "deploy", reqCt);
 
                 await EnsureOrgUpToDateAsync(orgId, reqCt);
@@ -654,9 +680,10 @@ public static class ControlPlaneHostBuilder
                 var policyRaw = (obj!["policy"]?.GetValue<string>() ?? "migrate_in_place").ToLowerInvariant();
                 var upgPolicy = policyRaw is "drain" or "drain_in_flight" ? UpgradePolicy.DrainInFlight : UpgradePolicy.MigrateInPlace;
                 var bindingsToml = obj["bindingsToml"]?.GetValue<string>() ?? existing.Record.BindingsToml;
+                var parsedBindings = baseBindings;
                 if (!string.IsNullOrWhiteSpace(bindingsToml))
                 {
-                    var parsedBindings = ParseDeployedBindings(bindingsToml);
+                    parsedBindings = ParseDeployedBindings(bindingsToml);
                     ValidateApiModeBindings(parsedBindings, baseBindingsDir);
                     FoundryModelDriver.ValidateAuthentication(ToFoundryConfig(parsedBindings, nextBundle.Spec, baseBindingsDir));
                 }
@@ -672,6 +699,7 @@ public static class ControlPlaneHostBuilder
                     BundleJson = nextBundle.ToManifestJson(),
                     RawAorgSource = string.IsNullOrEmpty(rawAorg) ? existing.Record.RawAorgSource : rawAorg,
                     BindingsToml = bindingsToml,
+                    ConservationStoreId = ConservationStoreId(nextBundle, parsedBindings?.Actors, bindingsToml),
                     UpgradePolicyName = upgPolicy.ToString()
                 }, $"upgrade:{upgPolicy}", reqCt);
 

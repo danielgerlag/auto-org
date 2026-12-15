@@ -161,15 +161,14 @@ public sealed class ConservationProofTests
             server.App.Urls.Add("http://127.0.0.1:0");
             await server.App.StartAsync();
             using var http = new HttpClient { BaseAddress = new Uri(server.App.Urls.Single() + "/v1/orgs/ledger/") };
-            async Task Deploy(string source)
+            static string Build(string source)
             {
                 var spec = AorgParser.Parse(source);
                 var cert = ProofCertifier.Certify(spec, "induction").Certificate!;
-                var bundleJson = ProofCertifier.Seal(spec, source, cert).ToManifestJson();
-                using var response = await http.PostAsJsonAsync("deploy", new { bundleJson });
-                response.EnsureSuccessStatusCode();
+                return ProofCertifier.Seal(spec, source, cert).ToManifestJson();
             }
-            await Deploy(Source);
+            var bundleJson = Build(Source);
+            (await http.PostAsJsonAsync("deploy", new { bundleJson })).EnsureSuccessStatusCode();
             var original = (await registry.GetAsync("ledger"))!.InboxScope;
             using var receipt = await http.PostAsJsonAsync("ingress/Sender/Debit", new
             {
@@ -188,22 +187,31 @@ public sealed class ConservationProofTests
                 sender = "Client", envelopeId = "queued", payload = new { id = "a", destination = "b", amount = 9 }
             })).EnsureSuccessStatusCode();
             Assert.Equal(InboxStatus.Queued, (await inbox.GetAsync(original, "queued"))!.Status);
-            await Deploy(Source.Replace("1.0.0", "2.0.0"));
-            Assert.Null(await inbox.GetAsync(original, "queued"));
-            using var after = await http.GetAsync(state);
-            Assert.Equal(System.Net.HttpStatusCode.NotFound, after.StatusCode);
-            await Deploy(Source);
-            var current = (await registry.GetAsync("ledger"))!.InboxScope;
+            var paused = (await registry.GetAsync("ledger"))!;
+            var replacement = new { bundleJson = Build(Source.Replace("1.0.0", "2.0.0")) };
+            var moved = new { bundleJson, bindingsToml = "[actors]\nbackend = \"json_dir\"\npath = \"different\"" };
+            foreach (var change in new[] { "deploy", "upgrade" })
+            {
+                Assert.Equal(System.Net.HttpStatusCode.Conflict, (await http.PostAsJsonAsync(change, replacement)).StatusCode);
+                Assert.Equal(System.Net.HttpStatusCode.Conflict, (await http.PostAsJsonAsync(change, moved)).StatusCode);
+            }
+            Assert.Equal(paused, await registry.GetAsync("ledger"));
+            Assert.Equal(InboxStatus.Queued, (await inbox.GetAsync(original, "queued"))!.Status);
+            using var retained = JsonDocument.Parse(await http.GetStringAsync(state));
+            Assert.Equal(7, retained.RootElement.GetProperty("fields").GetProperty("debited").GetInt32());
+
+            (await http.PostAsJsonAsync("/v1/orgs/next/deploy", replacement)).EnsureSuccessStatusCode();
+            var current = (await registry.GetAsync("next"))!.InboxScope;
             Assert.NotEqual(original, current);
-            Assert.Equal(System.Net.HttpStatusCode.NotFound, (await http.GetAsync(state)).StatusCode);
+            Assert.Equal(System.Net.HttpStatusCode.NotFound, (await http.GetAsync("/v1/orgs/next/" + state)).StatusCode);
 
             Task<HttpResponseMessage> Forward(string? scope) => http.PostAsJsonAsync(
-                "/internal/orgs/ledger/deliver" + (scope is null ? "" : $"?proofScope={Uri.EscapeDataString(scope)}"),
+                "/internal/orgs/next/deliver" + (scope is null ? "" : $"?proofScope={Uri.EscapeDataString(scope)}"),
                 new { sender = "Sender", target = "Receiver", msgType = "Credit", envelopeId = "late",
                     correlationId = "old", payload = new { id = "b", amount = 7 } });
             Assert.Equal(System.Net.HttpStatusCode.Conflict, (await Forward(original)).StatusCode);
             Assert.Equal(System.Net.HttpStatusCode.Conflict, (await Forward(null)).StatusCode);
-            Assert.Equal(System.Net.HttpStatusCode.NotFound, (await http.GetAsync("state/Receiver/b")).StatusCode);
+            Assert.Equal(System.Net.HttpStatusCode.NotFound, (await http.GetAsync("/v1/orgs/next/state/Receiver/b")).StatusCode);
             (await Forward(current)).EnsureSuccessStatusCode();
             await server.App.StopAsync();
         }

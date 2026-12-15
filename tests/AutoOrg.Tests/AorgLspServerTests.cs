@@ -162,6 +162,7 @@ public sealed class AorgLspServerTests
                 world_emit W : Add -> A
                 invariant Ok: always forall a in A: a.c == a.c
               }
+              verify Ledger { conservation Balanced: sum(A.c) == sum(A.c) }
             }
             """;
         var c2s = new Pipe();
@@ -186,6 +187,7 @@ public sealed class AorgLspServerTests
             var message = limit.GetProperty("message").GetString();
             Assert.Contains($"truncated at {AorgLspServer.EditorMaxStates} states", message);
             Assert.Contains("MaxStates 300000", message);
+            Assert.Contains("aorg verify <spec.aorg> --backend induction", message);
         }
 
         await SendFrameAsync(tx, new { jsonrpc = "2.0", method = "exit" });

@@ -1267,20 +1267,24 @@ public sealed partial class IngressInboxTests
         }
     }
 
-    [Fact]
-    public async Task RetiringScopeWaitsForInflightAdmissionBeforePurging()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RetiringScopeWaitsForInflightAdmissionBeforeRemountOrPurge(bool purge)
     {
         var store = new StalledAdmission(new InMemoryInboxStore());
         await using var inbox = new IngressInbox(new FakeEngine(Bundle(LaneSource)), store, new IngressBindingEntry(Inbox: "on"));
         var pending = Admit(inbox, "old", "K");
         await store.Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
-        var purge = inbox.DeleteScopeAsync();
-        Assert.False(purge.IsCompleted);
+        var stopped = purge ? inbox.DeleteScopeAsync() : inbox.StopAsync(TimeSpan.Zero);
+        Assert.False(stopped.IsCompleted);
         await Assert.ThrowsAsync<IngressRejectedException>(() => Admit(inbox, "late", "K"));
         store.Resume.TrySetResult();
         await pending;
-        await purge;
-        Assert.Null(await store.GetAsync(inbox.Scope, "old"));
+        await stopped;
+        var entry = await store.GetAsync(inbox.Scope, "old");
+        if (purge) Assert.Null(entry);
+        else Assert.Equal(InboxStatus.Queued, entry!.Status);
     }
 
     private sealed class StalledRenewals(IInboxStore inner) : DelegatingInboxStore(inner)

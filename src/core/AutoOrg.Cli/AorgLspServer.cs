@@ -489,8 +489,10 @@ public sealed class AorgLspServer(Stream input, Stream output)
             // The editor caps every run at EditorMaxStates, even when the spec's `MaxStates` bound allows more.
             var declared = verify.Bounds.TryGetValue("MaxStates", out var ms) && ms.Count > 0 ? Convert.ToInt32(ms[0], System.Globalization.CultureInfo.InvariantCulture) : EditorMaxStates;
             var truncated = declared > EditorMaxStates ? $" The editor run was truncated at {EditorMaxStates} states; the spec allows MaxStates {declared}." : "";
+            var command = spec.Verifications.Any(v => v.ConservationClaims.Count > 0)
+                ? "aorg verify <spec.aorg> --backend induction" : "aorg verify";
             result.Add(Diag(verifyRange!, 2, "AORG_VERIFY_LIMIT",
-                $"verify {verify.Name}: state space not exhausted in the editor budget ({rep.ViolatedProperty}).{truncated} Run `aorg verify` for a full check.", null));
+                $"verify {verify.Name}: state space not exhausted in the editor budget ({rep.ViolatedProperty}).{truncated} Run `{command}` for a full check.", null));
             return result;
         }
 
