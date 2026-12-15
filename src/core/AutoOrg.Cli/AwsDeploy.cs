@@ -1,6 +1,8 @@
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
+using AutoOrg.Core;
 
 namespace AutoOrg.Cli;
 
@@ -70,10 +72,53 @@ public static class AwsDeploy
         return name;
     }
 
-    public static string OrgObjectKey(string stack, byte[] body)
+    public static string OrgObjectKey(string stack, byte[] body) =>
+        $"{stack}/org-{OrgContentSha256(body)}.orgir.json";
+
+    internal static string OrgContentSha256(byte[] body)
     {
-        var hash = Convert.ToHexString(SHA256.HashData(body)).ToLowerInvariant();
-        return $"{stack}/org-{hash}.orgir.json";
+        try
+        {
+            using var doc = JsonDocument.Parse(body);
+            if (doc.RootElement.ValueKind == JsonValueKind.Object)
+            {
+                if (TryGetPropertyIgnoreCase(doc.RootElement, "ir", out var ir) && ir.ValueKind == JsonValueKind.Object)
+                    return CanonicalJson.Sha256(ir);
+
+                if (TryGetPropertyIgnoreCase(doc.RootElement, "attestation", out var attestation)
+                    && attestation.ValueKind == JsonValueKind.Object
+                    && TryGetPropertyIgnoreCase(attestation, "certificate", out var certificate)
+                    && certificate.ValueKind == JsonValueKind.Object
+                    && TryGetPropertyIgnoreCase(certificate, "irSha256", out var irSha256)
+                    && irSha256.ValueKind == JsonValueKind.String
+                    && irSha256.GetString() is { Length: 64 } hex
+                    && hex.All(Uri.IsHexDigit))
+                {
+                    return hex.ToLowerInvariant();
+                }
+            }
+        }
+        catch (Exception ex) when (ex is JsonException or FormatException)
+        {
+        }
+
+        return Convert.ToHexString(SHA256.HashData(body)).ToLowerInvariant();
+    }
+
+    private static bool TryGetPropertyIgnoreCase(JsonElement obj, string name, out JsonElement value)
+    {
+        if (obj.TryGetProperty(name, out value))
+            return true;
+        foreach (var prop in obj.EnumerateObject())
+        {
+            if (string.Equals(prop.Name, name, StringComparison.OrdinalIgnoreCase))
+            {
+                value = prop.Value;
+                return true;
+            }
+        }
+        value = default;
+        return false;
     }
 
     public static string RegionProfileName(string? profileFlag, string? awsProfile)

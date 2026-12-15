@@ -207,9 +207,9 @@ aorg verify examples/EnterpriseOrderFlow/order-flow.aorg --backend induction   #
 
 ```text
 [PROVE]  SimpleSupportDesk — unbounded proofs (solver: z3 (/usr/local/bin/z3))
-[INDUCT] RefundGateActor.HighRefundRequiresManager: PROVED (outside the fuzz-validated fragment; does not count toward strict_formal) ...
+[INDUCT] RefundGateActor.HighRefundRequiresManager: PROVED (fuzz-validated fragment) ...
   Declarations: SupportGuarantees.HighRefundRequiresManager
-[OK]     1/1 obligation(s) proven unboundedly; 0 fuzz-validated; 0 property(ies) bounded-only ...
+[OK]     1/1 obligation(s) proven unboundedly; 1 fuzz-validated; 0 property(ies) bounded-only ...
 ```
 
 Options: `--depth N` (real-bug search depth, default 3), `--no-strengthen`, `--propose-cmd "<cmd>"`, `--timeout-ms N` (default 30000) and `--json`.
@@ -423,7 +423,9 @@ The tier is derived, never chosen. A certificate is `strict_formal` only when ev
 
 Only a proved, fuzz-validated inductive invariant discharges bounded vacuity of the same invariant. It cannot establish temporal progress. Unbounded results never replace a property's bounded result, and a violated result always blocks.
 
-**Completed engines are not a list of successful obligations.** For example, `aorg build examples/SimpleSupportDesk/desk.aorg --strict --backend induction` can issue `strict_formal` on the exhaustive finite result. The original desk invariant is also proved by induction, but `Set<Role>` state and memory appends are outside the fuzz-validated fragment. Change only `pending_usd: Int` to `pending_usd: Int64` in a copy: `prove` reports `UNSUPPORTED` and exits nonzero. The build can still report `bfs+induction` with **zero unbounded proofs**: induction completed and skipped the unsupported obligation. The certificate keeps `result: "skipped"` and adds `inductionStatus` and `detail` for diagnosis. A missing solver is different: the requested engine did not complete, so a strict build fails.
+**Completed engines are not a list of successful obligations.** `aorg build examples/SimpleSupportDesk/desk.aorg --strict --backend induction` reports both an exhaustive finite proof and a fuzz-validated unbounded proof. The fragment covers `Set<Role>` state and memory appends. Add `enum Kind { A, B }` inside the `org` block in a copy: induction still proves the invariant, but the enum puts the spec outside the fragment. The unbounded proof no longer counts toward `strict_formal`; the finite proof still qualifies.
+
+In a fresh copy, change only `pending_usd: Int` to `pending_usd: Int64`. `aorg prove` reports `UNSUPPORTED` and exits nonzero. The strict build can still report `bfs+induction` with **zero unbounded proofs**: induction completed and skipped the unsupported obligation. The certificate records `result: "skipped"` with `inductionStatus` and `detail` for diagnosis. A missing solver is different: the requested engine did not complete, so a strict build fails.
 
 ### Certificate format
 

@@ -455,6 +455,9 @@ public sealed class ProofCertificateTests
         }
         """;
 
+    private static readonly string InductiveSpecWithEnum =
+        InductiveSpec.Replace("  msg Set(", "  enum Kind { A, B }\n  msg Set(");
+
     [Theory]
     [InlineData("  msg Set(id: Id, v: Int)", "  enum Color { Red, Blue }\n  msg Set(id: Id, v: Int)")]
     [InlineData("  msg Set(id: Id, v: Int)", "  msg Set(id: Id, v: Int, tags: List<Str>)")]
@@ -521,8 +524,7 @@ public sealed class ProofCertificateTests
         Assert.Empty(InductionFuzzFragment.OutsideReasons(AorgParser.Parse(twoActors)));
 
         // An enum puts the spec outside the fragment the differential fuzzer covers.
-        var withEnum = InductiveSpec.Replace("  msg Set(id: Id, v: Int)", "  enum Kind { A, B }\n  msg Set(id: Id, v: Int)");
-        var outside = ProofCertifier.Certify(AorgParser.Parse(withEnum), "induction").Certificate!;
+        var outside = ProofCertifier.Certify(AorgParser.Parse(InductiveSpecWithEnum), "induction").Certificate!;
         Assert.Contains(outside.Properties, p => p is { Name: "InRange", Engine: "induction", FuzzValidated: false });
         Assert.False(outside.Engines.Single(e => e.Name == "induction").FuzzValidatedFragment);
     }
@@ -790,47 +792,74 @@ public sealed class ProofCertificateTests
     }
 
     [SmtSolverFact]
-    public async Task Cli_DeskStrictBuildSeparatesFiniteProofFromOutsideFragmentAndUnsupportedInduction()
+    public Task Cli_StrictBuildReportsFuzzValidatedInduction() =>
+        AssertInductionReportsAsync(InductiveSpec, "PROVED (fuzz-validated fragment)", fuzzValidated: true, outsideReason: null);
+
+    [SmtSolverFact]
+    public Task Cli_StrictBuildReportsProvedInductionOutsideTheFragment() =>
+        AssertInductionReportsAsync(InductiveSpecWithEnum,
+            "PROVED (outside the fuzz-validated fragment; does not count toward strict_formal)",
+            fuzzValidated: false, outsideReason: "enums");
+
+    [SmtSolverFact]
+    public Task Cli_StrictBuildReportsUnsupportedInductionAsSkipped() =>
+        AssertInductionReportsAsync(InductiveSpec.Replace("n: Int = 0", "n: Int64 = 0"),
+            "UNSUPPORTED", fuzzValidated: null, outsideReason: "state field Box.n has type Int64");
+
+    private static async Task AssertInductionReportsAsync(string source, string verdict, bool? fuzzValidated, string? outsideReason)
     {
-        var dir = Directory.CreateTempSubdirectory("aorg-desk-");
+        var dir = Directory.CreateTempSubdirectory("aorg-induction-");
         try
         {
-            var root = Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..");
-            var desk = await File.ReadAllTextAsync(Path.Combine(root, "examples", "SimpleSupportDesk", "desk.aorg"));
-            var path = Path.Combine(dir.FullName, "desk.aorg");
-            var bundle = Path.Combine(dir.FullName, "desk.orgir.json");
+            var path = Path.Combine(dir.FullName, "caps.aorg");
+            var bundle = Path.Combine(dir.FullName, "caps.orgir.json");
             var prefix = Path.Combine(dir.FullName, "ci");
-            Assert.Equal(0, (await RunCliAsync(["keygen", "-o", prefix])).Code);
-            foreach (var unsupported in new[] { false, true })
-            {
-                await File.WriteAllTextAsync(path, unsupported ? desk.Replace("pending_usd: Int =", "pending_usd: Int64 =") : desk);
-                var prove = await RunCliAsync(["prove", path]);
-                Assert.Equal(unsupported ? 1 : 0, prove.Code);
-                Assert.Contains(unsupported ? "UNSUPPORTED" : "PROVED (outside the fuzz-validated fragment", prove.Stdout);
-                Assert.Contains("SupportGuarantees.HighRefundRequiresManager", prove.Stdout);
-                var json = await RunCliAsync(["prove", path, "--json"]);
-                Assert.Equal(prove.Code, json.Code);
-                using var doc = JsonDocument.Parse(json.Stdout);
-                var obligation = doc.RootElement.GetProperty("Obligations")[0];
-                Assert.Equal(unsupported ? "Unsupported" : "Proved", obligation.GetProperty("Status").GetString());
-                Assert.Equal(unsupported ? JsonValueKind.Null : JsonValueKind.False, obligation.GetProperty("FuzzValidated").ValueKind);
-                Assert.NotEmpty(doc.RootElement.GetProperty("OutsideFragmentReasons").EnumerateArray());
+            await File.WriteAllTextAsync(path, source);
 
-                var build = await RunCliAsync(["build", path, "--strict", "--backend", "induction", "--sign-key", prefix + ".key.pem", "-o", bundle]);
-                Assert.True(build.Code == 0, build.Stderr);
-                var verify = await RunCliAsync(["verify-bundle", bundle, "--trusted-key", prefix + ".pub.pem", "--reverify"]);
-                Assert.True(verify.Code == 0, verify.Stderr);
-                Assert.Contains("Accepted evidence: trusted DSSE signature", verify.Stdout);
-                foreach (var report in new[] { build.Stdout, verify.Stdout })
-                {
-                    Assert.Contains("strict_formal", report);
-                    Assert.Contains("HighRefundRequiresManager (invariant, bfs, exhaustive finite): PROVED", report);
-                    Assert.Contains("induction: completed", report);
-                    Assert.Contains(unsupported ? "0 obligation(s) proved" : "1 obligation(s) proved", report);
-                    Assert.Contains(unsupported ? "SKIPPED (UNSUPPORTED)" : "PROVED (outside the fuzz-validated fragment", report);
-                    Assert.Contains(unsupported ? "Int64" : "AppendMemory", report);
-                    Assert.Contains("Fuzz-validated unbounded results: 0", report);
-                }
+            var unsupported = fuzzValidated is null;
+            var provedCount = unsupported ? 0 : 1;
+            var validatedCount = fuzzValidated == true ? 1 : 0;
+            var prove = await RunCliAsync(["prove", path]);
+            Assert.Equal(unsupported ? 1 : 0, prove.Code);
+            Assert.Contains($"[INDUCT] Box.InRange: {verdict}", prove.Stdout);
+            Assert.Contains("Declarations: Caps.InRange", prove.Stdout);
+            Assert.Contains($"{provedCount}/1 obligation(s) proven unboundedly; {validatedCount} fuzz-validated;",
+                unsupported ? prove.Stderr : prove.Stdout);
+
+            var json = await RunCliAsync(["prove", path, "--json"]);
+            Assert.Equal(prove.Code, json.Code);
+            using var doc = JsonDocument.Parse(json.Stdout);
+            var obligation = Assert.Single(doc.RootElement.GetProperty("Obligations").EnumerateArray());
+            Assert.Equal("Caps.InRange", Assert.Single(obligation.GetProperty("Covers").EnumerateArray()).GetString());
+            Assert.Equal(unsupported ? "Unsupported" : "Proved", obligation.GetProperty("Status").GetString());
+            Assert.Equal(fuzzValidated, obligation.GetProperty("FuzzValidated").Deserialize<bool?>());
+            var reasons = doc.RootElement.GetProperty("OutsideFragmentReasons").EnumerateArray();
+            if (outsideReason is null)
+                Assert.Empty(reasons);
+            else
+            {
+                Assert.Equal(outsideReason, Assert.Single(reasons).GetString());
+                Assert.Contains($"Outside the fuzz-validated fragment: {outsideReason}", prove.Stdout);
+            }
+
+            Assert.Equal(0, (await RunCliAsync(["keygen", "-o", prefix])).Code);
+            var build = await RunCliAsync(["build", path, "--strict", "--backend", "induction", "--sign-key", prefix + ".key.pem", "-o", bundle]);
+            Assert.True(build.Code == 0, build.Stderr);
+            var verify = await RunCliAsync(["verify-bundle", bundle, "--trusted-key", prefix + ".pub.pem", "--reverify"]);
+            Assert.True(verify.Code == 0, verify.Stderr);
+            Assert.Contains("Accepted evidence: trusted DSSE signature", verify.Stdout);
+            var outcome = unsupported ? "SKIPPED (UNSUPPORTED)" : verdict;
+            foreach (var report in new[] { build.Stdout, verify.Stdout })
+            {
+                Assert.Contains("strict_formal: exhaustive finite verification", report);
+                Assert.Contains("Caps.InRange (invariant, bfs, exhaustive finite): PROVED", report);
+                Assert.Contains("completed engines=bfs+induction", report);
+                Assert.Contains("induction: completed", report);
+                Assert.Contains($"{provedCount} obligation(s) proved ({validatedCount} in the fuzz-validated fragment)", report);
+                Assert.Contains($"Caps.InRange (inductive_invariant, induction, unbounded): {outcome}", report);
+                if (outsideReason is not null)
+                    Assert.Contains($"outside the fuzz-validated fragment: {outsideReason}", report);
+                Assert.Contains($"Fuzz-validated unbounded results: {validatedCount}.", report);
             }
         }
         finally { dir.Delete(recursive: true); }

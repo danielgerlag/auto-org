@@ -12,6 +12,7 @@ using Amazon.SecretsManager;
 using Amazon.SecretsManager.Model;
 using Amazon.SecurityToken;
 using Amazon.SecurityToken.Model;
+using AutoOrg.Core;
 
 namespace AutoOrg.Cli;
 
@@ -103,11 +104,13 @@ public static class AwsDeployRunner
 
         var template = await LoadTemplateAsync(options.Template, options.Target, ct).ConfigureAwait(false);
         string? bucket = options.Bucket;
+        string? orgKey = null;
         string? orgUrl = null;
         if (orgBytes is not null)
         {
             bucket ??= AwsDeploy.DefaultBucket(await cloud.GetAccountIdAsync(ct).ConfigureAwait(false), region);
-            orgUrl = $"s3://{bucket}/{AwsDeploy.OrgObjectKey(options.StackName, orgBytes)}";
+            orgKey = AwsDeploy.OrgObjectKey(options.StackName, orgBytes);
+            orgUrl = $"s3://{bucket}/{orgKey}";
         }
 
         var templateUrl = template.Url;
@@ -134,7 +137,7 @@ public static class AwsDeployRunner
             await cloud.EnsureBucketAsync(bucket!, ct).ConfigureAwait(false);
             await cloud.UploadAsync(
                 bucket!,
-                AwsDeploy.OrgObjectKey(options.StackName, orgBytes),
+                orgKey!,
                 orgBytes,
                 "application/json",
                 ct).ConfigureAwait(false);
@@ -214,7 +217,19 @@ public static class AwsDeployRunner
         }
 
         if (path.EndsWith(".orgir.json", StringComparison.OrdinalIgnoreCase))
-            return (0, await File.ReadAllBytesAsync(path, ct).ConfigureAwait(false));
+        {
+            var bytes = await File.ReadAllBytesAsync(path, ct).ConfigureAwait(false);
+            try
+            {
+                OrgBundle.FromManifestJson(Encoding.UTF8.GetString(bytes), ProofPolicy.UnsafeUnverified);
+            }
+            catch (Exception ex) when (ex is OrgBundleIntegrityException or FormatException or ArgumentException)
+            {
+                stderr.WriteLine($"error: {ex.Message}");
+                return (1, null);
+            }
+            return (0, bytes);
+        }
 
         var tmp = Path.Combine(Path.GetTempPath(), $"aorg-{Guid.NewGuid():N}.orgir.json");
         try
