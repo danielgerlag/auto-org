@@ -27,7 +27,7 @@ from .ingress_inbox import (
     release_shared_inbox, sha256_hex, validate_external_route,
 )
 from .kernel import REMINDER_SENDER, TIMER_SENDER, OrgAclDeniedError, OrgEnvelope, reminder_msg_type, timer_msg_type
-from .value_types import OrgValueTypeError
+from .value_types import OrgValueTypeError, to_json_value
 
 MAX_BODY_BYTES = 1024 * 1024  # 1 MiB
 _log = logging.getLogger(__name__)
@@ -557,7 +557,7 @@ class WebhookEgressDispatcher:
             t.join(timeout=rem)
 
     def __call__(self, out_ev: dict[str, Any]) -> None:
-        raw = json.dumps(out_ev).encode("utf-8")
+        raw = json.dumps(to_json_value(out_ev)).encode("utf-8")
         headers = {"Content-Type": "application/json"}
         if self.hmac_secret:
             headers["X-AutoOrg-Signature"] = SignedApprovalVerifier.compute_webhook_signature(self.hmac_secret, raw)
@@ -706,7 +706,7 @@ class OrgHttpIngressServer:
                 return
 
             def _json(self, status: int, data: dict[str, Any], headers: dict[str, str] | None = None) -> None:
-                raw = json.dumps(data).encode("utf-8")
+                raw = json.dumps(to_json_value(data)).encode("utf-8")
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
                 for name, value in (headers or {}).items():
@@ -766,6 +766,7 @@ class OrgHttpIngressServer:
                     "await_cascade": bool(body.get("awaitCascade", False)),
                     "inbox_root": bool(body.get("inboxRoot", False)),
                     "inbox_root_envelope_id": body.get("inboxRootEnvelopeId") or body.get("rootEnvelopeId"),
+                    "stash_replay": bool(body.get("stashReplay", False)),
                 }
                 try:
                     outcome = parent.engine.deliver_forwarded(fwd, inbox=parent.inbox)

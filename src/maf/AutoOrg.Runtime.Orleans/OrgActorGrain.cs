@@ -211,22 +211,39 @@ public abstract class OrgActorGrainBase(
         return true;
     }
 
-    public async Task<string> ReceiveEnvelopeAsync(OrleansEnvelopeDto dto)
+    public Task<string> ReceiveEnvelopeAsync(OrleansEnvelopeDto dto)
+        => ReceiveEnvelopeCoreAsync(dto, allowLegacyUnverifiedPayload: false);
+
+    private async Task<string> ReceiveEnvelopeCoreAsync(OrleansEnvelopeDto dto, bool allowLegacyUnverifiedPayload)
     {
-        var commit = await CommitEnvelopeAsync(dto);
+        var commit = await CommitEnvelopeCoreAsync(dto, allowLegacyUnverifiedPayload);
         if (commit.HasPendingWork)
             await FlushAndReplayAsync(commit.UnstashedToReplay);
         return commit.Outcome;
     }
 
-    public async Task<OrleansCommitResult> CommitEnvelopeAsync(OrleansEnvelopeDto dto)
+    public Task<OrleansCommitResult> CommitEnvelopeAsync(OrleansEnvelopeDto dto)
+        => CommitEnvelopeCoreAsync(dto, allowLegacyUnverifiedPayload: false);
+
+    private async Task<OrleansCommitResult> CommitEnvelopeCoreAsync(OrleansEnvelopeDto dto, bool allowLegacyUnverifiedPayload)
     {
         var (actorName, entityKey, decl) = ResolveIdentity();
         var currentState = RehydrateState(decl);
 
+        Dictionary<string, object?> decodedPayload;
+        try
+        {
+            decodedPayload = OrleansWire.DecodePayload(_activeBundle.Spec, dto.MsgType, dto.PayloadJson);
+        }
+        catch (OrgValueTypeException) when (allowLegacyUnverifiedPayload)
+        {
+            await effectHost.OnTurnExecutedAsync(dto.CorrelationId, actorName, entityKey, dto.MsgType, "LegacyUnverifiedReplay");
+            decodedPayload = OrleansWire.DecodeStoredPayload(_activeBundle.Spec, dto.MsgType, dto.PayloadJson);
+        }
+
         var env = new OrgEnvelope(
             dto.EnvelopeId, dto.CorrelationId, dto.Sender, dto.Target, dto.MsgType,
-            OrleansWire.DecodePayload(_activeBundle.Spec, dto.MsgType, dto.PayloadJson),
+            decodedPayload,
             dto.InboxRootEnvelopeId);
 
         string? approvalGateId = null;
@@ -343,7 +360,7 @@ public abstract class OrgActorGrainBase(
 
         // Phase 2C: Replay any unstashed envelopes whose condition may now be satisfied!
         foreach (var unstashed in unstashedToReplay)
-            await ReceiveEnvelopeAsync(unstashed);
+            await ReceiveEnvelopeCoreAsync(unstashed, allowLegacyUnverifiedPayload: true);
     }
 
     public async Task<int> FlushPendingOutboxAsync()

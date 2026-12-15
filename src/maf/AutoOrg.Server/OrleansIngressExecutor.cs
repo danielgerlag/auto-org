@@ -28,8 +28,7 @@ public sealed class OrleansIngressExecutor(IGrainFactory grains, OrgFabricEngine
         {
             if (spec.Actors.FirstOrDefault(a => a.Name == env.Target) is { } actor)
             {
-                var key = actor.KeyBy is not null && env.Payload.TryGetValue(actor.KeyBy.Name, out var kv) && kv is not null
-                    ? kv.ToString()! : "__singleton__";
+                var key = OrgStepKernel.ResolveEntityKey(actor, env.Payload);
                 var dto = new OrleansEnvelopeDto
                 {
                     EnvelopeId = env.EnvelopeId,

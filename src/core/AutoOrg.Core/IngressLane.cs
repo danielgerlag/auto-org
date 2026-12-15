@@ -39,14 +39,14 @@ public static class IngressLane
         if (actor is not null)
         {
             if (actor.IsStateless) return EncodeLengthPrefixed(FreeKind, envelopeId);
-            var key = actor.KeyBy is not null && payload.TryGetValue(actor.KeyBy.Name, out var kv) ? CanonicalKey(kv) : null;
+            var key = OrgStepKernel.ResolveEntityKey(actor, payload);
             if (laneConcurrency > 1 && (actor.IsReentrant || actor.Handlers.Any(h => h.IsReentrant)))
             {
                 var hash = SHA256.HashData(Encoding.UTF8.GetBytes(envelopeId));
                 var slot = BinaryPrimitives.ReadUInt32BigEndian(hash) % (uint)laneConcurrency;
-                return EncodeLengthPrefixed(ActorKind, target, key ?? Singleton, slot.ToString(CultureInfo.InvariantCulture));
+                return EncodeLengthPrefixed(ActorKind, target, key, slot.ToString(CultureInfo.InvariantCulture));
             }
-            return EncodeLengthPrefixed(ActorKind, target, key ?? Singleton);
+            return EncodeLengthPrefixed(ActorKind, target, key);
         }
 
         var agent = spec.Agents.FirstOrDefault(a => string.Equals(a.Name, target, StringComparison.Ordinal));

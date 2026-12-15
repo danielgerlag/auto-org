@@ -108,10 +108,16 @@ public sealed class OrgStepKernel
     public static string TimerMsgType(string timerName) => $"__timer__:{timerName}";
     public static string ReminderMsgType(string reminderName) => $"__reminder__:{reminderName}";
 
-    /// <summary>The actor instance an envelope addresses: its <c>keyed_by</c> payload field, else the singleton instance.</summary>
+    /// <summary>The canonical actor instance key an envelope addresses: <see cref="IngressLane.CanonicalKey"/> of its <c>keyed_by</c> payload field, else the singleton instance.</summary>
     public static string ResolveEntityKey(ActorDecl actor, IReadOnlyDictionary<string, object?> payload)
-        => actor.KeyBy is not null && payload.TryGetValue(actor.KeyBy.Name, out var kv) && kv is not null
-            ? kv.ToString()!
+        => actor.KeyBy is not null && payload.TryGetValue(actor.KeyBy.Name, out var kv)
+            ? IngressLane.CanonicalKey(kv) ?? SingletonKey
+            : SingletonKey;
+
+    /// <summary>The canonical actor instance key for an already-extracted <c>keyed_by</c> value, else the singleton instance.</summary>
+    public static string ResolveEntityKeyFromValue(ActorDecl actor, object? value)
+        => actor.KeyBy is not null
+            ? IngressLane.CanonicalKey(value) ?? SingletonKey
             : SingletonKey;
 
     public const string GlobalCorrelationKey = "global";
@@ -216,6 +222,7 @@ public sealed class OrgStepKernel
         private string? _pendingTargetVar;
         private ExternFnDecl? _pendingExternCheck;
         private IReadOnlyDictionary<string, object?>? _pendingExternArgs;
+        private (string ToolName, ToolOpDecl Op)? _pendingToolCheck;
         private DecisionDecl? _pendingDecision;
         private int _outboxOpSeq;
         private StepOutcome? _terminalOutcome;
@@ -299,6 +306,7 @@ public sealed class OrgStepKernel
             _pendingTargetVar = other._pendingTargetVar;
             _pendingExternCheck = other._pendingExternCheck;
             _pendingExternArgs = other._pendingExternArgs;
+            _pendingToolCheck = other._pendingToolCheck;
             _pendingDecision = other._pendingDecision;
             _outboxOpSeq = other._outboxOpSeq;
             _terminalOutcome = other._terminalOutcome;
@@ -498,6 +506,7 @@ public sealed class OrgStepKernel
                         var cidT = ++_continuationSeq;
                         _pendingContinuationId = cidT;
                         _pendingTargetVar = lc.VarName;
+                        _pendingToolCheck = (lc.ToolName, opDecl);
                         return new NeedPreCommitEffect(cidT, new InvokePreCommitToolEffect(lc.ToolName, lc.OpName, namedArgs));
 
                     case AppendMemoryStmt am:
@@ -580,19 +589,42 @@ public sealed class OrgStepKernel
             if (_pendingContinuationId != continuationId)
                 throw new InvalidOperationException($"Continuation mismatch: expected {_pendingContinuationId}, got {continuationId}.");
 
-            if (_pendingExternCheck is { Ensures: not null } ext)
+            if (_pendingExternCheck is { } extDecl)
             {
-                var checkEnv = new Dictionary<string, object?>(_pendingExternArgs!, StringComparer.Ordinal)
+                try
                 {
-                    ["result"] = effectResult
-                };
-                if (!ExprEvaluator.ToBool(ExprEvaluator.Evaluate(ext.Ensures, checkEnv, _kernel._tunableOverrides)))
+                    effectResult = OrgValueTypes.CoerceReturnValue($"extern fn '{extDecl.Name}'", extDecl.ReturnType, effectResult);
+                }
+                catch (OrgValueTypeException ex)
                 {
-                    _pendingContinuationId = null;
-                    _pendingExternCheck = null;
-                    _pendingExternArgs = null;
-                    return _terminalOutcome = new ContractViolation("ENSURES_VIOLATION",
-                        $"extern fn '{ext.Name}' violated ensures postcondition with result='{effectResult}'; draft state rolled back.");
+                    ClearPending();
+                    return _terminalOutcome = new ContractViolation("RETURN_TYPE_VIOLATION", ex.Message);
+                }
+
+                if (extDecl.Ensures is not null)
+                {
+                    var checkEnv = new Dictionary<string, object?>(_pendingExternArgs!, StringComparer.Ordinal)
+                    {
+                        ["result"] = effectResult
+                    };
+                    if (!ExprEvaluator.ToBool(ExprEvaluator.Evaluate(extDecl.Ensures, checkEnv, _kernel._tunableOverrides)))
+                    {
+                        ClearPending();
+                        return _terminalOutcome = new ContractViolation("ENSURES_VIOLATION",
+                            $"extern fn '{extDecl.Name}' violated ensures postcondition with result='{effectResult}'; draft state rolled back.");
+                    }
+                }
+            }
+            else if (_pendingToolCheck is { } toolCheck)
+            {
+                try
+                {
+                    effectResult = OrgValueTypes.CoerceReturnValue($"tool '{toolCheck.ToolName}.{toolCheck.Op.Name}'", toolCheck.Op.ReturnType, effectResult);
+                }
+                catch (OrgValueTypeException ex)
+                {
+                    ClearPending();
+                    return _terminalOutcome = new ContractViolation("RETURN_TYPE_VIOLATION", ex.Message);
                 }
             }
 
@@ -601,13 +633,19 @@ public sealed class OrgStepKernel
             if (_pendingDecision is not null)
                 _decisionTraces.Add(new KernelDecisionTrace(_pendingDecision.Name, SummarizeDecision(effectResult)));
 
+            ClearPending();
+
+            return Advance();
+        }
+
+        private void ClearPending()
+        {
             _pendingContinuationId = null;
             _pendingTargetVar = null;
             _pendingExternCheck = null;
             _pendingExternArgs = null;
+            _pendingToolCheck = null;
             _pendingDecision = null;
-
-            return Advance();
         }
 
         private static string SummarizeDecision(object? value) => value is IEnumerable<string> set

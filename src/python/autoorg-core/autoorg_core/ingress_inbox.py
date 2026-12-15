@@ -26,8 +26,8 @@ import uuid
 import weakref
 
 from .ingress_admission import compute_retry_after_sec
-from .value_types import OrgValueTypeError, coerce_payload
-from .kernel import OrgAclDeniedError, OrgContractViolationError, OrgEnvelope
+from .value_types import OrgValueTypeError, coerce_payload, to_json_value
+from .kernel import OrgAclDeniedError, OrgContractViolationError, OrgEnvelope, actor_instance_key
 from .telemetry import OrgTelemetry, ingress_metrics
 
 _log = logging.getLogger(__name__)
@@ -125,16 +125,15 @@ def ingress_lane(ir: dict[str, Any], target: str, payload: dict[str, Any], envel
     if actor is not None:
         if actor.get("isStateless"):
             return encode_length_prefixed(FREE_KIND, envelope_id)
-        key_by = actor.get("keyBy")
-        key = canonical_key(payload.get(key_by["name"])) if key_by else None
+        key = actor_instance_key(actor, payload)
         is_reentrant = bool(actor.get("isReentrant")) or any(
             bool(h.get("isReentrant")) for h in (actor.get("handlers") or []) if isinstance(h, dict)
         )
         if lane_concurrency > 1 and is_reentrant:
             digest = hashlib.sha256(envelope_id.encode("utf-8")).digest()
             slot = int.from_bytes(digest[:4], "big") % lane_concurrency
-            return encode_length_prefixed(ACTOR_KIND, target, SINGLETON if key is None else key, str(slot))
-        return encode_length_prefixed(ACTOR_KIND, target, SINGLETON if key is None else key)
+            return encode_length_prefixed(ACTOR_KIND, target, key, str(slot))
+        return encode_length_prefixed(ACTOR_KIND, target, key)
     agent = next((a for a in ir.get("agents") or [] if a.get("name") == target), None)
     if agent is not None:
         thread = agent_thread_key(agent.get("threadByField"), payload, correlation_id)
@@ -537,7 +536,7 @@ def output_to_dict(o: InboxOutput) -> dict[str, Any]:
         "correlationId": o.correlation_id,
         "sender": o.sender,
         "msgType": o.msg_type,
-        "payload": o.payload,
+        "payload": to_json_value(o.payload),
         "emittedAtUtc": format_timestamp(o.emitted_at_ms),
         "rootEnvelopeId": o.root_envelope_id,
     }

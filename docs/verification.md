@@ -224,8 +224,8 @@ Numbers follow the runtime's types exactly: `Int` values are 32-bit two's-comple
 
 Trust assumptions, stated explicitly:
 
-- Message fields carry values of their declared types (`Int` fields hold 32-bit integers). The runtimes decode message and state values by declared type (sets arrive as sets, whole-number `Float`s as doubles), and agent emits are coerced to the declared schema, but the generic HTTP ingress does not yet reject a value its type can't represent, for example `50.5` for an `Int` field.
-- Judge drivers return every declared question (values are unconstrained), and tool/`extern fn` adapters return values of the declared return type.
+- Message fields carry values of their declared types (`Int` fields hold 32-bit integers). The runtimes decode message and state values by declared type (sets arrive as sets, whole-number `Float`s as doubles), coerce messages emitted to `External` as well as actor-to-actor deliveries, and coerce agent emits to the declared schema.
+- Judge drivers return every declared question (values are unconstrained). Both runtimes coerce and range-check `extern fn` and pre-commit `call Tool.op` return values against their declared return type; an out-of-range or non-integer result for a declared `Int` fails the turn as a `RETURN_TYPE_VIOLATION` contract violation.
 
 Some inputs are handled conservatively instead of trusted:
 
@@ -390,25 +390,25 @@ A manifest with duplicate top-level properties is rejected so the hashed `ir` is
 
 Bundle manifests write every double with a fraction (`2.0`, never `2`), and both runtimes read `2` as an `Int` and `2.0` as a `Float`, so a `Float` literal or bound keeps its type through a bundle. The law hash likewise renders a whole-number `Float` literal as `5.0`. Hashes changed only for specs with whole-number `Float` literals or `Float` bounds.
 
-All hashes are platform-independent. Contract and law canonical lines always end in `\n`, source text is normalized to LF before tokenizing (so multi-line directives don't change `law_sha256` with the checkout's line endings), and manifests use `\n`. Bundles built on Windows before this (legacy CRLF canonical hashes) still load in .NET and Python, and hot-swap in both runtimes compares contract hashes recomputed from each bundle's IR, so a bundle rebuilt on another OS or by a newer `aorg build` is not reported as a contract change.
+All hashes are platform-independent. Contract and law canonical lines always end in `\n`, source text is normalized to LF before tokenizing (so multi-line directives don't change `law_sha256` with the checkout's line endings), and manifests use `\n`. Bundles built on Windows before this (legacy CRLF canonical hashes, as well as legacy certificates whose `irSha256` was computed before CRLF agent directives were normalized) still load in .NET and Python — legacy CRLF `irSha256` certificates emit a deprecation warning and should be rebuilt with `aorg build`. Hot-swap in both runtimes compares contract hashes recomputed from each bundle's IR, so a bundle rebuilt on another OS or by a newer `aorg build` is not reported as a contract change.
 
-### Signing and trusting keys
+### Signing, trusting keys, and minimum verifier version
 
 ```bash
 aorg keygen -o ci/aorg-proof                 # ci/aorg-proof.key.pem (keep secret), ci/aorg-proof.pub.pem
 aorg build org.aorg --sign-key ci/aorg-proof.key.pem --strict    # or AORG_PROOF_SIGNING_KEY=...
-aorg verify-bundle org.orgir.json --trusted-key ci/aorg-proof.pub.pem
+aorg verify-bundle org.orgir.json --trusted-key ci/aorg-proof.pub.pem --min-verifier-version 0.1.0
 ```
 
 `--strict` fails the build unless the certificate is `strict_formal`, and prints the blockers if it isn't. `aorg verify-bundle` checks a bundle exactly as a runtime would (`--policy dev|strict|unsafe`, default `strict`); `--reverify` re-runs the BFS model checker instead of requiring a signature.
 
-Runtimes trust public keys from `AORG_PROOF_TRUSTED_KEYS`, a path-separator-delimited list of PEM files or directories of `*.pem`. You can also pass them explicitly:
+Runtimes trust public keys from `AORG_PROOF_TRUSTED_KEYS`, a path-separator-delimited list of PEM files or directories of `*.pem`, and can reject certificates from older verifiers by setting a minimum SemVer version (`AORG_PROOF_MIN_VERIFIER_VERSION`). You can also pass them explicitly:
 
-| Runtime | Trusted keys | Re-verify on load |
-| :--- | :--- | :--- |
-| `aorg-server` | `--trusted-key <pem\|dir>` (repeatable) or `AORG_PROOF_TRUSTED_KEYS` | On by default. Disable with `--no-proof-reverify` or `AORG_PROOF_REVERIFY=false`. |
-| `.NET` library | `OrgBundle.FromManifestJson(json, ProofPolicy.StrictFormal, new ProofTrustOptions { TrustedKeys = … })`, `OrgFabricEngine(..., proofTrust: …)` | `ProofTrustOptions.None.WithReverification()` (`AutoOrg.Verify`) |
-| Python | `verify_bundle_integrity(bundle, "strict_formal", trusted_keys=[pem, …])`, `AutoOrgLangGraphEngine(..., proof_trusted_keys=[…])` | Not available. Python runtimes need a signed certificate. |
+| Runtime | Trusted keys | Minimum verifier version | Re-verify on load |
+| :--- | :--- | :--- | :--- |
+| `aorg-server` | `--trusted-key <pem\|dir>` (repeatable) or `AORG_PROOF_TRUSTED_KEYS` | `--min-verifier-version <semver>` or `AORG_PROOF_MIN_VERIFIER_VERSION` | On by default. Disable with `--no-proof-reverify` or `AORG_PROOF_REVERIFY=false`. |
+| `.NET` library | `OrgBundle.FromManifestJson(json, ProofPolicy.StrictFormal, new ProofTrustOptions { TrustedKeys = … })`, `OrgFabricEngine(..., proofTrust: …)` | `ProofTrustOptions.MinVerifierVersion` or `AORG_PROOF_MIN_VERIFIER_VERSION` | `ProofTrustOptions.None.WithReverification()` (`AutoOrg.Verify`) |
+| Python | `verify_bundle_integrity(bundle, "strict_formal", trusted_keys=[pem, …])`, `AutoOrgLangGraphEngine(..., proof_trusted_keys=[…])` | `min_verifier_version="…"` / `proof_min_verifier_version="…"` or `AORG_PROOF_MIN_VERIFIER_VERSION` | Not available. Python runtimes need a signed certificate. |
 
 In tests, build a strict bundle with `ProofCertifier.Seal(spec, src, ProofCertifier.Certify(spec).Certificate!, testKey)` and trust `testKey`'s public key. Don't hand-construct `ProofAttestation("strict_formal", …)`, because `StrictFormal` ignores it.
 

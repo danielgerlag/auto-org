@@ -86,9 +86,7 @@ public static class WorldSimulator
                     continue;
                 }
 
-                var key = actor.KeyBy is not null && env.Payload.TryGetValue(actor.KeyBy.Name, out var kv) && kv is not null
-                    ? kv.ToString()!
-                    : "__singleton__";
+                var key = OrgStepKernel.ResolveEntityKey(actor, env.Payload);
                 var skey = $"{actor.Name}::{key}";
                 if (!actorStates.TryGetValue(skey, out var st))
                     st = ActorInstanceState.CreateInitial(actor);

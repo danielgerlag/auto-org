@@ -319,11 +319,13 @@ public static class ApplianceHostBuilder
                 var inboxRoot = engine.IsForwardingInboxRoot;
                 var inboxRootEnvelopeId = engine.InboxRootEnvelopeId;
                 var awaitCascade = engine.IsAwaitingForwardedCascade;
+                var stashReplay = engine.IsForwardingStashReplay;
                 var ingress = currentIngressPod.Value ?? options.PodIp;
                 var (forwarded, executedOn) = await router.RouteOrForwardAsync(actorName, key, env, ingress, forwardCt,
                     receiverCommitOnly: receiverCommitOnly, ingressRoot: ingressRoot,
                     onOutcome: outcome => engine.ReportForwardedOutcome(env.EnvelopeId, outcome, null),
-                    awaitCascade: awaitCascade, inboxRoot: inboxRoot, inboxRootEnvelopeId: inboxRootEnvelopeId).ConfigureAwait(false);
+                    awaitCascade: awaitCascade, inboxRoot: inboxRoot, inboxRootEnvelopeId: inboxRootEnvelopeId,
+                    stashReplay: stashReplay).ConfigureAwait(false);
                 if (forwarded) engine.ReportForwardedOutcome(env.EnvelopeId, null, executedOn);
                 return forwarded;
             };
@@ -1135,8 +1137,7 @@ public static class ApplianceHostBuilder
             {
                 if (actor is not null)
                 {
-                    var key = actor.KeyBy is not null && payload.TryGetValue(actor.KeyBy.Name, out var kv) && kv is not null
-                        ? kv.ToString()! : "__singleton__";
+                    var key = OrgStepKernel.ResolveEntityKey(actor, payload);
 
                     var dto = new OrleansEnvelopeDto
                     {
@@ -1445,9 +1446,9 @@ internal sealed class DeclarativeOrleansEffectHost(
             case "emit":
                 if (_actors.TryGetValue(item.TargetOrTool, out var targetActor))
                 {
-                    string targetKey = "__singleton__";
-                    if (targetActor.KeyBy is not null && item.ArgsJson.TryGetValue(targetActor.KeyBy.Name, out var kj))
-                        targetKey = ServerJsonHelpers.DeserializeScalar(kj)?.ToString() ?? "__singleton__";
+                    var targetKey = targetActor.KeyBy is not null && item.ArgsJson.TryGetValue(targetActor.KeyBy.Name, out var kj)
+                        ? OrgStepKernel.ResolveEntityKeyFromValue(targetActor, ServerJsonHelpers.DeserializeScalar(kj))
+                        : OrgStepKernel.SingletonKey;
                     var nextDto = new OrleansEnvelopeDto
                     {
                         EnvelopeId = string.IsNullOrWhiteSpace(item.IdempotencyKey) ? $"em_{Guid.NewGuid():N}"[..16] : item.IdempotencyKey,
@@ -1473,7 +1474,7 @@ internal sealed class DeclarativeOrleansEffectHost(
                 }
                 if (string.Equals(item.TargetOrTool, "External", StringComparison.Ordinal))
                 {
-                    var payloadMap = item.ArgsJson.ToDictionary(kv => kv.Key, kv => ServerJsonHelpers.DeserializeScalar(kv.Value), StringComparer.Ordinal);
+                    var payloadMap = OrleansWire.DecodePayload(bundle.Spec, item.OpOrMsgType, item.ArgsJson);
                     var ev = new ExternalOutputEvent(
                         DateTimeOffset.UtcNow,
                         string.IsNullOrWhiteSpace(item.IdempotencyKey) ? $"em_{Guid.NewGuid():N}"[..16] : item.IdempotencyKey,
