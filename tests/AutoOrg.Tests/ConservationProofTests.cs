@@ -161,6 +161,45 @@ public sealed class ConservationProofTests
     }
 
     [SmtSolverFact]
+    public async Task ArtifactsReplayEachHandlerAndRejectMissingOrUnprovedConservation()
+    {
+        var temp = Directory.CreateTempSubdirectory("conservation-smt-");
+        try
+        {
+            var dir = Path.Combine(temp.FullName, "proof");
+            var output = new StringWriter();
+            Assert.Equal(0, await AorgCliRunner.RunAsync(["prove", Example, "--emit-smt", dir], output, output));
+            using var manifest = JsonDocument.Parse(File.ReadAllText(Path.Combine(dir, "manifest.json")));
+            var queries = manifest.RootElement.GetProperty("queries").EnumerateArray().ToList();
+            Assert.Equal(["Sender/handler0", "Sender/handler0", "Receiver/handler0", "Receiver/handler0"],
+                queries.Select(q => q.GetProperty("site").GetString()));
+            Assert.Equal(["sat", "unsat", "sat", "unsat"], queries.Select(q => q.GetProperty("expected").GetString()));
+            Assert.All(queries, q =>
+            {
+                Assert.Equal("conservation", q.GetProperty("kind").GetString());
+                Assert.Equal("Ledger.Balanced", q.GetProperty("subjects")[0].GetString());
+            });
+            Assert.Equal(0, await AorgCliRunner.RunAsync(
+                ["verify", Example, "--backend", "induction", "--check-smt", dir], output, output));
+            Assert.Contains("[SMT] Checked", output.ToString());
+            File.Delete(Path.Combine(dir, queries.Last().GetProperty("file").GetString()!));
+            Assert.Throws<InvalidDataException>(() => SmtProofArtifacts.Check(AorgParser.Parse(Source), dir, 30_000));
+
+            var rejected = Path.Combine(temp.FullName, "rejected");
+            Assert.False(SmtProofArtifacts.Export(AorgParser.Parse(Source.Replace(Retry, "")), rejected, 30_000).Passed);
+            var empty = AorgParser.Parse("""
+                org Empty {
+                  actor Store { state { x: Int = 0 y: Int = 0 } }
+                  verify V { conservation Equal: sum(Store.x) == sum(Store.y) }
+                }
+                """);
+            Assert.Throws<NotSupportedException>(() => SmtProofArtifacts.Export(empty, rejected, 30_000));
+            Assert.False(Directory.Exists(rejected));
+        }
+        finally { temp.Delete(true); }
+    }
+
+    [SmtSolverFact]
     public void AnyUnbalancedLocalDeltaFailsEvenBeyondTheBfsBounds()
     {
         foreach (var (from, to) in new[]

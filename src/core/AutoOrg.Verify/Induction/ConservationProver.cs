@@ -7,7 +7,7 @@ namespace AutoOrg.Verify.Induction;
 /// one step replaces one actor's fields and the consumed payload with its new fields and committed outbox.
 /// No bound on the number of keys, turns or pending messages enters the query.
 /// </summary>
-internal sealed class ConservationProver(OrgSpec spec, ConservationDecl claim, SmtSession solver)
+internal sealed class ConservationProver(OrgSpec spec, ConservationDecl claim, SmtSession solver, SmtProofArtifacts? artifacts)
 {
     private readonly HashSet<string> _tracked = claim.Left.Concat(claim.Right)
         .Where(t => t.InTransit).Select(t => t.Owner).ToHashSet(StringComparer.Ordinal);
@@ -52,15 +52,16 @@ internal sealed class ConservationProver(OrgSpec spec, ConservationDecl claim, S
                 return new("conservation", subject, InductionStatus.NotInductive,
                     $"A fresh {actor.Name} key has nonzero contribution to {claim}.");
 
-            foreach (var handler in actor.Handlers)
+            for (int index = 0; index < actor.Handlers.Count; index++)
             {
                 turns++;
+                var handler = actor.Handlers[index];
                 var msg = spec.Messages.FirstOrDefault(m => m.Name == handler.MsgType);
                 if (msg is null || handler.HandlerKind != "message" || handler.IsReentrant ||
                     handler.ParamName == actor.KeyBy?.Name || initial.Fields.ContainsKey(handler.ParamName))
                     throw new EncodingUnsupportedException($"{actor.Name}.{handler.MsgType}: expected a declared serial message handler without shadowing.");
                 ValidateBody(actor, handler, msg);
-                if (CheckStep(actor, handler, msg, subject) is { } failure) return failure;
+                if (CheckStep(actor, index, msg, subject) is { } failure) return failure;
             }
         }
         return new("conservation", subject, InductionStatus.Proved,
@@ -68,13 +69,13 @@ internal sealed class ConservationProver(OrgSpec spec, ConservationDecl claim, S
             "Logical kernel steps: closed internal transit, one delivery per pending envelope, no transport loss.");
     }
 
-    private InductionObligation? CheckStep(ActorDecl actor, ActorHandler handler, MsgDecl msg, string subject)
+    private InductionObligation? CheckStep(ActorDecl actor, int index, MsgDecl msg, string subject)
     {
         var script = new SmtScript();
-        var encoder = new SymbolicEncoder(spec, script);
+        var encoder = new SymbolicEncoder(spec, script, arrayMaps: false);
         var pre = encoder.FreshState(actor, "pre");
         var payload = encoder.FreshPayload(msg, "input");
-        var run = encoder.RunHandler(actor, handler, pre, encoder.Fresh(SSort.Str, "key"), payload,
+        var run = encoder.RunHandler(actor, actor.Handlers[index], pre, encoder.Fresh(SSort.Str, "key"), payload,
             "true", "turn", null, includeRollbacks: true);
         foreach (var site in run.Emits)
         {
@@ -96,7 +97,9 @@ internal sealed class ConservationProver(OrgSpec spec, ConservationDecl claim, S
         Add(claim.Right, after, before, consumedRight);
         var lost = Smt.Not($"(= {Sum(consumedLeft)} {Sum(consumedRight)})");
         var imbalance = Smt.Not($"(= {Sum(before)} {Sum(after)})");
-        script.Assert(Smt.Or(run.Untrusted, Smt.Ite(run.RolledBack, lost, imbalance)));
+        var violation = Smt.Or(run.Untrusted, Smt.Ite(run.RolledBack, lost, imbalance));
+        artifacts?.Add("conservation", [subject], $"{actor.Name}/handler{index}", script, [], violation);
+        script.Assert(violation);
         solver.Reset(produceUnsatCores: false);
         solver.Send(script.Flush());
         var name = $"{actor.Name} on {msg.Name}";

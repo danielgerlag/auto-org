@@ -12,12 +12,15 @@ internal static class ProveCommand
 {
     public const string Usage =
         "aorg prove <spec.aorg> [--depth N] [--no-strengthen] [--propose-cmd \"<command>\"] [--timeout-ms N] [--json]\n" +
+        "  [--emit-smt <new-dir> | --check-smt <dir>] [--alethe]\n" +
+        "  Export or replay direct proofs (no lemma search). --alethe requires flat UNSAT refutations checked\n" +
+        "  by Carcara (cvc5 also required on PATH for export). SAT checks always use solver replay.\n" +
         "  Unbounded proofs: per-actor invariants, cross-actor conservation (including pending messages) and\n" +
         "  assume/guarantee message contracts, via an SMT solver (z3/cvc5 on PATH, Python z3-solver, or AORG_SMT_SOLVER).\n" +
         "  CTIs come with solver-checked strengthening lemmas; --propose-cmd pipes CTIs (JSON on stdin) to an external\n" +
         "  proposer (e.g. an LLM script) whose one-expression-per-line output is solver-checked, never trusted.";
 
-    public static InductionOptions ParseOptions(string[] args, Func<string[], string, string?> getOption, TextWriter stderr)
+    private static InductionOptions ParseOptions(string[] args, Func<string[], string, string?> getOption, TextWriter stderr)
     {
         var depth = int.TryParse(getOption(args, "--depth"), NumberStyles.Integer, CultureInfo.InvariantCulture, out var d) && d > 0 ? d : 3;
         var timeout = int.TryParse(getOption(args, "--timeout-ms"), NumberStyles.Integer, CultureInfo.InvariantCulture, out var tm) && tm > 0 ? tm : 30_000;
@@ -31,9 +34,32 @@ internal static class ProveCommand
         };
     }
 
-    public static int Run(OrgSpec spec, InductionOptions options, TextWriter stdout, TextWriter stderr, CliTheme t, CliTheme et, bool json)
+    public static int Run(OrgSpec spec, string[] args, Func<string[], string, string?> getOption,
+        TextWriter stdout, TextWriter stderr, CliTheme t, CliTheme et, bool json)
     {
-        var report = InductiveInvariantProver.Prove(spec, options);
+        var options = ParseOptions(args, getOption, stderr);
+        var flags = args.Where(a => a is "--emit-smt" or "--check-smt").ToArray();
+        var alethe = args.Contains("--alethe");
+        InductionReport report;
+        if (flags.Length == 0 && !alethe)
+            report = InductiveInvariantProver.Prove(spec, options);
+        else
+        {
+            var dir = flags.Length == 1 ? getOption(args, flags[0]) : null;
+            if (string.IsNullOrWhiteSpace(dir) || dir.StartsWith('-') || args.Contains("--propose-cmd"))
+                throw new ArgumentException("Use exactly one of --emit-smt <new-dir> or --check-smt <dir>, without --propose-cmd.");
+            var export = flags[0] == "--emit-smt";
+            report = export
+                ? SmtProofArtifacts.Export(spec, dir, options.TimeoutMs, alethe, options.BmcDepth)
+                : SmtProofArtifacts.Check(spec, dir, options.TimeoutMs, alethe, options.BmcDepth);
+            if (report.Passed)
+                stderr.WriteLine($"[SMT] {(export ? "Exported" : "Checked")} {dir}: " +
+                    (alethe ? "SAT replay and Carcara-checked Alethe UNSAT proofs." : "solver replay only, not proof checking."));
+            else if (report.Obligations.Any(o => o.Kind == "conservation" && !o.Holds))
+                stderr.WriteLine("[SMT] No artifact accepted: conservation requires a direct proof for every handler.");
+            else
+                stderr.WriteLine("[SMT] Direct proof required. Add any strengthening lemmas as explicit invariants.");
+        }
         if (json)
         {
             stdout.WriteLine(JsonSerializer.Serialize(report, new JsonSerializerOptions

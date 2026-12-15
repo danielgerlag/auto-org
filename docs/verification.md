@@ -162,21 +162,37 @@ A passing proof only means something if the properties would fail for a wrong im
 
 ```bash
 aorg mutate examples/SimpleSupportDesk/desk.aorg
+aorg mutate examples/SimpleSupportDesk/desk.aorg --operators change-tool-argument,duplicate-tool-call --json
 aorg mutate my-org.aorg --operators drop-require,drop-request-approval --json
-aorg verify my-org.aorg --mutate --allow-survivors   # report only, exit 0
+aorg verify my-org.aorg --mutate --allow-survivors   # tolerate survivors, not incomplete checks
 ```
+
+**Actor state is not the committed effect.** In `SimpleSupportDesk`, replacing just `call PaymentApi.issue_refund(ticket_id, d.refund_usd)` with `call PaymentApi.issue_refund(ticket_id, 250)` survives `HighRefundRequiresManager`. For a 40-dollar automatic refund the actor still records 40. Changing the recorded amount to 250 instead violates the invariant. Check the actual arguments, number and order of committed calls in an outbox test. Mutation testing highlights this gap; it neither invokes the payment service nor adds effect properties to the proof language.
 
 | Operator | Mutation |
 | :--- | :--- |
 | `drop-require`, `drop-stash-until` | Remove a guard. |
 | `drop-request-approval`, `drop-emit`, `drop-escalate`, `drop-assign` | Remove a governance or effect statement. |
+| `change-tool-argument` | Replace one argument of an `external_irreversible` call using its declared parameter type. Tries numeric upper bounds from the source field, parameter or type, small constants, alternate strings/IDs/hashes, booleans and declared enum values. |
+| `duplicate-tool-call` | Queue the same irreversible call twice in one turn. Each call gets its own outbox idempotency key. |
+| `drop-approval-requirement` | Remove one role from a multi-role request or `Set<Role>` decision result, or bypass an `in`/`subset_of` check against a declared role set. Use `drop-request-approval` to remove a whole request. |
+| `change-approval-payload` | Change the `on_hash` value without changing the requested roles. |
+| `stale-revision` | Bypass a freshness comparison between an incoming field and stored value (`==` becomes true, `!=` false). Matches integer pairs and hashes compared with hashes or strings, not field names. Inspect the site to confirm it represents a revision. |
+| `change-recipient` | Redirect one `emit` target to a compatible actor (message, sender and key), a receiving agent, or `External`, without duplicating targets. |
+| `reorder-actions` | Swap adjacent distinct outbox actions or move an action before the state write it reads. Never move a local binding or cross a branch. |
 | `negate-if` | `if c` → `if !(c)`. |
 | `relational-boundary` | `<` ↔ `<=`, `>` ↔ `>=`. |
 | `relational-invert` | `<=` → `>=`, `<` → `>`, `==` ↔ `!=`. |
 | `swap-logical` | `&&` ↔ `\|\|`. |
 | `off-by-one` | Integer literal `n` → `n+1` and `n-1`. |
 
-A mutant is **killed** when any check fails (for example `by V.ManagerOver100`). It **survived** when everything still passes: no property can tell the mutated behavior apart from the original. Each survivor comes with a hint. For example, a surviving `relational-boundary` or `off-by-one` mutant usually means the `bounds` never exercise the boundary value, and a surviving `drop-require` means no invariant depends on that guard. Mutants that exhaust the state budget are reported as **inconclusive**. The score is killed / (killed + survived). The command exits 1 when any mutant survives, so it can run in CI; pass `--allow-survivors` to only report.
+A mutant is **killed** only by a safety or temporal property violation (for example `by V.ManagerOver100`). It **survived** if the selected checks passed. The path might be unreachable within the bounds, the edit might be equivalent, or the properties might miss the behavior. Use the source location, before/after text and survivor hint to investigate. JSON `coverage` identifies the concern: `effect`, `approval-or-freshness`, `delivery` or `actor-state`. It is not a claim that a path ran.
+
+For multi-domain specs, summing the separate worst cases can exceed a global cap even if no execution reaches that total. When the domains pass individually but the sum exceeds the cap, `mutate` checks the whole spec for a counterexample. Without one, the result is **inconclusive**, not a kill or a survivor.
+
+Legacy `ops: [...]` declarations support duplication and reordering. They do not declare parameter types. If `change-tool-argument` is selected and such a call passes arguments, the report lists the site under `unsupported` (`MutationReport.Unsupported`) with a source location and reason. The same applies to typed parameters without a supported alternative. These gaps make the run incomplete and unscored without adding fictitious mutants. Declare a typed `op` signature to enable argument changes, or select `--operators duplicate-tool-call,reorder-actions` to check only call count and order.
+
+For CI, require `complete: true` and inspect the individual `mutants` by `operator`, `status` and `location`. `totalMutants` counts generated mutants before `--max-mutants`. Invalid mutants, failed prerequisites, evaluation errors and state or mailbox limits do **not** count as kills. A failing baseline, empty selection, truncated run or inconclusive result means no score (`null` in JSON) and exit 1, even with `--allow-survivors`. Otherwise the score is the percentage killed, and survivors cause exit 1 unless `--allow-survivors` is set. The same results are available from `MutationTester.Run` via `MutationReport.Complete`, `Outcomes` and `Score`.
 
 ---
 
@@ -240,7 +256,7 @@ Some inputs are handled conservatively instead of trusted:
 - A predicate whose evaluation fails (overflow, a non-finite or non-numeric operand) does not hold.
 - `migrate` blocks are not checked against invariants.
 
-Everything else is an over-approximation of the runtime: turns that the runtime rolls back (failed `require`/`stash_until`/`ensures`, evaluation errors) leave the state unchanged and are pruned or replaced by unconstrained values. Proofs are as strong as the solver: every UNSAT is checked against a satisfiable encoding, and `AORG_SMT_LOG=<file>` records every SMT-LIB2 command so obligations can be re-checked with another solver.
+Everything else is an over-approximation of the runtime: turns that the runtime rolls back (failed `require`/`stash_until`/`ensures`, evaluation errors) leave the state unchanged and are pruned or replaced by unconstrained values. `AORG_SMT_LOG=<file>` records the raw interactive SMT-LIB2 session for debugging. For standalone problems with expected results, see [Checking SMT artifacts](#checking-smt-artifacts).
 
 ### Counterexamples to induction, strengthening, and real bugs
 
@@ -305,6 +321,8 @@ conservation Balanced: sum(Sender.debited) == sum(Receiver.credited) + in_transi
 
 **Rejection matters.** A failed `require` or arithmetic error rolls back all writes and staged emits. Retaining the input is a stutter; even discarding it must preserve the equation. A receiver that simply adds the amount can overflow and lose a transfer. The example re-emits it instead. That can repeat forever: the claim proves neither settlement nor fairness. A satisfiable local counterexample is `NOT INDUCTIVE`, not necessarily a reachable bug. The proof does not assume other invariants, bounds or domain contracts.
 
+`aorg prove examples/Conservation/transfer.aorg --emit-smt transfer-smt` exports one SAT/UNSAT pair per claim and handler, including the rollback branch. Replay with `--check-smt transfer-smt`. Replay regenerates the concrete default checks; they are not SMT derivations. A claim with no handler queries cannot be exported. See [Checking SMT artifacts](#checking-smt-artifacts) for the difference between solver replay and independent proof checking.
+
 **Supported fragment and assumptions:**
 
 - Fixed actor-only code, serial singleton or `Id`-keyed actors, Int32 state/defaults, `Int` and opaque `Id` message fields. Handlers use state assignments, `require`, `if`/`else`, and typed `emit`. Numeric expressions use integer literals, fields, unary minus, `+` and `-`; guards compare numbers and combine booleans. IDs can be routed or copied, not used to branch. No agents, roles, budgets, migration, reentrancy, timers, stash, effects, or actor-local invariants on tracked receivers.
@@ -320,6 +338,46 @@ Use `aorg verify` or `aorg build` **with `--backend induction`** to run bounded 
 ### Solver
 
 The .NET verifier has no native dependency: it emits SMT-LIB2 and drives a solver process. It uses, in order, `AORG_SMT_SOLVER` (path to `z3`, `cvc5` or a Python with `z3-solver`; `none` disables), `z3` on `PATH`, `cvc5` on `PATH`, then a Python on `PATH` with `pip install z3-solver`. Without a solver `aorg prove` fails with an explicit `UNAVAILABLE` result — it never reports a pass.
+
+### Checking SMT artifacts
+
+Use a **new directory** for each export. For example, with Z3 and cvc5 on `PATH`:
+
+```sh
+AORG_SMT_SOLVER=z3 aorg prove examples/EnterpriseOrderFlow/order-flow.aorg --emit-smt order-smt
+AORG_SMT_SOLVER=cvc5 aorg prove examples/EnterpriseOrderFlow/order-flow.aorg --check-smt order-smt
+```
+
+This is **solver replay**, or a cross-check when the solvers differ, **not proof checking**. Both commands run direct induction from the supplied definition. The checker regenerates the full package and compares the files byte for byte. It never takes a command, path, SMT input or expected result from the manifest. Use the same verifier build and a trusted tool `PATH`. `manifest.json` (`aorg-smt-v1`) binds the parsed definition's `ir_sha256` to the ordered obligation subjects, sites, expected results and SHA-256 digests. This gives integrity relative to regeneration, not a signature or proof of provenance.
+
+Each invariant group (joint induction per actor), guarantee emit site and assumption/exporter pair has two standalone `.smt2` files. First the premises, including enabled hypotheses or peer guarantees, must be **SAT**. Adding a possible violation must give **UNSAT**. This rejects inconsistent premises even when the implication alone would pass; it does not establish reachability of every handler or emit. For example, run `cvc5 order-smt/0000-sat.smt2` and `cvc5 order-smt/0001-unsat.smt2` on your own export. Individual files do not establish completeness.
+
+Artifact mode disables lemma search and rejects `--propose-cmd`. If an invariant needs strengthening, add the suggested lemmas as explicit invariants first. A failed, unknown, unsupported or query-free induction obligation prevents export; bounded-only properties and tag-only notes are outside the package. The artifact options also work with `verify --backend induction`. They do not change certificate policy or proof tiers. With `--json`, stdout remains the induction report; check the exit code and the `[SMT]` message on stderr for the artifact result.
+
+**Independent UNSAT proof checking.** Put `cvc5` and `carcara` on `PATH` (tested with [cvc5 1.5.0](https://github.com/cvc5/cvc5/releases/tag/cvc5-1.5.0) and [Carcara 1.1.0](https://github.com/ufmg-smite/carcara/releases/tag/carcara-1.1.0) **with the `aorg` root check below**). Save this Boolean example as `latch.aorg`:
+
+```aorg
+org Latch version "1.0.0" {
+  msg Close(id: Id, locked: Bool)
+  actor Gate keyed_by(id: Id) {
+    state { closed: Bool = true }
+    on m: Close from Client { require m.locked closed = m.locked }
+  }
+  verify V {
+    world_emit Client : Close -> Gate
+    invariant Safe: always forall g in Gate: g.closed
+  }
+}
+```
+
+```sh
+aorg prove latch.aorg --emit-smt latch-smt --alethe
+aorg prove latch.aorg --check-smt latch-smt --alethe
+```
+
+Use `aorg prove <spec.aorg> --check-smt <dir> --alethe`, **not Carcara 1.1.0 alone**. Even `--strict` in that release can count a contradiction local to a subproof as a refutation of the input. On both export and check, `aorg` accepts only flat `assume` and `step` commands, and requires the final command to conclude the empty clause at the root (`(step ID (cl) :rule ...)`). Anchors, quoted symbols, strings, comments, non-ASCII text and other commands are unsupported. Even valid nested derivations are rejected.
+
+`--alethe` adds cvc5 proof production at export. Both commands require Carcara to exit zero and print exactly `valid` for each proof against the regenerated problem. A missing tool or proof, `holey` (even with exit zero), unsupported rule, timeout or mismatch fails; there is no fallback to replay. Many arithmetic, floating-point, array and even Boolean rewrites may not have complete Alethe support. Checking an existing proof requires Carcara and a replay solver, not necessarily cvc5. SAT is always solver-checked. Carcara checks the UNSAT derivations, not the `.aorg` encoding, concrete initial-state evaluation, induction argument or runtime semantics.
 
 ---
 

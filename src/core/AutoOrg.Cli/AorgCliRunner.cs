@@ -20,7 +20,7 @@ public static class AorgCliRunner
     {
         ["verify"] = "aorg verify <spec.aorg> [--emit-tla <dir>] [--emit-test <dir>] [--backend bfs|tlc|apalache|z3|induction] [--fail-on-vacuity] [--show-domains] [--trace-json <file>] [--mutate]\n  Run static/taint analysis, tunable interval proofs, assume-guarantee domain composition, and model checking.\n  --emit-test writes each safety/temporal counterexample as <Org>_<Verify>.replay.json plus an xUnit test that replays it against the runtime.\n  `--backend induction` adds unbounded SMT proofs (see `aorg prove`).\n  Counterexamples show each step's guards, state diff, and `.aorg` source line; `--trace-json` writes the structured trace; `--mutate` runs `aorg mutate`.",
         ["prove"] = ProveCommand.Usage,
-        ["mutate"] = "aorg mutate <spec.aorg> [--verify <Name>] [--operators <op,op,...>] [--max-mutants N] [--max-states N] [--json] [--allow-survivors]\n  Spec mutation testing: mutate guards/statements (drop `require`, flip `<=`, off-by-one, ...) and check verification fails for each mutant.\n  Surviving mutants reveal invariants or bounds without teeth. Exits 1 when mutants survive (unless --allow-survivors).",
+        ["mutate"] = "aorg mutate <spec.aorg> [--verify <Name>] [--operators <op,op,...>] [--max-mutants N] [--max-states N] [--json] [--allow-survivors]\n  Test guards, decisions, approvals and committed actions against unchanged verify blocks.\n  Exits 1 for incomplete runs or surviving mutants (unless --allow-survivors).\n  Operators: " + string.Join(", ", SpecMutator.AllOperators),
         ["build"] = "aorg build <spec.aorg> [-o <bundle.orgir.json>] [--backend bfs|tlc|apalache|z3|induction] [--sign-key <key.pem>] [--strict]\n  Verify spec and emit a proof-carrying Plane 1 OrgBundle with a proof certificate (`dev_bfs` or `strict_formal`), DSSE-signed with --sign-key or AORG_PROOF_SIGNING_KEY.",
         ["keygen"] = "aorg keygen [-o <prefix>] [--force]\n  Generate an ECDSA P-256 proof signing key pair (<prefix>.key.pem, <prefix>.pub.pem).",
         ["verify-bundle"] = "aorg verify-bundle <bundle.orgir.json> [--policy dev|strict|unsafe] [--trusted-key <pub.pem>]... [--reverify]\n  Check a bundle's hashes and proof certificate the way a runtime would (default policy: strict).",
@@ -349,6 +349,9 @@ public static class AorgCliRunner
     private static async Task<int> CmdVerifyAsync(string[] args, TextWriter stdout, TextWriter stderr, CliTheme t, CliTheme et)
     {
         if (args.Length < 1) { stderr.WriteLine("Usage: aorg verify <spec.aorg> [--emit-tla <dir>] [--emit-test <dir>] [--backend bfs|tlc|apalache|z3|induction] [--fail-on-vacuity] [--show-domains] [--trace-json <file>] [--mutate]"); return 1; }
+        var backend = (GetOption(args, "--backend") ?? "bfs").ToLowerInvariant();
+        if ((backend != "induction" || args.Contains("--mutate")) && args.Any(a => a is "--emit-smt" or "--check-smt" or "--alethe"))
+            throw new ArgumentException("SMT artifacts require aorg prove or aorg verify --backend induction without --mutate.");
         if (args.Contains("--mutate"))
             return AorgMutateCommand.Run(args.Where(a => a != "--mutate").ToArray(), stdout, stderr, t, et);
         var specPath = args[0];
@@ -357,7 +360,6 @@ public static class AorgCliRunner
         var failOnVacuity = args.Contains("--fail-on-vacuity");
         var showDomains = args.Contains("--show-domains");
         var traceJsonPath = GetOption(args, "--trace-json");
-        var backend = (GetOption(args, "--backend") ?? "bfs").ToLowerInvariant();
         if (backend is not ("bfs" or "tlc" or "apalache" or "z3" or "induction"))
         {
             stderr.WriteLine($"Unsupported --backend '{backend}'. Expected bfs, tlc, apalache, z3, or induction.");
@@ -543,7 +545,7 @@ public static class AorgCliRunner
         if (backend == "induction")
         {
             stdout.WriteLine(t.Dim("  Running unbounded inductive proofs..."));
-            if (ProveCommand.Run(spec, ProveCommand.ParseOptions(args, GetOption, stderr), stdout, stderr, t, et, json: false) != 0)
+            if (ProveCommand.Run(spec, args, GetOption, stdout, stderr, t, et, json: false) != 0)
                 return 1;
         }
 
@@ -564,7 +566,7 @@ public static class AorgCliRunner
             stderr.WriteLine($"{et.Fail("FAIL:")} Static analysis errors detected.");
             return 1;
         }
-        return ProveCommand.Run(spec, ProveCommand.ParseOptions(args, GetOption, stderr), stdout, stderr, t, et, json);
+        return ProveCommand.Run(spec, args, GetOption, stdout, stderr, t, et, json);
     }
 
     private static async Task<int> CmdBuildAsync(string[] args, TextWriter stdout, TextWriter stderr, CliTheme t, CliTheme et)
