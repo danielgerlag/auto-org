@@ -224,6 +224,36 @@ For CI, require `complete: true` and inspect the individual `mutants` by `operat
 
 ---
 
+## Invariant discovery
+
+```bash
+aorg discover examples/SimpleSupportDesk/desk.aorg
+aorg discover my-org.aorg --max-states 20000 --json
+```
+
+Discovery suggests properties the implementation already appears to enforce. For example, the desk yields a relationship between payment and resolution:
+
+```aorg
+invariant PaidImpliesResolved: always forall g in RefundGateActor: g.paid implies g.resolved
+```
+
+Each `verify` block supplies its original input domains and `world_emit` routes. Discovery observes the runtime kernel's reachable states without symmetry or partial-order reductions. It tries the induction engine's field comparisons, thresholds from constants and guarded implications. Every referenced field must vary; an implication must fire and its conclusion must also be false somewhere else. `Witnesses` counts observed actor snapshots satisfying the guard (all observed snapshots for unguarded declarations), not independent executions. If nothing changes, check the routes and bounds.
+
+The search keeps up to 1,500 templates and submits up to 24 surviving candidates per actor together to the ordinary induction prover. Houdini checks the base and preservation cases, dropping failed hypotheses. Discovery excludes observed and symbolic violations. Read `Invariants[].Evidence` in `--json` as follows:
+
+| Evidence | What was established |
+|---|---|
+| `Proved` | SMT induction succeeded, possibly jointly with other properties. `FuzzValidated` reports fragment coverage separately. |
+| `Conditional` | The induction depends on an undischarged domain assumption. See `Detail` before relying on it. |
+| `Bounded` | All original finite scenarios completed without a counterexample, but there is no unbounded proof. |
+| `Suggested` | Observations only. At least one scenario failed or stopped early, and there is no proof. |
+
+`Scenarios` includes states, domains, effective limits, failures and committed effect trigger counts. `--max-states` caps each block at 10,000 states by default; a smaller declared limit wins. With no solver, `Diagnostics` explains why induction is unavailable. A successful command means the report was produced, **not** that the spec passed.
+
+`EffectGaps` lists irreversible operations without contracts, uniqueness-only checks and possible approval-binding gaps. Matching a request's role and `effect_hash` expressions to a call and its `approved_by` requirement is a syntactic hint, not a dataflow proof. Equivalent aliases may need manual review. Check actual committed arguments, final state and business-key uniqueness with `effect` declarations; a state invariant alone cannot establish them.
+
+Discovery never edits the spec or issues a certificate. Review the business meaning, copy the desired declarations into a `verify` block and run `aorg verify` and `aorg prove` again. A subset can lose supporting lemmas, and new literals can change the derived domains.
+
 ## Unbounded proofs (`aorg prove`)
 
 Layer 3 is exhaustive but bounded: `bounds { amount: {40, 250} }` checks those amounts plus the derived boundary values, for the declared number of keys and inputs. `aorg prove` removes the bounds for supported obligations.
