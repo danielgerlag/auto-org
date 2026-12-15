@@ -2,37 +2,58 @@ using System.Text.Json;
 using AutoOrg.Core;
 using AutoOrg.Runtime;
 using AutoOrg.Runtime.Orleans;
+using Microsoft.AspNetCore.Http;
 using Orleans;
+using Orleans.Runtime;
+using Orleans.Storage;
 
 namespace AutoOrg.Server;
 
 /// <summary>
-/// <see cref="IDeferredApprovalStore"/> over the cluster-wide <see cref="IOrgApprovalInboxGrain"/>,
-/// so every silo lists and decides the same parked gates.
+/// <see cref="IDeferredApprovalStore"/> over partitioned per-gate <see cref="IOrgApprovalGateGrain"/> activations
+/// and fixed <see cref="IOrgApprovalShardGrain"/> index shards, so park and decide scale horizontally across silos
+/// and approved decisions commit as a durable outbox before delivery.
 /// </summary>
 internal sealed class OrleansDeferredApprovalStore(IGrainFactory grains) : IDeferredApprovalStore
 {
-    private IOrgApprovalInboxGrain Inbox(string scope) => grains.GetGrain<IOrgApprovalInboxGrain>(scope);
+    public bool CommitsDecisionBeforeDelivery => true;
+
+    private IOrgApprovalGateGrain Gate(string scope, string requestId)
+        => grains.GetGrain<IOrgApprovalGateGrain>(OrgApprovalShards.GateKey(scope, requestId));
+
+    private IOrgApprovalShardGrain Shard(string scope, int index)
+        => grains.GetGrain<IOrgApprovalShardGrain>(OrgApprovalShards.ShardKey(scope, index));
 
     public Task UpsertAsync(DeferredApprovalRecord record, CancellationToken ct)
-        => Inbox(record.Scope).UpsertAsync(ToDto(record));
+        => Gate(record.Scope, record.RequestId).UpsertAsync(ToDto(record));
 
     public async Task<IReadOnlyList<DeferredApprovalRecord>> ListAsync(string scope, CancellationToken ct)
-        => (await Inbox(scope).ListAsync().ConfigureAwait(false)).Select(g => FromDto(scope, g)).ToList();
+    {
+        var shardTasks = new Task<List<PendingApprovalGateDto>>[OrgApprovalShards.ShardCount];
+        for (var i = 0; i < OrgApprovalShards.ShardCount; i++)
+            shardTasks[i] = Shard(scope, i).ListPendingAsync();
+        var batches = await Task.WhenAll(shardTasks).ConfigureAwait(false);
+        return batches
+            .SelectMany(b => b)
+            .OrderBy(g => g.RequestedAt)
+            .ThenBy(g => g.RequestId, StringComparer.Ordinal)
+            .Select(g => FromDto(scope, g))
+            .ToList();
+    }
 
     public async Task<DeferredApprovalRecord?> FindAsync(string scope, string requestId, CancellationToken ct)
-        => await Inbox(scope).FindAsync(requestId).ConfigureAwait(false) is { } g ? FromDto(scope, g) : null;
+        => await Gate(scope, requestId).FindAsync().ConfigureAwait(false) is { } g ? FromDto(scope, g) : null;
 
     public async Task<DeferredApprovalRecord?> TryClaimAsync(string scope, string requestId, bool approved, CancellationToken ct)
-        => await Inbox(scope).TryClaimAsync(requestId, approved).ConfigureAwait(false) is { } g ? FromDto(scope, g) : null;
+        => await Gate(scope, requestId).TryClaimAsync(approved).ConfigureAwait(false) is { } g ? FromDto(scope, g) : null;
 
     public Task ReleaseClaimAsync(string scope, string requestId, CancellationToken ct)
-        => Inbox(scope).ReleaseClaimAsync(requestId);
+        => Gate(scope, requestId).ReleaseClaimAsync();
 
     public async Task<DeferredApprovalRecord?> TryRemoveAsync(string scope, string requestId, CancellationToken ct)
-        => await Inbox(scope).TryRemoveAsync(requestId).ConfigureAwait(false) is { } g ? FromDto(scope, g) : null;
+        => await Gate(scope, requestId).TryRemoveAsync().ConfigureAwait(false) is { } g ? FromDto(scope, g) : null;
 
-    private static PendingApprovalGateDto ToDto(DeferredApprovalRecord r) => new()
+    internal static PendingApprovalGateDto ToDto(DeferredApprovalRecord r) => new()
     {
         RequestId = r.RequestId,
         CorrelationId = r.CorrelationId,
@@ -47,7 +68,7 @@ internal sealed class OrleansDeferredApprovalStore(IGrainFactory grains) : IDefe
         ClaimedDecision = r.ClaimedDecision
     };
 
-    private static DeferredApprovalRecord FromDto(string scope, PendingApprovalGateDto g) => new(
+    internal static DeferredApprovalRecord FromDto(string scope, PendingApprovalGateDto g) => new(
         g.RequestId,
         scope,
         g.CorrelationId,
@@ -62,12 +83,35 @@ internal sealed class OrleansDeferredApprovalStore(IGrainFactory grains) : IDefe
         g.ClaimedDecision);
 }
 
+internal static class OrleansApprovalHttpErrors
+{
+    public static bool IsTransientOrleansFailure(Exception ex) => ex switch
+    {
+        InconsistentStateException => true,
+        OrleansException => true,
+        TimeoutException => true,
+        AggregateException agg => agg.InnerExceptions.Any(IsTransientOrleansFailure),
+        _ => ex.InnerException is not null && IsTransientOrleansFailure(ex.InnerException)
+    };
+
+    public static IResult ServiceUnavailable(HttpContext ctx, bool forDecide, Exception ex)
+    {
+        ctx.Response.Headers["Retry-After"] = "1";
+        var reason = ex is InconsistentStateException
+            ? "Approval store version conflict during cluster failover; retry the request."
+            : "Orleans cluster failover or transient storage error; retry the request.";
+        return forDecide
+            ? Results.Json(new { resolved = false, retryable = true, error = reason }, statusCode: 503)
+            : Results.Json(new { ok = false, retryable = true, error = reason }, statusCode: 503);
+    }
+}
+
 /// <summary>
 /// Human approval gates for <c>--cluster orleans</c>. A grain's <c>request_approval</c> outbox item parks the gate
-/// in the cluster-wide inbox; a decision delivers <c>ApprovalGranted</c> to the gated actor grain.
+/// in its per-gate grain; a decision commits durably and delivers <c>ApprovalGranted</c> to the gated actor grain.
 /// <c>auto</c> mode decides each gate as soon as it is parked.
 /// </summary>
-internal sealed class OrleansApprovalGateway
+internal sealed class OrleansApprovalGateway : IOrleansApprovalDeliverer
 {
     private readonly OrgBundle _bundle;
     private readonly IGrainFactory _grains;
@@ -101,11 +145,25 @@ internal sealed class OrleansApprovalGateway
                 await SubmitGrantedAsync(gate, DeferredApprovalInbox.GrantedEnvelopeId(gate.RequestId), DeferredApprovalInbox.GrantedPayload(gate), CancellationToken.None).ConfigureAwait(false);
                 await Inbox.RemoveAsync(requestId, CancellationToken.None).ConfigureAwait(false);
             }
-            catch
+            catch (OrgSecurityViolationException)
             {
                 try { await Inbox.ReleaseClaimAsync(requestId, CancellationToken.None).ConfigureAwait(false); } catch { }
             }
+            catch
+            {
+                // Committed decision stays in the gate's durable outbox for reminder retry.
+            }
         });
+    }
+
+    public Task DeliverGrantedAsync(PendingApprovalGateDto gate, CancellationToken ct)
+    {
+        var record = OrleansDeferredApprovalStore.FromDto(_bundle.Spec.Name, gate);
+        return SubmitGrantedAsync(
+            record,
+            DeferredApprovalInbox.GrantedEnvelopeId(record.RequestId),
+            DeferredApprovalInbox.GrantedPayload(record),
+            ct);
     }
 
     public async Task SubmitGrantedAsync(DeferredApprovalRecord gate, string envelopeId, Dictionary<string, object?> payload, CancellationToken ct)

@@ -938,6 +938,7 @@ public static class ApplianceHostBuilder
         builder.Services.AddSingleton(memory);
         builder.Services.AddSingleton(sp =>
             new OrleansApprovalGateway(bundle, sp.GetRequiredService<IGrainFactory>(), config, autoApprove: approvalMode == "auto"));
+        builder.Services.AddSingleton<IOrleansApprovalDeliverer>(sp => sp.GetRequiredService<OrleansApprovalGateway>());
 
         // Durable ingress inbox on lane/receipt/scope grains. Agent targets still run in this silo's engine.
         var inboxBinding = (config.IngressBinding ?? IngressBindingEntry.Default) is { InboxEnabled: true } ib ? ib : null;
@@ -1252,16 +1253,23 @@ public static class ApplianceHostBuilder
         {
             if (!security.AuthorizeRead(ctx))
                 return Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401);
-            var parked = await approvalGateway.Inbox.ListAsync(reqCt).ConfigureAwait(false);
-            return Results.Json(new
+            try
             {
-                mode = "deferred",
-                interactive = false,
-                pending = parked.Select(r => new
+                var parked = await approvalGateway.Inbox.ListAsync(reqCt).ConfigureAwait(false);
+                return Results.Json(new
                 {
-                    r.RequestId, r.CorrelationId, r.ActorName, r.ActorKey, r.RoleName, r.BoundHash, r.ActorStateSnapshot, r.RequestedAt
-                })
-            });
+                    mode = "deferred",
+                    interactive = false,
+                    pending = parked.Select(r => new
+                    {
+                        r.RequestId, r.CorrelationId, r.ActorName, r.ActorKey, r.RoleName, r.BoundHash, r.ActorStateSnapshot, r.RequestedAt
+                    })
+                });
+            }
+            catch (Exception ex) when (OrleansApprovalHttpErrors.IsTransientOrleansFailure(ex))
+            {
+                return OrleansApprovalHttpErrors.ServiceUnavailable(ctx, forDecide: false, ex);
+            }
         });
 
         app.MapPost("/v1/approvals/{requestId}/decide", async (string requestId, HttpContext ctx) =>
@@ -1281,9 +1289,16 @@ public static class ApplianceHostBuilder
                 if (denied is not null)
                     return denied;
             }
-            return await approvalGateway.Inbox.DecideAsync(
-                approvalGateway.SubmitGrantedAsync, requestId, approved, principal, reason, sig, approvalVerifier, security, ctx,
-                options.PodIp, ctx.RequestAborted, ApprovalDecisionBinding.ExpiresAt(obj));
+            try
+            {
+                return await approvalGateway.Inbox.DecideAsync(
+                    approvalGateway.SubmitGrantedAsync, requestId, approved, principal, reason, sig, approvalVerifier, security, ctx,
+                    options.PodIp, ctx.RequestAborted, ApprovalDecisionBinding.ExpiresAt(obj));
+            }
+            catch (Exception ex) when (OrleansApprovalHttpErrors.IsTransientOrleansFailure(ex))
+            {
+                return OrleansApprovalHttpErrors.ServiceUnavailable(ctx, forDecide: true, ex);
+            }
         });
 
         app.MapGet("/openapi.json", (HttpContext ctx) =>

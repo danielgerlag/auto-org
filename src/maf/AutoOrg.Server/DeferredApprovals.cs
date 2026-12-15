@@ -226,10 +226,22 @@ public sealed class DeferredApprovalInbox : IHumanApprovalHandler
         }
         catch
         {
-            await _store.ReleaseClaimAsync(_scope, requestId, CancellationToken.None).ConfigureAwait(false);
+            if (!_store.CommitsDecisionBeforeDelivery)
+            {
+                try { await _store.ReleaseClaimAsync(_scope, requestId, CancellationToken.None).ConfigureAwait(false); }
+                catch { /* preserve the delivery failure */ }
+            }
             throw;
         }
-        await _store.TryRemoveAsync(_scope, requestId, CancellationToken.None).ConfigureAwait(false);
+        if (_store.CommitsDecisionBeforeDelivery)
+        {
+            try { await _store.TryRemoveAsync(_scope, requestId, CancellationToken.None).ConfigureAwait(false); }
+            catch { /* decision is already durably committed and applied; reminder finalizes cleanup */ }
+        }
+        else
+        {
+            await _store.TryRemoveAsync(_scope, requestId, CancellationToken.None).ConfigureAwait(false);
+        }
         return Results.Json(new { resolved = true, approved = true, ingressPod });
     }
 
@@ -257,6 +269,11 @@ public sealed class DeferredApprovalInbox : IHumanApprovalHandler
 
 public interface IDeferredApprovalStore
 {
+    /// <summary>
+    /// True when <see cref="TryClaimAsync"/> durably commits an approved decision as an outbox before delivery,
+    /// so a transient delivery failure must keep the committed decision rather than re-exposing the gate as pending.
+    /// </summary>
+    bool CommitsDecisionBeforeDelivery => false;
     Task UpsertAsync(DeferredApprovalRecord record, CancellationToken ct);
     Task<IReadOnlyList<DeferredApprovalRecord>> ListAsync(string scope, CancellationToken ct);
     Task<DeferredApprovalRecord?> FindAsync(string scope, string requestId, CancellationToken ct);

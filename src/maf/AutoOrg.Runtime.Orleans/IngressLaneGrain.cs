@@ -226,13 +226,15 @@ public sealed class IngressLaneGrain(
             }
             if (open.Count >= maxLaneDepth)
                 return new IngressEnqueueReply { Accepted = false, Position = -1, Depth = open.Count };
+            // Register the durable drain reminder before persisting the entry so a silo loss right after WriteStateAsync
+            // can never leave a queued entry without a reminder to resume it.
+            await EnsureReminderAsync();
             var before = storage.State.Copy();
             var stored = WithoutPayload(incoming) with { LaneSeq = storage.State.TailSeq + 1, Status = InboxStatus.Queued, Attempts = 0 };
             var json = InboxEntryCodec.Serialize(stored);
             storage.State.TailSeq++;
             Entries.Add(json);
             await PersistAsync(before);
-            await EnsureReminderAsync();
             Report();
             Kick();
             return new IngressEnqueueReply { Accepted = true, EntryJson = json, Position = open.Count, Depth = open.Count + 1 };
@@ -262,10 +264,10 @@ public sealed class IngressLaneGrain(
             if (e.Status != InboxStatus.Queued) return null;
             var now = Now;
             var cancelled = e with { Status = InboxStatus.Cancelled, CompletedAtUtc = now, ExpiresAtUtc = now + retention };
+            await EnsureReminderAsync();
             var before = storage.State.Copy();
             Entries[i] = InboxEntryCodec.Serialize(cancelled);
             await PersistAsync(before);
-            await EnsureReminderAsync();
             Report();
             // Normally the receipt acknowledges at once; if it does not, the lane records the cancellation itself.
             _markerTimer?.Dispose();
@@ -301,6 +303,7 @@ public sealed class IngressLaneGrain(
         try
         {
             var reset = e with { Status = InboxStatus.Queued, Attempts = 0, NextAttemptAtUtc = null, Outcome = null, CompletedAtUtc = null, ExpiresAtUtc = null };
+            await EnsureReminderAsync();
             var before = storage.State.Copy();
             InboxEntry requeued;
             if (Entries.Count > 0 && InboxEntryCodec.Parse(Entries[0]) is { Status: InboxStatus.Dead } head && head.EnvelopeId == e.EnvelopeId)
@@ -315,7 +318,6 @@ public sealed class IngressLaneGrain(
                 Entries.Add(InboxEntryCodec.Serialize(requeued));
             }
             await PersistAsync(before);
-            await EnsureReminderAsync();
             Report();
             Kick();
             return InboxEntryCodec.Serialize(requeued);
@@ -343,17 +345,30 @@ public sealed class IngressLaneGrain(
 
     public Task<bool> IsBlockingHeadAsync(string envelopeId) => Task.FromResult(IsBlockingHead(envelopeId));
 
-    public Task RefreshAsync()
+    public async Task RefreshAsync()
     {
+        if (Entries.Count > 0)
+        {
+            try { await EnsureReminderAsync(); }
+            catch { /* Kick still drains this activation */ }
+            Kick();
+        }
         Report();
-        return Task.CompletedTask;
     }
 
     public async Task ReceiveReminder(string reminderName, TickStatus status)
     {
         if (reminderName != DrainReminder) return;
-        if (Entries.Count == 0) await StopReminderAsync();
-        else Kick();
+        if (Entries.Count == 0)
+        {
+            await StopReminderAsync();
+            Report();
+        }
+        else
+        {
+            Report();
+            Kick();
+        }
     }
 
     private bool IsBlockingHead(string envelopeId)
@@ -413,6 +428,13 @@ public sealed class IngressLaneGrain(
                     head = InboxEntryCodec.Parse(Entries[0]);
                 }
                 finally { _lock.Release(); }
+
+                // Re-arm the safety-net reminder after reactivation so a second silo loss still resumes this lane.
+                if (!_reminderOn)
+                {
+                    try { await EnsureReminderAsync(); }
+                    catch { /* drain continues; next retry or scope reconciliation re-arms it */ }
+                }
 
                 if (finished)
                 {

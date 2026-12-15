@@ -309,22 +309,31 @@ public interface IIngressScopeGrain : IGrainWithStringKey
     Task<IngressScopeStats> GetStatsAsync(int topLanes);
     Task<List<string>> ListLanesAsync();
     Task<List<string>> ListDeadAsync();
+    /// <summary>Asks lanes whose last report is older than <paramref name="maxAge"/> to refresh depth and resume draining.</summary>
+    Task<int> ReconcileStaleLanesAsync(TimeSpan maxAge);
 }
 
 public sealed class IngressScopeGrain(
     [PersistentState("ingressScope", "AutoOrgStore")] IPersistentState<IngressScopeState> storage)
     : Grain, IIngressScopeGrain
 {
-    private readonly Dictionary<string, (long Depth, long OldestTicks, bool Blocked)> _lanes = new(StringComparer.Ordinal);
+    private static readonly TimeSpan StaleLaneThreshold = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan ReconcileThrottle = TimeSpan.FromSeconds(15);
+
+    private readonly Dictionary<string, (long Depth, long OldestTicks, bool Blocked, DateTimeOffset ReportedAtUtc)> _lanes = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, DateTimeOffset> _lastReconciledUtc = new(StringComparer.Ordinal);
+    private IGrainTimer? _reconcileTimer;
 
     public override Task OnActivateAsync(CancellationToken cancellationToken)
     {
+        var now = DateTimeOffset.UtcNow;
         // A reactivation knows which lanes hold entries but not their depths: each lane reports again.
         foreach (var laneKey in storage.State.Lanes)
         {
-            _lanes[laneKey] = (0, 0, false);
+            _lanes[laneKey] = (0, 0, false, now);
             _ = GrainFactory.GetGrain<IIngressLaneGrain>(OrleansInboxKeys.Join(this.GetPrimaryKeyString(), laneKey)).RefreshAsync();
         }
+        EnsureReconcileTimer();
         return base.OnActivateAsync(cancellationToken);
     }
 
@@ -347,36 +356,37 @@ public sealed class IngressScopeGrain(
     public async Task ReportLaneAsync(string laneKey, long depth, long oldestAdmittedUtcTicks, bool blocked)
     {
         var holds = depth > 0 || blocked;
-        if (holds) _lanes[laneKey] = (depth, oldestAdmittedUtcTicks, blocked);
-        else _lanes.Remove(laneKey);
-        if (holds ? storage.State.Lanes.Add(laneKey) : storage.State.Lanes.Remove(laneKey))
+        var now = DateTimeOffset.UtcNow;
+        if (holds) _lanes[laneKey] = (depth, oldestAdmittedUtcTicks, blocked, now);
+        else
         {
-            try { await storage.WriteStateAsync(); }
-            catch
-            {
-                if (holds) storage.State.Lanes.Remove(laneKey);
-                else storage.State.Lanes.Add(laneKey);
-                throw;
-            }
+            _lanes.Remove(laneKey);
+            _lastReconciledUtc.Remove(laneKey);
         }
+        EnsureReconcileTimer();
+        await ApprovalStateConflictRetry.RunAsync(storage,
+            s => new IngressScopeState { Secret = s.Secret, Dead = new(s.Dead, StringComparer.Ordinal), Lanes = new(s.Lanes, StringComparer.Ordinal) },
+            s =>
+            {
+                var changed = holds ? s.Lanes.Add(laneKey) : s.Lanes.Remove(laneKey);
+                return (changed, changed);
+            });
     }
 
     public async Task ReportDeadAsync(string envelopeId, bool dead)
     {
-        if (dead ? storage.State.Dead.Add(envelopeId) : storage.State.Dead.Remove(envelopeId))
-        {
-            try { await storage.WriteStateAsync(); }
-            catch
+        await ApprovalStateConflictRetry.RunAsync(storage,
+            s => new IngressScopeState { Secret = s.Secret, Dead = new(s.Dead, StringComparer.Ordinal), Lanes = new(s.Lanes, StringComparer.Ordinal) },
+            s =>
             {
-                if (dead) storage.State.Dead.Remove(envelopeId);
-                else storage.State.Dead.Add(envelopeId);
-                throw;
-            }
-        }
+                var changed = dead ? s.Dead.Add(envelopeId) : s.Dead.Remove(envelopeId);
+                return (changed, changed);
+            });
     }
 
     public Task<IngressScopeStats> GetStatsAsync(int topLanes)
     {
+        ReconcileStaleLanesCore(StaleLaneThreshold, respectThrottle: true);
         var withOpen = _lanes.Where(kv => kv.Value.Depth > 0).ToList();
         var top = withOpen.OrderByDescending(kv => kv.Value.Depth).ThenBy(kv => kv.Key, StringComparer.Ordinal).Take(topLanes).ToList();
         return Task.FromResult(new IngressScopeStats
@@ -392,6 +402,44 @@ public sealed class IngressScopeGrain(
 
     public Task<List<string>> ListLanesAsync() => Task.FromResult(_lanes.Keys.ToList());
     public Task<List<string>> ListDeadAsync() => Task.FromResult(storage.State.Dead.ToList());
+
+    public Task<int> ReconcileStaleLanesAsync(TimeSpan maxAge)
+        => Task.FromResult(ReconcileStaleLanesCore(maxAge, respectThrottle: false));
+
+    private void EnsureReconcileTimer()
+    {
+        if (_lanes.Count == 0)
+        {
+            _reconcileTimer?.Dispose();
+            _reconcileTimer = null;
+            return;
+        }
+        if (_reconcileTimer is not null) return;
+        _reconcileTimer = this.RegisterGrainTimer(_ =>
+        {
+            ReconcileStaleLanesCore(StaleLaneThreshold, respectThrottle: true);
+            if (_lanes.Count == 0) EnsureReconcileTimer();
+            return Task.CompletedTask;
+        }, new GrainTimerCreationOptions { DueTime = StaleLaneThreshold, Period = StaleLaneThreshold, Interleave = true });
+    }
+
+    private int ReconcileStaleLanesCore(TimeSpan maxAge, bool respectThrottle)
+    {
+        var now = DateTimeOffset.UtcNow;
+        var probed = 0;
+        var scope = this.GetPrimaryKeyString();
+        foreach (var (laneKey, info) in _lanes)
+        {
+            if (info.Depth <= 0 && !info.Blocked) continue;
+            if (now - info.ReportedAtUtc < maxAge) continue;
+            if (respectThrottle && _lastReconciledUtc.TryGetValue(laneKey, out var last) && now - last < ReconcileThrottle)
+                continue;
+            _lastReconciledUtc[laneKey] = now;
+            probed++;
+            _ = GrainFactory.GetGrain<IIngressLaneGrain>(OrleansInboxKeys.Join(scope, laneKey)).RefreshAsync();
+        }
+        return probed;
+    }
 }
 
 [GenerateSerializer]
