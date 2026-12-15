@@ -178,6 +178,36 @@ public sealed class EffectContractTests
     }
 
     [ExternalZ3Fact]
+    public async Task SignedDeskReportsActualBoundedEvidenceAndRefusesApprovalInduction()
+    {
+        var dir = Directory.CreateTempSubdirectory("aorg-desk-effects-");
+        var output = new StringWriter();
+        async Task<int> Run(params string[] args)
+        {
+            output.GetStringBuilder().Clear();
+            return await AorgCliRunner.RunAsync([.. args, "--no-color"], output, output);
+        }
+        try
+        {
+            var path = Path.Combine(dir.FullName, "desk.aorg");
+            var bundle = Path.Combine(dir.FullName, "desk.orgir.json");
+            var prefix = Path.Combine(dir.FullName, "ci");
+            await File.WriteAllTextAsync(path, Desk);
+            Assert.Equal(1, await Run("build", path, "--strict", "--backend", "induction", "-o", bundle));
+            Assert.Contains("SupportGuarantees.RefundRequiresApproval: UNSUPPORTED", output.ToString());
+            Assert.DoesNotContain("induction found a violation", output.ToString());
+            Assert.False(File.Exists(bundle));
+            Assert.Equal(0, await Run("keygen", "-o", prefix));
+            Assert.Equal(0, await Run("build", path, "--strict", "--sign-key", prefix + ".key.pem", "-o", bundle));
+            Assert.Equal(0, await Run("verify-bundle", bundle, "--trusted-key", prefix + ".pub.pem"));
+            Assert.Contains("Accepted evidence: trusted DSSE signature", output.ToString());
+            Assert.Contains("RefundRequiresApproval (effect, bfs, exhaustive finite): PROVED", output.ToString());
+            Assert.Contains("SupportGuarantees.RefundRequiresApproval: bounded triggers=", output.ToString());
+        }
+        finally { dir.Delete(recursive: true); }
+    }
+
+    [ExternalZ3Fact]
     public void InductionBuildCannotClaimAnUnprovedApprovalContract()
     {
         var spec = AorgParser.Parse(Desk);

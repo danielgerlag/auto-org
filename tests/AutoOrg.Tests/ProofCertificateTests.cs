@@ -804,19 +804,6 @@ public sealed class ProofCertificateTests
             var bundle = Path.Combine(dir.FullName, "desk.orgir.json");
             var prefix = Path.Combine(dir.FullName, "ci");
             Assert.Equal(0, (await RunCliAsync(["keygen", "-o", prefix])).Code);
-            await File.WriteAllTextAsync(path, desk);
-            var incomplete = await RunCliAsync(["build", path, "--strict", "--backend", "induction", "-o", bundle]);
-            Assert.Equal(1, incomplete.Code);
-            Assert.Contains("SupportGuarantees.RefundRequiresApproval: UNSUPPORTED", incomplete.Stdout);
-            Assert.DoesNotContain("induction found a violation", incomplete.Stdout);
-            Assert.False(File.Exists(bundle));
-            var finite = await RunCliAsync(["build", path, "--strict", "--sign-key", prefix + ".key.pem", "-o", bundle]);
-            Assert.True(finite.Code == 0, finite.Stderr);
-            var accepted = await RunCliAsync(["verify-bundle", bundle, "--trusted-key", prefix + ".pub.pem"]);
-            Assert.True(accepted.Code == 0, accepted.Stderr);
-            Assert.Contains("RefundRequiresApproval (effect, bfs, exhaustive finite): PROVED", accepted.Stdout);
-            Assert.Contains("SupportGuarantees.RefundRequiresApproval: bounded triggers=", accepted.Stdout);
-
             // Keep the signed, state-only induction cases outside the fuzz fragment independently of effects.
             desk = desk.Remove(desk.IndexOf("effect RefundRequiresApproval:", StringComparison.Ordinal),
                 desk.IndexOf("invariant HighRefundRequiresManager:", StringComparison.Ordinal) -
