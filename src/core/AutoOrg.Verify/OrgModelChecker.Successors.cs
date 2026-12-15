@@ -22,6 +22,7 @@ public static partial class OrgModelChecker
         public required ValueDomains Domains { get; init; }
         public required Dictionary<string, (string DecisionName, int Index, TunableExpr Expr)> TunableByKey { get; init; }
         public required Dictionary<string, IReadOnlyList<DeadTunableCaller>> DeadTunableRules { get; init; }
+        public required Dictionary<string, IReadOnlyDictionary<string, double>> JudgeInvariantTunables { get; init; }
         public int MaxStates { get; set; } = int.MaxValue;
         public int MaxMailbox { get; init; }
         public int MaxAgentSteps { get; init; }
@@ -120,6 +121,10 @@ public static partial class OrgModelChecker
 
     private static CheckerContext BuildContext(OrgSpec spec, VerifyDecl verify)
     {
+        var msgs = spec.Messages.ToDictionary(m => m.Name, StringComparer.Ordinal);
+        var decisions = spec.Decisions.ToDictionary(d => d.Name, StringComparer.Ordinal);
+        var judges = spec.Judges.ToDictionary(j => j.Name, StringComparer.Ordinal);
+        var domains = ValueDomains.For(spec, verify);
         return new CheckerContext
         {
             Spec = spec,
@@ -127,14 +132,15 @@ public static partial class OrgModelChecker
             Kernel = new OrgStepKernel(spec, decisionsAsEffects: true, enforceLocalInvariants: false),
             Actors = spec.Actors.ToDictionary(a => a.Name, StringComparer.Ordinal),
             Agents = spec.Agents.ToDictionary(a => a.Name, StringComparer.Ordinal),
-            Msgs = spec.Messages.ToDictionary(m => m.Name, StringComparer.Ordinal),
-            Decisions = spec.Decisions.ToDictionary(d => d.Name, StringComparer.Ordinal),
-            Judges = spec.Judges.ToDictionary(j => j.Name, StringComparer.Ordinal),
+            Msgs = msgs,
+            Decisions = decisions,
+            Judges = judges,
             Roles = spec.Roles.ToDictionary(r => r.Name, StringComparer.Ordinal),
             Tools = spec.Tools.ToDictionary(t => t.Name, StringComparer.Ordinal),
-            Domains = ValueDomains.For(spec, verify),
+            Domains = domains,
             TunableByKey = CollectActiveDecisionTunables(spec).ToDictionary(t => t.Key, t => (t.DecisionName, t.Index, t.Expr), StringComparer.Ordinal),
-            DeadTunableRules = BuildDeadTunableRules(spec, verify, spec.Messages.ToDictionary(m => m.Name, StringComparer.Ordinal)),
+            DeadTunableRules = BuildDeadTunableRules(spec, verify, msgs),
+            JudgeInvariantTunables = BuildJudgeInvariantTunables(spec, verify, domains, decisions, judges),
             MaxMailbox = IntBound(verify, "MaxMailboxes", VerificationDefaults.MaxMailboxes),
             MaxAgentSteps = IntBound(verify, "MaxAgentSteps", VerificationDefaults.MaxAgentSteps),
             MaxRepeatTicks = IntBound(verify, "MaxRepeatTicks", VerificationDefaults.MaxRepeatTicks),

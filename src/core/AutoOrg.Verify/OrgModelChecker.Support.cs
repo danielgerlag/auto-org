@@ -100,6 +100,23 @@ public static partial class OrgModelChecker
             IReadOnlyDictionary<string, double> stateTunables,
             int maxCandidates)
     {
+        if (ctx.JudgeInvariantTunables.TryGetValue(dec.Name, out var fixedTunables))
+        {
+            object? res;
+            string? evalError = null;
+            try
+            {
+                res = ExprEvaluator.EvaluateDecision(dec, args, tunableOverrides: fixedTunables, allDecisions: ctx.Decisions);
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or OverflowException)
+            {
+                res = null;
+                evalError = ex.Message;
+            }
+            ctx.Cov?.DecisionEvaluated(dec, args, fixedTunables);
+            return ([(res, fixedTunables, stateTunables, evalError)], false);
+        }
+
         var outputs = new List<(object?, IReadOnlyDictionary<string, double>?, IReadOnlyDictionary<string, double>, string?)>();
         var stack = new Stack<IReadOnlyDictionary<string, double>>();
         stack.Push(stateTunables);
@@ -339,6 +356,177 @@ public static partial class OrgModelChecker
             pruned[k] = v;
         }
         return pruned.Count == 0 ? WorldState.EmptyTunables : pruned;
+    }
+
+    /// <summary>
+    /// Decisions whose tunables are observationally invariant across explorations: every call site passes a single
+    /// freshly evaluated `judge` local that is never referenced elsewhere in the handler, and every tunable assignment
+    /// in the decision's derived tunable domain produces the exact same set of outputs over that judge's equivalence
+    /// cells (with no evaluation errors). The transition systems for all tunable assignments are then isomorphic, so
+    /// evaluating with one canonical assignment preserves both safety and liveness without multiplying intermediate states.
+    /// </summary>
+    private static Dictionary<string, IReadOnlyDictionary<string, double>> BuildJudgeInvariantTunables(
+        OrgSpec spec,
+        VerifyDecl verify,
+        ValueDomains domains,
+        Dictionary<string, DecisionDecl> decisions,
+        Dictionary<string, JudgeDecl> judges)
+    {
+        var result = new Dictionary<string, IReadOnlyDictionary<string, double>>(StringComparer.Ordinal);
+        var activeByDec = CollectActiveDecisionTunables(spec)
+            .GroupBy(t => t.DecisionName, StringComparer.Ordinal)
+            .ToDictionary(g => g.Key, g => g.ToList(), StringComparer.Ordinal);
+        if (activeByDec.Count == 0) return result;
+
+        static int CountIdentInExpr(Expr e, string name) => e switch
+        {
+            IdentExpr id => id.Name == name ? 1 : 0,
+            MemberExpr m => CountIdentInExpr(m.Target, name),
+            UnaryExpr u => CountIdentInExpr(u.Operand, name),
+            BinaryExpr b => CountIdentInExpr(b.Left, name) + CountIdentInExpr(b.Right, name),
+            CallExpr c => c.Args.Sum(a => CountIdentInExpr(a, name)),
+            SetLiteralExpr s => s.Elements.Sum(el => CountIdentInExpr(el, name)),
+            _ => 0
+        };
+
+        static int CountIdentInStmts(IReadOnlyList<ActorStmt> stmts, string name)
+        {
+            int count = 0;
+            foreach (var s in stmts)
+            {
+                count += s switch
+                {
+                    RequireStmt r => CountIdentInExpr(r.Condition, name),
+                    StashUntilStmt st => CountIdentInExpr(st.Condition, name),
+                    AssignStmt a => CountIdentInExpr(a.Value, name),
+                    LetJudgeStmt j => j.Args.Sum(a => CountIdentInExpr(a, name)),
+                    LetDecideStmt d => d.Args.Sum(a => CountIdentInExpr(a, name)),
+                    LetExternStmt ex => ex.Args.Sum(a => CountIdentInExpr(a, name)),
+                    LetCallStmt c => c.Args.Sum(a => CountIdentInExpr(a, name)),
+                    AppendMemoryStmt am => CountIdentInExpr(am.EntryExpr, name),
+                    CurateMemoryStmt cm => CountIdentInExpr(cm.EntryExpr, name),
+                    EmitStmt em => em.Args.Sum(a => CountIdentInExpr(a, name)),
+                    RequestApprovalStmt ra => CountIdentInExpr(ra.RolesExpr, name) + CountIdentInExpr(ra.PayloadHashExpr, name),
+                    IfStmt ifs => CountIdentInExpr(ifs.Condition, name) + CountIdentInStmts(ifs.ThenBranch, name) + CountIdentInStmts(ifs.ElseBranch, name),
+                    _ => 0
+                };
+            }
+            return count;
+        }
+
+        foreach (var (decName, tunables) in activeByDec)
+        {
+            if (!decisions.TryGetValue(decName, out var dec)) continue;
+            if (dec.HitPolicy == "protocol" || dec.Params.Count != 1) continue;
+
+            var feedingJudges = new HashSet<string>(StringComparer.Ordinal);
+            bool eligible = true;
+            foreach (var actor in spec.Actors)
+            {
+                foreach (var h in actor.Handlers)
+                {
+                    var judgeVars = new Dictionary<string, string>(StringComparer.Ordinal);
+                    var judgeVarCount = new Dictionary<string, int>(StringComparer.Ordinal);
+                    void CollectJudges(IReadOnlyList<ActorStmt> stmts)
+                    {
+                        foreach (var s in stmts)
+                        {
+                            if (s is LetJudgeStmt lj)
+                            {
+                                judgeVars[lj.VarName] = lj.JudgeName;
+                                judgeVarCount[lj.VarName] = judgeVarCount.GetValueOrDefault(lj.VarName) + 1;
+                            }
+                            else if (s is IfStmt ifs)
+                            {
+                                CollectJudges(ifs.ThenBranch);
+                                CollectJudges(ifs.ElseBranch);
+                            }
+                        }
+                    }
+                    CollectJudges(h.Body);
+
+                    void CheckCalls(IReadOnlyList<ActorStmt> stmts)
+                    {
+                        foreach (var s in stmts)
+                        {
+                            if (s is LetDecideStmt ld && ld.DecisionName == decName)
+                            {
+                                if (ld.Args.Count != 1
+                                    || ld.Args[0] is not IdentExpr id
+                                    || !judgeVars.TryGetValue(id.Name, out var jName)
+                                    || judgeVarCount.GetValueOrDefault(id.Name) != 1
+                                    || CountIdentInStmts(h.Body, id.Name) != 1)
+                                {
+                                    eligible = false;
+                                    return;
+                                }
+                                feedingJudges.Add(jName);
+                            }
+                            else if (s is IfStmt ifs)
+                            {
+                                CheckCalls(ifs.ThenBranch);
+                                if (!eligible) return;
+                                CheckCalls(ifs.ElseBranch);
+                                if (!eligible) return;
+                            }
+                        }
+                    }
+                    CheckCalls(h.Body);
+                    if (!eligible) break;
+                }
+                if (!eligible) break;
+            }
+            if (!eligible || feedingJudges.Count == 0) continue;
+
+            // Enumerate the decision's tunable assignments (capped at 64 combinations).
+            var assignments = new List<Dictionary<string, double>> { new(StringComparer.Ordinal) };
+            bool tooMany = false;
+            foreach (var t in tunables)
+            {
+                var vals = domains.TunableDomain(t.DecisionName, t.Index, t.Expr);
+                if ((long)assignments.Count * vals.Count > 64) { tooMany = true; break; }
+                var next = new List<Dictionary<string, double>>(assignments.Count * vals.Count);
+                foreach (var a in assignments)
+                    foreach (var v in vals)
+                        next.Add(new Dictionary<string, double>(a, StringComparer.Ordinal) { [t.Key] = v });
+                assignments = next;
+            }
+            if (tooMany || assignments.Count <= 1) continue;
+
+            bool invariantAcrossAll = true;
+            foreach (var jName in feedingJudges)
+            {
+                if (!judges.TryGetValue(jName, out var jDecl)) { invariantAcrossAll = false; break; }
+                var cells = EnumerateJudgeEquivalenceCells(jDecl, spec, verify);
+                HashSet<string>? baseline = null;
+                foreach (var assign in assignments)
+                {
+                    var outputs = new HashSet<string>(StringComparer.Ordinal);
+                    foreach (var cell in cells)
+                    {
+                        var env = new Dictionary<string, object?>(StringComparer.Ordinal) { [dec.Params[0].Name] = cell };
+                        try
+                        {
+                            var val = ExprEvaluator.EvaluateDecision(dec, env, tunableOverrides: assign, allDecisions: decisions);
+                            outputs.Add(FormatValue(val));
+                        }
+                        catch (Exception ex) when (ex is InvalidOperationException or OverflowException)
+                        {
+                            invariantAcrossAll = false;
+                            break;
+                        }
+                    }
+                    if (!invariantAcrossAll) break;
+                    if (baseline is null) baseline = outputs;
+                    else if (!baseline.SetEquals(outputs)) { invariantAcrossAll = false; break; }
+                }
+                if (!invariantAcrossAll) break;
+            }
+
+            if (invariantAcrossAll)
+                result[decName] = assignments[0];
+        }
+        return result;
     }
 
     private static IReadOnlyDictionary<string, double>? ExtractDecisionTunables(
