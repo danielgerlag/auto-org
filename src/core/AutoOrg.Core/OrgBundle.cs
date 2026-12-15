@@ -186,9 +186,14 @@ public sealed record OrgBundle(
                     .Append(e.ToolName).Append('.').Append(e.OpName).Append('(').Append(string.Join(",", e.Arguments)).Append("):")
                     .Append(e.Predicate is null ? $"once:{e.KeyArgument}" : $"always:{LawCanonical.Expr(e.Predicate)}").Append(newline);
             foreach (var r in v.Responses ?? [])
+            {
                 lawCanonical.Append("RESPONSE:").Append(r.Name).Append(':').Append(r.QuantifierVar).Append(':').Append(r.TargetCollection)
                     .Append(':').Append(LawCanonical.Expr(r.Trigger)).Append(':').Append(LawCanonical.Expr(r.Response))
-                    .Append(':').Append(r.WithinSteps?.ToString(CultureInfo.InvariantCulture)).Append(newline);
+                    .Append(':').Append(r.WithinSteps?.ToString(CultureInfo.InvariantCulture));
+                if (r.Ranking is { } rank)
+                    lawCanonical.Append(":decreases:").Append(rank.Field).Append(":fair_delivery:").Append(rank.FairDelivery);
+                lawCanonical.Append(newline);
+            }
             foreach (var p in v.Precedences ?? [])
                 lawCanonical.Append("PRECEDENCE:").Append(p.Name).Append(':').Append(p.Message).Append(':').Append(p.Prerequisite)
                     .Append(':').Append(string.Join(",", p.Matching)).Append(newline);
@@ -458,6 +463,17 @@ public sealed record OrgBundle(
                     && p.Scope == ProofScopes.Bounded && p.Engine == "bfs" && p.Result == ProofPropertyResults.Proved))
                     errors.Add($"missing bounded effect proof for {v.Name}.{effect.Name}");
         errors.AddRange(cert.StrictFormalBlockers());
+        if (Spec.Verifications.Any(v => (v.Responses ?? []).Any(r => r is { Ranking: not null, WithinSteps: not null })))
+            errors.Add("ranked responses cannot have step deadlines");
+        if ((cert.Engines ?? []).Any(e => e is { Name: "induction", Completed: true }) ||
+            (cert.Properties ?? []).Any(p => p?.Kind == "ranked_response"))
+        {
+            var expected = Spec.Verifications.SelectMany(v => (v.Responses ?? [])
+                .Where(r => r.Ranking is not null).Select(r => (v.Name, r.Name, r.Ranking)));
+            var ranked = (cert.Properties ?? []).Where(p => p?.Kind == "ranked_response").Select(p => (p.Verify, p.Name, p.Ranking));
+            if (!expected.CountBy(c => c).ToHashSet().SetEquals(ranked.CountBy(c => c)))
+                errors.Add("ranked response results do not match the verify claims in the IR");
+        }
         if (Spec.Verifications.Any(v => v.HasMonitors || v.EffectList.Count > 0) ||
             (cert.Properties ?? []).Any(p => p?.Kind is "response" or "precedence" or "effect"))
         {

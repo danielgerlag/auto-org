@@ -86,7 +86,7 @@
       "patterns": [
         {
           "name": "keyword.control.aorg",
-          "match": "\\b(if|else|when|on|from|require|stash_until|emit|call|append|curate|request_approval|escalate|decide|by|ensures|always|eventually|whenever|within|steps|must_be_preceded_by|matching|forall|implies|in|subset_of|on_timeout|on_hash|reason|keyed_by|thread_by|version|world_emit|deny|let|pub|stateless|reentrant|timer|reminder|schedule_timer|cancel_timer|schedule_reminder|cancel_reminder|after|every)\\b"
+          "match": "\\b(if|else|when|on|from|require|stash_until|emit|call|append|curate|request_approval|escalate|decide|by|ensures|always|eventually|whenever|within|steps|decreases|under|fair_delivery|must_be_preceded_by|matching|forall|implies|in|subset_of|on_timeout|on_hash|reason|keyed_by|thread_by|version|world_emit|deny|let|pub|stateless|reentrant|timer|reminder|schedule_timer|cancel_timer|schedule_reminder|cancel_reminder|after|every)\\b"
         },
         {
           "name": "keyword.other.section.aorg",

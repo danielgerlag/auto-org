@@ -36,6 +36,17 @@ public static class TemporalBindings
                 reason => Error($"temporal '{claim.Name}' trigger: {reason}"));
             ValidatePredicate(spec, actor, claim.QuantifierVar, claim.Response,
                 reason => Error($"temporal '{claim.Name}' response: {reason}"));
+            if (claim.Ranking is { } rank)
+            {
+                if (claim.WithinSteps is not null)
+                    Error($"temporal '{claim.Name}': fair delivery cannot prove a step deadline; declare a separate bounded response.");
+                if (actor.StateFields.Where(f => f.Name == rank.Field).ToList() is not [{ TypeName: "Int" }])
+                    Error($"temporal '{claim.Name}': rank '{actor.Name}.{rank.Field}' must be a unique Int state field.");
+                if (spec.Messages.Count(m => m.Name == rank.FairDelivery) != 1 ||
+                    actor.Handlers.Where(h => h.HandlerKind == "message" && h.MsgType == rank.FairDelivery).ToList()
+                        is not [var handler] || !handler.AllowedSources.Contains(actor.Name))
+                    Error($"temporal '{claim.Name}': fair_delivery requires a unique '{rank.FairDelivery}' handler accepting messages from '{actor.Name}'.");
+            }
         }
 
         foreach (var claim in verify.Precedences ?? [])

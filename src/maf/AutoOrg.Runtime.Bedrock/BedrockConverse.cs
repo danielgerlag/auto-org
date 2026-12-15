@@ -1,6 +1,7 @@
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
+using AutoOrg.Runtime.Maf;
 using Microsoft.Extensions.AI;
 
 namespace AutoOrg.Runtime.Bedrock;
@@ -25,13 +26,36 @@ public static class BedrockProviders
         return stop.Equals("guardrail_intervened", StringComparison.OrdinalIgnoreCase)
                || stop.Equals("content_filtered", StringComparison.OrdinalIgnoreCase);
     }
+
+    public static bool IsTransientError(string? code, int? statusCode = null)
+    {
+        if (statusCode is 429 or 503) return true;
+        if (string.IsNullOrWhiteSpace(code)) return false;
+        return code.Equals("ThrottlingException", StringComparison.OrdinalIgnoreCase)
+               || code.Equals("Throttling", StringComparison.OrdinalIgnoreCase)
+               || code.Equals("TooManyRequestsException", StringComparison.OrdinalIgnoreCase)
+               || code.Equals("ServiceUnavailableException", StringComparison.OrdinalIgnoreCase)
+               || code.Equals("ServiceUnavailable", StringComparison.OrdinalIgnoreCase)
+               || code.Equals("RequestLimitExceeded", StringComparison.OrdinalIgnoreCase)
+               || code.Equals("ModelNotReadyException", StringComparison.OrdinalIgnoreCase)
+               || code.Equals("SlowDown", StringComparison.OrdinalIgnoreCase);
+    }
 }
 
-public sealed class BedrockConverseException(string code, string message, bool contentFiltered, Exception? inner = null)
-    : Exception(message, inner)
+public sealed class BedrockConverseException(
+    string code,
+    string message,
+    bool contentFiltered,
+    Exception? inner = null,
+    int? statusCode = null,
+    bool? isTransient = null)
+    : Exception(message, inner), ITransientModelError
 {
     public string Code { get; } = code;
     public bool ContentFiltered { get; } = contentFiltered;
+    public int? StatusCode { get; } = statusCode;
+    public bool IsTransient { get; } = isTransient ?? (!contentFiltered && BedrockProviders.IsTransientError(code, statusCode));
+    string ITransientModelError.ErrorCode => Code;
 }
 
 public sealed class BedrockConverseCall

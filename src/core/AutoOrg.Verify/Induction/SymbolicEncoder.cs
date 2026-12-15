@@ -289,6 +289,7 @@ internal sealed class HandlerRun
     public required List<(string Label, SVal Value)> Observables { get; init; }
     /// <summary>True for executions the encoding does not model faithfully; no property is claimed for them.</summary>
     public required string Untrusted { get; init; }
+    public required string Aborts { get; init; }
 }
 
 /// <summary>
@@ -1045,7 +1046,8 @@ internal sealed class SymbolicEncoder
         string guard,
         string prefix,
         Func<int, Dictionary<string, SVal>>? yieldState,
-        bool untrustedInput = false)
+        bool untrustedInput = false,
+        bool pruneAborts = true)
     {
         bool reentrant = actor.IsReentrant || handler.IsReentrant;
         var ctx = new RunCtx(actor, handler, key, payload, guard, prefix, reentrant ? yieldState : null);
@@ -1066,8 +1068,10 @@ internal sealed class SymbolicEncoder
         st = ExecBlock(handler.Body, st, "true", ctx);
         var untrusted = _untrusted;
         _untrusted = null;
-        // Executions that throw (checked overflow, Math.Abs(int.MinValue)) roll the turn back: prune them.
-        foreach (var a in _aborts) _s.Assert(Smt.Not(a));
+        // Rollback preserves safety, but a progress proof must rule it out, not prune it.
+        var aborts = Smt.Or(_aborts);
+        if (pruneAborts)
+            foreach (var a in _aborts) _s.Assert(Smt.Not(a));
         _aborts = null;
         _reach = "true";
         foreach (var (cond, label) in untrusted)
@@ -1075,6 +1079,7 @@ internal sealed class SymbolicEncoder
         return new HandlerRun
         {
             Final = st,
+            Aborts = aborts,
             Emits = ctx.Emits,
             Effects = ctx.Effects,
             Observables = ctx.Observables,

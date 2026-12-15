@@ -110,8 +110,8 @@ public sealed record CounterexampleStep(
     IReadOnlyList<ModelBinding> StateAfter);
 
 public sealed record InductionObligation(
-    string Kind,          // "invariant" | "effect" | "guarantee" | "assumption"
-    string Subject,       // Actor.Invariant | Verify.Effect | Domain.Guarantee | Domain.Assumption
+    string Kind,          // "invariant" | "effect" | "guarantee" | "assumption" | "ranked_response"
+    string Subject,       // Actor.Invariant | Verify.Effect | Verify.Response | Domain.Guarantee | Domain.Assumption
     InductionStatus Status,
     string Detail,
     CtiReport? Cti = null,
@@ -121,6 +121,8 @@ public sealed record InductionObligation(
     IReadOnlyList<string>? Covers = null) // `Verify.Property` declarations covered by this obligation
 {
     public bool Holds => Status is InductionStatus.Proved or InductionStatus.ProvedWithLemmas;
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public ResponseRanking? Ranking { get; init; }
     public bool? FuzzValidated { get; init; }
 }
 
@@ -242,7 +244,10 @@ public static class InductiveInvariantProver
                 foreach (var t in v.Temporals)
                     boundedOnly.Add($"{v.Name}.{t.Name}: liveness (`eventually`) property — bounded model checking only");
                 foreach (var r in v.Responses ?? [])
-                    boundedOnly.Add($"{v.Name}.{r.Name}: recurring response — bounded model checking only");
+                    if (r.Ranking is { } ranking)
+                        obligations.Add(ctx.ProveResponse(v, r, ranking));
+                    else
+                        boundedOnly.Add($"{v.Name}.{r.Name}: recurring response — bounded model checking only");
                 foreach (var p in v.Precedences ?? [])
                     boundedOnly.Add($"{v.Name}.{p.Name}: message precedence — bounded model checking only");
             }
@@ -504,6 +509,27 @@ public static class InductiveInvariantProver
         }
 
         public void Dispose() => RestartSession();
+
+        public InductionObligation ProveResponse(VerifyDecl verify, ResponseAssertion rule, ResponseRanking ranking)
+        {
+            var subject = $"{verify.Name}.{rule.Name}";
+            InductionObligation Result(InductionStatus status, string detail) =>
+                new("ranked_response", subject, status, detail, Covers: [subject]) { Ranking = ranking };
+            try
+            {
+                var (status, detail) = RankedResponseProver.Check(spec, verify, rule, ranking, Session, options.Artifacts);
+                return Result(status, detail);
+            }
+            catch (EncodingUnsupportedException ex)
+            {
+                return Result(InductionStatus.Unsupported, ex.Message);
+            }
+            catch (SmtSolverException ex)
+            {
+                RestartSession();
+                return Result(InductionStatus.Unknown, ex.Message);
+            }
+        }
 
         // ------------------------------------------------------------ encoding of one actor
 

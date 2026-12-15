@@ -34,6 +34,8 @@ public static class InductionFuzzFragment
             reasons.Add("enums");
         if (spec.Verifications.Any(v => v.EffectList.Count > 0))
             reasons.Add("irreversible effect contracts");
+        if (OrgModelChecker.CallsRuntimeFunction(spec, "effect_hash"))
+            reasons.Add("effect_hash");
         foreach (var d in spec.Decisions.Where(d => d.HitPolicy is not ("first" or "unique" or "utility" or "collect" or "protocol")))
             reasons.Add($"decision {d.Name} uses `{d.HitPolicy}`");
         foreach (var m in spec.Messages)

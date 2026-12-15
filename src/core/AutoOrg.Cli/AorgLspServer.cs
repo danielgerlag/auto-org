@@ -33,7 +33,7 @@ public sealed class AorgLspServer(Stream input, Stream output)
         "let", "decide", "call", "emit", "append", "curate", "request_approval", "on_hash",
         "policy", "deny", "extern", "fn", "ensures", "verify", "bounds", "world_emit", "invariant", "temporal", "always", "forall", "implies",
         "at_most_once", "approved_by", "effect_hash",
-        "whenever", "eventually", "within", "steps", "must_be_preceded_by", "matching",
+        "whenever", "eventually", "within", "steps", "decreases", "under", "fair_delivery", "must_be_preceded_by", "matching",
         "learn", "targets", "evaluator", "frozen", "metric", "step_size", "require_approval"
     ];
 

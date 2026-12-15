@@ -129,6 +129,8 @@ On ECS, set the task role and the region. Do not put access keys in the task def
 | `AWS_REGION` or `AWS_DEFAULT_REGION` or `BEDROCK_REGION` | Region, if `[bedrock].region` is omitted |
 | `AWS_PROFILE` | Named profile when `[bedrock].profile` is omitted. Leave unset on ECS |
 | `BEDROCK_ENDPOINT_URL` | Custom or VPC endpoint, if `[bedrock].endpoint_url` is omitted |
+| `AWS_RETRY_MODE` | SDK retry mode (`adaptive` or `standard`) if `[bedrock].retry_mode` is omitted; defaults to `adaptive` |
+| `AWS_MAX_ATTEMPTS` | Total SDK attempts (initial + retries) if `[bedrock].max_retries` is omitted; defaults to 5 retries (6 total attempts) |
 | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` | Only when you are not using a role or profile |
 
 `[foundry].endpoint` and `az login` are not required when every model tier and judge tier is `bedrock` and no memory uses `foundry_embeddings`.
