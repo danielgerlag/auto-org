@@ -287,8 +287,9 @@ org MiniSoftwareFactory version "0.1.0" {
       always forall g in MergeGateActor:
         (g.merged && g.risk == High) implies ((TechLead in g.approvals) && g.approved_hash == g.merged_hash)
 
-    temporal NoTaskWedgedSilently:
-      eventually forall g in MergeGateActor:
-        (!g.initialized) || g.merged || g.escalated
+    // Triage starts pending. A merge-or-escalate obligation would need to start
+    // for each task when its gate initializes, not while the gate is idle.
+    temporal IssueTriaged:
+      eventually forall i in IntakeActor: i.triaged
   }
 }

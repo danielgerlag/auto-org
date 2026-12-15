@@ -484,7 +484,7 @@ public static class TlaEmitter
     /// </param>
     public static string EmitTlaModule(OrgSpec spec, VerifyDecl verify, ITlaValueDomains? domains = null, bool snowcatTyped = false)
     {
-        if (verify.ConservationClaims.Count > 0) throw new TlaEmitException(ConservationDecl.RequiresInduction);
+        CheckProofReferences(spec, verify);
         domains ??= new DerivedDomains(ValueDomains.For(spec, verify));
         var headerSb = new StringBuilder();
         var sb = new StringBuilder();
@@ -1505,7 +1505,7 @@ public static class TlaEmitter
 
     public static string EmitTlcConfig(OrgSpec spec, VerifyDecl verify)
     {
-        if (verify.ConservationClaims.Count > 0) throw new TlaEmitException(ConservationDecl.RequiresInduction);
+        CheckProofReferences(spec, verify);
         var sb = new StringBuilder();
         sb.AppendLine("SPECIFICATION Spec");
         sb.AppendLine("INVARIANT Inv_MailboxLimitExceeded");
@@ -1517,13 +1517,19 @@ public static class TlaEmitter
         return sb.ToString();
     }
 
+    private static void CheckProofReferences(OrgSpec spec, VerifyDecl verify)
+    {
+        if (ProofReferenceBinder.Analyze(spec, verify).FirstOrDefault() is { } error)
+            throw new TlaEmitException(error.ToString());
+        if (verify.ConservationClaims.Count > 0) throw new TlaEmitException(ConservationDecl.RequiresInduction);
+    }
+
     private static string RenderForAllInstances(
         string actorName, string quantVar, Expr predicate, Dictionary<string, ActorDecl> actorByName,
         HashSet<string> roleNames, HashSet<string> enumValues, FloatEncoding floatEnc,
         Dictionary<string, HashSet<string>> dirtyFloatFields)
     {
-        // An actor without instances satisfies every `forall`, as in the BFS checker.
-        if (!actorByName.TryGetValue(actorName, out var actor)) return "TRUE";
+        var actor = actorByName[actorName];
         var stateFields = actor.StateFields.Select(f => f.Name).ToHashSet(StringComparer.Ordinal);
         var instanceType = VType.Record(actor.StateFields.Select(f => new KeyValuePair<string, VType>(f.Name, TypeOfDecl(f.TypeName)))
             .Prepend(new KeyValuePair<string, VType>("escalated", VType.Bool)));

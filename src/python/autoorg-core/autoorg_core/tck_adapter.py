@@ -102,7 +102,7 @@ def handle_tck_request(
         return {
             "runtime": runtime_name,
             "protocolVersion": "1.0",
-            "capabilities": ["bundle", "kernel", "hot_swap", "crash_recovery", "memory", "bindings", "crypto", "shadow", "topology", "budget", "migration", "actor_features", "ingress_inbox"],
+            "capabilities": ["bundle", "kernel", "hot_swap", "crash_recovery", "memory", "bindings", "crypto", "shadow", "topology", "budget", "migration", "actor_features", "ingress_inbox", "internal_delivery"],
         }
 
     if op == "verify_bundle":
@@ -546,7 +546,117 @@ def handle_tck_request(
     if inbox_result is not None:
         return inbox_result
 
+    if op == "internal_delivery_test":
+        return _handle_internal_delivery_test(p, engine_factory)
+
     raise ValueError(f"Unsupported TCK op '{op}'")
+
+
+def _handle_internal_delivery_test(p: dict[str, Any], engine_factory: Callable[..., Any] | None) -> dict[str, Any]:
+    import concurrent.futures
+    import tempfile
+
+    scenario = str(p["scenario"])
+    bundle = p["bundle"]
+
+    if scenario == "fenced_cursor":
+        from .actor_store import InMemoryActorStateStore, PersistedActorEntry, materialize_batch, serialize_actor_entry
+        from .kernel import ActorInstanceState, OrgEnvelope
+        store = InMemoryActorStateStore()
+        state = ActorInstanceState(fields={"sent": 0})
+        env = OrgEnvelope("env-1", "corr-1", "Client", "Sender", "Start", {"id": "A", "n": 1})
+        batch = materialize_batch(
+            bundle["orgName"], "Sender", "A", env, state,
+            [
+                {"kind": "append_memory", "memory": "AuditLog", "entry": "sent-A"},
+                {"kind": "emit", "target": "Receiver", "msg_type": "Hop", "payload": {"id": "A", "n": 1}},
+            ],
+            [], bundle["lawSha256"], ["Ops"], "id",
+        )
+        assert batch is not None
+        serialized = json.dumps(serialize_actor_entry(PersistedActorEntry("Sender", "A", state, [batch])))
+        omitted_when_zero = "delivered_through" not in serialized
+
+        store.commit("Sender", "A", state, batch)
+        assert store.try_claim_batch("Sender", "A", batch["batch_id"], "owner-1", 30.0)
+        fenced_ok = store.try_checkpoint_batch("Sender", "A", batch["batch_id"], "owner-1", 1)
+        stale_rejected = not store.try_checkpoint_batch("Sender", "A", batch["batch_id"], "owner-stale", 2)
+        reloaded = store.load_one("Sender", "A")
+        persisted_cursor = -1
+        if reloaded is not None:
+            for b in reloaded.pending_batches:
+                if b["batch_id"] == batch["batch_id"]:
+                    persisted_cursor = int(b.get("delivered_through", 0) or 0)
+        return {
+            "omittedWhenZero": omitted_when_zero,
+            "fencedWriteAccepted": fenced_ok,
+            "staleWriteRejected": stale_rejected,
+            "persistedCursor": persisted_cursor,
+        }
+
+    if engine_factory is None:
+        raise RuntimeError(f"internal_delivery_test scenario '{scenario}' requires an engine_factory")
+
+    with tempfile.TemporaryDirectory(prefix="aorg-tck-deliv-") as td:
+        bpath = Path(td) / "delivery.toml"
+        if scenario == "checkpoint_defer_memory_once":
+            bpath.write_text(
+                "[delivery]\nreceiver_wait_ms = 20\nretry_backoff_ms = [20, 100]\n"
+                "[delivery.targets.Receiver]\nmax_concurrency = 1\n",
+                encoding="utf-8",
+            )
+            with engine_factory(bundle, bpath) as eng:
+                permit = eng.internal_delivery.acquire_target_permit_or_defer("Receiver", False, False)
+                try:
+                    eng.submit_external("c-defer", "Client", "Sender", "Start", {"id": "A", "n": 1}, envelope_id="env-defer-1")
+                finally:
+                    if permit is not None:
+                        permit.release()
+                eng.internal_delivery.wait_for_deferred_deliveries(timeout_sec=5.0)
+                remaining = sum(len(e.pending_batches) for e in eng.actor_store.load_all())
+                return {
+                    "deferredCount": eng.internal_delivery.deferred_count,
+                    "memoryAppends": len(eng.memory.peek_canonical("AuditLog")),
+                    "receiverHits": int((eng.get_actor_state("Receiver", "A") or {}).get("hits", 0)),
+                    "remainingPendingBatches": remaining,
+                }
+
+        if scenario == "max_hops_cycle":
+            bpath.write_text("[delivery]\nmax_hops = 3\n", encoding="utf-8")
+            with engine_factory(bundle, bpath) as eng:
+                eng.submit_external("c-hops", "Client", "Ping", "Start", {"id": "A", "n": 1}, envelope_id="env-hops-1")
+                eng.internal_delivery.wait_for_deferred_deliveries(timeout_sec=5.0)
+                remaining = sum(len(e.pending_batches) for e in eng.actor_store.load_all())
+                return {
+                    "maxHopsExceeded": eng.internal_delivery.max_hops_exceeded_count,
+                    "pingHits": int((eng.get_actor_state("Ping", "A") or {}).get("hits", 0)),
+                    "pongHits": int((eng.get_actor_state("Pong", "A") or {}).get("hits", 0)),
+                    "remainingPendingBatches": remaining,
+                }
+
+        if scenario == "contended_cycle_no_deadlock":
+            bpath.write_text(
+                "[delivery]\nreceiver_wait_ms = 20\nmax_waiters_per_key = 2\nmax_hops = 4\nretry_backoff_ms = [10, 80]\n"
+                "[delivery.targets.Ping]\nmax_concurrency = 1\n"
+                "[delivery.targets.Pong]\nmax_concurrency = 1\n",
+                encoding="utf-8",
+            )
+            with engine_factory(bundle, bpath) as eng:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+                    futs = [
+                        pool.submit(eng.submit_external, f"c-cyc-{i}", "Client", "Ping", "Start", {"id": "A", "n": i}, f"env-cyc-{i}")
+                        for i in range(6)
+                    ]
+                    for f in futs:
+                        f.result(timeout=10.0)
+                eng.internal_delivery.wait_for_deferred_deliveries(timeout_sec=10.0)
+                remaining = sum(len(e.pending_batches) for e in eng.actor_store.load_all())
+                return {
+                    "completed": True,
+                    "remainingPendingBatches": remaining,
+                }
+
+    raise ValueError(f"Unknown internal_delivery_test scenario {scenario!r}")
 
 
 # Durable-inbox TCK sessions (Suite 12), keyed by the harness session id; each owns an engine and an in-memory inbox.

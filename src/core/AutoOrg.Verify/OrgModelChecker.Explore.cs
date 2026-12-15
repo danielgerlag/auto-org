@@ -149,6 +149,7 @@ public static partial class OrgModelChecker
 
         if (graph.KeepEdges)
         {
+            ctx.Cov?.ObserveInitialTemporals(initial, graph.Holds[0]);
             for (int t = 0; t < verify.Temporals.Count; t++)
             {
                 var witness = FindLivenessWitness(ctx, reductions, graph, initial, t);

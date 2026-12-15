@@ -245,7 +245,7 @@ public sealed class AorgParser
 
             try
             {
-                var lib = new AorgParser(Tokenize(libSrc), nextBaseDir, _rootDirectory, _importStack).ParseLib();
+                var lib = new AorgParser(Tokenize(libSrc), nextBaseDir, _rootDirectory, _importStack, cycleKey).ParseLib();
                 var q = new LibQualifier(imp.Alias, lib);
                 string Qualify(string n) => q.Name(n);
 
@@ -258,13 +258,17 @@ public sealed class AorgParser
                         OpDecls = t.OpDecls.Select(o => o with { Params = q.Fields(o.Params), ReturnType = q.Type(o.ReturnType) }).ToList()
                     });
                 foreach (var x in lib.Externs)
-                    externs.Add(x with
+                {
+                    var qualified = x with
                     {
                         Name = Qualify(x.Name),
                         Params = q.Fields(x.Params),
                         ReturnType = q.Type(x.ReturnType),
                         Ensures = x.Ensures is null ? null : q.Expr(x.Ensures, x.Params.Select(f => f.Name).Append("result"))
-                    });
+                    };
+                    if (AorgSourceMap.Get(x) is { } span) AorgSourceMap.Record(qualified, span);
+                    externs.Add(qualified);
+                }
                 foreach (var j in lib.Judges) judges.Add(j with { Name = Qualify(j.Name), Params = q.Fields(j.Params) });
                 foreach (var d in lib.Decisions) decisions.Add(q.Decision(d));
                 foreach (var r in lib.Roles)
@@ -458,8 +462,9 @@ public sealed class AorgParser
                 case "world": worlds.Add(ParseWorld()); break;
                 case "migrate": migrations.Add(ParseMigrate()); break;
                 case "domain":
+                    var start = Peek();
                     var dom = ParseDomain(enums, msgs, tools, externs, memories, groups, judges, decisions, roles, actors, agents, policies, budgets, skills);
-                    domains.Add(dom);
+                    domains.Add(Mark(dom, start));
                     break;
                 default:
                     throw new FormatException($"Line {Peek().Line}: Unexpected top-level keyword '{Peek().Text}'");
@@ -594,6 +599,7 @@ public sealed class AorgParser
 
     private ExternFnDecl ParseExternFn()
     {
+        var start = Peek();
         Expect("extern");
         Expect("fn");
         var name = ExpectIdent();
@@ -601,7 +607,7 @@ public sealed class AorgParser
         Expect("->");
         var retType = ParseTypeName();
         Expr? ensures = Match("ensures") ? ParseExpr() : null;
-        return new ExternFnDecl(name, pars, retType, ensures);
+        return Mark(new ExternFnDecl(name, pars, retType, ensures), start);
     }
 
     private MemoryDecl ParseMemory()
@@ -1630,6 +1636,7 @@ public sealed class AorgParser
     /// <summary>`guarantee Name: forall m in Msg: <predicate>` / `assume Name: forall m in Msg: <predicate>`.</summary>
     private DomainContract ParseDomainContract(List<string> guaranteeTags)
     {
+        var start = Peek();
         var kind = Next().Text == "guarantee" ? DomainContract.GuaranteeKind : DomainContract.AssumeKind;
         var cname = ExpectIdent();
         Expect(":");
@@ -1641,7 +1648,7 @@ public sealed class AorgParser
         var pred = ParseExpr();
         // Predicate guarantees are guarantees: keep the legacy tag list in sync for name-based tooling.
         if (kind == DomainContract.GuaranteeKind && !guaranteeTags.Contains(cname)) guaranteeTags.Add(cname);
-        return new DomainContract(kind, cname, qvar, msgType, pred);
+        return Mark(new DomainContract(kind, cname, qvar, msgType, pred), start);
     }
 
     private WorldDecl ParseWorld()
@@ -1832,13 +1839,15 @@ public sealed class AorgParser
         var terms = new List<ConservationTerm>();
         do
         {
+            var start = Peek();
             bool transit = Match("in_transit");
             if (!transit) Expect("sum");
             Expect("(");
             var owner = ExpectIdent();
             Expect(".");
-            terms.Add(new ConservationTerm(owner, ExpectIdent(), transit));
+            var field = ExpectIdent();
             Expect(")");
+            terms.Add(Mark(new ConservationTerm(owner, field, transit), start));
         } while (Match("+"));
         return terms;
     }
@@ -1888,42 +1897,33 @@ public sealed class AorgParser
             }
             else if (Match("invariant"))
             {
-                var iname = ExpectIdent();
-                Expect(":");
-                Expect("always");
-                if (Match("forall"))
-                {
-                    var qvar = ExpectIdent();
-                    Expect("in");
-                    var col = ExpectIdent();
-                    Expect(":");
-                    invariants.Add(new NamedAssertion(iname, qvar, col, ParseExpr()));
-                }
-                else
-                {
-                    invariants.Add(new NamedAssertion(iname, "__global__", "__global__", ParseExpr()));
-                }
+                invariants.Add(ParseAssertion("always"));
             }
             else if (Match("temporal"))
             {
-                var tname = ExpectIdent();
-                Expect(":");
-                Expect("eventually");
-                if (Match("forall"))
-                {
-                    var qvar = ExpectIdent();
-                    Expect("in");
-                    var col = ExpectIdent();
-                    Expect(":");
-                    temporals.Add(new NamedAssertion(tname, qvar, col, ParseExpr()));
-                }
-                else
-                {
-                    temporals.Add(new NamedAssertion(tname, "__global__", "__global__", ParseExpr()));
-                }
+                temporals.Add(ParseAssertion("eventually"));
             }
             else throw new FormatException($"Line {Peek().Line}: Unexpected verify item '{Peek().Text}'");
         }
+    }
+
+    private NamedAssertion ParseAssertion(string modality)
+    {
+        var name = ExpectIdent();
+        Expect(":");
+        Expect(modality);
+        if (!Match("forall")) return new(name, "__global__", "__global__", ParseExpr());
+
+        var variable = ExpectIdent();
+        Expect("in");
+        var target = Peek();
+        var actor = ExpectIdent();
+        if (actor == "__global__")
+            throw new FormatException($"Line {target.Line}: '{name}' cannot quantify over reserved target '__global__'. Omit 'forall' for a global property.");
+        Expect(":");
+        var assertion = new NamedAssertion(name, variable, actor, ParseExpr());
+        AorgSourceMap.RecordTarget(assertion, new SourceSpan(target.Line, target.Col, target.EndLine, target.EndCol, _sourceFile));
+        return assertion;
     }
 
     // --- Precedence-Climbing Expression Parser ---
@@ -1984,7 +1984,8 @@ public sealed class AorgParser
         var expr = ParsePrimary();
         while (Match("."))
         {
-            expr = new MemberExpr(expr, ExpectIdent());
+            var start = Peek();
+            expr = Mark(new MemberExpr(expr, ExpectIdent()), start);
         }
         return expr;
     }
@@ -2024,8 +2025,8 @@ public sealed class AorgParser
         if (t.Kind == "IDENT")
         {
             if (Peek().Text == "(")
-                return new CallExpr(t.Text, ParseArgExprList());
-            return new IdentExpr(t.Text);
+                return Mark(new CallExpr(t.Text, ParseArgExprList()), t);
+            return Mark(new IdentExpr(t.Text), t);
         }
 
         throw new FormatException($"Line {t.Line}: Unexpected expression token '{t.Text}'");

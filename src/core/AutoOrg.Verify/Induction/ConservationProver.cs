@@ -12,9 +12,8 @@ internal sealed class ConservationProver(OrgSpec spec, ConservationDecl claim, S
     private readonly HashSet<string> _tracked = claim.Left.Concat(claim.Right)
         .Where(t => t.InTransit).Select(t => t.Owner).ToHashSet(StringComparer.Ordinal);
 
-    public InductionObligation Prove(VerifyDecl block, string subject)
+    public InductionObligation Prove(string subject)
     {
-        if (claim.BindingError(spec, block) is { } error) throw new EncodingUnsupportedException(error);
         if (spec.Agents.Count != 0 || spec.Roles.Count != 0 || spec.Budgets.Count != 0 || spec.Migrations.Count != 0)
             throw new EncodingUnsupportedException("Conservation requires an actor-only org without roles, budgets or migrations.");
         if (spec.Actors.Select(a => a.Name).Distinct().Count() != spec.Actors.Count ||

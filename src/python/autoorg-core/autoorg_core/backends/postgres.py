@@ -241,6 +241,44 @@ class PostgresActorStateStore(ActorStateStore):
                 (actor_name, key, batch_id, owner),
             )
 
+    def try_checkpoint_batch(
+        self, actor_name: str, key: str, batch_id: str, owner: str, delivered_through: int
+    ) -> bool:
+        if type(delivered_through) is not int or delivered_through < 0:
+            raise ValueError("delivered_through must be a non-negative integer")
+        with self._psycopg.connect(self._conn_str) as conn:
+            # Lock and revalidate the live claim row in the same transaction so no takeover can interleave.
+            locked = conn.execute(
+                """
+                SELECT 1 FROM autoorg_outbox_claims
+                WHERE actor_name = %s AND actor_key = %s AND batch_id = %s
+                  AND claimed_by = %s AND claimed_until > NOW()
+                FOR UPDATE
+                """,
+                (actor_name, key, batch_id, owner),
+            ).fetchone()
+            if locked is None:
+                return False
+            row = conn.execute(
+                """
+                UPDATE autoorg_actors
+                SET payload_json = jsonb_set(payload_json, '{pending_batches}',
+                    COALESCE((SELECT jsonb_agg(
+                        CASE WHEN b->>'batch_id' = %s
+                             THEN jsonb_set(b, '{delivered_through}', to_jsonb(GREATEST(COALESCE((b->>'delivered_through')::int, 0), %s)))
+                             ELSE b END
+                    ) FROM jsonb_array_elements(payload_json->'pending_batches') b), '[]'::jsonb))
+                WHERE actor_name = %s AND actor_key = %s
+                  AND EXISTS (
+                      SELECT 1 FROM jsonb_array_elements(payload_json->'pending_batches') b
+                      WHERE b->>'batch_id' = %s
+                  )
+                RETURNING 1
+                """,
+                (batch_id, delivered_through, actor_name, key, batch_id),
+            ).fetchone()
+        return row is not None
+
 
 class PostgresThreadStore(ThreadStore):
     capabilities = {**ThreadStore.capabilities, "durability": "transactional",

@@ -29,8 +29,6 @@ public static class CompositionalVerifier
 {
     public static CompositionalVerificationReport Verify(OrgSpec spec, VerifyDecl verify, int maxStatesPerDomain = 100_000)
     {
-        if (verify.ConservationClaims.Count > 0)
-            return new(spec.Name, false, [], [ConservationDecl.RequiresInduction], 0, 0);
         var sw = Stopwatch.StartNew();
         if (spec.Domains.Count == 0)
         {
@@ -44,6 +42,13 @@ public static class CompositionalVerifier
                 single.ExploredStates,
                 sw.ElapsedMilliseconds);
         }
+
+        // Bind before projection: a misspelled target belongs to no domain, not even the residual one.
+        var errors = ProofReferenceBinder.Analyze(spec, verify);
+        if (errors.Count > 0)
+            return new(spec.Name, false, [], errors.Select(e => e.ToString()).ToList(), 0, sw.ElapsedMilliseconds);
+        if (verify.ConservationClaims.Count > 0)
+            return new(spec.Name, false, [], [ConservationDecl.RequiresInduction], 0, sw.ElapsedMilliseconds);
 
         // 1. Check Assume-Guarantee contract discharge AND detect circular assume-guarantee dependencies!
         var unmatched = new List<string>();

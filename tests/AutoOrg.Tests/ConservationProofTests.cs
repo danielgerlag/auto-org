@@ -26,8 +26,16 @@ public sealed class ConservationProofTests
     {
         foreach (var bad in new[] { "sum(Missing.debited)", "sum(Sender.none)", "in_transit(Credit.id)", "in_transit(NoMsg.n)" })
         {
-            var spec = AorgParser.Parse(Source.Replace("sum(Sender.debited)", bad));
-            Assert.Contains(StaticAnalyzer.Analyze(spec), d => d.Code == "AORG030" && d.Message.Contains(bad));
+            var spec = AorgParser.Parse(Source.Replace("sum(Sender.debited)", "\n    " + bad));
+            var error = Assert.Single(StaticAnalyzer.Analyze(spec), d => d.Code == "AORG030" && d.Message.Contains(bad));
+            Assert.Equal(5, error.Location?.Column);
+            var report = InductiveInvariantProver.Prove(spec);
+            Assert.Equal(0, report.SolverQueries);
+            Assert.Contains(report.Obligations, o => o.Kind == "binding" && o.Subject == "Ledger.Balanced" && o.Detail.Contains(bad));
+            var v = spec.Verifications.Single();
+            Assert.Equal("InvalidProofReference", OrgModelChecker.Verify(spec, v).FailureKind);
+            Assert.Contains("AORG030", Assert.Throws<TlaEmitException>(() => TlaEmitter.EmitTlaModule(spec, v)).Message);
+            Assert.Contains(ProofCertifier.Certify(spec, "induction").Failures, f => f.Contains(error.Message));
         }
         var duplicate = Source.Replace("conservation Balanced:", "invariant Balanced: always true conservation Balanced:");
         Assert.Contains(StaticAnalyzer.Analyze(AorgParser.Parse(duplicate)), d => d.Code == "AORG030");
@@ -122,7 +130,7 @@ public sealed class ConservationProofTests
             ("require d.amount > 0", ""), (Send, "emit Credit(d.destination) -> Receiver"),
             (Retry, "stash_until false"), ("actor Receiver", "reentrant actor Receiver"),
             ("conservation Balanced:", "invariant Cap: always forall r in Receiver: r.credited < 42 conservation Balanced:"),
-            ("sum(Sender.debited)", "sum(Sender.missing)"), ("debited: Int = 0", "debited: Int = 0.0")
+            ("debited: Int = 0", "debited: Int = 0.0")
         })
         {
             var ob = Prove(Source.Replace(from, to));

@@ -31,14 +31,19 @@ verify FactoryFormalProofs {
   invariant HighRiskRequiresTechLeadOnExactHash:
     always forall g in MergeGateActor:
       (g.merged && g.risk == High) implies ((TechLead in g.approvals) && g.approved_hash == g.merged_hash)
+
+  temporal IssueTriaged:
+    eventually forall i in IntakeActor: i.triaged
 }
 ```
+
+With one bounded task key and fair input delivery, `IssueTriaged` checks that the issue reaches triage. It does **not** prove that every initialized task eventually merges or escalates. That needs a per-key response property triggered by initialization. Checking `eventually` on `!g.initialized || g.merged || g.escalated` would pass immediately on the idle gate.
 
 ## Run it
 
 ```bash
 # Offline verification (pass on factory.aorg; watch it catch the bug on flawed-factory.aorg)
-aorg verify examples/MiniSoftwareFactory/factory.aorg
+aorg verify examples/MiniSoftwareFactory/factory.aorg --fail-on-vacuity
 aorg verify examples/MiniSoftwareFactory/flawed-factory.aorg
 
 # MAF (.NET 10) live Foundry run

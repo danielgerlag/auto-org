@@ -6,9 +6,8 @@ namespace AutoOrg.Verify;
 public sealed partial record VerificationStep(string Principal, string Action, string StateSummary);
 
 /// <summary>
-/// What the explored state space actually exercised. Anything listed in <see cref="Findings"/> was never reached under
-/// the verified bounds, so properties depending on it hold vacuously; <see cref="VacuousInvariants"/> lists invariant
-/// implications whose antecedent never held in any reachable state.
+/// What the explored state space actually exercised. Vacuous invariants never exercised an antecedent or domain;
+/// vacuous temporals were satisfied before any transition.
 /// </summary>
 public sealed record VerificationCoverage(
     int HandlersTotal,
@@ -19,7 +18,17 @@ public sealed record VerificationCoverage(
     int DecisionRowsHit,
     IReadOnlyList<string> Findings,
     IReadOnlyList<string> VacuousInvariants,
-    IReadOnlyDictionary<string, int>? ActorKeyCounts = null);
+    IReadOnlyDictionary<string, int>? ActorKeyCounts = null)
+{
+    public IReadOnlyList<TemporalVacuity> VacuousTemporals { get; init; } = [];
+}
+
+public sealed record TemporalVacuity(int Index, string Name, string? EmptyDomain)
+{
+    public string Description => EmptyDomain is null
+        ? $"{Name} (vacuous: `eventually` already holds in the initial state; use a goal that starts false to check progress)"
+        : $"{Name} (vacuous: `forall` over {EmptyDomain} is empty in the initial state; check the actor key bounds)";
+}
 
 public sealed record VerificationReport(
     string VerifyName,
@@ -28,7 +37,7 @@ public sealed record VerificationReport(
     int TransitionsExplored,
     long ElapsedMs,
     string? ViolatedProperty,
-    string? FailureKind, // "SafetyInvariant" | "TemporalLiveness" | "StateLimitExceeded" | "MailboxLimitExceeded" | "Vacuity"
+    string? FailureKind, // "SafetyInvariant" | "TemporalLiveness" | "StateLimitExceeded" | "MailboxLimitExceeded" | "Vacuity" | "InvalidProofReference"
     IReadOnlyList<VerificationStep>? CounterexampleTrace,
     double MaxObservedCostUsd = 0.0,
     int MaxObservedTokens = 0,
@@ -45,7 +54,7 @@ public sealed record VerificationReport(
 
 public static partial class OrgModelChecker
 {
-    /// <summary>Bound key that turns vacuous invariant implications into a verification failure.</summary>
+    /// <summary>Bound key that turns vacuous properties into a verification failure.</summary>
     public const string FailOnVacuityBound = "FailOnVacuity";
     /// <summary>Bound key that models agent emits with unpinned correlation `Id` fields (runtime opt-out of key pinning).</summary>
     public const string AgentKeyPinningBound = "AgentKeyPinning";
@@ -65,8 +74,11 @@ public static partial class OrgModelChecker
     /// <param name="maxStatesCap">Hard cap on the budget, applied after `MaxStates` (e.g. an editor that must stay responsive).</param>
     public static VerificationReport Verify(OrgSpec spec, VerifyDecl verify, int maxStates = 200_000, bool failOnVacuity = false, int? maxStatesCap = null)
     {
+        if (ProofReferenceBinder.Analyze(spec, verify).FirstOrDefault() is { } error)
+            return new(verify.Name, false, 0, 0, 0, error.ToString(), "InvalidProofReference", null);
         if (verify.ConservationClaims.Count > 0)
             return new(verify.Name, false, 0, 0, 0, ConservationDecl.RequiresInduction, "Unsupported", null);
+
         var previous = s_cov;
         var cov = new CoverageTracker(spec, verify);
         s_cov = cov;
@@ -90,18 +102,19 @@ public static partial class OrgModelChecker
         if (exhaustive)
             warnings.AddRange(coverage.Findings);
         else
-            coverage = coverage with { Findings = [], VacuousInvariants = [] };
+            coverage = coverage with { Findings = [], VacuousInvariants = [], VacuousTemporals = [] };
         rep = rep with { Coverage = coverage, Warnings = warnings, DerivedDomains = domains.DerivedDomains };
 
         bool strictVacuity = failOnVacuity
             || (verify.Bounds.TryGetValue(FailOnVacuityBound, out var fv) && fv.Count > 0 && ExprEvaluator.ToBool(fv[0]));
-        if (strictVacuity && rep.Passed && coverage.VacuousInvariants.Count > 0)
+        var vacuity = coverage.VacuousInvariants.FirstOrDefault() ?? coverage.VacuousTemporals.FirstOrDefault()?.Description;
+        if (strictVacuity && rep.Passed && vacuity is not null)
         {
             rep = rep with
             {
                 Passed = false,
                 FailureKind = "Vacuity",
-                ViolatedProperty = coverage.VacuousInvariants[0]
+                ViolatedProperty = vacuity
             };
         }
         return rep;

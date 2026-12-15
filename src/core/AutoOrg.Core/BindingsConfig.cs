@@ -129,6 +129,30 @@ public sealed record IngressBindingEntry(
 
 /// <summary>`[ingress.targets.&lt;Target&gt;]`: per-target dispatch overrides for the durable inbox.</summary>
 public sealed record IngressTargetEntry(int MaxConcurrency = 0, int LaneConcurrency = 1);
+
+/// <summary>
+/// `[delivery]`: non-blocking, checkpointed flow control for internal outbox delivery.
+/// `ReceiverWaitMs` defaults to null (unbounded, zero extra cost when uncontended).
+/// </summary>
+public sealed record DeliveryBindingEntry(
+    int? ReceiverWaitMs = null,
+    int MaxWaitersPerKey = 0,
+    int MaxHops = 0,
+    int InternalConcurrency = 64,
+    int RetryConcurrency = 32,
+    double RetryBackoffMinMs = 25,
+    double RetryBackoffMaxMs = 2000,
+    IReadOnlyDictionary<string, DeliveryTargetEntry>? Targets = null)
+{
+    public static readonly DeliveryBindingEntry Default = new();
+
+    public int TargetMaxConcurrency(string target) =>
+        Targets is not null && Targets.TryGetValue(target, out var t) ? t.MaxConcurrency : 0;
+}
+
+/// <summary>`[delivery.targets.&lt;Target&gt;]`: per-target receiver concurrency cap for internal delivery.</summary>
+public sealed record DeliveryTargetEntry(int MaxConcurrency = 0);
+
 public sealed record SkillBindingEntry(string SourcePath);
 
 public sealed record OrgBindingsConfig(
@@ -149,7 +173,8 @@ public sealed record OrgBindingsConfig(
     ShadowBindingEntry? Shadow = null,
     IReadOnlyDictionary<string, ExternBindingEntry>? Externs = null,
     ServerBindingEntry? Server = null,
-    IngressBindingEntry? Ingress = null)
+    IngressBindingEntry? Ingress = null,
+    DeliveryBindingEntry? Delivery = null)
 {
     public string? ProviderValue(string provider, string key)
     {
@@ -211,6 +236,8 @@ public static class OrgBindingsLoader
         ServerBindingEntry? serverBinding = null;
         IngressBindingEntry? ingressBinding = null;
         var ingressTargets = new Dictionary<string, IngressTargetEntry>(StringComparer.Ordinal);
+        DeliveryBindingEntry? deliveryBinding = null;
+        var deliveryTargets = new Dictionary<string, DeliveryTargetEntry>(StringComparer.Ordinal);
         CompactionBindingEntry? threadCompaction = null;
         CopilotBindingEntry? copilotBinding = null;
         var tunables = new Dictionary<string, double>(StringComparer.Ordinal);
@@ -366,6 +393,15 @@ public static class OrgBindingsLoader
                 var targetName = Unquote(section["ingress.targets.".Length..]);
                 ingressTargets[targetName] = ParseIngressTargetSection(targetName, currentRawProps);
             }
+            else if (section == "delivery")
+            {
+                deliveryBinding = ParseDeliverySection(currentRawProps);
+            }
+            else if (section.StartsWith("delivery.targets.", StringComparison.Ordinal))
+            {
+                var targetName = Unquote(section["delivery.targets.".Length..]);
+                deliveryTargets[targetName] = ParseDeliveryTargetSection(targetName, currentRawProps);
+            }
             else if (section.StartsWith("skills.", StringComparison.Ordinal))
             {
                 var skillKey = Unquote(section["skills.".Length..]);
@@ -487,6 +523,8 @@ public static class OrgBindingsLoader
         FlushSection();
         if (ingressTargets.Count > 0)
             ingressBinding = (ingressBinding ?? new IngressBindingEntry()) with { Targets = ingressTargets };
+        if (deliveryTargets.Count > 0)
+            deliveryBinding = (deliveryBinding ?? new DeliveryBindingEntry()) with { Targets = deliveryTargets };
 
         var providers = new Dictionary<string, IReadOnlyDictionary<string, string>>(StringComparer.OrdinalIgnoreCase);
         foreach (var (name, bag) in providerSections)
@@ -499,7 +537,8 @@ public static class OrgBindingsLoader
             actorBinding, checkpointerBinding, telemetryBinding, shadowBinding,
             externBindings.Count > 0 ? externBindings : null,
             serverBinding,
-            ingressBinding);
+            ingressBinding,
+            deliveryBinding);
     }
 
     private static readonly string[] IngressKeys =
@@ -600,6 +639,68 @@ public static class OrgBindingsLoader
         return new IngressTargetEntry(MaxConcurrency: Int("max_concurrency", 0, 0), LaneConcurrency: laneConcurrency);
     }
 
+    private static readonly string[] DeliveryKeys =
+    [
+        "receiver_wait_ms", "max_waiters_per_key", "max_hops",
+        "internal_concurrency", "retry_concurrency", "retry_backoff_ms"
+    ];
+
+    private static DeliveryBindingEntry ParseDeliverySection(Dictionary<string, string> raw)
+    {
+        foreach (var pk in raw.Keys)
+            if (!DeliveryKeys.Contains(pk, StringComparer.Ordinal))
+                throw new OrgBindingsValidationException($"Unknown key '{pk}' in [delivery]. Expected one of: {string.Join(", ", DeliveryKeys)}.");
+
+        int Int(string key, int fallback, int min)
+        {
+            if (!raw.TryGetValue(key, out var v)) return fallback;
+            if (!int.TryParse(v, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var n) || n < min)
+                throw new OrgBindingsValidationException($"[delivery].{key} must be an integer >= {min} (got '{v}').");
+            return n;
+        }
+        int? OptionalInt(string key, int min)
+        {
+            if (!raw.TryGetValue(key, out var v)) return null;
+            if (!int.TryParse(v, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var n) || n < min)
+                throw new OrgBindingsValidationException($"[delivery].{key} must be an integer >= {min} (got '{v}').");
+            return n;
+        }
+
+        double backoffMin = 25, backoffMax = 2000;
+        if (raw.TryGetValue("retry_backoff_ms", out var rawBackoff))
+        {
+            var parts = rawBackoff.Trim().TrimStart('[').TrimEnd(']').Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+            if (!rawBackoff.TrimStart().StartsWith('[') || parts.Length != 2
+                || !double.TryParse(parts[0], NumberStyles.Float, CultureInfo.InvariantCulture, out backoffMin)
+                || !double.TryParse(parts[1], NumberStyles.Float, CultureInfo.InvariantCulture, out backoffMax)
+                || !double.IsFinite(backoffMin) || !double.IsFinite(backoffMax) || backoffMin < 0 || backoffMax < backoffMin)
+                throw new OrgBindingsValidationException($"[delivery].retry_backoff_ms must be [min, max] milliseconds with 0 <= min <= max (got '{rawBackoff}').");
+        }
+
+        return new DeliveryBindingEntry(
+            ReceiverWaitMs: OptionalInt("receiver_wait_ms", 0),
+            MaxWaitersPerKey: Int("max_waiters_per_key", 0, 0),
+            MaxHops: Int("max_hops", 0, 0),
+            InternalConcurrency: Int("internal_concurrency", 64, 1),
+            RetryConcurrency: Int("retry_concurrency", 32, 1),
+            RetryBackoffMinMs: backoffMin,
+            RetryBackoffMaxMs: backoffMax);
+    }
+
+    private static DeliveryTargetEntry ParseDeliveryTargetSection(string target, Dictionary<string, string> raw)
+    {
+        foreach (var pk in raw.Keys)
+            if (pk != "max_concurrency")
+                throw new OrgBindingsValidationException($"Unknown key '{pk}' in [delivery.targets.{target}]. Expected 'max_concurrency'.");
+        int maxConcurrency = 0;
+        if (raw.TryGetValue("max_concurrency", out var v))
+        {
+            if (!int.TryParse(v, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out maxConcurrency) || maxConcurrency < 0)
+                throw new OrgBindingsValidationException($"[delivery.targets.{target}].max_concurrency must be an integer >= 0 (got '{v}').");
+        }
+        return new DeliveryTargetEntry(MaxConcurrency: maxConcurrency);
+    }
+
     /// <summary>
     /// A single-segment section that is not a structural binding (`threads`, `server`, …) is a model-provider bag.
     /// The loader stores its keys and does not interpret them.
@@ -607,7 +708,7 @@ public static class OrgBindingsLoader
     private static bool IsProviderSection(string section) =>
         section.Length > 0
         && !section.Contains('.', StringComparison.Ordinal)
-        && section is not ("tunables" or "threads" or "actors" or "checkpointer" or "telemetry" or "shadow" or "copilot" or "server" or "ingress");
+        && section is not ("tunables" or "threads" or "actors" or "checkpointer" or "telemetry" or "shadow" or "copilot" or "server" or "ingress" or "delivery");
 
     private static string ExpandEnvVars(
         string value, IReadOnlyDictionary<string, string>? fallbackEnv, IReadOnlySet<string>? blockedEnvironmentVariables)

@@ -145,7 +145,7 @@ public sealed class InductiveProofTests
     [ExternalZ3Fact]
     public void ExternalLemmaProposals_AreSolverChecked_NeverTrusted()
     {
-        var proposals = new[] { "not valid ((", "!m.fired", "m.fired implies m.locked" };
+        var proposals = new[] { "not valid ((", "!m.fired", "m.fired implies (m.locked && Typo == Typo)", "m.fired implies m.locked" };
         var report = Prove(Machine.Replace("__LEMMA__", ""), new InductionOptions
         {
             MaxCandidates = 0, // only the proposer's candidates
@@ -161,6 +161,7 @@ public sealed class InductiveProofTests
         Assert.Equal(InductionStatus.ProvedWithLemmas, ob.Status);
         Assert.Equal(["forall m in Machine: m.fired implies m.locked"], ob.SuggestedLemmas);
         Assert.Contains(report.Notes, n => n.Contains("not valid", StringComparison.Ordinal));
+        Assert.Contains(report.Notes, n => n.Contains("AORG030") && n.Contains("Typo"));
     }
 
     private const string Reentrant = """

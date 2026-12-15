@@ -44,6 +44,22 @@ public sealed class ProofCertificateTests
         }
         """;
 
+    private const string ProgressSpec = """
+        org Progress version "1.0.0" {
+          msg Start(id: Id)
+          actor Job keyed_by(id: Id) {
+            state { started: Bool = false  done: Bool = false }
+            on s: Start from Client { started = true }
+          }
+          verify Jobs {
+            bounds { Id: {"J1"} }
+            world_emit Client : Start -> Job
+            temporal Starts: eventually forall j in Job: j.started
+            temporal Finishes: eventually forall j in Job: !j.started || j.done
+          }
+        }
+        """;
+
     private static (ECDsa Key, ProofTrustOptions Trust) NewKey()
     {
         var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
@@ -165,6 +181,103 @@ public sealed class ProofCertificateTests
         var ex = Assert.Throws<OrgBundleIntegrityException>(() => forgedBySigner.VerifyIntegrity(ProofPolicy.StrictFormal, trust));
         Assert.Contains("vacuous", ex.Message);
         Assert.Throws<OrgBundleIntegrityException>(() => forgedBySigner.VerifyIntegrity(ProofPolicy.StrictFormal, ProofTrustOptions.None.WithReverification()));
+    }
+
+    [Fact]
+    public void InitialWin_PassesEventuallyButIsNotProgressEvidence()
+    {
+        var spec = AorgParser.Parse(ProgressSpec);
+        var report = OrgModelChecker.Verify(spec, spec.Verifications[0]);
+        Assert.True(report.Passed);
+        Assert.Equal("Finishes", Assert.Single(report.Coverage!.VacuousTemporals).Name);
+        Assert.Empty(report.Coverage.VacuousInvariants);
+        Assert.Contains(report.Warnings!, w => w.Contains("temporal Finishes") && w.Contains("initial state"));
+
+        var cert = ProofCertifier.Certify(spec).Certificate!;
+        Assert.Equal(ProofTiers.DevBfs, cert.Tier);
+        Assert.Equal(2, cert.Coverage.PropertiesChecked);
+        Assert.Equal(1, cert.Coverage.PropertiesProved);
+        Assert.Equal(["Jobs.Finishes"], cert.Coverage.VacuousProperties);
+        Assert.Contains(cert.Properties, p => p is { Name: "Starts", Kind: "temporal", HoldsInitially: false, Result: "proved" });
+        Assert.Contains(cert.Properties, p => p is { Name: "Finishes", Kind: "temporal", HoldsInitially: true, Result: "vacuous" });
+        Assert.Equal(["Starts"], ProofAttestation.FromCertificate(cert).PropertiesProved);
+
+        var (key, trust) = NewKey();
+        using var _ = key;
+        var claimed = cert with
+        {
+            Tier = ProofTiers.StrictFormal,
+            Properties = [.. cert.Properties, new("Jobs", "Finishes", "inductive_invariant", "proved", "induction", ProofScopes.Unbounded, true)]
+        };
+        var bundle = ProofCertifier.Seal(spec, ProgressSpec, claimed, key);
+        var ex = Assert.Throws<OrgBundleIntegrityException>(() => bundle.VerifyIntegrity(ProofPolicy.StrictFormal, trust));
+        Assert.Contains("initial state", ex.Message);
+        Assert.Throws<OrgBundleIntegrityException>(() => bundle.VerifyIntegrity(ProofPolicy.StrictFormal, ProofTrustOptions.None.WithReverification()));
+    }
+
+    [Fact]
+    public void TemporalEvidence_RequiresAnInitiallyFalseGoal_EvenForSignedLegacyClaims()
+    {
+        var src = ProgressSpec.Replace("started = true", "started = true done = true").Replace("!j.started || j.done", "j.done");
+        var (key, trust) = NewKey();
+        using var _ = key;
+        var signed = SignedBundle(key, src);
+        OrgBundle.FromManifestJson(signed.ToManifestJson(), ProofPolicy.StrictFormal, trust);
+
+        var cert = signed.Attestation!.Certificate!;
+        var legacy = cert with { Properties = [.. cert.Properties.Select(p => p with { HoldsInitially = null })] };
+        var old = ProofCertifier.Seal(signed.Spec, src, legacy, key);
+        var ex = Assert.Throws<OrgBundleIntegrityException>(() => old.VerifyIntegrity(ProofPolicy.StrictFormal, trust));
+        Assert.Contains("missing initial-state temporal evidence", ex.Message);
+        old.VerifyIntegrity(ProofPolicy.StrictFormal, ProofTrustOptions.None.WithReverification());
+    }
+
+    [Fact]
+    public void TemporalVacuity_RespectsBoundAndDoesNotMaskRealFailures()
+    {
+        var spec = AorgParser.Parse(ProgressSpec.Replace("Id: {\"J1\"}", "FailOnVacuity: {true}"));
+        var report = OrgModelChecker.Verify(spec, spec.Verifications[0]);
+        Assert.Equal("Vacuity", report.FailureKind);
+        Assert.StartsWith("Finishes", report.ViolatedProperty);
+        Assert.Null(report.CounterexampleTrace);
+        Assert.False(ProofCertifier.Certify(spec).Passed);
+
+        var limited = OrgModelChecker.Verify(spec, spec.Verifications[0], maxStates: 1);
+        Assert.Equal("StateLimitExceeded", limited.FailureKind);
+        Assert.Empty(limited.Coverage!.VacuousTemporals);
+
+        var stuck = AorgParser.Parse(ProgressSpec.Replace("Job: j.started", "Job: j.done"));
+        var failed = OrgModelChecker.Verify(stuck, stuck.Verifications[0], failOnVacuity: true);
+        Assert.Equal("TemporalLiveness", failed.FailureKind);
+        Assert.Equal("Starts", failed.ViolatedProperty);
+        Assert.Equal("Finishes", Assert.Single(failed.Coverage!.VacuousTemporals).Name);
+    }
+
+    [Fact]
+    public async Task AorgCli_GlobalTemporalInitialWin_WarnsOrFailsAccordingToPolicy()
+    {
+        var tmp = Directory.CreateTempSubdirectory("aorg-temporal-");
+        try
+        {
+            var path = Path.Combine(tmp.FullName, "jobs.aorg");
+            var bundle = Path.Combine(tmp.FullName, "jobs.orgir.json");
+            await File.WriteAllTextAsync(path, ProgressSpec.Replace("forall j in Job: !j.started || j.done", "agent_steps == 0"));
+            var (code, output, _) = await RunCliAsync(["verify", path]);
+            Assert.Equal(0, code);
+            Assert.Contains("vacuous_temporals=1", output);
+            Assert.Contains("initial state", output);
+            var (strict, _, error) = await RunCliAsync(["verify", path, "--fail-on-vacuity"]);
+            Assert.Equal(1, strict);
+            Assert.Contains("[Vacuity] Finishes", error);
+            var (build, _, buildError) = await RunCliAsync(["build", path, "--strict", "-o", bundle]);
+            Assert.Equal(1, build);
+            Assert.Contains("Jobs.Finishes", buildError);
+            Assert.False(File.Exists(bundle));
+        }
+        finally
+        {
+            tmp.Delete(recursive: true);
+        }
     }
 
     [Fact]

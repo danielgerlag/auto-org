@@ -29,7 +29,7 @@ org ExampleOrg version "1.0.0" {
 | [Core Declarations](/language/declarations) | `import`, `lib`, `enum`, `msg`, `tool` (effect classes & `cost_usd`), `extern fn ... ensures`, `memory`, `memory_group`, `skill`, `role`, and `policy`. |
 | [Judges, Decisions, Agents & Actors](/language/cognition-and-actors) | `judge` (`noul`, `choice`, `score`), `decision` (`table`, `utility`, `protocol`), `agent` (`thread_by`, `harness`, `private_memory`, attenuation), and `actor` (`keyed_by`, `state`, `on`, and all 14 handler statements). |
 | [Verification, Learning & Enterprise Blocks](/language/verification-and-enterprise) | `verify` (`bounds`, `world_emit`, `invariant`, `temporal`), `learn`, `budget`, `domain` (assume-guarantee modules), `world` (stochastic simulation), and `migrate`. |
-| [Expressions, Operators & Diagnostics](/language/expressions-and-diagnostics) | Exact operator precedence table, built-in functions, evaluation semantics, and the complete `AORG001`-`AORG025` static diagnostic reference. |
+| [Expressions, Operators & Diagnostics](/language/expressions-and-diagnostics) | Exact operator precedence table, built-in functions, evaluation semantics, and the complete `AORG001`-`AORG030` static diagnostic reference. |
 
 ## Top-level declaration summary
 

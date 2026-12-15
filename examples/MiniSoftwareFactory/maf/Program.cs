@@ -44,7 +44,7 @@ Console.WriteLine($"\n  1B. Hardened Spec (`{spec.Name}`) Static Analysis: {stat
 foreach (var d in staticDiags)
     Console.WriteLine($"      [{d.Severity}] {d.Code}: {d.Message}");
 
-var verifyReport = OrgModelChecker.Verify(spec, spec.Verifications[0]);
+var verifyReport = OrgModelChecker.Verify(spec, spec.Verifications[0], failOnVacuity: true);
 Console.WriteLine($"  1C. Hardened Spec Exhaustive Model Check: Passed={verifyReport.Passed} | ExploredStates={verifyReport.ExploredStates} | Transitions={verifyReport.TransitionsExplored} | Time={verifyReport.ElapsedMs}ms");
 if (!verifyReport.Passed && verifyReport.CounterexampleTrace is not null)
 {
@@ -62,7 +62,7 @@ Console.WriteLine($"  1D. Emitted TLA+ Module -> {tlaPath} ({new FileInfo(tlaPat
 
 if (!verifyReport.Passed || staticDiags.Any(d => d.Severity == "ERROR"))
 {
-    Console.Error.WriteLine("Aborting: Hardened spec failed verification!");
+    Console.Error.WriteLine($"Aborting: Hardened spec failed verification! {verifyReport.ViolatedProperty}");
     return 1;
 }
 

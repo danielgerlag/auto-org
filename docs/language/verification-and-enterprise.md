@@ -32,11 +32,22 @@ verify EnterpriseSafety {
 ### Clauses inside `verify`
 
 - **`bounds { <Name>: { v1, v2, ... } }`**: Exploration scope. See [Bounds and auto-derived domains](#bounds-and-auto-derived-domains).
-- **`world_emit <ExternalName> : <MsgType> -> <TargetActor>`**: Declares an external stimulus injected by the environment during state-space exploration.
+- **`world_emit <ExternalName> : <MsgType> -> <Target>`**: Declares an external stimulus. The message must be declared and the target must be an actor or agent. The external sender is a label, not a declaration reference.
 - **`invariant <Name>: always forall <var> in <Actor>: <expr>`**: Safety invariant checked across every reachable state for every instance of `<Actor>`. Inside `<expr>`, `<var>.escalated` checks whether that instance's key has been escalated.
 - **`invariant <Name>: always <expr>`**: Global safety invariant without an actor quantifier, typically over `correlation_cost` or `correlation_tokens`.
 - **`conservation <Name>: <sum> == <sum>`**: Unbounded equality over actor state and pending internal messages. Each side adds one or more `sum(Actor.field)` or `in_transit(Message.field)` terms with `+`. Fields must be declared `Int`, and at least one actor term is required. Use `aorg prove` or `--backend induction`; see [cross-actor conservation](/verification#cross-actor-conservation) for the fragment and delivery assumptions.
-- **`temporal <Name>: eventually forall <var> in <Actor>: <expr>`**: Liveness property checked on terminal states and strongly connected cycles, under weak fairness per class (below).
+- **`temporal <Name>: eventually forall <var> in <Actor>: <expr>`**: On every fair execution, there must be some state where the expression holds for all instances at once. The initial state counts. `eventually <expr>` checks a global goal without an actor quantifier.
+
+`aorg verify`, `aorg prove` and `aorg build` resolve proof references before checking any states, even in short-circuited expressions. An unknown `forall` target is an error (`AORG030`), not an empty collection. This check does not depend on `--fail-on-vacuity`.
+
+| Predicate | Names in scope |
+| :--- | :--- |
+| Actor `forall` | The quantified variable exposes the actor's declared state fields and `escalated`. Use `g.open`, not `open`. |
+| Global `always` or `eventually` | `correlation_cost`, `correlation_tokens`, `agent_steps` |
+| Domain `assume` or `guarantee` | The quantified variable exposes the declared message fields. An undeclared message is `AORG023`. |
+| Extern `ensures` | The function's parameters and `result` |
+
+All four accept declared role names, enum values and the built-ins `is_empty`, `non_empty`, `not_empty`, `size`, `len`, `count`, `abs` (one argument), `min` and `max` (two). Quote literal strings. Binding checks names and arity, not operand types or reachability.
 
 #### Fairness
 
@@ -73,13 +84,15 @@ Values you list for a message field are **added** to the derived domain; they ca
 | `MaxRepeatTicks` | `2` | Repeating timer/reminder firings. |
 | `MaxStates` | `200000` | State budget; exhausting it fails with `StateLimitExceeded`. |
 | `AutoDomains` | `true` | `{false}` uses only listed bounds for bounded fields. The result then only holds for those values; `aorg verify` says so and the proof certificate records `autoDomains: false`. |
-| `FailOnVacuity` | `false` | `{true}` fails verification when an invariant is vacuous (same as `--fail-on-vacuity`). |
+| `FailOnVacuity` | `false` | `{true}` fails verification when an invariant or temporal property is vacuous (same as `--fail-on-vacuity`). |
 
 Count bounds (`MaxWorldInputsPerKey`, `MaxAgentEmitsPerActivation`, `MaxAgentSteps`, ...) are scope limits. When one actually cuts off exploration, `aorg verify` prints a `Bound:` warning so it's never silent.
 
 ### Coverage and vacuity
 
-After a complete exploration, `aorg verify` prints a `[COVER]` line and a warning for each handler that never ran or never got past its guards, each `if` branch never taken, each decision row never selected, and each invariant whose `implies` antecedent never held in any reachable state. A vacuous invariant passes trivially, so treat it as a missing test. Use `--fail-on-vacuity` or `FailOnVacuity: {true}` to make it a failure. `aorg build` records vacuous invariants in the proof certificate, where they block `strict_formal` unless the same invariant is proved unboundedly (see [When is a proof `strict_formal`?](/verification#when-is-a-proof-strict-formal)).
+After a complete exploration, `aorg verify` prints a `[COVER]` line and warns about handlers, branches and decision rows that never ran. `vacuous_invariants` flags `implies` antecedents that never held and quantified domains that stayed empty. `vacuous_temporals` counts `eventually` goals already true in the initial state, including a `forall` over an initially empty domain.
+
+For example, `eventually forall s in SettlementActor: !s.initialized || s.settled` passes before any work starts, even if settlement later stalls. To check one-shot progress for the bounded orders, use `s.settled` when it starts false. This does not check a new obligation each time an order arrives. Use `--fail-on-vacuity` or `FailOnVacuity: {true}` to reject vacuous passes. See [strict certification](/verification#when-is-a-proof-strict-formal).
 
 `aorg verify` checks invariants and temporal clauses within `bounds`. `aorg prove` (or `aorg verify --backend induction`) attempts `invariant ... forall <var> in <Actor>` and `conservation` **without bounds** by induction over actor turns. Declare conservation in the root organization, not a domain module. Global `invariant` and `temporal` clauses stay bounded-only. See [Unbounded proofs](/verification#unbounded-proofs-aorg-prove).
 

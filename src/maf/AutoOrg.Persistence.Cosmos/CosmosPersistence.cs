@@ -384,6 +384,38 @@ public sealed class CosmosActorStateStore : IActorStateStore
     public Task ReleaseBatchClaimAsync(string actorName, string key, string batchId, string owner, CancellationToken ct = default)
         => _leases.ReleaseAsync(actorName, key, batchId, owner, ct);
 
+    public async Task<bool> TryCheckpointBatchAsync(string actorName, string key, string batchId, string owner, int deliveredThrough, CancellationToken ct = default)
+    {
+        if (deliveredThrough < 0) throw new ArgumentOutOfRangeException(nameof(deliveredThrough));
+        var actorId = CosmosKvMemoryBackend.SanitizeId(key);
+        var claimId = CosmosBatchLeaseRecords.ClaimId(key, batchId);
+        var pk = new PartitionKey(actorName);
+        for (int attempt = 0; attempt < 32; attempt++)
+        {
+            var claim = await _leases.ReadAsync(actorName, key, batchId, ct).ConfigureAwait(false);
+            if (claim is null || claim.Owner != owner || claim.Until <= DateTimeOffset.UtcNow)
+                return false;
+            ItemResponse<ActorDoc> actorResp;
+            try { actorResp = await _container.ReadItemAsync<ActorDoc>(actorId, pk, cancellationToken: ct).ConfigureAwait(false); }
+            catch (CosmosException ex) when (ex.StatusCode == HttpStatusCode.NotFound) { return false; }
+
+            var nextPayload = ActorStateCodec.AdvanceBatchCursor(actorResp.Resource.payloadJson, batchId, deliveredThrough);
+            if (nextPayload is null) return false;
+
+            // Atomically condition the cursor update on both the live claim ETag and the actor record ETag in the same partition.
+            var claimDoc = CosmosBatchLeaseRecords.CreateDoc(actorName, key, batchId, claim.Owner, claim.Until);
+            var actorDoc = new ActorDoc { id = actorId, pk = actorName, payloadJson = nextPayload };
+            using var batchResp = await _container.CreateTransactionalBatch(pk)
+                .ReplaceItem(claimId, claimDoc, new TransactionalBatchItemRequestOptions { IfMatchEtag = claim.ETag })
+                .ReplaceItem(actorId, actorDoc, new TransactionalBatchItemRequestOptions { IfMatchEtag = actorResp.ETag })
+                .ExecuteAsync(ct).ConfigureAwait(false);
+            if (batchResp.IsSuccessStatusCode) return true;
+            if (batchResp.StatusCode is HttpStatusCode.PreconditionFailed or HttpStatusCode.NotFound) continue;
+            throw new InvalidOperationException($"Cosmos checkpoint transactional batch failed with status {batchResp.StatusCode}.");
+        }
+        return false;
+    }
+
     public async Task<OutboxBacklogStats> GetPendingOutboxStatsAsync(string? actorPrefix = null, CancellationToken ct = default)
     {
         long count = 0;
@@ -419,6 +451,10 @@ internal sealed class CosmosBatchLeaseRecords(Container container) : IBatchLease
         public string claimedBy { get; set; } = "";
         public long claimedUntilMs { get; set; }
     }
+
+    internal static string ClaimId(string key, string batchId) => Id(key, batchId);
+    internal static object CreateDoc(string actorName, string key, string batchId, string owner, DateTimeOffset until)
+        => Doc(actorName, key, batchId, owner, until);
 
     private static string Id(string key, string batchId)
         => "outbox-claim~" + CosmosKvMemoryBackend.SanitizeId(key) + "~" + CosmosKvMemoryBackend.SanitizeId(batchId);

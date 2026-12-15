@@ -171,6 +171,10 @@ def _validate_batch(batch: dict[str, Any]) -> None:
     for name in ("effects", "replay_envelopes"):
         if not isinstance(batch[name], list):
             raise ValueError(f"Batch {name} must be an array")
+    for opt in ("delivered_through", "hop_count"):
+        if opt in batch and batch[opt] is not None:
+            if type(batch[opt]) is not int or batch[opt] < 0:
+                raise ValueError(f"Batch {opt} must be a non-negative integer")
     for envelope in batch["replay_envelopes"]:
         _decode_envelope(envelope)
     for effect in batch["effects"]:
@@ -224,6 +228,7 @@ def materialize_batch(
     org_name: str, actor_name: str, key: str, envelope: OrgEnvelope,
     state: ActorInstanceState, outbox: list[dict[str, Any]], replay: list[OrgEnvelope],
     law_sha256: str, memory_groups: list[str], key_field: str | None,
+    hop_count: int = 0,
 ) -> dict[str, Any] | None:
     if not outbox and not replay:
         return None
@@ -264,6 +269,8 @@ def materialize_batch(
         "approval_fields": _json_fields(state.fields), "effects": effects,
         "replay_envelopes": [_envelope_wire(e) for e in replay],
     }
+    if hop_count > 0:
+        batch["hop_count"] = int(hop_count)
     _validate_batch(batch)
     return batch
 
@@ -388,6 +395,20 @@ class BatchLeaseTable:
                 return False
             self._leases[(actor_name, key, batch_id)] = (owner, now + lease_sec)
             return True
+
+    def is_held_by(self, actor_name: str, key: str, batch_id: str, owner: str, now: float) -> bool:
+        with self._lock:
+            held = self._leases.get((actor_name, key, batch_id))
+            return held is not None and held[0] == owner and held[1] > now
+
+    def run_if_held_by(
+        self, actor_name: str, key: str, batch_id: str, owner: str, now: float, fn: Callable[[], bool]
+    ) -> bool:
+        with self._lock:
+            held = self._leases.get((actor_name, key, batch_id))
+            if held is None or held[0] != owner or held[1] <= now:
+                return False
+            return fn()
 
     def release(self, actor_name: str, key: str, batch_id: str, owner: str | None = None) -> None:
         with self._lock:
@@ -534,6 +555,37 @@ class ActorStateStore:
         """Drops `owner`'s lease so another deliverer can retry the batch immediately."""
         self._batch_lease_table().release(actor_name, key, batch_id, owner)
 
+    def _is_batch_claimed_by(self, actor_name: str, key: str, batch_id: str, owner: str) -> bool:
+        return self._batch_lease_table().is_held_by(actor_name, key, batch_id, owner, time.time())
+
+    def try_checkpoint_batch(
+        self, actor_name: str, key: str, batch_id: str, owner: str, delivered_through: int
+    ) -> bool:
+        """Lease-fenced conditional cursor write: atomically validates `owner`'s live lease and advances `delivered_through`."""
+        if type(delivered_through) is not int or delivered_through < 0:
+            raise ValueError("delivered_through must be a non-negative integer")
+
+        def _do_mutate() -> bool:
+            updated = False
+
+            def mutate(current: PersistedActorEntry | None) -> PersistedActorEntry | None:
+                nonlocal updated
+                if current is None:
+                    return current
+                for b in current.pending_batches:
+                    if b["batch_id"] == batch_id:
+                        prev = int(b.get("delivered_through", 0) or 0)
+                        if delivered_through > prev:
+                            b["delivered_through"] = delivered_through
+                        updated = True
+                        break
+                return current
+
+            self._mutate(actor_name, key, mutate)
+            return updated
+
+        return self._batch_lease_table().run_if_held_by(actor_name, key, batch_id, owner, time.time(), _do_mutate)
+
     def load_stale_pending_outboxes(self, min_age_seconds: float = 3.0) -> list[PersistedActorEntry]:
         cutoff = datetime.now(timezone.utc) - timedelta(seconds=max(0, min_age_seconds))
         result = []
@@ -599,6 +651,10 @@ class ConditionalBatchClaims:
     def _claim_is_live(self, actor_name: str, key: str, batch_id: str) -> bool:
         current = self._read_claim(actor_name, key, batch_id)
         return current is not None and current[1] > time.time()
+
+    def _is_batch_claimed_by(self, actor_name: str, key: str, batch_id: str, owner: str) -> bool:
+        current = self._read_claim(actor_name, key, batch_id)
+        return current is not None and current[0] == owner and current[1] > time.time()
 
 
 def _accumulate_pending_batch_stats(
